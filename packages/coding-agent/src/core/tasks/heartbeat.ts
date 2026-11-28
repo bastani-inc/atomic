@@ -364,7 +364,6 @@ export class TaskHeartbeatMonitor {
 					running: entries !== undefined && endsInToolCall(entries),
 				};
 			if (task.metrics?.toolCount !== undefined) described.toolCount = task.metrics.toolCount;
-			if (task.metrics?.tokenCount !== undefined) described.tokenCount = task.metrics.tokenCount;
 			if (entries)
 				described.turnCount = entries.filter(
 					(item) => item.type === "message" && item.message.role === "assistant",

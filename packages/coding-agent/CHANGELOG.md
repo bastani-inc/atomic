@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Task heartbeats no longer show a subagent's token count. Subagents compact automatically, so a high count doesn't mean a task is stuck and shouldn't prompt a handoff.
+
 ## [0.10.18-alpha.1] - 2026-11-28
 
 Atomic makes it easier to resume the right session, keeps live sessions open through PostgreSQL stalls, and makes terminal output easier to read.
