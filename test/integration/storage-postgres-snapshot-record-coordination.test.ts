@@ -3,6 +3,10 @@ import { describe, test } from "vitest";
 import type { SqliteDatabase } from "../../packages/coding-agent/src/core/storage/database.js";
 import { completeSessionForkStream } from "../../packages/coding-agent/src/core/storage/session/branch-fork-source.js";
 import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
+import {
+	BackgroundCollectionPace,
+	SNAPSHOT_BLOB_CHUNK_BYTES,
+} from "../../packages/coding-agent/src/core/worktree-snapshot/blob-store.js";
 import { LegacySnapshotRows } from "../helpers/legacy-snapshot-rows.js";
 import { postgresSkipReason, withPostgresDatabase } from "../helpers/postgres-database.js";
 import { sleep } from "../helpers/runtime.js";
@@ -72,6 +76,10 @@ for (const throughPooler of [false, true]) {
 					{ readOnly: false },
 				);
 				void holding.catch(() => {});
+				const abort = new AbortController();
+				const pace = new BackgroundCollectionPace(abort.signal);
+				pace.keepProcessAlive();
+				let collecting: Promise<readonly string[]> | undefined;
 				try {
 					await within(held.promise, "hold the old collector key", overlapMs);
 					assert.equal(await owner.snapshotBlobs.setRecordCoordination(true, "123.0.0"), true);
@@ -89,18 +97,28 @@ for (const throughPooler of [false, true]) {
 						"publish a snapshot while the old key is held",
 						overlapMs,
 					);
-					assert.deepEqual(
-						await within(
-							collector.snapshotBlobs.collectGarbage({ graceSeconds: 0 }),
-							"collect despite the old key",
-							overlapMs,
-						),
-						[orphan.hash],
-					);
+					collecting = (async () => {
+						const holder = "upgraded-collector";
+						assert.equal(await collector.snapshotBlobs.claimCollection(3600, holder, pace), true);
+						const deleted = await collector.snapshotBlobs.collectGarbage({
+							graceSeconds: 0,
+							holder,
+							pace,
+							signal: abort.signal,
+						});
+						await collector.snapshotBlobs.recordCollection(
+							holder,
+							{ deleted: deleted.length, errorCode: null },
+							pace,
+						);
+						return deleted;
+					})();
+					assert.deepEqual(await within(collecting, "collect despite the old key", overlapMs), [orphan.hash]);
 					assert.deepEqual(await collector.snapshotBlobs.getBlob(kept.hash), kept.data);
 				} finally {
+					abort.abort();
 					release.resolve();
-					await holding.catch(() => {});
+					await Promise.allSettled([holding, collecting]);
 				}
 				await assert.rejects(holding, refusedWith(/requires Atomic 123\.0\.0/));
 				const lateEntry = messageEntry("an older process resumed after the switch");
@@ -115,6 +133,69 @@ for (const throughPooler of [false, true]) {
 					refusedWith(/requires Atomic 123\.0\.0/),
 				);
 				assert.equal((await writer.load("active")).entries.length, 1);
+			});
+		});
+
+		test("putting back a chunked blob while cleanup deletes its old copy restores all its bytes (#6832)", async () => {
+			await withPostgresDatabase(async (scope) => {
+				const url = new URL(throughPooler ? poolerUrl! : scope.url);
+				url.pathname = `/${scope.name}`;
+				const open = () => scope.open({ url: url.href });
+				const owner = await SqlSessionStore.open(await open());
+				const writer = await SqlSessionStore.open(await open());
+				const control = await scope.open();
+				const blocker = await open();
+				const blobs = owner.snapshotBlobs;
+				const value = textBlob("a".repeat(SNAPSHOT_BLOB_CHUNK_BYTES + 1));
+				await blobs.putBlobs([value]);
+				await blobs.setRecordCoordination(true, "123.0.0");
+				const gate = 683204;
+				await control.exec(`CREATE FUNCTION pause_old_copy_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+					PERFORM pg_advisory_xact_lock(${gate}); RETURN OLD;
+				END $$; CREATE TRIGGER pause_old_copy_delete BEFORE DELETE ON ${blobs.table}
+				FOR EACH ROW EXECUTE FUNCTION pause_old_copy_delete()`);
+				const held = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const holding = blocker.transaction(
+					async (tx) => {
+						await tx.get(`SELECT pg_advisory_xact_lock(${gate})`);
+						held.resolve();
+						await release.promise;
+					},
+					{ readOnly: true },
+				);
+				let collecting: Promise<readonly string[]> | undefined;
+				let putting: Promise<void> | undefined;
+				try {
+					await within(held.promise, "hold the chunked delete gate", overlapMs);
+					collecting = blobs.collectGarbage({ graceSeconds: 0 });
+					void collecting.catch(() => {});
+					await waitOnGate(control, gate);
+					putting = writer.snapshotBlobs.putBlobs([value]);
+					void putting.catch(() => {});
+					const deadline = performance.now() + overlapMs;
+					for (;;) {
+						if (
+							await control.get(
+								`SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+							AND wait_event_type = 'Lock' AND wait_event <> 'advisory' AND query LIKE ?`,
+								`%${blobs.table}%`,
+							)
+						)
+							break;
+						assert.ok(performance.now() < deadline, "re-put never reached the existing blob's row lock");
+						await sleep(1);
+					}
+					release.resolve();
+					assert.deepEqual(await collecting, [value.hash]);
+					await putting;
+					const restored = await blobs.getBlob(value.hash);
+					assert.ok(restored, "the replacement header must have every chunk");
+					assert.deepEqual(restored, value.data);
+				} finally {
+					release.resolve();
+					await Promise.allSettled([holding, collecting, putting]);
+				}
 			});
 		});
 

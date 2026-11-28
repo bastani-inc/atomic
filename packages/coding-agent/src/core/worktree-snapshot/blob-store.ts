@@ -2479,25 +2479,33 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 			return;
 		}
 		const lead = statements.length < MAX_SEQUENCE_REQUEST_STATEMENTS && totalBytes <= SNAPSHOT_BLOB_CHUNK_BYTES;
+		// Chunk inserts read the header before the upsert. Lock it first, in a separate READ COMMITTED statement, so
+		// a put that waits for a collector deleting the old copy also sees that deletion when deciding to insert bytes.
+		const locked =
+			chunked && this.dialect.name === "postgres"
+				? {
+						sql: `SELECT hash FROM ${this.table} WHERE hash IN (SELECT value FROM ${this.dialect.jsonValues("?")})
+				ORDER BY hash${this.dialect.byteOrderCollation} FOR NO KEY UPDATE`,
+						params: [JSON.stringify(blobs.map(({ hash }) => hash))],
+					}
+				: undefined;
 		await snapshotReferenceTransaction(
 			this.database,
 			this.table,
 			async (transaction) => {
+				if (locked !== undefined) await transaction.all(locked.sql, ...locked.params);
 				// On a pipelined connection the statements go out with the commit: one round trip after the locks.
 				if (transactionFinisher(transaction)?.(statements) === true) return;
 				for (const statement of statements) await transaction.run(statement.sql, ...statement.params);
 			},
-			this.blobWrite(lead ? statements : undefined, lead),
+			this.blobWrite(lead ? statements : locked === undefined ? undefined : [locked], lead),
 		);
 	}
 
 	/**
-	 * How a put or a refresh of this table's blobs runs: a serial transaction of the blob table's own domain (#6560). On
-	 * PostgreSQL it holds the database-wide lock shared, so it waits for and excludes collection, whose writes hold that
-	 * lock exclusively, and the blob writers of this table exclude one another, but session writes, which hold the
-	 * database-wide lock shared with their session's domain, run beside it. Rows it writes again (`created_at`) are locked
-	 * in hash order, as an append's check of the blobs it records locks them (`missingBlob`), so neither waits on the
-	 * other in a cycle. Its callback only uses the transaction, so a transient failure runs it again.
+	 * A put or refresh retains the blob writer's domain and locks only its hashes, in hash order. In PostgreSQL
+	 * compatibility mode it also takes the legacy shared key; in record mode cleanup coordinates on the row locks
+	 * instead. Its callback only uses the transaction, so a transient failure runs it again.
 	 */
 	private blobWrite(leading?: readonly SqliteStatement[], leadingOnly = false): SqliteTransactionOptions {
 		return {
