@@ -1151,11 +1151,12 @@ class DriverDatabase implements SqliteDatabase {
 		this.redact = redact;
 		this.descriptor = { adapter: driver.descriptor.adapter, location: redact(driver.descriptor.location) };
 		const stalled = (ranMs: number) =>
-			new StorageUnavailableError(
-				this.descriptor,
-				undefined,
-				`the call was queued behind an earlier call that ran ${Math.round(ranMs / 1000)} seconds without settling, and did not run; nothing was written, retry it`,
-			);
+			new StorageTransientError(this.descriptor, {
+				code: "call-queue-stalled",
+				outcome: "not-applied",
+				attempts: 0,
+				detail: `the call was queued behind an earlier call that ran ${Math.round(ranMs / 1000)} seconds without settling, and did not run; nothing was written, retry it`,
+			});
 		const maxReads = concurrentReads(driver);
 		this.queue =
 			driver.concurrentTransactions === true || maxReads !== undefined

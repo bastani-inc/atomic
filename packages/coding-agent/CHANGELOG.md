@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- If PostgreSQL stops answering, Atomic shows that it's waiting instead of quitting. When the database comes back, the session saves its pending messages and subagent records in order without duplicates ([#6829](https://github.com/bastani-inc/atomic/issues/6829)).
+
 ## [0.10.17] - 2026-11-28
 
 Atomic opens large existing session databases without upfront migration stalls and speeds up continuing recent sessions.

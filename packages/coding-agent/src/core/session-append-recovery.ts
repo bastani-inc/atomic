@@ -19,14 +19,16 @@ export interface LiveAppendRecovery {
 	readonly notify: (notice: AppendRecoveryNotice) => void;
 }
 
-/** Only a dropped or refused PostgreSQL connection is an outage, not a busy lock or a refused write. */
-export function postgresAppendConnectionFailure(error: unknown): StorageTransientError | undefined {
+/** A lost connection or a call refused before dispatch by the PostgreSQL facade, not a busy lock or refused write. */
+export function postgresAppendRetryableFailure(error: unknown): StorageTransientError | undefined {
 	// Storage may be loaded from another module instance by a plugin; only a failed rollback wraps its primary failure.
 	const primary = error instanceof Error && error.name === StorageRollbackError.name ? error.cause : error;
 	if (
 		isStorageTransientError(primary) &&
 		primary.adapter === "postgres" &&
-		(primary.code === "connection-refused" || primary.code === "connection-lost")
+		(primary.code === "connection-refused" ||
+			primary.code === "connection-lost" ||
+			(primary.code === "call-queue-stalled" && primary.outcome === "not-applied"))
 	)
 		return primary;
 	return undefined;
@@ -92,8 +94,8 @@ export class SessionAppendRecovery {
 		this.disconnected = true;
 	}
 
-	async wait(): Promise<boolean> {
-		this.markDisconnected();
+	async wait(failure: StorageTransientError): Promise<boolean> {
+		if (failure.code !== "call-queue-stalled") this.markDisconnected();
 		const remaining = this.remainingMs;
 		if (this.signal.aborted || remaining <= 0) return false;
 		// The SQL facade already backs off within a call. Add jitter here for repeated unknown outcomes and retries of calls.

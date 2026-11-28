@@ -234,6 +234,8 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL through an HTTP CO
 	let proxy: ConnectProxy;
 	/** Whether the front drops the server's answers, after a statement marked with {@link STALL_MARKER}. */
 	let stalling = false;
+	/** Optional gate for delivering a stalled connection's original answer late. */
+	let releaseAnswer: Promise<void> | undefined;
 	/** How many cancel requests reached the front, decrypted. */
 	let cancelRequests = 0;
 
@@ -253,6 +255,7 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL through an HTTP CO
 			client.on("data", fromClient);
 			upstream.on("data", (chunk: Buffer) => {
 				if (!stalled) client.write(chunk);
+				else if (releaseAnswer !== undefined) void releaseAnswer.then(() => client.write(chunk));
 			});
 		});
 		proxy = await startConnectProxy({
@@ -836,7 +839,7 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL through an HTTP CO
 	);
 
 	test(
-		"a cancel request whose tunnel the server side never answers is closed when the client gives up on it (#5473)",
+		"a late reply cannot rescue a timed-out connection while its cancel tunnel is stalled (#5473, #6829)",
 		async () => {
 			let blackHole = false;
 			const holding = await startConnectProxy({
@@ -853,20 +856,34 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL through an HTTP CO
 					stalling = true;
 					try {
 						assert.deepEqual(await database.get("SELECT 1 AS one"), { one: 1 });
-						// A hung server: the proxy still opens the cancel request's tunnel, and nothing answers there.
+						// Hold a successful server reply until the client starts cancellation. Blackhole the separate cancel tunnel.
 						blackHole = true;
+						const reply = Promise.withResolvers<void>();
+						releaseAnswer = reply.promise;
 						const from = holding.tunnels.length;
-						await failure(database.get(`SELECT pg_sleep(30) ${STALL_MARKER}`));
+						const result = database.get(`SELECT 42 AS answer ${STALL_MARKER}`);
+						const outcome = result.then(
+							(row) => ({ row }),
+							(error: Error) => ({ error }),
+						);
+						await until(() => holding.tunnels.length > from, 10_000, "no cancel request was sent");
+						reply.resolve();
+						const received = await outcome;
+						assert.ok("error" in received, `a timed-out call succeeded: ${inspect(received)}`);
+						assert.match(inspect(received.error), /connection-lost/);
 						const cancels = holding.tunnels.slice(from);
-						assert.ok(cancels.length > 0, "no cancel request was sent");
 						await until(
 							() => cancels.every((tunnel) => tunnel.clientClosed()),
 							2_000,
 							"the cancel request's tunnel was left open after the client gave up on it",
 						);
+						blackHole = false;
+						assert.deepEqual(await database.get("SELECT 2 AS two"), { two: 2 });
+						assert.ok(holding.tunnels.length > from + cancels.length, "the timed-out connection was reused");
 					} finally {
 						stalling = false;
 						blackHole = false;
+						releaseAnswer = undefined;
 						await database.close();
 					}
 				});
