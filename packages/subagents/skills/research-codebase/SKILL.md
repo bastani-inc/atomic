@@ -62,11 +62,8 @@ The user's research question/request is: **$ARGUMENTS**
     **For online search:**
     - VERY IMPORTANT: In case you discover external libraries as dependencies, use the **codebase-online-researcher** agent for external documentation and resources
         - Ask the agent to start with the authoritative URL and `fetch_content`. If that does not retrieve the source, try the site's `llms.txt` index, request Markdown with `curl -H "Accept: text/markdown"`, or use `agent-browser` when the page needs browser interaction.
-        - Instruct the agent to return LINKS with their findings and INCLUDE those links in the research document
-        - The agent should persist reusable source documents under `research/web/<YYYY-MM-DD>-<kebab-case-topic>.md` (with frontmatter noting `source_url`, `fetched_at`, and `fetch_method`) so future research can reuse them without re-fetching
-        - Output directory for the synthesized web research artifacts: `research/web/`:
-
-          When you fetch a document that is worth keeping for future sessions (reference docs, API schemas, SDK guides, release notes, troubleshooting writeups, architecture articles), `write` it to `research/web/<YYYY-MM-DD>-<kebab-case-topic>.md` with frontmatter capturing:
+        - Ask the agent to return links and findings. Include the links in the research document.
+        - For a source worth keeping (reference docs, API schemas, SDK guides, release notes, troubleshooting writeups, or architecture articles), have the main session use `write` to save reusable material to `research/web/<YYYY-MM-DD>-<kebab-case-topic>.md`. Include this frontmatter:
           
           ```markdown
           ---
