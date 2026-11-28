@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { open } from "node:fs/promises";
 import { join } from "node:path";
 import { APP_NAME } from "../../config.js";
+import { VtTextNormalizer } from "../../utils/vt-text-normalizer.js";
 import { PersistedOutputFile } from "./persisted-output-file.ts";
 import { ensureSessionTempDirAsync } from "./session-temp-dir.ts";
 import { MAX_PERSISTED_OUTPUT_BYTES } from "./tool-limits.js";
@@ -16,6 +17,8 @@ export interface OutputAccumulatorOptions {
 	 * session's temp directory so spill files are reapable per session.
 	 */
 	tempDir?: string;
+	sanitizeTerminalOutput?: boolean;
+	normalizeCr?: boolean;
 }
 
 export interface OutputSnapshot {
@@ -42,6 +45,7 @@ export class OutputAccumulator {
 	private readonly tempFilePrefix: string;
 	private readonly tempDir: string | undefined;
 	private readonly decoder = new TextDecoder();
+	private readonly vtNormalizer: VtTextNormalizer | undefined;
 
 	private rawChunks: Buffer[] = [];
 	private rawChunkBytes = 0;
@@ -67,6 +71,9 @@ export class OutputAccumulator {
 		this.maxRollingBytes = Math.max(this.maxBytes * 2, 1);
 		this.tempFilePrefix = options.tempFilePrefix ?? `${APP_NAME}-output`;
 		this.tempDir = options.tempDir;
+		this.vtNormalizer = options.sanitizeTerminalOutput
+			? new VtTextNormalizer({ normalizeCr: options.normalizeCr === true })
+			: undefined;
 	}
 
 	append(data: Buffer): void {
@@ -75,7 +82,8 @@ export class OutputAccumulator {
 		}
 
 		this.totalRawBytes += data.length;
-		this.appendDecodedText(this.decoder.decode(data, { stream: true }));
+		const decoded = this.decoder.decode(data, { stream: true });
+		this.appendDecodedText(this.vtNormalizer ? this.vtNormalizer.write(decoded) : decoded);
 
 		if (this.tempFile || this.shouldUseTempFile()) {
 			this.ensureTempFile();
@@ -92,7 +100,8 @@ export class OutputAccumulator {
 			return;
 		}
 		this.finished = true;
-		this.appendDecodedText(this.decoder.decode());
+		const decoded = this.decoder.decode();
+		this.appendDecodedText(this.vtNormalizer ? this.vtNormalizer.write(decoded) + this.vtNormalizer.end() : decoded);
 		if (this.shouldUseTempFile()) {
 			this.ensureTempFile();
 		}

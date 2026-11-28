@@ -1,6 +1,6 @@
 import type { AssistantMessage, TextContent, UserMessage } from "@bastani/atomic-ai/compat";
 import type { SessionEntry } from "../../session-manager-types.ts";
-import type { SessionRecordHeader, SessionSnapshot, SessionSummary } from "./types.js";
+import type { SessionRecordHeader, SessionSnapshot, SessionStore, SessionSummary } from "./types.js";
 
 /**
  * The most UTF-16 code units of one message a session listing keeps: its first message, and each message's
@@ -122,4 +122,51 @@ export function summarizeSession({ header, entries }: SessionSnapshot): SessionS
 		...materializeSessionSummaryMetadata(header, state),
 		searchText: texts.map(({ text }) => text).join(" "),
 	};
+}
+
+export function isResumableSessionSummary(
+	summary: Pick<SessionSummary, "messageCount" | "hasName" | "summary">,
+): boolean {
+	return summary.messageCount > 0 || summary.hasName === true || summary.summary !== undefined;
+}
+
+export function isBetterMostRecentCandidate(
+	candidate: SessionSummary,
+	current: SessionSummary | undefined,
+	preferResumable: boolean,
+): boolean {
+	if (current === undefined) return true;
+	if (preferResumable) {
+		const candidateResumable = isResumableSessionSummary(candidate);
+		const currentResumable = isResumableSessionSummary(current);
+		if (candidateResumable !== currentResumable) return candidateResumable;
+	}
+	return Date.parse(candidate.modifiedAt) > Date.parse(current.modifiedAt);
+}
+
+const preferResumableStores = new WeakSet<SessionStore>();
+
+export function markPreferResumableSupported(store: SessionStore): void {
+	preferResumableStores.add(store);
+}
+
+export function supportsPreferResumable(store: SessionStore): boolean {
+	return preferResumableStores.has(store);
+}
+
+export async function findMostRecentResumable(
+	store: SessionStore,
+	query: { readonly cwd: string; readonly includeInternal?: boolean },
+): Promise<SessionSummary | undefined> {
+	const recent = await store.findMostRecent({ ...query, preferResumable: true });
+	if (recent === undefined || isResumableSessionSummary(recent) || supportsPreferResumable(store)) {
+		return recent;
+	}
+	let best: SessionSummary | undefined;
+	for await (const summary of store.list({ ...query, withoutSearchText: true })) {
+		if (isResumableSessionSummary(summary) && isBetterMostRecentCandidate(summary, best, true)) {
+			best = summary;
+		}
+	}
+	return best ?? recent;
 }

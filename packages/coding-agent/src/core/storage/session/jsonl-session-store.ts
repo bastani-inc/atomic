@@ -97,6 +97,8 @@ import {
 } from "./session-resume.js";
 import {
 	applySessionSummaryEntries,
+	isBetterMostRecentCandidate,
+	markPreferResumableSupported,
 	materializeSessionSummaryMetadata,
 	type SessionSummaryState,
 	summarizeSession,
@@ -1130,6 +1132,7 @@ export class JsonlSessionStore implements SessionStore {
 		this.directory = resolve(directory);
 		registerForkScope(this, () => ({ kind: "jsonl", directory: this.directory, exact: this.exactDirectory }));
 		this.lockFs = lockFs;
+		markPreferResumableSupported(this);
 	}
 
 	/**
@@ -3420,10 +3423,12 @@ export class JsonlSessionStore implements SessionStore {
 	async findMostRecent(query: {
 		readonly cwd: string;
 		readonly includeInternal?: boolean;
+		readonly preferResumable?: boolean;
 	}): Promise<SessionSummary | undefined> {
+		const preferResumable = query.preferResumable === true;
 		let latest: SessionSummary | undefined;
-		for await (const summary of this.list(query)) {
-			if (!latest || Date.parse(summary.modifiedAt) > Date.parse(latest.modifiedAt)) latest = summary;
+		for await (const summary of this.list({ cwd: query.cwd, includeInternal: query.includeInternal })) {
+			if (isBetterMostRecentCandidate(summary, latest, preferResumable)) latest = summary;
 		}
 		return latest;
 	}

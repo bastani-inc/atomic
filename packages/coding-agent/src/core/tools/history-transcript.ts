@@ -1,3 +1,4 @@
+import { normalizeVtText } from "../../utils/vt-text-normalizer.js";
 import type { SessionEntry } from "../session-manager-types.ts";
 import type { SessionRecordHeader } from "../storage/session/types.js";
 
@@ -25,6 +26,10 @@ export function textLines(text: string): string[] {
 	return text.split("\n").flatMap(wrapLine);
 }
 
+function sanitizedTextLines(text: string): string[] {
+	return textLines(normalizeVtText(text));
+}
+
 export function timestamp(value: string | number | undefined): string {
 	if (value === undefined) return "unknown time";
 	const date = new Date(value);
@@ -38,12 +43,13 @@ interface ContentBlock {
 	readonly arguments?: unknown;
 }
 
-function contentLines(content: unknown): string[] {
-	if (typeof content === "string") return textLines(content);
+function contentLines(content: unknown, sanitize = false): string[] {
+	const toLines = sanitize ? sanitizedTextLines : textLines;
+	if (typeof content === "string") return toLines(content);
 	if (!Array.isArray(content)) return [];
 	const lines: string[] = [];
 	for (const block of content as ContentBlock[]) {
-		if (block.type === "text" && typeof block.text === "string") lines.push(...textLines(block.text));
+		if (block.type === "text" && typeof block.text === "string") lines.push(...toLines(block.text));
 		else if (block.type === "toolCall")
 			lines.push(...wrapLine(`[tool call] ${block.name ?? "unknown"} ${JSON.stringify(block.arguments ?? {})}`));
 		else if (block.type === "image") lines.push("[image]");
@@ -62,11 +68,11 @@ export function entryLines(entry: SessionEntry): string[] {
 				case "assistant":
 					return [...heading("assistant"), ...contentLines(message.content)];
 				case "toolResult":
-					return [...heading(`tool result ${message.toolName}`), ...contentLines(message.content)];
+					return [...heading(`tool result ${message.toolName}`), ...contentLines(message.content, true)];
 				case "bashExecution":
-					return [...heading("bash"), ...textLines(`$ ${message.command}`), ...textLines(message.output)];
+					return [...heading("bash"), ...textLines(`$ ${message.command}`), ...sanitizedTextLines(message.output)];
 				case "custom":
-					return [...heading(`custom ${message.customType}`), ...contentLines(message.content)];
+					return [...heading(`custom ${message.customType}`), ...contentLines(message.content, true)];
 				case "branchSummary":
 					return [...heading("branch summary"), ...textLines(message.summary)];
 				default:
@@ -74,7 +80,7 @@ export function entryLines(entry: SessionEntry): string[] {
 			}
 		}
 		case "custom_message":
-			return [...heading(`custom ${entry.customType}`), ...contentLines(entry.content)];
+			return [...heading(`custom ${entry.customType}`), ...contentLines(entry.content, true)];
 		case "compaction":
 		case "branch_summary":
 		case "session_summary":

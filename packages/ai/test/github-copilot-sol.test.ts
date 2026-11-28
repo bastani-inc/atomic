@@ -4,15 +4,16 @@ import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.ts
 import { getModels, streamSimple } from "../src/compat.ts";
 import { getSupportedThinkingLevels } from "../src/models.ts";
 import { githubCopilotProvider } from "../src/providers/github-copilot.ts";
+import { publishedModel } from "./live-catalog-model.ts";
 
 const MODEL_ID = "gpt-6.1-sol";
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 
 describe("GitHub Copilot GPT-6.1 Sol", () => {
-	it("registers one canonical Copilot Responses model with provider-published limits and efforts", () => {
-		const entries = getModels("github-copilot").filter((model) => model.id === MODEL_ID);
+	it("registers one canonical Copilot Responses model with provider-published limits and efforts", (ctx) => {
+		const model = publishedModel("github-copilot", MODEL_ID, ctx);
+		const entries = getModels("github-copilot").filter((candidate) => candidate.id === MODEL_ID);
 		assert.equal(entries.length, 1);
-		const model = entries[0];
 		assert.equal(model.provider, "github-copilot");
 		assert.equal(model.api, "openai-responses");
 		assert.equal(model.baseUrl, "https://api.individual.githubcopilot.com");
@@ -28,7 +29,8 @@ describe("GitHub Copilot GPT-6.1 Sol", () => {
 		);
 	});
 
-	it("respects account-advertised availability for the canonical identity", () => {
+	it("respects account-advertised availability for the canonical identity", (ctx) => {
+		publishedModel("github-copilot", MODEL_ID, ctx);
 		const provider = githubCopilotProvider();
 		const models = provider.getModels();
 		const credential = { type: "oauth" as const, access: "copilot-test", refresh: "unused", expires: 0 };

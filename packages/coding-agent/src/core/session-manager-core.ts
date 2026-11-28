@@ -131,6 +131,7 @@ import {
 	updateWorkflowStarts,
 	witnessedIn,
 } from "./storage/session/session-resume.js";
+import { findMostRecentResumable } from "./storage/session/session-summary.js";
 import {
 	findWorktreeSnapshotRecords,
 	type StoredWorktreeSnapshotEntry,
@@ -3176,7 +3177,7 @@ export class SessionManager {
 				? await JsonlSessionStore.open(directory, { exactDirectory: true, scanExisting: false })
 				: cwdOrStore;
 		return SessionManager.constructWithStore(store, store !== cwdOrStore, async () => {
-			const recent = await store.findMostRecent({
+			const recent = await findMostRecentResumable(store, {
 				cwd: resolvePath(cwd),
 				includeInternal: options?.includeInternal,
 			});

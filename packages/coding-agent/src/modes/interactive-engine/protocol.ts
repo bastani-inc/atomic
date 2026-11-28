@@ -95,6 +95,13 @@ export type InteractiveEngineMessage =
 	 * so the host resets the old UI first and never clears what the new session just set.
 	 */
 	| { type: "engine_extension_ui_reset" }
+	| {
+			type: "engine_session_changed";
+			seq: number;
+			sessionId: string;
+			sessionLocation?: string;
+			cwd?: string;
+	  }
 	| { type: "engine_heartbeat"; at: number }
 	| { type: "engine_activity_started"; activity: CallbackActivity }
 	| { type: "engine_activity_finished"; activityId: string }
@@ -594,6 +601,21 @@ export function parseInteractiveEngineMessage(line: string): InteractiveEngineMe
 		case "engine_console_closed":
 		case "engine_extension_ui_reset":
 			return { type: value.type };
+		case "engine_session_changed":
+			return typeof value.seq === "number" &&
+				Number.isSafeInteger(value.seq) &&
+				value.seq >= 0 &&
+				typeof value.sessionId === "string" &&
+				(value.sessionLocation === undefined || typeof value.sessionLocation === "string") &&
+				(value.cwd === undefined || typeof value.cwd === "string")
+				? {
+						type: value.type,
+						seq: value.seq,
+						sessionId: value.sessionId,
+						...(value.sessionLocation === undefined ? {} : { sessionLocation: value.sessionLocation }),
+						...(value.cwd === undefined ? {} : { cwd: value.cwd }),
+					}
+				: undefined;
 		case "engine_resources_ready":
 			return { type: value.type };
 		case "engine_resources_failed": {

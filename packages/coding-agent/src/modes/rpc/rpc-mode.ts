@@ -200,9 +200,23 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime, options: RpcM
 		stopAnnouncingWaits();
 	};
 
+	let sessionChangeSeq = 0;
 	runtimeHost.setRebindSession(async () => {
 		projectTrust?.dispose();
 		await sessionBinding.rebindSession();
+		if (interactiveEngineChild) {
+			const manager = sessionBinding.currentSession.sessionManager;
+			const sessionLocation = manager.getSessionFile();
+			writeRawStdout(
+				serializeInteractiveEngineMessage({
+					type: "engine_session_changed",
+					seq: ++sessionChangeSeq,
+					sessionId: manager.getSessionId(),
+					...(sessionLocation === undefined ? {} : { sessionLocation }),
+					cwd: manager.getCwd(),
+				}),
+			);
+		}
 	});
 	// The host mirrors this child's extension UI. Tell it to reset when a session retires, on the same
 	// stdout stream as the UI requests, so the reset precedes those of the session that replaces it.

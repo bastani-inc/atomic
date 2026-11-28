@@ -1085,6 +1085,49 @@ describe("interrupted worktree additions (#3109)", () => {
 		},
 	);
 
+	test("repairs a stale branch ref lock left alongside an interrupted worktree addition (#3109)", async () => {
+		const repo = createRepository(dirs.root, "stale-ref-lock");
+		const commonDir = realpathSync(join(repo, ".git"));
+		const path = autoWorktree(repo, "feat/stale-ref-lock");
+		await recordExitedAdder(repo, path);
+		const refLock = join(commonDir, "refs", "heads", "feat", "stale-ref-lock.lock");
+		mkdirSync(dirname(refLock), { recursive: true });
+		writeFileSync(refLock, "");
+
+		const binding = await resolveWorkspace(workspace({ repo, branch: "feat/stale-ref-lock" }));
+		assert.equal(binding.worktree, realpathSync(path));
+		assert.equal(git(binding.worktree, "branch", "--show-current"), "feat/stale-ref-lock");
+		assert.equal(existsSync(refLock), false);
+
+		const lockedPath = autoWorktree(repo, "feat/stale-ref-lock-no-head");
+		const adminDir = join(commonDir, "worktrees", "stale-ref-lock-no-head");
+		mkdirSync(lockedPath, { recursive: true });
+		mkdirSync(adminDir, { recursive: true });
+		writeFileSync(join(lockedPath, ".git"), `gitdir: ${adminDir}\n`);
+		writeFileSync(join(adminDir, "locked"), `${WORKTREE_ADDING_REASON}\n`);
+		const secondRefLock = join(commonDir, "refs", "heads", "feat", "stale-ref-lock-no-head.lock");
+		writeFileSync(secondRefLock, "");
+
+		const secondBinding = await resolveWorkspace(workspace({ repo, branch: "feat/stale-ref-lock-no-head" }));
+		assert.equal(secondBinding.worktree, realpathSync(lockedPath));
+		assert.equal(git(secondBinding.worktree, "branch", "--show-current"), "feat/stale-ref-lock-no-head");
+		assert.equal(existsSync(secondRefLock), false);
+	});
+
+	test("leaves a pre-existing unrelated branch ref lock untouched when no interrupted addition exists (#3109)", async () => {
+		const repo = createRepository(dirs.root, "foreign-ref-lock");
+		const commonDir = realpathSync(join(repo, ".git"));
+		const refLock = join(commonDir, "refs", "heads", "feat", "foreign-ref-lock.lock");
+		mkdirSync(dirname(refLock), { recursive: true });
+		writeFileSync(refLock, "held by another git process");
+
+		const error = await rejection(resolveWorkspace(workspace({ repo, branch: "feat/foreign-ref-lock" })));
+		assert.ok(isWorkspaceBindingError(error));
+		assert.equal(error.code, "git-failed");
+		assert.equal(existsSync(refLock), true);
+		assert.equal(readFileSync(refLock, "utf-8"), "held by another git process");
+	});
+
 	test("binds a worktree the user locked for another reason and leaves it locked (#3109)", async () => {
 		const repo = createRepository(dirs.root, "user-locked");
 		const path = join(dirs.root, "removable", "feat-user");

@@ -1,7 +1,7 @@
 import { join, relative, sep } from "node:path";
 import { isProxy } from "node:util/types";
 import { Agent, type AgentMessage, setDefaultStreamFn, type ThinkingLevel } from "@bastani/atomic-agent-core";
-import { getOpenCodeSessionHeaders } from "@bastani/atomic-ai";
+import { getOpenCodeSessionHeaders, normalizeProviderId } from "@bastani/atomic-ai";
 import { stageAnthropicSerializedBody } from "@bastani/atomic-ai/api/anthropic-serialized-body";
 import {
 	type Api,
@@ -1017,10 +1017,25 @@ async function constructAgentSession(
 				await sessionManager.appendThinkingLevelChange(thinkingLevel);
 			}
 		} else {
-			await sessionManager.appendStartState(
-				model ? { provider: model.provider, modelId: model.id } : undefined,
-				thinkingLevel,
-			);
+			const savedModel = existingSession.model;
+			const matchesSavedModel =
+				model !== undefined &&
+				savedModel !== null &&
+				savedModel !== undefined &&
+				normalizeProviderId(savedModel.provider) === normalizeProviderId(model.provider) &&
+				savedModel.modelId === model.id;
+			const modelToRecord = model !== undefined && !matchesSavedModel ? model : undefined;
+			const needsThinking = !hasThinkingEntry || existingSession.thinkingLevel !== thinkingLevel;
+			if (modelToRecord !== undefined && needsThinking) {
+				await sessionManager.appendStartState(
+					{ provider: modelToRecord.provider, modelId: modelToRecord.id },
+					thinkingLevel,
+				);
+			} else if (modelToRecord !== undefined) {
+				await sessionManager.appendModelChange(modelToRecord.provider, modelToRecord.id);
+			} else if (needsThinking) {
+				await sessionManager.appendThinkingLevelChange(thinkingLevel);
+			}
 		}
 	}
 

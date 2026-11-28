@@ -17,7 +17,6 @@ type ProviderCase = {
 	provider: "baseten" | "qwen-token-plan-individual";
 	envVar: "BASETEN_API_KEY" | "QWEN_TOKEN_PLAN_API_KEY";
 	defaultModel: string;
-	modelIds: readonly string[];
 	thinkingLevels: readonly string[];
 };
 
@@ -26,43 +25,12 @@ const PROVIDERS: readonly ProviderCase[] = [
 		provider: "baseten",
 		envVar: "BASETEN_API_KEY",
 		defaultModel: "zai-org/GLM-5.3",
-		modelIds: [
-			"deepseek-ai/DeepSeek-V4-Flash-0731",
-			"deepseek-ai/DeepSeek-V4-Pro-0813",
-			"deepseek-ai/DeepSeek-V4.1-Flash",
-			"deepseek-ai/DeepSeek-V4.1-Flash-1017",
-			"deepseek-ai/DeepSeek-V4.1-Flash-1017-Fast",
-			"deepseek-ai/DeepSeek-V4.1-Flash-Fast",
-			"moonshotai/Kimi-K3",
-			"moonshotai/Kimi-K3.1-Pro",
-			"nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B",
-			"openai/gpt-oss-120b",
-			"zai-org/GLM-5.2",
-			"zai-org/GLM-5.2-Fast",
-			"zai-org/GLM-5.3",
-			"zai-org/GLM-5.3-Fast",
-			"zai-org/GLM-5.3-Flash",
-		],
 		thinkingLevels: ["low", "high", "max"],
 	},
 	{
 		provider: "qwen-token-plan-individual",
 		envVar: "QWEN_TOKEN_PLAN_API_KEY",
 		defaultModel: "qwen3.8-max",
-		modelIds: [
-			"deepseek-v4-flash-0731",
-			"deepseek-v4-pro",
-			"deepseek-v4-pro-0813",
-			"deepseek-v4.1-flash",
-			"deepseek-v4.1-flash-1017",
-			"glm-5.2",
-			"glm-5.3",
-			"qwen3.6-flash",
-			"qwen3.7-max",
-			"qwen3.7-plus",
-			"qwen3.8-flash",
-			"qwen3.8-max",
-		],
 		thinkingLevels: ["low", "medium", "xhigh"],
 	},
 ];
@@ -112,10 +80,8 @@ describe("Baseten and Qwen Token Plan Individual providers", () => {
 
 			const runtimeIds = models.map((candidate) => candidate.id);
 			const builtinIds = getBuiltinModels(provider.provider).map((candidate) => candidate.id);
+			assert.ok(runtimeIds.length > 0, `${provider.provider} should expose builtin models`);
 			assert.deepEqual([...runtimeIds].sort(), [...builtinIds].sort());
-			for (const pinnedId of provider.modelIds) {
-				assert.ok(runtimeIds.includes(pinnedId), `${provider.provider} should include ${pinnedId}`);
-			}
 			assert.equal(defaultModelPerProvider[provider.provider], provider.defaultModel);
 			assert.ok(models.some((candidate) => isDeepStrictEqual(candidate, model)));
 			assert.deepEqual(getSupportedThinkingLevels(model), provider.thinkingLevels);

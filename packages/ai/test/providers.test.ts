@@ -60,8 +60,9 @@ describe("builtin providers", () => {
 		expect(providers.length).toBe(builtinProviders().length);
 		expect(providers.map((p) => p.id)).toContain("anthropic");
 
-		const anthropic = models.getModel("anthropic", "claude-haiku-4-5");
-		expect(anthropic?.api).toBe("anthropic-messages");
+		const anthropicModels = models.getModels("anthropic");
+		expect(anthropicModels.length).toBeGreaterThan(0);
+		expect(anthropicModels.every((model) => model.api === "anthropic-messages")).toBe(true);
 
 		const all = models.getModels();
 		expect(all.length).toBeGreaterThan(500);
@@ -175,8 +176,7 @@ describe("builtin providers", () => {
 		expect(getSupportedThinkingLevels(publishedModel("google", "gemma-4-31b-it", ctx))).toEqual(["minimal", "high"]);
 	});
 
-	it("enables mid-conversation system messages only for verified models", () => {
-		const models = builtinModels();
+	it("enables mid-conversation system messages only for verified models", (ctx) => {
 		const supported = [
 			["moonshotai", "kimi-k2.6"],
 			["moonshotai", "kimi-k2.7-code"],
@@ -214,8 +214,10 @@ describe("builtin providers", () => {
 			fireworksMessagesModels.length,
 			"Expected fireworks catalog models using anthropic-messages for system-message compatibility coverage (#4548)",
 		).toBeGreaterThan(0);
+		for (const model of fireworksMessagesModels) {
+			expect(model, `${model.provider}/${model.id}`).not.toHaveProperty("compat.supportsMidConvoSystemMessages");
+		}
 		const unsupported = [
-			...fireworksMessagesModels.map((model) => [model.provider, model.id] as const),
 			["openai", "gpt-4.1"],
 			["openai", "gpt-5.2"],
 			["anthropic", "claude-sonnet-4-5"],
@@ -229,67 +231,66 @@ describe("builtin providers", () => {
 			["openrouter", "openai/gpt-5.6-terra:batch"],
 		] as const;
 		for (const [provider, modelId] of supported) {
-			expect(models.getModel(provider, modelId), `${provider}/${modelId}`).toHaveProperty(
+			expect(publishedModel(provider, modelId, ctx), `${provider}/${modelId}`).toHaveProperty(
 				"compat.supportsMidConvoSystemMessages",
 				true,
 			);
 		}
 		for (const [provider, modelId] of unsupported) {
-			expect(models.getModel(provider, modelId), `${provider}/${modelId}`).not.toHaveProperty(
+			expect(publishedModel(provider, modelId, ctx), `${provider}/${modelId}`).not.toHaveProperty(
 				"compat.supportsMidConvoSystemMessages",
 			);
 		}
 	});
 
-	it("routes proxied tool changes through verified transports only", () => {
-		const models = builtinModels();
+	it("routes proxied tool changes through verified transports only", (ctx) => {
 		for (const [provider, modelId] of [
 			["opencode", "gpt-5.6-terra"],
 			["github-copilot", "gpt-5.6-sol"],
 		] as const) {
 			// Proxies pass `additional_tools` through to OpenAI but are not verified for tool search.
-			expect(models.getModel(provider, modelId)?.compat, `${provider}/${modelId}`).toMatchObject({
+			const model = publishedModel(provider, modelId, ctx);
+			expect(model.compat, `${provider}/${modelId}`).toMatchObject({
 				supportsAdditionalTools: true,
 			});
-			expect(models.getModel(provider, modelId)?.compat, `${provider}/${modelId}`).not.toHaveProperty(
-				"supportsToolSearch",
-			);
+			expect(model.compat, `${provider}/${modelId}`).not.toHaveProperty("supportsToolSearch");
 		}
 		// Proxied Anthropic endpoints reject `tool_addition`/`tool_removal` blocks.
 		for (const [provider, modelId] of [
 			["opencode", "claude-opus-5"],
 			["github-copilot", "claude-opus-5.5"],
 		] as const) {
-			expect(models.getModel(provider, modelId)?.compat, `${provider}/${modelId}`).not.toHaveProperty(
+			expect(publishedModel(provider, modelId, ctx).compat, `${provider}/${modelId}`).not.toHaveProperty(
 				"supportsMidConvoToolChanges",
 			);
 		}
-		expect(models.getModel("anthropic", "claude-opus-5")?.compat).toMatchObject({
+		expect(publishedModel("anthropic", "claude-opus-5", ctx).compat).toMatchObject({
 			supportsMidConvoToolChanges: true,
 		});
 		// Kimi-style tool-bearing system messages survive Moonshot and OpenCode but not Copilot.
 		for (const provider of ["moonshotai", "moonshotai-cn", "opencode", "opencode-go"] as const) {
-			expect(models.getModel(provider, "kimi-k3")?.compat, provider).toMatchObject({
+			expect(publishedModel(provider, "kimi-k3", ctx).compat, provider).toMatchObject({
 				supportsMidConvoToolAdditions: true,
 			});
 		}
 		for (const provider of ["moonshotai", "moonshotai-cn"] as const) {
 			for (const modelId of ["kimi-k2.6", "kimi-k2.7-code", "kimi-k2.7-code-highspeed"] as const) {
-				expect(models.getModel(provider, modelId)?.compat, `${provider}/${modelId}`).not.toHaveProperty(
+				expect(publishedModel(provider, modelId, ctx).compat, `${provider}/${modelId}`).not.toHaveProperty(
 					"supportsMidConvoToolAdditions",
 				);
 			}
 		}
-		expect(models.getModel("github-copilot", "kimi-k3")?.compat).not.toHaveProperty("supportsMidConvoToolAdditions");
-		expect(models.getModel("openrouter", "openai/gpt-5.6-terra")?.compat).not.toHaveProperty(
+		expect(publishedModel("github-copilot", "kimi-k3", ctx).compat).not.toHaveProperty(
+			"supportsMidConvoToolAdditions",
+		);
+		expect(publishedModel("openrouter", "openai/gpt-5.6-terra", ctx).compat).not.toHaveProperty(
 			"supportsMidConvoToolAdditions",
 		);
 	});
 
-	it("uses official Kimi K3 pricing for Moonshot providers", () => {
-		const models = builtinModels();
-		for (const provider of ["moonshotai", "moonshotai-cn"]) {
-			expect(models.getModel(provider, "kimi-k3")?.cost).toEqual({
+	it("uses official Kimi K3 pricing for Moonshot providers", (ctx) => {
+		for (const provider of ["moonshotai", "moonshotai-cn"] as const) {
+			expect(publishedModel(provider, "kimi-k3", ctx).cost).toEqual({
 				input: 3,
 				output: 15,
 				cacheRead: 0.3,
@@ -298,15 +299,14 @@ describe("builtin providers", () => {
 		}
 	});
 
-	it("uses API-equivalent implied pricing for Kimi Coding subscription models", () => {
-		const models = builtinModels();
+	it("uses API-equivalent implied pricing for Kimi Coding subscription models", (ctx) => {
 		const expectedCosts = {
 			k3: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 0 },
 			"kimi-for-coding-highspeed": { input: 1.9, output: 8, cacheRead: 0.38, cacheWrite: 0 },
 		};
 
 		for (const [modelId, cost] of Object.entries(expectedCosts)) {
-			expect(models.getModel("kimi-coding", modelId)?.cost).toEqual(cost);
+			expect(publishedModel("kimi-coding", modelId, ctx).cost).toEqual(cost);
 		}
 	});
 

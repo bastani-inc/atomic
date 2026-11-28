@@ -51,8 +51,313 @@ function wrapLine(line) {
 	return parts;
 }
 
+const MAX_VT_CONTROL_STRING_LENGTH = 4096;
+
+function isControlStringIntroducer8Bit(code) {
+	return code === 0x90 || code === 0x98 || code === 0x9d || code === 0x9e || code === 0x9f;
+}
+
+function isControlStringIntroducer7Bit(code) {
+	return code === 0x50 || code === 0x58 || code === 0x5d || code === 0x5e || code === 0x5f;
+}
+
+function isControlStringTerminator(code) {
+	return code === 0x07 || code === 0x9c || code === 0x18 || code === 0x1a;
+}
+
+function isEscIntermediate(code) {
+	return code >= 0x20 && code <= 0x2f;
+}
+
+function isEscapeFinal(code) {
+	return (
+		code === 0x5c ||
+		(code >= 0x30 && code <= 0x39) ||
+		(code >= 0x41 && code <= 0x50) ||
+		(code >= 0x52 && code <= 0x54) ||
+		code === 0x5a ||
+		code === 0x63 ||
+		(code >= 0x66 && code <= 0x6e) ||
+		(code >= 0x71 && code <= 0x75) ||
+		code === 0x79 ||
+		code === 0x3c ||
+		code === 0x3d ||
+		code === 0x3e ||
+		code === 0x7e
+	);
+}
+
+function isCsiBody(code) {
+	return code >= 0x20 && code <= 0x3f;
+}
+
+function isCsiFinal(code) {
+	return code >= 0x40 && code <= 0x7e;
+}
+
+function isCsiRowBreakFinal(code) {
+	return code === 0x48 || code === 0x66 || code === 0x4a || code === 0x45;
+}
+
+function isEscInterFinal(code) {
+	return code >= 0x30 && code <= 0x7e;
+}
+
+function containsVtIntroducer(text) {
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code === 0x1b || code === 0x9b || isControlStringIntroducer8Bit(code)) return true;
+	}
+	return false;
+}
+
+function normalizeVtText(text) {
+	if (!containsVtIntroducer(text)) return text;
+	let vtState = 0;
+	let ctrlLen = 0;
+	let ctrlHighSurrogate = false;
+	let lineHadVt = false;
+	let lineHasContent = false;
+	let trailingSpaces = 0;
+	let skipNextLf = false;
+	let vtBlankCap = false;
+	let blankRun = 0;
+	let hasEmitted = false;
+	let output = "";
+	const len = text.length;
+
+	const endLineByNewline = (setSkipLf) => {
+		if (lineHadVt) {
+			const hadContent = lineHasContent;
+			const prevBlankRun = blankRun;
+			lineHadVt = false;
+			lineHasContent = false;
+			trailingSpaces = 0;
+			skipNextLf = setSkipLf;
+			vtBlankCap = true;
+			if (hadContent) {
+				blankRun = 0;
+				hasEmitted = true;
+				return "\\n";
+			}
+			if (prevBlankRun === 0) {
+				blankRun = 1;
+				hasEmitted = true;
+				return "\\n";
+			}
+			return "";
+		}
+		const spaces = trailingSpaces;
+		const effContent = lineHasContent || spaces > 0;
+		lineHadVt = false;
+		lineHasContent = false;
+		trailingSpaces = 0;
+		skipNextLf = setSkipLf;
+		if (effContent) {
+			vtBlankCap = false;
+			blankRun = 0;
+			hasEmitted = true;
+			return spaces > 0 ? " ".repeat(spaces) + "\\n" : "\\n";
+		}
+		if (vtBlankCap) {
+			if (blankRun === 0) {
+				blankRun = 1;
+				hasEmitted = true;
+				return "\\n";
+			}
+			return "";
+		}
+		vtBlankCap = false;
+		blankRun = 1;
+		hasEmitted = true;
+		return "\\n";
+	};
+
+	const endLineByCsiRow = () => {
+		const hadContent = lineHasContent;
+		vtState = 0;
+		lineHadVt = true;
+		lineHasContent = false;
+		trailingSpaces = 0;
+		vtBlankCap = true;
+		if (hadContent) {
+			blankRun = 0;
+			hasEmitted = true;
+			return "\\n";
+		}
+		if (hasEmitted && blankRun === 0) {
+			blankRun = 1;
+			return "\\n";
+		}
+		return "";
+	};
+
+	const stepGround = (code, index) => {
+		vtState = 0;
+		if (code === 0x1b) {
+			vtState = 1;
+			lineHadVt = true;
+			return "";
+		}
+		if (code === 0x9b) {
+			vtState = 3;
+			lineHadVt = true;
+			return "";
+		}
+		if (isControlStringIntroducer8Bit(code)) {
+			vtState = 4;
+			ctrlLen = 0;
+			ctrlHighSurrogate = false;
+			lineHadVt = true;
+			return "";
+		}
+		if (code === 0x0a) return endLineByNewline(false);
+		if (code === 0x0d) {
+			if (lineHadVt) return endLineByNewline(true);
+			const prefix = trailingSpaces > 0 ? " ".repeat(trailingSpaces) : "";
+			trailingSpaces = 0;
+			lineHasContent = true;
+			hasEmitted = true;
+			blankRun = 0;
+			return prefix + "\\r";
+		}
+		if (code === 0x20) {
+			trailingSpaces++;
+			return "";
+		}
+		const prefix = trailingSpaces > 0 ? " ".repeat(trailingSpaces) : "";
+		trailingSpaces = 0;
+		lineHasContent = true;
+		hasEmitted = true;
+		blankRun = 0;
+		return prefix + text[index];
+	};
+
+	const stepEscape = (code, index) => {
+		if (code === 0x5b) {
+			vtState = 3;
+			return "";
+		}
+		if (isControlStringIntroducer7Bit(code)) {
+			vtState = 4;
+			ctrlLen = 0;
+			ctrlHighSurrogate = false;
+			return "";
+		}
+		if (isEscIntermediate(code)) {
+			vtState = 2;
+			return "";
+		}
+		if (isEscapeFinal(code)) {
+			vtState = 0;
+			return "";
+		}
+		return stepGround(code, index);
+	};
+
+	for (let i = 0; i < len; i++) {
+		const code = text.charCodeAt(i);
+		if (vtState === 0) {
+			if (skipNextLf) {
+				skipNextLf = false;
+				if (code === 0x0a) continue;
+			}
+			if (
+				code !== 0x1b &&
+				code !== 0x9b &&
+				!isControlStringIntroducer8Bit(code) &&
+				code !== 0x20 &&
+				code !== 0x0a &&
+				code !== 0x0d
+			) {
+				if (trailingSpaces > 0) {
+					output += " ".repeat(trailingSpaces);
+					trailingSpaces = 0;
+				}
+				const runStart = i;
+				let j = i + 1;
+				while (j < len) {
+					const next = text.charCodeAt(j);
+					if (
+						next === 0x1b ||
+						next === 0x9b ||
+						isControlStringIntroducer8Bit(next) ||
+						next === 0x20 ||
+						next === 0x0a ||
+						next === 0x0d
+					)
+						break;
+					j++;
+				}
+				output += text.slice(runStart, j);
+				lineHasContent = true;
+				hasEmitted = true;
+				blankRun = 0;
+				i = j - 1;
+				continue;
+			}
+			output += stepGround(code, i);
+			continue;
+		}
+		switch (vtState) {
+			case 1:
+				output += stepEscape(code, i);
+				break;
+			case 2:
+				if (isEscIntermediate(code)) break;
+				if (isEscInterFinal(code)) vtState = 0;
+				else output += stepGround(code, i);
+				break;
+			case 3:
+				if (isCsiBody(code)) break;
+				if (isCsiRowBreakFinal(code)) output += endLineByCsiRow();
+				else if (isCsiFinal(code)) vtState = 0;
+				else output += stepGround(code, i);
+				break;
+			case 4:
+				if (isControlStringTerminator(code)) {
+					vtState = 0;
+					ctrlLen = 0;
+					ctrlHighSurrogate = false;
+				} else if (code === 0x1b) {
+					vtState = 5;
+				} else if (ctrlLen >= MAX_VT_CONTROL_STRING_LENGTH) {
+					if (ctrlHighSurrogate && code >= 0xdc00 && code <= 0xdfff) {
+						ctrlHighSurrogate = false;
+					} else {
+						ctrlLen = 0;
+						ctrlHighSurrogate = false;
+						output += stepGround(code, i);
+					}
+				} else {
+					ctrlLen++;
+					ctrlHighSurrogate = code >= 0xd800 && code <= 0xdbff;
+				}
+				break;
+			case 5:
+				if (code === 0x5c) {
+					vtState = 0;
+					ctrlLen = 0;
+					ctrlHighSurrogate = false;
+				} else {
+					ctrlLen = 0;
+					ctrlHighSurrogate = false;
+					vtState = 1;
+					output += stepEscape(code, i);
+				}
+				break;
+		}
+	}
+	if (!lineHadVt && trailingSpaces > 0) output += " ".repeat(trailingSpaces);
+	return output;
+}
+
 function textLines(text) {
 	return String(text ?? "").split("\\n").flatMap(wrapLine);
+}
+
+function sanitizedTextLines(text) {
+	return textLines(normalizeVtText(String(text ?? "")));
 }
 
 function timestamp(value) {
@@ -139,13 +444,14 @@ function classify(entry, previewChars) {
 	}
 }
 
-function contentLines(content) {
-	if (typeof content === "string") return textLines(content);
+function contentLines(content, sanitize = false) {
+	const toLines = sanitize ? sanitizedTextLines : textLines;
+	if (typeof content === "string") return toLines(content);
 	if (!Array.isArray(content)) return [];
 	const lines = [];
 	for (const block of content) {
 		if (!block) continue;
-		if (block.type === "text" && typeof block.text === "string") lines.push(...textLines(block.text));
+		if (block.type === "text" && typeof block.text === "string") lines.push(...toLines(block.text));
 		else if (block.type === "toolCall")
 			lines.push(...wrapLine("[tool call] " + (block.name ?? "unknown") + " " + JSON.stringify(block.arguments ?? {})));
 		else if (block.type === "image") lines.push("[image]");
@@ -164,11 +470,11 @@ function entryLines(entry) {
 				case "assistant":
 					return [...heading("assistant"), ...contentLines(message.content)];
 				case "toolResult":
-					return [...heading("tool result " + message.toolName), ...contentLines(message.content)];
+					return [...heading("tool result " + message.toolName), ...contentLines(message.content, true)];
 				case "bashExecution":
-					return [...heading("bash"), ...textLines("$ " + message.command), ...textLines(message.output)];
+					return [...heading("bash"), ...textLines("$ " + message.command), ...sanitizedTextLines(message.output)];
 				case "custom":
-					return [...heading("custom " + message.customType), ...contentLines(message.content)];
+					return [...heading("custom " + message.customType), ...contentLines(message.content, true)];
 				case "branchSummary":
 					return [...heading("branch summary"), ...textLines(message.summary)];
 				default:
@@ -176,7 +482,7 @@ function entryLines(entry) {
 			}
 		}
 		case "custom_message":
-			return [...heading("custom " + entry.customType), ...contentLines(entry.content)];
+			return [...heading("custom " + entry.customType), ...contentLines(entry.content, true)];
 		case "compaction":
 		case "branch_summary":
 		case "session_summary":

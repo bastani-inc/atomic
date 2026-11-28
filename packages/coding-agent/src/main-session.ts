@@ -44,6 +44,7 @@ import {
 import type { DefaultProjectTrust, SettingsManager } from "./core/settings-manager.ts";
 import { type StorageSelection, storageSelectionKey } from "./core/storage/provider.js";
 import { observeHistoryLoads } from "./core/storage/session/history-load-observer.ts";
+import { findMostRecentResumable } from "./core/storage/session/session-summary.js";
 import type { SessionStore } from "./core/storage/session/types.js";
 import type { ProjectTrustStore } from "./core/trust-manager.ts";
 import type { AppMode } from "./main-app-mode.ts";
@@ -503,7 +504,7 @@ async function createSessionManagerWithStore(
 	}
 
 	if (parsed.continue) {
-		const recent = await store.findMostRecent({ cwd: resolvePath(cwd) });
+		const recent = await findMostRecentResumable(store, { cwd: resolvePath(cwd) });
 		return recent
 			? SessionManager.open(store, recent.id, undefined, { history: "tail" })
 			: createProvisionalSession(store, cwd);

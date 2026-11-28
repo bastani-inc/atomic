@@ -37,6 +37,11 @@ function startInteractiveEngine(options: InteractiveEngineStartOptions, holdOutp
 	let isolatedRuntime: IsolatedInteractiveRuntime | undefined;
 	const pendingDiagnostics: ActivityWatchdogDiagnostic[] = [];
 	let callbackActive = false;
+	const storedHeaderCwd = options.sessionManager.getHeader()?.cwd;
+	const sessionCwdOverride =
+		storedHeaderCwd !== undefined && storedHeaderCwd !== options.sessionManager.getCwd()
+			? options.sessionManager.getCwd()
+			: undefined;
 	const client = new RpcClient({
 		...interactiveEngineClientOptions(options.sessionManager.getCwd()),
 		args: buildInteractiveEngineArgs(options.parsed, options.sessionManager, options.resources),
@@ -54,6 +59,7 @@ function startInteractiveEngine(options: InteractiveEngineStartOptions, holdOutp
 			...(options.sessionManager.isPersisted() && options.sessionManager.startedSession()
 				? { startedSessionId: options.sessionManager.getSessionId() }
 				: {}),
+			...(sessionCwdOverride !== undefined ? { sessionCwdOverride } : {}),
 			...(options.startupExtensionCheck ? { startupExtensionCheck: options.startupExtensionCheck } : {}),
 		},
 	});

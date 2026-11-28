@@ -340,6 +340,21 @@ async function listWorktrees(repository: OpenRepository): Promise<ListedWorktree
 	return worktrees;
 }
 
+function branchRefLockPath(commonDir: string, branch: string): string | undefined {
+	const parts = branch.split("/");
+	if (
+		parts.length === 0 ||
+		parts.some((part) => part === "" || part === "." || part === ".." || part.includes("\\"))
+	) {
+		return undefined;
+	}
+	const headsDir = join(commonDir, "refs", "heads");
+	const lockPath = `${join(headsDir, ...parts)}.lock`;
+	const inside = relative(headsDir, lockPath);
+	if (inside === "" || inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)) return undefined;
+	return lockPath;
+}
+
 /**
  * Check out `branch` at `path`. A store's local branch follows the remote: it starts from `origin/<branch>`, is
  * fast-forwarded when the remote is ahead, and is kept when it holds commits the remote lacks; a branch that diverged
@@ -356,6 +371,22 @@ async function checkoutBranch(
 ): Promise<void> {
 	const local = await commitOf(repository, `refs/heads/${branch}`);
 	const remote = await commitOf(repository, `refs/remotes/origin/${branch}`);
+	const refLock = branchRefLockPath(repository.commonDir, branch);
+	const withOwnRefLockCleanup = async (run: () => Promise<unknown>): Promise<void> => {
+		const hadRefLock = refLock !== undefined && (await pathExists(refLock));
+		try {
+			await run();
+		} catch (error) {
+			if (refLock !== undefined && !hadRefLock) {
+				const cleanupCause = await rm(refLock, { force: true }).then(
+					() => undefined,
+					(cause: unknown) => cause,
+				);
+				throw attachCleanupCause(error, cleanupCause);
+			}
+			throw error;
+		}
+	};
 	const add = async (args: readonly string[]) => {
 		await beforeAdd();
 		return runWorkspaceGit({
@@ -366,12 +397,13 @@ async function checkoutBranch(
 		});
 	};
 	if (local === undefined) {
-		await add(["-b", branch, path, remote ?? (await missingBranchStart())]);
+		const startPoint = remote ?? (await missingBranchStart());
+		await withOwnRefLockCleanup(() => add(["-b", branch, path, startPoint]));
 		return;
 	}
 	if (repository.spec.kind === "remote" && remote !== undefined && remote !== local) {
 		if (await isAncestor(repository, local, remote))
-			await git(repository.root, ["branch", "--force", branch, remote], "worktree-add");
+			await withOwnRefLockCleanup(() => git(repository.root, ["branch", "--force", branch, remote], "worktree-add"));
 		else if (!(await isAncestor(repository, remote, local)))
 			throw new WorkspaceBindingError({
 				code: "drift",
@@ -509,6 +541,7 @@ async function recordAdder(record: string, pid: number): Promise<void> {
 		}
 		await rename(staging, record);
 	} catch (error) {
+		await rm(staging, { force: true }).catch(() => {});
 		throw unrecordedAdder(record, error);
 	}
 }
@@ -681,22 +714,35 @@ async function addWorktree(
 ): Promise<void> {
 	for (let probe = 1; ; probe++) {
 		const busy = await withRepositoryLock(repository.commonDir, async () => {
+			const record = worktreeAdderRecord(repository.commonDir, path);
 			const adder = await runningAddition(repository, path);
 			const state = await worktreeState(repository, path);
 			if (adder !== undefined) return { fields: incompleteFields(repository, repo, path, branch, state), adder };
 			if (state.kind === "complete") return undefined;
 			if (state.kind === "unsettled" && !(isAtomicWorktreePath(path) && (await isEmptyDirectory(path))))
 				return undefined;
+			const recordedAdder = await readState(record).catch(() => undefined);
+			const hadDeadAdderRecord =
+				typeof recordedAdder === "string" &&
+				recordedAdder !== "directory" &&
+				parseAdder(recordedAdder) !== undefined;
+			const interruptedAtomicAdd =
+				(state.kind === "interrupted" && state.marker === WORKTREE_ADDING_REASON) || hadDeadAdderRecord;
 			if (state.kind === "interrupted" || state.kind === "orphaned") {
 				const running = await removeIncompleteWorktree(repository, repo, path, branch, state);
 				if (running !== undefined) return running;
+			}
+			if (interruptedAtomicAdd) {
+				const refLock = branchRefLockPath(repository.commonDir, branch);
+				if (refLock !== undefined && (await commitOf(repository, `refs/heads/${branch}`)) === undefined) {
+					await filesystem("remove stale branch ref lock", refLock, () => rm(refLock, { force: true }));
+				}
 			}
 			if (repository.spec.kind === "remote" && repository.fresh !== true)
 				await git(repository.root, ["fetch", "--prune", "origin"], "fetch");
 			await steps.prepare?.();
 			await git(repository.root, ["worktree", "prune"], "worktree-add");
 			// A failed addition keeps its record: its git has exited, so a later bind sees the adder gone and repairs it.
-			const record = worktreeAdderRecord(repository.commonDir, path);
 			await checkoutBranch(
 				repository,
 				repo,

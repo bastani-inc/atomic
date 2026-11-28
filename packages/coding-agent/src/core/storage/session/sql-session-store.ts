@@ -111,6 +111,8 @@ import {
 import { SqlSessionSearchIndex, yieldTurn } from "./session-search-index.js";
 import {
 	applySessionSummaryEntries,
+	isBetterMostRecentCandidate,
+	markPreferResumableSupported,
 	materializeSessionSummaryMetadata,
 	type SessionSummaryState,
 	type SessionSummaryText,
@@ -912,6 +914,7 @@ export class SqlSessionStore implements SessionStore {
 		});
 		this.forkStagingTable = renderStorageIdentifiers("sessions", SESSION_FORK_STAGING_TABLES, prefix).forkStaging;
 		this.forkTables = sessionForkTables(prefix);
+		markPreferResumableSupported(this);
 	}
 
 	/** Bind an existing transcript for the storage search command. No schema setup, markers or search index. */
@@ -4144,11 +4147,16 @@ $grant$`);
 	async findMostRecent(query: {
 		readonly cwd: string;
 		readonly includeInternal?: boolean;
+		readonly preferResumable?: boolean;
 	}): Promise<SessionSummary | undefined> {
 		this.assertOpen();
 		if (query.cwd.includes("\0")) throw new StorageInvalidTextError(0);
 		const scope = await this.scopeOf(query, false, true);
 		if (scope === undefined) return undefined;
+		const preferResumable = query.preferResumable === true;
+		const resumableOrder = preferResumable
+			? "CASE WHEN message_count > 0 OR has_name = 1 OR summary IS NOT NULL THEN 0 ELSE 1 END ASC, "
+			: "";
 		const order = this.dialect.rowOrder();
 		const pg = this.dialect.name === "postgres";
 		const iso = "####-##-##T##:##:##.###Z".replaceAll("#", "[0-9]");
@@ -4180,7 +4188,7 @@ $grant$`);
 				), ranked AS (
 					SELECT ${LISTING_COLUMNS}, ord,
 						min(is_canonical) OVER () AS canonical_all,
-						row_number() OVER (ORDER BY modified_at${this.dialect.byteOrderCollation} DESC, ord ASC) AS rank
+						row_number() OVER (ORDER BY ${resumableOrder}modified_at${this.dialect.byteOrderCollation} DESC, ord ASC) AS rank
 					FROM matched
 				), winner AS MATERIALIZED (
 					SELECT ${LISTING_COLUMNS}, canonical_all FROM ranked WHERE rank = 1
@@ -4215,8 +4223,12 @@ $grant$`);
 			break;
 		}
 		let latest: SessionSummary | undefined;
-		for await (const summary of this.list({ ...query, withoutSearchText: true })) {
-			if (!latest || Date.parse(summary.modifiedAt) > Date.parse(latest.modifiedAt)) latest = summary;
+		for await (const summary of this.list({
+			cwd: query.cwd,
+			includeInternal: query.includeInternal,
+			withoutSearchText: true,
+		})) {
+			if (isBetterMostRecentCandidate(summary, latest, preferResumable)) latest = summary;
 		}
 		if (latest === undefined) return undefined;
 		const [hydrated] = await this.readSummaries("id = ?", [latest.id]);
