@@ -227,36 +227,36 @@ atomic --tools read,search,find,ls -p "Review the code"
 
 ## Package commands
 
+Use these commands to manage [Atomic packages](/packages), such as extensions and skills. To remove Atomic itself, see [Uninstall](/getting-started/installation#uninstall).
+
 ```bash
-atomic install <source> [-l|--local] [-a|-na]     # Install package (-l/--local for project-local)
-atomic remove <source> [-l|--local] [-a|-na]      # Remove package
-atomic uninstall <source> [-l|--local] [-a|-na]   # Alias for remove
-atomic update [source|self|atomic] [-a|-na]       # Update Atomic only, or one package source
-atomic update --all                               # Update Atomic and packages; reconcile pinned git refs
-atomic update --extensions                        # Update packages only; reconcile pinned git refs
-atomic update --models                            # Force-refresh authenticated provider model catalogs (15s timeout)
-atomic update --self                              # Update Atomic only
-atomic update --force                             # Reinstall Atomic even if the current version is latest
-atomic update --version <release>                 # Install an exact release from an archive
-atomic update --prerelease                        # Include prereleases when updating an archive install
-atomic update --extension <src>                   # Update one package (can be passed only once)
-atomic list [-a|-na]                              # List installed packages
-atomic config [-l|--local] [-a|-na]               # Open resource TUI (-l/--local starts in project settings)
+atomic install <source>          # Install a package
+atomic remove <source>           # Remove a package (uninstall is an alias)
+atomic list                      # List installed packages
+atomic config                    # Choose which resources to use
 ```
 
-These commands manage Atomic packages, and `atomic update` updates the Atomic CLI installation. To uninstall Atomic itself, see [Uninstall](/getting-started/installation#uninstall).
+Use `--local` (`-l`) with `install` or `remove` to change only this project's packages, or with `config` to open project settings first. Package commands ask whether to trust an untrusted project's settings when run in an interactive terminal and the project has settings that require trust. Pass `--approve` (`-a`) to trust them for the command or `--no-approve` (`-na`) to ignore them. `install --local`, `remove --local`, and `config --local` exit `1` if the project is not trusted.
 
-- **Project trust:** All package commands (including `atomic update`, `atomic list`, and `atomic config`) resolve project trust and accept `--approve` (`-a`) and `--no-approve` (`-na`). On an interactive TTY in an untrusted project with local trust inputs, they prompt for project trust. `atomic config -l`, `atomic install <src> -l`, and `atomic remove <src> -l` exit `1` in untrusted projects unless `--approve` is passed or the project is already trusted.
-- **Update targets and constraints:**
-  - Running bare `atomic update` updates Atomic only and prints a note that extensions were skipped (`Run atomic update --extensions to update extensions`).
-  - Passing both `--self` and `--extensions` behaves like `--all`.
-  - `--all` and `--models` cannot be combined with other update targets or a positional source, and `--extension` can be passed only once.
-  - For [release archive installs](/getting-started/installation#update-a-release-archive-install), `atomic update` checks for the latest stable release by default. Use `--version <release>` or `--prerelease` with an update that includes Atomic itself. Atomic verifies the archive before making it active. Running sessions keep using the old version; restart them (for example with `atomic -r`) to use the new one.
-  - On Windows, built-in self-update supports release archive, `npm`, and `pnpm` installs. For other install methods, use the tool that installed Atomic or [configure a custom update command](#custom-update-command).
-- **Intercom broker upgrade:** After updating a release archive install, Atomic runs the new binary's [`atomic intercom upgrade`](#intercom-commands). For package-manager or custom updates, it checks the version on `PATH` before doing so. A failed broker upgrade prints a warning without failing the update.
-- **Model catalog refresh (`atomic update --models`):** Refreshes configured provider catalogs (15-second total timeout) without updating packages. Built-in catalogs do not refresh your provider login. Account-specific catalogs still need valid credentials; if an OAuth refresh fails, the command warns with `atomic auth login <provider>` and continues refreshing other catalogs. Other failures, such as a network error, exit nonzero.
+### Update Atomic and packages
 
-See [Atomic packages](/packages) for package sources and security notes.
+Run `atomic update` to update Atomic itself. It prints a reminder that it didn't update any packages. Use `atomic --version` afterward to check which version new sessions will use.
+
+| Command | What it updates |
+| --- | --- |
+| `atomic update` or `atomic update --self` | Atomic only. `atomic update self` and `atomic update atomic` also work. |
+| `atomic update --extensions` | All installed packages. A Git package pinned to a branch, tag, or commit is updated to that reference, not to a different one. |
+| `atomic update --all` | Atomic and all installed packages. |
+| `atomic update <source>` or `atomic update --extension <source>` | One installed package. Use the source shown by `atomic list`. |
+| `atomic update --models` | The list of models available from configured providers. It doesn't update Atomic or packages. |
+
+`--all` and `--models` each select what to update on their own. Passing `--self` and `--extensions` together is the same as `--all`. Pass `--extension` only once.
+
+When updating Atomic itself, add `--force` to reinstall even if you're already on the selected version. For [release archive installs](/getting-started/installation#update-a-release-archive-install), add `--version <release>` to install an exact version or `--prerelease` to include prereleases. Use only one of these two options. Exit and resume any open sessions to use the new version.
+
+On Windows, `atomic update` supports release archive, npm, and pnpm installs. For other Windows installs, use the tool that installed Atomic or [configure a custom update command](#custom-update-command). If the update warns about Intercom, see [Updating while Intercom is running](/getting-started/installation#updating-while-intercom-is-running).
+
+`atomic update --models` has 15 seconds to refresh the lists. If it asks you to sign in again, run `atomic auth login <provider>` with the provider name from the warning and retry. Atomic continues refreshing other providers when one login expires. Other failures, such as a network error, return a nonzero exit status.
 
 ### Custom update command
 

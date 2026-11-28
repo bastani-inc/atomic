@@ -185,7 +185,7 @@ Subagents receive their assigned skills with the same `skill://` addresses and r
 
 Save a routine as a skill when you want to repeat the same steps. For a one-off job, ask in chat instead. A workflow skill can tell the main session to use codemode for short tool calls and subagents for separate background jobs, but it doesn't grant tools or permissions.
 
-For example, put this in `.atomic/skills/review-guide/SKILL.md`:
+In a [trusted project](/security#project-trust), save this example as `.atomic/skills/review-guide/SKILL.md`:
 
 ```markdown
 ---
@@ -201,7 +201,7 @@ Take the path to the installation guide as input. Ask if no path was given.
    could not finish, name the missing platform instead of calling it verified.
 ```
 
-Run `/reload`, then `/skill:review-guide docs/install.md`. If the work is interrupted, open the original chat and check `/tasks` before retrying; a subagent might still be running. See [Orchestration](/orchestration) for the full launch and recovery examples.
+Run `/reload`, then `/skill:review-guide docs/install.md`. Replace `docs/install.md` with the guide you want reviewed. If the work is interrupted, open the original chat and check `/tasks` before retrying. A subagent may still be running. See [Orchestration](/orchestration) for launch and recovery examples.
 
 Ask `/skill:workflow` to help design a workflow like this, explain how the parts fit together, or [convert an older workflow file or removed built-in](/orchestration/migrating-workflows).
 

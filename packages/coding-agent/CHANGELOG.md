@@ -8,13 +8,13 @@
 
 ### Changed
 
-- `edit` can apply a unique match when a block differs only in indentation, and re-indents the replacement to fit the file. When it finds no match, it reports the closest lines and what differs ([#6844](https://github.com/bastani-inc/atomic/issues/6844)).
+- `edit` can replace a block that differs only in indentation if it matches in one place. The replacement follows the file's indentation. If there is no match, `edit` shows the closest lines and what differs ([#6844](https://github.com/bastani-inc/atomic/issues/6844)).
 
 ### Fixed
 
-- `atomic update` now updates release archive installs in place on macOS, Linux, and Windows. It verifies the download before switching versions and checks the active binary before reporting success. Running sessions stay on the old version until restart, and you can choose a release or opt into prereleases ([#6841](https://github.com/bastani-inc/atomic/issues/6841)).
-- Model retries and fallbacks wait for the previous attempt to finish, so chat no longer switches to a backup model and ends the turn without asking it for a reply ([#6846](https://github.com/bastani-inc/atomic/issues/6846)).
-- Subscription usage still shows how much you’ve used when a provider reports an invalid window length. Atomic leaves the length unknown instead of showing an infinite duration ([#6849](https://github.com/bastani-inc/atomic/issues/6849)).
+- If you installed Atomic with the release archive installer, `atomic update` can now update it on macOS, Linux, and Windows. Atomic checks the download and confirms that the new version starts before reporting success. You can choose an exact release or try a prerelease. Open sessions use the old version until you restart them ([#6841](https://github.com/bastani-inc/atomic/issues/6841), [#6853](https://github.com/bastani-inc/atomic/pull/6853)).
+- If a model request fails and Atomic switches to a backup model, it now asks that model for a reply instead of ending the turn without one ([#6846](https://github.com/bastani-inc/atomic/issues/6846)).
+- Subscription usage still shows the percentage used when a provider reports an invalid window length. Atomic leaves the length unknown instead of showing an infinite duration ([#6849](https://github.com/bastani-inc/atomic/issues/6849)).
 
 ## [0.10.18] - 2026-11-28
 

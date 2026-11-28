@@ -131,12 +131,28 @@ Health checks verify that `current` points to the target version inside the inst
 
 ### Update a release archive install
 
-If you installed Atomic with the script above, run `atomic update` to get the latest stable release. Atomic checks the download against `SHA256SUMS` before switching to it. If the download fails or the update stops before the switch, the old version remains available. Atomic keeps older releases on disk so running sessions can keep using them. Restart those sessions to use the new version.
+If you installed Atomic with the script above, run this in your terminal to get the latest stable release without reinstalling by hand:
 
-- Run `atomic update --all` to update Atomic and your installed packages.
-- Run `atomic update --prerelease` to include prereleases, or `atomic update --version <release>` to choose an exact stable or prerelease version.
-- If an older Atomic doesn't support this update command yet, a chosen release doesn't support self-update, or you unpacked the archive yourself, use the installer above. For an install managed by another tool, use that tool or [configure a custom update command](/reference/cli#custom-update-command).
-- If the install directory isn't writable, update it using the account that manages that directory.
+```bash
+atomic update
+atomic --version
+```
+
+A successful update prints a line like `Updated atomic from 0.10.19-alpha.1 to 0.10.19`. The second command prints the version new sessions will use. Open sessions stay on the old version. To reopen your most recent session in this project with the new version, exit Atomic and run `atomic --continue` from the project directory.
+
+| To | Run |
+| --- | --- |
+| Update Atomic and your installed packages | `atomic update --all` |
+| Include prereleases, which are previews of upcoming stable versions | `atomic update --prerelease` |
+| Install a particular release | `atomic update --version 0.10.19-alpha.1`. Use any [published version](https://github.com/bastani-inc/atomic/releases) without a `v` prefix. |
+
+Running `atomic update` without a version won't downgrade a prerelease to an older stable release. To switch back, pass the stable version explicitly.
+
+- If the download fails, Atomic keeps the current version. Check your connection and try again. If Atomic keeps reporting a checksum mismatch, report the error and the release you tried to install.
+- If the update can't confirm the new version, try `atomic update` again. If `atomic` no longer starts or the update fails again, rerun the [release archive installer](#release-archive).
+- If Atomic says the install directory isn't writable, run the update as the account that owns the installation.
+- If an update succeeds but `atomic --version` still shows the older version in a new terminal, check which command your shell is using. Run `command -v atomic` on macOS or Linux, or `Get-Command atomic` in PowerShell. Put the updated installation's launcher directory first on `PATH`.
+- If your current or requested version doesn't support archive updates, or you unpacked the archive by hand, rerun the [installer](#release-archive). If another tool installed Atomic, use that tool or [configure a custom update command](/reference/cli#custom-update-command).
 
 ### Alpine and musl Linux archives
 
@@ -196,12 +212,9 @@ Run Linux package-manager commands as root. See [git-scm.com/downloads](https://
 
 ## Updating while Intercom is running
 
-Sessions on one machine share a single [Intercom](/intercom) broker process. Both the release-archive installers and `atomic update` finish by running `atomic intercom upgrade` with the newly installed binary:
+[Intercom](/intercom) lets Atomic sessions exchange messages. The release archive installer and `atomic update` normally update Intercom too. If sessions are connected, the update leaves them running. The next session you start with the new version takes over.
 
-- If no sessions are connected, the older broker stops and the next session starts the new one.
-- If sessions are still connected, they are not interrupted; the next session launched on the new version takes over the broker.
-
-You can run `atomic intercom upgrade` manually at any time (it is idempotent), and you should run it after upgrading directly via a package manager such as `npm install -g @bastani/atomic`. Pinning an older release without `atomic intercom upgrade` skips this step silently; `atomic update` skips it with a note if `atomic` on `PATH` points to a different binary than the one updated.
+If the update warns that it couldn't update Intercom, check `atomic --version` in a new terminal. If it shows the version you just installed, run `atomic intercom upgrade`. Run the same command if you updated Atomic directly with a package manager.
 
 <Accordion title="Upgrading on Windows from 0.10.4 or earlier">
 
@@ -223,7 +236,7 @@ Earlier Intercom brokers (0.10.4 and earlier) locked files inside the npm instal
     Delete `~/.local/share/atomic` and `~/.local/bin/atomic` (or your custom `ATOMIC_INSTALL_DIR` and `ATOMIC_BIN_DIR` launcher).
   </Tab>
   <Tab title="Windows archive">
-    Delete `%LOCALAPPDATA%\atomic`. If you set `ATOMIC_BIN_DIR`, also remove `atomic.cmd`, the `atomic-current` junction, and any `.atomic-` junctions with six hexadecimal characters at the end from that directory, then remove it from User `PATH`.
+    Delete the Atomic install folder. By default it is `%LOCALAPPDATA%\atomic`. If you set `ATOMIC_BIN_DIR` to a separate folder, remove `atomic.cmd`, the `atomic-current` folder link, and any Atomic update folder links named like `.atomic-a1b2c3` from that folder. Remove the folder from your user `PATH` only if no other commands use it.
   </Tab>
 </Tabs>
 

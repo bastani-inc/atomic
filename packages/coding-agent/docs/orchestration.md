@@ -4,7 +4,7 @@ sidebarTitle: "Orchestrate multi-step work"
 description: "Delegate multi-step work in plain language or codemode scripts, handle background results as they settle, and recover cleanly after interruptions."
 ---
 
-Give Atomic a goal, how to verify completion, and any limits on edits, cost, or time. You do not need to write JavaScript to split work across agents — describe the work in plain language and your main session decides whether to answer directly, run checks in [codemode](/codemode), or split work across [subagents](/subagents):
+Give Atomic a goal, a way to check the result, and any limits on edits, cost, or time. Describe the work in plain language. Atomic can answer directly, run checks in [codemode](/codemode), or give separate jobs to [subagents](/subagents).
 
 ```text
 Review the installation guide for Linux and Windows. Give each platform to a separate read-only subagent. Check disputed commands against the CLI, then report discrepancies by platform. Do not edit files.
@@ -39,7 +39,7 @@ store("guide-review", launch.tasks);
 return launch.tasks;
 ```
 
-Example `launch.tasks` output:
+The launch result looks like this:
 
 ```json
 [
@@ -48,7 +48,12 @@ Example `launch.tasks` output:
 ]
 ```
 
-- **Launch, not completion.** `await` resolves as soon as subagents start (`"admitted"`), queue (`"queued"`), or fail validation (`"refused"` with `reason`). Your main session can keep working or end its turn while completion notices deliver results automatically. Inspect live progress anytime in `/tasks` or the agent panel ([Manage background tasks](/background-tasks)).
+- `agent` is the role assigned to the job. `state` tells you whether it started (`admitted`), is waiting to start (`queued`), or was rejected (`refused`). A rejected launch includes a `reason`.
+- `taskId` identifies the job in `/tasks` and lets a script wait for its result.
+- `childId` identifies the subagent session. Use it to pause, stop, or resume the session, including after reopening the main session.
+- `intercomTarget` is the address to use if another session needs to message this subagent.
+
+The launch result does not tell you whether a job succeeded. Look for its completion notice or check `/tasks` or the [agent panel](/background-tasks#the-agent-panel).
 - **Explicit parallel batches.** Separate `tools.subagent()` calls inside one script are not merged automatically; pass `tasks: [...]` to launch a parallel batch.
 - **Explicit wait.** When a later step depends on a result immediately, wait on the existing task ID instead of launching a duplicate. The `// @options` comment sets per-script [codemode options](/codemode) such as `timeout_ms`:
 
@@ -60,9 +65,9 @@ return await tools.subagent({ action: "wait", id: task.taskId, budgetMs: 2000 })
 ```
 
   In codemode, always pass `id` (passing `runId` is rejected), pass a non-negative integer for `budgetMs` (defaults to `30000` ms even when a host configures unlimited foreground waits), and note that `pause` and `quit` stops both report `result.status: "paused"`.
-- **Cancellation and evidence.** Hitting `budgetMs`, returning early, or timing out the script never stops already-launched subagents; call `tools.subagent({ action: "quit", id: childId })` to stop one. Treat settled results and real verification output — never launch receipts — as evidence.
+- **Stopping a subagent.** Ending a wait or timing out a script leaves a launched subagent running. Use `tools.subagent({ action: "quit", id: childId })` to stop it. Verify completed work with the result and your checks, not the launch response.
 - **One-level delegation.** Only the main session launches subagents. If a subagent discovers follow-up work, it reports back so the main session can launch the next batch.
-- **Peer messaging.** Use a shared [Intercom](/intercom) group when subagents need to coordinate, for example to agree which guide covers a shared prerequisite. Pass `group: true` for a new group shared by a batch, or reuse a named `group` across launches. Address each agent by the exact `intercomTarget` on its receipt, not its task ID. Keep independent reviews separate until each reviewer has reached a conclusion.
+- **Peer messaging.** Use a shared [Intercom](/intercom) group when subagents need to coordinate, for example to agree which guide covers a shared prerequisite. Pass `group: true` for a new group shared by a batch, or reuse a named `group` across launches. Address each agent by the exact `intercomTarget` from the launch result, not its task ID. Keep independent reviews separate until each reviewer has reached a conclusion.
 - **Progress files.** Ask a long-running writer to note its latest check, blocker, and next step in its own progress file. Pass `progress: true` to give it an isolated `progress.md` outside the checkout. Progress notes help you pick up the work; they don't replace the completion notice or the final check.
 
 ## What survives interruption

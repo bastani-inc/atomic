@@ -175,7 +175,7 @@ subagent({
 })
 ```
 
-`context: "fork"` creates a branched child session from the parent session's latest settled turn. It does **not** create a fresh minimal review context or filter history down to only the relevant parts: the child continues the parent's conversation exactly as the parent sent it, with the parent's system prompt, project context, skills catalog and tools, and adds its own role and task after it. With the same model and thinking level, its first request is therefore read from the parent's prompt cache. Use it when the child needs the parent's conversation. Use fresh context for independent work, which sends a smaller context, and for adversarial review, so the specialist inspects the repo directly.
+Use `context: "fork"` when a subagent needs the parent conversation, such as when a writer needs the requirements already agreed with the user. A fork starts from the parent session's latest settled turn, before the reply that launched the subagent. The subagent gets the conversation up to that point, including the project and skill instructions already sent. Atomic does not pick out only the relevant messages. Use `context: "fresh"` for an independent review so the reviewer starts without the parent's conclusions.
 
 ### Parallel execution
 
@@ -203,7 +203,7 @@ subagent({
 
 Avoid duplicate output paths in parallel tasks. Concurrent children should not write to the same file. For large saved outputs, set `outputMode: "file-only"` together with an `output` path. The parent result then contains only a compact reference like `Output saved to: /abs/report.md (48.2 KB, 2847 lines). Read this file if needed.` instead of the full saved content. Do not use `output: false` for this; `output: false` means no file output. Failed runs and save errors still return inline details for debugging.
 
-Concurrent writers conflict. `code-simplifier` and `debugger` change files. Do not run two writers in parallel against the same worktree unless you isolate them with `worktree: true`.
+`worker`, `debugger`, and `code-simplifier` can edit files. If you run more than one writer in parallel, use `worktree: true` to give each writer a separate working copy.
 
 ### Background launches and explicit waits
 
@@ -260,7 +260,7 @@ If the run already has an active intercom bridge target, needs-attention notific
 
 Every supported subagent launch starts immediately without a preview/editor prompt or terminal input. This applies to single, parallel, forked, fanout, and prompt-template execution.
 
-Resolve questions in the parent conversation before launching children. Use `ask_user_question` when available and an answer is needed, then put the resolved scope and validation contract in the child task.
+Settle questions in the parent conversation before launching subagents. Use `ask_user_question` when it is available and you need an answer. Tell the subagent what the user decided and how to check its work.
 
 ## Worktree Isolation
 
@@ -276,7 +276,7 @@ subagent({
 })
 ```
 
-`worktree: true` gives each parallel task its own `worktree-*` branch under the canonical main root's `.atomic/worktrees/`, using the remote default branch when available and `HEAD` otherwise. This requires a clean git state and is mainly for intentionally parallel writing. If you want one writer thread and several advisory readers, prefer a single-writer pattern instead — `worker`, `debugger`, and `code-simplifier` can write; give only one child write ownership in a shared worktree.
+Use `worktree: true` when tasks need to edit files in parallel. Each task gets a separate working copy and Git branch. The branches start at the remote's default branch, or at the current commit if there is no remote default. Start with a clean Git working tree. If subagents share a working copy, assign file edits to only one of them. The others can read, review, and run checks.
 
 ## Subagent + Intercom Coordination
 
@@ -423,7 +423,7 @@ If a prompt-template extension is installed, additional user prompt templates ca
 
 ## Important Constraints
 
-- **Forking requires a forkable parent session.** A fork starts from the latest settled turn. If there is no settled entry to branch from, the launch fails rather than falling back to fresh context.
+- **Forking requires conversation history.** If there is no earlier point to branch from, the launch fails. Continue the parent conversation and try later, or launch with `context: "fresh"` if the task does not need that history.
 - **Forked runs inherit parent history.** They are branched threads, not fresh filtered contexts: the agent's `inheritProjectContext` and `inheritSkills` apply to fresh children, not to what the parent already sent; launch with `context: "fresh"` to keep the project context and skills out. A forked child can still call only its own tools; a call to another tool the parent declared fails. Use fresh context for adversarial review unless the user explicitly asks for forked context.
 - **Delegation is one level deep and not configurable.** A subagent cannot call `subagent`: every launch and run control (`pause`, `resume`, `quit`) from inside a child is refused. Only `list`, `get`, `status`, and `wait` stay available to a child.
 - **Attention signals are not lifecycle state.** `needs_attention` means no activity has been observed past the configured threshold. `killed` means the child was cancelled for good by owner or batch cancellation (or, in older sessions, the removed kill action); it cannot be resumed and is not the same as `failed`. `paused` and `quit` children stay resumable.
@@ -439,7 +439,7 @@ Let independent work run in the background and wait for a child explicitly when 
 
 ### Keep writes single-threaded by default
 
-A strong pattern is one writer plus advisory/research/review specialists around it. Use `worker` for implementation, `debugger` for fixes that need diagnosis, or `code-simplifier` for behavior-preserving cleanup. Parallelize reading, review, validation, and synthesis support, not normal writes, unless you deliberately isolate writers with worktrees. A child that writes should report what changed, what was left undone, commands run with exit codes, validation evidence, surprises, and any decisions that need parent approval.
+Assign one writer per working copy. Use `worker` to implement a change, `debugger` to diagnose and fix a problem, or `code-simplifier` to clean up code without changing its behavior. Other subagents can research, review, and run checks in parallel. Ask the writer to report what changed, what remains, which checks ran and their results, and any decisions that need approval.
 
 ### Use fork for branched writer threads
 
@@ -512,7 +512,7 @@ Keep orchestration authority in the parent session. Child subagents cannot launc
 1. Clarify only when needed. Use existing context first; gather missing code or research context selectively, then ask only unresolved questions that materially affect scope, completion criteria, constraints, or non-goals.
 2. Define the validation contract. State completion expectations before implementation: expected behavior, checks to run, user flows to exercise, and evidence required in the writer handoff. For UI, CLI, integration, or orchestration changes, include at least one validator angle that uses the product the way a user would rather than only reading code.
 3. Plan when useful. For complex work, write a plan doc yourself and get approval before implementation. For simple work, confirm shared understanding and explicitly note why planning is skipped.
-4. Implement with one writer. After approval, launch `worker` for implementation, `debugger` for diagnosis and fixes, or `code-simplifier` for behavior-preserving refinement, and wait for it, with a proper meta prompt that includes clarified requirements, relevant context, plan path or summary, the validation contract, and output expectations. While it runs, prepare validation or inspect adjacent code instead of editing the same worktree.
+4. Implement with one writer. After approval, choose `worker`, `debugger`, or `code-simplifier` based on [what you need the writer to do](#keep-writes-single-threaded-by-default). Give the writer the requirements, plan, checks to run, and what to report. While it runs, prepare checks or review nearby code without editing its working copy. Wait for the writer to finish before starting the review.
 5. Require a useful writer handoff. Ask the writer to report changed files, what was implemented, what was left undone, commands run with exit codes, validation evidence, surprises or new risks, decisions made inside approved scope, and decisions needing parent approval.
 6. Review after implementation. After the writer completes, launch bounded fresh-context specialist reviewers when risk or user intent warrants it — `codebase-analyzer` for correctness/regressions, `debugger` (inspect-only) for failure-mode hunts, and `codebase-pattern-finder` for consistency. Add `codebase-online-researcher` for external-spec angles and `codebase-research-*` for prior-decision angles when the work calls for it. Use `output: false` unless review artifacts are explicitly needed.
 7. Synthesize, then run the fix writer when needed. Separate blockers, fixes worth doing now, optional improvements, and feedback to ignore/defer, then launch one writer (`debugger` or `code-simplifier`) and wait for it to apply accepted fixes when implementation is authorized. If reviewers found scope/product/architecture choices that were not approved, ask the user first instead of applying them.

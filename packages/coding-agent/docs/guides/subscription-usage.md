@@ -4,7 +4,7 @@ sidebarTitle: "Subscription usage"
 description: "See how much of your AI subscriptions you have used and when the limits reset."
 ---
 
-Type `/usage` in Atomic to check your signed-in accounts without interrupting a reply. **Current** marks the account selected in the session. Press `r` for a fresh check, the arrow keys to scroll if needed, or `Esc` to close.
+Type `/usage` in Atomic to see how much of your subscription allowance is left and when it resets. You can check without interrupting a reply. **Current** marks the account selected in this session. Press `r` to check again, the arrow keys to scroll, or `Esc` to close.
 
 ```text
 Subscription usage
@@ -15,7 +15,9 @@ Weekly (7 d)     ██████████░░     87% used  Resets in 2 
 Reset credits: 1 available
 ```
 
-Usage windows vary by plan. An account may have a short window, a weekly window, a different window, or none. Atomic draws a bar only for a window the provider reports. A full bar means that window is exhausted. The reset time next to the countdown is in your terminal’s local time. Checking usage never spends a credit or changes a setting. The numbers come from the provider, not from token or cost totals for this Atomic session.
+A usage window is the period a provider's limit covers. In this example, `Session (5 h)` is the provider's five-hour window, not the current Atomic chat. The weekly bar shows 87% used, so 13% is left until the Monday reset. Atomic shows reset times in your terminal's local time.
+
+Atomic shows only the windows your provider reports for your plan. A full bar means the account has reached that limit. If the provider offers reset credits, the report shows how many are available. Checking usage does not spend them or change settings. For token counts and costs for this Atomic session, use `/session` instead.
 
 | Sign-in | What you can see |
 | --- | --- |
@@ -53,7 +55,9 @@ atomic usage
 atomic usage --json
 ```
 
-`--json` prints one JSON object. A successful report can contain unavailable accounts or accounts that failed to load, so check `status` on each account. An RPC client can send `{"type":"get_usage"}` to read the same report from its open session.
+Add `--offline` to list accounts without contacting providers. If you have not signed in, the text report tells you to run `atomic auth login`. The JSON report is `{"accounts":[]}`.
+
+`--json` prints one JSON object. The command can succeed even if one account has no figures or a check fails. Read each account's `status` before using its data. To check an open session from an RPC client, send [`get_usage`](/rpc/protocol#get_usage).
 
 ```json
 {
@@ -89,10 +93,10 @@ atomic usage --json
 | Field | Meaning |
 | --- | --- |
 | `accounts` | An array of results. It is empty if there are no accounts to check. |
-| `provider`, `name`, `current` | Atomic’s account ID (including any alias), its display name, and whether it is the session’s selected provider or, outside a session, the configured default. When no default is known, all values are `false`. |
-| `status` | `ready` means usage data is available; `unavailable` explains why there are no subscription figures; `failed` means the check did not complete. |
-| `source`, `observedAt` | On `ready`, `live` means the provider’s usage service supplied the data (possibly cached briefly); `recent_response` means Atomic fell back to a recent model response; `last_request` means the data came from an ordinary model response without a separate usage request. `observedAt` is present for `last_request` and records when Atomic saw the data (ISO 8601 UTC). |
-| `windows` | On `ready`, a list of reported limits, possibly empty. Each window has a `label`, exact numeric `usedPercent` (0 means unused, 100 means full, and a provider may report more than 100), `durationSeconds`, and an ISO 8601 `resetsAt` in UTC. Unknown lengths and resets are `null`. Missing windows are not added to the list. |
+| `provider`, `name`, `current` | `provider` is the account ID, such as `openai-codex`. `name` is the display name. `current` is `true` for the selected account in an open session or the configured default in a standalone report, if known. |
+| `status` | `ready` means figures are available. `unavailable` explains why there are no figures. `failed` means the check did not complete. |
+| `source`, `observedAt` | For a `ready` account, `live` means a provider usage check supplied the figures. Atomic can reuse those figures briefly. `recent_response` means a live check did not supply figures, so Atomic used a recent reply. `last_request` means the figures came from an ordinary reply without a separate usage check. `observedAt` on `last_request` is when Atomic saw those figures, in UTC. |
+| `windows` | The limits the provider reported. Each has a `label` such as `Weekly`, a `usedPercent`, a length in seconds (`durationSeconds`), and a reset time in UTC (`resetsAt`). A percentage of `0` means unused, `100` means full, and some providers report more than `100`. Unknown lengths and reset times are `null`. |
 | `rateLimits` | Optional limits from the last OpenAI API request, distinct from subscription windows. Each entry says whether it covers `requests` or `tokens` (`kind`), plus any `limit`, `remaining`, or `resetsAt` the provider reported. |
 | `plan`, `resetCredits` | Optional. The provider’s plan name and the number of reset credits still available. |
 | `credits`, `extraUsage` | Optional. `credits` describes ordinary usage credits: whether you have any (`available`), whether they’re unlimited (`unlimited`), and how many remain (`balance`). `extraUsage` says whether Claude’s paid extra use is on (`enabled`) and how much of it has been used (`usedPercent`), if known. |
@@ -113,12 +117,17 @@ const { accounts } = await getSubscriptionUsage({
   signal: AbortSignal.timeout(10_000),
 });
 
-// In CI, compare the same window across accounts, not a session against a week.
 const byWeeklyCapacity = accounts.flatMap((account) => {
   if (account.status !== "ready" || account.source !== "live") return [];
   const weekly = account.windows.find((window) => window.label === "Weekly");
-  return weekly ? [{ provider: account.provider, remaining: Math.max(0, 100 - weekly.usedPercent) }] : [];
-}).sort((a, b) => b.remaining - a.remaining);
+  if (!weekly) return [];
+  return [{ provider: account.provider, remainingPercent: Math.max(0, 100 - weekly.usedPercent) }];
+}).sort((a, b) => b.remainingPercent - a.remainingPercent);
+
+if (byWeeklyCapacity.length) console.table(byWeeklyCapacity);
+else console.log("No current weekly usage was reported.");
 ```
 
-An aborted signal or an unreadable account store rejects the SDK call. A problem with one provider belongs to that account’s result and does not reject the report.
+This example compares weekly limits only. If OpenAI Codex reports 87% used, its row shows `13` under `remainingPercent`. It skips figures from earlier model replies.
+
+The SDK call rejects if you cancel it or Atomic can't read the saved accounts. A problem with one provider appears in that account's result without rejecting the whole report.

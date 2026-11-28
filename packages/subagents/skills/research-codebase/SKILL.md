@@ -3,9 +3,9 @@ name: research-codebase
 description: Document codebase as-is with research directory for historical context.
 ---
 
-# Research Codebase
+# Research a codebase
 
-You are tasked with conducting comprehensive research across the codebase to answer user questions by spawning parallel sub-agents and synthesizing their findings.
+Use this skill to answer a question about how a codebase works today. Assign separate parts of the question to subagents and combine what they find in one report.
 
 The user's research question/request is: **$ARGUMENTS**
 
@@ -19,15 +19,13 @@ The user's research question/request is: **$ARGUMENTS**
 </EXTREMELY_IMPORTANT>
 
 1. **Read any directly mentioned files first:**
-    - If the user mentions specific files (tickets, docs, or other notes), read them FULLY first
-    - Use `read` on each path in the main session before launching subagents. If the result is truncated, read the remaining line ranges.
-    - This ensures you have full context before decomposing the research
+    - Use `read` in the main session on any file the user names, such as a ticket or design note. If the result cuts off, read the remaining lines before assigning research tasks.
 
 2. **Determine the compatibility posture:**
     - Before decomposing the research request, identify whether this project must preserve backward compatibility for real downstream users.
     - If the user explicitly allows breaking changes, public API changes, cleanup, or says there are no real users/downstream dependencies, set `breaking_changes_allowed: true`.
     - If the user mentions production users, published APIs, downstream consumers, migration safety, or compatibility requirements, set `breaking_changes_allowed: false`.
-    - If the posture is not inferable from the request, ask the user once before continuing, using `ask_user_question` when available.
+    - If the request doesn't say whether existing users must be able to keep using the current behavior, ask once before continuing. Use `ask_user_question` when it is available.
     - Carry this posture into the research plan, every sub-agent prompt, the final research document frontmatter, and the `## Compatibility Context` section.
     - When `breaking_changes_allowed: true`, document existing legacy behavior, compatibility shims, optional flags, and public APIs as current state, not as constraints future specs must preserve unless the user explicitly asks for preservation.
     - When `breaking_changes_allowed: false`, document public APIs, compatibility-sensitive surfaces, downstream callers, migration constraints, and behavior that future work must preserve.
@@ -90,7 +88,7 @@ The user's research question/request is: **$ARGUMENTS**
     - Include `breaking_changes_allowed: true` or `breaking_changes_allowed: false` in each sub-agent prompt so compatibility-sensitive findings are documented with the right posture.
 
 5. **Wait for all sub-agents to complete and synthesize:**
-    - Wait for all needed subagents to finish before synthesizing. Use their completion notices or `subagent({ action: "wait", id: taskId })` for the existing task IDs. If a wait ends early, the child keeps running; do not relaunch it.
+    - Wait for the research you need before writing the report. Use each subagent's completion notice, or call `subagent({ action: "wait", id: taskId })` with the ID from its launch. If the wait ends before the task finishes, wait for that same task. Do not launch a duplicate.
     - Compile all sub-agent results (both codebase and research findings)
     - Prioritize live codebase findings as primary source of truth
     - Use research findings as supplementary historical context
