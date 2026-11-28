@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import type { AgentTool, ThinkingLevel } from "@bastani/atomic-agent-core";
 import { getCurrentSystemPrompt } from "@bastani/atomic-ai";
 import { fauxAssistantMessage, fauxToolCall, type Model } from "@bastani/atomic-ai/compat";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it } from "vitest";
-import type { BuildSystemPromptOptions, ExtensionAPI } from "../../src/index.ts";
+import type { BuildSystemPromptOptions, EditToolInput, ExtensionAPI } from "../../src/index.ts";
+import { isEditToolResult, isToolCallEventType } from "../../src/index-extensions.js";
 import { createTestExtensionsResult, createTestResourceLoader } from "../utilities.ts";
 import { createHarness, getAssistantTexts, type Harness } from "./harness.ts";
 
@@ -324,6 +327,37 @@ describe("AgentSession model and extension characterization", () => {
 		expect(
 			harness.session.messages.find((message) => message.role === "toolResult" && message.details?.patched === true),
 		).toBeDefined();
+	});
+
+	it("shows applied indentation in the edit result hook without changing the call input (#6844)", async () => {
+		const edits = [{ oldText: "  original", newText: "  updated" }];
+		const inputs: EditToolInput["edits"][] = [];
+		const patches: string[] = [];
+		const harness = await createHarness({
+			initialActiveToolNames: ["edit"],
+			extensionFactories: [
+				(atomic) => {
+					atomic.on("tool_call", (event) => {
+						if (isToolCallEventType("edit", event)) inputs.push(event.input.edits);
+					});
+					atomic.on("tool_result", (event) => {
+						if (isEditToolResult(event) && event.details) patches.push(event.details.patch);
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		await writeFile(join(harness.tempDir, "note.txt"), "\toriginal\n");
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("edit", { path: "note.txt", edits })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+
+		await harness.session.prompt("Update the note");
+
+		assert.deepEqual(inputs, [[{ oldText: "  original", newText: "  updated" }]]);
+		assert.equal(patches.length, 1);
+		assert.match(patches[0], /\n\+\tupdated\n/);
 	});
 
 	it("allows extension context handlers to modify messages before the LLM call", async () => {
