@@ -211,7 +211,9 @@ If PgBouncer runs on the PostgreSQL host and connects via `127.0.0.1`, PostgreSQ
 
 ## Configure Atomic
 
-Point `url` at PgBouncer and `listenUrl` directly at PostgreSQL (both use `atomic_runtime` and the same password). On each agent machine:
+Point `url` at PgBouncer and `listenUrl` directly at PostgreSQL (both use `atomic_runtime` and the same password). For what Atomic shows during an outage and how to set timeouts, see [When a live session is waiting for PostgreSQL](/storage/postgres#when-a-live-session-is-waiting-for-postgresql).
+
+On each agent machine:
 
 <Steps>
   <Step title="Join the database through PgBouncer">

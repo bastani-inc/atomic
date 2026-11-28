@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- A stalled PostgreSQL call no longer ends a live session or prevents it from saving subagent records. Atomic shows that it is waiting and retries queued saves in order without taking over another writer’s session ([#6829](https://github.com/bastani-inc/atomic/issues/6829)).
+- If PostgreSQL stops answering, Atomic shows that it's waiting instead of quitting. When the database comes back, the session saves its pending messages and subagent records in order without duplicates ([#6829](https://github.com/bastani-inc/atomic/issues/6829)).
 
 ## [0.10.17] - 2026-11-28
 

@@ -206,7 +206,7 @@ Configure these under `options` (defaults suit small deployments; see [Tuning fo
 | `auth` | `"password"` | `"azure-entra"`, `"aws-iam"`, or `"gcp-iam"` for [cloud identities](#cloud-identities). |
 | `maxConnections` | `8` | Maximum main-pool connections opened by one Atomic process (positive integer). |
 | `readerMaxConnections` | `2` | Maximum dedicated read-only connections per process (capped at `maxConnections`; `0` disables the read pool). |
-| `statementTimeoutMs` | `30000` | Server-side statement cancellation timeout (ms). Atomic drops an unresponsive connection 5 seconds past this limit. |
+| `statementTimeoutMs` | `30000` | How long PostgreSQL lets a single command run (ms). Ordinary session writes also use this value for how long to wait for a database lock. |
 | `connectTimeoutMs` | `10000` | Timeout for establishing a connection or waiting for a free pool slot (ms). |
 | `idleTimeoutMs` | `300000` | How long the last idle connection in a pool stays open (ms). Burst connections close after 10 seconds idle. |
 | `keepAliveIdleMs` | `60000` | Idle period before sending TCP keepalive probes (ms). |
@@ -216,6 +216,43 @@ Configure these under `options` (defaults suit small deployments; see [Tuning fo
 | `proxy` | From env | Explicit `http://` or `https://` proxy URL, or `"none"` to bypass proxy variables. See [Through an HTTP proxy](#through-an-http-proxy). |
 
 For SDK apps using `openPostgresDatabase()`, see [`@bastani/atomic-storage-postgres`](/libraries/storage-postgres) and [SDK session storage](/sdk/storage).
+
+## When a live session is waiting for PostgreSQL
+
+If a save takes about 10 seconds, Atomic shows **Waiting for PostgreSQL to save this session**. If it knows the connection was lost, the notice says it is waiting to reconnect. You'll see another notice about once a minute until the save finishes. In print and `--mode json`, these notices go to stderr. When the save completes, Atomic tells you it saved the changes and continues the session.
+
+Leave the session running during a stall, restart, or temporary disconnection. Atomic keeps pending messages and subagent records in order, checks what the database already saved, and continues without dropping or duplicating those records. There is no overall recovery timeout for a live session. The wait ends early if you stop Atomic, or if another process actually writes to the same session and takes over. If you stop Atomic before the recovery notice, changes that haven't been saved may not be available when you resume. If you see **Another process wrote to session**, continue with that process or reopen the session after it stops; don't start a second copy just to clear a waiting notice.
+
+### Set the wait times and PgBouncer endpoints
+
+The defaults below are usually enough. Change them under `storage.options` in `~/.atomic/agent/settings.json` (or `sessions.storage.options` if you share only sessions):
+
+- **`connectTimeoutMs`: 10 seconds (`10000`)** to connect or get a free connection. A timeout limits one attempt, not the live session's recovery.
+- **`statementTimeoutMs`: 30 seconds (`30000`)** for a PostgreSQL command to finish. Ordinary session writes also allow up to 30 seconds to get a database lock before the command runs. That lock wait follows `statementTimeoutMs`; there is no separate session setting. If the connection itself stops answering, Atomic allows time for the command and any initial lock wait, plus five seconds for the reply, before trying to cancel and drop the connection.
+
+For PgBouncer, set `pool_mode = transaction` in `pgbouncer.ini` (not `statement`). In Atomic, point `url` at PgBouncer and `listenUrl` directly at PostgreSQL for instant Intercom notifications. You can leave out the direct endpoint if polling is enough and your pooler uses port `6432` or `6543`. Use the same database and login on both routes. If you joined using `atomic storage join`, keep the `secrets` entry it created. This example uses the `ATOMIC_DB_PASSWORD` environment variable instead:
+
+```json
+{
+  "storage": {
+    "adapter": "@bastani/atomic-storage-postgres",
+    "options": {
+      "url": "postgresql://atomic_runtime@pgbouncer.example.com:6432/atomic",
+      "listenUrl": "postgresql://atomic_runtime@db.example.com:5432/atomic",
+      "connectTimeoutMs": 10000,
+      "statementTimeoutMs": 30000
+    },
+    "secrets": { "password": { "env": "ATOMIC_DB_PASSWORD" } }
+  }
+}
+```
+
+See [Configure Atomic for PgBouncer](/storage/postgres/pgbouncer#configure-atomic) for the full setup and TLS options.
+
+### Tell a stall from a failure
+
+- **The waiting notice keeps appearing:** the session is still trying to save. From a separate terminal on the same machine, run `atomic storage status` to check whether the database answers now. A successful check doesn't rule out a single stuck query. If waits keep recurring, check the network, PgBouncer's connection limits, and [what active PostgreSQL connections are waiting on](#check-the-effect). Don't raise the timeouts just to hide lock contention or a broken network path.
+- **Atomic reports a specific error and stops instead of waiting:** fix the named problem. Invalid credentials, a TLS certificate error, or missing permissions won't get better by waiting. See [Troubleshooting](#troubleshooting).
 
 ## TLS
 
@@ -463,8 +500,7 @@ Tune these under `options` (all timeouts are integers in milliseconds):
 
 - **Colocate database and agents.** Every save waits for at least one network round trip—run PostgreSQL in the same region as your agents, and run `atomic storage migrate` after upgrades so saves use the single-round-trip append path.
 - **`idleTimeoutMs`** (default `300000`): lower (for example `30000`) when idle processes hold connections on a busy server.
-- **`statementTimeoutMs`** (default `30000`): raise only if legitimate queries hit `StorageTransientError` (`transaction-timeout`).
-- **`connectTimeoutMs`** (default `10000`): raise for high-latency or slow-accepting servers.
+- **Connection and command timeouts:** keep the defaults unless your server regularly needs more time for healthy connections or commands. See [Set the wait times and PgBouncer endpoints](#set-the-wait-times-and-pgbouncer-endpoints).
 - **`keepAliveIdleMs`** (default `60000`): lower if connections fail with `connection-lost` after idle periods (NAT, firewall, or load balancer dropping idle TCP sockets).
 - **`maxPreparedStatements`** (default `256`, or `0` behind unsupported poolers): lower if server per-connection memory is tight. Atomic auto-detects poolers on ports `6432` and `6543`; behind a pooler on another port, set `listenUrl` or `maxPreparedStatements: 0`. See [Prepared statements](/storage/postgres/pgbouncer#how-atomic-works-with-pgbouncer).
 
@@ -504,12 +540,10 @@ WHERE backend_type = 'client backend';
 | --- | --- | --- |
 | `sorry, too many clients already`, `remaining connection slots are reserved…`, or `too many connections for role "<role>"` | Processes exceeded server or role connection limits. | Lower `maxConnections`/`readerMaxConnections`, raise `max_connections` or role `CONNECTION LIMIT`, or deploy [PgBouncer](/storage/postgres/pgbouncer). |
 | `timeout exceeded when trying to connect` | All connections in a process's pool stayed busy for `connectTimeoutMs`. | Raise `maxConnections` if server capacity allows, or raise `connectTimeoutMs`. |
-| `the call was queued behind an earlier call that ran 60 seconds without settling…` | An earlier call stalled; the queued call failed without running. A live session waits and retries queued saves in order. | Check database and network health. Inspect `wait_event_type` on active sessions; adding connections will not resolve lock contention. |
+| `the call was queued behind an earlier call that ran 60 seconds without settling…` | A previous request did not finish, so the queued request did not run and wrote nothing. | A live session automatically retries its saves. For other commands, check database and network health before retrying. Adding connections will not resolve lock contention. |
 | Many connections waiting on `wait_event_type = 'Lock'` | Multiple agents writing to the same session simultaneously. | Spread concurrent agents across distinct sessions. |
 | Mostly `idle` `atomic` connections near server limit | Idle processes holding warm pool slots. | Lower `idleTimeoutMs`. |
 | `wake-ups: polling only, the listen connection failed` | Broker could not open its `atomic-listen` connection (often out of slots). | Recount connections above and check `listenUrl`. |
-
-The first two rows surface as `StorageTransientError` (`connection-refused`) with the quoted message as `cause`; the third is `StorageTransientError` (`call-queue-stalled`, `outcome: "not-applied"`).
 
 ## Troubleshooting
 
@@ -523,7 +557,7 @@ The first two rows surface as `StorageTransientError` (`connection-refused`) wit
 | `missing-privilege` (PG `42501` or `3F000`) | Run the named `GRANT` (see [Set up the database](#set-up-the-database)) or run `atomic storage migrate` as the owner role. |
 | `This database was upgraded since this process started` | `atomic storage migrate` moved tables from `public` to `atomic` while this process was open; restart the process. |
 | Password/token refused (PG `28P01`, or `28000` on Azure) | Check username, token expiry, or token format. On Azure, use `--auth azure` or request a token for `https://ossrdbms-aad.database.windows.net` (`az account get-access-token --resource-type oss-rdbms`). |
-| `StorageUnavailableError` on open | Invalid credentials (`28P01`/`28000`), missing database (`3D000`), or server older than PostgreSQL 16. |
+| Could not open the database | Check credentials (`28P01`/`28000`), whether the database exists (`3D000`), and whether the server is PostgreSQL 16 or newer. |
 | `self-signed certificate in certificate chain` / `unable to get local issuer certificate` | Add `?sslrootcert=/path/to/root.crt` (see [TLS](#tls)). |
 | `INVALID_PURPOSE` | Certificate in `sslrootcert` is not a CA (`basicConstraints=CA:TRUE`) or is client-only; supply the signing CA certificate. |
 | `PATH_LENGTH_EXCEEDED` | Certificate chain exceeds the root CA's path length constraint; reissue or sign directly with the root CA. |

@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- When a PostgreSQL call times out, the adapter cancels it and discards the connection before reporting the failure. A late reply no longer turns a timeout into a success, and a stalled cancel request cannot hold up later calls indefinitely ([#6829](https://github.com/bastani-inc/atomic/issues/6829)).
+- Atomic stops using a PostgreSQL connection that no longer answers and tries to cancel the stalled work. Later saves can use a fresh connection even if the cancellation gets stuck ([#6829](https://github.com/bastani-inc/atomic/issues/6829)).
 
 ## [0.10.14] - 2026-11-27
 
