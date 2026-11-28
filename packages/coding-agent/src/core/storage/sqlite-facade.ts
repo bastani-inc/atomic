@@ -443,7 +443,8 @@ function transactionConcurrency(options: SqliteTransactionOptions | undefined): 
 		concurrency.kind === "fenced" &&
 		typeof concurrency.audit === "string" &&
 		concurrency.audit !== "" &&
-		(concurrency.excludesSerial === undefined || typeof concurrency.excludesSerial === "boolean")
+		(concurrency.excludesSerial === undefined || typeof concurrency.excludesSerial === "boolean") &&
+		(concurrency.queueDomain == null || typeof concurrency.queueDomain === "string")
 	)
 		return concurrency;
 	throw concurrencyConfigError();
@@ -1053,8 +1054,8 @@ function transactionScope(
 	concurrentWrites: boolean,
 ): CallScope {
 	if (readOnly) return READ_SCOPE;
-	if (concurrentWrites && concurrency.kind === "serial" && concurrency.domain !== undefined)
-		return { kind: "domain", domain: concurrency.domain };
+	const domain = concurrency.kind === "serial" ? concurrency.domain : concurrency.queueDomain;
+	if (concurrentWrites && typeof domain === "string") return { kind: "domain", domain };
 	return WHOLE_SCOPE;
 }
 
@@ -1452,7 +1453,7 @@ class DriverDatabase implements SqliteDatabase {
 		};
 		const run = () => this.retrying((attempt) => this.runTransaction(callback, attempt, begin), replay);
 		const concurrentWrites = this.driver.concurrentTransactions === true;
-		if (concurrency.kind === "serial" || !concurrentWrites)
+		if (concurrency.kind === "serial" || concurrency.queueDomain !== undefined || !concurrentWrites)
 			return this.queue.push(
 				run,
 				false,

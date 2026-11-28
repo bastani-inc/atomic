@@ -112,7 +112,11 @@ export function snapshotEpochTransaction<T>(
 		},
 		{
 			...options,
-			concurrency: { kind: "fenced", audit: fencedPath("snapshot-epoch") },
+			concurrency: {
+				kind: "fenced",
+				audit: fencedPath("snapshot-epoch"),
+				...(admission.kind === "writer" ? { queueDomain: admission.domain ?? null } : {}),
+			},
 			leading: [gate, admit, ...(options.leading ?? [])],
 		},
 	);

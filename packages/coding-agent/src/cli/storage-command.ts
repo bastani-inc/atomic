@@ -17,7 +17,7 @@ import { SettingsManager } from "../core/settings-manager.ts";
 import { openAdapterSelectionDatabase } from "../core/storage/adapter-open.js";
 import type { SqliteDatabase, SqliteRow } from "../core/storage/database.js";
 import { dialectOf } from "../core/storage/dialect.js";
-import { isTeamProfileConfigError, isTeamProfileError } from "../core/storage/errors.js";
+import { isStorageTransientError, isTeamProfileConfigError, isTeamProfileError } from "../core/storage/errors.js";
 import {
 	movePostgresStorageToSchema,
 	POSTGRES_ATOMIC_SCHEMA,
@@ -804,12 +804,22 @@ async function configureSnapshotCleanup(
 		const enable = action === "enable";
 		if (active !== enable) {
 			const table = dialect.tableExists(blobs);
-			if (!(await db.get(table.sql, ...table.params)))
+			const implicitSchema = (selection.options as { schema?: unknown }).schema === undefined;
+			const usesPublic = enable && implicitSchema && (await db.get("SELECT 1 WHERE current_schema() = 'public'"));
+			if (usesPublic || !(await db.get(table.sql, ...table.params)))
 				throw new StorageCommandError(
 					`Run \`${APP_NAME} storage migrate\` as the database owner before enabling faster cleanup.`,
 				);
 			const store = await SqlSnapshotBlobStore.open(db, prefix);
-			await store.setRecordCoordination(enable, VERSION);
+			try {
+				await store.setRecordCoordination(enable, VERSION);
+			} catch (error) {
+				if (isStorageTransientError(error) && error.code === "lock-conflict")
+					throw new StorageCommandError(
+						"The database is busy, so the snapshot cleanup mode was not changed. Run the same command at a quieter time.",
+					);
+				throw error;
+			}
 		}
 		log(
 			`Faster worktree snapshot cleanup is ${enable ? "enabled. Older clients can no longer write worktree snapshot data." : "disabled. The database is back in compatibility mode."}`,

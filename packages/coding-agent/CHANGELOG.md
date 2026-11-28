@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Shared PostgreSQL database owners can enable faster worktree snapshot cleanup after upgrading all clients. Cleanup no longer pauses unrelated session saves across the database. Check, enable, or reverse the change with `atomic storage migrate --snapshot-cleanup` ([#6832](https://github.com/bastani-inc/atomic/issues/6832)).
+
 ### Fixed
 
 - Background snapshot cleanup now backs off instead of making sessions queue while it waits for a busy database. Cleanup still briefly pauses writes while deleting a batch to protect snapshots used by sessions and forks ([#6831](https://github.com/bastani-inc/atomic/issues/6831)).

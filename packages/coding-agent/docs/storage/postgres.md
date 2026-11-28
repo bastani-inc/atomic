@@ -110,6 +110,23 @@ Run `atomic storage migrate` once as the owner role after upgrading Atomic and b
 
 Running `atomic storage migrate` on an already up-to-date database is a no-op.
 
+### Enable faster worktree snapshot cleanup
+
+By default, shared databases keep the cleanup behavior that works with older Atomic releases. After all clients are upgraded and restarted, you can enable faster cleanup so it no longer pauses unrelated session saves across the database. Snapshots still needed by sessions, forks, or older saved workflow runs are kept. Local SQLite storage needs no change.
+
+1. Upgrade and restart every Atomic client using this storage, including automated jobs and long-running sessions. Run the usual `atomic storage migrate` as the database owner.
+2. Check the cleanup mode. Atomic reports recently seen clients on other or unknown versions. This check cannot see paused or disconnected clients, so confirm those are upgraded too.
+3. As the database owner, enable the new mode. Run it at a quiet time; if the database is busy, the switch leaves the mode unchanged so you can retry.
+
+```bash
+atomic storage migrate --db 'postgresql://atomic_owner@db.example.com:5432/atomic' \
+  --password-file ~/atomic-owner-password --snapshot-cleanup status
+atomic storage migrate --db 'postgresql://atomic_owner@db.example.com:5432/atomic' \
+  --password-file ~/atomic-owner-password --snapshot-cleanup enable
+```
+
+If your storage uses a prefix, include the same `--prefix` here. The mode is saved for that storage, not per machine. Older clients that return after the switch cannot save or change snapshot references; upgrade and restart them. If you need to run an older client again, run the same owner command with `--snapshot-cleanup disable` **before** you start it. Disabling restores the older cleanup behavior without changing stored snapshots, sessions, or forks. It does not reverse other storage upgrades.
+
 ### Share one database between teams
 
 Isolate teams or projects either in separate databases or with a table `prefix` (no prefix by default). Pass the same `--prefix` to `atomic storage migrate` and to every `atomic storage join` in that group; hosts with a different prefix cannot see those sessions.

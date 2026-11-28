@@ -57,8 +57,9 @@ function referenceTriggers(schema: EpochSchema): string {
 		CREATE FUNCTION ${fn.observe}() RETURNS trigger LANGUAGE plpgsql AS $atomic$
 		DECLARE
 			already_seen jsonb := ${saved(seenSetting)};
-			present_before jsonb := ${saved(visibleSetting)};
+			present_before jsonb;
 			affected text[] := '{}';
+			new_session boolean := false;
 			id text;
 			document jsonb;
 		BEGIN
@@ -68,19 +69,20 @@ function referenceTriggers(schema: EpochSchema): string {
 				IF already_seen @> jsonb_build_array(id) THEN CONTINUE; END IF;
 				-- Capture availability before the first edit. Even an ordinary message or leaf deletion can make an
 				-- old snapshot newly reachable. Read that session's records, but lock only the final referenced set.
-				SELECT present_before || coalesce(jsonb_agg(DISTINCT b.hash), '[]'::jsonb) INTO present_before
+				SELECT coalesce(present_before, ${saved(visibleSetting)}) || coalesce(jsonb_agg(DISTINCT b.hash), '[]'::jsonb) INTO present_before
 				FROM ${t.sessionRecords} AS r JOIN ${t.blobs} AS b USING (hash) WHERE r.session_id = id;
 				already_seen := already_seen || jsonb_build_array(id);
+				new_session := true;
 			END LOOP;
 			IF TG_OP <> 'DELETE' THEN
 				IF TG_ARGV[0] = 'segments' THEN
-					SELECT present_before || coalesce(jsonb_agg(DISTINCT b.hash), '[]'::jsonb) INTO present_before
+					SELECT coalesce(present_before, ${saved(visibleSetting)}) || coalesce(jsonb_agg(DISTINCT b.hash), '[]'::jsonb) INTO present_before
 					FROM ${t.sessionRecords} AS r JOIN ${t.blobs} AS b USING (hash)
 					WHERE r.session_id = NEW.source_id AND r.seq BETWEEN NEW.from_seq AND NEW.to_seq;
 				ELSIF strpos(NEW.entry_json, '"worktree_snapshot"') > 0 THEN
 					document := ${postgresJsonb("NEW.entry_json")};
 					IF document->>'type' = 'worktree_snapshot' THEN
-						SELECT present_before || coalesce(jsonb_agg(b.hash), '[]'::jsonb) INTO present_before
+						SELECT coalesce(present_before, ${saved(visibleSetting)}) || coalesce(jsonb_agg(b.hash), '[]'::jsonb) INTO present_before
 						FROM ${t.blobs} AS b JOIN (
 							SELECT document #>> '{snapshot,bundle,blob}' AS hash
 							UNION SELECT patch->>'patch' FROM jsonb_path_query(document, '$.snapshot.chain[*]') AS patch
@@ -88,7 +90,8 @@ function referenceTriggers(schema: EpochSchema): string {
 					END IF;
 				END IF;
 			END IF;
-			PERFORM set_config('${seenSetting}', already_seen::text, true), set_config('${visibleSetting}', present_before::text, true);
+			IF new_session THEN PERFORM set_config('${seenSetting}', already_seen::text, true); END IF;
+			IF present_before IS NOT NULL THEN PERFORM set_config('${visibleSetting}', present_before::text, true); END IF;
 			IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
 			RETURN NEW;
 		END $atomic$;
