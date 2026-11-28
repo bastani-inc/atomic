@@ -680,19 +680,23 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 		sessionId: string,
 		sessionLocation?: string,
 		cwd?: string,
-	): void {
-		if (this.settledEngineSession !== settledBefore) return;
+	): SettledEngineSession {
+		if (this.settledEngineSession !== settledBefore && this.settledEngineSession !== undefined) {
+			return this.settledEngineSession;
+		}
 		const generation = this.client.getGeneration?.() ?? settledBefore?.generation ?? 0;
 		const seq = settledBefore?.generation === generation ? settledBefore.seq : 0;
-		this.settledEngineSession = {
+		const recorded: SettledEngineSession = {
 			generation,
 			seq,
 			sessionId,
 			...(sessionLocation === undefined ? {} : { sessionLocation }),
 			...(cwd === undefined ? {} : { cwd }),
 		};
+		this.settledEngineSession = recorded;
 		this.remoteSessionId = sessionId;
 		if (sessionLocation !== undefined) this.remoteSessionFile = sessionLocation;
+		return recorded;
 	}
 
 	private advanceHostMirrorOrder(generation: number, seq: number): void {
@@ -816,11 +820,11 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 					state.sessionLocation,
 					super.session.sessionManager.getCwd(),
 				);
-				if (this.settledEngineSession?.generation === observedGeneration) {
-					this.advanceHostMirrorOrder(observedGeneration, this.settledEngineSession.seq);
-				} else {
-					this.advanceHostMirrorOrder(observedGeneration, 0);
-				}
+			}
+			if (this.settledEngineSession?.generation === observedGeneration) {
+				this.advanceHostMirrorOrder(observedGeneration, this.settledEngineSession.seq);
+			} else {
+				this.advanceHostMirrorOrder(observedGeneration, 0);
 			}
 			const session = super.session;
 			const trustBefore = [session.settingsManager.isProjectTrusted(), this.engineProjectTrustReported] as const;
@@ -1391,13 +1395,18 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 					? dirname(settled.sessionLocation)
 					: options?.sessionDirectory;
 				const targetCwdOverride = settled?.cwd ?? options?.cwdOverride;
-				this.recordFallbackHostSwitch(settledBefore, targetSessionId, settled?.sessionLocation, targetCwdOverride);
+				const applied = this.recordFallbackHostSwitch(
+					settledBefore,
+					targetSessionId,
+					settled?.sessionLocation,
+					targetCwdOverride,
+				);
 				await super.switchSession(targetSessionId, {
 					cwdOverride: targetCwdOverride,
 					sessionDirectory: targetSessionDirectory,
 					history: options?.history,
 				});
-				if (settled) this.advanceHostMirrorOrder(settled.generation, settled.seq);
+				this.advanceHostMirrorOrder(applied.generation, applied.seq);
 				await this.initializeFromEngine();
 				if (options?.withSession) await options.withSession(this.session.createReplacedSessionContext());
 			}
@@ -1422,14 +1431,22 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 			const targetSessionId = settled?.sessionId ?? state.sessionId;
 			const targetSessionLocation = settled?.sessionLocation ?? state.sessionLocation;
 			if (super.session.sessionManager.isPersisted()) {
-				this.recordFallbackHostSwitch(settledBefore, targetSessionId, targetSessionLocation, settled?.cwd);
+				const applied = this.recordFallbackHostSwitch(
+					settledBefore,
+					targetSessionId,
+					targetSessionLocation,
+					settled?.cwd,
+				);
 				await super.switchSession(targetSessionId, {
 					...(settled?.cwd !== undefined ? { cwdOverride: settled.cwd } : {}),
 					sessionDirectory: targetSessionLocation ? dirname(targetSessionLocation) : undefined,
 					history: "tail",
 				});
+				this.advanceHostMirrorOrder(applied.generation, applied.seq);
+			} else {
+				await this.resetUnpersistedSessionView();
 				if (settled) this.advanceHostMirrorOrder(settled.generation, settled.seq);
-			} else await this.resetUnpersistedSessionView();
+			}
 			await this.initializeFromEngine();
 			return result;
 		} finally {
@@ -1460,13 +1477,20 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 			const targetSessionLocation = settled?.sessionLocation ?? state.sessionLocation;
 			const targetCwdOverride = settled?.cwd ?? cwdOverride;
 			if (super.session.sessionManager.isPersisted()) {
-				this.recordFallbackHostSwitch(settledBefore, targetSessionId, targetSessionLocation, targetCwdOverride);
+				const applied = this.recordFallbackHostSwitch(
+					settledBefore,
+					targetSessionId,
+					targetSessionLocation,
+					targetCwdOverride,
+				);
 				await super.switchSession(targetSessionId, {
 					cwdOverride: targetCwdOverride,
 					sessionDirectory: targetSessionLocation ? dirname(targetSessionLocation) : undefined,
 					history: "tail",
 				});
-				if (settled) this.advanceHostMirrorOrder(settled.generation, settled.seq);
+				this.advanceHostMirrorOrder(applied.generation, applied.seq);
+			} else if (settled) {
+				this.advanceHostMirrorOrder(settled.generation, settled.seq);
 			}
 			await this.initializeFromEngine();
 			return { cancelled: false };
@@ -1501,13 +1525,20 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 			const targetSessionId = settled?.sessionId ?? state.sessionId;
 			const targetSessionLocation = settled?.sessionLocation ?? state.sessionLocation;
 			if (super.session.sessionManager.isPersisted()) {
-				this.recordFallbackHostSwitch(settledBefore, targetSessionId, targetSessionLocation, settled?.cwd);
+				const applied = this.recordFallbackHostSwitch(
+					settledBefore,
+					targetSessionId,
+					targetSessionLocation,
+					settled?.cwd,
+				);
 				await super.switchSession(targetSessionId, {
 					...(settled?.cwd !== undefined ? { cwdOverride: settled.cwd } : {}),
 					sessionDirectory: targetSessionLocation ? dirname(targetSessionLocation) : undefined,
 					history: "tail",
 				});
-				if (settled) this.advanceHostMirrorOrder(settled.generation, settled.seq);
+				this.advanceHostMirrorOrder(applied.generation, applied.seq);
+			} else if (settled) {
+				this.advanceHostMirrorOrder(settled.generation, settled.seq);
 			}
 			await this.initializeFromEngine();
 			return { cancelled: false, selectedText };

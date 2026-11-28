@@ -515,7 +515,6 @@ export function createBashToolDefinition(
 				return waitForSupervisedCommand(options?.taskOwner, bashCommand.id, bashCommand.budgetMs, signal, {
 					tempFilePrefix: presentation.tempFilePrefix,
 					tempDir: resolveSessionTempDir(),
-					sanitizeTerminalOutput: true,
 				});
 			}
 			if (
@@ -583,7 +582,7 @@ export function createBashToolDefinition(
 			const output = new OutputAccumulator({
 				tempFilePrefix: presentation.tempFilePrefix,
 				tempDir: resolveSessionTempDir(),
-				sanitizeTerminalOutput: true,
+				sanitizeTerminalOutput: bashCommand.pty === true,
 				normalizeCr: bashCommand.pty === true,
 			});
 			let acceptingOutput = true;

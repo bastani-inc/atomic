@@ -129,10 +129,7 @@ export async function waitForSupervisedCommand(
 		if (lease) context.supervisor.disposeTaskWait(lease);
 	};
 	signal?.addEventListener("abort", abort, { once: true });
-	const output = new OutputAccumulator({
-		sanitizeTerminalOutput: true,
-		...outputOptions,
-	});
+	const output = new OutputAccumulator(outputOptions);
 	try {
 		const registered = (wait: WaitLease) => {
 			lease = wait;

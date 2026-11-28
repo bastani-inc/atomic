@@ -17,6 +17,7 @@ import { findMostRecentResumable, isResumableSessionSummary } from "../src/core/
 import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.js";
 import type { SessionRecordHeader, SessionStore } from "../src/core/storage/session/types.js";
 import { createSessionManager } from "../src/main-session.ts";
+import { quoteIfNeeded } from "../src/modes/interactive/chat-input-actions.ts";
 import { formatResumeCommand } from "../src/modes/interactive/interactive-mode-helpers.ts";
 import { IsolatedInteractiveRuntime, isNewerEngineSession } from "../src/modes/interactive-engine/isolated-runtime.js";
 import {
@@ -436,7 +437,7 @@ describe("IsolatedInteractiveRuntime engine_session_changed sync and formatResum
 		await waitUntil(() => runtime.session.sessionManager.getSessionId() === "session-2");
 
 		const command = await formatResumeCommand(runtime.session.sessionManager, "linux", runtime);
-		assert.equal(command, `atomic --session-store ${dbPath} --session session-2`);
+		assert.equal(command, `atomic --session-store ${quoteIfNeeded(dbPath)} --session session-2`);
 	});
 
 	test("deliberate quit racing an in-flight switch formats the settled engine session ID", async () => {
@@ -456,7 +457,7 @@ describe("IsolatedInteractiveRuntime engine_session_changed sync and formatResum
 
 		assert.equal(runtime.session.sessionManager.getSessionId(), "session-1");
 		const command = await formatResumeCommand(runtime.session.sessionManager, "linux", runtime);
-		assert.equal(command, `atomic --session-store ${dbPath} --session session-2`);
+		assert.equal(command, `atomic --session-store ${quoteIfNeeded(dbPath)} --session session-2`);
 	});
 
 	test("stale getState snapshot during initializeFromEngine never overwrites a newer engine_session_changed", async () => {
