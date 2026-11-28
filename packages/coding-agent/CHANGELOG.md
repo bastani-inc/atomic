@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Atomic agents sharing PostgreSQL are less likely to pause when other agents check in or recover unanswered messages after a disconnect. A busy check-in no longer holds up unrelated sessions, and a session that has already reconnected keeps its unanswered messages. No settings change is needed ([#6831](https://github.com/bastani-inc/atomic/issues/6831)).
 - Background snapshot cleanup now backs off instead of making sessions queue while it waits for a busy database. Cleanup still briefly pauses writes while deleting a batch to protect snapshots used by sessions and forks ([#6831](https://github.com/bastani-inc/atomic/issues/6831)).
 
 ## [0.10.18-alpha.1] - 2026-11-28

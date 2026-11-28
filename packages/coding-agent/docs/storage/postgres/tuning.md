@@ -48,6 +48,8 @@ WHERE backend_type = 'client backend';
 
 On the database host itself, check `uptime`: if load average sits well below CPU core count while agents feel slow, the workload is waiting on network latency or locks rather than CPU.
 
+If agents sharing a database frequently pause while other agents check in or recover unanswered messages, update Atomic on every machine using that database. A busy check-in should not delay unrelated sessions. The improvement also works through PgBouncer in transaction mode and needs no settings change.
+
 ## Put the database close to the agents
 
 Every save waits for at least one network round trip, and transactions hold their locks across those round trips:

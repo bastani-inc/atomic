@@ -46,6 +46,8 @@ import {
 	type LeaseRenewalRequest,
 	type LeaseRenewResult,
 	type LeaseState,
+	LOST_SWEEP_MAINTENANCE,
+	LOST_SWEEP_STALE_AFTER_MS,
 	MAINTENANCE_INTERVAL_MS,
 	MAINTENANCE_STALE_AFTER_MS,
 	type MaintenanceSubject,
@@ -1102,6 +1104,8 @@ export class MultiNodeRouter {
 	private membership: Lease | undefined;
 	/** The maintenance lease while this broker is the swarm's maintainer (`maintain`). */
 	private maintenance: Lease | undefined;
+	private lostSweep: Lease | undefined;
+	private lostSweepRunning: Promise<void> | undefined;
 	private subscription: WakeUpSubscription | undefined;
 	private readonly presence = new Map<BrokerConnectedSession, PresenceEntry>();
 	private readonly inflight = new Map<string, Inflight>();
@@ -2793,12 +2797,36 @@ export class MultiNodeRouter {
 	 * for its return, has its unparked asks failed as "unavailable": marked ended, so of brokers that find it lost at
 	 * once only the one that marked an ask tells its asker, through the outbox as an ended recipient's failure.
 	 */
-	private async sweepLostRecipients(): Promise<void> {
+	private sweepLostRecipients(): Promise<void> {
+		return (this.lostSweepRunning ??= this.sweepLostRecipientsOnce().finally(() => {
+			this.lostSweepRunning = undefined;
+		}));
+	}
+
+	private async sweepLostRecipientsOnce(): Promise<void> {
+		if (this.closed) return;
 		const { afterRestartMs, afterStaleLeaseMs } = this.lostBounds;
-		const { leases } = this.state;
+		const { leases, pendingAsks } = this.state;
+		let sweeper: Lease | undefined;
+		if (pendingAsks.coordinatesLostSweep === true) {
+			if (this.lostSweep === undefined) {
+				const current = await leases.read(LOST_SWEEP_MAINTENANCE);
+				if (
+					current.status === "found" &&
+					current.lease.holderId !== this.brokerId &&
+					current.lease.ageMs <= LOST_SWEEP_STALE_AFTER_MS
+				) return;
+			}
+			const acquired = await leases.acquire(LOST_SWEEP_MAINTENANCE, this.brokerId, LOST_SWEEP_STALE_AFTER_MS);
+			this.lostSweep = sweeper = acquired.status === "acquired" ? acquired.lease : undefined;
+			if (sweeper === undefined) return;
+			if (this.closed) {
+				await leases.release(sweeper);
+				return;
+			}
+		}
 		const lostAfterMs = BROKER_LEASE_STALE_AFTER_MS + afterStaleLeaseMs;
-		// #6560: only the leases stale past the bound, which while every broker renews its sessions' is none: every
-		// broker sweeps every backup poll, and reading every lease each time grew with the square of the swarm.
+		// #6560: read only the leases stale past the bound. While every broker renews its sessions', this is none.
 		const aged =
 			leases.listAged === undefined
 				? (await leases.listLive("presence", Number.MAX_SAFE_INTEGER)).filter((lease) => lease.ageMs >= lostAfterMs)
@@ -2835,9 +2863,13 @@ export class MultiNodeRouter {
 			live.add(subject.targetIdentity);
 		}
 		for (const [sessionId, { from, targetIdentity, boundMs }] of lost) {
+			if (this.closed) return;
 			if (live.has(sessionId) || live.has(targetIdentity) || this.host.sessions.has(sessionId)) continue;
-			if (await this.reservedForReturn(sessionId, targetIdentity, from)) continue;
-			const ended = await this.state.pendingAsks.endLost(sessionId);
+			if (await this.reservedForReturn(sessionId, targetIdentity, from) || this.host.sessions.has(sessionId)) continue;
+			const ended = await pendingAsks.endLost(
+				sessionId,
+				sweeper === undefined ? undefined : { targetIdentity, sweeper },
+			);
 			if (ended.status !== "listed") continue;
 			const reason = lostRecipientReason(from.name ?? sessionId, boundMs);
 			await this.failAsksTo(from, ended.asks, reason, "ended", "outside-groups", true);
@@ -6596,8 +6628,8 @@ export class MultiNodeRouter {
 	 * maintainer reads the lease and goes on while another holds it live; the maintainer takes it again, which renews
 	 * it, and so stays the maintainer while it runs. Once it stops, its lease goes stale after
 	 * `MAINTENANCE_STALE_AFTER_MS` (or is free at once, when it closed) and the next broker to check takes it over.
-	 * Nothing here is needed for delivery: a broker's own scans and the sweeps for a stopped broker's recipients stay in
-	 * `backupPoll`, on every broker.
+	 * Nothing here is needed for delivery; that stays in `backupPoll`. On PostgreSQL the more frequent sweep for a
+	 * stopped broker's recipients elects its own leader, independently of retention.
 	 */
 	private async maintain(): Promise<void> {
 		const { leases } = this.state;
@@ -6764,6 +6796,7 @@ export class MultiNodeRouter {
 			if (this.membership !== undefined) await this.state.leases.release(this.membership);
 			// Free for the next broker to check, rather than once it went stale.
 			if (this.maintenance !== undefined) await this.state.leases.release(this.maintenance);
+			if (this.lostSweep !== undefined) await this.state.leases.release(this.lostSweep);
 		} catch (error) {
 			this.report(error);
 		}

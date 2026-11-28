@@ -1,4 +1,4 @@
-import { dialectOf, type SqliteRow, validateStoragePrefix } from "@bastani/atomic/storage";
+import { dialectOf, fencedPath, type SqliteRow, validateStoragePrefix } from "@bastani/atomic/storage";
 import type {
 	IntercomBrokerStateOptions,
 	InvalidStateInput,
@@ -17,10 +17,15 @@ import type {
 	ReplyRoute,
 	StateStoreInvalidReason,
 } from "./multinode-state-store.js";
-import { SETTLED_ASK_RETENTION_MS } from "./multinode-state-store.js";
+import {
+	BROKER_LEASE_STALE_AFTER_MS,
+	LOST_SWEEP_MAINTENANCE,
+	LOST_SWEEP_STALE_AFTER_MS,
+	SETTLED_ASK_RETENTION_MS,
+} from "./multinode-state-store.js";
 import { addMissingColumns } from "./sql-add-column.js";
 import { storeNow } from "./sql-retention.js";
-import { ensureBrokerSchema, RETRY_UNAPPLIED, withBrokerSchemaCatalog } from "./sql-schema.js";
+import { brokerSchemaCurrent, ensureBrokerSchema, RETRY_UNAPPLIED, withBrokerSchemaCatalog } from "./sql-schema.js";
 
 type AskRow = SqliteRow & { sender_session_id: string; target_session_id: string; message_id: string };
 
@@ -60,8 +65,9 @@ async function openPendingAskStoreInCatalog({
 	database,
 	prefix,
 }: IntercomBrokerStateOptions): Promise<PendingAskStore> {
-	const table = `${validateStoragePrefix(prefix, dialectOf(database).name)}intercom_pending_asks`;
-	const { types, nowMs } = dialectOf(database);
+	const { name, types, nowMs } = dialectOf(database);
+	const storagePrefix = validateStoragePrefix(prefix, name);
+	const table = `${storagePrefix}intercom_pending_asks`;
 	/**
 	 * Its transactions read and write this table and the settled asks alone, which no other store touches, so they
 	 * exclude one another, not every writer of the database (#6560).
@@ -111,8 +117,11 @@ async function openPendingAskStoreInCatalog({
 	const reverseRoute = "sender_session_id = ? AND target_session_id = ? AND message_id = ?";
 	const reverseParams = (route: ReplyRoute) =>
 		[route.replyTargetSessionId, route.replySenderSessionId, route.replyTo] as const;
+	const leases = `${storagePrefix}intercom_leases`;
+	let addressColumns: Promise<boolean> | undefined;
 
 	return {
+		...(name === "postgres" ? { coordinatesLostSweep: true as const } : {}),
 		async record(ask): Promise<PendingAskRecordResult> {
 			const bad = invalidAsk(ask);
 			if (bad !== undefined) return bad;
@@ -288,8 +297,58 @@ async function openPendingAskStoreInCatalog({
 			);
 			return { status: "listed", asks: rows.map(toAsk) };
 		},
-		async endLost(targetSessionId): Promise<PendingAskListResult> {
+		async endLost(targetSessionId, guard): Promise<PendingAskListResult> {
 			if (targetSessionId.length === 0) return invalid("empty-session-id");
+			if (name === "postgres") {
+				if (
+					guard !== undefined &&
+					(guard.sweeper.key.kind !== "maintenance" || guard.sweeper.key.task !== LOST_SWEEP_MAINTENANCE.task)
+				) return { status: "listed", asks: [] };
+				// The scan is only a hint. Recheck the leader's fence and the recipient in this write's snapshot.
+				// Lock existing presence rows too, so an in-flight renewal or takeover causes a retry rather than a
+				// decision from the previous version of the row. Do not wait in a queue for any of these locks.
+				let fences = "";
+				let canMark = "";
+				const params: Array<string | number> = [];
+				if (guard !== undefined) {
+					const indexed = await (addressColumns ??= brokerSchemaCurrent(database, prefix, "lease-addresses"));
+					const presenceId = indexed
+						? "presence_id"
+						: `CASE WHEN subject_json !~ (chr(92) || chr(92) || 'u(0000|[dD][89a-fA-F])')
+							THEN subject_json::json #>> '{session,id}' END`;
+					fences = `sweeper AS MATERIALIZED (
+						SELECT 1 FROM ${leases} WHERE kind = 'maintenance' AND key = ? AND holder_id = ?
+							AND fencing_token = ? AND renewed_at >= ${nowMs} - ? FOR SHARE NOWAIT
+					), recipient AS MATERIALIZED (
+						SELECT holder_id, renewed_at FROM ${leases} WHERE kind = 'presence'
+							AND (key IN (?, ?) OR ${presenceId} IN (?, ?)) ORDER BY key FOR SHARE NOWAIT
+					), `;
+					canMark = `AND EXISTS (SELECT 1 FROM sweeper) AND NOT EXISTS (
+						SELECT 1 FROM recipient WHERE holder_id IS NOT NULL AND renewed_at >= ${nowMs} - ?
+					)`;
+					params.push(
+						LOST_SWEEP_MAINTENANCE.task, guard.sweeper.holderId, guard.sweeper.fencingToken, LOST_SWEEP_STALE_AFTER_MS,
+						guard.targetIdentity, targetSessionId, targetSessionId, guard.targetIdentity,
+					);
+				}
+				const open = "target_session_id = ? AND park_owner IS NULL AND replied IS NULL AND ended_at IS NULL";
+				const mark = {
+					sql: `WITH ${fences} open_asks AS MATERIALIZED (
+						SELECT "order" FROM ${table} WHERE ${open} ${canMark} ORDER BY "order" FOR UPDATE SKIP LOCKED
+					), marked AS (
+						UPDATE ${table} SET ended_at = ${nowMs} WHERE "order" IN (SELECT "order" FROM open_asks)
+						RETURNING "order", sender_session_id, target_session_id, message_id
+					) SELECT sender_session_id, target_session_id, message_id FROM marked ORDER BY "order"`,
+					params: [...params, targetSessionId, ...(guard === undefined ? [] : [BROKER_LEASE_STALE_AFTER_MS])],
+				};
+				const rows = await database.transaction((tx) => tx.all<AskRow>(mark.sql, ...mark.params), {
+					...RETRY_UNAPPLIED,
+					concurrency: { kind: "fenced", audit: fencedPath("intercom-lost-ask") },
+					leading: [mark],
+					leadingOnly: true,
+				});
+				return { status: "listed", asks: rows.map(toAsk) };
+			}
 			const rows = await database.transaction(async (tx) => {
 				const open = await tx.all<AskRow & { order: number | bigint }>(
 					`SELECT "order", sender_session_id, target_session_id, message_id FROM ${table}

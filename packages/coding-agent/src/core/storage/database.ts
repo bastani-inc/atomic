@@ -216,6 +216,7 @@ export interface SqliteDatabase extends SqliteExecutor {
 	 * from it instead of reading the catalog again. Undefined after the first call, and where the driver read none.
 	 */
 	takeOpenedCatalog?(): StorageOpenedCatalog | undefined;
+	/** Keep the transaction to database work. Await I/O through `transaction` only; finish other work before opening it or after it commits. */
 	transaction<T>(
 		callback: (transaction: SqliteExecutor) => Promise<T>,
 		options?: SqliteTransactionOptions,
