@@ -1,10 +1,20 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { visibleWidth } from "@bastani/atomic-tui";
 import { test, vi } from "vitest";
+import {
+	makeTempDirectory,
+	moduleDir,
+	removeTempDirectory,
+	spawnSyncCollect,
+	writeFileEnsuringDir,
+} from "../../../test/helpers/runtime.js";
 import type { AccountUsage, UsageRow } from "../src/core/subscription-usage.js";
 import type { UsageWindow } from "../src/core/subscription-usage-endpoints.js";
 import { UsageSelector } from "../src/modes/interactive/components/usage-selector.js";
 import { initTheme } from "../src/modes/interactive/theme/theme.js";
+import { getSubscriptionUsage } from "../src/subscription-usage-sdk.js";
 import { ESCAPE, startMainChat } from "./helpers/main-chat-terminal.js";
 
 test("renders readable 80-column usage, then refreshes and closes without color (#6849)", async () => {
@@ -124,6 +134,86 @@ test.each([
 		}
 	},
 );
+
+test("invalid usage window lengths stay unknown in the overlay, CLI JSON, RPC, and SDK (#6849)", async () => {
+	const provider = "kimi-coding";
+	const endpoint = "https://api.kimi.com/coding/v1/usages";
+	const limits = [
+		["Overflow", 1e306, "TIME_UNIT_HOUR"],
+		["Negative", -1, "TIME_UNIT_MINUTE"],
+		["NaN value", "NaN", "TIME_UNIT_MINUTE"],
+		["Nonnumeric", "invalid", "TIME_UNIT_MINUTE"],
+		["Invalid unit", 300, "NOT_A_MINUTE"],
+	] as const;
+	const payload = {
+		limits: limits.map(([name, duration, timeUnit]) => ({
+			name,
+			detail: { used: 42, limit: 100 },
+			window: { duration, timeUnit },
+		})),
+	};
+	const expected = limits.map(([label]) => ({ label, usedPercent: 42, durationSeconds: null, resetsAt: null }));
+	const credential = {
+		type: "oauth" as const,
+		access: "fixture-access",
+		refresh: "fixture-refresh",
+		expires: Date.now() + 3_600_000,
+	};
+	const agentDir = makeTempDirectory("atomic-usage-window-");
+	const chat = await startMainChat("isolated");
+	const originalFetch = globalThis.fetch;
+	const fetchSpy = vi
+		.spyOn(globalThis, "fetch")
+		.mockImplementation((input, init) =>
+			String(input) === endpoint ? Promise.resolve(Response.json(payload)) : originalFetch(input, init),
+		);
+	try {
+		delete process.env.ATOMIC_OFFLINE; // The chat runs offline by default; the usage endpoint is stubbed.
+		assert(chat.pair);
+		const modelRuntime = chat.pair.engine.session.modelRuntime;
+		await modelRuntime.saveCredential(provider, credential, { refreshCatalog: false });
+		const [sdk] = (await getSubscriptionUsage({ modelRuntime, accounts: [provider] })).accounts;
+		assert(sdk?.status === "ready");
+		assert.deepEqual(sdk.windows, expected);
+		const rpc = await chat.pair.runtime.loadAccountUsage(provider, true);
+		assert(rpc.status === "ready");
+		assert.deepEqual(rpc.windows, expected);
+		chat.press("/usage");
+		chat.press("\r");
+		const screen = (await chat.settled(/Invalid unit.*42% used/)).join("\n");
+		assert.equal(screen.match(/42% used/g)?.length, limits.length);
+		assert.doesNotMatch(screen, /\([^\n]*(?:Infinity|NaN|\d+ (?:d|h|min|s))[^\n]*\)/);
+
+		await writeFileEnsuringDir(join(agentDir, "auth.json"), JSON.stringify({ [provider]: credential }));
+		const cwd = join(moduleDir(import.meta.url), "..");
+		// Load the dispatcher before replacing fetch, so the CLI preserves the fixture transport.
+		const preload = `await import(${JSON.stringify(pathToFileURL(join(cwd, "dist/main.js")).href)});
+			const fetch = globalThis.fetch;
+			globalThis.fetch = (input, init) => String(input) === ${JSON.stringify(endpoint)}
+				? Promise.resolve(Response.json(${JSON.stringify(payload)})) : fetch(input, init);`;
+		const cli = spawnSyncCollect(
+			[
+				process.execPath,
+				"--import",
+				`data:text/javascript,${encodeURIComponent(preload)}`,
+				"dist/cli.js",
+				"usage",
+				"--json",
+			],
+			{ cwd, env: { ATOMIC_CODING_AGENT_DIR: agentDir, ATOMIC_OFFLINE: "0" } },
+		);
+		assert.equal(cli.exitCode, 0, cli.stderr.toString());
+		assert.deepEqual(
+			JSON.parse(cli.stdout.toString()).accounts.find((account: AccountUsage) => account.provider === provider)
+				?.windows,
+			expected,
+		);
+	} finally {
+		fetchSpy.mockRestore();
+		await chat.stop();
+		removeTempDirectory(agentDir);
+	}
+});
 
 test("the isolated engine finishes a turn while /usage is waiting for a provider (#6849)", async () => {
 	const chat = await startMainChat("isolated");

@@ -52,6 +52,7 @@ const endpoint: Record<SubscriptionProvider, string> = {
 };
 const HOUR = 3600;
 const WEEK = 7 * 24 * HOUR;
+const MAX_USAGE_WINDOW_SECONDS = 10 * 365 * 24 * HOUR;
 
 function object(value: unknown): Record<string, unknown> | undefined {
 	return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -62,6 +63,13 @@ function object(value: unknown): Record<string, unknown> | undefined {
 function number(value: unknown): number | undefined {
 	const parsed = typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value.trim()) ? Number(value) : value;
 	return typeof parsed === "number" && Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+function parseWindowSeconds(value: unknown, secondsPerUnit = 1): number | undefined {
+	const duration = number(value);
+	if (duration === undefined) return undefined;
+	const seconds = duration * secondsPerUnit;
+	return seconds > 0 && seconds <= MAX_USAGE_WINDOW_SECONDS ? seconds : undefined;
 }
 
 function isoDate(ms: number): string | undefined {
@@ -111,7 +119,7 @@ function codexWindowLabel(key: "primary" | "secondary", seconds: number | undefi
 function codexWindows(usage: Record<string, unknown> | undefined, name?: string): UsageWindow[] {
 	return (["primary", "secondary"] as const).flatMap((key) => {
 		const raw = object(usage?.[`${key}_window`]);
-		const seconds = number(raw?.limit_window_seconds);
+		const seconds = parseWindowSeconds(raw?.limit_window_seconds);
 		const label = codexWindowLabel(key, seconds);
 		const resetIn = number(raw?.reset_after_seconds);
 		return usageWindow(
@@ -187,8 +195,7 @@ function fromClaude(payload: Record<string, unknown>, token: string): UsageDetai
 
 function periodSeconds(start: string | undefined, end: string | undefined): number | undefined {
 	if (!start || !end) return undefined;
-	const seconds = (Date.parse(end) - Date.parse(start)) / 1000;
-	return seconds > 0 ? seconds : undefined;
+	return parseWindowSeconds((Date.parse(end) - Date.parse(start)) / 1000);
 }
 
 function percent(used: number | undefined, limit: number | undefined): number | undefined {
@@ -287,14 +294,22 @@ function fromKimi(payload: Record<string, unknown>, token: string): UsageDetails
 	const limits = items(data.limits).flatMap((item, i) => {
 		const window = object(item.window);
 		const detail = object(item.detail) ?? item;
-		const duration = number(window?.duration ?? item.duration ?? detail.duration);
 		const rawUnit = window?.timeUnit ?? item.timeUnit ?? detail.timeUnit;
-		const unit = typeof rawUnit === "string" ? rawUnit.toUpperCase() : "";
+		const unit = typeof rawUnit === "string" ? rawUnit.toUpperCase().replace(/^TIME_UNIT_|S$/g, "") : rawUnit;
+		const secondsPerUnit =
+			unit === "MINUTE"
+				? 60
+				: unit === "HOUR"
+					? HOUR
+					: unit === "DAY"
+						? 24 * HOUR
+						: unit === "SECOND" || unit === undefined
+							? 1
+							: undefined;
 		const seconds =
-			duration === undefined
+			secondsPerUnit === undefined
 				? undefined
-				: duration *
-					(unit.includes("MINUTE") ? 60 : unit.includes("HOUR") ? HOUR : unit.includes("DAY") ? 24 * HOUR : 1);
+				: parseWindowSeconds(window?.duration ?? item.duration ?? detail.duration, secondsPerUnit);
 		const label =
 			seconds === 5 * HOUR
 				? "Session"
@@ -443,8 +458,7 @@ export function usageWindowsFromHeaders(provider: "claude" | "codex", headers: R
 	if (provider === "codex") {
 		return (["primary", "secondary"] as const).flatMap((key) => {
 			const prefix = `x-codex-${key}`;
-			const minutes = number(headers[`${prefix}-window-minutes`]);
-			const seconds = minutes === undefined ? undefined : minutes * 60;
+			const seconds = parseWindowSeconds(headers[`${prefix}-window-minutes`], 60);
 			return usageWindow(
 				codexWindowLabel(key, seconds),
 				number(headers[`${prefix}-used-percent`]),
@@ -468,8 +482,7 @@ export function usageWindowsFromCodexEvent(value: unknown): UsageWindow[] {
 	const windows = object(event.rate_limits);
 	return (["primary", "secondary"] as const).flatMap((key) => {
 		const window = object(windows?.[key]);
-		const minutes = number(window?.window_minutes);
-		const seconds = minutes === undefined ? undefined : minutes * 60;
+		const seconds = parseWindowSeconds(window?.window_minutes, 60);
 		return usageWindow(
 			codexWindowLabel(key, seconds),
 			number(window?.used_percent),
