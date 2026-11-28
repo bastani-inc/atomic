@@ -241,7 +241,13 @@ export function detectInstallChange(packageJsonPath = startupPackageJsonPath): I
 export async function detectInstallChangeAsync(
 	packageJsonPath = startupPackageJsonPath,
 ): Promise<InstallChange | undefined> {
-	if (isBunBinary || !packageJsonPath) return undefined;
+	if (isBunBinary) {
+		const { findBinaryInstall } = await import("./config-binary-install.js");
+		const install = await findBinaryInstall();
+		if (!install || install.executable === install.activeExecutable) return undefined;
+		packageJsonPath = join(dirname(install.activeExecutable), "package.json");
+	}
+	if (!packageJsonPath) return undefined;
 	let installed: PackageJson;
 	try {
 		installed = JSON.parse(stripBom(await readFile(packageJsonPath, "utf-8"))) as PackageJson;

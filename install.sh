@@ -257,6 +257,8 @@ percent_decode() {
 }
 
 REQUESTED_REF=${ATOMIC_VERSION:-}
+UPDATE_FROM=
+UPDATE_ARCHIVE=
 FORCE_INSTALL=0
 if [ "${ATOMIC_FORCE_INSTALL:-}" = 1 ]; then
     FORCE_INSTALL=1
@@ -278,6 +280,16 @@ while [ "$#" -gt 0 ]; do
             [ "$#" -gt 0 ] || fail "-r requires a release tag"
             [ -n "$1" ] || fail "-r requires a non-empty release tag"
             REQUESTED_REF=$1
+            ;;
+        --update-from)
+            shift
+            [ "$#" -gt 0 ] || fail "missing running launcher"
+            UPDATE_FROM=$1
+            ;;
+        --update-archive)
+            shift
+            [ "$#" -gt 0 ] || fail "missing verified archive"
+            UPDATE_ARCHIVE=$1
             ;;
         --force)
             FORCE_INSTALL=1
@@ -347,7 +359,10 @@ for required_command in uname tar mkdir mv chmod ln rm rmdir; do
     command -v "$required_command" >/dev/null 2>&1 || fail "required command not found: $required_command"
 done
 
-if command -v curl >/dev/null 2>&1; then
+if [ -n "$UPDATE_ARCHIVE" ]; then
+    [ -n "$UPDATE_FROM" ] && [ -n "$REQUESTED_REF" ] || fail "self-update requires the running launcher and a release tag"
+    DOWNLOADER=
+elif command -v curl >/dev/null 2>&1; then
     DOWNLOADER=curl
 elif command -v wget >/dev/null 2>&1; then
     DOWNLOADER=wget
@@ -1594,7 +1609,13 @@ if [ ! -d "$INSTALL_ROOT" ]; then
     CREATED_INSTALL_ROOT=1
 fi
 acquire_install_lock
-sweep_install_leftovers
+if [ -n "$UPDATE_ARCHIVE" ]; then
+    # shellcheck disable=SC3013 # -ef compares the physical launchers
+    [ -L "$INSTALL_ROOT/current" ] && [ "$INSTALL_ROOT/current/atomic" -ef "$UPDATE_FROM" ] ||
+        fail "the active installation changed; rerun atomic update with the active launcher"
+else
+    sweep_install_leftovers
+fi
 
 # Read the installed version from where `current` points rather than executing
 # the existing binary: a hung or broken install is exactly what a rerun repairs,
@@ -1608,6 +1629,7 @@ if [ -L "$INSTALL_ROOT/current" ] && [ -d "$INSTALL_ROOT/current" ]; then
     case $installed_physical in
         */versions/*)
             installed_encoded=${installed_physical##*/}
+            installed_encoded=${installed_encoded%.atomic-update-*}
             if INSTALLED_VERSION=$(percent_decode "$installed_encoded") &&
                 is_atomic_release_tag "$INSTALLED_VERSION"; then
                 :
@@ -1687,7 +1709,9 @@ if [ -n "$REQUESTED_REF" ]; then
     REQUESTED_REF_ENCODED=$(percent_encode "$REQUESTED_REF")
     RELEASE_TAG_ENCODED=$REQUESTED_REF_ENCODED
 fi
-if [ -n "$REQUESTED_REF" ] && [ "$FORCE_INSTALL" -eq 0 ] && [ "$INSTALLED_VERSION" = "$REQUESTED_REF" ] &&
+if [ -n "$UPDATE_ARCHIVE" ]; then
+    RELEASE_TAG=$REQUESTED_REF
+elif [ -n "$REQUESTED_REF" ] && [ "$FORCE_INSTALL" -eq 0 ] && [ "$INSTALLED_VERSION" = "$REQUESTED_REF" ] &&
     installed_launcher_is_verified; then
     # The pinned release is already installed and healthy: it needs no network request.
     RELEASE_TAG=$REQUESTED_REF
@@ -1755,7 +1779,7 @@ PLATFORM_LABEL=${ASSET_NAME#atomic-}
 PLATFORM_LABEL=${PLATFORM_LABEL%.tar.gz}
 printf '%sInstalling atomic version:%s %s (%s)\n' "$MUTED" "$RESET" "$RELEASE_TAG" "$PLATFORM_LABEL"
 
-if [ -n "$INSTALLED_VERSION" ]; then
+if [ -z "$UPDATE_ARCHIVE" ] && [ -n "$INSTALLED_VERSION" ]; then
     if [ "$INSTALLED_VERSION" = "$RELEASE_TAG" ] && [ "$FORCE_INSTALL" -eq 0 ] && installed_launcher_is_healthy; then
         printf '%satomic %s is already installed; skipping download (use --force to reinstall)%s\n' \
             "$MUTED" "$RELEASE_TAG" "$RESET"
@@ -1772,11 +1796,17 @@ fi
 # ATOMIC_RELEASE_BASE_URL only redirects the asset and SHA256SUMS downloads
 # (testing only); tag resolution and checksum verification are unchanged.
 RELEASE_BASE=${ATOMIC_RELEASE_BASE_URL:-$GITHUB_WEB/$REPOSITORY/releases/download/$RELEASE_TAG_ENCODED}
-if ! download_archive "$RELEASE_BASE/$ASSET_NAME" "$ARCHIVE_PATH"; then
-    fail "failed to download release asset: $ASSET_NAME"
-fi
-if ! download_file "$RELEASE_BASE/$CHECKSUM_FILE" "$CHECKSUM_PATH"; then
-    fail "failed to download $CHECKSUM_FILE"
+if [ -n "$UPDATE_ARCHIVE" ]; then
+    [ "${UPDATE_ARCHIVE##*/}" = "$ASSET_NAME" ] || fail "verified release archive does not match this platform"
+    ARCHIVE_PATH=$UPDATE_ARCHIVE
+    CHECKSUM_PATH=${UPDATE_ARCHIVE%/*}/$CHECKSUM_FILE
+else
+    if ! download_archive "$RELEASE_BASE/$ASSET_NAME" "$ARCHIVE_PATH"; then
+        fail "failed to download release asset: $ASSET_NAME"
+    fi
+    if ! download_file "$RELEASE_BASE/$CHECKSUM_FILE" "$CHECKSUM_PATH"; then
+        fail "failed to download $CHECKSUM_FILE"
+    fi
 fi
 
 EXPECTED_CHECKSUM=
@@ -1824,6 +1854,35 @@ printf '%sVerified SHA256, extracted, and checked atomic --version%s\n' "$MUTED"
 
 VERSIONS_DIR=$INSTALL_ROOT/versions
 CURRENT_PATH=$INSTALL_ROOT/current
+
+if [ -n "$UPDATE_ARCHIVE" ]; then
+    [ -w "$INSTALL_ROOT" ] && [ -w "$VERSIONS_DIR" ] || fail "install directory is not writable: $INSTALL_ROOT"
+    payload_is_complete "$PAYLOAD_ROOT" || fail "verified release archive is missing required files"
+    [ "$("$PAYLOAD_ROOT/atomic" --version)" = "$RELEASE_TAG" ] || fail "staged atomic version did not match $RELEASE_TAG"
+    probe_mv_no_follow
+    [ -n "$MV_NO_FOLLOW" ] || fail "this system's mv cannot switch the active release in one rename"
+    VERSION_STAGE=$VERSIONS_DIR/.stage-$TRANSACTION_ID
+    VERSION_PATH=$VERSIONS_DIR/$RELEASE_TAG_ENCODED
+    if path_exists "$VERSION_PATH"; then
+        # Never replace a payload that another process may still be using, even with --force.
+        VERSION_PATH=$VERSION_PATH.atomic-update-$TRANSACTION_ID
+    fi
+    CURRENT_NEXT=$INSTALL_ROOT/.current-$TRANSACTION_ID
+    mv "$PAYLOAD_ROOT" "$VERSION_STAGE" || fail "unable to stage the new release in $VERSIONS_DIR"
+    mv "$VERSION_STAGE" "$VERSION_PATH" || fail "unable to install the new release in $VERSIONS_DIR"
+    VERSION_STAGE=
+    ln -s "versions/${VERSION_PATH##*/}" "$CURRENT_NEXT" || fail "unable to stage the active release pointer in $INSTALL_ROOT"
+    holds_install_lock || fail "another atomic installer took over $INSTALL_ROOT; rerun atomic update"
+    mv "$MV_NO_FOLLOW" "$CURRENT_NEXT" "$CURRENT_PATH" || fail "unable to switch the active release in $INSTALL_ROOT"
+    INSTALL_COMMITTED=1
+    BIN_PATH=$VERSION_PATH/atomic
+    if release_has_intercom_command "$RELEASE_TAG" 2>/dev/null && installed_has_intercom_upgrade; then
+        if ! "$BIN_PATH" intercom upgrade </dev/null; then
+            printf 'warning: updated atomic, but "atomic intercom upgrade" failed; run it manually if new sessions do not start.\n' >&2
+        fi
+    fi
+    exit 0
+fi
 
 BIN_DIRECTORY_STOP=$(nearest_existing_directory "$BIN_DIR" && printf '_') ||
     fail "unable to find an existing parent for ATOMIC_BIN_DIR: $BIN_DIR"

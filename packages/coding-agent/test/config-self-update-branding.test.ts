@@ -15,9 +15,9 @@ const binaryRuntime: SelfUpdateRuntime = {
 const expected = "Download from: https://github.com/bastani-inc/atomic/releases/latest";
 
 describe("standalone Atomic update guidance", () => {
-	it("directs bun binaries to the Atomic release target", () => {
+	it("suggests the binary self-update command and keeps the Atomic release link as a manual fallback (#6841)", () => {
 		expect(getSelfUpdateUnavailableInstructionForRuntime(binaryRuntime, "@bastani/atomic")).toBe(expected);
-		expect(getUpdateInstructionForRuntime(binaryRuntime, "@bastani/atomic")).toBe(expected);
+		expect(getUpdateInstructionForRuntime(binaryRuntime, "@bastani/atomic")).toBe("Run: atomic update");
 		expect(expected).not.toContain("pi-mono");
 	});
 });
