@@ -162,7 +162,7 @@ Run `/tasks` (or `/tasks <id>`) to view all running and recent subagents and mai
 
 ## Task heartbeats
 
-Running shells and subagents send a periodic heartbeat to the launching chat every 15 minutes by default. A heartbeat is a routine status check, never a failure signal or stop trigger: press `Ctrl+O` on a heartbeat card to expand recent shell lines or subagent metrics (elapsed time, current tool, turns, tokens, and model).
+Running shells and subagents send a periodic heartbeat to the launching chat every 15 minutes by default. A heartbeat is a routine status check, never a failure signal or stop trigger: press `Ctrl+O` on a heartbeat card to expand recent shell lines or subagent status (elapsed time, last activity, current or last tool, turns, tool calls, and model).
 
 Override the interval per call with `heartbeatMs` (`0` disables; minimum `60000` ms / 1 minute):
 

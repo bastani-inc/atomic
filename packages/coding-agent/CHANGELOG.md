@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Task heartbeats no longer show a subagent's token count. Subagents compact automatically, so a high count doesn't mean a task is stuck and shouldn't prompt a handoff. Extensions that display token usage can still read `TaskRecord.metrics.tokenCount`; `TaskHeartbeatDetails` no longer includes it.
+
 ### Fixed
 
 - Background snapshot cleanup now backs off instead of making sessions queue while it waits for a busy database. Cleanup still briefly pauses writes while deleting a batch to protect snapshots used by sessions and forks ([#6831](https://github.com/bastani-inc/atomic/issues/6831)).
