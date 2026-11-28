@@ -11,6 +11,7 @@ export interface BinaryInstall {
 	executable: string;
 	version: string;
 	activeExecutable: string;
+	activeVersion: string;
 	binDir?: string;
 }
 
@@ -63,7 +64,10 @@ export async function findBinaryInstall(executable?: string): Promise<BinaryInst
 	if (process.platform === "win32" && !windowsLauncher) return undefined;
 	const active = await physicalPath(windowsLauncher ?? join(root, "current", "atomic"));
 	if (!active) return undefined;
-	const activeVersionsDir = dirname(dirname(active));
+	const activeVersionDir = dirname(active);
+	const activeVersion = VERSION_DIRECTORY.exec(basename(activeVersionDir))?.[1];
+	if (!activeVersion) return undefined;
+	const activeVersionsDir = dirname(activeVersionDir);
 	if (
 		process.platform === "win32"
 			? activeVersionsDir.toLowerCase() !== versionsDir.toLowerCase()
@@ -75,6 +79,7 @@ export async function findBinaryInstall(executable?: string): Promise<BinaryInst
 		executable: physical,
 		version,
 		activeExecutable: active,
+		activeVersion,
 		...(windowsLauncher ? { binDir: dirname(dirname(windowsLauncher)) } : {}),
 	};
 }

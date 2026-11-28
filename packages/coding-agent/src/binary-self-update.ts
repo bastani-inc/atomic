@@ -193,13 +193,22 @@ try {
 finally { $zip.Dispose() }
 `;
 
-async function installArchive(install: BinaryInstall, archive: string, dir: string, tag: string): Promise<void> {
+async function installArchive(
+	install: BinaryInstall,
+	archive: string,
+	dir: string,
+	tag: string,
+	executable?: string,
+): Promise<void> {
 	const env: NodeJS.ProcessEnv = {
 		...process.env,
 		ATOMIC_INSTALL_DIR: install.root,
 		ATOMIC_BIN_DIR: install.binDir ?? join(install.root, "bin"),
 	};
 	for (const name of [...getEnvNames(ENV_PACKAGE_DIR), "GITHUB_TOKEN", "GH_TOKEN"]) delete env[name];
+	const retry = `Retry \`${APP_NAME} update\` or reinstall with the official release installer.`;
+	const installFailure =
+		"Could not update the release install; retry the update or reinstall with the official release installer";
 	if (install.binDir) {
 		const installer = join(dir, "install.ps1");
 		const command = "powershell.exe";
@@ -230,7 +239,7 @@ async function installArchive(install: BinaryInstall, archive: string, dir: stri
 				archive,
 			],
 			env,
-			"Could not update the release install",
+			installFailure,
 		);
 	} else {
 		await run(
@@ -251,7 +260,29 @@ async function installArchive(install: BinaryInstall, archive: string, dir: stri
 				archive,
 			],
 			env,
-			"Could not update the release install",
+			installFailure,
+		);
+	}
+
+	// A successful installer exit does not prove it switched the active launcher.
+	const installed = await findBinaryInstall(executable);
+	const failed = `Could not update ${APP_NAME} to ${tag}:`;
+	if (!installed || installed.root !== install.root) {
+		throw new Error(`${failed} could not find the active launcher in this installation. ${retry}`);
+	}
+	if (installed.activeExecutable === install.activeExecutable || installed.activeVersion !== tag) {
+		throw new Error(`${failed} the current launcher still points to ${installed.activeVersion}. ${retry}`);
+	}
+	const version = spawnLaunchedProcessSync(processLaunch(installed.activeExecutable, { env }), ["--version"], {
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "ignore"],
+		timeout: 10_000,
+		env,
+	});
+	const reported = version.status === 0 ? version.stdout.trim() : undefined;
+	if (reported !== tag) {
+		throw new Error(
+			`${failed} the active binary ${reported ? `reports ${reported}` : "did not report a version"}. ${retry}`,
 		);
 	}
 }
@@ -288,7 +319,7 @@ export async function updateBinaryInstall(options: BinaryUpdateOptions = {}): Pr
 		await download(`${base}/SHA256SUMS`, "SHA256SUMS", manifest);
 		await download(`${base}/${asset}`, asset, archive);
 		await verifyArchive(archive, manifest, asset);
-		await installArchive(install, archive, dir, version);
+		await installArchive(install, archive, dir, version, options.executable);
 		return { status: "updated", previous: install.version, version };
 	} finally {
 		await rm(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });

@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	readlinkSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -51,6 +60,7 @@ function powershell(command: string, variables: NodeJS.ProcessEnv): string {
 
 interface ReleaseFixtureOptions {
 	tag?: string;
+	installerSource?: string;
 	/** Terminate the actual transaction, not a mock of the install filesystem. */
 	interruptBefore?: string;
 }
@@ -97,7 +107,9 @@ function fixture(options: ReleaseFixtureOptions = {}) {
 	mkdirSync(binDir);
 	const installer = windows ? "install.ps1" : "install.sh";
 	const source = fileURLToPath(new URL(`../../../${installer}`, import.meta.url));
-	if (options.interruptBefore) {
+	if (options.installerSource !== undefined) {
+		writeFileSync(join(payload, installer), options.installerSource);
+	} else if (options.interruptBefore) {
 		const text = readFileSync(source, "utf8").replace(/\r\n/g, "\n");
 		const cut = options.interruptBefore;
 		assert.equal(text.split(cut).length, 2, `the interruption point must be unique: ${cut}`);
@@ -210,6 +222,44 @@ test.skipIf(!supported)(
 			assert.equal(spawnSyncCollect([input.oldLauncher, "--version"]).stdout.toString().trim(), "1.0.0");
 			assert.equal(readFileSync(input.marker, "utf8"), "1.1.0");
 			assert.equal(requests.length, 3);
+		});
+	},
+);
+
+test.skipIf(windows || !supported)(
+	"fails when a bundled installer masks its parse error and leaves current unchanged (#6841)",
+	async () => {
+		const input = fixture({ installerSource: "#!/bin/sh\ntrap 'exit 0' 0\nif )\n" });
+		await withRelease(input, async (urls) => {
+			await assert.rejects(
+				updateBinaryInstall({ ...urls, executable: input.executable }),
+				/current launcher still points to 1\.0\.0.*reinstall/i,
+			);
+			assert.equal(readlinkSync(join(input.install, "current")), "versions/1.0.0");
+			assert.equal(input.readActiveVersion(), "1.0.0");
+			assert.equal(existsSync(input.marker), false);
+		});
+	},
+);
+
+test.skipIf(windows || !supported)(
+	"checks the version the activated binary actually runs, not just its directory name (#6841)",
+	async () => {
+		const input = fixture({
+			installerSource: `#!/bin/sh
+set -eu
+cd "$ATOMIC_INSTALL_DIR"
+cp -R versions/1.0.0 versions/1.1.0
+rm current
+ln -s versions/1.1.0 current
+`,
+		});
+		await withRelease(input, async (urls) => {
+			await assert.rejects(
+				updateBinaryInstall({ ...urls, executable: input.executable }),
+				/Could not update atomic to 1\.1\.0: the active binary reports 1\.0\.0.*reinstall/i,
+			);
+			assert.equal(input.readActiveVersion(), "1.0.0");
 		});
 	},
 );
