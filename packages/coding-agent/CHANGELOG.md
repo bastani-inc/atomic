@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Model retries and fallbacks wait for the previous attempt to finish, so chat no longer switches to a backup model and ends the turn without asking it for a reply ([#6846](https://github.com/bastani-inc/atomic/issues/6846)).
+
 ## [0.10.18] - 2026-11-28
 
 Atomic keeps shared PostgreSQL sessions moving through stalls and maintenance, makes conversations easier to resume, and makes tool output and background updates easier to read.
