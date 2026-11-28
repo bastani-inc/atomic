@@ -10,6 +10,32 @@ description: "What's new in Atomic"
   The publish-release skill regenerates this page as part of preparing the release PR.
 */}
 
+<Update label="November 28, 2026" description="0.10.19-alpha.1">
+
+Atomic makes it easier to check subscription limits, update an archive installation, and keep coding when an edit or model request needs a second try.
+
+**Breaking change:** The bundled `workflow-files` skill name no longer works. Replace `/skill:workflow-files` with `/skill:workflow`, `skill://workflow-files` with `skill://workflow`, and `workflow-files` with `workflow` in subagent skill lists ([#6854](https://github.com/bastani-inc/atomic/pull/6854)).
+
+**Subscription usage**
+
+- **Check limits without interrupting a reply.** `/usage` shows how much you’ve used, when limits reset, and any credits your provider reports across signed-in accounts. Get the same report with `atomic usage` or `atomic usage --json`, the `get_usage` RPC command, or the SDK’s `getSubscriptionUsage()` ([#6850](https://github.com/bastani-inc/atomic/pull/6850)).
+- **Keep useful usage figures even when a provider sends a bad duration.** The percentage used and reset time stay visible. The terminal leaves out the unknown length; CLI JSON, RPC, and SDK reports return `null` for it ([#6855](https://github.com/bastani-inc/atomic/pull/6855)).
+
+**Updates, editing, and model fallback**
+
+- **Update archive installs in place.** `atomic update` updates release-archive installs on macOS, Linux, and Windows, and only reports success if the launcher points to the requested release and that version starts. Restart open sessions to use it ([#6843](https://github.com/bastani-inc/atomic/pull/6843), [#6853](https://github.com/bastani-inc/atomic/pull/6853)).
+- **Apply edits despite indentation differences.** If the target text matches in exactly one place apart from indentation, `edit` uses the file’s indentation for the replacement. If it can’t find a match, it shows the closest lines and what differs ([#6845](https://github.com/bastani-inc/atomic/pull/6845)).
+- **Get a reply from the backup model.** After a rate-limit error such as HTTP 429, Atomic waits for the previous attempt to finish before asking the backup model, rather than ending the turn without a reply. This fixes the intermittent failure on Windows ([#6848](https://github.com/bastani-inc/atomic/pull/6848)).
+
+**Bundled skills**
+
+- **Plan and migrate work with `/skill:workflow`.** The renamed skill explains how to organize multi-step work and turn old workflow files into skills without running those files ([#6852](https://github.com/bastani-inc/atomic/pull/6852), [#6854](https://github.com/bastani-inc/atomic/pull/6854)).
+- **Keep design choices when a preview goes idle.** `impeccable` stops waiting on idle previews without losing your choices, and setup no longer starts with a sign-in prompt ([#6851](https://github.com/bastani-inc/atomic/pull/6851)).
+- **Avoid launching duplicate research.** `research-codebase` explains how to wait for research tasks that are already running ([#6851](https://github.com/bastani-inc/atomic/pull/6851)).
+- **Make subagent handoffs clearer.** The `subagent` skill explains when to reuse the parent conversation and when to put one agent in charge of file edits ([#6851](https://github.com/bastani-inc/atomic/pull/6851)).
+
+</Update>
+
 <Update label="November 28, 2026" description="0.10.18">
 
 Atomic keeps shared PostgreSQL sessions moving through stalls and maintenance, makes conversations easier to resume, and makes tool output and background updates easier to read.
