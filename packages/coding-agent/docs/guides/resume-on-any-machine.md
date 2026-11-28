@@ -51,7 +51,7 @@ Resume as usual with `atomic --session <id>`, `atomic --resume`, or `/resume` (s
 
 Absolute paths from the earlier machine keep working in built-in file tools because Atomic maps paths under the old checkout to the restored worktree. Shell commands run as written, so commands containing old absolute paths need the new worktree path.
 
-Passing `--session <id>` for a session whose recorded directory does not exist on this machine opens directly instead of offering to fork. If shared storage does not respond within 15 seconds, `atomic --session`, `--resume`, `--continue`, and `/resume` stop without modifying anything; verify connectivity with `atomic storage status` and try again.
+If the recorded directory is missing, `atomic --session <id>` first tries to restore the recorded checkout. If no checkout can be restored, an interactive run lets you continue in the directory you launched from or fork a new session there ([Missing working directory](/sessions#resuming-and-deleting-sessions)). If shared storage does not respond within 15 seconds, `atomic --session`, `--resume`, `--continue`, and `/resume` stop without modifying anything; verify connectivity with `atomic storage status` and try again.
 
 For SDK resume behavior with `createAgentSession({ sessionManager })`, see [Worktree snapshots in the SDK](/sdk#worktree-snapshots) and [SDK session storage](/sdk/storage).
 

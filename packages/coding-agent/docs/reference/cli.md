@@ -88,7 +88,7 @@ In print mode, all fallback notices go to **stderr** (keeping stdout clean for s
 
 | Option | Description |
 | --- | --- |
-| `-c`, `--continue` | Continue the most recent session for the current directory, or start a new session if none exists |
+| `-c`, `--continue` | Continue in the current directory, preferring a session with messages, a name, or a summary over a newer empty session. Start a new session if none exists. |
 | `-r`, `--resume` | Browse and select a session (cancelling prints `No session selected` and exits `0`; renaming is available in interactive `/resume`, not in `atomic -r`) |
 | `--session <id\|prefix>` | Open by exact ID or unique 8-hex UUID prefix in its working directory. If it matches only another directory, Atomic offers to fork it here. Exits `75` if another live process holds the session open ([When the session is already open](/guides/resume-on-any-machine#when-the-session-is-already-open)) |
 | `--import <file>` | Import an exported JSONL session into session storage |

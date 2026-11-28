@@ -5,6 +5,9 @@
 ### Fixed
 
 - If PostgreSQL stops answering, Atomic shows that it's waiting instead of quitting. When the database comes back, the session saves its pending messages and subagent records in order without duplicates ([#6829](https://github.com/bastani-inc/atomic/issues/6829)).
+- `atomic --continue` prefers the most recent session with a conversation, a name, or a summary over a newer empty session. After switching sessions, the interactive resume command and crash recovery follow the session you switched to. Resuming no longer saves another copy of unchanged model or thinking settings, and choosing **Continue** works when the original working directory is gone ([#6828](https://github.com/bastani-inc/atomic/pull/6828)).
+- History reads and searches ignore terminal formatting in tool output, without changing user or assistant messages. The first `bash` or `powershell` result with `pty: true` also omits those codes in the text sent to the model. Saved raw output and structured output still contain the original codes ([#6828](https://github.com/bastani-inc/atomic/pull/6828)).
+- Retrying an interrupted SDK workspace setup clears the stale Git branch lock left by Atomic, so the new checkout can finish without disturbing unrelated locks ([#6828](https://github.com/bastani-inc/atomic/pull/6828)).
 
 ## [0.10.17] - 2026-11-28
 
