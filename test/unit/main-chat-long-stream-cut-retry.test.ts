@@ -82,6 +82,7 @@ function createSession(options: { readonly fallbackModels?: readonly string[] } 
 		},
 		agent: {
 			state: { model: primary, thinkingLevel: "high" as ThinkingLevel, messages: [] as AssistantMessage[] },
+			waitForIdle: async () => undefined,
 			continue: async () => {
 				continuedWith.push([...session.agent.state.messages]);
 			},
