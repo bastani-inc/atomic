@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import { visibleWidth } from "@bastani/atomic-tui";
 import { test, vi } from "vitest";
 import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.js";
+import { NODE_TS_SOURCE_HOOK } from "../../../test/helpers/node-ts-sources.js";
 import {
 	makeTempDirectory,
 	moduleDir,
@@ -197,7 +198,7 @@ test("invalid usage window lengths stay unknown in the overlay, CLI JSON, RPC, a
 		const { engine, runtime } = chat.pair;
 		const modelRuntime = engine.session.modelRuntime;
 		const cwd = join(moduleDir(import.meta.url), "..");
-		const dist = (path: string) => JSON.stringify(pathToFileURL(join(cwd, "dist", path)).href);
+		const source = (path: string) => JSON.stringify(pathToFileURL(join(cwd, "src", path)).href);
 		for (const { name, headers, event, limits, kimiWindows, visible } of fixtures) {
 			const kimiPayload = { data: { limits } };
 			const expected = { openai: [window("Primary", 50)], "kimi-coding": kimiWindows };
@@ -239,8 +240,9 @@ test("invalid usage window lengths stay unknown in the overlay, CLI JSON, RPC, a
 			await vi.waitFor(async () => assert.doesNotMatch((await chat.screen()).join("\n"), /Subscription usage/));
 
 			// Passive Codex observations are process-local. Record a real SDK stream in the CLI process before reading them.
-			const preload = `await import(${dist("main.js")});
-				const { AuthStorage, ModelRuntime } = await import(${dist("index.js")});
+			const preload = `${NODE_TS_SOURCE_HOOK}
+				await import(${source("main.ts")});
+				const { AuthStorage, ModelRuntime } = await import(${source("index.ts")});
 				const fetch = globalThis.fetch;
 				globalThis.fetch = async (input, init) => {
 					if (String(input) === ${JSON.stringify(kimiEndpoint)}) return Response.json(${JSON.stringify(kimiPayload)});
@@ -255,7 +257,7 @@ test("invalid usage window lengths stay unknown in the overlay, CLI JSON, RPC, a
 					process.execPath,
 					"--import",
 					`data:text/javascript,${encodeURIComponent(preload)}`,
-					"dist/cli.js",
+					"src/cli.ts",
 					"usage",
 					"--json",
 				],
