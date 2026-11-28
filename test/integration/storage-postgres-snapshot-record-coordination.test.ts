@@ -304,6 +304,50 @@ for (const throughPooler of [false, true]) {
 			},
 		);
 
+		test("cleanup keeps the snapshot a re-pointed fork still needs and reclaims it after the fork is deleted (#6832)", async () => {
+			await withPostgresDatabase(async (scope) => {
+				const url = new URL(throughPooler ? poolerUrl! : scope.url);
+				url.pathname = `/${scope.name}`;
+				const sessions = await SqlSessionStore.open(await scope.open({ url: url.href }));
+				const blobs = sessions.snapshotBlobs;
+				await blobs.setRecordCoordination(true, "123.0.0");
+				const first = textBlob("only the shorter fork still needs this former head");
+				const latest = textBlob("the current head of the longer fork");
+				await blobs.putBlobs([first, latest]);
+				const early = snapshotEntry("/repo", "early", syntheticSnapshot("early", [first.hash]));
+				const late = snapshotEntry("/repo", "late", syntheticSnapshot("late", [latest.hash]), early.id);
+				const parent = await sessions.create(header("parent"), [early, late]);
+				for (const [id, through] of [
+					["long", 2],
+					["short", 1],
+				] as const) {
+					assert.ok(
+						await sessions.createFork(header(id), completeSessionForkStream("parent", parent.epoch, through), {
+							store: sessions,
+							sessionId: "parent",
+							epoch: parent.epoch,
+							hashes: [],
+							receipts: new Map(),
+						}),
+					);
+				}
+				assert.deepEqual(await sessions.detachForks("parent", { pageRows: 1 }), {
+					detached: ["long"],
+					reparented: ["short"],
+				});
+				await sessions.delete("parent");
+				assert.deepEqual(
+					(await sessions.load("short")).entries.map(({ id }) => id),
+					[early.id],
+				);
+				assert.deepEqual(await blobs.collectGarbage({ graceSeconds: 0 }), []);
+				assert.deepEqual(await blobs.getBlob(first.hash), first.data);
+				await sessions.delete("short");
+				assert.deepEqual(await blobs.collectGarbage({ graceSeconds: 0 }), [first.hash]);
+				assert.deepEqual(await blobs.getBlob(latest.hash), latest.data);
+			});
+		});
+
 		test("the switch drains an active older writer and is reversible without losing old run references (#6832)", async () => {
 			await withPostgresDatabase(async (scope) => {
 				const url = new URL(throughPooler ? poolerUrl! : scope.url);
@@ -338,9 +382,16 @@ for (const throughPooler of [false, true]) {
 				await legacy.append(run, checkpoint); // a failed switch leaves compatibility mode intact
 				assert.equal(await owner.snapshotBlobs.setRecordCoordination(true, "123.0.0"), true);
 				await assert.rejects(legacy.append(run, checkpoint), refusedWith(/requires Atomic 123\.0\.0/));
+				// An older build could previously create this optional source and publish without a fence.
+				const createOldSource = () =>
+					legacy.database.exec(
+						"CREATE TABLE wf_runs_work (id text PRIMARY KEY, descriptor text NOT NULL, row_order bigint GENERATED ALWAYS AS IDENTITY)",
+					);
+				await assert.rejects(createOldSource(), refusedWith(/already exists/));
 				assert.deepEqual(await owner.snapshotBlobs.collectGarbage({ graceSeconds: 0 }), []);
 				assert.deepEqual(await owner.snapshotBlobs.getBlob(retained.hash), retained.data);
 				assert.equal(await owner.snapshotBlobs.setRecordCoordination(false, "123.0.0"), true);
+				await createOldSource();
 				await legacy.append(run, checkpoint);
 				await legacy.deleteRun(run.runId);
 				assert.deepEqual(await owner.snapshotBlobs.collectGarbage({ graceSeconds: 0 }), [retained.hash]);
