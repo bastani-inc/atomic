@@ -45,7 +45,7 @@ export const editToolSystemPromptContribution = {
 	snippet: "Make precise file edits with exact text replacement, including multiple disjoint edits in one call",
 	guidelines: [
 		"Use edit for targeted changes. Batch changes to one file in a single call.",
-		"Copy each edits[].oldText verbatim from the original file for a unique match. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",
+		"Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",
 	],
 } as const;
 
@@ -156,7 +156,7 @@ export function createEditToolDefinition(
 		// Atomic: same-message ordering. A later call in one assistant message waits for this edit.
 		concurrency: "exclusive",
 		description:
-			"Edit a single file using targeted text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. Prefer exact text; if exact and fuzzy matching find nothing, the tool can adjust indentation on complete lines. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.",
+			"Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.",
 		promptSnippet: editToolSystemPromptContribution.snippet,
 		promptGuidelines: [...editToolSystemPromptContribution.guidelines],
 		parameters: editSchema,
@@ -207,7 +207,8 @@ export function createEditToolDefinition(
 						edits,
 						path,
 					);
-					// Diff before writing, so diff computation cannot fail after the write.
+					// Diff the applied replacements, including any indentation adjustment. This is also the diff
+					// that tool_result hooks receive. Compute it before writing, so a diff error leaves the file unchanged.
 					const editDiff = generateEditDiff(path, baseContent, newContent, replacements);
 					throwIfAborted();
 
