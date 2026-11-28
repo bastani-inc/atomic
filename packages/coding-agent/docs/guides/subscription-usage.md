@@ -15,7 +15,7 @@ Weekly (7 d)     ██████████░░     87% used  Resets in 2 
 Reset credits: 1 available
 ```
 
-A full bar means the window is exhausted. The reset time next to the countdown is in your terminal’s local time. Checking usage never spends a credit or changes a setting. The numbers come from the provider, not from token or cost totals for this Atomic session.
+Usage windows vary by plan. An account may have a short window, a weekly window, a different window, or none. Atomic draws a bar only for a window the provider reports. A full bar means that window is exhausted. The reset time next to the countdown is in your terminal’s local time. Checking usage never spends a credit or changes a setting. The numbers come from the provider, not from token or cost totals for this Atomic session.
 
 | Sign-in | What you can see |
 | --- | --- |
@@ -76,7 +76,7 @@ Run `atomic usage` for a plain-text report, or `atomic usage --json` for one JSO
 | `provider`, `name`, `current` | Atomic’s account ID (including any alias), its display name, and whether it is the session’s selected provider or, outside a session, the configured default. When no default is known, all values are `false`. |
 | `status` | `ready` means usage data is available; `unavailable` explains why there are no subscription figures; `failed` means the check did not complete. |
 | `source`, `observedAt` | On `ready`, `live` means the provider’s usage service supplied the data (possibly cached briefly); `recent_response` means Atomic fell back to a recent model response; `last_request` means the data came from an ordinary model response without a separate usage request. `observedAt` is present for `last_request` and records when Atomic saw the data (ISO 8601 UTC). |
-| `windows` | On `ready`, the reported limits. Each has a `label`, exact numeric `usedPercent` (0 means unused, 100 means full, and a provider may report more than 100), optional `durationSeconds`, and optional ISO 8601 `resetsAt` in UTC. Some providers report other usage information without supplying any windows. |
+| `windows` | On `ready`, a list of reported limits, possibly empty. Each window has a `label`, exact numeric `usedPercent` (0 means unused, 100 means full, and a provider may report more than 100), `durationSeconds`, and an ISO 8601 `resetsAt` in UTC. Unknown lengths and resets are `null`. Missing windows are not added to the list. |
 | `rateLimits` | Optional limits from the last OpenAI API request, distinct from subscription windows. Each entry says whether it covers `requests` or `tokens` (`kind`), plus any `limit`, `remaining`, or `resetsAt` the provider reported. |
 | `plan`, `resetCredits`, `credits`, `extraUsage` | Optional. `plan` is the provider’s plan name. `resetCredits` is the count available, not the count spent. Ordinary usage `credits` may have `available`, `unlimited`, or `balance`. `extraUsage` has an `enabled` boolean and an optional `usedPercent`. |
 | `creditCap`, `unlimitedWindows` | Optional. `creditCap` has `limit` (`null` means no cap set), `remaining`, a `reset` cadence, and `dailyUsed`, `weeklyUsed`, or `monthlyUsed` in USD. `unlimitedWindows` names any quota buckets the provider reports as unlimited. |

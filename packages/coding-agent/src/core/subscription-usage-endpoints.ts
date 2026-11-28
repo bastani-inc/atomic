@@ -4,8 +4,8 @@ export type SubscriptionProvider = "codex" | "claude" | "xai" | "copilot" | "kim
 export interface UsageWindow {
 	label: string;
 	usedPercent: number;
-	durationSeconds?: number;
-	resetsAt?: string;
+	durationSeconds: number | null;
+	resetsAt: string | null;
 }
 
 export interface RequestRateLimit {
@@ -77,14 +77,7 @@ function epochDate(value: unknown): string | undefined {
 function usageWindow(label: string, usedPercent?: number, durationSeconds?: number, resetsAt?: string): UsageWindow[] {
 	return usedPercent === undefined
 		? []
-		: [
-				{
-					label,
-					usedPercent,
-					...(durationSeconds === undefined ? {} : { durationSeconds }),
-					...(resetsAt === undefined ? {} : { resetsAt }),
-				},
-			];
+		: [{ label, usedPercent, durationSeconds: durationSeconds ?? null, resetsAt: resetsAt ?? null }];
 }
 
 function date(value: unknown): string | undefined {
@@ -107,7 +100,12 @@ function items(value: unknown): Record<string, unknown>[] {
 }
 
 function codexWindowLabel(key: "primary" | "secondary", seconds: number | undefined): string {
-	return seconds === WEEK ? "Weekly" : seconds === 5 * HOUR ? "Session" : key === "primary" ? "Primary" : "Secondary";
+	if (seconds === undefined) return key === "primary" ? "Primary" : "Secondary";
+	if (seconds === 5 * HOUR) return "Session";
+	if (seconds === WEEK) return "Weekly";
+	const days = seconds / (24 * HOUR);
+	if (Number.isInteger(days) && days >= 28 && days <= 31) return "Monthly";
+	return "Window";
 }
 
 function codexWindows(usage: Record<string, unknown> | undefined, name?: string): UsageWindow[] {
@@ -333,16 +331,26 @@ function fromOpenRouter(payload: Record<string, unknown>): UsageDetails {
 
 function hasNoWindows(provider: SubscriptionProvider, payload: Record<string, unknown>): boolean {
 	if (provider === "claude") {
-		const keys = claudeWindows.filter(([key]) => key in payload);
+		const keys = Object.keys(payload);
+		const limits = keys.filter((key) => key === "five_hour" || key === "seven_day" || key.startsWith("seven_day_"));
 		return (
-			keys.length > 0 && keys.every(([key]) => payload[key] === null || object(payload[key])?.utilization === null)
+			keys.length === 0 ||
+			(limits.length > 0 &&
+				limits.every((key) => payload[key] === null || object(payload[key])?.utilization === null))
 		);
 	}
 	if (provider === "codex") {
 		const rate = object(payload.rate_limit);
-		return payload.rate_limit === null || (rate?.primary_window === null && rate.secondary_window === null);
+		return (
+			Object.keys(payload).length === 0 ||
+			payload.rate_limit === null ||
+			(rate !== undefined &&
+				[rate.primary_window, rate.secondary_window].every(
+					(window) => window == null || object(window)?.used_percent === null,
+				))
+		);
 	}
-	return provider === "copilot" && object(payload.quota_snapshots) !== undefined;
+	return false;
 }
 
 async function requestUsage(
@@ -416,6 +424,8 @@ export async function fetchSubscriptionUsage(
 	const details = parseUsage[provider](payload, token);
 	if (
 		details.windows.length ||
+		details.plan ||
+		hasNoWindows(provider, payload) ||
 		details.resetCredits !== undefined ||
 		details.extraUsage ||
 		details.credits ||
@@ -424,20 +434,21 @@ export async function fetchSubscriptionUsage(
 	) {
 		return { status: "ready", ...details };
 	}
-	return hasNoWindows(provider, payload)
+	return provider === "copilot" && object(payload.quota_snapshots) !== undefined
 		? { status: "unavailable", reason: "no_subscription" }
 		: { status: "failed", reason: "malformed" };
 }
 
 export function usageWindowsFromHeaders(provider: "claude" | "codex", headers: Record<string, string>): UsageWindow[] {
 	if (provider === "codex") {
-		return ["primary", "secondary"].flatMap((key) => {
+		return (["primary", "secondary"] as const).flatMap((key) => {
 			const prefix = `x-codex-${key}`;
 			const minutes = number(headers[`${prefix}-window-minutes`]);
+			const seconds = minutes === undefined ? undefined : minutes * 60;
 			return usageWindow(
-				key === "primary" ? "Session" : "Weekly",
+				codexWindowLabel(key, seconds),
 				number(headers[`${prefix}-used-percent`]),
-				minutes === undefined ? undefined : minutes * 60,
+				seconds,
 				epochDate(headers[`${prefix}-reset-at`]),
 			);
 		});

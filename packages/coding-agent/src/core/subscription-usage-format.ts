@@ -1,6 +1,6 @@
 import type { UsageDetails, UsageWindow } from "./subscription-usage-endpoints.js";
 
-function duration(seconds: number): string {
+function duration(seconds: number, maxUnits = 2): string {
 	let remaining = Math.ceil(seconds);
 	const parts: string[] = [];
 	for (const [size, unit] of [
@@ -13,16 +13,16 @@ function duration(seconds: number): string {
 		remaining %= size;
 		if (count) parts.push(`${count} ${unit}`);
 	}
-	return parts.slice(0, 2).join(" ");
+	return parts.slice(0, maxUnits).join(" ");
 }
 
 export function usageWindowLabel(window: UsageWindow): string {
-	return window.durationSeconds ? `${window.label} (${duration(window.durationSeconds)})` : window.label;
+	return window.durationSeconds ? `${window.label} (${duration(window.durationSeconds, 4)})` : window.label;
 }
 
 const localReset = new Intl.DateTimeFormat(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" });
 
-export function usageResetLabel(window: Pick<UsageWindow, "resetsAt">, now: number): string {
+export function usageResetLabel(window: { resetsAt?: string | null }, now: number): string {
 	if (!window.resetsAt) return "Reset time not reported";
 	const reset = new Date(window.resetsAt);
 	const remaining = reset.getTime() - now;
@@ -83,5 +83,6 @@ export function usageExtras(usage: UsageDetails, now: number): string[] {
 		const { enabled, usedPercent } = usage.extraUsage;
 		lines.push(`Extra usage: ${!enabled ? "off" : usedPercent === undefined ? "on" : `on · ${usedPercent}% used`}`);
 	}
+	if (!usage.windows.length && !lines.length) lines.push("No usage windows reported.");
 	return lines;
 }

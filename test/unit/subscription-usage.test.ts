@@ -63,8 +63,8 @@ test("reads Codex windows and passive reset credits from the ChatGPT backend (#6
 				status: "ready",
 				windows: [
 					{ label: "Session", usedPercent: 12.5, durationSeconds: 18000, resetsAt: "2030-01-01T00:00:00.000Z" },
-					{ label: "Weekly", usedPercent: 100, durationSeconds: 604800 },
-					{ label: "Spark · Session", usedPercent: 93.25, durationSeconds: 18000 },
+					{ label: "Weekly", usedPercent: 100, durationSeconds: 604800, resetsAt: null },
+					{ label: "Spark · Session", usedPercent: 93.25, durationSeconds: 18000, resetsAt: null },
 				],
 				plan: "plus",
 				resetCredits: 0,
@@ -101,8 +101,8 @@ test("reads Claude windows and extra usage with a profile login (#6849)", async 
 							durationSeconds: 18000,
 							resetsAt: "2030-01-01T00:00:00.000Z",
 						},
-						{ label: "Sonnet weekly", usedPercent: 88, durationSeconds: 604800 },
-						{ label: "Claude Opus weekly", usedPercent: 100, durationSeconds: 604800 },
+						{ label: "Sonnet weekly", usedPercent: 88, durationSeconds: 604800, resetsAt: null },
+						{ label: "Claude Opus weekly", usedPercent: 100, durationSeconds: 604800, resetsAt: null },
 					],
 					extraUsage: { enabled: false },
 				},
@@ -147,7 +147,7 @@ test("reads both weekly and monthly Grok billing from the same login (#6849)", a
 							durationSeconds: 604800,
 							resetsAt: "2030-01-08T00:00:00.000Z",
 						},
-						{ label: "Monthly", usedPercent: 25, resetsAt: "2030-01-31T00:00:00.000Z" },
+						{ label: "Monthly", usedPercent: 25, durationSeconds: null, resetsAt: "2030-01-31T00:00:00.000Z" },
 					],
 				},
 			);
@@ -180,8 +180,13 @@ test("reports Copilot's premium, chat and unlimited completion quotas (#6849)", 
 				{
 					status: "ready",
 					windows: [
-						{ label: "Premium requests", usedPercent: 95.5, resetsAt: "2030-02-01T00:00:00.000Z" },
-						{ label: "Chat", usedPercent: 40, resetsAt: "2030-02-01T00:00:00.000Z" },
+						{
+							label: "Premium requests",
+							usedPercent: 95.5,
+							durationSeconds: null,
+							resetsAt: "2030-02-01T00:00:00.000Z",
+						},
+						{ label: "Chat", usedPercent: 40, durationSeconds: null, resetsAt: "2030-02-01T00:00:00.000Z" },
 					],
 					unlimitedWindows: ["Completions"],
 				},
@@ -212,7 +217,7 @@ test("reports Kimi Code limits using the provider's window and reset (#6849)", a
 				{
 					status: "ready",
 					windows: [
-						{ label: "Weekly", usedPercent: 25, durationSeconds: 604800 },
+						{ label: "Weekly", usedPercent: 25, durationSeconds: 604800, resetsAt: null },
 						{ label: "Session", usedPercent: 90, durationSeconds: 18000, resetsAt: "2030-01-01T00:00:00.000Z" },
 					],
 				},
@@ -360,6 +365,61 @@ test("the public SDK checks aliases in parallel, returns the GitHub login's quot
 	);
 });
 
+test("JSON contains only the windows reported by Codex and Claude and does not use Codex window position (#6849)", async () => {
+	const runtime = await ModelRuntime.create({
+		credentials: AuthStorage.inMemory({
+			"openai-codex": oauth("codex-variable-windows"),
+			anthropic: oauth("claude-variable-windows"),
+		}),
+		modelsPath: null,
+	});
+	const cases = [
+		[
+			"openai-codex",
+			{ rate_limit: { primary_window: { used_percent: 33, limit_window_seconds: 604800 } } },
+			[["Weekly", 604800]],
+		],
+		[
+			"openai-codex",
+			{ rate_limit: { secondary_window: { used_percent: 33, limit_window_seconds: 18000 } } },
+			[["Session", 18000]],
+		],
+		[
+			"openai-codex",
+			{ rate_limit: { secondary_window: { used_percent: 33, limit_window_seconds: 9300 } } },
+			[["Window", 9300]],
+		],
+		[
+			"openai-codex",
+			{ rate_limit: { primary_window: { used_percent: 33, limit_window_seconds: 2592000 } } },
+			[["Monthly", 2592000]],
+		],
+		["openai-codex", { rate_limit: { secondary_window: { used_percent: 33 } } }, [["Secondary", null]]],
+		["openai-codex", { rate_limit: null }, []],
+		["anthropic", { five_hour: null, seven_day: { utilization: 33 } }, [["Weekly", 604800]]],
+		["anthropic", { five_hour: { utilization: 33 } }, [["Session", 18000]]],
+		["anthropic", { five_hour: null, seven_day: null }, []],
+	] as const;
+	for (const [provider, payload, expected] of cases) {
+		await fakeUsageServer(
+			(_request, response) => response.end(JSON.stringify(payload)),
+			async (fetcher) => {
+				const result = await loadAccountUsage(runtime, provider, undefined, { fetch: fetcher, maxAgeMs: 0 });
+				assert(result.status === "ready" && result.source === "live");
+				assert.deepEqual(
+					JSON.parse(JSON.stringify(result)).windows,
+					expected.map(([label, durationSeconds]) => ({
+						label,
+						durationSeconds,
+						usedPercent: 33,
+						resetsAt: null,
+					})),
+				);
+			},
+		);
+	}
+});
+
 test("direct ChatGPT aliases show only figures observed on their own model requests, without a usage fetch (#6849)", async () => {
 	const provider = "direct-second";
 	const runtime = await ModelRuntime.create({
@@ -437,7 +497,9 @@ test("direct ChatGPT aliases show only figures observed on their own model reque
 				assert.doesNotMatch(formatUsageReport(report), /% used/);
 				const { account: headers } = await stream();
 				assert.equal(headers.rateLimits, undefined);
-				assert.deepEqual(headers.windows, [{ label: "Session", usedPercent: 27.5, durationSeconds: 18000 }]);
+				assert.deepEqual(headers.windows, [
+					{ label: "Session", usedPercent: 27.5, durationSeconds: 18000, resetsAt: null },
+				]);
 				const { account: event } = await stream();
 				assert.equal(event.rateLimits, undefined);
 				assert.deepEqual(event.windows, [
