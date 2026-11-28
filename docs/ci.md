@@ -133,11 +133,18 @@ Tags have no `v` prefix. A stable tag such as `0.9.10` publishes to npm `latest`
 
 ### Docs site changelog
 
-The docs site's [changelog page](https://docs.bastani.ai/changelog), `packages/coding-agent/docs/changelog.mdx`, is generated from `packages/coding-agent/CHANGELOG.md` when preparing the release PR: `bun run scripts/sync-changelog-docs.ts`. The PR must change at least one `CHANGELOG.md` file and may also carry that one generated page. The local diff gate checks the page against the staged and working-tree notes as applicable. The reuse and merge gates check it against the exact PR commit. No other docs files are allowed in the release PR.
+Update the [docs site changelog](https://docs.bastani.ai/changelog) in the same pull request as the release notes. Write the summary in `packages/coding-agent/CHANGELOG.md`. Then run these commands at the repository root:
 
-`npm run docs:check` in `packages/coding-agent` (run by `static-checks`) requires the page to match the generator byte for byte, including the newest release. If an ordinary docs PR moves or removes a page linked from a release summary, rerun the generator and include the result in that PR.
+```sh
+bun run scripts/sync-changelog-docs.ts
+npm run docs:check --workspace=@bastani/atomic
+```
 
-Mintlify deploys the checked-in docs from `main`; it does not run this repository's generator. The new notes can therefore appear as soon as the release PR merges, before npm and GitHub publication finish. No separate docs PR is needed. If publication fails, normally [finish publication using the recovery steps below](#recovering-a-failed-publication). If the unpublished release is abandoned, revert the release preparation PR (both the notes and generated page) through the normal PR checks so the site no longer lists it. Do not move or delete a release tag.
+The first command updates `packages/coding-agent/docs/changelog.mdx`. Review and commit it with the notes. Release pull requests may change package changelogs and this generated page, but no other files.
+
+When the page is current, `docs:check` prints `changelog.mdx matches CHANGELOG.md.` and checks the site's links. If the page is out of date, run the first command again instead of editing it by hand. Do the same if a docs change moves or removes a page that a release summary links to, and commit the regenerated page if it changes.
+
+The site uses the files on `main`, so new notes can appear before the release is available on npm and GitHub. If publication fails, follow the [release recovery steps](#recovering-a-failed-publication). If the release is abandoned, open a pull request to revert both the notes and the generated page. Do not move or delete a release tag.
 
 ### Registering a new package name
 

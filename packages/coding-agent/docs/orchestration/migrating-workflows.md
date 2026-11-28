@@ -18,17 +18,19 @@ Use the bundled `workflow` skill to turn an earlier Atomic workflow file into a 
     /skill:workflow .atomic/workflows/triage.ts
     ```
 
-    To convert and run immediately, include your inputs (for example, "Run the triage workflow on these reports").
+    If you want Atomic to run the result, say so and include the inputs. For example: `Convert .atomic/workflows/triage.ts and run the new skill on reports/april`.
   </Step>
   <Step title="Review the generated skill and scripts">
-    Atomic reads the workflow file and any local helpers as plain text and generates a new `SKILL.md` plus deterministic helper scripts under `scripts/`. It never imports, executes, edits, or deletes the original workflow file, and never overwrites an existing skill directory or follows symlinks into an occupied target path.
+    Review the instructions in the new `SKILL.md`. If a step needs a script to run it the same way every time, Atomic places a new helper in `scripts/`. Atomic leaves the earlier files untouched and does not replace an existing skill. If the name is taken, use a different name.
   </Step>
   <Step title="Reload and invoke">
-    Run `/reload`, then invoke the new skill with your inputs, for example `/skill:triage reports/april`. If it doesn't appear, check that it was saved in the right scope and that the first lines of `SKILL.md` give it a name and description. Use `/tasks` in the original chat to recover an interrupted run of the new skill rather than starting it twice.
+    Run `/reload` in the same Atomic session. Then run the new skill, for example `/skill:triage reports/april`. If the command is missing, compare its name with the `name` at the top of `SKILL.md` and check that Atomic [looks in the folder where you saved it](/skills#locations). If a run is interrupted, check `/tasks` in the original chat before starting it again.
   </Step>
 </Steps>
 
 At startup, Atomic can point out old `.ts`, `.js`, `.mjs`, and `.cjs` workflow files. It doesn't convert anything automatically. If your file isn't in the notice, give Atomic its path directly.
+
+If you saved `/skill:workflow-files` in a prompt, replace it with `/skill:workflow`. The bundled skill no longer uses the old name.
 
 Workflow files in untrusted projects are never offered for conversion, and Atomic never writes into an untrusted project directory. Global workflows still convert; for an explicitly supplied trusted external source inside an untrusted project, Atomic asks before saving globally.
 
@@ -40,7 +42,9 @@ Workflow files in untrusted projects are never offered for conversion, and Atomi
 
 ## What conversion preserves
 
-| Earlier workflow API | Equivalent in the converted skill |
+Use this table to check that the new skill still does what you need. A stage in the old workflow was a named job, such as reviewing one report. You do not need to write or run the old API to migrate it.
+
+| Earlier workflow | Equivalent in the converted skill |
 | --- | --- |
 | `ctx.stage`, `ctx.task`, model and thinking | Codemode `tools.subagent()` launches in the main chat that keep prompts, inputs, and model pins. |
 | Stage `fallbackModels`, `tools`, `mcp` | Named [custom subagent](/subagents/authoring) launched without per-call `model` ([Pinned stages](#pinned-stages)). |

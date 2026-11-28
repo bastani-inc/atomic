@@ -163,27 +163,71 @@ Use colon and query selectors to inspect tables, filter rows, run read-only SQL,
 
 ## `edit`
 
-`edit` applies targeted text replacements to one existing file (`path` plus `edits: [{ oldText, newText }]`). It also accepts a single edit object, a JSON-stringified `edits` array or object, or legacy top-level `{ path, oldText, newText }`:
+Use `edit` to replace part of an existing file without rewriting the whole file. Copy the text you want to change from the file so it matches in exactly one place. You don't have to call `read` first if you already know what's in the file.
+
+Suppose `example.js` contains this function:
+
+```js
+function run() {
+  if (ready) {
+    start();
+  }
+}
+```
+
+This request adds `prepare();` before `start();`. The `oldText` block is less indented than it is in the file:
 
 ```json
 {
-  "path": "src/example.ts",
+  "path": "example.js",
   "edits": [
-    { "oldText": "const value = 1;", "newText": "const value = 2;" },
-    { "oldText": "console.log(value);", "newText": "console.info(value);" }
+    {
+      "oldText": "if (ready) {\n  start();\n}",
+      "newText": "if (ready) {\n  prepare();\n  start();\n}"
+    }
   ]
 }
 ```
 
-- **Unique, non-overlapping matches.** Copy `oldText` from the file as written. Each `oldText` must match only once using the rules below (overlapping occurrences count: `}\n}` occurs twice in `}\n}\n}`). Edits match against the original file simultaneously and cannot overlap; merge adjacent changes into one edit.
-- **No prior `read` required.** Matches against the file's current bytes on disk, even if changed by `bash` or another process.
-- **Fallback normalization.** If no exact match exists, `edit` retries after normalizing compatible Unicode variants (such as full-width characters, while keeping multi-code-point characters intact), stripping trailing whitespace per line, and mapping smart single quotes (`U+2018`–`U+201B` to `'`), smart double quotes (`U+201C`–`U+201F` to `"`), Unicode dashes (`U+2010`–`U+2015`, `U+2212` to `-`), and Unicode spaces (`U+00A0`, `U+2002`–`U+200A`, `U+202F`, `U+205F`, `U+3000` to ASCII space). Normalization locates the region only; `newText` replaces that exact slice and leaves surrounding bytes untouched. A single exact match always wins over normalized matches.
-- **Indentation fallback.** If neither exact nor fuzzy matching finds a match, `edit` retries on complete lines. The lines must still match apart from leading spaces or tabs and the fuzzy rules above. A block can move in or out by the same amount on every line, but its relative indentation must stay the same. If one block matches and the indentation can be converted consistently, `edit` adjusts the leading whitespace in `newText` to use the file’s style and depth. It does not adjust spacing inside a line. If no block matches, the error names the failed edit and shows the closest line numbers and a short description of the difference.
-- **Encoding and line endings.** UTF-8 text only (invalid UTF-8 fails without modifying the file). `oldText` and `newText` cannot split surrogate pairs. Preserves UTF-8 BOM and surrounding line endings (LF, CRLF, or lone CR when the file contains no LF at all); newlines in `newText` adopt the line ending where the match starts.
-- **Atomicity.** Either all edits apply or the file stays unchanged.
-- **Notebooks.** `.ipynb` files are edited using the `# %% [code] cell:N` format shown by `read`, preserving cell metadata, outputs, and execution counts.
+- `path` is the file to change, either an absolute path or one relative to the working directory.
+- `edits` is the list of replacements to make in that file.
+- `oldText` is the current text to find. In JSON, `\n` starts a new line.
+- `newText` is what to put in its place. Use `""` to delete the matched text.
 
-Interactive mode previews file diffs as soon as arguments arrive (notebook diffs appear with the result). The preview and the diff in the extension `tool_result` event show the replacement with any indentation adjustment applied. See [Edit and write errors](#edit-and-write-errors) for typed error codes.
+All replacements refer to the file before any edits. If two replacements overlap, combine them into one. If any replacement fails, `edit` leaves the whole file unchanged. For integrations that send an edit in another form, `edit` also accepts a single object in `edits`, an array or object encoded as a JSON string, or `oldText` and `newText` next to `path`.
+
+### How `edit` finds the text
+
+1. It looks for an exact match first.
+2. If it finds none, it allows differences such as spaces at the end of a line, curly versus straight quotes, and some other equivalent characters.
+3. If it still finds none, it tries to match whole lines with different indentation. The block can be indented more or less than the file, but the lines must nest in the same way. If one block matches and the indentation can be converted consistently, `edit` adjusts the replacement to fit the file's tabs or spaces. It does not ignore differences in spaces between words.
+
+If a step finds multiple matches, `edit` stops and reports the ambiguity.
+
+In this example, the `if` block has the same nesting in the request and the file. `edit` keeps the file's indentation:
+
+```js
+function run() {
+  if (ready) {
+    prepare();
+    start();
+  }
+}
+```
+
+In interactive mode, review the file preview. It shows the indentation that `edit` will write to the file.
+
+### When an edit fails
+
+If the text appears more than once, add nearby lines to `oldText` so it matches only one place. Keep those lines in `newText` too. If nothing matches in a nonempty file, `edit` points to the closest lines and shows where the text differs. For example, suppose you copy the block with its indentation but put `halt();` in `oldText` where the file says `start();`. The error points to line 3:
+
+```text
+Could not find the exact text in example.js. Closest match: lines 2–4. Line 3: oldText has "halt();", file has "start();".
+```
+
+Reopen the file and copy the exact lines, including their indentation, into `oldText`. Make `newText` use the same indentation. Extensions and SDK integrations can check the [edit error codes](#edit-and-write-errors) instead of parsing the message.
+
+`edit` works on UTF-8 text. It keeps the file's line endings and byte order mark, if present. To edit a Jupyter notebook (`.ipynb`), use the `# %% [code] cell:N` format that `read` shows. `edit` keeps the notebook's cell metadata, outputs, and execution counts. The notebook preview appears with the result.
 
 ## `write`
 

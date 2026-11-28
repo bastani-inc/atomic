@@ -6,7 +6,7 @@ description: "Complete API reference for Atomic SDK session options, model scopi
 
 ## Subscription usage
 
-`getSubscriptionUsage({ accounts?, signal?, maxAgeMs?, modelRuntime? })` reads the quotas for signed-in accounts without starting a session. It returns a `Promise<SubscriptionUsageReport>`, the same shape as `atomic usage --json`. Use `accounts` for specific provider IDs, set `maxAgeMs: 0` for a fresh check, or pass `session.modelRuntime` to include accounts registered on an existing SDK session. See [Check subscription usage](/guides/subscription-usage#check-from-the-sdk) for import, sorting, cancellation, and result examples.
+Call `getSubscriptionUsage()` to check account limits without starting a session. It returns a `Promise<SubscriptionUsageReport>` with the same fields as `atomic usage --json`. By default it checks every configured account. Pass `accounts` for specific provider IDs, `maxAgeMs: 0` to check again instead of reusing a recent result, or `signal` to cancel. To include accounts added only to an existing SDK session, pass `modelRuntime: session.modelRuntime`. See [the SDK example](/guides/subscription-usage#check-from-the-sdk) for a script that compares weekly limits.
 
 ## Options reference
 

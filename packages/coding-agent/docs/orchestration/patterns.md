@@ -10,7 +10,7 @@ Use these patterns to decide what can happen in parallel, what needs an earlier 
 /skill:workflow Draft a skill that reviews the Linux and Windows install guides in parallel and verifies both reviews before reporting. Don't launch it yet.
 ```
 
-Give each subagent one deliverable, its inputs, what it can edit, and a check. Put competing edits in separate worktrees and run the final verification in your main session. If a result is missing, check `/tasks` in the original chat before starting the job again.
+Give each subagent one deliverable, its inputs, what it can edit, and a check. If subagents might edit the same files, give each writer a separate Git working copy, called a worktree. Run the final checks in your main session. If a result is missing, check `/tasks` in the original chat before starting the job again.
 
 ## Choose a pattern
 

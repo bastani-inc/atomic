@@ -4,14 +4,16 @@
 
 ### Breaking Changes
 
-- The bundled `workflow-files` skill was renamed to `workflow`. The old name no longer works; use `/skill:workflow` to organize multi-step work or convert an older workflow.
+- Atomic renamed the bundled `workflow-files` skill to `workflow`. Replace `/skill:workflow-files` with `/skill:workflow` in saved prompts. Use `skill://workflow` in skill links and `workflow` in subagent skill lists ([#6854](https://github.com/bastani-inc/atomic/pull/6854)).
 
 ### Changed
-- Updated the bundled `agent-browser` skill pin to v0.45.0; its discovery instructions are unchanged. Updated `impeccable` to v4.11.1 with engine v0.1.31. Live previews stop waiting after repeated idle periods without losing queued choices, and setup no longer opens by asking you to sign in.
+
+- The `impeccable` skill stops waiting when a live preview stays idle and keeps the choices you already made. Setup no longer starts by asking you to sign in ([#6851](https://github.com/bastani-inc/atomic/pull/6851)).
 
 ### Fixed
 
-- The `research-codebase` and `subagent` skills now name Atomic's current tools and explain how to wait on existing research tasks, choose a writer, and start a forked subagent.
+- The `research-codebase` skill tells the agent how to wait for existing research tasks without starting them again ([#6851](https://github.com/bastani-inc/atomic/pull/6851)).
+- The `subagent` skill now explains when a subagent should reuse the parent conversation and when to give one agent responsibility for editing files ([#6851](https://github.com/bastani-inc/atomic/pull/6851)).
 
 ## [0.10.16] - 2026-11-27
 
