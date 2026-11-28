@@ -425,7 +425,7 @@ test("JSON contains only the windows reported by Codex and Claude and does not u
 	}
 });
 
-test.each([1e307, -300, "NaN", "unknown", 0, 5_256_001])(
+test.each([1e308, -300, "NaN", "unknown", 0, 5_256_001])(
 	"direct ChatGPT keeps observed usage without an invalid window length (%s) (#6849)",
 	async (windowMinutes) => {
 		const provider = "openai";
@@ -444,7 +444,7 @@ test.each([1e307, -300, "NaN", "unknown", 0, 5_256_001])(
 					headers["x-codex-primary-used-percent"] = "42";
 					headers["x-codex-primary-window-minutes"] =
 						typeof windowMinutes === "number" && windowMinutes >= 1e21
-							? `1${"0".repeat(307)}`
+							? `1${"0".repeat(308)}`
 							: String(windowMinutes);
 				}
 				response.writeHead(200, headers);
