@@ -20,15 +20,14 @@ The user's research question/request is: **$ARGUMENTS**
 
 1. **Read any directly mentioned files first:**
     - If the user mentions specific files (tickets, docs, or other notes), read them FULLY first
-    - **IMPORTANT**: Use the `readFile` tool WITHOUT limit/offset parameters to read entire files
-    - **CRITICAL**: Read these files yourself in the main context before spawning any sub-tasks
+    - Use `read` on each path in the main session before launching subagents. If the result is truncated, read the remaining line ranges.
     - This ensures you have full context before decomposing the research
 
 2. **Determine the compatibility posture:**
     - Before decomposing the research request, identify whether this project must preserve backward compatibility for real downstream users.
     - If the user explicitly allows breaking changes, public API changes, cleanup, or says there are no real users/downstream dependencies, set `breaking_changes_allowed: true`.
     - If the user mentions production users, published APIs, downstream consumers, migration safety, or compatibility requirements, set `breaking_changes_allowed: false`.
-    - If the posture is not inferable from the request, ask the user once before continuing, using the available structured question tool when possible.
+    - If the posture is not inferable from the request, ask the user once before continuing, using `ask_user_question` when available.
     - Carry this posture into the research plan, every sub-agent prompt, the final research document frontmatter, and the `## Compatibility Context` section.
     - When `breaking_changes_allowed: true`, document existing legacy behavior, compatibility shims, optional flags, and public APIs as current state, not as constraints future specs must preserve unless the user explicitly asks for preservation.
     - When `breaking_changes_allowed: false`, document public APIs, compatibility-sensitive surfaces, downstream callers, migration constraints, and behavior that future work must preserve.
@@ -37,12 +36,12 @@ The user's research question/request is: **$ARGUMENTS**
     - Break the research question down into composable research areas
     - Take time to ultrathink about the underlying patterns, connections, and architectural implications the user might be seeking
     - Identify specific components, patterns, or concepts to investigate
-    - Create a research plan using TodoWrite to track all subtasks
+    - Make a research plan and use `todo` to track subtasks if needed
     - Include the compatibility posture in the plan so later synthesis and spec creation inherit the same constraint.
     - Consider which directories, files, or architectural patterns are relevant
 
 4. **Spawn parallel sub-agent tasks:**
-    - Create multiple Task agents to research different aspects concurrently
+    - Launch independent research assignments in one `subagent({ tasks: [...], context: "fresh" })` call from the main session
     - We now have specialized agents that know how to do specific research tasks:
 
     **For codebase research:**
@@ -62,7 +61,7 @@ The user's research question/request is: **$ARGUMENTS**
 
     **For online search:**
     - VERY IMPORTANT: In case you discover external libraries as dependencies, use the **codebase-online-researcher** agent for external documentation and resources
-        - The agent fetches live web content using the **agent-browser** skill's `agent-browser` command (or `curl`). Instruct it to apply the token-efficient fetch order: (1) try `curl https://<site>/llms.txt` for an AI-friendly index (see [llmstxt.org](https://llmstxt.org/llms.txt)), (2) try `curl <url> -H "Accept: text/markdown"` to get pre-converted Markdown (supported on Cloudflare-hosted docs via [Markdown for Agents](https://developers.cloudflare.com/fundamentals/reference/markdown-for-agents/)), (3) fall back to opening the page with `agent-browser` and taking a snapshot
+        - Ask the agent to start with the authoritative URL and `fetch_content`. If that does not retrieve the source, try the site's `llms.txt` index, request Markdown with `curl -H "Accept: text/markdown"`, or use `agent-browser` when the page needs browser interaction.
         - Instruct the agent to return LINKS with their findings and INCLUDE those links in the research document
         - The agent should persist reusable source documents under `research/web/<YYYY-MM-DD>-<kebab-case-topic>.md` (with frontmatter noting `source_url`, `fetched_at`, and `fetch_method`) so future research can reuse them without re-fetching
         - Output directory for the synthesized web research artifacts: `research/web/`:
@@ -73,7 +72,7 @@ The user's research question/request is: **$ARGUMENTS**
           ---
           source_url: <original URL>
           fetched_at: <YYYY-MM-DD>
-          fetch_method: read | llms.txt | markdown-accept-header | browser | browse
+          fetch_method: fetch_content | read | llms.txt | markdown-accept-header | browser
           topic: <short description>
           ---
           ```
@@ -94,7 +93,7 @@ The user's research question/request is: **$ARGUMENTS**
     - Include `breaking_changes_allowed: true` or `breaking_changes_allowed: false` in each sub-agent prompt so compatibility-sensitive findings are documented with the right posture.
 
 5. **Wait for all sub-agents to complete and synthesize:**
-    - IMPORTANT: Wait for ALL sub-agent tasks to complete before proceeding
+    - Wait for all needed subagents to finish before synthesizing. Use their completion notices or `subagent({ action: "wait", id: taskId })` for the existing task IDs. If a wait ends early, the child keeps running; do not relaunch it.
     - Compile all sub-agent results (both codebase and research findings)
     - Prioritize live codebase findings as primary source of truth
     - Use research findings as supplementary historical context
@@ -222,7 +221,7 @@ research/
 ## Important notes:
 
 - Please DO NOT implement anything in this stage, just create the comprehensive research document
-- Always use parallel Task agents to maximize efficiency and minimize context usage
+- Batch independent research assignments so they can run in parallel
 - Always run fresh codebase research - never rely solely on existing research documents
 - The `research/` directory provides historical context to supplement live findings
 - Focus on finding concrete file paths and line numbers for developer reference
@@ -237,7 +236,7 @@ research/
 - **CRITICAL**: You and all sub-agents are documentarians, not evaluators
 - **REMEMBER**: Document what IS, not what SHOULD BE
 - **NO RECOMMENDATIONS**: Only describe the current state of the codebase
-- **File reading**: Always read mentioned files FULLY (no limit/offset) before spawning sub-tasks
+- **File reading**: Read mentioned files fully before launching subagents, paging through line ranges when needed
 - **Compatibility posture**: Always determine `breaking_changes_allowed` before decomposing the question. This is a single project/research posture, not a request to add compatibility flags. Use it to document whether old APIs and shims are constraints for future work.
 - **Critical ordering**: Follow the numbered steps exactly
     - ALWAYS read mentioned files first before spawning sub-tasks (step 1)
