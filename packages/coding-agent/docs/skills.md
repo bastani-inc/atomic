@@ -203,7 +203,7 @@ Take the path to the installation guide as input. Ask if no path was given.
 
 Run `/reload`, then `/skill:review-guide docs/install.md`. If the work is interrupted, open the original chat and check `/tasks` before retrying; a subagent might still be running. See [Orchestration](/orchestration) for the full launch and recovery examples.
 
-Ask `/skill:workflow` to help design a workflow like this, explain how the parts fit together, or [convert an older workflow file or removed built-in](/orchestration/migrating-workflows). The previous `/skill:workflow-files` name still works for compatibility; use `/skill:workflow` for new prompts.
+Ask `/skill:workflow` to help design a workflow like this, explain how the parts fit together, or [convert an older workflow file or removed built-in](/orchestration/migrating-workflows).
 
 ## Bundled skills
 

@@ -18,8 +18,6 @@ import { runInNewContext } from "node:vm";
 import { describe, test } from "vitest";
 import { DefaultResourceLoader } from "../../packages/coding-agent/src/core/resource-loader.js";
 import { SettingsManager } from "../../packages/coding-agent/src/core/settings-manager.js";
-import { expandSkillCommand } from "../../packages/coding-agent/src/core/skill-catalog.js";
-import { createSkillRouter } from "../../packages/coding-agent/src/core/tools/skill-protocol.js";
 import { createGitEnvironment } from "../../packages/coding-agent/src/utils/git-env.js";
 import { clearSkillCache, resolveSkills } from "../../packages/subagents/src/agents/skills.js";
 import { moduleDir, spawnSyncCollect } from "../helpers/runtime.js";
@@ -370,33 +368,12 @@ describe("synced upstream skill trees", () => {
 				]) {
 					assert.ok(names.has(name), `missing builtin skill: ${name}`);
 				}
-				assert.equal(names.has("workflow-files"), false);
-				const catalog = loader.getSkillCatalog();
-				assert.equal(
-					catalog.modelSkills().some((skill) => skill.name === "workflow-files"),
-					false,
-				);
-				const router = createSkillRouter(() => catalog);
-				assert.ok(router.resolve);
-				assert.ok(router.resolve("skill://workflow"));
-				assert.equal(router.resolve("skill://workflow-files"), router.resolve("skill://workflow"));
-				const legacy = await expandSkillCommand(catalog, "/skill:workflow-files triage.ts");
-				assert.match(legacy, /^<skill name="workflow" location="skill:\/\/workflow"/);
-				assert.ok(legacy.endsWith("\n\ntriage.ts"));
 			} finally {
 				rmSync(agentDir, { recursive: true, force: true });
 			}
 		},
 		BUILTIN_LOADER_RELOAD_TIMEOUT_MS,
 	);
-
-	test("loads the workflow skill by either name for explicit subagent preloads", async () => {
-		clearSkillCache();
-		const { resolved, missing } = await resolveSkills(["workflow", "workflow-files"], root);
-		assert.deepEqual(missing, []);
-		assert.equal(resolved.length, 2);
-		assert.equal(resolved[0].path, resolved[1].path);
-	});
 
 	test("bundles meaningful upstream skill content without Atomic scaffolding", () => {
 		assertFiles(join(subagentSkills, "agent-browser"), ["SKILL.md"]);

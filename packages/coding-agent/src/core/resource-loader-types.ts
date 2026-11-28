@@ -2,7 +2,7 @@ import type { Theme } from "../modes/interactive/theme/theme.js";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
 import type { EventBus } from "./event-bus.js";
 import type { InlineExtension, LoadExtensionsResult } from "./extensions/types.ts";
-import type { LegacyWorkflowFiles } from "./legacy-workflow-files.js";
+import type { LegacyWorkflowFiles } from "./legacy-workflows.js";
 import type { McpServerContribution } from "./mcp-servers.ts";
 import type { PathMetadata, ResolvedResource } from "./package-manager.ts";
 import type { SourceScope } from "./package-manager-types.ts";

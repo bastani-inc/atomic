@@ -28,7 +28,7 @@ Use the bundled `workflow` skill to turn an earlier Atomic workflow file into a 
   </Step>
 </Steps>
 
-At startup, Atomic can point out old `.ts`, `.js`, `.mjs`, and `.cjs` workflow files. It doesn't convert anything automatically. If your file isn't in the notice, give Atomic its path directly. Existing `/skill:workflow-files` commands, `skill://workflow-files` links, and subagent skill lists that use the old name still work. Use `workflow` in new references.
+At startup, Atomic can point out old `.ts`, `.js`, `.mjs`, and `.cjs` workflow files. It doesn't convert anything automatically. If your file isn't in the notice, give Atomic its path directly.
 
 Workflow files in untrusted projects are never offered for conversion, and Atomic never writes into an untrusted project directory. Global workflows still convert; for an explicitly supplied trusted external source inside an untrusted project, Atomic asks before saving globally.
 
