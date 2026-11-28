@@ -156,7 +156,7 @@ export function getChangelogHighlights(entry: ChangelogEntry): string | undefine
 
 const cachedChangelogByPath = new Map<string, ChangelogEntry[]>();
 
-function parseChangelogContent(content: string): ChangelogEntry[] {
+export function parseChangelogContent(content: string): ChangelogEntry[] {
 	const lines = content.split("\n");
 	const entries: ChangelogEntry[] = [];
 

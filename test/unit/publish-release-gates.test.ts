@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { describe, test } from "vitest";
 import {
 	collectConfiguredRequiredChecks,
@@ -19,6 +19,7 @@ import {
 	releaseVersionPattern,
 	validateReleaseRequest,
 } from "../../scripts/release/publish-release-gates.js";
+import { renderChangelogPage } from "../../scripts/sync-changelog-docs.js";
 import { bunExecutable } from "../helpers/runtime.js";
 
 const headSha = "1".repeat(40);
@@ -481,6 +482,65 @@ test("conflicting reuse base, files, commit, branch, and PR identity are rejecte
 			}),
 		/PR identity conflicts/u,
 	);
+});
+
+test("preparation reuse validates the generated page against the exact remote commit", async () => {
+	const notes = "packages/coding-agent/CHANGELOG.md";
+	const page = "packages/coding-agent/docs/changelog.mdx";
+	const storage = "packages/coding-agent/docs/storage.mdx";
+	const content = "## [1.2.3] - 2026-11-28\n\nRead [Storage](docs/storage.md).";
+	const sourceSha = "4".repeat(40);
+	const generated = renderChangelogPage(
+		[{ version: "1.2.3", major: 1, minor: 2, patch: 3, prerelease: null, content }],
+		new Set(["storage"]),
+	);
+	const inspect = (pageBytes: string) => {
+		const pageSha = execFileSync("git", ["hash-object", "--stdin"], { input: pageBytes, encoding: "utf8" }).trim();
+		const transport = fakeTransport((argv) => {
+			const preparation = exactPreparationResponse(argv);
+			if (preparation !== undefined) return preparation;
+			const endpoint = argv[2];
+			if (endpoint?.endsWith(`/commits/${headSha}?per_page=100&page=1`)) {
+				return commandResult(
+					JSON.stringify({
+						sha: headSha,
+						parents: [{ sha: baseSha }],
+						files: [{ filename: notes }, { filename: page }],
+					}),
+				);
+			}
+			if (endpoint?.endsWith(`/git/trees/${headSha}?recursive=1`)) {
+				return commandResult(
+					JSON.stringify({
+						truncated: false,
+						tree: [
+							{ path: notes, mode: "100644", sha: sourceSha },
+							{ path: page, mode: "100644", sha: pageSha },
+							{ path: storage, mode: "100644", sha: "5".repeat(40) },
+						],
+					}),
+				);
+			}
+			if (endpoint?.endsWith(`/git/blobs/${sourceSha}`)) {
+				return commandResult(
+					JSON.stringify({ encoding: "base64", content: Buffer.from(content).toString("base64") }),
+				);
+			}
+			throw new Error(`unexpected fake command: ${argv.join(" ")}`);
+		});
+		const cwd = "/safe/fake/repository";
+		return createReleaseBoundary(cwd, { transport }).inspectPreparation({
+			cwd,
+			release,
+			baseRef: "main",
+			signal: new AbortController().signal,
+		});
+	};
+
+	const result = await inspect(generated);
+	assert.equal(result.mode, "reuse");
+	assert.deepEqual(result.changedFiles, [notes, page]);
+	await assert.rejects(inspect(generated.trimEnd()), /changelog\.mdx does not match the generated page/u);
 });
 
 test("preparation adapter exhausts commit pages and validates both sides of renames", async () => {
