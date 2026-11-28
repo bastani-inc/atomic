@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "vitest";
 import { type ChangelogEntry, parseChangelog } from "../../packages/coding-agent/src/utils/changelog.js";
-import { checkChangelogPage, renderChangelogPage } from "../../scripts/sync-changelog-docs.js";
+import { hasGeneratedChangelogPage, renderChangelogPage } from "../../scripts/sync-changelog-docs.js";
 
 function releases(markdown: string): ChangelogEntry[] {
 	const root = mkdtempSync(join(tmpdir(), "atomic-changelog-docs-"));
@@ -135,27 +135,24 @@ See the [0.8.14 release notes on GitHub](https://github.com/bastani-inc/atomic/r
 	);
 });
 
-test("the check accepts a current page or one a single release behind, and rejects anything else", () => {
-	const current = releases(CHANGELOG);
-	const page = renderChangelogPage(current, new Set());
-	assert.equal(checkChangelogPage(page, current, new Set()).status, "current");
+test("the check requires the generated page even when it lacks only one release", () => {
+	const root = mkdtempSync(join(tmpdir(), "atomic-changelog-docs-check-"));
+	try {
+		const docs = join(root, "packages/coding-agent/docs");
+		mkdirSync(docs, { recursive: true });
+		const notes = join(root, "packages/coding-agent/CHANGELOG.md");
+		const page = join(docs, "changelog.mdx");
+		writeFileSync(notes, CHANGELOG);
+		assert.equal(hasGeneratedChangelogPage(root), false);
+		writeFileSync(page, renderChangelogPage(releases(CHANGELOG), new Set()));
+		assert.equal(hasGeneratedChangelogPage(root), true);
 
-	const nextRelease = releases(
-		CHANGELOG.replace("## [1.3.0-alpha.2]", "## [1.3.0] - 2026-11-27\n\nShips 1.3.0.\n\n## [1.3.0-alpha.2]"),
-	);
-	const behind = checkChangelogPage(page, nextRelease, new Set());
-	assert.equal(behind.status, "behind");
-	assert.match(behind.message, /1\.3\.0/u);
-
-	const twoReleases = releases(
-		CHANGELOG.replace(
-			"## [1.3.0-alpha.2]",
-			"## [1.3.1] - 2026-11-28\n\n## [1.3.0] - 2026-11-27\n\n## [1.3.0-alpha.2]",
-		),
-	);
-	assert.equal(checkChangelogPage(page, twoReleases, new Set()).status, "stale");
-	assert.equal(
-		checkChangelogPage(page.replace("First alpha.", "Edited by hand."), current, new Set()).status,
-		"stale",
-	);
+		writeFileSync(
+			notes,
+			CHANGELOG.replace("## [1.3.0-alpha.2]", "## [1.3.0] - 2026-11-27\n\nShips 1.3.0.\n\n## [1.3.0-alpha.2]"),
+		);
+		assert.equal(hasGeneratedChangelogPage(root), false);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
 });

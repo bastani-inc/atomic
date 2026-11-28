@@ -40,7 +40,12 @@ import {
 	parsePackageCommand,
 	type UpdateTarget,
 } from "./package-manager-cli-parser.ts";
-import { renderSelfUpdateNote, resolveSelfUpdatePlan, type SelfUpdatePlan } from "./self-update-plan.ts";
+import {
+	buildSelfUpdatePlan,
+	renderSelfUpdateNote,
+	resolveSelfUpdatePlan,
+	type SelfUpdatePlan,
+} from "./self-update-plan.ts";
 import {
 	processLaunch,
 	processLaunchAsync,
@@ -612,20 +617,53 @@ export async function handlePackageCommand(
 					}
 				}
 				if (updateTargetIncludesSelf(target)) {
-					const selfUpdatePlan = await resolveSelfUpdatePlan(options.force);
+					if (isOfflineModeEnabled() || args.includes("--offline")) {
+						throw new Error(`Cannot update ${APP_NAME} in offline mode.`);
+					}
+					// A configured command is explicit user intent, so it replaces the default updater.
+					const configuredSelfUpdateArgv = getConfiguredSelfUpdateArgv(
+						settingsManager.getGlobalSettings().selfUpdateCommand,
+					);
+					const installMethod = detectInstallMethod();
+					const explicitRelease = options.releaseVersion !== undefined || options.prerelease === true;
+					if (explicitRelease && installMethod !== "bun-binary") {
+						throw new Error("--version and --prerelease are only supported for release archive installs.");
+					}
+					const releaseOptions = {
+						version: options.releaseVersion,
+						prerelease: options.prerelease,
+						force: options.force,
+					};
+					if (installMethod === "bun-binary" && !configuredSelfUpdateArgv) {
+						const { updateBinaryInstall } = await import("./binary-self-update.js");
+						const result = await updateBinaryInstall(releaseOptions);
+						if (result.status === "current") {
+							console.log(chalk.green(`${APP_NAME} is already up to date (v${result.version})`));
+						} else {
+							console.log(chalk.green(`Updated ${APP_NAME} from ${result.previous} to ${result.version}`));
+							console.log(
+								`Running ${APP_NAME} sessions keep using the old version. Restart them to use the new version.`,
+							);
+						}
+						return true;
+					}
+					let selfUpdatePlan: SelfUpdatePlan;
+					if (explicitRelease) {
+						const { resolveBinaryRelease } = await import("./binary-self-update.js");
+						const version = await resolveBinaryRelease(releaseOptions);
+						selfUpdatePlan = buildSelfUpdatePlan(
+							{ version },
+							options.force || (options.releaseVersion !== undefined && version !== VERSION),
+						);
+					} else selfUpdatePlan = await resolveSelfUpdatePlan(options.force);
 					if (!selfUpdatePlan.shouldRun) {
 						console.log(chalk.green(`${APP_NAME} is already up to date (v${VERSION})`));
 						return true;
 					}
-					// A configured command is explicit user intent, so it replaces install-method detection.
-					const configuredSelfUpdateArgv = getConfiguredSelfUpdateArgv(
-						settingsManager.getGlobalSettings().selfUpdateCommand,
-					);
 					if (configuredSelfUpdateArgv) {
 						await runConfiguredSelfUpdate(configuredSelfUpdateArgv, selfUpdatePlan);
 						return true;
 					}
-					const installMethod = detectInstallMethod();
 					if (process.platform === "win32" && installMethod !== "npm" && installMethod !== "pnpm") {
 						console.error(
 							chalk.red(`${APP_NAME} self-update on Windows is only supported for npm and pnpm installs.`),

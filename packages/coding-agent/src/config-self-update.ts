@@ -361,6 +361,7 @@ export function getSelfUpdateUnavailableInstructionForRuntime(
 
 export function getUpdateInstructionForRuntime(runtime: SelfUpdateRuntime, packageName: string): string {
 	const method = detectInstallMethodForRuntime(runtime);
+	if (method === "bun-binary") return "Run: atomic update";
 	const command = getSelfUpdateCommandForMethod(runtime, method, packageName);
 	if (command) {
 		return `Run: ${command.display}`;

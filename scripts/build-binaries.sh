@@ -491,6 +491,11 @@ for platform in "${PLATFORMS[@]}"; do
     cp package.json "binaries/$platform/"
     cp README.md "binaries/$platform/"
     cp CHANGELOG.md "binaries/$platform/"
+    if [[ "$platform" == windows-* ]]; then
+        cp ../../install.ps1 "binaries/$platform/"
+    else
+        cp ../../install.sh "binaries/$platform/"
+    fi
     if [[ "$platform" == "$host_bytecode_platform" ]]; then
         cp "$shared_app_dir/bytecode/app.js" "$shared_app_dir/bytecode/app.js.jsc" "binaries/$platform/"
     else
