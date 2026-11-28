@@ -271,35 +271,14 @@ The model-family badges are representative open families, not a closed allowlist
 
 ### Prerequisites
 
-- **Package install:** Node.js 24 LTS, version 24.20.0 or newer, plus npm, pnpm, Yarn, or Bun. Check with `node --version`; [Node.js version](packages/coding-agent/docs/getting-started/installation.md#nodejs-version) explains why and how to upgrade. Use Bun 1.4.5+ for Bun installs.
-- **Release archive install:** macOS and Linux need `tar` and either `curl` or `wget`. Windows uses built-in PowerShell commands. This path does not need Node.js or a package manager.
+- **Native installer:** On macOS, Linux, or WSL, have `curl` and `tar` available. On Windows, use PowerShell.
 - **Model-provider access:** Use a supported subscription login or API key.
 
 ### Install
 
-Install with npm:
+#### Native install (recommended)
 
-```bash
-npm install -g @bastani/atomic
-```
-
-With pnpm:
-
-```bash
-pnpm add -g @bastani/atomic
-```
-
-With Bun:
-
-```bash
-bun add -g @bastani/atomic
-```
-
-Atomic does not require package install scripts. Add `--ignore-scripts` to a package install command if you want to disable dependency lifecycle scripts.
-
-Alternatively, install the self-contained release archive, which needs no Node.js or package manager.
-
-On macOS or Linux:
+On macOS, Linux, or inside a WSL terminal:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh
@@ -311,16 +290,9 @@ On Windows, run this in PowerShell:
 irm https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 | iex
 ```
 
-The archive installer verifies `SHA256SUMS`, keeps versioned payloads, and links its launcher from `~/.local/bin/atomic` on macOS/Linux or `%LOCALAPPDATA%\atomic\bin\atomic.cmd` on Windows, printing PATH guidance when needed. It accepts a few environment variables:
+Open a new terminal and run `atomic --version`. If your shell can't find `atomic`, follow the installer's instructions to add it to your `PATH`.
 
-- `ATOMIC_VERSION`: Pin an exact release tag.
-- `ATOMIC_FORCE_INSTALL=1` (or `--force` / `-Force`): Reinstall even when that release is already installed. By default, the installer skips the download for a healthy install of the requested or latest release.
-- `ATOMIC_INSTALL_DIR` / `ATOMIC_BIN_DIR`: Change the install and launcher locations. On macOS/Linux, relative directories resolve against the physical directory where the installer starts.
-- `ATOMIC_INSTALL_LOCK_TIMEOUT`: Override the default 30-minute lock wait timeout in seconds when another installer runs against the same install directory.
-- `GITHUB_TOKEN` / `GH_TOKEN`: Optional. Raises GitHub API limits on shared networks.
-- `NO_COLOR`: Plain output with no colors, progress bar, or logo. The installer also switches to plain output when stdout is not a terminal or `CI` is set.
-
-The Linux musl archives bundle their C++ runtime libraries and run on stock Alpine without an `apk add` step. Android and Termux are not supported. See [Installation](https://docs.bastani.ai/getting-started/installation) and [Windows](https://docs.bastani.ai/windows) for path-resolution and Windows `PATHEXT` details.
+If you installed Atomic with npm, pnpm, or Bun, [switch to the native installer](https://docs.bastani.ai/getting-started/installation#switch-to-the-native-installer). See [Install Atomic](https://docs.bastani.ai/getting-started/installation) for installer options, updates, and uninstalling.
 
 ### Authenticate and run
 
@@ -353,10 +325,22 @@ After authenticating, type a message. To try parallel work, ask Atomic to delega
 
 > **Security warning:** Atomic has no built-in sandbox or command-level shell permission gate. Tools and extensions run with your user permissions. Run autonomous work inside a devcontainer, VM, or remote development machine, not on a host with sensitive data or credentials.
 
+### Advanced installation options
+
+You can also install Atomic as a global package with npm, pnpm, or Bun. This is not recommended. Package-manager installs use [Node.js 24.20.0 or newer](https://docs.bastani.ai/getting-started/installation#nodejs-version) by default, even if you install with Bun.
+
+```bash
+npm install -g @bastani/atomic
+# or: pnpm add -g @bastani/atomic
+# or: bun add -g @bastani/atomic
+```
+
+npm lifecycle scripts aren't required. You can pass `--ignore-scripts`. See [Package managers](https://docs.bastani.ai/getting-started/installation#package-managers) for details.
+
 <details>
 <summary><b>Devcontainer, terminal, and SDK references</b></summary>
 
-Atomic runs in a standard devcontainer or VM. Use the release-archive installer for an image without Node.js or npm, or install Node.js 24.20.0 or newer and use a package manager. Pass provider credentials through environment variables.
+Atomic runs in a standard devcontainer or VM. See [Containerization](https://docs.bastani.ai/containerization) for a Docker example using the native installer. Pass provider credentials through environment variables.
 
 See [Terminal setup](./packages/coding-agent/docs/terminal-setup.md), [Security](./packages/coding-agent/docs/security.md), and [Programmatic usage](./packages/coding-agent/README.md#programmatic-usage) for the SDK and RPC entry points.
 

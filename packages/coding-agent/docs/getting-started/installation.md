@@ -1,70 +1,15 @@
 ---
 title: "Install Atomic"
 sidebarTitle: "Install Atomic"
-description: "Install Atomic with a package manager or standalone release archive, verify your setup, configure Git, and uninstall cleanly."
+description: "Install Atomic with the native installer, verify your setup, configure Git, and uninstall Atomic."
 ---
 
-**Outcome:** `atomic` is on your `PATH` and `atomic --version` prints the installed version.
+## Native install (recommended) {#release-archive}
 
-**Prerequisites:** A supported shell. See [Prerequisites](/quickstart#prerequisites).
-
-| How you want to install | Best choice | Runtime requirement |
-| --- | --- | --- |
-| Global CLI via npm, pnpm, or Bun | [Package managers](#package-managers) | [Node.js 24.20.0+](#nodejs-version) (or `bun --bun` with Bun 1.4.5+) |
-| Zero-dependency install with pinned runtime | [Release archive](#release-archive) | None (bundles its own runtime) |
-
-## Package managers
-
-Install globally with npm, pnpm, or Bun:
+Open a terminal and run the command for your system. If you use WSL, run the macOS/Linux/WSL command inside your WSL terminal.
 
 <Tabs>
-  <Tab title="npm">
-    ```bash
-    npm install -g @bastani/atomic
-    ```
-  </Tab>
-  <Tab title="pnpm">
-    ```bash
-    pnpm add -g @bastani/atomic
-    ```
-  </Tab>
-  <Tab title="Bun">
-    ```bash
-    bun add -g @bastani/atomic
-    ```
-  </Tab>
-</Tabs>
-
-- **Runtime requirement:** All package-manager installs—**including `bun add -g @bastani/atomic`**—run on [Node.js 24.20.0 or newer](#nodejs-version) by default. Running a package-manager install on Bun requires launching explicitly with `bun --bun` and **Bun 1.4.5+**.
-- **No install scripts required:** Pass `--ignore-scripts` if your environment disables npm lifecycle scripts.
-- **Native bindings:** Your package manager selects the matching platform package (`@bastani/atomic-natives-<platform>`) automatically.
-- **Local storage by default:** Sessions save in `~/.atomic/workflows/journal.sqlite` with no database server needed. To share sessions across machines, see [Sharing storage across hosts](/storage#sharing-storage-across-hosts).
-
-### Node.js version
-
-Package-manager installs require **Node.js 24 LTS, version 24.20.0 or newer**. If you cannot upgrade Node.js right away, use the [release archive](#release-archive), which bundles its own runtime.
-
-<Note>
-Node.js 24.20.0 fixes both an upstream SQLite WAL-reset bug that could corrupt Atomic's session database on releases earlier than 24.15.0 and an IPv6 TLS proxy bug affecting 24.17.0 through 24.19.0.
-</Note>
-
-- **Check your version:** Run `node --version`. It must print `v24.20.0` or a later `v24` release (or a newer major version).
-- **On an older Node.js:** `atomic` stops at startup with `Atomic needs Node.js 24.20.0 or newer, but this is Node.js <version>.` and links back to this section.
-- **Upgrade:** Install the current Node.js 24 LTS release from [nodejs.org](https://nodejs.org/en/download), or with a version manager (`nvm install 24`, `fnm install 24`, or `mise use -g node@24`), then reinstall Atomic with `npm install -g @bastani/atomic`.
-
-### Package manager troubleshooting
-
-- **Optional native packages:** Do not disable optional dependencies (`npm install --omit=optional`, `pnpm install --no-optional`, or `bun install --omit=optional`) in a project. Without your platform's native package, Atomic stops at startup naming the missing package; reinstall without those flags to fix it. (Global `npm install -g` still pulls transitive optional native packages even with `--omit=optional`.)
-- **Dependency resolution:** Atomic pins its direct dependencies to exact versions while your package manager resolves sub-dependencies at install time. Use the [release archive](#release-archive) if you want the exact tested dependency tree.
-- **Older Linux lockfiles:** On Linux, `npm ci` from an older lockfile lacking C-library tags can install both glibc and musl native packages; Atomic loads the matching one automatically.
-- **Mismatched native module after an update:** Atomic refuses to start if its native module comes from a different release. If you updated Atomic while it was running, restart it; otherwise reinstall to repair the installation. For local native-binding diagnostics and overrides, see [Diagnostics and debugging](/development).
-
-## Release archive
-
-Install the self-contained release archive without Node.js or a package manager:
-
-<Tabs>
-  <Tab title="macOS / Linux">
+  <Tab title="macOS, Linux, WSL">
     ```bash
     curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh
     ```
@@ -76,7 +21,9 @@ Install the self-contained release archive without Node.js or a package manager:
   </Tab>
 </Tabs>
 
-The installer downloads the matching GitHub Release archive and `SHA256SUMS`, verifies the SHA-256 checksum, and installs into a versioned directory. Keep the installed directory (`node_modules`, libraries, and licenses) intact.
+After installation, [verify that `atomic` is on your `PATH`](#verify-the-install).
+
+The installer downloads the matching GitHub release archive, verifies its SHA-256 checksum, and installs it into a versioned directory. Keep the installed directory intact.
 
 | Platform | Default payload directory | Default launcher | PATH behavior |
 | --- | --- | --- | --- |
@@ -129,9 +76,9 @@ Health checks verify that `current` points to the target version inside the inst
 
 </Accordion>
 
-### Update a release archive install
+### Update a native install {#update-a-release-archive-install}
 
-If you installed Atomic with the script above, run this in your terminal to get the latest stable release without reinstalling by hand:
+If you used the native installer, run these commands to update to the latest stable release and check the installed version:
 
 ```bash
 atomic update
@@ -164,18 +111,105 @@ The shell installer automatically detects Alpine (`/etc/alpine-release`) and dow
 atomic --version
 ```
 
-You should see a single version line (for example `0.10.14`). If your shell reports `command not found`, open a new terminal or add the installer's bin directory to your `PATH`.
+Run this in a new terminal. It should print the installed version. If your shell can't find `atomic`, follow the native installer's instructions to add its bin directory to your `PATH`.
 
 <Tip>
 **Linux and SSH clipboard support:** To copy text from `/copy` or fullscreen selection on Linux, install `wl-clipboard` (Wayland) or `xclip` / `xsel` (X11). Over SSH or headless Linux, Atomic automatically forwards clipboard writes via OSC 52. See [Clipboard and OSC 52](/terminal-setup#clipboard-and-osc-52).
 </Tip>
 
+## Switch to the native installer
+
+Installing with npm, pnpm, or Bun is not recommended. If you installed Atomic with one of these package managers, switch to the native installer:
+
+<Steps>
+  <Step title="Run the native installer">
+    <Tabs>
+      <Tab title="macOS, Linux, WSL">
+        ```bash
+        curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh
+        ```
+      </Tab>
+      <Tab title="Windows PowerShell">
+        ```powershell
+        irm https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 | iex
+        ```
+      </Tab>
+    </Tabs>
+  </Step>
+  <Step title="Remove the old global package">
+    Run the command for the package manager you used:
+
+    <Tabs>
+      <Tab title="npm">
+        ```bash
+        npm uninstall -g @bastani/atomic
+        ```
+      </Tab>
+      <Tab title="pnpm">
+        ```bash
+        pnpm remove -g @bastani/atomic
+        ```
+      </Tab>
+      <Tab title="Bun">
+        ```bash
+        bun remove -g @bastani/atomic
+        ```
+      </Tab>
+    </Tabs>
+  </Step>
+  <Step title="Verify the install">
+    Open a new terminal and run `atomic --version`. Your settings and sessions stay in place.
+  </Step>
+</Steps>
+
+## Advanced installation options
+
+### Package managers
+
+You can also install Atomic as a global package with npm, pnpm, or Bun. This is not recommended.
+
+<Tabs>
+  <Tab title="npm">
+    ```bash
+    npm install -g @bastani/atomic
+    ```
+  </Tab>
+  <Tab title="pnpm">
+    ```bash
+    pnpm add -g @bastani/atomic
+    ```
+  </Tab>
+  <Tab title="Bun">
+    ```bash
+    bun add -g @bastani/atomic
+    ```
+  </Tab>
+</Tabs>
+
+- To update a global install with your package manager, rerun the same command with `@latest` appended to the package name.
+- npm lifecycle scripts aren't required. You can pass `--ignore-scripts`.
+- Your package manager selects the native package for your platform (`@bastani/atomic-natives-<platform>`). Keep optional dependencies enabled.
+
+### Node.js version
+
+Package-manager installs, including `bun add -g`, run on **Node.js 24.20.0 or newer** by default. To run a package-manager install on Bun, use `bun --bun` with **Bun 1.4.5 or newer**. Installing Bun separately does not change which runtime `atomic` uses.
+
+<Note>
+Node.js 24.20.0 fixes both an upstream SQLite WAL-reset bug that could corrupt Atomic's session database on releases earlier than 24.15.0 and an IPv6 TLS proxy bug affecting 24.17.0 through 24.19.0.
+</Note>
+
+- Run `node --version` to check your version. If it's older than `v24.20.0`, Atomic stops at startup.
+- To upgrade, install the current Node.js 24 LTS release from [nodejs.org](https://nodejs.org/en/download) or use a version manager (`nvm install 24`, `fnm install 24`, or `mise use -g node@24`). Then rerun the install command for your package manager.
+
+### Package manager troubleshooting
+
+- **Optional native packages:** Do not disable optional dependencies (`npm install --omit=optional`, `pnpm install --no-optional`, or `bun install --omit=optional`) in a project. Without your platform's native package, Atomic stops at startup and names the missing package. Reinstall without those flags. Global `npm install -g` still pulls transitive optional native packages even with `--omit=optional`.
+- **Older Linux lockfiles:** On Linux, `npm ci` from an older lockfile lacking C-library tags can install both glibc and musl native packages. Atomic loads the matching one automatically.
+- **Mismatched native module after an update:** Atomic refuses to start if its native module comes from a different release. If you updated Atomic while it was running, restart it. Otherwise, reinstall. For local native-binding diagnostics and overrides, see [Diagnostics and debugging](/development).
+
 ## Which runtime runs Atomic
 
-- **Package-manager installs** (`npm`, `pnpm`, and `bun add -g`) run on **Node.js** via `#!/usr/bin/env node` unless you explicitly launch with `bun --bun` (Bun 1.4.5+). Installing Bun separately does not switch an existing npm or pnpm install to Bun.
-- **Standalone release archives** bundle and run on **Bun**.
-
-Both runtimes ship an up-to-date, consistent SQLite library for local session storage (macOS release archives bundle their own SQLite copy so they do not depend on the macOS system SQLite). Run `atomic storage status` to inspect the active SQLite library version.
+Native installs bundle and run on Bun. Package-manager installs use [Node.js by default](#nodejs-version). Run `atomic storage status` to see the SQLite version used for local sessions.
 
 ## Git
 
@@ -225,18 +259,14 @@ Earlier Intercom brokers (0.10.4 and earlier) locked files inside the npm instal
 ## Uninstall
 
 <Tabs>
-  <Tab title="Package manager">
-    ```bash
-    npm uninstall -g @bastani/atomic
-    # or: pnpm remove -g @bastani/atomic
-    # or: bun remove -g @bastani/atomic
-    ```
-  </Tab>
-  <Tab title="macOS / Linux archive">
+  <Tab title="Native: macOS, Linux, WSL">
     Delete `~/.local/share/atomic` and `~/.local/bin/atomic` (or your custom `ATOMIC_INSTALL_DIR` and `ATOMIC_BIN_DIR` launcher).
   </Tab>
-  <Tab title="Windows archive">
+  <Tab title="Native: Windows">
     Delete the Atomic install folder. By default it is `%LOCALAPPDATA%\atomic`. If you set `ATOMIC_BIN_DIR` to a separate folder, remove `atomic.cmd`, the `atomic-current` folder link, and any Atomic update folder links named like `.atomic-a1b2c3` from that folder. Remove the folder from your user `PATH` only if no other commands use it.
+  </Tab>
+  <Tab title="Package manager">
+    Run the [uninstall command for your package manager](#switch-to-the-native-installer).
   </Tab>
 </Tabs>
 

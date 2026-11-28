@@ -12,14 +12,26 @@ Atomic is an extensible coding agent that runs in your terminal. Give it a goal 
 
 ## Quick start
 
-Install with a package manager (requires [Node.js 24.20.0 or newer](/getting-started/installation#nodejs-version) at runtime) or use the self-contained [release archive](/getting-started/installation#release-archive) with no Node.js required:
+### Native install (recommended)
 
-```bash
-npm install -g @bastani/atomic
-atomic
-```
+Run the command for your system:
 
-Sign in inside Atomic with `/login`, from your shell with `atomic auth login <provider>`, or by exporting an API key such as `ANTHROPIC_API_KEY`. Follow the [Quickstart](/quickstart) for the complete four-step walkthrough, or see [Install Atomic](/getting-started/installation) for pnpm, Bun, macOS/Linux/Windows archives, and troubleshooting.
+<Tabs>
+  <Tab title="macOS, Linux, WSL">
+    ```bash
+    curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh
+    ```
+  </Tab>
+  <Tab title="Windows PowerShell">
+    ```powershell
+    irm https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 | iex
+    ```
+  </Tab>
+</Tabs>
+
+Open a new terminal, run `atomic`, then sign in with `/login`. Follow the [Quickstart](/quickstart) to run your first session.
+
+If you installed with npm, pnpm, or Bun, see [Switch to the native installer](/getting-started/installation#switch-to-the-native-installer). If you still need a package manager, see [Advanced installation options](/getting-started/installation#advanced-installation-options).
 
 ## Start here
 
