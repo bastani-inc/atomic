@@ -58,8 +58,6 @@ const LEASE_LOCK_WAIT_MS = 2_000;
 
 /** The statement of a presence acquisition's wait for the sends to its recipient under way: it only takes the lock. */
 const SENDS_PASSED = { sql: "SELECT 1 AS passed", params: [] };
-/** The setting a PostgreSQL batched lease renewal sets when any lease missed, so its follow-up read runs. */
-const LEASE_RENEW_MISSES = "atomic.intercom_lease_renew_misses";
 
 /**
  * The kind of the row whose `last_token` counts acquisitions on PostgreSQL where the order sequence is missing: see
@@ -474,6 +472,26 @@ async function openBrokerLeaseStoreInCatalog(options: IntercomBrokerStateOptions
 	 * spares the server a log flush per broker and per session every interval. Acquisitions and releases stay durable.
 	 */
 	const renewal = { ...fenced, relaxedDurability: true } as const;
+	const renewPostgresRow = async (
+		kind: LeaseKind,
+		id: string,
+		holderId: string,
+		fencingToken: number,
+		subject: string | null,
+	): Promise<boolean> => {
+		const guarded = [kind, id, holderId, fencingToken];
+		const write =
+			subject === null
+				? { sql: `UPDATE ${table} SET renewed_at = ${nowMs} WHERE ${owned}`, params: guarded }
+				: { sql: `UPDATE ${table} SET renewed_at = ${nowMs}, subject_json = ? WHERE ${owned}`, params: [subject, ...guarded] };
+		// The UPDATE and COMMIT leave together. A paused client can delay reporting the result, not releasing its row.
+		const { changes } = await database.transaction((tx) => tx.run(write.sql, ...write.params), {
+			...renewal,
+			leading: [write],
+			leadingOnly: true,
+		});
+		return changes === 1;
+	};
 	/**
 	 * The order of a key acquired for the first time. A serial database runs one acquisition at a time, so the
 	 * largest order so far, plus one, is unique. PostgreSQL runs acquisitions beside one another, so each takes the
@@ -598,6 +616,16 @@ async function openBrokerLeaseStoreInCatalog(options: IntercomBrokerStateOptions
 			if (subject !== undefined && (subject.kind !== lease.key.kind || keyId(keyOf(subject)) !== keyId(lease.key))) {
 				return invalid("subject-key-mismatch");
 			}
+			if (dialect.name === "postgres") {
+				const renewed = await renewPostgresRow(
+					lease.key.kind,
+					keyId(lease.key),
+					lease.holderId,
+					lease.fencingToken,
+					subject === undefined ? null : subjectJson(subject),
+				);
+				return renewed ? { status: "renewed" } : stale(await holderOf(reader, lease.key));
+			}
 			return database.transaction(async (tx) => {
 				const { changes } =
 					subject === undefined
@@ -645,17 +673,13 @@ async function openBrokerLeaseStoreInCatalog(options: IntercomBrokerStateOptions
 				}
 			>();
 			const validPairs = new Map<string, readonly [LeaseKind, string]>();
-			let hasNonSafeIntToken = false;
 			for (let i = 0; i < requests.length; i++) {
 				if (invalidResults[i] !== undefined) continue;
 				const { lease, subject } = requests[i]!;
 				const id = keyId(lease.key);
 				const pKey = pairKey(lease.key.kind, id);
 				if (!validPairs.has(pKey)) validPairs.set(pKey, [lease.key.kind, id]);
-				if (!Number.isSafeInteger(lease.fencingToken)) {
-					hasNonSafeIntToken = true;
-					continue;
-				}
+				if (!Number.isSafeInteger(lease.fencingToken)) continue;
 				const tKey = tupleKey(lease.key.kind, id, lease.holderId, lease.fencingToken);
 				const nextSubject = subject === undefined ? undefined : subjectJson(subject);
 				const existing = byTuple.get(tKey);
@@ -688,30 +712,21 @@ async function openBrokerLeaseStoreInCatalog(options: IntercomBrokerStateOptions
 					return stale(found.get(pairKey(lease.key.kind, id)));
 				});
 			if (dialect.name === "postgres") {
-				const pairsParam = JSON.stringify([...validPairs.values()], wellFormed);
-				if (entries.length === 0) {
-					const readAll: SqliteStatement = {
-						sql: `WITH missed AS MATERIALIZED (
-								SELECT entry ->> 0 AS kind, entry ->> 1 AS key
-								FROM jsonb_array_elements((?)::jsonb) AS entry
-							)
-							SELECT t.kind, t.key, t.holder_id, t.fencing_token
-							FROM ${table} AS t
-							JOIN missed ON t.kind = missed.kind AND t.key = missed.key
-							WHERE t.kind = ANY(ARRAY(SELECT DISTINCT kind FROM missed))
-								AND t.key = ANY(ARRAY(SELECT DISTINCT key FROM missed))`,
-						params: [pairsParam],
-					};
-					return database.transaction(
-						async (tx) => {
-							const found = new Map<string, MissedHolderRow>();
-							for (const row of await tx.all<MissedHolderRow>(readAll.sql, ...readAll.params))
-								found.set(pairKey(row.kind, row.key), row);
-							return answer(new Set(), found);
-						},
-						{ ...renewal, leading: [readAll], leadingOnly: true },
+				const readHolders = async (pairs: ReadonlyMap<string, readonly [LeaseKind, string]>) => {
+					const rows = await reader.all<MissedHolderRow>(
+						`WITH missed AS MATERIALIZED (
+							SELECT entry ->> 0 AS kind, entry ->> 1 AS key
+							FROM jsonb_array_elements((?)::jsonb) AS entry
+						)
+						SELECT t.kind, t.key, t.holder_id, t.fencing_token
+						FROM ${table} AS t JOIN missed ON t.kind = missed.kind AND t.key = missed.key
+						WHERE t.kind = ANY(ARRAY(SELECT DISTINCT kind FROM missed))
+							AND t.key = ANY(ARRAY(SELECT DISTINCT key FROM missed))`,
+						JSON.stringify([...pairs.values()], wellFormed),
 					);
-				}
+					return new Map(rows.map((row) => [pairKey(row.kind, row.key), row]));
+				};
+				if (entries.length === 0) return answer(new Set(), await readHolders(validPairs));
 				const write: SqliteStatement = {
 					sql: `WITH requested AS MATERIALIZED (
 							SELECT
@@ -733,25 +748,14 @@ async function openBrokerLeaseStoreInCatalog(options: IntercomBrokerStateOptions
 							WHERE t.kind = ANY(ARRAY(SELECT DISTINCT kind FROM requested))
 								AND t.key = ANY(ARRAY(SELECT DISTINCT key FROM requested))
 							ORDER BY t.kind, t.key
-							FOR UPDATE OF t
-						),
-						renewed AS (
-							UPDATE ${table} AS t
-							SET renewed_at = ${nowMs}, subject_json = COALESCE(locked.subject_json, t.subject_json)
-							FROM locked
-							WHERE t.kind = locked.kind
-								AND t.key = locked.key
-								AND t.holder_id = locked.holder_id
-								AND t.fencing_token = locked.fencing_token
-							RETURNING t.kind, t.key, t.holder_id, t.fencing_token
-						),
-						gate AS MATERIALIZED (
-							SELECT set_config('${LEASE_RENEW_MISSES}',
-								CASE WHEN (SELECT COUNT(*) FROM renewed) < CAST(? AS ${types.int}) THEN '1' ELSE '' END,
-								true) AS misses
+							FOR NO KEY UPDATE OF t SKIP LOCKED
 						)
-						SELECT renewed.kind, renewed.key, renewed.holder_id, renewed.fencing_token
-						FROM gate LEFT JOIN renewed ON TRUE`,
+						UPDATE ${table} AS t
+						SET renewed_at = ${nowMs}, subject_json = COALESCE(locked.subject_json, t.subject_json)
+						FROM locked
+						WHERE t.kind = locked.kind AND t.key = locked.key
+							AND t.holder_id = locked.holder_id AND t.fencing_token = locked.fencing_token
+						RETURNING t.kind, t.key, t.holder_id, t.fencing_token`,
 					params: [
 						JSON.stringify(
 							entries.map((entry) => [
@@ -763,41 +767,46 @@ async function openBrokerLeaseStoreInCatalog(options: IntercomBrokerStateOptions
 							]),
 							wellFormed,
 						),
-						entries.length + (hasNonSafeIntToken ? 1 : 0),
 					],
 				};
-				const readMisses: SqliteStatement = {
-					sql: `WITH missed AS MATERIALIZED (
-							SELECT entry ->> 0 AS kind, entry ->> 1 AS key
-							FROM jsonb_array_elements((?)::jsonb) AS entry
-							WHERE current_setting('${LEASE_RENEW_MISSES}', true) = '1'
-						)
-						SELECT t.kind, t.key, t.holder_id, t.fencing_token
-						FROM ${table} AS t
-						JOIN missed ON t.kind = missed.kind AND t.key = missed.key
-						WHERE current_setting('${LEASE_RENEW_MISSES}', true) = '1'
-							AND t.kind = ANY(ARRAY(SELECT DISTINCT kind FROM missed))
-							AND t.key = ANY(ARRAY(SELECT DISTINCT key FROM missed))`,
-					params: [pairsParam],
-				};
-				return database.transaction(
-					async (tx) => {
-						const renewed = new Set<string>();
-						for (const row of await tx.all<RenewedLeaseRow>(write.sql, ...write.params))
-							if (
-								row.kind !== null &&
-								row.key !== null &&
-								row.holder_id !== null &&
-								row.fencing_token !== null
-							)
-								renewed.add(tupleKey(row.kind, row.key, row.holder_id, Number(row.fencing_token)));
-						const found = new Map<string, MissedHolderRow>();
-						for (const row of await tx.all<MissedHolderRow>(readMisses.sql, ...readMisses.params))
-							found.set(pairKey(row.kind, row.key), row);
-						return answer(renewed, found);
-					},
-					{ ...renewal, leading: [write, readMisses], leadingOnly: true },
+				const rows = await database.transaction((tx) => tx.all<MissedHolderRow>(write.sql, ...write.params), {
+					...renewal,
+					leading: [write],
+					leadingOnly: true,
+				});
+				const renewed = new Set(
+					rows.map((row) => tupleKey(row.kind, row.key, row.holder_id!, Number(row.fencing_token))),
 				);
+				const missed = new Map<string, readonly [LeaseKind, string]>();
+				for (const [i, { lease }] of requests.entries()) {
+					if (invalidResults[i] !== undefined) continue;
+					const id = keyId(lease.key);
+					if (
+						!Number.isSafeInteger(lease.fencingToken) ||
+						!renewed.has(tupleKey(lease.key.kind, id, lease.holderId, lease.fencingToken))
+					) missed.set(pairKey(lease.key.kind, id), [lease.key.kind, id]);
+				}
+				if (missed.size === 0) return answer(renewed, new Map());
+				// Commit the batch before looking up misses. A row that still has the exact holder and token was busy:
+				// wait for it in its own short transaction, without holding the already-renewed rows locked.
+				const found = await readHolders(missed);
+				const changed = new Map<string, readonly [LeaseKind, string]>();
+				await Promise.all(
+					entries.map(async ({ kind, id, holderId, fencingToken, subjectJson }) => {
+						const tuple = tupleKey(kind, id, holderId, fencingToken);
+						if (renewed.has(tuple)) return;
+						const pair = pairKey(kind, id);
+						const holder = found.get(pair);
+						if (holder?.holder_id !== holderId.toWellFormed() || Number(holder.fencing_token) !== fencingToken) return;
+						if (await renewPostgresRow(kind, id, holderId, fencingToken, subjectJson)) renewed.add(tuple);
+						else changed.set(pair, [kind, id]);
+					}),
+				);
+				if (changed.size > 0) {
+					for (const pair of changed.keys()) found.delete(pair);
+					for (const [pair, holder] of await readHolders(changed)) found.set(pair, holder);
+				}
+				return answer(renewed, found);
 			}
 			const write: SqliteStatement | undefined =
 				entries.length === 0

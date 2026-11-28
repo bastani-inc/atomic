@@ -63,6 +63,14 @@ const FENCED_PATHS = {
 		conformance:
 			"many brokers acquire, renew and release one lease concurrently: never two holders, fencing tokens strictly increase, a stale holder's renewal fails (#6560)",
 	},
+	/** Intercom's lost-recipient sweep returns only the asks its guarded UPDATE marks ended. */
+	"intercom-lost-ask": {
+		fences: [
+			"the sweep leader's exact lease and the recipient's presence rows, FOR SHARE NOWAIT",
+			"open ask rows, in insertion order FOR UPDATE SKIP LOCKED before marking",
+		],
+		conformance: "concurrent lost-recipient sweeps return an ask once and never queue on advisory locks (#6831)",
+	},
 	/**
 	 * Intercom's wake-up hint log (`intercom_wakeups`): a hint is a row inserted once and deleted by its id or its age,
 	 * and no write reads the log to decide what to write, so its writers take no lock domain: the bus's `publish`

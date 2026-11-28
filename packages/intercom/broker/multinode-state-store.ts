@@ -26,6 +26,9 @@ export const BROKER_LEASE_STALE_AFTER_MS = 30_000;
 export const OUTBOX_CLAIM_STALE_AFTER_MS = 30_000;
 /** Safety-net outbox scan interval for brokers whose wake-ups were lost. */
 export const OUTBOX_BACKUP_POLL_INTERVAL_MS = 30_000;
+/** A backup-poll sweeper that missed two polls no longer gets to mark questions ended. */
+export const LOST_SWEEP_STALE_AFTER_MS = 2 * OUTBOX_BACKUP_POLL_INTERVAL_MS;
+export const LOST_SWEEP_MAINTENANCE: MaintenanceSubject = { kind: "maintenance", task: "lost-recipients" };
 /**
  * How often the swarm's maintainer, one broker holding the maintenance lease, prunes the shared state past its retention
  * and expires the outbox rows left queued too long; each other broker checks this often whether the lease went stale.
@@ -765,7 +768,9 @@ export interface PendingAskStore {
 	 * this call marked, so of brokers that find it lost at once only one tells each asker. An ask marked earlier is
 	 * left to whoever marked it, or to `listEnded` once that broker stopped.
 	 */
-	endLost(targetSessionId: string): Promise<PendingAskListResult>;
+	endLost(targetSessionId: string, guard?: { targetIdentity: string; sweeper: Lease }): Promise<PendingAskListResult>;
+	/** Whether the store can recheck this recipient's presence and the sweep leader's fence when it marks asks. */
+	readonly coordinatesLostSweep?: true;
 	/** #4992: the ended ask's failure is queued; its route stays only to authorize that failure when it is delivered. */
 	unmarkEnded(route: ReplyRoute): Promise<PendingAskMarkResult>;
 }

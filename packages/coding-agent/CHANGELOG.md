@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Atomic agents sharing PostgreSQL are less likely to pause when other agents check in or recover unanswered messages after a disconnect. A busy check-in no longer holds up unrelated sessions, and a session that has already reconnected keeps its unanswered messages. No settings change is needed ([#6831](https://github.com/bastani-inc/atomic/issues/6831)).
+
 ## [0.10.17] - 2026-11-28
 
 Atomic opens large existing session databases without upfront migration stalls and speeds up continuing recent sessions.

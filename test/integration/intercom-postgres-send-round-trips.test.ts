@@ -138,8 +138,7 @@ describe.skipIf(postgresSkipReason !== undefined)("Intercom send round trips on 
 							if (acquired.status === "acquired") leases.push({ lease: acquired.lease, subject: presence });
 						}
 						const trips = countRoundTrips();
-						// Happy path: all 4 owned leases renewed in 1 round trip, 1 UPDATE + 1 gated follow-up read
-						// (before #6714: 3 round trips and 4 UPDATE statements).
+						// Happy path: all 4 owned leases are renewed in one round trip, in one statement.
 						const renewedAll = await state.leases.renewMany!(leases);
 						const allMetrics = trips.takeWithStatements();
 						assert.deepEqual(
@@ -152,10 +151,10 @@ describe.skipIf(postgresSkipReason !== undefined)("Intercom send round trips on 
 							1,
 							"one UPDATE statement for all leases",
 						);
-						assert.equal(allMetrics.statements.length, 2, "one UPDATE plus one gated follow-up read");
+						assert.equal(allMetrics.statements.length, 1, "no holder lookup for a fully renewed batch");
 
-						// Stale path: steal target-b on another broker and release target-d; still 1 round trip and
-						// 2 statements (before #6714: 5 round trips and 6 statements — 4 UPDATEs + 2 sequential reads).
+						// Stale path: steal target-b on another broker and release target-d. Look up missed holders
+						// in a fresh round trip, after the renewal commits and releases its row locks.
 						const stolen = await direct.state.leases.acquire(leases[1]!.subject, "broker-b", -1);
 						assert.equal(stolen.status, "acquired");
 						assert.equal((await direct.state.leases.release(leases[3]!.lease)).status, "released");
@@ -171,7 +170,7 @@ describe.skipIf(postgresSkipReason !== undefined)("Intercom send round trips on 
 							{ status: "renewed" },
 							{ status: "stale" },
 						]);
-						assert.equal(mixedMetrics.trips, 1, `${mixedMetrics.trips} round trips for mixed lease renewals`);
+						assert.equal(mixedMetrics.trips, 2, `${mixedMetrics.trips} round trips for mixed lease renewals`);
 						assert.equal(
 							mixedMetrics.statements.filter((sql) => /\bUPDATE\b/i.test(sql)).length,
 							1,
@@ -203,7 +202,7 @@ describe.skipIf(postgresSkipReason !== undefined)("Intercom send round trips on 
 							{ status: "stale", currentFencingToken: leases[0]!.lease.fencingToken },
 							{ status: "stale", currentFencingToken: targetCReacquired.lease.fencingToken },
 						]);
-						assert.equal(swappedMetrics.trips, 1);
+						assert.equal(swappedMetrics.trips, 2);
 
 						// Restoring reservations: 4 reservations renewed in 1 round trip and 1 UPDATE statement
 						// (before #6714: 16 round trips and 8 statements across 4 transactions).
