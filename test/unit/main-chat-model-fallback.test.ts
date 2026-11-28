@@ -148,6 +148,7 @@ test("main-chat fallback switches models after same-model retry exhaustion", asy
 				thinkingLevel: "high" as ThinkingLevel,
 				messages: [retryableMessage()],
 			},
+			waitForIdle: async () => undefined,
 			continue: async () => {
 				continued = true;
 			},
@@ -215,6 +216,7 @@ test("main-chat fallback remains the session model after its lifecycle settles",
 		},
 		agent: {
 			state: { model: primary, thinkingLevel: "high" as ThinkingLevel, messages: [retryableMessage()] },
+			waitForIdle: async () => undefined,
 			continue: async () => undefined,
 		},
 		sessionManager: {
@@ -273,6 +275,7 @@ test("a transient failure can still change reasoning on the same provider/model"
 		},
 		agent: {
 			state: { model: primary, thinkingLevel: "high" as ThinkingLevel, messages: [transient] },
+			waitForIdle: async () => undefined,
 			continue: async () => undefined,
 		},
 		sessionManager: {
@@ -339,6 +342,7 @@ test("main-chat retry-disabled fallback keeps prompt waiting for fallback comple
 		},
 		agent: {
 			state: { model: primary, thinkingLevel: "high" as ThinkingLevel, messages: [message] },
+			waitForIdle: async () => undefined,
 			continue: async () => {
 				continued = true;
 			},
@@ -415,6 +419,7 @@ test("main-chat fallback rejection settles the retry wait", async () => {
 		},
 		agent: {
 			state: { model: primary, thinkingLevel: "high" as ThinkingLevel, messages: [retryableMessage()] },
+			waitForIdle: async () => undefined,
 			continue: async () => {
 				throw new Error("fallback auth failed");
 			},
@@ -484,6 +489,7 @@ test("main-chat fallback continuation resolution does not mark assistant errors 
 		},
 		agent: {
 			state: { model: primary, thinkingLevel: "high" as ThinkingLevel, messages: [retryableMessage()] },
+			waitForIdle: async () => undefined,
 			async continue() {
 				this.state.messages.push(fallbackError);
 			},
@@ -542,6 +548,7 @@ test("a rejected codex credential advances to the next candidate without re-requ
 		},
 		agent: {
 			state: { model: primary, thinkingLevel: "high" as ThinkingLevel, messages: [invalidated] },
+			waitForIdle: async () => undefined,
 			continue: async () => {
 				continued += 1;
 			},
@@ -603,6 +610,7 @@ test("an explicit /model choice during a fallback remains selected after settlem
 		},
 		agent: {
 			state: { model: primary, thinkingLevel: "high" as ThinkingLevel, messages: [retryableMessage()] },
+			waitForIdle: async () => undefined,
 			continue: async () => undefined,
 		},
 		sessionManager: {
@@ -819,6 +827,7 @@ test.each(overflowSources)("failed overflow compaction advances the real fallbac
 		},
 		agent: {
 			state: { model: primary, thinkingLevel: "high" as ThinkingLevel, messages: [overflow] },
+			waitForIdle: async () => undefined,
 			continue: async () => {
 				continued += 1;
 			},
@@ -902,6 +911,7 @@ function thinkingLevelFallbackSession(
 		},
 		agent: {
 			state: { model: primary, thinkingLevel: "high" as ThinkingLevel, messages: [retryableMessage()] },
+			waitForIdle: async () => undefined,
 			continue: async () => undefined,
 		},
 		sessionManager: {
@@ -1027,6 +1037,7 @@ test("a Copilot model unavailable to the client integration names the model and 
 		},
 		agent: {
 			state: { model: primary, thinkingLevel: "high" as ThinkingLevel, messages: [failed] },
+			waitForIdle: async () => undefined,
 			continue: async () => {
 				continued += 1;
 			},
@@ -1102,6 +1113,7 @@ test("a terminal provider failure skips reasoning-only variants of the failed mo
 		},
 		agent: {
 			state: { model: primary, thinkingLevel: "high" as ThinkingLevel, messages: [invalidated] },
+			waitForIdle: async () => undefined,
 			continue: async () => {
 				continuedOn.push(session.agent.state.model.id === primary.id ? "openai-codex" : "anthropic");
 			},
@@ -1170,6 +1182,7 @@ test("a blocked model stays blocked for the rest of the turn", async () => {
 		},
 		agent: {
 			state: { model: primary, thinkingLevel: "high" as ThinkingLevel, messages: [invalidated] },
+			waitForIdle: async () => undefined,
 			continue: async () => undefined,
 		},
 		sessionManager: {

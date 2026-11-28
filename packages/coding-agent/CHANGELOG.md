@@ -9,6 +9,7 @@
 ### Fixed
 
 - `atomic update` now updates release archive installs in place on macOS, Linux, and Windows. It verifies the download before switching versions, keeps running sessions on the old version until restart, and supports choosing a release or opting into prereleases ([#6841](https://github.com/bastani-inc/atomic/issues/6841)).
+- Model retries and fallbacks wait for the previous attempt to finish, so chat no longer switches to a backup model and ends the turn without asking it for a reply ([#6846](https://github.com/bastani-inc/atomic/issues/6846)).
 
 ## [0.10.18] - 2026-11-28
 

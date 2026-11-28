@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
 import type { Model } from "@bastani/atomic-ai/compat";
-import { afterEach, test } from "vitest";
+import { afterEach, test, vi } from "vitest";
 import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.ts";
 import { removeTempRootReleasingBroker } from "../../../test/helpers/detached-broker.ts";
 import { startPtyProgram } from "../../../test/helpers/pty-program.ts";
@@ -353,6 +353,46 @@ test.each(cases)("SDK reaches the fallback after a 429 with $name (#6774)", asyn
 		if (retryMs === 50)
 			assert.ok(requests[1]!.at - requests[0]!.at >= 45, "retried before the server's delay elapsed");
 	}
+});
+
+test("the fallback waits for the previous attempt's agent_end listeners to settle (#6846)", async () => {
+	const harness = await setupSdk({}, 0);
+	const { session, events, requests, primaryRef, backupRef } = harness;
+	let holdAgentEnd = false;
+	const stopSession = session.subscribe((event) => {
+		if (event.type === "model_fallback_start") {
+			holdAgentEnd = true;
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		}
+	});
+	const stopAgent = session.agent.subscribe(async (event) => {
+		if (event.type !== "agent_end" || !holdAgentEnd) return;
+		holdAgentEnd = false;
+		// Let any queued continuation try to start while this listener still owns the old run,
+		// as when the interactive engine is waiting for its stdout pipe to drain.
+		await vi.advanceTimersByTimeAsync(1);
+		vi.useRealTimers();
+	});
+	try {
+		await prompt(harness);
+	} finally {
+		stopAgent();
+		stopSession();
+		vi.useRealTimers();
+	}
+	const ended = events.find((event) => event.type === "model_fallback_end");
+	assert.ok(ended?.success, JSON.stringify(ended));
+	assert.deepEqual(
+		requests.map(({ model }) => model),
+		[primaryRef, primaryRef, backupRef],
+	);
+	assert.ok(
+		session.messages.some(
+			(message) =>
+				message.role === "assistant" &&
+				message.content.some((part) => part.type === "text" && part.text === answer),
+		),
+	);
 });
 
 test("chat skips a provider alias after an over-cap account cooldown (#6779)", async () => {

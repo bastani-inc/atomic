@@ -45,11 +45,11 @@ export function retryIsCurrent(session: AgentSession, generation: number): boole
 	return !session._agentRunAbortRequested && session._retryGeneration === generation;
 }
 
-/** Leave the agent_end handler before starting another run, without giving a cancelled turn a new request. */
+/** Wait for the previous run and all its agent_end listeners without blocking the handler itself. */
 function scheduleRetry(session: AgentSession, generation: number, run: () => void): void {
-	setTimeout(() => {
+	void session.agent.waitForIdle().then(() => {
 		if (retryIsCurrent(session, generation)) run();
-	}, 0);
+	});
 }
 
 /** Notify subagent drain waiters when a retry finishes outside an active prompt or interrupt wrapper. */
