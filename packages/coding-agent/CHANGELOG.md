@@ -2,9 +2,9 @@
 
 ## [Unreleased]
 
-### Fixed
+### Breaking Changes
 
-- Task heartbeats no longer show a subagent's token count. Subagents compact automatically, so a high count doesn't mean a task is stuck and shouldn't prompt a handoff.
+- Task heartbeats no longer show a subagent's token count. Subagents compact automatically, so a high count doesn't mean a task is stuck and shouldn't prompt a handoff. Extensions that display token usage can still read `TaskRecord.metrics.tokenCount`; `TaskHeartbeatDetails` no longer includes it.
 
 ## [0.10.18-alpha.1] - 2026-11-28
 
