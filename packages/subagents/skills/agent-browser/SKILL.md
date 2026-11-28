@@ -4,7 +4,7 @@ description: Browser automation CLI for AI agents. Use when the user needs to in
 hidden: true
 metadata:
     github-path: skills/agent-browser
-    github-ref: refs/tags/v0.44.0
+    github-ref: refs/tags/v0.45.0
     github-repo: https://github.com/vercel-labs/agent-browser
     github-tree-sha: d75a393c9a371295c6d6be46c34938e76ef21184
 name: agent-browser

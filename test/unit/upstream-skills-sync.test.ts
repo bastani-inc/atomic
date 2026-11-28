@@ -111,7 +111,7 @@ const agentDesktopSkillBodySha256 = "79f5c7734df27cf7f33de308dc0bc90e9d861eb541d
 const agentDesktopUpstreamSkillBodySha256 = "8306c49e2d17f9399704aba7ce5c6ca5d7a2b22b8de929bf5284063cbaf135cc";
 
 // pbakaus/impeccable authoritative `.pi/skills/impeccable` distribution:
-// skill-v4.10.0 at b49177d32788f2dc585c42831d845dacf1ebed2c (engine 0.1.27)
+// skill-v4.11.1 at 2a8a0ca09eaf4a23daab9e910a7db259b11163cb (engine 0.1.31)
 // prior skill-v4.1.1 `.agents` distribution at 5a149f3fdb1b5793f10567233b1dcab98fc305fd
 //
 // `scripts/bin/<os>-<arch>/` is deliberately absent: the engine binary is
@@ -184,7 +184,26 @@ scripts/modern-screenshot.umd.js
 	.trim()
 	.split("\n");
 const impeccableExecutables = new Set(["scripts/impeccable"]);
-const IMPECCABLE_ENGINE_VERSION = "0.1.27";
+// Atomic adds provenance to SKILL.md, removes references to the retired editor
+// from the listed guides and live overlay, defaults both launchers to no
+// telemetry or update checks, and keeps live IDs on a CSPRNG and helper scripts
+// on the serving origin. Pin these reviewed files separately from the upstream
+// bytes so future syncs cannot silently drop a patch or introduce other drift.
+const impeccableAdaptedPaths = new Set([
+	"SKILL.md",
+	"reference/animate.md",
+	"reference/generate.md",
+	"reference/hooks.md",
+	"reference/live.md",
+	"reference/new-work-comp.md",
+	"reference/new-work.md",
+	"scripts/impeccable",
+	"scripts/impeccable.cmd",
+	"scripts/live-browser-dom.js",
+	"scripts/live-browser-session.js",
+	"scripts/live-browser.js",
+]);
+const IMPECCABLE_ENGINE_VERSION = "0.1.31";
 const IMPECCABLE_ENGINE_ASSETS = [
 	"impeccable-darwin-arm64",
 	"impeccable-darwin-x64",
@@ -387,7 +406,7 @@ describe("synced upstream skill trees", () => {
 			"scripts/live-browser-ignores.js",
 			"scripts/modern-screenshot.umd.js",
 		]);
-		assert.match(readFileSync(join(subagentSkills, "impeccable/SKILL.md"), "utf8"), /^version: 4\.10\.0\r?$/m);
+		assert.match(readFileSync(join(subagentSkills, "impeccable/SKILL.md"), "utf8"), /^version: 4\.11\.1\r?$/m);
 		assert.equal(
 			readFileSync(join(subagentSkills, "impeccable/scripts/VERSION"), "utf8").trim(),
 			IMPECCABLE_ENGINE_VERSION,
@@ -422,7 +441,7 @@ describe("synced upstream skill trees", () => {
 		]);
 	});
 
-	test("ships the exact Impeccable 4.10.0 tree with the pi distribution's launcher paths and modes", () => {
+	test("ships the exact Impeccable 4.11.1 tree with the pi distribution's launcher paths and modes", () => {
 		const skillRoot = join(subagentSkills, "impeccable");
 		assert.deepEqual(collectFiles(skillRoot, [], skillRoot).sort(), [...impeccableTree]);
 		// The `.pi` distribution names the launcher by its pi-native skill path and
@@ -433,8 +452,8 @@ describe("synced upstream skill trees", () => {
 		for (const [key, value] of [
 			["github-repo", "https://github.com/pbakaus/impeccable"],
 			["github-path", ".pi/skills/impeccable"],
-			["github-ref", "refs/tags/skill-v4.10.0"],
-			["github-tree-sha", "7599aea6ba9028d2f04369f6955c697fede04e0d"],
+			["github-ref", "refs/tags/skill-v4.11.1"],
+			["github-tree-sha", "3936d8c7fab681cdc1a731047a7c3762d313f33b"],
 		] as const) {
 			assert.ok(frontmatter.split("\n").includes(`    ${key}: ${value}`));
 		}
@@ -442,6 +461,19 @@ describe("synced upstream skill trees", () => {
 		assert.match(skill, /\.pi\/skills\/impeccable\/scripts\/impeccable <verb>/u);
 		assert.match(skill, /creates or removes a standalone `\/<command>` shortcut/u);
 		assert.doesNotMatch(skill, /\.agents\/skills\/impeccable|\$<command>|\.mjs/u);
+
+		// Hash the sorted path and normalized content digest of each file. The
+		// unadapted snapshot comes directly from the tagged upstream tree.
+		for (const [adapted, expected] of [
+			[false, "257bf22d564d291b69eecc7c33e453d084d5c1e11961be91310713d62f23188c"],
+			[true, "c66d21909b8a674d97d8e6f18fdf702300a250cb5f413651a6f38c3e621aba03"],
+		] as const) {
+			const manifest = impeccableTree
+				.filter((path) => impeccableAdaptedPaths.has(path) === adapted)
+				.map((path) => `${sha256(canonicalText(readFileSync(join(skillRoot, path))))}  ${path}\n`)
+				.join("");
+			assert.equal(sha256(manifest), expected, `Impeccable ${adapted ? "adapted" : "upstream"} content drift`);
+		}
 
 		const packed = packedPaths(join(root, "packages/subagents")).filter((path) => !isLocalEngineBinary(path));
 		assert.deepEqual(
@@ -476,7 +508,9 @@ describe("synced upstream skill trees", () => {
 		);
 	});
 
-	test("pins the agent-browser v0.44.0 discovery stub and provenance", () => {
+	test("pins the agent-browser v0.45.0 discovery stub and provenance", () => {
+		// vercel-labs/agent-browser v0.45.0 at f0a98351ec920bd826b22c98dacf8414f04b9832
+		// ships the same stub as v0.44.0; update the release pin without changing the body.
 		const skillRoot = join(subagentSkills, "agent-browser");
 		assert.deepEqual(collectFiles(skillRoot, [], skillRoot), ["SKILL.md"]);
 		const { frontmatter, body } = splitFrontmatter(canonicalText(readFileSync(join(skillRoot, "SKILL.md"))));
@@ -490,7 +524,7 @@ describe("synced upstream skill trees", () => {
 		for (const [key, value] of [
 			["github-repo", "https://github.com/vercel-labs/agent-browser"],
 			["github-path", "skills/agent-browser"],
-			["github-ref", "refs/tags/v0.44.0"],
+			["github-ref", "refs/tags/v0.45.0"],
 			["github-tree-sha", "d75a393c9a371295c6d6be46c34938e76ef21184"],
 		] as const) {
 			assert.ok(frontmatter.split("\n").includes(`    ${key}: ${value}`));

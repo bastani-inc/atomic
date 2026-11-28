@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the bundled `agent-browser` skill pin to v0.45.0; its discovery instructions are unchanged. Updated `impeccable` to v4.11.1 with engine v0.1.31. Live previews stop waiting after repeated idle periods without losing queued choices, and setup no longer opens by asking you to sign in.
+
+### Fixed
+
+- The `research-codebase` and `subagent` skills now name Atomic's current tools and explain how to wait on existing research tasks, choose a writer, and start a forked subagent.
+
 ## [0.10.16] - 2026-11-27
 
 ### Fixed
