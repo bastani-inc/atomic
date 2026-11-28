@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { type Component, Container } from "@bastani/atomic-tui";
 import { afterEach, beforeAll, describe, it, vi } from "vitest";
 import type { ToolRenderContext } from "../src/core/extensions/types.js";
-import type { EditToolDetails } from "../src/core/tools/edit.js";
+import { createEditTool, type EditToolDetails } from "../src/core/tools/edit.js";
 import { type EditRenderState, editRenderers } from "../src/core/tools/renderers/edit.js";
 import { initTheme, type Theme } from "../src/modes/interactive/theme/theme.js";
 import { stripAnsi } from "../src/utils/ansi.js";
@@ -323,16 +323,17 @@ describe("edit result rendering", () => {
 	});
 
 	it("shows an error result once, and not when the preview already shows it", async () => {
-		const row = createRow(await fixture());
-		row.call(editArgs("missing"), true);
+		const cwd = await fixture();
+		const row = createRow(cwd);
+		const args = { path: "a.txt", edits: [{ oldText: "missing", newText: "BETA" }] };
+		row.call(args, true);
 		await vi.waitFor(() => assert.equal(vi.mocked(row.invalidate).mock.calls.length, 1));
-		row.call(editArgs("missing"), true);
-		const previewError =
-			"Could not find the exact text in a.txt. The old text must match exactly including all whitespace and newlines.";
-		assert.equal(
-			text(row.result(editArgs("missing"), { content: [{ type: "text", text: previewError }] }, true)),
-			"",
-		);
+		row.call(args, true);
+		await assert.rejects(createEditTool(cwd).execute("edit-1", args), (error: Error) => {
+			assert.match(text(row.callComponent), /Closest match/);
+			assert.equal(text(row.result(args, { content: [{ type: "text", text: error.message }] }, true)), "");
+			return true;
+		});
 		const other = text(row.result(editArgs("missing"), { content: [{ type: "text", text: "disk full" }] }, true));
 		assert.ok(other.includes("<error>disk full</error>"));
 		assert.equal(text(row.result(editArgs("missing"), { content: [] }, true)), "");

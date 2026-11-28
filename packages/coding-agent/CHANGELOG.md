@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `edit` can apply a unique match when a block differs only in indentation, and re-indents the replacement to fit the file. When it finds no match, it reports the closest lines and what differs ([#6844](https://github.com/bastani-inc/atomic/issues/6844)).
+
 ## [0.10.18] - 2026-11-28
 
 Atomic keeps shared PostgreSQL sessions moving through stalls and maintenance, makes conversations easier to resume, and makes tool output and background updates easier to read.
