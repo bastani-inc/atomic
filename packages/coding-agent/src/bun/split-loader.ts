@@ -1,8 +1,9 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { installLifecycleTraceFromEnv, markLifecycleTiming } from "../core/lifecycle-timings.ts";
 import { ATOMIC_AI_AGENT } from "../utils/agent-attribution.ts";
+import { setInvokedSplitLauncherPath } from "../utils/invoked-split-launcher.js";
 import { stripBom } from "../utils/text.ts";
 import { useBundledSqlite } from "./bundled-sqlite.js";
 import {
@@ -23,6 +24,17 @@ process.title = APP_NAME;
 process.env.ATOMIC_CODING_AGENT = "true";
 process.env.AI_AGENT = ATOMIC_AI_AGENT;
 process.emitWarning = (() => {}) as typeof process.emitWarning;
+
+// Sidecars and any child launch must keep using this payload if its installer switches the active launcher.
+const invokedLauncher = process.execPath;
+setInvokedSplitLauncherPath(invokedLauncher);
+let physicalLauncher = invokedLauncher;
+try {
+	physicalLauncher = realpathSync(invokedLauncher);
+} catch {
+	// The executable can disappear while starting. Keep the runtime's path for loading sidecars in that case.
+}
+if (physicalLauncher !== invokedLauncher) process.execPath = physicalLauncher;
 
 // Before anything opens a database, the broker included.
 useBundledSqlite(dirname(process.execPath), (message) => console.error(message));

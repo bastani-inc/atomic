@@ -1,4 +1,4 @@
-import { APP_NAME, detectInstallChangeAsync, VERSION } from "../../config.js";
+import { APP_NAME, detectInstallChangeAsync, isBunBinary, VERSION } from "../../config.js";
 import { sessionCloseReason } from "../../core/agent-session-events.ts";
 import { createCacheMissModelSource, detectCacheMiss, formatCacheMissNotice } from "../../core/cache-stats.ts";
 import { chatReceipt } from "../../core/chat-receipts.js";
@@ -181,7 +181,7 @@ InteractiveModeBase.prototype.maybeShowInstallChangeWarning = async function (
 			: `The ${APP_NAME} installation this session runs from was removed or replaced`;
 	void formatResumeCommand(this.sessionManager, process.platform, this.runtimeHost).then((resume) =>
 		this.showWarning(
-			`${cause}. Features that load code on demand can fail until restart. ${resume ? `Restart with \`${resume}\` to continue this session.` : `Restart ${APP_NAME}.`}`,
+			`${cause}. ${isBunBinary ? "This session can keep using the old version." : "Features that load code on demand can fail until restart."} ${resume ? `Restart with \`${resume}\` to continue this session.` : `Restart ${APP_NAME}.`}`,
 		),
 	);
 	return true;
@@ -333,6 +333,7 @@ async function handleAgentEvent(this: InteractiveModeBase, event: StartupEvent, 
 
 	switch (event.type) {
 		case "agent_start":
+			if (isBunBinary) void this.maybeShowInstallChangeWarning();
 			this.lastWorkingMessage = this.workingMessage;
 			// The attempt after a retry's wait or a model fallback continues its turn, and its time and tokens with it. A
 			// fallback before a turn's first request (no key for the model) starts the turn's own count.

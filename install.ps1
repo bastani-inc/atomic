@@ -8,7 +8,9 @@
 param(
     [string]$Ref,
     [switch]$Force,
-    [switch]$Help
+    [switch]$Help,
+    [string]$UpdateFrom,
+    [string]$UpdateArchive
 )
 
 Set-StrictMode -Version Latest
@@ -879,6 +881,78 @@ function Move-AtomicItem {
     }
 }
 
+# Replace a regular shim in one same-directory rename. POSIX rename semantics keep existing handles to the
+# old batch file valid (cmd.exe may still be running it). Older filesystems can fall back to a normal replace.
+function Set-AtomicActiveShim {
+    param([string]$Source, [string]$Destination)
+
+    if (-not ('AtomicShimSwitch' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class AtomicShimSwitch {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security,
+        uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFileInformationByHandle(SafeFileHandle file, int infoClass, byte[] info, uint size);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern bool MoveFileExW(string source, string destination, uint flags);
+
+    public static int Replace(string source, string destination) {
+        int error;
+        using (var file = CreateFileW(source, 0x10000, 7, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+            if (file.IsInvalid) return Marshal.GetLastWin32Error();
+            // FILE_RENAME_INFO: flags, aligned null RootDirectory, name length, then the UTF-16 name.
+            var name = Encoding.Unicode.GetBytes(destination);
+            int lengthOffset = 2 * IntPtr.Size;
+            var info = new byte[lengthOffset + 4 + name.Length + 2];
+            info[0] = 3; // FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS
+            BitConverter.GetBytes(name.Length).CopyTo(info, lengthOffset);
+            name.CopyTo(info, lengthOffset + 4);
+            if (SetFileInformationByHandle(file, 22, info, (uint)info.Length)) return 0; // FileRenameInfoEx
+            error = Marshal.GetLastWin32Error();
+        }
+        if (error != 1 && error != 50 && error != 87 && error != 120) return error;
+        // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+        if (MoveFileExW(source, destination, 9)) return 0;
+        return Marshal.GetLastWin32Error();
+    }
+}
+'@
+    }
+    for ($attempt = 1; ; $attempt++) {
+        $code = [AtomicShimSwitch]::Replace($Source, $Destination)
+        if ($code -eq 0) { return }
+        if ($code -notin @(5, 32, 33) -or $attempt -ge 15) {
+            $detail = [ComponentModel.Win32Exception]::new($code)
+            if ($code -eq 5) {
+                throw "The install directory is not writable, or the launcher is locked: ${Destination}: $($detail.Message)"
+            }
+            throw "Cannot switch the active Atomic launcher at ${Destination}: $($detail.Message)"
+        }
+        Start-Sleep -Milliseconds ([Math]::Min(100 * $attempt, 1000))
+    }
+}
+
+function Test-AtomicUpdateShim {
+    param([string]$ShimPath, [string]$RunningLauncher)
+
+    $item = Get-AtomicDirectoryEntry $ShimPath
+    if ($null -eq $item -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        return $false
+    }
+    $content = [IO.File]::ReadAllText($ShimPath)
+    if ($content -cnotmatch '\A@echo off\r?\n"%~dp0(atomic-current|\.atomic-[a-f0-9]{6})\\atomic\.exe" %\*\r?\nexit /b %ERRORLEVEL%\r?\n\z') {
+        return $false
+    }
+    $target = Join-Path (Join-Path ([IO.Path]::GetDirectoryName($ShimPath)) $Matches[1]) 'atomic.exe'
+    return (Get-AtomicPhysicalPath $target) -ieq (Get-AtomicPhysicalPath $RunningLauncher)
+}
+
 function Get-AtomicDirectoryEntry {
     param([string]$Path)
 
@@ -1672,6 +1746,10 @@ $previousSecurityProtocol = [Net.ServicePointManager]::SecurityProtocol
 try {
     [Net.ServicePointManager]::SecurityProtocol = $previousSecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $forceInstall = $Force.IsPresent -or $env:ATOMIC_FORCE_INSTALL -eq "1"
+$selfUpdate = -not [string]::IsNullOrEmpty($UpdateArchive)
+if ($selfUpdate -and ([string]::IsNullOrEmpty($UpdateFrom) -or -not $PSBoundParameters.ContainsKey('Ref'))) {
+    throw 'Self-update requires the running launcher and a release tag.'
+}
 $requestedRef = $null
 if ($PSBoundParameters.ContainsKey("Ref")) {
     if ([string]::IsNullOrWhiteSpace($Ref)) {
@@ -1739,14 +1817,30 @@ Add-AtomicMissingDirectoryPaths $lockCreatedDirectories $installRoot
 if ($lockCreatedDirectories.Count -gt 0) {
     New-Item -ItemType Directory -Path $installRoot -Force | Out-Null
 }
-$installLock = Enter-AtomicInstallLock $installRoot $installLockTimeout
-Clear-AtomicInstallLeftovers $installRoot $binDir
+try {
+    $installLock = Enter-AtomicInstallLock $installRoot $installLockTimeout
+}
+catch [UnauthorizedAccessException] {
+    if ($selfUpdate) { throw "The install directory is not writable: $installRoot" }
+    throw
+}
+if ($selfUpdate) {
+    if (-not (Test-AtomicUpdateShim $shimPath $UpdateFrom)) {
+        throw 'The active installation changed; rerun atomic update with the active launcher.'
+    }
+}
+else {
+    Clear-AtomicInstallLeftovers $installRoot $binDir
+}
 
 $latestApi = "https://api.github.com/repos/bastani-inc/atomic/releases/latest"
 $tagsApiBase = "https://api.github.com/repos/bastani-inc/atomic/releases/tags"
 $release = $null
 $releaseTag = $null
-if ([string]::IsNullOrWhiteSpace($requestedRef)) {
+if ($selfUpdate) {
+    $releaseTag = $requestedRef
+}
+elseif ([string]::IsNullOrWhiteSpace($requestedRef)) {
     $redirectTag = Get-AtomicRedirectTag "https://github.com/bastani-inc/atomic/releases/latest"
     if ([string]::IsNullOrWhiteSpace($redirectTag)) {
         $release = Invoke-AtomicApiRequest $latestApi $apiHeaders
@@ -1805,7 +1899,7 @@ $releaseBase = "https://github.com/bastani-inc/atomic/releases/download/$encoded
 $platformLabel = ($assetName -replace '^atomic-', '') -replace '\.zip$', ''
 Write-AtomicLabeled "Installing atomic version: " $releaseTag " ($platformLabel)"
 $installedVersion = Get-AtomicInstalledVersion (Join-Path (Join-Path $installRoot "current") "atomic.exe")
-if (-not [string]::IsNullOrWhiteSpace($installedVersion)) {
+if (-not $selfUpdate -and -not [string]::IsNullOrWhiteSpace($installedVersion)) {
     if (-not $forceInstall -and (Test-AtomicInstallIntact $installedVersion $releaseTag $installRoot $binDir $shimContent)) {
         Write-AtomicMuted "atomic $releaseTag is already installed; skipping download (use -Force to reinstall)"
         $userPathAdded = Add-AtomicBinDirToPath $binDir
@@ -1827,18 +1921,27 @@ $payloadPath = Join-Path $tempDir "payload"
 
 try {
     New-Item -ItemType Directory -Path $tempDir | Out-Null
-    if (-not (Invoke-AtomicDownloadWithProgress "$releaseBase/$assetName" $archivePath $assetName)) {
-        Write-AtomicMuted -NoNewline "Downloading $assetName ... "
-        try {
-            Invoke-AtomicDownload "$releaseBase/$assetName" $archivePath
+    if ($selfUpdate) {
+        if ([IO.Path]::GetFileName($UpdateArchive) -cne $assetName) {
+            throw 'Verified release archive does not match this platform.'
         }
-        catch {
-            Write-Host ""
-            throw
-        }
-        Write-AtomicMuted "done"
+        $archivePath = $UpdateArchive
+        $checksumsPath = Join-Path ([IO.Path]::GetDirectoryName($archivePath)) 'SHA256SUMS'
     }
-    Invoke-AtomicDownload "$releaseBase/SHA256SUMS" $checksumsPath
+    else {
+        if (-not (Invoke-AtomicDownloadWithProgress "$releaseBase/$assetName" $archivePath $assetName)) {
+            Write-AtomicMuted -NoNewline "Downloading $assetName ... "
+            try {
+                Invoke-AtomicDownload "$releaseBase/$assetName" $archivePath
+            }
+            catch {
+                Write-Host ""
+                throw
+            }
+            Write-AtomicMuted "done"
+        }
+        Invoke-AtomicDownload "$releaseBase/SHA256SUMS" $checksumsPath
+    }
 
     $checksumAssetRows = @()
     $assetRowPattern = '(^|[ \t*])' + [regex]::Escape($assetName) + '[ \t]*$'
@@ -1894,6 +1997,38 @@ try {
     $atomicCurrentBackupPath = Join-Path $binDir (".atomic-current-backup-" + $transactionId)
     $shimNextPath = Join-Path $binDir (".atomic-" + $transactionId + ".cmd")
     $shimBackupPath = Join-Path $binDir (".atomic-backup-" + $transactionId + ".cmd")
+    if ($selfUpdate) {
+        if (-not (Test-AtomicInstalledPayloadComplete $payloadPath)) {
+            throw 'Verified release archive is missing required files.'
+        }
+        $stagedVersion = & $stagedAtomic '--version'
+        if ($LASTEXITCODE -ne 0 -or $stagedVersion -cne $releaseTag) {
+            throw "Staged atomic.exe version did not match $releaseTag."
+        }
+        # The old executable and junctions may still be in use. Publish a new launcher without changing them.
+        $versionPath = "$versionPath.atomic-update-$transactionId"
+        # Match the length of "atomic-current" so a cmd.exe that reopens a running shim sees the same line offsets.
+        do {
+            $versionJunctionName = '.atomic-' + [Guid]::NewGuid().ToString('N').Substring(0, 6)
+            $versionJunctionPath = Join-Path $binDir $versionJunctionName
+        } while ($null -ne (Get-AtomicDirectoryEntry $versionJunctionPath))
+        New-Item -ItemType Directory -Path $versionStagePath | Out-Null
+        foreach ($payloadItem in (Get-ChildItem -LiteralPath $payloadPath -Force)) {
+            Copy-Item -LiteralPath $payloadItem.FullName -Destination $versionStagePath -Recurse -Force
+        }
+        Move-AtomicItem -LiteralPath $versionStagePath -Destination $versionPath
+        New-Item -ItemType Junction -Path $versionJunctionPath -Target $versionPath | Out-Null
+        $updatedShim = "@echo off`r`n`"%~dp0$versionJunctionName\atomic.exe`" %*`r`nexit /b %ERRORLEVEL%`r`n"
+        [IO.File]::WriteAllText($shimNextPath, $updatedShim, [Text.Encoding]::ASCII)
+        if (-not (Test-AtomicUpdateShim $shimPath $UpdateFrom)) {
+            throw 'The active installation changed; rerun atomic update with the active launcher.'
+        }
+        Set-AtomicActiveShim $shimNextPath $shimPath
+        $transactionCommitted = $true
+        Invoke-AtomicIntercomUpgrade $shimPath $releaseTag
+        return
+    }
+
     $oldUserPathValue = Get-AtomicUserPathValue
     $oldUserPath = $oldUserPathValue.Value
     $oldCurrentPath = $env:Path
@@ -2001,6 +2136,11 @@ try {
 
     Invoke-AtomicIntercomUpgrade $shimPath $releaseTag
     Write-AtomicInstallSummary $transaction.UserPathChangeIntended
+}
+catch [UnauthorizedAccessException] {
+    $primaryError = $_
+    if ($selfUpdate) { throw "The install directory is not writable: $_" }
+    throw $primaryError
 }
 catch {
     $primaryError = $_

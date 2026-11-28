@@ -65,6 +65,10 @@ export const PROVIDER_CREDENTIAL_ENV_VARS: readonly string[] = [
 	"COPILOT_API_TARGET",
 	"GITHUB_COPILOT_BASE_URL",
 	"GITHUB_SERVER_URL",
+	// packages/coding-agent/src/binary-self-update.ts: release API credentials and test download endpoint.
+	"GITHUB_TOKEN",
+	"GH_TOKEN",
+	"ATOMIC_RELEASE_BASE_URL",
 	// packages/ai/src/env-api-keys.ts and api/bedrock-converse-stream.ts: Amazon Bedrock credentials, region and auth switches.
 	"AWS_ACCESS_KEY_ID",
 	"AWS_SECRET_ACCESS_KEY",

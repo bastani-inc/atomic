@@ -16,6 +16,8 @@ export interface PackageCommandOptions {
 	showExtensionsSkippedNote: boolean;
 	local: boolean;
 	force: boolean;
+	releaseVersion?: string;
+	prerelease?: boolean;
 	projectTrustOverride?: boolean;
 	help: boolean;
 	invalidOption?: string;
@@ -31,7 +33,7 @@ export function getPackageCommandUsage(command: PackageCommand): string {
 		case "remove":
 			return `${APP_NAME} remove <source> [-l] [--approve|--no-approve]`;
 		case "update":
-			return `${APP_NAME} update [source|self|${APP_NAME}] [--self|--extensions|--models|--all] [--extension <source>] [--approve|--no-approve] [--force]`;
+			return `${APP_NAME} update [source|self|${APP_NAME}] [--self|--extensions|--models|--all] [--extension <source>] [--approve|--no-approve] [--force] [--version <release>|--prerelease]`;
 		case "list":
 			return `${APP_NAME} list [--approve|--no-approve]`;
 	}
@@ -93,6 +95,8 @@ Options:
   -a, --approve           Trust project-local files for this command
   -na, --no-approve       Ignore project-local files for this command
   --force                 Reinstall ${APP_NAME} even if the current version is latest
+  --version <release>     Install an exact release (release archive installs only)
+  --prerelease            Include prereleases (release archive installs only)
 
 Short forms:
   ${APP_NAME} update                Update ${APP_NAME} only
@@ -131,6 +135,8 @@ export function parsePackageCommand(args: string[]): PackageCommandOptions | und
 
 	let local = false;
 	let force = false;
+	let releaseVersion: string | undefined;
+	let prerelease = false;
 	let projectTrustOverride: boolean | undefined;
 	let help = false;
 	let invalidOption: string | undefined;
@@ -208,6 +214,25 @@ export function parsePackageCommand(args: string[]): PackageCommandOptions | und
 				force = true;
 			} else {
 				invalidOption = invalidOption ?? arg;
+			}
+			continue;
+		}
+
+		if (arg === "--offline" && command === "update") continue;
+
+		if (command === "update" && arg === "--prerelease") {
+			prerelease = true;
+			continue;
+		}
+
+		if (command === "update" && (arg === "--version" || arg.startsWith("--version="))) {
+			const separate = arg === "--version";
+			const value = separate ? rest[index + 1] : arg.slice("--version=".length);
+			if (!value || value.startsWith("-")) missingOptionValue ??= "--version";
+			else {
+				if (separate) index++;
+				if (releaseVersion) conflictingOptions ??= "--version can only be provided once";
+				else releaseVersion = value;
 			}
 			continue;
 		}
@@ -294,6 +319,10 @@ export function parsePackageCommand(args: string[]): PackageCommandOptions | und
 			updateTarget = { type: "self" };
 			showExtensionsSkippedNote = true;
 		}
+		if (releaseVersion && prerelease) conflictingOptions ??= "Use either --version or --prerelease, not both.";
+		if ((releaseVersion || prerelease) && updateTarget.type !== "self" && updateTarget.type !== "all") {
+			conflictingOptions ??= "--version and --prerelease require an update that includes Atomic itself.";
+		}
 	}
 
 	return {
@@ -303,6 +332,8 @@ export function parsePackageCommand(args: string[]): PackageCommandOptions | und
 		showExtensionsSkippedNote,
 		local,
 		force,
+		...(releaseVersion ? { releaseVersion } : {}),
+		...(prerelease ? { prerelease } : {}),
 		projectTrustOverride,
 		help,
 		invalidOption,
