@@ -1,10 +1,22 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { visibleWidth } from "@bastani/atomic-tui";
 import { test, vi } from "vitest";
-import type { AccountUsage, UsageRow } from "../src/core/subscription-usage.js";
+import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.js";
+import { NODE_TS_SOURCE_HOOK } from "../../../test/helpers/node-ts-sources.js";
+import {
+	makeTempDirectory,
+	moduleDir,
+	removeTempDirectory,
+	spawnSyncCollect,
+	writeFileEnsuringDir,
+} from "../../../test/helpers/runtime.js";
+import type { AccountUsage, SubscriptionUsageReport, UsageRow } from "../src/core/subscription-usage.js";
 import type { UsageWindow } from "../src/core/subscription-usage-endpoints.js";
 import { UsageSelector } from "../src/modes/interactive/components/usage-selector.js";
 import { initTheme } from "../src/modes/interactive/theme/theme.js";
+import { getSubscriptionUsage } from "../src/subscription-usage-sdk.js";
 import { ESCAPE, startMainChat } from "./helpers/main-chat-terminal.js";
 
 test("renders readable 80-column usage, then refreshes and closes without color (#6849)", async () => {
@@ -124,6 +136,142 @@ test.each([
 		}
 	},
 );
+
+test("invalid usage window lengths stay unknown in the overlay, CLI JSON, RPC, and SDK (#6849)", async () => {
+	const kimiEndpoint = "https://api.kimi.com/coding/v1/usages";
+	const responsesEndpoint = "https://api.openai.com/v1/responses";
+	const invalidKimi = [
+		["Negative", -1, "TIME_UNIT_MINUTE"],
+		["Not finite", "NaN", "TIME_UNIT_MINUTE"],
+		["Nonnumeric", "invalid", "TIME_UNIT_MINUTE"],
+		["Invalid unit", 300, "NOT_A_MINUTE"],
+	] as const;
+	const window = (label: string, usedPercent: number) => ({
+		label,
+		usedPercent,
+		durationSeconds: null,
+		resetsAt: null,
+	});
+	const fixtures = [
+		{
+			name: "header",
+			headers: { "x-codex-primary-used-percent": "50", "x-codex-primary-window-minutes": `1${"0".repeat(308)}` },
+			event: undefined,
+			limits: [
+				{
+					window: { duration: 1e306, timeUnit: "TIME_UNIT_HOUR" },
+					detail: { limit: 10, remaining: 4, name: "Plan" },
+				},
+			],
+			kimiWindows: [window("Plan", 60)],
+			visible: /Plan.*60% used/,
+		},
+		{
+			name: "event",
+			headers: {} as Record<string, string>,
+			event: { type: "codex.rate_limits", rate_limits: { primary: { used_percent: 50, window_minutes: 1e308 } } },
+			limits: invalidKimi.map(([name, duration, timeUnit]) => ({
+				name,
+				detail: { used: 42, limit: 100 },
+				window: { duration, timeUnit },
+			})),
+			kimiWindows: invalidKimi.map(([label]) => window(label, 42)),
+			visible: /Invalid unit.*42% used/,
+		},
+	];
+	const model = getFixtureModel("openai", "gpt-5");
+	const context = { messages: [{ role: "user" as const, content: "test", timestamp: Date.now() }] };
+	const credential = {
+		type: "oauth" as const,
+		access: "fixture-access",
+		refresh: "fixture-refresh",
+		expires: Date.now() + 3_600_000,
+	};
+	const chat = await startMainChat("isolated");
+	const agentDir = makeTempDirectory("atomic-usage-window-");
+	const originalFetch = globalThis.fetch;
+	const fetchSpy = vi.spyOn(globalThis, "fetch");
+	const accounts = ["openai", "kimi-coding"] as const;
+	try {
+		delete process.env.ATOMIC_OFFLINE; // Only the two usage fixtures below need to answer.
+		assert(chat.pair);
+		const { engine, runtime } = chat.pair;
+		const modelRuntime = engine.session.modelRuntime;
+		const cwd = join(moduleDir(import.meta.url), "..");
+		const source = (path: string) => JSON.stringify(pathToFileURL(join(cwd, "src", path)).href);
+		for (const { name, headers, event, limits, kimiWindows, visible } of fixtures) {
+			const kimiPayload = { data: { limits } };
+			const expected = { openai: [window("Primary", 50)], "kimi-coding": kimiWindows };
+			const assertWindows = (report: SubscriptionUsageReport) => {
+				for (const provider of accounts) {
+					const account = report.accounts.find((row) => row.provider === provider);
+					assert(account?.status === "ready", provider);
+					assert.deepEqual(account.windows, expected[provider]);
+				}
+			};
+			const credentials = { openai: { ...credential, access: `fixture-${name}` }, "kimi-coding": credential };
+			for (const provider of accounts)
+				await modelRuntime.saveCredential(provider, credentials[provider], { refreshCatalog: false });
+			await writeFileEnsuringDir(join(agentDir, "auth.json"), JSON.stringify(credentials));
+			const streamHeaders = { "content-type": "text/event-stream", ...headers };
+			const completed = { type: "response.completed", response: { status: "completed", output: [] } };
+			const streamBody = [event, completed]
+				.filter(Boolean)
+				.map((value) => `data: ${JSON.stringify(value)}\n\n`)
+				.join("");
+			fetchSpy.mockImplementation((input, init) => {
+				if (String(input) === kimiEndpoint) return Promise.resolve(Response.json(kimiPayload));
+				if (String(input) === responsesEndpoint)
+					return Promise.resolve(new Response(streamBody, { headers: streamHeaders }));
+				return originalFetch(input, init);
+			});
+			const reply = await modelRuntime.streamSimple(model, context).result();
+			assert.equal(reply.stopReason, "stop", reply.errorMessage);
+			assertWindows(await getSubscriptionUsage({ modelRuntime, accounts, maxAgeMs: 0 }));
+			assertWindows({
+				accounts: await Promise.all(accounts.map((provider) => runtime.loadAccountUsage(provider, true))),
+			});
+			chat.press("/usage");
+			chat.press("\r");
+			const screen = (await chat.settled(visible)).join("\n");
+			assert.match(screen, /Primary.*50% used/);
+			assert.doesNotMatch(screen, /Infinity|NaN|\(\d+ (?:d|h|min|s)\)/);
+			chat.press(ESCAPE);
+			await vi.waitFor(async () => assert.doesNotMatch((await chat.screen()).join("\n"), /Subscription usage/));
+
+			// Passive Codex observations are process-local. Record a real SDK stream in the CLI process before reading them.
+			const preload = `${NODE_TS_SOURCE_HOOK}
+				await import(${source("main.ts")});
+				const { AuthStorage, ModelRuntime } = await import(${source("index.ts")});
+				const fetch = globalThis.fetch;
+				globalThis.fetch = async (input, init) => {
+					if (String(input) === ${JSON.stringify(kimiEndpoint)}) return Response.json(${JSON.stringify(kimiPayload)});
+					if (String(input) === ${JSON.stringify(responsesEndpoint)}) return new Response(${JSON.stringify(streamBody)}, { headers: ${JSON.stringify(streamHeaders)} });
+					return fetch(input, init);
+				};
+				const runtime = await ModelRuntime.create({ credentials: AuthStorage.inMemory(${JSON.stringify(credentials)}), modelsPath: null, allowModelNetwork: false });
+				const reply = await runtime.streamSimple(${JSON.stringify(model)}, ${JSON.stringify(context)}).result();
+				if (reply.stopReason !== "stop") throw new Error(reply.errorMessage);`;
+			const cli = spawnSyncCollect(
+				[
+					process.execPath,
+					"--import",
+					`data:text/javascript,${encodeURIComponent(preload)}`,
+					"src/cli.ts",
+					"usage",
+					"--json",
+				],
+				{ cwd, env: { ATOMIC_CODING_AGENT_DIR: agentDir, ATOMIC_OFFLINE: "0" } },
+			);
+			assert.equal(cli.exitCode, 0, cli.stderr.toString());
+			assertWindows(JSON.parse(cli.stdout.toString()));
+		}
+	} finally {
+		fetchSpy.mockRestore();
+		await chat.stop();
+		removeTempDirectory(agentDir);
+	}
+});
 
 test("the isolated engine finishes a turn while /usage is waiting for a provider (#6849)", async () => {
 	const chat = await startMainChat("isolated");

@@ -207,6 +207,10 @@ test("reports Kimi Code limits using the provider's window and reset (#6849)", a
 							detail: { remaining: "10", limit: "100", resetTime: "2030-01-01T00:00:00Z" },
 							window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" },
 						},
+						{
+							detail: { used: 20, limit: 100 },
+							window: { duration: 1e306, timeUnit: "TIME_UNIT_HOUR" },
+						},
 					],
 				}),
 			);
@@ -219,6 +223,7 @@ test("reports Kimi Code limits using the provider's window and reset (#6849)", a
 					windows: [
 						{ label: "Weekly", usedPercent: 25, durationSeconds: 604800, resetsAt: null },
 						{ label: "Session", usedPercent: 90, durationSeconds: 18000, resetsAt: "2030-01-01T00:00:00.000Z" },
+						{ label: "Limit 2", usedPercent: 20, durationSeconds: null, resetsAt: null },
 					],
 				},
 			);
@@ -419,6 +424,64 @@ test("JSON contains only the windows reported by Codex and Claude and does not u
 		);
 	}
 });
+
+test.each([1e308, -300, "NaN", "unknown", 0, 5_256_001])(
+	"direct ChatGPT keeps observed usage without an invalid window length (%s) (#6849)",
+	async (windowMinutes) => {
+		const provider = "openai";
+		const runtime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory({ [provider]: oauth("invalid-window-credential") }),
+			modelsPath: null,
+			allowModelNetwork: false,
+		});
+		let requests = 0;
+		await fakeUsageServer(
+			(request, response) => {
+				assert.equal(request.url, "/v1/responses");
+				const headers: Record<string, string> = { "content-type": "text/event-stream" };
+				const n = ++requests;
+				if (n === 1) {
+					headers["x-codex-primary-used-percent"] = "42";
+					headers["x-codex-primary-window-minutes"] =
+						typeof windowMinutes === "number" && windowMinutes >= 1e21
+							? `1${"0".repeat(308)}`
+							: String(windowMinutes);
+				}
+				response.writeHead(200, headers);
+				if (n === 2)
+					response.write(
+						`data: ${JSON.stringify({
+							type: "codex.rate_limits",
+							rate_limits: { primary: { used_percent: 42, window_minutes: windowMinutes } },
+						})}\n\n`,
+					);
+				response.end(
+					'data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\ndata: [DONE]\n\n',
+				);
+			},
+			async (fetcher) => {
+				for (const kind of ["header", "event"]) {
+					const reply = await runtime
+						.streamSimple(
+							getFixtureModel("openai", "gpt-5"),
+							{ messages: [{ role: "user", content: "test", timestamp: Date.now() }] },
+							{ fetch: fetcher },
+						)
+						.result();
+					assert.equal(reply.stopReason, "stop", reply.errorMessage);
+					const report = await getSubscriptionUsage({ modelRuntime: runtime, accounts: [provider] });
+					const [account] = report.accounts;
+					assert(account?.status === "ready" && account.source === "last_request", kind);
+					assert.deepEqual(
+						account.windows,
+						[{ label: "Primary", usedPercent: 42, durationSeconds: null, resetsAt: null }],
+						kind,
+					);
+				}
+			},
+		);
+	},
+);
 
 test("direct ChatGPT aliases show only figures observed on their own model requests, without a usage fetch (#6849)", async () => {
 	const provider = "direct-second";
