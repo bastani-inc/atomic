@@ -1,8 +1,16 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createGitEnvironment } from "../../packages/coding-agent/src/utils/git-env.js";
+import {
+	CHANGELOG_PAGE_PATH,
+	CHANGELOG_SOURCE_PATH,
+	DOCS_DIR,
+	hasGeneratedChangelogPage,
+	renderChangelogForPaths,
+} from "../sync-changelog-docs.js";
 import { ReleaseBlocked } from "./cli.js";
 
 export type ReleaseKind = "release" | "prerelease";
@@ -75,6 +83,11 @@ export type PreparationReuseState = {
 	};
 };
 
+function isChangelogOnly(files: readonly string[]): boolean {
+	const isChangelog = (path: string) => /(^|\/)CHANGELOG\.md$/u.test(path);
+	return files.some(isChangelog) && files.every((path) => isChangelog(path) || path === CHANGELOG_PAGE_PATH);
+}
+
 export function evaluatePreparationReuse(
 	release: ValidatedRelease,
 	baseRef: string,
@@ -127,7 +140,7 @@ export function evaluatePreparationReuse(
 			`release commit ${state.remoteSha} is not exactly one commit atop origin/${baseRef} ${state.baseSha}`,
 		);
 	}
-	if (commit.changedFiles.length === 0 || commit.changedFiles.some((file) => !/(^|\/)CHANGELOG\.md$/u.test(file))) {
+	if (!isChangelogOnly(commit.changedFiles)) {
 		throw new ReleaseBlocked(
 			`release commit ${state.remoteSha} is not changelog-only: ${commit.changedFiles.join(", ") || "no files"}`,
 		);
@@ -494,9 +507,10 @@ async function systemRunCommand(
 		child.stdout.on("data", (chunk: string) => (stdout += chunk));
 		child.stderr.on("data", (chunk: string) => (stderr += chunk));
 		child.once("error", reject);
-		child.once("close", (code) =>
-			resolve({ exitCode: code ?? -1, stdout: args.includes("-z") ? stdout : stdout.trim(), stderr: stderr.trim() }),
-		);
+		child.once("close", (code) => {
+			const raw = args.includes("-z") || (command === "git" && args[0] === "cat-file");
+			resolve({ exitCode: code ?? -1, stdout: raw ? stdout : stdout.trim(), stderr: stderr.trim() });
+		});
 	});
 }
 
@@ -595,6 +609,49 @@ async function ghJson<T>(
 	signal: AbortSignal,
 ): Promise<T> {
 	return parseJson<T>(await checkedCommand(transport, ["gh", "api", endpoint], cwd, signal));
+}
+
+type GitTreeEntry = { readonly path: string; readonly mode: string; readonly sha: string };
+
+function requireGeneratedChangelogBlob(files: readonly GitTreeEntry[], changelog: string, snapshot: string) {
+	const page = files.find((file) => file.path === CHANGELOG_PAGE_PATH);
+	const expected = Buffer.from(
+		renderChangelogForPaths(
+			changelog,
+			files.map((file) => file.path),
+		),
+	);
+	// A Git blob ID covers the exact bytes, including final newlines and invalid UTF-8.
+	const sha = createHash("sha1").update(`blob ${expected.length}\0`).update(expected).digest("hex");
+	if (page?.mode !== "100644" || page.sha !== sha)
+		throw new ReleaseBlocked(`${snapshot}: ${CHANGELOG_PAGE_PATH} does not match the generated page.`);
+}
+
+async function checkCommittedChangelogPage(
+	transport: ReleaseCommandTransport,
+	cwd: string,
+	sha: string,
+	signal: AbortSignal,
+) {
+	const repo = `repos/${RELEASE_REPOSITORY}/git`;
+	const { tree, truncated } = await ghJson<{ tree: readonly GitTreeEntry[]; truncated: boolean }>(
+		transport,
+		`${repo}/trees/${sha}?recursive=1`,
+		cwd,
+		signal,
+	);
+	if (truncated) throw new ReleaseBlocked(`Cannot verify the generated page: ${sha}'s tree was truncated.`);
+	const files = tree.filter((file) => file.mode === "100644" || file.mode === "100755");
+	const source = files.find((file) => file.path === CHANGELOG_SOURCE_PATH);
+	if (!source) throw new ReleaseBlocked(`${sha}: missing ${CHANGELOG_SOURCE_PATH}.`);
+	const { encoding, content } = await ghJson<{ encoding: string; content: string }>(
+		transport,
+		`${repo}/blobs/${source.sha}`,
+		cwd,
+		signal,
+	);
+	if (encoding !== "base64") throw new ReleaseBlocked(`Cannot read ${CHANGELOG_SOURCE_PATH} at ${sha}.`);
+	requireGeneratedChangelogBlob(files, Buffer.from(content, "base64").toString("utf8"), sha);
 }
 
 const UNPROTECTED_BRANCH_STDOUT =
@@ -712,7 +769,7 @@ async function inspectPreparation(input: {
 		if (comparison.base_commit.sha === baseSha && comparison.ahead_by === 1)
 			mergeBaseSha = comparison.merge_base_commit.sha;
 	}
-	return evaluatePreparationReuse(input.release, input.baseRef, {
+	const preparation = evaluatePreparationReuse(input.release, input.baseRef, {
 		worktreeStatus,
 		baseSha,
 		mergeBaseSha,
@@ -738,6 +795,10 @@ async function inspectPreparation(input: {
 					},
 				}),
 	});
+	if (preparation.mode === "reuse" && preparation.changedFiles.includes(CHANGELOG_PAGE_PATH)) {
+		await checkCommittedChangelogPage(input.transport, input.cwd, preparation.pullRequest.headSha, input.signal);
+	}
+	return preparation;
 }
 
 export function collectConfiguredRequiredChecks(
@@ -911,19 +972,34 @@ export async function checkChangelogDiff(cwd: string, baseRef: string, signal: A
 	if (!/^[0-9a-f]{40}$/u.test(baseSha) || ref !== `refs/heads/${baseRef}`)
 		throw new ReleaseBlocked(`Cannot resolve origin/${baseRef}.`);
 	// Check each side of the index separately: a working-tree revert can conceal a staged change.
-	// Do not collapse renames: the source path must be a changelog too. NUL preserves unusual paths.
+	// Do not collapse renames: check both names. NUL preserves unusual paths.
 	const paths = (s: string) => s.split("\0").filter(Boolean);
-	const files = new Set(
-		(
-			await Promise.all([
-				git("diff", "--cached", "--no-renames", "--name-only", "-z", baseSha, "--"),
-				git("diff", "--no-renames", "--name-only", "-z", "--"),
-				git("ls-files", "--others", "--exclude-standard", "-z"),
-			])
-		).flatMap(paths),
-	);
-	if (!files.size || [...files].some((file) => !/(^|\/)CHANGELOG\.md$/u.test(file)))
-		throw new ReleaseBlocked(`Expected a nonempty changelog-only diff: ${[...files].join(", ") || "no files"}`);
+	const [staged, unstaged, untracked] = (
+		await Promise.all([
+			git("diff", "--cached", "--no-renames", "--name-only", "-z", baseSha, "--"),
+			git("diff", "--no-renames", "--name-only", "-z", "--"),
+			git("ls-files", "--others", "--exclude-standard", "-z"),
+		])
+	).map(paths);
+	const files = [...new Set([...staged, ...unstaged, ...untracked])];
+	if (!isChangelogOnly(files))
+		throw new ReleaseBlocked(`Expected a nonempty changelog-only diff: ${files.join(", ") || "no files"}`);
+	if (staged.includes(CHANGELOG_PAGE_PATH)) {
+		const [entries, source] = await Promise.all([
+			git("ls-files", "--stage", "-z", "--", DOCS_DIR),
+			git("cat-file", "blob", `:${CHANGELOG_SOURCE_PATH}`),
+		]);
+		const docs = paths(entries).flatMap((entry) => {
+			const tab = entry.indexOf("\t");
+			const [mode, sha, stage] = entry.slice(0, tab).split(" ");
+			return stage === "0" && (mode === "100644" || mode === "100755")
+				? [{ path: entry.slice(tab + 1), mode, sha }]
+				: [];
+		});
+		requireGeneratedChangelogBlob(docs, source, "Index");
+	}
+	if (files.includes(CHANGELOG_PAGE_PATH) && !hasGeneratedChangelogPage(cwd))
+		throw new ReleaseBlocked(`Worktree: ${CHANGELOG_PAGE_PATH} does not match the generated page.`);
 	const manifests = paths(await git("ls-files", "-z", "--", ":(glob)packages/*/package.json"));
 	if (!manifests.includes("packages/coding-agent/package.json"))
 		throw new ReleaseBlocked("Missing coding-agent manifest.");
@@ -931,7 +1007,7 @@ export async function checkChangelogDiff(cwd: string, baseRef: string, signal: A
 		if (JSON.parse(readFileSync(join(cwd, path), "utf8")).version !== "0.0.0")
 			throw new ReleaseBlocked(`Expected ${path} to remain at 0.0.0.`);
 	}
-	return { status: "passed", baseSha, changedFiles: [...files] };
+	return { status: "passed", baseSha, changedFiles: files };
 }
 
 /** Recheck the PR and CI here: a prior skill message is not proof that the head is still safe to merge. */

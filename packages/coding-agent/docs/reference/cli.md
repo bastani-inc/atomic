@@ -237,6 +237,8 @@ atomic update --extensions                        # Update packages only; reconc
 atomic update --models                            # Force-refresh authenticated provider model catalogs (15s timeout)
 atomic update --self                              # Update Atomic only
 atomic update --force                             # Reinstall Atomic even if the current version is latest
+atomic update --version <release>                 # Install an exact release from an archive
+atomic update --prerelease                        # Include prereleases when updating an archive install
 atomic update --extension <src>                   # Update one package (can be passed only once)
 atomic list [-a|-na]                              # List installed packages
 atomic config [-l|--local] [-a|-na]               # Open resource TUI (-l/--local starts in project settings)
@@ -249,8 +251,9 @@ These commands manage Atomic packages, and `atomic update` updates the Atomic CL
   - Running bare `atomic update` updates Atomic only and prints a note that extensions were skipped (`Run atomic update --extensions to update extensions`).
   - Passing both `--self` and `--extensions` behaves like `--all`.
   - `--all` and `--models` cannot be combined with other update targets or a positional source, and `--extension` can be passed only once.
-  - On Windows, built-in self-update supports only `npm` and `pnpm` installs; other install methods exit `1` unless [`ATOMIC_SELF_UPDATE_COMMAND` or global `selfUpdateCommand`](#custom-update-command) is configured.
-- **Intercom broker upgrade:** After updating the Atomic CLI, `atomic update` runs the new version's [`atomic intercom upgrade`](#intercom-commands) when `atomic` on `PATH` reports the installed version and lists that command. Otherwise it prints a note and leaves the broker alone. A failed broker upgrade prints a warning and keeps exit code `0`. If you upgrade Atomic in place while a session is running and see a restart notice, restart that session (for example with `atomic -r`).
+  - For [release archive installs](/getting-started/installation#update-a-release-archive-install), `atomic update` checks for the latest stable release by default. Use `--version <release>` or `--prerelease` with an update that includes Atomic itself. Atomic verifies the archive before making it active. Running sessions keep using the old version; restart them (for example with `atomic -r`) to use the new one.
+  - On Windows, built-in self-update supports release archive, `npm`, and `pnpm` installs. For other install methods, use the tool that installed Atomic or [configure a custom update command](#custom-update-command).
+- **Intercom broker upgrade:** After updating a release archive install, Atomic runs the new binary's [`atomic intercom upgrade`](#intercom-commands). For package-manager or custom updates, it checks the version on `PATH` before doing so. A failed broker upgrade prints a warning without failing the update.
 - **Model catalog refresh (`atomic update --models`):** Refreshes configured provider catalogs (15-second total timeout) without updating packages. Built-in catalogs do not refresh your provider login. Account-specific catalogs still need valid credentials; if an OAuth refresh fails, the command warns with `atomic auth login <provider>` and continues refreshing other catalogs. Other failures, such as a network error, exit nonzero.
 
 See [Atomic packages](/packages) for package sources and security notes.
