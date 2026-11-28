@@ -32,8 +32,8 @@ export async function getSubscriptionUsage(
 
 async function usageServices() {
 	const [{ createAgentSessionServices }, { SettingsManager }] = await Promise.all([
-		import("./core/agent-session-services.js"),
-		import("./core/settings-manager.js"),
+		import("./core/agent-session-services.ts"),
+		import("./core/settings-manager.ts"),
 	]);
 	const cwd = process.cwd();
 	const agentDir = getAgentDir();

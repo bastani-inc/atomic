@@ -16,7 +16,7 @@ import {
 	usageWindowLabel,
 } from "../../../core/subscription-usage-format.js";
 import { theme } from "../theme/theme.js";
-import { DynamicBorder } from "./dynamic-border.js";
+import { DynamicBorder } from "./dynamic-border.ts";
 
 interface UsageSelectorOptions {
 	list(): Promise<UsageRow[]>;

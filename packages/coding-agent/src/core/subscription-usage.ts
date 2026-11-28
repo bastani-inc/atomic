@@ -2,8 +2,8 @@ import { normalizeProviderId } from "@bastani/atomic-ai";
 import { withProviderTimeout } from "@bastani/atomic-ai/utils/provider-waits/timeout";
 import { raceWithAbortSignal } from "../utils/abort.js";
 import type { ModelRuntime } from "./model-runtime.js";
-import { isOfflineModeEnabled } from "./package-manager-env.js";
-import { codexAccountId } from "./provider-account.js";
+import { isOfflineModeEnabled } from "./package-manager-env.ts";
+import { codexAccountId } from "./provider-account.ts";
 import { readSubscriptionCredential } from "./subscription-usage-credential.js";
 import {
 	fetchSubscriptionUsage,
