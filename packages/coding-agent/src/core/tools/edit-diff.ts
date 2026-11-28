@@ -266,6 +266,157 @@ function findMatches(content: string, oldText: string, getFuzzyContent: () => Fu
 	return matches;
 }
 
+interface IndentedLine {
+	start: number;
+	end: number;
+	fuzzyStart: number;
+	fuzzyEnd: number;
+	indent: string;
+	body: string;
+}
+
+const LEADING_INDENT = /^[ \t]*/;
+
+function splitIndentedLines(content: string, fuzzy: string): IndentedLine[] {
+	const lines: IndentedLine[] = [];
+	let start = 0;
+	let fuzzyStart = 0;
+	for (;;) {
+		const next = content.indexOf("\n", start);
+		const end = next === -1 ? content.length : next;
+		const fuzzyEnd = next === -1 ? fuzzy.length : fuzzy.indexOf("\n", fuzzyStart);
+		const indent = LEADING_INDENT.exec(content.slice(start, end))?.[0] ?? "";
+		lines.push({ start, end, fuzzyStart, fuzzyEnd, indent, body: fuzzy.slice(fuzzyStart + indent.length, fuzzyEnd) });
+		if (next === -1) return lines;
+		start = end + 1;
+		fuzzyStart = fuzzyEnd + 1;
+	}
+}
+
+type Reindent = (indent: string) => string | undefined;
+
+type WidthProblem = "ambiguous-tab-width" | "inconsistent-tab-width";
+
+function getIndentStyle(indents: string[]): " " | "\t" | undefined {
+	const first = indents.find((indent) => indent.length > 0)?.[0];
+	if (first === " " && indents.every((indent) => /^ *$/.test(indent))) return " ";
+	if (first === "\t" && indents.every((indent) => /^\t*$/.test(indent))) return "\t";
+	return undefined;
+}
+
+/** A uniform literal prefix shift, or a uniform column shift between two different indentation styles. */
+function getReindent(old: string[], actual: string[]): Reindent | WidthProblem | undefined {
+	const actualStyle = getIndentStyle(actual);
+	const shift = actual[0].length - old[0].length;
+	const prefix = shift >= 0 ? actual[0].slice(0, shift) : old[0].slice(0, -shift);
+	if (old.every((indent, i) => (shift >= 0 ? prefix + indent === actual[i] : indent === prefix + actual[i]))) {
+		return (indent) => {
+			if (shift < 0 && !indent.startsWith(prefix)) return undefined;
+			const shifted = shift >= 0 ? prefix + indent : indent.slice(-shift);
+			if (shifted !== "" && actualStyle !== undefined && getIndentStyle([shifted]) !== actualStyle) return undefined;
+			return shifted;
+		};
+	}
+
+	const oldStyle = getIndentStyle(old);
+	if (!oldStyle || !actualStyle || oldStyle === actualStyle) return undefined;
+	const spacesToTabs = oldStyle === " ";
+	const spaces = spacesToTabs ? old : actual;
+	const tabs = spacesToTabs ? actual : old;
+	let width: number | undefined;
+	for (let i = 1; i < tabs.length; i++) {
+		const tabDelta = tabs[i].length - tabs[0].length;
+		const spaceDelta = spaces[i].length - spaces[0].length;
+		if (tabDelta === 0) {
+			if (spaceDelta !== 0) return "inconsistent-tab-width";
+			continue;
+		}
+		const impliedWidth = spaceDelta / tabDelta;
+		if (!Number.isInteger(impliedWidth) || impliedWidth <= 0 || (width !== undefined && impliedWidth !== width)) {
+			return "inconsistent-tab-width";
+		}
+		width = impliedWidth;
+	}
+	// With only one paired nonzero level, a direct conversion is the only evidence for a width.
+	width ??= spaces[0].length / tabs[0].length;
+	if (!Number.isInteger(width) || width <= 0) return "ambiguous-tab-width";
+	const oldWidth = spacesToTabs ? 1 : width;
+	const fileWidth = spacesToTabs ? width : 1;
+	const columnShift = actual[0].length * fileWidth - old[0].length * oldWidth;
+	const fileCharacter = spacesToTabs ? "\t" : " ";
+	return (indent) => {
+		const columns = indent.length * oldWidth + columnShift;
+		if (columns < 0 || columns % fileWidth !== 0 || (spacesToTabs ? !/^ *$/.test(indent) : !/^\t*$/.test(indent))) {
+			return undefined;
+		}
+		return fileCharacter.repeat(columns / fileWidth);
+	};
+}
+
+function reindentReplacement(newText: string, reindent: Reindent): string | undefined {
+	const lines = newText.split("\n");
+	for (let i = 0; i < lines.length; i++) {
+		const indent = LEADING_INDENT.exec(lines[i])?.[0] ?? "";
+		if (indent.length === lines[i].length) continue;
+		const replacement = reindent(indent);
+		if (replacement === undefined) return undefined;
+		lines[i] = replacement + lines[i].slice(indent.length);
+	}
+	return lines.join("\n");
+}
+
+interface IndentedMatch extends TextRange {
+	lineIndex: number;
+	reindent: Reindent;
+}
+
+/** Last resort: match entire lines using the fuzzy rules plus a consistent leading indentation change. */
+function findIndentedMatches(
+	content: string,
+	fuzzy: FuzzyText,
+	fileLines: IndentedLine[],
+	fileBodies: string,
+	oldText: string,
+	oldLines: IndentedLine[],
+): { matches: IndentedMatch[]; ambiguousWidthAt?: number; inconsistentWidthAt?: number } {
+	const endsWithNewline = oldText.endsWith("\n");
+	const bodyLines = oldLines.flatMap((line, i) => (line.body === "" ? [] : [i]));
+	const oldIndents = bodyLines.map((i) => oldLines[i].indent);
+	const matches: IndentedMatch[] = [];
+	let ambiguousWidthAt: number | undefined;
+	let inconsistentWidthAt: number | undefined;
+	if (bodyLines.length === 0) return { matches };
+
+	const needle = `\n${oldLines.map((line) => line.body).join("\n")}\n`;
+	let lineIndex = 0;
+	let offset = 0;
+	for (const index of findOccurrences(fileBodies, needle)) {
+		while (offset < index) offset += fileLines[lineIndex++].body.length + 1;
+		const first = fileLines[lineIndex];
+		const last = fileLines[lineIndex + oldLines.length - 1];
+		if (endsWithNewline && last.end === content.length) continue;
+		const reindent = getReindent(
+			oldIndents,
+			bodyLines.map((i) => fileLines[lineIndex + i].indent),
+		);
+		if (reindent === "ambiguous-tab-width") ambiguousWidthAt ??= lineIndex;
+		if (reindent === "inconsistent-tab-width") inconsistentWidthAt ??= lineIndex;
+		if (typeof reindent !== "function") continue;
+		const oldLast = oldLines[oldLines.length - 1];
+		const end = endsWithNewline
+			? last.end + 1
+			: content.slice(last.start + last.indent.length, last.end) ===
+					oldText.slice(oldLast.start + oldLast.indent.length)
+				? last.end
+				: last.fuzzyStart === last.fuzzyEnd
+					? last.start
+					: toOriginalRange(fuzzy, last.fuzzyStart, last.fuzzyEnd)?.end;
+		if (end !== undefined)
+			matches.push({ matchIndex: first.start, matchLength: end - first.start, lineIndex, reindent });
+	}
+	return { matches, ambiguousWidthAt, inconsistentWidthAt };
+}
+
 /**
  * Decode a file for editing. Refuses text that is not valid UTF-8: decoding it would replace the invalid
  * bytes with U+FFFD, and writing the result back would corrupt lines the edit never touched.
@@ -284,20 +435,92 @@ export function decodeUtf8ForEdit(buffer: Uint8Array, path: string): string {
 	}
 }
 
-function getNotFoundError(path: string, editIndex: number, totalEdits: number): EditMatchError {
-	const fields = { path, editIndex, totalEdits };
-	if (totalEdits === 1) {
-		return new EditMatchError(
-			"text-not-found",
-			`Could not find the exact text in ${path}. The old text must match exactly including all whitespace and newlines.`,
-			fields,
-		);
+function getNotFoundError(path: string, editIndex: number, totalEdits: number, closest: string): EditMatchError {
+	const edit = totalEdits === 1 ? "the exact text" : `edits[${editIndex}]`;
+	return new EditMatchError("text-not-found", `Could not find ${edit} in ${path}. ${closest}`, {
+		path,
+		editIndex,
+		totalEdits,
+	});
+}
+
+/** Compare a small sample of line bodies so a hint does not require diffing the whole file. */
+function findClosestLines(fileLines: IndentedLine[], oldLines: IndentedLine[]): number {
+	const nonblank = oldLines.flatMap((line, i) => (line.body === "" ? [] : [i]));
+	const anchors = new Set([nonblank[0], nonblank[Math.floor(nonblank.length / 2)], nonblank.at(-1)]);
+	const edgeLimit = 24;
+	let bestStart = 0;
+	let bestScore = -1;
+	for (let start = 0; start < fileLines.length; start++) {
+		let score = 0;
+		for (const i of anchors) {
+			if (i === undefined) break;
+			const old = oldLines[i].body;
+			const actual = fileLines[start + i]?.body;
+			if (actual === undefined) continue;
+			if (old === actual) {
+				// Matching an entire line is worth more than all the partial anchors combined.
+				score += 2 * edgeLimit * anchors.size + 1;
+				continue;
+			}
+			const limit = Math.min(old.length, actual.length, edgeLimit);
+			for (let j = 0; j < limit && old[j] === actual[j]; j++) score++;
+			for (let j = 1; j <= limit && old.at(-j) === actual.at(-j); j++) score++;
+		}
+		if (score > bestScore) {
+			bestScore = score;
+			bestStart = start;
+		}
 	}
-	return new EditMatchError(
-		"text-not-found",
-		`Could not find edits[${editIndex}] in ${path}. The oldText must match exactly including all whitespace and newlines.`,
-		fields,
-	);
+	return bestStart;
+}
+
+function describeIndent(indent: string): string {
+	if (indent === "") return "no indentation";
+	if (/^ +$/.test(indent)) return `${indent.length} space${indent.length === 1 ? "" : "s"}`;
+	if (/^\t+$/.test(indent)) return `${indent.length} tab${indent.length === 1 ? "" : "s"}`;
+	return `mixed indentation ${describeTextAt(indent, 0)}`;
+}
+
+function describeTextAt(text: string, column: number): string {
+	if (column === text.length) return "the end of the line";
+	const limit = column + 12;
+	return JSON.stringify(text.slice(column, limit)) + (limit < text.length ? "…" : "");
+}
+
+function describeClosestMatch(
+	content: string,
+	fileLines: IndentedLine[],
+	oldText: string,
+	oldLines: IndentedLine[],
+	problem?: { lineIndex: number; reason: string },
+): string {
+	if (content.length === 0) return "The file is empty.";
+	const start = problem?.lineIndex ?? findClosestLines(fileLines, oldLines);
+	const end = Math.min(start + oldLines.length, fileLines.length);
+	const location = end === start + 1 ? `line ${end}` : `lines ${start + 1}–${end}`;
+	const region = `Closest match: ${location}.`;
+	for (let i = 0; i < oldLines.length; i++) {
+		const old = oldLines[i];
+		const actual = fileLines[start + i];
+		if (!actual) return `${region} The file ends before all lines of oldText.`;
+		const line = `Line ${start + i + 1}:`;
+		if (old.indent !== actual.indent) {
+			const reason = problem === undefined ? "" : ` ${problem.reason}`;
+			return `${region} ${line} oldText has ${describeIndent(old.indent)}, file has ${describeIndent(actual.indent)}.${reason}`;
+		}
+		const oldBody = oldText.slice(old.start + old.indent.length, old.end);
+		const fileBody = content.slice(actual.start + actual.indent.length, actual.end);
+		if (oldBody === fileBody) continue;
+		let column = 0;
+		while (oldBody[column] === fileBody[column]) column++;
+		return `${region} ${line} oldText has ${describeTextAt(oldBody, column)}, file has ${describeTextAt(fileBody, column)}.`;
+	}
+	const last = fileLines[end - 1];
+	if (oldText.endsWith("\n") && last.end === content.length) {
+		return `${region} Line ${end} has no final newline.`;
+	}
+	return problem === undefined ? region : `${region} ${problem.reason}`;
 }
 
 function getDuplicateError(path: string, editIndex: number, totalEdits: number, occurrences: number): EditMatchError {
@@ -349,13 +572,11 @@ function getNoChangeError(path: string, totalEdits: number): EditMatchError {
 }
 
 /**
- * Apply one or more exact-text replacements to LF-normalized content.
+ * Apply one or more replacements to LF-normalized content.
  *
- * All edits are matched against the same original content. Replacements are
- * then applied in reverse order so offsets remain stable. An edit whose oldText
- * does not occur verbatim falls back to fuzzy matching, which only locates the
- * original range to replace: newText is spliced into the original content, so
- * no text outside the matched ranges changes.
+ * All edits are matched against the same original content: verbatim first, then
+ * fuzzy, then with a uniform indentation adjustment. In the last case the same
+ * adjustment is made to newText. No text outside matched ranges changes.
  */
 export function applyEditsToNormalizedContent(
 	normalizedContent: string,
@@ -384,17 +605,49 @@ export function applyEditsToNormalizedContent(
 		fuzzyContent ??= toFuzzyText(normalizedContent);
 		return fuzzyContent;
 	};
+	let fileLines: IndentedLine[] | undefined;
+	let fileBodies: string | undefined;
 	const matchedEdits: MatchedEdit[] = [];
 	for (let i = 0; i < normalizedEdits.length; i++) {
 		const edit = normalizedEdits[i];
 		const matches = findMatches(normalizedContent, edit.oldText, getFuzzyContent);
-		if (matches.length === 0) {
-			throw getNotFoundError(path, i, normalizedEdits.length);
-		}
 		if (matches.length > 1) {
 			throw getDuplicateError(path, i, normalizedEdits.length, matches.length);
 		}
-		matchedEdits.push({ editIndex: i, ...matches[0], newText: edit.newText });
+		if (matches.length === 1) {
+			matchedEdits.push({ editIndex: i, ...matches[0], newText: edit.newText });
+			continue;
+		}
+
+		const fuzzy = getFuzzyContent();
+		fileLines ??= splitIndentedLines(normalizedContent, fuzzy.text);
+		fileBodies ??= `\n${fileLines.map((line) => line.body).join("\n")}\n`;
+		const oldLines = splitIndentedLines(edit.oldText, toFuzzyText(edit.oldText).text);
+		if (edit.oldText.endsWith("\n")) oldLines.pop();
+		const indented = findIndentedMatches(normalizedContent, fuzzy, fileLines, fileBodies, edit.oldText, oldLines);
+		if (indented.matches.length > 1) {
+			throw getDuplicateError(path, i, normalizedEdits.length, indented.matches.length);
+		}
+		const match = indented.matches[0];
+		const newText =
+			match && indented.ambiguousWidthAt === undefined
+				? reindentReplacement(edit.newText, match.reindent)
+				: undefined;
+		if (!match || newText === undefined) {
+			const widthProblemAt = indented.ambiguousWidthAt ?? (match ? undefined : indented.inconsistentWidthAt);
+			const problem =
+				widthProblemAt !== undefined
+					? {
+							lineIndex: widthProblemAt,
+							reason: "Indentation differs but no consistent tab width could be inferred.",
+						}
+					: match
+						? { lineIndex: match.lineIndex, reason: "newText cannot be re-indented to fit the file." }
+						: undefined;
+			const closest = describeClosestMatch(normalizedContent, fileLines, edit.oldText, oldLines, problem);
+			throw getNotFoundError(path, i, normalizedEdits.length, closest);
+		}
+		matchedEdits.push({ editIndex: i, matchIndex: match.matchIndex, matchLength: match.matchLength, newText });
 	}
 
 	matchedEdits.sort((a, b) => a.matchIndex - b.matchIndex);

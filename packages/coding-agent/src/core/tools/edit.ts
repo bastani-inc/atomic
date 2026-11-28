@@ -207,7 +207,8 @@ export function createEditToolDefinition(
 						edits,
 						path,
 					);
-					// Diff before writing, so diff computation cannot fail after the write.
+					// Diff the applied replacements, including any indentation adjustment. This is also the diff
+					// that tool_result hooks receive. Compute it before writing, so a diff error leaves the file unchanged.
 					const editDiff = generateEditDiff(path, baseContent, newContent, replacements);
 					throwIfAborted();
 

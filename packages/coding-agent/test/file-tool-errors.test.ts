@@ -108,10 +108,7 @@ describe("edit tool errors by code", () => {
 				fields: { path: "file.txt", editIndex: 0, totalEdits: 1 },
 			},
 		);
-		assert.equal(
-			(failure as Error).message,
-			"Could not find the exact text in file.txt. The old text must match exactly including all whitespace and newlines.",
-		);
+		assert.match((failure as Error).message, /^Could not find the exact text in file\.txt\. Closest match: line 1\./);
 	});
 
 	it("text-not-unique: carries the occurrence count", async () => {
@@ -232,10 +229,7 @@ describe("edit tool errors by code", () => {
 			{ ...(missing as object) },
 			{ code: "text-not-found", fields: { editIndex: 1, totalEdits: 2 } },
 		);
-		assert.equal(
-			(missing as Error).message,
-			"Could not find edits[1] in file.txt. The oldText must match exactly including all whitespace and newlines.",
-		);
+		assert.match((missing as Error).message, /^Could not find edits\[1\] in file\.txt\./);
 		const duplicate = await editFailure("x x\n", [{ oldText: "x", newText: "y" }]);
 		assert.partialDeepStrictEqual(
 			{ ...(duplicate as object) },

@@ -137,6 +137,106 @@ describe("edit tool exactness (#4893)", () => {
 	});
 });
 
+describe("edit indentation fallback (#6844)", () => {
+	it("re-indents a SQL template replacement in a CRLF file and shows the applied text in the diff", async () => {
+		// The second query differs inside the SQL string, so it must not count as another match.
+		const other = "\tconst sql = `\n\t\tSELECT 'a b'\n\t`;\n";
+		const path = writeTestFile(
+			"query.ts",
+			`before\r\n\t\tconst sql = \`\r\n\t\t\tSELECT 'a  b'\r\n\t\t\`;\r\n${other}`,
+		);
+		const edits = [
+			{
+				oldText: "  const sql = `\n    SELECT 'a  b'\n  `;",
+				newText: "  const sql = `\n    SELECT 'a  b'\n      FROM example\n  `;",
+			},
+		];
+
+		const preview = await computeEditsDiff(path, edits, testDir);
+		assert.ok("diff" in preview);
+		assert.match(preview.diff, /\+\s*4 \t\t\t\tFROM example/);
+		const result = await editTool.execute("indent-sql", { path, edits });
+		assert.deepEqual(result.details?.diff, preview.diff);
+		assert.match(result.details?.patch ?? "", /\n\+\t\t\t\tFROM example\n/);
+		assert.equal(
+			readFileSync(path, "utf-8"),
+			`before\r\n\t\tconst sql = \`\r\n\t\t\tSELECT 'a  b'\r\n\t\t\t\tFROM example\r\n\t\t\`;\r\n${other}`,
+		);
+	});
+
+	it("adjusts a uniform depth shift without dropping the fuzzy rules or trailing bytes outside the match", async () => {
+		const path = writeTestFile("depth.txt", "before\n  if okay\n    say “hi”\n  end   \nafter\n");
+		await edit(path, [
+			{
+				oldText: '    if okay\n      say "hi"\n    end',
+				newText: '    if okay\n      say "bye"\n        record\n    end',
+			},
+		]);
+		assert.equal(readFileSync(path, "utf-8"), 'before\n  if okay\n    say "bye"\n      record\n  end   \nafter\n');
+	});
+
+	it("uses an existing fuzzy match before considering indentation-only matches", async () => {
+		const other = "\tconst value = “a”;\n\t\tuse(value);\n";
+		const path = writeTestFile("fuzzy-before-indent.txt", `  const value = “a”;\n    use(value);\n---\n${other}`);
+		await edit(path, [
+			{
+				oldText: '  const value = "a";\n    use(value);',
+				newText: '  const value = "b";\n    use(value);',
+			},
+		]);
+		assert.equal(readFileSync(path, "utf-8"), `  const value = "b";\n    use(value);\n---\n${other}`);
+	});
+
+	it("refuses duplicate indentation matches even when one needs a different depth shift", async () => {
+		const original = "\tfirst\n\t\tsecond\nseparator\n\t\tfirst\n\t\t\tsecond\n";
+		const path = writeTestFile("duplicates.txt", original);
+		await assert.rejects(
+			edit(path, [{ oldText: "  first\n    second\n", newText: "  replacement\n" }]),
+			(error: Error) => {
+				assert.ok(isEditMatchError(error));
+				assert.equal(error.code, "text-not-unique");
+				assert.equal(error.fields.occurrences, 2);
+				return true;
+			},
+		);
+		assert.equal(readFileSync(path, "utf-8"), original);
+	});
+
+	it("explains when the indentation cannot be converted consistently", async () => {
+		const original = "header\n\t\ttarget\n";
+		const path = writeTestFile("unknown-tab-width.txt", original);
+		await assert.rejects(edit(path, [{ oldText: "   target", newText: "   replacement" }]), (error: Error) => {
+			assert.ok(isEditMatchError(error));
+			assert.equal(error.code, "text-not-found");
+			assert.match(error.message, /Line 2: oldText has 3 spaces, file has 2 tabs/);
+			assert.match(error.message, /no consistent tab width could be inferred/);
+			return true;
+		});
+		assert.equal(readFileSync(path, "utf-8"), original);
+	});
+
+	it("names the failing edit and the closest lines without writing earlier edits or dumping long lines", async () => {
+		const longTail = "x".repeat(1_000);
+		const original = `keep\n  BEGIN\n    DROP report\n  ELSE\n  BEGIN\n    SELECT total ${longTail}\n  END\n`;
+		const path = writeTestFile("nearest.txt", original);
+		const edits = [
+			{ oldText: "keep", newText: "do not write" },
+			{ oldText: `  BEGIN\n    SELECT subtotal ${longTail}\n  END`, newText: "  replacement" },
+		];
+
+		await assert.rejects(edit(path, edits), (error: Error) => {
+			assert.ok(isEditMatchError(error));
+			assert.equal(error.code, "text-not-found");
+			assert.equal(error.fields.editIndex, 1);
+			assert.match(error.message, /edits\[1\].*Closest match: lines 5–7\. Line 6:/s);
+			assert.match(error.message, /oldText has "subtotal.*file has "total/);
+			assert.ok(error.message.length < 400);
+			return true;
+		});
+		assert.equal(readFileSync(path, "utf-8"), original);
+	});
+});
+
 describe("edit tool surrogate pairs (#5013)", () => {
 	const original = "x\u{1F600}y\n";
 

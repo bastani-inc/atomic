@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `edit` can apply a unique match when a block differs only in indentation, and re-indents the replacement to fit the file. When it finds no match, it reports the closest lines and what differs ([#6844](https://github.com/bastani-inc/atomic/issues/6844)).
+
 ### Fixed
 
 - `atomic update` now updates release archive installs in place on macOS, Linux, and Windows. It verifies the download before switching versions, keeps running sessions on the old version until restart, and supports choosing a release or opting into prereleases ([#6841](https://github.com/bastani-inc/atomic/issues/6841)).

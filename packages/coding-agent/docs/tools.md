@@ -163,7 +163,7 @@ Use colon and query selectors to inspect tables, filter rows, run read-only SQL,
 
 ## `edit`
 
-`edit` applies exact-text replacements to one existing file (`path` plus `edits: [{ oldText, newText }]`). It also accepts a single edit object, a JSON-stringified `edits` array or object, or legacy top-level `{ path, oldText, newText }`:
+`edit` applies targeted text replacements to one existing file (`path` plus `edits: [{ oldText, newText }]`). It also accepts a single edit object, a JSON-stringified `edits` array or object, or legacy top-level `{ path, oldText, newText }`:
 
 ```json
 {
@@ -175,14 +175,15 @@ Use colon and query selectors to inspect tables, filter rows, run read-only SQL,
 }
 ```
 
-- **Unique, non-overlapping matches.** Each `oldText` must match exactly once against the current file (overlapping occurrences count: `}\n}` occurs twice in `}\n}\n}`). Edits match against the original file simultaneously and cannot overlap; merge adjacent changes into one edit.
+- **Unique, non-overlapping matches.** Copy `oldText` from the file as written. Each `oldText` must match only once using the rules below (overlapping occurrences count: `}\n}` occurs twice in `}\n}\n}`). Edits match against the original file simultaneously and cannot overlap; merge adjacent changes into one edit.
 - **No prior `read` required.** Matches against the file's current bytes on disk, even if changed by `bash` or another process.
 - **Fallback normalization.** If no exact match exists, `edit` retries after normalizing compatible Unicode variants (such as full-width characters, while keeping multi-code-point characters intact), stripping trailing whitespace per line, and mapping smart single quotes (`U+2018`–`U+201B` to `'`), smart double quotes (`U+201C`–`U+201F` to `"`), Unicode dashes (`U+2010`–`U+2015`, `U+2212` to `-`), and Unicode spaces (`U+00A0`, `U+2002`–`U+200A`, `U+202F`, `U+205F`, `U+3000` to ASCII space). Normalization locates the region only; `newText` replaces that exact slice and leaves surrounding bytes untouched. A single exact match always wins over normalized matches.
+- **Indentation fallback.** If neither exact nor fuzzy matching finds a match, `edit` retries on complete lines. The lines must still match apart from leading spaces or tabs and the fuzzy rules above. A block can move in or out by the same amount on every line, but its relative indentation must stay the same. If one block matches and the indentation can be converted consistently, `edit` adjusts the leading whitespace in `newText` to use the file’s style and depth. It does not adjust spacing inside a line. If no block matches, the error names the failed edit and shows the closest line numbers and a short description of the difference.
 - **Encoding and line endings.** UTF-8 text only (invalid UTF-8 fails without modifying the file). `oldText` and `newText` cannot split surrogate pairs. Preserves UTF-8 BOM and surrounding line endings (LF, CRLF, or lone CR when the file contains no LF at all); newlines in `newText` adopt the line ending where the match starts.
 - **Atomicity.** Either all edits apply or the file stays unchanged.
 - **Notebooks.** `.ipynb` files are edited using the `# %% [code] cell:N` format shown by `read`, preserving cell metadata, outputs, and execution counts.
 
-Interactive mode previews file diffs as soon as arguments arrive (notebook diffs appear with the result). See [Edit and write errors](#edit-and-write-errors) for typed error codes.
+Interactive mode previews file diffs as soon as arguments arrive (notebook diffs appear with the result). The preview and the diff in the extension `tool_result` event show the replacement with any indentation adjustment applied. See [Edit and write errors](#edit-and-write-errors) for typed error codes.
 
 ## `write`
 
@@ -414,7 +415,7 @@ For extension and SDK integrations, `edit` and `write` failures are typed. Branc
 | `EditInputError` | `edits-empty` | `edits` is empty or missing | `path`, `totalEdits` | Pass at least one replacement. |
 | `EditInputError` | `old-text-empty` | An `oldText` is empty | `path`, `editIndex`, `totalEdits` | Provide at least one character from the file in `oldText`. |
 | `EditInputError` | `text-splits-character` | `oldText` or `newText` splits a surrogate pair (for example half an emoji) | `path`, `editIndex`, `totalEdits` | Copy complete characters. |
-| `EditMatchError` | `text-not-found` | `oldText` is not in the file | `path`, `editIndex`, `totalEdits` | Re-read the file and copy `oldText` verbatim. |
+| `EditMatchError` | `text-not-found` | `oldText` does not match, or its indentation cannot be applied safely | `path`, `editIndex`, `totalEdits` | Check the lines in the error and copy `oldText` verbatim. |
 | `EditMatchError` | `text-not-unique` | `oldText` matches more than once | `path`, `editIndex`, `totalEdits`, `occurrences` | Include more surrounding lines. |
 | `EditMatchError` | `edits-overlap` | Two edits touch the same region | `path`, `editIndex`, `overlapsEditIndex`, `totalEdits` | Merge them into one edit. |
 | `EditMatchError` | `no-change` | Resulting file is identical | `path`, `totalEdits` | Make `newText` differ from `oldText`. |
