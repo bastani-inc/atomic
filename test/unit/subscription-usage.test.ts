@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer, type RequestListener } from "node:http";
 import { test, vi } from "vitest";
+import { formatUsageReport } from "../../packages/coding-agent/src/cli/usage-command.js";
 import { AuthStorage } from "../../packages/coding-agent/src/core/auth-storage.js";
 import { ModelRuntime } from "../../packages/coding-agent/src/core/model-runtime.js";
 import { loadAccountUsage } from "../../packages/coding-agent/src/core/subscription-usage.js";
@@ -339,7 +340,7 @@ test("the public SDK checks aliases in parallel, returns the GitHub login's quot
 					[
 						["codex-second", "ready", 70],
 						["github-copilot", "ready", 90],
-						["openai", "unavailable", "unsupported"],
+						["openai", "unavailable", "not_observed"],
 						["meta", "unavailable", "unsupported"],
 						["openai-api", "unavailable", "api_key"],
 						["missing", "unavailable", "not_signed_in"],
@@ -352,6 +353,101 @@ test("the public SDK checks aliases in parallel, returns the GitHub login's quot
 				assert.equal(seen.length, 4);
 				const signal = AbortSignal.abort(new Error("stop the check"));
 				await assert.rejects(getSubscriptionUsage({ ...options, signal }), /stop the check/);
+			} finally {
+				vi.unstubAllGlobals();
+			}
+		},
+	);
+});
+
+test("direct ChatGPT aliases show only figures observed on their own model requests, without a usage fetch (#6849)", async () => {
+	const provider = "direct-second";
+	const runtime = await ModelRuntime.create({
+		credentials: AuthStorage.inMemory({ [provider]: oauth("direct-credential") }),
+		modelsPath: null,
+		allowModelNetwork: false,
+	});
+	runtime.registerProvider(provider, { aliasOf: "openai" });
+	await runtime.whenRegistrationRefreshesSettled();
+	const model = { ...getFixtureModel("openai", "gpt-5"), provider };
+	const checks = { modelRuntime: runtime, accounts: [provider], maxAgeMs: 0 };
+	const blockedFetch = vi.fn<typeof fetch>().mockRejectedValue(new Error("usage must not send a request"));
+	let requests = 0;
+	await fakeUsageServer(
+		(request, response) => {
+			assert.equal(request.url, "/v1/responses");
+			const n = ++requests;
+			const headers: Record<string, string> = {
+				"content-type": "text/event-stream",
+				"x-ratelimit-limit-requests": "100",
+				"x-ratelimit-remaining-requests": "98",
+				"x-ratelimit-reset-requests": "1m2.5s",
+				"x-ratelimit-limit-tokens": "10000",
+				"x-ratelimit-remaining-tokens": "9900",
+				"x-test-secret": "arbitrary-header-value",
+			};
+			if (n === 2) {
+				headers["x-codex-primary-used-percent"] = "27.5";
+				headers["x-codex-primary-window-minutes"] = "300";
+			}
+			response.writeHead(200, headers);
+			const send = (event: object) => response.write(`data: ${JSON.stringify(event)}\n\n`);
+			if (n === 3)
+				send({
+					type: "codex.rate_limits",
+					rate_limits: { secondary: { used_percent: 91, window_minutes: 10080, reset_at: 1893456000 } },
+				});
+			send({ type: "response.completed", response: { id: `response-${n}`, status: "completed", output: [] } });
+			response.end("data: [DONE]\n\n");
+		},
+		async (fetcher) => {
+			vi.stubGlobal("fetch", blockedFetch);
+			try {
+				const [empty] = (await getSubscriptionUsage(checks)).accounts;
+				assert(empty?.status === "unavailable");
+				assert.equal(empty.reason, "not_observed");
+				assert.match(empty.message, /No usage observed yet/);
+				const stream = async () => {
+					const reply = await runtime
+						.streamSimple(
+							model,
+							{ messages: [{ role: "user", content: "test", timestamp: Date.now() }] },
+							{ fetch: fetcher },
+						)
+						.result();
+					assert.equal(reply.stopReason, "stop", reply.errorMessage);
+					const report = await getSubscriptionUsage(checks);
+					const [account] = report.accounts;
+					assert(account?.status === "ready" && account.source === "last_request");
+					assert.doesNotMatch(JSON.stringify(account), /arbitrary-header-value|direct-credential/);
+					return { account, report };
+				};
+				const { account: standard, report } = await stream();
+				assert.deepEqual(standard.windows, []);
+				assert.deepEqual(standard.rateLimits, [
+					{
+						kind: "requests",
+						limit: 100,
+						remaining: 98,
+						resetsAt: new Date(Date.parse(standard.observedAt) + 62_500).toISOString(),
+					},
+					{ kind: "tokens", limit: 10000, remaining: 9900 },
+				]);
+				assert.match(formatUsageReport(report), /Rate limit \(last request\) · as of/);
+				assert.doesNotMatch(formatUsageReport(report), /% used/);
+				const { account: headers } = await stream();
+				assert.equal(headers.rateLimits, undefined);
+				assert.deepEqual(headers.windows, [{ label: "Session", usedPercent: 27.5, durationSeconds: 18000 }]);
+				const { account: event } = await stream();
+				assert.equal(event.rateLimits, undefined);
+				assert.deepEqual(event.windows, [
+					{ label: "Weekly", usedPercent: 91, durationSeconds: 604800, resetsAt: "2030-01-01T00:00:00.000Z" },
+				]);
+				await runtime.saveCredential(provider, oauth("different-credential"), { refreshCatalog: false });
+				const [replacement] = (await getSubscriptionUsage(checks)).accounts;
+				assert(replacement?.status === "unavailable" && replacement.reason === "not_observed");
+				assert.equal(requests, 3);
+				assert.equal(blockedFetch.mock.calls.length, 0);
 			} finally {
 				vi.unstubAllGlobals();
 			}

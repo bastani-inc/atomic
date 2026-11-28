@@ -22,7 +22,7 @@ export function usageWindowLabel(window: UsageWindow): string {
 
 const localReset = new Intl.DateTimeFormat(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" });
 
-export function usageResetLabel(window: UsageWindow, now: number): string {
+export function usageResetLabel(window: Pick<UsageWindow, "resetsAt">, now: number): string {
 	if (!window.resetsAt) return "Reset time not reported";
 	const reset = new Date(window.resetsAt);
 	const remaining = reset.getTime() - now;
@@ -37,8 +37,22 @@ export function usageResetLabel(window: UsageWindow, now: number): string {
 
 const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 4 });
 
-export function usageExtras(usage: UsageDetails): string[] {
+export function usageObservationLabel(usage: UsageDetails & { observedAt: string }): string {
+	const label = usage.rateLimits?.length ? "Rate limit (last request)" : "From your last request";
+	return `${label} · as of ${localReset.format(new Date(usage.observedAt))}`;
+}
+
+export function usageExtras(usage: UsageDetails, now: number): string[] {
 	const lines: string[] = [];
+	for (const rateLimit of usage.rateLimits ?? []) {
+		const { kind, limit, remaining } = rateLimit;
+		const capacity =
+			remaining === undefined
+				? `${limit?.toLocaleString()} limit`
+				: `${remaining.toLocaleString()}${limit === undefined ? "" : ` / ${limit.toLocaleString()}`} remaining`;
+		const label = kind === "requests" ? "Requests" : "Tokens";
+		lines.push(`${label}: ${capacity} · ${usageResetLabel(rateLimit, now)}`);
+	}
 	if (usage.plan) lines.push(`Plan: ${usage.plan.replaceAll("_", " ")}`);
 	if (usage.resetCredits !== undefined) lines.push(`Reset credits: ${usage.resetCredits} available`);
 	if (usage.credits) {

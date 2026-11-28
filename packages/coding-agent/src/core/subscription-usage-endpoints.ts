@@ -8,8 +8,16 @@ export interface UsageWindow {
 	resetsAt?: string;
 }
 
+export interface RequestRateLimit {
+	kind: "requests" | "tokens";
+	limit?: number;
+	remaining?: number;
+	resetsAt?: string;
+}
+
 export interface UsageDetails {
 	windows: UsageWindow[];
+	rateLimits?: RequestRateLimit[];
 	plan?: string;
 	resetCredits?: number;
 	credits?: { available?: boolean; unlimited?: boolean; balance?: number };
@@ -98,12 +106,15 @@ function items(value: unknown): Record<string, unknown>[] {
 		: [];
 }
 
+function codexWindowLabel(key: "primary" | "secondary", seconds: number | undefined): string {
+	return seconds === WEEK ? "Weekly" : seconds === 5 * HOUR ? "Session" : key === "primary" ? "Primary" : "Secondary";
+}
+
 function codexWindows(usage: Record<string, unknown> | undefined, name?: string): UsageWindow[] {
 	return (["primary", "secondary"] as const).flatMap((key) => {
 		const raw = object(usage?.[`${key}_window`]);
 		const seconds = number(raw?.limit_window_seconds);
-		const label =
-			seconds === WEEK ? "Weekly" : seconds === 5 * HOUR ? "Session" : key === "primary" ? "Primary" : "Secondary";
+		const label = codexWindowLabel(key, seconds);
 		const resetIn = number(raw?.reset_after_seconds);
 		return usageWindow(
 			name ? `${name} · ${label}` : label,
@@ -437,5 +448,52 @@ export function usageWindowsFromHeaders(provider: "claude" | "codex", headers: R
 		const fraction = number(headers[`${prefix}-utilization`]);
 		const percent = fraction === undefined ? undefined : Number((fraction * 100).toPrecision(15));
 		return usageWindow(label, percent, duration, epochDate(headers[`${prefix}-reset`]));
+	});
+}
+
+export function usageWindowsFromCodexEvent(value: unknown): UsageWindow[] {
+	const event = object(value);
+	if (event?.type !== "codex.rate_limits") return [];
+	const windows = object(event.rate_limits);
+	return (["primary", "secondary"] as const).flatMap((key) => {
+		const window = object(windows?.[key]);
+		const minutes = number(window?.window_minutes);
+		const seconds = minutes === undefined ? undefined : minutes * 60;
+		return usageWindow(
+			codexWindowLabel(key, seconds),
+			number(window?.used_percent),
+			seconds,
+			epochDate(window?.reset_at),
+		);
+	});
+}
+
+function requestResetTime(value: string | undefined, now: number): string | undefined {
+	if (!value) return undefined;
+	const duration = /([0-9]+(?:\.[0-9]+)?)(ms|s|m|h|d)/gy;
+	const units: Record<string, number> = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 };
+	let ms = 0;
+	while (duration.lastIndex < value.length) {
+		const part = duration.exec(value);
+		if (!part) return undefined;
+		ms += Number(part[1]) * units[part[2]!]!;
+	}
+	return isoDate(now + Math.ceil(ms));
+}
+
+export function requestRateLimitsFromHeaders(headers: Record<string, string>, now: number): RequestRateLimit[] {
+	return (["requests", "tokens"] as const).flatMap((kind) => {
+		const limit = number(headers[`x-ratelimit-limit-${kind}`]);
+		const remaining = number(headers[`x-ratelimit-remaining-${kind}`]);
+		if (limit === undefined && remaining === undefined) return [];
+		const resetsAt = requestResetTime(headers[`x-ratelimit-reset-${kind}`], now);
+		return [
+			{
+				kind,
+				...(limit === undefined ? {} : { limit }),
+				...(remaining === undefined ? {} : { remaining }),
+				...(resetsAt === undefined ? {} : { resetsAt }),
+			},
+		];
 	});
 }

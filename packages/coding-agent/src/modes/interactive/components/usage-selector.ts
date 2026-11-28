@@ -9,7 +9,12 @@ import {
 } from "@bastani/atomic-tui";
 import { type AccountUsage, type UsageRow, usageReason } from "../../../core/subscription-usage.js";
 import type { UsageWindow } from "../../../core/subscription-usage-endpoints.js";
-import { usageExtras, usageResetLabel, usageWindowLabel } from "../../../core/subscription-usage-format.js";
+import {
+	usageExtras,
+	usageObservationLabel,
+	usageResetLabel,
+	usageWindowLabel,
+} from "../../../core/subscription-usage-format.js";
 import { theme } from "../theme/theme.js";
 import { DynamicBorder } from "./dynamic-border.js";
 
@@ -144,8 +149,9 @@ export class UsageSelector implements Component {
 				if (row.status === "loading") add(theme.fg("muted", "Loading usage…"));
 				else if (row.status === "ready") {
 					if (row.source === "recent_response") add(theme.fg("muted", `From a recent response. ${row.message}`));
+					if (row.source === "last_request") add(theme.fg("muted", usageObservationLabel(row)));
 					for (const window of row.windows) body.push(...windowLines(window, inner, labelWidth, now));
-					for (const extra of usageExtras(row)) add(theme.fg("muted", extra));
+					for (const extra of usageExtras(row, now)) add(theme.fg("muted", extra));
 				} else add(theme.fg(row.status === "failed" ? "error" : "muted", row.message));
 			}
 		}

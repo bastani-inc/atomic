@@ -15,6 +15,7 @@ import {
 	type UsageUnavailable,
 } from "./subscription-usage-endpoints.js";
 import {
+	observedOpenAiDirectUsage,
 	observedSubscriptionUsage,
 	subscriptionBearer,
 	subscriptionCredentialKey,
@@ -22,8 +23,10 @@ import {
 
 const USAGE_TIMEOUT_MS = 5_000;
 const CACHE_MS = 60_000;
-const usageProviders: Readonly<Partial<Record<string, SubscriptionProvider>>> = {
+type UsageProvider = SubscriptionProvider | "openai-direct";
+const usageProviders: Readonly<Partial<Record<string, UsageProvider>>> = {
 	anthropic: "claude",
+	openai: "openai-direct",
 	"openai-codex": "codex",
 	xai: "xai",
 	"github-copilot": "copilot",
@@ -31,7 +34,7 @@ const usageProviders: Readonly<Partial<Record<string, SubscriptionProvider>>> = 
 	openrouter: "openrouter",
 };
 
-type UnavailableReason = UsageUnavailable | "api_key" | "unsupported" | "offline" | "not_signed_in";
+type UnavailableReason = UsageUnavailable | "api_key" | "unsupported" | "offline" | "not_signed_in" | "not_observed";
 export type SubscriptionUsageReason = UnavailableReason | UsageFailure;
 
 export interface UsageAccount {
@@ -44,6 +47,7 @@ export type AccountUsage = UsageAccount &
 	(
 		| ({ status: "ready"; source: "live" } & UsageDetails)
 		| ({ status: "ready"; source: "recent_response"; reason: UsageIssue; message: string } & UsageDetails)
+		| ({ status: "ready"; source: "last_request"; observedAt: string } & UsageDetails)
 		| { status: "unavailable"; reason: UnavailableReason; message: string }
 		| { status: "failed"; reason: UsageFailure; message: string }
 	);
@@ -72,7 +76,7 @@ function accountType(
 	runtime: ModelRuntime,
 	provider: string,
 	refresh = true,
-): { account: UsageAccount; kind?: SubscriptionProvider; reason?: UnavailableReason } {
+): { account: UsageAccount; kind?: UsageProvider; reason?: UnavailableReason } {
 	const account = { provider, name: runtime.getProvider(provider)?.name ?? provider, current: false };
 	const status = runtime.getProviderAuthStatus(provider, { refresh });
 	const source = runtime.getBuiltinAccountProvider(provider);
@@ -140,9 +144,33 @@ export async function loadAccountUsage(
 		const unavailable = reason ?? "unsupported";
 		return { ...account, status: "unavailable", reason: unavailable, message: usageReason[unavailable] };
 	}
+	const stored = runtime.getCredentialSnapshot(provider);
+	if (kind === "openai-direct") {
+		try {
+			const credential =
+				stored ??
+				(await runtime[readSubscriptionCredential](
+					provider,
+					options.signal ?? AbortSignal.timeout(USAGE_TIMEOUT_MS),
+				));
+			options.signal?.throwIfAborted();
+			const observation =
+				credential?.type === "oauth" ? observedOpenAiDirectUsage(provider, credential.access) : undefined;
+			return observation
+				? { ...account, status: "ready", source: "last_request", ...observation }
+				: { ...account, status: "unavailable", reason: "not_observed", message: usageReason.not_observed };
+		} catch {
+			options.signal?.throwIfAborted();
+			return {
+				...account,
+				status: "failed",
+				reason: "request_failed",
+				message: "Could not read local account details.",
+			};
+		}
+	}
 	if (isOfflineModeEnabled())
 		return { ...account, status: "unavailable", reason: "offline", message: usageReason.offline };
-	const stored = runtime.getCredentialSnapshot(provider);
 	let key = stored?.type === "oauth" ? subscriptionCredentialKey(kind, stored.access) : undefined;
 	let result: UsageFetchResult;
 	try {
@@ -237,6 +265,7 @@ export const usageReason: Record<SubscriptionUsageReason, string> = {
 	api_key: "API key: billed per token.",
 	unsupported: "This provider does not report subscription usage.",
 	not_signed_in: "No account is signed in for this provider.",
+	not_observed: "No usage observed yet; usage appears after the next request.",
 	offline: "Usage checks are off in offline mode.",
 	no_subscription: "This account does not report subscription usage.",
 	needs_profile_scope: "This login lacks usage access (user:profile). Sign in to Claude again without a setup token.",

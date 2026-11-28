@@ -1055,7 +1055,10 @@ export type {
 	SubscriptionUsageReport,
 } from "./core/subscription-usage.js";
 // SDK for programmatic usage
-export type { UsageWindow as SubscriptionUsageWindow } from "./core/subscription-usage-endpoints.js";
+export type {
+	RequestRateLimit as SubscriptionUsageRequestLimit,
+	UsageWindow as SubscriptionUsageWindow,
+} from "./core/subscription-usage-endpoints.js";
 export type { NormalizedBuildSystemPromptOptions } from "./core/system-prompt.ts";
 export {
 	deserializeToolDetachmentError,
