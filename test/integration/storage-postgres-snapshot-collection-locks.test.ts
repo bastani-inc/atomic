@@ -81,7 +81,8 @@ test.skipIf(postgresSkipReason !== undefined).each([false, true])(
 					{ id: "alongside", version: 4, cwd: "/repo", createdAt: "2026-01-01T00:00:00.000Z" },
 					[],
 				);
-				void writer.catch(() => {});
+				const writerWithinBudget = within(writer, "commit the waiting session write", MIN_WRITER_LOCK_BUDGET_MS);
+				void writerWithinBudget.catch(() => {});
 				await within(
 					waitForLock("mode = 'ShareLock'"),
 					"observe a writer waiting behind granted GC",
@@ -99,7 +100,7 @@ test.skipIf(postgresSkipReason !== undefined).each([false, true])(
 						orphan.hash,
 					]);
 				}
-				await within(writer, "commit the waiting session write", MIN_WRITER_LOCK_BUDGET_MS);
+				await writerWithinBudget;
 				assert.equal((await sessions.load("alongside")).header.id, "alongside");
 			} finally {
 				abort.abort();
