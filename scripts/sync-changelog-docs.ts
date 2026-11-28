@@ -7,24 +7,22 @@
  *   bun run scripts/sync-changelog-docs.ts           rewrite changelog.mdx
  *   bun run scripts/sync-changelog-docs.ts --check   fail when changelog.mdx is stale
  *
- * A release PR may change only CHANGELOG.md files (`publish-release.ts check-changelog-diff`),
- * so it can't carry the regenerated page. The page is regenerated after the release, in its
- * own docs PR (step 9 of .agents/skills/publish-release/SKILL.md). Until that PR lands the
- * page is exactly one release behind, which `--check` accepts. A page two releases behind,
- * or edited by hand, fails.
+ * The release PR carries the regenerated page alongside its source notes.
  */
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, posix, relative, sep } from "node:path";
 import {
 	type ChangelogEntry,
 	compareVersions,
 	getChangelogHighlights,
-	parseChangelog,
+	parseChangelogContent,
 } from "../packages/coding-agent/src/utils/changelog.js";
 
 const REPO_URL = "https://github.com/bastani-inc/atomic";
 const PACKAGE_DIR = "packages/coding-agent";
-const DOCS_DIR = `${PACKAGE_DIR}/docs`;
+export const DOCS_DIR = `${PACKAGE_DIR}/docs`;
+export const CHANGELOG_SOURCE_PATH = `${PACKAGE_DIR}/CHANGELOG.md`;
+export const CHANGELOG_PAGE_PATH = `${DOCS_DIR}/changelog.mdx`;
 const MONTHS = [
 	"January",
 	"February",
@@ -49,7 +47,7 @@ description: "What's new in Atomic"
   Generated from packages/coding-agent/CHANGELOG.md by scripts/sync-changelog-docs.ts. Don't edit it by hand.
   Every stable release is listed, newest first. Prereleases are listed only for versions newer than the
   newest stable release, so 1.2.0-alpha.N entries show until 1.2.0 ships and then drop out.
-  After each release, the publish-release skill regenerates this page in its own docs PR.
+  The publish-release skill regenerates this page as part of preparing the release PR.
 */}
 `;
 
@@ -146,56 +144,46 @@ export function renderChangelogPage(entries: readonly ChangelogEntry[], docPages
 	return `${HEADER}\n${blocks.join("\n")}`;
 }
 
-/**
- * `current` when the page matches CHANGELOG.md; `behind` when it only lacks the newest release,
- * which the post-release docs PR adds; `stale` otherwise.
- */
-export function checkChangelogPage(
-	page: string,
-	entries: readonly ChangelogEntry[],
-	docPages: ReadonlySet<string>,
-): { status: "current" | "behind" | "stale"; message: string } {
-	const fix = "Run `bun run scripts/sync-changelog-docs.ts` and commit packages/coding-agent/docs/changelog.mdx.";
-	if (page === renderChangelogPage(entries, docPages))
-		return { status: "current", message: "changelog.mdx matches CHANGELOG.md." };
-	const [newest, ...older] = atomicReleases(entries);
-	if (newest && page === renderChangelogPage(older, docPages))
-		return {
-			status: "behind",
-			message: `changelog.mdx doesn't show ${newest.version} yet. The post-release docs PR adds it. ${fix}`,
-		};
-	return {
-		status: "stale",
-		message: `changelog.mdx doesn't match CHANGELOG.md: it was edited by hand, or it is more than one release behind. ${fix}`,
-	};
+/** Render from the source and regular docs files of a checkout, index, or committed tree. */
+export function renderChangelogForPaths(markdown: string, paths: readonly string[]): string {
+	const docPages = new Set(
+		paths
+			.filter((path) => path.startsWith(`${DOCS_DIR}/`) && /\.mdx?$/u.test(path))
+			.map((path) => path.slice(DOCS_DIR.length + 1).replace(/\.mdx?$/u, "")),
+	);
+	return renderChangelogPage(parseChangelogContent(markdown.replaceAll("\r\n", "\n")), docPages);
 }
 
-function docPageSlugs(repoRoot: string): Set<string> {
-	const docsRoot = join(repoRoot, DOCS_DIR);
-	return new Set(
-		readdirSync(docsRoot, { recursive: true, encoding: "utf8" })
-			.filter((file) => /\.mdx?$/u.test(file))
-			.map((file) =>
-				file
-					.split(sep)
-					.join("/")
-					.replace(/\.mdx?$/u, ""),
-			),
+function renderChangelogFromCheckout(repoRoot: string): string {
+	const docs = readdirSync(join(repoRoot, DOCS_DIR), { recursive: true, withFileTypes: true });
+	const paths = docs
+		.filter((file) => file.isFile())
+		.map((file) => relative(repoRoot, join(file.parentPath, file.name)).split(sep).join("/"));
+	return renderChangelogForPaths(readFileSync(join(repoRoot, CHANGELOG_SOURCE_PATH), "utf8"), paths);
+}
+
+export function hasGeneratedChangelogPage(repoRoot: string): boolean {
+	const pagePath = join(repoRoot, CHANGELOG_PAGE_PATH);
+	return (
+		lstatSync(pagePath, { throwIfNoEntry: false })?.isFile() === true &&
+		readFileSync(pagePath).equals(Buffer.from(renderChangelogFromCheckout(repoRoot)))
 	);
 }
 
 function main(args: readonly string[]): number {
 	const repoRoot = join(import.meta.dirname, "..");
-	const pagePath = join(repoRoot, DOCS_DIR, "changelog.mdx");
-	const entries = parseChangelog(join(repoRoot, PACKAGE_DIR, "CHANGELOG.md"));
-	const docPages = docPageSlugs(repoRoot);
 	if (args.includes("--check")) {
-		const { status, message } = checkChangelogPage(readFileSync(pagePath, "utf8"), entries, docPages);
-		(status === "stale" ? console.error : console.log)(message);
-		return status === "stale" ? 1 : 0;
+		if (hasGeneratedChangelogPage(repoRoot)) {
+			console.log("changelog.mdx matches CHANGELOG.md.");
+			return 0;
+		}
+		console.error(
+			`changelog.mdx is missing or stale. Run \`bun run scripts/sync-changelog-docs.ts\` and commit ${CHANGELOG_PAGE_PATH}.`,
+		);
+		return 1;
 	}
-	writeFileSync(pagePath, renderChangelogPage(entries, docPages));
-	console.log(`Wrote ${relative(repoRoot, pagePath)}.`);
+	writeFileSync(join(repoRoot, CHANGELOG_PAGE_PATH), renderChangelogFromCheckout(repoRoot));
+	console.log(`Wrote ${CHANGELOG_PAGE_PATH}.`);
 	return 0;
 }
 
