@@ -146,7 +146,7 @@ with an unclear result, reset, force-push, move a tag, or dispatch a duplicate p
 
 ## CI
 
-- Run one job per suite and covered OS (plus the Node.js floor jobs) so each PR uses fewer shared Namespace runners.
+- Run one job per suite and covered OS so each PR uses fewer shared Namespace runners.
   Keep Windows coverage, per-job timeouts, and the required `test (all platforms)` gate in `.github/workflows/test.yml`.
   See [the CI guide](docs/ci.md#tests) for local commands and timeout sizing.
 - Keep the jobs in `test.yml` and `codeql.yml` on Restricted `namespace-profile-atomic-ci-*` profiles.
