@@ -2,9 +2,11 @@
 
 ## [Unreleased]
 
+## [0.10.19-alpha.1] - 2026-11-28
+
 ### Breaking Changes
 
-- Atomic renamed the bundled `workflow-files` skill to `workflow`. Replace `/skill:workflow-files` with `/skill:workflow` in saved prompts. Use `skill://workflow` in skill links and `workflow` in subagent skill lists ([#6854](https://github.com/bastani-inc/atomic/pull/6854)).
+- Atomic renamed the bundled `workflow-files` skill to `workflow`. The old name no longer works. Replace `/skill:workflow-files` with `/skill:workflow` in saved prompts. Use `skill://workflow` in skill links and `workflow` in subagent skill lists ([#6854](https://github.com/bastani-inc/atomic/pull/6854)).
 
 ### Changed
 
