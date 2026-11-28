@@ -20,7 +20,7 @@ Usage windows vary by plan. An account may have a short window, a weekly window,
 | Sign-in | What you can see |
 | --- | --- |
 | **OpenAI Codex** (`openai-codex`) | The short and weekly windows, extra model limits, plan, usage credits, and reset credits when reported. |
-| **Anthropic Claude** (`anthropic`) | The five-hour and weekly windows, model-specific weekly windows such as Sonnet and Opus, and whether extra usage is on. Anthropic can bill third-party harness activity separately from included Claude plan limits. |
+| **Anthropic Claude** (`anthropic`) | The five-hour and weekly windows, model-specific weekly windows such as Sonnet and Opus, and whether extra usage is on. Anthropic can bill use from tools like Atomic separately from what the Claude plan includes. |
 | **Grok** (`xai`) | Weekly credits, per-product use, and monthly use on accounts with monthly billing. |
 | **GitHub Copilot** (`github-copilot`) | Premium requests, chat, and completions if your plan reports them. Some of these may be unlimited. |
 | **Kimi Code** (`kimi-coding`) | The short and longer limits Kimi reports for your plan, including separate code use when available. |
@@ -30,15 +30,30 @@ Usage windows vary by plan. An account may have a short window, a weekly window,
 
 ### If an account has no usage numbers
 
-- **API key:** The account is billed for API use, not metered against a subscription window. Check its billing dashboard instead.
-- **Claude login lacks usage access:** Setup tokens can run models without permission to read usage. Use `/login anthropic` or `atomic auth login anthropic` and complete the Claude sign-in flow instead of pasting a setup token. If you supplied the setup token as an environment variable, remove it when switching to the full sign-in.
-- **No usage observed yet:** Send a normal prompt with that ChatGPT sign-in, then reopen `/usage` or press `r`. Atomic does not make a separate request for this login. These figures stay in the running session or SDK process; `atomic usage` starts a new process, so use the session’s RPC if you need its last observed figures.
-- **Sign in again:** The provider did not accept the saved login. Use `/login` in Atomic or `atomic auth login <provider>` in a terminal.
-- **Timed out or could not read usage:** Press `r` to retry. If Atomic has figures from a recent model response for that account, it shows them as estimates instead. Other accounts can still show their usage. Offline mode skips usage requests.
+Read the message below the account name. If a provider’s check fails, other accounts can still show their usage. Where possible, Atomic shows figures from a recent reply and marks them as older.
+
+| What the report says | What it means and what to do |
+| --- | --- |
+| API key (`api_key`) | You pay for API use instead of using a subscription allowance. Check the provider’s billing dashboard. |
+| No subscription figures (`unsupported`, `no_subscription`) | That provider or account does not make plan figures available to Atomic. Check its own usage page. |
+| Not signed in (`not_signed_in`) or sign in again (`sign_in_again`) | There’s no saved sign-in for this account, or the provider rejected it. Use `/login` or `atomic auth login <provider>`. |
+| Claude login lacks usage access (`needs_profile_scope`) | A setup token can run models but can’t read usage. Use `/login anthropic` or `atomic auth login anthropic` and complete the full Claude sign-in instead. If you set a setup token in your environment, remove it when switching. |
+| No access (`forbidden`) | The provider did not grant this login permission to read its usage. Check the account’s permissions or its usage page. |
+| No usage observed yet (`not_observed`) | Send a normal prompt with that ChatGPT sign-in, then reopen `/usage` or press `r`. The standalone CLI can’t read figures from an open session’s last reply; use RPC to check that session from a script. |
+| Offline (`offline`) | Atomic did not contact the provider. Turn off offline mode and try again if you want a live check. |
+| Too many checks (`rate_limited`) | Wait a little before trying again. |
+| Timeout, connection, or provider error (`timeout`, `request_failed`, `http_error`, `malformed`) | The provider was unreachable, too slow, or returned a report Atomic could not read. Press `r` to retry; if it persists, check the provider’s own usage page. |
 
 ## Check from a script
 
-Run `atomic usage` for a plain-text report, or `atomic usage --json` for one JSON object on stdout. Neither starts a chat. A successful report can contain unavailable accounts or accounts that failed to load, so check `status` on each account. An RPC client can send `{"type":"get_usage"}` to read the same report from its open session.
+Use the text report in a terminal and the JSON report in scripts. Neither starts a chat.
+
+```bash
+atomic usage
+atomic usage --json
+```
+
+`--json` prints one JSON object. A successful report can contain unavailable accounts or accounts that failed to load, so check `status` on each account. An RPC client can send `{"type":"get_usage"}` to read the same report from its open session.
 
 ```json
 {
@@ -50,7 +65,8 @@ Run `atomic usage` for a plain-text report, or `atomic usage --json` for one JSO
       "status": "ready",
       "source": "live",
       "windows": [
-        { "label": "Session", "usedPercent": 42.5, "durationSeconds": 18000, "resetsAt": "2026-11-28T16:30:00.000Z" }
+        { "label": "Session", "usedPercent": 42.5, "durationSeconds": 18000, "resetsAt": "2026-11-28T16:30:00.000Z" },
+        { "label": "Weekly", "usedPercent": 87, "durationSeconds": 604800, "resetsAt": "2026-11-30T17:16:00.000Z" }
       ],
       "resetCredits": 1
     },
@@ -78,11 +94,12 @@ Run `atomic usage` for a plain-text report, or `atomic usage --json` for one JSO
 | `source`, `observedAt` | On `ready`, `live` means the provider’s usage service supplied the data (possibly cached briefly); `recent_response` means Atomic fell back to a recent model response; `last_request` means the data came from an ordinary model response without a separate usage request. `observedAt` is present for `last_request` and records when Atomic saw the data (ISO 8601 UTC). |
 | `windows` | On `ready`, a list of reported limits, possibly empty. Each window has a `label`, exact numeric `usedPercent` (0 means unused, 100 means full, and a provider may report more than 100), `durationSeconds`, and an ISO 8601 `resetsAt` in UTC. Unknown lengths and resets are `null`. Missing windows are not added to the list. |
 | `rateLimits` | Optional limits from the last OpenAI API request, distinct from subscription windows. Each entry says whether it covers `requests` or `tokens` (`kind`), plus any `limit`, `remaining`, or `resetsAt` the provider reported. |
-| `plan`, `resetCredits`, `credits`, `extraUsage` | Optional. `plan` is the provider’s plan name. `resetCredits` is the count available, not the count spent. Ordinary usage `credits` may have `available`, `unlimited`, or `balance`. `extraUsage` has an `enabled` boolean and an optional `usedPercent`. |
-| `creditCap`, `unlimitedWindows` | Optional. `creditCap` has `limit` (`null` means no cap set), `remaining`, a `reset` cadence, and `dailyUsed`, `weeklyUsed`, or `monthlyUsed` in USD. `unlimitedWindows` names any quota buckets the provider reports as unlimited. |
+| `plan`, `resetCredits` | Optional. The provider’s plan name and the number of reset credits still available. |
+| `credits`, `extraUsage` | Optional. `credits` describes ordinary usage credits: whether you have any (`available`), whether they’re unlimited (`unlimited`), and how many remain (`balance`). `extraUsage` says whether Claude’s paid extra use is on (`enabled`) and how much of it has been used (`usedPercent`), if known. |
+| `creditCap`, `unlimitedWindows` | Optional. The OpenRouter cap (`limit`, or `null` if uncapped), dollars left (`remaining`), how often it resets (`reset`), and dollars used this day, week, or month (`dailyUsed`, `weeklyUsed`, `monthlyUsed`). `unlimitedWindows` lists any limits the provider reports as unlimited. |
 | `reason`, `message` | On `unavailable`, `failed`, or `recent_response` results, a code for scripts and a plain explanation for people. |
 
-`unavailable` reason codes are `api_key`, `unsupported`, `not_signed_in`, `not_observed`, `offline`, `no_subscription`, `needs_profile_scope`, `sign_in_again`, and `forbidden`. A failed check uses `rate_limited`, `timeout`, `malformed`, `http_error`, or `request_failed`. A fallback carries the reason the direct check did not provide figures.
+The [account message table](#if-an-account-has-no-usage-numbers) explains the codes. If Atomic shows figures from a recent reply, `reason` still explains why the latest check did not return figures.
 
 ## Check from the SDK
 
