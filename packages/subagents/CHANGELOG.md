@@ -2,9 +2,11 @@
 
 ## [Unreleased]
 
-### Changed
+### Breaking Changes
 
-- Use `/skill:workflow` to organize multi-step work, save a repeatable procedure, or convert an older workflow file or removed built-in. The previous `/skill:workflow-files` command still works.
+- The bundled `workflow-files` skill was renamed to `workflow`. The old name no longer works; use `/skill:workflow` to organize multi-step work or convert an older workflow.
+
+### Changed
 - Updated the bundled `agent-browser` skill pin to v0.45.0; its discovery instructions are unchanged. Updated `impeccable` to v4.11.1 with engine v0.1.31. Live previews stop waiting after repeated idle periods without losing queued choices, and setup no longer opens by asking you to sign in.
 
 ### Fixed

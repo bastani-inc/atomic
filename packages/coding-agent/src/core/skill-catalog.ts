@@ -40,8 +40,6 @@ export interface SkillCatalog {
 	modelSkills(): Skill[];
 }
 
-const LEGACY_WORKFLOW_SELECTORS = ["workflow-files", "workflow-files@builtin"];
-
 type CandidateDraft = {
 	id: string;
 	skill: Skill;
@@ -316,14 +314,6 @@ export function buildSkillCatalogWith(
 		}
 	}
 
-	// Keep the old bundled workflow selector working without listing the skill twice or shadowing a real old-name skill.
-	const workflow = groups.get("workflow")?.find(({ skill }) => skill.sourceInfo.configurationOrigin === "bundled");
-	if (workflow) {
-		for (const selector of LEGACY_WORKFLOW_SELECTORS) {
-			if (!resolutions.has(selector)) resolutions.set(selector, [workflow]);
-		}
-	}
-
 	const candidates: SkillCandidate[] = drafts;
 	return {
 		candidates,
@@ -394,16 +384,12 @@ export async function expandSkillCommand(
 		return text;
 	}
 	const { skill, id } = resolution.candidate;
-	const name =
-		skill.name === "workflow" && LEGACY_WORKFLOW_SELECTORS.includes(selector)
-			? resolution.candidate.selector
-			: selector;
 
 	try {
 		const content = await readFile(skill.filePath, "utf-8");
 		const body = stripFrontmatter(content).trim();
-		const location = skillUri(name);
-		const skillBlock = `<skill name="${name}" location="${location}" candidate="${id}">\nReferences are relative to ${location}/.\n\n${body}\n</skill>`;
+		const location = skillUri(selector);
+		const skillBlock = `<skill name="${selector}" location="${location}" candidate="${id}">\nReferences are relative to ${location}/.\n\n${body}\n</skill>`;
 		return args ? `${skillBlock}\n\n${args}` : skillBlock;
 	} catch (err) {
 		onError({ path: skill.filePath, message: err instanceof Error ? err.message : String(err) });

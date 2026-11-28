@@ -11,7 +11,7 @@ import {
 	setExtensionRuntimeEventBus,
 } from "./extensions/loader.ts";
 import type { InlineExtension, LoadExtensionsResult, ProviderConfig } from "./extensions/types.ts";
-import type { LegacyWorkflowFiles } from "./legacy-workflow-files.js";
+import type { LegacyWorkflowFiles } from "./legacy-workflows.js";
 import type { McpServerContribution } from "./mcp-servers.ts";
 import { DefaultPackageManager, type PathMetadata } from "./package-manager.ts";
 import { registerHostStoragePackagesAsync } from "./package-manager-storage-adapters.js";
