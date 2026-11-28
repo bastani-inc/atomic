@@ -124,6 +124,15 @@ const FENCED_PATHS = {
 		conformance:
 			"many hosts open a new database at once: each schema is set up once, every host opens, and none waits in a lock queue (#6560)",
 	},
+	/** Snapshot reference writers and cleanup select the database's coordination mode in the transaction. */
+	"snapshot-epoch": {
+		fences: [
+			"shared epoch transition gate",
+			"legacy database key only in compatibility mode",
+			"domain key if required",
+		],
+		conformance: "an ordinary session writer commits while an older collector holds the old key (#6832)",
+	},
 	/** Snapshot cleanup backs off outside the transaction if either advisory lock is busy. */
 	"snapshot-collection": {
 		fences: [

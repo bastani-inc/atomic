@@ -12,9 +12,7 @@ import type {
 } from "../storage/database.js";
 import { dialectOf, type StorageDialect, type StorageJsonSource, type StorageTrigger } from "../storage/dialect.js";
 import { StorageTransientError, StorageWriteLockTimeoutError } from "../storage/errors.js";
-import { fencedPath } from "../storage/fenced-paths.js";
 import { applyStorageMigrations, ensureStorageSchema, withShortSchemaLockWaits } from "../storage/migrations.js";
-import { tryPostgresLocks } from "../storage/postgres-locks.js";
 import { renderStorageIdentifiers, storageMigrationTable, validateStoragePrefix } from "../storage/prefix.js";
 import { type StorageSchemaCatalog, schemaCatalogOf, withStorageSchemaCatalog } from "../storage/schema-catalog.js";
 import { queueSqliteSchemaSetup, type SqliteSchemaBatchContext } from "../storage/sqlite-open-batch.js";
@@ -35,6 +33,8 @@ import {
 	parentColumns,
 	snapshotEntryCondition,
 } from "./fork-snapshot-index.ts";
+import { snapshotEpochActive, snapshotEpochTransaction, snapshotReferenceTransaction } from "./snapshot-epoch.ts";
+import { changeSnapshotEpoch, snapshotSourceObjects } from "./snapshot-epoch-migration.ts";
 import type { SnapshotBlob, SnapshotBlobStore, WorktreeSnapshot } from "./types.ts";
 
 /** A trigger or view, by its exact name. */
@@ -1864,8 +1864,9 @@ async function readSourceStates(
 		: [];
 	const holds = (checks: readonly { readonly trigger: string; readonly text: string }[]) =>
 		checks.length === 0 ? "NULL" : `CASE ${checks.map(() => "WHEN name = ? THEN instr(sql, ?) > 0").join(" ")} END`;
-	const objects =
-		signatures.length + markers.length === 0
+	const objects = !sqlite
+		? snapshotSourceObjects(dialect.schemaObjects(names))
+		: signatures.length + markers.length === 0
 			? dialect.schemaObjects(names)
 			: {
 					sql: `SELECT name, ${holds(signatures)} AS signed, ${holds(markers)} AS marked FROM sqlite_schema WHERE name IN (${names.map(() => "?").join(", ")})`,
@@ -2001,6 +2002,43 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 		this.sources = sources;
 		this.forkSegments = forkSegments;
 		this.table = tables.blobs;
+	}
+
+	/** Explicit owner operation; automatic cleanup never changes the compatibility mode. */
+	async setRecordCoordination(active: boolean, minimumVersion: string): Promise<boolean> {
+		if (this.dialect.name !== "postgres")
+			throw new Error("Snapshot cleanup coordination is only configurable for PostgreSQL.");
+		if ((await snapshotEpochActive(this.database, this.table)) === active) return false;
+		if (active) {
+			await this.completeIndex();
+			await this.stampLegacyAges({});
+		}
+		const entries = this.sources.find((source) => source.name === "session-entries")!.table;
+		return changeSnapshotEpoch(
+			this.database,
+			{
+				tables: this.tables,
+				entries,
+				forkSegments: this.forkSegments,
+				formerSources: this.sources.filter(({ table }) => table !== entries).map(({ table }) => table),
+				sessionHeads: this.sessionHeads(
+					"session_id IN (SELECT value FROM jsonb_array_elements_text(touched_sessions))",
+				),
+			},
+			active,
+			async (tx) => {
+				const states = await readSourceStates(tx, this.dialect, this.tables, this.sources);
+				if (!states.every(({ installed, backfilled }) => installed && backfilled))
+					throw new Error("Snapshot references changed during the switch; rerun the snapshot cleanup migration.");
+				if (
+					await tx.get(
+						`SELECT 1 FROM ${this.table} WHERE created_at = 0 OR (chunks = 0 AND length(data) > ${SNAPSHOT_BLOB_CHUNK_BYTES}) LIMIT 1`,
+					)
+				)
+					throw new Error("Legacy snapshots changed during the switch; rerun the snapshot cleanup migration.");
+			},
+			minimumVersion,
+		);
 	}
 
 	/** Which table this store collects, for telling stores of one database and prefix apart from others. */
@@ -2436,28 +2474,38 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 			}
 			statements.push({ sql: header, params: [hash, data.byteLength, new Uint8Array(), chunks] });
 		}
-		if (!chunked && this.database.batch) {
+		if (!chunked && this.dialect.name !== "postgres" && this.database.batch) {
 			await this.database.batch(statements);
 			return;
 		}
 		const lead = statements.length < MAX_SEQUENCE_REQUEST_STATEMENTS && totalBytes <= SNAPSHOT_BLOB_CHUNK_BYTES;
-		await this.database.transaction(
+		// Chunk inserts read the header before the upsert. Lock it first, in a separate READ COMMITTED statement, so
+		// a put that waits for a collector deleting the old copy also sees that deletion when deciding to insert bytes.
+		const locked =
+			chunked && this.dialect.name === "postgres"
+				? {
+						sql: `SELECT hash FROM ${this.table} WHERE hash IN (SELECT value FROM ${this.dialect.jsonValues("?")})
+				ORDER BY hash${this.dialect.byteOrderCollation} FOR NO KEY UPDATE`,
+						params: [JSON.stringify(blobs.map(({ hash }) => hash))],
+					}
+				: undefined;
+		await snapshotReferenceTransaction(
+			this.database,
+			this.table,
 			async (transaction) => {
+				if (locked !== undefined) await transaction.all(locked.sql, ...locked.params);
 				// On a pipelined connection the statements go out with the commit: one round trip after the locks.
 				if (transactionFinisher(transaction)?.(statements) === true) return;
 				for (const statement of statements) await transaction.run(statement.sql, ...statement.params);
 			},
-			this.blobWrite(lead ? statements : undefined, lead),
+			this.blobWrite(lead ? statements : locked === undefined ? undefined : [locked], lead),
 		);
 	}
 
 	/**
-	 * How a put or a refresh of this table's blobs runs: a serial transaction of the blob table's own domain (#6560). On
-	 * PostgreSQL it holds the database-wide lock shared, so it waits for and excludes collection, whose writes hold that
-	 * lock exclusively, and the blob writers of this table exclude one another, but session writes, which hold the
-	 * database-wide lock shared with their session's domain, run beside it. Rows it writes again (`created_at`) are locked
-	 * in hash order, as an append's check of the blobs it records locks them (`missingBlob`), so neither waits on the
-	 * other in a cycle. Its callback only uses the transaction, so a transient failure runs it again.
+	 * A put or refresh retains the blob writer's domain and locks only its hashes, in hash order. In PostgreSQL
+	 * compatibility mode it also takes the legacy shared key; in record mode cleanup coordinates on the row locks
+	 * instead. Its callback only uses the transaction, so a transient failure runs it again.
 	 */
 	private blobWrite(leading?: readonly SqliteStatement[], leadingOnly = false): SqliteTransactionOptions {
 		return {
@@ -2501,7 +2549,7 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 		const params = [JSON.stringify(unique)];
 		const update = `UPDATE ${this.table} SET created_at = ${this.dialect.nowSeconds} WHERE ${requested} AND created_at > 0`;
 		const present = `SELECT hash FROM ${this.table} WHERE ${requested}`;
-		if (this.database.batch) {
+		if (this.dialect.name !== "postgres" && this.database.batch) {
 			const [, rows] = await this.database.batch([
 				{ sql: update, params },
 				{ sql: present, params },
@@ -2514,7 +2562,9 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 			sql: `${present} ORDER BY hash${this.dialect.byteOrderCollation}${this.dialect.lockClause("update")}`,
 			params,
 		};
-		return this.database.transaction(
+		return snapshotReferenceTransaction(
+			this.database,
+			this.table,
 			async (transaction) => {
 				const rows = await transaction.all(locked.sql, ...locked.params);
 				if (transactionFinisher(transaction)?.([{ sql: update, params }]) !== true)
@@ -2680,7 +2730,9 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 				readOnly: true,
 				retryTransientFailures: true,
 				leading: [
-					...(present === undefined ? [this.dialect.schemaObjects([...names, ...(also?.names ?? [])])] : []),
+					...(present === undefined
+						? [snapshotSourceObjects(this.dialect.schemaObjects([...names, ...(also?.names ?? [])]))]
+						: []),
 					sourceProgressRead(this.tables),
 				],
 			},
@@ -2735,10 +2787,11 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 		const t = this.tables;
 		const row = this.dialect.rowOrder();
 		const withholds = withholdsVersion(this.dialect, source);
-		return this.write(pace, async (transaction) => {
+		return this.write(pace, async (transaction, recordMode) => {
 			if (holder !== undefined) await this.renewClaim(transaction, holder);
 			const [state] = await readSourceStates(transaction, this.dialect, t, [source]);
 			if (state === undefined || state.backfilled) return true;
+			if (recordMode) this.refuseRecordModeRepair();
 			if (state.foreign) {
 				// A build before 0.9.88 installed its own triggers since the loop read the states: the source is installed again
 				// in this transaction, its old rows removed, as at the start of a collection. Left as it is, that build could
@@ -2931,7 +2984,8 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 				continue;
 			}
 			if (page.length < SNAPSHOT_COLLECTION_BATCH) {
-				await this.stampLegacyAges(options);
+				if (this.dialect.name !== "postgres" || !(await snapshotEpochActive(this.database, this.table)))
+					await this.stampLegacyAges(options);
 				await this.moveChunksToRowTable(options);
 				return deleted;
 			}
@@ -2992,11 +3046,8 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 	 * since, is kept; the next collection walks that session. Nothing in the transaction waits for a turn of the event
 	 * loop (#5530).
 	 *
-	 * It runs as a whole-database transaction on purpose, so no other write runs beside it. With only the blob table's
-	 * lock it would not be safe: it decides which blobs sessions still use in one statement and deletes in the next. A
-	 * session write that records a blob meanwhile holds the blob's row only until it commits its reference; the delete
-	 * waits for it, then goes ahead without looking at the references again, and removes a blob a session has just
-	 * recorded. The same goes for the references retaining runs and carried work write.
+	 * In record mode, lock existing candidate blobs before starting the retention recheck. The recheck must be a
+	 * separate READ COMMITTED command: neither EvalPlanQual nor SKIP LOCKED refreshes a DELETE's join snapshot.
 	 */
 	private deleteUnretained(
 		batch: SweepDeleteBatch,
@@ -3004,7 +3055,7 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 		options: SnapshotSweepOptions,
 	): Promise<string[] | undefined> {
 		const t = this.tables;
-		return this.write(options.pace, async (transaction) => {
+		return this.write(options.pace, async (transaction, recordMode) => {
 			const found = new Set<string>();
 			const states = await readSourceStates(transaction, this.dialect, this.tables, this.sources, false, undefined, {
 				names: [this.forkSegments],
@@ -3012,8 +3063,17 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 			});
 			if (!states.every((state) => state.installed && state.backfilled)) return undefined;
 			if (options.holder !== undefined) await this.renewClaim(transaction, options.holder);
-			const kept = this.keptBySessions(batch, found.has(this.forkSegments));
 			let unretained = batch.hashes;
+			if (recordMode) {
+				const locked = await transaction.all<SqliteRow & { hash: string }>(
+					`SELECT hash FROM ${t.blobs} WHERE hash IN (SELECT value FROM ${this.dialect.jsonValues("?")})
+					ORDER BY hash${this.dialect.byteOrderCollation} FOR UPDATE SKIP LOCKED`,
+					JSON.stringify(unretained),
+				);
+				unretained = locked.map(({ hash }) => hash);
+				if (unretained.length === 0) return [];
+			}
+			const kept = this.keptBySessions({ ...batch, hashes: unretained }, found.has(this.forkSegments));
 			// Keep the recheck and delete in one server call on PostgreSQL, to shorten the exclusive hold.
 			const inDelete = this.dialect.name === "postgres";
 			if (!inDelete) {
@@ -3172,7 +3232,8 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 	/** Stamps the blobs `hashes` name that still have an unknown age, in their rows, in one write transaction. */
 	private async stampInRows(hashes: readonly string[], options: SnapshotIndexOptions): Promise<void> {
 		options.signal?.throwIfAborted();
-		await this.write(options.pace, async (transaction) => {
+		await this.write(options.pace, async (transaction, recordMode) => {
+			if (recordMode) return;
 			if (options.holder !== undefined) await this.renewClaim(transaction, options.holder);
 			await transaction.run(
 				`UPDATE ${this.table} SET created_at = ${this.dialect.nowSeconds} WHERE hash IN (SELECT value FROM ${this.dialect.jsonValues("?")}) AND created_at = 0`,
@@ -3204,7 +3265,8 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 		const perTransaction = SNAPSHOT_LEGACY_STAMP_BYTES / SNAPSHOT_BLOB_CHUNK_BYTES;
 		for (let first = 0; first < chunks; first += perTransaction) {
 			options.signal?.throwIfAborted();
-			const pending = await this.write(options.pace, async (transaction) => {
+			const pending = await this.write(options.pace, async (transaction, recordMode) => {
+				if (recordMode) return false;
 				if (options.holder !== undefined) await this.renewClaim(transaction, options.holder);
 				if (!(await transaction.get(`SELECT 1 FROM ${t.blobs} WHERE ${unmoved}`, hash))) {
 					await this.dropStrayChunks(transaction, [hash]);
@@ -3224,7 +3286,8 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 			if (!pending) return;
 		}
 		options.signal?.throwIfAborted();
-		await this.write(options.pace, async (transaction) => {
+		await this.write(options.pace, async (transaction, recordMode) => {
+			if (recordMode) return;
 			if (options.holder !== undefined) await this.renewClaim(transaction, options.holder);
 			const { changes } = await transaction.run(
 				`UPDATE ${t.blobs} SET data = ?, chunks = ?, created_at = CASE WHEN created_at = 0 THEN ${this.dialect.nowSeconds} ELSE created_at END WHERE ${unmoved} AND (SELECT count(*) FROM ${t.blobChunks} WHERE hash = ?) = ?`,
@@ -3618,6 +3681,8 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 		table: string,
 		setup: () => Promise<void>,
 	): Promise<void> {
+		if (this.dialect.name === "postgres" && (await snapshotEpochActive(transaction, this.table)))
+			this.refuseRecordModeRepair();
 		if (pace === undefined || this.dialect.name !== "postgres")
 			return withShortSchemaLockWaits(transaction, this.dialect, setup);
 		// Dropping the old trigger can need ACCESS EXCLUSIVE. If a reader has the table, fail this transaction and
@@ -3626,60 +3691,53 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 		await setup();
 	}
 
+	private refuseRecordModeRepair(): never {
+		throw new Error(
+			"The worktree snapshot index needs repair. Disable faster snapshot cleanup with `atomic storage migrate --snapshot-cleanup disable`, then run storage migration again.",
+		);
+	}
+
 	/** Waits between two batches: on `pace` in the background, otherwise until the event loop has run once. */
 	private betweenBatches(pace: BackgroundCollectionPace | undefined): Promise<void> {
 		return pace === undefined ? yieldToEventLoop() : pace.wait(0);
 	}
 
 	/**
-	 * Background PostgreSQL batches try their advisory locks without joining the queue. A queued exclusive request
-	 * would stop subsequent session writes even before the collector got the lock. Retain the legacy key for data
-	 * batches: older writers, fork publication and changes to snapshot reachability are not all fenced by blob rows.
-	 * Claim bookkeeping uses the database lock shared (compatible with ordinary writers) and its own domain exclusively.
-	 * SQLite uses its existing no-wait writer admission. Retry only outside the transaction, with jitter.
+	 * Background PostgreSQL batches try their advisory locks without joining a queue. In compatibility mode that
+	 * includes the legacy key. After the switch, only other collectors share its advisory scope. SQLite uses its
+	 * existing no-wait writer admission. Retry outside the transaction, with jitter.
 	 */
 	private async write<T>(
 		pace: BackgroundCollectionPace | undefined,
-		body: (transaction: SqliteExecutor) => Promise<T>,
+		body: (transaction: SqliteExecutor, recordMode: boolean) => Promise<T>,
 		scope: "data" | "claim" = "data",
 	): Promise<T> {
-		if (pace === undefined) return this.database.transaction(body);
-		const lock =
-			this.dialect.name === "postgres"
-				? tryPostgresLocks([
-						{ scope: "atomic", inSchema: true, shared: scope === "claim" },
-						...(scope === "claim" ? [{ scope: this.tables.collection, inSchema: true }] : []),
-					])
+		const limits =
+			this.dialect.name === "postgres" && scope === "data" && pace !== undefined
+				? POSTGRES_COLLECTION_LIMITS
 				: undefined;
-		const limits = lock !== undefined && scope === "data" ? POSTGRES_COLLECTION_LIMITS : undefined;
-		const attempt =
-			lock === undefined
-				? body
-				: async (transaction: SqliteExecutor) => {
-						if (limits !== undefined) await transaction.get(limits.sql, ...limits.params);
-						const result = await transaction.get<SqliteRow & { won: number }>(lock.sql, ...lock.params);
-						if (Number(result?.won) !== 1) {
-							throw new StorageTransientError(this.database.descriptor, {
-								code: "lock-conflict",
-								outcome: "not-applied",
-								attempts: 1,
-							});
-						}
-						return body(transaction);
-					};
-		const transactionOptions: SqliteTransactionOptions =
-			lock === undefined
-				? { lockWaitMs: 0 }
-				: {
-						lockWaitMs: 0,
-						concurrency: { kind: "fenced", audit: fencedPath("snapshot-collection") },
-						leading: limits === undefined ? [lock] : [limits, lock],
-					};
+		const attempt = () =>
+			snapshotEpochTransaction(
+				this.database,
+				this.table,
+				{
+					kind: "collector",
+					claim: scope === "claim",
+					scope: this.tables.collection,
+					background: pace !== undefined,
+				},
+				async (transaction, recordMode) => {
+					if (limits !== undefined) await transaction.get(limits.sql, ...limits.params);
+					return body(transaction, recordMode);
+				},
+				pace === undefined ? {} : { lockWaitMs: 0, ...(limits === undefined ? {} : { leading: [limits] }) },
+			);
+		if (pace === undefined) return attempt();
 		let waited = 0;
 		for (let delay = SNAPSHOT_COLLECTION_LOCK_RETRY_FIRST_MS; ; ) {
 			pace.signal?.throwIfAborted();
 			try {
-				return await this.database.transaction(attempt, transactionOptions);
+				return await attempt();
 			} catch (error) {
 				const lockRefused =
 					error instanceof StorageWriteLockTimeoutError ||

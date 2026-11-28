@@ -10,6 +10,7 @@ import {
 	forkLinkWrites,
 	legacyForkLinksTriggerName,
 } from "../../worktree-snapshot/fork-snapshot-index.ts";
+import { snapshotEpochFunctionPrelude, snapshotReferenceTransaction } from "../../worktree-snapshot/snapshot-epoch.ts";
 import { ensureTableFillfactor, transactionFinisher } from "../added-exports.js";
 import {
 	MAX_SEQUENCE_REQUEST_STATEMENTS,
@@ -212,13 +213,13 @@ const SESSION_ROW_FILLFACTOR = 80;
  * newer body in place.
  */
 export const SESSION_APPEND_FUNCTION_DOMAIN = "session-append-function";
-const SESSION_APPEND_FUNCTION_REVISION = 1;
+const SESSION_APPEND_FUNCTION_REVISION = 2;
 /**
  * The session append function's name under the store's prefix. The version in the name is the function's contract:
  * its arguments and what it answers. A build that needs another contract creates a function of a new name beside
  * this one, which builds that call this one keep using.
  */
-const SESSION_APPEND_FUNCTION = "append_v1";
+const SESSION_APPEND_FUNCTION = "append_v2";
 /**
  * The most bytes of a chunked session blob one row holds. New blobs use a header row and rows of at most this size,
  * so their bound and returned values stay within it: libSQL servers cap a row and a bound value (sqld's default is
@@ -1515,10 +1516,15 @@ export class SqlSessionStore implements SessionStore {
 	 * since this store opened it, and what it writes then is not this build's to read or write (#5065).
 	 */
 	private transaction<T>(body: (tx: SqliteExecutor) => Promise<T>, options: SqliteTransactionOptions): Promise<T> {
-		return this.database.transaction(async (tx) => {
-			await this.assertReadableSchema(tx);
-			return body(tx);
-		}, this.checkedFirst(options));
+		return snapshotReferenceTransaction(
+			this.database,
+			this.blobTable.table,
+			async (tx) => {
+				await this.assertReadableSchema(tx);
+				return body(tx);
+			},
+			this.checkedFirst(options),
+		);
 	}
 
 	/**
@@ -1624,21 +1630,26 @@ export class SqlSessionStore implements SessionStore {
 		body: (tx: SqliteExecutor, checked: Promise<void>) => Promise<T>,
 		options: SqliteTransactionOptions,
 	): Promise<T> {
-		return this.database.transaction(async (tx) => {
-			if (sequenceRunner(tx) === undefined) {
-				await this.assertReadableSchema(tx);
-				return body(tx, Promise.resolve());
-			}
-			const checked = this.assertReadableSchema(tx);
-			checked.catch(() => {});
-			const outcome = await body(tx, checked).then(
-				(value) => ({ value }),
-				(failure: unknown) => ({ failure }),
-			);
-			await checked;
-			if ("failure" in outcome) throw outcome.failure;
-			return outcome.value;
-		}, this.checkedFirst(options));
+		return snapshotReferenceTransaction(
+			this.database,
+			this.blobTable.table,
+			async (tx) => {
+				if (sequenceRunner(tx) === undefined) {
+					await this.assertReadableSchema(tx);
+					return body(tx, Promise.resolve());
+				}
+				const checked = this.assertReadableSchema(tx);
+				checked.catch(() => {});
+				const outcome = await body(tx, checked).then(
+					(value) => ({ value }),
+					(failure: unknown) => ({ failure }),
+				);
+				await checked;
+				if ("failure" in outcome) throw outcome.failure;
+				return outcome.value;
+			},
+			this.checkedFirst(options),
+		);
 	}
 
 	/** The read that checks the sessions schema version, which every transaction of this store makes first. */
@@ -3391,7 +3402,7 @@ export class SqlSessionStore implements SessionStore {
 	}
 
 	/**
-	 * The session append function of the store's tables, `<prefix>session_append_v1`: one statement, and so one round
+	 * The session append function of the store's tables, `<prefix>session_append_v2`: one statement, and so one round
 	 * trip, for what an append's transaction does with its two (#6599). Created by `atomic storage migrate` through
 	 * {@link prepareAppendFunction}. It runs with the caller's rights, so it lets a role do nothing its table
 	 * privileges do not, and in the caller's `search_path`, the schema a transaction of the store sets. It writes no
@@ -3409,7 +3420,6 @@ export class SqlSessionStore implements SessionStore {
 ) RETURNS TABLE (outcome text, detail text) LANGUAGE plpgsql AS $append$
 #variable_conflict use_column
 DECLARE
-	scope text := CASE WHEN current_schema() = 'public' THEN '' ELSE current_schema() || ':' END;
 	stored_version bigint;
 	head record;
 	stored_blobs text[];
@@ -3417,8 +3427,7 @@ DECLARE
 BEGIN
 	-- The locks of a session write transaction, waited for as long as one waits: its lock wait is the statement timeout.
 	PERFORM set_config('lock_timeout', current_setting('statement_timeout'), true);
-	PERFORM pg_advisory_xact_lock_shared(hashtextextended(scope || 'atomic', 0)),
-		pg_advisory_xact_lock(hashtextextended(scope || p_domain, 0));
+	${snapshotEpochFunctionPrelude(this.blobTable.table, "p_domain")}
 	SELECT schema_version INTO stored_version FROM ${t.meta};
 	IF stored_version IS NULL OR stored_version < p_oldest OR stored_version > p_newest THEN
 		RETURN QUERY SELECT 'version'::text, stored_version::text;

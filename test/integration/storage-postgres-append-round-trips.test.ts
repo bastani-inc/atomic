@@ -195,7 +195,7 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL session create and
 						trips?.take();
 						const result = await target.transaction(callback, options);
 						const concurrency = options?.concurrency;
-						const domain = concurrency?.kind === "serial" ? (concurrency.domain ?? "") : "";
+						const domain = (concurrency?.kind === "serial" ? concurrency.domain : concurrency?.queueDomain) ?? "";
 						if (trips !== undefined) transactions.push(`${domain.replace(/:.*/, "")} ${trips.take()}`);
 						return result;
 					};

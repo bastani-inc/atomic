@@ -6,6 +6,10 @@
 
 - Task heartbeats no longer show a subagent's token count. Subagents compact automatically, so a high count doesn't mean a task is stuck and shouldn't prompt a handoff. Extensions that display token usage can still read `TaskRecord.metrics.tokenCount`; `TaskHeartbeatDetails` no longer includes it.
 
+### Added
+
+- Shared PostgreSQL database owners can enable faster worktree snapshot cleanup after upgrading all clients. Cleanup no longer pauses unrelated session saves across the database. Check, enable, or reverse the change with `atomic storage migrate --snapshot-cleanup` ([#6832](https://github.com/bastani-inc/atomic/issues/6832)).
+
 ### Fixed
 
 - Atomic agents sharing PostgreSQL are less likely to pause when other agents check in or recover unanswered messages after a disconnect. A busy check-in no longer holds up unrelated sessions, and a session that has already reconnected keeps its unanswered messages. No settings change is needed ([#6831](https://github.com/bastani-inc/atomic/issues/6831)).

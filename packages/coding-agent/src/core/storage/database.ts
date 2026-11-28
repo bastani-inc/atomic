@@ -106,12 +106,19 @@ export type FencedPathId = string & { readonly __atomicFencedPath: true };
  * share one database, so `domain` names the scope in full: a store passes one of its prefixed table names.
  * `fenced`: the body runs under READ COMMITTED and takes the row locks it relies on itself. With `excludesSerial`, it
  * also waits for and excludes `serial` transactions without a domain, as a `serial` transaction with a domain does,
- * for a body whose check a whole-database writer (such as snapshot garbage collection) could otherwise race
- * (`StorageDialect.lockClause`); `audit` names the reviewed path. Identical to `serial` on SQLite.
+ * for a body whose check a whole-database writer (such as legacy snapshot garbage collection) could otherwise race
+ * (`StorageDialect.lockClause`); `audit` names the reviewed path. A fenced path that takes its own domain locks may
+ * set `queueDomain` to keep its local call order: a string is a local domain, null is the whole local writer queue.
+ * Identical to `serial` on SQLite.
  */
 export type TransactionConcurrency =
 	| { readonly kind: "serial"; readonly domain?: string }
-	| { readonly kind: "fenced"; readonly audit: FencedPathId; readonly excludesSerial?: boolean };
+	| {
+			readonly kind: "fenced";
+			readonly audit: FencedPathId;
+			readonly excludesSerial?: boolean;
+			readonly queueDomain?: string | null;
+	  };
 
 /**
  * What a database's listening connection is doing: `listening`, notifications arrive; `connecting`, it is not known yet;

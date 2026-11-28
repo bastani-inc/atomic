@@ -8,7 +8,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { APP_NAME } from "../config.js";
+import { APP_NAME, VERSION } from "../config.js";
 import { getBuiltinPackageLocations } from "../core/builtin-packages.ts";
 import type { IntercomBrokerControl } from "../core/intercom-broker-control.js";
 import { resolveSessionStore, selectSessionStorageWithSettings } from "../core/session-storage.js";
@@ -17,13 +17,14 @@ import { SettingsManager } from "../core/settings-manager.ts";
 import { openAdapterSelectionDatabase } from "../core/storage/adapter-open.js";
 import type { SqliteDatabase, SqliteRow } from "../core/storage/database.js";
 import { dialectOf } from "../core/storage/dialect.js";
-import { isTeamProfileConfigError, isTeamProfileError } from "../core/storage/errors.js";
+import { isStorageTransientError, isTeamProfileConfigError, isTeamProfileError } from "../core/storage/errors.js";
 import {
 	movePostgresStorageToSchema,
 	POSTGRES_ATOMIC_SCHEMA,
 	strayPostgresStorageTables,
 } from "../core/storage/postgres-schema.js";
 import { type PostgresTableTuningResult, tunePostgresStorageTables } from "../core/storage/postgres-table-tuning.js";
+import { renderStorageIdentifiers } from "../core/storage/prefix.js";
 import { StorageProvider, type StorageSelection } from "../core/storage/provider.js";
 import {
 	type CheckedSharedDatabase,
@@ -61,7 +62,9 @@ const JOIN_USAGE = `${APP_NAME} storage join <url> [--token-file <path> | --pass
                             [--prefix <prefix>]`;
 
 const MIGRATE_USAGE = `${APP_NAME} storage migrate [--db <url> [--password-file <path> | --token-file <path> | --auth azure|aws|gcp]]
-                            [--prefix <prefix>]`;
+                            [--prefix <prefix>] [--snapshot-cleanup status|enable|disable]`;
+
+type SnapshotCleanupAction = "status" | "enable" | "disable";
 
 const HELP = `Usage:
   ${APP_NAME} storage status [--json]
@@ -92,6 +95,9 @@ Commands:
            role (DML privileges only) run no DDL. On PostgreSQL the tables live in schema atomic;
            tables an earlier release created in public are moved there, and processes of that release
            still using public are refused. Running it again on a current schema changes nothing.
+           Use --snapshot-cleanup status to check whether faster worktree snapshot cleanup is on.
+           Enable it as the owner after upgrading and restarting all clients of this database.
+           Disable it as the owner before running an older client again.
   move-snapshot-chunks
            Move the snapshot chunk table in a closed local SQLite file. Uses exclusive access to
            checkpoint after each batch, so the log does not need room for the whole copy.
@@ -118,6 +124,8 @@ Options:
                         A URL takes exactly one of --password-file, --token-file and --auth, and never a
                         password in the URL
   --prefix <prefix>     Table prefix, to share one database between projects or teams
+  --snapshot-cleanup status|enable|disable
+                        Show or change faster snapshot cleanup for this shared PostgreSQL storage
   --sessions            export, import: sessions, which is all they move
   --limit <n>           export: at most n sessions, most recently modified first
   --since <time>        export: only sessions modified at or after <time>, a date such as
@@ -151,6 +159,7 @@ export type StorageCommand =
 			readonly kind: "migrate";
 			/** `--db` and its credential; this machine's shared selection without it. */
 			readonly database?: MigrationDatabase;
+			readonly snapshotCleanup?: SnapshotCleanupAction;
 	  }
 	| { readonly kind: "move-snapshot-chunks"; readonly file: string; readonly prefix: string }
 	| {
@@ -206,7 +215,7 @@ export function parseStorageCommand(args: readonly string[]): StorageCommand {
 		if (
 			((command === "join" || command === "migrate") &&
 				(arg === "--token-file" || arg === "--password-file" || arg === "--auth" || arg === "--prefix")) ||
-			(command === "migrate" && arg === "--db") ||
+			(command === "migrate" && (arg === "--db" || arg === "--snapshot-cleanup")) ||
 			(command === "move-snapshot-chunks" && arg === "--prefix") ||
 			(command === "export" && (arg === "--limit" || arg === "--since")) ||
 			((command === "export" || command === "import") && (arg === "--storage" || arg === "--storage-file"))
@@ -247,11 +256,21 @@ export function parseStorageCommand(args: readonly string[]): StorageCommand {
 	if (command === "migrate") {
 		if (positional.length > 0) throw new StorageCommandError(`Usage: ${MIGRATE_USAGE}`);
 		const url = values.get("--db");
+		const snapshotCleanup = values.get("--snapshot-cleanup");
+		if (
+			snapshotCleanup !== undefined &&
+			snapshotCleanup !== "status" &&
+			snapshotCleanup !== "enable" &&
+			snapshotCleanup !== "disable"
+		)
+			throw new StorageCommandError("--snapshot-cleanup must be status, enable or disable.");
+		const mode: { readonly snapshotCleanup?: SnapshotCleanupAction } =
+			snapshotCleanup === undefined ? {} : { snapshotCleanup };
 		if (url === undefined) {
 			for (const option of ["--token-file", "--password-file", "--auth", "--prefix"])
 				if (values.has(option))
 					throw new StorageCommandError(`${option} qualifies --db; pass the database URL with --db too.`);
-			return { kind: "migrate" };
+			return { kind: "migrate", ...mode };
 		}
 		const checked = checkSharedDatabaseArguments({
 			url,
@@ -262,6 +281,7 @@ export function parseStorageCommand(args: readonly string[]): StorageCommand {
 		const prefix = values.get("--prefix");
 		return {
 			kind: "migrate",
+			...mode,
 			database: {
 				url,
 				...(checked.tokenFile === undefined ? {} : { tokenFile: checked.tokenFile }),
@@ -622,6 +642,13 @@ async function migrate(
 	const settings = command.database === undefined ? undefined : migrateDatabaseSelection(command.database, cwd);
 	const selection =
 		settings === undefined ? effectiveSharedSelection(cwd, agentDir) : selectStorage(settings, "cli", "--db", "");
+	if (command.snapshotCleanup !== undefined) {
+		if (selection?.kind !== "adapter")
+			throw new StorageCommandError(
+				"Faster snapshot cleanup applies only to shared PostgreSQL storage. Select a database or use --db.",
+			);
+		return configureSnapshotCleanup(selection, agentDir, command.snapshotCleanup, log);
+	}
 	if (selection === undefined) {
 		log(
 			`No shared storage is selected here (the \`storage\` setting, --storage or ATOMIC_STORAGE), so there is nothing to migrate; name a database with --db.`,
@@ -733,6 +760,74 @@ async function migrate(
 			`Searches of session history will read each session a page at a time: the pg_trgm extension, which their index uses, is not installed in this database and this role could not install it. On Azure Database for PostgreSQL and Azure HorizonDB, add pg_trgm to the server parameter azure.extensions; elsewhere, grant this role CREATE on the database or have an administrator run CREATE EXTENSION pg_trgm in it. Then run \`${APP_NAME} storage migrate\` again.`,
 		);
 	return 0;
+}
+
+async function configureSnapshotCleanup(
+	selection: Extract<StorageSelection, { kind: "adapter" }>,
+	agentDir: string,
+	action: SnapshotCleanupAction,
+	log: (line: string) => void,
+): Promise<number> {
+	const db = await openAdapterSelectionDatabase(selection, { agentDir, domain: "sessions" });
+	try {
+		const dialect = dialectOf(db);
+		if (dialect.name !== "postgres")
+			throw new StorageCommandError("Faster snapshot cleanup applies only to shared PostgreSQL storage.");
+		const { SqlSnapshotBlobStore, snapshotIndexTables } = await import("../core/worktree-snapshot/blob-store.ts");
+		const { snapshotEpochActive } = await import("../core/worktree-snapshot/snapshot-epoch.ts");
+		const prefix = selection.prefix;
+		const { blobs } = snapshotIndexTables(prefix);
+		const active = await snapshotEpochActive(db, blobs);
+		if (action !== "disable") {
+			const { open } = renderStorageIdentifiers("sessions", { open: "open" }, prefix);
+			const column = dialect.columnExists(open, "build");
+			if (await db.get(column.sql, ...column.params)) {
+				const recent = await db.all<SqliteRow & { build: string | null; sessions: number }>(
+					`SELECT build, count(*) AS sessions FROM ${open} WHERE heartbeat_at >= ${dialect.nowMs} - 60000
+					AND build IS DISTINCT FROM ? GROUP BY build ORDER BY build NULLS FIRST`,
+					VERSION,
+				);
+				if (recent.length > 0) {
+					log(
+						`Recent active sessions from other or unknown Atomic versions: ${recent.map(({ build, sessions }) => `${build ?? "unknown"} (${sessions})`).join(", ")}.`,
+					);
+					log(
+						"Upgrade and restart all clients before enabling faster cleanup. This check cannot see clients that are paused or disconnected.",
+					);
+				}
+			}
+		}
+		if (action === "status") {
+			log(`Faster worktree snapshot cleanup is ${active ? "enabled" : "disabled"}.`);
+			return 0;
+		}
+		const enable = action === "enable";
+		if (active !== enable) {
+			const table = dialect.tableExists(blobs);
+			const implicitSchema = (selection.options as { schema?: unknown }).schema === undefined;
+			const usesPublic = enable && implicitSchema && (await db.get("SELECT 1 WHERE current_schema() = 'public'"));
+			if (usesPublic || !(await db.get(table.sql, ...table.params)))
+				throw new StorageCommandError(
+					`Run \`${APP_NAME} storage migrate\` as the database owner before enabling faster cleanup.`,
+				);
+			const store = await SqlSnapshotBlobStore.open(db, prefix);
+			try {
+				await store.setRecordCoordination(enable, VERSION);
+			} catch (error) {
+				if (isStorageTransientError(error) && error.code === "lock-conflict")
+					throw new StorageCommandError(
+						"The database is busy, so the snapshot cleanup mode was not changed. Run the same command at a quieter time.",
+					);
+				throw error;
+			}
+		}
+		log(
+			`Faster worktree snapshot cleanup is ${enable ? "enabled. Older clients can no longer write worktree snapshot data." : "disabled. The database is back in compatibility mode."}`,
+		);
+		return 0;
+	} finally {
+		await db.close();
+	}
 }
 
 /** Whether the PostgreSQL extension `name` is installed in `database`'s current database. */
