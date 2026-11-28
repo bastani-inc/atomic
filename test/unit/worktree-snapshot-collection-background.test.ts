@@ -272,8 +272,19 @@ describe("a background collection stops when it is aborted (#4355)", () => {
 	});
 });
 
+function assertRetryBackoff(waits: readonly number[]): void {
+	let ceiling = SNAPSHOT_COLLECTION_LOCK_RETRY_FIRST_MS;
+	for (const wait of waits) {
+		assert.ok(
+			wait >= ceiling / 2 && wait < ceiling,
+			`jittered wait ${wait} should be in [${ceiling / 2}, ${ceiling})`,
+		);
+		ceiling = Math.min(ceiling * 2, SNAPSHOT_COLLECTION_LOCK_RETRY_MAX_MS);
+	}
+}
+
 describe("a background collection never waits for a write lock another connection holds (#4355)", () => {
-	test("a refused write waits on the pace, doubling each time, and goes ahead once the lock is free", async () => {
+	test("a refused write waits on the pace with growing jittered delays and goes ahead once the lock is free", async () => {
 		const lock = holdWriteLock();
 		const pace = new RecordedPace((count) => {
 			if (count === 3) lock.exec("ROLLBACK");
@@ -281,11 +292,8 @@ describe("a background collection never waits for a write lock another connectio
 
 		assert.equal(await blobs().claimCollection(3600, "collector", pace), true);
 
-		assert.deepEqual(pace.waits, [
-			SNAPSHOT_COLLECTION_LOCK_RETRY_FIRST_MS,
-			SNAPSHOT_COLLECTION_LOCK_RETRY_FIRST_MS * 2,
-			SNAPSHOT_COLLECTION_LOCK_RETRY_FIRST_MS * 4,
-		]);
+		assert.equal(pace.waits.length, 3);
+		assertRetryBackoff(pace.waits);
 		const row = await shared.database.get<{ holder: string }>("SELECT holder FROM snapshot_collection");
 		assert.equal(row?.holder, "collector");
 	});
@@ -300,15 +308,10 @@ describe("a background collection never waits for a write lock another connectio
 			return true;
 		});
 
-		const expected: number[] = [];
-		for (
-			let delay = SNAPSHOT_COLLECTION_LOCK_RETRY_FIRST_MS, waited = 0;
-			waited < SNAPSHOT_COLLECTION_LEASE_SECONDS * 1_000;
-			waited += delay, delay = Math.min(delay * 2, SNAPSHOT_COLLECTION_LOCK_RETRY_MAX_MS)
-		)
-			expected.push(delay);
-		assert.deepEqual(pace.waits, expected);
-		assert.equal(expected.at(-1), SNAPSHOT_COLLECTION_LOCK_RETRY_MAX_MS, "the waits stop growing at their cap");
+		assertRetryBackoff(pace.waits);
+		const total = pace.waits.reduce((sum, wait) => sum + wait, 0);
+		assert.ok(total >= SNAPSHOT_COLLECTION_LEASE_SECONDS * 1_000);
+		assert.ok(total < SNAPSHOT_COLLECTION_LEASE_SECONDS * 1_000 + SNAPSHOT_COLLECTION_LOCK_RETRY_MAX_MS);
 	});
 
 	test("without a pace, as for a manual collection, a write waits for the lock like any other work", async () => {
@@ -345,10 +348,8 @@ describe("a background collection never waits for a write lock another connectio
 		const store = await SqlSnapshotBlobStore.open(proxied);
 		const pace = new RecordedPace();
 		assert.equal(await store.claimCollection(3600, "pg-collector", pace), true);
-		assert.deepEqual(pace.waits, [
-			SNAPSHOT_COLLECTION_LOCK_RETRY_FIRST_MS,
-			SNAPSHOT_COLLECTION_LOCK_RETRY_FIRST_MS * 2,
-		]);
+		assert.equal(pace.waits.length, 2);
+		assertRetryBackoff(pace.waits);
 
 		// Non-lock transient errors (or ambiguous outcomes) must NOT be retried as lock waits.
 		const failing: SqliteDatabase = {

@@ -12,7 +12,9 @@ import type {
 } from "../storage/database.js";
 import { dialectOf, type StorageDialect, type StorageJsonSource, type StorageTrigger } from "../storage/dialect.js";
 import { StorageTransientError, StorageWriteLockTimeoutError } from "../storage/errors.js";
+import { fencedPath } from "../storage/fenced-paths.js";
 import { applyStorageMigrations, ensureStorageSchema, withShortSchemaLockWaits } from "../storage/migrations.js";
+import { tryPostgresLocks } from "../storage/postgres-locks.js";
 import { renderStorageIdentifiers, storageMigrationTable, validateStoragePrefix } from "../storage/prefix.js";
 import { type StorageSchemaCatalog, schemaCatalogOf, withStorageSchemaCatalog } from "../storage/schema-catalog.js";
 import { queueSqliteSchemaSetup, type SqliteSchemaBatchContext } from "../storage/sqlite-open-batch.js";
@@ -422,7 +424,15 @@ export interface SnapshotSweepOptions extends SnapshotIndexOptions {
 	readonly onPendingChunkMove?: (pending: PendingChunkMove) => void;
 }
 
-type PageRow = SqliteRow & { created_at: number; hash: string };
+type PageRow = SqliteRow & { created_at: number; hash: string; bytes: number };
+
+/** A paused automatic collector must stop once another process takes over its lease. */
+export class SnapshotCollectionClaimLost extends Error {
+	constructor() {
+		super("Another process took over snapshot collection");
+		this.name = "SnapshotCollectionClaimLost";
+	}
+}
 
 /**
  * How many whole seconds a blob's `created_at` must lie behind the database clock for the blob to be at least
@@ -440,6 +450,9 @@ function collectableAge(graceSeconds: number): number {
  */
 const SWEEP_TURN_MS = 8;
 
+/** Aim for short deletes even when a batch's blobs are chunked; an oversized blob is deleted by itself. */
+const SNAPSHOT_COLLECTION_DELETE_BYTES = 16 * SNAPSHOT_BLOB_CHUNK_BYTES;
+
 /**
  * How long a sweep goes without a write before it renews its claim in a transaction of its own: a quarter of the claim
  * lease, so pages with nothing to delete, which write nothing else, never let the lease run out.
@@ -450,6 +463,7 @@ const SWEEP_CLAIM_RENEWAL_MS = (SNAPSHOT_COLLECTION_LEASE_SECONDS * 1_000) / 4;
 interface SweepCandidate {
 	readonly hash: string;
 	readonly sessions: readonly string[];
+	readonly bytes: number;
 }
 
 /** Blobs a sweep deletes in one write transaction, with the sessions whose records referenced them when it walked them. */
@@ -555,6 +569,7 @@ class SweepSessions {
 		let batch: string[] = [];
 		let sessions = new Set<string>();
 		let total = 0;
+		let bytes = 0;
 		const added = (candidate: SweepCandidate) =>
 			candidate.sessions.reduce(
 				(sum, session) => (sessions.has(session) ? sum : sum + (this.costs.get(session) ?? 1)),
@@ -563,14 +578,18 @@ class SweepSessions {
 		for (const candidate of candidates) {
 			if (
 				batch.length === SNAPSHOT_COLLECTION_DELETE_BATCH ||
-				(batch.length > 0 && total + added(candidate) > SNAPSHOT_COLLECTION_SESSION_REFS)
+				(batch.length > 0 &&
+					(total + added(candidate) > SNAPSHOT_COLLECTION_SESSION_REFS ||
+						bytes + candidate.bytes > SNAPSHOT_COLLECTION_DELETE_BYTES))
 			) {
 				batches.push({ hashes: batch, sessions: [...sessions] });
 				batch = [];
 				sessions = new Set();
 				total = 0;
+				bytes = 0;
 			}
 			total += added(candidate);
+			bytes += candidate.bytes;
 			batch.push(candidate.hash);
 			for (const session of candidate.sessions) sessions.add(session);
 		}
@@ -2239,7 +2258,7 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 			indexSources(prefix, t, dialect, (await shared) ? segments : undefined),
 			segments,
 		);
-		await store.installIndex(undefined, false, await schemaCatalogOf(database));
+		await store.installIndex({}, false, await schemaCatalogOf(database));
 		return store;
 	}
 
@@ -2572,7 +2591,7 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 	 * Resolves with the state of every referencing table.
 	 */
 	private async installIndex(
-		pace?: BackgroundCollectionPace,
+		{ pace, holder }: SnapshotIndexOptions,
 		includeDeferred = false,
 		catalog?: StorageSchemaCatalog,
 	): Promise<SourceState[]> {
@@ -2588,7 +2607,6 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 			await withShortSchemaLockWaits(transaction, this.dialect, () =>
 				transaction.exec(this.dialect.dropTrigger(name, table, true)),
 			);
-			drop = undefined;
 		};
 		const missing = states.filter((state) => !state.installed && (includeDeferred || !state.deferred));
 		for (const { source } of missing) {
@@ -2597,6 +2615,7 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 					? await SqlSnapshotBlobStore.prepareSessionIndexReset(this.database)
 					: undefined;
 			await this.write(pace, async (transaction) => {
+				if (holder !== undefined) await this.renewClaim(transaction, holder);
 				await dropLegacy(transaction);
 				const [current] = await readSourceStates(transaction, this.dialect, this.tables, [source]);
 				if (current === undefined || current.installed || (current.deferred && !includeDeferred)) return;
@@ -2605,8 +2624,14 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 					installSource(transaction, this.dialect, this.tables, source, reset),
 				);
 			});
+			drop = undefined;
 		}
-		if (drop !== undefined) await this.write(pace, dropLegacy);
+		if (drop !== undefined) {
+			await this.write(pace, async (transaction) => {
+				if (holder !== undefined) await this.renewClaim(transaction, holder);
+				await dropLegacy(transaction);
+			});
+		}
 		return missing.length === 0 ? states : this.readStates(includeDeferred);
 	}
 
@@ -2666,7 +2691,7 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 	 * before each batch and rejects with its reason.
 	 */
 	async completeIndex(options: SnapshotIndexOptions = {}): Promise<void> {
-		const states = await this.installIndex(options.pace, true);
+		const states = await this.installIndex(options, true);
 		for (const { source, backfilled } of states) {
 			if (backfilled) continue;
 			const reset =
@@ -2688,9 +2713,8 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 					await this.betweenBatches(options.pace);
 					options.signal?.throwIfAborted();
 					const done = await this.write(options.pace, async (tx) => {
-						const finished = await drainRetiredSessionIndex(tx, this.tables, receipt);
 						if (options.holder !== undefined) await this.renewClaim(tx, options.holder);
-						return finished;
+						return drainRetiredSessionIndex(tx, this.tables, receipt);
 					});
 					if (done) break;
 				}
@@ -2707,6 +2731,7 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 		const row = this.dialect.rowOrder();
 		const withholds = withholdsVersion(this.dialect, source);
 		return this.write(pace, async (transaction) => {
+			if (holder !== undefined) await this.renewClaim(transaction, holder);
 			const [state] = await readSourceStates(transaction, this.dialect, t, [source]);
 			if (state === undefined || state.backfilled) return true;
 			if (state.foreign) {
@@ -2716,7 +2741,6 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 				await withShortSchemaLockWaits(transaction, this.dialect, () =>
 					installSource(transaction, this.dialect, t, source, reset),
 				);
-				if (holder !== undefined) await this.renewClaim(transaction, holder);
 				return false;
 			}
 			// A source that lost triggers meanwhile is indexed on, as its rows still need this build's statements; the sweep
@@ -2810,7 +2834,6 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 					upper,
 					source.own!,
 				);
-			if (holder !== undefined) await this.renewClaim(transaction, holder);
 			const done = upper >= progress.watermark;
 			// Both progress rows reach the watermark: builds 0.9.88 and 0.9.89 may trust the index now (#5558).
 			if (done && publish) await statementBatch(transaction, [publishVersion(t, source)], []);
@@ -2876,16 +2899,11 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 				// Pages that hold nothing to delete write nothing else; the claim is renewed when the sweep starts and then
 				// at least once per quarter lease.
 				const holder = options.holder;
-				await this.write(options.pace, (transaction) => this.renewClaim(transaction, holder));
+				await this.write(options.pace, (transaction) => this.renewClaim(transaction, holder), "claim");
 				renewedAt = performance.now();
 			}
 			const page = await this.page(minimumAge, cursor);
-			const candidates = await this.unretainedOf(
-				page.map((row) => row.hash),
-				sessions,
-				turns,
-				forks,
-			);
+			const candidates = await this.unretainedOf(page, sessions, turns, forks);
 			let incomplete = false;
 			for (const batch of sessions.batches(candidates)) {
 				// Every delete batch starts on a turn of its own and ends with one: never a turn while it holds the write lock.
@@ -2920,22 +2938,23 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 	}
 
 	/**
-	 * Which of `hashes` no retaining run, no carried work and no session retains, as far as these reads see: the sweep's
+	 * Which blobs in `page` no retaining run, no carried work and no session retains, as far as these reads see: the sweep's
 	 * candidates, which a delete batch checks again in its transaction. Finds the retained blobs of each session that
 	 * references one of them and that `sessions` has not walked yet, in statements of at most
 	 * {@link SNAPSHOT_COLLECTION_SESSION_REFS} snapshot entries, with a turn between them.
 	 */
 	private async unretainedOf(
-		hashes: readonly string[],
+		page: readonly PageRow[],
 		sessions: SweepSessions,
 		turns: SweepTurns,
 		forks: boolean,
 	): Promise<SweepCandidate[]> {
-		if (hashes.length === 0) return [];
+		if (page.length === 0) return [];
+		const sizes = new Map(page.map(({ hash, bytes }) => [hash, Number(bytes)]));
 		const t = this.tables;
 		const free = await this.database.all<SqliteRow & { hash: string }>(
 			`SELECT value AS hash FROM ${this.dialect.jsonValues("?")} WHERE ${this.unreferencedByRuns("value")}`,
-			JSON.stringify(hashes),
+			JSON.stringify([...sizes.keys()]),
 		);
 		if (free.length === 0) return [];
 		const referencing = new Map<string, string[]>(free.map((row) => [row.hash, []]));
@@ -2956,7 +2975,7 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 		}
 		return [...referencing]
 			.filter(([hash]) => !sessions.retains(hash))
-			.map(([hash, referencedBy]) => ({ hash, sessions: referencedBy }));
+			.map(([hash, referencedBy]) => ({ hash, sessions: referencedBy, bytes: sizes.get(hash)! }));
 	}
 
 	/**
@@ -2988,13 +3007,22 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 			});
 			if (!states.every((state) => state.installed && state.backfilled)) return undefined;
 			if (options.holder !== undefined) await this.renewClaim(transaction, options.holder);
-			const kept = new Set(await this.keptBySessions(transaction, batch, found.has(this.forkSegments)));
-			const unretained = batch.hashes.filter((hash) => !kept.has(hash));
-			if (unretained.length === 0) return [];
+			const kept = this.keptBySessions(batch, found.has(this.forkSegments));
+			let unretained = batch.hashes;
+			// Keep the recheck and delete in one server call on PostgreSQL, to shorten the exclusive hold.
+			const inDelete = this.dialect.name === "postgres";
+			if (!inDelete) {
+				const retained = new Set(
+					(await transaction.all<SqliteRow & { hash: string }>(kept.sql, ...kept.params)).map(({ hash }) => hash),
+				);
+				unretained = unretained.filter((hash) => !retained.has(hash));
+				if (unretained.length === 0) return [];
+			}
 			const rows = await transaction.all<SqliteRow & { hash: string }>(
-				`DELETE FROM ${t.blobs} WHERE hash IN (SELECT value FROM ${this.dialect.jsonValues("?")}) AND created_at > 0 AND created_at <= ${this.dialect.nowSeconds} - ? AND ${this.unreferencedByRuns(`${t.blobs}.hash`)} RETURNING hash`,
+				`DELETE FROM ${t.blobs} WHERE hash IN (SELECT value FROM ${this.dialect.jsonValues("?")}) AND created_at > 0 AND created_at <= ${this.dialect.nowSeconds} - ? AND ${this.unreferencedByRuns(`${t.blobs}.hash`)}${inDelete ? ` AND hash NOT IN (${kept.sql})` : ""} RETURNING hash`,
 				JSON.stringify(unretained),
 				minimumAge,
+				...(inDelete ? kept.params : []),
 			);
 			return rows.map((row) => row.hash);
 		});
@@ -3071,24 +3099,21 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 	 * of `batch.sessions` retain, and those a session not among them records, whose snapshots the sweep did not walk.
 	 * Walks only `batch.sessions`, whose snapshot entries the sweep bounded when it made the batch (#5530).
 	 */
-	private async keptBySessions(executor: SqliteExecutor, batch: SweepDeleteBatch, forks: boolean): Promise<string[]> {
+	private keptBySessions(batch: SweepDeleteBatch, forks: boolean): SqliteStatement {
 		const t = this.tables;
 		const ids = JSON.stringify(batch.sessions);
 		const walked = `(SELECT value FROM ${this.dialect.jsonValues("?")})`;
 		const inherited = this.inheritedRecord(forks);
-		const rows = await executor.all<SqliteRow & { hash: string }>(
-			`SELECT DISTINCT record.hash FROM ${t.sessionRecords} AS record
+		return {
+			sql: `SELECT DISTINCT record.hash FROM ${t.sessionRecords} AS record
 			WHERE record.hash IN (SELECT value FROM ${this.dialect.jsonValues("?")})
 			AND (
 				record.session_id NOT IN ${walked}
 				OR (record.session_id, record.snapshot_id) IN (${this.sessionHeads(`session_id IN ${walked}`)})
 				OR EXISTS (SELECT 1 FROM ${t.sessionLinks} AS broken WHERE broken.session_id = record.session_id AND broken.broken = 1)${inherited}
 			)`,
-			JSON.stringify(batch.hashes),
-			ids,
-			ids,
-		);
-		return rows.map((row) => row.hash);
+			params: [JSON.stringify(batch.hashes), ids, ids],
+		};
 	}
 
 	/**
@@ -3512,12 +3537,12 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 		const t = this.tables;
 		return after === undefined
 			? this.database.all<PageRow>(
-					`SELECT created_at, hash FROM ${t.blobs} WHERE created_at > 0 AND created_at <= ${this.dialect.nowSeconds} - ? ORDER BY created_at, hash LIMIT ?`,
+					`SELECT created_at, hash, bytes FROM ${t.blobs} WHERE created_at > 0 AND created_at <= ${this.dialect.nowSeconds} - ? ORDER BY created_at, hash LIMIT ?`,
 					minimumAge,
 					SNAPSHOT_COLLECTION_BATCH,
 				)
 			: this.database.all<PageRow>(
-					`SELECT created_at, hash FROM ${t.blobs} WHERE created_at <= ${this.dialect.nowSeconds} - ? AND (created_at, hash) > (?, ?) ORDER BY created_at, hash LIMIT ?`,
+					`SELECT created_at, hash, bytes FROM ${t.blobs} WHERE created_at <= ${this.dialect.nowSeconds} - ? AND (created_at, hash) > (?, ?) ORDER BY created_at, hash LIMIT ?`,
 					minimumAge,
 					after.created_at,
 					after.hash,
@@ -3537,22 +3562,26 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 		const lease = SNAPSHOT_COLLECTION_LEASE_SECONDS;
 		if (!(await this.database.get(`SELECT id FROM ${this.tables.collection} WHERE ${due}`, lease, intervalSeconds)))
 			return false;
-		const { changes } = await this.write(pace, (transaction) =>
-			transaction.run(
-				`UPDATE ${this.tables.collection} SET claimed_at = ${this.dialect.nowSeconds}, holder = ?, finished_at = NULL, deleted = NULL, error_code = NULL WHERE ${due}`,
-				holder,
-				lease,
-				intervalSeconds,
-			),
+		const { changes } = await this.write(
+			pace,
+			(transaction) =>
+				transaction.run(
+					`UPDATE ${this.tables.collection} SET claimed_at = ${this.dialect.nowSeconds}, holder = ?, finished_at = NULL, deleted = NULL, error_code = NULL WHERE ${due}`,
+					holder,
+					lease,
+					intervalSeconds,
+				),
+			"claim",
 		);
 		return changes === 1;
 	}
 
-	private renewClaim(transaction: SqliteExecutor, holder: string): Promise<unknown> {
-		return transaction.run(
-			`UPDATE ${this.tables.collection} SET claimed_at = ${this.dialect.nowSeconds} WHERE id = 1 AND holder = ?`,
+	private async renewClaim(transaction: SqliteExecutor, holder: string): Promise<void> {
+		const { changes } = await transaction.run(
+			`UPDATE ${this.tables.collection} SET claimed_at = ${this.dialect.nowSeconds} WHERE id = 1 AND holder = ? AND finished_at IS NULL`,
 			holder,
 		);
+		if (changes !== 1) throw new SnapshotCollectionClaimLost();
 	}
 
 	/**
@@ -3564,13 +3593,16 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 		outcome: { readonly deleted: number; readonly errorCode: string | null },
 		pace?: BackgroundCollectionPace,
 	): Promise<void> {
-		await this.write(pace, (transaction) =>
-			transaction.run(
-				`UPDATE ${this.tables.collection} SET finished_at = ${this.dialect.nowSeconds}, deleted = ?, error_code = ? WHERE id = 1 AND holder = ?`,
-				outcome.deleted,
-				outcome.errorCode,
-				holder,
-			),
+		await this.write(
+			pace,
+			(transaction) =>
+				transaction.run(
+					`UPDATE ${this.tables.collection} SET finished_at = ${this.dialect.nowSeconds}, deleted = ?, error_code = ? WHERE id = 1 AND holder = ?`,
+					outcome.deleted,
+					outcome.errorCode,
+					holder,
+				),
+			"claim",
 		);
 	}
 
@@ -3580,20 +3612,52 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 	}
 
 	/**
-	 * Runs `body` in a write transaction. With `pace`, the transaction never waits for a write lock another connection
-	 * holds: it is refused at once (SQLite `StorageWriteLockTimeoutError` or PostgreSQL not-applied `lock-conflict`) and
-	 * tried again after a wait on `pace` that doubles each time, so the process can exit meanwhile; once the waits add
-	 * up to {@link SNAPSHOT_COLLECTION_LEASE_SECONDS}, it rejects with the refusal.
+	 * Background PostgreSQL batches try their advisory locks without joining the queue. A queued exclusive request
+	 * would stop subsequent session writes even before the collector got the lock. Retain the legacy key for data
+	 * batches: older writers, fork publication and changes to snapshot reachability are not all fenced by blob rows.
+	 * Claim bookkeeping uses the database lock shared (compatible with ordinary writers) and its own domain exclusively.
+	 * SQLite uses its existing no-wait writer admission. Retry only outside the transaction, with jitter.
 	 */
 	private async write<T>(
 		pace: BackgroundCollectionPace | undefined,
 		body: (transaction: SqliteExecutor) => Promise<T>,
+		scope: "data" | "claim" = "data",
 	): Promise<T> {
 		if (pace === undefined) return this.database.transaction(body);
+		const lock =
+			this.dialect.name === "postgres"
+				? tryPostgresLocks([
+						{ scope: "atomic", inSchema: true, shared: scope === "claim" },
+						...(scope === "claim" ? [{ scope: this.tables.collection, inSchema: true }] : []),
+					])
+				: undefined;
+		const attempt =
+			lock === undefined
+				? body
+				: async (transaction: SqliteExecutor) => {
+						const result = await transaction.get<SqliteRow & { won: number }>(lock.sql, ...lock.params);
+						if (Number(result?.won) !== 1) {
+							throw new StorageTransientError(this.database.descriptor, {
+								code: "lock-conflict",
+								outcome: "not-applied",
+								attempts: 1,
+							});
+						}
+						return body(transaction);
+					};
+		const transactionOptions: SqliteTransactionOptions =
+			lock === undefined
+				? { lockWaitMs: 0 }
+				: {
+						lockWaitMs: 0,
+						concurrency: { kind: "fenced", audit: fencedPath("snapshot-collection") },
+						leading: [lock],
+					};
 		let waited = 0;
 		for (let delay = SNAPSHOT_COLLECTION_LOCK_RETRY_FIRST_MS; ; ) {
+			pace.signal?.throwIfAborted();
 			try {
-				return await this.database.transaction(body, { lockWaitMs: 0 });
+				return await this.database.transaction(attempt, transactionOptions);
 			} catch (error) {
 				const lockRefused =
 					error instanceof StorageWriteLockTimeoutError ||
@@ -3602,9 +3666,9 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 						error.outcome === "not-applied");
 				if (!lockRefused || waited >= SNAPSHOT_COLLECTION_LEASE_SECONDS * 1_000) throw error;
 			}
-			await pace.wait(delay);
-			pace.signal?.throwIfAborted();
-			waited += delay;
+			const jittered = delay * (0.5 + Math.random() / 2);
+			await pace.wait(jittered);
+			waited += jittered;
 			delay = Math.min(delay * 2, SNAPSHOT_COLLECTION_LOCK_RETRY_MAX_MS);
 		}
 	}

@@ -11,6 +11,7 @@ import {
 	MemorySnapshotBlobStore,
 	runningSnapshotCollectionsOn,
 	SNAPSHOT_COLLECTION_LEASE_SECONDS,
+	SnapshotCollectionClaimLost,
 	SqlSnapshotBlobStore,
 } from "../../packages/coding-agent/src/core/worktree-snapshot/blob-store.ts";
 import {
@@ -546,21 +547,25 @@ describe("the claim is a lease every batch renews, and the interval runs from th
 		assert.equal(await store.claimCollection(interval, "claimant"), false);
 	});
 
-	test("a sweep renews its own holder's claim in every batch, and no other holder's", async () => {
+	test("an expired holder cannot collect after another process takes over (#6831)", async () => {
 		const { database, store } = await connection();
-		await agedOrphans(store, database, 1);
+		const orphans = await agedOrphans(store, database, 1);
 		const claimAge = async () =>
 			Number(
 				(await database.get<{ age: number }>("SELECT unixepoch() - claimed_at AS age FROM snapshot_collection"))
 					?.age,
 			);
-		await database.run("UPDATE snapshot_collection SET holder = 'owner', claimed_at = unixepoch() - 100");
+		assert.equal(await store.claimCollection(interval, "stale"), true);
+		await database.run("UPDATE snapshot_collection SET claimed_at = unixepoch() - ?", lease + 1);
+		assert.equal(await store.claimCollection(interval, "owner"), true);
+		await database.run("UPDATE snapshot_collection SET claimed_at = unixepoch() - 100");
 
-		await store.sweep({ graceSeconds: 0, holder: "someone else" });
-		assert.ok((await claimAge()) >= 99, "another holder's sweep leaves the claim alone");
+		await assert.rejects(store.sweep({ graceSeconds: 0, holder: "stale" }), SnapshotCollectionClaimLost);
+		assert.ok((await claimAge()) >= 99, "the stale sweep does not extend the new lease");
+		assert.deepEqual(await store.listBlobHashes(), orphans);
 
-		await store.sweep({ graceSeconds: 0, holder: "owner" });
-		assert.ok((await claimAge()) < 5, "the owner's sweep renews it");
+		assert.deepEqual(await store.sweep({ graceSeconds: 0, holder: "owner" }), orphans);
+		assert.ok((await claimAge()) < 5, "the owner's sweep renews its lease");
 	});
 
 	test("an interrupted collection is resumed by the next process once its lease has expired, not once its interval has", async () => {

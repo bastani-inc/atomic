@@ -3,6 +3,7 @@ import type { SqliteDatabase, SqliteExecutor, SqliteRow, SqliteStatement, Transa
 import { dialectOf, type StorageDialect } from "./dialect.js";
 import { StorageConfigError, StorageSchemaVersionError } from "./errors.js";
 import { fencedPath } from "./fenced-paths.js";
+import { type PostgresTryLock, tryPostgresLocks } from "./postgres-locks.js";
 import { recordSqliteSchemaStamps, schemaCatalogOf, sqliteSchemaStampsOf } from "./schema-catalog.js";
 import type { SequencedStatement } from "./statement-sequence.js";
 import * as statementSequence from "./statement-sequence.js";
@@ -310,17 +311,7 @@ const SETUP_POLL_MS = 20;
 const SETUP_MAX_POLL_MS = 250;
 
 /** @internal An advisory lock a {@link setUpStorageOnce} setup takes on PostgreSQL, without waiting for it. */
-export interface StorageSetupLock {
-	/** The lock's name. */
-	readonly scope: string;
-	/**
-	 * The name is qualified by the transaction's schema, as the adapter names the locks of a serial transaction's domain
-	 * (`<schema>:<scope>`, and `<scope>` alone in `public`): one that excludes such transactions, as an earlier build runs.
-	 */
-	readonly inSchema?: boolean;
-	/** Taken shared, as a serial transaction with a domain takes the database's lock. */
-	readonly shared?: boolean;
-}
+export type StorageSetupLock = PostgresTryLock;
 
 /** @internal A schema setup that {@link setUpStorageOnce} runs once among the processes that start it together. */
 export interface StorageSetupOnce<T> {
@@ -347,19 +338,6 @@ export interface StorageSetupOnce<T> {
 	readonly setup: (transaction: SqliteExecutor, locked: boolean) => Promise<T>;
 	/** How the setup's transaction waits for the lock after polling for {@link SETUP_WAIT_MS}, as it did before. */
 	readonly concurrency: TransactionConcurrency;
-}
-
-/** The schema the transaction runs in, as `<schema>:`, and empty in `public`: what the adapter prefixes its locks with. */
-const SCHEMA_LOCK_PREFIX = `(SELECT CASE WHEN name = 'public' THEN '' ELSE name || ':' END
-	FROM (SELECT trim(both '"' from split_part(current_setting('search_path'), ',', 1)) AS name) AS search)`;
-
-/** One read that takes every one of `locks` it can without waiting, and tells whether it took them all. */
-function tryLocksStatement(locks: readonly StorageSetupLock[]): SqliteStatement {
-	const taken = locks.map(
-		({ inSchema, shared }) =>
-			`pg_try_advisory_xact_lock${shared === true ? "_shared" : ""}(hashtextextended(${inSchema === true ? `${SCHEMA_LOCK_PREFIX} || ` : ""}?, 0))`,
-	);
-	return { sql: `SELECT (${taken.join(" AND ")})::int AS won`, params: locks.map(({ scope }) => scope) };
 }
 
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms * (0.5 + Math.random() / 2)));
@@ -402,7 +380,7 @@ function trySetup<T>(
 	if (dialectOf(database).name === "postgres") {
 		// A fenced transaction takes no lock with its start: the try is its first statement, sent with that start.
 		return () => {
-			const lock = tryLocksStatement(once.locks);
+			const lock = tryPostgresLocks(once.locks);
 			return database.transaction(
 				async (transaction) => {
 					const row = await transaction.get<SqliteRow & { won: number | boolean | null }>(

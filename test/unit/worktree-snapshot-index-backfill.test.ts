@@ -17,6 +17,7 @@ import {
 	SNAPSHOT_COLLECTION_BATCH,
 	SNAPSHOT_COLLECTION_DELETE_BATCH,
 	SNAPSHOT_INDEX_BACKFILL_BATCH,
+	SnapshotCollectionClaimLost,
 	SqlSnapshotBlobStore,
 } from "../../packages/coding-agent/src/core/worktree-snapshot/blob-store.ts";
 import {
@@ -433,14 +434,16 @@ describe("the backfill works in short transactions that resume where they stoppe
 	}
 
 	test.each([
-		["its own holder's", "owner", true],
-		["no other holder's", "someone else", false],
-	] as const)("a backfill renews %s claim in every batch", async (_name, holder, renewed) => {
+		["renews its own claim", "owner", true],
+		["cannot run under another holder's claim (#6831)", "someone else", false],
+	] as const)("a backfill %s", async (_name, holder, renewed) => {
 		const { database } = await oldHistory();
 		const upgraded = await openStores(database);
 		await database.run("UPDATE snapshot_collection SET holder = 'owner', claimed_at = unixepoch() - 100");
 
-		await upgraded.blobs.completeIndex({ holder });
+		const backfill = upgraded.blobs.completeIndex({ holder });
+		if (renewed) await backfill;
+		else await assert.rejects(backfill, SnapshotCollectionClaimLost);
 
 		const age = Number(
 			(await database.get<{ age: number }>("SELECT unixepoch() - claimed_at AS age FROM snapshot_collection"))?.age,
