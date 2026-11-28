@@ -91,6 +91,8 @@ export interface RpcClientOptions {
 		 * a resume does.
 		 */
 		startedSessionId?: string;
+		/** Host-approved working directory override when continuing a session whose stored cwd is missing. */
+		sessionCwdOverride?: string;
 		/** The host's startup extension check, delivered through the bootstrap file to every engine it starts. */
 		startupExtensionCheck?: StartupExtensionCheck;
 	};
@@ -237,6 +239,7 @@ export class RpcClient extends RpcClientApi {
 						this.generation === 0 ? this.options.interactiveEngine.startedSessionId : undefined,
 						this.options.interactiveEngine.startupExtensionCheck,
 						this.generation > 0,
+						this.options.interactiveEngine.sessionCwdOverride,
 					)
 				: undefined;
 			if (this.stopPromise) {
@@ -731,7 +734,8 @@ export class RpcClient extends RpcClientApi {
 		if (message) {
 			if (message.type === "engine_request_accepted") this.pendingRequests.markAccepted(message.requestId);
 			else if (message.type === "engine_shutdown_complete") shutdownComplete.resolve();
-			else if (message.type === "engine_console_closed") this.emitInteractiveEngineMessage(message, generation);
+			else if (message.type === "engine_console_closed" || message.type === "engine_session_changed")
+				this.emitInteractiveEngineMessage(message, generation);
 			return;
 		}
 		try {
@@ -775,7 +779,9 @@ export class RpcClient extends RpcClientApi {
 	private emitInteractiveEngineMessage(message: InteractiveEngineMessage, generation: number): void {
 		if (
 			this.engineMessageListeners.length === 0 &&
-			(message.type.startsWith("engine_custom_") || message.type.startsWith("engine_resources_"))
+			(message.type.startsWith("engine_custom_") ||
+				message.type.startsWith("engine_resources_") ||
+				message.type === "engine_session_changed")
 		) {
 			this.pendingEngineMessages.push(generation, message);
 		}

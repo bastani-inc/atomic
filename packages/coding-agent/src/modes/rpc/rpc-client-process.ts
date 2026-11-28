@@ -46,6 +46,7 @@ export async function prepareRpcClientBootstrap(
 	startedSessionId?: string,
 	startupExtensionCheck?: StartupExtensionCheck,
 	restarted?: boolean,
+	sessionCwdOverride?: string,
 ): Promise<PreparedRpcClientBootstrap> {
 	const guardianFile = join(tmpdir(), `atomic-engine-guardian-${process.pid}-${crypto.randomUUID()}`);
 	const waitForPrewarm = (enginePrewarm as { waitForPrewarmedEngineReady?: () => Promise<void> })
@@ -59,6 +60,7 @@ export async function prepareRpcClientBootstrap(
 			...(interactiveEngineApiKey ? { apiKey: interactiveEngineApiKey } : {}),
 			...(trustDecisions ? { trustDecisions } : {}),
 			...(startedSessionId !== undefined ? { startedSessionId } : {}),
+			...(sessionCwdOverride !== undefined ? { sessionCwdOverride } : {}),
 			...(startupExtensionCheck ? { startupExtensionCheck } : {}),
 			...(restarted === true ? { restarted: true as const } : {}),
 		}),

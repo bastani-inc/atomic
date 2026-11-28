@@ -1084,9 +1084,16 @@ export async function main(argv: string[], options?: MainOptions) {
 									message: `Could not restore model ${formatModelLabel({ provider: savedModel.provider, id: savedModel.modelId })}. Using ${finalModel.provider}/${finalModel.id}`,
 								});
 							}
+							const matchesSavedModel =
+								savedModel !== null &&
+								savedModel !== undefined &&
+								normalizeProviderId(savedModel.provider) === normalizeProviderId(finalModel.provider) &&
+								savedModel.modelId === finalModel.id;
 							runtime.replaceModelFallback();
 							created.session.agent.state.model = finalModel;
-							await sessionManager.appendModelChange(finalModel.provider, finalModel.id);
+							if (!matchesSavedModel) {
+								await sessionManager.appendModelChange(finalModel.provider, finalModel.id);
+							}
 							const continuedThinkingLevel =
 								existingSession.messages.length > 0
 									? (savedThinkingLevel ?? settingsManager.getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL)
@@ -1364,6 +1371,13 @@ export async function main(argv: string[], options?: MainOptions) {
 		if (appMode === "interactive") {
 			const choice = await promptForMissingSessionCwd(missingSessionCwdIssue, startupSettingsManager);
 			sessionManager = await openSessionInCurrentCwdOrExit(sessionManager, missingSessionCwdIssue, choice);
+		} else if (engineEnv.child === "1" && engineEnv.sessionCwdOverride !== undefined) {
+			sessionManager = await sessionManager.openSessionById(
+				sessionManager.getSessionId(),
+				engineEnv.sessionCwdOverride,
+				undefined,
+				{ history: "tail" },
+			);
 		} else {
 			console.error(chalk.red(new MissingSessionCwdError(missingSessionCwdIssue).message));
 			process.exit(1);

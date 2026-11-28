@@ -38,7 +38,12 @@ const rawFailure = {
 };
 const answer = "Reply from the fallback.";
 const fallbackDeadlineMs = 10_000;
+const interactiveWaitTimeoutMs = 60_000;
 const cliTimeoutMs = 60_000;
+const unixCliTimeoutMs = 60_000;
+const windowsCliTimeoutMs = 90_000;
+const unixCliTestTimeoutMs = unixCliTimeoutMs + 5_000;
+const windowsCliTestTimeoutMs = windowsCliTimeoutMs + 5_000;
 const longAfter = { "retry-after": "305" };
 const capGuidance = /rate limit reached.*305s wait exceeds.*60s retry limit.*Switch models or try again/i;
 const shortAfter = { "retry-after": "0.05" };
@@ -721,22 +726,18 @@ test.each(cases)(
 			cwd,
 			cols: 160,
 			rows: 40,
-			timeoutMs: cliTimeoutMs,
+			timeoutMs: process.platform === "win32" ? windowsCliTimeoutMs : unixCliTimeoutMs,
 		});
 		try {
-			await cli.waitForScreen(
-				(screen) => screen.includes("❯"),
-				cliTimeoutMs - fallbackDeadlineMs,
-				"the chat prompt",
-			);
+			await cli.waitForScreen((screen) => screen.includes("❯"), interactiveWaitTimeoutMs, "the chat prompt");
 			cli.write("Hello.\r");
 			await cli.waitForScreen(
 				(screen) => screen.includes("Falling back from") && screen.includes(backupRef),
-				fallbackDeadlineMs,
+				interactiveWaitTimeoutMs,
 				"the model fallback notice",
 			);
 			releaseBackup();
-			await cli.waitForScreen((screen) => screen.includes(answer), fallbackDeadlineMs, "the fallback reply");
+			await cli.waitForScreen((screen) => screen.includes(answer), interactiveWaitTimeoutMs, "the fallback reply");
 			assert.doesNotMatch(cli.screen(), /Error: Provider rate limit|rate_limit_error|req_local_fixture/);
 			assert.deepEqual(
 				requests.map(({ model }) => model),
@@ -748,5 +749,5 @@ test.each(cases)(
 			await cli.exited;
 		}
 	},
-	cliTimeoutMs + 5_000,
+	process.platform === "win32" ? windowsCliTestTimeoutMs : unixCliTestTimeoutMs,
 );

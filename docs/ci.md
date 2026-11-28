@@ -6,7 +6,7 @@ Pull requests need `test (all platforms)`. Releases use a separate workflow that
 
 - [Tests](../.github/workflows/test.yml) runs on pushes to `main` and when a pull request opens, gets a push, reopens or changes draft status. It runs tests and archive smoke checks on Linux and Windows, and the root unit and integration suites on macOS.
 - [Cancel closed pull request runs](../.github/workflows/cancel-closed-pr-runs.yml) runs when a pull request closes, including after a merge. The `cancel` job stops queued and running `test.yml` runs for that PR without checking out its code.
-- [CodeQL](../.github/workflows/codeql.yml) runs once a week and on manual dispatch, not on pull requests. The `analyze` job scans GitHub Actions, JavaScript and TypeScript, and Rust. Keep GitHub's CodeQL default setup disabled so this workflow can upload results.
+- [CodeQL](../.github/workflows/codeql.yml) runs once a week and on manual dispatch, not on pull requests. The `analyze` job runs the `security-and-quality` query suite across GitHub Actions, JavaScript and TypeScript, Python, and Rust. Keep both GitHub's CodeQL default setup and GitHub Code Quality default setup disabled so neither runs dynamic scans on pull requests or conflicts with this workflow's uploads.
 - [macOS tests](../.github/workflows/macos-tests.yml) runs selected root, coding-agent or native test files on a branch a maintainer dispatches. It is not a required check.
 - [Warm toolchain cache](../.github/workflows/warm-toolchain-cache.yml) warms Linux and Windows release caches on pushes to `main` or a manual dispatch on `main`.
 - [Warm macOS release cache](../.github/workflows/warm-macos-release-cache.yml) warms the macOS release cache on pushes to `main` or a manual dispatch on `main`.
@@ -183,10 +183,7 @@ Keep third-party actions pinned to full commit SHAs. Validate workflow changes w
 
 ### Node.js version
 
-The root `package.json` `engines.node` is the one source for the Node.js version. Every `actions/setup-node` step and `.atomic/blueprint.yaml` read it with `node-version-file`. Jobs with a sparse `release-tooling` checkout read `release-tooling/package.json`. CI therefore runs the newest Node.js release that satisfies the floor. The root and every published package declare the same `engines.node`. There are two exceptions:
-
-- One extra Linux job in each of `unit-tests` and `agent-suite` runs the full suite on exactly the floor (24.20.0), the oldest Node.js an npm install accepts. These matrix entries set `node: "24.20.0"`, are named for example `unit-tests (linux-x64, Node.js 24.20.0)`, and have diagnostics artifacts ending in `-node-24.20.0`. They run in parallel with the other jobs, and the result gate requires both to succeed. When you raise the floor, update the version in both matrix entries and in both `Node.js at the engines.node floor` steps.
-- The Mintlify step in `static-checks` switches to the newest Node 24 release because Mintlify refuses Node 25 and later.
+The root `package.json` `engines.node` is the one source for the Node.js version. Every `actions/setup-node` step and `.atomic/blueprint.yaml` read it with `node-version-file`. Jobs with a sparse `release-tooling` checkout read `release-tooling/package.json`. CI therefore runs the newest Node.js release that satisfies the floor. The root and every published package declare the same `engines.node`. The only exception is the Mintlify step in `static-checks`, which switches to the newest Node 24 release because Mintlify refuses Node 25 and later.
 
 `test/ci/node-version-source.test.ts` enforces these rules.
 

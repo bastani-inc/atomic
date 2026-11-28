@@ -190,6 +190,18 @@ function userMessageText(content: string | readonly { readonly type: string; rea
 		.join("");
 }
 
+export interface SettledEngineSession {
+	readonly generation: number;
+	readonly seq: number;
+	readonly sessionId: string;
+	readonly sessionLocation?: string;
+	readonly cwd?: string;
+}
+
+export function isNewerEngineSession(curGen: number, curSeq: number, nextGen: number, nextSeq: number): boolean {
+	return nextGen > curGen || (nextGen === curGen && nextSeq > curSeq);
+}
+
 export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 	private readonly client: RpcClient;
 	/** The host session's listeners, which get the engine's events through one ordered subscription. */
@@ -281,6 +293,10 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 	private remoteSessionName: string | undefined;
 	private remoteSessionId: string | undefined;
 	private remoteSessionFile: string | undefined;
+	private settledEngineSession: SettledEngineSession | undefined;
+	private hostMirrorOrder: { readonly generation: number; readonly seq: number } = { generation: 0, seq: 0 };
+	private hostSwitchInFlight = 0;
+	private mirrorSyncTail: Promise<void> = Promise.resolve();
 	private readonly health: EngineHealthController;
 	private readonly remoteCommands: RemoteCommandCatalog;
 	/** The first engine child's start, while it may still be in flight; settles once it announced readiness or failed to. */
@@ -338,11 +354,30 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 				this.engineRecoveryFailure = undefined;
 				try {
 					const manager = super.session.sessionManager;
-					await this.client.restart(manager.isPersisted() ? manager.getSessionId() : undefined, {
-						cwd: manager.getCwd(),
-						sessionDirectory: manager.getSessionDir() || undefined,
+					const settled = this.settledEngineSession;
+					const restartSessionId = manager.isPersisted()
+						? (settled?.sessionId ?? manager.getSessionId())
+						: undefined;
+					const restartCwd = settled?.cwd ?? manager.getCwd();
+					const restartSessionLocation = settled?.sessionLocation ?? manager.getSessionFile();
+					const restartSessionDir = restartSessionLocation
+						? dirname(restartSessionLocation)
+						: manager.getSessionDir() || undefined;
+					await this.client.restart(restartSessionId, {
+						cwd: restartCwd,
+						sessionDirectory: restartSessionDir,
 						trustDecisions: this.knownTrust,
 					});
+					if (restartSessionId !== undefined) {
+						const nextGeneration = this.client.getGeneration?.() ?? (settled?.generation ?? 0) + 1;
+						this.recordSettledEngineSession(
+							nextGeneration,
+							0,
+							restartSessionId,
+							restartSessionLocation,
+							restartCwd,
+						);
+					}
 					replacementReady();
 					await this.initializeFromEngine();
 				} catch (error) {
@@ -462,6 +497,21 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 				// The engine retires its session, with what it was delivering; it tells this one nothing more about them.
 				this.forgetQueuedDeliveries();
 				this.hostExtensionUIReset?.();
+				return;
+			}
+			if (message.type === "engine_session_changed") {
+				const generation = this.client.getGeneration?.() ?? 0;
+				// Always record the engine's committed session even during graceful shutdown so exit hints match it.
+				const updated = this.recordSettledEngineSession(
+					generation,
+					message.seq,
+					message.sessionId,
+					message.sessionLocation,
+					message.cwd,
+				);
+				if (updated && !this.disposed && this.hostSwitchInFlight === 0) {
+					this.scheduleMirrorSync();
+				}
 				return;
 			}
 			if (message.type !== "engine_resources_ready" && message.type !== "engine_resources_failed") return;
@@ -593,6 +643,119 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 		});
 	}
 
+	getSettledResumeTarget(): { readonly sessionId: string; readonly sessionLocation?: string } | undefined {
+		const settled = this.settledEngineSession;
+		if (!settled) return undefined;
+		return {
+			sessionId: settled.sessionId,
+			...(settled.sessionLocation === undefined ? {} : { sessionLocation: settled.sessionLocation }),
+		};
+	}
+
+	private recordSettledEngineSession(
+		generation: number,
+		seq: number,
+		sessionId: string,
+		sessionLocation?: string,
+		cwd?: string,
+	): boolean {
+		const current = this.settledEngineSession;
+		if (current !== undefined && !isNewerEngineSession(current.generation, current.seq, generation, seq)) {
+			return false;
+		}
+		this.settledEngineSession = {
+			generation,
+			seq,
+			sessionId,
+			...(sessionLocation === undefined ? {} : { sessionLocation }),
+			...(cwd === undefined ? {} : { cwd }),
+		};
+		this.remoteSessionId = sessionId;
+		if (sessionLocation !== undefined) this.remoteSessionFile = sessionLocation;
+		return true;
+	}
+
+	private recordFallbackHostSwitch(
+		settledBefore: SettledEngineSession | undefined,
+		sessionId: string,
+		sessionLocation?: string,
+		cwd?: string,
+	): SettledEngineSession {
+		if (this.settledEngineSession !== settledBefore && this.settledEngineSession !== undefined) {
+			return this.settledEngineSession;
+		}
+		const generation = this.client.getGeneration?.() ?? settledBefore?.generation ?? 0;
+		const seq = settledBefore?.generation === generation ? settledBefore.seq : 0;
+		const recorded: SettledEngineSession = {
+			generation,
+			seq,
+			sessionId,
+			...(sessionLocation === undefined ? {} : { sessionLocation }),
+			...(cwd === undefined ? {} : { cwd }),
+		};
+		this.settledEngineSession = recorded;
+		this.remoteSessionId = sessionId;
+		if (sessionLocation !== undefined) this.remoteSessionFile = sessionLocation;
+		return recorded;
+	}
+
+	private advanceHostMirrorOrder(generation: number, seq: number): void {
+		if (isNewerEngineSession(this.hostMirrorOrder.generation, this.hostMirrorOrder.seq, generation, seq)) {
+			this.hostMirrorOrder = { generation, seq };
+		}
+	}
+
+	private hasPendingMirrorSync(): boolean {
+		const target = this.settledEngineSession;
+		return (
+			target !== undefined &&
+			isNewerEngineSession(this.hostMirrorOrder.generation, this.hostMirrorOrder.seq, target.generation, target.seq)
+		);
+	}
+
+	private scheduleMirrorSync(): void {
+		const run = async () => {
+			for (;;) {
+				if (this.disposed || this.hostSwitchInFlight > 0) return;
+				const target = this.settledEngineSession;
+				if (
+					!target ||
+					!isNewerEngineSession(
+						this.hostMirrorOrder.generation,
+						this.hostMirrorOrder.seq,
+						target.generation,
+						target.seq,
+					)
+				) {
+					return;
+				}
+				const currentGeneration = this.client.getGeneration?.();
+				if (currentGeneration !== undefined && target.generation < currentGeneration) return;
+				if (super.session.sessionManager.isPersisted()) {
+					try {
+						await super.switchSession(target.sessionId, {
+							...(target.cwd !== undefined ? { cwdOverride: target.cwd } : {}),
+							sessionDirectory: target.sessionLocation ? dirname(target.sessionLocation) : undefined,
+							history: "tail",
+						});
+					} catch {
+						if (this.disposed) return;
+						return;
+					}
+				} else {
+					await this.resetUnpersistedSessionView();
+				}
+				if (this.disposed) return;
+				this.advanceHostMirrorOrder(target.generation, target.seq);
+				if (this.hasPendingMirrorSync()) continue;
+				await this.initializeFromEngine().catch(() => {});
+				return;
+			}
+		};
+		const next = this.mirrorSyncTail.then(run, run);
+		this.mirrorSyncTail = next;
+	}
+
 	/** Keep a live engine's report as soon as it arrives, before the caller waits on other engine or session work. */
 	private async getEngineState(): Promise<RpcSessionState> {
 		const generation = this.client.getGeneration?.();
@@ -616,6 +779,7 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 			const streamingEpoch = this.streamingEpoch;
 			const thinkingEpoch = this.thinkingEpoch;
 			const scope = this.remoteModelCatalog.getScopeSnapshot();
+			const settledBefore = this.settledEngineSession;
 			const state = await this.getEngineState();
 			if (generation !== undefined && !this.isCurrentResourceGeneration(generation)) return;
 			const catalog = await this.client.requestInternal<RpcModelCatalog>({
@@ -623,6 +787,13 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 				allowPartialResources: true,
 			});
 			if (generation !== undefined && !this.isCurrentResourceGeneration(generation)) return;
+			if (this.settledEngineSession !== settledBefore) {
+				if (!this.disposed && this.hostSwitchInFlight === 0 && this.hasPendingMirrorSync()) {
+					this.scheduleMirrorSync();
+				}
+				return;
+			}
+			const observedGeneration = generation ?? this.client.getGeneration?.() ?? 0;
 			if (
 				(super.session.sessionManager.isPersisted() && state.sessionId !== super.session.sessionId) ||
 				(state.sessionLocation &&
@@ -634,6 +805,26 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 					history: "tail",
 				});
 				if (generation !== undefined && !this.isCurrentResourceGeneration(generation)) return;
+				if (this.settledEngineSession !== settledBefore) {
+					if (!this.disposed && this.hostSwitchInFlight === 0 && this.hasPendingMirrorSync()) {
+						this.scheduleMirrorSync();
+					}
+					return;
+				}
+			}
+			if (super.session.sessionManager.isPersisted()) {
+				this.recordSettledEngineSession(
+					observedGeneration,
+					0,
+					state.sessionId,
+					state.sessionLocation,
+					super.session.sessionManager.getCwd(),
+				);
+			}
+			if (this.settledEngineSession?.generation === observedGeneration) {
+				this.advanceHostMirrorOrder(observedGeneration, this.settledEngineSession.seq);
+			} else {
+				this.advanceHostMirrorOrder(observedGeneration, 0);
 			}
 			const session = super.session;
 			const trustBefore = [session.settingsManager.isProjectTrusted(), this.engineProjectTrustReported] as const;
@@ -1178,92 +1369,185 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 		sessionId: string,
 		options?: Parameters<AgentSessionRuntime["switchSession"]>[1],
 	): Promise<{ cancelled: boolean }> {
-		// A session this host created just before the switch is the engine's new session, which it cannot tell by its ID.
-		const started =
-			options?.startedSession instanceof SessionManager &&
-			options.startedSession.getSessionId() === sessionId &&
-			options.startedSession.takeStartedSession();
-		const result = started
-			? await this.client.requestInternal<{ cancelled: boolean; notices?: readonly RpcResumeNotice[] }>({
-					type: "switch_session",
-					sessionId,
-					cwdOverride: options?.cwdOverride,
-					sessionDirectory: options?.sessionDirectory,
-					startedSession: true,
-				})
-			: await this.client.switchSession(sessionId, options?.cwdOverride, options?.sessionDirectory);
-		if (!result.cancelled) {
-			this.discardHeldHostEvents();
-			this.queueResumeNotices(result.notices ?? []);
-			await super.switchSession(sessionId, {
-				cwdOverride: options?.cwdOverride,
-				sessionDirectory: options?.sessionDirectory,
-				history: options?.history,
-			});
-			await this.initializeFromEngine();
-			if (options?.withSession) await options.withSession(this.session.createReplacedSessionContext());
+		const settledBefore = this.settledEngineSession;
+		this.hostSwitchInFlight += 1;
+		try {
+			// A session this host created just before the switch is the engine's new session, which it cannot tell by its ID.
+			const started =
+				options?.startedSession instanceof SessionManager &&
+				options.startedSession.getSessionId() === sessionId &&
+				options.startedSession.takeStartedSession();
+			const result = started
+				? await this.client.requestInternal<{ cancelled: boolean; notices?: readonly RpcResumeNotice[] }>({
+						type: "switch_session",
+						sessionId,
+						cwdOverride: options?.cwdOverride,
+						sessionDirectory: options?.sessionDirectory,
+						startedSession: true,
+					})
+				: await this.client.switchSession(sessionId, options?.cwdOverride, options?.sessionDirectory);
+			if (!result.cancelled) {
+				this.discardHeldHostEvents();
+				this.queueResumeNotices(result.notices ?? []);
+				const settled = this.settledEngineSession !== settledBefore ? this.settledEngineSession : undefined;
+				const targetSessionId = settled?.sessionId ?? sessionId;
+				const targetSessionDirectory = settled?.sessionLocation
+					? dirname(settled.sessionLocation)
+					: options?.sessionDirectory;
+				const targetCwdOverride = settled?.cwd ?? options?.cwdOverride;
+				const applied = this.recordFallbackHostSwitch(
+					settledBefore,
+					targetSessionId,
+					settled?.sessionLocation,
+					targetCwdOverride,
+				);
+				await super.switchSession(targetSessionId, {
+					cwdOverride: targetCwdOverride,
+					sessionDirectory: targetSessionDirectory,
+					history: options?.history,
+				});
+				this.advanceHostMirrorOrder(applied.generation, applied.seq);
+				await this.initializeFromEngine();
+				if (options?.withSession) await options.withSession(this.session.createReplacedSessionContext());
+			}
+			return { cancelled: result.cancelled };
+		} finally {
+			this.hostSwitchInFlight -= 1;
+			if (!this.disposed && this.hostSwitchInFlight === 0 && this.hasPendingMirrorSync()) {
+				this.scheduleMirrorSync();
+			}
 		}
-		return { cancelled: result.cancelled };
 	}
 
 	override async newSession(options?: { parentSession?: string }): Promise<{ cancelled: boolean }> {
-		const result = await this.client.newSession(options?.parentSession);
-		if (result.cancelled) return result;
-		this.discardHeldHostEvents();
-		const state = await this.getEngineState();
-		if (super.session.sessionManager.isPersisted())
-			await super.switchSession(state.sessionId, {
-				sessionDirectory: state.sessionLocation ? dirname(state.sessionLocation) : undefined,
-				history: "tail",
-			});
-		else await this.resetUnpersistedSessionView();
-		await this.initializeFromEngine();
-		return result;
+		const settledBefore = this.settledEngineSession;
+		this.hostSwitchInFlight += 1;
+		try {
+			const result = await this.client.newSession(options?.parentSession);
+			if (result.cancelled) return result;
+			this.discardHeldHostEvents();
+			const state = await this.getEngineState();
+			const settled = this.settledEngineSession !== settledBefore ? this.settledEngineSession : undefined;
+			const targetSessionId = settled?.sessionId ?? state.sessionId;
+			const targetSessionLocation = settled?.sessionLocation ?? state.sessionLocation;
+			if (super.session.sessionManager.isPersisted()) {
+				const applied = this.recordFallbackHostSwitch(
+					settledBefore,
+					targetSessionId,
+					targetSessionLocation,
+					settled?.cwd,
+				);
+				await super.switchSession(targetSessionId, {
+					...(settled?.cwd !== undefined ? { cwdOverride: settled.cwd } : {}),
+					sessionDirectory: targetSessionLocation ? dirname(targetSessionLocation) : undefined,
+					history: "tail",
+				});
+				this.advanceHostMirrorOrder(applied.generation, applied.seq);
+			} else {
+				await this.resetUnpersistedSessionView();
+				if (settled) this.advanceHostMirrorOrder(settled.generation, settled.seq);
+			}
+			await this.initializeFromEngine();
+			return result;
+		} finally {
+			this.hostSwitchInFlight -= 1;
+			if (!this.disposed && this.hostSwitchInFlight === 0 && this.hasPendingMirrorSync()) {
+				this.scheduleMirrorSync();
+			}
+		}
 	}
 
 	override async importFromJsonl(inputPath: string, cwdOverride?: string): Promise<{ cancelled: boolean }> {
-		const result = await this.client.requestInternal<{ cancelled: boolean; notices?: readonly RpcResumeNotice[] }>({
-			type: "import_session",
-			inputPath,
-			cwdOverride,
-		});
-		if (result.cancelled) return { cancelled: true };
-		this.discardHeldHostEvents();
-		this.queueResumeNotices(result.notices ?? []);
-		const state = await this.getEngineState();
-		if (super.session.sessionManager.isPersisted())
-			await super.switchSession(state.sessionId, {
-				cwdOverride,
-				sessionDirectory: state.sessionLocation ? dirname(state.sessionLocation) : undefined,
-				history: "tail",
-			});
-		await this.initializeFromEngine();
-		return { cancelled: false };
+		const settledBefore = this.settledEngineSession;
+		this.hostSwitchInFlight += 1;
+		try {
+			const result = await this.client.requestInternal<{ cancelled: boolean; notices?: readonly RpcResumeNotice[] }>(
+				{
+					type: "import_session",
+					inputPath,
+					cwdOverride,
+				},
+			);
+			if (result.cancelled) return { cancelled: true };
+			this.discardHeldHostEvents();
+			this.queueResumeNotices(result.notices ?? []);
+			const state = await this.getEngineState();
+			const settled = this.settledEngineSession !== settledBefore ? this.settledEngineSession : undefined;
+			const targetSessionId = settled?.sessionId ?? state.sessionId;
+			const targetSessionLocation = settled?.sessionLocation ?? state.sessionLocation;
+			const targetCwdOverride = settled?.cwd ?? cwdOverride;
+			if (super.session.sessionManager.isPersisted()) {
+				const applied = this.recordFallbackHostSwitch(
+					settledBefore,
+					targetSessionId,
+					targetSessionLocation,
+					targetCwdOverride,
+				);
+				await super.switchSession(targetSessionId, {
+					cwdOverride: targetCwdOverride,
+					sessionDirectory: targetSessionLocation ? dirname(targetSessionLocation) : undefined,
+					history: "tail",
+				});
+				this.advanceHostMirrorOrder(applied.generation, applied.seq);
+			} else if (settled) {
+				this.advanceHostMirrorOrder(settled.generation, settled.seq);
+			}
+			await this.initializeFromEngine();
+			return { cancelled: false };
+		} finally {
+			this.hostSwitchInFlight -= 1;
+			if (!this.disposed && this.hostSwitchInFlight === 0 && this.hasPendingMirrorSync()) {
+				this.scheduleMirrorSync();
+			}
+		}
 	}
 
 	override async fork(
 		entryId: string,
 		options?: { position?: "before" | "at" },
 	): Promise<{ cancelled: boolean; selectedText?: string }> {
-		let selectedText: string | undefined;
-		let cancelled: boolean;
-		if (options?.position === "at") {
-			cancelled = (await this.client.clone()).cancelled;
-		} else {
-			const result = await this.client.fork(entryId);
-			cancelled = result.cancelled;
-			selectedText = result.text;
+		const settledBefore = this.settledEngineSession;
+		this.hostSwitchInFlight += 1;
+		try {
+			let selectedText: string | undefined;
+			let cancelled: boolean;
+			if (options?.position === "at") {
+				cancelled = (await this.client.clone()).cancelled;
+			} else {
+				const result = await this.client.fork(entryId);
+				cancelled = result.cancelled;
+				selectedText = result.text;
+			}
+			if (cancelled) return { cancelled: true };
+			this.discardHeldHostEvents();
+			const state = await this.getEngineState();
+			const settled = this.settledEngineSession !== settledBefore ? this.settledEngineSession : undefined;
+			const targetSessionId = settled?.sessionId ?? state.sessionId;
+			const targetSessionLocation = settled?.sessionLocation ?? state.sessionLocation;
+			if (super.session.sessionManager.isPersisted()) {
+				const applied = this.recordFallbackHostSwitch(
+					settledBefore,
+					targetSessionId,
+					targetSessionLocation,
+					settled?.cwd,
+				);
+				await super.switchSession(targetSessionId, {
+					...(settled?.cwd !== undefined ? { cwdOverride: settled.cwd } : {}),
+					sessionDirectory: targetSessionLocation ? dirname(targetSessionLocation) : undefined,
+					history: "tail",
+				});
+				this.advanceHostMirrorOrder(applied.generation, applied.seq);
+			} else if (settled) {
+				this.advanceHostMirrorOrder(settled.generation, settled.seq);
+			}
+			await this.initializeFromEngine();
+			return { cancelled: false, selectedText };
+		} finally {
+			this.hostSwitchInFlight -= 1;
+			if (!this.disposed && this.hostSwitchInFlight === 0 && this.hasPendingMirrorSync()) {
+				this.scheduleMirrorSync();
+			}
 		}
-		if (cancelled) return { cancelled: true };
-		this.discardHeldHostEvents();
-		const state = await this.getEngineState();
-		if (super.session.sessionManager.isPersisted())
-			await super.switchSession(state.sessionId, {
-				sessionDirectory: state.sessionLocation ? dirname(state.sessionLocation) : undefined,
-				history: "tail",
-			});
-		await this.initializeFromEngine();
-		return { cancelled: false, selectedText };
 	}
 
 	/**

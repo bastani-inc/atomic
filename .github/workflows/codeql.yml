@@ -1,8 +1,9 @@
 name: CodeQL
 
-# CodeQL scans the whole repository once a week (and on manual dispatch) instead of on every pull request,
-# so pull requests don't wait for it or use runners for it. GitHub's Code Quality checks still run on pull
-# requests. Keep GitHub's CodeQL default setup disabled so this workflow can upload results.
+# CodeQL scans the whole repository (security and quality queries) once a week and on manual dispatch instead
+# of on every pull request, so pull requests don't wait for it or use runners for it. Keep GitHub's CodeQL
+# default setup and GitHub Code Quality default setup disabled so neither runs dynamic scans on pull requests
+# or conflicts with this workflow's uploads.
 permissions:
   contents: read
 
@@ -32,10 +33,10 @@ jobs:
       # the ruleset unsatisfied, and the failure is easier to read per language.
       fail-fast: false
       matrix:
-        # Mirrors the languages default setup had configured. `javascript` and
+        # Mirrors the languages previously scanned by CodeQL and Code Quality default setup. `javascript` and
         # `typescript` are aliases that CodeQL resolves to `javascript-typescript`,
         # so listing that one covers both without analyzing the tree twice.
-        language: [actions, javascript-typescript, rust]
+        language: [actions, javascript-typescript, python, rust]
     steps:
       # A standard clone, like every other job; docs/ci.md explains why no job
       # uses the Namespace git mirror.
@@ -56,9 +57,8 @@ jobs:
           # here supports it, which keeps the job off the Rust toolchain and off
           # `npm ci` entirely.
           build-mode: none
-          # Default setup used the `default` query suite rather than
-          # `security-extended`; the ruleset thresholds were tuned against it.
-          queries: ""
+          # Run both security and code-quality queries weekly so GitHub Code Quality default setup stays off on PRs.
+          queries: security-and-quality
 
       - name: Perform CodeQL analysis
         uses: github/codeql-action/analyze@18420e3271f74589575af831a523c833acda327f # codeql-bundle-v2.26.2

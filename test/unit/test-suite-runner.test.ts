@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { glob } from "tinyglobby";
 import { test } from "vitest";
+import { type LostWorkerRecord, trackWorkerFork } from "../global-setup-lost-workers.js";
 import { bunExecutable, fileExists, readStreamText, readText, spawnProcess } from "../helpers/runtime.js";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
@@ -464,7 +467,7 @@ test(
 			[process.execPath, join(root, "node_modules", "vitest", "vitest.mjs"), "--run", "--project", "unit"],
 		);
 		assert.notEqual(result.code, 0);
-		assert.match(result.output, /Worker exited unexpectedly/);
+		assert.match(result.output, /Worker exited unexpectedly|write EPIPE|Worker forks emitted error/);
 		assert.match(result.output, /Lost test worker: suite\.test\.ts/);
 		assert.match(result.output, expectedLostWorkerKillStatus());
 		assert.match(result.output, /::error title=Lost test worker: real suite::suite\.test\.ts exited with code /);
@@ -504,7 +507,7 @@ test(
 			},
 		);
 		assert.notEqual(result.code, 0);
-		assert.match(result.output, /Worker exited unexpectedly/);
+		assert.match(result.output, /Worker exited unexpectedly|write EPIPE|Worker forks emitted error/);
 		assert.match(result.output, /Lost test worker: test\/\.tmp-test-suite-runner-real-[^/]+\/suite\.test\.ts/);
 		assert.match(result.output, expectedLostWorkerKillStatus());
 		assert.match(
@@ -560,3 +563,67 @@ test(
 	},
 	REAL_VITEST_SUITE_TIMEOUT_MS,
 );
+
+function createFakeWorkerFork(): ChildProcess {
+	const emitter = new EventEmitter();
+	const fake = Object.assign(emitter, {
+		send: () => true,
+		kill: () => true,
+	});
+	return fake as unknown as ChildProcess;
+}
+
+test("lost-worker attribution survives an IPC write EPIPE followed by Vitest force-stop kill (#5325)", () => {
+	for (const platform of ["darwin", "linux", "win32"] as const) {
+		const lost: LostWorkerRecord[] = [];
+		const child = createFakeWorkerFork();
+		trackWorkerFork(child, { platform, onLost: (record) => lost.push(record) });
+		child.send({
+			type: "start",
+			context: { config: { root: "/repo" }, files: [{ filepath: "/repo/test/suite.test.ts" }] },
+		});
+		child.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE", errno: -32, syscall: "write" }));
+		child.kill("SIGTERM");
+		child.emit("exit", platform === "win32" ? 1 : null, platform === "win32" ? null : "SIGKILL");
+
+		assert.equal(lost.length, 1, `expected lost-worker record on ${platform}`);
+		assert.deepEqual(lost[0]?.files, ["test/suite.test.ts"]);
+		assert.equal(lost[0]?.signal, platform === "win32" ? null : "SIGKILL");
+	}
+});
+
+test("lost-worker attribution suppresses normal stop and matching host kill, but reports signal mismatches (#5325)", () => {
+	const normalLost: LostWorkerRecord[] = [];
+	const normalChild = createFakeWorkerFork();
+	trackWorkerFork(normalChild, { platform: "darwin", onLost: (record) => normalLost.push(record) });
+	normalChild.send({
+		type: "start",
+		context: { config: { root: "/repo" }, files: [{ filepath: "/repo/test/suite.test.ts" }] },
+	});
+	normalChild.send({ type: "stop" });
+	normalChild.emit("exit", 0, null);
+	assert.equal(normalLost.length, 0);
+
+	const killedLost: LostWorkerRecord[] = [];
+	const killedChild = createFakeWorkerFork();
+	trackWorkerFork(killedChild, { platform: "darwin", onLost: (record) => killedLost.push(record) });
+	killedChild.send({
+		type: "start",
+		context: { config: { root: "/repo" }, files: [{ filepath: "/repo/test/suite.test.ts" }] },
+	});
+	killedChild.kill("SIGTERM");
+	killedChild.emit("exit", null, "SIGTERM");
+	assert.equal(killedLost.length, 0);
+
+	const mismatchLost: LostWorkerRecord[] = [];
+	const mismatchChild = createFakeWorkerFork();
+	trackWorkerFork(mismatchChild, { platform: "darwin", onLost: (record) => mismatchLost.push(record) });
+	mismatchChild.send({
+		type: "start",
+		context: { config: { root: "/repo" }, files: [{ filepath: "/repo/test/suite.test.ts" }] },
+	});
+	mismatchChild.kill("SIGTERM");
+	mismatchChild.emit("exit", null, "SIGKILL");
+	assert.equal(mismatchLost.length, 1);
+	assert.equal(mismatchLost[0]?.signal, "SIGKILL");
+});

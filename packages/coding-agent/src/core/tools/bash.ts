@@ -582,6 +582,8 @@ export function createBashToolDefinition(
 			const output = new OutputAccumulator({
 				tempFilePrefix: presentation.tempFilePrefix,
 				tempDir: resolveSessionTempDir(),
+				sanitizeTerminalOutput: bashCommand.pty === true,
+				normalizeCr: bashCommand.pty === true,
 			});
 			let acceptingOutput = true;
 			let updateTimer: NodeJS.Timeout | undefined;
@@ -596,7 +598,7 @@ export function createBashToolDefinition(
 					content: [{ type: "text", text: snapshot.content || "" }],
 					details: {
 						truncation: snapshot.truncation.truncated ? snapshot.truncation : undefined,
-						fullOutputPath: snapshot.fullOutputPath,
+						fullOutputPath: snapshot.truncation.truncated ? snapshot.fullOutputPath : undefined,
 					},
 				});
 			};

@@ -10,7 +10,12 @@ import { inheritForkScope } from "./fork-store-scope.js";
 import { type JsonlSessionFile, JsonlSessionStore } from "./jsonl-session-store.js";
 import { latestLegacyMessageTime, summarizeLegacySession } from "./legacy-session-summary.js";
 import { findSessionCompaction, readSessionTail, sessionRangeOf } from "./session-resume.js";
-import { summarizeSession } from "./session-summary.js";
+import {
+	isBetterMostRecentCandidate,
+	markPreferResumableSupported,
+	summarizeSession,
+	supportsPreferResumable,
+} from "./session-summary.js";
 import type {
 	ForkArchiveSource,
 	OversizedSessionEntry,
@@ -76,6 +81,7 @@ export class LegacySessionStore implements SessionStore {
 		this.inner = inner;
 		this.legacyDirectory = options.legacyDirectory;
 		this.databasePath = options.databasePath;
+		if (supportsPreferResumable(inner)) markPreferResumableSupported(this);
 		const { putBlob, getBlob, readForkWindow } = inner;
 		if (readForkWindow)
 			this.readForkWindow = async (id, entryId, options) => {
@@ -364,12 +370,14 @@ export class LegacySessionStore implements SessionStore {
 	async findMostRecent(query: {
 		readonly cwd: string;
 		readonly includeInternal?: boolean;
+		readonly preferResumable?: boolean;
 	}): Promise<SessionSummary | undefined> {
+		const preferResumable = query.preferResumable === true;
 		let latest = await this.inner.findMostRecent(query);
-		for await (const file of this.legacyFiles(query)) {
+		for await (const file of this.legacyFiles({ cwd: query.cwd, includeInternal: query.includeInternal })) {
 			if ((await this.inner.readHeader(file.header.id)) !== undefined) continue;
 			const summary = await this.summarize(file.header.id);
-			if (summary !== undefined && (!latest || Date.parse(summary.modifiedAt) > Date.parse(latest.modifiedAt))) {
+			if (summary !== undefined && isBetterMostRecentCandidate(summary, latest, preferResumable)) {
 				latest = summary;
 			}
 		}

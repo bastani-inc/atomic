@@ -40,7 +40,7 @@ export const DEFAULT_HISTORY_BUDGET: HistoryBudget = { bytes: 40_000, rows: 250_
  * `Number.POSITIVE_INFINITY`, as such a task has no time limit.
  */
 export const historyTaskTimeBudget = asyncScope<number>();
-export const HISTORY_TEXT_FORMAT = 2;
+export const HISTORY_TEXT_FORMAT = 3;
 export const MAX_MATCHES_PER_SESSION = 10;
 
 const SLICE_MS = 2;

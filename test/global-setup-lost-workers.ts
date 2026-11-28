@@ -95,18 +95,32 @@ type SendArgs = [
 	callback?: (error: Error | null) => void,
 ];
 
-function trackWorkerFork(child: ChildProcess): void {
+export function trackWorkerFork(
+	child: ChildProcess,
+	options?: {
+		readonly platform?: NodeJS.Platform;
+		readonly onLost?: (record: LostWorkerRecord) => void;
+	},
+): void {
+	const platform = options?.platform ?? process.platform;
 	const startedAt = Date.now();
 	const files: string[] = [];
 	let rootDir = process.cwd();
-	let expected = false;
+	let stopSent = false;
+	let workerErrored = false;
+	let killedByHost = false;
+	const sentKillSignals = new Set<NodeJS.Signals | number>();
+
+	child.on("error", () => {
+		if (!stopSent) workerErrored = true;
+	});
 
 	const originalSend = child.send.bind(child) as (...args: SendArgs) => boolean;
 	child.send = ((...args: SendArgs): boolean => {
 		const [message] = args;
 		if (typeof message === "object" && message !== null) {
 			const workerMessage = message as VitestWorkerMessage;
-			if (workerMessage.type === "stop") expected = true;
+			if (workerMessage.type === "stop") stopSent = true;
 			const configRoot = workerMessage.context?.config?.root;
 			if (typeof configRoot === "string" && configRoot.length > 0) rootDir = configRoot;
 			const messageFiles = workerMessage.context?.files;
@@ -125,20 +139,29 @@ function trackWorkerFork(child: ChildProcess): void {
 
 	const originalKill = child.kill.bind(child);
 	child.kill = ((signal?: NodeJS.Signals | number): boolean => {
-		expected = true;
+		if (!workerErrored && signal !== 0) {
+			killedByHost = true;
+			sentKillSignals.add(signal ?? "SIGTERM");
+		}
 		return originalKill(signal);
 	}) as typeof child.kill;
 
 	child.once("exit", (code, signal) => {
-		if (expected) return;
+		const expectedByKill =
+			!workerErrored && (platform === "win32" ? killedByHost : signal !== null && sentKillSignals.has(signal));
+		if (stopSent || expectedByKill) return;
 		const record: LostWorkerRecord = {
 			files: [...files],
 			code,
 			signal,
-			meaning: decodeExit(code, signal),
+			meaning: decodeExit(code, signal, platform),
 			elapsedMs: Math.max(0, Date.now() - startedAt),
 			freeMemoryBytes: freemem(),
 		};
+		if (options?.onLost) {
+			options.onLost(record);
+			return;
+		}
 		process.stderr.write(`Lost test worker: ${formatLostWorkerSummary(record)}\n`);
 		const outputFile = process.env.ATOMIC_TEST_LOST_WORKERS_FILE;
 		if (outputFile) {

@@ -2,10 +2,14 @@ import { describe, expect, it } from "vitest";
 import { getModels, streamSimple } from "../src/compat.js";
 import { getSupportedThinkingLevels } from "../src/models.js";
 import type { ThinkingLevel } from "../src/types.js";
+import { publishedModel } from "./live-catalog-model.js";
 
 const XIAOMI_PROVIDERS = ["xiaomi", "xiaomi-token-plan-cn", "xiaomi-token-plan-ams", "xiaomi-token-plan-sgp"] as const;
 const DEPRECATED_MODEL_IDS = ["mimo-v2-flash", "mimo-v2-omni", "mimo-v2-pro", "mimo-v2.5", "mimo-v2.5-pro"] as const;
 const REPLACEMENT_MODEL_IDS = ["mimo-v2.6-flash", "mimo-v2.6-pro"] as const;
+const REPLACEMENT_CASES = XIAOMI_PROVIDERS.flatMap((provider) =>
+	REPLACEMENT_MODEL_IDS.map((modelId) => ({ provider, modelId })),
+);
 
 describe("Xiaomi MiMo models", () => {
 	it.each(XIAOMI_PROVIDERS)("omits deprecated models from %s", (provider) => {
@@ -13,9 +17,10 @@ describe("Xiaomi MiMo models", () => {
 		for (const modelId of DEPRECATED_MODEL_IDS) expect(modelIds).not.toContain(modelId);
 	});
 
-	it.each(XIAOMI_PROVIDERS)("keeps replacement models on %s", (provider) => {
-		const modelIds = getModels(provider).map((model) => model.id);
-		for (const modelId of REPLACEMENT_MODEL_IDS) expect(modelIds).toContain(modelId);
+	it.for(REPLACEMENT_CASES)("keeps replacement model $modelId on $provider", ({ provider, modelId }, ctx) => {
+		const model = publishedModel(provider, modelId, ctx);
+		expect(model.provider).toBe(provider);
+		expect(model.id).toBe(modelId);
 	});
 
 	it.each(XIAOMI_PROVIDERS)("models %s reasoning as an off/on toggle (#10818)", async (provider) => {

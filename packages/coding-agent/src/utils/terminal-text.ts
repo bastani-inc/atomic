@@ -35,7 +35,7 @@ function isControlStringIntroducer8Bit(code: number): boolean {
 // Final bytes that end a two-character escape sequence (the strip-ansi set). After any other character only the
 // ESC is dropped, so text such as "\x1bend" keeps its letters; without the ESC the terminal sees plain text.
 function isEscapeFinal(code: number): boolean {
-	return /[\dA-PR-TZcf-nq-uy=><~]/.test(String.fromCharCode(code));
+	return /[\dA-PR-TZcf-nq-uy=><~\\]/.test(String.fromCharCode(code));
 }
 
 function isDroppedCharacter(code: number): boolean {

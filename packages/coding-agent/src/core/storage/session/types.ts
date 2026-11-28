@@ -813,6 +813,7 @@ export interface SessionStore {
 	findMostRecent(query: {
 		readonly cwd: string;
 		readonly includeInternal?: boolean;
+		readonly preferResumable?: boolean;
 	}): Promise<SessionSummary | undefined>;
 	/**
 	 * Nothing live holds the session any more: it was released, and its history is read again only when the session is

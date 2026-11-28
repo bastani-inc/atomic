@@ -32,6 +32,8 @@ export interface InteractiveEngineStartupEnv {
 	readonly queuedDeliveries?: true;
 	/** The session the host started for this engine to open, as a new session or a fork. */
 	readonly startedSessionId?: string;
+	/** Host-approved working directory override when continuing a session whose stored cwd is missing. */
+	readonly sessionCwdOverride?: string;
 	/** This engine replaced one that stopped unexpectedly; suppress user-facing startup resume prompts. */
 	readonly restarted?: true;
 }
@@ -76,6 +78,9 @@ export function captureInteractiveEngineStartupEnv(
 					...(bootstrap.startupExtensionCheck ? { startupExtensionCheck: bootstrap.startupExtensionCheck } : {}),
 					...(bootstrap.queuedDeliveries ? { queuedDeliveries: true as const } : {}),
 					...(bootstrap.startedSessionId !== undefined ? { startedSessionId: bootstrap.startedSessionId } : {}),
+					...(bootstrap.sessionCwdOverride !== undefined
+						? { sessionCwdOverride: bootstrap.sessionCwdOverride }
+						: {}),
 					...(bootstrap.restarted ? { restarted: true as const } : {}),
 				}
 			: {

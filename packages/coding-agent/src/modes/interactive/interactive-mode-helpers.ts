@@ -1,4 +1,6 @@
+import { dirname } from "node:path";
 import { builtinProviders } from "@bastani/atomic-ai/providers/all";
+import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
 import { sqliteSessionResumeArgs } from "../../core/session-resume-args.js";
 import { pathExists } from "../../core/tools/path-utils.ts";
 import { isUnknownModel } from "../../core/unknown-model.ts";
@@ -118,25 +120,46 @@ export function isAnthropicSubscriptionAuthKey(apiKey: string | undefined): bool
 	return typeof apiKey === "string" && apiKey.startsWith("sk-ant-oat");
 }
 
+export interface ResumeTargetHost {
+	getSettledResumeTarget(): { readonly sessionId: string; readonly sessionLocation?: string } | undefined;
+}
+
+function settledResumeTarget(
+	runtimeHost: AgentSessionRuntime | ResumeTargetHost | undefined,
+): { readonly sessionId: string; readonly sessionLocation?: string } | undefined {
+	if (
+		runtimeHost !== undefined &&
+		"getSettledResumeTarget" in runtimeHost &&
+		typeof runtimeHost.getSettledResumeTarget === "function"
+	) {
+		return runtimeHost.getSettledResumeTarget();
+	}
+	return undefined;
+}
+
 /** The command that resumes this session, quoted for the shell people use on `platform`. */
 export async function formatResumeCommand(
 	sessionManager: SessionManager,
 	platform: NodeJS.Platform = process.platform,
+	runtimeHost?: AgentSessionRuntime | ResumeTargetHost,
 ): Promise<string | undefined> {
 	if (!process.stdout.isTTY) return undefined;
 	if (!sessionManager.isPersisted()) return undefined;
 
-	const sessionFile = sessionManager.getSessionFile();
+	const settled = settledResumeTarget(runtimeHost);
+	const sessionId = settled?.sessionId ?? sessionManager.getSessionId();
+	const sessionFile = settled?.sessionLocation ?? sessionManager.getSessionFile();
 	if (sessionFile && !(await pathExists(sessionFile))) return undefined;
 
 	const quote = (value: string) => quoteForShell(value, platform);
 	const args = [APP_NAME];
 	if (sessionManager.getSessionStore().descriptor.adapter === "jsonl") {
-		args.push("--session-dir", quote(sessionManager.getSessionDir()));
+		const sessionDir = settled?.sessionLocation ? dirname(settled.sessionLocation) : sessionManager.getSessionDir();
+		args.push("--session-dir", quote(sessionDir));
 	} else {
 		args.push(...sqliteSessionResumeArgs(sessionManager.getSessionStore()).map(quote));
 	}
-	args.push("--session", quote(sessionManager.getSessionId()));
+	args.push("--session", quote(sessionId));
 	return args.join(" ");
 }
 

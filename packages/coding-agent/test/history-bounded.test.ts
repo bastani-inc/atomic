@@ -1512,11 +1512,11 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 				message("e2", "assistant", "oversized-tail-needle-token", BASE + 1000),
 			]);
 			const index = store.searchIndex!;
-			const cov = await index.coverage("oversized", 2);
+			const cov = await index.coverage("oversized", HISTORY_TEXT_FORMAT);
 			assert.equal(
 				await index.extend(
 					"oversized",
-					2,
+					HISTORY_TEXT_FORMAT,
 					0,
 					2,
 					[

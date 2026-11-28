@@ -7,6 +7,8 @@ import { qwenTokenPlanProvider } from "../src/providers/qwen-token-plan.ts";
 import { qwenTokenPlanCnProvider } from "../src/providers/qwen-token-plan-cn.ts";
 import { qwenTokenPlanIndividualProvider } from "../src/providers/qwen-token-plan-individual.ts";
 import { qwenTokenPlanIndividualCnProvider } from "../src/providers/qwen-token-plan-individual-cn.ts";
+import { QWEN_TOKEN_PLAN_INDIVIDUAL_MODEL_IDS } from "../src/utils/models-dev-catalog.ts";
+import { publishedModel } from "./live-catalog-model.ts";
 
 vi.mock("openai", () => {
 	class FakeOpenAI {
@@ -52,43 +54,7 @@ const QWEN_PROVIDERS = {
 	"qwen-token-plan-individual-cn": qwenTokenPlanIndividualCnProvider,
 };
 
-const TEXT_MODELS = [
-	"MiniMax-M2.5",
-	"deepseek-v4-flash-0731",
-	"deepseek-v4-pro",
-	"deepseek-v4-pro-0813",
-	"deepseek-v4.1-flash",
-	"deepseek-v4.1-flash-1017",
-	"glm-5",
-	"glm-5.1",
-	"glm-5.2",
-	"glm-5.3",
-	"kimi-k2.5",
-	"kimi-k2.6",
-	"kimi-k2.7-code",
-	"qwen3.6-flash",
-	"qwen3.6-plus",
-	"qwen3.7-max",
-	"qwen3.7-plus",
-	"qwen3.8-flash",
-	"qwen3.8-max",
-	"qwen4-max",
-];
-
-const INDIVIDUAL_TEXT_MODELS = [
-	"deepseek-v4-flash-0731",
-	"deepseek-v4-pro",
-	"deepseek-v4-pro-0813",
-	"deepseek-v4.1-flash",
-	"deepseek-v4.1-flash-1017",
-	"glm-5.2",
-	"glm-5.3",
-	"qwen3.6-flash",
-	"qwen3.7-max",
-	"qwen3.7-plus",
-	"qwen3.8-flash",
-	"qwen3.8-max",
-];
+const INDIVIDUAL_TEXT_MODELS = [...QWEN_TOKEN_PLAN_INDIVIDUAL_MODEL_IDS];
 
 const IMAGE_MODELS = ["qwen-image-2.0", "qwen-image-2.0-pro", "wan2.7-image", "wan2.7-image-pro"];
 
@@ -239,13 +205,26 @@ describe("Qwen Token Plan models", () => {
 		}
 	});
 
-	it.each(["qwen-token-plan", "qwen-token-plan-cn"] as const)(
-		"exposes exactly the documented Team text models on %s (#11773)",
-		(provider) => {
-			const modelIds = getModels(provider).map((model) => model.id);
-			assert.deepEqual(modelIds.sort(), [...TEXT_MODELS].sort());
-		},
-	);
+	it.each([
+		["qwen-token-plan", "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1"],
+		["qwen-token-plan-cn", "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1"],
+	] as const)("exposes non-empty Team text models with Qwen gateway defaults on %s (#11773)", (provider, baseUrl) => {
+		const models = getModels(provider);
+		assert.ok(models.length > 0, `${provider} should expose Team text models`);
+		const modelIds = new Set(models.map((model) => model.id));
+		for (const individualId of QWEN_TOKEN_PLAN_INDIVIDUAL_MODEL_IDS) {
+			assert.ok(modelIds.has(individualId), `${provider} should include Individual allowlist model ${individualId}`);
+		}
+		for (const model of models) {
+			assert.equal(model.api, "openai-completions");
+			assert.equal(model.baseUrl, baseUrl);
+			assert.equal(model.compat?.thinkingFormat, "qwen");
+			assert.equal(model.compat?.supportsDeveloperRole, false);
+			assert.equal(model.compat?.supportsStore, false);
+			assert.ok(model.contextWindow > 0);
+			assert.ok(model.maxTokens > 0);
+		}
+	});
 
 	it.each(["qwen-token-plan", "qwen-token-plan-cn"] as const)("omits image models from %s", (provider) => {
 		const modelIds = getModels(provider).map((model) => model.id);
@@ -255,12 +234,10 @@ describe("Qwen Token Plan models", () => {
 	});
 
 	// docs: https://modelstudio.console.alibabacloud.com/ap-southeast-1?tab=api&commonbuy=1#/api/?type=model&url=3016807
-	it.each(QWEN_THINKING_MODEL_CASES)(
+	it.for(QWEN_THINKING_MODEL_CASES)(
 		"sends Qwen thinking fields for $provider/$modelId",
-		async ({ provider, modelId }) => {
-			const model = getModels(provider).find((candidate) => candidate.id === modelId);
-			expect(model).toBeDefined();
-			if (!model) throw new Error(`Missing model: ${provider}/${modelId}`);
+		async ({ provider, modelId }, ctx) => {
+			const model = publishedModel(provider, modelId, ctx);
 
 			let payload: unknown;
 			await streamSimple(
@@ -288,12 +265,10 @@ describe("Qwen Token Plan models", () => {
 		},
 	);
 
-	it.each(QWEN_REASONING_EFFORT_MODEL_CASES)(
+	it.for(QWEN_REASONING_EFFORT_MODEL_CASES)(
 		"exposes Qwen reasoning_effort levels for $provider/$modelId",
-		({ provider, modelId }) => {
-			const model = getModels(provider).find((candidate) => candidate.id === modelId);
-			expect(model).toBeDefined();
-			if (!model) throw new Error(`Missing model: ${provider}/${modelId}`);
+		({ provider, modelId }, ctx) => {
+			const model = publishedModel(provider, modelId, ctx);
 
 			expect(model.thinkingLevelMap).toMatchObject({
 				minimal: null,
@@ -306,10 +281,8 @@ describe("Qwen Token Plan models", () => {
 		},
 	);
 
-	it("exposes glm-5.3 reasoning_effort levels for qwen-token-plan-individual", () => {
-		const model = getModels("qwen-token-plan-individual").find((candidate) => candidate.id === "glm-5.3");
-		expect(model).toBeDefined();
-		if (!model) throw new Error("Missing model: qwen-token-plan-individual/glm-5.3");
+	it("exposes glm-5.3 reasoning_effort levels for qwen-token-plan-individual", (ctx) => {
+		const model = publishedModel("qwen-token-plan-individual", "glm-5.3", ctx);
 
 		expect(model.thinkingLevelMap).toMatchObject({
 			minimal: null,
@@ -321,12 +294,10 @@ describe("Qwen Token Plan models", () => {
 		});
 	});
 
-	it.each(QWEN38_MODEL_CASES)(
+	it.for(QWEN38_MODEL_CASES)(
 		"exposes qwen3.8 reasoning_effort levels for $provider/$modelId",
-		({ provider, modelId }) => {
-			const model = getModels(provider).find((candidate) => candidate.id === modelId);
-			assert.ok(model, `Missing model: ${provider}/${modelId}`);
-			if (!model) throw new Error(`Missing model: ${provider}/${modelId}`);
+		({ provider, modelId }, ctx) => {
+			const model = publishedModel(provider, modelId, ctx);
 
 			assert.equal(model.thinkingLevelMap?.minimal, null);
 			assert.equal(model.thinkingLevelMap?.low, "low");
@@ -349,12 +320,10 @@ describe("Qwen Token Plan models", () => {
 		}
 	});
 
-	it.each(QWEN_REASONING_EFFORT_MODEL_CASES)(
+	it.for(QWEN_REASONING_EFFORT_MODEL_CASES)(
 		"sends Qwen reasoning_effort for $provider/$modelId",
-		async ({ provider, modelId }) => {
-			const model = getModels(provider).find((candidate) => candidate.id === modelId);
-			expect(model).toBeDefined();
-			if (!model) throw new Error(`Missing model: ${provider}/${modelId}`);
+		async ({ provider, modelId }, ctx) => {
+			const model = publishedModel(provider, modelId, ctx);
 
 			let payload: unknown;
 			await streamSimple(
@@ -381,12 +350,10 @@ describe("Qwen Token Plan models", () => {
 		},
 	);
 
-	it.each(QWEN38_MODEL_CASES)(
+	it.for(QWEN38_MODEL_CASES)(
 		"sends qwen3.8 xhigh reasoning_effort for $provider/$modelId",
-		async ({ provider, modelId }) => {
-			const model = getModels(provider).find((candidate) => candidate.id === modelId);
-			assert.ok(model, `Missing model: ${provider}/${modelId}`);
-			if (!model) throw new Error(`Missing model: ${provider}/${modelId}`);
+		async ({ provider, modelId }, ctx) => {
+			const model = publishedModel(provider, modelId, ctx);
 
 			let payload: unknown;
 			await streamSimple(

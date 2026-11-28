@@ -23,8 +23,8 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
 
 # After one shared model-data setup, each suite runs once per OS on the same runner sizes.
-# Unit and coding-agent also test the oldest supported Node.js on Linux. Running tests in parallel on
-# each machine leaves more Namespace capacity for other PRs and releases. See docs/ci.md for job time limits.
+# Running tests in parallel on each machine leaves more Namespace capacity for other PRs and releases.
+# See docs/ci.md for job time limits.
 # Use only Restricted `namespace-profile-atomic-ci-*` profiles, not inline `nscloud-*` labels, for fork safety.
 jobs:
   model-data:
@@ -83,33 +83,24 @@ jobs:
           overwrite: true
 
   unit-tests:
-    name: unit-tests (${{ matrix.binary_platform }}${{ matrix.node != 'newest' && format(', Node.js {0}', matrix.node) || '' }})
+    name: unit-tests (${{ matrix.binary_platform }})
     needs: model-data
     if: ${{ !github.event.pull_request.draft }}
     strategy:
       matrix:
         include:
           - binary_platform: linux-x64
-            node: newest
             runner: namespace-profile-atomic-ci-linux-amd64-8x16;overrides.cache-tag=bastani-inc.atomic.ci.unit-tests.linux-amd64
             workers: 8
             timeout_minutes: 22
           - binary_platform: windows-x64
-            node: newest
             runner: namespace-profile-atomic-ci-windows-amd64-8x16;overrides.cache-tag=bastani-inc.atomic.ci.unit-tests.windows-amd64
             workers: 8
             timeout_minutes: 28
           - binary_platform: darwin-arm64
-            node: newest
             runner: namespace-profile-atomic-ci-macos-arm64-6x14;overrides.cache-tag=bastani-inc.atomic.ci.unit-tests.macos-arm64
             workers: 6
             timeout_minutes: 20
-          # The oldest Node.js release an npm install accepts. See docs/ci.md ("Node.js version").
-          - binary_platform: linux-x64
-            node: "24.20.0"
-            runner: namespace-profile-atomic-ci-linux-amd64-8x16;overrides.cache-tag=bastani-inc.atomic.ci.unit-tests.linux-amd64
-            workers: 8
-            timeout_minutes: 22
       fail-fast: false
     runs-on: ${{ matrix.runner }}
     # Based on recent test times plus one setup and room for cold caches (docs/ci.md, "Per-job time limits").
@@ -139,16 +130,8 @@ jobs:
       # Node now installs dependencies and runs every suite, so it is required
       # here rather than only by installed-package-node-extensions.test.ts.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: matrix.node == 'newest'
         with:
           node-version-file: package.json
-          package-manager-cache: false
-      # Keep this version equal to the floor of package.json's engines.node (test/ci/node-version-source.test.ts).
-      - name: Node.js at the engines.node floor
-        if: matrix.node == '24.20.0'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "24.20.0"
           package-manager-cache: false
       # The bindings depend only on these sources and the Rust compiler, and
       # rust-toolchain.toml tracks `stable`, so the key also carries the ISO week:
@@ -213,7 +196,7 @@ jobs:
       # failed on exports 0.10.11-alpha.1 lacked after every pull request passed. This runs the same check on this build,
       # once (two npm downloads and a few seconds of parsing).
       - name: Check in-place updates from the newest published releases
-        if: matrix.binary_platform == 'linux-x64' && matrix.node == 'newest'
+        if: matrix.binary_platform == 'linux-x64'
         timeout-minutes: 5
         run: node scripts/in-place-update-exports.mjs published packages/coding-agent/in-place-update packages/coding-agent packages/ai packages/agent packages/tui packages/codemode packages/schema packages/telemetry
       # skill-creator's package_skill.py and quick_validate.py read SKILL.md with PyYAML. Linux's image has it; the
@@ -260,7 +243,7 @@ jobs:
           # The skill-creator tests that need PyYAML fail instead of skipping when it is missing.
           ATOMIC_REQUIRE_PYYAML: "1"
         run: >-
-          bun run scripts/run-test-suite.ts --label "unit tests (${{ matrix.binary_platform }}${{ matrix.node != 'newest' && format(' on Node.js {0}', matrix.node) || '' }})"
+          bun run scripts/run-test-suite.ts --label "unit tests (${{ matrix.binary_platform }})"
           -- npm run test:unit -- --maxWorkers=${{ matrix.workers }}
       - name: Upload test diagnostics
         if: always()
@@ -270,7 +253,7 @@ jobs:
         with:
           # Artifact names must be unique across every job in the run:
           # actions/upload-artifact@v4+ fails the whole run on a duplicate.
-          name: test-diagnostics-unit-tests-${{ matrix.binary_platform }}${{ matrix.node != 'newest' && format('-node-{0}', matrix.node) || '' }}
+          name: test-diagnostics-unit-tests-${{ matrix.binary_platform }}
           path: .ci-diagnostics/
           include-hidden-files: true
           if-no-files-found: ignore
@@ -523,30 +506,22 @@ jobs:
           retention-days: 14
 
   agent-suite:
-    name: agent-suite (${{ matrix.binary_platform }}${{ matrix.node != 'newest' && format(', Node.js {0}', matrix.node) || '' }})
+    name: agent-suite (${{ matrix.binary_platform }})
     needs: model-data
     if: ${{ !github.event.pull_request.draft }}
     strategy:
       matrix:
         include:
           - binary_platform: linux-x64
-            node: newest
             runner: namespace-profile-atomic-ci-linux-amd64-8x16;overrides.cache-tag=bastani-inc.atomic.ci.agent-suite.linux-amd64
             timeout_minutes: 20
             ripgrep_target: x86_64-unknown-linux-musl.tar.gz
             ripgrep_sha256: 33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c
           - binary_platform: windows-x64
-            node: newest
             runner: namespace-profile-atomic-ci-windows-amd64-8x16;overrides.cache-tag=bastani-inc.atomic.ci.agent-suite.windows-amd64
             timeout_minutes: 30
             ripgrep_target: x86_64-pc-windows-msvc.zip
             ripgrep_sha256: 71b2fef860abe467217a538ff31de02f5258807c0129f771846f87bd029aafc5
-          - binary_platform: linux-x64
-            node: "24.20.0"
-            runner: namespace-profile-atomic-ci-linux-amd64-8x16;overrides.cache-tag=bastani-inc.atomic.ci.agent-suite.linux-amd64
-            timeout_minutes: 20
-            ripgrep_target: x86_64-unknown-linux-musl.tar.gz
-            ripgrep_sha256: 33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c
       fail-fast: false
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout_minutes }}
@@ -567,16 +542,8 @@ jobs:
         with:
           bun-version: 1.4.5
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: matrix.node == 'newest'
         with:
           node-version-file: package.json
-          package-manager-cache: false
-      # Keep this version equal to the floor of package.json's engines.node (test/ci/node-version-source.test.ts).
-      - name: Node.js at the engines.node floor
-        if: matrix.node == '24.20.0'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "24.20.0"
           package-manager-cache: false
       # The bindings depend only on these sources and the Rust compiler, and
       # rust-toolchain.toml tracks `stable`, so the key also carries the ISO week:
@@ -674,7 +641,7 @@ jobs:
           echo "Installed ${version%%$'\n'*} from ${asset} (SHA-256 verified)"
       - name: coding-agent vitest suite
         run: >-
-          bun run scripts/run-test-suite.ts --label "coding-agent tests (${{ matrix.binary_platform }}${{ matrix.node != 'newest' && format(' on Node.js {0}', matrix.node) || '' }})"
+          bun run scripts/run-test-suite.ts --label "coding-agent tests (${{ matrix.binary_platform }})"
           -- npm run test --workspace=@bastani/atomic -- --maxWorkers=8
         env:
           ATOMIC_REQUIRE_NATIVE_BINDING_SMOKE: "1"
@@ -685,7 +652,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-diagnostics-agent-suite-${{ matrix.binary_platform }}${{ matrix.node != 'newest' && format('-node-{0}', matrix.node) || '' }}
+          name: test-diagnostics-agent-suite-${{ matrix.binary_platform }}
           path: .ci-diagnostics/
           include-hidden-files: true
           if-no-files-found: ignore

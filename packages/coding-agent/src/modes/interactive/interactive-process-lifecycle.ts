@@ -342,7 +342,7 @@ InteractiveModeBase.prototype.shutdown = async function (
 	await disposeRuntime(this, false);
 	if (ending.terminalLost) return exitAsTerminalLost(ending);
 	ending.quitDisposed = true;
-	const resumeCommand = await formatResumeCommand(this.sessionManager);
+	const resumeCommand = await formatResumeCommand(this.sessionManager, process.platform, this.runtimeHost);
 	// On Windows, a console close or session end during the hint lookup still skips the write and keeps its status.
 	// Otherwise, once a deliberate quit has finished disposing its session, a dead terminal does not turn it into 129.
 	if (ending.consoleClosed) return exitAsTerminalLost(ending);
