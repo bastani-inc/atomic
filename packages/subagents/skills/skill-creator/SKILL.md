@@ -11,7 +11,7 @@ name: skill-creator
 
 A skill for creating new skills and iteratively improving them.
 
-To convert an Atomic workflow file into a skill, follow the [workflow-files recipe](../workflow-files/SKILL.md).
+To convert an earlier Atomic workflow file or save a repeatable multi-step workflow, follow the [workflow skill](skill://workflow).
 
 At a high level, the process of creating a skill goes like this:
 

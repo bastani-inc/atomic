@@ -274,7 +274,7 @@ for (const userCommand of [false, true]) {
 }
 
 test(
-	"Enter and Tab on /workflows use the highlighted skill just like another fuzzy prefix",
+	"the workflow skill completes normally and the previous invocation still expands it (#5924)",
 	async () => {
 		const profile = await isolatedProfile(false, true);
 		const program = startPtyProgram({
@@ -288,14 +288,14 @@ test(
 		});
 		try {
 			await program.waitForScreen(
-				(s) => s.includes("[Skills]") && s.includes("foo-files") && s.includes("workflow-files"),
+				(s) => s.includes("[Skills]") && s.includes("foo-files") && /\bworkflow\b(?!-files)/u.test(s),
 				CLI_START_TIMEOUT_MS,
 				"the loaded skill catalog",
 			);
 			for (const tab of [false, true]) {
 				for (const [prefix, skill] of [
 					["/foos", "foo-files"],
-					["/workflows", "workflow-files"],
+					["/workflo", "workflow"],
 				]) {
 					const before = profile.requests.length;
 					let typed = "";
@@ -335,6 +335,20 @@ test(
 					);
 				}
 			}
+			const before = profile.requests.length;
+			program.write("/skill:workflow-files triage.ts");
+			await program.waitForScreen(
+				(s) => s.includes("❯ /skill:workflow-files triage.ts"),
+				CLI_START_TIMEOUT_MS,
+				"the compatibility invocation",
+			);
+			program.write("\r");
+			await program.waitForScreen(
+				(s) => s.includes(`Skill reply ${before + 1}`),
+				CLI_START_TIMEOUT_MS,
+				"the compatibility reply",
+			);
+			assert.match(profile.requests[before]!, /<skill name="workflow"[\s\S]+triage\.ts/u);
 		} finally {
 			program.kill();
 			await program.exited;

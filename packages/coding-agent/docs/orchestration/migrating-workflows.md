@@ -4,18 +4,18 @@ sidebarTitle: "Migrate workflows"
 description: "Convert legacy Atomic workflow files into reusable skills without executing or modifying the originals."
 ---
 
-Convert legacy `.ts`, `.js`, `.mjs`, or `.cjs` workflow files into reusable [skills](/skills#skills-as-workflows) without importing, running, or modifying the original files.
+Use the bundled `workflow` skill to turn an earlier Atomic workflow file into a reusable [skill](/skills#skills-as-workflows), or to replace a removed built-in. Atomic reads the old files without running or changing them. For new workflows, start with [Orchestration](/orchestration) instead of writing a legacy workflow file.
 
 <Steps>
   <Step title="Start the conversion">
-    Ask Atomic in chat or invoke `/skill:workflow-files` with the workflow path:
+    Ask Atomic in chat or invoke `/skill:workflow` with the workflow path:
 
     ```text
     Convert .atomic/workflows/triage.ts into a skill
     ```
 
     ```text
-    /skill:workflow-files .atomic/workflows/triage.ts
+    /skill:workflow .atomic/workflows/triage.ts
     ```
 
     To convert and run immediately, include your inputs (for example, "Run the triage workflow on these reports").
@@ -24,11 +24,11 @@ Convert legacy `.ts`, `.js`, `.mjs`, or `.cjs` workflow files into reusable [ski
     Atomic reads the workflow file and any local helpers as plain text and generates a new `SKILL.md` plus deterministic helper scripts under `scripts/`. It never imports, executes, edits, or deletes the original workflow file, and never overwrites an existing skill directory or follows symlinks into an occupied target path.
   </Step>
   <Step title="Reload and invoke">
-    Run `/reload`, then invoke `/skill:<name>` with your inputs.
+    Run `/reload`, then invoke the new skill with your inputs, for example `/skill:triage reports/april`. If it doesn't appear, check that it was saved in the right scope and that the first lines of `SKILL.md` give it a name and description. Use `/tasks` in the original chat to recover an interrupted run of the new skill rather than starting it twice.
   </Step>
 </Steps>
 
-At startup, Atomic scans directly inside `workflows/` directories for legacy `.ts`, `.js`, `.mjs`, and `.cjs` files (excluding `.d.ts` files and subdirectories) and notes up to 20 discovered files (`+N more` if additional files exist). Nothing is converted or written automatically.
+At startup, Atomic can point out old `.ts`, `.js`, `.mjs`, and `.cjs` workflow files. It doesn't convert anything automatically. If your file isn't in the notice, give Atomic its path directly. Existing `/skill:workflow-files` commands, `skill://workflow-files` links, and subagent skill lists that use the old name still work. Use `workflow` in new references.
 
 Workflow files in untrusted projects are never offered for conversion, and Atomic never writes into an untrusted project directory. Global workflows still convert; for an explicitly supplied trusted external source inside an untrusted project, Atomic asks before saving globally.
 
@@ -74,9 +74,11 @@ Both comma-separated strings and YAML lists work for `fallbackModels` and `tools
 const launch = await tools.subagent({ agent: "triage-reviewer", task: report });
 ```
 
-Package maintainers can ask Atomic to place the skill and agents directly in the package's [`agents` manifest field](/packages/authoring#subagents), where they run as `<namespace>.<name>` (derived from `package.json` `name`, so `@acme/triage` becomes `acme.triage.triage-reviewer`).
+If you maintain an Atomic package, ask Atomic to update the source package, not the installed copy. List the skill under `skills` and the companion agent under [`agents`](/packages/authoring#subagents). Packaged agents use their full name, for example `acme.triage.triage-reviewer` for `triage-reviewer` in `@acme/triage`.
 
-## Replacing removed built-in workflows
+## Replace a removed built-in workflow
+
+For example, ask `/skill:workflow Help me replace tournament with a skill that compares two approaches on the same tests`. There is no old file to convert. Review the scoring rules and isolation in the new skill before you run it.
 
 - `classify-and-act`, `fan-out-and-synthesize`, `adversarial-verification`, `generate-and-filter`, `tournament`, and `loop-until-done` map to the matching [orchestration patterns](/orchestration/patterns).
 - `ralph` maps to a research, implementation, and review loop in the main chat with an explicit round limit.

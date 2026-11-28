@@ -81,6 +81,7 @@ test("conversion instructions reach the parent model request", async () => {
 		assert.ok(prompt, "the provider received a system prompt");
 		assert.equal(prompt.includes("<legacy_workflow_files>"), true);
 		assert.equal(prompt.includes("old-triage.ts"), true);
+		assert.match(prompt, /Use skill:\/\/workflow and skill:\/\/skill-creator/u);
 	} finally {
 		await harness.cleanup();
 	}

@@ -4,7 +4,13 @@ sidebarTitle: "Orchestration patterns"
 description: "Seven reusable patterns for splitting work across subagents, isolating edits, and verifying results."
 ---
 
-Give each subagent one concrete deliverable, explicit inputs, clear edit rules, and a verification check. Put conflicting edits in separate worktrees, and run final verification in your main session — a subagent claiming "done" is not proof.
+Use these patterns to decide what can happen in parallel, what needs an earlier result, and what counts as done. Ask for a pattern in chat for a one-off task, or use `/skill:workflow` to turn it into a reusable skill. For example:
+
+```text
+/skill:workflow Draft a skill that reviews the Linux and Windows install guides in parallel and verifies both reviews before reporting. Don't launch it yet.
+```
+
+Give each subagent one deliverable, its inputs, what it can edit, and a check. Put competing edits in separate worktrees and run the final verification in your main session. If a result is missing, check `/tasks` in the original chat before starting the job again.
 
 ## Choose a pattern
 
@@ -107,7 +113,7 @@ return r.tasks;
 `worker` defaults to `context: "fork"`, so pass `context: "fresh"` when you want independent attempts without the main chat's prior reasoning ([Fresh vs. forked context](/subagents#fresh-vs-forked-context)). Named worktrees (`worktree: { branch }`) are permanent and do not symlink `node_modules` — have competitors install dependencies if needed and remove unused branches/worktrees when the tournament ends.
 </Tip>
 
-Record scores, commit SHAs, and round numbers so restarts never double-advance a candidate. Never pick a winner that fails a required check.
+Record the task IDs, commit SHAs, scores, and which round each candidate finished. If interrupted, match those records against `/tasks` in the original chat before starting a new round. If both candidates fail a required check, report that neither won. If you used the former tournament built-in, ask `/skill:workflow` to save this pattern and your scoring rules as a skill.
 
 ## Loop-until-done
 

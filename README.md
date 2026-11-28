@@ -764,7 +764,7 @@ Skills are reusable expert instructions and process modules. Atomic can select o
 | `bro` | Restate the last message in plain human language without jargon. |
 | `unslop` | Rewrite prose to remove AI filler, hype, and stock phrasing. |
 | `feedback` | Draft, scrub, and submit Atomic bug reports or enhancement requests. |
-| `workflow-files` | Convert an earlier Atomic workflow file into a reusable skill. |
+| `workflow` | Use `/skill:workflow` to organize multi-step work or [convert an earlier workflow into a reusable skill](packages/coding-agent/docs/orchestration/migrating-workflows.md). |
 
 ### 3. Specialized subagents
 
