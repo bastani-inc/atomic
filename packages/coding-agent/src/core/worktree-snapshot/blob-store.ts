@@ -447,6 +447,19 @@ const SWEEP_TURN_MS = 8;
 const SNAPSHOT_COLLECTION_DELETE_BYTES = 16 * SNAPSHOT_BLOB_CHUNK_BYTES;
 
 /**
+ * Deadline for a granted PostgreSQL cleanup transaction where supported (17+). PostgreSQL 16 has no transaction
+ * deadline: cap each statement and each pause between requests there too. A normal delete does at most four SQL
+ * statements between the grant and commit, without sleeps, so the limits leave room under the 2 s writer budget.
+ */
+const POSTGRES_COLLECTION_LIMITS: SqliteStatement = {
+	sql: `SELECT set_config('statement_timeout', '250ms', true),
+		set_config('idle_in_transaction_session_timeout', '100ms', true),
+		CASE WHEN current_setting('transaction_timeout', true) IS NOT NULL
+			THEN set_config('transaction_timeout', '1s', true) END`,
+	params: [],
+};
+
+/**
  * How long a sweep goes without a write before it renews its claim in a transaction of its own: a quarter of the claim
  * lease, so pages with nothing to delete, which write nothing else, never let the lease run out.
  */
@@ -3638,10 +3651,12 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 						...(scope === "claim" ? [{ scope: this.tables.collection, inSchema: true }] : []),
 					])
 				: undefined;
+		const limits = lock !== undefined && scope === "data" ? POSTGRES_COLLECTION_LIMITS : undefined;
 		const attempt =
 			lock === undefined
 				? body
 				: async (transaction: SqliteExecutor) => {
+						if (limits !== undefined) await transaction.get(limits.sql, ...limits.params);
 						const result = await transaction.get<SqliteRow & { won: number }>(lock.sql, ...lock.params);
 						if (Number(result?.won) !== 1) {
 							throw new StorageTransientError(this.database.descriptor, {
@@ -3658,7 +3673,7 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 				: {
 						lockWaitMs: 0,
 						concurrency: { kind: "fenced", audit: fencedPath("snapshot-collection") },
-						leading: [lock],
+						leading: limits === undefined ? [lock] : [limits, lock],
 					};
 		let waited = 0;
 		for (let delay = SNAPSHOT_COLLECTION_LOCK_RETRY_FIRST_MS; ; ) {

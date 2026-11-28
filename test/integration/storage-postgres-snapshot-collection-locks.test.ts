@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "vitest";
+import { StorageTransientError } from "../../packages/coding-agent/src/core/storage/errors.js";
 import { sessionWriteTransaction } from "../../packages/coding-agent/src/core/storage/session/session-transactions.js";
 import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import {
@@ -19,6 +20,95 @@ const OVERLAP_TIMEOUT_MS = 5_000;
 // Local SQL normally takes milliseconds; allow headroom for shared runners and multi-chunk deletes.
 const DELETE_P99_BUDGET_MS = 100;
 const MIB = 1024 * 1024;
+// The shorter production writer budget; ordinary session writers use the adapter default of 30 seconds.
+const MIN_WRITER_LOCK_BUDGET_MS = 2_000;
+
+test.skipIf(postgresSkipReason !== undefined).each([false, true])(
+	"a session write succeeds behind a granted snapshot batch (force timeout: %s) (#6831)",
+	async (forceTimeout) => {
+		await withPostgresDatabase(async ({ open }) => {
+			const control = await open();
+			const blocker = await open();
+			const sessions = await SqlSessionStore.open(await open());
+			const store = await SqlSnapshotBlobStore.open(await open());
+			const orphan = textBlob("orphan in a granted delete batch");
+			await store.putBlobs([orphan]);
+			const gate = 6831;
+			await control.exec(`
+				CREATE FUNCTION hold_test_snapshot_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+					PERFORM set_config('lock_timeout', '0', true);
+					PERFORM pg_advisory_xact_lock(${gate});
+					RETURN OLD;
+				END $$;
+				CREATE TRIGGER hold_test_snapshot_delete BEFORE DELETE ON ${store.table}
+				FOR EACH ROW EXECUTE FUNCTION hold_test_snapshot_delete();
+			`);
+			const held = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const holding = blocker.transaction(
+				async (tx) => {
+					await tx.get(`SELECT pg_advisory_xact_lock(${gate})`);
+					held.resolve();
+					await release.promise;
+				},
+				{ readOnly: true },
+			);
+			const abort = new AbortController();
+			const pace = new BackgroundCollectionPace(abort.signal);
+			pace.keepProcessAlive();
+			const waitForLock = async (filter: string) => {
+				while (!abort.signal.aborted) {
+					if (
+						await control.get(`SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+						AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND ${filter}`)
+					)
+						return;
+					await sleep(1);
+				}
+			};
+			let gc: Promise<readonly string[]> | undefined;
+			let writer: ReturnType<SqlSessionStore["create"]> | undefined;
+			try {
+				await within(held.promise, "hold the test's DELETE gate", OVERLAP_TIMEOUT_MS);
+				gc = store.collectGarbage({ graceSeconds: 0, pace, signal: abort.signal });
+				void gc.catch(() => {});
+				await within(
+					waitForLock(`classid = 0 AND objid = ${gate}`),
+					"observe GC inside its DELETE",
+					OVERLAP_TIMEOUT_MS,
+				);
+				writer = sessions.create(
+					{ id: "alongside", version: 4, cwd: "/repo", createdAt: "2026-01-01T00:00:00.000Z" },
+					[],
+				);
+				void writer.catch(() => {});
+				await within(
+					waitForLock("mode = 'ShareLock'"),
+					"observe a writer waiting behind granted GC",
+					OVERLAP_TIMEOUT_MS,
+				);
+				if (forceTimeout) {
+					await assert.rejects(
+						within(gc, "slow GC must abort within a writer's lock budget", MIN_WRITER_LOCK_BUDGET_MS),
+						(error) => error instanceof StorageTransientError && error.code === "transaction-timeout",
+					);
+					assert.deepEqual(await store.getBlob(orphan.hash), orphan.data, "a timed-out delete rolled back");
+				} else {
+					release.resolve();
+					assert.deepEqual(await within(gc, "commit the granted collection batch", MIN_WRITER_LOCK_BUDGET_MS), [
+						orphan.hash,
+					]);
+				}
+				await within(writer, "commit the waiting session write", MIN_WRITER_LOCK_BUDGET_MS);
+				assert.equal((await sessions.load("alongside")).header.id, "alongside");
+			} finally {
+				abort.abort();
+				release.resolve();
+				await Promise.allSettled([holding, gc, writer]);
+			}
+		});
+	},
+);
 
 test.skipIf(postgresSkipReason !== undefined)(
 	"background snapshot repair backs off outside the exclusive transaction (#6831)",
