@@ -6,7 +6,14 @@ permissions:
   contents: read
 jobs:
   repeat:
-    if: github.event.pull_request.draft && github.event.pull_request.head.ref == 'diagnostic/6856-windows-crash-recovery'
+    if: >-
+      github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'diagnostic/6856-windows-crash-recovery'
+    name: repeat (Node ${{ matrix.node }})
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['26.3.0', '26.13.1']
     runs-on: namespace-profile-atomic-ci-windows-amd64-8x16;overrides.cache-tag=bastani-inc.atomic.ci.integration-tests.windows-amd64
     timeout-minutes: 30
     steps:
@@ -14,7 +21,7 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 2
+          fetch-depth: 3
       - name: Configure private Windows temp storage
         shell: pwsh
         run: ./scripts/setup-windows-ci-temp.ps1
@@ -23,7 +30,7 @@ jobs:
           bun-version: 1.4.5
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 26.3.0
+          node-version: ${{ matrix.node }}
           package-manager-cache: false
       - name: Week for the native bindings cache key
         id: week
@@ -81,7 +88,7 @@ jobs:
           writeFileSync(path, injected);
           NODE
           }
-          git show HEAD^:"$CASE_FILE" > "$CASE_FILE"
+          git show 5bcb57688c3661e3192ce5de1eeca1c555afe62f:"$CASE_FILE" > "$CASE_FILE"
           inject_reuse
           if run_case > baseline.log 2>&1; then
             cat baseline.log
@@ -89,8 +96,14 @@ jobs:
             exit 1
           fi
           cat baseline.log
-          grep -q 'Timed out waiting for engine #3 pid' baseline.log
-          grep -q 'requests: 3' baseline.log
+          node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs';
+          import { stripVTControlCharacters } from 'node:util';
+          const log = stripVTControlCharacters(readFileSync('baseline.log', 'utf8'));
+          if (!log.includes('Timed out waiting for engine #3 pid') || !log.includes('requests: 3')) {
+            throw Error('The baseline failure is not a missed engine #3 startup');
+          }
+          NODE
           git restore -- "$CASE_FILE"
           inject_reuse
           run_case
