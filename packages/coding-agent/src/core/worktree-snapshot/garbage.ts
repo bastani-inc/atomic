@@ -10,6 +10,7 @@ import {
 	SqlSnapshotBlobStore,
 	trackSnapshotCollection,
 } from "./blob-store.ts";
+import { SnapshotCollectionClaimLost } from "./collection-claim.ts";
 import {
 	type SnapshotCollectionPhase,
 	WorkspaceCollectionError,
@@ -211,7 +212,8 @@ async function collectIfDue(
 		await store.recordCollection(holder, { deleted: deleted.length, errorCode: null }, pace);
 		return pendingChunkMove ? { status: "collected", deleted, pendingChunkMove } : { status: "collected", deleted };
 	} catch (cause) {
-		if (cause instanceof StoreClosedError) return { status: "interrupted", deleted };
+		if (cause instanceof StoreClosedError || cause instanceof SnapshotCollectionClaimLost)
+			return { status: "interrupted", deleted };
 		const error = new WorkspaceCollectionError(
 			{ table: store.table, phase, deleted: deleted.length },
 			cause instanceof Error ? cause : undefined,
