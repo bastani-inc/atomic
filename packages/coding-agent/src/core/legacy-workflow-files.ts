@@ -56,7 +56,7 @@ export function findLegacyWorkflowFiles(
 export function legacyWorkflowSection(catalog?: LegacyWorkflowFiles): string | undefined {
 	if (!catalog?.total) return undefined;
 	return [
-		"If asked to migrate or run an earlier workflow file, read it as text. Use workflow-files and skill-creator to create a new skill in its targetSkillsDir. Never import, execute, modify or delete the original, or overwrite an existing skill. Run the new skill with codemode and subagents only when execution was requested. Discovery alone authorizes no writes.",
+		"If asked to migrate or run an earlier workflow file, read it as text. Use skill://workflow and skill://skill-creator to create a new skill in its targetSkillsDir. Never import, execute, modify or delete the original, or overwrite an existing skill. Run the new skill with codemode and subagents only when execution was requested. Discovery alone authorizes no writes.",
 		...catalog.files.map((file) => JSON.stringify(file).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e")),
 		...(catalog.total > catalog.files.length ? [`+${catalog.total - catalog.files.length} more`] : []),
 	].join("\n");

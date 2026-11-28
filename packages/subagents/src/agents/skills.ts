@@ -45,6 +45,7 @@ interface CachedSkillEntry {
 	source: SkillSource;
 	description?: string;
 	order: number;
+	legacyAlias?: true;
 }
 
 const skillCache = new Map<string, SkillCacheEntry>();
@@ -201,6 +202,10 @@ async function loadSkills(cwd: string): Promise<CachedSkillEntry[]> {
 		dedupedByName.set(entry.name, chooseHigherPrioritySkill(current, entry));
 	}
 
+	if (!dedupedByName.has("workflow-files")) {
+		const workflow = loaded.find((skill) => skill.name === "workflow" && skill.source === "builtin");
+		if (workflow) dedupedByName.set("workflow-files", { ...workflow, name: "workflow-files", legacyAlias: true });
+	}
 	return [...dedupedByName.values()].sort((a, b) => a.order - b.order);
 }
 
@@ -419,7 +424,7 @@ export async function discoverAvailableSkills(cwd: string): Promise<
 > {
 	const skills = await getCachedSkills(cwd);
 	return skills
-		.filter((s) => s.name !== SUBAGENT_ORCHESTRATION_SKILL)
+		.filter((s) => !s.legacyAlias && s.name !== SUBAGENT_ORCHESTRATION_SKILL)
 		.map((s) => ({
 			name: s.name,
 			source: s.source,

@@ -14,8 +14,9 @@ Review the installation guide for Linux and Windows. Give each platform to a sep
 | --- | --- |
 | One-off multi-step task or parallel review | Ask in plain language; Atomic coordinates the subagents for you |
 | Monitor, steer, or answer running subagents | Open `/tasks` or focus the [agent panel](/background-tasks#the-agent-panel) (`↓` on an empty prompt) |
-| Save a repeatable multi-step procedure | Write a [skill](/skills#skills-as-workflows) describing the steps (optionally with codemode snippets) |
+| Save a repeatable multi-step procedure | Ask `/skill:workflow` to help turn it into a [skill](/skills#skills-as-workflows) with inputs, steps, and checks |
 | Pick a proven coordination structure | Start from the seven [orchestration patterns](/orchestration/patterns) |
+| Convert an earlier workflow file or replace a removed built-in | Use `/skill:workflow` and follow the [migration guide](/orchestration/migrating-workflows) |
 
 <Note>
 **Who writes codemode JavaScript?** During ordinary chat, Atomic writes and runs the [codemode](/codemode) JavaScript below automatically when coordinating parallel subagents. You only write `tools.subagent(...)` snippets yourself when authoring a custom [skill](/skills#skills-as-workflows) or prompt template that encodes a repeatable workflow.
@@ -23,7 +24,9 @@ Review the installation guide for Linux and Windows. Give each platform to a sep
 
 ## Launch now, use the result later
 
-When your main session coordinates subagents through [codemode](/codemode) (confirm both `codemode` and `subagent` are enabled with `/tools`), `tools.subagent()` launches background subagents and returns immediately:
+Your **main session** decides what to run next and verifies the result. A **subagent** is a separate session with one job, such as checking Linux installation steps. **Codemode** runs short JavaScript steps that can call Atomic tools; the main session can use one step to launch checks and another to act on their results. Check `/tools` if `codemode` or `subagent` is unavailable.
+
+For example, start two independent reviews in one batch, then let Atomic continue when both results arrive:
 
 ```js
 const launch = await tools.subagent({
@@ -59,7 +62,8 @@ return await tools.subagent({ action: "wait", id: task.taskId, budgetMs: 2000 })
   In codemode, always pass `id` (passing `runId` is rejected), pass a non-negative integer for `budgetMs` (defaults to `30000` ms even when a host configures unlimited foreground waits), and note that `pause` and `quit` stops both report `result.status: "paused"`.
 - **Cancellation and evidence.** Hitting `budgetMs`, returning early, or timing out the script never stops already-launched subagents; call `tools.subagent({ action: "quit", id: childId })` to stop one. Treat settled results and real verification output — never launch receipts — as evidence.
 - **One-level delegation.** Only the main session launches subagents. If a subagent discovers follow-up work, it reports back so the main session can launch the next batch.
-- **Peer messaging.** Pass `group: true` to create a unique shared [Intercom](/intercom) group for a batch, or pass a shared named `group`. Address subagents using their exact `intercomTarget` ([Intercom from codemode](/intercom/reference#from-codemode-scripts)); `contact_supervisor` still reaches the main session across groups.
+- **Peer messaging.** Use a shared [Intercom](/intercom) group when subagents need to coordinate, for example to agree which guide covers a shared prerequisite. Pass `group: true` for a new group shared by a batch, or reuse a named `group` across launches. Address each agent by the exact `intercomTarget` on its receipt, not its task ID. Keep independent reviews separate until each reviewer has reached a conclusion.
+- **Progress files.** Ask a long-running writer to note its latest check, blocker, and next step in its own progress file. Pass `progress: true` to give it an isolated `progress.md` outside the checkout. Progress notes help you pick up the work; they don't replace the completion notice or the final check.
 
 ## What survives interruption
 
@@ -99,4 +103,4 @@ Subagents are persisted sessions; codemode scripts are not checkpointed programs
   </Card>
 </Columns>
 
-Have an earlier `.atomic/workflows/*.ts` file or removed built-in workflow name? Follow [Migrate an earlier workflow to a skill](/orchestration/migrating-workflows).
+Ask `/skill:workflow` to explain these patterns, draft a repeatable skill, or [migrate an older workflow](/orchestration/migrating-workflows). For one quick job, just ask in chat.

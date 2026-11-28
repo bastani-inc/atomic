@@ -183,11 +183,27 @@ Subagents receive their assigned skills with the same `skill://` addresses and r
 
 ### Skills as workflows
 
-A `SKILL.md` file can define a repeatable procedure for the main chat to run with codemode and subagents—no separate workflow file is needed. State the inputs, step dependencies, verification checks, and stop conditions. Loading a skill does not enable extra tools or grant new permissions.
+Save a routine as a skill when you want to repeat the same steps. For a one-off job, ask in chat instead. A workflow skill can tell the main session to use codemode for short tool calls and subagents for separate background jobs, but it doesn't grant tools or permissions.
 
-For example, a `review-guide` skill can instruct: *"Ask one child per platform to check the guide against the CLI. Wait for their results, verify flagged commands, then return a table of discrepancies without editing the guide."* Run it with `/skill:review-guide docs/install.md`. See [Orchestration](/orchestration) for how codemode scripts launch and resume children.
+For example, put this in `.atomic/skills/review-guide/SKILL.md`:
 
-To migrate an older Atomic workflow file into a skill, run `/skill:workflow-files` or follow [Converting workflows to skills](/orchestration/migrating-workflows).
+```markdown
+---
+name: review-guide
+description: Check installation instructions for Linux and Windows without editing.
+---
+
+Take the path to the installation guide as input. Ask if no path was given.
+
+1. Give one read-only subagent the Linux steps and another the Windows steps.
+2. Wait for both results. Verify conflicting claims against the CLI yourself.
+3. Return a table of discrepancies and the commands you checked. If a review
+   could not finish, name the missing platform instead of calling it verified.
+```
+
+Run `/reload`, then `/skill:review-guide docs/install.md`. If the work is interrupted, open the original chat and check `/tasks` before retrying; a subagent might still be running. See [Orchestration](/orchestration) for the full launch and recovery examples.
+
+Ask `/skill:workflow` to help design a workflow like this, explain how the parts fit together, or [convert an older workflow file or removed built-in](/orchestration/migrating-workflows). The previous `/skill:workflow-files` name still works for compatibility; use `/skill:workflow` for new prompts.
 
 ## Bundled skills
 
@@ -216,7 +232,7 @@ Atomic ships 22 bundled skills (21 from `@bastani/subagents` and `intercom` from
 | `tmux` | Auto or `/skill:tmux` | Control `tmux` (or `psmux` on Windows) sessions, windows, and panes for interactive CLIs |
 | `unslop` | Auto or `/skill:unslop` | Cut AI writing tells and filler from prose |
 | `why` | Auto or `/skill:why` | Investigate design rationale, regressions, and tradeoffs across git, issues, docs, and MCPs |
-| `workflow-files` | Auto or `/skill:workflow-files` | Convert an earlier Atomic workflow file into a reusable skill |
+| `workflow` | Auto or `/skill:workflow` | Explain or organize multi-step work, and convert earlier workflows into reusable skills |
 
 ### Setup notes for specific bundled skills
 

@@ -73,6 +73,33 @@ describe("issue #2328 skill candidate catalog", () => {
 		});
 	});
 
+	it("keeps old bundled workflow selectors without shadowing user skills (#5924)", async () => {
+		const userWorkflow = join(agentDir, "skills", "workflow", "SKILL.md");
+		writeSkill(userWorkflow, "workflow", "User workflow", "User body");
+		const builtin = createPackage("builtin-workflow", "workflow", "Builtin body");
+		const loader = new DefaultResourceLoader({ cwd, agentDir, builtinPackagePaths: [builtin.root] });
+		await loader.reload();
+		const catalog = loader.getSkillCatalog();
+		expect(catalog.resolve("workflow")).toMatchObject({ ok: true, candidate: { skill: { filePath: userWorkflow } } });
+		expect(catalog.resolve("workflow-files")).toMatchObject({
+			ok: true,
+			candidate: { selector: "workflow@builtin", skill: { filePath: builtin.skillPath } },
+		});
+
+		const userWorkflowFiles = join(agentDir, "skills", "workflow-files", "SKILL.md");
+		writeSkill(userWorkflowFiles, "workflow-files", "User workflow-files", "User old-name body");
+		await loader.reload();
+		const reloaded = loader.getSkillCatalog();
+		expect(reloaded.resolve("workflow-files")).toMatchObject({
+			ok: true,
+			candidate: { skill: { filePath: userWorkflowFiles } },
+		});
+		expect(reloaded.resolve("workflow-files@builtin")).toMatchObject({
+			ok: true,
+			candidate: { skill: { filePath: builtin.skillPath } },
+		});
+	});
+
 	it("keeps project precedence and exposes unique project, user, and builtin aliases", async () => {
 		const name = "review";
 		const projectPath = join(cwd, ".atomic", "skills", name, "SKILL.md");
