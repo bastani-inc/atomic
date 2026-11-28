@@ -1,6 +1,6 @@
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
-import { getInvokedSplitLauncherPath } from "./utils/split-launcher.js";
+import { getInvokedSplitLauncherPath } from "./utils/invoked-split-launcher.js";
 
 const VERSION_DIRECTORY = /^(.*?)(?:\.atomic-update-[\da-f.]+)?$/;
 const WINDOWS_SHIM =

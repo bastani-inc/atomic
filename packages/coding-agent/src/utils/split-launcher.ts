@@ -23,17 +23,6 @@ import { fileURLToPath } from "node:url";
  * live). This mirrors pi's convention of a single detection point rather than
  * scattered ad-hoc guards.
  */
-const invokedLauncher = Symbol.for("atomic.split-launcher.invoked-executable");
-
-export function getInvokedSplitLauncherPath(): string {
-	const value = (globalThis as Record<symbol, unknown>)[invokedLauncher];
-	return typeof value === "string" ? value : process.execPath;
-}
-
-export function setInvokedSplitLauncherPath(path: string): void {
-	(globalThis as Record<symbol, unknown>)[invokedLauncher] = path;
-}
-
 export function isSplitLauncherRuntime(): boolean {
 	return process.env.ATOMIC_CODING_AGENT === "true" && /(?:^|[\\/])atomic(?:\.exe)?$/i.test(process.execPath);
 }

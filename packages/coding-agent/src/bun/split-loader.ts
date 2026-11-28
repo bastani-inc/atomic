@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { installLifecycleTraceFromEnv, markLifecycleTiming } from "../core/lifecycle-timings.ts";
 import { ATOMIC_AI_AGENT } from "../utils/agent-attribution.ts";
-import { setInvokedSplitLauncherPath } from "../utils/split-launcher.js";
+import { setInvokedSplitLauncherPath } from "../utils/invoked-split-launcher.js";
 import { stripBom } from "../utils/text.ts";
 import { useBundledSqlite } from "./bundled-sqlite.js";
 import {
