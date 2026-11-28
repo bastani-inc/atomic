@@ -8,15 +8,15 @@ import { pipeline } from "node:stream/promises";
 import { compare, valid } from "semver";
 import { APP_NAME, ENV_PACKAGE_DIR, ENV_SELF_UPDATE_COMMAND, getEnvNames } from "./config.js";
 import { type BinaryInstall, findBinaryInstall } from "./config-binary-install.js";
-import { isOfflineModeEnabled } from "./core/package-manager-env.js";
+import { isOfflineModeEnabled } from "./core/package-manager-env.ts";
 import {
 	processLaunch,
 	processLaunchAsync,
 	spawnLaunchedProcess,
 	spawnLaunchedProcessSync,
-} from "./utils/child-process.js";
-import { fetchWithRetry } from "./utils/management-http.js";
-import { detectLinuxLibc } from "./utils/tools-manager.js";
+} from "./utils/child-process.ts";
+import { fetchWithRetry } from "./utils/management-http.ts";
+import { detectLinuxLibc } from "./utils/tools-manager.ts";
 
 const RELEASES = "https://github.com/bastani-inc/atomic/releases";
 const RELEASES_API = "https://api.github.com/repos/bastani-inc/atomic/releases";

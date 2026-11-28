@@ -134,7 +134,7 @@ Health checks verify that `current` points to the target version inside the inst
 If you installed Atomic with the script above, run `atomic update` to get the latest stable release. Atomic checks the download against `SHA256SUMS` before switching to it. If the download fails or the update stops before the switch, the old version remains available. Atomic keeps older releases on disk so running sessions can keep using them. Restart those sessions to use the new version.
 
 - Run `atomic update --all` to update Atomic and your installed packages.
-- Run `atomic update --prerelease` to include prereleases, or `atomic update --version <release>` to choose an exact release, including a prerelease such as `0.10.18-alpha.1`.
+- Run `atomic update --prerelease` to include prereleases, or `atomic update --version <release>` to choose an exact stable or prerelease version.
 - If an older Atomic doesn't support this update command yet, a chosen release doesn't support self-update, or you unpacked the archive yourself, use the installer above. For an install managed by another tool, use that tool or [configure a custom update command](/reference/cli#custom-update-command).
 - If the install directory isn't writable, update it using the account that manages that directory.
 

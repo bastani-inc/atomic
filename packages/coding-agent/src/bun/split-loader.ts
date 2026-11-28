@@ -26,8 +26,15 @@ process.env.AI_AGENT = ATOMIC_AI_AGENT;
 process.emitWarning = (() => {}) as typeof process.emitWarning;
 
 // Sidecars and any child launch must keep using this payload if its installer switches the active launcher.
-setInvokedSplitLauncherPath(process.execPath);
-process.execPath = realpathSync(process.execPath);
+const invokedLauncher = process.execPath;
+setInvokedSplitLauncherPath(invokedLauncher);
+let physicalLauncher = invokedLauncher;
+try {
+	physicalLauncher = realpathSync(invokedLauncher);
+} catch {
+	// The executable can disappear while starting. Keep the runtime's path for loading sidecars in that case.
+}
+if (physicalLauncher !== invokedLauncher) process.execPath = physicalLauncher;
 
 // Before anything opens a database, the broker included.
 useBundledSqlite(dirname(process.execPath), (message) => console.error(message));
