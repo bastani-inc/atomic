@@ -95,6 +95,8 @@ Atomic validates `ATOMIC_STORAGE` at startup before opening a session and never 
 
 ### GitHub Actions
 
+Install Atomic with the native installer and add its launcher directory to `GITHUB_PATH` for later steps:
+
 ```yaml
 jobs:
   agent:
@@ -104,7 +106,10 @@ jobs:
       ATOMIC_DB_PASSWORD: ${{ secrets.ATOMIC_DB_PASSWORD }}
     steps:
       - uses: actions/checkout@v5
-      - run: npm install -g @bastani/atomic
+      - name: Install Atomic
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: atomic install npm:@bastani/atomic-storage-postgres
       - run: atomic -p "Fix the failing test in the checkout"
 ```
@@ -132,7 +137,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - run: npm install -g @bastani/atomic
+      - name: Install Atomic
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - id: keys
         run: atomic blueprint cache-key --format github-output >> "$GITHUB_OUTPUT"
       - run: atomic blueprint prebuild --park --approve   # Runs blueprints to populate stores; trust only the default branch
@@ -160,7 +168,10 @@ In the agent job, restore those cache entries before launching Atomic:
 
 ```yaml
       - uses: actions/checkout@v5
-      - run: npm install -g @bastani/atomic
+      - name: Install Atomic
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - id: keys
         run: atomic blueprint cache-key --format github-output >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4

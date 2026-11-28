@@ -59,15 +59,25 @@ Full documentation: [docs.bastani.ai](https://docs.bastani.ai/) | Contributing: 
 
 ## Quick start
 
-Install globally with npm, pnpm, or Bun (Node.js 24 LTS, version 24.20.0 or newer, or Bun 1.4.5+). Check with `node --version`; [Node.js version](docs/getting-started/installation.md#nodejs-version) explains why and how to upgrade:
+### Native install (recommended)
+
+On macOS, Linux, or inside a WSL terminal:
 
 ```bash
-npm install -g @bastani/atomic
-# or: pnpm add -g @bastani/atomic
-# or: bun add -g @bastani/atomic
+curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh
 ```
 
-For environments without Node.js or a package manager, use the self-contained release archive installer (`install.sh` on macOS/Linux or `install.ps1` on Windows). See [Installation](docs/getting-started/installation.md).
+On Windows, run this in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 | iex
+```
+
+Open a new terminal and run `atomic --version`. If your shell can't find `atomic`, follow the installer's instructions to add it to your `PATH`.
+
+If you installed Atomic with npm, pnpm, or Bun, [switch to the native installer](https://docs.bastani.ai/getting-started/installation#switch-to-the-native-installer).
+
+### Authenticate and run
 
 Authenticate with an API key:
 
@@ -86,6 +96,18 @@ atomic
 By default, Atomic provides built-in coding tools (`read`, `bash`, `kill`, `edit`, `write`, `find`, `search`, `ask_user_question`, `todo`, `codemode`, plus `powershell` on native Windows when available). `edit` performs exact-text replacement without requiring an earlier `read`. See [docs/tools.md](docs/tools.md).
 
 **Platform guides:** [Windows](docs/windows.md) | [Alpine/musl Linux](docs/getting-started/installation.md#alpine-and-musl-linux-archives) | [tmux](docs/tmux.md) | [Herdr](docs/herdr.md) | [Terminal setup](docs/terminal-setup.md) | [Shell aliases](docs/shell-aliases.md)
+
+### Advanced installation options
+
+You can also install Atomic as a global package with npm, pnpm, or Bun. This is not recommended. Package-manager installs use [Node.js 24.20.0 or newer](https://docs.bastani.ai/getting-started/installation#nodejs-version) by default, even if you install with Bun.
+
+```bash
+npm install -g @bastani/atomic
+# or: pnpm add -g @bastani/atomic
+# or: bun add -g @bastani/atomic
+```
+
+See [Install Atomic](https://docs.bastani.ai/getting-started/installation) for more options, updates, and uninstalling.
 
 ---
 

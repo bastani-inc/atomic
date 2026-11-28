@@ -71,21 +71,7 @@ atomic --no-mcp --tools read,write,edit,bash,find,ls -e ~/.local/share/atomic-go
 
 Run the whole `atomic` process inside Docker for a clean local container boundary.
 
-Create `Dockerfile.atomic` using Node.js and npm:
-
-```dockerfile
-FROM node:24-bookworm-slim
-
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends bash ca-certificates git ripgrep \
-  && rm -rf /var/lib/apt/lists/*
-RUN npm install -g --ignore-scripts @bastani/atomic
-
-WORKDIR /workspace
-ENTRYPOINT ["atomic"]
-```
-
-For an image without Node.js or npm, use the release-archive installer instead:
+Create `Dockerfile.atomic` with the native installer:
 
 ```dockerfile
 FROM debian:bookworm-slim
@@ -117,6 +103,22 @@ docker run --rm -it \
 ```
 
 `-v "$PWD:/workspace"` mounts your current directory at `/workspace`, so edits under `/workspace` write directly to your host files.
+
+### Advanced installation options
+
+You can also install Atomic as a global npm package in a Node.js image. This is not recommended. Use a base image with [Node.js 24.20.0 or newer](/getting-started/installation#nodejs-version):
+
+```dockerfile
+FROM node:24-bookworm-slim
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends bash ca-certificates git ripgrep \
+  && rm -rf /var/lib/apt/lists/*
+RUN npm install -g --ignore-scripts @bastani/atomic
+
+WORKDIR /workspace
+ENTRYPOINT ["atomic"]
+```
 
 ### Persisting settings and sessions in Docker
 

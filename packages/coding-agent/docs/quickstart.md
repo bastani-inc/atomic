@@ -8,43 +8,35 @@ description: "Install Atomic, authenticate a model provider, run your first sess
 
 ## Prerequisites
 
-- **Package-manager install:** [Node.js 24 LTS, version 24.20.0 or newer](/getting-started/installation#nodejs-version). Package-manager installs—including `bun add -g`—run on Node.js by default unless you explicitly invoke Atomic with Bun (`bun --bun`, requiring Bun 1.4.5+).
-- **Release archive install:** macOS and Linux need `tar` and either `curl` or `wget`; Windows uses built-in PowerShell. No Node.js or package manager is required.
+- **Native installer:** On macOS, Linux, or WSL, have `curl` and `tar` available. On Windows, use PowerShell.
 - **Model provider:** A supported subscription or account login (`/login`), an API key, or a local `llama.cpp` server.
 
 ## Get up and running
 
 <Steps>
-  <Step title="Install Atomic">
-    Choose a package manager or the self-contained release archive:
+  <Step title="Native install (recommended)">
+    Run the command for your system. If you use WSL, run the macOS/Linux/WSL command inside your WSL terminal.
 
     <Tabs>
-      <Tab title="Package manager">
-        ```bash
-        npm install -g @bastani/atomic
-        # or: pnpm add -g @bastani/atomic
-        # or: bun add -g @bastani/atomic
-        ```
-      </Tab>
-      <Tab title="macOS / Linux archive">
+      <Tab title="macOS, Linux, WSL">
         ```bash
         curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh
         ```
       </Tab>
-      <Tab title="Windows PowerShell archive">
+      <Tab title="Windows PowerShell">
         ```powershell
         irm https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 | iex
         ```
       </Tab>
     </Tabs>
 
-    Verify the install:
+    Open a new terminal and verify the install:
 
     ```bash
     atomic --version
     ```
 
-    See [Install Atomic](/getting-started/installation) for [package manager details](/getting-started/installation#package-managers), [release archive options](/getting-started/installation#release-archive), Git setup, and [uninstalling](/getting-started/installation#uninstall).
+    If you installed Atomic with npm, pnpm, or Bun, [switch to the native installer](/getting-started/installation#switch-to-the-native-installer). See [Advanced installation options](/getting-started/installation#advanced-installation-options) if you need to use a package manager.
   </Step>
 
   <Step title="Authenticate a provider">
