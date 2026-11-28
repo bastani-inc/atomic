@@ -5,12 +5,12 @@ import {
 	BackgroundCollectionPace,
 	type PendingChunkMove,
 	runningSnapshotCollectionOf,
-	SnapshotCollectionClaimLost,
 	type SnapshotCollectionOutcome,
 	type SnapshotCollectionSkipReason,
 	SqlSnapshotBlobStore,
 	trackSnapshotCollection,
 } from "./blob-store.ts";
+import { SnapshotCollectionClaimLost } from "./collection-claim.ts";
 import {
 	type SnapshotCollectionPhase,
 	WorkspaceCollectionError,

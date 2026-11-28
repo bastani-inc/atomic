@@ -17,9 +17,9 @@ import {
 	SNAPSHOT_COLLECTION_BATCH,
 	SNAPSHOT_COLLECTION_DELETE_BATCH,
 	SNAPSHOT_INDEX_BACKFILL_BATCH,
-	SnapshotCollectionClaimLost,
 	SqlSnapshotBlobStore,
 } from "../../packages/coding-agent/src/core/worktree-snapshot/blob-store.ts";
+import { SnapshotCollectionClaimLost } from "../../packages/coding-agent/src/core/worktree-snapshot/collection-claim.ts";
 import {
 	collectSnapshotGarbage,
 	resetSnapshotCollectionScheduleForTesting,

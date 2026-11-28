@@ -11,9 +11,9 @@ import {
 	MemorySnapshotBlobStore,
 	runningSnapshotCollectionsOn,
 	SNAPSHOT_COLLECTION_LEASE_SECONDS,
-	SnapshotCollectionClaimLost,
 	SqlSnapshotBlobStore,
 } from "../../packages/coding-agent/src/core/worktree-snapshot/blob-store.ts";
+import { SnapshotCollectionClaimLost } from "../../packages/coding-agent/src/core/worktree-snapshot/collection-claim.ts";
 import {
 	isRetryableWorkspaceError,
 	isWorkspaceCollectionError,

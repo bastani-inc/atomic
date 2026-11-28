@@ -20,6 +20,7 @@ import { type StorageSchemaCatalog, schemaCatalogOf, withStorageSchemaCatalog } 
 import { queueSqliteSchemaSetup, type SqliteSchemaBatchContext } from "../storage/sqlite-open-batch.js";
 import { statementBatch } from "../storage/statement-batches.js";
 import type { BatchWrite } from "../storage/statement-sequence.js";
+import { SnapshotCollectionClaimLost } from "./collection-claim.ts";
 import type { WorkspaceCollectionError } from "./errors.ts";
 import { forkInheritedBlobGuard, forkInheritedBlobGuardName } from "./fork-blob-guard.ts";
 import {
@@ -425,14 +426,6 @@ export interface SnapshotSweepOptions extends SnapshotIndexOptions {
 }
 
 type PageRow = SqliteRow & { created_at: number; hash: string; bytes: number };
-
-/** A paused automatic collector must stop once another process takes over its lease. */
-export class SnapshotCollectionClaimLost extends Error {
-	constructor() {
-		super("Another process took over snapshot collection");
-		this.name = "SnapshotCollectionClaimLost";
-	}
-}
 
 /**
  * How many whole seconds a blob's `created_at` must lie behind the database clock for the blob to be at least
