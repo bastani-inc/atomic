@@ -33,7 +33,7 @@ function normalizedEndpoint(model: Model<Api>, options: AccountOptions): string 
 	}
 }
 
-function codexAccountId(apiKey: string | undefined): string | undefined {
+export function codexAccountId(apiKey: string | undefined): string | undefined {
 	const parts = apiKey?.split(".");
 	if (parts?.length !== 3 || !parts[1]) return undefined;
 	try {

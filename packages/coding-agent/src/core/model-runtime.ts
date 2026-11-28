@@ -104,6 +104,7 @@ import {
 	sessionAccountCheckpoint,
 } from "./session-account-model.ts";
 import { sessionLifecycleCreation } from "./session-lifecycle-scope.ts";
+import { readSubscriptionCredential } from "./subscription-usage-credential.js";
 
 export type { CreateModelRuntimeOptions, ModelRuntimeAuthOverrides } from "./model-runtime-types.ts";
 
@@ -765,6 +766,13 @@ export class ModelRuntime implements Models {
 	getRegisteredNativeProvider(providerId: string): Provider | undefined {
 		return this.nativeExtensionProviders.get(normalizeProviderId(providerId));
 	}
+	/** Built-in auth behind a provider or its independently signed-in alias. */
+	getBuiltinAccountProvider(providerId: string): string | undefined {
+		const source = this.extensionProviders.get(providerId)?.aliasOf ?? providerId;
+		if (!this.defaultBuiltins.has(source) || this.nativeExtensionProviders.has(source)) return undefined;
+		return this.extensionProviders.get(source)?.oauth === undefined ? source : undefined;
+	}
+
 	getOAuthProviderMetadata() {
 		return collectOAuthProviderMetadata(this.getProviders(), this.extensionProviders);
 	}
@@ -888,6 +896,10 @@ export class ModelRuntime implements Models {
 			all,
 			available: all.flatMap((model) => availableByKey.get(snapshotModelKey(model)) ?? []),
 		};
+	}
+
+	[readSubscriptionCredential](provider: string, signal: AbortSignal): Promise<Credential | undefined> {
+		return this.credentials.read(provider, { signal });
 	}
 
 	/** Return stored credential metadata synchronously without refreshing auth. */
@@ -1198,8 +1210,8 @@ export class ModelRuntime implements Models {
 		});
 	}
 
-	listCredentials(): Promise<readonly CredentialInfo[]> {
-		return this.credentials.list();
+	listCredentials(options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {
+		return this.credentials.list(options);
 	}
 
 	getStoredCredentialType(providerId: string): CredentialInfo["type"] | undefined {
@@ -1207,8 +1219,8 @@ export class ModelRuntime implements Models {
 		return this.snapshot.storedCredentialTypes.get(normalizeProviderId(providerId));
 	}
 
-	getProviderAuthStatus(providerId: string): AuthStatus {
-		this.syncStoredCredentialChanges();
+	getProviderAuthStatus(providerId: string, options?: { refresh?: boolean }): AuthStatus {
+		if (options?.refresh !== false) this.syncStoredCredentialChanges();
 		providerId = normalizeProviderId(providerId);
 		const localStatus = getSnapshotProviderAuthStatus(
 			this.snapshot,

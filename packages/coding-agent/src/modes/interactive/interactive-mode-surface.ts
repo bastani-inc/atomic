@@ -374,6 +374,7 @@ declare module "./interactive-mode-base.ts" {
 			create: (done: () => void) => { component: Component; focus: Component; dispose?: () => void },
 		): void;
 		showSettingsSelector(): Promise<void>;
+		showUsageSelector(): void;
 		handleModelCommand(searchTerm?: string): Promise<void>;
 		handleThinkingCommand(searchTerm?: string): Promise<void>;
 		selectThinkingLevel(level: ThinkingLevel): Promise<void>;

@@ -34,6 +34,7 @@ import {
 	SESSION_HISTORY_SCAN_ENTRIES,
 	type SessionHistoryPage,
 } from "../../core/storage/session/types.js";
+import type { AccountUsage, UsageRow } from "../../core/subscription-usage.js";
 import type { StopAllBackgroundOutcome } from "../../core/tasks/stop-all.ts";
 import type { ToolStatusReport } from "../../core/tool-status.js";
 import { noteUserMessageOrigin } from "../../core/user-message-origin.js";
@@ -540,6 +541,14 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 		const session = super.session;
 		this.patchSession(session);
 		return session;
+	}
+	listUsageAccounts(): Promise<UsageRow[]> {
+		return this.client.listUsageAccounts();
+	}
+	async loadAccountUsage(provider: string, refresh: boolean): Promise<AccountUsage> {
+		const [usage] = await this.client.getUsage(provider, refresh);
+		if (!usage) throw new Error("Could not read subscription usage.");
+		return usage;
 	}
 	async openTaskInspector(taskId?: string, options: { readonly waitedShellOf?: string } = {}): Promise<void> {
 		await this.client.requestInternal({

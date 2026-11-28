@@ -497,6 +497,11 @@ async function submitToMainChat(
 				held.settle();
 			}
 		}
+		if (bare("usage")) {
+			prompt.setText("");
+			this.showUsageSelector();
+			return;
+		}
 		if (bare("settings")) {
 			const shown = this.showSettingsSelector();
 			prompt.setText("");

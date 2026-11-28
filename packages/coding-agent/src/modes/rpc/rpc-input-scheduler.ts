@@ -16,6 +16,8 @@ const CONCURRENT_COMMANDS: ReadonlySet<string> = new Set([
 	"bash",
 	"user_bash",
 	"refresh_models",
+	"list_usage_accounts",
+	"get_usage",
 	"set_compaction_model",
 	"set_decision_model",
 	"start_pending_recovery",

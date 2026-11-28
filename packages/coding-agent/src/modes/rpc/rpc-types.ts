@@ -44,6 +44,7 @@ import type {
 } from "../../core/session-manager.ts";
 import type { SourceInfo } from "../../core/source-info.ts";
 import type { OversizedSessionEntry, SessionHistoryPage } from "../../core/storage/session/types.js";
+import type { AccountUsage, UsageRow } from "../../core/subscription-usage.js";
 import type { StopAllBackgroundOutcome } from "../../core/tasks/stop-all.ts";
 import type { ToolStatusReport } from "../../core/tool-status.js";
 import type { QuestionAnswer, QuestionParams } from "../../core/tools/ask-user-question/tool/types.js";
@@ -150,6 +151,8 @@ export type RpcCommand =
 
 	// State
 	| { id?: string; type: "get_state" }
+	| { id?: string; type: "list_usage_accounts" }
+	| { id?: string; type: "get_usage"; provider?: string; refresh?: boolean }
 	| { id?: string; type: "get_session_summary" }
 	| { id?: string; type: "list_sessions" }
 	/** `waitedShellOf`: open at the output of the newest shell that subagent waits on, as its waited-shell key does. */
@@ -414,6 +417,8 @@ export type RpcResponse =
 
 	// State
 	| { id?: string; type: "response"; command: "get_state"; success: true; data: RpcSessionState }
+	| { id?: string; type: "response"; command: "list_usage_accounts"; success: true; data: { accounts: UsageRow[] } }
+	| { id?: string; type: "response"; command: "get_usage"; success: true; data: { accounts: AccountUsage[] } }
 	| {
 			id?: string;
 			type: "response";

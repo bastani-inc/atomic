@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Check subscription usage across signed-in provider accounts with `/usage` without interrupting a reply. See used percentages, reset times, and available credits when reported. Scripts can read the same report with `atomic usage --json`, RPC, or `getSubscriptionUsage()` from the SDK ([#6849](https://github.com/bastani-inc/atomic/issues/6849)).
+
 ### Fixed
 
 - `atomic update` now updates release archive installs in place on macOS, Linux, and Windows. It verifies the download before switching versions, keeps running sessions on the old version until restart, and supports choosing a release or opting into prereleases ([#6841](https://github.com/bastani-inc/atomic/issues/6841)).

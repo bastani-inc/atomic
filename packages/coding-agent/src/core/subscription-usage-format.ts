@@ -1,0 +1,73 @@
+import type { UsageDetails, UsageWindow } from "./subscription-usage-endpoints.js";
+
+function duration(seconds: number): string {
+	let remaining = Math.ceil(seconds);
+	const parts: string[] = [];
+	for (const [size, unit] of [
+		[86400, "d"],
+		[3600, "h"],
+		[60, "min"],
+		[1, "s"],
+	] as const) {
+		const count = Math.floor(remaining / size);
+		remaining %= size;
+		if (count) parts.push(`${count} ${unit}`);
+	}
+	return parts.slice(0, 2).join(" ");
+}
+
+export function usageWindowLabel(window: UsageWindow): string {
+	return window.durationSeconds ? `${window.label} (${duration(window.durationSeconds)})` : window.label;
+}
+
+const localReset = new Intl.DateTimeFormat(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" });
+
+export function usageResetLabel(window: UsageWindow, now: number): string {
+	if (!window.resetsAt) return "Reset time not reported";
+	const reset = new Date(window.resetsAt);
+	const remaining = reset.getTime() - now;
+	const relative =
+		remaining <= 0
+			? "Reset due"
+			: remaining < 60_000
+				? "Resets in <1 min"
+				: `Resets in ${duration(Math.ceil(remaining / 60_000) * 60)}`;
+	return `${relative} · ${localReset.format(reset)}`;
+}
+
+const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 4 });
+
+export function usageExtras(usage: UsageDetails): string[] {
+	const lines: string[] = [];
+	if (usage.plan) lines.push(`Plan: ${usage.plan.replaceAll("_", " ")}`);
+	if (usage.resetCredits !== undefined) lines.push(`Reset credits: ${usage.resetCredits} available`);
+	if (usage.credits) {
+		const { available, balance, unlimited } = usage.credits;
+		if (unlimited) lines.push("Usage credits: unlimited");
+		else if (balance !== undefined) lines.push(`Usage credits: ${balance} remaining`);
+		else if (available !== undefined) lines.push(`Usage credits: ${available ? "available" : "none"}`);
+	}
+	for (const label of usage.unlimitedWindows ?? []) lines.push(`${label}: unlimited`);
+	if (usage.creditCap) {
+		const { limit, remaining, reset, dailyUsed, weeklyUsed, monthlyUsed } = usage.creditCap;
+		if (limit === null) lines.push("Credit cap: none set");
+		else if (limit !== undefined) {
+			const cap = `${dollars.format(limit)}${reset ? ` · resets ${reset}` : ""}`;
+			lines.push(`Credit cap: ${cap}${remaining === undefined ? "" : ` · ${dollars.format(remaining)} left`}`);
+		}
+		const spending = [
+			["today", dailyUsed],
+			["this week", weeklyUsed],
+			["this month", monthlyUsed],
+		] as const;
+		const totals = spending.flatMap(([period, used]) =>
+			used === undefined ? [] : [`${dollars.format(used)} ${period}`],
+		);
+		if (totals.length) lines.push(`Credits used: ${totals.join(" · ")}`);
+	}
+	if (usage.extraUsage) {
+		const { enabled, usedPercent } = usage.extraUsage;
+		lines.push(`Extra usage: ${!enabled ? "off" : usedPercent === undefined ? "on" : `on · ${usedPercent}% used`}`);
+	}
+	return lines;
+}

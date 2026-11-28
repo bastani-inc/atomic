@@ -856,7 +856,6 @@ export {
 	type RetryDecision,
 	type RetryPolicySettings,
 } from "./core/retry-policy.ts";
-// SDK for programmatic usage
 export {
 	AgentSessionRuntime,
 	type AgentSessionRuntimeDiagnostic,
@@ -1050,6 +1049,13 @@ export {
 	type StructuredOutputRequest,
 	type StructuredOutputResult,
 } from "./core/structured-output/index.js";
+export type {
+	AccountUsage as SubscriptionUsageAccount,
+	SubscriptionUsageReason,
+	SubscriptionUsageReport,
+} from "./core/subscription-usage.js";
+// SDK for programmatic usage
+export type { UsageWindow as SubscriptionUsageWindow } from "./core/subscription-usage-endpoints.js";
 export type { NormalizedBuildSystemPromptOptions } from "./core/system-prompt.ts";
 export {
 	deserializeToolDetachmentError,
@@ -1444,6 +1450,7 @@ export {
 	type ThemeColor,
 } from "./modes/interactive/theme/theme.js";
 export { pickWhimsicalWorkingMessage } from "./modes/interactive/whimsical-messages.ts";
+export { type GetSubscriptionUsageOptions, getSubscriptionUsage } from "./subscription-usage-sdk.js";
 export { createChildProcessEnvironment, spawnProcess } from "./utils/child-process.ts";
 // Clipboard utilities
 export { copyToClipboard } from "./utils/clipboard.js";

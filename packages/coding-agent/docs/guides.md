@@ -67,6 +67,9 @@ New to Atomic? Start with the [Quickstart](/quickstart) to install, authenticate
   <Card title="Choose a model" href="/models/choose-a-model">
     Decide between subscriptions, API keys, local models, and custom endpoints, and configure model cycling.
   </Card>
+  <Card title="Check subscription usage" href="/guides/subscription-usage">
+    Check limits and resets in the terminal, from a script, or with the SDK.
+  </Card>
   <Card title="Model providers" href="/providers">
     Connect subscription logins, API keys, and cloud gateways (Bedrock, Vertex AI, Azure, NIM).
   </Card>

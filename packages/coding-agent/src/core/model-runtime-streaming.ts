@@ -32,6 +32,7 @@ import { usesChatGptCodexTransport, withChatGptCodexTransportRouting } from "./f
 import { installCodexFastRouteWebSocketIdentity } from "./fast-model-routing-transport.ts";
 import type { ModelRuntimeAuthOverrides } from "./model-runtime-types.ts";
 import { admitProviderStream, type ProviderAdmissionOptions } from "./provider-request-admission.js";
+import { observeSubscriptionUsage } from "./subscription-usage-observations.js";
 
 export function mergeHeaders(
 	base: ProviderHeaders | undefined,
@@ -151,6 +152,18 @@ export class ModelRuntimeStreaming {
 		const credentialHeaderNames = new Set(
 			Object.keys(resolution.auth.headers ?? {}).map((name) => name.toLowerCase()),
 		);
+		if (
+			(model.api === "openai-codex-responses" ||
+				model.api === "openai-responses" ||
+				model.api === "anthropic-messages") &&
+			!this.ownsExtensionTransport(model)
+		) {
+			const onResponse = providerOptions.onResponse;
+			providerOptions.onResponse = (response, target) => {
+				observeSubscriptionUsage(requestModel, { apiKey, headers }, response.headers);
+				return onResponse?.(response, target);
+			};
+		}
 		return {
 			provider,
 			authIdentity: JSON.stringify({
