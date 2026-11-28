@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `atomic update --version` can switch a release archive install back to an older release even if its archive doesn't include an update script ([#6841](https://github.com/bastani-inc/atomic/issues/6841)).
+
 ## [0.10.19-alpha.1] - 2026-11-28
 
 Atomic makes it easier to check subscription limits, update an archive installation, and keep coding when an edit or model request needs a second try.

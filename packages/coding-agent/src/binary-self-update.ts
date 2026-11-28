@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { constants, createReadStream, createWriteStream } from "node:fs";
-import { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, lstat, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { compare, valid } from "semver";
@@ -22,6 +23,10 @@ const RELEASES = "https://github.com/bastani-inc/atomic/releases";
 const RELEASES_API = "https://api.github.com/repos/bastani-inc/atomic/releases";
 const RELEASE_TIMEOUT = { timeoutMs: 10_000 };
 const DOWNLOAD_TIMEOUT = { timeoutMs: 15 * 60_000 };
+const FIRST_ARCHIVE_RELEASE = "0.8.30-alpha.1";
+const FIRST_MUSL_ARCHIVE_RELEASE = "0.9.11-alpha.11";
+// Earlier verified archives did not ship every separately bundled runtime file.
+const FIRST_CURRENT_ARCHIVE_LAYOUT = "0.9.20-alpha.4";
 const RELEASE_TAG = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-alpha\.[1-9]\d*)?$/;
 interface BinaryUpdateOptions {
 	executable?: string;
@@ -169,10 +174,20 @@ async function verifyArchive(archive: string, manifest: string, asset: string): 
 	if (hash.digest("hex") !== expected.toLowerCase()) throw new Error(`Checksum verification failed for ${asset}.`);
 }
 
-async function run(command: string, args: string[], env: NodeJS.ProcessEnv, failure: string): Promise<void> {
+async function run(
+	command: string,
+	args: string[],
+	env: NodeJS.ProcessEnv,
+	failure: string,
+	onLine?: (line: string) => void,
+): Promise<void> {
 	const launch = await processLaunchAsync(command, { env });
 	await new Promise<void>((resolve, reject) => {
-		const child = spawnLaunchedProcess(launch, args, { env, stdio: ["ignore", "inherit", "inherit"] });
+		const child = spawnLaunchedProcess(launch, args, {
+			env,
+			stdio: ["ignore", onLine ? "pipe" : "inherit", "inherit"],
+		});
+		if (onLine && child.stdout) createInterface({ input: child.stdout }).on("line", onLine);
 		child.once("error", (error) => reject(new Error(`${failure}: ${error.message}`, { cause: error })));
 		child.once("close", (code, signal) => {
 			if (code === 0) resolve();
@@ -187,11 +202,28 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [IO.Compression.ZipFile]::OpenRead($env:ATOMIC_UPDATE_ARCHIVE)
 try {
     $entry = $zip.GetEntry('install.ps1')
-    if ($null -eq $entry) { throw 'This release has no self-update installer; install this version manually.' }
-    [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $env:ATOMIC_UPDATE_INSTALLER)
+    if ($null -ne $entry) {
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $env:ATOMIC_UPDATE_INSTALLER)
+    }
 }
 finally { $zip.Dispose() }
 `;
+
+async function selectInstaller(extracted: string, install: BinaryInstall): Promise<string> {
+	// An older archive may not ship a script. Use the one shipped in the running payload, not PATH or the network.
+	const bundled = join(dirname(install.executable), basename(extracted));
+	for (const path of [extracted, bundled]) {
+		try {
+			if (!(await lstat(path)).isFile()) throw new Error(`The release installer is not a regular file: ${path}`);
+			return path;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+	}
+	throw new Error(
+		"Neither release includes an installer for this update. Reinstall with the official release installer.",
+	);
+}
 
 async function installArchive(
 	install: BinaryInstall,
@@ -207,10 +239,11 @@ async function installArchive(
 	};
 	for (const name of [...getEnvNames(ENV_PACKAGE_DIR), "GITHUB_TOKEN", "GH_TOKEN"]) delete env[name];
 	const retry = `Retry \`${APP_NAME} update\` or reinstall with the official release installer.`;
+	const legacyLayout = compare(tag, FIRST_CURRENT_ARCHIVE_LAYOUT) < 0;
 	const installFailure =
 		"Could not update the release install; retry the update or reinstall with the official release installer";
 	if (install.binDir) {
-		const installer = join(dir, "install.ps1");
+		const extracted = join(dir, "install.ps1");
 		const command = "powershell.exe";
 		const args = ["-NoLogo", "-NoProfile", "-NonInteractive"];
 		await run(
@@ -219,10 +252,11 @@ async function installArchive(
 			{
 				...env,
 				ATOMIC_UPDATE_ARCHIVE: archive,
-				ATOMIC_UPDATE_INSTALLER: installer,
+				ATOMIC_UPDATE_INSTALLER: extracted,
 			},
 			"Could not read the installer from the verified release archive",
 		);
+		const installer = await selectInstaller(extracted, install);
 		await run(
 			command,
 			[
@@ -237,27 +271,38 @@ async function installArchive(
 				install.executable,
 				"-UpdateArchive",
 				archive,
+				...(installer !== extracted && legacyLayout ? ["-LegacyLayout"] : []),
 			],
 			env,
 			installFailure,
 		);
 	} else {
-		await run(
-			"tar",
-			["-xzf", archive, "-C", dir, "atomic/install.sh"],
-			env,
-			"Could not read the installer from the verified release archive; install this version manually",
-		);
+		const member = "atomic/install.sh";
+		const extracted = join(dir, member);
+		let hasInstaller = false;
+		await run("tar", ["-tzf", archive], env, "Could not read the verified release archive", (line) => {
+			if (line === member) hasInstaller = true;
+		});
+		if (hasInstaller) {
+			await run(
+				"tar",
+				["-xzf", archive, "-C", dir, member],
+				env,
+				"Could not read the installer from the verified release archive",
+			);
+		}
+		const installer = await selectInstaller(extracted, install);
 		await run(
 			"sh",
 			[
-				join(dir, "atomic", "install.sh"),
+				installer,
 				"--ref",
 				tag,
 				"--update-from",
 				install.executable,
 				"--update-archive",
 				archive,
+				...(installer !== extracted && legacyLayout ? ["--legacy-layout"] : []),
 			],
 			env,
 			installFailure,
@@ -309,8 +354,12 @@ export async function updateBinaryInstall(options: BinaryUpdateOptions = {}): Pr
 	) {
 		return { status: "current", version: install.version };
 	}
-	await checkWritable(install);
 	const asset = releaseAsset();
+	const oldest = asset.endsWith("-musl.tar.gz") ? FIRST_MUSL_ARCHIVE_RELEASE : FIRST_ARCHIVE_RELEASE;
+	if (compare(version, oldest) < 0) {
+		throw new Error(`Release ${version} is too old. The oldest supported archive for this platform is ${oldest}.`);
+	}
+	await checkWritable(install);
 	const base = process.env.ATOMIC_RELEASE_BASE_URL || `${releases}/download/${version}`;
 	const dir = await mkdtemp(join(tmpdir(), "atomic-release-update-"));
 	try {

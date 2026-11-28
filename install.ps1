@@ -10,7 +10,8 @@ param(
     [switch]$Force,
     [switch]$Help,
     [string]$UpdateFrom,
-    [string]$UpdateArchive
+    [string]$UpdateArchive,
+    [switch]$LegacyLayout
 )
 
 Set-StrictMode -Version Latest
@@ -186,9 +187,11 @@ function Get-AtomicComparablePath {
 }
 
 function Test-AtomicInstalledPayloadComplete {
-    param([string]$CurrentPath)
+    param([string]$CurrentPath, [switch]$Legacy)
 
     foreach ($requiredFile in @("package.json", "app.js", "native-modifiers.js", "native-module-path.js", "native-platform.js")) {
+        # Older verified releases did not keep all runtime code in separate files.
+        if ($Legacy -and $requiredFile -cne "package.json") { continue }
         if (-not (Test-Path -LiteralPath (Join-Path $CurrentPath $requiredFile) -PathType Leaf)) {
             return $false
         }
@@ -1998,7 +2001,7 @@ try {
     $shimNextPath = Join-Path $binDir (".atomic-" + $transactionId + ".cmd")
     $shimBackupPath = Join-Path $binDir (".atomic-backup-" + $transactionId + ".cmd")
     if ($selfUpdate) {
-        if (-not (Test-AtomicInstalledPayloadComplete $payloadPath)) {
+        if (-not (Test-AtomicInstalledPayloadComplete $payloadPath -Legacy:$LegacyLayout)) {
             throw 'Verified release archive is missing required files.'
         }
         $stagedVersion = & $stagedAtomic '--version'
