@@ -2,18 +2,46 @@
 
 ## [Unreleased]
 
+## [0.10.18] - 2026-11-28
+
+Atomic keeps shared PostgreSQL sessions moving through stalls and maintenance, makes conversations easier to resume, and makes tool output and background updates easier to read.
+
+**Breaking change:** Task heartbeat updates no longer include a subagent’s token count. If your extension shows token usage from heartbeat data, read `TaskRecord.metrics.tokenCount` instead ([#6837](https://github.com/bastani-inc/atomic/pull/6837)).
+
+**Sessions and background work**
+
+- **Resume the right conversation.** `atomic --continue` prefers a conversation you can pick up over a newer empty session. The resume command follows the session you switched to, and you can continue in another folder if the original is gone ([#6828](https://github.com/bastani-inc/atomic/pull/6828)).
+- **See activity, not token counts, in task heartbeats.** Background updates still show what subagents are doing. Usage is still available in the agent panel and `/tasks` ([#6837](https://github.com/bastani-inc/atomic/pull/6837)).
+
+**Shared PostgreSQL storage**
+
+- **Keep working through database stalls.** A stalled PostgreSQL call no longer ends a live session. Atomic tells you it’s waiting and retries pending saves in order, including subagent records ([#6830](https://github.com/bastani-inc/atomic/pull/6830)).
+- **Treat timeouts as failures.** A late PostgreSQL reply cannot turn a timed-out call into a success, and a stalled cancellation no longer holds up later calls ([#6830](https://github.com/bastani-inc/atomic/pull/6830)).
+- **Keep agent check-ins and message recovery from holding up other sessions.** Agents sharing PostgreSQL are less likely to pause during check-ins, and an agent that has already reconnected keeps its unanswered messages ([#6834](https://github.com/bastani-inc/atomic/pull/6834)).
+- **Back off when snapshot cleanup finds the database busy.** In the default cleanup mode, Atomic retries later instead of making session writes queue behind cleanup that hasn’t started ([#6833](https://github.com/bastani-inc/atomic/pull/6833)).
+- **Opt in to faster snapshot cleanup.** The default stays compatible with older clients. Once every Atomic client using the PostgreSQL database has upgraded to `0.10.18` and restarted, the database owner can enable faster cleanup so deleting old worktree snapshots no longer pauses unrelated saves. The owner can switch back before starting an older client; see [how to check, enable, or disable the mode](docs/storage/postgres.md#enable-faster-worktree-snapshot-cleanup) ([#6838](https://github.com/bastani-inc/atomic/pull/6838)).
+
+**Terminal and workspace tools**
+
+- **Read more useful terminal output.** History and the initial results from terminal-mode shell commands omit formatting codes, so more readable text fits without changing raw output files ([#6828](https://github.com/bastani-inc/atomic/pull/6828)).
+- **Retry interrupted worktree creation.** Atomic clears stale Git locks left by its own interrupted SDK worktree setup without removing unrelated locks ([#6828](https://github.com/bastani-inc/atomic/pull/6828)).
+
 ### Breaking Changes
 
-- Task heartbeats no longer show a subagent's token count. Subagents compact automatically, so a high count doesn't mean a task is stuck and shouldn't prompt a handoff. Extensions that display token usage can still read `TaskRecord.metrics.tokenCount`; `TaskHeartbeatDetails` no longer includes it.
+- Task heartbeats no longer show a subagent's token count. Subagents compact automatically, so a high count doesn't mean a task is stuck and shouldn't prompt a handoff. Extensions that display token usage can still read `TaskRecord.metrics.tokenCount`; `TaskHeartbeatDetails` no longer includes it ([#6837](https://github.com/bastani-inc/atomic/pull/6837)).
 
 ### Added
 
-- Shared PostgreSQL database owners can enable faster worktree snapshot cleanup after upgrading all clients. Cleanup no longer pauses unrelated session saves across the database. Check, enable, or reverse the change with `atomic storage migrate --snapshot-cleanup` ([#6832](https://github.com/bastani-inc/atomic/issues/6832)).
+- Shared PostgreSQL databases keep the older-compatible cleanup mode by default. After every client using the database is upgraded to `0.10.18` and restarted, the database owner can enable faster worktree snapshot cleanup so unrelated session saves continue during cleanup. Use `atomic storage migrate --snapshot-cleanup status` to check the mode, `enable` to switch, and `disable` to restore compatibility before starting an older client ([#6832](https://github.com/bastani-inc/atomic/issues/6832), [#6838](https://github.com/bastani-inc/atomic/pull/6838)).
 
 ### Fixed
 
-- Atomic agents sharing PostgreSQL are less likely to pause when other agents check in or recover unanswered messages after a disconnect. A busy check-in no longer holds up unrelated sessions, and a session that has already reconnected keeps its unanswered messages. No settings change is needed ([#6831](https://github.com/bastani-inc/atomic/issues/6831)).
-- Background snapshot cleanup now backs off instead of making sessions queue while it waits for a busy database. Cleanup still briefly pauses writes while deleting a batch to protect snapshots used by sessions and forks ([#6831](https://github.com/bastani-inc/atomic/issues/6831)).
+- Atomic agents sharing PostgreSQL are less likely to pause when other agents check in or recover unanswered messages after a disconnect. A busy check-in no longer holds up unrelated sessions, and a session that has already reconnected keeps its unanswered messages. No settings change is needed ([#6831](https://github.com/bastani-inc/atomic/issues/6831), [#6834](https://github.com/bastani-inc/atomic/pull/6834)).
+- Background snapshot cleanup now backs off instead of making sessions queue while it waits for a busy database. In the default mode, cleanup still briefly pauses writes while deleting a batch to protect snapshots used by sessions and forks ([#6831](https://github.com/bastani-inc/atomic/issues/6831), [#6833](https://github.com/bastani-inc/atomic/pull/6833)).
+- If PostgreSQL stops answering, Atomic shows that it's waiting instead of quitting. When the database comes back, the session saves its pending messages and subagent records in order without duplicates ([#6829](https://github.com/bastani-inc/atomic/issues/6829)).
+- `atomic --continue` prefers the most recent session with a conversation, a name, or a summary over a newer empty session. After switching sessions, the interactive resume command and crash recovery follow the session you switched to. Resuming no longer saves another copy of unchanged model or thinking settings, and choosing **Continue** works when the original working directory is gone ([#6828](https://github.com/bastani-inc/atomic/pull/6828)).
+- History reads and searches ignore terminal formatting in tool output, without changing user or assistant messages. The first `bash` or `powershell` result with `pty: true` also omits those codes in the text sent to the model. Saved raw output and structured output still contain the original codes ([#6828](https://github.com/bastani-inc/atomic/pull/6828)).
+- Retrying an interrupted SDK workspace setup clears the stale Git branch lock left by Atomic, so the new checkout can finish without disturbing unrelated locks ([#6828](https://github.com/bastani-inc/atomic/pull/6828)).
 
 ## [0.10.18-alpha.1] - 2026-11-28
 
