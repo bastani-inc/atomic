@@ -1,0 +1,88 @@
+import type { UsageDetails, UsageWindow } from "./subscription-usage-endpoints.js";
+
+function duration(seconds: number, maxUnits = 2): string {
+	let remaining = Math.ceil(seconds);
+	const parts: string[] = [];
+	for (const [size, unit] of [
+		[86400, "d"],
+		[3600, "h"],
+		[60, "min"],
+		[1, "s"],
+	] as const) {
+		const count = Math.floor(remaining / size);
+		remaining %= size;
+		if (count) parts.push(`${count} ${unit}`);
+	}
+	return parts.slice(0, maxUnits).join(" ");
+}
+
+export function usageWindowLabel(window: UsageWindow): string {
+	return window.durationSeconds ? `${window.label} (${duration(window.durationSeconds, 4)})` : window.label;
+}
+
+const localReset = new Intl.DateTimeFormat(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" });
+
+export function usageResetLabel(window: { resetsAt?: string | null }, now: number): string {
+	if (!window.resetsAt) return "Reset time not reported";
+	const reset = new Date(window.resetsAt);
+	const remaining = reset.getTime() - now;
+	const relative =
+		remaining <= 0
+			? "Reset due"
+			: remaining < 60_000
+				? "Resets in <1 min"
+				: `Resets in ${duration(Math.ceil(remaining / 60_000) * 60)}`;
+	return `${relative} · ${localReset.format(reset)}`;
+}
+
+const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 4 });
+
+export function usageObservationLabel(usage: UsageDetails & { observedAt: string }): string {
+	const label = usage.rateLimits?.length ? "Rate limit (last request)" : "From your last request";
+	return `${label} · as of ${localReset.format(new Date(usage.observedAt))}`;
+}
+
+export function usageExtras(usage: UsageDetails, now: number): string[] {
+	const lines: string[] = [];
+	for (const rateLimit of usage.rateLimits ?? []) {
+		const { kind, limit, remaining } = rateLimit;
+		const capacity =
+			remaining === undefined
+				? `${limit?.toLocaleString()} limit`
+				: `${remaining.toLocaleString()}${limit === undefined ? "" : ` / ${limit.toLocaleString()}`} remaining`;
+		const label = kind === "requests" ? "Requests" : "Tokens";
+		lines.push(`${label}: ${capacity} · ${usageResetLabel(rateLimit, now)}`);
+	}
+	if (usage.plan) lines.push(`Plan: ${usage.plan.replaceAll("_", " ")}`);
+	if (usage.resetCredits !== undefined) lines.push(`Reset credits: ${usage.resetCredits} available`);
+	if (usage.credits) {
+		const { available, balance, unlimited } = usage.credits;
+		if (unlimited) lines.push("Usage credits: unlimited");
+		else if (balance !== undefined) lines.push(`Usage credits: ${balance} remaining`);
+		else if (available !== undefined) lines.push(`Usage credits: ${available ? "available" : "none"}`);
+	}
+	for (const label of usage.unlimitedWindows ?? []) lines.push(`${label}: unlimited`);
+	if (usage.creditCap) {
+		const { limit, remaining, reset, dailyUsed, weeklyUsed, monthlyUsed } = usage.creditCap;
+		if (limit === null) lines.push("Credit cap: none set");
+		else if (limit !== undefined) {
+			const cap = `${dollars.format(limit)}${reset ? ` · resets ${reset}` : ""}`;
+			lines.push(`Credit cap: ${cap}${remaining === undefined ? "" : ` · ${dollars.format(remaining)} left`}`);
+		}
+		const spending = [
+			["today", dailyUsed],
+			["this week", weeklyUsed],
+			["this month", monthlyUsed],
+		] as const;
+		const totals = spending.flatMap(([period, used]) =>
+			used === undefined ? [] : [`${dollars.format(used)} ${period}`],
+		);
+		if (totals.length) lines.push(`Credits used: ${totals.join(" · ")}`);
+	}
+	if (usage.extraUsage) {
+		const { enabled, usedPercent } = usage.extraUsage;
+		lines.push(`Extra usage: ${!enabled ? "off" : usedPercent === undefined ? "on" : `on · ${usedPercent}% used`}`);
+	}
+	if (!usage.windows.length && !lines.length) lines.push("No usage windows reported.");
+	return lines;
+}

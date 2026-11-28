@@ -1,6 +1,7 @@
 /** Ordered command IDs shared by the application command registry and the terminal hint grammar. */
 export const CORE_COMMAND_NAMES = [
 	"settings",
+	"usage",
 	"model",
 	"tree",
 	"thinking",

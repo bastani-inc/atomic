@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Check subscription usage across signed-in provider accounts with `/usage` without interrupting a reply. See used percentages, reset times, and available credits when reported. Scripts can read the same report with `atomic usage --json`, RPC, or `getSubscriptionUsage()` from the SDK ([#6849](https://github.com/bastani-inc/atomic/issues/6849)).
+
 ### Changed
 
 - `edit` can apply a unique match when a block differs only in indentation, and re-indents the replacement to fit the file. When it finds no match, it reports the closest lines and what differs ([#6844](https://github.com/bastani-inc/atomic/issues/6844)).

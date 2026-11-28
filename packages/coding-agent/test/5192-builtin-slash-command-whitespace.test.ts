@@ -65,6 +65,7 @@ async function submit(text: string): Promise<Call[]> {
 		},
 		handleNameCommand: async (value: string) => calls.push(["name", value.replace(/^\/name\s*/, "").trim()]),
 		showSettingsSelector: record("showSettingsSelector"),
+		showUsageSelector: record("showUsageSelector"),
 		showModelsSelector: record("showModelsSelector"),
 		handleModelCommand: record("handleModelCommand"),
 		handleThinkingCommand: record("handleThinkingCommand"),
@@ -115,6 +116,7 @@ const ARGUMENT_COMMANDS: ReadonlyArray<{ name: string; argument: string; expecte
 /** Built-ins that take no argument, with the call each makes when submitted bare. */
 const BARE_COMMANDS: ReadonlyArray<{ name: string; expected: Call; withText?: Call }> = [
 	{ name: "settings", expected: ["showSettingsSelector"] },
+	{ name: "usage", expected: ["showUsageSelector"] },
 	{ name: "scoped-models", expected: ["showModelsSelector"] },
 	{ name: "share", expected: ["handleShareCommand"] },
 	{ name: "copy", expected: ["handleCopyCommand"] },

@@ -1,5 +1,8 @@
+import { listUsageAccounts, loadAccountUsage } from "../../core/subscription-usage.js";
 import { onInteractiveEngineProjectTrustChanged } from "../interactive-engine/extension-ui-bridge.ts";
+import { IsolatedInteractiveRuntime } from "../interactive-engine/isolated-runtime.js";
 import type { SettingsCallbacks, SettingsConfig } from "./components/settings-selector-types.ts";
+import { UsageSelector } from "./components/usage-selector.js";
 import { InteractiveModeBase } from "./interactive-mode-base.ts";
 import {
 	type Component,
@@ -46,6 +49,32 @@ InteractiveModeBase.prototype.showSelector = function (
 	this.editorContainer.addChild(created.component);
 	this.ui.setFocus(created.focus);
 	this.ui.requestRender();
+};
+
+InteractiveModeBase.prototype.showUsageSelector = function (this: InteractiveModeBase): void {
+	this.showSelector((done) => {
+		const runtime = this.runtimeHost;
+		const component = new UsageSelector({
+			list: async () => {
+				if (runtime instanceof IsolatedInteractiveRuntime) return runtime.listUsageAccounts();
+				await this.ensureDeferredStartupComplete();
+				return listUsageAccounts(this.session.modelRuntime, this.session.model?.provider);
+			},
+			load: (provider, refresh) =>
+				runtime instanceof IsolatedInteractiveRuntime
+					? runtime.loadAccountUsage(provider, refresh)
+					: loadAccountUsage(this.session.modelRuntime, provider, this.session.model?.provider, {
+							maxAgeMs: refresh ? 0 : undefined,
+						}),
+			requestRender: () => this.ui.requestRender(),
+			close: () => {
+				done();
+				this.ui.requestRender();
+			},
+			terminalRows: () => this.ui.terminal.rows,
+		});
+		return { component, focus: component, dispose: () => component.dispose() };
+	});
 };
 
 InteractiveModeBase.prototype.showSettingsSelector = async function (this: InteractiveModeBase): Promise<void> {

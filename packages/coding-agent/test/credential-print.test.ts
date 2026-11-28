@@ -2019,6 +2019,9 @@ describe("credential egress chokepoint", () => {
 		`cli/auth-terminal.ts: process.stdout.write(message)`,
 		`cli/blueprint-command.ts: process.stdout.write(text)`,
 		`cli/credential-print.ts: writeRawStdoutOnce(payload)`,
+		// Usage stdout contains only fixed help or the normalized account report, not credentials or provider response bodies.
+		`main.ts: writeRawStdout(usageHelp)`,
+		`main.ts: writeRawStdout(args.includes("--json") ? \`\${JSON.stringify(report)}\\n\` : formatUsageReport(report))`,
 		`modes/interactive-engine/engine-child-liveness.ts: writeRawStdoutControl(serializeInteractiveEngineMessage({ type: "engine_activity_started", activity }))`,
 		// Prewarmed child readiness handshake: per-spawn nonce, build identity, and capability flag, never credentials.
 		`modes/interactive-engine/engine-prewarm.ts: process.stdout.write(\`\${JSON.stringify({ type: "prewarm_ready", nonce, build, envHandoff: true })}\\n\`)`,

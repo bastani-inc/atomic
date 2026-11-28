@@ -332,6 +332,25 @@ export function createRpcCommandHandler({
 					})),
 				});
 			}
+			case "list_usage_accounts":
+			case "get_usage": {
+				try {
+					const usage = await import("../../core/subscription-usage.js");
+					const { modelRuntime, model } = session;
+					if (command.type === "list_usage_accounts") {
+						return createRpcSuccessResponse(id, command.type, {
+							accounts: await usage.listUsageAccounts(modelRuntime, model?.provider),
+						});
+					}
+					const report = await usage.loadSubscriptionUsage(modelRuntime, model?.provider, {
+						accounts: typeof command.provider === "string" ? [command.provider] : undefined,
+						maxAgeMs: command.refresh === true ? 0 : undefined,
+					});
+					return createRpcSuccessResponse(id, command.type, report);
+				} catch {
+					return createRpcErrorResponse(id, command.type, "Could not read subscription accounts.");
+				}
+			}
 			case "get_state": {
 				const extensionResult = session.resourceLoader.getExtensions();
 				const state: RpcSessionState = {

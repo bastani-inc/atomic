@@ -16,6 +16,7 @@ import type { AtomicProviderCompat } from "../../core/model-capabilities.ts";
 import type { SaveCredentialOptions } from "../../core/model-runtime.js";
 import type { SessionEntry, SessionSummaryEntry, SessionTreeNode } from "../../core/session-manager.ts";
 import type { OversizedSessionEntry } from "../../core/storage/session/types.js";
+import type { AccountUsage, UsageRow } from "../../core/subscription-usage.js";
 import type { ToolStatusReport } from "../../core/tool-status.js";
 import type {
 	RpcAutocompleteItem,
@@ -95,6 +96,13 @@ export abstract class RpcClientApi {
 	}
 	async getState(): Promise<RpcSessionState> {
 		return this.data(await this.request({ type: "get_state" }));
+	}
+	async listUsageAccounts(): Promise<UsageRow[]> {
+		return this.data<{ accounts: UsageRow[] }>(await this.request({ type: "list_usage_accounts" })).accounts;
+	}
+	async getUsage(provider?: string, refresh?: boolean): Promise<AccountUsage[]> {
+		return this.data<{ accounts: AccountUsage[] }>(await this.request({ type: "get_usage", provider, refresh }))
+			.accounts;
 	}
 	async getSessionSummary(): Promise<SessionSummaryEntry | null> {
 		return this.data<{ summary: SessionSummaryEntry | null }>(await this.request({ type: "get_session_summary" }))

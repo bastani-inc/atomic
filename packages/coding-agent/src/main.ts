@@ -315,9 +315,24 @@ export async function main(argv: string[], options?: MainOptions) {
 		await exitAfterCommand();
 		return;
 	}
+	const usageCommand = args[0] === "usage";
+	if (usageCommand) {
+		const usageHelp = "Usage: atomic usage [--json] [--offline]\n";
+		if (args.includes("--help") || args.includes("-h")) {
+			writeRawStdout(usageHelp);
+			await exitAfterCommand();
+			return;
+		}
+		if (args.slice(1).some((arg) => arg !== "--json" && arg !== "--offline")) {
+			process.stderr.write(usageHelp);
+			process.exitCode = 2;
+			await exitAfterCommand();
+			return;
+		}
+	}
 	let parsed: Args;
 	try {
-		parsed = parseArgs(args);
+		parsed = parseArgs(usageCommand ? ["--print"] : args);
 	} catch (error) {
 		if (!(error instanceof StorageConfigError)) throw error;
 		console.error(chalk.red(`Error: ${error.message}`));
@@ -500,28 +515,47 @@ export async function main(argv: string[], options?: MainOptions) {
 		startupSettingsManager.applyOverrides({ theme: parsed.useTheme });
 	}
 
-	if (parsed.help || parsed.listModels !== undefined) {
-		const completeServices = await prepareAgentSessionServices({
-			cwd,
-			agentDir,
-			settingsManager: startupSettingsManager,
-			extensionFlagValues: parsed.unknownFlags,
-			resourceLoaderOptions: {
-				additionalExtensionPaths: resolvedExtensionPaths,
-				additionalSkillPaths: resolvedSkillPaths,
-				additionalPromptTemplatePaths: resolvedPromptTemplatePaths,
-				additionalThemePaths: resolvedThemePaths,
-				builtinPackagePaths: options?.builtinPackagePaths,
-				noExtensions: parsed.noExtensions,
-				disabledBuiltinExtensions: parsed.noMcp ? ["mcp"] : undefined,
-				noSkills: parsed.noSkills,
-				noPromptTemplates: parsed.noPromptTemplates,
-				noThemes: parsed.noThemes,
-				noContextFiles: parsed.noContextFiles,
-				extensionFactories,
-			},
-		});
-		const { modelRuntime, resourceLoader, diagnostics } = await completeServices();
+	if (parsed.help || parsed.listModels !== undefined || usageCommand) {
+		const loadMetadata = async () => {
+			const completeServices = await prepareAgentSessionServices({
+				cwd,
+				agentDir,
+				settingsManager: startupSettingsManager,
+				extensionFlagValues: parsed.unknownFlags,
+				resourceLoaderOptions: {
+					additionalExtensionPaths: resolvedExtensionPaths,
+					additionalSkillPaths: resolvedSkillPaths,
+					additionalPromptTemplatePaths: resolvedPromptTemplatePaths,
+					additionalThemePaths: resolvedThemePaths,
+					builtinPackagePaths: options?.builtinPackagePaths,
+					noExtensions: parsed.noExtensions,
+					disabledBuiltinExtensions: parsed.noMcp ? ["mcp"] : undefined,
+					noSkills: parsed.noSkills,
+					noPromptTemplates: parsed.noPromptTemplates,
+					noThemes: parsed.noThemes,
+					noContextFiles: parsed.noContextFiles,
+					extensionFactories,
+				},
+			});
+			return completeServices();
+		};
+		if (usageCommand) {
+			try {
+				const [{ modelRuntime }, { loadSubscriptionUsage }, { formatUsageReport }] = await Promise.all([
+					loadMetadata(),
+					import("./core/subscription-usage.js"),
+					import("./cli/usage-command.js"),
+				]);
+				const report = await loadSubscriptionUsage(modelRuntime, startupSettingsManager.getDefaultProvider());
+				writeRawStdout(args.includes("--json") ? `${JSON.stringify(report)}\n` : formatUsageReport(report));
+			} catch {
+				process.stderr.write("Could not read subscription accounts.\n");
+				process.exitCode = 1;
+			}
+			await exitAfterCommand();
+			return;
+		}
+		const { modelRuntime, resourceLoader, diagnostics } = await loadMetadata();
 		// Report extension warnings such as a configured package that failed to install, as normal startup does.
 		reportDiagnostics(
 			deduplicateDiagnostics([

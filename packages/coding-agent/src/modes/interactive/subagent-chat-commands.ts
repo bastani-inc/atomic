@@ -107,6 +107,7 @@ type ViewedScope = "here" | "showMain" | "confirm" | "confirmReplace" | "refuse"
  */
 const VIEWED_BUILTINS: Readonly<Record<BuiltinName, ViewedScope>> = {
 	settings: "here",
+	usage: "here",
 	model: "refuse",
 	tree: "confirm",
 	thinking: "refuse",

@@ -32,6 +32,7 @@ import { usesChatGptCodexTransport, withChatGptCodexTransportRouting } from "./f
 import { installCodexFastRouteWebSocketIdentity } from "./fast-model-routing-transport.ts";
 import type { ModelRuntimeAuthOverrides } from "./model-runtime-types.ts";
 import { admitProviderStream, type ProviderAdmissionOptions } from "./provider-request-admission.js";
+import { observeSubscriptionUsage, openAiDirectUsageObserver } from "./subscription-usage-observations.js";
 
 export function mergeHeaders(
 	base: ProviderHeaders | undefined,
@@ -151,6 +152,29 @@ export class ModelRuntimeStreaming {
 		const credentialHeaderNames = new Set(
 			Object.keys(resolution.auth.headers ?? {}).map((name) => name.toLowerCase()),
 		);
+		if (!this.ownsExtensionTransport(model)) {
+			const directUsage =
+				model.api === "openai-responses" &&
+				resolution.source === "OAuth" &&
+				this.transportModel(model).provider === "openai"
+					? openAiDirectUsageObserver(requestModel, { apiKey, headers })
+					: undefined;
+			if (directUsage || model.api === "openai-codex-responses" || model.api === "anthropic-messages") {
+				const onResponse = providerOptions.onResponse;
+				providerOptions.onResponse = (response, target) => {
+					if (directUsage) directUsage.headers(response.headers);
+					else observeSubscriptionUsage(requestModel, { apiKey, headers }, response.headers);
+					return onResponse?.(response, target);
+				};
+			}
+			if (directUsage) {
+				const onEvent = providerOptions.onProviderStreamEvent;
+				providerOptions.onProviderStreamEvent = (event, target) => {
+					directUsage.streamEvent(event);
+					return onEvent?.(event, target);
+				};
+			}
+		}
 		return {
 			provider,
 			authIdentity: JSON.stringify({
