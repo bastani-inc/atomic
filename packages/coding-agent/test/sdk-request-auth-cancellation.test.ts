@@ -50,25 +50,21 @@ async function expectSettledWithinIoHeadroom(work: Promise<unknown>): Promise<vo
 	}
 }
 
-function watchRetryTimers(): (dispatch?: boolean) => number {
+function watchRetryTimers(): () => number {
 	let scheduled = 0;
-	let dispatches = 0;
 	const schedule = globalThis.setTimeout;
 	vi.spyOn(globalThis, "setTimeout").mockImplementation((handler, timeout, ...args) => {
 		if (timeout === 2000 || timeout === 4000 || timeout === 8000) scheduled += 1;
-		if (timeout === 0) dispatches += 1;
 		return schedule(handler, timeout, ...args);
 	});
-	return (dispatch = false) => (dispatch ? dispatches : scheduled);
+	return () => scheduled;
 }
 
-async function exhaustPrimary(retries: (dispatch?: boolean) => number): Promise<void> {
+async function exhaustPrimary(retries: () => number): Promise<void> {
 	for (const [index, backoff] of [2000, 4000, 8000].entries()) {
 		await waitForIo(() => retries() === index + 1);
-		await vi.advanceTimersByTimeAsync(backoff + 1);
+		await vi.advanceTimersByTimeAsync(backoff);
 	}
-	await waitForIo(() => retries(true) === 4);
-	await vi.advanceTimersByTimeAsync(1);
 }
 
 function deferred<T = void>() {
@@ -338,15 +334,13 @@ describe("createAgentSession request-auth cancellation", () => {
 		await vi.advanceTimersByTimeAsync(0);
 		await waitForIo(() => retries() === 1);
 		expect(diskErrors(f.manager)).toHaveLength(1);
-		await vi.advanceTimersByTimeAsync(2001);
+		await vi.advanceTimersByTimeAsync(2000);
 		await waitForIo(() => retries() === 2);
 		expect(diskErrors(f.manager)).toHaveLength(2);
-		await vi.advanceTimersByTimeAsync(4001);
+		await vi.advanceTimersByTimeAsync(4000);
 		await waitForIo(() => retries() === 3);
 		expect(diskErrors(f.manager)).toHaveLength(3);
-		await vi.advanceTimersByTimeAsync(8001);
-		await waitForIo(() => retries(true) === 4);
-		await vi.advanceTimersByTimeAsync(1);
+		await vi.advanceTimersByTimeAsync(8000);
 		await waitForIo(() => enteredAt !== undefined);
 		expect(enteredAt).toBeDefined();
 		expect(enteredAt! - start).toBeLessThanOrEqual(DEFAULT_AGENT_RETRY_BACKOFF_MS + 10);
@@ -629,7 +623,6 @@ describe("createAgentSession request-auth cancellation", () => {
 			...settings.getProviderRetrySettings(),
 			timeoutMs: 25,
 		});
-		const retries = watchRetryTimers();
 		const originalAuth = f.runtime.getRequestAuth.bind(f.runtime);
 		const entered = deferred<AbortSignal | undefined>();
 		const held = deferred<undefined>();
@@ -650,8 +643,6 @@ describe("createAgentSession request-auth cancellation", () => {
 			expect(signal?.aborted).toBe(false);
 			await vi.advanceTimersByTimeAsync(1);
 			expect(signal?.aborted).toBe(true);
-			await waitForIo(() => retries(true) > 0);
-			await vi.advanceTimersByTimeAsync(1);
 			await expectSettledWithinIoHeadroom(prompt);
 			expect(f.calls()).toBe(1);
 			expect(f.session.getLastAssistantText()).toBe("ok");
