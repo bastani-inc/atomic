@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- If PostgreSQL stops answering, Atomic shows that it's waiting instead of quitting. When the database comes back, the session saves its pending messages and subagent records in order without duplicates ([#6829](https://github.com/bastani-inc/atomic/issues/6829)).
 - Background snapshot cleanup now backs off instead of making sessions queue while it waits for a busy database. Cleanup still briefly pauses writes while deleting a batch to protect snapshots used by sessions and forks ([#6831](https://github.com/bastani-inc/atomic/issues/6831)).
 
 ## [0.10.17] - 2026-11-28

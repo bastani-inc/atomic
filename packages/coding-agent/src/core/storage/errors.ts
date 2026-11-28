@@ -463,6 +463,7 @@ export class StorageWriterQueueUnusableError extends StorageUnavailableError {
 }
 
 export const STORAGE_TRANSIENT_ERROR_CODES = [
+	"call-queue-stalled",
 	"stream-expired",
 	"transaction-timeout",
 	"connection-refused",
@@ -471,7 +472,8 @@ export const STORAGE_TRANSIENT_ERROR_CODES = [
 	"read-only-server",
 ] as const;
 /**
- * Why a call to a database server failed for a while: `"stream-expired"`, the server ended a stream that stayed idle
+ * Why a call to a database server failed for a while: `"call-queue-stalled"`, the facade did not send the call because
+ * an earlier call was stalled; `"stream-expired"`, the server ended a stream that stayed idle
  * too long, as a stream does whose process was stopped in the middle of a transaction; `"transaction-timeout"`, the
  * server rolled back a transaction that kept the write lock while another writer waited; `"connection-refused"`, no
  * connection to the server could be made; `"connection-lost"`, the connection broke while a request was on its way or
@@ -505,8 +507,10 @@ export interface StorageTransientHop {
 export interface StorageTransientErrorDetails {
 	readonly code: StorageTransientErrorCode;
 	readonly outcome: StorageTransientOutcome;
-	/** Which run of the call failed, counting from 1: a call that applied nothing runs again, up to a limit. */
+	/** Which run of the call failed, counting from 1, or 0 when the call failed before it could run. */
 	readonly attempts: number;
+	/** The facade's diagnostic if it refused to run the call before dispatch. */
+	readonly detail?: string;
 	/** Where on the way to the server the call failed, when it did not reach the server. */
 	readonly hop?: StorageTransientHop;
 }
@@ -528,8 +532,8 @@ const TRANSIENT_CODE_HINTS: Readonly<Partial<Record<StorageTransientErrorCode, s
 /**
  * A call to a database server failed for a reason that passes: the server ended an idle stream or a transaction that
  * kept the write lock, or the connection could not be made or broke. `outcome` says whether the call may have written
- * anything. A database from `createSqliteDatabase` runs a call that wrote nothing again before it fails with this
- * error. It is a `StorageUnavailableError`, and its message keeps that error's `Storage unavailable:` prefix. A call
+ * anything. A database from `createSqliteDatabase` can replay attempts that failed before anything was written. It is
+ * a `StorageUnavailableError`, and its message keeps that error's `Storage unavailable:` prefix. A call
  * that failed on the way to the server, such as at a proxy, names that hop instead of the server.
  */
 export class StorageTransientError extends StorageUnavailableError {
@@ -550,7 +554,8 @@ export class StorageTransientError extends StorageUnavailableError {
 		super(
 			descriptor,
 			cause,
-			`${hop?.failure ?? "the database server call failed"} on attempt ${details.attempts} (${details.code}). ${hint}`,
+			details.detail ??
+				`${hop?.failure ?? "the database server call failed"} on attempt ${details.attempts} (${details.code}). ${hint}`,
 		);
 		this.code = details.code;
 		this.outcome = details.outcome;

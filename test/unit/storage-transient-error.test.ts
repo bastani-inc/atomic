@@ -119,6 +119,7 @@ test("the transient-failure guard matches instances and copies with a known code
 		assert.ok(isStorageError({ name: "StorageTransientError", code }), `storage error copy with ${code}`);
 	}
 	assert.deepEqual(STORAGE_TRANSIENT_ERROR_CODES, [
+		"call-queue-stalled",
 		"stream-expired",
 		"transaction-timeout",
 		"connection-refused",
