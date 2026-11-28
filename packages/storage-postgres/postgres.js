@@ -485,6 +485,7 @@ export function numberPlaceholders(sql) {
  *   openReaderPool: () => import("pg").Pool,
  *   listener: (import("@bastani/atomic/storage").StorageNotifications & { close(): Promise<void> }) | undefined,
  *   lost: WeakSet<object>,
+ *   discarding?: WeakMap<PoolClient, Promise<void>>,
  *   tokenProviders: Set<{ invalidate(): void }>,
  *   passwords: Set<string>,
  *   password: (() => Promise<string>) | undefined,
@@ -1428,6 +1429,9 @@ export async function openPostgresDatabase(options) {
 		});
 	};
 
+	/** One cancellation and discard per stalled connection, even when several pipelined queries time out. */
+	const discarding = (shared.discarding ??= new WeakMap());
+
 	/**
 	 * Runs `query` on `client`. When it has not finished after `timeoutMs`, the server is asked to cancel it, and the
 	 * connection is closed, after the request because a pooler forgets the connection's cancel key once it closes; the
@@ -1441,17 +1445,33 @@ export async function openPostgresDatabase(options) {
 	 * @returns {Promise<T>}
 	 */
 	const watched = async (client, query, timeoutMs, sql = "") => {
+		const pending = discarding.get(client);
+		if (pending !== undefined) {
+			await pending;
+			throw new PostgresConnectionFailure("lost", new Error("The connection was discarded after a timeout"));
+		}
 		let expired = false;
+		const deadline = /** @type {PromiseWithResolvers<never>} */ (Promise.withResolvers());
 		const timer = setTimeout(() => {
 			expired = true;
 			lost.add(client);
-			void cancel(client).then(() => client.connection.stream.destroy());
+			let discarded = discarding.get(client);
+			if (discarded === undefined) {
+				discarded = cancel(client).catch(() => {}).then(() => {
+					client.connection.stream.destroy();
+				});
+				discarding.set(client, discarded);
+			}
+			void discarded.then(() => {
+				deadline.reject(new PostgresConnectionFailure("lost", new Error(`The server did not answer within ${timeoutMs} ms`)));
+			});
 		}, timeoutMs);
 		try {
-			return await query();
+			const result = await Promise.race([query(), deadline.promise]);
+			// A late answer can arrive while cancellation is still in progress. The timed-out call already lost its connection.
+			return expired ? await deadline.promise : result;
 		} catch (cause) {
-			if (expired)
-				throw new PostgresConnectionFailure("lost", new Error(`The server did not answer within ${timeoutMs} ms`));
+			if (expired) return await deadline.promise;
 			// The server ends the connection after a FATAL error, and pg reports the end only later.
 			if (cause instanceof pg.DatabaseError && (cause.severity === "FATAL" || cause.severity === "PANIC"))
 				lost.add(client);
@@ -1466,6 +1486,9 @@ export async function openPostgresDatabase(options) {
 			throw cause;
 		} finally {
 			clearTimeout(timer);
+			// Do not return a pipelined connection to the pool before the cancel request uses its key.
+			const discarded = discarding.get(client);
+			if (discarded !== undefined) await discarded;
 		}
 	};
 

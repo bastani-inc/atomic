@@ -488,6 +488,7 @@ Install an adapter [Atomic package](/storage/custom-adapters#adapters-from-atomi
 
 - An empty shared `storage: {}` uses `<storageHome>/storage.sqlite`.
 - `secrets` accepts `{ "env": "VAR" }` or `{ "file": "token.txt" }` (relative paths resolve from [storage home](/storage#storage-home), falling back to parent if an existing file lives there; one trailing `\n` or `\r\n` is stripped).
+- For PostgreSQL, set `connectTimeoutMs` (default `10000`), `statementTimeoutMs` (default `30000`), and PgBouncer endpoints under the adapter's `options`. These timeouts control individual requests, not how long a live session waits for PostgreSQL to come back. See [Wait settings and PgBouncer example](/storage/postgres#set-the-wait-times-and-pgbouncer-endpoints).
 
 <Warning>
 Storage adapter modules execute code with Atomic's permissions. Review any adapter configured in `.atomic/settings.json` before trusting a project. See [Selecting an adapter](/storage/custom-adapters#selecting-an-adapter).

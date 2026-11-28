@@ -25,6 +25,13 @@ import { CROSS_NODE_WAIT_MS, Node } from "../unit/intercom-multinode-broker-rout
 
 const BROKERS = 8;
 
+function probeClient(scope: PostgresScope): pg.Client {
+	const url = new URL(scope.url);
+	// node-postgres uses the connection string's password ahead of a separate `password` option.
+	if (postgresTestPassword !== undefined) url.password = postgresTestPassword;
+	return new pg.Client({ connectionString: url.href });
+}
+
 /** In CI, prefer the transaction pool for the concurrent-broker cases, while isolating databases on the server. */
 function withTransactionPool<T>(body: (scope: PostgresScope) => Promise<T>): Promise<T> {
 	return withPostgresDatabase((scope) => {
@@ -121,7 +128,7 @@ test.skipIf(postgresSkipReason !== undefined)(
 	"a blocked lease in a batch doesn't keep a different lease locked (#6831)",
 	async () => {
 		await withTransactionPool(async (scope) => {
-			const blocker = new pg.Client({ connectionString: scope.url, password: postgresTestPassword });
+			const blocker = probeClient(scope);
 			await blocker.connect();
 			let renewal: Promise<unknown> | undefined;
 			try {
@@ -270,7 +277,7 @@ test.skipIf(postgresSkipReason !== undefined)(
 	"lost-recipient sweeps mark an ask once without queuing for advisory locks (#6831)",
 	async () => {
 		await withTransactionPool(async (scope) => {
-			const observer = new pg.Client({ connectionString: scope.url, password: postgresTestPassword });
+			const observer = probeClient(scope);
 			await observer.connect();
 			let attempts: Promise<void>[] = [];
 			try {

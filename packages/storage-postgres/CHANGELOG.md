@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.10.18-alpha.1] - 2026-11-28
+
+### Fixed
+
+- Atomic stops using a PostgreSQL connection that no longer answers and tries to cancel the stalled work. A reply arriving after the timeout cannot turn the failure into a success. Later saves can use a fresh connection even if the cancellation gets stuck ([#6829](https://github.com/bastani-inc/atomic/issues/6829)).
+
 ## [0.10.14] - 2026-11-27
 
 ### Fixed

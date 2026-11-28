@@ -124,6 +124,15 @@ const FENCED_PATHS = {
 		conformance:
 			"many hosts open a new database at once: each schema is set up once, every host opens, and none waits in a lock queue (#6560)",
 	},
+	/** Snapshot cleanup backs off outside the transaction if either advisory lock is busy. */
+	"snapshot-collection": {
+		fences: [
+			"claim bookkeeping: try the database lock shared, then try the collection table's lock exclusively, then update the claim row",
+			"data batches: try the legacy database lock exclusively, then recheck the claim and the data before writing",
+		],
+		conformance:
+			"busy snapshot collection does not queue ahead of session writers, then deletes the orphaned blobs (#6831)",
+	},
 	/**
 	 * `SqlRateBuckets.acquire` and `cooldown`: one `UPDATE … RETURNING` (or upsert) of the scope's bucket row, which locks
 	 * no pool row, so it orders after none of them (#4768).
