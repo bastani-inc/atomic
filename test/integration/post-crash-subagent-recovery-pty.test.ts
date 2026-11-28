@@ -28,8 +28,9 @@ const PID_EXTENSION = `import { appendFileSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 const cfg = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "fixture.json"), "utf8"));
+let recordedStartup = false;
 export default (atomic) => {
-	atomic.on("session_start", async (_event, ctx) => {
+	atomic.on("session_start", async (event, ctx) => {
 		if (ctx.subagentPolicy !== undefined) {
 			if (cfg.delayRestoredChildStartMs) {
 				let pids = [];
@@ -48,8 +49,9 @@ export default (atomic) => {
 			}
 			return;
 		}
-		if (ctx.isPresentationOnly === true) return;
+		if (ctx.isPresentationOnly === true || event.reason !== "startup" || recordedStartup) return;
 		appendFileSync(cfg.pidFile, JSON.stringify({ pid: process.pid }) + "\\n");
+		recordedStartup = true;
 	});
 	atomic.events.on("subagent:await-intercom-peer", () => {
 		if (!cfg.restoreFile) return;
@@ -111,6 +113,11 @@ async function waitFor<T>(fn: () => T | undefined, timeoutMs: number, what: stri
 		if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${what}`);
 		await sleep(POLL_MS);
 	}
+}
+
+/** The extension records one main-session startup per engine. Windows can reuse a retired engine's PID. */
+function waitForEngineStartup(pidFile: string, generation: number): Promise<number> {
+	return waitFor(() => readPids(pidFile)[generation - 1], STEP_TIMEOUT_MS, `engine #${generation} startup`);
 }
 
 describe("post-crash subagent recovery in a real PTY", () => {
@@ -282,12 +289,7 @@ describe("post-crash subagent recovery in a real PTY", () => {
 				await waitUntilGone(engine1Proc, 10_000);
 
 				// Replacement engine starts and automatically restores the running worker child.
-				const engine2Pid = await waitFor(
-					() => readPids(pidFile).find((pid) => pid !== engine1Pid),
-					STEP_TIMEOUT_MS,
-					"replacement engine pid",
-				);
-				assert.notEqual(engine2Pid, engine1Pid);
+				await waitForEngineStartup(pidFile, 2);
 
 				await Promise.race([
 					childGen2Started.promise,
@@ -331,7 +333,7 @@ describe("post-crash subagent recovery in a real PTY", () => {
 	);
 
 	test(
-		"a second crash while the restored subagent is mid-restore recovers cleanly into engine #3 with no duplicate wake notes",
+		"a second crash while the restored subagent is mid-restore recovers cleanly into engine #3 with no duplicate wake notes (#6856)",
 		async () => {
 			const root = makeTempDirectory("atomic-post-crash-second-");
 			const agentDir = join(root, "agent");
@@ -490,12 +492,7 @@ describe("post-crash subagent recovery in a real PTY", () => {
 				assert.equal(await signalRecordedProcess(engine1Proc, "SIGKILL"), true);
 				await waitUntilGone(engine1Proc, 10_000);
 
-				const engine2Pid = await waitFor(
-					() => readPids(pidFile).find((pid) => pid !== engine1Pid),
-					STEP_TIMEOUT_MS,
-					"engine #2 pid",
-				);
-				const engine2Proc = await recordProcess(engine2Pid);
+				const engine2Proc = await recordProcess(await waitForEngineStartup(pidFile, 2));
 				console.log("first replacement", { now: Date.now(), engine1Proc, engine2Proc });
 				await Promise.race([
 					childGen2Started.promise,
@@ -508,12 +505,8 @@ describe("post-crash subagent recovery in a real PTY", () => {
 				assert.equal(await signalRecordedProcess(engine2Proc, "SIGKILL"), true);
 				console.log("second crash", { now: Date.now(), gone: await waitUntilGone(engine2Proc, 10_000) });
 
-				const engine3Pid = await waitFor(
-					() => readPids(pidFile).find((pid) => pid !== engine1Pid && pid !== engine2Pid),
-					STEP_TIMEOUT_MS,
-					"engine #3 pid",
-				);
-				assert.notEqual(engine3Pid, engine2Pid);
+				const engine3Pid = await waitForEngineStartup(pidFile, 3);
+				console.log("third startup", { now: Date.now(), pids: readPids(pidFile), engine3Pid });
 				await Promise.race([
 					childGen3Started.promise,
 					sleep(STEP_TIMEOUT_MS).then(() => {
@@ -710,7 +703,7 @@ describe("post-crash subagent recovery in a real PTY", () => {
 				await waitUntilGone(engine1Proc, 10_000);
 
 				const engine2Pid = await waitFor(
-					() => readPids(restoreFile).find((pid) => pid !== engine1Pid),
+					() => readPids(restoreFile)[0],
 					STEP_TIMEOUT_MS,
 					"engine #2 entering awaitIntercomPeer during post-crash restore",
 				);

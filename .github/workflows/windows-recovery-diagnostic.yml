@@ -13,6 +13,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 2
       - name: Configure private Windows temp storage
         shell: pwsh
         run: ./scripts/setup-windows-ci-temp.ps1
@@ -59,6 +61,40 @@ jobs:
           npm --workspace=@bastani/atomic-tui --workspace=@bastani/atomic-agent-core run build:bundle
           if [[ "${{ steps.natives.outputs.cache-hit }}" != true ]]; then npm --workspace=@bastani/atomic-natives run build; fi
           npm --workspace=@bastani/atomic run build
+      - name: Reproduce PID reuse against the old and new observers
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CASE_FILE=test/integration/post-crash-subagent-recovery-pty.test.ts
+          run_case() {
+            ./node_modules/.bin/vitest --run --project integration "$CASE_FILE" -t 'a second crash'
+          }
+          inject_reuse() {
+            node --input-type=module <<'NODE'
+          import { readFileSync, writeFileSync } from 'node:fs';
+          const path = process.env.CASE_FILE;
+          const original = readFileSync(path, 'utf8');
+          const body = '.map((line) => (JSON.parse(line) as { pid: number }).pid);';
+          if (!original.includes(body)) throw Error('cannot locate PID observation');
+          const injected = original.replace('return readTextSync(file,', 'const pids = readTextSync(file,')
+            .replace(body, `${body}\n\t\tif (pids.length === 3) pids[2] = pids[0]!;\n\t\treturn pids;`);
+          writeFileSync(path, injected);
+          NODE
+          }
+          git show HEAD^:"$CASE_FILE" > "$CASE_FILE"
+          inject_reuse
+          if run_case > baseline.log 2>&1; then
+            cat baseline.log
+            echo '::error::The old observer unexpectedly accepted PID reuse'
+            exit 1
+          fi
+          cat baseline.log
+          grep -q 'Timed out waiting for engine #3 pid' baseline.log
+          grep -q 'requests: 3' baseline.log
+          git restore -- "$CASE_FILE"
+          inject_reuse
+          run_case
+          git restore -- "$CASE_FILE"
       - name: Repeat the second-crash case, capturing each process lifetime
         shell: bash
         run: |
