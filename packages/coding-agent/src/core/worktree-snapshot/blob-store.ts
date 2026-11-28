@@ -2604,7 +2604,7 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 		const dropLegacy = async (transaction: SqliteExecutor) => {
 			if (drop === undefined) return;
 			const { name, table } = drop;
-			await withShortSchemaLockWaits(transaction, this.dialect, () =>
+			await this.repairSchema(transaction, pace, table, () =>
 				transaction.exec(this.dialect.dropTrigger(name, table, true)),
 			);
 		};
@@ -2619,8 +2619,7 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 				await dropLegacy(transaction);
 				const [current] = await readSourceStates(transaction, this.dialect, this.tables, [source]);
 				if (current === undefined || current.installed || (current.deferred && !includeDeferred)) return;
-				// Its triggers lock the table: under short lock waits, so a stalled transaction never queues writers (#5218).
-				await withShortSchemaLockWaits(transaction, this.dialect, () =>
+				await this.repairSchema(transaction, pace, source.table, () =>
 					installSource(transaction, this.dialect, this.tables, source, reset),
 				);
 			});
@@ -2738,7 +2737,7 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 				// A build before 0.9.88 installed its own triggers since the loop read the states: the source is installed again
 				// in this transaction, its old rows removed, as at the start of a collection. Left as it is, that build could
 				// index it its way, and builds 0.9.88 and 0.9.89 trust their version row (#5558).
-				await withShortSchemaLockWaits(transaction, this.dialect, () =>
+				await this.repairSchema(transaction, pace, source.table, () =>
 					installSource(transaction, this.dialect, t, source, reset),
 				);
 				return false;
@@ -2879,7 +2878,7 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 			options.signal?.throwIfAborted();
 			await this.write(options.pace, async (transaction) => {
 				if (options.holder !== undefined) await this.renewClaim(transaction, options.holder);
-				await withShortSchemaLockWaits(transaction, this.dialect, async () => {
+				await this.repairSchema(transaction, options.pace, t.blobs, async () => {
 					if (!present.has(trigger)) await addBlobChunks(transaction, t, this.dialect);
 					await addBlobMaintenanceIndexes(transaction, t);
 				});
@@ -3604,6 +3603,21 @@ export class SqlSnapshotBlobStore implements SnapshotBlobStore {
 				),
 			"claim",
 		);
+	}
+
+	/** A background repair must not wait for a table lock or sleep while it holds the database lock. */
+	private async repairSchema(
+		transaction: SqliteExecutor,
+		pace: BackgroundCollectionPace | undefined,
+		table: string,
+		setup: () => Promise<void>,
+	): Promise<void> {
+		if (pace === undefined || this.dialect.name !== "postgres")
+			return withShortSchemaLockWaits(transaction, this.dialect, setup);
+		// Dropping the old trigger can need ACCESS EXCLUSIVE. If a reader has the table, fail this transaction and
+		// let write() back off, rather than retrying in a savepoint with the database lock still held.
+		await transaction.exec(`LOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE NOWAIT`);
+		await setup();
 	}
 
 	/** Waits between two batches: on `pace` in the background, otherwise until the event loop has run once. */

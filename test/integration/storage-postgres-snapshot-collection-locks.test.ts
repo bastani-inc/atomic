@@ -20,6 +20,80 @@ const OVERLAP_TIMEOUT_MS = 5_000;
 const DELETE_P99_BUDGET_MS = 100;
 const MIB = 1024 * 1024;
 
+test.skipIf(postgresSkipReason !== undefined)(
+	"background snapshot repair backs off outside the exclusive transaction (#6831)",
+	async () => {
+		await withPostgresDatabase(async ({ open }) => {
+			const control = await open();
+			const reader = await open();
+			const sessions = await SqlSessionStore.open(await open());
+			const store = await SqlSnapshotBlobStore.open(await open());
+			const orphan = snapshotBlob(new Uint8Array(MIB + 1));
+			await store.putBlobs([orphan]);
+			await control.exec(`
+			CREATE TRIGGER ${store.table}_chunks_delete AFTER DELETE ON ${store.table}
+			FOR EACH ROW EXECUTE FUNCTION ${store.table}_chunks_delete_all_fn();
+			DROP TRIGGER ${store.table}_chunks_delete_all ON ${store.table};
+		`);
+			const held = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const holding = reader.transaction(
+				async (tx) => {
+					await tx.get(`SELECT hash FROM ${store.table} LIMIT 1`);
+					held.resolve();
+					await release.promise;
+				},
+				{ readOnly: true },
+			);
+			const abort = new AbortController();
+			let backedOff = false;
+			const pace = new (class extends BackgroundCollectionPace {
+				override wait(ms: number) {
+					if (ms > 0) backedOff = true;
+					return super.wait(ms);
+				}
+			})(abort.signal);
+			pace.keepProcessAlive();
+			let collecting: Promise<readonly string[]> | undefined;
+			try {
+				await within(held.promise, "read transaction holding the blob table", OVERLAP_TIMEOUT_MS);
+				collecting = store.collectGarbage({ graceSeconds: 0, pace, signal: abort.signal });
+				void collecting.catch(() => {});
+				const repair = async () => {
+					while (!abort.signal.aborted && !backedOff) {
+						if (
+							await control.get(
+								`SELECT 1 FROM pg_locks WHERE relation = '${store.table}'::regclass AND NOT granted`,
+							)
+						)
+							return "queued";
+						await sleep(1);
+					}
+					return "backed off";
+				};
+				assert.equal(await within(repair(), "observe attempted trigger repair", OVERLAP_TIMEOUT_MS), "backed off");
+				await within(
+					sessions.create(
+						{ id: "unrelated", version: 4, cwd: "/repo", createdAt: "2026-01-01T00:00:00.000Z" },
+						[],
+					),
+					"unrelated writer while the trigger repair is blocked",
+					OVERLAP_TIMEOUT_MS,
+				);
+				release.resolve();
+				assert.deepEqual(await within(collecting, "finish trigger repair and deletion", OVERLAP_TIMEOUT_MS), [
+					orphan.hash,
+				]);
+				assert.equal((await control.get<{ count: number }>("SELECT count(*) FROM snapshot_blob_chunks"))?.count, 0);
+			} finally {
+				abort.abort();
+				release.resolve();
+				await Promise.allSettled([holding, collecting]);
+			}
+		});
+	},
+);
+
 for (const throughPooler of [false, true]) {
 	const route = throughPooler ? "PgBouncer in transaction mode" : "direct PostgreSQL";
 	describe.skipIf(postgresSkipReason !== undefined || (throughPooler && poolerUrl === undefined))(route, () => {
