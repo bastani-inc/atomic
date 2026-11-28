@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A stalled PostgreSQL call no longer ends a live session or prevents it from saving subagent records. Atomic shows that it is waiting and retries queued saves in order without taking over another writer’s session ([#6829](https://github.com/bastani-inc/atomic/issues/6829)).
+
 ## [0.10.17] - 2026-11-28
 
 Atomic opens large existing session databases without upfront migration stalls and speeds up continuing recent sessions.

@@ -33,8 +33,10 @@ import { makeTempDirectory, removeTempDirectory, sleep, spawnSyncCollect } from 
 /** The reported restart lasts longer than one SQL call's roughly four-second retry budget. */
 const OUTAGE_MS = 5_500;
 const LONG_OUTAGE_MS = 30_000;
-/** Running the headless host and loading the real shipped subagents extension has a cold-start cost. */
-const LIVE_SESSION_TEST_TIMEOUT_MS = LONG_OUTAGE_MS + 60_000;
+/** Stall a first transaction round trip: 30s for a lock, 30s for a statement, and 5s for the network. */
+const STALLED_LEADING_SQL = "SELECT 1 /* stall-6829 */";
+/** Allow the real 60s queue watchdog and the PostgreSQL timeout, plus headroom for the headless host to start. */
+const LIVE_SESSION_TEST_TIMEOUT_MS = 90_000;
 const PROVIDER = "faux-pg-recovery";
 const CHILD_MODEL = "child";
 const CHILD_ANSWER = "child saved after reconnect";
@@ -87,6 +89,11 @@ describe.skipIf(postgresSkipReason !== undefined)("live PostgreSQL session recov
 			action: "recover",
 		},
 		{
+			name: "a stalled connection does not end the JSON run or abandon its child writer (#6829)",
+			outageMs: 0,
+			action: "stall",
+		},
+		{
 			name: "a peer writer during the cut stops the old JSON writer and its pending prompts",
 			outageMs: OUTAGE_MS,
 			action: "takeover",
@@ -104,6 +111,8 @@ describe.skipIf(postgresSkipReason !== undefined)("live PostgreSQL session recov
 				const certificate = postgresTestUsesTls() ? writeProxyCertificates(cwd) : undefined;
 				const sockets = new Set<Duplex>();
 				let offline = false;
+				const stalled = Promise.withResolvers<void>();
+				const discarded = Promise.withResolvers<void>();
 				const proxy = await startPostgresProxy(certificate, (client, upstream, first) => {
 					if (offline) {
 						client.destroy();
@@ -111,8 +120,19 @@ describe.skipIf(postgresSkipReason !== undefined)("live PostgreSQL session recov
 					}
 					sockets.add(client);
 					client.once("close", () => sockets.delete(client));
+					let dropAnswers = false;
 					upstream.write(first);
-					client.pipe(upstream).pipe(client);
+					client.on("data", (chunk: Buffer) => {
+						if (!dropAnswers && chunk.includes(STALLED_LEADING_SQL)) {
+							dropAnswers = true;
+							client.once("close", () => discarded.resolve());
+							stalled.resolve();
+						}
+						upstream.write(chunk);
+					});
+					upstream.on("data", (chunk: Buffer) => {
+						if (!dropAnswers) client.write(chunk);
+					});
 				});
 				const parentResponding = Promise.withResolvers<void>();
 				const childResponding = Promise.withResolvers<void>();
@@ -122,9 +142,8 @@ describe.skipIf(postgresSkipReason !== undefined)("live PostgreSQL session recov
 				vi.stubEnv("NODE_ENV", "production");
 				try {
 					const direct = await SqlSessionStore.open(await open());
-					const store = await SqlSessionStore.open(
-						await open({ url: proxiedUrl(url, proxy.port, certificate?.ca), listenUrl: url }),
-					);
+					const database = await open({ url: proxiedUrl(url, proxy.port, certificate?.ca), listenUrl: url });
+					const store = await SqlSessionStore.open(database);
 					const manager = await SessionManager.create(store, cwd);
 					const sessionId = manager.getSessionId();
 					mkdirSync(join(cwd, ".atomic", "agents"), { recursive: true });
@@ -222,8 +241,22 @@ describe.skipIf(postgresSkipReason !== undefined)("live PostgreSQL session recov
 							printed.then((code) => assert.fail(`headless session ended early: ${code}`)),
 						]);
 						assert.ok((await records()).some((record) => record.state === "running"));
-						offline = true;
-						for (const socket of sockets) socket.destroy();
+						let stalledCall: Promise<void> | undefined;
+						if (action === "stall") {
+							stalledCall = assert.rejects(
+								database.transaction((tx) => tx.get(STALLED_LEADING_SQL), {
+									leading: [{ sql: STALLED_LEADING_SQL, params: [] }],
+								}),
+								{ code: "connection-lost", outcome: "not-applied" },
+							);
+							await Promise.race([
+								stalled.promise,
+								stalledCall.then(() => assert.fail("the call failed before the proxy could stall it")),
+							]);
+						} else {
+							offline = true;
+							for (const socket of sockets) socket.destroy();
+						}
 						respond.resolve();
 						const elapsed = sleep(outageMs);
 						if (action === "takeover") takeover(url, sessionId);
@@ -245,12 +278,27 @@ describe.skipIf(postgresSkipReason !== undefined)("live PostgreSQL session recov
 							return;
 						}
 						assert.equal(exit, 0, errors);
+						if (stalledCall !== undefined) {
+							await Promise.all([stalledCall, discarded.promise]);
+							assert.match(errors, /Waiting for PostgreSQL to save this session \(\d+s elapsed\)/);
+							assert.match(errors, /PostgreSQL saved session changes after \d+s/);
+							assert.doesNotMatch(errors, /could not persist|no longer owns its writer/);
+						}
 						if (outageMs === LONG_OUTAGE_MS) {
 							assert.match(errors, /Waiting for PostgreSQL to reconnect to save this session \(\d+s elapsed\)/);
 							assert.match(errors, /PostgreSQL reconnected after \d+s; session changes saved/);
 						}
-						for (const text of ["Delegate the answer.", FIRST_ANSWER, "Continue.", SECOND_ANSWER])
-							assert.equal(saved.filter((entry) => includesMessage(entry, text)).length, 1, text);
+						let previous = -1;
+						for (const text of ["Delegate the answer.", FIRST_ANSWER, "Continue.", SECOND_ANSWER]) {
+							const index = saved.findIndex((entry) => includesMessage(entry, text));
+							assert.ok(index > previous, `${text} was not saved in order`);
+							assert.equal(
+								saved.findLastIndex((entry) => includesMessage(entry, text)),
+								index,
+								text,
+							);
+							previous = index;
+						}
 						const terminal = (await records()).filter((record) => record.state === "terminal");
 						assert.equal(terminal.length, 1);
 						assert.equal(terminal[0]?.terminalStatus, "ok");

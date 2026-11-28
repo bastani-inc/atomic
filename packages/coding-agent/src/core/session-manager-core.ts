@@ -12,7 +12,7 @@ import { forkContextPath, includeNamedForkOutputs } from "./fork-context-path.js
 import type { BashExecutionMessage, CustomMessage } from "./messages.ts";
 import {
 	type LiveAppendRecovery,
-	postgresAppendConnectionFailure,
+	postgresAppendRetryableFailure,
 	SessionAppendRecovery,
 } from "./session-append-recovery.js";
 import { SessionHistoryIndex } from "./session-history-index.ts";
@@ -1413,23 +1413,22 @@ export class SessionManager {
 						this.deletedFromStore = true;
 						throw new SessionDeletedError(this.sessionId, { cause: error });
 					}
-					const disconnected = recovery && postgresAppendConnectionFailure(error);
-					if (recovery && disconnected?.outcome === "not-applied") {
-						// Nothing ran. Retry the same entry IDs, sequence and history generation.
-						if (await recovery.wait()) continue;
+					const retryable = recovery && postgresAppendRetryableFailure(error);
+					if (recovery && retryable?.outcome === "not-applied") {
+						// Retry the same entry IDs, sequence and history generation without giving up this mutation's place.
+						if (await recovery.wait(retryable)) continue;
 						throw error;
 					}
-					if (!disconnected && (appendFailureWroteNothing(error) || ++reconciles > MAX_APPEND_RECONCILES))
+					if (!retryable && (appendFailureWroteNothing(error) || ++reconciles > MAX_APPEND_RECONCILES))
 						throw error;
-					if (disconnected) recovery?.markDisconnected();
+					if (retryable) recovery?.markDisconnected();
 					const unknown =
-						disconnected?.outcome === "unknown" ||
-						(isStorageTransientError(error) && error.outcome === "unknown");
+						retryable?.outcome === "unknown" || (isStorageTransientError(error) && error.outcome === "unknown");
 					if (await this.reconcileAppend(entries, error, unknown, expectSeq, target, recovery)) {
 						saved = true;
 						return;
 					}
-					if (recovery && disconnected && !(await recovery.wait())) throw error;
+					if (recovery && retryable && !(await recovery.wait(retryable))) throw error;
 					continue;
 				}
 				this.applyAppended(entries);
@@ -1608,13 +1607,8 @@ export class SessionManager {
 				break;
 			} catch (readError) {
 				// Keep the same unresolved append at the head of the queue while its outcome cannot be read.
-				if (
-					recovery &&
-					(unknown || conflict) &&
-					postgresAppendConnectionFailure(readError) &&
-					(await recovery.wait())
-				)
-					continue;
+				const retryable = recovery && postgresAppendRetryableFailure(readError);
+				if (recovery && (unknown || conflict) && retryable && (await recovery.wait(retryable))) continue;
 				if (conflict && this.appendHaltPolicy?.() === true) this.appendHalt ??= error;
 				throw error;
 			}

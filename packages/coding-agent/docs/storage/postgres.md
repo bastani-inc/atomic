@@ -504,12 +504,12 @@ WHERE backend_type = 'client backend';
 | --- | --- | --- |
 | `sorry, too many clients already`, `remaining connection slots are reserved…`, or `too many connections for role "<role>"` | Processes exceeded server or role connection limits. | Lower `maxConnections`/`readerMaxConnections`, raise `max_connections` or role `CONNECTION LIMIT`, or deploy [PgBouncer](/storage/postgres/pgbouncer). |
 | `timeout exceeded when trying to connect` | All connections in a process's pool stayed busy for `connectTimeoutMs`. | Raise `maxConnections` if server capacity allows, or raise `connectTimeoutMs`. |
-| `the call was queued behind an earlier call that ran 60 seconds without settling…` | An earlier query stalled for 60s (lock wait or overloaded server); the queued call failed without writing. | Inspect `wait_event_type` on active sessions; adding connections will not resolve lock contention. |
+| `the call was queued behind an earlier call that ran 60 seconds without settling…` | An earlier call stalled; the queued call failed without running. A live session waits and retries queued saves in order. | Check database and network health. Inspect `wait_event_type` on active sessions; adding connections will not resolve lock contention. |
 | Many connections waiting on `wait_event_type = 'Lock'` | Multiple agents writing to the same session simultaneously. | Spread concurrent agents across distinct sessions. |
 | Mostly `idle` `atomic` connections near server limit | Idle processes holding warm pool slots. | Lower `idleTimeoutMs`. |
 | `wake-ups: polling only, the listen connection failed` | Broker could not open its `atomic-listen` connection (often out of slots). | Recount connections above and check `listenUrl`. |
 
-The first two rows surface as `StorageTransientError` (`connection-refused`) with the quoted message as `cause`; the third surfaces as `StorageUnavailableError`.
+The first two rows surface as `StorageTransientError` (`connection-refused`) with the quoted message as `cause`; the third is `StorageTransientError` (`call-queue-stalled`, `outcome: "not-applied"`).
 
 ## Troubleshooting
 
