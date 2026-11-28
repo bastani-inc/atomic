@@ -510,7 +510,7 @@ test("POSIX installer output modes never weaken the download, cleanup, or error 
 	const cursor = cleanup.indexOf("\\033[?25h");
 	const rollback = cleanup.indexOf("rollback_once");
 	assert.ok(kill >= 0 && reap > kill && cursor > reap && rollback > cursor, cleanup);
-	assert.match(shell, /trap cleanup 0\ntrap 'exit 1' HUP INT TERM\n/u);
+	assert.match(shell, /trap 'cleanup "\$\?"' 0\ntrap 'exit 1' HUP INT TERM\n/u);
 	// The downloader is exec'd in the background subshell so $! is curl/wget itself,
 	// not a wrapper whose death would orphan the real download.
 	const execHelperStart = shell.indexOf("exec_download_file() {");

@@ -45,8 +45,11 @@ const unixAssets = [
 
 test("POSIX installer has valid sh syntax and declares the archive install contract", () => {
 	if (process.platform !== "win32") {
-		const syntax = spawnSyncCollect(["sh", "-n", installerPath]);
-		assert.equal(syntax.exitCode, 0, syntax.stderr.toString());
+		const shells = process.platform === "darwin" ? [["/bin/sh"], ["/bin/bash", "--posix"]] : [["/bin/sh"]];
+		for (const shell of shells) {
+			const syntax = spawnSyncCollect([...shell, "-n", installerPath]);
+			assert.equal(syntax.exitCode, 0, `${shell.join(" ")}: ${syntax.stderr.toString()}`);
+		}
 	}
 
 	const source = readFileSync(installerPath, "utf8");
@@ -140,6 +143,7 @@ interface InstallerFixture {
 
 interface RunOptions {
 	args?: readonly string[];
+	script?: string;
 	downloader?: "curl" | "wget";
 	wgetKind?: "gnu" | "busybox";
 	os?: string;
@@ -682,7 +686,7 @@ function createFixture(): InstallerFixture {
 			ATOMIC_FIXTURE_LIBC: options.libc ?? "ldd (GNU libc) 2.36",
 			...options.environment,
 		};
-		const installerArguments = [installerPath, ...(options.args ?? [])];
+		const installerArguments = [options.script ?? installerPath, ...(options.args ?? [])];
 		const command = options.piped
 			? ["/bin/sh", "-s", "--", ...(options.args ?? [])]
 			: options.umask === undefined
@@ -819,6 +823,57 @@ function assertNoTemporaryState(fixture: InstallerFixture): void {
 		assert.equal(readdirSync(fixture.binDir).filter((name) => name.startsWith(".atomic-")).length, 0);
 	}
 }
+
+unixTest("the installer's exit trap cannot turn a late parse error into success (#6841)", () => {
+	const fixture = createFixture();
+	try {
+		assertSuccess(fixture.run({ args: ["--ref", "1.0.0"] }));
+		const script = join(fixture.workspace, "broken-install.sh");
+		const source = readFileSync(installerPath, "utf8");
+		const anchor = "        found) RELEASE_TAG=$REQUESTED_REF ;;";
+		assert.equal(source.split(anchor).length, 2);
+		writeFileSync(
+			script,
+			source.replace(anchor, () => `        kill -KILL $$\n${anchor}`),
+		);
+		const result = fixture.run({
+			script,
+			args: [
+				"--ref",
+				"2.0.0",
+				"--update-from",
+				join(fixture.installRoot, "versions", "1.0.0", "atomic"),
+				"--update-archive",
+				join(fixture.workspace, "atomic-linux-x64.tar.gz"),
+			],
+		});
+		assert.match(result.stderr.toString(), /syntax error/i);
+		assert.notEqual(result.exitCode, 0, output(result));
+		assert.equal(currentVersion(fixture), "1.0.0");
+		assertNoTemporaryState(fixture);
+	} finally {
+		fixture.cleanup();
+	}
+});
+
+unixTest("the installer preserves a nonzero status through cleanup (#6841)", () => {
+	const fixture = createFixture();
+	try {
+		const script = join(fixture.workspace, "failing-install.sh");
+		const source = readFileSync(installerPath, "utf8");
+		const anchor = "TAGS_API=$GITHUB_API/repos/$REPOSITORY/releases/tags";
+		assert.equal(source.split(anchor).length, 2);
+		writeFileSync(
+			script,
+			source.replace(anchor, () => `exit 73\n${anchor}`),
+		);
+		const result = fixture.run({ script });
+		assert.equal(result.exitCode, 73, output(result));
+		assertNoTemporaryState(fixture);
+	} finally {
+		fixture.cleanup();
+	}
+});
 
 unixTest("shell installer follows the stable redirect, installs the full tar payload, and prints a PATH hint", () => {
 	const fixture = createFixture();

@@ -933,8 +933,14 @@ rollback_once() {
 }
 
 cleanup() {
-    cleanup_status=$?
+    cleanup_status=$(($1 % 256))
     set +e
+
+    # Bash 3.2 in sh mode can report zero to the EXIT trap after a parse error.
+    # Success is only possible after switching releases or verifying a healthy install.
+    if [ "$cleanup_status" -eq 0 ] && [ "$INSTALL_COMMITTED" -ne 1 ]; then
+        cleanup_status=1
+    fi
 
     # Background jobs of a non-interactive shell ignore SIGINT, so Ctrl-C only
     # reaches the downloader through this explicit kill.
@@ -957,7 +963,6 @@ cleanup() {
         done
         if [ "$rollback_incomplete" -eq 1 ]; then
             printf 'warning: installation rollback remains incomplete after %s attempts; backups were retained for recovery.\n' "$ROLLBACK_RETRY_LIMIT" >&2
-            cleanup_status=1
         fi
 
         if [ -n "$BIN_NEXT" ] && path_exists "$BIN_NEXT"; then
@@ -992,7 +997,7 @@ cleanup() {
     exit "$cleanup_status"
 }
 
-trap cleanup 0
+trap 'cleanup "$?"' 0
 trap 'exit 1' HUP INT TERM
 
 prepare_api_auth() {
@@ -1784,6 +1789,7 @@ if [ -z "$UPDATE_ARCHIVE" ] && [ -n "$INSTALLED_VERSION" ]; then
         printf '%satomic %s is already installed; skipping download (use --force to reinstall)%s\n' \
             "$MUTED" "$RELEASE_TAG" "$RESET"
         print_install_summary
+        INSTALL_COMMITTED=1
         exit 0
     fi
     if [ "$INSTALLED_VERSION" = "$RELEASE_TAG" ]; then
