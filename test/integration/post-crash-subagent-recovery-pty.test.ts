@@ -364,6 +364,7 @@ describe("post-crash subagent recovery in a real PTY", () => {
 					if (isChild) {
 						childRequestsPayloads.push(parsed);
 						const n = childRequestsPayloads.length;
+						console.log("child request", { now: Date.now(), n });
 						if (n === 1) {
 							response.write(sseChunk({ content: "gen1 working" }));
 							childGen1Started.resolve();
@@ -495,6 +496,7 @@ describe("post-crash subagent recovery in a real PTY", () => {
 					"engine #2 pid",
 				);
 				const engine2Proc = await recordProcess(engine2Pid);
+				console.log("first replacement", { now: Date.now(), engine1Proc, engine2Proc });
 				await Promise.race([
 					childGen2Started.promise,
 					sleep(STEP_TIMEOUT_MS).then(() => {
@@ -504,7 +506,7 @@ describe("post-crash subagent recovery in a real PTY", () => {
 
 				// Crash #2 while worker is mid-restore in engine #2 -> engine #3 restores worker cleanly.
 				assert.equal(await signalRecordedProcess(engine2Proc, "SIGKILL"), true);
-				await waitUntilGone(engine2Proc, 10_000);
+				console.log("second crash", { now: Date.now(), gone: await waitUntilGone(engine2Proc, 10_000) });
 
 				const engine3Pid = await waitFor(
 					() => readPids(pidFile).find((pid) => pid !== engine1Pid && pid !== engine2Pid),
@@ -545,6 +547,14 @@ describe("post-crash subagent recovery in a real PTY", () => {
 				program.write("/quit\r");
 				const exit = await program.exited;
 				assert.equal(exit.timedOut, false);
+			} catch (error) {
+				console.error("recovery observation", {
+					now: Date.now(),
+					pids: readTextSync(pidFile, "utf8"),
+					requests: childRequestsPayloads.length,
+					screen: program?.screen(),
+				});
+				throw error;
 			} finally {
 				releaseChildGen3.resolve();
 				for (const res of [...openResponses]) res.destroy();
