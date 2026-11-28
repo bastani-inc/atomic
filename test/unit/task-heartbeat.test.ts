@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { afterEach, test, vi } from "vitest";
 import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
-import type { Cleanup, OperationId, TaskId, TaskResult } from "../../packages/coding-agent/src/core/tasks/contracts.js";
+import type {
+	ActivityReport,
+	Cleanup,
+	OperationId,
+	TaskId,
+	TaskResult,
+} from "../../packages/coding-agent/src/core/tasks/contracts.js";
 import {
 	DEFAULT_TASK_HEARTBEAT_MS,
 	type TaskHeartbeatClock,
@@ -116,8 +122,8 @@ function harness(intervalMs = DEFAULT_TASK_HEARTBEAT_MS): Harness {
 
 type RunningAgent = {
 	taskId: TaskId;
-	/** Report a tool action and wait until the monitor has reconciled it at the current clock time. */
-	report: (tool: string, text: string) => Promise<void>;
+	/** Report a change and wait until the monitor has reconciled it at the current clock time. */
+	report: (change: ActivityReport["change"]) => Promise<void>;
 	finish: () => Promise<void>;
 };
 
@@ -135,7 +141,7 @@ async function startAgent(
 	const observedBefore = target.delivery.observed;
 	const result = deferred<TaskResult>();
 	const cleanup = deferred<Cleanup>();
-	let reportActivity: ((tool: string, text: string) => void) | undefined;
+	let reportActivity: ((change: ActivityReport["change"]) => void) | undefined;
 	let sequence = 0;
 	const started = await target.host.startAgentTask(
 		{
@@ -149,8 +155,8 @@ async function startAgent(
 			const transcript = options.transcript;
 			if (transcript)
 				context.bindTranscript({ getSessionId: () => "child-session", getEntries: () => [...transcript] as never });
-			reportActivity = (tool, text) => {
-				context.reportActivity({ reportId: `action-${++sequence}`, change: { kind: "action", tool, text } });
+			reportActivity = (change) => {
+				assert.ok(context.reportActivity({ reportId: `activity-${++sequence}`, change }).ok);
 			};
 			return { result: result.promise, cleanup: cleanup.promise };
 		},
@@ -165,9 +171,9 @@ async function startAgent(
 		});
 	return {
 		taskId,
-		report: async (tool, text) => {
+		report: async (change) => {
 			const before = target.clock.reads;
-			reportActivity?.(tool, text);
+			reportActivity?.(change);
 			await vi.waitFor(() => assert.ok(target.clock.reads > before, "monitor reconciled the report"), {
 				timeout: 5000,
 			});
@@ -372,21 +378,26 @@ function toolResult(name: string): object {
 	};
 }
 
-test("a subagent heartbeat reports the tool it is running and how long ago it was last active", async () => {
+test("a subagent heartbeat reports progress without token usage", async () => {
 	const target = harness();
 	const transcript: object[] = [];
 	const agent = await startAgent(target, { task: "Long investigation", agent: "codebase-analyzer", transcript });
 	await untilArmed(target);
 	await target.clock.advance(3 * MINUTE);
 	transcript.push(assistantToolCall("bash"));
-	await agent.report("bash", "npm test -- --watch=false");
+	await agent.report({ kind: "action", tool: "bash", text: "npm test -- --watch=false" });
+	await agent.report({ kind: "metrics", toolCount: 2, tokenCount: 561_600 });
+	await agent.report({ kind: "model", model: "openai/gpt-5" });
 	await target.clock.advance(12 * MINUTE);
 	const [message] = target.delivered;
 	assert.ok(message);
-	assert.match(
-		message.content,
-		/Status: agent codebase-analyzer · elapsed 15m · last activity 12m ago · running bash: npm test -- --watch=false · 1 turn/,
+	assert.equal(
+		message.content.split("\n").find((line) => line.startsWith("Status: ")),
+		"Status: agent codebase-analyzer · elapsed 15m · last activity 12m ago · running bash: npm test -- --watch=false · 1 turn · 2 tool calls · model openai/gpt-5",
 	);
+	const [detail] = message.details.tasks;
+	assert.ok(detail);
+	assert.ok(!Object.hasOwn(detail, "tokenCount"), "the structured heartbeat omits token usage too");
 	await agent.finish();
 });
 
@@ -396,7 +407,7 @@ test("a subagent whose last tool call has finished reports it as its last tool, 
 	const agent = await startAgent(target, { task: "Waiting on the model", transcript });
 	await untilArmed(target);
 	transcript.push(assistantToolCall("bash"), toolResult("bash"));
-	await agent.report("bash", "npm test");
+	await agent.report({ kind: "action", tool: "bash", text: "npm test" });
 	await target.clock.advance(15 * MINUTE);
 	const content = target.delivered[0]?.content ?? "";
 	assert.match(content, /last tool bash: npm test/);
