@@ -6,15 +6,12 @@ import {
 	ScrollView,
 	type ScrollViewScrollbar,
 	stripTerminalSequences,
-	type TuiMouseEvent,
-	type TuiMouseEventResult,
 	truncateToWidth,
 	VStack,
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@bastani/atomic-tui";
 import { renderLayoutFrame } from "@bastani/atomic-tui/dist/layout.js";
-import { LAYOUT_NODE, type StackLayoutNode } from "@bastani/atomic-tui/dist/layout-node.js";
 import type { AccountUsage, UsageRow } from "../../../core/subscription-usage.js";
 import type { UsageWindow } from "../../../core/subscription-usage-endpoints.js";
 import { usageResetLabel, usageWindowLabel } from "../../../core/subscription-usage-format.js";
@@ -77,7 +74,6 @@ export class UsageSelector implements Component {
 	private poll?: ReturnType<typeof setInterval>;
 	private revision = 0;
 	private readonly viewport: ScrollView;
-	private layout?: VStack;
 	private readonly border = new DynamicBorder();
 	private readonly options: UsageSelectorOptions;
 
@@ -85,7 +81,7 @@ export class UsageSelector implements Component {
 		this.options = options;
 		this.viewport = new ScrollView(
 			{ render: (width) => this.renderBody(width), invalidate() {} },
-			{ overscroll: "contain", scrollbarThumbStyle: (text) => theme.bg("scrollbarThumb", text) },
+			{ scrollbarThumbStyle: (text) => theme.bg("scrollbarThumb", text) },
 		);
 		void this.reload(false);
 		if (options.observed) this.poll = setInterval(() => this.checkObservations(), OBSERVATION_POLL_MS).unref();
@@ -157,12 +153,6 @@ export class UsageSelector implements Component {
 			});
 	}
 
-	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-		if (event.type !== "wheel" || !event.wheelDelta) return undefined;
-		const remaining = this.viewport.scrollBy(event.wheelDelta);
-		return { handled: true, render: remaining !== event.wheelDelta };
-	}
-
 	handleInput(data: string): void {
 		if (matchesKey(data, "escape")) this.options.close();
 		else if (matchesKey(data, "r") && !this.loading) void this.reload(true);
@@ -190,10 +180,6 @@ export class UsageSelector implements Component {
 		return body;
 	}
 
-	[LAYOUT_NODE](): StackLayoutNode | undefined {
-		return this.layout?.[LAYOUT_NODE]();
-	}
-
 	render(width: number): string[] {
 		const pad = width >= 20 ? "  " : "";
 		const inner = Math.max(1, width - 2 * pad.length);
@@ -215,11 +201,12 @@ export class UsageSelector implements Component {
 					{ component: fixedLines([pad]), basis: pad.length, shrink: 0 },
 				])
 			: this.viewport;
-		this.layout = new VStack([
+		const layout = new VStack([
 			{ component: fixedLines(head), basis: head.length, shrink: 0 },
 			{ component: body, basis: bodyHeight },
 			{ component: fixedLines(foot), basis: foot.length, shrink: 0 },
 		]);
-		return renderLayoutFrame(this, width, head.length + foot.length + bodyHeight, this.options.requestRender).lines;
+		// Render the scrollbar without exposing it to the terminal's mouse routing.
+		return renderLayoutFrame(layout, width, head.length + foot.length + bodyHeight, this.options.requestRender).lines;
 	}
 }

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `/usage` scrolls with the arrow keys only. The mouse wheel still scrolls the chat.
+
 ## [0.10.20-alpha.2] - 2026-11-29
 
 Atomic makes sessions safer to open, import, and restore, and gives apps and scripts a way to show progress while they wait.

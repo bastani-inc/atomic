@@ -20,7 +20,7 @@ Subscription usage
 
 New figures can appear while the panel is open. Atomic remembers the last figures it received. If a window has reset since then, it shows `0% used` without guessing the next reset time. Times are local.
 
-Use the up and down arrows or the mouse wheel to scroll. Press `Esc` to close or `r` to refresh. The **Fullscreen scrollbar** setting applies to the panel and the chat. Checking usage never spends reset credits. For this chat’s token counts and costs, use `/session` instead.
+Use the arrow keys to scroll. Press `Esc` to close or `r` to refresh. The **Fullscreen scrollbar** setting applies to the panel and the chat. Checking usage never spends reset credits. For this chat’s token counts and costs, use `/session` instead.
 
 ## Check from a script
 
