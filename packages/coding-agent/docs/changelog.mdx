@@ -10,6 +10,15 @@ description: "What's new in Atomic"
   The publish-release skill regenerates this page as part of preparing the release PR.
 */}
 
+<Update label="November 29, 2026" description="0.10.21-alpha.1">
+
+Atomic makes it easier to spot accounts nearing a subscription limit without interrupting a reply.
+
+- **See the limits that need attention first.** `/usage` puts accounts closest to a limit at the top. Each window shows a short countdown and a usage bar; when usage reaches 80% or 95%, the panel highlights it with color or `!` and `!!` when color is off ([#6894](https://github.com/bastani-inc/atomic/pull/6894)).
+- **Use the keyboard to browse usage.** Use the arrow keys, Page Up, Page Down, Home, or End to move through accounts. The mouse wheel still scrolls the chat, and dragging the panel’s scrollbar leaves the panel in place. Press Esc or Ctrl+C to close the panel without interrupting a reply ([#6893](https://github.com/bastani-inc/atomic/pull/6893), [#6894](https://github.com/bastani-inc/atomic/pull/6894)).
+
+</Update>
+
 <Update label="November 29, 2026" description="0.10.20">
 
 Atomic remembers subscription usage, reopens long sessions faster, and makes saved conversations easier to recover and read.

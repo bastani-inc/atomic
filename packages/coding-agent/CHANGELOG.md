@@ -2,13 +2,20 @@
 
 ## [Unreleased]
 
+## [0.10.21-alpha.1] - 2026-11-29
+
+Atomic makes it easier to spot accounts nearing a subscription limit without interrupting a reply.
+
+- **See the limits that need attention first.** `/usage` puts accounts closest to a limit at the top. Each window shows a short countdown and a usage bar; when usage reaches 80% or 95%, the panel highlights it with color or `!` and `!!` when color is off ([#6894](https://github.com/bastani-inc/atomic/pull/6894)).
+- **Use the keyboard to browse usage.** Use the arrow keys, Page Up, Page Down, Home, or End to move through accounts. The mouse wheel still scrolls the chat, and dragging the panel’s scrollbar leaves the panel in place. Press Esc or Ctrl+C to close the panel without interrupting a reply ([#6893](https://github.com/bastani-inc/atomic/pull/6893), [#6894](https://github.com/bastani-inc/atomic/pull/6894)).
+
 ### Changed
 
-- `/usage` shows the accounts closest to a limit first, highlights high usage, and shows how long until each limit resets. Ctrl+C closes the panel without interrupting the chat.
+- `/usage` shows the accounts closest to a limit first and puts accounts without figures last. The usage bar sits beside each percentage, with a blank line between windows and a short countdown when a reset time is known. The panel highlights usage at 80% and 95%, using `!` and `!!` without color. The footer lists the scroll, refresh, and close keys ([#6894](https://github.com/bastani-inc/atomic/pull/6894)).
 
 ### Fixed
 
-- `/usage` scrolls with arrow, page, and jump keys. The mouse wheel still scrolls the chat.
+- `/usage` scrolls with Up, Down, Page Up, Page Down, Home, and End. The mouse wheel still scrolls the chat without moving the panel, and dragging the panel’s scrollbar has no effect. Esc or Ctrl+C closes the panel without interrupting a reply ([#6893](https://github.com/bastani-inc/atomic/pull/6893), [#6894](https://github.com/bastani-inc/atomic/pull/6894)).
 
 ## [0.10.20] - 2026-11-29
 
