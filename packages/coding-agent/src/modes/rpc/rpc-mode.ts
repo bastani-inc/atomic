@@ -23,6 +23,7 @@ import { prewarmModelApi } from "../../core/model-api-prewarm.ts";
 import { flushRawStdout, rawStdoutWriteFailed, takeOverStdout, writeRawStdout } from "../../core/output-guard.ts";
 import { QueuedDeliveryRelay } from "../../core/queued-message-delivery.ts";
 import { onBlueprintBuildFinished, onBlueprintBuildWaiting } from "../../core/resume/blueprint/barrier.ts";
+import { subscribeToLiveSessionLoads } from "../../core/session-load-events.js";
 import { startedWithHangupIgnored } from "../../utils/inherited-hangup.js";
 import { interactiveEngineStartupEnv, isInteractiveEngineChild } from "../../utils/interactive-engine-env.ts";
 import { exitWithStatus } from "../../utils/process-exit-status.js";
@@ -44,7 +45,7 @@ import { EngineRenderService } from "../interactive-engine/engine-render-service
 import { EngineSessionPickerService } from "../interactive-engine/engine-session-picker.ts";
 import { serializeInteractiveEngineMessage } from "../interactive-engine/protocol.ts";
 import { attachJsonlLineReader } from "./jsonl.ts";
-import { createRpcCommandHandler } from "./rpc-command-handler.ts";
+import { createRpcCommandHandler, sessionLoadCommandId } from "./rpc-command-handler.ts";
 import type { RpcExtensionUICapabilities, RpcPendingExtensionRequests } from "./rpc-extension-ui.ts";
 import { createRpcInputLineHandler } from "./rpc-input.ts";
 import { createRpcInputScheduler } from "./rpc-input-scheduler.ts";
@@ -93,6 +94,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime, options: RpcM
 
 	const outputBuffer = new RpcOutputBuffer();
 	const output = outputBuffer.output;
+	const stopSessionLoads = subscribeToLiveSessionLoads(runtimeHost, (event) => {
+		const id = sessionLoadCommandId();
+		output(id === undefined ? event : { ...event, id });
+	});
 	const pendingExtensionRequests: RpcPendingExtensionRequests = new Map();
 	const extensionUICapabilities: RpcExtensionUICapabilities = { questionnaire: false };
 	const engineLiveness = startInteractiveEngineLiveness(writeRawStdout);
@@ -296,7 +301,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime, options: RpcM
 		// An interactive engine quits as the interactive app does; its host bounds the handlers.
 		if (interactiveEngineChild) quitAsInteractiveApp(runtimeHost);
 		try {
-			await runtimeHost.dispose({ fromSignal: endsProcessOnly(cause) });
+			await runtimeHost.dispose({ fromSignal: endsProcessOnly(cause) }).finally(() => stopSessionLoads?.());
 		} catch (error) {
 			// Disposal attempted every cleanup step; report what failed and exit non-zero rather than rejecting
 			// unhandled inside a fire-and-forget shutdown (#5166).

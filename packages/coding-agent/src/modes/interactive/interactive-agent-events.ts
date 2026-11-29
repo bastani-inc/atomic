@@ -7,6 +7,7 @@ import { normalizeModelFailureSignal } from "../../core/model-fallback-failures.
 import { formatModelLabel } from "../../core/model-label.ts";
 import { keepDroppedQueuedMessages } from "../../core/queued-message-delivery.ts";
 import { formatAppendRecoveryNotice } from "../../core/session-append-recovery.js";
+import { isSessionLoadEvent } from "../../core/session-load-events.js";
 import type { TaskId } from "../../core/tasks/contracts.js";
 import { getOwnerTaskStore } from "../../core/tasks/owner-store.js";
 import { carryRowSource, noteRowSource, noteSavedSeq } from "../../core/tasks/transcript-origin.js";
@@ -311,6 +312,7 @@ InteractiveModeBase.prototype.handleEvent = function (this: InteractiveModeBase,
 };
 
 async function handleAgentEvent(this: InteractiveModeBase, event: StartupEvent, call?: EventForwarding): Promise<void> {
+	if (isSessionLoadEvent(event)) return; // The TUI already shows loads in its own status row.
 	if ("parentToolCallId" in event && event.parentToolCallId && event.type.startsWith("tool_execution_")) return;
 	if (!this.isInitialized) {
 		// A caller awaiting handleEvent itself owns its error and may use it for recovery.

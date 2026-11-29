@@ -6,6 +6,7 @@ import type { KeyId } from "@bastani/atomic-tui";
 import type { AgentSession } from "../../core/agent-session.js";
 import { type AgentSessionRuntime, HOST_STARTED_SESSION } from "../../core/agent-session-runtime.ts";
 import { THINKING_LEVELS } from "../../core/agent-session-types.js";
+import { asyncScope } from "../../core/async-scope.ts";
 import { runCallback } from "../../core/callback-activity.ts";
 import { CompactionConfigError } from "../../core/compaction/errors.js";
 import { setDebugSetting } from "../../core/debug-setting.ts";
@@ -16,6 +17,7 @@ import {
 	findQueuedMessagesInFile,
 	findQueuedMessagesInStore,
 } from "../../core/queued-message-receipts.ts";
+import { type SessionLoadPhase, startSessionLoad, withSessionLoadPhase } from "../../core/session-load-events.js";
 import { SessionManager } from "../../core/session-manager.ts";
 import { settingsWriteOwner } from "../../core/settings-write-ownership.ts";
 import { getSkillCatalog } from "../../core/skill-catalog.ts";
@@ -50,6 +52,13 @@ import type {
 	RpcSlashCommand,
 } from "./rpc-types.ts";
 import { type EngineTaskInspectorMount, engineTaskInspectorUi, showEngineTaskInspector } from "./task-ui-bridge.js";
+
+const commandId = asyncScope<string | undefined>();
+
+/** The command that caused an extension to load a session, if any. */
+export function sessionLoadCommandId(): string | undefined {
+	return commandId.getStore();
+}
 
 export type RpcCommandHandler = (command: RpcCommand) => Promise<RpcResponse | undefined>;
 
@@ -185,7 +194,7 @@ export function createRpcCommandHandler({
 		await fallbackShortcutKeybindings.reloadAsync();
 		return fallbackShortcutKeybindings.getEffectiveConfig();
 	};
-	const handleCommand = (async (command: RpcCommand): Promise<RpcResponse | undefined> => {
+	const runCommand = async (command: RpcCommand, phase?: SessionLoadPhase): Promise<RpcResponse | undefined> => {
 		const id = command.id;
 		const retryFailedResources = command.type === "reload" && shouldRetryResources?.() === true;
 		if (command.type !== "prompt" && !retryFailedResources && !canRunBeforeOptionalResources(command)) {
@@ -787,15 +796,10 @@ export function createRpcCommandHandler({
 			}
 
 			case "switch_session": {
-				const onProgress =
-					id && command.reportLoadProgress === true && isInteractiveEngineChild()
-						? (message: string) => output({ type: "engine_session_load_progress", requestId: id, message })
-						: undefined;
 				const result = await runtimeHost.switchSession(command.sessionId, {
 					cwdOverride: command.cwdOverride,
 					sessionDirectory: command.sessionDirectory,
 					history: "tail",
-					onProgress,
 					// Only the host of an interactive engine created the session in a process this engine trusts.
 					...(command.startedSession === true && isInteractiveEngineChild()
 						? { startedSession: HOST_STARTED_SESSION }
@@ -997,8 +1001,10 @@ export function createRpcCommandHandler({
 
 			case "reload": {
 				// Retrying failed startup resources reports its load errors as the startup load does.
-				if (retryFailedResources && reloadResources) await reloadResources();
-				else {
+				if (retryFailedResources && reloadResources) {
+					phase?.("Reloading session");
+					await reloadResources();
+				} else {
 					try {
 						if (reloadCoordinator) await reloadCoordinator.reload(session);
 						else await session.reload();
@@ -1120,6 +1126,41 @@ export function createRpcCommandHandler({
 				}
 				return createRpcErrorResponse(id, unknownCommand.type, `Unknown command: ${unknownCommand.type}`);
 			}
+		}
+	};
+	const runLoadCommand = async (command: RpcCommand, target: string) => {
+		const { id } = command;
+		const load = startSessionLoad(target, (event) => output(id === undefined ? event : { ...event, id }));
+		try {
+			const result = await commandId.run(id, () =>
+				withSessionLoadPhase(load.phase, () => runCommand(command, load.phase)),
+			);
+			if (result?.success === false) load.fail(result.error);
+			else {
+				const data = result && "data" in result ? result.data : undefined;
+				load.finish(typeof data === "object" && data !== null && "cancelled" in data && data.cancelled === true);
+			}
+			return result;
+		} catch (error) {
+			load.fail(formatRpcErrorMessage(error));
+			throw error;
+		}
+	};
+	const handleCommand = ((command: RpcCommand) => {
+		switch (command.type) {
+			case "new_session":
+				return runLoadCommand(command, runtimeHost.cwd);
+			case "switch_session":
+				return runLoadCommand(command, command.sessionId);
+			case "import_session":
+				return runLoadCommand(command, command.inputPath);
+			case "fork":
+			case "clone":
+			case "reload":
+				return runLoadCommand(command, getSession().sessionId);
+			default:
+				// Return the original command promise so interrupts keep their response ordering.
+				return commandId.run(command.id, () => runCommand(command));
 		}
 	}) as ManagedRpcCommandHandler;
 	handleCommand.disposeActiveBash = () => bashOwners.dispose();

@@ -2022,13 +2022,16 @@ describe("credential egress chokepoint", () => {
 		// Usage stdout contains only fixed help or the normalized account report, not credentials or provider response bodies.
 		`main.ts: writeRawStdout(usageHelp)`,
 		`main.ts: writeRawStdout(args.includes("--json") ? \`\${JSON.stringify(report)}\\n\` : formatUsageReport(report))`,
+		// JSON/RPC session startup only: a load id, session id or path, phase, count, and displayable failure.
+		`main.ts: writeRawStdout(\`\${JSON.stringify(event)}\\n\`)`,
 		`modes/interactive-engine/engine-child-liveness.ts: writeRawStdoutControl(serializeInteractiveEngineMessage({ type: "engine_activity_started", activity }))`,
 		// Prewarmed child readiness handshake: per-spawn nonce, build identity, and capability flag, never credentials.
 		`modes/interactive-engine/engine-prewarm.ts: process.stdout.write(\`\${JSON.stringify({ type: "prewarm_ready", nonce, build, envHandoff: true })}\\n\`)`,
 		`modes/interactive/external-editor.ts: process.stdout.write( \`Launching external editor: \${request.command}\\n\${APP_NAME} will resume when the editor exits.\\n\`, )`,
 		`modes/interactive/interactive-process-lifecycle.ts: process.stdout.write(\`\${chalk.dim("To resume this session:")} \${resumeCommand}\\n\`)`,
 		`modes/print-mode.ts: writeRawStdout(\`\${JSON.stringify(toJsonEvent(event))}\\n\`)`,
-		// A resumed session's blueprint build ended or waits (#4748): session id, worktree paths and messages, never credentials.
+		// A resumed session's blueprint build or a later JSON-mode session load reports status only.
+		`modes/print-mode.ts: writeRawStdout(\`\${JSON.stringify(event)}\\n\`)`,
 		`modes/print-mode.ts: writeRawStdout(\`\${JSON.stringify(event)}\\n\`)`,
 		`modes/print-mode.ts: writeRawStdout(\`\${JSON.stringify(header)}\\n\`)`,
 		`modes/print-mode.ts: writeRawStdout(\`\${content.text}\\n\`)`,

@@ -43,7 +43,7 @@ import { limitMandatoryIntercomToTool } from "./core/mandatory-resource-loader.t
 import { formatModelLabel } from "./core/model-label.ts";
 import { INTERACTIVE_MODEL_REFRESH_TIMEOUT_MS } from "./core/model-refresh-timeout.ts";
 import { findInitialModel, resolveModelScopeWithDiagnostics, uncachedCopilotModelHint } from "./core/model-resolver.ts";
-import { restoreStdout, takeOverStdout, writeRawStdout } from "./core/output-guard.ts";
+import { flushRawStdout, restoreStdout, takeOverStdout, writeRawStdout } from "./core/output-guard.ts";
 import { registerHostStoragePackages } from "./core/package-manager-storage-adapters.js";
 import { formatBorrowedExtensionSourceTrustPrompt, resolveProjectTrusted } from "./core/project-trust.ts";
 import { engineExtensionsCanDecide, extensionsCanDecideProjectTrust } from "./core/project-trust-electorate.js";
@@ -59,6 +59,7 @@ import { recordResumeTimings } from "./core/resume/timings.ts";
 import { findMissingSessionCwdIssue, MissingSessionCwdError } from "./core/session-cwd.ts";
 import { sessionLifecycleCreation } from "./core/session-lifecycle-scope.ts";
 import { ownedSessionManagerStores, ownedSessionStores, sessionLifetime } from "./core/session-lifecycle-work.ts";
+import { startSessionLoad } from "./core/session-load-events.js";
 import type { SessionManager } from "./core/session-manager.ts";
 import { SESSION_ALREADY_OPEN_EXIT_CODE, SessionAlreadyOpenError } from "./core/session-manager-errors.js";
 import {
@@ -1365,12 +1366,28 @@ export async function main(argv: string[], options?: MainOptions) {
 	let worktreeRestoreDiagnostics: readonly ResumeNotice[] = [];
 	const createSessionStartupProgress = () =>
 		createResumeProgress(appMode, engineEnv.child === "1", process.stderr, startupSettingsManager.getThemeSetting());
-	const startupProgress = createSessionStartupProgress();
 	// Without a UI, a resume that waits for another build of its worktree says so while it waits (#4748).
 	const stopAnnouncingWaits =
 		appMode !== "interactive" && engineEnv.child !== "1"
 			? (await import("./modes/print-mode.ts")).announceBlueprintBuildWaits(appMode !== "print")
 			: undefined;
+	const jsonSessionLoad =
+		appMode === "json" || appMode === "rpc"
+			? startSessionLoad(parsed.session ?? parsed.sessionId ?? parsed.fork ?? parsed.import ?? cwd, (event) =>
+					writeRawStdout(`${JSON.stringify(event)}\n`),
+				)
+			: undefined;
+	const jsonStartupProgress = jsonSessionLoad && {
+		phase: jsonSessionLoad.phase,
+		done() {},
+		pause() {},
+		async beforeExit(failure?: string) {
+			if (failure === undefined) jsonSessionLoad.finish(true);
+			else jsonSessionLoad.fail(failure);
+			await flushRawStdout();
+		},
+	};
+	const startupProgress = jsonStartupProgress ?? createSessionStartupProgress();
 	try {
 		const opened = await openCliSession(parsed, cwd, startupSettingsManager, {
 			agentDir,
@@ -1387,7 +1404,10 @@ export async function main(argv: string[], options?: MainOptions) {
 				appMode === "interactive" ? (prompt) => promptForDirtyCheckout(prompt, startupSettingsManager) : undefined,
 		});
 		stopAnnouncingWaits?.();
-		if (opened === "cancelled") process.exit(0);
+		if (opened === "cancelled") {
+			if (jsonStartupProgress) await jsonStartupProgress.beforeExit();
+			process.exit(0);
+		}
 		startupClaim = opened;
 		sessionManager = opened.sessionManager;
 		// The session the host started for this engine is the engine's new session, not one it resumed.
@@ -1410,6 +1430,7 @@ export async function main(argv: string[], options?: MainOptions) {
 		const held = error instanceof SessionAlreadyOpenError;
 		// A storage selection settings make, such as one naming the removed libSQL adapter, fails as its message alone.
 		const message = held || error instanceof StorageConfigError ? error.message : resumeFailureMessage(error);
+		if (jsonStartupProgress) await jsonStartupProgress.beforeExit(message ?? "Could not open session");
 		if (message === undefined) throw error;
 		startupEarlyInputCapture?.consume();
 		console.error(chalk.red(`Error: ${message}`));
@@ -1445,18 +1466,23 @@ export async function main(argv: string[], options?: MainOptions) {
 					{ history: "tail" },
 				);
 			} else {
-				console.error(chalk.red(new MissingSessionCwdError(missingSessionCwdIssue).message));
+				const message = new MissingSessionCwdError(missingSessionCwdIssue).message;
+				if (jsonStartupProgress) await jsonStartupProgress.beforeExit(message);
+				console.error(chalk.red(message));
 				process.exit(1);
 			}
 		}
 		if (parsed.name !== undefined) {
 			const name = parsed.name.trim();
 			if (!name) {
-				console.error(chalk.red("Error: --name requires a non-empty value"));
+				const message = "--name requires a non-empty value";
+				if (jsonStartupProgress) await jsonStartupProgress.beforeExit(message);
+				console.error(chalk.red(`Error: ${message}`));
 				startupEarlyInputCapture?.consume();
 				process.exit(1);
 			}
 		}
+		jsonSessionLoad?.finish();
 		time("createSessionManager");
 		markLifecycleTiming("session-opened");
 		isolateInteractiveHost &&= canIsolateSessionStore(sessionManager.getSessionStore());

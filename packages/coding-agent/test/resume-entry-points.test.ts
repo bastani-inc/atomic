@@ -1065,17 +1065,25 @@ describe("AgentSessionRuntime.switchSession across nodes (#4329)", () => {
 			await released;
 			return read();
 		});
-		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-		let switched: Promise<{ cancelled: boolean }>;
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+		const switched = runtime.switchSession(sessionId).then(
+			(value) => ({ value }),
+			(error: unknown) => ({ error }),
+		);
 		try {
-			switched = runtime.switchSession(sessionId);
-			await loadStarted;
-			assert.equal(vi.getTimerCount(), 0, "no deadline waits on the lookup");
+			await Promise.race([
+				loadStarted,
+				switched.then((result) => assert.fail(`Switch settled before lookup: ${JSON.stringify(result)}`)),
+			]);
+			// A local read still succeeds after advancing past the deadline used for remote reads. Other pending
+			// timers (for example on Windows) do not tell us whether this lookup actually has a deadline.
+			await vi.advanceTimersByTimeAsync(RESUME_CATALOG_TIMEOUT_MS + 1);
 		} finally {
 			vi.useRealTimers();
+			release();
+			await switched;
 		}
-		release();
-		assert.deepEqual(await switched, { cancelled: false });
+		assert.deepEqual(await switched, { value: { cancelled: false } });
 		assert.equal(runtime.session.sessionId, sessionId);
 	});
 

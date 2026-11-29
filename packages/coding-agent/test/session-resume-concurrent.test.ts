@@ -14,15 +14,18 @@ import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "vitest";
 import { type PtyProgram, startPtyProgram } from "../../../test/helpers/pty-program.js";
+import { bunExecutable } from "../../../test/helpers/runtime.js";
 import { parseArgs } from "../src/cli/args.ts";
 import { createAgentSession } from "../src/core/sdk.js";
+import { isSessionLoadEvent } from "../src/core/session-load-events.js";
 import { SessionAlreadyOpenError, SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.ts";
 import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.ts";
 import { openCliSession } from "../src/main-session.ts";
 import { RpcClient } from "../src/modes/rpc/rpc-client.js";
-import { bunExecutable, cliPath } from "./cli-test-helpers.ts";
+import type { RpcSessionLoadEvent } from "../src/modes/rpc/rpc-types.js";
+import { cliPath } from "./cli-test-helpers.ts";
 
 /** Real Bun CLI processes transpile the CLI graph before they open the session; several start at once. */
 const TEST_TIMEOUT_MS = 240_000;
@@ -349,15 +352,27 @@ describe("concurrent resumes of one session (#5135)", () => {
 			const target = await recordedSession();
 			const client = rpcClient();
 			const holder = resume(target);
+			const loadEvents: RpcSessionLoadEvent[] = [];
+			const unsubscribe = client.onEvent((event) => {
+				if (isSessionLoadEvent(event) && event.target === target) loadEvents.push(event);
+			});
 			try {
 				await client.start();
 				const current = (await client.getState()).sessionId;
 				await Promise.race([requestArrived.promise, holder.result.then((result) => assert.fail(result.stderr))]);
+				const message = `Session ${target} is already open in process ${holder.child.pid} on ${hostname()}. Nothing was changed. Close it there or wait for that process to exit, then resume again.`;
 				await assert.rejects(client.switchSession(target), {
 					name: "SessionAlreadyOpenError",
 					exitCode: SESSION_HELD_EXIT_CODE,
-					message: `Session ${target} is already open in process ${holder.child.pid} on ${hostname()}. Nothing was changed. Close it there or wait for that process to exit, then resume again.`,
+					message,
 				});
+				const [started, ...remaining] = loadEvents;
+				assert.equal(started?.type, "session_load_started");
+				assert.ok(started.id && started.loadId);
+				assert.deepEqual(
+					remaining.filter((event) => event.type !== "session_load_progress"),
+					[{ type: "session_load_failed", id: started.id, loadId: started.loadId, target, message }],
+				);
 				assert.equal((await client.getState()).sessionId, current);
 
 				const database = await openNodeSqliteDatabase(storePath);
@@ -373,6 +388,7 @@ describe("concurrent resumes of one session (#5135)", () => {
 					await database.close();
 				}
 			} finally {
+				unsubscribe();
 				releaseAnswers();
 				await Promise.all([client.stop(), holder.result]);
 			}

@@ -130,6 +130,11 @@ export interface RpcHistoryChunk {
 	readonly nextOffset?: number;
 }
 
+export type RpcSessionLoadEvent = import("../../core/session-load-events.js").SessionLoadEvent & {
+	/** The request that loaded the session, when the load was requested by a command with an id. */
+	readonly id?: string;
+};
+
 export type RpcCommand =
 	// Prompting
 	| {
@@ -258,8 +263,6 @@ export type RpcCommand =
 			 * peer's value is ignored.
 			 */
 			startedSession?: boolean;
-			/** Requests correlated phase messages on the interactive engine's private channel. */
-			reportLoadProgress?: true;
 	  }
 	| { id?: string; type: "import_session"; inputPath: string; cwdOverride?: string }
 	| { id?: string; type: "fork"; entryId: string }
@@ -720,7 +723,7 @@ export type RpcErrorDetails =
 // ============================================================================
 
 /** Events streamed by RPC mode as session activity occurs. */
-export type RpcEvent = JsonAgentSessionEvent;
+export type RpcEvent = Exclude<JsonAgentSessionEvent, { loadId: string }> | RpcSessionLoadEvent;
 
 /** Exit code of an RPC process whose shutdown failed after a clean stdin close or shutdown request. */
 export const RPC_SHUTDOWN_FAILED_EXIT_CODE = 1;

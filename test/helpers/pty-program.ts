@@ -143,9 +143,16 @@ export function startPtyProgram(options: PtyProgramOptions): PtyProgram {
 		return lines.join("\n");
 	};
 	let ended = false;
-	void exited.then(() => {
-		ended = true;
-	});
+	let startError: unknown;
+	void exited.then(
+		() => {
+			ended = true;
+		},
+		(error: unknown) => {
+			startError = error;
+			ended = true;
+		},
+	);
 	return {
 		exited,
 		write: (data) => {
@@ -157,6 +164,7 @@ export function startPtyProgram(options: PtyProgramOptions): PtyProgram {
 		async waitForScreen(predicate, timeoutMs, what) {
 			const deadline = Date.now() + timeoutMs;
 			while (!predicate(screen())) {
+				if (startError !== undefined) throw startError;
 				if (replyError !== undefined) throw replyError;
 				if (ended) throw new Error(`The program exited while waiting for ${what}. Screen:\n${screen()}`);
 				if (Date.now() >= deadline) throw new Error(`No ${what} within ${timeoutMs} ms. Screen:\n${screen()}`);
@@ -166,7 +174,13 @@ export function startPtyProgram(options: PtyProgramOptions): PtyProgram {
 		kill: () => {
 			// xterm may still be parsing a device query from the last chunk after the native PTY stops.
 			replies.dispose();
-			if (!ended) session.kill();
+			if (ended) return;
+			try {
+				session.kill();
+			} catch (error) {
+				// The native session can clear its process before the exit promise settles in JavaScript.
+				if (!(error instanceof Error) || error.message !== "PTY session is not running") throw error;
+			}
 		},
 	};
 }
