@@ -6,6 +6,57 @@
 
 - `/usage` scrolls with the arrow keys only. The mouse wheel still scrolls the chat.
 
+## [0.10.20] - 2026-11-29
+
+Atomic remembers subscription usage, reopens long sessions faster, and makes saved conversations easier to recover and read.
+
+**Subscription usage**
+
+- **See all your subscriptions in one place.** `/usage` stays open without interrupting a reply and remembers the latest figures across restarts with SQLite or PostgreSQL. When a window resets, it shows `0% used` until fresh figures arrive. The footer always shows how to scroll ([#6865](https://github.com/bastani-inc/atomic/pull/6865), [#6881](https://github.com/bastani-inc/atomic/pull/6881)).
+- **Tell when figures are missing or out of date.** CLI JSON, RPC, and SDK usage reports say whether figures are available and when Atomic last saw them. The [usage guide](docs/guides/subscription-usage.md) shows how to read the reports from a script ([#6865](https://github.com/bastani-inc/atomic/pull/6865), [#6876](https://github.com/bastani-inc/atomic/pull/6876)).
+- **Keep usage figures when sign-in takes longer than expected.** A late refresh keeps your saved figures, and starting a new Atomic process no longer overwrites sign-in changes another process just saved ([#6872](https://github.com/bastani-inc/atomic/pull/6872)).
+
+**Opening and restoring sessions**
+
+- **Resume long conversations faster.** Atomic reads old history in fewer batches, especially on shared PostgreSQL, while keeping earlier messages available and restoring interrupted subagents ([#6866](https://github.com/bastani-inc/atomic/pull/6866)).
+- **See progress while a session opens.** Slow opens, switches, forks, and reloads show a loading line that matches your theme. Apps and scripts can follow the same loads through the SDK, RPC, or CLI JSON. Read JSON records by `type`: loading events can come before the session header ([#6867](https://github.com/bastani-inc/atomic/pull/6867), [#6877](https://github.com/bastani-inc/atomic/pull/6877)).
+- **Keep your current session if the next one is in use.** Atomic refuses to open or switch to a session that another process already holds, instead of letting both write to it ([#6883](https://github.com/bastani-inc/atomic/pull/6883)).
+- **Open or import damaged history without losing messages.** Atomic reconnects broken links so a session can open instead of hanging. Import also fixes repeated entry IDs and reports what it repaired; opening alone leaves the saved history unchanged ([#6868](https://github.com/bastani-inc/atomic/pull/6868), [#6878](https://github.com/bastani-inc/atomic/pull/6878)).
+- **Avoid repeated notices when resuming.** A session with broken history links no longer repeats the notice about dropped thinking content ([#6888](https://github.com/bastani-inc/atomic/pull/6888)).
+- **Restore several optional checkouts together.** Atomic no longer sometimes skips a checkout when several are restored at once ([#6885](https://github.com/bastani-inc/atomic/pull/6885)).
+- **Avoid repeated Intercom setup on Windows.** Later sessions reuse the database setup an earlier session completed ([#6886](https://github.com/bastani-inc/atomic/issues/6886), [#6889](https://github.com/bastani-inc/atomic/pull/6889)).
+
+**Reading the conversation**
+
+- **Expand long messages and task results when you need them.** Intercom messages, subagent wake notices, and subagent tool results show short previews. Press `Ctrl+O` or your configured expand shortcut to see what was left out ([#6890](https://github.com/bastani-inc/atomic/pull/6890)).
+- **Quit without losing a background result.** `/quit` closes cleanly even when a finished task is waiting to report back. Its result is available when you reopen the session ([#6870](https://github.com/bastani-inc/atomic/pull/6870)).
+
+**Model options**
+
+- **Use Low thinking on more Qwen Token Plan models.** Select Low for DeepSeek V4 Flash 0731 or DeepSeek V4 Pro 0813 ([#6864](https://github.com/bastani-inc/atomic/pull/6864)).
+
+### Added
+
+- Slow session opens, switches, forks, and reloads show a theme-matched loading animation in the terminal. The SDK, RPC, and CLI JSON report when a session is loading and when it finishes or fails ([#6867](https://github.com/bastani-inc/atomic/pull/6867), [#6877](https://github.com/bastani-inc/atomic/pull/6877)).
+
+### Changed
+
+- `/usage` shows your subscription accounts in one panel and remembers the last figures Atomic received, even after a restart. If a window has reset, it shows `0% used` until new figures arrive. The panel uses the chat’s scrollbar setting ([#6849](https://github.com/bastani-inc/atomic/issues/6849)).
+- Usage reports for scripts and extensions show whether figures are available and when Atomic learned them ([#6849](https://github.com/bastani-inc/atomic/issues/6849)).
+
+### Fixed
+
+- Reopening a long session with `atomic --session <id>` is faster, especially on shared PostgreSQL. Atomic still keeps older messages available and restores interrupted subagents ([#6866](https://github.com/bastani-inc/atomic/pull/6866)).
+- Sessions with damaged history links open instead of hanging. Atomic automatically fixes broken history links and duplicate entry IDs when it writes or imports sessions, keeping the messages and reporting what changed. An entry whose earlier link is broken is placed after the entry recorded just before it, including when opening an older session without rewriting it. A repeated entry ID no longer disconnects messages that followed its earlier occurrence ([#6868](https://github.com/bastani-inc/atomic/pull/6868), [#6878](https://github.com/bastani-inc/atomic/pull/6878)).
+- `/quit` now closes cleanly when a finished background task is waiting to report back. Its result is still available when you reopen the session ([#6869](https://github.com/bastani-inc/atomic/issues/6869)).
+- `/usage` keeps your saved figures when a sign-in refresh finishes after its timeout ([#6849](https://github.com/bastani-inc/atomic/issues/6849)).
+- `/usage` always shows how to scroll, even when the list already fits on screen ([#6849](https://github.com/bastani-inc/atomic/issues/6849), [#6881](https://github.com/bastani-inc/atomic/pull/6881)).
+- Switching sessions now refuses to open a session that another Atomic process is using, without leaving your current session ([#6883](https://github.com/bastani-inc/atomic/pull/6883)).
+- Restoring several optional checkouts at once no longer occasionally skips one ([#6884](https://github.com/bastani-inc/atomic/issues/6884), [#6885](https://github.com/bastani-inc/atomic/pull/6885)).
+- Intercom messages, subagent wake notices, and resume results now show short previews. When a message, notice, or tool result leaves something out, press `Ctrl+O` or your own expand shortcut to see the rest ([#6890](https://github.com/bastani-inc/atomic/pull/6890)).
+- Thinking-drop notices no longer repeat after resuming a session with broken history links ([#6888](https://github.com/bastani-inc/atomic/pull/6888)).
+- Intercom no longer repeats SQLite setup when sessions finish setting up the same database after it ([#6886](https://github.com/bastani-inc/atomic/issues/6886), [#6889](https://github.com/bastani-inc/atomic/pull/6889)).
+
 ## [0.10.20-alpha.2] - 2026-11-29
 
 Atomic makes sessions safer to open, import, and restore, and gives apps and scripts a way to show progress while they wait.
