@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `/usage` scrolls with the arrow keys only. The mouse wheel still scrolls the chat.
+
 ## [0.10.20] - 2026-11-29
 
 Atomic remembers subscription usage, reopens long sessions faster, and makes saved conversations easier to recover and read.

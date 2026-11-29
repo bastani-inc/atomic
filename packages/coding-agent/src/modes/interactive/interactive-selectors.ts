@@ -1,7 +1,6 @@
 import { listUsageAccounts, loadAccountUsage, loadSubscriptionUsage } from "../../core/subscription-usage.js";
 import { onInteractiveEngineProjectTrustChanged } from "../interactive-engine/extension-ui-bridge.ts";
 import { IsolatedInteractiveRuntime } from "../interactive-engine/isolated-runtime.js";
-import { usePromptSlotLayout } from "./components/prompt-slot.ts";
 import type { SettingsCallbacks, SettingsConfig } from "./components/settings-selector-types.ts";
 import { UsageSelector } from "./components/usage-selector.js";
 import { InteractiveModeBase } from "./interactive-mode-base.ts";
@@ -84,7 +83,6 @@ InteractiveModeBase.prototype.showUsageSelector = function (this: InteractiveMod
 			terminalRows: () => this.ui.terminal.rows,
 			scrollbar: () => this.settingsManager.getFullscreenScrollbar(),
 		});
-		usePromptSlotLayout(component);
 		return { component, focus: component, dispose: () => component.dispose() };
 	});
 };

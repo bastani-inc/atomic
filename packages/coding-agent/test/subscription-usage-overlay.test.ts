@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { stripTerminalSequences, type TuiMouseEvent, visibleWidth } from "@bastani/atomic-tui";
+import { stripTerminalSequences, visibleWidth } from "@bastani/atomic-tui";
 import { test, vi } from "vitest";
 import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.js";
 import { NODE_TS_SOURCE_HOOK } from "../../../test/helpers/node-ts-sources.js";
@@ -234,7 +234,7 @@ test("shows Not available without a reason (#6849)", async () => {
 	}
 });
 
-test("mouse wheel and arrow keys scroll only overflowing account usage (#6849)", async () => {
+test("arrow keys scroll only overflowing account usage (#6849)", async () => {
 	initTheme("dark");
 	let terminalRows = 24;
 	let scrollbar: "hidden" | "always" = "hidden";
@@ -263,41 +263,20 @@ test("mouse wheel and arrow keys scroll only overflowing account usage (#6849)",
 		terminalRows: () => terminalRows,
 		scrollbar: () => scrollbar,
 	});
-	const wheel: TuiMouseEvent = {
-		type: "wheel",
-		button: "none",
-		x: 3,
-		y: 3,
-		screenX: 3,
-		screenY: 3,
-		width: 80,
-		height: 10,
-		shift: false,
-		alt: false,
-		ctrl: false,
-		wheelDelta: 1,
-	};
-	const render = () => stripTerminalSequences(view.render(80).join("\n"));
 	try {
-		await vi.waitFor(() => assert.match(render(), /Third/));
-		const fit = render();
-		assert.equal(panelText(view).split("\n").at(-1), "  ↑ ↓ scroll  Esc close  r refresh");
-		assert.deepEqual(view.handleMouse(wheel), { handled: true, render: false });
-		assert.deepEqual(view.handleMouse({ ...wheel, wheelDelta: -1 }), { handled: true, render: false });
-		assert.equal(render(), fit);
-		terminalRows = 12;
-		const top = render();
-		assert.equal(panelText(view).split("\n").at(-1), "  ↑ ↓ scroll  Esc close  r refresh");
-		assert.doesNotMatch(top, /Third/);
-		assert.deepEqual(view.handleMouse(wheel), { handled: true, render: true });
-		const bottom = render();
-		assert.match(bottom, /Third/);
-		assert.deepEqual(view.handleMouse({ ...wheel, wheelDelta: -1 }), { handled: true, render: true });
-		assert.equal(render(), top);
+		await vi.waitFor(() => assert.match(panelText(view), /Third/));
+		const fit = panelText(view);
+		assert.equal(fit.split("\n").at(-1), "  ↑ ↓ scroll  Esc close  r refresh");
 		view.handleInput("\x1b[B");
-		assert.equal(render(), bottom);
+		assert.equal(panelText(view), fit);
+		terminalRows = 12;
+		const top = panelText(view);
+		assert.equal(top.split("\n").at(-1), "  ↑ ↓ scroll  Esc close  r refresh");
+		assert.doesNotMatch(top, /Third/);
+		view.handleInput("\x1b[B");
+		assert.match(panelText(view), /Third/);
 		view.handleInput("\x1b[A");
-		assert.equal(render(), top);
+		assert.equal(panelText(view), top);
 		scrollbar = "always";
 		assert.deepEqual(panelText(view).split("\n"), [
 			"Subscription usage",
@@ -351,7 +330,7 @@ test("the Fullscreen scrollbar setting controls the transcript and the usage pan
 	}
 });
 
-test("dragging the subscription usage scrollbar scrolls its account list (#6849)", async () => {
+test("the mouse wheel leaves the subscription usage scroll position unchanged (#6849)", async () => {
 	const chat = await startMainChat("in-process", { settings: { fullscreenScrollbar: "always" } });
 	try {
 		const runtime = chat.mode.session.modelRuntime;
@@ -375,15 +354,14 @@ test("dragging the subscription usage scrollbar scrolls its account list (#6849)
 		chat.press("\r");
 		const top = await chat.settled(/Alpha · usage-alpha/);
 		assert.doesNotMatch(top.join("\n"), /Delta · usage-delta/);
-		const start = top.findIndex((line) => line.includes("Alpha · usage-alpha"));
-		const x = visibleWidth(top[start]!);
-		assert.match(top[start]!, /┃$/);
-		chat.press(`\x1b[<0;${x};${start + 1}M`);
-		chat.press(`\x1b[<32;${x};${start + 4}M`);
-		chat.press(`\x1b[<0;${x};${start + 4}m`);
-		const bottom = await chat.settled(/Delta · usage-delta/);
-		assert.doesNotMatch(bottom.join("\n"), /Alpha · usage-alpha/);
-		assert.match(bottom.join("\n"), /Esc close {2}r refresh/);
+		const panel = (lines: string[]) =>
+			lines.slice(
+				lines.findIndex((line) => line.includes("Subscription usage")),
+				lines.findIndex((line) => line.includes("Esc close  r refresh")) + 1,
+			);
+		const accountRow = top.findIndex((line) => line.includes("Alpha · usage-alpha"));
+		chat.press(`\x1b[<65;4;${accountRow + 1}M`);
+		assert.deepEqual(panel(await chat.settled()), panel(top));
 	} finally {
 		await chat.stop();
 	}
