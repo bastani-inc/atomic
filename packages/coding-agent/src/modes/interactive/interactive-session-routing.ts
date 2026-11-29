@@ -322,7 +322,6 @@ InteractiveModeBase.prototype.showTreeSelector = async function (
 						mainPrompt.setText(result.editorText);
 					}
 					this.showStatus("Navigated to selected point");
-					void this.flushCompactionQueue({ willRetry: false });
 				} catch (error) {
 					this.showError(error instanceof Error ? error.message : String(error));
 				} finally {
@@ -333,6 +332,8 @@ InteractiveModeBase.prototype.showTreeSelector = async function (
 					}
 					setSummaryCancellable(this, false);
 					this.defaultEditor.onEscape = originalOnEscape;
+					// A cancelled tree move leaves the original branch ready for messages held by the editor.
+					if (!this.compactionActive) void this.flushCompactionQueue({ willRetry: false });
 				}
 			},
 			() => {
