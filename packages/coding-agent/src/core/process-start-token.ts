@@ -86,9 +86,10 @@ export async function readProcessCreationTime(pid: number): Promise<string | und
  * there is no native reader to ask (other platforms, or a native module without it). Never starts a process.
  */
 export function nativeProcessCreationTime(pid: number): string | null | undefined {
-	if (!NATIVE_WINDOWS_HOST || process.platform !== "win32") return undefined;
-	const native = nativeCreationTime();
-	return native === null ? undefined : (nativeCreation(native, pid) ?? null);
+	if (process.platform !== "win32") return undefined;
+	// Darwin has the same native binding. Only Windows, or an explicitly injected test reader, owns this path.
+	const native = NATIVE_WINDOWS_HOST ? nativeCreationTime() : nativeReaderForTesting;
+	return native == null ? undefined : (nativeCreation(native, pid) ?? null);
 }
 
 export function processStartTokenForSynchronousTakeover(pid: number): string | undefined {
@@ -233,9 +234,11 @@ function nativeTerminator(): CreatedProcessTerminator | null {
 type CreationTimeReader = (pid: number) => string | null;
 
 let nativeReader: CreationTimeReader | null | undefined;
+let nativeReaderForTesting: CreationTimeReader | null | undefined;
 
 /** The native module's `processCreationTime`, or null where the module or that binding (added in #5141) is missing. */
 function nativeCreationTime(): CreationTimeReader | null {
+	if (nativeReaderForTesting !== undefined) return nativeReaderForTesting;
 	if (nativeReader === undefined) {
 		if (!NATIVE_START_HOST) {
 			nativeReader = null;
@@ -400,7 +403,8 @@ function resetFallback(): void {
 
 /** Test seam: replaces the native reader (`null` forces the PowerShell fallback); `undefined` restores loading. */
 export function setNativeProcessCreationTimeForTesting(reader: CreationTimeReader | null | undefined): void {
-	nativeReader = reader;
+	nativeReaderForTesting = reader;
+	if (reader === undefined) nativeReader = undefined;
 	resetFallback();
 }
 
