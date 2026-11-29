@@ -1,6 +1,6 @@
 import type { ModelsDevReasoningOption } from "../../src/utils/models-dev-reasoning-options.js";
 
-// This subset of models.dev's alibaba-token-plan[-cn] rows is shared by the pinned tests and the advisory drift check.
+// Pin these models.dev alibaba-token-plan[-cn] rows so CI does not depend on live reasoning metadata.
 // QwenCloud documents low for the dated DeepSeek models, but not for deepseek-v4-pro:
 // https://docs.qwencloud.com/developer-guides/third-party-models/deepseek#reasoning-effort
 export const qwenTokenPlanReasoningOptions = {
