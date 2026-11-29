@@ -4,7 +4,7 @@ sidebarTitle: "Subscription usage"
 description: "See how much of your AI subscriptions you have used and when the limits reset."
 ---
 
-Type `/usage` to see your signed-in subscription accounts while a reply keeps running. API-key accounts do not appear. Each account shows how much of its allowance you have used and when it resets. If Atomic has no figures yet, the account says **Not available**.
+Type `/usage` to see how much of each signed-in subscription’s allowance you’ve used and when it resets, without interrupting a reply. If Atomic has no figures yet, the account says **Not available**.
 
 ```text
 Subscription usage
@@ -15,12 +15,12 @@ Subscription usage
   OpenAI Codex · openai-codex
   Not available
 
-  Esc close  r refresh
+  ↑ ↓ scroll  Esc close  r refresh
 ```
 
 New figures can appear while the panel is open. Atomic remembers the last figures it received. If a window has reset since then, it shows `0% used` without guessing the next reset time. Times are local.
 
-Press `r` to check again or `Esc` to close. When the panel shows `↑ ↓ scroll`, use the arrow keys or mouse wheel. The **Fullscreen scrollbar** setting applies to the panel and the chat. Checking usage never spends reset credits. For this chat’s token counts and costs, use `/session` instead.
+Use the up and down arrows or the mouse wheel to scroll. Press `Esc` to close or `r` to refresh. The **Fullscreen scrollbar** setting applies to the panel and the chat. Checking usage never spends reset credits. For this chat’s token counts and costs, use `/session` instead.
 
 ## Check from a script
 
