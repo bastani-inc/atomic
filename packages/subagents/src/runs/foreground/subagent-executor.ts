@@ -1,5 +1,9 @@
-import { type ExtensionContext, getSupportedThinkingLevels, validateTaskHeartbeatMs } from "@bastani/atomic";
-import { normalizeWaitActionBudget } from "../../../../coding-agent/src/core/tools/wait-args.js";
+import {
+	type ExtensionContext,
+	getSupportedThinkingLevels,
+	normalizeWaitActionBudget,
+	validateTaskHeartbeatMs,
+} from "@bastani/atomic";
 import { handleManagementAction } from "../../agents/agent-management.js";
 import {
 	scriptControlResult,

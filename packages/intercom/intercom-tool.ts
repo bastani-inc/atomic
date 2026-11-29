@@ -6,10 +6,11 @@ import {
   isIntercomRoutingError,
   isProjectGroupError,
   isRetryableIntercomRoutingError,
+  normalizeWaitPolicy,
+  prepareObservationWait,
   sliceHead,
   type WaitPolicy,
 } from "@bastani/atomic";
-import { normalizeWaitPolicy, prepareObservationWait } from "../coding-agent/src/core/tools/wait-args.js";
 import { type IntercomClient, sameReachPolicy, type SendOptions, type SendResult } from "./broker/client.js";
 import type { Attachment, BrokerMultiNodeStatus, Message, SessionInfo, SessionDirectory } from "./types.js";
 import { OutboundAsks } from "./outbound-asks.js";

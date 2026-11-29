@@ -1,7 +1,6 @@
 import { forwardReleaseObservation } from "./broker/released-child-receipts.js";
 import { reportOwnedIntercomDiagnostic } from "./diagnostics.js";
-import { APP_NAME, type ExtensionAPI, type ExtensionContext, getEnvValue, type SessionStartEvent, type ToolDefinition } from "@bastani/atomic";
-import { prepareObservationWait } from "../coding-agent/src/core/tools/wait-args.js";
+import { APP_NAME, type ExtensionAPI, type ExtensionContext, getEnvValue, prepareObservationWait, type SessionStartEvent, type ToolDefinition } from "@bastani/atomic";
 import { getExtensionContextOwner } from "./context-owner.js";
 import { renderContactSupervisorCall, renderIntercomCall, renderIntercomToolResult } from "./result-renderers.js";
 import { renderIntercomCustomMessage } from "./ui/inline-message.js";

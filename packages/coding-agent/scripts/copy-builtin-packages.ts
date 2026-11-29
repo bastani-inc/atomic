@@ -11,6 +11,7 @@ import {
 import { createRequire, isBuiltin } from "node:module";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { parse } from "@babel/parser";
 import {
 	INSTALLED_EXTENSION_ENTRIES,
 	INTERCOM_BROKER_BUNDLE_ENTRY,
@@ -72,10 +73,53 @@ const HOST_PROVIDED_EXTERNALS = [
 // never bakes `"test"` into bundled third-party code in the shipped package.
 const RUNTIME_ENV_DEFINES = { "process.env.NODE_ENV": "process.env.NODE_ENV" };
 
+const BUNDLED_WAIT_ARGS = "atomic-builtin:wait-args";
+const bundledWaitHelpers = new Set([
+	"normalizeWaitActionBudget",
+	"normalizeWaitPolicy",
+	"observationWaitSchema",
+	"prepareObservationWait",
+	"prepareWaitActionBudget",
+	"waitBudgetSchema",
+]);
+
+/** Inline stateless wait helpers for older hosts; keep the host's live APIs external. */
+function inlineBuiltinWaitImports(source: string): string {
+	const imports = parse(source, { sourceType: "module", plugins: ["typescript"] }).program.body;
+	for (const node of imports.toReversed()) {
+		if (node.type !== "ImportDeclaration" || node.source.value !== "@bastani/atomic" || node.importKind === "type")
+			continue;
+		const wait = node.specifiers.filter(
+			(specifier) =>
+				specifier.type === "ImportSpecifier" &&
+				specifier.importKind !== "type" &&
+				specifier.imported.type === "Identifier" &&
+				bundledWaitHelpers.has(specifier.imported.name),
+		);
+		if (wait.length === 0) continue;
+		const text = (specifier: (typeof node.specifiers)[number]) => source.slice(specifier.start!, specifier.end!);
+		const host = node.specifiers.filter((specifier) => !wait.some((helper) => helper === specifier));
+		const hostNamed = host.filter((specifier) => specifier.type === "ImportSpecifier").map(text);
+		const hostClauses = host.filter((specifier) => specifier.type !== "ImportSpecifier").map(text);
+		if (hostNamed.length > 0) hostClauses.push(`{ ${hostNamed.join(", ")} }`);
+		const localImport = `import { ${wait.map(text).join(", ")} } from ${codeStringLiteral(BUNDLED_WAIT_ARGS)};`;
+		const hostImport = hostClauses.length > 0 ? `import ${hostClauses.join(", ")} from "@bastani/atomic";\n` : "";
+		source = `${source.slice(0, node.start!)}${hostImport}${localImport}${source.slice(node.end!)}`;
+	}
+	return source;
+}
+
 const SELF_CONTAINED_BUILTIN_PLUGINS: Bun.BunPlugin[] = [
 	{
 		name: "atomic-builtin-dependency-resolution",
 		setup(build) {
+			build.onResolve({ filter: /^atomic-builtin:wait-args$/ }, () => ({
+				path: join(packageRoot, "src/core/tools/wait-args.ts"),
+			}));
+			build.onLoad({ filter: /[\\/]builtin[\\/](?:intercom|subagents)[\\/].+\.ts$/u }, ({ path }) => ({
+				loader: "ts",
+				contents: inlineBuiltinWaitImports(readFileSync(path, "utf8")),
+			}));
 			// linkedom's default Node entry probes its optional native `canvas`
 			// peer. Builtins use its equivalent worker entry so the shipped bundle
 			// keeps the DOM parser without an unbundleable `.node` dependency.
@@ -427,10 +471,9 @@ mkdirSync(nativeMcpNoticeDir, { recursive: true });
 cpSync(join(nativeMcpClientDir, "NOTICE"), join(nativeMcpNoticeDir, "NOTICE"));
 cpSync(join(nativeMcpClientDir, "LICENSES"), join(nativeMcpNoticeDir, "LICENSES"), { recursive: true });
 
-// Bundle from the workspace so relative imports of shared, stateless code can be inlined into the extension.
-for (const { label, sourceDir, destinationName } of copyPlan) {
+for (const { label, destinationName } of copyPlan) {
 	await bundleEntrypoint(
-		join(sourceDir, SOURCE_EXTENSION_ENTRIES[destinationName]),
+		join(distBuiltinDir, destinationName, SOURCE_EXTENSION_ENTRIES[destinationName]),
 		join(distBuiltinDir, destinationName, INSTALLED_EXTENSION_ENTRIES[destinationName]),
 		`${label} extension`,
 		destinationName,

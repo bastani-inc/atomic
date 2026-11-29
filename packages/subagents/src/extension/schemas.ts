@@ -2,8 +2,8 @@
  * TypeBox schemas for subagent tool parameters
  */
 
+import { prepareWaitActionBudget, waitBudgetSchema } from "@bastani/atomic";
 import { type Static, Type } from "@bastani/atomic-ai";
-import { prepareWaitActionBudget, waitBudgetSchema } from "../../../coding-agent/src/core/tools/wait-args.js";
 import { withoutLegacyWait } from "../runs/foreground/legacy-foreground-wait.js";
 import { warnRemovedRoutingOption } from "../shared/removed-routing-warning.js";
 import {

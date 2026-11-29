@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { test } from "vitest";
 import { moduleDir } from "../helpers/runtime.js";
+import { runtimeRequestsOf } from "./module-graph-walker.js";
 
 type ImportSite = {
 	readonly packageName: string;
@@ -205,6 +206,23 @@ function conflictDescription(): string[] {
 	}
 	return conflicts.sort();
 }
+
+test("builtin runtime imports do not depend on workspace-relative paths outside their package (#6907)", () => {
+	const escapes: string[] = [];
+	for (const { name, root } of packageSources) {
+		if (name === "@bastani/atomic") continue;
+		for (const file of sourceFiles(root)) {
+			for (const { specifier } of runtimeRequestsOf(file, { verbatimModuleSyntax: true })) {
+				if (!specifier?.startsWith(".")) continue;
+				const target = relative(root, resolve(dirname(file), specifier));
+				if (target === ".." || target.startsWith(`..${sep}`)) {
+					escapes.push(`${relative(repositoryRoot, file)} imports ${specifier}`);
+				}
+			}
+		}
+	}
+	assert.deepEqual(escapes, [], "Use a package import for runtime code shared across builtin packages.");
+});
 
 test("shipped package sources use one extension spelling per relative module", () => {
 	const conflicts = conflictDescription();
