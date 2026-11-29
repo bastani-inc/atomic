@@ -10,9 +10,9 @@ description: "What's new in Atomic"
   The publish-release skill regenerates this page as part of preparing the release PR.
 */}
 
-<Update label="November 28, 2026" description="0.10.19-alpha.1">
+<Update label="November 28, 2026" description="0.10.19">
 
-Atomic makes it easier to check subscription limits, update an archive installation, and keep coding when an edit or model request needs a second try.
+Atomic makes subscription limits easier to check, native installs easier to update or roll back, and edits and model replies more reliable.
 
 **Breaking change:** The bundled `workflow-files` skill name no longer works. Replace `/skill:workflow-files` with `/skill:workflow`, `skill://workflow-files` with `skill://workflow`, and `workflow-files` with `workflow` in subagent skill lists ([#6854](https://github.com/bastani-inc/atomic/pull/6854)).
 
@@ -21,9 +21,14 @@ Atomic makes it easier to check subscription limits, update an archive installat
 - **Check limits without interrupting a reply.** `/usage` shows how much you’ve used, when limits reset, and any credits your provider reports across signed-in accounts. Get the same report with `atomic usage` or `atomic usage --json`, the `get_usage` RPC command, or the SDK’s `getSubscriptionUsage()` ([#6850](https://github.com/bastani-inc/atomic/pull/6850)).
 - **Keep useful usage figures even when a provider sends a bad duration.** The percentage used and reset time stay visible. The terminal leaves out the unknown length; CLI JSON, RPC, and SDK reports return `null` for it ([#6855](https://github.com/bastani-inc/atomic/pull/6855)).
 
-**Updates, editing, and model fallback**
+**Installation and updates**
 
+- **Start with the native installer.** The docs now recommend `curl` on macOS and Linux and `irm` in Windows PowerShell. npm and Bun installs remain available but are not recommended for the CLI ([#6861](https://github.com/bastani-inc/atomic/pull/6861)).
 - **Update archive installs in place.** `atomic update` updates release-archive installs on macOS, Linux, and Windows, and only reports success if the launcher points to the requested release and that version starts. Restart open sessions to use it ([#6843](https://github.com/bastani-inc/atomic/pull/6843), [#6853](https://github.com/bastani-inc/atomic/pull/6853)).
+- **Switch back to an older release.** `atomic update --version` can install an older archive even if it doesn’t contain an installer. If the requested version is too old, Atomic names the earliest supported archive for your platform and leaves your installation unchanged ([#6862](https://github.com/bastani-inc/atomic/pull/6862)).
+
+**Editing and model fallback**
+
 - **Apply edits despite indentation differences.** If the target text matches in exactly one place apart from indentation, `edit` uses the file’s indentation for the replacement. If it can’t find a match, it shows the closest lines and what differs ([#6845](https://github.com/bastani-inc/atomic/pull/6845)).
 - **Get a reply from the backup model.** After a rate-limit error such as HTTP 429, Atomic waits for the previous attempt to finish before asking the backup model, rather than ending the turn without a reply. This fixes the intermittent failure on Windows ([#6848](https://github.com/bastani-inc/atomic/pull/6848)).
 
