@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Thinking-drop notices no longer repeat after resuming a session with broken history links.
+
 ## [0.10.20-alpha.2] - 2026-11-28
 
 Atomic makes sessions safer to open, import, and restore, and gives apps and scripts a way to show progress while they wait.

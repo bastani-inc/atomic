@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AssistantMessage } from "@bastani/atomic-ai";
 import { Container, Text } from "@bastani/atomic-tui";
 import { describe, expect, test } from "vitest";
-import type { SessionEntry } from "../src/core/session-manager.ts";
+import { type FileEntry, type SessionEntry, SessionManager } from "../src/core/session-manager.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
@@ -204,6 +207,105 @@ describe("InteractiveMode assistant diagnostics", () => {
 		renderSessionEntries.call(mode, [entry]);
 		const output = stripAnsi(chatContainer.render(120).join("\n"));
 		assert.equal(output.split(`Warning: ${warning}`).length - 1, 1);
+	});
+
+	test("does not repeat a thinking-drop notice after compaction in a tail-resumed session with a broken link (#6878)", async () => {
+		initTheme("dark");
+		const directory = await mkdtemp(join(tmpdir(), "atomic-thinking-drop-"));
+		let manager: SessionManager | undefined;
+		try {
+			const file = join(directory, "session.jsonl");
+			const timestamp = new Date(1).toISOString();
+			const rows: FileEntry[] = [
+				{ type: "session", version: 4, id: "drops", cwd: directory, createdAt: timestamp },
+				{
+					type: "message",
+					id: "archived",
+					parentId: null,
+					timestamp,
+					message: { role: "user", content: "archived prompt", timestamp: 1 },
+				},
+				{
+					type: "compaction",
+					id: "older-summary",
+					parentId: "archived",
+					timestamp,
+					summary: "older context",
+					firstKeptEntryId: null,
+					tokensBefore: 100,
+					details: { strategy: "verbatim-lines", backend: "summary" },
+				},
+				{ type: "message", id: "previous", parentId: "older-summary", timestamp, message },
+				{
+					type: "message",
+					id: "broken",
+					parentId: "broken",
+					timestamp,
+					message: { role: "user", content: "prompt with a broken parent", timestamp: 2 },
+				},
+			];
+			await writeFile(file, `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`);
+			manager = await SessionManager.open(file, directory, undefined, { history: "tail" });
+			assert.equal(manager.hasFullHistory(), false);
+			assert.ok(manager.getHistoryWarning());
+			await manager.appendCompaction(
+				"new summary",
+				null,
+				100,
+				{
+					strategy: "verbatim-lines",
+					promptVersion: 7,
+					parameters: { query: "test" },
+					stats: {
+						linesBefore: 1,
+						linesDeleted: 1,
+						linesKept: 0,
+						rangeCount: 0,
+						tokensBefore: 100,
+						tokensAfter: 2,
+						percentReduction: 98,
+					},
+					form: "cleared",
+				},
+				undefined,
+				"broken",
+			);
+			await manager.appendMessage({ ...message, timestamp: 3 });
+
+			const chatContainer = new Container();
+			const mode = {
+				resetTranscriptSelection: () => undefined,
+				pendingTools: new Map(),
+				deferredRenderedUserInputs: [],
+				deferredRenderedUserInputComponents: new Map(),
+				chatContainer,
+				settingsManager: { getShowCacheMissNotices: () => true },
+				sessionManager: manager,
+				session: { modelRuntime: { getModel: () => undefined } },
+				ui: { requestRender: () => undefined },
+				addRenderedChatEntry: ({ kind }: { kind: string }) => {
+					const row = new Text(kind, 0, 0);
+					chatContainer.addChild(row);
+					return row;
+				},
+				renderDeferredUserInput: () => undefined,
+			};
+			const render = Reflect.get(InteractiveMode.prototype, "renderSessionEntries") as (
+				this: typeof mode,
+				entries: SessionEntry[],
+			) => void;
+			assert.equal(manager.getEntry("broken")?.parentId, "broken");
+			assert.ok(manager.getEntry("previous"));
+			assert.equal(manager.hasFullHistory(), false);
+			render.call(mode, manager.buildContextEntries());
+
+			const output = stripAnsi(chatContainer.render(120).join("\n"));
+			assert.match(output, /assistant/);
+			assert.doesNotMatch(output, /Anthropic dropped/);
+		} finally {
+			await manager?.getSessionStore().close();
+			await rm(directory, { recursive: true, force: true });
+		}
 	});
 
 	// Upstream #9391: an unchanged cumulative drop count is not a new warning.
