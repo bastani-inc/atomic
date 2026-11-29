@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { PROTECTED_RECONCILIATION_CUSTOM_TYPE } from "../src/core/agent-session-persistent-custom-messages.ts";
 import { AgentSessionRuntime, type CreateAgentSessionRuntimeFactory } from "../src/core/agent-session-runtime.ts";
 import type { AgentSessionServices } from "../src/core/agent-session-services.ts";
+import { SessionManager } from "../src/core/session-manager.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 import { createHarness, type Harness } from "./suite/harness.ts";
 
@@ -62,9 +63,9 @@ function hiddenEntries(harness: Harness) {
 describe("paused protected reconciliation shutdown", () => {
 	const harnesses: Harness[] = [];
 
-	afterEach(() => {
+	afterEach(async () => {
 		vi.restoreAllMocks();
-		while (harnesses.length > 0) harnesses.pop()?.cleanup();
+		while (harnesses.length > 0) await harnesses.pop()?.cleanup();
 	});
 
 	test("AgentSessionRuntime.dispose persists a held protected reconciliation without starting a turn", async () => {
@@ -85,10 +86,11 @@ describe("paused protected reconciliation shutdown", () => {
 		]);
 	});
 
-	test("InteractiveMode shutdown completes with a paused protected hold", async () => {
+	test.each([false, true])("quit saves queued notices (pause released: %s)", async (released) => {
 		const harness = await createHarness();
 		harnesses.push(harness);
 		await queueProtectedBatchHold(harness);
+		if (released) expect(await harness.session.resumeQueuedMessages()).toBe(true);
 		const events: string[] = [];
 		const exit = new Error("test process exit");
 		vi.spyOn(process, "exit").mockImplementation((() => {
@@ -124,7 +126,20 @@ describe("paused protected reconciliation shutdown", () => {
 
 		expect(context.isShuttingDown).toBe(true);
 		expect(events).toEqual(["theme", "drain", "stop"]);
-		expect(hiddenEntries(harness)).toHaveLength(2);
-		expect(harness.getPendingResponseCount()).toBe(0);
+		expect(harness.faux.state.callCount).toBe(0);
+		const manager = harness.sessionManager;
+		const reopened = await SessionManager.open(manager.getSessionStore(), manager.getSessionId());
+		expect(
+			reopened
+				.buildSessionContext()
+				.messages.flatMap((message) =>
+					message.role === "custom" && message.customType === PROTECTED_RECONCILIATION_CUSTOM_TYPE
+						? [message.content]
+						: [],
+				),
+		).toEqual([
+			[{ type: "text", text: "persist first without a provider turn" }],
+			[{ type: "text", text: "persist second without a provider turn" }],
+		]);
 	});
 });

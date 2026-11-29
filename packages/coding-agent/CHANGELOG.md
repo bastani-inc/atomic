@@ -6,6 +6,7 @@
 
 - Reopening a long session with `atomic --session <id>` is faster, especially on shared PostgreSQL. Atomic still keeps older messages available and restores interrupted subagents.
 - Sessions with damaged history links now open instead of hanging.
+- `/quit` now closes cleanly when a finished background task is waiting to report back. Its result is still available when you reopen the session ([#6869](https://github.com/bastani-inc/atomic/issues/6869)).
 
 ## [0.10.19] - 2026-11-28
 
