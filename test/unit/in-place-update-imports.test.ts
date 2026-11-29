@@ -158,13 +158,16 @@ const COMPILED = join(PACKAGE, "node_modules/.cache/atomic-split-dist/compiled")
  * process still holds the copy it loaded, and nothing in this build imports it from that path.
  */
 function releasedModule(path: string): [url: string, entry: { names: string[]; shipped: boolean }] {
-	const names = RELEASED.modules[path] ?? RELEASED.entry[path];
+	const names = RELEASED.modules[path] ?? RELEASED.entry[path] ?? RELEASED.host[path];
 	assert.ok(names, `no recorded 0.10.3 exports for ${path}`);
-	const file = path.startsWith("@bastani/atomic-ai/utils/")
-		? join(ROOT, "packages/ai/dist/utils", `${path.slice("@bastani/atomic-ai/utils/".length)}.js`)
-		: path === "@bastani/atomic-tui"
-			? join(ROOT, "packages/tui/dist/index.js")
-			: join(PACKAGE, path);
+	const file =
+		path === "@bastani/atomic"
+			? join(DIST, "index.js")
+			: path.startsWith("@bastani/atomic-ai/utils/")
+				? join(ROOT, "packages/ai/dist/utils", `${path.slice("@bastani/atomic-ai/utils/".length)}.js`)
+				: path === "@bastani/atomic-tui"
+					? join(ROOT, "packages/tui/dist/index.js")
+					: join(PACKAGE, path);
 	const shipped = existsSync(file);
 	assert.ok(shipped || existsSync(join(COMPILED, relative(DIST, file))), file);
 	return [pathToFileURL(file).href, { names, shipped }];
@@ -239,6 +242,16 @@ for (const { lazy, cached, path } of [
 		path: "the HTTP dispatcher",
 		lazy: "core/http-dispatcher.js",
 		cached: ["@bastani/atomic-ai/utils/tls-certificate", "@bastani/atomic-ai/utils/node-http-proxy"],
+	},
+	{
+		path: "the Intercom builtin (#6901)",
+		lazy: "builtin/intercom/index.bundle.mjs",
+		cached: ["@bastani/atomic"],
+	},
+	{
+		path: "the subagent builtin (#6901)",
+		lazy: "builtin/subagents/src/extension/index.bundle.mjs",
+		cached: ["@bastani/atomic"],
 	},
 ]) {
 	test(

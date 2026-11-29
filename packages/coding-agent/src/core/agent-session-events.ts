@@ -53,7 +53,7 @@ import {
 	subscribeSession,
 } from "./event-subscriptions/session-subscription.js";
 import type { EventSource, Subscription } from "./event-subscriptions/types.js";
-import { sealBuiltinChildRecordWriter } from "./extensions/builtin-subagent-record-writer.ts";
+import { sealBuiltinChildRecordWriter } from "./extensions/builtin-subagent-record-writer.js";
 import type {
 	MessageEndEvent,
 	MessageStartEvent,

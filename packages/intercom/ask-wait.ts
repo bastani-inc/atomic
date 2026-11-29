@@ -1,5 +1,5 @@
-import { observationWaitSchema } from "@bastani/atomic";
 import { Type } from "@bastani/atomic-ai";
+import { observationWaitSchema } from "../coding-agent/src/core/tools/wait-args.js";
 
 /** #4751: an `ask`'s `wait`, with bash's field names and semantics. */
 export const askWaitSchema = {

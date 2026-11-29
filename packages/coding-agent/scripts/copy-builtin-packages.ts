@@ -14,6 +14,7 @@ import { pathToFileURL } from "node:url";
 import {
 	INSTALLED_EXTENSION_ENTRIES,
 	INTERCOM_BROKER_BUNDLE_ENTRY,
+	SOURCE_EXTENSION_ENTRIES,
 	type BuiltinPackageDirName,
 } from "../src/core/builtin-install-layout.ts";
 import { matchesSpecifierPattern, withHostImportGuard } from "./builtin-host-import-guard.js";
@@ -412,7 +413,8 @@ const installedImportClosures = new Map<BuiltinPackageDirName, ReadonlySet<strin
 rmSync(distBuiltinDir, { recursive: true, force: true });
 mkdirSync(distBuiltinDir, { recursive: true });
 
-for (const copy of getCopyPlan()) {
+const copyPlan = getCopyPlan();
+for (const copy of copyPlan) {
 	const destinationDir = join(distBuiltinDir, copy.destinationName);
 	copyFilteredDirectory(copy.sourceDir, destinationDir);
 	const closureRoots = INSTALLED_IMPORT_CLOSURE_ROOTS[copy.destinationName] ?? [];
@@ -425,30 +427,15 @@ mkdirSync(nativeMcpNoticeDir, { recursive: true });
 cpSync(join(nativeMcpClientDir, "NOTICE"), join(nativeMcpNoticeDir, "NOTICE"));
 cpSync(join(nativeMcpClientDir, "LICENSES"), join(nativeMcpNoticeDir, "LICENSES"), { recursive: true });
 
-await bundleEntrypoint(
-	join(distBuiltinDir, "subagents", "src", "extension", "index.ts"),
-	join(distBuiltinDir, "subagents", INSTALLED_EXTENSION_ENTRIES.subagents),
-	"@bastani/subagents extension",
-	"subagents",
-);
-await bundleEntrypoint(
-	join(distBuiltinDir, "mcp", "index.ts"),
-	join(distBuiltinDir, "mcp", INSTALLED_EXTENSION_ENTRIES.mcp),
-	"@bastani/mcp extension",
-	"mcp",
-);
-await bundleEntrypoint(
-	join(distBuiltinDir, "web-access", "index.ts"),
-	join(distBuiltinDir, "web-access", INSTALLED_EXTENSION_ENTRIES["web-access"]),
-	"@bastani/web-access extension",
-	"web-access",
-);
-await bundleEntrypoint(
-	join(distBuiltinDir, "intercom", "index.ts"),
-	join(distBuiltinDir, "intercom", INSTALLED_EXTENSION_ENTRIES.intercom),
-	"@bastani/intercom extension",
-	"intercom",
-);
+// Bundle from the workspace so relative imports of shared, stateless code can be inlined into the extension.
+for (const { label, sourceDir, destinationName } of copyPlan) {
+	await bundleEntrypoint(
+		join(sourceDir, SOURCE_EXTENSION_ENTRIES[destinationName]),
+		join(distBuiltinDir, destinationName, INSTALLED_EXTENSION_ENTRIES[destinationName]),
+		`${label} extension`,
+		destinationName,
+	);
+}
 await bundleIntercomBroker();
 
 for (const [dirName, { bundles, inputs }] of bundledInputs) {

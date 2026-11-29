@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { ExtensionAPI } from "@bastani/atomic";
+import type { ExtensionAPI, ExtensionContext, ExtensionHandler, SessionShutdownEvent } from "@bastani/atomic";
 import { test } from "vitest";
 import registerSubagentExtension from "../../packages/subagents/src/extension/index.js";
 import { INTERCOM_CONNECTED_EVENT } from "../../packages/subagents/src/intercom/own-intercom-session.js";
@@ -55,37 +55,58 @@ function makeApi(ineffectiveUnsubscribe = false): TestApi {
 }
 
 interface ExtensionHarness extends TestApi {
-	shutdownHandlers: Array<() => void>;
+	shutdownHandlers: Array<ExtensionHandler<SessionShutdownEvent>>;
+	shutdown: (index: number, reason?: SessionShutdownEvent["reason"]) => Promise<void>;
 }
 
 function makeExtensionHarness(): ExtensionHarness {
 	const base = makeApi();
-	const shutdownHandlers: Array<() => void> = [];
+	const shutdownHandlers: ExtensionHarness["shutdownHandlers"] = [];
+	const ctx = { sessionManager: { getSessionId: () => "test-owner" } } as ExtensionContext;
 	Object.assign(base.pi, {
 		registerTool: () => {},
 		registerCommand: () => {},
 		registerMessageRenderer: () => {},
-		on(event: string, handler: () => void) {
+		on(event: string, handler: ExtensionHandler<SessionShutdownEvent>) {
 			if (event === "session_shutdown") shutdownHandlers.push(handler);
 		},
 	});
-	return { ...base, shutdownHandlers };
+	return {
+		...base,
+		shutdownHandlers,
+		async shutdown(index, reason = "quit") {
+			const handler = shutdownHandlers[index];
+			assert.ok(handler);
+			await handler({ type: "session_shutdown", reason }, ctx);
+		},
+	};
 }
-test("the full extension tracks its own Intercom connection until its API shuts down (#5341)", () => {
+
+test("cleans up the subagent extension even if its shutdown event is missing (#6898)", async () => {
+	const harness = makeExtensionHarness();
+	registerSubagentExtension(harness.pi);
+	assert.equal(harness.events.count(INTERCOM_CONNECTED_EVENT), 1);
+	const handler = harness.shutdownHandlers[0];
+	assert.ok(handler);
+	await Reflect.apply(handler, undefined, []);
+	assert.equal(harness.events.count(INTERCOM_CONNECTED_EVENT), 0);
+});
+
+test("the full extension tracks its own Intercom connection until its API shuts down (#5341)", async () => {
 	const parent = makeExtensionHarness();
 	const stage = makeExtensionHarness();
 	registerSubagentExtension(parent.pi);
 	registerSubagentExtension(stage.pi);
 	assert.equal(parent.events.count(INTERCOM_CONNECTED_EVENT), 1);
 	assert.equal(stage.events.count(INTERCOM_CONNECTED_EVENT), 1);
-	stage.shutdownHandlers[0]?.();
+	await stage.shutdown(0);
 	assert.equal(stage.events.count(INTERCOM_CONNECTED_EVENT), 0);
 	assert.equal(parent.events.count(INTERCOM_CONNECTED_EVENT), 1);
-	parent.shutdownHandlers[0]?.();
+	await parent.shutdown(0);
 	assert.equal(parent.events.count(INTERCOM_CONNECTED_EVENT), 0);
 });
 
-test("full extension wiring keeps parent handlers alive across stage shutdown and reload", () => {
+test("full extension wiring keeps parent handlers alive across stage shutdown and reload", async () => {
 	const parent = makeExtensionHarness();
 	const stage = makeExtensionHarness();
 	registerSubagentExtension(parent.pi);
@@ -95,7 +116,7 @@ test("full extension wiring keeps parent handlers alive across stage shutdown an
 	const parentSlash = buildSlashInitialResult("shared-request", { agent: "worker", task: "parent task" }, parent.pi);
 	buildSlashInitialResult("shared-request", { agent: "worker", task: "stage task" }, stage.pi);
 
-	stage.shutdownHandlers[0]?.();
+	await stage.shutdown(0);
 	assert.equal(stage.events.count(SUBAGENT_COMPLETE_EVENT), 0);
 	assert.equal(parent.events.count(SUBAGENT_COMPLETE_EVENT), 1, "stage shutdown must preserve parent handlers");
 	assert.equal(
@@ -110,7 +131,7 @@ test("full extension wiring keeps parent handlers alive across stage shutdown an
 		1,
 		"same-API reload replaces rather than duplicates handlers",
 	);
-	parent.shutdownHandlers[0]?.();
+	await parent.shutdown(0, "reload");
 	assert.equal(parent.events.count(SUBAGENT_COMPLETE_EVENT), 1, "stale shutdown cannot tear down the replacement");
 	parent.events.emit(SUBAGENT_COMPLETE_EVENT, {
 		id: "full-extension-result",
@@ -120,6 +141,6 @@ test("full extension wiring keeps parent handlers alive across stage shutdown an
 		timestamp: Date.now(),
 	});
 	assert.equal(parent.messages.length, 1);
-	parent.shutdownHandlers[1]?.();
+	await parent.shutdown(1);
 	assert.equal(parent.events.count(SUBAGENT_COMPLETE_EVENT), 0);
 });
