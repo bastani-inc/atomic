@@ -58,45 +58,8 @@ export async function navigateTree(
 		throw new Error("No model available for summarization");
 	}
 
-	const targetEntry =
-		this.sessionManager.getEntry(targetId) ?? (await this.sessionManager.readSelectedEntry(targetId));
-	if (!targetEntry) {
-		throw new Error(`Entry ${targetId} not found`);
-	}
-
-	// Collect entries to summarize (from old leaf to common ancestor)
-	const beforeTree = this._extensionRunner.hasHandlers("session_before_tree");
-	const { entries: entriesToSummarize, commonAncestorId } =
-		!beforeTree && !options.summarize
-			? { entries: [], commonAncestorId: null }
-			: this.sessionManager.hasFullHistory()
-				? collectEntriesForBranchSummary(this.sessionManager, oldLeafId, targetId)
-				: await this.sessionManager.readAbandonedSegment(oldLeafId, targetId);
-
-	// Prepare event data - mutable so extensions can override
-	let customInstructions = options.customInstructions;
-	let replaceInstructions = options.replaceInstructions;
-	let label = options.label;
-
-	const preparation: TreePreparation = {
-		targetId,
-		oldLeafId,
-		commonAncestorId,
-		entriesToSummarize,
-		userWantsSummary: options.summarize ?? false,
-		customInstructions,
-		replaceInstructions,
-		label,
-	};
-
-	// Moving the leaf invalidates any session summary still in flight: it was generated from the
-	// branch we are leaving. Its anchor can survive the move — a `branch_summary` is not a
-	// conversation message, and navigating to an existing assistant message leaves the last
-	// message id unchanged — so the anchor check alone would let it persist against the new
-	// branch. Cancelling here is what the signal check before persistence keys off.
-	this.abortSessionSummary();
-
-	// Set up abort controller for summarization
+	// Reserve navigation before a tail-resumed session reads from storage: prompts must wait for the selected
+	// context, and another tree move must not take ownership while this one is loading it.
 	const abortController = new AbortController();
 	this._branchSummaryAbortController = abortController;
 	if (this._compactionReason === undefined) this._compactionReason = "branchSummary";
@@ -107,6 +70,44 @@ export async function navigateTree(
 	this._branchSummaryCompletion = branchSummaryCompletion;
 
 	try {
+		const targetEntry =
+			this.sessionManager.getEntry(targetId) ?? (await this.sessionManager.readSelectedEntry(targetId));
+		if (!targetEntry) {
+			throw new Error(`Entry ${targetId} not found`);
+		}
+
+		// Collect entries to summarize (from old leaf to common ancestor)
+		const beforeTree = this._extensionRunner.hasHandlers("session_before_tree");
+		const { entries: entriesToSummarize, commonAncestorId } =
+			!beforeTree && !options.summarize
+				? { entries: [], commonAncestorId: null }
+				: this.sessionManager.hasFullHistory()
+					? collectEntriesForBranchSummary(this.sessionManager, oldLeafId, targetId)
+					: await this.sessionManager.readAbandonedSegment(oldLeafId, targetId);
+
+		assertSessionOpen(this);
+		if (abortController.signal.aborted) return { cancelled: true, aborted: true };
+
+		// Prepare event data - mutable so extensions can override
+		let customInstructions = options.customInstructions;
+		let replaceInstructions = options.replaceInstructions;
+		let label = options.label;
+
+		const preparation: TreePreparation = {
+			targetId,
+			oldLeafId,
+			commonAncestorId,
+			entriesToSummarize,
+			userWantsSummary: options.summarize ?? false,
+			customInstructions,
+			replaceInstructions,
+			label,
+		};
+
+		// The last conversation message can survive a move, so invalidate the old session summary even when its
+		// anchor would still match after navigating.
+		this.abortSessionSummary();
+
 		let extensionSummary: { summary: string; details?: unknown } | undefined;
 		let fromExtension = false;
 

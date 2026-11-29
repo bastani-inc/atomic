@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Prompts submitted while tree navigation loads saved history now run on the selected branch instead of the branch being left.
 - Quitting while subagents are working now saves their progress without showing unnecessary errors.
 
 ## [0.10.21] - 2026-11-29

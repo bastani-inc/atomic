@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { fauxAssistantMessage } from "@bastani/atomic-ai/compat";
-import { afterEach, describe, it } from "vitest";
+import { afterEach, describe, it, vi } from "vitest";
 import type { AgentSessionInternalSurface } from "../../../src/core/agent-session-methods.js";
+import { SessionManager } from "../../../src/core/session-manager.js";
+import { openNodeSqliteDatabase } from "../../../src/core/storage/node-sqlite.js";
+import { SqlSessionStore } from "../../../src/core/storage/session/sql-session-store.js";
 import { assistantMsg, userMsg } from "../../utilities.js";
 import { createHarness, getMessageText, getUserTexts, type Harness } from "../harness.js";
 
@@ -170,6 +173,60 @@ describe("pi #9154: prompt during tree navigation", () => {
 			assert.equal((await harness.session.navigateTree(targetId)).cancelled, false);
 		},
 	);
+
+	it("runs a prompt on the selected branch even when navigation has to load it from storage (#5594)", async () => {
+		const database = await openNodeSqliteDatabase(":memory:");
+		const store = await SqlSessionStore.open(database);
+		const reading = deferred();
+		const releaseRead = deferred();
+		let harness: Harness | undefined;
+		try {
+			const original = await SessionManager.create(store, process.cwd());
+			const shared = await original.appendMessage(userMsg("shared prompt"));
+			const targetId = await original.appendMessage(assistantMsg("selected answer"));
+			await original.recordBranch(shared);
+			await original.appendMessage(assistantMsg("abandoned answer"));
+			const manager = await SessionManager.open(store, original.getSessionId(), undefined, { history: "tail" });
+			assert.equal(manager.getEntry(targetId), undefined, "the selected entry must be loaded from storage");
+			harness = await createHarness({ sessionManager: manager });
+			harness.setResponses([fauxAssistantMessage("answer to the new prompt")]);
+
+			const findEntrySeq = store.findEntrySeq.bind(store);
+			vi.spyOn(store, "findEntrySeq").mockImplementation(async (id, entryId) => {
+				if (entryId === targetId) {
+					reading.resolve();
+					await releaseRead.promise;
+				}
+				return findEntrySeq(id, entryId);
+			});
+			const navigation = harness.session.navigateTree(targetId);
+			await Promise.race([reading.promise, navigation.then(() => assert.fail("navigation never read storage"))]);
+			const held = deferred();
+			const prompt = harness.session.prompt("new prompt", {
+				source: "rpc",
+				preflightResult: (ok, disposition) => {
+					if (ok && disposition === "queued") held.resolve();
+				},
+			});
+			try {
+				// Once admitted behind navigation, the prompt needs the read to finish. Otherwise let the turn
+				// finish on the wrong branch before releasing the read, so the lost turn is deterministic.
+				await Promise.race([held.promise, prompt]);
+			} finally {
+				releaseRead.resolve();
+				await Promise.allSettled([navigation, prompt]);
+			}
+			assert.equal((await navigation).cancelled, false);
+			await prompt;
+			assert.deepEqual(getUserTexts(harness), ["shared prompt", "new prompt"]);
+			assert.equal(harness.session.getLastAssistantText(), "answer to the new prompt");
+		} finally {
+			releaseRead.resolve();
+			await harness?.cleanup();
+			await store.close();
+			await database.close();
+		}
+	});
 
 	it("allows a prompt from session_tree after the selected context is installed", async () => {
 		const errors: string[] = [];
