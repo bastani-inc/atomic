@@ -98,6 +98,8 @@ All work jobs wait for this short catalog-only job. It installs no dependencies 
 
 Transport and session tests use model inputs from `test/helpers/catalog-model-fixtures.ts`. Add only the entries a test needs to `test/fixtures/model-catalog.json`; do not refresh this fixture as part of catalog hydration. Tests of catalog generation should run the generator on fixed upstream inputs. Tests that need the generated catalog should use an untyped lookup such as `builtinModels().getModel(provider, id)` and skip with a reason if the upstream entry is absent. The CI contract rejects typed lookups of literal IDs, since removing one upstream should not break typecheck.
 
+The [Qwen Token Plan catalog drift](../.github/workflows/qwen-token-plan-catalog.yml) workflow compares the pinned reasoning-effort cases against models.dev weekly and opens an issue if they differ. It does not gate pull requests or releases. Review the provider's API or documentation before changing the fixture.
+
 ### Warming the release toolchain caches
 
 `release-linux-cache` warms npm downloads and verified Zig tarballs. `release-windows-cache` warms Windows npm downloads. `msvc-crt` runs after the Linux warmer because both jobs write to the Linux x64 volume. The macOS warmer's `dependencies` job caches downloads for arm64 and x64. Warmers do not publish releases.

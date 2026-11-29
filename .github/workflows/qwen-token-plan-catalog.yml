@@ -1,0 +1,53 @@
+name: Qwen Token Plan catalog drift
+
+# Advisory only. The required test suite uses a pinned fixture for reasoning effort.
+on:
+  schedule:
+    - cron: "37 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qwen-token-plan-catalog
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          lfs: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - name: Check models.dev against the pinned effort cases
+        run: node packages/ai/scripts/check-qwen-token-plan-drift.ts > "$RUNNER_TEMP/qwen-catalog-drift.md"
+      - name: Report drift in a GitHub issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/qwen-catalog-drift.md"
+          if [[ ! -s "$report" ]]; then exit 0; fi
+          title="Review upstream Qwen Token Plan reasoning effort changes"
+          {
+            printf 'The live models.dev catalog disagrees with the pinned Qwen Token Plan reasoning cases.\n\n'
+            cat "$report"
+            printf '\nVerify the provider documentation or API before updating the fixture or adding an override.\n\n'
+            printf 'Workflow run: %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+          } >> "$GITHUB_STEP_SUMMARY"
+          existing=$(gh issue list --state open --search '"Review upstream Qwen Token Plan reasoning effort changes" in:title' \
+            --json title --jq '.[].title')
+          if ! grep -Fxq "$title" <<< "$existing"; then
+            gh issue create --title "$title" --body-file "$GITHUB_STEP_SUMMARY"
+          fi
