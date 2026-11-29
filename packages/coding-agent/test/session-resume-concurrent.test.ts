@@ -13,13 +13,19 @@ import type { AddressInfo } from "node:net";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "vitest";
+import { type PtyProgram, startPtyProgram } from "../../../test/helpers/pty-program.js";
+import { bunExecutable } from "../../../test/helpers/runtime.js";
 import { parseArgs } from "../src/cli/args.ts";
+import { createAgentSession } from "../src/core/sdk.js";
+import { isSessionLoadEvent } from "../src/core/session-load-events.js";
 import { SessionAlreadyOpenError, SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.ts";
 import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.ts";
 import { openCliSession } from "../src/main-session.ts";
-import { bunExecutable, cliPath } from "./cli-test-helpers.ts";
+import { RpcClient } from "../src/modes/rpc/rpc-client.js";
+import type { RpcSessionLoadEvent } from "../src/modes/rpc/rpc-types.js";
+import { cliPath } from "./cli-test-helpers.ts";
 
 /** Real Bun CLI processes transpile the CLI graph before they open the session; several start at once. */
 const TEST_TIMEOUT_MS = 240_000;
@@ -27,6 +33,8 @@ const TEST_TIMEOUT_MS = 240_000;
 const HUNG_AFTER_MS = 150_000;
 /** The exit code of a resume refused because another live process holds the session. */
 const SESSION_HELD_EXIT_CODE = 75;
+/** A real TUI starts its own engine and may need a cold Bun transpilation on a loaded CI runner. */
+const TUI_STEP_TIMEOUT_MS = 60_000;
 
 let server: Server | undefined;
 let root: string;
@@ -249,7 +257,189 @@ async function writeElsewhere(sessionId: string): Promise<void> {
 	}
 }
 
+function rpcClient(): RpcClient {
+	return new RpcClient({
+		cliPath,
+		cwd,
+		runtimeExecutable: bunExecutable(),
+		env: { ATOMIC_CODING_AGENT_DIR: agentDir, ATOMIC_OFFLINE: "1", ATOMIC_SKIP_VERSION_CHECK: "1" },
+		args: ["--session-store", storePath, "--no-extensions", "--no-tools"],
+	});
+}
+
+function interactive(): PtyProgram {
+	return startPtyProgram({
+		executable: bunExecutable(),
+		args: [
+			cliPath,
+			"--no-extensions",
+			"--no-skills",
+			"--no-prompt-templates",
+			"--no-themes",
+			"--no-tools",
+			"--session-store",
+			storePath,
+		],
+		cwd,
+		env: {
+			ATOMIC_CODING_AGENT_DIR: agentDir,
+			ATOMIC_OFFLINE: "1",
+			ATOMIC_SKIP_VERSION_CHECK: "1",
+			ATOMIC_INTERCOM_GROUP: "",
+			PI_INTERCOM_GROUP: "",
+		},
+		timeoutMs: HUNG_AFTER_MS,
+		cols: 155,
+		rows: 46,
+	});
+}
+
 describe("concurrent resumes of one session (#5135)", () => {
+	test(
+		"an isolated TUI resume blocks a second TUI and CLI until it switches away (#5135)",
+		async () => {
+			const target = await recordedSession();
+			releaseAnswers();
+			const first = interactive();
+			const second = interactive();
+			const screenContains = (text: string) => (screen: string) => screen.includes(text);
+			try {
+				await Promise.all(
+					[first, second].map((tui) =>
+						tui.waitForScreen(screenContains("local-model"), TUI_STEP_TIMEOUT_MS, "the active model"),
+					),
+				);
+				first.write(`/resume ${target}\r`);
+				await first.waitForScreen(screenContains("Resumed session"), TUI_STEP_TIMEOUT_MS, "a completed resume");
+
+				const refused = await resume(target).result;
+				assert.equal(refused.code, SESSION_HELD_EXIT_CODE, refused.stderr);
+				second.write(`/resume ${target}\r`);
+				await second.waitForScreen(
+					screenContains(`Session ${target} is already open`),
+					TUI_STEP_TIMEOUT_MS,
+					"the claim refusal",
+				);
+				assert.doesNotMatch(second.screen(), /earlier work/, "the refused TUI still shows its original session");
+
+				first.write("/new\r");
+				await first.waitForScreen(
+					screenContains("New session started"),
+					TUI_STEP_TIMEOUT_MS,
+					"a new active session",
+				);
+				const after = await resume(target).result;
+				assert.equal(after.code, 0, after.stderr);
+				assert.match(after.stdout, /answered/);
+				first.write("/quit\r");
+				second.write("/quit\r");
+				assert.deepEqual(
+					(await Promise.all([first.exited, second.exited])).map((exit) => exit.exitCode),
+					[0, 0],
+				);
+			} finally {
+				first.kill();
+				second.kill();
+				await Promise.all([first.exited, second.exited]);
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	test(
+		"RPC and SDK refuse a CLI-held session without replacing the active session (#5135)",
+		async () => {
+			const target = await recordedSession();
+			const client = rpcClient();
+			const holder = resume(target);
+			const loadEvents: RpcSessionLoadEvent[] = [];
+			const unsubscribe = client.onEvent((event) => {
+				if (isSessionLoadEvent(event) && event.target === target) loadEvents.push(event);
+			});
+			try {
+				await client.start();
+				const current = (await client.getState()).sessionId;
+				await Promise.race([requestArrived.promise, holder.result.then((result) => assert.fail(result.stderr))]);
+				const message = `Session ${target} is already open in process ${holder.child.pid} on ${hostname()}. Nothing was changed. Close it there or wait for that process to exit, then resume again.`;
+				await assert.rejects(client.switchSession(target), {
+					name: "SessionAlreadyOpenError",
+					exitCode: SESSION_HELD_EXIT_CODE,
+					message,
+				});
+				const [started, ...remaining] = loadEvents;
+				assert.equal(started?.type, "session_load_started");
+				assert.ok(started.id && started.loadId);
+				assert.deepEqual(
+					remaining.filter((event) => event.type !== "session_load_progress"),
+					[{ type: "session_load_failed", id: started.id, loadId: started.loadId, target, message }],
+				);
+				assert.equal((await client.getState()).sessionId, current);
+
+				const database = await openNodeSqliteDatabase(storePath);
+				const store = await SqlSessionStore.open(database);
+				try {
+					const sessionManager = await SessionManager.open(store, target);
+					await assert.rejects(async () => {
+						const { session } = await createAgentSession({ cwd, agentDir, sessionManager });
+						await session.dispose();
+					}, SessionAlreadyOpenError);
+				} finally {
+					await store.close();
+					await database.close();
+				}
+			} finally {
+				unsubscribe();
+				releaseAnswers();
+				await Promise.all([client.stop(), holder.result]);
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	test(
+		"RPC switch, fork, and new hold their session against CLI resume until switch-away or close (#5135)",
+		async () => {
+			const target = await recordedSession();
+			const client = rpcClient();
+			const assertHeld = async (sessionId: string) => {
+				const refused = await resume(sessionId).result;
+				assert.equal(refused.code, SESSION_HELD_EXIT_CODE, refused.stderr);
+				assert.ok(refused.stderr.includes(`Session ${sessionId} is already open in process `), refused.stderr);
+			};
+			const assertReleased = async (sessionId: string) => {
+				const resumed = await resume(sessionId).result;
+				assert.equal(resumed.code, 0, resumed.stderr);
+				assert.match(resumed.stdout, /answered/);
+			};
+			releaseAnswers();
+			try {
+				await client.start();
+				const initial = (await client.getState()).sessionId;
+				await assertHeld(initial);
+				assert.equal((await client.switchSession(target)).cancelled, false);
+				await assertHeld(target);
+				// Reloading the same id must not release the claim between two live instances.
+				assert.equal((await client.switchSession(target)).cancelled, false);
+				await assertHeld(target);
+				assert.equal((await client.clone()).cancelled, false);
+				const forked = (await client.getState()).sessionId;
+				assert.notEqual(forked, target);
+				await assertHeld(forked);
+				await assertReleased(target);
+				assert.equal((await client.newSession()).cancelled, false);
+				const fresh = (await client.getState()).sessionId;
+				assert.notEqual(fresh, forked);
+				await assertHeld(fresh);
+				await assertReleased(forked);
+				await client.stop();
+				await assertReleased(fresh);
+			} finally {
+				await client.stop();
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
+
 	test(
 		"an append conflict in the middle of a run ends it with a handled error (#5135)",
 		async () => {
@@ -366,30 +556,41 @@ describe("a resume with its own claims that opens a session another process is a
 
 describe("the claim a CLI resume takes (#5135)", () => {
 	const claimFile = (sessionId: string) => join(agentDir, "session-claims", `${sessionId}.json`);
-	const open = (args: string[], claim?: boolean) =>
+	const open = (args: string[], hostClaimPid?: number) =>
 		openCliSession(parseArgs(args), cwd, SettingsManager.inMemory(), {
 			agentDir,
 			sessionStorage: { kind: "sqlite", path: storePath },
 			trusted: () => false,
-			...(claim === undefined ? {} : { claim }),
+			hostClaimPid,
 		});
 	const closeOpened = async (opened: Awaited<ReturnType<typeof open>>) => {
 		assert.notEqual(opened, "cancelled");
-		if (opened !== "cancelled") await opened.sessionManager.getSessionStore().close();
+		if (opened !== "cancelled") {
+			await opened.releaseClaim();
+			await opened.sessionManager.getSessionStore().close();
+		}
 	};
 
 	test("--session claims the session it resumes for this process (#5135)", async () => {
 		const sessionId = await recordedSession();
-		await closeOpened(await open(["--session", sessionId]));
-		assert.equal(JSON.parse(readFileSync(claimFile(sessionId), "utf8")).pid, process.pid);
+		const opened = await open(["--session", sessionId]);
+		try {
+			assert.equal(JSON.parse(readFileSync(claimFile(sessionId), "utf8")).pid, process.pid);
+		} finally {
+			await closeOpened(opened);
+		}
 	});
 
-	test("a new session claims nothing (#5135)", async () => {
+	test("a new startup session is reserved until it opens or startup releases it (#5135)", async () => {
 		const opened = await open([]);
 		assert.notEqual(opened, "cancelled");
 		if (opened === "cancelled") return;
 		const sessionId = opened.sessionManager.getSessionId();
-		await closeOpened(opened);
+		try {
+			assert.equal(JSON.parse(readFileSync(claimFile(sessionId), "utf8")).pid, process.pid);
+		} finally {
+			await closeOpened(opened);
+		}
 		assert.equal(existsSync(claimFile(sessionId)), false);
 	});
 
@@ -401,7 +602,7 @@ describe("the claim a CLI resume takes (#5135)", () => {
 			mkdirSync(join(agentDir, "session-claims"), { recursive: true });
 			writeFileSync(claimFile(sessionId), JSON.stringify({ token: "host", pid: host.pid, host: hostname() }));
 			await assert.rejects(open(["--session", sessionId]), SessionAlreadyOpenError);
-			await closeOpened(await open(["--session", sessionId], false));
+			await closeOpened(await open(["--session", sessionId], host.pid));
 			assert.equal(JSON.parse(readFileSync(claimFile(sessionId), "utf8")).pid, host.pid);
 		} finally {
 			host.kill("SIGKILL");

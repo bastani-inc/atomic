@@ -64,6 +64,7 @@ export { OAuthLoginTransactionError } from "./core/oauth-login.ts";
 export * from "./core/resume/index.ts";
 export { attachSessionClaim, claimSession, prepareSessionClaim } from "./core/session-claims.js";
 export { SessionWorkUnsettledError } from "./core/session-lifecycle-work.ts";
+export { type SessionLoadEvent, subscribeToSessionLoads } from "./core/session-load-events.js";
 export type { UsageEntry } from "./core/session-manager.ts";
 export { resolveSessionStore, type SessionStorageOptions } from "./core/session-storage.js";
 export {
@@ -1340,6 +1341,7 @@ export {
 	type RpcExtensionUIRequest,
 	type RpcExtensionUIResponse,
 	type RpcResponse,
+	type RpcSessionLoadEvent,
 	type RpcSessionState,
 	runPrintMode,
 	runRpcMode,

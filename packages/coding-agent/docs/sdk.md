@@ -396,6 +396,8 @@ console.log(result.form, result.history?.boundaryEntry);
 
 ### Replacing and rehydrating sessions
 
+If people wait for sessions to open in your app, [show your own loading indicator](/sessions#show-your-own-loading-indicator) with the events from `runtime.subscribe()`.
+
 Use `createAgentSessionRuntime()` and `AgentSessionRuntime` when your host needs session replacement (`newSession()`, `switchSession()`, `fork()`, clone via `fork(entryId, { position: "at" })`, `importFromJsonl()`) with rebuilt working-directory services:
 
 ```typescript

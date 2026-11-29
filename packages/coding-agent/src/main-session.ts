@@ -20,7 +20,7 @@ import {
 	type ResumeNotice,
 	sessionResumeOptions,
 } from "./core/resume/session-resume.ts";
-import { claimSession, prepareSessionClaim } from "./core/session-claims.js";
+import { acquireLiveSessionClaim } from "./core/session-claims.js";
 import {
 	formatMissingSessionCwdPrompt,
 	getMissingSessionCwdOptions,
@@ -29,8 +29,10 @@ import {
 } from "./core/session-cwd.ts";
 import { withHistoryLoadObserver } from "./core/session-history-progress.js";
 import { ownedSessionManagerStores } from "./core/session-lifecycle-work.ts";
+import { historyLoadingMessage, type SessionLoadPhase } from "./core/session-load-events.js";
 import { assertValidSessionId, SessionManager } from "./core/session-manager.ts";
 import { classifiedWorkflowMetadata } from "./core/session-manager-classification.ts";
+import { createSessionId } from "./core/session-manager-validation.ts";
 import { assertSessionNotOpenElsewhere } from "./core/session-open-markers.js";
 import {
 	resolveSessionStore,
@@ -44,6 +46,7 @@ import {
 } from "./core/session-worktree-snapshots.ts";
 import type { DefaultProjectTrust, SettingsManager } from "./core/settings-manager.ts";
 import { type StorageSelection, storageSelectionKey } from "./core/storage/provider.js";
+import { MemorySessionStore } from "./core/storage/session/memory-session-store.js";
 import { describeSessionParentRepairs } from "./core/storage/session/parent-links.js";
 import { findMostRecentResumable } from "./core/storage/session/session-summary.js";
 import type { SessionStore } from "./core/storage/session/types.js";
@@ -278,13 +281,28 @@ export function validateSessionIdFlags(parsed: Args): void {
 		process.exit(1);
 	}
 }
+
+type ReserveCliSession = (sessionId: string, store: SessionStore) => Promise<void>;
+
+type SessionOpeningProgress = Omit<StartupProgress, "phase"> & {
+	phase: SessionLoadPhase;
+	readonly beforeExit?: (failure?: string) => Promise<void>;
+};
+
+async function exitOpeningSession(progress: SessionOpeningProgress | undefined, failure?: string): Promise<never> {
+	if (progress?.beforeExit) await progress.beforeExit(failure);
+	process.exit(failure === undefined ? 0 : 1);
+}
+
 async function forkSessionOrExit(
 	sourceId: string,
 	cwd: string,
 	store: SessionStore,
-	sessionId?: string,
-	progress?: StartupProgress,
+	sessionId = createSessionId(),
+	progress?: SessionOpeningProgress,
+	reserve?: ReserveCliSession,
 ): Promise<SessionManager> {
+	await reserve?.(sessionId, store);
 	try {
 		const source = await SessionManager.open(store, sourceId);
 		return await source.forkTo(cwd, store, { id: sessionId });
@@ -292,29 +310,37 @@ async function forkSessionOrExit(
 		progress?.pause();
 		const message = error instanceof Error ? error.message : String(error);
 		console.error(chalk.red(`Error: ${message}`));
-		process.exit(1);
+		return exitOpeningSession(progress, message);
 	}
 }
 
 async function openSessionOrExit(
 	sessionId: string,
 	store: SessionStore,
-	progress?: StartupProgress,
+	progress?: SessionOpeningProgress,
+	reserve?: ReserveCliSession,
 ): Promise<SessionManager> {
+	await reserve?.(sessionId, store);
 	try {
 		return await SessionManager.open(store, sessionId, undefined, { history: "tail" });
 	} catch (error) {
 		progress?.pause();
 		const message = error instanceof Error ? error.message : String(error);
 		console.error(chalk.red(`Error: ${message}`));
-		process.exit(1);
+		return exitOpeningSession(progress, message);
 	}
 }
 
 const initialStorageKeys = new WeakMap<SessionManager, string>();
 const provisionalSessions = new WeakSet<SessionManager>();
 
-async function createProvisionalSession(store: SessionStore, cwd: string, id?: string): Promise<SessionManager> {
+async function createProvisionalSession(
+	store: SessionStore,
+	cwd: string,
+	id = createSessionId(),
+	reserve?: ReserveCliSession,
+): Promise<SessionManager> {
+	await reserve?.(id, store);
 	const manager = await SessionManager.create(store, cwd, { id });
 	provisionalSessions.add(manager);
 	return manager;
@@ -391,7 +417,8 @@ export async function createSessionManager(
 		agentDir: string;
 		timeoutMs: number;
 	},
-	progress?: StartupProgress,
+	progress?: SessionOpeningProgress,
+	reserve?: ReserveCliSession,
 ): Promise<SessionManager> {
 	validateImportFlags(parsed);
 	const store = probe
@@ -405,7 +432,7 @@ export async function createSessionManager(
 				sessionPrefix: parsed.sessionPrefix,
 			});
 	try {
-		const manager = await createSessionManagerWithStore(parsed, cwd, settingsManager, store, progress);
+		const manager = await createSessionManagerWithStore(parsed, cwd, settingsManager, store, progress, reserve);
 		if (store !== sessionStore) ownedSessionManagerStores.set(manager, store);
 		const selection = await selectSessionStorageWithSettingsAsync(cwd, {
 			sessionStore,
@@ -418,7 +445,7 @@ export async function createSessionManager(
 		if (!("load" in selection)) initialStorageKeys.set(manager, storageSelectionKey(selection, getAgentDir()));
 		return manager;
 	} catch (error) {
-		if (store !== sessionStore) await store.close();
+		if (store !== sessionStore) await closeStoreAfter(store, error);
 		throw error;
 	}
 }
@@ -428,23 +455,31 @@ async function createSessionManagerWithStore(
 	cwd: string,
 	settingsManager: SettingsManager,
 	store: SessionStore,
-	progress?: StartupProgress,
+	progress?: SessionOpeningProgress,
+	reserve?: ReserveCliSession,
 ): Promise<SessionManager> {
 	if (parsed.import !== undefined) {
-		const manager = await SessionManager.importFromJsonl(resolvePath(parsed.import, cwd), cwd, store);
+		const manager = await SessionManager.importFromJsonl(
+			resolvePath(parsed.import, cwd),
+			cwd,
+			store,
+			(id) => reserve?.(id, store) ?? Promise.resolve(),
+		);
 		const summary = describeSessionParentRepairs(manager.getImportRepairs());
 		if (summary !== undefined && !isInteractiveEngineChild()) console.error(summary);
 		return manager;
 	}
-	if (parsed.noSession) return createProvisionalSession(store, cwd, parsed.sessionId);
+	if (parsed.noSession) return createProvisionalSession(store, cwd, parsed.sessionId, reserve);
 
 	if (parsed.fork !== undefined) {
 		if (parsed.sessionId !== undefined) {
+			await reserve?.(parsed.sessionId, store);
 			const existingTarget = await findLocalSessionByExactId(parsed.sessionId, cwd, store);
 			if (existingTarget) {
 				progress?.pause();
-				console.error(chalk.red(`Session already exists with id '${parsed.sessionId}'`));
-				process.exit(1);
+				const message = `Session already exists with id '${parsed.sessionId}'`;
+				console.error(chalk.red(message));
+				return exitOpeningSession(progress, message);
 			}
 		}
 
@@ -453,17 +488,17 @@ async function createSessionManagerWithStore(
 		switch (resolved.type) {
 			case "local":
 			case "global":
-				return forkSessionOrExit(resolved.id, cwd, store, parsed.sessionId, progress);
+				return forkSessionOrExit(resolved.id, cwd, store, parsed.sessionId, progress, reserve);
 			case "error":
+			case "not_found": {
+				const message =
+					resolved.type === "error"
+						? resolved.message
+						: resumeNotFoundError(resolved.arg, store.descriptor).message;
 				progress?.pause();
-				console.error(chalk.red(`Error: ${resolved.message}`));
-				process.exit(1);
-				throw new Error("unreachable");
-
-			case "not_found":
-				progress?.pause();
-				console.error(chalk.red(`Error: ${resumeNotFoundError(resolved.arg, store.descriptor).message}`));
-				process.exit(1);
+				console.error(chalk.red(`Error: ${message}`));
+				return exitOpeningSession(progress, message);
+			}
 		}
 	}
 
@@ -472,10 +507,10 @@ async function createSessionManagerWithStore(
 
 		switch (resolved.type) {
 			case "local":
-				return openSessionOrExit(resolved.id, store, progress);
+				return openSessionOrExit(resolved.id, store, progress, reserve);
 
 			case "global": {
-				const opened = await openSessionOrExit(resolved.id, store, progress);
+				const opened = await openSessionOrExit(resolved.id, store, progress, reserve);
 				if (
 					!existsSync(resolved.cwd) ||
 					sessionManagerContinuesIn(opened, cwd) ||
@@ -488,21 +523,21 @@ async function createSessionManagerWithStore(
 				const shouldFork = await confirmStartupQuestion("Fork this session into current directory?");
 				if (!shouldFork) {
 					console.log(chalk.dim("Aborted."));
-					process.exit(0);
+					return exitOpeningSession(progress);
 				}
 				progress?.phase("Forking saved session");
-				return forkSessionOrExit(resolved.id, cwd, store, undefined, progress);
+				return forkSessionOrExit(resolved.id, cwd, store, undefined, progress, reserve);
 			}
 			case "error":
+			case "not_found": {
+				const message =
+					resolved.type === "error"
+						? resolved.message
+						: resumeNotFoundError(resolved.arg, store.descriptor).message;
 				progress?.pause();
-				console.error(chalk.red(`Error: ${resolved.message}`));
-				process.exit(1);
-				throw new Error("unreachable");
-
-			case "not_found":
-				progress?.pause();
-				console.error(chalk.red(`Error: ${resumeNotFoundError(resolved.arg, store.descriptor).message}`));
-				process.exit(1);
+				console.error(chalk.red(`Error: ${message}`));
+				return exitOpeningSession(progress, message);
+			}
 		}
 	}
 
@@ -519,10 +554,10 @@ async function createSessionManagerWithStore(
 			);
 			if (selected === null) {
 				console.log(chalk.dim("No session selected"));
-				process.exit(0);
+				return exitOpeningSession(progress);
 			}
 			progress?.phase("Reading saved history");
-			return openSessionOrExit(selected.id, store, progress);
+			return openSessionOrExit(selected.id, store, progress, reserve);
 		} finally {
 			stopThemeWatcher();
 		}
@@ -530,21 +565,21 @@ async function createSessionManagerWithStore(
 
 	if (parsed.continue) {
 		const recent = await findMostRecentResumable(store, { cwd: resolvePath(cwd) });
-		return recent
-			? SessionManager.open(store, recent.id, undefined, { history: "tail" })
-			: createProvisionalSession(store, cwd);
+		if (recent === undefined) return createProvisionalSession(store, cwd, undefined, reserve);
+		await reserve?.(recent.id, store);
+		return SessionManager.open(store, recent.id, undefined, { history: "tail" });
 	}
 
 	if (parsed.sessionId !== undefined) {
 		const existingSession = await findLocalSessionByExactId(parsed.sessionId, cwd, store);
 		if (existingSession) {
-			return openSessionOrExit(existingSession.id, store, progress);
+			return openSessionOrExit(existingSession.id, store, progress, reserve);
 		}
 		progress?.pause();
 		console.error(chalk.yellow(`No session found with id '${parsed.sessionId}'; creating a new session.`));
 	}
 
-	return createProvisionalSession(store, cwd, parsed.sessionId);
+	return createProvisionalSession(store, cwd, parsed.sessionId, reserve);
 }
 
 async function promptStartupSelector(
@@ -583,6 +618,7 @@ export async function openSessionInCurrentCwdOrExit(
 	issue: SessionCwdIssue,
 	choice: MissingSessionCwdChoice | undefined,
 	progress?: StartupProgress,
+	reserve?: ReserveCliSession,
 ): Promise<SessionManager> {
 	switch (choice) {
 		case "continue":
@@ -590,7 +626,7 @@ export async function openSessionInCurrentCwdOrExit(
 				history: "tail",
 			});
 		case "fork":
-			return forkIntoCurrentCwd(sessionManager, issue.fallbackCwd, progress);
+			return forkIntoCurrentCwd(sessionManager, issue.fallbackCwd, progress, reserve);
 		case undefined:
 			process.exit(0);
 	}
@@ -600,6 +636,7 @@ async function forkIntoCurrentCwd(
 	sessionManager: SessionManager,
 	cwd: string,
 	progress?: StartupProgress,
+	reserve?: ReserveCliSession,
 ): Promise<SessionManager> {
 	const forked = await forkSessionOrExit(
 		sessionManager.getSessionId(),
@@ -607,6 +644,7 @@ async function forkIntoCurrentCwd(
 		sessionManager.getSessionStore(),
 		undefined,
 		progress,
+		reserve,
 	);
 	const store = ownedSessionManagerStores.get(sessionManager);
 	if (store !== undefined) ownedSessionManagerStores.set(forked, store);
@@ -704,30 +742,29 @@ export interface OpenCliSessionOptions {
 	 */
 	readonly interactive?: boolean;
 	/** Shows the slow steps of opening and preparing the session; told `done()` once the session is ready. */
-	readonly progress?: StartupProgress;
+	readonly progress?: SessionOpeningProgress;
 	/** Restored worktrees whose blueprint build waits for the session's own trust decision (#5693). */
 	readonly trustDecidedLater?: PrepareSessionResumeOptions["trustDecidedLater"];
 	/** Entries from which a history is announced before it loads. Default {@link EAGER_HISTORY_ENTRIES}. */
 	readonly eagerHistoryEntries?: number;
-	/**
-	 * Whether a resume claims its session before it writes or restores anything (#5135). Default true; false in the
-	 * interactive engine child, whose host claimed the session.
-	 */
-	readonly claim?: boolean;
+	/** The isolated engine can open a session already claimed by the host that is starting it. */
+	readonly hostClaimPid?: number;
 }
 
 export interface OpenedCliSession {
 	readonly sessionManager: SessionManager;
 	readonly notices: readonly ResumeNotice[];
+	/** Hold until an AgentSession takes over, or release if startup fails. */
+	readonly releaseClaim: () => Promise<void>;
+	readonly reserveClaim: ReserveCliSession;
 }
 
 /**
- * Opens the session the CLI flags select and, for a resume, prepares its checkout on this machine. A resume
- * (`--session`, `--resume`, `--continue`) first checks its storage preconditions, and a lookup that cannot reach the
- * storage fails as {@link ResumeCatalogUnavailableError}. A resume claims the session it opens before it writes to it
- * or restores its checkouts, and fails as {@link SessionAlreadyOpenError}, having changed nothing, when another live
- * process holds it (#5135). Returns "cancelled" when the user cancels at a prompt. When it fails or is cancelled after
- * opening the session store it selected, that store is closed again, and the claim released.
+ * Opens the session the CLI flags select and, for a resume, prepares its checkout on this machine. A resume first
+ * checks storage preconditions; a lookup that cannot reach storage fails as {@link ResumeCatalogUnavailableError}.
+ * Persisted sessions are claimed before writing or restoring their checkouts. When another process holds the claim,
+ * startup fails as {@link SessionAlreadyOpenError}, having changed nothing (#5135). On failure or cancellation the
+ * claim is released and any store opened here is closed.
  */
 export async function openCliSession(
 	parsed: Args,
@@ -744,6 +781,7 @@ export async function openCliSession(
 	else if (parsed.fork !== undefined) progress?.phase("Forking saved session");
 	else if (parsed.import !== undefined) progress?.phase("Importing saved session");
 	else if (resuming || parsed.sessionId !== undefined) progress?.phase("Reading session history");
+	else if (progress?.beforeExit) progress.phase("Starting session");
 	if (selection !== undefined) {
 		await checkResumeStoragePreconditions(
 			"cli",
@@ -759,36 +797,47 @@ export async function openCliSession(
 		selection?.kind === "adapter"
 			? { selection, agentDir: options.agentDir, timeoutMs: options.catalogTimeoutMs ?? RESUME_CATALOG_TIMEOUT_MS }
 			: undefined;
+	let reservedId: string | undefined;
+	let releaseClaim: (() => Promise<void>) | undefined;
+	const reserveClaim: ReserveCliSession = async (sessionId, store) => {
+		if (store instanceof MemorySessionStore || reservedId === sessionId) return;
+		const release = await acquireLiveSessionClaim(sessionId, {
+			agentDir: options.agentDir,
+			hostPid: options.hostClaimPid,
+		});
+		await releaseClaim?.();
+		releaseClaim = release;
+		reservedId = sessionId;
+	};
 	const open = () =>
-		createSessionManager(parsed, cwd, undefined, settingsManager, options.sessionStorage, probe, progress);
+		createSessionManager(
+			parsed,
+			cwd,
+			undefined,
+			settingsManager,
+			options.sessionStorage,
+			probe,
+			progress,
+			reserveClaim,
+		);
 	const sessionManager = await (progress !== undefined &&
-	(resuming || parsed.fork !== undefined || parsed.sessionId !== undefined)
+	(resuming || parsed.fork !== undefined || parsed.sessionId !== undefined || parsed.import !== undefined)
 		? withHistoryLoadObserver((entries) => {
-				if (entries >= (options.eagerHistoryEntries ?? EAGER_HISTORY_ENTRIES)) {
-					progress.phase(`Reading ${entries.toLocaleString()} history entries`);
+				if (progress.beforeExit || entries >= (options.eagerHistoryEntries ?? EAGER_HISTORY_ENTRIES)) {
+					progress.phase(historyLoadingMessage(entries), entries);
 				}
 			}, open)
 		: open()
-	).catch((error: unknown) => {
+	).catch(async (error: unknown) => {
 		progress?.done();
+		await releaseClaim?.();
 		throw resuming ? resumeLookupError(error, "session", parsed.session ?? null) : error;
 	});
 	const owned = options.sessionStorage === undefined || !("load" in options.sessionStorage);
-	let releaseClaim: (() => void) | undefined;
-	const release = (failure?: unknown) => {
-		releaseClaim?.();
-		return owned ? closeStoreAfter(sessionManager.getSessionStore(), failure) : undefined;
+	const release = async (failure?: unknown) => {
+		await releaseClaim?.();
+		if (owned) await closeStoreAfter(sessionManager.getSessionStore(), failure);
 	};
-	if (resuming && options.claim !== false && sessionManager.isPersisted()) {
-		try {
-			await prepareSessionClaim(sessionManager.getSessionId(), { agentDir: options.agentDir });
-			releaseClaim = claimSession(sessionManager.getSessionId(), { agentDir: options.agentDir });
-		} catch (error) {
-			options.progress?.done();
-			await release(error);
-			throw error;
-		}
-	}
 	const choose = options.chooseDirtyCheckout;
 	const prepared = await prepareSessionResume(sessionManager, {
 		...sessionResumeOptions("cli", cwd, options.agentDir, settingsManager, options.trusted, options.interactive),
@@ -817,6 +866,10 @@ export async function openCliSession(
 	return {
 		sessionManager: prepared.sessionManager,
 		notices: [...prepared.notices, ...parentHistoryNotices(prepared.sessionManager)],
+		reserveClaim,
+		releaseClaim: async () => {
+			await releaseClaim?.();
+		},
 	};
 }
 

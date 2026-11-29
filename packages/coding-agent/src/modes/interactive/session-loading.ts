@@ -1,5 +1,5 @@
 import { Container, type TUI } from "@bastani/atomic-tui";
-import { withHistoryLoadObserver } from "../../core/session-history-progress.js";
+import { observeSessionLoadHistory } from "../../core/session-load-events.js";
 import { SessionLoadingStatus } from "./components/session-loading-status.js";
 import type { InteractiveModeBase } from "./interactive-mode-base.ts";
 
@@ -39,17 +39,14 @@ export function withSessionLoading<T>(
 	const status = new SessionLoadingStatus(() => mode.ui.requestRender(), label);
 	dock.addChild(status);
 	status.begin();
-	return withHistoryLoadObserver(
-		(entries) => status.phase(`Reading ${entries.toLocaleString()} history entries`),
-		async () => {
-			try {
-				return await run(status.phase);
-			} finally {
-				status.done();
-				dock.removeChild(status);
-			}
-		},
-	);
+	return observeSessionLoadHistory(status.phase, async () => {
+		try {
+			return await run(status.phase);
+		} finally {
+			status.done();
+			dock.removeChild(status);
+		}
+	});
 }
 
 export function stopSessionLoading(mode: object): void {

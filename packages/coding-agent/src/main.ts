@@ -43,7 +43,7 @@ import { limitMandatoryIntercomToTool } from "./core/mandatory-resource-loader.t
 import { formatModelLabel } from "./core/model-label.ts";
 import { INTERACTIVE_MODEL_REFRESH_TIMEOUT_MS } from "./core/model-refresh-timeout.ts";
 import { findInitialModel, resolveModelScopeWithDiagnostics, uncachedCopilotModelHint } from "./core/model-resolver.ts";
-import { restoreStdout, takeOverStdout, writeRawStdout } from "./core/output-guard.ts";
+import { flushRawStdout, restoreStdout, takeOverStdout, writeRawStdout } from "./core/output-guard.ts";
 import { registerHostStoragePackages } from "./core/package-manager-storage-adapters.js";
 import { formatBorrowedExtensionSourceTrustPrompt, resolveProjectTrusted } from "./core/project-trust.ts";
 import { engineExtensionsCanDecide, extensionsCanDecideProjectTrust } from "./core/project-trust-electorate.js";
@@ -59,6 +59,7 @@ import { recordResumeTimings } from "./core/resume/timings.ts";
 import { findMissingSessionCwdIssue, MissingSessionCwdError } from "./core/session-cwd.ts";
 import { sessionLifecycleCreation } from "./core/session-lifecycle-scope.ts";
 import { ownedSessionManagerStores, ownedSessionStores, sessionLifetime } from "./core/session-lifecycle-work.ts";
+import { startSessionLoad } from "./core/session-load-events.js";
 import type { SessionManager } from "./core/session-manager.ts";
 import { SESSION_ALREADY_OPEN_EXIT_CODE, SessionAlreadyOpenError } from "./core/session-manager-errors.js";
 import {
@@ -104,6 +105,7 @@ import { type EarlyInputCapture, startEarlyInputCapture } from "./main-early-inp
 import { applyCliRuntimeApiKey } from "./main-runtime-api-key.ts";
 import {
 	createResumeProgress,
+	type OpenedCliSession,
 	openCliSession,
 	openSessionInCurrentCwdOrExit,
 	promptForDirtyCheckout,
@@ -1360,15 +1362,32 @@ export async function main(argv: string[], options?: MainOptions) {
 		return false;
 	};
 	let sessionManager: SessionManager;
+	let startupClaim: Pick<OpenedCliSession, "releaseClaim" | "reserveClaim"> | undefined;
 	let worktreeRestoreDiagnostics: readonly ResumeNotice[] = [];
 	const createSessionStartupProgress = () =>
 		createResumeProgress(appMode, engineEnv.child === "1", process.stderr, startupSettingsManager.getThemeSetting());
-	const startupProgress = createSessionStartupProgress();
 	// Without a UI, a resume that waits for another build of its worktree says so while it waits (#4748).
 	const stopAnnouncingWaits =
 		appMode !== "interactive" && engineEnv.child !== "1"
 			? (await import("./modes/print-mode.ts")).announceBlueprintBuildWaits(appMode !== "print")
 			: undefined;
+	const jsonSessionLoad =
+		appMode === "json" || appMode === "rpc"
+			? startSessionLoad(parsed.session ?? parsed.sessionId ?? parsed.fork ?? parsed.import ?? cwd, (event) =>
+					writeRawStdout(`${JSON.stringify(event)}\n`),
+				)
+			: undefined;
+	const jsonStartupProgress = jsonSessionLoad && {
+		phase: jsonSessionLoad.phase,
+		done() {},
+		pause() {},
+		async beforeExit(failure?: string) {
+			if (failure === undefined) jsonSessionLoad.finish(true);
+			else jsonSessionLoad.fail(failure);
+			await flushRawStdout();
+		},
+	};
+	const startupProgress = jsonStartupProgress ?? createSessionStartupProgress();
 	try {
 		const opened = await openCliSession(parsed, cwd, startupSettingsManager, {
 			agentDir,
@@ -1378,13 +1397,18 @@ export async function main(argv: string[], options?: MainOptions) {
 			blueprints: engineEnv.child === "1" ? "skip" : "build",
 			// Without a UI (-p, json, rpc), the first turn starts while the blueprint build runs (#4748).
 			interactive: appMode === "interactive" || engineEnv.child === "1",
-			claim: engineEnv.child !== "1",
+			hostClaimPid:
+				engineEnv.child === "1" && engineEnv.hostPid !== undefined ? Number(engineEnv.hostPid) : undefined,
 			progress: startupProgress,
 			chooseDirtyCheckout:
 				appMode === "interactive" ? (prompt) => promptForDirtyCheckout(prompt, startupSettingsManager) : undefined,
 		});
 		stopAnnouncingWaits?.();
-		if (opened === "cancelled") process.exit(0);
+		if (opened === "cancelled") {
+			if (jsonStartupProgress) await jsonStartupProgress.beforeExit();
+			process.exit(0);
+		}
+		startupClaim = opened;
 		sessionManager = opened.sessionManager;
 		// The session the host started for this engine is the engine's new session, not one it resumed.
 		if (engineEnv.startedSessionId !== undefined && sessionManager.getSessionId() === engineEnv.startedSessionId)
@@ -1402,92 +1426,107 @@ export async function main(argv: string[], options?: MainOptions) {
 		}
 	} catch (error) {
 		// Another live process resumed this session (#5135): nothing was changed.
+		await startupClaim?.releaseClaim();
 		const held = error instanceof SessionAlreadyOpenError;
 		// A storage selection settings make, such as one naming the removed libSQL adapter, fails as its message alone.
 		const message = held || error instanceof StorageConfigError ? error.message : resumeFailureMessage(error);
+		if (jsonStartupProgress) await jsonStartupProgress.beforeExit(message ?? "Could not open session");
 		if (message === undefined) throw error;
 		startupEarlyInputCapture?.consume();
 		console.error(chalk.red(`Error: ${message}`));
 		process.exit(held ? SESSION_ALREADY_OPEN_EXIT_CODE : 1);
 	}
-	const missingSessionCwdIssue = findMissingSessionCwdIssue(sessionManager, cwd);
-	if (missingSessionCwdIssue) {
-		if (appMode === "interactive") {
-			const choice = await promptForMissingSessionCwd(missingSessionCwdIssue, startupSettingsManager);
-			const progress = createSessionStartupProgress();
-			if (choice !== undefined)
-				progress?.phase(choice === "fork" ? "Forking saved session" : "Reading session history");
-			try {
-				sessionManager = await openSessionInCurrentCwdOrExit(
-					sessionManager,
-					missingSessionCwdIssue,
-					choice,
-					progress,
+	let sessionCwd: string;
+	let autoTrustOnReloadCwd: string | undefined;
+	let runtime: AgentSessionRuntime;
+	try {
+		const missingSessionCwdIssue = findMissingSessionCwdIssue(sessionManager, cwd);
+		if (missingSessionCwdIssue) {
+			if (appMode === "interactive") {
+				const choice = await promptForMissingSessionCwd(missingSessionCwdIssue, startupSettingsManager);
+				const progress = createSessionStartupProgress();
+				if (choice !== undefined)
+					progress?.phase(choice === "fork" ? "Forking saved session" : "Reading session history");
+				try {
+					sessionManager = await openSessionInCurrentCwdOrExit(
+						sessionManager,
+						missingSessionCwdIssue,
+						choice,
+						progress,
+						startupClaim?.reserveClaim,
+					);
+				} finally {
+					progress?.done();
+				}
+			} else if (engineEnv.child === "1" && engineEnv.sessionCwdOverride !== undefined) {
+				sessionManager = await sessionManager.openSessionById(
+					sessionManager.getSessionId(),
+					engineEnv.sessionCwdOverride,
+					undefined,
+					{ history: "tail" },
 				);
-			} finally {
-				progress?.done();
+			} else {
+				const message = new MissingSessionCwdError(missingSessionCwdIssue).message;
+				if (jsonStartupProgress) await jsonStartupProgress.beforeExit(message);
+				console.error(chalk.red(message));
+				process.exit(1);
 			}
-		} else if (engineEnv.child === "1" && engineEnv.sessionCwdOverride !== undefined) {
-			sessionManager = await sessionManager.openSessionById(
-				sessionManager.getSessionId(),
-				engineEnv.sessionCwdOverride,
-				undefined,
-				{ history: "tail" },
-			);
-		} else {
-			console.error(chalk.red(new MissingSessionCwdError(missingSessionCwdIssue).message));
-			process.exit(1);
 		}
-	}
-	if (parsed.name !== undefined) {
-		const name = parsed.name.trim();
-		if (!name) {
-			console.error(chalk.red("Error: --name requires a non-empty value"));
-			startupEarlyInputCapture?.consume();
-			process.exit(1);
+		if (parsed.name !== undefined) {
+			const name = parsed.name.trim();
+			if (!name) {
+				const message = "--name requires a non-empty value";
+				if (jsonStartupProgress) await jsonStartupProgress.beforeExit(message);
+				console.error(chalk.red(`Error: ${message}`));
+				startupEarlyInputCapture?.consume();
+				process.exit(1);
+			}
 		}
-	}
-	time("createSessionManager");
-	markLifecycleTiming("session-opened");
-	isolateInteractiveHost &&= canIsolateSessionStore(sessionManager.getSessionStore());
+		jsonSessionLoad?.finish();
+		time("createSessionManager");
+		markLifecycleTiming("session-opened");
+		isolateInteractiveHost &&= canIsolateSessionStore(sessionManager.getSessionStore());
 
-	const sessionCwd = sessionManager.getCwd();
-	const selectedProjectTrusted =
-		parsed.projectTrustOverride ??
-		(hasProjectTrustInputs(sessionCwd) ? projectTrustStore.get(sessionCwd) : true) ??
-		startupDefaultProjectTrust === "always";
-	isolateInteractiveHost &&= storagePinned || selectedProjectTrusted;
-	startupEarlyInputCapture ??= beginStartupInputCapture(sessionCwd, true, deprecationWarnings.length);
-	const autoTrustOnReloadCwd =
-		parsed.projectTrustOverride === undefined && !hasProjectTrustInputs(sessionCwd) ? sessionCwd : undefined;
+		sessionCwd = sessionManager.getCwd();
+		const selectedProjectTrusted =
+			parsed.projectTrustOverride ??
+			(hasProjectTrustInputs(sessionCwd) ? projectTrustStore.get(sessionCwd) : true) ??
+			startupDefaultProjectTrust === "always";
+		isolateInteractiveHost &&= storagePinned || selectedProjectTrusted;
+		startupEarlyInputCapture ??= beginStartupInputCapture(sessionCwd, true, deprecationWarnings.length);
+		autoTrustOnReloadCwd =
+			parsed.projectTrustOverride === undefined && !hasProjectTrustInputs(sessionCwd) ? sessionCwd : undefined;
 
-	// The engine runs the session's tools, so it waits for a blueprint build this host still runs behind the first turn.
-	if (isolateInteractiveHost) await shareBlueprintBuild(resumeStoreDir(agentDir), sessionManager.getSessionId());
-	const runtimeCreationSpan = startTimingSpan("createAgentSessionRuntime");
-	const runtime = await createRuntimeForMode(
-		createRuntime,
-		sessionManager.getCwd(),
-		agentDir,
-		sessionManager,
-		isolateInteractiveHost,
-		(options?.extensionFactories?.length ?? 0) > 0,
-		parsed,
-		{
-			extensions: resolvedExtensionPaths,
-			skills: resolvedSkillPaths,
-			promptTemplates: resolvedPromptTemplatePaths,
-			themes: resolvedThemePaths,
-		},
-		appMode === "interactive" || engineEnv.child === "1",
-		// When this startup used the check, the engine decides the folder's trust with the extensions it found.
-		async () =>
-			extensionsCanDecideTrust && {
-				cwd: sessionManager.getCwd(),
-				extensionsCanDecide: await extensionsCanDecideTrust,
+		// The engine runs the session's tools, so it waits for a blueprint build this host still runs behind the first turn.
+		if (isolateInteractiveHost) await shareBlueprintBuild(resumeStoreDir(agentDir), sessionManager.getSessionId());
+		const runtimeCreationSpan = startTimingSpan("createAgentSessionRuntime");
+		runtime = await createRuntimeForMode(
+			createRuntime,
+			sessionManager.getCwd(),
+			agentDir,
+			sessionManager,
+			isolateInteractiveHost,
+			(options?.extensionFactories?.length ?? 0) > 0,
+			parsed,
+			{
+				extensions: resolvedExtensionPaths,
+				skills: resolvedSkillPaths,
+				promptTemplates: resolvedPromptTemplatePaths,
+				themes: resolvedThemePaths,
 			},
-		engineInputsFinal,
-	);
-	endTimingSpan(runtimeCreationSpan);
+			appMode === "interactive" || engineEnv.child === "1",
+			// When this startup used the check, the engine decides the folder's trust with the extensions it found.
+			async () =>
+				extensionsCanDecideTrust && {
+					cwd: sessionManager.getCwd(),
+					extensionsCanDecide: await extensionsCanDecideTrust,
+				},
+			engineInputsFinal,
+		);
+		endTimingSpan(runtimeCreationSpan);
+	} finally {
+		await startupClaim?.releaseClaim();
+	}
 	markLifecycleTiming("runtime-created");
 	// The session's database is open by now; a connection thread started for it that nothing took is not needed.
 	ThreadConnection.releaseSpare();

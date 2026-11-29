@@ -2,6 +2,7 @@ import { CompactionError, serializeCompactionError } from "../../core/compaction
 import { DebugError, serializeDebugError } from "../../core/debug-errors.ts";
 import { CredentialSynchronizationError } from "../../core/model-runtime.js";
 import { isMissingSessionCwdError, serializeMissingSessionCwdError } from "../../core/session-cwd.ts";
+import { SessionAlreadyOpenError } from "../../core/session-manager-errors.js";
 import { SessionDuplicateEntryError, SessionInvalidParentError } from "../../core/storage/session/parent-links.js";
 import type { RpcCommand, RpcExtensionUIRequest, RpcResponse, RpcShutdownErrorEvent } from "./rpc-types.ts";
 
@@ -79,6 +80,18 @@ export function createRpcErrorResponse(
 			error: message,
 			errorCode: "duplicate_history_entry",
 			errorDetails: { entryId: cause.entryId },
+		};
+	}
+	if (cause instanceof SessionAlreadyOpenError) {
+		const { sessionId, pid, host, exitCode } = cause;
+		return {
+			id,
+			type: "response",
+			command,
+			success: false,
+			error: message,
+			errorCode: "session_already_open",
+			errorDetails: { sessionId, pid, host, exitCode },
 		};
 	}
 	if (isMissingSessionCwdError(cause)) {

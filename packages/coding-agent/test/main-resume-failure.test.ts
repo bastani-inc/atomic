@@ -142,7 +142,6 @@ test.skipIf(process.platform === "win32")(
 			printed[0],
 		);
 		assert.equal(JSON.parse(readFileSync(claim, "utf8")).pid, holder.pid, "the holder keeps its claim");
-		assert.equal((opening.calls.at(-1)?.[3] as { claim?: boolean } | undefined)?.claim, true);
 		const reopened = await resolveSessionStore(sandbox.root, {
 			agentDir: sandbox.path("node-a-agent"),
 			sessionStore: { kind: "sqlite", path: database },
@@ -186,6 +185,7 @@ test("a cancelled resume exits 0; an opened one continues with the session, and 
 			},
 		),
 		notices: [],
+		releaseClaim: async () => {},
 	};
 	await assert.rejects(main(["--no-extensions", "--session", "abc", "-p", "continue"]), used);
 	const options = opening.calls.at(-1)?.[3] as { chooseDirtyCheckout?: unknown; agentDir?: string };
@@ -238,6 +238,7 @@ test("interactive mode offers the dirty-checkout prompt to the resume (#4329)", 
 			},
 		),
 		notices: [],
+		releaseClaim: async () => {},
 	};
 
 	await assert.rejects(
