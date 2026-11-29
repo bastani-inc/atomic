@@ -82,6 +82,8 @@ type CatalogRow = SqliteRow & { kind: string; name: string; detail: string | nul
 const SQLITE_CATALOG_SQL = `SELECT 'object' AS kind, name, type AS detail FROM sqlite_master
 UNION ALL SELECT 'column', m.name, c.name FROM sqlite_master AS m JOIN pragma_table_xinfo(m.name) AS c
 	WHERE m.type = 'table'`;
+const SQLITE_CATALOG_VERSION_SQL =
+	"UNION ALL SELECT 'version', '', CAST(schema_version AS TEXT) FROM pragma_schema_version";
 
 /**
  * @internal The table under `ledger`'s prefix where SQLite record which revision of each store's schema
@@ -174,21 +176,30 @@ export async function recordSqliteSchemaStamps(
 }
 
 /** The catalog of a SQLite database, or undefined when it cannot be read, such as on a SQLite too old. */
-async function readSqliteCatalog(database: SqliteExecutor, ledger: string): Promise<StorageSchemaCatalog | undefined> {
+async function readSqliteCatalog(
+	database: SqliteExecutor,
+	ledger: string,
+	includeVersion = false,
+): Promise<(StorageSchemaCatalog & { readonly schemaVersion?: number }) | undefined> {
 	let rows: CatalogRow[];
 	try {
-		rows = await database.all<CatalogRow>(SQLITE_CATALOG_SQL);
+		rows = await database.all<CatalogRow>(
+			includeVersion ? `${SQLITE_CATALOG_SQL}\n${SQLITE_CATALOG_VERSION_SQL}` : SQLITE_CATALOG_SQL,
+		);
 	} catch {
 		return undefined;
 	}
 	const types = new Map<string, string>();
 	const columns = new Set<string>();
+	let schemaVersion: number | undefined;
 	for (const row of rows) {
 		if (row.kind === "column") columns.add(`${row.name}\0${row.detail}`);
+		else if (row.kind === "version") schemaVersion = Number(row.detail);
 		else types.set(row.name, String(row.detail));
 	}
 	return {
 		ledger,
+		...(schemaVersion === undefined ? {} : { schemaVersion }),
 		// SQLite records no versions: its stores' stamps are read on their own (`sqliteSchemaStampsOf`).
 		recordedVersion: () => 0,
 		hasTable: (table) => types.get(table) === "table",
@@ -569,12 +580,17 @@ export function queueSqliteSchemaSetup(
 /**
  * @internal Executes and commits any SQLite schema setups queued so far in the active open scope, before the open
  * needs their committed tables or evaluated outcomes (#6709). No-op when nothing is queued or outside a SQLite open.
+ * Pass `unaffectedStampPrefix` only for domains whose schema and seed data none of the queued setups can change.
  */
-export async function flushStorageSchemaSetups(database: SqliteDatabase, ledger?: string): Promise<void> {
+export async function flushStorageSchemaSetups(
+	database: SqliteDatabase,
+	ledger?: string,
+	unaffectedStampPrefix?: string,
+): Promise<void> {
 	const active = activeBatchFor(database, ledger);
 	if (active === undefined) return;
 	if (active.batch.setups.length === 0 && active.batch.restamp.size === 0) return;
-	await flushOpenBatch(database, active.scope, active.batch);
+	await flushOpenBatch(database, active.scope, active.batch, unaffectedStampPrefix);
 }
 
 /**
@@ -679,7 +695,12 @@ async function batchCompletedElsewhere(
  * `batchCompletedElsewhere` when another host holds the lock and falling back to a normal serial transaction after
  * {@link SQLITE_BATCH_WAIT_MS} (#6709).
  */
-async function flushOpenBatch(database: SqliteDatabase, scope: CatalogScope, batch: OpenBatch): Promise<void> {
+async function flushOpenBatch(
+	database: SqliteDatabase,
+	scope: CatalogScope,
+	batch: OpenBatch,
+	unaffectedStampPrefix?: string,
+): Promise<void> {
 	const setups = batch.setups.splice(0);
 	const pendingRestamps = [...batch.restamp.values()];
 	batch.restamp.clear();
@@ -694,7 +715,7 @@ async function flushOpenBatch(database: SqliteDatabase, scope: CatalogScope, bat
 		ignoreErrorPredicates = [];
 		usedFinisher = false;
 		for (const entry of setups) entry.reset?.();
-		const catalog = await readSqliteCatalog(tx, scope.ledger);
+		const catalog = await readSqliteCatalog(tx, scope.ledger, unaffectedStampPrefix !== undefined);
 		const writes: QueuedBatchWrite[] = [];
 		const addedColumns = new Set<string>();
 		const createdTables = new Set<string>();
@@ -776,6 +797,19 @@ async function flushOpenBatch(database: SqliteDatabase, scope: CatalogScope, bat
 			for (const statement of stampStmts) writes.push({ statement });
 		}
 
+		// SQLite's schema version is database-wide. Carry still-valid stamps for untouched domains through our own DDL.
+		// The starting version was read under this write lock, so changes by older builds or external tools still
+		// invalidate stamps: a stamp already stale when we took the lock must stay stale (#6886).
+		if (unaffectedStampPrefix !== undefined && catalog?.schemaVersion !== undefined && catalog.hasTable(stampTable)) {
+			const version = "(SELECT schema_version FROM pragma_schema_version)";
+			writes.push({
+				statement: {
+					sql: `UPDATE ${stampTable} SET schema_version = ${version}
+					WHERE schema_version = ? AND schema_version <> ${version} AND instr(domain, ?) = 1`,
+					params: [catalog.schemaVersion, stampKey(unaffectedStampPrefix)],
+				},
+			});
+		}
 		usedFinisher = await sendBatchWrites(tx, writes.splice(0), !isolateOptional);
 	};
 

@@ -5,6 +5,7 @@
 ### Fixed
 
 - Thinking-drop notices no longer repeat after resuming a session with broken history links.
+- Intercom no longer repeats SQLite setup when sessions finish setting up the same database after it ([#6886](https://github.com/bastani-inc/atomic/issues/6886)).
 
 ## [0.10.20-alpha.2] - 2026-11-28
 
