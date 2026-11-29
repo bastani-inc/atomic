@@ -6,7 +6,7 @@ import { AuthStorage } from "../../packages/coding-agent/src/core/auth-storage.j
 import { ModelRuntime } from "../../packages/coding-agent/src/core/model-runtime.js";
 import { loadAccountUsage } from "../../packages/coding-agent/src/core/subscription-usage.js";
 import { fetchSubscriptionUsage } from "../../packages/coding-agent/src/core/subscription-usage-endpoints.js";
-import { observeSubscriptionUsage } from "../../packages/coding-agent/src/core/subscription-usage-observations.js";
+import { subscriptionUsageObserver } from "../../packages/coding-agent/src/core/subscription-usage-observations.js";
 import { getSubscriptionUsage } from "../../packages/coding-agent/src/index.js";
 import { getFixtureModel } from "../helpers/catalog-model-fixtures.js";
 
@@ -529,7 +529,8 @@ test("direct ChatGPT aliases show only figures observed on their own model reque
 				const [empty] = (await getSubscriptionUsage(checks)).accounts;
 				assert(empty?.status === "unavailable");
 				assert.equal(empty.reason, "not_observed");
-				assert.match(empty.message, /No usage observed yet/);
+				assert.equal(empty.usageUrl, "https://chatgpt.com/settings/usage");
+				assert.match(empty.message, /See usage in ChatGPT/);
 				const stream = async () => {
 					const reply = await runtime
 						.streamSimple(
@@ -587,17 +588,13 @@ test("a failed live lookup uses the same account’s headers and rolls expired w
 		modelsPath: null,
 	});
 	const reset = Math.floor((Date.now() + 60_000) / 1000);
-	observeSubscriptionUsage(model, { apiKey: "wrong-account" }, { "x-codex-primary-used-percent": "10" });
-	observeSubscriptionUsage(
-		model,
-		{ apiKey: "right-account" },
-		{
-			"x-codex-primary-used-percent": "92.75",
-			"x-codex-primary-reset-at": String(reset),
-			"x-codex-secondary-used-percent": "30",
-			"x-codex-secondary-reset-at": "100",
-		},
-	);
+	subscriptionUsageObserver(model, { apiKey: "wrong-account" })?.headers({ "x-codex-primary-used-percent": "10" });
+	subscriptionUsageObserver(model, { apiKey: "right-account" })?.headers({
+		"x-codex-primary-used-percent": "92.75",
+		"x-codex-primary-reset-at": String(reset),
+		"x-codex-secondary-used-percent": "30",
+		"x-codex-secondary-reset-at": "100",
+	});
 	await fakeUsageServer(
 		(_request, response) => response.writeHead(502).end("provider-specific text"),
 		async (fetcher) => {

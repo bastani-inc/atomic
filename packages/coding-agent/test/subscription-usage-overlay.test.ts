@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { stripTerminalSequences, visibleWidth } from "@bastani/atomic-tui";
+import { resetCapabilitiesCache, setCapabilities, stripTerminalSequences, visibleWidth } from "@bastani/atomic-tui";
 import { expect, test, vi } from "vitest";
 import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.js";
 import { NODE_TS_SOURCE_HOOK } from "../../../test/helpers/node-ts-sources.js";
@@ -14,7 +14,7 @@ import {
 } from "../../../test/helpers/runtime.js";
 import type { AccountUsage, SubscriptionUsageReport, UsageRow } from "../src/core/subscription-usage.js";
 import type { UsageWindow } from "../src/core/subscription-usage-endpoints.js";
-import { observeSubscriptionUsage } from "../src/core/subscription-usage-observations.js";
+import { subscriptionUsageObserver } from "../src/core/subscription-usage-observations.js";
 import { UsageSelector } from "../src/modes/interactive/components/usage-selector.js";
 import { initTheme } from "../src/modes/interactive/theme/theme.js";
 import { getSubscriptionUsage } from "../src/subscription-usage-sdk.js";
@@ -84,6 +84,46 @@ test("shows all subscription accounts without current markers or unavailable rea
 		initTheme("dark");
 	}
 });
+
+test.each([true, false])(
+	"shows where to check a ChatGPT plan when terminal links are %s (#6849)",
+	async (hyperlinks) => {
+		setCapabilities({ images: null, trueColor: false, hyperlinks });
+		initTheme("dark");
+		const view = new UsageSelector({
+			list: async () => [
+				{
+					provider: "openai-2",
+					name: "ChatGPT plan",
+					current: false,
+					status: "unavailable",
+					availability: "unavailable",
+					reason: "not_observed",
+					message: "No figures reported",
+					usageUrl: "https://chatgpt.com/settings/usage",
+				},
+			],
+			load: async () => {
+				throw new Error("the report was already loaded");
+			},
+			requestRender() {},
+			close() {},
+			terminalRows: () => 24,
+		});
+		try {
+			await vi.waitFor(() => assert.match(panelText(view), /ChatGPT plan · openai-2/));
+			assert.match(panelText(view), /See usage in ChatGPT: chatgpt\.com\/settings\/usage/);
+			assert.doesNotMatch(panelText(view), /Not available/);
+			assert.equal(
+				view.render(80).join("\n").includes("\x1b]8;;https://chatgpt.com/settings/usage\x1b\\"),
+				hyperlinks,
+			);
+		} finally {
+			view.dispose();
+			resetCapabilitiesCache();
+		}
+	},
+);
 
 test("orders accounts by their highest usage, then current account and name, with unknowns last (#6849)", async () => {
 	initTheme("dark");
@@ -746,7 +786,9 @@ test("fills an open /usage panel when headers arrive without making a new provid
 			(await chat.settled(/Not available/)).join("\n"),
 			/% used|setup token|user:profile|anthropic-api/,
 		);
-		observeSubscriptionUsage(model, { apiKey: access }, { "anthropic-ratelimit-unified-7d-utilization": "0.37" });
+		subscriptionUsageObserver(model, { apiKey: access })?.headers({
+			"anthropic-ratelimit-unified-7d-utilization": "0.37",
+		});
 		const screen = (await chat.settled(/37% used/)).join("\n");
 		assert.doesNotMatch(screen, /Not available|recent response|setup token|user:profile/);
 		assert.equal(usageRequests.mock.calls.length, 0);

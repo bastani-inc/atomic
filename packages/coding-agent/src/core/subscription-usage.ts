@@ -29,6 +29,7 @@ import {
 const USAGE_TIMEOUT_MS = 5_000;
 const CACHE_MS = 60_000;
 const OBSERVATION_WAIT_MS = 1_000;
+const CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage";
 const usageProviders: Readonly<Partial<Record<string, UsageProvider>>> = {
 	anthropic: "claude",
 	openai: "openai-direct",
@@ -66,7 +67,7 @@ type AccountUsageResult = UsageAccount &
 				reason?: SubscriptionUsageReason;
 				message?: string;
 		  } & UsageDetails)
-		| { status: "unavailable"; reason: UnavailableReason; message: string }
+		| { status: "unavailable"; reason: UnavailableReason; message: string; usageUrl?: string }
 		| { status: "failed"; reason: UsageFailure; message: string }
 	);
 export type SubscriptionUsageAvailability = "available" | "unavailable";
@@ -336,6 +337,15 @@ async function resolveAccountUsage(
 			...displayObservation({ observedAt: fetched!.observedAt, details }),
 			status,
 			source: "live",
+		};
+	}
+	if (kind === "openai-direct") {
+		return {
+			...account,
+			status: "unavailable",
+			reason: "not_observed",
+			message: `See usage in ChatGPT: ${CHATGPT_USAGE_URL}`,
+			usageUrl: CHATGPT_USAGE_URL,
 		};
 	}
 	return { ...account, ...result, message: usageReason[result.reason] };
