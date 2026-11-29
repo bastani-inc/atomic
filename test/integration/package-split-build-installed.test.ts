@@ -501,7 +501,12 @@ async function identitySession(
 		program.write("/reload");
 		await program.waitForScreen((screen) => screen.includes("/reload"), SESSION_TIMEOUT_MS / 4, "/reload typed");
 		program.write("\r");
-		await program.waitForScreen(started("second"), SESSION_TIMEOUT_MS / 2, "the reloaded session start");
+		const reloaded = started("second");
+		await program.waitForScreen(
+			(screen) => reloaded(screen) && screen.includes("Reloaded keybindings"),
+			SESSION_TIMEOUT_MS / 2,
+			"the reloaded session ready for input",
+		);
 		program.write("/quit");
 		await program.waitForScreen((screen) => screen.includes("/quit"), SESSION_TIMEOUT_MS / 4, "/quit typed");
 		program.write("\r");

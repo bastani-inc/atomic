@@ -5,8 +5,8 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@bastani/atomic-tui";
-import { theme } from "../theme/global-theme.js";
-import { atomicWorkingGlyph, watchAtomicWorkingClock } from "./atomic-working-status.js";
+import { theme } from "../theme/global-theme.ts";
+import { atomicWorkingGlyph, watchAtomicWorkingClock } from "./atomic-working-status.ts";
 
 export const SESSION_LOADING_DELAY_MS = 400;
 

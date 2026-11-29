@@ -1,24 +1,22 @@
-import { AsyncLocalStorage } from "node:async_hooks";
-
-/** Told how many entries a store is about to load, before it reads any of them. */
+/** Told how many entries a store is about to load, before it reads their bodies. */
 export type HistoryLoadObserver = (entries: number) => void;
 
-const observer = new AsyncLocalStorage<HistoryLoadObserver>();
+let currentObserver: (() => HistoryLoadObserver | undefined) | undefined;
 
-/** Keeps a foreground session load from displaying counts from concurrent background reads. */
-export function withHistoryLoadObserver<T>(next: HistoryLoadObserver, run: () => T): T {
-	return observer.run(next, run);
+/** The host supplies a scoped lookup; portable stores need not know how it carries that scope. */
+export function setHistoryLoadObserverLookup(lookup: () => HistoryLoadObserver | undefined): void {
+	currentObserver = lookup;
 }
 
 /** Tells the observer, if any. An observer that throws never fails the load it is about. */
 export function announceHistoryLoad(entries: number): void {
 	try {
-		observer.getStore()?.(entries);
+		currentObserver?.()?.(entries);
 	} catch {
 		// A progress line is a courtesy: nothing it does may fail a load.
 	}
 }
 
 export function hasHistoryLoadObserver(): boolean {
-	return observer.getStore() !== undefined;
+	return currentObserver?.() !== undefined;
 }

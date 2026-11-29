@@ -13,13 +13,13 @@ import {
 import { RESUME_CATALOG_TIMEOUT_MS } from "../src/core/resume/not-found.js";
 import { sessionResumeOptions } from "../src/core/resume/session-resume.js";
 import { getMissingStoredSessionCwdIssue } from "../src/core/session-cwd.js";
+import { withHistoryLoadObserver } from "../src/core/session-history-progress.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import { resolveSessionStore } from "../src/core/session-storage.js";
 import { worktreeRestoreNotices } from "../src/core/session-worktree-snapshots.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import { StorageAdapterLoadError, StorageTransientError, StorageUnavailableError } from "../src/core/storage/errors.js";
 import { resolveAdapterOptions, type StorageSelection } from "../src/core/storage/provider.js";
-import { withHistoryLoadObserver } from "../src/core/storage/session/history-load-observer.js";
 import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.js";
 import type { SessionStore } from "../src/core/storage/session/types.js";
 import { DEFAULT_WORKTREE_SNAPSHOT_SETTINGS } from "../src/core/worktree-snapshot/settings.js";

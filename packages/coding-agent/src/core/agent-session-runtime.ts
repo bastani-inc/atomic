@@ -35,6 +35,7 @@ import {
 } from "./resume/session-resume.ts";
 import type { CreateAgentSessionResult } from "./sdk.ts";
 import { assertSessionCwdExists, findMissingSessionCwdIssueAsync, MissingSessionCwdError } from "./session-cwd.ts";
+import { withHistoryLoadObserver } from "./session-history-progress.js";
 import { sessionLifecycleCreation, sessionLifecycleScopes } from "./session-lifecycle-scope.ts";
 import {
 	abortSessionWork,
@@ -51,7 +52,6 @@ import {
 } from "./session-lifecycle-work.ts";
 import { SessionEntryError, SessionManager } from "./session-manager.ts";
 import { type StorageFailureCause, StorageRollbackError } from "./storage/errors.js";
-import { withHistoryLoadObserver } from "./storage/session/history-load-observer.js";
 import { JsonlSessionStore } from "./storage/session/jsonl-session-store.js";
 import type { SessionStore } from "./storage/session/types.js";
 import { pathExists } from "./tools/path-utils.ts";

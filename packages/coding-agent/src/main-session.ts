@@ -27,6 +27,7 @@ import {
 	type MissingSessionCwdChoice,
 	type SessionCwdIssue,
 } from "./core/session-cwd.ts";
+import { withHistoryLoadObserver } from "./core/session-history-progress.js";
 import { ownedSessionManagerStores } from "./core/session-lifecycle-work.ts";
 import { assertValidSessionId, SessionManager } from "./core/session-manager.ts";
 import { classifiedWorkflowMetadata } from "./core/session-manager-classification.ts";
@@ -43,7 +44,6 @@ import {
 } from "./core/session-worktree-snapshots.ts";
 import type { DefaultProjectTrust, SettingsManager } from "./core/settings-manager.ts";
 import { type StorageSelection, storageSelectionKey } from "./core/storage/provider.js";
-import { withHistoryLoadObserver } from "./core/storage/session/history-load-observer.ts";
 import { findMostRecentResumable } from "./core/storage/session/session-summary.js";
 import type { SessionStore } from "./core/storage/session/types.js";
 import type { ProjectTrustStore } from "./core/trust-manager.ts";

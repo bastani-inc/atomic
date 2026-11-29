@@ -1,7 +1,7 @@
 import { visibleWidth } from "@bastani/atomic-tui";
 import { SessionLoadingStatus } from "../modes/interactive/components/session-loading-status.js";
-import { initTheme } from "../modes/interactive/theme/global-theme.js";
-import { getTerminalTheme, resolveThemeSetting } from "../modes/interactive/theme/terminal-detection.js";
+import { initTheme } from "../modes/interactive/theme/global-theme.ts";
+import { getTerminalTheme, resolveThemeSetting } from "../modes/interactive/theme/terminal-detection.ts";
 
 /** Progress of opening and preparing a selected session before the TUI paints. */
 export interface StartupProgress {

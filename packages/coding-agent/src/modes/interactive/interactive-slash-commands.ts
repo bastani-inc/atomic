@@ -64,8 +64,12 @@ InteractiveModeBase.prototype.handleReloadCommand = async function (this: Intera
 	this.resetExtensionUI();
 
 	const previousEditor = this.editor;
-	// As before, keep submissions out of the resetting session, without replacing the visible prompt.
-	this.ui.setFocus(new Container());
+	// As before, don't show a usable prompt while reload owns the input.
+	const reloadFocus = new Container();
+	this.editorContainer.clear();
+	this.editorContainer.addChild(reloadFocus);
+	this.ui.setFocus(reloadFocus);
+	this.ui.requestRender();
 	const restoreEditor = (editor: Component) => {
 		this.editorContainer.clear();
 		this.editorContainer.addChild(editor);

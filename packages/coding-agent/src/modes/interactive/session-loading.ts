@@ -1,7 +1,7 @@
 import { Container, type TUI } from "@bastani/atomic-tui";
-import { withHistoryLoadObserver } from "../../core/storage/session/history-load-observer.js";
+import { withHistoryLoadObserver } from "../../core/session-history-progress.js";
 import { SessionLoadingStatus } from "./components/session-loading-status.js";
-import type { InteractiveModeBase } from "./interactive-mode-base.js";
+import type { InteractiveModeBase } from "./interactive-mode-base.ts";
 
 /** The newest visible operation takes the row, even if startup or a prior operation is still settling. */
 class SessionLoadingDock extends Container {
