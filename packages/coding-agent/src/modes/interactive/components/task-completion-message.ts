@@ -891,15 +891,20 @@ export class TaskCompletionMessage implements Component {
 			this.loadedByTask.get(taskId) !== null &&
 			!emptyNoticeTranscripts.has(notice) &&
 			(this.options?.hasTranscript ? this.options.hasTranscript(taskId) : Boolean(this.options?.loadTranscript));
-		if (!preview && !canLoadTranscript) return line === undefined ? [] : [line];
+		if (!preview && !canLoadTranscript && !notice.resumeId) return line === undefined ? [] : [line];
 		let rows = this.previewRows.get(notice);
 		if (!rows) {
 			rows = preview ? markdownPreviewRows(preview, (text) => theme.fg("muted", text)) : [];
 			this.previewRows.set(notice, rows);
 		}
 		const firstRow = rows[0] ?? "";
-		const hasMore = canLoadTranscript || rows.length > 1 || visibleWidth(firstRow) > contentWidth;
-		const hintLabel = canLoadTranscript ? "for prompt, tool calls and full result" : "for the full result";
+		const hasMoreResult = rows.length > 1 || visibleWidth(firstRow) > contentWidth;
+		const hasMore = canLoadTranscript || hasMoreResult || Boolean(notice.resumeId);
+		const hintLabel = canLoadTranscript
+			? "for prompt, tool calls and full result"
+			: hasMoreResult
+				? "for the full result"
+				: "to expand";
 		const hint = hasMore ? keyHintIfBound("app.tools.expand", hintLabel) : "";
 		return [
 			...(line === undefined ? [] : [line]),

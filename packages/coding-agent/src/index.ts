@@ -254,6 +254,7 @@ export {
 	type HeartbeatBlockSpec,
 	type HeartbeatRow,
 } from "./modes/interactive/components/heartbeat-block.ts";
+export { renderIntercomWakeMessage } from "./modes/interactive/components/intercom-wake-notice.ts";
 export {
 	clickableHintText,
 	clickableKeyTextHint,
@@ -290,6 +291,8 @@ export {
 	ToolBlockRecords,
 	type ToolBlockSpec,
 	type ToolBlockStatus,
+	toolBlockExpandHint,
+	toolBlockPreviewLine,
 } from "./modes/interactive/components/tool-block.ts";
 export {
 	type BuiltinToolBlockContentPart,

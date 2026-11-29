@@ -250,7 +250,8 @@ test("a resumable subagent's card keeps its line and shows the id its notice nam
 	const { resumeId: _id, ...saved } = completed;
 	const rows = (notice: typeof completed, expanded: boolean) =>
 		new TaskCompletionMessage(notice, expanded).render(100).map((row) => stripVTControlCharacters(row));
-	assert.deepEqual(rows(completed, false), rows(saved, false));
+	assert.deepEqual(rows(completed, false), [...rows(saved, false), "      (ctrl+o to expand)"]);
+	assert.doesNotMatch(rows(saved, false).join("\n"), /to expand/);
 	assert.deepEqual(rows(completed, true), [
 		rows(saved, true)[0],
 		`   resume id ${FINISHED_CHILD_ID}`,
@@ -431,7 +432,7 @@ test("a completion envelope names its task's kind only when it is known", () => 
 	});
 });
 
-test("a finished task's notice is one unshaded notice line at 80 and 160 columns, in both themes", () => {
+test("a finished task's notice has an unshaded title and an expand cue for hidden output at 80 and 160 columns", () => {
 	vi.stubEnv("NO_COLOR", undefined);
 	onTestFinished(() => {
 		vi.unstubAllEnvs();
@@ -457,7 +458,7 @@ test("a finished task's notice is one unshaded notice line at 80 and 160 columns
 			const rows = new TaskCompletionMessage(shell, false).render(width);
 			assert.deepEqual(
 				rows.map((row) => stripVTControlCharacters(row)),
-				[text],
+				[text, "   ⎿  (ctrl+o to expand)"],
 			);
 			assert.ok(rows.every((row) => visibleWidth(row) <= width));
 			assert.ok(!rows[0]!.includes(theme.getBgAnsi("customMessageBg")), "no card shading");
@@ -538,7 +539,7 @@ test("a subagent's completion notice shows its result's headline and keeps the r
 	const { model: _model, ...withoutModel } = notice;
 	const shell = { ...withoutModel, title: "Background shell completed", taskKind: "command" as const };
 	const shellText = stripVTControlCharacters(new TaskCompletionMessage(shell, false).render(100).join("\n"));
-	assert.doesNotMatch(shellText, /fourth line|PR #5221/, "a shell's notice is one line until expanded");
+	assert.doesNotMatch(shellText, /fourth line|PR #5221/, "a shell's notice hides output until expanded");
 	const shellExpanded = stripVTControlCharacters(new TaskCompletionMessage(shell, true).render(100).join("\n"));
 	assert.match(shellExpanded, /fourth line/);
 });
@@ -603,7 +604,7 @@ test("agent completion notices render agent-name finished/failed/stopped with el
 
 	assert.deepEqual(
 		new TaskCompletionMessage(failed, false).render(80).map((row) => stripVTControlCharacters(row)),
-		[" ✗ debugger failed · 2m 0s", "   ⎿  Lock contention reproduced"],
+		[" ✗ debugger failed · 2m 0s", "   ⎿  Lock contention reproduced", "      (ctrl+o to expand)"],
 	);
 	assert.deepEqual(
 		new TaskCompletionMessage(stopped, false).render(80).map((row) => stripVTControlCharacters(row)),

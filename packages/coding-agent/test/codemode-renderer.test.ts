@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { stripVTControlCharacters } from "node:util";
 import type { AgentToolResult } from "@bastani/atomic-agent-core";
-import type { Component, TUI } from "@bastani/atomic-tui";
+import { type Component, getKeybindings, setKeybindings, stripTerminalSequences, type TUI } from "@bastani/atomic-tui";
 import { afterEach, beforeAll, test, vi } from "vitest";
 import type { ToolRenderContext } from "../src/core/extensions/types.js";
+import { KeybindingsManager } from "../src/core/keybindings.js";
 import { codemodeRenderers } from "../src/extensions/codemode/renderer.js";
 import type { CodemodeToolDetails } from "../src/extensions/codemode/tool.js";
 import { keyHint, keyText } from "../src/modes/interactive/components/keybinding-hints.js";
@@ -111,6 +112,33 @@ test("codemode collapsed output is limited by wrapped lines and keeps the full o
 	assert.equal(lines[6], "  ⎿  Full output: /tmp/out.txt");
 	assert.equal(render(result, true, 50).split("\n").length, 24);
 	assert.equal(render(result, true, 50).split("\n").slice(0, -1).join("").match(/x/g)?.length, 1000);
+});
+
+test("codemode advertises the hidden script even when its output fits", () => {
+	const previousKeybindings = getKeybindings();
+	setKeybindings(new KeybindingsManager({ "app.tools.expand": "ctrl+e" }));
+	const tui = { requestRender: () => {} } as unknown as TUI;
+	const tool = new ToolExecutionComponent(
+		"codemode",
+		"call",
+		{ code: "const n = 1;\nreturn n + 1;" },
+		{},
+		codemodeRenderers,
+		tui,
+		"/",
+	);
+	try {
+		tool.updateResult({ content: [{ type: "text", text: "2" }], details: { calls: [] }, isError: false });
+		const render = () => stripTerminalSequences(tool.render(80).join("\n"));
+		assert.match(render(), /\(ctrl\+e to expand\)/);
+		assert.doesNotMatch(render(), /return n \+ 1;/);
+		tool.setExpanded(true);
+		assert.match(render(), /return n \+ 1;/);
+		assert.doesNotMatch(render(), /to expand/);
+	} finally {
+		tool.dispose();
+		setKeybindings(previousKeybindings);
+	}
 });
 
 test("codemode collapsed script call stays on one bounded header row (#5350)", () => {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { getKeybindings, setKeybindings, stripTerminalSequences, Text, visibleWidth } from "@bastani/atomic-tui";
-import { afterEach, beforeEach, test } from "vitest";
+import { afterEach, beforeEach, expect, test } from "vitest";
 import { KeybindingsManager } from "../../packages/coding-agent/src/core/keybindings.ts";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.ts";
 import { MemorySessionStore } from "../../packages/coding-agent/src/core/storage/session/memory-session-store.ts";
@@ -88,6 +88,74 @@ const text = (component: { render(width: number): string[] }, width = 160) =>
 		.render(width)
 		.map((line) => stripTerminalSequences(line).trimEnd())
 		.join("\n");
+
+test("a settled subagent wait shows a bounded preview of its output and hides the model receipt (#6890)", () => {
+	const context = { toolCallId: "wait-preview", state: {}, invalidate() {} };
+	const taskId = "task-result" as TaskId;
+	renderSubagentToolCall({ action: "wait", id: taskId }, theme, context);
+	const observation = {
+		kind: "settled",
+		taskId,
+		result: { kind: "completed", output: taskRecord(taskId).output },
+	} as const;
+	const result = {
+		...taskToolResult({ kind: "admitted", observation }),
+		content: [
+			{
+				type: "text" as const,
+				text: `${JSON.stringify(observation)}\n\nOutput of task-result (completed)\nFirst finding\nSecond finding`,
+			},
+		],
+	};
+	const render = (expanded: boolean) =>
+		text(renderSubagentToolResult(result, { expanded, isPartial: false }, theme, context), 80);
+	assert.equal(render(false), "Completed\nOutput of task-result (completed)… (ctrl+o to expand)");
+	assert.equal(render(true), "Completed\nOutput of task-result (completed)\nFirst finding\nSecond finding");
+});
+
+test("subagent resume previews its new prompt and discloses the complete message and outcome (#6890)", () => {
+	const outcome = "Resumed worker (run:0) from its own session as task task-42, with your message as its new prompt.";
+	const message = "確認: rerun the migration after updating the fixture.\nDo not modify the production branch.";
+	const result = {
+		content: [{ type: "text" as const, text: outcome }],
+		details: {
+			mode: "management",
+			results: [],
+			runControl: {
+				action: "resume",
+				children: [
+					{ childId: "run:0", runId: "run", index: 0, agent: "worker", state: "running", taskId: "task-42" },
+				],
+				message,
+			},
+		} satisfies Details,
+	};
+	const render = (expanded: boolean) =>
+		text(
+			renderSubagentToolResult(result, { expanded, isPartial: false }, theme, {
+				toolCallId: "resume-card",
+				state: {},
+				invalidate() {},
+			}),
+			90,
+		);
+	expect({ collapsed: render(false), expanded: render(true) }).toMatchInlineSnapshot(`
+		{
+		  "collapsed": "◯ Resumed · worker
+		   run:0
+		   continues in its original launch card
+		Message · 確認: rerun the migration after updating the fixture.… (ctrl+o to expand)",
+		  "expanded": "◯ Resumed · worker
+		   run:0 · task-42
+		   continues in its original launch card
+		Resumed worker (run:0) from its own session as task task-42, with your message as its new
+		prompt.
+		Message
+		確認: rerun the migration after updating the fixture.
+		Do not modify the production branch.",
+		}
+	`);
+});
 
 test("a running child shows its last three tool calls and one running line under its call heading (#5224)", () => {
 	const out = text(renderSingleCompact(details(running(9, 5)), running(9, 5), theme, 0));
@@ -229,7 +297,10 @@ test("task-backed CLI launches render canonical Agent tool blocks for running, n
 		const rows = runningBlock.render(width);
 		assert.deepEqual(
 			rows.map((r) => stripTerminalSequences(r).trimEnd()),
-			[" ◯ Agent(debugger · #5220 spawn lock)", "   ⎿  Running · 18m · ↓ 87.4k tokens · ↓ to manage"],
+			[
+				" ◯ Agent(debugger · #5220 spawn lock)",
+				"   ⎿  Running · 18m · ↓ 87.4k tokens · ↓ to manage (ctrl+o to expand)",
+			],
 		);
 		assert.ok(rows.every((r) => visibleWidth(r) <= width));
 		assert.ok(!rows.join("").includes("\u001b[48;"));
@@ -254,7 +325,7 @@ test("task-backed CLI launches render canonical Agent tool blocks for running, n
 		text(renderSubagentToolResult(nonPanelResult, { expanded: false, isPartial: false }, theme, context)).split(
 			"\n",
 		)[1],
-		"   ⎿  Running · 18m · ↓ 87.4k tokens",
+		"   ⎿  Running · 18m · ↓ 87.4k tokens (ctrl+o to expand)",
 	);
 
 	const inputTask = {
@@ -269,7 +340,10 @@ test("task-backed CLI launches render canonical Agent tool blocks for running, n
 	const inputResult = { ...runningResult, details: { ...runningResult.details!, taskRecords: [inputTask] } };
 	assert.deepEqual(
 		text(renderSubagentToolResult(inputResult, { expanded: false, isPartial: false }, theme, context)).split("\n"),
-		[" ◆ Agent(debugger · #5220 spawn lock)", "   ⎿  Needs input · Approve lock strategy? · ↓ to answer"],
+		[
+			" ◆ Agent(debugger · #5220 spawn lock)",
+			"   ⎿  Needs input · Approve lock strategy? · ↓ to answer (ctrl+o to expand)",
+		],
 	);
 
 	const doneResult = taskToolResult({
@@ -285,7 +359,7 @@ test("task-backed CLI launches render canonical Agent tool blocks for running, n
 	];
 	assert.deepEqual(
 		text(renderSubagentToolResult(doneResult, { expanded: false, isPartial: false }, theme, context)).split("\n"),
-		[" ● Agent(debugger · #5220 spawn lock)", "   ⎿  Done · 18m · ↓ 87.4k tokens"],
+		[" ● Agent(debugger · #5220 spawn lock)", "   ⎿  Done · 18m · ↓ 87.4k tokens (ctrl+o to expand)"],
 	);
 
 	const failedResult = taskToolResult({
@@ -305,7 +379,7 @@ test("task-backed CLI launches render canonical Agent tool blocks for running, n
 	];
 	assert.deepEqual(
 		text(renderSubagentToolResult(failedResult, { expanded: false, isPartial: false }, theme, context)).split("\n"),
-		[" ✗ Agent(debugger · #5220 spawn lock)", "   ⎿  Failed · 2m · Lock check failed"],
+		[" ✗ Agent(debugger · #5220 spawn lock)", "   ⎿  Failed · 2m · Lock check failed (ctrl+o to expand)"],
 	);
 
 	const stoppedResult = taskToolResult({
@@ -325,7 +399,7 @@ test("task-backed CLI launches render canonical Agent tool blocks for running, n
 	];
 	assert.deepEqual(
 		text(renderSubagentToolResult(stoppedResult, { expanded: false, isPartial: false }, theme, context)).split("\n"),
-		[" ◯ Agent(debugger · #5220 spawn lock)", "   ⎿  Stopped · 12s"],
+		[" ◯ Agent(debugger · #5220 spawn lock)", "   ⎿  Stopped · 12s (ctrl+o to expand)"],
 	);
 
 	for (const width of [12, 20, 80, 160]) {
@@ -417,10 +491,10 @@ test("parallel task-backed launches render one canonical ToolBlock per child wit
 	assert.equal(isToolBlock(group), true);
 	assert.deepEqual(text(group, 100).split("\n"), [
 		" ◯ Agent(debugger · #5220 spawn lock)",
-		"   ⎿  Running · 1m · ↓ 12.0k tokens · ↓ to manage",
+		"   ⎿  Running · 1m · ↓ 12.0k tokens · ↓ to manage (ctrl+o to expand)",
 		"",
 		" ✗ Agent(worker · Fix shipping batches.)",
-		"   ⎿  Failed · 15s · Batch check failed",
+		"   ⎿  Failed · 15s · Batch check failed (ctrl+o to expand)",
 	]);
 });
 
@@ -578,20 +652,20 @@ test("task-backed launch block dynamically refreshes elapsed time, fresh task to
 		assert.equal(block.isWorking?.(), true);
 		assert.deepEqual(text(block, 80).split("\n"), [
 			" ◯ Agent(debugger · #5220 spawn lock)",
-			"   ⎿  Running · 2s · ↓ 1.2k tokens · ↓ to manage",
+			"   ⎿  Running · 2s · ↓ 1.2k tokens · ↓ to manage (ctrl+o to expand)",
 		]);
 
 		mockNow = 15_000;
 		assert.deepEqual(text(block, 80).split("\n"), [
 			" ◯ Agent(debugger · #5220 spawn lock)",
-			"   ⎿  Running · 7s · ↓ 1.2k tokens · ↓ to manage",
+			"   ⎿  Running · 7s · ↓ 1.2k tokens · ↓ to manage (ctrl+o to expand)",
 		]);
 
 		mockNow = 20_000;
 		liveTask = { ...initialTask, metrics: { elapsedMs: 12_000, tokenCount: 45_600, toolCount: 3 } };
 		assert.deepEqual(text(block, 80).split("\n"), [
 			" ◯ Agent(debugger · #5220 spawn lock)",
-			"   ⎿  Running · 12s · ↓ 45.6k tokens · ↓ to manage",
+			"   ⎿  Running · 12s · ↓ 45.6k tokens · ↓ to manage (ctrl+o to expand)",
 		]);
 
 		liveTask = {
@@ -605,7 +679,7 @@ test("task-backed launch block dynamically refreshes elapsed time, fresh task to
 		};
 		assert.deepEqual(text(block, 80).split("\n"), [
 			" ◆ Agent(debugger · #5220 spawn lock)",
-			"   ⎿  Needs input · Approve deployment? · ↓ to answer",
+			"   ⎿  Needs input · Approve deployment? · ↓ to answer (ctrl+o to expand)",
 		]);
 
 		liveTask = {
@@ -615,7 +689,7 @@ test("task-backed launch block dynamically refreshes elapsed time, fresh task to
 		};
 		assert.deepEqual(text(block, 80).split("\n"), [
 			" ● Agent(debugger · #5220 spawn lock)",
-			"   ⎿  Done · 25s · ↓ 50.0k tokens",
+			"   ⎿  Done · 25s · ↓ 50.0k tokens (ctrl+o to expand)",
 		]);
 		assert.equal(block.isWorking?.(), false);
 	} finally {
@@ -647,7 +721,7 @@ test("Agent block header prefers TaskRecord.title over raw identity.task while e
 	const collapsed = text(renderSubagentToolResult(result, { expanded: false, isPartial: false }, theme, context), 100);
 	assert.deepEqual(collapsed.split("\n"), [
 		" ● Agent(debugger · #5220 spawn lock)",
-		"   ⎿  Done · 10s · ↓ 4.0k tokens",
+		"   ⎿  Done · 10s · ↓ 4.0k tokens (ctrl+o to expand)",
 	]);
 	const expanded = text(renderSubagentToolResult(result, { expanded: true, isPartial: false }, theme, context), 100);
 	assert.equal(expanded.split("\n")[0], " ● Agent(debugger · #5220 spawn lock)");

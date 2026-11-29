@@ -3,13 +3,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import { visibleWidth } from "@bastani/atomic-tui";
-import { afterEach, beforeAll, describe, test } from "vitest";
+import { getKeybindings, setKeybindings, stripTerminalSequences, visibleWidth } from "@bastani/atomic-tui";
+import { afterEach, beforeAll, describe, expect, test } from "vitest";
 import { getMandatoryBuiltinExtensionPaths } from "../../packages/coding-agent/src/core/builtin-packages.js";
 import { createEventBus } from "../../packages/coding-agent/src/core/event-bus.js";
 import { loadExtensionFromFactory, loadExtensions } from "../../packages/coding-agent/src/core/extensions/loader.js";
 import { createExtensionRuntime } from "../../packages/coding-agent/src/core/extensions/loader-runtime.js";
 import type { ExtensionAPI, MessageRenderer } from "../../packages/coding-agent/src/core/extensions/types.js";
+import { KeybindingsManager } from "../../packages/coding-agent/src/core/keybindings.ts";
 import { createCustomMessage } from "../../packages/coding-agent/src/core/messages.js";
 import { CustomMessageComponent } from "../../packages/coding-agent/src/modes/interactive/components/custom-message.js";
 import { keyHint, keyText } from "../../packages/coding-agent/src/modes/interactive/components/keybinding-hints.js";
@@ -25,12 +26,14 @@ import { createForwardedHandlerMap, createHeavyProxy } from "../../packages/inte
 
 const WAKE_TYPE = "intercom_subagent_wake";
 const tempDirs: string[] = [];
+const originalKeybindings = getKeybindings();
 
 beforeAll(() => {
 	initTheme("dark", false);
 });
 
 afterEach(() => {
+	setKeybindings(originalKeybindings);
 	delete process.env.NO_COLOR;
 	initTheme("dark", false);
 	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -42,6 +45,7 @@ function wakeMessage(overrides?: {
 	from?: { id: string; name?: string };
 	depth?: number;
 	content?: string;
+	message?: string;
 	details?: unknown;
 }) {
 	const childName = overrides?.childName ?? "subagent-debugger-45255a2f-7";
@@ -55,7 +59,10 @@ function wakeMessage(overrides?: {
 	const content =
 		overrides?.content ??
 		`Resuming subagent \`${childName}\`${childId === undefined ? "" : ` (${childId})`} for an Intercom message from ${waker}. It stays this session's subagent: its result arrives here.`;
-	const details = overrides && "details" in overrides ? overrides.details : { childName, childId, from, depth };
+	const details =
+		overrides && "details" in overrides
+			? overrides.details
+			: { childName, childId, from, depth, message: overrides?.message };
 	return createCustomMessage(WAKE_TYPE, content, true, details, new Date(0).toISOString());
 }
 
@@ -141,6 +148,43 @@ async function loadAllThreeWakeRenderers(): Promise<{
 }
 
 describe("intercom_subagent_wake notice card renderer", () => {
+	test("previews waking text and reveals the message and full identities using the configured binding (#6890)", async () => {
+		setKeybindings(new KeybindingsManager({ "app.tools.expand": "f8" }));
+		const { dormant } = await loadAllThreeWakeRenderers();
+		const comp = new CustomMessageComponent(
+			wakeMessage({ message: "確認: please check the fixture.\nThe build already passed." }),
+			dormant,
+		);
+		const render = () => comp.render(120).map(stripTerminalSequences).join("\n");
+		const collapsed = render();
+		comp.setExpanded(true);
+		expect({ collapsed, expanded: render() }).toMatchInlineSnapshot(`
+			{
+			  "collapsed": "
+			 ↻ Woke subagent-debugger-…-7 for a message from subagent-worker-…-3 · 確認: please check the fixture.… (f8 to expand)",
+			  "expanded": "
+			 ↻ Woke subagent-debugger-…-7 for a message from subagent-worker-…-3 · result arrives here
+			   ⎿  Subagent  subagent-debugger-45255a2f-7 · 45255a2f:6
+			      From      subagent-worker-45255a2f-3
+			      Sender ID 133acdf4-dc40-4f80-865c-ba1931d0a8cc
+			      Message   確認: please check the fixture.
+			      The build already passed.
+			      Result stays with this session and arrives here.",
+			}
+		`);
+	});
+
+	test("a wake notice without hidden text or identities does not expand (#6890)", async () => {
+		setKeybindings(new KeybindingsManager());
+		const { light } = await loadAllThreeWakeRenderers();
+		const msg = wakeMessage({ childName: "worker", childId: undefined, from: { id: "planner" }, message: "Hello" });
+		const component = new CustomMessageComponent(msg, light);
+		const collapsed = component.render(100).map(stripTerminalSequences);
+		assert.deepEqual(collapsed, ["", " ↻ Woke worker for a message from planner · result arrives here · Hello"]);
+		component.setExpanded(true);
+		assert.deepEqual(component.render(100).map(stripTerminalSequences), collapsed);
+	});
+
 	test("registers on dormant lazy-builtin, light index.ts, and heavy index-heavy.ts with byte-identical output", async () => {
 		const { dormant, light, heavy } = await loadAllThreeWakeRenderers();
 		const msg = wakeMessage();

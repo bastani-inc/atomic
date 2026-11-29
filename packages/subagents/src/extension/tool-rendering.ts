@@ -1,3 +1,4 @@
+import * as atomicHost from "@bastani/atomic";
 import {
 	builtinToolBlockPresentation,
 	clickableKeyTextHint,
@@ -21,10 +22,11 @@ import {
 	type ToolBlockStatus,
 	type ToolRenderContext,
 	type ToolRenderers,
+	terminalDisplayText,
 } from "@bastani/atomic";
 import type { AgentToolResult } from "@bastani/atomic-agent-core";
 import type { Message } from "@bastani/atomic-ai/compat";
-import { type Component, getKeybindings, Text, truncateToWidth } from "@bastani/atomic-tui";
+import { type Component, Container, getKeybindings, Text, truncateToWidth, visibleWidth } from "@bastani/atomic-tui";
 import type { TaskResult, WaitOutcome } from "../../../coding-agent/src/core/tasks/contracts.js";
 import { currentChildWorktreeNote } from "../runs/foreground/run-worktrees.js";
 import {
@@ -251,16 +253,40 @@ function ensureGlobalTheme(): void {
 }
 
 class OneLine implements Component {
-	constructor(private readonly text: string | (() => string)) {}
+	constructor(
+		private readonly text: string | (() => string),
+		private readonly hasHiddenDetails = false,
+	) {}
 	/** A live line (its text read at each render, such as a running child's elapsed time) keeps the working clock. */
 	isWorking(): boolean {
 		return typeof this.text === "function";
 	}
 	invalidate(): void {}
 	render(width: number): string[] {
-		return width < 1 ? [] : [truncateToWidth(typeof this.text === "string" ? this.text : this.text(), width, "…")];
+		if (width < 1) return [];
+		const text = typeof this.text === "string" ? this.text : this.text();
+		const preview = this.hasHiddenDetails ? atomicHost.toolBlockPreviewLine?.(text, width, true) : undefined;
+		return [preview ?? truncateToWidth(text, width, "…")];
 	}
 }
+
+function managementPreview(
+	text: string,
+	style: (line: string) => string,
+	hasDetails?: (width: number) => boolean,
+): Component {
+	const newline = text.indexOf("\n");
+	const first = style(newline === -1 ? text : text.slice(0, newline));
+	const preview = newline === -1 ? first : first + text.slice(newline);
+	return {
+		invalidate() {},
+		render: (width) => [
+			atomicHost.toolBlockPreviewLine?.(preview, width, hasDetails?.(width)) ?? truncateToWidth(first, width, "…"),
+		],
+	};
+}
+
+const managementText = (text: string) => terminalDisplayText(text).replaceAll("\t", "    ").trim();
 
 const displayText = (text: string) =>
 	text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
@@ -830,7 +856,7 @@ function buildOutcomeToolBlock(input: {
 							failureText: outcome.reason.error.message,
 							theme,
 						})
-					: new OneLine(statusLine),
+					: new OneLine(statusLine, Boolean(promptText || outcome.reason.error.message.includes("\n"))),
 				outputPad: context.outputPad,
 			});
 			return new DynamicToolBlock(() => ({ block, working: false }));
@@ -848,7 +874,7 @@ function buildOutcomeToolBlock(input: {
 						buildToolBlocks: () => [],
 						theme,
 					})
-				: new OneLine(statusLine),
+				: new OneLine(statusLine, Boolean(promptText)),
 			outputPad: context.outputPad,
 		});
 		return new DynamicToolBlock(() => ({ block, working: false }));
@@ -1041,7 +1067,10 @@ function buildOutcomeToolBlock(input: {
 					status,
 					title: "Agent",
 					args,
-					details: new OneLine(statusLine),
+					details: new OneLine(
+						statusLine,
+						Boolean(promptText || record || failure || extractInlineSettledOutput(result, activeTaskId)),
+					),
 					outputPad: context.outputPad,
 				}),
 				working,
@@ -1206,7 +1235,10 @@ function buildForegroundChildToolBlock(input: {
 			status,
 			title: "Agent",
 			args,
-			details: new OneLine(statusLine),
+			details: new OneLine(
+				statusLine,
+				Boolean(rawTask || output || child?.error || child?.toolCalls?.length || child?.messages?.length || live),
+			),
 			outputPad,
 		});
 	}
@@ -1304,18 +1336,12 @@ export function renderSubagentToolResult(
 	}
 	const runControl = result.details?.runControl;
 	if (runControl) {
-		const text = result.content.find((part) => part.type === "text");
+		const outcome = managementText(result.content.find((part) => part.type === "text")?.text ?? "");
+		const message = managementText(runControl.message ?? "");
 		const failed = context.isError === true || (result as { isError?: boolean }).isError === true;
-		if (failed || runControl.children.length === 0)
-			return new Text(
-				theme.fg(
-					failed ? "error" : "dim",
-					`${failed ? "✗ " : ""}${displayText(text?.type === "text" ? text.text : "")}`,
-				),
-				0,
-				0,
-			);
-		const lines = runControl.children.map((child) => {
+		const output = new Container();
+		const structured = !failed && runControl.children.length > 0;
+		const lines = (structured ? runControl.children : []).map((child) => {
 			// Running again or still finishing its worktree, it runs; paused or quit until it is resumed, it is stopped.
 			const mark =
 				child.state === "running" || child.state === "finishing" ? TASK_MARKS.running : TASK_MARKS.stopped;
@@ -1333,8 +1359,28 @@ export function renderSubagentToolResult(
 			);
 			return `${state}${identity}${child.state === "running" ? theme.fg("dim", "\n   continues in its original launch card") : ""}`;
 		});
-		if (runControl.message && options.expanded) lines.push(theme.fg("muted", displayText(runControl.message)));
-		return new Text(lines.join("\n"), 0, 0);
+		if (lines.length > 0) output.addChild(new Text(lines.join("\n"), 0, 0));
+		const status = `${failed ? "✗ " : ""}${outcome}`;
+		const style = (line: string) => theme.fg(failed ? "error" : "dim", line);
+		if (options.expanded) {
+			if (status) output.addChild(new Text(style(status), 0, 0));
+			if (message) output.addChild(new Text(`${theme.bold("Message")}\n${theme.fg("muted", message)}`, 0, 0));
+		} else {
+			if (!structured && status) {
+				if (message) output.addChild(new OneLine(style(status.split("\n", 1)[0] ?? "")));
+				else output.addChild(managementPreview(status, style));
+			}
+			const hidesOutcome = structured && Boolean(outcome || runControl.children.some((child) => child.taskId));
+			if (message) {
+				const hidesStatus = (width: number) =>
+					hidesOutcome || (!structured && (status.includes("\n") || visibleWidth(status) > width));
+				output.addChild(managementPreview(`Message · ${message}`, (line) => theme.fg("muted", line), hidesStatus));
+			} else if (hidesOutcome) {
+				const hint = atomicHost.toolBlockExpandHint?.();
+				if (hint) output.addChild(new Text(hint, 0, 0));
+			}
+		}
+		return output;
 	}
 	if (result.details?.taskRecords && !result.details.taskResponse) {
 		const lines = result.details.taskRecords.flatMap((task) => {
@@ -1357,6 +1403,10 @@ export function renderSubagentToolResult(
 					: []),
 			];
 		});
+		if (!options.expanded && lines.length > 0) {
+			const hint = atomicHost.toolBlockExpandHint?.();
+			if (hint) lines.push(hint);
+		}
 		return new Text(lines.join("\n"), 0, 0);
 	}
 	const response = result.details?.taskResponse;
@@ -1379,7 +1429,26 @@ export function renderSubagentToolResult(
 						: observation.result.kind === "completed"
 							? "success"
 							: "warning";
-			return new Text(theme.fg(color, state), 0, 0);
+			const text = result.content.find((part) => part.type === "text")?.text ?? "";
+			// The first paragraph is the model-facing JSON receipt; later paragraphs carry human-readable output.
+			const bodyStart = text.indexOf("\n\n");
+			const failure =
+				observation.kind === "settled" && observation.result.kind === "failed"
+					? managementText(observation.result.message)
+					: "";
+			const detail = [
+				failure.includes("\n") ? failure : "",
+				bodyStart === -1 ? "" : managementText(text.slice(bodyStart + 2)),
+			]
+				.filter(Boolean)
+				.join("\n\n");
+			const summary = new Text(theme.fg(color, state), 0, 0);
+			if (!detail) return summary;
+			const output = new Container();
+			output.addChild(summary);
+			const style = (line: string) => theme.fg("muted", line);
+			output.addChild(options.expanded ? new Text(style(detail), 0, 0) : managementPreview(detail, style));
+			return output;
 		}
 		const outcomes = response.kind === "parallel" ? response.slots.map((slot) => slot.outcome) : [response];
 		const labels = request && !burst ? expandParallelTasks(request) : [];
@@ -1397,6 +1466,10 @@ export function renderSubagentToolResult(
 		return blocks.length === 1 ? blocks[0]! : new DynamicToolBlockGroup(blocks);
 	}
 	const text = result.content.find((part) => part.type === "text");
+	if (request?.action === "wait" && result.details?.mode === "management" && text) {
+		const outcome = managementText(text.text);
+		return options.expanded ? new Text(outcome, 0, 0) : managementPreview(outcome, (line) => line);
+	}
 	if (text?.type === "text" && text.text.startsWith("Executable agents:")) {
 		const count = text.text.split("\n").filter((line) => line.startsWith("- ") && line !== "- (none)").length;
 		return new Text(

@@ -201,6 +201,8 @@ subagent({ action: "resume", id: "<child-id>", message: "Focus on the failing te
 - **Interrupting control calls.** Pressing `Esc` stops waiting on `pause`, `quit`, or `resume` (already-requested stops finish; unstarted resumes cancel cleanly).
 - **Removed actions.** `kill` and `interrupt` were removed; calls fail and point to `{ action: "quit", id }`.
 
+When you see an expand hint after resuming a subagent, press `Ctrl+O` or your own expand shortcut to see what happened, the task ID, and any message you sent.
+
 #### Messages that resume a finished subagent
 
 Any session allowed to message a subagent under Intercom group and reach rules can wake it. A single-target `intercom` `send` or `ask` to a completed or failed subagent returns immediately with `queued: true`, and the launching session resumes the subagent to handle the message. Calling `subagent({ action: "resume", id: "<intercom-name>", message })` for a subagent launched by another session sends `message` through that same wake queue.

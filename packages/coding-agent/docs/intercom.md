@@ -43,7 +43,9 @@ Sent messages are recorded in session history and confirmed with a notification.
 
 ### From the agent
 
-Agents list sessions and exchange messages through the `intercom` tool. Tool calls and results render as compact transcript rows so message flows stay easy to scan:
+Agents list sessions and exchange messages through the `intercom` tool. The chat shows whether a message was delivered and a short preview. When you see an expand hint, press `Ctrl+O` or your own expand shortcut to read the full message and see the delivery details. In fullscreen mode, you can also click to expand it.
+
+If a message wakes a subagent, expand the notice in the chat that launched it to see the full message, who sent it, and which subagent woke up.
 
 ```typescript
 // List active sessions

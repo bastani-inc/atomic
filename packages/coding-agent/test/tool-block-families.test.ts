@@ -754,7 +754,7 @@ test("Todo, WebSearch and Fetch families format compact headers, summaries, URLs
 		{ expanded: false, isPartial: false },
 		theme,
 	);
-	assert.deepEqual(plain(directFetchComponent.render(80)), ["Fetched 12.4 KB · markdown"]);
+	assert.deepEqual(plain(directFetchComponent.render(80)), ["Fetched 12.4 KB · markdown (ctrl+o to expand)"]);
 
 	for (const narrowWidth of [12, 20]) {
 		const narrowRows = renderFamily(

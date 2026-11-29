@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { hasGroup, normalizeGroup } from "../group.js";
+import { extractProjectedDisplayText } from "../message-display.js";
 import type { ReleasedChildRefusal } from "../types.js";
 import { intercomMessageBytes } from "../message-size.js";
 import type { Message } from "../types.js";
@@ -473,7 +474,7 @@ export class DepartedChildren {
 				if (restored !== undefined && restored.messages !== messages) this.journalAll(departure);
 				if (messages === "wake" && departure.wake === undefined) {
 					const first = this.firstWaker(departure);
-					const started = first === undefined ? undefined : this.startWake(departure, first);
+					const started = first === undefined ? undefined : this.startWake(departure, first.sender, first.held);
 					if (started?.ok === false)
 						this.failQueued(departure, () => notResumedReason(departure.childName, started.why));
 					else if (started !== undefined) wakes.push(started.wake);
@@ -788,7 +789,7 @@ export class DepartedChildren {
 		// A child stopped on purpose is not woken: the message waits for its owner to continue it. Nor is one whose owner is
 		// away, or has not reported it since a restart: its owner is asked once it is back and has.
 		if (messages === "wake" && verdict !== undefined && ownerHere && departure.wake === undefined && !ownerHolds) {
-			const started = this.startWake(departure, sender);
+			const started = this.startWake(departure, sender, held);
 			if (!started.ok) {
 				const error = this.errorFor(departure, ended, target);
 				return { kind: "refused", error, reason: `${error.message} It was not resumed for this message: ${started.why}.` };
@@ -838,6 +839,7 @@ export class DepartedChildren {
 	private startWake(
 		departure: Departure,
 		sender: WakeSender,
+		held: HeldSend,
 	): { readonly ok: true; readonly wake: EndedChildWakeRequest } | { readonly ok: false; readonly why: string } {
 		const budget = this.wakes?.budget?.check(departure.key, sender.wakeKey) ?? { ok: true as const, depth: 1 };
 		if (!budget.ok) return budget;
@@ -847,6 +849,8 @@ export class DepartedChildren {
 		this.armQueueTimer(departure, ENDED_CHILD_WAKE_ANSWER_MS, "its launching session did not answer");
 		this.wakes?.journal?.wake(this.journalDeparture(departure), { id, depth: budget.depth });
 		const childId = departure.verdict?.kind === "ended" ? departure.verdict.childId : departure.restored?.childId;
+		const content = (held.clientMessage.message as Message | undefined)?.content;
+		const messageText = typeof content?.text === "string" ? extractProjectedDisplayText(content) : undefined;
 		return {
 			ok: true,
 			wake: {
@@ -856,6 +860,7 @@ export class DepartedChildren {
 				wakeId: id,
 				waker: sender.waker,
 				depth: budget.depth,
+				...(messageText === undefined ? {} : { messageText }),
 			},
 		};
 	}
@@ -919,7 +924,7 @@ export class DepartedChildren {
 				this.wakes.journal?.ownerAway([this.journalDeparture(departure)], departure.awaySince);
 			} else if (departure.verdict?.kind === "ended" && departure.verdict.messages === "wake" && departure.wake === undefined) {
 				const first = this.firstWaker(departure);
-				const started = first === undefined ? undefined : this.startWake(departure, first);
+				const started = first === undefined ? undefined : this.startWake(departure, first.sender, first.held);
 				if (started?.ok === false) this.failQueued(departure, () => notResumedReason(departure.childName, started.why));
 				else if (started !== undefined) wakes.push(started.wake);
 			}
@@ -932,9 +937,10 @@ export class DepartedChildren {
 	 * Who to name as waking the child for its queue: the sender of its first message never handed over to it. Undefined
 	 * when every message may already have reached it (an earlier broker handed them over): those wake nobody.
 	 */
-	private firstWaker(departure: Departure): WakeSender | undefined {
-		const first = departure.queued.find((held) => !isMaybeDelivered(held));
-		return first === undefined ? undefined : this.wakeSenders.get(first);
+	private firstWaker(departure: Departure): { held: HeldSend; sender: WakeSender } | undefined {
+		const held = departure.queued.find((message) => !isMaybeDelivered(message));
+		const sender = held === undefined ? undefined : this.wakeSenders.get(held);
+		return held === undefined || sender === undefined ? undefined : { held, sender };
 	}
 
 	/**

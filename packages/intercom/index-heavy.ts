@@ -1234,7 +1234,8 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
               customType: ENDED_CHILD_WAKE_MESSAGE_TYPE,
               content: `Resuming subagent \`${notice.childName}\`${notice.childId === undefined ? "" : ` (${notice.childId})`} for an Intercom message from ${waker}. It stays this session's subagent: its result arrives here.`,
               display: true,
-              details: { childName: notice.childName, childId: notice.childId, from: notice.from, depth: notice.depth },
+              // Keep the waking text in display details; only the summary above enters the parent model's context.
+              details: { childName: notice.childName, childId: notice.childId, from: notice.from, depth: notice.depth, message: notice.messageText },
             },
             { triggerTurn: false },
           ),

@@ -77,18 +77,46 @@ function shortenedTitle(title: string, width: number): string {
 	return truncateToWidth(title, width, "…");
 }
 
+/** The transcript's disclosure label, using the current binding (or empty when unbound). */
+export function toolBlockExpandHint(): string {
+	const hint = keyHintIfBound("app.tools.expand", "to expand");
+	return hint ? theme.fg("dim", "(") + hint + theme.fg("dim", ")") : "";
+}
+
+/** Show a one-line preview, leaving space for the binding when the rest is available on expansion. */
+export function toolBlockPreviewLine(text: string, width: number, hasDetails = false): string {
+	const [first, ...rest] = text.split("\n");
+	const line = first ?? "";
+	const hasMoreLines = rest.some((row) => row.trim() !== "");
+	if (!hasDetails && !hasMoreLines && visibleWidth(line) <= width) return line;
+	const hint = toolBlockExpandHint();
+	const hintWidth = visibleWidth(hint);
+	const showHint = hintWidth > 0 && hintWidth + 1 < width;
+	const available = width - (showHint ? hintWidth + 1 : 0);
+	const preview = truncateToWidth(hasMoreLines ? `${line}…` : line, available, "…");
+	return showHint ? `${preview} ${hint}` : preview;
+}
+
 export function collapseToolBlockLines(
 	lines: readonly string[],
 	limit: number,
 	expanded: boolean,
 	tail = false,
+	width?: number,
 ): string[] {
 	const count = Math.max(0, Math.floor(limit));
 	if (expanded || lines.length <= count) return [...lines];
 	const omitted = lines.length - count;
-	const hint = keyHintIfBound("app.tools.expand", "to expand");
-	const label = `… +${omitted} ${tail ? "earlier " : ""}${omitted === 1 ? "line" : "lines"}${hint ? ` (${hint})` : ""}`;
-	const note = theme.fg("dim", label);
+	const hint = toolBlockExpandHint();
+	const countLabel = `… +${omitted} ${tail ? "earlier " : ""}${omitted === 1 ? "line" : "lines"}`;
+	const label = hint ? `${countLabel} ${hint}` : countLabel;
+	const content =
+		width !== undefined && visibleWidth(label) > width
+			? hint && visibleWidth(hint) <= width
+				? hint
+				: truncateToWidth(countLabel, width, "…")
+			: label;
+	const note = theme.fg("dim", content);
 	return tail ? [note, ...lines.slice(lines.length - count)] : [...lines.slice(0, count), note];
 }
 

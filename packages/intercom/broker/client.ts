@@ -293,6 +293,8 @@ export interface EndedChildWakeNotice {
 	readonly wakeId: string;
 	/** The sender of the message that woke it. */
 	readonly from: { readonly id: string; readonly name?: string };
+	/** Display text only; older brokers do not send it. */
+	readonly messageText?: string;
 	/** How far down a chain of wakes this one is (1: its sender was not itself woken). */
 	readonly depth: number;
 }
@@ -1199,7 +1201,7 @@ export class IntercomClient extends EventEmitter {
         break;
       }
       case "ended_child_wake": {
-        const { childName, childId, wakeId, from, depth } = brokerMessage;
+        const { childName, childId, wakeId, from, depth, messageText } = brokerMessage;
         const waker = from as { id?: unknown; name?: unknown } | undefined;
         if (
           typeof childName !== "string" ||
@@ -1209,6 +1211,7 @@ export class IntercomClient extends EventEmitter {
           waker === null ||
           typeof waker.id !== "string" ||
           (waker.name !== undefined && typeof waker.name !== "string") ||
+          (messageText !== undefined && typeof messageText !== "string") ||
           typeof depth !== "number"
         ) {
           throw new Error("Invalid ended_child_wake message");
@@ -1220,6 +1223,7 @@ export class IntercomClient extends EventEmitter {
           wakeId,
           from: { id: waker.id, ...(typeof waker.name === "string" ? { name: waker.name } : {}) },
           depth,
+          ...(messageText === undefined ? {} : { messageText }),
         };
         this.emit("ended_child_wake", notice);
         break;
