@@ -10,17 +10,23 @@ Type `/usage` to see how much of each signed-in subscription’s allowance you�
 Subscription usage
 
   Anthropic account 2 · anthropic-2
-  Weekly (7 d)  ████░░░░░░░░     37% used  Resets in 3 d 20 h · Wed 1:00 PM
+    Session (5h)  ███████████░  96% used  Resets in 1h 12m
+
+    Weekly (7d)   ████████░░░░  71% used  Resets in 3d 20h
 
   OpenAI Codex · openai-codex
-  Not available
+    Not available
 
-  ↑ ↓ scroll  Esc close  r refresh
+  ↑↓ scroll · r refresh · esc cancel
 ```
 
-New figures can appear while the panel is open. Atomic remembers the last figures it received. If a window has reset since then, it shows `0% used` without guessing the next reset time. Times are local.
+The accounts closest to a limit appear first, based on their highest usage percentage. When accounts tie, the one used in this chat comes first, then the rest are listed by name. Accounts without figures appear last.
 
-Use the arrow keys to scroll. Press `Esc` to close or `r` to refresh. The **Fullscreen scrollbar** setting applies to the panel and the chat. Checking usage never spends reset credits. For this chat’s token counts and costs, use `/session` instead.
+Each usage bar shows the percentage used and how long until it resets. Bars change colour at 80% and again at 95%. Without colour, `!` marks 80% or more and `!!` marks 95% or more.
+
+New figures can appear while the panel is open. Atomic remembers the last figures it received. If a window has reset since then, it shows `0% used` without guessing the next reset time.
+
+Use the arrow keys to scroll one line at a time, `PgUp` or `PgDn` to scroll a page, and `Home` or `End` to jump to the top or bottom. Press `r` to refresh, or `Esc` or `Ctrl+C` to close the panel without interrupting the chat. The **Fullscreen scrollbar** setting applies to the panel and the chat. Checking usage never spends reset credits. For this chat’s token counts and costs, use `/session` instead.
 
 ## Check from a script
 

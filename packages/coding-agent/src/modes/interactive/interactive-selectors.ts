@@ -75,6 +75,7 @@ InteractiveModeBase.prototype.showUsageSelector = function (this: InteractiveMod
 								subscriptionsOnly: true,
 							})
 						).accounts,
+			currentProvider: () => this.session.model?.provider,
 			requestRender: () => this.ui.requestRender(),
 			close: () => {
 				done();

@@ -1,5 +1,6 @@
 import {
 	type Component,
+	getKeybindings,
 	HStack,
 	matchesKey,
 	replaceControlCharacters,
@@ -14,14 +15,16 @@ import {
 import { renderLayoutFrame } from "@bastani/atomic-tui/dist/layout.js";
 import type { AccountUsage, UsageRow } from "../../../core/subscription-usage.js";
 import type { UsageWindow } from "../../../core/subscription-usage-endpoints.js";
-import { usageResetLabel, usageWindowLabel } from "../../../core/subscription-usage-format.js";
 import { theme } from "../theme/theme.js";
 import { DynamicBorder } from "./dynamic-border.ts";
+import { navActionText, navFirstKeyText } from "./nav-keys.ts";
+import { formatWorkingElapsed } from "./working-run-meter.ts";
 
 interface UsageSelectorOptions {
 	list(): Promise<UsageRow[]>;
 	load(provider: string, refresh: boolean): Promise<AccountUsage>;
 	observed?(): Promise<AccountUsage[]>;
+	currentProvider?(): string | undefined;
 	requestRender(): void;
 	close(): void;
 	terminalRows(): number;
@@ -42,32 +45,49 @@ function safeLabel(text: string): string {
 	return replaceControlCharacters(stripTerminalSequences(text)).replace(/\s+/g, " ");
 }
 
+function compactDuration(ms: number): string {
+	return formatWorkingElapsed(ms).replace(/ 0[smh]$/, "");
+}
+
+function windowLabel(window: UsageWindow): string {
+	return window.durationSeconds ? `${window.label} (${compactDuration(window.durationSeconds * 1000)})` : window.label;
+}
+
+function resetLabel(window: UsageWindow, now: number): string {
+	if (!window.resetsAt) return "Reset time not reported";
+	const remaining = Date.parse(window.resetsAt) - now;
+	return remaining <= 0 ? "Reset due" : `Resets in ${compactDuration(remaining)}`;
+}
+
 function windowLines(window: UsageWindow, width: number, labelWidth: number, now: number): string[] {
-	const label = usageWindowLabel(window);
-	const percent = `${window.usedPercent}% used`;
-	const reset = usageResetLabel(window, now);
-	const size = width >= 36 ? 12 : 8;
+	const label = windowLabel(window).padEnd(labelWidth);
+	const tone = window.usedPercent >= 95 ? "error" : window.usedPercent >= 80 ? "warning" : "text";
+	const marker = theme.getStyleLevel() === 0 ? (tone === "error" ? " !!" : tone === "warning" ? " !" : "") : "";
+	const percent = theme.fg(tone, `${window.usedPercent}% used${marker}`);
+	const reset = theme.fg("muted", resetLabel(window, now));
+	const available = width - visibleWidth(`${label}  ${percent}  ${reset}`) - 2;
+	const size = Math.min(width, Math.max(4, Math.min(12, available)));
 	const fill =
 		window.usedPercent >= 100
 			? size
 			: window.usedPercent === 0
 				? 0
 				: Math.max(1, Math.floor((window.usedPercent / 100) * size));
-	const tone = window.usedPercent >= 100 ? "error" : window.usedPercent >= 80 ? "warning" : "text";
 	const bar = `${theme.fg(tone, "█".repeat(fill))}${theme.fg("dim", "░".repeat(size - fill))}`;
-	const aligned = `${label.padEnd(labelWidth)}  ${bar}  ${theme.fg(tone, percent.padStart(11))}  ${theme.fg("muted", reset)}`;
-	if (visibleWidth(aligned) <= width) return [aligned];
-	const gauge = `${bar}  ${theme.fg(tone, percent)}`;
-	const time = theme.fg("muted", reset);
+	const gauge = `${bar}  ${percent}`;
+	const summary = `${label}  ${gauge}`;
+	const line = `${summary}  ${reset}`;
+	if (visibleWidth(line) <= width) return [line];
 	return [
-		...wrapTextWithAnsi(label, width),
-		...(visibleWidth(`${gauge}  ${time}`) <= width
-			? [`${gauge}  ${time}`]
-			: [...wrapTextWithAnsi(gauge, width), ...wrapTextWithAnsi(time, width)]),
+		...(visibleWidth(summary) <= width
+			? [summary]
+			: [...wrapTextWithAnsi(label.trimEnd(), width), ...wrapTextWithAnsi(gauge, width)]),
+		...wrapTextWithAnsi(reset, width),
 	];
 }
 
 export class UsageSelector implements Component {
+	readonly capturesViewportInput = true;
 	private readonly rows = new Map<string, UsageRow>();
 	private loading = false;
 	private checking = false;
@@ -153,28 +173,54 @@ export class UsageSelector implements Component {
 			});
 	}
 
-	handleInput(data: string): void {
-		if (matchesKey(data, "escape")) this.options.close();
+	handleInput(data: string): boolean {
+		const keys = getKeybindings();
+		if (keys.matches(data, "tui.select.cancel")) this.options.close();
 		else if (matchesKey(data, "r") && !this.loading) void this.reload(true);
-		else if (matchesKey(data, "up")) this.viewport.scrollBy(-1);
-		else if (matchesKey(data, "down")) this.viewport.scrollBy(1);
+		else if (matchesKey(data, "up") || keys.matches(data, "tui.altScreen.lineUp")) this.viewport.scrollBy(-1);
+		else if (matchesKey(data, "down") || keys.matches(data, "tui.altScreen.lineDown")) this.viewport.scrollBy(1);
+		else if (keys.matches(data, "tui.altScreen.pageUp")) this.viewport.scrollBy(-this.viewport.viewportHeight);
+		else if (keys.matches(data, "tui.altScreen.pageDown")) this.viewport.scrollBy(this.viewport.viewportHeight);
+		else if (matchesKey(data, "home") || keys.matches(data, "tui.altScreen.top")) this.viewport.scrollToStart();
+		else if (matchesKey(data, "end") || keys.matches(data, "tui.altScreen.bottom")) this.viewport.scrollToEnd();
+		else return false;
+		return true;
 	}
 
 	private renderBody(inner: number): string[] {
 		const body: string[] = [];
 		const now = Date.now();
 		const add = (value: string) => body.push(...wrapTextWithAnsi(value, inner));
-		for (const row of this.rows.values()) {
+		const current = this.options.currentProvider?.();
+		const rows = Array.from(this.rows.values(), (row) => ({
+			row,
+			// Accounts without figures sort below even a window with 0% used.
+			highest: hasWindows(row) ? Math.max(...row.windows.map((window) => window.usedPercent)) : -1,
+		}));
+		rows.sort(
+			(a, b) =>
+				b.highest - a.highest ||
+				Number(b.row.provider === current) - Number(a.row.provider === current) ||
+				a.row.name.localeCompare(b.row.name) ||
+				a.row.provider.localeCompare(b.row.provider),
+		);
+		const indent = inner >= 20 ? "  " : "";
+		const detailWidth = inner - indent.length;
+		for (const { row } of rows) {
 			if (body.length) body.push("");
 			const id = row.provider === row.name ? "" : theme.fg("muted", ` · ${safeLabel(row.provider)}`);
 			add(`${theme.bold(safeLabel(row.name))}${id}`);
 			if (hasWindows(row)) {
-				const labelWidth = Math.min(
-					18,
-					Math.max(0, ...row.windows.map((window) => usageWindowLabel(window).length)),
-				);
-				for (const window of row.windows) body.push(...windowLines(window, inner, labelWidth, now));
-			} else add(theme.fg("muted", "Not available"));
+				const labelWidth = Math.min(18, Math.max(...row.windows.map((window) => windowLabel(window).length)));
+				for (const [index, window] of row.windows.entries()) {
+					if (index > 0) body.push("");
+					for (const line of windowLines(window, detailWidth, labelWidth, now)) body.push(`${indent}${line}`);
+				}
+			} else {
+				for (const line of wrapTextWithAnsi(theme.fg("muted", "Not available"), detailWidth)) {
+					body.push(`${indent}${line}`);
+				}
+			}
 		}
 		if (!this.rows.size && !this.loading) add(theme.fg("muted", "Not available"));
 		return body;
@@ -187,7 +233,12 @@ export class UsageSelector implements Component {
 		this.viewport.setScrollbar(this.options.scrollbar?.() ?? "hidden");
 		const rowCount = this.viewport.render(inner).length;
 		const bodyHeight = Math.min(rowCount, capacity);
-		const keys = `${theme.bold("↑ ↓")} scroll  ${theme.bold("Esc")} close  ${theme.bold("r")} refresh`;
+		const bindings = getKeybindings();
+		const up = navActionText(bindings, "tui.altScreen.lineUp") || "↑";
+		const down = navActionText(bindings, "tui.altScreen.lineDown") || "↓";
+		const scroll = up === "↑" && down === "↓" ? "↑↓" : `${up}/${down}`;
+		const cancel = navFirstKeyText(bindings, "tui.select.cancel") || "esc";
+		const keys = `${theme.bold(scroll)} scroll · ${theme.bold("r")} refresh · ${theme.bold(cancel)} cancel`;
 		const head = [
 			...this.border.render(width),
 			`${pad}${truncateToWidth(theme.bold("Subscription usage"), inner)}`,

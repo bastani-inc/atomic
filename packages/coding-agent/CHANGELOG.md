@@ -2,9 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `/usage` shows the accounts closest to a limit first, highlights high usage, and shows how long until each limit resets. Ctrl+C closes the panel without interrupting the chat.
+
 ### Fixed
 
-- `/usage` scrolls with the arrow keys only. The mouse wheel still scrolls the chat.
+- `/usage` scrolls with arrow, page, and jump keys. The mouse wheel still scrolls the chat.
 
 ## [0.10.20] - 2026-11-29
 
