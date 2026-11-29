@@ -16,7 +16,7 @@ import { dirname, join } from "node:path";
 import { getAgentDir, VERSION } from "../config.js";
 import { reportDebugAsync } from "./debug.ts";
 import { ownProcessStartToken, readProcessStartToken } from "./process-start-token.js";
-import { attachSessionClaim } from "./session-claims.js";
+import { holdSessionClaim } from "./session-claims.js";
 import { SessionOpenElsewhereError } from "./session-manager-errors.js";
 import { setForkCopyRefusalNote } from "./storage/session/fork-detach.js";
 import { setSharedHistorySwitchHost } from "./storage/session/shared-history-switch.js";
@@ -169,7 +169,7 @@ interface HeldMarker {
 	readonly sessionId: string;
 	holds: number;
 	/** Releases the resume claim this marker took over (#5135), if any. */
-	readonly releaseClaim: (() => Promise<void>) | undefined;
+	releaseClaim?: () => Promise<void>;
 }
 
 /** Markers this process holds, by store and then session id. */
@@ -218,7 +218,7 @@ export function holdSessionOpenMarker(
 	}
 	let marker = sessions.get(sessionId);
 	if (marker === undefined) {
-		marker = { markers, sessionId, holds: 0, releaseClaim: attachSessionClaim(sessionId) };
+		marker = { markers, sessionId, holds: 0 };
 		sessions.set(sessionId, marker);
 		heldCount++;
 		markers.put(sessionId, ownMarker()).catch(() => {});
@@ -227,6 +227,7 @@ export function holdSessionOpenMarker(
 			heartbeat.unref();
 		}
 	}
+	marker.releaseClaim ??= holdSessionClaim(sessionId);
 	const holding = marker;
 	const owner = sessions;
 	holding.holds++;

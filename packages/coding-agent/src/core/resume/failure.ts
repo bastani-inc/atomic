@@ -1,9 +1,15 @@
+import { SessionAlreadyOpenError } from "../session-manager-errors.js";
 import { isGitUnavailableError, isWorkspaceError } from "../worktree-snapshot/errors.ts";
 import { isResumeError } from "./errors.ts";
 
-/** Whether `error` is a resume failure the user can act on: a typed resume, workspace or Git-availability error. */
+/** Whether `error` is a resume failure the user can act on. */
 export function isResumeFailure(error: unknown): error is Error {
-	return isResumeError(error) || isWorkspaceError(error) || isGitUnavailableError(error);
+	return (
+		error instanceof SessionAlreadyOpenError ||
+		isResumeError(error) ||
+		isWorkspaceError(error) ||
+		isGitUnavailableError(error)
+	);
 }
 
 /**

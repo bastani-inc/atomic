@@ -1,6 +1,8 @@
 import { createInterface } from "node:readline";
 import { createCacheMissModelSource, formatCacheWaste } from "../../core/cache-stats.ts";
+import { isResumeFailure } from "../../core/resume/failure.ts";
 import { formatResumeTimings, latestResumeTimings } from "../../core/resume/timings.ts";
+import { SessionAlreadyOpenError } from "../../core/session-manager-errors.js";
 import {
 	readSessionUsageDetails,
 	type SessionUsageDetails,
@@ -18,7 +20,6 @@ import {
 } from "../../core/session-worktree-snapshots.ts";
 import { parseSlashCommand } from "../../core/slash-commands.js";
 import { formatToolStatus, type ToolStatusReport } from "../../core/tool-status.js";
-import { isGitUnavailableError, isWorkspaceError } from "../../core/worktree-snapshot/errors.ts";
 import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import { type HelperLaunch, helperLaunchAsync, missingHelperOptions } from "../../utils/helper-command.ts";
 import { getEngineSessionStats } from "../interactive-engine/engine-session-stats.js";
@@ -238,7 +239,11 @@ InteractiveModeBase.prototype.handleImportCommand = async function (
 				case "continue": {
 					const result = await withSessionLoading(this, "Importing session", () =>
 						this.runtimeHost.importFromJsonl(inputPath, error.issue.fallbackCwd),
-					);
+					).catch((failure: unknown) => {
+						if (!(failure instanceof SessionAlreadyOpenError)) throw failure;
+						this.showError(failure.message);
+						return { cancelled: true };
+					});
 					if (result.cancelled) {
 						this.showStatus("Import cancelled");
 						return;
@@ -260,7 +265,7 @@ InteractiveModeBase.prototype.handleImportCommand = async function (
 			this.showError(`Failed to import session: ${error.message}`);
 			return;
 		}
-		if (isWorkspaceError(error) || isGitUnavailableError(error)) {
+		if (isResumeFailure(error)) {
 			this.showError(error.message);
 			return;
 		}

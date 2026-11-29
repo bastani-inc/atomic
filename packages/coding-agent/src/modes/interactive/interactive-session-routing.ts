@@ -1,7 +1,10 @@
 import { dirname } from "node:path";
 import type { Focusable } from "@bastani/atomic-tui";
 import { isResumeFailure } from "../../core/resume/failure.ts";
+import { acquireLiveSessionClaim } from "../../core/session-claims.js";
 import type { SessionInfo } from "../../core/session-manager.ts";
+import { SessionAlreadyOpenError } from "../../core/session-manager-errors.js";
+import { createSessionId } from "../../core/session-manager-validation.js";
 import { worktreeRestoreNotices } from "../../core/session-worktree-snapshots.ts";
 import { canonicalizePathAsync } from "../../utils/paths.ts";
 import { loadOnDemand } from "../../utils/updated-install.ts";
@@ -510,7 +513,11 @@ InteractiveModeBase.prototype.handleResumeSession = async function (
 							history: "tail",
 							onProgress,
 						}),
-					);
+					).catch((failure: unknown) => {
+						if (!(failure instanceof SessionAlreadyOpenError)) throw failure;
+						this.showError(failure.message);
+						return { cancelled: true };
+					});
 					if (!result.cancelled) finishMissingCwdResume(this, `Resumed session in ${error.issue.fallbackCwd}`);
 					return result;
 				}
@@ -539,12 +546,13 @@ async function forkIntoActiveStore(
 	mode: InteractiveModeBase,
 	source: MissingCwdForkSource,
 	cwd: string,
+	id: string,
 ): Promise<SessionManager> {
 	const store = mode.sessionManager.getSessionStore();
-	if ("exportPath" in source) return SessionManager.forkFrom(source.exportPath, cwd, store);
+	if ("exportPath" in source) return SessionManager.forkFrom(source.exportPath, cwd, store, { id });
 	const stored = await mode.sessionManager.openSessionById(source.sessionId, undefined, source.sessionDirectory);
 	try {
-		return await stored.forkTo(cwd, store);
+		return await stored.forkTo(cwd, store, { id });
 	} finally {
 		if (stored.getSessionStore() !== store) await stored.getSessionStore().close();
 	}
@@ -561,18 +569,25 @@ InteractiveModeBase.prototype.switchToForkedSession = async function (
 	options?: Parameters<ExtensionCommandContext["switchSession"]>[1],
 ): Promise<{ cancelled: boolean }> {
 	const { result, forkId } = await withSessionLoading(this, "Forking session", async (onProgress) => {
-		const fork = await forkIntoActiveStore(this, source, cwd);
-		const forkId = fork.getSessionId();
-		const result = await this.runtimeHost.switchSession(forkId, {
-			withSession: options?.withSession,
-			projectTrustContextFactory: (forkCwd) => this.createProjectTrustContext(forkCwd),
-			history: "tail",
-			onProgress,
-			// The fork is a new session, which the session that opens it by ID cannot tell by itself.
-			startedSession: fork,
-		});
-		if (result.cancelled) await this.sessionManager.deleteSession(forkId);
-		return { result, forkId };
+		const forkId = createSessionId();
+		const releaseClaim = this.sessionManager.isPersisted()
+			? await acquireLiveSessionClaim(forkId, { agentDir: this.runtimeHost.services.agentDir })
+			: undefined;
+		try {
+			const fork = await forkIntoActiveStore(this, source, cwd, forkId);
+			const result = await this.runtimeHost.switchSession(forkId, {
+				withSession: options?.withSession,
+				projectTrustContextFactory: (forkCwd) => this.createProjectTrustContext(forkCwd),
+				history: "tail",
+				onProgress,
+				// The fork is a new session, which the session that opens it by ID cannot tell by itself.
+				startedSession: fork,
+			});
+			if (result.cancelled) await this.sessionManager.deleteSession(forkId);
+			return { result, forkId };
+		} finally {
+			await releaseClaim?.();
+		}
 	});
 	if (!result.cancelled) finishMissingCwdResume(this, `Forked into new session ${forkId} in ${cwd}`);
 	return result;

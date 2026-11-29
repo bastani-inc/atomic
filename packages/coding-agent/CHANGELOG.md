@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Switching sessions now refuses to open a session that another Atomic process is using, without leaving your current session.
+
 ## [0.10.20-alpha.1] - 2026-11-28
 
 Atomic remembers your subscription usage across sessions and makes long conversations faster and easier to reopen.

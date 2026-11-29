@@ -2,6 +2,7 @@ import { parseSerializedCompactionError, rehydrateCompactionError } from "../../
 import { rehydrateDebugError } from "../../core/debug-errors.ts";
 import { CredentialSynchronizationError } from "../../core/model-runtime.js";
 import { isSerializedMissingSessionCwdError, rehydrateMissingSessionCwdError } from "../../core/session-cwd.ts";
+import { SessionAlreadyOpenError } from "../../core/session-manager-errors.js";
 import type { RpcResponse } from "./rpc-types.ts";
 
 /**
@@ -22,6 +23,16 @@ export function assertRpcSuccess(response: RpcResponse): void {
 			undefined,
 			{ cause: new Error(response.error) },
 		);
+	}
+	if (response.errorCode === "session_already_open") {
+		const details = response.errorDetails;
+		if (
+			typeof details?.sessionId === "string" &&
+			typeof details.pid === "number" &&
+			typeof details.host === "string"
+		) {
+			throw new SessionAlreadyOpenError(details.sessionId, details);
+		}
 	}
 	if (response.errorCode === "missing_session_cwd" && isSerializedMissingSessionCwdError(response.errorDetails)) {
 		throw rehydrateMissingSessionCwdError(response.errorDetails);

@@ -1,6 +1,6 @@
 /**
- * Which process resumed a session (#5135): `atomic --session`, `--resume` and `--continue` claim the session they open
- * before they write to it or restore its checkouts, so that two processes never resume one session at once. A claim is
+ * Which process owns a live session (#5135): startup and replacement paths claim it before they write to it or restore
+ * its checkouts, so that two processes sharing the agent directory never open one session for writing at once. A claim is
  * a file `session-claims/<session id>.json` under the agent directory, created atomically: it is written in full under
  * a name of its own, flushed, and then linked into place, which fails when a claim is already there. It names the
  * holder's host, pid and, where that can be read, when the holder started, so a later process given the same pid is
@@ -22,12 +22,23 @@ import {
 	statSync,
 	writeSync,
 } from "node:fs";
-import { readFile, rm, stat, utimes } from "node:fs/promises";
+import { link, mkdir, open, readFile, rename, rm, stat, utimes } from "node:fs/promises";
 import { hostname } from "node:os";
-import { join } from "node:path";
-import { prepareTakeoverMutex, putBack, removeAside, takeTakeoverMutex } from "./lock-takeover.js";
-import { processStartToken } from "./process-start-token.js";
+import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+	prepareTakeoverMutex,
+	processMayRunAsync,
+	putBack,
+	putBackAsync,
+	removeAside,
+	removeAsideAsync,
+	takeTakeoverMutex,
+	takeTakeoverMutexAsync,
+} from "./lock-takeover.js";
+import { processStartToken, processStartTokenAsync } from "./process-start-token.js";
 import { SessionAlreadyOpenError } from "./session-manager-errors.js";
+import { assertValidSessionId } from "./session-manager-validation.js";
 
 /** How often a held claim's heartbeat is refreshed. */
 const HEARTBEAT_MS = 15_000;
@@ -49,12 +60,17 @@ interface ClaimRecord {
 
 interface HeldClaim {
 	readonly path: string;
-	/** Whether the session's open marker took this claim over: closing the session releases the claim. */
-	attached: boolean;
+	/** Open markers that took this claim over: closing the last session releases the claim. */
+	attachments: number;
+	/** Preflight holds, which keep the claim across a same-ID replacement. */
+	reservations: number;
+	/** An outstanding claimSession() caller that has not handed the claim to a marker. */
+	unattached: boolean;
 }
 
 /** The claims this process holds, by session id. */
 const held = new Map<string, HeldClaim>();
+const acquiring = new Map<string, Promise<HeldClaim>>();
 let heartbeat: ReturnType<typeof setInterval> | undefined;
 
 function claimPath(agentDir: string, sessionId: string): string {
@@ -123,6 +139,11 @@ function holderRuns(record: ClaimRecord, ageMs: number): boolean {
 	return processAlive(record.pid);
 }
 
+async function holderRunsAsync(record: ClaimRecord, ageMs: number): Promise<boolean> {
+	if (record.host !== hostname()) return ageMs <= STALE_MS;
+	return record.pid !== process.pid && processMayRunAsync(record);
+}
+
 /** Writes `record` in full under a name of its own, flushed, and links it to `path`; false when a claim is there. */
 function linkClaim(path: string, record: ClaimRecord): boolean {
 	const staging = `${path}.${record.token}.tmp`;
@@ -141,6 +162,27 @@ function linkClaim(path: string, record: ClaimRecord): boolean {
 		throw error;
 	} finally {
 		rmSync(staging);
+	}
+}
+
+async function linkClaimAsync(path: string, record: ClaimRecord): Promise<boolean> {
+	const staging = `${path}.${record.token}.tmp`;
+	const file = await open(staging, "w");
+	try {
+		try {
+			await file.writeFile(JSON.stringify(record));
+			await file.sync();
+		} finally {
+			await file.close();
+		}
+		await link(staging, path);
+		return true;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+		throw error;
+	} finally {
+		// Do not lose track of a successfully linked claim if staging cleanup fails.
+		await rm(staging, { force: true }).catch(() => {});
 	}
 }
 
@@ -177,6 +219,41 @@ function removeDeadClaim(path: string, token: string | undefined): void {
 	} finally {
 		mutex.release();
 	}
+}
+
+async function removeDeadClaimAsync(path: string, token: string | undefined): Promise<void> {
+	const mutex = await takeTakeoverMutexAsync(path, TAKEOVER_WAIT_MS);
+	if (mutex === undefined) {
+		await delay(TAKEOVER_WAIT_MS);
+		return;
+	}
+	try {
+		const claim = await readClaimAsync(path);
+		if (claim === undefined || claim.record?.token !== token) return;
+		if (claim.record !== undefined && (await holderRunsAsync(claim.record, claim.ageMs))) return;
+		if (!(await mutex.owned())) return;
+		const aside = `${path}.${randomUUID()}.dead`;
+		try {
+			await rename(path, aside);
+		} catch {
+			// Gone meanwhile: the next attempt links a claim in its place.
+			return;
+		}
+		if ((await readClaimAsync(aside))?.record?.token === token) await removeAsideAsync(aside);
+		else await putBackAsync(aside, path);
+	} finally {
+		await mutex.release();
+	}
+}
+
+function registerClaim(sessionId: string, path: string, unattached: boolean): HeldClaim {
+	const claim: HeldClaim = { path, attachments: 0, reservations: 0, unattached };
+	held.set(sessionId, claim);
+	if (heartbeat === undefined) {
+		heartbeat = setInterval(refreshClaims, HEARTBEAT_MS);
+		heartbeat.unref();
+	}
+	return claim;
 }
 
 function refreshClaims(): void {
@@ -262,9 +339,11 @@ async function claimHolderAsync(path: string): Promise<ClaimRecord | undefined> 
  * nothing, and the claim lasts until the session closes or this process exits.
  */
 export function claimSession(sessionId: string, options: { readonly agentDir: string }): () => void {
+	assertValidSessionId(sessionId);
 	// Held by this process already: its holder keeps it.
 	if (held.has(sessionId)) return () => {};
-	if (releasing.has(sessionId)) throw new SessionAlreadyOpenError(sessionId, { pid: process.pid, host: hostname() });
+	if (releasing.has(sessionId) || acquiring.has(sessionId))
+		throw new SessionAlreadyOpenError(sessionId, { pid: process.pid, host: hostname() });
 	const path = claimPath(options.agentDir, sessionId);
 	mkdirSync(join(options.agentDir, "session-claims"), { recursive: true });
 	const started = processStartToken(process.pid);
@@ -276,14 +355,11 @@ export function claimSession(sessionId: string, options: { readonly agentDir: st
 	};
 	for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
 		if (linkClaim(path, record)) {
-			const claim: HeldClaim = { path, attached: false };
-			held.set(sessionId, claim);
-			if (heartbeat === undefined) {
-				heartbeat = setInterval(refreshClaims, HEARTBEAT_MS);
-				heartbeat.unref();
-			}
+			const claim = registerClaim(sessionId, path, true);
 			return () => {
-				if (!claim.attached) dropClaim(sessionId, claim);
+				if (!claim.unattached) return;
+				claim.unattached = false;
+				if (!claim.reservations) dropClaim(sessionId, claim);
 			};
 		}
 		const current = readClaim(path);
@@ -297,13 +373,100 @@ export function claimSession(sessionId: string, options: { readonly agentDir: st
 	throw new SessionAlreadyOpenError(sessionId, current ?? { pid: 0, host: "unknown" });
 }
 
+async function claimSessionAsync(sessionId: string, path: string): Promise<HeldClaim> {
+	await releaseFinished(sessionId);
+	await mkdir(dirname(path), { recursive: true });
+	const started = await processStartTokenAsync(process.pid);
+	const record: ClaimRecord = {
+		token: PROCESS_TOKEN,
+		pid: process.pid,
+		host: hostname(),
+		...(started === undefined ? {} : { started }),
+	};
+	for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+		if (await linkClaimAsync(path, record)) return registerClaim(sessionId, path, false);
+		const current = await readClaimAsync(path);
+		if (current === undefined) continue;
+		if (current.record !== undefined && (await holderRunsAsync(current.record, current.ageMs))) {
+			throw new SessionAlreadyOpenError(sessionId, current.record);
+		}
+		await removeDeadClaimAsync(path, current.record?.token);
+	}
+	const holder = (await readClaimAsync(path))?.record;
+	throw new SessionAlreadyOpenError(sessionId, holder ?? { pid: 0, host: "unknown" });
+}
+
+export interface LiveSessionClaimOptions {
+	readonly agentDir: string;
+	/** Read-only interactive mirror: preserve an existing host claim but never contend with our own engine. */
+	readonly mirror?: boolean;
+	/** The host may already hold the engine startup session or have just forked this target. */
+	readonly hostPid?: number;
+}
+
+/** Reserve the live writer's claim before it reads and writes the target; its open marker takes over on success. */
+export async function acquireLiveSessionClaim(
+	sessionId: string,
+	options: LiveSessionClaimOptions,
+): Promise<() => Promise<void>> {
+	assertValidSessionId(sessionId);
+	const path = claimPath(options.agentDir, sessionId);
+	let claim = held.get(sessionId);
+	if (claim === undefined && !options.mirror && options.hostPid !== undefined) {
+		const current = await readClaimAsync(path);
+		if (
+			current?.record !== undefined &&
+			current.record.pid === options.hostPid &&
+			current.record.host === hostname() &&
+			(await holderRunsAsync(current.record, current.ageMs))
+		)
+			return async () => {};
+		claim = held.get(sessionId);
+	}
+	if (claim === undefined) {
+		if (options.mirror) return async () => {};
+		let pending = acquiring.get(sessionId);
+		if (pending === undefined) {
+			pending = claimSessionAsync(sessionId, path).finally(() => acquiring.delete(sessionId));
+			acquiring.set(sessionId, pending);
+		}
+		claim = await pending;
+	}
+	const reserved = claim;
+	reserved.reservations++;
+	let released = false;
+	return async () => {
+		if (released) return;
+		released = true;
+		reserved.reservations--;
+		await dropUnusedClaim(sessionId, reserved);
+	};
+}
+
+function dropUnusedClaim(sessionId: string, claim: HeldClaim): Promise<void> | undefined {
+	if (!claim.unattached && !claim.attachments && !claim.reservations) return dropClaimAsync(sessionId, claim);
+}
+
 /**
  * Hands the claim this process holds for `sessionId`, if any, to the session's open marker (#5135): the claim then
  * lasts until the returned function is called, when the session closes. That function never rejects.
  */
 export function attachSessionClaim(sessionId: string): (() => Promise<void>) | undefined {
+	if (held.get(sessionId)?.attachments) return undefined;
+	return holdSessionClaim(sessionId);
+}
+
+/** Different store handles can hold separate open markers for the same process claim. */
+export function holdSessionClaim(sessionId: string): (() => Promise<void>) | undefined {
 	const claim = held.get(sessionId);
-	if (claim === undefined || claim.attached) return undefined;
-	claim.attached = true;
-	return () => dropClaimAsync(sessionId, claim);
+	if (claim === undefined) return undefined;
+	claim.attachments++;
+	claim.unattached = false;
+	let released = false;
+	return async () => {
+		if (released) return;
+		released = true;
+		claim.attachments--;
+		await dropUnusedClaim(sessionId, claim);
+	};
 }

@@ -2,6 +2,7 @@ import { dirname } from "node:path";
 import type { ThinkingLevel } from "@bastani/atomic-agent-core";
 import { type AuthInteraction, drainPendingOAuthRotations, OAUTH_SHUTDOWN_DRAIN_MS } from "@bastani/atomic-ai";
 import { type Api, type Model, modelsAreEqual } from "@bastani/atomic-ai/compat";
+import { interactiveEngineStartupEnv } from "../utils/interactive-engine-env.js";
 import { resolvePath } from "../utils/paths.ts";
 import { AgentRehydrateError, isLocalOnlySessionStorage } from "./agent-rehydrate-errors.ts";
 import type { AgentSession } from "./agent-session.js";
@@ -34,6 +35,7 @@ import {
 	sessionResumeOptions,
 } from "./resume/session-resume.ts";
 import type { CreateAgentSessionResult } from "./sdk.ts";
+import { acquireLiveSessionClaim } from "./session-claims.js";
 import { assertSessionCwdExists, findMissingSessionCwdIssueAsync, MissingSessionCwdError } from "./session-cwd.ts";
 import { withHistoryLoadObserver } from "./session-history-progress.js";
 import { sessionLifecycleCreation, sessionLifecycleScopes } from "./session-lifecycle-scope.ts";
@@ -51,6 +53,7 @@ import {
 	trackSessionWork,
 } from "./session-lifecycle-work.ts";
 import { SessionEntryError, SessionManager } from "./session-manager.ts";
+import { createSessionId } from "./session-manager-validation.js";
 import { type StorageFailureCause, StorageRollbackError } from "./storage/errors.js";
 import { JsonlSessionStore } from "./storage/session/jsonl-session-store.js";
 import type { SessionStore } from "./storage/session/types.js";
@@ -149,6 +152,13 @@ function closeFailure(session: AgentSession, failure: Error): AgentRehydrateErro
  */
 export const HOST_STARTED_SESSION: unique symbol = Symbol("host-started-session");
 
+type ReserveReplacementClaim = (id: string, options?: { borrowHost?: boolean; persisted?: boolean }) => Promise<void>;
+
+function interactiveEngineClaimHostPid(): number | undefined {
+	const env = interactiveEngineStartupEnv();
+	return env.child === "1" && env.hostPid !== undefined ? Number(env.hostPid) : undefined;
+}
+
 export class AgentSessionRuntime {
 	private rebindSession?: (session: AgentSession) => Promise<void>;
 	private beforeSessionInvalidate?: () => void;
@@ -199,16 +209,37 @@ export class AgentSessionRuntime {
 		await finalize();
 	}
 
-	private replace<T>(operation: () => Promise<T>): Promise<T> {
+	/** The isolated host views sessions already opened by its writer, the engine. */
+	protected sessionClaimMirror = false;
+
+	private claimSessionTarget(sessionId: string, borrowHost = false): Promise<() => Promise<void>> {
+		return acquireLiveSessionClaim(sessionId, {
+			agentDir: this.services.agentDir,
+			mirror: this.sessionClaimMirror,
+			hostPid: borrowHost ? interactiveEngineClaimHostPid() : undefined,
+		});
+	}
+
+	private replace<T>(operation: (claim: ReserveReplacementClaim) => Promise<T>): Promise<T> {
 		registerSessionRetirement(this.session);
 		return this.admit(async () => {
 			this.replacements++;
 			let outcome: { value: T } | { error: unknown };
+			let releaseClaim: (() => Promise<void>) | undefined;
 			try {
-				outcome = { value: await operation() };
+				outcome = {
+					value: await operation(
+						async (id, { borrowHost, persisted = this.session.sessionManager.isPersisted() } = {}) => {
+							if (persisted) releaseClaim = await this.claimSessionTarget(id, borrowHost);
+							this.assertOpen();
+						},
+					),
+				};
 			} catch (error) {
 				outcome = { error };
 				this.retainCleanupFailures(error);
+			} finally {
+				await releaseClaim?.();
 			}
 			this.replacements--;
 			if (this.replacements === 0 && (this.session as unknown as AgentSessionInternalSurface)._disposed) {
@@ -741,7 +772,7 @@ export class AgentSessionRuntime {
 			startedSession?: SessionManager | typeof HOST_STARTED_SESSION;
 		},
 	): Promise<{ cancelled: boolean }> {
-		return this.replace(async () => {
+		return this.replace(async (claim) => {
 			const beforeResult = await this.emitBeforeSwitch("resume", sessionId);
 			this.assertOpen();
 			if (beforeResult.cancelled) {
@@ -749,6 +780,10 @@ export class AgentSessionRuntime {
 			}
 
 			const previousSessionId = this.session.sessionId;
+			await claim(sessionId, {
+				borrowHost: sessionId === previousSessionId || options?.startedSession === HOST_STARTED_SESSION,
+				persisted: options?.sessionDirectory !== undefined || this.session.sessionManager.isPersisted(),
+			});
 			const onProgress = options?.onProgress;
 			const openHistory = () =>
 				this.boundedSessionLookup(
@@ -801,7 +836,7 @@ export class AgentSessionRuntime {
 		setup?: (sessionManager: SessionManager) => Promise<void>;
 		withSession?: (ctx: ReplacedSessionContext) => Promise<void>;
 	}): Promise<{ cancelled: boolean }> {
-		return this.replace(async () => {
+		return this.replace(async (claim) => {
 			const beforeResult = await this.emitBeforeSwitch("new");
 			this.assertOpen();
 			if (beforeResult.cancelled) {
@@ -809,7 +844,10 @@ export class AgentSessionRuntime {
 			}
 
 			const previousSessionId = this.session.sessionId;
+			const id = createSessionId();
+			await claim(id);
 			const sessionManager = await SessionManager.create(this.session.sessionManager.getSessionStore(), this.cwd, {
+				id,
 				parentSession: options?.parentSession,
 			});
 
@@ -832,7 +870,7 @@ export class AgentSessionRuntime {
 		entryId: string,
 		options?: { position?: "before" | "at"; withSession?: (ctx: ReplacedSessionContext) => Promise<void> },
 	): Promise<{ cancelled: boolean; selectedText?: string }> {
-		return this.replace(async () => {
+		return this.replace(async (claim) => {
 			const position = options?.position ?? "before";
 			const beforeResult = await this.emitBeforeFork(entryId, { position });
 			this.assertOpen();
@@ -865,10 +903,12 @@ export class AgentSessionRuntime {
 				previousSessionId,
 				this.session.sessionManager.getCwd(),
 			);
+			const id = createSessionId();
+			await claim(id);
 			if (!targetLeafId) {
-				await sessionManager.newSession({ parentSession: previousSessionId });
+				await sessionManager.newSession({ id, parentSession: previousSessionId });
 			} else {
-				await sessionManager.createBranchedSession(targetLeafId);
+				await sessionManager.createBranchedSession(targetLeafId, { id });
 			}
 			await this.teardownCurrent("fork", sessionManager.getSessionId());
 			await this.apply(
@@ -886,7 +926,7 @@ export class AgentSessionRuntime {
 
 	/** Import a format-4 JSONL export into the active session store. */
 	async importFromJsonl(inputPath: string, cwdOverride?: string): Promise<{ cancelled: boolean }> {
-		return this.replace(async () => {
+		return this.replace(async (claim) => {
 			const resolvedPath = resolvePath(inputPath);
 			if (!(await pathExists(resolvedPath))) throw new SessionImportFileNotFoundError(resolvedPath);
 			const source = await JsonlSessionStore.open(dirname(resolvedPath), { scanExisting: false });
@@ -901,7 +941,7 @@ export class AgentSessionRuntime {
 			if (beforeResult.cancelled) return beforeResult;
 			const previousSessionId = this.session.sessionId;
 			const { sessionManager, unrecorded } = await this.resumeWorktree(
-				await this.session.sessionManager.importFromJsonl(resolvedPath, cwdOverride),
+				await this.session.sessionManager.importFromJsonl(resolvedPath, cwdOverride, claim),
 			);
 			const missingCwd = await findMissingSessionCwdIssueAsync(sessionManager, this.cwd);
 			if (missingCwd !== undefined) {
@@ -987,35 +1027,42 @@ export class AgentSessionRuntime {
 				localOnly: isLocalOnlySessionStorage(storage),
 			});
 		}
-		const opened = await this.boundedSessionLookup(
-			this.session.sessionManager.openSessionById(sessionId, undefined, undefined, { history }),
-			sessionId,
-		);
-		const sessionManager = await this.continueWhereItWorked(opened, history);
-		const cwd = sessionManager.getCwd();
-		const result = await sessionLifecycleCreation.run({ scope: {} }, () =>
-			this.sessionFactory({
-				cwd,
-				agentDir: this.services.agentDir,
-				sessionManager,
-				sessionStartEvent: { type: "session_start", reason: "resume" },
-				...(cwd === this.services.cwd ? { services: this.services } : {}),
-			}),
-		);
-		const session = result.session;
-		this.rehydrated.set(sessionId, session);
-		onSessionClose(session as unknown as AgentSessionInternalSurface, () => this.rehydrated.delete(sessionId));
-		if (this.closed) {
-			const cleanupCause = await session.dispose().then(
-				() => undefined,
-				(failure: Error) => closeFailure(session, failure),
+		const releaseClaim = this.session.sessionManager.isPersisted()
+			? await this.claimSessionTarget(sessionId)
+			: undefined;
+		try {
+			const opened = await this.boundedSessionLookup(
+				this.session.sessionManager.openSessionById(sessionId, undefined, undefined, { history }),
+				sessionId,
 			);
-			throw Object.assign(new Error("Session is closed"), {
-				code: "SessionClosed",
-				...(cleanupCause === undefined ? {} : { cleanupCause }),
-			});
+			const sessionManager = await this.continueWhereItWorked(opened, history);
+			const cwd = sessionManager.getCwd();
+			const result = await sessionLifecycleCreation.run({ scope: {} }, () =>
+				this.sessionFactory({
+					cwd,
+					agentDir: this.services.agentDir,
+					sessionManager,
+					sessionStartEvent: { type: "session_start", reason: "resume" },
+					...(cwd === this.services.cwd ? { services: this.services } : {}),
+				}),
+			);
+			const session = result.session;
+			this.rehydrated.set(sessionId, session);
+			onSessionClose(session as unknown as AgentSessionInternalSurface, () => this.rehydrated.delete(sessionId));
+			if (this.closed) {
+				const cleanupCause = await session.dispose().then(
+					() => undefined,
+					(failure: Error) => closeFailure(session, failure),
+				);
+				throw Object.assign(new Error("Session is closed"), {
+					code: "SessionClosed",
+					...(cleanupCause === undefined ? {} : { cleanupCause }),
+				});
+			}
+			return session;
+		} finally {
+			await releaseClaim?.();
 		}
-		return session;
 	}
 
 	/** Number of live sessions this runtime rehydrated; counted by tests. */
@@ -1121,7 +1168,13 @@ export async function createAgentSessionRuntime(
 		interactive?: boolean;
 	},
 ): Promise<AgentSessionRuntime> {
+	let releaseClaim: (() => Promise<void>) | undefined;
 	try {
+		if (options.sessionManager.isPersisted())
+			releaseClaim = await acquireLiveSessionClaim(options.sessionManager.getSessionId(), {
+				agentDir: options.agentDir,
+				hostPid: interactiveEngineClaimHostPid(),
+			});
 		await assertSessionCwdExists(options.sessionManager, options.cwd);
 		const result = await sessionLifecycleCreation.run({ scope: {} }, () => createRuntime(options));
 		return new AgentSessionRuntime(
@@ -1142,6 +1195,8 @@ export async function createAgentSessionRuntime(
 			throw new StorageRollbackError(error as StorageFailureCause, cause as StorageFailureCause);
 		}
 		throw error;
+	} finally {
+		await releaseClaim?.();
 	}
 }
 

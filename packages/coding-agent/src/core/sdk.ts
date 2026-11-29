@@ -87,6 +87,7 @@ import { prepareSessionResume, savedProjectTrustAsync, sessionResumeOptions } fr
 import { restoredCacheCheckpoint, restoredThinkingBudgets, withCacheCheckpoint } from "./resume-cache-checkpoint.ts";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult, ResourceAdmission } from "./sdk-types.ts";
 import { sessionAccountCheckpoint } from "./session-account-model.ts";
+import { acquireLiveSessionClaim } from "./session-claims.js";
 import { sessionLifecycleCreation, sessionLifecycleScopes } from "./session-lifecycle-scope.ts";
 import {
 	ownedSessionManagerStores,
@@ -98,6 +99,7 @@ import {
 } from "./session-lifecycle-work.ts";
 import { SessionManager } from "./session-manager.ts";
 import { physicalForkHeader } from "./session-manager-core.ts";
+import { createSessionId } from "./session-manager-validation.js";
 import { prepareSessionOpenMarkers } from "./session-open-markers.js";
 import { registerStartupRollback, rollbackStartup } from "./session-startup-rollback.ts";
 import { resolveSessionStore } from "./session-storage.js";
@@ -108,6 +110,7 @@ import { ownedSettingsManagers } from "./settings-write-ownership.ts";
 import { defaultSessionDatabasePath } from "./storage/file-identity.js";
 import { validateProcessStorageAsync } from "./storage/process-selection.js";
 import { selectStorage } from "./storage/selection.js";
+import { MemorySessionStore } from "./storage/session/memory-session-store.js";
 import type { SessionStore } from "./storage/session/types.js";
 import { setUsageObservationStore, usageObservationStore } from "./storage/session/usage-observations.js";
 import { createChildCommandTaskOwner } from "./tasks/child-command-owner.js";
@@ -292,6 +295,8 @@ function createScopedSession(
 					}
 					if (!failures.length) await acquisition.release?.();
 					throw factoryRollbackError(error, failures);
+				} finally {
+					await acquisition.releaseClaim?.();
 				}
 			},
 		);
@@ -356,6 +361,7 @@ async function sessionResumedOnThisNode(
 interface SessionAcquisition {
 	store?: SessionStore;
 	release?: () => Promise<void>;
+	releaseClaim?: () => Promise<void>;
 	/** The supplied session as its resume opened it, holding the pooled worktrees it continues in (#4748). */
 	resumed?: SessionManager;
 }
@@ -375,6 +381,10 @@ async function constructAgentSession(
 	if (workspace !== undefined) await assertSessionManagerInWorktreeAsync(workspace, options.sessionManager);
 	const agentDir = options.agentDir ? resolvePath(options.agentDir) : getDefaultAgentDir();
 	await validateProcessStorageAsync(agentDir);
+	// CLI assembly has already claimed the session; public SDK sessions open it here.
+	if (!deferStart && options.sessionManager?.isPersisted()) {
+		acquisition.releaseClaim = await acquireLiveSessionClaim(options.sessionManager.getSessionId(), { agentDir });
+	}
 	const suppliedSession =
 		options.cwd === undefined && workspace === undefined
 			? await sessionResumedOnThisNode(options.sessionManager, agentDir, options.settingsManager, options.snapshots)
@@ -439,7 +449,10 @@ async function constructAgentSession(
 			sessionStore,
 		});
 		if (store !== options.sessionStore) acquisition.store = store;
-		sessionManager = await SessionManager.create(store, cwd);
+		const id = createSessionId();
+		if (!(store instanceof MemorySessionStore))
+			acquisition.releaseClaim = await acquireLiveSessionClaim(id, { agentDir });
+		sessionManager = await SessionManager.create(store, cwd, { id });
 	}
 	setUsageObservationStore(modelRuntime, usageObservationStore(sessionManager.getSessionStore()));
 
