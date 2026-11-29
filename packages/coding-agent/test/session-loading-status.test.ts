@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
-import { Container, stripTerminalSequences, visibleWidth } from "@bastani/atomic-tui";
+import { stripTerminalSequences, visibleWidth } from "@bastani/atomic-tui";
 import { afterEach, expect, test, vi } from "vitest";
 import {
 	ATOMIC_WORKING_FRAME_MS,
 	ATOMIC_WORKING_FRAMES,
 } from "../src/modes/interactive/components/atomic-working-status.js";
 import { SessionLoadingStatus } from "../src/modes/interactive/components/session-loading-status.js";
-import { stopSessionLoading, withSessionLoading } from "../src/modes/interactive/session-loading.js";
+import {
+	SessionLoadingDock,
+	stopSessionLoading,
+	withSessionLoading,
+} from "../src/modes/interactive/session-loading.js";
 import { initTheme } from "../src/modes/interactive/theme/global-theme.js";
 import { getBuiltinThemes } from "../src/modes/interactive/theme/theme-loading.js";
 
@@ -94,7 +98,7 @@ test("keeps a single readable row at narrow widths and removes it when loading f
 	const host = {
 		tuiStarted: true,
 		isShuttingDown: false,
-		sessionLoadingContainer: new Container(),
+		sessionLoadingContainer: new SessionLoadingDock(),
 		ui: { requestRender: redraw },
 	};
 	const load = Promise.withResolvers<never>();
@@ -117,6 +121,28 @@ test("keeps a single readable row at narrow widths and removes it when loading f
 	assert.equal(redraw.mock.calls.length, frames);
 });
 
+test("shows only one row when reload overlaps startup binding (#6867)", async () => {
+	vi.useFakeTimers();
+	vi.stubEnv("NO_COLOR", "1");
+	initTheme("dark");
+	const dock = new SessionLoadingDock();
+	const host = { tuiStarted: true, isShuttingDown: false, sessionLoadingContainer: dock, ui: { requestRender() {} } };
+	const startup = Promise.withResolvers<void>();
+	const reload = Promise.withResolvers<void>();
+	const loading = withSessionLoading(host, "Loading session", () => startup.promise);
+	vi.advanceTimersByTime(delay);
+	const reloading = withSessionLoading(host, "Reloading session", () => reload.promise);
+	assert.deepEqual(dock.render(80), [" ∀ Loading session"]);
+	vi.advanceTimersByTime(delay);
+	assert.deepEqual(dock.render(80), [" ∀ Reloading session"]);
+	startup.resolve();
+	await loading;
+	assert.deepEqual(dock.render(80), [" ∀ Reloading session"]);
+	reload.resolve();
+	await reloading;
+	assert.deepEqual(dock.render(80), []);
+});
+
 test("stops the pulse immediately on TUI shutdown without waiting for storage to settle", async () => {
 	vi.useFakeTimers();
 	vi.stubEnv("FORCE_COLOR", "3");
@@ -127,7 +153,7 @@ test("stops the pulse immediately on TUI shutdown without waiting for storage to
 	const host = {
 		tuiStarted: true,
 		isShuttingDown: false,
-		sessionLoadingContainer: new Container(),
+		sessionLoadingContainer: new SessionLoadingDock(),
 		ui: { requestRender: redraw },
 	};
 	const load = Promise.withResolvers<void>();

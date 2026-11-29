@@ -1,7 +1,18 @@
-import type { TUI } from "@bastani/atomic-tui";
+import { Container, type TUI } from "@bastani/atomic-tui";
 import { withHistoryLoadObserver } from "../../core/storage/session/history-load-observer.js";
 import { SessionLoadingStatus } from "./components/session-loading-status.js";
 import type { InteractiveModeBase } from "./interactive-mode-base.js";
+
+/** The newest visible operation takes the row, even if startup or a prior operation is still settling. */
+export class SessionLoadingDock extends Container {
+	override render(width: number): string[] {
+		for (let i = this.children.length - 1; i >= 0; i--) {
+			const rows = this.children[i]?.render(width);
+			if (rows?.length) return rows;
+		}
+		return [];
+	}
+}
 
 type SessionLoadingHost = Pick<InteractiveModeBase, "isShuttingDown" | "tuiStarted" | "sessionLoadingContainer"> & {
 	ui: Pick<TUI, "requestRender">;

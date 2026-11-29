@@ -81,7 +81,7 @@ import {
 import { dockScene, navigationShown } from "./navigation-scene.js";
 import { type BlockedStatus, ProgramStatusReporter } from "./program-status-reporter.ts";
 import { screenHoldOf } from "./screen-hold.ts";
-import { stopSessionLoading } from "./session-loading.js";
+import { SessionLoadingDock, stopSessionLoading } from "./session-loading.js";
 import { startupShellTerminal } from "./startup-shell.ts";
 
 /** Move the transcript and nothing else: what a reserving overlay may release. */
@@ -329,7 +329,7 @@ export class InteractiveModeBase {
 	pendingMessagesContainer: Container;
 
 	statusContainer: Container;
-	readonly sessionLoadingContainer = new Container();
+	readonly sessionLoadingContainer = new SessionLoadingDock();
 
 	defaultEditor: CustomEditor;
 
