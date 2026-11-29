@@ -5,6 +5,7 @@ import {
 	type SubscriptionUsageOptions,
 	type SubscriptionUsageReport,
 } from "./core/subscription-usage.js";
+import { withSelectedUsageStore } from "./core/subscription-usage-storage.js";
 import { raceWithAbortSignal } from "./utils/abort.js";
 
 export interface GetSubscriptionUsageOptions extends SubscriptionUsageOptions {
@@ -22,7 +23,17 @@ export async function getSubscriptionUsage(
 		if (modelRuntime) return await loadSubscriptionUsage(modelRuntime, undefined, options);
 		const services = usageServices();
 		const runtime = signal ? await raceWithAbortSignal(services, signal) : await services;
-		return await loadSubscriptionUsage(runtime.modelRuntime, runtime.settingsManager.getDefaultProvider(), options);
+		return await withSelectedUsageStore(
+			runtime.cwd,
+			runtime.agentDir,
+			runtime.settingsManager.getSettings(),
+			signal,
+			(store) =>
+				loadSubscriptionUsage(runtime.modelRuntime, runtime.settingsManager.getDefaultProvider(), {
+					...options,
+					store,
+				}),
+		);
 	} catch {
 		signal?.throwIfAborted();
 		// Provider and credential-store errors can quote secret values.

@@ -41,6 +41,7 @@ import type {
 	StorageDescriptor,
 } from "./types.js";
 import { entrySizeLimit, matchesSessionIdPrefix } from "./types.js";
+import { setUsageObservationStore, usageObservationStore } from "./usage-observations.js";
 
 const DELETED_TABLE = "session_legacy_deleted";
 
@@ -79,6 +80,7 @@ export class LegacySessionStore implements SessionStore {
 
 	constructor(inner: SessionStore, options: { readonly legacyDirectory: string; readonly databasePath: string }) {
 		this.inner = inner;
+		setUsageObservationStore(this, usageObservationStore(inner));
 		this.legacyDirectory = options.legacyDirectory;
 		this.databasePath = options.databasePath;
 		if (supportsPreferResumable(inner)) markPreferResumableSupported(this);

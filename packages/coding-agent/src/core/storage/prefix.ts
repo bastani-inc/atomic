@@ -101,6 +101,7 @@ export const POSTGRES_STORAGE_IDENTIFIER_SUFFIXES: readonly string[] = Object.fr
 	"session_search_texts",
 	"session_search_trgm",
 	"session_sessions",
+	"session_usage_observations",
 	"snapshot_blob_chunks",
 	"snapshot_blobs",
 	"snapshot_blobs_age",

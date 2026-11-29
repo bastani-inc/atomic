@@ -258,7 +258,9 @@ Key fields on `data`:
 
 #### get_usage
 
-Read subscription usage without interrupting the current turn. The response `data` is the same [usage report](/guides/subscription-usage#json-and-sdk-contract) as `atomic usage --json`. An optional `provider` selects an account by its Atomic ID. Set `refresh` to `true` to skip the cache.
+Check usage for all configured accounts without interrupting a reply. The response `data` is the same [report](/guides/subscription-usage#json-and-sdk-contract) as `atomic usage --json`. Pass `provider` for one account or set `refresh` to `true` to check again.
+
+Each account has `availability`, either `"available"` or `"unavailable"`. For example, `{"availability":"available","observedAt":"2026-11-28T16:30:00.000Z"}` says figures were available at that time. The existing `status` still describes the outcome of the check.
 
 ```json
 {"type":"get_usage","id":"report","refresh":true}

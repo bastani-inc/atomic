@@ -10,6 +10,7 @@ import {
 } from "../../packages/coding-agent/src/core/storage/prefix.js";
 import { ensureForkStagingTable } from "../../packages/coding-agent/src/core/storage/session/fork-staging.js";
 import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
+import { UsageObservationStore } from "../../packages/coding-agent/src/core/storage/session/usage-observations.js";
 import { SqlSnapshotBlobStore } from "../../packages/coding-agent/src/core/worktree-snapshot/blob-store.ts";
 import { openDatabaseWakeUpBus } from "../../packages/intercom/broker/database-wake-up-bus.js";
 import {
@@ -108,6 +109,7 @@ async function openEveryStore(scope: PostgresScope, prefix: string): Promise<voi
 	await seedLegacyWorkflowTables(database, { prefix });
 	const sessions = await SqlSessionStore.open(database, { prefix });
 	await sessions.prepareChatRecords();
+	await new UsageObservationStore(database, prefix).initialize();
 	await sessions.close();
 	await ensureForkStagingTable(database, postgresDialect, `${prefix}session_fork_staging`);
 	const intercom = await openIntercomBrokerState({ prefix, openDatabase: () => scope.open() });

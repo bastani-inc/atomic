@@ -377,7 +377,7 @@ ${chalk.bold("Commands:")}
   ${APP_NAME} auth <command>            Log in or out, print credentials, or check provider readiness
   ${APP_NAME} mcp <command>             Configure MCP servers, check connections, and sign in
   ${APP_NAME} storage <command>         Show storage selections and connectivity, or join a shared database
-  ${APP_NAME} usage [--json]            Show subscription usage for signed-in accounts
+  ${APP_NAME} usage [--json]            Show usage for signed-in accounts
   ${APP_NAME} team <command>            Show the storage layout in effect (individual, team, ci or custom)
   ${APP_NAME} intercom <command>        Show or restart this machine's Intercom broker
   ${APP_NAME} blueprint cache-key       Print cache keys and paths for a runner's cache action (actions/cache)

@@ -90,7 +90,7 @@ Here are the everyday commands you will use most often:
 | Command | Description |
 | --- | --- |
 | `/login [provider]` | Sign in with an OAuth account/subscription or save an API key ([Authentication](/getting-started/authentication)) |
-| `/usage` | See [subscription usage](/guides/subscription-usage) for signed-in accounts while your reply keeps running |
+| `/usage` | See [subscription usage](/guides/subscription-usage) for all your subscription accounts while your reply keeps running |
 | `/logout [provider]` | Remove stored credentials from `~/.atomic/agent/auth.json` (leaves env vars and `models.json` untouched) |
 | `/model [provider/model]` | Switch models and save the startup default ([Choose a model](/models/choose-a-model)). Exact matches switch immediately; other text pre-filters the picker. Inside the picker, press `←`/`→` to adjust effort level and `Tab` to toggle scoped vs. all models |
 | `/thinking [level]` | Set the thinking level and save the startup default (rejects levels unsupported by the current model) |

@@ -15,6 +15,7 @@ import {
 	SESSION_FORMAT_VERSION,
 	type SessionRecordHeader,
 } from "../../packages/coding-agent/src/core/storage/session/types.js";
+import { UsageObservationStore } from "../../packages/coding-agent/src/core/storage/session/usage-observations.js";
 import { openDatabaseWakeUpBus } from "../../packages/intercom/broker/database-wake-up-bus.js";
 import type { BrokerLeaseStore } from "../../packages/intercom/broker/multinode-state-store.js";
 import { openIntercomBrokerState } from "../../packages/intercom/broker/open-broker-state.js";
@@ -1465,6 +1466,46 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL owner and runtime 
 			const after: string[] = [];
 			await sendAndDeliver(after, "m-after");
 			assert.deepEqual(after.flatMap(ddl), [], "the runtime role ran no DDL");
+		});
+	});
+
+	test("usage migration is additive to the 0.10.19 session schema and works with DML only (#6849)", async () => {
+		await withRoles(async (_scope, roles) => {
+			await openEveryStore(() => roles.open("owner"), PREFIX);
+			const owner = await roles.open("owner");
+			const ledger = `${PREFIX}atomic_migrations`;
+			const previous = await owner.all(
+				`SELECT domain, version FROM ${ledger} WHERE domain = 'sessions' ORDER BY version`,
+			);
+			assert.ok(previous.length);
+			assert.equal(
+				(await owner.get(`SELECT to_regclass('${PREFIX}session_usage_observations')::text AS name`))?.name,
+				null,
+			);
+			const migrated = await migrateAs(roles, "owner");
+			assert.equal(migrated.code, 0, migrated.err);
+			assert.deepEqual(
+				await owner.all(`SELECT domain, version FROM ${ledger} WHERE domain = 'sessions' ORDER BY version`),
+				previous,
+			);
+			assert.equal(
+				Number(
+					(await owner.get(`SELECT version FROM ${ledger} WHERE domain = 'schema:usage-observations'`))?.version,
+				),
+				1,
+			);
+			await grantRuntime(owner, roles);
+			const statements: string[] = [];
+			const runtime = recording(await roles.open("runtime"), statements);
+			const store = new UsageObservationStore(runtime, PREFIX);
+			const key = "a".repeat(64);
+			const observation = {
+				observedAt: 12,
+				details: { windows: [{ label: "Weekly", usedPercent: 0, resetsAt: null, durationSeconds: 604800 }] },
+			};
+			await store.write(key, observation);
+			assert.deepEqual(await store.read(key), observation);
+			assert.deepEqual(statements.flatMap(ddl), []);
 		});
 	});
 

@@ -204,6 +204,12 @@ if (usage && usage.tokens !== null && usage.tokens > 100_000) {
 }
 ```
 
+### ctx.getSubscriptionUsage(options?)
+
+Returns the [usage report](/guides/subscription-usage#json-and-sdk-contract) for the session’s configured accounts. By default it checks every account. Pass `accounts` for specific provider IDs, `maxAgeMs: 0` to check again, or `signal` to cancel.
+
+Each account has `availability`, either `"available"` or `"unavailable"`. For example, `{ availability: "available", observedAt: "2026-11-28T16:30:00.000Z" }` says figures were available at that time. The existing `status` describes the outcome of the check.
+
 ### ctx.compact()
 
 Trigger compaction without awaiting completion. By default it clears the active context window so the agent recovers details from session history; when a compactor model is configured, the compactor's output replaces the context.
