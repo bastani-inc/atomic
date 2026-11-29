@@ -31,7 +31,6 @@
             "group": "Use Atomic daily",
             "pages": [
               "usage",
-              "guides/subscription-usage",
               "guides/non-interactive",
               "guides/configuration",
               "sessions",
@@ -84,6 +83,7 @@
             "pages": [
               "models/choose-a-model",
               "providers",
+              "guides/subscription-usage",
               "llama-cpp"
             ]
           },

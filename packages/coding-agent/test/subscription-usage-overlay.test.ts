@@ -75,7 +75,7 @@ test("shows all subscription accounts without current markers or unavailable rea
 		await vi.waitFor(() => assert.match(selector.render(80).join("\n"), /37% used/));
 		assert.equal(
 			panelText(selector),
-			"Subscription usage\n\n  Anthropic account 1 · anthropic-1\n  Not available\n\n  Anthropic account 2 · anthropic-2\n  Weekly (7 d)  ████░░░░░░░░     37% used  Resets in 3 d 20 h · Wed 1:00 PM\n\n  Esc close  r refresh",
+			"Subscription usage\n\n  Anthropic account 1 · anthropic-1\n  Not available\n\n  Anthropic account 2 · anthropic-2\n  Weekly (7 d)  ████░░░░░░░░     37% used  Resets in 3 d 20 h · Wed 1:00 PM\n\n  ↑ ↓ scroll  Esc close  r refresh",
 		);
 		assert.deepEqual(load.mock.calls, [["anthropic-2", false]]);
 	} finally {
@@ -226,7 +226,7 @@ test("shows Not available without a reason (#6849)", async () => {
 		await vi.waitFor(() =>
 			assert.equal(
 				panelText(view),
-				"Subscription usage\n\n  Anthropic account 2 · anthropic-2\n  Not available\n\n  Esc close  r refresh",
+				"Subscription usage\n\n  Anthropic account 2 · anthropic-2\n  Not available\n\n  ↑ ↓ scroll  Esc close  r refresh",
 			),
 		);
 	} finally {
@@ -281,13 +281,13 @@ test("mouse wheel and arrow keys scroll only overflowing account usage (#6849)",
 	try {
 		await vi.waitFor(() => assert.match(render(), /Third/));
 		const fit = render();
-		assert.doesNotMatch(fit, /↑ ↓ scroll/);
+		assert.equal(panelText(view).split("\n").at(-1), "  ↑ ↓ scroll  Esc close  r refresh");
 		assert.deepEqual(view.handleMouse(wheel), { handled: true, render: false });
 		assert.deepEqual(view.handleMouse({ ...wheel, wheelDelta: -1 }), { handled: true, render: false });
 		assert.equal(render(), fit);
 		terminalRows = 12;
 		const top = render();
-		assert.match(top, /↑ ↓ scroll/);
+		assert.equal(panelText(view).split("\n").at(-1), "  ↑ ↓ scroll  Esc close  r refresh");
 		assert.doesNotMatch(top, /Third/);
 		assert.deepEqual(view.handleMouse(wheel), { handled: true, render: true });
 		const bottom = render();
@@ -299,10 +299,14 @@ test("mouse wheel and arrow keys scroll only overflowing account usage (#6849)",
 		view.handleInput("\x1b[A");
 		assert.equal(render(), top);
 		scrollbar = "always";
-		assert.deepEqual(panelText(view).split("\n").slice(2, 5), [
+		assert.deepEqual(panelText(view).split("\n"), [
+			"Subscription usage",
+			"",
 			`${"  Anthropic · anthropic".padEnd(77)}┃`,
 			`${"  First   ██████░░░░░░     50% used  Reset time not reported".padEnd(77)}┃`,
 			`${"  Second  ██████░░░░░░     50% used  Reset time not reported".padEnd(77)}│`,
+			"",
+			"  ↑ ↓ scroll  Esc close  r refresh",
 		]);
 	} finally {
 		view.dispose();

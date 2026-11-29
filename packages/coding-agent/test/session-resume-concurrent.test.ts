@@ -328,6 +328,12 @@ describe("concurrent resumes of one session (#5135)", () => {
 				const after = await resume(target).result;
 				assert.equal(after.code, 0, after.stderr);
 				assert.match(after.stdout, /answered/);
+				first.write("/quit\r");
+				second.write("/quit\r");
+				assert.deepEqual(
+					(await Promise.all([first.exited, second.exited])).map((exit) => exit.exitCode),
+					[0, 0],
+				);
 			} finally {
 				first.kill();
 				second.kill();
