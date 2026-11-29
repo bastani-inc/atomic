@@ -46,6 +46,7 @@ import {
 	holdSubagentChildRecord,
 	indexSubagentChildOwner,
 	observedSubagentRunIds,
+	readableSubagentChildRecordOf,
 	type SubagentChildRecordHold,
 	type SubagentChildStanding,
 } from "./subagent-child-card-state.js";
@@ -610,7 +611,18 @@ async function stopChildren(
 	const status: SubagentChildStopStatus = action === "pause" ? "paused" : "quit";
 	const host = ctx.getAgentTaskHost?.();
 	const live = liveTaskIds(host);
-	const records = ownedRecords(ctx);
+	const ownerSessionId = subagentChildOwner(ctx).sessionId;
+	const records = new Map(ownedRecords(ctx));
+	// The new task is controllable as soon as its resume answers, even if its record is still queued for storage.
+	for (const child of liveResumeAdmissions(ctx, ownerSessionId).values()) {
+		const observed = readableSubagentChildRecordOf(ownerSessionId, child.childId);
+		if (observed?.taskId === child.taskId) records.set(child.childId, observed);
+		else {
+			const saved = records.get(child.childId);
+			if (saved)
+				records.set(child.childId, { ...saved, taskId: child.taskId, state: "running", terminalStatus: undefined });
+		}
+	}
 	const isLive = (record: OwnedChild) =>
 		!finishingWorktreeStatus(record) &&
 		record.taskId !== undefined &&
@@ -917,7 +929,9 @@ async function resumeChild(
 		waking || isReleased(record) || ((record.waitingOn?.length ?? 0) > 0 && stoppedAs(record))
 			? resumeReleasedChild(ownerSessionId, record.childId, resumeRequest, signal)
 			: undefined;
-	const resuming = queued ?? restoreSubagentChild(deps, ctx, record.childId, resumeRequest);
+	const admission = Promise.withResolvers<SubagentChildRestoreOutcome>();
+	const resuming =
+		queued ?? restoreSubagentChild(deps, ctx, record.childId, resumeRequest, undefined, admission.resolve);
 	// The resume is done with the child once it settles, also when an interrupted turn answered first and left it going
 	// on: a child it ran again was recorded over the record read for it by then. A queued resume's wake keeps the record
 	// it reads itself.
@@ -925,7 +939,7 @@ async function resumeChild(
 	let outcome: SubagentChildRestoreOutcome | typeof INTERRUPTED;
 	try {
 		// A queued resume answers an interruption itself; a direct one cannot be withdrawn, and goes on.
-		outcome = await (queued ?? unlessInterrupted(resuming, signal));
+		outcome = await (queued ?? unlessInterrupted(Promise.race([admission.promise, resuming]), signal));
 	} catch (error) {
 		if (error instanceof ReleasedChildResumeInterruptedError)
 			return interruptedResume(record, error.withdrawn, message);
@@ -941,7 +955,7 @@ async function resumeChild(
 		outcome.intercomLive === true
 			? " It is live on Intercom under the same name."
 			: outcome.intercomLive === false
-				? " It is still starting and has not registered on Intercom yet: messages sent to it wait for it and reach it before its first turn. Its result arrives as a task completion."
+				? " Intercom registration is not yet confirmed. Messages sent while it registers wait for it. Its result arrives as a task completion."
 				: "";
 	const heldMessages =
 		record.heldMessages && record.heldMessages.taskId === record.taskId ? record.heldMessages.messages : [];
