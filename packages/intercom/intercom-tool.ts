@@ -6,7 +6,10 @@ import {
   isIntercomRoutingError,
   isProjectGroupError,
   isRetryableIntercomRoutingError,
+  normalizeWaitPolicy,
+  prepareObservationWait,
   sliceHead,
+  type WaitPolicy,
 } from "@bastani/atomic";
 import { type IntercomClient, sameReachPolicy, type SendOptions, type SendResult } from "./broker/client.js";
 import type { Attachment, BrokerMultiNodeStatus, Message, SessionInfo, SessionDirectory } from "./types.js";
@@ -17,7 +20,6 @@ import {
   PAUSED_RECIPIENT_TARGET,
   RESUMING_RECIPIENT_TARGET,
 } from "./broker/ended-child-wakes.js";
-import { parseAskWait } from "./ask-wait.js";
 import {
   createIntercomToolParameters,
   INTERCOM_TOOL_DESCRIPTION,
@@ -409,6 +411,7 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
     description: INTERCOM_TOOL_DESCRIPTION,
     promptSnippet: INTERCOM_TOOL_PROMPT_SNIPPET,
     parameters: createIntercomToolParameters(),
+    prepareArguments: (args) => prepareObservationWait(args, "ask wait"),
 
     async execute(toolCallId, params, signal, _onUpdate, ctx) {
       if ("retryToken" in params) {
@@ -899,9 +902,11 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
               details: retryErrorDetails(retryToken),
             };
           }
-          const askWait = parseAskWait(params.wait);
-          if (askWait instanceof Error) {
-            return { content: [{ type: "text", text: askWait.message }], isError: true, details: { error: true } };
+          let askWait: WaitPolicy | undefined;
+          try {
+            askWait = normalizeWaitPolicy(params.wait, "ask wait");
+          } catch (error) {
+            return { content: [{ type: "text", text: getErrorMessage(error) }], isError: true, details: { error: true } };
           }
           let wait: ReplyWait | null = null;
           let retryIdentity: RetryIdentityAttempt | undefined;

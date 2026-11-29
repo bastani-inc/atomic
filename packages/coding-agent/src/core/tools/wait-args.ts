@@ -1,39 +1,86 @@
+import { Type } from "@bastani/atomic-ai/utils/typebox/index";
 import type { WaitPolicy } from "../tasks/contracts.js";
 
 const WAIT_ACTION_KEYS: ReadonlySet<string> = new Set(["action", "id", "budgetMs"]);
+const DECIMAL_BUDGET = /^\d+(?:\.\d+)?$/;
+const BUDGET_FORMS = 'a finite non-negative number or a plain decimal string such as "50"';
+
+export const waitBudgetSchema = {
+	...Type.Number({ minimum: 0 }),
+	description: `How long to wait, in milliseconds. Use ${BUDGET_FORMS}. Leave it out to wait the default time.`,
+};
+
+export const observationWaitSchema = {
+	...Type.Unsafe<WaitPolicy>({
+		type: "object",
+		properties: {
+			kind: { type: "string", enum: ["background", "foreground"] },
+			budgetMs: { ...waitBudgetSchema, description: `${waitBudgetSchema.description} Only valid for foreground.` },
+		},
+		additionalProperties: false,
+	}),
+	description:
+		'How long to wait for a result. Waiting never stops the work. Leave this out or use { kind: "foreground" } to wait the default time (usually 10 seconds). Use { kind: "background" } to return without waiting, or { budgetMs: 50 } to wait up to 50 milliseconds. A budget without kind means foreground.',
+};
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function isValidBudgetMs(value: unknown): value is number {
-	return typeof value === "number" && Number.isFinite(value) && value >= 0;
+function normalizeBudgetMs(value: unknown, invalid: () => Error): number | undefined {
+	if (value == null) return undefined;
+	const budgetMs = typeof value === "string" && DECIMAL_BUDGET.test(value) ? Number(value) : value;
+	if (typeof budgetMs !== "number" || !Number.isFinite(budgetMs) || budgetMs < 0) throw invalid();
+	return budgetMs;
+}
+
+/** Normalize the optional budget of an `action: "wait"` call. */
+export function normalizeWaitActionBudget(value: unknown, errorLabel: string): number | undefined {
+	return normalizeBudgetMs(
+		value,
+		() =>
+			new Error(
+				`Invalid ${errorLabel}: use { action: "wait", id: "task-1", budgetMs: 50 } and pass ${BUDGET_FORMS} for budgetMs, or omit it.`,
+			),
+	);
+}
+
+/** Normalize an existing-task wait before model argument validation. */
+export function prepareWaitActionBudget<T extends object>(args: T, errorLabel: string): T {
+	if (!("budgetMs" in args)) return args;
+	const { budgetMs: rawBudgetMs, ...rest } = args;
+	const budgetMs = normalizeWaitActionBudget(rawBudgetMs, errorLabel);
+	return (budgetMs === undefined ? rest : { ...rest, budgetMs }) as T;
 }
 
 /**
- * Validates and normalizes an observation `wait` policy for `bash`, `powershell`, `read`, or `search`.
- *
- * Strict JSON Schema providers convert optional properties into nullable required properties and emit `null` for
- * omitted values (`wait: null`, or `wait: { kind: "background", budgetMs: null }`). Treats `null` and `undefined` on
- * `wait` and on `wait.budgetMs` as omitted while strictly rejecting malformed kinds, unknown keys, non-null `budgetMs`
- * on background waits, and non-numeric, negative, or non-finite budgets.
+ * Normalize an observation policy. Strict-schema providers may send `null` for omitted optional properties.
+ * An explicit budget without a kind is a foreground observation; background never takes a budget.
  */
 export function normalizeWaitPolicy(wait: unknown, errorLabel = "wait"): WaitPolicy | undefined {
 	if (wait === undefined || wait === null) return undefined;
 	const invalid = () =>
-		new Error(`Invalid ${errorLabel}: expected background or foreground with a finite non-negative budgetMs`);
+		new Error(
+			`Invalid ${errorLabel}: omit it or use { kind: "background" }, { kind: "foreground" }, or { budgetMs: 50 }; budgetMs must be ${BUDGET_FORMS} and is only valid for foreground.`,
+		);
 	if (!isPlainObject(wait)) throw invalid();
-	const { kind } = wait;
+	const kind = wait.kind ?? (Object.hasOwn(wait, "budgetMs") ? "foreground" : undefined);
 	if (kind !== "background" && kind !== "foreground") throw invalid();
 	for (const key of Object.keys(wait)) {
 		if (key !== "kind" && key !== "budgetMs") throw invalid();
 	}
-	const rawBudget = wait.budgetMs;
-	if (rawBudget === undefined || rawBudget === null) {
-		return { kind };
-	}
-	if (kind !== "foreground" || !isValidBudgetMs(rawBudget)) throw invalid();
-	return { kind: "foreground", budgetMs: rawBudget };
+	const budgetMs = normalizeBudgetMs(wait.budgetMs, invalid);
+	if (budgetMs === undefined) return { kind };
+	if (kind !== "foreground") throw invalid();
+	return { kind, budgetMs };
+}
+
+/** Normalize an optional `wait` field before the tool's schema validator sees it. */
+export function prepareObservationWait<T>(args: unknown, errorLabel: string): T {
+	if (!isPlainObject(args) || !Object.hasOwn(args, "wait")) return args as T;
+	const { wait: rawWait, ...rest } = args;
+	const wait = normalizeWaitPolicy(rawWait, errorLabel);
+	return (wait === undefined ? rest : { ...rest, wait }) as T;
 }
 
 export interface WaitableInputSpec {
@@ -68,16 +115,6 @@ export function prepareWaitableToolInput<T>(args: unknown, spec: WaitableInputSp
 			changed = true;
 			continue;
 		}
-		if (key === "wait" && isPlainObject(value) && Object.hasOwn(value, "budgetMs") && value.budgetMs == null) {
-			const nextWait: Record<string, unknown> = {};
-			for (const [waitKey, waitValue] of Object.entries(value)) {
-				if (waitKey === "budgetMs") continue;
-				nextWait[waitKey] = waitValue;
-			}
-			cleaned[key] = nextWait;
-			changed = true;
-			continue;
-		}
 		cleaned[key] = value;
 	}
 
@@ -86,23 +123,16 @@ export function prepareWaitableToolInput<T>(args: unknown, spec: WaitableInputSp
 		if (
 			cleaned.action !== "wait" ||
 			typeof cleaned.id !== "string" ||
-			Object.keys(cleaned).some((key) => !WAIT_ACTION_KEYS.has(key)) ||
-			(has("budgetMs") && !isValidBudgetMs(cleaned.budgetMs))
+			Object.keys(cleaned).some((key) => !WAIT_ACTION_KEYS.has(key))
 		) {
-			throw new Error(
-				`Invalid ${spec.waitLabel}: expected action wait, id, and optional finite non-negative budgetMs`,
-			);
+			throw new Error(`Invalid ${spec.waitLabel}: use { action: "wait", id: "task-1" } with an optional budgetMs.`);
 		}
-	} else {
-		if (!has(spec.requiredKey) || has("id") || has("budgetMs")) {
-			throw new Error(
-				`Invalid ${spec.callLabel}: ${spec.requiredKey} is required; id and budgetMs require action wait`,
-			);
-		}
-		if (has("wait")) {
-			normalizeWaitPolicy(cleaned.wait, spec.waitPolicyLabel);
-		}
+		return prepareWaitActionBudget(cleaned, spec.waitLabel) as T;
 	}
-
-	return (changed ? cleaned : args) as T;
+	if (!has(spec.requiredKey) || has("id") || has("budgetMs")) {
+		throw new Error(
+			`Invalid ${spec.callLabel}: ${spec.requiredKey} is required; id and budgetMs require action wait`,
+		);
+	}
+	return prepareObservationWait(changed ? cleaned : args, spec.waitPolicyLabel);
 }

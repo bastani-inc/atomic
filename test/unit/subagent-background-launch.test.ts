@@ -128,7 +128,7 @@ function harness(root: string, emitter: EventEmitter, gates: readonly Promise<vo
 }
 
 // RFC PR #2884: the public tool returns an observation, not an execution result.
-test("task-bound public single launch yields immediately and owner wait observes the original child", async () => {
+test("task-bound public single launch yields immediately and owner wait with a quoted budget observes the original child (#6758)", async () => {
 	const root = makeTempDirectory("task-public-");
 	roots.push(root);
 	const ctx = ownerContext(root, "task-single");
@@ -155,7 +155,7 @@ test("task-bound public single launch yields immediately and owner wait observes
 		assert.equal(dto.observation.reason, "default-background");
 		const pending = await h.execute(
 			"wait-live",
-			{ action: "wait", id: dto.observation.taskId, budgetMs: 0 },
+			{ action: "wait", id: dto.observation.taskId, budgetMs: "0" } as never,
 			new AbortController().signal,
 			undefined,
 			ctx,

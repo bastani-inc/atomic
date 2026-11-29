@@ -1,6 +1,7 @@
 import { type Static, Type } from "@bastani/atomic-ai";
 import { Text } from "@bastani/atomic-tui";
 import type { SessionEntry } from "../../session-manager.ts";
+import { prepareWaitActionBudget, waitBudgetSchema } from "../../tools/wait-args.js";
 import type { LazyBuiltinController, LazyBuiltinSpec } from "../lazy-builtin.js";
 import type { ToolDefinition, ToolScriptAccess } from "../types.ts";
 
@@ -258,12 +259,10 @@ const ControlOverrides = Type.Object({
 
 const SubagentParams = Type.Object(
 	{
-		budgetMs: Type.Optional(
-			Type.Number({
-				description:
-					"action='wait' only: how long to wait for the task, in milliseconds; omitted uses the owner's budget. The task keeps running when the wait ends.",
-			}),
-		),
+		budgetMs: Type.Optional({
+			...waitBudgetSchema,
+			description: `For action 'wait' only. ${waitBudgetSchema.description} The task keeps running when the wait ends.`,
+		}),
 		heartbeatMs: Type.Optional(heartbeatSchema("each child; a task's own wins")),
 		agent: Type.Optional(
 			Type.String({ description: "Agent name (SINGLE mode) or target for management get/update/delete" }),
@@ -474,7 +473,7 @@ Inspect definitions with list/get and the configured model catalog with models. 
 			),
 		}),
 	]),
-	refuse({ action, id, all, runId, budgetMs }) {
+	refuse({ action, id, all, runId }) {
 		if (action !== undefined && !SUBAGENT_SCRIPT_ACTIONS.includes(action))
 			return `subagent "${action}" is model-only: call the subagent tool directly, not from a script.`;
 		if (runId !== undefined) return "Use id instead of runId in subagent scripts.";
@@ -484,8 +483,6 @@ Inspect definitions with list/get and the configured model catalog with models. 
 			!id?.trim()
 		)
 			return `subagent "${action}" requires a child or task id.`;
-		if (action === "wait" && budgetMs !== undefined && (!Number.isSafeInteger(budgetMs) || budgetMs < 0))
-			return "budgetMs must be a non-negative integer.";
 		return undefined;
 	},
 };
@@ -537,7 +534,8 @@ function prepareSubagentArguments(args: unknown): Static<typeof SubagentParams> 
 		);
 	}
 	if (typeof args !== "object" || args === null || Array.isArray(args)) return args as Static<typeof SubagentParams>;
-	const params = withoutLegacyWait(withoutRemovedLaunchFields(args as { tasks?: unknown }));
+	const cleaned = withoutLegacyWait(withoutRemovedLaunchFields(args as { tasks?: unknown }));
+	const params = action === "wait" ? prepareWaitActionBudget(cleaned, "subagent wait") : cleaned;
 	const tasks = Array.isArray(params.tasks)
 		? params.tasks.map((task: unknown) =>
 				typeof task === "object" && task !== null && !Array.isArray(task) ? withoutRemovedLaunchFields(task) : task,
