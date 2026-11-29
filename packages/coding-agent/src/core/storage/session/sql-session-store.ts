@@ -90,6 +90,7 @@ import { announceHistoryLoad, hasHistoryLoadObserver } from "./history-load-obse
 import { registerHistorySnapshot } from "./history-snapshot.js";
 import { inJsonList } from "./json-list.js";
 import {
+	LaterSessionParents,
 	pairedForkEntry,
 	type RepairedSessionEntries,
 	repairedWriteResult,
@@ -2918,7 +2919,7 @@ export class SqlSessionStore implements SessionStore {
 				async (id) => (await lookup(id)) !== undefined,
 				inlineSnapshot,
 			)) {
-				const entry = repairer.repair(original.entry, seq + 1);
+				const entry = repairer.repair(original.entry, seq + 1, original.parentRecordedLater);
 				const row = pairedForkEntry(original, entry);
 				index = await foldForkRow(index, row, lookup);
 				const listed = applySessionSummaryEntries(summary, [entry]);
@@ -5226,6 +5227,7 @@ $grant$`);
 			"taskId",
 			"terminalStatus",
 		];
+		const toolOutputHash = `CASE WHEN ${j("customType")} = 'atomic.tool-output' AND ${jsonType("data", "hash")} = '${sqlite ? "text" : "string"}' THEN ${j("data", "hash")} END`;
 		const op = `CASE WHEN ${jsonType("data", "op")} = '${sqlite ? "text" : "string"}' THEN ${j("data", "op")} END`;
 		const deliveryOp = `chunks > 0 AND ${j("type")} = 'custom' AND ${j("customType")} = 'atomic-pooled-delivery-op'`;
 		const dataExpr = this.dialect.jsonObject([
@@ -5240,6 +5242,7 @@ $grant$`);
 								: j("data", key),
 					] as const,
 			),
+			["hash", toolOutputHash],
 			// Run recovery needs the types of name and timestamp, not their values or the start's inputs.
 			["name", `CASE WHEN ${jsonType("data", "name")} = '${sqlite ? "text" : "string"}' THEN '' END`],
 			["ts", `CASE WHEN ${jsonType("data", "ts")} IN ('integer','real','number') THEN 0 END`],
@@ -5443,6 +5446,7 @@ $grant$`);
 		// Reuse topology, never branch-local recovery state, for a historical cut.
 		let topology = currentIndex && requested !== undefined ? branchRanges(currentIndex, requested) : undefined;
 		for (let pass = topology === undefined ? 0 : 1; pass < 2; pass++) {
+			const unresolvedParents = new LaterSessionParents();
 			for (let after = 0; after < limit; ) {
 				type ProjectedRow = SqliteRow & { seq: number; entry_id: string; chunks: number };
 				// A view's seqs are dense, so a page of the view is its next seqs: each source reads only those.
@@ -5594,6 +5598,7 @@ $grant$`);
 					batch,
 					(id) => seqs.get(id),
 					(seq) => topology === undefined || topology.some(([a, b]) => seq >= a && seq <= b),
+					unresolvedParents,
 				);
 				if (toolCalls > 0)
 					index = { ...index, totals: { ...index.totals, toolCalls: index.totals.toolCalls + toolCalls } };
@@ -5835,6 +5840,7 @@ $grant$`);
 				CASE WHEN ${role}='assistant' AND COALESCE(${j("message", "stopReason")},'') IN ('','toolUse','stop') AND CASE WHEN ${ctype}='array' THEN NOT ${hasText} WHEN ${ctype}='${sqlite ? "text" : "string"}' THEN length(${trim}(${content},?))=0 ELSE TRUE END THEN 1 ELSE 0 END hidden,
 				CASE WHEN ${j("type")}='custom' AND ${j("customType")}='atomic.leaf' THEN 1 ELSE 0 END leaf_move,
 				CASE WHEN ${j("type")}='custom' AND ${j("customType")}='subagent-child' THEN 1 ELSE 0 END child_record,
+				CASE WHEN ${j("type")}='custom' AND ${j("customType")}='atomic.tool-output' AND ${this.dialect.jsonHasType("text", "entry_json", "data", "hash")} THEN ${j("data", "hash")} END tool_output_hash,
 				CASE WHEN ${j("type")}='label' THEN ${j("targetId")} END target,CASE WHEN ${j("type")}='label' THEN substr(${j("label")},1,128) END label
 				FROM ${view.name} WHERE session_id=? AND seq BETWEEN ? AND ? ORDER BY seq LIMIT ?`,
 				),
@@ -5862,6 +5868,9 @@ $grant$`);
 								: {}),
 							...(Number(row.leaf_move) === 1 ? { leafMove: true } : {}),
 							...(Number(row.child_record) === 1 ? { childRecord: true } : {}),
+							...(typeof row.tool_output_hash === "string" && /^[0-9a-f]{64}$/.test(row.tool_output_hash)
+								? { toolOutputHash: row.tool_output_hash }
+								: {}),
 							...(typeof row.target === "string"
 								? { labelTarget: row.target, label: typeof row.label === "string" ? row.label : undefined }
 								: {}),
@@ -6892,6 +6901,7 @@ $grant$`);
 									key("details", "strategy"),
 									`CASE WHEN ${key("customType")} IN ('task-completion-intent','task-completion-ack') AND ${this.dialect.jsonAtIsText(pg ? { column: "entry_json", element: "parsed" } : { column: "entry_json" }, "data", "completionId")} THEN ${key("data", "completionId")} END`,
 									key("message", "role"),
+									`CASE WHEN ${key("customType")} = 'atomic.tool-output' AND ${this.dialect.jsonAtIsText(pg ? { column: "entry_json", element: "parsed" } : { column: "entry_json" }, "data", "hash")} THEN ${key("data", "hash")} END`,
 								]);
 								const view = this.entriesView(tables, sessionId, seqs[0]! - 1, seqs.at(-1)!);
 								const links = await tx.all<SqliteRow & { seq: number; chunks: number; link: string | null }>(
@@ -6914,6 +6924,7 @@ $grant$`);
 													string,
 													string | null,
 													string,
+													string | null,
 													string | null,
 													string | null,
 													string | null,
@@ -6961,13 +6972,15 @@ $grant$`);
 									)
 										page.push(...(await metadata([seq])));
 									else {
-										const [id, parentId, type, customType, first, covered, strategy, completionId] = link;
+										const [id, parentId, type, customType, first, covered, strategy, completionId, , hash] =
+											link;
 										page.push({
 											seq,
 											id,
 											parentId,
 											type,
 											customType: customType ?? undefined,
+											hash: hash ?? undefined,
 											completionId: completionId ?? undefined,
 											...(type === "message" && role === "system" ? { system: true } : {}),
 											...(type === "compaction" && strategy === "verbatim-lines"
@@ -6978,6 +6991,7 @@ $grant$`);
 								}
 								return page;
 							},
+							(id, through) => this.seqOfEntry(tx, tables, sessionId, id, through),
 							true,
 							SESSION_READ_FETCH.max,
 						);
@@ -7399,6 +7413,7 @@ $grant$`);
 			after,
 			(id) => recorded.positions.get(id),
 			recorded.detached,
+			rows.at(-1)?.entry_id ?? null,
 		);
 	}
 

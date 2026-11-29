@@ -174,16 +174,16 @@ test("CLI import reports automatic repairs and keeps the source file unchanged (
 		.map((line) => JSON.parse(line));
 	const first = rows[1].id;
 	const second = rows[2].id;
-	rows[1].parentId = second;
+	rows[2].parentId = second;
 	const original = `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`;
 	writeFileSync(path, original);
 	const destination = machine("b");
 	const imported = await storage(destination, ["import", exports]);
 	assert.equal(imported.code, 0, imported.err);
 	assert.match(imported.out, /Repaired 1 history problem/);
-	assert.ok(imported.out.includes(`entry "${first}" (removed parent "${second}", starting a separate branch)`));
+	assert.ok(imported.out.includes(`entry "${second}" (reattached to "${first}" instead of "${second}")`));
 	assert.equal(readFileSync(path, "utf8"), original);
-	assert.equal((await (await sessionStore(destination)).load(id)).entries[0]?.parentId, null);
+	assert.equal((await (await sessionStore(destination)).load(id)).entries[1]?.parentId, first);
 });
 
 test("export selects sessions with --limit and --since (#4720)", async () => {

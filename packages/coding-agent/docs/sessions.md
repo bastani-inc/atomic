@@ -37,7 +37,7 @@ atomic --import <file>           # Import an exported JSONL session into storage
 atomic --export <file> [output]  # Convert an exported .jsonl file on disk to HTML
 ```
 
-Atomic fixes broken history links and duplicate entries automatically and tells you what it changed. For example, `atomic --import chat.jsonl` keeps the messages, starts a separate branch in `/tree` at a broken link, and gives a repeated entry a new ID so later messages still follow the right one. Atomic does not edit a separate source file. If a matching session in storage is already damaged, importing repairs that copy too. Opening a damaged session without importing it still shows a warning and leaves the old history alone.
+Atomic fixes broken history links and duplicate entry IDs automatically and tells you what it changed. An entry whose earlier link is broken is placed after the entry recorded just before it. If it is the first entry, it starts a branch. Import gives each repeated entry after the first a new ID, so later messages still follow the right entry. Atomic does not edit a separate source file. If a matching session in storage is already damaged, importing repairs that copy too. Opening a damaged session without importing it shows a warning and leaves the saved history unchanged.
 
 Inside an interactive session, use these slash commands (see [Slash commands](/slash-commands) for the complete list):
 

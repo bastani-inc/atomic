@@ -181,6 +181,7 @@ export interface SessionTreeOutlineEntry {
 	readonly callIds?: readonly string[];
 	readonly leafMove?: boolean;
 	readonly childRecord?: boolean;
+	readonly toolOutputHash?: string;
 	readonly labelTarget?: string;
 	readonly label?: string;
 }
@@ -323,6 +324,7 @@ export interface SessionRecoveryState {
 }
 
 export interface SessionForkWindow {
+	readonly damagedHistoryLinks?: true;
 	readonly header: SessionRecordHeader;
 	readonly entries: SessionEntry[];
 	readonly labels: LabelEntry[];
@@ -625,6 +627,8 @@ export interface SessionForkRow {
 	readonly edits?: Readonly<Record<string, string | null>>;
 	readonly extraToolCalls?: number;
 	readonly inlineSnapshot?: true;
+	/** An apparent detached receipt has a parent later in this same copied prefix. */
+	readonly parentRecordedLater?: true;
 	/**
 	 * Where the source stores this row unchanged: no edits, the source's own bytes. A destination that shares the source's
 	 * tables may copy the stored row instead of writing `entry` (#6560).

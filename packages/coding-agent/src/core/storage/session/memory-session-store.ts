@@ -34,11 +34,9 @@ import {
 import {
 	childCatalogCut,
 	foldSessionResume,
-	foreignResumeIds,
 	isSessionResumeIndex,
 	latestCompactionOf,
 	readEarlierCompletionIntents,
-	resumeIndexNeedsRefold,
 	type SessionResumeIndex,
 	selectedPagePlan,
 	selectResumeLeaf,
@@ -414,7 +412,10 @@ export class MemorySessionStore implements SessionStore {
 			const remainingBlobs = new Set<string>();
 			const repairer = new SessionParentRepairer(header.id);
 			for await (const original of entries.read(source.store, async (id) => (await lookup(id)) !== undefined)) {
-				const row = pairedForkEntry(original, repairer.repair(original.entry, record.lastSeq + 1));
+				const row = pairedForkEntry(
+					original,
+					repairer.repair(original.entry, record.lastSeq + 1, original.parentRecordedLater),
+				);
 				const parents = this.validateParents(record, [row.entry]);
 				this.noteParents(record, [row.entry], parents);
 				const encoded = await encodedForkRow(source.store, row);
@@ -540,6 +541,7 @@ export class MemorySessionStore implements SessionStore {
 			record.lastSeq,
 			(id) => record.entryPositions.get(id),
 			record.detachedParents,
+			record.index.lastId,
 		);
 		const actual = prepared.entries;
 		const parents = this.validateParents(record, actual);
@@ -833,17 +835,7 @@ export class MemorySessionStore implements SessionStore {
 	}
 
 	private appendedIndex(record: StoredSession, entries: readonly SessionEntry[]): SessionResumeIndex {
-		const previous = record.index;
-		if (resumeIndexNeedsRefold(previous, entries)) return foldSessionResume(previous, entries);
-		const seqs = new Map<string, number>();
-		let unresolved = false;
-		for (const id of foreignResumeIds(previous, entries)) {
-			const seq = record.spilling === undefined ? heldSeqOf(record, id) : undefined;
-			if (seq !== undefined) seqs.set(id, seq);
-			else if (record.spilling !== undefined || record.directory !== undefined) unresolved = true;
-		}
-		const index = foldSessionResume(previous, entries, (id) => seqs.get(id));
-		return unresolved ? { ...index, needsBranchRebuild: true } : index;
+		return foldSessionResume(record.index, entries, (id) => record.entryPositions.get(id));
 	}
 
 	private async resumeIndex(sessionId: string, record: StoredSession): Promise<SessionResumeIndex | undefined> {
@@ -1081,7 +1073,10 @@ export class MemorySessionStore implements SessionStore {
 				(start, n) => this.bytesOf(sessionId, held, start, start + n),
 			);
 			try {
-				const { index, leaf } = await locateFork(captured, entryId, metadata);
+				const { index, leaf } = await locateFork(captured, entryId, metadata, (id, through) => {
+					const seq = record.entryPositions.get(id);
+					return seq !== undefined && seq <= through ? seq : undefined;
+				});
 				const window = await indexedForkWindow(
 					decodeHeader(record),
 					index,
@@ -2057,18 +2052,3 @@ function verifyBlock(held: HeldBytes, sessionId: string, bytes: Uint8Array, bloc
 }
 
 const nativeLoad = registerArchiveLoad(MemorySessionStore.prototype.load);
-
-function heldSeqOf(record: StoredSession, entryId: string): number | undefined {
-	if (record.index.lastId === entryId) return record.index.seq;
-	const heldStart = record.directory === undefined ? 0 : record.spilledBytes + 1;
-	const needle = Buffer.from(`"id":${JSON.stringify(entryId)}`);
-	for (let seq = record.lastSeq; seq >= 1; seq--) {
-		const start = record.starts[seq - 1] as number;
-		if (start < heldStart) return undefined;
-		const end = seq < record.lastSeq ? (record.starts[seq] as number) - 1 : record.totalBytes;
-		const bytes = Buffer.from(heldSlice(record.entries, start - heldStart, end - heldStart));
-		if (bytes.indexOf(needle) === -1) continue;
-		if ((parseEntries(bytes)[0] as SessionEntry | undefined)?.id === entryId) return seq;
-	}
-	return undefined;
-}

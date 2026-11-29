@@ -340,7 +340,7 @@ describe("legacy JSONL sessions in the default store", () => {
 				{ expectSeq: fixtures.v4.lines(cwd).length - 1 },
 			);
 			assert.equal(appended.repaired?.[0]?.kind, "parent");
-			assert.equal((await store.load(ids.v4)).entries.at(-1)?.parentId, null);
+			assert.equal((await store.load(ids.v4)).entries.at(-1)?.parentId, "d0000002");
 			assert.deepEqual(convertedIds(), [ids.v4]);
 			assert.equal(readFileSync(path, "utf8"), before);
 		});

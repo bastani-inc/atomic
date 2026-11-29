@@ -1350,7 +1350,10 @@ export class JsonlSessionStore implements SessionStore {
 				await write(Buffer.from(line));
 				for await (const original of rows) {
 					const row = stream
-						? pairedForkEntry(original, repairer.repair(original.entry, ids.length + 1))
+						? pairedForkEntry(
+								original,
+								repairer.repair(original.entry, ids.length + 1, original.parentRecordedLater),
+							)
 						: original;
 					parents.note(row.entry, ids.length + 1);
 					const start = size;
@@ -1572,6 +1575,7 @@ export class JsonlSessionStore implements SessionStore {
 				file.parents?.positions.get(id) ??
 				(id === file.before.lastEntryId ? file.before.lastSeq : undefined),
 			{ get: (id) => file.stagedParents.detached.get(id) ?? file.parents?.detached.get(id) },
+			file.entries.at(-1)?.id ?? file.before.lastEntryId ?? null,
 		);
 		// Encoded before anything is staged: an entry that cannot be encoded fails its append alone.
 		const lines = prepared.entries.map((entry) => JSON.stringify(entry));
@@ -2393,6 +2397,7 @@ export class JsonlSessionStore implements SessionStore {
 				readonly epoch: string;
 				readonly lastSeq: number;
 				readonly legacy: boolean;
+				findEntrySeq(id: string): Promise<number | undefined>;
 				window(): Promise<SessionResume>;
 				unchanged(): Promise<void>;
 			},
@@ -2442,6 +2447,7 @@ export class JsonlSessionStore implements SessionStore {
 						epoch,
 						lastSeq,
 						legacy: input.legacy !== undefined,
+						findEntrySeq: reading((id) => this.seqInFile(path, jsonl, id, handle)),
 						window: reading(() => {
 							window ??= this.buildIndex(path, headerStamp, stats, input, { topology, branch: true }).then(
 								(active) => this.windowFromIndex(path, header, active, active.index, input),
@@ -2452,6 +2458,7 @@ export class JsonlSessionStore implements SessionStore {
 					},
 					{
 						descriptor: this.descriptor,
+						readBranchSpan: reading(async (id, cut) => transcriptBranchSpan(id, jsonl.index, cut)),
 						readEntrySizes: reading(async (_id: string, from: number, to: number, limit?: number) => {
 							const end = Math.min(lastSeq, to, from + entrySizeLimit(limit) - 1);
 							return {
@@ -3064,7 +3071,7 @@ export class JsonlSessionStore implements SessionStore {
 		reportTorn = true,
 	): Promise<JsonlIndex | undefined> {
 		// A new row can turn a previously absent parent into a forward link.
-		if (!cached.index.damagedHistoryLinks && cached.index.jumps.some((jump) => jump[2] < 0)) return undefined;
+		if (cached.index.jumps.some((jump) => jump[2] < 0)) return undefined;
 		const from = cached.size - cached.witness.length;
 		if (Number(stats.size) - from > SCAN_WINDOW_BYTES)
 			return this.streamCatchUp(path, cached, stats, kept, reportTorn);

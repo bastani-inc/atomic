@@ -79,6 +79,7 @@ const ENTRY = object({
 	data: object(
 		{
 			completionId: exact,
+			hash: leaf,
 			ownerId: exact,
 			taskId: exact,
 			sessionId: exact,

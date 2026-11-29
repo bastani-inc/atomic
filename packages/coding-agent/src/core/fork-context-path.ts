@@ -12,7 +12,7 @@ import { SessionConflictError } from "./storage/session/errors.js";
 import { historyChunks, historyPages, type SessionHistorySource } from "./storage/session/history-pages.js";
 import { parentIdInEarlierRows } from "./storage/session/parent-links.js";
 import { isExtensionCustomState } from "./storage/session/session-resume.js";
-import type { OversizedSessionEntry } from "./storage/session/types.js";
+import type { OversizedSessionEntry, SessionBranchSpan } from "./storage/session/types.js";
 import { TOOL_DEACTIVATION_ENTRY_TYPE } from "./tool-deactivation.ts";
 
 const forkSettings = new Set(["workspace_binding", TOOL_DEACTIVATION_ENTRY_TYPE, "codemode-store"]);
@@ -29,6 +29,7 @@ export async function includeNamedForkOutputs(
 	through: number,
 	scope: "branch" | "session",
 	archives?: Map<string, OversizedSessionEntry>,
+	branchLeafSeq?: number,
 ): Promise<SessionEntry[]> {
 	if (!leaf || (scope === "branch" && !getLatestCompactionBoundaryEntry(entries))) return entries;
 	const wanted = new Set<string>();
@@ -57,6 +58,8 @@ export async function includeNamedForkOutputs(
 	const ancestors = new Set<string>();
 	const positions = new Map(entries.map((entry) => [entry.id, 0]));
 	let next: string | null = leaf;
+	let span: SessionBranchSpan | undefined;
+	const indexedBranch = branchLeafSeq !== undefined && store.readBranchSpan !== undefined;
 	search: for await (const { items } of historyPages(store, sessionId, epoch, through, { direction: "backward" })) {
 		for (let i = items.length - 1; i >= 0; i--) {
 			const item = items[i]!;
@@ -67,7 +70,19 @@ export async function includeNamedForkOutputs(
 							historyChunks(store, sessionId, epoch, item, {}),
 						);
 			if (links.id !== undefined && positions.has(links.id)) positions.set(links.id, item.seq);
-			const ancestor = links.id === next;
+			let ancestor: boolean;
+			if (indexedBranch) {
+				if (item.seq <= branchLeafSeq && (span === undefined || item.seq < span.start))
+					span = await store.readBranchSpan!(sessionId, {
+						leaf: branchLeafSeq,
+						first: 1,
+						last: branchLeafSeq,
+						pivot: item.seq,
+						backward: true,
+						epoch,
+					});
+				ancestor = span !== undefined && item.seq >= span.start && item.seq <= span.end;
+			} else ancestor = links.id === next;
 			if (!ancestor && scope === "branch") continue;
 			if (links.hash && wanted.has(links.hash)) {
 				let candidate: SessionEntry | undefined;
@@ -130,8 +145,8 @@ export async function includeNamedForkOutputs(
 					wanted.delete(links.hash);
 				}
 			}
-			if (ancestor) next = parentIdInEarlierRows(links);
-			if (!wanted.size || (!next && scope === "branch")) break search;
+			if (!indexedBranch && ancestor) next = parentIdInEarlierRows(links);
+			if (!wanted.size || (!indexedBranch && !next && scope === "branch")) break search;
 		}
 	}
 	if (!found.length) return entries;

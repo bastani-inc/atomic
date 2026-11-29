@@ -1084,7 +1084,7 @@ export function registerSessionStoreConformance(
 					for (const [index, parentId] of ["bad", "later", "missing", "foreign"].entries()) {
 						const id = `new-${index}`;
 						const rows = [seed, { ...message("bad", "bad parent"), parentId }, message("later", "later row")];
-						const expected = [seed, { ...rows[1], parentId: null }, rows[2]];
+						const expected = [seed, { ...rows[1], parentId: "root" }, rows[2]];
 						assert.equal((await store.create(header(id), rows)).repaired?.[0]?.kind, "parent");
 						assert.deepEqual((await store.load(id)).entries, expected);
 						assert.equal((await store.append(header().id, rows.slice(1), { expectSeq: 1 })).repaired?.length, 1);
@@ -1126,7 +1126,7 @@ export function registerSessionStoreConformance(
 					assert.deepEqual((await store.load(header().id)).entries, [
 						receipt,
 						{ ...claimed, id: renamed.newEntryId },
-						{ ...notReceipt, parentId: null },
+						{ ...notReceipt, parentId: renamed.newEntryId },
 						next,
 					]);
 				},
@@ -1162,15 +1162,21 @@ export function registerSessionStoreConformance(
 						assert.deepEqual(actual.slice(0, recorded.length), recorded);
 						const published = new Set(seen.keys());
 						let changes = 0;
+						let previousId = recorded.at(-1)?.id ?? null;
 						for (const [index, raw] of rows.entries()) {
 							const saved = actual[recorded.length + index]!;
 							const parent =
-								raw.parentId === null || raw.parentId === raw.id ? null : (seen.get(raw.parentId) ?? null);
+								raw.parentId === null
+									? null
+									: raw.parentId === raw.id
+										? previousId
+										: (seen.get(raw.parentId) ?? previousId);
 							assert.equal(saved.parentId, parent);
 							assert.equal(saved.id === raw.id, !seen.has(raw.id));
 							assert.ok(!published.has(saved.id));
 							published.add(saved.id);
 							seen.set(raw.id, saved.id);
+							previousId = saved.id;
 							changes += Number(saved.id !== raw.id) + Number(saved.parentId !== raw.parentId);
 						}
 						assert.equal(result.repaired?.length ?? 0, changes);

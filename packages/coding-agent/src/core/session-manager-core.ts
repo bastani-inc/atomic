@@ -127,10 +127,11 @@ import { MemorySessionStore, markPrivateMemorySessionStore } from "./storage/ses
 import {
 	damagedHistoryWarning,
 	hasDamagedHistoryLinks,
+	isDetachedReceipt,
 	isEarlierSessionEntry,
-	parentIdInEarlierRows,
 	prepareImportedSessionParents,
 	recordedSessionBranch,
+	recordedSessionParents,
 	repairSessionParentWrites,
 	type SessionParentRepair,
 	warnDamagedHistoryLinks,
@@ -273,6 +274,7 @@ interface ExportedSource {
 		readonly epoch: string;
 		readonly lastSeq: number;
 		readonly legacy: boolean;
+		findEntrySeq(id: string): Promise<number | undefined>;
 		window(): Promise<SessionResume>;
 		unchanged(): Promise<void>;
 	};
@@ -317,6 +319,7 @@ async function exportedWindow(source: ExportedSource): Promise<ExportedWindow> {
 		window.lastSeq,
 		"session",
 		archived,
+		window.damagedHistoryLinks ? window.branch.at(-1)?.seq : undefined,
 	);
 	const entries: SessionEntry[] = [];
 	const outputs = new Map<string, () => Promise<SessionEntry>>();
@@ -350,7 +353,7 @@ function exportedSessionStream(
 	const { history, id, file } = source;
 	return {
 		kind: "complete-session",
-		async *read() {
+		async *read(_reader, hasWritten) {
 			const { forkSeedFields } = await import("./storage/session/chunked-resume-projection.js");
 			for await (const { items } of historyPages(history, id, file.epoch, file.lastSeq, {
 				pageEntries: SESSION_HISTORY_SCAN_ENTRIES,
@@ -372,6 +375,16 @@ function exportedSessionStream(
 							if (!outputs.has(taken.hash)) outputs.set(taken.hash, item.seq);
 							row = { entry: taken.entry };
 						}
+					}
+					const { parentId } = row.entry;
+					if (
+						parentId !== null &&
+						parentId !== row.entry.id &&
+						isDetachedReceipt(row.entry) &&
+						!(await hasWritten(parentId))
+					) {
+						const parent = await file.findEntrySeq(parentId);
+						if (parent !== undefined && parent > item.seq) row = { ...row, parentRecordedLater: true };
 					}
 					yield row;
 				}
@@ -1483,8 +1496,13 @@ export class SessionManager {
 			if (target) this.restoreOpened({ resume: target }, this.sessionFile);
 			// Move the in-memory entry positions forward without advancing the persisted watermark.
 			const previous = this.lastEntryId === null ? undefined : this.entrySeqs.get(this.lastEntryId);
-			const prepared = repairSessionParentWrites(this.sessionId, entries, previous ?? this.lastSeq, (id) =>
-				this.entrySeqs.get(id),
+			const prepared = repairSessionParentWrites(
+				this.sessionId,
+				entries,
+				previous ?? this.lastSeq,
+				(id) => this.entrySeqs.get(id),
+				undefined,
+				this.lastEntryId,
 			);
 			this.applyAppended(prepared.entries, previous ?? this.lastSeq);
 			if (prepared.repaired.length > 0) this.historyRepairListener?.(prepared.repaired);
@@ -1971,6 +1989,8 @@ export class SessionManager {
 					first.seq,
 					first.entry.parentId,
 					edits,
+					undefined,
+					this.getHistoryWarning() !== undefined,
 				)
 			: undefined;
 		return {
@@ -2094,6 +2114,7 @@ export class SessionManager {
 							),
 						),
 						entry,
+						this.getHistoryWarning() !== undefined,
 					)
 				: undefined;
 			const actual = await this._appendEntry(entry);
@@ -2386,10 +2407,20 @@ export class SessionManager {
 
 	/** @internal The effective parent for a "before this entry" navigation or fork, even off the held branch. */
 	async readParentId(entry: SessionEntry): Promise<string | null> {
-		const parentId = parentIdInEarlierRows(entry);
+		const { parentId } = entry;
 		if (parentId === null) return null;
+		if (this.hasFullHistory()) return this.getBranch(entry.id).at(-2)?.id ?? null;
 		const [parent, child] = await Promise.all([this.findEntrySeq(parentId), this.findEntrySeq(entry.id)]);
-		return child !== undefined && isEarlierSessionEntry(parent, child) ? parentId : null;
+		if (child === undefined || child <= 1) return null;
+		if (parentId !== entry.id && isEarlierSessionEntry(parent, child)) return parentId;
+		const { store, sessionId, historyEpoch: epoch } = this;
+		const cut = { leaf: child, first: 1, last: child - 1, backward: true, pivot: child, epoch };
+		const span = store.readBranchSpan
+			? await store.readBranchSpan(sessionId, cut)
+			: await (await import("./storage/session/snapshot-history.js")).snapshotBranchSpan(store, sessionId, cut);
+		if (span === undefined) return null;
+		const before = await readSessionRange(store, sessionId, span.end, span.end, epoch);
+		return before.entries[0]?.id ?? null;
 	}
 
 	getLeafId(): string | null {
@@ -2408,9 +2439,16 @@ export class SessionManager {
 	getChildren(parentId: string): SessionEntry[] {
 		const children: SessionEntry[] = [];
 		const parentSeq = this.entrySeqs.get(parentId);
+		if (parentSeq === undefined) return children;
+		const damaged = this.getHistoryWarning() !== undefined;
+		if (this.hasFullHistory() && damaged) {
+			const entries = this.getEntries();
+			const { parents } = recordedSessionParents(entries);
+			return entries.filter((entry, i) => parents[i] === parentSeq && !isLeafMoveEntry(entry));
+		}
 		for (const entry of this.byId.values()) {
 			if (
-				entry.parentId === parentId &&
+				(entry.parentId === parentId || (damaged && this.branchLinks?.get(entry.id) === parentId)) &&
 				isEarlierSessionEntry(parentSeq, this.entrySeqs.get(entry.id)!) &&
 				!isLeafMoveEntry(entry)
 			) {
@@ -3004,6 +3042,7 @@ export class SessionManager {
 						watermark ?? window.lastSeq,
 						"branch",
 						receipts,
+						window.damagedHistoryLinks ? await store.findEntrySeq?.(sessionId, leafId) : undefined,
 					)
 				: window.entries;
 			await source.installFork(leafId, entries, receipts, !!bounded, undefined, internal);
@@ -3011,12 +3050,14 @@ export class SessionManager {
 		};
 	}
 
-	private forkWindow(
+	private async forkWindow(
 		path: SessionEntry[],
 		leafId: string | null,
 		scope: "branch" | "session" = "branch",
 		receipts?: Map<string, OversizedSessionEntry>,
 	): Promise<SessionEntry[]> {
+		const damaged = this.getHistoryWarning() !== undefined;
+		const leafSeq = damaged && leafId !== null ? await this.findEntrySeq(leafId) : undefined;
 		return includeNamedForkOutputs(
 			forkContextPath(path, this.sessionId),
 			this.store,
@@ -3026,6 +3067,7 @@ export class SessionManager {
 			this.lastSeq,
 			scope,
 			receipts,
+			leafSeq,
 		);
 	}
 
@@ -3304,13 +3346,13 @@ export class SessionManager {
 	async inMemoryBranch(cwd: string): Promise<SessionManager> {
 		const header = this.getHeader();
 		if (!header) throw new Error("Session header is missing");
-		const links = this.branchLinks;
-		const path = this.getBranch().map((entry) => {
-			const rawParent = entry.parentId === null ? undefined : this.entrySeqs.get(entry.parentId);
-			if (rawParent !== undefined && !isEarlierSessionEntry(rawParent, this.entrySeqs.get(entry.id)!))
-				return { ...entry, parentId: null };
-			const parent = links?.get(entry.id);
-			return parent && rawParent === undefined ? { ...entry, parentId: parent } : entry;
+		const path = this.getBranch().map((entry, index, branch) => {
+			const parentId =
+				branch[index - 1]?.id ??
+				(entry.parentId !== null && isDetachedReceipt(entry) && !this.entrySeqs.has(entry.parentId)
+					? entry.parentId
+					: null);
+			return parentId === entry.parentId ? entry : { ...entry, parentId };
 		});
 		return SessionManager.inMemory(cwd, undefined, [header, ...path]);
 	}

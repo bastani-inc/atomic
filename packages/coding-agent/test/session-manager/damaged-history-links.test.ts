@@ -77,7 +77,27 @@ const shapes: readonly { name: string; links: readonly Link[]; path: readonly st
 			["independent", null],
 			["a", "a"],
 		],
-		path: ["a"],
+		path: ["independent", "a"],
+	},
+	{
+		name: "a forward link on a branch",
+		links: [
+			["other", null],
+			["branch-root", null],
+			["a", "later"],
+			["later", "other"],
+			["leaf", "a"],
+		],
+		path: ["branch-root", "a", "leaf"],
+	},
+	{
+		name: "an unknown link",
+		links: [
+			["root", null],
+			["middle", "missing"],
+			["leaf", "middle"],
+		],
+		path: ["root", "middle", "leaf"],
 	},
 	{
 		name: "two-entry cycle",
@@ -189,12 +209,18 @@ it("normalizes SDK-supplied IDs and reports what was saved (#6868)", async () =>
 			["dup", null],
 			["before", "dup"],
 			["dup", "before"],
+			["broken", "missing"],
 			["after", "dup"],
 		]),
 	);
 	try {
-		const [rename, parent] = manager.getImportRepairs();
+		const [rename, reattached, parent] = manager.getImportRepairs();
 		assert.ok(rename?.kind === "entry_id" && rename.entryId === "dup" && rename.newEntryId !== "dup");
+		assert.ok(
+			reattached?.kind === "parent" &&
+				reattached.entryId === "broken" &&
+				reattached.newParentId === rename.newEntryId,
+		);
 		assert.ok(parent?.kind === "parent" && parent.entryId === "after" && parent.newParentId === rename.newEntryId);
 		assert.deepEqual(
 			manager.getBranch().map(({ id }) => id),
@@ -249,7 +275,7 @@ it("import assigns unique IDs and preserves the recorded-order branch (#6868)", 
 	}
 });
 
-it("automatically drops only bad links and reports what changed (#6868)", async () => {
+it("reattaches only broken links and reports the old and new parents (#6868)", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "atomic-repair-history-"));
 	const database = await openNodeSqliteDatabase(join(directory, "test.sqlite"));
 	const store = await SqlSessionStore.open(database);
@@ -263,20 +289,22 @@ it("automatically drops only bad links and reports what changed (#6868)", async 
 		const expected = [
 			["first", null],
 			["later", "first"],
-			["self", null],
-			["missing", null],
+			["self", "later"],
+			["missing", "self"],
 		];
 		const report = [
-			["first", "later"],
-			["self", "self"],
-			["missing", "elsewhere"],
+			["first", "later", null],
+			["self", "self", "later"],
+			["missing", "elsewhere", "self"],
 		];
 		const single = await fixture(directory, links);
 		const manager = await SessionManager.importFromJsonl(single.file, directory, store);
 		assert.deepEqual(
 			manager
 				.getImportRepairs()
-				.flatMap((repair) => (repair.kind === "parent" ? [[repair.entryId, repair.parentId]] : [])),
+				.flatMap((repair) =>
+					repair.kind === "parent" ? [[repair.entryId, repair.parentId, repair.newParentId]] : [],
+				),
 			report,
 		);
 		assert.deepEqual(
@@ -290,7 +318,7 @@ it("automatically drops only bad links and reports what changed (#6868)", async 
 		const result = await importStorage(directory, { sessions: store });
 		assert.deepEqual(
 			result.sessions.repaired?.flatMap((repair) =>
-				repair.kind === "parent" ? [[repair.entryId, repair.parentId]] : [],
+				repair.kind === "parent" ? [[repair.entryId, repair.parentId, repair.newParentId]] : [],
 			),
 			report,
 		);
@@ -355,22 +383,58 @@ it("repairs a damaged matching destination and reports both copies (#6868)", asy
 	}
 });
 
-it("opens an older row with a missing parent as a root and warns once (#6868)", async () => {
+it("reattaches an older row with a missing parent and warns once (#6868)", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "atomic-detached-history-"));
 	const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
 	try {
 		const { file } = await fixture(directory, [
+			["root", null],
 			["detached", "omitted"],
 			["leaf", "detached"],
 		]);
 		const manager = await SessionManager.open(file, directory);
 		assert.deepEqual(
 			manager.getBranch().map(({ id }) => id),
-			["detached", "leaf"],
+			["root", "detached", "leaf"],
 		);
 		expect(warning).toHaveBeenCalledTimes(1);
 	} finally {
 		warning.mockRestore();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+it("keeps an intentionally detached receipt at the root of the stored tree (#6868)", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "atomic-detached-receipt-"));
+	try {
+		const file = join(directory, "receipt.jsonl");
+		const header = { type: "session", version: 4, id: crypto.randomUUID(), cwd: directory, createdAt: timestamp };
+		const [other, leaf] = fixtureEntries([
+			["other", null],
+			["leaf", "receipt"],
+		]);
+		const receipt = {
+			type: "custom",
+			customType: "atomic.tool-output",
+			id: "receipt",
+			parentId: "omitted",
+			timestamp,
+			data: { hash: "a".repeat(64) },
+		};
+		await writeFile(file, `${[header, other, receipt, leaf].map((row) => JSON.stringify(row)).join("\n")}\n`);
+		const manager = await SessionManager.open(file, directory);
+		try {
+			assert.equal(manager.getHistoryWarning(), undefined);
+			const { view, tree } = await StoredTreeView.open(manager);
+			try {
+				assert.deepEqual(treeShape(tree), [["other"], ["receipt", ["leaf"]]]);
+			} finally {
+				view.dispose();
+			}
+		} finally {
+			await manager.getSessionStore().close();
+		}
+	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
 });
@@ -417,12 +481,12 @@ it("visits each entry at most once in randomly generated parent graphs", async (
 				assert.equal(branch.at(-1), leaf);
 				assert.equal(new Set(branch).size, branch.length);
 				assert.ok(branch.length <= size);
-				for (let i = 1; i < branch.length; i++) {
-					assert.ok(Number(branch[i - 1]) < Number(branch[i]));
-					assert.equal(links[Number(branch[i])]![1], branch[i - 1]);
+				for (const [i, id] of branch.entries()) {
+					const seq = Number(id);
+					const raw = links[seq]![1];
+					const expected = raw === null ? null : Number(raw) < seq ? raw : seq > 0 ? String(seq - 1) : null;
+					assert.equal(branch[i - 1] ?? null, expected);
 				}
-				const firstParent = links[Number(branch[0])]![1];
-				assert.ok(firstParent === null || Number(firstParent) >= Number(branch[0]));
 			}
 			await manager.getSessionStore().close();
 		}

@@ -733,7 +733,7 @@ async function stageAndPublish(
 		for await (const original of stream.read(reader, async (id) => (await lookup(id)) !== undefined)) {
 			// The stream is suspended here: no source read runs until the next row is asked for.
 			const at = seq + 1;
-			let entry = repairer.repair(original.entry, at);
+			let entry = repairer.repair(original.entry, at, original.parentRecordedLater);
 			const row = pairedForkEntry(original, entry);
 			let staged: StagedRow | undefined;
 			if (row.reference === undefined) {

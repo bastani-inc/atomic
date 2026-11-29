@@ -196,7 +196,14 @@ const message = fields({
 	details,
 	nestedCalls: fields({ calls: nested }),
 });
-const entry = fields({ id: string, parentId: string, type: tag, customType: tag, message });
+const entry = fields({
+	id: string,
+	parentId: string,
+	type: tag,
+	customType: tag,
+	data: fields({ hash: str(65) }),
+	message,
+});
 export async function chunkedCardEntry(
 	chunks: AsyncIterable<Uint8Array>,
 ): Promise<{ entry: SessionEntry; answerBlock?: number }> {

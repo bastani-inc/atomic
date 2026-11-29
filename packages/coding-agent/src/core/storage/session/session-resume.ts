@@ -10,9 +10,9 @@ import {
 import { SessionConflictError } from "./errors.js";
 import { SessionKeyDigests } from "./key-digests.js";
 import {
-	isDetachedReceipt,
 	isEarlierSessionEntry,
 	LaterSessionParents,
+	parentLinkDisposition,
 	recordedSessionParents,
 } from "./parent-links.js";
 import type {
@@ -66,7 +66,7 @@ export interface SessionResumeIndex {
 	/** A self-link or a link to a later row, as distinct from an intentionally omitted parent. */
 	readonly damagedHistoryLinks?: boolean;
 	/** Older ambiguous indexes are rebuilt once using recorded-order parent resolution. */
-	readonly recordedParents?: true;
+	readonly reattachedParents?: true;
 	readonly epoch: string;
 	readonly latest: Readonly<Record<string, readonly number[]>>;
 	readonly fields: Readonly<Record<string, readonly (readonly [number, readonly string[]])[]>>;
@@ -746,20 +746,24 @@ export function foldSessionResume(
 		typeof id === "string" ? (own.get(id) ?? seqOf(id) ?? -1) : -1;
 	for (const entry of entries) {
 		seq++;
-		const resolvedParent = entry.parentId === entry.id ? -1 : resolve(entry.parentId);
-		const parentSeq = entry.parentId === null ? 0 : isEarlierSessionEntry(resolvedParent, seq) ? resolvedParent : -1;
-		if (
-			!damagedHistoryLinks &&
-			(isEarlierSessionEntry(resolve(entry.id), seq) ||
-				resolvedParent >= seq ||
-				(parentSeq < 0 && !isDetachedReceipt(entry)) ||
-				unresolvedParents.note(entry, parentSeq > 0))
-		)
+		const formerlyDetached = unresolvedParents.found(entry.id);
+		if (formerlyDetached !== undefined) {
 			damagedHistoryLinks = true;
+			for (const child of formerlyDetached) {
+				const jump = jumps.findIndex(([from, , parent]) => from === child && parent < 0);
+				if (jump !== -1) jumps.splice(jump, 1);
+			}
+		}
+		const resolvedParent = resolve(entry.parentId);
+		const link = parentLinkDisposition(entry, isEarlierSessionEntry(resolvedParent, seq), resolvedParent >= 0);
+		const parentSeq =
+			link === "earlier" ? resolvedParent : link === "broken" ? seq - 1 : link === "detached" ? -1 : 0;
+		if (link === "detached") unresolvedParents.note(entry.parentId!, seq);
+		if (link === "broken" || isEarlierSessionEntry(resolve(entry.id), seq)) damagedHistoryLinks = true;
 		if (parentSeq !== seq - 1) {
 			if (previous !== undefined && activeSeq === undefined) needsBranchRebuild = true;
 			const last = jumps.at(-1);
-			if (last !== undefined && last[1] === seq - 1 && last[2] === parentSeq)
+			if (parentSeq >= 0 && last !== undefined && last[1] === seq - 1 && last[2] === parentSeq)
 				jumps[jumps.length - 1] = [last[0], seq, parentSeq];
 			else jumps.push([seq, seq, parentSeq]);
 		}
@@ -799,7 +803,7 @@ export function foldSessionResume(
 	return {
 		version: RESUME_INDEX_VERSION,
 		damagedHistoryLinks,
-		...(damagedHistoryLinks || jumps.some(([, , parent]) => parent < 0) ? { recordedParents: true as const } : {}),
+		...(damagedHistoryLinks || jumps.some(([, , parent]) => parent < 0) ? { reattachedParents: true as const } : {}),
 		...(needsBranchRebuild ? { needsBranchRebuild: true } : {}),
 		epoch: previous?.epoch ?? crypto.randomUUID(),
 		...protocols.serialize(),
@@ -982,7 +986,7 @@ export function isSessionResumeIndex(value: unknown, lastSeq: number): value is 
 		typeof index.leafSeq === "number" &&
 		Array.isArray(index.jumps) &&
 		// Safe links from an older projection are unchanged; an ambiguous topology uses the recorded rows again.
-		(index.recordedParents === true ||
+		(index.reattachedParents === true ||
 			(index.damagedHistoryLinks !== true && index.jumps.every((jump) => jump?.[2] >= 0))) &&
 		Array.isArray(index.compactions) &&
 		Array.isArray(index.intents) &&

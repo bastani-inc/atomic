@@ -216,6 +216,84 @@ async function hasDuplicates(database: SqliteDatabase, prefix: string): Promise<
 for (const backend of storageBackends.filter((backend) => backend.name in SEEDS)) {
 	const name = backend.skipReason === undefined ? backend.name : `${backend.name} (skipped: ${backend.skipReason})`;
 	describe.skipIf(backend.skipReason !== undefined)(`the snapshot index's links on ${name} (#6560)`, () => {
+		test("forks an unindexed historical branch through broken links (#6868)", () =>
+			withScope(backend, async (database, prefix) => {
+				const store = await SqlSessionStore.open(database, { prefix });
+				try {
+					const rows = [
+						{ ...messageEntry("root", null), id: "root" },
+						{ ...messageEntry("other", null), id: "other" },
+						{ ...messageEntry("child", "missing"), id: "child" },
+						{ ...messageEntry("leaf", "child"), id: "leaf" },
+					];
+					await seedLegacyHistory(database, prefix, store, "unindexed", rows);
+					const window = await store.readForkWindow("unindexed", "leaf");
+					assert.deepEqual(
+						window?.entries.map(({ id }) => id),
+						["other", "child", "leaf"],
+					);
+				} finally {
+					await store.close();
+				}
+			}));
+
+		test("an omitted tool-output parent stays detached after rebuilding the resume index (#6868)", () =>
+			withScope(backend, async (database, prefix) => {
+				const store = await SqlSessionStore.open(database, { prefix });
+				try {
+					const root = { ...messageEntry("root", null), id: "root" };
+					const receipt: SessionEntry = {
+						type: "custom",
+						customType: "atomic.tool-output",
+						id: "receipt",
+						parentId: "omitted",
+						timestamp: root.timestamp,
+						data: { hash: "a".repeat(64) },
+					};
+					const leaf = { ...messageEntry("leaf", "receipt"), id: "leaf" };
+					await seedLegacyHistory(database, prefix, store, "unindexed", [root, receipt, leaf]);
+					const resumed = await store.readResume("unindexed");
+					assert.notEqual(resumed.damagedHistoryLinks, true);
+					assert.deepEqual(
+						resumed.branch.map(({ entry }) => entry.id),
+						["receipt", "leaf"],
+					);
+				} finally {
+					await store.close();
+				}
+			}));
+
+		test("a complete fork reattaches a receipt whose parent actually occurs later (#6868)", () =>
+			withScope(backend, async (database, prefix) => {
+				const store = await SqlSessionStore.open(database, { prefix });
+				try {
+					const root = { ...messageEntry("root", null), id: "root" };
+					const receipt: SessionEntry = {
+						type: "custom",
+						customType: "atomic.tool-output",
+						id: "receipt",
+						parentId: "later",
+						timestamp: root.timestamp,
+						data: { hash: "a".repeat(64) },
+					};
+					const later = { ...messageEntry("later", "receipt"), id: "later" };
+					await seedLegacyHistory(database, prefix, store, "donor", [root, receipt, later]);
+					const { epoch } = await store.readEntrySizes("donor", 1, 0);
+					const source = { store, sessionId: "donor", epoch, hashes: [], receipts: new Map() };
+					const fork = await store.createFork(
+						sessionHeader("child"),
+						completeSessionForkStream("donor", epoch, 3),
+						source,
+					);
+					assert.deepEqual(fork?.repaired, [
+						{ kind: "parent", sessionId: "child", entryId: "receipt", parentId: "later", newParentId: "root" },
+					]);
+					assert.deepEqual((await store.load("child")).entries, [root, { ...receipt, parentId: "root" }, later]);
+				} finally {
+					await store.close();
+				}
+			}));
+
 		test("repairs forks against their logical rows, not other sessions' rows (#6868)", () =>
 			withScope(backend, async (database, prefix) => {
 				const store = await SqlSessionStore.open(database, { prefix });

@@ -2,7 +2,25 @@ import { hash } from "fast-sha256";
 import type { SessionEntry } from "../../session-manager-types.ts";
 import type { SessionForkRow } from "./types.js";
 
-type EntryLink = { readonly id: string; readonly parentId: string | null };
+type EntryLink = {
+	readonly id: string;
+	readonly parentId: string | null;
+	readonly type?: string;
+	readonly customType?: string;
+	readonly data?: unknown;
+};
+
+/** An explicit root and a genuinely omitted receipt parent are not damage. */
+export function parentLinkDisposition(
+	entry: EntryLink,
+	parentWasEarlier: boolean,
+	parentIsKnown: boolean,
+): "root" | "earlier" | "detached" | "broken" {
+	if (entry.parentId === null) return "root";
+	if (entry.parentId === entry.id) return "broken";
+	if (parentWasEarlier) return "earlier";
+	return !parentIsKnown && isDetachedReceipt(entry) ? "detached" : "broken";
+}
 
 export class SessionInvalidParentError extends Error {
 	readonly entryId: string;
@@ -27,7 +45,7 @@ export class SessionInvalidParentError extends Error {
 }
 
 /** A trimmed fork may copy a tool-output receipt but leave its original parent behind. */
-export function isDetachedReceipt(entry: SessionEntry): boolean {
+export function isDetachedReceipt(entry: EntryLink): boolean {
 	if (entry.type !== "custom" || entry.customType !== "atomic.tool-output") return false;
 	const hash = (entry.data as { hash?: string } | null | undefined)?.hash;
 	return typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash);
@@ -39,10 +57,13 @@ export function invalidSessionParent(
 	parentPosition: number | undefined,
 ): SessionInvalidParentError | undefined {
 	const { id, parentId } = entry;
-	if (parentId === null) return undefined;
+	if (
+		parentId === null ||
+		parentLinkDisposition(entry, isEarlierSessionEntry(parentPosition, position), parentPosition !== undefined) !==
+			"broken"
+	)
+		return undefined;
 	if (parentId === id) return new SessionInvalidParentError(id, parentId, "self");
-	if (isEarlierSessionEntry(parentPosition, position)) return undefined;
-	if (parentPosition === undefined && isDetachedReceipt(entry)) return undefined;
 	return new SessionInvalidParentError(id, parentId, parentPosition === undefined ? "absent" : "later");
 }
 
@@ -78,8 +99,8 @@ export function describeSessionParentRepairs(repaired: readonly SessionParentRep
 		const entry = `${repair.source === "file" ? "imported " : repair.source === "storage" ? "saved " : ""}${JSON.stringify(repair.sessionId)} entry ${JSON.stringify(repair.entryId)}`;
 		if (repair.kind === "entry_id") return `${entry} (changed ID to ${JSON.stringify(repair.newEntryId)})`;
 		return repair.newParentId === null
-			? `${entry} (removed parent ${JSON.stringify(repair.parentId)}, starting a separate branch)`
-			: `${entry} (changed parent ${JSON.stringify(repair.parentId)} to ${JSON.stringify(repair.newParentId)})`;
+			? `${entry} (removed broken parent ${JSON.stringify(repair.parentId)} from the first entry)`
+			: `${entry} (reattached to ${JSON.stringify(repair.newParentId)} instead of ${JSON.stringify(repair.parentId)})`;
 	});
 	return `Repaired ${changes.length} history ${changes.length === 1 ? "problem" : "problems"}: ${changes.join(", ")}.`;
 }
@@ -157,6 +178,7 @@ export class SessionParentRepairer {
 	private readonly previouslyDetached: Pick<ReadonlyMap<string, string>, "get">;
 	private readonly incoming: ReadonlySet<string> | undefined;
 	private readonly reserved: ReadonlySet<string> | undefined;
+	private previousId: string | null;
 
 	constructor(
 		sessionId: string,
@@ -164,15 +186,17 @@ export class SessionParentRepairer {
 		detached: Pick<ReadonlyMap<string, string>, "get"> = noDetachedParents,
 		incoming?: ReadonlySet<string>,
 		reserved?: ReadonlySet<string>,
+		previousId: string | null = null,
 	) {
 		this.sessionId = sessionId;
 		this.seenBefore = seqOf;
 		this.previouslyDetached = detached;
 		this.incoming = incoming;
 		this.reserved = reserved;
+		this.previousId = previousId;
 	}
 
-	repair<T extends SessionEntry>(entry: T, seq: number): T {
+	repair<T extends SessionEntry>(entry: T, seq: number, parentRecordedLater?: true): T {
 		let { id, parentId } = entry;
 		if (this.inUse(id)) {
 			for (let attempt = 0; ; attempt++) {
@@ -186,13 +210,23 @@ export class SessionParentRepairer {
 			this.repaired.push({ kind: "entry_id", sessionId: this.sessionId, entryId: entry.id, newEntryId: id });
 		}
 		if (parentId !== null) {
-			if (parentId === entry.id) parentId = null;
-			else {
-				const parent =
-					this.latest.get(parentId) ?? (this.seenBefore(parentId) === undefined ? undefined : parentId);
-				if (parent === undefined && isDetachedReceipt(entry) && !this.incoming?.has(parentId))
+			const parent = this.latest.get(parentId) ?? (this.seenBefore(parentId) === undefined ? undefined : parentId);
+			switch (
+				parentLinkDisposition(
+					entry,
+					parent !== undefined,
+					parent !== undefined || parentRecordedLater === true || this.incoming?.has(parentId) === true,
+				)
+			) {
+				case "detached":
 					this.detached.add(parentId);
-				else parentId = parent ?? null;
+					break;
+				case "earlier":
+					parentId = parent!;
+					break;
+				case "broken":
+					parentId = this.previousId;
+					break;
 			}
 			if (entry.parentId !== parentId)
 				this.repaired.push({
@@ -205,6 +239,7 @@ export class SessionParentRepairer {
 		}
 		this.latest.set(entry.id, id);
 		this.taken.add(id);
+		this.previousId = id;
 		return id === entry.id && parentId === entry.parentId ? entry : { ...entry, id, parentId };
 	}
 
@@ -224,6 +259,7 @@ export function repairSessionParentWrites(
 	after = 0,
 	seqOf = noEntry,
 	detachedParents: Pick<ReadonlyMap<string, string>, "get"> = noDetachedParents,
+	previousId: string | null = null,
 ): RepairedSessionEntries {
 	try {
 		validateSessionParentWrites(entries, after, seqOf, detachedParents);
@@ -237,6 +273,7 @@ export function repairSessionParentWrites(
 		detachedParents,
 		new Set(entries.map(({ id }) => id)),
 		new Set(entries.flatMap(({ parentId }) => (parentId === null ? [] : [parentId]))),
+		previousId,
 	);
 	const actual = entries.map((entry, index) => repairer.repair(entry, after + index + 1));
 	return { entries: actual, repaired: repairer.repaired };
@@ -272,20 +309,21 @@ export function parentIdInEarlierRows(entry: {
 	return entry.parentId !== entry.id ? (entry.parentId ?? null) : null;
 }
 
-/** Detects a parent on a later row without holding the entries, including across scan batches. */
+/** Track receipts that are detached only if the rest of the recorded history never names their parent. */
 export class LaterSessionParents {
-	private unresolved: Set<string> | undefined;
+	private pending: Map<string, number[]> | undefined;
 
-	note({ id, parentId }: EntryLink, earlierParent: boolean): boolean {
-		if (id === parentId || this.unresolved?.has(id)) {
-			this.unresolved = undefined;
-			return true;
-		}
-		if (parentId !== null && !earlierParent) {
-			this.unresolved ??= new Set();
-			this.unresolved.add(parentId);
-		}
-		return false;
+	note(parentId: string, seq: number): void {
+		this.pending ??= new Map();
+		const rows = this.pending.get(parentId);
+		if (rows === undefined) this.pending.set(parentId, [seq]);
+		else rows.push(seq);
+	}
+
+	found(id: string): readonly number[] | undefined {
+		const rows = this.pending?.get(id);
+		if (rows !== undefined) this.pending!.delete(id);
+		return rows;
 	}
 }
 
@@ -300,14 +338,26 @@ export function sessionEntryPositions(entries: Iterable<EntryLink>): Map<string,
 export function recordedSessionParents(entries: readonly EntryLink[]): {
 	positions: ReadonlyMap<string, number>;
 	parents: readonly number[];
+	damaged: boolean;
 } {
 	const positions = new Map<string, number>();
+	let allPositions: ReadonlyMap<string, number> | undefined;
+	let damaged = false;
 	const parents: number[] = [];
-	for (const [index, { id, parentId }] of entries.entries()) {
-		parents.push(parentId === null || parentId === id ? 0 : (positions.get(parentId) ?? 0));
+	for (const [index, entry] of entries.entries()) {
+		const { id, parentId } = entry;
+		const earlier = parentId === null ? undefined : positions.get(parentId);
+		let known = earlier !== undefined;
+		if (!known && parentId !== null && isDetachedReceipt(entry)) {
+			allPositions ??= sessionEntryPositions(entries);
+			known = allPositions.has(parentId);
+		}
+		const link = parentLinkDisposition(entry, earlier !== undefined, known);
+		parents.push(link === "earlier" ? earlier! : link === "broken" ? index : 0);
+		damaged ||= link === "broken" || positions.has(id);
 		positions.set(id, index + 1);
 	}
-	return { positions, parents };
+	return { positions, parents, damaged };
 }
 
 export function recordedSessionBranch<T extends EntryLink>(entries: readonly T[], leafId: string): T[] {
@@ -322,14 +372,19 @@ export function sessionParent<T extends EntryLink>(
 	getEntry: (id: string) => T | undefined,
 	positionOf: (id: string) => number | undefined,
 	link?: string,
+	entryAt?: (seq: number) => T | undefined,
 ): T | undefined {
-	if (entry.id === entry.parentId) return undefined;
 	const child = positionOf(entry.id);
+	if (child === undefined) return undefined;
 	const parent = entry.parentId === null ? undefined : getEntry(entry.parentId);
-	const id = parent?.id ?? link;
-	return child !== undefined && id !== undefined && isEarlierSessionEntry(positionOf(id), child)
-		? (parent ?? getEntry(id))
-		: undefined;
+	const disposition = parentLinkDisposition(
+		entry,
+		parent !== undefined && isEarlierSessionEntry(positionOf(parent.id), child),
+		parent !== undefined,
+	);
+	if (disposition === "earlier") return parent;
+	if (link !== undefined && isEarlierSessionEntry(positionOf(link), child)) return getEntry(link);
+	return disposition === "broken" ? entryAt?.(child - 1) : undefined;
 }
 
 /** The position decreases strictly on each step, so each recorded entry is visited at most once. */
@@ -338,26 +393,18 @@ export function* walkSessionParents<T extends EntryLink>(
 	getEntry: (id: string) => T | undefined,
 	positionOf: (id: string) => number | undefined,
 	links?: ReadonlyMap<string, string>,
+	entryAt?: (seq: number) => T | undefined,
 ): Generator<T, void> {
 	for (
 		let entry = first;
 		entry !== undefined;
-		entry = sessionParent(entry, getEntry, positionOf, links?.get(entry.id))
+		entry = sessionParent(entry, getEntry, positionOf, links?.get(entry.id), entryAt)
 	)
 		yield entry;
 }
 
 export function hasDamagedHistoryLinks(entries: readonly SessionEntry[]): boolean {
-	const { positions, parents } = recordedSessionParents(entries);
-	return (
-		positions.size !== entries.length ||
-		entries.some(
-			(entry, index) =>
-				entry.parentId !== null &&
-				parents[index] === 0 &&
-				(positions.has(entry.parentId) || !isDetachedReceipt(entry)),
-		)
-	);
+	return recordedSessionParents(entries).damaged;
 }
 
 export interface SessionHistoryWarning {
@@ -372,7 +419,7 @@ export function damagedHistoryWarning(sessionId: string): SessionHistoryWarning 
 		type: "session_history_warning",
 		code: "damaged_parent_links",
 		sessionId,
-		warningMessage: `Session ${sessionId} has damaged history links. Some entries are shown as separate branches.`,
+		warningMessage: `Session ${sessionId} has damaged history links. Entries with broken links are shown after the entries recorded just before them.`,
 	};
 }
 
