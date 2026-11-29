@@ -30,6 +30,7 @@ import {
 	watchSubagentChildCard,
 } from "../../packages/subagents/src/runs/foreground/subagent-child-card-state.js";
 import {
+	createSubagentChildRecordSink,
 	isSubagentChildRecord,
 	readSubagentChildRecords,
 	SUBAGENT_CHILD_RECORD_TYPE,
@@ -775,6 +776,53 @@ async function completedChild(h: Harness, runId: string): Promise<SubagentChildR
 	await settled(h, resumedTaskId(await h.call({ action: "resume", id: record.childId, message: "wrap up" })));
 	return h.waitForLatest(record.childId, (candidate) => candidate.terminalStatus === "ok");
 }
+
+test("resume of a completed child after relaunch answers at admission, before any sibling save finishes (#5560)", async () => {
+	const h = harness();
+	const completed = await completedChild(h, "admission-after-relaunch");
+	await h.closeOwnerAndReopen("session-close");
+	h.closeOwnerSessionAndReopen();
+	const writing = Promise.withResolvers<void>();
+	const save = Promise.withResolvers<void>();
+	const finish = Promise.withResolvers<void>();
+	const message = "Only the accepted resume should deliver this";
+	h.finishOn.set(message, finish);
+	const sink = createSubagentChildRecordSink(
+		{
+			async appendEntry(type, data) {
+				writing.resolve();
+				await save.promise;
+				await h.sessionManager.appendCustomEntry(type, data);
+			},
+		},
+		h.ctx,
+	);
+	sink.record({ runId: "slow-relaunched-sibling", index: 0, agent: "worker", state: "running", cwd: h.cwd });
+	await writing.promise;
+	const resume = h.call({ action: "resume", id: completed.childId, message });
+	let taskId: string;
+	try {
+		const result = await answeredWithin(resume);
+		assert.ok(result, "the accepted resume should answer while the sibling's append and the child are still pending");
+		assert.notEqual(result.isError, true, text(result));
+		taskId = resumedTaskId(result);
+		assert.notEqual(taskId, completed.taskId);
+		assert.equal(h.latest(completed.childId)?.taskId, completed.taskId, "the new task has not been saved yet");
+		const retry = await h.call({ action: "resume", id: completed.childId, message });
+		assert.equal(extractRunningTaskId(text(retry)), taskId);
+	} finally {
+		save.resolve();
+		finish.resolve();
+		await resume;
+	}
+	await settled(h, taskId);
+	const final = await h.waitForLatest(
+		completed.childId,
+		(row) => row.terminalStatus === "ok" && row.taskId === taskId,
+	);
+	assert.equal(final.childSessionId, completed.childSessionId);
+	assert.equal(occurrences(transcript(final), message), 1);
+});
 
 /** Answer each peer resume `h` asks Intercom for with `outcome`, recording the requests. */
 function answerPeerResumes(h: Harness, outcome: PeerResumeOutcome): PeerResumeRequest[] {

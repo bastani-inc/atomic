@@ -667,6 +667,7 @@ export interface ReleasedChildWakeActions {
 	readonly resume?: (
 		record: SubagentChildRecord,
 		request: SubagentChildResumeRequest,
+		onAdmitted: (outcome: SubagentChildRestoreOutcome) => void,
 	) => Promise<SubagentChildRestoreOutcome>;
 	readonly redispatch?: (record: SubagentChildRecord, slot?: AgentWakeSlot) => Promise<void>;
 	readonly fail?: (
@@ -747,12 +748,15 @@ export function handleReleasedChildWakes(
 						.flatMap((wake) => (wake.resume.message ? [wake.resume.message] : []));
 					const toolResults = others.flatMap((wake) => (wake.toolResult === undefined ? [] : [wake.toolResult]));
 					handed = toolResults;
-					const outcome = await actions.resume(current, {
-						...first.resume,
-						toolResults,
-						followUps: extraMessages,
-					});
-					for (const wake of resumes) settleResumeWake(wake.id, outcome);
+					const settle = (outcome: SubagentChildRestoreOutcome) => {
+						for (const wake of resumes) settleResumeWake(wake.id, outcome);
+					};
+					const outcome = await actions.resume(
+						current,
+						{ ...first.resume, toolResults, followUps: extraMessages },
+						settle,
+					);
+					settle(outcome);
 					return;
 				}
 				const decision = decideReleasedChildWake(current, others);

@@ -204,6 +204,9 @@ export type SubagentChildRestoreOutcome =
 			readonly reason: string;
 	  };
 
+/** The execution has an addressable task; record persistence and Intercom registration need not have finished. */
+type ReportChildAdmission = (outcome: Extract<SubagentChildRestoreOutcome, { kind: "restored" }>) => void;
+
 interface ActiveRestoration {
 	readonly ownerSessionId: string;
 	readonly record: SubagentChildRecord;
@@ -825,6 +828,7 @@ async function relaunchChild(
 	onReopened: (previousIntercomId: string | undefined) => void,
 	resume: SubagentChildResumeRequest | undefined,
 	refuseRelaunch: (() => SubagentChildRecord | undefined) | undefined,
+	onAdmitted: ReportChildAdmission | undefined,
 ): Promise<SubagentChildRestoreOutcome> {
 	const unrestorable = (reason: string): SubagentChildRestoreOutcome => ({
 		kind: "unrestorable",
@@ -836,7 +840,7 @@ async function relaunchChild(
 	const host = ctx.getAgentTaskHost?.();
 	const queued = record.taskId && host ? takeStoppedQueuedSubagentChild(record.taskId) : undefined;
 	if (queued && host)
-		return startedFresh(await startQueuedChild(deps, ctx, host, record, queued, hold, release, resume));
+		return startedFresh(await startQueuedChild(deps, ctx, host, record, queued, hold, release, resume, onAdmitted));
 	const queuedOwnerless = record.taskId && !host ? takeStoppedQueuedOwnerlessChild(record.taskId) : undefined;
 	// Without a task host nothing else stops the resumed child with its owner: closing the session stops it, restorably.
 	const ownerSignal = host ? undefined : (ctx.getCurrentSessionSignal?.() ?? ctx.sessionSignal);
@@ -851,6 +855,7 @@ async function relaunchChild(
 			...(resume?.message ? { message: resume.message } : {}),
 			...(supervisorAuthorization ? { supervisorAuthorization } : {}),
 		});
+		reportChildAdmission(onAdmitted, record, launched.launchId, supervisorAuthorization, true);
 		return startedFresh(
 			await ownerlessRelaunched(
 				deps,
@@ -996,13 +1001,15 @@ async function relaunchChild(
 			: new Map<string, string>();
 	const readOf = (index: number) => readBack?.results[index];
 	const savedHeld = heldItems.filter((_, index) => readOf(index)?.saved === true);
-	await clearSubagentChildHeldToolResultsWhere(
-		deps.pi,
-		record.owner.sessionId,
-		record.childId,
-		(held, current) => savedHeld.some((saved) => sameHeldResult(current, saved, held)),
-		readBack?.saved ?? [],
-	);
+	// If there is nothing to clear, do not join unrelated writes in the owner's record queue before launching.
+	if (savedHeld.length > 0)
+		await clearSubagentChildHeldToolResultsWhere(
+			deps.pi,
+			record.owner.sessionId,
+			record.childId,
+			(held, current) => savedHeld.some((saved) => sameHeldResult(current, saved, held)),
+			readBack?.saved ?? [],
+		);
 	// The others are bound to the calls the read-back found for them before a run is given them (below): a run that saves
 	// one and stops before the owner lets it go leaves it found saved by the next read-back, also past a newer call a
 	// provider gave the same id; and a result for that newer call is held beside it (#3274).
@@ -1276,6 +1283,7 @@ async function relaunchChild(
 			...(schedule ? { schedule } : {}),
 			runSync: (task, childOptions) => runtime.runSync(launchCwd, [agent], agent.name, task, childOptions),
 		});
+		reportChildAdmission(onAdmitted, record, launched.launchId, supervisorAuthorization, !!fresh);
 		const outcome = await ownerlessRelaunched(
 			deps,
 			record,
@@ -1320,6 +1328,8 @@ async function relaunchChild(
 		// so what is sent to it meanwhile waits for it to start.
 		onEnded: release,
 	});
+	if (response.kind === "admitted")
+		reportChildAdmission(onAdmitted, record, response.observation.taskId, supervisorAuthorization, !!fresh);
 	const outcome = await relaunched(
 		deps,
 		record,
@@ -1340,6 +1350,22 @@ async function relaunchChild(
  */
 function resumedTaskLabel(record: SubagentChildRecord): string {
 	return record.title || record.launch?.intentTask || record.launch?.task || record.task || record.agent;
+}
+
+function reportChildAdmission(
+	report: ReportChildAdmission | undefined,
+	record: SubagentChildRecord,
+	taskId: string,
+	authorization: ChildTargetHold["authorization"] | undefined,
+	fresh: boolean,
+): void {
+	report?.({
+		kind: "restored",
+		record,
+		taskId,
+		intercomLive: record.intercomTarget && authorization ? false : undefined,
+		...(fresh ? { fresh: true } : {}),
+	});
 }
 
 /** A restored child that had no session started fresh on its launch rather than resuming one. */
@@ -1368,6 +1394,7 @@ async function startQueuedChild(
 	hold: ChildTargetHold | undefined,
 	release: () => void,
 	resume: SubagentChildResumeRequest | undefined,
+	onAdmitted: ReportChildAdmission | undefined,
 ): Promise<SubagentChildRestoreOutcome> {
 	const sessionSignal = sessionAbortSignal(ctx);
 	if (sessionSignal?.aborted) throw new RestoreAbortedError();
@@ -1386,6 +1413,8 @@ async function startQueuedChild(
 		},
 		onEnded: release,
 	});
+	if (response.kind === "admitted")
+		reportChildAdmission(onAdmitted, record, response.observation.taskId, supervisorAuthorization, true);
 	return relaunched(
 		deps,
 		record,
@@ -1483,7 +1512,7 @@ async function relaunched(
 			reason: `relaunch was refused: ${response.reason.error.message}`,
 		};
 	}
-	// Pause or quit right after this returns must find the child under its new task id.
+	// Wake and startup recovery still wait for the new record; an explicit resume can answer at admission.
 	await raceWithSignal(recordChild.flushed?.() ?? Promise.resolve(), sessionSignal, () => undefined);
 	if (sessionSignal?.aborted) {
 		release();
@@ -1517,6 +1546,7 @@ export async function restoreSubagentChild(
 	id: string,
 	resume?: SubagentChildResumeRequest,
 	refuseRelaunch?: () => SubagentChildRecord | undefined,
+	onAdmitted?: ReportChildAdmission,
 ): Promise<SubagentChildRestoreOutcome> {
 	const owner = subagentChildOwnerOperations(deps.pi, ctx);
 	deps = { ...deps, pi: owner.pi };
@@ -1539,7 +1569,7 @@ export async function restoreSubagentChild(
 		if (resume === undefined) return active.outcome;
 		await active.finished;
 		await subagentChildRecordsAppended(ownerSessionId);
-		return restoreSubagentChild(deps, ctx, id, resume, refuseRelaunch);
+		return restoreSubagentChild(deps, ctx, id, resume, refuseRelaunch, onAdmitted);
 	}
 	goneChildren.delete(key);
 	const previousIntercomId = Promise.withResolvers<string | undefined>();
@@ -1621,7 +1651,7 @@ export async function restoreSubagentChild(
 		// outside any work, so neither is in scope here.
 		return withWorktreeRootMappings(
 			ctx.sessionManager.getWorktreeRootMappings(),
-			() => relaunchChild(deps, ctx, record, hold, release, onReopened, resume, refuseRelaunch),
+			() => relaunchChild(deps, ctx, record, hold, release, onReopened, resume, refuseRelaunch, onAdmitted),
 			recordedWorktreeRootMappings(record),
 		);
 	})().then(
