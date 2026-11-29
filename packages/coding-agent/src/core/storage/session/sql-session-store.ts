@@ -172,6 +172,7 @@ import {
 	SESSION_TASK_REFERENCE_CANDIDATES,
 	SESSION_TASK_REFERENCE_DUPLICATES_PAGE,
 } from "./types.js";
+import { setUsageObservationStore, UsageObservationStore, usageObservationStore } from "./usage-observations.js";
 import { validateSessionEntries, validateSessionHeader, validateSessionText } from "./validation.js";
 
 /**
@@ -890,6 +891,7 @@ export class SqlSessionStore implements SessionStore {
 		this.entryByteLength = entryByteLength;
 		this.tables = tables;
 		this.prefix = prefix ?? "";
+		setUsageObservationStore(this, new UsageObservationStore(database, prefix));
 		registerForkScope(this, () => {
 			const identity = this.database.databaseIdentity?.();
 			return {
@@ -4245,6 +4247,7 @@ $grant$`);
 		this.summaries.clear();
 		// Notes whose fingerprint is still to take go with the store: their entries are copied by a fork (#6560).
 		dropStoredNotes(this);
+		await usageObservationStore(this)?.drain();
 		const reader = this.reader;
 		this.reader = undefined;
 		if (reader !== undefined) await (await reader.catch(() => undefined))?.close();

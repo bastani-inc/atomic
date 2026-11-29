@@ -323,7 +323,9 @@ async function rotateOAuthCredential(
 	current: OAuthCredential,
 	stopCallerWaiting: (reason: Error) => void,
 ): Promise<OAuthCredential> {
-	const rotation = oauth.refresh(current, TOKEN_EXCHANGE_SIGNAL);
+	const rotation = oauth.refresh(current, TOKEN_EXCHANGE_SIGNAL).then((next) =>
+		current.usageObservationId === undefined ? next : { ...next, usageObservationId: current.usageObservationId },
+	);
 	const callerWait = AbortSignal.timeout(OAUTH_REFRESH_TIMEOUT_MS);
 	const onCallerWaitExpired = () => {
 		stopCallerWaiting(

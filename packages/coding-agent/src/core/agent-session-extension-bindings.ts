@@ -767,6 +767,10 @@ export function _bindExtensionCore(
 				else this._extensionShutdownHandler?.();
 			},
 			getContextUsage: () => this.getContextUsage(),
+			getSubscriptionUsage: async (options) => {
+				const { loadSubscriptionUsage } = await import("./subscription-usage.js");
+				return loadSubscriptionUsage(this.modelRuntime, this.model?.provider, options);
+			},
 			compact: (options) => {
 				const compact = async () => {
 					try {

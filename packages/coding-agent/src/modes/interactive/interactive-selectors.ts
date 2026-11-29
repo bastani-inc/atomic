@@ -1,6 +1,7 @@
-import { listUsageAccounts, loadAccountUsage } from "../../core/subscription-usage.js";
+import { listUsageAccounts, loadAccountUsage, loadSubscriptionUsage } from "../../core/subscription-usage.js";
 import { onInteractiveEngineProjectTrustChanged } from "../interactive-engine/extension-ui-bridge.ts";
 import { IsolatedInteractiveRuntime } from "../interactive-engine/isolated-runtime.js";
+import { usePromptSlotLayout } from "./components/prompt-slot.ts";
 import type { SettingsCallbacks, SettingsConfig } from "./components/settings-selector-types.ts";
 import { UsageSelector } from "./components/usage-selector.js";
 import { InteractiveModeBase } from "./interactive-mode-base.ts";
@@ -58,21 +59,32 @@ InteractiveModeBase.prototype.showUsageSelector = function (this: InteractiveMod
 			list: async () => {
 				if (runtime instanceof IsolatedInteractiveRuntime) return runtime.listUsageAccounts();
 				await this.ensureDeferredStartupComplete();
-				return listUsageAccounts(this.session.modelRuntime, this.session.model?.provider);
+				return listUsageAccounts(this.session.modelRuntime, undefined, undefined, true);
 			},
 			load: (provider, refresh) =>
 				runtime instanceof IsolatedInteractiveRuntime
 					? runtime.loadAccountUsage(provider, refresh)
-					: loadAccountUsage(this.session.modelRuntime, provider, this.session.model?.provider, {
+					: loadAccountUsage(this.session.modelRuntime, provider, undefined, {
 							maxAgeMs: refresh ? 0 : undefined,
 						}),
+			observed: async () =>
+				runtime instanceof IsolatedInteractiveRuntime
+					? runtime.observedUsage()
+					: (
+							await loadSubscriptionUsage(this.session.modelRuntime, undefined, {
+								observedOnly: true,
+								subscriptionsOnly: true,
+							})
+						).accounts,
 			requestRender: () => this.ui.requestRender(),
 			close: () => {
 				done();
 				this.ui.requestRender();
 			},
 			terminalRows: () => this.ui.terminal.rows,
+			scrollbar: () => this.settingsManager.getFullscreenScrollbar(),
 		});
+		usePromptSlotLayout(component);
 		return { component, focus: component, dispose: () => component.dispose() };
 	});
 };

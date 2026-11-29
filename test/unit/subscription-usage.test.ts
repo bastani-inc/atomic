@@ -580,7 +580,7 @@ test("direct ChatGPT aliases show only figures observed on their own model reque
 	);
 });
 
-test("a failed live lookup uses only recent unexpired headers from the same account (#6849)", async () => {
+test("a failed live lookup uses the same account’s headers and rolls expired windows over (#6849)", async () => {
 	const model = getFixtureModel("openai-codex", "gpt-6.2-sol");
 	const runtime = await ModelRuntime.create({
 		credentials: AuthStorage.inMemory({ "openai-codex": oauth("right-account") }),
@@ -607,8 +607,9 @@ test("a failed live lookup uses only recent unexpired headers from the same acco
 			assert.equal(result.current, true);
 			assert.deepEqual(
 				result.windows.map((window) => window.usedPercent),
-				[92.75],
+				[92.75, 0],
 			);
+			assert.equal(result.windows[1]?.resetsAt, null);
 		},
 	);
 });

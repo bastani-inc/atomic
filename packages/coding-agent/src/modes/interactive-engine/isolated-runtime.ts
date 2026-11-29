@@ -542,8 +542,22 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 		this.patchSession(session);
 		return session;
 	}
-	listUsageAccounts(): Promise<UsageRow[]> {
-		return this.client.listUsageAccounts();
+	async listUsageAccounts(): Promise<UsageRow[]> {
+		return (
+			await this.client.requestInternal<{ accounts: UsageRow[] }>({
+				type: "list_usage_accounts",
+				subscriptionsOnly: true,
+			})
+		).accounts;
+	}
+	async observedUsage(): Promise<AccountUsage[]> {
+		return (
+			await this.client.requestInternal<{ accounts: AccountUsage[] }>({
+				type: "get_usage",
+				observedOnly: true,
+				subscriptionsOnly: true,
+			})
+		).accounts;
 	}
 	async loadAccountUsage(provider: string, refresh: boolean): Promise<AccountUsage> {
 		const [usage] = await this.client.getUsage(provider, refresh);

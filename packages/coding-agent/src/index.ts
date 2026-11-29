@@ -1051,6 +1051,7 @@ export {
 } from "./core/structured-output/index.js";
 export type {
 	AccountUsage as SubscriptionUsageAccount,
+	SubscriptionUsageAvailability,
 	SubscriptionUsageReason,
 	SubscriptionUsageReport,
 } from "./core/subscription-usage.js";

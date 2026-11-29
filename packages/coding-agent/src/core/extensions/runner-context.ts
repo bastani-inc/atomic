@@ -59,6 +59,7 @@ export interface ExtensionContextSource {
 	isSessionSummaryEnabled?(): boolean;
 	shutdown(): void;
 	getContextUsage(): ContextUsage | undefined;
+	getSubscriptionUsage?: ExtensionContext["getSubscriptionUsage"];
 	compact(options?: CompactOptions): void;
 	getSystemPrompt(): string;
 	getDecisionModel?(): string;
@@ -351,6 +352,19 @@ export function createExtensionContext(source: ExtensionContextSource, owner: ob
 		getContextUsage: () => {
 			source.assertActive();
 			return source.getContextUsage();
+		},
+		getSubscriptionUsage: async (options) => {
+			source.assertActive();
+			source.assertAction?.();
+			const sessionSignal = source.getSessionSignal();
+			const signal = options?.signal ? AbortSignal.any([sessionSignal, options.signal]) : sessionSignal;
+			signal.throwIfAborted();
+			try {
+				if (source.getSubscriptionUsage) return await source.getSubscriptionUsage({ ...options, signal });
+			} catch {
+				signal.throwIfAborted();
+			}
+			throw new Error("Could not read usage for this session.");
 		},
 		compact: (options) => {
 			source.assertActive();

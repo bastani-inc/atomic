@@ -6,6 +6,7 @@ import type { ModelRegistry } from "../model-registry.ts";
 import type { ScopedModel } from "../model-resolver.ts";
 import type { ReadonlySessionManager, SessionManager } from "../session-manager.ts";
 import type { SkillCatalog } from "../skill-catalog.ts";
+import type { SubscriptionUsageOptions, SubscriptionUsageReport } from "../subscription-usage.js";
 import type { BuildSystemPromptOptions } from "../system-prompt.ts";
 import type { SendMessageOptions } from "./message-types.ts";
 import type { ExtensionUIContext } from "./ui-types.js";
@@ -191,6 +192,8 @@ export interface ExtensionContext {
 	shutdown(): void;
 	/** Get current context usage for the active model. */
 	getContextUsage(): ContextUsage | undefined;
+	/** Check usage for accounts configured in this session, without returning credentials. */
+	getSubscriptionUsage(options?: SubscriptionUsageOptions): Promise<SubscriptionUsageReport>;
 	/** Trigger compaction without awaiting completion. */
 	compact(options?: CompactOptions): void;
 	/** Get the current effective system prompt. */

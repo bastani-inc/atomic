@@ -6,9 +6,15 @@
 
 - Show a theme-matched loading animation for slow session opens, switches, forks, and reloads in the TUI.
 
+### Changed
+
+- `/usage` shows your subscription accounts in one panel and remembers the last figures Atomic received, even after a restart. If a window has reset, it shows `0% used` until new figures arrive. The panel uses the chat’s scrollbar setting ([#6849](https://github.com/bastani-inc/atomic/issues/6849)).
+- Usage reports for scripts and extensions show whether figures are available and when Atomic learned them ([#6849](https://github.com/bastani-inc/atomic/issues/6849)).
+
 ### Fixed
 
 - Reopening a long session with `atomic --session <id>` is faster, especially on shared PostgreSQL. Atomic still keeps older messages available and restores interrupted subagents.
+- `/quit` now closes cleanly when a finished background task is waiting to report back. Its result is still available when you reopen the session ([#6869](https://github.com/bastani-inc/atomic/issues/6869)).
 
 ## [0.10.19] - 2026-11-28
 

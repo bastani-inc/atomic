@@ -66,6 +66,7 @@ function parentContext(cwd: string, group: string): ExtensionContext {
 		hasPendingMessages: () => false,
 		shutdown: () => {},
 		getContextUsage: () => undefined,
+		getSubscriptionUsage: async () => ({ accounts: [] }),
 		compact: () => {},
 		getSystemPrompt: () => "",
 		getDecisionModel: () => "",

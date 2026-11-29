@@ -1,7 +1,14 @@
+import { randomUUID } from "node:crypto";
 import type { AuthOperationOptions, Credential, CredentialInfo, CredentialStore } from "@bastani/atomic-ai";
 import { AuthStorage, accountSnapshotVersion, ReadOnlyAuthStorage } from "./auth-storage.ts";
 import { containsCredential, containsCredentialValue } from "./credential-screening.ts";
 import { resolveConfigValue } from "./resolve-config-value.ts";
+import {
+	isUsageCredential,
+	type UsageProvider,
+	usageAccountKey,
+	usageCredentialToken,
+} from "./subscription-usage-identity.js";
 
 interface ReloadableCredentialStore {
 	reload(): void | Promise<void>;
@@ -107,6 +114,30 @@ export class RuntimeCredentials implements CredentialStore {
 		const override = this.overrides.get(providerId);
 		if (override) return { type: "api_key", key: override };
 		return this.store.read(providerId, options);
+	}
+
+	async usageAccountKey(
+		provider: string,
+		kind: UsageProvider,
+		signal: AbortSignal,
+		token?: string,
+	): Promise<string | undefined> {
+		if (this.overrides.has(provider)) return undefined;
+		const matches = (credential: Credential | undefined): credential is Credential =>
+			isUsageCredential(kind, credential) && (token === undefined || usageCredentialToken(credential) === token);
+		const current = await this.store.read(provider, { signal });
+		if (!matches(current)) return undefined;
+		const key = usageAccountKey(kind, current);
+		if (key || !(this.store instanceof AuthStorage)) return key;
+		const stamped = await this.store.modify(
+			provider,
+			async (latest) =>
+				matches(latest) && !usageAccountKey(kind, latest)
+					? { ...latest, usageObservationId: randomUUID() }
+					: undefined,
+			{ signal },
+		);
+		return matches(stamped) ? usageAccountKey(kind, stamped) : undefined;
 	}
 
 	async list(options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {

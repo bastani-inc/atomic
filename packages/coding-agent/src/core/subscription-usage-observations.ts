@@ -1,21 +1,28 @@
 import { createHash } from "node:crypto";
 import type { Api, Model, StreamOptions } from "@bastani/atomic-ai";
 import { extractBearerToken } from "../utils/linear-text.js";
+import type { StoredUsage } from "./storage/session/usage-observations.js";
 import {
 	requestRateLimitsFromHeaders,
-	type SubscriptionProvider,
 	type UsageDetails,
-	type UsageWindow,
 	usageWindowsFromCodexEvent,
 	usageWindowsFromHeaders,
 } from "./subscription-usage-endpoints.js";
+import type { UsageProvider } from "./subscription-usage-identity.js";
 
-const OBSERVATION_AGE_MS = 15 * 60_000;
-const observations = new Map<string, { windows: UsageWindow[]; expires: number }>();
+const MAX_LOCAL_OBSERVATIONS = 128;
+const observations = new Map<string, StoredUsage>();
+const directObservations = new Map<string, StoredUsage & { key: string }>();
 
-const directObservations = new Map<string, { key: string; observedAt: number; details: UsageDetails }>();
+export type UsageObservationPublisher = (kind: UsageProvider, observation: StoredUsage) => void;
 
-export function subscriptionCredentialKey(provider: SubscriptionProvider | "openai-direct", token: string): string {
+function record<T>(map: Map<string, T>, key: string, observation: T): void {
+	map.delete(key);
+	map.set(key, observation);
+	if (map.size > MAX_LOCAL_OBSERVATIONS) map.delete(map.keys().next().value!);
+}
+
+export function subscriptionCredentialKey(provider: UsageProvider, token: string): string {
 	return createHash("sha256").update(`${provider}\0${token}`).digest("hex");
 }
 
@@ -30,6 +37,7 @@ export function observeSubscriptionUsage(
 	model: Model<Api>,
 	auth: Pick<StreamOptions, "apiKey" | "headers">,
 	headers: Record<string, string>,
+	publish?: UsageObservationPublisher,
 ): void {
 	let origin: string;
 	try {
@@ -49,13 +57,17 @@ export function observeSubscriptionUsage(
 	if (!token) return;
 	const windows = usageWindowsFromHeaders(provider, headers);
 	if (!windows.length) return;
-	const now = Date.now();
-	for (const [key, entry] of observations) if (entry.expires <= now) observations.delete(key);
-	observations.set(subscriptionCredentialKey(provider, token), { windows, expires: now + OBSERVATION_AGE_MS });
+	const observation = { observedAt: Date.now(), details: { windows } };
+	record(observations, subscriptionCredentialKey(provider, token), observation);
+	publish?.(provider, observation);
 }
 
-/** The direct API grant has no usage endpoint. Keep only the normalized figures from model calls we already made. */
-export function openAiDirectUsageObserver(model: Model<Api>, auth: Pick<StreamOptions, "apiKey" | "headers">) {
+/** The direct API grant has no usage endpoint. Keep only normalized figures from ordinary model calls. */
+export function openAiDirectUsageObserver(
+	model: Model<Api>,
+	auth: Pick<StreamOptions, "apiKey" | "headers">,
+	publish?: UsageObservationPublisher,
+) {
 	try {
 		if (new URL(model.baseUrl).origin !== "https://api.openai.com") return undefined;
 	} catch {
@@ -64,39 +76,30 @@ export function openAiDirectUsageObserver(model: Model<Api>, auth: Pick<StreamOp
 	const token = subscriptionBearer(auth);
 	if (!token) return undefined;
 	const key = subscriptionCredentialKey("openai-direct", token);
+	const save = (observedAt: number, details: UsageDetails) => {
+		record(directObservations, model.provider, { key, observedAt, details });
+		publish?.("openai-direct", { observedAt, details });
+	};
 	return {
 		headers(headers: Record<string, string>): void {
 			const observedAt = Date.now();
 			const windows = usageWindowsFromHeaders("codex", headers);
 			const rateLimits = windows.length ? [] : requestRateLimitsFromHeaders(headers, observedAt);
-			if (windows.length || rateLimits.length) {
-				directObservations.set(model.provider, {
-					key,
-					observedAt,
-					details: { windows, ...(rateLimits.length ? { rateLimits } : {}) },
-				});
-			}
+			if (windows.length || rateLimits.length)
+				save(observedAt, { windows, ...(rateLimits.length ? { rateLimits } : {}) });
 		},
 		streamEvent(event: unknown): void {
 			const windows = usageWindowsFromCodexEvent(event);
-			if (windows.length)
-				directObservations.set(model.provider, { key, observedAt: Date.now(), details: { windows } });
+			if (windows.length) save(Date.now(), { windows });
 		},
 	};
 }
 
-export function observedOpenAiDirectUsage(
-	provider: string,
-	token: string,
-): ({ observedAt: string } & UsageDetails) | undefined {
+export function observedOpenAiDirectUsage(provider: string, token: string): StoredUsage | undefined {
 	const entry = directObservations.get(provider);
-	return entry?.key === subscriptionCredentialKey("openai-direct", token)
-		? { observedAt: new Date(entry.observedAt).toISOString(), ...structuredClone(entry.details) }
-		: undefined;
+	return entry?.key === subscriptionCredentialKey("openai-direct", token) ? entry : undefined;
 }
 
-export function observedSubscriptionUsage(key: string, now = Date.now()): UsageWindow[] {
-	const entry = observations.get(key);
-	if (!entry || entry.expires <= now) return [];
-	return entry.windows.filter((window) => !window.resetsAt || Date.parse(window.resetsAt) > now);
+export function observedSubscriptionUsage(key: string): StoredUsage | undefined {
+	return observations.get(key);
 }

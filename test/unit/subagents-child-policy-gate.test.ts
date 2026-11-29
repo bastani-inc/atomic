@@ -111,6 +111,7 @@ function makeContext(cwd: string, subagentPolicy?: SubagentChildPolicy): Executo
 		hasPendingMessages: () => false,
 		shutdown: () => {},
 		getContextUsage: () => undefined,
+		getSubscriptionUsage: async () => ({ accounts: [] }),
 		compact: () => {},
 		getSystemPrompt: () => "",
 		getDecisionModel: () => "",

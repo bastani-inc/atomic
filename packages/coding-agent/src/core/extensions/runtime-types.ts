@@ -201,6 +201,7 @@ export interface ExtensionContextActions {
 	isSessionSummaryEnabled?: () => boolean;
 	shutdown: () => void;
 	getContextUsage: () => ContextUsage | undefined;
+	getSubscriptionUsage?: ExtensionContext["getSubscriptionUsage"];
 	compact: (options?: CompactOptions) => void;
 	getSystemPrompt: () => string;
 	getSkillCatalog?: () => SkillCatalog;

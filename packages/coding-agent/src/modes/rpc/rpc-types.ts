@@ -151,8 +151,15 @@ export type RpcCommand =
 
 	// State
 	| { id?: string; type: "get_state" }
-	| { id?: string; type: "list_usage_accounts" }
-	| { id?: string; type: "get_usage"; provider?: string; refresh?: boolean }
+	| { id?: string; type: "list_usage_accounts"; subscriptionsOnly?: boolean }
+	| {
+			id?: string;
+			type: "get_usage";
+			provider?: string;
+			refresh?: boolean;
+			observedOnly?: boolean;
+			subscriptionsOnly?: boolean;
+	  }
 	| { id?: string; type: "get_session_summary" }
 	| { id?: string; type: "list_sessions" }
 	/** `waitedShellOf`: open at the output of the newest shell that subagent waits on, as its waited-shell key does. */

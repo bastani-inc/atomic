@@ -709,6 +709,8 @@ async function migrate(
 			await sessions.prepareChatRecords();
 			await sessions.prepareAppendFunction();
 		}
+		const { usageObservationStore } = await import("../core/storage/session/usage-observations.js");
+		await usageObservationStore(sessions)?.initialize();
 	} finally {
 		await sessions.close();
 	}

@@ -1,4 +1,5 @@
 import { type Component, Container, stripHintMarkers, type TUI, type TuiMouseEvent } from "@bastani/atomic-tui";
+import { getLayoutNode, LAYOUT_NODE, type LayoutNode } from "@bastani/atomic-tui/dist/layout-node.js";
 import { ScreenHold } from "../screen-hold.ts";
 
 /**
@@ -24,6 +25,12 @@ function awaitsFirstContent(component: Component): boolean {
 
 /** Views that navigate (`/tasks`, the focused agent panel): the footer's hints and the widgets give way to them. */
 const navigationViews = new WeakSet<Component>();
+const nativeViews = new WeakSet<Component>();
+
+/** When drawn live, let the terminal lay out this view's own scrollable regions. */
+export function usePromptSlotLayout(view: Component): void {
+	nativeViews.add(view);
+}
 
 /**
  * `view` is mounted as a navigation view, until it is unmounted (`navigation` false): while the slot draws it, the
@@ -162,6 +169,7 @@ export class PromptSlot extends Container {
 	/** What the last render drew. */
 	private drawn: Drawn | undefined;
 	private showingHeldRows = false;
+	private nativeLayout = false;
 	private readonly ui: Pick<TUI, "requestRender">;
 	private readonly showsRunStatus: () => boolean;
 	private readonly screen: ScreenHold;
@@ -290,6 +298,7 @@ export class PromptSlot extends Container {
 	override render(width: number): string[] {
 		const live = super.render(width);
 		const held = this.resolve(width);
+		this.nativeLayout = false;
 		this.showingHeldRows = held !== undefined;
 		this.drawn = {
 			width,
@@ -384,8 +393,15 @@ export class PromptSlot extends Container {
 	}
 
 	/** Held rows are a picture of what was there: a click on them reaches nothing. */
+	[LAYOUT_NODE](): LayoutNode | undefined {
+		const view = this.children.length === 1 ? this.children[0] : undefined;
+		const layout = !this.showingHeldRows && view && nativeViews.has(view) ? getLayoutNode(view) : undefined;
+		this.nativeLayout = layout !== undefined;
+		return layout;
+	}
+
 	override handleMouse(event: TuiMouseEvent): ReturnType<Container["handleMouse"]> {
-		return this.showingHeldRows ? undefined : super.handleMouse(event);
+		return this.showingHeldRows || this.nativeLayout ? undefined : super.handleMouse(event);
 	}
 
 	private showsHeldRows(state: HeldSlot, width: number): boolean {
