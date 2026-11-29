@@ -22,26 +22,33 @@ type ExportFixtureEntry =
 interface SystemHelpers {
 	getSystemMessageText(message: SystemMessage): string;
 	renderSystemMessageUpdate(message: SystemMessage): string;
-	isLeadingSystemEntry(entry: { id: string; parentId: string | null }): boolean;
+	isLeadingSystemEntry(entryId: string): boolean;
 	describeSystemUpdate(message: SystemMessage): string;
 }
 
 const templateJs = readFileSync(new URL("../src/core/export-html/template.js", import.meta.url), "utf-8");
 
 function loadSystemHelpers(entries: readonly ExportFixtureEntry[]): SystemHelpers {
-	const start = templateJs.indexOf("function systemContentText(content)");
 	const end = templateJs.indexOf("const hasSystemEntries");
-	assert.ok(start >= 0);
-	assert.ok(end > start);
-	const context: { entries: readonly ExportFixtureEntry[]; helpers?: SystemHelpers } = { entries };
-	runInNewContext(
-		`const byId = new Map(entries.map(entry => [entry.id, entry]));
-		${templateJs.slice(start, end)}
-		helpers = { getSystemMessageText, renderSystemMessageUpdate, isLeadingSystemEntry, describeSystemUpdate };`,
-		context,
-	);
-	assert.ok(context.helpers);
-	return context.helpers;
+	assert.ok(end > 0);
+	const sessionData = Buffer.from(JSON.stringify({ entries })).toString("base64");
+	return runInNewContext(
+		`${templateJs.slice(0, end)}
+		return {
+			getSystemMessageText,
+			renderSystemMessageUpdate,
+			isLeadingSystemEntry: (entryId) => isLeadingSystemEntry(byId.get(entryId)),
+			describeSystemUpdate,
+		};
+		})();`,
+		{
+			atob,
+			TextDecoder,
+			URLSearchParams,
+			document: { getElementById: () => ({ textContent: sessionData }), querySelector: () => null },
+			window: { location: { search: "" } },
+		},
+	) as SystemHelpers;
 }
 
 const initial: SystemMessage = {
@@ -137,8 +144,8 @@ describe("export HTML system messages (pi #11261)", () => {
 
 	it("renders the first system entry on a branch as the prompt and later ones as updates", () => {
 		const helpers = loadSystemHelpers(entries);
-		assert.equal(helpers.isLeadingSystemEntry(entries[0]), true);
-		assert.equal(helpers.isLeadingSystemEntry(entries[2]), false);
+		assert.equal(helpers.isLeadingSystemEntry("s1"), true);
+		assert.equal(helpers.isLeadingSystemEntry("s2"), false);
 		assert.equal(helpers.describeSystemUpdate(update), "instructions, project_context, -rules, tools +bash -read");
 	});
 
@@ -147,7 +154,12 @@ describe("export HTML system messages (pi #11261)", () => {
 			{ type: "compaction", id: "c1", parentId: null, systemMessage: initial },
 			{ type: "message", id: "s2", parentId: "c1", message: update },
 		]);
-		assert.equal(helpers.isLeadingSystemEntry({ id: "s2", parentId: "c1" }), false);
+		assert.equal(helpers.isLeadingSystemEntry("s2"), false);
+	});
+
+	it("keeps the earlier system prompt when a later entry has a broken parent link (#6868)", () => {
+		const helpers = loadSystemHelpers([...entries.slice(0, 2), { ...entries[2]!, parentId: "missing" }]);
+		assert.equal(helpers.isLeadingSystemEntry("s2"), false);
 	});
 
 	it("renders system entries in the transcript", () => {

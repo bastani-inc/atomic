@@ -99,14 +99,11 @@ describe("buildSessionContext", () => {
 			const ctx = buildSessionContext(entries, "nonexistent");
 			expect(ctx.messages).toHaveLength(2);
 		});
-		it("handles orphaned entries gracefully", () => {
-			const entries: SessionEntry[] = [
-				msg("1", null, "user", "hello"),
-				msg("2", "missing", "assistant", "orphan"), // parent doesn't exist
-			];
+		it("reattaches an unknown parent to the immediately preceding recorded entry (#6868)", () => {
+			const entries = [msg("1", null, "user", "hello"), msg("2", "missing", "assistant", "orphan")];
 			const ctx = buildSessionContext(entries, "2");
-			// Should only get the orphan since parent chain is broken
-			expect(ctx.messages).toHaveLength(1);
+			// An explicit but unknown parent is broken, unlike an explicit root.
+			expect(ctx.messages).toEqual([entries[0]!.message, entries[1]!.message]);
 		});
 	});
 });
