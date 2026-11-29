@@ -1,4 +1,5 @@
-import { Type } from "@bastani/atomic-ai/utils/typebox/index";
+// Builtin bundles also run against older hosts that only expose Type through the AI entry point.
+import { Type } from "@bastani/atomic-ai";
 import type { WaitPolicy } from "../tasks/contracts.js";
 
 const WAIT_ACTION_KEYS: ReadonlySet<string> = new Set(["action", "id", "budgetMs"]);

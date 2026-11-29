@@ -3,7 +3,13 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@bastani/atomic";
+import type {
+	ExtensionAPI,
+	ExtensionContext,
+	ExtensionHandler,
+	SessionShutdownEvent,
+	ToolDefinition,
+} from "@bastani/atomic";
 import { SettingsManager } from "@bastani/atomic";
 import { fauxAssistantMessage, registerFauxProvider } from "@bastani/atomic-ai/compat";
 import { Value } from "typebox/value";
@@ -321,7 +327,7 @@ describe("programmatic subagent tool boundary", () => {
 	test("parent registration exposes the non-interactive tool and does not register slash commands", async () => {
 		let registered: ToolDefinition | undefined;
 		const commands: string[] = [];
-		const handlers = new Map<string, Array<() => void>>();
+		const shutdownHandlers: Array<ExtensionHandler<SessionShutdownEvent>> = [];
 		const atomic = {
 			registerTool: (tool: ToolDefinition) => {
 				registered = tool;
@@ -331,10 +337,8 @@ describe("programmatic subagent tool boundary", () => {
 			},
 			registerMessageRenderer: () => {},
 			sendMessage: () => {},
-			on: (event: string, handler: () => void) => {
-				const eventHandlers = handlers.get(event) ?? [];
-				eventHandlers.push(handler);
-				handlers.set(event, eventHandlers);
+			on: (event: string, handler: ExtensionHandler<SessionShutdownEvent>) => {
+				if (event === "session_shutdown") shutdownHandlers.push(handler);
 			},
 			events: { on: () => () => {}, emit: () => {} },
 			getSessionName: () => "parent",
@@ -397,6 +401,7 @@ describe("programmatic subagent tool boundary", () => {
 			);
 			assert.equal(customCalls, 0);
 			assert.equal((result as { details?: { mode?: string } }).details?.mode, "parallel");
+			for (const shutdown of shutdownHandlers) await shutdown({ type: "session_shutdown", reason: "quit" }, ctx);
 		} finally {
 			faux.unregister();
 			rmSync(cwd, { recursive: true, force: true });
@@ -432,7 +437,6 @@ describe("programmatic subagent tool boundary", () => {
 			assert.match(rendered, /Agent\(|subagent parallel/);
 			assert.doesNotMatch(rendered, /\[async\]/);
 		}
-		for (const shutdown of handlers.get("session_shutdown") ?? []) shutdown();
 	});
 
 	test("slash bridge dispatch remains separate and forwards its parameters unchanged", async () => {

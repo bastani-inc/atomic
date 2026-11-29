@@ -595,7 +595,7 @@ export default function registerSubagentExtension(atomic: ExtensionAPI): void {
 			lifecycle.dispose();
 			// Tasks have settled. Their record sinks queue separately from task cleanup; drain that queue while
 			// the private writer still owns the store. Reload on its own does not close the session or its tasks.
-			if (event.reason !== "reload" && ownerSessionId !== undefined)
+			if (event && event.reason !== "reload" && ownerSessionId !== undefined)
 				await subagentChildRecordsAppended(ownerSessionId);
 		});
 	} catch (error) {

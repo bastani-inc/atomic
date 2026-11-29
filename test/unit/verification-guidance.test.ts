@@ -2,23 +2,21 @@ import assert from "node:assert/strict";
 import { test } from "vitest";
 import { createEventBus } from "../../packages/coding-agent/src/core/event-bus.js";
 import { loadExtensionFromFactory } from "../../packages/coding-agent/src/core/extensions/loader-core.js";
+import { rollbackExtensionFactories } from "../../packages/coding-agent/src/core/extensions/loader-rollback.ts";
 import { createExtensionRuntime } from "../../packages/coding-agent/src/core/extensions/loader-runtime.js";
 import { buildSystemPrompt } from "../../packages/coding-agent/src/core/system-prompt.js";
 import registerSubagentExtension from "../../packages/subagents/src/extension/index.js";
 
 test("registered base guidance honors complex inline requests and retains defaults: subagent", async () => {
 	const tools: Array<{ name: string; promptGuidelines?: string[] }> = [];
-	const shutdown: Array<() => Promise<void>> = [];
+	const cwd = process.cwd();
+	const extension = await loadExtensionFromFactory(
+		registerSubagentExtension,
+		cwd,
+		createEventBus(),
+		createExtensionRuntime(),
+	);
 	try {
-		const extension = await loadExtensionFromFactory(
-			registerSubagentExtension,
-			process.cwd(),
-			createEventBus(),
-			createExtensionRuntime(),
-		);
-		shutdown.push(async () => {
-			for (const handler of extension.handlers.get("session_shutdown") ?? []) await handler();
-		});
 		const tool = extension.tools.get("subagent");
 		assert.ok(tool, "actual subagent extension registers the tool");
 		tools.push(tool.definition);
@@ -46,6 +44,6 @@ test("registered base guidance honors complex inline requests and retains defaul
 		assert.match(prompt, /testing, review and evidence inline/);
 		assert.match(prompt, /Do not claim (?:already-)?completed work was undone/);
 	} finally {
-		for (const stop of shutdown) await stop();
+		assert.deepEqual(await rollbackExtensionFactories([extension], cwd), []);
 	}
 });
