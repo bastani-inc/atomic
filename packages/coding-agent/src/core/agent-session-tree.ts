@@ -68,6 +68,15 @@ export async function navigateTree(
 		finishBranchSummary = resolve;
 	});
 	this._branchSummaryCompletion = branchSummaryCompletion;
+	const releaseNavigation = () => {
+		// A new navigation started from session_tree owns the slots now.
+		if (this._branchSummaryCompletion !== branchSummaryCompletion) return;
+		this._branchSummaryCompletion = undefined;
+		if (this._branchSummaryAbortController === abortController) this._branchSummaryAbortController = undefined;
+		if (this._compactionReason === "branchSummary" && this._branchSummaryAbortController === undefined)
+			this._compactionReason = undefined;
+		finishBranchSummary();
+	};
 
 	try {
 		const targetEntry =
@@ -120,6 +129,7 @@ export async function navigateTree(
 			})) as SessionBeforeTreeResult | undefined;
 
 			assertSessionOpen(this);
+			if (abortController.signal.aborted) return { cancelled: true, aborted: true };
 			if (result?.cancel) {
 				return { cancelled: true };
 			}
@@ -149,6 +159,7 @@ export async function navigateTree(
 			const model = this.model!;
 			const { apiKey, headers, baseUrl } = authForStream(this, await this._getRequiredRequestAuth(model));
 			assertSessionOpen(this);
+			if (abortController.signal.aborted) return { cancelled: true, aborted: true };
 			const branchSummarySettings = this.settingsManager.getBranchSummarySettings();
 			const result = await generateBranchSummary(entriesToSummarize, {
 				cwd: this._cwd,
@@ -165,7 +176,7 @@ export async function navigateTree(
 				retry: this.settingsManager.getRetrySettings(),
 				callbacks: createSummarizationRetryCallbacks(this, { source: "branchSummary" }),
 			});
-			if (result.aborted) {
+			if (result.aborted || abortController.signal.aborted) {
 				return { cancelled: true, aborted: true };
 			}
 			if (result.error) {
@@ -207,6 +218,7 @@ export async function navigateTree(
 		}
 
 		assertSessionOpen(this);
+		if (abortController.signal.aborted) return { cancelled: true, aborted: true };
 		// Switch leaf (with or without summary)
 		// Summary is attached at the navigation target position (newLeafId), not the old branch
 		let summaryEntry: BranchSummaryEntry | undefined;
@@ -241,8 +253,9 @@ export async function navigateTree(
 		this._refreshFinalizedContext();
 		this._restoreToolsFromTranscript();
 
-		// The selected context is installed; session_tree handlers may now prompt or navigate again (pi #9154).
-		this._branchSummaryAbortController = undefined;
+		// The selected context is ready. Release held prompts before a session_tree handler can submit and
+		// await a prompt behind them; waiting for the handler first would make it wait on itself.
+		releaseNavigation();
 		await this._extensionRunner.emit({
 			type: "session_tree",
 			newLeafId: this.sessionManager.getLeafId(),
@@ -255,12 +268,7 @@ export async function navigateTree(
 
 		return { editorText, cancelled: false, summaryEntry };
 	} finally {
-		// A navigation started from session_tree owns the controller now; do not clear it or its reason.
-		if (this._branchSummaryAbortController === abortController) this._branchSummaryAbortController = undefined;
-		if (this._compactionReason === "branchSummary" && this._branchSummaryAbortController === undefined)
-			this._compactionReason = undefined;
-		finishBranchSummary();
-		if (this._branchSummaryCompletion === branchSummaryCompletion) this._branchSummaryCompletion = undefined;
+		releaseNavigation();
 	}
 }
 

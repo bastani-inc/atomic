@@ -6,6 +6,7 @@
 
 - Quitting while subagents are working now saves their progress without showing unnecessary errors.
 - Prompts submitted while tree navigation loads saved history now run on the selected branch instead of the branch being left.
+- Waiting prompts no longer get stuck during a branch change. They run in order, or continue on the original branch if you cancel the change.
 - Reading and searching past sessions now use the default wait when no time is given. Tools that wait accept times like `"50"` and show an example if the time is invalid.
 - Saving your first sign-in no longer leaves an unreadable sign-in file if Atomic is interrupted.
 - Saving two sign-ins at the same time no longer lets a slow save overwrite the other.

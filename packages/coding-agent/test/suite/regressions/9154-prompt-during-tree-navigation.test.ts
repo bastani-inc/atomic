@@ -249,6 +249,70 @@ describe("pi #9154: prompt during tree navigation", () => {
 		assert.equal(harness.session.getLastAssistantText(), "continued");
 	});
 
+	it("runs waiting prompts in order before a prompt sent by a branch-change handler (#5594)", async () => {
+		const preparing = deferred();
+		const releaseTree = deferred();
+		const handling = deferred();
+		const errors: string[] = [];
+		const harness = await createHarness({
+			extensionFactories: [
+				(atomic) => {
+					atomic.on("session_before_tree", async () => {
+						preparing.resolve();
+						await releaseTree.promise;
+					});
+					atomic.on("session_tree", async () => {
+						handling.resolve();
+						await harness.session.sendUserMessage("extension prompt");
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		await harness.session.bindExtensions({ onError: (error) => errors.push(error.error) });
+		const targetId = await seedHistory(harness);
+		harness.setResponses(
+			["first answer", "second answer", "extension answer"].map((text) => fauxAssistantMessage(text)),
+		);
+		const navigation = harness.session.navigateTree(targetId);
+		await Promise.race([preparing.promise, navigation.then(() => assert.fail("navigation skipped preparation"))]);
+		const accepted: string[] = [];
+		const prompts = ["first waiting prompt", "second waiting prompt"].map((text) =>
+			harness.session.prompt(text, {
+				source: "rpc",
+				expandPromptTemplates: false,
+				preflightResult: (ok, disposition) => {
+					if (ok && disposition === "queued") accepted.push(text);
+				},
+			}),
+		);
+		let finished = false;
+		const completed = Promise.allSettled([navigation, ...prompts]).then(() => {
+			finished = true;
+		});
+		try {
+			assert.deepEqual(accepted, ["first waiting prompt", "second waiting prompt"]);
+			releaseTree.resolve();
+			await Promise.race([handling.promise, completed.then(() => assert.fail("navigation skipped the handler"))]);
+			await vi.waitFor(() =>
+				assert.equal(finished, true, "the waiting prompts and branch-change handler must settle"),
+			);
+			assert.equal((await navigation).cancelled, false);
+			await Promise.all(prompts);
+			assert.deepEqual(errors, []);
+			assert.deepEqual(getUserTexts(harness), [
+				"first prompt",
+				"first waiting prompt",
+				"second waiting prompt",
+				"extension prompt",
+			]);
+		} finally {
+			releaseTree.resolve();
+			harness.session.clearQueue();
+			await completed;
+		}
+	});
+
 	it("does not clear a new navigation started from session_tree", async () => {
 		const started = deferred();
 		const released = deferred();
@@ -310,6 +374,59 @@ describe("pi #9154: prompt during tree navigation", () => {
 		assert.equal(harness.session.isCompacting, false);
 		assert.equal(harness.session.compactionReason, undefined);
 	});
+
+	it.each(["extension", "Escape"] as const)(
+		"a branch change cancelled by %s lets the waiting prompt run on the original branch (#5594)",
+		async (cancelledBy) => {
+			const preparing = deferred();
+			const releaseTree = deferred();
+			const harness = await createHarness({
+				extensionFactories: [
+					(atomic) => {
+						atomic.on("session_before_tree", async () => {
+							preparing.resolve();
+							await releaseTree.promise;
+							return cancelledBy === "extension"
+								? { cancel: true }
+								: { summary: { summary: "A summary returned after Escape" } };
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			const targetId = await seedHistory(harness);
+			harness.setResponses([fauxAssistantMessage("answered on the original branch")]);
+			const navigation = harness.session.navigateTree(targetId, { summarize: true });
+			let prompt: Promise<void> | undefined;
+			try {
+				await Promise.race([
+					preparing.promise,
+					navigation.then(() => assert.fail("navigation skipped preparation")),
+				]);
+				let queued = false;
+				prompt = harness.session.prompt("waiting prompt", {
+					source: "rpc",
+					expandPromptTemplates: false,
+					preflightResult: (ok, disposition) => {
+						queued = ok && disposition === "queued";
+					},
+				});
+				assert.equal(queued, true);
+				// The interactive Escape handler invokes this same operation.
+				if (cancelledBy === "Escape") harness.session.abortBranchSummary();
+				releaseTree.resolve();
+				const result = await navigation;
+				await prompt;
+				assert.equal(result.cancelled, true);
+				assert.equal(result.aborted === true, cancelledBy === "Escape");
+				assert.deepEqual(getUserTexts(harness), ["first prompt", "second prompt", "waiting prompt"]);
+				assert.equal(harness.session.getLastAssistantText(), "answered on the original branch");
+			} finally {
+				releaseTree.resolve();
+				await Promise.allSettled([navigation, prompt]);
+			}
+		},
+	);
 
 	it("leaves a compaction reason set by another operation alone", async () => {
 		const harness = await createHarness();

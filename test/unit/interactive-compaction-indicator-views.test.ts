@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { registerFauxProvider } from "@bastani/atomic-ai/compat";
+import { type FauxResponseStep, fauxAssistantMessage, registerFauxProvider } from "@bastani/atomic-ai/compat";
 import { getKeybindings, setKeybindings, type Terminal } from "@bastani/atomic-tui";
-import { afterEach, test } from "vitest";
+import { afterEach, test, vi } from "vitest";
 import { ENV_OFFLINE } from "../../packages/coding-agent/src/config.ts";
 import {
 	type CreateAgentSessionRuntimeFactory,
@@ -154,7 +154,10 @@ async function seedTranscript(mode: InteractiveMode): Promise<void> {
 	mode.session.agent.state.messages = mode.session.sessionManager.buildSessionContext().messages;
 }
 
-async function createCompactingMode(): Promise<CompactingMode> {
+async function createCompactingMode(
+	extensionFactories: ExtensionFactory[] = [],
+	responses: FauxResponseStep[] = [],
+): Promise<CompactingMode> {
 	process.env[ENV_OFFLINE] = "1";
 	const agentDir = mkdtempSync(join(tmpdir(), "atomic-compaction-views-agent-"));
 	// Each mode loads the builtin packages; the run's shared cache spares compiling their graph again every time.
@@ -163,8 +166,18 @@ async function createCompactingMode(): Promise<CompactingMode> {
 	setKeybindings(KeybindingsManager.create(agentDir));
 	const cwd = mkdtempSync(join(tmpdir(), "atomic-compaction-views-cwd-"));
 	const faux = registerFauxProvider();
-	const authStorage = AuthStorage.inMemory({ [faux.getModel().provider]: { type: "api_key", key: "faux-key" } });
+	faux.setResponses(responses);
+	const model = faux.getModel();
+	const authStorage = AuthStorage.inMemory({ [model.provider]: { type: "api_key", key: "faux-key" } });
 	const modelRuntime = await ModelRuntime.create({ credentials: authStorage, modelsPath: null });
+	if (responses.length > 0) {
+		modelRuntime.registerProvider(model.provider, {
+			baseUrl: model.baseUrl,
+			apiKey: "faux-key",
+			api: faux.api,
+			models: [model],
+		});
+	}
 	const gate = createCompactionGate();
 	const createRuntime: CreateAgentSessionRuntimeFactory = async ({
 		cwd: runtimeCwd,
@@ -177,7 +190,7 @@ async function createCompactingMode(): Promise<CompactingMode> {
 			agentDir: runtimeAgentDir,
 			modelRuntime,
 			resourceLoaderOptions: {
-				extensionFactories: [gate.factory],
+				extensionFactories: [gate.factory, ...extensionFactories],
 				noSkills: true,
 				noPromptTemplates: true,
 				noThemes: true,
@@ -188,7 +201,7 @@ async function createCompactingMode(): Promise<CompactingMode> {
 				services,
 				sessionManager,
 				sessionStartEvent,
-				model: faux.getModel(),
+				model,
 			})),
 			services,
 			diagnostics: services.diagnostics,
@@ -374,6 +387,66 @@ async function assertViewRoundTrips(host: CompactingMode, view: OpenView): Promi
 	await startedWhileOpen.finish();
 	assert.doesNotMatch(host.status(), /ompacting/);
 }
+
+test.sequential(
+	"Escape sends a prompt typed while the tree is waiting, on the original branch (#5594)",
+	async () => {
+		const preparing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const escaped = Promise.withResolvers<void>();
+		const { mode, terminal } = await createCompactingMode(
+			[
+				(atomic) => {
+					atomic.on("session_before_tree", async ({ signal }) => {
+						const abort = () => escaped.resolve();
+						signal.addEventListener("abort", abort, { once: true });
+						preparing.resolve();
+						try {
+							await release.promise;
+						} finally {
+							signal.removeEventListener("abort", abort);
+						}
+						return { summary: { summary: "Unused summary" } };
+					});
+				},
+			],
+			[fauxAssistantMessage("answer after Escape")],
+		);
+		const target = mode.sessionManager
+			.getEntries()
+			.find((entry) => entry.type === "message" && entry.message.role === "assistant");
+		assert.ok(target);
+		const showError = vi.spyOn(mode, "showError");
+		try {
+			await mode.showTreeSelector(target.id);
+			terminal.input("\r");
+			await vi.waitFor(() => assert.match(mode.editorContainer.render(100).join("\n"), /Summarize branch\?/));
+			terminal.input("\x1b[B");
+			terminal.input("\r");
+			await preparing.promise;
+			terminal.input("waiting for the tree");
+			terminal.input("\r");
+			await vi.waitFor(() => assert.equal(mode.compactionQueuedMessages[0]?.text, "waiting for the tree"));
+			terminal.input(ESCAPE);
+			await escaped.promise;
+			release.resolve();
+			await vi.waitFor(() => assert.equal(mode.session.getLastAssistantText(), "answer after Escape"));
+			assert.deepEqual(showError.mock.calls, []);
+			const prompts = mode.sessionManager
+				.buildSessionContext()
+				.messages.filter((message) => message.role === "user");
+			assert.equal(prompts.at(-2)?.content, "task 4\nline a\nline b", "the old branch remains selected");
+			const last = prompts.at(-1)?.content;
+			assert.equal(
+				typeof last === "string" ? last : last?.find((block) => block.type === "text")?.text,
+				"waiting for the tree",
+			);
+		} finally {
+			release.resolve();
+		}
+	},
+	INTERACTIVE_MODE_HOST_TIMEOUT_MS,
+);
 
 for (const view of views) {
 	test.sequential(
