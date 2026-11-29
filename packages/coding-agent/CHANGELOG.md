@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `/quit` now closes cleanly when a finished background task is waiting to report back. Its result is still available when you reopen the session ([#6869](https://github.com/bastani-inc/atomic/issues/6869)).
+
 ## [0.10.19] - 2026-11-28
 
 Atomic makes subscription limits easier to check, native installs easier to update or roll back, and edits and model replies more reliable.
