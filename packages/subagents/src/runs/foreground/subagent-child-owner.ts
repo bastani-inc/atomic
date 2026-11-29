@@ -8,10 +8,12 @@ export type ChildOwnerAPI = Pick<
 	Partial<Pick<ExtensionAPI, "getSettings">>;
 
 type Manager = ExtensionContext["sessionManager"];
-type Writer = Pick<ExtensionAPI, "appendEntry">;
+const ownerSealed = Symbol.for("@bastani/subagents/child-record-owner-sealed@1");
+type Writer = Pick<ExtensionAPI, "appendEntry"> & { readonly [ownerSealed]?: () => boolean };
 interface HostWriter {
 	readonly scope: object;
 	writable(): boolean;
+	sealed?(): boolean;
 	save(record: object): Promise<void>;
 }
 const acquireWriter = Symbol.for("atomic.subagents/acquire-child-record-writer@1");
@@ -20,6 +22,7 @@ interface OwnerBinding {
 	readonly sessionId: string;
 	current?: { readonly pi: ChildOwnerAPI; readonly ctx: ExtensionContext; readonly hostWriter?: HostWriter };
 	fallback?: HostWriter["save"];
+	sealed?: HostWriter["sealed"];
 	readonly writer: Writer;
 }
 
@@ -35,21 +38,16 @@ function createOwnerBinding(sessionId: string): OwnerBinding {
 	const append = async (type: string, record: unknown): Promise<void> => {
 		const active = binding.current;
 		if (active && active.hostWriter?.writable() !== false) return active.pi.appendEntry(type, record);
-		try {
-			const refusal = `No writable owner for subagent-child record in session ${sessionId}.`;
-			if (type !== "subagent-child" || !record || typeof record !== "object") throw new Error(refusal);
-			// No generation and no host writer: the owner gave its session up, refused as its closed API refuses it.
-			if (!binding.fallback) throw Object.assign(new Error(refusal), { code: "SessionClosed" });
-			// During reload use the same manager and mutation queue, never a second writer.
-			await binding.fallback(record);
-		} catch (error) {
-			console.error("Failed to save a subagent-child record through its owner:", error);
-			throw error;
-		}
+		const refusal = `No writable owner for subagent-child record in session ${sessionId}.`;
+		if (type !== "subagent-child" || !record || typeof record !== "object") throw new Error(refusal);
+		// No generation and no host writer: the owner gave its session up, refused as its closed API refuses it.
+		if (!binding.fallback) throw Object.assign(new Error(refusal), { code: "SessionClosed" });
+		// When the extension API is sealed, use the same manager and mutation queue, never a second writer.
+		await binding.fallback(record);
 	};
 	const binding: OwnerBinding = {
 		sessionId,
-		writer: { appendEntry: append },
+		writer: { appendEntry: append, [ownerSealed]: () => binding.sealed?.() === true },
 	};
 	return binding;
 }
@@ -69,6 +67,7 @@ export function bindSubagentChildOwner(atomic: ChildOwnerAPI, ctx: ExtensionCont
 	const generation = { pi: atomic, ctx, hostWriter };
 	binding.current = generation;
 	binding.fallback = hostWriter?.save;
+	binding.sealed = hostWriter?.sealed;
 	const retire = () => {
 		if (binding.current === generation) binding.current = undefined;
 	};
@@ -83,6 +82,10 @@ export function bindSubagentChildOwner(atomic: ChildOwnerAPI, ctx: ExtensionCont
 export function subagentChildOwnerWriter(atomic: Writer, manager: Manager): Writer {
 	const binding = bindings.apis.get(atomic);
 	return binding?.sessionId === manager.getSessionId() ? binding.writer : atomic;
+}
+
+export function subagentChildOwnerWriterSealed(writer: Writer): boolean {
+	return writer[ownerSealed]?.() === true;
 }
 
 const currentEvents = Symbol.for("@bastani/subagents/current-owner-events@1");

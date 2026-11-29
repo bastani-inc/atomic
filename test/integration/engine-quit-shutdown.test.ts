@@ -112,6 +112,9 @@ export default (pi) => {
 		} else await new Promise((resolve) => setTimeout(resolve, fixture.handlerWorkMs));
 		appendFileSync(fixture.files.shutdown, JSON.stringify({ ...call, finished: true }) + "\\n");
 	});
+	pi.on("session_shutdown", () => {
+		if (fixture.throwDuringShutdown) throw new Error("fixture shutdown failed");
+	});
 };`;
 
 /**
@@ -698,6 +701,7 @@ async function runPosixPtyQuit(options: {
 	readonly closeMaster: boolean;
 	readonly customTitle?: string;
 	readonly endWith?: "quit" | "SIGTERM";
+	readonly throwDuringShutdown?: boolean;
 }): Promise<{
 	readonly exitCode: number;
 	readonly preOutput: string;
@@ -733,6 +737,7 @@ async function runPosixPtyQuit(options: {
 				pollMs: RECORD_POLL_MS,
 				handlerWorkMs: HANDLER_WORK_MS,
 				customTitle: options.customTitle,
+				throwDuringShutdown: options.throwDuringShutdown,
 				files: {
 					started,
 					shutdown,
@@ -825,6 +830,23 @@ async function runPosixPtyQuit(options: {
 }
 
 describe.skipIf(!POSIX_PTY_PYTHON)("a PTY closing mid-quit", () => {
+	test(
+		"reports a failing shutdown handler without displaying its stack",
+		async () => {
+			const ended = await runPosixPtyQuit({
+				inProcess: true,
+				closeMaster: false,
+				endWith: "SIGTERM",
+				throwDuringShutdown: true,
+			});
+			const output = ended.preOutput + ended.postOutput;
+			assert.equal(ended.exitCode, 1);
+			assert.match(output, /Atomic could not finish shutting down/);
+			assert.doesNotMatch(output, /\bat .*shutdown\.ts:\d+/);
+		},
+		CLI_TIMEOUT_MS + 10_000,
+	);
+
 	for (const inProcess of [false, true]) {
 		test(
 			`exits 0 after the session finishes shutting down${inProcess ? " in the in-process host" : ""}`,

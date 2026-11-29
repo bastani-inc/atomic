@@ -307,7 +307,7 @@ InteractiveModeBase.prototype.shutdown = async function (
 
 	const ending = hostEnding(this);
 	if (options?.fromSignal) {
-		await disposeRuntime(this, true);
+		const failure = await runtimeShutdownFailure(this, true);
 		// A terminal that is gone is not restored.
 		if (!ending.terminalLost) {
 			this.themeController.disableAutoSync();
@@ -317,7 +317,7 @@ InteractiveModeBase.prototype.shutdown = async function (
 			if (!ending.terminalLost) stopTerminal(this);
 		}
 		if (ending.terminalLost) exitAsTerminalLost(ending);
-		else exitWithStatus(0);
+		else exitWithStatus(shutdownStatus(failure));
 		return;
 	}
 
@@ -339,7 +339,7 @@ InteractiveModeBase.prototype.shutdown = async function (
 		registerEndingHandlers(this, this.signalCleanupHandlers);
 	}
 	await Promise.race([this.exitOutputWritten, ending.terminalLoss]);
-	await disposeRuntime(this, false);
+	const failure = await runtimeShutdownFailure(this, false);
 	if (ending.terminalLost) return exitAsTerminalLost(ending);
 	ending.quitDisposed = true;
 	const resumeCommand = await formatResumeCommand(this.sessionManager, process.platform, this.runtimeHost);
@@ -353,8 +353,27 @@ InteractiveModeBase.prototype.shutdown = async function (
 			if (!isDeadTerminalError(error)) throw error;
 		}
 	}
-	process.exit(0);
+	process.exit(shutdownStatus(failure));
 };
+
+/** Keep genuine disposal failures out of the uncaught-exception path; only a summary belongs on the terminal. */
+async function runtimeShutdownFailure(mode: InteractiveModeBase, fromSignal: boolean): Promise<string | undefined> {
+	try {
+		await disposeRuntime(mode, fromSignal);
+	} catch (error) {
+		return (error instanceof Error ? error.message.split(/[\r\n]/u, 1)[0] : undefined) || "Unexpected shutdown error";
+	}
+}
+
+function shutdownStatus(failure: string | undefined): number {
+	if (failure === undefined) return 0;
+	try {
+		process.stderr.write(`Atomic could not finish shutting down: ${failure}\n`);
+	} catch (error) {
+		if (!isDeadTerminalError(error)) throw error;
+	}
+	return 1;
+}
 
 /**
  * Dispose the session's runtime. An interactive engine's stop is bounded by its host, which ends the engine once its
