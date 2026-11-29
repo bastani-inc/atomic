@@ -2,9 +2,50 @@
 
 ## [Unreleased]
 
+## [0.10.19] - 2026-11-28
+
+Atomic makes subscription limits easier to check, native installs easier to update or roll back, and edits and model replies more reliable.
+
+**Breaking change:** The bundled `workflow-files` skill name no longer works. Replace `/skill:workflow-files` with `/skill:workflow`, `skill://workflow-files` with `skill://workflow`, and `workflow-files` with `workflow` in subagent skill lists ([#6854](https://github.com/bastani-inc/atomic/pull/6854)).
+
+**Subscription usage**
+
+- **Check limits without interrupting a reply.** `/usage` shows how much you’ve used, when limits reset, and any credits your provider reports across signed-in accounts. Get the same report with `atomic usage` or `atomic usage --json`, the `get_usage` RPC command, or the SDK’s `getSubscriptionUsage()` ([#6850](https://github.com/bastani-inc/atomic/pull/6850)).
+- **Keep useful usage figures even when a provider sends a bad duration.** The percentage used and reset time stay visible. The terminal leaves out the unknown length; CLI JSON, RPC, and SDK reports return `null` for it ([#6855](https://github.com/bastani-inc/atomic/pull/6855)).
+
+**Installation and updates**
+
+- **Start with the native installer.** The docs now recommend `curl` on macOS and Linux and `irm` in Windows PowerShell. npm and Bun installs remain available but are not recommended for the CLI ([#6861](https://github.com/bastani-inc/atomic/pull/6861)).
+- **Update archive installs in place.** `atomic update` updates release-archive installs on macOS, Linux, and Windows, and only reports success if the launcher points to the requested release and that version starts. Restart open sessions to use it ([#6843](https://github.com/bastani-inc/atomic/pull/6843), [#6853](https://github.com/bastani-inc/atomic/pull/6853)).
+- **Switch back to an older release.** `atomic update --version` can install an older archive even if it doesn’t contain an installer. If the requested version is too old, Atomic names the earliest supported archive for your platform and leaves your installation unchanged ([#6862](https://github.com/bastani-inc/atomic/pull/6862)).
+
+**Editing and model fallback**
+
+- **Apply edits despite indentation differences.** If the target text matches in exactly one place apart from indentation, `edit` uses the file’s indentation for the replacement. If it can’t find a match, it shows the closest lines and what differs ([#6845](https://github.com/bastani-inc/atomic/pull/6845)).
+- **Get a reply from the backup model.** After a rate-limit error such as HTTP 429, Atomic waits for the previous attempt to finish before asking the backup model, rather than ending the turn without a reply. This fixes the intermittent failure on Windows ([#6848](https://github.com/bastani-inc/atomic/pull/6848)).
+
+**Bundled skills**
+
+- **Plan and migrate work with `/skill:workflow`.** The renamed skill explains how to organize multi-step work and turn old workflow files into skills without running those files ([#6852](https://github.com/bastani-inc/atomic/pull/6852), [#6854](https://github.com/bastani-inc/atomic/pull/6854)).
+- **Keep design choices when a preview goes idle.** `impeccable` stops waiting on idle previews without losing your choices, and setup no longer starts with a sign-in prompt ([#6851](https://github.com/bastani-inc/atomic/pull/6851)).
+- **Avoid launching duplicate research.** `research-codebase` explains how to wait for research tasks that are already running ([#6851](https://github.com/bastani-inc/atomic/pull/6851)).
+- **Make subagent handoffs clearer.** The `subagent` skill explains when to reuse the parent conversation and when to put one agent in charge of file edits ([#6851](https://github.com/bastani-inc/atomic/pull/6851)).
+
+### Added
+
+- Check subscription usage across signed-in provider accounts with `/usage` without interrupting a reply. See used percentages, reset times, and available credits when reported. Scripts can read the same report with `atomic usage --json`, RPC, or `getSubscriptionUsage()` from the SDK ([#6849](https://github.com/bastani-inc/atomic/issues/6849)).
+
+### Changed
+
+- `edit` can replace a block that differs only in indentation if it matches in one place. The replacement follows the file's indentation. If there is no match, `edit` shows the closest lines and what differs ([#6844](https://github.com/bastani-inc/atomic/issues/6844)).
+- Installation docs recommend the native installers first; npm and Bun are still available but are not recommended for installing the CLI ([#6861](https://github.com/bastani-inc/atomic/pull/6861)).
+
 ### Fixed
 
-- `atomic update --version` can switch a release archive install back to an older release even if its archive doesn't include an update script ([#6841](https://github.com/bastani-inc/atomic/issues/6841)).
+- If you installed Atomic with the release archive installer, `atomic update` can now update it on macOS, Linux, and Windows. Atomic checks the download and confirms that the new version starts before reporting success. You can choose an exact release or try a prerelease. Open sessions use the old version until you restart them ([#6841](https://github.com/bastani-inc/atomic/issues/6841), [#6853](https://github.com/bastani-inc/atomic/pull/6853)).
+- `atomic update --version` can switch a release archive install back to an older release even if its archive doesn't include an update script. For releases without a supported archive, Atomic names the earliest supported release for the platform ([#6841](https://github.com/bastani-inc/atomic/issues/6841), [#6862](https://github.com/bastani-inc/atomic/pull/6862)).
+- If a model request fails and Atomic switches to a backup model, it now asks that model for a reply instead of ending the turn without one ([#6846](https://github.com/bastani-inc/atomic/issues/6846)).
+- Subscription usage still shows the percentage used when a provider reports an invalid window length. Atomic leaves the length unknown instead of showing an infinite duration ([#6849](https://github.com/bastani-inc/atomic/issues/6849)).
 
 ## [0.10.19-alpha.1] - 2026-11-28
 
