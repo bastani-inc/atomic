@@ -41,6 +41,11 @@ export type AgentSessionEvent =
 	/** The session let go of its in-memory state; only its stored history remains. Emitted before teardown. */
 	| { type: "session_released"; released: import("./agent-session-release.ts").ReleasedAgentSession }
 	| { type: "entry_appended"; entry: import("./session-manager.ts").SessionEntry }
+	| import("./storage/session/parent-links.js").SessionHistoryWarning
+	| {
+			type: "session_history_repaired";
+			repaired: readonly import("./storage/session/parent-links.js").SessionParentRepair[];
+	  }
 	/** An ordered session write is waiting for PostgreSQL, or was saved after a reported wait. */
 	| ({ type: "session_storage_reconnect" } & import("./session-append-recovery.js").AppendRecoveryNotice)
 	| {

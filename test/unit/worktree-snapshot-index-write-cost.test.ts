@@ -9,7 +9,6 @@ import type { WorktreeSnapshot } from "../../packages/coding-agent/src/core/work
 import type { LegacyRunKey as Lease } from "../helpers/legacy-snapshot-rows.js";
 import {
 	checkpointEvent,
-	dropSnapshotIndex,
 	messageEntry,
 	openSharedSnapshotDatabase,
 	type SharedSnapshotDatabase,
@@ -66,7 +65,14 @@ async function writers(name: string, indexed: boolean): Promise<{ shared: Shared
 	);
 	let lastSeq = created.lastSeq;
 	let lastEntryId: string | null = null;
-	if (!indexed) await dropSnapshotIndex(shared.database);
+	if (!indexed) {
+		// Keep the schema a writer opens against, but disable all index maintenance to measure its row cost.
+		const triggers = await shared.database.all<{ name: string }>(
+			"SELECT name FROM sqlite_schema WHERE type = 'trigger' AND (name LIKE '%snapshot%' OR name LIKE '%fork_links%')",
+		);
+		for (const { name } of triggers) await shared.database.exec(`DROP TRIGGER ${name}`);
+		await shared.database.run("UPDATE snapshot_index_sources SET watermark = 1, backfilled_through = 0");
+	}
 	return {
 		shared,
 		lease,

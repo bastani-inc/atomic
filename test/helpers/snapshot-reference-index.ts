@@ -3,6 +3,7 @@ import type { SessionEntry } from "../../packages/coding-agent/src/core/session-
 import { currentWorktreeSnapshots } from "../../packages/coding-agent/src/core/session-worktree-snapshots.ts";
 import type { SqliteDatabase } from "../../packages/coding-agent/src/core/storage/database.ts";
 import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.ts";
+import { sessionEntryPositions } from "../../packages/coding-agent/src/core/storage/session/parent-links.js";
 import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.ts";
 import {
 	SESSION_FORMAT_VERSION,
@@ -219,13 +220,14 @@ export async function fullScanRetainedHashes(
 	for await (const summary of sessions.list({ includeInternal: true })) {
 		const { entries } = await sessions.load(summary.id);
 		const byId = new Map(entries.map((entry) => [entry.id, entry]));
+		const positions = sessionEntryPositions(entries);
 		const parents = new Set(entries.map((entry) => entry.parentId));
 		const records = new Map<string, WorktreeSnapshot>();
 		for (const entry of entries) {
 			if (entry.type === "worktree_snapshot" && entry.snapshot) records.set(entry.snapshotId, entry.snapshot);
 		}
 		for (const leaf of entries.filter((entry) => !parents.has(entry.id))) {
-			const branch = getBranchPath(leaf.id, byId);
+			const branch = getBranchPath(leaf.id, byId, undefined, positions);
 			const current = await currentWorktreeSnapshots({
 				getBranch: () => branch,
 				getWorktreeRootMappings: () =>

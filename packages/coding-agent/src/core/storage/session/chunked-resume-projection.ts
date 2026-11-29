@@ -55,6 +55,7 @@ const childFields = {
 	owner: "owner",
 } as const;
 const customFields: Fields = {
+	"atomic.tool-output": { hash: "hash" },
 	"subagent-child": "child",
 	"atomic-pooled-delivery-op": { op: "op" },
 	intercom_session_identity: { sessionId: true, intercomSessionId: "short" },
@@ -704,6 +705,7 @@ export async function chunkedTreeOutline(
 					customType: "short",
 					targetId: "string",
 					label: "labelPreview",
+					data: { hash: "hash" },
 					message: { role: "short", stopReason: "short", content: "treeContent" },
 				});
 			})(),
@@ -711,6 +713,7 @@ export async function chunkedTreeOutline(
 	);
 	const m = object(e.message);
 	const content = object(m.content);
+	const hash = object(e.data).hash;
 	return {
 		seq,
 		id: String(e.id),
@@ -732,6 +735,12 @@ export async function chunkedTreeOutline(
 			: {}),
 		...(e.type === "custom" && e.customType === "atomic.leaf" ? { leafMove: true } : {}),
 		...(e.type === "custom" && e.customType === "subagent-child" ? { childRecord: true } : {}),
+		...(e.type === "custom" &&
+		e.customType === "atomic.tool-output" &&
+		typeof hash === "string" &&
+		/^[0-9a-f]{64}$/.test(hash)
+			? { toolOutputHash: hash }
+			: {}),
 		...(e.type === "label"
 			? { labelTarget: String(e.targetId), label: typeof e.label === "string" ? e.label : undefined }
 			: {}),

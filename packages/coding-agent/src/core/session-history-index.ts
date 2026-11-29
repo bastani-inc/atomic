@@ -2,7 +2,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import { getLatestSessionName } from "./session-manager-entries.ts";
 import { getBranchPath } from "./session-manager-history.ts";
 import type { FileEntry, SessionEntry, SessionNameState } from "./session-manager-types.ts";
-import { isEarlierSessionEntry } from "./storage/session/parent-links.js";
+import { isEarlierSessionEntry, recordedSessionBranch } from "./storage/session/parent-links.js";
 import type { PathContinuation, WorktreeRootMapping, WorktreeSnapshot } from "./worktree-snapshot/types.ts";
 
 interface BranchView {
@@ -43,9 +43,24 @@ export class SessionHistoryIndex {
 	private view: BranchView | undefined;
 	private scan: EntryScan | undefined;
 	private readonly positions: () => ReadonlyMap<string, number>;
+	private readonly repeatedEntries: () => readonly SessionEntry[] | undefined;
 
-	constructor(positions: () => ReadonlyMap<string, number>) {
+	constructor(
+		positions: () => ReadonlyMap<string, number>,
+		repeatedEntries: () => readonly SessionEntry[] | undefined,
+	) {
 		this.positions = positions;
+		this.repeatedEntries = repeatedEntries;
+	}
+
+	/** A retained window can contain distinct rows with the same legacy ID. Keep the resolved path from storage. */
+	restoreBranch(
+		leafId: string | null,
+		byId: ReadonlyMap<string, SessionEntry>,
+		links: ReadonlyMap<string, string>,
+		path: SessionEntry[],
+	): void {
+		this.view = { byId, links, leafId, path, mappings: undefined, continuations: undefined, snapshots: undefined };
 	}
 
 	/** The branch from the root to `leafId`, which the caller must not change. */
@@ -148,11 +163,15 @@ export class SessionHistoryIndex {
 		links: ReadonlyMap<string, string> | undefined,
 	): BranchView {
 		if (this.view?.byId !== byId || this.view.leafId !== leafId || this.view.links !== links) {
+			const repeated = leafId === null ? undefined : this.repeatedEntries();
 			this.view = {
 				byId,
 				links,
 				leafId,
-				path: getBranchPath(leafId, byId, links, this.positions()),
+				path:
+					repeated === undefined
+						? getBranchPath(leafId, byId, links, this.positions())
+						: recordedSessionBranch(repeated, leafId!),
 				mappings: undefined,
 				continuations: undefined,
 				snapshots: undefined,

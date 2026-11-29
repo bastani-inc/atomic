@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "vitest";
+import { buildSessionTree } from "../../packages/coding-agent/src/core/session-manager-history.ts";
 import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
 import type { SqliteDatabase, SqliteRow } from "../../packages/coding-agent/src/core/storage/database.js";
 import { dialectOf } from "../../packages/coding-agent/src/core/storage/dialect.js";
@@ -16,7 +17,6 @@ import {
 	forkLinksCheck,
 } from "../../packages/coding-agent/src/core/worktree-snapshot/fork-snapshot-index.js";
 import {
-	forkBoth,
 	type LinkRow,
 	linksOf,
 	openWorlds,
@@ -26,8 +26,8 @@ import {
 	segmentCount,
 	sessionHeader,
 	type Worlds,
-	writeBoth,
 } from "../helpers/lazy-fork-worlds.js";
+import { seedLegacyBoth, seedLegacyForkBoth, seedLegacyHistory } from "../helpers/legacy-session-parent-fixture.js";
 import { messageEntry, snapshotEntry, syntheticSnapshot, textBlob } from "../helpers/snapshot-reference-index.js";
 import { type StorageBackend, storageBackends } from "../helpers/storage-backends.js";
 
@@ -127,12 +127,12 @@ async function anomalousHistory(worlds: Worlds, seed: number): Promise<string[]>
 	const random = seeded(seed);
 	const generator = new AnomalousEntries(random, worlds.blobs);
 	const append = (id: string, count: number) =>
-		writeBoth(worlds, id, generator.entries(worlds.views.get(id) ?? [], count, id));
+		seedLegacyBoth(worlds, id, generator.entries(worlds.views.get(id) ?? [], count, id));
 	const root = `root-${seed}`;
 	await append(root, 10 + Math.floor(random() * 16));
 	const sessions = [root];
 	const fork = async (parent: string, id: string) => {
-		await forkBoth(worlds, parent, id, randomForkKind(random, worlds.views.get(parent)!));
+		await seedLegacyForkBoth(worlds, parent, id, randomForkKind(random, worlds.views.get(parent)!));
 		generator.know(worlds.views.get(id)!);
 		sessions.push(id);
 		await append(id, 2 + Math.floor(random() * 6));
@@ -217,6 +217,140 @@ async function hasDuplicates(database: SqliteDatabase, prefix: string): Promise<
 for (const backend of storageBackends.filter((backend) => backend.name in SEEDS)) {
 	const name = backend.skipReason === undefined ? backend.name : `${backend.name} (skipped: ${backend.skipReason})`;
 	describe.skipIf(backend.skipReason !== undefined)(`the snapshot index's links on ${name} (#6560)`, () => {
+		test("keeps legacy rows with no parent field as independent roots (#6868)", () =>
+			withScope(backend, async (database, prefix) => {
+				const store = await SqlSessionStore.open(database, { prefix });
+				try {
+					const roots = Array.from({ length: 600 }, (_, index) => {
+						const { parentId: _parent, ...record } = messageEntry(`root-${index}`, null);
+						return { ...record, id: `root-${index}` } as SessionEntry;
+					});
+					await seedLegacyHistory(database, prefix, store, "unindexed", roots);
+					const { entries } = await store.load("unindexed");
+					const tree = buildSessionTree([...entries], new Map(), new Map());
+					assert.equal(tree.length, 600);
+					assert.deepEqual(
+						tree.map(({ entry }) => entry.id),
+						roots.map(({ id }) => id),
+					);
+				} finally {
+					await store.close();
+				}
+			}));
+
+		test("forks an unindexed historical branch through broken links (#6868)", () =>
+			withScope(backend, async (database, prefix) => {
+				const store = await SqlSessionStore.open(database, { prefix });
+				try {
+					const rows = [
+						{ ...messageEntry("root", null), id: "root" },
+						{ ...messageEntry("other", null), id: "other" },
+						{ ...messageEntry("child", "missing"), id: "child" },
+						{ ...messageEntry("leaf", "child"), id: "leaf" },
+					];
+					await seedLegacyHistory(database, prefix, store, "unindexed", rows);
+					const window = await store.readForkWindow("unindexed", "leaf");
+					assert.deepEqual(
+						window?.entries.map(({ id }) => id),
+						["other", "child", "leaf"],
+					);
+				} finally {
+					await store.close();
+				}
+			}));
+
+		test("an omitted tool-output parent stays detached after rebuilding the resume index (#6868)", () =>
+			withScope(backend, async (database, prefix) => {
+				const store = await SqlSessionStore.open(database, { prefix });
+				try {
+					const root = { ...messageEntry("root", null), id: "root" };
+					const receipt: SessionEntry = {
+						type: "custom",
+						customType: "atomic.tool-output",
+						id: "receipt",
+						parentId: "omitted",
+						timestamp: root.timestamp,
+						data: { hash: "a".repeat(64) },
+					};
+					const leaf = { ...messageEntry("leaf", "receipt"), id: "leaf" };
+					await seedLegacyHistory(database, prefix, store, "unindexed", [root, receipt, leaf]);
+					const resumed = await store.readResume("unindexed");
+					assert.notEqual(resumed.damagedHistoryLinks, true);
+					assert.deepEqual(
+						resumed.branch.map(({ entry }) => entry.id),
+						["receipt", "leaf"],
+					);
+				} finally {
+					await store.close();
+				}
+			}));
+
+		test("a complete fork reattaches a receipt whose parent actually occurs later (#6868)", () =>
+			withScope(backend, async (database, prefix) => {
+				const store = await SqlSessionStore.open(database, { prefix });
+				try {
+					const root = { ...messageEntry("root", null), id: "root" };
+					const receipt: SessionEntry = {
+						type: "custom",
+						customType: "atomic.tool-output",
+						id: "receipt",
+						parentId: "later",
+						timestamp: root.timestamp,
+						data: { hash: "a".repeat(64) },
+					};
+					const later = { ...messageEntry("later", "receipt"), id: "later" };
+					await seedLegacyHistory(database, prefix, store, "donor", [root, receipt, later]);
+					const { epoch } = await store.readEntrySizes("donor", 1, 0);
+					const source = { store, sessionId: "donor", epoch, hashes: [], receipts: new Map() };
+					const fork = await store.createFork(
+						sessionHeader("child"),
+						completeSessionForkStream("donor", epoch, 3),
+						source,
+					);
+					assert.deepEqual(fork?.repaired, [
+						{ kind: "parent", sessionId: "child", entryId: "receipt", parentId: "later", newParentId: "root" },
+					]);
+					assert.deepEqual((await store.load("child")).entries, [root, { ...receipt, parentId: "root" }, later]);
+				} finally {
+					await store.close();
+				}
+			}));
+
+		test("repairs forks against their logical rows, not other sessions' rows (#6868)", () =>
+			withScope(backend, async (database, prefix) => {
+				const store = await SqlSessionStore.open(database, { prefix });
+				try {
+					const root = { ...messageEntry("root", null), id: "root" };
+					const created = await store.create(sessionHeader("donor"), [root]);
+					const source = { store, sessionId: "donor", epoch: created.epoch, hashes: [], receipts: new Map() };
+					for (const [index, parentId] of ["bad", "later", "absent", "root"].entries()) {
+						const entries = [
+							{ ...root, id: "bad", parentId },
+							{ ...root, id: "later" },
+						];
+						const id = `repaired-${index}`;
+						const fork = await store.createFork(sessionHeader(id), entries, source);
+						assert.equal(fork?.repaired?.[0]?.kind, "parent");
+						assert.equal((await store.load(id)).entries[0]?.parentId, null);
+					}
+					const duplicate = await store.createFork(sessionHeader("duplicate"), [root, root], source);
+					assert.equal(duplicate?.repaired?.[0]?.kind, "entry_id");
+					await store.createFork(
+						sessionHeader("child"),
+						completeSessionForkStream("donor", created.epoch, 1),
+						source,
+					);
+					assert.ok(await segmentCount(database, prefix, "child"));
+					const child = { ...messageEntry("child", "root"), id: "child" };
+					await store.append("child", [child], { expectSeq: 1 });
+					const rename = (await store.append("child", [root], { expectSeq: 2 })).repaired?.[0];
+					assert.ok(rename?.kind === "entry_id");
+					assert.deepEqual((await store.load("child")).entries, [root, child, { ...root, id: rename.newEntryId }]);
+				} finally {
+					await store.close();
+				}
+			}));
+
 		test(
 			"a rebuild links every row as the saves did, with repeated entry IDs and parents written after their children",
 			() =>
@@ -253,7 +387,7 @@ for (const backend of storageBackends.filter((backend) => backend.name in SEEDS)
 						const generator = new AnomalousEntries(random, worlds.blobs);
 						for (const id of sessions) generator.know(worlds.views.get(id)!);
 						for (const id of sessions)
-							await writeBoth(worlds, id, generator.entries(worlds.views.get(id)!, 2, `${id}-after`));
+							await seedLegacyBoth(worlds, id, generator.entries(worlds.views.get(id)!, 2, `${id}-after`));
 						await putBlobs(worlds);
 						const saved = await allLinks(database, worlds.sharedPrefix, sessions);
 						await rebuild(worlds, worlds.sharedPrefix);
@@ -299,7 +433,7 @@ for (const backend of storageBackends.filter((backend) => backend.name in SEEDS)
 							msg("bad-parent-type", null),
 							snap("a7", "a5", 2),
 						];
-						await store.create(sessionHeader("p1"), p1Entries);
+						await seedLegacyHistory(database, prefix, store, "p1", p1Entries);
 						// Simulate a legacy/imported row whose JSON parentId is a non-text value (integer 42), then rebuild so p1's
 						// own links mark it broken as a fresh indexing of that row does.
 						await database.run(
@@ -314,17 +448,8 @@ for (const backend of storageBackends.filter((backend) => backend.name in SEEDS)
 						const p2Entries: SessionEntry[] = [snap("b1", null, 3), msg("a3", "b1"), msg("b3", "a3")];
 						await store.create(sessionHeader("p2"), p2Entries);
 
-						const forkEntries = async (parentId: string, childId: string, entries: readonly SessionEntry[]) => {
-							const head = await store.readEntrySizes(parentId, 1, 0);
-							const created = await store.createFork(sessionHeader(childId), entries, {
-								store,
-								sessionId: parentId,
-								epoch: head.epoch,
-								hashes: [],
-								receipts: new Map(),
-							});
-							assert.ok(created, `created shared fork ${childId}`);
-						};
+						const forkEntries = (parentId: string, childId: string, entries: readonly SessionEntry[]) =>
+							seedLegacyHistory(database, prefix, store, childId, entries, { donor: parentId });
 
 						// 1. Caller-held fork that skips parent "a2" so shared row "a3" loses its parent.
 						await forkEntries("p1", "f-skip", [p1Entries[0]!, p1Entries[2]!, p1Entries[4]!, p1Entries[6]!]);
@@ -345,17 +470,9 @@ for (const backend of storageBackends.filter((backend) => backend.name in SEEDS)
 							msg("edited-parent", "a1"),
 							p1Entries[6]!,
 						]);
-						// 4. Full fork of p1 (contains self-parenting snapshot + non-text parentId at seq 6) + appended child of self-snap.
-						{
-							const head = await store.readEntrySizes("p1", 1, 0);
-							const created = await store.createFork(
-								sessionHeader("f-self"),
-								completeSessionForkStream("p1", head.epoch, head.lastSeq),
-								{ store, sessionId: "p1", epoch: head.epoch, hashes: [], receipts: new Map() },
-							);
-							assert.equal(created?.lastSeq, p1Loaded.length);
-							await store.append("f-self", [msg("f-self-own", "self-snap")], { expectSeq: p1Loaded.length });
-						}
+						await forkEntries("p1", "f-self", p1Loaded);
+						assert.equal((await store.load("f-self")).lastSeq, p1Loaded.length);
+						await store.append("f-self", [msg("f-self-own", "self-snap")], { expectSeq: p1Loaded.length });
 						// 5. Multi-segment fork combining p2 and p1 (duplicate "a3" across two sources) via two-level fork.
 						await forkEntries("p2", "f-mid", [
 							p2Entries[0]!,

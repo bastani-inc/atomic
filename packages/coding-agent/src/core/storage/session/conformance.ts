@@ -14,6 +14,7 @@ import {
 	StoreClosedError,
 } from "./errors.js";
 import { readSessionHistory, readSessionHistoryChunks } from "./history-pages.js";
+import { recordedSessionParents } from "./parent-links.js";
 import { SESSION_SUMMARY_TEXT_CHARS } from "./session-summary.js";
 import {
 	SESSION_FORMAT_VERSION,
@@ -1049,26 +1050,156 @@ export function registerSessionStoreConformance(
 				},
 			);
 
-			check("preserves empty values, duplicate entries and absent optional fields", async (store, reload) => {
-				const emptyHeader = { ...header(""), cwd: "", createdAt: "2026-10-15T01:00+01:00" };
-				assert.equal((await store.create(emptyHeader, [])).lastSeq, 0);
-				assert.deepEqual(await store.append("", [], { expectSeq: 0 }), { lastSeq: 0 });
-				store = await reload(store);
-				const [summary] = await collect(store, { cwd: "" });
-				assert.ok(summary);
-				assert.equal(summary.modifiedAt, emptyHeader.createdAt);
-				assert.equal(summary.hasName, false);
-				assert.equal(summary.messageCount, 0);
-				assert.equal(summary.firstMessage, "(no messages)");
-				assert.equal(summary.searchText, "");
-				for (const key of ["parentSessionId", "workflow", "name", "summary", "summarizedThroughId"])
-					assert.equal(Object.hasOwn(summary, key), false);
-				const entry = message("", "");
-				await store.append("", [entry, entry], { expectSeq: 0 });
-				store = await reload(store);
-				assert.deepEqual((await store.load("")).entries, [entry, entry]);
-				assert.equal((await store.replace("", emptyHeader, [], { expectSeq: 2 })).lastSeq, 0);
-			});
+			check(
+				"preserves empty values and absent optional fields when repairing duplicate IDs (#6868)",
+				async (store, reload) => {
+					const emptyHeader = { ...header(""), cwd: "", createdAt: "2026-10-15T01:00+01:00" };
+					assert.equal((await store.create(emptyHeader, [])).lastSeq, 0);
+					assert.deepEqual(await store.append("", [], { expectSeq: 0 }), { lastSeq: 0 });
+					store = await reload(store);
+					const [summary] = await collect(store, { cwd: "" });
+					assert.ok(summary);
+					assert.equal(summary.modifiedAt, emptyHeader.createdAt);
+					assert.equal(summary.hasName, false);
+					assert.equal(summary.messageCount, 0);
+					assert.equal(summary.firstMessage, "(no messages)");
+					assert.equal(summary.searchText, "");
+					for (const key of ["parentSessionId", "workflow", "name", "summary", "summarizedThroughId"])
+						assert.equal(Object.hasOwn(summary, key), false);
+					const entry = message("", "");
+					const written = await store.append("", [entry, entry], { expectSeq: 0 });
+					const repair = written.repaired?.[0];
+					assert.ok(repair?.kind === "entry_id" && repair.entryId === entry.id && repair.newEntryId !== entry.id);
+					store = await reload(store);
+					assert.deepEqual((await store.load("")).entries, [entry, { ...entry, id: repair.newEntryId }]);
+					assert.equal((await store.replace("", emptyHeader, [], { expectSeq: 2 })).lastSeq, 0);
+				},
+			);
+
+			check(
+				"repairs self, forward, missing and other-session parents in every write batch (#6868)",
+				async (store, reload) => {
+					await store.create(header("other"), [message("foreign", "other session")]);
+					const seed = message("root", "known parent");
+					await store.create(header(), [seed]);
+					for (const [index, parentId] of ["bad", "later", "missing", "foreign"].entries()) {
+						const id = `new-${index}`;
+						const rows = [seed, { ...message("bad", "bad parent"), parentId }, message("later", "later row")];
+						const expected = [seed, { ...rows[1], parentId: "root" }, rows[2]];
+						assert.equal((await store.create(header(id), rows)).repaired?.[0]?.kind, "parent");
+						assert.deepEqual((await store.load(id)).entries, expected);
+						assert.equal((await store.append(header().id, rows.slice(1), { expectSeq: 1 })).repaired?.length, 1);
+						assert.deepEqual((await store.load(header().id)).entries, expected);
+						assert.equal(
+							(await store.replace(header().id, header(), rows, { expectSeq: 3 })).repaired?.length,
+							1,
+						);
+						assert.deepEqual((await store.load(header().id)).entries, expected);
+						await store.replace(header().id, header(), [seed], { expectSeq: 3 });
+					}
+					store = await reload(store);
+					assert.deepEqual((await store.load(header().id)).entries, [seed]);
+				},
+			);
+
+			check(
+				"keeps an opaque receipt detached and renames a later row claiming its parent ID (#6868)",
+				async (store, reload) => {
+					const receipt: SessionEntry = {
+						type: "custom",
+						customType: "atomic.tool-output",
+						id: "receipt",
+						parentId: "omitted",
+						timestamp: createdAt,
+						data: { hash: "a".repeat(64) },
+					};
+					await store.create(header(), []);
+					await store.append(header().id, [receipt], { expectSeq: 0 });
+					store = await reload(store);
+					const claimed = message("omitted", "later parent");
+					const renamed = (await store.append(header().id, [claimed], { expectSeq: 1 })).repaired?.[0];
+					assert.ok(renamed?.kind === "entry_id" && renamed.entryId === "omitted");
+					const notReceipt = { ...receipt, id: "false receipt", data: {} };
+					const fixed = await store.append(header().id, [notReceipt], { expectSeq: 2 });
+					assert.equal(fixed.repaired?.[0]?.kind, "parent");
+					const next = { ...message("child", "continues"), parentId: "receipt" };
+					await store.append(header().id, [next], { expectSeq: 3 });
+					assert.deepEqual((await store.load(header().id)).entries, [
+						receipt,
+						{ ...claimed, id: renamed.newEntryId },
+						{ ...notReceipt, parentId: renamed.newEntryId },
+						next,
+					]);
+				},
+			);
+
+			check(
+				"random append batches repair to the recorded-order history without damaged links or duplicate IDs (#6868)",
+				async (store) => {
+					let state = 0x027aba31;
+					const next = (max: number) => {
+						state ^= state << 13;
+						state ^= state >>> 17;
+						state ^= state << 5;
+						return (state >>> 0) % max;
+					};
+					let sessionId = "";
+					let recorded: SessionEntry[] = [];
+					for (let index = 0; index < 48; index++) {
+						if (index % 6 === 0) {
+							sessionId = `random-${index}`;
+							const seedLength = index === 0 ? 0 : 2 + next(16);
+							recorded = Array.from({ length: seedLength }, (_, row) => ({
+								...message(`s-${row}`, "historical row"),
+								parentId: row === 0 || next(3) === 0 ? null : `s-${next(row)}`,
+							}));
+							await store.create(header(sessionId), recorded);
+						}
+						const id = `r-${index}`;
+						const after = `${id}-after`;
+						const historical = recorded.length === 0 ? null : recorded[next(recorded.length)]!.id;
+						const kind = next(6);
+						// Start every existing prefix with a bad link so index zero must use the recorded predecessor.
+						const parentId =
+							index % 6 === 0 ? "not-stored" : [null, historical, id, after, "not-stored", historical][kind]!;
+						const startId = kind === 5 && historical !== null ? historical : id;
+						const rows = [
+							{ ...message(startId, "first"), parentId },
+							{ ...message(after, "second"), parentId: startId },
+						];
+						const seen = new Map(recorded.map((entry) => [entry.id, entry.id]));
+						const result = await store.append(sessionId, rows, { expectSeq: recorded.length });
+						const actual = (await store.load(sessionId)).entries;
+						assert.equal(actual.length, recorded.length + rows.length);
+						assert.deepEqual(actual.slice(0, recorded.length), recorded);
+						assert.deepEqual(
+							recordedSessionParents(actual).parents,
+							recordedSessionParents([...recorded, ...rows]).parents,
+						);
+						const published = new Set(seen.keys());
+						let changes = 0;
+						let previousId = recorded.at(-1)?.id ?? null;
+						for (const [index, raw] of rows.entries()) {
+							const saved = actual[recorded.length + index]!;
+							const parent =
+								raw.parentId === null
+									? null
+									: raw.parentId === raw.id
+										? previousId
+										: (seen.get(raw.parentId) ?? previousId);
+							assert.equal(saved.parentId, parent);
+							assert.equal(saved.id === raw.id, !seen.has(raw.id));
+							assert.ok(!published.has(saved.id));
+							published.add(saved.id);
+							seen.set(raw.id, saved.id);
+							previousId = saved.id;
+							changes += Number(saved.id !== raw.id) + Number(saved.parentId !== raw.parentId);
+						}
+						assert.equal(result.repaired?.length ?? 0, changes);
+						recorded.push(...actual.slice(recorded.length));
+					}
+				},
+			);
 
 			check("rejects invalid structural text atomically with NUL precedence", async (store, reload) => {
 				for (const value of ["bad\u0000text", "bad\ud800text", "\ud800\u0000"]) {

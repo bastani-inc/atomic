@@ -51,15 +51,20 @@ export class StoredTreeView {
 			times = new Map<string, string>();
 		for await (const page of archive.outline())
 			for (const row of page) {
-				if (row.leafMove) continue;
-				view.rows.set(row.id, row);
 				addresses.push({
 					id: row.id,
 					parentId: row.parentId,
 					timestamp: row.timestamp,
 					type: "custom",
-					customType: "tree-address",
+					customType: row.leafMove
+						? "atomic.leaf"
+						: row.toolOutputHash === undefined
+							? "tree-address"
+							: "atomic.tool-output",
+					...(row.toolOutputHash === undefined ? {} : { data: { hash: row.toolOutputHash } }),
 				});
+				if (row.leafMove) continue;
+				view.rows.set(row.id, row);
 				if (row.labelTarget !== undefined) {
 					if (row.label) {
 						view.labels.set(row.labelTarget, { seq: row.seq, short: row.label });

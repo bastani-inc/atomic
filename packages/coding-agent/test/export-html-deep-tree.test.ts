@@ -94,7 +94,7 @@ describe("HTML export deep session tree (pi #11225)", () => {
 		assert.equal(path[depth - 1].id, leafId);
 	});
 
-	it("keeps damaged branches visible and navigable in the exported viewer", async () => {
+	it("reattaches broken links in recorded order in the exported viewer (#6868)", async () => {
 		const timestamp = new Date(0).toISOString();
 		const header = {
 			type: "session",
@@ -124,28 +124,28 @@ describe("HTML export deep session tree (pi #11225)", () => {
 		const roots = viewer.buildTree();
 		assert.deepEqual(
 			Array.from(roots, ({ entry }) => entry.id),
-			["self", "a", "c"],
+			["self"],
 		);
 		const active = viewer.buildActivePathIds("leaf");
-		assert.deepEqual(new Set(active), new Set(["c", "d", "leaf"]));
+		assert.deepEqual(new Set(active), new Set(["self", "a", "b", "c", "d", "leaf"]));
 		const flat = viewer.flattenTree(roots, active);
 		assert.deepEqual(new Set(Array.from(flat, ({ node }) => node.entry.id)), new Set(entries.map(({ id }) => id)));
-		assert.equal(viewer.findNewestLeaf("a"), "b");
+		assert.equal(viewer.findNewestLeaf("a"), "leaf");
 		assert.deepEqual(
 			Array.from(viewer.getPath("self"), ({ id }) => id),
 			["self"],
 		);
 		assert.deepEqual(
 			Array.from(viewer.getPath("b"), ({ id }) => id),
-			["a", "b"],
+			["self", "a", "b"],
 		);
 		assert.deepEqual(
 			Array.from(viewer.getPath("e"), ({ id }) => id),
-			["c", "d", "e"],
+			["self", "a", "b", "c", "d", "e"],
 		);
 		assert.deepEqual(
 			Array.from(viewer.getPath("leaf"), ({ id }) => id),
-			["c", "d", "leaf"],
+			["self", "a", "b", "c", "d", "leaf"],
 		);
 	});
 });

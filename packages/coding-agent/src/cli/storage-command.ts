@@ -35,6 +35,7 @@ import {
 	type StorageSettingsSelection,
 	selectStorage,
 } from "../core/storage/selection.js";
+import { describeSessionParentRepairs } from "../core/storage/session/parent-links.js";
 import type { SessionStore } from "../core/storage/session/types.js";
 import { SESSION_FORMAT_VERSION } from "../core/storage/session/types.js";
 import {
@@ -961,7 +962,9 @@ async function importSessionFiles(
 			}
 			throw caught;
 		}
-		const { added, updated, unchanged } = report.sessions;
+		const { added, updated, unchanged, repaired } = report.sessions;
+		const repairSummary = describeSessionParentRepairs(repaired ?? []);
+		if (repairSummary !== undefined) log(repairSummary);
 		log(
 			`Imported ${plural(added.length + updated.length + unchanged.length, "session")} from ${sessionsTransferDirectory(directory)} (${added.length} added, ${updated.length} updated, ${unchanged.length} already up to date).`,
 		);

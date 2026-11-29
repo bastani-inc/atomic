@@ -19,6 +19,7 @@ import {
 import type { SnapshotBlobStore } from "../../packages/coding-agent/src/core/worktree-snapshot/types.ts";
 import { isWorkspaceConfigError, isWorkspaceSnapshotError } from "../../packages/coding-agent/src/index.ts";
 import { countingDatabase } from "../helpers/counting-database.js";
+import { seedLegacyHistory } from "../helpers/legacy-session-parent-fixture.js";
 import {
 	ageBlobs,
 	checkpointEvent,
@@ -430,7 +431,8 @@ describe("session retention follows every leaf of the session tree (#4245, #4355
 		const first = child(record("old", old!), root);
 		const second = child(record("latest", latest!), first);
 		const orphan = { ...messageEntry("lost its parent"), parentId: "never-written" } as SessionEntry;
-		await sessionOf([root, first, second, orphan]);
+		await seedLegacyHistory(shared.database, "", shared.sessions, "session-1", [root, first, second, orphan]);
+		await ageBlobs(shared.database, blobs().table, DEFAULT_BLOB_GRACE_SECONDS + 10);
 
 		assert.deepEqual((await collect()).deleted, []);
 	});
@@ -445,7 +447,8 @@ describe("session retention follows every leaf of the session tree (#4245, #4355
 			id: first.id,
 			parentId: root.id,
 		} as SessionEntry;
-		await sessionOf([root, first, second, twin]);
+		await seedLegacyHistory(shared.database, "", shared.sessions, "session-1", [root, first, second, twin]);
+		await ageBlobs(shared.database, blobs().table, DEFAULT_BLOB_GRACE_SECONDS + 10);
 
 		assert.deepEqual((await collect()).deleted, []);
 	});

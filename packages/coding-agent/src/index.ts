@@ -1042,6 +1042,13 @@ export {
 } from "./core/skills.ts";
 export { createSyntheticSourceInfo } from "./core/source-info.ts";
 export {
+	SessionDuplicateEntryError,
+	type SessionHistoryWarning,
+	type SessionImportResult,
+	SessionInvalidParentError,
+	type SessionParentRepair,
+} from "./core/storage/session/parent-links.js";
+export {
 	type ConfiguredSecretRedactorOptions,
 	configuredSecretRedactor,
 } from "./core/storage/sqlite-facade.js";

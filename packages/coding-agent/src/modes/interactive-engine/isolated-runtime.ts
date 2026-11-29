@@ -30,6 +30,7 @@ import { type SessionEntry, SessionManager } from "../../core/session-manager.ts
 import { serializeSessionMutation } from "../../core/session-mutation-queue.ts";
 import { retryStatusUpdate, type SessionRetryStatus } from "../../core/session-retry-status.js";
 import type { MemorySessionStore } from "../../core/storage/session/memory-session-store.js";
+import type { SessionImportResult } from "../../core/storage/session/parent-links.js";
 import {
 	type OversizedSessionEntry,
 	SESSION_HISTORY_SCAN_ENTRIES,
@@ -1499,17 +1500,17 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 		}
 	}
 
-	override async importFromJsonl(inputPath: string, cwdOverride?: string): Promise<{ cancelled: boolean }> {
+	override async importFromJsonl(inputPath: string, cwdOverride?: string): Promise<SessionImportResult> {
 		const settledBefore = this.settledEngineSession;
 		this.hostSwitchInFlight += 1;
 		try {
-			const result = await this.client.requestInternal<{ cancelled: boolean; notices?: readonly RpcResumeNotice[] }>(
-				{
-					type: "import_session",
-					inputPath,
-					cwdOverride,
-				},
-			);
+			const result = await this.client.requestInternal<
+				SessionImportResult & { notices?: readonly RpcResumeNotice[] }
+			>({
+				type: "import_session",
+				inputPath,
+				cwdOverride,
+			});
 			if (result.cancelled) return { cancelled: true };
 			this.discardHeldHostEvents();
 			this.queueResumeNotices(result.notices ?? []);
@@ -1535,7 +1536,7 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 				this.advanceHostMirrorOrder(settled.generation, settled.seq);
 			}
 			await this.initializeFromEngine();
-			return { cancelled: false };
+			return { cancelled: false, ...(result.repaired === undefined ? {} : { repaired: result.repaired }) };
 		} finally {
 			this.hostSwitchInFlight -= 1;
 			if (!this.disposed && this.hostSwitchInFlight === 0 && this.hasPendingMirrorSync()) {

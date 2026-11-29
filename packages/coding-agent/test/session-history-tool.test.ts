@@ -224,7 +224,7 @@ describe("session_history tool (#5250)", () => {
 		assert.ok(!secondSearchPage.includes("foreign-session"), secondSearchPage);
 
 		const longSearchEntries = Array.from({ length: 500 }, (_, i) =>
-			userEntry(`ls-${i}`, i < 2 || i === 480 ? `entry-${i + 1} far-needle` : `entry-${i + 1} filler`, i),
+			userEntry(`e-${i}`, i < 2 || i === 480 ? `entry-${i + 1} far-needle` : `entry-${i + 1} filler`, i),
 		);
 		const { router: longSearchRouter } = await createStoreWithSession("s-long-search", longSearchEntries, {
 			rows: 10,

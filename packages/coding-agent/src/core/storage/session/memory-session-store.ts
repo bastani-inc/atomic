@@ -22,15 +22,22 @@ import {
 } from "./errors.js";
 import { registerForkScope } from "./fork-store-scope.js";
 import { readSessionHistoryChunks } from "./history-pages.js";
-import { LaterSessionParents } from "./parent-links.js";
+import {
+	LaterSessionParents,
+	newSessionEntryPositions,
+	pairedForkEntry,
+	repairAppendedSessionParents,
+	repairedWriteResult,
+	repairSessionParentWrites,
+	SessionParentRepairer,
+	validateSessionParentWrites,
+} from "./parent-links.js";
 import {
 	childCatalogCut,
 	foldSessionResume,
-	foreignResumeIds,
 	isSessionResumeIndex,
 	latestCompactionOf,
 	readEarlierCompletionIntents,
-	resumeIndexNeedsRefold,
 	type SessionResumeIndex,
 	selectedPagePlan,
 	selectResumeLeaf,
@@ -122,6 +129,8 @@ interface StoredSession {
 	entries: Uint8Array[];
 	summaryState: SessionSummaryState;
 	lastSeq: number;
+	entryPositions: Map<string, number>;
+	detachedParents: Map<string, string>;
 	/** The directory its file is in, from the first release that wrote one. */
 	directory: SessionHistoryDirectory | undefined;
 	/** Its file's number in `directory`; each release that writes gives it a new file. */
@@ -374,9 +383,10 @@ export class MemorySessionStore implements SessionStore {
 		validateSessionHeader(header);
 		validateSessionEntries(entries);
 		if (this.records.has(header.id)) throw new SessionExistsError(header.id);
-		const record = this.encodeSession(header, entries);
+		const prepared = repairSessionParentWrites(header.id, entries);
+		const record = this.encodeSession(header, prepared.entries);
 		this.records.set(header.id, record);
-		return { lastSeq: entries.length, epoch: record.index.epoch };
+		return { lastSeq: entries.length, epoch: record.index.epoch, ...repairedWriteResult(prepared) };
 	}
 
 	async createFork(
@@ -401,7 +411,14 @@ export class MemorySessionStore implements SessionStore {
 				});
 			const blobs = new Map<string, Uint8Array>();
 			const remainingBlobs = new Set<string>();
-			for await (const row of entries.read(source.store, async (id) => (await lookup(id)) !== undefined)) {
+			const repairer = new SessionParentRepairer(header.id);
+			for await (const original of entries.read(source.store, async (id) => (await lookup(id)) !== undefined)) {
+				const row = pairedForkEntry(
+					original,
+					repairer.repair(original.entry, record.lastSeq + 1, original.parentRecordedLater),
+				);
+				const parents = this.validateParents(record, [row.entry]);
+				this.noteParents(record, [row.entry], parents);
 				const encoded = await encodedForkRow(source.store, row);
 				const bytes = new Uint8Array(encoded.size);
 				let at = 0;
@@ -434,12 +451,34 @@ export class MemorySessionStore implements SessionStore {
 			if (this.records.has(header.id)) throw new SessionExistsError(header.id);
 			if (blobs.size) this.blobs.set(header.id, blobs);
 			this.records.set(header.id, record);
-			return { lastSeq: record.lastSeq, epoch: record.index.epoch, remainingBlobs: [...remainingBlobs] };
+			return {
+				lastSeq: record.lastSeq,
+				epoch: record.index.epoch,
+				remainingBlobs: [...remainingBlobs],
+				...(repairer.repaired.length ? { repaired: repairer.repaired } : {}),
+			};
 		}
 		this.assertOpen();
 		validateSessionHeader(header);
 		validateSessionEntries(entries);
 		if (this.records.has(header.id)) throw new SessionExistsError(header.id);
+		const prepared = repairSessionParentWrites(header.id, entries);
+		if (prepared.repaired.length > 0) {
+			const copied = await this.createFork(
+				header,
+				{
+					async *read() {
+						for (const [index, entry] of entries.entries())
+							yield pairedForkEntry(
+								{ entry, reference: source.receipts.get(entry.id) },
+								prepared.entries[index]!,
+							);
+					},
+				},
+				source,
+			);
+			return copied && { ...copied, ...repairedWriteResult(prepared) };
+		}
 		const record = this.encodeSession(header, entries);
 		const projected = record.entries[0]!;
 		const chunks: Uint8Array[] = [];
@@ -493,16 +532,44 @@ export class MemorySessionStore implements SessionStore {
 		sessionId: string,
 		entries: readonly SessionEntry[],
 		options: SessionWriteOptions,
-	): Promise<{ readonly lastSeq: number }> {
+	): Promise<SessionWriteResult> {
 		const record = this.forWrite(sessionId, options);
 		validateSessionEntries(entries);
 		if (entries.length === 0) return { lastSeq: record.lastSeq };
-		const index = this.appendedIndex(record, entries);
-		const encoded = this.encodeEntries(entries);
+		const prepared = repairAppendedSessionParents(sessionId, entries, {
+			lastSeq: record.lastSeq,
+			lastEntryId: record.index.lastId,
+			seqOf: (id) => record.entryPositions.get(id),
+			detachedParents: record.detachedParents,
+		});
+		const actual = prepared.entries;
+		const parents = this.validateParents(record, actual);
+		const index = this.appendedIndex(record, actual);
+		const encoded = this.encodeEntries(actual);
 		this.appendEncoded(record, encoded);
+		this.noteParents(record, actual, parents, record.lastSeq - actual.length);
 		record.index = index;
-		record.summaryState = applySessionSummaryEntries(record.summaryState, entries).state;
-		return { lastSeq: record.lastSeq };
+		record.summaryState = applySessionSummaryEntries(record.summaryState, actual).state;
+		return { lastSeq: record.lastSeq, ...repairedWriteResult(prepared) };
+	}
+
+	private validateParents(record: StoredSession, entries: readonly SessionEntry[]) {
+		return validateSessionParentWrites(
+			entries,
+			record.lastSeq,
+			(id) => record.entryPositions.get(id),
+			record.detachedParents,
+		);
+	}
+
+	private noteParents(
+		record: StoredSession,
+		entries: readonly SessionEntry[],
+		parents: ReadonlyMap<string, string> | undefined,
+		after = record.lastSeq,
+	) {
+		for (const [index, { id }] of entries.entries()) record.entryPositions.set(id, after + index + 1);
+		if (parents) for (const [id, child] of parents) record.detachedParents.set(id, child);
 	}
 
 	private appendEncoded(record: StoredSession, encoded: { bytes: Uint8Array; lengths: readonly number[] }) {
@@ -527,6 +594,8 @@ export class MemorySessionStore implements SessionStore {
 		copy.records.set(id, {
 			...record,
 			index: independent ? { ...record.index, epoch: crypto.randomUUID() } : record.index,
+			entryPositions: new Map(record.entryPositions),
+			detachedParents: new Map(record.detachedParents),
 			entries: [...record.entries],
 		});
 		return copy;
@@ -709,7 +778,9 @@ export class MemorySessionStore implements SessionStore {
 			throw new Error("Incomplete unsaved engine history");
 		const page = parseEntries(bytes);
 		if (page.length !== p.lengths.length) throw new Error("Incomplete unsaved engine history");
+		const parents = this.validateParents(r, page);
 		const index = this.appendedIndex(r, page);
+		this.noteParents(r, page, parents);
 		if (r.starts.length !== r.lastSeq) r.starts = r.starts.slice(0, r.lastSeq);
 		r.entries.push(bytes);
 		let pos = r.lastSeq ? r.totalBytes + 1 : 0;
@@ -742,8 +813,10 @@ export class MemorySessionStore implements SessionStore {
 		const result = project.finish();
 		if (at !== size || !result) throw new Error("Incomplete private mirror entry");
 		const entry = result.entry;
+		const parents = this.validateParents(record, [entry]);
 		const index = this.appendedIndex(record, [entry]);
 		this.appendEncoded(record, { bytes, lengths: [size] });
+		this.noteParents(record, [entry], parents, seq - 1);
 		record.index = result.toolCalls
 			? { ...index, totals: { ...index.totals, toolCalls: index.totals.toolCalls + result.toolCalls } }
 			: index;
@@ -761,17 +834,7 @@ export class MemorySessionStore implements SessionStore {
 	}
 
 	private appendedIndex(record: StoredSession, entries: readonly SessionEntry[]): SessionResumeIndex {
-		const previous = record.index;
-		if (resumeIndexNeedsRefold(previous, entries)) return foldSessionResume(previous, entries);
-		const seqs = new Map<string, number>();
-		let unresolved = false;
-		for (const id of foreignResumeIds(previous, entries)) {
-			const seq = record.spilling === undefined ? heldSeqOf(record, id) : undefined;
-			if (seq !== undefined) seqs.set(id, seq);
-			else if (record.spilling !== undefined || record.directory !== undefined) unresolved = true;
-		}
-		const index = foldSessionResume(previous, entries, (id) => seqs.get(id));
-		return unresolved ? { ...index, needsBranchRebuild: true } : index;
+		return foldSessionResume(record.index, entries, (id) => record.entryPositions.get(id));
 	}
 
 	private async resumeIndex(sessionId: string, record: StoredSession): Promise<SessionResumeIndex | undefined> {
@@ -833,10 +896,11 @@ export class MemorySessionStore implements SessionStore {
 		validateSessionHeader(header);
 		validateSessionEntries(entries);
 		if (header.id !== sessionId) throw new SessionIdMismatchError(sessionId, header.id);
-		const record = this.encodeSession(header, entries);
+		const prepared = repairSessionParentWrites(sessionId, entries);
+		const record = this.encodeSession(header, prepared.entries);
 		this.records.set(sessionId, record);
 		await this.removeSpillFile(sessionId, previous);
-		return { lastSeq: entries.length, epoch: record.index.epoch };
+		return { lastSeq: entries.length, epoch: record.index.epoch, ...repairedWriteResult(prepared) };
 	}
 
 	async updateHeader(header: SessionRecordHeader, options: SessionWriteOptions): Promise<SessionWriteResult> {
@@ -1008,7 +1072,10 @@ export class MemorySessionStore implements SessionStore {
 				(start, n) => this.bytesOf(sessionId, held, start, start + n),
 			);
 			try {
-				const { index, leaf } = await locateFork(captured, entryId, metadata);
+				const { index, leaf } = await locateFork(captured, entryId, metadata, (id, through) => {
+					const seq = record.entryPositions.get(id);
+					return seq !== undefined && seq <= through ? seq : undefined;
+				});
 				const window = await indexedForkWindow(
 					decodeHeader(record),
 					index,
@@ -1710,6 +1777,7 @@ export class MemorySessionStore implements SessionStore {
 	}
 
 	private encodeSession(header: SessionRecordHeader, entries: readonly SessionEntry[]): StoredSession {
+		const detachedParents = validateSessionParentWrites(entries) ?? new Map<string, string>();
 		const headerBytes = this.encode(() => JSON.stringify(header));
 		const encoded = entries.length === 0 ? undefined : this.encodeEntries(entries);
 		const starts: number[] = [];
@@ -1723,6 +1791,8 @@ export class MemorySessionStore implements SessionStore {
 			entries: encoded === undefined ? [] : [encoded.bytes],
 			summaryState: applySessionSummaryEntries(undefined, entries).state,
 			lastSeq: entries.length,
+			entryPositions: newSessionEntryPositions(entries),
+			detachedParents,
 			directory: undefined,
 			file: 0,
 			spilledBytes: 0,
@@ -1981,18 +2051,3 @@ function verifyBlock(held: HeldBytes, sessionId: string, bytes: Uint8Array, bloc
 }
 
 const nativeLoad = registerArchiveLoad(MemorySessionStore.prototype.load);
-
-function heldSeqOf(record: StoredSession, entryId: string): number | undefined {
-	if (record.index.lastId === entryId) return record.index.seq;
-	const heldStart = record.directory === undefined ? 0 : record.spilledBytes + 1;
-	const needle = Buffer.from(`"id":${JSON.stringify(entryId)}`);
-	for (let seq = record.lastSeq; seq >= 1; seq--) {
-		const start = record.starts[seq - 1] as number;
-		if (start < heldStart) return undefined;
-		const end = seq < record.lastSeq ? (record.starts[seq] as number) - 1 : record.totalBytes;
-		const bytes = Buffer.from(heldSlice(record.entries, start - heldStart, end - heldStart));
-		if (bytes.indexOf(needle) === -1) continue;
-		if ((parseEntries(bytes)[0] as SessionEntry | undefined)?.id === entryId) return seq;
-	}
-	return undefined;
-}
