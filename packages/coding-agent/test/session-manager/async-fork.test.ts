@@ -42,6 +42,9 @@ test("streamed forks retain history and can append without replacing it (#3577)"
 		};
 		const content = `${JSON.stringify(header)}\n${JSON.stringify(entry)}`;
 		await writeFile(source, content);
+		// The first JSONL store open checks file creation times on macOS. Do that before measuring fork I/O.
+		const probe = await JsonlSessionStore.open(dir, { exactDirectory: true, scanExisting: false });
+		await probe.close();
 		const syncCalls = [
 			"existsSync",
 			"statSync",
