@@ -276,7 +276,10 @@ export class AssistantMessageComponent extends Container {
 				new ToolBlock({ status: "stopped", title: "Interrupted", meta, outputPad: this.outputPad }),
 			);
 		} else if (message.stopReason === "error") {
-			const limitCode = extractOpenAiSubscriptionLimitCode(message);
+			const limitCode =
+				message.api === "openai-responses" && message.provider !== "openai-api"
+					? extractOpenAiSubscriptionLimitCode(message)
+					: undefined;
 			const limit = limitCode ? normalizeOpenAiLimitReached(limitCode) : undefined;
 			if (limit) {
 				if (!isProxy(this) && noticeRules.get(Object.getPrototypeOf(this))?.(message)) return;

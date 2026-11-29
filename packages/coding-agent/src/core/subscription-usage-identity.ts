@@ -69,18 +69,25 @@ export function usageAccountKey(kind: UsageProvider, credential: Credential): st
  * same-account aliases), and falls back to an in-memory credential digest when opaque without a login UUID.
  */
 export function openAiDirectLocalAccountKey(token: string, credential?: Credential): string {
-	if (credential) {
-		const canonical = usageAccountKey("openai-direct", credential);
+	const matchingCredential = credential && usageCredentialToken(credential) === token ? credential : undefined;
+	if (matchingCredential) {
+		const canonical = usageAccountKey("openai-direct", matchingCredential);
 		if (canonical) return canonical;
 	}
 	const subject = chatGptSubject(token);
 	if (subject) {
 		const workspace =
 			codexAccountId(token) ??
-			(credential?.type === "oauth" && typeof credential.accountId === "string" ? credential.accountId : undefined);
+			(matchingCredential?.type === "oauth" && typeof matchingCredential.accountId === "string"
+				? matchingCredential.accountId
+				: undefined);
 		return createHash("sha256")
 			.update(JSON.stringify(["openai-direct", "account", workspace, subject]))
 			.digest("hex");
 	}
+	return createHash("sha256").update(`openai-direct\0${token}`).digest("hex");
+}
+
+export function openAiDirectOpaqueTokenKey(token: string): string {
 	return createHash("sha256").update(`openai-direct\0${token}`).digest("hex");
 }

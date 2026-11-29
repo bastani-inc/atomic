@@ -174,6 +174,7 @@ export class UsageSelector implements Component {
 		try {
 			const rows = await this.options.list();
 			if (revision !== this.revision) return;
+			if (refresh) this.watermarks.clear();
 			const nextProviders = new Set(rows.map((row) => row.provider));
 			for (const provider of this.watermarks.keys()) {
 				if (!nextProviders.has(provider)) this.watermarks.delete(provider);
@@ -182,7 +183,10 @@ export class UsageSelector implements Component {
 			this.rows.clear();
 			for (const row of rows) {
 				const prior = previous.get(row.provider);
-				this.rows.set(row.provider, row.status === "loading" && prior && hasVisibleUsage(prior) ? prior : row);
+				this.rows.set(
+					row.provider,
+					!refresh && row.status === "loading" && prior && hasVisibleUsage(prior) ? prior : row,
+				);
 				const ms = rowObservedMs(row);
 				if (ms !== undefined)
 					this.watermarks.set(row.provider, Math.max(this.watermarks.get(row.provider) ?? 0, ms));
@@ -214,14 +218,13 @@ export class UsageSelector implements Component {
 		const incomingVisible = hasVisibleUsage(row);
 		const currentVisible = hasVisibleUsage(current);
 		const isConfirmedClear =
-			row.status === "unavailable" && row.reason === "not_observed" && incomingMs !== undefined;
+			incomingMs !== undefined &&
+			((row.status === "unavailable" && row.reason === "not_observed") ||
+				(row.status === "ready" && !incomingVisible));
 		if (fromPoll && !incomingVisible && !isConfirmedClear) return;
 		if (watermark !== undefined) {
-			if (incomingMs === undefined) {
-				if (currentVisible || fromPoll) return;
-			} else if (incomingMs < watermark) {
-				return;
-			}
+			if (incomingMs === undefined) return;
+			if (incomingMs < watermark) return;
 		} else if (currentVisible && !incomingVisible && !isConfirmedClear) {
 			return;
 		}

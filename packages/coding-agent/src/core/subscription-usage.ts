@@ -25,7 +25,12 @@ import {
 	type UsageIssue,
 	type UsageUnavailable,
 } from "./subscription-usage-endpoints.js";
-import { openAiDirectLocalAccountKey, readUsageAccountKey, type UsageProvider } from "./subscription-usage-identity.js";
+import {
+	openAiDirectLocalAccountKey,
+	openAiDirectOpaqueTokenKey,
+	readUsageAccountKey,
+	type UsageProvider,
+} from "./subscription-usage-identity.js";
 import {
 	observedOpenAiDirectUsage,
 	observedSubscriptionUsage,
@@ -183,7 +188,9 @@ function accountTypeFromContext(
 	const account = { provider, name: registered?.name ?? provider, current: false };
 	const subscription =
 		status.configured &&
-		(claudeToken || apiTokenSubscription || (oauth && registered?.auth.oauth?.isSubscription === true));
+		(claudeToken ||
+			apiTokenSubscription ||
+			(oauth && (registered?.auth.oauth?.isSubscription === true || isTokenUsageKind(kind))));
 	if (status.configured && (oauth || claudeToken || apiTokenSubscription)) {
 		if (kind) return { account, subscription, kind, status };
 		return { account, subscription, reason: "unsupported", status };
@@ -269,8 +276,17 @@ interface CacheEntry {
 	persisted: boolean;
 }
 
-const cache = new Map<string, CacheEntry>();
+const runtimeCaches = new WeakMap<ModelRuntime, Map<string, CacheEntry>>();
 const RETAIN_CACHE_MS = 15 * 60_000;
+
+function cacheForRuntime(runtime: ModelRuntime): Map<string, CacheEntry> {
+	let map = runtimeCaches.get(runtime);
+	if (!map) {
+		map = new Map<string, CacheEntry>();
+		runtimeCaches.set(runtime, map);
+	}
+	return map;
+}
 
 export async function loadAccountUsage(
 	runtime: ModelRuntime,
@@ -315,10 +331,13 @@ async function resolveAccountUsage(
 	}
 	const initialIsOAuth =
 		credential?.type === "oauth" || (status.source === "stored" && initialContext.storedType === "oauth");
-	const storageKind: UsageProvider =
-		isTokenUsageKind(kind) && !initialIsOAuth
-			? (resolveTokenUsageEndpointKind(kind, initialBaseUrl, process.env) ?? kind)
-			: kind;
+	const storageKind: UsageProvider = isTokenUsageKind(kind)
+		? initialIsOAuth
+			? kind === "zai" || kind === "zai-cn"
+				? (resolveTokenUsageEndpointKind(kind, initialBaseUrl, process.env) ?? kind)
+				: kind
+			: (resolveTokenUsageEndpointKind(kind, initialBaseUrl, process.env) ?? kind)
+		: kind;
 	const persistable = isPersistableLogin(storageKind, initialContext);
 	const initialKeyMatch = persistable ? keyMatchForCredential(storageKind, credential) : undefined;
 	const store = options.store ?? usageObservationStore(runtime);
@@ -330,7 +349,11 @@ async function resolveAccountUsage(
 		store && persistable
 			? attempt(async (signal) => {
 					const key = await runtime[readUsageAccountKey](provider, storageKind, signal, initialKeyMatch);
-					return key ? { key, observation: await store.read(key) } : undefined;
+					if (!key) return undefined;
+					const observation = await store.read(key);
+					const stamped = (await runtime[readSubscriptionUsageContext](provider, signal)).rawCredential
+						?.usageObservationId;
+					return { key, observation, stamped };
 				})
 			: undefined;
 	let token =
@@ -341,20 +364,21 @@ async function resolveAccountUsage(
 				: kind === "claude" && !initialContext.hasConfiguredApiKey
 					? process.env.ANTHROPIC_OAUTH_TOKEN
 					: undefined;
-	if (kind === "openai-direct" && !token) {
-		const direct = await attempt((signal) => runtime[readSubscriptionCredential](provider, signal));
-		if (direct?.type === "oauth") token = direct.access;
-	}
 	const offline = isOfflineModeEnabled();
 	let suppressStored = false;
 	let fetched: { observedAt: number; result: UsageFetchResult } | undefined;
+	let pinnedObservationId = credential?.usageObservationId;
 
 	const bindingStillValid = async (expectedKind: UsageProvider): Promise<{ valid: boolean; refused: boolean }> => {
 		const latest = await runtime[readSubscriptionUsageContext](provider, contextSignal);
+		const pinnedInitial =
+			credential && pinnedObservationId && !credential.usageObservationId
+				? { ...credential, usageObservationId: pinnedObservationId }
+				: credential;
 		if (
 			latest.authGeneration !== initialContext.authGeneration ||
 			latest.isRuntimeOverride !== initialContext.isRuntimeOverride ||
-			didTokenUsageCredentialSwitch(credential, latest.rawCredential)
+			didTokenUsageCredentialSwitch(pinnedInitial, latest.rawCredential)
 		) {
 			return { valid: false, refused: false };
 		}
@@ -372,6 +396,11 @@ async function resolveAccountUsage(
 				if (kind === "kimi" && !isKimiCodingUsageHostAllowed(currentBaseUrl)) {
 					return { valid: false, refused: true };
 				}
+				if (kind === "zai" || kind === "zai-cn") {
+					const resolvedKind = resolveTokenUsageEndpointKind(kind, currentBaseUrl, process.env);
+					if (!resolvedKind) return { valid: false, refused: true };
+					if (resolvedKind !== expectedKind) return { valid: false, refused: false };
+				}
 			} else {
 				const resolvedKind = resolveTokenUsageEndpointKind(kind, currentBaseUrl, process.env);
 				if (!resolvedKind) return { valid: false, refused: true };
@@ -381,6 +410,7 @@ async function resolveAccountUsage(
 		return { valid: true, refused: false };
 	};
 
+	const cache = cacheForRuntime(runtime);
 	if (!options.observedOnly && !offline && kind !== "openai-direct") {
 		try {
 			fetched = await withProviderTimeout(
@@ -468,12 +498,21 @@ async function resolveAccountUsage(
 					if (!token)
 						return { observedAt: Date.now(), result: { status: "unavailable", reason: "sign_in_again" } };
 					signal.throwIfAborted();
-					const storageIdentity =
-						requestPersistable && fromStorage
-							? (await fromStorage)?.key
-							: requestPersistable
-								? credential?.usageObservationId
-								: undefined;
+					const storageInfo = requestPersistable && fromStorage ? await fromStorage : undefined;
+					if (storageInfo?.stamped && !pinnedObservationId) {
+						pinnedObservationId = storageInfo.stamped;
+						writeMatch = { ...writeMatch, usageObservationId: storageInfo.stamped };
+					}
+					const preDispatch = await bindingStillValid(fetchKind);
+					if (preDispatch.refused) {
+						suppressStored = true;
+						return { observedAt: Date.now(), result: { status: "unavailable", reason: "no_subscription" } };
+					}
+					if (!preDispatch.valid) {
+						suppressStored = true;
+						return { observedAt: Date.now(), result: { status: "unavailable", reason: "sign_in_again" } };
+					}
+					const storageIdentity = storageInfo?.key ?? pinnedObservationId;
 					const loginScope = requestPersistable
 						? `stored:${initialContext.authGeneration}:${storageIdentity ?? "unstamped"}`
 						: `ephemeral:${status.source ?? "unknown"}:${initialContext.authGeneration}`;
@@ -514,7 +553,10 @@ async function resolveAccountUsage(
 									? currentSnapshot.accountId
 									: undefined))
 							: undefined;
-					const secrets = loginSecrets(resolvedCredential ?? credential, token);
+					const secrets = [
+						...loginSecrets(resolvedCredential ?? credential, token),
+						...loginSecrets(currentSnapshot, token),
+					];
 					const result = await fetchSubscriptionUsage(fetchKind, token, accountId, signal, options.fetch, secrets);
 					const observedAt = Date.now();
 					if (!signal.aborted) {
@@ -543,6 +585,7 @@ async function resolveAccountUsage(
 	}
 
 	const storageRead = suppressStored ? undefined : await fromStorage;
+	if (storageRead?.stamped && !pinnedObservationId) pinnedObservationId = storageRead.stamped;
 	options.signal?.throwIfAborted();
 	const postBinding = await bindingStillValid(storageKind);
 	if (postBinding.refused) {
@@ -551,9 +594,17 @@ async function resolveAccountUsage(
 	const shared = postBinding.valid && !suppressStored ? storageRead?.observation : undefined;
 
 	if (kind === "openai-direct") {
-		const directKey = token && postBinding.valid ? openAiDirectLocalAccountKey(token, credential) : undefined;
-		if (shared && directKey) reconcileOpenAiDirectUsage(directKey, shared);
-		const local = directKey ? observedOpenAiDirectUsage(directKey) : undefined;
+		const latestCred =
+			credential && pinnedObservationId && !credential.usageObservationId
+				? { ...credential, usageObservationId: pinnedObservationId }
+				: credential;
+		const directKey = token && postBinding.valid ? openAiDirectLocalAccountKey(token, latestCred) : undefined;
+		const opaqueFallback = token && postBinding.valid ? openAiDirectOpaqueTokenKey(token) : undefined;
+		if (shared && directKey) {
+			reconcileOpenAiDirectUsage(directKey, shared);
+			if (opaqueFallback && opaqueFallback !== directKey) reconcileOpenAiDirectUsage(opaqueFallback, shared);
+		}
+		const local = directKey ? observedOpenAiDirectUsage(directKey, opaqueFallback) : undefined;
 		const winner =
 			shared && (!local || shared.observedAt >= local.observedAt)
 				? { source: "stored" as const, data: shared }
@@ -590,8 +641,16 @@ async function resolveAccountUsage(
 		};
 	}
 
-	const local =
-		!token || !postBinding.valid ? undefined : observedSubscriptionUsage(subscriptionCredentialKey(kind, token));
+	if (!postBinding.valid) {
+		return {
+			...account,
+			status: "unavailable",
+			reason: "not_observed",
+			message: usageReason.not_observed,
+		};
+	}
+
+	const local = !token ? undefined : observedSubscriptionUsage(subscriptionCredentialKey(kind, token));
 	const result = fetched?.result ?? {
 		status: "unavailable" as const,
 		reason: options.observedOnly ? ("not_observed" as const) : ("offline" as const),

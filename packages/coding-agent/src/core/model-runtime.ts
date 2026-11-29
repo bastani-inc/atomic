@@ -945,11 +945,15 @@ export class ModelRuntime implements Models {
 		const rawCredential = await this.credentials.readRaw(normalized, { signal });
 		const providerConfig = this.config.getProvider(normalized);
 		const extensionConfig = this.extensionProviders.get(normalized);
+		const aliasOf = extensionConfig?.aliasOf ? normalizeProviderId(extensionConfig.aliasOf) : undefined;
+		const aliasBaseUrl = aliasOf
+			? (this.extensionProviders.get(aliasOf)?.baseUrl ?? this.config.getProvider(aliasOf)?.baseUrl)
+			: undefined;
 		return {
 			rawCredential,
 			isRuntimeOverride,
 			hasConfiguredApiKey: configuredApiKey(providerConfig, extensionConfig) !== undefined,
-			configuredBaseUrl: extensionConfig?.baseUrl ?? providerConfig?.baseUrl,
+			configuredBaseUrl: extensionConfig?.baseUrl ?? providerConfig?.baseUrl ?? aliasBaseUrl,
 			authGeneration: this.usageAuthGenerations.get(normalized) ?? 0,
 			storedType: rawCredential?.type ?? this.snapshot.storedCredentialTypes.get(normalized),
 		};

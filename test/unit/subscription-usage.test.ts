@@ -1529,3 +1529,82 @@ test("remembers OpenAI ChatGPT subscription_sharing_usage_limit_exceeded, keeps 
 		},
 	);
 });
+
+test("hardens Z.AI distinct tuples, marked envelopes without code, Kimi formatted secrets, and scheme-less host URLs", async () => {
+	const blockedFetch = vi.fn<typeof fetch>().mockRejectedValue(new Error("must not call official endpoint"));
+	vi.stubEnv("GITHUB_SERVER_URL", "github.com");
+	try {
+		const runtime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory({
+				"github-copilot": { type: "api_key", key: "github_pat_schemeless_private" },
+			}),
+			modelsPath: null,
+			allowModelNetwork: false,
+		});
+		const res = await loadAccountUsage(runtime, "github-copilot", undefined, { fetch: blockedFetch, maxAgeMs: 0 });
+		assert(res.status === "unavailable" && res.reason === "no_subscription");
+		assert.equal(blockedFetch.mock.calls.length, 0);
+	} finally {
+		vi.unstubAllEnvs();
+	}
+
+	let step = 0;
+	await fakeUsageServer(
+		(_request, response) => {
+			step++;
+			if (step === 1) {
+				response.end(
+					JSON.stringify({
+						success: true,
+						data: { limits: [{ type: "TOKENS_LIMIT", unit: 3, number: 5, percentage: 17 }] },
+					}),
+				);
+			} else if (step === 2) {
+				response.end(
+					JSON.stringify({
+						code: 200,
+						success: true,
+						data: {
+							limits: [
+								{ type: "TOKENS_LIMIT", unit: 5, number: 1, percentage: 17 },
+								{ type: "TOKENS_LIMIT", unit: 5, number: 2, percentage: 41 },
+							],
+						},
+					}),
+				);
+			} else {
+				response.end(
+					JSON.stringify({
+						usage: { limit: 100, used: 10 },
+						user: { membership: { level: "LEVEL_fake_login_secret" } },
+					}),
+				);
+			}
+		},
+		async (fetcher) => {
+			assert.deepEqual(await fetchSubscriptionUsage("zai", "k", undefined, AbortSignal.timeout(5_000), fetcher), {
+				status: "failed",
+				reason: "http_error",
+			});
+			const distinct = await fetchSubscriptionUsage("zai", "k", undefined, AbortSignal.timeout(5_000), fetcher);
+			assert(distinct.status === "ready");
+			assert.deepEqual(
+				distinct.windows.map((w) => [w.label, w.usedPercent]),
+				[
+					["Monthly tokens (5/1)", 17],
+					["Monthly tokens (5/2)", 41],
+				],
+			);
+			const kimi = await fetchSubscriptionUsage(
+				"kimi",
+				"kimi-access",
+				undefined,
+				AbortSignal.timeout(5_000),
+				fetcher,
+				["fake_login_secret"],
+			);
+			assert(kimi.status === "ready");
+			assert.equal(kimi.plan, undefined);
+		},
+	);
+});

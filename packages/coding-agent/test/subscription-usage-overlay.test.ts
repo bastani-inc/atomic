@@ -1090,6 +1090,29 @@ test("UsageSelector hides Manage usage shortcut for workplace-only limits and As
 			personalCard.render(100).join("\n").includes("\x1b]8;;https://chatgpt.com/settings/usage\x1b\\"),
 			true,
 		);
+
+		const unrelatedCard = new AssistantMessageComponent({
+			role: "assistant",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-6",
+			content: [],
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "error",
+			errorMessage: "subscription_sharing_usage_limit_exceeded quoted by another provider",
+			timestamp: Date.now(),
+		});
+		assert.doesNotMatch(
+			stripTerminalSequences(unrelatedCard.render(100).join("\n")),
+			/ChatGPT · Usage limit reached/,
+		);
 	} finally {
 		view.dispose();
 		resetCapabilitiesCache();

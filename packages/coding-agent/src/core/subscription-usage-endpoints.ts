@@ -104,10 +104,15 @@ function displayName(value: unknown, secrets: readonly string[]): string | undef
 	const name = value.trim();
 	if (!/^[\p{L}\p{N}][\p{L}\p{N} _().+-]{0,47}$/u.test(name)) return undefined;
 	const lower = name.toLowerCase();
+	const normalized = lower.replaceAll("_", " ");
 	for (const secret of secrets) {
 		const trimmed = secret.trim();
 		if (!trimmed) continue;
-		if (name.includes(trimmed) || lower.includes(trimmed.toLowerCase())) return undefined;
+		const secretLower = trimmed.toLowerCase();
+		const secretNormalized = secretLower.replaceAll("_", " ");
+		if (name.includes(trimmed) || lower.includes(secretLower) || normalized.includes(secretNormalized)) {
+			return undefined;
+		}
 	}
 	return name;
 }
@@ -340,8 +345,14 @@ function fromKimi(payload: Record<string, unknown>, secrets: readonly string[]):
 		windows.push(...kimiWindow(object(data.totalQuota ?? data.total_quota), "Monthly"));
 	}
 	const rawLevel = object(object(data.user)?.membership)?.level;
+	const levelSafe =
+		typeof rawLevel === "string" &&
+		!secrets.some((secret) => {
+			const trimmed = secret.trim();
+			return Boolean(trimmed) && rawLevel.toLowerCase().includes(trimmed.toLowerCase());
+		});
 	const plan =
-		typeof rawLevel === "string"
+		typeof rawLevel === "string" && levelSafe
 			? displayName(
 					rawLevel
 						.replace(/^LEVEL_/i, "")
@@ -405,7 +416,7 @@ function zaiEnvelopeError(
 	if (!hasEnvelope) return undefined;
 	const rawCode = payload.code;
 	const code = number(rawCode);
-	const codeOk = rawCode === undefined ? payload.success === true : typeof rawCode === "number" && rawCode === 200;
+	const codeOk = typeof rawCode === "number" && rawCode === 200;
 	if (payload.success === false || !codeOk) {
 		if (code === 401 || code === 1000 || code === 1001 || code === 1002) {
 			return { status: "unavailable", reason: "sign_in_again" };
@@ -445,16 +456,22 @@ function fromZai(payload: Record<string, unknown>, secrets: readonly string[]): 
 	for (const entry of parsed) {
 		baseLabelCounts.set(entry.meta.label, (baseLabelCounts.get(entry.meta.label) ?? 0) + 1);
 	}
-	const windows: UsageWindow[] = [];
-	const seenLabels = new Set<string>();
-	for (const entry of parsed) {
+	const typedLabels = parsed.map((entry) => {
 		let label = entry.meta.label;
 		if ((baseLabelCounts.get(label) ?? 0) > 1) {
 			if (entry.meta.kind === "credits" && label !== "Credits") label = `${label} credits`;
 			else if (entry.meta.kind === "tokens" && label !== "Tokens") label = `${label} tokens`;
-			else if (entry.unit !== undefined || entry.count !== undefined) {
-				label = `${label} (${entry.unit ?? "?"}/${entry.count ?? "?"})`;
-			}
+		}
+		return label;
+	});
+	const typedCounts = new Map<string, number>();
+	for (const label of typedLabels) typedCounts.set(label, (typedCounts.get(label) ?? 0) + 1);
+	const windows: UsageWindow[] = [];
+	const seenLabels = new Set<string>();
+	for (const [index, entry] of parsed.entries()) {
+		let label = typedLabels[index]!;
+		if ((typedCounts.get(label) ?? 0) > 1 && (entry.unit !== undefined || entry.count !== undefined)) {
+			label = `${label} (${entry.unit ?? "?"}/${entry.count ?? "?"})`;
 		}
 		if (seenLabels.has(label)) continue;
 		seenLabels.add(label);

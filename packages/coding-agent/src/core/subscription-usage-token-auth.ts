@@ -33,9 +33,9 @@ export function isStaticStoredApiKey(key: string | undefined): key is string {
 }
 
 function parseStrictHttpsUrl(value: string, rootOnly: boolean): URL | undefined {
+	if (!/^https:\/\//i.test(value)) return undefined;
 	try {
-		const normalized = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value) || value.startsWith("//") ? value : `https://${value}`;
-		const url = new URL(normalized);
+		const url = new URL(value);
 		if (url.protocol !== "https:" || url.port !== "" || url.username !== "" || url.password !== "") return undefined;
 		if (url.search !== "" || url.hash !== "") return undefined;
 		if (rootOnly && url.pathname !== "/") return undefined;
@@ -134,13 +134,16 @@ export function didTokenUsageCredentialSwitch(
 ): boolean {
 	if (!initial) return false;
 	if (!latest || latest.type !== initial.type) return true;
+	if (initial.usageObservationId && latest.usageObservationId !== initial.usageObservationId) return true;
 	if (initial.type === "api_key" && latest.type === "api_key") {
-		const resolved = initial.key === undefined ? undefined : resolveStaticConfigValue(initial.key);
-		if (resolved === undefined) return true;
-		return resolved !== latest.key;
+		if (initial.key === latest.key) return false;
+		const initialResolved = initial.key === undefined ? undefined : resolveStaticConfigValue(initial.key);
+		if (initialResolved === undefined) return true;
+		const latestResolved =
+			latest.key === undefined ? undefined : (resolveStaticConfigValue(latest.key) ?? latest.key);
+		return initialResolved !== latestResolved;
 	}
 	if (initial.type === "oauth" && latest.type === "oauth") {
-		if (initial.usageObservationId && latest.usageObservationId !== initial.usageObservationId) return true;
 		if (initial.enterpriseUrl !== latest.enterpriseUrl) return true;
 		if (initial.refresh !== latest.refresh) return true;
 		return false;
@@ -169,7 +172,7 @@ export function isTokenUsageLocallyUnavailable(input: {
 			return false;
 		}
 		if (kind === "kimi") return !isKimiCodingUsageHostAllowed(baseUrl);
-		return false;
+		return resolveZaiUsageEndpointKind(kind, baseUrl) === undefined;
 	}
 	if (resolveTokenUsageEndpointKind(kind, baseUrl, env) === undefined) return true;
 	if (kind === "copilot") {
@@ -209,6 +212,13 @@ export function resolveTokenUsageAuth(input: {
 		}
 		if (kind === "kimi" && !isKimiCodingUsageHostAllowed(baseUrl)) {
 			return { kind: "unavailable", reason: "no_subscription", suppressStored: true };
+		}
+		if (kind === "zai" || kind === "zai-cn") {
+			const endpointKind = resolveZaiUsageEndpointKind(kind, baseUrl);
+			if (!endpointKind) return { kind: "unavailable", reason: "no_subscription", suppressStored: true };
+			const access = credential.access.trim();
+			if (!access) return { kind: "unavailable", reason: "sign_in_again", suppressStored: false };
+			return { kind: "ready", endpointKind, token: access, identityToken: credential.access };
 		}
 		const access = credential.access.trim();
 		if (!access) return { kind: "unavailable", reason: "sign_in_again", suppressStored: false };

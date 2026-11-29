@@ -118,13 +118,15 @@ export function openAiDirectUsageObserver(
 	return {
 		headers(headers: Record<string, string>): void {
 			if (settled) return;
+			// Reset per HTTP response so an internal retry (such as service-tier fallback) cannot leak rejected headers.
+			bufferedWindows = undefined;
+			bufferedRateLimitHeaders = undefined;
 			const windows = usageWindowsFromHeaders("codex", headers);
 			if (windows.length) {
 				bufferedWindows = windows;
-				bufferedRateLimitHeaders = undefined;
 				return;
 			}
-			if (!bufferedWindows && requestRateLimitsFromHeaders(headers, Date.now()).length) {
+			if (requestRateLimitsFromHeaders(headers, Date.now()).length) {
 				bufferedRateLimitHeaders = { ...headers };
 			}
 		},
@@ -140,6 +142,7 @@ export function openAiDirectUsageObserver(
 			onError(message: AssistantMessage): void {
 				if (settled) return;
 				settled = true;
+				if (message.stopReason === "aborted") return;
 				const code = extractOpenAiSubscriptionLimitCode(message);
 				if (!code) return;
 				const limitReached = normalizeOpenAiLimitReached(code);
@@ -164,16 +167,21 @@ export function openAiDirectUsageObserver(
 	};
 }
 
-/** Reconcile a newer shared-store observation into local high-water memory so later read timeouts never roll back. */
+/** Reconcile a newer or equal-ms shared-store observation into local high-water memory so later read timeouts never roll back. */
 export function reconcileOpenAiDirectUsage(accountKey: string, observation: StoredUsage): void {
 	const existing = directObservations.get(accountKey);
-	if (!existing || observation.observedAt > existing.observedAt) {
+	if (!existing || observation.observedAt >= existing.observedAt) {
 		record(directObservations, accountKey, observation);
 	}
 }
 
-export function observedOpenAiDirectUsage(accountKey: string): StoredUsage | undefined {
-	return directObservations.get(accountKey);
+export function observedOpenAiDirectUsage(accountKey: string, fallbackKey?: string): StoredUsage | undefined {
+	const primary = directObservations.get(accountKey);
+	if (!fallbackKey || fallbackKey === accountKey) return primary;
+	const fallback = directObservations.get(fallbackKey);
+	if (!primary) return fallback;
+	if (!fallback) return primary;
+	return primary.observedAt >= fallback.observedAt ? primary : fallback;
 }
 
 export function observedSubscriptionUsage(key: string): StoredUsage | undefined {

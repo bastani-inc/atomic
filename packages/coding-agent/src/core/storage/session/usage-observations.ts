@@ -85,15 +85,18 @@ export class UsageObservationStore {
 	/** Only a normalized observation and its non-secret account key leave this process. */
 	async write(key: string, { observedAt, details }: StoredUsage): Promise<void> {
 		await this.initialize();
+		const sanitizedLimit = normalizeOpenAiLimitReached(details.limitReached);
+		const { limitReached: _rawLimit, ...restDetails } = details;
+		const cleanDetails: UsageDetails = {
+			...restDetails,
+			...(sanitizedLimit ? { limitReached: sanitizedLimit } : {}),
+		};
 		const sql = `INSERT INTO ${this.table} (account_key, observed_at, details) VALUES (?, ?, ?)
 			ON CONFLICT (account_key) DO UPDATE SET
-				observed_at = CASE
-					WHEN excluded.observed_at > ${this.table}.observed_at THEN excluded.observed_at
-					ELSE ${this.table}.observed_at + 1
-				END,
+				observed_at = excluded.observed_at,
 				details = excluded.details
 			WHERE excluded.observed_at >= ${this.table}.observed_at`;
-		const params = [key, observedAt, JSON.stringify(details)];
+		const params = [key, observedAt, JSON.stringify(cleanDetails)];
 		if (this.database.batch) await this.database.batch([{ sql, params }], { lockWaitMs: WRITE_LOCK_WAIT_MS });
 		else
 			await this.database.transaction((tx) => tx.run(sql, ...params), {
