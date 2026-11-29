@@ -148,6 +148,7 @@ export function runIntercomFixture<T>(heavySource: string, scriptBody: string): 
 			"detachable-calls.ts",
 			"released-reply-format.ts",
 			"intercom-utils.ts",
+			"message-display.ts",
 			"group.ts",
 			"hosted-session-timeout-error.ts",
 			"ask-wait.ts",
