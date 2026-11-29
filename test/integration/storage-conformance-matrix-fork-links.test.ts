@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "vitest";
+import { buildSessionTree } from "../../packages/coding-agent/src/core/session-manager-history.ts";
 import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
 import type { SqliteDatabase, SqliteRow } from "../../packages/coding-agent/src/core/storage/database.js";
 import { dialectOf } from "../../packages/coding-agent/src/core/storage/dialect.js";
@@ -216,6 +217,27 @@ async function hasDuplicates(database: SqliteDatabase, prefix: string): Promise<
 for (const backend of storageBackends.filter((backend) => backend.name in SEEDS)) {
 	const name = backend.skipReason === undefined ? backend.name : `${backend.name} (skipped: ${backend.skipReason})`;
 	describe.skipIf(backend.skipReason !== undefined)(`the snapshot index's links on ${name} (#6560)`, () => {
+		test("keeps legacy rows with no parent field as independent roots (#6868)", () =>
+			withScope(backend, async (database, prefix) => {
+				const store = await SqlSessionStore.open(database, { prefix });
+				try {
+					const roots = Array.from({ length: 600 }, (_, index) => {
+						const { parentId: _parent, ...record } = messageEntry(`root-${index}`, null);
+						return { ...record, id: `root-${index}` } as SessionEntry;
+					});
+					await seedLegacyHistory(database, prefix, store, "unindexed", roots);
+					const { entries } = await store.load("unindexed");
+					const tree = buildSessionTree([...entries], new Map(), new Map());
+					assert.equal(tree.length, 600);
+					assert.deepEqual(
+						tree.map(({ entry }) => entry.id),
+						roots.map(({ id }) => id),
+					);
+				} finally {
+					await store.close();
+				}
+			}));
+
 		test("forks an unindexed historical branch through broken links (#6868)", () =>
 			withScope(backend, async (database, prefix) => {
 				const store = await SqlSessionStore.open(database, { prefix });

@@ -4,7 +4,7 @@ import type { SessionForkRow } from "./types.js";
 
 type EntryLink = {
 	readonly id: string;
-	readonly parentId: string | null;
+	readonly parentId?: string | null;
 	readonly type?: string;
 	readonly customType?: string;
 	readonly data?: unknown;
@@ -16,7 +16,8 @@ export function parentLinkDisposition(
 	parentWasEarlier: boolean,
 	parentIsKnown: boolean,
 ): "root" | "earlier" | "detached" | "broken" {
-	if (entry.parentId === null) return "root";
+	// A historical row saved without a parent field, just like an explicit null, starts a root.
+	if (entry.parentId == null) return "root";
 	if (entry.parentId === entry.id) return "broken";
 	if (parentWasEarlier) return "earlier";
 	return !parentIsKnown && isDetachedReceipt(entry) ? "detached" : "broken";
@@ -117,6 +118,11 @@ export function newSessionEntryPositions(entries: readonly SessionEntry[], after
 const noEntry = (_id: string): number | undefined => undefined;
 const noDetachedParents: ReadonlyMap<string, string> = new Map();
 
+function assertWriteParent(parentId: string | null): void {
+	if (parentId !== null && typeof parentId !== "string")
+		throw new TypeError("Session entry parentId must be a string or null.");
+}
+
 /** Check a batch against its session's recorded cut, returning only the newly reserved IDs. */
 export function validateSessionParentWrites(
 	entries: readonly SessionEntry[],
@@ -133,6 +139,7 @@ export function validateSessionParentWrites(
 	let reserved: Map<string, string> | undefined;
 	for (const [index, entry] of entries.entries()) {
 		const { id, parentId } = entry;
+		assertWriteParent(parentId);
 		if (parentId === null) continue;
 		const parent = positions.get(parentId) ?? seqOf(parentId);
 		const error = invalidSessionParent(entry, after + index + 1, parent);
@@ -157,7 +164,7 @@ export class SessionParentIndex {
 	note({ id, parentId }: EntryLink, seq: number, previous?: ReadonlyMap<string, number>): void {
 		this.detached.delete(id);
 		this.positions.set(id, seq);
-		if (parentId !== null && !this.positions.has(parentId) && !previous?.has(parentId))
+		if (parentId != null && !this.positions.has(parentId) && !previous?.has(parentId))
 			this.detached.set(parentId, id);
 	}
 }
@@ -198,6 +205,7 @@ export class SessionParentRepairer {
 
 	repair<T extends SessionEntry>(entry: T, seq: number, parentRecordedLater?: true): T {
 		let { id, parentId } = entry;
+		assertWriteParent(parentId);
 		if (this.inUse(id)) {
 			for (let attempt = 0; ; attempt++) {
 				// Deterministic so importing the same historical file twice still identifies the same entries.
@@ -346,9 +354,9 @@ export function recordedSessionParents(entries: readonly EntryLink[]): {
 	const parents: number[] = [];
 	for (const [index, entry] of entries.entries()) {
 		const { id, parentId } = entry;
-		const earlier = parentId === null ? undefined : positions.get(parentId);
+		const earlier = parentId == null ? undefined : positions.get(parentId);
 		let known = earlier !== undefined;
-		if (!known && parentId !== null && isDetachedReceipt(entry)) {
+		if (!known && parentId != null && isDetachedReceipt(entry)) {
 			allPositions ??= sessionEntryPositions(entries);
 			known = allPositions.has(parentId);
 		}
@@ -376,7 +384,7 @@ export function sessionParent<T extends EntryLink>(
 ): T | undefined {
 	const child = positionOf(entry.id);
 	if (child === undefined) return undefined;
-	const parent = entry.parentId === null ? undefined : getEntry(entry.parentId);
+	const parent = entry.parentId == null ? undefined : getEntry(entry.parentId);
 	const disposition = parentLinkDisposition(
 		entry,
 		parent !== undefined && isEarlierSessionEntry(positionOf(parent.id), child),

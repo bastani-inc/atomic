@@ -414,7 +414,7 @@ export function buildSessionIndex(fileEntries: readonly FileEntry[]): SessionInd
 	const last = leafId === null ? undefined : byId.get(leafId);
 	if (last && isLeafMoveEntry(last))
 		leafId =
-			last.parentId === null
+			last.parentId == null
 				? null
 				: last.parentId !== last.id && byId.has(last.parentId)
 					? last.parentId
@@ -437,6 +437,9 @@ export function getBranchPath(
 	positions?: ReadonlyMap<string, number>,
 ): SessionEntry[] {
 	if (fromId == null) return [];
+	const first = byId.get(fromId);
+	if (first === undefined) return [];
+	if (first.parentId == null && !links?.has(first.id)) return [first];
 	const order = positions ?? sessionEntryPositions(byId.values());
 	let byPosition: Map<number, SessionEntry> | undefined;
 	const entryAt = (seq: number) => {
@@ -452,7 +455,7 @@ export function getBranchPath(
 	};
 	return [
 		...walkSessionParents(
-			byId.get(fromId),
+			first,
 			(id) => byId.get(id),
 			(id) => order.get(id),
 			links,

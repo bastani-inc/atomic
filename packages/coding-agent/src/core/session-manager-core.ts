@@ -2408,7 +2408,7 @@ export class SessionManager {
 	/** @internal The effective parent for a "before this entry" navigation or fork, even off the held branch. */
 	async readParentId(entry: SessionEntry): Promise<string | null> {
 		const { parentId } = entry;
-		if (parentId === null) return null;
+		if (parentId == null) return null;
 		if (this.hasFullHistory()) return this.getBranch(entry.id).at(-2)?.id ?? null;
 		const [parent, child] = await Promise.all([this.findEntrySeq(parentId), this.findEntrySeq(entry.id)]);
 		if (child === undefined || child <= 1) return null;
@@ -3349,7 +3349,7 @@ export class SessionManager {
 		const path = this.getBranch().map((entry, index, branch) => {
 			const parentId =
 				branch[index - 1]?.id ??
-				(entry.parentId !== null && isDetachedReceipt(entry) && !this.entrySeqs.has(entry.parentId)
+				(entry.parentId != null && isDetachedReceipt(entry) && !this.entrySeqs.has(entry.parentId)
 					? entry.parentId
 					: null);
 			return parentId === entry.parentId ? entry : { ...entry, parentId };
