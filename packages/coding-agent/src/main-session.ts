@@ -31,7 +31,7 @@ import { withHistoryLoadObserver } from "./core/session-history-progress.js";
 import { ownedSessionManagerStores } from "./core/session-lifecycle-work.ts";
 import { assertValidSessionId, SessionManager } from "./core/session-manager.ts";
 import { classifiedWorkflowMetadata } from "./core/session-manager-classification.ts";
-import { createSessionId } from "./core/session-manager-validation.js";
+import { createSessionId } from "./core/session-manager-validation.ts";
 import { assertSessionNotOpenElsewhere } from "./core/session-open-markers.js";
 import {
 	resolveSessionStore,

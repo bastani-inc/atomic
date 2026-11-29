@@ -2,7 +2,7 @@ import { dirname } from "node:path";
 import type { ThinkingLevel } from "@bastani/atomic-agent-core";
 import { type AuthInteraction, drainPendingOAuthRotations, OAUTH_SHUTDOWN_DRAIN_MS } from "@bastani/atomic-ai";
 import { type Api, type Model, modelsAreEqual } from "@bastani/atomic-ai/compat";
-import { interactiveEngineStartupEnv } from "../utils/interactive-engine-env.js";
+import { interactiveEngineStartupEnv } from "../utils/interactive-engine-env.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { AgentRehydrateError, isLocalOnlySessionStorage } from "./agent-rehydrate-errors.ts";
 import type { AgentSession } from "./agent-session.js";
@@ -53,7 +53,7 @@ import {
 	trackSessionWork,
 } from "./session-lifecycle-work.ts";
 import { SessionEntryError, SessionManager } from "./session-manager.ts";
-import { createSessionId } from "./session-manager-validation.js";
+import { createSessionId } from "./session-manager-validation.ts";
 import { type StorageFailureCause, StorageRollbackError } from "./storage/errors.js";
 import { JsonlSessionStore } from "./storage/session/jsonl-session-store.js";
 import type { SessionStore } from "./storage/session/types.js";

@@ -4,7 +4,7 @@ import { isResumeFailure } from "../../core/resume/failure.ts";
 import { acquireLiveSessionClaim } from "../../core/session-claims.js";
 import type { SessionInfo } from "../../core/session-manager.ts";
 import { SessionAlreadyOpenError } from "../../core/session-manager-errors.js";
-import { createSessionId } from "../../core/session-manager-validation.js";
+import { createSessionId } from "../../core/session-manager-validation.ts";
 import { worktreeRestoreNotices } from "../../core/session-worktree-snapshots.ts";
 import { canonicalizePathAsync } from "../../utils/paths.ts";
 import { loadOnDemand } from "../../utils/updated-install.ts";

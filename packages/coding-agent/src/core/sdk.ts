@@ -99,7 +99,7 @@ import {
 } from "./session-lifecycle-work.ts";
 import { SessionManager } from "./session-manager.ts";
 import { physicalForkHeader } from "./session-manager-core.ts";
-import { createSessionId } from "./session-manager-validation.js";
+import { createSessionId } from "./session-manager-validation.ts";
 import { prepareSessionOpenMarkers } from "./session-open-markers.js";
 import { registerStartupRollback, rollbackStartup } from "./session-startup-rollback.ts";
 import { resolveSessionStore } from "./session-storage.js";
