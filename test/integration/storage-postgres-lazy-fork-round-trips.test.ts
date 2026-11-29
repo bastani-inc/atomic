@@ -10,6 +10,7 @@ import {
 	SESSION_TABLES,
 	SqlSessionStore,
 } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
+import { SESSION_HISTORY_PAGE_BYTES } from "../../packages/coding-agent/src/core/storage/session/types.js";
 import { postgresSkipReason, withPostgresDatabase } from "../helpers/postgres-database.js";
 import { countRoundTrips as countingRoundTrips } from "../helpers/postgres-round-trips.js";
 import { gate, instrumented, within } from "./storage-conformance-matrix-fork-staging-helpers.js";
@@ -200,6 +201,49 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL round trips of for
 			}
 		});
 	});
+	test("reads sparse archive pages in one round trip, including across shared fork history", async () => {
+		await withPostgresDatabase(async ({ open }) => {
+			const store = await SqlSessionStore.open(await open());
+			try {
+				const saved = entries("parent", 7);
+				saved[3] = {
+					...saved[3]!,
+					type: "message",
+					message: { role: "user", content: "a".repeat(SESSION_HISTORY_PAGE_BYTES), timestamp: 1 },
+				};
+				await store.create(header("parent"), saved);
+				const cut = await clone(store, "parent", "child");
+				assert.ok(cut?.epoch);
+				await store.readSelectedPage("child", [2], cut.epoch); // Open the reader connection before counting.
+				const trips = countRoundTrips();
+				const forward = await store.readSelectedPage("child", [1, 3, 4, 7], cut.epoch);
+				const forwardTrips = trips.take();
+				const backward = await store.readSelectedPage("child", [1, 3, 4, 7], cut.epoch, { backward: true });
+				const backwardTrips = trips.take();
+				const oversized = await store.readSelectedPage("child", [1, 3, 4], cut.epoch, { backward: true });
+				const referenceTrips = trips.take();
+				trips.restore();
+				assert.deepEqual(forward.items, [
+					{ seq: 1, entry: saved[0] },
+					{ seq: 3, entry: saved[2] },
+				]);
+				assert.deepEqual(backward.items, [{ seq: 7, entry: saved[6] }]);
+				assert.deepEqual(oversized.items, [
+					{
+						kind: "oversized",
+						seq: 4,
+						bytes: Buffer.byteLength(JSON.stringify(saved[3])),
+						sessionId: "child",
+						epoch: cut.epoch,
+					},
+				]);
+				assert.deepEqual([forwardTrips, backwardTrips, referenceTrips], [1, 1, 1]);
+			} finally {
+				await store.close();
+			}
+		});
+	});
+
 	test("a parent's append does not wait for a fork that shares its history, and the fork keeps the history it locked (#6560)", async () => {
 		await withPostgresDatabase(async ({ open }) => {
 			const held = gate();
