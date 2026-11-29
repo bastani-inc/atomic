@@ -1,13 +1,13 @@
 import { type Component, Container, Text, truncateToWidth } from "@bastani/atomic-tui";
 import type { ToolDefinition } from "../../core/extensions/types.ts";
 import { getTextOutput, replaceTabs, str } from "../../core/tools/render-utils.ts";
-import { keyHintIfBound } from "../../modes/interactive/components/keybinding-hints.js";
 import {
 	collapseToolBlockLines,
 	TOOL_BLOCK_LIMITS,
 	ToolBlock,
 	ToolBlockGroup,
 	ToolBlockRecords,
+	toolBlockExpandHint,
 } from "../../modes/interactive/components/tool-block.ts";
 import {
 	builtinToolBlockPresentation,
@@ -107,6 +107,7 @@ export const codemodeRenderers: Pick<
 	renderResult(result, options, theme, context) {
 		const records: Component[] = [];
 		const code = str(context.args?.code);
+		const calls = result.details?.calls ?? [];
 		if (options.expanded && code) {
 			const state = context.state as CodemodeRenderState;
 			state.scriptHighlighter ??= new CodeHighlighter();
@@ -117,20 +118,17 @@ export const codemodeRenderers: Pick<
 					0,
 				),
 			);
+		} else if (!options.expanded && calls.length <= NESTED_CALL_LIMIT && (code || calls.some((call) => call.args))) {
+			const hint = toolBlockExpandHint();
+			if (hint) records.push(new Text(hint, 0, 0));
 		}
-		const calls = result.details?.calls ?? [];
 		if (calls.length) {
 			const shown = options.expanded ? calls : calls.slice(-NESTED_CALL_LIMIT);
 			const nested = new Container();
 			if (shown.length < calls.length) {
-				const binding = keyHintIfBound("app.tools.expand", "to expand");
-				nested.addChild(
-					new Text(
-						theme.fg("dim", `… +${calls.length - shown.length} earlier calls${binding ? ` (${binding})` : ""}`),
-						0,
-						0,
-					),
-				);
+				const hint = toolBlockExpandHint();
+				const omitted = theme.fg("dim", `… +${calls.length - shown.length} earlier calls`);
+				nested.addChild(new Text(hint ? `${omitted} ${hint}` : omitted, 0, 0));
 			}
 			nested.addChild(
 				new ToolBlockGroup(shown.map((call) => nestedCall(call, theme, options.expanded, context.cwd))),

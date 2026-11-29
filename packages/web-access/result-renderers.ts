@@ -3,6 +3,7 @@ import {
 	TOOL_BLOCK_LIMITS,
 	type ToolDefinition,
 	terminalDisplayText,
+	toolBlockExpandHint,
 } from "@bastani/atomic";
 import { Text } from "@bastani/atomic-tui";
 
@@ -174,6 +175,11 @@ function parseSources(
 	return sources;
 }
 
+function summaryWithDisclosure(summary: string, hidden: boolean): string {
+	const hint = hidden ? toolBlockExpandHint() : "";
+	return hint ? `${summary} ${hint}` : summary;
+}
+
 export const renderWebSearchResult = ((result, { expanded, isPartial }, theme) => {
 	const details = result.details as WebSearchResultDetails | undefined;
 
@@ -206,10 +212,6 @@ export const renderWebSearchResult = ((result, { expanded, isPartial }, theme) =
 				? `${theme.fg("toolOutput", source.title)}${theme.fg("dim", ` · ${source.host}`)}`
 				: theme.fg("toolOutput", source.title),
 		);
-		if (!expanded) {
-			const collapsed = collapseToolBlockLines(sourceRows, TOOL_BLOCK_LIMITS.web, false);
-			return new Text([summaryLine, ...collapsed].join("\n"), 0, 0);
-		}
 		const extraLines = rawText
 			.split("\n")
 			.map((line) => line.trimEnd())
@@ -222,6 +224,11 @@ export const renderWebSearchResult = ((result, { expanded, isPartial }, theme) =
 					!/^https?:\/\/\S+$/.test(line.trim()),
 			)
 			.map((line) => theme.fg("toolOutput", line));
+		if (!expanded) {
+			const collapsed = collapseToolBlockLines(sourceRows, TOOL_BLOCK_LIMITS.web, false);
+			const hiddenAnswer = sourceRows.length <= TOOL_BLOCK_LIMITS.web && extraLines.length > 0;
+			return new Text([summaryWithDisclosure(summaryLine, hiddenAnswer), ...collapsed].join("\n"), 0, 0);
+		}
 		return new Text([summaryLine, ...sourceRows, ...extraLines].join("\n"), 0, 0);
 	}
 
@@ -248,9 +255,9 @@ export const renderCodeSearchResult: ToolResultRenderer = (result, { expanded },
 	const summary =
 		theme.fg("text", "DeepWiki answer returned") +
 		theme.fg("dim", ` · ~${details?.maxTokens ?? 5000} tokens max`);
-	if (!expanded) return new Text(summary, 0, 0);
-
 	const textContent = firstTextContent(result);
+	if (!expanded) return new Text(summaryWithDisclosure(summary, Boolean(textContent.trim())), 0, 0);
+
 	const lines = textContent
 		.split("\n")
 		.filter((line) => line.trim() !== "")
@@ -288,7 +295,7 @@ export const renderFetchContentResult: ToolResultRenderer = (result, { expanded,
 
 	const summaryLine = `${theme.fg("text", `Fetched ${theme.bold(formatByteSize(bytes))}`)}${theme.fg("dim", ` · ${format}`)}`;
 	if (!expanded) {
-		return new Text(summaryLine, 0, 0);
+		return new Text(summaryWithDisclosure(summaryLine, /[^\n]/u.test(rawText)), 0, 0);
 	}
 
 	const bodyLines = rawText
@@ -315,11 +322,10 @@ export const renderGetSearchContentResult: ToolResultRenderer = (result, { expan
 		statusLine = `${theme.fg("text", `Fetched ${theme.bold(formatByteSize(bytes))}`)}${theme.fg("dim", " · markdown")}`;
 	}
 
-	if (!expanded) {
-		return new Text(statusLine, 0, 0);
-	}
-
 	const textContent = firstTextContent(result);
+	if (!expanded) {
+		return new Text(summaryWithDisclosure(statusLine, /[^\n]/u.test(textContent)), 0, 0);
+	}
 	const lines = textContent
 		.replace(/\n+$/, "")
 		.split("\n")

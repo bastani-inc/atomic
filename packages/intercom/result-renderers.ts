@@ -3,7 +3,9 @@ import {
 	type Theme,
 	TOOL_BLOCK_LIMITS,
 	ToolBlock,
+	toolBlockExpandHint,
 	ToolBlockMarkdown,
+	toolBlockPreviewLine,
 	ToolBlockRecords,
 	type ToolDefinition,
 } from "@bastani/atomic";
@@ -26,6 +28,7 @@ interface IntercomCallArgs {
 	readonly askId?: unknown;
 	readonly replyTo?: unknown;
 	readonly message?: unknown;
+	readonly delivery?: unknown;
 	readonly attachments?: unknown;
 }
 
@@ -140,6 +143,7 @@ function createCollapsibleMarkdownComponent(
 	heading: string | undefined,
 	bodyText: string,
 	expanded: boolean,
+	hasMoreDetails = false,
 ): Component {
 	const markdown = new ToolBlockMarkdown(terminalSafeText(bodyText));
 	return {
@@ -148,11 +152,20 @@ function createCollapsibleMarkdownComponent(
 		},
 		render(width: number): string[] {
 			const rendered = markdown.render(width);
-			const bodyLines =
-				expanded || rendered.length <= 4
-					? rendered
-					: collapseToolBlockLines(rendered, TOOL_BLOCK_LIMITS.inbound, false);
-			return heading ? [heading, ...bodyLines] : bodyLines;
+			const truncated = !expanded && rendered.length > TOOL_BLOCK_LIMITS.inbound + 1;
+			const bodyLines = truncated ? collapseToolBlockLines(rendered, TOOL_BLOCK_LIMITS.inbound, false) : rendered;
+			const hint = !expanded && !truncated && hasMoreDetails ? toolBlockExpandHint() : "";
+			const lines = heading ? [heading, ...bodyLines] : bodyLines;
+			return hint ? [...lines, hint] : lines;
+		},
+	};
+}
+
+function previewRecord(text: string, hasDetails: boolean): Component {
+	return {
+		invalidate() {},
+		render(width) {
+			return [toolBlockPreviewLine(text, width, hasDetails)];
 		},
 	};
 }
@@ -217,13 +230,10 @@ function formatListRecord(
 	const rows = (peers.length > 0 ? peers : sessionEntries).map(
 		(entry) => `${entry.name} ${theme.fg("dim", `· ${entry.status}`)}`,
 	);
+	if (!expanded) return previewRecord(summary, rows.length > 0);
 	return {
-		invalidate(): void {},
-		render(): string[] {
-			const visibleRows =
-				expanded || rows.length <= 1 ? rows : collapseToolBlockLines(rows, 1, false);
-			return [summary, ...visibleRows];
-		},
+		invalidate() {},
+		render: () => [summary, ...rows],
 	};
 }
 
@@ -343,12 +353,23 @@ export const renderIntercomResult: ToolResultRenderer = (result, { isPartial, ex
 	if (attachmentMeta) meta.push(attachmentMeta);
 
 	const records: (string | Component)[] = [];
+	const message = typeof input.message === "string" ? terminalSafeText(input.message) : "";
+	const messagePreview = message.trim().replaceAll("\t", " ");
+	const delivery = typeof input.delivery === "string" ? terminalSafeLabel(input.delivery).trim() : "";
+	const messageId = typeof details?.messageId === "string" ? terminalSafeLabel(details.messageId).trim() : "";
+	const askId = action === "ask" && typeof details?.askId === "string" ? terminalSafeLabel(details.askId).trim() : "";
+	const visibleSessionCount = action === "status" ? /^Active visible sessions: (\d+)$/m.exec(rawText)?.[1] : undefined;
+	const previewOutcome = (outcome: string, hasMore = false): Component => {
+		const text = messagePreview ? `${outcome} · ${messagePreview}` : outcome;
+		const styled = text.split("\n").map((line) => theme.fg(failed ? "error" : "toolOutput", line)).join("\n");
+		return previewRecord(styled, hasMore || Boolean(delivery || messageId || askId));
+	};
 
 	if (failed) {
 		const errorDetail = isRefusal
 			? `Refused · ${extractRefusalReason(rawText, details)}`
 			: terminalSafeText(rawText.trim() || "Failed").replace(/^Failed:\s*/i, "");
-		records.push(new Text(theme.fg("error", errorDetail), 0, 0));
+		records.push(expanded ? new Text(theme.fg("error", errorDetail), 0, 0) : previewOutcome(errorDetail));
 	} else if (Array.isArray(details?.recipients) && details.recipients.length > 0) {
 		const summary = formatPatternRecipientsSummary(details.recipients);
 		if (expanded) {
@@ -360,24 +381,25 @@ export const renderIntercomResult: ToolResultRenderer = (result, { isPartial, ex
 			);
 			records.push(new Text([summary, ...recipientRows].map((line) => theme.fg("toolOutput", line)).join("\n"), 0, 0));
 		} else {
-			records.push(summary);
+			records.push(previewOutcome(summary, true));
 		}
 	} else if (details?.pending === true) {
-		records.push("Asked · reply will arrive as a message");
+		const summary = "Asked · reply will arrive as a message";
+		records.push(expanded ? summary : previewOutcome(summary));
 	} else if (details?.queued === true) {
-		const queuedLines = terminalSafeText(rawText.trim())
-			.replace(/^(?:Message|Reply) queued for /i, "Queued for ")
-			.split("\n");
-		records.push(
-			queuedLines.length <= 1
-				? (queuedLines[0] || `Queued for ${inferredTarget ?? "recipient"}`)
-				: new Text(queuedLines.map((line) => theme.fg("toolOutput", line)).join("\n"), 0, 0),
-		);
+		const queuedText = terminalSafeText(rawText.trim()).replace(/^(?:Message|Reply) queued for /i, "Queued for ");
+		const firstLine = queuedText.split("\n", 1)[0] || `Queued for ${inferredTarget ?? "recipient"}`;
+		records.push(expanded ? queuedText || firstLine : previewOutcome(firstLine, queuedText.includes("\n")));
 	} else if (details?.replied === true || /^\*\*Reply from ([^\n*]+):\*\*\n/i.test(rawText)) {
 		const replyMatch = rawText.match(/^\*\*Reply from ([^\n*]+):\*\*\n([\s\S]*)$/i);
 		const peer = terminalSafeLabel(replyMatch?.[1]?.trim() || inferredTarget || "peer");
 		const replyBody = replyMatch?.[2] ?? rawText;
-		records.push(createCollapsibleMarkdownComponent(theme.fg("toolOutput", `Reply from ${peer}`), replyBody, expanded));
+		const summary = `Reply from ${peer}`;
+		if (expanded || (!messagePreview && !delivery && !messageId && !askId)) {
+			records.push(createCollapsibleMarkdownComponent(theme.fg("toolOutput", summary), replyBody, expanded));
+		} else {
+			records.push(previewOutcome(summary, Boolean(replyBody.trim())));
+		}
 	} else if (action === "list" || (Array.isArray(details?.groups) && rawText.includes("**Current session**"))) {
 		const listComponent = formatListRecord(rawText, details, theme, expanded);
 		if (listComponent) {
@@ -385,23 +407,35 @@ export const renderIntercomResult: ToolResultRenderer = (result, { isPartial, ex
 		} else if (rawText.trim()) {
 			records.push(createCollapsibleMarkdownComponent(undefined, rawText, expanded));
 		}
+	} else if (visibleSessionCount !== undefined) {
+		const sessions = Number(visibleSessionCount);
+		const pending = Number(/^Your asks awaiting a reply: (\d+)$/m.exec(rawText)?.[1] ?? 0);
+		const summary = `Connected · ${sessions} visible session${sessions === 1 ? "" : "s"} · ${pending} pending ask${pending === 1 ? "" : "s"}`;
+		records.push(expanded ? createCollapsibleMarkdownComponent(undefined, rawText, true) : previewRecord(summary, true));
+	} else if (action === "pending" && /^- /m.test(rawText)) {
+		const count = Array.from(rawText.matchAll(/^- /gm)).length;
+		const summary = `${count} pending ask${count === 1 ? "" : "s"}`;
+		records.push(expanded ? createCollapsibleMarkdownComponent(undefined, rawText, true) : previewRecord(summary, true));
 	} else if (
 		details?.delivered === true &&
 		(/^(?:Message|Reply) sent to /i.test(rawText.trim()) || rawText.trim() === "" || rawText.trim() === "sent")
 	) {
-		records.push("Delivered");
+		records.push(expanded ? "Delivered" : previewOutcome("Delivered"));
+	} else if (!expanded && (messagePreview || delivery || messageId || askId)) {
+		const firstLine = terminalSafeText(rawText.trim()).split("\n", 1)[0] || "Message";
+		records.push(previewOutcome(firstLine, rawText.trim().includes("\n")));
 	} else if (rawText.trim()) {
 		records.push(createCollapsibleMarkdownComponent(undefined, rawText, expanded));
 	} else if (details?.delivered === true) {
-		records.push("Delivered");
+		records.push(expanded ? "Delivered" : previewOutcome("Delivered"));
 	}
 
-	if (expanded && typeof input.message === "string" && input.message.trim()) {
-		records.push(createCollapsibleMarkdownComponent(theme.bold("Message"), input.message, true));
+	if (expanded && messagePreview) {
+		records.push(createCollapsibleMarkdownComponent(theme.bold("Message"), message, true));
 	}
-	if (expanded && typeof details?.messageId === "string" && details.messageId.trim()) {
-		records.push(`Message id ${terminalSafeLabel(details.messageId.trim())}`);
-	}
+	if (expanded && delivery) records.push(`Delivery mode: ${delivery}`);
+	if (expanded && messageId) records.push(`Message id ${messageId}`);
+	if (expanded && askId) records.push(`Ask id ${askId}`);
 
 	return new ToolBlock({
 		status: failed ? "failure" : "success",
@@ -449,29 +483,33 @@ export const renderContactSupervisorResult: ToolResultRenderer = (
 	if (elapsed) meta.push(elapsed);
 
 	const records: (string | Component)[] = [];
+	const message = typeof input.message === "string" ? terminalSafeText(input.message) : "";
+	const hasMessage = message.trim().length > 0;
+	const outcome = (text: string): string | Component => (!expanded && hasMessage ? previewRecord(text, true) : text);
 	if (failed) {
 		const errorDetail = isRefusal
 			? `Refused · ${extractRefusalReason(rawText, details)}`
 			: terminalSafeText(rawText.trim() || "Failed").replace(/^Failed:\s*/i, "");
-		records.push(new Text(theme.fg("error", errorDetail), 0, 0));
+		const styled = theme.fg("error", errorDetail);
+		records.push(!expanded && hasMessage ? previewRecord(styled, true) : new Text(styled, 0, 0));
 	} else if (details?.queued === true) {
-		records.push("Queued for supervisor");
+		records.push(outcome("Queued for supervisor"));
 	} else if (
 		details?.yielded === true ||
 		(details?.delivered === true && /^Progress update sent to supervisor/i.test(rawText.trim()))
 	) {
-		records.push("Delivered");
+		records.push(outcome("Delivered"));
 	} else if (/^\*\*Reply from supervisor:\*\*\n/i.test(rawText)) {
 		const replyBody = rawText.replace(/^\*\*Reply from supervisor:\*\*\n/i, "");
 		records.push(
-			createCollapsibleMarkdownComponent(theme.fg("toolOutput", "Reply from supervisor"), replyBody, expanded),
+			createCollapsibleMarkdownComponent(theme.fg("toolOutput", "Reply from supervisor"), replyBody, expanded, hasMessage),
 		);
 	} else if (rawText.trim()) {
 		records.push(
-			createCollapsibleMarkdownComponent(theme.fg("toolOutput", "Reply from supervisor"), rawText, expanded),
+			createCollapsibleMarkdownComponent(theme.fg("toolOutput", "Reply from supervisor"), rawText, expanded, hasMessage),
 		);
 	} else {
-		records.push("Delivered");
+		records.push(outcome("Delivered"));
 	}
 
 	const parseError = details?.structuredReplyParseError;
@@ -485,8 +523,8 @@ export const renderContactSupervisorResult: ToolResultRenderer = (
 		);
 	}
 
-	if (expanded && typeof input.message === "string" && input.message.trim()) {
-		records.push(createCollapsibleMarkdownComponent(theme.bold("Message"), input.message, true));
+	if (expanded && hasMessage) {
+		records.push(createCollapsibleMarkdownComponent(theme.bold("Message"), message, true));
 	}
 
 	return new ToolBlock({

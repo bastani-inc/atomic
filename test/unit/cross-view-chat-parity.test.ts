@@ -928,7 +928,7 @@ describe("cross-view parity across main chat and subagent view (#5224)", () => {
 				);
 			assert.deepEqual(renderMainAgentBlock(), [
 				" ‖ Agent(worker · Inspect concurrent spawn locks.)",
-				"   ⎿  Paused · 14s",
+				"   ⎿  Paused · 14s (ctrl+o to expand)",
 			]);
 
 			// Sending a follow-up message resumes the subagent turn and clears the paused override.

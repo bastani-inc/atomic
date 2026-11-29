@@ -660,6 +660,8 @@ renderResult(result, { expanded }, theme, context) {
 
 Do not import `keyHint()`, `keyHintIfBound()`, or `keyText()` from `@bastani/atomic` inside renderers; use the injected context methods so they read Atomic's active keybinding config. `rawKeyHint(key, description)` formats a literal key string and is safe to import.
 
+For `ToolBlock` details, `collapseToolBlockLines()` includes the configured hint when it omits lines. To render a collapsed one-line preview instead, call `toolBlockPreviewLine(text, width)` in your component's `render(width)` method. Pass `true` as the third argument if expansion also reveals details not in `text`. The helper reserves space for the shortcut only when the preview hides something, and leaves it out if the action is unbound.
+
 In fullscreen mode, clicking a hint from `keyHint()` or `rawKeyHint()` sends the named key (except `app.tools.expand` inside an expandable block, which toggles that block alone). Hints embed zero-width markers that the renderer strips before writing to the terminal; use `keyText()` for plain text such as notifications or logs.
 
 To make a plain-text hint clickable, pass it through `clickableHintText()` from `@bastani/atomic-tui` (for example `clickableHintText("↑↓ select · enter choose · esc cancel")`), or use `clickableKeysHint([{ text: "a", key: "a" }], "\u00a0accept")` for bare keys. When a label contains `/`, pass extra bare keys in the second argument (for example `clickableHintText("1/2 / esc pick", ["1", "2"])`).

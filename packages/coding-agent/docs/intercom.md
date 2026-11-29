@@ -43,7 +43,9 @@ Sent messages are recorded in session history and confirmed with a notification.
 
 ### From the agent
 
-Agents list sessions and exchange messages through the `intercom` tool. Tool calls and results render as compact transcript rows so message flows stay easy to scan:
+Agents list sessions and exchange messages through the `intercom` tool. Collapsed transcript rows show the outcome and a short message preview. When a row hides text or delivery details, it shows your expand shortcut (`Ctrl+O` by default). In fullscreen mode, you can also click the row to expand it.
+
+Examples:
 
 ```typescript
 // List active sessions

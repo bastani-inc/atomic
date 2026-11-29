@@ -67,6 +67,24 @@ describe("subagent notification expand affordance", () => {
 });
 
 describe("web-search collapsed line-count affordance", () => {
+	test("advertises a hidden answer even when all sources fit", () => {
+		const result = {
+			content: [{ type: "text" as const, text: "The answer text is longer than the source listing." }],
+			details: { totalResults: 1, sources: [{ title: "Source title", url: "https://example.com" }] },
+		};
+		const render = (expanded: boolean) =>
+			stripAnsi(
+				stripHintMarkers(
+					renderWebSearchResult(result, { expanded, isPartial: false }, theme).render(100).join("\n"),
+				),
+			);
+		const collapsed = render(false);
+		assert.match(collapsed, /1 result \(ctrl\+o to expand\) *\nSource title · example\.com/);
+		assert.doesNotMatch(collapsed, /The answer text/);
+		assert.match(render(true), /The answer text is longer than the source listing\./);
+		assert.doesNotMatch(render(true), /to expand/);
+	});
+
 	test("uses the default effective expand key", () => {
 		assert.match(renderWebSearch(), /… \+1 line \(ctrl\+o to expand\)/);
 	});

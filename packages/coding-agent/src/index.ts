@@ -290,6 +290,8 @@ export {
 	ToolBlockRecords,
 	type ToolBlockSpec,
 	type ToolBlockStatus,
+	toolBlockExpandHint,
+	toolBlockPreviewLine,
 } from "./modes/interactive/components/tool-block.ts";
 export {
 	type BuiltinToolBlockContentPart,

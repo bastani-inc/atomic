@@ -21,6 +21,8 @@ import {
 	type ToolBlockStatus,
 	type ToolRenderContext,
 	type ToolRenderers,
+	toolBlockExpandHint,
+	toolBlockPreviewLine,
 } from "@bastani/atomic";
 import type { AgentToolResult } from "@bastani/atomic-agent-core";
 import type { Message } from "@bastani/atomic-ai/compat";
@@ -251,14 +253,19 @@ function ensureGlobalTheme(): void {
 }
 
 class OneLine implements Component {
-	constructor(private readonly text: string | (() => string)) {}
+	constructor(
+		private readonly text: string | (() => string),
+		private readonly hasHiddenDetails = false,
+	) {}
 	/** A live line (its text read at each render, such as a running child's elapsed time) keeps the working clock. */
 	isWorking(): boolean {
 		return typeof this.text === "function";
 	}
 	invalidate(): void {}
 	render(width: number): string[] {
-		return width < 1 ? [] : [truncateToWidth(typeof this.text === "string" ? this.text : this.text(), width, "…")];
+		if (width < 1) return [];
+		const text = typeof this.text === "string" ? this.text : this.text();
+		return [this.hasHiddenDetails ? toolBlockPreviewLine(text, width, true) : truncateToWidth(text, width, "…")];
 	}
 }
 
@@ -830,7 +837,7 @@ function buildOutcomeToolBlock(input: {
 							failureText: outcome.reason.error.message,
 							theme,
 						})
-					: new OneLine(statusLine),
+					: new OneLine(statusLine, Boolean(promptText || outcome.reason.error.message.includes("\n"))),
 				outputPad: context.outputPad,
 			});
 			return new DynamicToolBlock(() => ({ block, working: false }));
@@ -848,7 +855,7 @@ function buildOutcomeToolBlock(input: {
 						buildToolBlocks: () => [],
 						theme,
 					})
-				: new OneLine(statusLine),
+				: new OneLine(statusLine, Boolean(promptText)),
 			outputPad: context.outputPad,
 		});
 		return new DynamicToolBlock(() => ({ block, working: false }));
@@ -1041,7 +1048,10 @@ function buildOutcomeToolBlock(input: {
 					status,
 					title: "Agent",
 					args,
-					details: new OneLine(statusLine),
+					details: new OneLine(
+						statusLine,
+						Boolean(promptText || record || failure || extractInlineSettledOutput(result, activeTaskId)),
+					),
 					outputPad: context.outputPad,
 				}),
 				working,
@@ -1206,7 +1216,10 @@ function buildForegroundChildToolBlock(input: {
 			status,
 			title: "Agent",
 			args,
-			details: new OneLine(statusLine),
+			details: new OneLine(
+				statusLine,
+				Boolean(rawTask || output || child?.error || child?.toolCalls?.length || child?.messages?.length || live),
+			),
 			outputPad,
 		});
 	}
@@ -1334,6 +1347,10 @@ export function renderSubagentToolResult(
 			return `${state}${identity}${child.state === "running" ? theme.fg("dim", "\n   continues in its original launch card") : ""}`;
 		});
 		if (runControl.message && options.expanded) lines.push(theme.fg("muted", displayText(runControl.message)));
+		if (!options.expanded && (runControl.message || runControl.children.some((child) => child.taskId))) {
+			const hint = toolBlockExpandHint();
+			if (hint) lines.push(hint);
+		}
 		return new Text(lines.join("\n"), 0, 0);
 	}
 	if (result.details?.taskRecords && !result.details.taskResponse) {
@@ -1357,6 +1374,10 @@ export function renderSubagentToolResult(
 					: []),
 			];
 		});
+		if (!options.expanded && lines.length > 0) {
+			const hint = toolBlockExpandHint();
+			if (hint) lines.push(hint);
+		}
 		return new Text(lines.join("\n"), 0, 0);
 	}
 	const response = result.details?.taskResponse;

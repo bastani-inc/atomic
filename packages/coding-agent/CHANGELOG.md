@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Intercom now previews sent messages and shows the configured expand shortcut when more details are hidden. Subagent, code mode, and web tool results also show the shortcut when they hide details.
+
 ## [0.10.20-alpha.2] - 2026-11-28
 
 Atomic makes sessions safer to open, import, and restore, and gives apps and scripts a way to show progress while they wait.

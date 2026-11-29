@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import type { ToolDefinition, ToolRendererResolver } from "@bastani/atomic";
 import { getKeybindings, setKeybindings, stripTerminalSequences } from "@bastani/atomic-tui";
-import { afterAll, beforeAll, describe, test } from "vitest";
+import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { KeybindingsManager } from "../../packages/coding-agent/src/core/keybindings.ts";
 import { initTheme, theme } from "../../packages/coding-agent/src/modes/interactive/theme/theme.ts";
 import intercom from "../../packages/intercom/index.js";
@@ -49,6 +49,7 @@ function renderPlainIntercom(
 	details: Record<string, unknown>,
 	text: string,
 	overrides: Partial<Parameters<typeof renderIntercomResult>[3]> = {},
+	width = 120,
 ): string {
 	const ctx = contextOf(overrides);
 	const rendered = renderIntercomResult(
@@ -57,7 +58,7 @@ function renderPlainIntercom(
 		theme,
 		ctx,
 	)
-		.render(120)
+		.render(width)
 		.join("\n");
 	return stripTerminalSequences(rendered);
 }
@@ -80,6 +81,89 @@ function renderPlainSupervisor(
 }
 
 describe("intercom and supervisor tool block rendering (#5350)", () => {
+	test("previews sent messages beside their outcome and discloses the full message and delivery details", () => {
+		const args = {
+			action: "send",
+			to: "worker-2",
+			delivery: "followUp",
+			message: "確認: Please rerun the migration after updating its fixture.\nKeep the production branch unchanged.",
+		};
+		const details = { delivered: true, messageId: "msg-2" };
+		const text = "Message sent to worker-2";
+		expect({
+			collapsed: renderPlainIntercom(details, text, { args }, 66),
+			expanded: renderPlainIntercom(details, text, { args, expanded: true }, 66),
+		}).toMatchInlineSnapshot(`
+			{
+			  "collapsed": " ● Intercom(send → worker-2)
+			   ⎿  Delivered · 確認: Please rerun the migra… (ctrl+o to expand)",
+			  "expanded": " ● Intercom(send → worker-2)
+			   ⎿  Delivered
+			   ⎿  Message
+			      確認: Please rerun the migration after updating its fixture.
+			      Keep the production branch unchanged.
+			   ⎿  Delivery mode: followUp
+			   ⎿  Message id msg-2",
+			}
+		`);
+	});
+
+	test("previews a waiting ask with the actual expand key and shows the full question and ask id when expanded", () => {
+		const args = { action: "ask", to: "worker-2", message: "Where is the fixture?\nWhich test should I run?" };
+		const details = { delivered: true, pending: true, askId: "ask-2" };
+		const text = "Ask ask-2 delivered to worker-2 (busy).";
+		setKeybindings(new KeybindingsManager({ "app.tools.expand": ["ctrl+e"] }));
+		try {
+			expect({
+				collapsed: renderPlainIntercom(details, text, { args }),
+				expanded: renderPlainIntercom(details, text, { args, expanded: true }),
+			}).toMatchInlineSnapshot(`
+				{
+				  "collapsed": " ● Intercom(ask → worker-2)
+				   ⎿  Asked · reply will arrive as a message · Where is the fixture?… (ctrl+e to expand)",
+				  "expanded": " ● Intercom(ask → worker-2)
+				   ⎿  Asked · reply will arrive as a message
+				   ⎿  Message
+				      Where is the fixture?
+				      Which test should I run?
+				   ⎿  Ask id ask-2",
+				}
+			`);
+		} finally {
+			setKeybindings(new KeybindingsManager());
+		}
+	});
+
+	test("leaves out the expand hint when the result is already shown in full", () => {
+		const args = { action: "pending" };
+		const raw = "No unresolved inbound or outbound asks.";
+		const collapsed = renderPlainIntercom({}, raw, { args });
+		assert.equal(collapsed, " ● Intercom(pending)\n   ⎿  No unresolved inbound or outbound asks.");
+		assert.equal(renderPlainIntercom({}, raw, { args, expanded: true }), collapsed);
+	});
+
+	test("summarizes status and nonempty pending results before revealing their details", () => {
+		const status = [
+			"**Intercom Status:**",
+			"Connected: Yes",
+			"Session ID: session-1",
+			"Groups: test",
+			"Active visible sessions: 2",
+			"Your asks awaiting a reply: 1",
+		].join("\n");
+		const statusArgs = { action: "status" };
+		assert.match(
+			renderPlainIntercom({}, status, { args: statusArgs }),
+			/Connected · 2 visible sessions · 1 pending ask \(ctrl\+o to expand\)$/,
+		);
+		assert.match(renderPlainIntercom({}, status, { args: statusArgs, expanded: true }), /Session ID: session-1/);
+
+		const pending = "**Pending asks:**\n- worker-2 · inbound-1 · 0s ago · Where is the fixture?";
+		const pendingArgs = { action: "pending" };
+		assert.match(renderPlainIntercom({}, pending, { args: pendingArgs }), /1 pending ask \(ctrl\+o to expand\)$/);
+		assert.match(renderPlainIntercom({}, pending, { args: pendingArgs, expanded: true }), /Where is the fixture\?/);
+	});
+
 	test("renders queued sends as successful while preserving genuine delivery failures (#2784)", () => {
 		const queued = renderPlainIntercom(
 			{ delivered: false, queued: true, messageId: "msg-1" },
@@ -120,7 +204,7 @@ describe("intercom and supervisor tool block rendering (#5350)", () => {
 			},
 		});
 		assert.match(delivered, /^ ● Intercom\(send → worker-2\) · 2 attachments/m);
-		assert.match(delivered, /⎿ {2}Delivered$/m);
+		assert.match(delivered, /⎿ {2}Delivered · hi \(ctrl\+o to expand\)$/m);
 
 		const patternSend = renderPlainIntercom(
 			{
@@ -156,9 +240,14 @@ describe("intercom and supervisor tool block rendering (#5350)", () => {
 			{ args: { action: "ask", to: "worker-2", message: "status?" }, durationMs: 41_000 },
 		);
 		assert.match(askReplied, /^ ● Intercom\(ask → worker-2\) · 41s/m);
-		assert.match(askReplied, /⎿ {2}Reply from worker-2\n {6}Finished migration and check:/);
-		assert.doesNotMatch(askReplied, /\*\*migration\*\*/);
-		assert.match(askReplied, /… \+2 lines \(ctrl\+o to expand\)/);
+		assert.match(askReplied, /⎿ {2}Reply from worker-2 · status\? \(ctrl\+o to expand\)/);
+		const answered = renderPlainIntercom(
+			{ askId: "ask-1", delivered: true, replied: true },
+			"**Reply from worker-2:**\nFinished **migration** and `check`.",
+			{ args: { action: "ask", to: "worker-2", message: "status?" }, expanded: true },
+		);
+		assert.match(answered, /⎿ {2}Reply from worker-2\n {6}Finished migration and check\./);
+		assert.doesNotMatch(answered, /\*\*migration\*\*|to expand/);
 
 		const askPending = renderPlainIntercom(
 			{ askId: "ask-2", delivered: true, pending: true },
@@ -166,13 +255,13 @@ describe("intercom and supervisor tool block rendering (#5350)", () => {
 			{ args: { action: "ask", to: "worker-2", message: "status?" } },
 		);
 		assert.match(askPending, /^ ● Intercom\(ask → worker-2\)/m);
-		assert.match(askPending, /⎿ {2}Asked · reply will arrive as a message$/m);
+		assert.match(askPending, /⎿ {2}Asked · reply will arrive as a message · status\? \(ctrl\+o to expand\)$/m);
 		assert.doesNotMatch(askPending, /ask-2|cancel/);
 
 		const replyDone = renderPlainIntercom({ delivered: true }, "Reply sent to worker-2", {
 			args: { action: "reply", to: "worker-2", message: "ack" },
 		});
-		assert.match(replyDone, /^ ● Intercom\(reply → worker-2\)\n {3}⎿ {2}Delivered$/m);
+		assert.match(replyDone, /^ ● Intercom\(reply → worker-2\)\n {3}⎿ {2}Delivered · ack$/m);
 
 		const listText = [
 			"**Current session** (groups: workflow:115ee8ba):",
@@ -190,8 +279,13 @@ describe("intercom and supervisor tool block rendering (#5350)", () => {
 		);
 		assert.match(
 			listCollapsed,
-			/^ ● Intercom\(list\)\n {3}⎿ {2}4 sessions in workflow:115ee8ba\n {6}worker-2 · busy/m,
+			/^ ● Intercom\(list\)\n {3}⎿ {2}4 sessions in workflow:115ee8ba \(ctrl\+o to expand\)$/m,
 		);
+		const listExpanded = renderPlainIntercom({ group: "workflow:115ee8ba" }, listText, {
+			args: { action: "list" },
+			expanded: true,
+		});
+		assert.match(listExpanded, /worker-2 · busy\n {6}worker-3 · idle\n {6}worker-4 · busy/);
 
 		const joinCall = stripTerminalSequences(
 			renderIntercomCall({ action: "join", group: "team-a" }, theme, contextOf() as never)
@@ -232,7 +326,7 @@ describe("intercom and supervisor tool block rendering (#5350)", () => {
 			"Progress update sent to supervisor parent",
 			{ args: { reason: "progress_update", message: "Halfway done" } },
 		);
-		assert.match(progressDelivered, /^ ● Supervisor\(progress update\)\n {3}⎿ {2}Delivered$/m);
+		assert.match(progressDelivered, /^ ● Supervisor\(progress update\)\n {3}⎿ {2}Delivered \(ctrl\+o to expand\)$/m);
 
 		const replyWithParseIssue = renderPlainSupervisor(
 			{ delivered: true, structuredReplyParseError: "missing responses array" },
