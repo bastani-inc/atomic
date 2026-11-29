@@ -1,9 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import {
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, it } from "vitest";
+import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import { bunExecutable, readStreamText, type SpawnedProcess, spawnProcess } from "../../../test/helpers/runtime.js";
 import { FileAuthStorageBackend } from "../src/core/auth-storage.js";
 
@@ -179,6 +188,36 @@ describe("auth.json lock chaos across symlinked paths (pi #11655)", () => {
 			utimesSync(lockDirectory, behind, behind);
 			await backend.withLockAsync(async (current) => increment(current));
 			assert.equal(counterOf(realPath), 1);
+		},
+		CHILD_PROCESS_TEST_TIMEOUT_MS,
+	);
+
+	unixOnly(
+		"keeps both saves when a synchronous writer encounters a slow asynchronous writer (#5161)",
+		async () => {
+			const releasePath = join(directory, "release");
+			const holder = spawnBun(holderScript(realPath, releasePath));
+			children.push(holder);
+			await waitForLine(holder, "entered");
+			const backend = new FileAuthStorageBackend(aliasPath);
+			const realNow = Date.now.bind(Date);
+			// Observe the interval after the old sync deadline but before the async writer's first heartbeat.
+			const offset = statSync(`${realpathSync(realPath)}.lock`).mtimeMs + 12_000 - realNow();
+			const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+			let saved = false;
+			try {
+				backend.withLock(increment);
+				saved = true;
+			} catch (error) {
+				assert.equal((error as NodeJS.ErrnoException).code, "ELOCKED");
+			} finally {
+				clock.mockRestore();
+				writeFileSync(releasePath, "release");
+			}
+			assert.equal(await holder.exited, 0, await readStreamText(holder.stderr));
+			// A refused contender rereads the first save when it retries; an admitted one had already saved.
+			if (!saved) backend.withLock(increment);
+			assert.equal(counterOf(realPath), 2, "both successful saves are kept");
 		},
 		CHILD_PROCESS_TEST_TIMEOUT_MS,
 	);
