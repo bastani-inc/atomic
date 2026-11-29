@@ -88,40 +88,38 @@ When you reopen an interactive session (`--session`, `-c`, `-r`, or `/resume`) a
 
 ### Show your own loading indicator
 
-If you build a UI or script around Atomic, ask for loading updates so people can tell whether Atomic is reading saved messages, checking a checkout, or reloading a session. Updates are off by default. A load sends one `session_load_started`, any available `session_load_progress` updates, and one final `session_load_finished` or `session_load_failed`. Show the progress `message` as-is. When `historyEntries` is present, it’s the number of saved entries Atomic plans to read, not a percentage or a count of entries already read.
+Atomic always sends loading updates on its event streams when it opens, switches, forks, imports, or reloads a session. Subscribe once and ignore what you don’t need. Each load sends one `session_load_started`, any available `session_load_progress` updates, and one final `session_load_finished` or `session_load_failed`. Use `loadId` to keep overlapping loads apart and `target` to see which session or path is being loaded. Show a progress `message` as-is. When `historyEntries` is present, it’s how many saved entries Atomic plans to read, not how many it has already read.
 
-**TypeScript SDK.** Pass `onLoadEvent` when opening, switching, forking, importing, or reloading a session:
+**TypeScript SDK.** `runtime.subscribe()` follows the active session across swaps. It also sends the initial open updates when you subscribe. To see an initial open live, including one that fails before a session exists, subscribe with `subscribeToSessionLoads(listener)` before creating it instead. If you already have a session and only need its own events, `session.subscribe()` also sees its reload.
 
 ```typescript
-await runtime.switchSession("my-task", {
-  onLoadEvent(event) {
-    if (event.type === "session_load_started") console.log("Loading session");
-    if (event.type === "session_load_progress") console.log(event.message);
-  },
+const stop = runtime.subscribe((event) => {
+  if (event.type === "session_load_progress") console.log(event.message);
 });
-// Loading session
+await runtime.switchSession("my-task");
 // Reading session history
 // Reading 450 history entries
 // Preparing session
+stop();
 ```
 
-**RPC.** Send `reportSessionLoad: true` with an `id` on `new_session`, `switch_session`, `fork`, `clone`, `import_session`, or `reload`. The updates carry that same `id`; the usual command response still follows:
+**RPC.** Listen on the usual event stream. When a command has an `id`, its load updates carry that same `id`, and its usual response still follows:
 
 ```json
-{"id":"open-task","type":"switch_session","sessionId":"my-task","reportSessionLoad":true}
+{"id":"open-task","type":"switch_session","sessionId":"my-task"}
 ```
 
 ```jsonl
-{"id":"open-task","type":"session_load_started"}
-{"id":"open-task","type":"session_load_progress","message":"Reading session history"}
-{"id":"open-task","type":"session_load_progress","message":"Reading 450 history entries","historyEntries":450}
-{"id":"open-task","type":"session_load_progress","message":"Preparing session"}
-{"id":"open-task","type":"session_load_finished","cancelled":false}
+{"id":"open-task","type":"session_load_started","loadId":"load-1","target":"my-task"}
+{"id":"open-task","type":"session_load_progress","loadId":"load-1","target":"my-task","message":"Reading session history"}
+{"id":"open-task","type":"session_load_progress","loadId":"load-1","target":"my-task","message":"Reading 450 history entries","historyEntries":450}
+{"id":"open-task","type":"session_load_progress","loadId":"load-1","target":"my-task","message":"Preparing session"}
+{"id":"open-task","type":"session_load_finished","loadId":"load-1","target":"my-task","cancelled":false}
 ```
 
-**CLI scripts.** Run `atomic --mode json --session-load-events --session my-task` to get the same update types, without an `id`, before the usual [JSON output](/json).
+**CLI scripts.** `atomic --mode json --session my-task` sends the same updates, without an `id`, before the session header. Read one [JSON line](/json) at a time and look at its `type` instead of expecting the header on the first line.
 
-Clear your indicator on either final event. `cancelled: true` means the operation stopped without opening its target. `session_load_failed` includes a message explaining why, such as a missing session; the SDK still rejects, RPC returns its usual error response, and the CLI still reports its usual error and exit code. If the process stops unexpectedly, clear the indicator when the connection closes.
+Clear your indicator on either final event. `cancelled: true` means the load stopped without opening its target. `session_load_failed` includes a message explaining why, such as a missing session; the SDK still rejects, RPC returns its usual error response, and the CLI still reports an error and exits as before. If the process stops unexpectedly, clear the indicator when the connection closes.
 
 ### Session picker search and shortcuts
 

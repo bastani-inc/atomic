@@ -6,6 +6,7 @@ import type { KeyId } from "@bastani/atomic-tui";
 import type { AgentSession } from "../../core/agent-session.js";
 import { type AgentSessionRuntime, HOST_STARTED_SESSION } from "../../core/agent-session-runtime.ts";
 import { THINKING_LEVELS } from "../../core/agent-session-types.js";
+import { asyncScope } from "../../core/async-scope.ts";
 import { runCallback } from "../../core/callback-activity.ts";
 import { CompactionConfigError } from "../../core/compaction/errors.js";
 import { setDebugSetting } from "../../core/debug-setting.ts";
@@ -16,7 +17,7 @@ import {
 	findQueuedMessagesInFile,
 	findQueuedMessagesInStore,
 } from "../../core/queued-message-receipts.ts";
-import { type SessionLoadEvent, type SessionLoadPhase, startSessionLoad } from "../../core/session-load-events.js";
+import { type SessionLoadPhase, startSessionLoad, withSessionLoadPhase } from "../../core/session-load-events.js";
 import { SessionManager } from "../../core/session-manager.ts";
 import { settingsWriteOwner } from "../../core/settings-write-ownership.ts";
 import { getSkillCatalog } from "../../core/skill-catalog.ts";
@@ -51,6 +52,13 @@ import type {
 	RpcSlashCommand,
 } from "./rpc-types.ts";
 import { type EngineTaskInspectorMount, engineTaskInspectorUi, showEngineTaskInspector } from "./task-ui-bridge.js";
+
+const commandId = asyncScope<string | undefined>();
+
+/** The command that caused an extension to load a session, if any. */
+export function sessionLoadCommandId(): string | undefined {
+	return commandId.getStore();
+}
 
 export type RpcCommandHandler = (command: RpcCommand) => Promise<RpcResponse | undefined>;
 
@@ -188,11 +196,6 @@ export function createRpcCommandHandler({
 	};
 	const runCommand = async (command: RpcCommand, phase?: SessionLoadPhase): Promise<RpcResponse | undefined> => {
 		const id = command.id;
-		const onLoadEvent =
-			phase &&
-			((event: SessionLoadEvent) => {
-				if (event.type === "session_load_progress") phase(event.message, event.historyEntries);
-			});
 		const retryFailedResources = command.type === "reload" && shouldRetryResources?.() === true;
 		if (command.type !== "prompt" && !retryFailedResources && !canRunBeforeOptionalResources(command)) {
 			const pendingResources = waitForResources?.();
@@ -306,10 +309,7 @@ export function createRpcCommandHandler({
 				return createRpcSuccessResponse(id, "abort");
 			}
 			case "new_session": {
-				const options =
-					command.parentSession !== undefined || onLoadEvent !== undefined
-						? { parentSession: command.parentSession, onLoadEvent }
-						: undefined;
+				const options = command.parentSession !== undefined ? { parentSession: command.parentSession } : undefined;
 				const result = await runtimeHost.newSession(options);
 				if (!result.cancelled) {
 					await rebindSession();
@@ -796,16 +796,10 @@ export function createRpcCommandHandler({
 			}
 
 			case "switch_session": {
-				const onProgress =
-					id && command.reportLoadProgress === true && isInteractiveEngineChild()
-						? (message: string) => output({ type: "engine_session_load_progress", requestId: id, message })
-						: undefined;
 				const result = await runtimeHost.switchSession(command.sessionId, {
 					cwdOverride: command.cwdOverride,
 					sessionDirectory: command.sessionDirectory,
 					history: "tail",
-					onProgress,
-					onLoadEvent,
 					// Only the host of an interactive engine created the session in a process this engine trusts.
 					...(command.startedSession === true && isInteractiveEngineChild()
 						? { startedSession: HOST_STARTED_SESSION }
@@ -821,10 +815,7 @@ export function createRpcCommandHandler({
 			}
 
 			case "import_session": {
-				const result = await runtimeHost.importFromJsonl(
-					command.inputPath,
-					onLoadEvent ? { cwdOverride: command.cwdOverride, onLoadEvent } : command.cwdOverride,
-				);
+				const result = await runtimeHost.importFromJsonl(command.inputPath, command.cwdOverride);
 				if (!result.cancelled) await rebindSession();
 				return createRpcSuccessResponse(id, "import_session", {
 					...result,
@@ -833,7 +824,7 @@ export function createRpcCommandHandler({
 			}
 
 			case "fork": {
-				const result = await runtimeHost.fork(command.entryId, onLoadEvent ? { onLoadEvent } : undefined);
+				const result = await runtimeHost.fork(command.entryId);
 				if (!result.cancelled) {
 					await rebindSession();
 				}
@@ -845,7 +836,7 @@ export function createRpcCommandHandler({
 				if (!leafId) {
 					return createRpcErrorResponse(id, "clone", "Cannot clone session: no current entry selected");
 				}
-				const result = await runtimeHost.fork(leafId, { position: "at", onLoadEvent });
+				const result = await runtimeHost.fork(leafId, { position: "at" });
 				if (!result.cancelled) {
 					await rebindSession();
 				}
@@ -1009,10 +1000,11 @@ export function createRpcCommandHandler({
 			}
 
 			case "reload": {
-				phase?.("Reloading session");
 				// Retrying failed startup resources reports its load errors as the startup load does.
-				if (retryFailedResources && reloadResources) await reloadResources();
-				else {
+				if (retryFailedResources && reloadResources) {
+					phase?.("Reloading session");
+					await reloadResources();
+				} else {
 					try {
 						if (reloadCoordinator) await reloadCoordinator.reload(session);
 						else await session.reload();
@@ -1138,22 +1130,30 @@ export function createRpcCommandHandler({
 	};
 	const handleCommand = (async (command: RpcCommand) => {
 		const { id } = command;
-		if (
-			typeof id !== "string" ||
-			!(
-				(command.type === "new_session" ||
-					command.type === "switch_session" ||
-					command.type === "fork" ||
-					command.type === "clone" ||
-					command.type === "import_session" ||
-					command.type === "reload") &&
-				command.reportSessionLoad === true
-			)
-		)
-			return runCommand(command);
-		const load = startSessionLoad((event) => output({ ...event, id }));
+		let target: string;
+		switch (command.type) {
+			case "new_session":
+				target = runtimeHost.cwd;
+				break;
+			case "switch_session":
+				target = command.sessionId;
+				break;
+			case "import_session":
+				target = command.inputPath;
+				break;
+			case "fork":
+			case "clone":
+			case "reload":
+				target = getSession().sessionId;
+				break;
+			default:
+				return commandId.run(id, () => runCommand(command));
+		}
+		const load = startSessionLoad(target, (event) => output(id === undefined ? event : { ...event, id }));
 		try {
-			const result = await runCommand(command, load.phase);
+			const result = await commandId.run(id, () =>
+				withSessionLoadPhase(load.phase, () => runCommand(command, load.phase)),
+			);
 			if (result?.success === false) load.fail(result.error);
 			else {
 				const data = result && "data" in result ? result.data : undefined;

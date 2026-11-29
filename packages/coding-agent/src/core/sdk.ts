@@ -96,7 +96,7 @@ import {
 	sessionLifetime,
 	trackSessionWork,
 } from "./session-lifecycle-work.ts";
-import { observeSessionLoadHistory, type SessionLoadPhase, withSessionLoadEvents } from "./session-load-events.js";
+import { observeSessionLoadHistory, type SessionLoadPhase, withInitialSessionLoad } from "./session-load-events.js";
 import { SessionManager } from "./session-manager.ts";
 import { physicalForkHeader } from "./session-manager-core.ts";
 import { prepareSessionOpenMarkers } from "./session-open-markers.js";
@@ -215,11 +215,16 @@ function sessionIntercomPolicyFor(options: CreateAgentSessionOptions): SessionIn
 }
 
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
-	return withSessionLoadEvents(options.onLoadEvent, (phase) => {
-		if (phase === undefined) return createScopedSession(options, false);
-		phase("Preparing session");
-		return observeSessionLoadHistory(phase, () => createScopedSession(options, false, true, true, phase));
-	});
+	if (sessionLifecycleCreation.getStore()?.replacement) return createScopedSession(options, false);
+	const target = options.sessionManager?.getSessionId() ?? options.cwd ?? process.cwd();
+	return withInitialSessionLoad(
+		target,
+		(phase) => {
+			phase("Preparing session");
+			return observeSessionLoadHistory(phase, () => createScopedSession(options, false, true, true, phase));
+		},
+		(result) => result.session,
+	);
 }
 
 /** Internal CLI assembly seam. Not exported from the package entrypoint. */

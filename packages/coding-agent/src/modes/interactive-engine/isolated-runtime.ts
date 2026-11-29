@@ -25,6 +25,7 @@ import {
 	type QueuedMessageLanes,
 	type QueuedMessageReceipt,
 } from "../../core/queued-message-delivery.ts";
+import { isSessionLoadEvent } from "../../core/session-load-events.js";
 import { type SessionEntry, SessionManager } from "../../core/session-manager.ts";
 import { serializeSessionMutation } from "../../core/session-mutation-queue.ts";
 import { retryStatusUpdate, type SessionRetryStatus } from "../../core/session-retry-status.js";
@@ -1397,8 +1398,8 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 		let requestId: string | undefined;
 		const stopProgress =
 			onProgress &&
-			this.client.onInteractiveEngineMessage((event) => {
-				if (event.type === "engine_session_load_progress" && event.requestId === requestId)
+			this.client.onEvent((event) => {
+				if (requestId !== undefined && event.type === "session_load_progress" && event.id === requestId)
 					onProgress(event.message);
 			});
 		this.hostSwitchInFlight += 1;
@@ -1417,7 +1418,6 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 								cwdOverride: options?.cwdOverride,
 								sessionDirectory: options?.sessionDirectory,
 								startedSession: started || undefined,
-								reportLoadProgress: onProgress ? true : undefined,
 							},
 							(id) => {
 								requestId = id;
@@ -2032,6 +2032,7 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 		if (!this.hostEventsSubscribed) {
 			this.hostEventsSubscribed = true;
 			this.client.onEvent((event) => {
+				if (isSessionLoadEvent(event)) return;
 				if (this.releasingHostEvents) this.releasingHostEvents.push({ event, audience: this.lastHostListener });
 				else this.deliverHostEvent(event, this.lastHostListener);
 			});
@@ -2509,6 +2510,7 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 	}
 
 	private observeEvent(event: RpcEvent): void {
+		if (isSessionLoadEvent(event)) return;
 		const session = super.session;
 		// The engine reports its session's extension errors on this stream. They are this host session's errors, and
 		// its error listeners show them; a message the engine could not save is reported only this way (#4226).

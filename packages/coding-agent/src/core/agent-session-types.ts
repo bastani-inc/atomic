@@ -17,7 +17,7 @@ import type {
 import type { CustomMessage } from "./messages.ts";
 import type { ModelRuntime } from "./model-runtime.js";
 import type { ResourceLoader } from "./resource-loader.ts";
-import type { SessionLoadOptions } from "./session-load-events.js";
+import type { SessionLoadEvent } from "./session-load-events.js";
 import type { SessionManager } from "./session-manager.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import type { SourceInfo } from "./source-info.ts";
@@ -25,6 +25,7 @@ import type { ResourceFailure, TaskId } from "./tasks/contracts.js";
 export type CompactionReason = "manual" | "threshold" | "overflow" | "branchSummary";
 
 export type AgentSessionEvent =
+	| SessionLoadEvent
 	| ((
 			| Exclude<AgentEvent, { type: "agent_start" | "agent_end" }>
 			| (Extract<AgentEvent, { type: "agent_start" }> & {
@@ -321,7 +322,7 @@ export interface ExtensionBindings {
 	reportStartupErrors?: boolean;
 }
 
-export interface AgentSessionReloadOptions extends SessionLoadOptions {
+export interface AgentSessionReloadOptions {
 	reason?: "startup" | "reload";
 	/** Runs after resources and the extension runtime are rebuilt, immediately before session_start. */
 	beforeSessionStart?: () => void | Promise<void>;

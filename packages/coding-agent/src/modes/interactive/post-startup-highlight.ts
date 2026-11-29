@@ -30,7 +30,7 @@ export const POST_STARTUP_MAX_DEFERRAL_MS = 1_200;
 
 interface StreamEventLike {
 	readonly type?: string;
-	readonly message?: { readonly role?: string };
+	readonly message?: { readonly role?: string } | string;
 }
 
 export interface PostStartupHighlightHost {
@@ -142,7 +142,7 @@ function canArmMaxDeferralCap(host: PostStartupHighlightHost, controller: PostSt
 function isPromptStreamingEvent(event: StreamEventLike | undefined): boolean {
 	if (!event) return false;
 	return (
-		(event.type === "message_start" && event.message?.role === "assistant") ||
+		(event.type === "message_start" && typeof event.message !== "string" && event.message?.role === "assistant") ||
 		event.type === "message_update" ||
 		event.type === "tool_execution_start"
 	);

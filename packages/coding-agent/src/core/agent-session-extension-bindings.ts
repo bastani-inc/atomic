@@ -817,13 +817,21 @@ export function _bindExtensionCore(
 }
 
 export async function reload(this: AgentSession, options?: AgentSessionReloadOptions): Promise<void> {
-	return withSessionLoadEvents(options?.onLoadEvent, async (phase) => {
-		phase?.("Reloading session");
+	const run = async () => {
 		if (this._disposed || sessionGenerationClosing.has(this) || hasSessionReload(this))
 			throw hostInputError("SessionClosed");
 		sessionGenerationClosing.add(this);
 		return trackSessionReload(this, () => reloadAdmitted.call(this, options));
-	});
+	};
+	if (options?.reason === "startup") return run();
+	return withSessionLoadEvents(
+		this.sessionId,
+		(event) => this._emit(event),
+		(phase) => {
+			phase("Reloading session");
+			return run();
+		},
+	);
 }
 
 async function reloadAdmitted(this: AgentSession, options?: AgentSessionReloadOptions): Promise<void> {

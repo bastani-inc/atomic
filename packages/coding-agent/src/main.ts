@@ -1364,9 +1364,16 @@ export async function main(argv: string[], options?: MainOptions) {
 	let worktreeRestoreDiagnostics: readonly ResumeNotice[] = [];
 	const createSessionStartupProgress = () =>
 		createResumeProgress(appMode, engineEnv.child === "1", process.stderr, startupSettingsManager.getThemeSetting());
+	// Without a UI, a resume that waits for another build of its worktree says so while it waits (#4748).
+	const stopAnnouncingWaits =
+		appMode !== "interactive" && engineEnv.child !== "1"
+			? (await import("./modes/print-mode.ts")).announceBlueprintBuildWaits(appMode !== "print")
+			: undefined;
 	const jsonSessionLoad =
-		appMode === "json" && parsed.sessionLoadEvents
-			? startSessionLoad((event) => writeRawStdout(`${JSON.stringify(event)}\n`))
+		appMode === "json" || appMode === "rpc"
+			? startSessionLoad(parsed.session ?? parsed.sessionId ?? parsed.fork ?? parsed.import ?? cwd, (event) =>
+					writeRawStdout(`${JSON.stringify(event)}\n`),
+				)
 			: undefined;
 	const jsonStartupProgress = jsonSessionLoad && {
 		phase: jsonSessionLoad.phase,
@@ -1379,11 +1386,6 @@ export async function main(argv: string[], options?: MainOptions) {
 		},
 	};
 	const startupProgress = jsonStartupProgress ?? createSessionStartupProgress();
-	// Without a UI, a resume that waits for another build of its worktree says so while it waits (#4748).
-	const stopAnnouncingWaits =
-		appMode !== "interactive" && engineEnv.child !== "1"
-			? (await import("./modes/print-mode.ts")).announceBlueprintBuildWaits(appMode !== "print")
-			: undefined;
 	try {
 		const opened = await openCliSession(parsed, cwd, startupSettingsManager, {
 			agentDir,
@@ -1423,8 +1425,7 @@ export async function main(argv: string[], options?: MainOptions) {
 		const held = error instanceof SessionAlreadyOpenError;
 		// A storage selection settings make, such as one naming the removed libSQL adapter, fails as its message alone.
 		const message = held || error instanceof StorageConfigError ? error.message : resumeFailureMessage(error);
-		if (jsonStartupProgress)
-			await jsonStartupProgress.beforeExit(message ?? (error instanceof Error ? error.message : String(error)));
+		if (jsonStartupProgress) await jsonStartupProgress.beforeExit(message ?? "Could not open session");
 		if (message === undefined) throw error;
 		startupEarlyInputCapture?.consume();
 		console.error(chalk.red(`Error: ${message}`));

@@ -88,6 +88,7 @@ import {
 	shutdownDeadline,
 	untilShutdownHandlerDeadline,
 } from "./session-lifecycle-work.ts";
+import { isSessionLoadEvent, replaySessionOpen } from "./session-load-events.js";
 import { physicalForkHeader } from "./session-manager-core.ts";
 import { retryStatusUpdate } from "./session-retry-status.js";
 import { assertSettingsWrites, ownedSettingsManagers } from "./settings-write-ownership.ts";
@@ -97,6 +98,16 @@ import { releaseToolAbortGraceTimers } from "./tools/tool-abort-grace.ts";
 import { drainWindowsDirectorySecurityReads } from "./tools/windows-directory-security.ts";
 
 export function _emit(this: AgentSession, event: AgentSessionEvent): void {
+	if (isSessionLoadEvent(event)) {
+		for (const listener of this._eventListeners) {
+			try {
+				listener(event);
+			} catch {
+				/* A loading display cannot interrupt another subscriber. */
+			}
+		}
+		return;
+	}
 	if (event.type === "agent_start") {
 		if (this._retryStatus === undefined || this._turnStartedAt === undefined) this._turnStartedAt = Date.now();
 		event = { ...event, turnStartedAt: this._turnStartedAt };
@@ -822,6 +833,7 @@ export function subscribe(
 	const listener = listenerOrSource;
 	// Keep dispatch's current array stable when a one-shot subscriber removes itself mid-event.
 	this._eventListeners = [...this._eventListeners, listener];
+	replaySessionOpen(this, listener);
 
 	// Return unsubscribe function for this specific listener
 	return () => {

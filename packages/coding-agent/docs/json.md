@@ -19,18 +19,18 @@ Need to send follow-up commands to a live process or embed Atomic in Node.js? Co
 - **Per-process storage isolation:** Pass `--storage '<json>'`, `--storage-file <path>`, or `--session-store <path>` (with optional `--session-prefix <prefix>`), or set `ATOMIC_STORAGE` or `ATOMIC_SESSIONS_STORAGE` in the environment, to isolate script or CI runs without changing saved settings. See [Selecting storage per process](/storage#selecting-storage-per-process).
 
 <Note>
-If a saved default `provider/model` names an unsupported provider or a storage override fails with `StorageConfigError`, JSON mode writes the diagnostic to stderr and exits with code `1`. By default it leaves stdout empty; when you opt in to loading updates, stdout can contain JSON events from the session open. Supported providers with an unknown model or missing credentials fall back through normal model selection.
+If a saved default `provider/model` names an unsupported provider or a storage override fails with `StorageConfigError`, JSON mode writes the diagnostic to stderr and exits with code `1`. Stdout can contain loading events, but not a model reply. Supported providers with an unknown model or missing credentials fall back through normal model selection.
 </Note>
 
 ## Output format
 
-Each line on stdout is one JSON object terminated by `\n`. Atomic emits the session header before session events (including when `--no-session` is passed, which emits the in-memory session header):
+Each line on stdout is one JSON object terminated by `\n`. [Loading events](/sessions#show-your-own-loading-indicator) come before the session header. Look for `type: "session"` rather than assuming it’s the first line. With `--no-session` the header describes the in-memory session:
 
 ```json
 {"type":"session","version":4,"id":"uuid","createdAt":"2026-01-01T00:00:00.000Z","cwd":"/path"}
 ```
 
-When resuming a session whose worktree blueprint build is running in another process, a runner-level `blueprint_build_waiting` event can arrive **before** the session header. To also receive progress while a session opens, pass `--session-load-events` with `--mode json`. See [Show your own loading indicator](/sessions#show-your-own-loading-indicator).
+When resuming a session whose worktree blueprint build is running in another process, a `blueprint_build_waiting` event can also arrive before the session header.
 
 Session events follow as they occur:
 

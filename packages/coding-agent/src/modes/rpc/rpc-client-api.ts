@@ -33,7 +33,6 @@ import type {
 	RpcResponse,
 	RpcResumeNotice,
 	RpcSessionInfo,
-	RpcSessionLoadOptions,
 	RpcSessionState,
 	RpcSlashCommand,
 } from "./rpc-types.ts";
@@ -89,8 +88,8 @@ export abstract class RpcClientApi {
 	async clearQueue(): Promise<ClearedQueue> {
 		return this.data(await this.request({ type: "clear_queue" }));
 	}
-	async newSession(parentSession?: string, options?: RpcSessionLoadOptions): Promise<{ cancelled: boolean }> {
-		return this.data(await this.request({ type: "new_session", parentSession, ...options }));
+	async newSession(parentSession?: string): Promise<{ cancelled: boolean }> {
+		return this.data(await this.request({ type: "new_session", parentSession }));
 	}
 	async deleteSession(sessionId: string): Promise<void> {
 		this.data<void>(await this.request({ type: "delete_session", sessionId }));
@@ -300,26 +299,23 @@ export abstract class RpcClientApi {
 		sessionId: string,
 		cwdOverride?: string,
 		sessionDirectory?: string,
-		options?: RpcSessionLoadOptions,
 	): Promise<{ cancelled: boolean; notices?: readonly RpcResumeNotice[] }> {
-		return this.data(
-			await this.request({ type: "switch_session", sessionId, cwdOverride, sessionDirectory, ...options }),
-		);
+		return this.data(await this.request({ type: "switch_session", sessionId, cwdOverride, sessionDirectory }));
 	}
-	async fork(entryId: string, options?: RpcSessionLoadOptions): Promise<{ text: string; cancelled: boolean }> {
-		return this.data(await this.request({ type: "fork", entryId, ...options }));
+	async fork(entryId: string): Promise<{ text: string; cancelled: boolean }> {
+		return this.data(await this.request({ type: "fork", entryId }));
 	}
-	async clone(options?: RpcSessionLoadOptions): Promise<{ cancelled: boolean }> {
-		return this.data(await this.request({ type: "clone", ...options }));
+	async clone(): Promise<{ cancelled: boolean }> {
+		return this.data(await this.request({ type: "clone" }));
 	}
 	async importFromJsonl(
 		inputPath: string,
-		options?: RpcSessionLoadOptions & { cwdOverride?: string },
+		cwdOverride?: string,
 	): Promise<{ cancelled: boolean; notices?: readonly RpcResumeNotice[] }> {
-		return this.data(await this.request({ type: "import_session", inputPath, ...options }));
+		return this.data(await this.request({ type: "import_session", inputPath, cwdOverride }));
 	}
-	async reload(options?: RpcSessionLoadOptions): Promise<void> {
-		this.data(await this.request({ type: "reload", ...options }));
+	async reload(): Promise<void> {
+		this.data(await this.request({ type: "reload" }));
 	}
 	async getForkMessages(): Promise<Array<{ entryId: string; text: string }>> {
 		return this.data<{ messages: Array<{ entryId: string; text: string }> }>(

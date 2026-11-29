@@ -5,7 +5,7 @@
 ### Added
 
 - Show a theme-matched loading animation for slow session opens, switches, forks, and reloads in the TUI.
-- Apps and scripts can opt in to session loading updates through the SDK, RPC, and CLI JSON output.
+- The SDK, RPC, and CLI JSON output report when a session is loading and when it finishes or fails.
 
 ### Changed
 

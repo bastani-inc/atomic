@@ -1787,7 +1787,7 @@ Returns `{"completions": null}` when the command does not exist or does not prov
 
 ## Events
 
-Events stream to stdout as JSON lines. Most events carry no `id`. Shell updates (`bash_execution_update`) and [opt-in session loading updates](/sessions#show-your-own-loading-indicator) carry the originating command's `id`.
+Events stream to stdout as JSON lines. Most events carry no `id`. Shell updates (`bash_execution_update`) and [session loading updates](/sessions#show-your-own-loading-indicator) carry the originating command's `id` when provided. Ignore event types your client doesn’t use.
 
 ### Event types
 

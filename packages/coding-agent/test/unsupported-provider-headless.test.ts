@@ -367,6 +367,19 @@ describe("unsupported provider in headless modes", () => {
 		for (const dir of tempDirs.splice(0)) await removeTempRootReleasingBroker(dir);
 	});
 
+	function expectOnlyStartupOutput(mode: "text" | "json", stdout: string): void {
+		const types = stdout
+			.split("\n")
+			.filter(Boolean)
+			.map((line) => (JSON.parse(line) as { type: string }).type);
+		if (mode === "text") expect(types).toEqual([]);
+		else {
+			expect(types[0]).toBe("session_load_started");
+			expect(types.at(-1)).toBe("session_load_finished");
+			expect(types.slice(1, -1).every((type) => type === "session_load_progress")).toBe(true);
+		}
+	}
+
 	for (const mode of ["text", "json"] as const) {
 		it(`${mode} print fails before prompting and keeps stdout clean`, async () => {
 			const args =
@@ -378,8 +391,7 @@ describe("unsupported provider in headless modes", () => {
 			expect(result.code).toBe(1);
 			expect(result.stderr).toContain(WARNING);
 			expect(result.stderr).not.toContain("API key");
-			expect(result.stdout).toBe("");
-			for (const line of result.stdout.split("\n").filter(Boolean)) expect(() => JSON.parse(line)).not.toThrow();
+			expectOnlyStartupOutput(mode, result.stdout);
 		});
 	}
 
@@ -394,7 +406,7 @@ describe("unsupported provider in headless modes", () => {
 			expect(result.code).toBe(1);
 			expect(result.stderr).toContain(WARNING);
 			expect(result.stderr).not.toContain("API key");
-			expect(result.stdout).toBe("");
+			expectOnlyStartupOutput(mode, result.stdout);
 		});
 	}
 

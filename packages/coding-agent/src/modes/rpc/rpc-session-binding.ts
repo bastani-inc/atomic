@@ -12,6 +12,7 @@ import {
 	type QueuedDeliveryRelay,
 	withQueuedDeliveryChange,
 } from "../../core/queued-message-delivery.ts";
+import { isSessionLoadEvent } from "../../core/session-load-events.js";
 import { userMessageOrigin } from "../../core/user-message-origin.js";
 import type { EngineCustomUiService } from "../interactive-engine/engine-custom-ui.ts";
 import type { EngineInputFormService } from "../interactive-engine/engine-input-form.ts";
@@ -279,6 +280,7 @@ export class RpcSessionBinding {
 		this.releaseDroppedQueuedMessages =
 			this.queuedDeliveries === undefined ? undefined : keepDroppedQueuedMessages(session);
 		this.unsubscribe = session.subscribe((event) => {
+			if (isSessionLoadEvent(event)) return;
 			// A finished message carries its save receipt, so a host can tell which saved entry its rows show.
 			const saved = event.type === "message_end" ? session.entryReceipt?.(event.message) : undefined;
 			const receipt = this.writeEngineLine && chatReceipt(event);

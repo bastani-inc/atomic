@@ -9,6 +9,7 @@ import type { AgentSessionInternalSurface } from "./agent-session-methods.ts";
 import { onSessionClose } from "./agent-session-release.ts";
 import { type AtomicOAuthLoginCallbacks, loginRuntimeOAuthProvider } from "./agent-session-runtime-auth.ts";
 import type { AgentSessionRuntimeDiagnostic, AgentSessionServices } from "./agent-session-services.ts";
+import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-types.js";
 import { asyncScope } from "./async-scope.ts";
 import type {
 	ProjectTrustContext,
@@ -51,9 +52,11 @@ import {
 } from "./session-lifecycle-work.ts";
 import {
 	observeSessionLoadHistory,
-	type SessionLoadOptions,
+	replaySessionOpen,
 	type SessionLoadPhase,
+	withInitialSessionLoad,
 	withSessionLoadEvents,
+	withSessionLoadPhase,
 } from "./session-load-events.js";
 import { SessionEntryError, SessionManager } from "./session-manager.ts";
 import { type StorageFailureCause, StorageRollbackError } from "./storage/errors.js";
@@ -156,6 +159,8 @@ export const HOST_STARTED_SESSION: unique symbol = Symbol("host-started-session"
 
 export class AgentSessionRuntime {
 	private rebindSession?: (session: AgentSession) => Promise<void>;
+	private readonly listeners = new Set<AgentSessionEventListener>();
+	private unsubscribeSessionEvents?: () => void;
 	private beforeSessionInvalidate?: () => void;
 	private projectTrustContextFactory?: (cwd: string) => ProjectTrustContext;
 	private closed = false;
@@ -205,11 +210,12 @@ export class AgentSessionRuntime {
 	}
 
 	private replace<T extends { cancelled: boolean }>(
-		operation: (phase?: SessionLoadPhase) => Promise<T>,
-		onLoadEvent?: SessionLoadOptions["onLoadEvent"],
+		target: string,
+		operation: (phase: SessionLoadPhase) => Promise<T>,
 	): Promise<T> {
 		return withSessionLoadEvents(
-			onLoadEvent,
+			target,
+			(event) => this.emitEvent(event),
 			(phase) => this.replaceOperation(() => operation(phase)),
 			({ cancelled }) => cancelled,
 		);
@@ -257,6 +263,34 @@ export class AgentSessionRuntime {
 			return Promise.reject(error);
 		}
 		return trackSessionWork(this, operation);
+	}
+
+	/** Subscribe to the active session's events across replacements. Replays this runtime's initial open. */
+	subscribe(listener: AgentSessionEventListener): () => void {
+		const subscription = (event: AgentSessionEvent) => listener(event);
+		this.listeners.add(subscription);
+		if (this.listeners.size === 1) this.bindSessionEvents();
+		replaySessionOpen(this, subscription);
+		return () => {
+			this.listeners.delete(subscription);
+			if (this.listeners.size === 0) this.bindSessionEvents();
+		};
+	}
+
+	private bindSessionEvents(): void {
+		this.unsubscribeSessionEvents?.();
+		this.unsubscribeSessionEvents =
+			this.listeners.size > 0 ? this._session.subscribe((event) => this.emitEvent(event)) : undefined;
+	}
+
+	private emitEvent(event: AgentSessionEvent): void {
+		for (const listener of [...this.listeners]) {
+			try {
+				listener(event);
+			} catch {
+				/* A listener cannot interrupt other subscribers. */
+			}
+		}
 	}
 
 	/** Bind a process-local trust UI; closures never cross the engine RPC boundary. */
@@ -624,6 +658,7 @@ export class AgentSessionRuntime {
 				this._diagnostics = result.diagnostics;
 				this._modelFallbackMessage = result.modelFallbackMessage;
 				this._modelFallbackReason = result.modelFallbackReason;
+				this.bindSessionEvents();
 				if (setup) {
 					await setup(result.session.sessionManager);
 					this.assertOpen();
@@ -755,9 +790,9 @@ export class AgentSessionRuntime {
 			 * {@link HOST_STARTED_SESSION} from an interactive engine whose host created it.
 			 */
 			startedSession?: SessionManager | typeof HOST_STARTED_SESSION;
-		} & SessionLoadOptions,
+		},
 	): Promise<{ cancelled: boolean }> {
-		return this.replace(async (phase) => {
+		return this.replace(sessionId, async (phase) => {
 			const beforeResult = await this.emitBeforeSwitch("resume", sessionId);
 			this.assertOpen();
 			if (beforeResult.cancelled) {
@@ -766,13 +801,12 @@ export class AgentSessionRuntime {
 
 			const previousSessionId = this.session.sessionId;
 			const onProgress = options?.onProgress;
-			const report: SessionLoadPhase | undefined =
-				phase && onProgress
-					? (message, entries) => {
-							onProgress(message);
-							phase(message, entries);
-						}
-					: (phase ?? onProgress);
+			const report: SessionLoadPhase = onProgress
+				? (message, entries) => {
+						onProgress(message);
+						phase(message, entries);
+					}
+				: phase;
 			const openHistory = () =>
 				this.boundedSessionLookup(
 					this.session.sessionManager.openSessionById(sessionId, options?.cwdOverride, options?.sessionDirectory, {
@@ -780,8 +814,8 @@ export class AgentSessionRuntime {
 					}),
 					sessionId,
 				);
-			report?.("Reading session history");
-			const opened = await (report ? observeSessionLoadHistory(report, openHistory) : openHistory());
+			report("Reading session history");
+			const opened = await observeSessionLoadHistory(report, openHistory);
 			if (options?.startedSession === HOST_STARTED_SESSION) opened.markSessionStarted();
 			else if (options?.startedSession instanceof SessionManager)
 				await options.startedSession.handOverStartedSession(opened);
@@ -802,7 +836,7 @@ export class AgentSessionRuntime {
 					sessionManager.getCwd(),
 				),
 			};
-			report?.("Preparing session");
+			report("Preparing session");
 			await this.settleActiveResponseBeforeTeardown();
 			this.assertOpen();
 			const complete = await this.createRuntime.prepareResume?.(runtimeOptions);
@@ -811,24 +845,22 @@ export class AgentSessionRuntime {
 			await this.apply(await (complete ? complete() : this.createRuntime(runtimeOptions)), options?.withSession);
 			this.resumeNoticeQueue.push(...unrecorded);
 			return { cancelled: false };
-		}, options?.onLoadEvent);
+		});
 	}
 
-	async newSession(
-		options?: {
-			parentSession?: string;
-			setup?: (sessionManager: SessionManager) => Promise<void>;
-			withSession?: (ctx: ReplacedSessionContext) => Promise<void>;
-		} & SessionLoadOptions,
-	): Promise<{ cancelled: boolean }> {
-		return this.replace(async (phase) => {
+	async newSession(options?: {
+		parentSession?: string;
+		setup?: (sessionManager: SessionManager) => Promise<void>;
+		withSession?: (ctx: ReplacedSessionContext) => Promise<void>;
+	}): Promise<{ cancelled: boolean }> {
+		return this.replace(this.cwd, async (phase) => {
 			const beforeResult = await this.emitBeforeSwitch("new");
 			this.assertOpen();
 			if (beforeResult.cancelled) {
 				return beforeResult;
 			}
 
-			phase?.("Starting session");
+			phase("Starting session");
 			const previousSessionId = this.session.sessionId;
 			const sessionManager = await SessionManager.create(this.session.sessionManager.getSessionStore(), this.cwd, {
 				parentSession: options?.parentSession,
@@ -846,7 +878,7 @@ export class AgentSessionRuntime {
 				options?.setup,
 			);
 			return { cancelled: false };
-		}, options?.onLoadEvent);
+		});
 	}
 
 	async fork(
@@ -854,16 +886,16 @@ export class AgentSessionRuntime {
 		options?: {
 			position?: "before" | "at";
 			withSession?: (ctx: ReplacedSessionContext) => Promise<void>;
-		} & SessionLoadOptions,
+		},
 	): Promise<{ cancelled: boolean; selectedText?: string }> {
-		return this.replace(async (phase) => {
+		return this.replace(this.session.sessionId, async (phase) => {
 			const position = options?.position ?? "before";
 			const beforeResult = await this.emitBeforeFork(entryId, { position });
 			this.assertOpen();
 			if (beforeResult.cancelled) {
 				return { cancelled: true };
 			}
-			phase?.(position === "at" ? "Cloning session" : "Forking session");
+			phase(position === "at" ? "Cloning session" : "Forking session");
 			let targetLeafId: string | null;
 			let selectedText: string | undefined;
 
@@ -888,7 +920,7 @@ export class AgentSessionRuntime {
 			// checkout its header names, which may be missing on this machine (#4748).
 			const openHistory = () =>
 				this.session.sessionManager.openSessionById(previousSessionId, this.session.sessionManager.getCwd());
-			const sessionManager = await (phase ? observeSessionLoadHistory(phase, openHistory) : openHistory());
+			const sessionManager = await observeSessionLoadHistory(phase, openHistory);
 			if (!targetLeafId) {
 				await sessionManager.newSession({ parentSession: previousSessionId });
 			} else {
@@ -905,18 +937,13 @@ export class AgentSessionRuntime {
 				options?.withSession,
 			);
 			return { cancelled: false, selectedText };
-		}, options?.onLoadEvent);
+		});
 	}
 
 	/** Import a format-4 JSONL export into the active session store. */
-	async importFromJsonl(
-		inputPath: string,
-		options?: string | ({ cwdOverride?: string } & SessionLoadOptions),
-	): Promise<{ cancelled: boolean }> {
-		const cwdOverride = typeof options === "string" ? options : options?.cwdOverride;
-		const onLoadEvent = typeof options === "string" ? undefined : options?.onLoadEvent;
-		return this.replace(async (phase) => {
-			phase?.("Importing session");
+	async importFromJsonl(inputPath: string, cwdOverride?: string): Promise<{ cancelled: boolean }> {
+		return this.replace(inputPath, async (phase) => {
+			phase("Importing session");
 			const resolvedPath = resolvePath(inputPath);
 			if (!(await pathExists(resolvedPath))) throw new SessionImportFileNotFoundError(resolvedPath);
 			const source = await JsonlSessionStore.open(dirname(resolvedPath), { scanExisting: false });
@@ -932,7 +959,7 @@ export class AgentSessionRuntime {
 			const previousSessionId = this.session.sessionId;
 			const importHistory = () => this.session.sessionManager.importFromJsonl(resolvedPath, cwdOverride);
 			const { sessionManager, unrecorded } = await this.resumeWorktree(
-				await (phase ? observeSessionLoadHistory(phase, importHistory) : importHistory()),
+				await observeSessionLoadHistory(phase, importHistory),
 				undefined,
 				"switch-session",
 				phase,
@@ -954,7 +981,7 @@ export class AgentSessionRuntime {
 			);
 			this.resumeNoticeQueue.push(...unrecorded);
 			return { cancelled: false };
-		}, onLoadEvent);
+		});
 	}
 
 	/**
@@ -979,12 +1006,11 @@ export class AgentSessionRuntime {
 	 * when another node released it, has its checkouts prepared first, as `/resume` prepares them, and continues where
 	 * they were restored. Lookups in shared storage are bounded as `/resume`'s are.
 	 */
-	rehydrate(
-		sessionId: string,
-		options?: { readonly history?: "tail" | "full" } & SessionLoadOptions,
-	): Promise<AgentSession> {
-		return withSessionLoadEvents(options?.onLoadEvent, (phase) =>
-			this.rehydrateSession(sessionId, options?.history, phase),
+	rehydrate(sessionId: string, options?: { readonly history?: "tail" | "full" }): Promise<AgentSession> {
+		return withSessionLoadEvents(
+			sessionId,
+			(event) => this.emitEvent(event),
+			(phase) => this.rehydrateSession(sessionId, options?.history, phase),
 		);
 	}
 
@@ -1053,15 +1079,17 @@ export class AgentSessionRuntime {
 		const sessionManager = await this.continueWhereItWorked(opened, history, phase);
 		phase?.("Preparing session");
 		const cwd = sessionManager.getCwd();
-		const result = await sessionLifecycleCreation.run({ scope: {} }, () =>
-			this.sessionFactory({
-				cwd,
-				agentDir: this.services.agentDir,
-				sessionManager,
-				sessionStartEvent: { type: "session_start", reason: "resume" },
-				...(cwd === this.services.cwd ? { services: this.services } : {}),
-			}),
-		);
+		const create = () =>
+			sessionLifecycleCreation.run({ scope: {} }, () =>
+				this.sessionFactory({
+					cwd,
+					agentDir: this.services.agentDir,
+					sessionManager,
+					sessionStartEvent: { type: "session_start", reason: "resume" },
+					...(cwd === this.services.cwd ? { services: this.services } : {}),
+				}),
+			);
+		const result = await (phase ? withSessionLoadPhase(phase, create) : create());
 		const session = result.session;
 		this.rehydrated.set(sessionId, session);
 		onSessionClose(session as unknown as AgentSessionInternalSurface, () => this.rehydrated.delete(sessionId));
@@ -1179,36 +1207,39 @@ export async function createAgentSessionRuntime(
 		 * worktree starts the first turn while its blueprint build runs, unless `resume.waitForBlueprint` is set.
 		 */
 		interactive?: boolean;
-	} & SessionLoadOptions,
+	},
 ): Promise<AgentSessionRuntime> {
-	return withSessionLoadEvents(options.onLoadEvent, async (phase) => {
-		phase?.("Preparing session");
-		try {
-			await assertSessionCwdExists(options.sessionManager, options.cwd);
-			const { onLoadEvent: _observer, ...factoryOptions } = options;
-			const create = () =>
-				sessionLifecycleCreation.run({ scope: {} }, () => createRuntime(phase ? factoryOptions : options));
-			const result = await (phase ? observeSessionLoadHistory(phase, create) : create());
-			return new AgentSessionRuntime(
-				result.session,
-				result.services,
-				createRuntime,
-				result.diagnostics,
-				result.modelFallbackMessage,
-				result.modelFallbackReason,
-				options.interactive,
-			);
-		} catch (error) {
-			const store = ownedSessionManagerStores.get(options.sessionManager);
-			ownedSessionManagerStores.delete(options.sessionManager);
+	return withInitialSessionLoad(
+		options.sessionManager.getSessionId(),
+		async (phase) => {
+			phase("Preparing session");
 			try {
-				await store?.close();
-			} catch (cause) {
-				throw new StorageRollbackError(error as StorageFailureCause, cause as StorageFailureCause);
+				await assertSessionCwdExists(options.sessionManager, options.cwd);
+				const result = await observeSessionLoadHistory(phase, () =>
+					sessionLifecycleCreation.run({ scope: {} }, () => createRuntime(options)),
+				);
+				return new AgentSessionRuntime(
+					result.session,
+					result.services,
+					createRuntime,
+					result.diagnostics,
+					result.modelFallbackMessage,
+					result.modelFallbackReason,
+					options.interactive,
+				);
+			} catch (error) {
+				const store = ownedSessionManagerStores.get(options.sessionManager);
+				ownedSessionManagerStores.delete(options.sessionManager);
+				try {
+					await store?.close();
+				} catch (cause) {
+					throw new StorageRollbackError(error as StorageFailureCause, cause as StorageFailureCause);
+				}
+				throw error;
 			}
-			throw error;
-		}
-	});
+		},
+		(runtime) => runtime,
+	);
 }
 
 export {
@@ -1219,4 +1250,3 @@ export {
 	createAgentSessionFromServices,
 	createAgentSessionServices,
 } from "./agent-session-services.ts";
-export type { SessionLoadEvent, SessionLoadOptions } from "./session-load-events.js";

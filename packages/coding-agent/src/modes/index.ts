@@ -14,6 +14,5 @@ export type {
 	RpcExtensionUIResponse,
 	RpcResponse,
 	RpcSessionLoadEvent,
-	RpcSessionLoadOptions,
 	RpcSessionState,
 } from "./rpc/rpc-types.ts";

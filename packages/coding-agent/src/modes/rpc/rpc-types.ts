@@ -130,13 +130,9 @@ export interface RpcHistoryChunk {
 	readonly nextOffset?: number;
 }
 
-export interface RpcSessionLoadOptions {
-	/** Send session-load events with this command's id before its usual response. */
-	reportSessionLoad?: true;
-}
-
 export type RpcSessionLoadEvent = import("../../core/session-load-events.js").SessionLoadEvent & {
-	readonly id: string;
+	/** The request that loaded the session, when the load was requested by a command with an id. */
+	readonly id?: string;
 };
 
 export type RpcCommand =
@@ -155,7 +151,7 @@ export type RpcCommand =
 	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
 	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
 	| { id?: string; type: "abort" }
-	| ({ id?: string; type: "new_session"; parentSession?: string } & RpcSessionLoadOptions)
+	| { id?: string; type: "new_session"; parentSession?: string }
 	| { id?: string; type: "delete_session"; sessionId?: string }
 
 	// State
@@ -256,7 +252,7 @@ export type RpcCommand =
 			withoutGit?: boolean;
 	  }
 	| { id?: string; type: "export_html"; outputPath?: string }
-	| ({
+	| {
 			id?: string;
 			type: "switch_session";
 			sessionId: string;
@@ -267,12 +263,10 @@ export type RpcCommand =
 			 * peer's value is ignored.
 			 */
 			startedSession?: boolean;
-			/** Requests correlated phase messages on the interactive engine's private channel. */
-			reportLoadProgress?: true;
-	  } & RpcSessionLoadOptions)
-	| ({ id?: string; type: "import_session"; inputPath: string; cwdOverride?: string } & RpcSessionLoadOptions)
-	| ({ id?: string; type: "fork"; entryId: string } & RpcSessionLoadOptions)
-	| ({ id?: string; type: "clone" } & RpcSessionLoadOptions)
+	  }
+	| { id?: string; type: "import_session"; inputPath: string; cwdOverride?: string }
+	| { id?: string; type: "fork"; entryId: string }
+	| { id?: string; type: "clone" }
 	| { id?: string; type: "get_fork_messages" }
 	| { id?: string; type: "get_entries"; since?: string }
 	| {
@@ -296,7 +290,7 @@ export type RpcCommand =
 			options?: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string };
 	  }
 	| { id?: string; type: "set_label"; entryId: string; label?: string }
-	| ({ id?: string; type: "reload" } & RpcSessionLoadOptions)
+	| { id?: string; type: "reload" }
 	| { id?: string; type: "start_pending_recovery"; reason?: SessionRecoveryReason }
 	| { id?: string; type: "start_pending_recovery_restore"; reason?: SessionRecoveryReason }
 	| { id?: string; type: "get_shortcuts" }
@@ -725,7 +719,7 @@ export type RpcErrorDetails =
 // ============================================================================
 
 /** Events streamed by RPC mode as session activity occurs. */
-export type RpcEvent = JsonAgentSessionEvent;
+export type RpcEvent = Exclude<JsonAgentSessionEvent, { loadId: string }> | RpcSessionLoadEvent;
 
 /** Exit code of an RPC process whose shutdown failed after a clean stdin close or shutdown request. */
 export const RPC_SHUTDOWN_FAILED_EXIT_CODE = 1;
