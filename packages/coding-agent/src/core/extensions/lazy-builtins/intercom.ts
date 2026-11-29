@@ -3,7 +3,7 @@ import { Text } from "@bastani/atomic-tui";
 import { APP_NAME, getEnvValue } from "../../../config.js";
 import { renderDormantIntercomWakeMessage } from "../../../modes/interactive/components/dormant-builtin-messages.js";
 import type { SessionEntry } from "../../session-manager.ts";
-import type { WaitPolicy } from "../../tasks/contracts.js";
+import { observationWaitSchema, prepareObservationWait } from "../../tools/wait-args.js";
 import type { LazyBuiltinController, LazyBuiltinSpec } from "../lazy-builtin.js";
 import { isStaleExtensionContextError } from "../stale-context.ts";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition, ToolScriptAccess } from "../types.ts";
@@ -186,21 +186,10 @@ const intercomScriptAccess: ToolScriptAccess<{ action: string; to?: string; repl
 	refuse: refuseIntercomScriptCall,
 };
 
-const askWaitSchema = Type.Unsafe<WaitPolicy>({
-	type: "object",
-	properties: {
-		kind: { type: "string", enum: ["background", "foreground"] },
-		budgetMs: {
-			type: "number",
-			minimum: 0,
-			description: "Foreground observation budget in milliseconds; only valid with foreground.",
-		},
-	},
-	required: ["kind"],
-	additionalProperties: false,
-	description:
-		"For 'ask': how long to wait for the reply before yielding, as in bash. Omit for owner-configured automatic yield (default 10s). The ask stays pending after a yield and its reply arrives later as a message.",
-});
+const askWaitSchema = {
+	...observationWaitSchema,
+	description: `For 'ask'. ${observationWaitSchema.description} The ask stays pending after a yield and its reply arrives later as a message.`,
+};
 
 const askIdSchema = Type.String({
 	description:
@@ -786,6 +775,7 @@ export const intercomLazyBuiltinSpec: LazyBuiltinSpec = {
 			description: INTERCOM_DESCRIPTION,
 			promptSnippet: INTERCOM_PROMPT_SNIPPET,
 			parameters: createIntercomParameters(),
+			prepareArguments: (args) => prepareObservationWait(args, "ask wait"),
 			execute: (...args) => controller.executeTool("intercom", args),
 			renderCall: (...args) => renderCallFallback(controller, "intercom", args),
 			renderResult: (...args) => renderResultFallback(controller, "intercom", args),

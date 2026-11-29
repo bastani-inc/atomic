@@ -48,7 +48,7 @@ import { ShellTimeoutError } from "./shell-errors.ts";
 import { addShellOutputPreview, formatTruncationNotice, rebuildShellWaitResult } from "./shell-task-render.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult } from "./truncate.ts";
-import { isPlainObject, isValidBudgetMs, prepareWaitableToolInput } from "./wait-args.js";
+import { isPlainObject, observationWaitSchema, prepareWaitableToolInput, waitBudgetSchema } from "./wait-args.js";
 
 const STRUCTURED_OUTPUT_MAX_BYTES = 1024 * 1024;
 const bashOutputSchema = Type.Object({
@@ -77,23 +77,7 @@ const bashBaseSchema = Type.Object(
 					"Optional deadline in seconds, greater than 0. Omit it for no time limit: the command runs until it finishes or is stopped.",
 			}),
 		),
-		wait: Type.Optional(
-			Type.Unsafe<WaitPolicy>({
-				type: "object",
-				properties: {
-					kind: { type: "string", enum: ["background", "foreground"] },
-					budgetMs: {
-						type: "number",
-						minimum: 0,
-						description: "Foreground observation budget in milliseconds; only valid with foreground.",
-					},
-				},
-				required: ["kind"],
-				additionalProperties: false,
-				description:
-					"Observation policy; it never stops the command. Omit for owner-configured automatic yield (default 10s).",
-			}),
-		),
+		wait: Type.Optional(observationWaitSchema),
 		cwd: Type.Optional(Type.String({ description: "Working directory for the command." })),
 		pty: Type.Optional(Type.Boolean({ description: "Run with PTY handling." })),
 		heartbeatMs: Type.Optional(
@@ -119,11 +103,7 @@ const bashSchema = Type.Unsafe<ShellCommandInput | ShellWaitInput>({
 			description: "Observe an existing asynchronous task without executing a command.",
 		},
 		id: { type: "string", description: "Existing task ID owned by this session." },
-		budgetMs: {
-			type: "number",
-			minimum: 0,
-			description: "Observation budget in milliseconds; omitted uses owner policy.",
-		},
+		budgetMs: waitBudgetSchema,
 	},
 	required: [],
 });
@@ -503,15 +483,6 @@ export function createBashToolDefinition(
 			if (!isPlainObject(bashCommand))
 				throw new Error("Invalid shell command: command is required; id and budgetMs require action wait");
 			if (bashCommand.action !== undefined) {
-				if (
-					bashCommand.action !== "wait" ||
-					typeof bashCommand.id !== "string" ||
-					Object.keys(bashCommand).some((key) => !["action", "id", "budgetMs"].includes(key)) ||
-					(bashCommand.budgetMs !== undefined && !isValidBudgetMs(bashCommand.budgetMs))
-				)
-					throw new Error(
-						"Invalid shell wait: expected action wait, id, and optional finite non-negative budgetMs",
-					);
 				return waitForSupervisedCommand(options?.taskOwner, bashCommand.id, bashCommand.budgetMs, signal, {
 					tempFilePrefix: presentation.tempFilePrefix,
 					tempDir: resolveSessionTempDir(),

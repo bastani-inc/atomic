@@ -1,6 +1,5 @@
 import type { AgentToolResult } from "@bastani/atomic-agent-core";
 import type { ImageContent, TextContent } from "@bastani/atomic-ai";
-import { Type } from "@bastani/atomic-ai/utils/typebox/index";
 import { sleepFor } from "@bastani/atomic-timers";
 import { COMMAND_FOREGROUND_BUDGET_MS } from "../tasks/command-output.js";
 import {
@@ -11,7 +10,7 @@ import {
 } from "../tasks/completion.js";
 import type { WaitPolicy } from "../tasks/contracts.js";
 import { historyTaskTimeBudget } from "./history-session.js";
-import { isValidBudgetMs, normalizeWaitPolicy, prepareWaitableToolInput } from "./wait-args.js";
+import { prepareWaitableToolInput, waitBudgetSchema } from "./wait-args.js";
 
 /**
  * History calls one session runs at once with no time limit; a call past it is refused. They are scans in this process,
@@ -211,8 +210,7 @@ export class HistoryTaskRegistry {
 		if (this.closed) return call.run(call.signal);
 		if (this.running.size + this.observing >= MAX_ACTIVE_HISTORY_TASKS) throw new Error(HISTORY_TASK_LIMIT_MESSAGE);
 		call.signal?.throwIfAborted();
-		const budgetMs =
-			call.wait === undefined ? this.automaticBudgetMs() : call.wait.kind === "background" ? 0 : call.wait.budgetMs;
+		const budgetMs = call.wait?.kind === "background" ? 0 : (call.wait?.budgetMs ?? this.automaticBudgetMs());
 		const controller = new AbortController();
 		const stopWithCall = () => controller.abort(call.signal?.reason);
 		call.signal?.addEventListener("abort", stopWithCall, { once: true });
@@ -329,28 +327,6 @@ export function namesHistoryUrl(paths: string | readonly string[] | undefined): 
 	return (typeof paths === "string" ? [paths] : paths).some((path) => path.trim().startsWith("history://"));
 }
 
-/** Validates and normalizes a `wait` policy of `read` or `search`, as bash validates its own. */
-export function validateHistoryWait(wait: unknown): WaitPolicy | undefined {
-	return normalizeWaitPolicy(wait, "wait");
-}
-
-/** The `wait` parameter of `read` and `search`, the same observation policy as bash's. */
-export const historyWaitSchema = Type.Unsafe<WaitPolicy>({
-	type: "object",
-	properties: {
-		kind: { type: "string", enum: ["background", "foreground"] },
-		budgetMs: {
-			type: "number",
-			minimum: 0,
-			description: "How long to wait, in milliseconds; only valid with kind foreground.",
-		},
-	},
-	required: ["kind"],
-	additionalProperties: false,
-	description:
-		"How long to wait for a history:// read or search, as for bash. Omit to wait the default time (10 seconds unless configured); a call still running after that keeps running as a background task.",
-});
-
 /** The properties that observe an existing history task instead of starting a call. */
 export const historyWaitActionProperties = {
 	action: {
@@ -359,11 +335,7 @@ export const historyWaitActionProperties = {
 		description: "Wait for a background history task started earlier, instead of starting a new call.",
 	},
 	id: { type: "string", description: "History task ID returned by an earlier call, such as history-3." },
-	budgetMs: {
-		type: "number",
-		minimum: 0,
-		description: "How long to wait, in milliseconds; omit to wait the default time.",
-	},
+	budgetMs: waitBudgetSchema,
 } as const;
 
 export type HistoryWaitInput = { action: "wait"; id: string; budgetMs?: number };
@@ -391,17 +363,9 @@ export function prepareHistoryAwareInput<T>(
 /** Runs `action: "wait"` of `read` or `search` against the session's history tasks. */
 export function waitForHistoryTask(
 	registry: HistoryTaskRegistry | undefined,
-	input: { readonly action?: unknown; readonly id?: unknown; readonly budgetMs?: unknown },
-	tool: string,
+	input: HistoryWaitInput,
 	signal: AbortSignal | undefined,
 ): Promise<AgentToolResult<unknown>> {
-	const budgetMs = input.budgetMs === null ? undefined : input.budgetMs;
-	if (
-		input.action !== "wait" ||
-		typeof input.id !== "string" ||
-		(budgetMs !== undefined && !isValidBudgetMs(budgetMs))
-	)
-		throw new Error(`Invalid ${tool} wait: expected action wait, id, and optional finite non-negative budgetMs`);
 	if (!registry) throw new Error("History task wait requires a session");
-	return registry.wait(input.id, budgetMs, signal);
+	return registry.wait(input.id, input.budgetMs, signal);
 }

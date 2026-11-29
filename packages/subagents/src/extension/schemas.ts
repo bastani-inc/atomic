@@ -2,6 +2,7 @@
  * TypeBox schemas for subagent tool parameters
  */
 
+import { prepareWaitActionBudget, waitBudgetSchema } from "@bastani/atomic";
 import { type Static, Type } from "@bastani/atomic-ai";
 import { withoutLegacyWait } from "../runs/foreground/legacy-foreground-wait.js";
 import { warnRemovedRoutingOption } from "../shared/removed-routing-warning.js";
@@ -158,12 +159,10 @@ const ControlOverrides = Type.Object({
 
 export const SubagentParams = Type.Object(
 	{
-		budgetMs: Type.Optional(
-			Type.Number({
-				description:
-					"action='wait' only: how long to wait for the task, in milliseconds; omitted uses the owner's budget. The task keeps running when the wait ends.",
-			}),
-		),
+		budgetMs: Type.Optional({
+			...waitBudgetSchema,
+			description: `For action 'wait' only. ${waitBudgetSchema.description} The task keeps running when the wait ends.`,
+		}),
 		heartbeatMs: Type.Optional(heartbeatSchema("each child; a task's own wins")),
 		agent: Type.Optional(
 			Type.String({ description: "Agent name (SINGLE mode) or target for management get/update/delete" }),
@@ -301,7 +300,8 @@ export function prepareSubagentArguments(args: unknown): Static<typeof SubagentP
 	if (action !== undefined && (REMOVED_SUBAGENT_ACTIONS as readonly string[]).includes(action))
 		throw new Error(removedSubagentActionMessage(action));
 	if (typeof args !== "object" || args === null || Array.isArray(args)) return args as Static<typeof SubagentParams>;
-	const params = withoutLegacyWait(withoutRemovedLaunchFields(args as { tasks?: unknown }));
+	const cleaned = withoutLegacyWait(withoutRemovedLaunchFields(args as { tasks?: unknown }));
+	const params = action === "wait" ? prepareWaitActionBudget(cleaned, "subagent wait") : cleaned;
 	const tasks = Array.isArray(params.tasks)
 		? params.tasks.map((task: unknown) =>
 				typeof task === "object" && task !== null && !Array.isArray(task) ? withoutRemovedLaunchFields(task) : task,

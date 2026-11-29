@@ -545,6 +545,20 @@ describe("registered blocking intercom tools", () => {
 		);
 	});
 
+	test("intercom ask with a quoted zero and no kind delivers without waiting for a reply (#6758)", async () => {
+		const current = fixture("intercom");
+		const result = await current.tool.execute(
+			"call",
+			{ action: "ask", to: "sibling", message: "Choose", wait: { budgetMs: "0" } },
+			undefined,
+			undefined,
+			context,
+		);
+		assert.equal(result.isError, false);
+		assert.equal(current.sent[0]?.message.text, "Choose");
+		assert.deepEqual(current.waiterCalls, []);
+	});
+
 	test("intercom ask surfaces a correlated failure reply as a tool error", async () => {
 		const current = fixture("intercom");
 		const execution = current.tool.execute(

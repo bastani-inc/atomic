@@ -64,7 +64,7 @@ if (!task) return "No review was started.";
 return await tools.subagent({ action: "wait", id: task.taskId, budgetMs: 2000 });
 ```
 
-  In codemode, always pass `id` (passing `runId` is rejected), pass a non-negative integer for `budgetMs` (defaults to `30000` ms even when a host configures unlimited foreground waits), and note that `pause` and `quit` stops both report `result.status: "paused"`.
+  In codemode, use `id`, not `runId`. `budgetMs` sets how many milliseconds to wait. For example, `2000` and `"2000"` both wait up to two seconds. If you leave it out, the script waits up to 30 seconds. Both `pause` and `quit` report `result.status: "paused"`.
 - **Stopping a subagent.** Ending a wait or timing out a script leaves a launched subagent running. Use `tools.subagent({ action: "quit", id: childId })` to stop it. Verify completed work with the result and your checks, not the launch response.
 - **One-level delegation.** Only the main session launches subagents. If a subagent discovers follow-up work, it reports back so the main session can launch the next batch.
 - **Peer messaging.** Use a shared [Intercom](/intercom) group when subagents need to coordinate, for example to agree which guide covers a shared prerequisite. Pass `group: true` for a new group shared by a batch, or reuse a named `group` across launches. Address each agent by the exact `intercomTarget` from the launch result, not its task ID. Keep independent reviews separate until each reviewer has reached a conclusion.

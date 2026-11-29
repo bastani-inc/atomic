@@ -1,4 +1,9 @@
-import { type ExtensionContext, getSupportedThinkingLevels, validateTaskHeartbeatMs } from "@bastani/atomic";
+import {
+	type ExtensionContext,
+	getSupportedThinkingLevels,
+	normalizeWaitActionBudget,
+	validateTaskHeartbeatMs,
+} from "@bastani/atomic";
 import { handleManagementAction } from "../../agents/agent-management.js";
 import {
 	scriptControlResult,
@@ -134,7 +139,8 @@ async function handleManagementRequest(input: {
 		};
 	}
 	if (action === "wait") {
-		if (isScriptSubagentCall(ctx)) return waitForScriptChild(ctx, params, signal);
+		const budgetMs = normalizeWaitActionBudget(params.budgetMs, "subagent wait");
+		if (isScriptSubagentCall(ctx)) return waitForScriptChild(ctx, { ...params, budgetMs }, signal);
 		const tree = params.id && subagentChildCardRecord(undefined, params.id);
 		const deadline = tree && tree.taskId === params.id ? worktreeWaitDeadline(tree) : undefined;
 		const waitSignal = deadline ? AbortSignal.any([signal, deadline.signal]) : signal;
@@ -142,7 +148,7 @@ async function handleManagementRequest(input: {
 		const observed =
 			host && params.id !== undefined
 				? await host
-						.waitForTask(params.id as import("@bastani/atomic").TaskId, params.budgetMs, undefined, waitSignal)
+						.waitForTask(params.id as import("@bastani/atomic").TaskId, budgetMs, undefined, waitSignal)
 						.finally(() => deadline?.dispose())
 				: { ok: false as const, error: { code: "UnknownTask", message: "Task not found in this owner" } };
 		if (

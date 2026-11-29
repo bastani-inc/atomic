@@ -31,10 +31,8 @@ import {
 	type HistoryTaskRegistry,
 	type HistoryWaitInput,
 	historyWaitActionProperties,
-	historyWaitSchema,
 	namesHistoryUrl,
 	prepareHistoryAwareInput,
-	validateHistoryWait,
 	waitForHistoryTask,
 } from "./history-tasks.ts";
 import { isNotebookPath, readEditableNotebookText } from "./notebook.ts";
@@ -74,7 +72,7 @@ import {
 import { parseSkillUri } from "./skill-protocol.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
-import { isPlainObject } from "./wait-args.js";
+import { isPlainObject, observationWaitSchema } from "./wait-args.js";
 
 const readBaseSchema = Type.Object(
 	{
@@ -82,12 +80,16 @@ const readBaseSchema = Type.Object(
 			description:
 				"File, directory, archive member, SQLite selector, internal resource (skill://, local://, artifact://, conflict://, history://), image, document, or URL to read. Append selectors such as :raw, :conflicts, :N, :A-B, :A+C, or :A-B,C-D to scope output.",
 		}),
-		wait: Type.Optional(historyWaitSchema),
+		wait: Type.Optional({
+			...observationWaitSchema,
+			description: `For history:// calls. ${observationWaitSchema.description}`,
+		}),
 	},
 	{ additionalProperties: false },
 );
 type ReadCallInput = Static<typeof readBaseSchema> & { action?: never; id?: never; budgetMs?: never };
-const readSchema = Type.Unsafe<ReadCallInput | (HistoryWaitInput & Partial<Record<keyof ReadCallInput, never>>)>({
+type ReadWaitInput = HistoryWaitInput & Partial<Record<keyof Static<typeof readBaseSchema>, never>>;
+const readSchema = Type.Unsafe<ReadCallInput | ReadWaitInput>({
 	...readBaseSchema,
 	properties: { ...readBaseSchema.properties, ...historyWaitActionProperties },
 	required: [],
@@ -1006,18 +1008,17 @@ export function createReadToolDefinition(
 			if (!isPlainObject(input))
 				throw new Error("Invalid read call: path is required; id and budgetMs require action wait");
 			if (input.action !== undefined)
-				return asReadResult(await waitForHistoryTask(options?.historyTasks?.(), input, "read", signal));
-			const { path, wait } = input as ReadCallInput;
+				return asReadResult(await waitForHistoryTask(options?.historyTasks?.(), input, signal));
+			const { path, wait } = input;
 			if (typeof path !== "string")
 				throw new Error("Invalid read call: path is required; id and budgetMs require action wait");
-			const policy = validateHistoryWait(wait);
 			const registry = namesHistoryUrl(path) ? options?.historyTasks?.() : undefined;
 			if (!registry) return readPath(toolCallId, path, signal, ctx);
 			return asReadResult(
 				await registry.run({
 					kind: "read",
 					subject: path,
-					wait: policy,
+					wait,
 					signal,
 					run: (callSignal) => readPath(toolCallId, path, callSignal, ctx),
 				}),
