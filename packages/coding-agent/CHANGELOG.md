@@ -4,7 +4,8 @@
 
 ### Changed
 
-- `/usage` shows only the selected account, fills in figures as they arrive, and supports mouse-wheel scrolling when needed ([#6849](https://github.com/bastani-inc/atomic/issues/6849)).
+- `/usage` shows your subscription accounts in one panel and remembers the last figures Atomic received, even after a restart. If a window has reset, it shows `0% used` until new figures arrive. The panel uses the chat’s scrollbar setting ([#6849](https://github.com/bastani-inc/atomic/issues/6849)).
+- Usage reports for scripts and extensions show whether figures are available and when Atomic learned them ([#6849](https://github.com/bastani-inc/atomic/issues/6849)).
 
 ## [0.10.19] - 2026-11-28
 

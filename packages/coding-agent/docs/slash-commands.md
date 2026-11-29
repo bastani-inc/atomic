@@ -16,7 +16,7 @@ Extensions, prompt templates, and skills can add more commands at runtime, so th
 | `/thinking` | `[level]` | Open the thinking-level selector, or set and persist a specific level directly (such as `off`, `low`, `medium`, `high`). |
 | `/scoped-models` | *(bare only)* | Enable or disable models included in `Ctrl+P` / `Shift+Ctrl+P` quick cycling. |
 | `/login` | `[provider]` | Configure subscription, account, or API-key authentication. Passing a provider jumps straight to login, opens the method chooser, or filters the provider list. |
-| `/usage` | *(bare only)* | Check [subscription usage](/guides/subscription-usage) for the selected account without interrupting a reply. Press `r` to refresh or `Esc` to close. |
+| `/usage` | *(bare only)* | Check [subscription usage](/guides/subscription-usage) for your signed-in subscription accounts without interrupting a reply. Press `r` to refresh or `Esc` to close. |
 | `/logout` | `[provider]` | Remove stored credentials from `~/.atomic/agent/auth.json` (and legacy `~/.pi/agent/auth.json`). Does not clear environment variables, CLI flags, or `models.json` keys. |
 
 ## Sessions and context

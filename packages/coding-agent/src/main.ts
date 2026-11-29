@@ -541,12 +541,20 @@ export async function main(argv: string[], options?: MainOptions) {
 		};
 		if (usageCommand) {
 			try {
-				const [{ modelRuntime }, { loadSubscriptionUsage }, { formatUsageReport }] = await Promise.all([
-					loadMetadata(),
-					import("./core/subscription-usage.js"),
-					import("./cli/usage-command.js"),
-				]);
-				const report = await loadSubscriptionUsage(modelRuntime, startupSettingsManager.getDefaultProvider());
+				const [{ modelRuntime }, { loadSubscriptionUsage }, { formatUsageReport }, { withSelectedUsageStore }] =
+					await Promise.all([
+						loadMetadata(),
+						import("./core/subscription-usage.js"),
+						import("./cli/usage-command.js"),
+						import("./core/subscription-usage-storage.js"),
+					]);
+				const report = await withSelectedUsageStore(
+					cwd,
+					agentDir,
+					startupSettingsManager.getSettings(),
+					undefined,
+					(store) => loadSubscriptionUsage(modelRuntime, startupSettingsManager.getDefaultProvider(), { store }),
+				);
 				writeRawStdout(args.includes("--json") ? `${JSON.stringify(report)}\n` : formatUsageReport(report));
 			} catch {
 				process.stderr.write("Could not read subscription accounts.\n");

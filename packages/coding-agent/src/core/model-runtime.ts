@@ -104,7 +104,15 @@ import {
 	sessionAccountCheckpoint,
 } from "./session-account-model.ts";
 import { sessionLifecycleCreation } from "./session-lifecycle-scope.ts";
+import { usageObservationStore } from "./storage/session/usage-observations.js";
 import { readSubscriptionCredential } from "./subscription-usage-credential.js";
+import {
+	isUsageCredential,
+	readUsageAccountKey,
+	type UsageProvider,
+	usageAccountKey,
+	usageCredentialToken,
+} from "./subscription-usage-identity.js";
 
 export type { CreateModelRuntimeOptions, ModelRuntimeAuthOverrides } from "./model-runtime-types.ts";
 
@@ -233,6 +241,22 @@ export class ModelRuntime implements Models {
 				return source ? { ...model, provider: source } : model;
 			},
 			() => this.credentials.reload(),
+			(provider, token) => {
+				const store = usageObservationStore(this);
+				if (!store || !this.getBuiltinAccountProvider(provider)) return undefined;
+				const credential = this.credentials.peek(provider);
+				return (kind, observation) => {
+					const captured =
+						isUsageCredential(kind, credential) && usageCredentialToken(credential) === token
+							? usageAccountKey(kind, credential)
+							: undefined;
+					store.enqueue(captured ?? provider, async () => {
+						const key =
+							captured ?? (await this[readUsageAccountKey](provider, kind, AbortSignal.timeout(500), token));
+						return key ? [key, observation] : undefined;
+					});
+				};
+			},
 		);
 		this.rebuildProviders();
 	}
@@ -902,6 +926,15 @@ export class ModelRuntime implements Models {
 		return this.credentials.read(provider, { signal });
 	}
 
+	[readUsageAccountKey](
+		provider: string,
+		kind: UsageProvider,
+		signal: AbortSignal,
+		token?: string,
+	): Promise<string | undefined> {
+		return this.credentials.usageAccountKey(provider, kind, signal, token);
+	}
+
 	/** Return stored credential metadata synchronously without refreshing auth. */
 	getCredentialSnapshot(providerId: string): Credential | undefined {
 		return this.credentials.peek(normalizeProviderId(providerId));
@@ -1154,7 +1187,8 @@ export class ModelRuntime implements Models {
 		const refreshCatalog = options.refreshCatalog ?? true;
 		const signal = operationSignal(undefined);
 		await this.enqueueCredentialOperation(providerId, signal, async () => {
-			await this.credentials.modify(providerId, async () => credential);
+			const { usageObservationId: _oldUsageId, ...login } = credential;
+			await this.credentials.modify(providerId, async () => login);
 			this.markCatalogInputsChanged();
 			await this.synchronizeCredentialState(providerId, "saveCredential", credential, async () => {
 				if (!refreshCatalog) {

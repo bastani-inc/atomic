@@ -23,7 +23,6 @@ import { prewarmModelApi } from "../../core/model-api-prewarm.ts";
 import { flushRawStdout, rawStdoutWriteFailed, takeOverStdout, writeRawStdout } from "../../core/output-guard.ts";
 import { QueuedDeliveryRelay } from "../../core/queued-message-delivery.ts";
 import { onBlueprintBuildFinished, onBlueprintBuildWaiting } from "../../core/resume/blueprint/barrier.ts";
-import { onSubscriptionUsageObserved } from "../../core/subscription-usage-observations.js";
 import { startedWithHangupIgnored } from "../../utils/inherited-hangup.js";
 import { interactiveEngineStartupEnv, isInteractiveEngineChild } from "../../utils/interactive-engine-env.ts";
 import { exitWithStatus } from "../../utils/process-exit-status.js";
@@ -196,11 +195,6 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime, options: RpcM
 	// with the warnings a resume that waits for it returns.
 	const stopAnnouncingFinished = onBlueprintBuildFinished((finished) => output(finished));
 	const stopAnnouncingWaits = onBlueprintBuildWaiting((waiting) => output(waiting));
-	const stopAnnouncingUsage = interactiveEngineChild
-		? onSubscriptionUsageObserved((provider) => {
-				if (runtimeHost.session.model?.provider === provider) output({ type: "engine_usage_observed", provider });
-			})
-		: undefined;
 	const stopAnnouncingBuilds = () => {
 		stopAnnouncingFinished();
 		stopAnnouncingWaits();
@@ -292,7 +286,6 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime, options: RpcM
 		await handleCommand.disposeActiveBash();
 		sessionBinding.disposeSubscriptions();
 		stopAnnouncingBuilds();
-		stopAnnouncingUsage?.();
 		engineLiveness.stop();
 		customUi?.dispose();
 		renderService?.dispose();

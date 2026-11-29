@@ -6,7 +6,9 @@ description: "Complete API reference for Atomic SDK session options, model scopi
 
 ## Subscription usage
 
-Call `getSubscriptionUsage()` to check account limits without starting a session. It returns a `Promise<SubscriptionUsageReport>` with the same fields as `atomic usage --json`. By default it checks every configured account. Pass `accounts` for specific provider IDs, `maxAgeMs: 0` to check again instead of reusing a recent result, or `signal` to cancel. To include accounts added only to an existing SDK session, pass `modelRuntime: session.modelRuntime`. See [the SDK example](/guides/subscription-usage#check-from-the-sdk) for a script that compares weekly limits.
+Call `getSubscriptionUsage()` to check limits for all configured accounts without starting a chat. It returns the same report as `atomic usage --json`. Pass `accounts` to check only those account IDs, `maxAgeMs: 0` to check again, or `signal` to cancel. To check accounts configured only on an existing session, pass `modelRuntime: session.modelRuntime`.
+
+Each account has `availability`, either `"available"` or `"unavailable"`. For example, `{ availability: "available", observedAt: "2026-11-28T16:30:00.000Z" }` says figures were available at that time. The existing `status` still describes the outcome of the check. See [Check subscription usage](/guides/subscription-usage) for the full report.
 
 ## Options reference
 

@@ -32,7 +32,12 @@ import { usesChatGptCodexTransport, withChatGptCodexTransportRouting } from "./f
 import { installCodexFastRouteWebSocketIdentity } from "./fast-model-routing-transport.ts";
 import type { ModelRuntimeAuthOverrides } from "./model-runtime-types.ts";
 import { admitProviderStream, type ProviderAdmissionOptions } from "./provider-request-admission.js";
-import { observeSubscriptionUsage, openAiDirectUsageObserver } from "./subscription-usage-observations.js";
+import {
+	observeSubscriptionUsage,
+	openAiDirectUsageObserver,
+	subscriptionBearer,
+	type UsageObservationPublisher,
+} from "./subscription-usage-observations.js";
 
 export function mergeHeaders(
 	base: ProviderHeaders | undefined,
@@ -83,18 +88,21 @@ export class ModelRuntimeStreaming {
 	private readonly ownsExtensionTransport: OwnsExtensionTransport;
 	private readonly transportModel: (model: Model<Api>) => Model<Api>;
 	private readonly reloadCredentials: () => Promise<void>;
+	private readonly usagePublisher?: (provider: string, token: string) => UsageObservationPublisher | undefined;
 	constructor(
 		models: MutableModels,
 		resolveAuth: ResolveAuth,
 		ownsExtensionTransport: OwnsExtensionTransport,
 		transportModel: (model: Model<Api>) => Model<Api> = (model) => model,
 		reloadCredentials: () => Promise<void> = async () => {},
+		usagePublisher?: (provider: string, token: string) => UsageObservationPublisher | undefined,
 	) {
 		this.models = models;
 		this.resolveAuth = resolveAuth;
 		this.ownsExtensionTransport = ownsExtensionTransport;
 		this.transportModel = transportModel;
 		this.reloadCredentials = reloadCredentials;
+		this.usagePublisher = usagePublisher;
 	}
 
 	/**
@@ -152,18 +160,25 @@ export class ModelRuntimeStreaming {
 		const credentialHeaderNames = new Set(
 			Object.keys(resolution.auth.headers ?? {}).map((name) => name.toLowerCase()),
 		);
-		if (!this.ownsExtensionTransport(model)) {
+		if (
+			!this.ownsExtensionTransport(model) &&
+			(model.api === "openai-responses" ||
+				model.api === "openai-codex-responses" ||
+				model.api === "anthropic-messages")
+		) {
+			const usageToken = subscriptionBearer({ apiKey, headers });
+			const publishUsage = usageToken ? this.usagePublisher?.(model.provider, usageToken) : undefined;
 			const directUsage =
 				model.api === "openai-responses" &&
 				resolution.source === "OAuth" &&
 				this.transportModel(model).provider === "openai"
-					? openAiDirectUsageObserver(requestModel, { apiKey, headers })
+					? openAiDirectUsageObserver(requestModel, { apiKey, headers }, publishUsage)
 					: undefined;
 			if (directUsage || model.api === "openai-codex-responses" || model.api === "anthropic-messages") {
 				const onResponse = providerOptions.onResponse;
 				providerOptions.onResponse = (response, target) => {
 					if (directUsage) directUsage.headers(response.headers);
-					else observeSubscriptionUsage(requestModel, { apiKey, headers }, response.headers);
+					else observeSubscriptionUsage(requestModel, { apiKey, headers }, response.headers, publishUsage);
 					return onResponse?.(response, target);
 				};
 			}

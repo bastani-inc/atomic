@@ -55,6 +55,7 @@ InteractiveModeBase.prototype.setupExtensionShortcuts = function (
 			this.shutdownRequested = true;
 		},
 		getContextUsage: () => this.session.getContextUsage(),
+		getSubscriptionUsage: (options) => extensionRunner.createContext().getSubscriptionUsage(options),
 		compact: (options) => {
 			void (async () => {
 				try {

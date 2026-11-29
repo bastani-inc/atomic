@@ -52,7 +52,7 @@ function commandList<const Name extends string>(
 
 export const BUILTIN_SLASH_COMMANDS = commandList(CORE_COMMAND_NAMES, [
 	{ name: "settings", description: "Open settings menu" },
-	{ name: "usage", description: "Show subscription usage for the selected account" },
+	{ name: "usage", description: "Show usage for signed-in subscription accounts" },
 	{ name: "model", description: "Select model (opens selector UI)", argumentHint: "<provider/model>" },
 	{ name: "tree", description: "Navigate session tree (switch branches)" },
 	{ name: "thinking", description: "Set thinking level", argumentHint: "<level>" },

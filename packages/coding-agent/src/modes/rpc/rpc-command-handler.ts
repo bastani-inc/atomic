@@ -339,21 +339,19 @@ export function createRpcCommandHandler({
 					const { modelRuntime, model } = session;
 					if (command.type === "list_usage_accounts") {
 						return createRpcSuccessResponse(id, command.type, {
-							accounts: await usage.listUsageAccounts(modelRuntime, model?.provider),
+							accounts: await usage.listUsageAccounts(
+								modelRuntime,
+								model?.provider,
+								undefined,
+								command.subscriptionsOnly === true,
+							),
 						});
-					}
-					if (typeof command.provider === "string" && command.observedOnly === true) {
-						const account = await usage.loadAccountUsage(
-							modelRuntime,
-							normalizeProviderId(command.provider),
-							model?.provider,
-							{ observedOnly: true },
-						);
-						return createRpcSuccessResponse(id, command.type, { accounts: [account] });
 					}
 					const report = await usage.loadSubscriptionUsage(modelRuntime, model?.provider, {
 						accounts: typeof command.provider === "string" ? [command.provider] : undefined,
 						maxAgeMs: command.refresh === true ? 0 : undefined,
+						observedOnly: command.observedOnly === true,
+						subscriptionsOnly: command.subscriptionsOnly === true,
 					});
 					return createRpcSuccessResponse(id, command.type, report);
 				} catch {

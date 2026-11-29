@@ -109,6 +109,7 @@ import { defaultSessionDatabasePath } from "./storage/file-identity.js";
 import { validateProcessStorageAsync } from "./storage/process-selection.js";
 import { selectStorage } from "./storage/selection.js";
 import type { SessionStore } from "./storage/session/types.js";
+import { setUsageObservationStore, usageObservationStore } from "./storage/session/usage-observations.js";
 import { createChildCommandTaskOwner } from "./tasks/child-command-owner.js";
 import { time } from "./timings.ts";
 import { isToolDeclarationHidden } from "./tool-loadout.js";
@@ -440,6 +441,7 @@ async function constructAgentSession(
 		if (store !== options.sessionStore) acquisition.store = store;
 		sessionManager = await SessionManager.create(store, cwd);
 	}
+	setUsageObservationStore(modelRuntime, usageObservationStore(sessionManager.getSessionStore()));
 
 	if (workspace !== undefined && persistInitialState) await recordSessionWorkspace(sessionManager, workspace);
 

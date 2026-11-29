@@ -310,6 +310,7 @@ export class ExtensionRunner {
 	private hasPendingMessagesFn: () => boolean = () => false;
 	private isSessionSummaryEnabledFn: ExtensionContextActions["isSessionSummaryEnabled"];
 	private getContextUsageFn: () => ContextUsage | undefined = () => undefined;
+	private getSubscriptionUsageFn: ExtensionContextActions["getSubscriptionUsage"];
 	private compactFn: (options?: CompactOptions) => void = () => {};
 	private getSystemPromptFn: () => string = () => "";
 	private getSystemPromptOptionsFn: () => BuildSystemPromptOptions = () =>
@@ -428,6 +429,7 @@ export class ExtensionRunner {
 		this.isSessionSummaryEnabledFn = contextActions.isSessionSummaryEnabled;
 		this.shutdownHandler = contextActions.shutdown;
 		this.getContextUsageFn = contextActions.getContextUsage;
+		this.getSubscriptionUsageFn = contextActions.getSubscriptionUsage;
 		this.compactFn = contextActions.compact;
 		this.getSystemPromptFn = contextActions.getSystemPrompt;
 		this.getSystemPromptOptionsFn =
@@ -1046,6 +1048,7 @@ export class ExtensionRunner {
 			isSessionSummaryEnabled: () => this.isSessionSummaryEnabledFn?.() ?? false,
 			shutdown: () => this.shutdownHandler(),
 			getContextUsage: () => this.getContextUsageFn(),
+			getSubscriptionUsage: this.getSubscriptionUsageFn,
 			compact: (options) => this.compactFn(options),
 			getSystemPrompt: () => this.getSystemPromptFn(),
 			...(this.getSkillCatalogFn ? { getSkillCatalog: () => this.getSkillCatalogFn!() } : {}),
