@@ -1002,16 +1002,20 @@ describe("AgentSessionRuntime.switchSession across nodes (#4329)", () => {
 			store.findLatestCompaction = (id, leafId) => around(() => findLatestCompaction.call(store, id, leafId));
 	}
 
-	function slowStore(runtime: AgentSessionRuntime, adapter: string, delayMs: number): SessionStore {
+	function slowStore(runtime: AgentSessionRuntime, adapter: string, delayMs: number): Promise<void> {
 		const store = runtime.session.sessionManager.getSessionStore();
 		const descriptor = { ...store.descriptor, adapter };
 		Object.defineProperty(store, "descriptor", { value: descriptor, configurable: true });
+		const started = Promise.withResolvers<void>();
 		aroundReads(
 			store,
 			(read) =>
-				new Promise((resolveRead, rejectRead) => setTimeout(() => read().then(resolveRead, rejectRead), delayMs)),
+				new Promise((resolveRead, rejectRead) => {
+					setTimeout(() => read().then(resolveRead, rejectRead), delayMs);
+					started.resolve();
+				}),
 		);
-		return store;
+		return started.promise;
 	}
 
 	test("a /resume whose shared storage does not answer fails retryable at the lookup deadline and keeps the session", async () => {
@@ -1020,11 +1024,16 @@ describe("AgentSessionRuntime.switchSession across nodes (#4329)", () => {
 		const before = runtime.session.sessionId;
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
 		try {
-			slowStore(runtime, "postgres", RESUME_CATALOG_TIMEOUT_MS * 2);
+			const started = slowStore(runtime, "postgres", RESUME_CATALOG_TIMEOUT_MS * 2);
 			const pending = runtime.switchSession(sessionId).then(
 				() => undefined,
 				(error: unknown) => error,
 			);
+			// The filesystem claim runs before storage reads; wait for the lookup to schedule its deadline.
+			await Promise.race([
+				started,
+				pending.then((result) => assert.fail(`Switch settled before lookup: ${result}`)),
+			]);
 			await vi.advanceTimersByTimeAsync(RESUME_CATALOG_TIMEOUT_MS);
 			const error = await pending;
 			assert.ok(isResumeCatalogTimeoutError(error), String(error));

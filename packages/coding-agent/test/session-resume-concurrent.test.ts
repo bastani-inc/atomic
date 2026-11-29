@@ -13,6 +13,7 @@ import type { AddressInfo } from "node:net";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "vitest";
+import { type PtyProgram, startPtyProgram } from "../../../test/helpers/pty-program.js";
 import { parseArgs } from "../src/cli/args.ts";
 import { createAgentSession } from "../src/core/sdk.js";
 import { SessionAlreadyOpenError, SessionManager } from "../src/core/session-manager.ts";
@@ -29,6 +30,8 @@ const TEST_TIMEOUT_MS = 240_000;
 const HUNG_AFTER_MS = 150_000;
 /** The exit code of a resume refused because another live process holds the session. */
 const SESSION_HELD_EXIT_CODE = 75;
+/** A real TUI starts its own engine and may need a cold Bun transpilation on a loaded CI runner. */
+const TUI_STEP_TIMEOUT_MS = 60_000;
 
 let server: Server | undefined;
 let root: string;
@@ -261,7 +264,79 @@ function rpcClient(): RpcClient {
 	});
 }
 
+function interactive(): PtyProgram {
+	return startPtyProgram({
+		executable: bunExecutable(),
+		args: [
+			cliPath,
+			"--no-extensions",
+			"--no-skills",
+			"--no-prompt-templates",
+			"--no-themes",
+			"--no-tools",
+			"--session-store",
+			storePath,
+		],
+		cwd,
+		env: {
+			ATOMIC_CODING_AGENT_DIR: agentDir,
+			ATOMIC_OFFLINE: "1",
+			ATOMIC_SKIP_VERSION_CHECK: "1",
+			ATOMIC_INTERCOM_GROUP: "",
+			PI_INTERCOM_GROUP: "",
+		},
+		timeoutMs: HUNG_AFTER_MS,
+		cols: 155,
+		rows: 46,
+	});
+}
+
 describe("concurrent resumes of one session (#5135)", () => {
+	test(
+		"an isolated TUI resume blocks a second TUI and CLI until it switches away (#5135)",
+		async () => {
+			const target = await recordedSession();
+			releaseAnswers();
+			const first = interactive();
+			const second = interactive();
+			const screenContains = (text: string) => (screen: string) => screen.includes(text);
+			try {
+				await Promise.all(
+					[first, second].map((tui) =>
+						tui.waitForScreen(screenContains("local-model"), TUI_STEP_TIMEOUT_MS, "the active model"),
+					),
+				);
+				first.write(`/resume ${target}\r`);
+				await first.waitForScreen(screenContains("Resumed session"), TUI_STEP_TIMEOUT_MS, "a completed resume");
+
+				const refused = await resume(target).result;
+				assert.equal(refused.code, SESSION_HELD_EXIT_CODE, refused.stderr);
+				second.write(`/resume ${target}\r`);
+				await second.waitForScreen(
+					screenContains(`Session ${target} is already open`),
+					TUI_STEP_TIMEOUT_MS,
+					"the claim refusal",
+				);
+				assert.doesNotMatch(second.screen(), /earlier work/, "the refused TUI still shows its original session");
+
+				first.write("/new\r");
+				await first.waitForScreen(
+					screenContains("New session started"),
+					TUI_STEP_TIMEOUT_MS,
+					"a new active session",
+				);
+				const after = await resume(target).result;
+				assert.equal(after.code, 0, after.stderr);
+				assert.match(after.stdout, /answered/);
+			} finally {
+				first.kill();
+				second.kill();
+				await Promise.all([first.exited, second.exited]);
+			}
+		},
+		TEST_TIMEOUT_MS,
+	);
+
 	test(
 		"RPC and SDK refuse a CLI-held session without replacing the active session (#5135)",
 		async () => {
