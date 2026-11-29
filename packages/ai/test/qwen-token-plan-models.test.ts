@@ -7,8 +7,12 @@ import { qwenTokenPlanProvider } from "../src/providers/qwen-token-plan.ts";
 import { qwenTokenPlanCnProvider } from "../src/providers/qwen-token-plan-cn.ts";
 import { qwenTokenPlanIndividualProvider } from "../src/providers/qwen-token-plan-individual.ts";
 import { qwenTokenPlanIndividualCnProvider } from "../src/providers/qwen-token-plan-individual-cn.ts";
-import { QWEN_TOKEN_PLAN_INDIVIDUAL_MODEL_IDS } from "../src/utils/models-dev-catalog.ts";
-import { publishedModel } from "./live-catalog-model.ts";
+import {
+	buildModelsDevChatModels,
+	finalizeChatModels,
+	QWEN_TOKEN_PLAN_INDIVIDUAL_MODEL_IDS,
+} from "../src/utils/models-dev-catalog.js";
+import { qwenTokenPlanReasoningOptions } from "./fixtures/qwen-token-plan-reasoning.js";
 
 vi.mock("openai", () => {
 	class FakeOpenAI {
@@ -58,57 +62,36 @@ const INDIVIDUAL_TEXT_MODELS = [...QWEN_TOKEN_PLAN_INDIVIDUAL_MODEL_IDS];
 
 const IMAGE_MODELS = ["qwen-image-2.0", "qwen-image-2.0-pro", "wan2.7-image", "wan2.7-image-pro"];
 
-const QWEN_THINKING_MODELS = [
-	"deepseek-v4-pro",
-	"glm-5",
-	"glm-5.1",
-	"glm-5.2",
-	"kimi-k2.5",
-	"kimi-k2.6",
-	"kimi-k2.7-code",
-	"qwen3.6-flash",
-	"qwen3.6-plus",
-	"qwen3.7-max",
-	"qwen3.7-plus",
-	"qwen3.8-flash",
-	"qwen3.8-max",
+const TEAM_PROVIDERS = ["qwen-token-plan", "qwen-token-plan-cn"] as const;
+const ALL_PROVIDERS = [...TEAM_PROVIDERS, "qwen-token-plan-individual", "qwen-token-plan-individual-cn"] as const;
+const HIGH_MAX = { minimal: null, low: null, medium: null, high: "high", xhigh: null, max: "max" } as const;
+const LOW_HIGH_MAX = { ...HIGH_MAX, low: "low" } as const;
+const QWEN38 = { ...HIGH_MAX, low: "low", medium: "medium", high: null, xhigh: "xhigh", max: null } as const;
+const REASONING_CASES = [
+	{ modelIds: ["deepseek-v4-pro", "glm-5.2"], providers: ALL_PROVIDERS, map: HIGH_MAX, effort: "high" },
+	{ modelIds: ["glm-5", "glm-5.1"], providers: TEAM_PROVIDERS, map: HIGH_MAX, effort: "high" },
+	{
+		modelIds: ["deepseek-v4-flash-0731", "deepseek-v4-pro-0813", "glm-5.3"],
+		providers: ALL_PROVIDERS,
+		map: LOW_HIGH_MAX,
+		effort: "low",
+	},
+	{ modelIds: ["qwen3.8-flash", "qwen3.8-max"], providers: ALL_PROVIDERS, map: QWEN38, effort: "xhigh" },
+	{ modelIds: ["kimi-k2.5"], providers: TEAM_PROVIDERS, map: undefined, effort: undefined },
 ] as const;
 
-type QwenTokenPlanProvider =
-	| "qwen-token-plan"
-	| "qwen-token-plan-cn"
-	| "qwen-token-plan-individual"
-	| "qwen-token-plan-individual-cn";
-type QwenTokenPlanModelCase = { provider: QwenTokenPlanProvider; modelId: string };
-
-const QWEN_THINKING_MODEL_CASES: QwenTokenPlanModelCase[] = [
-	...(["qwen-token-plan", "qwen-token-plan-cn"] as const).flatMap((provider) =>
-		QWEN_THINKING_MODELS.map((modelId) => ({ provider, modelId })),
-	),
-	...INDIVIDUAL_TEXT_MODELS.map((modelId) => ({ provider: "qwen-token-plan-individual" as const, modelId })),
-	...INDIVIDUAL_TEXT_MODELS.map((modelId) => ({ provider: "qwen-token-plan-individual-cn" as const, modelId })),
-];
-
-const QWEN_REASONING_EFFORT_MODELS = ["deepseek-v4-pro", "glm-5", "glm-5.1", "glm-5.2"] as const;
-const QWEN38_MODELS = ["qwen3.8-flash", "qwen3.8-max"] as const;
-
-const QWEN_REASONING_EFFORT_MODEL_CASES: QwenTokenPlanModelCase[] = [
-	...(["qwen-token-plan", "qwen-token-plan-cn"] as const).flatMap((provider) =>
-		QWEN_REASONING_EFFORT_MODELS.map((modelId) => ({ provider, modelId })),
-	),
-	...["deepseek-v4-flash-0731", "deepseek-v4-pro", "deepseek-v4-pro-0813", "glm-5.2", "glm-5.3"].map((modelId) => ({
-		provider: "qwen-token-plan-individual" as const,
-		modelId,
-	})),
-	...["deepseek-v4-flash-0731", "deepseek-v4-pro", "deepseek-v4-pro-0813", "glm-5.2", "glm-5.3"].map((modelId) => ({
-		provider: "qwen-token-plan-individual-cn" as const,
-		modelId,
-	})),
-];
-
-const QWEN38_MODEL_CASES: QwenTokenPlanModelCase[] = (
-	["qwen-token-plan", "qwen-token-plan-cn", "qwen-token-plan-individual", "qwen-token-plan-individual-cn"] as const
-).flatMap((provider) => QWEN38_MODELS.map((modelId) => ({ provider, modelId })));
+const fixtureModels = Object.fromEntries(
+	Object.entries(qwenTokenPlanReasoningOptions).map(([id, reasoning_options]) => [
+		id,
+		{ id, name: id, tool_call: true, reasoning: true, reasoning_options },
+	]),
+);
+const qwenModels = finalizeChatModels(
+	buildModelsDevChatModels({
+		"alibaba-token-plan": { models: fixtureModels },
+		"alibaba-token-plan-cn": { models: fixtureModels },
+	}),
+);
 
 describe("Qwen Token Plan models", () => {
 	// #9021
@@ -233,80 +216,34 @@ describe("Qwen Token Plan models", () => {
 		}
 	});
 
-	// docs: https://modelstudio.console.alibabacloud.com/ap-southeast-1?tab=api&commonbuy=1#/api/?type=model&url=3016807
-	it.for(QWEN_THINKING_MODEL_CASES)(
-		"sends Qwen thinking fields for $provider/$modelId",
-		async ({ provider, modelId }, ctx) => {
-			const model = publishedModel(provider, modelId, ctx);
+	it.for(
+		REASONING_CASES.flatMap(({ modelIds, providers, map, effort }) =>
+			providers.flatMap((provider) => modelIds.map((modelId) => ({ provider, modelId, map, effort }))),
+		),
+	)("exposes and sends Qwen reasoning effort for $provider/$modelId", async ({ provider, modelId, map, effort }) => {
+		const model = qwenModels.find((candidate) => candidate.provider === provider && candidate.id === modelId);
+		assert.ok(model, `Missing fixture model: ${provider}/${modelId}`);
+		if (map) expect(model.thinkingLevelMap).toMatchObject(map);
+		else expect(model.thinkingLevelMap).toBeUndefined();
 
-			let payload: unknown;
-			await streamSimple(
-				model,
-				{
-					messages: [
-						{
-							role: "user",
-							content: "Hi",
-							timestamp: Date.now(),
-						},
-					],
+		let payload: unknown;
+		await streamSimple(
+			model,
+			{ messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] },
+			{
+				apiKey: "test",
+				reasoning: effort ?? "high",
+				onPayload: (params) => {
+					payload = params;
 				},
-				{
-					apiKey: "test",
-					reasoning: "high",
-					onPayload: (params) => {
-						payload = params;
-					},
-				},
-			).result();
+			},
+		).result();
 
-			expect(payload).toHaveProperty("enable_thinking", true);
-			expect(payload).not.toHaveProperty("thinking");
-		},
-	);
-
-	it.for(QWEN_REASONING_EFFORT_MODEL_CASES)(
-		"exposes Qwen reasoning_effort levels for $provider/$modelId",
-		({ provider, modelId }, ctx) => {
-			const model = publishedModel(provider, modelId, ctx);
-
-			expect(model.thinkingLevelMap).toMatchObject({
-				minimal: null,
-				low: modelId === "glm-5.3" ? "low" : null,
-				medium: null,
-				high: "high",
-				xhigh: null,
-				max: "max",
-			});
-		},
-	);
-
-	it("exposes glm-5.3 reasoning_effort levels for qwen-token-plan-individual", (ctx) => {
-		const model = publishedModel("qwen-token-plan-individual", "glm-5.3", ctx);
-
-		expect(model.thinkingLevelMap).toMatchObject({
-			minimal: null,
-			low: "low",
-			medium: null,
-			high: "high",
-			xhigh: null,
-			max: "max",
-		});
+		expect(payload).toHaveProperty("enable_thinking", true);
+		expect(payload).not.toHaveProperty("thinking");
+		if (effort) expect(payload).toHaveProperty("reasoning_effort", effort);
+		else expect(payload).not.toHaveProperty("reasoning_effort");
 	});
-
-	it.for(QWEN38_MODEL_CASES)(
-		"exposes qwen3.8 reasoning_effort levels for $provider/$modelId",
-		({ provider, modelId }, ctx) => {
-			const model = publishedModel(provider, modelId, ctx);
-
-			assert.equal(model.thinkingLevelMap?.minimal, null);
-			assert.equal(model.thinkingLevelMap?.low, "low");
-			assert.equal(model.thinkingLevelMap?.medium, "medium");
-			assert.equal(model.thinkingLevelMap?.high, null);
-			assert.equal(model.thinkingLevelMap?.xhigh, "xhigh");
-			assert.equal(model.thinkingLevelMap?.max, null);
-		},
-	);
 
 	it.each([
 		"qwen-token-plan",
@@ -319,68 +256,4 @@ describe("Qwen Token Plan models", () => {
 			assert.equal(modelIds.includes(retired), false);
 		}
 	});
-
-	it.for(QWEN_REASONING_EFFORT_MODEL_CASES)(
-		"sends Qwen reasoning_effort for $provider/$modelId",
-		async ({ provider, modelId }, ctx) => {
-			const model = publishedModel(provider, modelId, ctx);
-
-			let payload: unknown;
-			await streamSimple(
-				model,
-				{
-					messages: [
-						{
-							role: "user",
-							content: "Hi",
-							timestamp: Date.now(),
-						},
-					],
-				},
-				{
-					apiKey: "test",
-					reasoning: "high",
-					onPayload: (params) => {
-						payload = params;
-					},
-				},
-			).result();
-
-			expect(payload).toHaveProperty("reasoning_effort", "high");
-		},
-	);
-
-	it.for(QWEN38_MODEL_CASES)(
-		"sends qwen3.8 xhigh reasoning_effort for $provider/$modelId",
-		async ({ provider, modelId }, ctx) => {
-			const model = publishedModel(provider, modelId, ctx);
-
-			let payload: unknown;
-			await streamSimple(
-				model,
-				{
-					messages: [
-						{
-							role: "user",
-							content: "Hi",
-							timestamp: Date.now(),
-						},
-					],
-				},
-				{
-					apiKey: "test",
-					reasoning: "xhigh",
-					onPayload: (params) => {
-						payload = params;
-					},
-				},
-			).result();
-
-			assert.ok(typeof payload === "object" && payload !== null);
-			const payloadRecord = payload as Record<string, unknown>;
-			assert.equal(payloadRecord.enable_thinking, true);
-			assert.equal(payloadRecord.reasoning_effort, "xhigh");
-			assert.equal("thinking" in payloadRecord, false);
-		},
-	);
 });

@@ -4,6 +4,10 @@ This package is Atomic's fork of `@earendil-works/pi-ai`, published as `@bastani
 
 ## [Unreleased]
 
+### Changed
+
+- Qwen Token Plan users can select Low thinking for DeepSeek V4 Flash 0731 and DeepSeek V4 Pro 0813.
+
 ## [0.10.16] - 2026-11-27
 
 ### Added
