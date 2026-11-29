@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `/usage` always shows how to scroll, even when the list already fits on screen ([#6849](https://github.com/bastani-inc/atomic/issues/6849)).
+
 ## [0.10.20-alpha.1] - 2026-11-28
 
 Atomic remembers your subscription usage across sessions and makes long conversations faster and easier to reopen.
