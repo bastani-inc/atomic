@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import { FileAuthStorageBackend } from "../src/core/auth-storage-backends.js";
 
 const diskFull = vi.hoisted(() => ({ enabled: false, failures: 0, tempFile: /[\\/]\.auth\.[^\\/]+\.tmp$/u }));
+const firstWrite = vi.hoisted(() => ({ pause: undefined as (() => Promise<void>) | undefined }));
 
 vi.mock("fs", async (importOriginal) => {
 	const actual = await importOriginal<typeof nodeFs>();
@@ -45,6 +46,19 @@ vi.mock("fs/promises", async (importOriginal) => {
 				syscall: "write",
 			});
 		}
+		if (
+			firstWrite.pause &&
+			typeof file === "string" &&
+			(file.endsWith("auth.json") || diskFull.tempFile.test(file))
+		) {
+			const pause = firstWrite.pause;
+			firstWrite.pause = undefined;
+			// Split the real file creation from its first bytes, as an interrupted writer could.
+			await actual.writeFile(file, "", options);
+			await pause();
+			await actual.writeFile(file, data);
+			return;
+		}
 		await actual.writeFile(file, data, options);
 	}) as typeof actual.writeFile;
 	return { ...actual, writeFile, default: { ...actual, writeFile } };
@@ -53,6 +67,32 @@ vi.mock("fs/promises", async (importOriginal) => {
 const STORED = { anthropic: { type: "api_key", key: "anthropic-key" } };
 
 const posixOnly = process.platform === "win32" ? it.skip : it;
+
+it("does not expose a partial auth file to another reader during the first save (#5161)", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "atomic-auth-first-save-"));
+	const authPath = join(directory, "auth.json");
+	const writer = new FileAuthStorageBackend(authPath);
+	const reader = new FileAuthStorageBackend(authPath);
+	const opened = Promise.withResolvers<void>();
+	const resume = Promise.withResolvers<void>();
+	firstWrite.pause = async () => {
+		opened.resolve();
+		await resume.promise;
+	};
+	const saving = writer.withLockAsync(async () => ({ result: undefined, next: JSON.stringify(STORED) }));
+	try {
+		await Promise.race([opened.promise, saving.then(() => assert.fail("the save did not pause"))]);
+		assert.equal(await reader.readAsync(), undefined, "the first snapshot is not visible until it is complete");
+		resume.resolve();
+		await saving;
+		assert.deepEqual(JSON.parse((await reader.readAsync())!), STORED);
+	} finally {
+		firstWrite.pause = undefined;
+		resume.resolve();
+		await Promise.allSettled([saving]);
+		rmSync(directory, { force: true, recursive: true });
+	}
+});
 
 describe("auth.json writes on a full disk (pi #11655)", () => {
 	let directory: string;
