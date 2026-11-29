@@ -2,17 +2,31 @@
 
 ## [Unreleased]
 
+## [0.10.20-alpha.2] - 2026-11-28
+
+Atomic makes sessions safer to open, import, and restore, and gives apps and scripts a way to show progress while they wait.
+
+**Opening and restoring sessions**
+
+- **Show session loading progress in apps and scripts.** The SDK, RPC, and CLI JSON now report when a load starts, makes progress, and ends. Read JSON records by their `type`, since loading events can appear before the session header ([#6877](https://github.com/bastani-inc/atomic/pull/6877)).
+- **Keep your current session if another process holds the one you want.** Atomic refuses to open a session that is already in use instead of letting two processes write to it ([#6883](https://github.com/bastani-inc/atomic/pull/6883)).
+- **Recover damaged history without losing messages.** Atomic reconnects broken history links to the previous saved entry and fixes repeated IDs on import. Imports tell you what was repaired ([#6878](https://github.com/bastani-inc/atomic/pull/6878)).
+- **Restore several optional checkouts at once.** One checkout no longer gets skipped when several are restored together ([#6885](https://github.com/bastani-inc/atomic/pull/6885)).
+
+**Subscription usage**
+
+- **See how to scroll in `/usage`.** The footer always shows the arrow-key hint, even when the list fits on screen ([#6881](https://github.com/bastani-inc/atomic/pull/6881)).
+
 ### Added
 
 - The SDK, RPC, and CLI JSON output report when a session is loading and when it finishes or fails ([#6877](https://github.com/bastani-inc/atomic/pull/6877)).
 
 ### Fixed
 
-- `/usage` always shows how to scroll, even when the list already fits on screen ([#6849](https://github.com/bastani-inc/atomic/issues/6849)).
-- Switching sessions now refuses to open a session that another Atomic process is using, without leaving your current session.
-- Atomic automatically fixes broken history links and duplicate entry IDs when it writes or imports sessions, keeping the messages and reporting what changed. An entry whose earlier link is broken is placed after the entry recorded just before it, including when opening an older session without rewriting it.
-- A repeated entry ID in an older session no longer disconnects messages that followed the earlier entry.
-- Restoring several optional checkouts at once no longer occasionally skips one ([#6884](https://github.com/bastani-inc/atomic/issues/6884)).
+- `/usage` always shows how to scroll, even when the list already fits on screen ([#6849](https://github.com/bastani-inc/atomic/issues/6849), [#6881](https://github.com/bastani-inc/atomic/pull/6881)).
+- Switching sessions now refuses to open a session that another Atomic process is using, without leaving your current session ([#6883](https://github.com/bastani-inc/atomic/pull/6883)).
+- Atomic automatically fixes broken history links and duplicate entry IDs when it writes or imports sessions, keeping the messages and reporting what changed. An entry whose earlier link is broken is placed after the entry recorded just before it, including when opening an older session without rewriting it. A repeated entry ID no longer disconnects the messages that followed its earlier occurrence ([#6878](https://github.com/bastani-inc/atomic/pull/6878)).
+- Restoring several optional checkouts at once no longer occasionally skips one ([#6884](https://github.com/bastani-inc/atomic/issues/6884), [#6885](https://github.com/bastani-inc/atomic/pull/6885)).
 
 ## [0.10.20-alpha.1] - 2026-11-28
 
