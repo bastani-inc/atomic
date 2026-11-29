@@ -53,6 +53,7 @@ import {
 	subscribeSession,
 } from "./event-subscriptions/session-subscription.js";
 import type { EventSource, Subscription } from "./event-subscriptions/types.js";
+import { sealBuiltinChildRecordWriter } from "./extensions/builtin-subagent-record-writer.ts";
 import type {
 	MessageEndEvent,
 	MessageStartEvent,
@@ -987,6 +988,7 @@ export function closeAgentSession(
 		// #6128: a closed session no longer saves display records, and the ones it started finish while it is still
 		// marked open, so nothing it began writes to a store its caller may remove once dispose() resolves.
 		await attempt("notice lines", () => chatRecordSavesSettled(session));
+		await attempt("subagent child records", () => sealBuiltinChildRecordWriter(session));
 		await attempt("storage", async () => {
 			session._tempStorageLease?.release();
 			session._tempStorageLease = undefined;

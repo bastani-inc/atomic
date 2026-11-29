@@ -15,6 +15,7 @@ import { createEventBus } from "../../packages/coding-agent/src/core/event-bus.j
 import {
 	bindBuiltinChildRecordSession,
 	installBuiltinChildRecordWriter,
+	sealBuiltinChildRecordWriter,
 } from "../../packages/coding-agent/src/core/extensions/builtin-subagent-record-writer.js";
 import { createExtensionRuntime } from "../../packages/coding-agent/src/core/extensions/loader-runtime.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
@@ -2576,14 +2577,37 @@ test("a wake saves an accepted task to the original owner's store if it retires 
 				(entry) => entry.data?.childId === id && entry.data.taskId === admitted && entry.data.state === "running",
 			);
 		assert.equal(saved.length, 1);
+
+		// The old extension is already retired, but the same writer still owns the store while its tasks settle.
 		session._disposed = true;
-		const failure = vi.spyOn(console, "error").mockImplementation(() => {});
-		sink.record({ runId: "disposed", index: 0, agent: "worker", cwd: h.cwd, state: "running" });
-		await sink.flushed?.();
-		assert.match(String(failure.mock.calls[0]?.[1]), /no longer owns its writer/);
-		failure.mockRestore();
-		assert.equal(h.latest("disposed:0"), undefined);
-		assert.match(subagentChildrenAwaitingResume(h.ctx, "disposed:0").join(""), /record-append-failed/);
+		sink.record({
+			runId: "settling",
+			index: 0,
+			agent: "worker",
+			cwd: h.cwd,
+			state: "terminal",
+			terminalStatus: "quit",
+		});
+		assert.equal(await sink.saved?.(), true);
+		assert.equal(h.latest("settling:0")?.terminalStatus, "quit");
+		await sealBuiltinChildRecordWriter(session);
+
+		const failure = vi.spyOn(console, "error");
+		try {
+			// A late checkpoint may not claim it was saved, write anything, or surface an error on the next open.
+			sink.record({ runId: "late", index: 0, agent: "worker", cwd: h.cwd, state: "running" });
+			assert.equal(await sink.saved?.(), false);
+			assert.equal(h.latest("late:0"), undefined);
+			assert.equal(
+				subagentChildRecordOf(h.sessionManager.getSessionId(), "late:0"),
+				undefined,
+				"a rejected late observation must not reappear in the live index when the owner is reopened",
+			);
+			assert.doesNotMatch(subagentChildrenAwaitingResume(h.ctx, "late:0").join(""), /record-append-failed/);
+			assert.deepEqual(failure.mock.calls, []);
+		} finally {
+			failure.mockRestore();
+		}
 	} finally {
 		finish.resolve();
 		unbind();

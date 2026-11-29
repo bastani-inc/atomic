@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Quitting while subagents are working now saves their progress without showing unnecessary errors.
+
 ## [0.10.21] - 2026-11-29
 
 Atomic makes it easier to spot accounts nearing a subscription limit without interrupting a reply.
