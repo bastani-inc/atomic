@@ -1,5 +1,5 @@
 // Keep the undocumented provider contracts here; callers only see the normalized fields below.
-export type SubscriptionProvider = "codex" | "claude" | "xai" | "copilot" | "kimi" | "openrouter";
+export type SubscriptionProvider = "codex" | "claude" | "xai" | "copilot" | "kimi" | "zai" | "zai-cn" | "openrouter";
 
 export interface UsageWindow {
 	label: string;
@@ -48,6 +48,8 @@ const endpoint: Record<SubscriptionProvider, string> = {
 	xai: "https://cli-chat-proxy.grok.com/v1/billing?format=credits",
 	copilot: "https://api.github.com/copilot_internal/user",
 	kimi: "https://api.kimi.com/coding/v1/usages",
+	zai: "https://api.z.ai/api/monitor/usage/quota/limit",
+	"zai-cn": "https://open.bigmodel.cn/api/monitor/usage/quota/limit",
 	openrouter: "https://openrouter.ai/api/v1/key",
 };
 const HOUR = 3600;
@@ -322,7 +324,106 @@ function fromKimi(payload: Record<string, unknown>, token: string): UsageDetails
 	if (!windows.some(({ label }) => label === "Weekly" || label === "Monthly")) {
 		windows.unshift(...kimiWindow(summary, "Weekly", WEEK));
 	}
-	return { windows };
+	if (!windows.some(({ label }) => label === "Monthly")) {
+		windows.push(...kimiWindow(object(data.totalQuota ?? data.total_quota), "Monthly"));
+	}
+	const rawLevel = object(object(data.user)?.membership)?.level;
+	const plan =
+		typeof rawLevel === "string"
+			? displayName(
+					rawLevel
+						.replace(/^LEVEL_/i, "")
+						.replaceAll("_", " ")
+						.toLowerCase(),
+					token,
+				)
+			: undefined;
+	return { windows, ...(plan ? { plan } : {}) };
+}
+
+function zaiResetDate(value: unknown): string | undefined {
+	if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}/.test(value)) return isoDate(Date.parse(value));
+	const raw = number(value);
+	if (!raw) return undefined;
+	return isoDate(raw >= 1e12 ? raw : raw * 1000);
+}
+
+function zaiWindowMeta(
+	type: unknown,
+	unit: number | undefined,
+	count: number | undefined,
+): { label: string; durationSeconds?: number } | undefined {
+	if (type === "TIME_LIMIT") {
+		const durationSeconds =
+			unit === 3
+				? parseWindowSeconds(count ?? 5, HOUR)
+				: unit === 6
+					? parseWindowSeconds(count ?? 1, WEEK)
+					: unit === 1
+						? parseWindowSeconds(count ?? 1, 24 * HOUR)
+						: undefined;
+		return { label: "MCP", durationSeconds };
+	}
+	if (type === "TOKENS_LIMIT" || type === "CREDIT_LIMIT") {
+		if (unit === 3) {
+			const seconds = parseWindowSeconds(count ?? 5, HOUR);
+			return { label: seconds === 5 * HOUR ? "Session" : "Tokens", durationSeconds: seconds };
+		}
+		if (unit === 6) {
+			const seconds = parseWindowSeconds(count ?? 1, WEEK);
+			return { label: seconds === WEEK ? "Weekly" : "Tokens", durationSeconds: seconds };
+		}
+		if (unit === 5) return { label: "Monthly" };
+		if (unit === 1) {
+			const seconds = parseWindowSeconds(count ?? 1, 24 * HOUR);
+			return { label: seconds === WEEK ? "Weekly" : "Tokens", durationSeconds: seconds };
+		}
+		if (unit === undefined && count === 5) return { label: "Session", durationSeconds: 5 * HOUR };
+		return { label: "Tokens" };
+	}
+	return undefined;
+}
+
+function zaiEnvelopeError(
+	payload: Record<string, unknown>,
+): Exclude<UsageFetchResult, { status: "ready" }> | undefined {
+	const code = number(payload.code);
+	const hasErrorCode = payload.code !== undefined && payload.code !== 200 && payload.code !== "200";
+	if (payload.success === false || hasErrorCode) {
+		if (code === 401 || code === 1000 || code === 1001 || code === 1002) {
+			return { status: "unavailable", reason: "sign_in_again" };
+		}
+		if (code === 403) return { status: "unavailable", reason: "forbidden" };
+		if (code === 429) return { status: "failed", reason: "rate_limited" };
+		return { status: "failed", reason: "http_error" };
+	}
+	return undefined;
+}
+
+function fromZai(payload: Record<string, unknown>, token: string): UsageDetails {
+	const data = object(payload.data) ?? payload;
+	const windows: UsageWindow[] = [];
+	for (const [index, limit] of items(data.limits).entries()) {
+		const meta = zaiWindowMeta(limit.type, number(limit.unit), number(limit.number));
+		if (!meta) continue;
+		const total = number(limit.usage ?? limit.total ?? limit.limit);
+		const remaining = number(limit.remaining);
+		const used =
+			number(limit.currentValue ?? limit.used) ??
+			(total !== undefined && remaining !== undefined ? Math.max(0, total - remaining) : undefined);
+		const usedPercent = number(limit.percentage) ?? percent(used, total);
+		const label = windows.some((window) => window.label === meta.label) ? `${meta.label} ${index + 1}` : meta.label;
+		windows.push(
+			...usageWindow(
+				label,
+				usedPercent,
+				meta.durationSeconds,
+				zaiResetDate(limit.nextResetTime ?? limit.next_reset_time),
+			),
+		);
+	}
+	const plan = displayName(data.level, token);
+	return { windows, ...(plan ? { plan } : {}) };
 }
 
 function fromOpenRouter(payload: Record<string, unknown>): UsageDetails {
@@ -402,6 +503,8 @@ const parseUsage: Record<
 	claude: fromClaude,
 	copilot: fromCopilot,
 	kimi: fromKimi,
+	zai: fromZai,
+	"zai-cn": fromZai,
 	openrouter: fromOpenRouter,
 };
 
@@ -412,7 +515,10 @@ export async function fetchSubscriptionUsage(
 	signal: AbortSignal,
 	fetcher = globalThis.fetch,
 ): Promise<UsageFetchResult> {
-	const headers = new Headers({ accept: "application/json", authorization: `Bearer ${token}` });
+	const headers = new Headers({
+		accept: "application/json",
+		authorization: provider === "zai" || provider === "zai-cn" ? token : `Bearer ${token}`,
+	});
 	if (provider === "claude") {
 		headers.set("anthropic-beta", "oauth-2025-04-20");
 		headers.set("x-app", "cli");
@@ -421,6 +527,8 @@ export async function fetchSubscriptionUsage(
 		if (accountId) headers.set("chatgpt-account-id", accountId);
 	} else if (provider === "xai") {
 		headers.set("x-xai-token-auth", "xai-grok-cli");
+	} else if (provider === "zai" || provider === "zai-cn") {
+		headers.set("accept-language", "en-US,en");
 	}
 	const reply = await requestUsage(endpoint[provider], provider, headers, signal, fetcher);
 	if (provider === "xai") {
@@ -436,6 +544,10 @@ export async function fetchSubscriptionUsage(
 	}
 	if (!("payload" in reply)) return reply;
 	const { payload } = reply;
+	if (provider === "zai" || provider === "zai-cn") {
+		const envelopeError = zaiEnvelopeError(payload);
+		if (envelopeError) return envelopeError;
+	}
 	const details = parseUsage[provider](payload, token);
 	if (
 		details.windows.length ||
@@ -449,9 +561,13 @@ export async function fetchSubscriptionUsage(
 	) {
 		return { status: "ready", ...details };
 	}
-	return provider === "copilot" && object(payload.quota_snapshots) !== undefined
-		? { status: "unavailable", reason: "no_subscription" }
-		: { status: "failed", reason: "malformed" };
+	if (
+		(provider === "copilot" && object(payload.quota_snapshots) !== undefined) ||
+		((provider === "zai" || provider === "zai-cn") && Array.isArray(object(payload.data)?.limits))
+	) {
+		return { status: "unavailable", reason: "no_subscription" };
+	}
+	return { status: "failed", reason: "malformed" };
 }
 
 export function usageWindowsFromHeaders(provider: "claude" | "codex", headers: Record<string, string>): UsageWindow[] {

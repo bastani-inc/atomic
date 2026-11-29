@@ -2,15 +2,18 @@ import { createHash } from "node:crypto";
 import type { Credential } from "@bastani/atomic-ai";
 import { codexAccountId } from "./provider-account.ts";
 import type { SubscriptionProvider } from "./subscription-usage-endpoints.js";
+import { isCopilotEnterpriseOAuth, isCopilotRawToken } from "./subscription-usage-token-auth.js";
 
 export type UsageProvider = SubscriptionProvider | "openai-direct";
 export const readUsageAccountKey = Symbol("readUsageAccountKey");
 
 export function isUsageCredential(kind: UsageProvider, credential: Credential | undefined): credential is Credential {
-	return (
-		credential?.type === "oauth" ||
-		(kind === "claude" && credential?.type === "api_key" && credential.key?.startsWith("sk-ant-oat") === true)
-	);
+	if (!credential) return false;
+	if (credential.type === "oauth") return !(kind === "copilot" && isCopilotEnterpriseOAuth(credential));
+	if (kind === "claude") return credential.key?.startsWith("sk-ant-oat") === true;
+	if (kind === "copilot") return isCopilotRawToken(credential.key);
+	if (kind === "kimi" || kind === "zai" || kind === "zai-cn") return Boolean(credential.key?.trim());
+	return false;
 }
 
 export function usageCredentialToken(credential: Credential): string | undefined {

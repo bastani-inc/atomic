@@ -4,6 +4,7 @@ import { raceWithAbortSignal } from "../utils/abort.js";
 import type { ModelRuntime } from "./model-runtime.js";
 import { isOfflineModeEnabled } from "./package-manager-env.ts";
 import { codexAccountId } from "./provider-account.ts";
+import type { AuthStatus } from "./provider-composer-internal.js";
 import {
 	type StoredUsage,
 	type UsageObservationStore,
@@ -25,6 +26,14 @@ import {
 	subscriptionBearer,
 	subscriptionCredentialKey,
 } from "./subscription-usage-observations.js";
+import {
+	didTokenUsageCredentialSwitch,
+	isTokenUsageKind,
+	isTokenUsageLocallyUnavailable,
+	resolveTokenUsageAuth,
+	resolveTokenUsageEndpointKind,
+	TOKEN_USAGE_ENV_VARS,
+} from "./subscription-usage-token-auth.js";
 
 const USAGE_TIMEOUT_MS = 5_000;
 const CACHE_MS = 60_000;
@@ -37,6 +46,8 @@ const usageProviders: Readonly<Partial<Record<string, UsageProvider>>> = {
 	xai: "xai",
 	"github-copilot": "copilot",
 	"kimi-coding": "kimi",
+	zai: "zai",
+	"zai-coding-cn": "zai-cn",
 	openrouter: "openrouter",
 };
 
@@ -117,26 +128,40 @@ function accountType(
 	runtime: ModelRuntime,
 	provider: string,
 	refresh = true,
-): { account: UsageAccount; subscription: boolean; kind?: UsageProvider; reason?: UnavailableReason } {
+): {
+	account: UsageAccount;
+	subscription: boolean;
+	kind?: UsageProvider;
+	reason?: UnavailableReason;
+	status: AuthStatus;
+	storedType?: "api_key" | "oauth";
+} {
 	const registered = runtime.getProvider(provider);
 	const status = runtime.getProviderAuthStatus(provider, { refresh });
 	const source = runtime.getBuiltinAccountProvider(provider);
 	const kind = source ? usageProviders[source] : undefined;
 	const credential = runtime.getCredentialSnapshot(provider);
+	const storedType = credential?.type ?? runtime.getStoredCredentialType(provider);
 	const claudeToken =
 		kind === "claude" &&
 		((status.source === "stored" && credential?.type === "api_key" && credential.key?.startsWith("sk-ant-oat")) ||
 			(status.source === "environment" && status.label === "ANTHROPIC_OAUTH_TOKEN"));
-	const oauth =
-		status.source === "stored" && (credential?.type ?? runtime.getStoredCredentialType(provider)) === "oauth";
+	const tokenEnvVar = isTokenUsageKind(kind) ? TOKEN_USAGE_ENV_VARS[kind] : undefined;
+	const apiTokenSubscription =
+		tokenEnvVar !== undefined &&
+		((status.source === "stored" && storedType === "api_key") ||
+			status.source === "runtime" ||
+			(status.source === "environment" && status.label === tokenEnvVar));
+	const oauth = status.source === "stored" && storedType === "oauth";
 	const account = { provider, name: registered?.name ?? provider, current: false };
 	const subscription =
-		status.configured && (claudeToken || (oauth && registered?.auth.oauth?.isSubscription === true));
-	if (status.configured && (oauth || claudeToken)) {
-		if (kind) return { account, subscription, kind };
-		return { account, subscription, reason: "unsupported" };
+		status.configured &&
+		(claudeToken || apiTokenSubscription || (oauth && registered?.auth.oauth?.isSubscription === true));
+	if (status.configured && (oauth || claudeToken || apiTokenSubscription)) {
+		if (kind) return { account, subscription, kind, status, storedType };
+		return { account, subscription, reason: "unsupported", status, storedType };
 	}
-	return { account, subscription, reason: status.configured ? "api_key" : "not_signed_in" };
+	return { account, subscription, reason: status.configured ? "api_key" : "not_signed_in", status, storedType };
 }
 
 export async function listUsageAccounts(
@@ -193,12 +218,33 @@ async function resolveAccountUsage(
 	options: AccountUsageOptions,
 ): Promise<AccountUsageResult> {
 	options.signal?.throwIfAborted();
-	const { account, kind, reason } = accountType(runtime, provider);
+	const { account, kind, reason, status, storedType } = accountType(runtime, provider);
 	account.current = provider === current;
 	if (!kind) {
 		const unavailable = reason ?? "unsupported";
 		return { ...account, status: "unavailable", reason: unavailable, message: usageReason[unavailable] };
 	}
+	const credential = runtime.getCredentialSnapshot(provider);
+	const baseUrl = runtime.getProvider(provider)?.baseUrl;
+	if (
+		isTokenUsageKind(kind) &&
+		isTokenUsageLocallyUnavailable({
+			kind,
+			credential,
+			storedType,
+			statusSource: status.source,
+			statusLabel: status.label,
+			baseUrl,
+			env: process.env,
+		})
+	) {
+		return { ...account, status: "unavailable", reason: "no_subscription", message: usageReason.no_subscription };
+	}
+	const storageKind: UsageProvider =
+		isTokenUsageKind(kind) &&
+		!(credential?.type === "oauth" || (status.source === "stored" && storedType === "oauth"))
+			? (resolveTokenUsageEndpointKind(kind, baseUrl, process.env) ?? kind)
+			: kind;
 	const store = options.store ?? usageObservationStore(runtime);
 	const attempt = <T>(operation: (signal: AbortSignal) => Promise<T>) =>
 		withProviderTimeout(OBSERVATION_WAIT_MS, options.signal, operation, "Stored subscription usage").catch(
@@ -206,11 +252,10 @@ async function resolveAccountUsage(
 		);
 	const fromStorage = store
 		? attempt(async (signal) => {
-				const key = await runtime[readUsageAccountKey](provider, kind, signal);
+				const key = await runtime[readUsageAccountKey](provider, storageKind, signal);
 				return key ? store.read(key) : undefined;
 			})
 		: undefined;
-	const credential = runtime.getCredentialSnapshot(provider);
 	let token = credential
 		? usageCredentialToken(credential)
 		: kind === "claude"
@@ -221,7 +266,7 @@ async function resolveAccountUsage(
 		if (direct?.type === "oauth") token = direct.access;
 	}
 	const offline = isOfflineModeEnabled();
-	const failure = { status: "unavailable", reason: "no_subscription" } as const;
+	let suppressStored = false;
 	let fetched: { observedAt: number; result: UsageFetchResult } | undefined;
 	if (!options.observedOnly && !offline && kind !== "openai-direct") {
 		try {
@@ -230,12 +275,34 @@ async function resolveAccountUsage(
 				options.signal,
 				async (signal) => {
 					let identityToken: string | undefined;
-					if (kind === "copilot") {
-						const github = await runtime[readSubscriptionCredential](provider, signal);
-						if (github?.type === "oauth" && github.enterpriseUrl)
-							return { observedAt: Date.now(), result: failure };
-						identityToken = github?.type === "oauth" ? github.access : undefined;
-						token = github?.type === "oauth" ? github.refresh : undefined;
+					let fetchKind = kind;
+					if (isTokenUsageKind(kind)) {
+						const rawCredential = await runtime[readSubscriptionCredential](provider, signal);
+						if (didTokenUsageCredentialSwitch(credential, rawCredential)) suppressStored = true;
+						if (kind === "kimi" && rawCredential?.type === "oauth") {
+							const auth = await runtime.getAuth(provider, { signal });
+							token = auth && subscriptionBearer(auth.auth);
+							identityToken = token;
+						} else {
+							const resolved = resolveTokenUsageAuth({
+								kind,
+								credential: rawCredential,
+								statusSource: status.source,
+								statusLabel: status.label,
+								baseUrl: runtime.getProvider(provider)?.baseUrl,
+								env: process.env,
+							});
+							if (resolved.kind !== "ready") {
+								if (resolved.suppressStored) suppressStored = true;
+								return {
+									observedAt: Date.now(),
+									result: { status: "unavailable", reason: resolved.reason },
+								};
+							}
+							fetchKind = resolved.endpointKind;
+							token = resolved.token;
+							identityToken = resolved.identityToken;
+						}
 					} else {
 						const auth = await runtime.getAuth(provider, { signal });
 						token = auth && subscriptionBearer(auth.auth);
@@ -244,13 +311,13 @@ async function resolveAccountUsage(
 					if (!token)
 						return { observedAt: Date.now(), result: { status: "unavailable", reason: "sign_in_again" } };
 					signal.throwIfAborted();
-					const cacheKey = subscriptionCredentialKey(kind, token);
+					const cacheKey = subscriptionCredentialKey(fetchKind, token);
 					const cached = cache.get(cacheKey);
 					if (cached && Date.now() - cached.observedAt < Math.min(options.maxAgeMs ?? CACHE_MS, RETAIN_CACHE_MS))
 						return cached;
 					const current = runtime.getCredentialSnapshot(provider);
 					if (
-						kind === "claude" &&
+						fetchKind === "claude" &&
 						current?.type === "oauth" &&
 						Array.isArray(current.scopes) &&
 						!current.scopes.includes("user:profile")
@@ -258,13 +325,13 @@ async function resolveAccountUsage(
 						return { observedAt: Date.now(), result: { status: "unavailable", reason: "needs_profile_scope" } };
 					}
 					const accountId =
-						kind === "codex"
+						fetchKind === "codex"
 							? (codexAccountId(token) ??
 								(current?.type === "oauth" && typeof current.accountId === "string"
 									? current.accountId
 									: undefined))
 							: undefined;
-					const result = await fetchSubscriptionUsage(kind, token, accountId, signal, options.fetch);
+					const result = await fetchSubscriptionUsage(fetchKind, token, accountId, signal, options.fetch);
 					const observedAt = Date.now();
 					if (!signal.aborted) {
 						for (const [id, entry] of cache)
@@ -273,7 +340,7 @@ async function resolveAccountUsage(
 						if (store && identityToken && result.status === "ready" && hasFigures(result)) {
 							const { status: _status, ...details } = result;
 							await attempt(async (storeSignal) => {
-								const key = await runtime[readUsageAccountKey](provider, kind, storeSignal, identityToken);
+								const key = await runtime[readUsageAccountKey](provider, fetchKind, storeSignal, identityToken);
 								if (key) await store.write(key, { observedAt, details });
 							});
 						}
@@ -293,7 +360,7 @@ async function resolveAccountUsage(
 			};
 		}
 	}
-	const shared = await fromStorage;
+	const shared = suppressStored ? undefined : await fromStorage;
 	options.signal?.throwIfAborted();
 	const local = !token
 		? undefined

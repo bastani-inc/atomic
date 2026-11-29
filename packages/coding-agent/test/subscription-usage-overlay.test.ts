@@ -851,3 +851,93 @@ test("the isolated engine finishes a turn while /usage is waiting for a provider
 		await chat.stop();
 	}
 });
+
+test("/usage shows GitHub Copilot, Kimi, and Z.AI quota for tokens saved through API-key login", async () => {
+	const chat = await startMainChat("isolated");
+	assert(chat.pair);
+	const fetcher = globalThis.fetch;
+	const seen: Array<[string, string | null]> = [];
+	const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+		const url = String(input);
+		if (url === "https://api.github.com/copilot_internal/user") {
+			seen.push([url, new Headers(init?.headers).get("authorization")]);
+			return Promise.resolve(
+				Response.json({
+					quota_snapshots: {
+						premium_interactions: { percent_remaining: 40 },
+						completions: { unlimited: true },
+					},
+					quota_reset_date_utc: "2030-05-01T00:00:00Z",
+				}),
+			);
+		}
+		if (url === "https://api.kimi.com/coding/v1/usages") {
+			seen.push([url, new Headers(init?.headers).get("authorization")]);
+			return Promise.resolve(
+				Response.json({
+					user: { membership: { level: "LEVEL_INTERMEDIATE" } },
+					usage: { used: "25", limit: "100", resetTime: "2030-05-08T00:00:00Z" },
+					limits: [
+						{
+							window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" },
+							detail: { used: "12", limit: "100", resetTime: "2030-05-01T05:00:00Z" },
+						},
+					],
+				}),
+			);
+		}
+		if (url === "https://api.z.ai/api/monitor/usage/quota/limit") {
+			seen.push([url, new Headers(init?.headers).get("authorization")]);
+			return Promise.resolve(
+				Response.json({
+					code: 200,
+					success: true,
+					data: {
+						level: "pro",
+						limits: [{ type: "TOKENS_LIMIT", unit: 3, number: 5, percentage: 18, nextResetTime: 1893456000000 }],
+					},
+				}),
+			);
+		}
+		return fetcher(input, init);
+	});
+	try {
+		delete process.env.ATOMIC_OFFLINE;
+		await chat.pair.engine.session.modelRuntime.saveCredential(
+			"github-copilot",
+			{ type: "api_key", key: "github_pat_overlay_private" },
+			{ refreshCatalog: false },
+		);
+		await chat.pair.engine.session.modelRuntime.saveCredential(
+			"kimi-coding",
+			{ type: "api_key", key: "sk-kimi-overlay-private" },
+			{ refreshCatalog: false },
+		);
+		await chat.pair.engine.session.modelRuntime.saveCredential(
+			"zai",
+			{ type: "api_key", key: "zai-overlay-private" },
+			{ refreshCatalog: false },
+		);
+		chat.press("/usage");
+		chat.press("\r");
+		const screen = (await chat.settled(/18% used/)).join("\n");
+		assert.match(screen, /GitHub Copilot · github-copilot/);
+		assert.match(screen, /Premium requests.*60% used/);
+		assert.match(screen, /Kimi For Coding · kimi-coding/);
+		assert.match(screen, /Weekly \(7d\).*25% used/);
+		assert.match(screen, /Z\.AI · zai/);
+		assert.match(screen, /Session \(5h\).*18% used/);
+		assert.doesNotMatch(screen, /github_pat_overlay_private|sk-kimi-overlay-private|zai-overlay-private/);
+		assert.deepEqual(
+			seen.sort((a, b) => a[0].localeCompare(b[0])),
+			[
+				["https://api.github.com/copilot_internal/user", "Bearer github_pat_overlay_private"],
+				["https://api.kimi.com/coding/v1/usages", "Bearer sk-kimi-overlay-private"],
+				["https://api.z.ai/api/monitor/usage/quota/limit", "zai-overlay-private"],
+			],
+		);
+	} finally {
+		fetchSpy.mockRestore();
+		await chat.stop();
+	}
+});

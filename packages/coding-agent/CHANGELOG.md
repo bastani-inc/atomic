@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `/usage` and `atomic usage` now report Z.AI (`zai`) and Z.AI Coding CN (`zai-coding-cn`) coding plan usage (5-hour session, weekly, and monthly MCP limits), plus Kimi For Coding monthly total quota and membership plan.
+
+### Fixed
+
+- `/usage` and `atomic usage` now report subscription usage when signed in with an API key or environment token for GitHub Copilot (`COPILOT_GITHUB_TOKEN`), Kimi For Coding (`KIMI_API_KEY`), Z.AI (`ZAI_API_KEY`), or Z.AI Coding CN (`ZAI_CODING_CN_API_KEY`), instead of treating them as pay-per-token API keys.
+
 ## [0.10.22] - 2026-11-29
 
 Atomic makes it safer to quit, pick up where you left off, and switch between conversations.

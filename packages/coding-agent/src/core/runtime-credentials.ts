@@ -2,18 +2,20 @@ import { randomUUID } from "node:crypto";
 import type { AuthOperationOptions, Credential, CredentialInfo, CredentialStore } from "@bastani/atomic-ai";
 import { AuthStorage, accountSnapshotVersion, ReadOnlyAuthStorage } from "./auth-storage.ts";
 import { containsCredential, containsCredentialValue } from "./credential-screening.ts";
-import { resolveConfigValue } from "./resolve-config-value.ts";
+import { resolveConfigValue, resolveStaticConfigValue } from "./resolve-config-value.ts";
 import {
 	isUsageCredential,
 	type UsageProvider,
 	usageAccountKey,
 	usageCredentialToken,
 } from "./subscription-usage-identity.js";
+import { isStaticStoredApiKey } from "./subscription-usage-token-auth.js";
 
 interface ReloadableCredentialStore {
 	reload(): void | Promise<void>;
 	reloadAsync?(): Promise<void>;
 	reloadIfChanged?(): boolean;
+	reloadIfChangedAsync?(): Promise<boolean>;
 }
 
 function getReloadableStore(store: CredentialStore): ReloadableCredentialStore | undefined {
@@ -123,21 +125,41 @@ export class RuntimeCredentials implements CredentialStore {
 		token?: string,
 	): Promise<string | undefined> {
 		if (this.overrides.has(provider)) return undefined;
+		signal.throwIfAborted();
+		await getReloadableStore(this.store)?.reloadIfChangedAsync?.();
+		const snapshot = getSnapshotStore(this.store);
+		const hasDynamicRawApiKey = () => {
+			const raw = snapshot?.peek(provider);
+			return raw?.type === "api_key" && !isStaticStoredApiKey(raw.key);
+		};
+		if (hasDynamicRawApiKey()) return undefined;
 		const matches = (credential: Credential | undefined): credential is Credential =>
 			isUsageCredential(kind, credential) && (token === undefined || usageCredentialToken(credential) === token);
+		const matchesRaw = (credential: Credential | undefined): credential is Credential => {
+			if (!credential) return false;
+			if (credential.type === "api_key") {
+				if (credential.key === undefined) return false;
+				const resolved = resolveStaticConfigValue(credential.key);
+				if (resolved === undefined) return false;
+				return (
+					isUsageCredential(kind, { ...credential, key: resolved }) && (token === undefined || resolved === token)
+				);
+			}
+			return matches(credential);
+		};
 		const current = await this.store.read(provider, { signal });
-		if (!matches(current)) return undefined;
+		if (hasDynamicRawApiKey() || !matches(current)) return undefined;
 		const key = usageAccountKey(kind, current);
 		if (key || !(this.store instanceof AuthStorage)) return key;
 		const stamped = await this.store.modify(
 			provider,
 			async (latest) =>
-				matches(latest) && !usageAccountKey(kind, latest)
+				matchesRaw(latest) && !usageAccountKey(kind, latest)
 					? { ...latest, usageObservationId: randomUUID() }
 					: undefined,
 			{ signal },
 		);
-		return matches(stamped) ? usageAccountKey(kind, stamped) : undefined;
+		return matchesRaw(stamped) ? usageAccountKey(kind, stamped) : undefined;
 	}
 
 	async list(options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {

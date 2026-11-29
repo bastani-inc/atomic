@@ -12,6 +12,7 @@ import {
 import { loadAccountUsage } from "../../packages/coding-agent/src/core/subscription-usage.js";
 import { getFixtureModel } from "../helpers/catalog-model-fixtures.js";
 import {
+	fileExists,
 	makeTempDirectory,
 	moduleDir,
 	readStreamText,
@@ -264,6 +265,192 @@ test("an environment-only Claude token shows local figures without writing to sh
 		const account = await loadAccountUsage(runtime, "anthropic");
 		assert(account.status === "ready");
 		assert.equal(account.windows[0]?.usedPercent, 42);
+		assert.deepEqual(await f.db.all("SELECT account_key FROM session_usage_observations"), []);
+	} finally {
+		vi.unstubAllEnvs();
+		await f.close();
+	}
+});
+
+test("static Copilot API tokens persist usage across restarts and isolate re-logins while dynamic and env tokens stay unpersisted", async () => {
+	const f = await fixture();
+	const { runtime, credentials } = await f.openRuntime();
+	const peer = await f.openRuntime();
+	try {
+		vi.stubEnv("ATOMIC_OFFLINE", "0");
+		await runtime.saveCredential(
+			"github-copilot",
+			{ type: "api_key", key: "github_pat_persisted_one" },
+			{ refreshCatalog: false },
+		);
+		const live = await loadAccountUsage(runtime, "github-copilot", undefined, {
+			maxAgeMs: 0,
+			fetch: Object.assign(
+				async () =>
+					Response.json({
+						quota_snapshots: { premium_interactions: { percent_remaining: 32 } },
+						quota_reset_date_utc: "2030-04-01T00:00:00Z",
+					}),
+				fetch,
+			),
+		});
+		assert(live.status === "ready" && live.source === "live");
+		assert.equal(live.windows[0]?.usedPercent, 68);
+		const stamped = await credentials.read("github-copilot");
+		assert.match(stamped?.usageObservationId ?? "", /^[a-f0-9-]{36}$/);
+
+		// Another process offline reads the stored Copilot usage for the same login.
+		vi.stubEnv("ATOMIC_OFFLINE", "1");
+		const stored = await loadAccountUsage(peer.runtime, "github-copilot");
+		assert(stored.status === "ready" && stored.source === "stored");
+		assert.equal(stored.windows[0]?.usedPercent, 68);
+
+		// Switching GITHUB_SERVER_URL to an enterprise host must not return stale github.com stored usage.
+		vi.stubEnv("GITHUB_SERVER_URL", "https://octocorp.ghe.com");
+		const enterprise = await loadAccountUsage(peer.runtime, "github-copilot");
+		assert(enterprise.status === "unavailable" && enterprise.reason === "no_subscription");
+		vi.stubEnv("GITHUB_SERVER_URL", "");
+
+		// Re-login replaces usageObservationId so the new account never sees the old account's figures.
+		await runtime.saveCredential(
+			"github-copilot",
+			{ type: "api_key", key: "github_pat_persisted_two", usageObservationId: stamped?.usageObservationId },
+			{ refreshCatalog: false },
+		);
+		const afterRelogin = await loadAccountUsage(peer.runtime, "github-copilot");
+		assert.equal(afterRelogin.availability, "unavailable");
+		assert.notEqual((await credentials.read("github-copilot"))?.usageObservationId, stamped?.usageObservationId);
+
+		// Dynamic env-template and shell-command Copilot keys fetch live usage without stamping or writing to SQLite.
+		await f.db.run("DELETE FROM session_usage_observations");
+		vi.stubEnv("TEST_DYNAMIC_COPILOT_PAT", "github_pat_dynamic_env_value");
+		await runtime.saveCredential(
+			"github-copilot",
+			{ type: "api_key", key: "$TEST_DYNAMIC_COPILOT_PAT" },
+			{ refreshCatalog: false },
+		);
+		vi.stubEnv("ATOMIC_OFFLINE", "0");
+		const dynamicLive = await loadAccountUsage(runtime, "github-copilot", undefined, {
+			maxAgeMs: 0,
+			fetch: Object.assign(async (_input: RequestInfo | URL, init?: RequestInit) => {
+				assert.equal(new Headers(init?.headers).get("authorization"), "Bearer github_pat_dynamic_env_value");
+				return Response.json({ quota_snapshots: { premium_interactions: { percent_remaining: 55 } } });
+			}, fetch),
+		});
+		assert(dynamicLive.status === "ready" && dynamicLive.source === "live");
+		assert.equal(dynamicLive.windows[0]?.usedPercent, 45);
+		assert.equal((await credentials.read("github-copilot"))?.usageObservationId, undefined);
+		assert.deepEqual(await f.db.all("SELECT account_key FROM session_usage_observations"), []);
+
+		// A shell-command Copilot key must not execute the command when offline or reading storage only.
+		const marker = join(f.root, "command-ran");
+		await runtime.saveCredential(
+			"github-copilot",
+			{
+				type: "api_key",
+				key: `!node -e "require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran'); console.log('github_pat_cmd')"`,
+			},
+			{ refreshCatalog: false },
+		);
+		vi.stubEnv("ATOMIC_OFFLINE", "1");
+		const offlineCmd = await loadAccountUsage(runtime, "github-copilot");
+		assert(offlineCmd.status === "unavailable" && offlineCmd.reason === "offline");
+		assert.equal(credentials.peek("github-copilot")?.usageObservationId, undefined);
+		assert.equal(await fileExists(marker), false);
+	} finally {
+		vi.unstubAllEnvs();
+		await f.close();
+	}
+});
+
+test("Kimi and Z.AI API-key logins persist usage across restarts and keep env-only keys out of shared storage", async () => {
+	const f = await fixture();
+	const { runtime, credentials } = await f.openRuntime();
+	const peer = await f.openRuntime();
+	try {
+		vi.stubEnv("ATOMIC_OFFLINE", "0");
+		await runtime.saveCredential(
+			"kimi-coding",
+			{ type: "api_key", key: "sk-kimi-stored-one" },
+			{ refreshCatalog: false },
+		);
+		await runtime.saveCredential("zai", { type: "api_key", key: "zai-stored-one" }, { refreshCatalog: false });
+
+		const kimiLive = await loadAccountUsage(runtime, "kimi-coding", undefined, {
+			maxAgeMs: 0,
+			fetch: Object.assign(
+				async () =>
+					Response.json({
+						usage: { used: "30", limit: "100" },
+						totalQuota: { limit: "1000", remaining: "900" },
+					}),
+				fetch,
+			),
+		});
+		const zaiLive = await loadAccountUsage(runtime, "zai", undefined, {
+			maxAgeMs: 0,
+			fetch: Object.assign(
+				async () =>
+					Response.json({
+						code: 200,
+						success: true,
+						data: {
+							level: "pro",
+							limits: [{ type: "TOKENS_LIMIT", unit: 3, number: 5, percentage: 27 }],
+						},
+					}),
+				fetch,
+			),
+		});
+		assert(kimiLive.status === "ready" && kimiLive.source === "live");
+		assert(zaiLive.status === "ready" && zaiLive.source === "live");
+		const kimiStamp = (await credentials.read("kimi-coding"))?.usageObservationId;
+		const zaiStamp = (await credentials.read("zai"))?.usageObservationId;
+		assert.match(kimiStamp ?? "", /^[a-f0-9-]{36}$/);
+		assert.match(zaiStamp ?? "", /^[a-f0-9-]{36}$/);
+
+		vi.stubEnv("ATOMIC_OFFLINE", "1");
+		const kimiStored = await loadAccountUsage(peer.runtime, "kimi-coding");
+		const zaiStored = await loadAccountUsage(peer.runtime, "zai");
+		assert(kimiStored.status === "ready" && kimiStored.source === "stored");
+		assert.equal(kimiStored.windows[0]?.usedPercent, 30);
+		assert(zaiStored.status === "ready" && zaiStored.source === "stored");
+		assert.equal(zaiStored.windows[0]?.usedPercent, 27);
+
+		// Re-login clears previous Z.AI account's stored figures.
+		await runtime.saveCredential(
+			"zai",
+			{ type: "api_key", key: "zai-stored-two", usageObservationId: zaiStamp },
+			{ refreshCatalog: false },
+		);
+		const zaiAfterRelogin = await loadAccountUsage(peer.runtime, "zai");
+		assert.equal(zaiAfterRelogin.availability, "unavailable");
+		assert.notEqual((await credentials.read("zai"))?.usageObservationId, zaiStamp);
+
+		// Env-only ZAI_CODING_CN_API_KEY fetches live usage without writing to SQLite.
+		await f.db.run("DELETE FROM session_usage_observations");
+		vi.stubEnv("ATOMIC_OFFLINE", "0");
+		vi.stubEnv("ZAI_CODING_CN_API_KEY", "zai-cn-env-only");
+		const envRuntime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory(),
+			modelsPath: null,
+			allowModelNetwork: false,
+		});
+		setUsageObservationStore(envRuntime, f.store);
+		const zaiCnEnv = await loadAccountUsage(envRuntime, "zai-coding-cn", undefined, {
+			maxAgeMs: 0,
+			fetch: Object.assign(
+				async () =>
+					Response.json({
+						code: 200,
+						success: true,
+						data: { limits: [{ type: "TOKENS_LIMIT", unit: 3, number: 5, percentage: 19 }] },
+					}),
+				fetch,
+			),
+		});
+		assert(zaiCnEnv.status === "ready" && zaiCnEnv.source === "live");
+		assert.equal(zaiCnEnv.windows[0]?.usedPercent, 19);
 		assert.deepEqual(await f.db.all("SELECT account_key FROM session_usage_observations"), []);
 	} finally {
 		vi.unstubAllEnvs();
