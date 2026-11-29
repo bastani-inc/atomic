@@ -6,9 +6,32 @@ description: "Complete API reference for Atomic SDK session options, model scopi
 
 ## Subscription usage
 
-Call `getSubscriptionUsage()` to check limits for all configured accounts without starting a chat. It returns the same report as `atomic usage --json`. Pass `accounts` to check only those account IDs, `maxAgeMs: 0` to check again, or `signal` to cancel. To check accounts configured only on an existing session, pass `modelRuntime: session.modelRuntime`.
+Use `getSubscriptionUsage()` in a script to see how much of your accounts' allowances you've used, without starting a chat. It returns the same report as `atomic usage --json`, including API-key accounts.
 
-Each account has `availability`, either `"available"` or `"unavailable"`. For example, `{ availability: "available", observedAt: "2026-11-28T16:30:00.000Z" }` says figures were available at that time. The existing `status` still describes the outcome of the check. See [Check subscription usage](/guides/subscription-usage) for the full report.
+```typescript
+import { getSubscriptionUsage } from "@bastani/atomic";
+
+const { accounts } = await getSubscriptionUsage({ accounts: ["openai-codex"] });
+for (const account of accounts) {
+  if (account.status !== "ready") {
+    console.log(`${account.name}: ${account.message}`);
+    continue;
+  }
+  for (const window of account.windows) {
+    console.log(`${account.name}: ${window.label}, ${window.usedPercent}% used`);
+  }
+}
+```
+
+Example output: `OpenAI Codex: Weekly, 87% used`.
+
+Omit `accounts` to check all configured accounts. Pass `maxAgeMs: 0` to check again instead of reusing a recent check, or pass `signal` to cancel. To use the accounts from an existing SDK session, pass `modelRuntime: session.modelRuntime`.
+
+Each account's `availability` is `"available"` or `"unavailable"`. An available API-key account need not have subscription windows. The separate `status` tells you how the check went: `"ready"`, `"unavailable"`, or `"failed"`. A provider that takes too long can return `reason: "timeout"` and a readable `message`, while other accounts still return figures.
+
+If the call throws `Could not read subscription accounts.`, Atomic could not make the report at all. A cancelled call throws the reason from the supplied `signal` instead.
+
+See [Check subscription usage](/guides/subscription-usage#json-and-sdk-contract) for the report fields.
 
 ## Options reference
 
