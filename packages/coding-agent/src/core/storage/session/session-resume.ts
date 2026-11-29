@@ -750,7 +750,7 @@ export function foldSessionResume(
 		const parentSeq = entry.parentId === null ? 0 : isEarlierSessionEntry(resolvedParent, seq) ? resolvedParent : -1;
 		if (
 			!damagedHistoryLinks &&
-			(own.has(entry.id) ||
+			(isEarlierSessionEntry(resolve(entry.id), seq) ||
 				resolvedParent >= seq ||
 				(parentSeq < 0 && !isDetachedReceipt(entry)) ||
 				unresolvedParents.note(entry, parentSeq > 0))
@@ -799,7 +799,7 @@ export function foldSessionResume(
 	return {
 		version: RESUME_INDEX_VERSION,
 		damagedHistoryLinks,
-		recordedParents: true,
+		...(damagedHistoryLinks || jumps.some(([, , parent]) => parent < 0) ? { recordedParents: true as const } : {}),
 		...(needsBranchRebuild ? { needsBranchRebuild: true } : {}),
 		epoch: previous?.epoch ?? crypto.randomUUID(),
 		...protocols.serialize(),
@@ -856,7 +856,7 @@ export function isUpgradableSessionResumeIndex(value: unknown, lastSeq: number):
 		index.seq === lastSeq &&
 		typeof index.leafSeq === "number" &&
 		Array.isArray(index.jumps) &&
-		index.jumps.every((jump) => jump?.[2] >= 0) &&
+		index.jumps.every((jump) => jump?.[2] >= 0 && jump[2] < jump[0]) &&
 		Array.isArray(index.compactions) &&
 		Array.isArray(index.intents) &&
 		Array.isArray(index.acks) &&

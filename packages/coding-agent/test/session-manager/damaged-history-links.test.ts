@@ -222,6 +222,7 @@ it("import assigns unique IDs and preserves the recorded-order branch (#6868)", 
 		const source = await fixture(directory, links);
 		for (const history of ["full", "tail"] as const) {
 			const opened = await SessionManager.open(source.file, directory, undefined, { history });
+			assert.equal(opened.getHistoryWarning()?.code, "damaged_parent_links");
 			assert.deepEqual(
 				opened.getBranch().map(({ id }) => id),
 				["dup", "before", "dup", "after"],

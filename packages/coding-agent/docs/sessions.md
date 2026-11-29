@@ -39,8 +39,6 @@ atomic --export <file> [output]  # Convert an exported .jsonl file on disk to HT
 
 Atomic fixes broken history links and duplicate entries automatically and tells you what it changed. For example, `atomic --import chat.jsonl` keeps the messages, starts a separate branch in `/tree` at a broken link, and gives a repeated entry a new ID so later messages still follow the right one. Atomic does not edit a separate source file. If a matching session in storage is already damaged, importing repairs that copy too. Opening a damaged session without importing it still shows a warning and leaves the old history alone.
 
-For scripts, `runtime.importFromJsonl("chat.jsonl")` in the SDK and `{"type":"import_session","inputPath":"chat.jsonl"}` in RPC return a `repaired` list when there are changes. For example, `{"kind":"parent","sessionId":"chat","entryId":"43","parentId":"49","newParentId":null}` means entry `43` no longer follows entry `49`. The `session_history_repaired` event reports committed repairs; `session_history_warning` reports older damage when a session opens.
-
 Inside an interactive session, use these slash commands (see [Slash commands](/slash-commands) for the complete list):
 
 | Command | Action |

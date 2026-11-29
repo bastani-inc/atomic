@@ -175,7 +175,7 @@ import {
 	lastBranchAnswer,
 	savedWindowAnswer,
 } from "./storage/session/window-answer.js";
-import { writeChunksAtomically } from "./storage/transfer-files.js";
+import { isStorageTransferError, writeChunksAtomically } from "./storage/transfer-files.js";
 import { carryCompletionEvidence, shareCompletionEvidence } from "./tasks/reopened-completion.js";
 import { carriedTransformedPrompt, type SystemMessageWithTransformedPrompt } from "./transformed-system-prompt.ts";
 import { WorkspaceConfigError } from "./worktree-snapshot/errors.ts";
@@ -1433,7 +1433,10 @@ export class SessionManager {
 						blobs,
 						repaired: prepared.repaired,
 					},
-				]);
+				]).catch((error: unknown) => {
+					if (isStorageTransferError(error)) throw new SessionExistsError(loaded.header.id);
+					throw error;
+				});
 				if (plan.sessions[0]?.action !== "repair") throw new SessionExistsError(loaded.header.id);
 				const { repaired } = await applySessionImport(plan);
 				const opened = await readStoredSession(this.store, loaded.header.id, undefined);
