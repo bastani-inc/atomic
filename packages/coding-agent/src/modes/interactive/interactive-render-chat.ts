@@ -1359,13 +1359,15 @@ function precedingDropCount(mode: InteractiveModeBase, notes: ReplyNotices): num
 	// need an omitted predecessor. Do not fetch old message bodies or guess when a tail-only reader lacks it.
 	if (notes.summarizedParent === undefined) return 0;
 	const manager = mode.sessionManager;
-	if (manager?.getHistoryWarning() && manager.hasFullHistory()) {
-		const previous = manager
-			.getBranch(notes.summarizedParent)
-			.findLast((entry) => entry.type === "message" && entry.message.role === "assistant");
-		return previous?.type === "message" && previous.message.role === "assistant"
-			? countDroppedThinkingBlocks(previous.message)
-			: 0;
+	if (manager?.getHistoryWarning()) {
+		const branch = manager.getBranch(notes.summarizedParent);
+		const previous = branch.findLast((entry) => entry.type === "message" && entry.message.role === "assistant");
+		if (previous?.type === "message" && previous.message.role === "assistant")
+			return countDroppedThinkingBlocks(previous.message);
+		if (manager.hasFullHistory()) return 0;
+		// A held branch that ends at the archive boundary cannot establish the previous count.
+		const first = branch[0];
+		return first && (first.parentId == null || manager.getEntrySeq(first.id) === 1) ? 0 : undefined;
 	}
 	const getEntry = (id: string) => manager?.getEntry(id);
 	const positionOf = (id: string) => manager?.getEntrySeq(id);
