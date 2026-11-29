@@ -4,7 +4,7 @@ import pg from "pg";
 import { afterEach, test } from "vitest";
 import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import { openIntercomBrokerState } from "../../packages/intercom/broker/open-broker-state.js";
-import { storageBackends } from "../helpers/storage-backends.js";
+import { sqliteFileBackend, storageBackends } from "../helpers/storage-backends.js";
 
 /**
  * Hosts started together on a new database each open a session store and an Intercom broker on it (#6560). Each opener
@@ -44,17 +44,25 @@ function recordStatements(): string[] {
 }
 
 /** `database`, counting into `writes` the write transactions it runs: its own and the ones it tried and won. */
-function countingWrites(database: SqliteDatabase, writes: { count: number }): SqliteDatabase {
+function countingWrites(
+	database: SqliteDatabase,
+	writes: { count: number },
+	beforeWrite?: () => Promise<void>,
+): SqliteDatabase {
 	return new Proxy(database, {
 		get(target, key) {
 			const value = Reflect.get(target, key);
 			if (key === "transaction")
-				return (callback: Parameters<SqliteDatabase["transaction"]>[0], options?: { readOnly?: boolean }) => {
-					if (options?.readOnly !== true) writes.count += 1;
+				return async (callback: Parameters<SqliteDatabase["transaction"]>[0], options?: { readOnly?: boolean }) => {
+					if (options?.readOnly !== true) {
+						if (beforeWrite !== undefined) await beforeWrite();
+						writes.count += 1;
+					}
 					return target.transaction(callback, options);
 				};
 			if (key === "tryMaintenance" && typeof value === "function")
 				return async (callback: Parameters<NonNullable<SqliteDatabase["tryMaintenance"]>>[0]) => {
+					if (beforeWrite !== undefined) await beforeWrite();
 					const won = await target.tryMaintenance!(callback);
 					if (won) writes.count += 1;
 					return won;
@@ -66,6 +74,46 @@ function countingWrites(database: SqliteDatabase, writes: { count: number }): Sq
 
 /** A statement that waits for an advisory lock, rather than trying it: one that can queue behind another host. */
 const WAITS_FOR_LOCK = /pg_advisory_xact_lock(_shared)?\(/;
+
+test("a broker reopens without a write lock when sessions committed their first setup after it (#6886)", async () => {
+	const scope = await sqliteFileBackend.openScope();
+	const writes = { count: 0 };
+	const sessionsReady = Promise.withResolvers<void>();
+	const brokerCommitted = Promise.withResolvers<void>();
+	const openSessions = async () => {
+		const database = countingWrites(await scope.connect(), writes, async () => {
+			sessionsReady.resolve();
+			await brokerCommitted.promise;
+		});
+		const store = await SqlSessionStore.open(database, { prefix: scope.prefix });
+		await store.close();
+	};
+	const openBroker = async () => {
+		const broker = await openIntercomBrokerState({
+			openDatabase: async () => countingWrites(await scope.connect(), writes),
+			prefix: scope.prefix,
+		});
+		await broker.bus.close();
+		await broker.state.close();
+	};
+	try {
+		const brokerFirst = async () => {
+			try {
+				await sessionsReady.promise;
+				await openBroker();
+			} finally {
+				brokerCommitted.resolve();
+			}
+		};
+		const opened = await Promise.allSettled([openSessions().finally(() => sessionsReady.resolve()), brokerFirst()]);
+		for (const result of opened) if (result.status === "rejected") throw result.reason;
+		writes.count = 0;
+		await openBroker();
+		assert.equal(writes.count, 0, "the broker already completed setup");
+	} finally {
+		await scope.close();
+	}
+});
 
 for (const backend of storageBackends) {
 	const run = backend.skipReason === undefined ? test : test.skip;

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Intercom no longer repeats SQLite setup when sessions finish setting up the same database after it ([#6886](https://github.com/bastani-inc/atomic/issues/6886)).
+
 ## [0.10.20-alpha.2] - 2026-11-28
 
 Atomic makes sessions safer to open, import, and restore, and gives apps and scripts a way to show progress while they wait.

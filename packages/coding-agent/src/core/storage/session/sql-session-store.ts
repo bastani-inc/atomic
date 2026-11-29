@@ -1332,7 +1332,8 @@ export class SqlSessionStore implements SessionStore {
 				searchUnavailable = true;
 			});
 			await Promise.allSettled([entryByteLengthPromise]);
-			await flushStorageSchemaSetups(database, ledger);
+			// Session, snapshot and search setup never changes the broker's schema or seed data (#6886).
+			await flushStorageSchemaSetups(database, ledger, "intercom-");
 			searchIndex = searchUnavailable ? undefined : openedSearch;
 			shared = createdShared;
 			if (!shared && database.readOnly !== true) {
@@ -1386,7 +1387,7 @@ export class SqlSessionStore implements SessionStore {
 				}),
 			]);
 			await Promise.allSettled([entryByteLengthPromise]);
-			await flushStorageSchemaSetups(database, ledger);
+			await flushStorageSchemaSetups(database, ledger, "intercom-");
 			blobs = openedBlobs;
 			searchIndex = searchUnavailable ? undefined : openedSearch;
 			// Where forks share history, the database keeps every snapshot blob a fork inherits from a collection that does

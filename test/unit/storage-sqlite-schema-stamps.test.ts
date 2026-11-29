@@ -4,6 +4,7 @@ import { afterEach, test } from "vitest";
 import type { SqliteRow } from "../../packages/coding-agent/src/core/storage/database.js";
 import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
 import type { ConnectionRequest } from "../../packages/coding-agent/src/core/storage/node-sqlite-thread.js";
+import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import type { RestoringReservationReserveResult } from "../../packages/intercom/broker/multinode-state-store.js";
 import { openIntercomBrokerState } from "../../packages/intercom/broker/open-broker-state.js";
 import { makeTempDirectory, moduleDir, removeTempDirectory } from "../helpers/runtime.js";
@@ -120,6 +121,8 @@ test("a broker store whose table was dropped after it was stamped is set up agai
 	await withBroker(current, path);
 	// Dropped behind Atomic's back: the stamp still names the store's revision, and the schema version moved on.
 	await onFile(path, (database) => database.exec("DROP TABLE intercom_restoring_reservation_counters"));
+	// Session setup must not make a broker stamp that was already stale current (#6886).
+	await onFile(path, async (database) => (await SqlSessionStore.open(database)).close());
 	const begins = countBegins();
 	// Believed, the stamp would skip the setup, and the reservation would find no counters to take its token from.
 	assert.equal(await withBroker(current, path, (state) => reserve(state, "second")), 1);
