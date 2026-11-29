@@ -1,6 +1,7 @@
 import { chmodSync, existsSync, readFileSync, writeFileSync } from "fs";
 import { chmod, readFile, writeFile } from "fs/promises";
 import { join } from "path";
+import { FileAuthStorageBackend } from "./core/auth-storage-backends.ts";
 import { isLegacyEnvVarNameConfigValue } from "./core/resolve-config-value.ts";
 import { stripJsonComments } from "./utils/json.ts";
 import { stripBom } from "./utils/text.ts";
@@ -70,11 +71,12 @@ export function migrateAuthJsonConfigValues(agentDir: string): ConfigValueMigrat
 	if (!existsSync(authPath)) return [];
 
 	try {
-		const { migrations, nextContent } = transformAuthJsonContent(readFileSync(authPath, "utf-8"));
-		if (nextContent === undefined) return [];
-		writeFileSync(authPath, nextContent, "utf-8");
-		chmodSync(authPath, 0o600);
-		return migrations;
+		if (transformAuthJsonContent(readFileSync(authPath, "utf-8")).nextContent === undefined) return [];
+		return new FileAuthStorageBackend(authPath, []).withLock(() => {
+			const { migrations, nextContent } = transformAuthJsonContent(readFileSync(authPath, "utf-8"));
+			if (nextContent !== undefined) chmodSync(authPath, 0o600);
+			return { result: migrations, next: nextContent };
+		});
 	} catch {
 		return [];
 	}
@@ -83,12 +85,15 @@ export function migrateAuthJsonConfigValues(agentDir: string): ConfigValueMigrat
 export async function migrateAuthJsonConfigValuesAsync(agentDir: string): Promise<ConfigValueMigration[]> {
 	const authPath = join(agentDir, "auth.json");
 	try {
-		const content = await readFile(authPath, "utf-8");
-		const { migrations, nextContent } = transformAuthJsonContent(content);
-		if (nextContent === undefined) return [];
-		await writeFile(authPath, nextContent, "utf-8");
-		await chmod(authPath, 0o600);
-		return migrations;
+		if (transformAuthJsonContent(await readFile(authPath, "utf-8")).nextContent === undefined) return [];
+		return await new FileAuthStorageBackend(authPath, []).withLockAsync(
+			async () => {
+				const { migrations, nextContent } = transformAuthJsonContent(await readFile(authPath, "utf-8"));
+				if (nextContent !== undefined) await chmod(authPath, 0o600);
+				return { result: migrations, next: nextContent };
+			},
+			{ synchronousWait: true },
+		);
 	} catch {
 		return [];
 	}
