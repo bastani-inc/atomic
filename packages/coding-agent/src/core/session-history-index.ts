@@ -2,6 +2,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import { getLatestSessionName } from "./session-manager-entries.ts";
 import { getBranchPath } from "./session-manager-history.ts";
 import type { FileEntry, SessionEntry, SessionNameState } from "./session-manager-types.ts";
+import { isEarlierSessionEntry } from "./storage/session/parent-links.js";
 import type { PathContinuation, WorktreeRootMapping, WorktreeSnapshot } from "./worktree-snapshot/types.ts";
 
 interface BranchView {
@@ -41,6 +42,11 @@ export interface RecordedSnapshot {
 export class SessionHistoryIndex {
 	private view: BranchView | undefined;
 	private scan: EntryScan | undefined;
+	private readonly positions: () => ReadonlyMap<string, number>;
+
+	constructor(positions: () => ReadonlyMap<string, number>) {
+		this.positions = positions;
+	}
 
 	/** The branch from the root to `leafId`, which the caller must not change. */
 	branch(
@@ -54,7 +60,13 @@ export class SessionHistoryIndex {
 	/** Extends the cached branch when `entry` was appended at its leaf; anything else drops it. */
 	appended(entry: SessionEntry, byId: ReadonlyMap<string, SessionEntry>): void {
 		const view = this.view;
-		if (view === undefined || view.byId !== byId || view.leafId !== entry.parentId) {
+		if (
+			view === undefined ||
+			view.byId !== byId ||
+			view.leafId !== entry.parentId ||
+			(entry.parentId !== null &&
+				!isEarlierSessionEntry(this.positions().get(entry.parentId), this.positions().get(entry.id)!))
+		) {
 			this.view = undefined;
 			return;
 		}
@@ -140,7 +152,7 @@ export class SessionHistoryIndex {
 				byId,
 				links,
 				leafId,
-				path: getBranchPath(leafId, byId, links),
+				path: getBranchPath(leafId, byId, links, this.positions()),
 				mappings: undefined,
 				continuations: undefined,
 				snapshots: undefined,

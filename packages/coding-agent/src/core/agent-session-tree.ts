@@ -188,11 +188,11 @@ export async function navigateTree(
 
 		if (targetEntry.type === "message" && targetEntry.message.role === "user") {
 			// User message: leaf = parent (null if root), text goes to editor
-			newLeafId = targetEntry.parentId;
+			newLeafId = await this.sessionManager.readParentId(targetEntry);
 			editorText = this._extractUserMessageText(targetEntry.message.content);
 		} else if (targetEntry.type === "custom_message") {
 			// Custom message: leaf = parent (null if root), text goes to editor
-			newLeafId = targetEntry.parentId;
+			newLeafId = await this.sessionManager.readParentId(targetEntry);
 			editorText =
 				typeof targetEntry.content === "string"
 					? targetEntry.content
@@ -205,6 +205,7 @@ export async function navigateTree(
 			newLeafId = targetId;
 		}
 
+		assertSessionOpen(this);
 		// Switch leaf (with or without summary)
 		// Summary is attached at the navigation target position (newLeafId), not the old branch
 		let summaryEntry: BranchSummaryEntry | undefined;

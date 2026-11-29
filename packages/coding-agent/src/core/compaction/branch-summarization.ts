@@ -125,7 +125,8 @@ export function collectEntriesForBranchSummary(
 	}
 
 	// Find common ancestor (deepest node that's on both paths)
-	const oldPath = new Set(session.getBranch(oldLeafId).map((e) => e.id));
+	const oldBranch = session.getBranch(oldLeafId);
+	const oldPath = new Set(oldBranch.map((e) => e.id));
 	const targetPath = session.getBranch(targetId);
 
 	// targetPath is root-first, so iterate backwards to find deepest common ancestor
@@ -137,21 +138,8 @@ export function collectEntriesForBranchSummary(
 		}
 	}
 
-	// Collect entries from old leaf back to common ancestor
-	const entries: SessionEntry[] = [];
-	let current: string | null = oldLeafId;
-
-	while (current && current !== commonAncestorId) {
-		const entry = session.getEntry(current);
-		if (!entry) break;
-		entries.push(entry);
-		current = entry.parentId;
-	}
-
-	// Reverse to get chronological order
-	entries.reverse();
-
-	return { entries, commonAncestorId };
+	const common = oldBranch.findIndex((entry) => entry.id === commonAncestorId);
+	return { entries: oldBranch.slice(common + 1), commonAncestorId };
 }
 
 // ============================================================================

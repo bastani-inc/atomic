@@ -23,6 +23,7 @@ import type { CustomEntry } from "../../core/session-manager.ts";
 import { buildContextEntries, type SessionEntry } from "../../core/session-manager.ts";
 import { sessionEntryToDisplayMessages } from "../../core/session-manager-history.ts";
 import { chatPosition } from "../../core/storage/session/chat-records.js";
+import { sessionParent } from "../../core/storage/session/parent-links.js";
 import { getOwnerTaskStore } from "../../core/tasks/owner-store.js";
 import { ReopenedCompletionHeaders } from "../../core/tasks/reopened-completion.js";
 import { taskTranscriptSource } from "../../core/tasks/supervisor.js";
@@ -1356,17 +1357,18 @@ function precedingDropCount(mode: InteractiveModeBase, notes: ReplyNotices): num
 	if (notes.earlier) return notes.earlier.drops;
 	// The provider's cumulative count does not start over at a summary. Only the first visible reply can
 	// need an omitted predecessor. Do not fetch old message bodies or guess when a tail-only reader lacks it.
-	let id = notes.summarizedParent;
-	if (id === undefined) return 0;
-	const seen = new Set<string>();
-	while (!seen.has(id)) {
-		seen.add(id);
-		const entry = mode.sessionManager?.getEntry(id);
-		if (!entry) return undefined;
+	if (notes.summarizedParent === undefined) return 0;
+	const manager = mode.sessionManager;
+	const getEntry = (id: string) => manager?.getEntry(id);
+	const positionOf = (id: string) => manager?.getEntrySeq(id);
+	let entry = getEntry(notes.summarizedParent);
+	while (entry) {
 		if (entry.type === "message" && entry.message.role === "assistant")
 			return countDroppedThinkingBlocks(entry.message);
-		if (!entry.parentId) return 0;
-		id = entry.parentId;
+		if (entry.parentId === null) return 0;
+		const parent = sessionParent(entry, getEntry, positionOf);
+		if (!parent) return positionOf(entry.parentId) === undefined ? undefined : 0;
+		entry = parent;
 	}
 	return undefined;
 }

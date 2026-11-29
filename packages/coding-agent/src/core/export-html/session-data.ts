@@ -2,6 +2,7 @@ import type { SessionManager } from "../session-manager.ts";
 import { chunkedForkLink } from "../storage/session/chunked-resume-projection.js";
 import { SessionConflictError, SessionNotFoundError } from "../storage/session/errors.js";
 import { historyChunks, historyPages, readAhead, selectedHistoryPages } from "../storage/session/history-pages.js";
+import { parentIdInEarlierRows } from "../storage/session/parent-links.js";
 import {
 	type OversizedSessionEntry,
 	SESSION_HISTORY_CHUNK_BYTES,
@@ -113,7 +114,7 @@ export async function captureHtmlHistory(sm: SessionManager) {
 							: await chunkedForkLink(() => historyChunks(store, id, cut.epoch, item, {}));
 					if (link.id !== parent) continue;
 					if (!link.anchor) return parent;
-					parent = link.parentId ?? null;
+					parent = parentIdInEarlierRows(link);
 					if (parent === null) return null;
 				}
 			}

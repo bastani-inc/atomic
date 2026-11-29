@@ -22,6 +22,7 @@ import {
 } from "./errors.js";
 import { registerForkScope } from "./fork-store-scope.js";
 import { readSessionHistoryChunks } from "./history-pages.js";
+import { LaterSessionParents } from "./parent-links.js";
 import {
 	childCatalogCut,
 	foldSessionResume,
@@ -783,6 +784,7 @@ export class MemorySessionStore implements SessionStore {
 			let index = foldSessionResume(undefined, []),
 				extra = 0;
 			const positions = new Map<string, number>();
+			const unresolvedParents = new LaterSessionParents();
 			for await (const page of branchStatePages(held.lastSeq, source, (count) => {
 				extra += count;
 			})) {
@@ -791,6 +793,7 @@ export class MemorySessionStore implements SessionStore {
 					page.map((row) => row.entry),
 					(id) => positions.get(id),
 					() => true,
+					unresolvedParents,
 				);
 				for (const { seq, entry } of page) positions.set(entry.id, seq);
 			}

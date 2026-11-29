@@ -1,6 +1,7 @@
 import type { AgentMessage } from "@bastani/atomic-agent-core";
 import type { ContextEditEntry, SessionEntry } from "../../session-manager-types.ts";
 import { historyChunks, historyPages } from "./history-pages.js";
+import { parentIdInEarlierRows } from "./parent-links.js";
 import type { SessionHistoryItem, SessionResume, SessionStore } from "./types.js";
 
 /** A stop without text is an answer too: it prevents copying text from an earlier turn. */
@@ -130,7 +131,7 @@ export async function archivedAnswerAt(
 				};
 			} else entry = await (await import("./chunked-resume-projection.js")).chunkedAnswerHeader(chunks(item));
 			if (entry.id !== parent) continue;
-			parent = entry.parentId;
+			parent = parentIdInEarlierRows(entry);
 			if (entry.targetId !== undefined && !latest.has(entry.targetId)) latest.set(entry.targetId, item.seq);
 			if (entry.type === "message" && entry.role === "assistant") {
 				const edited = latest.get(entry.id);

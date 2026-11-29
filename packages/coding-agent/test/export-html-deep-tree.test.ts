@@ -93,4 +93,59 @@ describe("HTML export deep session tree (pi #11225)", () => {
 		assert.equal(path[0].id, "e0");
 		assert.equal(path[depth - 1].id, leafId);
 	});
+
+	it("keeps damaged branches visible and navigable in the exported viewer", async () => {
+		const timestamp = new Date(0).toISOString();
+		const header = {
+			type: "session",
+			version: CURRENT_SESSION_VERSION,
+			id: "damaged-tree",
+			createdAt: timestamp,
+			cwd: tempDir,
+		} satisfies SessionHeader;
+		const entries = [
+			["self", "self"],
+			["a", "b"],
+			["b", "a"],
+			["c", "e"],
+			["d", "c"],
+			["e", "d"],
+			["leaf", "d"],
+		].map(([id, parentId]) => ({
+			type: "message",
+			id,
+			parentId,
+			timestamp,
+			message: { role: "user", content: id, timestamp: 0 },
+		}));
+		const path = join(tempDir, "damaged.jsonl");
+		writeFileSync(path, `${[header, ...entries].map((row) => JSON.stringify(row)).join("\n")}\n`);
+		const viewer = loadTreeApi(readFileSync(await exportFromFile(path, join(tempDir, "damaged.html")), "utf8"));
+		const roots = viewer.buildTree();
+		assert.deepEqual(
+			Array.from(roots, ({ entry }) => entry.id),
+			["self", "a", "c"],
+		);
+		const active = viewer.buildActivePathIds("leaf");
+		assert.deepEqual(new Set(active), new Set(["c", "d", "leaf"]));
+		const flat = viewer.flattenTree(roots, active);
+		assert.deepEqual(new Set(Array.from(flat, ({ node }) => node.entry.id)), new Set(entries.map(({ id }) => id)));
+		assert.equal(viewer.findNewestLeaf("a"), "b");
+		assert.deepEqual(
+			Array.from(viewer.getPath("self"), ({ id }) => id),
+			["self"],
+		);
+		assert.deepEqual(
+			Array.from(viewer.getPath("b"), ({ id }) => id),
+			["a", "b"],
+		);
+		assert.deepEqual(
+			Array.from(viewer.getPath("e"), ({ id }) => id),
+			["c", "d", "e"],
+		);
+		assert.deepEqual(
+			Array.from(viewer.getPath("leaf"), ({ id }) => id),
+			["c", "d", "leaf"],
+		);
+	});
 });

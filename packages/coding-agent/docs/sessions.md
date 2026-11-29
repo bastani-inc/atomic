@@ -37,6 +37,8 @@ atomic --import <file>           # Import an exported JSONL session into storage
 atomic --export <file> [output]  # Convert an exported .jsonl file on disk to HTML
 ```
 
+If you see “damaged history links” when opening or importing a session, Atomic keeps loading it and shows the disconnected messages on separate branches. Use `/tree` to find those messages. If you need the original conversation order, open a backup from before the damage.
+
 Inside an interactive session, use these slash commands (see [Slash commands](/slash-commands) for the complete list):
 
 | Command | Action |
