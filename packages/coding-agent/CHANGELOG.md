@@ -6,6 +6,10 @@
 
 - Show a theme-matched loading animation for slow session opens, switches, forks, and reloads in the TUI.
 
+### Fixed
+
+- Reopening a long session with `atomic --session <id>` is faster, especially on shared PostgreSQL. Atomic still keeps older messages available and restores interrupted subagents.
+
 ## [0.10.19] - 2026-11-28
 
 Atomic makes subscription limits easier to check, native installs easier to update or roll back, and edits and model replies more reliable.

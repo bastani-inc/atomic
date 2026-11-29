@@ -6,6 +6,7 @@ import { treeOutlinePages } from "./tree-outline.js";
 import {
 	type ArchivedChildCatalogEntry,
 	SESSION_HISTORY_PAGE_ENTRIES,
+	SESSION_HISTORY_SCAN_ENTRIES,
 	type SessionHistoryItem,
 	type SessionResume,
 	type SessionStore,
@@ -24,7 +25,12 @@ async function* headings(
 		signal?.throwIfAborted();
 		let items: readonly SessionHistoryItem[];
 		if (store.readSelectedPage)
-			items = (await store.readSelectedPage(id, seqs.slice(at, at + SESSION_HISTORY_PAGE_ENTRIES), epoch)).items;
+			// This is a scan, not a UI page. Pack small observations up to the store's byte limit.
+			items = (
+				await store.readSelectedPage(id, seqs.slice(at, at + SESSION_HISTORY_SCAN_ENTRIES), epoch, {
+					limit: SESSION_HISTORY_SCAN_ENTRIES,
+				})
+			).items;
 		else {
 			let end = at + 1;
 			while (end < seqs.length && end - at < SESSION_HISTORY_PAGE_ENTRIES && seqs[end] === seqs[end - 1]! + 1) end++;
@@ -81,8 +87,8 @@ export async function resolveDeferredChildren(store: SessionStore, resume: Sessi
 	let next = 0;
 	if (store.readSelectedPage) {
 		while (next < active.length) {
-			const seqs = active.slice(next, next + SESSION_HISTORY_PAGE_ENTRIES).map((row) => row.seq);
-			const page = await store.readSelectedPage(id, seqs, epoch);
+			const seqs = active.slice(next, next + SESSION_HISTORY_SCAN_ENTRIES).map((row) => row.seq);
+			const page = await store.readSelectedPage(id, seqs, epoch, { limit: SESSION_HISTORY_SCAN_ENTRIES });
 			// Older adapters cannot certify that the page covers the history cut used for the resume.
 			if (page.lastSeq === undefined) break;
 			if (page.lastSeq < lastSeq || page.items.length === 0)

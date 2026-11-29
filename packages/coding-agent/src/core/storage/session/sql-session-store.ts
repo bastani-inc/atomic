@@ -149,6 +149,7 @@ import type {
 	SessionResume,
 	SessionScanOptions,
 	SessionScanPage,
+	SessionSelectedPage,
 	SessionSnapshot,
 	SessionSnapshotCut,
 	SessionStore,
@@ -5766,57 +5767,108 @@ $grant$`);
 		});
 	}
 
-	/** Sparse page of child state in one fenced read, bounded by the same byte and row caps as a transcript page. */
+	/** Sparse, byte-bounded archive page: one statement reads its fence, sizes, and only the bodies that fit. */
 	async readSelectedPage(
 		sessionId: string,
 		seqs: readonly number[],
 		epoch: string,
 		options: { readonly limit?: number; readonly backward?: boolean } = {},
-	) {
+	): Promise<SessionSelectedPage> {
 		this.assertOpen();
 		const limit = entrySizeLimit(options.limit);
 		const wanted = options.backward ? seqs.slice(-limit) : seqs.slice(0, limit);
 		if (!wanted.length) return { items: [] };
-		return this.readTransaction(sessionId, async (tx) => {
-			const head = await this.historyHead(tx, sessionId, true);
-			if (head.epoch !== epoch || head.lastSeq < wanted.at(-1)!)
-				throw new SessionConflictError(sessionId, wanted.at(-1)!, head.lastSeq);
-			const tail = `(SELECT length(data) FROM ${this.tables.entryChunks} c WHERE c.session_id=e.src_id AND c.seq=e.src_seq AND c.idx=e.chunks-1)`;
-			const view = this.entriesView(
-				await this.viewTables(tx, sessionId),
-				sessionId,
-				Math.min(...wanted) - 1,
-				Math.max(...wanted),
-			);
-			const rows = await tx.all<{ seq: number; bytes: number }>(
-				withForkViews(
-					[view],
-					`SELECT seq,CASE WHEN chunks=0 THEN ${this.entryByteLength("entry_json")} ELSE (chunks-1)*?+${tail} END bytes FROM ${view.name} e WHERE session_id=? AND ${inJsonList(this.dialect, "seq", true)} ORDER BY seq`,
-				),
-				...view.params,
-				SESSION_ENTRY_CHUNK_BYTES,
-				sessionId,
-				JSON.stringify(wanted),
-			);
-			const sizes = new Map(rows.map((row) => [Number(row.seq), row.bytes == null ? undefined : Number(row.bytes)]));
-			const plan = selectedPagePlan(
-				sessionId,
-				wanted,
-				head.lastSeq,
-				(seq) => {
-					const bytes = sizes.get(seq);
-					if (bytes === undefined) throw new SessionConflictError(sessionId, wanted.at(-1)!, head.lastSeq);
-					return bytes;
-				},
-				options.backward,
-			);
-			if ("oversized" in plan)
-				return {
-					lastSeq: head.lastSeq,
-					items: [{ kind: "oversized", sessionId, epoch, ...plan.oversized } as const],
-				};
-			return { lastSeq: head.lastSeq, items: await this.readSeqs(tx, sessionId, plan.seqs) };
-		});
+		const unfinished = this.unfinishedWrites.get(sessionId);
+		if (unfinished !== undefined) await Promise.all(unfinished);
+		const database = await this.readerDatabase();
+		const generation = this.generation(sessionId);
+		const shared = this.sharedHistorySeen;
+		const plain = shared && this.forkedSessions.get(sessionId) === false;
+		const valid = wanted.filter((seq) => Number.isSafeInteger(seq) && seq > 0);
+		const view = this.entriesView(
+			{ segments: shared && !plain ? this.forkTables.forkSegments : undefined, dialect: this.dialect },
+			sessionId,
+			valid.length ? Math.min(...valid) - 1 : 0,
+			valid.length ? Math.max(...valid) : 0,
+		);
+		const forked = this.outsideForkedColumn("id");
+		const tail = `(SELECT length(data) FROM ${this.tables.entryChunks} c WHERE c.session_id=e.src_id AND c.seq=e.src_seq AND c.idx=e.chunks-1)`;
+		const rows = await database.all<{
+			seq: number;
+			bytes: number | null;
+			body: string | null;
+			last_seq: number | null;
+			revision: string | null;
+			epoch: string | null;
+			schema_version: number | null;
+			forked?: number | null;
+		}>(
+			withForkViews(
+				[view],
+				`WITH sized AS MATERIALIZED (
+					SELECT e.seq,e.chunks,e.src_id,e.src_seq,CASE WHEN e.chunks=0 THEN ${this.entryByteLength("e.entry_json")}
+						ELSE (e.chunks-1)*?+${tail} END AS bytes
+					FROM ${view.name} e WHERE ${inJsonList(this.dialect, "e.seq", true)}
+				), packet AS (
+					SELECT *,sum(bytes) OVER (ORDER BY seq ${options.backward ? "DESC" : "ASC"}) AS total FROM sized
+				)
+				SELECT 0 AS seq,NULL AS bytes,NULL AS body,last_seq,revision,${generation.sql} AS epoch,
+					(SELECT schema_version FROM ${this.tables.meta} LIMIT 1) AS schema_version${forked}
+				FROM ${this.tables.sessions} WHERE id = ?
+				UNION ALL
+				SELECT p.seq,p.bytes,CASE WHEN p.chunks=0 AND p.total<=? THEN
+					(SELECT e.entry_json FROM ${this.tables.entries} e WHERE e.session_id=p.src_id AND e.seq=p.src_seq) END,
+					NULL,NULL,NULL,NULL${forked === "" ? "" : ",NULL"}
+				FROM packet p ORDER BY seq`,
+			),
+			...view.params,
+			SESSION_ENTRY_CHUNK_BYTES,
+			JSON.stringify(valid),
+			...generation.params,
+			sessionId,
+			SESSION_HISTORY_PAGE_BYTES,
+		);
+		const head = rows[0];
+		if (!head || Number(head.seq) !== 0) throw new SessionNotFoundError(sessionId);
+		assertStorageSchemaVersion(
+			"sessions",
+			head.schema_version,
+			SESSION_SCHEMA_VERSION,
+			SESSION_SCHEMA_VERSION_UNCHUNKED,
+		);
+		this.noteSchemaVersion(head.schema_version);
+		this.noteForked(undefined, sessionId, head.forked);
+		if (this.sharedHistorySeen !== shared || (plain && Number(head.forked) === 1))
+			return this.readSelectedPage(sessionId, seqs, epoch, options);
+		const lastSeq = Number(head.last_seq);
+		this.noteGeneration(sessionId, head.revision!, lastSeq, head.epoch!);
+		if (head.epoch !== epoch) throw new SessionConflictError(sessionId, wanted.at(-1)!, lastSeq);
+		const bySeq = new Map(rows.slice(1).map((row) => [Number(row.seq), row]));
+		const plan = selectedPagePlan(
+			sessionId,
+			wanted,
+			lastSeq,
+			(seq) => {
+				const bytes = bySeq.get(seq)?.bytes;
+				if (bytes == null) throw new SessionConflictError(sessionId, wanted.at(-1)!, lastSeq);
+				return Number(bytes);
+			},
+			options.backward,
+		);
+		if ("oversized" in plan) return { lastSeq, items: [{ kind: "oversized", sessionId, epoch, ...plan.oversized }] };
+		// Only entries larger than a page are normally chunked. If a legacy row has small chunks, read in a new
+		// fenced snapshot; a matching generation still holds the same entries even if the session has appended.
+		if (plan.seqs.some((seq) => bySeq.get(seq)?.body == null))
+			return this.readTransaction(sessionId, async (tx) => {
+				const head = await this.historyHead(tx, sessionId, true);
+				if (head.epoch !== epoch || head.lastSeq < lastSeq)
+					throw new SessionConflictError(sessionId, lastSeq, head.lastSeq);
+				return { lastSeq: head.lastSeq, items: await this.readSeqs(tx, sessionId, plan.seqs) };
+			});
+		return {
+			lastSeq,
+			items: plan.seqs.map((seq) => ({ seq, entry: JSON.parse(bySeq.get(seq)!.body!) as SessionEntry })),
+		};
 	}
 
 	/** Compare finished subagents' captures without opening or reading their conversations. */
