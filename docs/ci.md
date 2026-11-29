@@ -4,7 +4,7 @@ Pull requests need `test (all platforms)`. Releases use a separate workflow that
 
 ## Workflow overview
 
-- [Tests](../.github/workflows/test.yml) runs on pushes to `main` and when a pull request opens, gets a push, reopens or changes draft status. It runs tests and archive smoke checks on Linux and Windows, and the root unit and integration suites on macOS.
+- [Tests](../.github/workflows/test.yml) runs on pushes to `main` and when a pull request opens, gets a push, reopens or changes draft status. It runs tests on Linux, Windows, and macOS, plus archive smoke checks on Linux and Windows.
 - [Cancel closed pull request runs](../.github/workflows/cancel-closed-pr-runs.yml) runs when a pull request closes, including after a merge. The `cancel` job stops queued and running `test.yml` runs for that PR without checking out its code.
 - [CodeQL](../.github/workflows/codeql.yml) runs once a week and on manual dispatch, not on pull requests. The `analyze` job runs the `security-and-quality` query suite across GitHub Actions, JavaScript and TypeScript, Python, and Rust. Keep both GitHub's CodeQL default setup and GitHub Code Quality default setup disabled so neither runs dynamic scans on pull requests or conflicts with this workflow's uploads.
 - [macOS tests](../.github/workflows/macos-tests.yml) runs selected root, coding-agent or native test files on a branch a maintainer dispatches. It is not a required check.
@@ -15,13 +15,13 @@ Pull requests need `test (all platforms)`. Releases use a separate workflow that
 ## Tests
 
 - `unit-tests` and `integration-tests` run the root suites on Linux, Windows and macOS (Apple silicon). The Linux unit job on the newest Node.js also runs the release's in-place update check on the build (see [Release pipeline](#release-pipeline)).
-- `agent-suite` runs the coding-agent suite on Linux and Windows.
+- `agent-suite` runs the required coding-agent suite on Linux and Windows. The macOS coding-agent job is advisory: look for `agent-suite (darwin-arm64, advisory)` in the PR checks. It reports failures without holding merges or releases.
 - `packages-suite` runs the AI and other compiled workspace packages' suites on Linux and Windows.
 - `storage-conformance` runs the database-backed suites on Linux.
 - `release-archive` builds and smoke tests the Linux and Windows archives without publishing them.
 - `static-checks` runs `npm run check`, documentation checks, script and CI contract tests, and installer smoke tests.
 
-The `test (all platforms)` check requires every work job to pass. Keep `always()` so the gate reports failures. If you rename a required check, add its replacement and update the ruleset before removing the old name.
+The `test (all platforms)` check requires the work jobs above to pass, except the advisory macOS coding-agent job. Keep `always()` so the gate reports failures. If you rename a required check, add its replacement and update the ruleset before removing the old name.
 
 ### Draft pull requests
 

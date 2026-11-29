@@ -527,7 +527,7 @@ jobs:
     timeout-minutes: ${{ matrix.timeout_minutes }}
     env:
       RIPGREP_VERSION: "15.2.0"
-    steps:
+    steps: &coding-agent-suite-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Package LFS assets include session fixtures and the runtime PNG.
@@ -620,7 +620,12 @@ jobs:
             curl --fail --location --silent --show-error --retry 5 --retry-all-errors --connect-timeout 20 --max-time 120 \
               --output "ripgrep-archive/$asset" "https://github.com/BurntSushi/ripgrep/releases/download/${RIPGREP_VERSION}/${asset}"
           fi
-          echo "${RIPGREP_SHA256}  ripgrep-archive/${asset}" | sha256sum --check --strict
+          checksum="${RIPGREP_SHA256}  ripgrep-archive/${asset}"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            printf '%s\n' "$checksum" | shasum -a 256 --check
+          else
+            printf '%s\n' "$checksum" | sha256sum --check --strict
+          fi
           if [[ "$asset" == *.zip ]]; then
             pwsh -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath 'ripgrep-archive/${asset}' -DestinationPath ripgrep-extract -Force"
             exe=rg.exe
@@ -642,7 +647,7 @@ jobs:
       - name: coding-agent vitest suite
         run: >-
           bun run scripts/run-test-suite.ts --label "coding-agent tests (${{ matrix.binary_platform }})"
-          -- npm run test --workspace=@bastani/atomic -- --maxWorkers=8
+          -- npm run test --workspace=@bastani/atomic -- --maxWorkers=${{ runner.os == 'macOS' && '6' || '8' }}
         env:
           ATOMIC_REQUIRE_NATIVE_BINDING_SMOKE: "1"
           ATOMIC_REQUIRE_PROVISIONED_RIPGREP: "1"
@@ -657,6 +662,24 @@ jobs:
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 14
+
+  # Advisory while we measure the suite's runtime on the restricted macOS runner. The required gate does not
+  # wait for this job; slow or failed advisory runs cannot hold a release or a merge.
+  agent-suite-macos:
+    name: agent-suite (darwin-arm64, advisory)
+    needs: model-data
+    if: ${{ !github.event.pull_request.draft }}
+    strategy:
+      matrix:
+        include:
+          - binary_platform: darwin-arm64
+            ripgrep_target: aarch64-apple-darwin.tar.gz
+            ripgrep_sha256: 3750b2e93f37e0c692657da574d7019a101c0084da05a790c83fd335bad973e4
+    runs-on: namespace-profile-atomic-ci-macos-arm64-6x14;overrides.cache-tag=bastani-inc.atomic.ci.agent-suite.macos-arm64
+    timeout-minutes: 25
+    env:
+      RIPGREP_VERSION: "15.2.0"
+    steps: *coding-agent-suite-steps
 
   packages-suite:
     name: packages-suite (${{ matrix.binary_platform }})
