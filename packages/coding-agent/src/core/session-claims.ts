@@ -9,7 +9,7 @@
  * was taken for closes in this process, and at exit.
  */
 
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
 	closeSync,
 	fsyncSync,
@@ -38,7 +38,6 @@ import {
 } from "./lock-takeover.js";
 import { processStartToken, processStartTokenAsync } from "./process-start-token.js";
 import { SessionAlreadyOpenError } from "./session-manager-errors.js";
-import { assertValidSessionId } from "./session-manager-validation.js";
 
 /** How often a held claim's heartbeat is refreshed. */
 const HEARTBEAT_MS = 15_000;
@@ -74,7 +73,15 @@ const acquiring = new Map<string, Promise<HeldClaim>>();
 let heartbeat: ReturnType<typeof setInterval> | undefined;
 
 function claimPath(agentDir: string, sessionId: string): string {
-	return join(agentDir, "session-claims", `${sessionId}.json`);
+	// Imported IDs are opaque, including the empty ID. Preserve existing claim names for portable IDs, but
+	// never use a path-like, device, or overlong ID directly as a filename (including the takeover suffixes).
+	const portable = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,178}[A-Za-z0-9])?$/.test(sessionId);
+	const device = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(sessionId);
+	const name =
+		sessionId === "" || (portable && !device)
+			? sessionId
+			: `~${createHash("sha256").update(sessionId).digest("hex")}`;
+	return join(agentDir, "session-claims", `${name}.json`);
 }
 
 interface ReadClaim {
@@ -339,7 +346,6 @@ async function claimHolderAsync(path: string): Promise<ClaimRecord | undefined> 
  * nothing, and the claim lasts until the session closes or this process exits.
  */
 export function claimSession(sessionId: string, options: { readonly agentDir: string }): () => void {
-	assertValidSessionId(sessionId);
 	// Held by this process already: its holder keeps it.
 	if (held.has(sessionId)) return () => {};
 	if (releasing.has(sessionId) || acquiring.has(sessionId))
@@ -409,7 +415,6 @@ export async function acquireLiveSessionClaim(
 	sessionId: string,
 	options: LiveSessionClaimOptions,
 ): Promise<() => Promise<void>> {
-	assertValidSessionId(sessionId);
 	const path = claimPath(options.agentDir, sessionId);
 	let claim = held.get(sessionId);
 	if (claim === undefined && !options.mirror && options.hostPid !== undefined) {

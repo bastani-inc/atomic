@@ -209,7 +209,8 @@ export function holdSessionOpenMarker(
 	sessionId: string,
 	options: { readonly store?: SessionStore; readonly agentDir?: string } = {},
 ): () => Promise<void> {
-	if (!VALID_SESSION_ID.test(sessionId)) return async () => {};
+	// Opaque imported IDs may not have a marker, but their write claim still follows the live session.
+	if (!VALID_SESSION_ID.test(sessionId)) return holdSessionClaim(sessionId) ?? (async () => {});
 	const markers = markersFor(options.store, options.agentDir ?? getAgentDir());
 	let sessions = held.get(markers);
 	if (sessions === undefined) {
