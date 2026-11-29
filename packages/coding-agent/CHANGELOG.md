@@ -5,6 +5,7 @@
 ### Fixed
 
 - Intercom now previews sent messages and subagent wake messages, and shows the configured expand shortcut when more details are hidden. Task notices, subagent, code mode, and web tool results also show the shortcut when they hide details.
+- Thinking-drop notices no longer repeat after resuming a session with broken history links.
 
 ## [0.10.20-alpha.2] - 2026-11-28
 
