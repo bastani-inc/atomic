@@ -2235,6 +2235,7 @@ describe.skipIf(isWindows)("git installation details (#4322)", () => {
 			"asset",
 			"code",
 			"detail",
+			...Object.keys(hostInstallField),
 			"installDir",
 			"phase",
 			"platform",
@@ -2247,7 +2248,15 @@ describe.skipIf(isWindows)("git installation details (#4322)", () => {
 		mocks.writeFile.mockRejectedValueOnce(Object.assign(new Error("ENOSPC"), { code: "ENOSPC" }));
 		const error = await failure(provision({ release: fake.release }));
 		assert.ok(isGitUnavailableError(error));
-		assert.deepEqual(Object.keys(error.fields).sort(), ["arch", "asset", "code", "installDir", "phase", "platform"]);
+		assert.deepEqual(Object.keys(error.fields).sort(), [
+			"arch",
+			"asset",
+			"code",
+			...Object.keys(hostInstallField),
+			"installDir",
+			"phase",
+			"platform",
+		]);
 	});
 
 	it.each([

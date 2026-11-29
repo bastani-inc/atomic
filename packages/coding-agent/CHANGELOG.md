@@ -2,9 +2,35 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Atomic automatically fixes broken history links and duplicate entry IDs when it writes or imports sessions, keeping the messages and reporting what changed.
+- A repeated entry ID in an older session no longer disconnects messages that followed the earlier entry.
+
+## [0.10.20-alpha.1] - 2026-11-28
+
+Atomic remembers your subscription usage across sessions and makes long conversations faster and easier to reopen.
+
+**Subscription usage**
+
+- **See your subscriptions together.** `/usage` shows signed-in subscription accounts in one panel without interrupting your reply. With SQLite or PostgreSQL, Atomic remembers the latest figures across sessions and restarts, and shows `0% used` after a window resets until fresh figures arrive ([#6865](https://github.com/bastani-inc/atomic/pull/6865)).
+- **Know when a usage figure is missing.** CLI JSON, RPC, and SDK reports say whether each account has figures and when Atomic last saw them. The [usage guide](docs/guides/subscription-usage.md) shows how to read the reports from a script ([#6865](https://github.com/bastani-inc/atomic/pull/6865), [#6876](https://github.com/bastani-inc/atomic/pull/6876)).
+- **Keep saved usage through a slow sign-in refresh.** Atomic no longer loses your last figures if a refresh finishes after its timeout, and startup no longer overwrites sign-in changes another process just saved ([#6872](https://github.com/bastani-inc/atomic/pull/6872)).
+
+**Sessions and background work**
+
+- **Resume long sessions faster.** Atomic reads archived history in fewer batches, especially on shared PostgreSQL, while keeping earlier messages available and restoring interrupted subagents ([#6866](https://github.com/bastani-inc/atomic/pull/6866)).
+- **See progress while a session opens.** Slow opens, switches, forks, and reloads show a loading line that matches your theme. Fast loads stay quiet ([#6867](https://github.com/bastani-inc/atomic/pull/6867)).
+- **Open sessions with damaged history.** Atomic warns and starts a separate branch instead of hanging on a broken link. The original entries stay in saved history ([#6868](https://github.com/bastani-inc/atomic/pull/6868)).
+- **Quit without losing background results.** `/quit` closes cleanly even when a finished task is waiting to report back. Its result is available when you reopen the session ([#6870](https://github.com/bastani-inc/atomic/pull/6870)).
+
+**Model options**
+
+- **Use Low thinking on more Qwen Token Plan models.** Select Low for DeepSeek V4 Flash 0731 or DeepSeek V4 Pro 0813 ([#6864](https://github.com/bastani-inc/atomic/pull/6864)).
+
 ### Added
 
-- Show a theme-matched loading animation for slow session opens, switches, forks, and reloads in the TUI.
+- Show a theme-matched loading animation for slow session opens, switches, forks, and reloads in the TUI ([#6867](https://github.com/bastani-inc/atomic/pull/6867)).
 
 ### Changed
 
@@ -13,10 +39,8 @@
 
 ### Fixed
 
-- Reopening a long session with `atomic --session <id>` is faster, especially on shared PostgreSQL. Atomic still keeps older messages available and restores interrupted subagents.
-- Sessions with damaged history links now open instead of hanging.
-- Atomic automatically fixes broken history links and duplicate entry IDs when it writes or imports sessions, keeping the messages and reporting what changed.
-- A repeated entry ID in an older session no longer disconnects messages that followed the earlier entry.
+- Reopening a long session with `atomic --session <id>` is faster, especially on shared PostgreSQL. Atomic still keeps older messages available and restores interrupted subagents ([#6866](https://github.com/bastani-inc/atomic/pull/6866)).
+- Sessions with damaged history links now open instead of hanging ([#6868](https://github.com/bastani-inc/atomic/pull/6868)).
 - `/quit` now closes cleanly when a finished background task is waiting to report back. Its result is still available when you reopen the session ([#6869](https://github.com/bastani-inc/atomic/issues/6869)).
 - `/usage` keeps your saved figures when a sign-in refresh finishes after its timeout ([#6849](https://github.com/bastani-inc/atomic/issues/6849)).
 
