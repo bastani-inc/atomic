@@ -308,6 +308,15 @@ export abstract class RpcClientApi {
 	async clone(): Promise<{ cancelled: boolean }> {
 		return this.data(await this.request({ type: "clone" }));
 	}
+	async importFromJsonl(
+		inputPath: string,
+		cwdOverride?: string,
+	): Promise<{ cancelled: boolean; notices?: readonly RpcResumeNotice[] }> {
+		return this.data(await this.request({ type: "import_session", inputPath, cwdOverride }));
+	}
+	async reload(): Promise<void> {
+		this.data(await this.request({ type: "reload" }));
+	}
 	async getForkMessages(): Promise<Array<{ entryId: string; text: string }>> {
 		return this.data<{ messages: Array<{ entryId: string; text: string }> }>(
 			await this.request({ type: "get_fork_messages" }),

@@ -159,7 +159,6 @@ export type InteractiveEngineMessage =
 	 * with side effects and produce nothing.
 	 */
 	| { type: "engine_request_accepted"; requestId: string; command: string }
-	| { type: "engine_session_load_progress"; requestId: string; message: string }
 	| {
 			type: "engine_custom_open";
 			componentId: string;
@@ -731,10 +730,6 @@ export function parseInteractiveEngineMessage(line: string): InteractiveEngineMe
 		case "engine_request_accepted":
 			return typeof value.requestId === "string" && typeof value.command === "string"
 				? { type: value.type, requestId: value.requestId, command: value.command }
-				: undefined;
-		case "engine_session_load_progress":
-			return typeof value.requestId === "string" && typeof value.message === "string"
-				? { type: value.type, requestId: value.requestId, message: value.message }
 				: undefined;
 		case "engine_custom_open":
 			return typeof value.componentId === "string" && typeof value.overlay === "boolean"

@@ -96,6 +96,7 @@ import {
 	sessionLifetime,
 	trackSessionWork,
 } from "./session-lifecycle-work.ts";
+import { observeSessionLoadHistory, type SessionLoadPhase, withInitialSessionLoad } from "./session-load-events.js";
 import { SessionManager } from "./session-manager.ts";
 import { physicalForkHeader } from "./session-manager-core.ts";
 import { prepareSessionOpenMarkers } from "./session-open-markers.js";
@@ -214,7 +215,16 @@ function sessionIntercomPolicyFor(options: CreateAgentSessionOptions): SessionIn
 }
 
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
-	return createScopedSession(options, false);
+	if (sessionLifecycleCreation.getStore()?.replacement) return createScopedSession(options, false);
+	const target = options.sessionManager?.getSessionId() ?? options.cwd ?? process.cwd();
+	return withInitialSessionLoad(
+		target,
+		(phase) => {
+			phase("Preparing session");
+			return observeSessionLoadHistory(phase, () => createScopedSession(options, false, true, true, phase));
+		},
+		(result) => result.session,
+	);
 }
 
 /** Internal CLI assembly seam. Not exported from the package entrypoint. */
@@ -231,6 +241,7 @@ function createScopedSession(
 	deferStart: boolean,
 	persistInitialState = true,
 	recoverMissingModel = !deferStart,
+	phase?: SessionLoadPhase,
 ): Promise<CreateAgentSessionResult> {
 	let releaseWhenIdle: ReleaseWhenIdleOptions | undefined;
 	try {
@@ -278,6 +289,7 @@ function createScopedSession(
 						acquisition,
 						recoverMissingModel &&
 							(Object.hasOwn(scopedOptions, "model") ? !scopedOptions.model : !("model" in scopedOptions)),
+						phase,
 					);
 				} catch (error) {
 					// The resumed session never opened: nothing else releases the pooled worktrees it holds (#4748).
@@ -332,6 +344,7 @@ async function sessionResumedOnThisNode(
 	agentDir: string,
 	settingsManager: SettingsManager | undefined,
 	snapshots: CreateAgentSessionOptions["snapshots"],
+	onProgress?: SessionLoadPhase,
 ): Promise<SessionManager | undefined> {
 	if (sessionManager === undefined || !sessionManager.isPersisted()) return sessionManager;
 	// One whose finished subagents captured a checkout is prepared too: it comes back as they left it.
@@ -348,6 +361,7 @@ async function sessionResumedOnThisNode(
 			false,
 		),
 		settings: resolveWorktreeSnapshotSettings(snapshots, "sdk", "snapshots", settings.getWorktreeSnapshotSettings()),
+		onProgress,
 	});
 	return prepared.status === "ready" ? prepared.sessionManager : sessionManager;
 }
@@ -366,6 +380,7 @@ async function constructAgentSession(
 	persistInitialState: boolean,
 	acquisition: SessionAcquisition,
 	recoverMissingModel: boolean,
+	phase?: SessionLoadPhase,
 ): Promise<CreateAgentSessionResult> {
 	resolveWorktreeSnapshotSettings(options.snapshots, "sdk", "snapshots");
 	const workspace =
@@ -377,7 +392,13 @@ async function constructAgentSession(
 	await validateProcessStorageAsync(agentDir);
 	const suppliedSession =
 		options.cwd === undefined && workspace === undefined
-			? await sessionResumedOnThisNode(options.sessionManager, agentDir, options.settingsManager, options.snapshots)
+			? await sessionResumedOnThisNode(
+					options.sessionManager,
+					agentDir,
+					options.settingsManager,
+					options.snapshots,
+					phase,
+				)
 			: options.sessionManager;
 	acquisition.resumed = suppliedSession;
 	const cwd =

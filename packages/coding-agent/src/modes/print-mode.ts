@@ -27,6 +27,7 @@ import {
 } from "../core/resume/blueprint/barrier.ts";
 import { serviceTierWarnings } from "../core/service-tier-warnings.ts";
 import { formatAppendRecoveryNotice } from "../core/session-append-recovery.js";
+import { isSessionLoadEvent, subscribeToLiveSessionLoads } from "../core/session-load-events.js";
 import { ranOnModelLine } from "../core/tasks/completion.js";
 import { reportDiagnostics } from "../main-stdio.ts";
 import { stripTerminalControls } from "../utils/ansi.js";
@@ -180,6 +181,10 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 	let repliedThisRun = false;
 	let session = runtimeHost.session;
 	let unsubscribe: (() => void) | undefined;
+	const stopSessionLoads =
+		mode === "json"
+			? subscribeToLiveSessionLoads(runtimeHost, (event) => writeRawStdout(`${JSON.stringify(event)}\n`))
+			: undefined;
 	const terminatingStructuredOutputCallIds = new Set<string>();
 	let disposing: Promise<void> | undefined;
 	// SIGTERM/SIGHUP received so far. Only a repeated signal forces exit during disposal.
@@ -190,7 +195,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 	const disposeRuntime = (): Promise<void> => {
 		disposing ??= (async () => {
 			unsubscribe?.();
-			await runtimeHost.dispose();
+			await runtimeHost.dispose().finally(() => stopSessionLoads?.());
 		})();
 		return disposing;
 	};
@@ -314,6 +319,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 
 		unsubscribe?.();
 		unsubscribe = session.subscribe((event) => {
+			if (isSessionLoadEvent(event)) return;
 			if (isTerminatingStructuredOutputEvent(event, (name) => session.getToolDefinition(name))) {
 				terminatingStructuredOutputCallIds.add(event.toolCallId);
 			}

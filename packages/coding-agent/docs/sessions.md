@@ -86,6 +86,41 @@ When you reopen an interactive session (`--session`, `-c`, `-r`, or `/resume`) a
 - Unseen background task results render as cards without starting a turn, followed by a recovery summary line.
 - Non-interactive runs (`atomic -p`) leave interrupted work pending until the next interactive resume.
 
+### Show your own loading indicator
+
+Atomic always sends loading updates on its event streams when it opens, switches, forks, imports, or reloads a session. Subscribe once and ignore what you don’t need. Each load sends one `session_load_started`, any available `session_load_progress` updates, and one final `session_load_finished` or `session_load_failed`. Use `loadId` to keep overlapping loads apart and `target` to see which session or path is being loaded. Show a progress `message` as-is. When `historyEntries` is present, it’s how many saved entries Atomic plans to read, not how many it has already read.
+
+**TypeScript SDK.** `runtime.subscribe()` follows the active session across swaps. It also sends the initial open updates when you subscribe. To see an initial open live, including one that fails before a session exists, subscribe with `subscribeToSessionLoads(listener)` before creating it instead. If you already have a session and only need its own events, `session.subscribe()` also sees its reload.
+
+```typescript
+const stop = runtime.subscribe((event) => {
+  if (event.type === "session_load_progress") console.log(event.message);
+});
+await runtime.switchSession("my-task");
+// Reading session history
+// Reading 450 history entries
+// Preparing session
+stop();
+```
+
+**RPC.** Listen on the usual event stream. When a command has an `id`, its load updates carry that same `id`, and its usual response still follows:
+
+```json
+{"id":"open-task","type":"switch_session","sessionId":"my-task"}
+```
+
+```jsonl
+{"id":"open-task","type":"session_load_started","loadId":"load-1","target":"my-task"}
+{"id":"open-task","type":"session_load_progress","loadId":"load-1","target":"my-task","message":"Reading session history"}
+{"id":"open-task","type":"session_load_progress","loadId":"load-1","target":"my-task","message":"Reading 450 history entries","historyEntries":450}
+{"id":"open-task","type":"session_load_progress","loadId":"load-1","target":"my-task","message":"Preparing session"}
+{"id":"open-task","type":"session_load_finished","loadId":"load-1","target":"my-task","cancelled":false}
+```
+
+**CLI scripts.** `atomic --mode json --session my-task` sends the same updates, without an `id`, before the session header. Read one [JSON line](/json) at a time and look at its `type` instead of expecting the header on the first line.
+
+Clear your indicator on either final event. `cancelled: true` means the load stopped without opening its target. `session_load_failed` includes a message explaining why, such as a missing session; the SDK still rejects, RPC returns its usual error response, and the CLI still reports an error and exits as before. If the process stops unexpectedly, clear the indicator when the connection closes.
+
 ### Session picker search and shortcuts
 
 Each row in the **Resume** picker shows the session name or first message, age, message count, folder (in all-folders scope), and summary.
