@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Intercom now previews sent messages and subagent wake messages, and shows the configured expand shortcut when more details are hidden. Task notices and subagent controls, including `resume`, also show the shortcut when they hide details, as do code mode and web tool results.
+- Intercom messages, subagent wake notices, and resume results now show short previews. When a message, notice, or tool result leaves something out, press `Ctrl+O` or your own expand shortcut to see the rest.
 - Thinking-drop notices no longer repeat after resuming a session with broken history links.
 
 ## [0.10.20-alpha.2] - 2026-11-28

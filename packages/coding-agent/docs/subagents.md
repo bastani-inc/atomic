@@ -196,10 +196,12 @@ subagent({ action: "resume", id: "<child-id>", message: "Focus on the failing te
 - **`quit`.** Stops the subagent gracefully, including already-paused subagents, while keeping it resumable.
 - **Awaiting resume.** Completion notices report `paused · awaiting resume` or `quit · awaiting resume` with `Stop reason: pause` or `quit` and the exact `resume` call. `subagent({ action: "status" })` lists them under **Awaiting resume** across restarts as `paused · awaiting resume` or `quit · paused · awaiting resume` without auto-relaunching.
 - **Queued parallel subagents.** You can `pause` or `quit` a subagent still waiting for a concurrency slot. `resume` starts it with its original task, optional `message`, model, thinking level, worktree, and fork copy, re-entering the concurrency queue (or reporting it gone if its model or fork copy no longer exists).
-- **`resume`.** Continues the subagent's saved session under the same child ID, Intercom name, and group (`all: true` is not supported). For paused, quit, or interrupted subagents, `message` runs before continuing; for completed or failed subagents, `message` starts a fresh turn. Omitting `message` prompts the subagent to continue or stop if done. Expand the transcript result (`Ctrl+O` by default) to see the full outcome, task ID, and any message you passed to `resume`.
+- **`resume`.** Continues the subagent's saved session under the same child ID, Intercom name, and group (`all: true` is not supported). For paused, quit, or interrupted subagents, `message` runs before continuing; for completed or failed subagents, `message` starts a fresh turn. Omitting `message` prompts the subagent to continue or stop if done.
 - **Resumable vs. terminal.** Paused, quit, interrupted, completed, failed, and session-closed subagents are resumable. **Killed** (explicit cancellation) and **Gone** (unrestorable after restart) subagents are terminal and reject `resume`. Running subagents reject `resume` (`pause` or `quit` them first, or message them via Intercom). Failed resumes preserve `worktree: true` checkouts.
 - **Interrupting control calls.** Pressing `Esc` stops waiting on `pause`, `quit`, or `resume` (already-requested stops finish; unstarted resumes cancel cleanly).
 - **Removed actions.** `kill` and `interrupt` were removed; calls fail and point to `{ action: "quit", id }`.
+
+When you see an expand hint after resuming a subagent, press `Ctrl+O` or your own expand shortcut to see what happened, the task ID, and any message you sent.
 
 #### Messages that resume a finished subagent
 
