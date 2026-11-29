@@ -201,7 +201,7 @@ export class UsageSelector implements Component {
 		this.viewport.setScrollbar(this.options.scrollbar?.() ?? "hidden");
 		const rowCount = this.viewport.render(inner).length;
 		const bodyHeight = Math.min(rowCount, capacity);
-		const keys = `${theme.bold("Esc")} close  ${theme.bold("r")} refresh${rowCount > capacity ? `  ${theme.bold("↑ ↓")} scroll` : ""}`;
+		const keys = `${theme.bold("↑ ↓")} scroll  ${theme.bold("Esc")} close  ${theme.bold("r")} refresh`;
 		const head = [
 			...this.border.render(width),
 			`${pad}${truncateToWidth(theme.bold("Subscription usage"), inner)}`,
