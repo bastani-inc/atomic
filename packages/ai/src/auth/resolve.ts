@@ -282,6 +282,13 @@ function oauthRefreshFailure(
 	);
 }
 
+/** The stored login owns this ID; a provider's refresh result cannot set or clear it. */
+function retainUsageObservationId(current: OAuthCredential, rotated: OAuthCredential): OAuthCredential {
+	if (current.usageObservationId === rotated.usageObservationId) return rotated;
+	const { usageObservationId: _staleId, ...tokens } = rotated;
+	return current.usageObservationId === undefined ? tokens : { ...tokens, usageObservationId: current.usageObservationId };
+}
+
 /** A token exchange that settles after its timeout already rotated the token server-side, so keep its result. */
 function persistLateRotation(
 	credentials: CredentialStore,
@@ -295,7 +302,9 @@ function persistLateRotation(
 			(late) =>
 				credentials
 					.modify(providerId, async (current) =>
-						current?.type === "oauth" && current.refresh === rotatedFrom.refresh ? late : undefined,
+						current?.type === "oauth" && current.refresh === rotatedFrom.refresh
+							? retainUsageObservationId(current, late)
+							: undefined,
 					)
 					.then(
 						() => {
@@ -323,9 +332,7 @@ async function rotateOAuthCredential(
 	current: OAuthCredential,
 	stopCallerWaiting: (reason: Error) => void,
 ): Promise<OAuthCredential> {
-	const rotation = oauth.refresh(current, TOKEN_EXCHANGE_SIGNAL).then((next) =>
-		current.usageObservationId === undefined ? next : { ...next, usageObservationId: current.usageObservationId },
-	);
+	const rotation = oauth.refresh(current, TOKEN_EXCHANGE_SIGNAL);
 	const callerWait = AbortSignal.timeout(OAUTH_REFRESH_TIMEOUT_MS);
 	const onCallerWaitExpired = () => {
 		stopCallerWaiting(
@@ -335,7 +342,7 @@ async function rotateOAuthCredential(
 	callerWait.addEventListener("abort", onCallerWaitExpired, { once: true });
 	const lockHold = AbortSignal.timeout(OAUTH_REFRESH_LOCK_HOLD_MS);
 	try {
-		return await raceWithAbortSignal(rotation, lockHold);
+		return retainUsageObservationId(current, await raceWithAbortSignal(rotation, lockHold));
 	} catch (error) {
 		if (lockHold.aborted) persistLateRotation(credentials, providerId, current, rotation);
 		throw error;

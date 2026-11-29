@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
+import { drainPendingOAuthRotations, OAUTH_REFRESH_LOCK_HOLD_MS, OAUTH_REFRESH_TIMEOUT_MS } from "@bastani/atomic-ai";
 import { test, vi } from "vitest";
 import { AuthStorage } from "../../packages/coding-agent/src/core/auth-storage.js";
 import { ModelRuntime } from "../../packages/coding-agent/src/core/model-runtime.js";
@@ -10,7 +11,14 @@ import {
 } from "../../packages/coding-agent/src/core/storage/session/usage-observations.js";
 import { loadAccountUsage } from "../../packages/coding-agent/src/core/subscription-usage.js";
 import { getFixtureModel } from "../helpers/catalog-model-fixtures.js";
-import { makeTempDirectory, removeTempDirectory, writeFileEnsuringDir } from "../helpers/runtime.js";
+import {
+	makeTempDirectory,
+	moduleDir,
+	readStreamText,
+	removeTempDirectory,
+	spawnProcess,
+	writeFileEnsuringDir,
+} from "../helpers/runtime.js";
 
 const oauth = (access: string) => ({
 	type: "oauth" as const,
@@ -24,7 +32,8 @@ async function fixture() {
 	const authPath = join(root, "auth.json");
 	const first = oauth("sk-ant-oat-fixture-first");
 	await writeFileEnsuringDir(authPath, JSON.stringify({ anthropic: first }));
-	const db = await openNodeSqliteDatabase(join(root, "session.sqlite"));
+	const sessionPath = join(root, "session.sqlite");
+	const db = await openNodeSqliteDatabase(sessionPath);
 	const store = new UsageObservationStore(db);
 	async function openRuntime() {
 		const credentials = await AuthStorage.createAsync(authPath);
@@ -33,6 +42,8 @@ async function fixture() {
 		return { credentials, runtime };
 	}
 	return {
+		root,
+		sessionPath,
 		db,
 		first,
 		store,
@@ -59,21 +70,24 @@ test("opaque logins get one id at concurrent first use, preserve it on refresh a
 			fetch: Object.assign(async () => Response.json({ seven_day: { utilization: 37, resets_at: null } }), fetch),
 		});
 		assert.equal(previous.status, "ready");
-		await credentials.modify("anthropic", async (current) =>
-			current?.type === "oauth" ? { ...current, expires: 0 } : undefined,
-		);
-		const request = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-			assert.equal(String(input), "https://platform.claude.com/v1/oauth/token");
-			return Response.json({
-				access_token: "sk-ant-oat-fixture-rotated",
-				refresh_token: "rotated-refresh",
-				expires_in: 3_600,
-				scope: "user:profile user:inference",
-			});
-		});
+		const request = vi.spyOn(globalThis, "fetch");
 		try {
-			assert.equal((await runtime.getAuth("anthropic"))?.auth.apiKey, "sk-ant-oat-fixture-rotated");
-			assert.equal((await credentials.read("anthropic"))?.usageObservationId, stamped?.usageObservationId);
+			for (const token of ["sk-ant-oat-fixture-rotated", "sk-ant-oat-fixture-rotated-again"]) {
+				await credentials.modify("anthropic", async (current) =>
+					current?.type === "oauth" ? { ...current, expires: 0 } : undefined,
+				);
+				request.mockImplementationOnce(async (input) => {
+					assert.equal(String(input), "https://platform.claude.com/v1/oauth/token");
+					return Response.json({
+						access_token: token,
+						refresh_token: `${token}-refresh`,
+						expires_in: 3_600,
+						scope: "user:profile user:inference",
+					});
+				});
+				assert.equal((await runtime.getAuth("anthropic"))?.auth.apiKey, token);
+				assert.equal((await credentials.read("anthropic"))?.usageObservationId, stamped?.usageObservationId);
+			}
 		} finally {
 			request.mockRestore();
 		}
@@ -81,11 +95,85 @@ test("opaque logins get one id at concurrent first use, preserve it on refresh a
 		const afterRefresh = await loadAccountUsage(peer.runtime, "anthropic");
 		assert(afterRefresh.status === "ready");
 		assert.equal(afterRefresh.windows[0]?.usedPercent, 37);
-		await runtime.saveCredential("anthropic", oauth("sk-ant-oat-fixture-second"), { refreshCatalog: false });
+		await runtime.saveCredential(
+			"anthropic",
+			{ ...oauth("sk-ant-oat-fixture-second"), usageObservationId: stamped?.usageObservationId },
+			{ refreshCatalog: false },
+		);
 		const afterLogin = await loadAccountUsage(peer.runtime, "anthropic");
 		assert.equal(afterLogin.availability, "unavailable");
 		assert.notEqual((await credentials.read("anthropic"))?.usageObservationId, stamped?.usageObservationId);
 	} finally {
+		vi.unstubAllEnvs();
+		await f.close();
+	}
+});
+
+test("a late OAuth refresh keeps the usage identity stamped by a separate process (#6865)", async () => {
+	const f = await fixture();
+	const { runtime, credentials } = await f.openRuntime();
+	const started = Promise.withResolvers<void>();
+	const response = Promise.withResolvers<Response>();
+	const callerDeadline = new AbortController();
+	const lockDeadline = new AbortController();
+	const realTimeout = AbortSignal.timeout;
+	vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+		if (ms === OAUTH_REFRESH_TIMEOUT_MS) return callerDeadline.signal;
+		if (ms === OAUTH_REFRESH_LOCK_HOLD_MS) return lockDeadline.signal;
+		return realTimeout(ms);
+	});
+	vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+		assert.equal(String(input), "https://platform.claude.com/v1/oauth/token");
+		started.resolve();
+		return response.promise;
+	});
+	try {
+		vi.stubEnv("ATOMIC_OFFLINE", "0");
+		await credentials.modify("anthropic", async () => ({ ...f.first, expires: 0 }));
+		const refresh = runtime.getAuth("anthropic");
+		const rejected = assert.rejects(refresh, /OAuth refresh failed for anthropic/);
+		await started.promise;
+		callerDeadline.abort(new DOMException("Caller timed out", "TimeoutError"));
+		await rejected;
+		lockDeadline.abort(new DOMException("Provider lock timed out", "TimeoutError"));
+		const stamp = spawnProcess(
+			[
+				process.execPath,
+				"--input-type=module",
+				"-e",
+				`import { getSubscriptionUsage } from "@bastani/atomic";
+			const { accounts } = await getSubscriptionUsage({ accounts: ["anthropic"] });
+			if (accounts[0]?.reason !== "offline") throw new Error(JSON.stringify(accounts));`,
+			],
+			{
+				cwd: join(moduleDir(import.meta.url), "../../packages/coding-agent"),
+				env: {
+					...process.env,
+					ATOMIC_CODING_AGENT_DIR: f.root,
+					ATOMIC_OFFLINE: "1",
+					ATOMIC_SESSIONS_STORAGE: JSON.stringify({ path: f.sessionPath }),
+				},
+				stderr: "pipe",
+			},
+		);
+		const [status, stderr] = await Promise.all([stamp.exited, readStreamText(stamp.stderr)]);
+		assert.equal(status, 0, stderr);
+		const stamped = await credentials.read("anthropic");
+		assert.match(stamped?.usageObservationId ?? "", /^[a-f0-9-]{36}$/);
+
+		response.resolve(
+			Response.json({ access_token: "sk-ant-oat-late", refresh_token: "refresh-late", expires_in: 3_600 }),
+		);
+		assert.equal(await drainPendingOAuthRotations(), true);
+		const saved = await credentials.read("anthropic");
+		assert(saved?.type === "oauth");
+		assert.equal(saved.refresh, "refresh-late");
+		assert.equal(saved.usageObservationId, stamped?.usageObservationId);
+	} finally {
+		lockDeadline.abort();
+		response.resolve(new Response(null, { status: 500 }));
+		await drainPendingOAuthRotations();
+		vi.restoreAllMocks();
 		vi.unstubAllEnvs();
 		await f.close();
 	}
