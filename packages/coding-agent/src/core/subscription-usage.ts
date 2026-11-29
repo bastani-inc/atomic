@@ -4,7 +4,7 @@ import { raceWithAbortSignal } from "../utils/abort.js";
 import type { ModelRuntime } from "./model-runtime.js";
 import { isOfflineModeEnabled } from "./package-manager-env.ts";
 import { codexAccountId } from "./provider-account.ts";
-import type { AuthStatus } from "./provider-composer-internal.js";
+import type { AuthStatus } from "./provider-composer-internal.ts";
 import { resolveStaticConfigValue } from "./resolve-config-value.ts";
 import {
 	type StoredUsage,

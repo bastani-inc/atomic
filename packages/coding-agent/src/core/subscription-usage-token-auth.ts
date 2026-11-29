@@ -1,5 +1,5 @@
 import type { Credential } from "@bastani/atomic-ai";
-import type { AuthStatus } from "./provider-composer-internal.js";
+import type { AuthStatus } from "./provider-composer-internal.ts";
 import { resolveStaticConfigValue, resolveTemplateConfigValue } from "./resolve-config-value.ts";
 
 export type TokenUsageKind = "copilot" | "kimi" | "zai" | "zai-cn";

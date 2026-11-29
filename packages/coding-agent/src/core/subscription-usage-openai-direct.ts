@@ -59,7 +59,9 @@ export function extractOpenAiSubscriptionLimitCode(
 	message: Pick<AssistantMessage, "diagnostics" | "errorMessage">,
 ): OpenAiSubscriptionLimitCode | undefined {
 	let sawStructuredCode = false;
-	for (const diagnostic of message.diagnostics ?? []) {
+	const diagnosticsDescriptor = Object.getOwnPropertyDescriptor(message, "diagnostics");
+	const diagnostics = diagnosticsDescriptor?.get ? undefined : message.diagnostics;
+	for (const diagnostic of diagnostics ?? []) {
 		if (diagnostic.type !== "provider_response_failure") continue;
 		const details = diagnostic.details;
 		if (!details || typeof details !== "object" || !("errorCode" in details)) continue;
