@@ -1,0 +1,3 @@
+{
+	"projectRoots": ["packages/coding-agent/docs", "packages/coding-agent", "packages/tui"]
+}
