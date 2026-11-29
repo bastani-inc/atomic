@@ -5,6 +5,7 @@ import type { StoredUsage } from "./storage/session/usage-observations.js";
 import {
 	requestRateLimitsFromHeaders,
 	type UsageDetails,
+	type UsageWindow,
 	usageWindowsFromCodexEvent,
 	usageWindowsFromHeaders,
 } from "./subscription-usage-endpoints.js";
@@ -33,12 +34,11 @@ export function subscriptionBearer(auth: Pick<StreamOptions, "apiKey" | "headers
 	return authorization == null ? auth.apiKey : extractBearerToken(authorization);
 }
 
-export function observeSubscriptionUsage(
+export function subscriptionUsageObserver(
 	model: Model<Api>,
 	auth: Pick<StreamOptions, "apiKey" | "headers">,
-	headers: Record<string, string>,
 	publish?: UsageObservationPublisher,
-): void {
+) {
 	let origin: string;
 	try {
 		origin = new URL(model.baseUrl).origin;
@@ -55,11 +55,17 @@ export function observeSubscriptionUsage(
 	if (!provider) return;
 	const token = subscriptionBearer(auth);
 	if (!token) return;
-	const windows = usageWindowsFromHeaders(provider, headers);
-	if (!windows.length) return;
-	const observation = { observedAt: Date.now(), details: { windows } };
-	record(observations, subscriptionCredentialKey(provider, token), observation);
-	publish?.(provider, observation);
+	const key = subscriptionCredentialKey(provider, token);
+	const save = (windows: UsageWindow[]) => {
+		if (!windows.length) return;
+		const observation = { observedAt: Date.now(), details: { windows } };
+		record(observations, key, observation);
+		publish?.(provider, observation);
+	};
+	return {
+		headers: (headers: Record<string, string>) => save(usageWindowsFromHeaders(provider, headers)),
+		streamEvent: provider === "codex" ? (event: unknown) => save(usageWindowsFromCodexEvent(event)) : undefined,
+	};
 }
 
 /** The direct API grant has no usage endpoint. Keep only normalized figures from ordinary model calls. */

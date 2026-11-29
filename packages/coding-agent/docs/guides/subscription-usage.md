@@ -4,7 +4,7 @@ sidebarTitle: "Subscription usage"
 description: "See how much of your AI subscriptions you have used and when the limits reset."
 ---
 
-Type `/usage` to see how much of each signed-in subscription’s allowance you’ve used and when it resets, without interrupting a reply. If Atomic has no figures yet, the account says **Not available**.
+Type `/usage` to see how much of each signed-in subscription’s allowance you’ve used and when it resets, without interrupting a reply. If Atomic has no figures yet, the account says **Not available**. For ChatGPT plan-sharing logins, OpenAI shows usage in ChatGPT. Atomic links you to [ChatGPT Settings → Usage](https://chatgpt.com/settings/usage).
 
 ```text
 Subscription usage
@@ -13,6 +13,9 @@ Subscription usage
     Session (5h)  ███████████░  96% used  Resets in 1h 12m
 
     Weekly (7d)   ████████░░░░  71% used  Resets in 3d 20h
+
+  OpenAI · openai
+    See usage in ChatGPT: chatgpt.com/settings/usage
 
   OpenAI Codex · openai-codex
     Not available
@@ -24,7 +27,7 @@ The accounts closest to a limit appear first, based on their highest usage perce
 
 Each usage bar shows the percentage used and how long until it resets. Bars change colour at 80% and again at 95%. Without colour, `!` marks 80% or more and `!!` marks 95% or more.
 
-New figures can appear while the panel is open. Atomic remembers the last figures it received. If a window has reset since then, it shows `0% used` without guessing the next reset time.
+New figures can appear while the panel is open, even for accounts used only by subagents. Atomic remembers the last figures it received. If a window has reset since then, it shows `0% used` without guessing the next reset time.
 
 Use the arrow keys to scroll one line at a time, `PgUp` or `PgDn` to scroll a page, and `Home` or `End` to jump to the top or bottom. Press `r` to refresh, or `Esc` or `Ctrl+C` to close the panel without interrupting the chat. The **Fullscreen scrollbar** setting applies to the panel and the chat. Checking usage never spends reset credits. For this chat’s token counts and costs, use `/session` instead.
 
@@ -69,6 +72,7 @@ The CLI, RPC, SDK, and extension reports use the same account fields. They never
 | `source` | `"live"` for a provider check, `"recent_response"` for a reply used as a fallback, `"last_request"` for figures from the last OpenAI API request, or `"stored"` for the last saved figures. |
 | `windows` | The limits the provider reported. An unknown length (`durationSeconds`) or reset time (`resetsAt`) is `null`. |
 | `plan`, `credits`, `resetCredits`, `extraUsage`, `creditCap`, `unlimitedWindows`, `rateLimits` | More details when the provider reports them. `rateLimits` are request or token limits, not subscription windows. |
+| `usageUrl` | Where to check usage for a ChatGPT plan-sharing account when Atomic has no figures. The account is still marked `"unavailable"`. |
 | `reason`, `message` | Additional details for scripts that need them. |
 
 ## Check from the SDK

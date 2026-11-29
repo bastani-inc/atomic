@@ -23,6 +23,7 @@ import {
 	type CreateAgentSessionOptions,
 	createAgentSession,
 	getAgentDir,
+	getSubscriptionUsage,
 	ModelRuntime,
 	SessionManager,
 	type SessionStore,
@@ -220,6 +221,60 @@ function sessionFilesUnder(directory: string): string[] {
 		(name) => name.endsWith(".jsonl") && !name.split(/[\\/]/).includes("artifacts"),
 	);
 }
+
+test(
+	"the parent sees subscription usage from a named Codex account used only by a subagent (#6849)",
+	async () => {
+		vi.stubEnv("ATOMIC_OFFLINE", "1");
+		const cwd = makeTempDirectory("atomic-child-codex-usage-");
+		cleanups.push(() => removeTempDirectory(cwd));
+		const provider = "openai-codex-2";
+		const session = await parentSession(cwd, { model: `${provider}/gpt-5.6-sol` });
+		const runtime = session.modelRuntime;
+		runtime.registerProvider(provider, { aliasOf: "openai-codex" });
+		const claim = Buffer.from(
+			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "fixture-workspace" } }),
+		).toString("base64url");
+		await runtime.saveCredential(
+			provider,
+			{
+				type: "oauth",
+				access: `fixture.${claim}.signature`,
+				refresh: "fixture-refresh",
+				expires: Date.now() + 3_600_000,
+			},
+			{ refreshCatalog: false },
+		);
+		const report = async () =>
+			(await getSubscriptionUsage({ modelRuntime: runtime, accounts: [provider] })).accounts[0];
+		assert.equal((await report())?.status, "unavailable");
+		const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+			assert.equal(String(input), "https://chatgpt.com/backend-api/codex/responses");
+			return new Response(
+				[
+					{ type: "codex.rate_limits", rate_limits: { primary: { used_percent: 37, window_minutes: 300 } } },
+					{ type: "response.completed", response: { status: "completed", output: [] } },
+				]
+					.map((event) => `data: ${JSON.stringify(event)}\n\n`)
+					.join(""),
+				{ headers: { "content-type": "text/event-stream" } },
+			);
+		});
+		try {
+			const record = await delegate(session);
+			assert.equal(record.terminalStatus, "ok");
+			assert.equal(fetch.mock.calls.length, 1);
+			const account = await report();
+			assert.equal(account?.status, "ready");
+			assert.deepEqual(account.windows, [
+				{ label: "Session", usedPercent: 37, durationSeconds: 18000, resetsAt: null },
+			]);
+		} finally {
+			fetch.mockRestore();
+		}
+	},
+	REAL_SUBAGENT_TIMEOUT_MS,
+);
 
 test(
 	"a subagent of a session kept in the default SQLite store keeps its session in that store, hidden from session lists",

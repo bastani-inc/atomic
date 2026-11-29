@@ -1,7 +1,9 @@
 import {
 	type Component,
+	getCapabilities,
 	getKeybindings,
 	HStack,
+	hyperlink,
 	matchesKey,
 	replaceControlCharacters,
 	ScrollView,
@@ -217,7 +219,14 @@ export class UsageSelector implements Component {
 					for (const line of windowLines(window, detailWidth, labelWidth, now)) body.push(`${indent}${line}`);
 				}
 			} else {
-				for (const line of wrapTextWithAnsi(theme.fg("muted", "Not available"), detailWidth)) {
+				const usageUrl = row.status === "unavailable" ? row.usageUrl : undefined;
+				let detail = "Not available";
+				if (usageUrl) {
+					const label = usageUrl.replace(/^https:\/\//, "");
+					const link = getCapabilities().hyperlinks ? hyperlink(label, usageUrl) : label;
+					detail = `See usage in ChatGPT: ${link}`;
+				}
+				for (const line of wrapTextWithAnsi(theme.fg("muted", detail), detailWidth)) {
 					body.push(`${indent}${line}`);
 				}
 			}
