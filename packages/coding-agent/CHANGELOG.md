@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Long sessions with many subagents or worktree snapshots reopen faster, especially on shared PostgreSQL. Older history and interrupted subagents are still available after reopening.
+
 ## [0.10.19] - 2026-11-28
 
 Atomic makes subscription limits easier to check, native installs easier to update or roll back, and edits and model replies more reliable.
