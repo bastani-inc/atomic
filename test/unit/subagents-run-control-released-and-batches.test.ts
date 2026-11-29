@@ -2185,6 +2185,41 @@ test("Esc ends a pending resume while its sibling's record is still being saved 
 	assert.equal(h.runs.length, 1, "the withdrawn resume never runs");
 });
 
+test("an accepted resume of a released child answers while Intercom registration is unconfirmed (#5560)", async () => {
+	const h = harness();
+	const childId = "resume-unconfirmed-peer:0";
+	const dispatcher = await releasedWithWakes(h, "resume-unconfirmed-peer");
+	const peer = Promise.withResolvers<boolean>();
+	const emit = h.deps.pi.events.emit.bind(h.deps.pi.events);
+	h.deps.pi.events.emit = (channel, data) => {
+		emit(channel, data);
+		if (channel === SUBAGENT_AWAIT_INTERCOM_PEER_EVENT)
+			(data as { completion?: Promise<boolean> }).completion = peer.promise;
+	};
+	const message = "continue once without waiting for Intercom";
+	const finish = Promise.withResolvers<void>();
+	h.finishOn.set(message, finish);
+	const turn = new AbortController();
+	const resume = h.call({ action: "resume", id: childId, message }, turn.signal);
+	let taskId: string;
+	try {
+		const result = await answeredWithin(resume);
+		assert.ok(result, "the released-child resume acknowledges admission before Intercom answers");
+		taskId = resumedTaskId(result);
+		assert.match(text(result), /Intercom registration is not yet confirmed/);
+		turn.abort();
+		const retry = await h.call({ action: "resume", id: childId, message });
+		assert.equal(extractRunningTaskId(text(retry)), taskId);
+	} finally {
+		peer.resolve(true);
+		finish.resolve();
+		await resume;
+	}
+	await settled(h, taskId);
+	assert.equal(h.runs.filter((run) => readsOf(run).includes(message)).length, 1);
+	assert.equal(await drained(dispatcher), 0);
+});
+
 test("resume refuses an already live child before a sibling save finishes, without waiting for Esc (#5560)", async () => {
 	const h = harness();
 	const childId = "woken:0";
@@ -2853,6 +2888,8 @@ test("interrupting the parent's turn while its resume reopens a finished child s
 	const resumed = await h.call({ action: "resume", id: "direct:0", message: "wrap up" });
 	wrapUp.resolve();
 	await settled(h, resumedTaskId(resumed));
+	const finish = Promise.withResolvers<void>();
+	h.finishOn.set("goes on anyway", finish);
 	const turn = parentTurn(h, { action: "resume", id: "direct:0", message: "goes on anyway" });
 	await sleep(300);
 	turn.abort();
@@ -2862,14 +2899,23 @@ test("interrupting the parent's turn while its resume reopens a finished child s
 	} finally {
 		h.disposeGate.resolve();
 	}
-	const deadline = Date.now() + RECORD_WAIT_MS;
-	while (h.runs.filter((run) => readsOf(run).includes("goes on anyway")).length === 0 && Date.now() < deadline)
-		await sleep(20);
-	assert.equal(
-		h.runs.filter((run) => readsOf(run).includes("goes on anyway")).length,
-		1,
-		"the begun resume runs once",
-	);
+	const previousTaskId = resumedTaskId(resumed);
+	try {
+		const retry = await answeredWithin(h.call({ action: "resume", id: "direct:0", message: "goes on anyway" }));
+		assert.ok(retry, "a retry after Escape does not wait for the admitted child to finish");
+		const taskId = extractRunningTaskId(text(retry));
+		assert.ok(taskId && taskId !== previousTaskId, text(retry));
+		const running = await h.waitForLatest(
+			"direct:0",
+			(record) => record.state === "running" && record.taskId === taskId,
+		);
+		assert.ok(running.childSessionFile);
+		finish.resolve();
+		await settled(h, taskId);
+		assert.equal(readFileSync(running.childSessionFile, "utf8").split("goes on anyway").length - 1, 1);
+	} finally {
+		finish.resolve();
+	}
 });
 
 test("interrupting the parent's turn after a wake took its resume says the resume goes on, and it does (#5485)", async () => {

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Resuming a subagent now answers as soon as its new task is accepted, even when other subagents are still saving or the child is still connecting to Intercom. Its result arrives separately.
+
 ## [0.10.19] - 2026-11-28
 
 ### Breaking Changes

@@ -288,13 +288,13 @@ export function bindReleasedChildWakes(
 				await holdResults(record, toolResults);
 				heldForWake(toolResults);
 			},
-			resume: async (record, request) => {
+			resume: async (record, request, onAdmitted) => {
 				// Held first, as a wake holds them: a stop before the resumed run saves them leaves them for its resume (#5012).
 				if (request.toolResults?.length) {
 					await holdResults(record, request.toolResults);
 					heldForWake(request.toolResults);
 				}
-				const outcome = await restoreSubagentChild(deps, ctx, record.childId, request);
+				const outcome = await restoreSubagentChild(deps, ctx, record.childId, request, undefined, onAdmitted);
 				if (outcome.kind === "unrestorable")
 					throw new ReleasedChildError("child-unrestorable", { childId: record.childId, reason: outcome.reason });
 				// A pause or quit waiting on this wake now finds the run the resume started, and stops it.
