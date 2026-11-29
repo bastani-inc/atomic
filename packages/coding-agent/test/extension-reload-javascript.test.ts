@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
 import { collectEverythingTracked, collectGarbage, trackCollection } from "../../../test/helpers/collect-garbage.js";
+import { makeTempDirectory } from "../../../test/helpers/runtime.js";
 import {
 	type CreateAgentSessionRuntimeFactory,
 	createAgentSessionFromServices,
@@ -25,7 +25,7 @@ afterEach(async () => {
 
 /** A workspace whose agent settings load the extension file `entry` from `extensionDir`. */
 function workspace(entry: string) {
-	const root = mkdtempSync(join(tmpdir(), "atomic-reload-javascript-"));
+	const root = makeTempDirectory("atomic-reload-javascript-");
 	const cwd = join(root, "project");
 	const agentDir = join(root, "agent");
 	// Outside the auto-discovered directories, which find only index.ts and index.js.

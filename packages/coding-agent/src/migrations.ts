@@ -88,7 +88,13 @@ export function migrateAuthToAuthJson(): string[] {
 
 	if (Object.keys(migrated).length > 0) {
 		mkdirSync(dirname(authPath), { recursive: true });
-		writeFileSync(authPath, JSON.stringify(migrated, null, 2), { mode: 0o600 });
+		try {
+			// Another process may have signed in since the initial existence check.
+			writeFileSync(authPath, JSON.stringify(migrated, null, 2), { mode: 0o600, flag: "wx" });
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "EEXIST") return [];
+			throw error;
+		}
 	}
 
 	return providers;
@@ -135,7 +141,12 @@ export async function migrateAuthToAuthJsonAsync(): Promise<string[]> {
 
 	if (Object.keys(migrated).length > 0) {
 		await mkdir(dirname(authPath), { recursive: true });
-		await writeFile(authPath, JSON.stringify(migrated, null, 2), { mode: 0o600 });
+		try {
+			await writeFile(authPath, JSON.stringify(migrated, null, 2), { mode: 0o600, flag: "wx" });
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "EEXIST") return [];
+			throw error;
+		}
 	}
 
 	return providers;

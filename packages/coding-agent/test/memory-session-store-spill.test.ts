@@ -1185,7 +1185,7 @@ describe("spill failures are typed and never lose history (#4502)", () => {
 						(args.includes(
 							"(Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToFileTimeUtc()",
 						) ||
-							(command === "sysctl" && args.join(" ") === "-n kern.boottime")),
+							(basename(command) === "sysctl" && args.join(" ") === "-n kern.boottime")),
 				).length;
 			const startTimeLookups =
 				freshPromises.readFile.mock.calls.filter(([path]) => String(path) === `/proc/${process.pid}/stat`).length +
@@ -1193,7 +1193,7 @@ describe("spill failures are typed and never lose history (#4502)", () => {
 					([command, args]) =>
 						Array.isArray(args) &&
 						(args.includes(`(Get-Process -Id ${process.pid} -ErrorAction Stop).StartTime.ToFileTimeUtc()`) ||
-							(command === "ps" && args.join(" ") === `-o lstart= -p ${process.pid}`)),
+							(basename(command) === "ps" && args.join(" ") === `-o lstart= -p ${process.pid}`)),
 				).length +
 				nativeStartReads;
 			assert.equal(bootIdentityLookups, 1);

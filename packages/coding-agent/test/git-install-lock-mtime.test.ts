@@ -30,7 +30,9 @@ it.skipIf(process.platform === "win32")(
 		for (const mtimeNs of nearHalfMillisecond()) {
 			const seconds = mtimeNs / 1_000_000_000n;
 			const nanoseconds = (mtimeNs % 1_000_000_000n).toString().padStart(9, "0");
-			const touched = spawnSync("touch", ["-m", "-d", `@${seconds}.${nanoseconds}`, file]);
+			// GNU and macOS touch both accept ISO dates with nine fractional digits.
+			const date = new Date(Number(seconds) * 1000).toISOString().slice(0, -5);
+			const touched = spawnSync("touch", ["-m", "-d", `${date}.${nanoseconds}Z`, file]);
 			assert.equal(touched.status, 0, String(touched.stderr));
 			const stored = statSync(file, { bigint: true }).mtimeNs;
 			assert.equal(plainStatMtimeMs(stored), statSync(file).mtime.getTime(), `mtimeNs ${stored}`);

@@ -1,10 +1,13 @@
+import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import lockfile from "proper-lockfile";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR, getEnvNames } from "../src/config.ts";
-import { AuthStorage } from "../src/core/auth-storage.ts";
+import { AuthStorage, FileAuthStorageBackend } from "../src/core/auth-storage.ts";
 import { runMigrations } from "../src/migrations.ts";
+import { migrateAuthJsonConfigValuesAsync } from "../src/migrations-config-values.ts";
 
 import { createModelRegistry } from "./model-runtime-test-utils.ts";
 
@@ -85,6 +88,47 @@ describe("config value env var syntax migration", () => {
 		expect(String(logSpy.mock.calls[0]?.[0] ?? "")).toContain(
 			'auth.json["anthropic"].key: ANTHROPIC_API_KEY -> $ANTHROPIC_API_KEY',
 		);
+	});
+
+	it("auth.json config migration keeps a concurrent usage stamp and the rewritten reference (#6865)", async () => {
+		const agentDir = createAgentDir();
+		writeAuthFixture(agentDir);
+		const authPath = path.join(agentDir, "auth.json");
+		const id = "12345678-1234-1234-1234-123456789abc";
+		const opened = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const writer = new FileAuthStorageBackend(authPath).withLockAsync(async (content) => {
+			assert(content);
+			const data = JSON.parse(content) as Record<string, Record<string, string>>;
+			data.github!.usageObservationId = id;
+			opened.resolve();
+			await finish.promise;
+			return { result: undefined, next: JSON.stringify(data) };
+		});
+		await opened.promise;
+		const lockRequested = Promise.withResolvers<void>();
+		const lock = lockfile.lock;
+		const observeLock = vi.spyOn(lockfile, "lock").mockImplementation((file, options) => {
+			lockRequested.resolve();
+			return lock(file, options);
+		});
+		vi.stubEnv("ANTHROPIC_API_KEY", "fixture-only");
+		try {
+			const migration = migrateAuthJsonConfigValuesAsync(agentDir);
+			await Promise.race([migration, lockRequested.promise]);
+			finish.resolve();
+			await Promise.all([migration, writer]);
+			const credentials = AuthStorage.create(authPath);
+			assert.equal(credentials.peek("github")?.usageObservationId, id);
+			const anthropic = credentials.peek("anthropic");
+			assert(anthropic?.type === "api_key");
+			assert.equal(anthropic.key, "$ANTHROPIC_API_KEY");
+		} finally {
+			finish.resolve();
+			await writer;
+			observeLock.mockRestore();
+			vi.unstubAllEnvs();
+		}
 	});
 
 	it("preserves an uppercase auth.json literal when no matching variable exists", () => {
