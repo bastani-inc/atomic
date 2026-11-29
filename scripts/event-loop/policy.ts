@@ -177,12 +177,6 @@ export const STARTUP_ONLY: readonly ReviewedSelector[] = [
 		reason:
 			"the terminal for first-time setup and the startup trust prompt, mounted before the interactive TUI exists; extension commands reach it only through the ui.select interface, whose interactive implementation is the one they run with",
 	},
-	{
-		file: "packages/coding-agent/src/main-session.ts",
-		name: "createResumeProgress/createStartupProgress()",
-		reason:
-			"writes the resume progress of a command-line resume to the terminal before the TUI paints; startup ends it before interactive mode starts",
-	},
 ];
 
 export const SYNCHRONOUS_LOADER_HOOKS: readonly ReviewedSelector[] = [

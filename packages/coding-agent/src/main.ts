@@ -1361,7 +1361,9 @@ export async function main(argv: string[], options?: MainOptions) {
 	};
 	let sessionManager: SessionManager;
 	let worktreeRestoreDiagnostics: readonly ResumeNotice[] = [];
-	const startupProgress = createResumeProgress(appMode, engineEnv.child === "1", process.stderr);
+	const createSessionStartupProgress = () =>
+		createResumeProgress(appMode, engineEnv.child === "1", process.stderr, startupSettingsManager.getThemeSetting());
+	const startupProgress = createSessionStartupProgress();
 	// Without a UI, a resume that waits for another build of its worktree says so while it waits (#4748).
 	const stopAnnouncingWaits =
 		appMode !== "interactive" && engineEnv.child !== "1"
@@ -1412,7 +1414,19 @@ export async function main(argv: string[], options?: MainOptions) {
 	if (missingSessionCwdIssue) {
 		if (appMode === "interactive") {
 			const choice = await promptForMissingSessionCwd(missingSessionCwdIssue, startupSettingsManager);
-			sessionManager = await openSessionInCurrentCwdOrExit(sessionManager, missingSessionCwdIssue, choice);
+			const progress = createSessionStartupProgress();
+			if (choice !== undefined)
+				progress?.phase(choice === "fork" ? "Forking saved session" : "Reading session history");
+			try {
+				sessionManager = await openSessionInCurrentCwdOrExit(
+					sessionManager,
+					missingSessionCwdIssue,
+					choice,
+					progress,
+				);
+			} finally {
+				progress?.done();
+			}
 		} else if (engineEnv.child === "1" && engineEnv.sessionCwdOverride !== undefined) {
 			sessionManager = await sessionManager.openSessionById(
 				sessionManager.getSessionId(),

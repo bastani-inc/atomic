@@ -3638,13 +3638,6 @@ $grant$`);
 	async load(sessionId: string): Promise<SessionSnapshot> {
 		this.assertOpen();
 		validateSessionText("sessionId", sessionId);
-		if (hasHistoryLoadObserver()) {
-			const row = await this.database.get<{ last_seq: number }>(
-				`SELECT last_seq FROM ${this.tables.sessions} WHERE id = ?`,
-				sessionId,
-			);
-			if (row) announceHistoryLoad(row.last_seq);
-		}
 		let generation = this.generation(sessionId);
 		let guessedPlain = false;
 		return this.readTransaction(
@@ -4756,11 +4749,13 @@ $grant$`);
 		const guess: ForkViewTables =
 			shared.segments !== undefined && guessedPlain ? { ...shared, segments: undefined } : shared;
 		// Each entry is noted in the generation the same snapshot reads, for a fork to share its row (#6560).
-		const epoch = head.then((found) =>
-			guess.segments === undefined && shared.segments !== undefined && Number(found?.forked) === 1
+		const epoch = head.then((found) => {
+			// Report the count from the header this load already needs, without an observer-only storage round trip.
+			if (found && hasHistoryLoadObserver()) announceHistoryLoad(Number(found.last_seq));
+			return guess.segments === undefined && shared.segments !== undefined && Number(found?.forked) === 1
 				? undefined
-				: found?.epoch,
-		);
+				: found?.epoch;
+		});
 		let [row, rows] = await Promise.all([head, this.readRows(tx, sessionId, undefined, undefined, epoch, guess)]);
 		if (!row) throw new SessionNotFoundError(sessionId);
 		this.noteForked(tx, sessionId, row.forked);
@@ -7003,7 +6998,8 @@ $grant$`);
 	): Promise<SessionResume> {
 		const { leafSeq } = index;
 		const plan = sessionResumePlan(index, index.leafSeq, options?.deferChildRecords);
-		announceHistoryLoad(plan.state.length + plan.branch.reduce((sum, [a, b]) => sum + b - a + 1, 0));
+		if (hasHistoryLoadObserver())
+			announceHistoryLoad(plan.state.length + plan.branch.reduce((sum, [a, b]) => sum + b - a + 1, 0));
 		// The branch's ranges, the state and the leaf depend on the index alone: a pipelined connection sends them at once,
 		// one round trip for all, and each range keeps its place in the branch (#6560).
 		const [ranges, state, leaf] = await Promise.all([

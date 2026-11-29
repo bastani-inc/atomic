@@ -35,6 +35,7 @@ import {
 } from "./resume/session-resume.ts";
 import type { CreateAgentSessionResult } from "./sdk.ts";
 import { assertSessionCwdExists, findMissingSessionCwdIssueAsync, MissingSessionCwdError } from "./session-cwd.ts";
+import { withHistoryLoadObserver } from "./session-history-progress.js";
 import { sessionLifecycleCreation, sessionLifecycleScopes } from "./session-lifecycle-scope.ts";
 import {
 	abortSessionWork,
@@ -666,10 +667,12 @@ export class AgentSessionRuntime {
 		sessionManager: SessionManager,
 		sessionDirectory?: string,
 		entryPoint: ResumeEntryPoint = "switch-session",
+		onProgress?: PrepareSessionResumeOptions["onProgress"],
 	): Promise<{ sessionManager: SessionManager; unrecorded: readonly ResumeNotice[] }> {
 		const prepared = await prepareSessionResume(sessionManager, {
 			...this.resumeOptions(entryPoint),
 			sessionDirectory,
+			onProgress,
 		});
 		if (prepared.status !== "ready") return { sessionManager, unrecorded: [] };
 		this.resumeNoticeQueue.push(...prepared.blueprintNotices);
@@ -728,6 +731,7 @@ export class AgentSessionRuntime {
 			withSession?: (ctx: ReplacedSessionContext) => Promise<void>;
 			projectTrustContextFactory?: (cwd: string) => ProjectTrustContext;
 			history?: "tail" | "full";
+			onProgress?: PrepareSessionResumeOptions["onProgress"];
 			/**
 			 * @internal The session was created just before this switch, as the fork a session whose directory is missing
 			 * asks for, so it is a new session rather than a resumed one: the manager that created it, which hands its
@@ -745,16 +749,30 @@ export class AgentSessionRuntime {
 			}
 
 			const previousSessionId = this.session.sessionId;
-			const opened = await this.boundedSessionLookup(
-				this.session.sessionManager.openSessionById(sessionId, options?.cwdOverride, options?.sessionDirectory, {
-					history: options?.history,
-				}),
-				sessionId,
-			);
+			const onProgress = options?.onProgress;
+			const openHistory = () =>
+				this.boundedSessionLookup(
+					this.session.sessionManager.openSessionById(sessionId, options?.cwdOverride, options?.sessionDirectory, {
+						history: options?.history,
+					}),
+					sessionId,
+				);
+			onProgress?.("Reading session history");
+			const opened = await (onProgress
+				? withHistoryLoadObserver(
+						(entries) => onProgress(`Reading ${entries.toLocaleString()} history entries`),
+						openHistory,
+					)
+				: openHistory());
 			if (options?.startedSession === HOST_STARTED_SESSION) opened.markSessionStarted();
 			else if (options?.startedSession instanceof SessionManager)
 				await options.startedSession.handOverStartedSession(opened);
-			const { sessionManager, unrecorded } = await this.resumeWorktree(opened, options?.sessionDirectory);
+			const { sessionManager, unrecorded } = await this.resumeWorktree(
+				opened,
+				options?.sessionDirectory,
+				"switch-session",
+				onProgress,
+			);
 			const missingCwd = await findMissingSessionCwdIssueAsync(sessionManager, this.cwd);
 			if (missingCwd !== undefined) throw new MissingSessionCwdError(missingCwd);
 			const runtimeOptions: CreateAgentSessionRuntimeOptions = {
@@ -766,6 +784,7 @@ export class AgentSessionRuntime {
 					sessionManager.getCwd(),
 				),
 			};
+			onProgress?.("Preparing session");
 			await this.settleActiveResponseBeforeTeardown();
 			this.assertOpen();
 			const complete = await this.createRuntime.prepareResume?.(runtimeOptions);

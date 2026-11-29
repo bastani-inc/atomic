@@ -18,6 +18,7 @@ import {
 	theme,
 	visibleWidth,
 } from "./interactive-mode-deps.ts";
+import { withSessionLoading } from "./session-loading.js";
 
 function getPaintedDebugLines(ui: TUI, width: number): string[] {
 	const paintedUi = ui as TUI & {
@@ -160,7 +161,7 @@ InteractiveModeBase.prototype.handleClearCommand = async function (this: Interac
 	await this.ensureDeferredStartupComplete();
 	InteractiveModeBase.prototype.clearWorkingLoader.call(this);
 	try {
-		const result = await this.runtimeHost.newSession();
+		const result = await withSessionLoading(this, "Starting session", () => this.runtimeHost.newSession());
 		if (result.cancelled) {
 			return;
 		}

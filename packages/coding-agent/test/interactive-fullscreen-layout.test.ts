@@ -1,6 +1,7 @@
 import type { Component } from "@bastani/atomic-tui";
 import { Text, TuiMainScreen } from "@bastani/atomic-tui";
 import { expect, test } from "vitest";
+import { sessionLoadingDock } from "../src/modes/interactive/session-loading.js";
 import {
 	createProductionFullscreenContext,
 	getLayoutFrame,
@@ -37,8 +38,10 @@ test("InteractiveMode.init builds the fullscreen dock and shares navigation-awar
 		context.navigationInlineCustomUiDepth = 0;
 		expect(pendingPreview.render(terminal.columns).map((line) => line.trimEnd())).toEqual(["pending preview"]);
 		context.pendingMessagesContainer.clear();
+		const sessionLoading = sessionLoadingDock(context);
 		const dockChildren = [
 			pendingPreview,
+			sessionLoading,
 			context.statusContainer,
 			context.widgetContainerAbove,
 			context.usageMeter,
@@ -49,6 +52,7 @@ test("InteractiveMode.init builds the fullscreen dock and shares navigation-awar
 		const flatMountOrder = [
 			context.documentContainer,
 			pendingPreview,
+			sessionLoading,
 			context.statusContainer,
 			context.widgetContainerAbove,
 			context.usageMeter,

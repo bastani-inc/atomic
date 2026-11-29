@@ -787,10 +787,15 @@ export function createRpcCommandHandler({
 			}
 
 			case "switch_session": {
+				const onProgress =
+					id && command.reportLoadProgress === true && isInteractiveEngineChild()
+						? (message: string) => output({ type: "engine_session_load_progress", requestId: id, message })
+						: undefined;
 				const result = await runtimeHost.switchSession(command.sessionId, {
 					cwdOverride: command.cwdOverride,
 					sessionDirectory: command.sessionDirectory,
 					history: "tail",
+					onProgress,
 					// Only the host of an interactive engine created the session in a process this engine trusts.
 					...(command.startedSession === true && isInteractiveEngineChild()
 						? { startedSession: HOST_STARTED_SESSION }

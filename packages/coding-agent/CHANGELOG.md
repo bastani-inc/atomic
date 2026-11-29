@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Show a theme-matched loading animation for slow session opens, switches, forks, and reloads in the TUI.
+
 ### Changed
 
 - `/usage` shows your subscription accounts in one panel and remembers the last figures Atomic received, even after a restart. If a window has reset, it shows `0% used` until new figures arrive. The panel uses the chat’s scrollbar setting ([#6849](https://github.com/bastani-inc/atomic/issues/6849)).

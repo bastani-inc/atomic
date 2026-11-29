@@ -259,10 +259,29 @@ describe.each(["in-process", "isolated"] as const)("a slash command that opens a
 	);
 
 	test(
-		"/reload goes from the typed command straight to its progress notice (#6077)",
+		"/reload shows progress only after a sustained wait and clears it on completion (#6867)",
 		async () => {
 			const chat = await start(host);
-			await expectStraightToView(chat, "/reload", /Reloading keybindings/, /Reload(ed keybindings| failed)/);
+			const release = Promise.withResolvers<void>();
+			const session = chat.mode.session;
+			const reload = session.reload.bind(session);
+			vi.spyOn(session, "reload").mockImplementation(async (options) => {
+				await release.promise;
+				await reload(options);
+			});
+			await typeClosed(chat, "/reload");
+			const entry = await pressEnter(chat);
+			try {
+				await chat.settled(/Reloading session/);
+			} finally {
+				release.resolve();
+			}
+			await chat.settled(/Reloaded keybindings/);
+			const frames = await screens(chat, entry.from);
+			const loading = frames.find((frame) => /Reloading session/.test(frame.text));
+			assert.ok(loading, "the delayed loading row was never drawn");
+			assert.ok(loading.at - entry.at >= 400, "the loading row drew before the delay");
+			assert.doesNotMatch(frames.at(-1)?.text ?? "", /Reloading session/);
 		},
 		INTERACTIVE_CASE_TIMEOUT_MS,
 	);

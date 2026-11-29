@@ -1,8 +1,8 @@
-import { existsSync, writeSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import chalk from "chalk";
 import type { Args } from "./cli/args.ts";
-import { createStartupProgress, type StartupProgress } from "./cli/startup-progress.ts";
+import { createStartupProgress, type StartupProgress, type StartupProgressTerminal } from "./cli/startup-progress.ts";
 import { getAgentDir } from "./config.js";
 import {
 	RESUME_CATALOG_TIMEOUT_MS,
@@ -27,6 +27,7 @@ import {
 	type MissingSessionCwdChoice,
 	type SessionCwdIssue,
 } from "./core/session-cwd.ts";
+import { withHistoryLoadObserver } from "./core/session-history-progress.js";
 import { ownedSessionManagerStores } from "./core/session-lifecycle-work.ts";
 import { assertValidSessionId, SessionManager } from "./core/session-manager.ts";
 import { classifiedWorkflowMetadata } from "./core/session-manager-classification.ts";
@@ -43,7 +44,6 @@ import {
 } from "./core/session-worktree-snapshots.ts";
 import type { DefaultProjectTrust, SettingsManager } from "./core/settings-manager.ts";
 import { type StorageSelection, storageSelectionKey } from "./core/storage/provider.js";
-import { observeHistoryLoads } from "./core/storage/session/history-load-observer.ts";
 import { findMostRecentResumable } from "./core/storage/session/session-summary.js";
 import type { SessionStore } from "./core/storage/session/types.js";
 import type { ProjectTrustStore } from "./core/trust-manager.ts";
@@ -281,21 +281,28 @@ async function forkSessionOrExit(
 	cwd: string,
 	store: SessionStore,
 	sessionId?: string,
+	progress?: StartupProgress,
 ): Promise<SessionManager> {
 	try {
 		const source = await SessionManager.open(store, sourceId);
 		return await source.forkTo(cwd, store, { id: sessionId });
 	} catch (error) {
+		progress?.pause();
 		const message = error instanceof Error ? error.message : String(error);
 		console.error(chalk.red(`Error: ${message}`));
 		process.exit(1);
 	}
 }
 
-async function openSessionOrExit(sessionId: string, store: SessionStore): Promise<SessionManager> {
+async function openSessionOrExit(
+	sessionId: string,
+	store: SessionStore,
+	progress?: StartupProgress,
+): Promise<SessionManager> {
 	try {
 		return await SessionManager.open(store, sessionId, undefined, { history: "tail" });
 	} catch (error) {
+		progress?.pause();
 		const message = error instanceof Error ? error.message : String(error);
 		console.error(chalk.red(`Error: ${message}`));
 		process.exit(1);
@@ -382,6 +389,7 @@ export async function createSessionManager(
 		agentDir: string;
 		timeoutMs: number;
 	},
+	progress?: StartupProgress,
 ): Promise<SessionManager> {
 	validateImportFlags(parsed);
 	const store = probe
@@ -395,7 +403,7 @@ export async function createSessionManager(
 				sessionPrefix: parsed.sessionPrefix,
 			});
 	try {
-		const manager = await createSessionManagerWithStore(parsed, cwd, settingsManager, store);
+		const manager = await createSessionManagerWithStore(parsed, cwd, settingsManager, store, progress);
 		if (store !== sessionStore) ownedSessionManagerStores.set(manager, store);
 		const selection = await selectSessionStorageWithSettingsAsync(cwd, {
 			sessionStore,
@@ -418,6 +426,7 @@ async function createSessionManagerWithStore(
 	cwd: string,
 	settingsManager: SettingsManager,
 	store: SessionStore,
+	progress?: StartupProgress,
 ): Promise<SessionManager> {
 	if (parsed.import !== undefined) return SessionManager.importFromJsonl(resolvePath(parsed.import, cwd), cwd, store);
 	if (parsed.noSession) return createProvisionalSession(store, cwd, parsed.sessionId);
@@ -426,6 +435,7 @@ async function createSessionManagerWithStore(
 		if (parsed.sessionId !== undefined) {
 			const existingTarget = await findLocalSessionByExactId(parsed.sessionId, cwd, store);
 			if (existingTarget) {
+				progress?.pause();
 				console.error(chalk.red(`Session already exists with id '${parsed.sessionId}'`));
 				process.exit(1);
 			}
@@ -436,13 +446,15 @@ async function createSessionManagerWithStore(
 		switch (resolved.type) {
 			case "local":
 			case "global":
-				return forkSessionOrExit(resolved.id, cwd, store, parsed.sessionId);
+				return forkSessionOrExit(resolved.id, cwd, store, parsed.sessionId, progress);
 			case "error":
+				progress?.pause();
 				console.error(chalk.red(`Error: ${resolved.message}`));
 				process.exit(1);
 				throw new Error("unreachable");
 
 			case "not_found":
+				progress?.pause();
 				console.error(chalk.red(`Error: ${resumeNotFoundError(resolved.arg, store.descriptor).message}`));
 				process.exit(1);
 		}
@@ -453,10 +465,10 @@ async function createSessionManagerWithStore(
 
 		switch (resolved.type) {
 			case "local":
-				return openSessionOrExit(resolved.id, store);
+				return openSessionOrExit(resolved.id, store, progress);
 
 			case "global": {
-				const opened = await openSessionOrExit(resolved.id, store);
+				const opened = await openSessionOrExit(resolved.id, store, progress);
 				if (
 					!existsSync(resolved.cwd) ||
 					sessionManagerContinuesIn(opened, cwd) ||
@@ -464,26 +476,31 @@ async function createSessionManagerWithStore(
 				) {
 					return opened;
 				}
+				progress?.pause();
 				console.log(chalk.yellow(`Session found in different project: ${resolved.cwd}`));
 				const shouldFork = await confirmStartupQuestion("Fork this session into current directory?");
 				if (!shouldFork) {
 					console.log(chalk.dim("Aborted."));
 					process.exit(0);
 				}
-				return forkSessionOrExit(resolved.id, cwd, store);
+				progress?.phase("Forking saved session");
+				return forkSessionOrExit(resolved.id, cwd, store, undefined, progress);
 			}
 			case "error":
+				progress?.pause();
 				console.error(chalk.red(`Error: ${resolved.message}`));
 				process.exit(1);
 				throw new Error("unreachable");
 
 			case "not_found":
+				progress?.pause();
 				console.error(chalk.red(`Error: ${resumeNotFoundError(resolved.arg, store.descriptor).message}`));
 				process.exit(1);
 		}
 	}
 
 	if (parsed.resume) {
+		progress?.pause();
 		initTheme(settingsManager.getTheme(), true);
 		try {
 			const { selectSession } = await import("./cli/session-picker.js");
@@ -497,7 +514,8 @@ async function createSessionManagerWithStore(
 				console.log(chalk.dim("No session selected"));
 				process.exit(0);
 			}
-			return openSessionOrExit(selected.id, store);
+			progress?.phase("Reading saved history");
+			return openSessionOrExit(selected.id, store, progress);
 		} finally {
 			stopThemeWatcher();
 		}
@@ -513,8 +531,9 @@ async function createSessionManagerWithStore(
 	if (parsed.sessionId !== undefined) {
 		const existingSession = await findLocalSessionByExactId(parsed.sessionId, cwd, store);
 		if (existingSession) {
-			return openSessionOrExit(existingSession.id, store);
+			return openSessionOrExit(existingSession.id, store, progress);
 		}
+		progress?.pause();
 		console.error(chalk.yellow(`No session found with id '${parsed.sessionId}'; creating a new session.`));
 	}
 
@@ -556,6 +575,7 @@ export async function openSessionInCurrentCwdOrExit(
 	sessionManager: SessionManager,
 	issue: SessionCwdIssue,
 	choice: MissingSessionCwdChoice | undefined,
+	progress?: StartupProgress,
 ): Promise<SessionManager> {
 	switch (choice) {
 		case "continue":
@@ -563,14 +583,24 @@ export async function openSessionInCurrentCwdOrExit(
 				history: "tail",
 			});
 		case "fork":
-			return forkIntoCurrentCwd(sessionManager, issue.fallbackCwd);
+			return forkIntoCurrentCwd(sessionManager, issue.fallbackCwd, progress);
 		case undefined:
 			process.exit(0);
 	}
 }
 
-async function forkIntoCurrentCwd(sessionManager: SessionManager, cwd: string): Promise<SessionManager> {
-	const forked = await forkSessionOrExit(sessionManager.getSessionId(), cwd, sessionManager.getSessionStore());
+async function forkIntoCurrentCwd(
+	sessionManager: SessionManager,
+	cwd: string,
+	progress?: StartupProgress,
+): Promise<SessionManager> {
+	const forked = await forkSessionOrExit(
+		sessionManager.getSessionId(),
+		cwd,
+		sessionManager.getSessionStore(),
+		undefined,
+		progress,
+	);
 	const store = ownedSessionManagerStores.get(sessionManager);
 	if (store !== undefined) ownedSessionManagerStores.set(forked, store);
 	return forked;
@@ -702,36 +732,40 @@ export async function openCliSession(
 	const selection = resuming
 		? cliSessionStorageSelection(parsed, cwd, settingsManager, options.sessionStorage)
 		: undefined;
+	const progress = options.progress;
+	if (parsed.resume) progress?.phase("Finding saved sessions");
+	else if (parsed.fork !== undefined) progress?.phase("Forking saved session");
+	else if (parsed.import !== undefined) progress?.phase("Importing saved session");
+	else if (resuming || parsed.sessionId !== undefined) progress?.phase("Reading session history");
 	if (selection !== undefined) {
-		await checkResumeStoragePreconditions("cli", [{ domain: "sessions", selection }], options.agentDir, options.io);
+		await checkResumeStoragePreconditions(
+			"cli",
+			[{ domain: "sessions", selection }],
+			options.agentDir,
+			options.io,
+		).catch((error: unknown) => {
+			progress?.done();
+			throw error;
+		});
 	}
 	const probe =
 		selection?.kind === "adapter"
 			? { selection, agentDir: options.agentDir, timeoutMs: options.catalogTimeoutMs ?? RESUME_CATALOG_TIMEOUT_MS }
 			: undefined;
-	const loading = parsed.session !== undefined || parsed.continue === true;
-	if (loading) options.progress?.phase("Loading the session history");
-	const stopObserving =
-		loading && options.progress !== undefined
-			? observeHistoryLoads((entries) => {
-					if (entries >= (options.eagerHistoryEntries ?? EAGER_HISTORY_ENTRIES)) {
-						options.progress?.phase(`Loading the session history (${entries} entries)`, { immediate: true });
-					}
-				})
-			: undefined;
-	const sessionManager = await createSessionManager(
-		parsed,
-		cwd,
-		undefined,
-		settingsManager,
-		options.sessionStorage,
-		probe,
-	)
-		.catch((error: unknown) => {
-			options.progress?.done();
-			throw resuming ? resumeLookupError(error, "session", parsed.session ?? null) : error;
-		})
-		.finally(() => stopObserving?.());
+	const open = () =>
+		createSessionManager(parsed, cwd, undefined, settingsManager, options.sessionStorage, probe, progress);
+	const sessionManager = await (progress !== undefined &&
+	(resuming || parsed.fork !== undefined || parsed.sessionId !== undefined)
+		? withHistoryLoadObserver((entries) => {
+				if (entries >= (options.eagerHistoryEntries ?? EAGER_HISTORY_ENTRIES)) {
+					progress.phase(`Reading ${entries.toLocaleString()} history entries`);
+				}
+			}, open)
+		: open()
+	).catch((error: unknown) => {
+		progress?.done();
+		throw resuming ? resumeLookupError(error, "session", parsed.session ?? null) : error;
+	});
 	const owned = options.sessionStorage === undefined || !("load" in options.sessionStorage);
 	let releaseClaim: (() => void) | undefined;
 	const release = (failure?: unknown) => {
@@ -753,9 +787,11 @@ export async function openCliSession(
 		...sessionResumeOptions("cli", cwd, options.agentDir, settingsManager, options.trusted, options.interactive),
 		chooseDirtyCheckout:
 			choose &&
-			((prompt) => {
-				options.progress?.done();
-				return choose(prompt);
+			(async (prompt) => {
+				progress?.pause();
+				const choice = await choose(prompt);
+				if (choice !== "cancel") progress?.phase("Preparing saved checkout");
+				return choice;
 			}),
 		io: options.io,
 		trustDecidedLater: options.trustDecidedLater,
@@ -781,15 +817,15 @@ export async function openCliSession(
 export function createResumeProgress(
 	appMode: AppMode,
 	interactiveEngineChild: boolean,
-	stderr: Pick<NodeJS.WriteStream, "isTTY" | "write"> & { readonly fd?: number },
+	stderr: StartupProgressTerminal,
+	themeSetting?: string,
 ): StartupProgress | undefined {
-	// A synchronous write reaches the terminal before a blocking history read starts, on every platform.
 	return appMode === "interactive" && !interactiveEngineChild && stderr.isTTY === true
-		? createStartupProgress((text) => (stderr.fd === undefined ? stderr.write(text) : writeSync(stderr.fd, text)))
+		? createStartupProgress(stderr, themeSetting)
 		: undefined;
 }
 
-/** A history this long is announced before it loads: reading it takes long enough to be noticed. */
+/** A history this long is worth showing its entry count while it loads. */
 export const EAGER_HISTORY_ENTRIES = 100_000;
 
 /**

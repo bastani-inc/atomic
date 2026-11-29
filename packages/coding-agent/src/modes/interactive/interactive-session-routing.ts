@@ -34,6 +34,7 @@ import { onPreliminaryCatalogWithdrawn } from "./interactive-startup-trust.ts";
 import { setSummaryCancellable } from "./interactive-summarization-retry-events.ts";
 import { resolveResumeTarget } from "./resume-catalog.ts";
 import { screenHoldOf } from "./screen-hold.ts";
+import { withSessionLoading } from "./session-loading.js";
 import { showSessionNotices } from "./session-notices.ts";
 
 InteractiveModeBase.prototype.handleCloneCommand = async function (this: InteractiveModeBase): Promise<void> {
@@ -47,7 +48,9 @@ InteractiveModeBase.prototype.handleCloneCommand = async function (this: Interac
 	}
 
 	try {
-		const result = await this.runtimeHost.fork(leafId, { position: "at" });
+		const result = await withSessionLoading(this, "Cloning session", () =>
+			this.runtimeHost.fork(leafId, { position: "at" }),
+		);
 		if (result.cancelled) {
 			this.ui.requestRender();
 			return;
@@ -436,7 +439,9 @@ InteractiveModeBase.prototype.handleResumeTarget = async function (
 		return;
 	}
 	try {
-		const sessions = await SessionManager.listAll(this.sessionManager.getSessionStore());
+		const sessions = await withSessionLoading(this, "Finding session", () =>
+			SessionManager.listAll(this.sessionManager.getSessionStore()),
+		);
 		const resolution = resolveResumeTarget(target, sessions);
 		if (resolution.kind === "session") {
 			await resumeCatalogSelection(this, resolution.session);
@@ -465,12 +470,15 @@ InteractiveModeBase.prototype.handleResumeSession = async function (
 	mountIdleStatus(this.statusContainer, this.settingsManager.getClearOnShrink());
 	const resumeStartedAt = new Date().toISOString();
 	try {
-		const result = await this.runtimeHost.switchSession(sessionId, {
-			withSession: options?.withSession,
-			sessionDirectory,
-			projectTrustContextFactory: (cwd) => this.createProjectTrustContext(cwd),
-			history: "tail",
-		});
+		const result = await withSessionLoading(this, "Loading session", (onProgress) =>
+			this.runtimeHost.switchSession(sessionId, {
+				withSession: options?.withSession,
+				sessionDirectory,
+				projectTrustContextFactory: (cwd) => this.createProjectTrustContext(cwd),
+				history: "tail",
+				onProgress,
+			}),
+		);
 		if (result.cancelled) {
 			return result;
 		}
@@ -493,13 +501,16 @@ InteractiveModeBase.prototype.handleResumeSession = async function (
 		if (error instanceof MissingSessionCwdError) {
 			switch (await this.promptForMissingSessionCwd(error)) {
 				case "continue": {
-					const result = await this.runtimeHost.switchSession(sessionId, {
-						cwdOverride: error.issue.fallbackCwd,
-						sessionDirectory,
-						withSession: options?.withSession,
-						projectTrustContextFactory: (cwd) => this.createProjectTrustContext(cwd),
-						history: "tail",
-					});
+					const result = await withSessionLoading(this, "Loading session", (onProgress) =>
+						this.runtimeHost.switchSession(sessionId, {
+							cwdOverride: error.issue.fallbackCwd,
+							sessionDirectory,
+							withSession: options?.withSession,
+							projectTrustContextFactory: (cwd) => this.createProjectTrustContext(cwd),
+							history: "tail",
+							onProgress,
+						}),
+					);
 					if (!result.cancelled) finishMissingCwdResume(this, `Resumed session in ${error.issue.fallbackCwd}`);
 					return result;
 				}
@@ -549,19 +560,20 @@ InteractiveModeBase.prototype.switchToForkedSession = async function (
 	cwd: string,
 	options?: Parameters<ExtensionCommandContext["switchSession"]>[1],
 ): Promise<{ cancelled: boolean }> {
-	const fork = await forkIntoActiveStore(this, source, cwd);
-	const forkId = fork.getSessionId();
-	const result = await this.runtimeHost.switchSession(forkId, {
-		withSession: options?.withSession,
-		projectTrustContextFactory: (forkCwd) => this.createProjectTrustContext(forkCwd),
-		history: "tail",
-		// The fork is a new session, which the session that opens it by ID cannot tell by itself.
-		startedSession: fork,
+	const { result, forkId } = await withSessionLoading(this, "Forking session", async (onProgress) => {
+		const fork = await forkIntoActiveStore(this, source, cwd);
+		const forkId = fork.getSessionId();
+		const result = await this.runtimeHost.switchSession(forkId, {
+			withSession: options?.withSession,
+			projectTrustContextFactory: (forkCwd) => this.createProjectTrustContext(forkCwd),
+			history: "tail",
+			onProgress,
+			// The fork is a new session, which the session that opens it by ID cannot tell by itself.
+			startedSession: fork,
+		});
+		if (result.cancelled) await this.sessionManager.deleteSession(forkId);
+		return { result, forkId };
 	});
-	if (result.cancelled) {
-		await this.sessionManager.deleteSession(forkId);
-		return result;
-	}
-	finishMissingCwdResume(this, `Forked into new session ${forkId} in ${cwd}`);
+	if (!result.cancelled) finishMissingCwdResume(this, `Forked into new session ${forkId} in ${cwd}`);
 	return result;
 };
