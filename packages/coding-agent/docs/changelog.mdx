@@ -10,6 +10,27 @@ description: "What's new in Atomic"
   The publish-release skill regenerates this page as part of preparing the release PR.
 */}
 
+<Update label="November 29, 2026" description="0.10.22-alpha.1">
+
+Atomic makes it safer to quit, pick up where you left off, and switch between conversations.
+
+**Sessions and subagents**
+
+- **Quit without losing subagent progress.** Atomic saves the progress of subagents that are still working before it closes, without showing the old save errors ([#6898](https://github.com/bastani-inc/atomic/pull/6898)).
+- **Resume a subagent without waiting for its reply.** Atomic tells you as soon as it accepts the request. The result arrives separately ([#6900](https://github.com/bastani-inc/atomic/pull/6900)).
+- **Send messages to the branch you picked.** If you type while `/tree` is changing branches, your prompts wait and then run in order on the chosen branch. If you cancel, they run on the branch you were already on ([#6897](https://github.com/bastani-inc/atomic/pull/6897), [#6906](https://github.com/bastani-inc/atomic/pull/6906)).
+- **Let idle sessions close on schedule.** Activity in one session no longer keeps a different session with the same ID open ([#6902](https://github.com/bastani-inc/atomic/pull/6902)).
+- **Keep open sessions protected.** Two sessions with the same ID in separate Atomic folders each stay protected from changes by another copy of Atomic. Closing one does not remove the protection from the other ([#6905](https://github.com/bastani-inc/atomic/pull/6905)).
+
+**Sign-in, usage, and tools**
+
+- **Keep your sign-ins safe.** Atomic no longer leaves broken sign-in data if it stops during the first save. If you save two sign-ins at once, a slower save cannot wipe out the other ([#6899](https://github.com/bastani-inc/atomic/pull/6899), [#6904](https://github.com/bastani-inc/atomic/pull/6904)).
+- **See usage from subagents.** `/usage` shows Codex figures even if only a subagent used the account. If the account shares your ChatGPT plan and Atomic has no figures, the panel links to ChatGPT’s usage page ([#6903](https://github.com/bastani-inc/atomic/pull/6903)).
+- **Use the same wait options across tools.** Tools accept quoted wait times like `"50"` and show an example if the time is invalid. Reading or searching past sessions uses the usual wait when you leave out the time ([#6901](https://github.com/bastani-inc/atomic/pull/6901)).
+- **Keep the included extensions working after an update.** Intercom and subagents still load when updating from an older version of Atomic ([#6907](https://github.com/bastani-inc/atomic/pull/6907), [#6909](https://github.com/bastani-inc/atomic/pull/6909)).
+
+</Update>
+
 <Update label="November 29, 2026" description="0.10.21">
 
 Atomic makes it easier to spot accounts nearing a subscription limit without interrupting a reply.
