@@ -12,7 +12,7 @@ export type SessionLoadEvent = { readonly loadId: string; readonly target: strin
 type SessionLoadListener = (event: SessionLoadEvent) => void;
 export type SessionLoadPhase = (message: string, historyEntries?: number) => void;
 
-const loadPhase = asyncScope<{ phase: SessionLoadPhase; active: boolean }>();
+const loadPhase = asyncScope<{ phase: SessionLoadPhase | undefined }>();
 const startupListeners = new Set<SessionLoadListener>();
 const startupEvents = new WeakMap<object, readonly SessionLoadEvent[]>();
 
@@ -62,23 +62,22 @@ export function historyLoadingMessage(entries: number): string {
 	return `Reading ${entries.toLocaleString()} history ${entries === 1 ? "entry" : "entries"}`;
 }
 
-export function observeSessionLoadHistory<T>(phase: SessionLoadPhase, run: () => T): T {
+export function observeSessionLoadHistory<T>(phase: SessionLoadPhase, run: () => Promise<T>): Promise<T> {
 	return withHistoryLoadObserver((entries) => phase(historyLoadingMessage(entries), entries), run);
 }
 
 /** Let a transport or an initial open own the lifecycle around its inner session work. */
 export async function withSessionLoadPhase<T>(phase: SessionLoadPhase, run: () => Promise<T>): Promise<T> {
-	const load = { phase, active: true };
+	const load: { phase: SessionLoadPhase | undefined } = { phase };
 	try {
 		return await loadPhase.run(load, run);
 	} finally {
-		load.active = false;
+		load.phase = undefined;
 	}
 }
 
 function inheritedPhase(): SessionLoadPhase | undefined {
-	const load = loadPhase.getStore();
-	return load?.active ? load.phase : undefined;
+	return loadPhase.getStore()?.phase;
 }
 
 export function startSessionLoad(target: string, emit: SessionLoadListener) {

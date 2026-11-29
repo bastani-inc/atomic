@@ -1128,27 +1128,8 @@ export function createRpcCommandHandler({
 			}
 		}
 	};
-	const handleCommand = (async (command: RpcCommand) => {
+	const runLoadCommand = async (command: RpcCommand, target: string) => {
 		const { id } = command;
-		let target: string;
-		switch (command.type) {
-			case "new_session":
-				target = runtimeHost.cwd;
-				break;
-			case "switch_session":
-				target = command.sessionId;
-				break;
-			case "import_session":
-				target = command.inputPath;
-				break;
-			case "fork":
-			case "clone":
-			case "reload":
-				target = getSession().sessionId;
-				break;
-			default:
-				return commandId.run(id, () => runCommand(command));
-		}
 		const load = startSessionLoad(target, (event) => output(id === undefined ? event : { ...event, id }));
 		try {
 			const result = await commandId.run(id, () =>
@@ -1163,6 +1144,23 @@ export function createRpcCommandHandler({
 		} catch (error) {
 			load.fail(formatRpcErrorMessage(error));
 			throw error;
+		}
+	};
+	const handleCommand = ((command: RpcCommand) => {
+		switch (command.type) {
+			case "new_session":
+				return runLoadCommand(command, runtimeHost.cwd);
+			case "switch_session":
+				return runLoadCommand(command, command.sessionId);
+			case "import_session":
+				return runLoadCommand(command, command.inputPath);
+			case "fork":
+			case "clone":
+			case "reload":
+				return runLoadCommand(command, getSession().sessionId);
+			default:
+				// Return the original command promise so interrupts keep their response ordering.
+				return commandId.run(command.id, () => runCommand(command));
 		}
 	}) as ManagedRpcCommandHandler;
 	handleCommand.disposeActiveBash = () => bashOwners.dispose();
