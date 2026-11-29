@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Reopening a long session with `atomic --session <id>` is faster, especially on shared PostgreSQL. Atomic still keeps older messages available and restores interrupted subagents.
 - Sessions with damaged history links now open instead of hanging.
 
 ## [0.10.19] - 2026-11-28

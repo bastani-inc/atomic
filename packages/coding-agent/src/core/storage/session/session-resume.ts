@@ -843,13 +843,12 @@ export function isUpgradableSessionResumeIndex(value: unknown, lastSeq: number):
 	const index = value as Partial<UpgradableSessionResumeIndex>;
 	return (
 		index.version === UPGRADABLE_RESUME_INDEX_VERSION &&
-		Array.isArray(index.jumps) &&
-		index.jumps.every((jump) => jump?.[2] >= 0) &&
 		!index.needsBranchRebuild &&
 		typeof index.epoch === "string" &&
 		index.seq === lastSeq &&
 		typeof index.leafSeq === "number" &&
 		Array.isArray(index.jumps) &&
+		index.jumps.every((jump) => jump?.[2] >= 0) &&
 		Array.isArray(index.compactions) &&
 		Array.isArray(index.intents) &&
 		Array.isArray(index.acks) &&
@@ -935,6 +934,7 @@ export function sessionResumeUpgrade(previous: UpgradableSessionResumeIndex): {
 		finish() {
 			return {
 				version: RESUME_INDEX_VERSION,
+				damagedHistoryLinks: resumeHasDamagedHistoryLinks(previous),
 				epoch: previous.epoch,
 				...protocols.serialize(),
 				models: previous.models,
@@ -955,7 +955,7 @@ export function sessionResumeUpgrade(previous: UpgradableSessionResumeIndex): {
 	};
 }
 
-function resumeHasDamagedHistoryLinks(index: SessionResumeIndex): boolean {
+function resumeHasDamagedHistoryLinks(index: Pick<SessionResumeIndex, "damagedHistoryLinks" | "jumps">): boolean {
 	return index.damagedHistoryLinks ?? index.jumps.some(([child, , parent]) => parent >= child);
 }
 
