@@ -258,13 +258,39 @@ Key fields on `data`:
 
 #### get_usage
 
-Check usage for all configured accounts without interrupting a reply. The response `data` is the same [report](/guides/subscription-usage#json-and-sdk-contract) as `atomic usage --json`. Pass `provider` for one account or set `refresh` to `true` to check again.
+Use `get_usage` to show account usage in an app connected to Atomic, without interrupting a reply. Omit `provider` to check all configured accounts, including API keys. Set `refresh` to `true` to check again instead of reusing a recent check.
 
-Each account has `availability`, either `"available"` or `"unavailable"`. For example, `{"availability":"available","observedAt":"2026-11-28T16:30:00.000Z"}` says figures were available at that time. The existing `status` still describes the outcome of the check.
+For example, check Codex usage in an offline session that uses Codex:
 
 ```json
-{"type":"get_usage","id":"report","refresh":true}
+{"id":"report","type":"get_usage","provider":"openai-codex"}
 ```
+
+If Atomic has not saved any figures for this account, the reply looks like this:
+
+```json
+{
+  "id": "report",
+  "type": "response",
+  "command": "get_usage",
+  "success": true,
+  "data": {
+    "accounts": [
+      {
+        "provider": "openai-codex",
+        "name": "OpenAI Codex",
+        "current": true,
+        "status": "unavailable",
+        "availability": "unavailable",
+        "reason": "offline",
+        "message": "Usage checks are off in offline mode."
+      }
+    ]
+  }
+}
+```
+
+`data` has the same [report fields](/guides/subscription-usage#json-and-sdk-contract) as `atomic usage --json`. Each account's `availability` is `"available"` or `"unavailable"`; an API-key account can be available without subscription windows. `success: true` means Atomic returned a report, even when an account has no figures or its check failed. Read the account's `reason` or `message` for details. An error of `Could not read subscription accounts.` with `success: false` means Atomic could not make the report at all.
 
 #### get_messages
 
