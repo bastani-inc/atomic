@@ -9,6 +9,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import { join, posix, resolve } from "node:path";
 import { afterAll, test } from "vitest";
+import { parseNpmPackOutput } from "../helpers/npm-pack.js";
 import { moduleDir, npmSpawnPrefix, spawnSyncCollect } from "../helpers/runtime.js";
 import { removeTestDirectory } from "../helpers/test-directory-removal.js";
 
@@ -125,15 +126,14 @@ function packedPackage(): Packed {
 	const out = join(workspace, "packed");
 	fs.mkdirSync(out);
 	const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^npm_/i.test(name)));
-	const result = spawnSyncCollect([...npmSpawnPrefix(), "pack", copy, "--json", "--pack-destination", out], {
-		cwd: workspace,
-		env,
-		timeout: PACK_TIMEOUT_MS,
-	});
+	const result = spawnSyncCollect(
+		[...npmSpawnPrefix(), "pack", copy, "--json", "--no-foreground-scripts", "--pack-destination", out],
+		{ cwd: workspace, env, timeout: PACK_TIMEOUT_MS },
+	);
 	assert.equal(result.exitCode, 0, result.stderr.toString());
-	const stdout = result.stdout.toString();
-	const [{ files }] = JSON.parse(stdout.slice(stdout.indexOf("[\n"))) as [{ files: { path: string }[] }];
-	packed = { copy, paths: new Set(files.map((file) => file.path)) };
+	const [entry] = parseNpmPackOutput(result.stdout.toString());
+	assert.ok(entry, "npm pack reports the built package");
+	packed = { copy, paths: new Set(entry.files.map((file) => file.path)) };
 	return packed;
 }
 

@@ -6,6 +6,7 @@ import { parse } from "@babel/parser";
 import { test } from "vitest";
 import atomicPackageJson from "../../packages/coding-agent/package.json" with { type: "json" };
 import { codingAgentDependencyClosure } from "../helpers/coding-agent-dependency-closure.js";
+import { parseNpmPackOutput } from "../helpers/npm-pack.js";
 import { npmSpawnPrefix, spawnSyncCollect } from "../helpers/runtime.js";
 
 const DIST = "packages/coding-agent/dist";
@@ -173,11 +174,6 @@ builtTest("@bastani/atomic depends on exactly the packages its published files l
 	assert.deepEqual({ undeclared, unused }, { undeclared: [], unused: [] });
 });
 
-interface PackDryRunResult {
-	readonly name: string;
-	readonly files: readonly { readonly path: string }[];
-}
-
 builtTest(
 	"published packages leave out declaration maps, whose TypeScript sources they do not ship",
 	() => {
@@ -193,7 +189,7 @@ builtTest(
 			{ timeout: NPM_PACK_DRY_RUN_TIMEOUT_MS },
 		);
 		assert.equal(pack.exitCode, 0, pack.stderr.toString());
-		const results = JSON.parse(pack.stdout.toString()) as PackDryRunResult[];
+		const results = parseNpmPackOutput(pack.stdout.toString());
 		assert.equal(results.length, TSC_PACKAGE_DIRS.length);
 		for (const { name, files } of results) {
 			const paths = files.map((file) => file.path);
