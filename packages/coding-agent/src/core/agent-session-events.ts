@@ -28,7 +28,7 @@ import {
 	retryConsumedProtectedStreamingCustomMessages,
 } from "./agent-session-persistent-custom-messages.ts";
 import { normalizeQueuedMessageImages } from "./agent-session-prompt.ts";
-import { abortCurrentGeneration } from "./agent-session-queue-pause.ts";
+import { abortCurrentGeneration, pauseQueuedMessages } from "./agent-session-queue-pause.ts";
 import { sessionClosing } from "./agent-session-release.ts";
 import { ensureRetryPromise, rateLimitGuidance, retryIsCurrent } from "./agent-session-retry.ts";
 import { recordExplicitToolDeactivations } from "./agent-session-state.ts";
@@ -864,9 +864,10 @@ export function isSessionQuitting(session: object): boolean {
 /** Shared terminal boundary for direct SDK disposal and runtime replacement. */
 export function closeAgentSession(
 	session: AgentSession,
-	event: SessionShutdownEvent = { type: "session_shutdown", reason: "quit" },
+	request?: SessionShutdownEvent,
 	beforeInvalidate?: () => void,
 ): Promise<void> {
+	const event: SessionShutdownEvent = request ?? { type: "session_shutdown", reason: "quit" };
 	const reason = event.reason;
 	const handoff = reason !== "quit" && hasCallingSessionWork(session);
 	const existing = sessionClosures.get(session);
@@ -901,7 +902,12 @@ export function closeAgentSession(
 		});
 		await attempt("event subscriptions", () => cancelSessionSubscriptions(session));
 		await attempt("shell abort", () => abortBash.call(session));
-		await attempt("abort", () => abortCurrentGeneration.call(session));
+		await attempt("abort", () => {
+			// A host quitting on the user's behalf must hold queued notices before aborting so they can be saved.
+			// A direct SDK dispose still leaves the caller's abort policy alone.
+			if (request?.reason === "quit") pauseQueuedMessages.call(session);
+			return abortCurrentGeneration.call(session);
+		});
 		// Once disposal moves past the abort step (including when the shutdown deadline expires before a long abort
 		// grace, or when nested/codemode tools armed grace timers under custom signals), unref every grace timer owned
 		// by this session so dispose() never leaves a timer holding the process open.
