@@ -67,6 +67,7 @@ export interface SubscriptionUsageOptions {
 
 interface AccountUsageOptions {
 	signal?: AbortSignal;
+	observedOnly?: boolean;
 	maxAgeMs?: number;
 	fetch?: typeof fetch;
 	timeoutMs?: number;
@@ -169,7 +170,9 @@ export async function loadAccountUsage(
 			};
 		}
 	}
-	if (isOfflineModeEnabled())
+	if (options.observedOnly && kind !== "claude" && kind !== "codex")
+		return { ...account, status: "unavailable", reason: "no_subscription", message: usageReason.no_subscription };
+	if (!options.observedOnly && isOfflineModeEnabled())
 		return { ...account, status: "unavailable", reason: "offline", message: usageReason.offline };
 	let key = stored?.type === "oauth" ? subscriptionCredentialKey(kind, stored.access) : undefined;
 	let result: UsageFetchResult;
@@ -179,7 +182,9 @@ export async function loadAccountUsage(
 			options.signal,
 			async (signal) => {
 				let token: string | undefined;
-				if (kind === "copilot") {
+				if (options.observedOnly && stored?.type === "oauth") {
+					token = stored.access;
+				} else if (kind === "copilot") {
 					const github = await runtime[readSubscriptionCredential](provider, signal);
 					if (github?.type === "oauth" && github.enterpriseUrl)
 						return { status: "unavailable", reason: "no_subscription" };
@@ -191,6 +196,7 @@ export async function loadAccountUsage(
 				if (!token) return { status: "unavailable", reason: "sign_in_again" };
 				signal.throwIfAborted();
 				key = subscriptionCredentialKey(kind, token);
+				if (options.observedOnly) return { status: "unavailable", reason: "no_subscription" };
 				const cached = cache.get(key);
 				const maxAge = Math.min(options.maxAgeMs ?? CACHE_MS, RETAIN_CACHE_MS);
 				if (cached && Date.now() - cached.observedAt < maxAge) return cached.result;

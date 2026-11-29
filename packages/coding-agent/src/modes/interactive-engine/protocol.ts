@@ -70,6 +70,7 @@ export type InteractiveEngineMessage =
 	| { type: "engine_ready"; protocolVersion: typeof INTERACTIVE_ENGINE_PROTOCOL_VERSION; pid: number }
 	| { type: "engine_bound" }
 	| { type: "engine_project_trust_resolved" }
+	| { type: "engine_usage_observed"; provider: string }
 	/** A newly registered startup hook can still decline this folder. This is not a session decision. */
 	| { type: "engine_project_resources_withheld"; path: string }
 	| { type: "engine_trust_decision"; scope: keyof SessionTrustDecisions; path: string; trusted: boolean }
@@ -587,6 +588,8 @@ export function parseInteractiveEngineMessage(line: string): InteractiveEngineMe
 				: undefined;
 		case "engine_bound":
 			return { type: value.type };
+		case "engine_usage_observed":
+			return typeof value.provider === "string" ? { type: value.type, provider: value.provider } : undefined;
 		case "engine_project_resources_withheld":
 			return typeof value.path === "string" ? { type: value.type, path: value.path } : undefined;
 		case "engine_trust_decision":

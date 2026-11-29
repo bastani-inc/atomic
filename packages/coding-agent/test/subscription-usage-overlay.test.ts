@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { visibleWidth } from "@bastani/atomic-tui";
+import { stripTerminalSequences, type TuiMouseEvent, visibleWidth } from "@bastani/atomic-tui";
 import { test, vi } from "vitest";
 import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.js";
 import { NODE_TS_SOURCE_HOOK } from "../../../test/helpers/node-ts-sources.js";
@@ -14,10 +14,71 @@ import {
 } from "../../../test/helpers/runtime.js";
 import type { AccountUsage, SubscriptionUsageReport, UsageRow } from "../src/core/subscription-usage.js";
 import type { UsageWindow } from "../src/core/subscription-usage-endpoints.js";
+import { observeSubscriptionUsage, onSubscriptionUsageObserved } from "../src/core/subscription-usage-observations.js";
 import { UsageSelector } from "../src/modes/interactive/components/usage-selector.js";
 import { initTheme } from "../src/modes/interactive/theme/theme.js";
 import { getSubscriptionUsage } from "../src/subscription-usage-sdk.js";
 import { ESCAPE, startMainChat } from "./helpers/main-chat-terminal.js";
+
+function panelText(view: UsageSelector): string {
+	return view
+		.render(80)
+		.slice(1, -1)
+		.map((line) => stripTerminalSequences(line).trimEnd())
+		.join("\n")
+		.trimStart();
+}
+
+test("shows only the selected account's observed usage without a warning (#6849)", async () => {
+	vi.stubEnv("NO_COLOR", "");
+	vi.useFakeTimers({ toFake: ["Date"] });
+	const reset = new Date(2030, 0, 9, 13);
+	vi.setSystemTime(reset.getTime() - (3 * 24 + 20) * 3_600_000);
+	initTheme("dark");
+	const load = vi.fn(
+		async (provider: string): Promise<AccountUsage> => ({
+			provider,
+			name: "Anthropic account 2",
+			current: true,
+			status: "ready",
+			source: "recent_response",
+			reason: "needs_profile_scope",
+			message: "This login lacks usage access (user:profile). Sign in to Claude again without a setup token.",
+			windows: [{ label: "Weekly", usedPercent: 37, durationSeconds: 604800, resetsAt: reset.toISOString() }],
+		}),
+	);
+	const selector = new UsageSelector({
+		list: async () => [
+			{ provider: "anthropic-1", name: "Anthropic account 1", current: false, status: "loading" },
+			{ provider: "anthropic-2", name: "Anthropic account 2", current: true, status: "loading" },
+			{
+				provider: "anthropic-api",
+				name: "Anthropic (API key)",
+				current: false,
+				status: "unavailable",
+				reason: "api_key",
+				message: "API key: billed per token.",
+			},
+		],
+		load,
+		requestRender() {},
+		close() {},
+		terminalRows: () => 24,
+	});
+	try {
+		await vi.waitFor(() => assert.match(selector.render(80).join("\n"), /37% used/));
+		assert.equal(
+			panelText(selector),
+			"Subscription usage\n\n  Anthropic account 2 · anthropic-2\n  Weekly (7 d)  ████░░░░░░░░     37% used  Resets in 3 d 20 h · Wed 1:00 PM\n\n  Esc close  r refresh",
+		);
+		assert.deepEqual(load.mock.calls, [["anthropic-2", false]]);
+	} finally {
+		selector.dispose();
+		vi.useRealTimers();
+		vi.unstubAllEnvs();
+		initTheme("dark");
+	}
+});
 
 test("renders readable 80-column usage, then refreshes and closes without color (#6849)", async () => {
 	vi.stubEnv("NO_COLOR", "");
@@ -54,9 +115,7 @@ test("renders readable 80-column usage, then refreshes and closes without color 
 		terminalRows: () => 24,
 	});
 	try {
-		await vi.waitFor(() =>
-			assert.match(selector.render(80).join("\n"), /OpenAI Codex · Current[\s\S]+Loading usage/),
-		);
+		await vi.waitFor(() => assert.match(selector.render(80).join("\n"), /OpenAI Codex · openai-codex/));
 		loading.resolve({
 			...codex,
 			status: "ready",
@@ -77,7 +136,7 @@ test("renders readable 80-column usage, then refreshes and closes without color 
 				assert.match(text, /█{12}\s+100% used/);
 				assert.match(text, /Resets in 2 h 14 min ·\s+\p{L}+/u);
 				assert.match(text, /Reset credits: 0 available/);
-				assert.match(text, /API key: billed per token\./);
+				assert.doesNotMatch(text, /OpenAI \(API key\)|API key: billed per token\./);
 			}
 		});
 		selector.handleInput("r");
@@ -110,7 +169,7 @@ test.each([
 		{ label: "Provider limit", usedPercent: 41, durationSeconds: null, resetsAt: null },
 		/Provider limit\s+/,
 	],
-	["no windows", undefined, /No usage windows reported\./],
+	["no windows", undefined, /Not available/],
 ] satisfies Array<[string, UsageWindow | undefined, RegExp]>)(
 	"displays %s without placeholder bars (#6849)",
 	async (_case, window, label) => {
@@ -127,7 +186,7 @@ test.each([
 		});
 		try {
 			await vi.waitFor(() => {
-				const output = view.render(80).join("\n");
+				const output = stripTerminalSequences(view.render(80).join("\n"));
 				assert.match(output, label);
 				assert.equal(output.match(/% used/g)?.length ?? 0, window ? 1 : 0);
 			});
@@ -136,6 +195,107 @@ test.each([
 		}
 	},
 );
+
+test.each(["needs_profile_scope", "api_key"] as const)(
+	"shows a plain unavailable status when %s prevents usage (#6849)",
+	async (reason) => {
+		initTheme("dark");
+		const view = new UsageSelector({
+			list: async () => [
+				{
+					provider: "anthropic-2",
+					name: "Anthropic account 2",
+					current: true,
+					status: "unavailable",
+					reason,
+					message: "Non-interactive report detail",
+				},
+			],
+			load: async () => {
+				throw new Error("no endpoint for this account");
+			},
+			requestRender() {},
+			close() {},
+			terminalRows: () => 24,
+		});
+		try {
+			await vi.waitFor(() =>
+				assert.equal(
+					panelText(view),
+					"Subscription usage\n\n  Anthropic account 2 · anthropic-2\n  Not available\n\n  Esc close  r refresh",
+				),
+			);
+		} finally {
+			view.dispose();
+		}
+	},
+);
+
+test("mouse wheel and arrow keys scroll only overflowing account usage (#6849)", async () => {
+	initTheme("dark");
+	let terminalRows = 24;
+	const view = new UsageSelector({
+		list: async () => [
+			{
+				provider: "anthropic",
+				name: "Anthropic",
+				current: true,
+				status: "ready",
+				source: "live",
+				windows: ["First", "Second", "Third"].map((label) => ({
+					label,
+					usedPercent: 50,
+					durationSeconds: null,
+					resetsAt: null,
+				})),
+			},
+		],
+		load: async () => {
+			throw new Error("the report was already loaded");
+		},
+		requestRender() {},
+		close() {},
+		terminalRows: () => terminalRows,
+	});
+	const wheel: TuiMouseEvent = {
+		type: "wheel",
+		button: "none",
+		x: 3,
+		y: 3,
+		screenX: 3,
+		screenY: 3,
+		width: 80,
+		height: 10,
+		shift: false,
+		alt: false,
+		ctrl: false,
+		wheelDelta: 1,
+	};
+	const render = () => stripTerminalSequences(view.render(80).join("\n"));
+	try {
+		await vi.waitFor(() => assert.match(render(), /Third/));
+		const fit = render();
+		assert.doesNotMatch(fit, /↑ ↓ scroll/);
+		assert.deepEqual(view.handleMouse(wheel), { handled: true, render: false });
+		assert.deepEqual(view.handleMouse({ ...wheel, wheelDelta: -1 }), { handled: true, render: false });
+		assert.equal(render(), fit);
+		terminalRows = 12;
+		const top = render();
+		assert.match(top, /↑ ↓ scroll/);
+		assert.doesNotMatch(top, /Third/);
+		assert.deepEqual(view.handleMouse(wheel), { handled: true, render: true });
+		const bottom = render();
+		assert.match(bottom, /Third/);
+		assert.deepEqual(view.handleMouse({ ...wheel, wheelDelta: -1 }), { handled: true, render: true });
+		assert.equal(render(), top);
+		view.handleInput("\x1b[B");
+		assert.equal(render(), bottom);
+		view.handleInput("\x1b[A");
+		assert.equal(render(), top);
+	} finally {
+		view.dispose();
+	}
+});
 
 test("invalid usage window lengths stay unknown in the overlay, CLI JSON, RPC, and SDK (#6849)", async () => {
 	const kimiEndpoint = "https://api.kimi.com/coding/v1/usages";
@@ -231,13 +391,18 @@ test("invalid usage window lengths stay unknown in the overlay, CLI JSON, RPC, a
 			assertWindows({
 				accounts: await Promise.all(accounts.map((provider) => runtime.loadAccountUsage(provider, true))),
 			});
-			chat.press("/usage");
-			chat.press("\r");
-			const screen = (await chat.settled(visible)).join("\n");
-			assert.match(screen, /Primary.*50% used/);
-			assert.doesNotMatch(screen, /Infinity|NaN|\(\d+ (?:d|h|min|s)\)/);
-			chat.press(ESCAPE);
-			await vi.waitFor(async () => assert.doesNotMatch((await chat.screen()).join("\n"), /Subscription usage/));
+			for (const [selected, figures] of [
+				[model, /Primary.*50% used/],
+				[getFixtureModel("kimi-coding", "kimi-for-coding"), visible],
+			] as const) {
+				await engine.session.setModel(selected);
+				chat.press("/usage");
+				chat.press("\r");
+				const screen = (await chat.settled(figures)).join("\n");
+				assert.doesNotMatch(screen, /Infinity|NaN|\(\d+ (?:d|h|min|s)\)/);
+				chat.press(ESCAPE);
+				await vi.waitFor(async () => assert.doesNotMatch((await chat.screen()).join("\n"), /Subscription usage/));
+			}
 
 			// Passive Codex observations are process-local. Record a real SDK stream in the CLI process before reading them.
 			const preload = `${NODE_TS_SOURCE_HOOK}
@@ -273,6 +438,50 @@ test("invalid usage window lengths stay unknown in the overlay, CLI JSON, RPC, a
 	}
 });
 
+test("fills an open /usage panel when headers arrive without making a new provider check (#6849)", async () => {
+	const chat = await startMainChat("isolated");
+	assert(chat.pair);
+	const { engine, engineMessage } = chat.pair;
+	const stopObserving = onSubscriptionUsageObserved((provider) =>
+		engineMessage({ type: "engine_usage_observed", provider }),
+	);
+	const fetch = globalThis.fetch;
+	const usageRequests = vi.fn();
+	const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+		if (String(input) !== "https://api.anthropic.com/api/oauth/usage") return fetch(input, init);
+		usageRequests();
+		return Promise.resolve(new Response(null, { status: 403 }));
+	});
+	try {
+		delete process.env.ATOMIC_OFFLINE;
+		const model = getFixtureModel("anthropic", "claude-sonnet-4-6");
+		const access = "observed-claude-credential";
+		await engine.session.modelRuntime.saveCredential(
+			"anthropic",
+			{
+				type: "oauth",
+				access,
+				refresh: "fixture-refresh",
+				expires: Date.now() + 3_600_000,
+				scopes: ["user:inference"],
+			},
+			{ refreshCatalog: false },
+		);
+		await engine.session.setModel(model);
+		chat.press("/usage");
+		chat.press("\r");
+		assert.doesNotMatch((await chat.settled(/Not available/)).join("\n"), /% used|setup token|user:profile/);
+		observeSubscriptionUsage(model, { apiKey: access }, { "anthropic-ratelimit-unified-7d-utilization": "0.37" });
+		const screen = (await chat.settled(/37% used/)).join("\n");
+		assert.doesNotMatch(screen, /Not available|recent response|setup token|user:profile/);
+		assert.equal(usageRequests.mock.calls.length, 0);
+	} finally {
+		stopObserving();
+		fetchSpy.mockRestore();
+		await chat.stop();
+	}
+});
+
 test("the isolated engine finishes a turn while /usage is waiting for a provider (#6849)", async () => {
 	const chat = await startMainChat("isolated");
 	const waiting = Promise.withResolvers<void>();
@@ -298,17 +507,22 @@ test("the isolated engine finishes a turn while /usage is waiting for a provider
 			},
 			{ refreshCatalog: false },
 		);
+		const session = chat.pair.engine.session;
+		const streamingModel = session.model;
+		assert(streamingModel);
 		chat.press("show the stream");
 		chat.press("\r");
 		await chat.gate.entered.promise;
+		await session.setModel(getFixtureModel("openai-codex", "gpt-6.2-sol"));
 		chat.press("/usage");
 		chat.press("\r");
 		await waiting.promise;
-		const loading = (await chat.settled(/Loading usage/)).join("\n");
+		const loading = (await chat.settled(/OpenAI Codex · openai-codex/)).join("\n");
 		assert.match(loading, /Subscription usage/);
+		await session.setModel(streamingModel);
 		chat.gate.release.resolve();
 		const streaming = (await chat.settled(/answer 2/)).join("\n");
-		assert.match(streaming, /Loading usage/);
+		assert.match(streaming, /OpenAI Codex · openai-codex/);
 		chat.press(ESCAPE);
 		await vi.waitFor(async () => {
 			const text = (await chat.screen()).join("\n");

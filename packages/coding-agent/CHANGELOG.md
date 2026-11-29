@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `/usage` shows only the selected account, fills in figures as they arrive, and supports mouse-wheel scrolling when needed ([#6849](https://github.com/bastani-inc/atomic/issues/6849)).
+
 ## [0.10.19] - 2026-11-28
 
 Atomic makes subscription limits easier to check, native installs easier to update or roll back, and edits and model replies more reliable.

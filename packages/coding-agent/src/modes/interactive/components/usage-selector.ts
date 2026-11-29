@@ -3,11 +3,13 @@ import {
 	matchesKey,
 	replaceControlCharacters,
 	stripTerminalSequences,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
 	truncateToWidth,
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@bastani/atomic-tui";
-import { type AccountUsage, type UsageRow, usageReason } from "../../../core/subscription-usage.js";
+import type { AccountUsage, UsageRow } from "../../../core/subscription-usage.js";
 import type { UsageWindow } from "../../../core/subscription-usage-endpoints.js";
 import {
 	usageExtras,
@@ -20,10 +22,25 @@ import { DynamicBorder } from "./dynamic-border.ts";
 
 interface UsageSelectorOptions {
 	list(): Promise<UsageRow[]>;
-	load(provider: string, refresh: boolean): Promise<AccountUsage>;
+	load(provider: string, refresh: boolean, observedOnly?: boolean): Promise<AccountUsage>;
 	requestRender(): void;
 	close(): void;
 	terminalRows(): number;
+}
+
+function hasUsage(row: UsageRow | undefined): row is Extract<AccountUsage, { status: "ready" }> {
+	return (
+		row?.status === "ready" &&
+		Boolean(
+			row.windows.length ||
+				row.rateLimits?.length ||
+				row.resetCredits !== undefined ||
+				row.credits ||
+				row.extraUsage ||
+				row.creditCap ||
+				row.unlimitedWindows?.length,
+		)
+	);
 }
 
 function safeLabel(text: string): string {
@@ -56,9 +73,9 @@ function windowLines(window: UsageWindow, width: number, labelWidth: number, now
 }
 
 export class UsageSelector implements Component {
-	private rows: UsageRow[] | undefined;
+	private row: UsageRow | undefined;
 	private loading = false;
-	private listFailed = false;
+	private pendingObservation: string | undefined;
 	private revision = 0;
 	private offset = 0;
 	private maxOffset = 0;
@@ -79,33 +96,23 @@ export class UsageSelector implements Component {
 	private async reload(refresh: boolean): Promise<void> {
 		const revision = ++this.revision;
 		this.loading = true;
-		this.listFailed = false;
+		this.pendingObservation = undefined;
 		this.offset = 0;
-		this.rows = undefined;
+		this.row = undefined;
 		this.options.requestRender();
 		try {
-			const rows = await this.options.list();
+			const row = (await this.options.list()).find((account) => account.current);
 			if (revision !== this.revision) return;
-			this.rows = rows;
+			this.row = row;
+			const observed = this.pendingObservation;
+			this.pendingObservation = undefined;
+			if (row && observed) this.observed(observed);
+			if (row?.status !== "loading") return;
 			this.options.requestRender();
-			await Promise.all(
-				rows.map(async (row, index) => {
-					if (row.status !== "loading") return;
-					const result = await this.options.load(row.provider, refresh).catch(
-						(): AccountUsage => ({
-							...row,
-							status: "failed",
-							reason: "request_failed",
-							message: usageReason.request_failed,
-						}),
-					);
-					if (revision !== this.revision) return;
-					rows[index] = result;
-					this.options.requestRender();
-				}),
-			);
+			const result = await this.options.load(row.provider, refresh);
+			if (revision === this.revision && (hasUsage(result) || !hasUsage(this.row))) this.row = result;
 		} catch {
-			if (revision === this.revision) this.listFailed = true;
+			// Keep the account visible even if the provider cannot supply usage.
 		} finally {
 			if (revision === this.revision) {
 				this.loading = false;
@@ -114,11 +121,41 @@ export class UsageSelector implements Component {
 		}
 	}
 
+	observed(provider: string): void {
+		const row = this.row;
+		if (!row) {
+			if (this.loading) this.pendingObservation = provider;
+			return;
+		}
+		if (row.provider !== provider || (hasUsage(row) && row.source === "live")) return;
+		const revision = this.revision;
+		void this.options.load(provider, false, true).then(
+			(result) => {
+				if (revision !== this.revision || !hasUsage(result) || (hasUsage(this.row) && this.row.source === "live"))
+					return;
+				this.row = result;
+				this.options.requestRender();
+			},
+			() => {},
+		);
+	}
+
+	private scroll(delta: number): boolean {
+		const before = this.offset;
+		this.offset = Math.max(0, Math.min(this.maxOffset, before + delta));
+		return this.offset !== before;
+	}
+
+	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (event.type !== "wheel" || !event.wheelDelta) return undefined;
+		return { handled: true, render: this.scroll(Math.sign(event.wheelDelta)) };
+	}
+
 	handleInput(data: string): void {
 		if (matchesKey(data, "escape")) this.options.close();
 		else if (matchesKey(data, "r") && !this.loading) void this.reload(true);
-		else if (matchesKey(data, "up")) this.offset = Math.max(0, this.offset - 1);
-		else if (matchesKey(data, "down")) this.offset = Math.min(this.maxOffset, this.offset + 1);
+		else if (matchesKey(data, "up")) this.scroll(-1);
+		else if (matchesKey(data, "down")) this.scroll(1);
 	}
 
 	render(width: number): string[] {
@@ -127,34 +164,18 @@ export class UsageSelector implements Component {
 		const body: string[] = [];
 		const now = Date.now();
 		const add = (value: string) => body.push(...wrapTextWithAnsi(value, inner));
-		if (this.listFailed) add(theme.fg("error", "Could not read signed-in accounts."));
-		else if (!this.rows) add(theme.fg("muted", "Reading signed-in accounts…"));
-		else if (!this.rows.length) add(theme.fg("muted", "No signed-in accounts. Use /login to connect one."));
-		else {
-			const labelWidth = Math.min(
-				18,
-				Math.max(
-					0,
-					...this.rows.flatMap((row) =>
-						row.status === "ready" ? row.windows.map((window) => usageWindowLabel(window).length) : [],
-					),
-				),
-			);
-			for (const [index, row] of this.rows.entries()) {
-				if (index) body.push("");
-				const name = safeLabel(row.name);
-				const id = row.provider === row.name ? "" : theme.fg("muted", ` · ${safeLabel(row.provider)}`);
-				const current = row.current ? theme.fg("accent", " · Current") : "";
-				add(`${theme.bold(name)}${current}${id}`);
-				if (row.status === "loading") add(theme.fg("muted", "Loading usage…"));
-				else if (row.status === "ready") {
-					if (row.source === "recent_response") add(theme.fg("muted", `From a recent response. ${row.message}`));
-					if (row.source === "last_request") add(theme.fg("muted", usageObservationLabel(row)));
-					for (const window of row.windows) body.push(...windowLines(window, inner, labelWidth, now));
-					for (const extra of usageExtras(row, now)) add(theme.fg("muted", extra));
-				} else add(theme.fg(row.status === "failed" ? "error" : "muted", row.message));
-			}
+		const row = this.row;
+		if (row) {
+			const id = row.provider === row.name ? "" : theme.fg("muted", ` · ${safeLabel(row.provider)}`);
+			add(`${theme.bold(safeLabel(row.name))}${id}`);
 		}
+		if (hasUsage(row)) {
+			const labelWidth = Math.min(18, Math.max(0, ...row.windows.map((window) => usageWindowLabel(window).length)));
+			if (row.source === "last_request" && row.rateLimits?.length)
+				add(theme.fg("muted", usageObservationLabel(row)));
+			for (const window of row.windows) body.push(...windowLines(window, inner, labelWidth, now));
+			for (const extra of usageExtras(row, now)) add(theme.fg("muted", extra));
+		} else if (row || !this.loading) add(theme.fg("muted", "Not available"));
 		const capacity = Math.max(1, Math.min(18, this.options.terminalRows() - 9));
 		this.maxOffset = Math.max(0, body.length - capacity);
 		this.offset = Math.min(this.offset, this.maxOffset);

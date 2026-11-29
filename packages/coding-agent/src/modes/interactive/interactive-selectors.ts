@@ -1,4 +1,5 @@
 import { listUsageAccounts, loadAccountUsage } from "../../core/subscription-usage.js";
+import { onSubscriptionUsageObserved } from "../../core/subscription-usage-observations.js";
 import { onInteractiveEngineProjectTrustChanged } from "../interactive-engine/extension-ui-bridge.ts";
 import { IsolatedInteractiveRuntime } from "../interactive-engine/isolated-runtime.js";
 import type { SettingsCallbacks, SettingsConfig } from "./components/settings-selector-types.ts";
@@ -60,11 +61,12 @@ InteractiveModeBase.prototype.showUsageSelector = function (this: InteractiveMod
 				await this.ensureDeferredStartupComplete();
 				return listUsageAccounts(this.session.modelRuntime, this.session.model?.provider);
 			},
-			load: (provider, refresh) =>
+			load: (provider, refresh, observedOnly) =>
 				runtime instanceof IsolatedInteractiveRuntime
-					? runtime.loadAccountUsage(provider, refresh)
+					? runtime.loadAccountUsage(provider, refresh, observedOnly)
 					: loadAccountUsage(this.session.modelRuntime, provider, this.session.model?.provider, {
 							maxAgeMs: refresh ? 0 : undefined,
+							observedOnly,
 						}),
 			requestRender: () => this.ui.requestRender(),
 			close: () => {
@@ -73,7 +75,22 @@ InteractiveModeBase.prototype.showUsageSelector = function (this: InteractiveMod
 			},
 			terminalRows: () => this.ui.terminal.rows,
 		});
-		return { component, focus: component, dispose: () => component.dispose() };
+		const unsubscribe =
+			runtime instanceof IsolatedInteractiveRuntime
+				? runtime.onEngineMessage((message) => {
+						if (message.type === "engine_usage_observed") component.observed(message.provider);
+					})
+				: onSubscriptionUsageObserved((provider) => {
+						if (provider === this.session.model?.provider) component.observed(provider);
+					});
+		return {
+			component,
+			focus: component,
+			dispose: () => {
+				unsubscribe();
+				component.dispose();
+			},
+		};
 	});
 };
 

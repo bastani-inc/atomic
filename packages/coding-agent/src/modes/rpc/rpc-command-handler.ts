@@ -342,6 +342,15 @@ export function createRpcCommandHandler({
 							accounts: await usage.listUsageAccounts(modelRuntime, model?.provider),
 						});
 					}
+					if (typeof command.provider === "string" && command.observedOnly === true) {
+						const account = await usage.loadAccountUsage(
+							modelRuntime,
+							normalizeProviderId(command.provider),
+							model?.provider,
+							{ observedOnly: true },
+						);
+						return createRpcSuccessResponse(id, command.type, { accounts: [account] });
+					}
 					const report = await usage.loadSubscriptionUsage(modelRuntime, model?.provider, {
 						accounts: typeof command.provider === "string" ? [command.provider] : undefined,
 						maxAgeMs: command.refresh === true ? 0 : undefined,

@@ -545,8 +545,16 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 	listUsageAccounts(): Promise<UsageRow[]> {
 		return this.client.listUsageAccounts();
 	}
-	async loadAccountUsage(provider: string, refresh: boolean): Promise<AccountUsage> {
-		const [usage] = await this.client.getUsage(provider, refresh);
+	async loadAccountUsage(provider: string, refresh: boolean, observedOnly = false): Promise<AccountUsage> {
+		const [usage] = observedOnly
+			? (
+					await this.client.requestInternal<{ accounts: AccountUsage[] }>({
+						type: "get_usage",
+						provider,
+						observedOnly: true,
+					})
+				).accounts
+			: await this.client.getUsage(provider, refresh);
 		if (!usage) throw new Error("Could not read subscription usage.");
 		return usage;
 	}

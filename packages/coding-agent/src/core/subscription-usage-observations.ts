@@ -14,6 +14,16 @@ const OBSERVATION_AGE_MS = 15 * 60_000;
 const observations = new Map<string, { windows: UsageWindow[]; expires: number }>();
 
 const directObservations = new Map<string, { key: string; observedAt: number; details: UsageDetails }>();
+const listeners = new Set<(provider: string) => void>();
+
+export function onSubscriptionUsageObserved(listener: (provider: string) => void): () => void {
+	listeners.add(listener);
+	return () => listeners.delete(listener);
+}
+
+function publishObservation(provider: string): void {
+	for (const listener of listeners) listener(provider);
+}
 
 export function subscriptionCredentialKey(provider: SubscriptionProvider | "openai-direct", token: string): string {
 	return createHash("sha256").update(`${provider}\0${token}`).digest("hex");
@@ -52,6 +62,7 @@ export function observeSubscriptionUsage(
 	const now = Date.now();
 	for (const [key, entry] of observations) if (entry.expires <= now) observations.delete(key);
 	observations.set(subscriptionCredentialKey(provider, token), { windows, expires: now + OBSERVATION_AGE_MS });
+	publishObservation(model.provider);
 }
 
 /** The direct API grant has no usage endpoint. Keep only the normalized figures from model calls we already made. */
@@ -75,12 +86,15 @@ export function openAiDirectUsageObserver(model: Model<Api>, auth: Pick<StreamOp
 					observedAt,
 					details: { windows, ...(rateLimits.length ? { rateLimits } : {}) },
 				});
+				publishObservation(model.provider);
 			}
 		},
 		streamEvent(event: unknown): void {
 			const windows = usageWindowsFromCodexEvent(event);
-			if (windows.length)
+			if (windows.length) {
 				directObservations.set(model.provider, { key, observedAt: Date.now(), details: { windows } });
+				publishObservation(model.provider);
+			}
 		},
 	};
 }
