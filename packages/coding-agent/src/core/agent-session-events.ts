@@ -822,6 +822,10 @@ export function subscribe(
 	const listener = listenerOrSource;
 	// Keep dispatch's current array stable when a one-shot subscriber removes itself mid-event.
 	this._eventListeners = [...this._eventListeners, listener];
+	const warning = this.sessionManager.getHistoryWarning();
+	if (warning !== undefined) listener(warning);
+	const repaired = this.sessionManager.getImportRepairs();
+	if (repaired.length > 0) listener({ type: "session_history_repaired", repaired });
 
 	// Return unsubscribe function for this specific listener
 	return () => {

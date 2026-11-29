@@ -17,6 +17,7 @@ import {
 	worktreeRestoreNotices,
 } from "../../core/session-worktree-snapshots.ts";
 import { parseSlashCommand } from "../../core/slash-commands.js";
+import { describeSessionParentRepairs, type SessionParentRepair } from "../../core/storage/session/parent-links.js";
 import { formatToolStatus, type ToolStatusReport } from "../../core/tool-status.js";
 import { isGitUnavailableError, isWorkspaceError } from "../../core/worktree-snapshot/errors.ts";
 import { createChildProcessEnvironment } from "../../utils/child-process.ts";
@@ -210,13 +211,15 @@ InteractiveModeBase.prototype.handleImportCommand = async function (
 	}
 
 	const importStartedAt = new Date().toISOString();
-	const finishSuccessfulImport = () => {
+	const finishSuccessfulImport = (repaired: readonly SessionParentRepair[] = []) => {
 		this.renderCurrentSessionState();
 		if (this.firstRunNoticeVisible) {
 			this.clearFirstRunOnboardingUi();
 		}
 		this.showStatus(`Session imported from: ${inputPath}`);
+		const summary = describeSessionParentRepairs(repaired);
 		showSessionNotices(this, [
+			...(summary === undefined ? [] : [{ type: "info" as const, message: summary }]),
 			...worktreeRestoreNotices(this.sessionManager, importStartedAt),
 			...this.runtimeHost.takeResumeNotices(),
 		]);
@@ -231,7 +234,7 @@ InteractiveModeBase.prototype.handleImportCommand = async function (
 			this.showStatus("Import cancelled");
 			return;
 		}
-		finishSuccessfulImport();
+		finishSuccessfulImport(result.repaired);
 	} catch (error: unknown) {
 		if (error instanceof MissingSessionCwdError) {
 			switch (await this.promptForMissingSessionCwd(error)) {
@@ -243,7 +246,7 @@ InteractiveModeBase.prototype.handleImportCommand = async function (
 						this.showStatus("Import cancelled");
 						return;
 					}
-					finishSuccessfulImport();
+					finishSuccessfulImport(result.repaired);
 					return;
 				}
 				case "fork": {

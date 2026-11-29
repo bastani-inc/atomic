@@ -2,6 +2,7 @@ import { CompactionError, serializeCompactionError } from "../../core/compaction
 import { DebugError, serializeDebugError } from "../../core/debug-errors.ts";
 import { CredentialSynchronizationError } from "../../core/model-runtime.js";
 import { isMissingSessionCwdError, serializeMissingSessionCwdError } from "../../core/session-cwd.ts";
+import { SessionDuplicateEntryError, SessionInvalidParentError } from "../../core/storage/session/parent-links.js";
 import type { RpcCommand, RpcExtensionUIRequest, RpcResponse, RpcShutdownErrorEvent } from "./rpc-types.ts";
 
 export type RpcOutputRecord = RpcResponse | RpcExtensionUIRequest | object;
@@ -55,6 +56,29 @@ export function createRpcErrorResponse(
 			error: message,
 			errorCode: "debug_error",
 			errorDetails: serializeDebugError(cause),
+		};
+	}
+	if (cause instanceof SessionInvalidParentError) {
+		const { entryId, parentId, reason } = cause;
+		return {
+			id,
+			type: "response",
+			command,
+			success: false,
+			error: message,
+			errorCode: "damaged_parent_link",
+			errorDetails: { entryId, parentId, reason },
+		};
+	}
+	if (cause instanceof SessionDuplicateEntryError) {
+		return {
+			id,
+			type: "response",
+			command,
+			success: false,
+			error: message,
+			errorCode: "duplicate_history_entry",
+			errorDetails: { entryId: cause.entryId },
 		};
 	}
 	if (isMissingSessionCwdError(cause)) {

@@ -88,6 +88,33 @@ async function runtimeWithCompactedSessions(ids: readonly string[]) {
 
 const ids = (entries: readonly SessionEntry[]) => entries.map((entry) => entry.id);
 
+test("SDK and RPC report the same automatic import repairs (#6868)", async () => {
+	const runtime = await runtimeWithCompactedSessions([]);
+	const cwd = runtime.session.sessionManager.getCwd();
+	const file = (id: string) => {
+		const path = join(cwd, `${id}.jsonl`);
+		const header = { type: "session", version: 4, id, cwd, createdAt: stamp };
+		writeFileSync(
+			path,
+			`${[header, user("child", "parent"), user("parent", "child")].map((row) => JSON.stringify(row)).join("\n")}\n`,
+		);
+		return path;
+	};
+	assert.deepEqual((await runtime.importFromJsonl(file("sdk"))).repaired, [
+		{ sessionId: "sdk", entryId: "child", parentId: "parent" },
+	]);
+	const handle = createRpcCommandHandler({
+		runtimeHost: runtime,
+		getSession: () => runtime.session,
+		rebindSession: async () => {},
+		output: () => {},
+	});
+	const response = await handle({ type: "import_session", inputPath: file("rpc") });
+	assert.ok(response?.success && response.command === "import_session");
+	assert.deepEqual(response.data.repaired, [{ sessionId: "rpc", entryId: "child", parentId: "parent" }]);
+	assert.equal((await runtime.session.sessionManager.readEntry("child"))?.parentId, null);
+});
+
 test("runtime.switchSession and rehydrate always keep the window, with history available on demand (#5554)", async () => {
 	const runtime = await runtimeWithCompactedSessions(["switched", "tail-switched", "woken", "tail-woken"]);
 

@@ -17,6 +17,7 @@ import { SessionExistsError } from "./errors.js";
 import { encodedForkRow } from "./fork-row-bytes.js";
 import { foldForkRow } from "./fork-row-index.js";
 import { FORK_STAGING_CLEANUP_ROWS, FORK_STAGING_LEASE_KIND as LEASE } from "./fork-staging-maintenance.js";
+import { SessionParentIndex, validateSessionParentWrites } from "./parent-links.js";
 import { foldSessionResume, type SessionResumeIndex } from "./session-resume.js";
 import { applySessionSummaryEntries, type SessionSummaryState } from "./session-summary.js";
 import type {
@@ -724,6 +725,7 @@ async function stageAndPublish(
 		const hashes = new Set<string>(sourceBlobs ? source.hashes : []);
 		let summary = applySessionSummaryEntries(undefined, []).state;
 		let index = foldSessionResume(undefined, []);
+		const parents = new SessionParentIndex();
 		let seq = 0;
 		let chunkedEntries = 0;
 		let entryChunkRows = 0;
@@ -732,6 +734,8 @@ async function stageAndPublish(
 			// The stream is suspended here: no source read runs until the next row is asked for.
 			const at = seq + 1;
 			let entry = row.entry;
+			validateSessionParentWrites([entry], seq, (id) => parents.positions.get(id), parents.detached);
+			parents.note(entry, at);
 			let staged: StagedRow | undefined;
 			if (row.reference === undefined) {
 				validateSessionEntries([entry]);

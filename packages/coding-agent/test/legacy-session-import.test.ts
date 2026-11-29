@@ -322,6 +322,51 @@ describe("legacy JSONL sessions in the default store", () => {
 		}
 	}
 
+	it("refuses a bad append without converting the legacy file (#6868)", async () => {
+		const path = writeLegacy(fixtures.v4);
+		const before = readFileSync(path, "utf8");
+		await withDefaultStore(async (store) => {
+			await assert.rejects(
+				store.append(
+					ids.v4,
+					[
+						{
+							type: "custom",
+							customType: "test",
+							id: "bad",
+							parentId: "bad",
+							timestamp: fixtures.v4.createdAt,
+						},
+					],
+					{ expectSeq: fixtures.v4.lines(cwd).length - 1 },
+				),
+				/own parent/,
+			);
+			assert.deepEqual(convertedIds(), []);
+			assert.equal(readFileSync(path, "utf8"), before);
+		});
+	});
+
+	it("opens a legacy file with broken links without moving the damage into SQLite (#6868)", async () => {
+		const path = writeLegacy({
+			...fixtures.v4,
+			lines: (cwd) => {
+				const lines = fixtures.v4.lines(cwd);
+				lines[1]!.parentId = lines[2]!.id!;
+				return lines;
+			},
+		});
+		const before = readFileSync(path, "utf8");
+		const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+		await withDefaultStore(async (store) => {
+			const manager = await SessionManager.open(store, ids.v4);
+			assert.equal(manager.getHistoryWarning()?.code, "damaged_parent_links");
+			assert.equal(warning.mock.calls.length, 1);
+			assert.deepEqual(convertedIds(), []);
+			assert.equal(readFileSync(path, "utf8"), before);
+		});
+	});
+
 	it("lists sessions of every legacy format for /resume, newest first", async () => {
 		writeAllFormats();
 

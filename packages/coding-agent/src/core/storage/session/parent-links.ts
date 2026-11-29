@@ -1,4 +1,159 @@
+import type { SessionEntry } from "../../session-manager-types.js";
+import { TOOL_OUTPUT_ENTRY_TYPE } from "../../session-tool-output.js";
+
 type EntryLink = { readonly id: string; readonly parentId: string | null };
+
+export class SessionInvalidParentError extends Error {
+	readonly entryId: string;
+	readonly parentId: string;
+	readonly reason: "self" | "later" | "absent";
+
+	constructor(entryId: string, parentId: string, reason: SessionInvalidParentError["reason"]) {
+		const explanation =
+			reason === "self"
+				? "an entry cannot be its own parent"
+				: reason === "later"
+					? "the parent was recorded later"
+					: "no entry with this ID exists in the session";
+		super(
+			`Damaged history link on entry ${JSON.stringify(entryId)}: parent ${JSON.stringify(parentId)}; ${explanation}.`,
+		);
+		this.name = "SessionInvalidParentError";
+		this.entryId = entryId;
+		this.parentId = parentId;
+		this.reason = reason;
+	}
+}
+
+/** A trimmed fork may copy a tool-output receipt but leave its original parent behind. */
+export function isDetachedReceipt(entry: SessionEntry): boolean {
+	if (entry.type !== "custom" || entry.customType !== TOOL_OUTPUT_ENTRY_TYPE) return false;
+	const hash = (entry.data as { hash?: string } | null | undefined)?.hash;
+	return typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash);
+}
+
+export function invalidSessionParent(
+	entry: SessionEntry,
+	position: number,
+	parentPosition: number | undefined,
+): SessionInvalidParentError | undefined {
+	const { id, parentId } = entry;
+	if (parentId === null) return undefined;
+	if (parentId === id) return new SessionInvalidParentError(id, parentId, "self");
+	if (isEarlierSessionEntry(parentPosition, position)) return undefined;
+	if (parentPosition === undefined && isDetachedReceipt(entry)) return undefined;
+	return new SessionInvalidParentError(id, parentId, parentPosition === undefined ? "absent" : "later");
+}
+
+export class SessionDuplicateEntryError extends Error {
+	readonly entryId: string;
+
+	constructor(entryId: string) {
+		super(`Duplicate history entry ID ${JSON.stringify(entryId)} in the same session.`);
+		this.name = "SessionDuplicateEntryError";
+		this.entryId = entryId;
+	}
+}
+
+export interface SessionParentRepair {
+	readonly sessionId: string;
+	readonly entryId: string;
+	readonly parentId: string;
+}
+
+export interface SessionImportResult {
+	readonly cancelled: boolean;
+	readonly repaired?: readonly SessionParentRepair[];
+}
+
+export function describeSessionParentRepairs(repaired: readonly SessionParentRepair[]): string | undefined {
+	if (repaired.length === 0) return undefined;
+	const links = repaired.map(
+		({ sessionId, entryId, parentId }) =>
+			`${JSON.stringify(sessionId)} entry ${JSON.stringify(entryId)} (removed parent ${JSON.stringify(parentId)})`,
+	);
+	return `Repaired ${links.length} broken history ${links.length === 1 ? "link" : "links"}, starting separate branches: ${links.join(", ")}.`;
+}
+
+export function newSessionEntryPositions(entries: readonly SessionEntry[], after = 0): Map<string, number> {
+	const positions = new Map<string, number>();
+	for (const { id } of entries) {
+		if (positions.has(id)) throw new SessionDuplicateEntryError(id);
+		positions.set(id, ++after);
+	}
+	return positions;
+}
+
+const noEntry = (_id: string): number | undefined => undefined;
+const noDetachedParents: ReadonlyMap<string, string> = new Map();
+
+/** Check a batch against its session's recorded cut, returning only the newly reserved IDs. */
+export function validateSessionParentWrites(
+	entries: readonly SessionEntry[],
+	after = 0,
+	seqOf: (id: string) => number | undefined = noEntry,
+	detachedParents: Pick<ReadonlyMap<string, string>, "get"> = noDetachedParents,
+): Map<string, string> | undefined {
+	const positions = newSessionEntryPositions(entries, after);
+	for (const id of positions.keys()) {
+		if (seqOf(id) !== undefined) throw new SessionDuplicateEntryError(id);
+		const detached = detachedParents.get(id);
+		if (detached !== undefined) throw new SessionInvalidParentError(detached, id, "later");
+	}
+	let reserved: Map<string, string> | undefined;
+	for (const [index, entry] of entries.entries()) {
+		const { id, parentId } = entry;
+		if (parentId === null) continue;
+		const parent = positions.get(parentId) ?? seqOf(parentId);
+		const error = invalidSessionParent(entry, after + index + 1, parent);
+		if (error !== undefined) throw error;
+		if (parent === undefined) {
+			reserved ??= new Map();
+			reserved.set(parentId, id);
+		}
+	}
+	return reserved;
+}
+
+/** The facts a file-backed writer needs from the recorded rows, including ones an older client wrote. */
+export class SessionParentIndex {
+	readonly positions = new Map<string, number>();
+	readonly detached = new Map<string, string>();
+
+	constructor(entries: readonly EntryLink[] = []) {
+		for (const [index, entry] of entries.entries()) this.note(entry, index + 1);
+	}
+
+	note({ id, parentId }: EntryLink, seq: number, previous?: ReadonlyMap<string, number>): void {
+		this.detached.delete(id);
+		this.positions.set(id, seq);
+		if (parentId !== null && !this.positions.has(parentId) && !previous?.has(parentId))
+			this.detached.set(parentId, id);
+	}
+}
+
+/** Repair an entire imported history, before writing any part of it. Duplicate IDs cannot be repaired safely. */
+export function prepareImportedSessionParents(
+	sessionId: string,
+	entries: readonly SessionEntry[],
+): { entries: readonly SessionEntry[]; repaired: readonly SessionParentRepair[] } {
+	const positions = newSessionEntryPositions(entries);
+	const repairs: SessionParentRepair[] = [];
+	let repaired: SessionEntry[] | undefined;
+	for (const [index, entry] of entries.entries()) {
+		if (entry.parentId === null) continue;
+		const error = invalidSessionParent(entry, index + 1, positions.get(entry.parentId));
+		if (error === undefined) continue;
+		repaired ??= entries.slice();
+		repaired[index] = { ...entry, parentId: null };
+		repairs.push({ sessionId, entryId: entry.id, parentId: entry.parentId });
+	}
+	return { entries: repaired ?? entries, repaired: repairs };
+}
+
+export function describeAlreadyStoredDamage(entryId: string): string {
+	return `Entry ${JSON.stringify(entryId)} already has the damaged link in this store. Import into a different store to keep the repaired copy.`;
+}
 
 /** Only an entry recorded before its child can be a parent. Zero is the position before the first entry. */
 export function isEarlierSessionEntry(parent: number | undefined, child: number): parent is number {
@@ -77,8 +232,22 @@ export function hasDamagedHistoryLinks(
 	});
 }
 
+export interface SessionHistoryWarning {
+	readonly type: "session_history_warning";
+	readonly code: "damaged_parent_links";
+	readonly sessionId: string;
+	readonly warningMessage: string;
+}
+
+export function damagedHistoryWarning(sessionId: string): SessionHistoryWarning {
+	return {
+		type: "session_history_warning",
+		code: "damaged_parent_links",
+		sessionId,
+		warningMessage: `Session ${sessionId} has damaged history links. Some entries are shown as separate branches.`,
+	};
+}
+
 export function warnDamagedHistoryLinks(sessionId: string): void {
-	process.emitWarning(`Session ${sessionId} has damaged history links. Some entries are shown as separate branches.`, {
-		code: "ATOMIC_SESSION_HISTORY_LINKS",
-	});
+	process.emitWarning(damagedHistoryWarning(sessionId).warningMessage, { code: "ATOMIC_SESSION_HISTORY_LINKS" });
 }

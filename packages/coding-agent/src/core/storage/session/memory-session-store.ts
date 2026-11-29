@@ -22,7 +22,7 @@ import {
 } from "./errors.js";
 import { registerForkScope } from "./fork-store-scope.js";
 import { readSessionHistoryChunks } from "./history-pages.js";
-import { LaterSessionParents } from "./parent-links.js";
+import { LaterSessionParents, newSessionEntryPositions, validateSessionParentWrites } from "./parent-links.js";
 import {
 	childCatalogCut,
 	foldSessionResume,
@@ -122,6 +122,8 @@ interface StoredSession {
 	entries: Uint8Array[];
 	summaryState: SessionSummaryState;
 	lastSeq: number;
+	entryPositions: Map<string, number>;
+	detachedParents: Map<string, string>;
 	/** The directory its file is in, from the first release that wrote one. */
 	directory: SessionHistoryDirectory | undefined;
 	/** Its file's number in `directory`; each release that writes gives it a new file. */
@@ -402,6 +404,8 @@ export class MemorySessionStore implements SessionStore {
 			const blobs = new Map<string, Uint8Array>();
 			const remainingBlobs = new Set<string>();
 			for await (const row of entries.read(source.store, async (id) => (await lookup(id)) !== undefined)) {
+				const parents = this.validateParents(record, [row.entry]);
+				this.noteParents(record, [row.entry], parents);
 				const encoded = await encodedForkRow(source.store, row);
 				const bytes = new Uint8Array(encoded.size);
 				let at = 0;
@@ -497,12 +501,32 @@ export class MemorySessionStore implements SessionStore {
 		const record = this.forWrite(sessionId, options);
 		validateSessionEntries(entries);
 		if (entries.length === 0) return { lastSeq: record.lastSeq };
+		const parents = this.validateParents(record, entries);
 		const index = this.appendedIndex(record, entries);
 		const encoded = this.encodeEntries(entries);
+		this.noteParents(record, entries, parents);
 		this.appendEncoded(record, encoded);
 		record.index = index;
 		record.summaryState = applySessionSummaryEntries(record.summaryState, entries).state;
 		return { lastSeq: record.lastSeq };
+	}
+
+	private validateParents(record: StoredSession, entries: readonly SessionEntry[]) {
+		return validateSessionParentWrites(
+			entries,
+			record.lastSeq,
+			(id) => record.entryPositions.get(id),
+			record.detachedParents,
+		);
+	}
+
+	private noteParents(
+		record: StoredSession,
+		entries: readonly SessionEntry[],
+		parents: ReadonlyMap<string, string> | undefined,
+	) {
+		for (const [index, { id }] of entries.entries()) record.entryPositions.set(id, record.lastSeq + index + 1);
+		if (parents) for (const [id, child] of parents) record.detachedParents.set(id, child);
 	}
 
 	private appendEncoded(record: StoredSession, encoded: { bytes: Uint8Array; lengths: readonly number[] }) {
@@ -527,6 +551,8 @@ export class MemorySessionStore implements SessionStore {
 		copy.records.set(id, {
 			...record,
 			index: independent ? { ...record.index, epoch: crypto.randomUUID() } : record.index,
+			entryPositions: new Map(record.entryPositions),
+			detachedParents: new Map(record.detachedParents),
 			entries: [...record.entries],
 		});
 		return copy;
@@ -709,7 +735,9 @@ export class MemorySessionStore implements SessionStore {
 			throw new Error("Incomplete unsaved engine history");
 		const page = parseEntries(bytes);
 		if (page.length !== p.lengths.length) throw new Error("Incomplete unsaved engine history");
+		const parents = this.validateParents(r, page);
 		const index = this.appendedIndex(r, page);
+		this.noteParents(r, page, parents);
 		if (r.starts.length !== r.lastSeq) r.starts = r.starts.slice(0, r.lastSeq);
 		r.entries.push(bytes);
 		let pos = r.lastSeq ? r.totalBytes + 1 : 0;
@@ -742,7 +770,9 @@ export class MemorySessionStore implements SessionStore {
 		const result = project.finish();
 		if (at !== size || !result) throw new Error("Incomplete private mirror entry");
 		const entry = result.entry;
+		const parents = this.validateParents(record, [entry]);
 		const index = this.appendedIndex(record, [entry]);
+		this.noteParents(record, [entry], parents);
 		this.appendEncoded(record, { bytes, lengths: [size] });
 		record.index = result.toolCalls
 			? { ...index, totals: { ...index.totals, toolCalls: index.totals.toolCalls + result.toolCalls } }
@@ -1710,6 +1740,7 @@ export class MemorySessionStore implements SessionStore {
 	}
 
 	private encodeSession(header: SessionRecordHeader, entries: readonly SessionEntry[]): StoredSession {
+		const detachedParents = validateSessionParentWrites(entries) ?? new Map<string, string>();
 		const headerBytes = this.encode(() => JSON.stringify(header));
 		const encoded = entries.length === 0 ? undefined : this.encodeEntries(entries);
 		const starts: number[] = [];
@@ -1723,6 +1754,8 @@ export class MemorySessionStore implements SessionStore {
 			entries: encoded === undefined ? [] : [encoded.bytes],
 			summaryState: applySessionSummaryEntries(undefined, entries).state,
 			lastSeq: entries.length,
+			entryPositions: newSessionEntryPositions(entries),
+			detachedParents,
 			directory: undefined,
 			file: 0,
 			spilledBytes: 0,

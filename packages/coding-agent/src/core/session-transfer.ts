@@ -19,7 +19,11 @@ import type { StorageFailureCause } from "./storage/errors.js";
 import { SessionConflictError, SessionExistsError } from "./storage/session/errors.js";
 import { JsonlSessionStore } from "./storage/session/jsonl-session-store.js";
 import { isCurrentSessionHeader, type StoredSessionHeader } from "./storage/session/legacy-format.js";
-import { hasDamagedHistoryLinks, warnDamagedHistoryLinks } from "./storage/session/parent-links.js";
+import {
+	describeAlreadyStoredDamage,
+	prepareImportedSessionParents,
+	type SessionParentRepair,
+} from "./storage/session/parent-links.js";
 import {
 	SESSION_FORMAT_VERSION,
 	type SessionRecordHeader,
@@ -58,6 +62,8 @@ export interface SessionImportReport {
 	readonly updated: readonly string[];
 	/** Sessions the storage already held every entry of. */
 	readonly unchanged: readonly string[];
+	/** Links dropped from exported files before comparing and importing them. */
+	readonly repaired?: readonly SessionParentRepair[];
 }
 
 function storeLocation(store: SessionStore): string {
@@ -127,6 +133,7 @@ export interface ParsedSession {
 	/** The entries without the tool outputs they carried inline, which are in `blobs`. */
 	readonly entries: readonly SessionEntry[];
 	readonly blobs: readonly SessionBlobCopy[];
+	readonly repaired: readonly SessionParentRepair[];
 }
 
 type JsonLine = { readonly [key: string]: string | number | boolean | null | object };
@@ -163,11 +170,17 @@ async function parseSessionFile(source: JsonlSessionStore, { file, lines }: Tran
 	} catch (error) {
 		return fail(undefined, `is not a valid session: ${(error as Error).message}`, error as StorageFailureCause);
 	}
+	let prepared: ReturnType<typeof prepareImportedSessionParents>;
 	try {
-		const { entries, blobs } = takeInlineToolOutput(loaded.entries, loaded.header.id);
+		prepared = prepareImportedSessionParents(loaded.header.id, loaded.entries);
+	} catch (error) {
+		return fail(undefined, (error as Error).message, error as StorageFailureCause);
+	}
+	try {
+		const { entries, blobs } = takeInlineToolOutput(prepared.entries, loaded.header.id);
 		// Checks the snapshot content carried inline against its hashes, writing nothing.
 		await adoptInlineSnapshotBlobs(entries, undefined);
-		return { file, header: loaded.header, entries, blobs };
+		return { file, header: loaded.header, entries, blobs, repaired: prepared.repaired };
 	} catch (error) {
 		return fail(undefined, `carries content that does not match its hash: ${(error as Error).message}`);
 	}
@@ -263,12 +276,23 @@ export async function planSessionImport(
 				`session ${header.id} in ${location} was created at another time; it is a different session with the same ID`,
 			);
 		const shared = Math.min(stored.entries.length, entries.length);
-		for (let index = 0; index < shared; index++)
+		const repairedParents = new Map(session.repaired.map(({ entryId, parentId }) => [entryId, parentId]));
+		for (let index = 0; index < shared; index++) {
+			const storedEntry = stored.entries[index]!;
+			const repaired = entries[index]!;
+			if (
+				storedEntry.id === repaired.id &&
+				storedEntry.type === repaired.type &&
+				storedEntry.parentId !== null &&
+				repairedParents.get(repaired.id) === storedEntry.parentId
+			)
+				fail(index + 2, describeAlreadyStoredDamage(repaired.id));
 			if (!sameEntry(stored.entries[index]!, entries[index]!))
 				fail(
 					index + 2,
 					`entry ${index + 1} differs from entry ${index + 1} of session ${header.id} in ${location}: the session continued differently there`,
 				);
+		}
 		const action = entries.length > stored.entries.length ? "update" : "unchanged";
 		if (action === "update") assertBlobs(store, session);
 		planned.push({ session, action, storedEntries: stored.entries.length, storedSeq: stored.lastSeq });
@@ -350,7 +374,6 @@ export async function applySessionImport(plan: SessionImportPlan): Promise<Sessi
 		}
 		(planned.action === "add" ? report.added : report.updated).push(header.id);
 	}
-	for (const { session } of plan.sessions)
-		if (hasDamagedHistoryLinks(session.entries)) warnDamagedHistoryLinks(session.header.id);
-	return report;
+	const repaired = plan.sessions.flatMap(({ session }) => session.repaired);
+	return { ...report, ...(repaired.length === 0 ? {} : { repaired }) };
 }

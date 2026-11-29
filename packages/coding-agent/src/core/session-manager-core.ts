@@ -102,6 +102,7 @@ import { ChildCatalog } from "./storage/session/child-catalog.js";
 import { validateSessionEntryStructure } from "./storage/session/entry-structure.js";
 import {
 	SessionConflictError,
+	SessionExistsError,
 	SessionFormatVersionError,
 	SessionIdMismatchError,
 	type SessionJsonValue,
@@ -123,9 +124,14 @@ import { bindSessionFile, JsonlSessionStore, withForkFileWindow } from "./storag
 import { SessionKeyDigests } from "./storage/session/key-digests.js";
 import { MemorySessionStore, markPrivateMemorySessionStore } from "./storage/session/memory-session-store.js";
 import {
+	damagedHistoryWarning,
+	describeAlreadyStoredDamage,
 	hasDamagedHistoryLinks,
 	isEarlierSessionEntry,
 	parentIdInEarlierRows,
+	prepareImportedSessionParents,
+	type SessionParentRepair,
+	validateSessionParentWrites,
 	warnDamagedHistoryLinks,
 } from "./storage/session/parent-links.js";
 import {
@@ -478,6 +484,7 @@ export class SessionManager {
 	private leafId: string | null = null;
 	private historyIndex = new SessionHistoryIndex(() => this.entrySeqs);
 	private warnedHistoryLinksFor: string | undefined;
+	private importRepairs: readonly SessionParentRepair[] = [];
 
 	private historyStartSeq = 1;
 	private answerWindowStart = 1;
@@ -562,6 +569,11 @@ export class SessionManager {
 		if (this.warnedHistoryLinksFor === this.sessionId) return;
 		this.warnedHistoryLinksFor = this.sessionId;
 		warnDamagedHistoryLinks(this.sessionId);
+	}
+
+	/** A warning observed while opening the recorded history, available to SDK and RPC clients. */
+	getHistoryWarning() {
+		return this.warnedHistoryLinksFor === this.sessionId ? damagedHistoryWarning(this.sessionId) : undefined;
 	}
 
 	private restoreOpened(opened: OpenedSession, location?: string): void {
@@ -1315,6 +1327,7 @@ export class SessionManager {
 			if (store === this.store) return;
 			const header = this.recordHeader();
 			const entries = await this.compatibilityCopyEntries();
+			validateSessionParentWrites(entries);
 			const hashes = sessionBlobHashes(this.store, entries);
 			assertSessionBlobStore(store, this.sessionId, hashes.length);
 			const result = await store.create(header, entries);
@@ -1371,14 +1384,32 @@ export class SessionManager {
 		return manager;
 	}
 
+	/** History links dropped when this manager imported its session; empty for ordinary opens. */
+	getImportRepairs(): readonly SessionParentRepair[] {
+		return this.importRepairs;
+	}
+
 	async importFromJsonl(inputPath: string, cwdOverride?: string): Promise<SessionManager> {
 		const source = await JsonlSessionStore.open(dirname(resolvePath(inputPath)), {
 			exactDirectory: true,
 			scanExisting: false,
 		});
 		try {
-			const loaded = await source.loadFile(inputPath);
-			const { entries, blobs } = takeInlineToolOutput(loaded.entries, loaded.header.id);
+			const loaded = await source.loadFile(inputPath, { persistUpgrade: false });
+			const prepared = prepareImportedSessionParents(loaded.header.id, loaded.entries);
+			if (prepared.repaired.length > 0 && (await this.store.readHeader(loaded.header.id)) !== undefined) {
+				const stored = await this.store.load(loaded.header.id);
+				const repairs = new Map(prepared.repaired.map(({ entryId, parentId }) => [entryId, parentId]));
+				const blocked = stored.entries.find(
+					(entry, index) =>
+						entry.id === loaded.entries[index]?.id &&
+						entry.type === loaded.entries[index]?.type &&
+						repairs.get(entry.id) === entry.parentId,
+				);
+				if (blocked) throw new Error(describeAlreadyStoredDamage(blocked.id));
+				throw new SessionExistsError(loaded.header.id);
+			}
+			const { entries, blobs } = takeInlineToolOutput(prepared.entries, loaded.header.id);
 			assertSessionBlobStore(this.store, loaded.header.id, blobs.length);
 			const snapshot = {
 				...loaded,
@@ -1392,6 +1423,7 @@ export class SessionManager {
 			manager.restoreOpened(await readStoredSession(this.store, snapshot.header.id, undefined), manager.sessionFile);
 			// An imported session continues one started elsewhere.
 			manager.startedSessionId = undefined;
+			manager.importRepairs = prepared.repaired;
 			return manager;
 		} finally {
 			await source.close();
@@ -3274,6 +3306,7 @@ export class SessionManager {
 		const start = entries[0]?.type === "session" ? 1 : 0;
 		const header = start ? validateSessionFileEntries([entries[0]!], "in-memory session") : this.getHeader()!;
 		const record = this.recordHeader(header);
+		validateSessionParentWrites(entries.slice(start) as SessionEntry[]);
 		const created = await this.store.create(record, []);
 		let seq = 0;
 		for (let i = start; i < entries.length; i += SESSION_HISTORY_PAGE_ENTRIES) {

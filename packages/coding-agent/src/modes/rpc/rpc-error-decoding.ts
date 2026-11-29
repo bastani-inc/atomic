@@ -2,6 +2,7 @@ import { parseSerializedCompactionError, rehydrateCompactionError } from "../../
 import { rehydrateDebugError } from "../../core/debug-errors.ts";
 import { CredentialSynchronizationError } from "../../core/model-runtime.js";
 import { isSerializedMissingSessionCwdError, rehydrateMissingSessionCwdError } from "../../core/session-cwd.ts";
+import { SessionDuplicateEntryError, SessionInvalidParentError } from "../../core/storage/session/parent-links.js";
 import type { RpcResponse } from "./rpc-types.ts";
 
 /**
@@ -23,6 +24,17 @@ export function assertRpcSuccess(response: RpcResponse): void {
 			{ cause: new Error(response.error) },
 		);
 	}
+	if (response.errorCode === "damaged_parent_link" && response.errorDetails) {
+		const { entryId, parentId, reason } = response.errorDetails;
+		if (
+			typeof entryId === "string" &&
+			typeof parentId === "string" &&
+			(reason === "self" || reason === "later" || reason === "absent")
+		)
+			throw new SessionInvalidParentError(entryId, parentId, reason);
+	}
+	if (response.errorCode === "duplicate_history_entry" && typeof response.errorDetails?.entryId === "string")
+		throw new SessionDuplicateEntryError(response.errorDetails.entryId);
 	if (response.errorCode === "missing_session_cwd" && isSerializedMissingSessionCwdError(response.errorDetails)) {
 		throw rehydrateMissingSessionCwdError(response.errorDetails);
 	}

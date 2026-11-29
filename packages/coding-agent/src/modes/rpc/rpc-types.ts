@@ -43,6 +43,11 @@ import type {
 	SessionTreeNode,
 } from "../../core/session-manager.ts";
 import type { SourceInfo } from "../../core/source-info.ts";
+import type {
+	SessionDuplicateEntryError,
+	SessionImportResult,
+	SessionInvalidParentError,
+} from "../../core/storage/session/parent-links.js";
 import type { OversizedSessionEntry, SessionHistoryPage } from "../../core/storage/session/types.js";
 import type { AccountUsage, UsageRow } from "../../core/subscription-usage.js";
 import type { StopAllBackgroundOutcome } from "../../core/tasks/stop-all.ts";
@@ -581,7 +586,7 @@ export type RpcResponse =
 			type: "response";
 			command: "import_session";
 			success: true;
-			data: { cancelled: boolean; notices?: readonly RpcResumeNotice[] };
+			data: SessionImportResult & { notices?: readonly RpcResumeNotice[] };
 	  }
 	| { id?: string; type: "response"; command: "export_html"; success: true; data: { path: string } }
 	| {
@@ -707,6 +712,11 @@ export type RpcErrorDetails =
 	  }
 	| { errorCode: "compaction_error"; errorDetails: SerializedCompactionError }
 	| { errorCode: "debug_error"; errorDetails: SerializedDebugError }
+	| {
+			errorCode: "damaged_parent_link";
+			errorDetails: Pick<SessionInvalidParentError, "entryId" | "parentId" | "reason">;
+	  }
+	| { errorCode: "duplicate_history_entry"; errorDetails: Pick<SessionDuplicateEntryError, "entryId"> }
 	// A resume or import whose session's working directory is gone keeps its typed error, so the host can offer
 	// to continue or fork instead of reporting a failure
 	| { errorCode: "missing_session_cwd"; errorDetails: SerializedMissingSessionCwdError };

@@ -37,7 +37,9 @@ atomic --import <file>           # Import an exported JSONL session into storage
 atomic --export <file> [output]  # Convert an exported .jsonl file on disk to HTML
 ```
 
-If you see “damaged history links” when opening or importing a session, Atomic keeps loading it and shows the disconnected messages on separate branches. Use `/tree` to find those messages. If you need the original conversation order, open a backup from before the damage.
+When you import a file, for example with `atomic --import chat.jsonl`, Atomic fixes broken history links automatically. It keeps the messages, starts a separate branch in `/tree` at each broken link, and tells you what changed. It leaves the source file and any session you already have alone. If two entries in the file have the same ID, Atomic cannot tell them apart and imports nothing; use a clean backup. A damaged session you already have still opens with a warning.
+
+For scripts, `runtime.importFromJsonl("chat.jsonl")` in the SDK and `{"type":"import_session","inputPath":"chat.jsonl"}` in RPC include a `repaired` list when links are dropped. For example, `{"sessionId":"chat","entryId":"43","parentId":"49"}` means entry `43` no longer follows entry `49`. SDK and RPC clients receive `session_history_warning` when opening a saved session with damaged links.
 
 Inside an interactive session, use these slash commands (see [Slash commands](/slash-commands) for the complete list):
 

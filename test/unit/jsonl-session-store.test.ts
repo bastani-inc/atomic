@@ -70,6 +70,8 @@ const entry = {
 	timestamp: header.createdAt,
 	name: " Name ",
 } as const;
+const nextEntry = { ...entry, id: "appended" };
+const lastEntry = { ...entry, id: "last" };
 const LEGACY_ENTRY_CHARS = 2 * 1024 * 1024;
 
 async function withStore(body: (store: JsonlSessionStore, directory: string) => Promise<void>): Promise<void> {
@@ -697,7 +699,7 @@ it("removes a torn line another process left after this store loaded the session
 		await appendFile(path, `${JSON.stringify(foreign)}\n${JSON.stringify({ ...entry, id: "torn" }).slice(0, 20)}`);
 		const warnings = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
 		try {
-			assert.deepEqual(await store.append(header.id, [entry], { expectSeq: 2 }), { lastSeq: 3 });
+			assert.deepEqual(await store.append(header.id, [nextEntry], { expectSeq: 2 }), { lastSeq: 3 });
 			assert.deepEqual(warnings.mock.calls, [
 				[
 					`Ignoring the unfinished last line of ${path}: the write that started it never completed. The next append removes it.`,
@@ -709,9 +711,9 @@ it("removes a torn line another process left after this store loaded the session
 		}
 		assert.equal(
 			await readFile(path, "utf8"),
-			`${acknowledged}${JSON.stringify(foreign)}\n${JSON.stringify(entry)}\n`,
+			`${acknowledged}${JSON.stringify(foreign)}\n${JSON.stringify(nextEntry)}\n`,
 		);
-		assert.deepEqual((await store.load(header.id)).entries, [entry, foreign, entry]);
+		assert.deepEqual((await store.load(header.id)).entries, [entry, foreign, nextEntry]);
 	});
 });
 
@@ -723,8 +725,8 @@ it("keeps a complete record another process appended without a newline (#4993)",
 		await appendFile(path, JSON.stringify(foreign));
 		const warnings = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
 		try {
-			assert.deepEqual(await store.append(header.id, [entry], { expectSeq: 2 }), { lastSeq: 3 });
-			assert.deepEqual((await store.load(header.id)).entries, [entry, foreign, entry]);
+			assert.deepEqual(await store.append(header.id, [nextEntry], { expectSeq: 2 }), { lastSeq: 3 });
+			assert.deepEqual((await store.load(header.id)).entries, [entry, foreign, nextEntry]);
 			assert.equal(warnings.mock.calls.length, 0);
 		} finally {
 			warnings.mockRestore();
@@ -741,12 +743,12 @@ it("accepts another process's append after a last record without a newline only 
 		await appendFile(path, `\n${JSON.stringify(foreign)}\n`);
 		const warnings = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
 		try {
-			assert.deepEqual(await store.append(header.id, [entry], { expectSeq: 2 }), { lastSeq: 3 });
+			assert.deepEqual(await store.append(header.id, [nextEntry], { expectSeq: 2 }), { lastSeq: 3 });
 			assert.equal(warnings.mock.calls.length, 0);
 		} finally {
 			warnings.mockRestore();
 		}
-		assert.deepEqual((await store.load(header.id)).entries, [entry, foreign, entry]);
+		assert.deepEqual((await store.load(header.id)).entries, [entry, foreign, nextEntry]);
 
 		await writeFile(path, `${JSON.stringify({ type: "session", ...header })}\n${JSON.stringify(entry)}`);
 		await store.load(header.id);
@@ -950,8 +952,8 @@ it("reads an unterminated complete record unchanged and appends a separate line"
 		await writeFile(path, content);
 		assert.deepEqual(await store.load(header.id), { header, entries: [entry], lastSeq: 1 });
 		assert.equal(await readFile(path, "utf8"), content);
-		await store.append(header.id, [entry], { expectSeq: 1 });
-		assert.deepEqual((await store.load(header.id)).entries, [entry, entry]);
+		await store.append(header.id, [nextEntry], { expectSeq: 1 });
+		assert.deepEqual((await store.load(header.id)).entries, [entry, nextEntry]);
 	});
 });
 
@@ -979,13 +981,13 @@ it("rolls back partial append failure and accepts the next write at the unchange
 			await writeFile(path, `${before}{"partial":`);
 			throw failure;
 		});
-		await assert.rejects(store.append(header.id, [entry], { expectSeq: 1 }), (error: Error) => {
+		await assert.rejects(store.append(header.id, [nextEntry], { expectSeq: 1 }), (error: Error) => {
 			assert.ok(error instanceof StorageUnavailableError);
 			assert.equal(error.cause, failure);
 			return true;
 		});
 		assert.equal(await readFile(path, "utf8"), before);
-		assert.deepEqual(await store.append(header.id, [entry], { expectSeq: 1 }), { lastSeq: 2 });
+		assert.deepEqual(await store.append(header.id, [nextEntry], { expectSeq: 1 }), { lastSeq: 2 });
 	});
 });
 
@@ -1051,7 +1053,7 @@ it("detects a stale sequence from a separately opened handle and drains writes b
 			assert.equal(error.actualSeq, 1);
 			return true;
 		});
-		const appended = second.append(header.id, [entry], { expectSeq: 1 });
+		const appended = second.append(header.id, [nextEntry], { expectSeq: 1 });
 		const closed = second.close();
 		await assert.rejects(second.load(header.id), StoreClosedError);
 		await appended;
@@ -1200,7 +1202,10 @@ it("appends small batches without rereading or parsing the committed 4 MiB trans
 		try {
 			const { reads } = await fileReads(async () => {
 				for (let index = 1; index <= 3; index++) {
-					assert.deepEqual(await store.append(header.id, [entry], { expectSeq: index }), { lastSeq: index + 1 });
+					assert.deepEqual(
+						await store.append(header.id, [{ ...entry, id: `appended-${index}` }], { expectSeq: index }),
+						{ lastSeq: index + 1 },
+					);
 				}
 			});
 			const transcriptReads = vi.mocked(readFile).mock.calls.filter(([path]) => String(path).endsWith(".jsonl"));
@@ -1234,8 +1239,8 @@ for (const terminated of [true, false]) {
 			const parse = vi.spyOn(JSON, "parse");
 			const reads = await recordFileReads();
 			try {
-				for (let index = 0; index < 2; index++) {
-					assert.deepEqual(await store.append(header.id, [entry], { expectSeq: entries.length + index }), {
+				for (const [index, added] of [nextEntry, lastEntry].entries()) {
+					assert.deepEqual(await store.append(header.id, [added], { expectSeq: entries.length + index }), {
 						lastSeq: entries.length + index + 1,
 					});
 				}
@@ -1246,7 +1251,7 @@ for (const terminated of [true, false]) {
 				parse.mockRestore();
 				reads.restore();
 			}
-			assert.deepEqual((await store.load(header.id)).entries, [...entries, entry, entry]);
+			assert.deepEqual((await store.load(header.id)).entries, [...entries, nextEntry, lastEntry]);
 		} finally {
 			await store.close();
 			await rm(directory, { recursive: true, force: true });
@@ -1282,8 +1287,8 @@ for (const terminated of [true, false]) {
 					assert.equal(error.actualSeq, entries.length);
 					return true;
 				});
-				for (let index = 0; index < 2; index++) {
-					assert.deepEqual(await store.append(header.id, [entry], { expectSeq: entries.length + index }), {
+				for (const [index, added] of [nextEntry, lastEntry].entries()) {
+					assert.deepEqual(await store.append(header.id, [added], { expectSeq: entries.length + index }), {
 						lastSeq: entries.length + index + 1,
 					});
 				}
@@ -1294,7 +1299,7 @@ for (const terminated of [true, false]) {
 				parse.mockRestore();
 				reads.restore();
 			}
-			assert.deepEqual((await store.load(header.id)).entries, [...entries, entry, entry]);
+			assert.deepEqual((await store.load(header.id)).entries, [...entries, nextEntry, lastEntry]);
 		} finally {
 			await store.close();
 			await rm(directory, { recursive: true, force: true });
@@ -1352,14 +1357,14 @@ it("requires an explicit load after competing replacement or recreation without 
 		const path = await location(store);
 		const other = await JsonlSessionStore.open(directory);
 		try {
-			await other.replace(header.id, header, [entry, entry], { expectSeq: 1 });
+			await other.replace(header.id, header, [entry, nextEntry], { expectSeq: 1 });
 			const replaced = await readFile(path, "utf8");
 			await assert.rejects(store.append(header.id, [entry], { expectSeq: 2 }), SessionConflictError);
 			assert.equal(await readFile(path, "utf8"), replaced);
 			await assert.rejects(store.append(header.id, [entry], { expectSeq: 2 }), SessionConflictError);
 			assert.equal(await readFile(path, "utf8"), replaced);
 			assert.equal((await store.load(header.id)).lastSeq, 2);
-			assert.deepEqual(await store.append(header.id, [entry], { expectSeq: 2 }), { lastSeq: 3 });
+			assert.deepEqual(await store.append(header.id, [lastEntry], { expectSeq: 2 }), { lastSeq: 3 });
 			await other.delete(header.id);
 			await other.create(header, []);
 			const recreated = await readFile(path, "utf8");
@@ -1517,7 +1522,7 @@ it("finds a session whose header is longer than one directory-scan read chunk (#
 		const fresh = await JsonlSessionStore.open(directory, { scanExisting: false });
 		try {
 			assert.deepEqual(await fresh.readHeader(header.id), long);
-			assert.deepEqual(await fresh.append(header.id, [entry], { expectSeq: 1 }), { lastSeq: 2 });
+			assert.deepEqual(await fresh.append(header.id, [nextEntry], { expectSeq: 1 }), { lastSeq: 2 });
 			assert.equal((await fresh.load("other")).lastSeq, 0);
 		} finally {
 			await fresh.close();

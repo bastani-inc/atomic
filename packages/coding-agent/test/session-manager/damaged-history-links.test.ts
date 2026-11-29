@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { type SessionEntry, SessionManager, type SessionTreeNode } from "../../src/core/session-manager.ts";
 import { openNodeSqliteDatabase } from "../../src/core/storage/node-sqlite.js";
+import { MemorySessionStore } from "../../src/core/storage/session/memory-session-store.js";
 import { SqlSessionStore } from "../../src/core/storage/session/sql-session-store.js";
 import { importStorage } from "../../src/core/storage-transfer.ts";
 import { StoredTreeView } from "../../src/modes/interactive/components/stored-tree-view.ts";
@@ -156,6 +157,12 @@ it("restores the first message to the editor without navigating to its damaged p
 		const manager = await SessionManager.open(file, directory);
 		const harness = await createHarness({ sessionManager: manager });
 		try {
+			const events: string[] = [];
+			const unsubscribe = harness.session.subscribe((event) => {
+				if (event.type === "session_history_warning") events.push(event.code);
+			});
+			assert.deepEqual(events, ["damaged_parent_links"]);
+			unsubscribe();
 			const result = await harness.session.navigateTree("a", { summarize: false });
 			assert.equal(result.editorText, "a");
 			assert.equal(manager.getLeafId(), null);
@@ -169,42 +176,163 @@ it("restores the first message to the editor without navigating to its damaged p
 	}
 });
 
-it("imports damaged JSONL into SQLite with one warning per operation and keeps every row", async () => {
+it("rejects damaged or duplicate appends without publishing any of the batch (#6868)", async () => {
+	const store = new MemorySessionStore();
+	try {
+		const header = { version: 4 as const, id: "session", cwd: process.cwd(), createdAt: timestamp };
+		await store.create(header, fixtureEntries([["root", null]]));
+		await store.create({ ...header, id: "other" }, fixtureEntries([["foreign", null]]));
+		const invalid: readonly (readonly [readonly Link[], RegExp])[] = [
+			[[["bad", "bad"]], /entry "bad".*own parent/],
+			[
+				[
+					["bad", "after"],
+					["after", null],
+				],
+				/entry "bad".*recorded later/,
+			],
+			[[["bad", "absent"]], /entry "bad".*no entry/],
+			[[["bad", "foreign"]], /entry "bad".*no entry/],
+			[[["root", null]], /duplicate.*"root"/i],
+			[
+				[
+					["repeat", null],
+					["repeat", null],
+				],
+				/duplicate.*"repeat"/i,
+			],
+		];
+		for (const [links, error] of invalid) {
+			await assert.rejects(
+				store.append(header.id, fixtureEntries([["prefix", "root"], ...links]), { expectSeq: 1 }),
+				error,
+			);
+			assert.deepEqual(
+				(await store.load(header.id)).entries.map(({ id }) => id),
+				["root"],
+			);
+		}
+		await store.append(
+			header.id,
+			fixtureEntries([
+				["ok", "root"],
+				["last", "ok"],
+			]),
+			{ expectSeq: 1 },
+		);
+		assert.deepEqual(
+			(await store.load(header.id)).entries.map(({ id }) => id),
+			["root", "ok", "last"],
+		);
+	} finally {
+		await store.close();
+	}
+});
+
+it("refuses repeated entry IDs before saving any part of an import (#6868)", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "atomic-damaged-import-"));
 	const sessions = join(directory, "sessions");
 	const database = await openNodeSqliteDatabase(join(directory, "test.sqlite"));
 	const store = await SqlSessionStore.open(database);
-	const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
 	try {
 		const links = [
-			["a", "c"],
-			["b", "a"],
-			["c", "b"],
-			["leaf", "b"],
+			["root", null],
+			["repeated", "root"],
+			["repeated", "root"],
 		] as const;
-		const { file } = await fixture(directory, links);
-		const imported = await SessionManager.importFromJsonl(file, directory, store);
-		assert.deepEqual(
-			imported.getBranch().map(({ id }) => id),
-			["a", "b", "leaf"],
-		);
-		expect(warning).toHaveBeenCalledTimes(1);
-		warning.mockClear();
+		const single = await fixture(directory, links);
+		await assert.rejects(SessionManager.importFromJsonl(single.file, directory, store), /duplicate.*"repeated"/i);
+		assert.equal(await store.readHeader(single.id), undefined);
+
 		await mkdir(sessions);
-		const { id } = await fixture(sessions, links, directory);
-		assert.deepEqual((await importStorage(directory, { sessions: store })).sessions?.added, [id]);
-		expect(warning).toHaveBeenCalledTimes(1);
-		warning.mockClear();
-		const resumed = await SessionManager.open(store, id);
-		assert.deepEqual(
-			resumed.getBranch().map(({ id }) => id),
-			["a", "b", "leaf"],
-		);
-		await resumed.loadFullHistory();
-		assert.deepEqual(treeShape(resumed.getTree()), [["a", ["b", ["c"], ["leaf"]]]]);
-		expect(warning).toHaveBeenCalledTimes(1);
+		const good = await fixture(sessions, [["good", null]], directory);
+		const bad = await fixture(sessions, links, directory);
+		await assert.rejects(importStorage(directory, { sessions: store }), /duplicate.*"repeated"/i);
+		assert.equal(await store.readHeader(good.id), undefined);
+		assert.equal(await store.readHeader(bad.id), undefined);
 	} finally {
-		warning.mockRestore();
+		await store.close();
+		await database.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+it("automatically drops only bad links and reports what changed (#6868)", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "atomic-repair-history-"));
+	const database = await openNodeSqliteDatabase(join(directory, "test.sqlite"));
+	const store = await SqlSessionStore.open(database);
+	try {
+		const links = [
+			["first", "later"],
+			["later", "first"],
+			["self", "self"],
+			["missing", "elsewhere"],
+		] as const;
+		const expected = [
+			["first", null],
+			["later", "first"],
+			["self", null],
+			["missing", null],
+		];
+		const report = [
+			["first", "later"],
+			["self", "self"],
+			["missing", "elsewhere"],
+		];
+		const single = await fixture(directory, links);
+		const manager = await SessionManager.importFromJsonl(single.file, directory, store);
+		assert.deepEqual(
+			manager.getImportRepairs().map(({ entryId, parentId }) => [entryId, parentId]),
+			report,
+		);
+		assert.deepEqual(
+			(await store.load(single.id)).entries.map(({ id, parentId }) => [id, parentId]),
+			expected,
+		);
+
+		const sessions = join(directory, "sessions");
+		await mkdir(sessions);
+		const batch = await fixture(sessions, links, directory);
+		const result = await importStorage(directory, { sessions: store });
+		assert.deepEqual(
+			result.sessions.repaired?.map(({ entryId, parentId }) => [entryId, parentId]),
+			report,
+		);
+		assert.deepEqual(
+			(await store.load(batch.id)).entries.map(({ id, parentId }) => [id, parentId]),
+			expected,
+		);
+	} finally {
+		await store.close();
+		await database.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+it("does not silently replace a damaged copy already held by the destination (#6868)", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "atomic-held-damaged-import-"));
+	const sessions = join(directory, "sessions");
+	const database = await openNodeSqliteDatabase(join(directory, "test.sqlite"));
+	const store = await SqlSessionStore.open(database);
+	try {
+		await mkdir(sessions);
+		const links = [
+			["a", "b"],
+			["b", "a"],
+		] as const;
+		const { id, file } = await fixture(sessions, links, directory);
+		const existing = fixtureEntries([["a", null]]);
+		await store.create({ version: 4, id, cwd: directory, createdAt: timestamp }, existing);
+		const legacy = fixtureEntries([links[0]]);
+		await database.run(
+			"UPDATE session_entries SET entry_json = ? WHERE session_id = ? AND seq = 1",
+			JSON.stringify(legacy[0]),
+			id,
+		);
+		await assert.rejects(SessionManager.importFromJsonl(file, directory, store), /already has the damaged link/);
+		await assert.rejects(importStorage(directory, { sessions: store }), /already has the damaged link/);
+		assert.deepEqual((await store.load(id)).entries, legacy);
+	} finally {
 		await store.close();
 		await database.close();
 		await rm(directory, { recursive: true, force: true });
@@ -251,6 +379,7 @@ it("warns when a parent is recorded much later, even off the active branch", asy
 
 it("visits each entry at most once in randomly generated parent graphs", async () => {
 	const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+	const directory = await mkdtemp(join(tmpdir(), "atomic-random-history-"));
 	let seed = 0x248a05e4;
 	const random = (n: number) => {
 		seed ^= seed << 13;
@@ -265,8 +394,8 @@ it("visits each entry at most once in randomly generated parent graphs", async (
 				const parent = random(size + 2);
 				return [String(i), parent === size ? null : String(parent)];
 			});
-			const manager = await SessionManager.inMemory(process.cwd(), undefined, fixtureEntries(links));
-			await manager.loadFullHistory();
+			const { file } = await fixture(directory, links);
+			const manager = await SessionManager.open(file, directory, undefined, { history: "full" });
 			for (const [leaf] of links) {
 				const branch = manager.getBranch(leaf).map(({ id }) => id);
 				assert.equal(branch.at(-1), leaf);
@@ -283,5 +412,6 @@ it("visits each entry at most once in randomly generated parent graphs", async (
 		}
 	} finally {
 		warning.mockRestore();
+		await rm(directory, { recursive: true, force: true });
 	}
 });

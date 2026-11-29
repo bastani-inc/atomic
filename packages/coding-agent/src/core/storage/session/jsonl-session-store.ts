@@ -76,7 +76,13 @@ import {
 	upgradeLegacySessionHeader,
 } from "./legacy-format.js";
 import { summarizeLegacySession } from "./legacy-session-summary.js";
-import { LaterSessionParents } from "./parent-links.js";
+import {
+	LaterSessionParents,
+	SessionDuplicateEntryError,
+	SessionInvalidParentError,
+	SessionParentIndex,
+	validateSessionParentWrites,
+} from "./parent-links.js";
 import {
 	branchRanges,
 	childCatalogCut,
@@ -90,6 +96,7 @@ import {
 	selectedPagePlan,
 	selectResumeLeaf,
 	sessionResumeFrom,
+	sessionResumeOf,
 	sessionResumePlan,
 	sessionTailFrom,
 	snapshotCutOf,
@@ -153,6 +160,7 @@ interface SessionFileState {
 	/** The file goes on past `size` with the start of a line its writer never finished, which the next append removes. */
 	readonly torn: boolean;
 	readonly summaryState?: SessionSummaryState;
+	readonly parentIndex?: SessionParentIndex;
 }
 
 /**
@@ -215,6 +223,8 @@ interface StagedFile {
 	readonly epoch: string;
 	/** The file as the last write left it, which the staged lines go after. */
 	before: SessionFileState;
+	readonly parents: SessionParentIndex;
+	stagedParents: SessionParentIndex;
 	entries: SessionEntry[];
 	lines: string[];
 	requests: { readonly request: AppendRequest; readonly lastSeq: number }[];
@@ -1235,6 +1245,7 @@ export class JsonlSessionStore implements SessionStore {
 			async () => {
 				validateSessionHeader(header);
 				validateSessionEntries(entries);
+				validateSessionParentWrites(entries);
 				if (await this.claimed(header.id)) throw new SessionExistsError(header.id);
 				const payload = Buffer.from(this.encode(header, entries));
 				const path = location === undefined ? this.locationFor(header) : resolve(location);
@@ -1279,7 +1290,10 @@ export class JsonlSessionStore implements SessionStore {
 	): Promise<SessionWriteResult | undefined> {
 		if (this.create !== JsonlSessionStore.prototype.create) return undefined;
 		validateSessionHeader(header);
-		if (!("read" in entries)) validateSessionEntries(entries);
+		if (!("read" in entries)) {
+			validateSessionEntries(entries);
+			validateSessionParentWrites(entries);
+		}
 		const path = location === undefined ? this.locationFor(header) : resolve(location);
 		await makeDirectory(dirname(path));
 		const temporary = `${path}.${randomUUID()}.tmp`;
@@ -1316,6 +1330,7 @@ export class JsonlSessionStore implements SessionStore {
 			let summary = applySessionSummaryEntries(undefined, stream ? [] : entries).state;
 			let index = foldSessionResume(undefined, stream ? [] : entries);
 			let lastId: string | undefined;
+			const parents = new SessionParentIndex();
 			const rows: AsyncIterable<SessionForkRow> | Iterable<SessionForkRow> = stream
 				? entries.read(source.store, async (id) => (await lookup(id)) !== undefined)
 				: entries.map((entry) => ({ entry, reference: source.receipts.get(entry.id) }));
@@ -1325,6 +1340,14 @@ export class JsonlSessionStore implements SessionStore {
 			try {
 				await write(Buffer.from(line));
 				for await (const row of rows) {
+					if (stream)
+						validateSessionParentWrites(
+							[row.entry],
+							ids.length,
+							(id) => parents.positions.get(id),
+							parents.detached,
+						);
+					parents.note(row.entry, ids.length + 1);
 					const start = size;
 					const encoded = await encodedForkRow(source.store, row);
 					for await (const part of encoded.chunks()) {
@@ -1373,6 +1396,7 @@ export class JsonlSessionStore implements SessionStore {
 						torn: false,
 						witness: integrity.witness,
 						summaryState: summary,
+						parentIndex: parents,
 					});
 					const epoch = fileEpochOf(stats, headerStamp);
 					await this.keepIndex(
@@ -1511,6 +1535,8 @@ export class JsonlSessionStore implements SessionStore {
 				identity: state.identity,
 				epoch: fileEpochOf(stats, JSON.stringify(header)),
 				before: state,
+				parents: state.parentIndex ?? (await this.scanParentIndex(path, state)),
+				stagedParents: new SessionParentIndex(),
 				entries: [],
 				lines: [],
 				requests: [],
@@ -1522,6 +1548,12 @@ export class JsonlSessionStore implements SessionStore {
 				throw new SessionConflictError(sessionId, options.expectSeq, lastSeq);
 		}
 		validateSessionEntries(entries);
+		validateSessionParentWrites(
+			entries,
+			file.before.lastSeq + file.entries.length,
+			(id) => file.stagedParents.positions.get(id) ?? file.parents.positions.get(id),
+			{ get: (id) => file.stagedParents.detached.get(id) ?? file.parents.detached.get(id) },
+		);
 		// Encoded before anything is staged: an entry that cannot be encoded fails its append alone.
 		const lines = entries.map((entry) => JSON.stringify(entry));
 		if (entries.some((entry) => entry.type === "compaction")) {
@@ -1539,6 +1571,7 @@ export class JsonlSessionStore implements SessionStore {
 		for (const [index, entry] of entries.entries()) {
 			file.entries.push(entry);
 			file.lines.push(lines[index]!);
+			file.stagedParents.note(entry, file.before.lastSeq + file.entries.length, file.parents.positions);
 		}
 		file.requests.push({ request, lastSeq: file.before.lastSeq + file.entries.length });
 	}
@@ -1553,6 +1586,7 @@ export class JsonlSessionStore implements SessionStore {
 		file.entries = [];
 		file.lines = [];
 		file.requests = [];
+		file.stagedParents = new SessionParentIndex();
 		if (this.poisoned) {
 			for (const { request } of requests) request.answer = { error: this.poisoned };
 			return false;
@@ -1585,10 +1619,12 @@ export class JsonlSessionStore implements SessionStore {
 				throw cause;
 			}
 			const stats = await kept.handle.stat({ bigint: true });
+			for (const [index, entry] of entries.entries()) file.parents.note(entry, before.lastSeq + index + 1);
 			await this.remember(
 				path,
 				{
 					...before,
+					parentIndex: file.parents,
 					lastSeq: before.lastSeq + entries.length,
 					lastEntryId: entries.at(-1)?.id,
 					terminated: true,
@@ -1641,6 +1677,7 @@ export class JsonlSessionStore implements SessionStore {
 				const { path } = await this.forWrite(sessionId, options);
 				validateSessionHeader(header);
 				validateSessionEntries(entries);
+				validateSessionParentWrites(entries);
 				if (header.id !== sessionId) throw new SessionIdMismatchError(sessionId, header.id);
 				return { lastSeq: entries.length, epoch: await this.commit(path, header, entries) };
 			},
@@ -1742,6 +1779,7 @@ export class JsonlSessionStore implements SessionStore {
 								await this.remember(
 									path,
 									{
+										parentIndex: new SessionParentIndex(entries),
 										headerStamp,
 										headerId: header.id,
 										lastSeq: entries.length,
@@ -1980,14 +2018,19 @@ export class JsonlSessionStore implements SessionStore {
 		};
 	}
 
-	loadFile(path: string): Promise<SessionSnapshot> {
+	loadFile(path: string, options?: { readonly persistUpgrade?: boolean }): Promise<SessionSnapshot> {
 		const target = resolve(path);
 		return this.run(async () => {
 			const fallback = () =>
-				this.exclusive(() => this.readPersisted(target), undefined, this.directory, {
-					kind: "files",
-					paths: [target],
-				});
+				this.exclusive(
+					() => (options?.persistUpgrade === false ? this.readSnapshot(target) : this.readPersisted(target)),
+					undefined,
+					this.directory,
+					{
+						kind: "files",
+						paths: [target],
+					},
+				);
 			let handle: FileHandle;
 			try {
 				handle = await open(target, "r");
@@ -2544,6 +2587,17 @@ export class JsonlSessionStore implements SessionStore {
 					};
 				},
 				async () => {
+					const located = await this.locate(sessionId);
+					if (located !== undefined && !isCurrentSessionHeader(located.stored)) {
+						const snapshot = await this.readPersisted(located.path, located.stored);
+						try {
+							validateSessionParentWrites(snapshot.entries);
+						} catch (error) {
+							if (!(error instanceof SessionInvalidParentError || error instanceof SessionDuplicateEntryError))
+								throw error;
+							return sessionResumeOf(snapshot.header, snapshot.entries, leafId);
+						}
+					}
 					const { path, header, jsonl } = await this.indexed(sessionId);
 					const leafSeq =
 						leafId === undefined ? jsonl.index.leafSeq : ((await this.seqInFile(path, jsonl, leafId)) ?? 0);
@@ -3539,6 +3593,8 @@ export class JsonlSessionStore implements SessionStore {
 			cause instanceof SessionIdMismatchError ||
 			cause instanceof SessionInvalidTextError ||
 			cause instanceof SessionInvalidTimestampError ||
+			cause instanceof SessionInvalidParentError ||
+			cause instanceof SessionDuplicateEntryError ||
 			cause instanceof SessionFormatVersionError ||
 			cause instanceof JsonlStoragePoisonedError ||
 			cause instanceof DOMException
@@ -3933,7 +3989,16 @@ export class JsonlSessionStore implements SessionStore {
 			const upgraded = upgradeLegacySessionEntries(stored, entries, path).entries;
 			validateSessionEntryStructure(upgraded, path);
 			validateSessionEntries(upgraded);
-			if (persistUpgrade) await this.commit(path, header, upgraded);
+			if (persistUpgrade) {
+				try {
+					validateSessionParentWrites(upgraded);
+					await this.commit(path, header, upgraded);
+				} catch (error) {
+					if (!(error instanceof SessionInvalidParentError || error instanceof SessionDuplicateEntryError))
+						throw error;
+					// Read the old file in place; upgrading it must not publish invalid new records.
+				}
+			}
 			return { header, entries: upgraded, lastSeq: upgraded.length };
 		}
 		validateSessionEntryStructure(entries, path);
@@ -3949,6 +4014,7 @@ export class JsonlSessionStore implements SessionStore {
 				terminated,
 				torn,
 				summaryState: applySessionSummaryEntries(undefined, entries).state,
+				parentIndex: new SessionParentIndex(entries),
 			},
 			torn ? size : undefined,
 		);
@@ -4286,6 +4352,7 @@ export class JsonlSessionStore implements SessionStore {
 		content: Buffer,
 	): Omit<SessionFileState, "stamp" | "identity" | "size"> {
 		return {
+			parentIndex: new SessionParentIndex(entries),
 			headerStamp: JSON.stringify(header),
 			lastSeq: entries.length,
 			headerId: header.id,
@@ -4311,13 +4378,34 @@ export class JsonlSessionStore implements SessionStore {
 		const identity = `${stats.dev}:${stats.ino}`;
 		const kept = this.keptFiles.get(path);
 		if (kept !== undefined && kept.identity !== identity) await this.closeKept(path);
+		const stamp = this.stamp(stats);
+		const previous = this.fileStates.get(path);
+		const parentIndex = state.parentIndex ?? (previous?.stamp === stamp ? previous.parentIndex : undefined);
 		this.keepFileState(path, {
 			...state,
-			stamp: this.stamp(stats),
+			...(parentIndex === undefined ? {} : { parentIndex }),
+			stamp,
 			identity,
 			size: size ?? Number(stats.size),
 		});
 		return stats;
+	}
+
+	private async scanParentIndex(path: string, state: SessionFileState): Promise<SessionParentIndex> {
+		const index = new SessionParentIndex();
+		if (state.lastSeq === 0) return index;
+		const kept = this.keptFor(path, state.identity);
+		const handle = kept ?? (await open(path, "r"));
+		try {
+			let seq = 0;
+			await scanEntries(path, handle, 0, state.size, true, (entry) => {
+				index.note(entry, ++seq);
+				return true;
+			});
+			return index;
+		} finally {
+			if (kept === undefined) await handle.close();
+		}
 	}
 
 	private keepFileState(path: string, state: SessionFileState): void {
@@ -4406,6 +4494,8 @@ export class JsonlSessionStore implements SessionStore {
 				}
 				validateSessionEntryStructure(entries, path);
 				validateSessionEntries(entries);
+				if (state.parentIndex)
+					for (const [index, entry] of entries.entries()) state.parentIndex.note(entry, state.lastSeq + index + 1);
 				state = {
 					...state,
 					stamp: this.stamp(stats),
