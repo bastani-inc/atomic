@@ -91,15 +91,15 @@ A successful update prints a line like `Updated atomic from 0.10.19-alpha.1 to 0
 | --- | --- |
 | Update Atomic and your installed packages | `atomic update --all` |
 | Include prereleases, which are previews of upcoming stable versions | `atomic update --prerelease` |
-| Install a particular release | `atomic update --version 0.10.19-alpha.1`. Use any [published version](https://github.com/bastani-inc/atomic/releases) without a `v` prefix. |
+| Install a particular release | `atomic update --version 0.10.19-alpha.1`. Use a [published version](https://github.com/bastani-inc/atomic/releases) that has an archive for your platform, without a `v` prefix. |
 
-Running `atomic update` without a version won't downgrade a prerelease to an older stable release. To switch back, pass the stable version explicitly.
+Running `atomic update` without a version won't downgrade a prerelease to an older stable release. To switch back, pass the version explicitly (for example, `atomic update --version 0.10.18`). The oldest supported archive is `0.8.30-alpha.1`, or `0.9.11-alpha.11` on Alpine and other musl-based Linux systems.
 
 - If the download fails, Atomic keeps the current version. Check your connection and try again. If Atomic keeps reporting a checksum mismatch, report the error and the release you tried to install.
 - If the update can't confirm the new version, try `atomic update` again. If `atomic` no longer starts or the update fails again, rerun the [release archive installer](#release-archive).
 - If Atomic says the install directory isn't writable, run the update as the account that owns the installation.
 - If an update succeeds but `atomic --version` still shows the older version in a new terminal, check which command your shell is using. Run `command -v atomic` on macOS or Linux, or `Get-Command atomic` in PowerShell. Put the updated installation's launcher directory first on `PATH`.
-- If your current or requested version doesn't support archive updates, or you unpacked the archive by hand, rerun the [installer](#release-archive). If another tool installed Atomic, use that tool or [configure a custom update command](/reference/cli#custom-update-command).
+- If your current version doesn't support archive updates (including after switching back to `0.10.18`), or you unpacked the archive by hand, rerun the [installer](#release-archive) to move to another version. If another tool installed Atomic, use that tool or [configure a custom update command](/reference/cli#custom-update-command).
 
 ### Alpine and musl Linux archives
 

@@ -252,7 +252,7 @@ Run `atomic update` to update Atomic itself. It prints a reminder that it didn't
 
 `--all` and `--models` each select what to update on their own. Passing `--self` and `--extensions` together is the same as `--all`. Pass `--extension` only once.
 
-When updating Atomic itself, add `--force` to reinstall even if you're already on the selected version. For [release archive installs](/getting-started/installation#update-a-release-archive-install), add `--version <release>` to install an exact version or `--prerelease` to include prereleases. Use only one of these two options. Exit and resume any open sessions to use the new version.
+When updating Atomic itself, add `--force` to reinstall even if you're already on the selected version. For [release archive installs](/getting-started/installation#update-a-release-archive-install), add `--version <release>` to switch to that exact version, including an older one, or `--prerelease` to include prereleases. Use only one of these two options. The release must have an archive for your platform. Exit and resume any open sessions to use the selected version.
 
 On Windows, `atomic update` supports release archive, npm, and pnpm installs. For other Windows installs, use the tool that installed Atomic or [configure a custom update command](#custom-update-command). If the update warns about Intercom, see [Updating while Intercom is running](/getting-started/installation#updating-while-intercom-is-running).
 

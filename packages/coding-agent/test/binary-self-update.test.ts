@@ -61,6 +61,8 @@ function powershell(command: string, variables: NodeJS.ProcessEnv): string {
 interface ReleaseFixtureOptions {
 	tag?: string;
 	installerSource?: string;
+	withoutInstaller?: boolean;
+	monolithic?: boolean;
 	/** Terminate the actual transaction, not a mock of the install filesystem. */
 	interruptBefore?: string;
 }
@@ -90,8 +92,10 @@ function fixture(options: ReleaseFixtureOptions = {}) {
 		mkdirSync(join(path, "node_modules"));
 		writeFileSync(join(path, "builtin", "fixture.txt"), "builtin");
 		writeFileSync(join(path, "node_modules", "fixture.txt"), "dependency");
-		for (const file of ["app.js", "native-modifiers.js", "native-module-path.js", "native-platform.js"]) {
-			writeFileSync(join(path, file), file);
+		if (path === existing || !options.monolithic) {
+			for (const file of ["app.js", "native-modifiers.js", "native-module-path.js", "native-platform.js"]) {
+				writeFileSync(join(path, file), file);
+			}
 		}
 		const version = path === existing ? "1.0.0" : tag;
 		writeFileSync(join(path, "package.json"), JSON.stringify({ version }));
@@ -107,7 +111,9 @@ function fixture(options: ReleaseFixtureOptions = {}) {
 	mkdirSync(binDir);
 	const installer = windows ? "install.ps1" : "install.sh";
 	const source = fileURLToPath(new URL(`../../../${installer}`, import.meta.url));
-	if (options.installerSource !== undefined) {
+	if (options.withoutInstaller) {
+		copyFileSync(source, join(existing, installer));
+	} else if (options.installerSource !== undefined) {
 		writeFileSync(join(payload, installer), options.installerSource);
 	} else if (options.interruptBefore) {
 		const text = readFileSync(source, "utf8").replace(/\r\n/g, "\n");
@@ -222,6 +228,48 @@ test.skipIf(!supported)(
 			assert.equal(spawnSyncCollect([input.oldLauncher, "--version"]).stdout.toString().trim(), "1.0.0");
 			assert.equal(readFileSync(input.marker, "utf8"), "1.1.0");
 			assert.equal(requests.length, 3);
+		});
+	},
+);
+
+test.skipIf(!supported)("rolls back to a verified archive without its own installer (#6841)", async () => {
+	const input = fixture({ tag: "0.10.18", withoutInstaller: true });
+	await withRelease(input, async (urls, requests) => {
+		assert.deepEqual(await updateBinaryInstall({ ...urls, executable: input.executable, version: "0.10.18" }), {
+			status: "updated",
+			previous: "1.0.0",
+			version: "0.10.18",
+		});
+		assert.equal(input.readActiveVersion(), "0.10.18");
+		assert.equal(spawnSyncCollect([input.oldLauncher, "--version"]).stdout.toString().trim(), "1.0.0");
+		assert.equal(readFileSync(input.marker, "utf8"), "0.10.18");
+		assert.equal(requests.length, 2);
+	});
+});
+
+test.skipIf(!supported)("rolls back to the first bundled-binary archive layout (#6841)", async () => {
+	const input = fixture({ tag: "0.8.30-alpha.1", withoutInstaller: true, monolithic: true });
+	await withRelease(input, async (urls) => {
+		assert.equal(
+			(await updateBinaryInstall({ ...urls, executable: input.executable, version: input.tag })).version,
+			"0.8.30-alpha.1",
+		);
+		assert.equal(input.readActiveVersion(), "0.8.30-alpha.1");
+		assert.equal(existsSync(input.marker), false);
+	});
+});
+
+test.skipIf(!supported)(
+	"rejects versions older than the first platform archive without downloading (#6841)",
+	async () => {
+		const input = fixture();
+		await withRelease(input, async (urls, requests) => {
+			await assert.rejects(
+				updateBinaryInstall({ ...urls, executable: input.executable, version: "0.8.29" }),
+				/0\.8\.29.*oldest supported archive.*(?:0\.8\.30-alpha\.1|0\.9\.11-alpha\.11)/i,
+			);
+			assert.deepEqual(requests, []);
+			assert.equal(input.readActiveVersion(), "1.0.0");
 		});
 	},
 );

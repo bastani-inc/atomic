@@ -259,6 +259,7 @@ percent_decode() {
 REQUESTED_REF=${ATOMIC_VERSION:-}
 UPDATE_FROM=
 UPDATE_ARCHIVE=
+UPDATE_LAYOUT=current
 FORCE_INSTALL=0
 if [ "${ATOMIC_FORCE_INSTALL:-}" = 1 ]; then
     FORCE_INSTALL=1
@@ -290,6 +291,9 @@ while [ "$#" -gt 0 ]; do
             shift
             [ "$#" -gt 0 ] || fail "missing verified archive"
             UPDATE_ARCHIVE=$1
+            ;;
+        --legacy-layout)
+            UPDATE_LAYOUT=legacy
             ;;
         --force)
             FORCE_INSTALL=1
@@ -677,6 +681,8 @@ release_install_lock() {
 payload_is_complete() {
     [ -f "$1/atomic" ] && [ -x "$1/atomic" ] || return 1
     for required_file in package.json app.js native-modifiers.js native-module-path.js native-platform.js; do
+        # Older verified releases did not keep all runtime code in separate files.
+        [ "${2:-current}" = legacy ] && [ "$required_file" != package.json ] && continue
         [ -f "$1/$required_file" ] || return 1
     done
     for required_directory in builtin node_modules; do
@@ -1863,7 +1869,7 @@ CURRENT_PATH=$INSTALL_ROOT/current
 
 if [ -n "$UPDATE_ARCHIVE" ]; then
     [ -w "$INSTALL_ROOT" ] && [ -w "$VERSIONS_DIR" ] || fail "install directory is not writable: $INSTALL_ROOT"
-    payload_is_complete "$PAYLOAD_ROOT" || fail "verified release archive is missing required files"
+    payload_is_complete "$PAYLOAD_ROOT" "$UPDATE_LAYOUT" || fail "verified release archive is missing required files"
     [ "$("$PAYLOAD_ROOT/atomic" --version)" = "$RELEASE_TAG" ] || fail "staged atomic version did not match $RELEASE_TAG"
     probe_mv_no_follow
     [ -n "$MV_NO_FOLLOW" ] || fail "this system's mv cannot switch the active release in one rename"
