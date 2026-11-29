@@ -634,8 +634,8 @@ export class RpcClient extends RpcClientApi {
 		await this.waitForInteractiveEngineBound();
 	}
 
-	async requestInternal<T>(command: RpcCommandBody): Promise<T> {
-		return this.data<T>(await this.request(command));
+	async requestInternal<T>(command: RpcCommandBody, onRequestId?: (id: string) => void): Promise<T> {
+		return this.data<T>(await this.request(command, onRequestId));
 	}
 	userBashWithUpdates(
 		command: string,

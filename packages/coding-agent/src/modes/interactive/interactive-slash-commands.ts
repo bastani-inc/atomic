@@ -48,6 +48,7 @@ import {
 } from "./interactive-mode-deps.ts";
 import { isExpandable } from "./interactive-mode-helpers.ts";
 import { showRestartExtensionErrors, watchSessionRenderers } from "./interactive-session-runtime.ts";
+import { withSessionLoading } from "./session-loading.js";
 import { showSessionNotices } from "./session-notices.ts";
 
 InteractiveModeBase.prototype.handleReloadCommand = async function (this: InteractiveModeBase): Promise<void> {
@@ -62,24 +63,10 @@ InteractiveModeBase.prototype.handleReloadCommand = async function (this: Intera
 
 	this.resetExtensionUI();
 
-	const reloadBox = new Container();
-	const borderColor = (s: string) => theme.fg("border", s);
-	reloadBox.addChild(new DynamicBorder(borderColor));
-	reloadBox.addChild(new Spacer(1));
-	reloadBox.addChild(
-		new Text(theme.fg("muted", "Reloading keybindings, extensions, skills, prompts, themes..."), 1, 0),
-	);
-	reloadBox.addChild(new Spacer(1));
-	reloadBox.addChild(new DynamicBorder(borderColor));
-
 	const previousEditor = this.editor;
-	this.editorContainer.clear();
-	this.editorContainer.addChild(reloadBox);
-	this.ui.setFocus(reloadBox);
-	this.ui.requestRender(true);
-	await new Promise((resolve) => process.nextTick(resolve));
-
-	const dismissReloadBox = (editor: Component) => {
+	// As before, keep submissions out of the resetting session, without replacing the visible prompt.
+	this.ui.setFocus(new Container());
+	const restoreEditor = (editor: Component) => {
 		this.editorContainer.clear();
 		this.editorContainer.addChild(editor);
 		this.ui.setFocus(editor);
@@ -87,21 +74,23 @@ InteractiveModeBase.prototype.handleReloadCommand = async function (this: Intera
 	};
 
 	try {
-		if (this.runtimeHost instanceof IsolatedInteractiveRuntime) await this.session.reload();
-		else await this.reloadCoordinator.reload(this.session);
-		const activeHeader = this.customHeader ?? this.builtInHeader;
-		if (isExpandable(activeHeader)) {
-			activeHeader.setExpanded(this.toolOutputExpanded);
-		}
-		setRegisteredThemes(this.session.resourceLoader.getThemes().themes);
-		this.applyRuntimeSettings();
-		await this.themeController.applyFromSettings();
-		this.setupAutocompleteProvider();
-		const runner = this.session.extensionRunner;
-		this.setupExtensionShortcuts(runner);
-		watchSessionRenderers(this, this.session, runner);
-		this.rebuildChatFromMessages({ resetStartupDisclosure: true });
-		dismissReloadBox(this.editor as Component);
+		await withSessionLoading(this, "Reloading session", async () => {
+			if (this.runtimeHost instanceof IsolatedInteractiveRuntime) await this.session.reload();
+			else await this.reloadCoordinator.reload(this.session);
+			const activeHeader = this.customHeader ?? this.builtInHeader;
+			if (isExpandable(activeHeader)) {
+				activeHeader.setExpanded(this.toolOutputExpanded);
+			}
+			setRegisteredThemes(this.session.resourceLoader.getThemes().themes);
+			this.applyRuntimeSettings();
+			await this.themeController.applyFromSettings();
+			this.setupAutocompleteProvider();
+			const runner = this.session.extensionRunner;
+			this.setupExtensionShortcuts(runner);
+			watchSessionRenderers(this, this.session, runner);
+			this.rebuildChatFromMessages({ resetStartupDisclosure: true });
+		});
+		restoreEditor(this.editor as Component);
 		const savedImplicitProjectTrust = await this.maybeSaveImplicitProjectTrustAfterReload();
 		this.showLoadedResources({
 			force: false,
@@ -118,7 +107,7 @@ InteractiveModeBase.prototype.handleReloadCommand = async function (this: Intera
 		this.showStatus("Reloaded keybindings, extensions, skills, prompts, themes");
 	} catch (error) {
 		showRestartExtensionErrors(this);
-		dismissReloadBox(previousEditor as Component);
+		restoreEditor(previousEditor as Component);
 		this.showError(`Reload failed: ${error instanceof Error ? error.message : String(error)}`);
 	}
 };
@@ -231,7 +220,9 @@ InteractiveModeBase.prototype.handleImportCommand = async function (
 
 	try {
 		InteractiveModeBase.prototype.clearWorkingLoader.call(this);
-		const result = await this.runtimeHost.importFromJsonl(inputPath);
+		const result = await withSessionLoading(this, "Importing session", () =>
+			this.runtimeHost.importFromJsonl(inputPath),
+		);
 		if (result.cancelled) {
 			this.showStatus("Import cancelled");
 			return;
@@ -241,7 +232,9 @@ InteractiveModeBase.prototype.handleImportCommand = async function (
 		if (error instanceof MissingSessionCwdError) {
 			switch (await this.promptForMissingSessionCwd(error)) {
 				case "continue": {
-					const result = await this.runtimeHost.importFromJsonl(inputPath, error.issue.fallbackCwd);
+					const result = await withSessionLoading(this, "Importing session", () =>
+						this.runtimeHost.importFromJsonl(inputPath, error.issue.fallbackCwd),
+					);
 					if (result.cancelled) {
 						this.showStatus("Import cancelled");
 						return;

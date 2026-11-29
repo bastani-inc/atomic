@@ -23,6 +23,7 @@ import { ANTHROPIC_SUBSCRIPTION_AUTH_WARNING, isAnthropicSubscriptionAuthKey } f
 import { mergeRestoredDraft } from "./interactive-prompt-restore.ts";
 import { onPreliminaryCatalogWithdrawn } from "./interactive-startup-trust.ts";
 import { refreshModelCatalogs } from "./model-catalog-refresh.ts";
+import { withSessionLoading } from "./session-loading.js";
 
 /** A selector already showing a restricted catalog owns its rows and the effort offered for each row. */
 function pendingModelView(mode: InteractiveModeBase) {
@@ -434,7 +435,7 @@ InteractiveModeBase.prototype.showUserMessageSelector = async function (this: In
 				done();
 				try {
 					await this.ensureDeferredStartupComplete();
-					const result = await this.runtimeHost.fork(entryId);
+					const result = await withSessionLoading(this, "Forking session", () => this.runtimeHost.fork(entryId));
 					if (result.cancelled) {
 						this.ui.requestRender();
 						return;

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test, vi } from "vitest";
 import { parseArgs } from "../src/cli/args.js";
@@ -277,11 +277,23 @@ export async function openSessionStore() { return globalThis.__atomicOpenCountin
 });
 
 describe("resume progress (#4660)", () => {
+	const progressTerminal = {
+		isTTY: true,
+		columns: 80,
+		write: () => true,
+		on: () => process.stderr,
+		off: () => process.stderr,
+	};
+
 	function recordingProgress() {
 		const events: string[] = [];
 		return {
 			events,
-			progress: { phase: (message: string) => events.push(`phase:${message}`), done: () => events.push("done") },
+			progress: {
+				phase: (message: string) => events.push(`phase:${message}`),
+				pause: () => events.push("pause"),
+				done: () => events.push("done"),
+			},
 		};
 	}
 
@@ -299,7 +311,7 @@ describe("resume progress (#4660)", () => {
 		if (opened !== "cancelled") cleanups.push(() => opened.sessionManager.getSessionStore().close());
 		const restored = events.find((event) => event.startsWith("phase:Restoring "));
 		assert.deepEqual(events, [
-			"phase:Loading the session history",
+			"phase:Reading session history",
 			"phase:Checking 1 checkout against the session's snapshots",
 			restored,
 			"phase:Setting up the blueprints of restored worktrees",
@@ -327,7 +339,7 @@ describe("resume progress (#4660)", () => {
 			},
 		});
 		assert.equal(opened, "cancelled");
-		assert.deepEqual(events.slice(-3), ["done", "prompt", "done"]);
+		assert.deepEqual(events.slice(-3), ["pause", "prompt", "done"]);
 	});
 
 	test("only --session and --continue announce the history load (#4660)", async () => {
@@ -343,7 +355,7 @@ describe("resume progress (#4660)", () => {
 			}).catch(() => "failed" as const);
 			if (opened !== "cancelled" && opened !== "failed")
 				cleanups.push(() => opened.sessionManager.getSessionStore().close());
-			const loads = events.includes("phase:Loading the session history");
+			const loads = events.includes("phase:Reading session history");
 			assert.equal(loads, flags[0] === "--continue" || flags[0] === "--session", flags.join(" "));
 		}
 	});
@@ -387,27 +399,9 @@ describe("resume progress (#4660)", () => {
 		if (opened !== "cancelled") cleanups.push(() => opened.sessionManager.getSessionStore().close());
 		assert.ok(atRead.length > 0);
 		assert.ok(
-			atRead[0]?.some((event) => /^phase:Loading the session history \(\d+ entries\)$/.test(event)),
+			atRead[0]?.some((event) => /^phase:Reading \d+ history entries$/.test(event)),
 			JSON.stringify(atRead[0]),
 		);
-	});
-
-	test("an announced step reaches the terminal's file descriptor synchronously (#4660)", () => {
-		const file = fixture.sandbox.path("terminal.txt");
-		const fd = openSync(file, "w");
-		try {
-			const progress = createResumeProgress("interactive", false, {
-				isTTY: true,
-				fd,
-				write: () => {
-					throw new Error("the stream's own write is asynchronous on some platforms");
-				},
-			});
-			progress?.phase("Loading the session history (150000 entries)", { immediate: true });
-			assert.match(readFileSync(file, "utf8"), /Loading the session history \(150000 entries\)…\r\n/);
-		} finally {
-			closeSync(fd);
-		}
 	});
 
 	test("a short history is not announced before it is read (#4660)", async () => {
@@ -421,7 +415,7 @@ describe("resume progress (#4660)", () => {
 			progress,
 		});
 		if (opened !== "cancelled") cleanups.push(() => opened.sessionManager.getSessionStore().close());
-		assert.ok(!events.some((event) => /entries\)$/.test(event)), JSON.stringify(events));
+		assert.ok(!events.some((event) => /history entries$/.test(event)), JSON.stringify(events));
 	});
 
 	test("a failed lookup stops the progress too (#4660)", async () => {
@@ -434,33 +428,15 @@ describe("resume progress (#4660)", () => {
 				progress,
 			}),
 		);
-		assert.deepEqual(events, ["phase:Loading the session history", "done"]);
+		assert.deepEqual(events, ["phase:Reading session history", "pause", "done"]);
 	});
 
 	test("only an interactive host on a terminal shows resume progress (#4660)", () => {
-		const terminal = { isTTY: true, write: () => true };
-		assert.ok(createResumeProgress("interactive", false, terminal));
-		assert.equal(createResumeProgress("interactive", true, terminal), undefined);
-		assert.equal(createResumeProgress("interactive", false, { ...terminal, isTTY: false }), undefined);
+		assert.ok(createResumeProgress("interactive", false, progressTerminal));
+		assert.equal(createResumeProgress("interactive", true, progressTerminal), undefined);
+		assert.equal(createResumeProgress("interactive", false, { ...progressTerminal, isTTY: false }), undefined);
 		for (const mode of ["print", "json", "rpc"] as const)
-			assert.equal(createResumeProgress(mode, false, terminal), undefined);
-	});
-
-	test("the progress an interactive host shows is written to its terminal (#4660)", () => {
-		vi.useFakeTimers();
-		try {
-			const written: string[] = [];
-			const progress = createResumeProgress("interactive", false, {
-				isTTY: true,
-				write: (text: string) => written.push(text) > 0,
-			});
-			progress?.phase("Loading the session history");
-			vi.advanceTimersByTime(10_000);
-			assert.equal(written.length, 1);
-			assert.match(written[0] ?? "", /Loading the session history…/);
-		} finally {
-			vi.useRealTimers();
-		}
+			assert.equal(createResumeProgress(mode, false, progressTerminal), undefined);
 	});
 });
 

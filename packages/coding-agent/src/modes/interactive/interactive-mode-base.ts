@@ -81,6 +81,7 @@ import {
 import { dockScene, navigationShown } from "./navigation-scene.js";
 import { type BlockedStatus, ProgramStatusReporter } from "./program-status-reporter.ts";
 import { screenHoldOf } from "./screen-hold.ts";
+import { stopSessionLoading } from "./session-loading.js";
 import { startupShellTerminal } from "./startup-shell.ts";
 
 /** Move the transcript and nothing else: what a reserving overlay may release. */
@@ -328,6 +329,7 @@ export class InteractiveModeBase {
 	pendingMessagesContainer: Container;
 
 	statusContainer: Container;
+	readonly sessionLoadingContainer = new Container();
 
 	defaultEditor: CustomEditor;
 
@@ -730,6 +732,7 @@ export class InteractiveModeBase {
 	}
 
 	stopInteractiveTui(fullscreenExitOutput: FullscreenExitOutput): void {
+		stopSessionLoading(this);
 		const isFullscreen = this.renderer.mode === "fullscreen";
 		if (isFullscreen && fullscreenExitOutput === "transcript") {
 			// Atomic has no regular renderer to switch into, so pi-tui's own

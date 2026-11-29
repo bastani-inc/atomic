@@ -15,6 +15,7 @@ import { setRegisteredThemes, stopThemeWatcher, Text, theme } from "./interactiv
 import { clearChatForRerender } from "./interactive-render-chat.ts";
 import { StartupChatContainer } from "./interactive-startup-chat-container.ts";
 import { exitOnRefusedDecisionSetting } from "./refused-decision-setting.ts";
+import { withSessionLoading } from "./session-loading.js";
 
 const stopRendererWatchByMode = new WeakMap<InteractiveModeBase, () => void>();
 
@@ -92,7 +93,9 @@ InteractiveModeBase.prototype.bindCurrentSessionExtensions = async function (thi
 			newSession: async (options) => {
 				InteractiveModeBase.prototype.clearWorkingLoader.call(this);
 				try {
-					const result = await this.runtimeHost.newSession(options);
+					const result = await withSessionLoading(this, "Starting session", () =>
+						this.runtimeHost.newSession(options),
+					);
 					if (!result.cancelled) {
 						this.renderCurrentSessionState();
 						this.ui.requestRender();
@@ -104,7 +107,9 @@ InteractiveModeBase.prototype.bindCurrentSessionExtensions = async function (thi
 			},
 			fork: async (entryId, options) => {
 				try {
-					const result = await this.runtimeHost.fork(entryId, options);
+					const result = await withSessionLoading(this, "Forking session", () =>
+						this.runtimeHost.fork(entryId, options),
+					);
 					if (!result.cancelled) {
 						this.renderCurrentSessionState();
 						this.editor.setText(result.selectedText ?? "");

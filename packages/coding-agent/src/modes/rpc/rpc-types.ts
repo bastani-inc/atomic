@@ -251,6 +251,8 @@ export type RpcCommand =
 			 * peer's value is ignored.
 			 */
 			startedSession?: boolean;
+			/** Requests correlated phase messages on the interactive engine's private channel. */
+			reportLoadProgress?: true;
 	  }
 	| { id?: string; type: "import_session"; inputPath: string; cwdOverride?: string }
 	| { id?: string; type: "fork"; entryId: string }

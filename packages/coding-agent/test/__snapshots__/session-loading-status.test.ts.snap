@@ -1,0 +1,91 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`snapshots every loading frame in catppuccin-frappe 1`] = `
+[
+  " \\e[38;2;81;87;109m∀\\e[39m \\e[38;2;198;208;245mLoading session\\e[39m\\e[38;2;181;191;226m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;111;105;139m∀\\e[39m \\e[38;2;198;208;245mLoading session\\e[39m\\e[38;2;181;191;226m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;154;130;182m∀\\e[39m \\e[38;2;198;208;245mLoading session\\e[39m\\e[38;2;181;191;226m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;202;158;230m∀\\e[39m \\e[38;2;198;208;245mLoading session\\e[39m\\e[38;2;181;191;226m · Restoring checkout from snapshot\\e[39m",
+  " \\e[1m\\e[38;2;200;186;238m∀\\e[39m\\e[22m \\e[38;2;198;208;245mLoading session\\e[39m\\e[38;2;181;191;226m · Restoring checkout from snapshot\\e[39m",
+  " \\e[1m\\e[38;2;198;208;245m∀\\e[39m\\e[22m \\e[38;2;198;208;245mLoading session\\e[39m\\e[38;2;181;191;226m · Restoring checkout from snapshot\\e[39m",
+  " \\e[1m\\e[38;2;200;186;238m∀\\e[39m\\e[22m \\e[38;2;198;208;245mLoading session\\e[39m\\e[38;2;181;191;226m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;202;158;230m∀\\e[39m \\e[38;2;198;208;245mLoading session\\e[39m\\e[38;2;181;191;226m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;154;130;182m∀\\e[39m \\e[38;2;198;208;245mLoading session\\e[39m\\e[38;2;181;191;226m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;111;105;139m∀\\e[39m \\e[38;2;198;208;245mLoading session\\e[39m\\e[38;2;181;191;226m · Restoring checkout from snapshot\\e[39m",
+]
+`;
+
+exports[`snapshots every loading frame in catppuccin-latte 1`] = `
+[
+  " \\e[38;2;188;192;204m∀\\e[39m \\e[38;2;76;79;105mLoading session\\e[39m\\e[38;2;92;95;119m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;175;158;213m∀\\e[39m \\e[38;2;76;79;105mLoading session\\e[39m\\e[38;2;92;95;119m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;157;111;225m∀\\e[39m \\e[38;2;76;79;105mLoading session\\e[39m\\e[38;2;92;95;119m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;136;57;239m∀\\e[39m \\e[38;2;76;79;105mLoading session\\e[39m\\e[38;2;92;95;119m · Restoring checkout from snapshot\\e[39m",
+  " \\e[1m\\e[38;2;103;69;165m∀\\e[39m\\e[22m \\e[38;2;76;79;105mLoading session\\e[39m\\e[38;2;92;95;119m · Restoring checkout from snapshot\\e[39m",
+  " \\e[1m\\e[38;2;76;79;105m∀\\e[39m\\e[22m \\e[38;2;76;79;105mLoading session\\e[39m\\e[38;2;92;95;119m · Restoring checkout from snapshot\\e[39m",
+  " \\e[1m\\e[38;2;103;69;165m∀\\e[39m\\e[22m \\e[38;2;76;79;105mLoading session\\e[39m\\e[38;2;92;95;119m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;136;57;239m∀\\e[39m \\e[38;2;76;79;105mLoading session\\e[39m\\e[38;2;92;95;119m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;157;111;225m∀\\e[39m \\e[38;2;76;79;105mLoading session\\e[39m\\e[38;2;92;95;119m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;175;158;213m∀\\e[39m \\e[38;2;76;79;105mLoading session\\e[39m\\e[38;2;92;95;119m · Restoring checkout from snapshot\\e[39m",
+]
+`;
+
+exports[`snapshots every loading frame in catppuccin-macchiato 1`] = `
+[
+  " \\e[38;2;73;77;100m∀\\e[39m \\e[38;2;202;211;245mLoading session\\e[39m\\e[38;2;184;192;224m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;104;98;137m∀\\e[39m \\e[38;2;202;211;245mLoading session\\e[39m\\e[38;2;184;192;224m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;148;127;188m∀\\e[39m \\e[38;2;202;211;245mLoading session\\e[39m\\e[38;2;184;192;224m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;198;160;246m∀\\e[39m \\e[38;2;202;211;245mLoading session\\e[39m\\e[38;2;184;192;224m · Restoring checkout from snapshot\\e[39m",
+  " \\e[1m\\e[38;2;200;188;245m∀\\e[39m\\e[22m \\e[38;2;202;211;245mLoading session\\e[39m\\e[38;2;184;192;224m · Restoring checkout from snapshot\\e[39m",
+  " \\e[1m\\e[38;2;202;211;245m∀\\e[39m\\e[22m \\e[38;2;202;211;245mLoading session\\e[39m\\e[38;2;184;192;224m · Restoring checkout from snapshot\\e[39m",
+  " \\e[1m\\e[38;2;200;188;245m∀\\e[39m\\e[22m \\e[38;2;202;211;245mLoading session\\e[39m\\e[38;2;184;192;224m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;198;160;246m∀\\e[39m \\e[38;2;202;211;245mLoading session\\e[39m\\e[38;2;184;192;224m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;148;127;188m∀\\e[39m \\e[38;2;202;211;245mLoading session\\e[39m\\e[38;2;184;192;224m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;104;98;137m∀\\e[39m \\e[38;2;202;211;245mLoading session\\e[39m\\e[38;2;184;192;224m · Restoring checkout from snapshot\\e[39m",
+]
+`;
+
+exports[`snapshots every loading frame in catppuccin-mocha 1`] = `
+[
+  " \\e[38;2;112;117;159m∀\\e[39m \\e[38;2;205;214;244mLoading session\\e[39m\\e[38;2;166;173;200m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;127;132;156m∀\\e[39m \\e[38;2;205;214;244mLoading session\\e[39m\\e[38;2;166;173;200m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;120;155;208m∀\\e[39m \\e[38;2;205;214;244mLoading session\\e[39m\\e[38;2;166;173;200m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;137;180;250m∀\\e[39m \\e[38;2;205;214;244mLoading session\\e[39m\\e[38;2;166;173;200m · Restoring checkout from snapshot\\e[39m",
+  " \\e[1m\\e[38;2;184;210;255m∀\\e[39m\\e[22m \\e[38;2;205;214;244mLoading session\\e[39m\\e[38;2;166;173;200m · Restoring checkout from snapshot\\e[39m",
+  " \\e[1m\\e[38;2;238;244;255m∀\\e[39m\\e[22m \\e[38;2;205;214;244mLoading session\\e[39m\\e[38;2;166;173;200m · Restoring checkout from snapshot\\e[39m",
+  " \\e[1m\\e[38;2;184;210;255m∀\\e[39m\\e[22m \\e[38;2;205;214;244mLoading session\\e[39m\\e[38;2;166;173;200m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;137;180;250m∀\\e[39m \\e[38;2;205;214;244mLoading session\\e[39m\\e[38;2;166;173;200m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;120;155;208m∀\\e[39m \\e[38;2;205;214;244mLoading session\\e[39m\\e[38;2;166;173;200m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;127;132;156m∀\\e[39m \\e[38;2;205;214;244mLoading session\\e[39m\\e[38;2;166;173;200m · Restoring checkout from snapshot\\e[39m",
+]
+`;
+
+exports[`snapshots every loading frame in dark 1`] = `
+[
+  " \\e[38;2;102;102;102m∀\\e[39m \\e[39mLoading session\\e[39m\\e[38;2;128;128;128m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;102;102;102m∀\\e[39m \\e[39mLoading session\\e[39m\\e[38;2;128;128;128m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;138;190;183m∀\\e[39m \\e[39mLoading session\\e[39m\\e[38;2;128;128;128m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;138;190;183m∀\\e[39m \\e[39mLoading session\\e[39m\\e[38;2;128;128;128m · Restoring checkout from snapshot\\e[39m",
+  " \\e[1m\\e[39m∀\\e[39m\\e[22m \\e[39mLoading session\\e[39m\\e[38;2;128;128;128m · Restoring checkout from snapshot\\e[39m",
+  " \\e[1m\\e[39m∀\\e[39m\\e[22m \\e[39mLoading session\\e[39m\\e[38;2;128;128;128m · Restoring checkout from snapshot\\e[39m",
+  " \\e[1m\\e[39m∀\\e[39m\\e[22m \\e[39mLoading session\\e[39m\\e[38;2;128;128;128m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;138;190;183m∀\\e[39m \\e[39mLoading session\\e[39m\\e[38;2;128;128;128m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;138;190;183m∀\\e[39m \\e[39mLoading session\\e[39m\\e[38;2;128;128;128m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;102;102;102m∀\\e[39m \\e[39mLoading session\\e[39m\\e[38;2;128;128;128m · Restoring checkout from snapshot\\e[39m",
+]
+`;
+
+exports[`snapshots every loading frame in light 1`] = `
+[
+  " \\e[38;2;118;118;118m∀\\e[39m \\e[39mLoading session\\e[39m\\e[38;2;108;108;108m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;118;118;118m∀\\e[39m \\e[39mLoading session\\e[39m\\e[38;2;108;108;108m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;90;128;128m∀\\e[39m \\e[39mLoading session\\e[39m\\e[38;2;108;108;108m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;90;128;128m∀\\e[39m \\e[39mLoading session\\e[39m\\e[38;2;108;108;108m · Restoring checkout from snapshot\\e[39m",
+  " \\e[1m\\e[39m∀\\e[39m\\e[22m \\e[39mLoading session\\e[39m\\e[38;2;108;108;108m · Restoring checkout from snapshot\\e[39m",
+  " \\e[1m\\e[39m∀\\e[39m\\e[22m \\e[39mLoading session\\e[39m\\e[38;2;108;108;108m · Restoring checkout from snapshot\\e[39m",
+  " \\e[1m\\e[39m∀\\e[39m\\e[22m \\e[39mLoading session\\e[39m\\e[38;2;108;108;108m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;90;128;128m∀\\e[39m \\e[39mLoading session\\e[39m\\e[38;2;108;108;108m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;90;128;128m∀\\e[39m \\e[39mLoading session\\e[39m\\e[38;2;108;108;108m · Restoring checkout from snapshot\\e[39m",
+  " \\e[38;2;118;118;118m∀\\e[39m \\e[39mLoading session\\e[39m\\e[38;2;108;108;108m · Restoring checkout from snapshot\\e[39m",
+]
+`;

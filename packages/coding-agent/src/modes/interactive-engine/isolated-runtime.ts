@@ -1379,6 +1379,14 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 		options?: Parameters<AgentSessionRuntime["switchSession"]>[1],
 	): Promise<{ cancelled: boolean }> {
 		const settledBefore = this.settledEngineSession;
+		const onProgress = options?.onProgress;
+		let requestId: string | undefined;
+		const stopProgress =
+			onProgress &&
+			this.client.onInteractiveEngineMessage((event) => {
+				if (event.type === "engine_session_load_progress" && event.requestId === requestId)
+					onProgress(event.message);
+			});
 		this.hostSwitchInFlight += 1;
 		try {
 			// A session this host created just before the switch is the engine's new session, which it cannot tell by its ID.
@@ -1386,15 +1394,23 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 				options?.startedSession instanceof SessionManager &&
 				options.startedSession.getSessionId() === sessionId &&
 				options.startedSession.takeStartedSession();
-			const result = started
-				? await this.client.requestInternal<{ cancelled: boolean; notices?: readonly RpcResumeNotice[] }>({
-						type: "switch_session",
-						sessionId,
-						cwdOverride: options?.cwdOverride,
-						sessionDirectory: options?.sessionDirectory,
-						startedSession: true,
-					})
-				: await this.client.switchSession(sessionId, options?.cwdOverride, options?.sessionDirectory);
+			const result =
+				started || onProgress
+					? await this.client.requestInternal<{ cancelled: boolean; notices?: readonly RpcResumeNotice[] }>(
+							{
+								type: "switch_session",
+								sessionId,
+								cwdOverride: options?.cwdOverride,
+								sessionDirectory: options?.sessionDirectory,
+								startedSession: started || undefined,
+								reportLoadProgress: onProgress ? true : undefined,
+							},
+							(id) => {
+								requestId = id;
+							},
+						)
+					: await this.client.switchSession(sessionId, options?.cwdOverride, options?.sessionDirectory);
+			requestId = undefined;
 			if (!result.cancelled) {
 				this.discardHeldHostEvents();
 				this.queueResumeNotices(result.notices ?? []);
@@ -1410,6 +1426,7 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 					settled?.sessionLocation,
 					targetCwdOverride,
 				);
+				onProgress?.("Opening transcript");
 				await super.switchSession(targetSessionId, {
 					cwdOverride: targetCwdOverride,
 					sessionDirectory: targetSessionDirectory,
@@ -1421,6 +1438,7 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 			}
 			return { cancelled: result.cancelled };
 		} finally {
+			stopProgress?.();
 			this.hostSwitchInFlight -= 1;
 			if (!this.disposed && this.hostSwitchInFlight === 0 && this.hasPendingMirrorSync()) {
 				this.scheduleMirrorSync();

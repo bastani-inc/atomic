@@ -84,6 +84,7 @@ import {
 	beginPostStartupPromptTurn,
 	onPostStartupTimerFired,
 } from "./post-startup-highlight.ts";
+import { withSessionLoading } from "./session-loading.js";
 import { showSessionNotices } from "./session-notices.ts";
 import {
 	abortStartupShell,
@@ -320,6 +321,7 @@ InteractiveModeBase.prototype.init = async function (this: InteractiveModeBase):
 	);
 	const dock = new VStack([
 		{ component: pendingMessagesPreview, shrink: 1, minSize: 0 },
+		{ component: this.sessionLoadingContainer, shrink: 1, minSize: 0 },
 		{ component: this.statusContainer, shrink: 1, minSize: 0 },
 		{ component: this.widgetContainerAbove, shrink: 1, minSize: 0 },
 		{ component: this.usageMeter, shrink: 1, minSize: 1 },
@@ -336,6 +338,7 @@ InteractiveModeBase.prototype.init = async function (this: InteractiveModeBase):
 	this.mountInteractiveTui(this.ui, [
 		this.documentContainer,
 		pendingMessagesPreview,
+		this.sessionLoadingContainer,
 		this.statusContainer,
 		this.widgetContainerAbove,
 		this.usageMeter,
@@ -480,12 +483,16 @@ InteractiveModeBase.prototype.init = async function (this: InteractiveModeBase):
 	// can bind. Paint recent visible text while its private pages arrive, without binding a partial session.
 	let bootstrapPreview: Text | undefined;
 	try {
-		await waitForInteractiveEngineBound(this.runtimeHost, (lines) => {
-			if (this.isShuttingDown) return;
-			bootstrapPreview = new Text(lines.map(replaceControlCharacters).join("\n\n"), 1, 0);
-			this.chatContainer.addChild(bootstrapPreview);
-			this.ui.requestRender();
-		});
+		const waitForBinding = () =>
+			waitForInteractiveEngineBound(this.runtimeHost, (lines) => {
+				if (this.isShuttingDown) return;
+				bootstrapPreview = new Text(lines.map(replaceControlCharacters).join("\n\n"), 1, 0);
+				this.chatContainer.addChild(bootstrapPreview);
+				this.ui.requestRender();
+			});
+		if ((this.sessionManager.getEntryCount?.() ?? 0) > 0)
+			await withSessionLoading(this, "Loading session", waitForBinding);
+		else await waitForBinding();
 	} finally {
 		if (bootstrapPreview) {
 			this.chatContainer.removeChild(bootstrapPreview);
