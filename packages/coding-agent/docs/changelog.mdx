@@ -10,6 +10,21 @@ description: "What's new in Atomic"
   The publish-release skill regenerates this page as part of preparing the release PR.
 */}
 
+<Update label="November 29, 2026" description="0.10.23-alpha.1">
+
+Atomic adds subscription usage tracking for Copilot, Kimi, and Z.AI token logins, clearer ChatGPT limit notices, and two GitHub Copilot decision models.
+
+**Subscription usage**
+
+- **Check usage for Copilot, Kimi, and Z.AI token logins.** `/usage` and `atomic usage` now show your subscription limits when you sign in with a token or environment variable for GitHub Copilot, Kimi For Coding (including monthly quota and plan level), Z.AI, and Z.AI Coding CN ([#6912](https://github.com/bastani-inc/atomic/pull/6912)).
+- **Spot and manage ChatGPT plan limits.** When a Sign in with ChatGPT account hits a plan or app limit, Atomic remembers it across restarts, shows **Usage limit reached** in chat and at the top of `/usage` with a **Manage usage** shortcut (`m`) to ChatGPT Settings, includes it in JSON, RPC, and SDK usage reports, and clears it once a later request succeeds ([#6912](https://github.com/bastani-inc/atomic/pull/6912)).
+
+**Models**
+
+- **New GitHub Copilot decision models.** Added `github-copilot/microsoft-decision-1.1` and `github-copilot/gpt-6-luna-decisions` for both OAuth and API-key logins ([#6912](https://github.com/bastani-inc/atomic/pull/6912)).
+
+</Update>
+
 <Update label="November 29, 2026" description="0.10.22">
 
 Atomic makes it safer to quit, pick up where you left off, and switch between conversations.
