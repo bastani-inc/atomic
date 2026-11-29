@@ -60,10 +60,10 @@ const AUTH_FILE_LOCK_WAIT_MS = 30_000;
 const AUTH_FILE_SYNC_LOCK_WAIT_MS = 200;
 /** proper-lockfile's default stale window, which a lock given no `stale` option has. */
 const DEFAULT_LOCK_STALE_MS = 10_000;
-/** How old the auth.json lock must be before a synchronous save judges it left by a killed process. */
-const AUTH_FILE_SYNC_LOCK_STALE_MS = DEFAULT_LOCK_STALE_MS;
-/** How old the auth.json lock must be before an asynchronous save or a deletion judges it left by a killed process. */
-const AUTH_FILE_ASYNC_LOCK_STALE_MS = 30_000;
+/** All contenders for auth.json must agree on when the same lock becomes stale. */
+const AUTH_FILE_LOCK_STALE_MS = 30_000;
+/** Refresh before older synchronous contenders would consider the lock stale (10 seconds). */
+const AUTH_FILE_LOCK_HEARTBEAT_MS = 5_000;
 const AUTH_FILE_LOCK_POLL_MIN_MS = 10;
 /** Low enough that a waiter which has backed off still competes with the processes polling at the minimum. */
 const AUTH_FILE_LOCK_POLL_MAX_MS = 50;
@@ -337,21 +337,22 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 		// Lock the resolved file so symlinked aliases of auth.json share one lock (pi #11655).
 		const resolved = resolveAuthLockPath(path);
 		return waitForLockSync(
-			(fs) => lockfile.lockSync(resolved, { realpath: false, stale: AUTH_FILE_SYNC_LOCK_STALE_MS, fs }),
-			this.authFileLockWait(resolved, AUTH_FILE_SYNC_LOCK_WAIT_MS, AUTH_FILE_SYNC_LOCK_STALE_MS, () => true),
+			(fs) =>
+				lockfile.lockSync(resolved, {
+					realpath: false,
+					stale: AUTH_FILE_LOCK_STALE_MS,
+					update: AUTH_FILE_LOCK_HEARTBEAT_MS,
+					fs,
+				}),
+			this.authFileLockWait(resolved, AUTH_FILE_SYNC_LOCK_WAIT_MS, () => true),
 		);
 	}
 
 	/** How a save waits for the lock of the resolved auth file `path`; `retryEperm` decides whether a Windows EPERM is retried. */
-	private authFileLockWait(
-		path: string,
-		holderWaitMs: number,
-		staleMs: number,
-		retryEperm: () => boolean,
-	): Omit<LockWait, "takeOver"> {
+	private authFileLockWait(path: string, holderWaitMs: number, retryEperm: () => boolean): Omit<LockWait, "takeOver"> {
 		return {
 			lockPath: `${path}.lock`,
-			staleMs,
+			staleMs: AUTH_FILE_LOCK_STALE_MS,
 			holderWaitMs,
 			pollMinMs: AUTH_FILE_LOCK_POLL_MIN_MS,
 			pollMaxMs: AUTH_FILE_LOCK_POLL_MAX_MS,
@@ -501,7 +502,7 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 				// Lock the resolved file so symlinked aliases share one lock (pi #11655).
 				const resolved = await resolveExistingAuthPathAsync(path);
 				// A stale lock is removed only under the takeover mutex, while it is still stale (#5161).
-				const guard = guardLockRemoval(`${resolved}.lock`, AUTH_FILE_ASYNC_LOCK_STALE_MS);
+				const guard = guardLockRemoval(`${resolved}.lock`, AUTH_FILE_LOCK_STALE_MS);
 				try {
 					releases.push({
 						path,
@@ -512,7 +513,8 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 							// then receives the actionable lock error instead of an abandoned
 							// request that poisons the engine's ordinary command lane.
 							retries: AUTH_DELETE_LOCK_RETRY_OPTIONS,
-							stale: AUTH_FILE_ASYNC_LOCK_STALE_MS,
+							stale: AUTH_FILE_LOCK_STALE_MS,
+							update: AUTH_FILE_LOCK_HEARTBEAT_MS,
 							fs: guard.fs,
 						}),
 					});
@@ -555,7 +557,6 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 		options: { readonly synchronousWait?: boolean } = {},
 	): Promise<T> {
 		await this.ensureParentDirAsync();
-		const staleMs = options.synchronousWait ? AUTH_FILE_SYNC_LOCK_STALE_MS : AUTH_FILE_ASYNC_LOCK_STALE_MS;
 		const holderWaitMs = options.synchronousWait ? AUTH_FILE_SYNC_LOCK_WAIT_MS : AUTH_FILE_LOCK_WAIT_MS;
 
 		let release: (() => Promise<void>) | undefined;
@@ -576,14 +577,15 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 					lockfile.lock(resolved, {
 						realpath: false,
 						retries: 0,
-						stale: staleMs,
+						stale: AUTH_FILE_LOCK_STALE_MS,
+						update: AUTH_FILE_LOCK_HEARTBEAT_MS,
 						fs,
 						onCompromised: (err) => {
 							lockCompromised = true;
 							lockCompromisedError = err;
 						},
 					}),
-				this.authFileLockWait(resolved, holderWaitMs, staleMs, () => ++epermRetries <= 5),
+				this.authFileLockWait(resolved, holderWaitMs, () => ++epermRetries <= 5),
 			);
 
 			throwIfCompromised();
