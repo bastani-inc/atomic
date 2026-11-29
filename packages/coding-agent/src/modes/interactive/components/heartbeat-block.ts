@@ -2,6 +2,7 @@ import { type Component, Text, truncateToWidth, visibleWidth, wrapTextWithAnsi }
 import { theme } from "../theme/theme.js";
 import { keyHintIfBound } from "./keybinding-hints.js";
 import { slashCommandHint } from "./nav-keys.ts";
+import { DETAIL_PREFIX } from "./notice-line.ts";
 import { ToolBlock, ToolBlockRecords } from "./tool-block.ts";
 
 /** One row of a heartbeat record: shortened to the width, or wrapped onto further rows when `wrap` is set. */
@@ -51,12 +52,17 @@ export class HeartbeatBlock implements Component {
 	render(width: number): string[] {
 		const expand = this.spec.expandable && !this.spec.expanded ? keyHintIfBound("app.tools.expand", "to expand") : "";
 		const inspect = this.spec.hint === undefined ? "" : slashCommandHint(this.spec.hint);
-		const hint = theme.fg("dim", [inspect, expand].filter(Boolean).join(" · "));
-		const records = this.spec.records.length === 0 ? [[hint]] : this.spec.records.map((rows) => [...rows]);
-		if (this.spec.records.length > 0) records[records.length - 1]?.push(hint);
+		const hint = [inspect, expand].filter(Boolean).join(" · ");
+		const pad = Math.max(0, Math.min(Math.floor(this.spec.outputPad ?? 1), Math.floor(width) - 1));
+		const hintRoom = width - pad - DETAIL_PREFIX.length;
+		const hints =
+			inspect && expand && visibleWidth(hint) > hintRoom && visibleWidth(expand) <= hintRoom
+				? [inspect, expand]
+				: [hint];
+		const records = this.spec.records.length === 0 ? [[]] : this.spec.records.map((rows) => [...rows]);
+		records.at(-1)?.push(...hints.map((text) => theme.fg("dim", text)));
 		// The title and subject stay whole while they can: facts are dropped from the right first, as a notice's are,
 		// and only then is the subject shortened.
-		const pad = Math.max(0, Math.min(Math.floor(this.spec.outputPad ?? 1), Math.floor(width) - 1));
 		const subject = this.spec.subject;
 		const subjectWidth = subject === undefined ? 0 : 3 + visibleWidth(subject);
 		const room = Math.floor(width) - pad - 2 - visibleWidth(this.spec.title);

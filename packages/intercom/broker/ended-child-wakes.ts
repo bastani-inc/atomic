@@ -85,6 +85,8 @@ export interface EndedChildWakeRequest {
 	/** Names this wake; the owner's answer must carry it. */
 	readonly wakeId: string;
 	readonly waker: EndedChildWaker;
+	/** The waking message's display text, without attachments. */
+	readonly messageText?: string;
 	/** How far down a chain of wakes this one is (1: its sender was not itself woken). */
 	readonly depth: number;
 }

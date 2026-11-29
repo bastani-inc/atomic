@@ -137,6 +137,7 @@ test("a message to a subagent that finished on its own is queued, and only the f
 			wakeId: "w",
 			waker: { id: "peer", name: "peer" },
 			depth: 1,
+			messageText: "hello",
 		},
 	);
 	const second = departed.admitWake(CHILD, wakeSender(), send("m2"));

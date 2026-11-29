@@ -2770,6 +2770,7 @@ class IntercomBroker {
       wakeId: wake.wakeId,
       from: wake.waker,
       depth: wake.depth,
+      ...(wake.messageText === undefined ? {} : { messageText: wake.messageText }),
     });
   }
 

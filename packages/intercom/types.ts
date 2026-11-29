@@ -467,6 +467,7 @@ export type BrokerMessage =
 			wakeId: string;
 			from: { id: string; name?: string };
 			depth: number;
+			messageText?: string;
 	  }
 	/** #4326: `handoffId` identifies this handoff, so the owner's acknowledgement cannot confirm another reply that reuses the message id. */
 	| { type: "released_child_reply"; childName: string; handoffId: string; replyTo: string; from: SessionInfo; message: Message }

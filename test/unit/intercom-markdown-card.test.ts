@@ -455,6 +455,10 @@ test("inbound card collapses >4 rendered rows to 3 rows + hint and shows full bo
 		new InlineMessageComponent(from, twentyRowMsg, theme, { expanded: false }).render(120).join("\n"),
 	);
 	assert.match(collapsed, /line 1\n {3}line 2\n {3}line 3\n {3}… \+17 lines \(ctrl\+o to expand\)/);
+	const narrowPreview = stripTerminalSequences(
+		new InlineMessageComponent(from, twentyRowMsg, theme, { expanded: false }).render(26).join("\n"),
+	);
+	assert.match(narrowPreview, /\(ctrl\+o to expand\)/, "prefer the usable cue to a clipped count at narrow widths");
 	assert.doesNotMatch(collapsed, /line 4/);
 
 	const expanded = stripTerminalSequences(

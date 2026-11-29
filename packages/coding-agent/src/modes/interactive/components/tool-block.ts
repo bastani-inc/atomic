@@ -88,8 +88,7 @@ export function toolBlockPreviewLine(text: string, width: number, hasDetails = f
 	const [first, ...rest] = text.split("\n");
 	const line = first ?? "";
 	const hasMoreLines = rest.some((row) => row.trim() !== "");
-	const overflow = visibleWidth(line) > width;
-	if (!hasDetails && !hasMoreLines && !overflow) return line;
+	if (!hasDetails && !hasMoreLines && visibleWidth(line) <= width) return line;
 	const hint = toolBlockExpandHint();
 	const hintWidth = visibleWidth(hint);
 	const showHint = hintWidth > 0 && hintWidth + 1 < width;
@@ -103,13 +102,21 @@ export function collapseToolBlockLines(
 	limit: number,
 	expanded: boolean,
 	tail = false,
+	width?: number,
 ): string[] {
 	const count = Math.max(0, Math.floor(limit));
 	if (expanded || lines.length <= count) return [...lines];
 	const omitted = lines.length - count;
 	const hint = toolBlockExpandHint();
-	const label = `… +${omitted} ${tail ? "earlier " : ""}${omitted === 1 ? "line" : "lines"}${hint ? ` ${hint}` : ""}`;
-	const note = theme.fg("dim", label);
+	const countLabel = `… +${omitted} ${tail ? "earlier " : ""}${omitted === 1 ? "line" : "lines"}`;
+	const label = hint ? `${countLabel} ${hint}` : countLabel;
+	const content =
+		width !== undefined && visibleWidth(label) > width
+			? hint && visibleWidth(hint) <= width
+				? hint
+				: truncateToWidth(countLabel, width, "…")
+			: label;
+	const note = theme.fg("dim", content);
 	return tail ? [note, ...lines.slice(lines.length - count)] : [...lines.slice(0, count), note];
 }
 

@@ -153,7 +153,7 @@ function createCollapsibleMarkdownComponent(
 		render(width: number): string[] {
 			const rendered = markdown.render(width);
 			const truncated = !expanded && rendered.length > TOOL_BLOCK_LIMITS.inbound + 1;
-			const bodyLines = truncated ? collapseToolBlockLines(rendered, TOOL_BLOCK_LIMITS.inbound, false) : rendered;
+			const bodyLines = truncated ? collapseToolBlockLines(rendered, TOOL_BLOCK_LIMITS.inbound, false, false, width) : rendered;
 			const hint = !expanded && !truncated && hasMoreDetails ? toolBlockExpandHint() : "";
 			const lines = heading ? [heading, ...bodyLines] : bodyLines;
 			return hint ? [...lines, hint] : lines;

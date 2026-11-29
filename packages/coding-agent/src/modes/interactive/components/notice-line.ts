@@ -2,7 +2,7 @@ import { type Component, Text, truncateToWidth, visibleWidth } from "@bastani/at
 import { terminalDisplayText } from "../../../utils/terminal-text.ts";
 import { type ThemeColor, theme } from "../theme/theme.js";
 import { TASK_MARKS } from "./task-marks.ts";
-import { collapseToolBlockLines, ToolBlock } from "./tool-block.ts";
+import { collapseToolBlockLines, ToolBlock, toolBlockExpandHint } from "./tool-block.ts";
 
 /**
  * How the subject of a notice ended or stands. A started subject reads as `success`; `waiting` is a subagent released
@@ -121,7 +121,7 @@ function fittedSubject(spec: NoticeLineSpec, width: number): string | undefined 
 	return room >= 2 ? truncateToWidth(subject, room, "…") : undefined;
 }
 
-/** A notice in the transcript: exactly one line collapsed; expanded, the line and its detail under it. */
+/** A notice in the transcript: a title, with a disclosure hint or expanded details below it when available. */
 export class NoticeLine implements Component {
 	private readonly spec: NoticeLineSpec;
 	private expanded: boolean;
@@ -145,6 +145,7 @@ export class NoticeLine implements Component {
 		const detail =
 			this.spec.detail === undefined ? "" : terminalDisplayText(this.spec.detail).replaceAll("\t", "    ").trimEnd();
 		const safeDetail = detail.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, " ");
+		const hint = safeDetail && !this.expanded && !this.spec.countHiddenDetail ? toolBlockExpandHint() : "";
 		return new ToolBlock({
 			status: noticeStatus(this.spec.status),
 			title: new Text(title, 0, 0),
@@ -156,7 +157,9 @@ export class NoticeLine implements Component {
 						? new Text(theme.fg("muted", safeDetail), 0, 0)
 						: this.spec.countHiddenDetail
 							? new Text(collapseToolBlockLines(safeDetail.split("\n"), 0, false).join("\n"), 0, 0)
-							: undefined,
+							: hint
+								? { invalidate() {}, render: (available) => (visibleWidth(hint) <= available ? [hint] : []) }
+								: undefined,
 			outputPad: this.spec.outputPad,
 		}).render(width);
 	}

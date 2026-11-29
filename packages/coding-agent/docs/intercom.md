@@ -43,7 +43,7 @@ Sent messages are recorded in session history and confirmed with a notification.
 
 ### From the agent
 
-Agents list sessions and exchange messages through the `intercom` tool. Collapsed transcript rows show the outcome and a short message preview. When a row hides text or delivery details, it shows your expand shortcut (`Ctrl+O` by default). In fullscreen mode, you can also click the row to expand it.
+Agents list sessions and exchange messages through the `intercom` tool. Collapsed transcript rows show the outcome and a short message preview. When a row hides text or delivery details, it shows your expand shortcut (`Ctrl+O` by default). In fullscreen mode, you can also click the row to expand it. If a message wakes a subagent, expand the wake notice in the session that launched it to see the message and the full subagent and sender IDs.
 
 Examples:
 

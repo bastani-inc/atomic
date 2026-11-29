@@ -158,7 +158,12 @@ test(
 		assert.equal(sibling.client.wakesEndedChildren, true, "this broker wakes ended children");
 
 		const startedAt = performance.now();
-		const first = await sibling.client.send(childName, { text: "one more thing", wakeEndedRecipient: true });
+		const firstText = "Hidden context\none more thing";
+		const first = await sibling.client.send(childName, {
+			text: firstText,
+			displayRanges: [{ start: "Hidden context\n".length, end: firstText.length }],
+			wakeEndedRecipient: true,
+		});
 		assert.ok(performance.now() - startedAt < ANSWERED_AT_ONCE_MS, "the send returns at once");
 		assert.equal(first.delivered, false);
 		assert.equal(first.queued, true, first.reason);
@@ -169,6 +174,7 @@ test(
 		assert.equal(wake!.childId, "sibling:0");
 		assert.equal(wake!.depth, 1);
 		assert.deepEqual(wake!.from, { id: sibling.client.sessionId, name: "sibling-sender" });
+		assert.equal(wake!.messageText, "one more thing", "the owner's wake notice receives the displayed text only");
 
 		assert.equal(owner.client.answerEndedChildWake(childName, wake!.wakeId, true), true);
 		const second = await sibling.client.send(childName, { text: "and another", wakeEndedRecipient: true });
@@ -181,7 +187,7 @@ test(
 		assert.deepEqual(
 			resumed.received.map(({ from, message }) => ({ from: from.name, text: message.content.text })),
 			[
-				{ from: "sibling-sender", text: "one more thing" },
+				{ from: "sibling-sender", text: firstText },
 				{ from: "sibling-sender", text: "and another" },
 			],
 			"each message reaches the resumed subagent once, in order",

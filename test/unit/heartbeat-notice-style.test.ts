@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { visibleWidth } from "@bastani/atomic-tui";
-import { afterEach, test } from "vitest";
+import { getKeybindings, setKeybindings, visibleWidth } from "@bastani/atomic-tui";
+import { afterEach, beforeEach, test } from "vitest";
+import { KeybindingsManager } from "../../packages/coding-agent/src/core/keybindings.ts";
 import type { TaskHeartbeatDetails } from "../../packages/coding-agent/src/core/tasks/heartbeat-notice.js";
 import { CustomMessageComponent } from "../../packages/coding-agent/src/modes/interactive/components/custom-message.js";
 import { TASK_HEARTBEAT_COLLAPSED_TASKS } from "../../packages/coding-agent/src/modes/interactive/components/task-heartbeat-message.js";
@@ -14,7 +15,10 @@ const WIDTHS = [40, 80, 120] as const;
 const BACKGROUND_OR_BORDER = /\x1b\[48;|\x1b\[(?:4[0-7]|10[0-7])m|[╭╮╰╯┌┐└┘]/;
 
 const previousNoColor = process.env.NO_COLOR;
+const previousKeybindings = getKeybindings();
+beforeEach(() => setKeybindings(new KeybindingsManager()));
 afterEach(() => {
+	setKeybindings(previousKeybindings);
 	if (previousNoColor === undefined) delete process.env.NO_COLOR;
 	else process.env.NO_COLOR = previousNoColor;
 });
@@ -75,7 +79,8 @@ test("a task heartbeat is a notice: one ♥ header row, a ⎿ row per task and t
 		assert.match(rows[1] ?? "", /^ {3}⎿ {2}shell task-shell-1 npm run/);
 		assert.match(rows[2] ?? "", /^ {3}⎿ {2}shell task-shell-2/);
 		assert.match(rows[3] ?? "", /^ {6}\/tasks to inspect/);
-		assert.equal(rows.length, 4, "collapsed: header, one row per task, and the hint");
+		assert.match(rows.at(-1) ?? "", /ctrl\+o to expand$/);
+		assert.equal(rows.length, width === 40 ? 5 : 4, "the expand hint wraps separately only when needed");
 		for (const line of lines) {
 			assert.doesNotMatch(line, BACKGROUND_OR_BORDER);
 			assert.ok(visibleWidth(line) <= width);

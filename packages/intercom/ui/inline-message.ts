@@ -171,7 +171,7 @@ export class InlineMessageComponent implements Component {
 			render: (bodyWidth: number) => {
 				const rendered = this.markdown.render(bodyWidth);
 				if (this.expanded || rendered.length <= 4) return rendered;
-				return collapseToolBlockLines(rendered, TOOL_BLOCK_LIMITS.inbound, false);
+				return collapseToolBlockLines(rendered, TOOL_BLOCK_LIMITS.inbound, false, false, bodyWidth);
 			},
 		};
 

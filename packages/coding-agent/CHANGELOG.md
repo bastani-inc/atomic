@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Intercom now previews sent messages and shows the configured expand shortcut when more details are hidden. Subagent, code mode, and web tool results also show the shortcut when they hide details.
+- Intercom now previews sent messages and subagent wake messages, and shows the configured expand shortcut when more details are hidden. Task notices, subagent, code mode, and web tool results also show the shortcut when they hide details.
 
 ## [0.10.20-alpha.2] - 2026-11-28
 
