@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Long sessions with many subagents or worktree snapshots reopen faster, especially on shared PostgreSQL. Older history and interrupted subagents are still available after reopening.
+- Reopening a long session with `atomic --session <id>` is faster, especially on shared PostgreSQL. Atomic still keeps older messages available and restores interrupted subagents.
 
 ## [0.10.19] - 2026-11-28
 
