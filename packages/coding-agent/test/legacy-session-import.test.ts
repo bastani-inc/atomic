@@ -322,27 +322,26 @@ describe("legacy JSONL sessions in the default store", () => {
 		}
 	}
 
-	it("refuses a bad append without converting the legacy file (#6868)", async () => {
+	it("repairs a new append without changing the source legacy file (#6868)", async () => {
 		const path = writeLegacy(fixtures.v4);
 		const before = readFileSync(path, "utf8");
 		await withDefaultStore(async (store) => {
-			await assert.rejects(
-				store.append(
-					ids.v4,
-					[
-						{
-							type: "custom",
-							customType: "test",
-							id: "bad",
-							parentId: "bad",
-							timestamp: fixtures.v4.createdAt,
-						},
-					],
-					{ expectSeq: fixtures.v4.lines(cwd).length - 1 },
-				),
-				/own parent/,
+			const appended = await store.append(
+				ids.v4,
+				[
+					{
+						type: "custom",
+						customType: "test",
+						id: "bad",
+						parentId: "bad",
+						timestamp: fixtures.v4.createdAt,
+					},
+				],
+				{ expectSeq: fixtures.v4.lines(cwd).length - 1 },
 			);
-			assert.deepEqual(convertedIds(), []);
+			assert.equal(appended.repaired?.[0]?.kind, "parent");
+			assert.equal((await store.load(ids.v4)).entries.at(-1)?.parentId, null);
+			assert.deepEqual(convertedIds(), [ids.v4]);
 			assert.equal(readFileSync(path, "utf8"), before);
 		});
 	});

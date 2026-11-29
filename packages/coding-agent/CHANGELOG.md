@@ -15,7 +15,8 @@
 
 - Reopening a long session with `atomic --session <id>` is faster, especially on shared PostgreSQL. Atomic still keeps older messages available and restores interrupted subagents.
 - Sessions with damaged history links now open instead of hanging.
-- Atomic refuses new damaged history links and automatically fixes them during import, keeping the messages and telling you what changed.
+- Atomic automatically fixes broken history links and duplicate entry IDs when it writes or imports sessions, keeping the messages and reporting what changed.
+- A repeated entry ID in an older session no longer disconnects messages that followed the earlier entry.
 - `/quit` now closes cleanly when a finished background task is waiting to report back. Its result is still available when you reopen the session ([#6869](https://github.com/bastani-inc/atomic/issues/6869)).
 - `/usage` keeps your saved figures when a sign-in refresh finishes after its timeout ([#6849](https://github.com/bastani-inc/atomic/issues/6849)).
 

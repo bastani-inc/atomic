@@ -19,6 +19,7 @@ import {
 } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import { snapshotIndexTables } from "../../packages/coding-agent/src/core/worktree-snapshot/blob-store.js";
 import { openPostgresDatabase } from "../../packages/storage-postgres/postgres.js";
+import { seedLegacyHistory } from "../helpers/legacy-session-parent-fixture.js";
 import { holdOlderBuildMarker } from "../helpers/older-build-marker.js";
 import {
 	type PostgresScope,
@@ -473,17 +474,11 @@ describe.skipIf(postgresSkipReason !== undefined)(
 						message("dup", "p3"),
 						message("p5", "dup"),
 					];
-					await store.create(header("plain"), pEntries);
-					const f1 = await clone(store, "plain", "fork1");
-					await store.append("fork1", [message("f1a", "p5"), message("dup", "f1a")], {
-						expectSeq: f1.lastSeq,
-						epoch: f1.epoch,
-					});
-					const f2 = await clone(store, "fork1", "fork2");
-					await store.append("fork2", [message("f2a", "dup")], {
-						expectSeq: f2.lastSeq,
-						epoch: f2.epoch,
-					});
+					await seedLegacyHistory(database, "", store, "plain", pEntries);
+					const f1Entries = [...pEntries, message("f1a", "p5"), message("dup", "f1a")];
+					await seedLegacyHistory(database, "", store, "fork1", f1Entries, { donor: "plain" });
+					await seedLegacyHistory(database, "", store, "fork2", f1Entries, { donor: "fork1" });
+					await store.append("fork2", [message("f2a", "dup")], { expectSeq: f1Entries.length });
 
 					await database.run("DELETE FROM snapshot_session_links WHERE session_id = 'plain' AND seq = 5");
 					await database.run(

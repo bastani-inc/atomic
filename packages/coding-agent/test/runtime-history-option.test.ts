@@ -101,7 +101,7 @@ test("SDK and RPC report the same automatic import repairs (#6868)", async () =>
 		return path;
 	};
 	assert.deepEqual((await runtime.importFromJsonl(file("sdk"))).repaired, [
-		{ sessionId: "sdk", entryId: "child", parentId: "parent" },
+		{ kind: "parent", sessionId: "sdk", entryId: "child", parentId: "parent", newParentId: null },
 	]);
 	const handle = createRpcCommandHandler({
 		runtimeHost: runtime,
@@ -111,7 +111,9 @@ test("SDK and RPC report the same automatic import repairs (#6868)", async () =>
 	});
 	const response = await handle({ type: "import_session", inputPath: file("rpc") });
 	assert.ok(response?.success && response.command === "import_session");
-	assert.deepEqual(response.data.repaired, [{ sessionId: "rpc", entryId: "child", parentId: "parent" }]);
+	assert.deepEqual(response.data.repaired, [
+		{ kind: "parent", sessionId: "rpc", entryId: "child", parentId: "parent", newParentId: null },
+	]);
 	assert.equal((await runtime.session.sessionManager.readEntry("child"))?.parentId, null);
 });
 

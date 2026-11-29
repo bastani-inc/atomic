@@ -395,7 +395,7 @@ test("a compacted chat shows its earlier stop without carrying that evidence int
 				.getBranch()
 				.find((e) => e.type === "custom_message" && e.customType === "task-completion");
 			assert.ok(entry);
-			const other = await SessionManager.inMemory(process.cwd(), undefined, [entry]);
+			const other = await SessionManager.inMemory(process.cwd(), undefined, [{ ...entry, parentId: null }]);
 			const message = other.buildSessionContext().messages.find((m) => m.role === "custom");
 			assert.ok(message);
 			const card = TaskCompletionMessage.fromMessage(message, false);

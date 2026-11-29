@@ -180,8 +180,8 @@ test("CLI import reports automatic repairs and keeps the source file unchanged (
 	const destination = machine("b");
 	const imported = await storage(destination, ["import", exports]);
 	assert.equal(imported.code, 0, imported.err);
-	assert.match(imported.out, /Repaired 1 broken history link, starting separate branches/);
-	assert.ok(imported.out.includes(`entry "${first}" (removed parent "${second}")`));
+	assert.match(imported.out, /Repaired 1 history problem/);
+	assert.ok(imported.out.includes(`entry "${first}" (removed parent "${second}", starting a separate branch)`));
 	assert.equal(readFileSync(path, "utf8"), original);
 	assert.equal((await (await sessionStore(destination)).load(id)).entries[0]?.parentId, null);
 });

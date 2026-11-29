@@ -7,11 +7,14 @@ import {
 	type VerbatimCompactionDetails,
 } from "../../packages/coding-agent/src/core/compaction/compaction-types.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
+import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
+import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
 import {
 	readSessionHistory,
 	readSessionHistoryChunks,
 } from "../../packages/coding-agent/src/core/storage/session/history-pages.js";
 import { MemorySessionStore } from "../../packages/coding-agent/src/core/storage/session/memory-session-store.js";
+import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import type { OperationId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
 import {
 	type TaskLease,
@@ -23,6 +26,7 @@ import {
 	readTaskTranscript,
 	readTaskTranscriptSnapshot,
 } from "../../packages/coding-agent/src/core/tasks/transcript.js";
+import { seedLegacyHistory } from "../helpers/legacy-session-parent-fixture.js";
 import { makeTempDirectory, removeTempDirectory } from "../helpers/runtime.js";
 import { taskFixture } from "../helpers/task-projection.js";
 
@@ -266,11 +270,23 @@ test("a legacy task cursor can continue inside an oversized failed assistant rep
 	}
 });
 
+async function legacyTranscript(id: string, entries: readonly SessionEntry[]) {
+	const database = await openNodeSqliteDatabase(":memory:");
+	const store = await SqlSessionStore.open(database);
+	await seedLegacyHistory(database, "", store, id, entries);
+	return {
+		store,
+		close: async () => {
+			await store.close();
+			await database.close();
+		},
+	};
+}
+
 test("a raw reference page verifies distant duplicate IDs using metadata, without fetching earlier complete messages (#5593)", async () => {
-	const store = new MemorySessionStore();
 	const ids = ["A", ...Array.from({ length: 300 }, (_, i) => `B-${i}`), "A"];
-	await store.create(
-		{ version: 4, id: "distant", cwd: "/project", createdAt: "2026-01-01T00:00:00Z" },
+	const { store, close } = await legacyTranscript(
+		"distant",
 		ids.map((id) => ({
 			type: "message",
 			id,
@@ -319,12 +335,11 @@ test("a raw reference page verifies distant duplicate IDs using metadata, withou
 			},
 		);
 	} finally {
-		await store.close();
+		await close();
 	}
 });
 
 test("saved task references retain the first occurrence of a repeated public item id (#5593)", async () => {
-	const store = new MemorySessionStore();
 	const raw = (id: string) => ({
 		type: "message" as const,
 		id,
@@ -332,11 +347,7 @@ test("saved task references retain the first occurrence of a repeated public ite
 		timestamp: "2026-01-01T00:00:01Z",
 		message: { role: "user" as const, content: id, timestamp: 1 },
 	});
-	await store.create({ version: 4, id: "repeated", createdAt: "2026-01-01T00:00:00Z", cwd: "/project" }, [
-		raw("repeated"),
-		raw("middle"),
-		raw("repeated"),
-	]);
+	const { store, close } = await legacyTranscript("repeated", [raw("repeated"), raw("middle"), raw("repeated")]);
 	try {
 		await withTranscript(
 			{
@@ -357,7 +368,7 @@ test("saved task references retain the first occurrence of a repeated public ite
 			},
 		);
 	} finally {
-		await store.close();
+		await close();
 	}
 });
 

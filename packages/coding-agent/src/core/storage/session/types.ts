@@ -449,6 +449,10 @@ export interface SessionWriteOptions {
 export interface SessionWriteResult {
 	readonly lastSeq: number;
 	readonly epoch?: string;
+	/** Present only when this write changed the supplied history. */
+	readonly repaired?: readonly import("./parent-links.js").SessionParentRepair[];
+	/** The entries as written, when they differ from what the caller supplied. */
+	readonly entries?: readonly SessionEntry[];
 }
 
 /** A blob a session holds: the lowercase hex SHA-256 of its bytes, and how many bytes it has. */
@@ -697,7 +701,7 @@ export interface SessionStore {
 		sessionId: string,
 		entries: readonly SessionEntry[],
 		options: SessionWriteOptions,
-	): Promise<{ readonly lastSeq: number }>;
+	): Promise<SessionWriteResult>;
 	replace(
 		sessionId: string,
 		header: SessionRecordHeader,

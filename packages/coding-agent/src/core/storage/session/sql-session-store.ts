@@ -89,7 +89,17 @@ import {
 import { announceHistoryLoad, hasHistoryLoadObserver } from "./history-load-observer.ts";
 import { registerHistorySnapshot } from "./history-snapshot.js";
 import { inJsonList } from "./json-list.js";
-import { SessionParentIndex, validateSessionParentWrites } from "./parent-links.js";
+import {
+	pairedForkEntry,
+	type RepairedSessionEntries,
+	repairedWriteResult,
+	repairSessionParentWrites,
+	SessionDuplicateEntryError,
+	SessionInvalidParentError,
+	SessionParentIndex,
+	SessionParentRepairer,
+	validateSessionParentWrites,
+} from "./parent-links.js";
 import {
 	branchRanges,
 	childCatalogCut,
@@ -1951,14 +1961,12 @@ export class SqlSessionStore implements SessionStore {
 		return this.writing(header.id, this.writeCreate(header, entries));
 	}
 
-	private async writeCreate(
-		header: SessionRecordHeader,
-		entries: readonly SessionEntry[],
-	): Promise<SessionWriteResult> {
+	private async writeCreate(header: SessionRecordHeader, input: readonly SessionEntry[]): Promise<SessionWriteResult> {
 		this.assertOpen();
 		validateSessionHeader(header);
-		validateSessionEntries(entries);
-		validateSessionParentWrites(entries);
+		validateSessionEntries(input);
+		const prepared = repairSessionParentWrites(header.id, input);
+		const entries = prepared.entries;
 		const existing = this.newSessionRead(header.id);
 		let written: WrittenEntry[] = [];
 		let writtenRow: WrittenRow | undefined;
@@ -1984,7 +1992,7 @@ export class SqlSessionStore implements SessionStore {
 		if (this.appendFunction !== undefined && writtenRow !== undefined && entries.length <= WRITTEN_PARENT_POSITIONS)
 			writtenRow = { ...writtenRow, parents: new SessionParentIndex(entries) };
 		this.rememberWritten(header.id, writtenRow);
-		return created;
+		return { ...created, ...repairedWriteResult(prepared) };
 	}
 
 	/**
@@ -2062,7 +2070,22 @@ export class SqlSessionStore implements SessionStore {
 		if (this.create !== SqlSessionStore.prototype.create) return undefined;
 		if (!("read" in entries)) {
 			validateSessionEntries(entries);
-			validateSessionParentWrites(entries);
+			const prepared = repairSessionParentWrites(header.id, entries);
+			if (prepared.repaired.length > 0) {
+				const repaired: SessionForkStream = {
+					async *read() {
+						for (const [index, entry] of entries.entries())
+							yield pairedForkEntry(
+								{ entry, reference: source.receipts.get(entry.id) },
+								prepared.entries[index]!,
+							);
+					},
+				};
+				const result = this.sharesTablesWith(source.store)
+					? await this.createStreamedFork(header, repaired, source)
+					: await this.createStagedFork(header, repaired, source);
+				return { ...result, ...repairedWriteResult(prepared) };
+			}
 		}
 		if (!this.sharesTablesWith(source.store)) {
 			if ("read" in entries)
@@ -2839,7 +2862,7 @@ export class SqlSessionStore implements SessionStore {
 		let summary = applySessionSummaryEntries(undefined, []).state;
 		let index = foldSessionResume(undefined, []),
 			seq = 0;
-		const parents = new SessionParentIndex();
+		const repairer = new SessionParentRepairer(header.id);
 		const hashes = new Set<string>();
 		const inlineSnapshot = async (ref: OversizedSessionEntry) => {
 			// v4 snapshot-GC triggers inspect inline JSON. Only this one original row may
@@ -2890,10 +2913,13 @@ export class SqlSessionStore implements SessionStore {
 		// The seqs of the rows the child stores where its segments name the rest, which it links once they are in.
 		const ownSeqs: number[] = [];
 		const remainingBlobs = await writes.around(async () => {
-			for await (const row of stream.read(reader, async (id) => (await lookup(id)) !== undefined, inlineSnapshot)) {
-				const entry = row.entry;
-				validateSessionParentWrites([entry], seq, (id) => parents.positions.get(id), parents.detached);
-				parents.note(entry, seq + 1);
+			for await (const original of stream.read(
+				reader,
+				async (id) => (await lookup(id)) !== undefined,
+				inlineSnapshot,
+			)) {
+				const entry = repairer.repair(original.entry, seq + 1);
+				const row = pairedForkEntry(original, entry);
 				index = await foldForkRow(index, row, lookup);
 				const listed = applySessionSummaryEntries(summary, [entry]);
 				summary = listed.state;
@@ -2986,7 +3012,12 @@ export class SqlSessionStore implements SessionStore {
 			return { remaining, epoch: statement.epoch, finished: false };
 		});
 		if (!remainingBlobs.finished) await this.finishFork(tx, header.id);
-		return { lastSeq: seq, epoch: remainingBlobs.epoch, remainingBlobs: remainingBlobs.remaining };
+		return {
+			lastSeq: seq,
+			epoch: remainingBlobs.epoch,
+			remainingBlobs: remainingBlobs.remaining,
+			...(repairer.repaired.length > 0 ? { repaired: repairer.repaired } : {}),
+		};
 	}
 
 	/**
@@ -3240,16 +3271,16 @@ export class SqlSessionStore implements SessionStore {
 
 	private async writeAppend(
 		sessionId: string,
-		entries: readonly SessionEntry[],
+		input: readonly SessionEntry[],
 		options: SessionWriteOptions,
-	): Promise<{ readonly lastSeq: number }> {
+	): Promise<SessionWriteResult> {
 		this.assertOpen();
 		validateSessionText("sessionId", sessionId);
-		const fast = await this.appendThroughFunction(sessionId, entries, options);
+		const fast = await this.appendThroughFunction(sessionId, input, options);
 		if (fast !== undefined) return fast;
-		validateSessionEntries(entries);
+		validateSessionEntries(input);
 		const wanted = new Set<string>();
-		for (const { id, parentId } of entries) {
+		for (const { id, parentId } of input) {
 			wanted.add(id);
 			if (parentId !== null) wanted.add(parentId);
 		}
@@ -3279,7 +3310,8 @@ export class SqlSessionStore implements SessionStore {
 					facts = (await tx.get<SqliteRow & { parent_facts: string }>(statement.sql, ...statement.params))
 						?.parent_facts;
 				}
-				this.validateAppendParents(entries, previous.last_seq, facts);
+				const prepared = await this.repairAppendParents(tx, sessionId, input, previous.last_seq, facts);
+				const entries = prepared.entries;
 				// A new snapshot record is written only while every blob it references is still stored (#5077).
 				await this.blobTable.assertStored(
 					tx,
@@ -3316,13 +3348,14 @@ export class SqlSessionStore implements SessionStore {
 				);
 				// The generation the session is in once this commits: the one a fork of it later finds, while only appends
 				// follow.
-				return { lastSeq, epoch: summary.epoch };
+				return { lastSeq, epoch: summary.epoch, ...repairedWriteResult(prepared) };
 			},
 			this.sessionWrite(sessionId, leading),
 		);
 		this.noteWritten(sessionId, appended.epoch, written);
 		this.rememberWritten(sessionId, writtenRow);
-		return { lastSeq: appended.lastSeq };
+		const { epoch: _epoch, ...result } = appended;
+		return result;
 	}
 
 	/**
@@ -3623,7 +3656,7 @@ $grant$`);
 					await checked;
 					validateSessionHeader(header);
 					validateSessionEntries(entries);
-					validateSessionParentWrites(entries);
+					const prepared = repairSessionParentWrites(sessionId, entries);
 					if (header.id !== sessionId) throw new SessionIdMismatchError(sessionId, header.id);
 					// Forks reading the rows about to go get their own copies; the session holds all of its new rows itself. A fork
 					// whose copy a missing chunk of these rows refuses keeps reading them, so the replace is refused instead.
@@ -3637,16 +3670,20 @@ $grant$`);
 					await this.searchIndex?.forgetWithin(tx, sessionId);
 					// The session's row, then its old rows' deletes and its new rows, in one batch: where the connection is
 					// pipelined and the batch is small, it goes out with the commit.
-					const summary = this.summaryWrite(sessionId, { header, entries, lastSeq: entries.length });
+					const summary = this.summaryWrite(sessionId, {
+						header,
+						entries: prepared.entries,
+						lastSeq: entries.length,
+					});
 					await this.writeEntries(
 						tx,
 						summary.statement,
 						withRest(
 							this.sessionRowDeletes(sessionId),
-							this.entryWrites(sessionId, entries, 0, summary.texts, true, entriesWritten),
+							this.entryWrites(sessionId, prepared.entries, 0, summary.texts, true, entriesWritten),
 						),
 					);
-					return { lastSeq: entries.length, epoch: summary.epoch };
+					return { lastSeq: entries.length, epoch: summary.epoch, ...repairedWriteResult(prepared) };
 				},
 				this.sessionWrite(
 					sessionId,
@@ -5549,7 +5586,7 @@ $grant$`);
 				const old = index ?? foldSessionResume(undefined, []);
 				const seqs = new Map<string, number>();
 				for (const id of foreignResumeIds(old, batch)) {
-					const seq = await this.seqOfEntry(this.database, undefined, sessionId, id);
+					const seq = await this.seqOfEntry(this.database, undefined, sessionId, id, old.seq);
 					if (seq !== undefined) seqs.set(id, seq);
 				}
 				index = foldSessionResume(
@@ -7324,7 +7361,13 @@ $grant$`);
 		};
 	}
 
-	private validateAppendParents(entries: readonly SessionEntry[], after: number, facts?: string): void {
+	private async repairAppendParents(
+		tx: SqliteExecutor,
+		sessionId: string,
+		entries: readonly SessionEntry[],
+		after: number,
+		facts?: string,
+	): Promise<RepairedSessionEntries> {
 		const positions = new Map<string, number>();
 		const detached = new Map<string, string>();
 		for (const [id, seq, parent] of JSON.parse(facts ?? "[]") as readonly (readonly [
@@ -7335,7 +7378,28 @@ $grant$`);
 			if (seq !== null) positions.set(id, Math.max(positions.get(id) ?? 0, seq));
 			if (parent !== null) detached.set(parent, id);
 		}
-		validateSessionParentWrites(entries, after, (id) => positions.get(id), detached);
+		try {
+			validateSessionParentWrites(entries, after, (id) => positions.get(id), detached);
+			return { entries, repaired: [] };
+		} catch (error) {
+			if (!(error instanceof SessionInvalidParentError || error instanceof SessionDuplicateEntryError)) throw error;
+		}
+		// A fresh replacement ID must not collide with any recorded ID or a detached receipt. Read only link metadata.
+		const view = this.entriesView(await this.viewTables(tx, sessionId), sessionId, 0, after);
+		const parent = this.dialect.jsonText("entry_json", "parentId");
+		const rows = await tx.all<SqliteRow & { seq: number; entry_id: string; parent_id: string | null }>(
+			withForkViews([view], `SELECT seq, entry_id, ${parent} AS parent_id FROM ${view.name} ORDER BY seq`),
+			...view.params,
+		);
+		const recorded = new SessionParentIndex();
+		for (const row of rows) recorded.note({ id: row.entry_id, parentId: row.parent_id }, Number(row.seq));
+		return repairSessionParentWrites(
+			sessionId,
+			entries,
+			after,
+			(id) => recorded.positions.get(id),
+			recorded.detached,
+		);
 	}
 
 	/** Whether session `sessionId` has fork segments, read in `tx`, whose database has shared history (#6560). */
@@ -7374,7 +7438,7 @@ $grant$`);
 		viewTables: ForkViewTables,
 		sessionId: string,
 		entryId: string,
-		options: { readonly requireSession?: boolean; readonly forked?: string } = {},
+		options: { readonly requireSession?: boolean; readonly forked?: string; readonly through?: number } = {},
 	): SqliteStatement {
 		const index = snapshotIndexTables(this.prefix);
 		const linked = forkView(viewTables, {
@@ -7383,7 +7447,7 @@ $grant$`);
 			columns: ["entry_id"],
 			sessionId,
 			after: 0,
-			through: FORK_VIEW_END,
+			through: options.through ?? FORK_VIEW_END,
 			match: { column: "entry_id", value: entryId },
 		});
 		const entries = forkView(viewTables, {
@@ -7392,7 +7456,7 @@ $grant$`);
 			columns: ["entry_id"],
 			sessionId,
 			after: 0,
-			through: FORK_VIEW_END,
+			through: options.through ?? FORK_VIEW_END,
 			match: { column: "entry_id", value: entryId },
 		});
 		const seqExpr = `CASE WHEN EXISTS (SELECT 1 FROM ${index.sources} WHERE source = 'session-entries' AND backfilled_through >= watermark) THEN (SELECT seq FROM linked ORDER BY seq DESC LIMIT 1) ELSE (SELECT seq FROM entries ORDER BY seq DESC LIMIT 1) END`;
@@ -7422,9 +7486,11 @@ $grant$`);
 		tables: ForkViewTables | undefined,
 		sessionId: string,
 		entryId: string,
+		through = FORK_VIEW_END,
 	): Promise<number | undefined> {
+		if (through === 0) return undefined;
 		const read = (viewTables: ForkViewTables, forked = "") => {
-			const statement = this.entrySeqStatement(viewTables, sessionId, entryId, { forked });
+			const statement = this.entrySeqStatement(viewTables, sessionId, entryId, { forked, through });
 			return executor.get<SqliteRow & { seq: number | null; forked?: number }>(statement.sql, ...statement.params);
 		};
 		// Outside a transaction, the same statement says whether the session has segments (#6560).

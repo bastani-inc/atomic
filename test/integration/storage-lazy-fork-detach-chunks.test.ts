@@ -153,7 +153,9 @@ for (const backend of storageBackends) {
 							// A replace of the source, which would take the rows the child reads, is refused the same way.
 							const head = await store.readEntrySizes("src", 1, 0);
 							await assert.rejects(
-								store.replace("src", header("src"), [small], { expectSeq: head.lastSeq }),
+								store.replace("src", header("src"), [{ ...small, parentId: null }], {
+									expectSeq: head.lastSeq,
+								}),
 								ForkSourceIncompleteError,
 							);
 							assert.equal(notes.at(-1)?.operation, "replace");
@@ -167,7 +169,10 @@ for (const backend of storageBackends) {
 							);
 							assert.equal(await readOutcome(store, "child"), before);
 							// A session created under the deleted one's ID would need the child detached: it is refused too.
-							await assert.rejects(store.create(header("src"), [small]), ForkSourceIncompleteError);
+							await assert.rejects(
+								store.create(header("src"), [{ ...small, parentId: null }]),
+								ForkSourceIncompleteError,
+							);
 							assert.equal(notes.at(-1)?.operation, "create");
 							assert.equal(await readOutcome(store, "child"), before);
 							assert.equal(notes.length, 3, "each refused write is noted once");

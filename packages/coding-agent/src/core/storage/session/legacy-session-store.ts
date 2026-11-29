@@ -9,12 +9,7 @@ import { SessionConflictError, SessionExistsError, SessionNotFoundError } from "
 import { inheritForkScope } from "./fork-store-scope.js";
 import { type JsonlSessionFile, JsonlSessionStore } from "./jsonl-session-store.js";
 import { latestLegacyMessageTime, summarizeLegacySession } from "./legacy-session-summary.js";
-import {
-	SessionDuplicateEntryError,
-	SessionInvalidParentError,
-	SessionParentIndex,
-	validateSessionParentWrites,
-} from "./parent-links.js";
+import { SessionDuplicateEntryError, SessionInvalidParentError, validateSessionParentWrites } from "./parent-links.js";
 import { findSessionCompaction, readSessionTail, sessionRangeOf } from "./session-resume.js";
 import {
 	isBetterMostRecentCandidate,
@@ -199,7 +194,7 @@ export class LegacySessionStore implements SessionStore {
 		sessionId: string,
 		entries: readonly SessionEntry[],
 		options: SessionWriteOptions,
-	): Promise<{ readonly lastSeq: number }> {
+	): Promise<SessionWriteResult> {
 		// Written at once to a session the database holds: only a write it refuses for a session it does not hold converts
 		// a legacy copy and is made again, so no write first waits to ask whether the database holds its session.
 		try {
@@ -211,8 +206,6 @@ export class LegacySessionStore implements SessionStore {
 		if (legacy === undefined) throw new SessionNotFoundError(sessionId);
 		if (options.expectSeq !== legacy.lastSeq)
 			throw new SessionConflictError(sessionId, options.expectSeq, legacy.lastSeq);
-		const parents = new SessionParentIndex(legacy.entries);
-		validateSessionParentWrites(entries, legacy.lastSeq, (id) => parents.positions.get(id), parents.detached);
 		return (await this.readStore(sessionId, legacy)).append(sessionId, entries, options);
 	}
 
@@ -222,7 +215,6 @@ export class LegacySessionStore implements SessionStore {
 		entries: readonly SessionEntry[],
 		options: SessionWriteOptions,
 	): Promise<SessionWriteResult> {
-		validateSessionParentWrites(entries);
 		return (await this.readStore(sessionId)).replace(sessionId, header, entries, options);
 	}
 
@@ -416,6 +408,7 @@ export class LegacySessionStore implements SessionStore {
 		if ((await this.inner.readHeader(sessionId)) !== undefined) return;
 		const snapshot = legacySnapshot ?? (await this.readLegacy(sessionId));
 		if (snapshot === undefined) return;
+		validateSessionParentWrites(snapshot.entries);
 		try {
 			await this.inner.create(snapshot.header, snapshot.entries);
 		} catch (error) {

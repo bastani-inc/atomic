@@ -1050,7 +1050,7 @@ export function registerSessionStoreConformance(
 			);
 
 			check(
-				"preserves empty values and absent optional fields, but refuses duplicate IDs (#6868)",
+				"preserves empty values and absent optional fields when repairing duplicate IDs (#6868)",
 				async (store, reload) => {
 					const emptyHeader = { ...header(""), cwd: "", createdAt: "2026-10-15T01:00+01:00" };
 					assert.equal((await store.create(emptyHeader, [])).lastSeq, 0);
@@ -1066,34 +1066,35 @@ export function registerSessionStoreConformance(
 					for (const key of ["parentSessionId", "workflow", "name", "summary", "summarizedThroughId"])
 						assert.equal(Object.hasOwn(summary, key), false);
 					const entry = message("", "");
-					await assert.rejects(store.append("", [entry, entry], { expectSeq: 0 }), /Duplicate history entry ID/);
-					assert.deepEqual((await store.load("")).entries, []);
-					const second = { ...entry, id: "second", parentId: entry.id };
-					await store.append("", [entry, second], { expectSeq: 0 });
+					const written = await store.append("", [entry, entry], { expectSeq: 0 });
+					const repair = written.repaired?.[0];
+					assert.ok(repair?.kind === "entry_id" && repair.entryId === entry.id && repair.newEntryId !== entry.id);
 					store = await reload(store);
-					assert.deepEqual((await store.load("")).entries, [entry, second]);
+					assert.deepEqual((await store.load("")).entries, [entry, { ...entry, id: repair.newEntryId }]);
 					assert.equal((await store.replace("", emptyHeader, [], { expectSeq: 2 })).lastSeq, 0);
 				},
 			);
 
 			check(
-				"rejects self, forward, missing and other-session parents without writing part of a batch (#6868)",
+				"repairs self, forward, missing and other-session parents in every write batch (#6868)",
 				async (store, reload) => {
 					await store.create(header("other"), [message("foreign", "other session")]);
 					const seed = message("root", "known parent");
 					await store.create(header(), [seed]);
-					for (const parentId of ["bad", "later", "missing", "foreign"]) {
+					for (const [index, parentId] of ["bad", "later", "missing", "foreign"].entries()) {
+						const id = `new-${index}`;
 						const rows = [seed, { ...message("bad", "bad parent"), parentId }, message("later", "later row")];
-						await assert.rejects(store.create(header("new"), rows), /Damaged history link on entry "bad"/);
-						assert.equal(await store.readHeader("new"), undefined);
-						await assert.rejects(
-							store.append(header().id, rows.slice(1), { expectSeq: 1 }),
-							/Damaged history link on entry "bad"/,
+						const expected = [seed, { ...rows[1], parentId: null }, rows[2]];
+						assert.equal((await store.create(header(id), rows)).repaired?.[0]?.kind, "parent");
+						assert.deepEqual((await store.load(id)).entries, expected);
+						assert.equal((await store.append(header().id, rows.slice(1), { expectSeq: 1 })).repaired?.length, 1);
+						assert.deepEqual((await store.load(header().id)).entries, expected);
+						assert.equal(
+							(await store.replace(header().id, header(), rows, { expectSeq: 3 })).repaired?.length,
+							1,
 						);
-						await assert.rejects(
-							store.replace(header().id, header(), rows, { expectSeq: 1 }),
-							/Damaged history link on entry "bad"/,
-						);
+						assert.deepEqual((await store.load(header().id)).entries, expected);
+						await store.replace(header().id, header(), [seed], { expectSeq: 3 });
 					}
 					store = await reload(store);
 					assert.deepEqual((await store.load(header().id)).entries, [seed]);
@@ -1101,7 +1102,7 @@ export function registerSessionStoreConformance(
 			);
 
 			check(
-				"keeps an opaque receipt detached, and refuses a later row claiming its parent ID (#6868)",
+				"keeps an opaque receipt detached and renames a later row claiming its parent ID (#6868)",
 				async (store, reload) => {
 					const receipt: SessionEntry = {
 						type: "custom",
@@ -1114,22 +1115,25 @@ export function registerSessionStoreConformance(
 					await store.create(header(), []);
 					await store.append(header().id, [receipt], { expectSeq: 0 });
 					store = await reload(store);
-					await assert.rejects(
-						store.append(header().id, [message("omitted", "later parent")], { expectSeq: 1 }),
-						/entry "receipt".*"omitted".*later/,
-					);
-					await assert.rejects(
-						store.append(header().id, [{ ...receipt, id: "false receipt", data: {} }], { expectSeq: 1 }),
-						/no entry/,
-					);
+					const claimed = message("omitted", "later parent");
+					const renamed = (await store.append(header().id, [claimed], { expectSeq: 1 })).repaired?.[0];
+					assert.ok(renamed?.kind === "entry_id" && renamed.entryId === "omitted");
+					const notReceipt = { ...receipt, id: "false receipt", data: {} };
+					const fixed = await store.append(header().id, [notReceipt], { expectSeq: 2 });
+					assert.equal(fixed.repaired?.[0]?.kind, "parent");
 					const next = { ...message("child", "continues"), parentId: "receipt" };
-					await store.append(header().id, [next], { expectSeq: 1 });
-					assert.deepEqual((await store.load(header().id)).entries, [receipt, next]);
+					await store.append(header().id, [next], { expectSeq: 3 });
+					assert.deepEqual((await store.load(header().id)).entries, [
+						receipt,
+						{ ...claimed, id: renamed.newEntryId },
+						{ ...notReceipt, parentId: null },
+						next,
+					]);
 				},
 			);
 
 			check(
-				"random append batches never publish damaged links and always accept valid links (#6868)",
+				"random append batches repair to the recorded-order history without damaged links or duplicate IDs (#6868)",
 				async (store) => {
 					let state = 0x027aba31;
 					const next = (max: number) => {
@@ -1151,18 +1155,26 @@ export function registerSessionStoreConformance(
 							{ ...message(startId, "first"), parentId },
 							{ ...message(after, "second"), parentId: startId },
 						];
-						const earlier = new Set(recorded.map((entry) => entry.id));
-						const valid = rows.every((row) => {
-							if (earlier.has(row.id) || (row.parentId !== null && !earlier.has(row.parentId))) return false;
-							earlier.add(row.id);
-							return true;
-						});
-						const append = store.append(header().id, rows, { expectSeq: recorded.length });
-						if (valid) {
-							await append;
-							recorded.push(...rows);
-						} else await assert.rejects(append, /Damaged history link|Duplicate history entry ID/);
-						assert.deepEqual((await store.load(header().id)).entries, recorded);
+						const seen = new Map(recorded.map((entry) => [entry.id, entry.id]));
+						const result = await store.append(header().id, rows, { expectSeq: recorded.length });
+						const actual = (await store.load(header().id)).entries;
+						assert.equal(actual.length, recorded.length + rows.length);
+						assert.deepEqual(actual.slice(0, recorded.length), recorded);
+						const published = new Set(seen.keys());
+						let changes = 0;
+						for (const [index, raw] of rows.entries()) {
+							const saved = actual[recorded.length + index]!;
+							const parent =
+								raw.parentId === null || raw.parentId === raw.id ? null : (seen.get(raw.parentId) ?? null);
+							assert.equal(saved.parentId, parent);
+							assert.equal(saved.id === raw.id, !seen.has(raw.id));
+							assert.ok(!published.has(saved.id));
+							published.add(saved.id);
+							seen.set(raw.id, saved.id);
+							changes += Number(saved.id !== raw.id) + Number(saved.parentId !== raw.parentId);
+						}
+						assert.equal(result.repaired?.length ?? 0, changes);
+						recorded.push(...actual.slice(recorded.length));
 					}
 				},
 			);

@@ -806,7 +806,7 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 			const prefix = Array.from({ length: 40 }, (_, i) => `intro line ${i} ${"p".repeat(50)}`).join("\n");
 			const straddlingLine = `alpha-token ${"m".repeat(3200)} omega-token`;
 			await store.create(header("big"), [
-				message("e1", "user", `${prefix}\n${straddlingLine}`, BASE),
+				message("straddling", "user", `${prefix}\n${straddlingLine}`, BASE),
 				...numbered(20, (seq) => `filler ${seq}`),
 			]);
 			const { router, request } = historyOver(store);
@@ -1998,7 +1998,7 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 		const jsonlDir = join(dir, "jsonl-cold");
 		const writer = await JsonlSessionStore.open(jsonlDir);
 		await writer.create(header("huge-first"), [
-			message("e1", "user", `huge-prompt-${"p".repeat(300_000)}`, BASE),
+			message("huge", "user", `huge-prompt-${"p".repeat(300_000)}`, BASE),
 			...numbered(50, (seq) => `later-${seq}`),
 		]);
 		await writer.close();

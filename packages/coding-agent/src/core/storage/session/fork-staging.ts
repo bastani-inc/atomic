@@ -17,7 +17,7 @@ import { SessionExistsError } from "./errors.js";
 import { encodedForkRow } from "./fork-row-bytes.js";
 import { foldForkRow } from "./fork-row-index.js";
 import { FORK_STAGING_CLEANUP_ROWS, FORK_STAGING_LEASE_KIND as LEASE } from "./fork-staging-maintenance.js";
-import { SessionParentIndex, validateSessionParentWrites } from "./parent-links.js";
+import { pairedForkEntry, SessionParentRepairer } from "./parent-links.js";
 import { foldSessionResume, type SessionResumeIndex } from "./session-resume.js";
 import { applySessionSummaryEntries, type SessionSummaryState } from "./session-summary.js";
 import type {
@@ -725,17 +725,16 @@ async function stageAndPublish(
 		const hashes = new Set<string>(sourceBlobs ? source.hashes : []);
 		let summary = applySessionSummaryEntries(undefined, []).state;
 		let index = foldSessionResume(undefined, []);
-		const parents = new SessionParentIndex();
+		const repairer = new SessionParentRepairer(header.id);
 		let seq = 0;
 		let chunkedEntries = 0;
 		let entryChunkRows = 0;
 		let textRows = 0;
-		for await (const row of stream.read(reader, async (id) => (await lookup(id)) !== undefined)) {
+		for await (const original of stream.read(reader, async (id) => (await lookup(id)) !== undefined)) {
 			// The stream is suspended here: no source read runs until the next row is asked for.
 			const at = seq + 1;
-			let entry = row.entry;
-			validateSessionParentWrites([entry], seq, (id) => parents.positions.get(id), parents.detached);
-			parents.note(entry, at);
+			let entry = repairer.repair(original.entry, at);
+			const row = pairedForkEntry(original, entry);
 			let staged: StagedRow | undefined;
 			if (row.reference === undefined) {
 				validateSessionEntries([entry]);
@@ -942,7 +941,12 @@ async function stageAndPublish(
 		// The child is published already; a failure here leaves the rebuild to its first resume.
 		if (index.needsBranchRebuild) await target.rebuildResume(header.id).catch(() => {});
 		await cleanupForkStaging(database, dialect, table, FORK_STAGING_TRANSFER_CLEANUPS).catch(() => {});
-		return { lastSeq: seq, epoch, remainingBlobs: [...missing, ...leftForPutBlob] };
+		return {
+			lastSeq: seq,
+			epoch,
+			remainingBlobs: [...missing, ...leftForPutBlob],
+			...(repairer.repaired.length > 0 ? { repaired: repairer.repaired } : {}),
+		};
 	} catch (error) {
 		await removeTransfer(database, dialect, table, transfer, token, Number.POSITIVE_INFINITY).catch(
 			(cleanupCause: unknown) => attachCleanupCause(error, cleanupCause),

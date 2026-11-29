@@ -216,28 +216,25 @@ async function hasDuplicates(database: SqliteDatabase, prefix: string): Promise<
 for (const backend of storageBackends.filter((backend) => backend.name in SEEDS)) {
 	const name = backend.skipReason === undefined ? backend.name : `${backend.name} (skipped: ${backend.skipReason})`;
 	describe.skipIf(backend.skipReason !== undefined)(`the snapshot index's links on ${name} (#6560)`, () => {
-		test("validates forks against their logical rows, not other sessions' rows (#6868)", () =>
+		test("repairs forks against their logical rows, not other sessions' rows (#6868)", () =>
 			withScope(backend, async (database, prefix) => {
 				const store = await SqlSessionStore.open(database, { prefix });
 				try {
 					const root = { ...messageEntry("root", null), id: "root" };
 					const created = await store.create(sessionHeader("donor"), [root]);
 					const source = { store, sessionId: "donor", epoch: created.epoch, hashes: [], receipts: new Map() };
-					for (const parentId of ["bad", "later", "absent"]) {
+					for (const [index, parentId] of ["bad", "later", "absent", "root"].entries()) {
 						const entries = [
 							{ ...root, id: "bad", parentId },
 							{ ...root, id: "later" },
 						];
-						await assert.rejects(
-							store.createFork(sessionHeader("invalid"), entries, source),
-							/Damaged history link/,
-						);
-						assert.equal(await store.readHeader("invalid"), undefined);
+						const id = `repaired-${index}`;
+						const fork = await store.createFork(sessionHeader(id), entries, source);
+						assert.equal(fork?.repaired?.[0]?.kind, "parent");
+						assert.equal((await store.load(id)).entries[0]?.parentId, null);
 					}
-					await assert.rejects(
-						store.createFork(sessionHeader("invalid"), [root, root], source),
-						/Duplicate history entry ID/,
-					);
+					const duplicate = await store.createFork(sessionHeader("duplicate"), [root, root], source);
+					assert.equal(duplicate?.repaired?.[0]?.kind, "entry_id");
 					await store.createFork(
 						sessionHeader("child"),
 						completeSessionForkStream("donor", created.epoch, 1),
@@ -246,8 +243,9 @@ for (const backend of storageBackends.filter((backend) => backend.name in SEEDS)
 					assert.ok(await segmentCount(database, prefix, "child"));
 					const child = { ...messageEntry("child", "root"), id: "child" };
 					await store.append("child", [child], { expectSeq: 1 });
-					await assert.rejects(store.append("child", [root], { expectSeq: 2 }), /Duplicate history entry ID/);
-					assert.deepEqual((await store.load("child")).entries, [root, child]);
+					const rename = (await store.append("child", [root], { expectSeq: 2 })).repaired?.[0];
+					assert.ok(rename?.kind === "entry_id");
+					assert.deepEqual((await store.load("child")).entries, [root, child, { ...root, id: rename.newEntryId }]);
 				} finally {
 					await store.close();
 				}

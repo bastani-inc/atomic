@@ -1,12 +1,12 @@
 import { convertToLlm, VERBATIM_COMPACTION_PREFIX, verbatimRecallHint } from "../../messages.ts";
-import { buildSessionProjection, getBranchPath } from "../../session-manager-history.ts";
+import { buildSessionProjection } from "../../session-manager-history.ts";
 import type { LabelEntry, ModelChangeEntry, SessionEntry } from "../../session-manager-types.ts";
 import {
 	type LegacyCompletionTarget,
 	legacyCompletionTarget,
 	resolvesCompletionHeader,
 } from "../../tasks/reopened-completion.js";
-import { parentIdInEarlierRows } from "./parent-links.js";
+import { parentIdInEarlierRows, recordedSessionBranch } from "./parent-links.js";
 import {
 	branchRanges,
 	completionIdOf,
@@ -224,7 +224,7 @@ export async function locateFork(
 }
 
 export function fullForkWindow(snapshot: SessionSnapshot, entryId: string): SessionForkWindow | undefined {
-	const path = getBranchPath(entryId, new Map(snapshot.entries.map((entry) => [entry.id, entry])));
+	const path = recordedSessionBranch(snapshot.entries, entryId);
 	if (!path.length) return undefined;
 	return { ...snapshot, entries: path, labels: snapshot.entries.filter((e): e is LabelEntry => e.type === "label") };
 }

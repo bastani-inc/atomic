@@ -9,7 +9,12 @@ import {
 } from "../../tasks/reopened-completion.js";
 import { SessionConflictError } from "./errors.js";
 import { SessionKeyDigests } from "./key-digests.js";
-import { isEarlierSessionEntry, LaterSessionParents, walkSessionParents } from "./parent-links.js";
+import {
+	isDetachedReceipt,
+	isEarlierSessionEntry,
+	LaterSessionParents,
+	recordedSessionParents,
+} from "./parent-links.js";
 import type {
 	SessionBranchPageCut,
 	SessionBranchSpan,
@@ -60,6 +65,8 @@ export interface SessionResumeIndex {
 	readonly needsBranchRebuild?: boolean;
 	/** A self-link or a link to a later row, as distinct from an intentionally omitted parent. */
 	readonly damagedHistoryLinks?: boolean;
+	/** Older ambiguous indexes are rebuilt once using recorded-order parent resolution. */
+	readonly recordedParents?: true;
 	readonly epoch: string;
 	readonly latest: Readonly<Record<string, readonly number[]>>;
 	readonly fields: Readonly<Record<string, readonly (readonly [number, readonly string[]])[]>>;
@@ -279,7 +286,7 @@ function text(value: unknown): string | undefined {
 }
 
 export function foreignResumeIds(previous: SessionResumeIndex, entries: readonly SessionEntry[]): string[] {
-	const own = new Set(entries.map((entry) => entry.id));
+	const own = new Set<string>();
 	const foreign = new Set<string>();
 	const note = (id: string | null | undefined) => {
 		if (typeof id === "string" && !own.has(id) && id !== previous.lastId) foreign.add(id);
@@ -290,6 +297,7 @@ export function foreignResumeIds(previous: SessionResumeIndex, entries: readonly
 			note(entry.firstKeptEntryId);
 			note(entry.coveredThroughEntryId);
 		}
+		own.add(entry.id);
 	}
 	return [...foreign];
 }
@@ -709,18 +717,11 @@ export function foldSessionResume(
 	unresolvedParents = new LaterSessionParents(),
 ): SessionResumeIndex {
 	if (previous === undefined && activeSeq === undefined && entries.length > 0) {
-		const ids = new Map(entries.map((entry, i) => [entry.id, { entry, seq: i + 1 }]));
+		const { parents } = recordedSessionParents(entries);
 		const last = entries.at(-1)!;
-		const entryOf = (id: string) => ids.get(id)?.entry;
-		const positionOf = (id: string) => ids.get(id)?.seq;
-		const leaf =
-			last.type === "custom" && last.customType === LEAF_MOVE_TYPE
-				? last.parentId === null || last.parentId === last.id
-					? undefined
-					: entryOf(last.parentId)
-				: last;
+		const leaf = last.type === "custom" && last.customType === LEAF_MOVE_TYPE ? parents.at(-1)! : entries.length;
 		const active = new Set<number>();
-		for (const entry of walkSessionParents(leaf, entryOf, positionOf)) active.add(positionOf(entry.id)!);
+		for (let seq = leaf; seq > 0; seq = parents[seq - 1]!) active.add(seq);
 		activeSeq = (seq) => active.has(seq);
 	}
 	const protocols = new ResumeProtocols(previous);
@@ -745,9 +746,15 @@ export function foldSessionResume(
 		typeof id === "string" ? (own.get(id) ?? seqOf(id) ?? -1) : -1;
 	for (const entry of entries) {
 		seq++;
-		const resolvedParent = resolve(entry.parentId);
+		const resolvedParent = entry.parentId === entry.id ? -1 : resolve(entry.parentId);
 		const parentSeq = entry.parentId === null ? 0 : isEarlierSessionEntry(resolvedParent, seq) ? resolvedParent : -1;
-		if (!damagedHistoryLinks && (resolvedParent >= seq || unresolvedParents.note(entry, parentSeq > 0)))
+		if (
+			!damagedHistoryLinks &&
+			(own.has(entry.id) ||
+				resolvedParent >= seq ||
+				(parentSeq < 0 && !isDetachedReceipt(entry)) ||
+				unresolvedParents.note(entry, parentSeq > 0))
+		)
 			damagedHistoryLinks = true;
 		if (parentSeq !== seq - 1) {
 			if (previous !== undefined && activeSeq === undefined) needsBranchRebuild = true;
@@ -792,6 +799,7 @@ export function foldSessionResume(
 	return {
 		version: RESUME_INDEX_VERSION,
 		damagedHistoryLinks,
+		recordedParents: true,
 		...(needsBranchRebuild ? { needsBranchRebuild: true } : {}),
 		epoch: previous?.epoch ?? crypto.randomUUID(),
 		...protocols.serialize(),
@@ -973,8 +981,9 @@ export function isSessionResumeIndex(value: unknown, lastSeq: number): value is 
 		index.seq === lastSeq &&
 		typeof index.leafSeq === "number" &&
 		Array.isArray(index.jumps) &&
-		// Old projections cannot distinguish a later parent from an absent one. Recheck ambiguous indexes once.
-		(typeof index.damagedHistoryLinks === "boolean" || index.jumps.every((jump) => jump?.[2] >= 0)) &&
+		// Safe links from an older projection are unchanged; an ambiguous topology uses the recorded rows again.
+		(index.recordedParents === true ||
+			(index.damagedHistoryLinks !== true && index.jumps.every((jump) => jump?.[2] >= 0))) &&
 		Array.isArray(index.compactions) &&
 		Array.isArray(index.intents) &&
 		Array.isArray(index.acks) &&

@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "vitest";
+import { seedLegacyHistory } from "../../../test/helpers/legacy-session-parent-fixture.js";
 import type { SessionEntry } from "../src/core/session-manager-types.js";
 import type { SqliteDatabase, SqliteRow } from "../src/core/storage/database.js";
 import { sqliteDialect } from "../src/core/storage/dialect.js";
@@ -211,7 +212,7 @@ test("the reference index holds the same rows for backfilled and triggered write
 	await createJournalTables(database);
 	await writeJournalRows(database, "before");
 	const early = await SqlSessionStore.open(database);
-	await early.create(header("old"), [
+	await seedLegacyHistory(database, "", early, "old", [
 		message("m1", null),
 		snapshotEntry("s1", "m1", 1),
 		snapshotEntry("s2", "s1", 2, { from: "/project", to: "/elsewhere" }),
@@ -275,6 +276,7 @@ test("session rows, blobs and legacy deletions read and write as before (#4793)"
 			const {
 				resume: _resume,
 				epoch: _epoch,
+				parentLinksCheckedThrough: _parentLinksCheckedThrough,
 				...summary
 			} = JSON.parse(String(row.summary_state)) as Record<string, unknown>;
 			return { ...row, summary_state: JSON.stringify(summary) };

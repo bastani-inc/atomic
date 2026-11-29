@@ -90,6 +90,7 @@ import {
 	takeInlineToolOutput,
 	takeInlineToolOutputEntry,
 } from "./session-tool-output.ts";
+import { applySessionImport, planSessionImport } from "./session-transfer.ts";
 import { adoptInlineSnapshotBlobs, deleteSessionWithSnapshotRefs } from "./session-worktree-snapshots.ts";
 import {
 	isStorageTransientError,
@@ -125,13 +126,13 @@ import { SessionKeyDigests } from "./storage/session/key-digests.js";
 import { MemorySessionStore, markPrivateMemorySessionStore } from "./storage/session/memory-session-store.js";
 import {
 	damagedHistoryWarning,
-	describeAlreadyStoredDamage,
 	hasDamagedHistoryLinks,
 	isEarlierSessionEntry,
 	parentIdInEarlierRows,
 	prepareImportedSessionParents,
+	recordedSessionBranch,
+	repairSessionParentWrites,
 	type SessionParentRepair,
-	validateSessionParentWrites,
 	warnDamagedHistoryLinks,
 } from "./storage/session/parent-links.js";
 import {
@@ -165,6 +166,7 @@ import type {
 	SessionSnapshot,
 	SessionStore,
 	SessionStoredEntry,
+	SessionWriteResult,
 } from "./storage/session/types.js";
 import { SESSION_HISTORY_PAGE_ENTRIES, SESSION_HISTORY_SCAN_ENTRIES } from "./storage/session/types.js";
 import {
@@ -482,9 +484,10 @@ export class SessionManager {
 	/** Whether a retained row at this leaf differs between the transcript and model projections. */
 	private projectedEdits: { leafId: string | null; visible: boolean } | undefined;
 	private leafId: string | null = null;
-	private historyIndex = new SessionHistoryIndex(() => this.entrySeqs);
+	private historyIndex = this.newHistoryIndex();
 	private warnedHistoryLinksFor: string | undefined;
 	private importRepairs: readonly SessionParentRepair[] = [];
+	private historyRepairListener: ((repaired: readonly SessionParentRepair[]) => void) | undefined;
 
 	private historyStartSeq = 1;
 	private answerWindowStart = 1;
@@ -562,7 +565,7 @@ export class SessionManager {
 	private restore(snapshot: SessionSnapshot, location?: string): void {
 		this.restoreHistory(snapshot.header, snapshot.entries, snapshot.lastSeq, location);
 		this.historyEpoch = snapshot.epoch;
-		if (hasDamagedHistoryLinks(snapshot.entries, this.entrySeqs)) this.warnHistoryLinks();
+		if (hasDamagedHistoryLinks(snapshot.entries)) this.warnHistoryLinks();
 	}
 
 	private warnHistoryLinks(): void {
@@ -613,6 +616,13 @@ export class SessionManager {
 		const path = [...state.filter((e) => e.onBranch), ...resume.branch].sort((a, b) => a.seq - b.seq);
 		this.branchLinks = new Map(path.slice(1).map((held, i) => [held.entry.id, path[i]!.entry.id]));
 		this.leafId = resume.leafId;
+		if (!this.hasFullHistory() && this.byId.size < held.length)
+			this.historyIndex.restoreBranch(
+				this.leafId,
+				this.byId,
+				this.branchLinks,
+				path.map(({ entry }) => entry),
+			);
 		const tailFrom = this.hasFullHistory() ? 1 : (resume.branch[0]?.seq ?? resume.lastSeq + 1);
 		this.branchSettingsVouchedFrom = {
 			model: vouchedFromForResumeAxis(
@@ -652,7 +662,10 @@ export class SessionManager {
 	): void {
 		this.childArchive = new ChildCatalog();
 		this.fileEntries = [{ type: "session", ...header }, ...entries];
-		if (this.sessionId !== header.id) this.warnedHistoryLinksFor = undefined;
+		if (this.sessionId !== header.id) {
+			this.warnedHistoryLinksFor = undefined;
+			this.importRepairs = [];
+		}
 		this.sessionId = header.id;
 		this.lastSeq = lastSeq;
 		this.deletedFromStore = false;
@@ -1144,6 +1157,9 @@ export class SessionManager {
 		const created = await (this.store instanceof JsonlSessionStore
 			? this.store.create(this.recordHeader(), this.getEntries(), this.sessionFile)
 			: this.store.create(this.recordHeader(), this.getEntries()));
+		if (created.entries !== undefined)
+			this.restoreHistory(this.recordHeader(), created.entries, created.lastSeq, this.sessionFile);
+		if (created.repaired?.length) this.importRepairs = created.repaired;
 		this.lastSeq = created.lastSeq;
 		this.historyEpoch = created.epoch;
 		this.entrySeqs = new Map(this.getEntries().map((entry, i) => [entry.id, i + 1]));
@@ -1193,8 +1209,15 @@ export class SessionManager {
 		});
 	}
 
+	private newHistoryIndex(): SessionHistoryIndex {
+		return new SessionHistoryIndex(
+			() => this.entrySeqs,
+			() => (this.hasFullHistory() && this.byId.size < this.fileEntries.length - 1 ? this.getEntries() : undefined),
+		);
+	}
+
 	private _buildIndex(): void {
-		this.historyIndex = new SessionHistoryIndex(() => this.entrySeqs);
+		this.historyIndex = this.newHistoryIndex();
 		validateSessionFileEntries(this.fileEntries, this.sessionFile ?? "in-memory session");
 		const index = buildSessionIndex(this.fileEntries);
 		this.byId = index.byId;
@@ -1326,8 +1349,8 @@ export class SessionManager {
 		return this.runMutation(async () => {
 			if (store === this.store) return;
 			const header = this.recordHeader();
-			const entries = await this.compatibilityCopyEntries();
-			validateSessionParentWrites(entries);
+			const prepared = repairSessionParentWrites(header.id, await this.compatibilityCopyEntries());
+			const entries = prepared.entries;
 			const hashes = sessionBlobHashes(this.store, entries);
 			assertSessionBlobStore(store, this.sessionId, hashes.length);
 			const result = await store.create(header, entries);
@@ -1340,6 +1363,7 @@ export class SessionManager {
 			this.store = store;
 			this.sessionDir = store instanceof JsonlSessionStore ? store.descriptor.location : "";
 			this.restoreOpened(opened);
+			if (prepared.repaired.length > 0) this.importRepairs = [...this.importRepairs, ...prepared.repaired];
 		});
 	}
 
@@ -1397,20 +1421,27 @@ export class SessionManager {
 		try {
 			const loaded = await source.loadFile(inputPath, { persistUpgrade: false });
 			const prepared = prepareImportedSessionParents(loaded.header.id, loaded.entries);
-			if (prepared.repaired.length > 0 && (await this.store.readHeader(loaded.header.id)) !== undefined) {
-				const stored = await this.store.load(loaded.header.id);
-				const repairs = new Map(prepared.repaired.map(({ entryId, parentId }) => [entryId, parentId]));
-				const blocked = stored.entries.find(
-					(entry, index) =>
-						entry.id === loaded.entries[index]?.id &&
-						entry.type === loaded.entries[index]?.type &&
-						repairs.get(entry.id) === entry.parentId,
-				);
-				if (blocked) throw new Error(describeAlreadyStoredDamage(blocked.id));
-				throw new SessionExistsError(loaded.header.id);
-			}
 			const { entries, blobs } = takeInlineToolOutput(prepared.entries, loaded.header.id);
 			assertSessionBlobStore(this.store, loaded.header.id, blobs.length);
+			if ((await this.store.readHeader(loaded.header.id)) !== undefined) {
+				const plan = await planSessionImport(this.store, [
+					{
+						file: inputPath,
+						header: loaded.header,
+						original: loaded.entries,
+						entries,
+						blobs,
+						repaired: prepared.repaired,
+					},
+				]);
+				if (plan.sessions[0]?.action !== "repair") throw new SessionExistsError(loaded.header.id);
+				const { repaired } = await applySessionImport(plan);
+				const opened = await readStoredSession(this.store, loaded.header.id, undefined);
+				const manager = new SessionManager(this.store, cwdOverride ?? opened.resume.header.cwd, this.sessionDir);
+				manager.restoreOpened(opened);
+				manager.importRepairs = repaired ?? [];
+				return manager;
+			}
 			const snapshot = {
 				...loaded,
 				entries: await adoptInlineSnapshotBlobs(entries, this.store.snapshotBlobs),
@@ -1430,18 +1461,31 @@ export class SessionManager {
 		}
 	}
 
-	private _appendEntry(entry: SessionEntry, target?: SessionResume): Promise<void> {
-		return this._appendEntries([entry], target);
+	/** @internal Reports committed repairs to the owning SDK session. */
+	bindHistoryRepairs(listener: (repaired: readonly SessionParentRepair[]) => void): void {
+		this.historyRepairListener = listener;
 	}
 
-	private async _appendEntries(entries: readonly SessionEntry[], target?: SessionResume): Promise<void> {
+	private async _appendEntry<T extends SessionEntry>(entry: T, target?: SessionResume): Promise<T> {
+		return (await this._appendEntries([entry], target))[0] as T;
+	}
+
+	private async _appendEntries(
+		entries: readonly SessionEntry[],
+		target?: SessionResume,
+	): Promise<readonly SessionEntry[]> {
 		if (this.appendHalt !== undefined) throw this.appendHalt;
 		// #4971: the session was deleted from its store; that was reported once, and nothing more is saved.
 		if (this.deletedFromStore) {
 			if (target) this.restoreOpened({ resume: target }, this.sessionFile);
 			// Move the in-memory entry positions forward without advancing the persisted watermark.
 			const previous = this.lastEntryId === null ? undefined : this.entrySeqs.get(this.lastEntryId);
-			return this.applyAppended(entries, previous ?? this.lastSeq);
+			const prepared = repairSessionParentWrites(this.sessionId, entries, previous ?? this.lastSeq, (id) =>
+				this.entrySeqs.get(id),
+			);
+			this.applyAppended(prepared.entries, previous ?? this.lastSeq);
+			if (prepared.repaired.length > 0) this.historyRepairListener?.(prepared.repaired);
+			return prepared.entries;
 		}
 		const recovery =
 			this.store.descriptor.adapter === "postgres" ? new SessionAppendRecovery(this.liveAppendRecovery) : undefined;
@@ -1451,8 +1495,9 @@ export class SessionManager {
 		try {
 			for (;;) {
 				const expectSeq = this.lastSeq;
+				let written: SessionWriteResult;
 				try {
-					const written = await this.store.append(this.sessionId, entries, {
+					written = await this.store.append(this.sessionId, entries, {
 						expectSeq,
 						...(this.archiveOnlyEpoch || this.historyEpoch === undefined ? {} : { epoch: this.historyEpoch }),
 					});
@@ -1476,14 +1521,16 @@ export class SessionManager {
 						retryable?.outcome === "unknown" || (isStorageTransientError(error) && error.outcome === "unknown");
 					if (await this.reconcileAppend(entries, error, unknown, expectSeq, target, recovery)) {
 						saved = true;
-						return;
+						return entries;
 					}
 					if (recovery && retryable && !(await recovery.wait(retryable))) throw error;
 					continue;
 				}
-				this.applyAppended(entries);
+				const actual = written.entries ?? entries;
+				this.applyAppended(actual);
 				saved = true;
-				return;
+				if (written.repaired?.length) this.historyRepairListener?.(written.repaired);
+				return actual;
 			}
 		} finally {
 			this.pendingAppendRecovery = undefined;
@@ -1747,7 +1794,7 @@ export class SessionManager {
 			const companion = this.messageCompanions.get(message);
 			this.messageCompanions.delete(message);
 			const custom = companion?.();
-			await this._appendEntries(
+			const [actual] = await this._appendEntries(
 				custom === undefined
 					? [entry]
 					: [
@@ -1760,7 +1807,7 @@ export class SessionManager {
 							),
 						],
 			);
-			return entry.id;
+			return actual!.id;
 		});
 	}
 
@@ -1777,8 +1824,7 @@ export class SessionManager {
 	appendThinkingLevelChange(thinkingLevel: string): Promise<string> {
 		return this.runMutation(async () => {
 			const entry = createThinkingLevelChangeEntry(thinkingLevel, this.byId, this.leafId);
-			await this._appendEntry(entry);
-			return entry.id;
+			return (await this._appendEntry(entry)).id;
 		});
 	}
 
@@ -1796,8 +1842,7 @@ export class SessionManager {
 				usage,
 				...(note === undefined ? {} : { note }),
 			};
-			await this._appendEntry(entry);
-			return entry;
+			return this._appendEntry(entry);
 		});
 	}
 
@@ -1808,8 +1853,7 @@ export class SessionManager {
 	appendModelChange(provider: string, modelId: string, fallback?: ModelFallbackRecord): Promise<string> {
 		return this.runMutation(async () => {
 			const entry = createModelChangeEntry(provider, modelId, this.byId, this.leafId, fallback);
-			await this._appendEntry(entry);
-			return entry.id;
+			return (await this._appendEntry(entry)).id;
 		});
 	}
 	/**
@@ -1865,8 +1909,7 @@ export class SessionManager {
 			}
 			const expanded = await this.expandForBoundary([firstKeptEntryId, coveredThroughEntryId]);
 			if (expanded) precondition?.();
-			await this._appendEntry(entry, expanded);
-			return entry.id;
+			return (await this._appendEntry(entry, expanded)).id;
 		});
 	}
 
@@ -2050,9 +2093,9 @@ export class SessionManager {
 						entry,
 					)
 				: undefined;
-			await this._appendEntry(entry);
+			const actual = await this._appendEntry(entry);
 			if (first) this.priorAnswer = before;
-			return entry.id;
+			return actual.id;
 		});
 	}
 
@@ -2072,8 +2115,7 @@ export class SessionManager {
 
 	private async appendCustomEntryAtLeaf<T>(customType: string, data?: T): Promise<string> {
 		const entry = createCustomEntry(customType, data, this.byId, this.leafId);
-		await this._appendEntry(entry);
-		return entry.id;
+		return (await this._appendEntry(entry)).id;
 	}
 
 	/** Append a custom entry (for extensions) as child of current leaf, then advance leaf. Returns entry id. */
@@ -2162,8 +2204,7 @@ export class SessionManager {
 				degradedFrom,
 				capturedAt,
 			);
-			await this._appendEntry(entry);
-			return entry.id;
+			return (await this._appendEntry(entry)).id;
 		});
 	}
 
@@ -2252,8 +2293,7 @@ export class SessionManager {
 	appendSessionInfo(name: string): Promise<string> {
 		return this.runMutation(async () => {
 			const entry = createSessionInfoEntry(name, this.byId, this.leafId);
-			await this._appendEntry(entry);
-			return entry.id;
+			return (await this._appendEntry(entry)).id;
 		});
 	}
 
@@ -2262,8 +2302,7 @@ export class SessionManager {
 		return this.runMutation(async () => {
 			await this.requireEntryExists(summarizedThroughId);
 			const entry = createSessionSummaryEntry(summary, summarizedThroughId, usage, this.byId, this.leafId);
-			await this._appendEntry(entry);
-			return entry.id;
+			return (await this._appendEntry(entry)).id;
 		});
 	}
 
@@ -2303,8 +2342,7 @@ export class SessionManager {
 				this.leafId,
 				stageAdmissionKey,
 			);
-			await this._appendEntry(entry);
-			return entry.id;
+			return (await this._appendEntry(entry)).id;
 		});
 	}
 
@@ -2392,8 +2430,7 @@ export class SessionManager {
 	appendLabelChange(targetId: string, label: string | undefined): Promise<string> {
 		return this.runMutation(async () => {
 			await this.requireEntryExists(targetId);
-			const entry = createLabelEntry(targetId, label, this.byId, this.leafId);
-			await this._appendEntry(entry);
+			const entry = await this._appendEntry(createLabelEntry(targetId, label, this.byId, this.leafId));
 			if (label) {
 				this.labelsById.set(targetId, label);
 				this.labelTimestampsById.set(targetId, entry.timestamp);
@@ -2408,8 +2445,9 @@ export class SessionManager {
 	/** Walk from entry to root, returning all entries in path order. */
 	getBranch(fromId?: string): SessionEntry[] {
 		const leafId = fromId ?? this.leafId;
-		return leafId === this.leafId
-			? this.historyIndex.branch(leafId, this.byId, this.branchLinks).slice()
+		if (leafId === this.leafId) return this.historyIndex.branch(leafId, this.byId, this.branchLinks).slice();
+		return leafId !== null && this.hasFullHistory() && this.byId.size < this.fileEntries.length - 1
+			? recordedSessionBranch(this.getEntries(), leafId)
 			: getBranchPath(leafId, this.byId, this.branchLinks, this.entrySeqs);
 	}
 
@@ -2747,8 +2785,7 @@ export class SessionManager {
 				fromHook,
 				this.byId,
 			);
-			await this._appendEntry(entry, target);
-			return entry.id;
+			return (await this._appendEntry(entry, target)).id;
 		});
 	}
 
@@ -2778,8 +2815,9 @@ export class SessionManager {
 				!this.store.readEntryChunk ||
 				!this.store.readBranchSpan
 			) {
-				const index = buildSessionIndex(await this.legacyForkEntries());
-				return this.installFork(leafId, getBranchPath(leafId, index.byId), new Map(), false, index);
+				const entries = await this.legacyForkEntries();
+				const index = buildSessionIndex(entries);
+				return this.installFork(leafId, recordedSessionBranch(entries, leafId), new Map(), false, index);
 			}
 			const leaf = await this.findEntrySeq(leafId);
 			if (leaf === undefined) throw new SessionEntryError(leafId, "missing");
@@ -2861,12 +2899,19 @@ export class SessionManager {
 		// generation of its own.
 		if (receipts.size === 0 && created.epoch !== undefined && created.lastSeq === entries.length) {
 			const { windowFromSnapshot } = await import("./storage/session/snapshot-history.js");
-			const snapshot = { header: record, entries, lastSeq: created.lastSeq, epoch: created.epoch };
+			const snapshot = {
+				header: record,
+				entries: created.entries ?? entries,
+				lastSeq: created.lastSeq,
+				epoch: created.epoch,
+			};
 			this.restoreOpened(
 				{ resume: windowFromSnapshot(snapshot, undefined, undefined, undefined, isProxy) },
 				location,
 			);
 		} else this.restoreOpened(await readStoredSession(store, record.id, undefined), location);
+		this.importRepairs = created.repaired ?? [];
+		if (this.importRepairs.length > 0) this.historyRepairListener?.(this.importRepairs);
 		this.markSessionStarted();
 		return this.sessionFile;
 	}
@@ -3050,7 +3095,13 @@ export class SessionManager {
 				{ store: reader, sessionId, epoch, hashes, receipts },
 				manager.sessionFile,
 			);
-			if (captured && created.epoch !== undefined && created.lastSeq === captured.length && store.readEntrySizes) {
+			if (
+				captured &&
+				!created.repaired?.length &&
+				created.epoch !== undefined &&
+				created.lastSeq === captured.length &&
+				store.readEntrySizes
+			) {
 				const head = await store.readEntrySizes(manager.sessionId, 1, 0);
 				if (head.epoch !== created.epoch)
 					throw new SessionConflictError(manager.sessionId, created.lastSeq, head.lastSeq);
@@ -3089,6 +3140,7 @@ export class SessionManager {
 			if (stamp !== undefined && opened.resume.epoch !== stamp)
 				throw new SessionConflictError(manager.sessionId, created.lastSeq, opened.resume.lastSeq);
 			manager.restoreOpened(opened, manager.sessionFile);
+			manager.importRepairs = created.repaired ?? [];
 			manager.markSessionStarted();
 			return manager;
 		});
@@ -3306,16 +3358,18 @@ export class SessionManager {
 		const start = entries[0]?.type === "session" ? 1 : 0;
 		const header = start ? validateSessionFileEntries([entries[0]!], "in-memory session") : this.getHeader()!;
 		const record = this.recordHeader(header);
-		validateSessionParentWrites(entries.slice(start) as SessionEntry[]);
+		const input = entries.slice(start) as SessionEntry[];
+		validateSessionEntryStructure(input, "in-memory session");
+		const prepared = repairSessionParentWrites(record.id, input);
 		const created = await this.store.create(record, []);
 		let seq = 0;
-		for (let i = start; i < entries.length; i += SESSION_HISTORY_PAGE_ENTRIES) {
-			if (i > start) await yieldToEventLoop();
-			const page = entries.slice(i, i + SESSION_HISTORY_PAGE_ENTRIES) as SessionEntry[];
-			validateSessionEntryStructure(page, "in-memory session");
+		for (let i = 0; i < prepared.entries.length; i += SESSION_HISTORY_PAGE_ENTRIES) {
+			if (i > 0) await yieldToEventLoop();
+			const page = prepared.entries.slice(i, i + SESSION_HISTORY_PAGE_ENTRIES);
 			seq = (await this.store.append(record.id, page, { expectSeq: seq, epoch: created.epoch })).lastSeq;
 		}
 		this.restoreOpened(await readStoredSession(this.store, record.id, undefined));
+		this.importRepairs = prepared.repaired;
 		return this;
 	}
 
@@ -3380,6 +3434,7 @@ export class SessionManager {
 					if (created.epoch !== undefined && opened.resume.epoch !== created.epoch)
 						throw new SessionConflictError(manager.sessionId, created.lastSeq, opened.resume.lastSeq);
 					manager.restoreOpened(opened, manager.sessionFile);
+					manager.importRepairs = created.repaired ?? [];
 					manager.markSessionStarted();
 					return manager;
 				};

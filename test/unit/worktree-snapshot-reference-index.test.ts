@@ -13,6 +13,7 @@ import {
 import { collectSnapshotGarbage } from "../../packages/coding-agent/src/core/worktree-snapshot/garbage.ts";
 import type { WorktreeSnapshot } from "../../packages/coding-agent/src/core/worktree-snapshot/types.ts";
 import { countingDatabase } from "../helpers/counting-database.js";
+import { seedLegacyHistory } from "../helpers/legacy-session-parent-fixture.js";
 import type { LegacyRunKey as Lease, LegacyEvent as RunEvent } from "../helpers/legacy-snapshot-rows.js";
 import { LegacySnapshotRows } from "../helpers/legacy-snapshot-rows.js";
 import {
@@ -173,16 +174,22 @@ async function writeRandomHistory(seed: number, { restores = false, dangling = f
 	};
 	for (const sessionId of sessionIds) {
 		let known = sessionEntries([]);
-		let { lastSeq } = await createSession(sessions, sessionId, known);
+		if (dangling) await seedLegacyHistory(database, "", sessions, sessionId, known);
+		else await createSession(sessions, sessionId, known);
 		for (let write = 0; write < rng.int(4); write++) {
+			const lastSeq = known.length;
 			if (rng.chance(0.25)) {
 				const { header } = await sessions.load(sessionId);
 				known = sessionEntries([]);
-				({ lastSeq } = await sessions.replace(sessionId, header, known, { expectSeq: lastSeq }));
+				if (dangling) {
+					await sessions.delete(sessionId);
+					await seedLegacyHistory(database, "", sessions, sessionId, known);
+				} else await sessions.replace(sessionId, header, known, { expectSeq: lastSeq });
 			} else {
 				const added = sessionEntries(known);
 				known = [...known, ...added];
-				({ lastSeq } = await sessions.append(sessionId, added, { expectSeq: lastSeq }));
+				if (dangling) await seedLegacyHistory(database, "", sessions, sessionId, added, { after: lastSeq });
+				else await sessions.append(sessionId, added, { expectSeq: lastSeq });
 			}
 		}
 		if (rng.chance(0.2)) await sessions.delete(sessionId);

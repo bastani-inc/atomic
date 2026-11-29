@@ -20,7 +20,7 @@ import type {
 	SessionProjection,
 	SessionTreeNode,
 } from "./session-manager-types.ts";
-import { isEarlierSessionEntry, sessionEntryPositions, walkSessionParents } from "./storage/session/parent-links.js";
+import { recordedSessionBranch, sessionEntryPositions, walkSessionParents } from "./storage/session/parent-links.js";
 import type { SessionRecoveryState } from "./storage/session/types.js";
 import { ReopenedCompletionHeaders } from "./tasks/reopened-completion.js";
 
@@ -232,7 +232,9 @@ export function buildContextEntries(
 	if (leafId === null) return [];
 	const leaf = leafId ? byId.get(leafId) : entries[entries.length - 1];
 	if (!leaf) return [];
-	return contextEntriesFromPath(normalizeDerivedSessionEntries(branch ?? getBranchPath(leaf.id, byId)));
+	const path =
+		branch ?? (byId.size === entries.length ? getBranchPath(leaf.id, byId) : recordedSessionBranch(entries, leaf.id));
+	return contextEntriesFromPath(normalizeDerivedSessionEntries(path));
 }
 
 /**
@@ -284,7 +286,8 @@ export function buildSessionProjection(
 	}
 
 	// Walk from leaf to root, collecting path
-	const walked = branch ?? getBranchPath(leaf.id, byId);
+	const walked =
+		branch ?? (byId.size === entries.length ? getBranchPath(leaf.id, byId) : recordedSessionBranch(entries, leaf.id));
 	const path = normalizeDerivedSessionEntries(walked);
 	const { thinkingLevel, model } = getSessionContextSettings(path);
 	const contextEntries = contextEntriesFromPath(path);
@@ -443,13 +446,10 @@ export function buildSessionTree(
 
 	// Give readers the effective parent, not a damaged link they could accidentally follow
 	// when filtering or selecting the tree.
-	const positions = sessionEntryPositions(entries);
-	for (const [index, entry] of entries.entries()) {
+	const nodes: SessionTreeNode[] = [];
+	for (const entry of entries) {
 		if (isLeafMoveEntry(entry)) continue;
-		const parent =
-			entry.parentId !== null && isEarlierSessionEntry(positions.get(entry.parentId), index + 1)
-				? nodeMap.get(entry.parentId)
-				: undefined;
+		const parent = entry.parentId !== null && entry.parentId !== entry.id ? nodeMap.get(entry.parentId) : undefined;
 		const node: SessionTreeNode = {
 			entry: parent || entry.parentId === null ? entry : { ...entry, parentId: null },
 			children: [],
@@ -457,11 +457,12 @@ export function buildSessionTree(
 			labelTimestamp: labelTimestampsById.get(entry.id),
 		};
 		nodeMap.set(entry.id, node);
+		nodes.push(node);
 		if (parent) parent.children.push(node);
 		else roots.push(node);
 	}
 
-	for (const node of nodeMap.values())
+	for (const node of nodes)
 		node.children.sort((a, b) => new Date(a.entry.timestamp).getTime() - new Date(b.entry.timestamp).getTime());
 
 	return roots;

@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { type SessionEntry, SessionManager, type SessionTreeNode } from "../../src/core/session-manager.ts";
 import { openNodeSqliteDatabase } from "../../src/core/storage/node-sqlite.js";
-import { MemorySessionStore } from "../../src/core/storage/session/memory-session-store.js";
 import { SqlSessionStore } from "../../src/core/storage/session/sql-session-store.js";
 import { importStorage } from "../../src/core/storage-transfer.ts";
 import { StoredTreeView } from "../../src/modes/interactive/components/stored-tree-view.ts";
@@ -16,7 +15,13 @@ const timestamp = "2026-01-01T00:00:00.000Z";
 type Link = readonly [id: string, parent: string | null];
 
 function fixtureEntries(links: readonly Link[]): SessionEntry[] {
-	return links.map(([id, parentId]) => ({ type: "message", id, parentId, timestamp, message: userMsg(id) }));
+	return links.map(([id, parentId]) => ({
+		type: "message",
+		id,
+		parentId,
+		timestamp,
+		message: { ...userMsg(id), timestamp: Date.parse(timestamp) },
+	}));
 }
 
 async function fixture(directory: string, links: readonly Link[], cwd = directory) {
@@ -176,80 +181,66 @@ it("restores the first message to the editor without navigating to its damaged p
 	}
 });
 
-it("rejects damaged or duplicate appends without publishing any of the batch (#6868)", async () => {
-	const store = new MemorySessionStore();
+it("normalizes SDK-supplied IDs and reports what was saved (#6868)", async () => {
+	const manager = await SessionManager.inMemory(
+		process.cwd(),
+		undefined,
+		fixtureEntries([
+			["dup", null],
+			["before", "dup"],
+			["dup", "before"],
+			["after", "dup"],
+		]),
+	);
 	try {
-		const header = { version: 4 as const, id: "session", cwd: process.cwd(), createdAt: timestamp };
-		await store.create(header, fixtureEntries([["root", null]]));
-		await store.create({ ...header, id: "other" }, fixtureEntries([["foreign", null]]));
-		const invalid: readonly (readonly [readonly Link[], RegExp])[] = [
-			[[["bad", "bad"]], /entry "bad".*own parent/],
-			[
-				[
-					["bad", "after"],
-					["after", null],
-				],
-				/entry "bad".*recorded later/,
-			],
-			[[["bad", "absent"]], /entry "bad".*no entry/],
-			[[["bad", "foreign"]], /entry "bad".*no entry/],
-			[[["root", null]], /duplicate.*"root"/i],
-			[
-				[
-					["repeat", null],
-					["repeat", null],
-				],
-				/duplicate.*"repeat"/i,
-			],
-		];
-		for (const [links, error] of invalid) {
-			await assert.rejects(
-				store.append(header.id, fixtureEntries([["prefix", "root"], ...links]), { expectSeq: 1 }),
-				error,
-			);
-			assert.deepEqual(
-				(await store.load(header.id)).entries.map(({ id }) => id),
-				["root"],
-			);
-		}
-		await store.append(
-			header.id,
-			fixtureEntries([
-				["ok", "root"],
-				["last", "ok"],
-			]),
-			{ expectSeq: 1 },
-		);
+		const [rename, parent] = manager.getImportRepairs();
+		assert.ok(rename?.kind === "entry_id" && rename.entryId === "dup" && rename.newEntryId !== "dup");
+		assert.ok(parent?.kind === "parent" && parent.entryId === "after" && parent.newParentId === rename.newEntryId);
 		assert.deepEqual(
-			(await store.load(header.id)).entries.map(({ id }) => id),
-			["root", "ok", "last"],
+			manager.getBranch().map(({ id }) => id),
+			["dup", "before", rename.newEntryId, "after"],
 		);
 	} finally {
-		await store.close();
+		await manager.getSessionStore().close();
 	}
 });
 
-it("refuses repeated entry IDs before saving any part of an import (#6868)", async () => {
+it("import assigns unique IDs and preserves the recorded-order branch (#6868)", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "atomic-damaged-import-"));
 	const sessions = join(directory, "sessions");
 	const database = await openNodeSqliteDatabase(join(directory, "test.sqlite"));
 	const store = await SqlSessionStore.open(database);
 	try {
-		const links = [
-			["root", null],
-			["repeated", "root"],
-			["repeated", "root"],
-		] as const;
-		const single = await fixture(directory, links);
-		await assert.rejects(SessionManager.importFromJsonl(single.file, directory, store), /duplicate.*"repeated"/i);
-		assert.equal(await store.readHeader(single.id), undefined);
+		const links: readonly Link[] = [
+			["dup", null],
+			// Siblings keep the active branch partial and put the later duplicate on another scan page.
+			...Array.from({ length: 520 }, (_, index): Link => [`sibling-${index}`, "dup"]),
+			["before", "dup"],
+			["dup", "before"],
+			["after", "dup"],
+		];
+		const source = await fixture(directory, links);
+		for (const history of ["full", "tail"] as const) {
+			const opened = await SessionManager.open(source.file, directory, undefined, { history });
+			assert.deepEqual(
+				opened.getBranch().map(({ id }) => id),
+				["dup", "before", "dup", "after"],
+			);
+			await opened.getSessionStore().close();
+		}
+		const imported = await SessionManager.importFromJsonl(source.file, directory, store);
+		const rename = imported.getImportRepairs()[0];
+		assert.ok(rename?.kind === "entry_id" && rename.entryId === "dup");
+		assert.deepEqual(
+			imported.getBranch().map(({ id }) => id),
+			["dup", "before", rename.newEntryId, "after"],
+		);
 
 		await mkdir(sessions);
-		const good = await fixture(sessions, [["good", null]], directory);
-		const bad = await fixture(sessions, links, directory);
-		await assert.rejects(importStorage(directory, { sessions: store }), /duplicate.*"repeated"/i);
-		assert.equal(await store.readHeader(good.id), undefined);
-		assert.equal(await store.readHeader(bad.id), undefined);
+		const batch = await fixture(sessions, links, directory);
+		const result = await importStorage(directory, { sessions: store });
+		assert.equal(result.sessions.repaired?.length, 2);
+		assert.deepEqual((await importStorage(directory, { sessions: store })).sessions.unchanged, [batch.id]);
 	} finally {
 		await store.close();
 		await database.close();
@@ -282,7 +273,9 @@ it("automatically drops only bad links and reports what changed (#6868)", async 
 		const single = await fixture(directory, links);
 		const manager = await SessionManager.importFromJsonl(single.file, directory, store);
 		assert.deepEqual(
-			manager.getImportRepairs().map(({ entryId, parentId }) => [entryId, parentId]),
+			manager
+				.getImportRepairs()
+				.flatMap((repair) => (repair.kind === "parent" ? [[repair.entryId, repair.parentId]] : [])),
 			report,
 		);
 		assert.deepEqual(
@@ -295,7 +288,9 @@ it("automatically drops only bad links and reports what changed (#6868)", async 
 		const batch = await fixture(sessions, links, directory);
 		const result = await importStorage(directory, { sessions: store });
 		assert.deepEqual(
-			result.sessions.repaired?.map(({ entryId, parentId }) => [entryId, parentId]),
+			result.sessions.repaired?.flatMap((repair) =>
+				repair.kind === "parent" ? [[repair.entryId, repair.parentId]] : [],
+			),
 			report,
 		);
 		assert.deepEqual(
@@ -309,7 +304,7 @@ it("automatically drops only bad links and reports what changed (#6868)", async 
 	}
 });
 
-it("does not silently replace a damaged copy already held by the destination (#6868)", async () => {
+it("repairs a damaged matching destination and reports both copies (#6868)", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "atomic-held-damaged-import-"));
 	const sessions = join(directory, "sessions");
 	const database = await openNodeSqliteDatabase(join(directory, "test.sqlite"));
@@ -329,9 +324,29 @@ it("does not silently replace a damaged copy already held by the destination (#6
 			JSON.stringify(legacy[0]),
 			id,
 		);
-		await assert.rejects(SessionManager.importFromJsonl(file, directory, store), /already has the damaged link/);
-		await assert.rejects(importStorage(directory, { sessions: store }), /already has the damaged link/);
-		assert.deepEqual((await store.load(id)).entries, legacy);
+		const single = await SessionManager.importFromJsonl(file, directory, store);
+		assert.equal(single.getImportRepairs().length, 2);
+		assert.deepEqual(
+			(await store.load(id)).entries,
+			fixtureEntries([
+				["a", null],
+				["b", "a"],
+			]),
+		);
+		await database.run(
+			"UPDATE session_entries SET entry_json = ? WHERE session_id = ? AND seq = 1",
+			JSON.stringify(legacy[0]),
+			id,
+		);
+		const batch = await importStorage(directory, { sessions: store });
+		assert.equal(batch.sessions.repaired?.length, 2);
+		assert.deepEqual(
+			(await store.load(id)).entries,
+			fixtureEntries([
+				["a", null],
+				["b", "a"],
+			]),
+		);
 	} finally {
 		await store.close();
 		await database.close();
@@ -339,7 +354,7 @@ it("does not silently replace a damaged copy already held by the destination (#6
 	}
 });
 
-it("opens a detached row without a warning when its parent is not in the saved copy", async () => {
+it("opens an older row with a missing parent as a root and warns once (#6868)", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "atomic-detached-history-"));
 	const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
 	try {
@@ -352,7 +367,7 @@ it("opens a detached row without a warning when its parent is not in the saved c
 			manager.getBranch().map(({ id }) => id),
 			["detached", "leaf"],
 		);
-		expect(warning).not.toHaveBeenCalled();
+		expect(warning).toHaveBeenCalledTimes(1);
 	} finally {
 		warning.mockRestore();
 		await rm(directory, { recursive: true, force: true });
