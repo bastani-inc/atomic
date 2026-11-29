@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { getKeybindings, setKeybindings, stripTerminalSequences, Text, visibleWidth } from "@bastani/atomic-tui";
-import { afterEach, beforeEach, test } from "vitest";
+import { afterEach, beforeEach, expect, test } from "vitest";
 import { KeybindingsManager } from "../../packages/coding-agent/src/core/keybindings.ts";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.ts";
 import { MemorySessionStore } from "../../packages/coding-agent/src/core/storage/session/memory-session-store.ts";
@@ -88,6 +88,74 @@ const text = (component: { render(width: number): string[] }, width = 160) =>
 		.render(width)
 		.map((line) => stripTerminalSequences(line).trimEnd())
 		.join("\n");
+
+test("a settled subagent wait shows a bounded preview of its output and hides the model receipt (#6890)", () => {
+	const context = { toolCallId: "wait-preview", state: {}, invalidate() {} };
+	const taskId = "task-result" as TaskId;
+	renderSubagentToolCall({ action: "wait", id: taskId }, theme, context);
+	const observation = {
+		kind: "settled",
+		taskId,
+		result: { kind: "completed", output: taskRecord(taskId).output },
+	} as const;
+	const result = {
+		...taskToolResult({ kind: "admitted", observation }),
+		content: [
+			{
+				type: "text" as const,
+				text: `${JSON.stringify(observation)}\n\nOutput of task-result (completed)\nFirst finding\nSecond finding`,
+			},
+		],
+	};
+	const render = (expanded: boolean) =>
+		text(renderSubagentToolResult(result, { expanded, isPartial: false }, theme, context), 80);
+	assert.equal(render(false), "Completed\nOutput of task-result (completed)… (ctrl+o to expand)");
+	assert.equal(render(true), "Completed\nOutput of task-result (completed)\nFirst finding\nSecond finding");
+});
+
+test("subagent resume previews its new prompt and discloses the complete message and outcome (#6890)", () => {
+	const outcome = "Resumed worker (run:0) from its own session as task task-42, with your message as its new prompt.";
+	const message = "確認: rerun the migration after updating the fixture.\nDo not modify the production branch.";
+	const result = {
+		content: [{ type: "text" as const, text: outcome }],
+		details: {
+			mode: "management",
+			results: [],
+			runControl: {
+				action: "resume",
+				children: [
+					{ childId: "run:0", runId: "run", index: 0, agent: "worker", state: "running", taskId: "task-42" },
+				],
+				message,
+			},
+		} satisfies Details,
+	};
+	const render = (expanded: boolean) =>
+		text(
+			renderSubagentToolResult(result, { expanded, isPartial: false }, theme, {
+				toolCallId: "resume-card",
+				state: {},
+				invalidate() {},
+			}),
+			90,
+		);
+	expect({ collapsed: render(false), expanded: render(true) }).toMatchInlineSnapshot(`
+		{
+		  "collapsed": "◯ Resumed · worker
+		   run:0
+		   continues in its original launch card
+		Message · 確認: rerun the migration after updating the fixture.… (ctrl+o to expand)",
+		  "expanded": "◯ Resumed · worker
+		   run:0 · task-42
+		   continues in its original launch card
+		Resumed worker (run:0) from its own session as task task-42, with your message as its new
+		prompt.
+		Message
+		確認: rerun the migration after updating the fixture.
+		Do not modify the production branch.",
+		}
+	`);
+});
 
 test("a running child shows its last three tool calls and one running line under its call heading (#5224)", () => {
 	const out = text(renderSingleCompact(details(running(9, 5)), running(9, 5), theme, 0));
