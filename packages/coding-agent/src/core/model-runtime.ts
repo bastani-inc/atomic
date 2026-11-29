@@ -90,6 +90,7 @@ import {
 	resolveConfiguredModelHeadersAsync,
 	validateExtensionProvider,
 } from "./provider-composer.ts";
+import { configuredApiKey } from "./provider-composer-internal.ts";
 import {
 	type AccountCatalogObservation,
 	observeAccountCatalog,
@@ -105,7 +106,12 @@ import {
 } from "./session-account-model.ts";
 import { sessionLifecycleCreation } from "./session-lifecycle-scope.ts";
 import { usageObservationStore } from "./storage/session/usage-observations.js";
-import { readSubscriptionCredential } from "./subscription-usage-credential.js";
+import {
+	readSubscriptionCredential,
+	readSubscriptionUsageContext,
+	type SubscriptionUsageContext,
+	type UsageAccountKeyMatch,
+} from "./subscription-usage-credential.js";
 import {
 	isUsageCredential,
 	readUsageAccountKey,
@@ -207,6 +213,7 @@ export class ModelRuntime implements Models {
 	private modelsFileObservations: Promise<void> = Promise.resolve();
 	private sameTickModelsFileObservation: Promise<string> | undefined;
 	private readonly externalProviderAuthStatuses = new Map<string, AuthStatus>();
+	private readonly usageAuthGenerations = new Map<string, number>();
 	private readonly externalStatusCredentials = new Map<string, Credential | undefined>();
 	private readonly availabilityCredentials = new Map<string, Credential | undefined>();
 	private availabilityRefreshSeq = 0;
@@ -257,6 +264,7 @@ export class ModelRuntime implements Models {
 					});
 				};
 			},
+			(provider) => this.credentials.peek(provider),
 		);
 		this.rebuildProviders();
 	}
@@ -922,17 +930,38 @@ export class ModelRuntime implements Models {
 		};
 	}
 
+	private bumpUsageAuthGeneration(providerId: string): void {
+		const normalized = normalizeProviderId(providerId);
+		this.usageAuthGenerations.set(normalized, (this.usageAuthGenerations.get(normalized) ?? 0) + 1);
+	}
+
 	[readSubscriptionCredential](provider: string, signal: AbortSignal): Promise<Credential | undefined> {
 		return this.credentials.read(provider, { signal });
+	}
+
+	async [readSubscriptionUsageContext](provider: string, signal: AbortSignal): Promise<SubscriptionUsageContext> {
+		const normalized = normalizeProviderId(provider);
+		const isRuntimeOverride = this.credentials.hasRuntimeApiKey(normalized);
+		const rawCredential = await this.credentials.readRaw(normalized, { signal });
+		const providerConfig = this.config.getProvider(normalized);
+		const extensionConfig = this.extensionProviders.get(normalized);
+		return {
+			rawCredential,
+			isRuntimeOverride,
+			hasConfiguredApiKey: configuredApiKey(providerConfig, extensionConfig) !== undefined,
+			configuredBaseUrl: extensionConfig?.baseUrl ?? providerConfig?.baseUrl,
+			authGeneration: this.usageAuthGenerations.get(normalized) ?? 0,
+			storedType: rawCredential?.type ?? this.snapshot.storedCredentialTypes.get(normalized),
+		};
 	}
 
 	[readUsageAccountKey](
 		provider: string,
 		kind: UsageProvider,
 		signal: AbortSignal,
-		token?: string,
+		expected?: string | UsageAccountKeyMatch,
 	): Promise<string | undefined> {
-		return this.credentials.usageAccountKey(provider, kind, signal, token);
+		return this.credentials.usageAccountKey(provider, kind, signal, expected);
 	}
 
 	/** Return stored credential metadata synchronously without refreshing auth. */
@@ -1189,6 +1218,7 @@ export class ModelRuntime implements Models {
 		await this.enqueueCredentialOperation(providerId, signal, async () => {
 			const { usageObservationId: _oldUsageId, ...login } = credential;
 			await this.credentials.modify(providerId, async () => login);
+			this.bumpUsageAuthGeneration(providerId);
 			this.markCatalogInputsChanged();
 			await this.synchronizeCredentialState(providerId, "saveCredential", credential, async () => {
 				if (!refreshCatalog) {
@@ -1224,6 +1254,7 @@ export class ModelRuntime implements Models {
 		const signal = operationSignal(options.signal);
 		await this.enqueueCredentialOperation(providerId, signal, async () => {
 			this.credentials.setRuntimeApiKey(providerId, apiKey);
+			this.bumpUsageAuthGeneration(providerId);
 			this.markCatalogInputsChanged();
 			await this.synchronizeCredentialState(providerId, "setRuntimeApiKey", { type: "api_key", key: apiKey }, () => {
 				this.snapshot = addRuntimeApiKeyProvider(this.snapshot, providerId);
@@ -1236,6 +1267,7 @@ export class ModelRuntime implements Models {
 		const signal = operationSignal(options.signal);
 		await this.enqueueCredentialOperation(providerId, signal, async () => {
 			this.credentials.removeRuntimeApiKey(providerId);
+			this.bumpUsageAuthGeneration(providerId);
 			this.markCatalogInputsChanged();
 			await this.synchronizeCredentialState(providerId, "removeRuntimeApiKey", undefined, async () => {
 				const result = await this.refresh({ allowNetwork: this.modelNetworkEnabled, signal });
@@ -1376,6 +1408,7 @@ export class ModelRuntime implements Models {
 		const signal = operationSignal(interaction.signal);
 		return this.enqueueCredentialOperation(providerId, signal, async () => {
 			const credential = await this.models.login(providerId, type, { ...interaction, signal }, options);
+			this.bumpUsageAuthGeneration(providerId);
 			this.markCatalogInputsChanged();
 			await this.synchronizeCredentialState(providerId, "login", credential, () => {
 				// Credential acquisition and persistence are the login transaction. Publish
@@ -1396,6 +1429,7 @@ export class ModelRuntime implements Models {
 		const signal = operationSignal(options.signal);
 		const logoutGeneration = await this.enqueueCredentialOperation(providerId, signal, async () => {
 			await this.models.logout(providerId, { signal });
+			this.bumpUsageAuthGeneration(providerId);
 			this.markCatalogInputsChanged();
 			let generation = 0;
 			await this.synchronizeCredentialState(providerId, "logout", undefined, () => {

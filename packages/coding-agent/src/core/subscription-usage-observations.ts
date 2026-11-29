@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { Api, Model, StreamOptions } from "@bastani/atomic-ai";
+import type { Api, AssistantMessage, Credential, Model, StreamOptions } from "@bastani/atomic-ai";
 import { extractBearerToken } from "../utils/linear-text.js";
 import type { StoredUsage } from "./storage/session/usage-observations.js";
 import {
@@ -9,13 +9,25 @@ import {
 	usageWindowsFromCodexEvent,
 	usageWindowsFromHeaders,
 } from "./subscription-usage-endpoints.js";
-import type { UsageProvider } from "./subscription-usage-identity.js";
+import { openAiDirectLocalAccountKey, type UsageProvider } from "./subscription-usage-identity.js";
+import { extractOpenAiSubscriptionLimitCode, normalizeOpenAiLimitReached } from "./subscription-usage-openai-direct.js";
 
 const MAX_LOCAL_OBSERVATIONS = 128;
 const observations = new Map<string, StoredUsage>();
-const directObservations = new Map<string, StoredUsage & { key: string }>();
+const directObservations = new Map<string, StoredUsage>();
 
 export type UsageObservationPublisher = (kind: UsageProvider, observation: StoredUsage) => void;
+
+export interface UsageStreamTerminalObserver {
+	onComplete(message: AssistantMessage): void;
+	onError(message: AssistantMessage): void;
+}
+
+export interface UsageStreamObserver {
+	headers(headers: Record<string, string>): void;
+	streamEvent?(event: unknown): void;
+	terminal?: UsageStreamTerminalObserver;
+}
 
 function record<T>(map: Map<string, T>, key: string, observation: T): void {
 	map.delete(key);
@@ -38,7 +50,7 @@ export function subscriptionUsageObserver(
 	model: Model<Api>,
 	auth: Pick<StreamOptions, "apiKey" | "headers">,
 	publish?: UsageObservationPublisher,
-) {
+): UsageStreamObserver | undefined {
 	let origin: string;
 	try {
 		origin = new URL(model.baseUrl).origin;
@@ -68,12 +80,22 @@ export function subscriptionUsageObserver(
 	};
 }
 
-/** The direct API grant has no usage endpoint. Keep only normalized figures from ordinary model calls. */
+function nextDirectObservedAt(accountKey: string): number {
+	const previous = directObservations.get(accountKey)?.observedAt ?? 0;
+	return Math.max(Date.now(), previous + 1);
+}
+
+/**
+ * The direct ChatGPT API grant has no usage endpoint. Buffer headers and stream events per
+ * accepted attempt and publish one terminal observation on completion or subscription-limit error
+ * so premature 200 headers never clear a remote limit before the stream completes.
+ */
 export function openAiDirectUsageObserver(
 	model: Model<Api>,
 	auth: Pick<StreamOptions, "apiKey" | "headers">,
 	publish?: UsageObservationPublisher,
-) {
+	credential?: Credential,
+): UsageStreamObserver | undefined {
 	try {
 		if (new URL(model.baseUrl).origin !== "https://api.openai.com") return undefined;
 	} catch {
@@ -81,29 +103,77 @@ export function openAiDirectUsageObserver(
 	}
 	const token = subscriptionBearer(auth);
 	if (!token) return undefined;
-	const key = subscriptionCredentialKey("openai-direct", token);
-	const save = (observedAt: number, details: UsageDetails) => {
-		record(directObservations, model.provider, { key, observedAt, details });
-		publish?.("openai-direct", { observedAt, details });
+	const accountKey = openAiDirectLocalAccountKey(token, credential);
+	let settled = false;
+	let bufferedWindows: UsageWindow[] | undefined;
+	let bufferedRateLimitHeaders: Record<string, string> | undefined;
+
+	const commit = (buildDetails: (observedAt: number) => UsageDetails) => {
+		const observedAt = nextDirectObservedAt(accountKey);
+		const observation: StoredUsage = { observedAt, details: buildDetails(observedAt) };
+		record(directObservations, accountKey, observation);
+		publish?.("openai-direct", observation);
 	};
+
 	return {
 		headers(headers: Record<string, string>): void {
-			const observedAt = Date.now();
+			if (settled) return;
 			const windows = usageWindowsFromHeaders("codex", headers);
-			const rateLimits = windows.length ? [] : requestRateLimitsFromHeaders(headers, observedAt);
-			if (windows.length || rateLimits.length)
-				save(observedAt, { windows, ...(rateLimits.length ? { rateLimits } : {}) });
+			if (windows.length) {
+				bufferedWindows = windows;
+				bufferedRateLimitHeaders = undefined;
+				return;
+			}
+			if (!bufferedWindows && requestRateLimitsFromHeaders(headers, Date.now()).length) {
+				bufferedRateLimitHeaders = { ...headers };
+			}
 		},
 		streamEvent(event: unknown): void {
+			if (settled) return;
 			const windows = usageWindowsFromCodexEvent(event);
-			if (windows.length) save(Date.now(), { windows });
+			if (windows.length) {
+				bufferedWindows = windows;
+				bufferedRateLimitHeaders = undefined;
+			}
+		},
+		terminal: {
+			onError(message: AssistantMessage): void {
+				if (settled) return;
+				settled = true;
+				const code = extractOpenAiSubscriptionLimitCode(message);
+				if (!code) return;
+				const limitReached = normalizeOpenAiLimitReached(code);
+				if (!limitReached) return;
+				commit(() => ({ windows: [], limitReached }));
+			},
+			onComplete(message: AssistantMessage): void {
+				if (settled) return;
+				settled = true;
+				if (message.stopReason === "error" || message.stopReason === "aborted") return;
+				if (bufferedWindows?.length) {
+					const windows = bufferedWindows;
+					commit(() => ({ windows }));
+				} else if (bufferedRateLimitHeaders) {
+					const headers = bufferedRateLimitHeaders;
+					commit((observedAt) => ({ windows: [], rateLimits: requestRateLimitsFromHeaders(headers, observedAt) }));
+				} else {
+					commit(() => ({ windows: [] }));
+				}
+			},
 		},
 	};
 }
 
-export function observedOpenAiDirectUsage(provider: string, token: string): StoredUsage | undefined {
-	const entry = directObservations.get(provider);
-	return entry?.key === subscriptionCredentialKey("openai-direct", token) ? entry : undefined;
+/** Reconcile a newer shared-store observation into local high-water memory so later read timeouts never roll back. */
+export function reconcileOpenAiDirectUsage(accountKey: string, observation: StoredUsage): void {
+	const existing = directObservations.get(accountKey);
+	if (!existing || observation.observedAt > existing.observedAt) {
+		record(directObservations, accountKey, observation);
+	}
+}
+
+export function observedOpenAiDirectUsage(accountKey: string): StoredUsage | undefined {
+	return directObservations.get(accountKey);
 }
 
 export function observedSubscriptionUsage(key: string): StoredUsage | undefined {

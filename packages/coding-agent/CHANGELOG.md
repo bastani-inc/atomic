@@ -4,7 +4,9 @@
 
 ### Added
 
-- `/usage` and `atomic usage` now report Z.AI (`zai`) and Z.AI Coding CN (`zai-coding-cn`) coding plan usage (5-hour session, weekly, and monthly MCP limits), plus Kimi For Coding monthly total quota and membership plan.
+- `/usage`, `atomic usage`, RPC (`get_usage`), and the SDK (`getSubscriptionUsage()`) now report Z.AI (`zai`) and Z.AI Coding CN (`zai-coding-cn`) coding plan usage (5-hour session, weekly, and monthly MCP limits), plus Kimi For Coding monthly total quota and membership plan.
+- When a Sign in with ChatGPT (`openai`) login hits a ChatGPT plan or app usage limit (`subscription_sharing_usage_limit_exceeded`), Atomic now remembers that limit across sessions and restarts, displays a **Usage limit reached** notice with a **Manage usage** action (and `m` shortcut in `/usage`) linking to `https://chatgpt.com/settings/usage`, includes `limitReached` in CLI JSON, RPC, and SDK reports (`SubscriptionUsageLimitReached`), and clears it automatically after a later request succeeds.
+- Added the `github-copilot/microsoft-decision-1.1` and `github-copilot/gpt-6-luna-decisions` decision classifiers for GitHub Copilot OAuth and API-key logins.
 
 ### Fixed
 

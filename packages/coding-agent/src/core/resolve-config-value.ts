@@ -182,6 +182,13 @@ export function resolveStaticConfigValue(config: string): string | undefined {
 	return resolved;
 }
 
+/** Resolve literal and `$ENV_VAR` template config values in memory without executing `!command`. */
+export function resolveTemplateConfigValue(config: string, env?: Record<string, string>): string | undefined {
+	const reference = parseConfigValueReference(config);
+	if (reference.type !== "template") return undefined;
+	return resolveTemplate(reference.parts, env);
+}
+
 /**
  * Resolve a config value (API key, header value, etc.) to an actual value.
  * - If starts with "!", executes the rest as a shell command and uses stdout (cached)

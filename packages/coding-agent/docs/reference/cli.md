@@ -368,9 +368,9 @@ The credential print commands emit one configured credential for an external cli
 
 ## Subscription usage
 
-Run `atomic usage` for a readable report or `atomic usage --json` for the same report as one JSON object. Neither starts a chat. Both include configured API-key accounts. Add `--offline` to see the last known figures without contacting providers.
+Run `atomic usage` for a readable report or `atomic usage --json` for the same report as one JSON object. Neither starts a chat. Both list every configured account (including pay-per-token API keys, GitHub Copilot tokens, Kimi For Coding keys, Z.AI keys, and Sign in with ChatGPT accounts). Add `--offline` to read the latest saved figures and remembered ChatGPT limit states without contacting providers.
 
-Each account has `availability`, either `"available"` or `"unavailable"`. For example, `{"availability":"available","observedAt":"2026-11-28T16:30:00.000Z"}` says figures were available at that time. The existing `status` still describes the outcome of the check. See [Check subscription usage](/guides/subscription-usage) for a full example.
+Each account has `availability` (`"available"` or `"unavailable"`), `status` (`"ready"`, `"unavailable"`, or `"failed"`), and optional `observedAt`, `limitReached`, and `usageUrl` fields. See [Check subscription usage](/guides/subscription-usage) for supported providers and a full JSON example.
 
 ## MCP commands
 

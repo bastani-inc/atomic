@@ -1,6 +1,7 @@
 import { raceWithAbortSignal } from "../../../utils/abort.js";
 import type { ModelRuntime } from "../../model-runtime.js";
 import type { UsageDetails } from "../../subscription-usage-endpoints.js";
+import { normalizeOpenAiLimitReached } from "../../subscription-usage-openai-direct.js";
 import type { SqliteDatabase, SqliteRow } from "../database.js";
 import { dialectOf } from "../dialect.js";
 import * as migrations from "../migrations.js";
@@ -70,7 +71,12 @@ export class UsageObservationStore {
 				`SELECT observed_at, details FROM ${this.table} WHERE account_key = ?`,
 				key,
 			);
-			return row && { observedAt: Number(row.observed_at), details: JSON.parse(row.details) as UsageDetails };
+			if (!row) return undefined;
+			const raw = JSON.parse(row.details) as UsageDetails;
+			const limitReached = normalizeOpenAiLimitReached(raw.limitReached);
+			const { limitReached: _rawLimit, ...rest } = raw;
+			const details: UsageDetails = { ...rest, ...(limitReached ? { limitReached } : {}) };
+			return { observedAt: Number(row.observed_at), details };
 		} catch {
 			return undefined;
 		}
@@ -80,8 +86,13 @@ export class UsageObservationStore {
 	async write(key: string, { observedAt, details }: StoredUsage): Promise<void> {
 		await this.initialize();
 		const sql = `INSERT INTO ${this.table} (account_key, observed_at, details) VALUES (?, ?, ?)
-			ON CONFLICT (account_key) DO UPDATE SET observed_at = excluded.observed_at, details = excluded.details
-			WHERE excluded.observed_at > ${this.table}.observed_at`;
+			ON CONFLICT (account_key) DO UPDATE SET
+				observed_at = CASE
+					WHEN excluded.observed_at > ${this.table}.observed_at THEN excluded.observed_at
+					ELSE ${this.table}.observed_at + 1
+				END,
+				details = excluded.details
+			WHERE excluded.observed_at >= ${this.table}.observed_at`;
 		const params = [key, observedAt, JSON.stringify(details)];
 		if (this.database.batch) await this.database.batch([{ sql, params }], { lockWaitMs: WRITE_LOCK_WAIT_MS });
 		else

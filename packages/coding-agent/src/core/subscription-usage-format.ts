@@ -1,4 +1,5 @@
 import type { UsageDetails, UsageWindow } from "./subscription-usage-endpoints.js";
+import { limitReachedDescription } from "./subscription-usage-openai-direct.js";
 
 function duration(seconds: number, maxUnits = 2): string {
 	let remaining = Math.ceil(seconds);
@@ -38,12 +39,22 @@ export function usageResetLabel(window: { resetsAt?: string | null }, now: numbe
 const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 4 });
 
 export function usageObservationLabel(usage: UsageDetails & { observedAt: string }): string {
-	const label = usage.rateLimits?.length ? "Rate limit (last request)" : "From your last request";
+	const label = usage.limitReached
+		? "Usage limit reached"
+		: usage.rateLimits?.length
+			? "Rate limit (last request)"
+			: "From your last request";
 	return `${label} · as of ${localReset.format(new Date(usage.observedAt))}`;
 }
 
 export function usageExtras(usage: UsageDetails, now: number): string[] {
 	const lines: string[] = [];
+	if (usage.limitReached) {
+		lines.push(limitReachedDescription(usage.limitReached));
+		if (usage.limitReached.actionUrl) {
+			lines.push(`${usage.limitReached.actionLabel ?? "Manage usage"}: ${usage.limitReached.actionUrl}`);
+		}
+	}
 	for (const rateLimit of usage.rateLimits ?? []) {
 		const { kind, limit, remaining } = rateLimit;
 		const capacity =

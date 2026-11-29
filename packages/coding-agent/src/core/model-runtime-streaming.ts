@@ -7,6 +7,7 @@ import {
 	type AuthResult,
 	assertChatModel,
 	type Context,
+	type Credential,
 	type DeferredCancelOptions,
 	type DeferredFetchOptions,
 	type DeferredHandle,
@@ -37,6 +38,7 @@ import {
 	subscriptionBearer,
 	subscriptionUsageObserver,
 	type UsageObservationPublisher,
+	type UsageStreamTerminalObserver,
 } from "./subscription-usage-observations.js";
 
 export function mergeHeaders(
@@ -89,6 +91,7 @@ export class ModelRuntimeStreaming {
 	private readonly transportModel: (model: Model<Api>) => Model<Api>;
 	private readonly reloadCredentials: () => Promise<void>;
 	private readonly usagePublisher?: (provider: string, token: string) => UsageObservationPublisher | undefined;
+	private readonly credentialPeek?: (provider: string) => Credential | undefined;
 	constructor(
 		models: MutableModels,
 		resolveAuth: ResolveAuth,
@@ -96,6 +99,7 @@ export class ModelRuntimeStreaming {
 		transportModel: (model: Model<Api>) => Model<Api> = (model) => model,
 		reloadCredentials: () => Promise<void> = async () => {},
 		usagePublisher?: (provider: string, token: string) => UsageObservationPublisher | undefined,
+		credentialPeek?: (provider: string) => Credential | undefined,
 	) {
 		this.models = models;
 		this.resolveAuth = resolveAuth;
@@ -103,6 +107,7 @@ export class ModelRuntimeStreaming {
 		this.transportModel = transportModel;
 		this.reloadCredentials = reloadCredentials;
 		this.usagePublisher = usagePublisher;
+		this.credentialPeek = credentialPeek;
 	}
 
 	/**
@@ -127,7 +132,13 @@ export class ModelRuntimeStreaming {
 	private async prepareRequest(
 		model: Model<Api>,
 		options: ModelRuntimePreparedStreamOptions | undefined,
-	): Promise<{ provider: Provider; model: Model<Api>; options: StreamOptions; authIdentity: string }> {
+	): Promise<{
+		provider: Provider;
+		model: Model<Api>;
+		options: StreamOptions;
+		authIdentity: string;
+		usageTerminal?: UsageStreamTerminalObserver;
+	}> {
 		assertChatModel(model);
 		model = normalizeModelProvider(model);
 		const provider = this.models.getProvider(model.provider);
@@ -160,6 +171,7 @@ export class ModelRuntimeStreaming {
 		const credentialHeaderNames = new Set(
 			Object.keys(resolution.auth.headers ?? {}).map((name) => name.toLowerCase()),
 		);
+		let usageTerminal: UsageStreamTerminalObserver | undefined;
 		if (
 			!this.ownsExtensionTransport(model) &&
 			(model.api === "openai-responses" ||
@@ -172,9 +184,15 @@ export class ModelRuntimeStreaming {
 				model.api === "openai-responses" &&
 				resolution.source === "OAuth" &&
 				this.transportModel(model).provider === "openai"
-					? openAiDirectUsageObserver(requestModel, { apiKey, headers }, publishUsage)
+					? openAiDirectUsageObserver(
+							requestModel,
+							{ apiKey, headers },
+							publishUsage,
+							this.credentialPeek?.(model.provider),
+						)
 					: subscriptionUsageObserver(requestModel, { apiKey, headers }, publishUsage);
 			if (usage) {
+				usageTerminal = usage.terminal;
 				const onResponse = providerOptions.onResponse;
 				providerOptions.onResponse = (response, target) => {
 					usage.headers(response.headers);
@@ -212,6 +230,7 @@ export class ModelRuntimeStreaming {
 				headers,
 				env,
 			},
+			...(usageTerminal ? { usageTerminal } : {}),
 		};
 	}
 
@@ -330,6 +349,8 @@ export class ModelRuntimeStreaming {
 							break;
 						}
 						yield* pending.splice(0);
+						if (event.type === "done") prepared.usageTerminal?.onComplete(event.message);
+						else if (event.type === "error") prepared.usageTerminal?.onError(event.error);
 						yield event;
 						terminal = event.type === "done" || event.type === "error";
 						deliveredContent = true;
@@ -355,6 +376,8 @@ export class ModelRuntimeStreaming {
 							rejection = event;
 						else {
 							yield* pending;
+							if (event.type === "done") prepared.usageTerminal?.onComplete(event.message);
+							else if (event.type === "error") prepared.usageTerminal?.onError(event.error);
 							yield event;
 						}
 					}
@@ -397,6 +420,7 @@ export class ModelRuntimeStreaming {
 				const next = await retry(prepared);
 				if (!next) {
 					yield* pending;
+					if (rejection.type === "error") prepared.usageTerminal?.onError(rejection.error);
 					yield rejection;
 					return;
 				}

@@ -1209,3 +1209,323 @@ test("lists and reads Kimi, Z.AI, and Z.AI Coding CN API-key logins, env keys, a
 		removeTempDirectory(dir);
 	}
 });
+
+test("enforces host, models.json, secret-redaction, Kimi weekly, and Z.AI envelope/timestamp/label invariants", async () => {
+	const blockedFetch = vi.fn<typeof fetch>().mockRejectedValue(new Error("must not call official endpoint"));
+
+	// 1. Subdomain GITHUB_SERVER_URL must be refused for raw Copilot tokens (exact github.com only).
+	vi.stubEnv("GITHUB_SERVER_URL", "https://org.github.com");
+	try {
+		const runtime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory({
+				"github-copilot": { type: "api_key", key: "github_pat_subdomain_private" },
+			}),
+			modelsPath: null,
+			allowModelNetwork: false,
+		});
+		const res = await loadAccountUsage(runtime, "github-copilot", undefined, { fetch: blockedFetch, maxAgeMs: 0 });
+		assert(res.status === "unavailable" && res.reason === "no_subscription");
+	} finally {
+		vi.unstubAllEnvs();
+	}
+
+	// 2. Copilot OAuth with exchanged tid= in refresh or custom models.json proxy baseUrl is refused.
+	const exchangedRefreshRuntime = await ModelRuntime.create({
+		credentials: AuthStorage.inMemory({
+			"github-copilot": oauth("tid=access", "x; tid=exchanged;exp=999"),
+		}),
+		modelsPath: null,
+		allowModelNetwork: false,
+	});
+	const exchangedRefresh = await loadAccountUsage(exchangedRefreshRuntime, "github-copilot", undefined, {
+		fetch: blockedFetch,
+		maxAgeMs: 0,
+	});
+	assert(exchangedRefresh.status === "unavailable" && exchangedRefresh.reason === "no_subscription");
+
+	const dir = makeTempDirectory("atomic-oauth-proxy-");
+	vi.stubEnv("KIMI_API_KEY", "sk-kimi-env-secret");
+	vi.stubEnv("ZAI_API_KEY", "zai-env-secret");
+	try {
+		const modelsPath = join(dir, "models.json");
+		await writeFileEnsuringDir(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					"github-copilot": { baseUrl: "https://proxy.corp.internal" },
+					"kimi-coding": { baseUrl: "https://proxy.corp.internal/kimi", apiKey: "prefix-$KIMI_API_KEY" },
+					zai: { apiKey: "prefix-$ZAI_API_KEY" },
+				},
+			}),
+		);
+		const oauthProxyRuntime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory({
+				"github-copilot": oauth("tid=access", "gho_proxy_oauth_private"),
+				"kimi-coding": oauth("kimi-proxy-oauth-access", "kimi-proxy-oauth-refresh"),
+			}),
+			modelsPath,
+			allowModelNetwork: false,
+		});
+		const copilotProxy = await loadAccountUsage(oauthProxyRuntime, "github-copilot", undefined, {
+			fetch: blockedFetch,
+			maxAgeMs: 0,
+		});
+		const kimiOAuthProxy = await loadAccountUsage(oauthProxyRuntime, "kimi-coding", undefined, {
+			fetch: blockedFetch,
+			maxAgeMs: 0,
+		});
+		assert(copilotProxy.status === "unavailable" && copilotProxy.reason === "no_subscription");
+		assert(kimiOAuthProxy.status === "unavailable" && kimiOAuthProxy.reason === "no_subscription");
+
+		// 3. models.json apiKey referencing $KIMI_API_KEY / $ZAI_API_KEY stays api_key, not a subscription login.
+		const modelsKeyRuntime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory(),
+			modelsPath,
+			allowModelNetwork: false,
+		});
+		const subs = await listUsageAccounts(modelsKeyRuntime, undefined, undefined, true);
+		assert.deepEqual(subs, []);
+		const kimiModelsKey = await loadAccountUsage(modelsKeyRuntime, "kimi-coding", undefined, {
+			fetch: blockedFetch,
+			maxAgeMs: 0,
+		});
+		const zaiModelsKey = await loadAccountUsage(modelsKeyRuntime, "zai", undefined, {
+			fetch: blockedFetch,
+			maxAgeMs: 0,
+		});
+		assert(kimiModelsKey.status === "unavailable" && kimiModelsKey.reason === "api_key");
+		assert(zaiModelsKey.status === "unavailable" && zaiModelsKey.reason === "api_key");
+		assert.equal(blockedFetch.mock.calls.length, 0);
+	} finally {
+		vi.unstubAllEnvs();
+		removeTempDirectory(dir);
+	}
+
+	// 4. Kimi keeps weekly summary alongside usage_monthly and screens refresh secrets from display fields.
+	await fakeUsageServer(
+		(_request, response) =>
+			response.end(
+				JSON.stringify({
+					user: { membership: { level: "LEVEL_super-secret-refresh" } },
+					usage: { used: "21", limit: "100" },
+					usage_monthly: { used: "77", limit: "100" },
+					limits: [
+						{
+							window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" },
+							detail: { used: "30", limit: "100" },
+						},
+					],
+				}),
+			),
+		async (fetcher) => {
+			const kimi = await fetchSubscriptionUsage(
+				"kimi",
+				"kimi-access-token",
+				undefined,
+				AbortSignal.timeout(5_000),
+				fetcher,
+				["super-secret-refresh"],
+			);
+			assert(kimi.status === "ready");
+			assert.equal(kimi.plan, undefined);
+			assert.deepEqual(
+				kimi.windows.map((w) => [w.label, w.usedPercent]),
+				[
+					["Weekly", 21],
+					["Monthly", 77],
+					["Session", 30],
+				],
+			);
+		},
+	);
+
+	// 5. Z.AI semantic order-independent labels, strict epoch-ms timestamps, unwrapped empty limits, and strict code===200.
+	const zaiOrderA = [
+		{ type: "TOKENS_LIMIT", unit: 3, number: 5, percentage: 12, nextResetTime: 946684800000 },
+		{ type: "CREDIT_LIMIT", unit: 3, number: 5, percentage: 34 },
+	];
+	const zaiOrderB = [
+		{ type: "UNKNOWN_FUTURE", unit: 9, number: 1, percentage: 99 },
+		{ type: "CREDIT_LIMIT", unit: 3, number: 5, percentage: 34 },
+		{ type: "TOKENS_LIMIT", unit: 3, number: 5, percentage: 12, nextResetTime: 946684800000 },
+	];
+	let step = 0;
+	await fakeUsageServer(
+		(_request, response) => {
+			step++;
+			if (step === 1) response.end(JSON.stringify({ code: 200, success: true, data: { limits: zaiOrderA } }));
+			else if (step === 2) response.end(JSON.stringify({ code: 200, success: true, data: { limits: zaiOrderB } }));
+			else if (step === 3) response.end(JSON.stringify({ limits: [] }));
+			else response.end(JSON.stringify({ success: true, code: "200", data: { limits: zaiOrderA } }));
+		},
+		async (fetcher) => {
+			const first = await fetchSubscriptionUsage("zai", "k", undefined, AbortSignal.timeout(5_000), fetcher);
+			const second = await fetchSubscriptionUsage("zai", "k", undefined, AbortSignal.timeout(5_000), fetcher);
+			assert(first.status === "ready" && second.status === "ready");
+			const byLabel = (r: typeof first) =>
+				Object.fromEntries(r.windows.map((w) => [w.label, [w.usedPercent, w.resetsAt]]));
+			assert.deepEqual(byLabel(first), {
+				"Session tokens": [12, "2000-01-01T00:00:00.000Z"],
+				"Session credits": [34, null],
+			});
+			assert.deepEqual(byLabel(second), byLabel(first));
+			assert.deepEqual(await fetchSubscriptionUsage("zai", "k", undefined, AbortSignal.timeout(5_000), fetcher), {
+				status: "unavailable",
+				reason: "no_subscription",
+			});
+			assert.deepEqual(await fetchSubscriptionUsage("zai", "k", undefined, AbortSignal.timeout(5_000), fetcher), {
+				status: "failed",
+				reason: "http_error",
+			});
+		},
+	);
+});
+
+test("remembers OpenAI ChatGPT subscription_sharing_usage_limit_exceeded, keeps Manage usage UX, and clears on completion", async () => {
+	const provider = "openai";
+	const runtime = await ModelRuntime.create({
+		credentials: AuthStorage.inMemory({ [provider]: oauth("chatgpt-direct-limit-cred") }),
+		modelsPath: null,
+		allowModelNetwork: false,
+	});
+	const model = getFixtureModel("openai", "gpt-5");
+	const checks = { modelRuntime: runtime, accounts: [provider], maxAgeMs: 0 };
+	let turn = 0;
+	await fakeUsageServer(
+		(_request, response) => {
+			turn++;
+			if (turn === 1) {
+				// Pre-stream HTTP 429 subscription_sharing_usage_limit_exceeded.
+				response.writeHead(429, { "content-type": "application/json" });
+				response.end(
+					JSON.stringify({
+						error: {
+							code: "subscription_sharing_usage_limit_exceeded",
+							message: "Usage limit reached.",
+						},
+					}),
+				);
+				return;
+			}
+			if (turn === 2) {
+				// HTTP 200 with rate headers, followed by mid-stream response.failed limit error: must NOT clear limit.
+				response.writeHead(200, {
+					"content-type": "text/event-stream",
+					"x-ratelimit-limit-requests": "100",
+					"x-ratelimit-remaining-requests": "99",
+				});
+				response.end(
+					`data: ${JSON.stringify({
+						type: "response.failed",
+						response: {
+							status: "failed",
+							error: { code: "subscription_sharing_usage_limit_exceeded", message: "Limit hit mid-stream." },
+						},
+					})}\n\ndata: [DONE]\n\n`,
+				);
+				return;
+			}
+			if (turn === 3) {
+				// Transient 500 error quoting the code in prose with a different structured code: must NOT change limit.
+				response.writeHead(500, { "content-type": "application/json" });
+				response.end(
+					JSON.stringify({
+						error: {
+							code: "server_error",
+							message:
+								"Transient failure mentioning subscription_sharing_workplace_individual_usage_limit_exceeded",
+						},
+					}),
+				);
+				return;
+			}
+			if (turn === 4) {
+				// Successful completion with no headers clears the remembered limit.
+				response.writeHead(200, { "content-type": "text/event-stream" });
+				response.end(
+					'data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\ndata: [DONE]\n\n',
+				);
+				return;
+			}
+			// Turn 5: Business workspace individual limit.
+			response.writeHead(429, { "content-type": "application/json" });
+			response.end(
+				JSON.stringify({
+					error: {
+						code: "subscription_sharing_workplace_individual_usage_limit_exceeded",
+						message: "Workspace individual limit reached.",
+					},
+				}),
+			);
+		},
+		async (fetcher) => {
+			const sendTurn = () =>
+				runtime
+					.streamSimple(
+						model,
+						{ messages: [{ role: "user", content: "hello", timestamp: Date.now() }] },
+						{ fetch: fetcher, maxRetries: 0 },
+					)
+					.result();
+
+			// Turn 1: pre-stream 429 remembers personal limit with Manage usage action.
+			const r1 = await sendTurn();
+			assert.equal(r1.stopReason, "error");
+			const report1 = await getSubscriptionUsage(checks);
+			const [a1] = report1.accounts;
+			assert(a1?.status === "ready" && a1.source === "last_request");
+			assert.equal(a1.availability, "available");
+			assert.deepEqual(a1.windows, []);
+			assert.deepEqual(a1.limitReached, {
+				code: "subscription_sharing_usage_limit_exceeded",
+				actionLabel: "Manage usage",
+				actionUrl: "https://chatgpt.com/settings/usage",
+			});
+			assert.equal(a1.usageUrl, "https://chatgpt.com/settings/usage");
+			const formatted1 = formatUsageReport(report1);
+			assert.match(formatted1, /Usage limit reached · as of/);
+			assert.match(formatted1, /Manage usage: https:\/\/chatgpt\.com\/settings\/usage/);
+			assert.doesNotMatch(formatted1, /No usage windows reported/);
+
+			// Turn 2: 200 headers + mid-stream response.failed keeps limitReached and never leaks rateLimits.
+			const r2 = await sendTurn();
+			assert.equal(r2.stopReason, "error");
+			const [a2] = (await getSubscriptionUsage(checks)).accounts;
+			assert(a2?.status === "ready" && a2.limitReached?.code === "subscription_sharing_usage_limit_exceeded");
+			assert.equal(a2.rateLimits, undefined);
+
+			// Turn 3: unrelated 500 with different structured code keeps personal limit intact.
+			const r3 = await sendTurn();
+			assert.equal(r3.stopReason, "error");
+			const [a3] = (await getSubscriptionUsage(checks)).accounts;
+			assert(a3?.status === "ready" && a3.limitReached?.code === "subscription_sharing_usage_limit_exceeded");
+
+			// Turn 4: successful completion clears the remembered limit and records observedAt on the cleared row.
+			const r4 = await sendTurn();
+			assert.equal(r4.stopReason, "stop", r4.errorMessage);
+			const [a4] = (await getSubscriptionUsage(checks)).accounts;
+			assert(a4?.status === "unavailable" && a4.reason === "not_observed");
+			assert.equal(a4.usageUrl, "https://chatgpt.com/settings/usage");
+			assert.ok(a4.observedAt);
+
+			// Turn 5: workplace individual limit has NO personal usageUrl / Manage usage action.
+			const r5 = await sendTurn();
+			assert.equal(r5.stopReason, "error");
+			const report5 = await getSubscriptionUsage(checks);
+			const [a5] = report5.accounts;
+			assert(a5?.status === "ready" && a5.limitReached);
+			assert.equal(a5.limitReached.code, "subscription_sharing_workplace_individual_usage_limit_exceeded");
+			assert.equal(a5.limitReached.actionUrl, undefined);
+			assert.equal(a5.usageUrl, undefined);
+			const formatted5 = formatUsageReport(report5);
+			assert.match(formatted5, /workspace admin/i);
+			assert.doesNotMatch(formatted5, /chatgpt\.com\/settings\/usage/);
+
+			// Re-login to a different ChatGPT account does not inherit the previous limit.
+			await runtime.saveCredential(provider, oauth("chatgpt-direct-other-account"), { refreshCatalog: false });
+			const [a6] = (await getSubscriptionUsage(checks)).accounts;
+			assert(a6?.status === "unavailable" && a6.reason === "not_observed");
+			assert.equal(a6.observedAt, undefined);
+		},
+	);
+});

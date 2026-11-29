@@ -457,3 +457,167 @@ test("Kimi and Z.AI API-key logins persist usage across restarts and keep env-on
 		await f.close();
 	}
 });
+
+test("re-login with identical key invalidates cache, dynamic tid= reports no_subscription offline, and cache hits backfill storage", async () => {
+	const f = await fixture();
+	const { runtime } = await f.openRuntime();
+	const peer = await f.openRuntime();
+	try {
+		vi.stubEnv("ATOMIC_OFFLINE", "0");
+		await runtime.saveCredential("zai", { type: "api_key", key: "zai-same-key" }, { refreshCatalog: false });
+		let calls = 0;
+		const fetcher = Object.assign(async () => {
+			calls++;
+			return Response.json({
+				code: 200,
+				success: true,
+				data: { limits: [{ type: "TOKENS_LIMIT", unit: 3, number: 5, percentage: calls === 1 ? 42 : 81 }] },
+			});
+		}, fetch);
+
+		// First write fails; second warm cache hit backfills SQLite.
+		const failOnce = vi.spyOn(f.store, "write").mockRejectedValueOnce(new Error("transient db outage"));
+		const first = await loadAccountUsage(runtime, "zai", undefined, { fetch: fetcher });
+		assert(first.status === "ready" && first.windows[0]?.usedPercent === 42);
+		assert.equal(calls, 1);
+		failOnce.mockRestore();
+
+		const cachedBackfill = await loadAccountUsage(runtime, "zai", undefined, { fetch: fetcher });
+		assert(cachedBackfill.status === "ready" && cachedBackfill.windows[0]?.usedPercent === 42);
+		assert.equal(calls, 1);
+		vi.stubEnv("ATOMIC_OFFLINE", "1");
+		const peerRead = await loadAccountUsage(peer.runtime, "zai");
+		assert(peerRead.status === "ready" && peerRead.source === "stored" && peerRead.windows[0]?.usedPercent === 42);
+
+		// Re-login with identical key bytes invalidates warm cache and fetches fresh value.
+		vi.stubEnv("ATOMIC_OFFLINE", "0");
+		await runtime.saveCredential("zai", { type: "api_key", key: "zai-same-key" }, { refreshCatalog: false });
+		const afterSameKeyRelogin = await loadAccountUsage(runtime, "zai", undefined, { fetch: fetcher });
+		assert(afterSameKeyRelogin.status === "ready" && afterSameKeyRelogin.windows[0]?.usedPercent === 81);
+		assert.equal(calls, 2);
+
+		// Dynamic $ENV_VAR resolving to a Copilot tid= token reports no_subscription even offline without network.
+		vi.stubEnv("TEST_EXCHANGED_COPILOT", "tid=abc;exp=999;proxy-ep=proxy.individual.githubcopilot.com");
+		vi.stubEnv("ATOMIC_OFFLINE", "1");
+		await runtime.saveCredential(
+			"github-copilot",
+			{ type: "api_key", key: "$TEST_EXCHANGED_COPILOT" },
+			{ refreshCatalog: false },
+		);
+		const exchangedOffline = await loadAccountUsage(runtime, "github-copilot");
+		assert(exchangedOffline.status === "unavailable" && exchangedOffline.reason === "no_subscription");
+	} finally {
+		vi.unstubAllEnvs();
+		await f.close();
+	}
+});
+
+test("OpenAI ChatGPT limit-reached persists across processes, resists cold 200+500 headers, and clears across processes without rollback", async () => {
+	const f = await fixture();
+	const { runtime: mainRuntime } = await f.openRuntime();
+	const { runtime: subagentRuntime } = await f.openRuntime();
+	const jwt = (sub: string, accountId: string) => {
+		const b64 = (v: object) => Buffer.from(JSON.stringify(v)).toString("base64url");
+		return `${b64({ alg: "none" })}.${b64({ sub, "https://api.openai.com/auth": { chatgpt_account_id: accountId } })}.sig`;
+	};
+	const token = jwt("user-subject-1", "ws-1");
+	const model = getFixtureModel("openai", "gpt-5");
+	try {
+		await mainRuntime.saveCredential("openai", oauth(token), { refreshCatalog: false });
+		// Subagent hits limit -> persisted to SQLite.
+		const subRes = await subagentRuntime
+			.streamSimple(model, prompt, {
+				maxRetries: 0,
+				fetch: Object.assign(
+					async () =>
+						Response.json(
+							{ error: { code: "subscription_sharing_usage_limit_exceeded", message: "Limit hit" } },
+							{ status: 429 },
+						),
+					fetch,
+				),
+			})
+			.result();
+		assert.equal(subRes.stopReason, "error");
+		await f.store.drain();
+
+		// Cold main process sees stored limit.
+		const mainSeen = await loadAccountUsage(mainRuntime, "openai");
+		assert(mainSeen.status === "ready" && mainSeen.source === "stored");
+		assert.deepEqual(mainSeen.limitReached, {
+			code: "subscription_sharing_usage_limit_exceeded",
+			actionLabel: "Manage usage",
+			actionUrl: "https://chatgpt.com/settings/usage",
+		});
+
+		// A tampered stored actionUrl in SQLite is always sanitized to the official URL.
+		await f.db.run(
+			`UPDATE session_usage_observations SET details = ?`,
+			JSON.stringify({
+				windows: [],
+				limitReached: {
+					code: "subscription_sharing_usage_limit_exceeded",
+					actionLabel: "Click me",
+					actionUrl: "https://evil.example/phish",
+				},
+			}),
+		);
+		const sanitized = await loadAccountUsage(mainRuntime, "openai");
+		assert(sanitized.status === "ready");
+		assert.equal(sanitized.limitReached?.actionUrl, "https://chatgpt.com/settings/usage");
+		assert.equal(sanitized.limitReached?.actionLabel, "Manage usage");
+
+		// Cold process receives 200 rate headers then aborts/errors mid-stream -> must NOT clear committed limit.
+		const failedAfter200 = await mainRuntime
+			.streamSimple(model, prompt, {
+				maxRetries: 0,
+				fetch: Object.assign(
+					async () =>
+						new Response(
+							`data: ${JSON.stringify({ type: "response.failed", response: { status: "failed", error: { code: "server_error", message: "boom" } } })}\n\ndata: [DONE]\n\n`,
+							{
+								status: 200,
+								headers: {
+									"content-type": "text/event-stream",
+									"x-ratelimit-limit-requests": "100",
+									"x-ratelimit-remaining-requests": "99",
+								},
+							},
+						),
+					fetch,
+				),
+			})
+			.result();
+		assert.equal(failedAfter200.stopReason, "error");
+		await f.store.drain();
+		const stillLimited = await loadAccountUsage(mainRuntime, "openai");
+		assert(
+			stillLimited.status === "ready" &&
+				stillLimited.limitReached?.code === "subscription_sharing_usage_limit_exceeded",
+		);
+
+		// Subagent succeeds -> clears limit in SQLite -> main reads confirmed clear and never resurrects old limit even if store fails next.
+		const ok = await subagentRuntime
+			.streamSimple(model, prompt, {
+				maxRetries: 0,
+				fetch: Object.assign(
+					async () => new Response(reply, { status: 200, headers: { "content-type": "text/event-stream" } }),
+					fetch,
+				),
+			})
+			.result();
+		assert.equal(ok.stopReason, "stop");
+		await f.store.drain();
+		const cleared = await loadAccountUsage(mainRuntime, "openai");
+		assert(cleared.status === "unavailable" && cleared.reason === "not_observed");
+		assert.ok(cleared.observedAt);
+
+		const readFail = vi.spyOn(f.store, "read").mockResolvedValueOnce(undefined);
+		const afterStoreMiss = await loadAccountUsage(mainRuntime, "openai");
+		readFail.mockRestore();
+		assert(afterStoreMiss.status === "unavailable" && afterStoreMiss.reason === "not_observed");
+	} finally {
+		vi.unstubAllEnvs();
+		await f.close();
+	}
+});

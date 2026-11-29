@@ -258,15 +258,22 @@ Key fields on `data`:
 
 #### get_usage
 
-Use `get_usage` to show account usage in an app connected to Atomic, without interrupting a reply. Omit `provider` to check all configured accounts, including API keys. Set `refresh` to `true` to check again instead of reusing a recent check.
+Use `get_usage` to show subscription usage in an app connected to Atomic, without interrupting a reply. Omit `provider` to check all configured accounts, including pay-per-token API keys. Set `refresh` to `true` to bypass the 60-second cache and check providers again.
 
-For example, check Codex usage in an offline session that uses Codex:
+Supported options:
+
+- `provider` (optional string): check a single provider or registered alias instead of all accounts.
+- `refresh` (optional boolean): set `true` to force a fresh live check.
+- `observedOnly` (optional boolean): return only already-observed or saved figures without making network requests.
+- `subscriptionsOnly` (optional boolean): return only subscription-backed accounts (excluding pay-per-token API keys).
+
+For example, check usage for a ChatGPT plan-sharing login (`openai`) that recently hit a usage limit:
 
 ```json
-{"id":"report","type":"get_usage","provider":"openai-codex"}
+{"id":"report","type":"get_usage","provider":"openai"}
 ```
 
-If Atomic has not saved any figures for this account, the reply looks like this:
+Response:
 
 ```json
 {
@@ -277,20 +284,29 @@ If Atomic has not saved any figures for this account, the reply looks like this:
   "data": {
     "accounts": [
       {
-        "provider": "openai-codex",
-        "name": "OpenAI Codex",
+        "provider": "openai",
+        "name": "OpenAI",
         "current": true,
-        "status": "unavailable",
-        "availability": "unavailable",
-        "reason": "offline",
-        "message": "Usage checks are off in offline mode."
+        "status": "ready",
+        "availability": "available",
+        "source": "stored",
+        "observedAt": "2026-11-29T16:30:00.000Z",
+        "windows": [],
+        "limitReached": {
+          "code": "subscription_sharing_usage_limit_exceeded",
+          "actionLabel": "Manage usage",
+          "actionUrl": "https://chatgpt.com/settings/usage"
+        },
+        "usageUrl": "https://chatgpt.com/settings/usage"
       }
     ]
   }
 }
 ```
 
-`data` has the same [report fields](/guides/subscription-usage#json-and-sdk-contract) as `atomic usage --json`. Each account's `availability` is `"available"` or `"unavailable"`; an API-key account can be available without subscription windows. `success: true` means Atomic returned a report, even when an account has no figures or its check failed. Read the account's `reason` or `message` for details. An error of `Could not read subscription accounts.` with `success: false` means Atomic could not make the report at all.
+`data` uses the same [report fields](/guides/subscription-usage#json-rpc-and-sdk-report-fields) as `atomic usage --json` and `getSubscriptionUsage()`. When a ChatGPT plan-sharing account hits a limit, `limitReached` identifies whether the user can manage it themselves (`actionUrl: "https://chatgpt.com/settings/usage"`) or needs a workspace admin (`code: "subscription_sharing_workplace_individual_usage_limit_exceeded"`, with no `actionUrl`). After a later request succeeds, `limitReached` clears automatically and the account returns `status: "unavailable"`, `reason: "not_observed"`, `observedAt`, and `usageUrl`.
+
+`success: true` means Atomic produced a report even if individual accounts are unavailable or failed; inspect each account’s `status`, `availability`, `reason`, and `message`. An error response with `success: false` and `"Could not read subscription accounts."` means Atomic could not build the report at all.
 
 #### get_messages
 

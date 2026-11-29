@@ -187,6 +187,13 @@ export class AuthStorage implements CredentialStore {
 		return this.data[normalizeProviderId(provider)];
 	}
 
+	/** Reload if auth.json changed and return the raw stored credential without executing `!command` or `$ENV`. */
+	async readRawAsync(provider: string, options?: AuthOperationOptions): Promise<Credential | undefined> {
+		options?.signal?.throwIfAborted();
+		await this.reloadIfChangedAsync();
+		return this.peek(provider);
+	}
+
 	async read(provider: string, options?: AuthOperationOptions): Promise<Credential | undefined> {
 		options?.signal?.throwIfAborted();
 		await this.reloadIfChangedAsync();
@@ -320,6 +327,13 @@ export class ReadOnlyAuthStorage implements CredentialStore {
 	/** Raw configured values for privacy screening; never execute API-key commands. */
 	peek(providerId: string): Credential | undefined {
 		return this.load()[normalizeProviderId(providerId)];
+	}
+
+	async readRawAsync(providerId: string, options?: AuthOperationOptions): Promise<Credential | undefined> {
+		options?.signal?.throwIfAborted();
+		const credential = (await this.loadAsync())[normalizeProviderId(providerId)];
+		options?.signal?.throwIfAborted();
+		return credential ? structuredClone(credential) : undefined;
 	}
 
 	async read(providerId: string, options?: AuthOperationOptions): Promise<Credential | undefined> {

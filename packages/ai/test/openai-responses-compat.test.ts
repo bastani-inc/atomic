@@ -802,6 +802,33 @@ describe("openai-responses provider defaults", () => {
 		expect(result.errorMessage).toContain(hint);
 	});
 
+	it("does not attach a ChatGPT usage limit hint when another structured error code quotes the name", async () => {
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			async () =>
+				new Response(
+					JSON.stringify({
+						error: {
+							code: "server_error",
+							message: "Context mentioned subscription_sharing_usage_limit_exceeded in prose.",
+						},
+					}),
+					{
+						status: 500,
+						headers: { "content-type": "application/json" },
+					},
+				),
+		);
+
+		const result = await streamOpenAIResponses(
+			getFixtureModel("openai", "gpt-5.5"),
+			normalizeContext({ systemPrompt: "sys", messages: [{ role: "user", content: "hi", timestamp: Date.now() }] }),
+			{ apiKey: "sk-test-key", maxRetries: 0, maxRetryDelayMs: 1 },
+		).result();
+
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).not.toContain("Check your ChatGPT usage");
+	});
+
 	it("omits an unadvertised ultrafast tier instead of throwing", async () => {
 		const model = getFixtureModel("openai", "gpt-5.5");
 		let capturedPayload: { model?: string; service_tier?: string } | undefined;

@@ -1,6 +1,6 @@
 import type { Credential } from "@bastani/atomic-ai";
 import type { AuthStatus } from "./provider-composer-internal.js";
-import { resolveStaticConfigValue } from "./resolve-config-value.ts";
+import { resolveStaticConfigValue, resolveTemplateConfigValue } from "./resolve-config-value.ts";
 
 export type TokenUsageKind = "copilot" | "kimi" | "zai" | "zai-cn";
 
@@ -49,9 +49,7 @@ export function isGitHubComServerUrl(serverUrl: string | undefined): boolean {
 	const trimmed = serverUrl?.trim();
 	if (!trimmed) return true;
 	const url = parseStrictHttpsUrl(trimmed.replace(/\/+$/u, ""), true);
-	if (!url) return false;
-	const host = url.hostname.toLowerCase();
-	return host === "github.com" || (host.endsWith(".github.com") && host.length > ".github.com".length);
+	return url !== undefined && url.hostname.toLowerCase() === "github.com";
 }
 
 export function isGitHubComCopilotBaseUrl(baseUrl: string | undefined): boolean {
@@ -75,6 +73,19 @@ export function isCopilotRawTokenUsageHostAllowed(
 		isGitHubComCopilotBaseUrl(env.GITHUB_COPILOT_BASE_URL) &&
 		isGitHubComServerUrl(env.GITHUB_SERVER_URL) &&
 		isGitHubComCopilotBaseUrl(baseUrl)
+	);
+}
+
+export function isCopilotOAuthUsageHostAllowed(
+	credential: Credential | undefined,
+	configuredBaseUrl: string | undefined,
+	env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+	if (isCopilotEnterpriseOAuth(credential)) return false;
+	return (
+		isGitHubComCopilotBaseUrl(env.COPILOT_API_TARGET) &&
+		isGitHubComCopilotBaseUrl(env.GITHUB_COPILOT_BASE_URL) &&
+		isGitHubComCopilotBaseUrl(configuredBaseUrl)
 	);
 }
 
@@ -130,7 +141,9 @@ export function didTokenUsageCredentialSwitch(
 	}
 	if (initial.type === "oauth" && latest.type === "oauth") {
 		if (initial.usageObservationId && latest.usageObservationId !== initial.usageObservationId) return true;
-		return initial.enterpriseUrl !== latest.enterpriseUrl;
+		if (initial.enterpriseUrl !== latest.enterpriseUrl) return true;
+		if (initial.refresh !== latest.refresh) return true;
+		return false;
 	}
 	return false;
 }
@@ -142,16 +155,26 @@ export function isTokenUsageLocallyUnavailable(input: {
 	statusSource: AuthStatus["source"];
 	statusLabel: string | undefined;
 	baseUrl: string | undefined;
+	configuredBaseUrl: string | undefined;
 	env: Readonly<Record<string, string | undefined>>;
 }): boolean {
-	const { kind, credential, storedType, statusSource, statusLabel, baseUrl, env } = input;
+	const { kind, credential, storedType, statusSource, statusLabel, baseUrl, configuredBaseUrl, env } = input;
 	if (credential?.type === "oauth" || (statusSource === "stored" && storedType === "oauth")) {
-		return kind === "copilot" && isCopilotEnterpriseOAuth(credential);
+		if (kind === "copilot") {
+			if (!isCopilotOAuthUsageHostAllowed(credential, configuredBaseUrl, env)) return true;
+			if (credential?.type === "oauth") {
+				const refresh = credential.refresh.trim();
+				if (refresh && !isCopilotRawToken(refresh)) return true;
+			}
+			return false;
+		}
+		if (kind === "kimi") return !isKimiCodingUsageHostAllowed(baseUrl);
+		return false;
 	}
 	if (resolveTokenUsageEndpointKind(kind, baseUrl, env) === undefined) return true;
 	if (kind === "copilot") {
 		if (credential?.type === "api_key" && credential.key !== undefined) {
-			const resolved = resolveStaticConfigValue(credential.key)?.trim();
+			const resolved = resolveTemplateConfigValue(credential.key, credential.env)?.trim();
 			if (resolved && !isCopilotRawToken(resolved)) return true;
 		}
 		if (statusSource === "environment" && statusLabel === TOKEN_USAGE_ENV_VARS.copilot) {
@@ -168,17 +191,24 @@ export function resolveTokenUsageAuth(input: {
 	statusSource: AuthStatus["source"];
 	statusLabel: string | undefined;
 	baseUrl: string | undefined;
+	configuredBaseUrl: string | undefined;
 	env: Readonly<Record<string, string | undefined>>;
 }): TokenUsageAuth {
-	const { kind, credential, statusSource, statusLabel, baseUrl, env } = input;
+	const { kind, credential, statusSource, statusLabel, baseUrl, configuredBaseUrl, env } = input;
 	if (credential?.type === "oauth") {
 		if (kind === "copilot") {
-			if (isCopilotEnterpriseOAuth(credential)) {
+			if (!isCopilotOAuthUsageHostAllowed(credential, configuredBaseUrl, env)) {
 				return { kind: "unavailable", reason: "no_subscription", suppressStored: true };
 			}
 			const refresh = credential.refresh.trim();
 			if (!refresh) return { kind: "unavailable", reason: "sign_in_again", suppressStored: false };
+			if (!isCopilotRawToken(refresh)) {
+				return { kind: "unavailable", reason: "no_subscription", suppressStored: true };
+			}
 			return { kind: "ready", endpointKind: "copilot", token: refresh, identityToken: credential.access };
+		}
+		if (kind === "kimi" && !isKimiCodingUsageHostAllowed(baseUrl)) {
+			return { kind: "unavailable", reason: "no_subscription", suppressStored: true };
 		}
 		const access = credential.access.trim();
 		if (!access) return { kind: "unavailable", reason: "sign_in_again", suppressStored: false };

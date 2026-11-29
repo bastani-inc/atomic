@@ -17,7 +17,9 @@ export function formatUsageReport(report: SubscriptionUsageReport): string {
 			if (account.status !== "ready") lines.push(`  ${account.message}`);
 			else {
 				if (account.source === "recent_response") lines.push(`  From a recent response. ${account.message}`);
-				if (account.source === "last_request") lines.push(`  ${usageObservationLabel(account)}`);
+				if (account.source === "last_request" || (account.source === "stored" && account.limitReached)) {
+					lines.push(`  ${usageObservationLabel(account)}`);
+				}
 				for (const window of account.windows) {
 					lines.push(
 						`  ${usageWindowLabel(window)}: ${window.usedPercent}% used · ${usageResetLabel(window, now)}`,
