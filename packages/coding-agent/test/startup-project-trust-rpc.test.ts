@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, vi } from "vitest";
+import { makeTempDirectory } from "../../../test/helpers/runtime.js";
 import { AgentSessionRuntime } from "../src/core/agent-session-runtime.js";
 import { DefaultResourceLoader } from "../src/core/resource-loader.js";
 import { SessionManager } from "../src/core/session-manager.js";
@@ -32,7 +33,7 @@ for (const scenario of [
 	test(
 		`isolated startup ${scenario} emits live prompt events before an RPC answer`,
 		async () => {
-			const root = mkdtempSync(join(tmpdir(), "atomic-startup-rpc-"));
+			const root = makeTempDirectory("atomic-startup-rpc-");
 			const cwd = join(root, "project");
 			const agentDir = join(root, "agent");
 			const marker = join(root, "project-loaded");

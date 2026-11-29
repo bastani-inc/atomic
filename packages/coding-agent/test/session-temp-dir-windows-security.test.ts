@@ -229,7 +229,9 @@ describe("windows directory security cache", () => {
 		});
 		assert.equal(await verifyWindowsDirectorySecurityAsync(dir), undefined);
 		writeFileSync(join(dir, "spill.log"), "content");
-		utimesSync(dir, new Date("2020-01-01T00:00:00Z"), new Date("2020-01-01T00:00:00Z"));
+		// Change the mtime without changing the birthtime on macOS, where a backdate changes both.
+		const later = new Date(Date.now() + 60_000);
+		utimesSync(dir, later, later);
 		assert.equal(await verifyWindowsDirectorySecurityAsync(dir), undefined);
 		assert.equal(reads, 1, "a verified directory is read once per process");
 	});
@@ -1021,7 +1023,7 @@ describe("asynchronous windows directory security reader (#5285)", () => {
 				});
 			}
 			for (const launch of fake.launches()) {
-				assert.equal(launch.path, join(callerDir, relativeTarget));
+				assert.equal(launch.path, join(realpathSync(callerDir), relativeTarget));
 			}
 		},
 	);

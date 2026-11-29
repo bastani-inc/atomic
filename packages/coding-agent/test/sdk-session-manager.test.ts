@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -137,7 +137,7 @@ describe("createAgentSession session manager defaults", () => {
 			try {
 				assert.deepEqual(session.sessionManager.getSessionStore().descriptor, {
 					adapter: "node-sqlite",
-					location: join(tempDir, "workflows", "journal.sqlite"),
+					location: join(realpathSync(tempDir), "workflows", "journal.sqlite"),
 				});
 				assert.equal(existsSync(join(agentDir, "workflows", "journal.sqlite")), false);
 			} finally {
