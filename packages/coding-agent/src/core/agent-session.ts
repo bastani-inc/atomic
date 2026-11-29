@@ -471,7 +471,7 @@ class AgentSessionBase {
 			this._contextProjectionTransform = config.contextProjectionTransform;
 			try {
 				// #4971: another process refuses to delete a session this one runs; released in dispose().
-				this._sessionOpenMarker = this.sessionManager.holdOpen();
+				this._sessionOpenMarker = this.sessionManager.holdOpen(config.storageAgentDir);
 			} catch {
 				// Marking the session open is best effort and never blocks session construction.
 			}
