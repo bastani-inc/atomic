@@ -84,7 +84,7 @@ import {
 	beginPostStartupPromptTurn,
 	onPostStartupTimerFired,
 } from "./post-startup-highlight.ts";
-import { withSessionLoading } from "./session-loading.js";
+import { sessionLoadingDock, withSessionLoading } from "./session-loading.js";
 import { showSessionNotices } from "./session-notices.ts";
 import {
 	abortStartupShell,
@@ -319,9 +319,10 @@ InteractiveModeBase.prototype.init = async function (this: InteractiveModeBase):
 		this.pendingMessagesContainer,
 		() => this.navigationInlineCustomUiDepth > 0,
 	);
+	const sessionLoading = sessionLoadingDock(this);
 	const dock = new VStack([
 		{ component: pendingMessagesPreview, shrink: 1, minSize: 0 },
-		{ component: this.sessionLoadingContainer, shrink: 1, minSize: 0 },
+		{ component: sessionLoading, shrink: 1, minSize: 0 },
 		{ component: this.statusContainer, shrink: 1, minSize: 0 },
 		{ component: this.widgetContainerAbove, shrink: 1, minSize: 0 },
 		{ component: this.usageMeter, shrink: 1, minSize: 1 },
@@ -338,7 +339,7 @@ InteractiveModeBase.prototype.init = async function (this: InteractiveModeBase):
 	this.mountInteractiveTui(this.ui, [
 		this.documentContainer,
 		pendingMessagesPreview,
-		this.sessionLoadingContainer,
+		sessionLoading,
 		this.statusContainer,
 		this.widgetContainerAbove,
 		this.usageMeter,
@@ -490,7 +491,7 @@ InteractiveModeBase.prototype.init = async function (this: InteractiveModeBase):
 				this.chatContainer.addChild(bootstrapPreview);
 				this.ui.requestRender();
 			});
-		if ((this.sessionManager.getEntryCount?.() ?? 0) > 0)
+		if ((this.sessionManager?.getEntryCount?.() ?? 0) > 0)
 			await withSessionLoading(this, "Loading session", waitForBinding);
 		else await waitForBinding();
 	} finally {
