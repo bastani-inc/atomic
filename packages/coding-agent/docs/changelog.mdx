@@ -10,7 +10,7 @@ description: "What's new in Atomic"
   The publish-release skill regenerates this page as part of preparing the release PR.
 */}
 
-<Update label="November 28, 2026" description="0.10.20-alpha.2">
+<Update label="November 29, 2026" description="0.10.20-alpha.2">
 
 Atomic makes sessions safer to open, import, and restore, and gives apps and scripts a way to show progress while they wait.
 
@@ -24,6 +24,12 @@ Atomic makes sessions safer to open, import, and restore, and gives apps and scr
 **Subscription usage**
 
 - **See how to scroll in `/usage`.** The footer always shows the arrow-key hint, even when the list fits on screen ([#6881](https://github.com/bastani-inc/atomic/pull/6881)).
+
+**Reading the conversation**
+
+- **See the rest of long messages and notices.** Intercom messages, subagent wake notices and resume results show a short preview. When something is left out, press `Ctrl+O` or your own expand shortcut to see it all ([#6890](https://github.com/bastani-inc/atomic/pull/6890)).
+- **No repeated thinking-drop notices.** Resuming a session with broken history links no longer shows the same notice twice ([#6888](https://github.com/bastani-inc/atomic/pull/6888)).
+- **Less setup work on Windows.** Opening a session no longer redoes Intercom's database setup after another session finished setting up the same database ([#6886](https://github.com/bastani-inc/atomic/issues/6886), [#6889](https://github.com/bastani-inc/atomic/pull/6889)).
 
 </Update>
 
