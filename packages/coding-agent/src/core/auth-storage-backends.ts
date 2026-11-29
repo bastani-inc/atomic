@@ -4,6 +4,7 @@ import { type Credential, OAUTH_REFRESH_LOCK_HOLD_MS, OAUTH_REFRESH_TIMEOUT_MS }
 import {
 	chmodSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	readFileSync,
 	realpath as realpathCallback,
@@ -12,7 +13,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "fs";
-import { chmod, mkdir, readFile, rm, stat, writeFile } from "fs/promises";
+import { chmod, lstat, mkdir, readFile, rm, stat, writeFile } from "fs/promises";
 import { basename, dirname, join } from "path";
 import lockfile, { type LockOptions } from "proper-lockfile";
 import { getAgentDir } from "../config.js";
@@ -71,23 +72,26 @@ const AUTH_FILE_LOCK_POLL_MAX_MS = 50;
 const REALPATH_ATTEMPTS = 20;
 
 /**
- * Resolves symlinks of an auth file that exists, so every alias locks and replaces one real file (pi #11655).
- * Bun's realpath can fail with ENOENT while another process renames the target into place, so ENOENT is retried
- * while the path still exists.
- */
-/**
- * The path whose lock guards auth.json at `path`: the resolved file, or, before auth.json exists, its name in the
- * resolved directory, so a first save is locked as well (#5161).
+ * Lock the real file or, before the first save, its name in the resolved directory (#5161). Do not put an empty
+ * file at that name to make realpath work: readers take no lock and must see either nothing or a complete save.
  */
 function resolveAuthLockPath(path: string): string {
-	try {
-		return resolveExistingAuthPath(path);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT" || existsSync(path)) throw error;
-		return join(realpathSync(dirname(path)), basename(path));
-	}
+	return lstatSync(path, { throwIfNoEntry: false }) === undefined
+		? join(realpathSync(dirname(path)), basename(path))
+		: resolveExistingAuthPath(path);
 }
 
+async function resolveAuthLockPathAsync(path: string): Promise<string> {
+	return lstat(path).then(
+		() => resolveExistingAuthPathAsync(path),
+		async (error: NodeJS.ErrnoException) => {
+			if (error.code !== "ENOENT") throw error;
+			return join(await realpathAsync(dirname(path)), basename(path));
+		},
+	);
+}
+
+/** Bun's realpath can report ENOENT during an atomic replacement; retry while the path still exists (pi #11655). */
 function resolveExistingAuthPath(path: string): string {
 	for (let attempt = 1; ; attempt++) {
 		try {
@@ -224,9 +228,8 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 		signal?: AbortSignal,
 	): Promise<LockResult<Credential | undefined>> {
 		await this.ensureParentDirAsync();
-		await this.ensureFileExistsAsync();
 		// The provider id is not a credential: its digest only names the provider's lock file beside auth.json.
-		const providerPath = `${await resolveExistingAuthPathAsync(this.authPath)}.${createHash("sha256").update(provider).digest("hex")}`;
+		const providerPath = `${await resolveAuthLockPathAsync(this.authPath)}.${createHash("sha256").update(provider).digest("hex")}`;
 		let compromised: Error | undefined;
 		const release = await this.acquireProviderLock(
 			providerPath,
@@ -288,30 +291,6 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 		if (!(await pathExists(dir))) {
 			await mkdir(dir, { recursive: true, mode: 0o700 });
 		}
-	}
-
-	/**
-	 * Creates an empty auth.json when there is none. The create is exclusive, so it never replaces a file another
-	 * process has just saved credentials to (#5161).
-	 */
-	private ensureFileExists(): void {
-		try {
-			writeFileSync(this.authPath, "{}", { ...AUTH_FILE_WRITE_OPTIONS, flag: "wx" });
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "EEXIST") return;
-			throw error;
-		}
-		chmodSync(this.authPath, 0o600);
-	}
-
-	private async ensureFileExistsAsync(): Promise<void> {
-		try {
-			await writeFile(this.authPath, "{}", { ...AUTH_FILE_WRITE_OPTIONS, flag: "wx" });
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "EEXIST") return;
-			throw error;
-		}
-		await chmod(this.authPath, 0o600);
 	}
 
 	private getRetryableLockErrorCode(error: unknown): "ELOCKED" | "EPERM" | undefined {
@@ -562,10 +541,7 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 			release = this.acquireLockSyncWithRetry(this.authPath);
 			const current = this.readMergedAuth();
 			const { result, next } = fn(current);
-			if (next !== undefined) {
-				this.ensureFileExists();
-				this.writeAtomic(next);
-			}
+			if (next !== undefined) this.writeAtomic(next);
 			return result;
 		} finally {
 			if (release) {
@@ -592,12 +568,9 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 		};
 
 		try {
-			if (!(await pathExists(this.authPath))) {
-				await this.ensureFileExistsAsync();
-			}
 			let epermRetries = 0;
 			// Lock the resolved file so symlinked aliases share one lock (pi #11655).
-			const resolved = await resolveExistingAuthPathAsync(this.authPath);
+			const resolved = await resolveAuthLockPathAsync(this.authPath);
 			release = await waitForLock(
 				(fs) =>
 					lockfile.lock(resolved, {

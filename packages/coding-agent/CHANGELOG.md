@@ -5,6 +5,7 @@
 ### Fixed
 
 - Prompts submitted while tree navigation loads saved history now run on the selected branch instead of the branch being left.
+- Saving your first sign-in no longer leaves an unreadable sign-in file if Atomic is interrupted.
 
 ## [0.10.21] - 2026-11-29
 
