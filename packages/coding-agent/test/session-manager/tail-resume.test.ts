@@ -24,6 +24,7 @@ import {
 	type SessionStore,
 } from "../../src/core/storage/session/types.js";
 import { pendingTaskCompletionIntents } from "../../src/core/tasks/completion.ts";
+import { createHistoryRouter } from "../../src/core/tools/history-protocol.js";
 
 const details: VerbatimCompactionDetails = {
 	strategy: "verbatim-lines",
@@ -279,6 +280,51 @@ it("a cleared parent keeps completed children's addresses rather than their laun
 	expect(manager.getArchivedChildCatalog()).toMatchObject([
 		{ entryId: id, coveredBy: complete, taskIds: ["previous", "last"] },
 	]);
+});
+
+it("reopens hundreds of compacted child records in a few reads without changing context or recovery", async () => {
+	const store = await sqlStore();
+	const writer = await SessionManager.create(store, "/project");
+	const sessionId = writer.getSessionId();
+	const oldMessageId = await writer.appendMessage({ role: "user", content: "before clear", timestamp: 1 });
+	const child = {
+		version: 1,
+		runId: "run",
+		index: 0,
+		agent: "worker",
+		cwd: "/project",
+		owner: { kind: "session", sessionId },
+	};
+	for (let i = 0; i < 256; i++) {
+		await writer.appendCustomEntry("subagent-child", {
+			...child,
+			childId: `finished-${i}`,
+			state: "terminal",
+			terminalStatus: "ok",
+		});
+	}
+	const runningId = await writer.appendCustomEntry("subagent-child", {
+		...child,
+		childId: "running",
+		state: "running",
+		launch: { task: "finish in background" },
+	});
+	await writer.appendCompaction("clear", null, 100, details);
+	await writer.appendMessage({ role: "user", content: "after clear", timestamp: 2 });
+
+	const pages = vi.spyOn(store, "readSelectedPage");
+	const resumed = await SessionManager.open(store, sessionId);
+	expect(pages.mock.calls.length).toBeLessThanOrEqual(2);
+	expect(resumed.buildSessionContext()).toEqual(writer.buildSessionContext());
+	expect(resumed.getArchivedChildCatalog()).toHaveLength(256);
+	expect(resumed.getEntry(runningId)).toMatchObject({
+		data: { childId: "running", launch: { task: "finish in background" } },
+	});
+	expect(resumed.getEntry(oldMessageId)).toBeUndefined();
+	const history = createHistoryRouter({ cwd: "/project", currentSessionId: sessionId, sessionStore: () => store });
+	expect(
+		await history.readSelected?.(`history://sessions/${sessionId}`, { ranges: [{ start: 1, end: 1 }] }),
+	).toContain("before clear");
 });
 
 it("cold resume never decodes an oversized settled child payload to recover its heading or earlier task aliases (#5554)", async () => {
