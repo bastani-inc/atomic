@@ -10,6 +10,7 @@
 - Saving your first sign-in no longer leaves an unreadable sign-in file if Atomic is interrupted.
 - Saving two sign-ins at the same time no longer lets a slow save overwrite the other.
 - When two sessions in separate stores have the same saved ID, activity in one no longer prevents the other from closing when idle.
+- When separate Atomic setups open sessions with matching IDs, each keeps another copy of Atomic from changing its session while it is open.
 
 ## [0.10.21] - 2026-11-29
 

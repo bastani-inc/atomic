@@ -21,11 +21,18 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as realSleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import { exitedProcess } from "../../../test/helpers/exited-process.js";
+import { bunExecutable, spawnSyncCollect } from "../../../test/helpers/runtime.js";
 import { setNativeLocksForTesting, TAKEOVER_MUTEX_STALE_MS, takeTakeoverMutex } from "../src/core/lock-takeover.js";
 import { processStartToken } from "../src/core/process-start-token.js";
-import { attachSessionClaim, claimSession, prepareSessionClaim } from "../src/core/session-claims.js";
+import {
+	acquireLiveSessionClaim,
+	attachSessionClaim,
+	claimSession,
+	prepareSessionClaim,
+} from "../src/core/session-claims.js";
 import { SESSION_ALREADY_OPEN_EXIT_CODE, SessionAlreadyOpenError } from "../src/core/session-manager-errors.ts";
 import { holdSessionOpenMarker } from "../src/core/session-open-markers.js";
 
@@ -110,6 +117,43 @@ describe("session claims (#5135)", () => {
 		claim(sessionId);
 		claim(sessionId)();
 		assert.ok(claimedByThisProcess(sessionId));
+	});
+
+	test("protects matching session IDs separately in two agent directories (#5135)", async () => {
+		const sessionId = newSessionId();
+		const directories = [agentDir, join(agentDir, "second")];
+		const claimModule = fileURLToPath(new URL("../src/core/session-claims.ts", import.meta.url));
+		const probe = () => {
+			const child = spawnSyncCollect([
+				bunExecutable(),
+				"--eval",
+				`
+				import { claimSession } from ${JSON.stringify(claimModule)};
+				for (const agentDir of ${JSON.stringify(directories)}) {
+					try {
+						claimSession(${JSON.stringify(sessionId)}, { agentDir })();
+						console.log("opened");
+					} catch (error) {
+						if (error.name !== "SessionAlreadyOpenError") throw error;
+						console.log("refused");
+					}
+				}`,
+			]);
+			assert.equal(child.exitCode, 0, child.stderr.toString());
+			return child.stdout.toString().trim().split(/\r?\n/);
+		};
+		const reservations = await Promise.all(
+			directories.map((agentDir) => acquireLiveSessionClaim(sessionId, { agentDir })),
+		);
+		const [closeFirst, closeSecond] = directories.map((agentDir) => holdSessionOpenMarker(sessionId, { agentDir }));
+		try {
+			await Promise.all(reservations.map((release) => release()));
+			assert.deepEqual(probe(), ["refused", "refused"], "both live sessions must exclude another process");
+			await closeSecond!();
+			assert.deepEqual(probe(), ["refused", "opened"], "closing one must not release the other");
+		} finally {
+			await Promise.all([closeFirst!(), closeSecond!()]);
+		}
 	});
 
 	test("a claim of a live process is refused with its pid and host, and left as it is (#5135)", async () => {
