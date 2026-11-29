@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "vitest";
 import { excludeUnreachableDeclarations } from "../../packages/coding-agent/scripts/unreachable-declarations.js";
+import { parseNpmPackOutput } from "../helpers/npm-pack.js";
 import { npmSpawnPrefix, spawnSyncCollect, writeFileEnsuringDir } from "../helpers/runtime.js";
 
 /** One `npm pack --dry-run` of a fixture package with a handful of files. */
@@ -87,7 +88,7 @@ test(
 			timeout: NPM_PACK_DRY_RUN_TIMEOUT_MS,
 		});
 		assert.equal(pack.exitCode, 0, pack.stderr.toString());
-		const [result] = JSON.parse(pack.stdout.toString()) as { files: { path: string }[] }[];
+		const [result] = parseNpmPackOutput(pack.stdout.toString());
 		const packed = (result?.files ?? []).map((file) => file.path).sort();
 		assert.deepEqual(packed, [
 			"dist/ambient.d.ts",

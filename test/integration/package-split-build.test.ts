@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { afterAll, test } from "vitest";
+import { parseNpmPackOutput } from "../helpers/npm-pack.js";
 import {
 	compiledPackage,
 	createInstalledLayoutScope,
@@ -71,8 +72,9 @@ function packedPaths(): Set<string> {
 		maxBuffer: 64 * 1024 * 1024,
 	});
 	assert.equal(result.status, 0, result.stderr);
-	const [{ files }] = JSON.parse(result.stdout) as [{ files: { path: string }[] }];
-	packed = new Set(files.map((file) => file.path));
+	const [entry] = parseNpmPackOutput(result.stdout);
+	assert.ok(entry, "npm pack reports the built package");
+	packed = new Set(entry.files.map((file) => file.path));
 	return packed;
 }
 

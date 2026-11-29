@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { join, posix } from "node:path";
 import { test } from "vitest";
+import { parseNpmPackOutput } from "../helpers/npm-pack.js";
 import { npmSpawnPrefix, spawnSyncCollect } from "../helpers/runtime.js";
 
 const builtTest = existsSync("packages/coding-agent/dist/index.js") ? test : test.skip;
@@ -17,11 +18,6 @@ const PUBLISHED_PACKAGE_DIRS = [
 	"packages/tui",
 	"packages/storage-postgres",
 ] as const;
-
-interface PackDryRunResult {
-	readonly name: string;
-	readonly files: readonly { readonly path: string }[];
-}
 
 /** The link targets of a Markdown document, outside code blocks and code spans. */
 function linkTargets(markdown: string): string[] {
@@ -46,7 +42,7 @@ builtTest(
 			{ timeout: NPM_PACK_DRY_RUN_TIMEOUT_MS },
 		);
 		assert.equal(pack.exitCode, 0, pack.stderr.toString());
-		const results = JSON.parse(pack.stdout.toString()) as PackDryRunResult[];
+		const results = parseNpmPackOutput(pack.stdout.toString());
 		assert.equal(results.length, PUBLISHED_PACKAGE_DIRS.length);
 		const broken: string[] = [];
 		let checked = 0;
