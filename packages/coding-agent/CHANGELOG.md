@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Prompts submitted while tree navigation loads saved history now run on the selected branch instead of the branch being left.
+
 ## [0.10.21] - 2026-11-29
 
 Atomic makes it easier to spot accounts nearing a subscription limit without interrupting a reply.
