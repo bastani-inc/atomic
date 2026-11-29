@@ -16,6 +16,7 @@ export class SessionLoadingStatus implements Component {
 	private stopClock: (() => void) | undefined;
 	private visible = false;
 	private message = "";
+	private detail: string | undefined;
 	private readonly requestRender: () => void;
 	private readonly label: string;
 
@@ -39,8 +40,11 @@ export class SessionLoadingStatus implements Component {
 	}
 
 	phase = (message: string): void => {
-		this.message = replaceControlCharacters(stripTerminalSequences(message)).replace(/\s+/g, " ").trim();
-		if (this.visible) this.requestRender();
+		if (message === this.message) return;
+		this.message = message;
+		this.detail = undefined;
+		// A moving row picks up the newest detail on its next frame, without extra paints for progress events.
+		if (this.visible && !this.stopClock) this.requestRender();
 	};
 
 	done(): void {
@@ -49,6 +53,7 @@ export class SessionLoadingStatus implements Component {
 		this.stopClock?.();
 		this.stopClock = undefined;
 		this.message = "";
+		this.detail = undefined;
 		if (!this.visible) return;
 		this.visible = false;
 		this.requestRender();
@@ -64,7 +69,8 @@ export class SessionLoadingStatus implements Component {
 		if (width < labelWidth + 3) return [heading];
 		const glyph = color ? atomicWorkingGlyph() : "∀";
 		const columns = width - labelWidth - 3;
-		const detail = this.message ? ` · ${this.message}` : "";
+		this.detail ??= replaceControlCharacters(stripTerminalSequences(this.message)).replace(/\s+/g, " ").trim();
+		const detail = this.detail ? ` · ${this.detail}` : "";
 		// An orphaned “Reading…” or “Restoring…” is less useful than the stable label alone.
 		const detailFits = detail && (visibleWidth(detail) <= columns || columns >= 20);
 		if (!detailFits) return [` ${glyph} ${heading}`];

@@ -19,6 +19,7 @@ import { worktreeRestoreNotices } from "../src/core/session-worktree-snapshots.j
 import { SettingsManager } from "../src/core/settings-manager.js";
 import { StorageAdapterLoadError, StorageTransientError, StorageUnavailableError } from "../src/core/storage/errors.js";
 import { resolveAdapterOptions, type StorageSelection } from "../src/core/storage/provider.js";
+import { withHistoryLoadObserver } from "../src/core/storage/session/history-load-observer.js";
 import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.js";
 import type { SessionStore } from "../src/core/storage/session/types.js";
 import { DEFAULT_WORKTREE_SNAPSHOT_SETTINGS } from "../src/core/worktree-snapshot/settings.js";
@@ -402,6 +403,19 @@ describe("resume progress (#4660)", () => {
 			atRead[0]?.some((event) => /^phase:Reading \d+ history entries$/.test(event)),
 			JSON.stringify(atRead[0]),
 		);
+	});
+
+	test("a full history read reports its saved entry count once (#6867)", async () => {
+		const selection = sqliteSelection("shared");
+		const { sessionId } = await recordSessionWithSnapshot(selection);
+		const store = await storeFor(selection);
+		const counts: number[] = [];
+		const snapshot = await withHistoryLoadObserver(
+			(count) => counts.push(count),
+			() => store.load(sessionId),
+		);
+		assert.deepEqual(counts, [2]);
+		assert.equal(snapshot.entries.length, 2);
 	});
 
 	test("a short history is not announced before it is read (#4660)", async () => {

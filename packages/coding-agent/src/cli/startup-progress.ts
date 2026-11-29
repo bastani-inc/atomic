@@ -29,7 +29,7 @@ export function createStartupProgress(terminal: StartupProgressTerminal, themeSe
 		const row = status.render(width - 1)[0] ?? "";
 		if (row === lastLine && width === measuredWidth) return;
 		if (row || lastLine) {
-			const clear = width <= visibleWidth(lastLine) ? "\x1b[J" : "\x1b[K";
+			const clear = width < measuredWidth && width <= visibleWidth(lastLine) ? "\x1b[J" : "\x1b[K";
 			const frame = `\r${clear}${row}\r`;
 			try {
 				terminal.write(frame);

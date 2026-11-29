@@ -90,6 +90,30 @@ for (const [mode, colors, reduced] of [
 	});
 }
 
+test("coalesces rapid progress updates into the existing animation frame (#6867)", () => {
+	vi.useFakeTimers();
+	vi.stubEnv("FORCE_COLOR", "3");
+	vi.stubEnv("NO_COLOR", undefined);
+	vi.stubEnv("ATOMIC_REDUCED_MOTION", undefined);
+	initTheme("dark");
+	const redraw = vi.fn();
+	const status = new SessionLoadingStatus(redraw);
+	status.begin();
+	vi.advanceTimersByTime(delay);
+	try {
+		status.phase("Reading session history");
+		status.phase("Checking a checkout");
+		status.phase("Restoring snapshot");
+		vi.advanceTimersByTime(ATOMIC_WORKING_FRAME_MS - 1);
+		assert.equal(redraw.mock.calls.length, 1);
+		vi.advanceTimersByTime(1);
+		assert.equal(redraw.mock.calls.length, 2);
+		assert.match(stripTerminalSequences(status.render(80)[0]!), /Restoring snapshot$/);
+	} finally {
+		status.done();
+	}
+});
+
 test("keeps a single readable row at narrow widths and removes it when loading fails", async () => {
 	vi.useFakeTimers();
 	vi.stubEnv("NO_COLOR", "1");
