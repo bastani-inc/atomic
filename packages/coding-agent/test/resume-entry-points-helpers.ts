@@ -9,6 +9,7 @@ import type { AgentSession } from "../src/core/agent-session.js";
 import { type CreateAgentSessionRuntimeFactory, createAgentSessionRuntime } from "../src/core/agent-session-runtime.js";
 import { createAgentSessionFromServices, createAgentSessionServices } from "../src/core/agent-session-services.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
+import type { ExtensionFactory } from "../src/core/extensions/index.js";
 import { ModelRuntime } from "../src/core/model-runtime.js";
 import { renameReplacing } from "../src/core/rename-retry.js";
 import { SessionManager } from "../src/core/session-manager.js";
@@ -99,7 +100,12 @@ export function useResumeEntryPointsFixture() {
 	}
 
 	/** A runtime whose sessions a UI shows, as for /resume, or with `"unset"` a runtime that is not told whether one does. */
-	async function runtimeOn(agentDir: string, settingsJson: object, interactive: true | "unset" = true) {
+	async function runtimeOn(
+		agentDir: string,
+		settingsJson: object,
+		interactive: true | "unset" = true,
+		extension?: ExtensionFactory,
+	) {
 		mkdirSync(agentDir, { recursive: true });
 		writeFileSync(join(agentDir, "settings.json"), JSON.stringify(settingsJson));
 		const faux = registerFauxProvider();
@@ -135,6 +141,7 @@ export function useResumeEntryPointsFixture() {
 				modelRuntime,
 				model,
 				resourceLoaderOptions: {
+					extensionFactories: extension ? [extension] : undefined,
 					builtinPackagePaths: [],
 					noSkills: true,
 					noPromptTemplates: true,

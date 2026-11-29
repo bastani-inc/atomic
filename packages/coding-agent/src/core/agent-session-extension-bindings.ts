@@ -55,6 +55,7 @@ import {
 	trackSessionReload,
 	trackSessionWork,
 } from "./session-lifecycle-work.ts";
+import { withSessionLoadEvents } from "./session-load-events.js";
 import { serializeSessionMutation } from "./session-mutation-queue.ts";
 import { completeStartup, rollbackStartup } from "./session-startup-rollback.ts";
 import type { SettingsManager } from "./settings-manager.ts";
@@ -816,10 +817,13 @@ export function _bindExtensionCore(
 }
 
 export async function reload(this: AgentSession, options?: AgentSessionReloadOptions): Promise<void> {
-	if (this._disposed || sessionGenerationClosing.has(this) || hasSessionReload(this))
-		throw hostInputError("SessionClosed");
-	sessionGenerationClosing.add(this);
-	return trackSessionReload(this, () => reloadAdmitted.call(this, options));
+	return withSessionLoadEvents(options?.onLoadEvent, async (phase) => {
+		phase?.("Reloading session");
+		if (this._disposed || sessionGenerationClosing.has(this) || hasSessionReload(this))
+			throw hostInputError("SessionClosed");
+		sessionGenerationClosing.add(this);
+		return trackSessionReload(this, () => reloadAdmitted.call(this, options));
+	});
 }
 
 async function reloadAdmitted(this: AgentSession, options?: AgentSessionReloadOptions): Promise<void> {

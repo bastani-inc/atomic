@@ -47,7 +47,14 @@ import { GenerationBuffer } from "./rpc-generation-buffer.ts";
 import { RpcPendingRequests } from "./rpc-pending-requests.ts";
 import { RpcTerminalDrain } from "./rpc-terminal-drain.ts";
 import { markRpcTransportFailure, rpcTransportError } from "./rpc-transport-error.ts";
-import type { RpcCommand, RpcEvent, RpcExtensionUIRequest, RpcExtensionUIResponse, RpcResponse } from "./rpc-types.ts";
+import type {
+	RpcCommand,
+	RpcEvent,
+	RpcExtensionUIRequest,
+	RpcExtensionUIResponse,
+	RpcResponse,
+	RpcSessionLoadEvent,
+} from "./rpc-types.ts";
 
 export type { ModelInfo, RpcCommandBody } from "./rpc-client-api.ts";
 export type { RpcEvent } from "./rpc-types.ts";
@@ -107,6 +114,7 @@ export class RpcClient extends RpcClientApi {
 	private process: ChildProcess | null = null;
 	private stopReadingStdout: (() => void) | null = null;
 	private eventListeners: RpcEventListener[] = [];
+	private readonly sessionLoadListeners = new Set<(event: RpcSessionLoadEvent) => void>();
 	private readonly queuedDeliveryListeners = new Set<(change: QueuedDeliveryChange, event: RpcEvent) => void>();
 	private extensionUIListeners: Array<(request: RpcExtensionUIRequest) => void> = [];
 	private readonly pendingExtensionUIRequests = new GenerationBuffer<RpcExtensionUIRequest>();
@@ -480,6 +488,12 @@ export class RpcClient extends RpcClientApi {
 		};
 	}
 
+	/** Subscribe to session-load events only for commands that requested them. */
+	onSessionLoadEvent(listener: (event: RpcSessionLoadEvent) => void): () => void {
+		this.sessionLoadListeners.add(listener);
+		return () => this.sessionLoadListeners.delete(listener);
+	}
+
 	/**
 	 * Subscribe to what an interactive engine says about the queued messages its session is delivering. Each change
 	 * arrives with the event whose line carried it, before that event's listeners run.
@@ -696,6 +710,17 @@ export class RpcClient extends RpcClientApi {
 				return;
 			}
 			if (data.type === "response" && data.id && this.pendingRequests.resolve(data.id, data as RpcResponse)) return;
+			if (
+				data.type === "session_load_started" ||
+				data.type === "session_load_progress" ||
+				data.type === "session_load_finished" ||
+				data.type === "session_load_failed"
+			) {
+				read = true;
+				for (const listener of [...this.sessionLoadListeners])
+					this.notify(listener, data as RpcSessionLoadEvent, "event");
+				return;
+			}
 			if (this.engineMonitor && "atomicChatReceipt" in data) receiveChatReceipt(data);
 			const queuedDeliveries = this.engineMonitor ? takeQueuedDeliveryChange(data) : undefined;
 			read = true;

@@ -12,6 +12,7 @@ import type {
 import type { ModelFallbackReason } from "./model-resolver-types.ts";
 import type { ModelRuntime } from "./model-runtime.js";
 import type { ResourceLoader } from "./resource-loader.ts";
+import type { SessionLoadOptions } from "./session-load-events.js";
 import type { SessionManager } from "./session-manager.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import type { SqliteDatabase } from "./storage/database.js";
@@ -27,7 +28,7 @@ export type SessionStorageOption =
 
 export type AtomicBuiltin = "subagents" | "mcp" | "web-access" | "intercom";
 
-export interface CreateAgentSessionOptions {
+export interface CreateAgentSessionOptions extends SessionLoadOptions {
 	/** Shipped packages are enabled unless explicitly false. Independent of tool selection. */
 	builtins?: Partial<Record<AtomicBuiltin, boolean>>;
 	/** Working directory for project-local discovery. Default: process.cwd(), or the workspace worktree. */

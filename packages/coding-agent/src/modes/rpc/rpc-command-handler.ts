@@ -16,6 +16,7 @@ import {
 	findQueuedMessagesInFile,
 	findQueuedMessagesInStore,
 } from "../../core/queued-message-receipts.ts";
+import { type SessionLoadEvent, type SessionLoadPhase, startSessionLoad } from "../../core/session-load-events.js";
 import { SessionManager } from "../../core/session-manager.ts";
 import { settingsWriteOwner } from "../../core/settings-write-ownership.ts";
 import { getSkillCatalog } from "../../core/skill-catalog.ts";
@@ -185,8 +186,13 @@ export function createRpcCommandHandler({
 		await fallbackShortcutKeybindings.reloadAsync();
 		return fallbackShortcutKeybindings.getEffectiveConfig();
 	};
-	const handleCommand = (async (command: RpcCommand): Promise<RpcResponse | undefined> => {
+	const runCommand = async (command: RpcCommand, phase?: SessionLoadPhase): Promise<RpcResponse | undefined> => {
 		const id = command.id;
+		const onLoadEvent =
+			phase &&
+			((event: SessionLoadEvent) => {
+				if (event.type === "session_load_progress") phase(event.message, event.historyEntries);
+			});
 		const retryFailedResources = command.type === "reload" && shouldRetryResources?.() === true;
 		if (command.type !== "prompt" && !retryFailedResources && !canRunBeforeOptionalResources(command)) {
 			const pendingResources = waitForResources?.();
@@ -300,7 +306,10 @@ export function createRpcCommandHandler({
 				return createRpcSuccessResponse(id, "abort");
 			}
 			case "new_session": {
-				const options = command.parentSession !== undefined ? { parentSession: command.parentSession } : undefined;
+				const options =
+					command.parentSession !== undefined || onLoadEvent !== undefined
+						? { parentSession: command.parentSession, onLoadEvent }
+						: undefined;
 				const result = await runtimeHost.newSession(options);
 				if (!result.cancelled) {
 					await rebindSession();
@@ -796,6 +805,7 @@ export function createRpcCommandHandler({
 					sessionDirectory: command.sessionDirectory,
 					history: "tail",
 					onProgress,
+					onLoadEvent,
 					// Only the host of an interactive engine created the session in a process this engine trusts.
 					...(command.startedSession === true && isInteractiveEngineChild()
 						? { startedSession: HOST_STARTED_SESSION }
@@ -811,7 +821,10 @@ export function createRpcCommandHandler({
 			}
 
 			case "import_session": {
-				const result = await runtimeHost.importFromJsonl(command.inputPath, command.cwdOverride);
+				const result = await runtimeHost.importFromJsonl(
+					command.inputPath,
+					onLoadEvent ? { cwdOverride: command.cwdOverride, onLoadEvent } : command.cwdOverride,
+				);
 				if (!result.cancelled) await rebindSession();
 				return createRpcSuccessResponse(id, "import_session", {
 					...result,
@@ -820,7 +833,7 @@ export function createRpcCommandHandler({
 			}
 
 			case "fork": {
-				const result = await runtimeHost.fork(command.entryId);
+				const result = await runtimeHost.fork(command.entryId, onLoadEvent ? { onLoadEvent } : undefined);
 				if (!result.cancelled) {
 					await rebindSession();
 				}
@@ -832,7 +845,7 @@ export function createRpcCommandHandler({
 				if (!leafId) {
 					return createRpcErrorResponse(id, "clone", "Cannot clone session: no current entry selected");
 				}
-				const result = await runtimeHost.fork(leafId, { position: "at" });
+				const result = await runtimeHost.fork(leafId, { position: "at", onLoadEvent });
 				if (!result.cancelled) {
 					await rebindSession();
 				}
@@ -996,6 +1009,7 @@ export function createRpcCommandHandler({
 			}
 
 			case "reload": {
+				phase?.("Reloading session");
 				// Retrying failed startup resources reports its load errors as the startup load does.
 				if (retryFailedResources && reloadResources) await reloadResources();
 				else {
@@ -1120,6 +1134,35 @@ export function createRpcCommandHandler({
 				}
 				return createRpcErrorResponse(id, unknownCommand.type, `Unknown command: ${unknownCommand.type}`);
 			}
+		}
+	};
+	const handleCommand = (async (command: RpcCommand) => {
+		const { id } = command;
+		if (
+			typeof id !== "string" ||
+			!(
+				(command.type === "new_session" ||
+					command.type === "switch_session" ||
+					command.type === "fork" ||
+					command.type === "clone" ||
+					command.type === "import_session" ||
+					command.type === "reload") &&
+				command.reportSessionLoad === true
+			)
+		)
+			return runCommand(command);
+		const load = startSessionLoad((event) => output({ ...event, id }));
+		try {
+			const result = await runCommand(command, load.phase);
+			if (result?.success === false) load.fail(result.error);
+			else {
+				const data = result && "data" in result ? result.data : undefined;
+				load.finish(typeof data === "object" && data !== null && "cancelled" in data && data.cancelled === true);
+			}
+			return result;
+		} catch (error) {
+			load.fail(formatRpcErrorMessage(error));
+			throw error;
 		}
 	}) as ManagedRpcCommandHandler;
 	handleCommand.disposeActiveBash = () => bashOwners.dispose();

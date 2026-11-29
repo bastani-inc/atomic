@@ -86,6 +86,43 @@ When you reopen an interactive session (`--session`, `-c`, `-r`, or `/resume`) a
 - Unseen background task results render as cards without starting a turn, followed by a recovery summary line.
 - Non-interactive runs (`atomic -p`) leave interrupted work pending until the next interactive resume.
 
+### Show your own loading indicator
+
+If you build a UI or script around Atomic, ask for loading updates so people can tell whether Atomic is reading saved messages, checking a checkout, or reloading a session. Updates are off by default. A load sends one `session_load_started`, any available `session_load_progress` updates, and one final `session_load_finished` or `session_load_failed`. Show the progress `message` as-is. When `historyEntries` is present, it’s the number of saved entries Atomic plans to read, not a percentage or a count of entries already read.
+
+**TypeScript SDK.** Pass `onLoadEvent` when opening, switching, forking, importing, or reloading a session:
+
+```typescript
+await runtime.switchSession("my-task", {
+  onLoadEvent(event) {
+    if (event.type === "session_load_started") console.log("Loading session");
+    if (event.type === "session_load_progress") console.log(event.message);
+  },
+});
+// Loading session
+// Reading session history
+// Reading 450 history entries
+// Preparing session
+```
+
+**RPC.** Send `reportSessionLoad: true` with an `id` on `new_session`, `switch_session`, `fork`, `clone`, `import_session`, or `reload`. The updates carry that same `id`; the usual command response still follows:
+
+```json
+{"id":"open-task","type":"switch_session","sessionId":"my-task","reportSessionLoad":true}
+```
+
+```jsonl
+{"id":"open-task","type":"session_load_started"}
+{"id":"open-task","type":"session_load_progress","message":"Reading session history"}
+{"id":"open-task","type":"session_load_progress","message":"Reading 450 history entries","historyEntries":450}
+{"id":"open-task","type":"session_load_progress","message":"Preparing session"}
+{"id":"open-task","type":"session_load_finished","cancelled":false}
+```
+
+**CLI scripts.** Run `atomic --mode json --session-load-events --session my-task` to get the same update types, without an `id`, before the usual [JSON output](/json).
+
+Clear your indicator on either final event. `cancelled: true` means the operation stopped without opening its target. `session_load_failed` includes a message explaining why, such as a missing session; the SDK still rejects, RPC returns its usual error response, and the CLI still reports its usual error and exit code. If the process stops unexpectedly, clear the indicator when the connection closes.
+
 ### Session picker search and shortcuts
 
 Each row in the **Resume** picker shows the session name or first message, age, message count, folder (in all-folders scope), and summary.
