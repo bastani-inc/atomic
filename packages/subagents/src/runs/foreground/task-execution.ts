@@ -1083,12 +1083,14 @@ export async function runAgentTask(input: {
 						const released = child.released !== undefined && !stoppedByControl;
 						// Run control marked it stopped before it stopped it; a child that ended otherwise is not stopped.
 						if (stopped !== undefined && !stoppedByControl) unparkRunWorktree(runId, index);
+						// Only interruption *by* owner close stays running in history for automatic recovery. A manual
+						// stop or a child that actually finished must keep its final status even if the owner is closing.
+						const settled = released || stoppedByControl || child.status !== "interrupted" || !ownerClosed();
 						// A child that stays restorable is marked stopped before its dispatch's hold is released.
-						if (released || ownerClosed()) parkRunWorktree(runId, index);
+						if (released || !settled) parkRunWorktree(runId, index);
 						if (child.status === "killed") forgetRunMembership(runId, index);
 						if (released) forgetChildSchedule(runId, index);
 						let worktreeOutput: string | undefined;
-						const settled = released || !ownerClosed();
 						const status = released ? SUBAGENT_CHILD_RELEASED_STATUS : stoppedByControl ? stopped : child.status;
 						const cause = stoppedByControl
 							? stopped === "quit"

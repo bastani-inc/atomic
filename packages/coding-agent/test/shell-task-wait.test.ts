@@ -134,7 +134,7 @@ for (const factory of [createBashToolDefinition, createPowerShellToolDefinition]
 				id: "x",
 				[key]: key === "command" ? "true" : 1,
 			})),
-			...[-1, Infinity, NaN, "1", true, {}].map((budgetMs) => ({ action: "wait", id: "x", budgetMs })),
+			...[-1, Infinity, NaN, "1ms", true, {}].map((budgetMs) => ({ action: "wait", id: "x", budgetMs })),
 			{ command: "true", timeout: 0 },
 			{ command: "true", timeout: -5 },
 		]) {

@@ -4,8 +4,11 @@
 
 ### Fixed
 
+- Quitting while subagents are working now saves their progress without showing unnecessary errors.
 - Prompts submitted while tree navigation loads saved history now run on the selected branch instead of the branch being left.
+- Reading and searching past sessions now use the default wait when no time is given. Tools that wait accept times like `"50"` and show an example if the time is invalid.
 - Saving your first sign-in no longer leaves an unreadable sign-in file if Atomic is interrupted.
+- When two sessions in separate stores have the same saved ID, activity in one no longer prevents the other from closing when idle.
 - `/usage` now shows Codex usage from subagents and links to ChatGPT for accounts that share their ChatGPT plan with Atomic.
 
 ## [0.10.21] - 2026-11-29

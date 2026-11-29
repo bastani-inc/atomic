@@ -181,6 +181,50 @@ describe("background history tasks", () => {
 		assert.doesNotMatch(notice.content, /time budget/, "the background scan ran past the router's own time budget");
 	});
 
+	it("read and search treat a budget without a wait kind as a foreground budget (#6758)", async () => {
+		const { store, open } = await gatedStore();
+		const t = tools(store);
+		try {
+			const read = await t.read({ path: "history://sessions/slow:1-3", wait: { budgetMs: 0 } });
+			const search = await t.search({
+				pattern: "NEEDLE",
+				paths: "history://sessions/slow",
+				wait: { budgetMs: "0" },
+			});
+			assert.notEqual(taskIdOf(read), taskIdOf(search));
+		} finally {
+			open();
+			await t.registry.close();
+		}
+	});
+
+	it("foreground history calls without a budget yield at the owner default (#6758)", async () => {
+		const { store, open } = await gatedStore();
+		const t = tools(store);
+		const restoreClock = useFakeClock();
+		const calls = [
+			t.read({ path: "history://sessions/slow:1-3", wait: { kind: "foreground" } }),
+			t.search({
+				pattern: "NEEDLE",
+				paths: "history://sessions/slow",
+				wait: { kind: "foreground", budgetMs: null },
+			}),
+		];
+		const receipts: string[] = [];
+		const settled = Promise.allSettled(calls.map(async (call) => receipts.push(taskIdOf(await call))));
+		try {
+			await vi.advanceTimersByTimeAsync(OBSERVATION_BUDGET_MS - 1);
+			assert.deepEqual(receipts, []);
+			await vi.advanceTimersByTimeAsync(1);
+			assert.equal(receipts.length, 2, "both calls yielded without waiting for the store");
+		} finally {
+			open();
+			await settled;
+			await t.registry.close();
+			restoreClock();
+		}
+	});
+
 	it("a wait observes a background search and returns its result instead of a notice", async () => {
 		const { store, open } = await gatedStore();
 		const t = tools(store);
@@ -335,10 +379,13 @@ describe("background history tasks", () => {
 			);
 
 			const args = { pattern: "(?=N)NEEDLE", paths: "history://sessions/slow" };
-			// One search under the router's own time budget, and one observed in the foreground with none.
+			// One search under the router's own time budget, and one observed for that same amount of time.
 			for (const search of [
 				() => t.plainSearch(args),
-				async () => t.textOf(await t.search({ ...args, wait: { kind: "foreground" } })),
+				async () =>
+					t.textOf(
+						await t.search({ ...args, wait: { kind: "foreground", budgetMs: DEFAULT_HISTORY_BUDGET.timeMs } }),
+					),
 			]) {
 				const started = performance.now();
 				const foreground = await search();
@@ -603,11 +650,11 @@ describe("background history tasks", () => {
 			{ path: "history://sessions", wait: { kind: "background", budgetMs: 0 } },
 			{ path: "history://sessions", wait: { kind: "foreground", budgetMs: -1 } },
 			{ path: "history://sessions", wait: { kind: "foreground", budgetMs: Number.NaN } },
-			{ path: "history://sessions", wait: { kind: "foreground", budgetMs: "100" } },
+			{ path: "history://sessions", wait: { kind: "foreground", budgetMs: "1e2" } },
 			{ path: "history://sessions", wait: { kind: "foreground", extra: null } },
 			{ action: "wait", id: "history-1", budgetMs: -1 },
 			{ action: "wait", id: "history-1", budgetMs: Number.NaN },
-			{ action: "wait", id: "history-1", budgetMs: "100" },
+			{ action: "wait", id: "history-1", budgetMs: "1e2" },
 		];
 		for (const args of invalidReadInputs) {
 			assert.throws(() => readTool.prepareArguments!(args), /Invalid/, `read prepare: ${JSON.stringify(args)}`);
@@ -629,10 +676,10 @@ describe("background history tasks", () => {
 			{ pattern: "NEEDLE", budgetMs: 10 },
 			{ pattern: "NEEDLE", wait: { kind: "background", budgetMs: 100 } },
 			{ pattern: "NEEDLE", wait: { kind: "foreground", budgetMs: -1 } },
-			{ pattern: "NEEDLE", wait: { kind: "foreground", budgetMs: "100" } },
+			{ pattern: "NEEDLE", wait: { kind: "foreground", budgetMs: "1e2" } },
 			{ action: "wait", id: "history-1", budgetMs: -1 },
 			{ action: "wait", id: "history-1", budgetMs: Number.NaN },
-			{ action: "wait", id: "history-1", budgetMs: "100" },
+			{ action: "wait", id: "history-1", budgetMs: "1e2" },
 		];
 		for (const args of invalidSearchInputs) {
 			assert.throws(() => searchTool.prepareArguments!(args), /Invalid/, `search prepare: ${JSON.stringify(args)}`);

@@ -34,7 +34,11 @@ import { bindReleasedChildWakes } from "../runs/foreground/released-child-wakes.
 import { renderResumeNote, SUBAGENT_RESUME_NOTE_TYPE } from "../runs/foreground/resume-note.js";
 import { bindSubagentChildCards } from "../runs/foreground/subagent-child-card-state.js";
 import { bindSubagentChildOwner, subagentChildOwnerWriter } from "../runs/foreground/subagent-child-owner.js";
-import { saveUnsavedSubagentChildRecords, subagentChildOwner } from "../runs/foreground/subagent-child-records.js";
+import {
+	saveUnsavedSubagentChildRecords,
+	subagentChildOwner,
+	subagentChildRecordsAppended,
+} from "../runs/foreground/subagent-child-records.js";
 import {
 	type ArchivedSubagentChildren,
 	awaitSubagentChildRestoration,
@@ -571,7 +575,7 @@ export default function registerSubagentExtension(atomic: ExtensionAPI): void {
 			request.completion = Promise.resolve(restoredChildrenAwaitingIntercom(request.ownerSessionId));
 		});
 		eventUnsubscribes.push(unsubscribeRestoredPeers);
-		atomic.on("session_shutdown", (_event, ctx) => {
+		atomic.on("session_shutdown", async (event, ctx) => {
 			releaseCards?.();
 			releaseCards = undefined;
 			unbindChildOwner?.();
@@ -580,13 +584,19 @@ export default function registerSubagentExtension(atomic: ExtensionAPI): void {
 			taskResumer = undefined;
 			stopReleasedChildWakes?.();
 			stopReleasedChildWakes = undefined;
+			let ownerSessionId: string | undefined;
 			// Holds nothing took over end with the session; the broker also ends them when its connection closes.
 			try {
-				releaseEarlyChildHolds(subagentChildOwner(ctx).sessionId);
+				ownerSessionId = subagentChildOwner(ctx).sessionId;
+				releaseEarlyChildHolds(ownerSessionId);
 			} catch {
 				// A context that is already retired has nothing to release.
 			}
 			lifecycle.dispose();
+			// Tasks have settled. Their record sinks queue separately from task cleanup; drain that queue while
+			// the private writer still owns the store. Reload on its own does not close the session or its tasks.
+			if (event.reason !== "reload" && ownerSessionId !== undefined)
+				await subagentChildRecordsAppended(ownerSessionId);
 		});
 	} catch (error) {
 		if (!runtimeCleanupInstalled) {

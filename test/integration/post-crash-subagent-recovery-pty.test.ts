@@ -49,8 +49,19 @@ export default (atomic) => {
 			}
 			return;
 		}
-		if (ctx.isPresentationOnly === true || event.reason !== "startup" || recordedStartup) return;
-		appendFileSync(cfg.pidFile, JSON.stringify({ pid: process.pid }) + "\\n");
+		if (ctx.isPresentationOnly === true || (event.reason !== "startup" && event.reason !== "resume") || recordedStartup) return;
+		const sessionId = ctx.sessionManager.getSessionId();
+		if (cfg.resumeFile && event.reason === "startup") {
+			let reopening = false;
+			try { reopening = readFileSync(cfg.pidFile, "utf8").length > 0; } catch {}
+			if (reopening) {
+				const children = new Map();
+				for (const entry of ctx.sessionManager.getEntries())
+					if (entry.type === "custom" && entry.customType === "subagent-child") children.set(entry.data.childId, entry.data);
+				appendFileSync(cfg.resumeFile, JSON.stringify([...children.values()]));
+			}
+		}
+		appendFileSync(cfg.pidFile, JSON.stringify({ pid: process.pid, sessionId }) + "\\n");
 		recordedStartup = true;
 	});
 	atomic.events.on("subagent:await-intercom-peer", () => {
@@ -121,15 +132,18 @@ function waitForEngineStartup(pidFile: string, generation: number): Promise<numb
 }
 
 describe("post-crash subagent recovery in a real PTY", () => {
-	test(
-		"killing the isolated engine with a running subagent restores it into /tasks after recovery without user resume prompts",
-		async () => {
+	test.each(["engine crash", "/quit"] as const)(
+		"restores running subagents into /tasks after %s",
+		async (ending) => {
+			const quitting = ending !== "engine crash";
+			const childCount = quitting ? 3 : 1;
 			const root = makeTempDirectory("atomic-post-crash-subagent-");
 			const agentDir = join(root, "agent");
 			const project = join(root, "project");
 			const sessionsDir = join(root, "sessions");
 			const installed = join(root, "installed");
 			const pidFile = join(root, "engine-pids.jsonl");
+			const resumeFile = join(root, "resumed-children.json");
 			const extension = join(root, "record-pid.ts");
 
 			const childGen1Started = Promise.withResolvers<void>();
@@ -157,17 +171,17 @@ describe("post-crash subagent recovery in a real PTY", () => {
 
 					if (isChild) {
 						childRequests++;
-						if (childRequests === 1) {
-							response.write(sseChunk({ content: "working before crash" }));
-							childGen1Started.resolve();
-							// Hold stream open until engine #1 is killed.
+						if (childRequests <= childCount) {
+							response.write(sseChunk({ content: "working before shutdown" }));
+							if (childRequests === childCount) childGen1Started.resolve();
+							// Hold the streams open until the first engine ends.
 							await new Promise<void>((resolve) => {
 								response.once("close", resolve);
 							});
 							return;
 						}
-						response.write(sseChunk({ content: "continuing after crash" }));
-						childGen2Started.resolve();
+						response.write(sseChunk({ content: "continuing after restart" }));
+						if (childRequests === childCount * 2) childGen2Started.resolve();
 						await Promise.race([
 							releaseChildGen2.promise,
 							new Promise<void>((resolve) => response.once("close", resolve)),
@@ -195,9 +209,15 @@ describe("post-crash subagent recovery in a real PTY", () => {
 											name: "subagent",
 											arguments: JSON.stringify({
 												context: "fresh",
-												agent: "worker",
 												model: `${PROVIDER}/${MODEL}`,
-												task: "HOLD_WORKER_TASK",
+												...(quitting
+													? {
+															tasks: [1, 2, 3].map((i) => ({
+																agent: "worker",
+																task: `HOLD_WORKER_TASK_${i}`,
+															})),
+														}
+													: { agent: "worker", task: "HOLD_WORKER_TASK" }),
 											}),
 										},
 									},
@@ -222,54 +242,59 @@ describe("post-crash subagent recovery in a real PTY", () => {
 			let engine1Proc: RecordedProcess | undefined;
 			try {
 				prepareAgentDir(agentDir, `http://127.0.0.1:${port}/v1`);
-				// Configure resumeInFlight: "ask" at the real subagents config path to prove automatic engine crash restart never pops a user resume prompt.
+				// Crash recovery is automatic even when an ordinary resume would ask.
 				const subagentConfigDir = join(agentDir, "extensions", "subagent");
 				mkdirSync(subagentConfigDir, { recursive: true });
-				writeFileSync(join(subagentConfigDir, "config.json"), JSON.stringify({ resumeInFlight: "ask" }));
+				writeFileSync(
+					join(subagentConfigDir, "config.json"),
+					JSON.stringify({ resumeInFlight: quitting ? "auto" : "ask" }),
+				);
 				prepareInstalledPackage(PACKAGE, installed);
 				mkdirSync(project, { recursive: true });
 				mkdirSync(sessionsDir, { recursive: true });
-				writeFileSync(join(root, "fixture.json"), JSON.stringify({ pidFile }));
+				writeFileSync(join(root, "fixture.json"), JSON.stringify({ pidFile, resumeFile }));
 				writeFileSync(extension, PID_EXTENSION);
 
-				program = startPtyProgram({
-					executable: process.execPath,
-					args: [
-						join(PACKAGE, "dist/cli.js"),
-						"--offline",
-						"--no-mcp",
-						"--approve",
-						"--session-dir",
-						sessionsDir,
-						"-e",
-						extension,
-					],
-					cwd: project,
-					env: {
-						...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
-						HOME: root,
-						USERPROFILE: root,
-						ATOMIC_CODING_AGENT_DIR: agentDir,
-						ATOMIC_PACKAGE_DIR: installed,
-						ATOMIC_SKIP_VERSION_CHECK: "1",
-						ATOMIC_TELEMETRY: "0",
-						CI: "0",
-						NODE_ENV: "",
-						VITEST: "",
-						PATH: process.env.PATH ?? "",
-					},
-					timeoutMs: POST_CRASH_PTY_TIMEOUT_MS,
-					cols: 120,
-					rows: 40,
-				});
+				const start = (sessionId?: string) =>
+					startPtyProgram({
+						executable: process.execPath,
+						args: [
+							join(PACKAGE, "dist/cli.js"),
+							"--offline",
+							"--no-mcp",
+							"--approve",
+							...(!quitting ? ["--session-dir", sessionsDir] : []),
+							...(sessionId === undefined ? [] : ["--session", sessionId]),
+							"-e",
+							extension,
+						],
+						cwd: project,
+						env: {
+							...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+							HOME: root,
+							USERPROFILE: root,
+							ATOMIC_CODING_AGENT_DIR: agentDir,
+							ATOMIC_PACKAGE_DIR: installed,
+							ATOMIC_SKIP_VERSION_CHECK: "1",
+							ATOMIC_TELEMETRY: "0",
+							CI: "0",
+							NODE_ENV: "",
+							VITEST: "",
+							PATH: process.env.PATH ?? "",
+						},
+						timeoutMs: POST_CRASH_PTY_TIMEOUT_MS,
+						cols: 120,
+						rows: 40,
+					});
 
+				program = start();
 				const engine1Pid = await waitFor(() => readPids(pidFile)[0], STEP_TIMEOUT_MS, "first engine pid");
 				engine1Proc = await recordProcess(engine1Pid);
 
 				await program.waitForScreen((screen) => screen.includes("guard-model"), STEP_TIMEOUT_MS, "initial prompt");
 				program.write("LAUNCH_WORKER\r");
 
-				// Wait until worker is genuinely streaming in engine #1 and main turn finished launching it.
+				// Wait until each worker is streaming and the main turn finished launching them.
 				await Promise.race([
 					childGen1Started.promise,
 					sleep(STEP_TIMEOUT_MS).then(() => {
@@ -284,11 +309,22 @@ describe("post-crash subagent recovery in a real PTY", () => {
 					"main launch reply",
 				);
 
-				// Kill the real isolated engine process unexpectedly.
-				assert.equal(await signalRecordedProcess(engine1Proc, "SIGKILL"), true);
-				await waitUntilGone(engine1Proc, 10_000);
+				if (quitting) {
+					const { sessionId } = JSON.parse(readTextSync(pidFile, "utf8").trim()) as { sessionId: string };
+					const quitOutputStart = program.output().length;
+					program.write("/quit\r");
+					assert.deepEqual(await program.exited, { exitCode: 0, timedOut: false });
+					assert.doesNotMatch(
+						program.output().slice(quitOutputStart),
+						/Failed to save a subagent-child record|SessionClosed/,
+					);
+					program = start(sessionId);
+				} else {
+					assert.equal(await signalRecordedProcess(engine1Proc, "SIGKILL"), true);
+					await waitUntilGone(engine1Proc, 10_000);
+				}
 
-				// Replacement engine starts and automatically restores the running worker child.
+				// Replacement engine starts and automatically restores the running workers.
 				await waitForEngineStartup(pidFile, 2);
 
 				await Promise.race([
@@ -311,7 +347,21 @@ describe("post-crash subagent recovery in a real PTY", () => {
 				const tasksScreen = program.screen();
 				assert.doesNotMatch(tasksScreen, /Resume interrupted subagents/i);
 				assert.doesNotMatch(tasksScreen, /Session recovery failed/i);
-				assert.equal(childRequests, 2, "exactly one launch before crash and one restore after crash");
+				assert.equal(childRequests, childCount * 2, "each child launched and restored exactly once");
+				if (quitting) {
+					const children = JSON.parse(readTextSync(resumeFile, "utf8")) as {
+						state: string;
+						childSessionId: string;
+						elapsedSpan?: { endedAt?: number };
+					}[];
+					assert.equal(new Set(children.map((child) => child.childSessionId)).size, childCount);
+					assert.ok(
+						children.every(
+							(child) => child.state === "running" && typeof child.elapsedSpan?.endedAt === "number",
+						),
+						"the owner durably saved each interrupted child's final elapsed span without making it terminal",
+					);
+				}
 
 				// Close /tasks, let restored worker finish, and quit cleanly.
 				releaseChildGen2.resolve();

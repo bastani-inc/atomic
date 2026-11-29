@@ -124,7 +124,7 @@ Inspect definitions with list/get and the configured model catalog with models. 
 			),
 		}),
 	]),
-	refuse({ action, id, all, runId, budgetMs }) {
+	refuse({ action, id, all, runId }) {
 		if (action !== undefined && !SUBAGENT_SCRIPT_ACTIONS.includes(action))
 			return `subagent "${action}" is model-only: call the subagent tool directly, not from a script.`;
 		if (runId !== undefined) return "Use id instead of runId in subagent scripts.";
@@ -134,8 +134,6 @@ Inspect definitions with list/get and the configured model catalog with models. 
 			!id?.trim()
 		)
 			return `subagent "${action}" requires a child or task id.`;
-		if (action === "wait" && budgetMs !== undefined && (!Number.isSafeInteger(budgetMs) || budgetMs < 0))
-			return "budgetMs must be a non-negative integer.";
 		return undefined;
 	},
 };

@@ -156,7 +156,7 @@ InteractiveModeBase.prototype.bindCurrentSessionExtensions = async function (thi
 			}
 		},
 		onError: (error) => {
-			this.showExtensionError(error.extensionPath, error.error, error.stack);
+			this.showExtensionError(error.extensionPath, error.error, this.isShuttingDown ? undefined : error.stack);
 		},
 		// A user works in this session: a failing startup handler is shown like any other extension error.
 		reportStartupErrors: true,

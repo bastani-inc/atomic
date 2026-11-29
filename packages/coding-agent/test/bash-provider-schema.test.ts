@@ -107,7 +107,7 @@ const INVALID_SHELL_INPUTS: Record<string, unknown>[] = [
 	{ command: "true", wait: { kind: "background", budgetMs: 0 } },
 	{ command: "true", wait: { kind: "foreground", budgetMs: -1 } },
 	{ command: "true", wait: { kind: "foreground", budgetMs: Number.NaN } },
-	{ command: "true", wait: { kind: "foreground", budgetMs: "100" } },
+	{ command: "true", wait: { kind: "foreground", budgetMs: "1e2" } },
 	{ command: "true", wait: { kind: "foreground", extra: null } },
 	{ command: "true", extra: null },
 	{ action: "wait", id: "task-1", timeout: 60 },
@@ -115,7 +115,7 @@ const INVALID_SHELL_INPUTS: Record<string, unknown>[] = [
 	{ action: "wait", id: "task-1", extra: null },
 	{ action: "wait", id: "task-1", budgetMs: -1 },
 	{ action: "wait", id: "task-1", budgetMs: Number.NaN },
-	{ action: "wait", id: "task-1", budgetMs: "100" },
+	{ action: "wait", id: "task-1", budgetMs: "1e2" },
 	{ command: {} },
 ];
 

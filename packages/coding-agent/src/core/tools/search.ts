@@ -5,7 +5,7 @@ import { type Static, Type } from "@bastani/atomic-ai/utils/typebox/index";
 import { Text } from "@bastani/atomic-tui";
 import { isPathInside } from "../../utils/path-inside.ts";
 import { experimentalToolSamplingProperty } from "../experimental.ts";
-import type { ExtensionContext, ToolDefinition, ToolRenderResultOptions } from "../extensions/types.ts";
+import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import { withBuiltinToolBlockRenderers } from "./builtin-renderers.js";
 import { literalPathLike, normalizePathLikeInput, splitPathLikeGlob } from "./glob-path-utils.ts";
 import { createGrepToolDefinition, type GrepToolOptions } from "./grep.ts";
@@ -15,10 +15,8 @@ import {
 	type HistoryTaskRegistry,
 	type HistoryWaitInput,
 	historyWaitActionProperties,
-	historyWaitSchema,
 	namesHistoryUrl,
 	prepareHistoryAwareInput,
-	validateHistoryWait,
 	waitForHistoryTask,
 } from "./history-tasks.ts";
 import { pathExists, resolveToCwdAsync } from "./path-utils.ts";
@@ -40,7 +38,7 @@ import { buildSearchDetails, type SearchToolDetails } from "./search-details.ts"
 import { filterSearchOutputByLineRange, type SearchLineRange, splitLineRangeSelector } from "./search-line-ranges.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, formatSize, truncateHead } from "./truncate.ts";
-import { isPlainObject } from "./wait-args.js";
+import { isPlainObject, observationWaitSchema } from "./wait-args.js";
 
 export type { SearchToolDetails } from "./search-details.ts";
 
@@ -77,12 +75,16 @@ const searchBaseSchema = Type.Object(
 				Type.Null(),
 			]),
 		),
-		wait: Type.Optional(historyWaitSchema),
+		wait: Type.Optional({
+			...observationWaitSchema,
+			description: `For history:// calls. ${observationWaitSchema.description}`,
+		}),
 	},
 	{ additionalProperties: false },
 );
 type SearchCallInput = Static<typeof searchBaseSchema> & { action?: never; id?: never; budgetMs?: never };
-const searchSchema = Type.Unsafe<SearchCallInput | (HistoryWaitInput & Partial<Record<keyof SearchCallInput, never>>)>({
+type SearchWaitInput = HistoryWaitInput & Partial<Record<keyof Static<typeof searchBaseSchema>, never>>;
+const searchSchema = Type.Unsafe<SearchCallInput | SearchWaitInput>({
 	...searchBaseSchema,
 	properties: { ...searchBaseSchema.properties, ...historyWaitActionProperties },
 	required: [],
@@ -977,18 +979,17 @@ export function createSearchToolDefinition(
 			if (!isPlainObject(input))
 				throw new Error("Invalid search call: pattern is required; id and budgetMs require action wait");
 			if (input.action !== undefined)
-				return asSearchResult(await waitForHistoryTask(options?.historyTasks?.(), input, "search", signal));
-			const { wait, ...params } = input as SearchCallInput;
+				return asSearchResult(await waitForHistoryTask(options?.historyTasks?.(), input, signal));
+			const { wait, ...params } = input;
 			if (typeof params.pattern !== "string")
 				throw new Error("Invalid search call: pattern is required; id and budgetMs require action wait");
-			const policy = validateHistoryWait(wait);
 			const registry = namesHistoryUrl(params.paths) ? options?.historyTasks?.() : undefined;
 			if (!registry) return runSearch(toolCallId, params, signal, onUpdate, ctx);
 			return asSearchResult(
 				await registry.run({
 					kind: "search",
 					subject: `/${params.pattern}/ in ${typeof params.paths === "string" ? params.paths : (params.paths ?? []).join(", ")}`,
-					wait: policy,
+					wait,
 					signal,
 					run: (callSignal) => runSearch(toolCallId, params, callSignal, onUpdate, ctx),
 				}),
@@ -998,9 +999,6 @@ export function createSearchToolDefinition(
 			const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
 			text.setText(formatSearchCall(args, theme));
 			return text;
-		},
-		renderResult(result, options: ToolRenderResultOptions, theme, context) {
-			return grepDefinition.renderResult?.(result, options, theme, context) ?? new Text("", 0, 0);
 		},
 	});
 }

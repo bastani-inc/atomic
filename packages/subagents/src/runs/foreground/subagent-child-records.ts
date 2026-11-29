@@ -3,6 +3,7 @@ import {
 	type DetachedToolResult,
 	type ExtensionAPI,
 	type ExtensionContext,
+	reportDebugAsync,
 	type SessionEntry,
 	sliceHead,
 	type TaskElapsedSpan,
@@ -37,7 +38,7 @@ import {
 	unsavedSubagentChildRecordsOf,
 } from "./subagent-child-card-state.js";
 
-import { subagentChildOwnerWriter } from "./subagent-child-owner.js";
+import { subagentChildOwnerWriter, subagentChildOwnerWriterSealed } from "./subagent-child-owner.js";
 
 export { isSubagentChildRecord, SUBAGENT_CHILD_RECORD_TYPE, SUBAGENT_CHILD_RELEASED_STATUS };
 
@@ -513,10 +514,28 @@ interface ChildRecordFailureNotice {
 	readonly hint: string;
 }
 
+function logRecordAfterClose(
+	ownerSessionId: string,
+	fields: Pick<ReleasedChildError["fields"], "childId" | "state" | "terminalStatus">,
+): void {
+	void reportDebugAsync("storage", "subagent-child-record-after-close", {
+		ownerSessionId,
+		childId: fields.childId,
+		state: fields.state,
+		terminalStatus: fields.terminalStatus,
+	});
+}
+
 /** Record one owner-scoped notice without retaining the error or its cause. */
 export function observeChildRecordFailure(ownerSessionId: string, error: ReleasedChildError): void {
-	subagentChildRecordFailures.count += 1;
 	const { code, fields, cause } = error;
+	// The owner drains settlement writes before sealing. A callback after that fence can't save through this owner;
+	// don't make the quit noisy or leave a stale failure notice for the session's next open.
+	if (code === "record-append-failed" && cause instanceof Error && "code" in cause && cause.code === "SessionClosed") {
+		logRecordAfterClose(ownerSessionId, fields);
+		return;
+	}
+	subagentChildRecordFailures.count += 1;
 	lastFailure = {
 		code,
 		fields,
@@ -597,6 +616,12 @@ async function appendObserved(atomic: Pick<ExtensionAPI, "appendEntry">, record:
  */
 /** Settles once `record` is appended: `true`, or `false` when appending it failed, which is reported as a failure. */
 function appendInOrder(atomic: Pick<ExtensionAPI, "appendEntry">, record: SubagentChildRecord): Promise<boolean> {
+	// Do not project an observation that is already too late to save. Otherwise the next open can merge its
+	// unsaved fields into a newer record and write them back with the reopened owner's authority.
+	if (subagentChildOwnerWriterSealed(atomic)) {
+		logRecordAfterClose(record.owner.sessionId, record);
+		return Promise.resolve(false);
+	}
 	const full = observeSubagentChildRecord(record);
 	pendingSubagentChildWrites.add(full);
 	return inOrder(full.owner.sessionId, () => appendObserved(atomic, full)).then(

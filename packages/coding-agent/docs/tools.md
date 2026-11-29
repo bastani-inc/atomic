@@ -85,7 +85,7 @@ It supports two mutually exclusive call modes:
 { "action": "wait", "id": "history-3", "budgetMs": 15000 }
 ```
 
-On a `history://` read, omitting `wait` (or passing `wait: { kind: "foreground" }` without `budgetMs`) waits up to 10 seconds before continuing in the background and returning a `history-N` task ID. Pass `wait: { kind: "background" }` to return a task ID immediately, or `wait: { kind: "foreground", budgetMs }` to wait up to `budgetMs` milliseconds (`budgetMs` inside `wait` is valid only with `kind: "foreground"`). Passing `null` for optional fields works the same as omitting them.
+When you read a past session, leaving out `wait` or using `wait: { kind: "foreground" }` waits up to 10 seconds by default. If the read takes longer, it keeps running and gives you a task ID. Use `wait: { kind: "background" }` to get a task ID right away, or `wait: { budgetMs: 5000 }` to wait up to five seconds. You can also write the time as `"5000"`. Passing `null` for optional fields is the same as leaving them out.
 
 <Note>
 Background `history-N` tasks are process-local: unlike shell tasks, they do not appear in `/tasks`, and they are cancelled without a completion notice if the session closes or `/reload` runs. See [Slow history searches](/sessions#slow-history-searches) and [Background tasks](/background-tasks).

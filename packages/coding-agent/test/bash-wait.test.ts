@@ -26,6 +26,7 @@ test("bash exposes a provider-friendly wait object and forwards observation inde
 		{ kind: "background", budgetMs: null },
 		{ kind: "foreground", budgetMs: null },
 		{ kind: "foreground", budgetMs: 0 },
+		{ budgetMs: "50" },
 	]) {
 		await tool.execute(
 			"wait",
@@ -42,6 +43,7 @@ test("bash exposes a provider-friendly wait object and forwards observation inde
 		{ kind: "background" },
 		{ kind: "foreground" },
 		{ kind: "foreground", budgetMs: 0 },
+		{ kind: "foreground", budgetMs: 50 },
 	]);
 });
 
@@ -71,7 +73,7 @@ test("malformed wait is rejected before hooks or operations", async () => {
 		{ kind: "foreground", budgetMs: -1 },
 		{ kind: "foreground", budgetMs: Infinity },
 		{ kind: "foreground", budgetMs: Number.NaN },
-		{ kind: "foreground", budgetMs: "1" },
+		{ kind: "foreground", budgetMs: "1ms" },
 		{ kind: "foreground", ignore: true },
 		{ kind: "foreground", ignore: null },
 	]) {

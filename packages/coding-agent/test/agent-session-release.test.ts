@@ -833,6 +833,43 @@ describe("release and idle release details (#4326)", () => {
 		assert.equal(armedIdleSessionCount(), 0);
 	});
 
+	test("a turn does not stop idle release for a different session with the same saved ID (#4326)", async () => {
+		const time = manualClock();
+		const dispatcher = new AgentWakeDispatcher({ clock: time.clock });
+		const first = await createHarness({
+			sessionManager: await SessionManager.create(new MemorySessionStore(), process.cwd(), { id: "shared" }),
+		});
+		cleanups.push(() => first.cleanup());
+		const second = await createHarness({
+			sessionManager: await SessionManager.create(new MemorySessionStore(), process.cwd(), { id: "shared" }),
+		});
+		cleanups.push(() => second.cleanup());
+		enableReleaseWhenIdle(internal(first.session), { afterMs: 100 }, dispatcher);
+		enableReleaseWhenIdle(internal(second.session), { afterMs: 100 }, dispatcher);
+
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		first.setResponses([
+			async () => {
+				started.resolve();
+				await finish.promise;
+				return fauxAssistantMessage("done");
+			},
+		]);
+		const turn = first.session.prompt("work");
+		try {
+			await Promise.race([started.promise, turn.then(() => assert.fail("the turn did not start"))]);
+			await time.advance(100);
+			assert.equal(first.eventsOfType("session_released").length, 0, "the busy session stays open");
+			assert.equal(second.eventsOfType("session_released").length, 1, "the idle session releases on time");
+		} finally {
+			finish.resolve();
+			await turn;
+		}
+		await time.advance(100);
+		assert.equal(first.eventsOfType("session_released").length, 1);
+	});
+
 	test("closing one live instance of a stored session leaves another instance's idle release armed", async () => {
 		const time = manualClock();
 		const dispatcher = new AgentWakeDispatcher({ clock: time.clock });

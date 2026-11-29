@@ -131,10 +131,7 @@ interface ArmedSession {
 const armedSessions = new Map<string, ArmedSession>();
 const armedBySession = new WeakMap<AgentSession, ArmedSession>();
 const handledDispatchers = new WeakSet<AgentWakeDispatcher>();
-
-function idleWakeKey(session: AgentSession): string {
-	return `${IDLE_RELEASE_NAMESPACE}:${session.sessionManager.getSessionId()}`;
-}
+let nextIdleWakeId = 0;
 
 async function releaseIdleSession(wakeKey: string): Promise<void> {
 	const armed = armedSessions.get(wakeKey);
@@ -165,7 +162,8 @@ export function enableReleaseWhenIdle(
 		handledDispatchers.add(dispatcher);
 	}
 	disarmIdleRelease(session);
-	const wakeKey = idleWakeKey(session);
+	// The timer belongs to this arming, not to a saved ID another live session may also use.
+	const wakeKey = `${IDLE_RELEASE_NAMESPACE}:${++nextIdleWakeId}`;
 	const arm = () => dispatcher.schedule(wakeKey, { id: IDLE_RELEASE_WAKE_ID, kind: "timer" }, policy.afterMs);
 	const unsubscribe = session.subscribe((event) => {
 		if (event.type === "agent_start") dispatcher.cancel(wakeKey, IDLE_RELEASE_WAKE_ID);
@@ -183,7 +181,6 @@ export function disarmIdleRelease(session: AgentSession): void {
 	if (armed === undefined) return;
 	armedBySession.delete(session);
 	armed.unsubscribe();
-	if (armedSessions.get(armed.wakeKey) !== armed) return;
 	armedSessions.delete(armed.wakeKey);
 	armed.dispatcher.cancel(armed.wakeKey, IDLE_RELEASE_WAKE_ID);
 }

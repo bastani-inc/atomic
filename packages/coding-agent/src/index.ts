@@ -227,6 +227,14 @@ export {
 } from "./core/tasks/task-view-source.js";
 export { formatReadLineRange, formatToolCallWithArgs } from "./core/tools/render-utils.ts";
 export {
+	normalizeWaitActionBudget,
+	normalizeWaitPolicy,
+	observationWaitSchema,
+	prepareObservationWait,
+	prepareWaitActionBudget,
+	waitBudgetSchema,
+} from "./core/tools/wait-args.js";
+export {
 	createTranscript,
 	type Transcript,
 	type TranscriptOptions,
