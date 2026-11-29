@@ -2,13 +2,7 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- Intercom messages, subagent wake notices, and resume results now show short previews. When a message, notice, or tool result leaves something out, press `Ctrl+O` or your own expand shortcut to see the rest.
-- Thinking-drop notices no longer repeat after resuming a session with broken history links.
-- Intercom no longer repeats SQLite setup when sessions finish setting up the same database after it ([#6886](https://github.com/bastani-inc/atomic/issues/6886)).
-
-## [0.10.20-alpha.2] - 2026-11-28
+## [0.10.20-alpha.2] - 2026-11-29
 
 Atomic makes sessions safer to open, import, and restore, and gives apps and scripts a way to show progress while they wait.
 
@@ -23,6 +17,12 @@ Atomic makes sessions safer to open, import, and restore, and gives apps and scr
 
 - **See how to scroll in `/usage`.** The footer always shows the arrow-key hint, even when the list fits on screen ([#6881](https://github.com/bastani-inc/atomic/pull/6881)).
 
+**Reading the conversation**
+
+- **See the rest of long messages and notices.** Intercom messages, subagent wake notices and resume results show a short preview. When something is left out, press `Ctrl+O` or your own expand shortcut to see it all ([#6890](https://github.com/bastani-inc/atomic/pull/6890)).
+- **No repeated thinking-drop notices.** Resuming a session with broken history links no longer shows the same notice twice ([#6888](https://github.com/bastani-inc/atomic/pull/6888)).
+- **Less setup work on Windows.** Opening a session no longer redoes Intercom's database setup after another session finished setting up the same database ([#6886](https://github.com/bastani-inc/atomic/issues/6886), [#6889](https://github.com/bastani-inc/atomic/pull/6889)).
+
 ### Added
 
 - The SDK, RPC, and CLI JSON output report when a session is loading and when it finishes or fails ([#6877](https://github.com/bastani-inc/atomic/pull/6877)).
@@ -33,6 +33,9 @@ Atomic makes sessions safer to open, import, and restore, and gives apps and scr
 - Switching sessions now refuses to open a session that another Atomic process is using, without leaving your current session ([#6883](https://github.com/bastani-inc/atomic/pull/6883)).
 - Atomic automatically fixes broken history links and duplicate entry IDs when it writes or imports sessions, keeping the messages and reporting what changed. An entry whose earlier link is broken is placed after the entry recorded just before it, including when opening an older session without rewriting it. A repeated entry ID no longer disconnects the messages that followed its earlier occurrence ([#6878](https://github.com/bastani-inc/atomic/pull/6878)).
 - Restoring several optional checkouts at once no longer occasionally skips one ([#6884](https://github.com/bastani-inc/atomic/issues/6884), [#6885](https://github.com/bastani-inc/atomic/pull/6885)).
+- Intercom messages, subagent wake notices, and resume results now show short previews. When a message, notice, or tool result leaves something out, press `Ctrl+O` or your own expand shortcut to see the rest ([#6890](https://github.com/bastani-inc/atomic/pull/6890)).
+- Thinking-drop notices no longer repeat after resuming a session with broken history links ([#6888](https://github.com/bastani-inc/atomic/pull/6888)).
+- Intercom no longer repeats SQLite setup when sessions finish setting up the same database after it ([#6886](https://github.com/bastani-inc/atomic/issues/6886), [#6889](https://github.com/bastani-inc/atomic/pull/6889)).
 
 ## [0.10.20-alpha.1] - 2026-11-28
 
