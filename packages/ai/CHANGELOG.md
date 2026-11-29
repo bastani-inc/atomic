@@ -4,9 +4,11 @@ This package is Atomic's fork of `@earendil-works/pi-ai`, published as `@bastani
 
 ## [Unreleased]
 
+## [0.10.23-alpha.1] - 2026-11-29
+
 ### Added
 
-- GitHub Copilot: added the `github-copilot/microsoft-decision-1.1` (`typesafe-system-one`) and `github-copilot/gpt-6-luna-decisions` (`openai-decisions`) classifiers with OAuth and API-key support.
+- GitHub Copilot: added the `github-copilot/microsoft-decision-1.1` (`typesafe-system-one`) and `github-copilot/gpt-6-luna-decisions` (`openai-decisions`) classifiers with OAuth and API-key support ([#6912](https://github.com/bastani-inc/atomic/pull/6912)).
 
 ## [0.10.20] - 2026-11-29
 
