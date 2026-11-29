@@ -86,7 +86,7 @@ export async function readProcessCreationTime(pid: number): Promise<string | und
  * there is no native reader to ask (other platforms, or a native module without it). Never starts a process.
  */
 export function nativeProcessCreationTime(pid: number): string | null | undefined {
-	if (process.platform !== "win32") return undefined;
+	if (!NATIVE_WINDOWS_HOST || process.platform !== "win32") return undefined;
 	const native = nativeCreationTime();
 	return native === null ? undefined : (nativeCreation(native, pid) ?? null);
 }

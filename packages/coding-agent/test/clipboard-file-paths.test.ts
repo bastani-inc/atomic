@@ -28,7 +28,7 @@ test("reads copied file paths on macOS through AppKit", async () => {
 		"/tmp/My Photos/photo.png",
 		"/tmp/notes.txt",
 	]);
-	assert.equal(execFile.mock.calls[0]?.[0], "osascript");
+	assert.equal(execFile.mock.calls[0]?.[0], process.platform === "darwin" ? "/usr/bin/osascript" : "osascript");
 	assert.deepEqual(execFile.mock.calls[0]?.[1].slice(0, 2), ["-l", "JavaScript"]);
 });
 

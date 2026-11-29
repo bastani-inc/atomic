@@ -1,4 +1,5 @@
 import { type ChildProcessWithoutNullStreams, spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
@@ -325,7 +326,8 @@ it.skipIf(!tmuxAvailable)(
 			path.join(extensions, "crash.ts"),
 			'export default function() { console.error("REVIEW_UNEXPECTED_ENGINE_EXIT"); process.exit(43); }',
 		);
-		const socket = path.join(home, "tmux.sock");
+		// tmux's socket path must fit even when macOS puts the fixture under a long temp directory.
+		const socket = `atomic-terminal-crash-${randomUUID()}`;
 		const config = path.join(home, "tmux.conf");
 		const modes = path.join(home, "terminal-modes.txt");
 		fs.writeFileSync(config, "set -g remain-on-exit on\n");
@@ -348,7 +350,7 @@ it.skipIf(!tmuxAvailable)(
 			`; status=$?; stty -a > ${quote(modes)}; echo REVIEW_STATUS=$status; exit "$status"`,
 		].join(" ");
 		const tmux = (...args: string[]) => {
-			const result = spawnSync("tmux", ["-S", socket, "-f", config, ...args], {
+			const result = spawnSync("tmux", ["-L", socket, "-f", config, ...args], {
 				encoding: "utf8",
 				timeout: TMUX_COMMAND_TIMEOUT_MS,
 			});
@@ -372,7 +374,7 @@ it.skipIf(!tmuxAvailable)(
 			expect(terminalModes).toMatch(/\sicanon(?:\s|;)/);
 			expect(terminalModes).toMatch(/\secho(?:\s|;)/);
 		} finally {
-			spawnSync("tmux", ["-S", socket, "kill-server"], { timeout: TMUX_COMMAND_TIMEOUT_MS });
+			spawnSync("tmux", ["-L", socket, "kill-server"], { timeout: TMUX_COMMAND_TIMEOUT_MS });
 		}
 	},
 	BUNDLED_CLI_TEST_TIMEOUT_MS,
