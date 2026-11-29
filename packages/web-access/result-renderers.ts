@@ -3,8 +3,8 @@ import {
 	TOOL_BLOCK_LIMITS,
 	type ToolDefinition,
 	terminalDisplayText,
-	toolBlockExpandHint,
 } from "@bastani/atomic";
+import * as atomicHost from "@bastani/atomic";
 import { Text } from "@bastani/atomic-tui";
 
 type ToolResultRenderer = NonNullable<ToolDefinition["renderResult"]>;
@@ -176,7 +176,7 @@ function parseSources(
 }
 
 function summaryWithDisclosure(summary: string, hidden: boolean): string {
-	const hint = hidden ? toolBlockExpandHint() : "";
+	const hint = hidden ? atomicHost.toolBlockExpandHint?.() : undefined;
 	return hint ? `${summary} ${hint}` : summary;
 }
 

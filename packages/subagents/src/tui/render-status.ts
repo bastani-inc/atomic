@@ -1,4 +1,5 @@
-import { TASK_MARKS, type TaskMark, toolBlockExpandHint } from "@bastani/atomic";
+import * as atomicHost from "@bastani/atomic";
+import { keyHintIfBound, TASK_MARKS, type TaskMark } from "@bastani/atomic";
 import { type Component, stripTerminalSequences, Text, truncateToWidth, visibleWidth } from "@bastani/atomic-tui";
 import { formatModelThinking } from "../shared/formatters.js";
 import type { SubagentStatusGroup } from "../shared/types.js";
@@ -75,7 +76,10 @@ function statusLines(groups: SubagentStatusGroup[], expanded: boolean, theme: Th
 	}
 	if (!lines.length) lines.push(theme.fg("muted", "No subagents"));
 	if (shown < total) lines.push(theme.fg("muted", `… ${total - shown} more agents`));
-	const hint = !expanded && (total > 0 || groups.length > 1) ? toolBlockExpandHint() : "";
+	const hint =
+		!expanded && (total > 0 || groups.length > 1)
+			? (atomicHost.toolBlockExpandHint?.() ?? keyHintIfBound("app.tools.expand", "to expand"))
+			: "";
 	if (hint) lines.push(hint);
 	return lines;
 }

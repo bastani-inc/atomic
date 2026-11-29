@@ -3,13 +3,12 @@ import {
 	type Theme,
 	TOOL_BLOCK_LIMITS,
 	ToolBlock,
-	toolBlockExpandHint,
 	ToolBlockMarkdown,
-	toolBlockPreviewLine,
 	ToolBlockRecords,
 	type ToolDefinition,
 } from "@bastani/atomic";
-import { type Component, Text } from "@bastani/atomic-tui";
+import * as atomicHost from "@bastani/atomic";
+import { type Component, Text, truncateToWidth } from "@bastani/atomic-tui";
 import type { PatternRecipientOutcome } from "./send-pattern-targets.js";
 import { terminalSafeLabel, terminalSafeText } from "./ui/terminal-text.js";
 
@@ -154,7 +153,7 @@ function createCollapsibleMarkdownComponent(
 			const rendered = markdown.render(width);
 			const truncated = !expanded && rendered.length > TOOL_BLOCK_LIMITS.inbound + 1;
 			const bodyLines = truncated ? collapseToolBlockLines(rendered, TOOL_BLOCK_LIMITS.inbound, false, false, width) : rendered;
-			const hint = !expanded && !truncated && hasMoreDetails ? toolBlockExpandHint() : "";
+			const hint = !expanded && !truncated && hasMoreDetails ? atomicHost.toolBlockExpandHint?.() : undefined;
 			const lines = heading ? [heading, ...bodyLines] : bodyLines;
 			return hint ? [...lines, hint] : lines;
 		},
@@ -165,7 +164,10 @@ function previewRecord(text: string, hasDetails: boolean): Component {
 	return {
 		invalidate() {},
 		render(width) {
-			return [toolBlockPreviewLine(text, width, hasDetails)];
+			return [
+				atomicHost.toolBlockPreviewLine?.(text, width, hasDetails) ??
+					truncateToWidth(text.split("\n", 1)[0] ?? "", width, "…"),
+			];
 		},
 	};
 }

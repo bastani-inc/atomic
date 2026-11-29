@@ -1,3 +1,4 @@
+import * as atomicHost from "@bastani/atomic";
 import {
 	builtinToolBlockPresentation,
 	clickableKeyTextHint,
@@ -21,8 +22,6 @@ import {
 	type ToolBlockStatus,
 	type ToolRenderContext,
 	type ToolRenderers,
-	toolBlockExpandHint,
-	toolBlockPreviewLine,
 } from "@bastani/atomic";
 import type { AgentToolResult } from "@bastani/atomic-agent-core";
 import type { Message } from "@bastani/atomic-ai/compat";
@@ -265,7 +264,8 @@ class OneLine implements Component {
 	render(width: number): string[] {
 		if (width < 1) return [];
 		const text = typeof this.text === "string" ? this.text : this.text();
-		return [this.hasHiddenDetails ? toolBlockPreviewLine(text, width, true) : truncateToWidth(text, width, "…")];
+		const preview = this.hasHiddenDetails ? atomicHost.toolBlockPreviewLine?.(text, width, true) : undefined;
+		return [preview ?? truncateToWidth(text, width, "…")];
 	}
 }
 
@@ -1348,7 +1348,7 @@ export function renderSubagentToolResult(
 		});
 		if (runControl.message && options.expanded) lines.push(theme.fg("muted", displayText(runControl.message)));
 		if (!options.expanded && (runControl.message || runControl.children.some((child) => child.taskId))) {
-			const hint = toolBlockExpandHint();
+			const hint = atomicHost.toolBlockExpandHint?.();
 			if (hint) lines.push(hint);
 		}
 		return new Text(lines.join("\n"), 0, 0);
@@ -1375,7 +1375,7 @@ export function renderSubagentToolResult(
 			];
 		});
 		if (!options.expanded && lines.length > 0) {
-			const hint = toolBlockExpandHint();
+			const hint = atomicHost.toolBlockExpandHint?.();
 			if (hint) lines.push(hint);
 		}
 		return new Text(lines.join("\n"), 0, 0);
