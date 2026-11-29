@@ -388,6 +388,8 @@ export interface SessionResume {
 	readonly lastEntryId: string | null;
 	readonly epoch: string;
 	readonly leafId: string | null;
+	/** The recorded history contains a parent link that cannot be followed. */
+	readonly damagedHistoryLinks?: true;
 	readonly compaction?: SessionCompactionPoint;
 	readonly branch: readonly SessionStoredEntry[];
 	readonly state: readonly SessionStateEntry[];

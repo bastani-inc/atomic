@@ -10,6 +10,7 @@ import type { SessionEntry } from "./session-manager-types.ts";
 import { TOOL_OUTPUT_ENTRY_TYPE } from "./session-tool-output.ts";
 import { SessionConflictError } from "./storage/session/errors.js";
 import { historyChunks, historyPages, type SessionHistorySource } from "./storage/session/history-pages.js";
+import { parentIdInEarlierRows } from "./storage/session/parent-links.js";
 import { isExtensionCustomState } from "./storage/session/session-resume.js";
 import type { OversizedSessionEntry } from "./storage/session/types.js";
 import { TOOL_DEACTIVATION_ENTRY_TYPE } from "./tool-deactivation.ts";
@@ -129,7 +130,7 @@ export async function includeNamedForkOutputs(
 					wanted.delete(links.hash);
 				}
 			}
-			if (ancestor) next = links.parentId ?? null;
+			if (ancestor) next = parentIdInEarlierRows(links);
 			if (!wanted.size || (!next && scope === "branch")) break search;
 		}
 	}

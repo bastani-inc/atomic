@@ -76,6 +76,7 @@ import {
 	upgradeLegacySessionHeader,
 } from "./legacy-format.js";
 import { summarizeLegacySession } from "./legacy-session-summary.js";
+import { LaterSessionParents } from "./parent-links.js";
 import {
 	branchRanges,
 	childCatalogCut,
@@ -2897,6 +2898,7 @@ export class JsonlSessionStore implements SessionStore {
 		const catalog: Array<readonly [number, ForkCatalogType]> = [];
 		const fork = (): JsonlForkIndex => ({ labels: [...activeLabels.values()], catalog });
 		const ids = new Map<string, number>();
+		const unresolvedParents = new LaterSessionParents();
 		let batch: SessionEntry[] = [],
 			batchBytes = 0,
 			extraToolCalls = 0;
@@ -2909,7 +2911,7 @@ export class JsonlSessionStore implements SessionStore {
 					else activeLabels.delete(entry.targetId);
 				} else if (isForkCatalogType(entry.type)) catalog.push([seq, entry.type]);
 			}
-			index = foldSessionResume(index, batch, (id) => ids.get(id), activeSeq);
+			index = foldSessionResume(index, batch, (id) => ids.get(id), activeSeq, unresolvedParents);
 			if (extraToolCalls) index = withToolCalls(index, extraToolCalls);
 			batch = [];
 			batchBytes = 0;
@@ -2944,6 +2946,8 @@ export class JsonlSessionStore implements SessionStore {
 		kept: FileHandle | undefined,
 		reportTorn = true,
 	): Promise<JsonlIndex | undefined> {
+		// A new row can turn a previously absent parent into a forward link.
+		if (!cached.index.damagedHistoryLinks && cached.index.jumps.some((jump) => jump[2] < 0)) return undefined;
 		const from = cached.size - cached.witness.length;
 		if (Number(stats.size) - from > SCAN_WINDOW_BYTES)
 			return this.streamCatchUp(path, cached, stats, kept, reportTorn);

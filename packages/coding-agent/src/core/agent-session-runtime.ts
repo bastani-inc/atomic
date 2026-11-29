@@ -834,10 +834,11 @@ export class AgentSessionRuntime {
 				if (selectedEntry.type !== "message" || selectedEntry.message.role !== "user") {
 					throw new SessionEntryError(entryId, "not-forkable");
 				}
-				targetLeafId = selectedEntry.parentId;
+				targetLeafId = await this.session.sessionManager.readParentId(selectedEntry);
 				selectedText = extractUserMessageText(selectedEntry.message.content);
 			}
 
+			this.assertOpen();
 			const previousSessionId = this.session.sessionId;
 			// The fork continues where the session works now: a resumed session's restored worktree, not the recorded
 			// checkout its header names, which may be missing on this machine (#4748).

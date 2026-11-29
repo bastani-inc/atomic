@@ -19,6 +19,7 @@ import type { StorageFailureCause } from "./storage/errors.js";
 import { SessionConflictError, SessionExistsError } from "./storage/session/errors.js";
 import { JsonlSessionStore } from "./storage/session/jsonl-session-store.js";
 import { isCurrentSessionHeader, type StoredSessionHeader } from "./storage/session/legacy-format.js";
+import { hasDamagedHistoryLinks, warnDamagedHistoryLinks } from "./storage/session/parent-links.js";
 import {
 	SESSION_FORMAT_VERSION,
 	type SessionRecordHeader,
@@ -349,5 +350,7 @@ export async function applySessionImport(plan: SessionImportPlan): Promise<Sessi
 		}
 		(planned.action === "add" ? report.added : report.updated).push(header.id);
 	}
+	for (const { session } of plan.sessions)
+		if (hasDamagedHistoryLinks(session.entries)) warnDamagedHistoryLinks(session.header.id);
 	return report;
 }

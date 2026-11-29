@@ -6,6 +6,7 @@ import {
 	legacyCompletionTarget,
 	resolvesCompletionHeader,
 } from "../../tasks/reopened-completion.js";
+import { parentIdInEarlierRows } from "./parent-links.js";
 import {
 	branchRanges,
 	completionIdOf,
@@ -197,7 +198,7 @@ export async function locateFork(
 			if (m.id === point?.boundary?.covered) covered = m.seq;
 			if (m.boundary && !point) point = m;
 			previous = m.seq;
-			next = m.parentId ?? null;
+			next = parentIdInEarlierRows(m);
 		}
 		end = start - 1;
 	}

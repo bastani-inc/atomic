@@ -123,6 +123,12 @@ import { bindSessionFile, JsonlSessionStore, withForkFileWindow } from "./storag
 import { SessionKeyDigests } from "./storage/session/key-digests.js";
 import { MemorySessionStore, markPrivateMemorySessionStore } from "./storage/session/memory-session-store.js";
 import {
+	hasDamagedHistoryLinks,
+	isEarlierSessionEntry,
+	parentIdInEarlierRows,
+	warnDamagedHistoryLinks,
+} from "./storage/session/parent-links.js";
+import {
 	addEntryToHistoryTotals,
 	EMPTY_SESSION_HISTORY_TOTALS,
 	readSessionRange,
@@ -470,7 +476,8 @@ export class SessionManager {
 	/** Whether a retained row at this leaf differs between the transcript and model projections. */
 	private projectedEdits: { leafId: string | null; visible: boolean } | undefined;
 	private leafId: string | null = null;
-	private historyIndex = new SessionHistoryIndex();
+	private historyIndex = new SessionHistoryIndex(() => this.entrySeqs);
+	private warnedHistoryLinksFor: string | undefined;
 
 	private historyStartSeq = 1;
 	private answerWindowStart = 1;
@@ -548,6 +555,13 @@ export class SessionManager {
 	private restore(snapshot: SessionSnapshot, location?: string): void {
 		this.restoreHistory(snapshot.header, snapshot.entries, snapshot.lastSeq, location);
 		this.historyEpoch = snapshot.epoch;
+		if (hasDamagedHistoryLinks(snapshot.entries, this.entrySeqs)) this.warnHistoryLinks();
+	}
+
+	private warnHistoryLinks(): void {
+		if (this.warnedHistoryLinksFor === this.sessionId) return;
+		this.warnedHistoryLinksFor = this.sessionId;
+		warnDamagedHistoryLinks(this.sessionId);
 	}
 
 	private restoreOpened(opened: OpenedSession, location?: string): void {
@@ -609,6 +623,7 @@ export class SessionManager {
 			),
 		};
 		Object.assign(this.byId, { preferFullIds: !this.hasFullHistory() });
+		if (resume.damagedHistoryLinks) this.warnHistoryLinks();
 	}
 
 	private restoreHistory(
@@ -625,6 +640,7 @@ export class SessionManager {
 	): void {
 		this.childArchive = new ChildCatalog();
 		this.fileEntries = [{ type: "session", ...header }, ...entries];
+		if (this.sessionId !== header.id) this.warnedHistoryLinksFor = undefined;
 		this.sessionId = header.id;
 		this.lastSeq = lastSeq;
 		this.deletedFromStore = false;
@@ -1166,7 +1182,7 @@ export class SessionManager {
 	}
 
 	private _buildIndex(): void {
-		this.historyIndex = new SessionHistoryIndex();
+		this.historyIndex = new SessionHistoryIndex(() => this.entrySeqs);
 		validateSessionFileEntries(this.fileEntries, this.sessionFile ?? "in-memory session");
 		const index = buildSessionIndex(this.fileEntries);
 		this.byId = index.byId;
@@ -2292,6 +2308,14 @@ export class SessionManager {
 		return entry;
 	}
 
+	/** @internal The effective parent for a "before this entry" navigation or fork, even off the held branch. */
+	async readParentId(entry: SessionEntry): Promise<string | null> {
+		const parentId = parentIdInEarlierRows(entry);
+		if (parentId === null) return null;
+		const [parent, child] = await Promise.all([this.findEntrySeq(parentId), this.findEntrySeq(entry.id)]);
+		return child !== undefined && isEarlierSessionEntry(parent, child) ? parentId : null;
+	}
+
 	getLeafId(): string | null {
 		return this.leafId;
 	}
@@ -2307,8 +2331,13 @@ export class SessionManager {
 	/** Get all direct children of an entry. Like `getTree()`, omits recorded leaf moves. */
 	getChildren(parentId: string): SessionEntry[] {
 		const children: SessionEntry[] = [];
+		const parentSeq = this.entrySeqs.get(parentId);
 		for (const entry of this.byId.values()) {
-			if (entry.parentId === parentId && !isLeafMoveEntry(entry)) {
+			if (
+				entry.parentId === parentId &&
+				isEarlierSessionEntry(parentSeq, this.entrySeqs.get(entry.id)!) &&
+				!isLeafMoveEntry(entry)
+			) {
 				children.push(entry);
 			}
 		}
@@ -2346,7 +2375,7 @@ export class SessionManager {
 		const leafId = fromId ?? this.leafId;
 		return leafId === this.leafId
 			? this.historyIndex.branch(leafId, this.byId, this.branchLinks).slice()
-			: getBranchPath(leafId, this.byId, this.branchLinks);
+			: getBranchPath(leafId, this.byId, this.branchLinks, this.entrySeqs);
 	}
 
 	/** Return the active branch entries after applying the latest compaction boundary. */
@@ -3187,8 +3216,11 @@ export class SessionManager {
 		if (!header) throw new Error("Session header is missing");
 		const links = this.branchLinks;
 		const path = this.getBranch().map((entry) => {
+			const rawParent = entry.parentId === null ? undefined : this.entrySeqs.get(entry.parentId);
+			if (rawParent !== undefined && !isEarlierSessionEntry(rawParent, this.entrySeqs.get(entry.id)!))
+				return { ...entry, parentId: null };
 			const parent = links?.get(entry.id);
-			return parent && !this.byId.has(entry.parentId ?? "") ? { ...entry, parentId: parent } : entry;
+			return parent && rawParent === undefined ? { ...entry, parentId: parent } : entry;
 		});
 		return SessionManager.inMemory(cwd, undefined, [header, ...path]);
 	}

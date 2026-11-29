@@ -26,6 +26,7 @@ import {
 	type SessionHeader,
 	type SessionManager,
 } from "./session-manager.ts";
+import { getBranchPath } from "./session-manager-history.ts";
 import { inlineToolOutput, withoutCarriedToolOutput } from "./session-tool-output.ts";
 import { sessionSnapshotBlobs, snapshotBlobInliner } from "./session-worktree-snapshots.ts";
 import { attachCleanupCause } from "./storage/cleanup.js";
@@ -331,16 +332,16 @@ function capturedBranch(sessionManager: SessionManager, store: SessionStore, con
 	// The window the manager holds ends the branch: its line of descent is read from memory, only what precedes it from
 	// the store. Every ancestor of an entry was stored before it, so the stored ancestry before the window is the part
 	// of the branch below the window's first sequence.
-	const descent: SessionEntry[] = [];
-	const seqOf = new Map([...cut.held].map(([seq, entry]) => [entry.id, seq]));
-	for (let seq = leafSeq; seq !== undefined; ) {
-		const entry = cut.held.get(seq)!;
-		descent.push(entry);
-		seq = entry.parentId === null ? undefined : seqOf.get(entry.parentId);
+	const entries = new Map<string, SessionEntry>();
+	const seqOf = new Map<string, number>();
+	for (const [seq, entry] of cut.held) {
+		entries.set(entry.id, entry);
+		seqOf.set(entry.id, seq);
 	}
-	descent.reverse();
+	const descent = getBranchPath(cut.leafId, entries, undefined, seqOf);
 	const first = descent[0];
-	const before = first === undefined || first.parentId === null ? 0 : seqOf.get(first.id)! - 1;
+	const before =
+		first === undefined || first.parentId === null || seqOf.has(first.parentId) ? 0 : seqOf.get(first.id)! - 1;
 	const primary = store.snapshotBlobs;
 	const session = sessionSnapshots(cut);
 	const seen = new Map<string, WorktreeSnapshot>();

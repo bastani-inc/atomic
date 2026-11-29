@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AssistantMessage, ToolCall } from "@bastani/atomic-ai/compat";
 import type { SessionEntry, SessionManager } from "../session-manager.ts";
+import { sessionParent } from "../storage/session/parent-links.js";
 import type { captureHtmlHistory } from "./session-data.js";
 
 /** Entry addresses, not provider call IDs: separate turns and fork receipts may reuse those IDs. */
@@ -60,14 +61,14 @@ interface CardLookup<N extends Address> {
 	getEntryCount(): number;
 }
 
-/** Resolve only bookkeeping ancestors, once each, including on forks or out-of-order recordings. */
+/** Resolve only bookkeeping ancestors, once each. */
 function previousTurns<N extends Address>(
-	sm: CardLookup<N>,
+	parentOf: (entry: N) => N | undefined,
 	marker: (entry: N) => boolean,
 ): (entry: N) => N | undefined {
 	let markers: Map<string, N | undefined> | undefined;
 	return (entry) => {
-		let parent = entry.parentId ? sm.getEntry(entry.parentId) : undefined;
+		let parent = parentOf(entry);
 		if (!parent || !marker(parent)) return parent;
 		markers ??= new Map();
 		const path: string[] = [];
@@ -77,39 +78,10 @@ function previousTurns<N extends Address>(
 				break;
 			}
 			path.push(parent.id);
-			markers.set(parent.id, undefined); // A cycle cannot prove a launch.
-			parent = parent.parentId ? sm.getEntry(parent.parentId) : undefined;
+			parent = parentOf(parent);
 		}
 		for (const id of path) markers.set(id, parent);
 		return parent;
-	};
-}
-
-/** The viewer stops at a missing or self parent, but a disconnected parent cycle has no selectable path. */
-function rootedLaunches<N extends Address>(sm: CardLookup<N>, entries: readonly N[]): (id: string) => boolean {
-	const checking = 1,
-		rooted = 2,
-		cyclic = 3;
-	let states: Uint8Array | undefined;
-	// Sequences in a fully opened session file are its one-based entry positions.
-	const parent = (seq: number) => {
-		const entry = entries[seq - 1];
-		return entry?.parentId && entry.parentId !== entry.id ? (sm.getEntrySeq(entry.parentId) ?? 0) : 0;
-	};
-	return (id) => {
-		const start = sm.getEntrySeq(id);
-		if (start === undefined) return false;
-		if (!parent(start)) return true;
-		// Check each candidate ancestor at most once. No unrelated calls or arguments are indexed.
-		states ??= new Uint8Array(entries.length + 1);
-		let seq = start;
-		while (seq && !states[seq]) {
-			states[seq] = checking;
-			seq = parent(seq);
-		}
-		const outcome = !seq || states[seq] === rooted ? rooted : cyclic;
-		for (seq = start; seq && states[seq] === checking; seq = parent(seq)) states[seq] = outcome;
-		return outcome === rooted;
 	};
 }
 
@@ -314,9 +286,14 @@ function cardsFor<N extends Address>(
 	launchOf: (entry: N) => Launch | null,
 ) {
 	if (sm.getEntryCount() !== entries.length) return; // A reused entry address cannot identify its own receipt.
-	const previousTurn = previousTurns(sm, marker);
+	const parentOf = (entry: N) =>
+		sessionParent(
+			entry,
+			(id) => sm.getEntry(id),
+			(id) => sm.getEntrySeq(id),
+		);
+	const previousTurn = previousTurns(parentOf, marker);
 	let calls: Map<N, Launch | null> | undefined;
-	let rooted: ReturnType<typeof rootedLaunches> | undefined;
 	let cards: SavedAgentCard[] | undefined;
 	for (const entry of entries) {
 		const receipt = readReceipt(entry);
@@ -333,8 +310,6 @@ function cardsFor<N extends Address>(
 		if (!call || call.id !== receipt.toolCallId) continue;
 		if (receipt.child && (receipt.child.agent !== call.arguments.agent || receipt.child.task !== call.arguments.task))
 			continue;
-		rooted ??= rootedLaunches(sm, entries);
-		if (!rooted(launch.id)) continue;
 		cards ??= [];
 		cards.push({ launch: launch.id, receipt: entry.id, answerBlock: receipt.answerBlock });
 	}
@@ -353,19 +328,21 @@ function cardsFor<N extends Address>(
 	const supported = new Set<string>();
 	const contradicted = new Set<string>();
 	for (const entry of entries) {
-		if (!entry.parentId || entry.parentId === entry.id || !tips.has(entry.parentId)) continue;
-		parents.add(entry.parentId);
+		const parent = parentOf(entry);
+		if (!parent || !tips.has(parent.id)) continue;
+		parents.add(parent.id);
 		if (marker(entry)) continue;
 		const outcomes = isToolResult(entry) ? contradicted : supported;
-		outcomes.add(entry.parentId);
+		outcomes.add(parent.id);
 	}
 	if (!contradicted.size) return cards;
 	for (const id of tips.keys()) if (!parents.has(id)) supported.add(id);
 	// A marker prefix is supported only if a complete continuation through *that prefix* is supported.
 	for (const outcomes of [supported, contradicted]) {
 		for (const id of outcomes) {
-			const parent = sm.getEntry(id)?.parentId;
-			if (parent && tips.has(parent)) outcomes.add(parent);
+			const entry = sm.getEntry(id);
+			const parent = entry && parentOf(entry);
+			if (parent && tips.has(parent.id)) outcomes.add(parent.id);
 		}
 	}
 	for (const [id, card] of tips) {
@@ -377,9 +354,10 @@ function cardsFor<N extends Address>(
 	// Register only the first entry that proves the card permanently on each such branch.
 	// A branch with a conflicting receipt never even schedules a card during navigation.
 	for (const entry of entries) {
-		if (!entry.parentId || !supported.has(entry.parentId) || !contradicted.has(entry.parentId)) continue;
+		const parent = parentOf(entry);
+		if (!parent || !supported.has(parent.id) || !contradicted.has(parent.id)) continue;
 		if (contradicted.has(entry.id) || isToolResult(entry)) continue;
-		tips.get(entry.parentId)!.branches!.push(entry.id);
+		tips.get(parent.id)!.branches!.push(entry.id);
 	}
 	const selected = cards.filter((card) => supported.has(card.receipt));
 	return selected.length ? selected : undefined;

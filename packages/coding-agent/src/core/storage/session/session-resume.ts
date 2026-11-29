@@ -9,6 +9,7 @@ import {
 } from "../../tasks/reopened-completion.js";
 import { SessionConflictError } from "./errors.js";
 import { SessionKeyDigests } from "./key-digests.js";
+import { isEarlierSessionEntry, LaterSessionParents, walkSessionParents } from "./parent-links.js";
 import type {
 	SessionBranchPageCut,
 	SessionBranchSpan,
@@ -57,6 +58,8 @@ export interface SnapshotHeads {
 export interface SessionResumeIndex {
 	readonly version: typeof RESUME_INDEX_VERSION;
 	readonly needsBranchRebuild?: boolean;
+	/** A self-link or a link to a later row, as distinct from an intentionally omitted parent. */
+	readonly damagedHistoryLinks?: boolean;
 	readonly epoch: string;
 	readonly latest: Readonly<Record<string, readonly number[]>>;
 	readonly fields: Readonly<Record<string, readonly (readonly [number, readonly string[]])[]>>;
@@ -703,18 +706,21 @@ export function foldSessionResume(
 	entries: readonly SessionEntry[],
 	seqOf: (id: string) => number | undefined = () => undefined,
 	activeSeq?: (seq: number) => boolean,
+	unresolvedParents = new LaterSessionParents(),
 ): SessionResumeIndex {
 	if (previous === undefined && activeSeq === undefined && entries.length > 0) {
 		const ids = new Map(entries.map((entry, i) => [entry.id, { entry, seq: i + 1 }]));
 		const last = entries.at(-1)!;
-		let leaf = last.type === "custom" && last.customType === LEAF_MOVE_TYPE ? last.parentId : last.id;
+		const entryOf = (id: string) => ids.get(id)?.entry;
+		const positionOf = (id: string) => ids.get(id)?.seq;
+		const leaf =
+			last.type === "custom" && last.customType === LEAF_MOVE_TYPE
+				? last.parentId === null || last.parentId === last.id
+					? undefined
+					: entryOf(last.parentId)
+				: last;
 		const active = new Set<number>();
-		while (leaf) {
-			const held = ids.get(leaf);
-			if (!held || active.has(held.seq)) break;
-			active.add(held.seq);
-			leaf = held.entry.parentId;
-		}
+		for (const entry of walkSessionParents(leaf, entryOf, positionOf)) active.add(positionOf(entry.id)!);
 		activeSeq = (seq) => active.has(seq);
 	}
 	const protocols = new ResumeProtocols(previous);
@@ -733,12 +739,16 @@ export function foldSessionResume(
 	// An index an earlier build saved does not list extension state, so extending it cannot either.
 	const extensionState = previous === undefined ? [] : previous.extensionState && [...previous.extensionState];
 	let needsBranchRebuild = previous?.needsBranchRebuild ?? false;
+	let damagedHistoryLinks = previous !== undefined && resumeHasDamagedHistoryLinks(previous);
 	const own = new Map<string, number>(lastId === null ? [] : [[lastId, seq]]);
 	const resolve = (id: string | null | undefined): number =>
 		typeof id === "string" ? (own.get(id) ?? seqOf(id) ?? -1) : -1;
 	for (const entry of entries) {
-		const parentSeq = entry.parentId === null ? 0 : resolve(entry.parentId);
 		seq++;
+		const resolvedParent = resolve(entry.parentId);
+		const parentSeq = entry.parentId === null ? 0 : isEarlierSessionEntry(resolvedParent, seq) ? resolvedParent : -1;
+		if (!damagedHistoryLinks && (resolvedParent >= seq || unresolvedParents.note(entry, parentSeq > 0)))
+			damagedHistoryLinks = true;
 		if (parentSeq !== seq - 1) {
 			if (previous !== undefined && activeSeq === undefined) needsBranchRebuild = true;
 			const last = jumps.at(-1);
@@ -781,6 +791,7 @@ export function foldSessionResume(
 	}
 	return {
 		version: RESUME_INDEX_VERSION,
+		damagedHistoryLinks,
 		...(needsBranchRebuild ? { needsBranchRebuild: true } : {}),
 		epoch: previous?.epoch ?? crypto.randomUUID(),
 		...protocols.serialize(),
@@ -832,6 +843,8 @@ export function isUpgradableSessionResumeIndex(value: unknown, lastSeq: number):
 	const index = value as Partial<UpgradableSessionResumeIndex>;
 	return (
 		index.version === UPGRADABLE_RESUME_INDEX_VERSION &&
+		Array.isArray(index.jumps) &&
+		index.jumps.every((jump) => jump?.[2] >= 0) &&
 		!index.needsBranchRebuild &&
 		typeof index.epoch === "string" &&
 		index.seq === lastSeq &&
@@ -942,6 +955,10 @@ export function sessionResumeUpgrade(previous: UpgradableSessionResumeIndex): {
 	};
 }
 
+function resumeHasDamagedHistoryLinks(index: SessionResumeIndex): boolean {
+	return index.damagedHistoryLinks ?? index.jumps.some(([child, , parent]) => parent >= child);
+}
+
 export function isSessionResumeIndex(value: unknown, lastSeq: number): value is SessionResumeIndex {
 	if (value === null || typeof value !== "object") return false;
 	const index = value as Partial<SessionResumeIndex>;
@@ -956,6 +973,8 @@ export function isSessionResumeIndex(value: unknown, lastSeq: number): value is 
 		index.seq === lastSeq &&
 		typeof index.leafSeq === "number" &&
 		Array.isArray(index.jumps) &&
+		// Old projections cannot distinguish a later parent from an absent one. Recheck ambiguous indexes once.
+		(typeof index.damagedHistoryLinks === "boolean" || index.jumps.every((jump) => jump?.[2] >= 0)) &&
 		Array.isArray(index.compactions) &&
 		Array.isArray(index.intents) &&
 		Array.isArray(index.acks) &&
@@ -1019,7 +1038,7 @@ export function transcriptBranchSpan(
 			newer = true;
 		}
 		const next = !jump ? 0 : high > jump[1] ? jump[1] : jump[2];
-		if (next >= high) break;
+		if (!isEarlierSessionEntry(next, high)) break;
 		high = next;
 	}
 	return candidate;
@@ -1042,7 +1061,7 @@ export function branchRanges(index: Pick<SessionResumeIndex, "jumps">, leafSeq: 
 			continue;
 		}
 		ranges.push([high, high]);
-		if (parentSeq >= high) break;
+		if (!isEarlierSessionEntry(parentSeq, high)) break;
 		high = parentSeq;
 	}
 	return ranges;
@@ -1538,6 +1557,7 @@ export function sessionResumeFrom(
 		lastEntryId: index.lastId,
 		epoch: index.epoch,
 		leafId,
+		...(resumeHasDamagedHistoryLinks(index) ? { damagedHistoryLinks: true } : {}),
 		...(boundary?.type === "compaction" && plan.compaction && leafId
 			? { compaction: { ...plan.compaction, entry: boundary, leafId, lastSeq: index.seq } }
 			: {}),

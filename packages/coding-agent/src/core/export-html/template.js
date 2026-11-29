@@ -32,10 +32,16 @@
       // DATA STRUCTURES
       // ============================================================
 
-      // Entry lookup by ID
+      // Normalize links in append order before any viewer walks the tree. A link to this entry,
+      // a later entry, or a missing entry makes this entry a root. Do not omit any history rows.
       const byId = new Map();
-      for (const entry of entries) {
-        byId.set(entry.id, entry);
+      {
+        const positions = new Map(entries.map((entry, index) => [entry.id, index]));
+        for (const [index, entry] of entries.entries()) {
+          const parent = positions.get(entry.parentId);
+          if (parent === undefined || parent >= index) entry.parentId = null;
+          byId.set(entry.id, entry);
+        }
       }
 
       // Tool call lookup (toolCallId -> {name, arguments})
@@ -112,17 +118,7 @@
        * Build set of entry IDs on path from root to target.
        */
       function buildActivePathIds(targetId) {
-        const ids = new Set();
-        let current = byId.get(targetId);
-        while (current) {
-          ids.add(current.id);
-          // Stop if no parent or self-referencing (root)
-          if (!current.parentId || current.parentId === current.id) {
-            break;
-          }
-          current = byId.get(current.parentId);
-        }
-        return ids;
+        return new Set(getPath(targetId).map(entry => entry.id));
       }
 
       /**
@@ -130,14 +126,8 @@
        */
       function getPath(targetId) {
         const path = [];
-        let current = byId.get(targetId);
-        while (current) {
+        for (let current = byId.get(targetId); current; current = byId.get(current.parentId)) {
           path.push(current);
-          // Stop if no parent or self-referencing (root)
-          if (!current.parentId || current.parentId === current.id) {
-            break;
-          }
-          current = byId.get(current.parentId);
         }
         return path.reverse();
       }
@@ -361,11 +351,8 @@
        * patch the prompt, so they render as updates instead of a full prompt.
        */
       function isLeadingSystemEntry(entry) {
-        let current = entry.parentId && entry.parentId !== entry.id ? byId.get(entry.parentId) : undefined;
-        while (current) {
+        for (let current = byId.get(entry.parentId); current; current = byId.get(current.parentId)) {
           if (carriesSystemState(current)) return false;
-          if (!current.parentId || current.parentId === current.id) break;
-          current = byId.get(current.parentId);
         }
         return true;
       }
