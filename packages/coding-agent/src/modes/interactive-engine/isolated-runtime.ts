@@ -220,6 +220,7 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 	private compactionHoldReported = false;
 	/** The engine prepares every resume of this session and builds its blueprints; this mirror only restores the same state. */
 	protected override resumeBlueprints: "build" | "skip" = "skip";
+	protected override sessionClaimMirror = true;
 	private readonly patchedSessions = new WeakSet<AgentSession>();
 	/** Only committed bytes, independent of host-local mutations. Never shared across engine session generations. */
 	private privateMirror?: {

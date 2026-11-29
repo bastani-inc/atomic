@@ -8,6 +8,7 @@ export interface BranchedSessionStateInput {
 	leafId: string;
 	cwd: string;
 	parentSessionId: string;
+	id?: string;
 	path: SessionEntry[];
 	/** A bounded new child copies opaque receipt records verbatim. */
 	preserveReceiptLinks?: boolean;
@@ -103,7 +104,7 @@ export function createBranchedSessionState(input: BranchedSessionStateInput): Br
 		pathWithoutLabels.push(copy);
 		pathParentId = entry.id;
 	}
-	const newSessionId = createSessionId();
+	const newSessionId = input.id ?? createSessionId();
 	const timestamp = new Date().toISOString();
 	const header: SessionHeader = createSessionHeader(
 		newSessionId,

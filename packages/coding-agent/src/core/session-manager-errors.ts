@@ -79,11 +79,11 @@ export class SessionOpenElsewhereError extends Error {
 	}
 }
 
-/** The exit code of `atomic --session`, `--resume` or `--continue` refused with a {@link SessionAlreadyOpenError} (#5135). */
+/** CLI exit status, also carried by SDK and RPC errors, when a session is already open (#5135). */
 export const SESSION_ALREADY_OPEN_EXIT_CODE = 75;
 
 /**
- * Resuming a session another live process on this machine holds is refused before anything is written or restored
+ * Opening a session held by another live process is refused before its history is changed or its checkout restored
  * (#5135). `pid` and `host` name the holder.
  */
 export class SessionAlreadyOpenError extends Error {

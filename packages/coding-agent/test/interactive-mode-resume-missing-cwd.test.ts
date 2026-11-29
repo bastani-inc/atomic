@@ -106,7 +106,7 @@ async function setup(options: {
 		firstRunNoticeVisible: false,
 		clearFirstRunOnboardingUi: vi.fn(),
 		sessionManager: current,
-		runtimeHost: { switchSession, takeResumeNotices: () => [] },
+		runtimeHost: { services: { agentDir: join(root, "agent") }, switchSession, takeResumeNotices: () => [] },
 		renderCurrentSessionState,
 		startSessionRecovery,
 		showStatus,

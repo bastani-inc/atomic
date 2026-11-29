@@ -434,39 +434,49 @@ test(
 	REAL_RPC_IDENTITY_TIMEOUT_MS,
 );
 
-test(
-	"RPC restart preserves an empty imported session ID and its persistent store",
-	async () => {
+test.each([
+	["empty", ""],
+	["path-like", "  session/雪  "],
+])(
+	"RPC restart preserves and claims a %s imported session ID and its persistent store (#5135)",
+	async (_kind, id) => {
 		const { cwd, directory } = fixture();
+		const env = { [ENV_AGENT_DIR]: join(cwd, "agent"), ATOMIC_OFFLINE: "1" };
 		const source = await JsonlSessionStore.open(join(cwd, "exports"));
-		const header = { id: "", version: 4 as const, createdAt: new Date().toISOString(), cwd };
+		const header = { id, version: 4 as const, createdAt: new Date().toISOString(), cwd };
 		await source.create(header, []);
 		const client = new RpcClient({
 			cwd,
 			cliPath: join(import.meta.dirname, "../src/cli.ts"),
-			env: { [ENV_AGENT_DIR]: join(cwd, "agent"), ATOMIC_OFFLINE: "1" },
+			env,
 			args: ["--session-dir", directory, "--import", source.locationFor(header), "--no-extensions"],
 		});
 		try {
 			await client.start();
 			const before = await client.getState();
-			assert.equal(before.sessionId, "");
+			assert.equal(before.sessionId, id);
 			assert.equal(typeof before.sessionLocation, "string");
 			await client.restart(before.sessionId);
 			const after = await client.getState();
-			assert.equal(after.sessionId, "");
+			assert.equal(after.sessionId, id);
 			assert.equal(after.sessionLocation, before.sessionLocation);
+			const refused = await runCliProcess(
+				["--mode", "rpc", "--session-dir", directory, "--session", id, "--no-extensions"],
+				{ cwd, env: { ...process.env, ...env } },
+			);
+			assert.equal(refused.code, 75, refused.stderr);
+			assert.ok(refused.stderr.includes(`Session ${id} is already open in process`), refused.stderr);
 			assert.deepEqual(
 				(await SessionManager.list(cwd, directory)).map((session) => session.id),
-				[""],
+				[id],
 			);
 			const forked = await createSessionManager(
-				parseArgs(["--fork", ""]),
+				parseArgs(["--fork", id]),
 				cwd,
 				directory,
 				SettingsManager.inMemory(),
 			);
-			assert.equal(forked.getHeader()?.parentSessionId, "");
+			assert.equal(forked.getHeader()?.parentSessionId, id);
 		} finally {
 			await client.stop();
 			await source.close();

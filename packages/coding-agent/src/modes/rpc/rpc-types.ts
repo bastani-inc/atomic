@@ -710,6 +710,10 @@ export type RpcErrorDetails =
 	  }
 	| { errorCode: "compaction_error"; errorDetails: SerializedCompactionError }
 	| { errorCode: "debug_error"; errorDetails: SerializedDebugError }
+	| {
+			errorCode: "session_already_open";
+			errorDetails: { sessionId: string; pid: number; host: string; exitCode: number };
+	  }
 	// A resume or import whose session's working directory is gone keeps its typed error, so the host can offer
 	// to continue or fork instead of reporting a failure
 	| { errorCode: "missing_session_cwd"; errorDetails: SerializedMissingSessionCwdError };

@@ -1371,13 +1371,18 @@ export class SessionManager {
 		return manager;
 	}
 
-	async importFromJsonl(inputPath: string, cwdOverride?: string): Promise<SessionManager> {
+	async importFromJsonl(
+		inputPath: string,
+		cwdOverride?: string,
+		beforeWrite?: (id: string) => Promise<void>,
+	): Promise<SessionManager> {
 		const source = await JsonlSessionStore.open(dirname(resolvePath(inputPath)), {
 			exactDirectory: true,
 			scanExisting: false,
 		});
 		try {
 			const loaded = await source.loadFile(inputPath);
+			await beforeWrite?.(loaded.header.id);
 			const { entries, blobs } = takeInlineToolOutput(loaded.entries, loaded.header.id);
 			assertSessionBlobStore(this.store, loaded.header.id, blobs.length);
 			const snapshot = {
@@ -2726,8 +2731,13 @@ export class SessionManager {
 	 * through `leafId`, with the settings kept from before the boundary, so its context is the branch's context (#5500).
 	 * A session opened at `leafId` with `history: "tail"` already holds exactly that, and nothing more is read.
 	 */
-	createBranchedSession(leafId: string, options?: { readonly history?: "tail" }): Promise<string | undefined> {
+	createBranchedSession(
+		leafId: string,
+		options?: { readonly history?: "tail"; readonly id?: string },
+	): Promise<string | undefined> {
 		return this.runMutation(async () => {
+			const id = options?.id ?? createSessionId();
+			assertValidSessionId(id);
 			if (options?.history !== undefined && options.history !== "tail")
 				throw new TypeError(
 					'createBranchedSession() accepts only history: "tail"; leave the option out to copy the whole branch.',
@@ -2738,6 +2748,10 @@ export class SessionManager {
 					leafId,
 					await this.forkWindow(await this.contextBranch(leafId), leafId, "branch", receipts),
 					receipts,
+					true,
+					undefined,
+					undefined,
+					id,
 				);
 			}
 			if (
@@ -2747,7 +2761,7 @@ export class SessionManager {
 				!this.store.readBranchSpan
 			) {
 				const index = buildSessionIndex(await this.legacyForkEntries());
-				return this.installFork(leafId, getBranchPath(leafId, index.byId), new Map(), false, index);
+				return this.installFork(leafId, getBranchPath(leafId, index.byId), new Map(), false, index, undefined, id);
 			}
 			const leaf = await this.findEntrySeq(leafId);
 			if (leaf === undefined) throw new SessionEntryError(leafId, "missing");
@@ -2761,9 +2775,7 @@ export class SessionManager {
 				this.labelsById,
 				this.labelTimestampsById,
 			);
-			const record = this.recordHeader(
-				createSessionHeader(createSessionId(), this.cwd, new Date().toISOString(), this.sessionId),
-			);
+			const record = this.recordHeader(createSessionHeader(id, this.cwd, new Date().toISOString(), this.sessionId));
 			const store = await this.storeForNewSession();
 			const location =
 				store instanceof JsonlSessionStore
@@ -2793,11 +2805,13 @@ export class SessionManager {
 		preserveReceiptLinks = true,
 		labels?: Pick<ReturnType<typeof buildSessionIndex>, "labelsById" | "labelTimestampsById">,
 		internal?: boolean,
+		id?: string,
 	): Promise<string | undefined> {
 		const result = createBranchedSessionState({
 			leafId,
 			cwd: this.cwd,
 			parentSessionId: this.sessionId,
+			id,
 			path,
 			preserveReceiptLinks,
 			labelsById: labels?.labelsById ?? this.labelsById,
@@ -3066,6 +3080,7 @@ export class SessionManager {
 		inputPath: string,
 		cwd: string,
 		sessionDir?: string | SessionStore,
+		beforeWrite?: (id: string) => Promise<void>,
 	): Promise<SessionManager> {
 		const store =
 			typeof sessionDir === "string"
@@ -3076,7 +3091,7 @@ export class SessionManager {
 				store,
 				cwd,
 				store instanceof JsonlSessionStore ? store.descriptor.location : "",
-			).importFromJsonl(inputPath),
+			).importFromJsonl(inputPath, undefined, beforeWrite),
 		);
 	}
 	private static async constructWithStore(
