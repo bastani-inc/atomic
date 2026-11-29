@@ -44,15 +44,15 @@ async function locateDestination(target: string): Promise<PublicationDestination
 async function createFence(file: string, fence: PublicationFence): Promise<void> {
 	const directory = dirname(file);
 	for (let attempt = 1; ; attempt++) {
-		await mkdir(directory, { recursive: true, mode: 0o700 });
 		try {
+			await mkdir(directory, { recursive: true, mode: 0o700 });
 			// Don't let a symlink redirect the fence to a filesystem with different name equivalence.
 			if (!(await lstat(directory)).isDirectory())
 				throw new Error(`not a publication fence directory: ${directory}`);
 			await writeFile(file, JSON.stringify(fence), { flag: "wx", mode: 0o600 });
 			return;
 		} catch (error) {
-			// A concurrent publisher can remove the empty directory before our exclusive create.
+			// A concurrent publisher can remove the empty directory during mkdir's existence check or before writeFile.
 			if (attempt === 4 || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		}
 	}
