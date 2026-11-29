@@ -1,5 +1,5 @@
-import { getBranchPath } from "../../session-manager-history.ts";
 import { ChildCatalog } from "./child-catalog.js";
+import { recordedSessionBranch } from "./parent-links.js";
 import { foldSessionResume, sessionResumeOf, transcriptBranchSpan } from "./session-resume.js";
 import { assertSnapshotCut, snapshotStamp } from "./snapshot-cut.js";
 import type {
@@ -44,7 +44,7 @@ export function windowFromSnapshot(
 		active ??= new Set(
 			resume.leafId === undefined || resume.leafId === null
 				? []
-				: getBranchPath(resume.leafId, new Map(entries.map((entry) => [entry.id, entry]))).map((entry) => entry.id),
+				: recordedSessionBranch(entries, resume.leafId).map((entry) => entry.id),
 		);
 		return active.has(id);
 	};
@@ -60,7 +60,7 @@ export function windowFromSnapshot(
 	let priorAnswer: AssistantAnswer | undefined;
 	if (resume.compaction && resume.leafId) {
 		const resident = new Set(resume.branch.map(({ entry }) => entry.id));
-		const branch = getBranchPath(resume.leafId, new Map(entries.map((entry) => [entry.id, entry])));
+		const branch = recordedSessionBranch(entries, resume.leafId);
 		priorAnswer = lastBranchAnswer(branch, (entry) => !resident.has(entry.id));
 	}
 	return {

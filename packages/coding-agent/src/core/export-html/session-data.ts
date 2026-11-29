@@ -36,6 +36,7 @@ export async function captureHtmlHistory(sm: SessionManager) {
 	const store = sm.getSessionStore();
 	const id = sm.getSessionId();
 	const leafId = sm.getLeafId();
+	const damagedHistoryLinks = sm.getHistoryWarning() !== undefined;
 	// A store that reads a scan's pages reads the header, generation and watermark in one statement too.
 	const cut = store.readScanPage
 		? await store.readScanPage(id, 1, 0, undefined, 1)
@@ -67,6 +68,7 @@ export async function captureHtmlHistory(sm: SessionManager) {
 	return {
 		header: { type: "session" as const, ...header },
 		leafId,
+		damagedHistoryLinks,
 		// Every pass reads the whole cut at once, so it reads as a scan: more entries a page, never more bytes. One
 		// store read every 64 entries made a long session's export several times slower than main's full load (#5571).
 		// Each page is read while the one before it is rendered or written, so a database server's round trips overlap
@@ -101,6 +103,7 @@ export async function captureHtmlHistory(sm: SessionManager) {
 			for await (const { items } of historyPages(store, id, cut.epoch, cut.lastSeq, {
 				direction: "backward",
 				toSeq: before,
+				...(damagedHistoryLinks ? { branchLeafSeq: before + 1 } : {}),
 			})) {
 				for (let i = items.length - 1; i >= 0; i--) {
 					const item = items[i]!;
@@ -112,13 +115,17 @@ export async function captureHtmlHistory(sm: SessionManager) {
 									anchor: item.entry.type === "custom" && item.entry.customType === "atomic.fork-anchor",
 								}
 							: await chunkedForkLink(() => historyChunks(store, id, cut.epoch, item, {}));
+					if (damagedHistoryLinks) {
+						if (!link.anchor) return link.id ?? null;
+						continue;
+					}
 					if (link.id !== parent) continue;
 					if (!link.anchor) return parent;
 					parent = parentIdInEarlierRows(link);
 					if (parent === null) return null;
 				}
 			}
-			return parent;
+			return damagedHistoryLinks ? null : parent;
 		},
 		// An entry larger than a page is read a page's bytes at a time: its passes stream it whole, often more than once.
 		readHistoryChunks: (item: OversizedSessionEntry, offset = 0, bytes = SESSION_HISTORY_PAGE_BYTES) => {
@@ -183,9 +190,9 @@ export async function* sessionDataBytes(
 					? await chunkedForkLink(() => source.readHistoryChunks(item))
 					: undefined;
 			const parent: string | null = link
-				? !sawAnchor
+				? !sawAnchor && !(link.anchor && source.damagedHistoryLinks)
 					? (link.parentId ?? null)
-					: link.parentId === lastId
+					: link.parentId === lastId && link.parentId !== link.id
 						? lastVisible
 						: await source.visibleParent(link.parentId ?? null, item.seq - 1)
 				: null;

@@ -47,6 +47,7 @@ import {
 import type { DefaultProjectTrust, SettingsManager } from "./core/settings-manager.ts";
 import { type StorageSelection, storageSelectionKey } from "./core/storage/provider.js";
 import { MemorySessionStore } from "./core/storage/session/memory-session-store.js";
+import { describeSessionParentRepairs } from "./core/storage/session/parent-links.js";
 import { findMostRecentResumable } from "./core/storage/session/session-summary.js";
 import type { SessionStore } from "./core/storage/session/types.js";
 import type { ProjectTrustStore } from "./core/trust-manager.ts";
@@ -54,6 +55,7 @@ import type { AppMode } from "./main-app-mode.ts";
 import { keepStartupDialogDraft, withEarlyInputHeldForStartupDialog } from "./main-early-input.ts";
 import { initTheme, stopThemeWatcher } from "./modes/interactive/theme/global-theme.ts";
 import { isSessionIdPrefix, resolveSessionIdTargetAcrossScopes } from "./session-id-target.js";
+import { isInteractiveEngineChild } from "./utils/interactive-engine-env.ts";
 import { createSessionCwdMatcherAsync, resolvePath } from "./utils/paths.ts";
 
 type ResolvedSession =
@@ -456,13 +458,17 @@ async function createSessionManagerWithStore(
 	progress?: SessionOpeningProgress,
 	reserve?: ReserveCliSession,
 ): Promise<SessionManager> {
-	if (parsed.import !== undefined)
-		return SessionManager.importFromJsonl(
+	if (parsed.import !== undefined) {
+		const manager = await SessionManager.importFromJsonl(
 			resolvePath(parsed.import, cwd),
 			cwd,
 			store,
 			(id) => reserve?.(id, store) ?? Promise.resolve(),
 		);
+		const summary = describeSessionParentRepairs(manager.getImportRepairs());
+		if (summary !== undefined && !isInteractiveEngineChild()) console.error(summary);
+		return manager;
+	}
 	if (parsed.noSession) return createProvisionalSession(store, cwd, parsed.sessionId, reserve);
 
 	if (parsed.fork !== undefined) {

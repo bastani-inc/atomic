@@ -64,6 +64,7 @@ import { SessionEntryError, SessionManager } from "./session-manager.ts";
 import { createSessionId } from "./session-manager-validation.ts";
 import { type StorageFailureCause, StorageRollbackError } from "./storage/errors.js";
 import { JsonlSessionStore } from "./storage/session/jsonl-session-store.js";
+import type { SessionImportResult } from "./storage/session/parent-links.js";
 import type { SessionStore } from "./storage/session/types.js";
 import { pathExists } from "./tools/path-utils.ts";
 import { drainWindowsDirectorySecurityReads } from "./tools/windows-directory-security.ts";
@@ -981,7 +982,7 @@ export class AgentSessionRuntime {
 	}
 
 	/** Import a format-4 JSONL export into the active session store. */
-	async importFromJsonl(inputPath: string, cwdOverride?: string): Promise<{ cancelled: boolean }> {
+	async importFromJsonl(inputPath: string, cwdOverride?: string): Promise<SessionImportResult> {
 		return this.replace(inputPath, async (phase, claim) => {
 			phase("Importing session");
 			const resolvedPath = resolvePath(inputPath);
@@ -989,7 +990,7 @@ export class AgentSessionRuntime {
 			const source = await JsonlSessionStore.open(dirname(resolvedPath), { scanExisting: false });
 			let targetSessionId: string;
 			try {
-				targetSessionId = (await source.loadFile(resolvedPath)).header.id;
+				targetSessionId = (await source.loadFile(resolvedPath, { persistUpgrade: false })).header.id;
 			} finally {
 				await source.close();
 			}
@@ -998,12 +999,9 @@ export class AgentSessionRuntime {
 			if (beforeResult.cancelled) return beforeResult;
 			const previousSessionId = this.session.sessionId;
 			const importHistory = () => this.session.sessionManager.importFromJsonl(resolvedPath, cwdOverride, claim);
-			const { sessionManager, unrecorded } = await this.resumeWorktree(
-				await observeSessionLoadHistory(phase, importHistory),
-				undefined,
-				"switch-session",
-				phase,
-			);
+			const imported = await observeSessionLoadHistory(phase, importHistory);
+			const repaired = imported.getImportRepairs();
+			const { sessionManager, unrecorded } = await this.resumeWorktree(imported, undefined, "switch-session", phase);
 			const missingCwd = await findMissingSessionCwdIssueAsync(sessionManager, this.cwd);
 			if (missingCwd !== undefined) {
 				const failure = new MissingSessionCwdError(missingCwd);
@@ -1020,7 +1018,7 @@ export class AgentSessionRuntime {
 				}),
 			);
 			this.resumeNoticeQueue.push(...unrecorded);
-			return { cancelled: false };
+			return { cancelled: false, ...(repaired.length === 0 ? {} : { repaired }) };
 		});
 	}
 

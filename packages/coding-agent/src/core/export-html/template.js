@@ -32,15 +32,23 @@
       // DATA STRUCTURES
       // ============================================================
 
-      // Normalize links in append order before any viewer walks the tree. A link to this entry,
-      // a later entry, or a missing entry makes this entry a root. Do not omit any history rows.
-      const byId = new Map();
+      // Keep the earlier occurrence, not just its ID: a duplicate later in the file cannot change this link.
+      const byId = new Map(entries.map(entry => [entry.id, entry]));
+      const parentOf = new Map();
       {
-        const positions = new Map(entries.map((entry, index) => [entry.id, index]));
-        for (const [index, entry] of entries.entries()) {
-          const parent = positions.get(entry.parentId);
-          if (parent === undefined || parent >= index) entry.parentId = null;
-          byId.set(entry.id, entry);
+        const earlier = new Map();
+        let previous;
+        for (const entry of entries) {
+          const { id, parentId } = entry;
+          if (parentId != null) {
+            const parent = parentId === id ? undefined : earlier.get(parentId);
+            const detached = !byId.has(parentId) && entry.type === 'custom' &&
+              entry.customType === 'atomic.tool-output' && typeof entry.data?.hash === 'string' &&
+                /^[0-9a-f]{64}$/.test(entry.data.hash);
+            parentOf.set(entry, parent ?? (detached ? undefined : previous));
+          }
+          earlier.set(id, entry);
+          previous = entry;
         }
       }
 
@@ -82,7 +90,7 @@
 
         // Create nodes
         for (const entry of entries) {
-          nodeMap.set(entry.id, {
+          nodeMap.set(entry, {
             entry,
             children: [],
             label: labelMap.get(entry.id)
@@ -91,17 +99,10 @@
 
         // Build parent-child relationships
         for (const entry of entries) {
-          const node = nodeMap.get(entry.id);
-          if (entry.parentId === null || entry.parentId === undefined || entry.parentId === entry.id) {
-            roots.push(node);
-          } else {
-            const parent = nodeMap.get(entry.parentId);
-            if (parent) {
-              parent.children.push(node);
-            } else {
-              roots.push(node);
-            }
-          }
+          const node = nodeMap.get(entry);
+          const parent = nodeMap.get(parentOf.get(entry));
+          if (parent) parent.children.push(node);
+          else roots.push(node);
         }
 
         // Sort children by timestamp. Iterative: long sessions form chains deeper than the JS call stack.
@@ -126,7 +127,7 @@
        */
       function getPath(targetId) {
         const path = [];
-        for (let current = byId.get(targetId); current; current = byId.get(current.parentId)) {
+        for (let current = byId.get(targetId); current; current = parentOf.get(current)) {
           path.push(current);
         }
         return path.reverse();
@@ -147,7 +148,7 @@
           const stack = [...buildTree()];
           while (stack.length > 0) {
             const node = stack.pop();
-            treeNodeMap.set(node.entry.id, node);
+            if (byId.get(node.entry.id) === node.entry) treeNodeMap.set(node.entry.id, node);
             for (const child of node.children) stack.push(child);
           }
         }
@@ -351,7 +352,7 @@
        * patch the prompt, so they render as updates instead of a full prompt.
        */
       function isLeadingSystemEntry(entry) {
-        for (let current = byId.get(entry.parentId); current; current = byId.get(current.parentId)) {
+        for (let current = parentOf.get(entry); current; current = parentOf.get(current)) {
           if (carriesSystemState(current)) return false;
         }
         return true;

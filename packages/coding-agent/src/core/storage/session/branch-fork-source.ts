@@ -1,6 +1,7 @@
 import { createLabelEntry } from "../../session-manager-entries.ts";
 import { SessionEntryError } from "../../session-manager-errors.js";
 import { historyPages, readSessionHistoryChunks } from "./history-pages.js";
+import { isDetachedReceipt } from "./parent-links.js";
 import {
 	SESSION_HISTORY_SCAN_ENTRIES,
 	type SessionForkRow,
@@ -23,7 +24,7 @@ export function completeSessionForkStream(id: string, epoch: string | undefined,
 	return {
 		kind: "complete-session",
 		prefix: { sessionId: id, epoch, through },
-		async *read(reader, _hasWritten, inlineSnapshot) {
+		async *read(reader, hasWritten, inlineSnapshot) {
 			// Pages as large as a scan reads, so a long session takes a few reads, not one for each 64 entries (#6560).
 			for await (const { items } of historyPages(reader, id, epoch, through, {
 				pageEntries: SESSION_HISTORY_SCAN_ENTRIES,
@@ -36,7 +37,22 @@ export function completeSessionForkStream(id: string, epoch: string | undefined,
 							continue;
 						}
 					}
-					yield await forkRow(reader, id, item);
+					const row = await forkRow(reader, id, item);
+					const { parentId } = row.entry;
+					if (
+						reader.findEntrySeq &&
+						parentId !== null &&
+						parentId !== row.entry.id &&
+						isDetachedReceipt(row.entry) &&
+						!(await hasWritten(parentId))
+					) {
+						const parent = await reader.findEntrySeq(id, parentId);
+						if (parent !== undefined && parent > item.seq && parent <= through) {
+							yield { ...row, parentRecordedLater: true };
+							continue;
+						}
+					}
+					yield row;
 				}
 		},
 	};

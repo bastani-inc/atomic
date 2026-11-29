@@ -369,6 +369,9 @@ class AgentSessionBase {
 			notify: (notice) =>
 				(this as unknown as AgentSessionInternalSurface)._emit({ type: "session_storage_reconnect", ...notice }),
 		});
+		this.sessionManager.bindHistoryRepairs((repaired) =>
+			(this as unknown as AgentSessionInternalSurface)._emit({ type: "session_history_repaired", repaired }),
+		);
 		this.settingsManager = config.settingsManager;
 		this._scopedModels = config.scopedModels ?? [];
 		this._configuredFallbackModels = config.fallbackModels;

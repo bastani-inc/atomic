@@ -16,10 +16,11 @@ import {
 } from "./session-tool-output.ts";
 import { adoptInlineSnapshotBlobs, inlineSnapshotBlobs, sessionSnapshotBlobs } from "./session-worktree-snapshots.ts";
 import type { StorageFailureCause } from "./storage/errors.js";
+import { chatEpoch } from "./storage/session/chat-records.js";
 import { SessionConflictError, SessionExistsError } from "./storage/session/errors.js";
 import { JsonlSessionStore } from "./storage/session/jsonl-session-store.js";
 import { isCurrentSessionHeader, type StoredSessionHeader } from "./storage/session/legacy-format.js";
-import { hasDamagedHistoryLinks, warnDamagedHistoryLinks } from "./storage/session/parent-links.js";
+import { prepareImportedSessionParents, type SessionParentRepair } from "./storage/session/parent-links.js";
 import {
 	SESSION_FORMAT_VERSION,
 	type SessionRecordHeader,
@@ -54,10 +55,12 @@ export interface SessionExportReport {
 export interface SessionImportReport {
 	/** Sessions the storage did not hold. */
 	readonly added: readonly string[];
-	/** Sessions the storage held an earlier part of, which now have the file's later entries. */
+	/** Matching sessions whose saved history was repaired or extended. */
 	readonly updated: readonly string[];
 	/** Sessions the storage already held every entry of. */
 	readonly unchanged: readonly string[];
+	/** Links and entry IDs repaired in the imported files or matching stored sessions. */
+	readonly repaired?: readonly SessionParentRepair[];
 }
 
 function storeLocation(store: SessionStore): string {
@@ -126,7 +129,10 @@ export interface ParsedSession {
 	readonly header: SessionRecordHeader;
 	/** The entries without the tool outputs they carried inline, which are in `blobs`. */
 	readonly entries: readonly SessionEntry[];
+	/** Unrepaired addresses, for comparing an old matching copy in the destination. */
+	readonly original: readonly SessionEntry[];
 	readonly blobs: readonly SessionBlobCopy[];
+	readonly repaired: readonly SessionParentRepair[];
 }
 
 type JsonLine = { readonly [key: string]: string | number | boolean | null | object };
@@ -163,11 +169,17 @@ async function parseSessionFile(source: JsonlSessionStore, { file, lines }: Tran
 	} catch (error) {
 		return fail(undefined, `is not a valid session: ${(error as Error).message}`, error as StorageFailureCause);
 	}
+	let prepared: ReturnType<typeof prepareImportedSessionParents>;
 	try {
-		const { entries, blobs } = takeInlineToolOutput(loaded.entries, loaded.header.id);
+		prepared = prepareImportedSessionParents(loaded.header.id, loaded.entries);
+	} catch (error) {
+		return fail(undefined, (error as Error).message, error as StorageFailureCause);
+	}
+	try {
+		const { entries, blobs } = takeInlineToolOutput(prepared.entries, loaded.header.id);
 		// Checks the snapshot content carried inline against its hashes, writing nothing.
 		await adoptInlineSnapshotBlobs(entries, undefined);
-		return { file, header: loaded.header, entries, blobs };
+		return { file, header: loaded.header, entries, original: loaded.entries, blobs, repaired: prepared.repaired };
 	} catch (error) {
 		return fail(undefined, `carries content that does not match its hash: ${(error as Error).message}`);
 	}
@@ -205,7 +217,7 @@ export async function readSessionExports(directory: string): Promise<ParsedSessi
 }
 
 /** What an import does to one session. */
-export type SessionImportAction = "add" | "update" | "unchanged";
+export type SessionImportAction = "add" | "update" | "repair" | "unchanged";
 
 interface PlannedSession {
 	readonly session: ParsedSession;
@@ -213,6 +225,7 @@ interface PlannedSession {
 	/** How many entries the storage holds, and the sequence number a write must expect. */
 	readonly storedEntries: number;
 	readonly storedSeq: number;
+	readonly storedEpoch?: string;
 }
 
 /** What importing a set of session export files does to a session store, decided before anything is written. */
@@ -263,15 +276,46 @@ export async function planSessionImport(
 				`session ${header.id} in ${location} was created at another time; it is a different session with the same ID`,
 			);
 		const shared = Math.min(stored.entries.length, entries.length);
-		for (let index = 0; index < shared; index++)
-			if (!sameEntry(stored.entries[index]!, entries[index]!))
-				fail(
-					index + 2,
-					`entry ${index + 1} differs from entry ${index + 1} of session ${header.id} in ${location}: the session continued differently there`,
-				);
-		const action = entries.length > stored.entries.length ? "update" : "unchanged";
-		if (action === "update") assertBlobs(store, session);
-		planned.push({ session, action, storedEntries: stored.entries.length, storedSeq: stored.lastSeq });
+		const storedRepair = prepareImportedSessionParents(header.id, stored.entries);
+		let mustRepair = storedRepair.repaired.length > 0;
+		for (let index = 0; index < shared; index++) {
+			if (sameEntry(storedRepair.entries[index]!, entries[index]!)) continue;
+			if (sameEntry(stored.entries[index]!, session.original[index]!)) {
+				mustRepair = true;
+				continue;
+			}
+			fail(
+				index + 2,
+				`entry ${index + 1} differs from entry ${index + 1} of session ${header.id} in ${location}: the session continued differently there`,
+			);
+		}
+		const action = mustRepair ? "repair" : entries.length > stored.entries.length ? "update" : "unchanged";
+		const imported = mustRepair
+			? {
+					...session,
+					header: stored.header,
+					entries: [
+						...storedRepair.entries.map((entry, index) =>
+							index < shared && !sameEntry(entry, entries[index]!)
+								? { ...entry, id: entries[index]!.id, parentId: entries[index]!.parentId }
+								: entry,
+						),
+						...entries.slice(shared),
+					],
+					repaired: [
+						...session.repaired.map((repair) => ({ ...repair, source: "file" as const })),
+						...storedRepair.repaired.map((repair) => ({ ...repair, source: "storage" as const })),
+					],
+				}
+			: session;
+		if (action !== "unchanged") assertBlobs(store, imported);
+		planned.push({
+			session: imported,
+			action,
+			storedEntries: stored.entries.length,
+			storedSeq: stored.lastSeq,
+			storedEpoch: stored.epoch ?? chatEpoch(stored.header),
+		});
 	}
 	return { store, sessions: planned };
 }
@@ -333,7 +377,12 @@ export async function applySessionImport(plan: SessionImportPlan): Promise<Sessi
 				await storeSessionBlobs(store, header.id, blobs);
 			} else {
 				for (const blob of blobs) await store.putBlob!(header.id, blob.read());
-				await store.append(header.id, entries.slice(planned.storedEntries), { expectSeq: planned.storedSeq });
+				const options = {
+					expectSeq: planned.storedSeq,
+					...(planned.storedEpoch === undefined ? {} : { epoch: planned.storedEpoch }),
+				};
+				if (planned.action === "repair") await store.replace(header.id, header, entries, options);
+				else await store.append(header.id, entries.slice(planned.storedEntries), options);
 			}
 		} catch (caught) {
 			const error =
@@ -350,7 +399,6 @@ export async function applySessionImport(plan: SessionImportPlan): Promise<Sessi
 		}
 		(planned.action === "add" ? report.added : report.updated).push(header.id);
 	}
-	for (const { session } of plan.sessions)
-		if (hasDamagedHistoryLinks(session.entries)) warnDamagedHistoryLinks(session.header.id);
-	return report;
+	const repaired = plan.sessions.flatMap(({ session }) => session.repaired);
+	return { ...report, ...(repaired.length === 0 ? {} : { repaired }) };
 }

@@ -261,6 +261,9 @@ export async function savedFileCards(source: Awaited<ReturnType<typeof captureHt
 			entries.push({
 				id: e.id,
 				parentId: e.parentId,
+				...(e.type === "custom" && e.customType === "atomic.tool-output"
+					? { type: e.type, customType: e.customType, data: { hash: record(e.data)?.hash } }
+					: {}),
 				marker: marker(e),
 				result: e.type === "message" && e.message.role === "toolResult",
 				...(call
@@ -320,6 +323,11 @@ function cardsFor<N extends Address>(
 			entry,
 			(id) => sm.getEntry(id),
 			(id) => sm.getEntrySeq(id),
+			undefined,
+			(seq) => {
+				const previous = entries[seq - 1];
+				return previous && sm.getEntrySeq(previous.id) === seq ? previous : undefined;
+			},
 		);
 	const previousTurn = previousTurns(parentOf, marker);
 	let isRecorded: ReturnType<typeof recordedLaunches<N>> | undefined;

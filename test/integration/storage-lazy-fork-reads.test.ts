@@ -605,7 +605,13 @@ for (const backend of storageBackends) {
 							});
 							const head = await store.readEntrySizes("p", 1, 0);
 							const rewritten = (await store.load("p")).entries.map((entry) =>
-								entry.type === "message" ? ({ ...entry, id: `${entry.id}.new` } as SessionEntry) : entry,
+								entry.type === "message"
+									? ({
+											...entry,
+											id: `${entry.id}.new`,
+											parentId: entry.parentId === null ? null : `${entry.parentId}.new`,
+										} as SessionEntry)
+									: entry,
 							);
 							await store.replace("p", header("p"), rewritten, { expectSeq: head.lastSeq });
 							writing = false;

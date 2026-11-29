@@ -100,11 +100,12 @@ describe("a session store under a database server's size limits (#4954)", () => 
 				[SESSION_ENTRY_CHUNK_BYTES, SESSION_ENTRY_CHUNK_BYTES, SESSION_ENTRY_CHUNK_BYTES, bytes(long) - 3 * MiB],
 			);
 
-			await store.replace("session", header(), [narrow], { expectSeq: 13 });
+			const replacement = { ...narrow, parentId: null };
+			await store.replace("session", header(), [replacement], { expectSeq: 13 });
 			assert.equal(await count(database, "SELECT count(*) AS n FROM session_entry_chunks"), 0);
-			assert.deepEqual((await store.load("session")).entries, [narrow]);
+			assert.deepEqual((await store.load("session")).entries, [replacement]);
 			await store.append("session", [long], { expectSeq: 1 });
-			assert.ok(JSON.stringify((await store.load("session")).entries) === JSON.stringify([narrow, long]));
+			assert.ok(JSON.stringify((await store.load("session")).entries) === JSON.stringify([replacement, long]));
 			await store.delete("session");
 			assert.equal(await count(database, "SELECT count(*) AS n FROM session_entry_chunks"), 0);
 		});
@@ -874,7 +875,7 @@ describe("a database written with chunked entries is refused by older builds (#4
 			const appended = message("appended", "kept", "a".repeat(1.5 * MiB));
 			const recreated = message("recreated", null, "c".repeat(1.5 * MiB));
 			await store.create(header("session"), [kept, replaced]);
-			await store.create(header("deleted"), [replaced]);
+			await store.create(header("deleted"), [{ ...replaced, parentId: null }]);
 			await database.exec(`
 				DELETE FROM session_entries WHERE session_id = 'session' AND seq = 2;
 				DELETE FROM session_search_texts WHERE session_id = 'session' AND seq = 2;
@@ -900,7 +901,7 @@ describe("a database written with chunked entries is refused by older builds (#4
 			const small = message("small", "live", "small");
 			const orphaned = message("orphaned", "live", "o".repeat(2 * MiB));
 			await store.create(header("live"), [live, orphaned]);
-			await store.create(header("deleted"), [orphaned]);
+			await store.create(header("deleted"), [{ ...orphaned, parentId: null }]);
 			await database.exec(`
 				DELETE FROM session_entries WHERE session_id = 'deleted';
 				DELETE FROM session_search_texts WHERE session_id = 'deleted';

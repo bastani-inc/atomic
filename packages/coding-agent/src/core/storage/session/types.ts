@@ -181,6 +181,7 @@ export interface SessionTreeOutlineEntry {
 	readonly callIds?: readonly string[];
 	readonly leafMove?: boolean;
 	readonly childRecord?: boolean;
+	readonly toolOutputHash?: string;
 	readonly labelTarget?: string;
 	readonly label?: string;
 }
@@ -323,6 +324,7 @@ export interface SessionRecoveryState {
 }
 
 export interface SessionForkWindow {
+	readonly damagedHistoryLinks?: true;
 	readonly header: SessionRecordHeader;
 	readonly entries: SessionEntry[];
 	readonly labels: LabelEntry[];
@@ -449,6 +451,10 @@ export interface SessionWriteOptions {
 export interface SessionWriteResult {
 	readonly lastSeq: number;
 	readonly epoch?: string;
+	/** Present only when this write changed the supplied history. */
+	readonly repaired?: readonly import("./parent-links.js").SessionParentRepair[];
+	/** The entries as written, when they differ from what the caller supplied. */
+	readonly entries?: readonly SessionEntry[];
 }
 
 /** A blob a session holds: the lowercase hex SHA-256 of its bytes, and how many bytes it has. */
@@ -621,6 +627,8 @@ export interface SessionForkRow {
 	readonly edits?: Readonly<Record<string, string | null>>;
 	readonly extraToolCalls?: number;
 	readonly inlineSnapshot?: true;
+	/** An apparent detached receipt has a parent later in this same copied prefix. */
+	readonly parentRecordedLater?: true;
 	/**
 	 * Where the source stores this row unchanged: no edits, the source's own bytes. A destination that shares the source's
 	 * tables may copy the stored row instead of writing `entry` (#6560).
@@ -697,7 +705,7 @@ export interface SessionStore {
 		sessionId: string,
 		entries: readonly SessionEntry[],
 		options: SessionWriteOptions,
-	): Promise<{ readonly lastSeq: number }>;
+	): Promise<SessionWriteResult>;
 	replace(
 		sessionId: string,
 		header: SessionRecordHeader,

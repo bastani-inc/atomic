@@ -1,12 +1,12 @@
 import { convertToLlm, VERBATIM_COMPACTION_PREFIX, verbatimRecallHint } from "../../messages.ts";
-import { buildSessionProjection, getBranchPath } from "../../session-manager-history.ts";
+import { buildSessionProjection } from "../../session-manager-history.ts";
 import type { LabelEntry, ModelChangeEntry, SessionEntry } from "../../session-manager-types.ts";
 import {
 	type LegacyCompletionTarget,
 	legacyCompletionTarget,
 	resolvesCompletionHeader,
 } from "../../tasks/reopened-completion.js";
-import { parentIdInEarlierRows } from "./parent-links.js";
+import { isDetachedReceipt, parentLinkDisposition, recordedSessionBranch } from "./parent-links.js";
 import {
 	branchRanges,
 	completionIdOf,
@@ -131,13 +131,14 @@ export async function locateFork(
 	index: SessionResumeIndex,
 	entryId: string,
 	metadata: ReadMetadata,
+	findParentSeq: (id: string, through: number) => number | undefined | Promise<number | undefined>,
 	unindexed = false,
 	pageSize = 64,
 ) {
 	if (!index.needsBranchRebuild && index.lastId === entryId) return { index, leaf: index.seq };
 	let leaf = 0,
 		previous = 0,
-		next: string | null = entryId;
+		nextSeq = 0;
 	let point: ForkMetadata | undefined,
 		first = -1,
 		covered = -1;
@@ -147,15 +148,18 @@ export async function locateFork(
 	const waitingAcks = new Map<string, number>(),
 		acks: Array<readonly [number, number]> = [];
 	let labels = false,
-		bindings = false;
+		bindings = false,
+		damagedHistoryLinks = index.damagedHistoryLinks;
 	let nameSeq: number | undefined, summarySeq: number | null | undefined;
-	for (let end = index.seq; end > 0 && (next !== null || unindexed); ) {
+	for (let end = index.seq; end > 0 && (!leaf || nextSeq > 0 || unindexed); ) {
 		const start = Math.max(1, end - pageSize + 1);
 		const page = await metadata(Array.from({ length: end - start + 1 }, (_, i) => start + i));
-		for (let i = page.length - 1; i >= 0; i--) {
+		// Leave one row as lookbehind so linear histories need no parent lookup at a page boundary.
+		const firstInPage = start > 1 ? 1 : 0;
+		for (let i = page.length - 1; i >= firstInPage; i--) {
 			const m = page[i]!;
 			if (unindexed && m.type === "label") labels = true;
-			const ancestor = next !== null && m.id === next;
+			const ancestor = leaf ? m.seq === nextSeq : m.id === entryId;
 			// Reconstruct only links for acknowledgements on the selected window. An intervening sibling
 			// intent or acknowledgement consumes the association; it never becomes the child's evidence.
 			if (unindexed && m.completionId !== undefined) {
@@ -198,9 +202,27 @@ export async function locateFork(
 			if (m.id === point?.boundary?.covered) covered = m.seq;
 			if (m.boundary && !point) point = m;
 			previous = m.seq;
-			next = parentIdInEarlierRows(m);
+			const link = {
+				id: m.id!,
+				parentId: m.parentId ?? null,
+				type: m.type,
+				customType: m.customType,
+				data: { hash: m.hash },
+			};
+			let parent: number | undefined;
+			if (link.parentId !== null && link.parentId !== link.id)
+				parent =
+					page[i - 1]?.id === link.parentId ? page[i - 1]!.seq : await findParentSeq(link.parentId, m.seq - 1);
+			const known =
+				parent !== undefined ||
+				(link.parentId !== null &&
+					isDetachedReceipt(link) &&
+					(await findParentSeq(link.parentId, index.seq)) !== undefined);
+			const disposition = parentLinkDisposition(link, parent !== undefined, known);
+			if (disposition === "broken") damagedHistoryLinks = true;
+			nextSeq = disposition === "earlier" ? parent! : disposition === "broken" ? m.seq - 1 : 0;
 		}
-		end = start - 1;
+		end = start > 1 ? start : 0;
 	}
 	if (previous > 1) jumps.push([previous, previous, 0]);
 	const compactions: SessionResumeIndex["compactions"] = point ? [[point.seq, first, covered]] : [];
@@ -210,6 +232,7 @@ export async function locateFork(
 		leaf,
 		index: {
 			...index,
+			damagedHistoryLinks,
 			leafSeq: leaf,
 			jumps: jumps.reverse(),
 			compactions,
@@ -224,7 +247,7 @@ export async function locateFork(
 }
 
 export function fullForkWindow(snapshot: SessionSnapshot, entryId: string): SessionForkWindow | undefined {
-	const path = getBranchPath(entryId, new Map(snapshot.entries.map((entry) => [entry.id, entry])));
+	const path = recordedSessionBranch(snapshot.entries, entryId);
 	if (!path.length) return undefined;
 	return { ...snapshot, entries: path, labels: snapshot.entries.filter((e): e is LabelEntry => e.type === "label") };
 }
@@ -508,7 +531,14 @@ export async function indexedForkWindow(
 		}
 	}
 	if (options?.archivedReceipts) keepSettledDisplayEvidence(index, rows, entries);
-	return { header, entries, labels: [...labels.values()], lastSeq: index.seq, epoch: index.epoch };
+	return {
+		header,
+		entries,
+		labels: [...labels.values()],
+		lastSeq: index.seq,
+		epoch: index.epoch,
+		...(index.damagedHistoryLinks ? { damagedHistoryLinks: true as const } : {}),
+	};
 }
 
 const PAGE_BYTES = 16 * 1024;

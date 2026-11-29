@@ -163,6 +163,29 @@ test("sessions export to sessions/, import into a fresh agent directory and re-e
 	assert.deepEqual(tree(again), before, "the imported sessions export to the same bytes");
 });
 
+test("CLI import reports automatic repairs and keeps the source file unchanged (#6868)", async () => {
+	const source = machine("a");
+	const id = await recordSession(source, ["first", "second"]);
+	assert.equal((await storage(source, ["export", exports])).code, 0);
+	const path = join(exports, "sessions", `${id}.jsonl`);
+	const rows = readFileSync(path, "utf8")
+		.trimEnd()
+		.split("\n")
+		.map((line) => JSON.parse(line));
+	const first = rows[1].id;
+	const second = rows[2].id;
+	rows[2].parentId = second;
+	const original = `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`;
+	writeFileSync(path, original);
+	const destination = machine("b");
+	const imported = await storage(destination, ["import", exports]);
+	assert.equal(imported.code, 0, imported.err);
+	assert.match(imported.out, /Repaired 1 history problem/);
+	assert.ok(imported.out.includes(`entry "${second}" (reattached to "${first}" instead of "${second}")`));
+	assert.equal(readFileSync(path, "utf8"), original);
+	assert.equal((await (await sessionStore(destination)).load(id)).entries[1]?.parentId, first);
+});
+
 test("export selects sessions with --limit and --since (#4720)", async () => {
 	const source = machine("a");
 	const older = await recordSession(source, ["older"]);

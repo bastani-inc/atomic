@@ -81,6 +81,8 @@ export async function savedWindowAnswer(
 		first.seq,
 		first.entry.parentId,
 		edits,
+		undefined,
+		resume.damagedHistoryLinks,
 	);
 }
 
@@ -93,6 +95,7 @@ export async function archivedAnswerAt(
 	parent: string | null,
 	edits: ReadonlyMap<string, number>,
 	overlay?: ContextEditEntry,
+	damagedHistoryLinks = false,
 ): Promise<AssistantAnswer | undefined> {
 	const pages = (fromSeq: number, toSeq: number) =>
 		historyPages(store, id, epoch, through, { fromSeq, toSeq, direction: "backward" });
@@ -108,7 +111,10 @@ export async function archivedAnswerAt(
 				return item.entry.replacement === null ? null : contentText(item.entry.replacement.content);
 		}
 	};
-	for await (const { items } of pages(1, firstSeq - 1)) {
+	const ancestors = damagedHistoryLinks
+		? historyPages(store, id, epoch, through, { toSeq: firstSeq - 1, direction: "backward", branchLeafSeq: firstSeq })
+		: pages(1, firstSeq - 1);
+	for await (const { items } of ancestors) {
 		for (let i = items.length - 1; i >= 0; i--) {
 			const item = items[i]!;
 			let entry: {
@@ -130,8 +136,10 @@ export async function archivedAnswerAt(
 					stop: raw.type === "message" && raw.message.role === "assistant" && raw.message.stopReason === "stop",
 				};
 			} else entry = await (await import("./chunked-resume-projection.js")).chunkedAnswerHeader(chunks(item));
-			if (entry.id !== parent) continue;
-			parent = parentIdInEarlierRows(entry);
+			if (!damagedHistoryLinks) {
+				if (entry.id !== parent) continue;
+				parent = parentIdInEarlierRows(entry);
+			}
 			if (entry.targetId !== undefined && !latest.has(entry.targetId)) latest.set(entry.targetId, item.seq);
 			if (entry.type === "message" && entry.role === "assistant") {
 				const edited = latest.get(entry.id);
@@ -154,7 +162,7 @@ export async function archivedAnswerAt(
 									);
 				if (text !== null && (text || entry.stop)) return text ? { text } : {};
 			}
-			if (parent === null) return;
+			if (!damagedHistoryLinks && parent === null) return;
 		}
 	}
 }

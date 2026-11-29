@@ -5,10 +5,11 @@ import type { SessionEntry } from "../../session-manager-types.ts";
 import type { SnapshotBlobStore } from "../../worktree-snapshot/types.ts";
 import type { SqliteDatabase } from "../database.js";
 import { openNodeSqliteDatabase } from "../node-sqlite.js";
-import { SessionExistsError, SessionNotFoundError } from "./errors.js";
+import { SessionConflictError, SessionExistsError, SessionNotFoundError } from "./errors.js";
 import { inheritForkScope } from "./fork-store-scope.js";
 import { type JsonlSessionFile, JsonlSessionStore } from "./jsonl-session-store.js";
 import { latestLegacyMessageTime, summarizeLegacySession } from "./legacy-session-summary.js";
+import { SessionDuplicateEntryError, SessionInvalidParentError, validateSessionParentWrites } from "./parent-links.js";
 import { findSessionCompaction, readSessionTail, sessionRangeOf } from "./session-resume.js";
 import {
 	isBetterMostRecentCandidate,
@@ -87,8 +88,8 @@ export class LegacySessionStore implements SessionStore {
 		const { putBlob, getBlob, readForkWindow } = inner;
 		if (readForkWindow)
 			this.readForkWindow = async (id, entryId, options) => {
-				await this.convert(id);
-				return readForkWindow.call(inner, id, entryId, options);
+				const store = await this.readStore(id);
+				return store.readForkWindow!(id, entryId, options);
 			};
 		if (putBlob !== undefined && getBlob !== undefined) {
 			this.putBlob = async (sessionId, data) => {
@@ -98,32 +99,21 @@ export class LegacySessionStore implements SessionStore {
 			this.getBlob = (sessionId, hash) => getBlob.call(inner, sessionId, hash);
 		}
 		if (inner.readChildDisplayCut)
-			this.readChildDisplayCut = async (id, launch) => {
-				await this.convert(id);
-				return inner.readChildDisplayCut!(id, launch);
-			};
+			this.readChildDisplayCut = async (id, launch) => (await this.readStore(id)).readChildDisplayCut!(id, launch);
 		if (inner.readChildCatalogCut)
-			this.readChildCatalogCut = async (id) => {
-				await this.convert(id);
-				return inner.readChildCatalogCut!(id);
-			};
+			this.readChildCatalogCut = async (id) => (await this.readStore(id)).readChildCatalogCut!(id);
 		if (inner.readSelectedPage)
-			this.readSelectedPage = async (id, seqs, epoch, options) => {
-				await this.convert(id);
-				return inner.readSelectedPage!(id, seqs, epoch, options);
-			};
+			this.readSelectedPage = async (id, seqs, epoch, options) =>
+				(await this.readStore(id)).readSelectedPage!(id, seqs, epoch, options);
 		if (inner.readScanPage)
 			this.readScanPage = async (id, startSeq, endSeq, epoch, limit, options) => {
-				await this.convert(id);
+				const store = await this.readStore(id);
 				return options === undefined
-					? inner.readScanPage!(id, startSeq, endSeq, epoch, limit)
-					: inner.readScanPage!(id, startSeq, endSeq, epoch, limit, options);
+					? store.readScanPage!(id, startSeq, endSeq, epoch, limit)
+					: store.readScanPage!(id, startSeq, endSeq, epoch, limit, options);
 			};
 		if (inner.readSnapshotCut)
-			this.readSnapshotCut = async (id, options) => {
-				await this.convert(id);
-				return inner.readSnapshotCut!(id, options);
-			};
+			this.readSnapshotCut = async (id, options) => (await this.readStore(id)).readSnapshotCut!(id, options);
 		if (inner.readBranchSnapshotMetadata)
 			this.readBranchSnapshotMetadata = async (ids) => {
 				const candidates = new Map(await inner.readBranchSnapshotMetadata!(ids));
@@ -132,10 +122,8 @@ export class LegacySessionStore implements SessionStore {
 				return candidates;
 			};
 		if (inner.readTreeOutline)
-			this.readTreeOutline = async (id, from, to, epoch) => {
-				await this.convert(id);
-				return inner.readTreeOutline!(id, from, to, epoch);
-			};
+			this.readTreeOutline = async (id, from, to, epoch) =>
+				(await this.readStore(id)).readTreeOutline!(id, from, to, epoch);
 		const { readEntryRange, searchIndex } = inner;
 		if (readEntryRange !== undefined)
 			this.readEntryRange = async (sessionId, query) => {
@@ -206,7 +194,7 @@ export class LegacySessionStore implements SessionStore {
 		sessionId: string,
 		entries: readonly SessionEntry[],
 		options: SessionWriteOptions,
-	): Promise<{ readonly lastSeq: number }> {
+	): Promise<SessionWriteResult> {
 		// Written at once to a session the database holds: only a write it refuses for a session it does not hold converts
 		// a legacy copy and is made again, so no write first waits to ask whether the database holds its session.
 		try {
@@ -214,8 +202,11 @@ export class LegacySessionStore implements SessionStore {
 		} catch (error) {
 			if (!(error instanceof SessionNotFoundError)) throw error;
 		}
-		await this.convert(sessionId);
-		return this.inner.append(sessionId, entries, options);
+		const legacy = await this.readLegacy(sessionId);
+		if (legacy === undefined) throw new SessionNotFoundError(sessionId);
+		if (options.expectSeq !== legacy.lastSeq)
+			throw new SessionConflictError(sessionId, options.expectSeq, legacy.lastSeq);
+		return (await this.readStore(sessionId, legacy)).append(sessionId, entries, options);
 	}
 
 	async replace(
@@ -224,23 +215,23 @@ export class LegacySessionStore implements SessionStore {
 		entries: readonly SessionEntry[],
 		options: SessionWriteOptions,
 	): Promise<SessionWriteResult> {
-		await this.convert(sessionId);
-		return this.inner.replace(sessionId, header, entries, options);
+		return (await this.readStore(sessionId)).replace(sessionId, header, entries, options);
 	}
 
 	async updateHeader(header: SessionRecordHeader, options: SessionWriteOptions): Promise<SessionWriteResult> {
-		await this.convert(header.id);
-		return (await import("./snapshot-history.js")).updateStoredHeader(this.inner, header, options);
+		return (await import("./snapshot-history.js")).updateStoredHeader(
+			await this.readStore(header.id),
+			header,
+			options,
+		);
 	}
 
 	async load(sessionId: string): Promise<SessionSnapshot> {
-		await this.convert(sessionId);
-		return this.inner.load(sessionId);
+		return (await this.readStore(sessionId)).load(sessionId);
 	}
 
 	async readTail(sessionId: string, fromSeq: number): Promise<SessionTail> {
-		await this.convert(sessionId);
-		return readSessionTail(this.inner, sessionId, fromSeq);
+		return readSessionTail(await this.readStore(sessionId), sessionId, fromSeq);
 	}
 
 	async readRange(
@@ -249,18 +240,18 @@ export class LegacySessionStore implements SessionStore {
 		endSeq: number,
 		expectedEpoch?: string,
 	): Promise<SessionEntryRange> {
-		await this.convert(sessionId);
-		if (this.inner.readRange) return this.inner.readRange(sessionId, startSeq, endSeq, expectedEpoch);
-		const snapshot = await this.inner.load(sessionId);
+		const store = await this.readStore(sessionId);
+		if (store.readRange) return store.readRange(sessionId, startSeq, endSeq, expectedEpoch);
+		const snapshot = await store.load(sessionId);
 		const { assertSnapshotCut, snapshotStamp } = await import("./snapshot-history.js");
 		assertSnapshotCut(snapshot, expectedEpoch, Math.min(endSeq, snapshot.lastSeq));
 		return { ...sessionRangeOf(snapshot.entries, startSeq, endSeq), epoch: expectedEpoch ?? snapshotStamp(snapshot) };
 	}
 
 	async readBranchSpan(sessionId: string, cut: SessionBranchPageCut) {
-		await this.convert(sessionId);
-		if (this.inner.readBranchSpan) return this.inner.readBranchSpan(sessionId, cut);
-		return (await import("./snapshot-history.js")).snapshotBranchSpan(this.inner, sessionId, cut);
+		const store = await this.readStore(sessionId);
+		if (store.readBranchSpan) return store.readBranchSpan(sessionId, cut);
+		return (await import("./snapshot-history.js")).snapshotBranchSpan(store, sessionId, cut);
 	}
 
 	async readEntrySizes(
@@ -269,12 +260,12 @@ export class LegacySessionStore implements SessionStore {
 		endSeq: number,
 		limit?: number,
 	): Promise<SessionEntrySizes> {
-		await this.convert(sessionId);
-		if (this.inner.readEntrySizes)
+		const store = await this.readStore(sessionId);
+		if (store.readEntrySizes)
 			return limit === undefined
-				? this.inner.readEntrySizes(sessionId, startSeq, endSeq)
-				: this.inner.readEntrySizes(sessionId, startSeq, endSeq, limit);
-		const snapshot = await this.inner.load(sessionId);
+				? store.readEntrySizes(sessionId, startSeq, endSeq)
+				: store.readEntrySizes(sessionId, startSeq, endSeq, limit);
+		const snapshot = await store.load(sessionId);
 		const { snapshotStamp } = await import("./snapshot-history.js");
 		const start = Math.max(startSeq, 1);
 		return {
@@ -287,25 +278,24 @@ export class LegacySessionStore implements SessionStore {
 	}
 
 	async readEntryChunk(reference: OversizedSessionEntry, offset: number, bytes?: number): Promise<Uint8Array> {
-		await this.convert(reference.sessionId);
-		if (this.inner.readEntryChunk)
+		const store = await this.readStore(reference.sessionId);
+		if (store.readEntryChunk)
 			return bytes === undefined
-				? this.inner.readEntryChunk(reference, offset)
-				: this.inner.readEntryChunk(reference, offset, bytes);
-		return (await import("./snapshot-history.js")).snapshotChunk(this.inner, reference, offset);
+				? store.readEntryChunk(reference, offset)
+				: store.readEntryChunk(reference, offset, bytes);
+		return (await import("./snapshot-history.js")).snapshotChunk(store, reference, offset);
 	}
 
 	async findLatestCompaction(sessionId: string, leafId?: string): Promise<SessionCompactionPoint | undefined> {
-		await this.convert(sessionId);
-		return findSessionCompaction(this.inner, sessionId, leafId);
+		return findSessionCompaction(await this.readStore(sessionId), sessionId, leafId);
 	}
 
 	async readResume(sessionId: string, leafId?: string, options?: { deferChildRecords: true }): Promise<SessionResume> {
-		await this.convert(sessionId);
-		if (this.inner.readResume)
-			return options ? this.inner.readResume(sessionId, leafId, options) : this.inner.readResume(sessionId, leafId);
+		const store = await this.readStore(sessionId);
+		if (store.readResume)
+			return options ? store.readResume(sessionId, leafId, options) : store.readResume(sessionId, leafId);
 		return (await import("./snapshot-history.js")).snapshotWindow(
-			this.inner,
+			store,
 			sessionId,
 			leafId,
 			undefined,
@@ -314,9 +304,9 @@ export class LegacySessionStore implements SessionStore {
 		);
 	}
 	async findEntrySeq(sessionId: string, entryId: string): Promise<number | undefined> {
-		await this.convert(sessionId);
-		if (this.inner.findEntrySeq) return this.inner.findEntrySeq(sessionId, entryId);
-		const index = (await this.inner.load(sessionId)).entries.findLastIndex((entry) => entry.id === entryId);
+		const store = await this.readStore(sessionId);
+		if (store.findEntrySeq) return store.findEntrySeq(sessionId, entryId);
+		const index = (await store.load(sessionId)).entries.findLastIndex((entry) => entry.id === entryId);
 		return index < 0 ? undefined : index + 1;
 	}
 
@@ -400,11 +390,25 @@ export class LegacySessionStore implements SessionStore {
 		await this.inner.close();
 	}
 
+	/** A damaged legacy session stays in its original file; opening it must not publish that damage in SQLite. */
+	private async readStore(sessionId: string, legacySnapshot?: SessionSnapshot): Promise<SessionStore> {
+		try {
+			await this.convert(sessionId, legacySnapshot);
+			return this.inner;
+		} catch (error) {
+			if (!(error instanceof SessionInvalidParentError || error instanceof SessionDuplicateEntryError)) throw error;
+			const legacy = await this.legacyStore();
+			if (legacy === undefined) throw error;
+			return legacy;
+		}
+	}
+
 	/** Convert one legacy session into the database the first time it is needed. */
-	private async convert(sessionId: string): Promise<void> {
+	private async convert(sessionId: string, legacySnapshot?: SessionSnapshot): Promise<void> {
 		if ((await this.inner.readHeader(sessionId)) !== undefined) return;
-		const snapshot = await this.readLegacy(sessionId);
+		const snapshot = legacySnapshot ?? (await this.readLegacy(sessionId));
 		if (snapshot === undefined) return;
+		validateSessionParentWrites(snapshot.entries);
 		try {
 			await this.inner.create(snapshot.header, snapshot.entries);
 		} catch (error) {

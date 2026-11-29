@@ -106,7 +106,10 @@ describe("InteractiveMode assistant diagnostics", () => {
 			updateEditorBorderColor: () => undefined,
 			chatContainer,
 			settingsManager: { getShowCacheMissNotices: () => true },
-			sessionManager: { getEntry: (id: string): SessionEntry | undefined => (id === entry.id ? entry : undefined) },
+			sessionManager: {
+				getEntry: (id: string): SessionEntry | undefined => (id === entry.id ? entry : undefined),
+				getHistoryWarning: () => undefined,
+			},
 			session: { modelRuntime: { getModel: () => undefined } },
 			ui: { requestRender: () => undefined },
 			addRenderedChatEntry: ({ kind }: { kind: string }) => {

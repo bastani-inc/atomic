@@ -15,6 +15,10 @@ export function treeOutlineEntry(seq: number, entry: SessionEntry): SessionTreeO
 	if (type === "label") return { ...base, labelTarget: entry.targetId, label: entry.label?.slice(0, 128) };
 	if (type === "custom" && entry.customType === "subagent-child") return { ...base, childRecord: true };
 	if (type === "custom" && entry.customType === "atomic.leaf") return { ...base, leafMove: true };
+	if (type === "custom" && entry.customType === "atomic.tool-output") {
+		const hash = (entry.data as { hash?: string } | undefined)?.hash;
+		if (typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash)) return { ...base, toolOutputHash: hash };
+	}
 	if (type !== "message") return base;
 	const msg = entry.message;
 	const hidden =
