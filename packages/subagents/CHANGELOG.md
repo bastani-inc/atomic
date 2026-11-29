@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.10.22] - 2026-11-29
+
+### Fixed
+
+- When you resume a subagent, Atomic tells you as soon as it accepts the request, even if other subagents are still working or the resumed subagent is still starting. Its result arrives separately ([#6900](https://github.com/bastani-inc/atomic/pull/6900)).
+
 ## [0.10.22-alpha.1] - 2026-11-29
 
 ### Fixed
