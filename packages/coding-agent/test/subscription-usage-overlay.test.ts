@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { stripTerminalSequences, visibleWidth } from "@bastani/atomic-tui";
-import { test, vi } from "vitest";
+import { expect, test, vi } from "vitest";
 import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.js";
 import { NODE_TS_SOURCE_HOOK } from "../../../test/helpers/node-ts-sources.js";
 import {
@@ -18,11 +18,11 @@ import { observeSubscriptionUsage } from "../src/core/subscription-usage-observa
 import { UsageSelector } from "../src/modes/interactive/components/usage-selector.js";
 import { initTheme } from "../src/modes/interactive/theme/theme.js";
 import { getSubscriptionUsage } from "../src/subscription-usage-sdk.js";
-import { ESCAPE, startMainChat } from "./helpers/main-chat-terminal.js";
+import { CTRL_C, ESCAPE, type MainChatTerminal, startMainChat } from "./helpers/main-chat-terminal.js";
 
-function panelText(view: UsageSelector): string {
+function panelText(view: UsageSelector, width = 80): string {
 	return view
-		.render(80)
+		.render(width)
 		.slice(1, -1)
 		.map((line) => stripTerminalSequences(line).trimEnd())
 		.join("\n")
@@ -31,9 +31,8 @@ function panelText(view: UsageSelector): string {
 
 test("shows all subscription accounts without current markers or unavailable reasons (#6849)", async () => {
 	vi.stubEnv("NO_COLOR", "");
-	vi.useFakeTimers({ toFake: ["Date"] });
-	const reset = new Date(2030, 0, 9, 13);
-	vi.setSystemTime(reset.getTime() - (3 * 24 + 20) * 3_600_000);
+	const reset = new Date("2030-01-09T13:00:00Z");
+	const clock = vi.spyOn(Date, "now").mockReturnValue(reset.getTime() - (3 * 24 + 20) * 3_600_000);
 	initTheme("dark");
 	const load = vi.fn(
 		async (provider: string): Promise<AccountUsage> => ({
@@ -75,21 +74,70 @@ test("shows all subscription accounts without current markers or unavailable rea
 		await vi.waitFor(() => assert.match(selector.render(80).join("\n"), /37% used/));
 		assert.equal(
 			panelText(selector),
-			"Subscription usage\n\n  Anthropic account 1 · anthropic-1\n  Not available\n\n  Anthropic account 2 · anthropic-2\n  Weekly (7 d)  ████░░░░░░░░     37% used  Resets in 3 d 20 h · Wed 1:00 PM\n\n  ↑ ↓ scroll  Esc close  r refresh",
+			"Subscription usage\n\n  Anthropic account 2 · anthropic-2\n    Weekly (7d)  ████░░░░░░░░  37% used  Resets in 3d 20h\n\n  Anthropic account 1 · anthropic-1\n    Not available\n\n  ↑↓ scroll · r refresh · esc cancel",
 		);
 		assert.deepEqual(load.mock.calls, [["anthropic-2", false]]);
 	} finally {
 		selector.dispose();
-		vi.useRealTimers();
+		clock.mockRestore();
 		vi.unstubAllEnvs();
 		initTheme("dark");
 	}
 });
 
+test("orders accounts by their highest usage, then current account and name, with unknowns last (#6849)", async () => {
+	initTheme("dark");
+	const account = (name: string, ...percents: number[]): AccountUsage => ({
+		provider: name.toLowerCase(),
+		name,
+		current: false,
+		status: "ready",
+		availability: percents.length ? "available" : "unavailable",
+		source: "live",
+		windows: percents.map((usedPercent) => ({
+			label: "Window",
+			usedPercent,
+			durationSeconds: null,
+			resetsAt: null,
+		})),
+	});
+	const view = new UsageSelector({
+		list: async () => [
+			account("Absent"),
+			account("Zulu", 37),
+			account("Bravo", 37),
+			account("Empty", 0),
+			account("Charlie", 16, 92),
+			account("Yankee", 37),
+		],
+		currentProvider: () => "yankee",
+		load: async () => {
+			throw new Error("the report was already loaded");
+		},
+		requestRender() {},
+		close() {},
+		terminalRows: () => 28,
+	});
+	try {
+		await vi.waitFor(() => assert.match(panelText(view), /Yankee · yankee/));
+		expect(panelText(view).match(/^ {2}\p{L}+ · \p{L}+$/gmu)).toMatchInlineSnapshot(`
+			[
+			  "  Charlie · charlie",
+			  "  Yankee · yankee",
+			  "  Bravo · bravo",
+			  "  Zulu · zulu",
+			  "  Empty · empty",
+			  "  Absent · absent",
+			]
+		`);
+	} finally {
+		view.dispose();
+	}
+});
+
 test("renders readable 80-column usage, then refreshes and closes without color (#6849)", async () => {
 	vi.stubEnv("NO_COLOR", "");
-	vi.useFakeTimers({ toFake: ["Date"] });
-	vi.setSystemTime(new Date("2030-01-01T00:00:00Z"));
+	const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2030-01-01T00:00:00Z"));
 	initTheme("dark");
 	const codex = { provider: "openai-codex", name: "OpenAI Codex", current: true };
 	const loading = Promise.withResolvers<AccountUsage>();
@@ -121,21 +169,50 @@ test("renders readable 80-column usage, then refreshes and closes without color 
 			windows: [
 				{ label: "Session", usedPercent: 98.25, durationSeconds: 18000, resetsAt: "2030-01-01T02:14:00Z" },
 				{ label: "Weekly", usedPercent: 100, durationSeconds: 604800, resetsAt: "2030-01-04T05:00:00Z" },
+				{ label: "Burst", usedPercent: 80, durationSeconds: null, resetsAt: "2030-01-01T00:03:21Z" },
 			],
 		});
 		await vi.waitFor(() => {
-			for (const width of [80, 42]) {
+			for (const width of [42, 80, 140]) {
 				const lines = selector.render(width);
 				assert(lines.every((line) => visibleWidth(line) <= width));
 				const text = lines.join("\n");
 				// Native layout resets styling between cells even in a colorless terminal.
 				assert.doesNotMatch(text, /\x1b\[(?!0m)[\d;]+m/);
-				assert.match(text, /█{11}░\s+98\.25% used/);
-				assert.match(text, /█{12}\s+100% used/);
-				assert.match(text, /Resets in 2 h 14 min ·\s+\p{L}+/u);
+				assert.match(text, /98\.25% used !!/);
+				assert.match(text, /100% used !!/);
+				assert.match(text, /80% used !(?!!)/);
+				assert.match(text, /Resets in 2h 14m/);
 				assert.doesNotMatch(text, /Reset credits|Current/);
 			}
 		});
+		expect([panelText(selector, 42), panelText(selector, 140)]).toMatchInlineSnapshot(`
+			[
+			  "Subscription usage
+
+			  OpenAI Codex · openai-codex
+			    Session (5h)  ███░  98.25% used !!
+			    Resets in 2h 14m
+
+			    Weekly (7d)   ████  100% used !!
+			    Resets in 3d 5h
+
+			    Burst         ███░  80% used !
+			    Resets in 3m 21s
+
+			  ↑↓ scroll · r refresh · esc cancel",
+			  "Subscription usage
+
+			  OpenAI Codex · openai-codex
+			    Session (5h)  ███████████░  98.25% used !!  Resets in 2h 14m
+
+			    Weekly (7d)   ████████████  100% used !!  Resets in 3d 5h
+
+			    Burst         █████████░░░  80% used !  Resets in 3m 21s
+
+			  ↑↓ scroll · r refresh · esc cancel",
+			]
+		`);
 		selector.handleInput("r");
 		await updated.promise;
 		selector.handleInput(ESCAPE);
@@ -143,24 +220,84 @@ test("renders readable 80-column usage, then refreshes and closes without color 
 		assert.equal(closed, true);
 	} finally {
 		selector.dispose();
-		vi.useRealTimers();
+		clock.mockRestore();
+		vi.unstubAllEnvs();
+		initTheme("dark");
+	}
+});
+
+test("highlights warning and error usage in the dark and light themes (#6849)", async () => {
+	vi.stubEnv("NO_COLOR", undefined);
+	vi.stubEnv("FORCE_COLOR", "3");
+	vi.stubEnv("COLORTERM", "truecolor");
+	initTheme("dark");
+	const view = new UsageSelector({
+		list: async () => [
+			{
+				provider: "anthropic",
+				name: "Anthropic",
+				current: false,
+				status: "ready",
+				availability: "available",
+				source: "live",
+				windows: [79, 80, 95, 100].map((usedPercent) => ({
+					label: "Window",
+					usedPercent,
+					durationSeconds: null,
+					resetsAt: null,
+				})),
+			},
+		],
+		load: async () => {
+			throw new Error("the report was already loaded");
+		},
+		requestRender() {},
+		close() {},
+		terminalRows: () => 24,
+	});
+	try {
+		await vi.waitFor(() => assert.match(panelText(view), /100% used/));
+		const styles = (name: string) => {
+			initTheme(name);
+			return Array.from(
+				view
+					.render(80)
+					.join("\n")
+					.matchAll(/\x1b\[38;2;(\d+;\d+;\d+)m(█+|\d+% used)/g),
+				([, rgb, text]) => `${rgb} ${text}`,
+			);
+		};
+		expect({ dark: styles("dark"), light: styles("light") }).toMatchInlineSnapshot(`
+			{
+			  "dark": [
+			    "255;255;0 █████████",
+			    "255;255;0 80% used",
+			    "204;102;102 ███████████",
+			    "204;102;102 95% used",
+			    "204;102;102 ████████████",
+			    "204;102;102 100% used",
+			  ],
+			  "light": [
+			    "154;115;38 █████████",
+			    "154;115;38 80% used",
+			    "170;85;85 ███████████",
+			    "170;85;85 95% used",
+			    "170;85;85 ████████████",
+			    "170;85;85 100% used",
+			  ],
+			}
+		`);
+	} finally {
+		view.dispose();
 		vi.unstubAllEnvs();
 		initTheme("dark");
 	}
 });
 
 test.each([
-	["weekly only", { label: "Weekly", usedPercent: 41, durationSeconds: 604800, resetsAt: null }, /Weekly \(7 d\)/],
-	[
-		"five hours only",
-		{ label: "Session", usedPercent: 41, durationSeconds: 18000, resetsAt: null },
-		/Session \(5 h\)/,
-	],
-	[
-		"other duration",
-		{ label: "Window", usedPercent: 41, durationSeconds: 9300, resetsAt: null },
-		/Window \(2 h 35 min\)/,
-	],
+	["weekly only", { label: "Weekly", usedPercent: 41, durationSeconds: 604800, resetsAt: null }, /Weekly \(7d\)/],
+	["five hours only", { label: "Session", usedPercent: 41, durationSeconds: 18000, resetsAt: null }, /Session \(5h\)/],
+	["other duration", { label: "Window", usedPercent: 41, durationSeconds: 9300, resetsAt: null }, /Window \(2h 35m\)/],
 	[
 		"unknown duration",
 		{ label: "Provider limit", usedPercent: 41, durationSeconds: null, resetsAt: null },
@@ -226,7 +363,7 @@ test("shows Not available without a reason (#6849)", async () => {
 		await vi.waitFor(() =>
 			assert.equal(
 				panelText(view),
-				"Subscription usage\n\n  Anthropic account 2 · anthropic-2\n  Not available\n\n  ↑ ↓ scroll  Esc close  r refresh",
+				"Subscription usage\n\n  Anthropic account 2 · anthropic-2\n    Not available\n\n  ↑↓ scroll · r refresh · esc cancel",
 			),
 		);
 	} finally {
@@ -266,12 +403,14 @@ test("arrow keys scroll only overflowing account usage (#6849)", async () => {
 	try {
 		await vi.waitFor(() => assert.match(panelText(view), /Third/));
 		const fit = panelText(view);
-		assert.equal(fit.split("\n").at(-1), "  ↑ ↓ scroll  Esc close  r refresh");
-		view.handleInput("\x1b[B");
-		assert.equal(panelText(view), fit);
-		terminalRows = 12;
+		assert.equal(fit.split("\n").at(-1), "  ↑↓ scroll · r refresh · esc cancel");
+		for (const key of ["\x1b[A", "\x1b[B", "\x1b[5~", "\x1b[6~", "\x1b[H", "\x1b[F"]) {
+			view.handleInput(key);
+			assert.equal(panelText(view), fit);
+		}
+		terminalRows = 14;
 		const top = panelText(view);
-		assert.equal(top.split("\n").at(-1), "  ↑ ↓ scroll  Esc close  r refresh");
+		assert.equal(top.split("\n").at(-1), "  ↑↓ scroll · r refresh · esc cancel");
 		assert.doesNotMatch(top, /Third/);
 		view.handleInput("\x1b[B");
 		assert.match(panelText(view), /Third/);
@@ -282,10 +421,12 @@ test("arrow keys scroll only overflowing account usage (#6849)", async () => {
 			"Subscription usage",
 			"",
 			`${"  Anthropic · anthropic".padEnd(77)}┃`,
-			`${"  First   ██████░░░░░░     50% used  Reset time not reported".padEnd(77)}┃`,
-			`${"  Second  ██████░░░░░░     50% used  Reset time not reported".padEnd(77)}│`,
+			`${"    First   ██████░░░░░░  50% used  Reset time not reported".padEnd(77)}┃`,
+			"┃".padStart(78),
+			`${"    Second  ██████░░░░░░  50% used  Reset time not reported".padEnd(77)}┃`,
+			"│".padStart(78),
 			"",
-			"  ↑ ↓ scroll  Esc close  r refresh",
+			"  ↑↓ scroll · r refresh · esc cancel",
 		]);
 	} finally {
 		view.dispose();
@@ -330,25 +471,29 @@ test("the Fullscreen scrollbar setting controls the transcript and the usage pan
 	}
 });
 
+async function addUsageAccounts(chat: MainChatTerminal, names: string[]): Promise<void> {
+	const runtime = chat.mode.session.modelRuntime;
+	for (const name of names) {
+		const provider = `usage-${name.toLowerCase()}`;
+		runtime.registerProvider(provider, { aliasOf: "openai", name });
+		await runtime.saveCredential(
+			provider,
+			{
+				type: "oauth",
+				access: `fixture-${name}`,
+				refresh: "fixture-refresh",
+				expires: Date.now() + 3_600_000,
+			},
+			{ refreshCatalog: false },
+		);
+	}
+	await runtime.whenRegistrationRefreshesSettled();
+}
+
 test("the mouse wheel leaves the subscription usage scroll position unchanged (#6849)", async () => {
 	const chat = await startMainChat("in-process", { settings: { fullscreenScrollbar: "always" } });
 	try {
-		const runtime = chat.mode.session.modelRuntime;
-		for (const name of ["Alpha", "Bravo", "Charlie", "Delta"]) {
-			const provider = `usage-${name.toLowerCase()}`;
-			runtime.registerProvider(provider, { aliasOf: "openai", name });
-			await runtime.saveCredential(
-				provider,
-				{
-					type: "oauth",
-					access: `fixture-${name}`,
-					refresh: "fixture-refresh",
-					expires: Date.now() + 3_600_000,
-				},
-				{ refreshCatalog: false },
-			);
-		}
-		await runtime.whenRegistrationRefreshesSettled();
+		await addUsageAccounts(chat, ["Alpha", "Bravo", "Charlie", "Delta"]);
 		chat.terminal.resize(80, 14);
 		chat.press("/usage");
 		chat.press("\r");
@@ -357,11 +502,66 @@ test("the mouse wheel leaves the subscription usage scroll position unchanged (#
 		const panel = (lines: string[]) =>
 			lines.slice(
 				lines.findIndex((line) => line.includes("Subscription usage")),
-				lines.findIndex((line) => line.includes("Esc close  r refresh")) + 1,
+				lines.findIndex((line) => line.includes("r refresh · esc cancel")) + 1,
 			);
 		const accountRow = top.findIndex((line) => line.includes("Alpha · usage-alpha"));
 		chat.press(`\x1b[<65;4;${accountRow + 1}M`);
 		assert.deepEqual(panel(await chat.settled()), panel(top));
+	} finally {
+		await chat.stop();
+	}
+});
+
+test("usage opens at the top and scrolls by a page or jumps with keyboard shortcuts (#6849)", async () => {
+	const chat = await startMainChat("in-process");
+	try {
+		await addUsageAccounts(chat, ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"]);
+		chat.terminal.resize(80, 14);
+		const open = () => {
+			chat.press("/usage");
+			chat.press("\r");
+		};
+		const shows = async (accounts: string[]) => {
+			await vi.waitFor(async () => {
+				const visible = (await chat.screen()).flatMap((line) => /^\s*(\w+) · usage-\w+/.exec(line)?.[1] ?? []);
+				assert.deepEqual(visible, accounts);
+			});
+		};
+		open();
+		await shows(["Alpha", "Bravo"]);
+		chat.press("\x1b[6~"); // PageDown: five panel rows, not one line or the whole list.
+		await shows(["Charlie", "Delta"]);
+		chat.press("\x1b[5~");
+		await shows(["Alpha", "Bravo"]);
+		chat.press("\x1b[F");
+		await shows(["Echo", "Foxtrot"]);
+		chat.press("\x1b[H");
+		await shows(["Alpha", "Bravo"]);
+		chat.press("\x1b[F");
+		await shows(["Echo", "Foxtrot"]);
+		chat.press(ESCAPE);
+		await vi.waitFor(async () => assert.doesNotMatch((await chat.screen()).join("\n"), /Subscription usage/));
+		open();
+		await shows(["Alpha", "Bravo"]);
+	} finally {
+		await chat.stop();
+	}
+});
+
+test("Ctrl+C closes usage without interrupting an active reply (#6849)", async () => {
+	const chat = await startMainChat("in-process");
+	try {
+		chat.press("Keep working");
+		chat.press("\r");
+		await chat.gate.entered.promise;
+		chat.press("/usage");
+		chat.press("\r");
+		await chat.settled(/Subscription usage/);
+		chat.press(CTRL_C);
+		await vi.waitFor(async () => assert.doesNotMatch((await chat.screen()).join("\n"), /Subscription usage/));
+		assert.equal(chat.mode.session.isStreaming, true);
+		chat.gate.release.resolve();
+		await chat.settled(/answer 2/);
 	} finally {
 		await chat.stop();
 	}
