@@ -202,6 +202,11 @@ type SelectedWindow = SessionResume & {
 	readonly childArchive?: ChildCatalog;
 };
 type OpenedSession = { readonly resume: SelectedWindow } | { readonly snapshot: SessionSnapshot };
+interface SessionOpenHold {
+	count: number;
+	marker?: { readonly sessionId: string; readonly store: SessionStore; readonly release: () => Promise<void> };
+}
+
 async function withPriorAnswer(store: SessionStore, resume: SelectedWindow): Promise<SelectedWindow> {
 	const selected = resume.deferredChildren
 		? await (await import("./storage/session/child-reader.js")).resolveDeferredChildren(store, resume)
@@ -482,11 +487,8 @@ export class SessionManager {
 	private appendHaltPolicy: (() => boolean) | undefined;
 	private liveAppendRecovery: LiveAppendRecovery | undefined;
 	private pendingAppendRecovery: SessionAppendRecovery | undefined;
-	/** How many live sessions run on this manager; while any do, its session is marked open (#4971). */
-	private openHolds = 0;
-	private openMarker:
-		| { readonly sessionId: string; readonly store: SessionStore; readonly release: () => Promise<void> }
-		| undefined;
+	/** Live sessions on this manager, by the agent directory where each keeps its claim (#4971, #5135). */
+	private readonly openHolds = new Map<string, SessionOpenHold>();
 	private mutation: Promise<void> = Promise.resolve();
 	/** Custom entries written with a message, in its own store write, by the message they go with. */
 	private readonly messageCompanions = new WeakMap<object, () => MessageCompanionEntry | undefined>();
@@ -703,7 +705,7 @@ export class SessionManager {
 		this.sessionFile =
 			location ?? (this.store instanceof JsonlSessionStore ? this.store.locationFor(header) : undefined);
 		this._buildIndex();
-		this.syncOpenMarker();
+		for (const [agentDir, hold] of this.openHolds) void this.syncOpenMarker(agentDir, hold);
 	}
 
 	hasFullHistory(): boolean {
@@ -1094,26 +1096,32 @@ export class SessionManager {
 	 * the returned function is called, so that other processes and hosts refuse to delete it (#4971). The returned
 	 * function never rejects; it settles once the mark is removed.
 	 */
-	holdOpen(): () => Promise<void> {
-		this.openHolds++;
-		this.syncOpenMarker();
+	holdOpen(agentDir = getAgentDir()): () => Promise<void> {
+		const hold = this.openHolds.get(agentDir) ?? { count: 0 };
+		this.openHolds.set(agentDir, hold);
+		hold.count++;
+		void this.syncOpenMarker(agentDir, hold);
 		let released = false;
 		return async () => {
 			if (released) return;
 			released = true;
-			this.openHolds--;
-			await this.syncOpenMarker();
+			if (--hold.count === 0) this.openHolds.delete(agentDir);
+			await this.syncOpenMarker(agentDir, hold);
 		};
 	}
 
-	private syncOpenMarker(): Promise<void> {
-		const sessionId = this.openHolds > 0 && this.isPersisted() ? this.sessionId : undefined;
-		const marker = this.openMarker;
+	private syncOpenMarker(agentDir: string, hold: SessionOpenHold): Promise<void> {
+		const sessionId = hold.count > 0 && this.isPersisted() ? this.sessionId : undefined;
+		const marker = hold.marker;
 		if (marker?.sessionId === sessionId && marker?.store === this.store) return Promise.resolve();
-		this.openMarker =
+		hold.marker =
 			sessionId === undefined
 				? undefined
-				: { sessionId, store: this.store, release: holdSessionOpenMarker(sessionId, { store: this.store }) };
+				: {
+						sessionId,
+						store: this.store,
+						release: holdSessionOpenMarker(sessionId, { store: this.store, agentDir }),
+					};
 		return marker?.release() ?? Promise.resolve();
 	}
 

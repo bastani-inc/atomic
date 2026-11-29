@@ -17,15 +17,17 @@ import {
 	mkdirSync,
 	openSync,
 	readFileSync,
+	realpathSync,
 	renameSync,
 	rmSync,
 	statSync,
 	writeSync,
 } from "node:fs";
-import { link, mkdir, open, readFile, rename, rm, stat, utimes } from "node:fs/promises";
+import { link, mkdir, open, readFile, realpath, rename, rm, stat, utimes } from "node:fs/promises";
 import { hostname } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { canonicalizePathAsync } from "../utils/canonical-path.ts";
 import {
 	prepareTakeoverMutex,
 	processMayRunAsync,
@@ -58,7 +60,9 @@ interface ClaimRecord {
 }
 
 interface HeldClaim {
+	readonly sessionId: string;
 	readonly path: string;
+	readonly requestedPaths: Set<string>;
 	/** Open markers that took this claim over: closing the last session releases the claim. */
 	attachments: number;
 	/** Preflight holds, which keep the claim across a same-ID replacement. */
@@ -67,9 +71,11 @@ interface HeldClaim {
 	unattached: boolean;
 }
 
-/** The claims this process holds, by session id. */
+/** Claims and in-flight acquisitions share the canonical claim file, not the ID alone. */
 const held = new Map<string, HeldClaim>();
 const acquiring = new Map<string, Promise<HeldClaim>>();
+/** Open markers attach synchronously using the path already resolved at admission. */
+const heldByRequest = new Map<string, HeldClaim>();
 let heartbeat: ReturnType<typeof setInterval> | undefined;
 
 function claimPath(agentDir: string, sessionId: string): string {
@@ -81,7 +87,7 @@ function claimPath(agentDir: string, sessionId: string): string {
 		sessionId === "" || (portable && !device)
 			? sessionId
 			: `~${createHash("sha256").update(sessionId).digest("hex")}`;
-	return join(agentDir, "session-claims", `${name}.json`);
+	return resolve(agentDir, "session-claims", `${name}.json`);
 }
 
 interface ReadClaim {
@@ -254,8 +260,8 @@ async function removeDeadClaimAsync(path: string, token: string | undefined): Pr
 }
 
 function registerClaim(sessionId: string, path: string, unattached: boolean): HeldClaim {
-	const claim: HeldClaim = { path, attachments: 0, reservations: 0, unattached };
-	held.set(sessionId, claim);
+	const claim: HeldClaim = { sessionId, path, requestedPaths: new Set(), attachments: 0, reservations: 0, unattached };
+	held.set(path, claim);
 	if (heartbeat === undefined) {
 		heartbeat = setInterval(refreshClaims, HEARTBEAT_MS);
 		heartbeat.unref();
@@ -275,9 +281,17 @@ function ownClaim(path: string): boolean {
 	return readClaim(path)?.record?.token === PROCESS_TOKEN;
 }
 
-function forgetClaim(sessionId: string, claim: HeldClaim): boolean {
-	if (held.get(sessionId) !== claim) return false;
-	held.delete(sessionId);
+function rememberClaimPath(claim: HeldClaim, requested: string): void {
+	claim.requestedPaths.add(requested);
+	heldByRequest.set(requested, claim);
+}
+
+function forgetClaim(claim: HeldClaim): boolean {
+	if (held.get(claim.path) !== claim) return false;
+	held.delete(claim.path);
+	for (const requested of claim.requestedPaths) {
+		if (heldByRequest.get(requested) === claim) heldByRequest.delete(requested);
+	}
 	if (held.size === 0 && heartbeat !== undefined) {
 		clearInterval(heartbeat);
 		heartbeat = undefined;
@@ -285,8 +299,8 @@ function forgetClaim(sessionId: string, claim: HeldClaim): boolean {
 	return true;
 }
 
-function dropClaim(sessionId: string, claim: HeldClaim): void {
-	if (!forgetClaim(sessionId, claim)) return;
+function dropClaim(claim: HeldClaim): void {
+	if (!forgetClaim(claim)) return;
 	try {
 		if (ownClaim(claim.path)) rmSync(claim.path);
 	} catch {
@@ -296,12 +310,12 @@ function dropClaim(sessionId: string, claim: HeldClaim): void {
 
 const releasing = new Map<string, Promise<void>>();
 
-function dropClaimAsync(sessionId: string, claim: HeldClaim): Promise<void> {
-	if (!forgetClaim(sessionId, claim)) return Promise.resolve();
+function dropClaimAsync(claim: HeldClaim): Promise<void> {
+	if (!forgetClaim(claim)) return Promise.resolve();
 	const removal: Promise<void> = removeOwnClaim(claim.path).finally(() => {
-		if (releasing.get(sessionId) === removal) releasing.delete(sessionId);
+		if (releasing.get(claim.path) === removal) releasing.delete(claim.path);
 	});
-	releasing.set(sessionId, removal);
+	releasing.set(claim.path, removal);
 	return removal;
 }
 
@@ -311,22 +325,22 @@ async function removeOwnClaim(path: string): Promise<void> {
 	} catch {}
 }
 
-async function releaseFinished(sessionId: string): Promise<void> {
-	for (let pending = releasing.get(sessionId); pending !== undefined; pending = releasing.get(sessionId))
-		await pending;
+async function releaseFinished(path: string): Promise<void> {
+	for (let pending = releasing.get(path); pending !== undefined; pending = releasing.get(path)) await pending;
 }
 
 // A process that exits with claims removes them; one killed leaves them for the next resume to take over.
 process.on("exit", () => {
-	for (const [sessionId, claim] of held) dropClaim(sessionId, claim);
+	for (const claim of held.values()) dropClaim(claim);
 });
 
 export async function prepareSessionClaim(sessionId: string, options: { readonly agentDir: string }): Promise<void> {
-	await releaseFinished(sessionId);
-	const path = claimPath(options.agentDir, sessionId);
+	const requested = claimPath(options.agentDir, sessionId);
+	const path = join(await canonicalizePathAsync(dirname(requested)), basename(requested));
+	await releaseFinished(path);
 	const holder = await claimHolderAsync(path);
 	await prepareTakeoverMutex(path, holder);
-	await releaseFinished(sessionId);
+	await releaseFinished(path);
 }
 
 async function claimHolderAsync(path: string): Promise<ClaimRecord | undefined> {
@@ -346,12 +360,16 @@ async function claimHolderAsync(path: string): Promise<ClaimRecord | undefined> 
  * nothing, and the claim lasts until the session closes or this process exits.
  */
 export function claimSession(sessionId: string, options: { readonly agentDir: string }): () => void {
-	// Held by this process already: its holder keeps it.
-	if (held.has(sessionId)) return () => {};
-	if (releasing.has(sessionId) || acquiring.has(sessionId))
+	const requested = claimPath(options.agentDir, sessionId);
+	mkdirSync(dirname(requested), { recursive: true });
+	const path = join(realpathSync(dirname(requested)), basename(requested));
+	const existing = held.get(path);
+	if (existing !== undefined) {
+		rememberClaimPath(existing, requested);
+		return () => {};
+	}
+	if (releasing.has(path) || acquiring.has(path))
 		throw new SessionAlreadyOpenError(sessionId, { pid: process.pid, host: hostname() });
-	const path = claimPath(options.agentDir, sessionId);
-	mkdirSync(join(options.agentDir, "session-claims"), { recursive: true });
 	const started = processStartToken(process.pid);
 	const record: ClaimRecord = {
 		token: PROCESS_TOKEN,
@@ -362,10 +380,11 @@ export function claimSession(sessionId: string, options: { readonly agentDir: st
 	for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
 		if (linkClaim(path, record)) {
 			const claim = registerClaim(sessionId, path, true);
+			rememberClaimPath(claim, requested);
 			return () => {
 				if (!claim.unattached) return;
 				claim.unattached = false;
-				if (!claim.reservations) dropClaim(sessionId, claim);
+				if (!claim.reservations) dropClaim(claim);
 			};
 		}
 		const current = readClaim(path);
@@ -380,8 +399,7 @@ export function claimSession(sessionId: string, options: { readonly agentDir: st
 }
 
 async function claimSessionAsync(sessionId: string, path: string): Promise<HeldClaim> {
-	await releaseFinished(sessionId);
-	await mkdir(dirname(path), { recursive: true });
+	await releaseFinished(path);
 	const started = await processStartTokenAsync(process.pid);
 	const record: ClaimRecord = {
 		token: PROCESS_TOKEN,
@@ -415,10 +433,10 @@ export async function acquireLiveSessionClaim(
 	sessionId: string,
 	options: LiveSessionClaimOptions,
 ): Promise<() => Promise<void>> {
-	const path = claimPath(options.agentDir, sessionId);
-	let claim = held.get(sessionId);
+	const requested = claimPath(options.agentDir, sessionId);
+	let claim = heldByRequest.get(requested);
 	if (claim === undefined && !options.mirror && options.hostPid !== undefined) {
-		const current = await readClaimAsync(path);
+		const current = await readClaimAsync(requested);
 		if (
 			current?.record !== undefined &&
 			current.record.pid === options.hostPid &&
@@ -426,45 +444,70 @@ export async function acquireLiveSessionClaim(
 			(await holderRunsAsync(current.record, current.ageMs))
 		)
 			return async () => {};
-		claim = held.get(sessionId);
+		claim = heldByRequest.get(requested);
 	}
 	if (claim === undefined) {
-		if (options.mirror) return async () => {};
-		let pending = acquiring.get(sessionId);
-		if (pending === undefined) {
-			pending = claimSessionAsync(sessionId, path).finally(() => acquiring.delete(sessionId));
-			acquiring.set(sessionId, pending);
+		if (!options.mirror) await mkdir(dirname(requested), { recursive: true });
+		const directory = options.mirror
+			? await canonicalizePathAsync(dirname(requested))
+			: await realpath(dirname(requested));
+		const path = join(directory, basename(requested));
+		claim = held.get(path);
+		if (claim === undefined) {
+			if (options.mirror) return async () => {};
+			let pending = acquiring.get(path);
+			if (pending === undefined) {
+				pending = claimSessionAsync(sessionId, path).finally(() => acquiring.delete(path));
+				acquiring.set(path, pending);
+			}
+			claim = await pending;
 		}
-		claim = await pending;
 	}
 	const reserved = claim;
+	rememberClaimPath(reserved, requested);
 	reserved.reservations++;
 	let released = false;
 	return async () => {
 		if (released) return;
 		released = true;
 		reserved.reservations--;
-		await dropUnusedClaim(sessionId, reserved);
+		await dropUnusedClaim(reserved);
 	};
 }
 
-function dropUnusedClaim(sessionId: string, claim: HeldClaim): Promise<void> | undefined {
-	if (!claim.unattached && !claim.attachments && !claim.reservations) return dropClaimAsync(sessionId, claim);
+function dropUnusedClaim(claim: HeldClaim): Promise<void> | undefined {
+	if (!claim.unattached && !claim.attachments && !claim.reservations) return dropClaimAsync(claim);
 }
 
 /**
- * Hands the claim this process holds for `sessionId`, if any, to the session's open marker (#5135): the claim then
- * lasts until the returned function is called, when the session closes. That function never rejects.
+ * Hands the claim this process holds for `sessionId` to the session's open marker (#5135). Callers that omit the agent
+ * directory can attach only when one claim matches. The returned release never rejects.
  */
-export function attachSessionClaim(sessionId: string): (() => Promise<void>) | undefined {
-	if (held.get(sessionId)?.attachments) return undefined;
-	return holdSessionClaim(sessionId);
+export function attachSessionClaim(
+	sessionId: string,
+	options?: { readonly agentDir: string },
+): (() => Promise<void>) | undefined {
+	const claim = options ? heldByRequest.get(claimPath(options.agentDir, sessionId)) : singleClaimFor(sessionId);
+	return claim === undefined || claim.attachments > 0 ? undefined : holdClaim(claim);
+}
+
+function singleClaimFor(sessionId: string): HeldClaim | undefined {
+	let found: HeldClaim | undefined;
+	for (const claim of held.values()) {
+		if (claim.sessionId !== sessionId) continue;
+		if (found !== undefined) return undefined;
+		found = claim;
+	}
+	return found;
 }
 
 /** Different store handles can hold separate open markers for the same process claim. */
-export function holdSessionClaim(sessionId: string): (() => Promise<void>) | undefined {
-	const claim = held.get(sessionId);
-	if (claim === undefined) return undefined;
+export function holdSessionClaim(sessionId: string, agentDir: string): (() => Promise<void>) | undefined {
+	const claim = heldByRequest.get(claimPath(agentDir, sessionId));
+	return claim === undefined ? undefined : holdClaim(claim);
+}
+
+function holdClaim(claim: HeldClaim): () => Promise<void> {
 	claim.attachments++;
 	claim.unattached = false;
 	let released = false;
@@ -472,6 +515,6 @@ export function holdSessionClaim(sessionId: string): (() => Promise<void>) | und
 		if (released) return;
 		released = true;
 		claim.attachments--;
-		await dropUnusedClaim(sessionId, claim);
+		await dropUnusedClaim(claim);
 	};
 }

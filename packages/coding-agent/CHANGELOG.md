@@ -11,6 +11,7 @@
 - Saving two sign-ins at the same time no longer lets a slow save overwrite the other.
 - When two sessions in separate stores have the same saved ID, activity in one no longer prevents the other from closing when idle.
 - `/usage` now shows Codex usage from subagents and links to ChatGPT for accounts that share their ChatGPT plan with Atomic.
+- When separate Atomic setups open sessions with matching IDs, each keeps another copy of Atomic from changing its session while it is open.
 
 ## [0.10.21] - 2026-11-29
 

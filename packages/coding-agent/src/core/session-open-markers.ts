@@ -168,8 +168,6 @@ interface HeldMarker {
 	readonly markers: SessionOpenMarkerStore;
 	readonly sessionId: string;
 	holds: number;
-	/** Releases the resume claim this marker took over (#5135), if any. */
-	releaseClaim?: () => Promise<void>;
 }
 
 /** Markers this process holds, by store and then session id. */
@@ -209,9 +207,12 @@ export function holdSessionOpenMarker(
 	sessionId: string,
 	options: { readonly store?: SessionStore; readonly agentDir?: string } = {},
 ): () => Promise<void> {
+	const agentDir = options.agentDir ?? getAgentDir();
+	// Claims belong to each hold's agent directory, even when the open marker is shared through a store.
+	const releaseClaim = holdSessionClaim(sessionId, agentDir);
 	// Opaque imported IDs may not have a marker, but their write claim still follows the live session.
-	if (!VALID_SESSION_ID.test(sessionId)) return holdSessionClaim(sessionId) ?? (async () => {});
-	const markers = markersFor(options.store, options.agentDir ?? getAgentDir());
+	if (!VALID_SESSION_ID.test(sessionId)) return releaseClaim ?? (async () => {});
+	const markers = markersFor(options.store, agentDir);
 	let sessions = held.get(markers);
 	if (sessions === undefined) {
 		sessions = new Map();
@@ -228,7 +229,6 @@ export function holdSessionOpenMarker(
 			heartbeat.unref();
 		}
 	}
-	marker.releaseClaim ??= holdSessionClaim(sessionId);
 	const holding = marker;
 	const owner = sessions;
 	holding.holds++;
@@ -236,10 +236,13 @@ export function holdSessionOpenMarker(
 	return async () => {
 		if (released) return;
 		released = true;
-		if (--holding.holds > 0) return;
+		const releasingClaim = releaseClaim?.();
+		if (--holding.holds > 0) {
+			await releasingClaim;
+			return;
+		}
 		owner.delete(sessionId);
 		if (owner.size === 0) held.delete(markers);
-		const releasingClaim = holding.releaseClaim?.();
 		if (--heldCount === 0 && heartbeat !== undefined) {
 			clearInterval(heartbeat);
 			heartbeat = undefined;
