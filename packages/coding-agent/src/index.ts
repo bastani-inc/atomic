@@ -1077,6 +1077,7 @@ export type {
 // SDK for programmatic usage
 export type {
 	RequestRateLimit as SubscriptionUsageRequestLimit,
+	UsageLimitReached as SubscriptionUsageLimitReached,
 	UsageWindow as SubscriptionUsageWindow,
 } from "./core/subscription-usage-endpoints.js";
 export type { NormalizedBuildSystemPromptOptions } from "./core/system-prompt.ts";

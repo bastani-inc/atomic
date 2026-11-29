@@ -1,5 +1,9 @@
+import type { UsageLimitReached } from "./subscription-usage-openai-direct.js";
+
+export type { UsageLimitReached } from "./subscription-usage-openai-direct.js";
+
 // Keep the undocumented provider contracts here; callers only see the normalized fields below.
-export type SubscriptionProvider = "codex" | "claude" | "xai" | "copilot" | "kimi" | "openrouter";
+export type SubscriptionProvider = "codex" | "claude" | "xai" | "copilot" | "kimi" | "zai" | "zai-cn" | "openrouter";
 
 export interface UsageWindow {
 	label: string;
@@ -18,6 +22,7 @@ export interface RequestRateLimit {
 export interface UsageDetails {
 	windows: UsageWindow[];
 	rateLimits?: RequestRateLimit[];
+	limitReached?: UsageLimitReached;
 	plan?: string;
 	resetCredits?: number;
 	credits?: { available?: boolean; unlimited?: boolean; balance?: number };
@@ -48,6 +53,8 @@ const endpoint: Record<SubscriptionProvider, string> = {
 	xai: "https://cli-chat-proxy.grok.com/v1/billing?format=credits",
 	copilot: "https://api.github.com/copilot_internal/user",
 	kimi: "https://api.kimi.com/coding/v1/usages",
+	zai: "https://api.z.ai/api/monitor/usage/quota/limit",
+	"zai-cn": "https://open.bigmodel.cn/api/monitor/usage/quota/limit",
 	openrouter: "https://openrouter.ai/api/v1/key",
 };
 const HOUR = 3600;
@@ -92,10 +99,22 @@ function date(value: unknown): string | undefined {
 	return typeof value === "string" && /^\d{4}-\d{2}-\d{2}/.test(value) ? isoDate(Date.parse(value)) : epochDate(value);
 }
 
-function displayName(value: unknown, token: string): string | undefined {
+function displayName(value: unknown, secrets: readonly string[]): string | undefined {
 	if (typeof value !== "string") return undefined;
 	const name = value.trim();
-	return /^[\p{L}\p{N}][\p{L}\p{N} _().+-]{0,47}$/u.test(name) && !name.includes(token) ? name : undefined;
+	if (!/^[\p{L}\p{N}][\p{L}\p{N} _().+-]{0,47}$/u.test(name)) return undefined;
+	const lower = name.toLowerCase();
+	const normalized = lower.replaceAll("_", " ");
+	for (const secret of secrets) {
+		const trimmed = secret.trim();
+		if (!trimmed) continue;
+		const secretLower = trimmed.toLowerCase();
+		const secretNormalized = secretLower.replaceAll("_", " ");
+		if (name.includes(trimmed) || lower.includes(secretLower) || normalized.includes(secretNormalized)) {
+			return undefined;
+		}
+	}
+	return name;
 }
 
 function items(value: unknown): Record<string, unknown>[] {
@@ -131,14 +150,14 @@ function codexWindows(usage: Record<string, unknown> | undefined, name?: string)
 	});
 }
 
-function fromCodex(payload: Record<string, unknown>, token: string): UsageDetails {
+function fromCodex(payload: Record<string, unknown>, secrets: readonly string[]): UsageDetails {
 	const windows = [
 		...codexWindows(object(payload.rate_limit)),
 		...items(payload.additional_rate_limits).flatMap((limit, i) =>
-			codexWindows(object(limit.rate_limit), displayName(limit.limit_name, token) ?? `Additional limit ${i + 1}`),
+			codexWindows(object(limit.rate_limit), displayName(limit.limit_name, secrets) ?? `Additional limit ${i + 1}`),
 		),
 	];
-	const plan = displayName(payload.plan_type, token);
+	const plan = displayName(payload.plan_type, secrets);
 	const resetCredits = number(object(payload.rate_limit_reset_credits)?.available_count);
 	const raw = object(payload.credits);
 	const balance = number(raw?.balance);
@@ -165,20 +184,20 @@ const claudeWindows = [
 	["seven_day_cowork", "Cowork weekly", WEEK],
 ] as const;
 
-function fromClaude(payload: Record<string, unknown>, token: string): UsageDetails {
+function fromClaude(payload: Record<string, unknown>, secrets: readonly string[]): UsageDetails {
 	const windows = claudeWindows.flatMap(([key, label, seconds]) => {
 		const raw = object(payload[key]);
 		return usageWindow(label, number(raw?.utilization), seconds, date(raw?.resets_at));
 	});
 	for (const [key, value] of Object.entries(payload)) {
 		if (!key.startsWith("seven_day_") || claudeWindows.some(([known]) => known === key)) continue;
-		const model = displayName(key.slice("seven_day_".length).replaceAll("_", " "), token);
+		const model = displayName(key.slice("seven_day_".length).replaceAll("_", " "), secrets);
 		const raw = object(value);
 		if (model) windows.push(...usageWindow(`${model} weekly`, number(raw?.utilization), WEEK, date(raw?.resets_at)));
 	}
 	for (const limit of items(payload.limits)) {
 		if (limit.kind !== "weekly_scoped") continue;
-		const model = displayName(object(object(limit.scope)?.model)?.display_name, token);
+		const model = displayName(object(object(limit.scope)?.model)?.display_name, secrets);
 		const label = `${model ?? "Model"} weekly`;
 		if (!windows.some((window) => window.label.toLowerCase() === label.toLowerCase())) {
 			windows.push(...usageWindow(label, number(limit.percent), WEEK, date(limit.resets_at)));
@@ -204,7 +223,7 @@ function percent(used: number | undefined, limit: number | undefined): number | 
 	return Number.isFinite(value) ? Number(value.toPrecision(15)) : undefined;
 }
 
-function fromXaiCredits(payload: Record<string, unknown>, token: string): UsageWindow[] {
+function fromXaiCredits(payload: Record<string, unknown>, secrets: readonly string[]): UsageWindow[] {
 	const config = object(payload.config);
 	const period = object(config?.currentPeriod);
 	const resetsAt = date(period?.end);
@@ -217,7 +236,7 @@ function fromXaiCredits(payload: Record<string, unknown>, token: string): UsageW
 	return [
 		...usageWindow(label, used, seconds, resetsAt),
 		...items(config?.productUsage).flatMap((product) => {
-			const name = displayName(product.product, token)
+			const name = displayName(product.product, secrets)
 				?.replace(/^PRODUCT_/, "")
 				.replaceAll("_", " ");
 			return name ? usageWindow(`${label} · ${name}`, number(product.usagePercent), seconds, resetsAt) : [];
@@ -281,7 +300,7 @@ function kimiWindow(raw: Record<string, unknown> | undefined, label: string, sec
 	return usageWindow(label, number(raw?.used_percent ?? raw?.utilization) ?? percent(used, limit), seconds, resetsAt);
 }
 
-function fromKimi(payload: Record<string, unknown>, token: string): UsageDetails {
+function fromKimi(payload: Record<string, unknown>, secrets: readonly string[]): UsageDetails {
 	const data = object(payload.data) ?? payload;
 	const named = (
 		[
@@ -315,14 +334,151 @@ function fromKimi(payload: Record<string, unknown>, token: string): UsageDetails
 				? "Session"
 				: seconds === WEEK
 					? "Weekly"
-					: (displayName(item.name ?? detail.name ?? item.title ?? detail.title, token) ?? `Limit ${i + 1}`);
+					: (displayName(item.name ?? detail.name ?? item.title ?? detail.title, secrets) ?? `Limit ${i + 1}`);
 		return kimiWindow(detail, label, seconds);
 	});
 	const windows = [...named, ...limits.filter(({ label }) => !named.some((window) => window.label === label))];
-	if (!windows.some(({ label }) => label === "Weekly" || label === "Monthly")) {
+	if (!windows.some(({ label }) => label === "Weekly")) {
 		windows.unshift(...kimiWindow(summary, "Weekly", WEEK));
 	}
-	return { windows };
+	if (!windows.some(({ label }) => label === "Monthly")) {
+		windows.push(...kimiWindow(object(data.totalQuota ?? data.total_quota), "Monthly"));
+	}
+	const rawLevel = object(object(data.user)?.membership)?.level;
+	const levelSafe =
+		typeof rawLevel === "string" &&
+		!secrets.some((secret) => {
+			const trimmed = secret.trim();
+			return Boolean(trimmed) && rawLevel.toLowerCase().includes(trimmed.toLowerCase());
+		});
+	const plan =
+		typeof rawLevel === "string" && levelSafe
+			? displayName(
+					rawLevel
+						.replace(/^LEVEL_/i, "")
+						.replaceAll("_", " ")
+						.toLowerCase(),
+					secrets,
+				)
+			: undefined;
+	return { windows, ...(plan ? { plan } : {}) };
+}
+
+function zaiResetDate(value: unknown): string | undefined {
+	if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}/.test(value)) return isoDate(Date.parse(value));
+	const raw = number(value);
+	if (!raw) return undefined;
+	return isoDate(raw);
+}
+
+function zaiWindowMeta(
+	type: unknown,
+	unit: number | undefined,
+	count: number | undefined,
+): { label: string; kind: "tokens" | "credits" | "mcp"; durationSeconds?: number } | undefined {
+	if (type === "TIME_LIMIT") {
+		const durationSeconds =
+			unit === 3
+				? parseWindowSeconds(count ?? 5, HOUR)
+				: unit === 6
+					? parseWindowSeconds(count ?? 1, WEEK)
+					: unit === 1
+						? parseWindowSeconds(count ?? 1, 24 * HOUR)
+						: undefined;
+		return { label: "MCP", kind: "mcp", durationSeconds };
+	}
+	if (type === "TOKENS_LIMIT" || type === "CREDIT_LIMIT") {
+		const kind = type === "CREDIT_LIMIT" ? "credits" : "tokens";
+		const generic = kind === "credits" ? "Credits" : "Tokens";
+		if (unit === 3) {
+			const seconds = parseWindowSeconds(count ?? 5, HOUR);
+			return { label: seconds === 5 * HOUR ? "Session" : generic, kind, durationSeconds: seconds };
+		}
+		if (unit === 6) {
+			const seconds = parseWindowSeconds(count ?? 1, WEEK);
+			return { label: seconds === WEEK ? "Weekly" : generic, kind, durationSeconds: seconds };
+		}
+		if (unit === 5) return { label: "Monthly", kind };
+		if (unit === 1) {
+			const seconds = parseWindowSeconds(count ?? 1, 24 * HOUR);
+			return { label: seconds === WEEK ? "Weekly" : generic, kind, durationSeconds: seconds };
+		}
+		if (unit === undefined && count === 5) return { label: "Session", kind, durationSeconds: 5 * HOUR };
+		return { label: generic, kind };
+	}
+	return undefined;
+}
+
+function zaiEnvelopeError(
+	payload: Record<string, unknown>,
+): Exclude<UsageFetchResult, { status: "ready" }> | undefined {
+	const hasEnvelope = payload.success !== undefined || payload.code !== undefined;
+	if (!hasEnvelope) return undefined;
+	const rawCode = payload.code;
+	const code = number(rawCode);
+	const codeOk = typeof rawCode === "number" && rawCode === 200;
+	if (payload.success === false || !codeOk) {
+		if (code === 401 || code === 1000 || code === 1001 || code === 1002) {
+			return { status: "unavailable", reason: "sign_in_again" };
+		}
+		if (code === 403) return { status: "unavailable", reason: "forbidden" };
+		if (code === 429) return { status: "failed", reason: "rate_limited" };
+		return { status: "failed", reason: "http_error" };
+	}
+	return undefined;
+}
+
+function fromZai(payload: Record<string, unknown>, secrets: readonly string[]): UsageDetails {
+	const data = object(payload.data) ?? payload;
+	const parsed = items(data.limits).flatMap((limit) => {
+		const unit = number(limit.unit);
+		const count = number(limit.number);
+		const meta = zaiWindowMeta(limit.type, unit, count);
+		if (!meta) return [];
+		const total = number(limit.usage ?? limit.total ?? limit.limit);
+		const remaining = number(limit.remaining);
+		const used =
+			number(limit.currentValue ?? limit.used) ??
+			(total !== undefined && remaining !== undefined ? Math.max(0, total - remaining) : undefined);
+		const usedPercent = number(limit.percentage) ?? percent(used, total);
+		if (usedPercent === undefined) return [];
+		return [
+			{
+				meta,
+				unit,
+				count,
+				usedPercent,
+				resetsAt: zaiResetDate(limit.nextResetTime ?? limit.next_reset_time),
+			},
+		];
+	});
+	const baseLabelCounts = new Map<string, number>();
+	for (const entry of parsed) {
+		baseLabelCounts.set(entry.meta.label, (baseLabelCounts.get(entry.meta.label) ?? 0) + 1);
+	}
+	const typedLabels = parsed.map((entry) => {
+		let label = entry.meta.label;
+		if ((baseLabelCounts.get(label) ?? 0) > 1) {
+			if (entry.meta.kind === "credits" && label !== "Credits") label = `${label} credits`;
+			else if (entry.meta.kind === "tokens" && label !== "Tokens") label = `${label} tokens`;
+		}
+		return label;
+	});
+	const typedCounts = new Map<string, number>();
+	for (const label of typedLabels) typedCounts.set(label, (typedCounts.get(label) ?? 0) + 1);
+	const windows: UsageWindow[] = [];
+	const seenLabels = new Set<string>();
+	for (const [index, entry] of parsed.entries()) {
+		let label = typedLabels[index]!;
+		if ((typedCounts.get(label) ?? 0) > 1 && (entry.unit !== undefined || entry.count !== undefined)) {
+			label = `${label} (${entry.unit ?? "?"}/${entry.count ?? "?"})`;
+		}
+		if (seenLabels.has(label)) continue;
+		seenLabels.add(label);
+		windows.push(...usageWindow(label, entry.usedPercent, entry.meta.durationSeconds, entry.resetsAt));
+	}
+	const plan = displayName(data.level, secrets);
+	return { windows, ...(plan ? { plan } : {}) };
 }
 
 function fromOpenRouter(payload: Record<string, unknown>): UsageDetails {
@@ -396,12 +552,14 @@ async function requestUsage(
 
 const parseUsage: Record<
 	Exclude<SubscriptionProvider, "xai">,
-	(payload: Record<string, unknown>, token: string) => UsageDetails
+	(payload: Record<string, unknown>, secrets: readonly string[]) => UsageDetails
 > = {
 	codex: fromCodex,
 	claude: fromClaude,
 	copilot: fromCopilot,
 	kimi: fromKimi,
+	zai: fromZai,
+	"zai-cn": fromZai,
 	openrouter: fromOpenRouter,
 };
 
@@ -411,8 +569,13 @@ export async function fetchSubscriptionUsage(
 	accountId: string | undefined,
 	signal: AbortSignal,
 	fetcher = globalThis.fetch,
+	extraSecrets: readonly string[] = [],
 ): Promise<UsageFetchResult> {
-	const headers = new Headers({ accept: "application/json", authorization: `Bearer ${token}` });
+	const secrets = [token, ...extraSecrets];
+	const headers = new Headers({
+		accept: "application/json",
+		authorization: provider === "zai" || provider === "zai-cn" ? token : `Bearer ${token}`,
+	});
 	if (provider === "claude") {
 		headers.set("anthropic-beta", "oauth-2025-04-20");
 		headers.set("x-app", "cli");
@@ -421,12 +584,14 @@ export async function fetchSubscriptionUsage(
 		if (accountId) headers.set("chatgpt-account-id", accountId);
 	} else if (provider === "xai") {
 		headers.set("x-xai-token-auth", "xai-grok-cli");
+	} else if (provider === "zai" || provider === "zai-cn") {
+		headers.set("accept-language", "en-US,en");
 	}
 	const reply = await requestUsage(endpoint[provider], provider, headers, signal, fetcher);
 	if (provider === "xai") {
 		if (!("payload" in reply) && reply.reason !== "no_subscription") return reply;
 		const payload = "payload" in reply ? reply.payload : {};
-		const windows = fromXaiCredits(payload, token);
+		const windows = fromXaiCredits(payload, secrets);
 		if (object(payload.config)?.isUnifiedBillingUser === true || !windows.length) {
 			const monthlyReply = await requestUsage(endpoint.xai.split("?")[0]!, provider, headers, signal, fetcher);
 			if ("payload" in monthlyReply) windows.push(...fromXaiMonthly(monthlyReply.payload));
@@ -436,7 +601,11 @@ export async function fetchSubscriptionUsage(
 	}
 	if (!("payload" in reply)) return reply;
 	const { payload } = reply;
-	const details = parseUsage[provider](payload, token);
+	if (provider === "zai" || provider === "zai-cn") {
+		const envelopeError = zaiEnvelopeError(payload);
+		if (envelopeError) return envelopeError;
+	}
+	const details = parseUsage[provider](payload, secrets);
 	if (
 		details.windows.length ||
 		details.plan ||
@@ -449,9 +618,14 @@ export async function fetchSubscriptionUsage(
 	) {
 		return { status: "ready", ...details };
 	}
-	return provider === "copilot" && object(payload.quota_snapshots) !== undefined
-		? { status: "unavailable", reason: "no_subscription" }
-		: { status: "failed", reason: "malformed" };
+	const zaiData = provider === "zai" || provider === "zai-cn" ? (object(payload.data) ?? payload) : undefined;
+	if (
+		(provider === "copilot" && object(payload.quota_snapshots) !== undefined) ||
+		(zaiData !== undefined && Array.isArray(zaiData.limits))
+	) {
+		return { status: "unavailable", reason: "no_subscription" };
+	}
+	return { status: "failed", reason: "malformed" };
 }
 
 export function usageWindowsFromHeaders(provider: "claude" | "codex", headers: Record<string, string>): UsageWindow[] {

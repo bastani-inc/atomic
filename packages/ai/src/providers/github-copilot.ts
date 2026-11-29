@@ -6,6 +6,7 @@ import {
 	preserveCopilotIntegrationHeader,
 } from "../api/github-copilot-headers.js";
 import { openAICompletionsApi } from "../api/openai-completions.lazy.ts";
+import { openAIDecisionsApi } from "../api/openai-decisions.lazy.ts";
 import { openAIResponsesApi } from "../api/openai-responses.lazy.ts";
 import { typesafeSystemOneApi } from "../api/typesafe-system-one.lazy.js";
 import { envApiKeyAuth, lazyOAuth } from "../auth/helpers.ts";
@@ -320,17 +321,18 @@ export async function refreshGitHubCopilotAccountModelLists(context: RefreshMode
 	if (list) await saveAccountModelLists(context, list.raw, list.baseUrl);
 }
 
-/** Copilot's account endpoint has no version prefix, but System One requires it. */
-function copilotSystemOne(classifier: ProviderClassifier): ProviderClassifier {
+/** Copilot's account endpoint has no version prefix, but classifier APIs require `/v1`. */
+function copilotClassifier(classifier: ProviderClassifier): ProviderClassifier {
 	return {
 		classify: (model, context, options) => {
 			const defaults = copilotClientHeaders(options?.apiKey ?? "");
 			const integration = { "Copilot-Integration-Id": defaults["Copilot-Integration-Id"]! };
 			const headers = providerHeadersToRecord(defaults, model.headers, options?.headers);
+			const trimmed = model.baseUrl.replace(/\/+$/u, "");
 			return classifier.classify(
 				{
 					...model,
-					baseUrl: `${model.baseUrl.replace(/\/+$/u, "")}/v1`,
+					baseUrl: trimmed.endsWith("/v1") ? trimmed : `${trimmed}/v1`,
 				},
 				context,
 				{
@@ -385,6 +387,9 @@ export function githubCopilotProvider(): Provider<GitHubCopilotApi> {
 			"openai-completions": openAICompletionsApi(),
 			"openai-responses": openAIResponsesApi(),
 		},
-		classifiers: { "typesafe-system-one": copilotSystemOne(typesafeSystemOneApi()) },
+		classifiers: {
+			"typesafe-system-one": copilotClassifier(typesafeSystemOneApi()),
+			"openai-decisions": copilotClassifier(openAIDecisionsApi()),
+		},
 	});
 }

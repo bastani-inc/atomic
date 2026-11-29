@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { AuthOperationOptions, Credential, CredentialInfo, CredentialStore } from "@bastani/atomic-ai";
 import { AuthStorage, accountSnapshotVersion, ReadOnlyAuthStorage } from "./auth-storage.ts";
 import { containsCredential, containsCredentialValue } from "./credential-screening.ts";
-import { resolveConfigValue } from "./resolve-config-value.ts";
+import { resolveConfigValue, resolveStaticConfigValue } from "./resolve-config-value.ts";
+import type { UsageAccountKeyMatch } from "./subscription-usage-credential.js";
 import {
 	isUsageCredential,
 	type UsageProvider,
@@ -14,6 +15,16 @@ interface ReloadableCredentialStore {
 	reload(): void | Promise<void>;
 	reloadAsync?(): Promise<void>;
 	reloadIfChanged?(): boolean;
+	reloadIfChangedAsync?(): Promise<boolean>;
+}
+
+interface RawReadableCredentialStore {
+	readRawAsync(providerId: string, options?: AuthOperationOptions): Promise<Credential | undefined>;
+}
+
+function getRawReadableStore(store: CredentialStore): RawReadableCredentialStore | undefined {
+	const rawStore = store as CredentialStore & Partial<RawReadableCredentialStore>;
+	return typeof rawStore.readRawAsync === "function" ? (rawStore as RawReadableCredentialStore) : undefined;
 }
 
 function getReloadableStore(store: CredentialStore): ReloadableCredentialStore | undefined {
@@ -60,6 +71,10 @@ export class RuntimeCredentials implements CredentialStore {
 		getReloadableStore(this.store)?.reloadIfChanged?.();
 	}
 
+	async reloadIfChangedAsync(): Promise<void> {
+		await getReloadableStore(this.store)?.reloadIfChangedAsync?.();
+	}
+
 	hasCredentialSnapshot(): boolean {
 		return getSnapshotStore(this.store) !== undefined;
 	}
@@ -67,6 +82,14 @@ export class RuntimeCredentials implements CredentialStore {
 	peek(providerId: string): Credential | undefined {
 		const override = this.overrides.get(providerId);
 		return override ? { type: "api_key", key: override } : getSnapshotStore(this.store)?.peek(providerId);
+	}
+
+	async readRaw(providerId: string, options?: AuthOperationOptions): Promise<Credential | undefined> {
+		const override = this.overrides.get(providerId);
+		if (override) return { type: "api_key", key: override };
+		const rawStore = getRawReadableStore(this.store);
+		if (rawStore) return rawStore.readRawAsync(providerId, options);
+		return this.store.read(providerId, options);
 	}
 
 	/** A current credential for optional discovery, without entering the store's read queue or executing a key command. */
@@ -120,24 +143,48 @@ export class RuntimeCredentials implements CredentialStore {
 		provider: string,
 		kind: UsageProvider,
 		signal: AbortSignal,
-		token?: string,
+		expected?: string | UsageAccountKeyMatch,
 	): Promise<string | undefined> {
 		if (this.overrides.has(provider)) return undefined;
-		const matches = (credential: Credential | undefined): credential is Credential =>
-			isUsageCredential(kind, credential) && (token === undefined || usageCredentialToken(credential) === token);
-		const current = await this.store.read(provider, { signal });
-		if (!matches(current)) return undefined;
+		signal.throwIfAborted();
+		const match: UsageAccountKeyMatch = typeof expected === "string" ? { token: expected } : (expected ?? {});
+		const matchesRaw = (credential: Credential | undefined): credential is Credential => {
+			if (!credential || this.overrides.has(provider)) return false;
+			if (match.usageObservationId !== undefined && credential.usageObservationId !== match.usageObservationId) {
+				return false;
+			}
+			if (credential.type === "api_key") {
+				if (credential.key === undefined) return false;
+				const resolved = resolveStaticConfigValue(credential.key);
+				if (resolved === undefined) return false;
+				return (
+					isUsageCredential(kind, { ...credential, key: resolved }) &&
+					(match.token === undefined || resolved === match.token)
+				);
+			}
+			if (match.refreshToken !== undefined && credential.refresh !== match.refreshToken) return false;
+			return (
+				isUsageCredential(kind, credential) &&
+				(match.token === undefined || usageCredentialToken(credential) === match.token)
+			);
+		};
+		// Never invoke `store.read()` on AuthStorage here: it executes `!command` keys.
+		const rawStore = getRawReadableStore(this.store);
+		const current = rawStore
+			? await rawStore.readRawAsync(provider, { signal })
+			: await this.store.read(provider, { signal });
+		if (!matchesRaw(current)) return undefined;
 		const key = usageAccountKey(kind, current);
 		if (key || !(this.store instanceof AuthStorage)) return key;
 		const stamped = await this.store.modify(
 			provider,
 			async (latest) =>
-				matches(latest) && !usageAccountKey(kind, latest)
+				matchesRaw(latest) && !usageAccountKey(kind, latest)
 					? { ...latest, usageObservationId: randomUUID() }
 					: undefined,
 			{ signal },
 		);
-		return matches(stamped) ? usageAccountKey(kind, stamped) : undefined;
+		return matchesRaw(stamped) ? usageAccountKey(kind, stamped) : undefined;
 	}
 
 	async list(options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {

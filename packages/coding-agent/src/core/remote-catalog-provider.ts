@@ -394,7 +394,8 @@ export function withDiscoveredModels(provider: Provider, discover: DiscoverModel
 	const catalogModels = (): readonly AnyModel[] => provider.getAllModels?.() ?? provider.getModels();
 	const withDiscovered = (catalog: readonly AnyModel[]): AnyModel[] => {
 		const owned = new Set(catalog.map(modelKey));
-		return [...catalog, ...discovered.filter((model) => !owned.has(modelKey(model)))];
+		const ownedIds = new Set(catalog.map((model) => model.id));
+		return [...catalog, ...discovered.filter((model) => !owned.has(modelKey(model)) && !ownedIds.has(model.id))];
 	};
 
 	return {

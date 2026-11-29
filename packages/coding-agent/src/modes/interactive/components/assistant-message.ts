@@ -1,9 +1,25 @@
 import { isProxy } from "node:util/types";
 import type { AssistantMessage } from "@bastani/atomic-ai/compat";
-import { type Component, Container, Markdown, type MarkdownTheme, Spacer, Text } from "@bastani/atomic-tui";
+import {
+	type Component,
+	Container,
+	getCapabilities,
+	hyperlink,
+	Markdown,
+	type MarkdownTheme,
+	Spacer,
+	Text,
+} from "@bastani/atomic-tui";
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
+import {
+	CHATGPT_MANAGE_USAGE_LABEL,
+	extractOpenAiSubscriptionLimitCode,
+	limitReachedDescription,
+	normalizeOpenAiLimitReached,
+} from "../../../core/subscription-usage-openai-direct.js";
 import { stripTerminalControls } from "../../../utils/ansi.js";
 import { singleLineDisplayText, terminalDisplayText } from "../../../utils/terminal-text.ts";
+import { webUrl } from "../../../utils/web-url.js";
 import { getMarkdownTheme, theme } from "../theme/theme.js";
 import { createMarkdownTransform, hasExtensionMarkdownTransform } from "./markdown-transform.ts";
 import { ToolBlock } from "./tool-block.ts";
@@ -259,11 +275,34 @@ export class AssistantMessageComponent extends Container {
 			this.contentContainer.addChild(
 				new ToolBlock({ status: "stopped", title: "Interrupted", meta, outputPad: this.outputPad }),
 			);
-		} else if (!hasToolCalls && message.stopReason === "error") {
-			if (!isProxy(this) && noticeRules.get(Object.getPrototypeOf(this))?.(message)) return;
-			const errorMsg = message.errorMessage || "Unknown error";
-			this.contentContainer.addChild(new Spacer(1));
-			this.contentContainer.addChild(new Text(theme.fg("error", `Error: ${errorMsg}`), this.outputPad, 0));
+		} else if (message.stopReason === "error") {
+			const limitCode =
+				message.api === "openai-responses" && message.provider !== "openai-api"
+					? extractOpenAiSubscriptionLimitCode(message)
+					: undefined;
+			const limit = limitCode ? normalizeOpenAiLimitReached(limitCode) : undefined;
+			if (limit) {
+				if (!isProxy(this) && noticeRules.get(Object.getPrototypeOf(this))?.(message)) return;
+				const lines = [
+					theme.fg("error", "ChatGPT · Usage limit reached"),
+					theme.fg("muted", limitReachedDescription(limit)),
+				];
+				const safeUrl = limit.actionUrl ? webUrl(limit.actionUrl) : undefined;
+				if (safeUrl) {
+					const label = safeUrl.replace(/^https:\/\//, "");
+					const link = getCapabilities().hyperlinks ? hyperlink(label, safeUrl) : label;
+					lines.push(
+						`${theme.fg("accent", `${limit.actionLabel ?? CHATGPT_MANAGE_USAGE_LABEL}:`)} ${theme.fg("accent", link)} ${theme.fg("muted", "· Run /usage to view account status")}`,
+					);
+				}
+				this.contentContainer.addChild(new Spacer(1));
+				this.contentContainer.addChild(new Text(lines.join("\n"), this.outputPad, 0));
+			} else if (!hasToolCalls) {
+				if (!isProxy(this) && noticeRules.get(Object.getPrototypeOf(this))?.(message)) return;
+				const errorMsg = message.errorMessage || "Unknown error";
+				this.contentContainer.addChild(new Spacer(1));
+				this.contentContainer.addChild(new Text(theme.fg("error", `Error: ${errorMsg}`), this.outputPad, 0));
+			}
 		}
 	}
 }

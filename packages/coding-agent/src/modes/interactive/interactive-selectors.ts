@@ -1,4 +1,5 @@
 import { listUsageAccounts, loadAccountUsage, loadSubscriptionUsage } from "../../core/subscription-usage.js";
+import { openBrowser } from "../../utils/open-browser.ts";
 import { onInteractiveEngineProjectTrustChanged } from "../interactive-engine/extension-ui-bridge.ts";
 import { IsolatedInteractiveRuntime } from "../interactive-engine/isolated-runtime.js";
 import type { SettingsCallbacks, SettingsConfig } from "./components/settings-selector-types.ts";
@@ -76,6 +77,7 @@ InteractiveModeBase.prototype.showUsageSelector = function (this: InteractiveMod
 							})
 						).accounts,
 			currentProvider: () => this.session.model?.provider,
+			openUrl: (url) => openBrowser(url),
 			requestRender: () => this.ui.requestRender(),
 			close: () => {
 				done();

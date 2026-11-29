@@ -336,15 +336,30 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 				normalizeProviderError(error),
 				`${model.provider === "openai" || model.provider === "openai-api" ? "OpenAI" : model.provider} API error`,
 			);
+			const providerCode = responsesProviderErrorCode(error);
+			const normalizedCode = providerCode?.trim().toLowerCase();
 			// On ChatGPT Business plans, the workspace admin also sets a per-user limit.
-			if (errorMessage.includes("subscription_sharing_usage_limit_exceeded")) {
+			const subscriptionLimitCode =
+				normalizedCode === "subscription_sharing_usage_limit_exceeded" ||
+				normalizedCode === "subscription_sharing_workplace_individual_usage_limit_exceeded"
+					? normalizedCode
+					: normalizedCode !== undefined
+						? undefined
+						: /(?:^|[^a-z0-9_])subscription_sharing_workplace_individual_usage_limit_exceeded(?:$|[^a-z0-9_])/i.test(
+									errorMessage,
+							  )
+							? "subscription_sharing_workplace_individual_usage_limit_exceeded"
+							: /(?:^|[^a-z0-9_])subscription_sharing_usage_limit_exceeded(?:$|[^a-z0-9_])/i.test(errorMessage)
+								? "subscription_sharing_usage_limit_exceeded"
+								: undefined;
+			if (subscriptionLimitCode === "subscription_sharing_usage_limit_exceeded") {
 				output.errorMessage = `${errorMessage}\nCheck your ChatGPT usage: ${CHATGPT_USAGE_URL}`;
-			} else if (errorMessage.includes("subscription_sharing_workplace_individual_usage_limit_exceeded")) {
+			} else if (subscriptionLimitCode === "subscription_sharing_workplace_individual_usage_limit_exceeded") {
 				output.errorMessage = `${errorMessage}\n${CHATGPT_WORKSPACE_LIMIT_HINT}`;
 			} else {
 				output.errorMessage = errorMessage;
 			}
-			appendProviderResponseFailureDiagnostic(output, error, responsesProviderErrorCode(error));
+			appendProviderResponseFailureDiagnostic(output, error, providerCode);
 			recordTlsCertificateRefusal(output, error);
 			if (model.provider === "github-copilot") recordGitHubCopilotFailure(output, error, streamAttempt.snapshot());
 			stream.push({ type: "error", reason: output.stopReason, error: output });

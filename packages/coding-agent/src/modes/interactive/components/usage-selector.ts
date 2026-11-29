@@ -17,6 +17,12 @@ import {
 import { renderLayoutFrame } from "@bastani/atomic-tui/dist/layout.js";
 import type { AccountUsage, UsageRow } from "../../../core/subscription-usage.js";
 import type { UsageWindow } from "../../../core/subscription-usage-endpoints.js";
+import {
+	CHATGPT_MANAGE_USAGE_LABEL,
+	limitReachedDescription,
+	normalizeOpenAiLimitReached,
+} from "../../../core/subscription-usage-openai-direct.js";
+import { webUrl } from "../../../utils/web-url.js";
 import { theme } from "../theme/theme.js";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { navActionText, navFirstKeyText } from "./nav-keys.ts";
@@ -27,6 +33,7 @@ interface UsageSelectorOptions {
 	load(provider: string, refresh: boolean): Promise<AccountUsage>;
 	observed?(): Promise<AccountUsage[]>;
 	currentProvider?(): string | undefined;
+	openUrl?(url: string): void;
 	requestRender(): void;
 	close(): void;
 	terminalRows(): number;
@@ -41,6 +48,49 @@ function fixedLines(lines: string[]): Component {
 
 function hasWindows(row: UsageRow | undefined): row is Extract<AccountUsage, { status: "ready" }> {
 	return row?.status === "ready" && row.windows.length > 0;
+}
+
+function limitOf(row: UsageRow | undefined) {
+	return row?.status === "ready" ? normalizeOpenAiLimitReached(row.limitReached) : undefined;
+}
+
+function hasVisibleUsage(row: UsageRow | undefined): row is Extract<AccountUsage, { status: "ready" }> {
+	return hasWindows(row) || limitOf(row) !== undefined;
+}
+
+function rowObservedAt(row: UsageRow | undefined): string | undefined {
+	if (!row || row.status === "loading" || row.status === "failed") return undefined;
+	return row.observedAt;
+}
+
+function rowObservedMs(row: UsageRow | undefined): number | undefined {
+	const value = rowObservedAt(row);
+	if (!value) return undefined;
+	const ms = Date.parse(value);
+	return Number.isFinite(ms) ? ms : undefined;
+}
+
+function rowSignature(row: UsageRow): string {
+	if (row.status === "ready") {
+		return JSON.stringify({
+			status: row.status,
+			windows: row.windows,
+			limitReached: limitOf(row),
+			usageUrl: row.usageUrl,
+		});
+	}
+	if (row.status === "unavailable") {
+		return JSON.stringify({ status: row.status, reason: row.reason, usageUrl: row.usageUrl });
+	}
+	return JSON.stringify({ status: row.status });
+}
+
+function manageUrlForRow(row: UsageRow): string | undefined {
+	const limit = limitOf(row);
+	if (limit) return limit.actionUrl ? webUrl(limit.actionUrl) : undefined;
+	if (row.status === "unavailable" && row.usageUrl) return webUrl(row.usageUrl);
+	if (row.status === "ready" && row.usageUrl) return webUrl(row.usageUrl);
+	return undefined;
 }
 
 function safeLabel(text: string): string {
@@ -91,6 +141,7 @@ function windowLines(window: UsageWindow, width: number, labelWidth: number, now
 export class UsageSelector implements Component {
 	readonly capturesViewportInput = true;
 	private readonly rows = new Map<string, UsageRow>();
+	private readonly watermarks = new Map<string, number>();
 	private loading = false;
 	private checking = false;
 	private poll?: ReturnType<typeof setInterval>;
@@ -123,15 +174,30 @@ export class UsageSelector implements Component {
 		try {
 			const rows = await this.options.list();
 			if (revision !== this.revision) return;
+			if (refresh) this.watermarks.clear();
+			const nextProviders = new Set(rows.map((row) => row.provider));
+			for (const provider of this.watermarks.keys()) {
+				if (!nextProviders.has(provider)) this.watermarks.delete(provider);
+			}
+			const previous = new Map(this.rows);
 			this.rows.clear();
-			for (const row of rows) this.rows.set(row.provider, row);
+			for (const row of rows) {
+				const prior = previous.get(row.provider);
+				this.rows.set(
+					row.provider,
+					!refresh && row.status === "loading" && prior && hasVisibleUsage(prior) ? prior : row,
+				);
+				const ms = rowObservedMs(row);
+				if (ms !== undefined)
+					this.watermarks.set(row.provider, Math.max(this.watermarks.get(row.provider) ?? 0, ms));
+			}
 			this.options.requestRender();
 			this.checkObservations();
 			await Promise.all(
 				rows.map(async (row) => {
 					if (row.status !== "loading") return;
 					const result = await this.options.load(row.provider, refresh).catch(() => undefined);
-					if (revision === this.revision && result) this.update(result);
+					if (revision === this.revision && result) this.update(result, false);
 				}),
 			);
 		} catch {
@@ -144,15 +210,26 @@ export class UsageSelector implements Component {
 		}
 	}
 
-	private update(row: AccountUsage): void {
+	private update(row: AccountUsage, fromPoll: boolean): void {
 		const current = this.rows.get(row.provider);
-		if (
-			!current ||
-			(hasWindows(current) && (!hasWindows(row) || (current.observedAt ?? "") > (row.observedAt ?? "")))
-		)
+		if (!current) return;
+		const watermark = this.watermarks.get(row.provider);
+		const incomingMs = rowObservedMs(row);
+		const incomingVisible = hasVisibleUsage(row);
+		const currentVisible = hasVisibleUsage(current);
+		const isConfirmedClear =
+			incomingMs !== undefined &&
+			((row.status === "unavailable" && row.reason === "not_observed") ||
+				(row.status === "ready" && !incomingVisible));
+		if (fromPoll && !incomingVisible && !isConfirmedClear) return;
+		if (watermark !== undefined) {
+			if (incomingMs === undefined) return;
+			if (incomingMs < watermark) return;
+		} else if (currentVisible && !incomingVisible && !isConfirmedClear) {
 			return;
-		if (hasWindows(current) && hasWindows(row) && JSON.stringify(current.windows) === JSON.stringify(row.windows))
-			return;
+		}
+		if (incomingMs !== undefined) this.watermarks.set(row.provider, Math.max(watermark ?? 0, incomingMs));
+		if (rowSignature(current) === rowSignature(row)) return;
 		this.rows.set(row.provider, row);
 		this.options.requestRender();
 	}
@@ -166,7 +243,7 @@ export class UsageSelector implements Component {
 			.then(
 				(rows) => {
 					if (revision !== this.revision) return;
-					for (const row of rows) if (hasWindows(row)) this.update(row);
+					for (const row of rows) this.update(row, true);
 				},
 				() => {},
 			)
@@ -175,10 +252,46 @@ export class UsageSelector implements Component {
 			});
 	}
 
+	private sortedRows(): UsageRow[] {
+		const current = this.options.currentProvider?.();
+		return Array.from(this.rows.values(), (row) => ({
+			row,
+			limited: limitOf(row) !== undefined ? 1 : 0,
+			// Accounts without figures sort below even a window with 0% used.
+			highest: hasWindows(row) ? Math.max(...row.windows.map((window) => window.usedPercent)) : -1,
+		}))
+			.sort(
+				(a, b) =>
+					b.limited - a.limited ||
+					b.highest - a.highest ||
+					Number(b.row.provider === current) - Number(a.row.provider === current) ||
+					a.row.name.localeCompare(b.row.name) ||
+					a.row.provider.localeCompare(b.row.provider),
+			)
+			.map(({ row }) => row);
+	}
+
+	private activeManageUsageUrl(): string | undefined {
+		for (const row of this.sortedRows()) {
+			const url = manageUrlForRow(row);
+			if (url) return url;
+		}
+		return undefined;
+	}
+
 	handleInput(data: string): boolean {
 		const keys = getKeybindings();
 		if (keys.matches(data, "tui.select.cancel")) this.options.close();
-		else if (matchesKey(data, "r") && !this.loading) void this.reload(true);
+		else if (matchesKey(data, "m") && this.options.openUrl) {
+			const target = this.activeManageUsageUrl();
+			if (target) {
+				try {
+					this.options.openUrl(target);
+				} catch {
+					// Browser launcher failures must not interrupt the usage panel.
+				}
+			} else return false;
+		} else if (matchesKey(data, "r") && !this.loading) void this.reload(true);
 		else if (matchesKey(data, "up") || keys.matches(data, "tui.altScreen.lineUp")) this.viewport.scrollBy(-1);
 		else if (matchesKey(data, "down") || keys.matches(data, "tui.altScreen.lineDown")) this.viewport.scrollBy(1);
 		else if (keys.matches(data, "tui.altScreen.pageUp")) this.viewport.scrollBy(-this.viewport.viewportHeight);
@@ -193,33 +306,48 @@ export class UsageSelector implements Component {
 		const body: string[] = [];
 		const now = Date.now();
 		const add = (value: string) => body.push(...wrapTextWithAnsi(value, inner));
-		const current = this.options.currentProvider?.();
-		const rows = Array.from(this.rows.values(), (row) => ({
-			row,
-			// Accounts without figures sort below even a window with 0% used.
-			highest: hasWindows(row) ? Math.max(...row.windows.map((window) => window.usedPercent)) : -1,
-		}));
-		rows.sort(
-			(a, b) =>
-				b.highest - a.highest ||
-				Number(b.row.provider === current) - Number(a.row.provider === current) ||
-				a.row.name.localeCompare(b.row.name) ||
-				a.row.provider.localeCompare(b.row.provider),
-		);
+		const rows = this.sortedRows();
 		const indent = inner >= 20 ? "  " : "";
 		const detailWidth = inner - indent.length;
-		for (const { row } of rows) {
+		const noColorMarker = theme.getStyleLevel() === 0 ? " !!" : "";
+		for (const row of rows) {
 			if (body.length) body.push("");
 			const id = row.provider === row.name ? "" : theme.fg("muted", ` · ${safeLabel(row.provider)}`);
 			add(`${theme.bold(safeLabel(row.name))}${id}`);
-			if (hasWindows(row)) {
+			const limit = limitOf(row);
+			if (limit) {
+				for (const line of wrapTextWithAnsi(
+					theme.fg("error", `Usage limit reached${noColorMarker}`),
+					detailWidth,
+				)) {
+					body.push(`${indent}${line}`);
+				}
+				for (const line of wrapTextWithAnsi(theme.fg("muted", limitReachedDescription(limit)), detailWidth)) {
+					body.push(`${indent}${line}`);
+				}
+				const safeUrl = limit.actionUrl ? webUrl(limit.actionUrl) : undefined;
+				if (safeUrl) {
+					const label = safeUrl.replace(/^https:\/\//, "");
+					const link = getCapabilities().hyperlinks ? hyperlink(label, safeUrl) : label;
+					const action = `${theme.fg("accent", `${limit.actionLabel ?? CHATGPT_MANAGE_USAGE_LABEL}:`)} ${theme.fg("accent", link)}`;
+					for (const line of wrapTextWithAnsi(action, detailWidth)) body.push(`${indent}${line}`);
+				}
+				if (hasWindows(row)) {
+					body.push("");
+					const labelWidth = Math.min(18, Math.max(...row.windows.map((window) => windowLabel(window).length)));
+					for (const [index, window] of row.windows.entries()) {
+						if (index > 0) body.push("");
+						for (const line of windowLines(window, detailWidth, labelWidth, now)) body.push(`${indent}${line}`);
+					}
+				}
+			} else if (hasWindows(row)) {
 				const labelWidth = Math.min(18, Math.max(...row.windows.map((window) => windowLabel(window).length)));
 				for (const [index, window] of row.windows.entries()) {
 					if (index > 0) body.push("");
 					for (const line of windowLines(window, detailWidth, labelWidth, now)) body.push(`${indent}${line}`);
 				}
 			} else {
-				const usageUrl = row.status === "unavailable" ? row.usageUrl : undefined;
+				const usageUrl = row.status === "unavailable" && row.usageUrl ? webUrl(row.usageUrl) : undefined;
 				let detail = "Not available";
 				if (usageUrl) {
 					const label = usageUrl.replace(/^https:\/\//, "");
@@ -247,7 +375,8 @@ export class UsageSelector implements Component {
 		const down = navActionText(bindings, "tui.altScreen.lineDown") || "↓";
 		const scroll = up === "↑" && down === "↓" ? "↑↓" : `${up}/${down}`;
 		const cancel = navFirstKeyText(bindings, "tui.select.cancel") || "esc";
-		const keys = `${theme.bold(scroll)} scroll · ${theme.bold("r")} refresh · ${theme.bold(cancel)} cancel`;
+		const manage = this.options.openUrl && this.activeManageUsageUrl() ? ` · ${theme.bold("m")} manage usage` : "";
+		const keys = `${theme.bold(scroll)} scroll${manage} · ${theme.bold("r")} refresh · ${theme.bold(cancel)} cancel`;
 		const head = [
 			...this.border.render(width),
 			`${pad}${truncateToWidth(theme.bold("Subscription usage"), inner)}`,

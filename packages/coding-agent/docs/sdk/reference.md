@@ -6,13 +6,18 @@ description: "Complete API reference for Atomic SDK session options, model scopi
 
 ## Subscription usage
 
-Use `getSubscriptionUsage()` in a script to see how much of your accounts' allowances you've used, without starting a chat. It returns the same report as `atomic usage --json`, including API-key accounts.
+Use `getSubscriptionUsage()` in a script or app to see how much of your accounts' allowances you've used — including Claude, OpenAI Codex, Sign in with ChatGPT (`openai`), GitHub Copilot, Kimi For Coding, Z.AI, Z.AI Coding CN, xAI, and OpenRouter — without starting a chat. It returns the exact same report as `atomic usage --json` and the `get_usage` RPC command, including pay-per-token API-key accounts.
 
 ```typescript
 import { getSubscriptionUsage } from "@bastani/atomic";
 
-const { accounts } = await getSubscriptionUsage({ accounts: ["openai-codex"] });
+const { accounts } = await getSubscriptionUsage({ accounts: ["openai", "github-copilot"] });
 for (const account of accounts) {
+  if (account.status === "ready" && account.limitReached) {
+    const link = account.limitReached.actionUrl ? ` — ${account.limitReached.actionLabel}: ${account.limitReached.actionUrl}` : "";
+    console.log(`${account.name}: usage limit reached${link}`);
+    continue;
+  }
   if (account.status !== "ready") {
     console.log(`${account.name}: ${account.message}`);
     continue;
@@ -23,15 +28,15 @@ for (const account of accounts) {
 }
 ```
 
-Example output: `OpenAI Codex: Weekly, 87% used`.
+Example output: `GitHub Copilot: Premium requests, 60% used` or `OpenAI: usage limit reached — Manage usage: https://chatgpt.com/settings/usage`.
 
-Omit `accounts` to check all configured accounts. Pass `maxAgeMs: 0` to check again instead of reusing a recent check, or pass `signal` to cancel. To use the accounts from an existing SDK session, pass `modelRuntime: session.modelRuntime`.
+Omit `accounts` to check all configured accounts. Pass `maxAgeMs: 0` to bypass the 60-second cache and check again, or pass `signal` to cancel. To use the accounts and provider aliases from an existing SDK session, pass `modelRuntime: session.modelRuntime`.
 
-Each account's `availability` is `"available"` or `"unavailable"`. An available API-key account need not have subscription windows. The separate `status` tells you how the check went: `"ready"`, `"unavailable"`, or `"failed"`. A provider that takes too long can return `reason: "timeout"` and a readable `message`, while other accounts still return figures.
+Each account's `availability` is `"available"` or `"unavailable"`. An available account can have usage `windows`, a remembered `limitReached` state (with `SubscriptionUsageLimitReached` exported from `@bastani/atomic`), or be a configured pay-per-token API key. The separate `status` tells you how the check went: `"ready"`, `"unavailable"`, or `"failed"`. A provider that takes too long returns `reason: "timeout"` and a readable `message`, while other accounts still return their figures.
 
 If the call throws `Could not read subscription accounts.`, Atomic could not make the report at all. A cancelled call throws the reason from the supplied `signal` instead.
 
-See [Check subscription usage](/guides/subscription-usage#json-and-sdk-contract) for the report fields.
+See [Check subscription usage](/guides/subscription-usage#json-rpc-and-sdk-report-fields) for the full report contract and provider support table.
 
 ## Options reference
 

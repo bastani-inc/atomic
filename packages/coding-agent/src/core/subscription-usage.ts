@@ -1,15 +1,22 @@
-import { normalizeProviderId } from "@bastani/atomic-ai";
+import { type Credential, normalizeProviderId } from "@bastani/atomic-ai";
 import { withProviderTimeout } from "@bastani/atomic-ai/utils/provider-waits/timeout";
 import { raceWithAbortSignal } from "../utils/abort.js";
 import type { ModelRuntime } from "./model-runtime.js";
 import { isOfflineModeEnabled } from "./package-manager-env.ts";
 import { codexAccountId } from "./provider-account.ts";
+import type { AuthStatus } from "./provider-composer-internal.ts";
+import { resolveStaticConfigValue } from "./resolve-config-value.ts";
 import {
 	type StoredUsage,
 	type UsageObservationStore,
 	usageObservationStore,
 } from "./storage/session/usage-observations.js";
-import { readSubscriptionCredential } from "./subscription-usage-credential.js";
+import {
+	readSubscriptionCredential,
+	readSubscriptionUsageContext,
+	type SubscriptionUsageContext,
+	type UsageAccountKeyMatch,
+} from "./subscription-usage-credential.js";
 import {
 	fetchSubscriptionUsage,
 	type UsageDetails,
@@ -18,18 +25,35 @@ import {
 	type UsageIssue,
 	type UsageUnavailable,
 } from "./subscription-usage-endpoints.js";
-import { readUsageAccountKey, type UsageProvider, usageCredentialToken } from "./subscription-usage-identity.js";
+import {
+	openAiDirectLocalAccountKey,
+	openAiDirectOpaqueTokenKey,
+	readUsageAccountKey,
+	type UsageProvider,
+} from "./subscription-usage-identity.js";
 import {
 	observedOpenAiDirectUsage,
 	observedSubscriptionUsage,
+	reconcileOpenAiDirectUsage,
 	subscriptionBearer,
 	subscriptionCredentialKey,
 } from "./subscription-usage-observations.js";
+import { CHATGPT_USAGE_URL, normalizeOpenAiLimitReached } from "./subscription-usage-openai-direct.js";
+import {
+	didTokenUsageCredentialSwitch,
+	isCopilotOAuthUsageHostAllowed,
+	isKimiCodingUsageHostAllowed,
+	isStaticStoredApiKey,
+	isTokenUsageKind,
+	isTokenUsageLocallyUnavailable,
+	resolveTokenUsageAuth,
+	resolveTokenUsageEndpointKind,
+	TOKEN_USAGE_ENV_VARS,
+} from "./subscription-usage-token-auth.js";
 
 const USAGE_TIMEOUT_MS = 5_000;
 const CACHE_MS = 60_000;
 const OBSERVATION_WAIT_MS = 1_000;
-const CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage";
 const usageProviders: Readonly<Partial<Record<string, UsageProvider>>> = {
 	anthropic: "claude",
 	openai: "openai-direct",
@@ -37,6 +61,8 @@ const usageProviders: Readonly<Partial<Record<string, UsageProvider>>> = {
 	xai: "xai",
 	"github-copilot": "copilot",
 	"kimi-coding": "kimi",
+	zai: "zai",
+	"zai-coding-cn": "zai-cn",
 	openrouter: "openrouter",
 };
 
@@ -51,23 +77,31 @@ export interface UsageAccount {
 
 type AccountUsageResult = UsageAccount &
 	(
-		| ({ status: "ready"; source: "live"; observedAt?: string } & UsageDetails)
+		| ({ status: "ready"; source: "live"; observedAt?: string; usageUrl?: string } & UsageDetails)
 		| ({
 				status: "ready";
 				source: "recent_response";
 				observedAt?: string;
 				reason: UsageIssue;
 				message: string;
+				usageUrl?: string;
 		  } & UsageDetails)
-		| ({ status: "ready"; source: "last_request"; observedAt: string } & UsageDetails)
+		| ({ status: "ready"; source: "last_request"; observedAt: string; usageUrl?: string } & UsageDetails)
 		| ({
 				status: "ready";
 				source: "stored";
 				observedAt: string;
 				reason?: SubscriptionUsageReason;
 				message?: string;
+				usageUrl?: string;
 		  } & UsageDetails)
-		| { status: "unavailable"; reason: UnavailableReason; message: string; usageUrl?: string }
+		| {
+				status: "unavailable";
+				reason: UnavailableReason;
+				message: string;
+				usageUrl?: string;
+				observedAt?: string;
+		  }
 		| { status: "failed"; reason: UsageFailure; message: string }
 	);
 export type SubscriptionUsageAvailability = "available" | "unavailable";
@@ -78,6 +112,7 @@ function hasFigures(details: UsageDetails): boolean {
 	return Boolean(
 		details.windows.length ||
 			details.rateLimits?.length ||
+			details.limitReached ||
 			details.resetCredits !== undefined ||
 			details.credits ||
 			details.extraUsage ||
@@ -113,30 +148,90 @@ interface AccountUsageOptions {
 	timeoutMs?: number;
 }
 
-function accountType(
+function effectiveAuthStatus(runtime: ModelRuntime, provider: string, context: SubscriptionUsageContext): AuthStatus {
+	if (context.isRuntimeOverride) return { configured: true, source: "runtime" };
+	if (context.rawCredential !== undefined) return { configured: true, source: "stored" };
+	const status = runtime.getProviderAuthStatus(provider, { refresh: false });
+	if (status.source === "stored") return { configured: false };
+	return status;
+}
+
+function accountTypeFromContext(
 	runtime: ModelRuntime,
 	provider: string,
-	refresh = true,
-): { account: UsageAccount; subscription: boolean; kind?: UsageProvider; reason?: UnavailableReason } {
+	context: SubscriptionUsageContext,
+): {
+	account: UsageAccount;
+	subscription: boolean;
+	kind?: UsageProvider;
+	reason?: UnavailableReason;
+	status: AuthStatus;
+} {
 	const registered = runtime.getProvider(provider);
-	const status = runtime.getProviderAuthStatus(provider, { refresh });
+	const status = effectiveAuthStatus(runtime, provider, context);
 	const source = runtime.getBuiltinAccountProvider(provider);
 	const kind = source ? usageProviders[source] : undefined;
-	const credential = runtime.getCredentialSnapshot(provider);
+	const credential = context.rawCredential;
+	const storedType = context.storedType;
+	const nativeEnv = status.source === "environment" && !context.hasConfiguredApiKey;
 	const claudeToken =
 		kind === "claude" &&
 		((status.source === "stored" && credential?.type === "api_key" && credential.key?.startsWith("sk-ant-oat")) ||
-			(status.source === "environment" && status.label === "ANTHROPIC_OAUTH_TOKEN"));
-	const oauth =
-		status.source === "stored" && (credential?.type ?? runtime.getStoredCredentialType(provider)) === "oauth";
+			(nativeEnv && status.label === "ANTHROPIC_OAUTH_TOKEN"));
+	const tokenEnvVar = isTokenUsageKind(kind) ? TOKEN_USAGE_ENV_VARS[kind] : undefined;
+	const apiTokenSubscription =
+		tokenEnvVar !== undefined &&
+		((status.source === "stored" && storedType === "api_key") ||
+			status.source === "runtime" ||
+			(nativeEnv && status.label === tokenEnvVar));
+	const oauth = status.source === "stored" && storedType === "oauth";
 	const account = { provider, name: registered?.name ?? provider, current: false };
 	const subscription =
-		status.configured && (claudeToken || (oauth && registered?.auth.oauth?.isSubscription === true));
-	if (status.configured && (oauth || claudeToken)) {
-		if (kind) return { account, subscription, kind };
-		return { account, subscription, reason: "unsupported" };
+		status.configured &&
+		(claudeToken ||
+			apiTokenSubscription ||
+			(oauth && (registered?.auth.oauth?.isSubscription === true || isTokenUsageKind(kind))));
+	if (status.configured && (oauth || claudeToken || apiTokenSubscription)) {
+		if (kind) return { account, subscription, kind, status };
+		return { account, subscription, reason: "unsupported", status };
 	}
-	return { account, subscription, reason: status.configured ? "api_key" : "not_signed_in" };
+	return { account, subscription, reason: status.configured ? "api_key" : "not_signed_in", status };
+}
+
+function isPersistableLogin(kind: UsageProvider, context: SubscriptionUsageContext): boolean {
+	if (context.isRuntimeOverride || !context.rawCredential) return false;
+	const credential = context.rawCredential;
+	if (credential.type === "oauth") return true;
+	if (!isStaticStoredApiKey(credential.key)) return false;
+	if (kind === "claude") return resolveStaticConfigValue(credential.key)?.startsWith("sk-ant-oat") === true;
+	return isTokenUsageKind(kind);
+}
+
+function keyMatchForCredential(kind: UsageProvider, credential: Credential | undefined): UsageAccountKeyMatch {
+	if (!credential) return {};
+	if (credential.type === "oauth") {
+		return {
+			token: credential.access,
+			...(kind === "copilot" ? { refreshToken: credential.refresh } : {}),
+			...(credential.usageObservationId ? { usageObservationId: credential.usageObservationId } : {}),
+		};
+	}
+	const resolved = credential.key === undefined ? undefined : resolveStaticConfigValue(credential.key);
+	return {
+		...(resolved !== undefined ? { token: resolved } : {}),
+		...(credential.usageObservationId ? { usageObservationId: credential.usageObservationId } : {}),
+	};
+}
+
+function loginSecrets(credential: Credential | undefined, token: string): string[] {
+	const secrets: string[] = [token];
+	if (credential?.type === "oauth") {
+		if (credential.access) secrets.push(credential.access);
+		if (credential.refresh) secrets.push(credential.refresh);
+	} else if (credential?.type === "api_key" && credential.key) {
+		secrets.push(credential.key);
+	}
+	return secrets;
 }
 
 export async function listUsageAccounts(
@@ -147,25 +242,26 @@ export async function listUsageAccounts(
 ): Promise<UsageRow[]> {
 	const credentials = await runtime.listCredentials({ signal });
 	const catalog = runtime.getProviders();
-	// Synchronize the runtime once after reading storage, not once for each provider in the catalog.
-	if (catalog[0]) runtime.getProviderAuthStatus(catalog[0].id);
 	const providers = new Set([
 		...credentials.map(({ providerId }) => providerId),
 		...catalog
 			.filter(({ id }) => runtime.getProviderAuthStatus(id, { refresh: false }).configured)
 			.map(({ id }) => id),
 	]);
-	return [...providers]
-		.flatMap((provider): UsageRow[] => {
-			const { account, reason, subscription } = accountType(runtime, provider, false);
-			if (subscriptionsOnly && !subscription) return [];
+	const inspectSignal = signal ?? new AbortController().signal;
+	const rows = await Promise.all(
+		[...providers].map(async (provider): Promise<UsageRow | undefined> => {
+			const context = await runtime[readSubscriptionUsageContext](provider, inspectSignal);
+			const { account, reason, subscription } = accountTypeFromContext(runtime, provider, context);
+			if (subscriptionsOnly && !subscription) return undefined;
 			account.current = !subscriptionsOnly && provider === current;
-			return [
-				reason
-					? withAvailability({ ...account, status: "unavailable", reason, message: usageReason[reason] })
-					: { ...account, status: "loading" },
-			];
-		})
+			return reason
+				? withAvailability({ ...account, status: "unavailable", reason, message: usageReason[reason] })
+				: { ...account, status: "loading" };
+		}),
+	);
+	return rows
+		.filter((row): row is UsageRow => row !== undefined)
 		.sort(
 			(a, b) =>
 				Number(b.current) - Number(a.current) ||
@@ -174,8 +270,23 @@ export async function listUsageAccounts(
 		);
 }
 
-const cache = new Map<string, { observedAt: number; result: UsageFetchResult }>();
+interface CacheEntry {
+	observedAt: number;
+	result: UsageFetchResult;
+	persisted: boolean;
+}
+
+const runtimeCaches = new WeakMap<ModelRuntime, Map<string, CacheEntry>>();
 const RETAIN_CACHE_MS = 15 * 60_000;
+
+function cacheForRuntime(runtime: ModelRuntime): Map<string, CacheEntry> {
+	let map = runtimeCaches.get(runtime);
+	if (!map) {
+		map = new Map<string, CacheEntry>();
+		runtimeCaches.set(runtime, map);
+	}
+	return map;
+}
 
 export async function loadAccountUsage(
 	runtime: ModelRuntime,
@@ -193,89 +304,268 @@ async function resolveAccountUsage(
 	options: AccountUsageOptions,
 ): Promise<AccountUsageResult> {
 	options.signal?.throwIfAborted();
-	const { account, kind, reason } = accountType(runtime, provider);
+	const contextSignal = options.signal ?? new AbortController().signal;
+	const initialContext = await runtime[readSubscriptionUsageContext](provider, contextSignal);
+	const { account, kind, reason, status } = accountTypeFromContext(runtime, provider, initialContext);
 	account.current = provider === current;
 	if (!kind) {
 		const unavailable = reason ?? "unsupported";
 		return { ...account, status: "unavailable", reason: unavailable, message: usageReason[unavailable] };
 	}
+	const credential = initialContext.rawCredential;
+	const initialBaseUrl = runtime.getProvider(provider)?.baseUrl;
+	if (
+		isTokenUsageKind(kind) &&
+		isTokenUsageLocallyUnavailable({
+			kind,
+			credential,
+			storedType: initialContext.storedType,
+			statusSource: status.source,
+			statusLabel: status.label,
+			baseUrl: initialBaseUrl,
+			configuredBaseUrl: initialContext.configuredBaseUrl,
+			env: process.env,
+		})
+	) {
+		return { ...account, status: "unavailable", reason: "no_subscription", message: usageReason.no_subscription };
+	}
+	const initialIsOAuth =
+		credential?.type === "oauth" || (status.source === "stored" && initialContext.storedType === "oauth");
+	const storageKind: UsageProvider = isTokenUsageKind(kind)
+		? initialIsOAuth
+			? kind === "zai" || kind === "zai-cn"
+				? (resolveTokenUsageEndpointKind(kind, initialBaseUrl, process.env) ?? kind)
+				: kind
+			: (resolveTokenUsageEndpointKind(kind, initialBaseUrl, process.env) ?? kind)
+		: kind;
+	const persistable = isPersistableLogin(storageKind, initialContext);
+	const initialKeyMatch = persistable ? keyMatchForCredential(storageKind, credential) : undefined;
 	const store = options.store ?? usageObservationStore(runtime);
 	const attempt = <T>(operation: (signal: AbortSignal) => Promise<T>) =>
 		withProviderTimeout(OBSERVATION_WAIT_MS, options.signal, operation, "Stored subscription usage").catch(
 			() => undefined,
 		);
-	const fromStorage = store
-		? attempt(async (signal) => {
-				const key = await runtime[readUsageAccountKey](provider, kind, signal);
-				return key ? store.read(key) : undefined;
-			})
-		: undefined;
-	const credential = runtime.getCredentialSnapshot(provider);
-	let token = credential
-		? usageCredentialToken(credential)
-		: kind === "claude"
-			? process.env.ANTHROPIC_OAUTH_TOKEN
+	const fromStorage =
+		store && persistable
+			? attempt(async (signal) => {
+					const key = await runtime[readUsageAccountKey](provider, storageKind, signal, initialKeyMatch);
+					if (!key) return undefined;
+					const observation = await store.read(key);
+					const stamped = (await runtime[readSubscriptionUsageContext](provider, signal)).rawCredential
+						?.usageObservationId;
+					return { key, observation, stamped };
+				})
 			: undefined;
-	if (kind === "openai-direct" && !token) {
-		const direct = await attempt((signal) => runtime[readSubscriptionCredential](provider, signal));
-		if (direct?.type === "oauth") token = direct.access;
-	}
+	let token =
+		credential?.type === "oauth"
+			? credential.access
+			: credential?.type === "api_key" && credential.key !== undefined
+				? resolveStaticConfigValue(credential.key)
+				: kind === "claude" && !initialContext.hasConfiguredApiKey
+					? process.env.ANTHROPIC_OAUTH_TOKEN
+					: undefined;
 	const offline = isOfflineModeEnabled();
-	const failure = { status: "unavailable", reason: "no_subscription" } as const;
+	let suppressStored = false;
 	let fetched: { observedAt: number; result: UsageFetchResult } | undefined;
+	let pinnedObservationId = credential?.usageObservationId;
+
+	const bindingStillValid = async (expectedKind: UsageProvider): Promise<{ valid: boolean; refused: boolean }> => {
+		const latest = await runtime[readSubscriptionUsageContext](provider, contextSignal);
+		const pinnedInitial =
+			credential && pinnedObservationId && !credential.usageObservationId
+				? { ...credential, usageObservationId: pinnedObservationId }
+				: credential;
+		if (
+			latest.authGeneration !== initialContext.authGeneration ||
+			latest.isRuntimeOverride !== initialContext.isRuntimeOverride ||
+			didTokenUsageCredentialSwitch(pinnedInitial, latest.rawCredential)
+		) {
+			return { valid: false, refused: false };
+		}
+		if (isTokenUsageKind(kind)) {
+			const currentBaseUrl = runtime.getProvider(provider)?.baseUrl;
+			const isOAuthNow =
+				latest.rawCredential?.type === "oauth" || (status.source === "stored" && latest.storedType === "oauth");
+			if (isOAuthNow) {
+				if (
+					kind === "copilot" &&
+					!isCopilotOAuthUsageHostAllowed(latest.rawCredential, latest.configuredBaseUrl, process.env)
+				) {
+					return { valid: false, refused: true };
+				}
+				if (kind === "kimi" && !isKimiCodingUsageHostAllowed(currentBaseUrl)) {
+					return { valid: false, refused: true };
+				}
+				if (kind === "zai" || kind === "zai-cn") {
+					const resolvedKind = resolveTokenUsageEndpointKind(kind, currentBaseUrl, process.env);
+					if (!resolvedKind) return { valid: false, refused: true };
+					if (resolvedKind !== expectedKind) return { valid: false, refused: false };
+				}
+			} else {
+				const resolvedKind = resolveTokenUsageEndpointKind(kind, currentBaseUrl, process.env);
+				if (!resolvedKind) return { valid: false, refused: true };
+				if (resolvedKind !== expectedKind) return { valid: false, refused: false };
+			}
+		}
+		return { valid: true, refused: false };
+	};
+
+	const cache = cacheForRuntime(runtime);
 	if (!options.observedOnly && !offline && kind !== "openai-direct") {
 		try {
 			fetched = await withProviderTimeout(
 				options.timeoutMs ?? USAGE_TIMEOUT_MS,
 				options.signal,
 				async (signal) => {
-					let identityToken: string | undefined;
-					if (kind === "copilot") {
-						const github = await runtime[readSubscriptionCredential](provider, signal);
-						if (github?.type === "oauth" && github.enterpriseUrl)
-							return { observedAt: Date.now(), result: failure };
-						identityToken = github?.type === "oauth" ? github.access : undefined;
-						token = github?.type === "oauth" ? github.refresh : undefined;
+					let writeMatch: UsageAccountKeyMatch | undefined = initialKeyMatch;
+					let fetchKind = kind;
+					let resolvedCredential: Credential | undefined = credential;
+					let requestPersistable = persistable;
+					if (isTokenUsageKind(kind)) {
+						const currentBaseUrl = runtime.getProvider(provider)?.baseUrl;
+						const latestContext = await runtime[readSubscriptionUsageContext](provider, signal);
+						const rawCredential = await runtime[readSubscriptionCredential](provider, signal);
+						if (
+							latestContext.authGeneration !== initialContext.authGeneration ||
+							latestContext.isRuntimeOverride !== initialContext.isRuntimeOverride ||
+							didTokenUsageCredentialSwitch(credential, rawCredential)
+						) {
+							suppressStored = true;
+							requestPersistable = false;
+						}
+						resolvedCredential = rawCredential;
+						if (kind === "kimi" && rawCredential?.type === "oauth") {
+							if (!isKimiCodingUsageHostAllowed(currentBaseUrl)) {
+								suppressStored = true;
+								return { observedAt: Date.now(), result: { status: "unavailable", reason: "no_subscription" } };
+							}
+							const auth = await runtime.getAuth(provider, { signal });
+							token = auth && subscriptionBearer(auth.auth);
+							if (requestPersistable && token) {
+								writeMatch = {
+									token,
+									...(rawCredential.usageObservationId
+										? { usageObservationId: rawCredential.usageObservationId }
+										: {}),
+								};
+							}
+						} else {
+							const resolved = resolveTokenUsageAuth({
+								kind,
+								credential: rawCredential,
+								statusSource: status.source,
+								statusLabel: status.label,
+								baseUrl: currentBaseUrl,
+								configuredBaseUrl: latestContext.configuredBaseUrl,
+								env: process.env,
+							});
+							if (resolved.kind !== "ready") {
+								if (resolved.suppressStored) suppressStored = true;
+								return {
+									observedAt: Date.now(),
+									result: { status: "unavailable", reason: resolved.reason },
+								};
+							}
+							fetchKind = resolved.endpointKind;
+							token = resolved.token;
+							if (fetchKind !== storageKind) suppressStored = true;
+							if (requestPersistable && resolved.identityToken !== undefined) {
+								writeMatch = {
+									token: resolved.identityToken,
+									...(kind === "copilot" && rawCredential?.type === "oauth"
+										? { refreshToken: rawCredential.refresh }
+										: {}),
+									...(rawCredential?.usageObservationId
+										? { usageObservationId: rawCredential.usageObservationId }
+										: {}),
+								};
+							} else {
+								requestPersistable = false;
+							}
+						}
 					} else {
 						const auth = await runtime.getAuth(provider, { signal });
 						token = auth && subscriptionBearer(auth.auth);
-						identityToken = token;
+						if (requestPersistable && token) {
+							writeMatch = {
+								token,
+								...(credential?.usageObservationId
+									? { usageObservationId: credential.usageObservationId }
+									: {}),
+							};
+						}
 					}
 					if (!token)
 						return { observedAt: Date.now(), result: { status: "unavailable", reason: "sign_in_again" } };
 					signal.throwIfAborted();
-					const cacheKey = subscriptionCredentialKey(kind, token);
+					const storageInfo = requestPersistable && fromStorage ? await fromStorage : undefined;
+					if (storageInfo?.stamped && !pinnedObservationId) {
+						pinnedObservationId = storageInfo.stamped;
+						writeMatch = { ...writeMatch, usageObservationId: storageInfo.stamped };
+					}
+					const preDispatch = await bindingStillValid(fetchKind);
+					if (preDispatch.refused) {
+						suppressStored = true;
+						return { observedAt: Date.now(), result: { status: "unavailable", reason: "no_subscription" } };
+					}
+					if (!preDispatch.valid) {
+						suppressStored = true;
+						return { observedAt: Date.now(), result: { status: "unavailable", reason: "sign_in_again" } };
+					}
+					const storageIdentity = storageInfo?.key ?? pinnedObservationId;
+					const loginScope = requestPersistable
+						? `stored:${initialContext.authGeneration}:${storageIdentity ?? "unstamped"}`
+						: `ephemeral:${status.source ?? "unknown"}:${initialContext.authGeneration}`;
+					const cacheKey = subscriptionCredentialKey(fetchKind, `${token}\0${loginScope}`);
+					const persistObservation = async (observedAt: number, result: UsageFetchResult): Promise<boolean> => {
+						if (!store || !requestPersistable || result.status !== "ready" || !hasFigures(result)) return false;
+						const check = await bindingStillValid(fetchKind);
+						if (!check.valid) return false;
+						const { status: _status, ...details } = result;
+						const wrote = await attempt(async (storeSignal) => {
+							const key = await runtime[readUsageAccountKey](provider, fetchKind, storeSignal, writeMatch);
+							if (!key) return false;
+							await store.write(key, { observedAt, details });
+							return true;
+						});
+						return wrote === true;
+					};
 					const cached = cache.get(cacheKey);
-					if (cached && Date.now() - cached.observedAt < Math.min(options.maxAgeMs ?? CACHE_MS, RETAIN_CACHE_MS))
-						return cached;
-					const current = runtime.getCredentialSnapshot(provider);
+					if (cached && Date.now() - cached.observedAt < Math.min(options.maxAgeMs ?? CACHE_MS, RETAIN_CACHE_MS)) {
+						if (!cached.persisted && store && requestPersistable) {
+							cached.persisted = await persistObservation(cached.observedAt, cached.result);
+						}
+						return { observedAt: cached.observedAt, result: cached.result };
+					}
+					const currentSnapshot = runtime.getCredentialSnapshot(provider);
 					if (
-						kind === "claude" &&
-						current?.type === "oauth" &&
-						Array.isArray(current.scopes) &&
-						!current.scopes.includes("user:profile")
+						fetchKind === "claude" &&
+						currentSnapshot?.type === "oauth" &&
+						Array.isArray(currentSnapshot.scopes) &&
+						!currentSnapshot.scopes.includes("user:profile")
 					) {
 						return { observedAt: Date.now(), result: { status: "unavailable", reason: "needs_profile_scope" } };
 					}
 					const accountId =
-						kind === "codex"
+						fetchKind === "codex"
 							? (codexAccountId(token) ??
-								(current?.type === "oauth" && typeof current.accountId === "string"
-									? current.accountId
+								(currentSnapshot?.type === "oauth" && typeof currentSnapshot.accountId === "string"
+									? currentSnapshot.accountId
 									: undefined))
 							: undefined;
-					const result = await fetchSubscriptionUsage(kind, token, accountId, signal, options.fetch);
+					const secrets = [
+						...loginSecrets(resolvedCredential ?? credential, token),
+						...loginSecrets(currentSnapshot, token),
+					];
+					const result = await fetchSubscriptionUsage(fetchKind, token, accountId, signal, options.fetch, secrets);
 					const observedAt = Date.now();
 					if (!signal.aborted) {
-						for (const [id, entry] of cache)
-							if (observedAt - entry.observedAt >= RETAIN_CACHE_MS) cache.delete(id);
-						cache.set(cacheKey, { observedAt, result });
-						if (store && identityToken && result.status === "ready" && hasFigures(result)) {
-							const { status: _status, ...details } = result;
-							await attempt(async (storeSignal) => {
-								const key = await runtime[readUsageAccountKey](provider, kind, storeSignal, identityToken);
-								if (key) await store.write(key, { observedAt, details });
-							});
+						const persisted = await persistObservation(observedAt, result);
+						const postCheck = await bindingStillValid(fetchKind);
+						if (postCheck.valid) {
+							for (const [id, entry] of cache)
+								if (observedAt - entry.observedAt >= RETAIN_CACHE_MS) cache.delete(id);
+							cache.set(cacheKey, { observedAt, result, persisted });
 						}
 					}
 					return { observedAt, result };
@@ -293,16 +583,77 @@ async function resolveAccountUsage(
 			};
 		}
 	}
-	const shared = await fromStorage;
+
+	const storageRead = suppressStored ? undefined : await fromStorage;
+	if (storageRead?.stamped && !pinnedObservationId) pinnedObservationId = storageRead.stamped;
 	options.signal?.throwIfAborted();
-	const local = !token
-		? undefined
-		: kind === "openai-direct"
-			? observedOpenAiDirectUsage(provider, token)
-			: observedSubscriptionUsage(subscriptionCredentialKey(kind, token));
+	const postBinding = await bindingStillValid(storageKind);
+	if (postBinding.refused) {
+		return { ...account, status: "unavailable", reason: "no_subscription", message: usageReason.no_subscription };
+	}
+	const shared = postBinding.valid && !suppressStored ? storageRead?.observation : undefined;
+
+	if (kind === "openai-direct") {
+		const latestCred =
+			credential && pinnedObservationId && !credential.usageObservationId
+				? { ...credential, usageObservationId: pinnedObservationId }
+				: credential;
+		const directKey = token && postBinding.valid ? openAiDirectLocalAccountKey(token, latestCred) : undefined;
+		const opaqueFallback = token && postBinding.valid ? openAiDirectOpaqueTokenKey(token) : undefined;
+		if (shared && directKey) {
+			reconcileOpenAiDirectUsage(directKey, shared);
+			if (opaqueFallback && opaqueFallback !== directKey) reconcileOpenAiDirectUsage(opaqueFallback, shared);
+		}
+		const local = directKey ? observedOpenAiDirectUsage(directKey, opaqueFallback) : undefined;
+		const winner =
+			shared && (!local || shared.observedAt >= local.observedAt)
+				? { source: "stored" as const, data: shared }
+				: local
+					? { source: "last_request" as const, data: local }
+					: undefined;
+		if (winner) {
+			const normalized = displayObservation(winner.data);
+			if (hasFigures(normalized)) {
+				const usageUrl = normalized.limitReached?.actionUrl;
+				return {
+					...account,
+					...normalized,
+					status: "ready",
+					source: winner.source,
+					...(usageUrl ? { usageUrl } : {}),
+				};
+			}
+			return {
+				...account,
+				status: "unavailable",
+				reason: "not_observed",
+				observedAt: normalized.observedAt,
+				message: `See usage in ChatGPT: ${CHATGPT_USAGE_URL}`,
+				usageUrl: CHATGPT_USAGE_URL,
+			};
+		}
+		return {
+			...account,
+			status: "unavailable",
+			reason: "not_observed",
+			message: `See usage in ChatGPT: ${CHATGPT_USAGE_URL}`,
+			usageUrl: CHATGPT_USAGE_URL,
+		};
+	}
+
+	if (!postBinding.valid) {
+		return {
+			...account,
+			status: "unavailable",
+			reason: "not_observed",
+			message: usageReason.not_observed,
+		};
+	}
+
+	const local = !token ? undefined : observedSubscriptionUsage(subscriptionCredentialKey(kind, token));
 	const result = fetched?.result ?? {
 		status: "unavailable" as const,
-		reason: kind === "openai-direct" || options.observedOnly ? ("not_observed" as const) : ("offline" as const),
+		reason: options.observedOnly ? ("not_observed" as const) : ("offline" as const),
 	};
 	const fresh = result.status === "ready" && fetched && hasFigures(result) ? fetched.observedAt : -1;
 	if (shared && shared.observedAt > fresh && (!local || shared.observedAt > local.observedAt)) {
@@ -317,7 +668,6 @@ async function resolveAccountUsage(
 	}
 	if (local && local.observedAt > fresh) {
 		const details = displayObservation(local);
-		if (kind === "openai-direct") return { ...account, ...details, status: "ready", source: "last_request" };
 		if (result.status !== "ready" && result.reason !== "offline" && result.reason !== "not_observed") {
 			return {
 				...account,
@@ -331,21 +681,12 @@ async function resolveAccountUsage(
 		return { ...account, ...details, status: "ready", source: "last_request" };
 	}
 	if (result.status === "ready") {
-		const { status, ...details } = result;
+		const { status: _status, ...details } = result;
 		return {
 			...account,
 			...displayObservation({ observedAt: fetched!.observedAt, details }),
-			status,
+			status: "ready",
 			source: "live",
-		};
-	}
-	if (kind === "openai-direct") {
-		return {
-			...account,
-			status: "unavailable",
-			reason: "not_observed",
-			message: `See usage in ChatGPT: ${CHATGPT_USAGE_URL}`,
-			usageUrl: CHATGPT_USAGE_URL,
 		};
 	}
 	return { ...account, ...result, message: usageReason[result.reason] };
@@ -353,10 +694,13 @@ async function resolveAccountUsage(
 
 function displayObservation(observation: StoredUsage): UsageDetails & { observedAt: string } {
 	const details = structuredClone(observation.details);
+	const limitReached = normalizeOpenAiLimitReached(details.limitReached);
+	const { limitReached: _rawLimit, ...rest } = details;
 	const now = Date.now();
 	return {
-		...details,
-		windows: details.windows.map((window) =>
+		...rest,
+		...(limitReached ? { limitReached } : {}),
+		windows: rest.windows.map((window) =>
 			window.resetsAt && Date.parse(window.resetsAt) <= now ? { ...window, usedPercent: 0, resetsAt: null } : window,
 		),
 		observedAt: new Date(observation.observedAt).toISOString(),

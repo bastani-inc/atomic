@@ -170,6 +170,25 @@ export function isConfigValueConfigured(config: string, env?: Record<string, str
 	return getMissingConfigValueEnvVarNames(config, env).length === 0;
 }
 
+/** Resolve only literal config values with no shell command and no environment variable references. */
+export function resolveStaticConfigValue(config: string): string | undefined {
+	const reference = parseConfigValueReference(config);
+	if (reference.type !== "template") return undefined;
+	let resolved = "";
+	for (const part of reference.parts) {
+		if (part.type !== "literal") return undefined;
+		resolved += part.value;
+	}
+	return resolved;
+}
+
+/** Resolve literal and `$ENV_VAR` template config values in memory without executing `!command`. */
+export function resolveTemplateConfigValue(config: string, env?: Record<string, string>): string | undefined {
+	const reference = parseConfigValueReference(config);
+	if (reference.type !== "template") return undefined;
+	return resolveTemplate(reference.parts, env);
+}
+
 /**
  * Resolve a config value (API key, header value, etc.) to an actual value.
  * - If starts with "!", executes the rest as a shell command and uses stdout (cached)

@@ -29,7 +29,12 @@ export function hasCopilotVisionInput(messages: Message[]): boolean {
  * would change requests that do not have a resolved bearer token.
  */
 export function isRawCopilotToken(apiKey: string | undefined): boolean {
-	return apiKey !== undefined && apiKey.length > 0 && !apiKey.split(";").some((segment) => segment.startsWith("tid="));
+	const trimmed = apiKey?.trim();
+	return (
+		typeof trimmed === "string" &&
+		trimmed.length > 0 &&
+		!trimmed.split(";").some((segment) => segment.trim().startsWith("tid="))
+	);
 }
 
 /**

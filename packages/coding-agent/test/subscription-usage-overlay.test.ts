@@ -15,6 +15,7 @@ import {
 import type { AccountUsage, SubscriptionUsageReport, UsageRow } from "../src/core/subscription-usage.js";
 import type { UsageWindow } from "../src/core/subscription-usage-endpoints.js";
 import { subscriptionUsageObserver } from "../src/core/subscription-usage-observations.js";
+import { AssistantMessageComponent } from "../src/modes/interactive/components/assistant-message.js";
 import { UsageSelector } from "../src/modes/interactive/components/usage-selector.js";
 import { initTheme } from "../src/modes/interactive/theme/theme.js";
 import { getSubscriptionUsage } from "../src/subscription-usage-sdk.js";
@@ -849,5 +850,271 @@ test("the isolated engine finishes a turn while /usage is waiting for a provider
 		serverReply.resolve(Response.json({ rate_limit: null }));
 		fetchSpy.mockRestore();
 		await chat.stop();
+	}
+});
+
+test("/usage shows GitHub Copilot, Kimi, and Z.AI quota for tokens saved through API-key login", async () => {
+	const chat = await startMainChat("isolated");
+	assert(chat.pair);
+	const fetcher = globalThis.fetch;
+	const seen: Array<[string, string | null]> = [];
+	const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+		const url = String(input);
+		if (url === "https://api.github.com/copilot_internal/user") {
+			seen.push([url, new Headers(init?.headers).get("authorization")]);
+			return Promise.resolve(
+				Response.json({
+					quota_snapshots: {
+						premium_interactions: { percent_remaining: 40 },
+						completions: { unlimited: true },
+					},
+					quota_reset_date_utc: "2030-05-01T00:00:00Z",
+				}),
+			);
+		}
+		if (url === "https://api.kimi.com/coding/v1/usages") {
+			seen.push([url, new Headers(init?.headers).get("authorization")]);
+			return Promise.resolve(
+				Response.json({
+					user: { membership: { level: "LEVEL_INTERMEDIATE" } },
+					usage: { used: "25", limit: "100", resetTime: "2030-05-08T00:00:00Z" },
+					limits: [
+						{
+							window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" },
+							detail: { used: "12", limit: "100", resetTime: "2030-05-01T05:00:00Z" },
+						},
+					],
+				}),
+			);
+		}
+		if (url === "https://api.z.ai/api/monitor/usage/quota/limit") {
+			seen.push([url, new Headers(init?.headers).get("authorization")]);
+			return Promise.resolve(
+				Response.json({
+					code: 200,
+					success: true,
+					data: {
+						level: "pro",
+						limits: [{ type: "TOKENS_LIMIT", unit: 3, number: 5, percentage: 18, nextResetTime: 1893456000000 }],
+					},
+				}),
+			);
+		}
+		return fetcher(input, init);
+	});
+	try {
+		delete process.env.ATOMIC_OFFLINE;
+		await chat.pair.engine.session.modelRuntime.saveCredential(
+			"github-copilot",
+			{ type: "api_key", key: "github_pat_overlay_private" },
+			{ refreshCatalog: false },
+		);
+		await chat.pair.engine.session.modelRuntime.saveCredential(
+			"kimi-coding",
+			{ type: "api_key", key: "sk-kimi-overlay-private" },
+			{ refreshCatalog: false },
+		);
+		await chat.pair.engine.session.modelRuntime.saveCredential(
+			"zai",
+			{ type: "api_key", key: "zai-overlay-private" },
+			{ refreshCatalog: false },
+		);
+		chat.press("/usage");
+		chat.press("\r");
+		const screen = (await chat.settled(/18% used/)).join("\n");
+		assert.match(screen, /GitHub Copilot · github-copilot/);
+		assert.match(screen, /Premium requests.*60% used/);
+		assert.match(screen, /Kimi For Coding · kimi-coding/);
+		assert.match(screen, /Weekly \(7d\).*25% used/);
+		assert.match(screen, /Z\.AI · zai/);
+		assert.match(screen, /Session \(5h\).*18% used/);
+		assert.doesNotMatch(screen, /github_pat_overlay_private|sk-kimi-overlay-private|zai-overlay-private/);
+		assert.deepEqual(
+			seen.sort((a, b) => a[0].localeCompare(b[0])),
+			[
+				["https://api.github.com/copilot_internal/user", "Bearer github_pat_overlay_private"],
+				["https://api.kimi.com/coding/v1/usages", "Bearer sk-kimi-overlay-private"],
+				["https://api.z.ai/api/monitor/usage/quota/limit", "zai-overlay-private"],
+			],
+		);
+	} finally {
+		fetchSpy.mockRestore();
+		await chat.stop();
+	}
+});
+
+test("UsageSelector prioritizes limit-reached accounts above >100% windows, opens Manage usage on m, and clears on confirmed observation", async () => {
+	vi.stubEnv("NO_COLOR", "");
+	setCapabilities({ images: null, trueColor: false, hyperlinks: true });
+	initTheme("dark");
+	const opened: string[] = [];
+	const t1 = "2030-01-01T00:00:01.000Z";
+	const t2 = "2030-01-01T00:00:02.000Z";
+	let pollState: AccountUsage = {
+		provider: "openai",
+		name: "OpenAI",
+		current: false,
+		status: "ready",
+		availability: "available",
+		source: "last_request",
+		observedAt: t1,
+		windows: [],
+		limitReached: {
+			code: "subscription_sharing_usage_limit_exceeded",
+			actionLabel: "Manage usage",
+			actionUrl: "https://chatgpt.com/settings/usage",
+		},
+		usageUrl: "https://chatgpt.com/settings/usage",
+	};
+	const view = new UsageSelector({
+		list: async () => [
+			{
+				provider: "other",
+				name: "Overage",
+				current: false,
+				status: "ready",
+				availability: "available",
+				source: "live",
+				windows: [{ label: "Weekly", usedPercent: 110, durationSeconds: 604800, resetsAt: null }],
+			},
+			pollState,
+		],
+		load: async () => {
+			throw new Error("already loaded");
+		},
+		observed: async () => [pollState],
+		openUrl: (url) => opened.push(url),
+		requestRender() {},
+		close() {},
+		terminalRows: () => 28,
+	});
+	try {
+		await vi.waitFor(() => assert.match(panelText(view), /Usage limit reached/));
+		const rendered = panelText(view);
+		assert.ok(rendered.indexOf("OpenAI · openai") < rendered.indexOf("Overage · other"));
+		assert.match(rendered, /Usage limit reached !!/);
+		assert.match(rendered, /Manage usage: chatgpt\.com\/settings\/usage/);
+		assert.match(rendered, /m manage usage/);
+		assert.equal(view.render(80).join("\n").includes("\x1b]8;;https://chatgpt.com/settings/usage\x1b\\"), true);
+		assert.equal(view.handleInput("m"), true);
+		assert.deepEqual(opened, ["https://chatgpt.com/settings/usage"]);
+
+		// Confirmed clear with newer observedAt clears the limit cleanly.
+		pollState = {
+			provider: "openai",
+			name: "OpenAI",
+			current: false,
+			status: "unavailable",
+			availability: "unavailable",
+			reason: "not_observed",
+			observedAt: t2,
+			message: "See usage in ChatGPT: https://chatgpt.com/settings/usage",
+			usageUrl: "https://chatgpt.com/settings/usage",
+		};
+		await vi.waitFor(() => assert.match(panelText(view), /See usage in ChatGPT/), { timeout: 3_000 });
+		assert.doesNotMatch(panelText(view), /Usage limit reached/);
+	} finally {
+		view.dispose();
+		resetCapabilitiesCache();
+		vi.unstubAllEnvs();
+		initTheme("dark");
+	}
+});
+
+test("UsageSelector hides Manage usage shortcut for workplace-only limits and AssistantMessageComponent shows compact ChatGPT limit card", async () => {
+	setCapabilities({ images: null, trueColor: false, hyperlinks: true });
+	initTheme("dark");
+	const opened: string[] = [];
+	const view = new UsageSelector({
+		list: async () => [
+			{
+				provider: "openai",
+				name: "OpenAI",
+				current: true,
+				status: "ready",
+				availability: "available",
+				source: "last_request",
+				observedAt: "2030-01-01T00:00:01.000Z",
+				windows: [],
+				limitReached: {
+					code: "subscription_sharing_workplace_individual_usage_limit_exceeded",
+				},
+			},
+		],
+		load: async () => {
+			throw new Error("already loaded");
+		},
+		openUrl: (url) => opened.push(url),
+		requestRender() {},
+		close() {},
+		terminalRows: () => 24,
+	});
+	try {
+		await vi.waitFor(() => assert.match(panelText(view), /Usage limit reached/));
+		const text = panelText(view);
+		assert.match(text, /workspace\s+admin/i);
+		assert.doesNotMatch(text, /m manage usage/);
+		assert.doesNotMatch(text, /chatgpt\.com\/settings\/usage/);
+		assert.equal(view.handleInput("m"), false);
+		assert.deepEqual(opened, []);
+
+		const personalCard = new AssistantMessageComponent({
+			role: "assistant",
+			api: "openai-responses",
+			provider: "openai",
+			model: "gpt-5",
+			content: [{ type: "toolCall", id: "call-1", name: "read", arguments: {} }],
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "error",
+			errorMessage: "429 limit hit",
+			diagnostics: [
+				{
+					type: "provider_response_failure",
+					timestamp: Date.now(),
+					details: { status: 429, errorCode: "subscription_sharing_usage_limit_exceeded" },
+				},
+			],
+			timestamp: Date.now(),
+		});
+		const cardText = stripTerminalSequences(personalCard.render(100).join("\n"));
+		assert.match(cardText, /ChatGPT · Usage limit reached/);
+		assert.match(cardText, /Manage usage: chatgpt\.com\/settings\/usage/);
+		assert.equal(
+			personalCard.render(100).join("\n").includes("\x1b]8;;https://chatgpt.com/settings/usage\x1b\\"),
+			true,
+		);
+
+		const unrelatedCard = new AssistantMessageComponent({
+			role: "assistant",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-6",
+			content: [],
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "error",
+			errorMessage: "subscription_sharing_usage_limit_exceeded quoted by another provider",
+			timestamp: Date.now(),
+		});
+		assert.doesNotMatch(
+			stripTerminalSequences(unrelatedCard.render(100).join("\n")),
+			/ChatGPT · Usage limit reached/,
+		);
+	} finally {
+		view.dispose();
+		resetCapabilitiesCache();
 	}
 });

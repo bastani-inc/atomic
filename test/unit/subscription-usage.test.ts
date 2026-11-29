@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import { createServer, type RequestListener } from "node:http";
+import { join } from "node:path";
 import { test, vi } from "vitest";
 import { formatUsageReport } from "../../packages/coding-agent/src/cli/usage-command.js";
 import { AuthStorage } from "../../packages/coding-agent/src/core/auth-storage.js";
 import { ModelRuntime } from "../../packages/coding-agent/src/core/model-runtime.js";
-import { loadAccountUsage } from "../../packages/coding-agent/src/core/subscription-usage.js";
+import { listUsageAccounts, loadAccountUsage } from "../../packages/coding-agent/src/core/subscription-usage.js";
 import { fetchSubscriptionUsage } from "../../packages/coding-agent/src/core/subscription-usage-endpoints.js";
 import { subscriptionUsageObserver } from "../../packages/coding-agent/src/core/subscription-usage-observations.js";
 import { getSubscriptionUsage } from "../../packages/coding-agent/src/index.js";
 import { getFixtureModel } from "../helpers/catalog-model-fixtures.js";
+import { makeTempDirectory, removeTempDirectory, writeFileEnsuringDir } from "../helpers/runtime.js";
 
 async function fakeUsageServer(handler: RequestListener, run: (fetcher: typeof fetch) => Promise<void>) {
 	const server = createServer(handler);
@@ -607,6 +609,1002 @@ test("a failed live lookup uses the same account’s headers and rolls expired w
 				[92.75, 0],
 			);
 			assert.equal(result.windows[1]?.resetsAt, null);
+		},
+	);
+});
+
+test("reads GitHub Copilot quota for a stored API token login and its alias", async () => {
+	const runtime = await ModelRuntime.create({
+		credentials: AuthStorage.inMemory({
+			"github-copilot": { type: "api_key", key: " github_pat_primary_private \n" },
+			"copilot-work": { type: "api_key", key: "gho_alias_private" },
+		}),
+		modelsPath: null,
+		allowModelNetwork: false,
+	});
+	runtime.registerProvider("copilot-work", { aliasOf: "github-copilot", name: "Copilot Work" });
+	await runtime.whenRegistrationRefreshesSettled();
+	const subscriptions = await listUsageAccounts(runtime, undefined, undefined, true);
+	assert.deepEqual(
+		subscriptions.map((row) => [row.provider, row.status]),
+		[
+			["copilot-work", "loading"],
+			["github-copilot", "loading"],
+		],
+	);
+	const seen: Array<[string | undefined, string | undefined]> = [];
+	await fakeUsageServer(
+		(request, response) => {
+			seen.push([request.url, request.headers.authorization]);
+			const remaining = request.headers.authorization === "Bearer gho_alias_private" ? 25 : 40;
+			response.end(
+				JSON.stringify({
+					quota_snapshots: { premium_interactions: { percent_remaining: remaining } },
+					quota_reset_date_utc: "2030-03-01T00:00:00Z",
+				}),
+			);
+		},
+		async (fetcher) => {
+			vi.stubGlobal("fetch", fetcher);
+			try {
+				const report = await getSubscriptionUsage({
+					modelRuntime: runtime,
+					accounts: ["github-copilot", "copilot-work"],
+					maxAgeMs: 0,
+				});
+				assert.deepEqual(
+					report.accounts.map((entry) => [
+						entry.provider,
+						entry.status,
+						entry.status === "ready" ? entry.windows[0]?.usedPercent : entry.reason,
+					]),
+					[
+						["github-copilot", "ready", 60],
+						["copilot-work", "ready", 75],
+					],
+				);
+				assert.doesNotMatch(JSON.stringify(report), /github_pat_primary_private|gho_alias_private/);
+				assert.deepEqual(seen.sort(), [
+					["/copilot_internal/user", "Bearer gho_alias_private"],
+					["/copilot_internal/user", "Bearer github_pat_primary_private"],
+				]);
+			} finally {
+				vi.unstubAllGlobals();
+			}
+		},
+	);
+});
+
+test("reads GitHub Copilot quota from COPILOT_GITHUB_TOKEN and runtime overrides while rejecting exchanged tid= tokens", async () => {
+	vi.stubEnv("COPILOT_GITHUB_TOKEN", " github_pat_env_private ");
+	const seen: string[] = [];
+	try {
+		const envRuntime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory(),
+			modelsPath: null,
+			allowModelNetwork: false,
+		});
+		const subscriptions = await listUsageAccounts(envRuntime, undefined, undefined, true);
+		assert.deepEqual(
+			subscriptions.map((row) => [row.provider, row.status]),
+			[["github-copilot", "loading"]],
+		);
+		await fakeUsageServer(
+			(request, response) => {
+				seen.push(String(request.headers.authorization));
+				response.end(
+					JSON.stringify({
+						quota_snapshots: {
+							premium_interactions: { percent_remaining: 15 },
+							chat: { unlimited: true },
+						},
+					}),
+				);
+			},
+			async (fetcher) => {
+				const envResult = await loadAccountUsage(envRuntime, "github-copilot", undefined, {
+					fetch: fetcher,
+					maxAgeMs: 0,
+				});
+				assert(envResult.status === "ready" && envResult.source === "live");
+				assert.equal(envResult.windows[0]?.usedPercent, 85);
+				assert.deepEqual(envResult.unlimitedWindows, ["Chat"]);
+				assert.doesNotMatch(JSON.stringify(envResult), /github_pat_env_private/);
+
+				await envRuntime.setRuntimeApiKey("github-copilot", "ghu_runtime_override_private", {});
+				const overrideResult = await loadAccountUsage(envRuntime, "github-copilot", undefined, {
+					fetch: fetcher,
+					maxAgeMs: 0,
+				});
+				assert(overrideResult.status === "ready" && overrideResult.source === "live");
+				assert.equal(overrideResult.windows[0]?.usedPercent, 85);
+				assert.doesNotMatch(JSON.stringify(overrideResult), /ghu_runtime_override_private/);
+
+				const exchanged = "tid=abc123;exp=9999999999;proxy-ep=proxy.individual.githubcopilot.com";
+				await envRuntime.setRuntimeApiKey("github-copilot", exchanged, {});
+				const tidRuntime = await loadAccountUsage(envRuntime, "github-copilot", undefined, {
+					fetch: fetcher,
+					maxAgeMs: 0,
+				});
+				assert(tidRuntime.status === "unavailable");
+				assert.equal(tidRuntime.reason, "no_subscription");
+				assert.equal(tidRuntime.availability, "unavailable");
+
+				const storedTidRuntime = await ModelRuntime.create({
+					credentials: AuthStorage.inMemory({
+						"github-copilot": { type: "api_key", key: ` ${exchanged} ` },
+					}),
+					modelsPath: null,
+					allowModelNetwork: false,
+				});
+				const storedTid = await loadAccountUsage(storedTidRuntime, "github-copilot", undefined, {
+					fetch: fetcher,
+					maxAgeMs: 0,
+				});
+				assert(storedTid.status === "unavailable");
+				assert.equal(storedTid.reason, "no_subscription");
+
+				const blankRuntime = await ModelRuntime.create({
+					credentials: AuthStorage.inMemory({
+						"github-copilot": { type: "api_key", key: "   " },
+					}),
+					modelsPath: null,
+					allowModelNetwork: false,
+				});
+				const blank = await loadAccountUsage(blankRuntime, "github-copilot", undefined, {
+					fetch: fetcher,
+					maxAgeMs: 0,
+				});
+				assert(blank.status === "unavailable");
+				assert.equal(blank.reason, "sign_in_again");
+			},
+		);
+		assert.deepEqual(seen, ["Bearer github_pat_env_private", "Bearer ghu_runtime_override_private"]);
+	} finally {
+		vi.unstubAllEnvs();
+	}
+});
+
+test("never sends Copilot raw tokens to api.github.com when routed to enterprise or custom proxy hosts", async () => {
+	const blockedFetch = vi.fn<typeof fetch>().mockRejectedValue(new Error("usage must not contact api.github.com"));
+	const blockedEnvCases: Array<Record<string, string>> = [
+		{ GITHUB_SERVER_URL: "https://octocorp.ghe.com" },
+		{ GITHUB_SERVER_URL: "https://github.acme-internal.net" },
+		{ COPILOT_API_TARGET: "https://copilot-proxy.internal" },
+		{ GITHUB_COPILOT_BASE_URL: "https://copilot-proxy.internal" },
+		{ GITHUB_SERVER_URL: "http://github.com" },
+		{ GITHUB_SERVER_URL: "https://github.com/custom" },
+	];
+	for (const envOverrides of blockedEnvCases) {
+		for (const [key, value] of Object.entries(envOverrides)) vi.stubEnv(key, value);
+		try {
+			const runtime = await ModelRuntime.create({
+				credentials: AuthStorage.inMemory({
+					"github-copilot": { type: "api_key", key: "github_pat_enterprise_private" },
+				}),
+				modelsPath: null,
+				allowModelNetwork: false,
+			});
+			const result = await loadAccountUsage(runtime, "github-copilot", undefined, {
+				fetch: blockedFetch,
+				maxAgeMs: 0,
+			});
+			assert(result.status === "unavailable", JSON.stringify(envOverrides));
+			assert.equal(result.reason, "no_subscription", JSON.stringify(envOverrides));
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	}
+
+	const enterpriseOAuthRuntime = await ModelRuntime.create({
+		credentials: AuthStorage.inMemory({
+			"github-copilot": { ...oauth("tid=ent", "gho_ent_private"), enterpriseUrl: "octocorp.ghe.com" },
+		}),
+		modelsPath: null,
+		allowModelNetwork: false,
+	});
+	const enterpriseOAuth = await loadAccountUsage(enterpriseOAuthRuntime, "github-copilot", undefined, {
+		fetch: blockedFetch,
+		maxAgeMs: 0,
+	});
+	assert(enterpriseOAuth.status === "unavailable");
+	assert.equal(enterpriseOAuth.reason, "no_subscription");
+
+	const proxyDir = makeTempDirectory("atomic-copilot-proxy-usage-");
+	try {
+		const modelsPath = join(proxyDir, "models.json");
+		await writeFileEnsuringDir(
+			modelsPath,
+			JSON.stringify({ providers: { "github-copilot": { baseUrl: "https://copilot-proxy.internal" } } }),
+		);
+		const proxyRuntime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory({
+				"github-copilot": { type: "api_key", key: "github_pat_proxy_private" },
+			}),
+			modelsPath,
+			allowModelNetwork: false,
+		});
+		const proxyResult = await loadAccountUsage(proxyRuntime, "github-copilot", undefined, {
+			fetch: blockedFetch,
+			maxAgeMs: 0,
+		});
+		assert(proxyResult.status === "unavailable");
+		assert.equal(proxyResult.reason, "no_subscription");
+	} finally {
+		removeTempDirectory(proxyDir);
+	}
+	assert.equal(blockedFetch.mock.calls.length, 0);
+
+	// Standard github.com GITHUB_SERVER_URL (e.g. GitHub Actions) still allows raw Copilot tokens.
+	vi.stubEnv("GITHUB_SERVER_URL", "https://github.com/");
+	try {
+		const actionsRuntime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory({
+				"github-copilot": { type: "api_key", key: "github_pat_actions_private" },
+			}),
+			modelsPath: null,
+			allowModelNetwork: false,
+		});
+		await fakeUsageServer(
+			(_request, response) =>
+				response.end(JSON.stringify({ quota_snapshots: { premium_interactions: { percent_remaining: 70 } } })),
+			async (fetcher) => {
+				const result = await loadAccountUsage(actionsRuntime, "github-copilot", undefined, {
+					fetch: fetcher,
+					maxAgeMs: 0,
+				});
+				assert(result.status === "ready" && result.source === "live");
+				assert.equal(result.windows[0]?.usedPercent, 30);
+			},
+		);
+	} finally {
+		vi.unstubAllEnvs();
+	}
+
+	// Non-github.com GITHUB_SERVER_URL does not break an unrelated github.com OAuth Copilot login.
+	vi.stubEnv("GITHUB_SERVER_URL", "https://octocorp.ghe.com");
+	try {
+		const oauthRuntime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory({
+				"github-copilot": oauth("tid=dotcom", "gho_dotcom_oauth_private"),
+			}),
+			modelsPath: null,
+			allowModelNetwork: false,
+		});
+		await fakeUsageServer(
+			(request, response) => {
+				assert.equal(request.headers.authorization, "Bearer gho_dotcom_oauth_private");
+				response.end(JSON.stringify({ quota_snapshots: { premium_interactions: { percent_remaining: 80 } } }));
+			},
+			async (fetcher) => {
+				const result = await loadAccountUsage(oauthRuntime, "github-copilot", undefined, {
+					fetch: fetcher,
+					maxAgeMs: 0,
+				});
+				assert(result.status === "ready" && result.source === "live");
+				assert.equal(result.windows[0]?.usedPercent, 20);
+			},
+		);
+	} finally {
+		vi.unstubAllEnvs();
+	}
+});
+
+test("reports Kimi totalQuota monthly usage and membership plan alongside weekly and 5-hour windows", async () => {
+	await fakeUsageServer(
+		(request, response) => {
+			assert.equal(request.url, "/coding/v1/usages");
+			assert.equal(request.headers.authorization, "Bearer sk-kimi-test-private");
+			response.end(
+				JSON.stringify({
+					user: { membership: { level: "LEVEL_INTERMEDIATE" } },
+					usage: { used: "6", limit: "100", resetTime: "2030-01-08T00:00:00Z" },
+					limits: [
+						{
+							window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" },
+							detail: { used: "12", limit: "100", resetTime: "2030-01-01T05:00:00Z" },
+						},
+					],
+					totalQuota: { limit: "1000", remaining: "850" },
+				}),
+			);
+		},
+		async (fetcher) => {
+			assert.deepEqual(
+				await fetchSubscriptionUsage(
+					"kimi",
+					"sk-kimi-test-private",
+					undefined,
+					AbortSignal.timeout(5_000),
+					fetcher,
+				),
+				{
+					status: "ready",
+					plan: "intermediate",
+					windows: [
+						{
+							label: "Weekly",
+							usedPercent: 6,
+							durationSeconds: 604800,
+							resetsAt: "2030-01-08T00:00:00.000Z",
+						},
+						{
+							label: "Session",
+							usedPercent: 12,
+							durationSeconds: 18000,
+							resetsAt: "2030-01-01T05:00:00.000Z",
+						},
+						{ label: "Monthly", usedPercent: 15, durationSeconds: null, resetsAt: null },
+					],
+				},
+			);
+		},
+	);
+});
+
+test("reads Z.AI and Z.AI Coding CN quota windows with raw API-key authorization and handles API error envelopes", async () => {
+	const seen: Array<{ host: string; path: string; auth: string | undefined; lang: string | undefined }> = [];
+	const server = createServer((request, response) => {
+		const url = new URL(request.url ?? "/", "http://127.0.0.1");
+		const host = url.searchParams.get("host") ?? "";
+		seen.push({
+			host,
+			path: url.pathname,
+			auth: request.headers.authorization,
+			lang: request.headers["accept-language"],
+		});
+		if (request.headers.authorization === "zai-invalid-key") {
+			response.end(JSON.stringify({ code: 1001, success: false, msg: "token invalid zai-invalid-key" }));
+			return;
+		}
+		if (request.headers.authorization === "zai-payg-key") {
+			response.end(JSON.stringify({ code: 200, success: true, data: { limits: [] } }));
+			return;
+		}
+		response.end(
+			JSON.stringify({
+				code: 200,
+				msg: "Operation successful",
+				success: true,
+				data: {
+					level: host === "open.bigmodel.cn" ? "max" : "pro",
+					limits: [
+						{ type: "TOKENS_LIMIT", unit: 3, number: 5, percentage: 16, nextResetTime: 1893456000000 },
+						{ type: "CREDIT_LIMIT", unit: 6, number: 1, percentage: 4, nextResetTime: 1894060800000 },
+						{
+							type: "TIME_LIMIT",
+							unit: 5,
+							number: 1,
+							usage: 1000,
+							currentValue: 42,
+							remaining: 958,
+							percentage: 4,
+							nextResetTime: 1896134400000,
+						},
+					],
+				},
+			}),
+		);
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const address = server.address();
+	assert(address && typeof address === "object");
+	const originalFetch = globalThis.fetch;
+	const fetcher = Object.assign((input: RequestInfo | URL, init?: RequestInit) => {
+		const url = new URL(String(input));
+		return originalFetch(
+			`http://127.0.0.1:${address.port}${url.pathname}?host=${encodeURIComponent(url.hostname)}`,
+			init,
+		);
+	}, originalFetch);
+	try {
+		const intl = await fetchSubscriptionUsage(
+			"zai",
+			"zai-intl-private",
+			undefined,
+			AbortSignal.timeout(5_000),
+			fetcher,
+		);
+		assert.deepEqual(intl, {
+			status: "ready",
+			plan: "pro",
+			windows: [
+				{ label: "Session", usedPercent: 16, durationSeconds: 18000, resetsAt: "2030-01-01T00:00:00.000Z" },
+				{ label: "Weekly", usedPercent: 4, durationSeconds: 604800, resetsAt: "2030-01-08T00:00:00.000Z" },
+				{ label: "MCP", usedPercent: 4, durationSeconds: null, resetsAt: "2030-02-01T00:00:00.000Z" },
+			],
+		});
+		const cn = await fetchSubscriptionUsage(
+			"zai-cn",
+			"zai-cn-private",
+			undefined,
+			AbortSignal.timeout(5_000),
+			fetcher,
+		);
+		assert.deepEqual(cn, {
+			status: "ready",
+			plan: "max",
+			windows: [
+				{ label: "Session", usedPercent: 16, durationSeconds: 18000, resetsAt: "2030-01-01T00:00:00.000Z" },
+				{ label: "Weekly", usedPercent: 4, durationSeconds: 604800, resetsAt: "2030-01-08T00:00:00.000Z" },
+				{ label: "MCP", usedPercent: 4, durationSeconds: null, resetsAt: "2030-02-01T00:00:00.000Z" },
+			],
+		});
+		assert.deepEqual(
+			await fetchSubscriptionUsage("zai", "zai-invalid-key", undefined, AbortSignal.timeout(5_000), fetcher),
+			{ status: "unavailable", reason: "sign_in_again" },
+		);
+		assert.deepEqual(
+			await fetchSubscriptionUsage("zai", "zai-payg-key", undefined, AbortSignal.timeout(5_000), fetcher),
+			{ status: "unavailable", reason: "no_subscription" },
+		);
+		assert.deepEqual(seen.slice(0, 2), [
+			{
+				host: "api.z.ai",
+				path: "/api/monitor/usage/quota/limit",
+				auth: "zai-intl-private",
+				lang: "en-US,en",
+			},
+			{
+				host: "open.bigmodel.cn",
+				path: "/api/monitor/usage/quota/limit",
+				auth: "zai-cn-private",
+				lang: "en-US,en",
+			},
+		]);
+	} finally {
+		server.closeAllConnections();
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+	}
+});
+
+test("lists and reads Kimi, Z.AI, and Z.AI Coding CN API-key logins, env keys, and region routing while blocking custom proxies", async () => {
+	const runtime = await ModelRuntime.create({
+		credentials: AuthStorage.inMemory({
+			"kimi-coding": { type: "api_key", key: " sk-kimi-stored-private \n" },
+			zai: { type: "api_key", key: "zai-stored-private" },
+			"zai-coding-cn": { type: "api_key", key: "zai-cn-stored-private" },
+			"zai-work": { type: "api_key", key: "zai-alias-private" },
+		}),
+		modelsPath: null,
+		allowModelNetwork: false,
+	});
+	runtime.registerProvider("zai-work", { aliasOf: "zai", name: "Z.AI Work" });
+	await runtime.whenRegistrationRefreshesSettled();
+	const subscriptions = await listUsageAccounts(runtime, undefined, undefined, true);
+	assert.deepEqual(
+		subscriptions.map((row) => [row.provider, row.status]),
+		[
+			["kimi-coding", "loading"],
+			["zai", "loading"],
+			["zai-coding-cn", "loading"],
+			["zai-work", "loading"],
+		],
+	);
+	const requests: Array<[string, string | null]> = [];
+	const fetcher = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+		const url = String(input);
+		requests.push([url, new Headers(init?.headers).get("authorization")]);
+		if (url === "https://api.kimi.com/coding/v1/usages") {
+			return Response.json({
+				usage: { used: "20", limit: "100" },
+				limits: [{ window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" }, detail: { used: "5", limit: "100" } }],
+			});
+		}
+		if (
+			url === "https://api.z.ai/api/monitor/usage/quota/limit" ||
+			url === "https://open.bigmodel.cn/api/monitor/usage/quota/limit"
+		) {
+			return Response.json({
+				code: 200,
+				success: true,
+				data: {
+					level: "pro",
+					limits: [
+						{ type: "TOKENS_LIMIT", unit: 3, number: 5, percentage: url.includes("bigmodel.cn") ? 44 : 22 },
+					],
+				},
+			});
+		}
+		throw new Error(`Unexpected URL: ${url}`);
+	}, globalThis.fetch);
+	vi.stubGlobal("fetch", fetcher);
+	try {
+		const report = await getSubscriptionUsage({
+			modelRuntime: runtime,
+			accounts: ["kimi-coding", "zai", "zai-coding-cn", "zai-work"],
+			maxAgeMs: 0,
+		});
+		assert.deepEqual(
+			report.accounts.map((entry) => [
+				entry.provider,
+				entry.status,
+				entry.status === "ready" ? entry.windows[0]?.usedPercent : entry.reason,
+			]),
+			[
+				["kimi-coding", "ready", 20],
+				["zai", "ready", 22],
+				["zai-coding-cn", "ready", 44],
+				["zai-work", "ready", 22],
+			],
+		);
+		assert.doesNotMatch(
+			JSON.stringify(report),
+			/sk-kimi-stored-private|zai-stored-private|zai-cn-stored-private|zai-alias-private/,
+		);
+		assert.deepEqual(
+			requests.sort((a, b) => `${a[0]}:${a[1]}`.localeCompare(`${b[0]}:${b[1]}`)),
+			[
+				["https://api.kimi.com/coding/v1/usages", "Bearer sk-kimi-stored-private"],
+				["https://api.z.ai/api/monitor/usage/quota/limit", "zai-alias-private"],
+				["https://api.z.ai/api/monitor/usage/quota/limit", "zai-stored-private"],
+				["https://open.bigmodel.cn/api/monitor/usage/quota/limit", "zai-cn-stored-private"],
+			],
+		);
+	} finally {
+		vi.unstubAllGlobals();
+	}
+
+	// Environment keys work without stored credentials.
+	vi.stubEnv("KIMI_API_KEY", "sk-kimi-env-private");
+	vi.stubEnv("ZAI_API_KEY", "zai-env-private");
+	vi.stubEnv("ZAI_CODING_CN_API_KEY", "zai-cn-env-private");
+	try {
+		const envRuntime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory(),
+			modelsPath: null,
+			allowModelNetwork: false,
+		});
+		const envSubs = await listUsageAccounts(envRuntime, undefined, undefined, true);
+		assert.deepEqual(envSubs.map((row) => row.provider).sort(), ["kimi-coding", "zai", "zai-coding-cn"]);
+		const envKimi = await loadAccountUsage(envRuntime, "kimi-coding", undefined, { fetch: fetcher, maxAgeMs: 0 });
+		const envZai = await loadAccountUsage(envRuntime, "zai", undefined, { fetch: fetcher, maxAgeMs: 0 });
+		const envZaiCn = await loadAccountUsage(envRuntime, "zai-coding-cn", undefined, { fetch: fetcher, maxAgeMs: 0 });
+		assert(envKimi.status === "ready" && envKimi.windows[0]?.usedPercent === 20);
+		assert(envZai.status === "ready" && envZai.windows[0]?.usedPercent === 22);
+		assert(envZaiCn.status === "ready" && envZaiCn.windows[0]?.usedPercent === 44);
+	} finally {
+		vi.unstubAllEnvs();
+	}
+
+	// Custom models.json proxies are blocked, while pointing zai at bigmodel.cn routes to the CN monitor host.
+	const dir = makeTempDirectory("atomic-kimi-zai-models-");
+	const blockedFetch = vi.fn<typeof fetch>().mockRejectedValue(new Error("must not call official endpoint for proxy"));
+	try {
+		const modelsPath = join(dir, "models.json");
+		await writeFileEnsuringDir(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					"kimi-coding": { baseUrl: "https://proxy.internal/kimi" },
+					zai: { baseUrl: "https://bigmodel.cn/api/coding/paas/v4" },
+					"zai-coding-cn": { baseUrl: "https://proxy.internal/zai" },
+				},
+			}),
+		);
+		const customRuntime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory({
+				"kimi-coding": { type: "api_key", key: "kimi-proxy-private" },
+				zai: { type: "api_key", key: "zai-bigmodel-override-private" },
+				"zai-coding-cn": { type: "api_key", key: "zai-cn-proxy-private" },
+			}),
+			modelsPath,
+			allowModelNetwork: false,
+		});
+		const kimiProxy = await loadAccountUsage(customRuntime, "kimi-coding", undefined, {
+			fetch: blockedFetch,
+			maxAgeMs: 0,
+		});
+		const zaiCnProxy = await loadAccountUsage(customRuntime, "zai-coding-cn", undefined, {
+			fetch: blockedFetch,
+			maxAgeMs: 0,
+		});
+		assert(kimiProxy.status === "unavailable" && kimiProxy.reason === "no_subscription");
+		assert(zaiCnProxy.status === "unavailable" && zaiCnProxy.reason === "no_subscription");
+		assert.equal(blockedFetch.mock.calls.length, 0);
+
+		const zaiOnBigModel = await loadAccountUsage(customRuntime, "zai", undefined, { fetch: fetcher, maxAgeMs: 0 });
+		assert(zaiOnBigModel.status === "ready" && zaiOnBigModel.windows[0]?.usedPercent === 44);
+	} finally {
+		removeTempDirectory(dir);
+	}
+});
+
+test("enforces host, models.json, secret-redaction, Kimi weekly, and Z.AI envelope/timestamp/label invariants", async () => {
+	const blockedFetch = vi.fn<typeof fetch>().mockRejectedValue(new Error("must not call official endpoint"));
+
+	// 1. Subdomain GITHUB_SERVER_URL must be refused for raw Copilot tokens (exact github.com only).
+	vi.stubEnv("GITHUB_SERVER_URL", "https://org.github.com");
+	try {
+		const runtime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory({
+				"github-copilot": { type: "api_key", key: "github_pat_subdomain_private" },
+			}),
+			modelsPath: null,
+			allowModelNetwork: false,
+		});
+		const res = await loadAccountUsage(runtime, "github-copilot", undefined, { fetch: blockedFetch, maxAgeMs: 0 });
+		assert(res.status === "unavailable" && res.reason === "no_subscription");
+	} finally {
+		vi.unstubAllEnvs();
+	}
+
+	// 2. Copilot OAuth with exchanged tid= in refresh or custom models.json proxy baseUrl is refused.
+	const exchangedRefreshRuntime = await ModelRuntime.create({
+		credentials: AuthStorage.inMemory({
+			"github-copilot": oauth("tid=access", "x; tid=exchanged;exp=999"),
+		}),
+		modelsPath: null,
+		allowModelNetwork: false,
+	});
+	const exchangedRefresh = await loadAccountUsage(exchangedRefreshRuntime, "github-copilot", undefined, {
+		fetch: blockedFetch,
+		maxAgeMs: 0,
+	});
+	assert(exchangedRefresh.status === "unavailable" && exchangedRefresh.reason === "no_subscription");
+
+	const dir = makeTempDirectory("atomic-oauth-proxy-");
+	vi.stubEnv("KIMI_API_KEY", "sk-kimi-env-secret");
+	vi.stubEnv("ZAI_API_KEY", "zai-env-secret");
+	try {
+		const modelsPath = join(dir, "models.json");
+		await writeFileEnsuringDir(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					"github-copilot": { baseUrl: "https://proxy.corp.internal" },
+					"kimi-coding": { baseUrl: "https://proxy.corp.internal/kimi", apiKey: "prefix-$KIMI_API_KEY" },
+					zai: { apiKey: "prefix-$ZAI_API_KEY" },
+				},
+			}),
+		);
+		const oauthProxyRuntime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory({
+				"github-copilot": oauth("tid=access", "gho_proxy_oauth_private"),
+				"kimi-coding": oauth("kimi-proxy-oauth-access", "kimi-proxy-oauth-refresh"),
+			}),
+			modelsPath,
+			allowModelNetwork: false,
+		});
+		const copilotProxy = await loadAccountUsage(oauthProxyRuntime, "github-copilot", undefined, {
+			fetch: blockedFetch,
+			maxAgeMs: 0,
+		});
+		const kimiOAuthProxy = await loadAccountUsage(oauthProxyRuntime, "kimi-coding", undefined, {
+			fetch: blockedFetch,
+			maxAgeMs: 0,
+		});
+		assert(copilotProxy.status === "unavailable" && copilotProxy.reason === "no_subscription");
+		assert(kimiOAuthProxy.status === "unavailable" && kimiOAuthProxy.reason === "no_subscription");
+
+		// 3. models.json apiKey referencing $KIMI_API_KEY / $ZAI_API_KEY stays api_key, not a subscription login.
+		const modelsKeyRuntime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory(),
+			modelsPath,
+			allowModelNetwork: false,
+		});
+		const subs = await listUsageAccounts(modelsKeyRuntime, undefined, undefined, true);
+		assert.deepEqual(subs, []);
+		const kimiModelsKey = await loadAccountUsage(modelsKeyRuntime, "kimi-coding", undefined, {
+			fetch: blockedFetch,
+			maxAgeMs: 0,
+		});
+		const zaiModelsKey = await loadAccountUsage(modelsKeyRuntime, "zai", undefined, {
+			fetch: blockedFetch,
+			maxAgeMs: 0,
+		});
+		assert(kimiModelsKey.status === "unavailable" && kimiModelsKey.reason === "api_key");
+		assert(zaiModelsKey.status === "unavailable" && zaiModelsKey.reason === "api_key");
+		assert.equal(blockedFetch.mock.calls.length, 0);
+	} finally {
+		vi.unstubAllEnvs();
+		removeTempDirectory(dir);
+	}
+
+	// 4. Kimi keeps weekly summary alongside usage_monthly and screens refresh secrets from display fields.
+	await fakeUsageServer(
+		(_request, response) =>
+			response.end(
+				JSON.stringify({
+					user: { membership: { level: "LEVEL_super-secret-refresh" } },
+					usage: { used: "21", limit: "100" },
+					usage_monthly: { used: "77", limit: "100" },
+					limits: [
+						{
+							window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" },
+							detail: { used: "30", limit: "100" },
+						},
+					],
+				}),
+			),
+		async (fetcher) => {
+			const kimi = await fetchSubscriptionUsage(
+				"kimi",
+				"kimi-access-token",
+				undefined,
+				AbortSignal.timeout(5_000),
+				fetcher,
+				["super-secret-refresh"],
+			);
+			assert(kimi.status === "ready");
+			assert.equal(kimi.plan, undefined);
+			assert.deepEqual(
+				kimi.windows.map((w) => [w.label, w.usedPercent]),
+				[
+					["Weekly", 21],
+					["Monthly", 77],
+					["Session", 30],
+				],
+			);
+		},
+	);
+
+	// 5. Z.AI semantic order-independent labels, strict epoch-ms timestamps, unwrapped empty limits, and strict code===200.
+	const zaiOrderA = [
+		{ type: "TOKENS_LIMIT", unit: 3, number: 5, percentage: 12, nextResetTime: 946684800000 },
+		{ type: "CREDIT_LIMIT", unit: 3, number: 5, percentage: 34 },
+	];
+	const zaiOrderB = [
+		{ type: "UNKNOWN_FUTURE", unit: 9, number: 1, percentage: 99 },
+		{ type: "CREDIT_LIMIT", unit: 3, number: 5, percentage: 34 },
+		{ type: "TOKENS_LIMIT", unit: 3, number: 5, percentage: 12, nextResetTime: 946684800000 },
+	];
+	let step = 0;
+	await fakeUsageServer(
+		(_request, response) => {
+			step++;
+			if (step === 1) response.end(JSON.stringify({ code: 200, success: true, data: { limits: zaiOrderA } }));
+			else if (step === 2) response.end(JSON.stringify({ code: 200, success: true, data: { limits: zaiOrderB } }));
+			else if (step === 3) response.end(JSON.stringify({ limits: [] }));
+			else response.end(JSON.stringify({ success: true, code: "200", data: { limits: zaiOrderA } }));
+		},
+		async (fetcher) => {
+			const first = await fetchSubscriptionUsage("zai", "k", undefined, AbortSignal.timeout(5_000), fetcher);
+			const second = await fetchSubscriptionUsage("zai", "k", undefined, AbortSignal.timeout(5_000), fetcher);
+			assert(first.status === "ready" && second.status === "ready");
+			const byLabel = (r: typeof first) =>
+				Object.fromEntries(r.windows.map((w) => [w.label, [w.usedPercent, w.resetsAt]]));
+			assert.deepEqual(byLabel(first), {
+				"Session tokens": [12, "2000-01-01T00:00:00.000Z"],
+				"Session credits": [34, null],
+			});
+			assert.deepEqual(byLabel(second), byLabel(first));
+			assert.deepEqual(await fetchSubscriptionUsage("zai", "k", undefined, AbortSignal.timeout(5_000), fetcher), {
+				status: "unavailable",
+				reason: "no_subscription",
+			});
+			assert.deepEqual(await fetchSubscriptionUsage("zai", "k", undefined, AbortSignal.timeout(5_000), fetcher), {
+				status: "failed",
+				reason: "http_error",
+			});
+		},
+	);
+});
+
+test("remembers OpenAI ChatGPT subscription_sharing_usage_limit_exceeded, keeps Manage usage UX, and clears on completion", async () => {
+	const provider = "openai";
+	const runtime = await ModelRuntime.create({
+		credentials: AuthStorage.inMemory({ [provider]: oauth("chatgpt-direct-limit-cred") }),
+		modelsPath: null,
+		allowModelNetwork: false,
+	});
+	const model = getFixtureModel("openai", "gpt-5");
+	const checks = { modelRuntime: runtime, accounts: [provider], maxAgeMs: 0 };
+	let turn = 0;
+	await fakeUsageServer(
+		(_request, response) => {
+			turn++;
+			if (turn === 1) {
+				// Pre-stream HTTP 429 subscription_sharing_usage_limit_exceeded.
+				response.writeHead(429, { "content-type": "application/json" });
+				response.end(
+					JSON.stringify({
+						error: {
+							code: "subscription_sharing_usage_limit_exceeded",
+							message: "Usage limit reached.",
+						},
+					}),
+				);
+				return;
+			}
+			if (turn === 2) {
+				// HTTP 200 with rate headers, followed by mid-stream response.failed limit error: must NOT clear limit.
+				response.writeHead(200, {
+					"content-type": "text/event-stream",
+					"x-ratelimit-limit-requests": "100",
+					"x-ratelimit-remaining-requests": "99",
+				});
+				response.end(
+					`data: ${JSON.stringify({
+						type: "response.failed",
+						response: {
+							status: "failed",
+							error: { code: "subscription_sharing_usage_limit_exceeded", message: "Limit hit mid-stream." },
+						},
+					})}\n\ndata: [DONE]\n\n`,
+				);
+				return;
+			}
+			if (turn === 3) {
+				// Transient 500 error quoting the code in prose with a different structured code: must NOT change limit.
+				response.writeHead(500, { "content-type": "application/json" });
+				response.end(
+					JSON.stringify({
+						error: {
+							code: "server_error",
+							message:
+								"Transient failure mentioning subscription_sharing_workplace_individual_usage_limit_exceeded",
+						},
+					}),
+				);
+				return;
+			}
+			if (turn === 4) {
+				// Successful completion with no headers clears the remembered limit.
+				response.writeHead(200, { "content-type": "text/event-stream" });
+				response.end(
+					'data: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\ndata: [DONE]\n\n',
+				);
+				return;
+			}
+			// Turn 5: Business workspace individual limit.
+			response.writeHead(429, { "content-type": "application/json" });
+			response.end(
+				JSON.stringify({
+					error: {
+						code: "subscription_sharing_workplace_individual_usage_limit_exceeded",
+						message: "Workspace individual limit reached.",
+					},
+				}),
+			);
+		},
+		async (fetcher) => {
+			const sendTurn = () =>
+				runtime
+					.streamSimple(
+						model,
+						{ messages: [{ role: "user", content: "hello", timestamp: Date.now() }] },
+						{ fetch: fetcher, maxRetries: 0 },
+					)
+					.result();
+
+			// Turn 1: pre-stream 429 remembers personal limit with Manage usage action.
+			const r1 = await sendTurn();
+			assert.equal(r1.stopReason, "error");
+			const report1 = await getSubscriptionUsage(checks);
+			const [a1] = report1.accounts;
+			assert(a1?.status === "ready" && a1.source === "last_request");
+			assert.equal(a1.availability, "available");
+			assert.deepEqual(a1.windows, []);
+			assert.deepEqual(a1.limitReached, {
+				code: "subscription_sharing_usage_limit_exceeded",
+				actionLabel: "Manage usage",
+				actionUrl: "https://chatgpt.com/settings/usage",
+			});
+			assert.equal(a1.usageUrl, "https://chatgpt.com/settings/usage");
+			const formatted1 = formatUsageReport(report1);
+			assert.match(formatted1, /Usage limit reached · as of/);
+			assert.match(formatted1, /Manage usage: https:\/\/chatgpt\.com\/settings\/usage/);
+			assert.doesNotMatch(formatted1, /No usage windows reported/);
+
+			// Turn 2: 200 headers + mid-stream response.failed keeps limitReached and never leaks rateLimits.
+			const r2 = await sendTurn();
+			assert.equal(r2.stopReason, "error");
+			const [a2] = (await getSubscriptionUsage(checks)).accounts;
+			assert(a2?.status === "ready" && a2.limitReached?.code === "subscription_sharing_usage_limit_exceeded");
+			assert.equal(a2.rateLimits, undefined);
+
+			// Turn 3: unrelated 500 with different structured code keeps personal limit intact.
+			const r3 = await sendTurn();
+			assert.equal(r3.stopReason, "error");
+			const [a3] = (await getSubscriptionUsage(checks)).accounts;
+			assert(a3?.status === "ready" && a3.limitReached?.code === "subscription_sharing_usage_limit_exceeded");
+
+			// Turn 4: successful completion clears the remembered limit and records observedAt on the cleared row.
+			const r4 = await sendTurn();
+			assert.equal(r4.stopReason, "stop", r4.errorMessage);
+			const [a4] = (await getSubscriptionUsage(checks)).accounts;
+			assert(a4?.status === "unavailable" && a4.reason === "not_observed");
+			assert.equal(a4.usageUrl, "https://chatgpt.com/settings/usage");
+			assert.ok(a4.observedAt);
+
+			// Turn 5: workplace individual limit has NO personal usageUrl / Manage usage action.
+			const r5 = await sendTurn();
+			assert.equal(r5.stopReason, "error");
+			const report5 = await getSubscriptionUsage(checks);
+			const [a5] = report5.accounts;
+			assert(a5?.status === "ready" && a5.limitReached);
+			assert.equal(a5.limitReached.code, "subscription_sharing_workplace_individual_usage_limit_exceeded");
+			assert.equal(a5.limitReached.actionUrl, undefined);
+			assert.equal(a5.usageUrl, undefined);
+			const formatted5 = formatUsageReport(report5);
+			assert.match(formatted5, /workspace admin/i);
+			assert.doesNotMatch(formatted5, /chatgpt\.com\/settings\/usage/);
+
+			// Re-login to a different ChatGPT account does not inherit the previous limit.
+			await runtime.saveCredential(provider, oauth("chatgpt-direct-other-account"), { refreshCatalog: false });
+			const [a6] = (await getSubscriptionUsage(checks)).accounts;
+			assert(a6?.status === "unavailable" && a6.reason === "not_observed");
+			assert.equal(a6.observedAt, undefined);
+		},
+	);
+});
+
+test("hardens Z.AI distinct tuples, marked envelopes without code, Kimi formatted secrets, and scheme-less host URLs", async () => {
+	const blockedFetch = vi.fn<typeof fetch>().mockRejectedValue(new Error("must not call official endpoint"));
+	vi.stubEnv("GITHUB_SERVER_URL", "github.com");
+	try {
+		const runtime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory({
+				"github-copilot": { type: "api_key", key: "github_pat_schemeless_private" },
+			}),
+			modelsPath: null,
+			allowModelNetwork: false,
+		});
+		const res = await loadAccountUsage(runtime, "github-copilot", undefined, { fetch: blockedFetch, maxAgeMs: 0 });
+		assert(res.status === "unavailable" && res.reason === "no_subscription");
+		assert.equal(blockedFetch.mock.calls.length, 0);
+	} finally {
+		vi.unstubAllEnvs();
+	}
+
+	let step = 0;
+	await fakeUsageServer(
+		(_request, response) => {
+			step++;
+			if (step === 1) {
+				response.end(
+					JSON.stringify({
+						success: true,
+						data: { limits: [{ type: "TOKENS_LIMIT", unit: 3, number: 5, percentage: 17 }] },
+					}),
+				);
+			} else if (step === 2) {
+				response.end(
+					JSON.stringify({
+						code: 200,
+						success: true,
+						data: {
+							limits: [
+								{ type: "TOKENS_LIMIT", unit: 5, number: 1, percentage: 17 },
+								{ type: "TOKENS_LIMIT", unit: 5, number: 2, percentage: 41 },
+							],
+						},
+					}),
+				);
+			} else {
+				response.end(
+					JSON.stringify({
+						usage: { limit: 100, used: 10 },
+						user: { membership: { level: "LEVEL_fake_login_secret" } },
+					}),
+				);
+			}
+		},
+		async (fetcher) => {
+			assert.deepEqual(await fetchSubscriptionUsage("zai", "k", undefined, AbortSignal.timeout(5_000), fetcher), {
+				status: "failed",
+				reason: "http_error",
+			});
+			const distinct = await fetchSubscriptionUsage("zai", "k", undefined, AbortSignal.timeout(5_000), fetcher);
+			assert(distinct.status === "ready");
+			assert.deepEqual(
+				distinct.windows.map((w) => [w.label, w.usedPercent]),
+				[
+					["Monthly tokens (5/1)", 17],
+					["Monthly tokens (5/2)", 41],
+				],
+			);
+			const kimi = await fetchSubscriptionUsage(
+				"kimi",
+				"kimi-access",
+				undefined,
+				AbortSignal.timeout(5_000),
+				fetcher,
+				["fake_login_secret"],
+			);
+			assert(kimi.status === "ready");
+			assert.equal(kimi.plan, undefined);
 		},
 	);
 });
