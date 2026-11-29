@@ -1407,7 +1407,9 @@ export class SessionManager {
 		// #4971: the session was deleted from its store; that was reported once, and nothing more is saved.
 		if (this.deletedFromStore) {
 			if (target) this.restoreOpened({ resume: target }, this.sessionFile);
-			return this.applyAppended(entries);
+			// Move the in-memory entry positions forward without advancing the persisted watermark.
+			const previous = this.lastEntryId === null ? undefined : this.entrySeqs.get(this.lastEntryId);
+			return this.applyAppended(entries, previous ?? this.lastSeq);
 		}
 		const recovery =
 			this.store.descriptor.adapter === "postgres" ? new SessionAppendRecovery(this.liveAppendRecovery) : undefined;
@@ -1457,11 +1459,12 @@ export class SessionManager {
 		}
 	}
 
-	private applyAppended(entries: readonly SessionEntry[]): void {
+	private applyAppended(entries: readonly SessionEntry[], after = this.lastSeq - entries.length): void {
 		for (const [position, entry] of entries.entries()) {
-			this.entrySeqs.set(entry.id, this.lastSeq - entries.length + position + 1);
-			updateWorkflowStarts(this.workflowStarts, entry, this.lastSeq - entries.length + position + 1);
-			this.childArchive.noteResident(entry, this.lastSeq - entries.length + position + 1);
+			const seq = after + position + 1;
+			this.entrySeqs.set(entry.id, seq);
+			updateWorkflowStarts(this.workflowStarts, entry, seq);
+			this.childArchive.noteResident(entry, seq);
 			this.lastEntryId = entry.id;
 			this.fileEntries.push(entry);
 			this.byId.set(entry.id, entry);

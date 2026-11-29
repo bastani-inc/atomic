@@ -85,6 +85,35 @@ function previousTurns<N extends Address>(
 	};
 }
 
+/** Recovered rows are visible, but a forward link cannot prove a launch belongs to a recorded branch. */
+function recordedLaunches<N extends Address>(
+	sm: CardLookup<N>,
+	parentOf: (entry: N) => N | undefined,
+): (launch: N) => boolean {
+	const known = new Map<string, boolean>();
+	return (launch) => {
+		const path: string[] = [];
+		let recorded = true;
+		for (let entry = launch; ; ) {
+			const cached = known.get(entry.id);
+			if (cached !== undefined) {
+				recorded = cached;
+				break;
+			}
+			path.push(entry.id);
+			const parent = parentOf(entry);
+			if (!parent) {
+				recorded =
+					entry.parentId === null || entry.parentId === entry.id || sm.getEntrySeq(entry.parentId) === undefined;
+				break;
+			}
+			entry = parent;
+		}
+		for (const id of path) known.set(id, recorded);
+		return recorded;
+	};
+}
+
 function singleLaunchCall(content: AssistantMessage["content"]): ToolCall | null {
 	let call: ToolCall | null = null;
 	for (const block of content) {
@@ -293,6 +322,7 @@ function cardsFor<N extends Address>(
 			(id) => sm.getEntrySeq(id),
 		);
 	const previousTurn = previousTurns(parentOf, marker);
+	let isRecorded: ReturnType<typeof recordedLaunches<N>> | undefined;
 	let calls: Map<N, Launch | null> | undefined;
 	let cards: SavedAgentCard[] | undefined;
 	for (const entry of entries) {
@@ -310,6 +340,8 @@ function cardsFor<N extends Address>(
 		if (!call || call.id !== receipt.toolCallId) continue;
 		if (receipt.child && (receipt.child.agent !== call.arguments.agent || receipt.child.task !== call.arguments.task))
 			continue;
+		isRecorded ??= recordedLaunches(sm, parentOf);
+		if (!isRecorded(launch)) continue;
 		cards ??= [];
 		cards.push({ launch: launch.id, receipt: entry.id, answerBlock: receipt.answerBlock });
 	}
