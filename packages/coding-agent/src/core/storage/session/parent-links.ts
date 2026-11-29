@@ -261,14 +261,34 @@ export class SessionParentRepairer {
 	}
 }
 
-export function repairSessionParentWrites(
+interface SessionParentPrefix {
+	readonly lastSeq: number;
+	readonly lastEntryId: string | null;
+	readonly seqOf: (id: string) => number | undefined;
+	readonly detachedParents?: Pick<ReadonlyMap<string, string>, "get">;
+}
+
+export function repairSessionParentWrites(sessionId: string, entries: readonly SessionEntry[]): RepairedSessionEntries {
+	return repairParentBatch(sessionId, entries);
+}
+
+/** An append must supply its recorded prefix, including the predecessor of its first row. */
+export function repairAppendedSessionParents(
 	sessionId: string,
 	entries: readonly SessionEntry[],
-	after = 0,
-	seqOf = noEntry,
-	detachedParents: Pick<ReadonlyMap<string, string>, "get"> = noDetachedParents,
-	previousId: string | null = null,
+	prefix: SessionParentPrefix,
 ): RepairedSessionEntries {
+	return repairParentBatch(sessionId, entries, prefix);
+}
+
+function repairParentBatch(
+	sessionId: string,
+	entries: readonly SessionEntry[],
+	prefix?: SessionParentPrefix,
+): RepairedSessionEntries {
+	const after = prefix?.lastSeq ?? 0;
+	const seqOf = prefix?.seqOf ?? noEntry;
+	const detachedParents = prefix?.detachedParents ?? noDetachedParents;
 	try {
 		validateSessionParentWrites(entries, after, seqOf, detachedParents);
 		return { entries, repaired: [] };
@@ -281,7 +301,7 @@ export function repairSessionParentWrites(
 		detachedParents,
 		new Set(entries.map(({ id }) => id)),
 		new Set(entries.flatMap(({ parentId }) => (parentId === null ? [] : [parentId]))),
-		previousId,
+		prefix === undefined ? null : prefix.lastEntryId,
 	);
 	const actual = entries.map((entry, index) => repairer.repair(entry, after + index + 1));
 	return { entries: actual, repaired: repairer.repaired };

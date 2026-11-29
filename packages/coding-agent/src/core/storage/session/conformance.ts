@@ -14,6 +14,7 @@ import {
 	StoreClosedError,
 } from "./errors.js";
 import { readSessionHistory, readSessionHistoryChunks } from "./history-pages.js";
+import { recordedSessionParents } from "./parent-links.js";
 import { SESSION_SUMMARY_TEXT_CHARS } from "./session-summary.js";
 import {
 	SESSION_FORMAT_VERSION,
@@ -1142,24 +1143,39 @@ export function registerSessionStoreConformance(
 						state ^= state << 5;
 						return (state >>> 0) % max;
 					};
-					await store.create(header(), []);
-					const recorded: SessionEntry[] = [];
+					let sessionId = "";
+					let recorded: SessionEntry[] = [];
 					for (let index = 0; index < 48; index++) {
+						if (index % 6 === 0) {
+							sessionId = `random-${index}`;
+							const seedLength = index === 0 ? 0 : 2 + next(16);
+							recorded = Array.from({ length: seedLength }, (_, row) => ({
+								...message(`s-${row}`, "historical row"),
+								parentId: row === 0 || next(3) === 0 ? null : `s-${next(row)}`,
+							}));
+							await store.create(header(sessionId), recorded);
+						}
 						const id = `r-${index}`;
 						const after = `${id}-after`;
 						const historical = recorded.length === 0 ? null : recorded[next(recorded.length)]!.id;
 						const kind = next(6);
-						const parentId = [null, historical, id, after, "not-stored", historical][kind]!;
+						// Start every existing prefix with a bad link so index zero must use the recorded predecessor.
+						const parentId =
+							index % 6 === 0 ? "not-stored" : [null, historical, id, after, "not-stored", historical][kind]!;
 						const startId = kind === 5 && historical !== null ? historical : id;
 						const rows = [
 							{ ...message(startId, "first"), parentId },
 							{ ...message(after, "second"), parentId: startId },
 						];
 						const seen = new Map(recorded.map((entry) => [entry.id, entry.id]));
-						const result = await store.append(header().id, rows, { expectSeq: recorded.length });
-						const actual = (await store.load(header().id)).entries;
+						const result = await store.append(sessionId, rows, { expectSeq: recorded.length });
+						const actual = (await store.load(sessionId)).entries;
 						assert.equal(actual.length, recorded.length + rows.length);
 						assert.deepEqual(actual.slice(0, recorded.length), recorded);
+						assert.deepEqual(
+							recordedSessionParents(actual).parents,
+							recordedSessionParents([...recorded, ...rows]).parents,
+						);
 						const published = new Set(seen.keys());
 						let changes = 0;
 						let previousId = recorded.at(-1)?.id ?? null;

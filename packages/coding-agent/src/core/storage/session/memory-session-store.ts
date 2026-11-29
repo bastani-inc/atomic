@@ -26,6 +26,7 @@ import {
 	LaterSessionParents,
 	newSessionEntryPositions,
 	pairedForkEntry,
+	repairAppendedSessionParents,
 	repairedWriteResult,
 	repairSessionParentWrites,
 	SessionParentRepairer,
@@ -535,14 +536,12 @@ export class MemorySessionStore implements SessionStore {
 		const record = this.forWrite(sessionId, options);
 		validateSessionEntries(entries);
 		if (entries.length === 0) return { lastSeq: record.lastSeq };
-		const prepared = repairSessionParentWrites(
-			sessionId,
-			entries,
-			record.lastSeq,
-			(id) => record.entryPositions.get(id),
-			record.detachedParents,
-			record.index.lastId,
-		);
+		const prepared = repairAppendedSessionParents(sessionId, entries, {
+			lastSeq: record.lastSeq,
+			lastEntryId: record.index.lastId,
+			seqOf: (id) => record.entryPositions.get(id),
+			detachedParents: record.detachedParents,
+		});
 		const actual = prepared.entries;
 		const parents = this.validateParents(record, actual);
 		const index = this.appendedIndex(record, actual);

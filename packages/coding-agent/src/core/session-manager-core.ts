@@ -132,6 +132,7 @@ import {
 	prepareImportedSessionParents,
 	recordedSessionBranch,
 	recordedSessionParents,
+	repairAppendedSessionParents,
 	repairSessionParentWrites,
 	type SessionParentRepair,
 	warnDamagedHistoryLinks,
@@ -1496,14 +1497,11 @@ export class SessionManager {
 			if (target) this.restoreOpened({ resume: target }, this.sessionFile);
 			// Move the in-memory entry positions forward without advancing the persisted watermark.
 			const previous = this.lastEntryId === null ? undefined : this.entrySeqs.get(this.lastEntryId);
-			const prepared = repairSessionParentWrites(
-				this.sessionId,
-				entries,
-				previous ?? this.lastSeq,
-				(id) => this.entrySeqs.get(id),
-				undefined,
-				this.lastEntryId,
-			);
+			const prepared = repairAppendedSessionParents(this.sessionId, entries, {
+				lastSeq: previous ?? this.lastSeq,
+				lastEntryId: this.lastEntryId,
+				seqOf: (id) => this.entrySeqs.get(id),
+			});
 			this.applyAppended(prepared.entries, previous ?? this.lastSeq);
 			if (prepared.repaired.length > 0) this.historyRepairListener?.(prepared.repaired);
 			return prepared.entries;

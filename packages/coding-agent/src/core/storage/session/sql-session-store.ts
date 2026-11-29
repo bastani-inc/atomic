@@ -93,6 +93,7 @@ import {
 	LaterSessionParents,
 	pairedForkEntry,
 	type RepairedSessionEntries,
+	repairAppendedSessionParents,
 	repairedWriteResult,
 	repairSessionParentWrites,
 	SessionDuplicateEntryError,
@@ -7407,14 +7408,12 @@ $grant$`);
 		);
 		const recorded = new SessionParentIndex();
 		for (const row of rows) recorded.note({ id: row.entry_id, parentId: row.parent_id }, Number(row.seq));
-		return repairSessionParentWrites(
-			sessionId,
-			entries,
-			after,
-			(id) => recorded.positions.get(id),
-			recorded.detached,
-			rows.at(-1)?.entry_id ?? null,
-		);
+		return repairAppendedSessionParents(sessionId, entries, {
+			lastSeq: after,
+			lastEntryId: rows.at(-1)?.entry_id ?? null,
+			seqOf: (id) => recorded.positions.get(id),
+			detachedParents: recorded.detached,
+		});
 	}
 
 	/** Whether session `sessionId` has fork segments, read in `tx`, whose database has shared history (#6560). */

@@ -79,6 +79,7 @@ import { summarizeLegacySession } from "./legacy-session-summary.js";
 import {
 	LaterSessionParents,
 	pairedForkEntry,
+	repairAppendedSessionParents,
 	repairedWriteResult,
 	repairSessionParentWrites,
 	SessionDuplicateEntryError,
@@ -1566,17 +1567,15 @@ export class JsonlSessionStore implements SessionStore {
 		validateSessionEntries(entries);
 		if (file.parents === undefined && !this.parentFactsInSidecar(file, entries))
 			file.parents = await this.scanParentIndex(file.path, file.before);
-		const prepared = repairSessionParentWrites(
-			sessionId,
-			entries,
-			file.before.lastSeq + file.entries.length,
-			(id) =>
+		const prepared = repairAppendedSessionParents(sessionId, entries, {
+			lastSeq: file.before.lastSeq + file.entries.length,
+			lastEntryId: file.entries.at(-1)?.id ?? file.before.lastEntryId ?? null,
+			seqOf: (id) =>
 				file.stagedParents.positions.get(id) ??
 				file.parents?.positions.get(id) ??
 				(id === file.before.lastEntryId ? file.before.lastSeq : undefined),
-			{ get: (id) => file.stagedParents.detached.get(id) ?? file.parents?.detached.get(id) },
-			file.entries.at(-1)?.id ?? file.before.lastEntryId ?? null,
-		);
+			detachedParents: { get: (id) => file.stagedParents.detached.get(id) ?? file.parents?.detached.get(id) },
+		});
 		// Encoded before anything is staged: an entry that cannot be encoded fails its append alone.
 		const lines = prepared.entries.map((entry) => JSON.stringify(entry));
 		if (prepared.entries.some((entry) => entry.type === "compaction")) {
