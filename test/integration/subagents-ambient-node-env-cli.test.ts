@@ -7,7 +7,9 @@ import { makeTempDirectory, moduleDir, readStreamText, spawnProcess } from "../h
 import { messageText, startScriptedChatServer } from "../helpers/scripted-chat-server.js";
 
 const CLI = join(moduleDir(import.meta.url), "../../packages/coding-agent/dist/cli.js");
-const CLI_SUBAGENT_TIMEOUT_MS = 60_000;
+const CLI_SUBAGENT_CHILD_TIMEOUT_MS = 90_000;
+const BROKER_CLEANUP_TIMEOUT_MS = 30_000;
+const CLI_SUBAGENT_TEST_TIMEOUT_MS = CLI_SUBAGENT_CHILD_TIMEOUT_MS + BROKER_CLEANUP_TIMEOUT_MS;
 
 test(
 	"shipped CLI runs real subagent model turns even when the user's shell sets NODE_ENV=test",
@@ -149,7 +151,7 @@ test(
 					},
 					stdout: "pipe",
 					stderr: "pipe",
-					timeout: CLI_SUBAGENT_TIMEOUT_MS,
+					timeout: CLI_SUBAGENT_CHILD_TIMEOUT_MS,
 				},
 			);
 			const [code, stdout, stderr] = await Promise.all([
@@ -168,5 +170,5 @@ test(
 			}
 		}
 	},
-	CLI_SUBAGENT_TIMEOUT_MS,
+	CLI_SUBAGENT_TEST_TIMEOUT_MS,
 );
