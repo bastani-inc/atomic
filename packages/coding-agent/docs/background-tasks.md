@@ -93,7 +93,7 @@ A session runs at most **64** shell commands concurrently, counting shells start
 
 ### Shells started by subagents
 
-Subagents can run background `bash` and `powershell` commands. Your launching main session supervises their lifecycle so they can outlive the subagent until the main session closes, while their completion notices go only to the subagent that started them.
+Subagents can run background `bash` and `powershell` commands. Your launching main session supervises their lifecycle so they can outlive the subagent until the main session closes, while their completion notices and periodic heartbeats go only to the subagent that started them (never to the main chat).
 
 - Running subagent shells nest directly beneath their subagent in the agent panel (`⧗ shell <command>`). Press `Enter` on a nested shell to inspect its output in `/tasks` (`←` returns to the panel), or press `x` twice to stop only that shell.
 - A subagent can wait on and `kill` only its own shells; your main session can wait on or stop them by task ID or stop everything together with `Ctrl+X Ctrl+K`.
@@ -163,6 +163,8 @@ Run `/tasks` (or `/tasks <id>`) to view all running and recent subagents and mai
 ## Task heartbeats
 
 Running shells and subagents send a periodic heartbeat to the launching chat every 15 minutes by default. A heartbeat is a routine status check, never a failure signal or stop trigger: press `Ctrl+O` on a heartbeat card to expand recent shell lines or subagent status (elapsed time, last activity, current or last tool, turns, tool calls, and model).
+
+Subagent-launched shells send heartbeats only to their launching subagent chat, never to the main chat. While a launching subagent is paused, quit, released, closed, or otherwise unavailable, transient heartbeats for its shells are dropped rather than queued or routed to the main chat; if the subagent resumes while a shell is still running, heartbeats resume at its next interval (completion notices remain tracked separately for the subagent).
 
 Override the interval per call with `heartbeatMs` (`0` disables; minimum `60000` ms / 1 minute):
 

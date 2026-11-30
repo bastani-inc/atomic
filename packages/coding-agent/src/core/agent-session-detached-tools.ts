@@ -104,6 +104,11 @@ export function isDetachedToolCall(session: AgentSession, toolCallId: string): b
 	return states.get(session)?.detached.has(toolCallId) === true;
 }
 
+/** Whether any tool call in the current run has detached to outlive the session. */
+export function hasDetachedToolCalls(session: AgentSession): boolean {
+	return (states.get(session)?.detached.size ?? 0) > 0;
+}
+
 /** Whether `toolCallId` is a call of the assistant message the loop is executing, not a call nested inside a tool. */
 function isTopLevelToolCall(session: AgentSession, toolCallId: string): boolean {
 	const messages = session.agent.state.messages;
@@ -837,6 +842,24 @@ export function hasPendingDetachedTurn(this: AgentSession): boolean {
 export function waitsOnDetachedResults(session: AgentSession): boolean {
 	if (!states.get(session)?.executes.size) return false;
 	return pendingDetachableCalls(session).calls.length > 0;
+}
+
+/**
+ * Whether detached-tool state blocks `session` from accepting a live transient notice (such as a shell heartbeat):
+ * true once a call has detached, while idle on a reopened transcript awaiting detached results, or while detachment
+ * is enabled and an inline pending detachable call cannot be yielded by the caller.
+ */
+export function blocksTransientNoticeForDetachment(
+	session: AgentSession,
+	isYieldable: (toolName: string) => boolean,
+): boolean {
+	if (hasDetachedToolCalls(session)) return true;
+	if (!states.get(session)?.executes.size) return false;
+	const pending = pendingDetachableCalls(session).calls;
+	if (pending.length === 0) return false;
+	if (!session.isStreaming && session._activePromptCount === 0) return true;
+	if (!hasToolDetachment(session)) return false;
+	return pending.some(({ toolCall }) => !isYieldable(toolCall.name));
 }
 
 /**

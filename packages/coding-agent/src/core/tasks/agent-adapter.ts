@@ -231,6 +231,11 @@ export class AgentTaskHost {
 		return this.supervisor.closeTaskOwner(this.owner, cause);
 	}
 
+	/** Clear a disconnected launching session's heartbeat backpressure state. */
+	clearSessionHeartbeatState(sessionId: string): void {
+		this.heartbeats.clearSessionState(sessionId);
+	}
+
 	/** The error a failed close reports: a {@link TaskCleanupError} naming every unconfirmed resource when cleanup failed. */
 	closeError(phase: TaskCleanupPhase, failure: C.CloseError): Error {
 		if (failure.code !== "CleanupFailed") return new Error(`${failure.code}: ${failure.message}`);

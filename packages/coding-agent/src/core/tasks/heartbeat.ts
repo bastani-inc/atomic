@@ -11,6 +11,7 @@ import {
 	type TaskHeartbeatMessage,
 	type TaskHeartbeatTask,
 } from "./heartbeat-notice.js";
+import { taskSessionKey } from "./session-scope.js";
 import {
 	type OwnerLease,
 	type TaskLease,
@@ -37,13 +38,19 @@ const LINE_CHARS = 160;
 const TITLE_CHARS = 120;
 /** Longest delay a host timer accepts before it overflows to an immediate fire. */
 
-/** Where an owner's heartbeats go. The host binds its own chat; nothing here is model-provided. */
-export interface TaskHeartbeatDelivery {
-	/** Cadence for tasks launched without their own `heartbeatMs`; `0` disables. */
-	defaultIntervalMs(): number;
-	/** Whether a heartbeat this owner already sent is still waiting, unread, in its chat. */
+/** One chat's live heartbeat sink: checks unread backpressure and delivers into that chat only. */
+export interface TaskHeartbeatTarget {
+	/** Whether a heartbeat this chat already received is still waiting, unread. */
 	hasUnreadHeartbeat(): boolean;
 	deliver(message: TaskHeartbeatMessage): Promise<void>;
+}
+
+/** Where an owner's heartbeats go. The host binds its own chat and resolves live child sessions by id. */
+export interface TaskHeartbeatDelivery extends TaskHeartbeatTarget {
+	/** Cadence for tasks launched without their own `heartbeatMs`; `0` disables. */
+	defaultIntervalMs(): number;
+	/** Live heartbeat target for a subagent-launched task; undefined drops transient heartbeats without falling back to the owner. */
+	targetForSession?(launchedBy: string): TaskHeartbeatTarget | undefined;
 }
 
 /** The owner's default cadence, or the built-in one when its setting cannot be read or is out of range. */
@@ -77,8 +84,11 @@ export interface TaskHeartbeatMonitorOptions {
 	clock?: TaskHeartbeatClock;
 }
 
+type SessionKey = string | undefined;
+
 type Tracked = {
 	taskId: TaskId;
+	readonly sessionKey: SessionKey;
 	record: TaskRecord;
 	/** First observed running: the anchor of the cadence. */
 	startedAt: number;
@@ -124,21 +134,21 @@ function byBoundary(a: Tracked, b: Tracked): number {
 /**
  * Periodic "is this still making progress?" notices for one task owner's running shells and subagents.
  *
- * Boundaries are anchored at the task's start and never at the previous
- * delivery, missed boundaries are skipped rather than replayed, and only one notice per owner is outstanding. An owner can have many tasks, so tasks due together share one bounded notice, and a task due while
- * the owner has not read the previous notice waits for it rather than losing its turn.
+ * Boundaries are anchored at the task's start and never at the previous delivery, missed boundaries are skipped rather
+ * than replayed, and each launching session tracks its own coalescing, delivery, and unread-heartbeat backpressure
+ * independently. Tasks due together for the same destination share one bounded notice.
  */
 export class TaskHeartbeatMonitor {
 	private readonly options: TaskHeartbeatMonitorOptions;
 	private readonly clock: TaskHeartbeatClock;
 	private readonly tracked = new Map<TaskId, Tracked>();
+	private readonly recheckAtBySession = new Map<SessionKey, number>();
 	private subscription?: TaskSubscription;
 	private timer?: object;
 	/** The time the current timer wakes for, so an unchanged schedule keeps its timer. */
 	private timerAt?: number;
 	private busy = false;
 	private disposed = false;
-	private recheckAt?: number;
 	private nextSampleAt?: number;
 
 	constructor(options: TaskHeartbeatMonitorOptions) {
@@ -162,7 +172,30 @@ export class TaskHeartbeatMonitor {
 		this.subscription?.dispose();
 		this.subscription = undefined;
 		this.tracked.clear();
+		this.recheckAtBySession.clear();
 		this.disarm();
+	}
+
+	/** Clear a disconnected launching session's backpressure state and drop any owed transient boundaries. */
+	clearSessionState(sessionId: string): void {
+		if (this.disposed) return;
+		const hadRecheck = this.recheckAtBySession.delete(sessionId);
+		let hasTracked = false;
+		for (const entry of this.tracked.values()) {
+			if (entry.sessionKey === sessionId && entry.nextAt !== undefined) {
+				hasTracked = true;
+				break;
+			}
+		}
+		if (!hadRecheck && !hasTracked) return;
+		const at = this.clock.now();
+		let advanced = false;
+		for (const entry of this.tracked.values()) {
+			if (entry.sessionKey !== sessionId || entry.nextAt === undefined || entry.nextAt > at) continue;
+			entry.nextAt = nextBoundary(entry.startedAt, entry.intervalMs, at);
+			advanced = true;
+		}
+		if (hadRecheck || advanced) this.arm();
 	}
 
 	private reconcile(snapshot: OwnerSnapshot, events: readonly NativeEvent[]): void {
@@ -171,6 +204,7 @@ export class TaskHeartbeatMonitor {
 			if (snapshot.state === "closed") this.dispose();
 			else {
 				this.tracked.clear();
+				this.recheckAtBySession.clear();
 				this.disarm();
 			}
 			return;
@@ -197,6 +231,7 @@ export class TaskHeartbeatMonitor {
 			const intervalMs = this.resolveInterval(task);
 			this.tracked.set(id, {
 				taskId: id,
+				sessionKey: taskSessionKey(task),
 				record: task,
 				startedAt: at,
 				intervalMs,
@@ -207,6 +242,16 @@ export class TaskHeartbeatMonitor {
 			});
 		}
 		for (const id of [...this.tracked.keys()]) if (!running.has(id)) this.tracked.delete(id);
+		for (const [sessionKey, recheckAt] of [...this.recheckAtBySession]) {
+			let stillOwed = false;
+			for (const entry of this.tracked.values()) {
+				if (entry.sessionKey === sessionKey && entry.nextAt !== undefined && entry.nextAt <= recheckAt) {
+					stillOwed = true;
+					break;
+				}
+			}
+			if (!stillOwed) this.recheckAtBySession.delete(sessionKey);
+		}
 		if (!this.hasSampledShells()) this.nextSampleAt = undefined;
 		else this.nextSampleAt ??= at + TASK_HEARTBEAT_OUTPUT_SAMPLE_MS;
 		this.arm();
@@ -237,11 +282,20 @@ export class TaskHeartbeatMonitor {
 			this.disarm();
 			return;
 		}
-		// A blocked owner cannot receive anything before its recheck, however many tasks come due meanwhile.
-		let wakeAt = this.recheckAt ?? Number.POSITIVE_INFINITY;
-		if (this.recheckAt === undefined)
-			for (const entry of this.tracked.values())
-				if (entry.nextAt !== undefined && entry.nextAt < wakeAt) wakeAt = entry.nextAt;
+		const sessionWakeAt = new Map<SessionKey, number>();
+		for (const entry of this.tracked.values()) {
+			if (entry.nextAt === undefined) continue;
+			// A blocked session cannot receive anything before its own recheck, without delaying other sessions.
+			const recheckAt = this.recheckAtBySession.get(entry.sessionKey);
+			if (recheckAt !== undefined) {
+				sessionWakeAt.set(entry.sessionKey, recheckAt);
+				continue;
+			}
+			const current = sessionWakeAt.get(entry.sessionKey);
+			if (current === undefined || entry.nextAt < current) sessionWakeAt.set(entry.sessionKey, entry.nextAt);
+		}
+		let wakeAt = Number.POSITIVE_INFINITY;
+		for (const candidate of sessionWakeAt.values()) if (candidate < wakeAt) wakeAt = candidate;
 		if (this.nextSampleAt !== undefined && this.nextSampleAt < wakeAt) wakeAt = this.nextSampleAt;
 		// Activity reconciles many times a second; it rarely moves the next wake-up.
 		if (this.timer !== undefined && this.timerAt === wakeAt) return;
@@ -274,21 +328,61 @@ export class TaskHeartbeatMonitor {
 		}
 	}
 
+	private resolveTarget(sessionKey: SessionKey): TaskHeartbeatTarget | undefined {
+		let delivery: TaskHeartbeatDelivery | undefined;
+		try {
+			delivery = this.options.delivery();
+		} catch {
+			return undefined;
+		}
+		if (!delivery) return undefined;
+		if (sessionKey === undefined) return delivery;
+		try {
+			return delivery.targetForSession?.(sessionKey);
+		} catch {
+			return undefined;
+		}
+	}
+
 	private async beat(at: number): Promise<void> {
-		if (this.recheckAt !== undefined && this.recheckAt > at) return;
-		this.recheckAt = undefined;
-		const entries = [...this.tracked.values()];
+		const sessionKeys = new Set<SessionKey>();
+		for (const entry of this.tracked.values()) if (entry.nextAt !== undefined) sessionKeys.add(entry.sessionKey);
+		const ordered = [...sessionKeys].sort((a, b) =>
+			a === b ? 0 : a === undefined ? -1 : b === undefined ? 1 : a < b ? -1 : 1,
+		);
+		for (const sessionKey of ordered) {
+			if (this.disposed) return;
+			try {
+				await this.beatSession(sessionKey, at);
+			} catch {
+				// One session's failed delivery skips this boundary without blocking other sessions.
+			}
+		}
+	}
+
+	private async beatSession(sessionKey: SessionKey, at: number): Promise<void> {
+		const recheckAt = this.recheckAtBySession.get(sessionKey);
+		if (recheckAt !== undefined && recheckAt > at) return;
+		this.recheckAtBySession.delete(sessionKey);
+		const entries = [...this.tracked.values()].filter((entry) => entry.sessionKey === sessionKey);
 		if (!entries.some((entry) => entry.nextAt !== undefined && entry.nextAt <= at)) return;
-		const delivery = this.options.delivery();
+		const target = this.resolveTarget(sessionKey);
+		if (!target) {
+			for (const entry of entries) {
+				if (entry.nextAt !== undefined && entry.nextAt <= at)
+					entry.nextAt = nextBoundary(entry.startedAt, entry.intervalMs, at);
+			}
+			return;
+		}
 		let unread = false;
 		try {
-			unread = delivery?.hasUnreadHeartbeat() === true;
+			unread = target.hasUnreadHeartbeat() === true;
 		} catch {
 			unread = false;
 		}
 		if (unread) {
-			// One outstanding notice per owner: due tasks stay owed and join the next notice instead of stacking.
-			this.recheckAt = at + TASK_HEARTBEAT_RECHECK_MS;
+			// One outstanding notice per destination chat: due tasks stay owed and join the next notice instead of stacking.
+			this.recheckAtBySession.set(sessionKey, at + TASK_HEARTBEAT_RECHECK_MS);
 			return;
 		}
 		const batch = entries
@@ -300,7 +394,6 @@ export class TaskHeartbeatMonitor {
 			.sort(byBoundary);
 		for (const entry of batch)
 			entry.nextAt = nextBoundary(entry.startedAt, entry.intervalMs, Math.max(at, entry.nextAt ?? at));
-		if (!delivery) return;
 		const details = await this.describe(batch, at);
 		// A task that finished while its notice was being prepared is no longer mentioned.
 		const live = (taskId: string) => this.tracked.has(taskId as TaskId);
@@ -308,7 +401,9 @@ export class TaskHeartbeatMonitor {
 		details.more = details.more.filter((task) => live(task.taskId));
 		details.moreCount = batch.slice(TASK_HEARTBEAT_DETAIL_LIMIT).filter((entry) => live(entry.taskId)).length;
 		if (details.tasks.length === 0 || this.disposed) return;
-		await delivery.deliver({
+		const liveTarget = this.resolveTarget(sessionKey);
+		if (!liveTarget) return;
+		await liveTarget.deliver({
 			customType: TASK_HEARTBEAT_MESSAGE_TYPE,
 			content: formatTaskHeartbeat(details),
 			display: true,

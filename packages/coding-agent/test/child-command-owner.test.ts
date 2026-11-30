@@ -13,11 +13,13 @@ import {
 	type ChildCommandTaskOwner,
 	ChildTaskWaits,
 	childCommandRouteCount,
+	childHeartbeatTarget,
 	createChildCommandTaskOwner,
 	deliverToLaunchingSession,
 	keptChildNoticeCount,
 } from "../src/core/tasks/child-command-owner.ts";
 import type { TaskId } from "../src/core/tasks/contracts.ts";
+import { TASK_HEARTBEAT_MESSAGE_TYPE, type TaskHeartbeatMessage } from "../src/core/tasks/heartbeat.ts";
 import { createHarness, type Harness } from "./suite/harness.ts";
 
 const harnesses: Harness[] = [];
@@ -235,5 +237,125 @@ describe("a task's notice reaches only the child session that launched it", () =
 		await kept;
 		assert.deepEqual(delivered, ["done while stopped"]);
 		assert.equal(childCommandRouteCount(host), 0, "with nothing running or kept, the released child holds nothing");
+	});
+});
+
+function heartbeatMessage(taskId: string): TaskHeartbeatMessage {
+	return {
+		customType: TASK_HEARTBEAT_MESSAGE_TYPE,
+		content: `♥ Task heartbeat (shell ${taskId})`,
+		display: true,
+		details: {
+			scheduledAt: Date.now(),
+			tasks: [{ taskId, kind: "command", title: "sleep", elapsedMs: 60_000, intervalMs: 60_000 }],
+			more: [],
+			moreCount: 0,
+		},
+	};
+}
+
+describe("a child's live heartbeat route in its parent's command owner (#6918)", () => {
+	test("exposes a live heartbeat target only while a child is bound and available, never for released or unbound children (#6918)", async () => {
+		const host = new AgentTaskHost({
+			scope: { kind: "session", sessionId: crypto.randomUUID() },
+			authorizeLaunch() {},
+		});
+		cleanups.push(() => void host.close("session-close"));
+		const owner = createChildCommandTaskOwner(() => host);
+
+		assert.equal(childHeartbeatTarget(host, "never-bound"), undefined);
+
+		let open = true;
+		let available = true;
+		let unread = false;
+		const heartbeats: TaskHeartbeatMessage[] = [];
+		const binding = owner.bind(
+			"child-a",
+			{
+				isOpen: () => open,
+				deliver: async () => {},
+				heartbeat: {
+					isAvailable: () => available,
+					hasUnreadHeartbeat: () => unread,
+					deliver: async (msg) => void heartbeats.push(msg),
+				},
+			},
+			new ChildTaskWaits(),
+		);
+		binding.onCommandStarted?.("t-1" as TaskId);
+
+		const target = childHeartbeatTarget(host, "child-a");
+		assert.ok(target, "bound and available child exposes a live heartbeat target");
+		assert.equal(target.hasUnreadHeartbeat(), false);
+		unread = true;
+		assert.equal(target.hasUnreadHeartbeat(), true);
+		unread = false;
+		await target.deliver(heartbeatMessage("t-1"));
+		assert.equal(heartbeats.length, 1);
+
+		// Pausing (e.g. Esc turn-pause) hides the heartbeat target and drops in-flight delivery.
+		available = false;
+		assert.equal(childHeartbeatTarget(host, "child-a"), undefined);
+		await target.deliver(heartbeatMessage("t-1"));
+		assert.equal(heartbeats.length, 1, "unavailable child drops transient heartbeat");
+		available = true;
+
+		// Closing admission hides the heartbeat target.
+		open = false;
+		assert.equal(childHeartbeatTarget(host, "child-a"), undefined);
+		open = true;
+
+		// Unbinding clears the heartbeat target; installing a released completion route must NOT restore heartbeats.
+		owner.unbind("child-a");
+		assert.equal(childHeartbeatTarget(host, "child-a"), undefined);
+		const completions: string[] = [];
+		assert.equal(
+			owner.routeReleased("child-a", {
+				isOpen: () => true,
+				deliver: async (msg) => void completions.push(msg.content),
+			}),
+			true,
+		);
+		assert.equal(
+			childHeartbeatTarget(host, "child-a"),
+			undefined,
+			"a released child keeps only completion routing, never live heartbeats",
+		);
+		await deliverToLaunchingSession(host, "child-a", "t-1" as TaskId, message("shell done"));
+		assert.deepEqual(completions, ["shell done"]);
+	});
+
+	test("routeReleased clears per-session heartbeat state even without a prior unbind (#6918)", () => {
+		const host = new AgentTaskHost({
+			scope: { kind: "session", sessionId: crypto.randomUUID() },
+			authorizeLaunch() {},
+		});
+		cleanups.push(() => void host.close("session-close"));
+		const cleared: string[] = [];
+		const originalClear = host.clearSessionHeartbeatState.bind(host);
+		host.clearSessionHeartbeatState = (sessionId: string) => {
+			cleared.push(sessionId);
+			originalClear(sessionId);
+		};
+		const owner = createChildCommandTaskOwner(() => host);
+		const binding = owner.bind(
+			"child-a",
+			{
+				isOpen: () => true,
+				deliver: async () => {},
+				heartbeat: {
+					isAvailable: () => true,
+					hasUnreadHeartbeat: () => false,
+					deliver: async () => {},
+				},
+			},
+			new ChildTaskWaits(),
+		);
+		binding.onCommandStarted?.("t-1" as TaskId);
+
+		assert.ok(childHeartbeatTarget(host, "child-a"));
+		assert.equal(owner.routeReleased("child-a", { isOpen: () => true, deliver: async () => {} }), true);
+		assert.equal(childHeartbeatTarget(host, "child-a"), undefined);
+		assert.deepEqual(cleared, ["child-a"], "transitioning directly to released clears heartbeat state");
 	});
 });
