@@ -196,9 +196,39 @@ function appendDebugLog(logPath: string, data: string): void {
 	});
 }
 
-function writeRenderCrashLog(crashLogPath: string, crashData: string): void {
-	fs.mkdirSync(path.dirname(crashLogPath), { recursive: true });
-	fs.writeFileSync(crashLogPath, crashData);
+function writeRenderCrashLog(logDirectory: string | undefined, crashData: string): string {
+	if (logDirectory !== undefined) {
+		fs.mkdirSync(logDirectory, { recursive: true, mode: 0o700 });
+		const crashLogPath = path.join(logDirectory, "pi-tui-crash.log");
+		const noFollow =
+			process.platform !== "win32" && typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
+		const fd = fs.openSync(
+			crashLogPath,
+			fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | noFollow,
+			0o600,
+		);
+		try {
+			if (process.platform !== "win32") {
+				fs.fchmodSync(fd, 0o600);
+			}
+			fs.writeFileSync(fd, crashData);
+		} finally {
+			fs.closeSync(fd);
+		}
+		return crashLogPath;
+	}
+	const crashDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-tui-crash-"));
+	const crashLogPath = path.join(crashDir, "pi-tui-crash.log");
+	const fd = fs.openSync(crashLogPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+	try {
+		if (process.platform !== "win32") {
+			fs.fchmodSync(fd, 0o600);
+		}
+		fs.writeFileSync(fd, crashData);
+	} finally {
+		fs.closeSync(fd);
+	}
+	return crashLogPath;
 }
 
 /** TUI implementation that renders into the terminal's main screen and scrollback. */
@@ -764,7 +794,6 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			output.append("\x1b[2K"); // Clear current line
 			if (!isImage && visibleWidth(line) > width) {
 				// Log all lines to crash file for debugging
-				const crashLogPath = path.join(this.logDirectory ?? os.tmpdir(), "pi-tui-crash.log");
 				const crashData = [
 					`Crash at ${new Date().toISOString()}`,
 					`Terminal width: ${width}`,
@@ -774,7 +803,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 					...newLines.map((l, idx) => `[${idx}] (w=${visibleWidth(l)}) ${l}`),
 					"",
 				].join("\n");
-				writeRenderCrashLog(crashLogPath, crashData);
+				const crashLogPath = writeRenderCrashLog(this.logDirectory, crashData);
 
 				// Clean up terminal state before throwing
 				this.stop();

@@ -286,14 +286,19 @@ export function validateProviderRequest(body: string, nonce: string): ProviderVa
 	return { nonceFound, toolNames, errors };
 }
 
+const FORBIDDEN_HEADER_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 function parseHeaders(text: string): { requestLine: string; headers: Record<string, string> } {
 	const [requestLine = "", ...lines] = text.split("\r\n");
-	const headers: Record<string, string> = {};
+	const entries = new Map<string, string>();
 	for (const line of lines) {
 		const separator = line.indexOf(":");
 		if (separator < 1) continue;
-		headers[line.slice(0, separator).trim().toLowerCase()] = line.slice(separator + 1).trim();
+		const key = line.slice(0, separator).trim().toLowerCase();
+		if (!key || FORBIDDEN_HEADER_KEYS.has(key)) continue;
+		entries.set(key, line.slice(separator + 1).trim());
 	}
+	const headers = Object.assign(Object.create(null) as Record<string, string>, Object.fromEntries(entries));
 	return { requestLine, headers };
 }
 

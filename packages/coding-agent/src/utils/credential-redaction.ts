@@ -596,7 +596,7 @@ const OPTION_VALUE_GROUPS = String.raw`(?:"([^"\n]*)"?|'([^'\n]*)'?|([^\s"'<>|]+
  * A value that starts with `-` and still reads as a secret rather than the next option: eight characters or more with
  * a digit, a lower-case and an upper-case letter, as in `--password -<generated>`; `-h127.0.0.1` or `-v` does not.
  */
-const DASHED_SECRET = String.raw`-(?=[^\s"'<>|]*\d)(?=[^\s"'<>|]*[a-z])(?=[^\s"'<>|]*[A-Z])[^-\s"'<>|][^\s"'<>|]{6}`;
+const DASHED_SECRET = String.raw`-(?=[^\s"'<>|]*\d)(?=[^\s"'<>|]*(?-i:[a-z]))(?=[^\s"'<>|]*(?-i:[A-Z]))[^-\s"'<>|][^\s"'<>|]{6}`;
 /** Option names whose value is a credential, as in `--password X`, `--db-password=X` or `--api-key X`. */
 const CREDENTIAL_OPTION = new RegExp(
 	String.raw`(?<![\w-])--?(?:[a-z0-9]+-)*(?:password|passwd|pass|token|secret|api-key|apikey|access-key|secret-key|client-secret|private-key|auth-token)(?:=|[ \t]+)(?:(?![-<>|])|(?=${DASHED_SECRET}))${OPTION_VALUE_GROUPS}`,
@@ -1357,8 +1357,9 @@ function collectStandaloneBasicRanges(buffer: string): RedactionRange[] {
 const VERIFIER_FAST_CHECK = /verifier/iu;
 const CODE_VERIFIER_NAME = fieldName("code[-_]?verifier", "CodeVerifier");
 const CODE_VERIFIER_BLOCK = blockField(CODE_VERIFIER_NAME);
+const DASHED_CODE_VERIFIER = String.raw`(?:${DASHED_SECRET}|-[A-Za-z0-9._~-]{42,127}(?=[\s"'<>|]|$))`;
 const CODE_VERIFIER_OPTION = new RegExp(
-	String.raw`(?<![\w-])--?(?:[a-z0-9]+-)*code-verifier(?:=|[ \t]+)(?:(?![-<>|])|(?=${DASHED_SECRET}))${OPTION_VALUE_GROUPS}`,
+	String.raw`(?<![\w-])--?(?:[a-z0-9]+-)*code-verifier(?:=|[ \t]+)(?:(?![-<>|])|(?=${DASHED_CODE_VERIFIER}))${OPTION_VALUE_GROUPS}`,
 	"dgiu",
 );
 const CODE_VERIFIER_HEADER = new RegExp(
@@ -1547,16 +1548,16 @@ function collectCodeVerifierRanges(buffer: string): RedactionRange[] {
 // Additive Collector C: Position-aligned assigned auth schemes & Bearer tails
 // ============================================================================
 
-const AUTH_SCHEMES = ["bearer", "basic", "digest", "token", "apikey", "oauth"] as const;
-const AUTH_SCHEME_FAST_CHECK = /(?:bearer|basic|digest|token|apikey|oauth)[ \t]/iu;
+const SCHEME_WORDS = ["bearer", "basic", "digest", "token", "apikey", "oauth"] as const;
+const SCHEME_WORD_FAST_CHECK = /(?:bearer|basic|digest|token|apikey|oauth)[ \t]/iu;
 const ASSIGNED_SCHEME_FIELD_END = new RegExp(
 	String.raw`(?:${OTHER_NAME}|${PASSWORD_NAME})(?:\\*["'][ \t]*:[ \t]*|(?:\\*["'])?[ \t]*=(?![=>~])[ \t]*)$`,
 	"u",
 );
 
-function isExactAuthSchemeWord(text: string): boolean {
+function isExactSchemeWord(text: string): boolean {
 	const trimmed = text.trim();
-	for (const scheme of AUTH_SCHEMES) {
+	for (const scheme of SCHEME_WORDS) {
 		if (trimmed.length === scheme.length && matchesAsciiCaseInsensitiveAt(trimmed, scheme, 0)) return true;
 	}
 	return false;
@@ -1666,7 +1667,7 @@ function findAlignedPiece(
  * matching across lines).
  */
 function collectAssignedSchemeAndBearerTailRanges(urlRedacted: string, base: string): RedactionRange[] {
-	if (!urlRedacted.includes("\x1b") && !AUTH_SCHEME_FAST_CHECK.test(urlRedacted)) return [];
+	if (!urlRedacted.includes("\x1b") && !SCHEME_WORD_FAST_CHECK.test(urlRedacted)) return [];
 	if (!base.includes(REDACTED)) return [];
 
 	// Locate every `[redacted]` marker in `base`.
@@ -1736,7 +1737,7 @@ function collectAssignedSchemeAndBearerTailRanges(urlRedacted: string, base: str
 		}
 
 		// Case 2: Assigned auth scheme (`auth=Bearer <tok>`, `"auth": Bearer <tok>`, `Authorization=Basic <b64>`).
-		if (isExactAuthSchemeWord(replacedPlain)) {
+		if (isExactSchemeWord(replacedPlain)) {
 			// Verify the text immediately before `origReplacedStart` ends with a `=` or quoted `:` credential field header.
 			const lookback = stripAnsiWithOrigin(
 				urlRedacted.slice(Math.max(0, origReplacedStart - 96), origReplacedStart),
@@ -1996,8 +1997,8 @@ function scanPasswordBareEnd(text: string, start: number): number {
 	return i;
 }
 
-function skipAuthSchemePrefix(text: string, start: number): number {
-	for (const scheme of AUTH_SCHEMES) {
+function skipSchemePrefix(text: string, start: number): number {
+	for (const scheme of SCHEME_WORDS) {
 		if (!matchesAsciiCaseInsensitiveAt(text, scheme, start)) continue;
 		let pos = start + scheme.length;
 		if (pos < text.length && isHorizontalWsCode(text.charCodeAt(pos))) {
@@ -2283,7 +2284,7 @@ function collectFallbackFieldRanges(
 					valueEnd = scanned.valueEnd;
 					eolWsEnd = scanned.eolWsEnd;
 				} else if (form === "bare") {
-					const afterScheme = skipAuthSchemePrefix(plain, valueStart);
+					const afterScheme = skipSchemePrefix(plain, valueStart);
 					const runStart =
 						afterScheme > valueStart &&
 						afterScheme < plain.length &&
@@ -2297,7 +2298,7 @@ function collectFallbackFieldRanges(
 					eolWsEnd = valueEnd;
 				}
 			} else {
-				const afterScheme = form === "bare" ? skipAuthSchemePrefix(plain, valueStart) : valueStart;
+				const afterScheme = form === "bare" ? skipSchemePrefix(plain, valueStart) : valueStart;
 				const runStart =
 					afterScheme > valueStart && afterScheme < plain.length && isOtherRunCode(plain.charCodeAt(afterScheme))
 						? afterScheme
@@ -2470,26 +2471,9 @@ const CREDENTIAL_OPTION_SUFFIXES = [
 ] as const;
 
 const DASHED_SECRET_REGEX = new RegExp(`^${DASHED_SECRET}`, "u");
+const DASHED_CODE_VERIFIER_REGEX = new RegExp(`^${DASHED_CODE_VERIFIER}`, "u");
 
-function isCredentialOptionName(name: string): boolean {
-	if (name.length === 0) return false;
-	let matchedSuffixLen = 0;
-	for (const suffix of CREDENTIAL_OPTION_SUFFIXES) {
-		if (name.length === suffix.length && matchesAsciiCaseInsensitiveAt(name, suffix, 0)) {
-			matchedSuffixLen = suffix.length;
-			break;
-		}
-		if (
-			name.length > suffix.length &&
-			name.charCodeAt(name.length - suffix.length - 1) === 0x2d &&
-			matchesAsciiCaseInsensitiveAt(name, suffix, name.length - suffix.length)
-		) {
-			matchedSuffixLen = suffix.length;
-			break;
-		}
-	}
-	if (matchedSuffixLen === 0) return false;
-	const prefixEnd = name.length - matchedSuffixLen;
+function hasValidOptionPrefix(name: string, prefixEnd: number): boolean {
 	// Verify prefix is `(?:[a-z0-9]+-)*` (case-insensitive): no leading `-`, no `--`, only ASCII alnum and `-`.
 	let segLen = 0;
 	for (let i = 0; i < prefixEnd; i++) {
@@ -2504,6 +2488,27 @@ function isCredentialOptionName(name: string): boolean {
 		}
 	}
 	return segLen === 0;
+}
+
+function matchesOptionSuffix(name: string, suffix: string): boolean {
+	if (name.length === suffix.length && matchesAsciiCaseInsensitiveAt(name, suffix, 0)) {
+		return true;
+	}
+	return (
+		name.length > suffix.length &&
+		name.charCodeAt(name.length - suffix.length - 1) === 0x2d &&
+		matchesAsciiCaseInsensitiveAt(name, suffix, name.length - suffix.length) &&
+		hasValidOptionPrefix(name, name.length - suffix.length)
+	);
+}
+
+function credentialOptionKind(name: string): "credential" | "code-verifier" | undefined {
+	if (name.length === 0) return undefined;
+	if (matchesOptionSuffix(name, "code-verifier")) return "code-verifier";
+	for (const suffix of CREDENTIAL_OPTION_SUFFIXES) {
+		if (matchesOptionSuffix(name, suffix)) return "credential";
+	}
+	return undefined;
 }
 
 /**
@@ -2548,7 +2553,8 @@ function collectFallbackCredentialOptionRanges(line: string, lineOffset: number,
 			i = nameEnd;
 			continue;
 		}
-		if (valStart >= plain.length || !isCredentialOptionName(plain.slice(nameStart, nameEnd))) {
+		const optionKind = valStart < plain.length ? credentialOptionKind(plain.slice(nameStart, nameEnd)) : undefined;
+		if (optionKind === undefined) {
 			i = nameEnd;
 			continue;
 		}
@@ -2557,13 +2563,16 @@ function collectFallbackCredentialOptionRanges(line: string, lineOffset: number,
 			i = valStart;
 			continue;
 		}
-		if (first === 0x2d && !DASHED_SECRET_REGEX.test(plain.slice(valStart, valStart + 128))) {
-			i = valStart;
-			continue;
+		if (first === 0x2d) {
+			const dashedPattern = optionKind === "code-verifier" ? DASHED_CODE_VERIFIER_REGEX : DASHED_SECRET_REGEX;
+			if (!dashedPattern.test(plain.slice(valStart, valStart + 130))) {
+				i = valStart;
+				continue;
+			}
 		}
 		let groupStart = valStart;
 		let groupEnd = valStart;
-		let nextPos = valStart;
+		let nextPos: number;
 		if (first === 0x22 || first === 0x27) {
 			groupStart = valStart + 1;
 			groupEnd = groupStart;
@@ -2584,7 +2593,15 @@ function collectFallbackCredentialOptionRanges(line: string, lineOffset: number,
 			nextPos = groupEnd;
 		}
 		if (groupEnd > groupStart && !plain.startsWith(REDACTED, groupStart)) {
-			ranges.push({ start: at(groupStart), end: at(groupEnd - 1) + 1 });
+			if (
+				!(
+					optionKind === "code-verifier" &&
+					plain.charCodeAt(groupEnd - 1) === 0x3a &&
+					followedByRedactedMarker(plain, groupEnd)
+				)
+			) {
+				ranges.push({ start: at(groupStart), end: at(groupEnd - 1) + 1 });
+			}
 		}
 		i = Math.max(nextPos, nameEnd);
 	}

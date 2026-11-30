@@ -337,11 +337,13 @@ export const renderIntercomResult: ToolResultRenderer = (result, { isPartial, ex
 	const failed = Boolean(
 		context?.isError || details?.error === true || (details?.delivered === false && details?.queued !== true),
 	);
+	const trimmedRawText = rawText.trim();
 	const isRefusal =
 		failed &&
 		(details?.delivered === false ||
 			typeof details?.reason === "string" ||
-			/^(?:Message|Reply) to "|Cannot message|matches \d+ sessions|ask needs one exact target/i.test(rawText.trim()));
+			/^(?:(?:Message|Reply) to "|Cannot message|ask needs one exact target)/i.test(trimmedRawText) ||
+			/^"[^"\n]+" matches \d+ sessions\b/i.test(trimmedRawText));
 
 	const meta: string[] = [];
 	if (failed) {

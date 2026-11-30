@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { join } from "node:path";
 import { APP_NAME } from "../../config.js";
@@ -162,9 +163,18 @@ export class OutputAccumulator {
 			if (this.tempFileUnavailable) return { content: this.snapshot().content, truncated: true };
 			return { content: new TextDecoder().decode(Buffer.concat(this.rawChunks)), truncated: false };
 		}
-		const file = await open(this.tempFilePath, "r");
+		const noFollow =
+			process.platform !== "win32" && typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+		const nonBlock =
+			process.platform !== "win32" && typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0;
+		const file = await open(this.tempFilePath, constants.O_RDONLY | noFollow | nonBlock);
 		try {
-			const size = (await file.stat()).size;
+			const stat = await file.stat();
+			const currentUid = typeof process.getuid === "function" ? process.getuid() : undefined;
+			if (!stat.isFile() || (typeof currentUid === "number" && stat.uid !== currentUid)) {
+				throw new Error(`refusing to read unsafe output file ${this.tempFilePath}`);
+			}
+			const size = stat.size;
 			if (size <= maxBytes) return { content: new TextDecoder().decode(await file.readFile()), truncated: false };
 			const headBytes = Math.floor(maxBytes / 2);
 			const tailBytes = maxBytes - headBytes;

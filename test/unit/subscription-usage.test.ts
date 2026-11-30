@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { createServer, type RequestListener } from "node:http";
 import { join } from "node:path";
 import { test, vi } from "vitest";
@@ -7,7 +8,14 @@ import { AuthStorage } from "../../packages/coding-agent/src/core/auth-storage.j
 import { ModelRuntime } from "../../packages/coding-agent/src/core/model-runtime.js";
 import { listUsageAccounts, loadAccountUsage } from "../../packages/coding-agent/src/core/subscription-usage.js";
 import { fetchSubscriptionUsage } from "../../packages/coding-agent/src/core/subscription-usage-endpoints.js";
-import { subscriptionUsageObserver } from "../../packages/coding-agent/src/core/subscription-usage-observations.js";
+import {
+	openAiDirectLocalAccountKey,
+	openAiDirectOpaqueTokenKey,
+} from "../../packages/coding-agent/src/core/subscription-usage-identity.js";
+import {
+	subscriptionCredentialKey,
+	subscriptionUsageObserver,
+} from "../../packages/coding-agent/src/core/subscription-usage-observations.js";
 import { getSubscriptionUsage } from "../../packages/coding-agent/src/index.js";
 import { getFixtureModel } from "../helpers/catalog-model-fixtures.js";
 import { makeTempDirectory, removeTempDirectory, writeFileEnsuringDir } from "../helpers/runtime.js";
@@ -1703,4 +1711,19 @@ test("Copilot quota parsing handles overage, guards Infinity overflow, falls bac
 			assert.deepEqual(allUnlimited.unlimitedWindows, ["Premium requests", "Chat", "Completions"]);
 		},
 	);
+});
+
+test("in-memory credential observation keys use a process-keyed digest rather than unkeyed SHA-256", () => {
+	const token = "opaque-secret-token-value";
+	const directLocal = openAiDirectLocalAccountKey(token);
+	const directOpaque = openAiDirectOpaqueTokenKey(token);
+	assert.equal(directLocal, directOpaque);
+	assert.match(directOpaque, /^[a-f0-9]{64}$/);
+	assert.notEqual(directOpaque, createHash("sha256").update(`openai-direct\0${token}`).digest("hex"));
+
+	const claudeKey = subscriptionCredentialKey("claude", token);
+	assert.equal(claudeKey, subscriptionCredentialKey("claude", token));
+	assert.notEqual(claudeKey, subscriptionCredentialKey("codex", token));
+	assert.match(claudeKey, /^[a-f0-9]{64}$/);
+	assert.notEqual(claudeKey, createHash("sha256").update(`claude\0${token}`).digest("hex"));
 });

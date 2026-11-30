@@ -210,7 +210,17 @@ export async function getLatestVersion(tool: ManagedToolName): Promise<string> {
 			if (!location) throw unexpected("no release redirect");
 			const tag = new URL(location, "https://github.com").pathname.split("/").pop();
 			if (!tag || !location.includes("/releases/tag/")) throw unexpected(`redirected to ${location}`);
-			return decodeURIComponent(tag).replace(/^v/, "");
+			let decodedTag: string;
+			try {
+				decodedTag = decodeURIComponent(tag);
+			} catch {
+				throw unexpected(`redirected to ${location}`);
+			}
+			const version = decodedTag.replace(/^v/, "");
+			if (!version || version.includes("..") || !/^[0-9A-Za-z._+-]+$/.test(version)) {
+				throw unexpected(`redirected to ${location}`);
+			}
+			return version;
 		},
 	);
 }

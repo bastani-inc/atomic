@@ -366,4 +366,27 @@ describe("intercom and supervisor tool block rendering (#5350)", () => {
 		);
 		assert.match(callLines, /Supervisor\(progress update\)/);
 	});
+
+	test("only classifies anchored intercom refusal messages as refused", () => {
+		for (const refusalText of [
+			'Message to "worker-2" was not delivered: Session not found',
+			'Reply to "worker-2" was not delivered: Session not found',
+			"Cannot message the current session",
+			'"worker-*" matches 2 sessions, and a name glob reaches more than one only with `broadcast: true`.',
+			'ask needs one exact target, and "worker-*" is a pattern',
+		]) {
+			const rendered = renderPlainIntercom({}, refusalText, {
+				args: { action: "send", to: "worker-2" },
+				isError: true,
+			});
+			assert.match(rendered, /· refused/, refusalText);
+		}
+
+		const transportError = renderPlainIntercom({}, "Broker socket error while handling Cannot message retry", {
+			args: { action: "send", to: "worker-2" },
+			isError: true,
+		});
+		assert.match(transportError, /· failed/);
+		assert.doesNotMatch(transportError, /· refused/);
+	});
 });

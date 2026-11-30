@@ -624,7 +624,7 @@ const has = (bin) => {
 			fail("badges", `README badge region has ${images.length} images, expected ${expectedCount}`);
 		if (images.some((image) => /src=["'](?:https?:|\/\/|data:)/i.test(image)))
 			fail("badges", "README badge groups contain a remote or data image source");
-		if (/img\.shields\.io|shields\.io/i.test(region)) fail("badges", "README badge groups still reference Shields");
+		if (region.toLowerCase().includes("shields.io")) fail("badges", "README badge groups still reference Shields");
 
 		const manifestGroups = BADGE_MANIFEST.groups ?? [];
 		if (manifestGroups.length !== BADGE_GROUPS_REQUIRED.length)
