@@ -2,27 +2,45 @@
 
 ## [Unreleased]
 
+## [0.10.23-alpha.2] - 2026-11-29
+
+Atomic shows unlimited allowances cleanly in `/usage`, narrows `decisionModel` to registered classifier models with live switching, and refreshes the bundled skills and subagent skill sets.
+
+**Subscription usage**
+
+- **Show unlimited plans instead of Not available.** `/usage` now shows unlimited GitHub Copilot allowances (Premium requests, Chat, and Completions) as **Unlimited** and displays credit caps and rate limits when no percentage windows exist, while Copilot parsing also handles overage (>100%) and Copilot Free quotas ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
+
+**Decision models**
+
+- **Classifier-only `decisionModel` with instant switching.** `/settings` → **Decision model**, `session.setDecisionModel()`, and RPC `set_decision_model` now list and accept only registered classifier models (including extension-registered classifiers in isolated sessions), take effect right away without `/reload`, and leave `decisionModel` unset by default until you pick a classifier ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
+
+**Bundled skills and subagents**
+
+- **Refreshed skills and role-matched subagents.** Upgraded `impeccable` to 4.12.0, added `no-comments`, made every bundled skill invokable by the model, streamlined Atomic's bundled skills, and updated built-in subagent preloaded skills by role ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
+
+**Breaking change:** `decisionModel` is unset by default, accepts only registered classifier models (`provider/model`) or `""`, and raises `DecisionModelUnavailableError` (`reason: "not-configured"`) when a decision runs without a configured classifier or explicit per-call `model`. Legacy `"auto"` and non-classifier `decisionModel` settings are cleared on startup. The bundled `prompt-engineer` and `unslop` skills have been removed ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
+
 ### Breaking Changes
 
-- `decisionModel` now accepts only registered classifier models (`provider/model`) or `""` (unset), and is unset by default. Calling `decide()`, `generateStructuredOutput({ settings })`, or `structured_output` without an explicit `model` while `decisionModel` is unset now raises `DecisionModelUnavailableError` (`reason: "not-configured"`). `session.setDecisionModel()` and RPC `set_decision_model` reject non-classifier models and `"auto"` with typed `DecisionError` responses (`errorCode: "decision_error"`). Legacy `"auto"` and non-classifier `decisionModel` values in `settings.json` are cleared automatically on startup (preserving dual-registered classifiers such as `llama.cpp` and removing legacy project overrides without shadowing a valid global classifier).
-- Removed the bundled `prompt-engineer` and `unslop` skills.
+- `decisionModel` now accepts only registered classifier models (`provider/model`) or `""` (unset), and is unset by default. Calling `decide()`, `generateStructuredOutput({ settings })`, or `structured_output` without an explicit `model` while `decisionModel` is unset now raises `DecisionModelUnavailableError` (`reason: "not-configured"`). `session.setDecisionModel()` and RPC `set_decision_model` reject non-classifier models and `"auto"` with typed `DecisionError` responses (`errorCode: "decision_error"`). Legacy `"auto"` and non-classifier `decisionModel` values in `settings.json` are cleared automatically on startup (preserving dual-registered classifiers such as `llama.cpp` and removing legacy project overrides without shadowing a valid global classifier) ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
+- Removed the bundled `prompt-engineer` and `unslop` skills ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
 
 ### Added
 
-- Added the bundled `no-comments` skill for fresh-context comment audits, workaround cleanup, and constraint checks.
-- `RpcModelCatalog` (`get_available_models`) now includes `classifierModels` so isolated interactive sessions expose dynamic and extension-registered classifiers in `/settings` → **Decision model** and live `setDecisionModel()` calls without `/reload`.
+- Added the bundled `no-comments` skill for fresh-context comment audits, workaround cleanup, and constraint checks ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
+- `RpcModelCatalog` (`get_available_models`) now includes `classifierModels` so isolated interactive sessions expose dynamic and extension-registered classifiers in `/settings` → **Decision model** and live `setDecisionModel()` calls without `/reload` ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
 
 ### Changed
 
-- All bundled skills are now invokable by the model as well as via `/skill:<name>`.
-- Updated bundled `impeccable` skill to `4.12.0` (engine `0.1.32`), streamlined Atomic-created skills with progressive-disclosure references and proactive descriptions, and updated built-in subagent preloaded skill sets by role (adding `agent-desktop`, `herdr`, `qlty`, `no-comments`, `how`, `why`, and `show-me` where appropriate).
+- All bundled skills are now invokable by the model as well as via `/skill:<name>` ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
+- Updated bundled `impeccable` skill to `4.12.0` (engine `0.1.32`), streamlined Atomic-created skills with progressive-disclosure references and proactive descriptions, and updated built-in subagent preloaded skill sets by role (adding `agent-desktop`, `herdr`, `qlty`, `no-comments`, `how`, `why`, and `show-me` where appropriate) ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
 
 ### Fixed
 
-- `/usage` now displays unlimited allowances (such as unlimited GitHub Copilot Premium requests, Chat, and Completions) as **Unlimited** and displays non-window usage details (such as credit caps and rate limits) instead of showing **Not available**.
-- GitHub Copilot usage parsing now handles overage percentages (>100%), guards non-finite overflow, falls back when `remaining` is empty and `quota_remaining` is set, and parses Copilot Free `limited_user_quotas`/`monthly_quotas`.
-- `/usage` sorting now separates urgency tiers from numeric usage percentages (preventing `NaN` cycles or negative-value tier inversions), protects explicit `r` live refreshes against concurrent stale polls, and re-renders when a provider display name changes.
-- Live `setDecisionModel()` and `setCompactionModel()` calls with `{ persist: false }` now drop active runtime overrides and enforce project trust, and omitting `scope` on `setDecisionModel()` updates an active trusted project override in place without requiring `/reload`.
+- `/usage` now displays unlimited allowances (such as unlimited GitHub Copilot Premium requests, Chat, and Completions) as **Unlimited** and displays non-window usage details (such as credit caps and rate limits) instead of showing **Not available** ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
+- GitHub Copilot usage parsing now handles overage percentages (>100%), guards non-finite overflow, falls back when `remaining` is empty and `quota_remaining` is set, and parses Copilot Free `limited_user_quotas`/`monthly_quotas` ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
+- `/usage` sorting now separates urgency tiers from numeric usage percentages (preventing `NaN` cycles or negative-value tier inversions), protects explicit `r` live refreshes against concurrent stale polls, and re-renders when a provider display name changes ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
+- Live `setDecisionModel()` and `setCompactionModel()` calls with `{ persist: false }` now drop active runtime overrides and enforce project trust, and omitting `scope` on `setDecisionModel()` updates an active trusted project override in place without requiring `/reload` ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
 
 ## [0.10.23-alpha.1] - 2026-11-29
 
