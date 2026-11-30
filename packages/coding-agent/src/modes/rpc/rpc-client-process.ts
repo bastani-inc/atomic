@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { markLifecycleTiming } from "../../core/lifecycle-timings.ts";
@@ -21,7 +21,13 @@ import { adoptPrewarmedEngine, engineLaunch, type PrewarmLaunchBasis } from "../
 
 export interface PreparedRpcClientBootstrap {
 	readonly guardianFile: string;
+	readonly guardianDirectory: string;
 	readonly bootstrap: InteractiveEngineBootstrapHandle;
+}
+
+interface GuardianStopFile {
+	write(): void;
+	remove(): Promise<void>;
 }
 
 export interface RpcClientProcessOptions {
@@ -37,8 +43,13 @@ export interface RpcClientProcessOptions {
 	preparedBootstrap?: PreparedRpcClientBootstrap;
 }
 
-const guardianFiles = new WeakMap<ChildProcess, string>();
+const guardianStopFiles = new WeakMap<ChildProcess, GuardianStopFile>();
 const bootstrapHandles = new WeakMap<ChildProcess, InteractiveEngineBootstrapHandle>();
+const GUARDIAN_RM_OPTIONS = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 } as const;
+
+function removeGuardianDirectory(directory: string): Promise<void> {
+	return rm(directory, GUARDIAN_RM_OPTIONS).catch(() => {});
+}
 
 export async function prepareRpcClientBootstrap(
 	interactiveEngineApiKey?: string,
@@ -48,25 +59,41 @@ export async function prepareRpcClientBootstrap(
 	restarted?: boolean,
 	sessionCwdOverride?: string,
 ): Promise<PreparedRpcClientBootstrap> {
-	const guardianFile = join(tmpdir(), `atomic-engine-guardian-${process.pid}-${crypto.randomUUID()}`);
+	const guardianDirectory = await mkdtemp(join(tmpdir(), "atomic-engine-guardian-"));
+	const guardianFile = join(guardianDirectory, "stop");
 	const waitForPrewarm = (enginePrewarm as { waitForPrewarmedEngineReady?: () => Promise<void> })
 		.waitForPrewarmedEngineReady;
-	const [bootstrap] = await Promise.all([
-		writeInteractiveEngineBootstrapAsync({
-			hostPid: process.pid,
-			guardFile: guardianFile,
-			projectResourceWithdrawals: true,
-			queuedDeliveries: true,
-			...(interactiveEngineApiKey ? { apiKey: interactiveEngineApiKey } : {}),
-			...(trustDecisions ? { trustDecisions } : {}),
-			...(startedSessionId !== undefined ? { startedSessionId } : {}),
-			...(sessionCwdOverride !== undefined ? { sessionCwdOverride } : {}),
-			...(startupExtensionCheck ? { startupExtensionCheck } : {}),
-			...(restarted === true ? { restarted: true as const } : {}),
-		}),
-		typeof waitForPrewarm === "function" ? waitForPrewarm() : Promise.resolve(),
+	try {
+		const [bootstrap] = await Promise.all([
+			writeInteractiveEngineBootstrapAsync({
+				hostPid: process.pid,
+				guardFile: guardianFile,
+				projectResourceWithdrawals: true,
+				queuedDeliveries: true,
+				...(interactiveEngineApiKey ? { apiKey: interactiveEngineApiKey } : {}),
+				...(trustDecisions ? { trustDecisions } : {}),
+				...(startedSessionId !== undefined ? { startedSessionId } : {}),
+				...(sessionCwdOverride !== undefined ? { sessionCwdOverride } : {}),
+				...(startupExtensionCheck ? { startupExtensionCheck } : {}),
+				...(restarted === true ? { restarted: true as const } : {}),
+			}),
+			typeof waitForPrewarm === "function" ? waitForPrewarm() : Promise.resolve(),
+		]);
+		return { guardianFile, guardianDirectory, bootstrap };
+	} catch (error) {
+		await removeGuardianDirectory(guardianDirectory);
+		throw error;
+	}
+}
+
+export async function removePreparedRpcClientBootstrapAsync(
+	prepared: PreparedRpcClientBootstrap | undefined,
+): Promise<void> {
+	if (!prepared) return;
+	await Promise.all([
+		removeOwnedInteractiveEngineBootstrapAsync(prepared.bootstrap),
+		removeGuardianDirectory(prepared.guardianDirectory),
 	]);
-	return { guardianFile, bootstrap };
 }
 
 export function createRpcClientProcessEnvironment(
@@ -77,11 +104,9 @@ export function createRpcClientProcessEnvironment(
 }
 
 export function spawnRpcClientProcess(options: RpcClientProcessOptions): ChildProcess {
-	const guardianFile =
-		options.preparedBootstrap?.guardianFile ??
-		(options.interactiveEngine
-			? join(tmpdir(), `atomic-engine-guardian-${process.pid}-${crypto.randomUUID()}`)
-			: undefined);
+	const guardian = options.preparedBootstrap
+		? { path: options.preparedBootstrap.guardianFile, directory: options.preparedBootstrap.guardianDirectory }
+		: undefined;
 	// The engine's startup metadata travels in a 0600 file rather than the
 	// environment: a Bun child spawned without an explicit `env` inherits the
 	// runtime's launch-time environment, so anything placed here would remain
@@ -119,9 +144,15 @@ export function spawnRpcClientProcess(options: RpcClientProcessOptions): ChildPr
 			});
 	} catch (error) {
 		void removeOwnedInteractiveEngineBootstrapAsync(bootstrap);
+		if (guardian) void removeGuardianDirectory(guardian.directory);
 		throw error;
 	}
-	if (guardianFile) guardianFiles.set(child, guardianFile);
+	if (guardian) {
+		const stopFile = guardianStopFile(guardian.path, guardian.directory);
+		guardianStopFiles.set(child, stopFile);
+		child.once("error", () => void stopFile.remove().catch(() => {}));
+		child.once("exit", () => void stopFile.remove().catch(() => {}));
+	}
 	if (bootstrap) {
 		bootstrapHandles.set(child, bootstrap);
 		// The child unlinks the record after reading it; this handle-scoped cleanup
@@ -168,28 +199,33 @@ async function settlesWithin(pending: Promise<void>, ms: number): Promise<boolea
 /**
  * The stop file that tells an engine's guardian to end it. Writing it never holds a stop up: a stop goes on to its
  * kill whether the file was written, could not be, or not yet. A write still in progress when the stop ends is not
- * waited for: the file is removed once that write settles. Otherwise removing it waits at most one step's window and
- * reports a failure within it.
+ * waited for: the directory is removed once that write settles. Otherwise removing it waits at most one step's window
+ * and ignores transient cleanup failures so they never fail a stop.
  */
-function guardianStopFile(path: string): { write(): void; remove(): Promise<void> } {
+function guardianStopFile(path: string, directory: string): GuardianStopFile {
 	let written: Promise<void> | undefined;
 	let writing = false;
+	let removal: Promise<void> | undefined;
+	const removeOnce = (): Promise<void> => {
+		removal ??= removeGuardianDirectory(directory);
+		return removal;
+	};
 	return {
 		write() {
 			writing = true;
 			const settled = () => {
 				writing = false;
 			};
-			written = writeFile(path, "stop").then(settled, settled);
+			written = writeFile(path, "stop", { encoding: "utf8", mode: 0o600 }).then(settled, settled);
 		},
 		async remove() {
 			if (writing) {
-				void written?.then(() => rm(path, { force: true })).catch(() => {});
+				if (removal === undefined) {
+					removal = written?.then(() => removeGuardianDirectory(directory));
+				}
 				return;
 			}
-			const removed = rm(path, { force: true });
-			removed.catch(() => {});
-			await settlesWithin(removed, ENGINE_KILL_STEP_MS);
+			await settlesWithin(removeOnce(), ENGINE_KILL_STEP_MS);
 		},
 	};
 }
@@ -223,14 +259,16 @@ export async function terminateRpcClientProcess(
 ): Promise<void> {
 	const bootstrap = bootstrapHandles.get(child);
 	if (bootstrap) await settlesWithin(removeOwnedInteractiveEngineBootstrapAsync(bootstrap), ENGINE_KILL_STEP_MS);
-	if (child.exitCode !== null || child.signalCode !== null) return;
+	const stopFile = guardianStopFiles.get(child);
+	if (child.exitCode !== null || child.signalCode !== null) {
+		await stopFile?.remove();
+		return;
+	}
 	let resolveExit!: () => void;
 	const exited = new Promise<void>((resolve) => {
 		resolveExit = resolve;
 	});
 	child.once("exit", resolveExit);
-	const guardianFile = guardianFiles.get(child);
-	const stopFile = guardianFile === undefined ? undefined : guardianStopFile(guardianFile);
 	const inputClosed = graceful && processTree && process.platform === "win32" && child.stdin !== null;
 	const stop = async (): Promise<void> => {
 		if (inputClosed) child.stdin?.end();

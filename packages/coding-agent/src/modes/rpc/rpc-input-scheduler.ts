@@ -76,15 +76,37 @@ export function isConcurrentRpcControlLine(line: string): boolean {
 	);
 }
 
+export interface RpcInputSchedulerOptions {
+	onIdle?: () => void;
+	onError?: (error: unknown) => void;
+}
+
+export interface RpcInputScheduler {
+	(line: string): void;
+	isIdle(): boolean;
+	cancelQueued(): void;
+}
+
 /**
  * Runs ordinary RPC input one frame at a time while giving validated control
  * frames and independently correlated bash executions a concurrent lane. The
  * first ordinary frame starts synchronously, so a following interrupt cannot
  * overtake initialization of the operation it is intended to cancel.
  */
-export function createRpcInputScheduler(handleLine: (line: string) => Promise<void>): (line: string) => void {
+export function createRpcInputScheduler(
+	handleLine: (line: string) => Promise<void>,
+	options: RpcInputSchedulerOptions = {},
+): RpcInputScheduler {
 	const ordinaryQueue: string[] = [];
 	let ordinaryActive = false;
+	let concurrentActive = 0;
+	let cancelled = false;
+
+	const isIdle = (): boolean => ordinaryQueue.length === 0 && !ordinaryActive && concurrentActive === 0;
+
+	const notifyIdleIfReady = (): void => {
+		if (isIdle()) options.onIdle?.();
+	};
 
 	const invoke = (line: string): Promise<void> => {
 		try {
@@ -95,23 +117,50 @@ export function createRpcInputScheduler(handleLine: (line: string) => Promise<vo
 	};
 
 	const startNextOrdinary = (): void => {
+		if (cancelled) {
+			ordinaryQueue.length = 0;
+			ordinaryActive = false;
+			notifyIdleIfReady();
+			return;
+		}
 		const line = ordinaryQueue.shift();
 		if (line === undefined) {
 			ordinaryActive = false;
+			notifyIdleIfReady();
 			return;
 		}
 		ordinaryActive = true;
 		void invoke(line)
-			.finally(startNextOrdinary)
-			.catch(() => {});
+			.catch((error: unknown) => {
+				options.onError?.(error);
+			})
+			.finally(startNextOrdinary);
 	};
 
-	return (line: string): void => {
-		if (isConcurrentRpcControlLine(line)) {
-			void invoke(line).catch(() => {});
-			return;
-		}
-		ordinaryQueue.push(line);
-		if (!ordinaryActive) startNextOrdinary();
-	};
+	return Object.assign(
+		(line: string): void => {
+			if (cancelled) return;
+			if (isConcurrentRpcControlLine(line)) {
+				concurrentActive += 1;
+				void invoke(line)
+					.catch((error: unknown) => {
+						options.onError?.(error);
+					})
+					.finally(() => {
+						concurrentActive -= 1;
+						notifyIdleIfReady();
+					});
+				return;
+			}
+			ordinaryQueue.push(line);
+			if (!ordinaryActive) startNextOrdinary();
+		},
+		{
+			isIdle,
+			cancelQueued: () => {
+				cancelled = true;
+				ordinaryQueue.length = 0;
+			},
+		},
+	);
 }

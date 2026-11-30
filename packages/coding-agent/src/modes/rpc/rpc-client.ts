@@ -6,7 +6,6 @@ import { receiveChatReceipt } from "../../core/chat-receipts.js";
 import type { SessionTrustDecisions, StartupExtensionCheck } from "../../core/project-trust-state.ts";
 import { type QueuedDeliveryChange, takeQueuedDeliveryChange } from "../../core/queued-message-delivery.ts";
 import type { BashOutputChannel } from "../../core/tools/bash.js";
-import { removeOwnedInteractiveEngineBootstrapAsync } from "../../utils/interactive-engine-bootstrap.ts";
 import { sleep } from "../../utils/sleep.ts";
 import type { ActivityWatchdogDiagnostic } from "../interactive-engine/activity-watchdog.ts";
 import type {
@@ -35,6 +34,7 @@ import {
 	createInteractiveJsonlOptions,
 	createStderrReporter,
 	prepareRpcClientBootstrap,
+	removePreparedRpcClientBootstrapAsync,
 	restartCliArgs,
 	spawnRpcClientProcess,
 	terminateRpcClientProcess,
@@ -246,11 +246,11 @@ export class RpcClient extends RpcClientApi {
 				await this.stopPromise.catch(() => {});
 			}
 			if (this.restartRevision !== startRevision) {
-				await removeOwnedInteractiveEngineBootstrapAsync(preparedBootstrap?.bootstrap);
+				await removePreparedRpcClientBootstrapAsync(preparedBootstrap);
 				throw rpcTransportError(restartPermit !== undefined ? RESTART_CANCELLED_MESSAGE : "Agent process stopped");
 			}
 			if (this.process) {
-				await removeOwnedInteractiveEngineBootstrapAsync(preparedBootstrap?.bootstrap);
+				await removePreparedRpcClientBootstrapAsync(preparedBootstrap);
 				throw new Error("Client already started");
 			}
 		} catch (error) {

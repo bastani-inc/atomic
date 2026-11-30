@@ -36,6 +36,7 @@ interface RpcSessionBindingOptions {
 	runtimeHost: AgentSessionRuntime;
 	output: RpcOutput;
 	pendingExtensionRequests: RpcPendingExtensionRequests;
+	isInputEnded?: () => boolean;
 	extensionUICapabilities?: RpcExtensionUICapabilities;
 	customUi?: EngineCustomUiService;
 	renderService?: EngineRenderService;
@@ -63,6 +64,7 @@ export class RpcSessionBinding {
 	private readonly runtimeHost: AgentSessionRuntime;
 	private readonly output: RpcOutput;
 	private readonly pendingExtensionRequests: RpcPendingExtensionRequests;
+	private readonly isInputEnded: (() => boolean) | undefined;
 	private readonly extensionUICapabilities: RpcExtensionUICapabilities | undefined;
 	private readonly customUi: EngineCustomUiService | undefined;
 	private readonly renderService: EngineRenderService | undefined;
@@ -80,6 +82,7 @@ export class RpcSessionBinding {
 		runtimeHost,
 		output,
 		pendingExtensionRequests,
+		isInputEnded,
 		extensionUICapabilities,
 		requestShutdown,
 		checkShutdownRequested,
@@ -95,6 +98,7 @@ export class RpcSessionBinding {
 		this.runtimeHost = runtimeHost;
 		this.output = output;
 		this.pendingExtensionRequests = pendingExtensionRequests;
+		this.isInputEnded = isInputEnded;
 		this.extensionUICapabilities = extensionUICapabilities;
 		this.requestShutdown = requestShutdown;
 		this.checkShutdownRequested = checkShutdownRequested;
@@ -176,6 +180,7 @@ export class RpcSessionBinding {
 				uiContext: createRpcExtensionUIContext({
 					output: this.output,
 					pendingExtensionRequests: this.pendingExtensionRequests,
+					isInputEnded: this.isInputEnded,
 					customUi: this.customUi,
 					sessionPicker: this.sessionPicker,
 					inputForm: this.inputForm,
@@ -303,7 +308,16 @@ export class RpcSessionBinding {
 				this.queuedDeliveries?.note(session, event, queuedMessageId, originSendId),
 			);
 			this.output(receipt ? { ...record, atomicChatReceipt: receipt } : record);
-			if (event.type === "agent_settled") this.checkShutdownRequested?.();
+			if (event.type === "agent_settled") {
+				this.checkShutdownRequested?.();
+			} else if (event.type === "compaction_end") {
+				const pendingAutoCompaction = (session as unknown as AgentSessionInternalSurface)._autoCompactionCompletion;
+				if (pendingAutoCompaction) {
+					void pendingAutoCompaction.finally(() => setImmediate(() => this.checkShutdownRequested?.()));
+				} else {
+					setImmediate(() => this.checkShutdownRequested?.());
+				}
+			}
 		});
 		this.unsubscribeBackpressure = session.agent.subscribe(async () => {
 			await waitForRawStdoutBackpressure();

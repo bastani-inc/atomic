@@ -48,7 +48,7 @@ export function attachJsonlLineReader(
 	const consume = (chunk: Buffer, byteBudget: number, lineBudget: number): { offset: number; lines: number } => {
 		let offset = 0;
 		let lines = 0;
-		while (offset < chunk.length && offset < byteBudget && lines < lineBudget) {
+		while (!detached && offset < chunk.length && offset < byteBudget && lines < lineBudget) {
 			const budgetEnd = Math.min(chunk.length, offset + (byteBudget - offset));
 			const newline = chunk.indexOf(0x0a, offset);
 			const end = newline !== -1 && newline < budgetEnd ? newline : budgetEnd;
@@ -68,7 +68,7 @@ export function attachJsonlLineReader(
 
 	let drainedNotified = false;
 	const notifyDrained = (): void => {
-		if (drainedNotified) return;
+		if (drainedNotified || detached) return;
 		drainedNotified = true;
 		options.onDrained?.();
 	};
@@ -77,19 +77,22 @@ export function attachJsonlLineReader(
 	};
 	const drain = (): void => {
 		scheduled = undefined;
+		if (detached) return;
 		let bytes = 0;
 		let lines = 0;
-		while (chunks.length > 0 && bytes < maxBytesPerTurn && lines < maxLinesPerTurn) {
+		while (!detached && chunks.length > 0 && bytes < maxBytesPerTurn && lines < maxLinesPerTurn) {
 			const chunk = chunks[0]!;
 			const result = consume(chunk, maxBytesPerTurn - bytes, maxLinesPerTurn - lines);
 			bytes += result.offset;
 			lines += result.lines;
+			if (detached) return;
 			if (result.offset === chunk.length) chunks.shift();
 			else {
 				chunks[0] = chunk.subarray(result.offset);
 				break;
 			}
 		}
+		if (detached) return;
 		if (chunks.length > 0) schedule();
 		else if (ended) {
 			if (frameBytes > 0) finishFrame();
