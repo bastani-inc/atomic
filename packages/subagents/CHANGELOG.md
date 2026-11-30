@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [0.10.23] - 2026-11-29
+
+### Added
+
+- Added the bundled `no-comments` skill for fresh-context comment audits, workaround cleanup, and constraint encodings ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
+
+### Changed
+
+- Updated bundled `impeccable` skill to `4.12.0` (engine `0.1.32`) ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
+- Made all bundled skills invokable by the model (`bro`, `show-me`, `teach`, and `no-comments` no longer disable model invocation) ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
+- Optimized Atomic-created bundled skills (`create-spec`, `research-codebase`, `feedback`, `qlty`, `subagent`, `workflow`) with progressive-disclosure references and proactive descriptions, and updated built-in subagent preloaded skills by role ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
+
+### Removed
+
+- Removed the bundled `prompt-engineer` and `unslop` skills ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
+
 ## [0.10.23-alpha.2] - 2026-11-29
 
 ### Added
