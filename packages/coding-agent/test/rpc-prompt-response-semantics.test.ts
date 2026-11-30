@@ -30,6 +30,7 @@ const rpcIo = vi.hoisted(() => ({
 
 vi.mock("../src/core/output-guard.js", () => ({
 	flushRawStdout: vi.fn(async () => {}),
+	rawStdoutWriteFailed: () => false,
 	takeOverStdout: vi.fn(),
 	waitForRawStdoutBackpressure: vi.fn(async () => {}),
 	writeRawStdout: (line: string) => {
@@ -40,10 +41,16 @@ vi.mock("../src/core/output-guard.js", () => ({
 vi.mock("../src/modes/interactive/theme/theme.js", () => ({ theme: {} }));
 
 vi.mock("../src/modes/rpc/jsonl.js", () => ({
-	attachJsonlLineReader: vi.fn((_stream: NodeJS.ReadableStream, onLine: (line: string) => void) => {
-		rpcIo.lineHandler = onLine;
-		return () => {};
-	}),
+	attachJsonlLineReader: vi.fn(
+		(stream: NodeJS.ReadableStream, onLine: (line: string) => void, options?: { onDrained?: () => void }) => {
+			rpcIo.lineHandler = onLine;
+			const onEnd = () => options?.onDrained?.();
+			stream.on("end", onEnd);
+			return () => {
+				stream.off("end", onEnd);
+			};
+		},
+	),
 	serializeJsonLine: (value: unknown) => `${JSON.stringify(value)}\n`,
 }));
 

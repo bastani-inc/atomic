@@ -3,7 +3,7 @@ import type { RpcCommandHandler } from "./rpc-command-handler.ts";
 import type { RpcPendingExtensionRequests } from "./rpc-extension-ui.ts";
 import { isRpcExtensionUIResponse, isRpcInterruptCommand } from "./rpc-input-scheduler.ts";
 import { createRpcErrorResponse, formatRpcErrorMessage, type RpcOutput } from "./rpc-responses.ts";
-import type { RpcCommand } from "./rpc-types.ts";
+import type { RpcCommand, RpcResponse } from "./rpc-types.ts";
 
 interface RpcInputLineHandlerOptions {
 	output: RpcOutput;
@@ -85,6 +85,7 @@ export function createRpcInputLineHandler({
 			for (const pending of pendingAdmissions) {
 				if (cancelsPendingCommand(command, pending.command)) pending.cancelled = true;
 			}
+			let cancelledBeforeExecution = false;
 			if (announceRequestAccepted && identity.id !== undefined) {
 				announceRequestAccepted(identity.id, identity.type);
 				if (!isRpcInterruptCommand(identity.type)) {
@@ -95,19 +96,26 @@ export function createRpcInputLineHandler({
 					} finally {
 						pendingAdmissions.delete(pending);
 					}
-					if (pending.cancelled) throw new Error("Request cancelled before execution");
+					cancelledBeforeExecution = pending.cancelled;
 				}
 			}
-			const response = await handleCommand(command);
+			let response: RpcResponse | undefined;
+			try {
+				if (cancelledBeforeExecution) throw new Error("Request cancelled before execution");
+				response = await handleCommand(command);
+			} catch (commandError: unknown) {
+				response = createRpcErrorResponse(
+					identity.id,
+					identity.type,
+					formatRpcErrorMessage(commandError),
+					commandError,
+				);
+			}
 			if (response) {
 				output(response);
 				await waitForRawStdoutBackpressure();
 			}
 			await checkShutdownRequested();
-		} catch (commandError: unknown) {
-			const failed = getCommandIdentity(command);
-			output(createRpcErrorResponse(failed.id, failed.type, formatRpcErrorMessage(commandError), commandError));
-			await waitForRawStdoutBackpressure();
 		} finally {
 			finishCommand?.();
 		}

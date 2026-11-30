@@ -37,6 +37,7 @@ export interface RpcExtensionUICapabilities {
 interface CreateRpcExtensionUIContextOptions {
 	output: RpcOutput;
 	pendingExtensionRequests: RpcPendingExtensionRequests;
+	isInputEnded?: () => boolean;
 	customUi?: EngineCustomUiService;
 	sessionPicker?: EngineSessionPickerService;
 	inputForm?: EngineInputFormService;
@@ -56,12 +57,13 @@ interface DialogPromiseOptions<T> extends CreateRpcExtensionUIContextOptions {
 function createDialogPromise<T>({
 	output,
 	pendingExtensionRequests,
+	isInputEnded,
 	dialogOptions,
 	defaultValue,
 	request,
 	parseResponse,
 }: DialogPromiseOptions<T>): Promise<T> {
-	if (dialogOptions?.signal?.aborted) return Promise.resolve(defaultValue);
+	if (dialogOptions?.signal?.aborted || isInputEnded?.()) return Promise.resolve(defaultValue);
 
 	const id = crypto.randomUUID();
 	return new Promise((resolve, reject) => {
@@ -92,7 +94,10 @@ function createDialogPromise<T>({
 				cleanup();
 				resolve(parseResponse(response));
 			},
-			reject,
+			reject: (error: Error) => {
+				cleanup();
+				reject(error);
+			},
 		});
 		output({ type: "extension_ui_request", id, ...request } as RpcExtensionUIRequest);
 	});
@@ -105,6 +110,7 @@ function emitExtensionUIRequest(output: RpcOutput, request: Record<string, unkno
 export function createRpcExtensionUIContext({
 	output,
 	pendingExtensionRequests,
+	isInputEnded,
 	customUi,
 	sessionPicker,
 	inputForm,
@@ -129,6 +135,7 @@ export function createRpcExtensionUIContext({
 			createDialogPromise({
 				output,
 				pendingExtensionRequests,
+				isInputEnded,
 				dialogOptions: opts,
 				defaultValue: undefined,
 				request: { method: "select", title, options, timeout: opts?.timeout },
@@ -144,6 +151,7 @@ export function createRpcExtensionUIContext({
 			createDialogPromise({
 				output,
 				pendingExtensionRequests,
+				isInputEnded,
 				dialogOptions: opts,
 				defaultValue: false,
 				request: { method: "confirm", title, message, timeout: opts?.timeout },
@@ -159,6 +167,7 @@ export function createRpcExtensionUIContext({
 			createDialogPromise({
 				output,
 				pendingExtensionRequests,
+				isInputEnded,
 				dialogOptions: opts,
 				defaultValue: undefined,
 				request: { method: "input", title, placeholder, timeout: opts?.timeout },
@@ -285,6 +294,7 @@ export function createRpcExtensionUIContext({
 							? createDialogPromise<QuestionnaireResult>({
 									output,
 									pendingExtensionRequests,
+									isInputEnded,
 									dialogOptions: signal ? { signal } : undefined,
 									defaultValue: { answers: [], cancelled: true },
 									request: { method: "questionnaire", questions: params.questions },
@@ -314,6 +324,7 @@ export function createRpcExtensionUIContext({
 			createDialogPromise({
 				output,
 				pendingExtensionRequests,
+				isInputEnded,
 				dialogOptions: opts,
 				defaultValue: undefined,
 				request: { method: "editor", title, prefill },

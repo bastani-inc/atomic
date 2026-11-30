@@ -343,3 +343,69 @@ test("abort_compaction reaches a resource-ready RPC session and terminates activ
 		{ id: "compact-real", type: "response", command: "compact", success: false, error: "Compaction cancelled" },
 	]);
 });
+
+test("tracks idle state across queued ordinary and concurrent frames and supports cancelling queued work (#6931)", async () => {
+	const first = deferred();
+	const concurrent = deferred();
+	const started: string[] = [];
+	let idleNotifications = 0;
+	const dispatch = createRpcInputScheduler(
+		async (line) => {
+			const id = (JSON.parse(line) as { id: string }).id;
+			started.push(id);
+			if (id === "ord-1") await first.promise;
+			if (id === "conc-1") await concurrent.promise;
+		},
+		{
+			onIdle: () => {
+				idleNotifications += 1;
+			},
+		},
+	);
+
+	assert.equal(dispatch.isIdle(), true);
+	dispatch('{"id":"ord-1","type":"get_state"}');
+	dispatch('{"id":"ord-2","type":"get_state"}');
+	dispatch('{"id":"conc-1","type":"abort"}');
+	assert.equal(dispatch.isIdle(), false);
+	assert.deepEqual(started, ["ord-1", "conc-1"]);
+
+	first.resolve();
+	await sleep(0);
+	assert.deepEqual(started, ["ord-1", "conc-1", "ord-2"]);
+	assert.equal(dispatch.isIdle(), false, "concurrent frame is still running");
+	assert.equal(idleNotifications, 0);
+
+	concurrent.resolve();
+	await sleep(0);
+	assert.equal(dispatch.isIdle(), true);
+	assert.equal(idleNotifications, 1);
+
+	const blocked = deferred();
+	const errors: unknown[] = [];
+	const cancelledStarted: string[] = [];
+	const cancellable = createRpcInputScheduler(
+		async (line) => {
+			const id = (JSON.parse(line) as { id: string }).id;
+			cancelledStarted.push(id);
+			if (id === "fail-1") {
+				await blocked.promise;
+				throw new Error("write EPIPE");
+			}
+		},
+		{
+			onError: (error) => {
+				errors.push(error);
+				cancellable.cancelQueued();
+			},
+		},
+	);
+
+	cancellable('{"id":"fail-1","type":"get_state"}');
+	cancellable('{"id":"skipped-2","type":"get_state"}');
+	blocked.resolve();
+	await sleep(0);
+	assert.deepEqual(cancelledStarted, ["fail-1"]);
+	assert.equal(errors.length, 1);
+	assert.equal(cancellable.isIdle(), true);
+});

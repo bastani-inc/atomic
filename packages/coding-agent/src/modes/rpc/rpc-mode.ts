@@ -137,18 +137,30 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime, options: RpcM
 		: undefined;
 
 	let shutdownRequested = false;
+	let inputDrained = false;
 	let shuttingDown = false;
+	let outputTransportFailed = false;
 	// SIGTERM/SIGHUP received so far. Only a repeated signal forces exit during shutdown.
 	let signalCount = 0;
 	// Set once this interactive engine's Windows console was closed.
 	let consoleClosed = false;
 	let inputReady = false;
 	let activeCommands = 0;
+	let isInputSchedulerIdle = () => true;
+	let cancelQueuedInput = () => {};
+	const hasStdoutTransportFailure = (): boolean => outputTransportFailed || rawStdoutWriteFailed();
+	const cancelPendingExtensionRequests = (): void => {
+		for (const [id, pending] of [...pendingExtensionRequests]) {
+			pendingExtensionRequests.delete(id);
+			pending.resolve({ type: "extension_ui_response", id, cancelled: true });
+		}
+	};
 	// Count detached prompt work as well as input handling so responses precede shutdown.
 	const beginCommand = () => {
 		activeCommands++;
 		return () => {
 			activeCommands--;
+			checkInputEndShutdown();
 			checkShutdownRequested();
 		};
 	};
@@ -163,6 +175,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime, options: RpcM
 		runtimeHost,
 		output,
 		pendingExtensionRequests,
+		isInputEnded: () => inputEnded,
 		extensionUICapabilities,
 		requestShutdown,
 		checkShutdownRequested,
@@ -279,6 +292,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime, options: RpcM
 		// console was closed, records its shutdown as an explicit quit does.
 		if (interactiveEngineChild && cause !== "request") markEventLoopShutdown();
 		detachInput();
+		cancelQueuedInput();
+		cancelPendingExtensionRequests();
 		if (watchesHostLoss) {
 			// Read the input to its end and drop it: a host killed while this engine shuts down after its signal closes
 			// the input, and the exit then waits for the system to give this engine another parent before it decides
@@ -308,8 +323,15 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime, options: RpcM
 			exitCode = exitCode === 0 ? RPC_SHUTDOWN_FAILED_EXIT_CODE : exitCode;
 			output(rpcShutdownErrorEvent(error, exitCode));
 		}
-		if (signal !== "SIGTERM") {
-			await flushRawStdout();
+		if (signal !== "SIGTERM" && !hasStdoutTransportFailure()) {
+			try {
+				await flushRawStdout();
+			} catch {
+				outputTransportFailed = true;
+			}
+		}
+		if (hasStdoutTransportFailure() && exitCode === 0) {
+			exitCode = RPC_SHUTDOWN_FAILED_EXIT_CODE;
 		}
 		// On Windows the interactive host closes an engine child's stdin to quit, then waits for it to exit; tell it
 		// once the shutdown has run, so it does not also wait for the runtime's own exit work. A host whose console
@@ -322,18 +344,36 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime, options: RpcM
 		exitWithStatus(exitCode);
 	}
 
-	// Startup, command completion and agent settlement all retry an extension request.
-	function checkShutdownRequested(): void {
+	function checkInputEndShutdown(): void {
 		if (
-			!shutdownRequested ||
+			!inputDrained ||
 			shuttingDown ||
-			!inputReady ||
+			!isInputSchedulerIdle() ||
 			activeCommands > 0 ||
 			runtimeHost.session.isStreaming ||
 			runtimeHost.session.isCompacting
 		)
 			return;
-		void shutdown();
+		void shutdown(hasStdoutTransportFailure() ? RPC_SHUTDOWN_FAILED_EXIT_CODE : 0, undefined, "input-end");
+	}
+
+	// Startup, command completion and agent settlement all retry an extension request.
+	function checkShutdownRequested(): void {
+		if (shuttingDown) return;
+		if (inputDrained && !interactiveEngineChild) {
+			checkInputEndShutdown();
+			if (shuttingDown) return;
+		}
+		if (
+			!shutdownRequested ||
+			!inputReady ||
+			!isInputSchedulerIdle() ||
+			activeCommands > 0 ||
+			runtimeHost.session.isStreaming ||
+			runtimeHost.session.isCompacting
+		)
+			return;
+		void shutdown(hasStdoutTransportFailure() ? RPC_SHUTDOWN_FAILED_EXIT_CODE : 0);
 	}
 
 	const registerSignalHandlers = (): void => {
@@ -402,20 +442,38 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime, options: RpcM
 				: undefined,
 	});
 
-	const onInputEnd = () => {
+	const onInputDrained = () => {
 		inputEnded = true;
-		void shutdown(0, undefined, "input-end");
+		inputDrained = true;
+		cancelPendingExtensionRequests();
+		if (interactiveEngineChild) {
+			void shutdown(0, undefined, "input-end");
+			return;
+		}
+		checkInputEndShutdown();
 	};
-	process.stdin.on("end", onInputEnd);
 
 	detachInput = (() => {
-		const scheduleInputLine = createRpcInputScheduler(handleInputLine);
+		const scheduleInputLine = createRpcInputScheduler(handleInputLine, {
+			onIdle: () => {
+				checkInputEndShutdown();
+				checkShutdownRequested();
+			},
+			onError: () => {
+				outputTransportFailed = true;
+				scheduleInputLine.cancelQueued();
+				void shutdown(RPC_SHUTDOWN_FAILED_EXIT_CODE, undefined, "input-end");
+			},
+		});
+		isInputSchedulerIdle = scheduleInputLine.isIdle;
+		cancelQueuedInput = scheduleInputLine.cancelQueued;
 		const detachJsonl = attachJsonlLineReader(process.stdin, scheduleInputLine, {
 			maxBytesPerTurn: 256 * 1024,
+			onDrained: onInputDrained,
 		});
 		return () => {
 			detachJsonl();
-			process.stdin.off("end", onInputEnd);
+			scheduleInputLine.cancelQueued();
 		};
 	})();
 	registerSignalHandlers();
