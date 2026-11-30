@@ -163,7 +163,7 @@
     "ignore": "7.0.8",
     "linkedom": "^0.18.15",
     "lovely-mermaid": "0.3.3",
-    "lru-cache": "11.5.3",
+    "lru-cache": "11.5.4",
     "markit-ai": "0.5.3",
     "minimatch": "11.0.4",
     "p-limit": "^7.3.2",
