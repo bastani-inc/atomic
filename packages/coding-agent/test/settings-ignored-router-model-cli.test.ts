@@ -19,7 +19,7 @@ describe("atomic -p with an ignored legacy routerModel", () => {
 				const cwd = join(root, "project");
 				mkdirSync(agentDir, { recursive: true });
 				mkdirSync(cwd, { recursive: true });
-				const saved = JSON.stringify({ decisionModel: "auto", routerModel: "openai/gpt-6.1-sol" });
+				const saved = JSON.stringify({ decisionModel: "", routerModel: "openai/gpt-6.1-sol" });
 				writeFileSync(join(agentDir, "settings.json"), saved);
 				const start = async () => {
 					const result = await runCliProcess(["-p", "hi", "--no-session", "--no-extensions", "--no-skills"], {
