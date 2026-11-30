@@ -1,8 +1,31 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import type * as fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
+
+const rmInterceptor = vi.hoisted(() => ({
+	failTarget: undefined as string | undefined,
+	failError: undefined as Error | undefined,
+	calls: [] as Array<{ path: string; options: Parameters<typeof fsPromises.rm>[1] }>,
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs/promises")>();
+	return {
+		...actual,
+		rm: (async (target: Parameters<typeof actual.rm>[0], options?: Parameters<typeof actual.rm>[1]) => {
+			const targetPath = String(target);
+			if (rmInterceptor.failTarget && resolve(targetPath) === resolve(rmInterceptor.failTarget)) {
+				rmInterceptor.calls.push({ path: targetPath, options });
+				throw rmInterceptor.failError!;
+			}
+			return actual.rm(target, options);
+		}) as typeof actual.rm,
+	};
+});
+
 import {
 	prepareRpcClientBootstrap,
 	removePreparedRpcClientBootstrapAsync,
@@ -13,6 +36,9 @@ import {
 const tempDirs: string[] = [];
 
 afterEach(() => {
+	rmInterceptor.failTarget = undefined;
+	rmInterceptor.failError = undefined;
+	rmInterceptor.calls = [];
 	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -139,5 +165,51 @@ setTimeout(() => process.exit(0), 30_000);
 
 		assert.equal(existsSync(prepared.bootstrap.directory), false);
 		assert.equal(existsSync(parentDir), false);
+	});
+
+	test("terminateRpcClientProcess and removePreparedRpcClientBootstrapAsync ignore EPERM when removing guardian directory", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "atomic-guardian-eperm-test-"));
+		tempDirs.push(dir);
+		const prepared = await prepareRpcClientBootstrap();
+		const parentDir = dirname(prepared.guardianFile);
+		tempDirs.push(prepared.bootstrap.directory, parentDir);
+
+		const eperm = Object.assign(new Error(`EPERM: operation not permitted, rmdir '${parentDir}'`), { code: "EPERM" });
+		rmInterceptor.failTarget = parentDir;
+		rmInterceptor.failError = eperm;
+
+		const script = join(dir, "exit-fast.mjs");
+		writeFileSync(script, "process.stdout.write('ready\\n'); setTimeout(() => process.exit(0), 30_000);\n");
+
+		const child = spawnRpcClientProcess({
+			cliPath: script,
+			cliArgs: [],
+			runtimeExecutable: process.execPath,
+			interactiveEngine: true,
+			preparedBootstrap: prepared,
+		});
+		await new Promise<void>((resolvePromise, reject) => {
+			let buffered = "";
+			const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+				reject(new Error(`engine exited before ready: code=${code} signal=${signal}`));
+			};
+			const onData = (chunk: Buffer) => {
+				buffered += chunk.toString("utf8");
+				if (!buffered.includes("ready\n")) return;
+				child.stdout?.off("data", onData);
+				child.off("exit", onExit);
+				resolvePromise();
+			};
+			child.once("exit", onExit);
+			child.stdout?.on("data", onData);
+		});
+
+		await terminateRpcClientProcess(child, true);
+		await removePreparedRpcClientBootstrapAsync(prepared);
+
+		assert.ok(rmInterceptor.calls.length >= 1, "expected rm to be attempted on guardian directory");
+		for (const call of rmInterceptor.calls) {
+			assert.deepEqual(call.options, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		}
 	});
 });

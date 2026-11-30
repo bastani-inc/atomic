@@ -45,6 +45,11 @@ export interface RpcClientProcessOptions {
 
 const guardianStopFiles = new WeakMap<ChildProcess, GuardianStopFile>();
 const bootstrapHandles = new WeakMap<ChildProcess, InteractiveEngineBootstrapHandle>();
+const GUARDIAN_RM_OPTIONS = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 } as const;
+
+function removeGuardianDirectory(directory: string): Promise<void> {
+	return rm(directory, GUARDIAN_RM_OPTIONS).catch(() => {});
+}
 
 export async function prepareRpcClientBootstrap(
 	interactiveEngineApiKey?: string,
@@ -76,7 +81,7 @@ export async function prepareRpcClientBootstrap(
 		]);
 		return { guardianFile, guardianDirectory, bootstrap };
 	} catch (error) {
-		await rm(guardianDirectory, { recursive: true, force: true }).catch(() => {});
+		await removeGuardianDirectory(guardianDirectory);
 		throw error;
 	}
 }
@@ -87,7 +92,7 @@ export async function removePreparedRpcClientBootstrapAsync(
 	if (!prepared) return;
 	await Promise.all([
 		removeOwnedInteractiveEngineBootstrapAsync(prepared.bootstrap),
-		rm(prepared.guardianDirectory, { recursive: true, force: true }).catch(() => {}),
+		removeGuardianDirectory(prepared.guardianDirectory),
 	]);
 }
 
@@ -139,7 +144,7 @@ export function spawnRpcClientProcess(options: RpcClientProcessOptions): ChildPr
 			});
 	} catch (error) {
 		void removeOwnedInteractiveEngineBootstrapAsync(bootstrap);
-		if (guardian) void rm(guardian.directory, { recursive: true, force: true }).catch(() => {});
+		if (guardian) void removeGuardianDirectory(guardian.directory);
 		throw error;
 	}
 	if (guardian) {
@@ -194,13 +199,17 @@ async function settlesWithin(pending: Promise<void>, ms: number): Promise<boolea
 /**
  * The stop file that tells an engine's guardian to end it. Writing it never holds a stop up: a stop goes on to its
  * kill whether the file was written, could not be, or not yet. A write still in progress when the stop ends is not
- * waited for: the file is removed once that write settles. Otherwise removing it waits at most one step's window and
- * reports a failure within it.
+ * waited for: the directory is removed once that write settles. Otherwise removing it waits at most one step's window
+ * and ignores transient cleanup failures so they never fail a stop.
  */
 function guardianStopFile(path: string, directory: string): GuardianStopFile {
 	let written: Promise<void> | undefined;
 	let writing = false;
-	let deferredRemovalScheduled = false;
+	let removal: Promise<void> | undefined;
+	const removeOnce = (): Promise<void> => {
+		removal ??= removeGuardianDirectory(directory);
+		return removal;
+	};
 	return {
 		write() {
 			writing = true;
@@ -211,15 +220,12 @@ function guardianStopFile(path: string, directory: string): GuardianStopFile {
 		},
 		async remove() {
 			if (writing) {
-				if (!deferredRemovalScheduled) {
-					deferredRemovalScheduled = true;
-					void written?.then(() => rm(directory, { recursive: true, force: true })).catch(() => {});
+				if (removal === undefined) {
+					removal = written?.then(() => removeGuardianDirectory(directory));
 				}
 				return;
 			}
-			const removed = rm(directory, { recursive: true, force: true });
-			removed.catch(() => {});
-			await settlesWithin(removed, ENGINE_KILL_STEP_MS);
+			await settlesWithin(removeOnce(), ENGINE_KILL_STEP_MS);
 		},
 	};
 }
