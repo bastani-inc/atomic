@@ -18,6 +18,11 @@ import { renderLayoutFrame } from "@bastani/atomic-tui/dist/layout.js";
 import type { AccountUsage, UsageRow } from "../../../core/subscription-usage.js";
 import type { UsageWindow } from "../../../core/subscription-usage-endpoints.js";
 import {
+	sanitizedUnlimitedWindows,
+	sanitizeUsageLabel,
+	usageDetailLines,
+} from "../../../core/subscription-usage-format.js";
+import {
 	CHATGPT_MANAGE_USAGE_LABEL,
 	limitReachedDescription,
 	normalizeOpenAiLimitReached,
@@ -54,8 +59,24 @@ function limitOf(row: UsageRow | undefined) {
 	return row?.status === "ready" ? normalizeOpenAiLimitReached(row.limitReached) : undefined;
 }
 
+function unlimitedOf(row: UsageRow | undefined): string[] {
+	return row?.status === "ready" ? sanitizedUnlimitedWindows(row.unlimitedWindows) : [];
+}
+
+function fallbackDetailLines(row: UsageRow | undefined, now: number): string[] {
+	if (row?.status !== "ready") return [];
+	return usageDetailLines({ ...row, windows: [], limitReached: undefined, unlimitedWindows: undefined }, now)
+		.map(sanitizeUsageLabel)
+		.filter((line) => line.length > 0);
+}
+
 function hasVisibleUsage(row: UsageRow | undefined): row is Extract<AccountUsage, { status: "ready" }> {
-	return hasWindows(row) || limitOf(row) !== undefined;
+	return (
+		hasWindows(row) ||
+		limitOf(row) !== undefined ||
+		unlimitedOf(row).length > 0 ||
+		fallbackDetailLines(row, 0).length > 0
+	);
 }
 
 function rowObservedAt(row: UsageRow | undefined): string | undefined {
@@ -73,16 +94,24 @@ function rowObservedMs(row: UsageRow | undefined): number | undefined {
 function rowSignature(row: UsageRow): string {
 	if (row.status === "ready") {
 		return JSON.stringify({
+			name: row.name,
 			status: row.status,
 			windows: row.windows,
+			unlimitedWindows: unlimitedOf(row),
 			limitReached: limitOf(row),
+			rateLimits: row.rateLimits,
+			credits: row.credits,
+			creditCap: row.creditCap,
+			extraUsage: row.extraUsage,
+			plan: row.plan,
+			resetCredits: row.resetCredits,
 			usageUrl: row.usageUrl,
 		});
 	}
 	if (row.status === "unavailable") {
-		return JSON.stringify({ status: row.status, reason: row.reason, usageUrl: row.usageUrl });
+		return JSON.stringify({ name: row.name, status: row.status, reason: row.reason, usageUrl: row.usageUrl });
 	}
-	return JSON.stringify({ status: row.status });
+	return JSON.stringify({ name: row.name, status: row.status });
 }
 
 function manageUrlForRow(row: UsageRow): string | undefined {
@@ -138,12 +167,21 @@ function windowLines(window: UsageWindow, width: number, labelWidth: number, now
 	];
 }
 
+function unlimitedLines(label: string, width: number, labelWidth: number): string[] {
+	const padded = label.padEnd(labelWidth);
+	const status = theme.fg("text", "Unlimited");
+	const line = `${padded}  ${status}`;
+	if (visibleWidth(line) <= width) return [line];
+	return [...wrapTextWithAnsi(label, width), ...wrapTextWithAnsi(status, width)];
+}
+
 export class UsageSelector implements Component {
 	readonly capturesViewportInput = true;
 	private readonly rows = new Map<string, UsageRow>();
 	private readonly watermarks = new Map<string, number>();
+	private readonly refreshingProviders = new Set<string>();
 	private loading = false;
-	private checking = false;
+	private checkingRevision: number | undefined;
 	private poll?: ReturnType<typeof setInterval>;
 	private revision = 0;
 	private readonly viewport: ScrollView;
@@ -163,6 +201,8 @@ export class UsageSelector implements Component {
 	dispose(): void {
 		clearInterval(this.poll);
 		this.viewport.setScrollbar("hidden");
+		this.refreshingProviders.clear();
+		this.checkingRevision = undefined;
 		this.revision++;
 	}
 
@@ -171,10 +211,10 @@ export class UsageSelector implements Component {
 	private async reload(refresh: boolean): Promise<void> {
 		const revision = ++this.revision;
 		this.loading = true;
+		this.refreshingProviders.clear();
 		try {
 			const rows = await this.options.list();
 			if (revision !== this.revision) return;
-			if (refresh) this.watermarks.clear();
 			const nextProviders = new Set(rows.map((row) => row.provider));
 			for (const provider of this.watermarks.keys()) {
 				if (!nextProviders.has(provider)) this.watermarks.delete(provider);
@@ -187,32 +227,40 @@ export class UsageSelector implements Component {
 					row.provider,
 					!refresh && row.status === "loading" && prior && hasVisibleUsage(prior) ? prior : row,
 				);
+				if (refresh && row.status === "loading") this.refreshingProviders.add(row.provider);
 				const ms = rowObservedMs(row);
 				if (ms !== undefined)
 					this.watermarks.set(row.provider, Math.max(this.watermarks.get(row.provider) ?? 0, ms));
 			}
 			this.options.requestRender();
-			this.checkObservations();
+			if (!refresh) this.checkObservations();
 			await Promise.all(
 				rows.map(async (row) => {
 					if (row.status !== "loading") return;
-					const result = await this.options.load(row.provider, refresh).catch(() => undefined);
-					if (revision === this.revision && result) this.update(result, false);
+					try {
+						const result = await this.options.load(row.provider, refresh).catch(() => undefined);
+						if (revision === this.revision && result) this.update(result, false, refresh);
+					} finally {
+						if (revision === this.revision) this.refreshingProviders.delete(row.provider);
+					}
 				}),
 			);
+			if (refresh && revision === this.revision) this.checkObservations();
 		} catch {
 			// Keep existing rows when an account check fails.
 		} finally {
 			if (revision === this.revision) {
+				this.refreshingProviders.clear();
 				this.loading = false;
 				this.options.requestRender();
 			}
 		}
 	}
 
-	private update(row: AccountUsage, fromPoll: boolean): void {
+	private update(row: AccountUsage, fromPoll: boolean, explicitRefresh = false): void {
 		const current = this.rows.get(row.provider);
 		if (!current) return;
+		if (fromPoll && this.refreshingProviders.has(row.provider)) return;
 		const watermark = this.watermarks.get(row.provider);
 		const incomingMs = rowObservedMs(row);
 		const incomingVisible = hasVisibleUsage(row);
@@ -221,23 +269,31 @@ export class UsageSelector implements Component {
 			incomingMs !== undefined &&
 			((row.status === "unavailable" && row.reason === "not_observed") ||
 				(row.status === "ready" && !incomingVisible));
+		if (explicitRefresh && !fromPoll) {
+			this.watermarks.set(row.provider, Math.max(watermark ?? 0, incomingMs ?? Date.now()));
+			if (rowSignature(current) === rowSignature(row)) return;
+			this.rows.set(row.provider, row);
+			this.options.requestRender();
+			return;
+		}
 		if (fromPoll && !incomingVisible && !isConfirmedClear) return;
 		if (watermark !== undefined) {
 			if (incomingMs === undefined) return;
-			if (incomingMs < watermark) return;
+			if (fromPoll && current.status !== "loading" ? incomingMs <= watermark : incomingMs < watermark) return;
 		} else if (currentVisible && !incomingVisible && !isConfirmedClear) {
 			return;
 		}
 		if (incomingMs !== undefined) this.watermarks.set(row.provider, Math.max(watermark ?? 0, incomingMs));
+		else if (!fromPoll && incomingVisible) this.watermarks.set(row.provider, Math.max(watermark ?? 0, Date.now()));
 		if (rowSignature(current) === rowSignature(row)) return;
 		this.rows.set(row.provider, row);
 		this.options.requestRender();
 	}
 
 	private checkObservations(): void {
-		if (this.checking || !this.options.observed || !this.rows.size) return;
-		this.checking = true;
 		const revision = this.revision;
+		if (this.checkingRevision === revision || !this.options.observed || !this.rows.size) return;
+		this.checkingRevision = revision;
 		void this.options
 			.observed()
 			.then(
@@ -248,22 +304,25 @@ export class UsageSelector implements Component {
 				() => {},
 			)
 			.finally(() => {
-				this.checking = false;
+				if (this.checkingRevision === revision) this.checkingRevision = undefined;
 			});
 	}
 
 	private sortedRows(): UsageRow[] {
 		const current = this.options.currentProvider?.();
-		return Array.from(this.rows.values(), (row) => ({
-			row,
-			limited: limitOf(row) !== undefined ? 1 : 0,
-			// Accounts without figures sort below even a window with 0% used.
-			highest: hasWindows(row) ? Math.max(...row.windows.map((window) => window.usedPercent)) : -1,
-		}))
+		return Array.from(this.rows.values(), (row) => {
+			const hasFinite = hasWindows(row);
+			const tier = limitOf(row) !== undefined ? 3 : hasFinite ? 2 : hasVisibleUsage(row) ? 1 : 0;
+			const finitePercents = hasFinite
+				? row.windows.map((window) => window.usedPercent).filter((value) => Number.isFinite(value))
+				: [];
+			const highestFinite = finitePercents.length ? Math.max(...finitePercents) : 0;
+			return { row, tier, highestFinite };
+		})
 			.sort(
 				(a, b) =>
-					b.limited - a.limited ||
-					b.highest - a.highest ||
+					b.tier - a.tier ||
+					b.highestFinite - a.highestFinite ||
 					Number(b.row.provider === current) - Number(a.row.provider === current) ||
 					a.row.name.localeCompare(b.row.name) ||
 					a.row.provider.localeCompare(b.row.provider),
@@ -315,6 +374,19 @@ export class UsageSelector implements Component {
 			const id = row.provider === row.name ? "" : theme.fg("muted", ` · ${safeLabel(row.provider)}`);
 			add(`${theme.bold(safeLabel(row.name))}${id}`);
 			const limit = limitOf(row);
+			const unlimited = unlimitedOf(row);
+			const hasFinite = hasWindows(row);
+			const fallbackLines = !limit && !hasFinite && !unlimited.length ? fallbackDetailLines(row, now) : [];
+			const labelWidth =
+				hasFinite || unlimited.length
+					? Math.min(
+							18,
+							Math.max(
+								...(hasFinite ? row.windows.map((window) => windowLabel(window).length) : []),
+								...unlimited.map((label) => label.length),
+							),
+						)
+					: 0;
 			if (limit) {
 				for (const line of wrapTextWithAnsi(
 					theme.fg("error", `Usage limit reached${noColorMarker}`),
@@ -332,22 +404,40 @@ export class UsageSelector implements Component {
 					const action = `${theme.fg("accent", `${limit.actionLabel ?? CHATGPT_MANAGE_USAGE_LABEL}:`)} ${theme.fg("accent", link)}`;
 					for (const line of wrapTextWithAnsi(action, detailWidth)) body.push(`${indent}${line}`);
 				}
-				if (hasWindows(row)) {
+				if (hasFinite) {
 					body.push("");
-					const labelWidth = Math.min(18, Math.max(...row.windows.map((window) => windowLabel(window).length)));
 					for (const [index, window] of row.windows.entries()) {
 						if (index > 0) body.push("");
 						for (const line of windowLines(window, detailWidth, labelWidth, now)) body.push(`${indent}${line}`);
 					}
 				}
-			} else if (hasWindows(row)) {
-				const labelWidth = Math.min(18, Math.max(...row.windows.map((window) => windowLabel(window).length)));
-				for (const [index, window] of row.windows.entries()) {
-					if (index > 0) body.push("");
-					for (const line of windowLines(window, detailWidth, labelWidth, now)) body.push(`${indent}${line}`);
+				if (unlimited.length) {
+					body.push("");
+					for (const label of unlimited) {
+						for (const line of unlimitedLines(label, detailWidth, labelWidth)) body.push(`${indent}${line}`);
+					}
+				}
+			} else if (hasFinite || unlimited.length) {
+				if (hasFinite) {
+					for (const [index, window] of row.windows.entries()) {
+						if (index > 0) body.push("");
+						for (const line of windowLines(window, detailWidth, labelWidth, now)) body.push(`${indent}${line}`);
+					}
+				}
+				if (unlimited.length) {
+					if (hasFinite) body.push("");
+					for (const label of unlimited) {
+						for (const line of unlimitedLines(label, detailWidth, labelWidth)) body.push(`${indent}${line}`);
+					}
+				}
+			} else if (fallbackLines.length) {
+				for (const line of fallbackLines) {
+					for (const wrapped of wrapTextWithAnsi(theme.fg("muted", line), detailWidth)) {
+						body.push(`${indent}${wrapped}`);
+					}
 				}
 			} else {
-				const usageUrl = row.status === "unavailable" && row.usageUrl ? webUrl(row.usageUrl) : undefined;
+				const usageUrl = "usageUrl" in row && row.usageUrl ? webUrl(row.usageUrl) : undefined;
 				let detail = "Not available";
 				if (usageUrl) {
 					const label = usageUrl.replace(/^https:\/\//, "");

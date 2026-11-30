@@ -240,7 +240,7 @@ Every custom compactor requires `"api"` at the provider or model level (built-in
 
 ## Use classifier models {#use-classifier-models}
 
-Classifier models answer typed questions (`choice`, `bool`, `score`) about structured JSON state instead of generating chat replies, and they do not appear in `/model`. Pin a classifier for Atomic's structured-decision tool (`structured_output`) and SDK/extension decisions (`decide()`) via [`decisionModel`](/settings#decisionmodel) (see [Structured decisions](/sdk/structured-decisions)), or call classifiers directly from [codemode](/codemode#classify) with `models.getAvailableOfType("classifier")` and `models.classify()`.
+Classifier models answer typed questions (`choice`, `bool`, `score`) about structured JSON state instead of generating chat replies, and they do not appear in `/model`. Choose a classifier for Atomic's structured-decision tool (`structured_output`) and SDK/extension decisions (`decide()`) via [`decisionModel`](/settings#decisionmodel) (unset by default; see [Structured decisions](/sdk/structured-decisions)), or call classifiers directly from [codemode](/codemode#classify) with `models.getAvailableOfType("classifier")` and `models.classify()`.
 
 Built-in classifiers:
 
@@ -250,7 +250,7 @@ Built-in classifiers:
 - **Cloudflare Workers AI:** Cloudflare Clef (`@cf/cloudflare/clef`, `@cf/cloudflare/clef-flash`, `@cf/cloudflare/clef-omni`, up to four PNG/JPEG/WebP images) and TypeSafe Jev (`typesafe/jev`, `typesafe/jev-1.14.0`, PNG/JPEG images).
 - **OpenRouter:** TypeSafe Jev (`~typesafe/jev-latest`, `typesafe/jev-1.13`, `typesafe/jev-1.14`), Cloudflare Clef, plus additional third-party classifiers such as Liquid D1 (`~liquid/d1-latest`), Perplexity Decider (`~perplexity/pplx-decider-latest`), Baseten (`baseten/bison-1`), Microsoft Decision (`microsoft/microsoft-decision-1.1`), Morph Reflex (`morph/reflex`), and Respan.
 - **Vercel AI Gateway and OpenCode Zen:** Text-only TypeSafe Jev plus additional Vercel AI Gateway classifiers (including Baseten Bison/Mammoth, Liquid D1.2, Microsoft Decision 1/1.1, Perplexity Decider, Google Gemini Decision 1, and OpenAI GPT-6 Luna Decisions).
-- **GitHub Copilot:** `github-copilot/microsoft-decision-1` (text only, 32,768-token context), authenticated with Copilot OAuth or `COPILOT_GITHUB_TOKEN`.
+- **GitHub Copilot:** `github-copilot/microsoft-decision-1`, `github-copilot/microsoft-decision-1.1` (text only, 32,768-token context), and `github-copilot/gpt-6-luna-decisions` (text and images), authenticated with Copilot OAuth or `COPILOT_GITHUB_TOKEN`.
 - **Local llama.cpp:** Native decision models and a next-token-probability fallback for chat models; see [Local classification](/llama-cpp#classification).
 
 Open `/settings` → **Decision model** or run `models.getAvailableOfType("classifier")` in codemode to see every classifier available for your authenticated providers.

@@ -114,6 +114,7 @@ import { selectStorage } from "./storage/selection.js";
 import { MemorySessionStore } from "./storage/session/memory-session-store.js";
 import type { SessionStore } from "./storage/session/types.js";
 import { setUsageObservationStore, usageObservationStore } from "./storage/session/usage-observations.js";
+import { migrateDecisionModelSettings } from "./structured-output/resolver.js";
 import { createChildCommandTaskOwner } from "./tasks/child-command-owner.js";
 import { time } from "./timings.ts";
 import { isToolDeclarationHidden } from "./tool-loadout.js";
@@ -454,6 +455,7 @@ async function constructAgentSession(
 
 	const settingsManager = options.settingsManager ?? (await SettingsManager.createAsync(cwd, agentDir));
 	migrateCompactionModelSettings(settingsManager, () => modelRuntime.getAllModels());
+	migrateDecisionModelSettings(settingsManager, () => modelRuntime.getAllModels());
 	const effectiveSettings = settingsManager.getSettings();
 	let sessionManager = suppliedSession;
 	if (!sessionManager) {

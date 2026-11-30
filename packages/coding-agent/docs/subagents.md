@@ -50,7 +50,7 @@ Atomic chooses the specialist and execution shape (single subagent, parallel bat
 
 All bundled agents use `model: "auto"` with no pinned fallback chain. Pin a role persistently via `subagents.agentOverrides.<name>.model` in `settings.json` or per call with `model`. A concrete `model` runs only that model plus the agent's own `fallbackModels` (see [Fallback models](/subagents/reference#fallback-models)).
 
-Bundled skills are preloaded by role: `worker`, `debugger`, `code-simplifier`, and `codebase-analyzer` load `tdd`, `agent-browser`, and `tmux`, while `codebase-online-researcher` loads `agent-browser`. `worker` also enables `defaultProgress: true` (isolated run-scoped `progress.md`), `inheritProjectContext: true`, and `inheritSkills: false`.
+Bundled skills are preloaded by role: `worker` loads `tdd`, `agent-browser`, `agent-desktop`, `herdr`, `tmux`, `qlty`, and `no-comments`; `debugger` loads `tdd`, `agent-browser`, `agent-desktop`, `herdr`, `tmux`, `qlty`, `how`, `why`, `show-me`, and `no-comments`; `code-simplifier` loads `tdd`, `qlty`, `no-comments`, `how`, and `why`; `codebase-analyzer` loads `how`, `why`, `show-me`, and `qlty`; `codebase-online-researcher` and `codebase-research-analyzer` load `how`, `why`, and `show-me`; and `codebase-locator`, `codebase-pattern-finder`, and `codebase-research-locator` load `how` and `why`. `worker` also enables `defaultProgress: true` (isolated run-scoped `progress.md`), `inheritProjectContext: true`, and `inheritSkills: false`.
 
 ### Browse agents with `/agents`
 

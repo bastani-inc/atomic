@@ -1,6 +1,6 @@
 ---
 name: feedback
-description: Draft, revise and post privacy-scrubbed Atomic bug reports or enhancements through ordinary conversation.
+description: Draft, revise, and post privacy-scrubbed Atomic bug reports or enhancement requests to GitHub through ordinary conversation. Apply proactively whenever reporting an Atomic defect, filing an issue on bastani-inc/atomic, or turning product feedback into a clean, redacted issue draft.
 ---
 
 # Feedback

@@ -112,7 +112,7 @@ When a chat model is exposed as both a chat model and a classifier under the sam
 | `structured_output` and `generateStructuredOutput()` | Chat model first |
 
 <Note>
-In `/settings` → **Decision model**, each loaded chat model appears twice (once as a classifier and once as a chat model), and both rows save the same `llama.cpp/<id>`. Decision-only models show only a classifier row.
+In `/settings` → **Decision model**, only classifier entries are listed, so each `llama.cpp/<id>` model appears once as a classifier.
 </Note>
 
 ## NVIDIA RTX recipes {#nvidia-rtx-recipes}

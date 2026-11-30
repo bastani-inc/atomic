@@ -1,6 +1,6 @@
 ---
 name: qlty
-description: Code quality checks, formatting, and metrics via qlty CLI. Use when asked to verify code quality, add or run verifiers, lint or format code, measure complexity, or find code smells. Includes environment-aware setup and manual offline configuration when qlty is missing or installation is restricted.
+description: Run code quality checks, auto-formatting, complexity metrics, and code-smell analysis via the qlty CLI. Apply proactively to verify code quality, check diffs for smells or duplication, measure complexity, run or configure linters/verifiers, or set up `.qlty/qlty.toml` (including environment-aware setup and manual offline configuration when qlty is missing or installation is restricted).
 ---
 
 # Qlty code quality

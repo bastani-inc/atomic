@@ -454,7 +454,7 @@ export const SettingsSchema = Type.Object(
 		decisionModel: Type.Optional(
 			Type.String({
 				description:
-					'The model every decision uses: structured_output calls without their own model and decide(). An exact provider/model selects a registered chat or classifier model; "auto" and an empty string use the current chat model.',
+					'Classifier model used for decisions (decide() and structured_output calls without their own model). Unset ("") by default, raising an error on first use until set to an exact registered classifier provider/model ID.',
 				default: SETTINGS_DEFAULTS.decisionModel,
 			}),
 		),

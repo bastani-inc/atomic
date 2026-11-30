@@ -8,13 +8,17 @@ import {
 } from "@bastani/atomic-ai";
 import { afterEach, test, vi } from "vitest";
 import { AuthStorage } from "../../packages/coding-agent/src/core/auth-storage.js";
-import { isDecisionConfigError } from "../../packages/coding-agent/src/core/decision/errors.js";
+import {
+	isDecisionConfigError,
+	isDecisionModelUnavailableError,
+} from "../../packages/coding-agent/src/core/decision/errors.js";
 import { ModelRegistry } from "../../packages/coding-agent/src/core/model-registry.js";
 import { ModelRuntime } from "../../packages/coding-agent/src/core/model-runtime.js";
 import { InMemorySettingsStorage, SettingsManager } from "../../packages/coding-agent/src/core/settings-manager.js";
 
 import type { JsonObject } from "../../packages/coding-agent/src/core/tools/structured-output.js";
 import {
+	chatDecisionModel,
 	classifierResult,
 	decisionChatModel,
 	decisionMessage,
@@ -141,15 +145,19 @@ for (const api of ["openai-completions", "anthropic-messages"] as const) {
 				refreshOnCreate: false,
 			});
 			runtime.registerProvider(model.provider, { api, baseUrl: model.baseUrl, apiKey: "mock-key", models: [model] });
-			const pending = routeModel({
-				...decisionRequest(),
-				settings: SettingsManager.inMemory({ decisionModel: `${model.provider}/${model.id}` }),
-				currentModel: model,
-				modelRegistry: new ModelRegistry(runtime),
-				// Decision-layer transient retries are covered elsewhere; disable them
-				// here to isolate the per-attempt serializer contract (#3206).
-				retry: { enabled: false, maxRetries: 0, baseDelayMs: 1 },
-			});
+			const pending = routeModel(
+				{
+					...decisionRequest(),
+					settings: SettingsManager.inMemory(),
+					currentModel: model,
+					modelRegistry: new ModelRegistry(runtime),
+					// Decision-layer transient retries are covered elsewhere; disable them
+					// here to isolate the per-attempt serializer contract (#3206).
+					retry: { enabled: false, maxRetries: 0, baseDelayMs: 1 },
+				},
+				undefined,
+				{ model: chatDecisionModel(model) },
+			);
 			if (status === 200) assert.deepEqual((await pending).value, { route: "none" });
 			else await assert.rejects(pending, /inference ended with error/);
 			assert.equal(transport.mock.calls.length, 1);
@@ -210,11 +218,15 @@ for (const state of invalidStates) {
 		const request = decisionRequest();
 		const dispatch = vi.fn(() => messageStream(decisionMessage()));
 		await assert.rejects(
-			routeModel({
-				...request,
-				state,
-				modelRegistry: { ...request.modelRegistry, streamSimple: dispatch },
-			}),
+			routeModel(
+				{
+					...request,
+					state,
+					modelRegistry: { ...request.modelRegistry, streamSimple: dispatch },
+				},
+				undefined,
+				{ model: chatDecisionModel() },
+			),
 			/state|JSON data/,
 		);
 		assert.equal(dispatch.mock.calls.length, 0);
@@ -223,7 +235,10 @@ for (const state of invalidStates) {
 
 for (const maxTokens of [0, -1, 0.5, Infinity, NaN, 2 ** 31]) {
 	test(`invalid output token bound ${maxTokens} is rejected`, async () => {
-		await assert.rejects(routeModel({ ...decisionRequest(), maxTokens }), /maxTokens/);
+		await assert.rejects(
+			routeModel({ ...decisionRequest(), maxTokens }, undefined, { model: chatDecisionModel() }),
+			/maxTokens/,
+		);
 	});
 }
 
@@ -250,17 +265,28 @@ function classifierRequest(classify?: ModelRegistry["classify"]) {
 	};
 }
 
-test("decisionModel auto uses the current chat model even with classifier credentials", async () => {
+test("decisionModel auto and unset do not silently use the current chat model even with classifier credentials", async () => {
 	vi.stubEnv("TYPESAFE_API_KEY", "unused-key");
 	const dispatch = vi.fn(() => messageStream(decisionMessage()));
 	const request = decisionRequest();
-	const result = await routeModel({
-		...request,
-		settings: SettingsManager.inMemory({ decisionModel: "auto" }),
-		modelRegistry: { ...request.modelRegistry, streamSimple: dispatch },
-	});
-	assert.equal(result.model, `${decisionChatModel.provider}/${decisionChatModel.id}`);
-	assert.equal(dispatch.mock.calls.length, 1);
+	await assert.rejects(
+		routeModel({
+			...request,
+			settings: SettingsManager.inMemory({ decisionModel: "auto" }),
+			modelRegistry: { ...request.modelRegistry, streamSimple: dispatch },
+		}),
+		(error: unknown) =>
+			isDecisionModelUnavailableError(error) && error.reason === "not-in-catalog" && error.model === "auto",
+	);
+	await assert.rejects(
+		routeModel({
+			...request,
+			settings: SettingsManager.inMemory({ decisionModel: "" }),
+			modelRegistry: { ...request.modelRegistry, streamSimple: dispatch },
+		}),
+		(error: unknown) => isDecisionModelUnavailableError(error) && error.reason === "not-configured",
+	);
+	assert.equal(dispatch.mock.calls.length, 0);
 });
 
 test("a registered classifier with no classify operation fails without chat fallback", async () => {
@@ -359,11 +385,15 @@ for (const reason of ["cancel", "delayed-cancel"] as const) {
 			},
 		});
 		const controller = new AbortController();
-		const pending = routeModel({
-			...decisionRequest(),
-			modelRegistry: new ModelRegistry(runtime),
-			signal: controller.signal,
-		});
+		const pending = routeModel(
+			{
+				...decisionRequest(),
+				modelRegistry: new ModelRegistry(runtime),
+				signal: controller.signal,
+			},
+			undefined,
+			{ model: chatDecisionModel() },
+		);
 		const rejected = assert.rejects(pending, /cancelled/);
 		await entered.promise;
 		assert.equal(dispatch.mock.calls.length, 0);

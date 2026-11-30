@@ -1,5 +1,6 @@
 import { CompactionError, serializeCompactionError } from "../../core/compaction/errors.js";
 import { DebugError, serializeDebugError } from "../../core/debug-errors.ts";
+import { DecisionError, serializeDecisionError } from "../../core/decision/errors.js";
 import { CredentialSynchronizationError } from "../../core/model-runtime.js";
 import { isMissingSessionCwdError, serializeMissingSessionCwdError } from "../../core/session-cwd.ts";
 import { SessionAlreadyOpenError } from "../../core/session-manager-errors.js";
@@ -46,6 +47,17 @@ export function createRpcErrorResponse(
 			error: message,
 			errorCode: "compaction_error",
 			errorDetails: serializeCompactionError(cause),
+		};
+	}
+	if (cause instanceof DecisionError) {
+		return {
+			id,
+			type: "response",
+			command,
+			success: false,
+			error: message,
+			errorCode: "decision_error",
+			errorDetails: serializeDecisionError(cause),
 		};
 	}
 	if (cause instanceof DebugError) {

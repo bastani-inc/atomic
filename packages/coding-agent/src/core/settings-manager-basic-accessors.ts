@@ -10,6 +10,7 @@ import { resolveDefaultTools, resolveDefaultToolsWith } from "./settings-merge.j
 import type { Settings } from "./settings-schema.ts";
 import type { CompactionSettings, TransportSetting } from "./settings-types.ts";
 import { CACHE_WARMING_MODES, type CacheWarmingMode } from "./settings-types.ts";
+import { validateDecisionModelFormat } from "./structured-output/resolver.js";
 import type { WorktreePoolSettings } from "./worktree-snapshot/pool.ts";
 import { resolveWorktreeSnapshotSettings } from "./worktree-snapshot/settings.ts";
 import type { WorktreeSnapshotSettings } from "./worktree-snapshot/types.ts";
@@ -54,6 +55,7 @@ interface SettingsManagerBasicAccessors {
 	getCompactionModel(): string;
 	setCompactionModel(model: string, scope?: "global" | "project", options?: { persist?: boolean }): void;
 	setDecisionModel(model: string, scope?: "global" | "project", options?: { persist?: boolean }): void;
+	clearProjectDecisionModel(): void;
 	setDefaultProvider(provider: string): void;
 	setDefaultModel(modelId: string): void;
 	setDefaultModelAndProvider(provider: string, modelId: string): void;
@@ -244,10 +246,12 @@ const basicAccessors: SettingsManagerBasicAccessors = {
 		const state = settingsInternals(this);
 		if (options?.persist === false) {
 			if (scope === "project") {
+				state.assertProjectTrustedForWrite();
 				state.projectSettings = { ...state.projectSettings, compactionModel: model };
 			} else {
 				state.globalSettings.compactionModel = model;
 			}
+			state.dropOverride("compactionModel");
 			state.settings = state.mergeEffectiveSettings();
 			return;
 		}
@@ -262,33 +266,44 @@ const basicAccessors: SettingsManagerBasicAccessors = {
 	},
 
 	setDecisionModel(model, scope, options) {
-		if (typeof model !== "string" || model.trim() !== model) {
-			throw new DecisionConfigError({
-				code: "invalid-setting",
-				source: "sdk",
-				field: "decisionModel",
-				...(scope ? { scope } : {}),
-			});
+		if (scope !== undefined && scope !== "global" && scope !== "project") {
+			throw new DecisionConfigError({ code: "invalid-setting", source: "sdk", field: "scope" });
 		}
+		if (options?.persist !== undefined && typeof options.persist !== "boolean") {
+			throw new DecisionConfigError({ code: "invalid-setting", source: "sdk", field: "persist" });
+		}
+		const validated = validateDecisionModelFormat(model, "sdk", scope);
 		const state = settingsInternals(this);
+		const targetScope =
+			scope ?? (state.projectTrusted && state.projectSettings.decisionModel !== undefined ? "project" : "global");
 		if (options?.persist === false) {
-			if (scope === "project") {
-				state.projectSettings = { ...state.projectSettings, decisionModel: model };
+			if (targetScope === "project") {
+				state.assertProjectTrustedForWrite();
+				state.projectSettings = { ...state.projectSettings, decisionModel: validated };
 			} else {
-				state.globalSettings.decisionModel = model;
+				state.globalSettings.decisionModel = validated;
 			}
+			state.dropOverride("decisionModel");
 			state.settings = state.mergeEffectiveSettings();
 			return;
 		}
-		if (scope === "project") {
-			const projectSettings = { ...state.projectSettings, decisionModel: model };
+		if (targetScope === "project") {
+			const projectSettings = { ...state.projectSettings, decisionModel: validated };
 			state.markProjectModified("decisionModel");
 			state.saveProjectSettings(projectSettings);
 			return;
 		}
-		state.globalSettings.decisionModel = model;
+		state.globalSettings.decisionModel = validated;
 		state.markModified("decisionModel");
 		state.save();
+	},
+
+	clearProjectDecisionModel() {
+		const state = settingsInternals(this);
+		state.assertProjectTrustedForWrite();
+		const { decisionModel: _removed, ...rest } = state.projectSettings;
+		state.markProjectModified("decisionModel");
+		state.saveProjectSettings(rest);
 	},
 
 	setDefaultProvider(provider) {

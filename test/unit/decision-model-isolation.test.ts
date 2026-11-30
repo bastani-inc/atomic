@@ -16,6 +16,7 @@ import {
 	createStructuredOutputTool,
 } from "../../packages/coding-agent/src/core/tools/structured-output.js";
 import {
+	chatDecisionModel,
 	classifierResult,
 	decisionChatModel,
 	decisionMessage,
@@ -135,15 +136,19 @@ test("ordinary routing keeps the complete candidate set beyond one provider's Ch
 		return messageStream(decisionMessage({ route: "review" }));
 	});
 	const { registry } = await registeredDecisionRuntime(dispatch);
-	const result = await routeModel({
-		...request,
-		modelRegistry: registry,
-		state: { ...request.state, candidates },
-		classifier: {
-			questions: { result: { instructions: "Select from the complete candidates", criteria } },
-			decode: () => ({ route: "review" as const }),
+	const result = await routeModel(
+		{
+			...request,
+			modelRegistry: registry,
+			state: { ...request.state, candidates },
+			classifier: {
+				questions: { result: { instructions: "Select from the complete candidates", criteria } },
+				decode: () => ({ route: "review" as const }),
+			},
 		},
-	});
+		undefined,
+		{ model: chatDecisionModel() },
+	);
 	assert.deepEqual(result.value, { route: "review" });
 	assert.equal(dispatch.mock.calls.length, 1);
 });
@@ -167,12 +172,17 @@ const routeSchema = Type.Object(
 	{ additionalProperties: false },
 );
 
-for (const [decisionModel, classified] of [
-	["typesafe/jev-latest", true],
-	["auto", false],
+for (const scenario of [
+	{ label: 'decisionModel="typesafe/jev-latest"', decisionModel: "typesafe/jev-latest", toolModel: undefined },
+	{ label: 'unset decisionModel="" without tool model', decisionModel: "", toolModel: undefined },
+	{
+		label: 'unset decisionModel="" with explicit chat tool model',
+		decisionModel: "",
+		toolModel: "decision-test/chat",
+	},
 ] as const) {
 	test(
-		`structured_output session tool starts on the decision model and keeps the chat model with decisionModel=${decisionModel} (#4358)`,
+		`structured_output session tool starts on the decision model and keeps the chat model (${scenario.label}) (#4358)`,
 		async () => {
 			vi.stubEnv("TYPESAFE_API_KEY", "mock-key");
 			const transport = vi.fn(async (_url: string | URL | Request, init?: RequestInit) =>
@@ -180,21 +190,35 @@ for (const [decisionModel, classified] of [
 			);
 			vi.stubGlobal("fetch", transport);
 			let calls = 0;
+			let toolErrorText: string | undefined;
 			const dispatch = vi.fn((model, context) => {
 				assert.equal(model.id, decisionChatModel.id);
 				assert.equal(model.provider, decisionChatModel.provider);
 				assert.ok(inferenceRequestTools(context).some((tool) => tool.name === "structured_output"));
-				return messageStream(
-					decisionMessage(
-						++calls === 1
-							? { instructions: "Return the review route.", state: { task: "Review the patch" } }
-							: { route: "review" },
-					),
-				);
+				calls += 1;
+				if (calls === 1) {
+					return messageStream(
+						decisionMessage({
+							instructions: "Return the review route.",
+							state: { task: "Review the patch" },
+							...(scenario.toolModel ? { model: scenario.toolModel } : {}),
+						}),
+					);
+				}
+				if (scenario.decisionModel === "" && !scenario.toolModel) {
+					const toolResult = context.messages.find((message: { role: string }) => message.role === "toolResult");
+					toolErrorText = JSON.stringify(toolResult);
+					return messageStream({
+						...decisionMessage(),
+						content: [{ type: "text", text: "Decision model is not configured." }],
+						stopReason: "stop",
+					});
+				}
+				return messageStream(decisionMessage({ route: "review" }));
 			});
 			const { runtime } = await registeredDecisionRuntime(dispatch);
 			const settings = SettingsManager.inMemory({
-				decisionModel,
+				decisionModel: scenario.decisionModel,
 				defaultModel: "chat",
 				defaultProvider: "decision-test",
 			});
@@ -231,11 +255,23 @@ for (const [decisionModel, classified] of [
 					await session.prompt("Return the structured result.");
 					assert.equal(session.model?.id, decisionChatModel.id);
 					assert.equal(session.model?.provider, decisionChatModel.provider);
-					assert.equal(capture.called, true);
-					assert.deepEqual(capture.value, { route: "review" });
-					assert.equal(dispatch.mock.calls.length, classified ? 1 : 2);
-					assert.equal(transport.mock.calls.length, classified ? 1 : 0);
-					assert.ok(readSetting.mock.calls.length > 0);
+					if (scenario.decisionModel === "typesafe/jev-latest") {
+						assert.equal(capture.called, true);
+						assert.deepEqual(capture.value, { route: "review" });
+						assert.equal(dispatch.mock.calls.length, 1);
+						assert.equal(transport.mock.calls.length, 1);
+						assert.ok(readSetting.mock.calls.length > 0);
+					} else if (scenario.toolModel) {
+						assert.equal(capture.called, true);
+						assert.deepEqual(capture.value, { route: "review" });
+						assert.equal(dispatch.mock.calls.length, 2);
+						assert.equal(transport.mock.calls.length, 0);
+					} else {
+						assert.equal(capture.called, false);
+						assert.equal(transport.mock.calls.length, 0);
+						assert.match(toolErrorText ?? "", /not-configured/);
+						assert.ok(readSetting.mock.calls.length > 0);
+					}
 				} finally {
 					session.dispose();
 				}

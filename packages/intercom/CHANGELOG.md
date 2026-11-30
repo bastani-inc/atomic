@@ -4,6 +4,10 @@ All notable changes to Atomic's Intercom extension, `@bastani/intercom`, are doc
 
 ## [Unreleased]
 
+### Changed
+
+- Streamlined the bundled `intercom` skill with a progressive-disclosure reference for visible peer-session setup and proactive trigger description.
+
 ## [0.10.11] - 2026-11-27
 
 ### Changed

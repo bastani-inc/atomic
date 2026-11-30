@@ -28,7 +28,7 @@ A few settings fail strictly instead of falling back:
 
 - **Startup or `/reload`:** invalid `httpIdleTimeoutMs`, or an invalid active `storage` or `sessions.storage` selection.
 - **First model request:** invalid `websocketConnectTimeoutMs` or `streamDeadlineMs`.
-- **When the feature runs:** an invalid `snapshots` block (except `snapshots.pool.maxIdlePerRepository`, which falls back to `2`); a negative or non-integer `compaction.reserveTokens`; an invalid `decisionModel` (wrong type, whitespace-padded string, unregistered ID, bare ID without `provider/`, image model, or compactor model—`/settings` shows unavailable IDs without failing); or a non-string `compactionModel`.
+- **When the feature runs:** an invalid `snapshots` block (except `snapshots.pool.maxIdlePerRepository`, which falls back to `2`); a negative or non-integer `compaction.reserveTokens`; an unset or invalid `decisionModel` (wrong type, whitespace-padded string, unregistered ID, bare ID without `provider/`, or a non-classifier model—`/settings` shows unavailable IDs without failing); or a non-string `compactionModel`.
 
 For programmatic error classes, see [SDK reference](/sdk/reference).
 </Note>
@@ -138,7 +138,7 @@ See [CLI model options](/reference/cli#model-options) for CLI flag precedence.
 | `--model` (CLI) | Exact, then fuzzy (all models; synthesizes unknown ID if provider known) | No | Yes | Strict (invalid kept literally) | Breaks tie by sole authenticated provider; else errors |
 | `/model <name>` | Exact `provider/id` or bare `id` (scoped models when scoped; opens picker on miss) | No | No | No (use `←`/`→` or `/thinking`) | Opens picker instead of switching |
 | `defaultProvider` + `defaultModel` | Exact ID lookup (`provider` normalized) | No | No | No (uses `modelThinkingLevels` / `defaultThinkingLevel`) | Not applicable (both required) |
-| `decisionModel` | Exact case-sensitive `provider/model` (classifiers before chat models) | No | No | No | Not applicable (`provider/model` required) |
+| `decisionModel` | Exact case-sensitive `provider/model` (registered classifiers only) | No | No | No | Not applicable (`provider/model` required) |
 | `compactionModel` | Exact case-sensitive `provider/model` (registered compactors only) | No | No | No | Not applicable (`provider/model` required) |
 
 ### fallbackModels
@@ -179,11 +179,11 @@ Ordered fallback chain for main-chat turns when the active model fails:
 { "decisionModel": "" }
 ```
 
-Selects the model used for `structured_output` calls (when no explicit `model` is passed; classifiers answer finite `Choice` schemas, otherwise Atomic tries `fallbackModels` and then the current chat model) and extension [`decide()`](/sdk/structured-decisions#decide) calls. It never changes your chat model or subagent execution model.
+Selects the classifier model used for `decide()` and for `structured_output` calls that do not name their own `model`. It is unset (`""`) by default and raises an error the first time a decision runs without a configured classifier. It never changes your chat model or subagent execution model.
 
-- **Configure.** Set in JSON, open `/settings` and choose **Decision model** (updates project override if present, otherwise global), or update via SDK/RPC—changes made through `/settings`, the SDK, or RPC take effect immediately without `/reload`. `""` or `"auto"` uses the current chat model; pinning a model requires an exact case-sensitive `provider/model` of a registered classifier (such as [`google-decisions/gemini-decision-1`](/providers#gemini-decisions), `typesafe/jev-latest`, `vercel-ai-gateway/typesafe-ai/jev`, `opencode/jev-1.13`, or `opencode/jev-1.13-free`) or chat model (classifiers are checked before chat models). Run `/reload` only after editing `settings.json` externally.
-- **Validation and runtime fallback.** A wrong JSON type or whitespace-padded string fails with an error when `decide()`, `structured_output`, or `/settings` reads `decisionModel`. An unregistered ID, bare ID without `provider/`, image model, or compactor model fails with an error during `decide()` or `structured_output` with no explicit `model` instead of falling back (`/settings` shows it as unavailable without failing). Once a registered classifier is selected, runtime failures (missing credentials, context error, refusal, or malformed output) fall back silently to the current chat model and log in [debug mode](#debug-mode). Chat models get 1 initial attempt plus 3 repair retries within [`httpIdleTimeoutMs`](#http). Cancellation does not fall back.
-- **Credentials, cost, and legacy migration.** Authenticate a pinned classifier with its provider login (for example `/login typesafe` or `TYPESAFE_API_KEY`); classifiers do not appear in `/model`. An explicit `""` in project settings overrides a global selection. Valid legacy `routerModel` values migrate automatically when `decisionModel` is absent without rewriting the file; removed `modelRouting` and built-in override `modelConstraints`/`taskNeeds` keys are cleaned up automatically on startup with a one-time notice.
+- **Choose a classifier.** Open `/settings` → **Decision model** to pick from your registered classifier models (such as `google-decisions/gemini-decision-1`, `openai-decisions/gpt-6-luna`, `github-copilot/microsoft-decision-1.1`, `github-copilot/gpt-6-luna-decisions`, `typesafe/jev-latest`, or a local `llama.cpp/<id>` classifier), or update it through the SDK (`session.setDecisionModel()`) or RPC (`set_decision_model`). Changes made through `/settings`, the SDK, or RPC take effect right away without `/reload`. If you edit `settings.json` directly on disk, run `/reload` to pick up the change.
+- **Classifier-only validation.** `decisionModel` accepts `""` (unset) or an exact case-sensitive `provider/model` ID of a registered classifier. Chat models, image models, compactors, bare IDs without `provider/`, and unknown IDs are rejected by the SDK, RPC, and at decision time. In `/settings`, an unavailable saved ID stays visible so you can replace or clear it without crashing.
+- **Credentials and scope.** Sign in to the classifier's provider (for example `/login typesafe` or `TYPESAFE_API_KEY`); classifiers do not appear in `/model`. When a trusted project defines `decisionModel`, changes without an explicit scope update the project setting; otherwise they save globally. Once a classifier is selected, temporary runtime failures during `decide()` can fall back to your active chat model unless `requireProbabilities: true` is set.
 
 See [Structured decisions](/sdk/structured-decisions), [Classifier models](/models#use-classifier-models), [Local classification](/llama-cpp#classification), and [TypeSafe Jev](/providers#typesafe-jev).
 

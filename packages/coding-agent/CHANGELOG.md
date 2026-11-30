@@ -2,28 +2,27 @@
 
 ## [Unreleased]
 
-## [0.10.23] - 2026-11-29
+### Breaking Changes
 
-Atomic adds subscription usage tracking for Copilot, Kimi, and Z.AI token logins, clearer ChatGPT limit notices, and two GitHub Copilot decision models.
-
-**Subscription usage**
-
-- **Check usage for Copilot, Kimi, and Z.AI token logins.** `/usage` and `atomic usage` now show your subscription limits when you sign in with a token or environment variable for GitHub Copilot, Kimi For Coding (including monthly quota and plan level), Z.AI, and Z.AI Coding CN ([#6912](https://github.com/bastani-inc/atomic/pull/6912)).
-- **Spot and manage ChatGPT plan limits.** When a Sign in with ChatGPT account hits a plan or app limit, Atomic remembers it across restarts, shows **Usage limit reached** in chat and at the top of `/usage` with a **Manage usage** shortcut (`m`) to ChatGPT Settings, includes it in JSON, RPC, and SDK usage reports, and clears it once a later request succeeds ([#6912](https://github.com/bastani-inc/atomic/pull/6912)).
-
-**Models**
-
-- **New GitHub Copilot decision models.** Added `github-copilot/microsoft-decision-1.1` and `github-copilot/gpt-6-luna-decisions` for both OAuth and API-key logins ([#6912](https://github.com/bastani-inc/atomic/pull/6912)).
+- `decisionModel` now accepts only registered classifier models (`provider/model`) or `""` (unset), and is unset by default. Calling `decide()`, `generateStructuredOutput({ settings })`, or `structured_output` without an explicit `model` while `decisionModel` is unset now raises `DecisionModelUnavailableError` (`reason: "not-configured"`). `session.setDecisionModel()` and RPC `set_decision_model` reject non-classifier models and `"auto"` with typed `DecisionError` responses (`errorCode: "decision_error"`). Legacy `"auto"` and non-classifier `decisionModel` values in `settings.json` are cleared automatically on startup (preserving dual-registered classifiers such as `llama.cpp` and removing legacy project overrides without shadowing a valid global classifier).
+- Removed the bundled `prompt-engineer` and `unslop` skills.
 
 ### Added
 
-- `/usage`, `atomic usage`, RPC (`get_usage`), and the SDK (`getSubscriptionUsage()`) now report Z.AI (`zai`) and Z.AI Coding CN (`zai-coding-cn`) coding plan usage (5-hour session, weekly, and monthly MCP limits), plus Kimi For Coding monthly total quota and membership plan ([#6912](https://github.com/bastani-inc/atomic/pull/6912)).
-- When a Sign in with ChatGPT (`openai`) login hits a ChatGPT plan or app usage limit (`subscription_sharing_usage_limit_exceeded`), Atomic now remembers that limit across sessions and restarts, displays a **Usage limit reached** notice with a **Manage usage** action (and `m` shortcut in `/usage`) linking to `https://chatgpt.com/settings/usage`, includes `limitReached` in CLI JSON, RPC, and SDK reports (`SubscriptionUsageLimitReached`), and clears it automatically after a later request succeeds ([#6912](https://github.com/bastani-inc/atomic/pull/6912)).
-- Added the `github-copilot/microsoft-decision-1.1` and `github-copilot/gpt-6-luna-decisions` decision classifiers for GitHub Copilot OAuth and API-key logins ([#6912](https://github.com/bastani-inc/atomic/pull/6912)).
+- Added the bundled `no-comments` skill for fresh-context comment audits, workaround cleanup, and constraint checks.
+- `RpcModelCatalog` (`get_available_models`) now includes `classifierModels` so isolated interactive sessions expose dynamic and extension-registered classifiers in `/settings` → **Decision model** and live `setDecisionModel()` calls without `/reload`.
+
+### Changed
+
+- All bundled skills are now invokable by the model as well as via `/skill:<name>`.
+- Updated bundled `impeccable` skill to `4.12.0` (engine `0.1.32`), streamlined Atomic-created skills with progressive-disclosure references and proactive descriptions, and updated built-in subagent preloaded skill sets by role (adding `agent-desktop`, `herdr`, `qlty`, `no-comments`, `how`, `why`, and `show-me` where appropriate).
 
 ### Fixed
 
-- `/usage` and `atomic usage` now report subscription usage when signed in with an API key or environment token for GitHub Copilot (`COPILOT_GITHUB_TOKEN`), Kimi For Coding (`KIMI_API_KEY`), Z.AI (`ZAI_API_KEY`), or Z.AI Coding CN (`ZAI_CODING_CN_API_KEY`), instead of treating them as pay-per-token API keys ([#6912](https://github.com/bastani-inc/atomic/pull/6912)).
+- `/usage` now displays unlimited allowances (such as unlimited GitHub Copilot Premium requests, Chat, and Completions) as **Unlimited** and displays non-window usage details (such as credit caps and rate limits) instead of showing **Not available**.
+- GitHub Copilot usage parsing now handles overage percentages (>100%), guards non-finite overflow, falls back when `remaining` is empty and `quota_remaining` is set, and parses Copilot Free `limited_user_quotas`/`monthly_quotas`.
+- `/usage` sorting now separates urgency tiers from numeric usage percentages (preventing `NaN` cycles or negative-value tier inversions), protects explicit `r` live refreshes against concurrent stale polls, and re-renders when a provider display name changes.
+- Live `setDecisionModel()` and `setCompactionModel()` calls with `{ persist: false }` now drop active runtime overrides and enforce project trust, and omitting `scope` on `setDecisionModel()` updates an active trusted project override in place without requiring `/reload`.
 
 ## [0.10.23-alpha.1] - 2026-11-29
 

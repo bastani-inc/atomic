@@ -17,7 +17,9 @@ import { ModelRuntime } from "../../packages/coding-agent/src/core/model-runtime
 import { SettingsManager } from "../../packages/coding-agent/src/core/settings-manager.js";
 import {
 	type DecisionModelRequest,
+	type DecisionRunOptions,
 	runDecision,
+	type StructuredOutputModel,
 	type StructuredOutputRequest,
 	type StructuredOutputResult,
 } from "../../packages/coding-agent/src/core/structured-output/index.js";
@@ -92,11 +94,17 @@ export const decisionSchema = Type.Object(
 	},
 	{ additionalProperties: false },
 );
+export function chatDecisionModel(model: Model<Api> = decisionChatModel): StructuredOutputModel {
+	return { kind: "chat", fullId: `${model.provider}/${model.id}`, model };
+}
+
 export function decisionRequest(): DecisionModelRequest<typeof decisionSchema> {
 	return {
-		settings: SettingsManager.inMemory({ decisionModel: "decision-test/chat" }),
+		settings: SettingsManager.inMemory({ decisionModel: "decision-test/classifier" }),
 		modelRegistry: {
 			getAll: () => [decisionChatModel],
+			getClassifierModel: (provider, id) =>
+				provider === decisionClassifier.provider && id === decisionClassifier.id ? decisionClassifier : undefined,
 			streamSimple: () => {
 				throw new Error("Unexpected chat inference");
 			},
@@ -195,7 +203,12 @@ export async function registeredDecisionRuntime(
 export async function routeModel<T extends TSchema>(
 	request: DecisionModelRequest<T>,
 	validateDecision?: (value: Static<T>) => boolean,
+	options?: DecisionRunOptions,
 ): Promise<StructuredOutputResult<Static<T>>> {
-	const { classifierAnswers: _answers, source: _source, ...result } = await runDecision(request, validateDecision);
+	const {
+		classifierAnswers: _answers,
+		source: _source,
+		...result
+	} = await runDecision(request, validateDecision, options);
 	return result;
 }

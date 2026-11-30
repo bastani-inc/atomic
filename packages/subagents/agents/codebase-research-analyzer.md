@@ -3,6 +3,7 @@ name: codebase-research-analyzer
 description: Analyzes local research documents to extract high-value insights, decisions, and technical details while filtering out noise. Use this when you want to deep dive on a research topic or understand the rationale behind decisions.
 tools: read, search, find, ls, todo, intercom
 model: auto
+skills: how, why, show-me
 ---
 
 ## Role and goal

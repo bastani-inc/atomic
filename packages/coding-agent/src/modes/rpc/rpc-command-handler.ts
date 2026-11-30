@@ -10,6 +10,7 @@ import { asyncScope } from "../../core/async-scope.ts";
 import { runCallback } from "../../core/callback-activity.ts";
 import { CompactionConfigError } from "../../core/compaction/errors.js";
 import { setDebugSetting } from "../../core/debug-setting.ts";
+import { DecisionConfigError, DecisionError } from "../../core/decision/errors.js";
 import { KeybindingsManager } from "../../core/keybindings.ts";
 import type { SessionTrustDecisions } from "../../core/project-trust-state.ts";
 import {
@@ -23,6 +24,7 @@ import { settingsWriteOwner } from "../../core/settings-write-ownership.ts";
 import { getSkillCatalog } from "../../core/skill-catalog.ts";
 import { firstHistoryCursor } from "../../core/storage/session/history-pages.js";
 import { SESSION_HISTORY_SCAN_ENTRIES } from "../../core/storage/session/types.js";
+import { splitProviderModelId, validateDecisionModelFormat } from "../../core/structured-output/resolver.js";
 import { sourceError } from "../../core/tasks/agent-panel-source.ts";
 import { stopAllBackgroundWork } from "../../core/tasks/stop-all.ts";
 import { sliceTail } from "../../core/tools/truncate.ts";
@@ -663,20 +665,41 @@ export function createRpcCommandHandler({
 				return createRpcSuccessResponse(id, "set_compaction_model");
 			}
 			case "set_decision_model": {
-				if (typeof command.model !== "string") {
-					return createRpcErrorResponse(id, "set_decision_model", "model must be a string");
-				}
 				if (command.scope !== undefined && command.scope !== "global" && command.scope !== "project") {
-					return createRpcErrorResponse(id, "set_decision_model", 'scope must be "global" or "project"');
+					const error = new DecisionConfigError({ code: "invalid-setting", source: "rpc", field: "scope" });
+					return createRpcErrorResponse(id, "set_decision_model", error.message, error);
 				}
 				if (command.persist !== undefined && typeof command.persist !== "boolean") {
-					return createRpcErrorResponse(id, "set_decision_model", "persist must be a boolean");
+					const error = new DecisionConfigError({ code: "invalid-setting", source: "rpc", field: "persist" });
+					return createRpcErrorResponse(id, "set_decision_model", error.message, error);
 				}
-				session.setDecisionModel(
-					command.model,
-					command.scope,
-					command.persist === undefined ? undefined : { persist: command.persist },
-				);
+				let validatedModel: string;
+				try {
+					validatedModel = validateDecisionModelFormat(command.model, "rpc", command.scope);
+				} catch (error) {
+					if (error instanceof DecisionError) {
+						return createRpcErrorResponse(id, "set_decision_model", error.message, error);
+					}
+					throw error;
+				}
+				if (validatedModel !== "" && waitForResources) {
+					const parts = splitProviderModelId(validatedModel);
+					if (parts && !session.modelRuntime.getModelOfType("classifier", parts.provider, parts.modelId)) {
+						await waitForResources();
+					}
+				}
+				try {
+					session.setDecisionModel(
+						validatedModel,
+						command.scope,
+						command.persist === undefined ? undefined : { persist: command.persist },
+					);
+				} catch (error) {
+					if (error instanceof DecisionError) {
+						return createRpcErrorResponse(id, "set_decision_model", error.message, error);
+					}
+					throw error;
+				}
 				return createRpcSuccessResponse(id, "set_decision_model");
 			}
 			case "abort_compaction":

@@ -9,7 +9,7 @@ description: |
   - Code that has gotten messy after several iterations.
 tools: read, edit, write, search, find, ls, bash, todo, intercom
 model: auto
-skills: tdd, agent-browser, tmux
+skills: tdd, qlty, no-comments, how, why
 ---
 
 ## Role and goal

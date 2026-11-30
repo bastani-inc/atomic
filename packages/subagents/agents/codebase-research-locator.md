@@ -3,6 +3,7 @@ name: codebase-research-locator
 description: Discovers local research documents that are relevant to the current research task.
 tools: read, search, find, ls, intercom
 model: auto
+skills: how, why
 ---
 
 ## Role and goal

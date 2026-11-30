@@ -32,8 +32,8 @@ Subscription usage
 
 ## Reading the panel
 
-- **Most urgent accounts appear first.** Accounts that have hit a usage limit appear at the very top, followed by accounts with the highest usage percentage. When two accounts tie, the one used in the current chat comes first, then the rest alphabetically. Accounts with no figures yet appear last.
-- **Colour and plain-text warnings.** Each usage bar shows the percentage used and how long until it resets. Bars highlight at 80% and again at 95%. When colour is turned off, `!` marks 80% or more and `!!` marks 95% or more (as well as reached limits).
+- **Most urgent accounts appear first.** Accounts that have hit a usage limit appear at the very top, followed by accounts with the highest usage percentage, then accounts with unlimited or non-percentage allowances. When two accounts tie, the one used in the current chat comes first, then the rest alphabetically. Accounts with no figures yet appear last.
+- **Colour, plain-text warnings, and unlimited plans.** Each metered bar shows the percentage used and how long until it resets. Bars highlight at 80% and again at 95%. When colour is turned off, `!` marks 80% or more and `!!` marks 95% or more (as well as reached limits). Unlimited allowances (such as unlimited GitHub Copilot Chat, Completions, or Premium requests) appear as **Unlimited** instead of a percentage bar.
 - **Live updates across sessions and restarts.** New figures appear automatically while `/usage` is open, even when only a subagent used the account. Atomic remembers the latest figures across restarts. Once a limit’s reset time has passed, Atomic shows `0% used` instead of outdated numbers.
 - **Keyboard shortcuts.** Use `↑`/`↓` to scroll a line, `PgUp`/`PgDn` to scroll a page, and `Home`/`End` to jump to the top or bottom. Press `m` to open **Manage usage** in your browser when shown in the footer, `r` to refresh live figures, or `Esc` / `Ctrl+C` to close the panel without stopping an active reply.
 

@@ -3,6 +3,7 @@ name: codebase-pattern-finder
 description: Find similar implementations, usage examples, or existing patterns in the codebase that can be modeled after.
 tools: read, search, find, ls, intercom
 model: auto
+skills: how, why
 ---
 
 ## Role and goal

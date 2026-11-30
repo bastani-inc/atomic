@@ -120,6 +120,11 @@ InteractiveModeBase.prototype.showSettingsSelector = async function (this: Inter
 				availableThinkingLevels: this.session.getAvailableThinkingLevels(),
 				availableDefaultModels: [...this.session.modelRuntime.getAvailableSnapshot()],
 				availableClassifierModels: [...this.session.modelRuntime.getModelsOfType("classifier")],
+				classifierProviderAuth: Object.fromEntries(
+					[...new Set(this.session.modelRuntime.getModelsOfType("classifier").map((model) => model.provider))].map(
+						(provider) => [provider, this.session.modelRuntime.hasConfiguredAuth(provider)],
+					),
+				),
 				modelThinkingLevels: this.settingsManager.getAllModelThinkingLevels(),
 				decisionModel: this.settingsManager.getDecisionModel(),
 				...decisionSettingScopes(project),

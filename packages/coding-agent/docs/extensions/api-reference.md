@@ -145,7 +145,7 @@ Current `ThinkingLevel` (`"off" | "minimal" | "low" | "medium" | "high" | "xhigh
 
 ### ctx.getDecisionModel()
 
-Returns the session's configured `decisionModel` (`"provider/model"`, `"auto"`, or `""`). Atomic uses this for `structured_output` calls that omit `model`, steer readiness checks, and `decide()`, without changing the chat model (see [Structured decisions](/sdk/structured-decisions)). Throws `DecisionModelUnavailableError` (`reason: "host-unsupported"`) if the host does not support decision models.
+Returns the session's configured classifier `decisionModel` (`"provider/model"`, or `""` when unset). Atomic uses this for `decide()` and `structured_output` calls that omit `model`, raising `DecisionModelUnavailableError` (`reason: "not-configured"`) if unset, without changing the chat model (see [Structured decisions](/sdk/structured-decisions)). Throws `DecisionModelUnavailableError` (`reason: "host-unsupported"`) if the host does not support decision models.
 
 ### ctx.signal
 

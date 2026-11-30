@@ -111,7 +111,8 @@ const agentDesktopSkillBodySha256 = "79f5c7734df27cf7f33de308dc0bc90e9d861eb541d
 const agentDesktopUpstreamSkillBodySha256 = "8306c49e2d17f9399704aba7ce5c6ca5d7a2b22b8de929bf5284063cbaf135cc";
 
 // pbakaus/impeccable authoritative `.pi/skills/impeccable` distribution:
-// skill-v4.11.1 at 2a8a0ca09eaf4a23daab9e910a7db259b11163cb (engine 0.1.31)
+// skill-v4.12.0 at fa1bee0b9c / commit e8bb44356318379e054dc61c46b1340060945d4f (engine 0.1.32)
+// prior skill-v4.11.1 at 2a8a0ca09eaf4a23daab9e910a7db259b11163cb (engine 0.1.31)
 // prior skill-v4.1.1 `.agents` distribution at 5a149f3fdb1b5793f10567233b1dcab98fc305fd
 //
 // `scripts/bin/<os>-<arch>/` is deliberately absent: the engine binary is
@@ -203,7 +204,7 @@ const impeccableAdaptedPaths = new Set([
 	"scripts/live-browser-session.js",
 	"scripts/live-browser.js",
 ]);
-const IMPECCABLE_ENGINE_VERSION = "0.1.31";
+const IMPECCABLE_ENGINE_VERSION = "0.1.32";
 const IMPECCABLE_ENGINE_ASSETS = [
 	"impeccable-darwin-arm64",
 	"impeccable-darwin-x64",
@@ -357,16 +358,24 @@ describe("synced upstream skill trees", () => {
 					"create-spec",
 					"how",
 					"impeccable",
-					"prompt-engineer",
+					"no-comments",
 					"research-codebase",
 					"show-me",
 					"skill-creator",
 					"teach",
-					"unslop",
 					"why",
 					"workflow",
 				]) {
 					assert.ok(names.has(name), `missing builtin skill: ${name}`);
+				}
+				assert.equal(names.has("prompt-engineer"), false, "prompt-engineer skill must be removed");
+				assert.equal(names.has("unslop"), false, "unslop skill must be removed");
+				for (const skill of loader.getSkills().skills) {
+					assert.equal(
+						skill.disableModelInvocation,
+						false,
+						`bundled skill ${skill.name} must be invokable by the model`,
+					);
 				}
 			} finally {
 				rmSync(agentDir, { recursive: true, force: true });
@@ -407,7 +416,7 @@ describe("synced upstream skill trees", () => {
 			"scripts/live-browser-ignores.js",
 			"scripts/modern-screenshot.umd.js",
 		]);
-		assert.match(readFileSync(join(subagentSkills, "impeccable/SKILL.md"), "utf8"), /^version: 4\.11\.1\r?$/m);
+		assert.match(readFileSync(join(subagentSkills, "impeccable/SKILL.md"), "utf8"), /^version: 4\.12\.0\r?$/m);
 		assert.equal(
 			readFileSync(join(subagentSkills, "impeccable/scripts/VERSION"), "utf8").trim(),
 			IMPECCABLE_ENGINE_VERSION,
@@ -442,7 +451,7 @@ describe("synced upstream skill trees", () => {
 		]);
 	});
 
-	test("ships the exact Impeccable 4.11.1 tree with the pi distribution's launcher paths and modes", () => {
+	test("ships the exact Impeccable 4.12.0 tree with the pi distribution's launcher paths and modes", () => {
 		const skillRoot = join(subagentSkills, "impeccable");
 		assert.deepEqual(collectFiles(skillRoot, [], skillRoot).sort(), [...impeccableTree]);
 		// The `.pi` distribution names the launcher by its pi-native skill path and
@@ -453,8 +462,8 @@ describe("synced upstream skill trees", () => {
 		for (const [key, value] of [
 			["github-repo", "https://github.com/pbakaus/impeccable"],
 			["github-path", ".pi/skills/impeccable"],
-			["github-ref", "refs/tags/skill-v4.11.1"],
-			["github-tree-sha", "3936d8c7fab681cdc1a731047a7c3762d313f33b"],
+			["github-ref", "refs/tags/skill-v4.12.0"],
+			["github-tree-sha", "5b44dca3efd6753e95789aebe8b915716b4a6c32"],
 		] as const) {
 			assert.ok(frontmatter.split("\n").includes(`    ${key}: ${value}`));
 		}
@@ -466,8 +475,8 @@ describe("synced upstream skill trees", () => {
 		// Hash the sorted path and normalized content digest of each file. The
 		// unadapted snapshot comes directly from the tagged upstream tree.
 		for (const [adapted, expected] of [
-			[false, "257bf22d564d291b69eecc7c33e453d084d5c1e11961be91310713d62f23188c"],
-			[true, "c66d21909b8a674d97d8e6f18fdf702300a250cb5f413651a6f38c3e621aba03"],
+			[false, "904ea97a7a99b0d9a69e91822e6bd96853806897fb09546d1acac18dd1533ce4"],
+			[true, "58d57afc734920a5a1760b5ea210fed444802da6e032a25d7ce7f3cde79c6056"],
 		] as const) {
 			const manifest = impeccableTree
 				.filter((path) => impeccableAdaptedPaths.has(path) === adapted)
@@ -539,31 +548,40 @@ describe("synced upstream skill trees", () => {
 		);
 	});
 
-	test("ships the pstack teach, unslop and bro bodies of cursor/plugins main 35a90942", () => {
+	test("ships the pstack teach and bro bodies of cursor/plugins main 35a90942", () => {
 		// Body SHA-256 of cursor/plugins pstack/skills/<name>/SKILL.md at that commit, after the frontmatter. The pstack
-		// skills record the upstream commit in github-tree-sha. how and why are Atomic adaptations and are not pinned here.
-		// teach keeps the sentence upstream dropped when it collapsed `why` into a single pass (#1236): Atomic's `why`
-		// still sweeps every evidence category by default, so teach must still ask it to stay narrow.
+		// skills record the upstream commit in github-tree-sha. how, why and no-comments are Atomic adaptations and are not
+		// pinned here. teach keeps the sentence upstream dropped when it collapsed `why` into a single pass (#1236) and
+		// drops the removed `unslop` skill reference.
 		const teachKeepsWhyNarrow =
 			"Keep `why` narrow by default since its full sweep is slow: put the narrowing in the ask itself (a scoped question, git plus a source or two) so `why` records the skipped categories per its own contract, and widen it only when the reasons are the point.";
 		const pstack: ReadonlyArray<
-			readonly [name: string, bodySha256: string, userInvokedOnly: boolean, adaptation: string | undefined]
+			readonly [name: string, bodySha256: string, adaptations: ReadonlyArray<readonly [string, string]>]
 		> = [
-			["teach", "e8d8607040e6824f0fcd20c168b416b2f835c0611079d22a281b4447c04dc4b6", true, teachKeepsWhyNarrow],
-			["unslop", "4e2c21fbdfcdec160e3249bc433e7bf6d500f9269449bec14dcd8161bb16a563", false, undefined],
-			["bro", "638186a185a29dbaa188e976ab505c0e0e630d83ebc37b0ec83feba342aecb1f", true, undefined],
+			[
+				"teach",
+				"e8d8607040e6824f0fcd20c168b416b2f835c0611079d22a281b4447c04dc4b6",
+				[
+					[` ${teachKeepsWhyNarrow}`, ""],
+					[
+						"Write every response in plain spoken English",
+						"Write every response through the **unslop** skill, in plain spoken English",
+					],
+				],
+			],
+			["bro", "638186a185a29dbaa188e976ab505c0e0e630d83ebc37b0ec83feba342aecb1f", []],
 		];
-		for (const [name, bodySha256, userInvokedOnly, adaptation] of pstack) {
+		for (const [name, bodySha256, adaptations] of pstack) {
 			const skillRoot = join(subagentSkills, name);
 			const { frontmatter, body } = splitFrontmatter(canonicalText(readFileSync(join(skillRoot, "SKILL.md"))));
 			let upstreamBody = body;
-			if (adaptation !== undefined) {
-				assert.ok(body.includes(` ${adaptation}`), `${name} must keep its documented adaptation`);
-				upstreamBody = body.replace(` ${adaptation}`, "");
+			for (const [atomicText, upstreamText] of adaptations) {
+				assert.ok(upstreamBody.includes(atomicText), `${name} must keep its documented adaptation`);
+				upstreamBody = upstreamBody.replace(atomicText, upstreamText);
 			}
 			assert.equal(sha256(upstreamBody.replace(/^\n/u, "")), bodySha256, `${name} body drifted from upstream`);
 			assert.match(frontmatter, new RegExp(`^name: ${name}$`, "mu"));
-			assert.equal(/^disable-model-invocation: true$/mu.test(frontmatter), userInvokedOnly, name);
+			assert.equal(/^disable-model-invocation: true$/mu.test(frontmatter), false, name);
 			for (const [key, value] of [
 				["github-repo", "https://github.com/cursor/plugins"],
 				["github-path", `pstack/skills/${name}`],
@@ -574,11 +592,7 @@ describe("synced upstream skill trees", () => {
 			}
 			assert.deepEqual(collectFiles(skillRoot, [], skillRoot), ["LICENSE.txt", "SKILL.md"]);
 		}
-		// Atomic keeps unslop model-invocable, so its description keeps the phrase upstream dropped with the flag.
-		assert.match(
-			readFileSync(join(subagentSkills, "unslop/SKILL.md"), "utf8"),
-			/^description: Cut AI tells from any writing\. Must always apply\.\r?$/mu,
-		);
+		assert.equal(existsSync(join(subagentSkills, "unslop")), false, "unslop skill must be removed");
 	});
 
 	test("ships the humanlayer/skills show-me body with only its documented opener adaptation", () => {
@@ -606,7 +620,7 @@ describe("synced upstream skill trees", () => {
 			"56419a7c9342221f9840ea11b63b51ad16c39ce2377cb5646b6093fc060384b2",
 			"show-me diverges from upstream beyond its documented opener adaptation",
 		);
-		assert.match(frontmatter, /^disable-model-invocation: true$/mu);
+		assert.equal(/^disable-model-invocation: true$/mu.test(frontmatter), false);
 		for (const [key, value] of [
 			["github-repo", "https://github.com/humanlayer/skills"],
 			["github-path", "plugins/show-me/skills/show-me"],

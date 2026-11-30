@@ -6,6 +6,7 @@ import type { ModelRegistry } from "../../packages/coding-agent/src/core/model-r
 import { generateStructuredOutput } from "../../packages/coding-agent/src/core/structured-output/index.js";
 
 import {
+	chatDecisionModel,
 	decisionChatModel,
 	decisionMessage,
 	decisionRequest,
@@ -181,7 +182,7 @@ test("non-JSON tool arguments take part in repair and usage accounting (#3802)",
 		.mockImplementation(() => messageStream(decisionMessage()));
 	request.modelRegistry.streamSimple = stream;
 
-	const result = await routeModel(request);
+	const result = await routeModel(request, undefined, { model: chatDecisionModel() });
 
 	assert.equal(result.value.route, "review");
 	assert.deepEqual(result.usage, { inputTokens: 40, outputTokens: 20 });
@@ -214,7 +215,7 @@ test("routing rejects a correlated-validation failure with the schema-mismatch p
 	const request = decisionRequest();
 	request.modelRegistry.streamSimple = () => messageStream(decisionMessage({ route: "none" }));
 
-	const message = await messageOf(routeModel(request, () => false));
+	const message = await messageOf(routeModel(request, () => false, { model: chatDecisionModel() }));
 
 	assert.ok(message.startsWith(ISSUE_MESSAGE_PREFIX), message);
 	assert.match(message, /candidates and constraints/);

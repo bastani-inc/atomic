@@ -1,4 +1,11 @@
-import { type CompactorModel, type ModelsRefreshResult, type ModelType, normalizeProviderId } from "@bastani/atomic-ai";
+import {
+	type ClassifierApi,
+	type ClassifierModel,
+	type CompactorModel,
+	type ModelsRefreshResult,
+	type ModelType,
+	normalizeProviderId,
+} from "@bastani/atomic-ai";
 import type { Api, Model } from "@bastani/atomic-ai/compat";
 import type { AgentSession } from "../../core/agent-session.js";
 import { INTERACTIVE_MODEL_REFRESH_TIMEOUT_MS } from "../../core/model-refresh-timeout.ts";
@@ -10,7 +17,7 @@ import type { RpcModelCatalog } from "../rpc/rpc-types.ts";
 /** The host runtime's own auth answers, captured before the first patch replaces them. */
 const localRuntimeAuth = new WeakMap<
 	ModelRuntime,
-	Pick<ModelRuntime, "getProviderAuthStatus" | "getApiKeyLoginProviderMetadata" | "getModelsOfType">
+	Pick<ModelRuntime, "getProviderAuthStatus" | "getApiKeyLoginProviderMetadata" | "getModelsOfType" | "getModelOfType">
 >();
 
 interface ScopeSnapshot {
@@ -30,6 +37,7 @@ export class RemoteModelCatalog {
 	private models: Model<Api>[] = [];
 	private scopedModels: Array<{ model: Model<Api>; thinkingLevel?: AgentSession["thinkingLevel"] }> = [];
 	private compactorModels: CompactorModel[] | undefined;
+	private classifierModels: ClassifierModel<ClassifierApi>[] | undefined;
 	private oauthProviders: NonNullable<RpcModelCatalog["oauthProviders"]> = [];
 	/** Extension providers live only in the engine; the host learns their API-key login and auth status from it. */
 	private apiKeyLoginProviders: RpcModelCatalog["customAuthProviders"] = [];
@@ -66,6 +74,7 @@ export class RemoteModelCatalog {
 	apply(catalog: RpcModelCatalog, scope = this.getScopeSnapshot()): void {
 		this.applyModels(catalog, scope);
 		if (catalog.compactorModels) this.compactorModels = catalog.compactorModels;
+		if (catalog.classifierModels) this.classifierModels = catalog.classifierModels;
 		if (catalog.oauthProviders) this.oauthProviders = catalog.oauthProviders;
 		if (catalog.customAuthProviders) this.apiKeyLoginProviders = catalog.customAuthProviders;
 		if (catalog.providerAuthStatuses) {
@@ -105,6 +114,7 @@ export class RemoteModelCatalog {
 				getProviderAuthStatus: runtime.getProviderAuthStatus.bind(runtime),
 				getApiKeyLoginProviderMetadata: runtime.getApiKeyLoginProviderMetadata.bind(runtime),
 				getModelsOfType: runtime.getModelsOfType.bind(runtime),
+				getModelOfType: runtime.getModelOfType.bind(runtime),
 			};
 			localRuntimeAuth.set(runtime, local);
 		}
@@ -112,6 +122,7 @@ export class RemoteModelCatalog {
 			getProviderAuthStatus: localAuthStatus,
 			getApiKeyLoginProviderMetadata: localApiKeyLoginProviders,
 			getModelsOfType: localModelsOfType,
+			getModelOfType: localModelOfType,
 		} = local;
 		Object.defineProperties(runtime, {
 			refresh: { configurable: true, value: (options = {}) => this.refresh(options) },
@@ -128,10 +139,39 @@ export class RemoteModelCatalog {
 			},
 			getModelsOfType: {
 				configurable: true,
-				value: <T extends ModelType>(type: T) =>
-					type === "compactor" && this.compactorModels !== undefined
-						? ([...this.compactorModels] as ReturnType<ModelRuntime["getModelsOfType"]>)
-						: localModelsOfType(type),
+				value: <T extends ModelType>(type: T, providerId?: string) => {
+					const filterProvider = providerId !== undefined ? normalizeProviderId(providerId) : undefined;
+					if (type === "compactor" && this.compactorModels !== undefined) {
+						const list = filterProvider
+							? this.compactorModels.filter((model) => normalizeProviderId(model.provider) === filterProvider)
+							: [...this.compactorModels];
+						return list as ReturnType<ModelRuntime["getModelsOfType"]>;
+					}
+					if (type === "classifier" && this.classifierModels !== undefined) {
+						const list = filterProvider
+							? this.classifierModels.filter((model) => normalizeProviderId(model.provider) === filterProvider)
+							: [...this.classifierModels];
+						return list as ReturnType<ModelRuntime["getModelsOfType"]>;
+					}
+					return localModelsOfType(type, providerId);
+				},
+			},
+			getModelOfType: {
+				configurable: true,
+				value: <T extends ModelType>(type: T, providerId: string, modelId: string) => {
+					const normalized = normalizeProviderId(providerId);
+					if (type === "compactor" && this.compactorModels !== undefined) {
+						return this.compactorModels.find(
+							(model) => normalizeProviderId(model.provider) === normalized && model.id === modelId,
+						) as ReturnType<ModelRuntime["getModelOfType"]>;
+					}
+					if (type === "classifier" && this.classifierModels !== undefined) {
+						return this.classifierModels.find(
+							(model) => normalizeProviderId(model.provider) === normalized && model.id === modelId,
+						) as ReturnType<ModelRuntime["getModelOfType"]>;
+					}
+					return localModelOfType(type, providerId, modelId);
+				},
 			},
 			getProviderAuthStatus: {
 				configurable: true,

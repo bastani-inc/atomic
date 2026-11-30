@@ -1608,3 +1608,99 @@ test("hardens Z.AI distinct tuples, marked envelopes without code, Kimi formatte
 		},
 	);
 });
+
+test("Copilot quota parsing handles overage, guards Infinity overflow, falls back on empty remaining, and parses Copilot Free quotas", async () => {
+	let step = 0;
+	await fakeUsageServer(
+		(_request, response) => {
+			step++;
+			if (step === 1) {
+				response.end(
+					JSON.stringify({
+						quota_snapshots: {
+							premium_interactions: { percent_remaining: -12.5 },
+							chat: { entitlement: 300, remaining: -30 },
+							completions: { unlimited: true },
+						},
+						quota_reset_date_utc: "2030-06-01T00:00:00Z",
+					}),
+				);
+			} else if (step === 2) {
+				response.end(
+					JSON.stringify({
+						quota_snapshots: {
+							premium_interactions: { entitlement: 1e308, remaining: -1e308 },
+							chat: { percent_remaining: -Number.MAX_VALUE },
+							completions: { entitlement: 50, remaining: "", quota_remaining: 25 },
+						},
+					}),
+				);
+			} else if (step === 3) {
+				response.end(
+					JSON.stringify({
+						limited_user_quotas: { chat: 40, completions: 1500 },
+						monthly_quotas: { chat: 50, completions: 2000 },
+						limited_user_reset_date: "2030-07-01",
+					}),
+				);
+			} else {
+				response.end(
+					JSON.stringify({
+						quota_snapshots: {
+							premium_interactions: { unlimited: true },
+							chat: { unlimited: true },
+							completions: { unlimited: true },
+						},
+					}),
+				);
+			}
+		},
+		async (fetcher) => {
+			const overage = await fetchSubscriptionUsage("copilot", "tok", undefined, AbortSignal.timeout(5_000), fetcher);
+			assert(overage.status === "ready");
+			assert.deepEqual(
+				overage.windows.map((w) => [w.label, w.usedPercent]),
+				[
+					["Premium requests", 112.5],
+					["Chat", 110],
+				],
+			);
+			assert.deepEqual(overage.unlimitedWindows, ["Completions"]);
+
+			const guarded = await fetchSubscriptionUsage("copilot", "tok", undefined, AbortSignal.timeout(5_000), fetcher);
+			assert(guarded.status === "ready");
+			assert.deepEqual(
+				guarded.windows.map((w) => [w.label, w.usedPercent]),
+				[["Completions", 50]],
+			);
+			assert.ok(guarded.windows.every((w) => Number.isFinite(w.usedPercent)));
+
+			const freePlan = await fetchSubscriptionUsage(
+				"copilot",
+				"tok",
+				undefined,
+				AbortSignal.timeout(5_000),
+				fetcher,
+			);
+			assert(freePlan.status === "ready");
+			assert.deepEqual(
+				freePlan.windows.map((w) => [w.label, w.usedPercent]),
+				[
+					["Chat", 20],
+					["Completions", 25],
+				],
+			);
+
+			const allUnlimited = await fetchSubscriptionUsage(
+				"copilot",
+				"tok",
+				undefined,
+				AbortSignal.timeout(5_000),
+				fetcher,
+			);
+			assert(allUnlimited.status === "ready");
+			assert.deepEqual(allUnlimited.windows, []);
+			assert.deepEqual(allUnlimited.unlimitedWindows, ["Premium requests", "Chat", "Completions"]);
+		},
+	);
+});
