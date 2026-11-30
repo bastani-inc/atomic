@@ -29,7 +29,7 @@ tokio.workspace = true
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
 	"Wdk_Foundation",
 	"Wdk_Storage_FileSystem",
 	"Wdk_System_Threading",
@@ -55,7 +55,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
 	"Win32_System_Diagnostics_ToolHelp",
 	"Win32_UI_Shell",
 	"Win32_UI_WindowsAndMessaging",

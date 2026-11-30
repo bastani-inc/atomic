@@ -253,7 +253,7 @@ fn delete_pending_is_contention_until_its_last_handle_closes_5317() {
 		.access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
 		.open(&path)
 		.unwrap();
-	let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+	let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
 	assert_ne!(
 		unsafe {
 			SetFileInformationByHandle(
@@ -277,7 +277,7 @@ fn delete_pending_is_contention_until_its_last_handle_closes_5317() {
 		},
 		0
 	);
-	assert!(information.DeletePending, "the fixture holds a genuinely delete-pending file");
+	assert!(information.DeletePending != 0, "the fixture holds a genuinely delete-pending file");
 	let exclusive = try_advisory_lock(path.to_string_lossy().into_owned(), 0);
 	let shared = try_shared_advisory_lock(path.to_string_lossy().into_owned(), 0);
 	let waiting_path = path.clone();
