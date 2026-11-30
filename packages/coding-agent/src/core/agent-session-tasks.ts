@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { hasToolDetachment, waitsOnDetachedResults } from "./agent-session-detached-tools.ts";
+import {
+	blocksTransientNoticeForDetachment,
+	hasToolDetachment,
+	waitsOnDetachedResults,
+} from "./agent-session-detached-tools.ts";
 import { pendingCustomMessageSaved } from "./agent-session-message-queue.ts";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
 import { hasUnreadProtectedCustomMessage } from "./agent-session-persistent-custom-messages.ts";
@@ -9,6 +13,7 @@ import { sessionGenerationClosing } from "./session-lifecycle-work.ts";
 import { AgentTaskHost } from "./tasks/agent-adapter.js";
 import {
 	type ChildTaskCompletionRoute,
+	childHeartbeatTarget,
 	deliverToLaunchingSession,
 	forgetChildDelivery,
 	type TaskCompletionMessage,
@@ -223,6 +228,7 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 				throw new Error("Task owner is closed");
 			});
 		},
+		targetForSession: (launchedBy) => childHeartbeatTarget(host, launchedBy),
 	};
 	const binding = {
 		resourceAdmission: this._resourceAdmission,
@@ -315,12 +321,33 @@ export function _getCommandTaskOwner(this: AgentSession): SupervisedCommandOwner
 	if (!isSubagentChildSession(this))
 		return waitingUntilSettled(this.getAgentTaskHost().ownerBinding, hasToolDetachment(this));
 	if (!this._parentCommandTaskOwner || this._disposed) return undefined;
+	const canAcceptHeartbeat = () =>
+		!this._disposed &&
+		!this._queuedMessagesPaused &&
+		!blocksTransientNoticeForDetachment(this, isShellWaitTool) &&
+		this._subagentPolicy?.messageAdmission?.isOpen() === true;
 	const route: ChildTaskCompletionRoute = {
 		isOpen: () => !this._disposed && this._subagentPolicy?.messageAdmission?.isOpen() === true,
 		deliver: async (message) => {
 			const admission = this._subagentPolicy?.messageAdmission;
 			if (!admission) throw new Error("Subagent execution cannot accept messages");
 			await admission.run(() => this.sendCustomMessage(message, { triggerTurn: true, persistWhenStreaming: true }));
+		},
+		heartbeat: {
+			isAvailable: canAcceptHeartbeat,
+			hasUnreadHeartbeat: () => hasUnreadProtectedCustomMessage(this, TASK_HEARTBEAT_MESSAGE_TYPE),
+			deliver: async (message) => {
+				const admission = this._subagentPolicy?.messageAdmission;
+				if (!admission || !canAcceptHeartbeat()) return;
+				await admission.run(() => {
+					if (!canAcceptHeartbeat()) return Promise.resolve();
+					return this.sendCustomMessage(message, {
+						triggerTurn: true,
+						deliverAs: "steer",
+						persistWhenStreaming: true,
+					});
+				});
+			},
 		},
 	};
 	return waitingUntilSettled(
@@ -344,6 +371,10 @@ export function bindChildTaskNotices(session: AgentSession): void {
 }
 
 type TaskWait = NonNullable<SupervisedCommandOwner["waitForTask"]>;
+
+function isShellWaitTool(toolName: string): boolean {
+	return toolName === "bash" || toolName === "powershell";
+}
 
 /** Wait for `taskId` to settle, through the yields of the owner's default budget. Takes no session: it outlives its run. */
 async function waitUntilTaskSettles(

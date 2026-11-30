@@ -1,6 +1,7 @@
 import type { SupervisedCommandOwner } from "../tools/bash-pty-native.js";
 import type { AgentTaskHost } from "./agent-adapter.js";
 import type { TaskId, YieldReason } from "./contracts.js";
+import type { TaskHeartbeatMessage, TaskHeartbeatTarget } from "./heartbeat.js";
 import { type TaskSupervisor, taskTranscriptSource, type WaitLease } from "./supervisor.js";
 
 export type TaskCompletionMessage = {
@@ -10,10 +11,19 @@ export type TaskCompletionMessage = {
 	display: true;
 };
 
+/** Live heartbeat sink for the child that launched a shell task, while that child actively accepts turns. */
+export interface ChildTaskHeartbeatRoute {
+	isAvailable(): boolean;
+	hasUnreadHeartbeat(): boolean;
+	deliver(message: TaskHeartbeatMessage): Promise<void>;
+}
+
 /** Live delivery into the child that launched a shell task, while that child still runs. */
 export interface ChildTaskCompletionRoute {
 	isOpen(): boolean;
 	deliver(message: TaskCompletionMessage): Promise<void>;
+	/** Live heartbeat sink while the child session is actively running; omitted for released routes. */
+	heartbeat?: ChildTaskHeartbeatRoute;
 }
 
 /**
@@ -109,6 +119,23 @@ class ChildCommandTaskRoutes {
 
 	launchedByChild(taskId: TaskId, childId: string): boolean {
 		return this.launchedBy.get(taskId) === childId;
+	}
+
+	private liveHeartbeatRoute(childId: string): ChildTaskHeartbeatRoute | undefined {
+		const route = this.routes.get(childId);
+		if (route === undefined || this.releasedRoutes.has(route) || !route.isOpen()) return undefined;
+		const heartbeat = route.heartbeat;
+		return heartbeat?.isAvailable() ? heartbeat : undefined;
+	}
+
+	heartbeatTarget(childId: string): TaskHeartbeatTarget | undefined {
+		if (this.liveHeartbeatRoute(childId) === undefined) return undefined;
+		return {
+			hasUnreadHeartbeat: () => this.liveHeartbeatRoute(childId)?.hasUnreadHeartbeat() === true,
+			deliver: async (message) => {
+				await this.liveHeartbeatRoute(childId)?.deliver(message);
+			},
+		};
 	}
 
 	/**
@@ -207,6 +234,11 @@ export function deliverToLaunchingSession(
 	return routesFor(host).deliver(childId, typeof taskIds === "string" ? [taskIds] : taskIds, message);
 }
 
+/** Live heartbeat target for the child session `childId`, or undefined when paused, released, closed, or absent. */
+export function childHeartbeatTarget(host: AgentTaskHost, childId: string): TaskHeartbeatTarget | undefined {
+	return routesByHost.get(host)?.heartbeatTarget(childId);
+}
+
 /** How many children have a completion route in this host's owner. */
 export function childCommandRouteCount(host: AgentTaskHost): number {
 	return routesByHost.get(host)?.routeCount ?? 0;
@@ -256,11 +288,18 @@ export function createChildCommandTaskOwner(
 	const dropRoute = (childId: string): void => {
 		const host = boundHosts.get(childId);
 		boundHosts.delete(childId);
-		if (host !== undefined) routesByHost.get(host)?.unbind(childId);
+		if (host !== undefined) {
+			routesByHost.get(host)?.unbind(childId);
+			host.clearSessionHeartbeatState(childId);
+		}
 	};
 	return {
 		unbind: dropRoute,
-		routeReleased: (childId, route) => routesFor(resolveHost()).routeReleased(childId, route),
+		routeReleased: (childId, route) => {
+			const host = resolveHost();
+			host.clearSessionHeartbeatState(childId);
+			return routesFor(host).routeReleased(childId, route);
+		},
 		hasOpenHost: () => peekHost() !== undefined,
 		bind(childId, route, waits) {
 			const host = resolveHost();

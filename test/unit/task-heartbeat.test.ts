@@ -518,3 +518,400 @@ test.runIf(process.platform !== "win32")(
 		await target.host.waitForTask(taskId);
 	},
 );
+
+type ChildSink = {
+	available: boolean;
+	unread: boolean;
+	delivered: TaskHeartbeatMessage[];
+	onDeliver?: (message: TaskHeartbeatMessage) => Promise<void> | void;
+};
+
+type MultiSessionHarness = Harness & {
+	children: Map<string, ChildSink>;
+	child(id: string, initial?: Partial<Pick<ChildSink, "available" | "unread">>): ChildSink;
+};
+
+function multiSessionHarness(intervalMs = DEFAULT_TASK_HEARTBEAT_MS): MultiSessionHarness {
+	const host = new AgentTaskHost({ scope: { kind: "session", sessionId: randomUUID() }, authorizeLaunch() {} });
+	const clock = new ManualClock();
+	const delivered: TaskHeartbeatMessage[] = [];
+	const children = new Map<string, ChildSink>();
+	const child = (id: string, initial: Partial<Pick<ChildSink, "available" | "unread">> = {}): ChildSink => {
+		const sink: ChildSink = {
+			available: initial.available ?? true,
+			unread: initial.unread ?? false,
+			delivered: [],
+		};
+		children.set(id, sink);
+		return sink;
+	};
+	const delivery: TaskHeartbeatDelivery & { unread: boolean; intervalMs: number; observed: number } = {
+		unread: false,
+		intervalMs,
+		observed: 0,
+		defaultIntervalMs() {
+			this.observed++;
+			return this.intervalMs;
+		},
+		hasUnreadHeartbeat() {
+			return this.unread;
+		},
+		async deliver(message: TaskHeartbeatMessage) {
+			delivered.push(message);
+		},
+		targetForSession(launchedBy: string) {
+			const sink = children.get(launchedBy);
+			if (!sink?.available) return undefined;
+			return {
+				hasUnreadHeartbeat: () => sink.unread,
+				deliver: async (message: TaskHeartbeatMessage) => {
+					await sink.onDeliver?.(message);
+					sink.delivered.push(message);
+				},
+			};
+		},
+	};
+	const { supervisor, owner } = host.ownerBinding;
+	const monitor = new TaskHeartbeatMonitor({ supervisor, owner, delivery: () => delivery, clock });
+	monitor.start();
+	const created: MultiSessionHarness = { host, clock, delivered, delivery, monitor, releases: [], children, child };
+	harnesses.push(created);
+	return created;
+}
+
+async function startShell(
+	target: Harness,
+	options: { launchedBy?: string; heartbeatMs?: number; command?: string } = {},
+): Promise<{ taskId: TaskId; finish: () => Promise<void> }> {
+	const observedBefore = target.delivery.observed;
+	const readsBefore = target.clock.reads;
+	const launched = await executeSupervisedCommand(
+		options.command ?? "read value",
+		process.cwd(),
+		{
+			taskOwner: {
+				...target.host.ownerBinding,
+				...(options.launchedBy === undefined ? {} : { launchedBy: options.launchedBy }),
+			},
+			onData() {},
+			wait: { kind: "background" },
+			timeout: 120,
+			...(options.heartbeatMs === undefined ? {} : { heartbeatMs: options.heartbeatMs }),
+		},
+		false,
+	);
+	assert.equal(launched.observation?.kind, "yielded");
+	const taskId = launched.observation.taskId;
+	if (options.heartbeatMs === undefined)
+		await vi.waitFor(() => assert.ok(target.delivery.observed > observedBefore, "monitor saw the shell running"), {
+			timeout: 5000,
+		});
+	else
+		await vi.waitFor(
+			() => {
+				assert.equal(target.host.taskRecords(new Set([taskId]))[0]?.execution.kind, "running");
+				assert.ok(target.clock.reads > readsBefore, "monitor reconciled the shell");
+			},
+			{ timeout: 5000 },
+		);
+	return {
+		taskId,
+		finish: async () => {
+			const lease = target.host.resolveTask(taskId);
+			if (!lease.ok) return;
+			const input = target.host.ownerBinding.supervisor.taskStdin(lease.value);
+			if (input.ok) {
+				await target.host.ownerBinding.supervisor.writeTaskInput(input.value, randomUUID() as OperationId, {
+					kind: "bytes",
+					bytes: Buffer.from("done\n"),
+				});
+			}
+			await target.host.waitForTask(taskId);
+		},
+	};
+}
+
+async function advanceWithShells(target: Harness, ms: number): Promise<void> {
+	let remaining = ms;
+	while (remaining > 0) {
+		const step = Math.min(remaining, 15_000);
+		await target.clock.advance(step);
+		remaining -= step;
+		await vi.waitFor(() => assert.ok(target.clock.pending >= 1, "monitor re-armed after shell check"), {
+			timeout: 5000,
+		});
+	}
+}
+
+test.runIf(process.platform !== "win32")(
+	"routes subagent-launched shell heartbeats to their launching session without coalescing across sessions (#6918)",
+	async () => {
+		const target = multiSessionHarness(MINUTE);
+		const childA = target.child("child-a");
+		const childB = target.child("child-b");
+
+		const ownerAgent = await startAgent(target, { task: "Main's subagent" });
+		const ownerShell = await startShell(target);
+		const childAShell1 = await startShell(target, { launchedBy: "child-a" });
+		const childBShell = await startShell(target, { launchedBy: "child-b" });
+		await advanceWithShells(target, 5_000);
+		const childAShell2 = await startShell(target, { launchedBy: "child-a" });
+
+		await advanceWithShells(target, MINUTE - 5_000);
+		await vi.waitFor(
+			() => {
+				assert.equal(target.delivered.length, 1);
+				assert.equal(childA.delivered.length, 1);
+				assert.equal(childB.delivered.length, 1);
+			},
+			{ timeout: 5000 },
+		);
+		assert.deepEqual(
+			new Set(target.delivered[0]?.details.tasks.map((task) => task.taskId)),
+			new Set([ownerAgent.taskId, ownerShell.taskId]),
+			"main receives only its own shell and subagent tasks",
+		);
+		assert.deepEqual(
+			new Set(childA.delivered[0]?.details.tasks.map((task) => task.taskId)),
+			new Set([childAShell1.taskId, childAShell2.taskId]),
+			"child-a coalesces only its own shells",
+		);
+		assert.deepEqual(
+			childB.delivered[0]?.details.tasks.map((task) => task.taskId),
+			[childBShell.taskId],
+			"child-b receives only its own shell",
+		);
+
+		await ownerAgent.finish();
+		await ownerShell.finish();
+		await childAShell1.finish();
+		await childAShell2.finish();
+		await childBShell.finish();
+	},
+);
+
+test.runIf(process.platform !== "win32")(
+	"tracks unread-heartbeat backpressure and 30s rechecks independently per destination session (#6918)",
+	async () => {
+		const target = multiSessionHarness(MINUTE);
+		const childA = target.child("child-a", { unread: true });
+		const childB = target.child("child-b", { unread: false });
+
+		const childAShell = await startShell(target, { launchedBy: "child-a" });
+		await advanceWithShells(target, 10_000);
+		const ownerShell = await startShell(target);
+		await advanceWithShells(target, 5_000);
+		const childBShell = await startShell(target, { launchedBy: "child-b" });
+
+		// At t = 1m: child-a is due but unread -> enters its own 30s recheck window.
+		await advanceWithShells(target, 45_000);
+		assert.equal(childA.delivered.length, 0, "child-a waits while its previous heartbeat is unread");
+		assert.equal(target.delivered.length, 0, "main receives nothing for child-a");
+		assert.equal(childB.delivered.length, 0);
+
+		// At t = 1m + 10s: main's shell comes due before child-a's 30s recheck and must not be blocked.
+		await advanceWithShells(target, 10_000);
+		await vi.waitFor(() => assert.equal(target.delivered.length, 1), { timeout: 5000 });
+		assert.deepEqual(
+			target.delivered[0]?.details.tasks.map((task) => task.taskId),
+			[ownerShell.taskId],
+		);
+		assert.equal(childA.delivered.length, 0);
+
+		// At t = 1m + 15s: child-b's shell comes due and must not be blocked by child-a or main.
+		target.delivery.unread = true;
+		await advanceWithShells(target, 5_000);
+		await vi.waitFor(() => assert.equal(childB.delivered.length, 1), { timeout: 5000 });
+		assert.deepEqual(
+			childB.delivered[0]?.details.tasks.map((task) => task.taskId),
+			[childBShell.taskId],
+		);
+
+		// At t = 1m + 30s: child-a reads its notice and receives its owed heartbeat while main stays blocked.
+		childA.unread = false;
+		await advanceWithShells(target, 15_000);
+		await vi.waitFor(() => assert.equal(childA.delivered.length, 1), { timeout: 5000 });
+		assert.deepEqual(
+			childA.delivered[0]?.details.tasks.map((task) => task.taskId),
+			[childAShell.taskId],
+		);
+
+		// At t = 2m + 15s: main stays blocked by its own unread flag while child-b keeps beating.
+		await advanceWithShells(target, 45_000);
+		assert.equal(target.delivered.length, 1, "main's unread backpressure still holds main's own heartbeats");
+		await vi.waitFor(() => assert.equal(childB.delivered.length, 2), { timeout: 5000 });
+
+		await childAShell.finish();
+		await ownerShell.finish();
+		await childBShell.finish();
+	},
+);
+
+test.runIf(process.platform !== "win32")(
+	"drops transient heartbeats for unavailable launching sessions without falling back to main or replaying (#6918)",
+	async () => {
+		const target = multiSessionHarness(MINUTE);
+		const childA = target.child("child-a", { available: false });
+		const shellA = await startShell(target, { launchedBy: "child-a" });
+		const shellUnknown = await startShell(target, { launchedBy: "missing-child" });
+
+		await advanceWithShells(target, 3 * MINUTE);
+		assert.equal(childA.delivered.length, 0, "unavailable child receives no heartbeat");
+		assert.equal(target.delivered.length, 0, "unavailable child heartbeats never fall back to main");
+
+		// Resuming mid-interval must not replay missed boundaries; only the next boundary delivers.
+		childA.available = true;
+		await advanceWithShells(target, 10_000);
+		assert.equal(childA.delivered.length, 0, "no stale backlog delivered on resume");
+		await advanceWithShells(target, 50_000);
+		await vi.waitFor(() => assert.equal(childA.delivered.length, 1), { timeout: 5000 });
+		assert.deepEqual(
+			childA.delivered[0]?.details.tasks.map((task) => task.taskId),
+			[shellA.taskId],
+		);
+		assert.equal(target.delivered.length, 0, "missing-child still never falls back to main");
+
+		// Legacy delivery binding without targetForSession must also never route launchedBy tasks to main.
+		const legacy = harness(MINUTE);
+		const legacyChildShell = await startShell(legacy, { launchedBy: "child-legacy" });
+		await advanceWithShells(legacy, 2 * MINUTE);
+		assert.equal(legacy.delivered.length, 0, "a delivery without targetForSession never falls back to main");
+
+		await shellA.finish();
+		await shellUnknown.finish();
+		await legacyChildShell.finish();
+	},
+);
+
+test.runIf(process.platform !== "win32")(
+	"cleans up per-session backpressure state when a session's tasks settle or the session closes (#6918)",
+	async () => {
+		const target = multiSessionHarness(MINUTE);
+		const childA = target.child("child-a", { unread: true });
+		const childB = target.child("child-b", { unread: true });
+
+		const shellA = await startShell(target, { launchedBy: "child-a" });
+		await advanceWithShells(target, MINUTE);
+		assert.equal(childA.delivered.length, 0, "child-a is backpressured with a 30s recheck timer");
+		assert.equal(target.delivered.length, 0, "main receives nothing for child-a");
+		assert.ok(target.clock.pending >= 1);
+
+		// Case A: child-a's only shell settles -> monitor clears child-a's recheck state and leaves no timer.
+		await shellA.finish();
+		await vi.waitFor(() => assert.equal(target.clock.pending, 0, "no lingering recheck timer after task settles"), {
+			timeout: 5000,
+		});
+
+		// Case B: child-b is backpressured while its shell keeps running, then child-b closes (clearSessionState).
+		const shellB = await startShell(target, { launchedBy: "child-b" });
+		await advanceWithShells(target, MINUTE);
+		assert.equal(childB.delivered.length, 0, "child-b is owed and backpressured");
+
+		target.monitor.clearSessionState("child-b");
+		childB.unread = false;
+		// Advancing past the old 30s recheck must not fire the dropped owed heartbeat.
+		await advanceWithShells(target, 35_000);
+		assert.equal(childB.delivered.length, 0, "closing child-b cleared its owed recheck state");
+		assert.equal(target.delivered.length, 0);
+
+		// At the next full cadence boundary (1m after the dropped boundary), resumed child-b delivers cleanly.
+		await advanceWithShells(target, 25_000);
+		await vi.waitFor(() => assert.equal(childB.delivered.length, 1), { timeout: 5000 });
+		assert.deepEqual(
+			childB.delivered[0]?.details.tasks.map((task) => task.taskId),
+			[shellB.taskId],
+		);
+		await shellB.finish();
+	},
+);
+
+test.runIf(process.platform !== "win32")(
+	"isolates a failing destination delivery so sibling sessions still receive heartbeats in the same tick (#6918)",
+	async () => {
+		const target = multiSessionHarness(MINUTE);
+		const childA = target.child("child-a");
+		const childB = target.child("child-b");
+		childA.onDeliver = () => {
+			throw new Error("child-a closed mid-delivery");
+		};
+
+		const shellA = await startShell(target, { launchedBy: "child-a" });
+		const shellB = await startShell(target, { launchedBy: "child-b" });
+		const ownerShell = await startShell(target);
+
+		await advanceWithShells(target, MINUTE);
+		await vi.waitFor(
+			() => {
+				assert.equal(childB.delivered.length, 1, "child-b still receives its heartbeat despite child-a throwing");
+				assert.equal(target.delivered.length, 1, "main still receives its own heartbeat");
+			},
+			{ timeout: 5000 },
+		);
+		assert.equal(childA.delivered.length, 0);
+		assert.deepEqual(
+			childB.delivered[0]?.details.tasks.map((task) => task.taskId),
+			[shellB.taskId],
+		);
+		assert.deepEqual(
+			target.delivered[0]?.details.tasks.map((task) => task.taskId),
+			[ownerShell.taskId],
+		);
+
+		await shellA.finish();
+		await shellB.finish();
+		await ownerShell.finish();
+	},
+);
+
+test.runIf(process.platform !== "win32")(
+	"drops a heartbeat when the launching session becomes unavailable mid-describe without affecting sibling sessions (#6918)",
+	async () => {
+		const target = multiSessionHarness(MINUTE);
+		const childA = target.child("child-a");
+		const childB = target.child("child-b");
+		const shellA = await startShell(target, { launchedBy: "child-a" });
+		const shellB = await startShell(target, { launchedBy: "child-b" });
+
+		// Hold readTaskOutput during describe() for shellA at t = 1m, then flip child-a unavailable mid-describe.
+		const describeStarted = deferred<void>();
+		const resumeDescribe = deferred<void>();
+		const { supervisor } = target.host.ownerBinding;
+		const originalRead = supervisor.readTaskOutput.bind(supervisor);
+		let intercepting = false;
+		let intercepted = false;
+		const readSpy = vi.spyOn(supervisor, "readTaskOutput").mockImplementation(async (lease, range) => {
+			if (intercepting && !intercepted && supervisor.taskReference(lease).taskId === shellA.taskId) {
+				intercepted = true;
+				describeStarted.resolve();
+				await resumeDescribe.promise;
+			}
+			return originalRead(lease, range);
+		});
+		try {
+			// Advance through the 30s shell sample first, then arm the describe() interception before t = 1m.
+			await advanceWithShells(target, 45_000);
+			intercepting = true;
+			const advancing = target.clock.advance(15_000);
+			await describeStarted.promise;
+			// Child pauses/unbinds/releases while its heartbeat is mid-describe.
+			childA.available = false;
+			target.monitor.clearSessionState("child-a");
+			resumeDescribe.resolve();
+			await advancing;
+			await vi.waitFor(() => assert.equal(childB.delivered.length, 1), { timeout: 5000 });
+		} finally {
+			readSpy.mockRestore();
+		}
+
+		assert.equal(childA.delivered.length, 0, "mid-describe unavailability drops child-a's heartbeat");
+		assert.equal(target.delivered.length, 0, "dropped mid-describe heartbeat never falls back to main");
+		assert.deepEqual(
+			childB.delivered[0]?.details.tasks.map((task) => task.taskId),
+			[shellB.taskId],
+			"sibling session still receives its heartbeat in the same tick",
+		);
+
+		await shellA.finish();
+		await shellB.finish();
+	},
+);

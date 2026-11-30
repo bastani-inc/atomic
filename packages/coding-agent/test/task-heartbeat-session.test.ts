@@ -1,17 +1,38 @@
 import assert from "node:assert/strict";
-import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+	type FauxResponseStep,
+	fauxAssistantMessage,
+	fauxToolCall,
+	registerFauxProvider,
+} from "@bastani/atomic-ai/compat";
+import { Type } from "typebox";
 import { afterEach, test, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.js";
+import { AuthStorage } from "../src/core/auth-storage.js";
+import type { SubagentChildPolicy, ToolDefinition } from "../src/core/extensions/index.js";
+import { ModelRuntime } from "../src/core/model-runtime.js";
+import { InMemoryCodingAgentModelsStore } from "../src/core/models-store.js";
+import { createAgentSession } from "../src/core/sdk.js";
+import { SessionManager } from "../src/core/session-manager.js";
+import { SettingsManager } from "../src/core/settings-manager.js";
+import { TASK_COMPLETION_MESSAGE_TYPE } from "../src/core/tasks/completion.js";
 import type { OperationId, TaskId } from "../src/core/tasks/contracts.js";
 import type { TaskHeartbeatDetails } from "../src/core/tasks/heartbeat.js";
 import type { BashToolDetails } from "../src/core/tools/bash.js";
+import { linkSharedTranspileCache } from "./helpers/shared-transpile-cache.js";
 import { createHarness, type Harness } from "./suite/harness.js";
+import { createTestResourceLoader } from "./utilities.js";
 
 const MINUTE = 60_000;
 const harnesses: Harness[] = [];
+const cleanups: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
 	vi.useRealTimers();
+	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 	for (const harness of harnesses.splice(0)) {
 		await harness.session.closeSessionTasks();
 		harness.cleanup();
@@ -188,5 +209,463 @@ test.runIf(process.platform !== "win32")(
 		assert.equal(taskRecord(session, taskId)?.execution.kind, "running");
 		assert.equal(heartbeatCards(session).length, 1);
 		await release(session, taskId);
+	},
+);
+
+async function createParentAndChildFactory(
+	settings: { heartbeatMs?: number; heartbeatWakesIdleSession?: boolean } = {},
+) {
+	const root = mkdtempSync(join(tmpdir(), "atomic-heartbeat-child-"));
+	linkSharedTranspileCache(root);
+	cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+
+	const parentFaux = registerFauxProvider();
+	const childFaux = registerFauxProvider();
+	parentFaux.setResponses([]);
+	childFaux.setResponses([]);
+	cleanups.push(() => parentFaux.unregister());
+	cleanups.push(() => childFaux.unregister());
+
+	const makeRuntime = async (faux: ReturnType<typeof registerFauxProvider>) => {
+		const model = faux.getModel();
+		const authStorage = AuthStorage.inMemory();
+		await authStorage.modify(model.provider, async () => ({ type: "api_key", key: "faux-key" }));
+		const modelRuntime = await ModelRuntime.create({
+			credentials: authStorage,
+			modelsPath: null,
+			modelsStore: new InMemoryCodingAgentModelsStore(),
+		});
+		modelRuntime.registerProvider(model.provider, {
+			baseUrl: model.baseUrl,
+			apiKey: "faux-key",
+			api: faux.api,
+			models: faux.models.map((registeredModel) => ({
+				id: registeredModel.id,
+				name: registeredModel.name,
+				api: registeredModel.api,
+				reasoning: registeredModel.reasoning,
+				input: registeredModel.input,
+				inputLimits: registeredModel.inputLimits,
+				cost: registeredModel.cost,
+				contextWindow: registeredModel.contextWindow,
+				maxTokens: registeredModel.maxTokens,
+				baseUrl: registeredModel.baseUrl,
+			})),
+		});
+		return { model, modelRuntime };
+	};
+
+	const parentModel = await makeRuntime(parentFaux);
+	const childModel = await makeRuntime(childFaux);
+
+	const { session: parent } = await createAgentSession({
+		cwd: root,
+		agentDir: root,
+		model: parentModel.model,
+		modelRuntime: parentModel.modelRuntime,
+		sessionManager: SessionManager.inMemory(root),
+		settingsManager: SettingsManager.inMemory({ tasks: settings }),
+		resourceLoader: createTestResourceLoader(),
+		tools: ["bash", "kill"],
+		builtins: { subagents: false, mcp: false, intercom: false, "web-access": false },
+	});
+	cleanups.push(async () => {
+		await parent.closeSessionTasks();
+		await parent.dispose();
+	});
+
+	const spawnChild = async (
+		options: { sessionManager?: SessionManager; customTools?: ToolDefinition[]; responses?: FauxResponseStep[] } = {},
+	) => {
+		if (options.responses) childFaux.setResponses(options.responses);
+		const executionEnded = new AbortController();
+		const inherited = parent.extensionRunner.createContext().getChildSessionOptions!({ cwd: root });
+		const policy: SubagentChildPolicy = {
+			depth: 1,
+			managementActions: "restricted",
+			fanoutAuthorized: false,
+			inheritProjectContext: false,
+			inheritSkills: false,
+			executionEnded: executionEnded.signal,
+		};
+		const { session: child } = await createAgentSession({
+			...inherited,
+			model: childModel.model,
+			modelRuntime: childModel.modelRuntime,
+			sessionManager: options.sessionManager ?? SessionManager.inMemory(root),
+			settingsManager: SettingsManager.inMemory({ tasks: settings }),
+			resourceLoader: createTestResourceLoader(),
+			tools: ["bash", "kill", ...(options.customTools?.map((tool) => tool.name) ?? [])],
+			customTools: options.customTools,
+			builtins: { subagents: false, mcp: false, intercom: false, "web-access": false },
+			subagentPolicy: policy,
+		});
+		cleanups.push(async () => {
+			if (!executionEnded.signal.aborted) executionEnded.abort();
+			await child.closeSessionTasks();
+			await child.dispose();
+		});
+		return {
+			child,
+			endExecution: () => executionEnded.abort(),
+		};
+	};
+
+	return { parent, parentFaux, childFaux, spawnChild };
+}
+
+function completionCardIds(session: AgentSession): string[] {
+	return session.sessionManager
+		.getEntries()
+		.flatMap((entry) =>
+			entry.type === "custom_message" && entry.customType === TASK_COMPLETION_MESSAGE_TYPE
+				? [(entry.details as { taskId?: string } | undefined)?.taskId ?? ""]
+				: [],
+		);
+}
+
+test.runIf(process.platform !== "win32")(
+	"routes a subagent's background shell heartbeats to the launching subagent chat, yields its wait, and never disrupts main (#6918)",
+	async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"], shouldAdvanceTime: true });
+		const { parent, parentFaux, childFaux, spawnChild } = await createParentAndChildFactory({
+			heartbeatMs: MINUTE,
+			heartbeatWakesIdleSession: false,
+		});
+		parent.pauseQueuedMessages();
+		parentFaux.setResponses([fauxAssistantMessage("Main ok.")]);
+
+		const mainShell = await launch(parent, { command: "echo main-work; read value", heartbeatMs: MINUTE });
+		const { child } = await spawnChild();
+		const childShell = await launch(child, { command: "echo sub-work; read value", heartbeatMs: MINUTE });
+
+		childFaux.setResponses([
+			fauxAssistantMessage([fauxToolCall("bash", { action: "wait", id: childShell, budgetMs: 3_600_000 })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("Saw the subagent shell heartbeat; letting it run."),
+		]);
+		const waitStarted = new Promise<void>((resolve) => {
+			const unsubscribe = child.subscribe((event) => {
+				if (event.type === "tool_execution_start") {
+					unsubscribe();
+					resolve();
+				}
+			});
+		});
+		const turn = child.prompt("Wait on the subagent shell.");
+		await waitStarted;
+
+		await vi.advanceTimersByTimeAsync(MINUTE + 1000);
+		await turn;
+
+		const childResult = child.messages.find((message) => message.role === "toolResult");
+		assert.ok(childResult?.role === "toolResult");
+		const observation = (childResult.details as BashToolDetails).observation;
+		assert.equal(observation?.kind, "yielded", "the heartbeat released the subagent's wait, not its shell");
+		assert.equal(observation.kind === "yielded" && observation.reason, "intercom-coordination");
+
+		await vi.waitFor(() => assert.equal(heartbeatCards(child).length, 1), { timeout: 5000 });
+		await vi.waitFor(() => assert.equal(heartbeatCards(parent).length, 1), { timeout: 5000 });
+		assert.deepEqual(
+			heartbeatCards(child)[0]?.tasks.map((task) => task.taskId),
+			[childShell],
+			"subagent receives only its own shell heartbeat",
+		);
+		assert.deepEqual(
+			heartbeatCards(parent)[0]?.tasks.map((task) => task.taskId),
+			[mainShell],
+			"main receives only its own shell heartbeat, never the subagent's shell",
+		);
+
+		await release(parent, mainShell);
+		await release(parent, childShell);
+	},
+);
+
+test.runIf(process.platform !== "win32")(
+	"tracks unread-heartbeat backpressure independently between main and a subagent (#6918)",
+	async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"], shouldAdvanceTime: true });
+		const { parent, childFaux, spawnChild } = await createParentAndChildFactory({
+			heartbeatMs: MINUTE,
+			heartbeatWakesIdleSession: false,
+		});
+		// Hold main turns so main's first heartbeat stays unread throughout the test.
+		parent.pauseQueuedMessages();
+
+		let gate!: { started: Promise<void>; release: () => void };
+		const nextGate = () => {
+			const started = Promise.withResolvers<void>();
+			const releaseGate = Promise.withResolvers<void>();
+			gate = { started: started.promise, release: releaseGate.resolve };
+			return { started, releaseGate };
+		};
+		let activeGate = nextGate();
+		const holdTool: ToolDefinition = {
+			name: "hold",
+			label: "Hold",
+			description: "Blocks until released",
+			parameters: Type.Object({}),
+			execute: async () => {
+				const current = activeGate;
+				current.started.resolve();
+				await current.releaseGate.promise;
+				return { content: [{ type: "text", text: "released" }], details: undefined };
+			},
+		};
+
+		const mainShell = await launch(parent, { command: "read value", heartbeatMs: MINUTE });
+		const { child } = await spawnChild({ customTools: [holdTool] });
+		const childShell = await launch(child, { command: "read value", heartbeatMs: MINUTE });
+
+		// Keep the subagent running a blocking tool while heartbeats arrive.
+		childFaux.setResponses([
+			fauxAssistantMessage([fauxToolCall("hold", {})], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxToolCall("hold", {})], { stopReason: "toolUse" }),
+			fauxAssistantMessage("Done watching."),
+		]);
+		const turn = child.prompt("Keep working.");
+		await gate.started;
+
+		// At t = 1m: both main and child get 1 unread heartbeat card.
+		await vi.advanceTimersByTimeAsync(MINUTE + 1000);
+		await vi.waitFor(() => assert.equal(heartbeatCards(parent).length, 1), { timeout: 5000 });
+		await vi.waitFor(() => assert.equal(heartbeatCards(child).length, 1), { timeout: 5000 });
+
+		// At t = 2m: both still have unread cards, so neither stacks a second card.
+		await vi.advanceTimersByTimeAsync(MINUTE);
+		assert.equal(heartbeatCards(parent).length, 1);
+		assert.equal(heartbeatCards(child).length, 1);
+
+		// Child finishes its first tool call and reads its heartbeat, then enters the second hold tool.
+		// Main remains paused with its unread card!
+		const firstRelease = gate.release;
+		activeGate = nextGate();
+		firstRelease();
+		await gate.started;
+
+		// At t = 2m + 30s: child receives its owed 2nd heartbeat while main stays blocked on its unread card.
+		await vi.advanceTimersByTimeAsync(30_000);
+		await vi.waitFor(() => assert.equal(heartbeatCards(child).length, 2), { timeout: 5000 });
+		assert.equal(heartbeatCards(parent).length, 1, "main's unread backpressure remains independent");
+		assert.deepEqual(
+			heartbeatCards(child)[1]?.tasks.map((task) => task.taskId),
+			[childShell],
+		);
+
+		gate.release();
+		await turn;
+		await release(parent, mainShell);
+		await release(parent, childShell);
+	},
+);
+
+test.runIf(process.platform !== "win32")(
+	"drops transient heartbeats while a subagent is turn-paused or closed/stopped, without falling back to main or flooding on resume (#6918)",
+	async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"], shouldAdvanceTime: true });
+		const { parent, childFaux, spawnChild } = await createParentAndChildFactory({
+			heartbeatMs: MINUTE,
+			heartbeatWakesIdleSession: false,
+		});
+		const childManager = SessionManager.inMemory(parent.sessionManager.getCwd());
+		const { child, endExecution } = await spawnChild({ sessionManager: childManager });
+		const childShell = await launch(child, { command: "read value", heartbeatMs: MINUTE });
+
+		// Phase A: Esc turn-pause on the live subagent drops transient heartbeats and never falls back to main.
+		await child.pauseTurn();
+		await vi.advanceTimersByTimeAsync(2 * MINUTE + 1000);
+		assert.equal(heartbeatCards(child).length, 0, "Esc-paused subagent drops transient heartbeats");
+		assert.equal(heartbeatCards(parent).length, 0, "Esc-paused subagent heartbeats never fall back to main");
+		await child.resumeTurn();
+		await vi.advanceTimersByTimeAsync(10_000);
+		assert.equal(heartbeatCards(child).length, 0, "resuming a paused turn does not replay dropped heartbeats");
+
+		// Phase B: Subagent stops/closes (run-control pause/quit/finished) while its shell keeps running.
+		endExecution();
+		await child.closeSessionTasks();
+		await child.dispose();
+		await vi.advanceTimersByTimeAsync(2 * MINUTE + 1000);
+		assert.equal(heartbeatCards(parent).length, 0, "closed/paused subagent shell heartbeats never fall back to main");
+
+		// Phase C: Subagent resumes with the same session while its shell still runs (no new shell call needed).
+		const started = Promise.withResolvers<void>();
+		const releaseHold = Promise.withResolvers<void>();
+		const holdTool: ToolDefinition = {
+			name: "hold",
+			label: "Hold",
+			description: "Blocks until released",
+			parameters: Type.Object({}),
+			execute: async () => {
+				started.resolve();
+				await releaseHold.promise;
+				return { content: [{ type: "text", text: "done" }], details: undefined };
+			},
+		};
+		const { child: resumed } = await spawnChild({ sessionManager: childManager, customTools: [holdTool] });
+		childFaux.setResponses([
+			fauxAssistantMessage([fauxToolCall("hold", {})], { stopReason: "toolUse" }),
+			fauxAssistantMessage("Resumed child saw heartbeat."),
+		]);
+		const resumedTurn = resumed.prompt("Resume work.");
+		await started.promise;
+
+		await vi.advanceTimersByTimeAsync(MINUTE);
+		await vi.waitFor(() => assert.equal(heartbeatCards(resumed).length, 1), { timeout: 5000 });
+		assert.deepEqual(
+			heartbeatCards(resumed)[0]?.tasks.map((task) => task.taskId),
+			[childShell],
+			"resumed subagent receives subsequent heartbeats for its still-running shell",
+		);
+		assert.equal(heartbeatCards(parent).length, 0, "main still never receives the subagent's shell heartbeats");
+
+		releaseHold.resolve();
+		await resumedTurn;
+		// Completion notice still delivers separately to the subagent and never to main.
+		const { child: finalChild } = await spawnChild({ sessionManager: childManager });
+		await release(parent, childShell);
+		await vi.waitFor(() => assert.ok(completionCardIds(finalChild).includes(childShell)), { timeout: 5000 });
+		assert.equal(completionCardIds(parent).includes(childShell), false);
+	},
+);
+
+test.runIf(process.platform !== "win32")(
+	"delivers heartbeats to yield a live budgetless bash wait (with or without detachment) while dropping during non-yieldable detachable calls (#6918)",
+	async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"], shouldAdvanceTime: true });
+		const { parent, childFaux, spawnChild } = await createParentAndChildFactory({
+			heartbeatMs: MINUTE,
+			heartbeatWakesIdleSession: false,
+		});
+
+		// Subcase 1 & 2: budgetless bash action:"wait" both without and with setToolDetachment (inline before detach).
+		for (const detachAfterMs of [undefined, 2 * MINUTE]) {
+			const { child } = await spawnChild();
+			if (detachAfterMs !== undefined) child.setToolDetachment({ afterMs: detachAfterMs });
+			const childShell = await launch(child, { command: "echo waiting; read value", heartbeatMs: MINUTE });
+			// Advance close to the 1m boundary before starting the wait so the heartbeat fires well inside the 10s native wait budget.
+			await vi.advanceTimersByTimeAsync(55_000);
+
+			childFaux.setResponses([
+				fauxAssistantMessage([fauxToolCall("bash", { action: "wait", id: childShell })], {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage("Budgetless wait yielded on heartbeat."),
+			]);
+			const waitStarted = new Promise<void>((resolve) => {
+				const unsubscribe = child.subscribe((event) => {
+					if (event.type === "tool_execution_start") {
+						unsubscribe();
+						resolve();
+					}
+				});
+			});
+			const turn = child.prompt("Wait on shell without budgetMs.");
+			await waitStarted;
+
+			await vi.advanceTimersByTimeAsync(6_000);
+			await turn;
+
+			const toolResult = child.messages.find((message) => message.role === "toolResult");
+			assert.ok(toolResult?.role === "toolResult");
+			const observation = (toolResult.details as BashToolDetails).observation;
+			assert.equal(observation?.kind, "yielded", "budgetless wait must yield on heartbeat, not drop it");
+			assert.equal(observation.kind === "yielded" && observation.reason, "intercom-coordination");
+			assert.equal(heartbeatCards(child).length, 1);
+			assert.deepEqual(
+				heartbeatCards(child)[0]?.tasks.map((task) => task.taskId),
+				[childShell],
+			);
+			assert.equal(heartbeatCards(parent).length, 0);
+			await release(parent, childShell);
+			await parent.getAgentTaskHost().waitForTask(childShell);
+		}
+
+		// Subcase 3: non-yieldable detachable call with detachment enabled drops transient heartbeats inline.
+		const started = Promise.withResolvers<void>();
+		const releaseExternal = Promise.withResolvers<void>();
+		const waitExternalTool: ToolDefinition = {
+			name: "wait_external",
+			label: "Wait External",
+			description: "Non-yieldable detachable wait",
+			parameters: Type.Object({}),
+			detachable: true,
+			execute: async () => {
+				started.resolve();
+				await releaseExternal.promise;
+				return { content: [{ type: "text", text: "external done" }], details: undefined };
+			},
+		};
+		const { child: detachingChild } = await spawnChild({ customTools: [waitExternalTool] });
+		detachingChild.setToolDetachment({ afterMs: 2 * MINUTE });
+		const shellForDetaching = await launch(detachingChild, { command: "read value", heartbeatMs: MINUTE });
+		childFaux.setResponses([
+			fauxAssistantMessage([fauxToolCall("wait_external", {})], { stopReason: "toolUse" }),
+			fauxAssistantMessage("External finished."),
+		]);
+		const externalTurn = detachingChild.prompt("Wait on external detachable call.");
+		await started.promise;
+
+		await vi.advanceTimersByTimeAsync(MINUTE + 1000);
+		assert.equal(
+			heartbeatCards(detachingChild).length,
+			0,
+			"non-yieldable detachable call drops transient heartbeats while detachment is enabled",
+		);
+		assert.equal(heartbeatCards(parent).length, 0, "dropped heartbeat never falls back to main");
+
+		releaseExternal.resolve();
+		await externalTurn;
+		await release(parent, shellForDetaching);
+		await parent.getAgentTaskHost().waitForTask(shellForDetaching);
+
+		// Subcase 4 & 5: once a call detaches, and while a reopened child sits idle awaiting detached results, heartbeats drop.
+		const detachedRelease = Promise.withResolvers<void>();
+		const detachTool: ToolDefinition = {
+			name: "wait_detach",
+			label: "Wait Detach",
+			description: "Detaches quickly",
+			parameters: Type.Object({}),
+			detachable: true,
+			execute: async () => {
+				await detachedRelease.promise;
+				return { content: [{ type: "text", text: "late" }], details: undefined };
+			},
+		};
+		const detachedManager = SessionManager.inMemory(parent.sessionManager.getCwd());
+		const { child: releasingChild, endExecution: endReleasing } = await spawnChild({
+			sessionManager: detachedManager,
+			customTools: [detachTool],
+		});
+		releasingChild.setToolDetachment({ afterMs: 50 });
+		const detachedShell = await launch(releasingChild, { command: "read value", heartbeatMs: MINUTE });
+		childFaux.setResponses([fauxAssistantMessage([fauxToolCall("wait_detach", {})], { stopReason: "toolUse" })]);
+		const releasingTurn = releasingChild.prompt("Detach a call.");
+		await vi.advanceTimersByTimeAsync(100);
+		await releasingTurn;
+		const detachedCalls = releasingChild.takeDetachedToolCalls();
+		assert.equal(detachedCalls.length, 1, "tool call detached");
+		endReleasing();
+		await releasingChild.closeSessionTasks();
+		await releasingChild.dispose();
+
+		// Reopen the released child idle (before resumeDetachedTurn) without setToolDetachment: heartbeats must still drop.
+		const { child: reopenedIdle } = await spawnChild({
+			sessionManager: detachedManager,
+			customTools: [detachTool],
+		});
+		await vi.advanceTimersByTimeAsync(MINUTE + 1000);
+		assert.equal(
+			heartbeatCards(reopenedIdle).length,
+			0,
+			"reopened idle child awaiting detached results drops transient heartbeats",
+		);
+		assert.equal(heartbeatCards(parent).length, 0);
+
+		detachedRelease.resolve();
+		for (const call of detachedCalls) call.abort("cleanup");
+		await release(parent, detachedShell);
+		await parent.getAgentTaskHost().waitForTask(detachedShell);
 	},
 );
