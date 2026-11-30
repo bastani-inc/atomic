@@ -171,7 +171,7 @@
     "stream-json": "3.9.0",
     "turndown": "7.2.5",
     "typescript": "7.0.2",
-    "unpdf": "1.8.1",
+    "unpdf": "2.2.3",
     "vitest": "4.1.12",
     "yaml": "2.9.0"
   },
