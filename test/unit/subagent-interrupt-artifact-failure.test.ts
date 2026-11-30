@@ -56,18 +56,19 @@ test.each(["unwritable", "writable"] as const)(
 		const artifactsDir = join(env.root, "artifacts");
 		const runId = `interrupt-artifact-${artifactState}`;
 		const { jsonlPath } = getArtifactPaths(artifactsDir, runId, "worker", 0);
-		const appendFile = fs.appendFile;
+		const open = fs.open;
 		let artifactWritten = false;
 		let failArtifactWrites = false;
 		let rejectedArtifactWrites = 0;
-		vi.spyOn(fs, "appendFile").mockImplementation(async (path, ...args) => {
+		vi.spyOn(fs, "open").mockImplementation(async (path, flags, ...args) => {
 			// Leave the live file in place and let at least one append succeed before injecting the failure (#6813).
-			if (path === jsonlPath && artifactWritten && failArtifactWrites) {
+			if (path === jsonlPath && flags === "a" && artifactWritten && failArtifactWrites) {
 				rejectedArtifactWrites += 1;
 				throw Object.assign(new Error("Cannot append to artifact"), { code: "EISDIR" });
 			}
-			await appendFile(path, ...args);
-			if (path === jsonlPath) artifactWritten = true;
+			const handle = await open(path, flags, ...args);
+			if (path === jsonlPath && flags === "a") artifactWritten = true;
+			return handle;
 		});
 		let source: TaskTranscriptSource | undefined;
 		const stop = new AbortController();
