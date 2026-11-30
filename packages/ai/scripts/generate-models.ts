@@ -16,13 +16,7 @@ import { fileURLToPath } from "url";
 import { type AiGatewayPricing, getAiGatewayCost } from "./ai-gateway-pricing.ts";
 import { isRegularFile, moveChangedFiles, removeCatalogFile, replaceFile } from "./catalog-files.ts";
 import { buildOpenRouterCatalog, type OpenRouterCatalog, type OpenRouterModelListItem } from "./openrouter-catalog.ts";
-import {
-	CLOUDFLARE_AI_GATEWAY_ANTHROPIC_BASE_URL,
-	CLOUDFLARE_AI_GATEWAY_COMPAT_BASE_URL,
-	CLOUDFLARE_AI_GATEWAY_OPENAI_BASE_URL,
-	CLOUDFLARE_WORKERS_AI_BASE_URL,
-	CLOUDFLARE_WORKERS_AI_REST_BASE_URL,
-} from "../src/api/cloudflare.ts";
+import { CLOUDFLARE_WORKERS_AI_REST_BASE_URL } from "../src/api/cloudflare.ts";
 import { COPILOT_HEADERS } from "../src/api/github-copilot-headers.ts";
 import type {
 	AnthropicMessagesCompat,
@@ -43,7 +37,6 @@ import type {
 	OpenAIResponsesCompat,
 } from "../src/types.ts";
 import {
-	assertExactModelIds,
 	createModelDataManifest,
 	type ModelDataStructure,
 	MODEL_DATA_MANIFEST_FILE,
@@ -144,19 +137,6 @@ function isTransientNetworkError(error: unknown, visited = new Set<Error>()): bo
 	const code = "code" in error && typeof error.code === "string" ? error.code : undefined;
 	if (code && TRANSIENT_NETWORK_ERROR_CODES.has(code)) return true;
 	return "cause" in error && isTransientNetworkError(error.cause, visited);
-}
-
-/** Runs `load` again after a transient network failure, as `fetchModelCatalog` does for catalogs it fetches itself. */
-async function withTransientRetries<T>(url: string, load: (signal: AbortSignal) => Promise<T>): Promise<T> {
-	for (let attempt = 1; ; attempt++) {
-		try {
-			return await load(AbortSignal.timeout(MODEL_FETCH_ATTEMPT_TIMEOUT_MS));
-		} catch (error) {
-			if (!isTransientNetworkError(error) || attempt === MODEL_FETCH_ATTEMPTS) throw error;
-			console.warn(`Model fetch from ${url} failed transiently; retrying (attempt ${attempt + 1}/${MODEL_FETCH_ATTEMPTS})`);
-			await new Promise((resolve) => setTimeout(resolve, MODEL_FETCH_RETRY_DELAY_MS));
-		}
-	}
 }
 
 function isRetryableHttpStatus(status: number): boolean {

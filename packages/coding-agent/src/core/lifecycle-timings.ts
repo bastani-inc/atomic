@@ -115,7 +115,7 @@ export interface LifecycleTraceLine {
 let traceWriter: DiagnosticWriter | undefined;
 
 export function lifecycleTraceWritten(): Promise<void> {
-	return traceWriter?.written() ?? Promise.resolve();
+	return traceWriter ? traceWriter.written() : Promise.resolve();
 }
 
 /**

@@ -215,19 +215,22 @@ function extractCompleteSequences(buffer: string): { sequences: string[]; remain
 		if (remaining.startsWith(ESC)) {
 			const terminalReply = isControlString(remaining) && TERMINAL_REPLY_HEADER_PATTERN.test(remaining);
 			// Find the end of this escape sequence
-			let seqEnd = 1;
-			while (seqEnd <= remaining.length) {
-				if (terminalReply && seqEnd > 2) {
-					const char = remaining[seqEnd - 1];
+			let matched = false;
+			for (let i = 0; i < remaining.length; i++) {
+				const seqEnd = i + 1;
+				if (terminalReply && i >= 2) {
+					const char = remaining[i];
 					if (char === "\x18" || char === "\x1a") {
 						// CAN and SUB cancel the string, not subsequent keyboard input.
 						pos += seqEnd;
+						matched = true;
 						break;
 					}
 					if (char === ESC && seqEnd < remaining.length && remaining[seqEnd] !== "\\") {
 						// A new escape sequence aborts an unterminated reply. Keep a
 						// trailing ESC buffered until we can distinguish it from ST.
-						pos += seqEnd - 1;
+						pos += i;
+						matched = true;
 						break;
 					}
 				}
@@ -244,7 +247,7 @@ function extractCompleteSequences(buffer: string): { sequences: string[]; remain
 					// plain text. If the character immediately following '\x1b\x1b'
 					// would begin a new escape sequence, emit only the first ESC and
 					// restart from the second.
-					if (candidate === "\x1b\x1b") {
+					if (candidate === "\x1b\x1b" && seqEnd < remaining.length) {
 						const nextChar = remaining[seqEnd];
 						if (
 							nextChar === "[" || // CSI
@@ -255,23 +258,24 @@ function extractCompleteSequences(buffer: string): { sequences: string[]; remain
 						) {
 							sequences.push(ESC);
 							pos += 1;
+							matched = true;
 							break;
 						}
 					}
 					sequences.push(candidate);
 					pos += seqEnd;
+					matched = true;
 					break;
-				} else if (status === "incomplete") {
-					seqEnd++;
-				} else {
+				} else if (status !== "incomplete") {
 					// Should not happen when starting with ESC
 					sequences.push(candidate);
 					pos += seqEnd;
+					matched = true;
 					break;
 				}
 			}
 
-			if (seqEnd > remaining.length) {
+			if (!matched) {
 				return { sequences, remainder: remaining };
 			}
 		} else {

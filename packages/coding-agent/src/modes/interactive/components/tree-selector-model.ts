@@ -217,7 +217,7 @@ export function applyTreeFilter(state: TreeListState): void {
 		}
 
 		// Apply filter mode
-		let passesFilter = true;
+		let passesFilter: boolean;
 		// Entry types hidden in default view (settings/bookkeeping)
 		const isSettingsEntry =
 			type === "label" ||

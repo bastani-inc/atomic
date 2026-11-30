@@ -46,55 +46,55 @@ export function migrateAuthToAuthJson(): string[] {
 	const oauthPath = join(agentDir, "oauth.json");
 	const settingsPath = join(agentDir, "settings.json");
 
-	// Skip if auth.json already exists
-	if (existsSync(authPath)) return [];
-
 	const migrated: Record<string, unknown> = {};
 	const providers: string[] = [];
+	let migratedOauth = false;
+	let updatedSettings: string | undefined;
 
-	// Migrate oauth.json
-	if (existsSync(oauthPath)) {
-		try {
-			const oauth = JSON.parse(stripBom(readFileSync(oauthPath, "utf-8")));
-			for (const [provider, cred] of Object.entries(oauth)) {
-				migrated[provider] = { type: "oauth", ...(cred as object) };
-				providers.push(provider);
-			}
-			renameSync(oauthPath, `${oauthPath}.migrated`);
-		} catch {
-			// Skip on error
+	try {
+		const oauth = JSON.parse(stripBom(readFileSync(oauthPath, "utf-8")));
+		for (const [provider, cred] of Object.entries(oauth)) {
+			migrated[provider] = { type: "oauth", ...(cred as object) };
+			providers.push(provider);
 		}
-	}
+		migratedOauth = true;
+	} catch {}
 
-	// Migrate settings.json apiKeys
-	if (existsSync(settingsPath)) {
-		try {
-			const content = readFileSync(settingsPath, "utf-8");
-			const settings = JSON.parse(stripBom(content));
-			if (settings.apiKeys && typeof settings.apiKeys === "object") {
-				for (const [provider, key] of Object.entries(settings.apiKeys)) {
-					if (!migrated[provider] && typeof key === "string") {
-						migrated[provider] = { type: "api_key", key };
-						providers.push(provider);
-					}
+	try {
+		const content = readFileSync(settingsPath, "utf-8");
+		const settings = JSON.parse(stripBom(content));
+		if (settings.apiKeys && typeof settings.apiKeys === "object") {
+			for (const [provider, key] of Object.entries(settings.apiKeys)) {
+				if (!migrated[provider] && typeof key === "string") {
+					migrated[provider] = { type: "api_key", key };
+					providers.push(provider);
 				}
-				delete settings.apiKeys;
-				writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
 			}
-		} catch {
-			// Skip on error
+			delete settings.apiKeys;
+			updatedSettings = JSON.stringify(settings, null, 2);
 		}
+	} catch {}
+
+	if (Object.keys(migrated).length === 0) return [];
+
+	mkdirSync(dirname(authPath), { recursive: true });
+	try {
+		writeFileSync(authPath, JSON.stringify(migrated, null, 2), { mode: 0o600, flag: "wx" });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") return [];
+		throw error;
 	}
 
-	if (Object.keys(migrated).length > 0) {
-		mkdirSync(dirname(authPath), { recursive: true });
+	if (migratedOauth) {
 		try {
-			// Another process may have signed in since the initial existence check.
-			writeFileSync(authPath, JSON.stringify(migrated, null, 2), { mode: 0o600, flag: "wx" });
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "EEXIST") return [];
-			throw error;
-		}
+			renameSync(oauthPath, `${oauthPath}.migrated`);
+		} catch {}
+	}
+
+	if (updatedSettings !== undefined) {
+		try {
+			writeFileSync(settingsPath, updatedSettings);
+		} catch {}
 	}
 
 	return providers;
@@ -106,47 +106,55 @@ export async function migrateAuthToAuthJsonAsync(): Promise<string[]> {
 	const oauthPath = join(agentDir, "oauth.json");
 	const settingsPath = join(agentDir, "settings.json");
 
-	if (await pathExists(authPath)) return [];
-
 	const migrated: Record<string, unknown> = {};
 	const providers: string[] = [];
+	let migratedOauth = false;
+	let updatedSettings: string | undefined;
 
-	if (await pathExists(oauthPath)) {
-		try {
-			const oauth = JSON.parse(stripBom(await readFile(oauthPath, "utf-8")));
-			for (const [provider, cred] of Object.entries(oauth)) {
-				migrated[provider] = { type: "oauth", ...(cred as object) };
-				providers.push(provider);
+	try {
+		const oauth = JSON.parse(stripBom(await readFile(oauthPath, "utf-8")));
+		for (const [provider, cred] of Object.entries(oauth)) {
+			migrated[provider] = { type: "oauth", ...(cred as object) };
+			providers.push(provider);
+		}
+		migratedOauth = true;
+	} catch {}
+
+	try {
+		const content = await readFile(settingsPath, "utf-8");
+		const settings = JSON.parse(stripBom(content));
+		if (settings.apiKeys && typeof settings.apiKeys === "object") {
+			for (const [provider, key] of Object.entries(settings.apiKeys)) {
+				if (!migrated[provider] && typeof key === "string") {
+					migrated[provider] = { type: "api_key", key };
+					providers.push(provider);
+				}
 			}
+			delete settings.apiKeys;
+			updatedSettings = JSON.stringify(settings, null, 2);
+		}
+	} catch {}
+
+	if (Object.keys(migrated).length === 0) return [];
+
+	await mkdir(dirname(authPath), { recursive: true });
+	try {
+		await writeFile(authPath, JSON.stringify(migrated, null, 2), { mode: 0o600, flag: "wx" });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") return [];
+		throw error;
+	}
+
+	if (migratedOauth) {
+		try {
 			await rename(oauthPath, `${oauthPath}.migrated`);
 		} catch {}
 	}
 
-	if (await pathExists(settingsPath)) {
+	if (updatedSettings !== undefined) {
 		try {
-			const content = await readFile(settingsPath, "utf-8");
-			const settings = JSON.parse(stripBom(content));
-			if (settings.apiKeys && typeof settings.apiKeys === "object") {
-				for (const [provider, key] of Object.entries(settings.apiKeys)) {
-					if (!migrated[provider] && typeof key === "string") {
-						migrated[provider] = { type: "api_key", key };
-						providers.push(provider);
-					}
-				}
-				delete settings.apiKeys;
-				await writeFile(settingsPath, JSON.stringify(settings, null, 2));
-			}
+			await writeFile(settingsPath, updatedSettings);
 		} catch {}
-	}
-
-	if (Object.keys(migrated).length > 0) {
-		await mkdir(dirname(authPath), { recursive: true });
-		try {
-			await writeFile(authPath, JSON.stringify(migrated, null, 2), { mode: 0o600, flag: "wx" });
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "EEXIST") return [];
-			throw error;
-		}
 	}
 
 	return providers;
@@ -336,8 +344,6 @@ async function migrateCommandsToPromptsAsync(baseDir: string, label: string): Pr
 
 function migrateKeybindingsConfigFile(): void {
 	const configPath = join(getAgentDir(), "keybindings.json");
-	if (!existsSync(configPath)) return;
-
 	try {
 		const parsed = JSON.parse(stripBom(readFileSync(configPath, "utf-8"))) as unknown;
 		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
@@ -346,9 +352,7 @@ function migrateKeybindingsConfigFile(): void {
 		const { config, migrated } = migrateKeybindingsConfig(parsed as Record<string, unknown>);
 		if (!migrated) return;
 		writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf-8");
-	} catch {
-		// Ignore malformed files during migration
-	}
+	} catch {}
 }
 
 async function migrateKeybindingsConfigFileAsync(): Promise<void> {
@@ -688,8 +692,7 @@ function withoutRoutingSettings(
 	return JSON.stringify(settings, null, 2);
 }
 
-function warnRoutingSettingsRemoved(scope: SettingsScope, removed: RemovedRoutingSettings | undefined): void {
-	if (removed === undefined) return;
+function warnRoutingSettingsRemoved(scope: SettingsScope, removed: RemovedRoutingSettings): void {
 	for (const notice of routingRemovalNotices(scope, removed)) warnDeprecation(notice, { showInUi: true });
 }
 

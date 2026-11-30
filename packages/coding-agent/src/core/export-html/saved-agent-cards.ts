@@ -93,7 +93,7 @@ function recordedLaunches<N extends Address>(
 	const known = new Map<string, boolean>();
 	return (launch) => {
 		const path: string[] = [];
-		let recorded = true;
+		let recorded: boolean;
 		for (let entry = launch; ; ) {
 			const cached = known.get(entry.id);
 			if (cached !== undefined) {

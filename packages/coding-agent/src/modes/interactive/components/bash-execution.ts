@@ -363,7 +363,6 @@ export class BashExecutionComponent extends Container {
 				if (keptLines === 0) {
 					partialFirstLine = truncateLineUtf8Tail(this.outputLines[i]!, DEFAULT_MAX_BYTES);
 					start = i;
-					keptLines = 1;
 				}
 				break;
 			}
