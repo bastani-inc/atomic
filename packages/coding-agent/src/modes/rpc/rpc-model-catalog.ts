@@ -13,6 +13,7 @@ export function createRpcModelCatalog(session: Pick<AgentSession, "modelRuntime"
 		models: [...runtime.getAvailableSnapshot()],
 		scopedModels: [...session.scopedModels],
 		compactorModels: typeof runtime.getModelsOfType === "function" ? [...runtime.getModelsOfType("compactor")] : [],
+		classifierModels: typeof runtime.getModelsOfType === "function" ? [...runtime.getModelsOfType("classifier")] : [],
 		customAuthProviders: runtime.getApiKeyLoginProviderMetadata().filter((provider) => registered.has(provider.id)),
 		oauthProviders: runtime.getOAuthProviderMetadata(),
 		providerAuthStatuses: [...registered]

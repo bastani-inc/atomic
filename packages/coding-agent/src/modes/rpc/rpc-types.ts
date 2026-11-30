@@ -8,6 +8,8 @@
 import type { AgentMessage, ThinkingLevel } from "@bastani/atomic-agent-core";
 import type {
 	AuthInfoLink,
+	ClassifierApi,
+	ClassifierModel,
 	CompactorModel,
 	Credential,
 	OAuthAuthInfo,
@@ -27,6 +29,7 @@ import type {
 import type { BashResult } from "../../core/bash-executor.ts";
 import type { SerializedCompactionError, VerbatimCompactionResult } from "../../core/compaction/index.ts";
 import type { SerializedDebugError } from "../../core/debug-errors.ts";
+import type { SerializedDecisionError } from "../../core/decision/errors.js";
 import type { ResourceOverlap } from "../../core/diagnostics.ts";
 import type { SessionRecoveryReason } from "../../core/extensions/index.js";
 import type { ModelFallbackReason } from "../../core/model-resolver-types.ts";
@@ -71,6 +74,8 @@ export interface RpcModelCatalog {
 	scopedModels: Array<{ model: Model<Api>; thinkingLevel?: ThinkingLevel }>;
 	/** Dedicated compactor models registered in the engine (built-in, `models.json`, and extensions). */
 	compactorModels?: CompactorModel[];
+	/** Registered classifier models in the engine (built-in, `models.json`, and extensions). */
+	classifierModels?: ClassifierModel<ClassifierApi>[];
 	/** Extension-registered providers that offer API-key login (`login_provider`). */
 	customAuthProviders: Array<{ id: string; name: string }>;
 	oauthProviders?: OAuthProviderMetadata[];
@@ -714,6 +719,7 @@ export type RpcErrorDetails =
 			errorDetails: { providerId: string; operation: CredentialSynchronizationOperation };
 	  }
 	| { errorCode: "compaction_error"; errorDetails: SerializedCompactionError }
+	| { errorCode: "decision_error"; errorDetails: SerializedDecisionError }
 	| { errorCode: "debug_error"; errorDetails: SerializedDebugError }
 	| {
 			errorCode: "damaged_parent_link";

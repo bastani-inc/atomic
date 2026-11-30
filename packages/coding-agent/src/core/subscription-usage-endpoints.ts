@@ -72,6 +72,11 @@ function number(value: unknown): number | undefined {
 	return typeof parsed === "number" && Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
+function signedNumber(value: unknown): number | undefined {
+	const parsed = typeof value === "string" && /^-?\d+(?:\.\d+)?$/.test(value.trim()) ? Number(value) : value;
+	return typeof parsed === "number" && Number.isFinite(parsed) ? parsed : undefined;
+}
+
 function parseWindowSeconds(value: unknown, secondsPerUnit = 1): number | undefined {
 	const duration = number(value);
 	if (duration === undefined) return undefined;
@@ -163,7 +168,7 @@ function fromCodex(payload: Record<string, unknown>, secrets: readonly string[])
 	const balance = number(raw?.balance);
 	const credits = {
 		...(typeof raw?.has_credits === "boolean" ? { available: raw.has_credits } : {}),
-		...(typeof raw?.unlimited === "boolean" ? { unlimited: raw.unlimited } : {}),
+		...(raw?.unlimited === true ? { unlimited: true } : {}),
 		...(balance === undefined ? {} : { balance }),
 	};
 	return {
@@ -217,10 +222,16 @@ function periodSeconds(start: string | undefined, end: string | undefined): numb
 	return parseWindowSeconds((Date.parse(end) - Date.parse(start)) / 1000);
 }
 
+function finiteNonNegativePercent(raw: number): number | undefined {
+	if (!Number.isFinite(raw)) return undefined;
+	const clamped = Math.max(0, raw);
+	const rounded = Number(clamped.toPrecision(15));
+	return Number.isFinite(rounded) ? rounded : undefined;
+}
+
 function percent(used: number | undefined, limit: number | undefined): number | undefined {
 	if (used === undefined || !limit) return undefined;
-	const value = (used / limit) * 100;
-	return Number.isFinite(value) ? Number(value.toPrecision(15)) : undefined;
+	return finiteNonNegativePercent((used / limit) * 100);
 }
 
 function fromXaiCredits(payload: Record<string, unknown>, secrets: readonly string[]): UsageWindow[] {
@@ -274,16 +285,31 @@ function fromCopilot(payload: Record<string, unknown>): UsageDetails {
 			unlimitedWindows.push(label);
 			return [];
 		}
-		const remaining =
-			number(bucket?.percent_remaining) ??
-			percent(number(bucket?.remaining ?? bucket?.quota_remaining), number(bucket?.entitlement));
-		return usageWindow(
-			label,
-			remaining === undefined ? undefined : Math.max(0, Number((100 - remaining).toPrecision(15))),
-			undefined,
-			date(bucket?.quota_reset_at) ?? reset,
-		);
+		const percentRemaining = signedNumber(bucket?.percent_remaining);
+		const entitlement = number(bucket?.entitlement);
+		const rawRemaining = signedNumber(bucket?.remaining) ?? signedNumber(bucket?.quota_remaining);
+		const usedPercent =
+			percentRemaining !== undefined
+				? finiteNonNegativePercent(100 - percentRemaining)
+				: rawRemaining !== undefined && entitlement
+					? finiteNonNegativePercent(((entitlement - rawRemaining) / entitlement) * 100)
+					: undefined;
+		return usageWindow(label, usedPercent, undefined, date(bucket?.quota_reset_at) ?? reset);
 	});
+	if (!windows.length && !unlimitedWindows.length) {
+		const limited = object(payload.limited_user_quotas);
+		const monthly = object(payload.monthly_quotas);
+		for (const [key, label] of [
+			["chat", "Chat"],
+			["completions", "Completions"],
+		] as const) {
+			const remaining = signedNumber(limited?.[key]);
+			const total = number(monthly?.[key]);
+			if (remaining === undefined || !total) continue;
+			const usedPercent = finiteNonNegativePercent(((total - remaining) / total) * 100);
+			windows.push(...usageWindow(label, usedPercent, undefined, reset));
+		}
+	}
 	return { windows, ...(unlimitedWindows.length ? { unlimitedWindows } : {}) };
 }
 

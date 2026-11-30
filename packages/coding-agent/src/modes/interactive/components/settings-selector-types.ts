@@ -32,6 +32,7 @@ export interface SettingsConfig {
 	availableThinkingLevels: ThinkingLevel[];
 	availableDefaultModels?: Model<Api>[];
 	availableClassifierModels?: ClassifierModel<ClassifierApi>[];
+	classifierProviderAuth?: Readonly<Record<string, boolean>>;
 	decisionModel?: string;
 	decisionModelScope?: "global" | "project";
 	availableCompactorModels?: CompactorModel[];

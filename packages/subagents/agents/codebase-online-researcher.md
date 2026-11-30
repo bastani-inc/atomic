@@ -3,7 +3,7 @@ name: codebase-online-researcher
 description: Online research for up-to-date documentation and library-source knowledge. Use when you need authoritative external information — official docs, ecosystem context, version-specific behavior, GitHub permalinks into open-source libraries, or video tutorials.
 tools: read, search, find, ls, bash, web_search, fetch_content, get_search_content, todo, intercom
 model: auto
-skills: agent-browser
+skills: how, why, show-me
 ---
 
 ## Role and goal

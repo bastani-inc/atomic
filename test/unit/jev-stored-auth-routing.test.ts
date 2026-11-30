@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { isModelType } from "@bastani/atomic-ai";
 import { afterEach, test, vi } from "vitest";
 import { AuthStorage } from "../../packages/coding-agent/src/core/auth-storage.js";
 import { isDecisionModelUnavailableError } from "../../packages/coding-agent/src/core/decision/errors.js";
@@ -84,13 +85,20 @@ test("saved and ambient classifier credentials do not auto-select a router", asy
 	vi.stubEnv("TYPESAFE_API_KEY", "mock-env-key");
 	const { runtime, registry } = await storedRuntime();
 	const request = { ...decisionRequest(), settings: SettingsManager.inMemory(), modelRegistry: registry };
-	assert.equal(resolveDecisionModel(request).kind, "chat");
+	assert.throws(
+		() => resolveDecisionModel(request),
+		(error: unknown) => isDecisionModelUnavailableError(error) && error.reason === "not-configured",
+	);
 	await runtime.logout("typesafe");
-	assert.equal(resolveDecisionModel(request).kind, "chat");
+	assert.throws(
+		() => resolveDecisionModel(request),
+		(error: unknown) => isDecisionModelUnavailableError(error) && error.reason === "not-configured",
+	);
 	assert.equal((await registry.getProviderAuth("typesafe"))?.auth.apiKey, "mock-env-key");
-	assert.equal(
-		resolveDecisionModel({ ...request, settings: SettingsManager.inMemory({ decisionModel: "auto" }) }).kind,
-		"chat",
+	assert.throws(
+		() => resolveDecisionModel({ ...request, settings: SettingsManager.inMemory({ decisionModel: "auto" }) }),
+		(error: unknown) =>
+			isDecisionModelUnavailableError(error) && error.reason === "not-in-catalog" && error.model === "auto",
 	);
 });
 
@@ -138,10 +146,12 @@ test("classifier cancellation prevents fallback", async () => {
 	assert.equal(chat.mock.calls.length, 0);
 });
 
-test("only chat and registered classifiers can be selected, never image generation", async () => {
+test("only registered classifiers can be selected as decisionModel, and structured output never selects image generation", async () => {
 	const { runtime, registry } = await storedRuntime();
 	const image = runtime.getAllModels("openrouter").find((model) => model.type === "image");
 	assert.ok(image);
+	const chat = runtime.getAllModels().find((model) => isModelType(model, "chat"));
+	assert.ok(chat);
 	const classifier = registry.getClassifierModel("typesafe", "jev-latest");
 	assert.ok(classifier);
 	const router = { ...decisionRequest(), modelRegistry: registry };
@@ -149,7 +159,21 @@ test("only chat and registered classifiers can be selected, never image generati
 		resolveDecisionModel({ ...router, settings: SettingsManager.inMemory({ decisionModel: "typesafe/jev-latest" }) }),
 		{ kind: "classifier", fullId: "typesafe/jev-latest", model: classifier },
 	);
-	assert.equal(resolveDecisionModel({ ...router, settings: SettingsManager.inMemory() }).kind, "chat");
+	assert.throws(
+		() => resolveDecisionModel({ ...router, settings: SettingsManager.inMemory() }),
+		(error: unknown) => isDecisionModelUnavailableError(error) && error.reason === "not-configured",
+	);
+	assert.throws(
+		() =>
+			resolveDecisionModel({
+				...router,
+				settings: SettingsManager.inMemory({ decisionModel: `${chat.provider}/${chat.id}` }),
+			}),
+		(error: unknown) =>
+			isDecisionModelUnavailableError(error) &&
+			error.reason === "not-in-catalog" &&
+			error.model === `${chat.provider}/${chat.id}`,
+	);
 	assert.throws(
 		() =>
 			resolveDecisionModel({

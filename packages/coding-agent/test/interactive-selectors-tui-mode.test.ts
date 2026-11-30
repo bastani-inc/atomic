@@ -65,7 +65,9 @@ async function openSettingsSelector(opened: (selector: SettingsSelectorComponent
 			getModelsOfType: (type: string) =>
 				type === "compactor"
 					? [{ type: "compactor", provider: "morph", id: "morph-compactor", name: "Morph Compactor" }]
-					: [],
+					: type === "classifier"
+						? [{ type: "classifier", provider: "typesafe", id: "jev-latest", name: "Jev" }]
+						: [],
 			hasConfiguredAuth: () => false,
 		},
 	};
@@ -187,15 +189,18 @@ test("settings selector saves the decision model without changing the chat model
 	try {
 		const list = selector.getSettingsList();
 		for (const character of "Decision model") list.handleInput(character);
-		assert.match(stripTerminalSequences(list.render(120).join("\n")), /Decision model\s+Automatic/);
+		assert.match(stripTerminalSequences(list.render(120).join("\n")), /Decision model\s+Not set/);
 		list.handleInput("\r");
-		for (const character of "openai/gpt-4.1-mini") list.handleInput(character);
+		const opened = stripTerminalSequences(list.render(120).join("\n"));
+		assert.doesNotMatch(opened, /openai\/gpt-4\.1-mini/);
+		assert.match(opened, /requires \/login typesafe/);
+		for (const character of "typesafe/jev-latest") list.handleInput(character);
 		list.handleInput("\r");
-		assert.equal(settingsManager.getDecisionModel(), "openai/gpt-4.1-mini");
-		assert.equal(settingsManager.getGlobalSettings().decisionModel, "openai/gpt-4.1-mini");
+		assert.equal(settingsManager.getDecisionModel(), "typesafe/jev-latest");
+		assert.equal(settingsManager.getGlobalSettings().decisionModel, "typesafe/jev-latest");
 		assert.equal(settingsManager.getProjectSettings().decisionModel, undefined);
 		assert.equal(session.model, chatModel);
-		assert.match(stripTerminalSequences(list.render(120).join("\n")), /Decision model\s+openai\/gpt-4\.1-mini/);
+		assert.match(stripTerminalSequences(list.render(120).join("\n")), /Decision model\s+typesafe\/jev-latest/);
 	} finally {
 		mode.ui.stop();
 	}

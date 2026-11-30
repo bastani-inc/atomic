@@ -47,7 +47,7 @@ export const StructuredOutputParameters = Type.Object(
 		model: Type.Optional(
 			Type.String({
 				description:
-					"Exact provider/model ID of a chat or classifier model, such as typesafe/jev-latest. Omit to use the configured decision model, which defaults to the current chat model.",
+					"Exact provider/model ID of a chat or classifier model, such as typesafe/jev-latest. Omit to use the configured classifier decision model.",
 			}),
 		),
 		fallbackModels: Type.Optional(

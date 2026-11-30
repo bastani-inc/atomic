@@ -164,7 +164,7 @@ describe("coding-agent builtin resources", () => {
 				"intercom",
 				"liteparse",
 				"agent-browser",
-				"prompt-engineer",
+				"no-comments",
 				"qlty",
 				"research-codebase",
 				"show-me",
@@ -173,11 +173,16 @@ describe("coding-agent builtin resources", () => {
 				"tdd",
 				"teach",
 				"tmux",
-				"unslop",
 				"why",
 			]) {
 				assert.ok(skillNames.has(skillName), `expected bundled package skill ${skillName}`);
 			}
+			assert.equal(
+				skillNames.has("prompt-engineer"),
+				false,
+				"expected the removed prompt-engineer skill not to load",
+			);
+			assert.equal(skillNames.has("unslop"), false, "expected the removed unslop skill not to load");
 			assert.equal(
 				skillNames.has("effective-liteparse"),
 				false,

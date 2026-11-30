@@ -7,6 +7,7 @@ import { SettingsManager } from "../../packages/coding-agent/src/core/settings-m
 import { generateStructuredOutput } from "../../packages/coding-agent/src/core/structured-output/index.js";
 import { createStructuredOutputTool } from "../../packages/coding-agent/src/core/tools/structured-output.js";
 import {
+	chatDecisionModel,
 	classifierResult,
 	decisionChatModel,
 	decisionClassifier,
@@ -152,7 +153,9 @@ test("the deadline spans every repair attempt, not each attempt alone (#3806)", 
 
 test("routing repairs share one deadline as well (#3806)", async () => {
 	const stream = scripted([[400, textMessage("stop")]]);
-	const outcome = observe(routeModel({ ...routerRequest(stream), timeoutMs: DEADLINE_MS }));
+	const outcome = observe(
+		routeModel({ ...routerRequest(stream), timeoutMs: DEADLINE_MS }, undefined, { model: chatDecisionModel() }),
+	);
 
 	await vi.advanceTimersByTimeAsync(DEADLINE_MS);
 
@@ -247,26 +250,32 @@ test("a hung routing classifier ends at the deadline without switching to the ch
 });
 
 test("the default deadline follows the httpIdleTimeoutMs setting and an explicit timeoutMs overrides it (#3806)", async () => {
-	const settings = SettingsManager.inMemory({ decisionModel: "decision-test/chat", httpIdleTimeoutMs: 2_000 });
+	const settings = SettingsManager.inMemory({ decisionModel: "decision-test/classifier", httpIdleTimeoutMs: 2_000 });
 	const stream = vi.fn<Stream>((_model, _context, options) => hang(options));
 
-	const fromSetting = observe(routeModel({ ...routerRequest(stream), settings }));
+	const fromSetting = observe(
+		routeModel({ ...routerRequest(stream), settings }, undefined, { model: chatDecisionModel() }),
+	);
 	await vi.advanceTimersByTimeAsync(1_999);
 	assert.equal(fromSetting.state, "pending");
 	await vi.advanceTimersByTimeAsync(1);
 	assert.equal(fromSetting.state, "rejected");
 	assert.match(fromSetting.error?.message ?? "", /^Decision timed out: no answer within its 2000ms deadline/);
 
-	const overridden = observe(routeModel({ ...routerRequest(stream), settings, timeoutMs: 500 }));
+	const overridden = observe(
+		routeModel({ ...routerRequest(stream), settings, timeoutMs: 500 }, undefined, { model: chatDecisionModel() }),
+	);
 	await vi.advanceTimersByTimeAsync(500);
 	assert.equal(overridden.state, "rejected");
 	assert.match(overridden.error?.message ?? "", /^Decision timed out: no answer within its 500ms deadline/);
 });
 
 test("httpIdleTimeoutMs 0 disables the idle timeout, so the deadline falls back to the largest timer delay (#3806)", async () => {
-	const settings = SettingsManager.inMemory({ decisionModel: "decision-test/chat", httpIdleTimeoutMs: 0 });
+	const settings = SettingsManager.inMemory({ decisionModel: "decision-test/classifier", httpIdleTimeoutMs: 0 });
 	const stream = vi.fn<Stream>((_model, _context, options) => hang(options));
-	const outcome = observe(routeModel({ ...routerRequest(stream), settings }));
+	const outcome = observe(
+		routeModel({ ...routerRequest(stream), settings }, undefined, { model: chatDecisionModel() }),
+	);
 
 	await vi.advanceTimersByTimeAsync(2_147_483_646);
 	assert.equal(outcome.state, "pending");
@@ -281,7 +290,13 @@ test("a call with no reachable settings is bounded by the default httpIdleTimeou
 	const stream = vi.fn<Stream>((_model, _context, options) => hang(options));
 	const generated = observe(generateStructuredOutput(chatRequest(stream)));
 	const routed = observe(
-		routeModel({ ...routerRequest(stream), settings: { getDecisionModel: () => "decision-test/chat" } }),
+		routeModel(
+			{ ...routerRequest(stream), settings: { getDecisionModel: () => "decision-test/classifier" } },
+			undefined,
+			{
+				model: chatDecisionModel(),
+			},
+		),
 	);
 
 	await vi.advanceTimersByTimeAsync(defaultMs - 1);
@@ -306,7 +321,10 @@ for (const timeoutMs of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Numbe
 		const invalid = timeoutMs as number;
 
 		await assert.rejects(generateStructuredOutput({ ...chatRequest(stream), timeoutMs: invalid }), /timeoutMs/);
-		await assert.rejects(routeModel({ ...routerRequest(stream), timeoutMs: invalid }), /timeoutMs/);
+		await assert.rejects(
+			routeModel({ ...routerRequest(stream), timeoutMs: invalid }, undefined, { model: chatDecisionModel() }),
+			/timeoutMs/,
+		);
 		assert.equal(stream.mock.calls.length, 0);
 		assert.equal(vi.getTimerCount(), 0);
 	});
@@ -352,7 +370,7 @@ test("routing exhaustion carries the same per-attempt record without private val
 		[30, decisionMessage({ route: secret })],
 		[40, decisionMessage({ route: secret })],
 	]);
-	const outcome = observe(routeModel(routerRequest(stream)));
+	const outcome = observe(routeModel(routerRequest(stream), undefined, { model: chatDecisionModel() }));
 
 	await vi.advanceTimersByTimeAsync(100);
 
@@ -374,7 +392,13 @@ for (const entry of ["generateStructuredOutput", "routeModel"] as const) {
 		const stream = vi.fn<Stream>((_model, _context, options) => hang(options));
 		const pending =
 			entry === "routeModel"
-				? routeModel({ ...routerRequest(stream), timeoutMs: 10 * DEADLINE_MS, signal: controller.signal })
+				? routeModel(
+						{ ...routerRequest(stream), timeoutMs: 10 * DEADLINE_MS, signal: controller.signal },
+						undefined,
+						{
+							model: chatDecisionModel(),
+						},
+					)
 				: generateStructuredOutput({
 						...chatRequest(stream),
 						timeoutMs: 10 * DEADLINE_MS,

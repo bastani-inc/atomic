@@ -3,6 +3,7 @@ name: codebase-locator
 description: Locates files, directories, and components relevant to a feature or task. Basically a "super search/find/ls tool."
 tools: read, search, find, ls, intercom
 model: auto
+skills: how, why
 ---
 
 ## Role and goal

@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the bundled `no-comments` skill for fresh-context comment audits, workaround cleanup, and constraint encodings.
+
+### Changed
+
+- Updated bundled `impeccable` skill to `4.12.0` (engine `0.1.32`).
+- Made all bundled skills invokable by the model (`bro`, `show-me`, `teach`, and `no-comments` no longer disable model invocation).
+- Optimized Atomic-created bundled skills (`create-spec`, `research-codebase`, `feedback`, `qlty`, `subagent`, `workflow`) with progressive-disclosure references and proactive descriptions, and updated built-in subagent preloaded skills by role.
+
+### Removed
+
+- Removed the bundled `prompt-engineer` and `unslop` skills.
+
 ## [0.10.22] - 2026-11-29
 
 ### Fixed

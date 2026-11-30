@@ -152,6 +152,7 @@ test("a chat decision model answers every question type without probabilities", 
 	);
 	const { request: decision } = await request(
 		{
+			model: "decision-test/chat",
 			questions: {
 				...READINESS_QUESTIONS,
 				severity: { type: "score", instructions: "How severe?", criteria: ["none", "minor", "major"] },
@@ -193,7 +194,7 @@ test("requireProbabilities refuses a chat decision model before any request", as
 	const transport = vi.fn<typeof fetch>();
 	vi.stubGlobal("fetch", transport);
 	const { request: decision, chat } = await request(
-		{ questions: READINESS_QUESTIONS, requireProbabilities: true },
+		{ model: "decision-test/chat", questions: READINESS_QUESTIONS, requireProbabilities: true },
 		undefined,
 		"",
 	);
@@ -258,7 +259,11 @@ test("a classifier answer that misses a question is invalid output, not a provid
 
 test("a chat answer that never satisfies the questions is invalid output after repairs", async () => {
 	const chat = vi.fn(() => messageStream(decisionMessage({ next_action: "maybe", reply_addresses_message: true })));
-	const { request: decision } = await request({ questions: READINESS_QUESTIONS }, chat, "");
+	const { request: decision } = await request(
+		{ model: "decision-test/chat", questions: READINESS_QUESTIONS },
+		chat,
+		"",
+	);
 	await assert.rejects(decide(decision), (error: unknown) => {
 		assert.ok(isDecisionOutputError(error));
 		assert.equal(error.model, "decision-test/chat");
@@ -282,7 +287,11 @@ test("an explicit model decides instead of decisionModel", async () => {
 
 test("the deadline bounds the whole decision and names the phase it stopped", async () => {
 	const chat = vi.fn(() => createAssistantMessageEventStream());
-	const { request: decision } = await request({ questions: READINESS_QUESTIONS, deadline: 30 }, chat, "");
+	const { request: decision } = await request(
+		{ model: "decision-test/chat", questions: READINESS_QUESTIONS, deadline: 30 },
+		chat,
+		"",
+	);
 	const started = Date.now();
 	await assert.rejects(decide(decision), (error: unknown) => {
 		assert.ok(isDecisionTimeoutError(error), String(error));
@@ -302,7 +311,11 @@ test("cancellation rejects with the caller's reason, never a decision error", as
 		controller.abort(reason);
 		return createAssistantMessageEventStream();
 	});
-	const { request: decision } = await request({ questions: READINESS_QUESTIONS, signal: controller.signal }, chat, "");
+	const { request: decision } = await request(
+		{ model: "decision-test/chat", questions: READINESS_QUESTIONS, signal: controller.signal },
+		chat,
+		"",
+	);
 	await assert.rejects(decide(decision), (error: unknown) => error === reason);
 	const aborted = new AbortController();
 	aborted.abort(reason);
@@ -490,8 +503,13 @@ const INVALID_REQUESTS: ReadonlyArray<
 	["class instance", { state: asState({ when: new Date(0) }) }, "state", "invalid-state"],
 	["one invalid value among valid ones", { state: { ok: "yes", bad: Number.NaN } }, "state", "invalid-state"],
 	["two-space bearer token", { state: { header: "Bearer  abcdefgh" } }, "state", "credential-in-state"],
-	["private key", { state: { key: "-----BEGIN PRIVATE KEY-----" } }, "state", "credential-in-state"],
-	["RSA private key", { state: { key: "-----BEGIN RSA PRIVATE KEY-----" } }, "state", "credential-in-state"],
+	["private key", { state: { key: ["-----BEGIN", "PRIVATE KEY-----"].join(" ") } }, "state", "credential-in-state"],
+	[
+		"RSA private key",
+		{ state: { key: ["-----BEGIN", "RSA PRIVATE KEY-----"].join(" ") } },
+		"state",
+		"credential-in-state",
+	],
 	["GitHub token", { state: { token: "ghp_abcdefghijklmnop" } }, "state", "credential-in-state"],
 	["fine-grained token", { state: { token: "github_pat_abcdefghijklmnop" } }, "state", "credential-in-state"],
 	["secret key", { state: { token: "sk-abcdefghijklmnop" } }, "state", "credential-in-state"],
@@ -582,7 +600,11 @@ test("valid unusual state is accepted: shared references, null prototypes, neste
 	const shared = { label: "same" };
 	const bare = Object.assign(Object.create(null) as Record<string, string>, { key: "value" });
 	const chat = vi.fn(() => messageStream(decisionMessage({ next_action: "stay", reply_addresses_message: true })));
-	const { request: decision } = await request({ questions: READINESS_QUESTIONS }, chat, "");
+	const { request: decision } = await request(
+		{ model: "decision-test/chat", questions: READINESS_QUESTIONS },
+		chat,
+		"",
+	);
 	for (const state of [
 		{ first: shared, second: shared },
 		{ bare },
@@ -607,6 +629,7 @@ test("the chat model receives one described schema property per question", async
 	);
 	const { request: decision } = await request(
 		{
+			model: "decision-test/chat",
 			questions: {
 				...READINESS_QUESTIONS,
 				severity: { type: "score", instructions: "How severe?", criteria: ["none", "minor", "major"] },
@@ -744,7 +767,11 @@ test("a classifier answer of the wrong type is invalid output when only a classi
 
 test("the deadline defaults to the httpIdleTimeoutMs setting, and retry settings reach the request", async () => {
 	const chat = vi.fn(() => createAssistantMessageEventStream());
-	const { request: decision } = await request({ questions: READINESS_QUESTIONS }, chat, "");
+	const { request: decision } = await request(
+		{ model: "decision-test/chat", questions: READINESS_QUESTIONS },
+		chat,
+		"",
+	);
 	const settings = SettingsManager.inMemory({ decisionModel: "" });
 	settings.getHttpIdleTimeoutMs = () => 25;
 	await assert.rejects(
@@ -754,7 +781,11 @@ test("the deadline defaults to the httpIdleTimeoutMs setting, and retry settings
 	const failing = vi.fn(() => {
 		throw new Error("connection refused");
 	});
-	const { request: retried } = await request({ questions: READINESS_QUESTIONS }, failing as never, "");
+	const { request: retried } = await request(
+		{ model: "decision-test/chat", questions: READINESS_QUESTIONS },
+		failing as never,
+		"",
+	);
 	const retrySettings = SettingsManager.inMemory({
 		decisionModel: "",
 		retry: { enabled: true, maxRetries: 1, baseDelayMs: 1 },
@@ -765,16 +796,24 @@ test("the deadline defaults to the httpIdleTimeoutMs setting, and retry settings
 	assert.equal(failing.mock.calls.length, 2);
 });
 
-test("an unknown decisionModel and a missing chat model are unavailable, and an invalid one is a config error", async () => {
+test("an unset, non-classifier, or unknown decisionModel is unavailable, and an invalid one is a config error", async () => {
 	const { request: decision } = await request({ questions: READINESS_QUESTIONS }, undefined, "missing/model");
+	for (const model of ["missing/model", "decision-test/chat", "auto"]) {
+		await assert.rejects(
+			decide({ ...decision, settings: SettingsManager.inMemory({ decisionModel: model }) }),
+			(error: unknown) =>
+				isDecisionModelUnavailableError(error) && error.reason === "not-in-catalog" && error.model === model,
+		);
+	}
 	await assert.rejects(
-		decide(decision),
+		decide({ ...decision, settings: SettingsManager.inMemory() }),
 		(error: unknown) =>
-			isDecisionModelUnavailableError(error) && error.reason === "not-in-catalog" && error.model === "missing/model",
+			isDecisionModelUnavailableError(error) && error.reason === "not-configured" && error.model === undefined,
 	);
 	await assert.rejects(
 		decide({ ...decision, settings: SettingsManager.inMemory(), currentModel: undefined }),
-		(error: unknown) => isDecisionModelUnavailableError(error) && error.reason === "no-chat-model",
+		(error: unknown) =>
+			isDecisionModelUnavailableError(error) && error.reason === "not-configured" && error.model === undefined,
 	);
 	await assert.rejects(
 		decide({ ...decision, settings: { getDecisionModel: () => " padded" } }),

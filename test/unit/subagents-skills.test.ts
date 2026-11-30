@@ -226,7 +226,7 @@ describe("subagent skill resolution", () => {
 			assert.match(debuggerRow, new RegExp(`\\b${capability}\\b`));
 		}
 		assert.doesNotMatch(debuggerRow, /`browser`/);
-		assert.match(guidance, /`tdd`, `agent-browser`, and `tmux` skills/);
+		assert.match(guidance, /`tdd`, `agent-browser`, `agent-desktop`, `herdr`, and `tmux` skills/);
 		assert.match(guidance, /Every builtin agent declares `intercom` for live coordination/);
 		assert.match(guidance, /`debugger` and `worker` also declare `contact_supervisor`/);
 		assert.match(guidance, /Parent tool restrictions and disabled Intercom still apply/);

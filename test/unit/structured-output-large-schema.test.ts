@@ -5,6 +5,7 @@ import { Type } from "typebox";
 import { test, vi } from "vitest";
 
 import {
+	chatDecisionModel,
 	decisionChatModel,
 	decisionMessage,
 	decisionRequest,
@@ -49,7 +50,7 @@ function requestFor(value: JsonObject) {
 test("ordinary routing accepts the last exact pair in a 1997-candidate schema", async () => {
 	const value = pairs.at(-1)!;
 	const { request, dispatch } = requestFor(value);
-	const result = await routeModel(request);
+	const result = await routeModel(request, undefined, { model: chatDecisionModel() });
 	assert.deepEqual(result.value, value);
 	assert.equal(dispatch.mock.calls.length, 1);
 });
@@ -63,7 +64,7 @@ for (const [name, value] of [
 	test(`ordinary routing rejects ${name} against all 1997 candidates after bounded repairs without normalization`, async () => {
 		const before = structuredClone(value);
 		const { request, dispatch } = requestFor(value);
-		await assert.rejects(routeModel(request), {
+		await assert.rejects(routeModel(request, undefined, { model: chatDecisionModel() }), {
 			name: "Error",
 			message:
 				/^Invalid structured output: response does not match the decision schema\. Failing paths: .{1,600}\. Routing output repair exhausted after 4 attempts\. Attempts: (?:\d\) stopReason=toolUse \d+ms(?:; |\.)){4}$/,

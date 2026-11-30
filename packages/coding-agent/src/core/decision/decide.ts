@@ -1,8 +1,8 @@
-import { type ClassifierAnswer, containsKnownEnvCredential } from "@bastani/atomic-ai";
+import { type ClassifierAnswer, containsKnownEnvCredential, isModelType } from "@bastani/atomic-ai";
 import { type TSchema, Type } from "@bastani/atomic-ai/utils/typebox/index";
 import { raceWithAbortSignal } from "../../utils/abort.js";
 import { type DecisionRunResult, decisionFailure, runDecision } from "../structured-output/index.js";
-import { resolveDecisionModel } from "../structured-output/resolver.js";
+import { resolveDecisionModel, resolveRegisteredClassifierModel } from "../structured-output/resolver.js";
 import type {
 	DecisionModelSelectionOptions,
 	StructuredDecisionQuestion,
@@ -229,12 +229,27 @@ function typedAnswers<Q extends DecisionQuestions>(
 	) as DecisionAnswers<Q>;
 }
 
+function resolveExplicitDecisionModel(
+	explicit: string,
+	modelRegistry: DecisionModelSelectionOptions["modelRegistry"],
+): StructuredOutputModel {
+	const classifier = resolveRegisteredClassifierModel(explicit, modelRegistry);
+	if (classifier) return { kind: "classifier", fullId: explicit, model: classifier };
+	const chat = modelRegistry
+		.getAll()
+		.find((candidate) => `${candidate.provider}/${candidate.id}` === explicit && isModelType(candidate, "chat"));
+	if (chat && chat.id !== "auto" && isModelType(chat, "chat")) {
+		return { kind: "chat", fullId: `${chat.provider}/${chat.id}`, model: chat };
+	}
+	throw new DecisionModelUnavailableError({ reason: "not-in-catalog", model: explicit });
+}
+
 /**
- * Ask the user's decision model typed questions about `state`. It resolves `decisionModel` once: a classifier answers
- * first, with each answer's probabilities; when the classifier fails, the current chat model answers without
- * probabilities, unless `requireProbabilities` is set. Code keeps control: the caller applies its own thresholds to
- * the answers and caches results if it needs to. Failures reject with a {@link DecisionError}; a cancellation rejects
- * with the signal's reason.
+ * Ask the configured classifier decision model typed questions about `state`. It resolves `decisionModel` once
+ * (throwing `DecisionModelUnavailableError` with reason `"not-configured"` when unset): a classifier answers first,
+ * with each answer's probabilities; when the classifier fails at runtime, the current chat model answers without
+ * probabilities, unless `requireProbabilities` is set. An explicit `request.model` overrides `decisionModel` for
+ * one call. Failures reject with a {@link DecisionError}; a cancellation rejects with the signal's reason.
  */
 export async function decide<const Q extends DecisionQuestions>(
 	request: DecisionRequest<Q>,
@@ -242,11 +257,14 @@ export async function decide<const Q extends DecisionQuestions>(
 	request.signal?.throwIfAborted();
 	request = snapshotRequest(request);
 	const settings = decisionSettings(request);
-	const model = resolveDecisionModel({
-		settings,
-		modelRegistry: request.modelRegistry,
-		currentModel: request.currentModel,
-	});
+	const model =
+		request.model !== undefined
+			? resolveExplicitDecisionModel(request.model, request.modelRegistry)
+			: resolveDecisionModel({
+					settings,
+					modelRegistry: request.modelRegistry,
+					currentModel: request.currentModel,
+				});
 	return decideOn(request, settings, model);
 }
 

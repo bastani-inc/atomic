@@ -468,6 +468,16 @@ Response contains the full catalog:
         "baseUrl": "https://api.morphllm.com/v1"
       }
     ],
+    "classifierModels": [
+      {
+        "type": "classifier",
+        "id": "jev-latest",
+        "name": "Jev Latest",
+        "provider": "typesafe",
+        "api": "typesafe-system-one",
+        "baseUrl": "https://api.typesafe.ai/v1"
+      }
+    ],
     "customAuthProviders": [
       {"id": "acme-gateway", "name": "Acme Gateway"}
     ],
@@ -491,6 +501,7 @@ Response contains the full catalog:
 ```
 
 - `compactorModels`: dedicated compactor models registered in the session (`morph/morph-compactor`, custom `models.json` compactors, and extension-registered compactors).
+- `classifierModels`: registered classifier models available for `decisionModel` (built-in, `models.json`, `llama.cpp`, and extension-registered classifiers).
 - `customAuthProviders`: extension-registered providers (`{ id, name }`) accepting API-key login through `login_provider` in interactive hosts.
 - `oauthProviders`: providers supporting interactive OAuth login (`{ id, name, loginLabel?, usesCallbackServer?, isSubscription? }`) through `login_provider` with `"authType": "oauth"`.
 - `providerAuthStatuses`: auth status of extension-registered providers (`{ provider, status }`, where `status` is `{ configured: boolean, source?, label? }`) when credentials do not come from `auth.json` (for example, an environment variable).
@@ -817,7 +828,7 @@ Response:
 
 #### set_decision_model
 
-Switch the active decision model immediately without restarting or reloading, and persist it to global or project settings (pass `"persist": false` to update only in-memory session state). Pass `""` or `"auto"` for Automatic (current chat model), or an exact registered classifier or chat `provider/model` ID. Unlike `set_compaction_model`, invalid values return a plain `{ success: false, error }` response without `errorCode`.
+Switch the active classifier decision model immediately without restarting or running `/reload`, and persist it to global or project settings (pass `"persist": false` to update only in-memory session state). Pass an exact registered classifier `provider/model` ID, or `""` to unset it. Omitting `scope` updates project settings when the trusted project already defines `decisionModel`, otherwise global settings. Invalid formats or non-classifier models return `errorCode: "decision_error"` with a serialized `DecisionConfigError` or `DecisionModelUnavailableError` that `RpcClient` rehydrates automatically without changing the active setting.
 
 ```json
 {"type": "set_decision_model", "model": "typesafe/jev-latest", "scope": "global"}
@@ -2264,6 +2275,7 @@ Some errors attach typed `errorCode` and `errorDetails` properties that `RpcClie
 | `errorCode` | `errorDetails` shape | When returned |
 | --- | --- | --- |
 | `"compaction_error"` | `SerializedCompactionError` (`name`, `code`, `message`, `hint`, `retryable`, `fields`, optional `cause`) | `compact` or `set_compaction_model` failed with a typed `CompactionError` (`CompactionStateError`, `CompactionCancelledError`, `CompactionConfigError`, or `CompactorFailure`). |
+| `"decision_error"` | `SerializedDecisionError` (`name`, `code`, `message`, `hint`, `retryable`, `fields`, optional `cause`) | `set_decision_model` failed with a typed `DecisionError` (`DecisionConfigError` or `DecisionModelUnavailableError`). |
 | `"debug_error"` | `SerializedDebugError` (`name`, `code`, `message`, `hint`, `retryable`, `fields`) | Invalid argument passed to `set_debug`. |
 | `"missing_session_cwd"` | `SerializedMissingSessionCwdError` (`sessionCwd`, `fallbackCwd`, optional `sessionFile`) | `switch_session` or `import_session` when the recorded `cwd` does not exist and `cwdOverride` was omitted. |
 | `"credential_synchronization"` | `{ providerId: string, operation: "save" \| "logout" \| "oauth" }` | Credential persistence could not synchronize with the active provider store. |

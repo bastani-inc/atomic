@@ -26,6 +26,7 @@ import type {
 	StructuredDecisionQuestion,
 } from "../../packages/coding-agent/src/core/structured-output/types.js";
 import {
+	chatDecisionModel,
 	choiceDecisionSchema,
 	decisionChatModel,
 	decisionClassifier,
@@ -65,14 +66,18 @@ for (const [label, questions] of MALFORMED) {
 		const dispatch = vi.fn(() => messageStream(decisionMessage()));
 		const { registry } = await registeredDecisionRuntime(dispatch);
 		await assert.rejects(
-			routeModel({
-				...decisionRequest(),
-				modelRegistry: registry,
-				classifier: {
-					questions: questions as Record<string, StructuredDecisionQuestion>,
-					decode: () => ({ route: "review" as const }),
+			routeModel(
+				{
+					...decisionRequest(),
+					modelRegistry: registry,
+					classifier: {
+						questions: questions as Record<string, StructuredDecisionQuestion>,
+						decode: () => ({ route: "review" as const }),
+					},
 				},
-			}),
+				undefined,
+				{ model: chatDecisionModel() },
+			),
 			/questions require nonempty IDs, full instructions and described Choice candidates/,
 		);
 		assert.equal(dispatch.mock.calls.length, 0);
@@ -82,52 +87,82 @@ for (const [label, questions] of MALFORMED) {
 test("the decision engine accepts described yes/no and two-level score questions", async () => {
 	const dispatch = vi.fn(() => messageStream(decisionMessage({ route: "review" })));
 	const { registry } = await registeredDecisionRuntime(dispatch);
-	const result = await routeModel({
-		...decisionRequest(),
-		schema: choiceDecisionSchema,
-		modelRegistry: registry,
-		classifier: {
-			questions: {
-				yes: { type: "bool", instructions: "Yes?", criteria: { true: "Yes", false: "No" } },
-				grade: { type: "score", instructions: "Grade", criteria: ["low", "high"] },
+	const result = await routeModel(
+		{
+			...decisionRequest(),
+			schema: choiceDecisionSchema,
+			modelRegistry: registry,
+			classifier: {
+				questions: {
+					yes: { type: "bool", instructions: "Yes?", criteria: { true: "Yes", false: "No" } },
+					grade: { type: "score", instructions: "Grade", criteria: ["low", "high"] },
+				},
+				decode: () => ({ route: "review" as const }),
 			},
-			decode: () => ({ route: "review" as const }),
 		},
-	});
+		undefined,
+		{ model: chatDecisionModel() },
+	);
 	assert.deepEqual(result.value, { route: "review" });
 });
 
-for (const [decisionModel, expected] of [
-	["", "decision-test/chat"],
-	["auto", "decision-test/chat"],
-	["decision-test/classifier", "decision-test/classifier"],
+test('structured output without its own model starts on a configured classifier decisionModel="decision-test/classifier" (#4358)', async () => {
+	const dispatch = vi.fn(() => messageStream(decisionMessage({ route: "review" })));
+	const classify = vi.fn(async () => ({
+		api: decisionClassifier.api,
+		provider: decisionClassifier.provider,
+		model: decisionClassifier.id,
+		answers: { route: { type: "choice" as const, choice: '"review"', probabilities: {}, confidence: 1 } },
+		stopReason: "stop" as const,
+		timestamp: 1,
+	}));
+	const result = await generateStructuredOutput({
+		...structuredOutputRequest(),
+		settings: SettingsManager.inMemory({ decisionModel: "decision-test/classifier" }),
+		modelRegistry: {
+			getAll: () => [decisionChatModel],
+			streamSimple: dispatch,
+			getClassifierModel: () => decisionClassifier,
+			classify,
+		},
+	});
+	assert.equal(result.model, "decision-test/classifier");
+	assert.deepEqual(result.value, { route: "review" });
+	assert.equal(result.fallback, undefined);
+	assert.equal(result.modelAttempts, undefined);
+	assert.equal(classify.mock.calls.length, 1);
+	assert.equal(dispatch.mock.calls.length, 0);
+});
+
+for (const [decisionModel, expectedReason] of [
+	["", "not-configured"],
+	["auto", "not-in-catalog"],
+	["decision-test/chat", "not-in-catalog"],
 ] as const) {
-	test(`structured output without its own model starts on decisionModel=${JSON.stringify(decisionModel)} (#4358)`, async () => {
+	test(`structured output without its own model refuses decisionModel=${JSON.stringify(decisionModel)} before any request (#4358)`, async () => {
 		const dispatch = vi.fn(() => messageStream(decisionMessage({ route: "review" })));
-		const classify = vi.fn(async () => ({
-			api: decisionClassifier.api,
-			provider: decisionClassifier.provider,
-			model: decisionClassifier.id,
-			answers: { route: { type: "choice" as const, choice: '"review"', probabilities: {}, confidence: 1 } },
-			stopReason: "stop" as const,
-			timestamp: 1,
-		}));
-		const result = await generateStructuredOutput({
-			...structuredOutputRequest(),
-			settings: SettingsManager.inMemory({ decisionModel }),
-			modelRegistry: {
-				getAll: () => [decisionChatModel],
-				streamSimple: dispatch,
-				getClassifierModel: () => decisionClassifier,
-				classify,
-			},
-		});
-		assert.equal(result.model, expected);
-		assert.deepEqual(result.value, { route: "review" });
-		assert.equal(result.fallback, undefined);
-		assert.equal(result.modelAttempts, undefined);
-		assert.equal(classify.mock.calls.length, expected === "decision-test/classifier" ? 1 : 0);
-		assert.equal(dispatch.mock.calls.length, expected === "decision-test/chat" ? 1 : 0);
+		const classify = vi.fn();
+		await assert.rejects(
+			generateStructuredOutput({
+				...structuredOutputRequest(),
+				settings: SettingsManager.inMemory({ decisionModel }),
+				modelRegistry: {
+					getAll: () => [decisionChatModel],
+					streamSimple: dispatch,
+					getClassifierModel: (provider, id) =>
+						provider === decisionClassifier.provider && id === decisionClassifier.id
+							? decisionClassifier
+							: undefined,
+					classify,
+				},
+			}),
+			(error: unknown) =>
+				isDecisionModelUnavailableError(error) &&
+				error.reason === expectedReason &&
+				error.model === (decisionModel || undefined),
+		);
+		assert.equal(classify.mock.calls.length, 0);
+		assert.equal(dispatch.mock.calls.length, 0);
 	});
 }
 
@@ -302,7 +337,7 @@ test("the structured_output tool tells the calling model it starts on the decisi
 	);
 	assert.equal(
 		(StructuredOutputParameters.properties.model as { description?: string }).description,
-		"Exact provider/model ID of a chat or classifier model, such as typesafe/jev-latest. Omit to use the configured decision model, which defaults to the current chat model.",
+		"Exact provider/model ID of a chat or classifier model, such as typesafe/jev-latest. Omit to use the configured classifier decision model.",
 	);
 	const tool = createStructuredOutputTool({ schema: choiceDecisionSchema });
 	assert.equal(
@@ -484,13 +519,19 @@ test("structured output on the decision model reports a provider failure as a De
 
 test("structured output on the decision model reports exhausted repairs as a DecisionOutputError (#4358)", async () => {
 	const dispatch = vi.fn(() => messageStream(decisionMessage({ route: "maybe" })));
+	const classify = vi.fn(async () => ({ ...CLASSIFIED_REVIEW, answers: {} }));
 	await assert.rejects(
-		structuredOutputOnDecisionModel("decision-test/chat", { streamSimple: dispatch }),
+		structuredOutputOnDecisionModel("decision-test/classifier", {
+			streamSimple: dispatch,
+			getClassifierModel: () => decisionClassifier,
+			classify,
+		}),
 		(error: unknown) =>
 			isDecisionOutputError(error) &&
-			error.model === "decision-test/chat" &&
+			error.model === "decision-test/classifier" &&
 			/output repair exhausted after 4 attempts/.test(error.detail ?? ""),
 	);
+	assert.equal(classify.mock.calls.length, 1);
 	assert.equal(dispatch.mock.calls.length, 4);
 });
 

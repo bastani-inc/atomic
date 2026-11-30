@@ -670,7 +670,7 @@ test.each(["cwd decision", "startup settlement"])(
 				await cli.waitForScreen((s) => s.includes("Search settings"), STARTUP_TIMEOUT_MS, "Settings");
 				cli.write("decision model");
 				await cli.waitForScreen(
-					(s) => /∀ Decision model +Automatic/.test(s),
+					(s) => /∀ Decision model +Not set/.test(s),
 					STARTUP_TIMEOUT_MS,
 					"the original parent",
 				);
@@ -685,9 +685,13 @@ test.each(["cwd decision", "startup settlement"])(
 				} else {
 					assert.doesNotMatch(cli.screen(), /\/projectapproved/);
 				}
-				assert.match(cli.screen(), /∀ Decision model +Automatic/);
+				assert.match(cli.screen(), /∀ Decision model +Not set/);
 				cli.write("\r");
-				await cli.waitForScreen((s) => s.includes("A classifier answers"), STARTUP_TIMEOUT_MS, "the new child");
+				await cli.waitForScreen(
+					(s) => s.includes("Choose a registered classifier"),
+					STARTUP_TIMEOUT_MS,
+					"the new child",
+				);
 				assert.match(cli.screen(), /Saves to project settings\./);
 				assert.match(cli.screen(), /∀ ● fixture\/project/);
 			},

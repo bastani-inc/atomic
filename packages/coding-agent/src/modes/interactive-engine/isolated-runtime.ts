@@ -13,6 +13,7 @@ import type {
 } from "../../core/agent-session-types.js";
 import { reportDebugAsync } from "../../core/debug.ts";
 import { onDebugSettingChange } from "../../core/debug-setting.ts";
+import { DecisionConfigError, DecisionModelUnavailableError } from "../../core/decision/errors.js";
 import type { ResourceOverlap } from "../../core/diagnostics.ts";
 import type { ExtensionError } from "../../core/extensions/index.js";
 import type { SessionRecoveryReason } from "../../core/extensions/session-events.ts";
@@ -36,6 +37,7 @@ import {
 	SESSION_HISTORY_SCAN_ENTRIES,
 	type SessionHistoryPage,
 } from "../../core/storage/session/types.js";
+import { splitProviderModelId, validateDecisionModelFormat } from "../../core/structured-output/resolver.js";
 import type { AccountUsage, UsageRow } from "../../core/subscription-usage.js";
 import type { StopAllBackgroundOutcome } from "../../core/tasks/stop-all.ts";
 import type { ToolStatusReport } from "../../core/tool-status.js";
@@ -1968,8 +1970,8 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 			},
 			setCompactionModel: {
 				configurable: true,
-				value: (model: string, scope?: "global" | "project") => {
-					session.settingsManager.setCompactionModel(model, scope);
+				value: (model: string, scope?: "global" | "project", options?: { persist?: boolean }) => {
+					session.settingsManager.setCompactionModel(model, scope, options);
 					this.dispatchBestEffort(
 						"set compaction model",
 						this.client.setCompactionModel(model, scope, { persist: false }),
@@ -1978,11 +1980,24 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 			},
 			setDecisionModel: {
 				configurable: true,
-				value: (model: string, scope?: "global" | "project") => {
-					session.settingsManager.setDecisionModel(model, scope);
+				value: (model: string, scope?: "global" | "project", options?: { persist?: boolean }) => {
+					if (scope !== undefined && scope !== "global" && scope !== "project") {
+						throw new DecisionConfigError({ code: "invalid-setting", source: "sdk", field: "scope" });
+					}
+					if (options?.persist !== undefined && typeof options.persist !== "boolean") {
+						throw new DecisionConfigError({ code: "invalid-setting", source: "sdk", field: "persist" });
+					}
+					const validated = validateDecisionModelFormat(model, "sdk", scope);
+					if (validated !== "") {
+						const parts = splitProviderModelId(validated)!;
+						if (!session.modelRuntime.getModelOfType("classifier", parts.provider, parts.modelId)) {
+							throw new DecisionModelUnavailableError({ reason: "not-in-catalog", model: validated });
+						}
+					}
+					session.settingsManager.setDecisionModel(validated, scope, options);
 					this.dispatchBestEffort(
 						"set decision model",
-						this.client.setDecisionModel(model, scope, { persist: false }),
+						this.client.setDecisionModel(validated, scope, { persist: false }),
 					);
 				},
 			},

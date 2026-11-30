@@ -21,6 +21,7 @@ import { SettingsManager } from "../../packages/coding-agent/src/core/settings-m
 
 import { resolveDecisionModel } from "../../packages/coding-agent/src/core/structured-output/resolver.js";
 import {
+	chatDecisionModel,
 	decisionMessage,
 	decisionRequest,
 	decisionSchema,
@@ -99,8 +100,8 @@ afterEach(() => {
 	vi.useRealTimers();
 });
 
-for (const setting of ["test/alternate", "typesafe/jev-latest", "judge/general-classifier", "", "auto"] as const) {
-	test(`router resolves ${JSON.stringify(setting)} only through its model registry`, () => {
+for (const setting of ["typesafe/jev-latest", "judge/general-classifier"] as const) {
+	test(`router resolves registered classifier ${JSON.stringify(setting)} only through its model registry`, () => {
 		vi.stubEnv("TYPESAFE_API_KEY", "mock-key");
 		const settings = SettingsManager.inMemory({ decisionModel: setting });
 		const registry = {
@@ -111,37 +112,79 @@ for (const setting of ["test/alternate", "typesafe/jev-latest", "judge/general-c
 				return undefined;
 			},
 		};
-		const expected = setting === "" || setting === "auto" ? "test/chat" : setting;
-		assert.equal(resolveDecisionModel({ settings, modelRegistry: registry, currentModel: chat }).fullId, expected);
+		const resolved = resolveDecisionModel({ settings, modelRegistry: registry, currentModel: chat });
+		assert.equal(resolved.kind, "classifier");
+		assert.equal(resolved.fullId, setting);
 		assert.equal(settings.getDefaultModel(), undefined);
 		assert.equal(chat.id, "chat");
 	});
 }
 
-test("router credentials alone never change automatic model selection", async () => {
+for (const setting of ["test/alternate", "auto", ""] as const) {
+	test(`router refuses non-classifier or unset setting ${JSON.stringify(setting)} without falling back to chat`, () => {
+		vi.stubEnv("TYPESAFE_API_KEY", "mock-key");
+		const settings = SettingsManager.inMemory({ decisionModel: setting });
+		const registry = {
+			...modelRegistry,
+			getClassifierModel: (provider: string, id: string) => {
+				if (provider === classifier.provider && id === classifier.id) return classifier;
+				if (provider === otherClassifier.provider && id === otherClassifier.id) return otherClassifier;
+				return undefined;
+			},
+		};
+		assert.throws(
+			() => resolveDecisionModel({ settings, modelRegistry: registry, currentModel: chat }),
+			(error: unknown) =>
+				isDecisionModelUnavailableError(error) &&
+				(setting === ""
+					? error.reason === "not-configured" && error.model === undefined
+					: error.reason === "not-in-catalog" && error.model === setting),
+		);
+		assert.equal(settings.getDefaultModel(), undefined);
+		assert.equal(chat.id, "chat");
+	});
+}
+
+test("classifier credentials alone never auto-select a decision model", async () => {
 	vi.stubEnv("TYPESAFE_API_KEY", "mock-key");
 	const classify = vi.fn(async () => classifierResult());
 	const request = classifierRequest(classify, chat);
 	const dispatch = vi.fn(() => messageStream(decisionMessage()));
-	const result = await routeModel({
-		...request,
-		settings: SettingsManager.inMemory({ decisionModel: "auto" }),
-		currentModel: chat,
-		modelRegistry: { ...request.modelRegistry, getAll: () => [chat], streamSimple: dispatch },
-	});
-	assert.equal(result.model, "test/chat");
+	const registry = { ...request.modelRegistry, getAll: () => [chat], streamSimple: dispatch };
+	await assert.rejects(
+		routeModel({
+			...request,
+			settings: SettingsManager.inMemory({ decisionModel: "" }),
+			currentModel: chat,
+			modelRegistry: registry,
+		}),
+		(error: unknown) => isDecisionModelUnavailableError(error) && error.reason === "not-configured",
+	);
+	await assert.rejects(
+		routeModel({
+			...request,
+			settings: SettingsManager.inMemory({ decisionModel: "auto" }),
+			currentModel: chat,
+			modelRegistry: registry,
+		}),
+		(error: unknown) =>
+			isDecisionModelUnavailableError(error) && error.reason === "not-in-catalog" && error.model === "auto",
+	);
 	assert.equal(classify.mock.calls.length, 0);
-	assert.equal(dispatch.mock.calls.length, 1);
+	assert.equal(dispatch.mock.calls.length, 0);
 });
 
-test("empty default reads the current chat model on each invocation", () => {
+test("empty default is unset and refuses resolution even when a current chat model exists", () => {
 	vi.stubEnv("TYPESAFE_API_KEY", "");
 	const settings = SettingsManager.inMemory();
 	assert.equal(settings.getDecisionModel(), "");
-	assert.equal(resolveDecisionModel({ settings, modelRegistry, currentModel: alternate }).fullId, "test/alternate");
+	assert.throws(
+		() => resolveDecisionModel({ settings, modelRegistry, currentModel: alternate }),
+		(error: unknown) => isDecisionModelUnavailableError(error) && error.reason === "not-configured",
+	);
 	assert.throws(
 		() => resolveDecisionModel({ settings, modelRegistry }),
-		(error: unknown) => isDecisionModelUnavailableError(error) && error.reason === "no-chat-model",
+		(error: unknown) => isDecisionModelUnavailableError(error) && error.reason === "not-configured",
 	);
 });
 
@@ -166,16 +209,25 @@ for (const explicit of [
 	});
 }
 
-test("a registered classifier is not selected as the current execution chat model", () => {
-	const settings = SettingsManager.inMemory({ decisionModel: "auto" });
+test("a registered classifier is not selected automatically when decisionModel is unset or auto", () => {
 	assert.throws(
 		() =>
 			resolveDecisionModel({
-				settings,
+				settings: SettingsManager.inMemory({ decisionModel: "" }),
 				modelRegistry: { ...modelRegistry, getClassifierModel: () => classifier },
 				currentModel: undefined,
 			}),
-		(error: unknown) => isDecisionModelUnavailableError(error) && error.reason === "no-chat-model",
+		(error: unknown) => isDecisionModelUnavailableError(error) && error.reason === "not-configured",
+	);
+	assert.throws(
+		() =>
+			resolveDecisionModel({
+				settings: SettingsManager.inMemory({ decisionModel: "auto" }),
+				modelRegistry: { ...modelRegistry, getClassifierModel: () => classifier },
+				currentModel: undefined,
+			}),
+		(error: unknown) =>
+			isDecisionModelUnavailableError(error) && error.reason === "not-in-catalog" && error.model === "auto",
 	);
 });
 
@@ -206,13 +258,14 @@ test("ordinary entrypoint uses configured provider/auth, complete state, one sch
 	const { runtime, registry } = await registeredDecisionRuntime(dispatch);
 	const request = { ...decisionRequest(), modelRegistry: registry };
 	const before = JSON.stringify(request.currentModel);
-	const result = await routeModel(request);
+	const beforeSetting = request.settings.getDecisionModel();
+	const result = await routeModel(request, undefined, { model: chatDecisionModel() });
 	assert.deepEqual(result.value, { route: "review", limit: 1.23456789 });
 	assert.equal(result.model, "decision-test/chat");
 	assert.deepEqual(result.usage, { inputTokens: 20, outputTokens: 10 });
 	assert.equal(dispatch.mock.calls.length, 1);
 	assert.equal(JSON.stringify(request.currentModel), before);
-	assert.equal(request.settings.getDecisionModel(), "decision-test/chat");
+	assert.equal(request.settings.getDecisionModel(), beforeSetting);
 	assert.equal(
 		runtime.getModels().some((model) => model.provider === "typesafe-ai"),
 		false,
@@ -231,7 +284,9 @@ for (const failure of ["synchronous throw", "result rejection"] as const) {
 			return stream;
 		});
 		await assert.rejects(
-			routeModel({ ...request, modelRegistry: { ...request.modelRegistry, streamSimple: dispatch } }),
+			routeModel({ ...request, modelRegistry: { ...request.modelRegistry, streamSimple: dispatch } }, undefined, {
+				model: chatDecisionModel(),
+			}),
 			(error: Error) => {
 				assert.doesNotMatch(String(error.stack), /private upstream payload|mock-secret/);
 				assert.equal(error.cause, undefined);
@@ -256,7 +311,9 @@ for (const args of invalidArguments) {
 		const dispatch = vi.fn(() => messageStream(decisionMessage(args)));
 		const request = decisionRequest();
 		await assert.rejects(
-			routeModel({ ...request, modelRegistry: { ...request.modelRegistry, streamSimple: dispatch } }),
+			routeModel({ ...request, modelRegistry: { ...request.modelRegistry, streamSimple: dispatch } }, undefined, {
+				model: chatDecisionModel(),
+			}),
 			/Invalid structured output/,
 		);
 		assert.equal(dispatch.mock.calls.length, 4);
@@ -267,10 +324,14 @@ for (const limit of [undefined, 0, 1.23456789, Number.MAX_SAFE_INTEGER]) {
 	test(`ordinary decision preserves exact zero, omission and large limits: ${limit}`, async () => {
 		const args = { route: "review", ...(limit === undefined ? {} : { limit }) };
 		const request = decisionRequest();
-		const result = await routeModel({
-			...request,
-			modelRegistry: { ...request.modelRegistry, streamSimple: () => messageStream(decisionMessage(args)) },
-		});
+		const result = await routeModel(
+			{
+				...request,
+				modelRegistry: { ...request.modelRegistry, streamSimple: () => messageStream(decisionMessage(args)) },
+			},
+			undefined,
+			{ model: chatDecisionModel() },
+		);
 		assert.deepEqual(result.value, args);
 		assert.equal(Object.hasOwn(result.value, "limit"), limit !== undefined);
 	});
@@ -291,7 +352,9 @@ for (const kind of ["text", "multiple", "wrong-tool", "error", "aborted", "lengt
 		const request = decisionRequest();
 		const dispatch = vi.fn(() => messageStream(message));
 		await assert.rejects(
-			routeModel({ ...request, modelRegistry: { ...request.modelRegistry, streamSimple: dispatch } }),
+			routeModel({ ...request, modelRegistry: { ...request.modelRegistry, streamSimple: dispatch } }, undefined, {
+				model: chatDecisionModel(),
+			}),
 			/Structured output/,
 		);
 		assert.equal(dispatch.mock.calls.length, kind === "error" || kind === "aborted" ? 1 : 4);
@@ -437,11 +500,15 @@ test("a chat 529-style error retries then succeeds (#3206)", async () => {
 				})
 			: messageStream(decisionMessage()),
 	);
-	const result = await routeModel({
-		...request,
-		retry: FAST_RETRY,
-		modelRegistry: { ...request.modelRegistry, streamSimple: dispatch },
-	});
+	const result = await routeModel(
+		{
+			...request,
+			retry: FAST_RETRY,
+			modelRegistry: { ...request.modelRegistry, streamSimple: dispatch },
+		},
+		undefined,
+		{ model: chatDecisionModel() },
+	);
 	assert.deepEqual(result.value, { route: "review", limit: 1.23456789 });
 	assert.equal(dispatch.mock.calls.length, 2);
 });
@@ -516,14 +583,20 @@ test("independent overlapping decisions cannot share state, candidates or cancel
 		return streams[contexts.length - 1];
 	});
 	const registry = { ...request.modelRegistry, streamSimple: dispatch };
-	const first = routeModel({
-		...request,
-		modelRegistry: registry,
-		state: { task: "first task" },
-		signal: controller.signal,
-	});
+	const first = routeModel(
+		{
+			...request,
+			modelRegistry: registry,
+			state: { task: "first task" },
+			signal: controller.signal,
+		},
+		undefined,
+		{ model: chatDecisionModel() },
+	);
 	const rejected = assert.rejects(first, /cancelled/);
-	const second = routeModel({ ...request, modelRegistry: registry, state: { task: "second task" } });
+	const second = routeModel({ ...request, modelRegistry: registry, state: { task: "second task" } }, undefined, {
+		model: chatDecisionModel(),
+	});
 	controller.abort();
 	streams[1].push({ type: "done", reason: "toolUse", message: decisionMessage({ route: "none" }) });
 	await rejected;

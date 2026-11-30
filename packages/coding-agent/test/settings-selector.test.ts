@@ -254,10 +254,12 @@ function openRouterSubmenu(
 	return item!.submenu!(item!.currentValue, done) as Container;
 }
 
-test("router settings list registered classifiers and use the current chat model by default", () => {
+test("router settings list registered classifiers only and default to Not set", () => {
 	const config = settingsConfig({
 		decisionModel: "",
-		availableDefaultModels: [],
+		availableDefaultModels: [
+			{ id: "only", provider: "chat", name: "Chat model" },
+		] as SettingsConfig["availableDefaultModels"],
 		availableClassifierModels: [
 			{ type: "classifier", provider: "judge", id: "custom", name: "Custom classifier" },
 		] as SettingsConfig["availableClassifierModels"],
@@ -265,17 +267,19 @@ test("router settings list registered classifiers and use the current chat model
 	const changed = vi.fn();
 	const done = vi.fn();
 	const submenu = openRouterSubmenu(config, changed, done);
-	expect(render(submenu)).toContain("Automatic");
-	expect(render(submenu)).toContain("Use the current chat model");
-	expect(render(submenu)).toContain("judge/custom");
-	expect(render(submenu)).not.toContain("typesafe/jev-latest");
+	const shown = render(submenu);
+	expect(shown).toContain("Not set");
+	expect(shown).toContain("No classifier configured; decisions raise an error until set");
+	expect(shown).toContain("judge/custom");
+	expect(shown).not.toContain("typesafe/jev-latest");
+	expect(shown).not.toContain("chat/only");
 	submenu.handleInput?.("\x1b[B");
 	expect(changed).not.toHaveBeenCalled();
 	submenu.handleInput?.("\r");
 	expect(changed).toHaveBeenCalledExactlyOnceWith("judge/custom");
 	expect(done).toHaveBeenCalledWith("judge/custom");
 	expect(config.decisionModel).toBe("judge/custom");
-	expect(config.availableDefaultModels).toEqual([]);
+	expect(config.availableDefaultModels?.[0].id).toBe("only");
 
 	const reopened = openRouterSubmenu(config, changed);
 	expect(render(reopened)).toContain("∀ ● judge/custom");
@@ -283,6 +287,28 @@ test("router settings list registered classifiers and use the current chat model
 	reopened.handleInput?.("\r");
 	expect(changed).toHaveBeenLastCalledWith("");
 	expect(config.decisionModel).toBe("");
+});
+
+test("router settings sort authenticated classifiers first and show login hints for unauthenticated providers", () => {
+	const config = settingsConfig({
+		decisionModel: "",
+		availableClassifierModels: [
+			{ type: "classifier", provider: "alpha", id: "unauth", name: "Alpha classifier" },
+			{ type: "classifier", provider: "zeta", id: "ready", name: "Zeta classifier" },
+			{ type: "classifier", provider: "beta", id: "ready", name: "Beta classifier" },
+		] as SettingsConfig["availableClassifierModels"],
+		classifierProviderAuth: { alpha: false, beta: true, zeta: true },
+	});
+	const output = render(openRouterSubmenu(config, vi.fn()));
+	const betaPos = output.indexOf("beta/ready");
+	const zetaPos = output.indexOf("zeta/ready");
+	const alphaPos = output.indexOf("alpha/unauth");
+	expect(betaPos).toBeGreaterThan(-1);
+	expect(zetaPos).toBeGreaterThan(betaPos);
+	expect(alphaPos).toBeGreaterThan(zetaPos);
+	expect(output).toContain("Alpha classifier · requires /login alpha");
+	expect(output).not.toContain("requires /login beta");
+	expect(output).not.toContain("requires /login zeta");
 });
 
 test("router settings search a registered non-Jev classifier without changing chat defaults", () => {
@@ -303,22 +329,26 @@ test("router settings search a registered non-Jev classifier without changing ch
 	expect(config.thinkingLevel).toBe("off");
 });
 
-test("router settings search exact provider/model IDs without changing chat defaults", () => {
+test("router settings search exact classifier provider/model IDs without changing chat defaults", () => {
 	const config = settingsConfig({
 		decisionModel: "",
 		availableDefaultModels: [
-			{ id: "nested/model", provider: "test", name: "Test model", reasoning: true },
+			{ id: "chat-only", provider: "test", name: "Chat model", reasoning: true },
 		] as SettingsConfig["availableDefaultModels"],
-		modelThinkingLevels: { "test/nested/model": "high" },
+		availableClassifierModels: [
+			{ type: "classifier", id: "nested/model", provider: "test", name: "Test classifier" },
+		] as SettingsConfig["availableClassifierModels"],
+		modelThinkingLevels: { "test/chat-only": "high" },
 	});
 	const changed = vi.fn();
 	const submenu = openRouterSubmenu(config, changed);
+	expect(render(submenu)).not.toContain("test/chat-only");
 	for (const character of "nested") submenu.handleInput?.(character);
 	expect(render(submenu)).toContain("∀ ○ test/nested/model");
 	expect(changed).not.toHaveBeenCalled();
 	submenu.handleInput?.("\r");
 	expect(changed).toHaveBeenCalledExactlyOnceWith("test/nested/model");
-	expect(config.modelThinkingLevels).toEqual({ "test/nested/model": "high" });
+	expect(config.modelThinkingLevels).toEqual({ "test/chat-only": "high" });
 	expect(config.thinkingLevel).toBe("off");
 });
 
@@ -351,7 +381,7 @@ test("router picker marks an unavailable classifier ID and excludes non-chat exe
 	expect(output).not.toContain("judge/jev");
 });
 
-test("router menu saves settings.json and Automatic clears only the router selection", async () => {
+test("router menu saves settings.json and Not set clears only the router selection", async () => {
 	const directory = mkdtempSync(join(tmpdir(), "atomic-router-settings-"));
 	try {
 		const file = join(directory, "settings.json");
@@ -382,21 +412,29 @@ test("router menu saves settings.json and Automatic clears only the router selec
 	}
 });
 
-test("decision model setter accepts auto and rejects malformed IDs with a typed error", () => {
+test("decision model setter rejects auto and malformed IDs with a typed error", () => {
 	const manager = SettingsManager.inMemory({ decisionModel: "judge/custom" });
-	for (const value of [" judge/custom", "judge/custom "]) {
+	for (const value of [" judge/custom", "judge/custom ", "auto", "no-slash", "/model", "provider/"]) {
 		expect(() => manager.setDecisionModel(value)).toThrow(
 			expect.objectContaining({ name: "DecisionConfigError", code: "invalid-setting", field: "decisionModel" }),
 		);
 	}
+	expect(() => manager.setDecisionModel("judge/custom", "workspace" as never)).toThrow(
+		expect.objectContaining({ name: "DecisionConfigError", code: "invalid-setting", field: "scope" }),
+	);
+	expect(() => manager.setDecisionModel("judge/custom", "global", { persist: "yes" as never })).toThrow(
+		expect.objectContaining({ name: "DecisionConfigError", code: "invalid-setting", field: "persist" }),
+	);
 	expect(manager.getDecisionModel()).toBe("judge/custom");
-	manager.setDecisionModel("auto");
-	expect(manager.getDecisionModel()).toBe("auto");
+	manager.setDecisionModel("");
+	expect(manager.getDecisionModel()).toBe("");
 	const submenu = openRouterSubmenu(settingsConfig({ decisionModel: manager.getDecisionModel() }), vi.fn());
-	expect(render(submenu)).toContain("∀ ● Automatic");
+	expect(render(submenu)).toContain("∀ ● Not set");
+	const legacyAutoSubmenu = openRouterSubmenu(settingsConfig({ decisionModel: "auto" }), vi.fn());
+	expect(render(legacyAutoSubmenu)).toContain("∀ ● Not set");
 });
 
-test("router menu edits the project override including Automatic without changing global defaults", async () => {
+test("router menu edits the project override including Not set without changing global defaults", async () => {
 	const directory = mkdtempSync(join(tmpdir(), "atomic-project-router-"));
 	try {
 		mkdirSync(join(directory, ".atomic"));
@@ -412,13 +450,13 @@ test("router menu edits the project override including Automatic without changin
 				settingsConfig({
 					decisionModel: manager.getDecisionModel(),
 					decisionModelScope: scope,
-					availableDefaultModels: [
-						{ id: "nested/model", provider: "test", name: "Test model" },
-					] as SettingsConfig["availableDefaultModels"],
+					availableClassifierModels: [
+						{ type: "classifier", id: "nested/model", provider: "test", name: "Test classifier" },
+					] as SettingsConfig["availableClassifierModels"],
 				}),
 				(model) => manager.setDecisionModel(model, scope),
 			);
-			for (const character of next ? "nested" : "Automatic") menu.handleInput?.(character);
+			for (const character of next ? "nested" : "Not set") menu.handleInput?.(character);
 			menu.handleInput?.("\r");
 			await manager.flush();
 			expect(manager.getDecisionModel()).toBe(next);
@@ -582,15 +620,15 @@ test("image and UI toggles follow the compaction rows in both terminal kinds (#4
 	}
 });
 
-test("/settings shows the decision model, its scope and what Automatic means (#4358)", () => {
+test("/settings shows the decision model, its scope and what Not set means (#4358)", () => {
 	const item = (config: SettingsConfig) =>
 		buildSettingsItems(config, {} as SettingsCallbacks).find(({ id }) => id === "decision-model");
-	assert.equal(item(settingsConfig({ decisionModel: "" }))?.currentValue, "Automatic");
-	assert.equal(item(settingsConfig({ decisionModel: "auto" }))?.currentValue, "Automatic");
+	assert.equal(item(settingsConfig({ decisionModel: "" }))?.currentValue, "Not set");
+	assert.equal(item(settingsConfig({ decisionModel: "auto" }))?.currentValue, "Not set");
 	assert.equal(item(settingsConfig({ decisionModel: "judge/custom" }))?.currentValue, "judge/custom");
 	assert.equal(
 		item(settingsConfig({}))?.description,
-		"Saves to global settings; decides structured output, not the chat model",
+		"Saves to global settings; classifier used for decisions, not chat",
 	);
 	const projectConfig = settingsConfig({
 		decisionModel: "auto",
@@ -603,11 +641,16 @@ test("/settings shows the decision model, its scope and what Automatic means (#4
 	const submenu = projectItem!.submenu!(projectItem!.currentValue, done) as Container;
 	const shown = render(submenu);
 	assert.ok(shown.includes("Decision model"));
-	assert.ok(shown.includes("Saves to project settings. Choose a provider permitted to receive decision context."));
-	assert.ok(shown.includes("Automatic saves an empty decisionModel."));
-	assert.ok(shown.includes("∀ ● Automatic"));
+	assert.ok(
+		shown.includes(
+			"Saves to project settings. Choose a registered classifier permitted to receive decision context.",
+		),
+	);
+	assert.ok(shown.includes("Leave Not set to"));
+	assert.ok(shown.includes("require setting one before decisions run."));
+	assert.ok(shown.includes("∀ ● Not set"));
 	submenu.handleInput?.("\r");
-	assert.ok(done.mock.calls.some((args: unknown[]) => args.length === 1 && args[0] === "Automatic"));
+	assert.ok(done.mock.calls.some((args: unknown[]) => args.length === 1 && args[0] === "Not set"));
 	assert.equal(projectConfig.decisionModel, "");
 	assert.equal(typeof item(settingsConfig({}))?.submenu, "function");
 });
@@ -628,13 +671,15 @@ test("the decision model accessors refuse malformed values with a typed config e
 	});
 });
 
-test("an unset decision model opens on Automatic and the submenu names the global scope", () => {
+test("an unset decision model opens on Not set and the submenu names the global scope", () => {
 	const config = settingsConfig({ decisionModel: undefined, availableDefaultModels: [] });
 	const item = buildSettingsItems(config, {} as SettingsCallbacks).find(({ id }) => id === "decision-model");
 	const shown = render(item!.submenu!(item!.currentValue, vi.fn()) as Container);
-	assert.ok(shown.includes("∀ ● Automatic"));
+	assert.ok(shown.includes("∀ ● Not set"));
 	assert.ok(!shown.includes("not currently available"));
-	assert.ok(shown.includes("Saves to global settings. Choose a provider permitted to receive decision context."));
+	assert.ok(
+		shown.includes("Saves to global settings. Choose a registered classifier permitted to receive decision context."),
+	);
 });
 
 test("an extension reads the session's decision model, and a host without one says so", () => {

@@ -1,253 +1,60 @@
 ---
 name: research-codebase
-description: Document codebase as-is with research directory for historical context.
+description: "Investigate how a codebase works today and write a structured, cited research document under research/ for future specs and historical context. Apply proactively when mapping an unfamiliar subsystem, gathering codebase context before planning a feature or refactor, or building durable engineering notes under research/. For conversational explanations without writing files, use `how`; for designing changes, use `create-spec`."
 ---
 
 # Research a codebase
 
-Use this skill to answer a question about how a codebase works today. Assign separate parts of the question to subagents and combine what they find in one report.
+Document how a codebase works **as-is** today and save a cited research artifact under `research/`. You and every spawned subagent act strictly as neutral documentarians — describe what exists with exact file and line evidence rather than proposing designs, recommending changes, or critiquing quality.
 
-The user's research question/request is: **$ARGUMENTS**
+Do not implement code or write files outside `research/` during this skill.
 
-## Steps to follow after receiving the research query:
+The user's research query is: **$ARGUMENTS**
 
-<EXTREMELY_IMPORTANT>
+## Workflow
 
-- OPTIMIZE the research question using your prompt-engineer skill to refine phrasing and structure for maximum clarity and precision.
-- After research is complete and the research artifact(s) are generated, provide an executive summary of the research and path to the research document(s) to the user, and ask if they have any follow-up questions or need clarification.
+### 1. Clarify the query and read named files first
 
-</EXTREMELY_IMPORTANT>
+- Tighten any ambiguous phrasing in the research question so every subagent investigates the exact question.
+- Before delegating anything, read every file the user explicitly mentioned (tickets, design notes, source files) completely in the main session, paging through line ranges if output is truncated. Full primary context prevents mis-scoping subagent tasks.
 
-1. **Read any directly mentioned files first:**
-    - Use `read` in the main session on any file the user names, such as a ticket or design note. If the result cuts off, read the remaining lines before assigning research tasks.
+### 2. Settle the compatibility posture
 
-2. **Determine the compatibility posture:**
-    - Before decomposing the research request, identify whether this project must preserve backward compatibility for real downstream users.
-    - If the user explicitly allows breaking changes, public API changes, cleanup, or says there are no real users/downstream dependencies, set `breaking_changes_allowed: true`.
-    - If the user mentions production users, published APIs, downstream consumers, migration safety, or compatibility requirements, set `breaking_changes_allowed: false`.
-    - If the request doesn't say whether existing users must be able to keep using the current behavior, ask once before continuing. Use `ask_user_question` when it is available.
-    - Carry this posture into the research plan, every sub-agent prompt, the final research document frontmatter, and the `## Compatibility Context` section.
-    - When `breaking_changes_allowed: true`, document existing legacy behavior, compatibility shims, optional flags, and public APIs as current state, not as constraints future specs must preserve unless the user explicitly asks for preservation.
-    - When `breaking_changes_allowed: false`, document public APIs, compatibility-sensitive surfaces, downstream callers, migration constraints, and behavior that future work must preserve.
+Determine whether the project preserves backward compatibility for real downstream users:
 
-3. **Analyze and decompose the research question:**
-    - Break the research question down into composable research areas
-    - Take time to ultrathink about the underlying patterns, connections, and architectural implications the user might be seeking
-    - Identify specific components, patterns, or concepts to investigate
-    - Make a research plan and use `todo` to track subtasks if needed
-    - Include the compatibility posture in the plan so later synthesis and spec creation inherit the same constraint.
-    - Consider which directories, files, or architectural patterns are relevant
+- Set `breaking_changes_allowed: true` when the user explicitly permits breaking changes, API cleanup, or confirms there are no downstream users. Document legacy shims, flags, and APIs as current state rather than preservation constraints.
+- Set `breaking_changes_allowed: false` when the user mentions production users, published APIs, downstream consumers, or migration safety. Document compatibility-sensitive surfaces, callers, and migration constraints future work must preserve.
+- If unclear, ask once via `ask_user_question` before decomposing the research. Carry this posture into every subagent prompt, the research frontmatter, and `## Compatibility Context`.
 
-4. **Spawn parallel sub-agent tasks:**
-    - Launch independent research assignments in one `subagent({ tasks: [...], context: "fresh" })` call from the main session
-    - We now have specialized agents that know how to do specific research tasks:
+### 3. Decompose and launch parallel read-only subagents
 
-    **For codebase research:**
-    - Use the **codebase-locator** agent to find WHERE files and components live
-    - Use the **codebase-analyzer** agent to understand HOW specific code works (without critiquing it)
-    - Use the **codebase-pattern-finder** agent to find examples of existing patterns (without evaluating them)
-    - Output directory: `research/docs/` relative to the current working directory
-    - Examples:
-        - The database logic is found and can be documented in `research/docs/2024-01-10-database-implementation.md`
-        - The authentication flow is found and can be documented in `research/docs/2024-01-11-authentication-flow.md`
+Break the question into independent, non-overlapping angles (use `todo` for multi-part tracking if helpful) and launch them together in one `subagent({ tasks: [...], context: "fresh" })` call:
 
-    **IMPORTANT**: All agents are documentarians, not critics. They will describe what exists without suggesting improvements or identifying issues.
+- **Codebase mapping:** `codebase-locator` (where files, configs, and tests live), `codebase-analyzer` (how specific paths execute, with `file:line` citations), and `codebase-pattern-finder` (existing conventions and analogous code).
+- **Prior local context:** `codebase-research-locator` (discover existing `research/` and `specs/` docs) followed by `codebase-research-analyzer` on the most relevant ones. Always pair live codebase inspection with historical notes rather than trusting old docs alone.
+- **External libraries and specs:** when the target depends on external libraries or protocols, assign `codebase-online-researcher`. Have it check `research/web/` first for a recent cached copy, start with the authoritative URL via `fetch_content` (falling back to `llms.txt`, Markdown `Accept` header, or `agent-browser` only when needed), and return links and distilled findings. For reusable external docs worth keeping, write a trimmed copy in the main session to `research/web/YYYY-MM-DD-<kebab-case-topic>.md` with `source_url`, `fetched_at`, `fetch_method`, and `topic` frontmatter.
 
-    **For research directory:**
-    - Use the **codebase-research-locator** agent to discover what documents exist about the topic
-    - Use the **codebase-research-analyzer** agent to extract key insights from specific documents (only the most relevant ones)
+Tell each subagent what angle to document, the `breaking_changes_allowed` posture, and that its role is read-only documentation (no edits, no recommendations). Let each specialist choose its own search commands.
 
-    **For online search:**
-    - VERY IMPORTANT: In case you discover external libraries as dependencies, use the **codebase-online-researcher** agent for external documentation and resources
-        - Ask the agent to start with the authoritative URL and `fetch_content`. If that does not retrieve the source, try the site's `llms.txt` index, request Markdown with `curl -H "Accept: text/markdown"`, or use `agent-browser` when the page needs browser interaction.
-        - Ask the agent to return links and findings. Include the links in the research document.
-        - For a source worth keeping (reference docs, API schemas, SDK guides, release notes, troubleshooting writeups, or architecture articles), have the main session use `write` to save reusable material to `research/web/<YYYY-MM-DD>-<kebab-case-topic>.md`. Include this frontmatter:
-          
-          ```markdown
-          ---
-          source_url: <original URL>
-          fetched_at: <YYYY-MM-DD>
-          fetch_method: fetch_content | read | llms.txt | markdown-accept-header | browser
-          topic: <short description>
-          ---
-          ```
+### 4. Wait, verify, and synthesize
 
-        - Followed by the extracted content (trimmed of nav chrome, ads, and irrelevant boilerplate). This lets future work reuse the lookup without re-fetching. Before fetching anything, quickly `find research/web/` for an existing, recent copy.
+- Wait for terminal completion of the subagents you need (via completion notices or `subagent({ action: "wait", id: taskId })`; if a wait times out early, wait on the same `taskId` rather than relaunching).
+- Treat live codebase evidence as the primary source of truth and prior `research/` notes as historical context.
+- Connect findings across components with concrete `file:line` references.
+- If the code shows the user's question rests on a false premise (for example, a subsystem works differently than assumed or a component does not exist), surface that discrepancy clearly instead of burying it.
 
-        - Examples:
-            - If researching `Redis` locks usage, the agent might find relevant usage and create a document `research/web/2024-01-15-redis-locks-usage.md` with internal links to Redis docs and code references (and cache the fetched Redis docs under `research/web/`)
-            - If researching `OAuth` flows, the agent might find relevant external articles and create a document `research/web/2024-01-16-oauth-flows.md` with links to those articles
+### 5. Write the research document
 
-    The key is to use these agents intelligently:
-    - Start with locator agents to find what exists
-    - Then use analyzer agents on the most promising findings to document how they work
-    - Run multiple agents in parallel when they're searching for different things
-    - Each agent knows its job - just tell it what you're looking for
-    - Don't write detailed prompts about HOW to search - the agents already know
-    - Remind agents they are documenting, not evaluating or improving
-    - Include `breaking_changes_allowed: true` or `breaking_changes_allowed: false` in each sub-agent prompt so compatibility-sensitive findings are documented with the right posture.
+Read `references/research-template.md` for the directory layout (`research/docs/`, `research/tickets/`, `research/notes/`), filename format, YAML frontmatter (gather real `git` metadata first — never leave placeholders), and section structure.
 
-5. **Wait for all sub-agents to complete and synthesize:**
-    - Wait for the research you need before writing the report. Use each subagent's completion notice, or call `subagent({ action: "wait", id: taskId })` with the ID from its launch. If the wait ends before the task finishes, wait for that same task. Do not launch a duplicate.
-    - Compile all sub-agent results (both codebase and research findings)
-    - Prioritize live codebase findings as primary source of truth
-    - Use research findings as supplementary historical context
-    - Connect findings across different components
-    - Include specific file paths and line numbers for reference
-    - Highlight patterns, connections, and architectural decisions
-    - Answer the user's research question with concrete evidence
-    - **If findings reveal the original question was misframed** (e.g., the system works differently than assumed, or the components don't exist where expected), flag this to the user before finalizing the document. This is valuable signal — don't bury it.
+If the current branch is `main`/`master` or the commit is pushed, resolve the repository via `gh repo view --json owner,name` and include GitHub permalinks (`https://github.com/{owner}/{repo}/blob/{commit}/{file}#L{line}`) alongside file paths.
 
-6. **Generate research document:**
-    - Follow the directory structure for research documents:
+### 6. Present summary and handle follow-ups
 
-```
-research/
-├── tickets/
-│   ├── YYYY-MM-DD-XXXX-description.md
-├── docs/
-│   ├── YYYY-MM-DD-topic.md
-├── notes/
-│   ├── YYYY-MM-DD-meeting.md
-├── ...
-└──
-```
+Deliver a concise executive summary of findings, key file references, and the path to the written research document under `research/`, then ask whether the user wants any clarification or deeper follow-up.
 
-- Naming conventions:
-    - YYYY-MM-DD is today's date
-    - topic is a brief kebab-case description of the research topic
-    - meeting is a brief kebab-case description of the meeting topic
-    - XXXX is the ticket number (omit if no ticket)
-    - description is a brief kebab-case description of the research topic
-    - Examples:
-        - With ticket: `2025-01-08-1478-parent-child-tracking.md`
-        - Without ticket: `2025-01-08-authentication-flow.md`
-- Structure the document with YAML frontmatter followed by content:
+When the user asks follow-up questions, append a `## Follow-up Research <timestamp>` section to the existing document, update `last_updated`, `last_updated_by`, and `last_updated_note` in frontmatter, and launch fresh subagents only for new angles.
 
-    ```markdown
-    ---
-    date: !`date '+%Y-%m-%d %H:%M:%S %Z'`
-    researcher: [Researcher name from thoughts status]
-    git_commit: !`git rev-parse --verify HEAD 2>/dev/null || echo "no-commits"`
-    branch: !`git branch --show-current 2>/dev/null || git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unborn"`
-    repository: !`basename "$(git rev-parse --show-toplevel 2>/dev/null)" 2>/dev/null || echo "unknown-repo"`
-    topic: "[User's Question/Topic]"
-    tags: [research, codebase, relevant-component-names]
-    status: complete
-    last_updated: !`date '+%Y-%m-%d'`
-    last_updated_by: [Researcher name]
-    breaking_changes_allowed: [true or false]
-    compatibility_context: "[Short explanation of downstream-user/API compatibility posture]"
-    ---
+## Bundled reference
 
-    # Research
-
-    ## Research Question
-
-    [Original user query]
-
-    ## Compatibility Context
-
-    [State whether breaking changes are allowed. If true, note that existing compatibility shims, optional flags, legacy APIs, and public APIs are documented as current state rather than preservation constraints. If false, summarize compatibility-sensitive surfaces, downstream users/callers, migration constraints, and behavior future work must preserve.]
-
-    ## Summary
-
-    [High-level documentation of what was found, answering the user's question by describing what exists]
-
-    ## Detailed Findings
-
-    ### [Component/Area 1]
-
-    - Description of what exists ([file.ext:line](link))
-    - How it connects to other components
-    - Current implementation details (without evaluation)
-
-    ### [Component/Area 2]
-
-    ...
-
-    ## Code References
-
-    - `path/to/file.py:123` - Description of what's there
-    - `another/file.ts:45-67` - Description of the code block
-
-    ## Architecture Documentation
-
-    [Current patterns, conventions, and design implementations found in the codebase]
-
-    ## Historical Context (from research/)
-
-    [Relevant insights from research/ directory with references]
-
-    - `research/docs/YYYY-MM-DD-topic.md` - Information about module X
-    - `research/notes/YYYY-MM-DD-meeting.md` - Past notes from internal engineering, customer, etc. discussions
-    - ...
-
-    ## Related Research
-
-    [Links to other research documents in research/]
-
-    ## Open Questions
-
-    [Any areas that need further investigation]
-    ```
-
-7. **Add GitHub permalinks (if applicable):**
-    - Check if on main branch or if commit is pushed: `git branch --show-current` and `git status`
-    - If on main/master or pushed, generate GitHub permalinks:
-        - Get repo info: `gh repo view --json owner,name`
-        - Create permalinks: `https://github.com/{owner}/{repo}/blob/{commit}/{file}#L{line}`
-    - Replace local file references with permalinks in the document
-
-8. **Present findings:**
-    - Present a concise summary of findings to the user
-    - Include key file references for easy navigation
-    - Ask if they have follow-up questions or need clarification
-
-9. **Handle follow-up questions:**
-
-- If the user has follow-up questions, append to the same research document
-- Update the frontmatter fields `last_updated` and `last_updated_by` to reflect the update
-- Add `last_updated_note: "Added follow-up research for [brief description]"` to frontmatter
-- Add a new section: `## Follow-up Research [timestamp]`
-- Spawn new sub-agents as needed for additional investigation
-- Continue updating the document and syncing
-
-## Important notes:
-
-- Please DO NOT implement anything in this stage, just create the comprehensive research document
-- Batch independent research assignments so they can run in parallel
-- Always run fresh codebase research - never rely solely on existing research documents
-- The `research/` directory provides historical context to supplement live findings
-- Focus on finding concrete file paths and line numbers for developer reference
-- Research documents should be self-contained with all necessary context
-- Each sub-agent prompt should be specific and focused on read-only documentation operations
-- Document cross-component connections and how systems interact
-- Include temporal context (when the research was conducted)
-- Link to GitHub when possible for permanent references
-- Keep the main agent focused on synthesis, not deep file reading
-- Have sub-agents document examples and usage patterns as they exist
-- Explore all of research/ directory, not just research subdirectory
-- **CRITICAL**: You and all sub-agents are documentarians, not evaluators
-- **REMEMBER**: Document what IS, not what SHOULD BE
-- **NO RECOMMENDATIONS**: Only describe the current state of the codebase
-- **File reading**: Read mentioned files fully before launching subagents, paging through line ranges when needed
-- **Compatibility posture**: Always determine `breaking_changes_allowed` before decomposing the question. This is a single project/research posture, not a request to add compatibility flags. Use it to document whether old APIs and shims are constraints for future work.
-- **Critical ordering**: Follow the numbered steps exactly
-    - ALWAYS read mentioned files first before spawning sub-tasks (step 1)
-    - ALWAYS determine compatibility posture before decomposing the question (step 2)
-    - ALWAYS wait for all sub-agents to complete before synthesizing (step 5)
-    - ALWAYS gather metadata before writing the document (as part of step 6)
-    - NEVER write the research document with placeholder values
-
-- **Frontmatter consistency**:
-    - Always include frontmatter at the beginning of research documents
-    - Keep frontmatter fields consistent across all research documents
-    - Update frontmatter when adding follow-up research
-    - Use snake_case for multi-word field names (e.g., `last_updated`, `git_commit`)
-    - Tags should be relevant to the research topic and components studied
-
-## Final Output
-
-- A collection of research files with comprehensive research findings, properly formatted and linked, ready for consumption to create detailed specifications or design documents.
-- IMPORTANT: DO NOT generate any other artifacts or files OUTSIDE of the `research/` directory.
+- `references/research-template.md` — directory layout, naming rules, YAML frontmatter, and document structure. Read before writing the output file.

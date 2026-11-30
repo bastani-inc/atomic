@@ -15,8 +15,8 @@ export type DecisionErrorCode =
 	| "invalid-output"
 	| "provider-failure";
 
-/** Where a refused configuration came from: a settings file, or an SDK caller's settings object. */
-export type DecisionConfigSource = "settings" | "sdk";
+/** Where a refused configuration came from: a settings file, an SDK caller, or an RPC command. */
+export type DecisionConfigSource = "settings" | "sdk" | "rpc";
 
 /** Which settings file holds the refused key. */
 export type DecisionSettingsScope = "global" | "project";
@@ -32,12 +32,13 @@ export type DecisionRequestErrorReason =
 	| "credential-in-state";
 
 /**
- * Why no model could answer: `not-in-catalog` (the configured model is not a registered chat or classifier model),
- * `no-chat-model` (no `decisionModel` is set and no concrete chat model is selected), `no-probabilities` (the
- * request requires probabilities and the decision model is a chat model, whose answers carry none), `host-unsupported`
- * (the host running the extension provides no decision model settings or model registry).
+ * Why no model could answer: `not-configured` (no `decisionModel` classifier is configured), `not-in-catalog`
+ * (the configured model is not a registered classifier model), `no-chat-model` (no concrete chat model is selected),
+ * `no-probabilities` (the request requires probabilities and the model is a chat model, whose answers carry none),
+ * `host-unsupported` (the host running the extension provides no decision model settings or model registry).
  */
 export type DecisionModelUnavailableReason =
+	| "not-configured"
 	| "not-in-catalog"
 	| "no-chat-model"
 	| "no-probabilities"
@@ -84,15 +85,26 @@ export class DecisionError extends Error {
 	/** What to do about it, without the rest of the message. */
 	readonly hint: string;
 	readonly retryable: boolean = false;
-	constructor(code: DecisionErrorCode, text: string, hint: string, options?: ErrorOptions) {
-		super(text, options);
+	private readonly extraFields: Readonly<Record<string, DecisionErrorFieldValue>>;
+	constructor(
+		code: DecisionErrorCode,
+		text: string,
+		hint: string,
+		options?: ErrorOptions & {
+			readonly retryable?: boolean;
+			readonly fields?: Readonly<Record<string, DecisionErrorFieldValue>>;
+		},
+	) {
+		super(text, options?.cause !== undefined ? { cause: options.cause } : undefined);
 		this.code = code;
 		this.hint = hint;
+		if (options?.retryable !== undefined) this.retryable = options.retryable;
+		this.extraFields = options?.fields ? { ...options.fields } : {};
 	}
 
 	/** The JSON-safe fields that identify this failure, for serialization. */
 	fields(): Readonly<Record<string, DecisionErrorFieldValue>> {
-		return {};
+		return { ...this.extraFields };
 	}
 }
 
@@ -108,11 +120,14 @@ export interface DecisionConfigErrorFields {
 const CONFIG_PLACES: Readonly<Record<DecisionConfigSource, { readonly subject: string; readonly hint: string }>> = {
 	settings: { subject: "settings.json", hint: "settings.json" },
 	sdk: { subject: "the SDK settings", hint: "the settings you pass" },
+	rpc: { subject: "the RPC command", hint: "the RPC command" },
 };
 
 function configHint(fields: DecisionConfigErrorFields): string {
+	if (fields.field === "scope") return 'Pass scope as "global" or "project", or omit it.';
+	if (fields.field === "persist") return "Pass persist as a boolean, or omit it.";
 	const where = fields.scope ? `your ${fields.scope} settings.json` : CONFIG_PLACES[fields.source].hint;
-	return `Set "decisionModel" in ${where} to an exact provider/model ID, "auto", or an empty string.`;
+	return `Set "decisionModel" in ${where} to an exact classifier provider/model ID or an empty string.`;
 }
 
 /**
@@ -192,8 +207,9 @@ export interface DecisionModelUnavailableErrorFields {
 }
 
 const UNAVAILABLE_HINTS: Readonly<Record<DecisionModelUnavailableReason, string>> = {
-	"not-in-catalog": 'Set "decisionModel" to a registered chat or classifier model in /settings, or leave it empty.',
-	"no-chat-model": 'Select a chat model with /model, or set "decisionModel" in /settings.',
+	"not-configured": 'Set "decisionModel" to a registered classifier model in /settings.',
+	"not-in-catalog": 'Set "decisionModel" to a registered classifier model in /settings.',
+	"no-chat-model": 'Select a chat model with /model, or set "decisionModel" to a registered classifier in /settings.',
 	"no-probabilities":
 		'Set "decisionModel" to a classifier, such as typesafe/jev-latest, in /settings; a chat model\'s answers carry no probabilities.',
 	"host-unsupported": "Run this in an Atomic session, whose host provides the decision model and a model registry.",
@@ -394,7 +410,7 @@ function optionalNonnegativeNumber(value: DecisionErrorFieldValue | undefined): 
 type Rebuild = (
 	code: string,
 	fields: Readonly<Record<string, DecisionErrorFieldValue>>,
-	options: ErrorOptions,
+	options?: ErrorOptions,
 ) => DecisionError;
 
 /** Each concrete class's name, the codes it can carry, and how to rebuild it from serialized fields. */
@@ -630,7 +646,8 @@ function rehydrateCause(cause: SerializedDecisionError["cause"]): Error | undefi
 
 /** Restore a serialized decision error as the same class, with its fields and cause chain; unknown names become the family base. */
 export function rehydrateDecisionError(serialized: SerializedDecisionError): DecisionError {
-	const options = { cause: rehydrateCause(serialized.cause) };
+	const cause = rehydrateCause(serialized.cause);
+	const options = cause !== undefined ? { cause } : undefined;
 	const member = concrete(serialized.name);
 	if (member) {
 		const error = member.rebuild(serialized.code, serialized.fields, options);
@@ -641,7 +658,11 @@ export function rehydrateDecisionError(serialized: SerializedDecisionError): Dec
 		}
 		return error;
 	}
-	const error = new DecisionError(serialized.code as DecisionErrorCode, serialized.message, serialized.hint, options);
+	const error = new DecisionError(serialized.code as DecisionErrorCode, serialized.message, serialized.hint, {
+		...(options ?? {}),
+		retryable: serialized.retryable,
+		fields: serialized.fields,
+	});
 	Object.defineProperty(error, "name", { value: serialized.name, enumerable: false });
 	return error;
 }

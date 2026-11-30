@@ -1,5 +1,4 @@
 import type { ThinkingLevel } from "@bastani/atomic-agent-core";
-import { isModelType } from "@bastani/atomic-ai";
 import { getCapabilities, type SettingItem } from "@bastani/atomic-tui";
 import { CONFIG_DIR_NAME } from "../../../config.js";
 import { formatHttpIdleTimeoutMs, HTTP_IDLE_TIMEOUT_CHOICES } from "../../../core/http-dispatcher.ts";
@@ -25,6 +24,7 @@ export function decisionSettingScopes(project: Pick<Settings, "decisionModel">):
  */
 const NO_DEFAULT_MODELS_VALUE = "__no-models__";
 const COMPACTION_AUTO_LABEL = "Automatic";
+const DECISION_UNSET_LABEL = "Not set";
 
 /** Index just after the compaction items, where the image and UI toggles start. */
 function afterCompactionItems(items: SettingItem[]): number {
@@ -302,28 +302,35 @@ export function buildSettingsItems(config: SettingsConfig, callbacks: SettingsCa
 		{
 			id: "decision-model",
 			label: "Decision model",
-			description: `Saves to ${config.decisionModelScope ?? "global"} settings; decides structured output, not the chat model`,
-			currentValue: config.decisionModel && config.decisionModel !== "auto" ? config.decisionModel : "Automatic",
+			description: `Saves to ${config.decisionModelScope ?? "global"} settings; classifier used for decisions, not chat`,
+			currentValue:
+				config.decisionModel && config.decisionModel !== "auto" ? config.decisionModel : DECISION_UNSET_LABEL,
 			submenu: (_currentValue, done) => {
 				const current = config.decisionModel === "auto" ? "" : (config.decisionModel ?? "");
+				const isProviderAuthenticated = (provider: string): boolean => {
+					const explicit = config.classifierProviderAuth?.[provider];
+					if (explicit !== undefined) return explicit;
+					return true;
+				};
+				const classifiers = [...(config.availableClassifierModels ?? [])].sort((a, b) => {
+					const aAuth = isProviderAuthenticated(a.provider) ? 0 : 1;
+					const bAuth = isProviderAuthenticated(b.provider) ? 0 : 1;
+					if (aAuth !== bAuth) return aAuth - bAuth;
+					return `${a.provider}/${a.id}`.localeCompare(`${b.provider}/${b.id}`);
+				});
 				const options = [
 					{
 						value: "",
-						label: "Automatic",
-						description: "Use the current chat model",
+						label: DECISION_UNSET_LABEL,
+						description: "No classifier configured; decisions raise an error until set",
 					},
-					...(config.availableClassifierModels ?? []).map((model) => ({
+					...classifiers.map((model) => ({
 						value: `${model.provider}/${model.id}`,
 						label: formatModelLabel(model),
-						description: model.name,
+						description: isProviderAuthenticated(model.provider)
+							? model.name
+							: `${model.name} · requires /login ${model.provider}`,
 					})),
-					...(config.availableDefaultModels ?? [])
-						.filter((model) => isModelType(model, "chat"))
-						.map((model) => ({
-							value: `${model.provider}/${model.id}`,
-							label: formatModelLabel(model),
-							description: model.name,
-						})),
 				];
 				if (current && !options.some((option) => option.value === current)) {
 					options.push({
@@ -334,7 +341,7 @@ export function buildSettingsItems(config: SettingsConfig, callbacks: SettingsCa
 				}
 				return new SelectSubmenu(
 					"Decision model",
-					`Saves to ${config.decisionModelScope ?? "global"} settings. Choose a provider permitted to receive decision context. A classifier answers with probabilities; Automatic saves an empty decisionModel.`,
+					`Saves to ${config.decisionModelScope ?? "global"} settings. Choose a registered classifier permitted to receive decision context. Leave ${DECISION_UNSET_LABEL} to require setting one before decisions run.`,
 					options.map((option) => ({
 						...option,
 						label: `${option.value === current ? "✓ " : "  "}${option.label}`,
@@ -343,7 +350,7 @@ export function buildSettingsItems(config: SettingsConfig, callbacks: SettingsCa
 					(value) => {
 						callbacks.onDecisionModelChange?.(value);
 						config.decisionModel = value;
-						done(value || "Automatic");
+						done(value || DECISION_UNSET_LABEL);
 					},
 					() => done(),
 					undefined,

@@ -63,6 +63,7 @@ import { applyToolModifiers } from "./settings-merge.js";
 import { getSkillCatalog } from "./skill-catalog.ts";
 import type { SlashCommandInfo } from "./slash-commands.js";
 import { createSyntheticSourceInfo } from "./source-info.ts";
+import { migrateDecisionModelSettings } from "./structured-output/resolver.js";
 import { notifyAgentPanelSourceHubRebound } from "./tasks/agent-panel-source.ts";
 import { activatesOnRegistration, isRegisteredToolAllowed, isToolActivatable } from "./tool-selection.ts";
 import { defaultToolSelectionFor } from "./tools/index.js";
@@ -390,6 +391,7 @@ async function bindSessionExtensions(
 		initialBind,
 	);
 	migrateSavedCompactionModel(this);
+	migrateSavedDecisionModel(this);
 	scheduleOpeningSummary(this);
 	scheduleOpeningCollection(this);
 }
@@ -400,6 +402,10 @@ async function bindSessionExtensions(
  */
 function migrateSavedCompactionModel(session: AgentSession): void {
 	migrateCompactionModelSettings(session.settingsManager, () => session._modelRuntime.getAllModels());
+}
+
+function migrateSavedDecisionModel(session: AgentSession): void {
+	migrateDecisionModelSettings(session.settingsManager, () => session._modelRuntime.getAllModels());
 }
 
 export async function _waitForExtensionStart(this: AgentSession): Promise<void> {
@@ -870,6 +876,7 @@ async function reloadAdmitted(this: AgentSession, options?: AgentSessionReloadOp
 		sessionGenerationClosing.delete(this);
 	}
 	migrateSavedCompactionModel(this);
+	migrateSavedDecisionModel(this);
 	if (options?.reason === "startup") {
 		sessionSummaryBackfills.delete(this);
 		scheduleOpeningSummary(this);
@@ -1427,6 +1434,7 @@ export async function completeStartupResources(this: AgentSession, resourceLoade
 		// Startup completes once the project's trust is settled and its extensions are loaded: a trusted project's
 		// selection and a model those extensions register are both known now.
 		migrateSavedCompactionModel(this);
+		migrateSavedDecisionModel(this);
 	});
 }
 

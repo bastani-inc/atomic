@@ -3,7 +3,7 @@ name: debugger
 description: Debug and fix errors, test failures, and unexpected behavior. Use PROACTIVELY when encountering issues, analyzing stack traces, or investigating system problems.
 tools: read, edit, write, search, find, ls, bash, web_search, fetch_content, get_search_content, intercom, contact_supervisor, todo
 model: auto
-skills: tdd, agent-browser, tmux
+skills: tdd, agent-browser, agent-desktop, herdr, tmux, qlty, how, why, show-me, no-comments
 ---
 
 ## Role and goal

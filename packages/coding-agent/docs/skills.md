@@ -207,13 +207,13 @@ Ask `/skill:workflow` to help design a workflow like this, explain how the parts
 
 ## Bundled skills
 
-Atomic ships 22 bundled skills (21 from `@bastani/subagents` and `intercom` from `@bastani/intercom`). Skills marked **Explicit only** set `disable-model-invocation: true`, so they stay out of the automatic skill list and run only when you invoke `/skill:<name>`.
+Atomic ships 21 bundled skills (20 from `@bastani/subagents` and `intercom` from `@bastani/intercom`). Every bundled skill can be loaded automatically by the model or invoked directly with `/skill:<name>`.
 
 | Skill | Invocation | Purpose |
 | --- | --- | --- |
 | `agent-browser` | Auto or `/skill:agent-browser` | Automate Chrome, Chromium, Mobile Safari in iOS Simulator, Electron apps, and cloud browsers via `agent-browser` |
 | `agent-desktop` | Auto or `/skill:agent-desktop` | Operate native macOS, Windows, and Linux desktop GUIs via `agent-desktop` |
-| `bro` | Explicit only (`/skill:bro`) | Restate the last message in plain human language with no jargon |
+| `bro` | Auto or `/skill:bro` | Restate the last message in plain human language with no jargon |
 | `create-spec` | Auto or `/skill:create-spec` | Draft a detailed implementation specification or PRD around codebase entrypoints |
 | `feedback` | Auto or `/skill:feedback` | Draft, privacy-scrub, and post an Atomic bug report or enhancement via `gh` |
 | `herdr` | Auto or `/skill:herdr` | Inspect or control Herdr panes, tabs, workspaces, and commands inside a Herdr pane |
@@ -221,16 +221,15 @@ Atomic ships 22 bundled skills (21 from `@bastani/subagents` and `intercom` from
 | `impeccable` | Auto or `/skill:impeccable` | Design, audit, polish, and harden frontend web and mobile interfaces |
 | `intercom` | Auto or `/skill:intercom` | Coordinate messages and tasks across live Atomic sessions with Intercom |
 | `liteparse` | Auto or `/skill:liteparse` | Extract text, tables, and data from PDF, Office documents, and images locally with `lit` |
-| `prompt-engineer` | Auto or `/skill:prompt-engineer` | Write, evaluate, migrate, or troubleshoot prompts for GPT and Claude models |
+| `no-comments` | Auto or `/skill:no-comments` | Audit and remove unnecessary comments, fix underlying workarounds, and encode real constraints |
 | `qlty` | Auto or `/skill:qlty` | Run linting, formatting, complexity metrics, and code-smell checks with the `qlty` CLI |
 | `research-codebase` | Auto or `/skill:research-codebase` | Document a codebase as-is into a research directory for historical context |
-| `show-me` | Explicit only (`/skill:show-me`) | Explain the current topic visually with diagrams, code sketches, and focused HTML artifacts |
+| `show-me` | Auto or `/skill:show-me` | Explain the current topic visually with diagrams, code sketches, and focused HTML artifacts |
 | `skill-creator` | Auto or `/skill:skill-creator` | Create, edit, benchmark, and optimize custom skills and their trigger descriptions |
 | `subagent` | Auto or `/skill:subagent` (parent only) | Delegate focused work to built-in or custom subagents in single, parallel, or forked runs |
 | `tdd` | Auto or `/skill:tdd` | Follow red-green-refactor test-driven development and audit existing test suites |
-| `teach` | Explicit only (`/skill:teach`) | Combine `how` and `why` analysis to explain a change or subsystem plainly |
+| `teach` | Auto or `/skill:teach` | Combine `how` and `why` analysis to explain a change or subsystem plainly |
 | `tmux` | Auto or `/skill:tmux` | Control `tmux` (or `psmux` on Windows) sessions, windows, and panes for interactive CLIs |
-| `unslop` | Auto or `/skill:unslop` | Cut AI writing tells and filler from prose |
 | `why` | Auto or `/skill:why` | Investigate design rationale, regressions, and tradeoffs across git, issues, docs, and MCPs |
 | `workflow` | Auto or `/skill:workflow` | Explain or organize multi-step work, and convert earlier workflows into reusable skills |
 
@@ -243,7 +242,6 @@ Atomic ships 22 bundled skills (21 from `@bastani/subagents` and `intercom` from
 | `agent-browser`, `agent-desktop`, `herdr`, `tmux` | See [Computer use](/computer-use) for install commands, readiness checks, coverage limits, and safety rules. `agent-desktop` leaves OS accessibility permissions to you (`agent-desktop permissions --guide` on macOS). `herdr` runs only inside a Herdr-managed pane (`HERDR_ENV=1`) when explicitly requested. |
 | `feedback` | Run `/skill:feedback <summary>` to draft a bug report (runs a debugger pass) or enhancement (no subagent) and review the privacy-scrubbed Markdown before posting via your authenticated `gh` CLI login. Redaction strips recognized tokens, keys, emails, and home paths, though custom secrets or business details may remain and content already sent to your model provider cannot be undone. |
 | `skill-creator` | Evaluates skill trigger descriptions in isolated non-interactive `atomic -p` runs (pass `--model provider/id` to test a specific model) and generates a browser review viewer. On Windows, configure an API key or non-interactive credential because evaluation runs cannot accept interactive login prompts. |
-| `prompt-engineer` | Loads only the guide for your target GPT or Claude model (or both for migrations, for example `/skill:prompt-engineer Improve this prompt for Claude: ...`). |
 
 ## Skill commands
 

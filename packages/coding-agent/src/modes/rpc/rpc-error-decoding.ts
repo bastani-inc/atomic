@@ -1,5 +1,6 @@
 import { parseSerializedCompactionError, rehydrateCompactionError } from "../../core/compaction/errors.js";
 import { rehydrateDebugError } from "../../core/debug-errors.ts";
+import { parseSerializedDecisionError, rehydrateDecisionError } from "../../core/decision/errors.js";
 import { CredentialSynchronizationError } from "../../core/model-runtime.js";
 import { isSerializedMissingSessionCwdError, rehydrateMissingSessionCwdError } from "../../core/session-cwd.ts";
 import { SessionAlreadyOpenError } from "../../core/session-manager-errors.js";
@@ -15,6 +16,10 @@ export function assertRpcSuccess(response: RpcResponse): void {
 	if (response.errorCode === "compaction_error") {
 		const parsed = parseSerializedCompactionError(response.errorDetails);
 		if (parsed) throw rehydrateCompactionError(parsed);
+	}
+	if (response.errorCode === "decision_error") {
+		const parsed = parseSerializedDecisionError(response.errorDetails);
+		if (parsed) throw rehydrateDecisionError(parsed);
 	}
 	if (response.errorCode === "debug_error") throw rehydrateDebugError(response.errorDetails);
 	if (response.errorCode === "credential_synchronization" && response.errorDetails) {

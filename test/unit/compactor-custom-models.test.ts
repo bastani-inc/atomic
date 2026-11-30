@@ -2,8 +2,13 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { AnyModel, ClassifierApi, ClassifierModel, Model } from "@bastani/atomic-ai";
 import { describe, test } from "vitest";
 import { ModelRuntime } from "../../packages/coding-agent/src/core/model-runtime.js";
+import {
+	classifyDecisionModel,
+	migrateDecisionModelSettings,
+} from "../../packages/coding-agent/src/core/structured-output/resolver.js";
 import {
 	AuthStorage,
 	CompactionCancelledError,
@@ -13,6 +18,9 @@ import {
 	CompactorFailure,
 	type CompactorModel,
 	createAgentSession,
+	DecisionConfigError,
+	DecisionError,
+	DecisionModelUnavailableError,
 	DefaultResourceLoader,
 	findCompactionError,
 	isCompactionCancelledError,
@@ -466,6 +474,16 @@ describe("custom remote compactor models", () => {
 					hostCompactors.some((m) => m.provider === "ext-comp" && m.id === "ext-compact"),
 					"RemoteModelCatalog must expose engine compactor models to /settings",
 				);
+				assert.equal(hostSession.modelRuntime.getModelsOfType("compactor", "other-provider").length, 0);
+				assert.ok(
+					rpcCatalog.classifierModels?.some((m) => m.provider === "typesafe" && m.id === "jev-latest"),
+					"RpcModelCatalog must include classifier models",
+				);
+				assert.ok(
+					hostSession.modelRuntime.getModelOfType("classifier", "typesafe", "jev-latest"),
+					"RemoteModelCatalog must patch getModelOfType for classifiers",
+				);
+				assert.equal(hostSession.modelRuntime.getModelsOfType("classifier", "other-provider").length, 0);
 			} finally {
 				await session.dispose();
 			}
@@ -625,7 +643,54 @@ describe("custom remote compactor models", () => {
 				assert.equal(decisionRes?.success, true);
 				assert.equal(session.settingsManager.getDecisionModel(), "typesafe/jev-latest");
 
-				// Switching back to Automatic works immediately without reload
+				// Non-classifier and "auto" are rejected over RPC with rehydrated DecisionError without mutating state
+				const badChatDecision = await handle({
+					id: "d2",
+					type: "set_decision_model",
+					model: "openai/gpt-5",
+					scope: "global",
+				});
+				assert.ok(badChatDecision && !badChatDecision.success);
+				assert.equal(badChatDecision.errorCode, "decision_error");
+				assert.throws(
+					() => assertRpcSuccess(badChatDecision),
+					(error: unknown) =>
+						error instanceof DecisionModelUnavailableError &&
+						error instanceof DecisionError &&
+						error.reason === "not-in-catalog" &&
+						error.model === "openai/gpt-5",
+				);
+				assert.equal(session.settingsManager.getDecisionModel(), "typesafe/jev-latest");
+
+				const badAutoDecision = await handle({
+					id: "d3",
+					type: "set_decision_model",
+					model: "auto",
+					scope: "global",
+				});
+				assert.ok(badAutoDecision && !badAutoDecision.success);
+				assert.equal(badAutoDecision.errorCode, "decision_error");
+				assert.throws(
+					() => assertRpcSuccess(badAutoDecision),
+					(error: unknown) =>
+						error instanceof DecisionConfigError &&
+						error.code === "invalid-setting" &&
+						error.source === "rpc" &&
+						error.field === "decisionModel",
+				);
+				assert.equal(session.settingsManager.getDecisionModel(), "typesafe/jev-latest");
+
+				// SDK setDecisionModel rejects non-classifiers synchronously without mutating state
+				assert.throws(
+					() => session.setDecisionModel("broken-comp/failing-v1"),
+					(error: unknown) =>
+						error instanceof DecisionModelUnavailableError &&
+						error.reason === "not-in-catalog" &&
+						error.model === "broken-comp/failing-v1",
+				);
+				assert.equal(session.settingsManager.getDecisionModel(), "typesafe/jev-latest");
+
+				// Switching back to unset works immediately without reload
 				session.setCompactionModel("");
 				assert.equal(session.settingsManager.getCompactionModel(), "");
 				session.setDecisionModel("");
@@ -695,6 +760,77 @@ describe("custom remote compactor models", () => {
 			} finally {
 				await session.dispose();
 			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("decisionModel migration preserves dual-registered llama.cpp classifiers, removes legacy project overrides without shadowing global, and setDecisionModel handles omitted scope & persist:false overrides/trust", () => {
+		const dualChat: Model<"openai-completions"> = {
+			provider: "llama.cpp",
+			id: "qwen3-8b",
+			name: "Qwen Chat",
+			api: "openai-completions",
+			baseUrl: "http://127.0.0.1:8080/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 32_000,
+			maxTokens: 4_096,
+		};
+		const dualClassifier: ClassifierModel<ClassifierApi> = {
+			type: "classifier",
+			provider: "llama.cpp",
+			id: "qwen3-8b",
+			name: "Qwen Classifier",
+			api: "llama-cpp-classify",
+			baseUrl: "http://127.0.0.1:8080/v1",
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 32_000,
+		};
+		const chatOnly: AnyModel = { ...dualChat, provider: "openai", id: "gpt-4o", name: "GPT-4o" };
+
+		// Order-independent classification for dual-registered models
+		assert.equal(classifyDecisionModel("llama.cpp/qwen3-8b", [dualChat, dualClassifier]), "classifier");
+		assert.equal(classifyDecisionModel("llama.cpp/qwen3-8b", [dualClassifier, dualChat]), "classifier");
+		assert.equal(classifyDecisionModel("openai/gpt-4o", [chatOnly]), "chat");
+		assert.equal(classifyDecisionModel("auto", [chatOnly]), "auto");
+		assert.equal(classifyDecisionModel("", [chatOnly]), "unset");
+
+		// Legacy project "auto"/chat migration removes project key so global classifier is not shadowed
+		const dir = mkdtempSync(join(tmpdir(), "atomic-decision-migration-"));
+		try {
+			const agentDir = join(dir, "agent");
+			const projectDir = join(dir, "project");
+			const projectAtomic = join(projectDir, ".atomic");
+			writeFileSync(join(dir, "keep"), "");
+			const sm = SettingsManager.inMemory({ decisionModel: "llama.cpp/qwen3-8b" });
+			sm.setDecisionModel("openai/gpt-4o", "project");
+			const migrated = migrateDecisionModelSettings(sm, [dualChat, dualClassifier, chatOnly]);
+			assert.deepEqual(migrated, [{ scope: "project", from: "openai/gpt-4o" }]);
+			assert.equal(sm.getProjectSettings().decisionModel, undefined);
+			assert.equal(sm.getDecisionModel(), "llama.cpp/qwen3-8b");
+
+			// Omitted scope updates active trusted project override in place (no scope shadowing)
+			sm.setDecisionModel("typesafe/jev-latest", "project");
+			assert.equal(sm.getDecisionModel(), "typesafe/jev-latest");
+			sm.setDecisionModel("");
+			assert.equal(sm.getDecisionModel(), "");
+
+			// persist: false clears runtime override and enforces project trust
+			sm.applyOverrides({ decisionModel: "typesafe/jev-override" });
+			assert.equal(sm.getDecisionModel(), "typesafe/jev-override");
+			sm.setDecisionModel("llama.cpp/qwen3-8b", undefined, { persist: false });
+			assert.equal(sm.getDecisionModel(), "llama.cpp/qwen3-8b");
+
+			const untrusted = SettingsManager.create(projectDir, agentDir, { projectTrusted: false });
+			assert.throws(
+				() => untrusted.setDecisionModel("typesafe/jev-latest", "project", { persist: false }),
+				/Project is not trusted/,
+			);
+			assert.equal(untrusted.getDecisionModel(), "");
+			void projectAtomic;
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

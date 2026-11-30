@@ -44,6 +44,7 @@ import type {
 	ToolDefinitionEntry,
 } from "./agent-session-types.js";
 import type { VerbatimCompactionResult } from "./compaction/index.ts";
+import { DecisionConfigError, DecisionModelUnavailableError } from "./decision/errors.js";
 import type {
 	AgentActivityOutcome,
 	ExtensionCommandContextActions,
@@ -66,6 +67,7 @@ import type { SessionManager } from "./session-manager.ts";
 import { SessionWorktreeSnapshotRecorder } from "./session-worktree-snapshots.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import { applyToolModifiers } from "./settings-merge.js";
+import { splitProviderModelId, validateDecisionModelFormat } from "./structured-output/resolver.js";
 import type { NormalizedBuildSystemPromptOptions } from "./system-prompt.ts";
 import { ChildTaskWaits } from "./tasks/child-command-owner.js";
 import { createToolNameMatcher } from "./tool-selection.ts";
@@ -344,7 +346,21 @@ class AgentSessionBase {
 		this._cacheWarmer?.onModeChanged();
 	}
 	setDecisionModel(model: string, scope?: "global" | "project", options?: { persist?: boolean }): void {
-		this.settingsManager.setDecisionModel(model, scope, options);
+		if (scope !== undefined && scope !== "global" && scope !== "project") {
+			throw new DecisionConfigError({ code: "invalid-setting", source: "sdk", field: "scope" });
+		}
+		if (options?.persist !== undefined && typeof options.persist !== "boolean") {
+			throw new DecisionConfigError({ code: "invalid-setting", source: "sdk", field: "persist" });
+		}
+		const validated = validateDecisionModelFormat(model, "sdk", scope);
+		if (validated !== "") {
+			const parts = splitProviderModelId(validated)!;
+			const classifier = this._modelRuntime.getModelOfType("classifier", parts.provider, parts.modelId);
+			if (!classifier) {
+				throw new DecisionModelUnavailableError({ reason: "not-in-catalog", model: validated });
+			}
+		}
+		this.settingsManager.setDecisionModel(validated, scope, options);
 	}
 	/**
 	 * The save receipt of a message this session emitted: the sequence its entry was stored at, read while the entry is

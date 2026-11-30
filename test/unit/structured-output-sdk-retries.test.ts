@@ -5,7 +5,7 @@ import { normalizeContext } from "@bastani/atomic-ai";
 import type { HttpRequest } from "@smithy/types";
 import { afterEach, test, vi } from "vitest";
 
-import { decisionChatModel, decisionRequest, routeModel } from "../helpers/structured-output.js";
+import { chatDecisionModel, decisionChatModel, decisionRequest, routeModel } from "../helpers/structured-output.js";
 
 const { handle, bedrockSdkPath } = await vi.hoisted(async () => {
 	const { createRequire } = await import("node:module");
@@ -62,18 +62,22 @@ test("Bedrock router inference performs only one SDK transport attempt on a retr
 	vi.stubEnv("AWS_MAX_ATTEMPTS", "3");
 	const model = { ...decisionChatModel, api: "bedrock-converse-stream" as const, compat: undefined };
 	await assert.rejects(
-		routeModel({
-			...decisionRequest(),
-			currentModel: model,
-			// Decision-layer transient retries are covered elsewhere; disable them
-			// here to isolate the SDK transport contract (#3206).
-			retry: { enabled: false, maxRetries: 0, baseDelayMs: 1 },
-			modelRegistry: {
-				getAll: () => [model],
-				streamSimple: (_model, context, options) =>
-					bedrockStream(model, normalizeContext(context), { ...options, apiKey: "mock-key" }),
+		routeModel(
+			{
+				...decisionRequest(),
+				currentModel: model,
+				// Decision-layer transient retries are covered elsewhere; disable them
+				// here to isolate the SDK transport contract (#3206).
+				retry: { enabled: false, maxRetries: 0, baseDelayMs: 1 },
+				modelRegistry: {
+					getAll: () => [model],
+					streamSimple: (_model, context, options) =>
+						bedrockStream(model, normalizeContext(context), { ...options, apiKey: "mock-key" }),
+				},
 			},
-		}),
+			undefined,
+			{ model: chatDecisionModel(model) },
+		),
 		/inference ended with error/,
 	);
 	assert.equal(handle.mock.calls.length, 1);
@@ -111,22 +115,29 @@ for (const api of ["google-generative-ai", "google-vertex"] as const) {
 			);
 			vi.stubGlobal("fetch", transport);
 			await assert.rejects(
-				routeModel({
-					...decisionRequest(),
-					settings: { getDecisionModel: () => `${model.provider}/${model.id}` },
-					currentModel: model,
-					retry: { enabled: false, maxRetries: 0, baseDelayMs: 1 },
-					modelRegistry: {
-						getAll: () => [model],
-						streamSimple: (_model, context, options) =>
-							api === "google-generative-ai"
-								? googleStream({ ...model, api }, normalizeContext(context), { ...options, apiKey: "mock-key" })
-								: vertexStream({ ...model, api }, normalizeContext(context), {
-										...options,
-										apiKey: "mock-key",
-									}),
+				routeModel(
+					{
+						...decisionRequest(),
+						settings: { getDecisionModel: () => "" },
+						currentModel: model,
+						retry: { enabled: false, maxRetries: 0, baseDelayMs: 1 },
+						modelRegistry: {
+							getAll: () => [model],
+							streamSimple: (_model, context, options) =>
+								api === "google-generative-ai"
+									? googleStream({ ...model, api }, normalizeContext(context), {
+											...options,
+											apiKey: "mock-key",
+										})
+									: vertexStream({ ...model, api }, normalizeContext(context), {
+											...options,
+											apiKey: "mock-key",
+										}),
+						},
 					},
-				}),
+					undefined,
+					{ model: chatDecisionModel(model) },
+				),
 				/inference ended with error/,
 			);
 			assert.equal(transport.mock.calls.length, 1);

@@ -15,10 +15,10 @@ export type CompactionModelKind = "auto" | "compactor" | "chat" | "classifier" |
 export function classifyCompactionModel(configured: string, models: readonly AnyModel[]): CompactionModelKind {
 	const value = configured.trim();
 	if (value === "" || value === "auto") return "auto";
-	const model = models.find((candidate) => `${candidate.provider}/${candidate.id}` === value);
-	if (!model) return "unknown";
-	if (isModelType(model, "compactor")) return "compactor";
-	if (isModelType(model, "classifier")) return "classifier";
+	const matches = models.filter((candidate) => `${candidate.provider}/${candidate.id}` === value);
+	if (matches.length === 0) return "unknown";
+	if (matches.some((candidate) => isModelType(candidate, "compactor"))) return "compactor";
+	if (matches.some((candidate) => isModelType(candidate, "classifier"))) return "classifier";
 	return "chat";
 }
 
@@ -30,7 +30,9 @@ export function resolveCompactionModel(
 	const kind = classifyCompactionModel(value, models);
 	if (kind === "auto") return { kind: "auto" };
 	if (kind === "compactor") {
-		const model = models.find((candidate) => `${candidate.provider}/${candidate.id}` === value);
+		const model = models.find(
+			(candidate) => `${candidate.provider}/${candidate.id}` === value && isModelType(candidate, "compactor"),
+		);
 		if (model && isModelType(model, "compactor")) return { kind: "compactor", fullId: value, model };
 	}
 	return {

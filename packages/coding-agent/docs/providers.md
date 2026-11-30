@@ -487,13 +487,13 @@ Classifiers, image models, and remote compactors never appear in `/model` and ne
 This is a new provider. We tested it against a simulated server, but not yet against the live Gemini API ([#6788](https://github.com/bastani-inc/atomic/issues/6788)).
 
 1. If you already saved a Gemini key with `/login google`, reuse it. Otherwise, [get a Gemini API key from Google AI Studio](https://aistudio.google.com/app/apikey), then run `/login google` or set `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) before starting Atomic. Atomic checks the saved `google` key first, then `GEMINI_API_KEY`, then `GOOGLE_API_KEY`. There is no `/login google-decisions` entry, and the API is not available through Vertex AI.
-2. Open `/settings` → **Decision model** and choose `google-decisions/gemini-decision-1`, or add this to [your `settings.json`](/settings#decisionmodel) and run `/reload`:
+2. Open `/settings` → **Decision model** and choose `google-decisions/gemini-decision-1` (applies immediately without `/reload`), or add this to [your `settings.json`](/settings#decisionmodel) and run `/reload`:
 
    ```json
    { "decisionModel": "google-decisions/gemini-decision-1" }
    ```
 
-Saving a key alone does not switch your decision model. Set `decisionModel` to `"auto"` to use your current chat model again. To use Gemini only for individual requests, leave your setting alone. In codemode, get the model with `models.getModelOfType("classifier", "google-decisions", "gemini-decision-1")` and pass it to [`models.classify()`](/codemode#classify).
+Saving a key alone does not set your decision model. Choose **Not set** in `/settings` (or set `decisionModel` to `""`) to clear it. To use Gemini only for individual requests, leave `decisionModel` unset and pass the model directly. In codemode, get the model with `models.getModelOfType("classifier", "google-decisions", "gemini-decision-1")` and pass it to [`models.classify()`](/codemode#classify).
 
 **Limits:** Each request can have 1 to 1,000 questions. Choice questions need 2 to 255 options; score questions need 2 to 255 levels. Google checks the 262,144-token limit across the input and all questions. Atomic sends images inline and caps the encoded request at 100 MB. See Google's [supported image formats](https://aistudio.google.com/docs/decisions-api#input) and [request limits](https://aistudio.google.com/docs/decisions-api#limits).
 
@@ -513,7 +513,7 @@ Structured decisions try the next eligible candidate or the current chat model w
 
 `typesafe/jev-latest` and `typesafe/jev-1.14.0` are Atomic's direct TypeSafe classifiers. Save your key with `/login typesafe` or set `TYPESAFE_API_KEY` (stored credentials take precedence).
 
-- **Selection:** Pin a classifier explicitly in [`decisionModel`](/settings#decisionmodel) (`/settings` → **Decision model**), `structured_output`, or `generateStructuredOutput()`. Leaving `decisionModel` unset or `"auto"` uses your active chat model; saving TypeSafe credentials never switches decisions automatically. Compaction never uses classifiers—a `compactionModel` naming one resets to `"auto"` (see [Select a compaction model](/compaction/custom-compactors#select-a-compaction-model)).
+- **Selection:** Choose a registered classifier in [`decisionModel`](/settings#decisionmodel) (`/settings` → **Decision model**, switches live without `/reload`), or pass it directly to `structured_output` or `generateStructuredOutput()`. `decisionModel` is unset by default and raises an error on first decision use until configured; saving TypeSafe credentials never selects a decision model automatically. Compaction never uses classifiers—a `compactionModel` naming one resets to `"auto"` (see [Select a compaction model](/compaction/custom-compactors#select-a-compaction-model)).
 - **Context and images:** Direct TypeSafe classifiers support up to 262K tokens (requests above TypeSafe's default 64K window are slower and less accurate) and PNG/JPEG images (280 to 1568 px per side). Atomic attaches images under an `images` array on the state; states that already define `images` cannot attach images.
 - **Gateway Jev:** Atomic also registers Jev classifiers on **OpenRouter** (`openrouter/~typesafe/jev-latest`, `typesafe/jev-1.13`, `typesafe/jev-1.14`, 262K with images), **Vercel AI Gateway** (`vercel-ai-gateway/typesafe-ai/jev`, `jev-1.13.0`, `jev-1.14.0`, 32K text only), and **OpenCode Zen** (`opencode/jev-1.13`, `jev-1.13-free`, 32K text only).
 - **Failures and fallback:** Classifier candidates are skipped when a schema is not a finite Choice. Missing credentials, size rejections, refusals, or malformed classifier output fall back to your chat model or next candidate (HTTP 401 indicates an invalid key, HTTP 422 a contract error, HTTP 429/529 rate limit or overload). See [Structured decision limits](/sdk/structured-decisions#provider-behavior-and-limits).

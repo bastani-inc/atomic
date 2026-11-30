@@ -1,6 +1,6 @@
 ---
 name: workflow
-description: Explain, design, or run multi-step workflows in Atomic, and convert older workflow files or removed built-ins into reusable skills. Use for questions about how workflows work now, how to coordinate or resume subagents with codemode, or how to replace an old workflow such as goal, tournament, or ralph.
+description: Organize, design, or run multi-step agent workflows in Atomic with codemode and background subagents, save repeatable procedures as reusable skills, and convert older workflow files or removed built-ins into skills. Apply proactively for multi-phase tasks that benefit from codemode orchestration, recurring procedures worth turning into skills, or migrating older workflows such as goal, tournament, or ralph.
 ---
 
 # Workflows in Atomic

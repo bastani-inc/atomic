@@ -1118,3 +1118,202 @@ test("UsageSelector hides Manage usage shortcut for workplace-only limits and As
 		resetCapabilitiesCache();
 	}
 });
+
+test("UsageSelector renders unlimited Copilot windows and fallback details instead of Not available, preserves strict sort order, and resists stale polls on refresh", async () => {
+	vi.stubEnv("NO_COLOR", "");
+	initTheme("dark");
+	const t1 = "2030-01-01T00:00:01.000Z";
+	const t2 = "2030-01-01T00:00:02.000Z";
+	const copilotName = "GitHub Copilot";
+	let loadedRefresh = false;
+	const view = new UsageSelector({
+		list: async () => [
+			{
+				provider: "unavailable-acct",
+				name: "Unavailable",
+				current: false,
+				status: "unavailable",
+				availability: "unavailable",
+				reason: "no_subscription",
+				message: "None",
+			},
+			{
+				provider: "github-copilot",
+				name: copilotName,
+				current: true,
+				status: "ready",
+				availability: "available",
+				source: "live",
+				observedAt: t1,
+				windows: [],
+				unlimitedWindows: ["\x1b[31mPremium requests", "Chat", "Chat", "Completions", "   "],
+			},
+			{
+				provider: "openrouter",
+				name: "OpenRouter",
+				current: false,
+				status: "ready",
+				availability: "available",
+				source: "live",
+				observedAt: t1,
+				windows: [],
+				creditCap: { remaining: 12.5 },
+			},
+			{
+				provider: "bad-rate",
+				name: "Malformed Rate",
+				current: false,
+				status: "ready",
+				availability: "available",
+				source: "live",
+				observedAt: t1,
+				windows: [],
+				rateLimits: [{ kind: "requests", limit: 100, resetsAt: "not-a-date" }, { kind: "tokens" }],
+				plan: "\x1b[31m",
+			},
+			{
+				provider: "metered",
+				name: "Metered",
+				current: false,
+				status: "ready",
+				availability: "available",
+				source: "live",
+				observedAt: t1,
+				windows: [{ label: "Session", usedPercent: 0, durationSeconds: 18000, resetsAt: null }],
+			},
+		],
+		load: async (provider, refresh) => {
+			if (refresh) loadedRefresh = true;
+			return {
+				provider,
+				name: copilotName,
+				current: true,
+				status: "unavailable",
+				availability: "unavailable",
+				reason: "sign_in_again",
+				message: "Sign in again",
+			};
+		},
+		observed: async () => [
+			{
+				provider: "github-copilot",
+				name: "GitHub Copilot Renamed",
+				current: true,
+				status: "ready",
+				availability: "available",
+				source: "stored",
+				observedAt: t2,
+				windows: [],
+				unlimitedWindows: ["Premium requests", "Chat", "Completions"],
+			},
+		],
+		requestRender() {},
+		close() {},
+		terminalRows: () => 40,
+	});
+	try {
+		await vi.waitFor(() => assert.match(panelText(view), /Premium requests\s+Unlimited/));
+		const rendered = panelText(view, 80);
+		assert.match(rendered, /Premium requests\s+Unlimited/);
+		assert.match(rendered, /Chat\s+Unlimited/);
+		assert.match(rendered, /Completions\s+Unlimited/);
+		assert.match(rendered, /Credit cap: \$12\.50 left/);
+		assert.match(rendered, /Requests: 100 limit · Reset time not reported/);
+		assert.doesNotMatch(rendered, /undefined limit|Plan:\s*$/m);
+		assert.ok(rendered.indexOf("Metered · metered") < rendered.indexOf("GitHub Copilot"));
+		assert.ok(rendered.indexOf("GitHub Copilot") < rendered.indexOf("OpenRouter · openrouter"));
+		assert.ok(rendered.indexOf("OpenRouter · openrouter") < rendered.indexOf("Unavailable · unavailable-acct"));
+		for (const width of [20, 42, 80]) {
+			assert.ok(view.render(width).every((line) => visibleWidth(line) <= width));
+		}
+		// Name-only updates at newer observedAt trigger re-render
+		await vi.waitFor(() => assert.match(panelText(view), /GitHub Copilot Renamed/), { timeout: 3_000 });
+		assert.equal(loadedRefresh, false);
+	} finally {
+		view.dispose();
+		vi.unstubAllEnvs();
+		initTheme("dark");
+	}
+});
+
+test("UsageSelector explicit refresh is never dropped by a concurrent stale poll and equal-timestamp poll never resurrects a cleared limit", async () => {
+	initTheme("dark");
+	const t1 = "2030-01-01T00:00:01.000Z";
+	let mode: "limit" | "clear" = "limit";
+	let pollCalls = 0;
+	const refreshGate = Promise.withResolvers<void>();
+	const view = new UsageSelector({
+		list: async () => [{ provider: "openai", name: "OpenAI", current: true, status: "loading" }],
+		load: async (_provider, refresh) => {
+			if (refresh) {
+				await refreshGate.promise;
+				return {
+					provider: "openai",
+					name: "OpenAI",
+					current: true,
+					status: "unavailable",
+					availability: "unavailable",
+					reason: "not_observed",
+					observedAt: t1,
+					message: "See usage in ChatGPT: https://chatgpt.com/settings/usage",
+					usageUrl: "https://chatgpt.com/settings/usage",
+				};
+			}
+			return {
+				provider: "openai",
+				name: "OpenAI",
+				current: true,
+				status: "ready",
+				availability: "available",
+				source: "last_request",
+				observedAt: t1,
+				windows: [],
+				limitReached: {
+					code: "subscription_sharing_usage_limit_exceeded",
+					actionLabel: "Manage usage",
+					actionUrl: "https://chatgpt.com/settings/usage",
+				},
+				usageUrl: "https://chatgpt.com/settings/usage",
+			};
+		},
+		observed: async () => {
+			pollCalls++;
+			if (mode === "limit") {
+				return [
+					{
+						provider: "openai",
+						name: "OpenAI",
+						current: true,
+						status: "ready",
+						availability: "available",
+						source: "stored",
+						observedAt: t1,
+						windows: [],
+						limitReached: {
+							code: "subscription_sharing_usage_limit_exceeded",
+							actionLabel: "Manage usage",
+							actionUrl: "https://chatgpt.com/settings/usage",
+						},
+						usageUrl: "https://chatgpt.com/settings/usage",
+					},
+				];
+			}
+			return [];
+		},
+		requestRender() {},
+		close() {},
+		terminalRows: () => 24,
+	});
+	try {
+		await vi.waitFor(() => assert.match(panelText(view), /Usage limit reached/));
+		view.handleInput("r");
+		refreshGate.resolve();
+		await vi.waitFor(() => assert.match(panelText(view), /See usage in ChatGPT/));
+		const pollsBefore = pollCalls;
+		await vi.waitFor(() => assert.ok(pollCalls > pollsBefore), { timeout: 3_000 });
+		assert.doesNotMatch(panelText(view), /Usage limit reached/);
+		mode = "clear";
+	} finally {
+		view.dispose();
+	}
+});

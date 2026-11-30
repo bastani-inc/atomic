@@ -22,7 +22,7 @@ None of these APIs starts a child agent, invokes other tools, authorizes an acti
 - **`bool`:** a yes/no question. `criteria` defines what `true` and `false` mean.
 - **`score`:** grade on ordered levels. `criteria` lists at least two level descriptions, lowest first.
 
-`decide()` resolves [`decisionModel`](/settings#decisionmodel) once. When a classifier answers, `source` is `"classifier"` and answers include probabilities and confidence scores. If the classifier fails, the current chat model answers without probabilities, sets `source: "chat"`, and populates `result.fallback`. An empty or `"auto"` `decisionModel` uses `currentModel` directly. Pass `requireProbabilities: true` to restrict answers to classifiers so chat models or classifier failures reject instead of falling back.
+`decide()` uses the classifier configured in [`decisionModel`](/settings#decisionmodel). Because `decisionModel` is unset by default, calling `decide()` without first choosing a classifier (or passing an explicit `model` on the request) raises `DecisionModelUnavailableError` (`reason: "not-configured"`). When the classifier answers, `source` is `"classifier"` and answers include probabilities and confidence scores. If the classifier fails at runtime, the current chat model can answer without probabilities (`source: "chat"` with `result.fallback` populated), unless you pass `requireProbabilities: true` to require a classifier answer.
 
 Standalone SDK usage with `ModelRuntime`, `ModelRegistry`, and `SettingsManager`:
 
@@ -118,9 +118,9 @@ Every `DecisionError` exposes `code`, `hint`, `retryable`, `cause`, and `fields(
 
 | Class | `code` | When | Fields (`error.fields()`) | What to do |
 | --- | --- | --- | --- | --- |
-| `DecisionConfigError` | `invalid-setting` | `decisionModel` is not a string or has surrounding whitespace | `source`, `field`, optional `scope` (`"global" \| "project"`) | Set an exact `provider/model`, `"auto"`, or `""`. |
+| `DecisionConfigError` | `invalid-setting` | `decisionModel` has an invalid format (wrong type, surrounding whitespace, missing `provider/model`), or an SDK/RPC setter received an invalid `scope` or `persist` value | `source` (`"settings" \| "sdk" \| "rpc"`), `field`, optional `scope` (`"global" \| "project"`) | Set an exact classifier `provider/model` ID or `""` to unset it. |
 | `DecisionRequestError` | `invalid-request` | Invalid `state`, credential in `state`, malformed `questions`, blank `instructions`, invalid `deadline`, or invalid `model` | `field`, `reason` | Fix the request; nothing was sent. |
-| `DecisionModelUnavailableError` | `model-unavailable` | `decisionModel` is not a registered chat or classifier model (`not-in-catalog`), no chat model is selected (`no-chat-model`), probabilities are required from a chat model (`no-probabilities`), or the host provides no decision model or registry (`host-unsupported`) | `reason`, `model` | Choose another decision model or select a chat model. |
+| `DecisionModelUnavailableError` | `model-unavailable` | `decisionModel` is unset (`not-configured`), `decisionModel` or `setDecisionModel()` names a model that is not a registered classifier (`not-in-catalog`), no chat model is selected when required (`no-chat-model`), probabilities are required from a chat model (`no-probabilities`), or the host provides no decision model or registry (`host-unsupported`) | `reason`, optional `model` | Choose a registered classifier in `/settings`, or set it with `setDecisionModel()`. |
 | `DecisionTimeoutError` | `timeout` | The wall-clock deadline expired | `timeoutMs`, `elapsedMs`, `phase`, `attempts` | Retry, or raise `deadline` / `timeoutMs`. `retryable` is `true`. |
 | `DecisionOutputError` | `invalid-output` | The model responded, but output failed schema validation after repairs | `model`, `detail` | Clarify questions or pick another model. |
 | `DecisionProviderError` | `provider-failure` | The provider request failed (or credential screening threw) | `model`, `providerStatus`, `providerCode`, `retryAfterMs`, `detail` | `retryable` is `true` **only** when `providerCode` is `"rate_limit_exceeded"` or `"insufficient_quota"`; otherwise check provider status and auth. |
@@ -194,20 +194,20 @@ In `generateStructuredOutput()` (and the `structured_output` tool), passing an e
 
 ### Switch `decisionModel` on a live session
 
-Call `session.setDecisionModel(model, scope?, options?)` on an `AgentSession` to update `decisionModel` immediately without restarting or reloading:
+Call `session.setDecisionModel(model, scope?, options?)` on an `AgentSession` to update `decisionModel` immediately without restarting or running `/reload`:
 
 ```typescript
-// Persist to global settings (default scope: "global")
+// Persist a registered classifier to global settings
 session.setDecisionModel("typesafe/jev-latest", "global");
 
-// Update only in-memory state for the current session without writing settings.json
-session.setDecisionModel("auto", "project", { persist: false });
+// Clear the decision model for the current session only without writing settings.json
+session.setDecisionModel("", undefined, { persist: false });
 ```
 
-- Pass `""` or `"auto"` to use the active chat model, or an exact registered classifier or chat `provider/model` ID.
-- `scope` accepts `"global"` (default) or `"project"`. Pass `{ persist: false }` to update only the in-memory settings layer.
-- Passing a non-string value or a string with leading or trailing whitespace throws `DecisionConfigError` (`code: "invalid-setting"`) synchronously.
-- RPC clients can call `set_decision_model` (`client.setDecisionModel(model, scope?, options?)`); see [RPC protocol](/rpc/protocol#set_decision_model).
+- Pass an exact registered classifier `provider/model` ID (such as `"typesafe/jev-latest"` or `"github-copilot/gpt-6-luna-decisions"`), or `""` to unset it.
+- Omit `scope` to update the active layer (project settings if the trusted project already defines `decisionModel`, otherwise global settings), or pass `"global"` or `"project"` explicitly. Pass `{ persist: false }` to update only the in-memory session state.
+- Invalid formats throw `DecisionConfigError` (`code: "invalid-setting"`) synchronously; chat models, image models, compactors, and unknown IDs throw `DecisionModelUnavailableError` (`reason: "not-in-catalog"`) synchronously without changing the active setting.
+- RPC clients can call `set_decision_model` (`client.setDecisionModel(model, scope?, options?)`), which enforces the same classifier-only rules and returns typed `decision_error` payloads that `RpcClient` rehydrates automatically; see [RPC protocol](/rpc/protocol#set_decision_model).
 
 ## Select the inference model
 

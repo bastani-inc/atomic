@@ -4,8 +4,11 @@ import type { Settings, SettingsScope } from "./settings-types.ts";
 export interface SettingsManagerInternals {
 	globalSettings: Settings;
 	projectSettings: Settings;
+	projectTrusted: boolean;
 	settings: Settings;
 	legacyWorkflowPaths: Partial<Record<SettingsScope, string[]>>;
+	assertProjectTrustedForWrite(): void;
+	dropOverride(field: keyof Settings, nestedKey?: string): void;
 	markModified(field: keyof Settings, nestedKey?: string): void;
 	markProjectModified(field: keyof Settings, nestedKey?: string): void;
 	mergeEffectiveSettings(): Settings;

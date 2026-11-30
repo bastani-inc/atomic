@@ -25,6 +25,7 @@ import {
 	type UsageIssue,
 	type UsageUnavailable,
 } from "./subscription-usage-endpoints.js";
+import { sanitizedUnlimitedWindows, sanitizeUsageLabel } from "./subscription-usage-format.js";
 import {
 	openAiDirectLocalAccountKey,
 	openAiDirectOpaqueTokenKey,
@@ -111,13 +112,22 @@ export type UsageRow = AccountUsage | (UsageAccount & { status: "loading" });
 function hasFigures(details: UsageDetails): boolean {
 	return Boolean(
 		details.windows.length ||
-			details.rateLimits?.length ||
-			details.limitReached ||
+			details.rateLimits?.some((limit) => limit.limit !== undefined || limit.remaining !== undefined) ||
+			normalizeOpenAiLimitReached(details.limitReached) ||
 			details.resetCredits !== undefined ||
-			details.credits ||
+			(details.credits &&
+				(details.credits.unlimited === true ||
+					details.credits.balance !== undefined ||
+					details.credits.available !== undefined)) ||
 			details.extraUsage ||
-			details.creditCap ||
-			details.unlimitedWindows?.length,
+			(details.creditCap &&
+				(details.creditCap.limit !== undefined ||
+					details.creditCap.remaining !== undefined ||
+					details.creditCap.dailyUsed !== undefined ||
+					details.creditCap.weeklyUsed !== undefined ||
+					details.creditCap.monthlyUsed !== undefined)) ||
+			sanitizedUnlimitedWindows(details.unlimitedWindows).length ||
+			(typeof details.plan === "string" && sanitizeUsageLabel(details.plan.replaceAll("_", " ")).length > 0),
 	);
 }
 

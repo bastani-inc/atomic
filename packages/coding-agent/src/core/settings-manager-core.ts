@@ -466,7 +466,7 @@ export class SettingsManager {
 				settings.decisionModel = settings.routerModel;
 			} else {
 				warn(
-					'Ignored invalid legacy "routerModel"; set "decisionModel" to an exact provider/model ID, "auto", or an empty string.',
+					'Ignored invalid legacy "routerModel"; set "decisionModel" to an exact classifier provider/model ID or an empty string.',
 					{ once: about(settings.routerModel) },
 				);
 			}
@@ -1112,6 +1112,8 @@ export class SettingsManager {
 	}
 
 	private touchSplitAccessorMethods(): void {
+		void this.assertProjectTrustedForWrite;
+		void this.dropOverride;
 		void this.markModified;
 		void this.markProjectModified;
 		void this.mergeEffectiveSettings;

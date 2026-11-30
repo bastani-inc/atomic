@@ -46,21 +46,44 @@ test("each class renders its message and hint once, as a UX contract (#4358)", (
 	const rendered = (error: DecisionError) => ({ message: error.message, hint: error.hint });
 	assert.deepEqual(rendered(ERRORS.config), {
 		message:
-			'Invalid decision model setting: "decisionModel" in the SDK settings (invalid-setting). Set "decisionModel" in the settings you pass to an exact provider/model ID, "auto", or an empty string.',
-		hint: 'Set "decisionModel" in the settings you pass to an exact provider/model ID, "auto", or an empty string.',
+			'Invalid decision model setting: "decisionModel" in the SDK settings (invalid-setting). Set "decisionModel" in the settings you pass to an exact classifier provider/model ID or an empty string.',
+		hint: 'Set "decisionModel" in the settings you pass to an exact classifier provider/model ID or an empty string.',
+	});
+	assert.deepEqual(
+		rendered(new DecisionConfigError({ code: "invalid-setting", source: "rpc", field: "decisionModel" })),
+		{
+			message:
+				'Invalid decision model setting: "decisionModel" in the RPC command (invalid-setting). Set "decisionModel" in the RPC command to an exact classifier provider/model ID or an empty string.',
+			hint: 'Set "decisionModel" in the RPC command to an exact classifier provider/model ID or an empty string.',
+		},
+	);
+	assert.deepEqual(rendered(new DecisionConfigError({ code: "invalid-setting", source: "rpc", field: "scope" })), {
+		message:
+			'Invalid decision model setting: "scope" in the RPC command (invalid-setting). Pass scope as "global" or "project", or omit it.',
+		hint: 'Pass scope as "global" or "project", or omit it.',
+	});
+	assert.deepEqual(rendered(new DecisionConfigError({ code: "invalid-setting", source: "sdk", field: "persist" })), {
+		message:
+			'Invalid decision model setting: "persist" in the SDK settings (invalid-setting). Pass persist as a boolean, or omit it.',
+		hint: "Pass persist as a boolean, or omit it.",
 	});
 	assert.deepEqual(rendered(ERRORS.request), {
 		message:
 			"Invalid decision request: state is invalid-state (invalid-request). Pass state as a nonempty object of finite, acyclic JSON values.",
 		hint: "Pass state as a nonempty object of finite, acyclic JSON values.",
 	});
+	assert.deepEqual(rendered(new DecisionModelUnavailableError({ reason: "not-configured" })), {
+		message:
+			'Decision model unavailable: not-configured (model-unavailable). Set "decisionModel" to a registered classifier model in /settings.',
+		hint: 'Set "decisionModel" to a registered classifier model in /settings.',
+	});
 	assert.equal(
 		new DecisionModelUnavailableError({ reason: "not-in-catalog", model: "x/y" }).message,
-		'Decision model unavailable: x/y is not-in-catalog (model-unavailable). Set "decisionModel" to a registered chat or classifier model in /settings, or leave it empty.',
+		'Decision model unavailable: x/y is not-in-catalog (model-unavailable). Set "decisionModel" to a registered classifier model in /settings.',
 	);
 	assert.equal(
 		ERRORS.unavailable.message,
-		'Decision model unavailable: no-chat-model (model-unavailable). Select a chat model with /model, or set "decisionModel" in /settings.',
+		'Decision model unavailable: no-chat-model (model-unavailable). Select a chat model with /model, or set "decisionModel" to a registered classifier in /settings.',
 	);
 	assert.equal(
 		new DecisionModelUnavailableError({ reason: "no-probabilities" }).hint,
@@ -417,9 +440,13 @@ test("valid concrete error variants and future names retain their transport fiel
 	for (const error of [
 		new DecisionConfigError({ code: "invalid-setting", source: "settings", field: "decisionModel", scope: "global" }),
 		new DecisionConfigError({ code: "invalid-setting", source: "sdk", field: "decisionModel", scope: "project" }),
+		new DecisionConfigError({ code: "invalid-setting", source: "rpc", field: "decisionModel" }),
+		new DecisionConfigError({ code: "invalid-setting", source: "rpc", field: "scope" }),
+		new DecisionConfigError({ code: "invalid-setting", source: "rpc", field: "persist" }),
 		new DecisionTimeoutError({ timeoutMs: 1, elapsedMs: 0, phase: "classifier", attempts: "one attempt" }),
 		new DecisionTimeoutError({ timeoutMs: 1, elapsedMs: 1, phase: "chat" }),
 		new DecisionOutputError({ model: "a/b", detail: "invalid choice" }),
+		new DecisionModelUnavailableError({ reason: "not-configured" }),
 		new DecisionModelUnavailableError({ reason: "not-in-catalog", model: "a/b" }),
 		new DecisionProviderError({
 			model: "a/b",
@@ -441,6 +468,45 @@ test("valid concrete error variants and future names retain their transport fiel
 		fields: { revision: 1 },
 	};
 	assert.deepEqual(parseSerializedDecisionError(future), future);
+});
+
+test("rehydrating an unknown future subclass preserves retryable and fields without creating a spurious own cause", () => {
+	const wire = {
+		name: "DecisionFutureRetryableError",
+		code: "provider-failure",
+		message: "transient future failure",
+		hint: "Retry later.",
+		retryable: true,
+		fields: { revision: 2, transient: true, label: "future" },
+	};
+	const parsed = parseSerializedDecisionError(wire);
+	assert.deepEqual(parsed, wire);
+	const restored = rehydrateDecisionError(parsed!);
+	assert.equal(restored.constructor, DecisionError);
+	assert.equal(restored.name, "DecisionFutureRetryableError");
+	assert.equal(restored.code, "provider-failure");
+	assert.equal(restored.retryable, true);
+	assert.equal(isRetryableDecisionError(restored), true);
+	assert.deepEqual(restored.fields(), wire.fields);
+	assert.equal(Object.hasOwn(restored, "cause"), false);
+	assert.deepEqual(serializeDecisionError(restored), wire);
+});
+
+test("decision errors without a cause do not define an own cause property on construction or rehydration", () => {
+	for (const error of [
+		...Object.values(ERRORS),
+		new DecisionError("timeout", "m", "h"),
+		new DecisionError("timeout", "m", "h", { cause: undefined }),
+		new DecisionModelUnavailableError({ reason: "not-configured" }),
+		new DecisionConfigError({ code: "invalid-setting", source: "rpc", field: "scope" }),
+	]) {
+		assert.equal(Object.hasOwn(error, "cause"), false, `${error.name} construction`);
+		const restored = rehydrateDecisionError(serializeDecisionError(error));
+		assert.equal(Object.hasOwn(restored, "cause"), false, `${error.name} rehydration`);
+	}
+	const withCause = new DecisionOutputError({ model: "a/b" }, { cause: new RangeError("inner") });
+	assert.equal(Object.hasOwn(withCause, "cause"), true);
+	assert.equal(Object.hasOwn(rehydrateDecisionError(serializeDecisionError(withCause)), "cause"), true);
 });
 
 test("the public SDK exposes the untrusted-error parser (#4358)", async () => {

@@ -78,7 +78,7 @@ Skills are reusable procedures invoked with `/skill:<name>`:
 | --- | --- | --- |
 | `research-codebase` | Scoped research that writes a grounded summary for one subsystem or question. | `/skill:research-codebase how the rate limiter works in src/middleware/` |
 | `create-spec` | Turn research into an implementation-ready plan. | `/skill:create-spec from research/docs/2026-03-rate-limit.md` |
-| `prompt-engineer` | Write, evaluate, migrate, or troubleshoot GPT and Claude prompts with model-specific guides. | `/skill:prompt-engineer Draft a sharper repo-research prompt for payment retries end to end.` |
+| `no-comments` | Audit and remove unnecessary comments, fix comment-masked workarounds, and encode real constraints. | `/skill:no-comments` |
 | `tdd` | Test-first feature or bug work. | `/skill:tdd` |
 | `impeccable` | Critique or refine web and native frontend UI. | `/skill:impeccable` |
 | `agent-browser` | Drive a real browser for end-to-end UI checks, screenshots, and proof videos. | `/skill:agent-browser` |
