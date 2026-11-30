@@ -1,6 +1,17 @@
 import { type ExecFileException, execFile } from "child_process";
-import { existsSync, type FSWatcher, readFileSync, type Stats, statSync, unwatchFile, watchFile } from "fs";
-import { readFile, stat } from "fs/promises";
+import {
+	closeSync,
+	constants,
+	existsSync,
+	type FSWatcher,
+	fstatSync,
+	openSync,
+	readFileSync,
+	type Stats,
+	unwatchFile,
+	watchFile,
+} from "fs";
+import { open, readFile } from "fs/promises";
 import { dirname, join, resolve } from "path";
 import { createChildProcessEnvironment } from "../utils/child-process.ts";
 import {
@@ -20,6 +31,50 @@ export type GitPaths = {
 	headPath: string;
 };
 
+function readCommonGitDirSync(gitDir: string): string {
+	try {
+		return resolve(gitDir, readFileSync(join(gitDir, "commondir"), "utf8").trim());
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return gitDir;
+		throw error;
+	}
+}
+
+async function readCommonGitDirAsync(gitDir: string): Promise<string> {
+	try {
+		return resolve(gitDir, (await readFile(join(gitDir, "commondir"), "utf8")).trim());
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return gitDir;
+		throw error;
+	}
+}
+
+type GitEntryProbe =
+	| { readonly kind: "missing" }
+	| { readonly kind: "error" }
+	| { readonly kind: "other" }
+	| { readonly kind: "dir"; readonly gitPath: string }
+	| { readonly kind: "file"; readonly content: string };
+
+async function probeGitEntryAsync(gitPath: string): Promise<GitEntryProbe> {
+	try {
+		const handle = await open(gitPath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+		try {
+			const gitStat = await handle.stat();
+			if (gitStat.isFile()) return { kind: "file", content: (await handle.readFile("utf8")).trim() };
+			if (gitStat.isDirectory()) return { kind: "dir", gitPath };
+			return { kind: "other" };
+		} finally {
+			await handle.close();
+		}
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return { kind: "missing" };
+		if (code === "EISDIR") return { kind: "dir", gitPath };
+		return { kind: "error" };
+	}
+}
+
 /**
  * Find git metadata paths by walking up from cwd.
  * Handles both regular git repos (.git is a directory) and worktrees (.git is a file).
@@ -28,29 +83,47 @@ export function findGitPaths(cwd: string): GitPaths | null {
 	let dir = cwd;
 	while (true) {
 		const gitPath = join(dir, ".git");
-		if (existsSync(gitPath)) {
+		let kind: "missing" | "dir" | "other" = "missing";
+		let fileContent: string | undefined;
+		try {
+			const fd = openSync(gitPath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
 			try {
-				const stat = statSync(gitPath);
-				if (stat.isFile()) {
-					const content = readFileSync(gitPath, "utf8").trim();
-					if (content.startsWith("gitdir: ")) {
-						const gitDir = resolve(dir, content.slice(8).trim());
-						const headPath = join(gitDir, "HEAD");
-						if (!existsSync(headPath)) return null;
-						const commonDirPath = join(gitDir, "commondir");
-						const commonGitDir = existsSync(commonDirPath)
-							? resolve(gitDir, readFileSync(commonDirPath, "utf8").trim())
-							: gitDir;
-						return { repoDir: dir, commonGitDir, headPath };
-					}
-				} else if (stat.isDirectory()) {
-					const headPath = join(gitPath, "HEAD");
-					if (!existsSync(headPath)) return null;
-					return { repoDir: dir, commonGitDir: gitPath, headPath };
+				const gitStat = fstatSync(fd);
+				if (gitStat.isFile()) {
+					fileContent = readFileSync(fd, "utf8").trim();
+				} else if (gitStat.isDirectory()) {
+					kind = "dir";
+				} else {
+					kind = "other";
 				}
-			} catch {
+			} finally {
+				closeSync(fd);
+			}
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "EISDIR") {
+				kind = "dir";
+			} else if (code !== "ENOENT" && code !== "ENOTDIR") {
 				return null;
 			}
+		}
+
+		try {
+			if (fileContent !== undefined) {
+				if (fileContent.startsWith("gitdir: ")) {
+					const gitDir = resolve(dir, fileContent.slice(8).trim());
+					const headPath = join(gitDir, "HEAD");
+					if (!existsSync(headPath)) return null;
+					const commonGitDir = readCommonGitDirSync(gitDir);
+					return { repoDir: dir, commonGitDir, headPath };
+				}
+			} else if (kind === "dir") {
+				const headPath = join(gitPath, "HEAD");
+				if (!existsSync(headPath)) return null;
+				return { repoDir: dir, commonGitDir: gitPath, headPath };
+			}
+		} catch {
+			return null;
 		}
 		const parent = dirname(dir);
 		if (parent === dir) return null;
@@ -65,32 +138,27 @@ export async function findGitPathsAsync(cwd: string): Promise<GitPaths | null> {
 		if (dirname(dir) === dir) break;
 	}
 	// Probe independent ancestors together, but retain nearest-repository precedence.
-	const present = await Promise.all(directories.map((dir) => pathExists(join(dir, ".git"))));
+	const probes = await Promise.all(directories.map((dir) => probeGitEntryAsync(join(dir, ".git"))));
 	for (const [index, dir] of directories.entries()) {
-		const gitPath = join(dir, ".git");
-		if (present[index]) {
-			try {
-				const gitStat = await stat(gitPath);
-				if (gitStat.isFile()) {
-					const content = (await readFile(gitPath, "utf8")).trim();
-					if (content.startsWith("gitdir: ")) {
-						const gitDir = resolve(dir, content.slice(8).trim());
-						const headPath = join(gitDir, "HEAD");
-						if (!(await pathExists(headPath))) return null;
-						const commonDirPath = join(gitDir, "commondir");
-						const commonGitDir = (await pathExists(commonDirPath))
-							? resolve(gitDir, (await readFile(commonDirPath, "utf8")).trim())
-							: gitDir;
-						return { repoDir: dir, commonGitDir, headPath };
-					}
-				} else if (gitStat.isDirectory()) {
-					const headPath = join(gitPath, "HEAD");
+		const probe = probes[index]!;
+		if (probe.kind === "missing" || probe.kind === "other") continue;
+		if (probe.kind === "error") return null;
+		try {
+			if (probe.kind === "file") {
+				if (probe.content.startsWith("gitdir: ")) {
+					const gitDir = resolve(dir, probe.content.slice(8).trim());
+					const headPath = join(gitDir, "HEAD");
 					if (!(await pathExists(headPath))) return null;
-					return { repoDir: dir, commonGitDir: gitPath, headPath };
+					const commonGitDir = await readCommonGitDirAsync(gitDir);
+					return { repoDir: dir, commonGitDir, headPath };
 				}
-			} catch {
-				return null;
+			} else {
+				const headPath = join(probe.gitPath, "HEAD");
+				if (!(await pathExists(headPath))) return null;
+				return { repoDir: dir, commonGitDir: probe.gitPath, headPath };
 			}
+		} catch {
+			return null;
 		}
 	}
 	return null;
@@ -148,9 +216,14 @@ async function readGitBranch(gitPaths: GitPaths | null): Promise<string | null> 
 async function readReftableTablesListFingerprint(tablesListPath: string | null): Promise<string | null> {
 	if (!tablesListPath) return null;
 	try {
-		const tablesListStat = await stat(tablesListPath);
-		const content = await readFile(tablesListPath, "utf8");
-		return `${tablesListStat.size}:${tablesListStat.mtimeMs}:${tablesListStat.ctimeMs}:${content}`;
+		const handle = await open(tablesListPath, "r");
+		try {
+			const tablesListStat = await handle.stat();
+			const content = await handle.readFile("utf8");
+			return `${tablesListStat.size}:${tablesListStat.mtimeMs}:${tablesListStat.ctimeMs}:${content}`;
+		} finally {
+			await handle.close();
+		}
 	} catch {
 		return null;
 	}

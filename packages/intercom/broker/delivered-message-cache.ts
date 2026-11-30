@@ -2,7 +2,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import {
 	chmodSync,
 	closeSync,
-	existsSync,
+	fchmodSync,
 	mkdirSync,
 	openSync,
 	readFileSync,
@@ -113,9 +113,31 @@ function restrictMode(path: string, mode: number): void {
 	if (process.platform !== "win32") chmodSync(path, mode);
 }
 
+function restrictFdMode(fd: number, mode: number): void {
+	if (process.platform !== "win32") fchmodSync(fd, mode);
+}
+
+function restrictModeIfPresent(path: string, mode: number): void {
+	if (process.platform === "win32") return;
+	try {
+		chmodSync(path, mode);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+	}
+}
+
 function restrictExistingAuthorityArtifacts(storagePath: string, keyPath: string): void {
 	for (const path of [storagePath, `${storagePath}-wal`, `${storagePath}-shm`, keyPath]) {
-		if (existsSync(path)) restrictMode(path, 0o600);
+		restrictModeIfPresent(path, 0o600);
+	}
+}
+
+function openIfPresent(path: string): number | undefined {
+	try {
+		return openSync(path, "r");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		throw error;
 	}
 }
 
@@ -136,25 +158,66 @@ function prepareDurableAuthority(storagePath: string): Buffer | undefined {
 	const creatingPath = getDeliveredMessageAuthorityCreatingPath(storagePath);
 	mkdirSync(directory, { recursive: true, mode: 0o700 });
 	restrictMode(directory, 0o700);
-	if (existsSync(creatingPath)) {
+
+	const interruptedFd = openIfPresent(creatingPath);
+	const hadInterruptedCreation = interruptedFd !== undefined;
+	if (interruptedFd !== undefined) {
+		try {
+			restrictFdMode(interruptedFd, 0o600);
+		} finally {
+			closeSync(interruptedFd);
+		}
 		for (const path of [keyPath, storagePath, `${storagePath}-wal`, `${storagePath}-shm`]) rmSync(path, { force: true });
+	} else {
+		const databaseFd = openIfPresent(storagePath);
+		let keyFd: number | undefined;
+		try {
+			keyFd = openIfPresent(keyPath);
+			if (databaseFd !== undefined && keyFd !== undefined) {
+				restrictFdMode(databaseFd, 0o600);
+				restrictFdMode(keyFd, 0o600);
+				restrictModeIfPresent(`${storagePath}-wal`, 0o600);
+				restrictModeIfPresent(`${storagePath}-shm`, 0o600);
+				const key = readFileSync(keyFd);
+				return key.length === AUTHORITY_KEY_BYTES ? key : undefined;
+			}
+			if (databaseFd !== undefined || keyFd !== undefined) {
+				if (databaseFd !== undefined) restrictFdMode(databaseFd, 0o600);
+				if (keyFd !== undefined) restrictFdMode(keyFd, 0o600);
+				restrictModeIfPresent(`${storagePath}-wal`, 0o600);
+				restrictModeIfPresent(`${storagePath}-shm`, 0o600);
+				return undefined;
+			}
+		} finally {
+			if (databaseFd !== undefined) closeSync(databaseFd);
+			if (keyFd !== undefined) closeSync(keyFd);
+		}
+	}
+
+	if (!hadInterruptedCreation) {
+		const creatingFd = openSync(creatingPath, "wx", 0o600);
+		try {
+			restrictFdMode(creatingFd, 0o600);
+		} finally {
+			closeSync(creatingFd);
+		}
+	}
+	const key = randomBytes(AUTHORITY_KEY_BYTES);
+	const keyFd = openSync(keyPath, "wx", 0o600);
+	try {
+		restrictFdMode(keyFd, 0o600);
+		writeFileSync(keyFd, key);
+	} finally {
+		closeSync(keyFd);
+	}
+	const databaseFd = openSync(storagePath, "wx", 0o600);
+	try {
+		restrictFdMode(databaseFd, 0o600);
+	} finally {
+		closeSync(databaseFd);
 	}
 	restrictExistingAuthorityArtifacts(storagePath, keyPath);
-	const databaseExists = existsSync(storagePath);
-	const keyExists = existsSync(keyPath);
-	if (databaseExists !== keyExists) return undefined;
-	if (!databaseExists) {
-		writeFileSync(creatingPath, "", { mode: 0o600 });
-		const key = randomBytes(AUTHORITY_KEY_BYTES);
-		writeFileSync(keyPath, key, { flag: "wx", mode: 0o600 });
-		const databaseDescriptor = openSync(storagePath, "wx", 0o600);
-		closeSync(databaseDescriptor);
-		restrictExistingAuthorityArtifacts(storagePath, keyPath);
-		unlinkSync(creatingPath);
-		return key;
-	}
-	const key = readFileSync(keyPath);
-	if (key.length !== AUTHORITY_KEY_BYTES) return undefined;
+	unlinkSync(creatingPath);
 	return key;
 }
 

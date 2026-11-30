@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -41,4 +41,38 @@ describe("project context ancestor traversal", () => {
 			await rm(root, { recursive: true, force: true });
 		}
 	});
+
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"stays silent on untraversable directories while warning on unreadable regular context files",
+		async () => {
+			const root = await mkdtemp(join(tmpdir(), "atomic-context-perms-"));
+			const untraversableAgentDir = join(root, "blocked-agent");
+			const readableProjectDir = join(root, "project");
+			const unreadableFile = join(readableProjectDir, "AGENTS.md");
+			const warnings: string[] = [];
+			try {
+				await Promise.all([mkdir(untraversableAgentDir), mkdir(readableProjectDir)]);
+				await writeFile(join(untraversableAgentDir, "AGENTS.md"), "hidden");
+				await writeFile(unreadableFile, "secret");
+				await chmod(untraversableAgentDir, 0o000);
+				await chmod(unreadableFile, 0o000);
+
+				await loadProjectContextFilesAsync(
+					{
+						cwd: readableProjectDir,
+						agentDir: untraversableAgentDir,
+					},
+					(message) => warnings.push(message),
+				);
+
+				assert.equal(warnings.length, 1);
+				assert.match(warnings[0]!, /AGENTS\.md/);
+				assert.doesNotMatch(warnings[0]!, /blocked-agent/);
+			} finally {
+				await chmod(untraversableAgentDir, 0o755).catch(() => {});
+				await chmod(unreadableFile, 0o644).catch(() => {});
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
 });

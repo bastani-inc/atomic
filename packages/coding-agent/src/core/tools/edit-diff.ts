@@ -3,8 +3,7 @@
  */
 
 import * as Diff from "diff";
-import { constants } from "fs";
-import { access, readFile } from "fs/promises";
+import { readFile } from "fs/promises";
 import { splitBom } from "../../utils/text.ts";
 import { EditInputError, EditMatchError, EditTargetError } from "./file-tool-errors.ts";
 import { resolveToCwdAsync } from "./path-utils.ts";
@@ -1056,16 +1055,15 @@ export async function computeEditsDiff(
 	const absolutePath = await resolveToCwdAsync(path, cwd);
 
 	try {
-		// Check if file exists and is readable
+		let rawBytes: Buffer;
 		try {
-			await access(absolutePath, constants.R_OK);
+			rawBytes = await readFile(absolutePath);
 		} catch (error: unknown) {
 			const errorMessage = error instanceof Error && "code" in error ? `Error code: ${error.code}` : String(error);
 			return { error: `Could not edit file: ${path}. ${errorMessage}.` };
 		}
 
-		// Read the file
-		const rawContent = decodeUtf8ForEdit(await readFile(absolutePath), path);
+		const rawContent = decodeUtf8ForEdit(rawBytes, path);
 
 		// Strip BOM before matching (LLM won't include invisible BOM in oldText)
 		const { text: content } = splitBom(rawContent);

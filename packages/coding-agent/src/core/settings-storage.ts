@@ -2,11 +2,15 @@ import { promisify } from "node:util";
 import { randomUUID } from "crypto";
 import {
 	chmodSync,
+	closeSync,
+	constants,
 	existsSync,
 	promises as fsPromises,
+	fstatSync,
 	lstatSync,
 	mkdirSync,
 	type NoParamCallback,
+	openSync,
 	type PathLike,
 	readFileSync,
 	readlinkSync,
@@ -15,10 +19,9 @@ import {
 	renameSync,
 	rmdirSync,
 	rmSync,
-	statSync,
 	writeFileSync,
 } from "fs";
-import { lstat, mkdir, readFile, readlink } from "fs/promises";
+import { lstat, mkdir, open, readFile, readlink } from "fs/promises";
 import { dirname, isAbsolute, join, resolve, sep } from "path";
 import lockfile from "proper-lockfile";
 import { CONFIG_DIR_NAME } from "../config.js";
@@ -84,7 +87,43 @@ export interface SettingsFileExpectation {
 }
 
 function contentIfPresent(path: string): string | undefined {
-	return existsSync(path) ? readFileSync(path, "utf-8") : undefined;
+	try {
+		return readFileSync(path, "utf-8");
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+		throw error;
+	}
+}
+
+function fileModeIfPresent(path: string): number | undefined {
+	try {
+		const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+		try {
+			return fstatSync(fd).mode & 0o777;
+		} finally {
+			closeSync(fd);
+		}
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR") return undefined;
+		throw error;
+	}
+}
+
+async function fileModeIfPresentAsync(path: string): Promise<number | undefined> {
+	try {
+		const handle = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+		try {
+			return (await handle.stat()).mode & 0o777;
+		} finally {
+			await handle.close();
+		}
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR") return undefined;
+		throw error;
+	}
 }
 
 function isSettingsFileChanged(error: unknown): boolean {
@@ -157,7 +196,13 @@ async function lstatIfPresent(path: string): Promise<Awaited<ReturnType<typeof l
 }
 
 async function readIfPresent(path: string): Promise<string | undefined> {
-	return (await pathExists(path)) ? readFile(path, "utf-8") : undefined;
+	try {
+		return await readFile(path, "utf-8");
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+		throw error;
+	}
 }
 
 /**
@@ -174,7 +219,7 @@ export function writeSettingsFile(
 	expected?: SettingsFileExpectation,
 ): SettingsFileWrite {
 	const target = settingsFileTarget(path);
-	const mode = existsSync(target) ? statSync(target).mode & 0o777 : undefined;
+	const mode = fileModeIfPresent(target);
 	const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
 	// Before every attempt to replace it: a rename Windows refuses for a moment is tried again for about two seconds.
 	const assertUnchanged = () => {
@@ -211,7 +256,7 @@ export async function writeSettingsFileAsync(
 	expected?: SettingsFileExpectation,
 ): Promise<SettingsFileWrite> {
 	const target = await settingsFileTargetAsync(path);
-	const mode = (await pathExists(target)) ? (await fsPromises.stat(target)).mode & 0o777 : undefined;
+	const mode = await fileModeIfPresentAsync(target);
 	const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
 	const assertUnchanged = async () => {
 		if (expected !== undefined && (await readIfPresent(target)) !== expected.content)
@@ -405,7 +450,7 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 		let merged: Settings | undefined;
 		for (let i = readPaths.length - 1; i >= 0; i--) {
 			const readPath = readPaths[i]!;
-			merged = this.mergeFile(merged, readPath, existsSync(readPath) ? readFileSync(readPath, "utf-8") : undefined);
+			merged = this.mergeFile(merged, readPath, contentIfPresent(readPath));
 		}
 		return merged === undefined ? undefined : JSON.stringify(merged, null, 2);
 	}
@@ -440,10 +485,14 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 	readLayers(scope: SettingsScope): SettingsLayer[] {
 		const path = scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
 		const readPaths = scope === "global" ? this.globalReadPaths : this.projectReadPaths;
-		const read = () =>
-			readPaths
-				.filter((readPath) => existsSync(readPath))
-				.map((readPath) => ({ path: readPath, content: readFileSync(readPath, "utf-8") }));
+		const read = () => {
+			const layers: SettingsLayer[] = [];
+			for (const readPath of readPaths) {
+				const content = contentIfPresent(readPath);
+				if (content !== undefined) layers.push({ path: readPath, content });
+			}
+			return layers;
+		};
 		const layers = read();
 		if (layers.every(({ content }) => parsesAsJson(content)) || !existsSync(path))
 			return this.rememberLayers(scope, layers);
@@ -508,18 +557,12 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 			}
 			for (let attempt = 0; ; attempt += 1) {
 				const current = this.readMergedSettings(readPaths);
-				let expected = { content: this.primaryContentRead(path, readPaths) };
+				const expected = { content: this.primaryContentRead(path, readPaths) };
 				const next = fn(current);
 				if (next === undefined) break;
 				// Only create directory when we actually need to write.
-				if (!existsSync(dir)) {
-					mkdirSync(dir, { recursive: true });
-				}
+				mkdirSync(dir, { recursive: true });
 				if (!release) {
-					if (!existsSync(path)) {
-						writeFileSync(path, "{}", "utf-8");
-						if (expected.content === undefined) expected = { content: "{}" };
-					}
 					release = this.acquireLockSyncWithRetry(path);
 				}
 				try {
@@ -550,17 +593,11 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 				}
 				for (let attempt = 0; ; attempt += 1) {
 					const current = await this.readMergedSettingsAsync(readPaths);
-					let expected = { content: await this.primaryContentReadAsync(path, readPaths) };
+					const expected = { content: await this.primaryContentReadAsync(path, readPaths) };
 					const next = fn(current);
 					if (next === undefined) break;
-					if (!(await pathExists(dir))) {
-						await mkdir(dir, { recursive: true });
-					}
+					await mkdir(dir, { recursive: true });
 					if (!release) {
-						if (!(await pathExists(path))) {
-							await fsPromises.writeFile(path, "{}", "utf-8");
-							if (expected.content === undefined) expected = { content: "{}" };
-						}
 						release = await this.acquireLockWithRetry(path);
 					}
 					try {
@@ -581,10 +618,7 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 
 	withPrimaryWriteLock(scope: SettingsScope, fn: (currentPrimary: string | undefined) => string | undefined): void {
 		const path = scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
-		const dir = dirname(path);
-		if (!existsSync(dir)) {
-			mkdirSync(dir, { recursive: true });
-		}
+		mkdirSync(dirname(path), { recursive: true });
 
 		const release = this.acquireLockSyncWithRetry(path);
 		try {
@@ -642,10 +676,7 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 		fn: (currentPrimary: string | undefined) => string | undefined,
 	): Promise<void> {
 		const path = scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
-		const dir = dirname(path);
-		if (!(await pathExists(dir))) {
-			await mkdir(dir, { recursive: true });
-		}
+		await mkdir(dirname(path), { recursive: true });
 
 		await inLockTurn(path, async () => {
 			const release = await this.acquireLockWithRetry(path);

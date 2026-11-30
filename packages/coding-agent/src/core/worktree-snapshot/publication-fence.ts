@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { lstat, mkdir, readFile, realpath, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { type BigIntStats, constants } from "node:fs";
+import { lstat, mkdir, open, realpath, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -69,15 +70,63 @@ async function physicalStoreIdentity(store: string): Promise<string> {
 	return `${dev}:${ino}:${birthtimeNs}`;
 }
 
+function needsPostOpenSymlinkCheck(): boolean {
+	return process.platform === "win32" || !constants.O_NOFOLLOW;
+}
+
+function openNoFollowFlags(): number {
+	const noFollow = process.platform === "win32" ? 0 : (constants.O_NOFOLLOW ?? 0);
+	return constants.O_RDONLY | noFollow | (constants.O_NONBLOCK ?? 0);
+}
+
+async function isSameRegularFileEntry(file: string, fdStat: BigIntStats): Promise<boolean> {
+	try {
+		const linkStat = await lstat(file, { bigint: true });
+		return (
+			!linkStat.isSymbolicLink() && linkStat.isFile() && linkStat.dev === fdStat.dev && linkStat.ino === fdStat.ino
+		);
+	} catch {
+		return false;
+	}
+}
+
+async function isNonRegularAfterOpenError(file: string): Promise<boolean> {
+	try {
+		return !(await lstat(file)).isFile();
+	} catch {
+		return false;
+	}
+}
+
 async function readFence(file: string): Promise<PublicationFence | undefined> {
 	let text: string;
 	try {
-		if (!(await lstat(dirname(file))).isDirectory() || !(await lstat(file)).isFile()) {
+		if (!(await lstat(dirname(file))).isDirectory()) {
 			throw new Error(`not a publication fence: ${file}`);
 		}
-		text = await readFile(file, "utf8");
+		const handle = await open(file, openNoFollowFlags());
+		try {
+			const fdStat = await handle.stat({ bigint: true });
+			if (!fdStat.isFile() || (needsPostOpenSymlinkCheck() && !(await isSameRegularFileEntry(file, fdStat)))) {
+				throw new Error(`not a publication fence: ${file}`);
+			}
+			text = await handle.readFile("utf8");
+		} finally {
+			await handle.close();
+		}
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ELOOP" || code === "EMLINK" || code === "EISDIR") {
+			throw new Error(`not a publication fence: ${file}`);
+		}
+		if (
+			needsPostOpenSymlinkCheck() &&
+			(code === "ENOENT" || code === "EPERM" || code === "EACCES") &&
+			(await isNonRegularAfterOpenError(file))
+		) {
+			throw new Error(`not a publication fence: ${file}`);
+		}
+		if (code === "ENOENT") return undefined;
 		throw error;
 	}
 	const value: unknown = JSON.parse(text);

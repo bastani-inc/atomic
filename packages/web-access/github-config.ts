@@ -1,4 +1,4 @@
-import { access, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { ensurePrivateTempDirAsync } from "@bastani/atomic";
 import { findReadableConfigPath } from "./config-paths.ts";
 import { createOwnerState } from "./owner-state.js";
@@ -98,19 +98,18 @@ export async function loadGitHubConfig(): Promise<GitHubCloneConfig> {
 	};
 
 	const configPath = await findReadableConfigPath();
-	let configExists = true;
+	let rawText: string;
 	try {
-		await access(configPath);
-	} catch {
-		configExists = false;
+		rawText = await readFile(configPath, "utf-8");
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") {
+			const config = { ...defaults, clonePath: await defaultClonePathFor(state, generation) };
+			if (state.generation === generation) state.cachedConfig = config;
+			return config;
+		}
+		throw error;
 	}
-	if (!configExists) {
-		const config = { ...defaults, clonePath: await defaultClonePathFor(state, generation) };
-		if (state.generation === generation) state.cachedConfig = config;
-		return config;
-	}
-
-	const rawText = await readFile(configPath, "utf-8");
 	let raw: { githubClone?: { enabled?: unknown; maxRepoSizeMB?: unknown; cloneTimeoutSeconds?: unknown; clonePath?: unknown } };
 	try {
 		raw = JSON.parse(rawText) as { githubClone?: { enabled?: unknown; maxRepoSizeMB?: unknown; cloneTimeoutSeconds?: unknown; clonePath?: unknown } };

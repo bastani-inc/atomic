@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "vitest";
@@ -156,3 +156,34 @@ test("the check requires the generated page even when it lacks only one release"
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test.skipIf(process.platform === "win32")(
+	"the check rejects valid and dangling symlinks at changelog.mdx with and without O_NOFOLLOW",
+	() => {
+		const root = mkdtempSync(join(tmpdir(), "atomic-changelog-docs-symlink-"));
+		const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+		try {
+			const docs = join(root, "packages/coding-agent/docs");
+			mkdirSync(docs, { recursive: true });
+			const notes = join(root, "packages/coding-agent/CHANGELOG.md");
+			const page = join(docs, "changelog.mdx");
+			const realPage = join(root, "elsewhere.mdx");
+			writeFileSync(notes, CHANGELOG);
+			writeFileSync(realPage, renderChangelogPage(releases(CHANGELOG), new Set()));
+
+			for (const simulatedPlatform of [process.platform, "win32"] as const) {
+				Object.defineProperty(process, "platform", { ...platformDescriptor, value: simulatedPlatform });
+				symlinkSync(realPage, page);
+				assert.equal(hasGeneratedChangelogPage(root), false);
+				rmSync(page);
+
+				symlinkSync(join(root, "does-not-exist.mdx"), page);
+				assert.equal(hasGeneratedChangelogPage(root), false);
+				rmSync(page);
+			}
+		} finally {
+			Object.defineProperty(process, "platform", platformDescriptor);
+			rmSync(root, { recursive: true, force: true });
+		}
+	},
+);

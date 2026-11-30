@@ -21,6 +21,7 @@ import {
 	spawnSyncCollect,
 } from "../../../test/helpers/runtime.js";
 import { updateBinaryInstall } from "../src/binary-self-update.js";
+import { findBinaryInstall } from "../src/config-binary-install.js";
 
 const windows = process.platform === "win32";
 const supported = windows || process.platform === "darwin" || process.platform === "linux";
@@ -487,3 +488,44 @@ test.skipIf(!supported).each(cutPoints)(
 		});
 	},
 );
+
+test.skipIf(windows)("findBinaryInstall rejects symlinked and dangling atomic.cmd shims on Windows", async () => {
+	const root = makeTempDirectory("atomic-win-shim-");
+	const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+	try {
+		const versionDir = join(root, "versions", "1.0.0");
+		const binDir = join(root, "bin");
+		mkdirSync(versionDir, { recursive: true });
+		mkdirSync(binDir, { recursive: true });
+		const executable = join(versionDir, "atomic.exe");
+		writeFileSync(executable, "exe");
+		symlinkSync(versionDir, join(binDir, "atomic-current"));
+
+		const shimBody = '@echo off\r\n"%~dp0atomic-current\\atomic.exe" %*\r\nexit /b %ERRORLEVEL%\r\n';
+		const externalShim = join(root, "external.cmd");
+		writeFileSync(externalShim, shimBody);
+		const cmdPath = join(binDir, "atomic.cmd");
+
+		Object.defineProperty(process, "platform", { ...platformDescriptor, value: "win32" });
+		vi.stubEnv("ATOMIC_BIN_DIR", binDir);
+		vi.stubEnv("PATH", "");
+
+		writeFileSync(cmdPath, shimBody);
+		const regular = await findBinaryInstall(executable);
+		assert.equal(regular?.version, "1.0.0");
+		assert.equal(regular?.binDir, binDir);
+
+		const { rmSync } = await import("node:fs");
+		rmSync(cmdPath);
+		symlinkSync(externalShim, cmdPath);
+		assert.equal(await findBinaryInstall(executable), undefined, "valid symlink at atomic.cmd must be rejected");
+
+		rmSync(cmdPath);
+		symlinkSync(join(root, "missing.cmd"), cmdPath);
+		assert.equal(await findBinaryInstall(executable), undefined, "dangling symlink at atomic.cmd must be rejected");
+	} finally {
+		Object.defineProperty(process, "platform", platformDescriptor);
+		vi.unstubAllEnvs();
+		removeTempDirectory(root);
+	}
+});

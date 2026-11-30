@@ -20,7 +20,7 @@ test("opens the default session store", async () => {
 	if (process.env[OPT_OUT_ENV] === "1") delete process.env.ATOMIC_CODING_AGENT_DIR;
 	const agentDir = process.env.ATOMIC_CODING_AGENT_DIR;
 	const project = mkdtempSync(join(tmpdir(), "atomic-real-home-guard-project-"));
-	const outcome: DefaultSessionStoreOutcome = await resolveSessionStore(project)
+	const outcome: DefaultSessionStoreOutcome = await resolveSessionStore(project, { settings: {} })
 		.then(
 			async (store) => {
 				await store.close();

@@ -17,7 +17,6 @@ interface ConfigReadGate {
 const config = vi.hoisted(() => ({
 	path: "",
 	readGate: undefined as ConfigReadGate | undefined,
-	accessGate: undefined as ConfigReadGate | undefined,
 }));
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const fs = await importOriginal<typeof import("node:fs/promises")>();
@@ -28,17 +27,12 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 	return {
 		...fs,
 		readFile: (async (...args: Parameters<typeof fs.readFile>) => {
-			const content = await fs.readFile(...args);
-			if (String(args[0]) === config.path) await pause(config.readGate);
-			return content;
-		}) as typeof fs.readFile,
-		access: async (...args: Parameters<typeof fs.access>) => {
 			try {
-				await fs.access(...args);
+				return await fs.readFile(...args);
 			} finally {
-				if (String(args[0]) === config.path) await pause(config.accessGate);
+				if (String(args[0]) === config.path) await pause(config.readGate);
 			}
-		},
+		}) as typeof fs.readFile,
 	};
 });
 vi.mock("../../packages/web-access/config-paths.ts", () => ({
@@ -104,18 +98,18 @@ test("a reset discards the pending default GitHub clone path and missing-file co
 		);
 		const checked = Promise.withResolvers<void>();
 		const resume = Promise.withResolvers<void>();
-		config.accessGate = { entered: checked.resolve, resumed: resume.promise };
+		config.readGate = { entered: checked.resolve, resumed: resume.promise };
 		const pending = loadGitHubConfig();
 		await checked.promise;
 		resetGitHubConfig();
 		writeFileSync(config.path, JSON.stringify({ githubClone: { clonePath: directory, maxRepoSizeMB: 200 } }));
-		config.accessGate = undefined;
+		config.readGate = undefined;
 		resume.resolve();
 		assert.equal((await pending).maxRepoSizeMB, 350, "the earlier caller keeps the missing-file defaults");
 		assert.equal(chosenDefaultGitHubClonePath(), null, "the earlier default-path read cannot repopulate the cache");
 		assert.equal((await loadGitHubConfig()).maxRepoSizeMB, 200, "the next load reads the new configuration");
 	} finally {
-		config.accessGate = undefined;
+		config.readGate = undefined;
 		vi.unstubAllEnvs();
 		removeTempDirectory(directory);
 		vi.resetModules();

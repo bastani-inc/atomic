@@ -3,7 +3,7 @@
  */
 
 import type { Dirent, Stats } from "node:fs";
-import { readdir, readFile, stat } from "node:fs/promises";
+import { open, readdir, readFile, stat } from "node:fs/promises";
 import * as path from "node:path";
 import type { SkillCatalog } from "@bastani/atomic";
 import { pathExists } from "../shared/path-exists.js";
@@ -235,28 +235,33 @@ async function readSkill(
 ): Promise<ResolvedSkill | undefined> {
 	const cacheKey = `${skillPath}\0${skillName}`;
 	try {
-		const { mtimeMs } = await stat(skillPath);
-		const cached = skillCache.get(cacheKey);
-		if (cached && cached.mtime === mtimeMs) {
-			return cached.skill;
+		const handle = await open(skillPath, "r");
+		try {
+			const { mtimeMs } = await handle.stat();
+			const cached = skillCache.get(cacheKey);
+			if (cached && cached.mtime === mtimeMs) {
+				return cached.skill;
+			}
+
+			const raw = await handle.readFile("utf-8");
+			const content = stripSkillFrontmatter(raw);
+			const skill: ResolvedSkill = {
+				name: skillName,
+				path: skillPath,
+				content,
+				source,
+			};
+
+			skillCache.set(cacheKey, { mtime: mtimeMs, skill });
+			if (skillCache.size > MAX_CACHE_SIZE) {
+				const firstKey = skillCache.keys().next().value;
+				if (firstKey) skillCache.delete(firstKey);
+			}
+
+			return skill;
+		} finally {
+			await handle.close();
 		}
-
-		const raw = await readFile(skillPath, "utf-8");
-		const content = stripSkillFrontmatter(raw);
-		const skill: ResolvedSkill = {
-			name: skillName,
-			path: skillPath,
-			content,
-			source,
-		};
-
-		skillCache.set(cacheKey, { mtime: mtimeMs, skill });
-		if (skillCache.size > MAX_CACHE_SIZE) {
-			const firstKey = skillCache.keys().next().value;
-			if (firstKey) skillCache.delete(firstKey);
-		}
-
-		return skill;
 	} catch {
 		// Treat unreadable skill files as unresolved so callers can surface as missing.
 		return undefined;

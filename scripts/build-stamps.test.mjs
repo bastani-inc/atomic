@@ -1,6 +1,6 @@
 // Covers when an incremental `npm run build` step reruns: input hashing, output fingerprints and the stamp decision.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -243,4 +243,29 @@ test("the packages Atomic depends on are refreshed through a staging directory, 
 			.map((step) => step.name),
 		["schema", "telemetry", "ai", "tui", "agent"],
 	);
+});
+
+test("input hashing hashes symlinks by target without following them, with and without O_NOFOLLOW", {
+	skip: process.platform === "win32",
+}, (t) => {
+	const root = workspace(t);
+	const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
+	write(root, "target.txt", "v1");
+	mkdirSync(join(root, "src"), { recursive: true });
+	symlinkSync("../target.txt", join(root, "src/valid-link"));
+	symlinkSync("../missing.txt", join(root, "src/dangling-link"));
+	try {
+		const nativeHash = hashInputs(root, ["src"]);
+		write(root, "target.txt", "v2-different-content");
+		assert.equal(
+			hashInputs(root, ["src"]),
+			nativeHash,
+			"changing symlink target content must not change symlink hash",
+		);
+
+		Object.defineProperty(process, "platform", { ...platformDescriptor, value: "win32" });
+		assert.equal(hashInputs(root, ["src"]), nativeHash, "non-O_NOFOLLOW fallback must match native symlink hash");
+	} finally {
+		Object.defineProperty(process, "platform", platformDescriptor);
+	}
 });
