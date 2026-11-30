@@ -72,7 +72,7 @@ def create_temporary(target: Path, mode: int | None):
             handle = os.open(path, flags, mode)
             try:
                 return path, os.fdopen(handle, "wb")
-            except BaseException:
+            except Exception:
                 os.close(handle)
                 remove_file(path)
                 raise
