@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "fs";
+import { chmodSync, readFileSync, writeFileSync } from "fs";
 import { chmod, readFile, writeFile } from "fs/promises";
 import { join } from "path";
 import { FileAuthStorageBackend } from "./core/auth-storage-backends.ts";
@@ -68,8 +68,6 @@ function transformAuthJsonContent(content: string): {
 
 export function migrateAuthJsonConfigValues(agentDir: string): ConfigValueMigration[] {
 	const authPath = join(agentDir, "auth.json");
-	if (!existsSync(authPath)) return [];
-
 	try {
 		if (transformAuthJsonContent(readFileSync(authPath, "utf-8")).nextContent === undefined) return [];
 		return new FileAuthStorageBackend(authPath, []).withLock(() => {
@@ -350,8 +348,6 @@ function transformModelsJsonContent(content: string): {
 
 export function migrateModelsJsonConfigValues(agentDir: string): ConfigValueMigration[] {
 	const modelsPath = join(agentDir, "models.json");
-	if (!existsSync(modelsPath)) return [];
-
 	try {
 		const content = readFileSync(modelsPath, "utf-8");
 		const { migrations, nextContent } = transformModelsJsonContent(content);

@@ -9,7 +9,17 @@
  *
  * The release PR carries the regenerated page alongside its source notes.
  */
-import { lstatSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+	type BigIntStats,
+	closeSync,
+	constants,
+	fstatSync,
+	lstatSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	writeFileSync,
+} from "node:fs";
 import { join, posix, relative, sep } from "node:path";
 import {
 	type ChangelogEntry,
@@ -162,12 +172,51 @@ function renderChangelogFromCheckout(repoRoot: string): string {
 	return renderChangelogForPaths(readFileSync(join(repoRoot, CHANGELOG_SOURCE_PATH), "utf8"), paths);
 }
 
+function needsPostOpenSymlinkCheck(): boolean {
+	return process.platform === "win32" || !constants.O_NOFOLLOW;
+}
+
+function openNoFollowFlags(): number {
+	const noFollow = process.platform === "win32" ? 0 : (constants.O_NOFOLLOW ?? 0);
+	return constants.O_RDONLY | noFollow | (constants.O_NONBLOCK ?? 0);
+}
+
+function isSameRegularFileEntrySync(path: string, fdStat: BigIntStats): boolean {
+	const linkStat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+	return (
+		linkStat !== undefined &&
+		!linkStat.isSymbolicLink() &&
+		linkStat.isFile() &&
+		linkStat.dev === fdStat.dev &&
+		linkStat.ino === fdStat.ino
+	);
+}
+
 export function hasGeneratedChangelogPage(repoRoot: string): boolean {
 	const pagePath = join(repoRoot, CHANGELOG_PAGE_PATH);
-	return (
-		lstatSync(pagePath, { throwIfNoEntry: false })?.isFile() === true &&
-		readFileSync(pagePath).equals(Buffer.from(renderChangelogFromCheckout(repoRoot)))
-	);
+	let fd: number;
+	try {
+		fd = openSync(pagePath, openNoFollowFlags());
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP" || code === "EMLINK" || code === "EISDIR") {
+			return false;
+		}
+		if (needsPostOpenSymlinkCheck() && (code === "EPERM" || code === "EACCES")) {
+			const linkStat = lstatSync(pagePath, { throwIfNoEntry: false });
+			if (linkStat !== undefined && !linkStat.isFile()) return false;
+		}
+		throw error;
+	}
+	try {
+		const fdStat = fstatSync(fd, { bigint: true });
+		if (!fdStat.isFile() || (needsPostOpenSymlinkCheck() && !isSameRegularFileEntrySync(pagePath, fdStat))) {
+			return false;
+		}
+		return readFileSync(fd).equals(Buffer.from(renderChangelogFromCheckout(repoRoot)));
+	} finally {
+		closeSync(fd);
+	}
 }
 
 function main(args: readonly string[]): number {

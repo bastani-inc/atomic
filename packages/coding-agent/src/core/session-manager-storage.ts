@@ -1,4 +1,4 @@
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readSync, statSync } from "fs";
+import { closeSync, mkdirSync, openSync, readdirSync, readSync, statSync } from "fs";
 import { open } from "fs/promises";
 import { join } from "path";
 import { StringDecoder } from "string_decoder";
@@ -60,11 +60,18 @@ export function upgradeStoredSessionEntries(entries: FileEntry[], path: string):
 /** Exported for testing */
 export function loadEntriesFromFile(filePath: string): FileEntry[] {
 	const resolvedFilePath = normalizePath(filePath);
-	if (!existsSync(resolvedFilePath)) return [];
+
+	let fd: number;
+	try {
+		fd = openSync(resolvedFilePath, "r");
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return [];
+		throw error;
+	}
 
 	const entries: FileEntry[] = [];
 	let pending = "";
-	const fd = openSync(resolvedFilePath, "r");
 	try {
 		const decoder = new StringDecoder("utf8");
 		const buffer = Buffer.allocUnsafe(SESSION_READ_BUFFER_SIZE);
@@ -228,7 +235,5 @@ export function hasConversationMessage(entries: FileEntry[]): boolean {
 }
 
 export function ensureDirectory(dir: string): void {
-	if (!existsSync(dir)) {
-		mkdirSync(dir, { recursive: true });
-	}
+	mkdirSync(dir, { recursive: true });
 }

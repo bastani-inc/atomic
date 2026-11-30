@@ -1,4 +1,5 @@
-import { readFile as fsReadFile, stat as fsStat } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { open as fsOpen, stat as fsStat } from "node:fs/promises";
 import { join, relative, resolve as resolvePath, sep } from "node:path";
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@bastani/atomic-agent-core";
 import { type Static, Type } from "@bastani/atomic-ai/utils/typebox/index";
@@ -347,13 +348,31 @@ async function searchFileLineRanges(
 	if (!target.lineRanges?.length || target.glob || target.archive || target.sqlite || target.internal)
 		return undefined;
 	const absolutePath = await resolveToCwdAsync(target.path, cwd);
-	if (
-		!(await fsStat(absolutePath)
-			.then((stat) => stat.isFile())
-			.catch(() => false))
-	)
-		return undefined;
-	const source = (await fsReadFile(absolutePath, "utf8")).split("\n");
+	let raw: string;
+	try {
+		const handle = await fsOpen(absolutePath, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+		try {
+			if (!(await handle.stat()).isFile()) return undefined;
+			raw = await handle.readFile("utf8");
+		} finally {
+			await handle.close();
+		}
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (
+			code === "ENOENT" ||
+			code === "ENOTDIR" ||
+			code === "EISDIR" ||
+			code === "ELOOP" ||
+			code === "ENAMETOOLONG" ||
+			code === "EPERM" ||
+			code === "EACCES"
+		) {
+			return undefined;
+		}
+		throw error;
+	}
+	const source = raw.split("\n");
 	const normalized = normalizeInlineSearchPattern(pattern, ignoreCase);
 	let regex: RegExp;
 	try {

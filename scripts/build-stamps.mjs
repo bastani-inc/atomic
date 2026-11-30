@@ -6,9 +6,12 @@
 // forces the step to run again. A stamp is written only after the step succeeds.
 import { createHash } from "node:crypto";
 import {
-	existsSync,
+	closeSync,
+	constants,
+	fstatSync,
 	lstatSync,
 	mkdirSync,
+	openSync,
 	readdirSync,
 	readFileSync,
 	readlinkSync,
@@ -71,11 +74,45 @@ function listFiles(root, spec, skippedDirectories) {
 
 /** @param {string} absolute */
 function hashFile(absolute) {
-	const stats = lstatSync(absolute, { throwIfNoEntry: false });
-	if (!stats) return "missing";
-	if (stats.isSymbolicLink()) return `link:${readlinkSync(absolute)}`;
-	if (!stats.isFile()) return "special";
-	return createHash("sha256").update(readFileSync(absolute)).digest("hex");
+	const noFollow = process.platform === "win32" ? 0 : (constants.O_NOFOLLOW ?? 0);
+	const checkPostOpen = process.platform === "win32" || !noFollow;
+	if (checkPostOpen) {
+		try {
+			return `link:${readlinkSync(absolute)}`;
+		} catch (error) {
+			const code = /** @type {NodeJS.ErrnoException} */ (error).code;
+			if (code === "ENOENT" || code === "ENOTDIR") return "missing";
+			if (code !== "EINVAL" && code !== "UNKNOWN") throw error;
+		}
+	}
+	let fd;
+	try {
+		fd = openSync(absolute, constants.O_RDONLY | noFollow | (constants.O_NONBLOCK ?? 0));
+	} catch (error) {
+		const code = /** @type {NodeJS.ErrnoException} */ (error).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return "missing";
+		if (code === "ELOOP" || code === "EMLINK") return `link:${readlinkSync(absolute)}`;
+		if (code === "EISDIR") return "special";
+		if (checkPostOpen && (code === "EPERM" || code === "EACCES")) {
+			const linkStat = lstatSync(absolute, { throwIfNoEntry: false });
+			if (linkStat?.isSymbolicLink()) return `link:${readlinkSync(absolute)}`;
+			if (linkStat && !linkStat.isFile()) return "special";
+		}
+		throw error;
+	}
+	try {
+		const fdStat = fstatSync(fd, { bigint: true });
+		if (!fdStat.isFile()) return "special";
+		if (checkPostOpen) {
+			const linkStat = lstatSync(absolute, { bigint: true, throwIfNoEntry: false });
+			if (!linkStat) return "missing";
+			if (linkStat.isSymbolicLink()) return `link:${readlinkSync(absolute)}`;
+			if (!linkStat.isFile() || linkStat.dev !== fdStat.dev || linkStat.ino !== fdStat.ino) return "special";
+		}
+		return createHash("sha256").update(readFileSync(fd)).digest("hex");
+	} finally {
+		closeSync(fd);
+	}
 }
 
 /**
@@ -138,7 +175,6 @@ export function fingerprintOutputs(root, specs) {
 
 /** @param {string} path @returns {Stamp | undefined} */
 export function readStamp(path) {
-	if (!existsSync(path)) return undefined;
 	try {
 		const stamp = JSON.parse(readFileSync(path, "utf8"));
 		return stamp?.version === STAMP_VERSION ? stamp : undefined;

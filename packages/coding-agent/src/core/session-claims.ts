@@ -12,6 +12,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
 	closeSync,
+	fstatSync,
 	fsyncSync,
 	linkSync,
 	mkdirSync,
@@ -20,10 +21,9 @@ import {
 	realpathSync,
 	renameSync,
 	rmSync,
-	statSync,
 	writeSync,
 } from "node:fs";
-import { link, mkdir, open, readFile, realpath, rename, rm, stat, utimes } from "node:fs/promises";
+import { link, mkdir, open, realpath, rename, rm, utimes } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -99,8 +99,13 @@ function readClaim(path: string): ReadClaim | undefined {
 	let text: string;
 	let ageMs: number;
 	try {
-		ageMs = Date.now() - statSync(path).mtimeMs;
-		text = readFileSync(path, "utf8");
+		const fd = openSync(path, "r");
+		try {
+			ageMs = Date.now() - fstatSync(fd).mtimeMs;
+			text = readFileSync(fd, "utf8");
+		} finally {
+			closeSync(fd);
+		}
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 		throw error;
@@ -112,8 +117,13 @@ async function readClaimAsync(path: string): Promise<ReadClaim | undefined> {
 	let text: string;
 	let ageMs: number;
 	try {
-		ageMs = Date.now() - (await stat(path)).mtimeMs;
-		text = await readFile(path, "utf8");
+		const handle = await open(path, "r");
+		try {
+			ageMs = Date.now() - (await handle.stat()).mtimeMs;
+			text = await handle.readFile("utf8");
+		} finally {
+			await handle.close();
+		}
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 		throw error;

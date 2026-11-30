@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, type Stats } from "node:fs";
+import { type BigIntStats, constants, existsSync, type Stats } from "node:fs";
 import {
+	type FileHandle,
 	lstat,
 	mkdir,
 	open,
@@ -450,13 +451,81 @@ async function physicalPath(path: string): Promise<string> {
 	}
 }
 
+function needsPostOpenSymlinkCheck(): boolean {
+	return process.platform === "win32" || !constants.O_NOFOLLOW;
+}
+
+function openNoFollowFlags(): number {
+	const noFollow = process.platform === "win32" ? 0 : (constants.O_NOFOLLOW ?? 0);
+	return constants.O_RDONLY | noFollow | (constants.O_NONBLOCK ?? 0);
+}
+
+function isNonRegularOpenError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException).code;
+	return code === "ELOOP" || code === "EMLINK" || code === "EISDIR";
+}
+
+async function isSameRegularFileEntry(file: string, fdStat: BigIntStats): Promise<boolean> {
+	try {
+		const linkStat = await lstat(file, { bigint: true });
+		return (
+			!linkStat.isSymbolicLink() && linkStat.isFile() && linkStat.dev === fdStat.dev && linkStat.ino === fdStat.ino
+		);
+	} catch {
+		return false;
+	}
+}
+
+async function isNonRegularAfterOpenError(file: string): Promise<boolean> {
+	try {
+		return !(await lstat(file)).isFile();
+	} catch {
+		return false;
+	}
+}
+
+async function openRegularFileNoFollow(file: string): Promise<FileHandle | undefined> {
+	let handle: FileHandle;
+	try {
+		handle = await open(file, openNoFollowFlags());
+	} catch (error) {
+		if (isNonRegularOpenError(error)) return undefined;
+		const code = (error as NodeJS.ErrnoException).code;
+		if (
+			needsPostOpenSymlinkCheck() &&
+			(code === "ENOENT" || code === "EPERM" || code === "EACCES") &&
+			(await isNonRegularAfterOpenError(file))
+		) {
+			return undefined;
+		}
+		throw error;
+	}
+	try {
+		const fdStat = await handle.stat({ bigint: true });
+		if (!fdStat.isFile() || (needsPostOpenSymlinkCheck() && !(await isSameRegularFileEntry(file, fdStat)))) {
+			await handle.close();
+			return undefined;
+		}
+		return handle;
+	} catch (error) {
+		await handle.close();
+		throw error;
+	}
+}
+
 /** The administrative directory the `.git` file of the directory at `path` names, or undefined when there is none. */
 async function worktreeAdminDir(path: string): Promise<string | undefined> {
 	try {
 		if (!(await lstat(path)).isDirectory()) return undefined;
-		const link = join(path, ".git");
-		if (!(await lstat(link)).isFile()) return undefined;
-		const named = /^gitdir: (.+)$/m.exec(await readFile(link, "utf8"));
+		const handle = await openRegularFileNoFollow(join(path, ".git"));
+		if (handle === undefined) return undefined;
+		let content: string;
+		try {
+			content = await handle.readFile("utf8");
+		} finally {
+			await handle.close();
+		}
+		const named = /^gitdir: (.+)$/m.exec(content);
 		return named === null ? undefined : await realpath(resolve(path, named[1]!.trim()));
 	} catch {
 		return undefined;
@@ -495,6 +564,18 @@ type RestoredEntry =
 	| { readonly kind: "link"; readonly target: string }
 	| { readonly kind: "text"; readonly content: string };
 
+async function digestOfHandle(
+	handle: FileHandle,
+	algorithm: "sha1" | "sha256",
+	blob: boolean,
+	size: bigint | number,
+): Promise<string> {
+	const hash = createHash(algorithm);
+	if (blob) hash.update(`blob ${size}\0`);
+	for await (const chunk of handle.createReadStream({ autoClose: false, start: 0 })) hash.update(chunk as Buffer);
+	return hash.digest("hex");
+}
+
 /** The digest of the file at `path` under `algorithm`, as a Git blob of `size` bytes when `blob`, else of its bytes. */
 async function digestOf(
 	path: string,
@@ -502,15 +583,13 @@ async function digestOf(
 	blob: boolean,
 	size: bigint | number,
 ): Promise<string> {
-	const hash = createHash(algorithm);
-	if (blob) hash.update(`blob ${size}\0`);
-	const handle = await open(path, "r");
+	const handle = await openRegularFileNoFollow(path);
+	if (handle === undefined) throw Object.assign(new Error(`not a regular file: ${path}`), { code: "EINVAL" });
 	try {
-		for await (const chunk of handle.createReadStream({ autoClose: false })) hash.update(chunk as Buffer);
+		return await digestOfHandle(handle, algorithm, blob, size);
 	} finally {
 		await handle.close();
 	}
-	return hash.digest("hex");
 }
 
 /** The blobs `oids` of `store`, by id; an id the store does not hold as a blob is left out. */
@@ -611,27 +690,103 @@ async function inspectRestoredContent(
 			readonly size: bigint;
 			readonly link: boolean;
 		}[] = [];
+		const inspectRegularHandle = async (
+			handle: FileHandle,
+			absolute: string,
+			relativeName: string,
+		): Promise<boolean> => {
+			if (relativeName === ".git") {
+				if (!inStore) return false;
+				found.set(relativeName, { kind: "text", content: await handle.readFile("utf8") });
+				return true;
+			}
+			const candidates = entries.get(relativeName) ?? [];
+			if (candidates.length === 0) return false;
+			const size = (await handle.stat({ bigint: true })).size;
+			const algorithm = candidates[0]!.oid.length === 64 ? "sha256" : "sha1";
+			const digest = await digestOfHandle(handle, algorithm, true, size);
+			if (candidates.some((candidate) => candidate.oid === digest && candidate.mode !== "160000"))
+				found.set(relativeName, { kind: "file", algorithm, digest, blob: true });
+			else unmatched.push({ path: absolute, name: relativeName, size, link: false });
+			return true;
+		};
+		const inspectUnknownEntry = async (absolute: string, relativeName: string): Promise<boolean> => {
+			let handle: FileHandle;
+			try {
+				handle = await open(absolute, openNoFollowFlags());
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException).code;
+				if (code === "ELOOP" || code === "EMLINK") {
+					unmatched.push({ path: absolute, name: relativeName, size: 0n, link: true });
+					return true;
+				}
+				if (
+					code === "EISDIR" ||
+					(needsPostOpenSymlinkCheck() && (code === "ENOENT" || code === "EPERM" || code === "EACCES"))
+				) {
+					const entry = await lstat(absolute).catch(() => undefined);
+					if (entry?.isSymbolicLink()) {
+						unmatched.push({ path: absolute, name: relativeName, size: 0n, link: true });
+						return true;
+					}
+					if (entry?.isDirectory()) return visit(absolute, relativeName);
+					return false;
+				}
+				throw error;
+			}
+			let isDir = false;
+			let isLink = false;
+			try {
+				const fdStat = await handle.stat({ bigint: true });
+				if (fdStat.isFile()) {
+					if (needsPostOpenSymlinkCheck()) {
+						const linkStat = await lstat(absolute, { bigint: true }).catch(() => undefined);
+						if (linkStat?.isSymbolicLink()) {
+							isLink = true;
+						} else if (!linkStat?.isFile() || linkStat.dev !== fdStat.dev || linkStat.ino !== fdStat.ino) {
+							return false;
+						}
+					}
+					if (!isLink) return await inspectRegularHandle(handle, absolute, relativeName);
+				} else if (fdStat.isDirectory()) {
+					isDir = true;
+				} else {
+					return false;
+				}
+			} finally {
+				await handle.close();
+			}
+			if (isLink) {
+				unmatched.push({ path: absolute, name: relativeName, size: 0n, link: true });
+				return true;
+			}
+			if (isDir) return visit(absolute, relativeName);
+			return false;
+		};
 		const visit = async (dir: string, prefix: string): Promise<boolean> => {
-			for (const name of await readdir(dir)) {
+			for (const dirent of await readdir(dir, { withFileTypes: true })) {
+				const name = dirent.name;
 				const absolute = join(dir, name);
 				const relativeName = prefix === "" ? name : `${prefix}/${name}`;
-				const entry = await lstat(absolute, { bigint: true });
-				if (entry.isDirectory()) {
+				if (dirent.isDirectory()) {
 					if (!(await visit(absolute, relativeName))) return false;
-				} else if (relativeName === ".git" && entry.isFile()) {
-					if (!inStore) return false;
-					found.set(relativeName, { kind: "text", content: await readFile(absolute, "utf8") });
-				} else if (entry.isSymbolicLink()) {
-					unmatched.push({ path: absolute, name: relativeName, size: entry.size, link: true });
-				} else if (entry.isFile()) {
-					const candidates = entries.get(relativeName) ?? [];
-					const algorithm = candidates[0]?.oid.length === 64 ? "sha256" : "sha1";
-					const digest = candidates.length === 0 ? "" : await digestOf(absolute, algorithm, true, entry.size);
-					if (candidates.some((candidate) => candidate.oid === digest && candidate.mode !== "160000"))
-						found.set(relativeName, { kind: "file", algorithm, digest, blob: true });
-					else if (candidates.length === 0) return false;
-					else unmatched.push({ path: absolute, name: relativeName, size: entry.size, link: false });
-				} else return false;
+				} else if (dirent.isSymbolicLink()) {
+					unmatched.push({ path: absolute, name: relativeName, size: 0n, link: true });
+				} else if (dirent.isFile()) {
+					if (relativeName === ".git" && !inStore) return false;
+					if (relativeName !== ".git" && (entries.get(relativeName) ?? []).length === 0) return false;
+					const handle = await openRegularFileNoFollow(absolute);
+					if (handle === undefined) return false;
+					try {
+						if (!(await inspectRegularHandle(handle, absolute, relativeName))) return false;
+					} finally {
+						await handle.close();
+					}
+				} else if (dirent.isFIFO() || dirent.isSocket() || dirent.isBlockDevice() || dirent.isCharacterDevice()) {
+					return false;
+				} else {
+					if (!(await inspectUnknownEntry(absolute, relativeName))) return false;
+				}
 			}
 			return true;
 		};
@@ -717,20 +872,41 @@ async function inspectRestoredContent(
  * file leaves it: its whole content is then still in the store, so deleting it loses nothing.
  */
 async function beginsAny(path: string, size: bigint | undefined, contents: readonly Buffer[]): Promise<boolean> {
-	const length = size === undefined ? (await lstat(path)).size : Number(size);
-	const longer = contents.filter((content) => content.length >= length);
-	if (longer.length === 0) return false;
-	const bytes = await readFile(path);
-	return longer.some((content) => bytes.length <= content.length && content.subarray(0, bytes.length).equals(bytes));
+	const handle = await openRegularFileNoFollow(path);
+	if (handle === undefined) return false;
+	try {
+		const length = size === undefined ? (await handle.stat()).size : Number(size);
+		const longer = contents.filter((content) => content.length >= length);
+		if (longer.length === 0) return false;
+		const bytes = await handle.readFile();
+		return longer.some(
+			(content) => bytes.length <= content.length && content.subarray(0, bytes.length).equals(bytes),
+		);
+	} finally {
+		await handle.close();
+	}
 }
 
 /** Whether the entry at `path` still holds what an inspection found there. */
 async function stillRestored(path: string, expected: RestoredEntry): Promise<boolean> {
-	const entry = await lstat(path, { bigint: true });
-	if (expected.kind === "link") return entry.isSymbolicLink() && (await readlink(path)) === expected.target;
-	if (!entry.isFile()) return false;
-	if (expected.kind === "text") return (await readFile(path, "utf8")) === expected.content;
-	return (await digestOf(path, expected.algorithm, expected.blob, entry.size)) === expected.digest;
+	if (expected.kind === "link") {
+		try {
+			return (await readlink(path)) === expected.target;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "EINVAL" || code === "UNKNOWN") return false;
+			throw error;
+		}
+	}
+	const handle = await openRegularFileNoFollow(path);
+	if (handle === undefined) return false;
+	try {
+		if (expected.kind === "text") return (await handle.readFile("utf8")) === expected.content;
+		const stats = await handle.stat({ bigint: true });
+		return (await digestOfHandle(handle, expected.algorithm, expected.blob, stats.size)) === expected.digest;
+	} finally {
+		await handle.close();
+	}
 }
 
 /**
@@ -1670,8 +1846,8 @@ const LFS_POINTER_MAX_BYTES = 1024;
 
 async function isLfsPointer(file: string): Promise<boolean> {
 	try {
-		if (!(await lstat(file)).isFile()) return false;
-		const handle = await open(file, "r");
+		const handle = await openRegularFileNoFollow(file);
+		if (handle === undefined) return false;
 		try {
 			const buffer = Buffer.alloc(LFS_POINTER_MAX_BYTES);
 			const { bytesRead } = await handle.read(buffer, 0, LFS_POINTER_MAX_BYTES, 0);

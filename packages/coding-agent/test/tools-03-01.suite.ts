@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { applyPatch } from "diff";
-import { chmodSync, constants, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
-import { access } from "fs/promises";
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { readFile } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
@@ -18,7 +18,7 @@ const readOnlyErrorCode = process.platform === "win32" ? "EPERM" : "EACCES";
 
 vi.mock("fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("fs/promises")>();
-	return { ...actual, access: vi.fn(actual.access) };
+	return { ...actual, readFile: vi.fn(actual.readFile) };
 });
 
 const editTool = createEditTool(process.cwd());
@@ -307,20 +307,20 @@ describe("Coding Agent Tools", () => {
 		it("should include EACCES in diff preview for unreadable files", async () => {
 			const unreadableFile = join(testDir, "unreadable-preview.txt");
 			writeFileSync(unreadableFile, "hello\n");
-			const realAccess = vi.mocked(access).getMockImplementation();
-			vi.mocked(access).mockImplementation(async (path, mode) => {
-				if (path === unreadableFile && mode === constants.R_OK) {
-					throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+			const realReadFile = vi.mocked(readFile).getMockImplementation();
+			vi.mocked(readFile).mockImplementation(((path, ...rest) => {
+				if (path === unreadableFile) {
+					return Promise.reject(Object.assign(new Error("permission denied"), { code: "EACCES" }));
 				}
-				return realAccess?.(path, mode);
-			});
+				return realReadFile?.(path, ...rest);
+			}) as typeof readFile);
 
 			try {
 				const result = await computeEditsDiff(unreadableFile, [{ oldText: "hello", newText: "world" }], testDir);
 
 				assert.deepEqual(result, { error: `Could not edit file: ${unreadableFile}. Error code: EACCES.` });
 			} finally {
-				if (realAccess) vi.mocked(access).mockImplementation(realAccess);
+				if (realReadFile) vi.mocked(readFile).mockImplementation(realReadFile);
 			}
 		});
 	});

@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, stat } from "node:fs/promises";
+import { mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { test, vi } from "vitest";
 import { GitSandbox } from "../../../test/helpers/worktree-snapshot.js";
 import { MemorySnapshotBlobStore } from "../src/core/worktree-snapshot/blob-store.js";
 import { captureWorktreeSnapshot } from "../src/core/worktree-snapshot/capture.js";
-import { withPublicationFence } from "../src/core/worktree-snapshot/publication-fence.js";
+import { cleanInterruptedPublication, withPublicationFence } from "../src/core/worktree-snapshot/publication-fence.js";
 import { restoreWorktree } from "../src/core/worktree-snapshot/restore.js";
 import { DEFAULT_WORKTREE_SNAPSHOT_SETTINGS } from "../src/core/worktree-snapshot/settings.js";
 
@@ -61,3 +61,52 @@ test("restores a checkout when a sibling clears the publication fence during mkd
 		sandbox.dispose();
 	}
 });
+
+test.skipIf(process.platform === "win32")(
+	"fails closed on valid and dangling symlinks at the publication fence path with and without O_NOFOLLOW",
+	async () => {
+		const sandbox = new GitSandbox();
+		const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+		try {
+			const store = sandbox.path("repo.git");
+			await mkdir(store);
+			const parent = sandbox.path("parent");
+			const fenceDir = join(parent, ".atomic-fence");
+			await mkdir(fenceDir, { recursive: true });
+			const realFenceTarget = sandbox.path("real-fence.json");
+			await writeFile(realFenceTarget, JSON.stringify({ storeIdentity: "other", staging: "other" }));
+
+			for (const simulatedPlatform of [process.platform, "win32"] as const) {
+				Object.defineProperty(process, "platform", { ...platformDescriptor, value: simulatedPlatform });
+				for (const [label, linkTarget] of [
+					["valid-link", realFenceTarget],
+					["dangling-link", sandbox.path("missing-fence-target")],
+				] as const) {
+					const name = `${label}-${simulatedPlatform}`;
+					const target = join(parent, name);
+					const fenceFile = join(fenceDir, name);
+					await symlink(linkTarget, fenceFile);
+
+					await assert.rejects(
+						cleanInterruptedPublication(store, target, sandbox.path("staging"), async () => "cleaned"),
+						/not a publication fence/,
+					);
+					await assert.rejects(
+						withPublicationFence(
+							store,
+							target,
+							sandbox.path("staging"),
+							undefined,
+							assert.fail,
+							async () => "published",
+						),
+						/cannot verify that a previous Git worktree move has stopped/,
+					);
+				}
+			}
+		} finally {
+			Object.defineProperty(process, "platform", platformDescriptor);
+			sandbox.dispose();
+		}
+	},
+);

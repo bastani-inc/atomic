@@ -7,8 +7,8 @@
  *
  * Imports nothing but Node's own modules, so starting it reads no file of Atomic's but itself.
  */
-import { existsSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { constants, existsSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { open, readFile, stat } from "node:fs/promises";
 import { homedir, uptime } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -182,10 +182,15 @@ export function readsFoundFilesInMemory(timesMs: readonly number[]): boolean {
 /** Reads one file, a regular one of a bounded size only, never a FIFO or device a different install could name. */
 async function readOne(path: string): Promise<boolean> {
 	try {
-		const stats = await stat(path);
-		if (!stats.isFile() || stats.size > MAX_FILE_BYTES) return false;
-		await readFile(path);
-		return true;
+		const handle = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+		try {
+			const stats = await handle.stat();
+			if (!stats.isFile() || stats.size > MAX_FILE_BYTES) return false;
+			await handle.readFile();
+			return true;
+		} finally {
+			await handle.close();
+		}
 	} catch {
 		// Not installed here, or not readable: the module loader reports it if it ever needs it.
 		return false;

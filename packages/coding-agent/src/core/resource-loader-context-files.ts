@@ -1,5 +1,14 @@
-import { existsSync, readFileSync, realpath as realpathCallback, realpathSync, statSync } from "node:fs";
-import { readFile, realpath, stat } from "node:fs/promises";
+import {
+	closeSync,
+	constants,
+	fstatSync,
+	openSync,
+	readFileSync,
+	realpath as realpathCallback,
+	realpathSync,
+	statSync,
+} from "node:fs";
+import { open, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, sep } from "node:path";
 import { promisify } from "node:util";
 import chalk from "chalk";
@@ -51,19 +60,41 @@ export async function resolveExistingPromptSourcePaths(inputs: readonly string[]
 
 const CONTEXT_FILE_NAMES = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"];
 
+function isExistingFileAfterOpenErrorSync(filePath: string): boolean {
+	try {
+		return statSync(filePath, { throwIfNoEntry: false })?.isFile() === true;
+	} catch {
+		return false;
+	}
+}
+
+async function isExistingFileAfterOpenErrorAsync(filePath: string): Promise<boolean> {
+	try {
+		return (await stat(filePath)).isFile();
+	} catch {
+		return false;
+	}
+}
+
 function loadContextFileFromDir(dir: string): ContextFile | null {
 	for (const filename of CONTEXT_FILE_NAMES) {
 		const filePath = join(dir, filename);
-		if (existsSync(filePath)) {
+		try {
+			const fd = openSync(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
 			try {
-				if (!statSync(filePath).isFile()) continue;
+				if (!fstatSync(fd).isFile()) continue;
 				return {
 					path: filePath,
-					content: stripBom(readFileSync(filePath, "utf-8")),
+					content: stripBom(readFileSync(fd, "utf-8")),
 				};
-			} catch (error) {
-				console.error(chalk.yellow(`Warning: Could not read ${filePath}: ${error}`));
+			} finally {
+				closeSync(fd);
 			}
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR" || code === "ELOOP") continue;
+			if ((code === "EACCES" || code === "EPERM") && !isExistingFileAfterOpenErrorSync(filePath)) continue;
+			console.error(chalk.yellow(`Warning: Could not read ${filePath}: ${error}`));
 		}
 	}
 	return null;
@@ -75,16 +106,22 @@ async function loadContextFileFromDirAsync(
 ): Promise<ContextFile | null> {
 	for (const filename of CONTEXT_FILE_NAMES) {
 		const filePath = join(dir, filename);
-		if (await exists(filePath)) {
+		try {
+			const handle = await open(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
 			try {
-				if (!(await stat(filePath)).isFile()) continue;
+				if (!(await handle.stat()).isFile()) continue;
 				return {
 					path: filePath,
-					content: stripBom(await readFile(filePath, "utf-8")),
+					content: stripBom(await handle.readFile("utf-8")),
 				};
-			} catch (error) {
-				onWarning(chalk.yellow(`Warning: Could not read ${filePath}: ${error}`));
+			} finally {
+				await handle.close();
 			}
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR" || code === "ELOOP") continue;
+			if ((code === "EACCES" || code === "EPERM") && !(await isExistingFileAfterOpenErrorAsync(filePath))) continue;
+			onWarning(chalk.yellow(`Warning: Could not read ${filePath}: ${error}`));
 		}
 	}
 	return null;

@@ -33,20 +33,59 @@
  */
 import { createHash } from "node:crypto";
 import {
-	chmodSync,
+	closeSync,
+	constants,
 	existsSync,
+	fchmodSync,
+	fstatSync,
 	mkdirSync,
+	openSync,
 	readdirSync,
 	readFileSync,
 	renameSync,
 	rmSync,
-	statSync,
 	writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { codeStringLiteral } from "../packages/coding-agent/scripts/code-string-literal.mjs";
+
+/** @param {string} path @returns {string | undefined} */
+function readOptionalUtf8(path) {
+	try {
+		return readFileSync(path, "utf8");
+	} catch (error) {
+		if (/** @type {NodeJS.ErrnoException} */ (error).code === "ENOENT") return undefined;
+		throw error;
+	}
+}
+
+/** @param {string} path @returns {Buffer | undefined} */
+function readOptionalBuffer(path) {
+	try {
+		return readFileSync(path);
+	} catch (error) {
+		if (/** @type {NodeJS.ErrnoException} */ (error).code === "ENOENT") return undefined;
+		throw error;
+	}
+}
+
+/** @param {string} path @returns {number | undefined} */
+function fileModeIfPresent(path) {
+	try {
+		const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+		try {
+			return fstatSync(fd).mode;
+		} finally {
+			closeSync(fd);
+		}
+	} catch (error) {
+		const code = /** @type {NodeJS.ErrnoException} */ (error).code;
+		if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR") return undefined;
+		throw error;
+	}
+}
 
 /** Where a package with an exports map keeps its compiled modules for bundlers, below `dist`. */
 export const MODULES_DIRECTORY = "_modules";
@@ -300,8 +339,9 @@ export async function bundlePackageDist(packageDir, options = {}) {
 	if (manifest.exports) checkExports(manifest.exports);
 	const stateFile = join(cacheDir, "state.json");
 	const compiledDir = join(cacheDir, "compiled");
+	const stateText = readOptionalUtf8(stateFile);
 	/** @type {{ facades: Record<string, string> }} */
-	const state = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8")) : { facades: {} };
+	const state = stateText === undefined ? { facades: {} } : JSON.parse(stateText);
 	const standalone = new Set((options.standalone ?? []).map((rel) => join(dist, rel)));
 	const isolated = new Set((options.isolate ?? []).map((rel) => normalizeId(join(dist, rel))));
 	if (Array.isArray(manifest.sideEffects)) {
@@ -325,7 +365,8 @@ export async function bundlePackageDist(packageDir, options = {}) {
 	const inlinedRoots = inline.map((name) => {
 		for (let dir = dirname(requireFromPackage.resolve(name)); dir !== dirname(dir); dir = dirname(dir)) {
 			const manifestPath = join(dir, "package.json");
-			if (existsSync(manifestPath) && JSON.parse(readFileSync(manifestPath, "utf8")).name === name) {
+			const manifestText = readOptionalUtf8(manifestPath);
+			if (manifestText !== undefined && JSON.parse(manifestText).name === name) {
 				return { name, dir: resolve(dir) };
 			}
 		}
@@ -355,19 +396,23 @@ export async function bundlePackageDist(packageDir, options = {}) {
 		const rel = toPosix(relative(dist, file));
 		const saved = join(compiledDir, rel);
 		const current = readFileSync(file);
+		let sourceText;
 		if (state.facades[rel] === digest(current)) {
-			if (!existsSync(saved))
+			sourceText = readOptionalUtf8(saved);
+			if (sourceText === undefined)
 				throw new Error(
 					`bundle-package-dist: ${rel} is an earlier bundle's output and its compiled copy is gone; rebuild from clean`,
 				);
 		} else {
 			mkdirSync(dirname(saved), { recursive: true });
 			writeFileSync(saved, current);
-			if (existsSync(`${file}.map`)) writeFileSync(`${saved}.map`, readFileSync(`${file}.map`));
-			else if (existsSync(`${saved}.map`)) writeFileSync(`${saved}.map`, "");
+			const sourceMap = readOptionalBuffer(`${file}.map`);
+			if (sourceMap !== undefined) writeFileSync(`${saved}.map`, sourceMap);
+			else rmSync(`${saved}.map`, { force: true });
+			sourceText = current.toString("utf8");
 		}
-		sources.set(file, readFileSync(saved, "utf8"));
-		const map = existsSync(`${saved}.map`) ? readFileSync(`${saved}.map`, "utf8") : "";
+		sources.set(file, sourceText);
+		const map = readOptionalUtf8(`${saved}.map`) ?? "";
 		if (map !== "") maps.set(file, map);
 	}
 
@@ -942,17 +987,25 @@ export async function bundlePackageDist(packageDir, options = {}) {
 			}
 		}
 		mkdirSync(dirname(path), { recursive: true });
-		writeFileSync(`${path}.bundle`, contents);
-		const mode = existsSync(path) ? statSync(path).mode : undefined;
-		renameSync(`${path}.bundle`, path);
-		if (mode !== undefined && (mode & 0o111) !== 0) chmodSync(path, statSync(path).mode | (mode & 0o111));
+		const mode = fileModeIfPresent(path);
+		const bundlePath = `${path}.bundle`;
+		const bundleFd = openSync(bundlePath, "w");
+		try {
+			if (process.platform !== "win32" && mode !== undefined && (mode & 0o111) !== 0) {
+				fchmodSync(bundleFd, fstatSync(bundleFd).mode | (mode & 0o111));
+			}
+			writeFileSync(bundleFd, contents);
+		} finally {
+			closeSync(bundleFd);
+		}
+		renameSync(bundlePath, path);
 		for (const shim of extraShims) {
 			writeFileSync(`${shim.shimPath}.bundle`, shim.shimContents);
 			renameSync(`${shim.shimPath}.bundle`, shim.shimPath);
 			writtenShims.add(shim.shimName);
 		}
 		if (item.type === "chunk" && item.isEntry) {
-			facades[item.fileName] = digest(readFileSync(path));
+			facades[item.fileName] = digest(Buffer.from(contents));
 			// tsc's map of the module the facade replaced describes a file the package no longer has there.
 			rmSync(`${path}.map`, { force: true });
 		}
@@ -1016,7 +1069,7 @@ function writeModulesCopy(dist, compiledDir, standalone) {
 			const fromCopy = toPosix(relative(dirname(target), json));
 			return `${keyword}${quote}${fromCopy.startsWith(".") ? fromCopy : `./${fromCopy}`}${quote}`;
 		});
-		const map = existsSync(`${source}.map`) ? readFileSync(`${source}.map`, "utf8") : "";
+		const map = readOptionalUtf8(`${source}.map`) ?? "";
 		const withoutMapUrl = code.replace(/\n\/\/# sourceMappingURL=[^\r\n]*\s*$/, "\n");
 		if (map === "") {
 			write(target, withoutMapUrl);

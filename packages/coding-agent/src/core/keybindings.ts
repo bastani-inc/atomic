@@ -6,8 +6,8 @@ import {
 	TUI_KEYBINDINGS,
 	KeybindingsManager as TuiKeybindingsManager,
 } from "@bastani/atomic-tui";
-import { existsSync, readFileSync } from "fs";
-import { access, readFile } from "fs/promises";
+import { readFileSync } from "fs";
+import { readFile } from "fs/promises";
 import { join } from "path";
 import { getAgentDir } from "../config.js";
 import { stripBom } from "../utils/text.ts";
@@ -340,7 +340,6 @@ function orderKeybindingsConfig(config: Record<string, unknown>): Record<string,
 }
 
 function loadRawConfig(path: string): Record<string, unknown> | undefined {
-	if (!existsSync(path)) return undefined;
 	try {
 		return parseRawConfig(readFileSync(path, "utf-8"));
 	} catch {
@@ -349,11 +348,6 @@ function loadRawConfig(path: string): Record<string, unknown> | undefined {
 }
 
 async function loadRawConfigAsync(path: string): Promise<Record<string, unknown> | undefined> {
-	try {
-		await access(path);
-	} catch {
-		return undefined;
-	}
 	try {
 		return parseRawConfig(await readFile(path, "utf-8"));
 	} catch {

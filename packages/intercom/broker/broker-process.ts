@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
-import { readFileSync, statSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { closeSync, fstatSync, openSync, readFileSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import * as atomicHost from "@bastani/atomic";
@@ -98,11 +98,17 @@ export function wroteFileAt(createdNs: bigint, writtenNs: bigint): "yes" | "no" 
  */
 function readBrokerPidRecord(pidPath: string): { readonly pid: number; readonly writtenNs: bigint } | undefined {
 	try {
-		const before = statSync(pidPath, { bigint: true });
-		const pid = Number.parseInt(readFileSync(pidPath, "utf8").trim(), 10);
-		const after = statSync(pidPath, { bigint: true });
-		if (before.mtimeNs !== after.mtimeNs || before.size !== after.size || !Number.isSafeInteger(pid)) return undefined;
-		return { pid, writtenNs: after.mtimeNs };
+		const fd = openSync(pidPath, "r");
+		try {
+			const before = fstatSync(fd, { bigint: true });
+			const pid = Number.parseInt(readFileSync(fd, "utf8").trim(), 10);
+			const after = fstatSync(fd, { bigint: true });
+			if (before.mtimeNs !== after.mtimeNs || before.size !== after.size || !Number.isSafeInteger(pid))
+				return undefined;
+			return { pid, writtenNs: after.mtimeNs };
+		} finally {
+			closeSync(fd);
+		}
 	} catch {
 		return undefined;
 	}
@@ -113,11 +119,17 @@ async function readBrokerPidRecordAsync(
 	pidPath: string,
 ): Promise<{ readonly pid: number; readonly writtenNs: bigint } | undefined> {
 	try {
-		const before = await stat(pidPath, { bigint: true });
-		const pid = Number.parseInt((await readFile(pidPath, "utf8")).trim(), 10);
-		const after = await stat(pidPath, { bigint: true });
-		if (before.mtimeNs !== after.mtimeNs || before.size !== after.size || !Number.isSafeInteger(pid)) return undefined;
-		return { pid, writtenNs: after.mtimeNs };
+		const handle = await open(pidPath, "r");
+		try {
+			const before = await handle.stat({ bigint: true });
+			const pid = Number.parseInt((await handle.readFile("utf8")).trim(), 10);
+			const after = await handle.stat({ bigint: true });
+			if (before.mtimeNs !== after.mtimeNs || before.size !== after.size || !Number.isSafeInteger(pid))
+				return undefined;
+			return { pid, writtenNs: after.mtimeNs };
+		} finally {
+			await handle.close();
+		}
 	} catch {
 		return undefined;
 	}

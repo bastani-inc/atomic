@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, fchmodSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import type { AuthPrompt, OAuthCredential, Provider } from "./index.ts";
 import { builtinProviders } from "./providers/all.ts";
@@ -17,7 +17,6 @@ function prompt(rl: ReturnType<typeof createInterface>, question: string): Promi
 }
 
 function loadAuth(): Record<string, OAuthCredential> {
-	if (!existsSync(AUTH_FILE)) return {};
 	try {
 		return JSON.parse(readFileSync(AUTH_FILE, "utf-8")) as Record<string, OAuthCredential>;
 	} catch {
@@ -26,10 +25,13 @@ function loadAuth(): Record<string, OAuthCredential> {
 }
 
 function saveAuth(auth: Record<string, OAuthCredential>): void {
-	// OAuth tokens: readable by the user only. `mode` applies when the file is created; chmod covers a file an older
-	// version created, before the new tokens are in it.
-	if (existsSync(AUTH_FILE)) chmodSync(AUTH_FILE, 0o600);
-	writeFileSync(AUTH_FILE, JSON.stringify(auth, null, 2), { encoding: "utf-8", mode: 0o600 });
+	const fd = openSync(AUTH_FILE, "w", 0o600);
+	try {
+		if (process.platform !== "win32") fchmodSync(fd, 0o600);
+		writeFileSync(fd, JSON.stringify(auth, null, 2), "utf-8");
+	} finally {
+		closeSync(fd);
+	}
 }
 
 async function answerPrompt(rl: ReturnType<typeof createInterface>, authPrompt: AuthPrompt): Promise<string> {

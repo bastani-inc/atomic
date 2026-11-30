@@ -2,14 +2,16 @@
  * Process @file CLI arguments into text content and image attachments
  */
 
-import { access, readFile, stat } from "node:fs/promises";
+import { type FileHandle, open } from "node:fs/promises";
 import type { ImageContent } from "@bastani/atomic-ai/compat";
 import chalk from "chalk";
 import { resolve } from "path";
 import { resolveReadPath } from "../core/tools/path-utils.ts";
 import { processImage } from "../utils/image-process.ts";
-import { detectSupportedImageMimeTypeFromFile } from "../utils/mime.ts";
+import { detectSupportedImageMimeType } from "../utils/mime.ts";
 import { stripBom } from "../utils/text.ts";
+
+const IMAGE_TYPE_SNIFF_BYTES = 4100;
 
 export interface ProcessedFiles {
 	text: string;
@@ -31,27 +33,39 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 		// Expand and resolve path (handles ~ expansion and macOS screenshot Unicode spaces)
 		const absolutePath = resolve(resolveReadPath(fileArg, process.cwd()));
 
-		// Check if file exists
+		let handle: FileHandle;
 		try {
-			await access(absolutePath);
-		} catch {
-			console.error(chalk.red(`Error: File not found: ${absolutePath}`));
+			handle = await open(absolutePath, "r");
+		} catch (error: unknown) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" || code === "ENOTDIR") {
+				console.error(chalk.red(`Error: File not found: ${absolutePath}`));
+			} else {
+				const message = error instanceof Error ? error.message : String(error);
+				console.error(chalk.red(`Error: Could not read file ${absolutePath}: ${message}`));
+			}
 			process.exit(1);
 		}
 
-		// Check if file is empty
-		const stats = await stat(absolutePath);
-		if (stats.size === 0) {
-			// Skip empty files
-			continue;
+		let rawBytes: Buffer;
+		try {
+			const stats = await handle.stat();
+			if (stats.size === 0) {
+				continue;
+			}
+			rawBytes = await handle.readFile();
+		} catch (error: unknown) {
+			const message = error instanceof Error ? error.message : String(error);
+			console.error(chalk.red(`Error: Could not read file ${absolutePath}: ${message}`));
+			process.exit(1);
+		} finally {
+			await handle.close();
 		}
 
-		const mimeType = await detectSupportedImageMimeTypeFromFile(absolutePath);
+		const mimeType = detectSupportedImageMimeType(rawBytes.subarray(0, IMAGE_TYPE_SNIFF_BYTES));
 
 		if (mimeType) {
-			// Handle image file
-			const content = await readFile(absolutePath);
-			const processed = await processImage(content, mimeType, { autoResizeImages });
+			const processed = await processImage(rawBytes, mimeType, { autoResizeImages });
 
 			if (!processed.ok) {
 				text += `<file name="${absolutePath}">${processed.message}</file>\n`;
@@ -65,22 +79,14 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 			};
 			images.push(attachment);
 
-			// Add text reference to image with optional processing hints
 			if (processed.hints.length > 0) {
 				text += `<file name="${absolutePath}">${processed.hints.join("\n")}</file>\n`;
 			} else {
 				text += `<file name="${absolutePath}"></file>\n`;
 			}
 		} else {
-			// Handle text file
-			try {
-				const content = stripBom(await readFile(absolutePath, "utf-8"));
-				text += `<file name="${absolutePath}">\n${content}\n</file>\n`;
-			} catch (error: unknown) {
-				const message = error instanceof Error ? error.message : String(error);
-				console.error(chalk.red(`Error: Could not read file ${absolutePath}: ${message}`));
-				process.exit(1);
-			}
+			const content = stripBom(rawBytes.toString("utf-8"));
+			text += `<file name="${absolutePath}">\n${content}\n</file>\n`;
 		}
 	}
 
