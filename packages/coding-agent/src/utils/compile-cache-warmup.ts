@@ -14,7 +14,7 @@
  *
  * Arguments: the build id and the plan (`compile-cache-warmup-host.ts`).
  */
-import { closeSync, existsSync, constants as fsConstants, mkdirSync, openSync } from "node:fs";
+import { closeSync, fchmodSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync } from "node:fs";
 import nodeModule from "node:module";
 import { constants, setPriority } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -97,33 +97,127 @@ function stop(): never {
 	process.exit(1);
 }
 
+const SAFE_BUILD_ID = /^[A-Za-z0-9._-]+$/;
+
+function isOwnedByCurrentUser(uid: number): boolean {
+	const currentUid = typeof process.getuid === "function" ? process.getuid() : undefined;
+	return typeof currentUid !== "number" || uid === currentUid;
+}
+
+function ensureOwnedDir(dir: string): boolean {
+	try {
+		try {
+			const existing = lstatSync(dir);
+			return !existing.isSymbolicLink() && existing.isDirectory() && isOwnedByCurrentUser(existing.uid);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+		}
+		try {
+			mkdirSync(dir, { recursive: false, mode: 0o700 });
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
+		}
+		const created = lstatSync(dir);
+		return !created.isSymbolicLink() && created.isDirectory() && isOwnedByCurrentUser(created.uid);
+	} catch {
+		return false;
+	}
+}
+
+function hasOwnedMarkerFile(path: string): boolean {
+	try {
+		const stat = lstatSync(path);
+		return !stat.isSymbolicLink() && stat.isFile() && isOwnedByCurrentUser(stat.uid);
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Open the build's lock so that no other helper can until this one closes it or ends; undefined when another helper
  * holds it.
  */
 function holdBuildLock(buildId: string): number | undefined {
+	if (!SAFE_BUILD_ID.test(buildId) || buildId.includes("..")) return undefined;
 	const dir = compileCacheBaseDir();
-	mkdirSync(dir, { recursive: true });
+	if (!ensureOwnedDir(dir)) return undefined;
+	const lockPath = join(dir, `atomic-warmup-${buildId}.lock`);
+	const exclusiveFlag = process.platform === "win32" ? WINDOWS_EXCLUSIVE_OPEN_FLAG : 0;
+	const noFollow =
+		process.platform !== "win32" && typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+	const nonBlock =
+		process.platform !== "win32" && typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0;
+	let fd: number | undefined;
 	try {
-		return openSync(
-			join(dir, `atomic-warmup-${buildId}.lock`),
-			fsConstants.O_RDWR | fsConstants.O_CREAT | (process.platform === "win32" ? WINDOWS_EXCLUSIVE_OPEN_FLAG : 0),
-		);
+		fd = openSync(lockPath, fsConstants.O_RDWR | fsConstants.O_CREAT | fsConstants.O_EXCL | exclusiveFlag, 0o600);
+		if (process.platform !== "win32") {
+			fchmodSync(fd, 0o600);
+		}
+		return fd;
+	} catch (error) {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {}
+			return undefined;
+		}
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST") return undefined;
+	}
+	try {
+		fd = openSync(lockPath, fsConstants.O_RDWR | noFollow | nonBlock | exclusiveFlag);
+		const stat = fstatSync(fd);
+		if (!stat.isFile() || !isOwnedByCurrentUser(stat.uid)) {
+			closeSync(fd);
+			return undefined;
+		}
+		if (process.platform !== "win32" && (stat.mode & 0o777) !== 0o600) {
+			fchmodSync(fd, 0o600);
+		}
+		return fd;
 	} catch {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {}
+		}
 		return undefined;
+	}
+}
+
+function writeWarmMarker(marker: string): boolean {
+	const baseDir = compileCacheBaseDir();
+	const markerDir = dirname(marker);
+	if (!ensureOwnedDir(baseDir) || (markerDir !== baseDir && !ensureOwnedDir(markerDir))) {
+		return false;
+	}
+	try {
+		const fd = openSync(marker, "wx", 0o600);
+		try {
+			if (process.platform !== "win32") {
+				fchmodSync(fd, 0o600);
+			}
+		} finally {
+			closeSync(fd);
+		}
+		return true;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+			return hasOwnedMarkerFile(marker);
+		}
+		return false;
 	}
 }
 
 let lock: number | undefined;
 
 async function warm(buildId: string, plan: CompileCacheWarmupPlan, marker: string): Promise<number> {
-	if (existsSync(marker)) return COMPILE_CACHE_WARMUP_DONE;
+	if (hasOwnedMarkerFile(marker)) return COMPILE_CACHE_WARMUP_DONE;
 	// An installer at work on the installation: leave it alone; the next session that finds the cache cold tries again.
 	if (installerAtWork(packageDir)) return 1;
 	lock = holdBuildLock(buildId);
 	if (lock === undefined) return COMPILE_CACHE_WARMUP_BUSY;
 	// Another helper may have finished between the first look and the lock.
-	if (existsSync(marker)) return COMPILE_CACHE_WARMUP_DONE;
+	if (hasOwnedMarkerFile(marker)) return COMPILE_CACHE_WARMUP_DONE;
 	watchInstallation();
 	try {
 		setPriority(constants.priority.PRIORITY_BELOW_NORMAL);
@@ -138,10 +232,8 @@ async function warm(buildId: string, plan: CompileCacheWarmupPlan, marker: strin
 	for (const specifier of LATER_MODULES) await load(specifier);
 	// An earlier helper's cache that is gone again (a cleanup of the temporary directory) leaves this one unmarked, and
 	// so does an installation that changed meanwhile.
-	if (!plan.required.every((earlier) => existsSync(earlier)) || !installationUnchanged()) return 1;
-	mkdirSync(dirname(marker), { recursive: true });
-	closeSync(openSync(marker, "w"));
-	return COMPILE_CACHE_WARMUP_DONE;
+	if (!plan.required.every((earlier) => hasOwnedMarkerFile(earlier)) || !installationUnchanged()) return 1;
+	return writeWarmMarker(marker) ? COMPILE_CACHE_WARMUP_DONE : 1;
 }
 
 /** Hand over to the next helper of the plan: release the lock, then start it. */
@@ -159,7 +251,7 @@ function startNext(buildId: string, plan: CompileCacheWarmupPlan, marker: string
 }
 
 const [buildId, encodedPlan] = process.argv.slice(2);
-if (!buildId) process.exit(1);
+if (!buildId || !SAFE_BUILD_ID.test(buildId) || buildId.includes("..")) process.exit(1);
 setTimeout(stop, COMPILE_CACHE_WARMUP_TIME_LIMIT_MS).unref();
 const plan = decodeCompileCacheWarmupPlan(encodedPlan);
 const marker = currentCompileCacheWarmMarker(buildId);

@@ -153,3 +153,30 @@ test("required tool schemas must match exact property and required-name contract
 	validation = validateProviderRequest(duplicateProperty, "expected");
 	assert.ok(validation.errors.some((error) => error.includes("duplicate JSON object keys")));
 });
+
+test("header parsing ignores prototype-polluting header names and returns a null-prototype map", async () => {
+	const collector = new LoopbackProviderCollector("nonce-proto");
+	await collector.start();
+	const body = requestBody("nonce-proto");
+	const malicious = [
+		"POST /v1/chat/completions HTTP/1.1",
+		"Host: 127.0.0.1",
+		"__proto__: polluted",
+		"constructor: polluted",
+		"prototype: polluted",
+		"Content-Type: application/json",
+		`Content-Length: ${Buffer.byteLength(body)}`,
+		"",
+		body,
+	].join("\r\n");
+	await exchange(collector.port, malicious);
+	const record = await collector.waitForRequest();
+	await collector.stop();
+
+	assert.equal(Object.getPrototypeOf(record.headers), null);
+	assert.equal(Object.hasOwn(record.headers, "__proto__"), false);
+	assert.equal(Object.hasOwn(record.headers, "constructor"), false);
+	assert.equal(Object.hasOwn(record.headers, "prototype"), false);
+	assert.equal(record.headers["content-type"], "application/json");
+	assert.equal(({} as Record<string, unknown>).polluted, undefined);
+});

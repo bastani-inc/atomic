@@ -604,3 +604,35 @@ test.skipIf(!windows || !onNode).each(["an uninstall", "an upgrade"])(
 	},
 	UPGRADE_DURING_WARMUP_TIMEOUT_MS,
 );
+
+test.skipIf(windows || !onNode)("a helper refuses a symlinked lock file without modifying its target", async () => {
+	const root = makeTempDirectory("atomic-compile-cache-symlink-");
+	const temp = join(root, "temp");
+	const cacheBase = join(temp, "node-compile-cache");
+	mkdirSync(cacheBase, { recursive: true, mode: 0o700 });
+	const decoy = join(root, "decoy.txt");
+	writeFileSync(decoy, "untouched");
+	symlinkSync(decoy, join(cacheBase, "atomic-warmup-symlink-test.lock"));
+	let helper: ChildProcess | undefined;
+	try {
+		const launch = compileCacheHelperLaunch({ execArgv: [], nodeOptions: "" }, "symlink-test", HELPER_SCRIPT, {
+			...process.env,
+			TEMP: temp,
+			TMP: temp,
+			TMPDIR: temp,
+			NODE_COMPILE_CACHE: "",
+		});
+		helper = spawn(launch.command, [...launch.args], {
+			cwd: launch.cwd,
+			env: launch.env,
+			detached: launch.detached,
+			stdio: ["pipe", "ignore", "ignore"],
+		});
+		const code = await new Promise<number | null>((resolve) => helper!.once("exit", resolve));
+		assert.notEqual(code, 0);
+		assert.equal(readFileSync(decoy, "utf8"), "untouched");
+	} finally {
+		if (helper && helper.exitCode === null) helper.kill();
+		rmSync(root, { recursive: true, force: true, maxRetries: 10 });
+	}
+});

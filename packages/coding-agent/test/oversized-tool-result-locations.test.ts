@@ -4,7 +4,8 @@
  * only whitespace is no directory.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "vitest";
@@ -104,4 +105,32 @@ test("with neither a directory nor persist the spill goes to the temp tree (#430
 	const path = await spilledTo({});
 
 	assert.equal(isPathInside(getTempRootDir(), path), true);
+});
+
+test("adopting an existing result file refuses symlinks and tightens owned regular files to 0600", async () => {
+	const sessionDir = temporaryDirectory("atomic-spill-adopt-");
+	const resultsDir = join(sessionDir, TOOL_RESULTS_SUBDIR);
+	mkdirSync(resultsDir, { recursive: true, mode: 0o700 });
+	const stored = capPersistedText(OUTPUT);
+	const sha256 = createHash("sha256").update(stored, "utf8").digest("hex");
+	const targetPath = join(resultsDir, `${sha256}.txt`);
+
+	if (process.platform !== "win32") {
+		const decoy = join(sessionDir, "decoy.txt");
+		writeFileSync(decoy, "do-not-follow");
+		symlinkSync(decoy, targetPath);
+		const refused = await spill({ sessionDir });
+		assert.equal(refused, undefined);
+		rmSync(targetPath, { force: true });
+	}
+
+	writeFileSync(targetPath, stored, "utf8");
+	if (process.platform !== "win32") {
+		chmodSync(targetPath, 0o644);
+	}
+	const adoptedPath = await spilledTo({ sessionDir });
+	assert.equal(adoptedPath, targetPath);
+	if (process.platform !== "win32") {
+		assert.equal(statSync(targetPath).mode & 0o777, 0o600);
+	}
 });

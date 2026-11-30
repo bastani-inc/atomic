@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import type { Credential } from "@bastani/atomic-ai";
 import { codexAccountId } from "./provider-account.ts";
 import type { SubscriptionProvider } from "./subscription-usage-endpoints.js";
@@ -35,6 +35,7 @@ function chatGptSubject(token: string): string | undefined {
 }
 
 const UUID_RE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const PROCESS_OPAQUE_TOKEN_KEY = randomBytes(32);
 
 /** Never key shared storage by an alias or by a digest of an access or refresh token. */
 export function usageAccountKey(kind: UsageProvider, credential: Credential): string | undefined {
@@ -85,9 +86,9 @@ export function openAiDirectLocalAccountKey(token: string, credential?: Credenti
 			.update(JSON.stringify(["openai-direct", "account", workspace, subject]))
 			.digest("hex");
 	}
-	return createHash("sha256").update(`openai-direct\0${token}`).digest("hex");
+	return openAiDirectOpaqueTokenKey(token);
 }
 
 export function openAiDirectOpaqueTokenKey(token: string): string {
-	return createHash("sha256").update(`openai-direct\0${token}`).digest("hex");
+	return createHmac("sha256", PROCESS_OPAQUE_TOKEN_KEY).update(`openai-direct\0${token}`).digest("hex");
 }

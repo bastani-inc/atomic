@@ -283,6 +283,7 @@ describe("managed tool downloads", () => {
 	it.each([
 		["/sharkdp/fd/issues", "redirected to /sharkdp/fd/issues"],
 		["/sharkdp/fd/releases/tag/", "redirected to /sharkdp/fd/releases/tag/"],
+		["/sharkdp/fd/releases/tag/v..%2F..%2Fevil", "redirected to /sharkdp/fd/releases/tag/v..%2F..%2Fevil"],
 	])("reports a release redirect to %s as unexpected (#4389)", async (location, detail) => {
 		vi.stubGlobal(
 			"fetch",

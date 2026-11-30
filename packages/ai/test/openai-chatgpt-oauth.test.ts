@@ -184,3 +184,94 @@ test("ChatGPT refresh uses the issued client ID and keeps the refresh token Open
 	assert.equal(kept.refresh, "old-refresh");
 	assert.equal(kept.clientId, "issued");
 });
+
+test("ChatGPT callback ignores unauthenticated error queries without matching state", async () => {
+	const realFetch = globalThis.fetch;
+	vi.stubGlobal("fetch", async (url: string | URL | Request, init?: RequestInit) => {
+		if (String(url) === "https://auth.openai.com/api/accounts/oauth/token") {
+			return Response.json(token);
+		}
+		return realFetch(url, init);
+	});
+	const authorizeReady = Promise.withResolvers<URL>();
+	const login = openaiChatGPTOAuth.login(
+		{
+			signal: new AbortController().signal,
+			notify: (event) => {
+				if (event.type === "auth_url") authorizeReady.resolve(new URL(event.url));
+			},
+			prompt: () => new Promise<string>(() => {}),
+		},
+		{ getDeviceId: () => DEVICE_ID },
+	);
+	const authorize = await authorizeReady.promise;
+	const redirectUri = authorize.searchParams.get("redirect_uri")!;
+	const state = authorize.searchParams.get("state")!;
+
+	const missingState = await realFetch(`${redirectUri}?error=access_denied`);
+	assert.equal(missingState.status, 400);
+
+	const wrongState = await realFetch(`${redirectUri}?error=access_denied&state=wrong-state`);
+	assert.equal(wrongState.status, 400);
+
+	const postCallback = await realFetch(`${redirectUri}?error=access_denied&state=${encodeURIComponent(state)}`, {
+		method: "POST",
+	});
+	assert.equal(postCallback.status, 404);
+
+	const validCallback = await realFetch(
+		`${redirectUri}?code=code&state=${encodeURIComponent(state)}&client_id=oaiapp_issued`,
+	);
+	assert.equal(validCallback.status, 200);
+
+	const credential = await login;
+	assert.equal(credential.clientId, "oaiapp_issued");
+});
+
+test("ChatGPT manual callback rejects error URLs with missing or mismatched state", async () => {
+	const fetch = vi.fn();
+	vi.stubGlobal("fetch", fetch);
+	for (const [query, expectedError] of [
+		["error=access_denied", /Missing OAuth state/],
+		["error=access_denied&state=wrong-state", /OAuth state mismatch/],
+	] as const) {
+		let authorize: URL;
+		await assert.rejects(
+			openaiChatGPTOAuth.login(
+				{
+					signal: new AbortController().signal,
+					notify: (event) => {
+						if (event.type === "auth_url") authorize = new URL(event.url);
+					},
+					prompt: async () => `${authorize.searchParams.get("redirect_uri")!}?${query}`,
+				},
+				{ getDeviceId: () => DEVICE_ID },
+			),
+			expectedError,
+		);
+	}
+	assert.equal(fetch.mock.calls.length, 0);
+});
+
+test("ChatGPT callback rejects with the OAuth error when state matches", async () => {
+	const realFetch = globalThis.fetch;
+	const authorizeReady = Promise.withResolvers<URL>();
+	const login = openaiChatGPTOAuth.login(
+		{
+			signal: new AbortController().signal,
+			notify: (event) => {
+				if (event.type === "auth_url") authorizeReady.resolve(new URL(event.url));
+			},
+			prompt: () => new Promise<string>(() => {}),
+		},
+		{ getDeviceId: () => DEVICE_ID },
+	);
+	const authorize = await authorizeReady.promise;
+	const redirectUri = authorize.searchParams.get("redirect_uri")!;
+	const state = authorize.searchParams.get("state")!;
+
+	const rejection = assert.rejects(login, /ChatGPT authorization failed: access_denied/);
+	const denied = await realFetch(`${redirectUri}?error=access_denied&state=${encodeURIComponent(state)}`);
+	assert.equal(denied.status, 400);
+	await rejection;
+});

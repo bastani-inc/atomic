@@ -1,7 +1,7 @@
 import assert from "node:assert";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import type { Terminal as XtermTerminalType } from "@xterm/headless";
 import { Image } from "../src/components/image.ts";
@@ -292,14 +292,19 @@ function overrideEnv(names: readonly string[], value: string): () => void {
 }
 
 describe("TUI crash dump without configured log directory", () => {
-	it("writes the crash dump to the OS temp directory instead of a home-directory default", async () => {
+	it("writes the crash dump to a private directory in the OS temp directory without following a planted file", async () => {
 		// The TUI falls back to os.tmpdir() when no log directory is configured, so
 		// isolate the test by pointing the temp directory at a fresh directory rather
 		// than sharing the real one with concurrent test runs. os.tmpdir() reads
 		// TMPDIR on POSIX and TEMP/TMP on Windows, so override all three.
-		const crashDir = mkdtempSync(join(tmpdir(), "pi-tui-crash-"));
-		const crashLogPath = join(crashDir, "pi-tui-crash.log");
-		const restoreTmpdirEnv = overrideEnv(["TMPDIR", "TEMP", "TMP"], crashDir);
+		const crashBaseDir = mkdtempSync(join(tmpdir(), "pi-tui-crash-test-"));
+		const decoyTarget = join(crashBaseDir, "decoy.txt");
+		writeFileSync(decoyTarget, "untouched");
+		const predictablePath = join(crashBaseDir, "pi-tui-crash.log");
+		if (process.platform !== "win32") {
+			symlinkSync(decoyTarget, predictablePath);
+		}
+		const restoreTmpdirEnv = overrideEnv(["TMPDIR", "TEMP", "TMP"], crashBaseDir);
 		try {
 			const terminal = new VirtualTerminal(40, 10);
 			const tui: TUI = new TuiMainScreen(terminal);
@@ -311,18 +316,29 @@ describe("TUI crash dump without configured log directory", () => {
 
 			// Width overflow is detected in the differential render path
 			component.lines = ["ok", "x".repeat(60)];
+			let crashLogPath: string | undefined;
 			assert.throws(
 				() => tui.renderNow(),
 				(error: unknown) => {
 					assert.ok(error instanceof Error);
-					assert.ok(error.message.includes(crashLogPath), `error message should reference ${crashLogPath}`);
+					const match = /Debug log written to: (.+)/.exec(error.message);
+					assert.ok(match?.[1], `error message should report crash log path: ${error.message}`);
+					crashLogPath = match[1];
 					return true;
 				},
 			);
+			assert.ok(crashLogPath);
+			assert.notStrictEqual(crashLogPath, predictablePath);
+			assert.ok(crashLogPath.startsWith(crashBaseDir), `expected ${crashLogPath} under ${crashBaseDir}`);
 			assert.match(readFileSync(crashLogPath, "utf-8"), /Terminal width: 40/);
+			assert.strictEqual(readFileSync(decoyTarget, "utf-8"), "untouched");
+			if (process.platform !== "win32") {
+				assert.strictEqual(statSync(dirname(crashLogPath)).mode & 0o777, 0o700);
+				assert.strictEqual(statSync(crashLogPath).mode & 0o777, 0o600);
+			}
 		} finally {
 			restoreTmpdirEnv();
-			rmSync(crashDir, { recursive: true, force: true });
+			rmSync(crashBaseDir, { recursive: true, force: true });
 		}
 	});
 });

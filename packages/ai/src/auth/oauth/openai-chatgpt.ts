@@ -36,18 +36,22 @@ function randomValue(): string {
 	return randomBytes(32).toString("base64url");
 }
 
-function authorizationResultFromCallback(url: URL, expectedState: string): AuthorizationResult {
-	const code = url.searchParams.get("code");
-	if (!code) throw new Error("Missing authorization code");
+function assertValidState(url: URL, expectedState: string): void {
 	const state = url.searchParams.get("state");
 	if (!state) throw new Error("Missing OAuth state");
 	if (state !== expectedState) throw new Error("OAuth state mismatch");
+}
+
+function parseCallbackResult(url: URL, expectedState: string): AuthorizationResult {
+	assertValidState(url, expectedState);
+	const code = url.searchParams.get("code");
+	if (!code) throw new Error("Missing authorization code");
 	const clientId = url.searchParams.get("client_id")?.trim();
 	if (!clientId) throw new Error("OpenAI OAuth registration callback did not contain an issued client ID");
 	return { code, clientId };
 }
 
-function authorizationResultFromManualInput(input: string, expectedState: string): AuthorizationResult {
+function parseManualCallbackInput(input: string, expectedState: string): AuthorizationResult {
 	let url: URL;
 	try {
 		url = new URL(input.trim());
@@ -58,9 +62,10 @@ function authorizationResultFromManualInput(input: string, expectedState: string
 	if (url.origin !== expected.origin || url.pathname !== expected.pathname) {
 		throw new Error(`The pasted callback URL must start with ${REDIRECT_URI}`);
 	}
+	assertValidState(url, expectedState);
 	const error = url.searchParams.get("error");
 	if (error) throw new Error(`ChatGPT authorization failed: ${error}`);
-	return authorizationResultFromCallback(url, expectedState);
+	return parseCallbackResult(url, expectedState);
 }
 
 function sendHtml(response: ServerResponse, status: number, body: string): void {
@@ -76,29 +81,46 @@ function startCallbackServer(expectedState: string): Promise<CallbackServer> {
 			resolveResult = resolveAuthorization;
 			rejectResult = rejectAuthorization;
 		});
+		result.catch(() => undefined);
+		let settled = false;
+		const settle = (outcome: { value: AuthorizationResult } | { error: Error }): void => {
+			if (settled) return;
+			settled = true;
+			if ("error" in outcome) rejectResult(outcome.error);
+			else resolveResult(outcome.value);
+		};
 		const server = createServer((request, response) => {
 			try {
 				const url = new URL(request.url || "", REDIRECT_URI);
-				if (url.pathname !== CALLBACK_PATH) {
+				if (request.method !== "GET" || url.pathname !== CALLBACK_PATH) {
 					sendHtml(response, 404, oauthErrorHtml("Callback route not found."));
+					return;
+				}
+				const state = url.searchParams.get("state");
+				if (!state || state !== expectedState) {
+					sendHtml(response, 400, oauthErrorHtml(state ? "OAuth state mismatch" : "Missing OAuth state"));
+					return;
+				}
+				if (settled) {
+					sendHtml(response, 409, oauthErrorHtml("This sign-in has already been handled."));
 					return;
 				}
 				const error = url.searchParams.get("error");
 				if (error) {
 					sendHtml(response, 400, oauthErrorHtml("ChatGPT was not connected.", `Error: ${error}`));
-					rejectResult(new Error(`ChatGPT authorization failed: ${error}`));
+					settle({ error: new Error(`ChatGPT authorization failed: ${error}`) });
 					return;
 				}
-				let authorizationResult: AuthorizationResult;
+				let callbackResult: AuthorizationResult;
 				try {
-					authorizationResult = authorizationResultFromCallback(url, expectedState);
+					callbackResult = parseCallbackResult(url, expectedState);
 				} catch (error) {
 					const message = error instanceof Error ? error.message : "Invalid callback";
 					sendHtml(response, 400, oauthErrorHtml(message));
 					return;
 				}
 				sendHtml(response, 200, oauthSuccessHtml("ChatGPT authentication completed. You can close this window."));
-				resolveResult(authorizationResult);
+				settle({ value: callbackResult });
 			} catch {
 				sendHtml(response, 500, oauthErrorHtml("Internal error while processing the callback."));
 			}
@@ -106,7 +128,7 @@ function startCallbackServer(expectedState: string): Promise<CallbackServer> {
 		server.once("error", reject);
 		server.listen(CALLBACK_PORT, CALLBACK_HOST, () => {
 			server.removeListener("error", reject);
-			server.on("error", rejectResult);
+			server.on("error", (error) => settle({ error }));
 			resolve({ server, result });
 		});
 	});
@@ -275,7 +297,7 @@ async function loginOpenAIChatGPT(
 			placeholder: REDIRECT_URI,
 			signal: AbortSignal.any([manualAbort.signal, interaction.signal]),
 		})
-		.then((input) => authorizationResultFromManualInput(input, state));
+		.then((input) => parseManualCallbackInput(input, state));
 	try {
 		const result = await (callback ? Promise.race([callback.result, manualCode]) : manualCode);
 		interaction.notify({ type: "progress", message: "Exchanging authorization code for tokens..." });

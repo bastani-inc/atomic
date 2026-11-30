@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import type { Api, AssistantMessage, Credential, Model, StreamOptions } from "@bastani/atomic-ai";
 import { extractBearerToken } from "../utils/linear-text.js";
 import type { StoredUsage } from "./storage/session/usage-observations.js";
@@ -13,6 +13,7 @@ import { openAiDirectLocalAccountKey, type UsageProvider } from "./subscription-
 import { extractOpenAiSubscriptionLimitCode, normalizeOpenAiLimitReached } from "./subscription-usage-openai-direct.js";
 
 const MAX_LOCAL_OBSERVATIONS = 128;
+const PROCESS_SUBSCRIPTION_CREDENTIAL_KEY = randomBytes(32);
 const observations = new Map<string, StoredUsage>();
 const directObservations = new Map<string, StoredUsage>();
 
@@ -36,7 +37,7 @@ function record<T>(map: Map<string, T>, key: string, observation: T): void {
 }
 
 export function subscriptionCredentialKey(provider: UsageProvider, token: string): string {
-	return createHash("sha256").update(`${provider}\0${token}`).digest("hex");
+	return createHmac("sha256", PROCESS_SUBSCRIPTION_CREDENTIAL_KEY).update(`${provider}\0${token}`).digest("hex");
 }
 
 export function subscriptionBearer(auth: Pick<StreamOptions, "apiKey" | "headers">): string | undefined {

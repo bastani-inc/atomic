@@ -230,26 +230,14 @@ async function enforceOwnerOnlyMode(handle: FileHandle, filepath: string): Promi
  */
 async function adoptExistingResultFile(filepath: string): Promise<boolean> {
 	try {
-		const initialPathStat = await lstat(filepath, { bigint: true });
-		if (initialPathStat.isSymbolicLink() || !initialPathStat.isFile() || !isOwnedByCurrentUser(initialPathStat.uid)) {
-			return false;
-		}
 		const noFollow =
 			process.platform !== "win32" && typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
-		const handle = await open(filepath, constants.O_RDONLY | noFollow);
+		const nonBlock =
+			process.platform !== "win32" && typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0;
+		const handle = await open(filepath, constants.O_RDONLY | noFollow | nonBlock);
 		try {
 			const handleStat = await handle.stat({ bigint: true });
-			if (!handleStat.isFile() || !sameFileIdentity(initialPathStat, handleStat)) {
-				return false;
-			}
-			const pathBeforeChmod = await lstat(filepath, { bigint: true });
-			if (
-				pathBeforeChmod.isSymbolicLink() ||
-				!pathBeforeChmod.isFile() ||
-				!sameFileIdentity(initialPathStat, pathBeforeChmod) ||
-				!sameFileIdentity(handleStat, pathBeforeChmod) ||
-				!isOwnedByCurrentUser(pathBeforeChmod.uid)
-			) {
+			if (!handleStat.isFile() || !isOwnedByCurrentUser(handleStat.uid)) {
 				return false;
 			}
 			await enforceOwnerOnlyMode(handle, filepath);
@@ -263,6 +251,7 @@ async function adoptExistingResultFile(filepath: string): Promise<boolean> {
 				!finalPathStat.isSymbolicLink() &&
 				finalPathStat.isFile() &&
 				finalHandleStat.isFile() &&
+				sameFileIdentity(handleStat, finalHandleStat) &&
 				sameFileIdentity(finalPathStat, finalHandleStat) &&
 				isOwnedByCurrentUser(finalPathStat.uid) &&
 				isOwnedByCurrentUser(finalHandleStat.uid)
