@@ -189,7 +189,10 @@ async function recordedTwoRepositories(): Promise<SessionManager> {
 	return manager;
 }
 
-/** {@link recordedTwoRepositories}, resumed until B's LFS download started and then interrupted. */
+/**
+ * {@link recordedTwoRepositories}, resumed until B's LFS download started and then interrupted. The download starts
+ * beside A's build, so the interruption may come before, during or after it: A may have been built once or not at all.
+ */
 async function interruptedDuringLfs(): Promise<SessionManager> {
 	const manager = await recordedTwoRepositories();
 	sandbox.write(gate(), "");
@@ -415,8 +418,11 @@ describe("a multi-repository resume overlaps one repository's LFS download with 
 			// Another Atomic process, still running, is downloading into the worktree.
 			holdBy({ pid: process.ppid });
 			lfs.fault = undefined;
+			const builtA = () => ran().filter((line) => line === "built-a").length;
+			const builtBefore = builtA();
 			const resumed = prepareSessionResume(manager, options());
-			await until(() => ran().filter((line) => line === "built-a").length === 2, "A to be built again");
+			// The interrupted build never finished, so this resume builds A, then B once its download is done.
+			await until(() => builtA() === builtBefore + 1, "A to be built by this resume");
 			await new Promise((resolve) => setTimeout(resolve, 500));
 			assert.ok(!ran().some((line) => line.startsWith("started-b")), "B waits for the download");
 			holdBy(exitedProcess());

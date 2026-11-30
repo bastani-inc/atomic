@@ -296,9 +296,16 @@ export function attachInteractiveEngineResourceExtensionRefresh(mode: Interactiv
 
 export const STARTUP_DRAFT_HELD_NOTICE = "Your earlier input is in the prompt; press Enter to send it.";
 
-InteractiveModeBase.prototype.init = async function (this: InteractiveModeBase): Promise<void> {
-	if (this.isInitialized) return;
+InteractiveModeBase.prototype.init = function (this: InteractiveModeBase): Promise<void> {
+	if (this.isInitialized) return Promise.resolve();
+	const startup = initialize.call(this);
+	// The editor takes input before this startup binds its first session: a `/resume <id>` or `/new` sent as soon as the
+	// screen is up would close that session first, and its binding would then fail with `SessionClosed`.
+	if (!this.deferredStartupPending) this.eagerStartup = startup.catch(() => {});
+	return startup;
+};
 
+async function initialize(this: InteractiveModeBase): Promise<void> {
 	if (this.options.holdTuiForStartupTrust) await holdTuiForStartupTrust(this);
 	releaseStartupShellSignals();
 	this.registerSignalHandlers();
@@ -554,7 +561,7 @@ InteractiveModeBase.prototype.init = async function (this: InteractiveModeBase):
 	});
 
 	updateProviderCountFromSnapshot(this);
-};
+}
 
 /** Writes Atomic's default terminal window title and clears {@link InteractiveModeBase.extensionTitleActive}. */
 export function writeDefaultTerminalTitle(mode: InteractiveModeBase): void {

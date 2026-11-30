@@ -534,6 +534,11 @@ export class InteractiveModeBase {
 	 */
 	restartExtensionErrors: Component[] | undefined = undefined;
 	deferredStartupPromise: Promise<void> | undefined = undefined;
+	/**
+	 * The startup of a mode that binds its first session itself, without deferring it: the commands that replace the
+	 * session wait for it (`ensureDeferredStartupComplete`). Settles, however it ends, once that startup has.
+	 */
+	eagerStartup: Promise<void> | undefined = undefined;
 	startupTrustReleased = false;
 
 	inputHandlerReadyRecorded = false;

@@ -55,6 +55,8 @@ export async function ensureDeferredStartupComplete(mode: DeferredStartupMode): 
 InteractiveModeBase.prototype.ensureDeferredStartupComplete = async function (
 	this: InteractiveModeBase,
 ): Promise<void> {
+	// A startup that binds its first session itself finishes first, so nothing replaces that session under its binding.
+	if (this.eagerStartup !== undefined) await this.eagerStartup;
 	await ensureDeferredStartupComplete(this);
 };
 
