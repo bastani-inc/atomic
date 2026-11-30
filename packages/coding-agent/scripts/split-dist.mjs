@@ -271,25 +271,40 @@ const STATE_FILE = join(STATE_DIRECTORY, "state.json");
 /** The compiled entries, saved before the split overwrites them, and the compiled bundled modules it removed. */
 const COMPILED_ENTRIES = join(STATE_DIRECTORY, "compiled");
 const digest = (content) => createHash("sha256").update(content).digest("hex");
+/** Reads `path` when present, or returns `undefined` if it does not exist. */
+const readIfExists = (path, encoding) => {
+	try {
+		return readFileSync(path, encoding);
+	} catch (error) {
+		if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return undefined;
+		throw error;
+	}
+};
+const savedState = readIfExists(STATE_FILE, "utf8");
 /** @type {{ entries: Record<string, string>, gateFiles?: Record<string, string>, gatedImporters?: Record<string, string> }} */
-const state = existsSync(STATE_FILE) ? JSON.parse(readFileSync(STATE_FILE, "utf8")) : { entries: {} };
+const state = savedState !== undefined ? JSON.parse(savedState) : { entries: {} };
 // The files beside the gates an earlier split wrote (see `in-place-update-gate.mjs`) go first, each while it still holds
 // what that split wrote: a stub can stand where the compiler writes a module this split bundles and removes.
 for (const [path, written] of Object.entries(state.gateFiles ?? {})) {
 	const file = join(dist, path);
-	if (existsSync(file) && digest(readFileSync(file)) === written) rmSync(file);
+	const current = readIfExists(file);
+	if (current !== undefined && digest(current) === written) rmSync(file, { force: true });
 }
 // A compiled file whose imports of gated modules that split pointed at their code gets its compiled code back, unless
 // the compiler wrote it again since.
 for (const [path, written] of Object.entries(state.gatedImporters ?? {})) {
 	const file = join(dist, path);
 	const saved = join(STATE_DIRECTORY, "gated-importers", path);
-	if (existsSync(file) && existsSync(saved) && digest(readFileSync(file)) === written) writeFileSync(file, readFileSync(saved));
+	const current = readIfExists(file);
+	const original = current !== undefined && digest(current) === written ? readIfExists(saved) : undefined;
+	if (original !== undefined) writeFileSync(file, original);
 }
 /** Whether `dist/<entry>.js` is still what an earlier split wrote there, rather than compiled code. */
 const writtenBySplit = (entry) => {
-	const file = join(dist, `${entry}.js`);
-	return state.entries[entry] !== undefined && existsSync(file) && state.entries[entry] === digest(readFileSync(file));
+	const expected = state.entries[entry];
+	if (expected === undefined) return false;
+	const current = readIfExists(join(dist, `${entry}.js`));
+	return current !== undefined && expected === digest(current);
 };
 /** Whether `source` is a split's output rather than compiled code: a file importing shared files, a gate or a stub. */
 const splitOutput = (source) => source.includes(`/${SHARED_DIRECTORY}/`) || source.startsWith(GATE_FILE_MARK);
@@ -1167,10 +1182,11 @@ for (const path of gated) {
 		readFileSync(join(dist, path), "utf8").replace(`//# sourceMappingURL=${base}.map`, `//# sourceMappingURL=${codeBase}.map`),
 	);
 	const map = join(dist, `${path}.map`);
+	const currentMap = readIfExists(map, "utf8");
 	writeGateFile(
 		`${code}.map`,
-		existsSync(map)
-			? `${JSON.stringify({ ...JSON.parse(readFileSync(map, "utf8")), file: codeBase })}\n`
+		currentMap !== undefined
+			? `${JSON.stringify({ ...JSON.parse(currentMap), file: codeBase })}\n`
 			: emptyMap(codeBase),
 	);
 	const gate = `${gateSource({ path, code: `./${codeBase}`, exports: entryExports.get(path), probes, version: buildVersion })}//# sourceMappingURL=${base}.map\n`;

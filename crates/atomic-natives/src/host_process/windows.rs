@@ -24,10 +24,7 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use windows_sys::Win32::Foundation::{
-	ERROR_ACCESS_DENIED, ERROR_BAD_EXE_FORMAT, ERROR_DIRECTORY, ERROR_ELEVATION_REQUIRED,
-	ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_DRIVE, ERROR_INVALID_NAME,
-	ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY, ERROR_PATH_NOT_FOUND,
-	ERROR_TOO_MANY_OPEN_FILES, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT,
+	self, ERROR_ACCESS_DENIED, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT,
 	INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Globalization::{CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal};
@@ -298,15 +295,18 @@ fn code_error(code: &str, message: impl Into<String>) -> napi::Error<String> {
 /// The name libuv gives a Windows error from starting a process, which `child_process` reports as the error's code.
 fn start_error_code(error: u32) -> &'static str {
 	match error {
-		ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_DIRECTORY | ERROR_INVALID_NAME
-		| ERROR_INVALID_DRIVE => "ENOENT",
-		ERROR_ACCESS_DENIED => "EPERM",
-		ERROR_ELEVATION_REQUIRED => "EACCES",
-		ERROR_BAD_EXE_FORMAT => "EFTYPE",
-		ERROR_NOT_ENOUGH_MEMORY | ERROR_OUTOFMEMORY => "ENOMEM",
-		ERROR_TOO_MANY_OPEN_FILES => "EMFILE",
-		ERROR_FILENAME_EXCED_RANGE => "ENAMETOOLONG",
-		ERROR_INVALID_PARAMETER => "EINVAL",
+		Foundation::ERROR_FILE_NOT_FOUND
+		| Foundation::ERROR_PATH_NOT_FOUND
+		| Foundation::ERROR_DIRECTORY
+		| Foundation::ERROR_INVALID_NAME
+		| Foundation::ERROR_INVALID_DRIVE => "ENOENT",
+		Foundation::ERROR_ACCESS_DENIED => "EPERM",
+		Foundation::ERROR_ELEVATION_REQUIRED => "EACCES",
+		Foundation::ERROR_BAD_EXE_FORMAT => "EFTYPE",
+		Foundation::ERROR_NOT_ENOUGH_MEMORY | Foundation::ERROR_OUTOFMEMORY => "ENOMEM",
+		Foundation::ERROR_TOO_MANY_OPEN_FILES => "EMFILE",
+		Foundation::ERROR_FILENAME_EXCED_RANGE => "ENAMETOOLONG",
+		Foundation::ERROR_INVALID_PARAMETER => "EINVAL",
 		_ => "UNKNOWN",
 	}
 }
