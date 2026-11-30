@@ -10,6 +10,26 @@ description: "What's new in Atomic"
   The publish-release skill regenerates this page as part of preparing the release PR.
 */}
 
+<Update label="November 29, 2026" description="0.10.23-alpha.2">
+
+Atomic shows unlimited allowances cleanly in `/usage`, narrows `decisionModel` to registered classifier models with live switching, and refreshes the bundled skills and subagent skill sets.
+
+**Subscription usage**
+
+- **Show unlimited plans instead of Not available.** `/usage` now shows unlimited GitHub Copilot allowances (Premium requests, Chat, and Completions) as **Unlimited** and displays credit caps and rate limits when no percentage windows exist, while Copilot parsing also handles overage (&gt;100%) and Copilot Free quotas ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
+
+**Decision models**
+
+- **Classifier-only `decisionModel` with instant switching.** `/settings` → **Decision model**, `session.setDecisionModel()`, and RPC `set_decision_model` now list and accept only registered classifier models (including extension-registered classifiers in isolated sessions), take effect right away without `/reload`, and leave `decisionModel` unset by default until you pick a classifier ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
+
+**Bundled skills and subagents**
+
+- **Refreshed skills and role-matched subagents.** Upgraded `impeccable` to 4.12.0, added `no-comments`, made every bundled skill invokable by the model, streamlined Atomic's bundled skills, and updated built-in subagent preloaded skills by role ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
+
+**Breaking change:** `decisionModel` is unset by default, accepts only registered classifier models (`provider/model`) or `""`, and raises `DecisionModelUnavailableError` (`reason: "not-configured"`) when a decision runs without a configured classifier or explicit per-call `model`. Legacy `"auto"` and non-classifier `decisionModel` settings are cleared on startup. The bundled `prompt-engineer` and `unslop` skills have been removed ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
+
+</Update>
+
 <Update label="November 29, 2026" description="0.10.23-alpha.1">
 
 Atomic adds subscription usage tracking for Copilot, Kimi, and Z.AI token logins, clearer ChatGPT limit notices, and two GitHub Copilot decision models.
