@@ -10,38 +10,25 @@ description: "What's new in Atomic"
   The publish-release skill regenerates this page as part of preparing the release PR.
 */}
 
-<Update label="November 29, 2026" description="0.10.23-alpha.2">
+<Update label="November 29, 2026" description="0.10.23">
 
-Atomic shows unlimited allowances cleanly in `/usage`, narrows `decisionModel` to registered classifier models with live switching, and refreshes the bundled skills and subagent skill sets.
+Atomic expands `/usage` across token logins and unlimited plans, remembers ChatGPT plan limits with a direct Manage usage shortcut, narrows `decisionModel` to classifier models with instant switching, and refreshes the bundled skills and subagents.
 
 **Subscription usage**
 
-- **Show unlimited plans instead of Not available.** `/usage` now shows unlimited GitHub Copilot allowances (Premium requests, Chat, and Completions) as **Unlimited** and displays credit caps and rate limits when no percentage windows exist, while Copilot parsing also handles overage (&gt;100%) and Copilot Free quotas ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
+- **Check usage for Copilot, Kimi, and Z.AI token logins.** `/usage` and `atomic usage` now show your subscription limits when you sign in with a token or environment variable for GitHub Copilot, Kimi For Coding (including monthly quota and plan level), Z.AI, and Z.AI Coding CN, and `/usage` shows unlimited plans as **Unlimited** alongside credit caps, rate limits, Copilot overage (&gt;100%), and Copilot Free quotas ([#6912](https://github.com/bastani-inc/atomic/pull/6912), [#6915](https://github.com/bastani-inc/atomic/pull/6915)).
+- **Spot and manage ChatGPT plan limits.** When a Sign in with ChatGPT account hits a plan or app limit, Atomic remembers it across restarts, shows **Usage limit reached** in chat and at the top of `/usage` with a **Manage usage** shortcut (`m`) to ChatGPT Settings, includes it in JSON, RPC, and SDK usage reports, and clears it once a later request succeeds ([#6912](https://github.com/bastani-inc/atomic/pull/6912)).
 
-**Decision models**
+**Decision models and classifiers**
 
-- **Classifier-only `decisionModel` with instant switching.** `/settings` → **Decision model**, `session.setDecisionModel()`, and RPC `set_decision_model` now list and accept only registered classifier models (including extension-registered classifiers in isolated sessions), take effect right away without `/reload`, and leave `decisionModel` unset by default until you pick a classifier ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
+- **New GitHub Copilot decision models.** Added `github-copilot/microsoft-decision-1.1` and `github-copilot/gpt-6-luna-decisions` for both OAuth and API-key logins ([#6912](https://github.com/bastani-inc/atomic/pull/6912)).
+- **Classifier-only `decisionModel` with instant switching.** `/settings` → **Decision model**, `session.setDecisionModel()`, and RPC `set_decision_model` now list and accept only registered classifier models (including extension-registered classifiers in isolated sessions), take effect right away without `/reload`, and stay unset by default until you pick a classifier ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
 
 **Bundled skills and subagents**
 
 - **Refreshed skills and role-matched subagents.** Upgraded `impeccable` to 4.12.0, added `no-comments`, made every bundled skill invokable by the model, streamlined Atomic's bundled skills, and updated built-in subagent preloaded skills by role ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
 
 **Breaking change:** `decisionModel` is unset by default, accepts only registered classifier models (`provider/model`) or `""`, and raises `DecisionModelUnavailableError` (`reason: "not-configured"`) when a decision runs without a configured classifier or explicit per-call `model`. Legacy `"auto"` and non-classifier `decisionModel` settings are cleared on startup. The bundled `prompt-engineer` and `unslop` skills have been removed ([#6915](https://github.com/bastani-inc/atomic/pull/6915)).
-
-</Update>
-
-<Update label="November 29, 2026" description="0.10.23-alpha.1">
-
-Atomic adds subscription usage tracking for Copilot, Kimi, and Z.AI token logins, clearer ChatGPT limit notices, and two GitHub Copilot decision models.
-
-**Subscription usage**
-
-- **Check usage for Copilot, Kimi, and Z.AI token logins.** `/usage` and `atomic usage` now show your subscription limits when you sign in with a token or environment variable for GitHub Copilot, Kimi For Coding (including monthly quota and plan level), Z.AI, and Z.AI Coding CN ([#6912](https://github.com/bastani-inc/atomic/pull/6912)).
-- **Spot and manage ChatGPT plan limits.** When a Sign in with ChatGPT account hits a plan or app limit, Atomic remembers it across restarts, shows **Usage limit reached** in chat and at the top of `/usage` with a **Manage usage** shortcut (`m`) to ChatGPT Settings, includes it in JSON, RPC, and SDK usage reports, and clears it once a later request succeeds ([#6912](https://github.com/bastani-inc/atomic/pull/6912)).
-
-**Models**
-
-- **New GitHub Copilot decision models.** Added `github-copilot/microsoft-decision-1.1` and `github-copilot/gpt-6-luna-decisions` for both OAuth and API-key logins ([#6912](https://github.com/bastani-inc/atomic/pull/6912)).
 
 </Update>
 
