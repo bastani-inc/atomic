@@ -272,13 +272,33 @@ def load_previous_iteration(workspace: Path, notices: list[str] | None = None) -
     return result
 
 
-def creation_mode(path: Path) -> int:
-    """The permissions to create a file standing in for path with: path's own when it exists (the umask can only
-    narrow them), so its contents are never readable by more than path's were; a new file's otherwise."""
+def existing_mode(path: Path) -> int | None:
+    """The permission bits of path when it is an existing regular file, or None otherwise."""
     try:
-        return stat.S_IMODE(os.stat(path).st_mode)
+        info = os.stat(path)
     except OSError:
-        return 0o666
+        return None
+    return stat.S_IMODE(info.st_mode) if stat.S_ISREG(info.st_mode) else None
+
+
+def open_exclusive(path: Path, mode: int | None):
+    """Create a new file exclusively for binary writing.
+
+    When mode is given, the file is created with those permission bits (subject to umask), so a copy
+    or replacement of a restricted file is never readable by more than the original was; otherwise
+    the process's normal new-file permissions apply.
+    """
+    if mode is None:
+        return open(path, "xb")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    handle = os.open(path, flags, mode)
+    try:
+        return os.fdopen(handle, "wb")
+    except BaseException:
+        os.close(handle)
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+        raise
 
 
 class Feedback(NamedTuple):
@@ -345,15 +365,16 @@ def keep_copy(path: Path, raw: bytes) -> str:
         with contextlib.suppress(OSError):
             if not existing.is_symlink() and existing.is_file() and existing.read_bytes() == raw:
                 return existing.name
+    mode = existing_mode(path)
+    copy_mode = 0o600 if mode is None else mode
     stamp = time.strftime("%Y%m%d-%H%M%S")
     for attempt in range(100):
         name = f"{path.name}.corrupt-{stamp}" + (f"-{attempt}" if attempt else "")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
         try:
-            handle = os.open(path.with_name(name), flags, creation_mode(path))
+            copy = open_exclusive(path.with_name(name), copy_mode)
         except FileExistsError:
             continue
-        with os.fdopen(handle, "wb") as copy:
+        with copy:
             copy.write(raw)
         return name
     raise FileExistsError(f"no free name for a copy of {path.name}")
@@ -477,10 +498,10 @@ def write_replacing(path: Path, content: bytes) -> None:
     target = Path(os.path.realpath(path)) if path.is_symlink() else path
     if target.exists() and not os.access(target, os.W_OK):
         raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
-    mode = creation_mode(target)
+    mode = existing_mode(target)
     temporary = target.with_name(f".{target.name}.{secrets.token_hex(4)}.tmp")
     try:
-        handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), mode)
+        file = open_exclusive(temporary, mode)
     except PermissionError:
         if not target.is_file():
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path)) from None
@@ -488,9 +509,9 @@ def write_replacing(path: Path, content: bytes) -> None:
         target.write_bytes(content)
         return
     try:
-        with os.fdopen(handle, "wb") as file:
+        with file:
             file.write(content)
-        if target.exists():
+        if mode is not None:
             # Exactly the old file's permissions, which the umask may have narrowed at creation.
             os.chmod(temporary, mode)
         for attempt in range(20):
@@ -503,11 +524,9 @@ def write_replacing(path: Path, content: bytes) -> None:
                 # On Windows a program that has the file open, as Python and Node open files there, lets it be
                 # written but not replaced: it is written in place, as before.
                 if target.is_file():
-                    try:
+                    with contextlib.suppress(PermissionError):
                         target.write_bytes(content)
                         break
-                    except PermissionError:
-                        pass
                 # Or something holds it for a moment, such as a scanner.
                 if attempt == 19:
                     raise

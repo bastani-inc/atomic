@@ -36,6 +36,7 @@ The script supports two directory layouts:
 
 import argparse
 import codecs
+import contextlib
 import io
 import json
 import math
@@ -147,12 +148,10 @@ def load_run_results(benchmark_dir: Path) -> dict:
                 result["time_seconds"] = timing.get("total_duration_seconds", 0.0)
                 timing_file = run_dir / "timing.json"
                 if result["time_seconds"] == 0.0 and timing_file.exists():
-                    try:
+                    with contextlib.suppress(json.JSONDecodeError):
                         timing_data = read_json(timing_file)
                         result["time_seconds"] = timing_data.get("total_duration_seconds", 0.0)
                         result["tokens"] = timing_data.get("total_tokens", 0)
-                    except json.JSONDecodeError:
-                        pass
 
                 # Extract metrics if available
                 metrics = grading.get("execution_metrics", {})

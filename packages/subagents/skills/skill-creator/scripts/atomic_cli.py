@@ -20,6 +20,7 @@ scripts' console reach only the scripts, which then end the job.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
@@ -282,10 +283,9 @@ class AtomicProcess:
 
     def _read(self) -> None:
         try:
-            for line in iter(self.process.stdout.readline, b""):
-                self._lines.put(line)
-        except (OSError, ValueError):
-            pass
+            with contextlib.suppress(OSError, ValueError):
+                for line in iter(self.process.stdout.readline, b""):
+                    self._lines.put(line)
         finally:
             self._lines.put(None)
 
@@ -373,10 +373,8 @@ class AtomicProcess:
                     # Still blocked on a pipe that something else keeps open: closing the stream
                     # would wait for that thread. The thread ends once the pipe does.
                     continue
-                try:
+                with contextlib.suppress(OSError):
                     stream.close()
-                except OSError:
-                    pass
             self._stderr.close()
             if self._job is not None:
                 self._job.close()
@@ -502,10 +500,8 @@ def _end_orphans(only_when_idle: bool = False) -> None:
                 os.kill(pid, signal.SIGCONT)
                 os.kill(pid, signal.SIGKILL)
             for pid in orphans:
-                try:
+                with contextlib.suppress(ChildProcessError):
                     os.waitpid(pid, 0)
-                except ChildProcessError:
-                    pass
 
 
 def _adopt_orphans() -> None:
@@ -528,8 +524,9 @@ class _WindowsJob:
     """A job object that ends every process in it when it is terminated or its last handle closes."""
 
     def __init__(self) -> None:
-        import ctypes
-        from ctypes import wintypes
+        import ctypes.wintypes
+
+        wintypes = ctypes.wintypes
 
         class IoCounters(ctypes.Structure):
             _fields_ = [
@@ -672,7 +669,7 @@ class _WindowsJob:
 
 _stop_signal: int | None = None
 _finished = threading.Event()
-_console_handler = None
+_console_handlers: list[object] = []
 
 
 def _on_stop_signal(signum: int, _frame: object) -> None:
@@ -712,10 +709,9 @@ def _install_console_handler(handled: set[int]) -> None:
     like closing the console when they reach it, but Windows does not send them to a console handler
     in a process that has loaded user32.dll, as these scripts have.
     """
-    import ctypes
-    from ctypes import wintypes
+    import ctypes.wintypes
 
-    global _console_handler
+    wintypes = ctypes.wintypes
     # CTRL_C_EVENT and CTRL_BREAK_EVENT, unless their signals were left ignored.
     interrupts = {event: signum for event, signum in ((0, signal.SIGINT), (1, signal.SIGBREAK)) if signum in handled}
     close_events = {2, 5, 6}  # CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT
@@ -733,8 +729,9 @@ def _install_console_handler(handled: set[int]) -> None:
         # console-interrupt status once the cleanup is done, before Windows ends it with another.
         _finished.wait(4)
         os._exit(WINDOWS_INTERRUPTED_STATUS)
+        return True
 
-    _console_handler = handler
+    _console_handlers.append(handler)
     ctypes.WinDLL("kernel32").SetConsoleCtrlHandler(handler, True)
 
 

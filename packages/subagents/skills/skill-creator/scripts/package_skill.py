@@ -47,22 +47,35 @@ def should_exclude(rel_path: Path) -> bool:
     return any(fnmatch.fnmatch(name, pat) for pat in EXCLUDE_GLOBS)
 
 
-def creation_mode(target: Path) -> int:
-    """The permissions to create a file standing in for target with: target's own when it exists (the umask can
-    only narrow them), so its contents are never readable by more than target's were; a new file's otherwise."""
+def existing_mode(target: Path) -> int | None:
+    """The permission bits of target when it is an existing regular file, or None otherwise."""
     try:
-        return stat.S_IMODE(os.stat(target).st_mode)
+        info = os.stat(target)
     except OSError:
-        return 0o666
+        return None
+    return stat.S_IMODE(info.st_mode) if stat.S_ISREG(info.st_mode) else None
 
 
-def create_temporary(target: Path) -> tuple[Path, int]:
-    """A new, empty file next to target, open for writing, with the permissions creation_mode gives."""
+def create_temporary(target: Path, mode: int | None):
+    """A new, empty file next to target, open for binary writing.
+
+    When mode is given, the file is created with those permission bits (subject to umask), so a
+    replacement of a restricted file is never readable by more than the original was; otherwise
+    the process's normal new-file permissions apply.
+    """
     for _ in range(100):
         path = target.with_name(f".{target.name}.{secrets.token_hex(4)}.tmp")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
         try:
-            return path, os.open(path, flags, creation_mode(target))
+            if mode is None:
+                return path, open(path, "xb")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+            handle = os.open(path, flags, mode)
+            try:
+                return path, os.fdopen(handle, "wb")
+            except BaseException:
+                os.close(handle)
+                remove_file(path)
+                raise
         except FileExistsError:
             continue
     raise FileExistsError(f"no free temporary name next to {target}")
@@ -150,9 +163,9 @@ def package_skill(skill_path, output_dir=None):
         if target.exists() and not os.access(target, os.W_OK):
             # A file that cannot be written is refused, as before.
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(skill_filename))
+        target_mode = existing_mode(target)
         try:
-            temporary, handle = create_temporary(target)
-            archive = os.fdopen(handle, "wb")
+            temporary, archive = create_temporary(target, target_mode)
         except PermissionError:
             if not target.is_file():
                 raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(skill_filename)) from None
@@ -175,9 +188,9 @@ def package_skill(skill_path, output_dir=None):
                 print(f"  Added: {arcname}")
 
         if temporary is not None:
-            if target.exists():
+            if target_mode is not None:
                 # A .skill file it replaces keeps exactly its permissions, as when it was written over before.
-                os.chmod(temporary, creation_mode(target))
+                os.chmod(temporary, target_mode)
             # Removed below when it was copied in place rather than renamed.
             replace(temporary, target)
         print(f"\n✅ Successfully packaged skill to: {skill_filename}")

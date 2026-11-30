@@ -187,9 +187,13 @@ scripts/modern-screenshot.umd.js
 const impeccableExecutables = new Set(["scripts/impeccable"]);
 // Atomic adds provenance to SKILL.md, removes references to the retired editor
 // from the listed guides and live overlay, defaults both launchers to no
-// telemetry or update checks, and keeps live IDs on a CSPRNG and helper scripts
-// on the serving origin. Pin these reviewed files separately from the upstream
-// bytes so future syncs cannot silently drop a patch or introduce other drift.
+// telemetry or update checks, keeps live IDs on a CSPRNG and helper scripts on
+// the serving origin, and applies CodeQL fixes to live-browser.js (same-window
+// origin verification on detect postMessage events, sequence-guarded variant
+// selection cleanup, canvas save/restore color parsing, and removal of
+// overwritten/unused code). Pin these reviewed files separately from the
+// upstream bytes so future syncs cannot silently drop a patch or introduce
+// other drift.
 const impeccableAdaptedPaths = new Set([
 	"SKILL.md",
 	"reference/animate.md",
@@ -476,7 +480,7 @@ describe("synced upstream skill trees", () => {
 		// unadapted snapshot comes directly from the tagged upstream tree.
 		for (const [adapted, expected] of [
 			[false, "904ea97a7a99b0d9a69e91822e6bd96853806897fb09546d1acac18dd1533ce4"],
-			[true, "58d57afc734920a5a1760b5ea210fed444802da6e032a25d7ce7f3cde79c6056"],
+			[true, "6812214bcaf85c61a399536b000d3fd5e147fa2d16df99b2dddfe711ce255390"],
 		] as const) {
 			const manifest = impeccableTree
 				.filter((path) => impeccableAdaptedPaths.has(path) === adapted)
@@ -938,6 +942,151 @@ describe("synced upstream skill trees", () => {
 			"http://localhost:8400/detect.js",
 		);
 		assert.equal(detectUrl(8400, "http://localhost:3000/bundle.js", ["http://localhost:3000/bundle.js"]), null);
+	});
+
+	test("verifies same-window origin on live overlay detect postMessage events", () => {
+		const live = readFileSync(join(subagentSkills, "impeccable/scripts/live-browser.js"), "utf8");
+		const detectStart = live.indexOf("  function onDetectMessage(e) {");
+		const detectEnd = live.indexOf("\n  }\n", detectStart);
+		assert.ok(detectStart !== -1 && detectEnd !== -1, "the live overlay lost onDetectMessage");
+		const detectSource = `${live.slice(detectStart, detectEnd + 4)}\nonDetectMessage(event);`;
+
+		type DetectMessageData =
+			| { readonly source: "impeccable-ready" }
+			| { readonly source: "impeccable-results"; readonly scanId: string; readonly count: number };
+
+		interface DetectMessageScenario {
+			readonly windowOrigin: string;
+			readonly locationOrigin?: string;
+			readonly eventOrigin: string;
+			readonly sameWindow: boolean;
+			readonly data: DetectMessageData;
+		}
+
+		const runDetectMessage = (scenario: DetectMessageScenario) => {
+			const win = {
+				origin: scenario.windowOrigin,
+				location: { origin: scenario.locationOrigin ?? scenario.windowOrigin },
+			};
+			const foreignWindow = { origin: scenario.eventOrigin };
+			const ctx = {
+				window: win,
+				event: {
+					source: scenario.sameWindow ? win : foreignWindow,
+					origin: scenario.eventOrigin,
+					data: scenario.data,
+				},
+				detectReady: false,
+				detectPendingScan: true,
+				detectActive: true,
+				activeDetectScanId: "1",
+				pendingDetectScanId: "1" as string | null,
+				detectCount: -1,
+				DETECT_EMPTY_MESSAGE: "empty",
+				scans: 0,
+				toasts: 0,
+				barUpdates: 0,
+				requestDetectScan: () => {
+					ctx.scans += 1;
+				},
+				showToast: () => {
+					ctx.toasts += 1;
+				},
+				updateGlobalBarState: () => {
+					ctx.barUpdates += 1;
+				},
+			};
+			runInNewContext(detectSource, ctx);
+			return ctx;
+		};
+
+		const acceptedReady = runDetectMessage({
+			windowOrigin: "http://localhost:3000",
+			eventOrigin: "http://localhost:3000",
+			sameWindow: true,
+			data: { source: "impeccable-ready" },
+		});
+		assert.equal(acceptedReady.detectReady, true);
+		assert.equal(acceptedReady.scans, 1);
+
+		const acceptedOpaqueFileResults = runDetectMessage({
+			windowOrigin: "null",
+			locationOrigin: "file://",
+			eventOrigin: "null",
+			sameWindow: true,
+			data: { source: "impeccable-results", scanId: "1", count: 0 },
+		});
+		assert.equal(acceptedOpaqueFileResults.detectCount, 0);
+		assert.equal(acceptedOpaqueFileResults.pendingDetectScanId, null);
+		assert.equal(acceptedOpaqueFileResults.toasts, 1);
+		assert.equal(acceptedOpaqueFileResults.barUpdates, 1);
+
+		const crossOrigin = runDetectMessage({
+			windowOrigin: "http://localhost:3000",
+			eventOrigin: "https://evil.example",
+			sameWindow: true,
+			data: { source: "impeccable-ready" },
+		});
+		assert.equal(crossOrigin.detectReady, false);
+		assert.equal(crossOrigin.scans, 0);
+
+		const foreignOpaque = runDetectMessage({
+			windowOrigin: "null",
+			eventOrigin: "null",
+			sameWindow: false,
+			data: { source: "impeccable-results", scanId: "1", count: 0 },
+		});
+		assert.equal(foreignOpaque.detectCount, -1);
+		assert.equal(foreignOpaque.toasts, 0);
+		assert.equal(foreignOpaque.barUpdates, 0);
+	});
+
+	test("resets cached canvas fillStyle via save and restore when parsing CSS colors", () => {
+		const live = readFileSync(join(subagentSkills, "impeccable/scripts/live-browser.js"), "utf8");
+		const colorStart = live.indexOf("  let colorParseCtx = null;");
+		const colorEnd = live.indexOf("\n  }\n", colorStart);
+		assert.ok(colorStart !== -1 && colorEnd !== -1, "the live overlay lost cssColorToRgb01");
+		const validColors: Record<string, [number, number, number, number]> = {
+			"#000000": [0, 0, 0, 255],
+			"#ff0000": [255, 0, 0, 255],
+		};
+		let currentFill = "#000000";
+		const stack: string[] = [];
+		let pixel: [number, number, number, number] = [0, 0, 0, 0];
+		const mockCtx = {
+			get fillStyle() {
+				return currentFill;
+			},
+			set fillStyle(value: string) {
+				if (value in validColors) currentFill = value;
+			},
+			save() {
+				stack.push(currentFill);
+			},
+			restore() {
+				currentFill = stack.pop() ?? "#000000";
+			},
+			clearRect() {
+				pixel = [0, 0, 0, 0];
+			},
+			fillRect() {
+				pixel = validColors[currentFill] ?? [0, 0, 0, 255];
+			},
+			getImageData() {
+				return { data: pixel };
+			},
+		};
+		const parsed = JSON.parse(
+			runInNewContext(
+				`${live.slice(colorStart, colorEnd + 4)}\nJSON.stringify([cssColorToRgb01('#ff0000'), cssColorToRgb01('not-a-color')]);`,
+				{ document: { createElement: () => ({ getContext: () => mockCtx }) } },
+			) as string,
+		);
+		assert.deepEqual(parsed, [
+			[1, 0, 0],
+			[0, 0, 0],
+		]);
+		assert.equal(stack.length, 0);
 	});
 
 	test("keeps the vendored Impeccable launchers offline by default", () => {

@@ -253,6 +253,7 @@
   const handledRuntimeWrapperReloadSessions = new Set();
   let variantSelectionInFlight = false;
   let variantSelectionPromise = null;
+  let variantSelectionSeq = 0;
   let recoveringEmptyCycling = false;
   let hasProjectContext = false;
   let selectedAction = 'impeccable';
@@ -337,7 +338,6 @@
     makeFrozenAnchor,
     hasFrameworkHmrOwnership,
     id8,
-    cssId,
     liveUiRoot,
     uiAppend,
     uiAppendToPage,
@@ -1187,7 +1187,6 @@
       position: 'fixed', zIndex: Z.bar,
       display: 'none', opacity: '0',
       transform: 'translateY(6px)',
-      transition: 'opacity 0.25s ' + EASE + ', transform 0.3s ' + EASE,
       background: BP.surface,
       border: '1px solid ' + BP.border,
       borderRadius: '8px',
@@ -1318,7 +1317,6 @@
   const CONFIGURE_SELECTION_PILL_PAD = '1px 4px';
   const CONFIGURE_ROW_FONT_SIZE = '12px';
   const CONFIGURE_ROW_TRACK_H = '18px';
-  const CONFIGURE_PILL_PAD_Y = '3px';
   const CONFIGURE_BAR_SURFACE = 'oklch(15% 0.008 95)';
   const CONFIGURE_PILL_TEXT = 'oklch(94% 0.02 82)';
   const ICON_CONFIGURE_SUBMIT =
@@ -1418,24 +1416,6 @@
     };
   }
 
-  function configureModifierPillStyle(extra = {}) {
-    const P = configureBarPalette();
-    return {
-      display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-      gap: '2px', height: 'auto', minHeight: CONFIGURE_ROW_TRACK_H,
-      padding: CONFIGURE_PILL_PAD_Y + ' 8px', flexShrink: '0',
-      boxSizing: 'border-box',
-      border: '1px solid transparent',
-      borderRadius: CONFIGURE_PILL_RADIUS,
-      background: 'transparent',
-      color: P.textDim, cursor: 'pointer',
-      transition: 'background 0.15s ease, color 0.15s ease, border-color 0.15s ease',
-      whiteSpace: 'nowrap',
-      ...configureRowTextMetrics(),
-      ...extra,
-    };
-  }
-
   function configureInlineControlStyle(extra = {}) {
     const P = configureBarPalette();
     return {
@@ -1462,21 +1442,6 @@
     btn.addEventListener('mouseleave', () => {
       if (controlsLocked) return;
       btn.style.color = configureBarPalette().textDim;
-    });
-  }
-
-  function bindConfigureModifierPillHover(btn, controlsLocked) {
-    btn.addEventListener('mouseenter', () => {
-      if (controlsLocked) return;
-      const P = configureBarPalette();
-      btn.style.color = P.text;
-      btn.style.background = P.toggleActive;
-    });
-    btn.addEventListener('mouseleave', () => {
-      if (controlsLocked) return;
-      const P = configureBarPalette();
-      btn.style.color = P.textDim;
-      btn.style.background = 'transparent';
     });
   }
 
@@ -6877,6 +6842,7 @@
     if (next === visibleVariant) return;
 
     const previous = visibleVariant;
+    const selectionSeq = ++variantSelectionSeq;
     variantSelectionInFlight = true;
     const selectionPromise = (async () => {
       visibleVariant = next;
@@ -6900,7 +6866,7 @@
     try {
       await selectionPromise;
     } finally {
-      if (variantSelectionPromise === selectionPromise) variantSelectionPromise = null;
+      if (variantSelectionSeq === selectionSeq) variantSelectionPromise = null;
       variantSelectionInFlight = false;
     }
   }
@@ -7204,7 +7170,6 @@
 
     const reanchor = (why) => {
       if (scrollLockRaf != null) { cancelAnimationFrame(scrollLockRaf); scrollLockRaf = null; }
-      const prevTarget = scrollLockTargetY;
       scrollLockTargetY = window.scrollY;
       scrollLockAnchorTop = resolveScrollLockAnchorTop();
       writeScrollY(scrollLockTargetY);
@@ -9230,15 +9195,18 @@ void main() {
     if (!colorParseCtx) {
       colorParseCtx = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
     }
-    // Clear first: the ctx is cached across calls, so a semi-transparent color
-    // would otherwise blend (source-over) with the previous call's leftover
-    // pixel, making the result depend on call history.
-    colorParseCtx.clearRect(0, 0, 1, 1);
-    colorParseCtx.fillStyle = '#000'; // invalid input leaves this default
-    colorParseCtx.fillStyle = str;
-    colorParseCtx.fillRect(0, 0, 1, 1);
-    const d = colorParseCtx.getImageData(0, 0, 1, 1).data;
-    return [d[0] / 255, d[1] / 255, d[2] / 255];
+    // Clear and restore drawing state across calls so a semi-transparent color
+    // cannot blend with a leftover pixel and an invalid color stays at '#000'.
+    colorParseCtx.save();
+    try {
+      colorParseCtx.clearRect(0, 0, 1, 1);
+      colorParseCtx.fillStyle = str;
+      colorParseCtx.fillRect(0, 0, 1, 1);
+      const d = colorParseCtx.getImageData(0, 0, 1, 1).data;
+      return [d[0] / 255, d[1] / 255, d[2] / 255];
+    } finally {
+      colorParseCtx.restore();
+    }
   }
   function resolvePaperRgb(el) {
     let node = el;
@@ -10633,14 +10601,6 @@ void main() {
     try {
       localStorage.setItem(INTERACTION_PREFS_KEY, JSON.stringify({ pickActive, insertActive }));
     } catch { /* ignore */ }
-  }
-
-  function loadPickPref() {
-    return loadInteractionPrefs().pickActive;
-  }
-
-  function savePickPref() {
-    saveInteractionPrefs();
   }
 
   let pickActive = loadInteractionPrefs().pickActive;
@@ -12619,6 +12579,7 @@ void main() {
   }
 
   function onDetectMessage(e) {
+    if (e.source !== window || e.origin !== window.origin) return;
     if (!e.data || typeof e.data.source !== 'string') return;
     // Detection script is loaded and ready
     if (e.data.source === 'impeccable-ready') {
@@ -12633,7 +12594,7 @@ void main() {
       if (!detectActive) return;
       if (activeDetectScanId && e.data.scanId !== activeDetectScanId) return;
       detectCount = e.data.count || 0;
-      if (detectActive && pendingDetectScanId && detectCount === 0) {
+      if (pendingDetectScanId && detectCount === 0) {
         showToast(DETECT_EMPTY_MESSAGE, 3200);
       }
       pendingDetectScanId = null;
@@ -13854,10 +13815,6 @@ void main() {
     const probe = String(url).replace(/[\u0000-\u0020\u007f]/g, '');
     const scheme = probe.match(/^([a-z][a-z0-9+.-]*):/i);
     return !scheme || ['http', 'https', 'mailto'].includes(scheme[1].toLowerCase());
-  }
-
-  function highlightBold(text) {
-    return inlineMd(text);
   }
 
   function escapeHtml(s) {

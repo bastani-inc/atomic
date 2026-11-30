@@ -6,7 +6,6 @@ Quick validation script for skills - minimal version
 import codecs
 import io
 import sys
-import os
 import re
 import yaml
 from pathlib import Path
