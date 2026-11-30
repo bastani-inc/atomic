@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
-import { startOAuthCallbackServer } from "../src/auth/oauth/callback-server.ts";
+import { startOAuthCallbackServer, waitForCallbackOrManualInput } from "../src/auth/oauth/callback-server.ts";
 
 const options = { providerName: "Test", host: "127.0.0.1", port: 0, path: "/callback", state: "expected" };
 
@@ -95,4 +95,51 @@ test("shared OAuth callback rejects an already-cancelled login before binding", 
 		startOAuthCallbackServer({ ...options, signal: controller.signal, complete: async (code) => code }),
 		/Login cancelled/,
 	);
+});
+
+test("waitForCallbackOrManualInput propagates manual prompt rejection when no callback server is running", async () => {
+	let rejectPrompt!: (error: Error) => void;
+	const interaction = {
+		signal: new AbortController().signal,
+		notify: () => {},
+		prompt: () =>
+			new Promise<string>((_resolve, reject) => {
+				rejectPrompt = reject;
+			}),
+	};
+	const pending = waitForCallbackOrManualInput(interaction, undefined, {
+		message: "Paste code",
+		placeholder: "code",
+	});
+	await Promise.resolve();
+	rejectPrompt(new Error("prompt cancelled"));
+	await assert.rejects(pending, /prompt cancelled/);
+});
+
+test("waitForCallbackOrManualInput returns manual input and cancels callback server", async () => {
+	let cancelled = false;
+	let resolveWait!: (value: string | undefined) => void;
+	const callback = {
+		redirectUri: "http://127.0.0.1/callback",
+		wait: () =>
+			new Promise<string | undefined>((resolve) => {
+				resolveWait = resolve;
+			}),
+		cancel: () => {
+			cancelled = true;
+			resolveWait(undefined);
+		},
+		close: () => {},
+	};
+	const interaction = {
+		signal: new AbortController().signal,
+		notify: () => {},
+		prompt: async () => "pasted-code",
+	};
+	const result = await waitForCallbackOrManualInput(interaction, callback, {
+		message: "Paste code",
+		placeholder: "code",
+	});
+	assert.equal(cancelled, true);
+	assert.deepEqual(result, { type: "manual", input: "pasted-code" });
 });

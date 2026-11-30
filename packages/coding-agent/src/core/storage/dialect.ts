@@ -365,17 +365,16 @@ const POSTGRES_IDENTIFIER_HASH_DIGITS = 16;
 /** Hex digits of the 32-bit hash earlier builds ended a shortened identifier with, which an upgrade drops (#5219). */
 const LEGACY_POSTGRES_IDENTIFIER_HASH_DIGITS = 8;
 
-const FNV_OFFSET = 0xcbf29ce484222325n;
-const FNV_PRIME = 0x100000001b3n;
-const U64 = (1n << 64n) - 1n;
-
 /**
  * 64-bit FNV-1a of `name`'s characters: computed in plain JavaScript so storage modules stay free of runtime-specific
  * imports. Names are ASCII, written in store code.
  */
 function fnv1a64(name: string): bigint {
-	let hash = FNV_OFFSET;
-	for (let index = 0; index < name.length; index++) hash = ((hash ^ BigInt(name.charCodeAt(index))) * FNV_PRIME) & U64;
+	const fnvOffset = 0xcbf29ce484222325n;
+	const fnvPrime = 0x100000001b3n;
+	const u64 = (1n << 64n) - 1n;
+	let hash = fnvOffset;
+	for (let index = 0; index < name.length; index++) hash = ((hash ^ BigInt(name.charCodeAt(index))) * fnvPrime) & u64;
 	return hash;
 }
 

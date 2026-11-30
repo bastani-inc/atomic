@@ -135,20 +135,21 @@ export async function waitForCallbackOrManualInput<T>(
 		.prompt({ type: "manual_code", ...prompt, signal: manualAbort.signal })
 		.then((input) => {
 			callback?.cancel();
-			return input;
+			return { ok: true as const, input };
 		})
 		.catch((error: unknown) => {
-			manualError = error instanceof Error ? error : new Error(String(error));
+			const err = error instanceof Error ? error : new Error(String(error));
+			manualError = err;
 			callback?.cancel();
-			return undefined;
+			return { ok: false as const, error: err };
 		});
 	try {
 		const value = await callback?.wait();
 		if (manualError) throw manualError;
 		if (value !== undefined) return { type: "callback", value };
-		const input = await manual;
-		if (manualError) throw manualError;
-		return { type: "manual", input: input ?? "" };
+		const result = await manual;
+		if (!result.ok) throw result.error;
+		return { type: "manual", input: result.input ?? "" };
 	} finally {
 		manualAbort.abort();
 	}

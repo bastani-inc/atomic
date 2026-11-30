@@ -24,7 +24,8 @@ import { blockRows, type RowRange, rowsFrom, setRendererClickTarget } from "./tr
  * "child.render is not a function".
  */
 function isRenderableComponent(value: unknown): value is Component {
-	return typeof value === "object" && value !== null && typeof (value as { render?: unknown }).render === "function";
+	if (!value || typeof value !== "object") return false;
+	return typeof (value as { render?: unknown }).render === "function";
 }
 
 /**

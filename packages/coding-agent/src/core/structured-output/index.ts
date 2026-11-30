@@ -70,7 +70,7 @@ function jsonSnapshot<T>(value: T): T {
 	const visit = (item: unknown): void => {
 		if (item === null || typeof item === "string" || typeof item === "boolean") return;
 		if (typeof item === "number" && Number.isFinite(item)) return;
-		if (typeof item !== "object" || item === null || seen.has(item))
+		if (typeof item !== "object" || seen.has(item))
 			throw new Error("Structured output inputs must be finite, acyclic JSON data.");
 		if (
 			!Array.isArray(item) &&

@@ -1386,7 +1386,7 @@ export class CallGraphBuilder {
 		if ((symbol.flags & SymbolFlags.Alias) === 0) return symbol;
 		const cached = this.aliasCache.get(symbol.id);
 		if (cached !== undefined) return cached;
-		let resolved = symbol;
+		let resolved: TsSymbol;
 		try {
 			resolved = this.project.checker.getAliasedSymbol(symbol);
 		} catch {

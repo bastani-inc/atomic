@@ -428,6 +428,37 @@ describe("StdinBuffer", () => {
 			assert.deepStrictEqual(emittedSequences, ["\x1b\x1b"]);
 		});
 
+		it("handles ESC+ESC boundary lookahead for all escape introducers and non-introducers", () => {
+			processInput("\x1b\x1bx");
+			assert.deepStrictEqual(emittedSequences, ["\x1b\x1b", "x"]);
+			emittedSequences = [];
+
+			processInput("\x1b\x1bOA");
+			assert.deepStrictEqual(emittedSequences, ["\x1b", "\x1bOA"]);
+			emittedSequences = [];
+
+			processInput("\x1b\x1b]10;rgb:ffff/ffff/ffff\x07");
+			assert.deepStrictEqual(emittedSequences, ["\x1b", "\x1b]10;rgb:ffff/ffff/ffff\x07"]);
+			emittedSequences = [];
+
+			processInput("\x1b\x1bP>|term\x1b\\");
+			assert.deepStrictEqual(emittedSequences, ["\x1b", "\x1bP>|term\x1b\\"]);
+			emittedSequences = [];
+
+			processInput("\x1b\x1b_Gi=1;OK\x1b\\");
+			assert.deepStrictEqual(emittedSequences, ["\x1b", "\x1b_Gi=1;OK\x1b\\"]);
+			assert.strictEqual(buffer.getBuffer(), "");
+		});
+
+		it("keeps a terminal reply ending with a boundary ESC buffered until the next byte distinguishes ST from abort", () => {
+			processInput("\x1b]10;rgb:ffff/ffff/ffff\x1b");
+			assert.deepStrictEqual(emittedSequences, []);
+			assert.strictEqual(buffer.getBuffer(), "\x1b]10;rgb:ffff/ffff/ffff\x1b");
+			processInput("\\");
+			assert.deepStrictEqual(emittedSequences, ["\x1b]10;rgb:ffff/ffff/ffff\x1b\\"]);
+			assert.strictEqual(buffer.getBuffer(), "");
+		});
+
 		it("should handle plain characters mixed with Kitty sequences", () => {
 			// Plain 'a' followed by Kitty release
 			processInput("a\x1b[97;1:3u");

@@ -1,9 +1,14 @@
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.ts";
-import { runMigrations, runMigrationsAsync } from "../src/migrations.ts";
+import {
+	migrateAuthToAuthJson,
+	migrateAuthToAuthJsonAsync,
+	runMigrations,
+	runMigrationsAsync,
+} from "../src/migrations.ts";
 
 const tempDirs: string[] = [];
 
@@ -76,5 +81,51 @@ describe("project-trust gated migrations", () => {
 
 		await withAgentDir(agentDir, () => runMigrationsAsync(projectDir, { projectTrusted: true }));
 		expect(existsSync(join(projectConfigDir, "prompts"))).toBe(true);
+	});
+});
+
+describe("auth.json migration", () => {
+	it("migrates legacy oauth.json and settings.json apiKeys atomically and cleans up legacy files", () => {
+		const agentDir = createTempDir();
+		writeFileSync(join(agentDir, "oauth.json"), JSON.stringify({ anthropic: { access: "tok" } }));
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({ theme: "dark", apiKeys: { openai: "sk-test", anthropic: "ignored-duplicate" } }),
+		);
+
+		const providers = withAgentDir(agentDir, () => migrateAuthToAuthJson());
+
+		expect(providers).toEqual(["anthropic", "openai"]);
+		expect(JSON.parse(readFileSync(join(agentDir, "auth.json"), "utf-8"))).toEqual({
+			anthropic: { type: "oauth", access: "tok" },
+			openai: { type: "api_key", key: "sk-test" },
+		});
+		expect(existsSync(join(agentDir, "oauth.json"))).toBe(false);
+		expect(existsSync(join(agentDir, "oauth.json.migrated"))).toBe(true);
+		expect(JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8"))).toEqual({ theme: "dark" });
+	});
+
+	it("leaves oauth.json and settings.json untouched when auth.json already exists (sync and async)", async () => {
+		for (const run of [
+			(dir: string) => Promise.resolve(withAgentDir(dir, () => migrateAuthToAuthJson())),
+			(dir: string) => withAgentDir(dir, () => migrateAuthToAuthJsonAsync()),
+		]) {
+			const agentDir = createTempDir();
+			writeFileSync(join(agentDir, "auth.json"), JSON.stringify({ existing: { type: "api_key", key: "keep" } }));
+			writeFileSync(join(agentDir, "oauth.json"), JSON.stringify({ anthropic: { access: "tok" } }));
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ apiKeys: { openai: "sk-test" } }));
+
+			const providers = await run(agentDir);
+
+			expect(providers).toEqual([]);
+			expect(JSON.parse(readFileSync(join(agentDir, "auth.json"), "utf-8"))).toEqual({
+				existing: { type: "api_key", key: "keep" },
+			});
+			expect(existsSync(join(agentDir, "oauth.json"))).toBe(true);
+			expect(existsSync(join(agentDir, "oauth.json.migrated"))).toBe(false);
+			expect(JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8"))).toEqual({
+				apiKeys: { openai: "sk-test" },
+			});
+		}
 	});
 });

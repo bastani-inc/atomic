@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { BigIntStats } from "node:fs";
-import { appendFile, mkdir, open, readFile, stat } from "node:fs/promises";
+import { appendFile, mkdir, open, readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import {
 	type AgentSession,
@@ -2130,22 +2130,23 @@ function createEventLog(pathValue: string): EventLog {
 	let stopped = false;
 	let draining: Promise<void> | undefined;
 	const write = async (lines: readonly string[]): Promise<void> => {
-		let size = 0;
-		try {
-			size = (await stat(pathValue)).size;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-		}
-		let chunk = "";
-		for (const line of lines) {
-			const bytes = Buffer.byteLength(line, "utf8");
-			if (size + bytes > DEFAULT_MAX_JSONL_BYTES) continue;
-			size += bytes;
-			chunk += line;
-		}
-		if (!chunk) return;
+		if (!lines.some((line) => Buffer.byteLength(line, "utf8") <= DEFAULT_MAX_JSONL_BYTES)) return;
 		await mkdir(dirname(pathValue), { recursive: true });
-		await appendFile(pathValue, chunk, "utf8");
+		const handle = await open(pathValue, "a");
+		try {
+			let size = (await handle.stat()).size;
+			let chunk = "";
+			for (const line of lines) {
+				const bytes = Buffer.byteLength(line, "utf8");
+				if (size + bytes > DEFAULT_MAX_JSONL_BYTES) continue;
+				size += bytes;
+				chunk += line;
+			}
+			if (!chunk) return;
+			await handle.writeFile(chunk, "utf8");
+		} finally {
+			await handle.close();
+		}
 	};
 	const drain = async (): Promise<void> => {
 		while (pending.length > 0 && !stopped) {
@@ -2679,14 +2680,14 @@ export class SubagentControlRuntime {
 			let startScopedModels: CreateAgentSessionOptions["scopedModels"];
 			const prepareChildSession = async () => {
 				const specAllowedModels = admitted.spec.allowedModels;
-				const specScopeGate: CreateAgentSessionOptions["isFallbackModelAllowed"] =
+				const specScopeGate =
 					specAllowedModels === undefined
 						? undefined
-						: (model) => isModelCandidateAllowed(`${model.provider}/${model.id}`, specAllowedModels);
+						: (model: Model<Api>) => isModelCandidateAllowed(`${model.provider}/${model.id}`, specAllowedModels);
 				const specGate = admitted.spec.isFallbackModelAllowed;
 				const composedSpecGate: CreateAgentSessionOptions["isFallbackModelAllowed"] =
 					specGate && specScopeGate
-						? (model, effort) => specGate(model, effort) && specScopeGate(model, effort)
+						? (model, effort) => specGate(model, effort) && specScopeGate(model)
 						: (specGate ?? specScopeGate);
 				const childOptions: CreateAgentSessionOptions = {
 					cwd: admitted.policy.cwd,
