@@ -6,6 +6,7 @@
 //! the same promise as the SQLite store on every runtime: what is acknowledged has reached the drive.
 
 use napi_derive::napi;
+#[cfg(unix)]
 use std::io;
 
 /// Syncs the file open at descriptor `fd` with `fsync(2)`, on a worker thread. The caller keeps `fd` open until the

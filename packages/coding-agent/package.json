@@ -127,7 +127,7 @@
     "@bastani/atomic-telemetry": "0.0.0",
     "@silvia-odwyer/photon-node": "0.3.4",
     "chalk": "6.0.0",
-    "glob": "14.0.6",
+    "glob": "15.0.0",
     "highlight.js": "10.7.3",
     "jiti": "2.7.0",
     "mupdf": "1.28.6",
@@ -171,7 +171,7 @@
     "stream-json": "3.9.0",
     "turndown": "7.2.5",
     "typescript": "7.0.2",
-    "unpdf": "1.8.1",
+    "unpdf": "2.2.3",
     "vitest": "4.1.12",
     "yaml": "2.9.0"
   },
