@@ -215,6 +215,10 @@ export const SPILL_DIRECTORY_RETRY_MS = 60_000;
  */
 class SpillDirectory {
 	private current: Promise<SessionHistoryDirectory | undefined> | undefined;
+	/** The directory `current` created, once it has. */
+	private created: SessionHistoryDirectory | undefined;
+	/** Settles once the last handle has closed: a release still waiting for the directory then goes without it. */
+	private closed = Promise.withResolvers<undefined>();
 	/** When the directory could not be created, while it is not. */
 	private refusedAt: number | undefined;
 	private files = 0;
@@ -228,30 +232,41 @@ class SpillDirectory {
 	}
 
 	attach(): void {
+		if (this.handles === 0) this.closed = Promise.withResolvers();
 		this.handles += 1;
 	}
 
 	/** One handle closed; whether it was the last. */
 	detach(): boolean {
 		this.handles -= 1;
-		return this.handles === 0;
+		if (this.handles > 0) return false;
+		this.closed.resolve(undefined);
+		return true;
 	}
 
-	/** The directory, created on first use; undefined, and recorded, while it could not be created. */
+	/** The directory, created on first use; undefined, and recorded, while it could not be created, and once closed. */
 	directory(): Promise<SessionHistoryDirectory | undefined> {
+		if (this.handles === 0) return Promise.resolve(undefined);
 		if (
 			this.current === undefined ||
 			(this.refusedAt !== undefined && Date.now() - this.refusedAt >= SPILL_DIRECTORY_RETRY_MS)
 		) {
 			this.refusedAt = undefined;
-			this.current = this.historyFiles.createDirectory().then((created) => {
-				if (!(created instanceof SessionSpillError)) return created;
-				this.refusedAt = Date.now();
-				this.record(created.code, created);
-				return undefined;
-			});
+			this.created = undefined;
+			const creating: Promise<SessionHistoryDirectory | undefined> = this.historyFiles
+				.createDirectory()
+				.then((created) => {
+					if (created instanceof SessionSpillError) {
+						this.refusedAt = Date.now();
+						this.record(created.code, created);
+						return undefined;
+					}
+					if (this.current === creating) this.created = created;
+					return created;
+				});
+			this.current = creating;
 		}
-		return this.current;
+		return Promise.race([this.closed.promise, this.current]);
 	}
 
 	nextFile(): number {
@@ -259,16 +274,26 @@ class SpillDirectory {
 		return this.files;
 	}
 
-	/** Removes the directory and every file in it, once the last handle has closed. */
+	/**
+	 * Removes the directory and every file in it, once the last handle has closed. One still being created, which can
+	 * take long on Windows, is removed once it is.
+	 */
 	async remove(): Promise<void> {
-		const current = await this.current;
+		const current = this.current;
+		const created = this.created;
 		this.current = undefined;
+		this.created = undefined;
 		this.refusedAt = undefined;
 		if (current === undefined) return;
-		await current
+		if (created === undefined) void current.then((late) => late && this.removeDirectory(late));
+		else await this.removeDirectory(created);
+	}
+
+	private removeDirectory(directory: SessionHistoryDirectory): Promise<void> {
+		return directory
 			.remove()
 			.catch((cause: Error) =>
-				this.degraded("spill-cleanup-failed", { directory: current.path, errno: getErrnoCode(cause) }, cause),
+				this.degraded("spill-cleanup-failed", { directory: directory.path, errno: getErrnoCode(cause) }, cause),
 			);
 	}
 
@@ -1515,7 +1540,7 @@ export class MemorySessionStore implements SessionStore {
 	 * release writes what was appended since after the history its file holds. Does nothing for a session this store
 	 * does not hold, on a closed store or one without history files, or when nothing was appended since the last
 	 * release. A write that fails does not reject: the history stays in memory and the failure is recorded in
-	 * {@link spillDegradation}.
+	 * {@link spillDegradation}. Reads, writes and a close never wait while a first release creates the directory.
 	 */
 	async releaseSession(sessionId: string): Promise<void> {
 		const spill = this.spill;
@@ -1523,6 +1548,10 @@ export class MemorySessionStore implements SessionStore {
 		validateSessionText("sessionId", sessionId);
 		const record = this.records.get(sessionId);
 		if (record === undefined) return;
+		if (record.directory === undefined && (record.entries.length > 0 || !!record.chat?.size)) {
+			const directory = await spill.directory();
+			if (directory === undefined || this.closed || this.records.get(sessionId) !== record) return;
+		}
 		const spilling: Promise<void> = settled(record.spilling)
 			.then(() => {
 				const entries = this.spillEntries(sessionId, record, spill);

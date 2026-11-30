@@ -38,6 +38,11 @@ vi.mock("node:os", async (original) => {
 	return { ...actual, hostname: vi.fn(actual.hostname) };
 });
 
+/** What a mocked lookup's `execFile` returns: a process that has ended, as its callback already ran. */
+function endedProbe(): childProcess.ChildProcess {
+	return { unref() {}, stdout: null, stderr: null } as unknown as childProcess.ChildProcess;
+}
+
 const root = useTemporaryAgentDir();
 let exitListeners = process.listeners("exit");
 beforeEach(() => {
@@ -215,7 +220,7 @@ test("macOS lstart fixtures keep live owners, remove reused PIDs, and preserve u
 				? { stdout: "{ sec = 1730000000, usec = 123456 } Sun Oct 27 03:33:20 2024" }
 				: (responses.get(Number(argv.at(-1))) ?? { stdout: samples[0] as string });
 		callback("code" in response ? Object.assign(new Error("ps failed"), response) : null, response.stdout, "");
-		return {} as childProcess.ChildProcess;
+		return endedProbe();
 	});
 	try {
 		vi.resetModules();
@@ -290,7 +295,7 @@ test("Windows boot and PowerShell process start lookups preserve uncertainty and
 					? Object.assign(new Error("missing"), { code: "ENOENT" })
 					: null;
 		callback(error, stdout, "");
-		return {} as childProcess.ChildProcess;
+		return endedProbe();
 	});
 	try {
 		vi.resetModules();
@@ -417,7 +422,7 @@ test.each(
 		vi.mocked(childProcess.execFile).mockImplementation((...args: unknown[]) => {
 			const callback = args.at(-1) as (error: unknown, stdout: string, stderr: string) => void;
 			callback(code === undefined ? null : Object.assign(new Error("boot failed"), { code }), stdout, "");
-			return {} as childProcess.ChildProcess;
+			return endedProbe();
 		});
 		try {
 			vi.resetModules();
@@ -446,7 +451,7 @@ test.each(["darwin", "win32"])("%s boot identities keep files from an earlier bo
 		const callback = args.at(-1) as (error: unknown, stdout: string, stderr: string) => void;
 		const isBoot = args[0] === "sysctl" || argv.at(-1)?.includes("Win32_OperatingSystem");
 		callback(null, isBoot ? boot : value === "darwin" ? (psFixtures.samples[0]?.stdout as string) : "1000", "");
-		return {} as childProcess.ChildProcess;
+		return endedProbe();
 	});
 	try {
 		vi.resetModules();
@@ -497,7 +502,7 @@ test.each([
 					? (psFixtures.samples[0]?.stdout ?? "")
 					: "1000";
 			callback(null, stdout, "");
-			return {} as childProcess.ChildProcess;
+			return endedProbe();
 		}) as typeof childProcess.execFile);
 		try {
 			vi.resetModules();
@@ -531,7 +536,7 @@ test.each(["win32", "darwin"])(
 				isBoot ? (value === "darwin" ? "{ sec = 1730000000, usec = 123456 }" : "123456789") : "1000",
 				"",
 			);
-			return {} as childProcess.ChildProcess;
+			return endedProbe();
 		});
 		try {
 			vi.resetModules();
@@ -578,7 +583,7 @@ test("Windows sweeps read process start times from the native module, not PowerS
 		const callback = args.at(-1) as (error: unknown, stdout: string, stderr: string) => void;
 		const isBoot = (args[1] as string[]).at(-1)?.includes("Win32_OperatingSystem");
 		callback(null, isBoot ? "123456789" : "1000", "");
-		return {} as childProcess.ChildProcess;
+		return endedProbe();
 	});
 	// Creation times as GetProcessTimes reports them; 403 cannot be read (gone or not queryable).
 	const created = new Map<number, string>([
@@ -621,7 +626,7 @@ test("the startup check reads a bounded part of a large shared released-history 
 	vi.mocked(childProcess.execFile).mockImplementation((...args: unknown[]) => {
 		const callback = args.at(-1) as (error: unknown, stdout: string, stderr: string) => void;
 		callback(null, "123456789", "");
-		return {} as childProcess.ChildProcess;
+		return endedProbe();
 	});
 	// Other machines' directories in an agent directory they share, and nothing of this host's.
 	for (let index = 0; index < 500; index++)
@@ -661,7 +666,7 @@ test("under Bun only an absent released-history directory skips the boot lookup"
 	vi.mocked(childProcess.execFile).mockImplementation((...args: unknown[]) => {
 		const callback = args.at(-1) as (error: unknown, stdout: string, stderr: string) => void;
 		callback(null, "123456789", "");
-		return {} as childProcess.ChildProcess;
+		return endedProbe();
 	});
 	try {
 		vi.resetModules();
@@ -687,7 +692,7 @@ test("a host directory another tool renamed to other letter case is still swept 
 	vi.mocked(childProcess.execFile).mockImplementation((...args: unknown[]) => {
 		const callback = args.at(-1) as (error: unknown, stdout: string, stderr: string) => void;
 		callback(null, "123456789", "");
-		return {} as childProcess.ChildProcess;
+		return endedProbe();
 	});
 	vi.spyOn(process, "kill").mockImplementation(() => {
 		throw Object.assign(new Error("gone"), { code: "ESRCH" });

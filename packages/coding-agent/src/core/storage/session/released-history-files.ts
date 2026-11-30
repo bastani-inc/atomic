@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { constants, rmdirSync, rmSync } from "node:fs";
 import { copyFile, mkdir, open, opendir, readdir, readFile, readlink, rename, rm, rmdir, stat } from "node:fs/promises";
+import type { Socket } from "node:net";
 import { hostname, release } from "node:os";
 import { join } from "node:path";
 import { BroadcastChannel, isMainThread, receiveMessageOnPort } from "node:worker_threads";
@@ -200,7 +201,10 @@ function probeWorkingDirectory(): string {
 	return process.platform === "win32" ? process.env.SystemRoot || process.env.windir || "C:\\Windows" : "/";
 }
 
-/** Runs a short command; `ran` is false when it could not be started or did not finish in time. */
+/**
+ * Runs a short command; `ran` is false when it could not be started or did not finish in time. A command still running
+ * never keeps the process alive.
+ */
 async function run(
 	command: string,
 	args: readonly string[],
@@ -210,13 +214,13 @@ async function run(
 	const cwd = probeWorkingDirectory();
 	const launch = await helperLaunchAsync(command, { env: childEnv, cwd });
 	return new Promise((resolve) => {
-		execFile(
+		const child = execFile(
 			launch.file,
 			args,
 			{
 				cwd,
 				encoding: "utf8",
-				timeout: START_TIME_TIMEOUT_MS,
+				signal: AbortSignal.timeout(START_TIME_TIMEOUT_MS),
 				windowsHide: true,
 				...(env === undefined ? {} : { env: childEnv }),
 				...missingHelperOptions(launch),
@@ -230,6 +234,8 @@ async function run(
 				});
 			},
 		);
+		child.unref();
+		for (const stream of [child.stdout, child.stderr]) (stream as Partial<Pick<Socket, "unref">> | null)?.unref?.();
 	});
 }
 
