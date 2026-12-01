@@ -483,6 +483,26 @@ function attemptStopped(signals: AttemptSignals): { readonly stopped: Promise<vo
 	return { stopped, dispose: () => dispose() };
 }
 
+/**
+ * Waits for `work` until `signal` aborts: a stopped task, or one whose owner closes, does not wait for its session's
+ * history to leave memory, which goes on by itself.
+ */
+async function untilStopped(work: Promise<void> | undefined, signal: AbortSignal): Promise<void> {
+	if (work === undefined) return;
+	void work.catch(() => undefined);
+	let stop = (): void => {};
+	const stopped = new Promise<void>((resolve) => {
+		if (signal.aborted) return resolve();
+		stop = () => resolve();
+		signal.addEventListener("abort", stop, { once: true });
+	});
+	try {
+		await Promise.race([work, stopped]);
+	} finally {
+		signal.removeEventListener("abort", stop);
+	}
+}
+
 /** The model and thinking level a child's session records last on its branch. */
 function recordedSettings(sessionManager: SessionManager): { model?: string; thinking?: string } {
 	if (typeof sessionManager.getLatestBranchSettingsWithProvenance === "function") {
@@ -3645,7 +3665,10 @@ export class SubagentControlRuntime {
 							((admitted.spec.sessionStore !== undefined || transcriptManager.getHeader()?.internal === true) &&
 								transcriptManager.getSessionStore().descriptor.adapter === "memory"))
 					)
-						await transcriptManager.getSessionStore().releaseSession?.(transcriptManager.getSessionId());
+						await untilStopped(
+							transcriptManager.getSessionStore().releaseSession?.(transcriptManager.getSessionId()),
+							signals.abort,
+						);
 					return { cleanup: { kind: "reaped" } };
 				} catch (error) {
 					return {

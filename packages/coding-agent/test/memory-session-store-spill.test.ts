@@ -901,6 +901,35 @@ describe("spill failures are typed and never lose history (#4502)", () => {
 		assert.deepEqual(store.spillDegradation(), []);
 	});
 
+	test("closing a store while its first release creates the store's directory does not wait for it, and the directory goes once created", async () => {
+		const store = new MemorySessionStore(undefined, files);
+		await created(store, "s", entries("e", 3));
+		let resume!: () => void;
+		const held = new Promise<void>((resolve) => {
+			resume = resolve;
+		});
+		mkdir.mockImplementationOnce(async (...args: Parameters<typeof actual.mkdir>) => {
+			await held;
+			return actual.mkdir(...args);
+		});
+		open.mockClear();
+		mkdir.mockClear();
+		const releasing = store.releaseSession("s");
+		await vi.waitFor(() => assert.ok(mkdir.mock.calls.length > 0));
+		let closed = false;
+		const closing = store.close().then(() => {
+			closed = true;
+		});
+		await eventLoopTurns(20);
+		assert.ok(closed, "the close waited for the directory a release was creating");
+		await releasing;
+		resume();
+		await closing;
+		await vi.waitFor(() => assert.deepEqual(spillDirectories(), []));
+		assert.equal(open.mock.calls.length, 0, "nothing was written for a store that closed");
+		assert.deepEqual(store.spillDegradation(), []);
+	});
+
 	test("a listing that meets a read failure that passes fails with it, so it can be tried again", async () => {
 		const store = newStore();
 		await created(store, "s", entries("e", 3));
