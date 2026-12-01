@@ -36,6 +36,8 @@ interface NoteBatch {
 	readonly owner: object;
 	readonly notes: WeakRef<SessionNotes>;
 	readonly seqs: number[];
+	/** Whether the background went past the batch: a seq the read or write notes after that goes in a new batch. */
+	passed: boolean;
 }
 
 const PAGE_BITS = 8;
@@ -152,6 +154,7 @@ function takeFingerprints(): void {
 			takenA = OFFSET_A;
 			takenB = OFFSET_B;
 			if (seq === undefined || notes === undefined) {
+				batch.passed = true;
 				next++;
 				nextSeq = 0;
 			} else nextSeq++;
@@ -199,8 +202,8 @@ export function storedEntryNotes(
 		page.jsons ??= [];
 		page.jsons[slot] = json;
 		page.pending++;
-		if (batch === undefined) {
-			batch = { owner, notes: new WeakRef(notes), seqs: [] };
+		if (batch === undefined || batch.passed) {
+			batch = { owner, notes: new WeakRef(notes), seqs: [], passed: false };
 			unprinted.push(batch);
 			notedSinceLook = true;
 			schedule(unprinted.length - next >= FINGERPRINT_WAITING ? 0 : FINGERPRINT_IDLE_MS);
