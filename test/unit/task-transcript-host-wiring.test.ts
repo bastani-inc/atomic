@@ -189,6 +189,8 @@ test("render requests accept a wheel step of exactly one line (#4521)", () => {
 					toolOutputExpanded: false,
 					fullscreenScrollbar: "auto",
 					fullscreenWheelScrollLines: lines,
+					showImages: true,
+					imageWidthCells: 60,
 				},
 			}),
 		);

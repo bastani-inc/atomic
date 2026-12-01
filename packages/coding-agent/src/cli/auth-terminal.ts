@@ -39,33 +39,37 @@ function readSecret(message: string, signal: AbortSignal, onInterrupt: () => voi
 			reject(signal.reason);
 			return;
 		}
+		const wasRaw = stdin.isRaw === true;
 		let value = "";
-		const finish = () => {
+		let settled = false;
+		const settle = (outcome: () => void) => {
+			if (settled) return;
+			settled = true;
 			stdin.off("data", onData);
-			stdin.off("end", onEnd);
+			stdin.off("end", interrupt);
 			signal.removeEventListener("abort", onAbort);
-			stdin.setRawMode(false);
+			stdin.setRawMode(wasRaw);
 			stdin.pause();
 			process.stdout.write("\n");
+			outcome();
 		};
-		const onAbort = () => {
-			finish();
-			reject(signal.reason);
-		};
+		const onAbort = () => settle(() => reject(signal.reason));
 		// Raw mode turns Ctrl+D into a character, so only a closed stdin ends the stream.
-		const onEnd = () => onInterrupt();
+		const interrupt = () => {
+			onInterrupt();
+			settle(() => reject(signal.aborted ? signal.reason : new DOMException("Login interrupted", "AbortError")));
+		};
 		const onData = (data: Buffer) => {
 			const chunk = data.toString("utf8");
 			// Ignore escape sequences such as arrow keys.
 			if (chunk.startsWith("\u001b")) return;
 			for (const char of chunk) {
 				if (char === "\r" || char === "\n") {
-					finish();
-					resolve(value);
+					settle(() => resolve(value));
 					return;
 				}
 				if (char === "\u0003" || char === "\u0004") {
-					onInterrupt();
+					interrupt();
 					return;
 				}
 				if (char === "\u007f" || char === "\b") {
@@ -75,11 +79,11 @@ function readSecret(message: string, signal: AbortSignal, onInterrupt: () => voi
 				}
 			}
 		};
-		process.stdout.write(message);
 		stdin.setRawMode(true);
-		stdin.resume();
 		stdin.on("data", onData);
-		stdin.once("end", onEnd);
+		stdin.once("end", interrupt);
 		signal.addEventListener("abort", onAbort, { once: true });
+		stdin.resume();
+		process.stdout.write(message);
 	});
 }

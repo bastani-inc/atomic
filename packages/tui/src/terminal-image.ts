@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -370,6 +371,7 @@ export interface KittyImageMetadata extends ImageCellSize {
 
 interface RegisteredKittyImageMetadata extends KittyImageMetadata {
 	transmissionGeneration: number;
+	payloadDigest?: string;
 }
 
 export interface KittyImagePlacement {
@@ -382,26 +384,90 @@ export interface KittyImagePlacement {
 	replacementLine: string;
 }
 
+const KITTY_COMMAND = /\x1b_G([^;]*);/;
+const PNG_HEADER_BASE64_LENGTH = 32;
 const kittyImageMetadata = new Map<number, RegisteredKittyImageMetadata>();
 let kittyTransmissionGeneration = 0;
-// Tallest registered image. Bounds backward searches for image lines above a
-// viewport: no image line further up than this can reach into it.
+// Tallest image registered or read from a painted line. Bounds backward searches for image lines
+// above a viewport: no image line further up than this can reach into it.
 let maxKittyImageRows = 0;
 
 export function registerKittyImageMetadata(metadata: KittyImageMetadata): void {
 	kittyTransmissionGeneration += 1;
+	storeKittyImageMetadata({ ...metadata, transmissionGeneration: kittyTransmissionGeneration });
+}
+
+function storeKittyImageMetadata(metadata: RegisteredKittyImageMetadata): void {
 	maxKittyImageRows = Math.max(maxKittyImageRows, metadata.rows);
 	kittyImageMetadata.delete(metadata.imageId);
-	kittyImageMetadata.set(metadata.imageId, { ...metadata, transmissionGeneration: kittyTransmissionGeneration });
+	kittyImageMetadata.set(metadata.imageId, metadata);
 	if (kittyImageMetadata.size > 1000) {
 		const oldestImageId = kittyImageMetadata.keys().next().value;
 		if (oldestImageId !== undefined) kittyImageMetadata.delete(oldestImageId);
 	}
 }
 
-/** Return the row height of the tallest Kitty image registered so far. */
+/**
+ * Learn the Kitty images in lines another process drew, such as the isolated engine, as if this process had drawn them:
+ * their placements are then found above a viewport, cropped, and placed again without uploading an unchanged image twice.
+ */
+export function registerKittyImageLines(lines: readonly string[]): void {
+	for (const line of lines) if (line.includes(KITTY_PREFIX)) registerKittyImageLine(line);
+}
+
+function registerKittyImageLine(line: string): void {
+	const command = KITTY_COMMAND.exec(line);
+	if (!command) return;
+	const controls = command[1];
+	const rows = getExplicitKittyImageRows(controls);
+	if (rows === undefined) return;
+	maxKittyImageRows = Math.max(maxKittyImageRows, rows);
+	const imageId = getKittyControlNumber(controls, "i");
+	const columns = getKittyControlNumber(controls, "c");
+	const pixels = readTransmittedKittyImagePixels(line, command);
+	const transmissionEnd = findKittyTransmissionEnd(line, command);
+	if (
+		!/(?:^|,)a=T(?:,|$)/.test(controls) ||
+		imageId === undefined ||
+		columns === undefined ||
+		!pixels ||
+		pixels.widthPx <= 0 ||
+		pixels.heightPx <= 0 ||
+		transmissionEnd === undefined
+	) {
+		return;
+	}
+	const payloadDigest = createHash("sha256")
+		.update(line.slice(command.index + command[0].length, transmissionEnd))
+		.digest("base64");
+	const registered = kittyImageMetadata.get(imageId);
+	const transmissionGeneration =
+		registered?.payloadDigest === payloadDigest ? registered.transmissionGeneration : ++kittyTransmissionGeneration;
+	storeKittyImageMetadata({
+		imageId,
+		columns,
+		rows,
+		widthPx: pixels.widthPx,
+		heightPx: pixels.heightPx,
+		transmissionGeneration,
+		payloadDigest,
+	});
+}
+
+/** Return the row height of the tallest Kitty image registered or read from a line so far. */
 export function getMaxKittyImageRows(): number {
 	return maxKittyImageRows;
+}
+
+function getKittyControlNumber(controls: string, key: string): number | undefined {
+	for (const control of controls.split(",")) {
+		if (control.length <= key.length + 1 || !control.startsWith(`${key}=`)) continue;
+		const digits = control.slice(key.length + 1);
+		if (!/^\d+$/.test(digits)) return undefined;
+		const value = Number.parseInt(digits, 10);
+		return value > 0 ? value : undefined;
+	}
+	return undefined;
 }
 
 function getRegisteredKittyImageMetadataFromControls(controls: string): RegisteredKittyImageMetadata | undefined {
@@ -409,32 +475,40 @@ function getRegisteredKittyImageMetadataFromControls(controls: string): Register
 	return imageId === undefined ? undefined : kittyImageMetadata.get(Number.parseInt(imageId, 10));
 }
 
-function getRegisteredKittyImageMetadata(line: string): RegisteredKittyImageMetadata | undefined {
-	const controls = /\x1b_G([^;]*);/.exec(line)?.[1];
-	return controls === undefined ? undefined : getRegisteredKittyImageMetadataFromControls(controls);
-}
-
 function getExplicitKittyImageRows(controls: string): number | undefined {
-	const value = /(?:^|,)r=(\d+)(?:,|$)/.exec(controls)?.[1];
-	if (value === undefined) return undefined;
-	const rows = Number.parseInt(value, 10);
-	return rows > 0 ? rows : undefined;
+	return getKittyControlNumber(controls, "r");
 }
 
 function getKittyImageRowsFromControls(controls: string, fallbackRows: number): number {
 	return getExplicitKittyImageRows(controls) ?? fallbackRows;
 }
 
-export function getKittyImageMetadata(line: string): KittyImageMetadata | undefined {
-	const metadata = getRegisteredKittyImageMetadata(line);
-	if (!metadata) return undefined;
-	return {
-		imageId: metadata.imageId,
-		columns: metadata.columns,
-		rows: metadata.rows,
-		widthPx: metadata.widthPx,
-		heightPx: metadata.heightPx,
-	};
+function readKittyImageRows(controls: string): number | undefined {
+	const rows = getExplicitKittyImageRows(controls) ?? getRegisteredKittyImageMetadataFromControls(controls)?.rows;
+	if (rows !== undefined) maxKittyImageRows = Math.max(maxKittyImageRows, rows);
+	return rows;
+}
+
+function readTransmittedKittyImagePixels(line: string, command: RegExpExecArray): ImageDimensions | null {
+	const controls = command[1];
+	if (getKittyControlNumber(controls, "f") === 100) {
+		const payloadStart = command.index + command[0].length;
+		return getPngDimensions(line.slice(payloadStart, payloadStart + PNG_HEADER_BASE64_LENGTH));
+	}
+	const widthPx = getKittyControlNumber(controls, "s");
+	const heightPx = getKittyControlNumber(controls, "v");
+	return widthPx !== undefined && heightPx !== undefined ? { widthPx, heightPx } : null;
+}
+
+/**
+ * The pixel size of the image a Kitty line shows, read from the PNG header or `s=`/`v=` controls of its transmission,
+ * so a line rendered in another process or module instance is measured like one rendered here. Registered metadata
+ * covers lines that carry no transmission.
+ */
+function readKittyImagePixels(line: string, command: RegExpExecArray): ImageDimensions | undefined {
+	const transmitted = readTransmittedKittyImagePixels(line, command);
+	if (transmitted && transmitted.widthPx > 0 && transmitted.heightPx > 0) return transmitted;
+	return getRegisteredKittyImageMetadataFromControls(command[1]);
 }
 
 const KITTY_PLACEMENT_CONTROL_KEYS = new Set([
@@ -459,34 +533,34 @@ const KITTY_PLACEMENT_CONTROL_KEYS = new Set([
 
 /** Read the number of rows covered by an image placement without scanning its payload. */
 export function getKittyImagePlacementRows(line: string): number | undefined {
-	const controls = /\x1b_G([^;]*);/.exec(line)?.[1];
-	if (controls === undefined) return undefined;
-	const explicitRows = getExplicitKittyImageRows(controls);
-	if (explicitRows !== undefined) return explicitRows;
-	return getRegisteredKittyImageMetadataFromControls(controls)?.rows;
+	const controls = KITTY_COMMAND.exec(line)?.[1];
+	return controls === undefined ? undefined : readKittyImageRows(controls);
 }
 
-/** Build a placement-only command for an image line emitted by {@link renderImage}. */
-export function getKittyImagePlacement(line: string): KittyImagePlacement | undefined {
-	const match = /\x1b_G([^;]*);/.exec(line);
-	if (!match) return undefined;
-	const metadata = getRegisteredKittyImageMetadataFromControls(match[1]);
-	if (!metadata) return undefined;
-
-	let commandStart = match.index;
-	let commandControls = match[1];
-	let transmissionEnd: number;
+function findKittyTransmissionEnd(line: string, command: RegExpExecArray): number | undefined {
+	let commandStart = command.index;
+	let commandControls = command[1];
 	while (true) {
 		const terminator = line.indexOf("\x1b\\", commandStart + KITTY_PREFIX.length);
 		if (terminator === -1) return undefined;
-		transmissionEnd = terminator + 2;
-		if (!/(?:^|,)m=1(?:,|$)/.test(commandControls)) break;
+		const transmissionEnd = terminator + 2;
+		if (!/(?:^|,)m=1(?:,|$)/.test(commandControls)) return transmissionEnd;
 		commandStart = transmissionEnd;
 		if (!line.startsWith(KITTY_PREFIX, commandStart)) return undefined;
 		const controlsEnd = line.indexOf(";", commandStart + KITTY_PREFIX.length);
 		if (controlsEnd === -1) return undefined;
 		commandControls = line.slice(commandStart + KITTY_PREFIX.length, controlsEnd);
 	}
+}
+
+/** Build a placement-only command for an image line emitted by {@link renderImage}. */
+export function getKittyImagePlacement(line: string): KittyImagePlacement | undefined {
+	const match = KITTY_COMMAND.exec(line);
+	if (!match) return undefined;
+	const metadata = getRegisteredKittyImageMetadataFromControls(match[1]);
+	if (!metadata) return undefined;
+	const transmissionEnd = findKittyTransmissionEnd(line, match);
+	if (transmissionEnd === undefined) return undefined;
 
 	const controls = match[1]
 		.split(",")
@@ -503,18 +577,27 @@ export function getKittyImagePlacement(line: string): KittyImagePlacement | unde
 	};
 }
 
+/**
+ * Limit an image line to `visibleRows` rows, starting `hiddenRows` rows into the rows it places. The crop shows the
+ * matching band of the image when its pixel size is known and scales the whole image into those rows otherwise, so the
+ * placement never covers more than `visibleRows` rows.
+ */
 export function cropKittyImageLine(line: string, hiddenRows: number, visibleRows: number): string {
-	const metadata = getKittyImageMetadata(line);
-	const match = /\x1b_G([^;]*);/.exec(line);
-	if (!metadata || !match || hiddenRows < 0 || hiddenRows >= metadata.rows || visibleRows <= 0) return line;
-	const croppedRows = Math.min(visibleRows, metadata.rows - hiddenRows);
-	if (hiddenRows === 0 && croppedRows === metadata.rows) return line;
-	const sourceY = Math.floor((metadata.heightPx * hiddenRows) / metadata.rows);
-	const sourceEnd = Math.ceil((metadata.heightPx * (hiddenRows + croppedRows)) / metadata.rows);
-	const sourceHeight = Math.max(1, Math.min(metadata.heightPx, sourceEnd) - sourceY);
-	const controls = match[1].split(",").filter((control) => !/^[yhr]=/.test(control));
-	controls.push(`y=${sourceY}`, `h=${sourceHeight}`, `r=${croppedRows}`);
-	return `${line.slice(0, match.index)}\x1b_G${controls.join(",")};${line.slice(match.index + match[0].length)}`;
+	const command = KITTY_COMMAND.exec(line);
+	const rows = command ? readKittyImageRows(command[1]) : undefined;
+	if (!command || rows === undefined || hiddenRows < 0 || hiddenRows >= rows || visibleRows <= 0) return line;
+	const croppedRows = Math.min(visibleRows, rows - hiddenRows);
+	if (hiddenRows === 0 && croppedRows === rows) return line;
+	const controls = command[1].split(",").filter((control) => !/^[yhr]=/.test(control));
+	const pixels = readKittyImagePixels(line, command);
+	if (pixels) {
+		const sourceY = Math.floor((pixels.heightPx * hiddenRows) / rows);
+		const sourceEnd = Math.ceil((pixels.heightPx * (hiddenRows + croppedRows)) / rows);
+		const sourceHeight = Math.max(1, Math.min(pixels.heightPx, sourceEnd) - sourceY);
+		controls.push(`y=${sourceY}`, `h=${sourceHeight}`);
+	}
+	controls.push(`r=${croppedRows}`);
+	return `${line.slice(0, command.index)}\x1b_G${controls.join(",")};${line.slice(command.index + command[0].length)}`;
 }
 
 function chooseLessDistortedCellCount(upperCount: number, idealCount: number): number {

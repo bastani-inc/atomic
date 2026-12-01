@@ -297,6 +297,8 @@ test("the engine's /tasks opens with the host chat's tool output, and Ctrl+O the
 		toolOutputExpanded: false,
 		fullscreenScrollbar: "auto",
 		fullscreenWheelScrollLines: 3,
+		showImages: true,
+		imageWidthCells: 60,
 	};
 	assert.equal(ui.getToolsExpanded?.(), false, "the host chat's setting wins once known");
 	assert.deepEqual(ui.getChatRenderSettings?.(), { hideThinkingBlock: true, toolOutputExpanded: false });

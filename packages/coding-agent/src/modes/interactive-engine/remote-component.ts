@@ -4,6 +4,7 @@ import {
 	isHintActivation,
 	type OverlayHandle,
 	type OverlayOptions,
+	registerKittyImageLines,
 	stripHintMarkers,
 	type TUI,
 	type TuiMode,
@@ -559,6 +560,7 @@ class RemoteComponent implements Component {
 			return;
 		}
 		this.appliedRequestId = requestId;
+		registerKittyImageLines(lines);
 		if (decision === "accept-staged") {
 			this.lines = lines;
 			this.frame = frame;
@@ -794,7 +796,7 @@ export function watchWidgetFrames(runtime: object, widgetKey: string): { drawn()
 function renderSettingsCacheKey(renderSettings: EngineHostRenderSettings | undefined): string {
 	return renderSettings === undefined
 		? ""
-		: `${renderSettings.hideThinkingBlock}|${renderSettings.toolOutputExpanded}|${renderSettings.fullscreenScrollbar}|${renderSettings.fullscreenWheelScrollLines}`;
+		: `${renderSettings.hideThinkingBlock}|${renderSettings.toolOutputExpanded}|${renderSettings.fullscreenScrollbar}|${renderSettings.fullscreenWheelScrollLines}|${renderSettings.showImages}|${renderSettings.imageWidthCells}`;
 }
 
 function overlayOptions(options: SerializableOverlayOptions | undefined): OverlayOptions | undefined {

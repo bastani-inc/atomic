@@ -16,7 +16,6 @@ import {
 	encodeITerm2,
 	encodeKitty,
 	getCapabilities,
-	getKittyImageMetadata,
 	getKittyImagePlacement,
 	getKittyImagePlacementRows,
 	hyperlink,
@@ -586,13 +585,7 @@ describe("Kitty image cursor movement", () => {
 				{ maxWidthCells: 3, imageId: 42, moveCursor: false },
 			);
 			assert.ok(result);
-			assert.deepStrictEqual(getKittyImageMetadata(result.sequence), {
-				imageId: 42,
-				columns: 3,
-				rows: 3,
-				widthPx: 100,
-				heightPx: 100,
-			});
+			assert.strictEqual(getKittyImagePlacementRows(result.sequence), 3);
 			assert.ok(cropKittyImageLine(result.sequence, 2, 1).includes("y=66,h=34,r=1"));
 		} finally {
 			resetCapabilitiesCache();
@@ -742,13 +735,7 @@ describe("image cell sizing", () => {
 			assert.strictEqual(lines.length, 4);
 			assert.deepStrictEqual(lines.slice(1), ["", "", ""]);
 			assert.ok(lines[0].includes(",c=60,r=4,i=8938;"));
-			assert.deepStrictEqual(getKittyImageMetadata(lines[0]), {
-				imageId: 8938,
-				columns: 60,
-				rows: 4,
-				widthPx: 615,
-				heightPx: 86,
-			});
+			assert.strictEqual(getKittyImagePlacementRows(lines[0]), 4);
 			const cropped = cropKittyImageLine(lines[0], 1, 2);
 			assert.strictEqual(
 				getKittyImagePlacement(cropped)?.sequence,
@@ -758,7 +745,7 @@ describe("image cell sizing", () => {
 			const narrowerLines = image.render(32);
 			assert.strictEqual(narrowerLines.length, 2);
 			assert.ok(narrowerLines[0].includes(",c=30,r=2,i=8938;"));
-			assert.strictEqual(getKittyImageMetadata(narrowerLines[0])?.rows, 2);
+			assert.strictEqual(getKittyImagePlacementRows(narrowerLines[0]), 2);
 		});
 
 		it("keeps the ceiling placement when rounding down would increase distortion", () => {
@@ -781,13 +768,7 @@ describe("image cell sizing", () => {
 			const lines = image.render(32);
 			assert.strictEqual(lines.length, 15);
 			assert.ok(lines[0].includes(",c=13,r=15,i=8938;"));
-			assert.deepStrictEqual(getKittyImageMetadata(lines[0]), {
-				imageId: 8938,
-				columns: 13,
-				rows: 15,
-				widthPx: 400,
-				heightPx: 900,
-			});
+			assert.strictEqual(getKittyImagePlacementRows(lines[0]), 15);
 			assert.strictEqual(
 				getKittyImagePlacement(cropKittyImageLine(lines[0], 1, 2))?.sequence,
 				"\x1b_Ga=p,q=2,C=1,c=13,i=8938,y=60,h=120,r=2\x1b\\",
