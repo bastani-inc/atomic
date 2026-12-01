@@ -24,7 +24,15 @@ const flush = async () => {
  * extension UI context, and the host proxies it through a remote component.
  */
 async function mountEngineOverlay(
-	host: { hideThinkingBlock: boolean; toolOutputExpanded: boolean; wheel: number | "auto" } | undefined,
+	host:
+		| {
+				hideThinkingBlock: boolean;
+				toolOutputExpanded: boolean;
+				wheel: number | "auto";
+				showImages: boolean;
+				imageWidthCells: number;
+		  }
+		| undefined,
 ) {
 	const listeners = new Set<(message: InteractiveEngineMessage) => void>();
 	const commands: InteractiveEngineCommand[] = [];
@@ -69,6 +77,8 @@ async function mountEngineOverlay(
 						toolOutputExpanded: host.toolOutputExpanded,
 						fullscreenScrollbar: "always" as const,
 						fullscreenWheelScrollLines: host.wheel,
+						showImages: host.showImages,
+						imageWidthCells: host.imageWidthCells,
 					}),
 				}),
 	});
@@ -77,7 +87,7 @@ async function mountEngineOverlay(
 		render: () => {
 			const settings = engineUi.getChatRenderSettings();
 			return [
-				`hide=${settings.hideThinkingBlock} bar=${settings.fullscreenScrollbar} wheel=${settings.fullscreenWheelScrollLines}`,
+				`hide=${settings.hideThinkingBlock} bar=${settings.fullscreenScrollbar} wheel=${settings.fullscreenWheelScrollLines} images=${settings.showImages}/${settings.imageWidthCells}`,
 			];
 		},
 	}));
@@ -100,23 +110,44 @@ const latestSettings = (commands: readonly InteractiveEngineCommand[]) => {
 	return latest?.type === "engine_custom_render" ? latest.renderSettings : undefined;
 };
 
-test("an engine overlay follows the host's thinking display, tool output and scroll settings (#4521)", async () => {
-	const host = { hideThinkingBlock: false, toolOutputExpanded: false, wheel: 7 as number | "auto" };
+test("an engine overlay follows the host's thinking display, tool output, scroll and image settings (#4521)", async () => {
+	const host = {
+		hideThinkingBlock: false,
+		toolOutputExpanded: false,
+		wheel: 7 as number | "auto",
+		showImages: false,
+		imageWidthCells: 60,
+	};
 	const engine = await mountEngineOverlay(host);
 	const expected = () => ({
 		hideThinkingBlock: host.hideThinkingBlock,
 		toolOutputExpanded: host.toolOutputExpanded,
 		fullscreenScrollbar: "always",
 		fullscreenWheelScrollLines: host.wheel,
+		showImages: host.showImages,
+		imageWidthCells: host.imageWidthCells,
 	});
 	try {
-		assert.equal(await engine.paint(), "hide=false bar=always wheel=7");
+		assert.equal(await engine.paint(), "hide=false bar=always wheel=7 images=false/60");
 		assert.deepEqual(latestSettings(engine.commands), expected());
 		host.hideThinkingBlock = true;
-		assert.equal(await engine.paint(), "hide=true bar=always wheel=7", "Ctrl+T in the host reaches the engine");
+		assert.equal(
+			await engine.paint(),
+			"hide=true bar=always wheel=7 images=false/60",
+			"Ctrl+T in the host reaches the engine",
+		);
 		assert.deepEqual(latestSettings(engine.commands), expected());
 		host.wheel = "auto";
-		assert.equal(await engine.paint(), "hide=true bar=always wheel=auto");
+		assert.equal(await engine.paint(), "hide=true bar=always wheel=auto images=false/60");
+		assert.deepEqual(latestSettings(engine.commands), expected());
+		host.showImages = true;
+		assert.equal(
+			await engine.paint(),
+			"hide=true bar=always wheel=auto images=true/60",
+			"showing images in the host reaches the engine",
+		);
+		host.imageWidthCells = 24;
+		assert.equal(await engine.paint(), "hide=true bar=always wheel=auto images=true/24");
 		assert.deepEqual(latestSettings(engine.commands), expected());
 		host.toolOutputExpanded = true;
 		await engine.paint();
@@ -131,7 +162,7 @@ test("an engine overlay follows the host's thinking display, tool output and scr
 test("without host settings an engine keeps its own defaults (#4521)", async () => {
 	const engine = await mountEngineOverlay(undefined);
 	try {
-		assert.equal(await engine.paint(), "hide=false bar=undefined wheel=undefined");
+		assert.equal(await engine.paint(), "hide=false bar=undefined wheel=undefined images=false/60");
 		assert.equal(engine.service.getHostRenderSettings(), undefined);
 		assert.ok(renderRequests(engine.commands).every((command) => !("renderSettings" in command)));
 	} finally {
@@ -157,6 +188,8 @@ test("render requests accept only well-formed host settings (#4521)", () => {
 		toolOutputExpanded: false,
 		fullscreenScrollbar: "hidden",
 		fullscreenWheelScrollLines: 3,
+		showImages: true,
+		imageWidthCells: 40,
 	};
 	assert.deepEqual(request(valid), {
 		type: "engine_custom_render",
@@ -177,6 +210,8 @@ test("render requests accept only well-formed host settings (#4521)", () => {
 			toolOutputExpanded: false,
 			fullscreenScrollbar: "auto",
 			fullscreenWheelScrollLines: "auto",
+			showImages: true,
+			imageWidthCells: 40,
 		},
 	});
 	for (const invalid of [
@@ -190,6 +225,11 @@ test("render requests accept only well-formed host settings (#4521)", () => {
 		{ ...valid, fullscreenWheelScrollLines: 0 },
 		{ ...valid, fullscreenWheelScrollLines: Number.POSITIVE_INFINITY },
 		{ ...valid, fullscreenWheelScrollLines: "fast" },
+		{ ...valid, showImages: "yes" },
+		{ ...valid, showImages: undefined },
+		{ ...valid, imageWidthCells: 0 },
+		{ ...valid, imageWidthCells: Number.NaN },
+		{ ...valid, imageWidthCells: "wide" },
 	]) {
 		const parsed = request(invalid);
 		assert.ok(parsed?.type === "engine_custom_render");

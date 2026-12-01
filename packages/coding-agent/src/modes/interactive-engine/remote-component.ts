@@ -794,7 +794,7 @@ export function watchWidgetFrames(runtime: object, widgetKey: string): { drawn()
 function renderSettingsCacheKey(renderSettings: EngineHostRenderSettings | undefined): string {
 	return renderSettings === undefined
 		? ""
-		: `${renderSettings.hideThinkingBlock}|${renderSettings.toolOutputExpanded}|${renderSettings.fullscreenScrollbar}|${renderSettings.fullscreenWheelScrollLines}`;
+		: `${renderSettings.hideThinkingBlock}|${renderSettings.toolOutputExpanded}|${renderSettings.fullscreenScrollbar}|${renderSettings.fullscreenWheelScrollLines}|${renderSettings.showImages}|${renderSettings.imageWidthCells}`;
 }
 
 function overlayOptions(options: SerializableOverlayOptions | undefined): OverlayOptions | undefined {
