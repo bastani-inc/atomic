@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterAll, beforeAll, test, vi } from "vitest";
 import { BROKER_CONNECT_TIMEOUT_MS } from "../../packages/intercom/broker/client.js";
+import { PRESENCE_REGISTRATION_BOUND_MS } from "../../packages/intercom/broker/multinode-router.js";
 import { getBrokerSocketPath } from "../../packages/intercom/broker/paths.js";
 import type { TwoBrokerHarness } from "../helpers/intercom-two-broker-harness.js";
 import { IntercomWireProxy } from "../helpers/intercom-wire-proxy.js";
@@ -12,10 +13,25 @@ import {
 	IdClaimStallSupport,
 	PAST_CLAIM_BOUND_STALL_MS,
 	REAL_BROKERS_HOOK_TIMEOUT_MS,
+	REAL_WORK_HEADROOM_MS,
+	SLOW_WRITE_CLAIM_STALL_MS,
 	unique,
 } from "./intercom-multinode-id-claim-stall-helpers.js";
 
 const TEST_TIMEOUT_MS = 60_000;
+/**
+ * A late-accepted registration with a slow write whose broker waited out the presence bound it starts at the claim's
+ * deadline, instead of answering once the write is done, would answer this long after its client gave up.
+ */
+const PAST_DEADLINE_MS = 400;
+/** How long the broker leaves such a registration unaccepted. */
+const LATE_ACCEPT_MS =
+	BROKER_CONNECT_TIMEOUT_MS + PAST_DEADLINE_MS - SLOW_WRITE_CLAIM_STALL_MS - PRESENCE_REGISTRATION_BOUND_MS;
+/**
+ * How long an overdue callback stalls that broker again while the slow write is under way: what the client's wait
+ * leaves of the late accept, the claim's stall and the real work's headroom.
+ */
+const OVERDUE_STALL_MS = BROKER_CONNECT_TIMEOUT_MS - LATE_ACCEPT_MS - SLOW_WRITE_CLAIM_STALL_MS - REAL_WORK_HEADROOM_MS;
 
 let support: IdClaimStallSupport;
 let harness: TwoBrokerHarness;
@@ -97,10 +113,10 @@ test.each(slowWrites)(
 		try {
 			proxy.hold(() => true);
 			await Promise.all([
-				support.reconnectWithSlowWrite(slowWrite, socketPath),
+				support.reconnectWithSlowWrite(slowWrite, socketPath, OVERDUE_STALL_MS),
 				(async () => {
 					await vi.waitFor(() => assert.equal(proxy.heldConnections(), 1), { interval: 10, timeout: 15_000 });
-					await delay(2_600);
+					await delay(LATE_ACCEPT_MS);
 					proxy.release();
 				})(),
 			]);

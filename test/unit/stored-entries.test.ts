@@ -79,3 +79,19 @@ test("a store's close drops its notes whose fingerprint is not taken, and no oth
 	assert.equal(storedSeqOf(dropped.entry, "s", "g"), undefined, "its entry is copied, as one no store noted");
 	assert.equal(storedSeqOf(other.entry, "s", "g"), 2);
 });
+
+test("a read that notes an entry after the background took the fingerprints of its first ones keeps it as one to take, and its store's close drops it (#6560)", async () => {
+	const store = {};
+	const first = read("first", "first");
+	const late = read("late", "late");
+	const note = storedEntryNotes(store, "chunked", "g");
+	note(first.entry, 1, first.json);
+	// A read that waits for a large entry's chunks: the background takes the fingerprints noted before it meanwhile.
+	await sleep(FINGERPRINTS_TAKEN_MS);
+	note(late.entry, 2, late.json);
+
+	dropStoredNotes(store);
+
+	assert.equal(storedSeqOf(late.entry, "chunked", "g"), undefined, "its entry is copied, as one no store noted");
+	assert.equal(storedSeqOf(first.entry, "chunked", "g"), 1, "a fingerprint taken stays");
+});

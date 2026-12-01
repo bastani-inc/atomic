@@ -51,6 +51,15 @@ const PARENT_LENGTH = 500;
 const LABEL_INDEX = 250;
 /** The entries a parent appends in this process, one at a time, after it was created. */
 const APPENDED = 200;
+/**
+ * The longest any one turn may seem to hold the event loop while a 25 MB entry's fingerprint is taken in the
+ * background. Taken in one go, that fingerprint holds the event loop for tens of milliseconds (about 65 ms on an x64
+ * server core); taken a slice a turn, no turn comes near 10 ms. A coarse CPU clock blurs a single turn: Windows charges
+ * a thread a whole 15.6 ms step for each clock tick it is running at, so a turn a preemption stretched across two ticks
+ * is charged two steps for a millisecond of work, and counts, at its CPU time plus a step, as its whole wall time up to
+ * three steps.
+ */
+const ONE_TURN_LIMIT_MS = Math.max(10 + CPU_CLOCK_STEP_MS, 3 * CPU_CLOCK_STEP_MS);
 
 /** A linear parent of `length` entries, with a label at `LABEL_INDEX` that marks an earlier entry. */
 function parentEntries(length: number): SessionEntry[] {
@@ -898,7 +907,7 @@ for (const backend of storageBackends) {
 					const turns = await stopWatching();
 					assertFewStalls(turns, 2 + CPU_CLOCK_STEP_MS, "taking a 25 MB entry's fingerprint");
 					// Taken in one go, the fingerprint holds the event loop for tens of milliseconds: never once.
-					assert.ok(Math.max(0, ...turns.blockedMs) < 10 + CPU_CLOCK_STEP_MS, turns.blockedMs.join(", "));
+					assert.ok(Math.max(0, ...turns.blockedMs) <= ONE_TURN_LIMIT_MS, turns.blockedMs.join(", "));
 					const parent = await SessionManager.open(store, "big", CWD);
 					const clone = (await parent.forkTo(CWD, store)).getSessionId();
 					assert.deepEqual(await ownRows(database, scope.prefix, clone), []);

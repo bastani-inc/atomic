@@ -36,6 +36,8 @@ interface NoteBatch {
 	readonly owner: object;
 	readonly notes: WeakRef<SessionNotes>;
 	readonly seqs: number[];
+	/** Whether the background went past the batch: a seq the read or write notes after that goes in a new batch. */
+	passed: boolean;
 }
 
 const PAGE_BITS = 8;
@@ -62,8 +64,11 @@ const FINGERPRINT_SLICE_MS = 1;
 const FINGERPRINT_IDLE_MS = 20;
 /** Batches waiting past which fingerprints are taken without waiting for the stores to go idle. */
 const FINGERPRINT_WAITING = 100_000;
-/** Characters fingerprinted between looks at the clock. */
-const FINGERPRINT_STRIDE = 16_384;
+/**
+ * Characters fingerprinted between looks at the clock: few enough that a stride stays well within a slice before the
+ * loop is optimized, when it runs some 50 times slower (0.6 ms a stride against 2.4 ms for four times as many).
+ */
+const FINGERPRINT_STRIDE = 4_096;
 const OFFSET_A = 0x811c9dc5 | 0;
 const OFFSET_B = 0x9e3779b9 | 0;
 /** How far the fingerprint of the seq the background is in covers its JSON, and the fingerprint up to there. */
@@ -152,6 +157,7 @@ function takeFingerprints(): void {
 			takenA = OFFSET_A;
 			takenB = OFFSET_B;
 			if (seq === undefined || notes === undefined) {
+				batch.passed = true;
 				next++;
 				nextSeq = 0;
 			} else nextSeq++;
@@ -199,8 +205,8 @@ export function storedEntryNotes(
 		page.jsons ??= [];
 		page.jsons[slot] = json;
 		page.pending++;
-		if (batch === undefined) {
-			batch = { owner, notes: new WeakRef(notes), seqs: [] };
+		if (batch === undefined || batch.passed) {
+			batch = { owner, notes: new WeakRef(notes), seqs: [], passed: false };
 			unprinted.push(batch);
 			notedSinceLook = true;
 			schedule(unprinted.length - next >= FINGERPRINT_WAITING ? 0 : FINGERPRINT_IDLE_MS);

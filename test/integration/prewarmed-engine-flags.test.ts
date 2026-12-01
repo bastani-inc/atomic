@@ -15,8 +15,14 @@ const CLI = join(PACKAGE, "dist/cli.js");
 const REAL_STARTUP_TIMEOUT_MS = 60_000;
 const BROKER_CLEANUP_TIMEOUT_MS = 10_000;
 const REAL_STARTUP_TEST_TIMEOUT_MS = REAL_STARTUP_TIMEOUT_MS + BROKER_CLEANUP_TIMEOUT_MS;
-/** Quitting a started session takes about a second; a host that writes a cold compile cache as it exits takes seconds. */
-const QUIT_BOUND_MS = 3_000;
+/** Quitting a started session takes about a second on an idle machine, the terminal's report of its exit included. */
+const QUIT_MS = 1_000;
+/**
+ * The longest a quit that writes no cold compile cache may take: a loaded runner slows the whole quit several-fold (one
+ * took 3.2 s on Windows with eight test workers, in a run where the rest of this test also took four times as long),
+ * while a host that writes a cold compile cache as it exits waits 7 s or more for it on Windows (#6192).
+ */
+const QUIT_BOUND_MS = 5 * QUIT_MS;
 
 interface TraceLine {
 	readonly label: string;
