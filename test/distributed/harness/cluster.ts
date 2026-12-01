@@ -15,6 +15,7 @@ import type { Message, SessionInfo, SupervisorRegistration } from "../../../pack
 import { openPostgresDatabase } from "../../../packages/storage-postgres/postgres.js";
 import { IntercomBrokerFixture } from "../../helpers/intercom-broker-fixture.js";
 import { BROKER_START_ALLOWANCE_MS } from "../../helpers/intercom-two-broker-harness.js";
+import { jsonObjectLines } from "../../helpers/json-lines.js";
 import { bunExecutable, removePath } from "../../helpers/runtime.js";
 import { NodeLink } from "./proxy.js";
 import {
@@ -479,8 +480,8 @@ export class Node {
 		const firstOutput = () =>
 			new Promise<T>((resolveOutput, reject) => {
 				const check = () => {
-					const line = stdout.split("\n").find((candidate) => candidate.startsWith("{"));
-					if (line) resolveOutput(JSON.parse(line) as T);
+					const [first] = jsonObjectLines<T>(stdout);
+					if (first !== undefined) resolveOutput(first);
 				};
 				check();
 				child.stdout?.on("data", check);

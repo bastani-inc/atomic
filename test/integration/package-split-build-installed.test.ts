@@ -11,6 +11,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import JSZip from "jszip";
 import { afterAll, beforeAll, describe, test, vi } from "vitest";
 import { prepareAgentDir } from "../helpers/event-loop-guard-fixture.js";
+import { jsonObjectLines } from "../helpers/json-lines.js";
 import { type PtyProgram, startPtyProgram } from "../helpers/pty-program.js";
 import { RENAME_RETRY_SYNC_MODULE_PATH, renameWithRetry } from "../helpers/rename-retry.js";
 import { bunExecutable } from "../helpers/runtime.js";
@@ -453,14 +454,7 @@ async function identitySession(
 		].join("\n"),
 	);
 	const read = (): IdentityRecord[] =>
-		fs.existsSync(record)
-			? fs
-					.readFileSync(record, "utf8")
-					.trim()
-					.split("\n")
-					.filter(Boolean)
-					.map((line) => JSON.parse(line) as IdentityRecord)
-			: [];
+		fs.existsSync(record) ? jsonObjectLines<IdentityRecord>(fs.readFileSync(record, "utf8")) : [];
 	const env: Record<string, string> = {
 		PATH: process.env.PATH ?? "",
 		HOME: home,
