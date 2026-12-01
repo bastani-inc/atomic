@@ -2,7 +2,7 @@
  * npm registration preflight for `scripts/cut-release.ts`.
  *
  * `publish.yml` publishes a fixed payload from one tag: the eight native
- * platform packages, `@bastani/atomic-natives`, the forked pi packages (`@bastani/atomic-schema`,
+ * platform packages, `@bastani/atomic-natives`, Atomic's core libraries (`@bastani/atomic-schema`,
  * `@bastani/atomic-telemetry`, `@bastani/atomic-ai`, `@bastani/atomic-tui`, `@bastani/atomic-agent-core` and
  * `@bastani/atomic-codemode`), `@bastani/atomic-storage-postgres`, and
  * `@bastani/atomic`. Its own

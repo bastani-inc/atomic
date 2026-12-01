@@ -1,8 +1,7 @@
 /**
  * Focused regressions for the Pi v0.82.1..v0.83.0 coding-agent port.
  *
- * Each test names the upstream commit it covers; see
- * `research/pi-0.83.0-port-matrix.md` for the full classification.
+ * Each test names the upstream commit it covers.
  */
 
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";

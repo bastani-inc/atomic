@@ -112,7 +112,7 @@ knowledge:
       `node scripts/readme-feature-wall/build-readme.mjs --check` checks that they match.
   - name: build
     contents: |
-      `npm run build` (scripts/build.mjs) builds the forked pi packages in dependency order
+      `npm run build` (scripts/build.mjs) builds Atomic's core libraries in dependency order
       (@bastani/atomic-schema, -telemetry, -ai, fetching models.dev and the other provider catalogs,
       then -tui, -agent-core and -codemode), builds the native N-API module and builds @bastani/atomic. It is incremental: each step is skipped while its inputs (sources,
       lockfile, toolchain version, relevant environment) and outputs match its stamp in

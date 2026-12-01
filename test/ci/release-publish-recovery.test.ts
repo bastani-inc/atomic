@@ -192,7 +192,7 @@ function publishNpm(rel: Release, npmTag = "latest"): StepRun {
 }
 
 describe("publish-npm", () => {
-	test("publishes the eight native leaves, then the native root, the forked pi packages in dependency order, the PostgreSQL adapter and atomic", () => {
+	test("publishes the eight native leaves, then the native root, the core libraries in dependency order, the PostgreSQL adapter and atomic", () => {
 		const rel = release();
 		writeNpmPayload(rel);
 		const run = publishNpm(rel);

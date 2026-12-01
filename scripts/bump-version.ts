@@ -229,7 +229,7 @@ function shieldBadgeVersion(version: string): string {
 	return version.replaceAll("_", "__").replaceAll("-", "--").replaceAll(" ", "_");
 }
 
-/** Atomic's forks of pi's packages, published in lockstep with `@bastani/atomic`. */
+/** Atomic's core libraries, published in lockstep with `@bastani/atomic`. */
 const FORKED_PACKAGE_NAMES = new Set([
 	"@bastani/atomic-ai",
 	"@bastani/atomic-agent-core",

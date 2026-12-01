@@ -150,7 +150,7 @@ build_forked_packages
 
 if [[ "$SKIP_DEPS" == "false" ]]; then
     echo "==> Installing cross-platform Atomic native bindings..."
-    # Mirrors pi's build-binaries.sh. Every platform binding goes in one command
+    # Every platform binding goes in one command
     # because npm prunes what a previous --no-save install added, so a binding
     # per invocation would leave only the last one on disk. --force bypasses the
     # os/cpu restrictions that exist to prevent exactly this, and --ignore-scripts
@@ -171,7 +171,7 @@ if [[ "$SKIP_DEPS" == "false" ]]; then
         # is what would publish them. The failed --force install then requires
         # npm ci, which removes the built forked packages and breaks the coding-agent build.
         echo "==> Skipping registry install of @bastani/atomic-natives-*: local native artifacts are already staged"
-    elif ! npm install --include=optional --no-save --package-lock=false --force --ignore-scripts \
+    elif ! npm install --include=optional --no-save --package-lock=false --force --ignore-scripts --min-release-age=0 \
         "${natives_targets[@]}"; then
         # `--no-save --force` mutates node_modules before it fails, and it prunes
         # real runtime dependencies on the way out (this removed css-select and
