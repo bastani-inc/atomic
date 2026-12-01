@@ -4,6 +4,13 @@ All notable changes to Atomic's Intercom extension, `@bastani/intercom`, are doc
 
 ## [Unreleased]
 
+## [0.10.24-alpha.1] - 2026-11-30
+
+### Fixed
+
+- Anchored all refusal-message pattern branches in Intercom result renderers ([#6936](https://github.com/bastani-inc/atomic/pull/6936)).
+- Eliminated filesystem check-then-act races in Intercom broker startup lock and delivered-message cache helpers ([#6935](https://github.com/bastani-inc/atomic/pull/6935)).
+
 ## [0.10.23] - 2026-11-29
 
 ### Changed

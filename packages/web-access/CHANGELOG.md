@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.10.24-alpha.1] - 2026-11-30
+
+### Changed
+
+- Updated `unpdf` to `2.2.3` ([#6932](https://github.com/bastani-inc/atomic/pull/6932)).
+
+### Fixed
+
+- Eliminated a filesystem check-then-act race when reading GitHub web-access configuration ([#6935](https://github.com/bastani-inc/atomic/pull/6935)).
+
 ## [0.10.10] - 2026-11-24
 
 ### Fixed
