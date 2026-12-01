@@ -4,6 +4,13 @@ This package is Atomic's fork of `@earendil-works/pi-ai`, published as `@bastani
 
 ## [Unreleased]
 
+## [0.10.24-alpha.1] - 2026-11-30
+
+### Fixed
+
+- OpenAI ChatGPT OAuth callbacks now validate `GET`, callback path, exact `state`, and single-settlement state before handling `?error=` parameters in both the local callback server and manual callback input parsing ([#6936](https://github.com/bastani-inc/atomic/pull/6936)).
+- Simplified manual-entry error propagation in the OAuth callback server and eliminated a filesystem check-then-act race when writing `auth.json` with `0o600` permissions in the CLI helper ([#6934](https://github.com/bastani-inc/atomic/pull/6934), [#6935](https://github.com/bastani-inc/atomic/pull/6935)).
+
 ## [0.10.23] - 2026-11-29
 
 ### Added
