@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { isProxy } from "node:util/types";
-import type { Component } from "@bastani/atomic-tui";
+import { type Component, registerKittyImageLines } from "@bastani/atomic-tui";
 import type { CustomMessage } from "../../core/messages.ts";
 import { savedReadLines } from "../../core/storage/session/saved-read-summary.js";
 import type { TaskId } from "../../core/tasks/contracts.js";
@@ -193,6 +193,7 @@ abstract class RemoteRenderer implements Component {
 				this.requestScopes.delete(requestId);
 			}
 			rememberFrame(identity, message.lines);
+			registerKittyImageLines(message.lines);
 			this.rememberedIdentities.add(identity);
 			if (scope !== runtimeFrameScope(this.runtime)) return;
 			this.appliedRequestId = message.requestId;

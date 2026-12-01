@@ -4,6 +4,7 @@ import {
 	isHintActivation,
 	type OverlayHandle,
 	type OverlayOptions,
+	registerKittyImageLines,
 	stripHintMarkers,
 	type TUI,
 	type TuiMode,
@@ -559,6 +560,7 @@ class RemoteComponent implements Component {
 			return;
 		}
 		this.appliedRequestId = requestId;
+		registerKittyImageLines(lines);
 		if (decision === "accept-staged") {
 			this.lines = lines;
 			this.frame = frame;

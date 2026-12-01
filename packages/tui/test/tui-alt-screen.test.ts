@@ -21,6 +21,7 @@ import { getKeybindings, KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } f
 import {
 	encodeKitty,
 	hyperlink,
+	registerKittyImageLines,
 	registerKittyImageMetadata,
 	resetCapabilitiesCache,
 	setCapabilities,
@@ -78,6 +79,7 @@ interface KittyPlacementOnScreen {
 /** Tracks the Kitty placements a terminal that keeps images on their own layer, like Ghostty, would show. */
 class KittyPlacementTerminal extends VirtualTerminal {
 	placements: KittyPlacementOnScreen[] = [];
+	uploads: (number | undefined)[] = [];
 	private cursorRow = 0;
 
 	override write(data: string): void {
@@ -89,6 +91,7 @@ class KittyPlacementTerminal extends VirtualTerminal {
 			const controls = new Map(match[2].split(",").map((control) => control.split("=", 2) as [string, string]));
 			const imageId = controls.has("i") ? Number(controls.get("i")) : undefined;
 			const action = controls.get("a");
+			if (action === "T") this.uploads.push(imageId);
 			if (action === "T" || action === "p") {
 				this.placements.push({ imageId, row: this.cursorRow, rows: Number(controls.get("r")) });
 			} else if (action === "d") {
@@ -1287,6 +1290,50 @@ describe("TuiAltScreen", () => {
 		);
 
 		tui.stop();
+	});
+
+	it("uploads an image another process drew once, at any size, and again only when its picture changes", () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		try {
+			const imageId = 6_971_900;
+			const drawnElsewhere = (payload: string, columns: number, rows: number) => [
+				encodeKitty(`${pngHeaderBase64(90, 180)}${payload}`, { columns, rows, imageId, moveCursor: false }),
+				...Array.from({ length: rows - 1 }, () => ""),
+				"after",
+			];
+			let content: string[] = [];
+			const terminal = new KittyPlacementTerminal(20, 8);
+			const tui = new TuiAltScreen(terminal);
+			const transcript = new ScrollView({ render: () => content, invalidate: () => {} }, { primary: true });
+			tui.setLayoutRoot(
+				new VStack([
+					{ component: transcript, basis: 0, grow: 1, minSize: 1 },
+					{ component: new Text("dock", 0, 0), basis: "auto" },
+				]),
+			);
+			const arrive = (lines: string[]) => {
+				registerKittyImageLines(lines);
+				content = ["before", ...lines];
+				tui.renderNow(true);
+			};
+			tui.start();
+
+			arrive(drawnElsewhere("A".repeat(9_000), 2, 3));
+			arrive(drawnElsewhere("A".repeat(9_000), 2, 3));
+			arrive(drawnElsewhere("A".repeat(9_000), 4, 5));
+			assert.deepStrictEqual(terminal.uploads, [imageId]);
+
+			arrive(drawnElsewhere("B".repeat(9_000), 4, 5));
+			arrive(drawnElsewhere("B".repeat(9_000), 4, 5));
+			assert.deepStrictEqual(terminal.uploads, [imageId, imageId]);
+			assert.deepStrictEqual(
+				terminal.placements.map((placement) => [placement.imageId, placement.row, placement.rows]),
+				[[imageId, 1, 5]],
+			);
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+		}
 	});
 
 	it("keeps exactly the visible rows of a Kitty image on screen at every scroll offset, wherever it was rendered", () => {

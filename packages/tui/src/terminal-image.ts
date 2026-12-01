@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -370,6 +371,7 @@ export interface KittyImageMetadata extends ImageCellSize {
 
 interface RegisteredKittyImageMetadata extends KittyImageMetadata {
 	transmissionGeneration: number;
+	payloadDigest?: string;
 }
 
 export interface KittyImagePlacement {
@@ -392,13 +394,64 @@ let maxKittyImageRows = 0;
 
 export function registerKittyImageMetadata(metadata: KittyImageMetadata): void {
 	kittyTransmissionGeneration += 1;
+	storeKittyImageMetadata({ ...metadata, transmissionGeneration: kittyTransmissionGeneration });
+}
+
+function storeKittyImageMetadata(metadata: RegisteredKittyImageMetadata): void {
 	maxKittyImageRows = Math.max(maxKittyImageRows, metadata.rows);
 	kittyImageMetadata.delete(metadata.imageId);
-	kittyImageMetadata.set(metadata.imageId, { ...metadata, transmissionGeneration: kittyTransmissionGeneration });
+	kittyImageMetadata.set(metadata.imageId, metadata);
 	if (kittyImageMetadata.size > 1000) {
 		const oldestImageId = kittyImageMetadata.keys().next().value;
 		if (oldestImageId !== undefined) kittyImageMetadata.delete(oldestImageId);
 	}
+}
+
+/**
+ * Learn the Kitty images in lines another process drew, such as the isolated engine, as if this process had drawn them:
+ * their placements are then found above a viewport, cropped, and placed again without uploading an unchanged image twice.
+ */
+export function registerKittyImageLines(lines: readonly string[]): void {
+	for (const line of lines) if (line.includes(KITTY_PREFIX)) registerKittyImageLine(line);
+}
+
+function registerKittyImageLine(line: string): void {
+	const command = KITTY_COMMAND.exec(line);
+	if (!command) return;
+	const controls = command[1];
+	const rows = getExplicitKittyImageRows(controls);
+	if (rows === undefined) return;
+	maxKittyImageRows = Math.max(maxKittyImageRows, rows);
+	const imageId = getKittyControlNumber(controls, "i");
+	const columns = getKittyControlNumber(controls, "c");
+	const pixels = readTransmittedKittyImagePixels(line, command);
+	const transmissionEnd = findKittyTransmissionEnd(line, command);
+	if (
+		!/(?:^|,)a=T(?:,|$)/.test(controls) ||
+		imageId === undefined ||
+		columns === undefined ||
+		!pixels ||
+		pixels.widthPx <= 0 ||
+		pixels.heightPx <= 0 ||
+		transmissionEnd === undefined
+	) {
+		return;
+	}
+	const payloadDigest = createHash("sha256")
+		.update(line.slice(command.index + command[0].length, transmissionEnd))
+		.digest("base64");
+	const registered = kittyImageMetadata.get(imageId);
+	const transmissionGeneration =
+		registered?.payloadDigest === payloadDigest ? registered.transmissionGeneration : ++kittyTransmissionGeneration;
+	storeKittyImageMetadata({
+		imageId,
+		columns,
+		rows,
+		widthPx: pixels.widthPx,
+		heightPx: pixels.heightPx,
+		transmissionGeneration,
+		payloadDigest,
+	});
 }
 
 /** Return the row height of the tallest Kitty image registered or read from a line so far. */
@@ -484,27 +537,30 @@ export function getKittyImagePlacementRows(line: string): number | undefined {
 	return controls === undefined ? undefined : readKittyImageRows(controls);
 }
 
-/** Build a placement-only command for an image line emitted by {@link renderImage}. */
-export function getKittyImagePlacement(line: string): KittyImagePlacement | undefined {
-	const match = /\x1b_G([^;]*);/.exec(line);
-	if (!match) return undefined;
-	const metadata = getRegisteredKittyImageMetadataFromControls(match[1]);
-	if (!metadata) return undefined;
-
-	let commandStart = match.index;
-	let commandControls = match[1];
-	let transmissionEnd: number;
+function findKittyTransmissionEnd(line: string, command: RegExpExecArray): number | undefined {
+	let commandStart = command.index;
+	let commandControls = command[1];
 	while (true) {
 		const terminator = line.indexOf("\x1b\\", commandStart + KITTY_PREFIX.length);
 		if (terminator === -1) return undefined;
-		transmissionEnd = terminator + 2;
-		if (!/(?:^|,)m=1(?:,|$)/.test(commandControls)) break;
+		const transmissionEnd = terminator + 2;
+		if (!/(?:^|,)m=1(?:,|$)/.test(commandControls)) return transmissionEnd;
 		commandStart = transmissionEnd;
 		if (!line.startsWith(KITTY_PREFIX, commandStart)) return undefined;
 		const controlsEnd = line.indexOf(";", commandStart + KITTY_PREFIX.length);
 		if (controlsEnd === -1) return undefined;
 		commandControls = line.slice(commandStart + KITTY_PREFIX.length, controlsEnd);
 	}
+}
+
+/** Build a placement-only command for an image line emitted by {@link renderImage}. */
+export function getKittyImagePlacement(line: string): KittyImagePlacement | undefined {
+	const match = KITTY_COMMAND.exec(line);
+	if (!match) return undefined;
+	const metadata = getRegisteredKittyImageMetadataFromControls(match[1]);
+	if (!metadata) return undefined;
+	const transmissionEnd = findKittyTransmissionEnd(line, match);
+	if (transmissionEnd === undefined) return undefined;
 
 	const controls = match[1]
 		.split(",")

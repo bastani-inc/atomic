@@ -201,6 +201,7 @@ export {
 	type ImageProtocol,
 	type ImageRenderOptions,
 	imageFallback,
+	registerKittyImageLines,
 	renderImage,
 	resetCapabilitiesCache,
 	setCapabilities,
