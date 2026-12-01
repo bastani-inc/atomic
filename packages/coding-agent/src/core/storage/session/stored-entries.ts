@@ -64,8 +64,11 @@ const FINGERPRINT_SLICE_MS = 1;
 const FINGERPRINT_IDLE_MS = 20;
 /** Batches waiting past which fingerprints are taken without waiting for the stores to go idle. */
 const FINGERPRINT_WAITING = 100_000;
-/** Characters fingerprinted between looks at the clock. */
-const FINGERPRINT_STRIDE = 16_384;
+/**
+ * Characters fingerprinted between looks at the clock: few enough that a stride stays well within a slice before the
+ * loop is optimized, when it runs some 50 times slower (0.6 ms a stride against 2.4 ms for four times as many).
+ */
+const FINGERPRINT_STRIDE = 4_096;
 const OFFSET_A = 0x811c9dc5 | 0;
 const OFFSET_B = 0x9e3779b9 | 0;
 /** How far the fingerprint of the seq the background is in covers its JSON, and the fingerprint up to there. */
