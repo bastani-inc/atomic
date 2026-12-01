@@ -4,6 +4,8 @@ This package is Atomic's fork of `@earendil-works/pi-agent-core`. Its history up
 
 ## [Unreleased]
 
+## [0.10.26-alpha.1] - 2026-12-01
+
 ### Added
 
 - `prioritizeQueuedMessage` (an `AgentOptions` field and an `Agent` property) delivers the queued messages it returns true for ahead of every other queued message, first in, first out among themselves: first in their own lane, and a queued priority follow-up holds other steering until it is delivered. Without it both lanes stay first in, first out. `Agent.peekSteeringMessages()` previews what a run's next steering poll takes ([#6967](https://github.com/bastani-inc/atomic/pull/6967))

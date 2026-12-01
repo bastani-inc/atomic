@@ -4,6 +4,8 @@ This package is Atomic's fork of `@earendil-works/pi-tui`. Its history up to the
 
 ## [Unreleased]
 
+## [0.10.26-alpha.1] - 2026-12-01
+
 ### Added
 
 - `registerKittyImageLines(lines)` records the Kitty images in lines another process drew, such as Atomic's isolated engine, so this process crops them, finds them above a scroll view's viewport, and places them again without uploading an unchanged image twice ([#6966](https://github.com/bastani-inc/atomic/pull/6966))
