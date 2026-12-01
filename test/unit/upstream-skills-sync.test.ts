@@ -94,24 +94,28 @@ const liteparseSearchAdaptations: ReadonlyArray<readonly [atomic: string, canoni
 ];
 const liteparseCanonicalSearchSha256 = "72d960a0600ebcef1252c558159c5fa6b9e7ee23baad36a07ca878dd42cc9bfd";
 
-// vercel-labs/agent-desktop `skills/agent-desktop` at tag v1.3.1 (tree
-// ef953179861334f07a7ec948f1d34401de17b9b0) is a discovery stub; its references are
-// compiled into the CLI and printed by `agent-desktop skills get`, so only SKILL.md
-// is vendored. Its frontmatter is Atomic-owned and its body carries one documented
-// adaptation: the "Install and permissions" section. Removing that section must
-// reproduce upstream's body byte-for-byte, so a future sync reapplies it instead of
-// losing it, and no undocumented drift can hide.
+// vercel-labs/agent-desktop `skills/agent-desktop` at tag v1.4.0 (commit
+// 43d839c169979447d3f2773193fc99e41ee7fcde, tree b509439767dfc7cb042a658b69bb21147bc3cfcc)
+// holds only SKILL.md, the core guide the CLI compiles in and prints with
+// `agent-desktop skills get desktop`; the platform guides stay CLI-served through
+// `agent-desktop skills get platform`. v1.4.0 dropped the core guide's
+// `commands-*` and `workflows` references. Its frontmatter is Atomic-owned and its
+// body carries one documented adaptation: the "Install and permissions" section
+// before "First run". Removing that section must reproduce upstream's body
+// byte-for-byte, so a future sync reapplies it instead of losing it, and no
+// undocumented drift can hide.
 const agentDesktopUpstream = {
 	repo: "https://github.com/vercel-labs/agent-desktop",
 	path: "skills/agent-desktop",
-	ref: "refs/tags/v1.3.1",
-	treeSha: "ef953179861334f07a7ec948f1d34401de17b9b0",
+	ref: "refs/tags/v1.4.0",
+	treeSha: "b509439767dfc7cb042a658b69bb21147bc3cfcc",
 } as const;
-const agentDesktopSkillBodySha256 = "79f5c7734df27cf7f33de308dc0bc90e9d861eb541d138b2824f01f86d7b52de";
-const agentDesktopUpstreamSkillBodySha256 = "8306c49e2d17f9399704aba7ce5c6ca5d7a2b22b8de929bf5284063cbaf135cc";
+const agentDesktopSkillBodySha256 = "3c826e409386568a8d0ff2df4543db2bc9018c6bfb08879b6581ae7d91e9d549";
+const agentDesktopUpstreamSkillBodySha256 = "b609eee11bdc31680ff90909edcbabda55dcaf65a5b1e339c3e9e94177a3842a";
 
 // pbakaus/impeccable authoritative `.pi/skills/impeccable` distribution:
-// skill-v4.12.0 at fa1bee0b9c / commit e8bb44356318379e054dc61c46b1340060945d4f (engine 0.1.32)
+// skill-v4.12.1 at defb6fd273 / commit 4192acd317acc338a5e2a931eec6ba483af81698 (engine 0.1.33)
+// prior skill-v4.12.0 at fa1bee0b9c / commit e8bb44356318379e054dc61c46b1340060945d4f (engine 0.1.32)
 // prior skill-v4.11.1 at 2a8a0ca09eaf4a23daab9e910a7db259b11163cb (engine 0.1.31)
 // prior skill-v4.1.1 `.agents` distribution at 5a149f3fdb1b5793f10567233b1dcab98fc305fd
 //
@@ -208,7 +212,7 @@ const impeccableAdaptedPaths = new Set([
 	"scripts/live-browser-session.js",
 	"scripts/live-browser.js",
 ]);
-const IMPECCABLE_ENGINE_VERSION = "0.1.32";
+const IMPECCABLE_ENGINE_VERSION = "0.1.33";
 const IMPECCABLE_ENGINE_ASSETS = [
 	"impeccable-darwin-arm64",
 	"impeccable-darwin-x64",
@@ -420,7 +424,7 @@ describe("synced upstream skill trees", () => {
 			"scripts/live-browser-ignores.js",
 			"scripts/modern-screenshot.umd.js",
 		]);
-		assert.match(readFileSync(join(subagentSkills, "impeccable/SKILL.md"), "utf8"), /^version: 4\.12\.0\r?$/m);
+		assert.match(readFileSync(join(subagentSkills, "impeccable/SKILL.md"), "utf8"), /^version: 4\.12\.1\r?$/m);
 		assert.equal(
 			readFileSync(join(subagentSkills, "impeccable/scripts/VERSION"), "utf8").trim(),
 			IMPECCABLE_ENGINE_VERSION,
@@ -455,7 +459,7 @@ describe("synced upstream skill trees", () => {
 		]);
 	});
 
-	test("ships the exact Impeccable 4.12.0 tree with the pi distribution's launcher paths and modes", () => {
+	test("ships the exact Impeccable 4.12.1 tree with the pi distribution's launcher paths and modes", () => {
 		const skillRoot = join(subagentSkills, "impeccable");
 		assert.deepEqual(collectFiles(skillRoot, [], skillRoot).sort(), [...impeccableTree]);
 		// The `.pi` distribution names the launcher by its pi-native skill path and
@@ -466,8 +470,8 @@ describe("synced upstream skill trees", () => {
 		for (const [key, value] of [
 			["github-repo", "https://github.com/pbakaus/impeccable"],
 			["github-path", ".pi/skills/impeccable"],
-			["github-ref", "refs/tags/skill-v4.12.0"],
-			["github-tree-sha", "5b44dca3efd6753e95789aebe8b915716b4a6c32"],
+			["github-ref", "refs/tags/skill-v4.12.1"],
+			["github-tree-sha", "7e4cf3f4074ecb1d42bcf54be3eff408b62bfed3"],
 		] as const) {
 			assert.ok(frontmatter.split("\n").includes(`    ${key}: ${value}`));
 		}
@@ -479,8 +483,8 @@ describe("synced upstream skill trees", () => {
 		// Hash the sorted path and normalized content digest of each file. The
 		// unadapted snapshot comes directly from the tagged upstream tree.
 		for (const [adapted, expected] of [
-			[false, "904ea97a7a99b0d9a69e91822e6bd96853806897fb09546d1acac18dd1533ce4"],
-			[true, "6812214bcaf85c61a399536b000d3fd5e147fa2d16df99b2dddfe711ce255390"],
+			[false, "98301e75c6fb0597336591aad27db50af9ea310cb6331602f924b0ebbe61ec02"],
+			[true, "23c4823241735a0965d69ca37593fab3ba904e89228e9125fcbd694359138b02"],
 		] as const) {
 			const manifest = impeccableTree
 				.filter((path) => impeccableAdaptedPaths.has(path) === adapted)
@@ -769,17 +773,17 @@ describe("synced upstream skill trees", () => {
 		assert.doesNotMatch(readFileSync(join(liteparseSkill, "SKILL.md"), "utf8"), /effective-liteparse/u);
 	});
 
-	test("pins the agent-desktop v1.3.1 discovery stub with only its documented adaptation", () => {
+	test("pins the agent-desktop v1.4.0 core guide with only its documented adaptation", () => {
 		assert.deepEqual(collectFiles(agentDesktopSkill, [], agentDesktopSkill), ["SKILL.md"]);
 		const { frontmatter, body } = splitFrontmatter(canonicalText(readFileSync(join(agentDesktopSkill, "SKILL.md"))));
 		assert.equal(sha256(body), agentDesktopSkillBodySha256, "agent-desktop SKILL.md body drifted");
 		const start = body.indexOf("## Install and permissions\n");
-		const end = body.indexOf("## Shell syntax\n");
+		const end = body.indexOf("## First run\n");
 		assert.ok(start >= 0 && end > start, "lost Atomic's agent-desktop install and permissions section");
 		const adaptation = body.slice(start, end);
 		assert.match(adaptation, /npm install -g agent-desktop/u);
 		assert.match(adaptation, /agent-desktop status/u);
-		assert.match(adaptation, /agent-desktop permissions --guide/u);
+		assert.match(adaptation, /ask before running `agent-desktop permissions --guide`/u);
 		assert.match(adaptation, /do not run `npx skills add`/u);
 		assert.match(adaptation, /`agent-desktop sandbox create` only when the user explicitly asks/u);
 		assert.equal(
@@ -787,7 +791,9 @@ describe("synced upstream skill trees", () => {
 			agentDesktopUpstreamSkillBodySha256,
 			"agent-desktop SKILL.md body diverges from upstream beyond the documented adaptation",
 		);
-		assert.match(body, /agent-desktop skills get desktop/u);
+		assert.match(body, /agent-desktop skills get platform/u);
+		// The core guide's references were retired in v1.4.0; the adaptation must not send agents to them.
+		assert.doesNotMatch(body, /commands-(?:observation|interaction|system)/u);
 		assert.doesNotMatch(body, /cua-driver|PyAutoGUI|pyautogui/iu);
 		assert.match(frontmatter, /^name: agent-desktop$/mu);
 		assert.match(frontmatter, /^hidden: true$/mu);

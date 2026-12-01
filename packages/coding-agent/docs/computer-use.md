@@ -75,7 +75,6 @@ Full version-matched manuals live inside the CLI itself:
 agent-desktop status                      # platform, permissions, supported surfaces
 agent-desktop skills get desktop          # observe/act/verify loop and retry rules
 agent-desktop skills get platform         # OS-specific behavior and limits
-agent-desktop skills get desktop <topic>  # commands-observation, commands-interaction, commands-system, workflows
 ```
 
 ### Install and check readiness
@@ -108,7 +107,7 @@ Keep five operational rules in mind:
 
 - **Retry only when safe.** Action responses report delivery status (`disposition.retry` on `data` or `error`). Retry automatically only when `retry` is `"safe"` (or on a `TIMEOUT` where element identity could not be resolved, meaning nothing was sent). Otherwise inspect live state (`get`, `is`, a fresh snapshot, or `details.post_state`) before acting again so you do not submit or toggle twice. If `details.retryable` is `false`, waiting will not resolve the error.
 - **Refresh stale refs.** Refs belong to one snapshot. Drilling with `--root` replaces old refs inside that subtree (returning `STALE_REF` if reused) while keeping refs outside it valid. On `STALE_REF` or `SNAPSHOT_NOT_FOUND`, take a fresh snapshot.
-- **Repeated twin controls on Windows and Linux.** On macOS, identical twin buttons (such as Delete buttons in a list) each keep a distinct ref. On Windows and Linux, a ref only resolves when it is unique across the window—identical twins return `AMBIGUOUS_TARGET` and have no ref path, requiring `--headed mouse-click --xy X,Y` (which takes focus and is refused on Linux Wayland). If a snapshot timed out before capturing the full window, retake it with a larger `--timeout-ms`.
+- **Repeated twin controls on Windows and Linux.** On macOS, identical twin buttons (such as Delete buttons in a list) each keep a distinct ref. On Windows and Linux, a ref only resolves when it is unique in the window or inside its nearest unique ancestor (such as a table cell inside its row). Identical twins that no unique ancestor separates return `AMBIGUOUS_TARGET`; choose a distinct control, or with approval for physical input use `--headed mouse-click --xy X,Y` (which takes focus and is refused on Linux Wayland). If a snapshot was incomplete, retake it with a larger `--timeout-ms`.
 - **Headless first and overlays.** Ref actions use semantic accessibility APIs without stealing focus, cursor, or clipboard. Use `--headed` only when physical input (double-click, hover, drag) is needed and approved—never as a fallback for a failed headless call. Destructive shortcuts (quit, lock) require `--force`. When an action opens a menu, sheet, or alert, snapshot that overlay directly without `--skeleton`.
 - **Sessions, PowerShell, and Electron CDP.** Isolate concurrent runs with `agent-desktop session start --name run-1` and `--session` (or `AGENT_DESKTOP_SESSION`), ending only your own session. In PowerShell, quote every ref (`'@s8f3k2p9:e12'`) so `@` does not trigger splatting. To inspect web content inside a freshly launched Chromium or Electron app, run `agent-desktop launch "App" --cdp` and connect with `agent-browser connect <port>`—then close the app when finished, since any local process under your user can access an open CDP port.
 
@@ -117,7 +116,7 @@ Keep five operational rules in mind:
 On Apple Silicon Macs (macOS 13+), `agent-desktop sandbox` runs isolated local macOS VMs (Linux and Windows have no built-in sandbox provider; run `agent-desktop` inside a self-managed Docker container instead):
 
 ```bash
-agent-desktop sandbox install macos                                 # build and sign the VM host
+agent-desktop sandbox install macos                                 # build and sign the VM host and guest agent
 agent-desktop sandbox create demo --provider macos --set from=base  # clone a configured VM
 agent-desktop sandbox start demo                                    # start headless (add --window for UI)
 agent-desktop sandbox status demo                                   # wait until state is "running"
@@ -128,7 +127,7 @@ agent-desktop sandbox stop demo && agent-desktop sandbox rm demo
 Sandbox names use 1–32 lowercase letters, digits, or hyphens starting with a letter or digit. `create` takes one source: `--set from=<sandbox>` (recommended), `--set ipsw=latest`, or `--set ipsw=<path>` (a multi-gigabyte macOS IPSW system restore image; first-time IPSW installs are experimental). Check `state` and `next` in JSON output rather than assuming `ok: true` means ready: states progress through `unavailable`, `missing`, `ready`, `working`, `needs_setup`, `running`, `stopped`, and `broken`. Stop a running sandbox before `rm`.
 
 <Warning>
-**Sandbox isolation boundary.** A macOS sandbox isolates the desktop, not the network. Sandboxes on the same host share a virtual network and can reach host network services, so keep one trust level per host. Each sandbox stores its pinned SSH key under `<state root>/sandboxes/<name>/`, and inside the guest Accessibility belongs to `sshd-keygen-wrapper`.
+**Sandbox isolation boundary.** A macOS sandbox isolates the desktop, not the network. Sandboxes on the same host share a virtual network and can reach host network services, so keep one trust level per host. The host reaches each guest through the `agent-desktop-guest` agent over the VM's own socket device, which runs only the guest's `agent-desktop` and never a shell, and inside the guest Accessibility belongs to `agent-desktop-guest`.
 </Warning>
 
 ### Coverage and limits {#coverage-and-limits}
@@ -282,7 +281,7 @@ When delegating computer use to subagents, keep desktop control with one agent a
 | Empty app tree or `PERM_DENIED` on macOS | Run `agent-desktop permissions --guide` and grant Accessibility (plus Screen Recording for screenshots) to the launching terminal app. |
 | No apps or empty surfaces on Linux | Run inside the graphical session with an active AT-SPI bus (not a bare SSH shell, TTY, or container) and recheck `agent-desktop status`. |
 | `STALE_REF` or `SNAPSHOT_NOT_FOUND` | Take a fresh snapshot (`--root` drills invalidate earlier refs inside that subtree) and act on the new ref. |
-| `AMBIGUOUS_TARGET` on Windows or Linux | Identical twin controls have no ref path; target a unique control or use `--headed mouse-click --xy X,Y` (X11/Windows only, refused on Wayland). If caused by a slow window capture, raise `--timeout-ms`. |
+| `AMBIGUOUS_TARGET` on Windows or Linux | Identical twin controls that no unique ancestor (such as their row) separates have no ref path; target a unique control or, with approval for physical input, use `--headed mouse-click --xy X,Y` (X11/Windows only, refused on Wayland). If caused by an incomplete window capture, raise `--timeout-ms`. |
 | Action succeeded or timed out, and UI looks unchanged | Use `wait` or read live state back before retrying. Retry automatically only when `disposition.retry` is `"safe"`. |
 | Incomplete desktop snapshot | Drill with `--root` or increase `--timeout-ms` (cold Chromium/Electron apps can take 10–25 seconds to expose their web tree). |
 | Black screenshot or input in wrong app | Check Screen Recording permission, X11 vs. Wayland, locked remote sessions, window focus, display scaling, and exclusive desktop ownership. |

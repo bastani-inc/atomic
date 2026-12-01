@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the bundled `agent-desktop` skill to v1.4.0. It now carries the CLI's full core guide: actions stay headless unless you ask for a visible or physical one, `close-app --force` needs your consent to lose unsaved work, and results are verified by the effect an action had. Agents now ask before opening the macOS permission guide.
+- Updated the bundled `impeccable` skill to v4.12.1 with engine v0.1.33. If you sign in to Impeccable, its uploads no longer include the name of the folder a repository without a remote sits in, and an upload stops as soon as you switch that kind of upload off.
+
+### Fixed
+
+- The `why` skill now finds and calls MCP tools through codemode and their `mcp__<server>__<tool>` names, and sends sign-in problems to `/mcp`, instead of naming an `mcp` tool Atomic no longer has.
+
 ## [0.10.24] - 2026-11-30
 
 ### Fixed

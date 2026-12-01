@@ -112,19 +112,21 @@ subagent({ action: "list" })
 
 Keep each listed agent's declared model and fallback policy unless the user explicitly requests an available override.
 
-Inspect Atomic's MCP status, then list or search its lazily discovered tool metadata:
+Atomic lists connected MCP servers in the system prompt and names their tools `mcp__<server>__<tool>`. Most are callable only from codemode, so list, search, and inspect them there:
 
 ```typescript
-mcp({})
-mcp({ server: "<server-name>" })
-mcp({ search: "issue ticket docs chat observability errors analytics" })
+ALL_TOOLS.filter((tool) => tool.name.startsWith("mcp__"))
+await describeNamespace("mcp__<server>")
+await searchTools("issue ticket docs chat observability errors analytics")
 ```
 
-Use `mcp({ connect: "<server-name>" })` only when metadata is stale or the server must authenticate/connect before use. Use `mcp({ describe: "<tool-name>" })` to inspect a tool's schema, then call it with a JSON string:
+Inspect a tool's schema with `await describeTool("mcp__<server>__<tool>")`, then call it and check `isError` before reading `structuredContent` or the text blocks in `content`:
 
 ```typescript
-mcp({ tool: "<tool-name>", args: "{\"query\":\"<target symbols, commits, PRs, and dates>\"}" })
+await tools.mcp__<server>__<tool>({ query: "<target symbols, commits, PRs, and dates>" })
 ```
+
+A server with `direct` tools also declares them as ordinary tools; `tool_search` activates `deferred` ones. If a server is missing, disconnected, or needs sign-in, ask the user to fix it from `/mcp` and record the category as a gap until then.
 
 Map each available MCP server or tool to one evidence category:
 
@@ -159,7 +161,7 @@ If the locator finds relevant documents, follow with `codebase-research-analyzer
 
 ### Query MCP-backed categories from the parent
 
-Atomic's built-in repository specialists do not automatically receive every configured MCP tool. Query each matching MCP category from the parent with `mcp({ tool, args })`, issuing independent calls concurrently when possible. Build each query from:
+Atomic's built-in repository specialists do not automatically receive every configured MCP tool. Query each matching MCP category from the parent with its `mcp__<server>__<tool>` call, issuing independent calls concurrently (`Promise.allSettled()` in one codemode script) when possible. Build each query from:
 
 1. The base method in `references/investigator-prompt.md`
 2. The category playbook in `references/sources/<source>.md`, adapted through `references/source-playbook.md`
@@ -256,7 +258,7 @@ After the Sources Consulted block, if the user's `why` question is a precursor t
 - **Sycophantic agreement**. If the user suggests a reason ("I assume this is for performance?"), treat it as a hypothesis and check the evidence independently, don't just confirm it.
 - **Skipping the gaps section**. An honest accounting of what you couldn't find out is part of the value.
 - **Skipping investigations by anticipation**. Deciding up front that "long-form docs probably don't have this" or "this isn't an error tracking thing" without searching. The default-to-all-seven posture prevents this. A null result is a data point; a skipped search is a blind spot.
-- **Collapsing all searches into one vague task**. Each evidence system has its own query vocabulary, result shape, and pitfalls. Keep one independent query per category, using Atomic repository specialists for local evidence and parent-side `mcp(...)` calls for configured external systems.
+- **Collapsing all searches into one vague task**. Each evidence system has its own query vocabulary, result shape, and pitfalls. Keep one independent query per category, using Atomic repository specialists for local evidence and parent-side `mcp__<server>__<tool>` calls for configured external systems.
 
 ## Reference Files
 
