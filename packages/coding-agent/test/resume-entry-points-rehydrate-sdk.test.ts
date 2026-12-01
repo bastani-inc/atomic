@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test, vi } from "vitest";
+import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.ts";
 import { parseArgs } from "../src/cli/args.js";
 import type { AgentSession } from "../src/core/agent-session.js";
 import { renameReplacing } from "../src/core/rename-retry.js";
@@ -333,10 +334,9 @@ describe("createAgentSession with a session recorded on another node (#4329)", (
 		const store = await storeFor(selection);
 		const settingsManager = settings(appendLineCommand(marker, "ran"));
 		const { createAgentSession } = await import("../src/core/sdk.js");
-		const { getModel } = await import("@bastani/atomic-ai/compat");
 		const { session } = await createAgentSession({
 			agentDir,
-			model: getModel("anthropic", "claude-sonnet-4-5")!,
+			model: getFixtureModel("anthropic", "claude-haiku-4-5"),
 			builtins: NO_BUILTINS,
 			settingsManager,
 			sessionManager: await SessionManager.open(store, sessionId),
@@ -357,7 +357,6 @@ describe("createAgentSession with a session recorded on another node (#4329)", (
 		const restored = fixture.sandbox.path("restored-for-the-run");
 		fixture.sandbox.write(join(restored, "state.txt"), "in the run's restored worktree\n");
 		const { createAgentSession } = await import("../src/core/sdk.js");
-		const { getModel } = await import("@bastani/atomic-ai/compat");
 		const restore = {
 			from: recorded,
 			to: restored,
@@ -370,7 +369,7 @@ describe("createAgentSession with a session recorded on another node (#4329)", (
 			createAgentSession({
 				agentDir: fixture.sandbox.path("agent"),
 				cwd: restored,
-				model: getModel("anthropic", "claude-sonnet-4-5")!,
+				model: getFixtureModel("anthropic", "claude-haiku-4-5"),
 				builtins: NO_BUILTINS,
 				settingsManager: settings(),
 				sessionManager: SessionManager.inMemory(restored),
@@ -386,11 +385,10 @@ describe("createAgentSession with a session recorded on another node (#4329)", (
 		const { sessionId, clone } = await sessionRecordedElsewhere(selection);
 		const store = await storeFor(selection);
 		const { createAgentSession } = await import("../src/core/sdk.js");
-		const { getModel } = await import("@bastani/atomic-ai/compat");
 		setWorktreeSnapshotGit(async () => ({ path: fixture.sandbox.path("no-git"), env: {} }));
 		const { session } = await createAgentSession({
 			agentDir: fixture.sandbox.path("agent"),
-			model: getModel("anthropic", "claude-sonnet-4-5")!,
+			model: getFixtureModel("anthropic", "claude-haiku-4-5"),
 			builtins: NO_BUILTINS,
 			settingsManager: settings(),
 			sessionManager: await SessionManager.open(store, sessionId),
@@ -404,10 +402,9 @@ describe("createAgentSession with a session recorded on another node (#4329)", (
 
 	const createOn = async (options: Partial<CreateAgentSessionOptions>) => {
 		const { createAgentSession } = await import("../src/core/sdk.js");
-		const { getModel } = await import("@bastani/atomic-ai/compat");
 		const { session } = await createAgentSession({
 			agentDir: fixture.sandbox.path("agent"),
-			model: getModel("anthropic", "claude-sonnet-4-5")!,
+			model: getFixtureModel("anthropic", "claude-haiku-4-5"),
 			builtins: NO_BUILTINS,
 			...options,
 		});

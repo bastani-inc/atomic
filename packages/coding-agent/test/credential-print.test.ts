@@ -1320,7 +1320,7 @@ describe("atomic auth on the wire", () => {
 			const agentDir = agentDirWith({ anthropic: { type: "api_key", key: "sk-ant-print-me" } });
 
 			const result = await runCliProcess(
-				["auth", "print-api-key", "--model", "claude-sonnet-4-5", "--provider", "anthropic"],
+				["auth", "print-api-key", "--model", "claude-sonnet-4-6", "--provider", "anthropic"],
 				{ cwd: agentDir, env: cliEnv(agentDir) },
 			);
 
@@ -1577,7 +1577,7 @@ describe("atomic auth on the wire", () => {
 			// buffered, and the invariant has to hold on every outcome.
 			for (let attempt = 0; attempt < 3; attempt++) {
 				const result = await runCliWithClosedStdout(
-					["auth", "print-api-key", "--model", "claude-sonnet-4-5", "--provider", "anthropic"],
+					["auth", "print-api-key", "--model", "claude-sonnet-4-6", "--provider", "anthropic"],
 					{ cwd: agentDir, env: cliEnv(agentDir) },
 				);
 
@@ -1644,20 +1644,20 @@ describe("atomic auth on the wire", () => {
 				"auth",
 				"print-api-key",
 				"--model",
-				"claude-sonnet-4-5",
+				"claude-sonnet-4-6",
 				"--min-expiry",
 				"30m",
 			]);
 			expect(minExpiryOnApiKey.code).toBe(1);
 
-			const disallowedFlag = await run(["auth", "print-api-key", "--model", "claude-sonnet-4-5", "--print"]);
+			const disallowedFlag = await run(["auth", "print-api-key", "--model", "claude-sonnet-4-6", "--print"]);
 			expect(disallowedFlag.code).toBe(1);
 
 			const helpAfterTerminator = await run([
 				"auth",
 				"print-api-key",
 				"--model",
-				"claude-sonnet-4-5",
+				"claude-sonnet-4-6",
 				"--",
 				"--help",
 			]);
@@ -1673,7 +1673,7 @@ describe("atomic auth on the wire", () => {
 				"auth",
 				"print-bearer-token",
 				"--model",
-				"claude-sonnet-4-5",
+				"claude-sonnet-4-6",
 				"--provider",
 				"anthropic",
 			]);
@@ -1707,7 +1707,7 @@ describe("atomic auth on the wire", () => {
 			const before = readFileSync(authPath, "utf8");
 
 			const result = await runCliProcess(
-				["auth", "print-bearer-token", "--model", "claude-sonnet-4-5", "--provider", "anthropic"],
+				["auth", "print-bearer-token", "--model", "claude-sonnet-4-6", "--provider", "anthropic"],
 				{ cwd: agentDir, env: cliEnv(agentDir) },
 			);
 
@@ -1736,7 +1736,7 @@ describe("atomic auth on the wire", () => {
 				["auth", "logout", "-h"],
 				["auth", "print-api-key", "--help"],
 				["auth", "print-api-key", "-h"],
-				["auth", "print-api-key", "--model", "claude-sonnet-4-5", "--help"],
+				["auth", "print-api-key", "--model", "claude-sonnet-4-6", "--help"],
 				["auth", "print-bearer-token", "--help"],
 				["auth", "print-bearer-token", "-h"],
 				["auth", "check", "--help"],
@@ -1792,7 +1792,7 @@ describe("atomic auth on the wire", () => {
 				["--", "--min-expiry=30m"],
 			]) {
 				const result = await runCliProcess(
-					["auth", "print-api-key", "--model", "claude-sonnet-4-5", "--provider", "anthropic", ...spelling],
+					["auth", "print-api-key", "--model", "claude-sonnet-4-6", "--provider", "anthropic", ...spelling],
 					{ cwd: agentDir, env: cliEnv(agentDir) },
 				);
 
@@ -1835,7 +1835,7 @@ describe("atomic auth on the wire", () => {
 				opencode: { type: "api_key", key: "sk-oc-print-me" },
 			});
 
-			const ambiguous = await runCliProcess(["auth", "print-api-key", "--model", "claude-sonnet-4-5"], {
+			const ambiguous = await runCliProcess(["auth", "print-api-key", "--model", "claude-sonnet-4-6"], {
 				cwd: agentDir,
 				env: cliEnv(agentDir),
 			});

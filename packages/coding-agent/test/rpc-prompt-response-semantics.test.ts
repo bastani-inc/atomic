@@ -286,7 +286,7 @@ describe("RPC prompt response semantics", () => {
 	});
 
 	it("blocks unsupported prompts but stays live for set_model recovery", async () => {
-		const model = getFixtureModel("anthropic", "claude-sonnet-4-5");
+		const model = getFixtureModel("anthropic", "claude-haiku-4-5");
 		if (!model) throw new Error("missing recovery model");
 		const { lineHandler, cleanup } = await startRpcMode({
 			withAuth: true,

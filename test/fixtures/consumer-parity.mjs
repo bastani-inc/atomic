@@ -100,7 +100,7 @@ try {
 		process.env.NODE_ENV = "production";
 		delete process.env.NODE_TEST_CONTEXT;
 		const { createAssistantMessageEventStream, getModel } = await import("@bastani/atomic-ai/compat");
-		const model = { ...getModel("anthropic", "claude-sonnet-4-5"), provider: "packed-child", id: "fixture" };
+		const model = { ...getModel("anthropic", "claude-haiku-4-5"), provider: "packed-child", id: "fixture" };
 		let childCalls = 0;
 		modelRuntime.registerProvider(model.provider, {
 			api: model.api,
@@ -222,7 +222,7 @@ try {
 		);
 		const { Type } = await import("@bastani/atomic-ai");
 		const { createAssistantMessageEventStream, getModel } = await import("@bastani/atomic-ai/compat");
-		const model = { ...getModel("anthropic", "claude-sonnet-4-5"), provider: "packed-malformed" };
+		const model = { ...getModel("anthropic", "claude-haiku-4-5"), provider: "packed-malformed" };
 		const malformed = {
 			probe: 'Expected \',\' or \'}\' after property value in JSON at position 12\n\nReceived arguments:\n{"value":"a" "b"}',
 			write: 'Unterminated string in JSON at position 30\n\nReceived arguments:\n{"path":"malformed.txt","content":"cut',
@@ -337,7 +337,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 			join(root, "agent", "mcp.json"),
 			JSON.stringify({ mcpServers: { packed: { command: process.execPath, args: [mcpFixture], exposure: "direct" } } }),
 		);
-		const model = { ...getModel("anthropic", "claude-sonnet-4-5"), provider: "packed-fixture" };
+		const model = { ...getModel("anthropic", "claude-haiku-4-5"), provider: "packed-fixture" };
 		const invocations = [
 			["write", { path: "receipt.txt", content: "packed coding tool" }],
 			["read", { path: "receipt.txt" }],

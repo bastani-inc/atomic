@@ -13,7 +13,7 @@ import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 
 const NO_BUILTINS = { subagents: false, mcp: false, "web-access": false, intercom: false } as const;
-const CHAT = "anthropic/claude-sonnet-4-5";
+const CHAT = "anthropic/claude-haiku-4-5";
 const CLASSIFIER = "openai-decisions/gpt-6-luna";
 const COMPACTOR = "morph/morph-compactor";
 const UNKNOWN = "acme/not-registered";
@@ -70,7 +70,7 @@ describe("compaction settings after the clear-and-recover change", () => {
 		const { session } = await createAgentSession({
 			cwd: tempDir,
 			agentDir,
-			model: getFixtureModel("anthropic", "claude-sonnet-4-5")!,
+			model: getFixtureModel("anthropic", "claude-haiku-4-5")!,
 			settingsManager,
 			sessionManager: SessionManager.inMemory(tempDir),
 			authStorage,
@@ -162,7 +162,7 @@ describe("compaction settings after the clear-and-recover change", () => {
 	it("a project selection is migrated once the project is trusted", async () => {
 		writeSettings({}, { compactionModel: CHAT });
 		const settingsManager = SettingsManager.create(tempDir, agentDir, { projectTrusted: false });
-		const models = [{ ...getFixtureModel("anthropic", "claude-sonnet-4-5")! }] as Parameters<
+		const models = [{ ...getFixtureModel("anthropic", "claude-haiku-4-5")! }] as Parameters<
 			typeof migrateCompactionModelSettings
 		>[1];
 		assert.deepEqual(migrateCompactionModelSettings(settingsManager, models), []);
@@ -202,7 +202,7 @@ describe("compaction settings after the clear-and-recover change", () => {
 				else state.global = model;
 			},
 		};
-		const models = [{ ...getFixtureModel("anthropic", "claude-sonnet-4-5")! }] as Parameters<
+		const models = [{ ...getFixtureModel("anthropic", "claude-haiku-4-5")! }] as Parameters<
 			typeof migrateCompactionModelSettings
 		>[1];
 		assert.deepEqual(migrateCompactionModelSettings(settings, models), [{ scope: "global", from: CHAT }]);
@@ -212,7 +212,7 @@ describe("compaction settings after the clear-and-recover change", () => {
 	});
 
 	it("a value that cannot be persisted still resolves to auto at compaction time", () => {
-		const models = [{ ...getFixtureModel("anthropic", "claude-sonnet-4-5")! }] as Parameters<
+		const models = [{ ...getFixtureModel("anthropic", "claude-haiku-4-5")! }] as Parameters<
 			typeof resolveCompactionModel
 		>[1];
 		assert.deepEqual(resolveCompactionModel(CHAT, models), {
@@ -231,7 +231,7 @@ describe("compaction settings after the clear-and-recover change", () => {
 		let catalogCalls = 0;
 		const lazyModels = () => {
 			catalogCalls += 1;
-			return [{ ...getFixtureModel("anthropic", "claude-sonnet-4-5")! }] as Parameters<
+			return [{ ...getFixtureModel("anthropic", "claude-haiku-4-5")! }] as Parameters<
 				typeof resolveCompactionModel
 			>[1];
 		};

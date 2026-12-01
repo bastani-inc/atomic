@@ -118,7 +118,7 @@ test(
 				undefined,
 				"nothing loaded the implementation before the switch",
 			);
-			await client.setModel("anthropic", "claude-sonnet-4-5");
+			await client.setModel("anthropic", "claude-haiku-4-5");
 			const deadline = Date.now() + MODULE_LOAD_WAIT_MS;
 			let loadedAt = anthropicImplementationLoadOffset(readModuleLog(log));
 			while (loadedAt === undefined && Date.now() < deadline) {

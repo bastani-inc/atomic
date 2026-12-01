@@ -39,7 +39,7 @@ useTemporaryAgentDir();
 const NATIVE_MODEL = "claude-opus-5-5";
 const FLAT_MODEL = "claude-sonnet-4-6";
 /** A Claude model that thinks within a fixed token budget. */
-const BUDGET_MODEL = "claude-sonnet-4-5";
+const BUDGET_MODEL = "claude-haiku-4-5";
 
 let sandbox: GitSandbox;
 let server: RecordingAnthropicServer;

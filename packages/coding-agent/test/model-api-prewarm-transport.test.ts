@@ -103,7 +103,7 @@ describe("the API implementation a prewarm loads", () => {
 		await prewarmModelApi(runtime.getModel("proxy", "proxy-model"), runtime);
 		// An extension that streams a built-in provider's requests itself.
 		runtime.registerProvider("anthropic", { api: "anthropic-messages", streamSimple: ownStream });
-		await prewarmModelApi(runtime.getModel("anthropic", "claude-sonnet-4-5"), runtime);
+		await prewarmModelApi(runtime.getModel("anthropic", "claude-haiku-4-5"), runtime);
 		// An alias of a provider an extension streams.
 		runtime.registerProvider("proxy-alias", { aliasOf: "proxy" });
 		await prewarmModelApi({ provider: "proxy-alias", api: "anthropic-messages" }, runtime);
@@ -193,7 +193,7 @@ describe("the API implementation a prewarm loads", () => {
 		});
 		try {
 			const loads = countLoads("anthropic-messages");
-			await session.setModel(runtime.getModel("anthropic", "claude-sonnet-4-5")!);
+			await session.setModel(runtime.getModel("anthropic", "claude-haiku-4-5")!);
 			assert.equal(loads.count, 1);
 			await session.setModel(runtime.getModel("proxy", "proxy-model")!);
 			assert.equal(loads.count, 1);
@@ -219,7 +219,7 @@ describe("the API implementation a prewarm loads", () => {
 			resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noContextFiles: true },
 		});
 		const proxy = runtime.getModel("proxy", "proxy-model")!;
-		const anthropic = runtime.getModel("anthropic", "claude-sonnet-4-5")!;
+		const anthropic = runtime.getModel("anthropic", "claude-haiku-4-5")!;
 		const { session } = await createAgentSessionFromServices({
 			services,
 			sessionManager: SessionManager.inMemory(cwd),
@@ -254,7 +254,7 @@ describe("the API implementation a prewarmed engine loads while it waits for its
 		const cwd = tempDir("atomic-prewarm-project-");
 		writeFileSync(
 			join(agentDir, "settings.json"),
-			JSON.stringify({ defaultProvider: "anthropic", defaultModel: "claude-sonnet-4-5", ...settings }),
+			JSON.stringify({ defaultProvider: "anthropic", defaultModel: "claude-haiku-4-5", ...settings }),
 		);
 		return { agentDir, cwd };
 	}
@@ -311,7 +311,7 @@ describe("the API implementation a prewarmed engine loads while it waits for its
 				anthropic: {
 					baseUrl: "http://127.0.0.1:9/v1",
 					api: "openai-completions",
-					models: [modelConfig("claude-sonnet-4-5", "openai-completions")],
+					models: [modelConfig("claude-haiku-4-5", "openai-completions")],
 				},
 			},
 		});
@@ -361,7 +361,7 @@ describe("the API implementation a prewarmed engine loads while it waits for its
 					join(agentDir, "settings.json"),
 					JSON.stringify({
 						defaultProvider: "anthropic",
-						defaultModel: "claude-sonnet-4-5",
+						defaultModel: "claude-haiku-4-5",
 						defaultProjectTrust: "always",
 					}),
 				),
