@@ -133,17 +133,7 @@ type ObjectMember = Extract<Expression, { type: "ObjectExpression" }>["propertie
 type PropertyValue = Extract<ObjectMember, { type: "ObjectProperty" }>["value"];
 
 /** Chained members that leave a `test`/`describe` declarer callable with the same arguments. */
-const PLAIN_MODIFIERS = new Set([
-	"only",
-	"skip",
-	"todo",
-	"fails",
-	"failing",
-	"serial",
-	"concurrent",
-	"sequential",
-	"shuffle",
-]);
+const PLAIN_MODIFIERS = new Set(["only", "skip", "todo", "fails", "failing", "serial", "concurrent", "shuffle"]);
 /** Members called with arguments that return a declarer: `test.skipIf(cond)(...)`, `test.extend({...})(...)`. */
 const CONDITION_MODIFIERS = new Set(["skipIf", "runIf", "extend"]);
 /** Members called with a case table that return a declarer: `test.each(rows)(...)`. */

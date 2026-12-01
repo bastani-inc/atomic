@@ -10,7 +10,7 @@ import {
 import { moduleDir, sleep } from "../helpers/runtime.js";
 import { DefaultMainDriver, isAlive, waitForExit } from "./fixtures/default-main-driver.ts";
 
-const serialTest = process.platform === "win32" ? test.sequential.skip : test.sequential;
+const posixTest = process.platform === "win32" ? test.skip : test;
 
 const ENGINE_ENV: Record<string, string> = {
 	ATOMIC_INTERACTIVE_ENGINE_CHILD: "1",
@@ -56,7 +56,7 @@ test("scrubInteractiveEngineEnv removes every engine key, preserves the rest, an
  * contained the values, and this probe uses exactly the omitted-env spawn shape
  * that would expose a stale launch map.
  */
-serialTest(
+posixTest(
 	"a real engine child and its omitted-env subprocesses never see the control values",
 	async () => {
 		const temp = mkdtempSync(join(tmpdir(), "atomic-engine-env-"));

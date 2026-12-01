@@ -39,7 +39,7 @@ function hostStallBoundMs(blockMs: number): number {
 	return blockMs / 2;
 }
 
-test.sequential(
+test(
 	"the real agent path isolates a blocking extension tool and reports its child PID",
 	async () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "atomic-engine-isolation-"));
@@ -168,7 +168,7 @@ test("remote custom components render and receive input through the engine proto
 	service.dispose();
 });
 
-test.sequential(
+test(
 	"startup custom UI can unblock engine binding after transport readiness",
 	async () => {
 		const client = new RpcClient({
@@ -216,7 +216,7 @@ test.sequential(
 	REAL_ENGINE_ISOLATION_TEST_TIMEOUT_MS,
 );
 
-test.sequential(
+test(
 	"blocking extension initialization cannot delay creation of the interactive host",
 	async () => {
 		const ticks: number[] = [performance.now()];

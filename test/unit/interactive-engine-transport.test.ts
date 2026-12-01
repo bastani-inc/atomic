@@ -350,7 +350,7 @@ test("chat-error policy: watchdog diagnostics stay internal while concrete failu
 	);
 });
 
-test.sequential("synchronous callback publishes activity before entering user code", () => {
+test("synchronous callback publishes activity before entering user code", () => {
 	let started = false;
 	setCallbackActivityReporter({
 		started: () => {

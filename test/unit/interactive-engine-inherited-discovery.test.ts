@@ -14,7 +14,7 @@ import {
 	spawnProcess,
 } from "../helpers/runtime.js";
 
-const serialTest = process.platform === "win32" ? test.sequential.skip : test.sequential;
+const posixTest = process.platform === "win32" ? test.skip : test;
 const PREFIX = "@@ATOMIC_TEST@@";
 const INHERITED_DISCOVERY_TIMEOUT_MS = 60_000;
 const INHERITED_REPORT_TIMEOUT_MS = 30_000;
@@ -238,7 +238,7 @@ async function waitForCommand(driver: InteractiveDriver): Promise<Set<string>> {
 	return names;
 }
 
-serialTest(
+posixTest(
 	"isolated interactive mode discovers and runs compatible inherited Pi extensions without durable recovery (#3468)",
 	async () => {
 		const temp = mkdtempSync(join(tmpdir(), "atomic-inherited-tui-"));
@@ -284,7 +284,7 @@ serialTest(
 	INHERITED_DISCOVERY_TIMEOUT_MS,
 );
 
-serialTest(
+posixTest(
 	"isolated interactive mode preserves an explicit Atomic agent directory override",
 	async () => {
 		const temp = mkdtempSync(join(tmpdir(), "atomic-explicit-tui-"));

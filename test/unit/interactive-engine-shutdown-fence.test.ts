@@ -20,7 +20,7 @@ import { RESTART_CANCELLED_MESSAGE } from "../../packages/coding-agent/src/modes
 import { createHarness, type Harness } from "../../packages/coding-agent/test/suite/harness.ts";
 import { bunExecutable, moduleDir, sleep } from "../helpers/runtime.js";
 
-const serialTest = process.platform === "win32" ? test.sequential.skip : test.sequential;
+const posixTest = process.platform === "win32" ? test.skip : test;
 
 function isAlive(pid: number): boolean {
 	try {
@@ -145,7 +145,7 @@ test("a generation that dies after shutdown starts no replacement", async () => 
 	assert.equal(calls.restarts, 0);
 });
 
-serialTest(
+posixTest(
 	"an explicit stop during a restart prevents the replacement from spawning",
 	async () => {
 		const client = new RpcClient({
@@ -196,7 +196,7 @@ serialTest(
 	60_000,
 );
 
-serialTest(
+posixTest(
 	"a second stop after restart begins still cancels the replacement",
 	async () => {
 		const client = createBlockingClient();
@@ -237,7 +237,7 @@ serialTest(
 	60_000,
 );
 
-serialTest(
+posixTest(
 	"isolated runtime disposal leaves no child after an overlapping replacement",
 	async () => {
 		const harness = await createHarness();

@@ -19,7 +19,7 @@ import { DefaultMainDriver, type HarnessReport, isAlive, waitForExit } from "./f
  * POSIX-only for the same reason as the sibling default-main suite: it drives
  * SIGKILL and kill(pid, 0) process-tree semantics.
  */
-const serialTest = process.platform === "win32" ? test.sequential.skip : test.sequential;
+const posixTest = process.platform === "win32" ? test.skip : test;
 
 const FORBIDDEN_TEXT = ["Engine terminated;", "result unknown; inspect side effects before retrying"];
 
@@ -71,7 +71,7 @@ async function mountFrozenCustomUi(driver: DefaultMainDriver, command: string, m
 	return initial.enginePid!;
 }
 
-serialTest(
+posixTest(
 	"engine death tears down a mounted inline remote custom UI and restores the editor",
 	async () => {
 		const temp = mkdtempSync(join(tmpdir(), "atomic-engine-death-inline-"));
@@ -143,7 +143,7 @@ serialTest(
 	45_000,
 );
 
-serialTest(
+posixTest(
 	"engine death hides a mounted overlay remote custom UI and returns focus to the editor",
 	async () => {
 		const temp = mkdtempSync(join(tmpdir(), "atomic-engine-death-overlay-"));
@@ -190,7 +190,7 @@ serialTest(
 	45_000,
 );
 
-serialTest(
+posixTest(
 	"engine-death teardown lands before any replacement engine_ready",
 	async () => {
 		const temp = mkdtempSync(join(tmpdir(), "atomic-engine-death-order-"));
@@ -241,7 +241,7 @@ serialTest(
  * the inline proxy it had captured as `preFocus` — a component that was already
  * disposed. Teardown must unwind newest-first.
  */
-serialTest(
+posixTest(
 	"nested remote mounts unwind newest-first and leave focus on the editor",
 	async () => {
 		const temp = mkdtempSync(join(tmpdir(), "atomic-engine-death-nested-"));

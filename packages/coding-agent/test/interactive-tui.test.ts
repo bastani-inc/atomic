@@ -444,7 +444,7 @@ describe("interactive TUI renderer", () => {
 			tui.stop();
 		}
 	});
-	test.sequential("clips a real fetch_content Kitty image at the sticky dock and reuses its upload", async () => {
+	test("clips a real fetch_content Kitty image at the sticky dock and reuses its upload", async () => {
 		setCellDimensions({ widthPx: 9, heightPx: 18 });
 		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
 		expect(getCapabilities().images).toBe("kitty");
@@ -559,7 +559,7 @@ describe("interactive TUI renderer", () => {
 		}
 	});
 
-	test.sequential("draws fullscreen Kitty images after the rows they cover outside WezTerm (earendil-works/pi#11835)", () => {
+	test("draws fullscreen Kitty images after the rows they cover outside WezTerm (earendil-works/pi#11835)", () => {
 		vi.stubEnv("WEZTERM_PANE", "");
 		vi.stubEnv("TERM_PROGRAM", "ghostty");
 		setCellDimensions({ widthPx: 9, heightPx: 18 });

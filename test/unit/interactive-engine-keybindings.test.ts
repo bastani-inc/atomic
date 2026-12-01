@@ -219,7 +219,7 @@ test("keybinding state protocol preserves raw ordered arrays", () => {
 	assert.deepEqual(message.state.shortcuts, [{ key: "ctrl+y", description: "fixture" }]);
 });
 
-test.sequential("late host attachment receives the latest committed child state", async () => {
+test("late host attachment receives the latest committed child state", async () => {
 	const tempDir = mkdtempSync(join(tmpdir(), "atomic-engine-keybindings-late-attach-"));
 	writeExpandBinding(tempDir, "ctrl+x");
 	const client = createClient(tempDir);
@@ -244,7 +244,7 @@ test.sequential("late host attachment receives the latest committed child state"
 	}
 });
 
-test.sequential("isolated child renders Atomic's default expand key on a collapsed group of reads", async () => {
+test("isolated child renders Atomic's default expand key on a collapsed group of reads", async () => {
 	const tempDir = mkdtempSync(join(tmpdir(), "atomic-engine-keybindings-"));
 	const client = createClient(tempDir);
 	try {
@@ -259,7 +259,7 @@ test.sequential("isolated child renders Atomic's default expand key on a collaps
 	}
 });
 
-test.sequential("isolated child renders the host-effective custom expand key and preserves expansion", async () => {
+test("isolated child renders the host-effective custom expand key and preserves expansion", async () => {
 	const tempDir = mkdtempSync(join(tmpdir(), "atomic-engine-keybindings-remap-"));
 	writeExpandBinding(tempDir, "ctrl+x");
 	const hostKeybindings = KeybindingsManager.create(tempDir);
@@ -283,7 +283,7 @@ test.sequential("isolated child renders the host-effective custom expand key and
 	}
 });
 
-test.sequential("direct RPC reload updates one shared global and injected manager in place", async () => {
+test("direct RPC reload updates one shared global and injected manager in place", async () => {
 	const tempDir = mkdtempSync(join(tmpdir(), "atomic-engine-keybindings-reload-"));
 	writeExpandBinding(tempDir, "ctrl+x");
 	const sessionStartFile = join(tempDir, "session-start-bindings.txt");
@@ -367,7 +367,7 @@ test.sequential("direct RPC reload updates one shared global and injected manage
 	}
 });
 
-test.sequential(
+test(
 	"extension command-context reload updates the existing shared manager",
 	async () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "atomic-engine-keybindings-context-reload-"));
@@ -455,7 +455,7 @@ test.sequential(
 	REAL_KEYBINDINGS_TEST_TIMEOUT_MS,
 );
 
-test.sequential(
+test(
 	"isolated child emits markdown bold escapes over piped stdout and omits them under NO_COLOR",
 	async () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "atomic-engine-markdown-bold-"));

@@ -436,7 +436,7 @@ test("foreign members, lookalike modifiers and dynamic tables do not donate time
 		"  90_000,",
 		");",
 		"",
-		'helper.test.sequential("foreign member", async () => {',
+		'helper.test.concurrent("foreign member", async () => {',
 		"}, 180_000);",
 		'test.sequentially("lookalike member", async () => {',
 		"}, 240_000);",
