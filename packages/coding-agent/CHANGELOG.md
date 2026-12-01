@@ -6,7 +6,7 @@
 
 - `atomic auth login --api-key` no longer echoes the start of an API key typed or pasted the moment the prompt appears, and restores the terminal's previous mode after Enter, Ctrl+C, Ctrl+D or a closed input ([#6960](https://github.com/bastani-inc/atomic/issues/6960))
 - Subagent chats opened from the agent panel or `/tasks` now show images in tool results, such as a screenshot a subagent reads, as the main chat does, and follow the `showImages` and `imageWidthCells` settings. They previously showed only a text placeholder such as `Read image · 1×1 · 70 B` ([#6965](https://github.com/bastani-inc/atomic/pull/6965))
-- Images in the chat no longer cover the editor and footer while you scroll in Kitty-protocol terminals such as Ghostty and Rex, and an image stays visible, cropped, as its first rows scroll above the chat instead of disappearing ([#6966](https://github.com/bastani-inc/atomic/pull/6966))
+- Images in the chat no longer cover the editor and footer while you scroll in Kitty-protocol terminals such as Ghostty and Rex. An image scrolling in from above, including the first one you reach after resuming a session, shows its visible part instead of appearing only once its top row arrives, and scrolling no longer sends an unchanged image to the terminal again on every frame ([#6966](https://github.com/bastani-inc/atomic/pull/6966))
 
 ## [0.10.25] - 2026-12-01
 
