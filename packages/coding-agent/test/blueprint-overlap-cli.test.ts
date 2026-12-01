@@ -12,6 +12,7 @@ import type { AddressInfo } from "node:net";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "vitest";
+import { jsonObjectLines } from "../../../test/helpers/json-lines.js";
 import { GitSandbox } from "../../../test/helpers/worktree-snapshot.js";
 import { renameWithRetry } from "../src/core/rename-retry.ts";
 import { buildLockPath } from "../src/core/resume/blueprint/build-lock.ts";
@@ -214,11 +215,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** The JSON lines a process wrote to stdout that have `type`. */
 function events(stdout: string, type: string): Array<Record<string, unknown>> {
-	return stdout
-		.split("\n")
-		.filter((line) => line.startsWith("{"))
-		.map((line) => JSON.parse(line) as Record<string, unknown>)
-		.filter((event) => event.type === type);
+	return jsonObjectLines(stdout).filter((event) => event.type === type);
 }
 
 function send(child: ChildProcessWithoutNullStreams, command: object): void {

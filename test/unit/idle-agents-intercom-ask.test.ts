@@ -23,7 +23,12 @@ import {
 import { subagentRegistrySizes } from "../../packages/subagents/src/runs/foreground/subagent-registry-sizes.js";
 import { runAgentTask } from "../../packages/subagents/src/runs/foreground/task-execution.js";
 import { clearSubagentControls } from "../../packages/subagents/src/runs/inprocess/control-registry.js";
-import { liveAsyncResources, trackAsyncResources } from "../../scripts/perf/idle-agents/async-resources.js";
+import {
+	describeAsyncResourcesSince,
+	liveAsyncResources,
+	markAsyncResources,
+	trackAsyncResources,
+} from "../../scripts/perf/idle-agents/async-resources.js";
 import { collectEverythingTracked, trackCollection } from "../helpers/collect-garbage.js";
 import { liveChildEnvironment } from "../helpers/live-child-environment.js";
 import { agent } from "../helpers/released-task-launch.js";
@@ -43,7 +48,7 @@ test(
 	async () => {
 		const tracked = trackCollection();
 		cleanups.push(trackSessions(tracked));
-		cleanups.push(trackAsyncResources());
+		cleanups.push(trackAsyncResources({ origins: true }));
 		const env = await liveChildEnvironment(cleanups);
 		const owner = SessionManager.inMemory(env.root);
 		const ownerId = owner.getSessionId();
@@ -171,6 +176,7 @@ test(
 		await env.settleResources();
 		const before = subagentRegistrySizes();
 		const resources = liveAsyncResources();
+		const baseline = markAsyncResources();
 		for (let index = 1; index <= 3; index++) await launch(index);
 		await env.settleResources();
 		const after = subagentRegistrySizes();
@@ -188,7 +194,12 @@ test(
 		const settleBy = Date.now() + TRANSIENT_RESOURCES_SETTLE_MS;
 		while (Object.keys(grownResources()).length > 0 && Date.now() < settleBy)
 			await new Promise((resolve) => setTimeout(resolve, 20));
-		assert.deepEqual(grownResources(), {}, "no timer, socket or process grows with the released children");
+		const grownAtCheck = grownResources();
+		assert.deepEqual(
+			grownAtCheck,
+			{},
+			`no timer, socket or process grows with the released children, but ${JSON.stringify(grownAtCheck)} did. Live and created since the baseline:\n${describeAsyncResourcesSince(baseline)}`,
+		);
 		assert.deepEqual(
 			{ scheduled: dispatcher.stats().scheduled, timers: dispatcher.stats().timers },
 			{ scheduled: 4, timers: 1 },
