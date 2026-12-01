@@ -348,7 +348,7 @@ Extensions can call `ctx.modelRegistry.classify()` and `ctx.modelRegistry.genera
 
 ## Limits
 
-- **Memory and stack.** **256 MiB** heap per script sandbox (`InternalError: out of memory`) and a **512 KiB** QuickJS recursion stack guard (deep recursion throws a catchable `RangeError` rather than crashing the worker). Filter or aggregate data instead of buffering everything in memory.
+- **Memory and stack.** **256 MiB** heap per script sandbox, and exceeding it stops the script with an uncatchable `InternalError: out of memory`. A **512 KiB** QuickJS recursion stack guard makes deep recursion throw a catchable `RangeError` rather than crashing the worker. Filter or aggregate data instead of buffering everything in memory.
 - **Hard output caps.** Across `text()`, `image()`, and `console.*`, a script can emit at most **16 MiB** (`16,777,216` characters) total and **100,000** items. Exceeding either cap stops the script immediately with an uncatchable `RangeError`.
 - **Frozen built-in prototypes.** Standard JavaScript globals and built-in prototypes are frozen before your script starts. Monkey-patching built-in prototypes throws `TypeError`; normal own properties on your own objects (`name`, `message`, `toString`, `toJSON`, and custom keys) work normally.
 - **Worker concurrency.** Default limit is **2** concurrent script workers per Atomic process (override with `ATOMIC_CODEMODE_MAX_WORKERS`). Cancelled workers occupy a slot until they exit. Additional scripts queue in FIFO order and fail if no slot opens within 60 seconds (or `timeout_ms`).
