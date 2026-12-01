@@ -125,8 +125,8 @@ export interface CodemodeSandboxBaseOptions {
 	 */
 	timeoutMs?: number;
 	/**
-	 * Maximum memory the QuickJS VM may allocate. Allocations beyond it fail inside the script as
-	 * `InternalError: out of memory`. Default: no limit beyond wasm32's 4 GiB address space.
+	 * Maximum memory the QuickJS VM may allocate. An allocation beyond it ends the script with an uncatchable
+	 * `InternalError: out of memory`, reported as the script's error. Default: no limit beyond wasm32's 4 GiB address space.
 	 */
 	memoryLimitBytes?: number;
 }
