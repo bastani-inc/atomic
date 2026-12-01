@@ -657,6 +657,8 @@ const RECORDED_DEPENDENCIES = [
 	"@bastani/atomic-telemetry",
 ];
 const APPLICATION = "@bastani/atomic";
+/** A release is checked against the ones published minutes before it, which the repository's release-age gate holds back. */
+const OWN_RELEASES_AT_ANY_AGE = "--min-release-age=0";
 
 /**
  * Unpacks the tarball `file` into a new directory under `into`, from a copy there named without a directory (GNU tar,
@@ -693,10 +695,14 @@ function downloadRelease(version, into) {
 	const npm = process.platform === "win32" ? "npm.cmd" : "npm";
 	const tarballs = mkdtempSync(join(into, "tarballs-"));
 	const pack = (spec) => {
-		const result = spawnSync(npm, ["pack", spec, "--pack-destination", tarballs, "--silent"], {
-			encoding: "utf8",
-			shell: process.platform === "win32",
-		});
+		const result = spawnSync(
+			npm,
+			["pack", spec, "--pack-destination", tarballs, "--silent", OWN_RELEASES_AT_ANY_AGE],
+			{
+				encoding: "utf8",
+				shell: process.platform === "win32",
+			},
+		);
 		if (result.status !== 0) throw new Error(`npm pack ${spec} failed: ${result.stderr}`);
 	};
 	pack(`${APPLICATION}@${version}`);

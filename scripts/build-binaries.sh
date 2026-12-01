@@ -171,7 +171,7 @@ if [[ "$SKIP_DEPS" == "false" ]]; then
         # is what would publish them. The failed --force install then requires
         # npm ci, which removes the built forked packages and breaks the coding-agent build.
         echo "==> Skipping registry install of @bastani/atomic-natives-*: local native artifacts are already staged"
-    elif ! npm install --include=optional --no-save --package-lock=false --force --ignore-scripts \
+    elif ! npm install --include=optional --no-save --package-lock=false --force --ignore-scripts --min-release-age=0 \
         "${natives_targets[@]}"; then
         # `--no-save --force` mutates node_modules before it fails, and it prunes
         # real runtime dependencies on the way out (this removed css-select and
