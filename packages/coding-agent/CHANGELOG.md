@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Updated the bundled `cross-spawn` dependency to 7.1.2, which fixes command and argument injection on Windows when Atomic runs a command through `cmd.exe`, such as an `npm.cmd` package manager shim or an MCP server started from a `.cmd` or `.bat` file ([GHSA-ghv9-86vm-4v8m](https://github.com/moxystudio/node-cross-spawn/security/advisories/GHSA-ghv9-86vm-4v8m), [GHSA-w3gc-668g-rf8f](https://github.com/moxystudio/node-cross-spawn/security/advisories/GHSA-w3gc-668g-rf8f), [GHSA-m6qr-m48x-3xhh](https://github.com/moxystudio/node-cross-spawn/security/advisories/GHSA-m6qr-m48x-3xhh)). Such a command whose arguments contain a line break, which `cmd.exe` cannot pass on, now fails to start with an error instead of receiving the argument cut short ([#6949](https://github.com/bastani-inc/atomic/pull/6949))
+
 ## [0.10.24] - 2026-11-30
 
 Atomic improves reliability across RPC streams, subagent shell heartbeats, Windows shutdown, and interactive startup while hardening filesystem, OAuth, and credential security across packages.
