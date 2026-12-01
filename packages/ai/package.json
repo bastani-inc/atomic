@@ -126,7 +126,7 @@
 		"@bastani/atomic-schema": "0.0.0",
 		"@bastani/atomic-telemetry": "0.0.0",
 		"@google/genai": "2.32.0",
-		"@smithy/node-http-handler": "4.13.0",
+		"@smithy/node-http-handler": "4.14.2",
 		"http-proxy-agent": "9.1.0",
 		"https-proxy-agent": "9.1.0",
 		"openai": "7.19.0",
