@@ -4,6 +4,12 @@ This package is Atomic's fork of `@earendil-works/pi-codemode`. Its history up t
 
 ## [Unreleased]
 
+## [0.10.25] - 2026-12-01
+
+### Changed
+
+- Updated QuickJS to quickjs-wasi 3.7.0 (QuickJS-NG 0.18.0), which fixes `String.prototype.repeat`, `Reflect.set`, computed property assignment order, template literal conversion, `Date.parse` with Unicode spaces, and several memory leaks. A script that exceeds `memoryLimitBytes` can no longer catch `InternalError: out of memory`: its `catch` and `finally` blocks are skipped, and the execution fails with that error as a `script` error, before or after an `await` ([#6953](https://github.com/bastani-inc/atomic/pull/6953), [#6958](https://github.com/bastani-inc/atomic/pull/6958))
+
 ## [0.10.25-alpha.1] - 2026-12-01
 
 ### Changed
