@@ -52,14 +52,22 @@ const LABEL_INDEX = 250;
 /** The entries a parent appends in this process, one at a time, after it was created. */
 const APPENDED = 200;
 /**
- * The longest any one turn may seem to hold the event loop while a 25 MB entry's fingerprint is taken in the
- * background. Taken in one go, that fingerprint holds the event loop for tens of milliseconds (about 65 ms on an x64
- * server core); taken a slice a turn, no turn comes near 10 ms. A coarse CPU clock blurs a single turn: Windows charges
- * a thread a whole 15.6 ms step for each clock tick it is running at, so a turn a preemption stretched across two ticks
- * is charged two steps for a millisecond of work, and counts, at its CPU time plus a step, as its whole wall time up to
- * three steps.
+ * The least a 25 MB entry's fingerprint holds the event loop for when it is taken in one go, the regression the
+ * single-turn check of the 25 MB entry test catches: 65 to 78 ms on x64 cores.
  */
-const ONE_TURN_LIMIT_MS = Math.max(10 + CPU_CLOCK_STEP_MS, 3 * CPU_CLOCK_STEP_MS);
+const ONE_GO_FINGERPRINT_MS = 65;
+/**
+ * The longest any one turn may seem to hold the event loop while a 25 MB entry's fingerprint is taken in the
+ * background: half what the fingerprint holds it for in one go. Taken a slice a turn, the fingerprint holds no turn
+ * past about 1.2 ms of CPU, but a turn is charged all the work it ran. A major collection of the test's heap takes up
+ * to 12 ms of CPU, and the turn it ran in counts at its CPU time plus a step when the scheduler took the CPU outside the
+ * collection's pause. On a CPU shared with another busy process, turns after the fingerprint was done were charged up
+ * to 7.8 ms with no collection reported. A turn charged such work reached 10.1 ms on a loaded Linux CI runner. A coarse
+ * CPU clock blurs a single turn too: Windows charges a thread a whole 15.6 ms step for each clock tick it is running
+ * at, so a turn a preemption stretched across two ticks is charged two steps for a millisecond of work, and counts, at
+ * its CPU time plus a step, as its whole wall time up to three steps (46.9 ms), still below the one go.
+ */
+const ONE_TURN_LIMIT_MS = Math.max(ONE_GO_FINGERPRINT_MS / 2, 3 * CPU_CLOCK_STEP_MS);
 
 /** A linear parent of `length` entries, with a label at `LABEL_INDEX` that marks an earlier entry. */
 function parentEntries(length: number): SessionEntry[] {
