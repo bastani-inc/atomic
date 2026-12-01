@@ -188,7 +188,7 @@ export class AgentSessionRuntime {
 	/** Sessions `rehydrate` brought back that are live now, by id. Released or closed sessions have no entry. */
 	private readonly rehydrated = new Map<string, AgentSession>();
 	private readonly rehydrating = new Map<string, Promise<AgentSession>>();
-	private declare readonly sessionFactory: CreateAgentSessionRuntimeFactory;
+	declare private readonly sessionFactory: CreateAgentSessionRuntimeFactory;
 
 	private retainRetirementCleanup(cleanup: Promise<void>): void {
 		const receipt = cleanup.catch((error) => {
@@ -371,14 +371,14 @@ export class AgentSessionRuntime {
 		};
 	}
 
-	private declare _session: AgentSession;
-	private declare _services: AgentSessionServices;
-	private declare readonly createRuntime: CreateAgentSessionRuntimeFactory;
-	private declare _diagnostics: AgentSessionRuntimeDiagnostic[];
-	private declare _modelFallbackMessage?: string;
-	private declare _modelFallbackReason?: ModelFallbackReason;
+	declare private _session: AgentSession;
+	declare private _services: AgentSessionServices;
+	declare private readonly createRuntime: CreateAgentSessionRuntimeFactory;
+	declare private _diagnostics: AgentSessionRuntimeDiagnostic[];
+	declare private _modelFallbackMessage?: string;
+	declare private _modelFallbackReason?: ModelFallbackReason;
 	/** Whether a user interface shows this runtime's sessions, which decides how a resume waits for its build. */
-	private declare readonly interactive: boolean;
+	declare private readonly interactive: boolean;
 
 	constructor(
 		_session: AgentSession,

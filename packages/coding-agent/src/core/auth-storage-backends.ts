@@ -214,8 +214,8 @@ export function asyncAuthStorageReads(backend: AuthStorageBackend): AsyncAuthSto
 }
 
 export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStorageReads {
-	private declare authPath: string;
-	private declare readPaths: string[];
+	declare private authPath: string;
+	declare private readPaths: string[];
 
 	constructor(authPath: string = join(getAgentDir(), "auth.json"), readPaths: string[] = [authPath]) {
 		this.authPath = normalizePath(authPath);

@@ -186,6 +186,19 @@ export async function startVm(options: StartVmOptions): Promise<VmSession> {
 	/** The result being processed, 0 during the script's first run; reported with `done`. */
 	let current = 0;
 	const early = new Map<number, HostToWorkerMessage>();
+	/**
+	 * An uncatchable exception the script raised, such as running out of memory, ends it as its own error; anything else
+	 * is the sandbox failing.
+	 */
+	const failureMessage = (error: unknown): WorkerToHostMessage =>
+		error instanceof JSException
+			? {
+					type: "done",
+					ok: false,
+					error: describeException(error),
+					...(clock ? { during: { seq: current, issued } } : {}),
+				}
+			: crashMessage(error);
 	const apply = (message: HostToWorkerMessage): void => {
 		vm.withScope(() => {
 			vm.callFunction(
@@ -222,7 +235,7 @@ export async function startVm(options: StartVmOptions): Promise<VmSession> {
 					nextSeq++;
 				}
 			} catch (error) {
-				post(crashMessage(error));
+				post(failureMessage(error));
 			}
 		},
 		dispose() {
@@ -242,8 +255,8 @@ export async function startVm(options: StartVmOptions): Promise<VmSession> {
 	const drain = () => {
 		let jobs = 0;
 		while (exports.qjs_is_job_pending()) {
-			// A job only fails for uncatchable errors, such as an interrupt.
-			if (exports.qjs_execute_pending_job() < 0) throw new Error("Promise job failed");
+			// A job only fails for uncatchable errors, such as an interrupt or running out of memory.
+			if (exports.qjs_execute_pending_job() < 0) throw new JSException(vm.getException());
 			if (++jobs % JOBS_PER_POLL === 0 && options.shouldInterrupt()) throw new Error("Execution interrupted");
 		}
 		vm.callFunction(stalled, api).dispose();
@@ -335,7 +348,7 @@ export async function startVm(options: StartVmOptions): Promise<VmSession> {
 		drain();
 		if (clock) post({ type: "idle", seq: 0, issued });
 	} catch (error) {
-		post(crashMessage(error));
+		post(failureMessage(error));
 	}
 	return session;
 }

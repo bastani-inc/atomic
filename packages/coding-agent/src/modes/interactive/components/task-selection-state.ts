@@ -99,7 +99,7 @@ export function keepSpanInView(
 	}
 	const safeTop = Math.max(0, Math.min(topNeeded, selStart));
 	const topTarget = selEnd - safeTop + 1 <= safeRoom ? safeTop : selStart;
-	let next = topTarget < clamped ? topTarget : clamped;
+	let next = Math.min(topTarget, clamped);
 	if (selEnd >= next + safeRoom) {
 		next = selEnd + 1 - safeRoom;
 	}

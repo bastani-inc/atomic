@@ -99,6 +99,22 @@ describe.each(Object.keys(BACKENDS))("%s backend", (name) => {
 			expect(result).toMatchObject({ ok: true, value: 42 });
 		});
 
+		it("fails a script that runs out of memory as the script's error, before or after an await and through a catch (#6953)", async () => {
+			const sandbox = newSandbox({ memoryLimitBytes: 16 * 1024 * 1024 });
+			const exhaust = "const parts = []; for (;;) parts.push('x'.repeat(1 << 20) + parts.length);";
+			for (const script of [
+				exhaust,
+				`await null; ${exhaust}`,
+				`await null; try { ${exhaust} } catch { return 'caught'; }`,
+			]) {
+				expect(await sandbox.execute(script)).toMatchObject({
+					ok: false,
+					error: { kind: "script", name: "InternalError", message: "out of memory" },
+				});
+			}
+			expect(await sandbox.execute("return 1 + 1")).toMatchObject({ ok: true, value: 2 });
+		});
+
 		it("collects text(), image(), and console output in order", async () => {
 			const sandbox = createSandbox();
 			const result = await sandbox.execute(`

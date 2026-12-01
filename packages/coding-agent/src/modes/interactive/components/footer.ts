@@ -269,7 +269,7 @@ export function formatCwdForFooter(cwd: string, home: string | undefined): strin
 export class UsageMeterComponent implements Component {
 	private autoCompactEnabled = true;
 
-	private declare session: ChatBoxSession;
+	declare private session: ChatBoxSession;
 
 	constructor(session: ChatBoxSession) {
 		this.session = session;
@@ -309,9 +309,9 @@ export interface FooterViewedWork {
 }
 
 export class FooterComponent implements Component {
-	private declare session: ChatBoxSession;
-	private declare footerData: ReadonlyFooterDataProvider;
-	private declare readonly renderStyle: FooterRenderStyle;
+	declare private session: ChatBoxSession;
+	declare private footerData: ReadonlyFooterDataProvider;
+	declare private readonly renderStyle: FooterRenderStyle;
 	/** Whether a navigation view takes the prompt's place in the frame drawn at a width: the hints give way to it. */
 	private readonly navigationActive: (width: number) => boolean;
 	private readonly backgroundTasks: (() => Parameters<typeof renderTaskFooter>[0] | undefined) | undefined;
