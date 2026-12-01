@@ -267,15 +267,24 @@ export interface EngineHostRenderSettings {
 	toolOutputExpanded: boolean;
 	fullscreenScrollbar: "auto" | "always" | "hidden";
 	fullscreenWheelScrollLines: number | "auto";
+	showImages: boolean;
+	imageWidthCells: number;
 }
 
 function parseEngineHostRenderSettings(value: unknown): EngineHostRenderSettings | undefined {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-	const { hideThinkingBlock, toolOutputExpanded, fullscreenScrollbar, fullscreenWheelScrollLines } = value as Record<
-		string,
-		unknown
-	>;
+	const {
+		hideThinkingBlock,
+		toolOutputExpanded,
+		fullscreenScrollbar,
+		fullscreenWheelScrollLines,
+		showImages,
+		imageWidthCells,
+	} = value as Record<string, unknown>;
 	if (typeof hideThinkingBlock !== "boolean" || typeof toolOutputExpanded !== "boolean") return undefined;
+	if (typeof showImages !== "boolean") return undefined;
+	if (typeof imageWidthCells !== "number" || !Number.isFinite(imageWidthCells) || imageWidthCells < 1)
+		return undefined;
 	if (fullscreenScrollbar !== "auto" && fullscreenScrollbar !== "always" && fullscreenScrollbar !== "hidden")
 		return undefined;
 	const wheelLinesValid =
@@ -284,7 +293,14 @@ function parseEngineHostRenderSettings(value: unknown): EngineHostRenderSettings
 			Number.isFinite(fullscreenWheelScrollLines) &&
 			fullscreenWheelScrollLines >= 1);
 	if (!wheelLinesValid) return undefined;
-	return { hideThinkingBlock, toolOutputExpanded, fullscreenScrollbar, fullscreenWheelScrollLines };
+	return {
+		hideThinkingBlock,
+		toolOutputExpanded,
+		fullscreenScrollbar,
+		fullscreenWheelScrollLines,
+		showImages,
+		imageWidthCells,
+	};
 }
 
 export type InteractiveEngineCommand =

@@ -5,6 +5,7 @@
 ### Fixed
 
 - `atomic auth login --api-key` no longer echoes the start of an API key typed or pasted the moment the prompt appears, and restores the terminal's previous mode after Enter, Ctrl+C, Ctrl+D or a closed input ([#6960](https://github.com/bastani-inc/atomic/issues/6960))
+- Subagent chats opened from the agent panel or `/tasks` now show images in tool results, such as a screenshot a subagent reads, as the main chat does, and follow the `showImages` and `imageWidthCells` settings. They previously showed only a text placeholder such as `Read image · 1×1 · 70 B` ([#6965](https://github.com/bastani-inc/atomic/pull/6965))
 
 ## [0.10.25] - 2026-12-01
 

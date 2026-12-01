@@ -887,6 +887,8 @@ export class InteractiveModeBase {
 					toolOutputExpanded: this.toolOutputExpanded,
 					fullscreenScrollbar: this.settingsManager.getFullscreenScrollbar(),
 					fullscreenWheelScrollLines: this.settingsManager.getFullscreenWheelScrollLines(),
+					showImages: this.settingsManager.getShowImages(),
+					imageWidthCells: this.settingsManager.getImageWidthCells(),
 				}),
 				navigationPending: () => dockScene(this, this.ui.terminal.columns) === "inert",
 				keepPromptUntil: (ready) => {
