@@ -64,6 +64,7 @@ export async function resumeQueuedMessages(this: AgentSession, beforeRelease?: (
 	beforeRelease?.();
 	const hold = this._activeInterruptQueueHold;
 	const released = hold !== undefined && (hold.steering.length > 0 || hold.followUp.length > 0);
+	this._parentCommandTaskOwner?.clearHeartbeatState?.(this.sessionManager.getSessionId());
 	this._queuedMessagesPaused = false;
 	this._agentRunAbortRequested = false;
 	this._queuedMessagesPauseAbortBoundary = undefined;
