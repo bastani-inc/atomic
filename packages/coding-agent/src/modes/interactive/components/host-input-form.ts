@@ -193,7 +193,7 @@ export class HostInputFormComponent implements Component, Focusable {
 		const firstInvalid = this.fields.findIndex(
 			(_field, index) => this.invalidReason(index, this.currentValue(index)) !== undefined,
 		);
-		this.focusedIndex = firstInvalid >= 0 ? firstInvalid : 0;
+		this.focusedIndex = Math.max(firstInvalid, 0);
 		this.syncFocus();
 	}
 

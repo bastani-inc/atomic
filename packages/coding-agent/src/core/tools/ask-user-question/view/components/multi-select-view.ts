@@ -37,8 +37,8 @@ export class MultiSelectView implements StatefulView<MultiSelectViewProps> {
 	private props: MultiSelectViewProps;
 	private measured: { readonly width: number; readonly height: number } | undefined;
 
-	private declare readonly theme: Theme;
-	private declare readonly question: QuestionData;
+	declare private readonly theme: Theme;
+	declare private readonly question: QuestionData;
 
 	constructor(theme: Theme, question: QuestionData) {
 		this.theme = theme;

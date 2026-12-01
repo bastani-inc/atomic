@@ -137,7 +137,7 @@ export function panelHintParts(
 	return {
 		agents: focusBound ? counts.agents : 0,
 		needsInput: counts.needsInput,
-		shells: shells > 0 ? shells : 0,
+		shells: Math.max(shells, 0),
 		tasks,
 	};
 }

@@ -1029,6 +1029,6 @@ export class SessionList implements Component, Focusable {
 			return;
 		}
 		const kept = this.findSessionIndex(previousPath, previousId);
-		this.selectedIndex = kept >= 0 ? kept : 0;
+		this.selectedIndex = Math.max(kept, 0);
 	}
 }

@@ -284,7 +284,7 @@ export function renderAutocompleteHintLine(
 	const lineWidth = () => visibleWidth(kept.map(({ key }) => `${key.keys} ${key.label}`).join(" · "));
 	while (kept.length > 1 && lineWidth() > room) {
 		const optional = kept.findIndex((entry) => !entry.essential);
-		kept.splice(optional >= 0 ? optional : 0, 1);
+		kept.splice(Math.max(optional, 0), 1);
 	}
 	return renderNavHintLine(
 		kept.map(({ key }) => key),

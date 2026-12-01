@@ -310,7 +310,7 @@ export class ModelSelectorComponent extends FramedSelector<Model<Api>> implement
 		if (levels.length <= 1) return;
 		const current = this.levelOf(model, meta);
 		const index = current === undefined ? -1 : levels.indexOf(current);
-		const next = levels[Math.max(0, Math.min(levels.length - 1, (index < 0 ? 0 : index) + direction))];
+		const next = levels[Math.max(0, Math.min(levels.length - 1, Math.max(index, 0) + direction))];
 		if (next === undefined || next === current) return;
 		this.chosenLevels.set(meta.key, next);
 		const itemIndex = this.items.findIndex((item) => item.id === meta.key);

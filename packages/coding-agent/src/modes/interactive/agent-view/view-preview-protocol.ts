@@ -310,7 +310,7 @@ export function planPreViewCancelAck(
 	engineRequestId: number,
 	priorPendingActive: boolean,
 ): { readonly nextSettledReq: number; readonly shouldSendAck: boolean } {
-	const nextSettledReq = engineRequestId > currentSettledReq ? engineRequestId : currentSettledReq;
+	const nextSettledReq = Math.max(engineRequestId, currentSettledReq);
 	const effectiveLastSent = priorPendingActive ? nextSettledReq : lastSentSettledReq;
 	const shouldSendAck = engineRequestId === 0 ? !priorPendingActive : effectiveLastSent < engineRequestId;
 	return { nextSettledReq, shouldSendAck };
