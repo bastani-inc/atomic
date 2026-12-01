@@ -14,8 +14,8 @@
 //   path in another checkout, it treats bare imports that start with a leftover piece of its own path (such as
 //   `string_decoder` or `stream`, depending on the length of the worktree path) as its own files, and the test
 //   fails with "Cannot find module '<worktree>/string_decoder'".
-// - Caches (`.cache`, `.vite`, `.vite-temp`) stay per worktree, so build stamps and transpile caches of
-//   different branches never mix.
+// - Caches (`.cache`, `.vite`, `.vite-temp`, and Vitest's module cache `.vitest-cache`) stay per worktree, so
+//   build stamps and transpile caches of different branches never mix.
 // - `packages/*/node_modules` follow the same rules.
 //
 // When the lockfiles differ, the worktree gets its own `npm ci --ignore-scripts` instead. Either way the
@@ -38,7 +38,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** Directory entries that stay private to each checkout. */
-const PER_CHECKOUT_ENTRIES = new Set([".cache", ".vite", ".vite-temp"]);
+const PER_CHECKOUT_ENTRIES = new Set([".cache", ".vite", ".vite-temp", ".vitest-cache"]);
 
 /** Packages copied instead of linked, because they misbehave when their real path is outside the project root. */
 const COPIED_PACKAGES = new Set(["vitest"]);
