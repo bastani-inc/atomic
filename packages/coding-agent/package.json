@@ -126,7 +126,7 @@
     "@bastani/atomic-schema": "0.0.0",
     "@bastani/atomic-telemetry": "0.0.0",
     "@silvia-odwyer/photon-node": "0.3.4",
-    "chalk": "6.0.0",
+    "chalk": "6.0.1",
     "glob": "15.0.0",
     "highlight.js": "10.7.3",
     "jiti": "2.7.0",
