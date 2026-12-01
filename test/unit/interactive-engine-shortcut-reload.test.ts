@@ -19,7 +19,7 @@ import {
 	spawnProcess,
 } from "../helpers/runtime.js";
 
-const serialTest = process.platform === "win32" ? test.sequential.skip : test.sequential;
+const posixTest = process.platform === "win32" ? test.skip : test;
 const PREFIX = "@@ATOMIC_TEST@@";
 const ENGINE_BIND_SCENARIO_TIMEOUT_MS = 30_000;
 const ENGINE_REPORT_TIMEOUT_MS = 30_000;
@@ -286,7 +286,7 @@ async function reloadThroughExtensionContext(
 	throw new Error(`Extension-context reload never committed ${expectedBinding}`);
 }
 
-serialTest(
+posixTest(
 	"real isolated InteractiveMode refreshes remote shortcuts and preserves explicit agent-dir input/display parity",
 	async () => {
 		const temp = mkdtempSync(join(tmpdir(), "atomic-shortcut-reload-parity-"));
@@ -353,7 +353,7 @@ serialTest(
 	ISOLATED_INTERACTIVE_MODE_SCENARIO_TIMEOUT_MS,
 );
 
-serialTest(
+posixTest(
 	"startup shortcut dispatch waits for extension binding",
 	async () => {
 		const temp = mkdtempSync(join(tmpdir(), "atomic-shortcut-gated-bind-"));
@@ -403,7 +403,7 @@ serialTest(
 // default rather than carrying an explicit budget: the former explicit 20 s was
 // below that default and left the duration-headroom guard permanently warning
 // on a cost the fixture chose on purpose.
-serialTest("post-bind shortcut readiness survives delayed extension session startup", async () => {
+posixTest("post-bind shortcut readiness survives delayed extension session startup", async () => {
 	const temp = mkdtempSync(join(tmpdir(), "atomic-shortcut-delayed-bind-"));
 	const agentDir = join(temp, "custom-agent");
 	const shortcutConfig = join(temp, "shortcut.txt");
@@ -438,7 +438,7 @@ serialTest("post-bind shortcut readiness survives delayed extension session star
 	}
 });
 
-serialTest(
+posixTest(
 	"real engine restart republishes bindings and replaces the remote shortcut catalog",
 	async () => {
 		const temp = mkdtempSync(join(tmpdir(), "atomic-shortcut-restart-parity-"));

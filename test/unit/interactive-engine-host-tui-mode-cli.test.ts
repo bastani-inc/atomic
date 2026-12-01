@@ -12,7 +12,7 @@ import { DefaultMainDriver } from "./fixtures/default-main-driver.ts";
  * main-screen fallback under `TERM=dumb`. Skipped on Windows like the sibling default-main suites; the bridge
  * tests in interactive-engine-host-tui-mode.test.ts cover the same protocol there.
  */
-const serialTest = process.platform === "win32" ? test.sequential.skip : test.sequential;
+const posixTest = process.platform === "win32" ? test.skip : test;
 const REAL_HOST_AND_ENGINE_TEST_TIMEOUT_MS = 120_000;
 
 async function probeTuiMode(env: Record<string, string>): Promise<string | undefined> {
@@ -55,7 +55,7 @@ async function probeTuiMode(env: Record<string, string>): Promise<string | undef
 	}
 }
 
-serialTest(
+posixTest(
 	"an extension component in the isolated engine sees the host's fullscreen renderer as tui.mode",
 	async () => {
 		assert.equal(await probeTuiMode({}), "fullscreen");
@@ -63,7 +63,7 @@ serialTest(
 	REAL_HOST_AND_ENGINE_TEST_TIMEOUT_MS,
 );
 
-serialTest(
+posixTest(
 	"an extension component in the isolated engine sees the host's main-screen fallback as tui.mode",
 	async () => {
 		assert.equal(await probeTuiMode({ TERM: "dumb" }), "regular");

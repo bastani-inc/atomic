@@ -15,7 +15,7 @@ import {
 	spawnProcess,
 } from "../helpers/runtime.js";
 
-const serialTest = process.platform === "win32" ? test.sequential.skip : test.sequential;
+const posixTest = process.platform === "win32" ? test.skip : test;
 const PREFIX = "@@ATOMIC_TEST@@";
 const REAL_EXTENSION_FALLBACK_TEST_TIMEOUT_MS = 120_000;
 const ISOLATED_ENGINE_REPORT_TIMEOUT_MS = 30_000;
@@ -138,7 +138,7 @@ async function waitForInputLoopState(driver: Driver, from = 0): Promise<HarnessR
 	return driver.waitFor((report) => report.type === "state", readyIndex + 1);
 }
 
-serialTest(
+posixTest(
 	"isolated interactive startup replaces preliminary fallback with extension-aware engine state",
 	async () => {
 		const root = mkdtempSync(join(tmpdir(), "atomic-extension-default-fallback-"));
@@ -199,7 +199,7 @@ serialTest(
 	REAL_EXTENSION_FALLBACK_TEST_TIMEOUT_MS,
 );
 
-serialTest(
+posixTest(
 	"isolated interactive startup resolves a settings-configured extension provider default",
 	async () => {
 		const root = mkdtempSync(join(tmpdir(), "atomic-settings-extension-default-"));
@@ -238,7 +238,7 @@ serialTest(
 	REAL_EXTENSION_FALLBACK_TEST_TIMEOUT_MS,
 );
 
-serialTest(
+posixTest(
 	"isolated interactive persisted stale state shows one generic warning and remains live",
 	async () => {
 		const root = mkdtempSync(join(tmpdir(), "atomic-persisted-stale-interactive-"));
@@ -429,7 +429,7 @@ async function startupWithExtensionDefault(
 	}
 }
 
-serialTest(
+posixTest(
 	"isolated --extension startup reports a continued session's replaced model once, as eager startup does (#5247)",
 	async () => {
 		const options = { continued: true, credentials: true };
@@ -445,7 +445,7 @@ serialTest(
 
 for (const continued of [false, true]) {
 	for (const credentials of [true, false]) {
-		serialTest(
+		posixTest(
 			`isolated startup with a trusted project extension default shows eager startup's model notices, continued=${continued}, credentials=${credentials} (#5247)`,
 			async () => {
 				const options = { continued, credentials };
@@ -561,7 +561,7 @@ async function continuedStartupWithSavedExtensionModel(
 }
 
 for (const builtinCredentials of [true, false]) {
-	serialTest(
+	posixTest(
 		`isolated startup with deferred engine resources restores a continued session's extension model at eager startup's level, builtinCredentials=${builtinCredentials}`,
 		async () => {
 			const options = { builtinCredentials };
@@ -580,7 +580,7 @@ for (const builtinCredentials of [true, false]) {
 	);
 }
 
-serialTest(
+posixTest(
 	"startup passes a continued conversation's saved level, or --thinking, to deferred model selection",
 	async () => {
 		const saved = await continuedStartupWithSavedExtensionModel("deferred", {

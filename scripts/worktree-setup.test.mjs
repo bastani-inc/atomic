@@ -39,6 +39,7 @@ function checkouts(t) {
 	write(join(source, "node_modules", "vitest", "dist", "index.js"));
 	write(join(source, "node_modules", ".cache", "atomic-build", "ai.stamp.json"));
 	write(join(source, "node_modules", ".vite", "vitest", "results.json"));
+	write(join(source, "node_modules", ".vitest-cache", "0f40f52c8541fc24ecc69923679b4161fa92b874"));
 	mkdirSync(join(source, "node_modules", "@bastani"));
 	symlinkSync("../../packages/coding-agent", join(source, "node_modules", "@bastani", "atomic"));
 	mkdirSync(join(source, "node_modules", ".bin"));
@@ -84,6 +85,7 @@ test("caches stay per checkout", options, (t) => {
 	linkInstalledPackages({ source, target });
 	assert.equal(existsSync(join(target, "node_modules", ".cache")), false);
 	assert.equal(existsSync(join(target, "node_modules", ".vite")), false);
+	assert.equal(existsSync(join(target, "node_modules", ".vitest-cache")), false);
 	assert.equal(existsSync(join(target, "packages", "ai", "node_modules", ".cache")), false);
 });
 

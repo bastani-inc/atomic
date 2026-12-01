@@ -9,7 +9,7 @@ import { loginRpcOAuthProvider } from "../../packages/coding-agent/src/modes/rpc
 import type { RpcModelCatalog } from "../../packages/coding-agent/src/modes/rpc/rpc-types.ts";
 import { bunExecutable, moduleDir } from "../helpers/runtime.js";
 
-test.sequential("real isolated child discovers and acquires engine-only custom OAuth", async () => {
+test("real isolated child discovers and acquires engine-only custom OAuth", async () => {
 	const temp = mkdtempSync(join(tmpdir(), "atomic-engine-oauth-"));
 	const agentDir = join(temp, "agent");
 	const logFile = join(temp, "oauth.log");

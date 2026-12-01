@@ -130,7 +130,7 @@ async function createMode(agentDir: string, extensionFactory?: ExtensionFactory)
 	return mode;
 }
 
-test.sequential(
+test(
 	"exported InteractiveMode uses services.agentDir for display and editor input",
 	async () => {
 		const agentDir = mkdtempSync(join(tmpdir(), "atomic-explicit-agent-dir-"));
@@ -160,7 +160,7 @@ test.sequential(
 	INTERACTIVE_MODE_HOST_TIMEOUT_MS,
 );
 
-test.sequential(
+test(
 	"applies terminal capabilities before interactive rendering and before reload rebuilds",
 	async () => {
 		const agentDir = mkdtempSync(join(tmpdir(), "atomic-capability-agent-dir-"));
@@ -179,7 +179,7 @@ test.sequential(
 	INTERACTIVE_MODE_HOST_TIMEOUT_MS,
 );
 
-test.sequential(
+test(
 	"local slash and extension-context reloads stage keybindings before session_start and roll back in place",
 	async () => {
 		const agentDir = mkdtempSync(join(tmpdir(), "atomic-local-reload-agent-dir-"));

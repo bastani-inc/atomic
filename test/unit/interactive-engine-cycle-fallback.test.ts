@@ -16,7 +16,7 @@ import {
 	spawnProcess,
 } from "../helpers/runtime.js";
 
-const serialTest = process.platform === "win32" ? test.sequential.skip : test.sequential;
+const posixTest = process.platform === "win32" ? test.skip : test;
 const prefix = "@@ATOMIC_TEST@@";
 const warning =
 	"Configured default model is unavailable or unsupported. Update defaultProvider/defaultModel or use /model.";
@@ -169,7 +169,7 @@ class Driver {
 	}
 }
 
-serialTest(
+posixTest(
 	"isolated Ctrl+P cycle clears stale fallback and accepts the next prompt",
 	async () => {
 		const root = mkdtempSync(join(tmpdir(), "atomic-cycle-fallback-"));

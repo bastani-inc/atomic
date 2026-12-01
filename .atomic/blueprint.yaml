@@ -88,7 +88,8 @@ knowledge:
       final `npm run build`). With a lockfile matching the main checkout's, it makes `node_modules` and each
       `packages/*/node_modules` real directories of absolute links to the main checkout's packages, recreates the
       `@bastani/*` workspace links and `.bin` entries so they point into the worktree, copies `vitest`, and keeps
-      `.cache`, `.vite` and `.vite-temp` per worktree. Otherwise it runs `npm ci --ignore-scripts` in the worktree.
+      `.cache`, `.vite`, `.vite-temp` and Vitest's module cache `.vitest-cache` per worktree. Otherwise it runs
+      `npm ci --ignore-scripts` in the worktree.
       Never link the whole `node_modules` to another checkout: `@bastani/atomic` would resolve to that checkout's
       build, so child-process tests would test the wrong code, and Vitest 4 (whose files would then sit outside the
       project root) fails bare imports such as `string_decoder` or `stream` with

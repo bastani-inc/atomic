@@ -388,7 +388,7 @@ async function assertViewRoundTrips(host: CompactingMode, view: OpenView): Promi
 	assert.doesNotMatch(host.status(), /ompacting/);
 }
 
-test.sequential(
+test(
 	"Escape sends a prompt typed while the tree is waiting, on the original branch (#5594)",
 	async () => {
 		const preparing = Promise.withResolvers<void>();
@@ -449,7 +449,7 @@ test.sequential(
 );
 
 for (const view of views) {
-	test.sequential(
+	test(
 		`#4625: ${view.name} shows the compaction indicator on return mid-compaction and leaves nothing stale once it ended`,
 		async () => assertViewRoundTrips(await createCompactingMode(), view),
 		INTERACTIVE_MODE_HOST_TIMEOUT_MS,

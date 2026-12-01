@@ -22,7 +22,7 @@ import {
 } from "../../packages/coding-agent/src/modes/rpc/rpc-transport-error.ts";
 import { bunExecutable, moduleDir, sleep } from "../helpers/runtime.js";
 
-const serialTest = process.platform === "win32" ? test.sequential.skip : test.sequential;
+const posixTest = process.platform === "win32" ? test.skip : test;
 
 function makeClient(): RpcClient {
 	return new RpcClient({
@@ -55,7 +55,7 @@ async function waitFor(condition: () => boolean, timeoutMs: number, label: strin
 	throw new Error(`timed out waiting for ${label}`);
 }
 
-serialTest(
+posixTest(
 	"a quiet accepted bash command is not returned as unsent when the engine dies",
 	async () => {
 		const temp = mkdtempSync(join(tmpdir(), "atomic-admission-"));
@@ -99,7 +99,7 @@ serialTest(
 	60_000,
 );
 
-serialTest(
+posixTest(
 	"a send the child never received stays restorable",
 	async () => {
 		const client = makeClient();
@@ -125,7 +125,7 @@ serialTest(
 	60_000,
 );
 
-serialTest(
+posixTest(
 	"a queued admission frame is parsed before the exit rejection",
 	async () => {
 		// The fixture admits and exits in the same turn, so the frame is still in the
@@ -160,7 +160,7 @@ serialTest(
  * generation, and re-reject with `Agent process stopped`, so the queued
  * admission never landed and already-running work was offered back to the user.
  */
-serialTest(
+posixTest(
 	"an admitted command is never restored when automatic recovery starts before dead stdout drains",
 	async () => {
 		const temp = mkdtempSync(join(tmpdir(), "atomic-admission-backlog-"));
@@ -219,7 +219,7 @@ serialTest(
  * already taken must not become restorable just because the user, a recovery
  * replacement, or disposal was the one that ended the generation.
  */
-serialTest(
+posixTest(
 	"an explicit stop preserves ownership of a request the child had taken",
 	async () => {
 		// A fixture that admits and then stays silent: only the host can end this

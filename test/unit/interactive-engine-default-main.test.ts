@@ -20,9 +20,9 @@ import {
  * hanging until the 6h timeout), so the suite is POSIX-only until a
  * Windows-safe harness exists.
  */
-const serialTest = process.platform === "win32" ? test.sequential.skip : test.sequential;
+const posixTest = process.platform === "win32" ? test.skip : test;
 
-serialTest("PID-file polling ignores an observable empty file while the writer is publishing", async () => {
+posixTest("PID-file polling ignores an observable empty file while the writer is publishing", async () => {
 	const temp = mkdtempSync(join(tmpdir(), "atomic-pid-file-"));
 	const path = join(temp, "process.pid");
 	writeFileSync(path, "", "utf8");
@@ -79,7 +79,7 @@ function assertNoForbiddenTerminationText(reports: HarnessReport[]): void {
 	}
 }
 
-serialTest(
+posixTest(
 	"Escape never terminates a wedged engine; explicit Ctrl+C kills the full blocked process tree",
 	async () => {
 		const temp = mkdtempSync(join(tmpdir(), "atomic-default-main-"));
@@ -188,7 +188,7 @@ serialTest(
 	40_000,
 );
 
-serialTest(
+posixTest(
 	"forced default-main host death leaves no engine or detached grandchild",
 	async () => {
 		const temp = mkdtempSync(join(tmpdir(), "atomic-host-death-"));
@@ -220,7 +220,7 @@ serialTest(
 	20_000,
 );
 
-serialTest(
+posixTest(
 	"default InteractiveMode host mutations persist exactly once in the engine",
 	async () => {
 		const temp = mkdtempSync(join(tmpdir(), "atomic-exact-once-"));
@@ -264,7 +264,7 @@ serialTest(
 	20_000,
 );
 
-serialTest(
+posixTest(
 	"default InteractiveMode preserves child-owned custom renderers and factory widgets",
 	async () => {
 		const temp = mkdtempSync(join(tmpdir(), "atomic-render-parity-"));
@@ -401,7 +401,7 @@ async function invokeSlashCommand(
 // policy in AGENTS.md.
 const ENGINE_RESTART_TEST_TIMEOUT_MS = 120_000;
 
-serialTest(
+posixTest(
 	"isolated default main lists and executes engine-only /workflows and /workflow-authoring while the host has no extensions (#5224)",
 	async () => {
 		const temp = mkdtempSync(join(tmpdir(), "atomic-remote-commands-"));

@@ -60,7 +60,7 @@ function makeEditor(inputs: string[]): Component & { focused: boolean } {
 }
 
 describe("fullscreen input navigation", () => {
-	test.sequential("keeps Home/End with the editor and routes Ctrl+Home/Ctrl+End to the transcript", () => {
+	test("keeps Home/End with the editor and routes Ctrl+Home/Ctrl+End to the transcript", () => {
 		const terminal = new RecordingTerminal();
 		terminal.columns = 40;
 		terminal.rows = 10;
@@ -132,7 +132,7 @@ describe("fullscreen input navigation", () => {
 		}
 	});
 
-	test.sequential("supports opt-in half-page and marked-message navigation", () => {
+	test("supports opt-in half-page and marked-message navigation", () => {
 		const originalKeybindings = getKeybindings();
 		setKeybindings(
 			new KeybindingsManager({
@@ -190,7 +190,7 @@ describe("fullscreen input navigation", () => {
 		}
 	});
 
-	test.sequential("lets a real selector page without scrolling the transcript twice", () => {
+	test("lets a real selector page without scrolling the transcript twice", () => {
 		setKeybindings(new KeybindingsManager());
 		const terminal = new RecordingTerminal();
 		terminal.columns = 40;
@@ -247,7 +247,7 @@ describe("fullscreen input navigation", () => {
 		}
 	});
 
-	test.sequential("repairs focus before routing a key after its overlay becomes hidden", () => {
+	test("repairs focus before routing a key after its overlay becomes hidden", () => {
 		setKeybindings(new KeybindingsManager());
 		const terminal = new RecordingTerminal();
 		terminal.columns = 40;
@@ -309,7 +309,7 @@ describe("fullscreen input navigation", () => {
 		}
 	});
 
-	test.sequential("uses the immediate render path for a handled viewport key", async () => {
+	test("uses the immediate render path for a handled viewport key", async () => {
 		setKeybindings(new KeybindingsManager());
 		const terminal = new RecordingTerminal();
 		terminal.columns = 40;
