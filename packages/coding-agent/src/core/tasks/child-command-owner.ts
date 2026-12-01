@@ -42,6 +42,7 @@ export interface ChildCommandTaskOwner {
 	 * `route`, and the route is forgotten once none runs or waits. Returns false, binding nothing, when there is none.
 	 */
 	routeReleased(childId: string, route: ChildTaskCompletionRoute): boolean;
+	clearHeartbeatState?(childId: string): void;
 	hasOpenHost(): boolean;
 }
 
@@ -126,6 +127,15 @@ class ChildCommandTaskRoutes {
 		if (route === undefined || this.releasedRoutes.has(route) || !route.isOpen()) return undefined;
 		const heartbeat = route.heartbeat;
 		return heartbeat?.isAvailable() ? heartbeat : undefined;
+	}
+
+	hasLiveRoute(childId: string): boolean {
+		const route = this.routes.get(childId);
+		return route !== undefined && !this.releasedRoutes.has(route) && route.isOpen();
+	}
+
+	hasRunning(childId: string): boolean {
+		return (this.running.get(childId)?.size ?? 0) > 0;
 	}
 
 	heartbeatTarget(childId: string): TaskHeartbeatTarget | undefined {
@@ -300,12 +310,16 @@ export function createChildCommandTaskOwner(
 			host.clearSessionHeartbeatState(childId);
 			return routesFor(host).routeReleased(childId, route);
 		},
+		clearHeartbeatState: (childId) => {
+			boundHosts.get(childId)?.clearSessionHeartbeatState(childId);
+		},
 		hasOpenHost: () => peekHost() !== undefined,
 		bind(childId, route, waits) {
 			const host = resolveHost();
 			if (boundHosts.get(childId) !== host) dropRoute(childId);
 			boundHosts.set(childId, host);
 			const routes = routesFor(host);
+			if (!routes.hasLiveRoute(childId) && routes.hasRunning(childId)) host.clearSessionHeartbeatState(childId);
 			routes.bind(childId, route);
 			const { supervisor, owner } = host.ownerBinding;
 			return {

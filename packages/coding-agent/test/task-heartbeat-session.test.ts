@@ -669,3 +669,43 @@ test.runIf(process.platform !== "win32")(
 		await parent.getAgentTaskHost().waitForTask(detachedShell);
 	},
 );
+
+test.runIf(process.platform !== "win32")(
+	"resuming a paused subagent never replays a heartbeat boundary skipped while output sampling lagged (#6918)",
+	async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"], shouldAdvanceTime: true });
+		const { parent, spawnChild } = await createParentAndChildFactory({
+			heartbeatMs: MINUTE,
+			heartbeatWakesIdleSession: false,
+		});
+		const { child } = await spawnChild();
+		const childShell = await launch(child, { command: "read value", heartbeatMs: MINUTE });
+
+		const supervisor = parent.getAgentTaskHost().ownerBinding.supervisor;
+		const originalRead = supervisor.readTaskOutput.bind(supervisor);
+		const sampleStarted = Promise.withResolvers<void>();
+		const releaseSample = Promise.withResolvers<void>();
+		let stallNext = true;
+		vi.spyOn(supervisor, "readTaskOutput").mockImplementation(async (lease, options) => {
+			if (stallNext) {
+				stallNext = false;
+				sampleStarted.resolve();
+				await releaseSample.promise;
+			}
+			return originalRead(lease, options);
+		});
+
+		await child.pauseTurn();
+		await vi.advanceTimersByTimeAsync(30_000);
+		await sampleStarted.promise;
+		await vi.advanceTimersByTimeAsync(MINUTE + 31_000);
+		await child.resumeTurn();
+		releaseSample.resolve();
+		await vi.advanceTimersByTimeAsync(10_000);
+
+		assert.equal(heartbeatCards(child).length, 0, "resuming must not replay boundaries that passed while paused");
+		assert.equal(heartbeatCards(parent).length, 0);
+
+		await release(parent, childShell);
+	},
+);
