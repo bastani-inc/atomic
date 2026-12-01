@@ -2,6 +2,37 @@
 
 ## [Unreleased]
 
+## [0.10.26] - 2026-12-01
+
+Atomic puts what you type ahead of background traffic, keeps API keys off the screen at login, and fixes images in subagent chats and while scrolling.
+
+**Queueing**
+
+- **Your queued messages go first.** Steering and follow-up messages you queue are delivered ahead of background notices that piled up meanwhile, such as task, subagent, Intercom and extension messages, so a backlog that builds while `ask_user_question` waits no longer holds back what you typed. Every notice still arrives once, in order, afterwards ([#6967](https://github.com/bastani-inc/atomic/pull/6967)).
+
+**Login**
+
+- **Keep API keys off the screen.** `atomic auth login --api-key` turns off echo before it shows the prompt, so a key pasted or typed the moment the prompt appears is never displayed, and the terminal's previous mode comes back after Enter, Ctrl+C, Ctrl+D or a closed input ([#6960](https://github.com/bastani-inc/atomic/issues/6960), [#6964](https://github.com/bastani-inc/atomic/pull/6964)).
+
+**Images**
+
+- **See images in subagent chats.** Subagent chats opened from the agent panel or `/tasks` now draw tool-result images, such as a screenshot a subagent reads, as the main chat does, and follow the `showImages` and `imageWidthCells` settings ([#6965](https://github.com/bastani-inc/atomic/pull/6965)).
+- **Keep images inside the chat while scrolling.** In Kitty-protocol terminals such as Ghostty and Rex, images no longer cover the editor and footer, an image scrolling in from above shows its visible part, and scrolling no longer sends unchanged images to the terminal again ([#6966](https://github.com/bastani-inc/atomic/pull/6966)).
+
+**SDK**
+
+- **Prioritize queued messages and share engine-drawn images in your own hosts.** `@bastani/atomic-agent-core` adds the `prioritizeQueuedMessage` classifier and `Agent.peekSteeringMessages()`, and `@bastani/atomic-tui` adds `registerKittyImageLines()` ([#6967](https://github.com/bastani-inc/atomic/pull/6967), [#6966](https://github.com/bastani-inc/atomic/pull/6966)).
+
+### Changed
+
+- Messages you queue, steering or follow-up, are now delivered ahead of background notices that queued meanwhile, such as task, subagent, Intercom and extension messages. A long backlog, like one that builds while `ask_user_question` waits for an answer, no longer holds back what you typed: your steer goes in at the next turn and your follow-up when the agent next stops, and every notice is still delivered once, in order, afterwards ([#6967](https://github.com/bastani-inc/atomic/pull/6967))
+
+### Fixed
+
+- `atomic auth login --api-key` no longer echoes the start of an API key typed or pasted the moment the prompt appears, and restores the terminal's previous mode after Enter, Ctrl+C, Ctrl+D or a closed input ([#6960](https://github.com/bastani-inc/atomic/issues/6960))
+- Subagent chats opened from the agent panel or `/tasks` now show images in tool results, such as a screenshot a subagent reads, as the main chat does, and follow the `showImages` and `imageWidthCells` settings. They previously showed only a text placeholder such as `Read image · 1×1 · 70 B` ([#6965](https://github.com/bastani-inc/atomic/pull/6965))
+- Images in the chat no longer cover the editor and footer while you scroll in Kitty-protocol terminals such as Ghostty and Rex. An image scrolling in from above, including the first one you reach after resuming a session, shows its visible part instead of appearing only once its top row arrives, and scrolling no longer sends an unchanged image to the terminal again on every frame ([#6966](https://github.com/bastani-inc/atomic/pull/6966))
+
 ## [0.10.26-alpha.1] - 2026-12-01
 
 Atomic puts what you type ahead of background traffic, keeps API keys off the screen at login, and fixes images in subagent chats and while scrolling.

@@ -4,6 +4,16 @@ This package is Atomic's fork of `@earendil-works/pi-tui`. Its history up to the
 
 ## [Unreleased]
 
+## [0.10.26] - 2026-12-01
+
+### Added
+
+- `registerKittyImageLines(lines)` records the Kitty images in lines another process drew, such as Atomic's isolated engine, so this process crops them, finds them above a scroll view's viewport, and places them again without uploading an unchanged image twice ([#6966](https://github.com/bastani-inc/atomic/pull/6966))
+
+### Fixed
+
+- Kitty images in a scroll view are cropped by the rows and pixel size their own line carries, so an image rendered in another process or module instance, or rendered at another width, no longer covers the rows below the viewport while scrolling, and stays visible as its first rows scroll above the viewport ([#6966](https://github.com/bastani-inc/atomic/pull/6966))
+
 ## [0.10.26-alpha.1] - 2026-12-01
 
 ### Added
