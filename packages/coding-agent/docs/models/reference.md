@@ -90,7 +90,7 @@ See [Models fields](/models-configuration#models) for the complete schema table 
 
 Key display and modality rules:
 
-- `/model`, [`--list-models`](/reference/cli#model-options), the footer, fallback notices, and subagent labels show the raw `provider/id` (or `id` when the provider is clear) followed by the active thinking level, such as `anthropic/claude-sonnet-4-5 high`. That is the exact value `--model provider/id:level` accepts.
+- `/model`, [`--list-models`](/reference/cli#model-options), the footer, fallback notices, and subagent labels show the raw `provider/id` (or `id` when the provider is clear) followed by the active thinking level, such as `anthropic/claude-sonnet-4-6 high`. That is the exact value `--model provider/id:level` accepts.
 - `name` is used for `--model` and `enabledModels` fuzzy matching and secondary text in `/model`; it never replaces `id`.
 - `input` declares the modalities Atomic sends: `["text"]`, `["text", "image"]`, or `["text", "image", "pdf"]`.
 - `promptCache` accepts `{ "short": <seconds>, "long": <seconds> }` (positive numbers) declaring best-effort prompt-cache lifetimes for [cache warming](/settings#models-and-thinking); see [Prompt cache lifetimes](/models#prompt-cache-lifetimes).

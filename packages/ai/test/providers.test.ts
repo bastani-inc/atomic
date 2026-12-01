@@ -220,7 +220,7 @@ describe("builtin providers", () => {
 		const unsupported = [
 			["openai", "gpt-4.1"],
 			["openai", "gpt-5.2"],
-			["anthropic", "claude-sonnet-4-5"],
+			["anthropic", "claude-haiku-4-5"],
 			["google", "gemini-2.5-pro"],
 			["opencode", "gpt-5.2"],
 			["opencode", "claude-sonnet-4-5"],

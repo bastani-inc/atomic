@@ -178,7 +178,7 @@ describe("interactive deferred startup first prompt readiness", () => {
 		const { session } = await createAgentSession({
 			cwd: tempDir,
 			agentDir,
-			model: getFixtureModel("anthropic", "claude-sonnet-4-5")!,
+			model: getFixtureModel("anthropic", "claude-haiku-4-5")!,
 			settingsManager,
 			sessionManager,
 			resourceLoader,
@@ -736,7 +736,7 @@ describe("interactive deferred startup first prompt readiness", () => {
 		const { session } = await createAgentSession({
 			cwd: tempDir,
 			agentDir,
-			model: getFixtureModel("anthropic", "claude-sonnet-4-5")!,
+			model: getFixtureModel("anthropic", "claude-haiku-4-5")!,
 			settingsManager,
 			sessionManager: SessionManager.inMemory(),
 			resourceLoader,

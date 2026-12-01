@@ -46,7 +46,7 @@ describe("AgentSession dynamic provider registration", () => {
 		const { session, extensionsResult } = await createAgentSession({
 			cwd: tempDir,
 			agentDir,
-			model: getFixtureModel("anthropic", "claude-sonnet-4-5")!,
+			model: getFixtureModel("anthropic", "claude-haiku-4-5")!,
 			settingsManager,
 			sessionManager,
 			authStorage,

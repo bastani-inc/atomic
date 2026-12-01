@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { getCurrentTools } from "@bastani/atomic-ai";
 import { test } from "vitest";
 import { createAgentSession, SessionManager, SettingsManager } from "../../packages/coding-agent/src/index.js";
+import { getFixtureModel } from "../helpers/catalog-model-fixtures.ts";
 
 test("a headless SDK session without an input adapter refuses an ordinary dialog", async () => {
 	const cwd = mkdtempSync(join(tmpdir(), "atomic-missing-host-"));
@@ -28,12 +29,12 @@ test("a headless SDK session without an input adapter refuses an ordinary dialog
 test.each([false, true])(
 	"subagent child uses the parent's model runtime and tool ceiling, fallback=%s",
 	async (fallback) => {
-		const { getModel, createAssistantMessageEventStream } = await import("@bastani/atomic-ai/compat");
+		const { createAssistantMessageEventStream } = await import("@bastani/atomic-ai/compat");
 		const { AuthStorage, ModelRuntime } = await import("../../packages/coding-agent/src/index.js");
 		const { runSingleInProcess } = await import("../../packages/subagents/src/runs/foreground/inprocess-run-sync.js");
 		const { clearSubagentControls } = await import("../../packages/subagents/src/runs/inprocess/control-registry.js");
 		const cwd = mkdtempSync(join(tmpdir(), "atomic-real-child-"));
-		const model = { ...getModel("anthropic", "claude-sonnet-4-5")!, provider: "child-parity" };
+		const model = { ...getFixtureModel("anthropic", "claude-sonnet-4-5"), provider: "child-parity" };
 		const fallbackModel = { ...model, id: "child-fallback" };
 		const requestedModels: string[] = [];
 		const runtime = await ModelRuntime.create({

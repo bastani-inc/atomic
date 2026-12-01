@@ -57,7 +57,7 @@ test("SDK sessions, their tool calls and model requests share one async context 
 			const { session } = await createAgentSession({
 				cwd,
 				agentDir,
-				model: getFixtureModel("anthropic", "claude-sonnet-4-5")!,
+				model: getFixtureModel("anthropic", "claude-haiku-4-5")!,
 				sessionManager: SessionManager.inMemory(cwd),
 				builtins: { intercom: false },
 			});
