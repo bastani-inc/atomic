@@ -21,6 +21,7 @@ import { getKeybindings, KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } f
 import {
 	encodeKitty,
 	hyperlink,
+	registerKittyImageLines,
 	registerKittyImageMetadata,
 	resetCapabilitiesCache,
 	setCapabilities,
@@ -28,6 +29,7 @@ import {
 import { type Component, CURSOR_MARKER, renderFakeCursor, type TuiMouseEvent } from "../src/tui.ts";
 import { TuiAltScreen } from "../src/tui-alt-screen.ts";
 import { stripTerminalSequences, visibleWidth } from "../src/utils.ts";
+import { pngHeaderBase64 } from "./kitty-test-images.ts";
 import { presentedScreens } from "./presented-screens.ts";
 import { defaultEditorTheme } from "./test-themes.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
@@ -65,6 +67,42 @@ class RecordingTerminal extends VirtualTerminal {
 	override stop(): void {
 		this.events.push({ type: "stop" });
 		super.stop();
+	}
+}
+
+interface KittyPlacementOnScreen {
+	imageId: number | undefined;
+	row: number;
+	rows: number;
+}
+
+/** Tracks the Kitty placements a terminal that keeps images on their own layer, like Ghostty, would show. */
+class KittyPlacementTerminal extends VirtualTerminal {
+	placements: KittyPlacementOnScreen[] = [];
+	uploads: (number | undefined)[] = [];
+	private cursorRow = 0;
+
+	override write(data: string): void {
+		for (const match of data.matchAll(/\x1b\[(\d+);\d+H|\x1b\[H|\x1b_G([^;\x1b]*)(?:;[^\x1b]*)?\x1b\\/g)) {
+			if (match[2] === undefined) {
+				this.cursorRow = match[1] === undefined ? 0 : Number(match[1]) - 1;
+				continue;
+			}
+			const controls = new Map(match[2].split(",").map((control) => control.split("=", 2) as [string, string]));
+			const imageId = controls.has("i") ? Number(controls.get("i")) : undefined;
+			const action = controls.get("a");
+			if (action === "T") this.uploads.push(imageId);
+			if (action === "T" || action === "p") {
+				this.placements.push({ imageId, row: this.cursorRow, rows: Number(controls.get("r")) });
+			} else if (action === "d") {
+				const target = controls.get("d");
+				this.placements =
+					target === "a" || target === "A"
+						? []
+						: this.placements.filter((placement) => placement.imageId !== imageId);
+			}
+		}
+		super.write(data);
 	}
 }
 
@@ -1252,6 +1290,124 @@ describe("TuiAltScreen", () => {
 		);
 
 		tui.stop();
+	});
+
+	it("uploads an image another process drew once, at any size, and again only when its picture changes", () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		try {
+			const imageId = 6_971_900;
+			const drawnElsewhere = (payload: string, columns: number, rows: number) => [
+				encodeKitty(`${pngHeaderBase64(90, 180)}${payload}`, { columns, rows, imageId, moveCursor: false }),
+				...Array.from({ length: rows - 1 }, () => ""),
+				"after",
+			];
+			let content: string[] = [];
+			const terminal = new KittyPlacementTerminal(20, 8);
+			const tui = new TuiAltScreen(terminal);
+			const transcript = new ScrollView({ render: () => content, invalidate: () => {} }, { primary: true });
+			tui.setLayoutRoot(
+				new VStack([
+					{ component: transcript, basis: 0, grow: 1, minSize: 1 },
+					{ component: new Text("dock", 0, 0), basis: "auto" },
+				]),
+			);
+			const arrive = (lines: string[]) => {
+				registerKittyImageLines(lines);
+				content = ["before", ...lines];
+				tui.renderNow(true);
+			};
+			tui.start();
+
+			arrive(drawnElsewhere("A".repeat(9_000), 2, 3));
+			arrive(drawnElsewhere("A".repeat(9_000), 2, 3));
+			arrive(drawnElsewhere("A".repeat(9_000), 4, 5));
+			assert.deepStrictEqual(terminal.uploads, [imageId]);
+
+			arrive(drawnElsewhere("B".repeat(9_000), 4, 5));
+			arrive(drawnElsewhere("B".repeat(9_000), 4, 5));
+			assert.deepStrictEqual(terminal.uploads, [imageId, imageId]);
+			assert.deepStrictEqual(
+				terminal.placements.map((placement) => [placement.imageId, placement.row, placement.rows]),
+				[[imageId, 1, 5]],
+			);
+			tui.stop();
+		} finally {
+			resetCapabilitiesCache();
+		}
+	});
+
+	it("keeps exactly the visible rows of a Kitty image on screen at every scroll offset, wherever it was rendered", () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		try {
+			let nextImageId = 6_970_500;
+			for (const renderedElsewhere of [false, true]) {
+				for (const imageRows of [1, 2, 3, 5]) {
+					for (const rowsAbove of [0, 2, 5]) {
+						for (const height of [3, 4, 7]) {
+							for (const dockRows of [1, 2]) {
+								const imageId = nextImageId++;
+								if (!renderedElsewhere) {
+									registerKittyImageMetadata({
+										imageId,
+										columns: 2,
+										rows: imageRows,
+										widthPx: 90,
+										heightPx: 180,
+									});
+								}
+								const imageLine = encodeKitty(renderedElsewhere ? pngHeaderBase64(90, 180) : "AAAA", {
+									columns: 2,
+									rows: imageRows,
+									imageId,
+									moveCursor: false,
+								});
+								const content = [
+									...Array.from({ length: rowsAbove }, (_, index) => `above ${index}`),
+									imageLine,
+									...Array.from({ length: imageRows - 1 }, () => ""),
+									"below 0",
+									"below 1",
+								];
+								const terminal = new KittyPlacementTerminal(20, height);
+								const tui = new TuiAltScreen(terminal);
+								const transcript = new ScrollView(
+									{ render: () => content, invalidate: () => {} },
+									{ primary: true },
+								);
+								const dock = Array.from({ length: dockRows }, (_, index) => `dock ${index}`).join("\n");
+								tui.setLayoutRoot(
+									new VStack([
+										{ component: transcript, basis: 0, grow: 1, minSize: 1 },
+										{ component: new Text(dock, 0, 0), basis: "auto" },
+									]),
+								);
+								tui.start();
+								tui.renderNow();
+								const viewportRows = height - dockRows;
+								const maxScrollTop = Math.max(0, content.length - viewportRows);
+								const sweep = Array.from({ length: maxScrollTop + 1 }, (_, offset) => offset);
+								const jumps = sweep.flatMap((offset) => [maxScrollTop - offset, offset]);
+								for (const scrollTop of [...sweep, ...sweep.slice().reverse(), ...jumps]) {
+									transcript.scrollTo(scrollTop);
+									tui.renderNow();
+									const anchor = rowsAbove - scrollTop;
+									const firstVisible = Math.max(anchor, 0);
+									const endVisible = Math.min(anchor + imageRows, viewportRows);
+									assert.deepStrictEqual(
+										terminal.placements.map((placement) => [placement.row, placement.rows]),
+										endVisible > firstVisible ? [[firstVisible, endVisible - firstVisible]] : [],
+										JSON.stringify({ renderedElsewhere, imageRows, rowsAbove, height, dockRows, scrollTop }),
+									);
+								}
+								tui.stop();
+							}
+						}
+					}
+				}
+			}
+		} finally {
+			resetCapabilitiesCache();
+		}
 	});
 
 	it("redraws Kitty images after writes to covered rows", async () => {

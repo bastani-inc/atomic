@@ -1,15 +1,42 @@
 import assert from "node:assert";
 import { describe, it } from "node:test";
 import { HStack } from "../src/components/h-stack.ts";
+import { Image } from "../src/components/image.ts";
 import { ScrollView } from "../src/components/scroll-view.ts";
 import { Text } from "../src/components/text.ts";
 import { VStack } from "../src/components/v-stack.ts";
 import { renderLayoutFrame } from "../src/layout.ts";
-import { encodeKitty, registerKittyImageMetadata } from "../src/terminal-image.ts";
+import {
+	encodeKitty,
+	registerKittyImageMetadata,
+	resetCapabilitiesCache,
+	setCapabilities,
+	setCellDimensions,
+} from "../src/terminal-image.ts";
 import { stripTerminalSequences } from "../src/utils.ts";
+import { pngHeaderBase64 } from "./kitty-test-images.ts";
 
 function visibleLines(lines: string[]): string[] {
 	return lines.map((line) => stripTerminalSequences(line).trimEnd());
+}
+
+interface PaintedPlacement {
+	row: number;
+	rows: number;
+	sourceY: number | undefined;
+	sourceHeight: number | undefined;
+}
+
+function paintedKittyPlacements(lines: readonly string[]): PaintedPlacement[] {
+	const placements: PaintedPlacement[] = [];
+	lines.forEach((line, row) => {
+		for (const command of line.matchAll(/\x1b_G([^;\x1b]*);/g)) {
+			const controls = new Map(command[1]!.split(",").map((control) => control.split("=", 2) as [string, string]));
+			const number = (key: string) => (controls.has(key) ? Number(controls.get(key)) : undefined);
+			placements.push({ row, rows: number("r") ?? 0, sourceY: number("y"), sourceHeight: number("h") });
+		}
+	});
+	return placements;
 }
 
 describe("viewport layout", () => {
@@ -172,6 +199,142 @@ describe("viewport layout", () => {
 		);
 
 		assert.ok(frame.lines[2]?.includes("y=0,h=34,r=1"));
+	});
+
+	it("crops a Kitty image rendered by another process at a scroll view's lower boundary", () => {
+		const imageLine = encodeKitty(pngHeaderBase64(100, 100), {
+			columns: 2,
+			rows: 3,
+			imageId: 6_970_001,
+			moveCursor: false,
+		});
+		const transcript = new ScrollView({
+			render: () => ["one", "two", imageLine, "", ""],
+			invalidate: () => {},
+		});
+		const frame = renderLayoutFrame(
+			new VStack([{ component: transcript, basis: 0, grow: 1 }, new Text("dock", 0, 0)]),
+			20,
+			4,
+			() => {},
+		);
+
+		assert.ok(frame.lines[2]?.includes("y=0,h=34,r=1"));
+	});
+
+	it("crops a Kitty image by the rows its line places after the image renders at another width", () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		setCellDimensions({ widthPx: 9, heightPx: 18 });
+		try {
+			const image = new Image(
+				"AAAA",
+				"image/png",
+				{ fallbackColor: (value) => value },
+				{ maxWidthCells: 60, imageId: 6_970_002 },
+				{ widthPx: 615, heightPx: 86 },
+			);
+			const wideLines = image.render(62);
+			assert.ok(wideLines[0]?.includes(",r=4,"));
+			assert.strictEqual(image.render(32).length, 2);
+			const transcript = new ScrollView({ render: () => wideLines, invalidate: () => {} });
+			const frame = renderLayoutFrame(
+				new VStack([{ component: transcript, basis: 0, grow: 1 }, new Text("dock", 0, 0)]),
+				62,
+				4,
+				() => {},
+			);
+
+			assert.ok(frame.lines[0]?.includes("y=0,h=65,r=3"));
+		} finally {
+			resetCapabilitiesCache();
+		}
+	});
+
+	it("places every Kitty image inside the transcript at each scroll offset, showing exactly its visible rows", () => {
+		const heightPx = 180;
+		const variants = ["registered", "rendered elsewhere", "rendered elsewhere without an id", "unmeasured"] as const;
+		let nextImageId = 6_970_100;
+		let frames = 0;
+		for (const variant of variants) {
+			for (let imageRows = 1; imageRows <= 4; imageRows++) {
+				for (let rowsAbove = 0; rowsAbove <= 4; rowsAbove++) {
+					for (let rowsBelow = 0; rowsBelow <= 2; rowsBelow++) {
+						for (let height = 2; height <= 6; height++) {
+							for (let dockRows = 1; dockRows <= 2 && dockRows < height; dockRows++) {
+								const imageId = variant === "rendered elsewhere without an id" ? undefined : nextImageId++;
+								const measuredElsewhere = variant === "rendered elsewhere" || imageId === undefined;
+								const payload = measuredElsewhere ? pngHeaderBase64(90, heightPx) : "AAAA";
+								if (variant === "registered" && imageId !== undefined) {
+									registerKittyImageMetadata({ imageId, columns: 2, rows: imageRows, widthPx: 90, heightPx });
+								}
+								const imageLine = encodeKitty(payload, {
+									columns: 2,
+									rows: imageRows,
+									imageId,
+									moveCursor: false,
+								});
+								const content = [
+									...Array.from({ length: rowsAbove }, (_, index) => `above ${index}`),
+									imageLine,
+									...Array.from({ length: imageRows - 1 }, () => ""),
+									...Array.from({ length: rowsBelow }, (_, index) => `below ${index}`),
+								];
+								const dockLines = Array.from({ length: dockRows }, (_, index) => `dock ${index}`);
+								const transcript = new ScrollView({ render: () => content, invalidate: () => {} });
+								const root = new VStack([
+									{ component: transcript, basis: 0, grow: 1 },
+									new Text(dockLines.join("\n"), 0, 0),
+								]);
+								const viewportRows = height - dockRows;
+								renderLayoutFrame(root, 20, height, () => {});
+								for (let scrollTop = 0; scrollTop <= Math.max(0, content.length - viewportRows); scrollTop++) {
+									transcript.scrollTo(scrollTop);
+									const frame = renderLayoutFrame(root, 20, height, () => {});
+									frames++;
+									const label = JSON.stringify({
+										variant,
+										imageRows,
+										rowsAbove,
+										rowsBelow,
+										height,
+										dockRows,
+										scrollTop,
+									});
+									const placements = paintedKittyPlacements(frame.lines);
+									for (const placement of placements) {
+										assert.ok(placement.row >= 0 && placement.row + placement.rows <= viewportRows, label);
+									}
+									const anchor = rowsAbove - scrollTop;
+									const firstVisible = Math.max(anchor, 0);
+									const endVisible = Math.min(anchor + imageRows, viewportRows);
+									assert.deepStrictEqual(
+										placements.map((placement) => [placement.row, placement.rows]),
+										endVisible > firstVisible ? [[firstVisible, endVisible - firstVisible]] : [],
+										label,
+									);
+									const [placement] = placements;
+									if (placement && placement.rows < imageRows && variant !== "unmeasured") {
+										const hiddenRows = firstVisible - anchor;
+										assert.strictEqual(
+											placement.sourceY,
+											Math.floor((heightPx * hiddenRows) / imageRows),
+											label,
+										);
+										assert.ok(
+											(placement.sourceHeight ?? 0) >= 1 &&
+												(placement.sourceY ?? 0) + (placement.sourceHeight ?? 0) <= heightPx,
+											label,
+										);
+									}
+									assert.deepStrictEqual(visibleLines(frame.lines.slice(viewportRows)), dockLines, label);
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		assert.ok(frames > 5_000);
 	});
 
 	it("composes horizontal children at allocated widths", () => {
