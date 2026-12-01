@@ -198,6 +198,8 @@ test("an engine retains host settings when a later render omits them (#4521)", a
 		toolOutputExpanded: true,
 		fullscreenScrollbar: "always",
 		fullscreenWheelScrollLines: 5,
+		showImages: true,
+		imageWidthCells: 48,
 	} as const;
 	const frame = {
 		type: "engine_custom_render",
@@ -242,6 +244,8 @@ test("remote widgets receive changing host chat settings without redundant frame
 		toolOutputExpanded: false,
 		fullscreenScrollbar: "auto",
 		fullscreenWheelScrollLines: 4,
+		showImages: true,
+		imageWidthCells: 60,
 	};
 	const controller = new RemoteComponentController(runtime, ui, {
 		isFullscreen: () => true,

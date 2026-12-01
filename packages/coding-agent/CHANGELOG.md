@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Subagent chats opened from the agent panel or `/tasks` now show images in tool results, such as a screenshot a subagent reads, as the main chat does, and follow the `showImages` and `imageWidthCells` settings. They previously showed only a text placeholder such as `Read image · 1×1 · 70 B`.
+
 ## [0.10.25] - 2026-12-01
 
 Atomic closes Windows command-injection holes in its bundled `cross-spawn`, moves codemode to QuickJS-NG 0.18.0, and syncs the bundled `agent-desktop`, `impeccable`, and `why` skills.
