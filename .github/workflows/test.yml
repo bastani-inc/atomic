@@ -517,16 +517,21 @@ jobs:
             timeout_minutes: 20
             ripgrep_target: x86_64-unknown-linux-musl.tar.gz
             ripgrep_sha256: 33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c
+            fd_target: x86_64-unknown-linux-musl.tar.gz
+            fd_sha256: 7e2d07fa2b8807642aaec67b7e2972a9fbe4db26fcb340a7372392db42b26694
           - binary_platform: windows-x64
             runner: namespace-profile-atomic-ci-windows-amd64-8x16;overrides.cache-tag=bastani-inc.atomic.ci.agent-suite.windows-amd64
             timeout_minutes: 30
             ripgrep_target: x86_64-pc-windows-msvc.zip
             ripgrep_sha256: 71b2fef860abe467217a538ff31de02f5258807c0129f771846f87bd029aafc5
+            fd_target: x86_64-pc-windows-msvc.zip
+            fd_sha256: 7edac75ef96b7e9a01ebb251a21ee86ea365a09adcfb865f1ec3346a906153b6
       fail-fast: false
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout_minutes }}
     env:
       RIPGREP_VERSION: "15.2.0"
+      FD_VERSION: "10.5.2"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -635,6 +640,48 @@ jobs:
           version="$("ripgrep/bin/${exe}" --version)"
           if [[ "${version%%$'\n'*}" != "ripgrep ${RIPGREP_VERSION}"* ]]; then
             echo "Expected ripgrep ${RIPGREP_VERSION}, got: ${version%%$'\n'*}" >&2
+            exit 1
+          fi
+          echo "$path_entry" >> "$GITHUB_PATH"
+          echo "Installed ${version%%$'\n'*} from ${asset} (SHA-256 verified)"
+      # The find tests' fd backend (the fallback when the native search binding is unavailable) runs this pinned fd,
+      # first on PATH, so they never look up or download the latest fd release themselves. Like ripgrep, the archive
+      # is checked against its SHA-256 on every run; only a cache miss downloads it, here, with retries.
+      - name: Restore the pinned fd archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/fd-archive
+          key: atomic-fd-${{ env.FD_VERSION }}-${{ matrix.binary_platform }}-${{ matrix.fd_sha256 }}
+      - name: Install the pinned fd for the coding-agent suite
+        shell: bash
+        timeout-minutes: 5
+        env:
+          FD_TARGET: ${{ matrix.fd_target }}
+          FD_SHA256: ${{ matrix.fd_sha256 }}
+        run: |
+          set -euo pipefail
+          asset="fd-v${FD_VERSION}-${FD_TARGET}"
+          cd "$RUNNER_TEMP"
+          mkdir -p fd-archive fd-extract fd/bin
+          if [[ ! -f "fd-archive/$asset" ]]; then
+            curl --fail --location --silent --show-error --retry 5 --retry-all-errors --connect-timeout 20 --max-time 120 \
+              --output "fd-archive/$asset" "https://github.com/sharkdp/fd/releases/download/v${FD_VERSION}/${asset}"
+          fi
+          echo "${FD_SHA256}  fd-archive/${asset}" | sha256sum --check --strict
+          if [[ "$asset" == *.zip ]]; then
+            pwsh -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath 'fd-archive/${asset}' -DestinationPath fd-extract -Force"
+            exe=fd.exe
+            path_entry="$(cygpath -w "$PWD/fd/bin")"
+          else
+            tar -xzf "fd-archive/${asset}" -C fd-extract
+            exe=fd
+            path_entry="$PWD/fd/bin"
+          fi
+          unpacked="${asset%.zip}"
+          mv "fd-extract/${unpacked%.tar.gz}/${exe}" "fd/bin/${exe}"
+          version="$("fd/bin/${exe}" --version)"
+          if [[ "${version%%$'\n'*}" != "fd ${FD_VERSION}"* ]]; then
+            echo "Expected fd ${FD_VERSION}, got: ${version%%$'\n'*}" >&2
             exit 1
           fi
           echo "$path_entry" >> "$GITHUB_PATH"
