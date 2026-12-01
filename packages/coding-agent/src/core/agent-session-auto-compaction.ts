@@ -9,7 +9,6 @@ import type {
 	AutoCompactionUrgency as CompactionUrgency,
 } from "./agent-session-methods.ts";
 import { pendingResumeUpdate } from "./agent-session-state.ts";
-import type { AgentQueueAccess } from "./agent-session-types.js";
 import {
 	calculateContextTokens,
 	estimateContextTokens,
@@ -705,7 +704,7 @@ export async function _compactBeforeContinuation(
  */
 function continuationInput(session: AgentSession): AgentMessage[] {
 	if (session.agent.state.messages.at(-1)?.role === "assistant") return session.agent.peekQueuedMessages();
-	return (session.agent as unknown as AgentQueueAccess).steeringQueue?.peek() ?? [];
+	return session.agent.peekSteeringMessages();
 }
 
 /**

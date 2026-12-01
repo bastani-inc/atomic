@@ -103,13 +103,13 @@ describe("paused queue late admission gate", () => {
 		expect(harness.getPendingResponseCount()).toBe(0);
 		expect(harness.session.messages.map(relevantDelivery).filter(Boolean)).toEqual([
 			"user:explicit resume driver",
+			"user:\tlate raw prompt  \n",
+			"user:late raw user",
 			"custom:late-trigger:1",
 			"custom:late-interrupt:3",
-			"user:\tlate raw prompt  \n",
 			"custom:late-batch:1",
 			"custom:late-batch:2",
 			"custom:late-result:4",
-			"user:late raw user",
 		]);
 		const deliveredCustom = harness.session.messages.filter((message) => message.role === "custom");
 		const lateTrigger = deliveredCustom.find((message) => message.customType === "late-trigger");

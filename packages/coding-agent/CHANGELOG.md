@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Messages you queue, steering or follow-up, are now delivered ahead of background notices that queued meanwhile, such as task, subagent, Intercom and extension messages. A long backlog, like one that builds while `ask_user_question` waits for an answer, no longer holds back what you typed: your steer goes in at the next turn and your follow-up when the agent next stops, and every notice is still delivered once, in order, afterwards ([#6967](https://github.com/bastani-inc/atomic/pull/6967))
+
 ### Fixed
 
 - `atomic auth login --api-key` no longer echoes the start of an API key typed or pasted the moment the prompt appears, and restores the terminal's previous mode after Enter, Ctrl+C, Ctrl+D or a closed input ([#6960](https://github.com/bastani-inc/atomic/issues/6960))
