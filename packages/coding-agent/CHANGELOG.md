@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [0.10.25-alpha.1] - 2026-12-01
+
+Atomic closes Windows command-injection holes in its bundled `cross-spawn`, moves codemode to QuickJS-NG 0.18.0, and syncs the bundled `agent-desktop`, `impeccable`, and `why` skills.
+
+**Security**
+
+- **Close Windows command and argument injection when running batch files.** The bundled `cross-spawn` moves to 7.1.2, which escapes arguments safely when Atomic runs `npm.cmd` shims or MCP servers started from `.cmd` or `.bat` files; an argument containing a line break now fails with an error instead of arriving cut short ([#6949](https://github.com/bastani-inc/atomic/pull/6949)).
+
+**Codemode**
+
+- **Run scripts on QuickJS-NG 0.18.0.** quickjs-wasi 3.7.0 fixes several built-ins and memory leaks. A script that exceeds its memory limit now always ends with `InternalError: out of memory` as its own script error, which `catch` and `finally` can no longer intercept ([#6953](https://github.com/bastani-inc/atomic/pull/6953), [#6958](https://github.com/bastani-inc/atomic/pull/6958)).
+
+**Bundled skills**
+
+- **Sync `agent-desktop` v1.4.0 and `impeccable` v4.12.1.** `agent-desktop` now carries the CLI's full guide: headless actions by default, consent before force-closing an app, and asking before the macOS permission guide. `impeccable`'s signed-in uploads send less about your folders ([#6959](https://github.com/bastani-inc/atomic/pull/6959)).
+- **Fix the `why` skill's MCP instructions.** It now reaches MCP tools through codemode and sends sign-in problems to `/mcp`, instead of naming a tool Atomic no longer has ([#6959](https://github.com/bastani-inc/atomic/pull/6959)).
+
 ### Fixed
 
 - Updated the bundled `cross-spawn` dependency to 7.1.2, which fixes command and argument injection on Windows when Atomic runs a command through `cmd.exe`, such as an `npm.cmd` package manager shim or an MCP server started from a `.cmd` or `.bat` file ([GHSA-ghv9-86vm-4v8m](https://github.com/moxystudio/node-cross-spawn/security/advisories/GHSA-ghv9-86vm-4v8m), [GHSA-w3gc-668g-rf8f](https://github.com/moxystudio/node-cross-spawn/security/advisories/GHSA-w3gc-668g-rf8f), [GHSA-m6qr-m48x-3xhh](https://github.com/moxystudio/node-cross-spawn/security/advisories/GHSA-m6qr-m48x-3xhh)). Such a command whose arguments contain a line break, which `cmd.exe` cannot pass on, now fails to start with an error instead of receiving the argument cut short ([#6949](https://github.com/bastani-inc/atomic/pull/6949))
