@@ -4,6 +4,10 @@ This package is Atomic's fork of `@earendil-works/pi-tui`. Its history up to the
 
 ## [Unreleased]
 
+### Fixed
+
+- Kitty images in a scroll view are cropped by the rows and pixel size their own line carries, so an image rendered in another process or module instance, or rendered at another width, no longer covers the rows below the viewport while scrolling, and stays visible as its first rows scroll above the viewport.
+
 ## [0.10.24] - 2026-11-30
 
 ### Fixed

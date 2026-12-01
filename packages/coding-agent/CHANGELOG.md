@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Images in the chat no longer cover the editor and footer while you scroll in Kitty-protocol terminals such as Ghostty and Rex, and an image stays visible, cropped, as its first rows scroll above the chat instead of disappearing.
+
 ## [0.10.25] - 2026-12-01
 
 Atomic closes Windows command-injection holes in its bundled `cross-spawn`, moves codemode to QuickJS-NG 0.18.0, and syncs the bundled `agent-desktop`, `impeccable`, and `why` skills.
