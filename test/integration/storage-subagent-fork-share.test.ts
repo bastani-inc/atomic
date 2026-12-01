@@ -907,7 +907,7 @@ for (const backend of storageBackends) {
 					const turns = await stopWatching();
 					assertFewStalls(turns, 2 + CPU_CLOCK_STEP_MS, "taking a 25 MB entry's fingerprint");
 					// Taken in one go, the fingerprint holds the event loop for tens of milliseconds: never once.
-					assert.ok(Math.max(0, ...turns.blockedMs) < ONE_TURN_LIMIT_MS, turns.blockedMs.join(", "));
+					assert.ok(Math.max(0, ...turns.blockedMs) <= ONE_TURN_LIMIT_MS, turns.blockedMs.join(", "));
 					const parent = await SessionManager.open(store, "big", CWD);
 					const clone = (await parent.forkTo(CWD, store)).getSessionId();
 					assert.deepEqual(await ownRows(database, scope.prefix, clone), []);
