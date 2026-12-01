@@ -29,8 +29,8 @@ export class ExpandableText extends Text implements Expandable {
 	private contentWidth: number | undefined;
 	private readonly textPaddingX: number;
 
-	private declare getCollapsedText: (width?: number) => string;
-	private declare getExpandedText: (width?: number) => string;
+	declare private getCollapsedText: (width?: number) => string;
+	declare private getExpandedText: (width?: number) => string;
 
 	constructor(
 		getCollapsedText: (width?: number) => string,

@@ -488,7 +488,7 @@ export class LiveChatEntriesController {
 	private pendingToolIndexes = new Map<string, number>();
 	private tracker: ToolGroupTracker;
 	private groupBash: boolean;
-	private declare readonly entries: LiveChatEntry[];
+	declare private readonly entries: LiveChatEntry[];
 	constructor(entries: LiveChatEntry[], options: { readonly groupBash?: boolean } = {}) {
 		this.entries = entries;
 		this.groupBash = options.groupBash ?? true;

@@ -15,7 +15,7 @@ interface TimerOptions {
 }
 
 function delayOrZero(delayMs: number): number {
-	return delayMs > 0 ? delayMs : 0;
+	return Number.isNaN(delayMs) ? 0 : Math.max(delayMs, 0);
 }
 
 function schedule(

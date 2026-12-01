@@ -62,7 +62,7 @@ export class QuestionTabStrategy implements TabContentStrategy {
 	private readonly headings = new Map<number, Component[]>();
 	readonly footerRowCount = 2;
 
-	private declare readonly config: QuestionTabStrategyConfig;
+	declare private readonly config: QuestionTabStrategyConfig;
 
 	constructor(config: QuestionTabStrategyConfig) {
 		this.config = config;
@@ -141,7 +141,7 @@ export interface SubmitTabStrategyConfig {
 export class SubmitTabStrategy implements TabContentStrategy {
 	readonly footerRowCount = 6;
 
-	private declare readonly config: SubmitTabStrategyConfig;
+	declare private readonly config: SubmitTabStrategyConfig;
 
 	constructor(config: SubmitTabStrategyConfig) {
 		this.config = config;

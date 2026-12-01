@@ -488,7 +488,7 @@ export function renderAgentPanelRows(
 		nameWidths[i] = w;
 		// A nested row's name starts after its indent, and ends in the same column as the others.
 		const span = nested(raw) ? w + NESTED_INDENT : w;
-		if (span > nameWidth) nameWidth = span < 14 ? span : 14;
+		if (span > nameWidth) nameWidth = Math.min(span, 14);
 		models[i] = width >= AGENT_PANEL_MODEL_MIN_WIDTH ? panelModelText(raw) : "";
 		tasks[i] = panelText(raw.task);
 		rights[i] = rightColumn(raw, width);
@@ -550,7 +550,7 @@ export function renderAgentPanelRows(
 		const fittedName = knownNameWidth <= room ? { text: name, width: knownNameWidth } : fitToWidth(name, room);
 		const head =
 			fittedName.width < room ? `${fittedName.text}${" ".repeat(room - fittedName.width)}` : fittedName.text;
-		const headWidth = indent + (fittedName.width < room ? room : fittedName.width);
+		const headWidth = indent + Math.max(fittedName.width, room);
 		const modelCell =
 			model === undefined || modelWidth === 0
 				? ""

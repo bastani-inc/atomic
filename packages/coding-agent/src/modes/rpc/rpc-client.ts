@@ -157,7 +157,7 @@ export class RpcClient extends RpcClientApi {
 	 */
 	private heldChildOutput: { readonly items: Array<() => void>; released: boolean } | undefined;
 
-	private declare options: RpcClientOptions;
+	declare private options: RpcClientOptions;
 
 	constructor(options: RpcClientOptions = {}) {
 		super();
