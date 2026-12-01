@@ -39,6 +39,16 @@ export const PAST_CLAIM_BOUND_STALL_MS = SESSION_ID_CLAIM_BOUND_MS + 100;
 export const BUSY_BEFORE_ACCEPT_MS =
 	BROKER_CONNECT_TIMEOUT_MS - PAST_CLAIM_BOUND_STALL_MS - PRESENCE_REGISTRATION_BOUND_MS - REAL_WORK_HEADROOM_MS;
 
+/**
+ * How long `reconnectWithSlowWrite` stalls the claim of a registration whose fresh binding or known-session write is
+ * slow: past the claim's bound.
+ */
+export const SLOW_WRITE_CLAIM_STALL_MS = 2_800;
+/** How long an overdue callback then stalls the broker again, unless told otherwise, while that write is under way. */
+const SLOW_WRITE_OVERDUE_STALL_MS = 3_200;
+/** The slow write is answered this long before the overdue callback's stall ends: ready when the broker runs again. */
+const SLOW_WRITE_ANSWERED_BEFORE_RESUME_MS = 150;
+
 export type SlowWrite = "fresh binding" | "serial bindings" | "known session";
 
 export const unique = (label: string): string => `${label}-${randomUUID().slice(0, 8)}`;
@@ -192,6 +202,7 @@ export class IdClaimStallSupport {
 	async reconnectWithSlowWrite(
 		slowWrite: SlowWrite,
 		socketPath?: string,
+		overdueStallMs = SLOW_WRITE_OVERDUE_STALL_MS,
 	): Promise<{ back: TwoBrokerClient; preferredSessionId: string }> {
 		const observer = await this.harness.connect("a", unique("observer"));
 		const original = await this.harness.connect("b", unique("returning"));
@@ -209,7 +220,14 @@ export class IdClaimStallSupport {
 		await this.presenceReleased(original.returnAddress);
 		if (slowWrite === "serial bindings")
 			this.harness.stallIdClaim(original.returnAddress, 3_500, undefined, 3_050, slowWrite);
-		else this.harness.stallIdClaim(original.returnAddress, 2_800, 3_200, 3_050, slowWrite);
+		else
+			this.harness.stallIdClaim(
+				original.returnAddress,
+				SLOW_WRITE_CLAIM_STALL_MS,
+				overdueStallMs,
+				overdueStallMs - SLOW_WRITE_ANSWERED_BEFORE_RESUME_MS,
+				slowWrite,
+			);
 		let back: TwoBrokerClient | undefined;
 		await this.explained(preferredSessionId, original.returnAddress, async () => {
 			back = await this.harness.connect("a", original.name, {
