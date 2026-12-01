@@ -196,6 +196,6 @@ The root `package.json` `engines.node` is the one source for the Node.js version
 
 `test/ci/node-version-source.test.ts` enforces these rules.
 
-### Dependabot and the pi sync
+### Dependabot
 
-[Dependabot](../.github/dependabot.yml) skips npm updates for dependencies that Atomic shares with the carried pi manifests in [the snapshot](../test/fixtures/pi-carried-dependencies.json). When refreshing the snapshot, run `node scripts/snapshot-pi-dependencies.mjs "$upstream_ref"` with the fetched pi ref and align the ignore list. Handle security fixes for ignored packages explicitly.
+[Dependabot](../.github/dependabot.yml) and the committed [`.npmrc`](../.npmrc) hold back versions younger than two days: `cooldown.default-days: 2` on every ecosystem and `min-release-age=2`. Security updates are not delayed. To install a fix younger than that by hand, pass `--min-release-age=0` to that one `npm install`. Dependabot ignores only the packages that a root `package.json` `overrides` entry pins (`@types/node`, `brace-expansion`, `semver` and `typebox`), because the override decides the version that installs. Move those by editing the override. `test/ci/dependabot-policy-contract.test.ts` enforces both rules.

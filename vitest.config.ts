@@ -92,9 +92,9 @@ const uiGate = "test/integration/interactive-event-loop-guard.test.ts";
  * All projects use native setup: the CI project now executes the minified
  * extension/native binary boundary instead of limiting itself to source inspection.
  *
- * No `pool`, `maxWorkers`, `poolOptions` or `fileParallelism`: pi sets none, and
- * a suite that only passes serialized is concealing a test that assumes an idle
- * machine rather than fixing it.
+ * No `pool`, `maxWorkers`, `poolOptions` or `fileParallelism`: a suite that
+ * only passes serialized is concealing a test that assumes an idle machine
+ * rather than fixing it.
  */
 export default defineConfig({
 	test: {

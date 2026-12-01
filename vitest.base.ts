@@ -1,11 +1,11 @@
 /**
- * Shared vitest resolution, in upstream pi's shape: `resolve.alias` and the path
- * constants that build it, and nothing else.
+ * Shared vitest resolution: `resolve.alias` and the path constants that build
+ * it, and nothing else.
  *
  * Deliberately absent: `pool`, `maxWorkers`, `poolOptions`, `fileParallelism`.
- * pi sets none of them, and a suite that only passes with parallelism disabled
- * is hiding a test that assumes an idle machine. Load-sensitive tests are fixed
- * where they live instead (see test/unit/subagents-attempt-watchdog.test.ts).
+ * A suite that only passes with parallelism disabled is hiding a test that
+ * assumes an idle machine. Load-sensitive tests are fixed where they live
+ * instead (see test/unit/subagents-attempt-watchdog.test.ts).
  */
 import { fileURLToPath } from "node:url";
 import type { Alias } from "vite";

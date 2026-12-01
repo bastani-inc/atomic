@@ -150,7 +150,7 @@ build_forked_packages
 
 if [[ "$SKIP_DEPS" == "false" ]]; then
     echo "==> Installing cross-platform Atomic native bindings..."
-    # Mirrors pi's build-binaries.sh. Every platform binding goes in one command
+    # Every platform binding goes in one command
     # because npm prunes what a previous --no-save install added, so a binding
     # per invocation would leave only the last one on disk. --force bypasses the
     # os/cpu restrictions that exist to prevent exactly this, and --ignore-scripts

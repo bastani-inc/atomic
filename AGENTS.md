@@ -8,7 +8,7 @@ In the `atomic-monorepo` npm workspace:
 - `packages/subagents` handles orchestration, agent definitions, skills, and prompts. `packages/mcp` exposes MCP tools.
   `packages/web-access` handles search and content fetching. `packages/intercom` connects agents and sessions.
   These TypeScript packages have no standalone build or publish step. The CLI build bundles them into `dist/builtin`.
-- `packages/ai`, `packages/tui`, `packages/agent`, `packages/codemode`, `packages/schema`, and `packages/telemetry` are Atomic's pi forks.
+- `packages/ai`, `packages/tui`, `packages/agent`, `packages/codemode`, `packages/schema`, and `packages/telemetry` are Atomic's core libraries.
   They compile with `tsc` and publish as `@bastani/atomic-*`, with `packages/agent` publishing as `@bastani/atomic-agent-core`.
   The CLI pins them to its release version. The loader resolves `@earendil-works/pi-*`, `@mariozechner/pi-*`, and `@bastani/pi-ai` aliases.
 - `packages/timers` holds the shared deadline timer source. It is a private workspace embedded in its consumers' builds, not a published dependency.
@@ -21,10 +21,10 @@ In the `atomic-monorepo` npm workspace:
 
 - Install with `npm ci --ignore-scripts`. Add dependencies with `npm install <pkg>`. Never use `yarn install`, `pnpm install`, or `bun install`.
   Keep `package-lock.json` as the only lockfile. Use exact versions for dependencies of published packages and keep `.npmrc` at `save-exact=true`.
-  Keep `.npmrc`'s `min-release-age=0` in sync with `.github/dependabot.yml`'s `cooldown.default-days: 0`.
+  Keep `.npmrc`'s `min-release-age=2` in sync with `.github/dependabot.yml`'s `cooldown.default-days: 2`.
 - Set up a new Git worktree with `node scripts/worktree-setup.mjs` from inside it. Don't link its whole `node_modules` to another checkout;
   see [Git worktrees](DEV_SETUP.md#git-worktrees).
-- Run `npm run build` after installing in a fresh checkout or pulling changes to the CLI, the pi forks, `packages/natives`, or `crates/`.
+- Run `npm run build` after installing in a fresh checkout or pulling changes to the CLI, the core libraries, `packages/natives`, or `crates/`.
   Force a full rebuild with `npm run build -- --force` or `ATOMIC_BUILD_FORCE=1`. For a missing native binding alone, run `npm run build --workspace=@bastani/atomic-natives`.
 - Run `npm run check` regularly. It runs Biome, the typechecks, and the interactive event-loop check. Format with `npm run format`.
   Use `tsc` for compilation. Run `npm run typecheck` for the `bun check` passes, including the coding-agent build config and type tests.
