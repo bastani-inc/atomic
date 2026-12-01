@@ -9,7 +9,7 @@ import * as os from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import JSZip from "jszip";
-import { afterAll, test, vi } from "vitest";
+import { afterAll, beforeAll, describe, test, vi } from "vitest";
 import { prepareAgentDir } from "../helpers/event-loop-guard-fixture.js";
 import { type PtyProgram, startPtyProgram } from "../helpers/pty-program.js";
 import { RENAME_RETRY_SYNC_MODULE_PATH, renameWithRetry } from "../helpers/rename-retry.js";
@@ -551,81 +551,92 @@ for (const host of ["in-process", "isolated"] as const) {
 }
 
 const RELEASES = ["changes StorageError's constructor", "adds a module StorageError's module imports"] as const;
-test.each(RELEASES)(
-	"a process that loaded the package keeps one StorageError when it is replaced in place by a release that %s",
-	async (release) => {
-		const { nodeModules, atomic } = installedLayout();
-		const builds = join(dirname(nodeModules), `rebuilds-${RELEASES.indexOf(release)}`);
-		const first = join(builds, "first");
-		const second = join(builds, "second");
-		for (const build of [first, second]) {
-			compiledPackage(build);
-			if (build === second) {
-				// A later release that changed a body in the module defining StorageError.
-				const errors = join(build, "dist", "core", "storage", "errors.js");
-				const source = fs.readFileSync(errors, "utf8");
-				const changed = source.replace(
-					"this.name = new.target.name;",
-					'this.name = new.target.name;\n        this.rebuilt = "second";',
-				);
-				assert.notEqual(changed, source, "the rebuild changes StorageError's constructor");
-				if (release === RELEASES[0]) fs.writeFileSync(errors, changed);
-				else {
-					// A new module only errors.js imports, named to sort after the modules beside it: it joins the shared
-					// file that holds StorageError without becoming that file's first module.
-					const detail = join(build, "dist", "core", "storage", "zz-storage-error-detail.js");
-					fs.writeFileSync(detail, 'export const detail = "second";\n');
-					const imported = `import { detail } from "./zz-storage-error-detail.js";\n${changed}`;
-					fs.writeFileSync(errors, imported.replace('this.rebuilt = "second";', "this.rebuilt = detail;"));
-				}
-			}
-			const split = spawnSync(process.execPath, [join(build, "scripts", "split-dist.mjs")], { encoding: "utf8" });
-			assert.equal(split.status, 0, split.stderr);
-		}
-		const sharedFiles = (build: string) => fs.readdirSync(join(build, "dist", "_shared")).sort();
-		assert.deepEqual(sharedFiles(second), sharedFiles(first), "the rebuild names its shared files as before");
 
-		const installed = join(dirname(atomic), `atomic-live-${RELEASES.indexOf(release)}`);
-		fs.mkdirSync(installed, { recursive: true });
-		fs.copyFileSync(join(first, "package.json"), join(installed, "package.json"));
-		copyTree(join(first, "dist"), join(installed, "dist"));
-		const project = fs.mkdtempSync(join(dirname(nodeModules), "live-"));
-		const probe = join(project, "probe.mjs");
-		fs.writeFileSync(
-			probe,
-			[
-				'import { createInterface } from "node:readline";',
-				`const base = ${JSON.stringify(pathToFileURL(join(installed, "dist")).href)};`,
-				'const storage = await import(base + "/core/storage/index.js");',
-				"const before = storage.StorageError;",
-				"const existing = Object.create(before.prototype);",
-				'console.log("loaded");',
-				"for await (const _line of createInterface({ input: process.stdin })) break;",
-				'const sdk = await import(base + "/index.js");',
-				"console.log(JSON.stringify({ same: sdk.StorageError === before, instance: existing instanceof sdk.StorageError }));",
-			].join("\n"),
-		);
-		const child = spawn(process.execPath, [probe], { stdio: ["pipe", "pipe", "pipe"] });
-		let stdout = "";
-		let stderr = "";
-		child.stdout.on("data", (chunk: Buffer) => {
-			stdout += chunk.toString();
-		});
-		child.stderr.on("data", (chunk: Buffer) => {
-			stderr += chunk.toString();
-		});
-		const exited = new Promise<number | null>((resolveExit) => child.once("exit", resolveExit));
-		await vi.waitFor(() => assert.ok(stdout.includes("loaded"), stderr), { timeout: LAYOUT_TIMEOUT_MS / 2 });
-		// As npm replaces a package: the earlier files leave, the rebuild takes their place.
-		await renameWithRetry(join(installed, "dist"), join(installed, "dist-replaced"));
-		copyTree(join(second, "dist"), join(installed, "dist"));
-		child.stdin.end("go\n");
-		assert.equal(await exited, 0, stderr);
-		const result = JSON.parse(stdout.trim().split("\n").at(-1) as string) as { same: boolean; instance: boolean };
-		assert.deepEqual(result, { same: true, instance: true });
-	},
-	LAYOUT_TIMEOUT_MS,
-);
+/** Splits the compiled package in `build`, as its build does. */
+function splitDist(build: string): void {
+	const split = spawnSync(process.execPath, [join(build, "scripts", "split-dist.mjs")], { encoding: "utf8" });
+	assert.equal(split.status, 0, split.stderr);
+}
+
+describe("a package replaced in place", () => {
+	// The release each later one replaces, compiled and split once for all of them: a split is most of a test's work,
+	// and on a loaded Windows runner two of them in one test took its whole budget.
+	let first = "";
+	beforeAll(() => {
+		first = join(dirname(installedLayout().nodeModules), "rebuilds-first");
+		compiledPackage(first);
+		splitDist(first);
+	}, LAYOUT_TIMEOUT_MS);
+
+	test.each(RELEASES)(
+		"a process that loaded the package keeps one StorageError when it is replaced in place by a release that %s",
+		async (release) => {
+			const { nodeModules, atomic } = installedLayout();
+			const second = join(dirname(nodeModules), `rebuilds-${RELEASES.indexOf(release)}`, "second");
+			compiledPackage(second);
+			// A later release that changed a body in the module defining StorageError.
+			const errors = join(second, "dist", "core", "storage", "errors.js");
+			const source = fs.readFileSync(errors, "utf8");
+			const changed = source.replace(
+				"this.name = new.target.name;",
+				'this.name = new.target.name;\n        this.rebuilt = "second";',
+			);
+			assert.notEqual(changed, source, "the rebuild changes StorageError's constructor");
+			if (release === RELEASES[0]) fs.writeFileSync(errors, changed);
+			else {
+				// A new module only errors.js imports, named to sort after the modules beside it: it joins the shared
+				// file that holds StorageError without becoming that file's first module.
+				const detail = join(second, "dist", "core", "storage", "zz-storage-error-detail.js");
+				fs.writeFileSync(detail, 'export const detail = "second";\n');
+				const imported = `import { detail } from "./zz-storage-error-detail.js";\n${changed}`;
+				fs.writeFileSync(errors, imported.replace('this.rebuilt = "second";', "this.rebuilt = detail;"));
+			}
+			splitDist(second);
+			const sharedFiles = (build: string) => fs.readdirSync(join(build, "dist", "_shared")).sort();
+			assert.deepEqual(sharedFiles(second), sharedFiles(first), "the rebuild names its shared files as before");
+
+			const installed = join(dirname(atomic), `atomic-live-${RELEASES.indexOf(release)}`);
+			fs.mkdirSync(installed, { recursive: true });
+			fs.copyFileSync(join(first, "package.json"), join(installed, "package.json"));
+			copyTree(join(first, "dist"), join(installed, "dist"));
+			const project = fs.mkdtempSync(join(dirname(nodeModules), "live-"));
+			const probe = join(project, "probe.mjs");
+			fs.writeFileSync(
+				probe,
+				[
+					'import { createInterface } from "node:readline";',
+					`const base = ${JSON.stringify(pathToFileURL(join(installed, "dist")).href)};`,
+					'const storage = await import(base + "/core/storage/index.js");',
+					"const before = storage.StorageError;",
+					"const existing = Object.create(before.prototype);",
+					'console.log("loaded");',
+					"for await (const _line of createInterface({ input: process.stdin })) break;",
+					'const sdk = await import(base + "/index.js");',
+					"console.log(JSON.stringify({ same: sdk.StorageError === before, instance: existing instanceof sdk.StorageError }));",
+				].join("\n"),
+			);
+			const child = spawn(process.execPath, [probe], { stdio: ["pipe", "pipe", "pipe"] });
+			let stdout = "";
+			let stderr = "";
+			child.stdout.on("data", (chunk: Buffer) => {
+				stdout += chunk.toString();
+			});
+			child.stderr.on("data", (chunk: Buffer) => {
+				stderr += chunk.toString();
+			});
+			const exited = new Promise<number | null>((resolveExit) => child.once("exit", resolveExit));
+			await vi.waitFor(() => assert.ok(stdout.includes("loaded"), stderr), { timeout: LAYOUT_TIMEOUT_MS / 2 });
+			// As npm replaces a package: the earlier files leave, the rebuild takes their place.
+			await renameWithRetry(join(installed, "dist"), join(installed, "dist-replaced"));
+			copyTree(join(second, "dist"), join(installed, "dist"));
+			child.stdin.end("go\n");
+			assert.equal(await exited, 0, stderr);
+			const result = JSON.parse(stdout.trim().split("\n").at(-1) as string) as { same: boolean; instance: boolean };
+			assert.deepEqual(result, { same: true, instance: true });
+		},
+		LAYOUT_TIMEOUT_MS,
+	);
+});
 
 test(
 	"the host and its extensions keep one ModelRegistry when the install is replaced by a release regrouping it while Atomic starts",
