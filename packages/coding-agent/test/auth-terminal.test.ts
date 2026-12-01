@@ -22,15 +22,19 @@ interface RawInput extends PassThrough {
 
 function setup() {
 	const input = new PassThrough() as RawInput;
-	input.setRawMode = vi.fn();
+	const terminalEvents: string[] = [];
+	input.setRawMode = vi.fn((mode: boolean) => terminalEvents.push(`raw:${mode}`));
 	inputs.push(input);
 	// Readline only needs the readable stream; secrets also switch the terminal to raw mode.
 	vi.spyOn(process, "stdin", "get").mockReturnValue(input as unknown as typeof process.stdin);
-	const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+	const stdout = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+		terminalEvents.push(`write:${String(chunk)}`);
+		return true;
+	});
 	const controller = new AbortController();
 	const interrupt = vi.fn(() => controller.abort());
 	const terminal = createProcessLoginTerminal(interrupt);
-	return { input, stdout, controller, interrupt, terminal };
+	return { input, stdout, controller, interrupt, terminal, terminalEvents };
 }
 
 function setTty(stream: NodeJS.ReadStream | NodeJS.WriteStream, isTTY: boolean | undefined) {
@@ -117,6 +121,50 @@ describe("auth terminal questions", () => {
 });
 
 describe("auth terminal secrets", () => {
+	test("disables echo before the prompt is shown, so input sent on sight of the prompt is never echoed (#6960)", async () => {
+		const { input, controller, terminal, terminalEvents } = setup();
+		const secret = terminal.secret("API key: ", controller.signal);
+		assert.deepEqual(terminalEvents, ["raw:true", "write:API key: "]);
+		input.write("sk-synthetic\n");
+		assert.equal(await secret, "sk-synthetic");
+		assert.deepEqual(terminalEvents, ["raw:true", "write:API key: ", "raw:false", "write:\n"]);
+	});
+
+	test("restores a terminal that was already raw to raw mode (#6960)", async () => {
+		const { input, controller, terminal } = setup();
+		Object.defineProperty(input, "isRaw", { value: true, configurable: true });
+		const secret = terminal.secret("API key: ", controller.signal);
+		input.write("sk-test\n");
+		assert.equal(await secret, "sk-test");
+		assert.deepEqual(input.setRawMode.mock.calls, [[true], [true]]);
+	});
+
+	test("Ctrl+C restores the terminal and rejects even when the interrupt does not abort the prompt (#6960)", async () => {
+		const { input, stdout, controller } = setup();
+		const onInterrupt = vi.fn();
+		const secret = createProcessLoginTerminal(onInterrupt).secret("API key: ", controller.signal);
+		input.write("sk-\u0003ignored\n");
+		await assert.rejects(secret, isAbortError);
+		assert.equal(onInterrupt.mock.calls.length, 1);
+		assert.equal(controller.signal.aborted, false);
+		assert.deepEqual(input.setRawMode.mock.calls, [[true], [false]]);
+		assert.equal(input.isPaused(), true);
+		assert.equal(input.listenerCount("data"), 0);
+		assert.equal(input.listenerCount("end"), 0);
+		assert.deepEqual(written(stdout), ["API key: ", "\n"]);
+	});
+
+	test("stdin closing restores the terminal and rejects even when the interrupt does not abort the prompt (#6960)", async () => {
+		const { input, controller } = setup();
+		const onInterrupt = vi.fn();
+		const secret = createProcessLoginTerminal(onInterrupt).secret("API key: ", controller.signal);
+		input.end("sk-");
+		await assert.rejects(secret, isAbortError);
+		assert.equal(onInterrupt.mock.calls.length, 1);
+		assert.deepEqual(input.setRawMode.mock.calls, [[true], [false]]);
+		assert.equal(input.listenerCount("data"), 0);
+	});
+
 	test("reads a line without echoing it and restores the terminal", async () => {
 		const { input, stdout, controller, terminal } = setup();
 		const secret = terminal.secret("API key: ", controller.signal);

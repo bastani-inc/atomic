@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `atomic auth login --api-key` no longer echoes the start of an API key typed or pasted the moment the prompt appears, and restores the terminal's previous mode after Enter, Ctrl+C, Ctrl+D or a closed input ([#6960](https://github.com/bastani-inc/atomic/issues/6960))
+
 ## [0.10.25] - 2026-12-01
 
 Atomic closes Windows command-injection holes in its bundled `cross-spawn`, moves codemode to QuickJS-NG 0.18.0, and syncs the bundled `agent-desktop`, `impeccable`, and `why` skills.
