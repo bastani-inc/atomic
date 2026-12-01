@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.10.24] - 2026-11-30
+
+### Changed
+
+- Updated Rust dependencies: `windows-sys` to `0.101.0`, `sha2` to `0.11.3`, `ignore` to `0.4.35`, `grep-searcher` to `0.1.18`, and `napi-derive` to `3.7.2` ([#6932](https://github.com/bastani-inc/atomic/pull/6932)).
+
 ## [0.10.24-alpha.1] - 2026-11-30
 
 ### Changed

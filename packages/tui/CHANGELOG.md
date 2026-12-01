@@ -4,6 +4,13 @@ This package is Atomic's fork of `@earendil-works/pi-tui`. Its history up to the
 
 ## [Unreleased]
 
+## [0.10.24] - 2026-11-30
+
+### Fixed
+
+- Fixed an out-of-bounds read in `StdinBuffer` when processing standalone double-ESC (`\x1b\x1b`) sequences ([#6934](https://github.com/bastani-inc/atomic/pull/6934)).
+- Hardened fallback TUI crash-log creation when no log directory is configured to use a private `0o700` temporary directory and exclusive `0o600` file creation ([#6936](https://github.com/bastani-inc/atomic/pull/6936)).
+
 ## [0.10.24-alpha.1] - 2026-11-30
 
 ### Fixed
