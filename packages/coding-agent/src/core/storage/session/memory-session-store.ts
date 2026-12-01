@@ -198,8 +198,12 @@ export interface SessionHistoryDirectory {
  * `releasedHistoryFiles(agentDir)` keeps them under the agent directory. A store given none keeps all history in memory.
  */
 export interface SessionHistoryFiles {
-	/** Creates an empty owner-only directory for one store's files, or says why it could not (`"spill-dir-refused"`). */
-	createDirectory(): Promise<SessionHistoryDirectory | SessionSpillError>;
+	/**
+	 * Creates an empty owner-only directory for one store's files, or says why it could not (`"spill-dir-refused"`).
+	 * Once `signal` aborts its caller no longer waits for it: what the creation still runs no longer keeps the process
+	 * alive.
+	 */
+	createDirectory(signal?: AbortSignal): Promise<SessionHistoryDirectory | SessionSpillError>;
 	/** Reports a failure the store worked around: once for each code, and once for each session a listing left out. */
 	report(degradation: SessionSpillError): void;
 }
@@ -219,6 +223,8 @@ class SpillDirectory {
 	private created: SessionHistoryDirectory | undefined;
 	/** Settles once the last handle has closed: a release still waiting for the directory then goes without it. */
 	private closed = Promise.withResolvers<undefined>();
+	/** Aborts once the last handle has closed: nothing then waits for the directory's creation. */
+	private closing = new AbortController();
 	/** When the directory could not be created, while it is not. */
 	private refusedAt: number | undefined;
 	private files = 0;
@@ -232,7 +238,10 @@ class SpillDirectory {
 	}
 
 	attach(): void {
-		if (this.handles === 0) this.closed = Promise.withResolvers();
+		if (this.handles === 0) {
+			this.closed = Promise.withResolvers();
+			this.closing = new AbortController();
+		}
 		this.handles += 1;
 	}
 
@@ -241,6 +250,7 @@ class SpillDirectory {
 		this.handles -= 1;
 		if (this.handles > 0) return false;
 		this.closed.resolve(undefined);
+		this.closing.abort();
 		return true;
 	}
 
@@ -254,7 +264,7 @@ class SpillDirectory {
 			this.refusedAt = undefined;
 			this.created = undefined;
 			const creating: Promise<SessionHistoryDirectory | undefined> = this.historyFiles
-				.createDirectory()
+				.createDirectory(this.closing.signal)
 				.then((created) => {
 					if (created instanceof SessionSpillError) {
 						this.refusedAt = Date.now();

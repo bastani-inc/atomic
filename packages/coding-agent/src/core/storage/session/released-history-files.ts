@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { type ChildProcess, execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { constants, rmdirSync, rmSync } from "node:fs";
 import { copyFile, mkdir, open, opendir, readdir, readFile, readlink, rename, rm, rmdir, stat } from "node:fs/promises";
@@ -201,10 +201,43 @@ function probeWorkingDirectory(): string {
 	return process.platform === "win32" ? process.env.SystemRoot || process.env.windir || "C:\\Windows" : "/";
 }
 
+/** Callers waiting for a released-history directory or a sweep: while there are any, lookups keep the process alive. */
+let waiters = 0;
+/** Lookups still running. */
+const lookups = new Set<ChildProcess>();
+
+/** Whether `child`, and its output, keep the process alive. */
+function holdLookup(child: ChildProcess, held: boolean): void {
+	if (held) child.ref();
+	else child.unref();
+	for (const stream of [child.stdout, child.stderr]) {
+		const handle = stream as Partial<Pick<Socket, "ref" | "unref">> | null;
+		if (held) handle?.ref?.();
+		else handle?.unref?.();
+	}
+}
+
 /**
- * Runs a short command; `ran` is false when it could not be started or did not finish in time. A command still running
- * never keeps the process alive.
+ * Counts a caller as waiting for the lookups until the returned function runs or `signal` aborts: a lookup that no
+ * caller waits for, such as one a closed store asked for or a background sweep's, no longer keeps the process alive.
  */
+function waitForLookups(signal?: AbortSignal): () => void {
+	if (signal?.aborted) return () => {};
+	let waiting = true;
+	const stop = () => {
+		if (!waiting) return;
+		waiting = false;
+		signal?.removeEventListener("abort", stop);
+		waiters -= 1;
+		if (waiters === 0) for (const child of lookups) holdLookup(child, false);
+	};
+	signal?.addEventListener("abort", stop, { once: true });
+	waiters += 1;
+	if (waiters === 1) for (const child of lookups) holdLookup(child, true);
+	return stop;
+}
+
+/** Runs a short command; `ran` is false when it could not be started or did not finish in time. */
 async function run(
 	command: string,
 	args: readonly string[],
@@ -214,18 +247,23 @@ async function run(
 	const cwd = probeWorkingDirectory();
 	const launch = await helperLaunchAsync(command, { env: childEnv, cwd });
 	return new Promise((resolve) => {
-		const child = execFile(
+		let ended = false;
+		let child: ChildProcess | undefined;
+		child = execFile(
 			launch.file,
 			args,
 			{
 				cwd,
 				encoding: "utf8",
+				// Unlike execFile's own timeout, whose timer would hold the process, this one leaves it to the waiters.
 				signal: AbortSignal.timeout(START_TIME_TIMEOUT_MS),
 				windowsHide: true,
 				...(env === undefined ? {} : { env: childEnv }),
 				...missingHelperOptions(launch),
 			},
 			(error, stdout) => {
+				ended = true;
+				if (child !== undefined) lookups.delete(child);
 				const exitCode = (error as { readonly code?: unknown } | null)?.code;
 				resolve({
 					ran: error === null || (typeof exitCode === "number" && error.killed !== true),
@@ -234,8 +272,11 @@ async function run(
 				});
 			},
 		);
-		child.unref();
-		for (const stream of [child.stdout, child.stderr]) (stream as Partial<Pick<Socket, "unref">> | null)?.unref?.();
+		if (ended) return;
+		lookups.add(child);
+		// Bun counts a ref() of a stream that is still referenced, which an unref() then cannot undo: start unreferenced.
+		holdLookup(child, false);
+		if (waiters > 0) holdLookup(child, true);
 	});
 }
 
@@ -276,6 +317,15 @@ async function ownerMayRun(pid: number, start: string): Promise<boolean> {
  * now is left to the next sweep.
  */
 export async function sweepReleasedHistory(agentDir: string): Promise<void> {
+	const stop = waitForLookups();
+	try {
+		await sweep(agentDir);
+	} finally {
+		stop();
+	}
+}
+
+async function sweep(agentDir: string): Promise<void> {
 	if (!(await mayHoldReleasedHistory(agentDir))) return;
 	if ((await namespaceIdentity()) === undefined) return;
 	const host = await hostDirectory(agentDir);
@@ -301,7 +351,7 @@ const swept = new Set<string>();
 export function sweepReleasedHistoryOnce(agentDir: string): void {
 	if (swept.has(agentDir)) return;
 	swept.add(agentDir);
-	void sweepReleasedHistory(agentDir);
+	void sweep(agentDir);
 }
 
 /** Each agent directory's process directory, once this thread has created it. */
@@ -496,8 +546,14 @@ function historyDirectory(path: string): SessionHistoryDirectory {
 export function releasedHistoryFiles(agentDir: string): SessionHistoryFiles {
 	sweepReleasedHistoryOnce(agentDir);
 	return {
-		async createDirectory() {
-			const parent = await processDirectory(agentDir);
+		async createDirectory(signal) {
+			const stop = waitForLookups(signal);
+			let parent: string | SessionSpillError;
+			try {
+				parent = await processDirectory(agentDir);
+			} finally {
+				stop();
+			}
 			if (parent instanceof SessionSpillError) return parent;
 			const path = join(parent, randomBytes(6).toString("hex"));
 			try {

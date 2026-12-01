@@ -14,8 +14,12 @@ import {
 const CHILD_TIMEOUT_MS = 120_000;
 /** How long the boot lookup that never answers runs: far past every budget here, so it is still running at the end. */
 const LOOKUP_SECONDS = 600;
+/** How long the boot lookup that answers takes: long enough that a process that does not wait for it ends first. */
+const SLOW_LOOKUP_SECONDS = 0.2;
 /** How long the lookup the process left behind may take to start and write down its process id. */
 const LOOKUP_START_WAIT_MS = 30_000;
+/** What `sysctl -n kern.boottime` prints. */
+const BOOT_TIME = "{ sec = 1730000000, usec = 123456 } Sun Oct 27 03:33:20 2024";
 
 const RUNTIMES = [
 	// Node 26 deprecates the `module.register()` that jiti/register calls; its warning is not the fixture's output.
@@ -49,16 +53,16 @@ function running(pid: number): boolean {
 	}
 }
 
-/** Runs the fixture with a boot lookup on PATH that never answers; resolves once the process has ended. */
-async function runWithLookupThatNeverAnswers(command: readonly string[], mode: "directory" | "close") {
+/** Runs the fixture with a boot lookup on PATH that answers after a moment, or never; resolves once it has ended. */
+async function runWithLookup(command: readonly string[], mode: "release" | "close", lookupAnswers: boolean) {
 	const bin = join(temp, "bin");
 	const marker = join(temp, "lookup.pid");
 	mkdirSync(bin);
 	const lookup = join(bin, "sysctl");
-	writeFileSync(
-		lookup,
-		`#!/bin/sh\necho $$ > "${marker}.new"\nmv "${marker}.new" "${marker}"\nexec sleep ${LOOKUP_SECONDS}\n`,
-	);
+	const answer = lookupAnswers
+		? `sleep ${SLOW_LOOKUP_SECONDS}\necho "${BOOT_TIME}"\n`
+		: `exec sleep ${LOOKUP_SECONDS}\n`;
+	writeFileSync(lookup, `#!/bin/sh\necho $$ > "${marker}.new"\nmv "${marker}.new" "${marker}"\n${answer}`);
 	chmodSync(lookup, 0o755);
 	const agentDir = join(temp, "agent");
 	mkdirSync(agentDir);
@@ -79,16 +83,16 @@ async function runWithLookupThatNeverAnswers(command: readonly string[], mode: "
 	});
 	const pid = Number(readFileSync(marker, "utf8").trim());
 	assert.ok(Number.isInteger(pid) && pid > 0, `the boot lookup's process id: ${pid}`);
-	lookupPid = pid;
+	if (!lookupAnswers) lookupPid = pid;
 	return { code, stdout, stderr, lookupRunning: running(pid) };
 }
 
 test.skipIf(process.platform === "win32").each(RUNTIMES)(
-	"$name: a boot lookup still running for released history never keeps the process from exiting",
+	"$name: a script awaiting a release stays alive through the boot lookup and ends once the history is moved",
 	async ({ command }) => {
-		const ended = await runWithLookupThatNeverAnswers(command(), "directory");
+		const ended = await runWithLookup(command(), "release", true);
+		assert.equal(ended.stdout, "released to disk\n", `the process ended before the release did: ${ended.stderr}`);
 		assert.equal(ended.code, 0, ended.stderr);
-		assert.ok(ended.lookupRunning, "the process waited for the boot lookup to end before it exited");
 	},
 	CHILD_TIMEOUT_MS + LOOKUP_START_WAIT_MS,
 );
@@ -96,7 +100,7 @@ test.skipIf(process.platform === "win32").each(RUNTIMES)(
 test.skipIf(process.platform === "win32").each(RUNTIMES)(
 	"$name: a store closing while its first release waits for the boot lookup closes at once, and the process keeps its output and exit code",
 	async ({ command }) => {
-		const ended = await runWithLookupThatNeverAnswers(command(), "close");
+		const ended = await runWithLookup(command(), "close", false);
 		assert.equal(ended.stdout, "closed\n", `the process ended inside the store's close: ${ended.stderr}`);
 		assert.equal(ended.code, 1, ended.stderr);
 		assert.ok(ended.lookupRunning, "the close waited for the boot lookup to end");
