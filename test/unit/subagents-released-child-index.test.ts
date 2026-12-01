@@ -30,7 +30,12 @@ import {
 } from "../../packages/subagents/src/runs/foreground/task-execution.js";
 import { createExecutionScheduler } from "../../packages/subagents/src/runs/shared/parallel-utils.js";
 import type { RunSyncOptions, SingleResult } from "../../packages/subagents/src/shared/types.js";
-import { liveAsyncResources, trackAsyncResources } from "../../scripts/perf/idle-agents/async-resources.js";
+import {
+	describeAsyncResourcesSince,
+	liveAsyncResources,
+	markAsyncResources,
+	trackAsyncResources,
+} from "../../scripts/perf/idle-agents/async-resources.js";
 import { settle } from "../../scripts/perf/idle-agents/scripted-model.js";
 import { makeTempDirectory, removeTempDirectory } from "../helpers/runtime.js";
 import { useTemporaryAgentDir } from "../helpers/temporary-agent-dir.js";
@@ -235,7 +240,7 @@ async function releaseChild(at: Owner, index: number, finishes = false): Promise
 test(
 	"thousands of released children keep one constant-size, plain-data index entry each and nothing else (#4395)",
 	async () => {
-		cleanups.push(trackAsyncResources());
+		cleanups.push(trackAsyncResources({ origins: true }));
 		const at = owner();
 		const ownerSessionId = at.sessionManager.getSessionId();
 		await releaseChild(at, 0);
@@ -243,6 +248,7 @@ test(
 		const before = subagentRegistrySizes();
 		const indexed = subagentChildIndexSize();
 		const resources = liveAsyncResources();
+		const baseline = markAsyncResources();
 
 		const childIds: string[] = [];
 		for (let index = 1; index <= RELEASED_CHILDREN; index++) childIds.push(await releaseChild(at, index));
@@ -251,7 +257,12 @@ test(
 
 		assert.deepEqual(growth(before, subagentRegistrySizes(), RELEASED_CHILDREN), { records: 1 });
 		assert.equal(subagentChildIndexSize() - indexed, RELEASED_CHILDREN);
-		assert.deepEqual(liveAsyncResources(), resources, "no timer, socket or process grows with released children");
+		const atCheck = liveAsyncResources();
+		assert.deepEqual(
+			atCheck,
+			resources,
+			`no timer, socket or process grows with released children, but ${JSON.stringify(atCheck)} instead of ${JSON.stringify(resources)}. Live and created since the baseline:\n${describeAsyncResourcesSince(baseline)}`,
+		);
 
 		const saved = readSubagentChildRecords(at.sessionManager.getEntries(), ownerSessionId);
 		const entryBytesByTaskIdLength = new Map<number, Set<number>>();
