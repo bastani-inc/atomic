@@ -137,6 +137,11 @@ export interface AgentOptions {
 	) => Promise<AgentLoopTurnUpdate | undefined> | AgentLoopTurnUpdate | undefined;
 	steeringMode?: QueueMode;
 	followUpMode?: QueueMode;
+	/**
+	 * Messages it returns true for are delivered ahead of every other queued message: first in their own lane, and a
+	 * queued priority follow-up holds other steering until it is delivered. Without it, both lanes are first in, first out.
+	 */
+	prioritizeQueuedMessage?: (message: AgentMessage) => boolean;
 	sessionId?: string;
 	thinkingBudgets?: ThinkingBudgets;
 	transport?: Transport;
@@ -152,17 +157,30 @@ export interface AgentOptions {
 class PendingMessageQueue {
 	private messages: AgentMessage[] = [];
 	public mode: QueueMode;
+	private readonly isPriority: (message: AgentMessage) => boolean;
 
-	constructor(mode: QueueMode) {
+	constructor(mode: QueueMode, isPriority: (message: AgentMessage) => boolean) {
 		this.mode = mode;
+		this.isPriority = isPriority;
 	}
 
 	enqueue(message: AgentMessage): void {
-		this.messages.push(message);
+		if (!this.isPriority(message)) {
+			this.messages.push(message);
+			return;
+		}
+		const firstOther = this.messages.findIndex((queued) => !this.isPriority(queued));
+		if (firstOther === -1) this.messages.push(message);
+		else this.messages.splice(firstOther, 0, message);
 	}
 
 	hasItems(): boolean {
 		return this.messages.length > 0;
+	}
+
+	hasPriorityItems(): boolean {
+		const first = this.messages[0];
+		return first !== undefined && this.isPriority(first);
 	}
 
 	peek(): AgentMessage[] {
@@ -171,15 +189,34 @@ class PendingMessageQueue {
 		return first ? [first] : [];
 	}
 
+	peekPriority(): AgentMessage[] {
+		const priorityCount = this.messages.findIndex((queued) => !this.isPriority(queued));
+		const available = priorityCount === -1 ? this.messages.length : priorityCount;
+		return this.messages.slice(0, this.mode === "all" ? available : Math.min(1, available));
+	}
+
 	drain(): AgentMessage[] {
-		const drained = this.peek();
-		this.messages = this.messages.slice(drained.length);
-		return drained;
+		return this.take(this.peek());
+	}
+
+	drainPriority(): AgentMessage[] {
+		return this.take(this.peekPriority());
 	}
 
 	clear(): void {
 		this.messages = [];
 	}
+
+	private take(messages: AgentMessage[]): AgentMessage[] {
+		this.messages = this.messages.slice(messages.length);
+		return messages;
+	}
+}
+
+interface QueuedSelection {
+	readonly queue: PendingMessageQueue;
+	readonly priorityOnly: boolean;
+	readonly lane: "steering" | "followUp";
 }
 
 type ActiveRun = {
@@ -230,6 +267,8 @@ export class Agent {
 	 * `message_start`, which may come after an awaited turn preparation, or never when the run fails first.
 	 */
 	public onQueuedMessagesTaken?: (messages: readonly AgentMessage[]) => void;
+	/** See {@link AgentOptions.prioritizeQueuedMessage}. */
+	public prioritizeQueuedMessage?: (message: AgentMessage) => boolean;
 	private activeRun?: ActiveRun;
 	/** Session identifier forwarded to providers for cache-aware backends. */
 	public sessionId?: string;
@@ -262,8 +301,10 @@ export class Agent {
 		this.prepareRequest = runtimeOptions.prepareRequest;
 		this.prepareNextTurn = runtimeOptions.prepareNextTurn;
 		this.prepareNextTurnWithContext = runtimeOptions.prepareNextTurnWithContext;
-		this.steeringQueue = new PendingMessageQueue(runtimeOptions.steeringMode ?? "one-at-a-time");
-		this.followUpQueue = new PendingMessageQueue(runtimeOptions.followUpMode ?? "one-at-a-time");
+		const isPriority = (message: AgentMessage) => this.prioritizeQueuedMessage?.(message) === true;
+		this.steeringQueue = new PendingMessageQueue(runtimeOptions.steeringMode ?? "one-at-a-time", isPriority);
+		this.followUpQueue = new PendingMessageQueue(runtimeOptions.followUpMode ?? "one-at-a-time", isPriority);
+		this.prioritizeQueuedMessage = runtimeOptions.prioritizeQueuedMessage;
 		this.sessionId = runtimeOptions.sessionId;
 		this.thinkingBudgets = runtimeOptions.thinkingBudgets;
 		this.transport = runtimeOptions.transport ?? "auto";
@@ -347,8 +388,13 @@ export class Agent {
 
 	/** Preview the messages selected for the next turn without consuming them. */
 	peekQueuedMessages(): AgentMessage[] {
-		const steering = this.steeringQueue.peek();
-		return steering.length > 0 ? steering : this.followUpQueue.peek();
+		const selection = this.nextTurnSelection();
+		return selection === undefined ? [] : this.peekSelection(selection);
+	}
+
+	/** Preview the messages a run's next steering poll takes, without consuming them. */
+	peekSteeringMessages(): AgentMessage[] {
+		return this.peekSelection(this.steeringSelection());
 	}
 
 	/** Active abort signal for the current run, if any. */
@@ -428,19 +474,12 @@ export class Agent {
 			throw new Error("Agent is already processing. Wait for completion before continuing.");
 		}
 
-		const queuedSteering = this.takeQueued(this.steeringQueue);
-		if (queuedSteering.length > 0) {
-			await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true });
-			return true;
-		}
-
-		const queuedFollowUps = this.takeQueued(this.followUpQueue);
-		if (queuedFollowUps.length > 0) {
-			await this.runPromptMessages(queuedFollowUps);
-			return true;
-		}
-
-		return false;
+		const selection = this.nextTurnSelection();
+		if (selection === undefined) return false;
+		const queued = this.takeQueued(selection);
+		if (queued.length === 0) return false;
+		await this.runPromptMessages(queued, { skipInitialSteeringPoll: selection.lane === "steering" });
+		return true;
 	}
 
 	private normalizePromptInput(
@@ -533,15 +572,38 @@ export class Agent {
 					skipInitialSteeringPoll = false;
 					return [];
 				}
-				return this.takeQueued(this.steeringQueue);
+				return this.takeQueued(this.steeringSelection());
 			},
-			getFollowUpMessages: async () => this.takeQueued(this.followUpQueue),
+			getFollowUpMessages: async () => this.takeQueued(this.followUpPollSelection()),
 		};
 	}
 
-	/** Take the messages a run delivers next out of `queue`, and say so. */
-	private takeQueued(queue: PendingMessageQueue): AgentMessage[] {
-		const taken = queue.drain();
+	private steeringSelection(): QueuedSelection {
+		return { queue: this.steeringQueue, priorityOnly: this.followUpQueue.hasPriorityItems(), lane: "steering" };
+	}
+
+	private followUpPollSelection(): QueuedSelection {
+		const followUps: QueuedSelection = { queue: this.followUpQueue, priorityOnly: false, lane: "followUp" };
+		return this.prioritizeQueuedMessage === undefined ? followUps : (this.nextTurnSelection() ?? followUps);
+	}
+
+	private nextTurnSelection(): QueuedSelection | undefined {
+		if (this.steeringQueue.hasPriorityItems())
+			return { queue: this.steeringQueue, priorityOnly: true, lane: "steering" };
+		if (this.followUpQueue.hasPriorityItems())
+			return { queue: this.followUpQueue, priorityOnly: true, lane: "followUp" };
+		if (this.steeringQueue.hasItems()) return { queue: this.steeringQueue, priorityOnly: false, lane: "steering" };
+		if (this.followUpQueue.hasItems()) return { queue: this.followUpQueue, priorityOnly: false, lane: "followUp" };
+		return undefined;
+	}
+
+	private peekSelection(selection: QueuedSelection): AgentMessage[] {
+		return selection.priorityOnly ? selection.queue.peekPriority() : selection.queue.peek();
+	}
+
+	/** Take the messages a run delivers next out of the selected queue, and say so. */
+	private takeQueued(selection: QueuedSelection): AgentMessage[] {
+		const taken = selection.priorityOnly ? selection.queue.drainPriority() : selection.queue.drain();
 		if (taken.length > 0) this.onQueuedMessagesTaken?.(taken);
 		return taken;
 	}

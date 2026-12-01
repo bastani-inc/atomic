@@ -324,9 +324,11 @@ function takenReceipt(session: AgentSession, occurrence: QueuedOccurrence): Queu
 
 /**
  * Tell the session when a run takes queued messages: from then on they are under way, shown as being delivered and
- * never given back to the editor, since the run delivers them whatever is cleared meanwhile.
+ * never given back to the editor, since the run delivers them whatever is cleared meanwhile. What the user queued is
+ * taken before anything else queued, so a backlog of notices never holds it back.
  */
 export function installQueuedMessageTaking(session: AgentSession): void {
+	session.agent.prioritizeQueuedMessage = (message) => message.role === "user";
 	session.agent.onQueuedMessagesTaken = (messages) => {
 		const taken: QueuedOccurrence[] = [];
 		for (const message of messages) {

@@ -135,7 +135,7 @@ The same keys apply on `main` and while viewing a subagent, except `Esc` pauses 
 | Clear, interrupt, or exit | `Ctrl+C` | `Ctrl+C` | Clears editor text first; on an empty editor aborts work and holds queued messages in order; pressing twice within 0.8 s while idle exits |
 | Retrieve queued messages | `Alt+Up` | `Alt+Q` | Pulls still-queued messages back into the editor without aborting active work or unpausing |
 
-Steering messages always run ahead of follow-ups in submission order. Messages, templates, and skills submitted during compaction or retry waits queue in order until compaction completes or is cancelled, while non-prompt slash commands such as `/settings`, `/tasks`, and `/model` run immediately.
+Steering messages always run ahead of follow-ups in submission order. Both run ahead of background notices that queued meanwhile, such as task, subagent and Intercom messages, so a long backlog never holds back what you typed; while one of your follow-ups waits, those notices wait behind it. Messages, templates, and skills submitted during compaction or retry waits queue in order until compaction completes or is cancelled, while non-prompt slash commands such as `/settings`, `/tasks`, and `/model` run immediately.
 
 Interrupts hold only messages still waiting in the queue. A message the agent already started stays in the transcript; if an interrupt cancels its reply before any output appears, Atomic answers it rather than stranding it.
 
