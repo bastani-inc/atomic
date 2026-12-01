@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.10.24] - 2026-11-30
+
+### Fixed
+
+- Stopped subagent task cleanup from blocking on a pending released-history move once the task stops or its owner closes, while preserving released-history offloading while the owner stays open ([#6942](https://github.com/bastani-inc/atomic/pull/6942)).
+- Hardened bundled `impeccable` (`live-browser.js` same-window `postMessage` origin verification and Canvas2D color-parse state reset) and `skill-creator` (`generate_review.py` and `package_skill.py` non-world-writable temporary file creation) skill scripts ([#6933](https://github.com/bastani-inc/atomic/pull/6933), [#6940](https://github.com/bastani-inc/atomic/pull/6940)).
+- Eliminated filesystem check-then-act races in in-process subagent JSONL event logging and skill discovery ([#6934](https://github.com/bastani-inc/atomic/pull/6934), [#6935](https://github.com/bastani-inc/atomic/pull/6935)).
+
 ## [0.10.24-alpha.1] - 2026-11-30
 
 ### Fixed

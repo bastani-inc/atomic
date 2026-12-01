@@ -2,6 +2,40 @@
 
 ## [Unreleased]
 
+## [0.10.24] - 2026-11-30
+
+Atomic improves reliability across RPC streams, subagent shell heartbeats, Windows shutdown, and interactive startup while hardening filesystem, OAuth, and credential security across packages.
+
+**RPC and subagents**
+
+- **Keep every RPC reply across backpressure at EOF.** Standalone RPC mode now drains buffered JSONL frames, queued replies, and in-flight work or compaction before exiting on stdin EOF, and exits non-zero when stdout fails instead of dropping replies with exit code 0 ([#6931](https://github.com/bastani-inc/atomic/issues/6931), [#6938](https://github.com/bastani-inc/atomic/pull/6938)).
+- **Route subagent shell heartbeats to their launching chat.** Periodic heartbeats from subagent-launched background shells now deliver to the launching subagent with independent per-chat backpressure and coalescing, dropping transient heartbeats without falling back to the main chat or replaying skipped boundaries when a subagent is paused, released, or closed ([#6918](https://github.com/bastani-inc/atomic/issues/6918), [#6937](https://github.com/bastani-inc/atomic/pull/6937), [#6945](https://github.com/bastani-inc/atomic/pull/6945)).
+
+**Shutdown, startup, and memory**
+
+- **Prevent 60-second Windows shutdown stalls after subagents finish.** Closing a session or finishing `atomic -p` no longer waits up to a minute (or fails with `Session shutdown failed` at `tasks`) on a slow released-history boot-time lookup, and preserves flushed output and exit codes on failed runs ([#6942](https://github.com/bastani-inc/atomic/pull/6942)).
+- **Prevent early interactive `/resume` and `/new` crashes.** Session-replacing slash commands now wait for eager startup extension binding to finish before switching sessions, avoiding uncaught `SessionClosed` exits ([#6941](https://github.com/bastani-inc/atomic/pull/6941)).
+- **Stop retaining duplicate text for chunked session entries.** Background fingerprinting now picks up late-noted entries from paged reads and uses smaller strides so chunked sessions neither leak duplicate JSON text in memory nor stall cold event-loop turns ([#6560](https://github.com/bastani-inc/atomic/issues/6560), [#6943](https://github.com/bastani-inc/atomic/pull/6943)).
+
+**Security and dependency updates**
+
+- **Harden filesystem operations, temp files, OAuth callbacks, and bundled skills.** Eliminated check-then-act filesystem races across core storage, worktree snapshots, tools, and Intercom; isolated crash logs, compile-cache locks, and engine guardian files into private `0o700`/`0o600` paths; validated OpenAI ChatGPT OAuth `state` before error handling; fixed `--`-prefixed PKCE `code_verifier` redaction and `StdinBuffer` double-ESC bounds; and hardened bundled `impeccable` and `skill-creator` scripts ([#6933](https://github.com/bastani-inc/atomic/pull/6933), [#6934](https://github.com/bastani-inc/atomic/pull/6934), [#6935](https://github.com/bastani-inc/atomic/pull/6935), [#6936](https://github.com/bastani-inc/atomic/pull/6936), [#6938](https://github.com/bastani-inc/atomic/pull/6938), [#6940](https://github.com/bastani-inc/atomic/pull/6940)).
+- **Refresh runtime and native dependencies.** Upgraded `glob` to `15.0.0`, `unpdf` to `2.2.3`, `lru-cache` to `11.5.4`, and Rust native dependencies including `windows-sys` `0.101.0` ([#6932](https://github.com/bastani-inc/atomic/pull/6932), [#6939](https://github.com/bastani-inc/atomic/pull/6939)).
+
+### Changed
+
+- Updated runtime dependencies: `glob` to `15.0.0`, `unpdf` to `2.2.3`, and `lru-cache` to `11.5.4` ([#6932](https://github.com/bastani-inc/atomic/pull/6932), [#6939](https://github.com/bastani-inc/atomic/pull/6939)).
+
+### Fixed
+
+- Standalone RPC mode no longer drops queued parse or command replies and exits `0` after stdout backpressure at stdin EOF: EOF now drains buffered JSONL frames, queued scheduler work, active commands, streaming turns, and in-flight compaction before exiting, and exits non-zero if stdout transport fails ([#6931](https://github.com/bastani-inc/atomic/issues/6931), [#6938](https://github.com/bastani-inc/atomic/pull/6938)).
+- Subagent-launched background shell heartbeats now route to their launching subagent chat (via `TaskRecord.launchedBy`) instead of the main session, with independent per-chat unread backpressure and coalescing, dropping transient heartbeats without falling back to `main` or replaying skipped boundaries when a subagent resumes from a turn pause or rebinds ([#6918](https://github.com/bastani-inc/atomic/issues/6918), [#6937](https://github.com/bastani-inc/atomic/pull/6937), [#6945](https://github.com/bastani-inc/atomic/pull/6945)).
+- On Windows, `atomic -p` and session shutdown no longer wait up to 60 seconds (or fail with `Session shutdown failed` at `tasks`) on a slow released-history boot-time lookup after a subagent finishes; `MemorySessionStore.close()` cancels pending directory-creation moves while preserving flushed output, exit codes, and active top-level `releaseSession()` waits ([#6942](https://github.com/bastani-inc/atomic/pull/6942)).
+- Interactive `/resume`, `/new`, `/fork`, `/tree`, and `/clone` commands now wait for eager startup initialization to finish binding extensions before replacing the session, preventing uncaught `SessionClosed` exits on early input ([#6941](https://github.com/bastani-inc/atomic/pull/6941)).
+- Reading a session whose large entries are stored in chunks no longer orphans late-noted entries in an already-passed fingerprint batch or retains a duplicate copy of their text in memory, and background fingerprinting uses a smaller stride (`4_096`) to stay within its 1 ms slice budget while cold ([#6560](https://github.com/bastani-inc/atomic/issues/6560), [#6943](https://github.com/bastani-inc/atomic/pull/6943)).
+- Eliminated filesystem check-then-act (TOCTOU) races across settings storage, worktree snapshots, session storage and claims, keybindings, migrations, context-file loading, search/edit tools, and binary self-update checks, preserving symlink rejection on Windows ([#6934](https://github.com/bastani-inc/atomic/pull/6934), [#6935](https://github.com/bastani-inc/atomic/pull/6935)).
+- Isolated engine guardian stop files and compile-cache warmup locks/markers into owner-verified `0o700` directories with exclusive `0o600` creation and error-safe cleanup, used ephemeral per-process HMAC keys for in-memory opaque token usage lookup keys, and fixed `--`-prefixed RFC 7636 PKCE `code_verifier` credential redaction without redacting ordinary CLI flags ([#6936](https://github.com/bastani-inc/atomic/pull/6936), [#6938](https://github.com/bastani-inc/atomic/pull/6938)).
+
 ## [0.10.24-alpha.1] - 2026-11-30
 
 Atomic improves reliability across RPC streams, subagent shell heartbeats, Windows shutdown, and interactive startup while hardening filesystem, OAuth, and credential security across packages.
