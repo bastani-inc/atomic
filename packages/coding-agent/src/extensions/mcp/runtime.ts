@@ -10,7 +10,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { VERSION } from "../../config.js";
 import { resolveMcpServerUrl } from "../../core/mcp-servers.ts";
-import { resolveConfigValueOrThrowAsync, resolveHeadersOrThrowAsync } from "../../core/resolve-config-value.ts";
+import {
+	isCommandConfigValue,
+	resolveConfigValueOrThrowAsync,
+	resolveHeadersOrThrowAsync,
+} from "../../core/resolve-config-value.ts";
 import { sliceTail } from "../../core/tools/truncate.ts";
 import {
 	type AuthProvider,
@@ -176,6 +180,36 @@ function expandHome(value: string): string {
 	return value;
 }
 
+/**
+ * The headers of an HTTP server, and how to resolve them again. Values that read environment variables are read again
+ * for every request, so a rotated variable reaches the next request without a reconnect. `!command` values run when
+ * the server connects and again, with the others, after the server answers 401 (#6985).
+ */
+async function httpHeaders(entry: McpServerEntry): Promise<{
+	headers: Record<string, string> | undefined;
+	resolveHeaders?: (refresh: boolean) => Promise<Record<string, string> | undefined>;
+}> {
+	const configured = "url" in entry.config ? entry.config.headers : undefined;
+	const description = `MCP server "${entry.name}"`;
+	let headers = await resolveHeadersOrThrowAsync(configured, description);
+	if (!configured || !headers) return { headers };
+	return {
+		headers,
+		resolveHeaders: async (refresh) => {
+			if (refresh) headers = await resolveHeadersOrThrowAsync(configured, description);
+			else {
+				const next = { ...headers };
+				for (const [name, value] of Object.entries(configured)) {
+					if (!isCommandConfigValue(value))
+						next[name] = await resolveConfigValueOrThrowAsync(value, `${description} header "${name}"`);
+				}
+				headers = next;
+			}
+			return headers;
+		},
+	};
+}
+
 export async function createDefaultTransport(
 	entry: McpServerEntry,
 	cwd: string,
@@ -187,7 +221,7 @@ export async function createDefaultTransport(
 		if (config.auth) validateProviderDestination(url);
 		return new StreamableHttpTransport({
 			url,
-			headers: await resolveHeadersOrThrowAsync(config.headers, `MCP server "${name}"`),
+			...(await httpHeaders(entry)),
 			authProvider,
 			fetch: config.auth ? providerFetch(url) : undefined,
 		});

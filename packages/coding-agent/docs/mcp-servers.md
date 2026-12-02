@@ -80,8 +80,14 @@ Interpolation rules differ by field:
 | `oauth.clientId`, `oauth.scope`, `oauth.callbackUrl`, `oauth.authServerMetadataUrl` | Literal strings only | No environment variable, `!command`, or `~` expansion. |
 
 <Warning>
-Only use `!command` in MCP configuration you trust. Each `!command` runs uncached on every connect or refresh with a **10-second timeout**, a **1 MiB stdout cap**, and stderr discarded.
+Only use `!command` in MCP configuration you trust. Each `!command` runs uncached on every connect or refresh, and a `!command` in `headers` also after the server answers `401`, with a **10-second timeout**, a **1 MiB stdout cap**, and stderr discarded.
 </Warning>
+
+#### Rotate a header credential
+
+Atomic reads `${NAME}` and `$NAME` in `headers` again for every request to a streamable HTTP server, so a bearer that expires can rotate without reconnecting: update the environment variable, and the next request sends the new value. An extension that registers the server can set the variable itself, for example `process.env.DOCS_TOKEN = token`, instead of calling `registerMcpServer()` again.
+
+When a server that authenticates with `headers` answers `401`, Atomic resolves every `headers` value again, running `!command` values too. If that changes a header, it sends the request once more; otherwise, or when the server rejects the new header too, the request fails with `MCP server requires authentication`. A request is retried at most once after a `401`, and the old and new header values are kept out of error messages and `mcp.log`.
 
 ### Shared transport fields
 
@@ -115,7 +121,8 @@ Tab completion suggests subcommands and eligible server names. When you omit a s
 ### Connection lifecycle, retries, and resume
 
 - **Background startup.** Enabled servers connect in the background at startup. The first prompt waits up to 10 seconds for servers with `direct` tools, while codemode, `tool_search`, and resource calls wait for the servers they need.
-- **Automatic retries and session recovery.** Streamable HTTP connections automatically retry transient failures (`408`, `429`, `5xx` except `501`, network errors, and transient OAuth failures) twice after 250 ms and 1,000 ms. Read-only resource calls retry once after 250 ms; tool calls are never retried automatically. Dropped connections reconnect on the next call, expired HTTP sessions re-initialize once automatically, and server-announced tool list changes apply automatically.
+- **Automatic retries and session recovery.** Streamable HTTP connections automatically retry transient failures (`408`, `429`, `5xx` except `501`, network errors, and transient OAuth failures) twice after 250 ms and 1,000 ms. Read-only resource calls retry once after 250 ms; tool calls are never retried automatically, except once after a `401` when resolving the headers again changed them (see [Rotate a header credential](#rotate-a-header-credential)). Dropped connections reconnect on the next call, expired HTTP sessions re-initialize once automatically, and server-announced tool list changes apply automatically.
+- **Replaced servers.** When an extension registers a server again under the same name, the old connection closes and its tools are hidden until the new server lists its tools. A call that starts after that never reaches the old server: it runs on the new one once it connects, or fails saying the server is still starting. Each tool listed again keeps the activation it had, including in the middle of a run, so a tool you turned off stays off. Tools the new server no longer lists are removed, and tools it adds activate like other new tools. A tool a server stops listing and lists again also gets back the activation it had.
 - **Session resume.** Previously used MCP tools stay available and keep their summaries while servers reconnect, as long as the server stays defined in the same scope with the same command and `cwd` (or the same URL scheme, host, port, and path; argument and query changes do not invalidate it). Calls wait for reconnect and run only if the tool still exists. Tools from servers that fail to reconnect, require sign-in, or removed them update on the next turn.
 
 ### Shell commands

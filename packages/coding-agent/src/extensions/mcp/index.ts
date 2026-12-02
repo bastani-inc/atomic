@@ -574,6 +574,12 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		/** Each registered tool name's server and that server's latest listing of the tool. */
 		const listedTools = new Map<string, { server: string; tool: McpTool }>();
 		/**
+		 * Tools withdrawn while they were active, with the exposure they had. A name registered before does not activate
+		 * when it is registered again, so a tool its server lists again with that exposure, for example after the server
+		 * was registered again under its name, is activated here instead: it keeps the activation it had (#6985).
+		 */
+		const withdrawnActive = new Map<string, ToolDefinition["exposure"]>();
+		/**
 		 * Tool names registered from the session's records (see tool-records.ts) that their server has not listed
 		 * since the session started. They stay declared while the server connects; calls wait for it.
 		 */
@@ -742,7 +748,10 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		/** Re-register a tool as hidden, which takes it out of the declared tools. */
 		const withdrawTool = (name: string) => {
 			const definition = definitions.get(name);
-			if (definition) atomic.registerTool({ ...definition, exposure: "hidden" });
+			if (definition) {
+				if (atomic.getActiveTools().includes(name)) withdrawnActive.set(name, definition.exposure);
+				atomic.registerTool({ ...definition, exposure: "hidden" });
+			}
 			listedTools.delete(name);
 			recordedOnly.delete(name);
 		};
@@ -776,6 +785,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			// Register in the order of the tool names, not the server's listing, so the order the tools are declared
 			// in does not depend on how the server happens to list them.
 			const listing = [...connection.tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+			const reactivated: string[] = [];
 			for (const tool of listing) {
 				const name = assignName(tool.name, `${server}\0${tool.name}`);
 				const definition = defineTool(entry, tool, name, connection.instructions);
@@ -783,11 +793,17 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 				listedTools.set(name, { server, tool });
 				recordedOnly.delete(name);
 				atomic.registerTool(definition);
+				if (definition.exposure !== "hidden" && withdrawnActive.has(name)) {
+					if (withdrawnActive.get(name) === definition.exposure) reactivated.push(name);
+					withdrawnActive.delete(name);
+				}
 			}
 			serverTools.set(server, current);
 			// Tools cannot be unregistered, so tools the server dropped are re-registered as hidden. When
-			// the server offers them again they are registered with their configured exposure above.
+			// the server offers them again they are registered with their configured exposure above, and
+			// the ones withdrawn while active are activated again.
 			for (const name of previous) if (!current.has(name)) withdrawTool(name);
+			if (reactivated.length > 0) atomic.setActiveTools([...atomic.getActiveTools(), ...reactivated]);
 			syncResourceTools();
 			void recordDeclaredTools();
 		};
@@ -1901,6 +1917,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			definitions.clear();
 			toolOwners.clear();
 			listedTools.clear();
+			withdrawnActive.clear();
 			recordedOnly.clear();
 			toolRecords = {
 				tools: new Map(),
