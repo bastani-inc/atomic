@@ -1,0 +1,82 @@
+import { resolve } from "node:path";
+import type { WorktreeSnapshot } from "../worktree-snapshot/types.ts";
+
+/** Compares the checkout at `root` with `snapshot`: whether a restore is what brings it back. */
+export type CompareCheckout = (snapshot: WorktreeSnapshot, root: string, signal: AbortSignal) => Promise<boolean>;
+
+/**
+ * The comparisons of a resume's checkouts with their snapshots. A resume starts them all at once and reads each where it
+ * decides something. Each pair of snapshot and checkout is compared once, at most `limit` at a time. `settle` stops the
+ * comparisons nothing will read and waits until every one has ended, its Git processes included, so none of them runs
+ * while a checkout is restored or after the resume returns.
+ */
+export class CheckoutComparisons {
+	private readonly verdicts = new Map<string, Promise<boolean>>();
+	private readonly waiting: Array<() => void> = [];
+	private stopping = new AbortController();
+	private running = 0;
+	private readonly limit: number;
+	private readonly compare: CompareCheckout;
+	private readonly signal: AbortSignal | undefined;
+
+	constructor(limit: number, compare: CompareCheckout, signal?: AbortSignal) {
+		this.limit = limit;
+		this.compare = compare;
+		this.signal = signal;
+	}
+
+	/** Whether the checkout at `root` needs restoring to match `snapshot`, compared once. */
+	needsRestore(snapshot: WorktreeSnapshot, root: string): Promise<boolean> {
+		const key = comparisonKey(snapshot, root);
+		let verdict = this.verdicts.get(key);
+		if (verdict === undefined) {
+			const signal =
+				this.signal === undefined ? this.stopping.signal : AbortSignal.any([this.signal, this.stopping.signal]);
+			verdict = this.bounded(() => {
+				signal.throwIfAborted();
+				return this.compare(snapshot, root, signal);
+			});
+			// A comparison fails where it is read; one nothing reads ends quietly in `settle`.
+			verdict.catch(() => {});
+			this.verdicts.set(key, verdict);
+		}
+		return verdict;
+	}
+
+	/** Starts comparing each checkout, in order, without waiting for any of them. */
+	start(checkouts: Iterable<readonly [root: string, snapshot: WorktreeSnapshot]>): void {
+		for (const [root, snapshot] of checkouts) void this.needsRestore(snapshot, root);
+	}
+
+	/** Stops the comparisons still running and waits until every one has ended. */
+	async settle(): Promise<void> {
+		this.stopping.abort();
+		await Promise.allSettled(this.verdicts.values());
+	}
+
+	/**
+	 * Stops and forgets every comparison but the one of `root` with `snapshot`, which was read before: a checkout read
+	 * later is compared as it is then.
+	 */
+	async forgetAllBut(snapshot: WorktreeSnapshot, root: string): Promise<void> {
+		await this.settle();
+		const kept = comparisonKey(snapshot, root);
+		for (const key of this.verdicts.keys()) if (key !== kept) this.verdicts.delete(key);
+		this.stopping = new AbortController();
+	}
+
+	private async bounded<T>(task: () => Promise<T>): Promise<T> {
+		if (this.running >= this.limit) await new Promise<void>((resume) => this.waiting.push(resume));
+		this.running++;
+		try {
+			return await task();
+		} finally {
+			this.running--;
+			this.waiting.shift()?.();
+		}
+	}
+}
+
+function comparisonKey(snapshot: WorktreeSnapshot, root: string): string {
+	return `${snapshot.id}\0${resolve(root)}`;
+}
