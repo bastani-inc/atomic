@@ -1,0 +1,324 @@
+import assert from "node:assert/strict";
+import { lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
+import { afterEach, beforeEach, test, vi } from "vitest";
+import { makeTempDirectory, removeTempDirectory } from "../../../test/helpers/runtime.js";
+import {
+	defaultSessionDatabasePath,
+	defaultSessionDatabasePathAsync,
+	resetStorageHomeCacheForTests,
+} from "../src/core/storage/file-identity.ts";
+
+/**
+ * What the mocked file system does to a path: the error code every operation on it fails with, how many event-loop
+ * turns a non-blocking operation waits before it settles, and how many non-blocking operations are pending at once.
+ */
+const fileSystem = vi.hoisted(() => ({
+	faults: new Map<string, string>(),
+	turns: (): number => 0,
+	pending: 0,
+	mostPending: 0,
+}));
+
+function faultOf(path: unknown): NodeJS.ErrnoException | undefined {
+	const code = fileSystem.faults.get(resolve(String(path)));
+	return code === undefined ? undefined : Object.assign(new Error(`${code}: injected for ${path}`), { code });
+}
+
+vi.mock("node:fs", async (original) => {
+	const fs = await original<typeof import("node:fs")>();
+	const failing =
+		<A extends unknown[], R>(operation: (...args: A) => R) =>
+		(...args: A): R => {
+			const fault = faultOf(args[0]);
+			if (fault !== undefined) throw fault;
+			return operation(...args);
+		};
+	const realpathSync = Object.assign(failing(fs.realpathSync), { native: failing(fs.realpathSync.native) });
+	return {
+		...fs,
+		statSync: failing(fs.statSync),
+		readFileSync: failing(fs.readFileSync),
+		opendirSync: failing(fs.opendirSync),
+		realpathSync,
+		existsSync: (path: Parameters<typeof fs.existsSync>[0]) => faultOf(path) === undefined && fs.existsSync(path),
+		lstatSync: ((path: string, options?: { throwIfNoEntry?: boolean }) => {
+			const fault = faultOf(path);
+			if (fault === undefined) return fs.lstatSync(path, options as never);
+			if (fault.code === "ENOENT" && options?.throwIfNoEntry === false) return undefined;
+			throw fault;
+		}) as typeof fs.lstatSync,
+	};
+});
+
+vi.mock("node:fs/promises", async (original) => {
+	const fs = await original<typeof import("node:fs/promises")>();
+	const delayed =
+		<A extends unknown[], R>(operation: (...args: A) => Promise<R>) =>
+		async (...args: A): Promise<R> => {
+			fileSystem.pending++;
+			fileSystem.mostPending = Math.max(fileSystem.mostPending, fileSystem.pending);
+			try {
+				for (let turn = fileSystem.turns(); turn > 0; turn--) await new Promise((settle) => setImmediate(settle));
+				const fault = faultOf(args[0]);
+				if (fault !== undefined) throw fault;
+				return await operation(...args);
+			} finally {
+				fileSystem.pending--;
+			}
+		};
+	return {
+		...fs,
+		stat: delayed(fs.stat),
+		lstat: delayed(fs.lstat),
+		access: delayed(fs.access),
+		readFile: delayed(fs.readFile),
+		realpath: delayed(fs.realpath),
+		opendir: delayed(fs.opendir),
+	};
+});
+
+let root: string;
+
+beforeEach(() => {
+	root = makeTempDirectory("atomic-owner-scan-");
+	fileSystem.faults.clear();
+	fileSystem.turns = () => 0;
+	fileSystem.pending = 0;
+	fileSystem.mostPending = 0;
+});
+
+afterEach(() => {
+	resetStorageHomeCacheForTests();
+	removeTempDirectory(root);
+});
+
+/** A seeded generator of numbers in [0, 1), so every generated case can be built again from its seed. */
+function seeded(seed: number): () => number {
+	let state = seed >>> 0;
+	return () => {
+		state = (state + 0x6d2b79f5) >>> 0;
+		let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+		mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+		return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
+	};
+}
+
+function pick<T>(random: () => number, values: readonly T[]): T {
+	return values[Math.floor(random() * values.length)]!;
+}
+
+type Identity = { readonly of: string; readonly decision: boolean } | "unknown";
+
+/** A parent directory that claims its store for an owner, among siblings that may or may not be that owner. */
+interface ParentState {
+	readonly parentStore: boolean;
+	readonly entries: readonly {
+		readonly name: string;
+		readonly kind: "directory" | "file" | "link";
+		readonly linkTo?: string;
+		readonly decisionId?: string;
+		readonly ownStore?: boolean;
+	}[];
+	readonly owner: {
+		readonly path: string;
+		readonly identity: Identity;
+		readonly homeIdentity: boolean;
+		readonly decisionId?: string;
+		readonly directoryIdentity?: Identity;
+	};
+	/** Paths, relative to the parent, whose every operation fails with this code. */
+	readonly faults: ReadonlyMap<string, string>;
+}
+
+function generateState(random: () => number, entryCount: number): ParentState {
+	const names = ["agent", ...Array.from({ length: entryCount }, (_, index) => `sibling-${index}`)];
+	const ids = [undefined, "decision-a", "decision-b"];
+	const entries = names.map((name, index) => {
+		const kind =
+			index === 0
+				? ("directory" as const)
+				: pick(
+						random,
+						process.platform === "win32" ? ["directory", "file"] : ["directory", "directory", "file", "link"],
+					);
+		return {
+			name,
+			kind,
+			...(kind === "link" ? { linkTo: pick(random, names.slice(0, index)) } : {}),
+			...(kind === "directory" && random() < 0.6 ? { decisionId: pick(random, ids) ?? "" } : {}),
+			...(kind === "directory" && random() < 0.15 ? { ownStore: true } : {}),
+		};
+	});
+	const identity = (): Identity =>
+		random() < 0.2 ? "unknown" : { of: pick(random, names), decision: random() < 0.5 };
+	const decisionId = pick(random, ids);
+	const directoryIdentity = random() < 0.5 ? identity() : undefined;
+	const faults = new Map<string, string>();
+	if (random() < 0.3) {
+		for (let count = 1 + Math.floor(random() * 3); count > 0; count--) {
+			const name = pick(random, names);
+			faults.set(
+				random() < 0.5 ? name : join(name, ".atomic-storage-home"),
+				pick(random, ["EIO", "EMFILE", "ENOENT"]),
+			);
+		}
+	}
+	return {
+		parentStore: random() < 0.8,
+		entries,
+		owner: {
+			path: random() < 0.6 ? "gone" : pick(random, names),
+			identity: identity(),
+			homeIdentity: random() < 0.5,
+			...(decisionId === undefined ? {} : { decisionId }),
+			...(directoryIdentity === undefined ? {} : { directoryIdentity }),
+		},
+		faults,
+	};
+}
+
+/** Builds `state` under `copy` and returns its agent directory; identities name this copy's own files. */
+function buildState(copy: string, state: ParentState): string {
+	const parent = join(copy, "parent");
+	mkdirSync(parent, { recursive: true });
+	if (state.parentStore) {
+		mkdirSync(join(parent, "workflows"));
+		writeFileSync(join(parent, "workflows", "journal.sqlite"), "");
+	}
+	for (const entry of state.entries) {
+		const path = join(parent, entry.name);
+		if (entry.kind === "file") writeFileSync(path, "not a directory");
+		else if (entry.kind === "link") symlinkSync(join(parent, entry.linkTo!), path, "dir");
+		else {
+			mkdirSync(path);
+			if (entry.decisionId !== undefined) {
+				writeFileSync(
+					join(path, ".atomic-storage-home"),
+					`${JSON.stringify({ home: parent, parentOwner: path, ...(entry.decisionId ? { id: entry.decisionId } : {}) })}\n`,
+				);
+			}
+			if (entry.ownStore) {
+				mkdirSync(join(path, "workflows"));
+				writeFileSync(join(path, "workflows", "journal.sqlite"), "");
+			}
+		}
+	}
+	const identityOf = (identity: Identity): string => {
+		if (identity === "unknown") return "1:1";
+		const target = join(parent, identity.of, ...(identity.decision ? [".atomic-storage-home"] : []));
+		try {
+			const { dev, ino } = statSync(target, { bigint: true });
+			return `${dev}:${ino}`;
+		} catch {
+			return "1:2";
+		}
+	};
+	const { owner } = state;
+	writeFileSync(
+		join(parent, ".atomic-storage-parent-owner"),
+		`${JSON.stringify({
+			path: join(parent, owner.path),
+			identity: identityOf(owner.identity),
+			homeIdentity: owner.homeIdentity,
+			...(owner.decisionId === undefined ? {} : { decisionId: owner.decisionId }),
+			...(owner.directoryIdentity === undefined ? {} : { directoryIdentity: identityOf(owner.directoryIdentity) }),
+		})}\n`,
+	);
+	return join(parent, "agent");
+}
+
+function withFaults(copy: string, state: ParentState): void {
+	fileSystem.faults.clear();
+	for (const [path, code] of state.faults) fileSystem.faults.set(resolve(copy, "parent", path), code);
+}
+
+/** Every file under `copy` and its contents, with this copy's root, file identities and generated IDs made neutral. */
+function snapshotOf(copy: string): Record<string, string> {
+	const identities = new Map<string, string>();
+	const files: [string, string][] = [];
+	const visit = (path: string) => {
+		const stats = lstatSync(path, { bigint: true });
+		identities.set(`${stats.dev}:${stats.ino}`, relative(copy, path) || ".");
+		if (stats.isSymbolicLink()) return;
+		if (stats.isDirectory()) {
+			for (const name of readdirSync(path).sort()) visit(join(path, name));
+			return;
+		}
+		files.push([relative(copy, path), readFileSync(path, "utf8")]);
+	};
+	visit(copy);
+	const neutral = (text: string) =>
+		text
+			.replaceAll(JSON.stringify(copy).slice(1, -1), "<copy>")
+			.replaceAll(copy, "<copy>")
+			.replace(/\d+:\d+/g, (identity) => (identities.has(identity) ? `<${identities.get(identity)}>` : identity))
+			.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<id>");
+	return Object.fromEntries(files.map(([path, contents]) => [path, neutral(contents)]));
+}
+
+function outcomeOf(copy: string, run: () => string): string {
+	try {
+		return run().replaceAll(copy, "<copy>");
+	} catch (error) {
+		return `error: ${(error as Error).message.replaceAll(copy, "<copy>")}`;
+	}
+}
+
+test("finding a parent's storage owner without blocking gives what the blocking lookup gives, whatever order the file system answers in (#6975)", async () => {
+	const failures: string[] = [];
+	for (let seed = 1; seed <= 120; seed++) {
+		const random = seeded(seed);
+		const state = generateState(random, Math.floor(random() * 11));
+		const blocking = join(root, `${seed}-blocking`);
+		const nonBlocking = join(root, `${seed}-non-blocking`);
+		const blockingAgent = buildState(blocking, state);
+		const nonBlockingAgent = buildState(nonBlocking, state);
+
+		resetStorageHomeCacheForTests();
+		withFaults(blocking, state);
+		const expected = outcomeOf(blocking, () => defaultSessionDatabasePath(blockingAgent, {}));
+
+		resetStorageHomeCacheForTests();
+		withFaults(nonBlocking, state);
+		const turns = seeded(seed * 7919);
+		fileSystem.turns = () => Math.floor(turns() * 4);
+		let actual: string;
+		try {
+			actual = (await defaultSessionDatabasePathAsync(nonBlockingAgent, {})).replaceAll(nonBlocking, "<copy>");
+		} catch (error) {
+			actual = `error: ${(error as Error).message.replaceAll(nonBlocking, "<copy>")}`;
+		}
+		fileSystem.faults.clear();
+		fileSystem.turns = () => 0;
+
+		if (actual !== expected) failures.push(`seed ${seed}: blocking ${expected}, non-blocking ${actual}`);
+		else assert.deepEqual(snapshotOf(nonBlocking), snapshotOf(blocking), `seed ${seed}`);
+	}
+	assert.deepEqual(failures, []);
+});
+
+test("finding a parent's storage owner without blocking reads several entries at once, never more than 32 (#6975)", async () => {
+	const state: ParentState = {
+		parentStore: true,
+		entries: [
+			{ name: "agent", kind: "directory" },
+			...Array.from({ length: 200 }, (_, index) => ({ name: `sibling-${index}`, kind: "directory" as const })),
+		],
+		owner: { path: "gone", identity: "unknown", homeIdentity: true, decisionId: "decision-a" },
+		faults: new Map(),
+	};
+	const blocking = join(root, "blocking");
+	const nonBlocking = join(root, "non-blocking");
+	const expected = outcomeOf(blocking, () => defaultSessionDatabasePath(buildState(blocking, state), {}));
+	const nonBlockingAgent = buildState(nonBlocking, state);
+	resetStorageHomeCacheForTests();
+	const turns = seeded(6975);
+	fileSystem.turns = () => Math.floor(turns() * 4);
+
+	const actual = (await defaultSessionDatabasePathAsync(nonBlockingAgent, {})).replaceAll(nonBlocking, "<copy>");
+
+	assert.equal(actual, expected);
+	assert.ok(fileSystem.mostPending > 1, `${fileSystem.mostPending} operations were pending at once`);
+	assert.ok(fileSystem.mostPending <= 32, `${fileSystem.mostPending} operations were pending at once`);
+});
