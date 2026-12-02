@@ -3,6 +3,7 @@ import { SessionConflictError } from "./errors.js";
 import { historyChunks } from "./history-pages.js";
 import {
 	SESSION_HISTORY_PAGE_ENTRIES,
+	SESSION_TREE_OUTLINE_PAGE_ENTRIES,
 	type SessionStore,
 	type SessionTreeOutlineEntry,
 	yieldSessionTurn as yieldToEventLoop,
@@ -48,28 +49,35 @@ export async function* treeOutlinePages(
 	through: number,
 	signal?: AbortSignal,
 ): AsyncGenerator<readonly SessionTreeOutlineEntry[], void> {
-	for (let from = 1; from <= through; from += SESSION_HISTORY_PAGE_ENTRIES) {
+	for (let from = 1; from <= through; ) {
 		signal?.throwIfAborted();
-		const end = Math.min(through, from + SESSION_HISTORY_PAGE_ENTRIES - 1);
+		const end = Math.min(through, from + SESSION_TREE_OUTLINE_PAGE_ENTRIES - 1);
 		let rows: readonly (SessionTreeOutlineEntry | { readonly seq: number; readonly streamed: true })[];
 		if (store.readTreeOutline) rows = await store.readTreeOutline(id, from, end, epoch);
-		else if (store.readEntrySizes && store.readEntryChunk)
-			rows = Array.from({ length: end - from + 1 }, (_, i) => ({ seq: from + i, streamed: true as const }));
-		else {
+		else if (store.readEntrySizes && store.readEntryChunk) {
+			// Each row here streams its whole entry, so a page holds no more than a history page.
+			const length = Math.min(end, from + SESSION_HISTORY_PAGE_ENTRIES - 1) - from + 1;
+			rows = Array.from({ length }, (_, i) => ({ seq: from + i, streamed: true as const }));
+		} else {
 			const { snapshotOutline } = await import("./snapshot-history.js");
 			rows = await snapshotOutline(store, id, from, end, epoch);
 		}
 		const page: SessionTreeOutlineEntry[] = [];
 		let sizes: Awaited<ReturnType<NonNullable<SessionStore["readEntrySizes"]>>> | undefined;
+		let sizesEnd = 0;
 		for (const row of rows) {
 			signal?.throwIfAborted();
 			if (!("streamed" in row)) {
 				page.push(row);
 				continue;
 			}
-			sizes ??= await store.readEntrySizes!(id, from, end);
-			if ((epoch !== undefined && sizes.epoch !== epoch) || sizes.lastSeq < through)
-				throw new SessionConflictError(id, through, sizes.lastSeq);
+			// Sizes are read a history page at a time.
+			if (sizes === undefined || row.seq > sizesEnd) {
+				sizesEnd = Math.min(end, row.seq + SESSION_HISTORY_PAGE_ENTRIES - 1);
+				sizes = await store.readEntrySizes!(id, row.seq, sizesEnd);
+				if ((epoch !== undefined && sizes.epoch !== epoch) || sizes.lastSeq < through)
+					throw new SessionConflictError(id, through, sizes.lastSeq);
+			}
 			const size = sizes.sizes.find((item) => item.seq === row.seq);
 			if (!size) throw new SessionConflictError(id, through, sizes.lastSeq);
 			const chunks = historyChunks(
@@ -83,6 +91,9 @@ export async function* treeOutlinePages(
 		}
 		signal?.throwIfAborted();
 		yield page;
-		if (end < through) await yieldToEventLoop();
+		// A store can return fewer rows than were asked for: the next read starts after the last one it returned.
+		const last = rows.at(-1)?.seq;
+		from = last !== undefined && last >= from && last < end ? last + 1 : end + 1;
+		if (from <= through) await yieldToEventLoop();
 	}
 }
