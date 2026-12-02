@@ -1007,9 +1007,10 @@ jobs:
     runs-on: namespace-profile-atomic-ci-linux-amd64-4x8;overrides.cache-tag=bastani-inc.atomic.ci.static-checks.linux-amd64
     # Run 34873678170: all steps passed, but 182s finalization hit the 3-minute cap. Add 50% headroom.
     # `npm run check` now also walks the call graph for blocking calls (about 25 s more), so 6 minutes. A cold job
-    # also builds the native binding (over 4.5 minutes in run 44226304327) and may retry the Rust install (4 minutes):
-    # 6 + 5 + 4 = 15. The bindings cache below keeps the build off a warm job.
-    timeout-minutes: 15
+    # also builds the native binding (over 4.5 minutes in run 44226304327) and may retry the Rust install (4 minutes).
+    # The native panic output tests build the crate's tests without a build cache in 23 s on 4 local cores; allow
+    # 2 minutes: 6 + 5 + 4 + 2 = 17. The bindings cache below keeps the binding build off a warm job.
+    timeout-minutes: 17
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1034,9 +1035,9 @@ jobs:
         with:
           path: packages/natives/native/*.node
           key: atomic-natives-linux-x64-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
+      # Always installed: the native panic output tests below run on every job.
       - name: Install Rust toolchain
         id: rust
-        if: steps.natives.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         continue-on-error: true
         timeout-minutes: 4
@@ -1048,11 +1049,15 @@ jobs:
         timeout-minutes: 4
         with:
           toolchain: stable
-      - name: Configure Namespace npm cache
+      - name: Configure Namespace dependency and Rust build cache
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
           spacectl-version: 0.12.3
-          cache: npm
+          cache: npm,rust
+      # The panic hook is process-wide, so these tests run their panics in child processes of the test binary. The
+      # Node suites cannot make the native module panic.
+      - name: Native panic output tests
+        run: cargo test --locked -p atomic-natives --lib panic_output
       - name: Install dependencies
         run: npm ci --ignore-scripts
       - name: Build @bastani/atomic-schema and @bastani/atomic-telemetry

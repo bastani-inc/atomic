@@ -19,7 +19,7 @@ Pull requests need `test (all platforms)`. Releases use a separate workflow that
 - `packages-suite` runs the AI and other compiled workspace packages' suites on Linux and Windows.
 - `storage-conformance` runs the database-backed suites on Linux.
 - `release-archive` builds and smoke tests the Linux and Windows archives without publishing them.
-- `static-checks` runs `npm run check`, documentation checks, script and CI contract tests, and installer smoke tests.
+- `static-checks` runs `npm run check`, documentation checks, script and CI contract tests, installer smoke tests, and the native module's panic output tests (`cargo test --locked -p atomic-natives --lib panic_output`). The other native Rust tests run only through the [macOS test dispatch](#macos-test-dispatch).
 
 The `test (all platforms)` check requires every work job to pass. Keep `always()` so the gate reports failures. If you rename a required check, add its replacement and update the ruleset before removing the old name.
 
