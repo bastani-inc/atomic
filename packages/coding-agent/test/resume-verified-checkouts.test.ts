@@ -147,7 +147,8 @@ test("a recorded comparison gives the answer a full comparison gives after a fil
 	await sandbox().git(fixture.project, "add", "-N", "intent.txt");
 
 	const recorded = await fixture.resume();
-	rmSync(join(fixture.project, ".git", RECORD_FILE));
+	// Windows records no comparison, so there may be none to remove.
+	rmSync(join(fixture.project, ".git", RECORD_FILE), { force: true });
 	const full = comparisons.full;
 	const compared = await fixture.resume();
 
