@@ -1,8 +1,17 @@
-//! Where this module's panic messages go. Rust prints a panic's message to standard error even when the panic is caught
-//! and reaches JavaScript as an error, and while Atomic's TUI owns the terminal that text lands inside its editor.
-//! `setPanicOutput("buffer")` keeps the messages for the host to collect with `takePanicMessages()` instead.
+//! Where this module's panic messages go. Rust's panic hook prints a panic's message to standard error even when the
+//! panic is caught and reaches JavaScript as an error, and while Atomic's TUI owns the terminal that text lands inside its
+//! editor. `setPanicOutput("buffer")` keeps the messages for the host to collect with `takePanicMessages()` instead.
+//!
+//! A panic on a JavaScript thread still prints, after the messages buffered before it: nothing catches a panic in a
+//! synchronous export there, so the process aborts, and the unwinder fails before std reports the panic as one that
+//! cannot unwind. The few panics napi-rs catches on that thread, in finalizers and threadsafe-function callbacks, print
+//! too. So does a panic std reports as unable to unwind, and every panic of a `panic = "abort"` build.
 use std::{
+	backtrace::{Backtrace, BacktraceStatus},
+	cell::Cell,
 	collections::VecDeque,
+	fmt::Write as _,
+	io::{self, Write},
 	mem,
 	panic::{self, PanicHookInfo},
 	sync::{
@@ -21,6 +30,21 @@ const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 const TRUNCATED: &str = "… [truncated]";
 /// How often a panicking thread tries for the buffer before it counts its message as dropped rather than wait.
 const LOCK_ATTEMPTS: usize = 100;
+/// The payloads std gives a panic that cannot unwind, after which it aborts the process: one that unwinds into an
+/// `extern "C"` function, such as a synchronous `#[napi]` function, and one from a destructor run while unwinding.
+const ABORTING_PAYLOADS: [&str; 2] =
+	["panic in a function that cannot unwind", "panic in a destructor during cleanup"];
+
+thread_local! {
+	/// Whether this thread runs JavaScript: the module registered itself on it.
+	static JS_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks each thread that loads the module, the main thread and every worker thread, as a JavaScript thread.
+#[napi(module_exports)]
+pub fn mark_js_thread() {
+	JS_THREAD.set(true);
+}
 
 /// Where this module's panic messages go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,20 +58,30 @@ pub enum PanicOutput {
 	Buffer,
 }
 
-/// Sends this module's panic messages to standard error or to the buffer `takePanicMessages()` drains, from now on.
-/// Messages already buffered stay there until taken. Until the first call, Rust's own panic hook prints them.
+/// Sends the messages this module's panic hook prints to standard error or to the buffer `takePanicMessages()` drains,
+/// from now on. Messages already buffered stay there until taken. A panic on a JavaScript thread, which aborts the
+/// process unless napi-rs catches it, prints in either mode, after the buffered messages. Until the first call, Rust's
+/// own panic hook prints them.
 #[napi(js_name = "setPanicOutput")]
 pub fn set_panic_output(mode: PanicOutput) {
 	static INSTALL: Once = Once::new();
 	INSTALL.call_once(|| {
 		let print = panic::take_hook();
-		panic::set_hook(Box::new(move |info| ROUTER.route(|| describe(info), || print(info))));
+		panic::set_hook(Box::new(move |info| {
+			if prints_regardless(info) {
+				ROUTER.flush(&mut io::stderr());
+				print(info);
+			} else {
+				ROUTER.route(|| describe(info), || print(info));
+			}
+		}));
 	});
 	ROUTER.set_buffering(mode == PanicOutput::Buffer);
 }
 
 /// Removes and returns the buffered panic messages, oldest first. When messages were dropped since the last call, the
-/// first line says how many: the buffer keeps the 64 most recent, each cut to 16 KiB.
+/// first line says how many: the buffer keeps the 64 most recent, each cut to 16 KiB. A message ends with a backtrace
+/// when `RUST_LIB_BACKTRACE` or `RUST_BACKTRACE` asks for one.
 #[napi(js_name = "takePanicMessages")]
 pub fn take_panic_messages() -> Vec<String> {
 	ROUTER.take()
@@ -103,18 +137,30 @@ impl Router {
 	}
 
 	fn take(&self) -> Vec<String> {
-		let (messages, dropped) = {
-			let mut messages = self.messages.lock().unwrap_or_else(PoisonError::into_inner);
-			(mem::take(&mut *messages), self.dropped.swap(0, Ordering::SeqCst))
-		};
-		let mut taken = Vec::with_capacity(messages.len() + 1);
-		match dropped {
-			0 => {},
-			1 => taken.push("1 panic message dropped".to_owned()),
-			dropped => taken.push(format!("{dropped} panic messages dropped")),
+		self.drain(&mut self.messages.lock().unwrap_or_else(PoisonError::into_inner))
+	}
+
+	/// Writes the buffered messages to `out`, before a panic that is likely to abort the process. The mode stays as it
+	/// is, for a panic that is caught after all. Like [`Router::route`], it never waits for the buffer.
+	fn flush(&self, out: &mut impl Write) {
+		let Some(mut messages) = self.try_lock() else { return };
+		let lines = self.drain(&mut messages);
+		drop(messages);
+		for line in lines {
+			let _ = write!(out, "\n{line}\n");
 		}
-		taken.extend(messages);
-		taken
+	}
+
+	/// Empties the locked buffer and the dropped count into the lines `take` returns.
+	fn drain(&self, messages: &mut VecDeque<String>) -> Vec<String> {
+		let mut lines = Vec::with_capacity(messages.len() + 1);
+		match self.dropped.swap(0, Ordering::SeqCst) {
+			0 => {},
+			1 => lines.push("1 panic message dropped".to_owned()),
+			dropped => lines.push(format!("{dropped} panic messages dropped")),
+		}
+		lines.extend(mem::take(messages));
+		lines
 	}
 
 	fn try_lock(&self) -> Option<MutexGuard<'_, VecDeque<String>>> {
@@ -129,15 +175,30 @@ impl Router {
 	}
 }
 
-/// The message Rust's own hook prints, without the thread's OS id or the backtrace note.
+/// Whether this panic prints in either mode, because the process is likely to abort after it: it is on a JavaScript
+/// thread, std reports it as unable to unwind with one of [`ABORTING_PAYLOADS`], or the build aborts on every panic.
+fn prints_regardless(info: &PanicHookInfo<'_>) -> bool {
+	cfg!(panic = "abort")
+		|| JS_THREAD.try_with(Cell::get).unwrap_or(false)
+		|| info.payload_as_str().is_some_and(|payload| ABORTING_PAYLOADS.contains(&payload))
+}
+
+/// The message Rust's own hook prints, without the thread's OS id or the backtrace note, and with the backtrace
+/// `RUST_LIB_BACKTRACE` or `RUST_BACKTRACE` asks for.
 fn describe(info: &PanicHookInfo<'_>) -> String {
 	let thread = thread::current();
 	let name = thread.name().unwrap_or("<unnamed>");
 	let payload = info.payload_as_str().unwrap_or("Box<dyn Any>");
-	match info.location() {
+	let mut message = match info.location() {
 		Some(location) => format!("thread '{name}' panicked at {location}:\n{payload}"),
 		None => format!("thread '{name}' panicked:\n{payload}"),
+	};
+	let backtrace = Backtrace::capture();
+	if backtrace.status() == BacktraceStatus::Captured {
+		let _ = write!(message, "\nstack backtrace:\n{backtrace}");
+		message.truncate(message.trim_end().len());
 	}
+	message
 }
 
 fn bounded(mut message: String) -> String {
@@ -150,7 +211,12 @@ fn bounded(mut message: String) -> String {
 
 #[cfg(test)]
 mod tests {
-	use std::{collections::HashSet, process::Command, sync::Barrier};
+	use std::{
+		collections::HashSet,
+		process::Command,
+		sync::{Barrier, mpsc},
+		time::Duration,
+	};
 
 	use super::*;
 
@@ -263,6 +329,44 @@ mod tests {
 	}
 
 	#[test]
+	fn flushing_prints_the_buffer_once_and_keeps_the_mode() {
+		let router = buffering();
+		for index in 0..=MAX_MESSAGES {
+			unprinted(&router, format!("panic {index}"));
+		}
+		let mut out = Vec::new();
+		router.flush(&mut out);
+		let out = String::from_utf8(out).unwrap();
+		assert!(out.starts_with("\n1 panic message dropped\n\npanic 1\n\npanic 2\n"), "{out}");
+		assert!(out.ends_with(&format!("\npanic {MAX_MESSAGES}\n")), "{out}");
+		assert_eq!(router.take(), Vec::<String>::new(), "a flushed message is not taken again");
+		unprinted(&router, "after the flush");
+		assert_eq!(router.take(), ["after the flush"]);
+	}
+
+	#[test]
+	fn a_busy_buffer_does_not_block_a_flush() {
+		const FLUSH_DEADLINE: Duration = Duration::from_secs(5);
+		let router = buffering();
+		unprinted(&router, "kept");
+		let held = router.messages.lock().unwrap();
+		let flushed = thread::scope(|scope| {
+			let (done, flushed) = mpsc::channel();
+			let router = &router;
+			scope.spawn(move || {
+				let mut out = Vec::new();
+				router.flush(&mut out);
+				let _ = done.send(out);
+			});
+			let result = flushed.recv_timeout(FLUSH_DEADLINE);
+			drop(held);
+			result
+		});
+		assert_eq!(flushed.expect("the flush waited for the buffer"), Vec::<u8>::new());
+		assert_eq!(router.take(), ["kept"]);
+	}
+
+	#[test]
 	fn a_poisoned_buffer_still_keeps_and_returns_messages() {
 		let router = buffering();
 		unprinted(&router, "before");
@@ -322,18 +426,46 @@ mod tests {
 	const SCENARIO: &str = "ATOMIC_TEST_PANIC_OUTPUT_SCENARIO";
 
 	/// Runs [`panic_output_scenario`] in a new process of this test binary, since the panic hook is process-wide and other
-	/// tests here panic on purpose.
-	fn run_scenario(scenario: &str) -> (String, String) {
-		let output = Command::new(std::env::current_exe().unwrap())
+	/// tests here panic on purpose, and returns whether it passed, and its standard output and error. `backtrace` says
+	/// whether `RUST_BACKTRACE` asks for backtraces.
+	fn scenario_output(scenario: &str, backtrace: bool) -> (bool, String, String) {
+		let mut command = Command::new(std::env::current_exe().unwrap());
+		command
 			.args(["--exact", "panic_output::tests::panic_output_scenario", "--nocapture"])
 			.env(SCENARIO, scenario)
-			.env("RUST_BACKTRACE", "0")
-			.output()
-			.unwrap();
+			.env("RUST_BACKTRACE", if backtrace { "1" } else { "0" })
+			.env_remove("RUST_LIB_BACKTRACE");
+		// A scenario that aborts leaves no core file behind.
+		#[cfg(unix)]
+		unsafe {
+			std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+				let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+				if libc::setrlimit(libc::RLIMIT_CORE, &none) == 0 {
+					Ok(())
+				} else {
+					Err(std::io::Error::last_os_error())
+				}
+			});
+		}
+		let output = command.output().unwrap();
 		let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
 		let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-		assert!(output.status.success(), "{stdout}\n{stderr}");
-		assert!(stdout.contains("1 passed"), "the scenario did not run: {stdout}");
+		(output.status.success() && stdout.contains("1 passed"), stdout, stderr)
+	}
+
+	fn run_scenario(scenario: &str) -> (String, String) {
+		let (passed, stdout, stderr) = scenario_output(scenario, false);
+		assert!(passed, "{stdout}\n{stderr}");
+		(stdout, stderr)
+	}
+
+	/// Runs a scenario that ends in an abort, and returns its standard output and error.
+	fn aborting_scenario(scenario: &str) -> (String, String) {
+		let (passed, stdout, stderr) = scenario_output(scenario, false);
+		assert!(
+			!passed && !stdout.contains("test result"),
+			"the scenario did not abort: {stdout}\n{stderr}"
+		);
 		(stdout, stderr)
 	}
 
@@ -341,11 +473,11 @@ mod tests {
 		scope: &'scope thread::Scope<'scope, '_>,
 		name: &str,
 		panics: impl FnOnce() + Send + panic::UnwindSafe + 'scope,
-	) {
+	) -> thread::ScopedJoinHandle<'scope, ()> {
 		thread::Builder::new()
 			.name(name.to_owned())
 			.spawn_scoped(scope, move || assert!(panic::catch_unwind(panics).is_err()))
-			.unwrap();
+			.unwrap()
 	}
 
 	/// A scenario run by [`run_scenario`]; it passes at once in an ordinary test run.
@@ -355,50 +487,94 @@ mod tests {
 			Ok("buffer") => buffered_panics(),
 			Ok("sequence") => mode_sequence(),
 			Ok("switching") => switching_panics(),
+			Ok("backtrace") => buffered_backtrace(),
+			Ok("js thread") => js_thread_panic(),
+			Ok("ffi abort") => aborting_at_an_ffi_boundary(),
+			Ok("cleanup abort") => aborting_in_cleanup(),
 			Ok(other) => panic!("unknown scenario {other}"),
 			Err(_) => {},
 		}
 	}
 
+	/// Panics with each kind of payload, one at a time so that none can be dropped, and then from several threads at
+	/// once, which may drop some.
 	fn buffered_panics() {
 		const WORKERS: usize = 16;
 		set_panic_output(PanicOutput::Buffer);
 		thread::scope(|scope| {
-			caught_on(scope, "str", || panic!("a static message"));
-			caught_on(scope, "string", || panic!("a formatted message {}", 7));
-			caught_on(scope, "owned", || panic::panic_any(String::from("an owned message")));
-			caught_on(scope, "other", || panic::panic_any(7_u32));
-			caught_on(scope, "long", || panic!("{}", "x".repeat(MAX_MESSAGE_BYTES)));
+			let _ = caught_on(scope, "str", || panic!("a static message")).join();
+			let _ = caught_on(scope, "string", || panic!("a formatted message {}", 7)).join();
+			let _ =
+				caught_on(scope, "owned", || panic::panic_any(String::from("an owned message"))).join();
+			let _ = caught_on(scope, "other", || panic::panic_any(7_u32)).join();
+			let _ = caught_on(scope, "long", || panic!("{}", "x".repeat(MAX_MESSAGE_BYTES))).join();
 			for index in 0..WORKERS {
 				caught_on(scope, &format!("worker-{index}"), move || {
 					panic!("concurrent panic {index}")
 				});
 			}
 		});
-		let taken = take_panic_messages();
+		let (taken, dropped) = messages_and_dropped(take_panic_messages());
 		set_panic_output(PanicOutput::Stderr);
 		assert_eq!(take_panic_messages(), Vec::<String>::new());
-		assert_eq!(taken.len(), 5 + WORKERS, "{taken:#?}");
+		assert_eq!(taken.len() + dropped, 5 + WORKERS, "{dropped} dropped: {taken:#?}");
 		let at = format!(" panicked at {}:", file!());
 		let message = |name: &str| {
 			let prefix = format!("thread '{name}'{at}");
-			let found = taken.iter().find(|message| message.starts_with(&prefix));
-			let found = found.unwrap_or_else(|| panic!("no message from {name}: {taken:#?}"));
-			found[prefix.len()..].split_once('\n').unwrap().1.to_owned()
+			let found = taken.iter().find(|message| message.starts_with(&prefix))?;
+			Some(found[prefix.len()..].split_once('\n').unwrap().1.to_owned())
 		};
-		assert_eq!(message("str"), "a static message");
-		assert_eq!(message("string"), "a formatted message 7");
-		assert_eq!(message("owned"), "an owned message");
-		assert_eq!(message("other"), "Box<dyn Any>");
-		for index in 0..WORKERS {
-			assert_eq!(message(&format!("worker-{index}")), format!("concurrent panic {index}"));
-		}
-		let long = taken.iter().find(|message| message.starts_with("thread 'long'")).unwrap();
+		assert_eq!(message("str").as_deref(), Some("a static message"));
+		assert_eq!(message("string").as_deref(), Some("a formatted message 7"));
+		assert_eq!(message("owned").as_deref(), Some("an owned message"));
+		assert_eq!(message("other").as_deref(), Some("Box<dyn Any>"));
+		let long = message("long").unwrap();
 		assert!(
 			long.len() <= MAX_MESSAGE_BYTES && long.ends_with(&format!("xxx{TRUNCATED}")),
 			"{}",
 			long.len()
 		);
+		for index in 0..WORKERS {
+			if let Some(worker) = message(&format!("worker-{index}")) {
+				assert_eq!(worker, format!("concurrent panic {index}"));
+			}
+		}
+	}
+
+	/// A JavaScript thread's panic between two from other threads. The thread unwinds to its end like the JS thread of a
+	/// synchronous export, with no `catch_unwind` of its own.
+	fn js_thread_panic() {
+		set_panic_output(PanicOutput::Buffer);
+		thread::scope(|scope| {
+			let _ =
+				caught_on(scope, "pool", || panic!("buffered before the JS thread's panic")).join();
+		});
+		let js = thread::Builder::new()
+			.name("js".to_owned())
+			.spawn(|| {
+				mark_js_thread();
+				panic!("the JS thread's panic")
+			})
+			.unwrap();
+		assert!(js.join().is_err());
+		thread::scope(|scope| {
+			let _ = caught_on(scope, "pool", || panic!("buffered after the JS thread's panic")).join();
+		});
+		let taken = take_panic_messages();
+		set_panic_output(PanicOutput::Stderr);
+		assert_eq!(taken.len(), 1, "{taken:#?}");
+		assert!(taken[0].ends_with(":\nbuffered after the JS thread's panic"), "{taken:#?}");
+	}
+
+	fn buffered_backtrace() {
+		set_panic_output(PanicOutput::Buffer);
+		assert!(panic::catch_unwind(|| panic!("a traced panic")).is_err());
+		let taken = take_panic_messages();
+		set_panic_output(PanicOutput::Stderr);
+		assert_eq!(taken.len(), 1, "{taken:#?}");
+		let (message, backtrace) = taken[0].split_once("\nstack backtrace:\n").unwrap();
+		assert!(message.ends_with(":\na traced panic"), "{message}");
+		assert!(backtrace.contains("buffered_backtrace"), "{backtrace}");
 	}
 
 	fn mode_sequence() {
@@ -447,6 +623,39 @@ mod tests {
 		}
 	}
 
+	fn aborting_at_an_ffi_boundary() {
+		set_panic_output(PanicOutput::Buffer);
+		thread::scope(|scope| {
+			let _ = caught_on(scope, "earlier", || panic!("buffered before the abort")).join();
+		});
+		panics_into_an_ffi_boundary();
+	}
+
+	extern "C" fn panics_into_an_ffi_boundary() {
+		panic_at_the_caller()
+	}
+
+	/// Prints where it was called from, and panics there.
+	#[track_caller]
+	fn panic_at_the_caller() -> ! {
+		println!("panics at {}", std::panic::Location::caller());
+		panic!("the panic that aborts")
+	}
+
+	fn aborting_in_cleanup() {
+		struct PanicsWhenDropped;
+		impl Drop for PanicsWhenDropped {
+			fn drop(&mut self) {
+				panic!("the destructor's panic")
+			}
+		}
+		set_panic_output(PanicOutput::Buffer);
+		let _ = panic::catch_unwind(|| {
+			let _dropped_while_unwinding = PanicsWhenDropped;
+			panic!("the first panic")
+		});
+	}
+
 	const SWITCHING_THREADS: usize = 4;
 	const SWITCHING_PANICS: usize = 100;
 
@@ -462,6 +671,13 @@ mod tests {
 		] {
 			assert!(!stderr.contains(text), "{text} reached stderr: {stderr}");
 		}
+	}
+
+	#[test]
+	fn a_buffered_message_has_the_backtrace_rust_backtrace_asks_for() {
+		let (passed, stdout, stderr) = scenario_output("backtrace", true);
+		assert!(passed, "{stdout}\n{stderr}");
+		assert!(!stderr.contains("panicked"), "{stderr}");
 	}
 
 	#[test]
@@ -494,5 +710,59 @@ mod tests {
 			.map(str::to_owned)
 			.collect();
 		assert_each_routed_once(printed, taken, SWITCHING_THREADS * SWITCHING_PANICS);
+	}
+
+	/// Prints each of `texts`, in order, as `stderr` shows them.
+	fn assert_printed_in_order(stderr: &str, texts: &[String]) {
+		let mut rest = stderr;
+		for text in texts {
+			let at = rest
+				.find(text.as_str())
+				.unwrap_or_else(|| panic!("{text:?} was not printed in order: {stderr}"));
+			rest = &rest[at + text.len()..];
+		}
+	}
+
+	#[test]
+	fn a_panic_into_an_ffi_boundary_prints_the_buffer_and_itself_before_the_abort() {
+		let (stdout, stderr) = aborting_scenario("ffi abort");
+		let location = stdout.lines().find_map(|line| line.strip_prefix("panics at ")).unwrap();
+		assert_printed_in_order(
+			&stderr,
+			&[
+				format!("thread 'earlier' panicked at {}:", file!()),
+				"\nbuffered before the abort\n".to_owned(),
+				format!(" panicked at {location}:\nthe panic that aborts\n"),
+				"\npanic in a function that cannot unwind\n".to_owned(),
+			],
+		);
+	}
+
+	#[test]
+	fn a_panic_on_a_js_thread_prints_the_buffer_and_itself_in_buffer_mode() {
+		let (_, stderr) = run_scenario("js thread");
+		assert_printed_in_order(
+			&stderr,
+			&[
+				format!("thread 'pool' panicked at {}:", file!()),
+				"\nbuffered before the JS thread's panic\n".to_owned(),
+				"thread 'js' ".to_owned(),
+				"\nthe JS thread's panic\n".to_owned(),
+			],
+		);
+		assert!(!stderr.contains("buffered after"), "{stderr}");
+	}
+
+	#[test]
+	fn a_panic_in_a_destructor_while_unwinding_prints_the_buffer_before_the_abort() {
+		let (_, stderr) = aborting_scenario("cleanup abort");
+		assert_printed_in_order(
+			&stderr,
+			&[
+				"\nthe first panic\n".to_owned(),
+				"\nthe destructor's panic\n".to_owned(),
+				"\npanic in a destructor during cleanup\n".to_owned(),
+			],
+		);
 	}
 }

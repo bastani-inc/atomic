@@ -986,8 +986,10 @@ export interface SearchResult {
 }
 
 /**
- * Sends this module's panic messages to standard error or to the buffer `takePanicMessages()` drains, from now on.
- * Messages already buffered stay there until taken. Until the first call, Rust's own panic hook prints them.
+ * Sends the messages this module's panic hook prints to standard error or to the buffer `takePanicMessages()` drains,
+ * from now on. Messages already buffered stay there until taken. A panic on a JavaScript thread, which aborts the
+ * process unless napi-rs catches it, prints in either mode, after the buffered messages. Until the first call, Rust's
+ * own panic hook prints them.
  */
 export declare function setPanicOutput(mode: PanicOutput): void
 
@@ -1025,7 +1027,8 @@ export interface SubscriptionDrain {
 
 /**
  * Removes and returns the buffered panic messages, oldest first. When messages were dropped since the last call, the
- * first line says how many: the buffer keeps the 64 most recent, each cut to 16 KiB.
+ * first line says how many: the buffer keeps the 64 most recent, each cut to 16 KiB. A message ends with a backtrace
+ * when `RUST_LIB_BACKTRACE` or `RUST_BACKTRACE` asks for one.
  */
 export declare function takePanicMessages(): Array<string>
 

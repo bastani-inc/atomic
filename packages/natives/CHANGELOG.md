@@ -4,7 +4,7 @@
 
 ### Added
 
-- `setPanicOutput(mode)` and `takePanicMessages()`: Rust prints a panic's message to standard error even when the native module catches the panic and returns it to JavaScript as an error, so `thread '…' panicked at …` could land inside the TUI's editor. After `setPanicOutput("buffer")`, the module keeps its 64 most recent panic messages, each cut to 16 KiB, until `takePanicMessages()` returns them, first saying how many it dropped. `"stderr"`, the default, prints them as before ([#6977](https://github.com/bastani-inc/atomic/issues/6977)).
+- `setPanicOutput(mode)` and `takePanicMessages()`: Rust's panic hook prints a panic's message to standard error even when the native module catches the panic and returns it to JavaScript as an error, so `thread '…' panicked at …` could land inside the TUI's editor. After `setPanicOutput("buffer")`, the module keeps the 64 most recent messages its panic hook would print for panics on threads that do not run JavaScript, such as the thread pool, the async runtime and threads the module starts, each cut to 16 KiB, until `takePanicMessages()` returns them, first saying how many it dropped. A buffered message includes the backtrace when `RUST_BACKTRACE` or `RUST_LIB_BACKTRACE` asks for one. A panic on a JavaScript thread still prints, after the buffered messages, because it aborts the process; so do the rare ones napi-rs catches there. Lines Rust writes without the hook, such as `fatal runtime error: failed to initiate panic` and `thread caused non-unwinding panic. aborting.`, still reach standard error. `"stderr"`, the default, prints as before ([#6977](https://github.com/bastani-inc/atomic/issues/6977)).
 
 ## [0.10.24] - 2026-11-30
 
