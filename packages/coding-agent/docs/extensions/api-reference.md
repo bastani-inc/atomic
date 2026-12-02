@@ -707,6 +707,8 @@ const all = atomic.getAllTools();
 atomic.setActiveTools([...new Set([...active, "my_custom_tool"])]);
 ```
 
+`setActiveTools()` can name a tool that has not registered yet, such as an MCP tool whose server is still connecting: the tool is activated when it registers, also when the session turned it off before a resume. For an opt-in tool (`defaultActive: false`) this holds until the next prompt starts. Leaving out a tool that has not registered does not turn it off.
+
 Each entry from `atomic.getAllTools()` includes `name`, `description`, `parameters`, `promptGuidelines`, `exposure`, `namespace`, `annotations`, `constrainedSampling`, `explicitDefaultOptOut`, and `sourceInfo` (`source: "builtin" | "sdk" | ...`). Respect `explicitDefaultOptOut: true` before re-enabling a tool automatically. See [Tool exposure](/extensions/authoring#tool-exposure).
 
 ### atomic.setModel(model)

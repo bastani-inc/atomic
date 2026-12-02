@@ -24,6 +24,8 @@ const untilSettled = (assertion: () => void) =>
 const SEARCH = "mcp__docs__search";
 const FETCH = "mcp__docs__fetch";
 const DEPLOY = "deploy";
+/** An opt-in tool: it activates only when something asks for it. */
+const AUDIT = "audit";
 
 function held() {
 	let release!: () => void;
@@ -72,7 +74,8 @@ describe("tools turned off before a resume that register late (#6989)", () => {
 
 	/**
 	 * A session over `sessionManager` with the direct `docs` MCP server, whose `initialize` waits for `gate.ready`,
-	 * and an extension whose `/load` command registers the `deploy` tool: both register after the session started.
+	 * and an extension whose `/load` command registers the `deploy` tool and the opt-in `audit` tool: they all register
+	 * after the session started.
 	 */
 	async function start(sessionManager?: SessionManager, gate: { ready?: Promise<void> } = {}) {
 		const extension: { api?: ExtensionAPI } = {};
@@ -89,15 +92,18 @@ describe("tools turned off before a resume that register late (#6989)", () => {
 			(atomic) => {
 				extension.api = atomic;
 				atomic.registerCommand("load", {
-					description: "Registers the deploy tool",
+					description: "Registers the deploy and audit tools",
 					handler: async () => {
-						atomic.registerTool({
-							name: DEPLOY,
-							label: DEPLOY,
-							description: "Deploys the app.",
-							parameters: Type.Object({}),
-							execute: async () => ({ content: [{ type: "text", text: "deployed" }], details: undefined }),
-						});
+						for (const name of [DEPLOY, AUDIT]) {
+							atomic.registerTool({
+								name,
+								label: name,
+								description: `The ${name} tool.`,
+								parameters: Type.Object({}),
+								...(name === AUDIT ? { defaultActive: false } : {}),
+								execute: async () => ({ content: [{ type: "text", text: name }], details: undefined }),
+							});
+						}
 					},
 				});
 			},
@@ -199,5 +205,49 @@ describe("tools turned off before a resume that register late (#6989)", () => {
 
 		assert.equal(isActive(resumed.harness, FETCH), true);
 		assert.equal(isActive(resumed.harness, DEPLOY), true);
+	});
+
+	it("activates late tools an extension asked for before they registered, also ones turned off before the resume (#6989)", async () => {
+		const first = await turnedOffBeforeResume();
+		const server = held();
+		const resumed = await start(first.sessionManager, { ready: server.ready });
+		const api = resumed.extension.api!;
+
+		api.setActiveTools([...api.getActiveTools(), FETCH, DEPLOY]);
+		assert.equal(isActive(resumed.harness, FETCH), false);
+		// The turn ends what was pending, but not the request: the branch no longer keeps the tools off.
+		await runTurn(resumed.harness);
+		server.release();
+		await resumed.registerLateTools();
+
+		assert.equal(isActive(resumed.harness, FETCH), true);
+		assert.equal(isActive(resumed.harness, DEPLOY), true);
+	});
+
+	it("activates an opt-in tool an extension asked for before it registered (#6989)", async () => {
+		const first = await turnedOffBeforeResume();
+		const resumed = await start(first.sessionManager);
+		const api = resumed.extension.api!;
+
+		api.setActiveTools([...api.getActiveTools(), AUDIT]);
+		await resumed.registerLateTools();
+
+		assert.equal(isActive(resumed.harness, AUDIT), true);
+	});
+
+	it("keeps late tools turned off before the resume off when an extension's early setActiveTools leaves them out (#6989)", async () => {
+		const first = await turnedOffBeforeResume();
+		const server = held();
+		const resumed = await start(first.sessionManager, { ready: server.ready });
+		const api = resumed.extension.api!;
+
+		api.setActiveTools([...api.getActiveTools()]);
+		server.release();
+		await resumed.registerLateTools();
+
+		assert.equal(isActive(resumed.harness, SEARCH), true);
+		assert.equal(isActive(resumed.harness, FETCH), false);
+		assert.equal(isActive(resumed.harness, DEPLOY), false);
+		assert.equal(isActive(resumed.harness, AUDIT), false);
 	});
 });
