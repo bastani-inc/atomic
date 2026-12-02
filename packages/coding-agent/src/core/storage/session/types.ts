@@ -81,6 +81,8 @@ export interface SessionStoredEntry {
 export const SESSION_HISTORY_PAGE_BYTES = 1024 * 1024;
 export const SESSION_HISTORY_CHUNK_BYTES = 64 * 1024;
 export const SESSION_HISTORY_PAGE_ENTRIES = 64;
+/** Tree outline rows read at once: headings only, never a body, so a page holds many more than a history page. */
+export const SESSION_TREE_OUTLINE_PAGE_ENTRIES = 1024;
 /** The most entries a scan that consumes every page at once, such as an export, may ask for in one page. */
 export const SESSION_HISTORY_SCAN_ENTRIES = 4096;
 
@@ -721,7 +723,10 @@ export interface SessionStore {
 	readTail?(sessionId: string, fromSeq: number): Promise<SessionTail>;
 
 	readRange?(sessionId: string, startSeq: number, endSeq: number, expectedEpoch?: string): Promise<SessionEntryRange>;
-	/** Project structural metadata for tree navigation; never return a message body or tool arguments. */
+	/**
+	 * Project structural metadata for tree navigation; never return a message body or tool arguments. Returns the rows
+	 * from `fromSeq` on, in order, at most `SESSION_TREE_OUTLINE_PAGE_ENTRIES`; a reader asks again after the last one.
+	 */
 	readTreeOutline?(
 		sessionId: string,
 		fromSeq: number,

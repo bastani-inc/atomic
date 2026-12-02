@@ -181,9 +181,9 @@ import {
 	entrySizeLimit,
 	SESSION_HISTORY_CHUNK_BYTES,
 	SESSION_HISTORY_PAGE_BYTES,
-	SESSION_HISTORY_PAGE_ENTRIES,
 	SESSION_TASK_REFERENCE_CANDIDATES,
 	SESSION_TASK_REFERENCE_DUPLICATES_PAGE,
+	SESSION_TREE_OUTLINE_PAGE_ENTRIES,
 } from "./types.js";
 import { setUsageObservationStore, UsageObservationStore, usageObservationStore } from "./usage-observations.js";
 import { validateSessionEntries, validateSessionHeader, validateSessionText } from "./validation.js";
@@ -5852,7 +5852,7 @@ $grant$`);
 				sessionId,
 				fromSeq,
 				toSeq,
-				SESSION_HISTORY_PAGE_ENTRIES,
+				SESSION_TREE_OUTLINE_PAGE_ENTRIES,
 			);
 			return rows.map((row) =>
 				Number(row.chunks) > 0
