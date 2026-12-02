@@ -65,6 +65,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	private noPromptTemplates: boolean;
 	private noThemes: boolean;
 	private noContextFiles: boolean;
+	private reportUnreadableContextFiles: boolean;
 	private systemPromptSource?: string;
 	private appendSystemPromptSource?: string[];
 	private extensionsOverride?: (base: LoadExtensionsResult) => LoadExtensionsResult;
@@ -94,6 +95,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	private themes: Theme[];
 	private themeDiagnostics: ResourceDiagnostic[];
 	private agentsFiles: Array<{ path: string; content: string }>;
+	private contextDiagnostics: ResourceDiagnostic[];
 	private systemPrompt?: string;
 	private systemPromptSourcePath?: string;
 	private appendSystemPrompt: string[];
@@ -166,6 +168,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.noPromptTemplates = options.noPromptTemplates ?? inheritanceSnapshot?.noPromptTemplates ?? false;
 		this.noThemes = options.noThemes ?? inheritanceSnapshot?.noThemes ?? false;
 		this.noContextFiles = options.noContextFiles ?? inheritanceSnapshot?.noContextFiles ?? false;
+		this.reportUnreadableContextFiles = options.reportUnreadableContextFiles ?? true;
 		this.systemPromptSource = options.systemPrompt ?? inheritanceSnapshot?.systemPrompt;
 		this.appendSystemPromptSource =
 			options.appendSystemPrompt !== undefined
@@ -189,6 +192,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.themes = [];
 		this.themeDiagnostics = [];
 		this.agentsFiles = [];
+		this.contextDiagnostics = [];
 		this.appendSystemPrompt = [];
 		this.appendSystemPromptSourcePaths = [];
 		this.packageAgents = [];
@@ -235,6 +239,10 @@ export class DefaultResourceLoader implements ResourceLoader {
 
 	getAgentsFiles(): { agentsFiles: Array<{ path: string; content: string }> } {
 		return { agentsFiles: this.agentsFiles };
+	}
+
+	getContextDiagnostics(): ResourceDiagnostic[] {
+		return this.contextDiagnostics;
 	}
 
 	getSystemPrompt(): string | undefined {
@@ -359,6 +367,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 			noPromptTemplates: this.noPromptTemplates,
 			noThemes: this.noThemes,
 			noContextFiles: this.noContextFiles,
+			reportUnreadableContextFiles: this.reportUnreadableContextFiles,
 			systemPrompt: this.systemPromptSource,
 			appendSystemPrompt: this.appendSystemPromptSource,
 			extensionsOverride: this.extensionsOverride,
@@ -627,6 +636,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.themes = candidate.themes;
 		this.themeDiagnostics = candidate.themeDiagnostics;
 		this.agentsFiles = candidate.agentsFiles;
+		this.contextDiagnostics = candidate.contextDiagnostics;
 		this.systemPrompt = candidate.systemPrompt;
 		this.systemPromptSourcePath = candidate.systemPromptSourcePath;
 		this.appendSystemPrompt = candidate.appendSystemPrompt;
@@ -651,6 +661,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		void this.eventBus;
 		void this.packageManager;
 		void this.noContextFiles;
+		void this.reportUnreadableContextFiles;
 		void this.extensionsOverride;
 		void this.skillsOverride;
 		void this.promptsOverride;

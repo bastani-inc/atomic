@@ -38,6 +38,7 @@ export interface ResourceLoaderInternals {
 	noPromptTemplates: boolean;
 	noThemes: boolean;
 	noContextFiles: boolean;
+	reportUnreadableContextFiles: boolean;
 	systemPromptSource?: string;
 	appendSystemPromptSource?: string[];
 	extensionsOverride?: (base: LoadExtensionsResult) => LoadExtensionsResult;
@@ -67,6 +68,7 @@ export interface ResourceLoaderInternals {
 	themes: Theme[];
 	themeDiagnostics: ResourceDiagnostic[];
 	agentsFiles: Array<{ path: string; content: string }>;
+	contextDiagnostics: ResourceDiagnostic[];
 	systemPrompt?: string;
 	systemPromptSourcePath?: string;
 	appendSystemPrompt: string[];

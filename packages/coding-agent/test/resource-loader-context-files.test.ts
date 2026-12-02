@@ -127,4 +127,51 @@ describe("project context ancestor traversal", () => {
 			}
 		},
 	);
+
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"keeps an unreadable AGENTS.md for the resource listing instead of warning, as of the last reload, when told to (#6977)",
+		async () => {
+			const root = await mkdtemp(join(tmpdir(), "atomic-context-diagnostics-"));
+			const agentDir = join(root, "agent");
+			const projectDir = join(root, "project");
+			const unreadableFile = join(projectDir, "AGENTS.md");
+			const shown: string[] = [];
+			const restore = setDeprecationWarningSink((message) => shown.push(message));
+			try {
+				await Promise.all([mkdir(agentDir), mkdir(projectDir)]);
+				await writeFile(unreadableFile, "secret");
+				await chmod(unreadableFile, 0o000);
+				const settingsManager = await SettingsManager.createAsync(projectDir, agentDir, { projectTrusted: true });
+				const loader = new DefaultResourceLoader({
+					cwd: projectDir,
+					agentDir,
+					settingsManager,
+					builtinPackagePaths: [],
+					noExtensions: true,
+					noSkills: true,
+					noPromptTemplates: true,
+					noThemes: true,
+					reportUnreadableContextFiles: false,
+				});
+				await loader.reload();
+				const [diagnostic, ...rest] = loader.getContextDiagnostics();
+				assert.deepEqual(rest, []);
+				assert.equal(diagnostic?.type, "warning");
+				assert.ok(
+					diagnostic?.message.startsWith(`Could not read ${unreadableFile}: Error: EACCES`),
+					diagnostic?.message,
+				);
+
+				await chmod(unreadableFile, 0o644);
+				await loader.reload();
+				assert.deepEqual(loader.getContextDiagnostics(), []);
+				assert.deepEqual(shown, [], "no warning goes to the chat");
+			} finally {
+				restore();
+				clearDeprecationWarningsForTests();
+				await chmod(unreadableFile, 0o644).catch(() => {});
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
 });

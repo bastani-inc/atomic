@@ -4,6 +4,11 @@ import { redactCredentialShapes } from "../utils/credential-redaction.js";
 const RECENT_OUTPUT_LIMIT = 200;
 /** How much of one record is remembered. */
 const RECENT_TEXT_LIMIT = 2_000;
+/**
+ * Longer than any credential redaction recognizes (a private key block runs to a few KB): what lies further than this
+ * past the remembered text cannot be part of a credential in it.
+ */
+const CREDENTIAL_MARGIN = 16_384;
 
 interface RecentOutput {
 	readonly at: Date;
@@ -14,13 +19,20 @@ interface RecentOutput {
 const recent: RecentOutput[] = [];
 
 /**
- * `text` with credentials redacted and cut to {@link RECENT_TEXT_LIMIT} characters, copied: a slice of a longer string
- * keeps the whole string in memory on both runtimes.
+ * `text` with credentials redacted and cut to {@link RECENT_TEXT_LIMIT} characters, as redacting all of it would show
+ * them. Only a prefix is redacted: one that, redacted, still runs {@link CREDENTIAL_MARGIN} past the cut, so a
+ * credential the prefix splits lies past the cut. The result is always a copy: a slice of a longer string, or a string
+ * redaction left as it was, can keep a much longer string in memory on both runtimes.
  */
 function boundedCopy(text: string): string {
-	const redacted = redactCredentialShapes(text);
-	if (redacted.length <= RECENT_TEXT_LIMIT) return redacted;
-	return Buffer.from(`${redacted.slice(0, RECENT_TEXT_LIMIT)}…`, "utf8").toString("utf8");
+	let end = RECENT_TEXT_LIMIT + CREDENTIAL_MARGIN;
+	let redacted = redactCredentialShapes(text.slice(0, end));
+	while (end < text.length && redacted.length < RECENT_TEXT_LIMIT + CREDENTIAL_MARGIN) {
+		end *= 2;
+		redacted = redactCredentialShapes(text.slice(0, end));
+	}
+	const cut = redacted.length > RECENT_TEXT_LIMIT ? `${redacted.slice(0, RECENT_TEXT_LIMIT)}…` : redacted;
+	return Buffer.from(cut, "utf8").toString("utf8");
 }
 
 /**

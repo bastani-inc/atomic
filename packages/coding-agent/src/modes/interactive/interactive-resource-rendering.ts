@@ -1,6 +1,7 @@
 import type { ResourceOverlap } from "../../core/diagnostics.ts";
-import { terminalDisplayText } from "../../utils/terminal-text.ts";
+import { singleLineDisplayText, terminalDisplayText } from "../../utils/terminal-text.ts";
 import {
+	getInteractiveEngineContextWarnings,
 	getInteractiveEngineResourceExtensions,
 	getInteractiveEngineResourceIssues,
 	getInteractiveEngineResourceOverlaps,
@@ -297,6 +298,14 @@ InteractiveModeBase.prototype.showLoadedResources = function (
 			);
 			targetContainer.addChild(new Spacer(1));
 		};
+		// Shown again after each reload, while the file still cannot be read.
+		const contextWarnings =
+			getInteractiveEngineContextWarnings(this.runtimeHost) ??
+			(this.session.resourceLoader.getContextDiagnostics?.() ?? []).map((diagnostic) => diagnostic.message);
+		addDiagnostics(
+			"Context warnings",
+			contextWarnings.map((message) => ({ type: "warning", message: singleLineDisplayText(message) })),
+		);
 		addDiagnostics("Skill warnings", skillsResult.diagnostics);
 		addDiagnostics("Prompt conflicts", promptsResult.diagnostics);
 
@@ -308,14 +317,14 @@ InteractiveModeBase.prototype.showLoadedResources = function (
 			extensionDiagnostics.push({
 				type: "error",
 				message: terminalDisplayText(error.error),
-				path: terminalDisplayText(error.path),
+				path: singleLineDisplayText(error.path),
 			});
 		}
 		for (const warning of [...(extensionsResult.warnings ?? []), ...engineIssues.warnings]) {
 			extensionDiagnostics.push({
 				type: "warning",
 				message: terminalDisplayText(warning.warning),
-				path: terminalDisplayText(warning.path),
+				path: singleLineDisplayText(warning.path),
 			});
 		}
 

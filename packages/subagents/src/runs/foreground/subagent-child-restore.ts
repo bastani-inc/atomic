@@ -725,9 +725,8 @@ async function continueChildWhereItWorked(
 			settingsManager,
 			savedProjectTrustAsync(agentDir, settingsManager),
 		),
-		// The warnings are about the subagent's checkouts and blueprint builds (a build that failed or was cancelled, a
-		// worktree that could not be restored, Git LFS files left as pointers), which the person can fix, and `/resume`
-		// shows them in the chat. An informational notice only says where the subagent resumes.
+		// The warnings are about the subagent's blueprint builds (one that failed, or did not finish and was set aside),
+		// which the person can fix, as `/resume` shows them in the chat. A notice that only informs goes to the debug log.
 		onNotices: (notices) => {
 			for (const notice of notices) {
 				if (notice.type === "warning") noticeForUser(`atomic-subagents: ${notice.message}`, "warning");

@@ -922,6 +922,9 @@ export async function main(argv: string[], options?: MainOptions) {
 				noPromptTemplates: parsed.noPromptTemplates,
 				noThemes: parsed.noThemes,
 				noContextFiles: parsed.noContextFiles,
+				// The interactive resource listing shows them after each reload: the host's for its own loader, and for the
+				// engine's, which reads the same files.
+				reportUnreadableContextFiles: !(appMode === "interactive" || engineEnv.child === "1"),
 				systemPrompt: parsed.systemPrompt,
 				appendSystemPrompt: parsed.appendSystemPrompt,
 				extensionFactories: isolateInteractiveHost ? undefined : extensionFactories,

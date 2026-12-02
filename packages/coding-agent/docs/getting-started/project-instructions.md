@@ -81,6 +81,7 @@ Atomic should cite the rules from your file (such as `npm run typecheck`). If it
 - The file is a regular file (or symlink to one) in your current directory or an ancestor directory.
 - No higher-priority file in the same directory shadows it.
 - The project is trusted (run `/trust` or see [Security](/security)).
+- Atomic can read it: a file it finds but cannot read is listed under `[Context warnings]` with the loaded resources at startup and after each `/reload`.
 
 ## Next step
 

@@ -88,10 +88,11 @@ import { RemoteModelCatalog } from "./remote-model-catalog.ts";
 import { RemoteQueuePause } from "./remote-queue-pause.js";
 import { InteractiveEngineResourceReadinessError } from "./resource-readiness-error.ts";
 
-/** The extension load errors and warnings of the engine's last (re)load. */
+/** The extension load errors and warnings, and the context files it could not read, of the engine's last (re)load. */
 export interface EngineResourceIssues {
 	errors: Array<{ path: string; error: string }>;
 	warnings: Array<{ path: string; warning: string }>;
+	contextWarnings: string[];
 }
 type ResourceExtensionsListener = (extensions: readonly RpcResourceExtension[], forNextView?: true) => void;
 type QueueSnapshot = { steering: string[]; followUp: string[] };
@@ -318,7 +319,7 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 	private readonly resourceExtensionsListeners: ResourceExtensionsListener[] = [];
 	private resourceExtensions: RpcResourceExtension[] = [];
 	private legacyWorkflowFileCount = 0;
-	private resourceIssues: EngineResourceIssues = { errors: [], warnings: [] };
+	private resourceIssues: EngineResourceIssues = { errors: [], warnings: [], contextWarnings: [] };
 	private resourcesInitializedGeneration = 0;
 	private resourceInitialization: { generation: number; promise: Promise<void> } | undefined;
 	private readonly retiredResourceGenerations = new Set<number>();
@@ -1325,12 +1326,20 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 	private updateResources(
 		state: Pick<
 			RpcSessionState,
-			"resourceExtensions" | "resourceErrors" | "resourceWarnings" | "legacyWorkflowFileCount"
+			| "resourceExtensions"
+			| "resourceErrors"
+			| "resourceWarnings"
+			| "resourceContextWarnings"
+			| "legacyWorkflowFileCount"
 		>,
 		forNextView = false,
 	): void {
 		this.legacyWorkflowFileCount = state.legacyWorkflowFileCount ?? 0;
-		this.resourceIssues = { errors: state.resourceErrors ?? [], warnings: state.resourceWarnings ?? [] };
+		this.resourceIssues = {
+			errors: state.resourceErrors ?? [],
+			warnings: state.resourceWarnings ?? [],
+			contextWarnings: state.resourceContextWarnings ?? [],
+		};
 		this.resourceExtensions = [...(state.resourceExtensions ?? [])];
 		for (const listener of [...this.resourceExtensionsListeners]) {
 			if (forNextView) listener(this.resourceExtensions, true);
