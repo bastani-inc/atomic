@@ -10,36 +10,57 @@ import {
 } from "../src/core/storage/file-identity.ts";
 
 /**
- * What the mocked file system does to a path: the error code every operation on it fails with, how many event-loop
- * turns a non-blocking operation waits before it settles, and how many non-blocking operations are pending at once.
+ * What the mocked file system does to a path: the error code every operation on it fails with, or only its stat, whether
+ * directory listings leave out each entry's type, how many event-loop turns a non-blocking operation waits before it
+ * settles, and how many non-blocking operations are pending at once.
  */
 const fileSystem = vi.hoisted(() => ({
 	faults: new Map<string, string>(),
+	statFaults: new Map<string, string>(),
+	untypedListings: false,
 	turns: (): number => 0,
 	pending: 0,
 	mostPending: 0,
 }));
 
-function faultOf(path: unknown): NodeJS.ErrnoException | undefined {
-	const code = fileSystem.faults.get(resolve(String(path)));
+function faultOf(path: unknown, operation?: "stat"): NodeJS.ErrnoException | undefined {
+	const resolved = resolve(String(path));
+	const code =
+		fileSystem.faults.get(resolved) ?? (operation === undefined ? undefined : fileSystem.statFaults.get(resolved));
 	return code === undefined ? undefined : Object.assign(new Error(`${code}: injected for ${path}`), { code });
+}
+
+/** A directory entry of a type the file system did not report, as some file systems list them. */
+function untypedEntry(name: string) {
+	return { name, isDirectory: () => false, isFile: () => false, isSymbolicLink: () => false };
 }
 
 vi.mock("node:fs", async (original) => {
 	const fs = await original<typeof import("node:fs")>();
 	const failing =
-		<A extends unknown[], R>(operation: (...args: A) => R) =>
+		<A extends unknown[], R>(operation: (...args: A) => R, kind?: "stat") =>
 		(...args: A): R => {
-			const fault = faultOf(args[0]);
+			const fault = faultOf(args[0], kind);
 			if (fault !== undefined) throw fault;
 			return operation(...args);
 		};
 	const realpathSync = Object.assign(failing(fs.realpathSync), { native: failing(fs.realpathSync.native) });
+	const opendirSync = failing(fs.opendirSync);
 	return {
 		...fs,
-		statSync: failing(fs.statSync),
+		statSync: failing(fs.statSync, "stat"),
 		readFileSync: failing(fs.readFileSync),
-		opendirSync: failing(fs.opendirSync),
+		opendirSync: ((...args: Parameters<typeof fs.opendirSync>) => {
+			const directory = opendirSync(...args);
+			if (!fileSystem.untypedListings) return directory;
+			return {
+				readSync: () => {
+					const entry = directory.readSync();
+					return entry === null ? null : untypedEntry(entry.name);
+				},
+				closeSync: () => directory.closeSync(),
+			};
+		}) as typeof fs.opendirSync,
 		realpathSync,
 		existsSync: (path: Parameters<typeof fs.existsSync>[0]) => faultOf(path) === undefined && fs.existsSync(path),
 		lstatSync: ((path: string, options?: { throwIfNoEntry?: boolean }) => {
@@ -54,13 +75,13 @@ vi.mock("node:fs", async (original) => {
 vi.mock("node:fs/promises", async (original) => {
 	const fs = await original<typeof import("node:fs/promises")>();
 	const delayed =
-		<A extends unknown[], R>(operation: (...args: A) => Promise<R>) =>
+		<A extends unknown[], R>(operation: (...args: A) => Promise<R>, kind?: "stat") =>
 		async (...args: A): Promise<R> => {
 			fileSystem.pending++;
 			fileSystem.mostPending = Math.max(fileSystem.mostPending, fileSystem.pending);
 			try {
 				for (let turn = fileSystem.turns(); turn > 0; turn--) await new Promise((settle) => setImmediate(settle));
-				const fault = faultOf(args[0]);
+				const fault = faultOf(args[0], kind);
 				if (fault !== undefined) throw fault;
 				return await operation(...args);
 			} finally {
@@ -69,12 +90,20 @@ vi.mock("node:fs/promises", async (original) => {
 		};
 	return {
 		...fs,
-		stat: delayed(fs.stat),
+		stat: delayed(fs.stat, "stat"),
 		lstat: delayed(fs.lstat),
 		access: delayed(fs.access),
 		readFile: delayed(fs.readFile),
 		realpath: delayed(fs.realpath),
-		opendir: delayed(fs.opendir),
+		opendir: delayed(async (...args: Parameters<typeof fs.opendir>) => {
+			const directory = await fs.opendir(...args);
+			if (!fileSystem.untypedListings) return directory;
+			return {
+				async *[Symbol.asyncIterator]() {
+					for await (const entry of directory) yield untypedEntry(entry.name);
+				},
+			} as unknown as typeof directory;
+		}),
 	};
 });
 
@@ -83,6 +112,8 @@ let root: string;
 beforeEach(() => {
 	root = makeTempDirectory("atomic-owner-scan-");
 	fileSystem.faults.clear();
+	fileSystem.statFaults.clear();
+	fileSystem.untypedListings = false;
 	fileSystem.turns = () => 0;
 	fileSystem.pending = 0;
 	fileSystem.mostPending = 0;
@@ -321,4 +352,61 @@ test("finding a parent's storage owner without blocking reads several entries at
 	assert.equal(actual, expected);
 	assert.ok(fileSystem.mostPending > 1, `${fileSystem.mostPending} operations were pending at once`);
 	assert.ok(fileSystem.mostPending <= 32, `${fileSystem.mostPending} operations were pending at once`);
+});
+
+/**
+ * A parent whose store an agent directory claimed and then moved inside it: the claim records a path that is gone, so
+ * finding its owner checks every entry of the parent, and the agent directory is the owner it finds.
+ */
+const MOVED_OWNER: ParentState = {
+	parentStore: true,
+	entries: [
+		{ name: "agent", kind: "directory", decisionId: "decision-a" },
+		{ name: "sibling", kind: "directory" },
+		{ name: "notes", kind: "file" },
+	],
+	owner: { path: "gone", identity: { of: "agent", decision: true }, homeIdentity: true },
+	faults: new Map(),
+};
+
+test("finds the storage owner among entries whose type the directory listing does not report (#6975)", async () => {
+	const parentStore = "<copy>/parent/workflows/journal.sqlite";
+	fileSystem.untypedListings = true;
+	const blocking = join(root, "blocking");
+	assert.equal(
+		outcomeOf(blocking, () => defaultSessionDatabasePath(buildState(blocking, MOVED_OWNER), {})),
+		parentStore,
+	);
+
+	resetStorageHomeCacheForTests();
+	const nonBlocking = join(root, "non-blocking");
+	const nonBlockingAgent = buildState(nonBlocking, MOVED_OWNER);
+	assert.equal(
+		(await defaultSessionDatabasePathAsync(nonBlockingAgent, {})).replaceAll(nonBlocking, "<copy>"),
+		parentStore,
+	);
+});
+
+test("reads a decision file whose stat failed for a reason other than its absence, as a busy one (#6975)", async () => {
+	const parentStore = "<copy>/parent/workflows/journal.sqlite";
+	const byDecisionId: ParentState = {
+		...MOVED_OWNER,
+		owner: { path: "gone", identity: "unknown", homeIdentity: true, decisionId: "decision-a" },
+	};
+	const blocking = join(root, "blocking");
+	const blockingAgent = buildState(blocking, byDecisionId);
+	fileSystem.statFaults.set(join(blockingAgent, ".atomic-storage-home"), "EBUSY");
+	assert.equal(
+		outcomeOf(blocking, () => defaultSessionDatabasePath(blockingAgent, {})),
+		parentStore,
+	);
+
+	resetStorageHomeCacheForTests();
+	const nonBlocking = join(root, "non-blocking");
+	const nonBlockingAgent = buildState(nonBlocking, byDecisionId);
+	fileSystem.statFaults.set(join(nonBlockingAgent, ".atomic-storage-home"), "EBUSY");
+	assert.equal(
+		(await defaultSessionDatabasePathAsync(nonBlockingAgent, {})).replaceAll(nonBlocking, "<copy>"),
+		parentStore,
+	);
 });

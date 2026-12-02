@@ -139,6 +139,7 @@ interface StorageFileStat {
 interface StorageDirectoryEntry {
 	readonly name: string;
 	readonly directory: boolean;
+	readonly file: boolean;
 	readonly symbolicLink: boolean;
 }
 
@@ -181,7 +182,7 @@ export type StorageSteps<T> = Generator<StorageRequest, T, unknown>;
 
 /** The native addon's no-replace renames, as the addon exports them. */
 export interface ClaimRenamer {
-	readonly renameNoReplace?: (from: string, to: string) => boolean;
+	readonly renameNoReplace: (from: string, to: string) => boolean;
 	readonly renameNoReplaceAsync?: (from: string, to: string) => Promise<boolean>;
 }
 
@@ -266,6 +267,12 @@ function isMissingEntry(error: unknown): boolean {
 	return (error as NodeJS.ErrnoException).code === "ENOENT";
 }
 
+/** Whether a failed operation found nothing at its path: a missing entry, or a parent that is not a directory. */
+function isAbsentEntry(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException).code;
+	return code === "ENOENT" || code === "ENOTDIR";
+}
+
 const syncIo: StorageIo = {
 	stat: (path) => fileStat(statSync(path, { bigint: true })),
 	lstat: (path) => {
@@ -288,7 +295,12 @@ const syncIo: StorageIo = {
 		try {
 			const entries: StorageDirectoryEntry[] = [];
 			for (let entry = directory.readSync(); entry !== null; entry = directory.readSync()) {
-				entries.push({ name: entry.name, directory: entry.isDirectory(), symbolicLink: entry.isSymbolicLink() });
+				entries.push({
+					name: entry.name,
+					directory: entry.isDirectory(),
+					file: entry.isFile(),
+					symbolicLink: entry.isSymbolicLink(),
+				});
 			}
 			return entries;
 		} finally {
@@ -303,7 +315,7 @@ const syncIo: StorageIo = {
 	link: (from, to) => linkSync(from, to),
 	renameNoReplace: (from, to) => {
 		try {
-			return nativeClaimRenamer()?.renameNoReplace?.(from, to);
+			return nativeClaimRenamer()?.renameNoReplace(from, to);
 		} catch (error) {
 			throw withNativeErrorCode(error);
 		}
@@ -345,7 +357,12 @@ const asyncIo: AsyncStorageIo = {
 	listDirectory: async (path) => {
 		const entries: StorageDirectoryEntry[] = [];
 		for await (const entry of await opendir(path)) {
-			entries.push({ name: entry.name, directory: entry.isDirectory(), symbolicLink: entry.isSymbolicLink() });
+			entries.push({
+				name: entry.name,
+				directory: entry.isDirectory(),
+				file: entry.isFile(),
+				symbolicLink: entry.isSymbolicLink(),
+			});
 		}
 		return entries;
 	},
@@ -548,10 +565,16 @@ function* fileIdentityWithStatSteps(
 
 /** The file's stat, or undefined when it is missing or cannot be reached. */
 function* statIfReachableSteps(path: string): StorageSteps<StorageFileStat | undefined> {
+	const stat = yield* statOrAbsenceSteps(path);
+	return stat === "absent" ? undefined : stat;
+}
+
+/** The file's stat, `"absent"` when nothing is at its path, or undefined when it could not be read for another reason. */
+function* statOrAbsenceSteps(path: string): StorageSteps<StorageFileStat | "absent" | undefined> {
 	try {
 		return yield* io("stat", path);
-	} catch {
-		return undefined;
+	} catch (error) {
+		return isAbsentEntry(error) ? "absent" : undefined;
 	}
 }
 
@@ -1525,14 +1548,19 @@ function* scanStorageOwnerCandidatesSteps(
 		candidate: string,
 		listed?: StorageDirectoryEntry,
 	): StorageSteps<ScannedOwnerCandidate | undefined> {
-		// The listing already says what an entry is, unless it is a link, which only following it tells.
+		// The listing says what an entry is, unless it is a link, which only following it tells, or of a type the file
+		// system did not report.
 		const directory =
-			listed === undefined || listed.symbolicLink ? yield* io("isDirectory", candidate) : listed.directory;
+			listed === undefined || listed.symbolicLink || (!listed.directory && !listed.file)
+				? yield* io("isDirectory", candidate)
+				: listed.directory;
 		if (!directory) return undefined;
 		const identityPath = owner.homeIdentity ? storageHomeDecisionFile(candidate) : candidate;
-		const identityStat = yield* statIfReachableSteps(identityPath);
+		const identityStat = yield* statOrAbsenceSteps(identityPath);
 		const identityInfo =
-			identityStat === undefined ? undefined : yield* fileIdentityOfStatSteps(identityPath, identityStat);
+			identityStat === undefined || identityStat === "absent"
+				? undefined
+				: yield* fileIdentityOfStatSteps(identityPath, identityStat);
 		const isExcludedExact =
 			excludedExactCandidate !== undefined && (yield* sameDirectorySteps(candidate, excludedExactCandidate));
 		if (
@@ -1544,8 +1572,9 @@ function* scanStorageOwnerCandidatesSteps(
 		) {
 			return { bucket: "exact", found: { path: candidate, stat: identityInfo.stat } };
 		}
-		// A decision file its identity could not be read from cannot be read either.
-		const decisionReadable = !owner.homeIdentity || identityStat !== undefined;
+		// A decision file found absent where its identity was read is absent for reading too; any other failure, such as a
+		// busy or exhausted file system, is read again as before.
+		const decisionReadable = !owner.homeIdentity || identityStat !== "absent";
 		// Only an owner that recorded its decision's ID needs the decision before its directory's identity is compared.
 		let metadata =
 			owner.decisionId !== undefined && decisionReadable
