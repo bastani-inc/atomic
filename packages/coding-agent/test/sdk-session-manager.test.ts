@@ -118,6 +118,9 @@ describe("createAgentSession session manager defaults", () => {
 		"keeps the default session database's legacy home from a %s (#5242)",
 		async (hint) => {
 			vi.stubEnv("ATOMIC_WORKFLOW_JOURNAL_PATH", "");
+			// The agent directory takes over its parent's store, and records where it is under the home directory.
+			vi.stubEnv("HOME", join(tempDir, "home"));
+			vi.stubEnv("USERPROFILE", join(tempDir, "home"));
 			const path = "existing.sqlite";
 			writeFileSync(join(tempDir, path), "");
 			if (hint === "legacy journal path on disk") {
