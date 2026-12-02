@@ -15,13 +15,12 @@ import {
 } from "../../packages/subagents/src/runs/foreground/subagent-child-records.ts";
 import { subagentRegistrySizes } from "../../packages/subagents/src/runs/foreground/subagent-registry-sizes.ts";
 import { clearSubagentControls } from "../../packages/subagents/src/runs/inprocess/control-registry.ts";
-import {
-	describeAsyncResourcesSince,
-	liveAsyncResources,
-	markAsyncResources,
-	trackAsyncResources,
-} from "../../scripts/perf/idle-agents/async-resources.js";
+import { trackAsyncResources } from "../../scripts/perf/idle-agents/async-resources.js";
 import { liveChildEnvironment } from "../helpers/live-child-environment.js";
+import {
+	assertReleasedChildrenAddNoResources,
+	releasedChildResourceBaseline,
+} from "../helpers/released-child-resources.js";
 import { launchReleasedShellWait, SHELL_TOOL } from "../helpers/released-shell-launch.js";
 import { launchReleasedTask } from "../helpers/released-task-launch.js";
 
@@ -112,18 +111,12 @@ test(
 		});
 		await launchReleasedTask(0, env, host, owner, dispatcher);
 		await env.settleResources();
-		const afterFirst = liveAsyncResources();
-		const baseline = markAsyncResources();
+		const baseline = releasedChildResourceBaseline();
 
 		for (let index = 1; index <= 6; index++) await launchReleasedTask(index, env, host, owner, dispatcher);
 		await env.settleResources();
 
-		const atCheck = liveAsyncResources();
-		assert.deepEqual(
-			atCheck,
-			afterFirst,
-			`${JSON.stringify(atCheck)} instead of ${JSON.stringify(afterFirst)}. Live and created since the baseline:\n${describeAsyncResourcesSince(baseline)}`,
-		);
+		assertReleasedChildrenAddNoResources(baseline);
 	},
 	CHILD_LOAD_TIMEOUT_MS,
 );
@@ -188,19 +181,13 @@ test(
 		const parentCommandTaskOwner = createChildCommandTaskOwner(() => host);
 		await launchReleasedShellWait(0, env, host, owner, dispatcher, parentCommandTaskOwner);
 		await env.settleResources();
-		const afterFirst = liveAsyncResources();
-		const baseline = markAsyncResources();
+		const baseline = releasedChildResourceBaseline();
 
 		for (let index = 1; index <= 4; index++)
 			await launchReleasedShellWait(index, env, host, owner, dispatcher, parentCommandTaskOwner);
 		await env.settleResources();
 
-		const atCheck = liveAsyncResources();
-		assert.deepEqual(
-			atCheck,
-			afterFirst,
-			`${JSON.stringify(atCheck)} instead of ${JSON.stringify(afterFirst)}. Live and created since the baseline:\n${describeAsyncResourcesSince(baseline)}`,
-		);
+		assertReleasedChildrenAddNoResources(baseline);
 	},
 	CHILD_LOAD_TIMEOUT_MS,
 );

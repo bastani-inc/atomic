@@ -76,6 +76,11 @@ export function markAsyncResources(): number {
 	return lastAsyncId;
 }
 
+/** Each tracked resource alive now, with its creation stack when origins are recorded. */
+export function describeLiveAsyncResources(): string {
+	return describeAsyncResourcesSince(0);
+}
+
 /** Each tracked resource created after `mark` and alive now, with its creation stack when origins are recorded. */
 export function describeAsyncResourcesSince(mark: number): string {
 	return [...live.entries()]
