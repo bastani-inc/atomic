@@ -1,4 +1,5 @@
 import { reportDebugAsync as reportDebug } from "../../core/debug.ts";
+import { rememberKeptOutput } from "../../core/kept-terminal-output.ts";
 import { type ActivityWatchdogDiagnostic, shouldRenderEngineDiagnosticAsChatError } from "./activity-watchdog.ts";
 
 export interface EngineDiagnosticView {
@@ -21,7 +22,9 @@ export interface EngineDiagnosticView {
  */
 export function renderEngineDiagnostic(diagnostic: ActivityWatchdogDiagnostic, view: EngineDiagnosticView): void {
 	if (diagnostic.source === "stderr") {
-		reportDebug("engine", "engine-stderr", { message: diagnostic.message });
+		const { message } = diagnostic;
+		rememberKeptOutput("engine-stderr", () => message);
+		reportDebug("engine", "engine-stderr", { message });
 		return;
 	}
 	if (diagnostic.source === "recovery") {

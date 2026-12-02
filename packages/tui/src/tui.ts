@@ -592,8 +592,11 @@ export interface TUI extends Component {
 	terminal: Terminal;
 	onDebug?: () => void;
 	readonly fullRedraws: number;
-	/** Whether this renderer draws on its terminal: from `start()` until `stop()` or `handOffTerminal()`. */
-	readonly isRunning: boolean;
+	/**
+	 * Whether this renderer draws on its terminal: from `start()` until `stop()` or `handOffTerminal()`. Optional for
+	 * implementations outside this package; the built-in renderers always report it.
+	 */
+	readonly isRunning?: boolean;
 	addChild(component: Component): void;
 	removeChild(component: Component): void;
 	clear(): void;

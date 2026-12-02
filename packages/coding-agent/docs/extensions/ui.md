@@ -58,7 +58,7 @@ ctx.ui.notify("Done!", "info");  // "info" | "warning" | "error"
 
 Notifications emitted during extension loading or startup appear below the startup `RESOURCES` line.
 
-Use `notify()` for anything the user should see. While the interactive TUI is on screen, an extension's `console.*` output and writes to stdout or stderr never reach the screen or the chat: they go to the [debug log](/development#debugging) while debug mode is on.
+Use `notify()` for anything the user should see. While the interactive TUI is on screen, an extension's `console.*` output and writes through `process.stdout` and `process.stderr` never reach the screen or the chat: they go to the [debug log](/development#debugging) while debug mode is on, and `/debug` shows the most recent ones. A stream redirected to a file or pipe keeps its output. Writes that skip those streams still reach the terminal, so avoid them in an extension: child processes started with inherited stdio, `fs.writeSync(1, …)` or `fs.writeSync(2, …)`, loggers that write to the file descriptor directly (such as pino with sonic-boom), `Bun.write(Bun.stdout, …)`, and a native module's own output, such as a Rust panic message.
 
 ### Timed dialogs with countdown
 

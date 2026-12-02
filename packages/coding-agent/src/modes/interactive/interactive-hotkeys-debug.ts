@@ -1,3 +1,4 @@
+import { recentKeptOutputLines } from "../../core/kept-terminal-output.ts";
 import { InteractiveModeBase } from "./interactive-mode-base.ts";
 import {
 	type AppKeybinding,
@@ -197,6 +198,9 @@ InteractiveModeBase.prototype.handleDebugCommand = async function (this: Interac
 		"",
 		"=== Agent messages (JSONL) ===",
 		...this.session.messages.map((msg) => JSON.stringify(msg)),
+		"",
+		"=== Recent output kept off the screen (oldest first) ===",
+		...recentKeptOutputLines(),
 		"",
 	].join("\n");
 

@@ -23,7 +23,7 @@ When debug mode is active, Atomic appends one JSON line per event to `~/.atomic/
 | Area | What it records |
 | --- | --- |
 | `decision` | A [classifier decision](/settings#decisionmodel) that failed and fell back to the current chat model. |
-| `engine` | Background session recovery events, late tool results dropped after the conversation moved past them (`stale-detached-call`), and log and warning output an interactive session keeps off the screen: what the background session worker writes to stderr (`engine-stderr`), what other code prints while the TUI draws (`terminal-output`, with its `source`: `console`, `stdout` or `stderr`), and PDF reader diagnostics (`mupdf-diagnostic`). |
+| `engine` | Background session recovery events, late tool results dropped after the conversation moved past them (`stale-detached-call`), and log and warning output an interactive session keeps off the screen: what the background session worker writes to stderr (`engine-stderr`), what other code prints through `console.*`, `process.stdout` or `process.stderr` while the TUI draws and those streams are the terminal (`terminal-output`, with its `source`: `console`, `stdout` or `stderr`), and PDF reader diagnostics (`mupdf-diagnostic`). |
 | `storage` | Storage fallback and diagnostic events across SQLite [writer queues](/storage), worktree snapshot pools (locks, leases, evictions, seeds, refs), lock releases, compaction backups, resume checkouts and timings, startup progress, and migrations. Writer-queue degradation records its code, reason, adapter, path, and error code; other storage fallback events include redacted error messages and causes. |
 
 Debug mode logs record IDs, names, counts, and status details—never prompts or conversation text, except what code printed to the terminal, which `engine-stderr` and `terminal-output` keep as printed. Common credential formats (bearer tokens, JWTs, GitHub tokens, private key blocks, `sk-...` API keys, URL credentials, and key/token/secret/password pairs) are replaced with `[redacted]`, and individual text fields truncate at 2,000 characters. Review the log before sharing it because unusual secret formats can still pass through.
@@ -41,6 +41,7 @@ Each snapshot records:
 - Timestamp, terminal dimensions (`columns x rows`), and total rendered line count
 - Every rendered TUI line, JSON-escaped with ANSI codes and visible widths
 - **All messages in the current session context** as JSONL, **completely unredacted**
+- The most recent 200 records of log and warning output the session kept off the screen (`terminal-output`, `engine-stderr` and `mupdf-diagnostic`), whether or not debug mode is on, each cut to 2,000 characters with common credential formats redacted
 
 <Warning>
 `/debug` and `Shift+Ctrl+D` write all messages in the current session context **completely unredacted**—including prompts, file contents, tool outputs, and any credentials in your conversation—into the same `~/.atomic/agent/atomic-debug.log` file used by debug mode. Atomic never trims or rotates this file. Delete `atomic-debug.log` before reproducing an issue, and review and redact it before sharing.
