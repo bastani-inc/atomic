@@ -168,7 +168,8 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.noPromptTemplates = options.noPromptTemplates ?? inheritanceSnapshot?.noPromptTemplates ?? false;
 		this.noThemes = options.noThemes ?? inheritanceSnapshot?.noThemes ?? false;
 		this.noContextFiles = options.noContextFiles ?? inheritanceSnapshot?.noContextFiles ?? false;
-		this.reportUnreadableContextFiles = options.reportUnreadableContextFiles ?? true;
+		this.reportUnreadableContextFiles =
+			options.reportUnreadableContextFiles ?? inheritanceSnapshot?.reportUnreadableContextFiles ?? true;
 		this.systemPromptSource = options.systemPrompt ?? inheritanceSnapshot?.systemPrompt;
 		this.appendSystemPromptSource =
 			options.appendSystemPrompt !== undefined
@@ -290,6 +291,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 			noPromptTemplates: this.noPromptTemplates,
 			noThemes: this.noThemes,
 			noContextFiles: this.noContextFiles,
+			reportUnreadableContextFiles: this.reportUnreadableContextFiles,
 			...(this.systemPromptSource === undefined ? {} : { systemPrompt: this.systemPromptSource }),
 			...(this.appendSystemPromptSource === undefined
 				? {}

@@ -100,6 +100,11 @@ export interface CreateAgentSessionOptions {
 
 	/** Resource loader. When omitted, DefaultResourceLoader is used. */
 	resourceLoader?: ResourceLoader;
+	/**
+	 * Whether the default resource loader (without `resourceLoader`) warns about each context or system prompt file it
+	 * cannot read (default `true`). A child session follows its parent's loader.
+	 */
+	reportUnreadableContextFiles?: boolean;
 
 	/** Session manager. Default: SessionManager.create(cwd) */
 	sessionManager?: SessionManager;

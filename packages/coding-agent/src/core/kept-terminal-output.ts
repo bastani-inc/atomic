@@ -9,6 +9,18 @@ const RECENT_TEXT_LIMIT = 2_000;
  * past the remembered text cannot be part of a credential in it.
  */
 const CREDENTIAL_MARGIN = 16_384;
+/**
+ * The most of one record that is redacted: a credential that starts in the remembered text, runs past this and is only
+ * recognized by an end further on (a JWT's last part, a URL password's `@`) can show in part.
+ */
+const REDACTED_PREFIX_LIMIT = 1_048_576;
+
+/** Where the run of non-blank characters that ends `text` starts. */
+function trailingRunStart(text: string): number {
+	let start = text.length;
+	while (start > 0 && !" \t\n\r\f\v".includes(text[start - 1]!)) start--;
+	return start;
+}
 
 interface RecentOutput {
 	readonly at: Date;
@@ -21,14 +33,20 @@ const recent: RecentOutput[] = [];
 /**
  * `text` with credentials redacted and cut to {@link RECENT_TEXT_LIMIT} characters, as redacting all of it would show
  * them. Only a prefix is redacted: one that, redacted, still runs {@link CREDENTIAL_MARGIN} past the cut, so a
- * credential the prefix splits lies past the cut. The result is always a copy: a slice of a longer string, or a string
- * redaction left as it was, can keep a much longer string in memory on both runtimes.
+ * credential the prefix splits lies past the cut, and whose last run of non-blank characters starts past the cut, so a
+ * credential recognized only by its end is read to that end. The prefix grows to at most
+ * {@link REDACTED_PREFIX_LIMIT}. The result is always a copy: a slice of a longer string, or a string redaction left as
+ * it was, can keep a much longer string in memory on both runtimes.
  */
 function boundedCopy(text: string): string {
 	let end = RECENT_TEXT_LIMIT + CREDENTIAL_MARGIN;
 	let redacted = redactCredentialShapes(text.slice(0, end));
-	while (end < text.length && redacted.length < RECENT_TEXT_LIMIT + CREDENTIAL_MARGIN) {
-		end *= 2;
+	while (
+		end < text.length &&
+		end < REDACTED_PREFIX_LIMIT &&
+		(redacted.length < RECENT_TEXT_LIMIT + CREDENTIAL_MARGIN || trailingRunStart(redacted) < RECENT_TEXT_LIMIT)
+	) {
+		end = Math.min(end * 2, REDACTED_PREFIX_LIMIT);
 		redacted = redactCredentialShapes(text.slice(0, end));
 	}
 	const cut = redacted.length > RECENT_TEXT_LIMIT ? `${redacted.slice(0, RECENT_TEXT_LIMIT)}…` : redacted;

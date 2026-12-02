@@ -489,6 +489,7 @@ async function constructAgentSession(
 			agentDir,
 			settingsManager,
 			builtinPackagePaths: getBuiltinPackagePaths(options.builtins),
+			reportUnreadableContextFiles: options.reportUnreadableContextFiles,
 		});
 		await resourceLoader.reload();
 		time("resourceLoader.reload");
@@ -1149,6 +1150,9 @@ async function constructAgentSession(
 							workspace,
 							parentUsageSink: reportChildUsage,
 							...(intercomPolicy === undefined ? {} : { parentIntercomPolicy: intercomPolicy }),
+							// An interactive session lists the files it cannot read; its children do not warn about them.
+							reportUnreadableContextFiles:
+								resourceLoader.getInheritanceSnapshot?.().reportUnreadableContextFiles,
 						},
 						child,
 						session.getAllTools().map((tool) => tool.name),

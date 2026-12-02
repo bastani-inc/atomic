@@ -71,6 +71,9 @@ test("shows a record's first 2,000 characters as redacting all of it would, with
 		// Redacting the key shortens the text by 17 KB, which brings what follows it into the first 2,000 characters.
 		`${PRIVATE_KEY} ${Array.from({ length: 600 }, (_, index) => `${index} ${TOKEN}`).join(" ")}`,
 		Array.from({ length: 4_000 }, () => TOKEN).join(" "),
+		// Recognized only once their end is read: a JWT's last part, a URL password's `@`, both 20 KB past the cut.
+		`${"x".repeat(1_990)} eyJ${"a".repeat(20_000)}.${"b".repeat(10)}.${"c".repeat(10)} end`,
+		`${"x".repeat(1_990)} https://user:${"p".repeat(20_000)}@example.com/ end`,
 	];
 	for (const text of texts) {
 		clearKeptOutputForTests();

@@ -122,6 +122,7 @@ export interface DefaultResourceLoaderInheritanceSnapshot {
 	readonly noPromptTemplates?: boolean;
 	readonly noThemes?: boolean;
 	readonly noContextFiles?: boolean;
+	readonly reportUnreadableContextFiles?: boolean;
 	readonly systemPrompt?: string;
 	readonly appendSystemPrompt?: readonly string[];
 	readonly trustedBorrowedProjectLocalSources?: readonly string[];
@@ -147,7 +148,8 @@ export interface DefaultResourceLoaderOptions {
 	noContextFiles?: boolean;
 	/**
 	 * Warn about each context or system prompt file a reload cannot read, as it reads them (the default). Off where
-	 * `getContextDiagnostics` is shown instead, as the interactive resource listing shows it after each reload.
+	 * `getContextDiagnostics` is shown instead, as the interactive resource listing shows it after each reload. A loader
+	 * built from another's inheritance snapshot, such as a subagent's, follows that loader.
 	 */
 	reportUnreadableContextFiles?: boolean;
 	systemPrompt?: string;

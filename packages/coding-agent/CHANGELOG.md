@@ -5,6 +5,7 @@
 ### Added
 
 - RPC `get_state` reports `resourceContextWarnings`: the context and system prompt files the last startup or reload found but could not read ([#6977](https://github.com/bastani-inc/atomic/issues/6977))
+- `DefaultResourceLoader` and `createAgentSession` take `reportUnreadableContextFiles: false`, which keeps unreadable context and system prompt files for `getContextDiagnostics()` instead of warning about them; loaders built from such a loader's inheritance snapshot, and child sessions, follow it ([#6977](https://github.com/bastani-inc/atomic/issues/6977))
 
 ### Changed
 

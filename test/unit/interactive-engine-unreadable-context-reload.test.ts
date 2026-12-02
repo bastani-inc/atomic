@@ -2,14 +2,13 @@ import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "vitest";
+import { test, vi } from "vitest";
 import {
 	bunExecutable,
 	decodeStream,
 	moduleDir,
 	readStreamText,
 	type SpawnedProcess,
-	sleep,
 	spawnProcess,
 } from "../helpers/runtime.js";
 
@@ -19,8 +18,8 @@ const PREFIX = "@@ATOMIC_TEST@@";
 const ENGINE_REPORT_TIMEOUT_MS = 30_000;
 /** Spawns the real CLI, with or without its interactive engine, and reloads it three times. */
 const ENGINE_RELOAD_SCENARIO_TIMEOUT_MS = 120_000;
-/** Lets the host's deferred startup show its resource listing after the engine reports its resources. */
-const STARTUP_LISTING_SETTLE_MS = 500;
+/** How often the chat is read while waiting for the startup listing. */
+const CHAT_POLL_INTERVAL_MS = 100;
 
 interface HarnessReport {
 	type?: string;
@@ -154,7 +153,11 @@ for (const [mode, storage] of [
 			try {
 				await driver.waitFor((report) => report.type === "input_loop_ready");
 				if (storage === undefined) await driver.waitFor((report) => report.type === "engine_resources_ready");
-				await sleep(STARTUP_LISTING_SETTLE_MS);
+				// The host shows its resource listing once its deferred startup has run, which can be after the engine is ready.
+				await vi.waitFor(
+					async () => assert.ok(unreadableNotices(await driver.chat(), agentsFile) >= 1, "listed at startup"),
+					{ timeout: ENGINE_REPORT_TIMEOUT_MS, interval: CHAT_POLL_INTERVAL_MS },
+				);
 				assert.equal(unreadableNotices(await driver.chat(), agentsFile), 1, "listed once at startup");
 				for (const reload of [1, 2]) {
 					await driver.reload();
