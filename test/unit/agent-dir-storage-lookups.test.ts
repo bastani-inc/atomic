@@ -63,6 +63,9 @@ const { coLocatesWorkflowStore, fileIdentity, readClaimFile, resetStorageHomeCac
 let root: string;
 beforeEach(() => {
 	root = makeTempDirectory("storage-lookups-");
+	// An agent directory that becomes the owner of its parent's store records where it is under the home directory.
+	vi.stubEnv("HOME", join(root, "home"));
+	vi.stubEnv("USERPROFILE", join(root, "home"));
 	resetStorageHomeCacheForTests();
 	filesystemWork.transientReadPath = undefined;
 	filesystemWork.fixedVersionDirectory = undefined;

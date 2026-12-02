@@ -34,6 +34,9 @@ beforeEach(() => {
 	])
 		vi.stubEnv(key, "");
 	root = makeTempDirectory("agent-dir-storage-overlap-");
+	// An agent directory that becomes the owner of its parent's store records where it is under the home directory.
+	vi.stubEnv("HOME", join(root, "home"));
+	vi.stubEnv("USERPROFILE", join(root, "home"));
 });
 
 afterEach(() => {

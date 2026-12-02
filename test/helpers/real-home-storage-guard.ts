@@ -11,11 +11,12 @@ const REMEDY =
 	"Give the test its own agent directory: point ATOMIC_CODING_AGENT_DIR at a temporary directory, or pass the store an explicit temporary path";
 
 /** The stable code of each way a test can reach the real home directory's Atomic files. */
-export type RealHomeAccessCode = "real-home-storage-open" | "real-home-settings-read";
+export type RealHomeAccessCode = "real-home-storage-open" | "real-home-settings-read" | "real-home-owners-index-write";
 
 const REAL_HOME_ACCESS_CODES: ReadonlyMap<string | undefined, RealHomeAccessCode> = new Map([
 	["RealHomeStorageOpenError", "real-home-storage-open"],
 	["RealHomeSettingsReadError", "real-home-settings-read"],
+	["RealHomeOwnersIndexWriteError", "real-home-owners-index-write"],
 ]);
 
 /** A test reached a file of the user's own Atomic installation under the real home directory, and a guard refused it. */

@@ -240,6 +240,9 @@ beforeEach(() => {
 	fsFaults.recordedReads.length = 0;
 	fsFaults.recordedWriteAttempts.length = 0;
 	root = makeTempDirectory("storage-read-only-");
+	// An agent directory that becomes the owner of its parent's store records where it is under the home directory.
+	vi.stubEnv("HOME", join(root, "home"));
+	vi.stubEnv("USERPROFILE", join(root, "home"));
 	resetStorageHomeCacheForTests();
 	for (const name of [
 		"ATOMIC_STORAGE",
@@ -1134,6 +1137,7 @@ test("existing parent claims are never rewritten on upgrade or read-only parents
 		"homeIdentity",
 		"identity",
 		"legacyTargets",
+		"ownerId",
 		"path",
 		"relativePath",
 	]);

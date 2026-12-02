@@ -26,6 +26,9 @@ const { resetStorageHomeCacheForTests, storageHomeDir } = await import(
 let root: string;
 beforeEach(() => {
 	root = makeTempDirectory("storage-scan-");
+	// An agent directory that becomes the owner of its parent's store records where it is under the home directory.
+	vi.stubEnv("HOME", join(root, "home"));
+	vi.stubEnv("USERPROFILE", join(root, "home"));
 	resetStorageHomeCacheForTests();
 	for (const name of [
 		"ATOMIC_STORAGE",
