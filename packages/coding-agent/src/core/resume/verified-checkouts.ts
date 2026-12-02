@@ -12,7 +12,7 @@ import type { BigIntStats } from "node:fs";
 import { copyFile, lstat, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { VERSION } from "../../config.ts";
+import { VERSION } from "../../config.js";
 import { gitEnvironment, runGit } from "../worktree-snapshot/git.ts";
 import { SNAPSHOT_IGNORE_FILE } from "../worktree-snapshot/policy.ts";
 import { LFS_PENDING_FILE } from "../worktree-snapshot/restore.ts";
