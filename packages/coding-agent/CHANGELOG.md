@@ -2,6 +2,54 @@
 
 ## [Unreleased]
 
+## [0.10.27-alpha.1] - 2026-12-02
+
+Atomic keeps log output out of the chat, finds its storage without freezing or searching large directories, resumes faster, keeps MCP tools active, and makes invalid tool calls name every problem.
+
+**Tool calls**
+
+- **Invalid calls name every problem.** A malformed wait on `bash`, `powershell`, `read`, `search` or `subagent` fails with one error that names the missing `id`, each field to remove and a bad `budgetMs`, and tool argument validation names each field a schema does not allow, so models stop repeating the same invalid call ([#6973](https://github.com/bastani-inc/atomic/pull/6973), [#6971](https://github.com/bastani-inc/atomic/issues/6971))
+- **Clearer guidance for Intercom, `kill`, `todo` and web search.** `intercom` rejects a top-level `budgetMs` or `timeout` on an `ask` and names a missing `to` or `message`, `kill` sends a subagent's ID to `subagent({ action: "quit", id })`, `todo` names the action and ID form, and `web_search` uses `query` when `queries` is empty ([#6973](https://github.com/bastani-inc/atomic/pull/6973), [#6971](https://github.com/bastani-inc/atomic/issues/6971))
+- **Long question headers are shortened.** `ask_user_question` shortens a `header` over 16 characters with "…" instead of rejecting the call ([#6973](https://github.com/bastani-inc/atomic/pull/6973), [#6971](https://github.com/bastani-inc/atomic/issues/6971))
+
+**Subagents**
+
+- **Collapsed status stays short.** A collapsed `subagent` status shows the first three rows of a long task and the expand key; expanding it still shows everything ([#6973](https://github.com/bastani-inc/atomic/pull/6973), [#6972](https://github.com/bastani-inc/atomic/issues/6972))
+
+**Storage**
+
+- **No freezes while Atomic finds its storage.** The first prompt of a new session, adding or binding a worktree, and opening a shared clone no longer stop keystrokes, rendering and streaming while Atomic looks for its store in a large directory such as `/tmp` ([#6978](https://github.com/bastani-inc/atomic/pull/6978), [#6981](https://github.com/bastani-inc/atomic/pull/6981), [#6974](https://github.com/bastani-inc/atomic/issues/6974), [#6975](https://github.com/bastani-inc/atomic/issues/6975))
+- **Bounded searches that are remembered.** Searching a large directory for the profile that uses its store stops after 50,000 entries or 1 second, and a claim records when its profile is gone or the search stopped, so later starts skip it: creating a session beside 150,000 entries takes about 0.2 s instead of 3 s, and 0.03 s from the second start ([#6984](https://github.com/bastani-inc/atomic/pull/6984), [#6992](https://github.com/bastani-inc/atomic/pull/6992), [#6975](https://github.com/bastani-inc/atomic/issues/6975))
+- **Moved profiles find their store at once.** A profile that uses its directory's store and was moved or renamed within it finds the store by its owner ID, through an index in `~/.atomic/agent/storage-owners`, however many entries the directory has; a copy gets an ID of its own ([#6991](https://github.com/bastani-inc/atomic/pull/6991), [#6975](https://github.com/bastani-inc/atomic/issues/6975))
+- **No takeover of shared directories.** A profile no longer takes over the store of a directory other users share, such as `/tmp`, or of one with more than 50,000 entries; it keeps its own, and an existing claim is still honored ([#6993](https://github.com/bastani-inc/atomic/pull/6993), [#6975](https://github.com/bastani-inc/atomic/issues/6975))
+
+**Resume**
+
+- **Faster resumes of sessions with several checkouts.** Resuming compares all of a session's checkouts with their snapshots at once, at most four at a time, in both the terminal and its engine ([#6987](https://github.com/bastani-inc/atomic/pull/6987))
+- **Warm resumes skip unchanged checkouts.** Resuming again on the same machine reuses the last comparison of a checkout that has not changed since, also in the interactive resume's engine, fork-context subagents and `/resume`: with four 50,000-file checkouts, a warm resume prepares in about 145 ms instead of about 350 ms, and an interactive one is ready about 0.4 s sooner. Windows compares as before ([#6994](https://github.com/bastani-inc/atomic/pull/6994))
+- **Faster `/tree` on long resumed sessions.** `/tree` reads the outline 1,024 entries at a time, about 49 reads instead of 780 for 50,000 entries ([#6988](https://github.com/bastani-inc/atomic/pull/6988))
+
+**Intercom**
+
+- **First launch survives a slow-starting broker.** A session's first Intercom use, such as its first `subagent` launch, waits up to `brokerStartupTimeoutMs` for a broker that is still starting instead of failing with `broker-routing-timeout` or `Connection timeout` ([#6982](https://github.com/bastani-inc/atomic/pull/6982), [#6980](https://github.com/bastani-inc/atomic/issues/6980))
+- **Esc ends waits.** Esc on an `intercom`, `contact_supervisor` or `subagent` call that waits for the broker ends it at once, and a session that ends stops connecting and leaves nothing behind ([#6982](https://github.com/bastani-inc/atomic/pull/6982), [#6980](https://github.com/bastani-inc/atomic/issues/6980))
+
+**Chat**
+
+- **Log and warning output stays out of the chat.** What Atomic, extensions and the background worker print to the console, stdout or stderr while the TUI is on screen no longer lands in the chat or the editor; `/debug` keeps the recent records, and warnings you can act on, such as configuration errors or a debug log that cannot be written, are shown once in the chat, labelled and without control characters ([#6979](https://github.com/bastani-inc/atomic/pull/6979), [#6977](https://github.com/bastani-inc/atomic/issues/6977))
+- **Unreadable context files are listed.** An `AGENTS.md`, `CLAUDE.md`, `SYSTEM.md` or `APPEND_SYSTEM.md` that cannot be read is listed under `[Context warnings]` at startup and after each `/reload` ([#6979](https://github.com/bastani-inc/atomic/pull/6979), [#6977](https://github.com/bastani-inc/atomic/issues/6977))
+- **Native panics are held.** Panic messages from Atomic's native module are kept off the screen while the TUI owns the terminal ([#6983](https://github.com/bastani-inc/atomic/pull/6983), [#6977](https://github.com/bastani-inc/atomic/issues/6977))
+
+**MCP**
+
+- **Tools stay active when a server registers again.** An MCP server an extension registers again under the same name keeps its tools' activation, even mid-run, and tools come back as they were after `/mcp` disable and enable or a reconnect ([#6986](https://github.com/bastani-inc/atomic/pull/6986), [#6985](https://github.com/bastani-inc/atomic/issues/6985))
+- **Header credentials rotate per request.** `${VAR}` header values are read again for every request, and a `401` refreshes them once and retries ([#6986](https://github.com/bastani-inc/atomic/pull/6986), [#6985](https://github.com/bastani-inc/atomic/issues/6985))
+- **Tools you turned off stay off after a resume.** Also when they register late, such as a background MCP server's tools ([#6986](https://github.com/bastani-inc/atomic/pull/6986), [#6989](https://github.com/bastani-inc/atomic/issues/6989))
+
+**SDK**
+
+- **Build hosts that keep output off the screen.** `@bastani/atomic-tui` adds `TUI.isRunning` and `onRunningChange()`, `@bastani/atomic-natives` adds `setPanicOutput()` and `takePanicMessages()`, `createAgentSession` takes `reportUnreadableContextFiles`, and RPC `get_state` reports `resourceContextWarnings` ([#6979](https://github.com/bastani-inc/atomic/pull/6979), [#6983](https://github.com/bastani-inc/atomic/pull/6983), [#6977](https://github.com/bastani-inc/atomic/issues/6977))
+
 ### Added
 
 - RPC `get_state` reports `resourceContextWarnings`: the context and system prompt files the last startup or reload found but could not read ([#6977](https://github.com/bastani-inc/atomic/issues/6977))

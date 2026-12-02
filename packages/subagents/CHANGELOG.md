@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.10.27-alpha.1] - 2026-12-02
+
 ### Fixed
 
 - Pressing Esc on a `subagent` launch that is waiting for its children's Intercom authorization, as when the broker is still starting, now ends the launch at once, and no child is authorized or started. Before, the launch waited until the session had connected to the broker, which can take up to `brokerStartupTimeoutMs` for the routing check and again for registration ([#6980](https://github.com/bastani-inc/atomic/issues/6980))

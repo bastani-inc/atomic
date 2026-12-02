@@ -4,6 +4,8 @@ All notable changes to Atomic's Intercom extension, `@bastani/intercom`, are doc
 
 ## [Unreleased]
 
+## [0.10.27-alpha.1] - 2026-12-02
+
 ### Fixed
 
 - A session's first Intercom use, such as its first `subagent` launch, no longer fails with `broker-routing-timeout`, or with `Connection timeout` as it registers, when the broker is still starting on a busy machine, as when many sessions or microVMs start at once on one host. A broker accepts connections before it has finished starting, and can then take several seconds to report its routing state and to accept the session's registration. A session now waits for each as long as it waits for a broker to start, `brokerStartupTimeoutMs` (30 seconds by default), instead of 5 seconds for the routing state and 10 for the registration, and never less than those. A broker that stays connected without answering still fails with the same error once that time is up: `broker-routing-timeout` with its hint, or `Connection timeout`. `brokerStartupTimeoutMs` now goes up to 2147483647, the longest delay a timer can wait; a larger value is rejected like any other invalid value, and Intercom keeps its defaults ([#6980](https://github.com/bastani-inc/atomic/issues/6980))
