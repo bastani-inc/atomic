@@ -5,6 +5,7 @@
 ### Fixed
 
 - `subagent({ action: "wait" })` without an `id`, or with other fields such as a `wait` object, now fails with one error that names the missing `id` and each field to remove, instead of reporting an unknown task or silently ignoring the budget. The `id` description says which actions require it, and a call with no mode says to pass `action` with `id` to observe or control a child ([#6971](https://github.com/bastani-inc/atomic/issues/6971))
+- A collapsed `subagent` status result now shows the first three rows of a long task and the expand key, instead of the whole task; expanding it still shows everything ([#6972](https://github.com/bastani-inc/atomic/issues/6972))
 
 ## [0.10.25] - 2026-12-01
 
