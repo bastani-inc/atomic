@@ -7,6 +7,7 @@ import {
 	renameSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
@@ -266,6 +267,7 @@ test.each(DRIVERS)(
 		vi.spyOn(Date, "now").mockImplementation(() => now);
 		const { parent, claim, agent } = parentClaimedByGoneOwner();
 		const stale = JSON.parse(readFileSync(claim, "utf8")) as object;
+		const { birthtimeNs } = statSync(claim, { bigint: true });
 		fileSystem.extraEntries.set(parent, 50_001);
 
 		assert.equal(await LOOKUPS[driver](agent), ownStore(agent));
@@ -273,7 +275,12 @@ test.each(DRIVERS)(
 			searchStopped: { claim: string };
 		};
 		assert.deepEqual(said, stale);
-		assert.deepEqual(searchStopped, { parent: identityOf(parent), claim: searchStopped.claim, at: now });
+		assert.deepEqual(searchStopped, {
+			parent: identityOf(parent),
+			claim: searchStopped.claim,
+			at: now,
+			...(birthtimeNs > 0n ? { claimBirthtimeNs: String(birthtimeNs) } : {}),
+		});
 
 		// Later starts that day, also after the parent gained an entry.
 		now += 23 * HOUR_MS;
@@ -493,4 +500,42 @@ test("an owner that left its parent for another is no longer the owner of the pa
 
 	assert.equal(defaultSessionDatabasePath(sibling), ownStore(sibling));
 	assert.notEqual((JSON.parse(readFileSync(claim, "utf8")) as { ownerMissing?: object }).ownerMissing, undefined);
+});
+
+test("a process still running a day later warns again when the search for the claim's owner stops again then (#6975)", () => {
+	const warnings = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+	let now = Date.parse("2026-12-02T08:00:00.000Z");
+	vi.spyOn(Date, "now").mockImplementation(() => now);
+	const { parent, claim, agent } = parentClaimedByGoneOwner();
+	fileSystem.extraEntries.set(parent, 50_001);
+
+	assert.equal(defaultSessionDatabasePath(agent), ownStore(agent));
+	now += 24 * HOUR_MS;
+	// The same process, a day later, for an agent directory it has not looked up yet.
+	assert.equal(defaultSessionDatabasePath(join(parent, "one")), ownStore(join(parent, "one")));
+	resetStorageHomeCacheForTests();
+	assert.equal(defaultSessionDatabasePath(join(parent, "two")), ownStore(join(parent, "two")));
+
+	assert.deepEqual(
+		warnings.mock.calls.map(([message]) => message),
+		[searchStoppedWarning(parent, claim), searchStoppedWarning(parent, claim)],
+	);
+});
+
+test("the warning that the search for a claim's owner stopped is shown once a day for a directory, whichever path names it (#6975)", () => {
+	const warnings = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+	const { parent, agent } = parentClaimedByGoneOwner();
+	const alias = resolve(root, "alias");
+	symlinkSync(parent, alias, "junction");
+	// Read-only, so every start searches again.
+	for (const path of [parent, alias]) {
+		fileSystem.readOnly.add(path);
+		fileSystem.extraEntries.set(path, 50_001);
+	}
+
+	assert.equal(defaultSessionDatabasePath(agent), ownStore(agent));
+	resetStorageHomeCacheForTests();
+	assert.equal(defaultSessionDatabasePath(join(alias, "agent")), ownStore(join(alias, "agent")));
+	assert.equal(listingsOf(alias), 1);
+	assert.equal(warnings.mock.calls.length, 1);
 });

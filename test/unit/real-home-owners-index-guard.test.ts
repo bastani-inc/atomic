@@ -43,6 +43,13 @@ describe("once a home's owners index is protected", () => {
 		guard.assertNoViolations();
 	});
 
+	test("refuses writing the notices beside it", () => {
+		const notices = join(scratch, "home", ".atomic", "agent", "storage-notices");
+		installRealHomeOwnersIndexGuard([notices]);
+		assert.throws(() => writeFileSync(join(notices, "key"), "1"), RealHomeOwnersIndexWriteError);
+		assert.throws(() => guard.assertNoViolations(), RealHomeOwnersIndexWriteError);
+	});
+
 	test("leaves writes elsewhere under the home directory working", () => {
 		const agent = join(scratch, "home", ".atomic", "agent");
 		mkdirSync(agent, { recursive: true });
