@@ -115,6 +115,7 @@ import { MemorySessionStore } from "./storage/session/memory-session-store.js";
 import type { SessionStore } from "./storage/session/types.js";
 import { setUsageObservationStore, usageObservationStore } from "./storage/session/usage-observations.js";
 import { migrateDecisionModelSettings } from "./structured-output/resolver.js";
+import { prepareSessionMemoryGuideline } from "./system-prompt.ts";
 import { createChildCommandTaskOwner } from "./tasks/child-command-owner.js";
 import { time } from "./timings.ts";
 import { isToolDeclarationHidden } from "./tool-loadout.js";
@@ -477,6 +478,7 @@ async function constructAgentSession(
 			acquisition.releaseClaim = await acquireLiveSessionClaim(id, { agentDir });
 		sessionManager = await SessionManager.create(store, cwd, { id });
 	}
+	void prepareSessionMemoryGuideline();
 	setUsageObservationStore(modelRuntime, usageObservationStore(sessionManager.getSessionStore()));
 
 	if (workspace !== undefined && persistInitialState) await recordSessionWorkspace(sessionManager, workspace);

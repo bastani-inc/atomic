@@ -10,6 +10,7 @@ import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import { prepareSessionMemoryGuideline } from "../src/core/system-prompt.ts";
 import { createTestResourceLoader } from "./utilities.ts";
 
 vi.mock("../src/core/compaction/index.js", async (importOriginal) => ({
@@ -28,6 +29,9 @@ describe("AgentSession overflow auto-compaction continuation", () => {
 	beforeEach(async () => {
 		tempDir = join(tmpdir(), `pi-overflow-continuation-${Date.now()}`);
 		mkdirSync(tempDir, { recursive: true });
+		// The first prompt waits for the file system to find where sessions are stored (#6974), which a faked clock cannot
+		// advance; find it before faking the clock.
+		await prepareSessionMemoryGuideline();
 		vi.useFakeTimers();
 
 		const model = getFixtureModel("anthropic", "claude-sonnet-4-5")!;

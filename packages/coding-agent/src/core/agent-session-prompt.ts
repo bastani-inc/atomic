@@ -55,6 +55,7 @@ import {
 } from "./session-lifecycle-work.ts";
 import { expandSkillCommand, getSkillCatalog } from "./skill-catalog.ts";
 import { parseSlashCommand } from "./slash-commands.js";
+import { prepareSessionMemoryGuideline } from "./system-prompt.ts";
 import { ToolDetachmentError } from "./tool-detachment-errors.ts";
 import { holdToolAbortGraceWhenObserved } from "./tools/tool-abort-grace.ts";
 import { noteUserMessageOrigin } from "./user-message-origin.js";
@@ -641,6 +642,8 @@ async function promptInternal(this: AgentSession, text: string, options?: Prompt
 			await this._checkCompaction(lastAssistant, false);
 			assertCurrent();
 		}
+		await prepareSessionMemoryGuideline();
+		assertCurrent();
 
 		// Emit before_agent_start before normalizing images so extension-driven model
 		// selection determines the resize profile used for the request and history.
