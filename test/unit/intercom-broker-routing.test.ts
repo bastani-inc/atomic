@@ -132,6 +132,7 @@ test("the routing question is a broker_status request on the agent directory's s
 			"broker_status",
 			"broker_status",
 			BROKER_READY_TIMEOUT_MS,
+			undefined,
 		],
 	]);
 });

@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
-import { type ExtensionContext, isIntercomRoutingTimeoutError } from "@bastani/atomic";
+import {
+	type ExtensionContext,
+	isIntercomRoutingTimeoutError,
+	isIntercomRoutingUnavailableError,
+} from "@bastani/atomic";
 import { afterEach, beforeEach, test, vi } from "vitest";
 import { createEventBus } from "../../packages/coding-agent/src/core/event-bus.js";
 import { queryBrokerRouting } from "../../packages/intercom/broker/broker-routing.js";
@@ -14,7 +18,7 @@ import { replaceEnvironmentVariable, temporaryAgentDir } from "../helpers/tempor
 /**
  * #6980: on a loaded host a broker accepts connections while it is still starting, and answers its routing state and
  * then the session's registration late. The first subagent launch connects the session, so the launch waits for each
- * answer as long as a start may take.
+ * answer as long as a start may take; a session that ends stops that connect at once, wherever it is.
  *
  * Each test has an agent directory of its own, so its own broker socket and Intercom config, and loads the extension
  * afresh. Its session is ended after it, and no connect may start after that: a test that fails part way leaves
@@ -31,17 +35,31 @@ const STARTING_BROKER_REGISTRATION_MS = 18_000;
 const CONFIGURED_STARTUP_TIMEOUT_MS = 12_000;
 /** Past the longest reconnect backoff step (30 s): an ended session that still reconnected would have started by then. */
 const ENDED_SESSION_QUIET_MS = 60_000;
+/**
+ * Real time allowed for work that needs only socket and file I/O while the fake clock stands still. It ends a wait
+ * that never settles, so such a test fails rather than hangs; work that settles takes milliseconds.
+ */
+const REAL_IO_BOUND_MS = 5_000;
 const AUTHORIZATION = { capability: "capability-1", supervisorSessionId: "supervisor-1", childName: "worker" };
 
-/** A broker frame this fake answers: when held, each one waits for `answer` of its kind. */
+/** A broker frame this fake knows. */
 type Answered = "broker_status" | "register";
+/** What the fake does with a request of a kind: answer it, hold it until `answer`, or close its connection. */
+type Behaviour = "answer" | "hold" | "close";
 
 interface FakeBroker {
 	readonly requests: Record<Answered, number>;
+	/** Connections and frames that arrived after `markSessionEnded`. */
+	readonly afterEnd: { connections: number; frames: number };
 	/** Settles once a request of the kind has arrived. */
 	requested(kind: Answered): Promise<void>;
-	/** Answers every request of the kind received so far, and every later one at once. */
+	/** Answers every request of the kind held so far, and every later one at once. */
 	answer(kind: Answered): void;
+	/** Closes every connection it has, still listening. */
+	closeConnections(): void;
+	/** How many connections are open to it. */
+	openConnections(): number;
+	markSessionEnded(): void;
 }
 
 /** What one test loaded: the extension and the modules it uses, fresh for the test's own agent directory. */
@@ -123,24 +141,34 @@ function reply(kind: Answered, message: { [key: string]: JsonWireValue }): { [ke
 	};
 }
 
-/** A broker on this test's socket that holds the kinds of request in `held` until the test answers them. */
-async function startFakeBroker(held: readonly Answered[]): Promise<FakeBroker> {
+/** A broker on this test's socket that answers each kind of request as `behaviour` says (by default at once). */
+async function startFakeBroker(behaviour: Partial<Record<Answered, Behaviour>> = {}): Promise<FakeBroker> {
 	const sockets = new Set<net.Socket>();
 	const waiting: Record<Answered, Array<() => void>> = { broker_status: [], register: [] };
 	const arrived: Record<Answered, PromiseWithResolvers<void>> = {
 		broker_status: Promise.withResolvers<void>(),
 		register: Promise.withResolvers<void>(),
 	};
-	const holding = new Set<Answered>(held);
+	const behaviours = new Map<Answered, Behaviour>(Object.entries(behaviour) as Array<[Answered, Behaviour]>);
+	let sessionEnded = false;
 	const broker: FakeBroker = {
 		requests: { broker_status: 0, register: 0 },
+		afterEnd: { connections: 0, frames: 0 },
 		requested: (kind) => arrived[kind].promise,
 		answer(kind) {
-			holding.delete(kind);
+			behaviours.delete(kind);
 			for (const send of waiting[kind].splice(0)) send();
+		},
+		closeConnections() {
+			for (const socket of sockets) socket.destroy();
+		},
+		openConnections: () => sockets.size,
+		markSessionEnded() {
+			sessionEnded = true;
 		},
 	};
 	const server = net.createServer((socket) => {
+		if (sessionEnded) broker.afterEnd.connections += 1;
 		sockets.add(socket);
 		socket.on("error", () => {});
 		socket.on("close", () => sockets.delete(socket));
@@ -148,6 +176,7 @@ async function startFakeBroker(held: readonly Answered[]): Promise<FakeBroker> {
 			"data",
 			createMessageReader(
 				(message) => {
+					if (sessionEnded) broker.afterEnd.frames += 1;
 					if (typeof message !== "object" || message === null || Array.isArray(message)) return;
 					const kind: Answered | undefined =
 						message.type === "broker_status"
@@ -158,7 +187,9 @@ async function startFakeBroker(held: readonly Answered[]): Promise<FakeBroker> {
 					if (kind === undefined) return;
 					broker.requests[kind] += 1;
 					const send = () => writeMessage(socket, reply(kind, message));
-					if (holding.has(kind)) waiting[kind].push(send);
+					const how = behaviours.get(kind) ?? "answer";
+					if (how === "close") socket.destroy();
+					else if (how === "hold") waiting[kind].push(send);
 					else send();
 					arrived[kind].resolve();
 				},
@@ -176,8 +207,17 @@ async function startFakeBroker(held: readonly Answered[]): Promise<FakeBroker> {
 	return broker;
 }
 
-/** An interactive session with the Intercom extension loaded; a subagent launch asks it through the session's events. */
-async function startSession(): Promise<{ launchSubagent: (childName: string) => () => Outcome }> {
+interface Session {
+	/** A subagent launch: it asks the session to authorize the child, which connects the session first. */
+	launchSubagent(childName: string): () => Outcome;
+	/** The session ends: its runtime is cleaned up, as on `session_shutdown`. */
+	end(): Promise<void>;
+	/** The session begins to quit or reload: its lifetime signal aborts before its shutdown handlers run. */
+	quitBegins(): void;
+}
+
+/** An interactive session with the Intercom extension loaded. */
+async function startSession(): Promise<Session> {
 	const handlers = new Map<string, Array<(event: never, ctx: ExtensionContext) => unknown>>();
 	const events = createEventBus();
 	const pi = {
@@ -198,25 +238,29 @@ async function startSession(): Promise<{ launchSubagent: (childName: string) => 
 			connectAttempts += 1;
 		},
 	});
+	const lifetime = new AbortController();
 	const ctx = {
 		hasUI: true,
 		cwd: process.cwd(),
 		isIdle: () => true,
 		ui: { notify() {}, setStatus() {} },
 		sessionManager: { getSessionId: () => "launching-session", getBranch: () => [], getEntries: () => [] },
+		sessionSignal: lifetime.signal,
 	} as unknown as ExtensionContext;
 	for (const handler of handlers.get("session_start") ?? []) await handler({ reason: "startup" } as never, ctx);
 	const launches: Array<() => Outcome> = [];
 	let attemptsAtEnd = 0;
+	const end = async (): Promise<void> => {
+		lifetime.abort();
+		for (const handler of handlers.get("session_shutdown") ?? [])
+			await handler({ type: "session_shutdown", reason: "quit" } as never, ctx);
+		attemptsAtEnd = connectAttempts;
+	};
 	sessions.push({
-		async end() {
-			for (const handler of handlers.get("session_shutdown") ?? [])
-				await handler({ type: "session_shutdown", reason: "quit" } as never, ctx);
-			attemptsAtEnd = connectAttempts;
-		},
+		end,
 		// Once its launches have settled, an ended session starts no connect again, however long the clock runs.
 		async quiet() {
-			for (const launch of launches) await untilSettled(launch);
+			for (const launch of launches) assert.equal((await settledByRealIo(launch)).settled, true, "a launch hung");
 			await vi.advanceTimersByTimeAsync(ENDED_SESSION_QUIET_MS);
 			await realTurn();
 			assert.equal(connectAttempts, attemptsAtEnd, "an ended session started another connect");
@@ -228,6 +272,8 @@ async function startSession(): Promise<{ launchSubagent: (childName: string) => 
 			launches.push(launch);
 			return launch;
 		},
+		end,
+		quitBegins: () => lifetime.abort(),
 	};
 }
 
@@ -255,9 +301,17 @@ function realTurn(): Promise<void> {
 	return new Promise((resolve) => setImmediate(resolve));
 }
 
-async function untilSettled(outcome: () => Outcome): Promise<Outcome> {
-	while (!outcome().settled) await realTurn();
+/** The outcome once it settles on real I/O alone, the fake clock standing still; unsettled after `REAL_IO_BOUND_MS`. */
+async function settledByRealIo(outcome: () => Outcome): Promise<Outcome> {
+	const started = performance.now();
+	while (!outcome().settled && performance.now() - started < REAL_IO_BOUND_MS) await realTurn();
 	return outcome();
+}
+
+async function untilTrue(condition: () => boolean, message = "the condition never held"): Promise<void> {
+	const started = performance.now();
+	while (!condition() && performance.now() - started < REAL_IO_BOUND_MS) await realTurn();
+	assert.ok(condition(), message);
 }
 
 function failure(outcome: Outcome): unknown {
@@ -277,11 +331,11 @@ async function passBound(launch: () => Outcome, boundMs: number): Promise<Outcom
 	await realTurn();
 	assert.deepEqual(launch(), { settled: false });
 	await vi.advanceTimersByTimeAsync(1);
-	return untilSettled(launch);
+	return settledByRealIo(launch);
 }
 
 test("the first subagent launch waits for a starting broker that answers its routing state after 5 s (#6980)", async () => {
-	const broker = await startFakeBroker(["broker_status"]);
+	const broker = await startFakeBroker({ broker_status: "hold" });
 	const session = await startSession();
 
 	const launch = session.launchSubagent("worker");
@@ -291,13 +345,13 @@ test("the first subagent launch waits for a starting broker that answers its rou
 	assert.deepEqual(launch(), { settled: false });
 	broker.answer("broker_status");
 
-	assert.deepEqual(await untilSettled(launch), { settled: true, value: AUTHORIZATION });
+	assert.deepEqual(await settledByRealIo(launch), { settled: true, value: AUTHORIZATION });
 	assert.deepEqual(broker.requests, { broker_status: 1, register: 1 });
 	assert.equal(vi.mocked(loaded.spawnBrokerIfNeeded).mock.calls.length, 1);
 });
 
 test("the first subagent launch waits for a broker still busy starting for more than 10 s after its routing answer (#6980)", async () => {
-	const broker = await startFakeBroker(["register"]);
+	const broker = await startFakeBroker({ register: "hold" });
 	const session = await startSession();
 
 	const launch = session.launchSubagent("worker");
@@ -307,14 +361,14 @@ test("the first subagent launch waits for a broker still busy starting for more 
 	assert.deepEqual(launch(), { settled: false });
 	broker.answer("register");
 
-	assert.deepEqual(await untilSettled(launch), { settled: true, value: AUTHORIZATION });
+	assert.deepEqual(await settledByRealIo(launch), { settled: true, value: AUTHORIZATION });
 	assert.deepEqual(broker.requests, { broker_status: 1, register: 1 });
 	assert.equal(vi.mocked(loaded.spawnBrokerIfNeeded).mock.calls.length, 1);
 });
 
 test("a broker that never answers its routing state fails the launch with broker-routing-timeout at the configured start-up bound (#6980)", async () => {
 	writeConfig({ brokerStartupTimeoutMs: CONFIGURED_STARTUP_TIMEOUT_MS });
-	const broker = await startFakeBroker(["broker_status"]);
+	const broker = await startFakeBroker({ broker_status: "hold" });
 	const session = await startSession();
 
 	const launch = session.launchSubagent("worker");
@@ -340,7 +394,7 @@ test.each([
 	"a broker that never answers the registration fails the launch with the connection timeout at $boundMs ms for a $brokerStartupTimeoutMs ms start-up budget (#6980)",
 	async ({ brokerStartupTimeoutMs, boundMs }) => {
 		writeConfig({ brokerStartupTimeoutMs });
-		const broker = await startFakeBroker(["register"]);
+		const broker = await startFakeBroker({ register: "hold" });
 		const session = await startSession();
 
 		const launch = session.launchSubagent("worker");
@@ -355,19 +409,88 @@ test.each([
 );
 
 test("a ready broker answers the launch's routing check and registration at once, one request each (#6980)", async () => {
-	const broker = await startFakeBroker([]);
+	const broker = await startFakeBroker();
 	const session = await startSession();
 
-	assert.deepEqual(await untilSettled(session.launchSubagent("worker")), { settled: true, value: AUTHORIZATION });
+	assert.deepEqual(await settledByRealIo(session.launchSubagent("worker")), { settled: true, value: AUTHORIZATION });
 	assert.deepEqual(broker.requests, { broker_status: 1, register: 1 });
 	assert.equal(vi.mocked(loaded.spawnBrokerIfNeeded).mock.calls.length, 1);
 });
 
 test("a start-up budget below 5 s still gives the routing answer a control request's 5 s (#6980)", async () => {
-	const broker = await startFakeBroker(["broker_status"]);
+	const broker = await startFakeBroker({ broker_status: "hold" });
 
 	const query = track(queryBrokerRouting(loaded.agentDir, 1_000));
 	await broker.requested("broker_status");
 
 	assert.equal(routingTimeout(await passBound(query, 5_000)).timeoutMs, 5_000);
 });
+
+test("a broker that closes the routing request mid-wait ends the wait at once, and the launch registers on this machine only (#6980)", async () => {
+	const broker = await startFakeBroker({ broker_status: "hold" });
+	const session = await startSession();
+
+	const launch = session.launchSubagent("worker");
+	await broker.requested("broker_status");
+	broker.closeConnections();
+
+	assert.deepEqual(await settledByRealIo(launch), { settled: true, value: AUTHORIZATION });
+	assert.deepEqual(broker.requests, { broker_status: 1, register: 1 });
+});
+
+test("a broker that closes the registration mid-wait ends the launch at once with broker-routing-unavailable (#6980)", async () => {
+	const broker = await startFakeBroker({ register: "hold" });
+	const session = await startSession();
+
+	const launch = session.launchSubagent("worker");
+	await broker.requested("register");
+	broker.closeConnections();
+
+	const error = failure(await settledByRealIo(launch));
+	assert.ok(isIntercomRoutingUnavailableError(error), String(error));
+	assert.deepEqual([error.reason, error.phase], ["unsupported", "register"]);
+	assert.deepEqual(broker.requests, { broker_status: 1, register: 1 });
+});
+
+const CONNECT_PHASES = ["socket", "status", "register", "backoff"] as const;
+const SESSION_ENDINGS = ["shuts down", "begins to quit"] as const;
+
+test.each(CONNECT_PHASES.flatMap((phase) => SESSION_ENDINGS.map((ending) => ({ phase, ending }))))(
+	"a session that $ending while connecting, in the $phase phase, sends the broker nothing more and leaves no timers (#6980)",
+	async ({ phase, ending }) => {
+		const broker = await startFakeBroker(
+			phase === "status"
+				? { broker_status: "hold" }
+				: phase === "register"
+					? { register: "hold" }
+					: phase === "backoff"
+						? { register: "close" }
+						: {},
+		);
+		const socketAnswers = Promise.withResolvers<undefined>();
+		if (phase === "socket") vi.mocked(loaded.spawnBrokerIfNeeded).mockImplementationOnce(() => socketAnswers.promise);
+		const session = await startSession();
+
+		const launch = session.launchSubagent("worker");
+		if (phase === "socket") await untilTrue(() => vi.mocked(loaded.spawnBrokerIfNeeded).mock.calls.length === 1);
+		if (phase === "status") await broker.requested("broker_status");
+		if (phase === "register") await broker.requested("register");
+		// The registration failed, and the session waits out its reconnect backoff.
+		if (phase === "backoff") assert.equal((await settledByRealIo(launch)).settled, true);
+
+		broker.markSessionEnded();
+		const ended = ending === "shuts down" ? session.end() : Promise.resolve(session.quitBegins());
+		// The broker answers on its socket just as the session ends; the session's cleanup waits for that start.
+		if (phase === "socket") socketAnswers.resolve(undefined);
+		await ended;
+
+		assert.ok(failure(await settledByRealIo(launch)), "the launch ended without the clock moving");
+		await vi.advanceTimersByTimeAsync(ENDED_SESSION_QUIET_MS);
+		await realTurn();
+		if (ending === "begins to quit") await session.end();
+
+		assert.deepEqual(broker.afterEnd, { connections: 0, frames: 0 });
+		assert.equal(vi.getTimerCount(), 0, "a timer outlived the session");
+		await untilTrue(() => broker.openConnections() === 0, "a connection outlived the session");
+	},
+);

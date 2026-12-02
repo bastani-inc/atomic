@@ -644,6 +644,8 @@ export async function spawnBrokerIfNeeded(
 ): Promise<void> {
   signal?.throwIfAborted();
   await ensurePrivateDirectoryAsync(getIntercomDirPath());
+  // #6980: a session that ended meanwhile does not even probe the broker's socket.
+  signal?.throwIfAborted();
 
   if (await isBrokerRunning()) {
     return;
@@ -1556,7 +1558,8 @@ export async function upgradeBroker(
   };
   try {
     const socketPath = await getBrokerSocketPathAsync();
-    const answer = await controlRequest(socketPath, "broker_status", "broker_status", BROKER_CONTROL_TIMEOUT_MS);
+    const answer = await controlRequest(socketPath, "broker_status", "broker_status", BROKER_CONTROL_TIMEOUT_MS, signal);
+    signal?.throwIfAborted();
     if (!answer.connected) {
       await spawnHoldingLock(false);
       return "started";

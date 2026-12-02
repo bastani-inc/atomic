@@ -505,7 +505,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
       upgradeFailure = error;
     }
     await startBrokerIfNeeded(signal);
-    return { routing: await queryBrokerRouting(agentDir, config.brokerStartupTimeoutMs), upgradeFailure };
+    return { routing: await queryBrokerRouting(agentDir, config.brokerStartupTimeoutMs, signal), upgradeFailure };
   }
   /**
    * The routing this session registers with. #4538: a broker that cannot verify it (no `broker_status`, or a protocol
@@ -524,7 +524,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     let routing: BrokerRouting | undefined;
     let unverified: IntercomRoutingUnavailableError | undefined;
     try {
-      routing = await queryBrokerRouting(agentDir, config.brokerStartupTimeoutMs);
+      routing = await queryBrokerRouting(agentDir, config.brokerStartupTimeoutMs, signal);
       let upgradeFailure: Error | undefined;
       if (decideBrokerProtocol(BROKER_PROTOCOL, routing.protocol) === "upgrade") {
         ({ routing, upgradeFailure } = await upgradeOlderBroker(agentDir, signal));
@@ -1393,11 +1393,11 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     const nextReconnectPromise = (async () => {
       let connectFailed = false;
       await ownershipRecorded.promise;
-      // The registration's wait below follows the loaded `brokerStartupTimeoutMs`.
-      await configReady;
       let retiringRetries = 0;
       let retiringDeadline: number | undefined;
       try {
+        // The registration's wait below follows the loaded `brokerStartupTimeoutMs`.
+        await configReady;
         for (;;) {
 		// Kept until a registration presents it: an attempt that fails before then leaves it for the next one.
 		const pending = pendingIdHandoff;
@@ -1428,20 +1428,32 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
             await startBrokerIfNeeded(signal);
             const expectedRouting = await settleBrokerRouting(contextAtStart, generationAtStart, signal);
             childMetadata = currentChildOrchestratorMetadata();
-            // Snapshot after startup awaits: execution may have ended while disconnected.
-            // connect writes registration synchronously, so no abort can interleave before that write.
-            await nextClient.connect(
-              buildRegistration(),
-              childMetadata?.supervisor,
-              supervisorAuthorizations.ownerToken,
-              readSubagentMessageSource(runtimeContext?.subagentPolicy),
-              // The registration group is the session's origin, not its memberships or a child's inheritance.
-              resolveSessionHomeGroup(),
-              expectedRouting,
-            );
-            // Termination may have won while registration was in flight.
-            if (replyCapability() === "terminal") nextClient.updatePresence({ replyCapability: "terminal" });
-            await supervisorAuthorizations.restore(nextClient);
+            // #6980: a session that ended (or began to quit or reload) since its last check registers nothing, and one
+            // that ends while registering or restoring its authorizations closes the connection at once: no request
+            // from this attempt reaches the broker after the session's end.
+            signal.throwIfAborted();
+            const stopRegistering = (): void => void nextClient.disconnect().catch(() => {});
+            signal.addEventListener("abort", stopRegistering, { once: true });
+            try {
+              // Snapshot after startup awaits: execution may have ended while disconnected.
+              // connect writes registration synchronously, so no abort can interleave before that write.
+              await nextClient.connect(
+                buildRegistration(),
+                childMetadata?.supervisor,
+                supervisorAuthorizations.ownerToken,
+                readSubagentMessageSource(runtimeContext?.subagentPolicy),
+                // The registration group is the session's origin, not its memberships or a child's inheritance.
+                resolveSessionHomeGroup(),
+                expectedRouting,
+              );
+              // Termination may have won while registration was in flight.
+              if (replyCapability() === "terminal") nextClient.updatePresence({ replyCapability: "terminal" });
+              signal.throwIfAborted();
+              await supervisorAuthorizations.restore(nextClient);
+            } finally {
+              signal.removeEventListener("abort", stopRegistering);
+            }
+            signal.throwIfAborted();
             if (!getLiveContext(contextAtStart, generationAtStart)) {
               await nextClient.disconnect();
               throw new IntercomRuntimeInactiveError();
