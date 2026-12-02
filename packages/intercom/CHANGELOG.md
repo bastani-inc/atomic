@@ -6,6 +6,7 @@ All notable changes to Atomic's Intercom extension, `@bastani/intercom`, are doc
 
 ### Fixed
 
+- A session's first Intercom use, such as its first `subagent` launch, no longer fails with `broker-routing-timeout` when the broker is still starting on a busy machine, as when many sessions or microVMs start at once on one host. A broker accepts connections before it has finished starting, and can then take several seconds to report its routing state, so a session now waits for that report as long as it waits for a broker to start: `brokerStartupTimeoutMs`, 30 seconds by default and never less than 5, instead of 5 seconds. A broker that stays connected without answering still fails with the same error and hint once that time is up ([#6980](https://github.com/bastani-inc/atomic/issues/6980))
 - `intercom` rejects an `ask` with a top-level `budgetMs` or `timeout`, which it used to ignore, with an error that says to pass `wait: { budgetMs }` instead, lists the valid actions for an unknown one, including `"wait"`, and names exactly which of `to` or `message` a `send`, `ask` or `reply` is missing. The `contact_supervisor` `message` description says when it is required ([#6971](https://github.com/bastani-inc/atomic/issues/6971))
 
 ## [0.10.24] - 2026-11-30

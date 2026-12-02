@@ -12,7 +12,10 @@ export interface IntercomConfig {
   /** Arguments passed to the broker command before the broker script path */
   brokerArgs: string[];
 
-  /** How long a spawn attempt waits for a new broker to answer on its socket, in milliseconds */
+  /**
+   * How long a spawn attempt waits for a new broker to answer on its socket, in milliseconds; also how long a session
+   * waits for a broker's routing state before registering (#6980), never less than 5 s.
+   */
   brokerStartupTimeoutMs: number;
 
   /** Require confirmation before non-reply sends from interactive sessions */

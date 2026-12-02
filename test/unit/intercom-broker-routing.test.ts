@@ -27,7 +27,8 @@ vi.mock("../../packages/intercom/broker/socket-liveness.js", async (importOrigin
 }));
 
 const { queryBrokerRouting } = await import("../../packages/intercom/broker/broker-routing.js");
-const { BROKER_CONTROL_TIMEOUT_MS } = await import("../../packages/intercom/broker/control-request.js");
+/** #6980: a status request is answered within the broker start-up budget, which defaults to this. */
+const { BROKER_READY_TIMEOUT_MS } = await import("../../packages/intercom/broker/startup-timeout.js");
 const { BROKER_SPAWN_LOCK_MAX_AGE_MS } = await import("../../packages/intercom/broker/spawn.js");
 const { isIntercomRoutingTimeoutError, isIntercomRoutingUnavailableError } = await import("@bastani/atomic");
 const { getBrokerPidPath, getBrokerSocketPath, getBrokerSpawnLockPath, getIntercomDirPath } = await import(
@@ -60,8 +61,8 @@ test("a timed-out status request reports at least its own timeout as elapsed, ev
 	clock.mockReturnValueOnce(1_000_000).mockReturnValue(500_000);
 	const error = await queryBrokerRouting("/unused").catch((caught: unknown) => caught);
 	assert.ok(isIntercomRoutingTimeoutError(error));
-	assert.equal(error.timeoutMs, BROKER_CONTROL_TIMEOUT_MS);
-	assert.equal(error.elapsedMs, BROKER_CONTROL_TIMEOUT_MS);
+	assert.equal(error.timeoutMs, BROKER_READY_TIMEOUT_MS);
+	assert.equal(error.elapsedMs, BROKER_READY_TIMEOUT_MS);
 	assert.equal(error.phase, "broker_status");
 });
 
@@ -130,7 +131,7 @@ test("the routing question is a broker_status request on the agent directory's s
 			getBrokerSocketPath(process.platform, "/agent-directory"),
 			"broker_status",
 			"broker_status",
-			BROKER_CONTROL_TIMEOUT_MS,
+			BROKER_READY_TIMEOUT_MS,
 		],
 	]);
 });

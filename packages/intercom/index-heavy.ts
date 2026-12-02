@@ -504,7 +504,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
       upgradeFailure = error;
     }
     await startBrokerIfNeeded(signal);
-    return { routing: await queryBrokerRouting(agentDir), upgradeFailure };
+    return { routing: await queryBrokerRouting(agentDir, config.brokerStartupTimeoutMs), upgradeFailure };
   }
   /**
    * The routing this session registers with. #4538: a broker that cannot verify it (no `broker_status`, or a protocol
@@ -523,7 +523,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     let routing: BrokerRouting | undefined;
     let unverified: IntercomRoutingUnavailableError | undefined;
     try {
-      routing = await queryBrokerRouting(agentDir);
+      routing = await queryBrokerRouting(agentDir, config.brokerStartupTimeoutMs);
       let upgradeFailure: Error | undefined;
       if (decideBrokerProtocol(BROKER_PROTOCOL, routing.protocol) === "upgrade") {
         ({ routing, upgradeFailure } = await upgradeOlderBroker(agentDir, signal));

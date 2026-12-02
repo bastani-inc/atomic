@@ -73,9 +73,9 @@ beforeEach(() => {
 		);
 		return {
 			...actual,
-			queryBrokerRouting: async (queriedAgentDir: string) => {
+			queryBrokerRouting: async (queriedAgentDir: string, brokerStartupTimeoutMs?: number) => {
 				routingQueries.count += 1;
-				const answer = await actual.queryBrokerRouting(queriedAgentDir);
+				const answer = await actual.queryBrokerRouting(queriedAgentDir, brokerStartupTimeoutMs);
 				const hook = routingQueries.afterQuery;
 				routingQueries.afterQuery = undefined;
 				await hook?.();
@@ -425,6 +425,11 @@ const LOCAL_ONLY_WARNING =
 	/^warning: The running Intercom broker cannot verify how it routes \((broker_status|register): (unsupported|malformed)\)\. No multi-node storage is configured, so this session uses it on this machine only; run `atomic intercom restart` to replace it with this version's broker\./;
 
 test("a broker that does not answer its routing state in time denies registration with broker-routing-timeout instead of using the default group (#4320)", async () => {
+	// #6980: the routing answer is waited for as long as a broker start; the smallest budget leaves the 5 s floor.
+	writeFileSync(
+		join(agentDir, "intercom", "config.json"),
+		JSON.stringify({ brokerCommand: "bun", brokerArgs: [], brokerStartupTimeoutMs: 1_000 }),
+	);
 	const faulty = await startFaultyBroker("silent");
 	const alphaContext = sessionContext(repository("alpha", "git@github.com:acme/alpha.git"), "unverified-silent");
 	const alpha = await loadExtension();
