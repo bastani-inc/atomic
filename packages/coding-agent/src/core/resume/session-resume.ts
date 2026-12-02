@@ -1,4 +1,5 @@
-import { stat } from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
+import { rm, stat } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import { type GitUnavailableError, isGitUnavailableError } from "../../utils/git-errors.ts";
 import { failureDebugFields, reportDebugAsync as reportDebug } from "../debug.ts";
@@ -46,8 +47,10 @@ import {
 	pendingLfsDownload,
 	type VerifyWorktreeOptions,
 	verifyWorktree,
+	verifyWorktreeKeeping,
 } from "../worktree-snapshot/restore.ts";
 import { holdsSessionSnapshotRef } from "../worktree-snapshot/session-refs.ts";
+import { resolveWorktreeSnapshotSettings } from "../worktree-snapshot/settings.ts";
 import { withWorktreeLockProgress } from "../worktree-snapshot/shared-lock.js";
 import type {
 	WorktreeRootMapping,
@@ -82,6 +85,14 @@ import { LfsDownloads } from "./lfs-downloads.ts";
 import { isInside } from "./path-mapping.ts";
 import { defaultResumePreflightIo, type ResumePreflightIo } from "./preflight.ts";
 import { formatResumeTimings, type ResumeTimings, ResumeTimingsRecorder, recordResumeTimings } from "./timings.ts";
+import {
+	beginVerification,
+	finishVerification,
+	type KeptIndex,
+	keepIndex,
+	seenStamp,
+	verifiedCheckoutHolds,
+} from "./verified-checkouts.ts";
 
 /** What to do when the checkout a resume was started in belongs to the session's repository but differs from it. */
 export type DirtyCheckoutChoice = "restore" | "use" | "cancel";
@@ -446,7 +457,7 @@ async function prepareSessionResumeWithTimings(
 				"resume",
 				async () =>
 					(await pooledWorktreeOwnedElsewhere(storeDir, root, sessionManager.getSessionId())) ||
-					worktreeNeedsRestore(snapshot, root, { ...options, signal }),
+					checkoutNeedsRestore(snapshot, root, { ...options, signal }, partlyRestored(sessionManager, root)),
 			),
 		options.signal,
 	);
@@ -1525,6 +1536,55 @@ export async function worktreeNeedsRestore(
 		if (isWorkspaceSnapshotError(error) && error.code !== "unreadable-path") return true;
 		throw error;
 	}
+}
+
+/** Whether a restore left the checkout at `root` partial: it is compared with the snapshot it lacks, never a record. */
+function partlyRestored(sessionManager: SessionManager, root: string): boolean {
+	return sessionManager
+		.getWorktreeRootMappings()
+		.some((mapping) => mapping.degraded !== undefined && resolve(mapping.to) === resolve(root));
+}
+
+/**
+ * {@link worktreeNeedsRestore} for a resume's comparison of a checkout the session recorded (#4660). A comparison
+ * recorded on this machine that still holds answers without comparing again, and a comparison that finds the checkout
+ * exactly equal is recorded for the next resume. A partly restored checkout is always compared and never recorded.
+ */
+async function checkoutNeedsRestore(
+	snapshot: WorktreeSnapshot,
+	root: string,
+	options: VerifyWorktreeOptions,
+	partial: boolean,
+): Promise<boolean> {
+	const settings = resolveWorktreeSnapshotSettings(options.settings, "sdk", "settings");
+	if (
+		!partial &&
+		(await timeStep("compare recorded", "resume", () =>
+			verifiedCheckoutHolds(snapshot, root, settings, options.signal),
+		))
+	) {
+		return false;
+	}
+	const pending = partial ? undefined : await beginVerification(root, settings, options.signal);
+	let kept: KeptIndex | undefined;
+	const keep =
+		pending &&
+		(async (index: string, omitted: ReadonlyMap<string, BigIntStats | undefined>) => {
+			const seen = [...omitted].map(([path, stats]) => seenStamp(path, stats));
+			kept = await keepIndex(pending, index, seen, options.signal).catch(() => undefined);
+		});
+	try {
+		await verifyWorktreeKeeping(snapshot, root, options, keep);
+	} catch (error) {
+		if (kept !== undefined) await rm(kept.path, { force: true });
+		if (isWorkspaceDriftError(error)) return !(await isHeadOnlyAdvance(error, options.signal));
+		if (isWorkspaceSnapshotError(error) && error.code !== "unreadable-path") return true;
+		throw error;
+	}
+	if (pending !== undefined && kept !== undefined) {
+		await finishVerification(snapshot, pending, kept, settings, { partial, signal: options.signal });
+	}
+	return false;
 }
 
 /** The outcome of starting or provisioning Git once for a resume: the typed reason it cannot run, or undefined. */

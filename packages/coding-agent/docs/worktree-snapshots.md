@@ -59,6 +59,8 @@ When you resume a session, Atomic checks every checkout the session recorded a s
 
 Secondary checkouts restore concurrently (up to 4 at a time) and never block a resume. If a secondary checkout cannot be restored, Atomic skips it with a warning and continues opening the session.
 
+Comparing a checkout with its snapshot reads the whole working tree. When the comparison finds the checkout exactly as the snapshot recorded it, Atomic keeps the result in the checkout's Git directory (`atomic-verified-checkout.json` and `atomic-verified-checkout.index`). Later resumes on the same machine, including their background session process, subagents that fork the session, and `/resume`, use that result instead of comparing again. Atomic uses it only while one `git status` shows that nothing changed: no file, no new untracked file, no ignore, attribute, or Git configuration file, and no setting. It does not keep a result for a checkout with submodules, or with files marked `assume-unchanged` or `skip-worktree`. To make the next resume compare again, delete `atomic-verified-checkout.json`.
+
 ### Recovering from a partial restore {#snapshots-restored-only-partly}
 
 A resume always opens your conversation even when a snapshot cannot be rebuilt identically (for example, because an unpushed commit touched a denied file, a remote is unreachable, or a patch conflicts). Atomic restores the closest reachable state in order:

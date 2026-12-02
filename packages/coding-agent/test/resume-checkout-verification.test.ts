@@ -24,27 +24,35 @@ const verification = vi.hoisted(() => ({
 
 vi.mock("../src/core/worktree-snapshot/restore.ts", async (importOriginal) => {
 	const original = await importOriginal<typeof import("../src/core/worktree-snapshot/restore.ts")>();
+	const counted = async <T>(
+		root: string,
+		options: VerifyWorktreeOptions | undefined,
+		compare: () => Promise<T>,
+	): Promise<T> => {
+		verification.calls++;
+		verification.inFlight++;
+		verification.maxInFlight = Math.max(verification.maxInFlight, verification.inFlight);
+		try {
+			if (verification.held.has(root)) {
+				await new Promise((_resolve, reject) =>
+					options?.signal?.addEventListener("abort", () => {
+						verification.stopped++;
+						reject(options.signal?.reason);
+					}),
+				);
+			}
+			await new Promise((resolve) => setTimeout(resolve, 25));
+			return await compare();
+		} finally {
+			verification.inFlight--;
+		}
+	};
 	return {
 		...original,
-		verifyWorktree: async (snapshot: WorktreeSnapshot, root: string, options?: VerifyWorktreeOptions) => {
-			verification.calls++;
-			verification.inFlight++;
-			verification.maxInFlight = Math.max(verification.maxInFlight, verification.inFlight);
-			try {
-				if (verification.held.has(root)) {
-					await new Promise((_resolve, reject) =>
-						options?.signal?.addEventListener("abort", () => {
-							verification.stopped++;
-							reject(options.signal?.reason);
-						}),
-					);
-				}
-				await new Promise((resolve) => setTimeout(resolve, 25));
-				return await original.verifyWorktree(snapshot, root, options);
-			} finally {
-				verification.inFlight--;
-			}
-		},
+		verifyWorktree: (snapshot: WorktreeSnapshot, root: string, options?: VerifyWorktreeOptions) =>
+			counted(root, options, () => original.verifyWorktree(snapshot, root, options)),
+		verifyWorktreeKeeping: (...args: Parameters<typeof original.verifyWorktreeKeeping>) =>
+			counted(args[1], args[2], () => original.verifyWorktreeKeeping(...args)),
 	};
 });
 
