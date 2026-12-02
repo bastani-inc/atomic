@@ -93,6 +93,9 @@ for interaction. Start such background work with `void` so the check sees it.
 
 The graph cannot see calls through `any`, through functions kept in collections or looked up with a key typed
 `string`, or through a callback that only
-reaches its caller through a structural type nobody declares. It treats an interface call as able to reach every
+reaches its caller through a structural type nobody declares. A key is followed only when its type is a string literal
+or a union of them: a generic key such as `K extends keyof T`, a member called through `obj[key].call(...)`,
+`.apply(...)` or `.bind(...)`, and a member taken by computed destructuring such as `const { [key]: fn } = obj` are
+not followed. It treats an interface call as able to reach every
 implementation, and a parameter as able to hold every function any caller passes, so it can report a path that no
 real input takes. When that happens, show the path with `--explain` and fix the analysis or the policy, not the code.
