@@ -38,7 +38,7 @@ combination matters.
 | Scenario | Changes |
 | --- | --- |
 | `continue` | `atomic --continue -p hello` |
-| `interactive` | `atomic --session <id>` in a terminal, until the editor takes input (`ATOMIC_STARTUP_BENCHMARK=1`); its engine's steps show as `E:` |
+| `interactive` | `atomic --session <id>` in a terminal, until the editor takes input (`ATOMIC_STARTUP_BENCHMARK=1`); its engine's steps show as `E:`. The terminal is util-linux `script`, so this scenario and the others named `interactive-` run on Linux only |
 | `switch` | `switch_session` to the session from a running RPC process after a `new_session`, as `/resume` does |
 | `fork-child` | Resumes a fork of the session, which shares its history and snapshots as a fork-context subagent's session does |
 | `edited` | A tracked file and an untracked one change in the project before each resume after the first |

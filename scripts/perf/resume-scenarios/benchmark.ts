@@ -187,6 +187,11 @@ function stepsOf(trace: string, from = 0, to = Number.POSITIVE_INFINITY): Steps 
 	return steps;
 }
 
+/** `value` as one word of a POSIX shell command. */
+function shellQuoted(value: string): string {
+	return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
 class ScenarioRun {
 	private readonly env: NodeJS.ProcessEnv;
 	readonly trace: string;
@@ -236,15 +241,11 @@ class ScenarioRun {
 		const args = [this.options.atomic, ...this.args(sessionId)];
 		const child =
 			this.scenario.kind === "interactive"
-				? spawn(
-						"script",
-						["-qec", `${["node", ...args].map((arg) => `'${arg}'`).join(" ")} 2>/dev/null`, "/dev/null"],
-						{
-							cwd: this.cwd,
-							env: { ...this.env, ATOMIC_STARTUP_BENCHMARK: "1" },
-							stdio: "ignore",
-						},
-					)
+				? spawn("script", ["-qec", `${["node", ...args].map(shellQuoted).join(" ")} 2>/dev/null`, "/dev/null"], {
+						cwd: this.cwd,
+						env: { ...this.env, ATOMIC_STARTUP_BENCHMARK: "1" },
+						stdio: "ignore",
+					})
 				: spawn("node", args, { cwd: this.cwd, env: this.env, stdio: ["ignore", "ignore", "pipe"] });
 		let stderr = "";
 		child.stderr?.setEncoding("utf8");
