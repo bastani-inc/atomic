@@ -1,6 +1,7 @@
 import { Console } from "node:console";
 import { Writable } from "node:stream";
 import { formatWithOptions, type InspectOptions } from "node:util";
+import type { setPanicOutput, takePanicMessages } from "@bastani/atomic-natives";
 
 /**
  * Where output that a guard kept off the terminal was headed: a console call, a stream, or `panic`, a message the native
@@ -16,8 +17,8 @@ type TerminalStream = "stdout" | "stderr";
  * neither, and its panics still print.
  */
 export interface NativePanicOutput {
-	readonly setPanicOutput?: (mode: "stderr" | "buffer") => void;
-	readonly takePanicMessages?: () => string[];
+	readonly setPanicOutput?: typeof setPanicOutput;
+	readonly takePanicMessages?: typeof takePanicMessages;
 }
 
 export interface TerminalOutputGuardOptions {
