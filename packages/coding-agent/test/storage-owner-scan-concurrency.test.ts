@@ -160,6 +160,13 @@ interface ParentState {
 	};
 	/** Paths, relative to the parent, whose every operation fails with this code. */
 	readonly faults: ReadonlyMap<string, string>;
+	/**
+	 * Whether the parent has no claim, or one that records its owner missing from the parent (`"missing"`) or from another
+	 * directory (`"missing elsewhere"`).
+	 */
+	readonly claim?: "absent" | "missing" | "missing elsewhere";
+	/** The directory entry the next start finds the store for, without settings. */
+	readonly nextStart?: string;
 }
 
 function generateState(random: () => number, entryCount: number): ParentState {
@@ -195,7 +202,7 @@ function generateState(random: () => number, entryCount: number): ParentState {
 			);
 		}
 	}
-	return {
+	const state = {
 		parentStore: random() < 0.8,
 		entries,
 		owner: {
@@ -207,6 +214,9 @@ function generateState(random: () => number, entryCount: number): ParentState {
 		},
 		faults,
 	};
+	const claim = pick(random, [undefined, undefined, undefined, "absent", "missing", "missing elsewhere"] as const);
+	const directories = entries.filter((entry) => entry.kind === "directory").map((entry) => entry.name);
+	return { ...state, ...(claim === undefined ? {} : { claim }), nextStart: pick(random, directories) };
 }
 
 /** Builds `state` under `copy` and returns its agent directory; identities name this copy's own files. */
@@ -246,6 +256,8 @@ function buildState(copy: string, state: ParentState): string {
 		}
 	};
 	const { owner } = state;
+	if (state.claim === "absent") return join(parent, "agent");
+	const { dev, ino } = statSync(parent, { bigint: true });
 	writeFileSync(
 		join(parent, ".atomic-storage-parent-owner"),
 		`${JSON.stringify({
@@ -254,6 +266,9 @@ function buildState(copy: string, state: ParentState): string {
 			homeIdentity: owner.homeIdentity,
 			...(owner.decisionId === undefined ? {} : { decisionId: owner.decisionId }),
 			...(owner.directoryIdentity === undefined ? {} : { directoryIdentity: identityOf(owner.directoryIdentity) }),
+			...(state.claim === undefined
+				? {}
+				: { ownerMissing: { parent: state.claim === "missing" ? `${dev}:${ino}` : "1:3" } }),
 		})}\n`,
 	);
 	return join(parent, "agent");
@@ -284,6 +299,7 @@ function snapshotOf(copy: string): Record<string, string> {
 			.replaceAll(JSON.stringify(copy).slice(1, -1), "<copy>")
 			.replaceAll(copy, "<copy>")
 			.replace(/\d+:\d+/g, (identity) => (identities.has(identity) ? `<${identities.get(identity)}>` : identity))
+			.replace(/"claimBirthtimeNs":"\d+"/g, '"claimBirthtimeNs":"<birthtime>"')
 			.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<id>");
 	return Object.fromEntries(files.map(([path, contents]) => [path, neutral(contents)]));
 }
@@ -296,7 +312,15 @@ function outcomeOf(copy: string, run: () => string): string {
 	}
 }
 
-test("finding a parent's storage owner without blocking gives what the blocking lookup gives, whatever order the file system answers in (#6975)", async () => {
+async function outcomeOfAsync(copy: string, run: () => Promise<string>): Promise<string> {
+	try {
+		return (await run()).replaceAll(copy, "<copy>");
+	} catch (error) {
+		return `error: ${(error as Error).message.replaceAll(copy, "<copy>")}`;
+	}
+}
+
+test("finding a parent's storage owner without blocking gives what the blocking lookup gives, whatever order the file system answers in, on this start and the next (#6975)", async () => {
 	const failures: string[] = [];
 	for (let seed = 1; seed <= 120; seed++) {
 		const random = seeded(seed);
@@ -305,25 +329,29 @@ test("finding a parent's storage owner without blocking gives what the blocking 
 		const nonBlocking = join(root, `${seed}-non-blocking`);
 		const blockingAgent = buildState(blocking, state);
 		const nonBlockingAgent = buildState(nonBlocking, state);
+		const nextStart = (copy: string) => join(copy, "parent", state.nextStart!);
 
 		resetStorageHomeCacheForTests();
 		withFaults(blocking, state);
 		const expected = outcomeOf(blocking, () => defaultSessionDatabasePath(blockingAgent, {}));
+		resetStorageHomeCacheForTests();
+		const expectedNext = outcomeOf(blocking, () => defaultSessionDatabasePath(nextStart(blocking)));
 
 		resetStorageHomeCacheForTests();
 		withFaults(nonBlocking, state);
 		const turns = seeded(seed * 7919);
 		fileSystem.turns = () => Math.floor(turns() * 4);
-		let actual: string;
-		try {
-			actual = (await defaultSessionDatabasePathAsync(nonBlockingAgent, {})).replaceAll(nonBlocking, "<copy>");
-		} catch (error) {
-			actual = `error: ${(error as Error).message.replaceAll(nonBlocking, "<copy>")}`;
-		}
+		const actual = await outcomeOfAsync(nonBlocking, () => defaultSessionDatabasePathAsync(nonBlockingAgent, {}));
+		resetStorageHomeCacheForTests();
+		const actualNext = await outcomeOfAsync(nonBlocking, () =>
+			defaultSessionDatabasePathAsync(nextStart(nonBlocking)),
+		);
 		fileSystem.faults.clear();
 		fileSystem.turns = () => 0;
 
 		if (actual !== expected) failures.push(`seed ${seed}: blocking ${expected}, non-blocking ${actual}`);
+		else if (actualNext !== expectedNext)
+			failures.push(`seed ${seed}, next start: blocking ${expectedNext}, non-blocking ${actualNext}`);
 		else assert.deepEqual(snapshotOf(nonBlocking), snapshotOf(blocking), `seed ${seed}`);
 	}
 	assert.deepEqual(failures, []);

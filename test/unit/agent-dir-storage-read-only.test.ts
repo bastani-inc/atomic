@@ -763,6 +763,7 @@ test("a moved and renamed owner keeps its parent store when a sibling or recreat
 
 		const claimFile = join(moved, ".atomic-storage-parent-owner");
 		const staleClaimRaw = readFileSync(claimFile, "utf8");
+		const claimCreated = statSync(claimFile, { bigint: true }).birthtimeNs;
 
 		// Simulate the sibling's new .atomic-storage-home reusing the deleted owner's inode.
 		fsFaults.statOverrides.set(resolve(join(movedSibling, ".atomic-storage-home")), {
@@ -772,14 +773,23 @@ test("a moved and renamed owner keeps its parent store when a sibling or recreat
 		});
 		resetStorageHomeCacheForTests();
 		assert.equal(storageHomeDir(movedSibling, {}), movedSibling);
-		assert.equal(readFileSync(claimFile, "utf8"), staleClaimRaw);
 
 		if (recordVariant === "legacy-minimal") {
-			// A minimal record without decisionId keeps existing behavior and never breaks sibling isolation.
+			// A minimal record without decisionId keeps existing behavior and never breaks sibling isolation. No entry of the
+			// copy matches it, so the sibling records only that its owner is missing there.
+			const parent = statSync(moved, { bigint: true });
+			assert.deepEqual(JSON.parse(readFileSync(claimFile, "utf8")), {
+				...JSON.parse(staleClaimRaw),
+				ownerMissing: {
+					parent: `${parent.dev}:${parent.ino}`,
+					...(claimCreated > 0n ? { claimBirthtimeNs: String(claimCreated) } : {}),
+				},
+			});
 			resetStorageHomeCacheForTests();
 			assert.equal(storageHomeDir(movedSibling, {}), movedSibling);
 			continue;
 		}
+		assert.equal(readFileSync(claimFile, "utf8"), staleClaimRaw);
 
 		// Also verify a brand-new sibling at the recorded old name ("a1") whose settled .atomic-storage-home reuses
 		// the deleted owner's decision inode (fast-path exact check). Create the directory before removing a fresh
@@ -864,6 +874,45 @@ test.each(["decision file", "decision file and agent directory"])(
 		assert.equal(readFileSync(claim, "utf8"), copiedClaim);
 	},
 );
+
+test("a backup that reuses the deleted owner's decision inode stays off the parent store once a lookup records that owner missing (#6975)", () => {
+	const original = join(root, "missing-owner-parent");
+	const moved = join(root, "missing-owner-moved");
+	const journal = join("workflows", "journal.sqlite");
+	const decision = ".atomic-storage-home";
+	mkdirSync(join(original, "a1"), { recursive: true });
+	mkdirSync(join(original, "sibling"));
+	mkdirSync(join(original, "workflows"));
+	writeFileSync(join(original, journal), "parent history");
+	assert.equal(defaultSessionDatabasePath(join(original, "a1"), {}), join(original, journal));
+	const oldDecision = statSync(join(original, "a1", decision), { bigint: true });
+	const claimCreated = statSync(join(original, ".atomic-storage-parent-owner"), { bigint: true }).birthtimeNs;
+
+	// The parent moves, so its claim keeps its creation time and names the owner by an old path; then the owner is
+	// replaced by a backup with a store of its own, whose decision file reuses the deleted one's inode and is newer
+	// than the claim.
+	renameSyncWithRetry(original, moved);
+	const backup = join(moved, "a1");
+	cpSync(backup, join(moved, "a1-copy"), { recursive: true });
+	rmSync(backup, { recursive: true });
+	renameSyncWithRetry(join(moved, "a1-copy"), backup);
+	mkdirSync(join(backup, "workflows"));
+	writeFileSync(join(backup, journal), "backup history");
+	fsFaults.statOverrides.set(join(backup, decision), {
+		dev: oldDecision.dev,
+		ino: oldDecision.ino,
+		birthtimeNs: claimCreated + 1n,
+	});
+
+	resetStorageHomeCacheForTests();
+	assert.equal(defaultSessionDatabasePath(join(moved, "sibling")), join(moved, "sibling", journal));
+	assert.notEqual(
+		JSON.parse(readFileSync(join(moved, ".atomic-storage-parent-owner"), "utf8")).ownerMissing,
+		undefined,
+	);
+	resetStorageHomeCacheForTests();
+	assert.equal(defaultSessionDatabasePath(backup, {}), join(backup, journal));
+});
 
 test("relative storage target ownership rejects reused sibling decision inodes while preserving a local-home owner's target claim (#5242)", () => {
 	const home = join(root, "target-reuse-home");

@@ -33,6 +33,7 @@ import { homedir, constants as osConstants } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, parse, posix, relative, resolve, sep, win32 } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { memoizeAsync } from "../../utils/memoize-async.js";
 import { fileGenerationOf, learnCreationTime, learnCreationTimeSync, legacyFileGenerationOf } from "./creation-time.js";
 import type { SqliteDatabase } from "./database.js";
 import type { StorageInputSelection, StorageSettingsSelection } from "./selection.js";
@@ -151,7 +152,8 @@ interface StorageIo {
 	isDirectory(path: string): boolean;
 	readFile(path: string): string;
 	readdir(path: string): string[];
-	listDirectory(path: string): StorageDirectoryEntry[];
+	/** The directory's first `limit` entries, in the order the file system lists them. */
+	listDirectory(path: string, limit: number): StorageDirectoryEntry[];
 	writeNewFile(path: string, contents: string, mode: number | undefined): void;
 	link(from: string, to: string): void;
 	renameNoReplace(from: string, to: string): boolean | undefined;
@@ -290,7 +292,7 @@ const syncIo: StorageIo = {
 	},
 	readFile: (path) => readFileSync(path, "utf8"),
 	readdir: (path) => readdirSync(path),
-	listDirectory: (path) => {
+	listDirectory: (path, limit) => {
 		const directory = opendirSync(path);
 		try {
 			const entries: StorageDirectoryEntry[] = [];
@@ -301,6 +303,7 @@ const syncIo: StorageIo = {
 					file: entry.isFile(),
 					symbolicLink: entry.isSymbolicLink(),
 				});
+				if (entries.length >= limit) break;
 			}
 			return entries;
 		} finally {
@@ -354,7 +357,7 @@ const asyncIo: AsyncStorageIo = {
 		),
 	readFile: (path) => readFile(path, "utf8"),
 	readdir: (path) => readdir(path),
-	listDirectory: async (path) => {
+	listDirectory: async (path, limit) => {
 		const entries: StorageDirectoryEntry[] = [];
 		for await (const entry of await opendir(path)) {
 			entries.push({
@@ -363,6 +366,7 @@ const asyncIo: AsyncStorageIo = {
 				file: entry.isFile(),
 				symbolicLink: entry.isSymbolicLink(),
 			});
+			if (entries.length >= limit) break;
 		}
 		return entries;
 	},
@@ -506,6 +510,69 @@ async function settleInOrder<I, R>(items: readonly I[], run: (item: I) => Promis
 		throw failures.reduce((earliest, failure) => (failure.index < earliest.index ? failure : earliest)).error;
 	}
 	return results;
+}
+
+/**
+ * How many entries a lookup checks at most when it looks through a directory beside the agent directory, and for how
+ * long. Past either bound it stops, decides as if it had found nothing, and logs why.
+ */
+const DIRECTORY_SCAN_ENTRY_LIMIT = 50_000;
+const DIRECTORY_SCAN_TIME_LIMIT_MS = 1_000;
+
+const SCAN_TIMED_OUT = Symbol("scan timed out");
+
+/**
+ * Lists `directory` and runs `steps` for its entries, as `allStorageSteps` does, within the scan bounds. Returns the
+ * results of the entries checked, in directory order, and when it stopped before the last one, what stopped it: more than
+ * `DIRECTORY_SCAN_ENTRY_LIMIT` entries, of which none is checked, or `DIRECTORY_SCAN_TIME_LIMIT_MS` passing since
+ * `startedAt`, after which no further entry is checked.
+ */
+function* scanDirectoryEntriesSteps<T>(
+	directory: string,
+	startedAt: number,
+	steps: (entry: StorageDirectoryEntry) => StorageSteps<T>,
+): StorageSteps<{ readonly results: readonly T[]; readonly stopped?: string }> {
+	const entries = yield* io("listDirectory", directory, DIRECTORY_SCAN_ENTRY_LIMIT + 1);
+	if (entries.length > DIRECTORY_SCAN_ENTRY_LIMIT) {
+		return {
+			results: [],
+			stopped: `finding more than ${DIRECTORY_SCAN_ENTRY_LIMIT.toLocaleString("en-US")} entries`,
+		};
+	}
+	const deadline = startedAt + DIRECTORY_SCAN_TIME_LIMIT_MS;
+	const results = yield* allStorageSteps(entries, function* (entry): StorageSteps<T | typeof SCAN_TIMED_OUT> {
+		return performance.now() > deadline ? SCAN_TIMED_OUT : yield* steps(entry);
+	});
+	// Entries start in order, so the ones reached too late are the last ones.
+	const checked = results.indexOf(SCAN_TIMED_OUT);
+	if (checked < 0) return { results: results as T[] };
+	return {
+		results: results.slice(0, checked) as T[],
+		stopped: `checking ${checked.toLocaleString("en-US")} entries for ${DIRECTORY_SCAN_TIME_LIMIT_MS / 1_000} s`,
+	};
+}
+
+/** Loaded the first time a scan stops, so a lookup does not load debug output. */
+const loadDebugOutput = memoizeAsync(() => import("../debug.ts"));
+const reportedStorageLookups = new Set<string>();
+
+/**
+ * Logs once per process what a lookup did about a directory beside the agent directory, in debug mode to the debug log
+ * and, with `warn`, as a process warning, with `fields.message` saying why and what to do about it.
+ */
+function reportStorageLookup(
+	key: string,
+	event: string,
+	warn: boolean,
+	fields: { readonly message: string } & Readonly<Record<string, string>>,
+): void {
+	if (reportedStorageLookups.has(key)) return;
+	reportedStorageLookups.add(key);
+	if (warn) process.emitWarning(fields.message, { code: "ATOMIC_STORAGE_SCAN_STOPPED" });
+	void loadDebugOutput().then(
+		({ reportDebugAsync }) => reportDebugAsync("storage", event, fields),
+		() => {},
+	);
 }
 
 /**
@@ -1135,32 +1202,53 @@ function* canClaimParentStoreSteps(
 	const selfTier = yield* agentDirectoryPriorUseTierSteps(agentPath);
 	if (selfTier === 2) return true;
 	const parentIsDefaultAgent = yield* sameDirectorySteps(parent, defaultAgent);
+	/** Whether `entry` is a sibling that used Atomic and keeps no store of its own, so it comes before this directory. */
+	function* precedes(entry: StorageDirectoryEntry): StorageSteps<boolean> {
+		const name = entry.name;
+		if (name === "repos" || name === "worktrees" || (parentIsDefaultAgent && AGENT_DIR_STATE_ENTRIES.has(name))) {
+			return false;
+		}
+		const siblingPath = join(parent, name);
+		// A link, or an entry of a type the file system did not report, is a directory only if following it says so.
+		const directory =
+			entry.directory || ((entry.symbolicLink || !entry.file) && (yield* io("isDirectory", siblingPath)));
+		if (!directory) return false;
+		if (yield* sameDirectorySteps(siblingPath, agentPath)) return false;
+		const siblingDecision = yield* readStorageHomeDecisionSteps(storageHomeDecisionFile(siblingPath));
+		if (siblingDecision !== undefined && siblingDecision.parentOwner === undefined) return false;
+		const siblingTier = yield* agentDirectoryPriorUseTierSteps(siblingPath);
+		if (name === "workflows" && siblingTier < 2) return false;
+		return (
+			siblingTier === 2 &&
+			!(yield* hasOwnStoreEntriesSteps(
+				siblingPath,
+				parent,
+				yield* configuredRelativeTargetsSteps(siblingPath, rawHome, undefined, false),
+			))
+		);
+	}
+	const startedAt = performance.now();
 	try {
-		for (const entry of yield* io("listDirectory", parent)) {
-			const name = entry.name;
-			if (name === "repos" || name === "worktrees" || (parentIsDefaultAgent && AGENT_DIR_STATE_ENTRIES.has(name))) {
-				continue;
+		// Siblings are checked several at a time, so one that fails is kept as a result: the first sibling in directory
+		// order that comes before this directory or fails decides, as when they were checked one by one.
+		const scanned = yield* scanDirectoryEntriesSteps(parent, startedAt, function* (entry) {
+			try {
+				return yield* precedes(entry);
+			} catch {
+				return "failed" as const;
 			}
-			const siblingPath = join(parent, name);
-			// A link, or an entry of a type the file system did not report, is a directory only if following it says so.
-			const directory =
-				entry.directory || ((entry.symbolicLink || !entry.file) && (yield* io("isDirectory", siblingPath)));
-			if (!directory) continue;
-			if (yield* sameDirectorySteps(siblingPath, agentPath)) continue;
-			const siblingDecision = yield* readStorageHomeDecisionSteps(storageHomeDecisionFile(siblingPath));
-			if (siblingDecision !== undefined && siblingDecision.parentOwner === undefined) continue;
-			const siblingTier = yield* agentDirectoryPriorUseTierSteps(siblingPath);
-			if (name === "workflows" && siblingTier < 2) continue;
-			if (
-				siblingTier === 2 &&
-				!(yield* hasOwnStoreEntriesSteps(
-					siblingPath,
-					parent,
-					yield* configuredRelativeTargetsSteps(siblingPath, rawHome, undefined, false),
-				))
-			) {
-				return false;
-			}
+		});
+		for (const result of scanned.results) {
+			if (result === "failed") return true;
+			if (result) return false;
+		}
+		if (scanned.stopped !== undefined) {
+			reportStorageLookup(`parent-store\0${parent}`, "parent-store-scan-stopped", true, {
+				message: `Atomic stopped looking for another agent directory that uses the Atomic store in ${parent} after ${scanned.stopped} there, so ${agentPath} uses its own storage. To use that store, select it with an absolute path; to avoid this check, keep agent directories in a directory with fewer entries.`,
+				directory: parent,
+				agentDir: agentPath,
+			});
+			return false;
 		}
 	} catch {}
 	return true;
@@ -1418,7 +1506,17 @@ interface StorageOwner {
 	readonly decisionId?: string;
 	readonly homeIdentity?: boolean;
 	readonly legacyTargets?: readonly string[];
+	/**
+	 * Recorded in a parent claim once a lookup looked through every entry of the claim's directory and found no owner:
+	 * the identity of that directory then, and when the claim it replaced was created. While the directory keeps that
+	 * identity, a lookup that does not find the owner at its recorded path does not look through it again, unless the
+	 * caller would itself be a candidate.
+	 */
+	readonly ownerMissing?: { readonly parent: string; readonly claimBirthtimeNs?: string };
 }
+
+/** The file each owner read from a claim came from, and its contents then, so the claim can be replaced only if unchanged. */
+const ownerClaimReads = new WeakMap<StorageOwner, { readonly file: string; readonly contents: string }>();
 
 type StorageDecisionMetadata = Pick<StorageHomeDecision, "id" | "targets" | "parentOwner">;
 
@@ -1482,10 +1580,18 @@ function* readStorageOwnerSteps(file: string): StorageSteps<StorageOwner | undef
 		(owner.decisionId !== undefined && typeof owner.decisionId !== "string") ||
 		(owner.homeIdentity !== undefined && typeof owner.homeIdentity !== "boolean") ||
 		(owner.legacyTargets !== undefined &&
-			(!Array.isArray(owner.legacyTargets) || owner.legacyTargets.some((target) => typeof target !== "string")))
+			(!Array.isArray(owner.legacyTargets) || owner.legacyTargets.some((target) => typeof target !== "string"))) ||
+		(owner.ownerMissing !== undefined &&
+			(owner.ownerMissing === null ||
+				typeof owner.ownerMissing !== "object" ||
+				typeof owner.ownerMissing.parent !== "string" ||
+				(owner.ownerMissing.claimBirthtimeNs !== undefined &&
+					(typeof owner.ownerMissing.claimBirthtimeNs !== "string" ||
+						!/^\d+$/.test(owner.ownerMissing.claimBirthtimeNs)))))
 	) {
 		throw new Error(`Invalid storage owner at ${file}`);
 	}
+	ownerClaimReads.set(owner, { file, contents: raw });
 	return owner;
 }
 
@@ -1512,11 +1618,16 @@ function* isReusedParentDecisionInodeSteps(
 	}
 	// The decision file used to publish the claim already existed when the claim was created. Copying the
 	// parent can make the claim file newer, but a subsequent backup can be newer still. A directory inode
-	// match does not overturn that evidence: the backup can reuse the original directory's inode too.
+	// match does not overturn that evidence: the backup can reuse the original directory's inode too. A claim
+	// that records its owner missing was replaced since it was created, and records when the claim was created.
+	const claimCreatedNs =
+		owner.ownerMissing?.claimBirthtimeNs === undefined
+			? claimStat.birthtimeNs
+			: BigInt(owner.ownerMissing.claimBirthtimeNs);
 	return (
 		claimStat.dev === decisionStat.dev &&
-		claimStat.birthtimeNs > 0n &&
-		decisionStat.birthtimeNs > claimStat.birthtimeNs &&
+		claimCreatedNs > 0n &&
+		decisionStat.birthtimeNs > claimCreatedNs &&
 		(yield* storageDecisionMetadataSteps(candidate))?.id === owner.decisionId
 	);
 }
@@ -1529,103 +1640,112 @@ type ScannedOwnerCandidate =
 			readonly found: { readonly path: string; readonly metadata?: StorageDecisionMetadata };
 	  };
 
-function* scanStorageOwnerCandidatesSteps(
-	owner: StorageOwner,
-	claimDirectory: string,
-	claimedTarget: string | undefined,
-	recordedPath: string,
-	excludedExactCandidate?: string,
-): StorageSteps<
-	| {
-			readonly exact: readonly { readonly path: string; readonly stat?: StorageFileStat }[];
-			readonly recorded: readonly { readonly path: string; readonly metadata?: StorageDecisionMetadata }[];
-			readonly fallback: readonly { readonly path: string; readonly metadata?: StorageDecisionMetadata }[];
-	  }
-	| undefined
-> {
+/** What a lookup looks for in a claim's directory: the owner a claim records, at `recordedPath` as the claim names it. */
+interface OwnerScan {
+	readonly owner: StorageOwner;
+	readonly claimDirectory: string;
+	readonly claimedTarget: string | undefined;
+	readonly recordedPath: string;
+	readonly excludedExactCandidate?: string;
+}
+
+interface OwnerCandidates {
+	readonly exact: readonly { readonly path: string; readonly stat?: StorageFileStat }[];
+	readonly recorded: readonly { readonly path: string; readonly metadata?: StorageDecisionMetadata }[];
+	readonly fallback: readonly { readonly path: string; readonly metadata?: StorageDecisionMetadata }[];
+}
+
+/** Reads what `candidate` is without looking at other candidates, so candidates can be read at the same time. */
+function* classifyOwnerCandidateSteps(
+	scan: OwnerScan,
+	candidate: string,
+	listed?: StorageDirectoryEntry,
+): StorageSteps<ScannedOwnerCandidate | undefined> {
+	const { owner, claimDirectory, claimedTarget, recordedPath, excludedExactCandidate } = scan;
+	// The listing says what an entry is, unless it is a link, which only following it tells, or of a type the file
+	// system did not report.
+	const directory =
+		listed === undefined || listed.symbolicLink || (!listed.directory && !listed.file)
+			? yield* io("isDirectory", candidate)
+			: listed.directory;
+	if (!directory) return undefined;
+	const identityPath = owner.homeIdentity ? storageHomeDecisionFile(candidate) : candidate;
+	const identityStat = yield* statOrAbsenceSteps(identityPath);
+	const identityInfo =
+		identityStat === undefined || identityStat === "absent"
+			? undefined
+			: yield* fileIdentityOfStatSteps(identityPath, identityStat);
+	const isExcludedExact =
+		excludedExactCandidate !== undefined && (yield* sameDirectorySteps(candidate, excludedExactCandidate));
+	if (
+		!isExcludedExact &&
+		identityInfo !== undefined &&
+		identityInfo.identity === owner.identity &&
+		(claimedTarget !== undefined ||
+			!(yield* isReusedParentDecisionInodeSteps(owner, claimDirectory, candidate, identityInfo.stat)))
+	) {
+		return { bucket: "exact", found: { path: candidate, stat: identityInfo.stat } };
+	}
+	// A decision file found absent where its identity was read is absent for reading too; any other failure, such as a
+	// busy or exhausted file system, is read again as before.
+	const decisionReadable = !owner.homeIdentity || identityStat !== "absent";
+	// Only an owner that recorded its decision's ID needs the decision before its directory's identity is compared.
+	let metadata =
+		owner.decisionId !== undefined && decisionReadable ? yield* storageDecisionMetadataSteps(candidate) : undefined;
+	if (
+		(owner.decisionId === undefined || metadata?.id !== owner.decisionId) &&
+		(owner.directoryIdentity === undefined || (yield* fileIdentitySteps(candidate)) !== owner.directoryIdentity)
+	)
+		return undefined;
+	if (owner.decisionId === undefined && decisionReadable) metadata = yield* storageDecisionMetadataSteps(candidate);
+	const atRecordedPath = yield* sameDirectorySteps(candidate, recordedPath);
+	const targets = [
+		...(metadata?.targets ?? []),
+		...(yield* configuredRelativeTargetsSteps(candidate, getHomeDir(), undefined, false)),
+	];
+	const physicalCandidate = yield* canonicalPathSteps(candidate);
+	const ownTargets: string[] = [];
+	for (const target of targets) {
+		if (
+			containsPath(physicalCandidate, yield* canonicalPathSteps(resolve(candidate, target))) &&
+			(claimedTarget === undefined ||
+				!pathsEqual(resolve(candidate, target), resolve(candidate, claimedTarget)) ||
+				(yield* io("exists", yield* localTargetMarkerFileSteps(candidate, claimedTarget))))
+		)
+			ownTargets.push(target);
+	}
+	const legacyTargets = owner.legacyTargets;
+	let unownedTargets = ownTargets;
+	if (legacyTargets !== undefined) {
+		unownedTargets = [];
+		for (const target of ownTargets) {
+			if (
+				!legacyTargets.some((legacy) => pathsEqual(resolve(candidate, legacy), resolve(candidate, target))) ||
+				!(yield* hasRelativeTargetEntriesSteps(claimDirectory, candidate, [target], true))
+			)
+				unownedTargets.push(target);
+		}
+	}
+	if (
+		(yield* hasOwnStoreEntriesSteps(candidate, claimDirectory, [])) ||
+		(owner.legacyTargets === undefined && atRecordedPath
+			? yield* hasOwnTargetEntriesSteps(candidate, claimDirectory, ownTargets)
+			: yield* hasRelativeTargetEntriesSteps(candidate, candidate, unownedTargets, true))
+	)
+		return undefined;
+	return { bucket: atRecordedPath ? "recorded" : "fallback", found: { path: candidate, metadata } };
+}
+
+/**
+ * The candidates for the owner `scan` looks for: the directory at its recorded path and every entry of its claim's
+ * directory. `"stopped"` when the claim's directory is too large to look through (see `scanDirectoryEntriesSteps`),
+ * which is logged, and undefined when it cannot be read.
+ */
+function* scanStorageOwnerCandidatesSteps(scan: OwnerScan): StorageSteps<OwnerCandidates | "stopped" | undefined> {
+	const { owner, claimDirectory, recordedPath } = scan;
 	const exact: { readonly path: string; readonly stat?: StorageFileStat }[] = [];
 	const recorded: { readonly path: string; readonly metadata?: StorageDecisionMetadata }[] = [];
 	const fallback: { readonly path: string; readonly metadata?: StorageDecisionMetadata }[] = [];
-	/** Reads what `candidate` is without looking at other candidates, so candidates can be read at the same time. */
-	function* classify(
-		candidate: string,
-		listed?: StorageDirectoryEntry,
-	): StorageSteps<ScannedOwnerCandidate | undefined> {
-		// The listing says what an entry is, unless it is a link, which only following it tells, or of a type the file
-		// system did not report.
-		const directory =
-			listed === undefined || listed.symbolicLink || (!listed.directory && !listed.file)
-				? yield* io("isDirectory", candidate)
-				: listed.directory;
-		if (!directory) return undefined;
-		const identityPath = owner.homeIdentity ? storageHomeDecisionFile(candidate) : candidate;
-		const identityStat = yield* statOrAbsenceSteps(identityPath);
-		const identityInfo =
-			identityStat === undefined || identityStat === "absent"
-				? undefined
-				: yield* fileIdentityOfStatSteps(identityPath, identityStat);
-		const isExcludedExact =
-			excludedExactCandidate !== undefined && (yield* sameDirectorySteps(candidate, excludedExactCandidate));
-		if (
-			!isExcludedExact &&
-			identityInfo !== undefined &&
-			identityInfo.identity === owner.identity &&
-			(claimedTarget !== undefined ||
-				!(yield* isReusedParentDecisionInodeSteps(owner, claimDirectory, candidate, identityInfo.stat)))
-		) {
-			return { bucket: "exact", found: { path: candidate, stat: identityInfo.stat } };
-		}
-		// A decision file found absent where its identity was read is absent for reading too; any other failure, such as a
-		// busy or exhausted file system, is read again as before.
-		const decisionReadable = !owner.homeIdentity || identityStat !== "absent";
-		// Only an owner that recorded its decision's ID needs the decision before its directory's identity is compared.
-		let metadata =
-			owner.decisionId !== undefined && decisionReadable
-				? yield* storageDecisionMetadataSteps(candidate)
-				: undefined;
-		if (
-			(owner.decisionId === undefined || metadata?.id !== owner.decisionId) &&
-			(owner.directoryIdentity === undefined || (yield* fileIdentitySteps(candidate)) !== owner.directoryIdentity)
-		)
-			return undefined;
-		if (owner.decisionId === undefined && decisionReadable) metadata = yield* storageDecisionMetadataSteps(candidate);
-		const atRecordedPath = yield* sameDirectorySteps(candidate, recordedPath);
-		const targets = [
-			...(metadata?.targets ?? []),
-			...(yield* configuredRelativeTargetsSteps(candidate, getHomeDir(), undefined, false)),
-		];
-		const physicalCandidate = yield* canonicalPathSteps(candidate);
-		const ownTargets: string[] = [];
-		for (const target of targets) {
-			if (
-				containsPath(physicalCandidate, yield* canonicalPathSteps(resolve(candidate, target))) &&
-				(claimedTarget === undefined ||
-					!pathsEqual(resolve(candidate, target), resolve(candidate, claimedTarget)) ||
-					(yield* io("exists", yield* localTargetMarkerFileSteps(candidate, claimedTarget))))
-			)
-				ownTargets.push(target);
-		}
-		const legacyTargets = owner.legacyTargets;
-		let unownedTargets = ownTargets;
-		if (legacyTargets !== undefined) {
-			unownedTargets = [];
-			for (const target of ownTargets) {
-				if (
-					!legacyTargets.some((legacy) => pathsEqual(resolve(candidate, legacy), resolve(candidate, target))) ||
-					!(yield* hasRelativeTargetEntriesSteps(claimDirectory, candidate, [target], true))
-				)
-					unownedTargets.push(target);
-			}
-		}
-		if (
-			(yield* hasOwnStoreEntriesSteps(candidate, claimDirectory, [])) ||
-			(owner.legacyTargets === undefined && atRecordedPath
-				? yield* hasOwnTargetEntriesSteps(candidate, claimDirectory, ownTargets)
-				: yield* hasRelativeTargetEntriesSteps(candidate, candidate, unownedTargets, true))
-		)
-			return undefined;
-		return { bucket: atRecordedPath ? "recorded" : "fallback", found: { path: candidate, metadata } };
-	}
 	/** Adds a candidate to its kind, unless one added earlier is the same directory: the first one found stays. */
 	function* keep(candidate: ScannedOwnerCandidate): StorageSteps<void> {
 		const kept: { readonly path: string }[] =
@@ -1636,12 +1756,23 @@ function* scanStorageOwnerCandidatesSteps(
 		if (candidate.bucket === "exact") exact.push(candidate.found);
 		else (candidate.bucket === "recorded" ? recorded : fallback).push(candidate.found);
 	}
+	const startedAt = performance.now();
 	try {
-		const atRecordedPath = yield* classify(recordedPath);
+		const atRecordedPath = yield* classifyOwnerCandidateSteps(scan, recordedPath);
 		if (atRecordedPath !== undefined) yield* keep(atRecordedPath);
-		const entries = yield* io("listDirectory", claimDirectory);
-		const candidates = yield* allStorageSteps(entries, (entry) => classify(join(claimDirectory, entry.name), entry));
-		for (const candidate of candidates) {
+		const scanned = yield* scanDirectoryEntriesSteps(claimDirectory, startedAt, (entry) =>
+			classifyOwnerCandidateSteps(scan, join(claimDirectory, entry.name), entry),
+		);
+		if (scanned.stopped !== undefined) {
+			const claim = ownerClaimReads.get(owner)?.file;
+			reportStorageLookup(`owner\0${claimDirectory}\0${claim ?? recordedPath}`, "owner-scan-stopped", true, {
+				message: `Atomic stopped looking for the agent directory that ${claim ?? `the claim in ${claimDirectory}`} names as the owner of storage in ${claimDirectory} after ${scanned.stopped} there, and treats it as gone, so agent directories there use their own storage. If ${recordedPath} was deleted, delete ${claim ?? "that claim"}; if it moved, replace that file's contents with its new absolute path.`,
+				directory: claimDirectory,
+				owner: recordedPath,
+			});
+			return "stopped";
+		}
+		for (const candidate of scanned.results) {
 			if (candidate !== undefined) yield* keep(candidate);
 		}
 	} catch {
@@ -1732,14 +1863,14 @@ function* maybeDisplaceConflictingExactCandidateSteps(
 		return { ownerPath: candidate, isSelf };
 	}
 
-	const demoted = yield* scanStorageOwnerCandidatesSteps(
+	const demoted = yield* scanStorageOwnerCandidatesSteps({
 		owner,
 		claimDirectory,
 		claimedTarget,
 		recordedPath,
-		candidate,
-	);
-	if (demoted === undefined) return { ownerPath: candidate, isSelf };
+		excludedExactCandidate: candidate,
+	});
+	if (demoted === undefined || demoted === "stopped") return { ownerPath: candidate, isSelf };
 	if (demoted.exact.length > 0) {
 		if (demoted.exact.length !== 1) return { ownerPath: candidate, isSelf };
 		const other = demoted.exact[0]!.path;
@@ -1780,8 +1911,26 @@ function* resolveStorageOwnerForCallerSteps(
 			context,
 		);
 	}
-	const scanned = yield* scanStorageOwnerCandidatesSteps(owner, claimDirectory, claimedTarget, path);
+	const scan: OwnerScan = { owner, claimDirectory, claimedTarget, recordedPath: path };
+	const known = yield* knownOwnerScanOutcomeSteps(scan);
+	// A caller that would itself be a candidate looks again, so an owner that is back under another name finds itself.
+	if (
+		known === "stopped" ||
+		(known === "missing" &&
+			(context === undefined || (yield* classifyOwnerCandidateSteps(scan, context.path)) === undefined))
+	)
+		return { ownerPath: undefined };
+	const version = yield* directoryVersionSteps(claimDirectory);
+	const scanned = yield* scanStorageOwnerCandidatesSteps(scan);
+	if (scanned === "stopped") {
+		if (version !== undefined) ownerScanOutcomes.set(ownerScanKey(scan), { version, outcome: "stopped" });
+		return { ownerPath: undefined };
+	}
 	if (scanned === undefined) return { ownerPath: undefined };
+	if (scanned.exact.length === 0 && scanned.recorded.length === 0 && scanned.fallback.length === 0) {
+		yield* recordMissingOwnerSteps(scan, version);
+		return { ownerPath: undefined };
+	}
 	if (scanned.exact.length > 0) {
 		if (scanned.exact.length !== 1) return { ownerPath: undefined };
 		const soleExact = scanned.exact[0]!;
@@ -1824,19 +1973,97 @@ function* refreshStorageOwnerSteps(
 		current.directoryIdentity === owner.directoryIdentity &&
 		current.decisionId === owner.decisionId &&
 		current.relativePath === owner.relativePath &&
-		current.homeIdentity === owner.homeIdentity
+		current.homeIdentity === owner.homeIdentity &&
+		owner.ownerMissing === undefined
 	)
 		return;
+	yield* replaceClaimFileSteps(file, `${JSON.stringify(current)}\n`, 0o600);
+}
+
+/**
+ * Replaces a claim by writing `contents` to a staged file and renaming it over the claim. With `unchanged`, only while the
+ * claim still reads `unchanged` just before the rename, so a claim another process wrote since is kept.
+ */
+function* replaceClaimFileSteps(
+	file: string,
+	contents: string,
+	mode: number | undefined,
+	unchanged?: string,
+): StorageSteps<"replaced" | "changed" | "failed"> {
 	const staged = `${file}.${randomUUID()}.tmp`;
 	try {
-		yield* io("writeNewFile", staged, `${JSON.stringify(current)}\n`, 0o600);
+		yield* io("writeNewFile", staged, contents, mode);
+		if (unchanged !== undefined) {
+			const current = yield* readPublishedClaimSteps(file);
+			if (current.state !== "published" || current.contents !== unchanged) return "changed";
+		}
 		yield* io("rename", staged, file);
+		return "replaced";
 	} catch {
+		return "failed";
 	} finally {
 		try {
 			yield* io("remove", staged);
 		} catch {}
 	}
+}
+
+/**
+ * What lookups in this process concluded about a claim whose owner they looked for through every entry of its directory
+ * and did not find, or stopped looking for, with the version of that directory they looked through.
+ */
+const ownerScanOutcomes = new Map<string, { readonly version: string; readonly outcome: "missing" | "stopped" }>();
+
+function ownerScanKey(scan: OwnerScan): string {
+	return [scan.claimDirectory, scan.claimedTarget ?? "", scan.recordedPath, JSON.stringify(scan.owner)].join("\0");
+}
+
+/** The directory's identity and modification time, which changes when an entry is added, removed or renamed. */
+function* directoryVersionSteps(path: string): StorageSteps<string | undefined> {
+	const stat = yield* statIfReachableSteps(path);
+	return stat === undefined ? undefined : `${stat.dev}:${stat.ino}:${stat.mtimeNs}`;
+}
+
+/**
+ * Whether looking for `scan`'s owner through its claim's directory is known to find none, because the claim records so
+ * for the directory it is in, or a lookup in this process found none or stopped while the directory has not changed.
+ */
+function* knownOwnerScanOutcomeSteps(scan: OwnerScan): StorageSteps<"missing" | "stopped" | undefined> {
+	const missing = scan.owner.ownerMissing;
+	if (missing !== undefined && missing.parent === (yield* fileIdentitySteps(scan.claimDirectory))) return "missing";
+	const known = ownerScanOutcomes.get(ownerScanKey(scan));
+	if (known === undefined || known.version !== (yield* directoryVersionSteps(scan.claimDirectory))) return undefined;
+	return known.outcome;
+}
+
+/**
+ * Records that no entry of a claim's directory is the owner it names, so the next lookup does not look through it again.
+ * A parent claim records it itself, replaced only if it still reads as it did when it was read. A claim that cannot be
+ * replaced, such as one in a read-only directory, or of a storage target, is remembered in this process instead.
+ * `version` is the directory's version from before it was looked through.
+ */
+function* recordMissingOwnerSteps(scan: OwnerScan, version: string | undefined): StorageSteps<void> {
+	const read = ownerClaimReads.get(scan.owner);
+	const file = join(scan.claimDirectory, PARENT_CLAIM_FILE);
+	const parent = yield* fileIdentitySteps(scan.claimDirectory);
+	if (read !== undefined && scan.claimedTarget === undefined && read.file === file && parent !== undefined) {
+		if (scan.owner.ownerMissing?.parent === parent) return;
+		const created = scan.owner.ownerMissing?.claimBirthtimeNs ?? (yield* statIfReachableSteps(file))?.birthtimeNs;
+		const claim = {
+			...(JSON.parse(read.contents) as object),
+			ownerMissing: { parent, ...(created ? { claimBirthtimeNs: String(created) } : {}) },
+		};
+		const replaced = yield* replaceClaimFileSteps(file, `${JSON.stringify(claim)}\n`, undefined, read.contents);
+		if (replaced === "replaced") {
+			reportStorageLookup(`missing\0${file}\0${read.contents}`, "parent-owner-missing-recorded", false, {
+				message: `No entry of ${scan.claimDirectory} is ${scan.recordedPath}, which ${file} names as the owner of the Atomic store there, so Atomic recorded that in the claim and no longer looks for it. If that agent directory is back under another name, it uses the store again when it next starts; for other agent directories to see it before that, replace the contents of ${file} with its new absolute path.`,
+				claim: file,
+				owner: scan.recordedPath,
+			});
+		}
+		if (replaced !== "failed") return;
+	}
+	if (version !== undefined) ownerScanOutcomes.set(ownerScanKey(scan), { version, outcome: "missing" });
 }
 
 function* parentStorageOwnerSteps(parent: string, context?: OwnerLookupContext): StorageSteps<string | undefined> {
@@ -2488,5 +2715,7 @@ export function resetStorageHomeCacheForTests(): void {
 	storageTargetDecisions = new WeakMap();
 	defaultTargetClaims = new WeakMap();
 	priorUseSnapshots.clear();
+	ownerScanOutcomes.clear();
+	reportedStorageLookups.clear();
 	lastStorageHome = undefined;
 }
