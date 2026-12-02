@@ -642,7 +642,7 @@ async function promptInternal(this: AgentSession, text: string, options?: Prompt
 			await this._checkCompaction(lastAssistant, false);
 			assertCurrent();
 		}
-		await prepareSessionMemoryGuideline();
+		await untilSessionEnds(prepareSessionMemoryGuideline(this._baseSystemPromptOptions), lifetime);
 		assertCurrent();
 
 		// Emit before_agent_start before normalizing images so extension-driven model

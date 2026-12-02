@@ -11,6 +11,7 @@ import {
 import { afterEach, beforeEach, test, vi } from "vitest";
 import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.ts";
 import { makeTempDirectory, removeTempDirectory } from "../../../test/helpers/runtime.js";
+import type { AgentSession } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
@@ -21,6 +22,15 @@ import { buildSessionMemoryGuideline } from "../src/core/system-prompt.ts";
 import { createHarness, type Harness } from "./test-harness.js";
 import { createTestResourceLoader } from "./utilities.js";
 
+/** How long a prompt may take to reach the lookup it waits for: its preparation runs in memory. */
+const PROMPT_PREPARATION_TIMEOUT_MS = 10_000;
+
+interface HeldListing {
+	readonly path: string;
+	readonly reached: PromiseWithResolvers<void>;
+	readonly released: PromiseWithResolvers<void>;
+}
+
 /**
  * Every directory listed with a blocking call and without one, as a resolved path, and a directory whose non-blocking
  * listing waits until the test lets it go on.
@@ -28,7 +38,7 @@ import { createTestResourceLoader } from "./utilities.js";
 const listings = vi.hoisted(() => ({
 	blocking: [] as string[],
 	nonBlocking: [] as string[],
-	held: undefined as { readonly path: string; readonly released: Promise<void> } | undefined,
+	held: undefined as HeldListing | undefined,
 }));
 
 vi.mock("node:fs", async (original) => {
@@ -49,7 +59,11 @@ vi.mock("node:fs/promises", async (original) => {
 		opendir: async (...args: Parameters<typeof fs.opendir>) => {
 			const path = resolve(String(args[0]));
 			listings.nonBlocking.push(path);
-			if (listings.held?.path === path) await listings.held.released;
+			const held = listings.held;
+			if (held?.path === path) {
+				held.reached.resolve();
+				await held.released.promise;
+			}
 			return fs.opendir(...args);
 		},
 	};
@@ -57,7 +71,7 @@ vi.mock("node:fs/promises", async (original) => {
 
 let root: string;
 let harness: Harness | undefined;
-const cleanups: (() => void)[] = [];
+const cleanups: (() => void | Promise<void>)[] = [];
 const previousAgentDir = process.env.ATOMIC_CODING_AGENT_DIR;
 
 beforeEach(() => {
@@ -66,10 +80,13 @@ beforeEach(() => {
 	listings.nonBlocking.length = 0;
 });
 
-afterEach(() => {
-	for (const cleanup of cleanups.splice(0).reverse()) cleanup();
-	harness?.cleanup();
-	harness = undefined;
+afterEach(async () => {
+	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+	if (harness) {
+		await harness.session.dispose();
+		harness.cleanup();
+		harness = undefined;
+	}
 	listings.held = undefined;
 	if (previousAgentDir === undefined) delete process.env.ATOMIC_CODING_AGENT_DIR;
 	else process.env.ATOMIC_CODING_AGENT_DIR = previousAgentDir;
@@ -93,53 +110,16 @@ function useAgentDirBesideGoneOwner(): { readonly parent: string; readonly agent
 	return { parent, agentDir };
 }
 
-function systemPromptOf(context: Context | undefined): string {
-	return (context?.messages ?? [])
-		.flatMap((message) => (message.role === "system" ? [getSystemMessageText(message)] : []))
-		.join("\n");
+/** Makes the non-blocking listing of `path` wait until the test ends. */
+function holdListing(path: string): HeldListing {
+	const held: HeldListing = { path, reached: Promise.withResolvers(), released: Promise.withResolvers() };
+	listings.held = held;
+	cleanups.push(() => held.released.resolve());
+	return held;
 }
 
-function sessionMemoryOf(prompt: string): string {
-	const start = prompt.indexOf("**Session memory**");
-	assert.ok(start >= 0, prompt);
-	return prompt.slice(start, prompt.indexOf("\n- ", start));
-}
-
-/** The guideline as building the prompt found it before #6974: with blocking calls, nothing cached yet. */
-function guidelineFoundWithBlockingCalls(tools: readonly string[], cwd: string): string | undefined {
-	resetStorageHomeCacheForTests();
-	return buildSessionMemoryGuideline(tools, cwd, "section");
-}
-
-function defaultDatabaseLine(agentDir: string): string {
-	return `  - Only as a fallback, and by default: sessions are in the SQLite file \`${join(agentDir, "workflows", "journal.sqlite")}\`, which \`rg\` cannot read.`;
-}
-
-test("finds where sessions are stored without blocking the event loop on the first prompt (#6974)", async () => {
-	const { parent, agentDir } = useAgentDirBesideGoneOwner();
-	harness = await createHarness({ responses: ["first", "second"], resourceLoader: createTestResourceLoader() });
-
-	await harness.session.prompt("first");
-	await harness.session.prompt("second");
-
-	assert.deepEqual(
-		listings.blocking.filter((path) => path === parent),
-		[],
-	);
-	assert.deepEqual(
-		listings.nonBlocking.filter((path) => path === parent),
-		[parent],
-	);
-	const guideline = sessionMemoryOf(systemPromptOf(harness.faux.contexts[0]));
-	assert.ok(guideline.includes(defaultDatabaseLine(agentDir)), guideline);
-	assert.equal(guideline, guidelineFoundWithBlockingCalls(harness.session.getActiveToolNames(), harness.tempDir));
-});
-
-test("a first prompt sent while the session's own lookup is still running waits for it (#6974)", async () => {
-	const { parent, agentDir } = useAgentDirBesideGoneOwner();
-	let release = (): void => {};
-	listings.held = { path: parent, released: new Promise<void>((resolve) => (release = resolve)) };
-	cleanups.push(() => release());
+/** A session made as Atomic makes one, with `tools`, whose model records the system prompt of each request. */
+async function openSession(tools: string[]): Promise<{ readonly session: AgentSession; readonly prompts: string[] }> {
 	const prompts: string[] = [];
 	const base = getFixtureModel("anthropic", "claude-sonnet-4-5")!;
 	const model: Model<"anthropic-messages"> = { ...base, provider: "owner-scan", id: "claude", name: "Claude" };
@@ -187,14 +167,65 @@ test("a first prompt sent while the session's own lookup is still running waits 
 		sessionManager: SessionManager.inMemory(),
 		resourceLoader: createTestResourceLoader(),
 		builtins: { subagents: false, intercom: false, mcp: false, "web-access": false },
-		tools: ["read"],
+		tools,
 	});
 	cleanups.push(() => session.dispose());
+	return { session, prompts };
+}
+
+function systemPromptOf(context: Context | undefined): string {
+	return (context?.messages ?? [])
+		.flatMap((message) => (message.role === "system" ? [getSystemMessageText(message)] : []))
+		.join("\n");
+}
+
+function sessionMemoryOf(prompt: string): string {
+	const start = prompt.indexOf("**Session memory**");
+	assert.ok(start >= 0, prompt);
+	return prompt.slice(start, prompt.indexOf("\n- ", start));
+}
+
+/** The guideline as building the prompt found it before #6974: with blocking calls, nothing cached yet. */
+function guidelineFoundWithBlockingCalls(tools: readonly string[], cwd: string): string | undefined {
+	resetStorageHomeCacheForTests();
+	return buildSessionMemoryGuideline(tools, cwd, "section");
+}
+
+function defaultDatabaseLine(agentDir: string): string {
+	return `  - Only as a fallback, and by default: sessions are in the SQLite file \`${join(agentDir, "workflows", "journal.sqlite")}\`, which \`rg\` cannot read.`;
+}
+
+test("finds where sessions are stored without blocking the event loop on the first prompt (#6974)", async () => {
+	// The harness finds where the agent directory it starts with stores sessions; the prompt has to find this one.
+	harness = await createHarness({ responses: ["first", "second"], resourceLoader: createTestResourceLoader() });
+	const { parent, agentDir } = useAgentDirBesideGoneOwner();
+
+	await harness.session.prompt("first");
+	await harness.session.prompt("second");
+
+	assert.deepEqual(
+		listings.blocking.filter((path) => path === parent),
+		[],
+	);
+	assert.deepEqual(
+		listings.nonBlocking.filter((path) => path === parent),
+		[parent],
+	);
+	const guideline = sessionMemoryOf(systemPromptOf(harness.faux.contexts[0]));
+	assert.ok(guideline.includes(defaultDatabaseLine(agentDir)), guideline);
+	assert.equal(guideline, guidelineFoundWithBlockingCalls(harness.session.getActiveToolNames(), harness.tempDir));
+});
+
+test("a first prompt sent while the session's own lookup is still running waits for it (#6974)", async () => {
+	const { parent, agentDir } = useAgentDirBesideGoneOwner();
+	const held = holdListing(parent);
+	const { session, prompts } = await openSession(["read"]);
+	await held.reached.promise;
 
 	const answered = session.prompt("first");
 	await new Promise((settle) => setImmediate(settle));
 	assert.deepEqual(prompts, []);
-	release();
+	held.released.resolve();
 	await answered;
 
 	assert.deepEqual(
@@ -209,4 +240,54 @@ test("a first prompt sent while the session's own lookup is still running waits 
 	const guideline = sessionMemoryOf(prompts[0]!);
 	assert.ok(guideline.includes(defaultDatabaseLine(agentDir)), guideline);
 	assert.equal(guideline, guidelineFoundWithBlockingCalls(session.getActiveToolNames(), root));
+});
+
+test("stopping or closing a session does not wait for the lookup its first prompt waits for (#6974)", async () => {
+	const { parent } = useAgentDirBesideGoneOwner();
+	const held = holdListing(parent);
+	const { session, prompts } = await openSession(["read"]);
+	await held.reached.promise;
+	const answered = session.prompt("first").then(
+		() => undefined,
+		(error: unknown) => error,
+	);
+	const preparing = session as unknown as { readonly _isPreparingRun: false | "user" | "custom" };
+	await vi.waitFor(() => assert.equal(preparing._isPreparingRun, "user"), {
+		timeout: PROMPT_PREPARATION_TIMEOUT_MS,
+	});
+
+	await session.abort();
+	await session.dispose();
+
+	assert.equal(((await answered) as { readonly code?: string } | undefined)?.code, "SessionClosed");
+	assert.deepEqual(prompts, []);
+});
+
+test("a prompt does not wait for a lookup whose result a blocking lookup has already found (#6974)", async () => {
+	const { parent, agentDir } = useAgentDirBesideGoneOwner();
+	const held = holdListing(parent);
+	const { session, prompts } = await openSession(["read"]);
+	await held.reached.promise;
+	assert.ok(session.systemPrompt.includes(defaultDatabaseLine(agentDir)));
+
+	await session.prompt("first");
+
+	assert.equal(prompts.length, 1);
+	assert.ok(sessionMemoryOf(prompts[0]!).includes(defaultDatabaseLine(agentDir)));
+});
+
+test("a session whose prompt never names where sessions are stored does not wait to find it (#6974)", async () => {
+	const { parent } = useAgentDirBesideGoneOwner();
+	const held = holdListing(parent);
+	const { session, prompts } = await openSession([]);
+	await held.reached.promise;
+
+	await session.prompt("first");
+
+	assert.equal(prompts.length, 1);
+	assert.ok(!prompts[0]!.includes("**Session memory**"), prompts[0]);
+	assert.deepEqual(
+		listings.blocking.filter((path) => path === parent),
+		[],
+	);
 });
