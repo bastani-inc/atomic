@@ -75,6 +75,7 @@ import {
 	recordBlueprintContext,
 	setUpResumedBlueprints,
 } from "./blueprint/resume.ts";
+import { CheckoutComparisons } from "./checkout-comparisons.ts";
 import { isResumePreconditionError, type ResumeEntryPoint } from "./errors.ts";
 import { isResumeFailure } from "./failure.ts";
 import { LfsDownloads } from "./lfs-downloads.ts";
@@ -434,14 +435,24 @@ async function prepareSessionResumeWithTimings(
 		if (blueprintBuildShared(session.getSessionId())) handOverBuildTimings(session.getSessionId(), recorded);
 		else await recordResumeTimings(session, recorded);
 	};
+	// A pooled worktree another session owns is restored fresh, as if it were gone (#4748).
+	const comparisons = new CheckoutComparisons(
+		VERIFY_CONCURRENCY,
+		async (snapshot, root, signal) =>
+			(await pooledWorktreeOwnedElsewhere(storeDir, root, sessionManager.getSessionId())) ||
+			worktreeNeedsRestore(snapshot, root, { ...options, signal }),
+		options.signal,
+	);
 	let prepared: PreparedSessionResume;
 	try {
 		options.signal?.throwIfAborted();
-		prepared = await timings.run(() => prepareResume(sessionManager, options, buildSettled));
+		prepared = await timings.run(() => prepareResume(sessionManager, options, buildSettled, comparisons));
 	} catch (error) {
+		await comparisons.settle();
 		await releaseSessionWorktrees(sessionManager);
 		throw error;
 	}
+	await comparisons.settle();
 	if (prepared.status === "ready") await holdSessionWorktrees(sessionManager, prepared.sessionManager, storeDir);
 	else await releaseSessionWorktrees(sessionManager);
 	if (prepared.status === "ready" && timings.recordedWork) {
@@ -459,6 +470,7 @@ async function prepareResume(
 	sessionManager: SessionManager,
 	options: PrepareSessionResumeOptions,
 	buildSettled: (session: SessionManager) => Promise<void>,
+	comparisons: CheckoutComparisons,
 ): Promise<PreparedSessionResume> {
 	const io = options.io ?? defaultResumePreflightIo;
 	const storeDir = resolve(options.storeDir ?? defaultWorktreeSnapshotStoreDir());
@@ -478,23 +490,12 @@ async function prepareResume(
 		message: formatLapsedPinNotice(lapsed),
 	}));
 	notices.push(...(await setAsideCancelledBuilds(sessionManager, storeDir, options)));
-	const checkoutCount = (await currentWorktreeSnapshots(sessionManager)).size;
+	const recorded = await currentWorktreeSnapshots(sessionManager);
 	options.onProgress?.(
-		`Checking ${checkoutCount === 1 ? "1 checkout" : `${checkoutCount} checkouts`} against the session's snapshots`,
+		`Checking ${recorded.size === 1 ? "1 checkout" : `${recorded.size} checkouts`} against the session's snapshots`,
 	);
-	const verified = new Map<string, Promise<boolean>>();
-	const verifyOnce = (snapshot: WorktreeSnapshot, root: string): Promise<boolean> => {
-		const key = `${snapshot.id}\0${resolve(root)}`;
-		let verification = verified.get(key);
-		if (verification === undefined) {
-			// A pooled worktree another session owns is restored fresh, as if it were gone (#4748).
-			verification = pooledWorktreeOwnedElsewhere(storeDir, root, sessionManager.getSessionId()).then(
-				(elsewhere) => elsewhere || worktreeNeedsRestore(snapshot, root, options),
-			);
-			verified.set(key, verification);
-		}
-		return verification;
-	};
+	const verifyOnce = (snapshot: WorktreeSnapshot, root: string): Promise<boolean> =>
+		comparisons.needsRestore(snapshot, root);
 	// Which partly restored worktrees are still as the restore left them, compared once per resume.
 	let partialOnce: Promise<Set<string>> | undefined;
 	const partial = (): Promise<Set<string>> => {
@@ -503,6 +504,14 @@ async function prepareResume(
 	};
 	// A checkout restored only partly is compared with the snapshot it lacks, which stays its restore target (#4922).
 	const match = await latestSessionSnapshotAsync(sessionManager, await latestRestoreTargets(sessionManager));
+	// The checkout the session works in is compared first, and the others at the same time: each is read below where it
+	// decides something.
+	const others = [...recorded].filter(([root]) => root !== match?.root);
+	comparisons.start(
+		[...(match === undefined ? [] : [[match.root, match.snapshot] as const]), ...others].filter(
+			([root]) => !options.keepInPlace?.has(root),
+		),
+	);
 	let git: GitProbe | undefined;
 	let reused: WorktreeRootMapping | undefined;
 	let needsRestore: boolean;
@@ -511,6 +520,7 @@ async function prepareResume(
 			match !== undefined && !options.keepInPlace?.has(match.root) && (await verifyOnce(match.snapshot, match.root));
 	} catch (error) {
 		if (!isGitUnavailableError(error)) throw error;
+		await comparisons.settle();
 		return continueWithoutGit(sessionManager, error, storeDir, options);
 	}
 	const project =
@@ -544,13 +554,24 @@ async function prepareResume(
 		kept.length > 0 ? { ...options, keepInPlace: new Set([...(options.keepInPlace ?? []), ...kept]) } : options;
 	if (match !== undefined && !keepsOwnCheckout && needsRestore) {
 		git = { unavailable: await io.probeGit(options.signal) };
+		const choose = options.chooseDirtyCheckout;
 		const reuse =
 			git.unavailable === undefined
-				? await reuseLaunchCheckout(match, sessionManager.getSessionId(), options)
+				? await reuseLaunchCheckout(match, sessionManager.getSessionId(), {
+						...options,
+						// A checkout can change while the user answers: the others are compared once the user has.
+						chooseDirtyCheckout:
+							choose &&
+							(async (prompt) => {
+								await comparisons.forgetAllBut(match.snapshot, match.root);
+								return choose(prompt);
+							}),
+					})
 				: undefined;
 		if (reuse?.kind === "cancelled") return { status: "cancelled" };
 		if (reuse?.kind === "reused" && !reuse.matches) {
 			await recordReuse(sessionManager, reuse.mapping);
+			await comparisons.settle();
 			return continueInChosenCheckout(sessionManager, reuse, storeDir, options);
 		}
 		if (reuse?.kind === "reused") {
@@ -566,6 +587,8 @@ async function prepareResume(
 		verifyOnce,
 		partial,
 	);
+	// Every comparison that decides something has been read: none still runs while the checkouts are restored.
+	await comparisons.settle();
 	if (candidates.targets.length > 0) git ??= { unavailable: await io.probeGit(options.signal) };
 	const plan = planRestores(candidates, git?.unavailable);
 	notices.push(...plan.left.values());
