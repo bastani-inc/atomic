@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- `/tree` opens faster on a long session resumed with only its recent history. Atomic now reads the tree's outline 1,024 entries at a time instead of 64, which takes about 49 reads instead of about 780 for 50,000 entries ([#6988](https://github.com/bastani-inc/atomic/pull/6988))
 - `bash`, `powershell`, `read` and `search` now reject a malformed wait with one error that names every problem: a missing `id`, each field to remove, such as `timeout`, `wait` or `cwd` added to `{ action: "wait", id }`, and a bad `budgetMs`. The error gives an example in the tool's own task ID format, `history-3` for `read` and `search`, and says where to wait for anything else. Their descriptions now say which fields a wait takes and that `read` and `search` waits only observe a background `history://` call, so models such as GPT-6.2 Astra no longer repeat the same invalid wait ([#6971](https://github.com/bastani-inc/atomic/issues/6971))
 - `ask_user_question` shortens a `header` over 16 characters with "…" instead of rejecting the call ([#6971](https://github.com/bastani-inc/atomic/issues/6971))
 - `kill` given a subagent's task ID says it is a subagent and to stop it with `subagent({ action: "quit", id })`, a `todo` call without an `id` names the action and the ID form, and the `todo` `status` description says which statuses close a todo ([#6971](https://github.com/bastani-inc/atomic/issues/6971))
