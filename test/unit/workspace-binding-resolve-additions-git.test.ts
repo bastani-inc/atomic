@@ -1732,7 +1732,7 @@ describe("bindings racing an addition or its repair (#4429)", () => {
 describe("workspace git phases (#3109)", () => {
 	test("runs every git command of a binding in its phase, network ones as clone or fetch (#3109)", async () => {
 		const remote = createRemote(dirs.root, "phases");
-		const store = sharedStorePath(classifyRepository(remote.url) as never);
+		const store = await sharedStorePath(classifyRepository(remote.url) as never);
 		const worktrees = join(dirs.home, "worktrees", "file", basename(store, ".git"));
 		const record = transcriptOf({
 			url: remote.url,
@@ -1844,7 +1844,7 @@ describe("workspace git phases (#3109)", () => {
 		assert.equal(result.code, "filesystem-failed");
 		assert.equal(result.fields.operation, "create directory");
 		assert.equal(result.fields.errno, "ENOTDIR");
-		assert.equal(result.fields.path, dirname(sharedStorePath(classifyRepository(remote.url) as never)));
+		assert.equal(result.fields.path, dirname(await sharedStorePath(classifyRepository(remote.url) as never)));
 		assert.equal(result.retryable, false);
 		assert.equal((result.cause as NodeJS.ErrnoException).code, "ENOTDIR");
 		assert.deepEqual(
@@ -1856,7 +1856,7 @@ describe("workspace git phases (#3109)", () => {
 
 	test("reports a leftover store directory with content as in the way instead of overwriting it (#3109)", async () => {
 		const remote = createRemote(dirs.root, "occupied-store");
-		const store = sharedStorePath(classifyRepository(remote.url) as never);
+		const store = await sharedStorePath(classifyRepository(remote.url) as never);
 		mkdirSync(store, { recursive: true });
 		writeFileSync(join(store, "unrelated.txt"), "not a git store\n");
 		const error = await rejection(resolveWorkspace(workspace({ repo: remote.url, branch: "x" })));
@@ -1902,10 +1902,10 @@ describe.skipIf(process.platform === "win32")("workspace resolution under inject
 		return withInjectedGit(dirs.root, { FAKE_GIT_MODE: mode }, body);
 	}
 
-	function storeParent(url: string): string {
+	async function storeParent(url: string): Promise<string> {
 		const remote = classifyRepository(url);
 		assert.ok(remote?.kind === "remote");
-		return dirname(sharedStorePath(remote));
+		return dirname(await sharedStorePath(remote));
 	}
 
 	test("removes a staging clone whose fetch failed and reports the fetch (#3109)", async () => {
@@ -1917,7 +1917,7 @@ describe.skipIf(process.platform === "win32")("workspace resolution under inject
 		assert.equal(error.fields.phase, "fetch");
 		assert.equal(error.fields.detail, "injected fetch failure");
 		assert.equal(error.cleanupCause, undefined);
-		assert.deepEqual(readdirSync(storeParent(remote.url)), []);
+		assert.deepEqual(readdirSync(await storeParent(remote.url)), []);
 	});
 
 	test("keeps the fetch failure primary when the staging clone cannot be removed (#3109)", async () => {
@@ -1935,7 +1935,7 @@ describe.skipIf(process.platform === "win32")("workspace resolution under inject
 		const binding = await withFakeGit("winner-store", () =>
 			resolveWorkspace(workspace({ repo: remote.url, branch: "x" })),
 		);
-		assert.equal(binding.repository, realpathSync(sharedStorePath(classifyRepository(remote.url) as never)));
+		assert.equal(binding.repository, realpathSync(await sharedStorePath(classifyRepository(remote.url) as never)));
 		assert.equal(git(binding.worktree, "rev-parse", "HEAD"), git(remote.seed, "rev-parse", "HEAD"));
 	});
 
@@ -1950,7 +1950,7 @@ describe.skipIf(process.platform === "win32")("workspace resolution under inject
 
 	test("replaces an empty leftover store directory with a fresh clone (#3109)", async () => {
 		const remote = createRemote(dirs.root, "leftover-store");
-		const store = sharedStorePath(classifyRepository(remote.url) as never);
+		const store = await sharedStorePath(classifyRepository(remote.url) as never);
 		mkdirSync(store, { recursive: true });
 		const binding = await resolveWorkspace(workspace({ repo: remote.url, branch: "x" }));
 		assert.equal(existsSync(join(store, "HEAD")), true);
@@ -1979,7 +1979,7 @@ describe.skipIf(process.platform === "win32")("workspace resolution under inject
 	test("a second resolution waits for a worktree another one is still adding (#3109)", async () => {
 		const remote = createRemote(dirs.root, "slow-add");
 		await resolveWorkspace(workspace({ repo: remote.url, branch: "main" }));
-		const store = sharedStorePath(classifyRepository(remote.url) as never);
+		const store = await sharedStorePath(classifyRepository(remote.url) as never);
 		const target = join(dirs.home, "worktrees", "file", basename(store, ".git"), "race");
 		await withFakeGit("slow-worktree-add", async () => {
 			const first = resolveWorkspace(workspace({ repo: remote.url, branch: "race" }));

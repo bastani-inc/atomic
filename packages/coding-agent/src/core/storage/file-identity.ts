@@ -175,8 +175,9 @@ type AsyncStorageIo = {
 
 export type StorageSteps<T> = Generator<StorageRequest, T, unknown>;
 
-interface ClaimRenamer {
-	readonly renameNoReplace: (from: string, to: string) => boolean;
+/** The native addon's no-replace renames, as the addon exports them. */
+export interface ClaimRenamer {
+	readonly renameNoReplace?: (from: string, to: string) => boolean;
 	readonly renameNoReplaceAsync?: (from: string, to: string) => Promise<boolean>;
 }
 
@@ -187,20 +188,32 @@ function nativeClaimRenamer(): ClaimRenamer | null {
 		claimRenamer = null;
 		for (const anchor of [import.meta.url, process.execPath]) {
 			try {
-				const binding = createRequire(anchor)("@bastani/atomic-natives") as Partial<ClaimRenamer>;
+				const binding = createRequire(anchor)("@bastani/atomic-natives") as ClaimRenamer;
 				if (typeof binding.renameNoReplace === "function") {
-					claimRenamer = {
-						renameNoReplace: binding.renameNoReplace,
-						...(typeof binding.renameNoReplaceAsync === "function"
-							? { renameNoReplaceAsync: binding.renameNoReplaceAsync }
-							: {}),
-					};
+					claimRenamer = binding;
 					break;
 				}
 			} catch {}
 		}
 	}
 	return claimRenamer;
+}
+
+/**
+ * Renames `from` to `to` unless `to` exists, with the addon's non-blocking rename: true when renamed, false when `to`
+ * exists. Undefined without that rename, which leaves the claim to exclusive create, as without the addon.
+ */
+export async function renameNoReplaceWithoutBlocking(
+	renamer: ClaimRenamer | null,
+	from: string,
+	to: string,
+): Promise<boolean | undefined> {
+	if (typeof renamer?.renameNoReplaceAsync !== "function") return undefined;
+	try {
+		return await renamer.renameNoReplaceAsync(from, to);
+	} catch (error) {
+		throw withNativeErrorCode(error);
+	}
 }
 
 /** Windows system error numbers a native call reports, as the errno codes Node reports for them. */
@@ -286,7 +299,7 @@ const syncIo: StorageIo = {
 	link: (from, to) => linkSync(from, to),
 	renameNoReplace: (from, to) => {
 		try {
-			return nativeClaimRenamer()?.renameNoReplace(from, to);
+			return nativeClaimRenamer()?.renameNoReplace?.(from, to);
 		} catch (error) {
 			throw withNativeErrorCode(error);
 		}
@@ -335,17 +348,7 @@ const asyncIo: AsyncStorageIo = {
 	writeNewFile: (path, contents, mode) =>
 		writeFile(path, contents, mode === undefined ? { flag: "wx" } : { flag: "wx", mode }),
 	link: (from, to) => link(from, to),
-	renameNoReplace: async (from, to) => {
-		const renamer = nativeClaimRenamer();
-		if (renamer === null) return undefined;
-		try {
-			return renamer.renameNoReplaceAsync === undefined
-				? renamer.renameNoReplace(from, to)
-				: await renamer.renameNoReplaceAsync(from, to);
-		} catch (error) {
-			throw withNativeErrorCode(error);
-		}
-	},
+	renameNoReplace: (from, to) => renameNoReplaceWithoutBlocking(nativeClaimRenamer(), from, to),
 	rename: (from, to) => rename(from, to),
 	remove: (path) => rm(path, { force: true }),
 	mkdir: async (path) => {

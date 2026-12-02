@@ -298,7 +298,7 @@ describe("workspace resolution details (#3109)", () => {
 		const bound = await resolveWorkspace(workspace({ repo: remote.url }));
 		const segments = classifyRepository(remote.url)!;
 		assert.ok(segments.kind === "remote");
-		assert.equal(bound.repository, sharedStorePath(segments));
+		assert.equal(bound.repository, await sharedStorePath(segments));
 		const fileKey = `paths-remote-${createHash("sha256").update(segments.segments.join("/")).digest("hex").slice(0, 12)}`;
 		assert.equal(bound.repository, join(dirs.home, "repos", "file", `${fileKey}.git`));
 		assert.equal(bound.worktree, join(dirs.home, "worktrees", "file", fileKey, "main"));
@@ -306,7 +306,7 @@ describe("workspace resolution details (#3109)", () => {
 		assert.equal(bound.base, "origin/main");
 		const short = (name: string) => createHash("sha256").update(name).digest("hex").slice(0, 12);
 		assert.equal(
-			sharedStorePath({ kind: "remote", url: "x", host: "git.example.com:8443", segments: ["team a", "svc"] }),
+			await sharedStorePath({ kind: "remote", url: "x", host: "git.example.com:8443", segments: ["team a", "svc"] }),
 			join(
 				dirs.home,
 				"repos",
@@ -502,7 +502,7 @@ describe("workspace resolution details (#3109)", () => {
 		assert.equal(error.cleanupCause, undefined, "removing the staging clone succeeded");
 		const remote = classifyRepository(url);
 		assert.ok(remote?.kind === "remote");
-		assert.deepEqual(readdirSync(dirname(sharedStorePath(remote))), [], "the staging clone was removed");
+		assert.deepEqual(readdirSync(dirname(await sharedStorePath(remote))), [], "the staging clone was removed");
 	});
 
 	test("a cancelled waiter stops waiting while the shared clone finishes for the others (#3109)", async () => {
@@ -644,9 +644,9 @@ describe("shared stores follow the remote (#3109)", () => {
 		assert.notEqual(a.repository, b.repository);
 		assert.deepEqual(a.remotes, [plus.url]);
 		assert.deepEqual(b.remotes, [underscore.url]);
-		const scp = sharedStorePath({ kind: "remote", url: "x", host: "host", segments: ["..", "..", "escape"] });
+		const scp = await sharedStorePath({ kind: "remote", url: "x", host: "host", segments: ["..", "..", "escape"] });
 		assert.ok(scp.startsWith(join(dirs.home, "repos", "host")), "dot segments never climb out of the store root");
-		const dot = sharedStorePath({ kind: "remote", url: "x", host: "host", segments: [".", "repo"] });
+		const dot = await sharedStorePath({ kind: "remote", url: "x", host: "host", segments: [".", "repo"] });
 		assert.match(dot, /[\\/]host[\\/]\.-[0-9a-f]{12}[\\/]repo\.git$/, "a . segment keeps its place in the path");
 	});
 

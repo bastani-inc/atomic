@@ -108,9 +108,9 @@ import { hasSubagentCaptures, releaseSessionWorktrees } from "./session-worktree
 import { SettingsManager } from "./settings-manager.ts";
 import { applyToolModifiers, getToolListError, isToolModifier } from "./settings-merge.js";
 import { ownedSettingsManagers } from "./settings-write-ownership.ts";
-import { defaultSessionDatabasePath } from "./storage/file-identity.js";
+import { defaultSessionDatabasePathAsync } from "./storage/file-identity.js";
 import { validateProcessStorageAsync } from "./storage/process-selection.js";
-import { selectStorage } from "./storage/selection.js";
+import { selectStorageAsync } from "./storage/selection.js";
 import { MemorySessionStore } from "./storage/session/memory-session-store.js";
 import type { SessionStore } from "./storage/session/types.js";
 import { setUsageObservationStore, usageObservationStore } from "./storage/session/usage-observations.js";
@@ -464,8 +464,8 @@ async function constructAgentSession(
 			options.sessionStore ??
 			(options.storage === undefined
 				? undefined
-				: selectStorage(options.storage, "sdk", "storage", () =>
-						defaultSessionDatabasePath(agentDir, effectiveSettings),
+				: await selectStorageAsync(options.storage, "sdk", "storage", () =>
+						defaultSessionDatabasePathAsync(agentDir, effectiveSettings),
 					));
 		const store = await resolveSessionStore(cwd, {
 			agentDir,
