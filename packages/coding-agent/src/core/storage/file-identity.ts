@@ -159,7 +159,7 @@ interface StorageFileStat {
 	readonly ctimeNs: bigint;
 	readonly birthtimeNs: bigint;
 	readonly symbolicLink: boolean;
-	/** The permission bits. */
+	/** The permission bits, with the setuid, setgid and sticky bits. */
 	readonly mode: number;
 }
 
@@ -289,7 +289,7 @@ function fileStat(stats: BigIntStats): StorageFileStat {
 		ctimeNs: stats.ctimeNs,
 		birthtimeNs: stats.birthtimeNs,
 		symbolicLink: stats.isSymbolicLink(),
-		mode: Number(stats.mode & 0o777n),
+		mode: Number(stats.mode & 0o7777n),
 	};
 }
 
@@ -550,36 +550,95 @@ const DIRECTORY_SCAN_ENTRY_LIMIT = 50_000;
 const DIRECTORY_SCAN_TIME_LIMIT_MS = 1_000;
 
 const SCAN_TIMED_OUT = Symbol("scan timed out");
+const SCAN_SKIPPED = Symbol("scan skipped");
 
 /**
  * Lists `directory` and runs `steps` for its entries, as `allStorageSteps` does, within the scan bounds. Returns the
  * results of the entries checked, in directory order, and when it stopped before the last one, what stopped it: more than
  * `DIRECTORY_SCAN_ENTRY_LIMIT` entries, of which none is checked, or `DIRECTORY_SCAN_TIME_LIMIT_MS` passing since
- * `startedAt`, after which no further entry is checked.
+ * `startedAt`, after which no further entry is checked. With `decides`, an entry after one whose result decides is not
+ * checked either, so the results end with the first that decides.
  */
 function* scanDirectoryEntriesSteps<T>(
 	directory: string,
 	startedAt: number,
 	steps: (entry: StorageDirectoryEntry) => StorageSteps<T>,
-): StorageSteps<{ readonly results: readonly T[]; readonly stopped?: string }> {
+	decides?: (result: T) => boolean,
+): StorageSteps<{ readonly results: readonly T[]; readonly stopped?: string; readonly entries: number }> {
 	const entries = yield* io("listDirectory", directory, DIRECTORY_SCAN_ENTRY_LIMIT + 1);
 	if (entries.length > DIRECTORY_SCAN_ENTRY_LIMIT) {
 		return {
 			results: [],
 			stopped: `finding more than ${DIRECTORY_SCAN_ENTRY_LIMIT.toLocaleString("en-US")} entries`,
+			entries: entries.length,
 		};
 	}
 	const deadline = startedAt + DIRECTORY_SCAN_TIME_LIMIT_MS;
-	const results = yield* allStorageSteps(entries, function* (entry): StorageSteps<T | typeof SCAN_TIMED_OUT> {
-		return performance.now() > deadline ? SCAN_TIMED_OUT : yield* steps(entry);
-	});
-	// Entries start in order, so the ones reached too late are the last ones.
+	let decidedAt = entries.length;
+	const results = yield* allStorageSteps(
+		entries.map((entry, index) => ({ entry, index })),
+		function* ({ entry, index }): StorageSteps<T | typeof SCAN_TIMED_OUT | typeof SCAN_SKIPPED> {
+			if (index > decidedAt) return SCAN_SKIPPED;
+			if (performance.now() > deadline) return SCAN_TIMED_OUT;
+			const result = yield* steps(entry);
+			if (decides?.(result)) decidedAt = Math.min(decidedAt, index);
+			return result;
+		},
+	);
+	// Entries start in order, so the ones not checked, reached too late or after one that decided, are the last ones.
+	const skipped = results.indexOf(SCAN_SKIPPED);
 	const checked = results.indexOf(SCAN_TIMED_OUT);
-	if (checked < 0) return { results: results as T[] };
+	if (checked < 0 || (skipped >= 0 && skipped < checked)) {
+		return { results: results.slice(0, skipped < 0 ? results.length : skipped) as T[], entries: entries.length };
+	}
 	return {
 		results: results.slice(0, checked) as T[],
 		stopped: `checking ${checked.toLocaleString("en-US")} entries for ${DIRECTORY_SCAN_TIME_LIMIT_MS / 1_000} s`,
+		entries: entries.length,
 	};
+}
+
+/**
+ * Whether an agent directory may claim the Atomic store of its parent for itself: not when other users share the
+ * parent, nor when the parent has more than `limit` entries.
+ */
+function mayClaimParentStore(sharedWithOthers: boolean, entries: number, limit: number): boolean {
+	return !sharedWithOthers && entries <= limit;
+}
+
+/**
+ * Whether the store in `parent` may be an agent directory's: its claim is there, or a new one may be made. Every way of
+ * finding the storage home asks this before taking the parent's store, so they agree.
+ */
+function* parentClaimHonoredSteps(parent: string): StorageSteps<boolean> {
+	return (yield* io("exists", join(parent, PARENT_CLAIM_FILE))) || (yield* parentStoreClaimableSteps(parent));
+}
+
+/**
+ * Whether other users share `parent`, as one any user may write to or with the sticky bit set, like /tmp (Windows
+ * reports neither); undefined when it cannot be read.
+ */
+function* sharedWithOthersSteps(parent: string): StorageSteps<boolean | undefined> {
+	const stat = yield* statIfReachableSteps(parent);
+	if (stat === undefined) return undefined;
+	return process.platform !== "win32" && ((stat.mode & 0o002) !== 0 || (stat.mode & 0o1000) !== 0);
+}
+
+/**
+ * Whether an agent directory may claim the Atomic store in `parent` for itself. Not in a directory other users share,
+ * nor in one with more entries than the scans look through. A claim already there is still honored.
+ */
+function* parentStoreClaimableSteps(parent: string): StorageSteps<boolean> {
+	const shared = yield* sharedWithOthersSteps(parent);
+	if (shared !== false) return mayClaimParentStore(true, 0, DIRECTORY_SCAN_ENTRY_LIMIT);
+	let entries: number;
+	try {
+		entries = (yield* io("listDirectory", parent, DIRECTORY_SCAN_ENTRY_LIMIT + 1)).length;
+	} catch {
+		// Whether others may claim it is for the checks of its entries to say, as when they cannot be listed either.
+		return true;
+	}
+	return mayClaimParentStore(false, entries, DIRECTORY_SCAN_ENTRY_LIMIT);
 }
 
 /** Loaded the first time a scan stops, so a lookup does not load debug output. */
@@ -1229,8 +1288,11 @@ function* canClaimParentStoreSteps(
 	defaultAgent: string,
 	rawHome: string,
 ): StorageSteps<boolean> {
+	// Never where other users share the parent, nor where it has more entries than the scans look through.
+	if ((yield* sharedWithOthersSteps(parent)) !== false)
+		return mayClaimParentStore(true, 0, DIRECTORY_SCAN_ENTRY_LIMIT);
 	const selfTier = yield* agentDirectoryPriorUseTierSteps(agentPath);
-	if (selfTier === 2) return true;
+	if (selfTier === 2) return yield* parentStoreClaimableSteps(parent);
 	const parentIsDefaultAgent = yield* sameDirectorySteps(parent, defaultAgent);
 	/** Whether `entry` is a sibling that used Atomic and keeps no store of its own, so it comes before this directory. */
 	function* precedes(entry: StorageDirectoryEntry): StorageSteps<boolean> {
@@ -1260,18 +1322,25 @@ function* canClaimParentStoreSteps(
 	const startedAt = performance.now();
 	try {
 		// Siblings are checked several at a time, so one that fails is kept as a result: the first sibling in directory
-		// order that comes before this directory or fails decides, as when they were checked one by one.
-		const scanned = yield* scanDirectoryEntriesSteps(parent, startedAt, function* (entry) {
-			try {
-				return yield* precedes(entry);
-			} catch {
-				return "failed" as const;
-			}
-		});
+		// order that comes before this directory or fails decides, as when they were checked one by one, and no sibling
+		// after it is checked.
+		const scanned = yield* scanDirectoryEntriesSteps(
+			parent,
+			startedAt,
+			function* (entry) {
+				try {
+					return yield* precedes(entry);
+				} catch {
+					return "failed" as const;
+				}
+			},
+			(result) => result !== false,
+		);
 		for (const result of scanned.results) {
 			if (result === "failed") return true;
 			if (result) return false;
 		}
+		if (!mayClaimParentStore(false, scanned.entries, DIRECTORY_SCAN_ENTRY_LIMIT)) return false;
 		if (scanned.stopped !== undefined) {
 			reportStorageLookup(`parent-store\0${parent}`, "parent-store-scan-stopped", true, {
 				message: `Atomic stopped looking for another agent directory that uses the Atomic store in ${parent} after ${scanned.stopped} there, so ${agentPath} uses its own storage. To use that store, select it with an absolute path; to avoid this check, keep agent directories in a directory with fewer entries.`,
@@ -2249,7 +2318,7 @@ function* replaceClaimFileSteps(
 		yield* io("writeNewFile", staged, contents, undefined);
 		if (replaced !== undefined) {
 			try {
-				yield* io("chmod", staged, replaced.mode);
+				yield* io("chmod", staged, replaced.mode & 0o777);
 			} catch {
 				// A file system without permission bits, such as FAT or some network shares, has none to keep.
 			}
@@ -2512,9 +2581,13 @@ function* applyStorageHomeDecisionSteps(
 		)
 			legacyTargets.push(target);
 	}
-	// A directory that claims the parent for itself names itself in the claim by an owner ID.
-	if (!(yield* io("exists", claim)) && (yield* sameDirectorySteps(preferred, agentPath)))
-		yield* ensureOwnerIdSteps(agentPath);
+	if (!(yield* io("exists", claim))) {
+		// A claim that is gone is made again only where a new one may be made.
+		if (!(yield* parentClaimHonoredSteps(decision.home)))
+			return createStorageHomeEntry(agentPath, undefined, false, decision.id, canonicalAgentPath);
+		// A directory that claims the parent for itself names itself in the claim by an owner ID.
+		if (yield* sameDirectorySteps(preferred, agentPath)) yield* ensureOwnerIdSteps(agentPath);
+	}
 	yield* claimFileAtomicallySteps(
 		claim,
 		`${JSON.stringify({ ...(yield* storageOwnerSteps(preferred, decision.home)), legacyTargets })}\n`,
@@ -2650,12 +2723,14 @@ function* resolveStorageHomeEntrySteps(
 	let decision: StorageHomeDecision = { home: agentPath };
 	if (!(yield* hasOwnStoreEntriesSteps(agentPath, parent, relativeTargets))) {
 		if (existingOwner !== undefined) {
-			if (existingOwnerIsSelf) decision = { home: parent, parentOwner: existingOwner };
+			if (existingOwnerIsSelf && (yield* parentClaimHonoredSteps(parent)))
+				decision = { home: parent, parentOwner: existingOwner };
 		} else if (yield* hasParentStoreEntriesSteps(parent, agentPath, relativeTargets)) {
 			const validHostIdOwner = yield* eligibleLegacyHostOwnerSteps(parentWorkflows, rawHome);
 			if (
-				validHostIdOwner !== undefined ||
-				(yield* canClaimParentStoreSteps(parent, agentPath, defaultAgent, rawHome))
+				validHostIdOwner !== undefined
+					? yield* parentStoreClaimableSteps(parent)
+					: yield* canClaimParentStoreSteps(parent, agentPath, defaultAgent, rawHome)
 			) {
 				decision = { home: parent, parentOwner: validHostIdOwner ?? resolve(agentPath) };
 			}
@@ -2694,6 +2769,7 @@ function* coLocatesWorkflowStoreSteps(agentDir: string, settings?: StorageHomeSe
 	const decision = yield* readStorageHomeDecisionSteps(storageHomeDecisionFile(agentPath));
 	if (decision !== undefined) {
 		if (decision.defaultHome || decision.parentOwner === undefined) return true;
+		if (!(yield* parentClaimHonoredSteps(decision.home))) return true;
 		const { existingOwner, isSelf } = yield* parentStorageOwnerMatchesSelfSteps(decision.home, {
 			path: agentPath,
 			canonicalPath: decisionCanonicalPaths.get(decision),
@@ -2714,11 +2790,11 @@ function* coLocatesWorkflowStoreSteps(agentDir: string, settings?: StorageHomeSe
 		fresh: true,
 		onlySelf: true,
 	});
-	if (existingOwner !== undefined) return !existingOwnerIsSelf;
+	if (existingOwner !== undefined) return !existingOwnerIsSelf || !(yield* parentClaimHonoredSteps(parent));
 	if (!(yield* hasParentStoreEntriesSteps(parent, agentPath, relativeTargets))) return true;
 	const hostIdOwner = yield* eligibleLegacyHostOwnerSteps(parentWorkflows, rawHome);
 	if (hostIdOwner !== undefined) {
-		return !(yield* sameDirectorySteps(hostIdOwner, agentPath));
+		return !(yield* parentStoreClaimableSteps(parent)) || !(yield* sameDirectorySteps(hostIdOwner, agentPath));
 	}
 	return !(yield* canClaimParentStoreSteps(parent, agentPath, defaultAgent, rawHome));
 }

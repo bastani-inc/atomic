@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
 	chmodSync,
 	cpSync,
+	existsSync,
 	mkdirSync,
 	readFileSync,
 	renameSync,
@@ -11,25 +12,36 @@ import {
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, test, vi } from "vitest";
 import { makeTempDirectory, removeTempDirectory } from "../../../test/helpers/runtime.js";
 import {
+	coLocatesWorkflowStore,
+	coLocatesWorkflowStoreAsync,
 	defaultSessionDatabasePath,
 	defaultSessionDatabasePathAsync,
 	resetStorageHomeCacheForTests,
+	storagePathBaseDir,
 } from "../src/core/storage/file-identity.ts";
 
 /**
  * What the mocked file system does: every directory listed, blocking or not, and a hook run as it is listed; how many
- * made-up directory entries a listing ends with; and directories where creating a file fails as in a read-only one.
+ * made-up directory entries a listing ends with; whether listings come in name order; directories where creating a
+ * file fails as in a read-only one; and every agent directory's decision file checked for.
  */
 const fileSystem = vi.hoisted(() => ({
 	listed: [] as string[],
 	onList: undefined as ((path: string) => void) | undefined,
 	extraEntries: new Map<string, number>(),
+	sortedListings: false,
 	readOnly: new Set<string>(),
+	decisionsChecked: [] as string[],
 }));
+
+function checking(path: unknown): void {
+	const resolved = resolve(String(path));
+	if (resolved.endsWith(".atomic-storage-home")) fileSystem.decisionsChecked.push(resolved);
+}
 
 /** A made-up directory entry, which nothing on disk backs. */
 function filler(index: number) {
@@ -55,13 +67,17 @@ vi.mock("node:fs", async (original) => {
 		opendirSync: ((...args: Parameters<typeof fs.opendirSync>) => {
 			const extra = listing(args[0]);
 			const directory = fs.opendirSync(...args);
-			if (extra === 0) return directory;
-			let index = 0;
-			return {
-				readSync: () => directory.readSync() ?? (index < extra ? filler(index++) : null),
-				closeSync: () => directory.closeSync(),
-			};
+			if (extra === 0 && !fileSystem.sortedListings) return directory;
+			const entries: { name: string }[] = [];
+			for (let entry = directory.readSync(); entry !== null; entry = directory.readSync()) entries.push(entry);
+			if (fileSystem.sortedListings) entries.sort((left, right) => (left.name < right.name ? -1 : 1));
+			for (let index = 0; index < extra; index++) entries.push(filler(index));
+			return { readSync: () => entries.shift() ?? null, closeSync: () => directory.closeSync() };
 		}) as typeof fs.opendirSync,
+		existsSync: (path: Parameters<typeof fs.existsSync>[0]) => {
+			checking(path);
+			return fs.existsSync(path);
+		},
 		writeFileSync: ((...args: Parameters<typeof fs.writeFileSync>) => {
 			const fault = readOnlyFault(args[0]);
 			if (fault !== undefined) throw fault;
@@ -77,13 +93,20 @@ vi.mock("node:fs/promises", async (original) => {
 		opendir: async (...args: Parameters<typeof fs.opendir>) => {
 			const extra = listing(args[0]);
 			const directory = await fs.opendir(...args);
-			if (extra === 0) return directory;
+			if (extra === 0 && !fileSystem.sortedListings) return directory;
 			return {
 				async *[Symbol.asyncIterator]() {
-					for await (const entry of directory) yield entry;
+					const entries: { name: string }[] = [];
+					for await (const entry of directory) entries.push(entry);
+					if (fileSystem.sortedListings) entries.sort((left, right) => (left.name < right.name ? -1 : 1));
+					yield* entries;
 					for (let index = 0; index < extra; index++) yield filler(index);
 				},
 			} as unknown as typeof directory;
+		},
+		access: async (...args: Parameters<typeof fs.access>) => {
+			checking(args[0]);
+			return fs.access(...args);
 		},
 		writeFile: async (...args: Parameters<typeof fs.writeFile>) => {
 			const fault = readOnlyFault(args[0]);
@@ -105,7 +128,9 @@ beforeEach(() => {
 	fileSystem.listed.length = 0;
 	fileSystem.onList = undefined;
 	fileSystem.extraEntries.clear();
+	fileSystem.sortedListings = false;
 	fileSystem.readOnly.clear();
+	fileSystem.decisionsChecked.length = 0;
 });
 
 afterEach(() => {
@@ -367,27 +392,6 @@ test.each(DRIVERS)(
 	},
 );
 
-test.each(DRIVERS)(
-	"stops looking among more than 50,000 entries for an agent directory that uses the parent's store, and uses its own (%s) (#6975)",
-	async (driver) => {
-		const warnings = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
-		const parent = resolve(root, "parent");
-		const agent = join(parent, "agent");
-		mkdirSync(agent, { recursive: true });
-		mkdirSync(join(parent, "workflows"));
-		writeFileSync(join(parent, "workflows", "journal.sqlite"), "");
-		fileSystem.extraEntries.set(parent, 50_001);
-
-		assert.equal(await LOOKUPS[driver](agent), ownStore(agent));
-		assert.deepEqual(
-			warnings.mock.calls.map(([message]) => message),
-			[
-				`Atomic stopped looking for another agent directory that uses the Atomic store in ${parent} after finding more than 50,000 entries there, so ${agent} uses its own storage. To use that store, select it with an absolute path; to avoid this check, keep agent directories in a directory with fewer entries.`,
-			],
-		);
-	},
-);
-
 /** A parent holding an Atomic store that the agent directory `a1` beside `sibling` took over, as a start does. */
 function parentAdoptedByOwner(): {
 	readonly parent: string;
@@ -539,3 +543,135 @@ test("the warning that the search for a claim's owner stopped is shown once a da
 	assert.equal(listingsOf(alias), 1);
 	assert.equal(warnings.mock.calls.length, 1);
 });
+/** A parent holding an Atomic store that no agent directory claimed, beside an agent directory that used Atomic before. */
+function parentWithUnclaimedStore(): { readonly parent: string; readonly agent: string; readonly claim: string } {
+	const parent = resolve(root, "parent");
+	const agent = join(parent, "agent");
+	mkdirSync(agent, { recursive: true });
+	mkdirSync(join(parent, "workflows"));
+	writeFileSync(join(parent, "workflows", "journal.sqlite"), "");
+	writeFileSync(join(agent, "settings.json"), JSON.stringify({ defaultThinkingLevel: "high" }));
+	return { parent, agent, claim: join(parent, ".atomic-storage-parent-owner") };
+}
+
+const SHARED_DIRECTORIES = [
+	["any user may write to, with the sticky bit set, like /tmp", "1777", 0o1777],
+	["any user may write to", "777", 0o777],
+	["with the sticky bit set", "1755", 0o1755],
+] as const;
+
+// Windows reports neither bit.
+test
+	.skipIf(process.platform === "win32")
+	.each(
+		SHARED_DIRECTORIES.flatMap(([what, label, mode]) =>
+			DRIVERS.map((driver) => [what, label, mode, driver] as const),
+		),
+	)(
+	"an agent directory in a directory %s keeps its own store and claims nothing there (mode %s, %s) (#6975)",
+	async (_what, _label, mode, driver) => {
+		const { parent, agent, claim } = parentWithUnclaimedStore();
+		chmodSync(parent, mode);
+		try {
+			assert.equal(await SETTLED_LOOKUPS[driver](agent), ownStore(agent));
+			assert.equal(existsSync(claim), false);
+			assert.equal(coLocatesWorkflowStore(agent, {}), true);
+		} finally {
+			chmodSync(parent, 0o755);
+		}
+	},
+);
+
+test.each(DRIVERS)(
+	"an agent directory in a directory of more than 50,000 entries keeps its own store and claims nothing there (%s) (#6975)",
+	async (driver) => {
+		const warnings = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+		const { parent, agent, claim } = parentWithUnclaimedStore();
+		fileSystem.extraEntries.set(parent, 50_001);
+
+		assert.equal(await SETTLED_LOOKUPS[driver](agent), ownStore(agent));
+		assert.equal(existsSync(claim), false);
+		// Nothing was cut short: no claim is made in such a directory.
+		assert.equal(warnings.mock.calls.length, 0);
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"a claim made before its directory became one other users share is still honored, and is not made again once deleted (#6975)",
+	() => {
+		const { parent, owner, sibling, claim, parentStore } = parentAdoptedByOwner();
+		chmodSync(parent, 0o1777);
+		try {
+			assert.equal(defaultSessionDatabasePath(owner, {}), parentStore);
+			assert.equal(defaultSessionDatabasePath(sibling, {}), ownStore(sibling));
+			rmSync(claim);
+			resetStorageHomeCacheForTests();
+			assert.equal(defaultSessionDatabasePath(owner, {}), ownStore(owner));
+			assert.equal(existsSync(claim), false);
+		} finally {
+			chmodSync(parent, 0o755);
+		}
+	},
+);
+
+test.each(DRIVERS)(
+	"stops checking the siblings of an agent directory once the first in directory order that used Atomic has the parent's store before it (%s) (#6975)",
+	async (driver) => {
+		const parent = resolve(root, "parent");
+		const agent = join(parent, "agent");
+		mkdirSync(agent, { recursive: true });
+		mkdirSync(join(parent, "workflows"));
+		writeFileSync(join(parent, "workflows", "journal.sqlite"), "");
+		mkdirSync(join(parent, "a-used", "extensions"), { recursive: true });
+		for (let index = 0; index < 500; index++) mkdirSync(join(parent, `z-${index}`));
+		fileSystem.sortedListings = true;
+
+		assert.equal(await LOOKUPS[driver](agent), ownStore(agent));
+		// The blocking lookup checks one sibling at a time, so none after it; the non-blocking one checks up to 32 at once,
+		// so those it started before the first one decided.
+		const later = fileSystem.decisionsChecked.filter((path) => basename(dirname(path)).startsWith("z-")).length;
+		assert.ok(later < (driver === "blocking" ? 1 : 250), `${later} of 500 siblings after the first were checked`);
+	},
+);
+
+const LEFT_BEHIND = [
+	["its parent's claim was deleted and the legacy adoption record remains", ["claim"]],
+	["its parent's claim and the legacy adoption record were deleted", ["claim", "adopted-by"]],
+	["only the legacy adoption record remains, without its decision", ["claim", "decision"]],
+] as const;
+const WHY_UNCLAIMABLE = [
+	...(process.platform === "win32" ? [] : (["shared with other users"] as const)),
+	"of more than 50,000 entries",
+] as const;
+
+test.each(LEFT_BEHIND.flatMap(([state, removed]) => WHY_UNCLAIMABLE.map((why) => [state, why, removed] as const)))(
+	"every way of finding where an owner's sessions are stored agrees once %s, in a parent %s (#6975)",
+	async (_state, why, removed) => {
+		const { parent, owner } = parentAdoptedByOwner();
+		const files = {
+			claim: join(parent, ".atomic-storage-parent-owner"),
+			"adopted-by": join(parent, "workflows", ".adopted-by"),
+			decision: join(owner, ".atomic-storage-home"),
+		};
+		for (const file of removed) rmSync(files[file]);
+		if (why === "shared with other users") chmodSync(parent, 0o1777);
+		else fileSystem.extraEntries.set(parent, 50_001);
+		try {
+			const own = ownStore(owner);
+			resetStorageHomeCacheForTests();
+			assert.equal(defaultSessionDatabasePath(owner), own);
+			resetStorageHomeCacheForTests();
+			assert.equal(coLocatesWorkflowStore(owner, {}), true);
+			resetStorageHomeCacheForTests();
+			assert.equal(await coLocatesWorkflowStoreAsync(owner, {}), true);
+			resetStorageHomeCacheForTests();
+			assert.equal(await defaultSessionDatabasePathAsync(owner, {}), own);
+			resetStorageHomeCacheForTests();
+			assert.equal(defaultSessionDatabasePath(owner, {}), own);
+			assert.equal(storagePathBaseDir("history.sqlite", owner, {}), owner);
+			assert.equal(existsSync(files.claim), false);
+		} finally {
+			chmodSync(parent, 0o755);
+		}
+	},
+);
