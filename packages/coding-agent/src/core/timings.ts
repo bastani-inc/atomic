@@ -8,11 +8,14 @@ import { DiagnosticWriter } from "./diagnostic-writer.ts";
 
 const ENABLED = getEnvValue(ENV_TIMING) === "1";
 /**
- * The startup trace file (`ATOMIC_STARTUP_TRACE`), which keeps the timings too while they are on: an engine child,
- * whose output nobody reads, inherits both variables, so its timings land beside its host's.
+ * The startup trace file (`ATOMIC_STARTUP_TRACE`), which keeps the timings too, with `ATOMIC_TIMING` off as well: an
+ * engine child inherits the variable, and its timings land beside its host's while it prints none of its own.
  */
-const TRACE_FILE = (ENABLED && getEnvValue("ATOMIC_STARTUP_TRACE")) || undefined;
+const TRACE_FILE = getEnvValue("ATOMIC_STARTUP_TRACE") || undefined;
 let traceWriter: DiagnosticWriter | undefined;
+
+/** Whether timings are taken: to print them, or to keep them in the startup trace. */
+const ACTIVE = ENABLED || TRACE_FILE !== undefined;
 
 /** Appends a timing to the startup trace, as one JSON line, when there is one. */
 function traceTiming(namespace: string, label: string, ms: number): void {
@@ -66,13 +69,13 @@ function ensureNamespace(namespace: TimingLabel): TimingNamespace {
 }
 
 export function resetTimings(namespace: TimingLabel = "main"): void {
-	if (!ENABLED) return;
+	if (!ACTIVE) return;
 	const now = Date.now();
 	timingNamespaces.set(namespace, { timings: [], lines: [], lastTime: now, resetTime: now });
 }
 
 export function time(label: string, namespace: TimingLabel = "main"): void {
-	if (!ENABLED) return;
+	if (!ACTIVE) return;
 	const now = Date.now();
 	const timingNamespace = ensureNamespace(namespace);
 	timingNamespace.timings.push({ label, ms: now - timingNamespace.lastTime });
@@ -81,12 +84,12 @@ export function time(label: string, namespace: TimingLabel = "main"): void {
 }
 
 export function startTimingSpan(label: string, namespace: TimingLabel = "main"): TimingSpan | null {
-	if (!ENABLED) return null;
+	if (!ACTIVE) return null;
 	return { label, start: Date.now(), namespace };
 }
 
 export function endTimingSpan(span: TimingSpan | null): void {
-	if (!ENABLED || !span) return;
+	if (!ACTIVE || !span) return;
 	const now = Date.now();
 	const timingNamespace = ensureNamespace(span.namespace);
 	timingNamespace.timings.push({ label: span.label, ms: now - span.start });
@@ -95,7 +98,7 @@ export function endTimingSpan(span: TimingSpan | null): void {
 }
 
 export function recordTiming(label: string, ms: number, namespace: TimingLabel = "main"): void {
-	if (!ENABLED) return;
+	if (!ACTIVE) return;
 	const timingNamespace = ensureNamespace(namespace);
 	timingNamespace.timings.push({ label, ms });
 	traceTiming(namespace, label, ms);
@@ -108,7 +111,7 @@ export function recordTimingLines(lines: readonly string[], namespace: TimingLab
 }
 
 export function recordTimeSinceReset(label: string, namespace: TimingLabel = "main"): void {
-	if (!ENABLED) return;
+	if (!ACTIVE) return;
 	const timingNamespace = ensureNamespace(namespace);
 	timingNamespace.timings.push({ label, ms: Date.now() - timingNamespace.resetTime });
 }

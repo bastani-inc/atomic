@@ -123,7 +123,7 @@ Long or noisy diagnostics may truncate. Copy the conversion error, and the debug
 To profile slow startup or session resume (see [Environment variables](/environment-variables#diagnostics-and-performance)):
 
 - Set `ATOMIC_TIMING=1` (legacy `PI_TIMING=1`) to print startup timings and `atomic --session` resume timings to stderr ([Inspecting snapshots](/worktree-snapshots#inspecting-snapshots)).
-- Set `ATOMIC_STARTUP_TRACE=/tmp/atomic-startup.jsonl` (legacy `PI_STARTUP_TRACE`) to append JSONL startup milestones with wall-clock timestamps. With `ATOMIC_TIMING=1` set too, the file also gets each step it prints, such as each step of a resume, from the terminal UI and from its background session process.
+- Set `ATOMIC_STARTUP_TRACE=/tmp/atomic-startup.jsonl` (legacy `PI_STARTUP_TRACE`) to append JSONL startup milestones with wall-clock timestamps. The file also gets each step `ATOMIC_TIMING` would print, such as each step of a resume, from the terminal UI and from its background session process.
 
 <Tip>
 Inside Atomic, run `/skill:feedback <summary>` to draft a bug report automatically. It investigates the failure, scrubs private details from the Markdown draft, and lets you review it before posting to GitHub through your authenticated `gh` CLI ([Bundled skills](/skills#setup-notes-for-specific-bundled-skills)).
