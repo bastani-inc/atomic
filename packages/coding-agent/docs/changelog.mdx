@@ -10,7 +10,7 @@ description: "What's new in Atomic"
   The publish-release skill regenerates this page as part of preparing the release PR.
 */}
 
-<Update label="December 2, 2026" description="0.10.27-alpha.1">
+<Update label="December 2, 2026" description="0.10.27">
 
 Atomic keeps log output out of the chat, finds its storage without freezing or searching large directories, resumes faster, keeps MCP tools active, and makes invalid tool calls name every problem.
 
@@ -34,7 +34,7 @@ Atomic keeps log output out of the chat, finds its storage without freezing or s
 **Resume**
 
 - **Faster resumes of sessions with several checkouts.** Resuming compares all of a session's checkouts with their snapshots at once, at most four at a time, in both the terminal and its engine ([#6987](https://github.com/bastani-inc/atomic/pull/6987))
-- **Warm resumes skip unchanged checkouts.** Resuming again on the same machine reuses the last comparison of a checkout that has not changed since, also in the interactive resume's engine, fork-context subagents and `/resume`: with four 50,000-file checkouts, a warm resume prepares in about 145 ms instead of about 350 ms, and an interactive one is ready about 0.4 s sooner. Windows compares as before ([#6994](https://github.com/bastani-inc/atomic/pull/6994))
+- **Warm resumes skip unchanged checkouts.** Resuming again on the same machine reuses the last comparison of a checkout that has not changed since, also in the interactive resume's engine, fork-context subagents and `/resume`: with four 50,000-file checkouts, a warm resume prepares in about 140 ms instead of about 370 ms, and an interactive one is ready about 0.4 s sooner. Windows compares as before ([#6994](https://github.com/bastani-inc/atomic/pull/6994))
 - **Faster `/tree` on long resumed sessions.** `/tree` reads the outline 1,024 entries at a time, about 49 reads instead of 780 for 50,000 entries ([#6988](https://github.com/bastani-inc/atomic/pull/6988))
 
 **Intercom**
