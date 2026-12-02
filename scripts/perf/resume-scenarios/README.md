@@ -16,6 +16,8 @@ bun run scripts/perf/resume-scenarios/benchmark.ts --atomic packages/coding-agen
 | Option | What it does |
 | --- | --- |
 | `--runs N` | Resumes per scenario, the first one included (default 5). |
+| `--pause-ms MS` | Waits this long between two resumes of a scenario (default 0). Atomic keeps a comparison only when nothing it relies on changed in the 2 seconds before it, so resumes spaced as people resume (`--pause-ms 2500`) show what a later resume saves. |
+| `--baseline CLI` | Also measures another build, such as the base branch's `dist/cli.js`, on fixtures of its own, just before this one in each scenario. |
 | `--scenario a,b` | Runs only the named scenarios. |
 | `--postgres-url URL` | Runs the `postgres` scenario against this server. The URL has no password. Put the password in `ATOMIC_BENCH_POSTGRES_PASSWORD`. Without a URL, that scenario is skipped. |
 | `--work DIR` | Where the fixtures are built. The default is a directory under the system temp directory. |
@@ -62,6 +64,7 @@ The steps come from the `ATOMIC_TIMING` records that `ATOMIC_STARTUP_TRACE` coll
 | `resume/prepare` | Everything the resume does to the session's checkouts before the session starts |
 | `resume/snapshot records` | Reading which snapshot each checkout was last recorded at |
 | `resume/compare own checkout`, `resume/compare others`, `resume/compare` | Comparing the checkout the session works in, the others, and every comparison summed |
+| `resume/compare recorded` | Checking whether a comparison an earlier resume recorded still holds, summed over checkouts |
 | `resume/verify locate`, `resume/verify tree`, `resume/verify env` | Inside each comparison: finding the checkout, writing its working tree to a tree, and reading its remotes and environment hash |
 | `resume/restore` | Restoring checkouts that are gone or changed into worktrees |
 | `resume/reopen session` | Reading the session again in the directory a restore moved it to |

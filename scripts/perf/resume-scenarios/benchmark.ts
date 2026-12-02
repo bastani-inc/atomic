@@ -76,6 +76,10 @@ const SCENARIOS: readonly Scenario[] = [
 
 interface Options {
 	readonly atomic: string;
+	/** Another build to measure the same way, each scenario on fixtures of its own, before `atomic`. */
+	readonly baseline?: string;
+	/** How long to wait between two resumes of a scenario. */
+	readonly pauseMs: number;
 	readonly runs: number;
 	readonly scenarios: readonly Scenario[];
 	readonly work: string;
@@ -97,7 +101,9 @@ function parseOptions(argv: readonly string[]): Options {
 	const postgresUrl = value("postgres-url") ?? process.env.ATOMIC_BENCH_POSTGRES_URL;
 	return {
 		atomic: resolve(atomic),
+		...(value("baseline") === undefined ? {} : { baseline: resolve(value("baseline")!) }),
 		runs: Number(value("runs") ?? "5"),
+		pauseMs: Number(value("pause-ms") ?? "0"),
 		scenarios,
 		work: resolve(value("work") ?? join(tmpdir(), `atomic-resume-scenarios-${process.pid}`)),
 		...(value("out") === undefined ? {} : { out: resolve(value("out")!) }),
@@ -296,6 +302,7 @@ async function runSwitches(run: ScenarioRun, options: Options, cwd: string, env:
 	try {
 		await send({ type: "get_state" });
 		for (let index = 0; index < options.runs; index++) {
+			if (index > 0) await new Promise((done) => setTimeout(done, options.pauseMs));
 			run.prepare(index);
 			await send({ type: "new_session" });
 			const from = Date.now();
@@ -330,6 +337,8 @@ async function runScenario(options: Options, scenario: Scenario, port: number): 
 		...(scenario.postgres && options.postgres ? { postgres: options.postgres } : {}),
 	});
 	const run = new ScenarioRun(options, fixture, scenario, dir);
+	// A checkout a session resumes in has been there a while: the first resume finds it as later ones do.
+	await new Promise((done) => setTimeout(done, options.pauseMs));
 	if (scenario.state === "missing" || scenario.state === "pooled") run.removeCheckouts();
 	// Another session restores the same snapshots first and closes: its worktrees stay in the pool, idle.
 	if (scenario.state === "pooled" && fixture.secondSessionId) await run.runProcess(fixture.secondSessionId);
@@ -347,6 +356,7 @@ async function runScenario(options: Options, scenario: Scenario, port: number): 
 	}
 	const samples: Sample[] = [];
 	for (let index = 0; index < options.runs; index++) {
+		if (index > 0) await new Promise((done) => setTimeout(done, options.pauseMs));
 		run.prepare(index);
 		samples.push(await run.runProcess());
 	}
@@ -375,6 +385,7 @@ const STEP_ORDER = [
 	"resume/compare own checkout",
 	"resume/return to checkout",
 	"resume/compare others",
+	"resume/compare recorded",
 	"resume/compare",
 	"resume/verify locate",
 	"resume/verify tree",
@@ -414,7 +425,7 @@ function shown(key: string): boolean {
 	return key[1] === "@" ? MARKS.includes(step) : STEP_ORDER.includes(step);
 }
 
-function table(scenario: Scenario, samples: readonly Sample[]): string {
+function table(scenario: Scenario, samples: readonly Sample[], label = ""): string {
 	const keys = [...new Set(samples.flatMap((sample) => [...sample.steps.keys()]))]
 		.filter(shown)
 		.sort((left, right) => stepRank(left) - stepRank(right));
@@ -424,7 +435,7 @@ function table(scenario: Scenario, samples: readonly Sample[]): string {
 		.map(([key, value]) => `${key}=${value}`)
 		.join(" ");
 	const rows = [
-		`### ${scenario.name}`,
+		`### ${scenario.name}${label === "" ? "" : ` (${label})`}`,
 		"",
 		describe,
 		"",
@@ -462,10 +473,16 @@ try {
 		if (scenario.kind === "continue" && (scenario.state === "missing" || scenario.state === "pooled")) continue;
 		process.stderr.write(`scenario ${scenario.name}...\n`);
 		try {
-			const samples = await runScenario(options, scenario, port);
-			const section = table(scenario, samples);
-			report.push(section);
-			process.stdout.write(`${section}\n`);
+			const targets: [string, string][] = [
+				...(options.baseline === undefined ? [] : [["baseline", options.baseline] as [string, string]]),
+				[options.baseline === undefined ? "" : "this build", options.atomic],
+			];
+			for (const [label, atomic] of targets) {
+				const samples = await runScenario({ ...options, atomic }, scenario, port);
+				const section = table(scenario, samples, label);
+				report.push(section);
+				process.stdout.write(`${section}\n`);
+			}
 		} catch (error) {
 			report.push(`### ${scenario.name}\n\nfailed: ${error instanceof Error ? error.message : String(error)}\n`);
 			process.stderr.write(`scenario ${scenario.name} failed: ${String(error)}\n`);
