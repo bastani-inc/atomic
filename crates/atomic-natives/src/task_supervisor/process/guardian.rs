@@ -605,7 +605,9 @@ pub(super) mod testing {
 		let _ = child.wait();
 	}
 	/// A shell that runs, as a `pi.exec` command does, in its parent's session and process group, and starts two
-	/// processes: one in its group and one in a group of its own (job control).
+	/// processes: one in its group and one in a group of its own (job control). The shell is bash where there is one:
+	/// dash, Debian's and Ubuntu's `/bin/sh`, refuses `set -m` without a terminal and with one moves itself out of its
+	/// parent's group.
 	struct HostCommand {
 		root: Child,
 		in_group: libc::pid_t,
@@ -614,7 +616,9 @@ pub(super) mod testing {
 	impl HostCommand {
 		fn start() -> Self {
 			use std::io::BufRead;
-			let mut root = Command::new("/bin/sh")
+			let shell =
+				if std::path::Path::new("/bin/bash").exists() { "/bin/bash" } else { "/bin/sh" };
+			let mut root = Command::new(shell)
 				.args(["-c", "sleep 30 & echo $!; set -m; sleep 30 & echo $!; wait"])
 				.stdin(Stdio::null())
 				.stdout(Stdio::piped())
