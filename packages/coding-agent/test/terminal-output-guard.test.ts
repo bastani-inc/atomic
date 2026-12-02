@@ -1,0 +1,358 @@
+import assert from "node:assert/strict";
+import { Worker } from "node:worker_threads";
+import { ProcessTerminal, TuiAltScreen } from "@bastani/atomic-tui";
+import { test } from "vitest";
+import { withDebugLog } from "../../../test/helpers/debug-mode.js";
+import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
+import {
+	installTerminalOutputGuard,
+	type TerminalOutputSource,
+	writeTerminalControl,
+} from "../src/core/terminal-output-guard.js";
+import { guardInteractiveTerminalOutput } from "../src/modes/interactive/interactive-terminal-output.js";
+
+type ConsoleMethod = "log" | "info" | "warn" | "error" | "debug" | "trace" | "dir";
+type Sink = "terminal" | "kept";
+
+interface Terminal {
+	readonly console: Array<[ConsoleMethod, unknown[]]>;
+	readonly stdout: string[];
+	readonly stderr: string[];
+}
+
+const CONSOLE_METHODS: readonly ConsoleMethod[] = ["log", "info", "warn", "error", "debug", "trace", "dir"];
+
+/**
+ * Point the console and both streams at a fake terminal for `body`, so a test can tell what reached the terminal from
+ * what a guard kept, and put everything back after.
+ */
+async function withFakeTerminal<T>(body: (terminal: Terminal) => T | Promise<T>): Promise<T> {
+	const terminal: Terminal = { console: [], stdout: [], stderr: [] };
+	const consoles = CONSOLE_METHODS.map((method) => [method, console[method]] as const);
+	const stdoutWrite = process.stdout.write;
+	const stderrWrite = process.stderr.write;
+	for (const method of CONSOLE_METHODS)
+		console[method] = (...args: unknown[]) => terminal.console.push([method, args]);
+	const fakeWrite = (into: string[]) =>
+		((chunk: string | Uint8Array, encodingOrCallback?: unknown, callback?: unknown) => {
+			into.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+			const done = typeof encodingOrCallback === "function" ? encodingOrCallback : callback;
+			if (typeof done === "function") done();
+			return true;
+		}) as typeof process.stdout.write;
+	process.stdout.write = fakeWrite(terminal.stdout);
+	process.stderr.write = fakeWrite(terminal.stderr);
+	try {
+		return await body(terminal);
+	} finally {
+		for (const [method, original] of consoles) console[method] = original;
+		process.stdout.write = stdoutWrite;
+		process.stderr.write = stderrWrite;
+	}
+}
+
+function reached(terminal: Terminal): number {
+	return terminal.console.length + terminal.stdout.length + terminal.stderr.length;
+}
+
+interface Writer {
+	readonly name: string;
+	readonly source: TerminalOutputSource;
+	readonly text: string;
+	readonly stdout: boolean;
+	write(done: () => void): void;
+}
+
+const writers: readonly Writer[] = [
+	...CONSOLE_METHODS.filter((method) => method !== "trace" && method !== "dir").map(
+		(method): Writer => ({
+			name: `console.${method}`,
+			source: "console",
+			text: "a 1 {}\n",
+			stdout: false,
+			write: (done) => {
+				console[method]("a", 1, {});
+				done();
+			},
+		}),
+	),
+	{
+		name: "console.dir",
+		source: "console",
+		text: "{ a: 1 }\n",
+		stdout: false,
+		write: (done) => {
+			console.dir({ a: 1 });
+			done();
+		},
+	},
+	{
+		name: "process.stdout.write(string)",
+		source: "stdout",
+		text: "out",
+		stdout: true,
+		write: (done) => {
+			process.stdout.write("out");
+			done();
+		},
+	},
+	{
+		name: "process.stdout.write(bytes, callback)",
+		source: "stdout",
+		text: "bytes",
+		stdout: true,
+		write: (done) => process.stdout.write(Buffer.from("bytes"), () => done()),
+	},
+	{
+		name: "process.stderr.write(string, encoding, callback)",
+		source: "stderr",
+		text: "err",
+		stdout: false,
+		write: (done) => process.stderr.write("err", "utf8", () => done()),
+	},
+	{
+		name: "process.stderr.write(bytes)",
+		source: "stderr",
+		text: "é",
+		stdout: false,
+		write: (done) => {
+			process.stderr.write(Buffer.from("é"));
+			done();
+		},
+	},
+];
+
+/** Where a write goes, as #6977 specifies it: the terminal unless the renderer owns it and the write is not its own. */
+function expectedSink(
+	installed: boolean,
+	owns: boolean,
+	rendererOutput: boolean,
+	control: boolean,
+	writer: Writer,
+): Sink {
+	if (!installed || !owns) return "terminal";
+	if (writer.stdout && (rendererOutput || control)) return "terminal";
+	return "kept";
+}
+
+test("sends every writer to the terminal or the record exactly as the ownership spec says (#6977)", async () => {
+	const failures: string[] = [];
+	for (const installed of [true, false])
+		for (const owns of [true, false])
+			for (const rendererOutput of [true, false])
+				for (const control of [true, false])
+					for (const writer of writers) {
+						const kept: Array<[TerminalOutputSource, string]> = [];
+						const outcome = await withFakeTerminal(async (terminal) => {
+							const remove = installTerminalOutputGuard({
+								ownsTerminal: () => owns,
+								isRendererOutput: () => rendererOutput,
+								record: (source, text) => kept.push([source, text]),
+							});
+							if (!installed) remove();
+							try {
+								await new Promise<void>((done) => {
+									if (control && writer.stdout) {
+										writeTerminalControl(writer.text);
+										done();
+									} else writer.write(done);
+								});
+							} finally {
+								remove();
+							}
+							return { reached: reached(terminal), kept: [...kept] };
+						});
+						const expected = expectedSink(installed, owns, rendererOutput, control, writer);
+						const actual: Sink = outcome.reached === 1 && outcome.kept.length === 0 ? "terminal" : "kept";
+						const label = JSON.stringify({ installed, owns, rendererOutput, control, writer: writer.name });
+						if (actual !== expected || outcome.reached + outcome.kept.length !== 1) {
+							failures.push(`${label}: expected ${expected}, got ${JSON.stringify(outcome)}`);
+						} else if (actual === "kept") {
+							const [[source, text]] = outcome.kept as [[TerminalOutputSource, string]];
+							if (source !== writer.source || text !== writer.text)
+								failures.push(`${label}: kept ${JSON.stringify([source, text])}`);
+						}
+					}
+	assert.deepEqual(failures, []);
+});
+
+test("keeps console.trace with its message and stack while the renderer owns the terminal (#6977)", async () => {
+	const kept: string[] = [];
+	await withFakeTerminal((terminal) => {
+		const remove = installTerminalOutputGuard({
+			ownsTerminal: () => true,
+			isRendererOutput: () => false,
+			record: (_source, text) => kept.push(text),
+		});
+		try {
+			console.trace("where", 2);
+		} finally {
+			remove();
+		}
+		assert.equal(reached(terminal), 0);
+	});
+	assert.equal(kept.length, 1);
+	assert.match(kept[0]!, /^Trace: where 2\n\s+at /);
+});
+
+test("drops output a record writes while it keeps other output, instead of looping or reaching the terminal (#6977)", async () => {
+	const kept: string[] = [];
+	await withFakeTerminal((terminal) => {
+		const remove = installTerminalOutputGuard({
+			ownsTerminal: () => true,
+			isRendererOutput: () => false,
+			record: (_source, text) => {
+				kept.push(text);
+				console.warn("the debug log could not be written");
+				process.stderr.write("and neither could this\n");
+			},
+		});
+		try {
+			console.error("first");
+		} finally {
+			remove();
+		}
+		assert.equal(reached(terminal), 0);
+	});
+	assert.deepEqual(kept, ["first\n"]);
+});
+
+test("restores only its own wrappers, so guards removed out of order leave output reaching the terminal (#6977)", async () => {
+	await withFakeTerminal((terminal) => {
+		const before = { log: console.log, stdout: process.stdout.write, stderr: process.stderr.write };
+		const keptA: string[] = [];
+		const keptB: string[] = [];
+		const removeA = installTerminalOutputGuard({
+			ownsTerminal: () => true,
+			isRendererOutput: () => false,
+			record: (_source, text) => keptA.push(text),
+		});
+		const afterA = { log: console.log, stdout: process.stdout.write, stderr: process.stderr.write };
+		const removeB = installTerminalOutputGuard({
+			ownsTerminal: () => true,
+			isRendererOutput: () => false,
+			record: (_source, text) => keptB.push(text),
+		});
+		removeA();
+		console.log("while B is installed");
+		assert.deepEqual([keptA, keptB, reached(terminal)], [[], ["while B is installed\n"], 0]);
+		removeB();
+		assert.equal(console.log, afterA.log, "B put back what it replaced, A's now inert wrapper");
+		assert.equal(process.stdout.write, afterA.stdout);
+		assert.equal(process.stderr.write, afterA.stderr);
+		console.log("after both");
+		process.stderr.write("after both\n");
+		assert.deepEqual(terminal.console, [["log", ["after both"]]]);
+		assert.deepEqual(terminal.stderr, ["after both\n"]);
+		assert.deepEqual([keptA, keptB.length], [[], 1]);
+		removeA();
+		removeB();
+		assert.notEqual(console.log, before.log, "a wrapper something else replaced stays");
+	});
+});
+
+test("keeps what a worker thread prints while the renderer owns the terminal (#6977)", async () => {
+	const kept: Array<[TerminalOutputSource, string]> = [];
+	await withFakeTerminal(async (terminal) => {
+		const remove = installTerminalOutputGuard({
+			ownsTerminal: () => true,
+			isRendererOutput: () => false,
+			record: (source, text) => kept.push([source, text]),
+		});
+		try {
+			const worker = new Worker(
+				'console.error("worker error"); console.log("worker log"); process.emitWarning("worker warning");',
+				{ eval: true },
+			);
+			await new Promise<void>((resolve, reject) => {
+				worker.once("error", reject);
+				worker.once("exit", () => resolve());
+			});
+			await new Promise<void>((resolve) => setTimeout(resolve, 50));
+		} finally {
+			remove();
+		}
+		assert.equal(reached(terminal), 0);
+	});
+	const text = kept.map(([, chunk]) => chunk).join("");
+	assert.match(text, /worker error/);
+	assert.match(text, /worker log/);
+	assert.match(text, /worker warning/);
+});
+
+type Step = "start" | "stop" | "handOff";
+
+/** A terminal that can be handed to the next renderer, as the process terminal can. */
+class HandOffTerminal extends VirtualTerminal {
+	readonly handOffs: Array<readonly string[] | undefined> = [];
+	handOff(held?: readonly string[]): void {
+		this.handOffs.push(held);
+	}
+}
+
+function* sequences(length: number): Generator<Step[]> {
+	if (length === 0) {
+		yield [];
+		return;
+	}
+	for (const head of sequences(length - 1))
+		for (const step of ["start", "stop", "handOff"] as const) yield [...head, step];
+}
+
+test("owns the terminal exactly from each renderer start until its stop or hand-off (#6977)", async () => {
+	await withDebugLog("ATOMIC_DEBUG", async (log) => {
+		const failures: string[] = [];
+		let written = 0;
+		for (let length = 0; length <= 4; length++)
+			for (const steps of sequences(length)) {
+				await withFakeTerminal((terminal) => {
+					const terminalLike = new HandOffTerminal(80, 24);
+					const renderer = new TuiAltScreen(terminalLike);
+					const remove = guardInteractiveTerminalOutput(renderer);
+					let owned = false;
+					const check = (when: string) => {
+						const before = terminal.console.length;
+						console.warn(`probe ${++written}`);
+						const toTerminal = terminal.console.length > before;
+						if (toTerminal === owned) failures.push(`${steps.join(">")} ${when}: owned=${owned}`);
+					};
+					try {
+						check("before");
+						for (const step of steps) {
+							if (step === "start") renderer.start();
+							else if (step === "stop") renderer.stop();
+							else renderer.handOffTerminal();
+							owned = step === "start";
+							check(`after ${step}`);
+						}
+						if (terminalLike.handOffs.length !== steps.filter((step) => step === "handOff").length)
+							failures.push(`${steps.join(">")}: hand-offs did not reach the terminal`);
+						if (renderer.isRunning) renderer.stop();
+					} finally {
+						remove();
+					}
+					const before = terminal.console.length;
+					console.warn("after removal");
+					if (terminal.console.length !== before + 1) failures.push(`${steps.join(">")}: guard outlived removal`);
+				});
+			}
+		assert.deepEqual(failures, []);
+		const kept = (await log.records()).filter((record) => record.event === "terminal-output");
+		assert.ok(kept.length > 0);
+		assert.ok(kept.every((record) => record.area === "engine" && record.data.source === "console"));
+		assert.ok(kept.every((record) => /^probe \d+\n$/.test(String(record.data.text))));
+	});
+});
+
+test("lets the renderer's own frames through while it owns the terminal (#6977)", async () => {
+	await withFakeTerminal((terminal) => {
+		const remove = guardInteractiveTerminalOutput({ isRunning: true });
+		try {
+			new ProcessTerminal().write("frame");
+			process.stdout.write("not a frame");
+		} finally {
+			remove();
+		}
+		assert.deepEqual(terminal.stdout, ["frame"]);
+	});
+});

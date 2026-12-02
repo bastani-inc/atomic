@@ -130,6 +130,7 @@ import {
 	isTruthyEnvFlag,
 	readPipedStdin,
 	reportDiagnostics,
+	reportStartupDiagnostics,
 	unreadableTrustSettingsDiagnostics,
 } from "./main-stdio.ts";
 import type { MainOptions } from "./main-types.ts";
@@ -1196,7 +1197,7 @@ export async function main(argv: string[], options?: MainOptions) {
 						const completedDiagnostics = deduplicateDiagnostics(finalServices.diagnostics);
 						services.diagnostics = completedDiagnostics;
 						if (appMode !== "interactive") {
-							reportDiagnostics(completedDiagnostics);
+							reportStartupDiagnostics(completedDiagnostics);
 						}
 					})().catch((error) => {
 						completion = undefined;
@@ -1581,7 +1582,7 @@ export async function main(argv: string[], options?: MainOptions) {
 		...(storageWarning === undefined ? [] : [{ type: "warning" as const, message: storageWarning }]),
 	]);
 	const hasRuntimeErrors = runtime.diagnostics.some((diagnostic) => diagnostic.type === "error");
-	if (appMode !== "interactive" || hasRuntimeErrors) reportDiagnostics(startupDiagnostics);
+	if (appMode !== "interactive" || hasRuntimeErrors) reportStartupDiagnostics(startupDiagnostics);
 	if (hasRuntimeErrors) {
 		startupEarlyInputCapture?.consume();
 		process.exit(1);
@@ -1611,13 +1612,15 @@ export async function main(argv: string[], options?: MainOptions) {
 						const fallbackDiagnostics = sessionFallbackModelDiagnostics(parsed, reloadedSession);
 						const patterns = parsed.models ?? reloadedSession.settingsManager.getEnabledModels();
 						if (!patterns || patterns.length === 0) {
-							reportDiagnostics(fallbackDiagnostics);
+							reportStartupDiagnostics(fallbackDiagnostics);
 							return;
 						}
 						const { scopedModels: deferredScope, diagnostics: deferredScopeDiagnostics } =
 							await resolveModelScopeWithDiagnostics(patterns, reloadedSession.modelRuntime);
 						reloadedSession.setScopedModels(deferredScope);
-						reportDiagnostics(deduplicateDiagnostics([...deferredScopeDiagnostics, ...fallbackDiagnostics]));
+						reportStartupDiagnostics(
+							deduplicateDiagnostics([...deferredScopeDiagnostics, ...fallbackDiagnostics]),
+						);
 					}
 				: undefined,
 		});

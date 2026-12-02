@@ -1,4 +1,5 @@
-import { replaceControlCharacters, ScrollView, TuiAltScreen, VStack } from "@bastani/atomic-tui";
+import { ProcessTerminal, replaceControlCharacters, ScrollView, TuiAltScreen, VStack } from "@bastani/atomic-tui";
+import { reportDebugAsync } from "../../core/debug.ts";
 import { markEventLoopStartupComplete } from "../../core/event-loop-monitor.ts";
 import { markLifecycleTiming } from "../../core/lifecycle-timings.ts";
 import { formatModelLabel } from "../../core/model-label.ts";
@@ -14,7 +15,6 @@ import { setMarkitDiagnosticSink } from "../../utils/markit.js";
 import { shortenHomePath } from "../../utils/paths.ts";
 import { loadAllHighlightLanguages } from "../../utils/syntax-highlight.ts";
 import type { ToolStatus } from "../../utils/tools-manager.ts";
-import { renderDiagnosticStatus } from "../interactive-engine/engine-diagnostic-view.js";
 import { engineHeapRuntimeArgsForHost } from "../interactive-engine/engine-heap.ts";
 import {
 	onInteractiveEngineProjectTrustChanged,
@@ -77,6 +77,7 @@ import {
 } from "./interactive-model-catalog-startup.ts";
 import { ONBOARDING_COPY } from "./interactive-onboarding.ts";
 import { holdTuiForStartupTrust } from "./interactive-startup-trust.ts";
+import { guardInteractiveTerminalOutput } from "./interactive-terminal-output.ts";
 import { restoreTerminalTitleAfterPackageCheck } from "./interactive-terminal-title.ts";
 import { reportUnavailableTools } from "./interactive-unavailable-tools.ts";
 import {
@@ -427,6 +428,9 @@ async function initialize(this: InteractiveModeBase): Promise<void> {
 	const earlyEditor = this.options.terminal === undefined ? handOverStartupShell() : undefined;
 	this.tuiStarted = true;
 	this.terminalStopped = false;
+	this.disposeTerminalOutputGuard?.();
+	this.disposeTerminalOutputGuard =
+		this.ui.terminal instanceof ProcessTerminal ? guardInteractiveTerminalOutput(this.ui) : undefined;
 	this.ui.start();
 	if (earlyEditor) {
 		this.defaultEditor.restoreDraft(earlyEditor.draft);
@@ -439,7 +443,9 @@ async function initialize(this: InteractiveModeBase): Promise<void> {
 		this.ui.invalidate();
 		this.ui.requestRender();
 	});
-	this.disposeMarkitDiagnosticSink = setMarkitDiagnosticSink((message) => renderDiagnosticStatus(message, this));
+	this.disposeMarkitDiagnosticSink = setMarkitDiagnosticSink(
+		(message) => void reportDebugAsync("engine", "mupdf-diagnostic", { message }),
+	);
 	// A deprecation found once the UI owns the terminal (a settings reload after trust, a tool call) is shown as a
 	// warning in the chat instead of being written over the screen.
 	this.disposeDeprecationWarningSink = installDeprecationWarningSink(this);

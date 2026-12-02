@@ -592,6 +592,8 @@ export interface TUI extends Component {
 	terminal: Terminal;
 	onDebug?: () => void;
 	readonly fullRedraws: number;
+	/** Whether this renderer draws on its terminal: from `start()` until `stop()` or `handOffTerminal()`. */
+	readonly isRunning: boolean;
 	addChild(component: Component): void;
 	removeChild(component: Component): void;
 	clear(): void;
@@ -664,6 +666,7 @@ export abstract class TuiBase extends Container implements TUI {
 	private clearOnShrink = false;
 	protected fullRedrawCount = 0;
 	protected stopped = false;
+	private running = false;
 	protected stopOutput: Promise<void> = Promise.resolve();
 	/**
 	 * Color queries waiting for their DA1 reply, oldest first. Terminals answer in order, so color
@@ -681,6 +684,10 @@ export abstract class TuiBase extends Container implements TUI {
 	protected overlayVisibilityVersion = 0;
 	private overlayStack: OverlayStackEntry[] = [];
 	private renderedOverlayLayouts: RenderedOverlayLayout[] = [];
+
+	get isRunning(): boolean {
+		return this.running;
+	}
 
 	get hasOverlayEntries(): boolean {
 		return this.overlayStack.length > 0;
@@ -1120,6 +1127,7 @@ export abstract class TuiBase extends Container implements TUI {
 
 	start(): void {
 		this.stopped = false;
+		this.running = true;
 		process.off("exit", this.exitRestoreHandler);
 		process.on("exit", this.exitRestoreHandler);
 		this.beforeTerminalStart();
@@ -1212,6 +1220,7 @@ export abstract class TuiBase extends Container implements TUI {
 
 	stop(options: TuiStopOptions = {}): void {
 		this.stopped = true;
+		this.running = false;
 		process.off("exit", this.exitRestoreHandler);
 		this.cancelRenderTimer();
 		if (this.terminalColorSchemeNotificationsEnabled) {
@@ -1238,6 +1247,7 @@ export abstract class TuiBase extends Container implements TUI {
 			return;
 		}
 		this.stopped = true;
+		this.running = false;
 		process.off("exit", this.exitRestoreHandler);
 		this.cancelRenderTimer();
 		this.terminal.handOff(held);

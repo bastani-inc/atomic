@@ -58,6 +58,8 @@ ctx.ui.notify("Done!", "info");  // "info" | "warning" | "error"
 
 Notifications emitted during extension loading or startup appear below the startup `RESOURCES` line.
 
+Use `notify()` for anything the user should see. While the interactive TUI is on screen, an extension's `console.*` output and writes to stdout or stderr never reach the screen or the chat: they go to the [debug log](/development#debugging) while debug mode is on.
+
 ### Timed dialogs with countdown
 
 Pass `{ timeout }` (in milliseconds) to auto-dismiss a dialog:

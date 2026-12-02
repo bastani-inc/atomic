@@ -1,28 +1,23 @@
 import { Container, Text } from "@bastani/atomic-tui";
 import { expect, test, vi } from "vitest";
+import { withDebugLog } from "../../../test/helpers/debug-mode.js";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
 import { initTheme } from "../src/modes/interactive/theme/theme.js";
 import { renderEngineDiagnostic } from "../src/modes/interactive-engine/engine-diagnostic-view.js";
 import { IsolatedInteractiveRuntime } from "../src/modes/interactive-engine/isolated-runtime.js";
 import { stripAnsi } from "../src/utils/ansi.js";
 
-// Regression #2964, reproduced in tmux: ordinary status coalescing erased diagnostic messages.
-test("keeps adjacent diagnostics and later status updates in the rendered transcript", () => {
-	initTheme("dark");
-	const mode = Object.create(InteractiveMode.prototype) as InteractiveMode;
-	Object.assign(mode, { chatContainer: new Container(), ui: { requestRender: vi.fn() } });
-	const status = mode.showStatus.bind(mode);
-	const view = { showStatus: status, showError: vi.fn(), stopWorkingLoader: vi.fn() };
-	for (const message of ["first diagnostic", "second diagnostic"]) {
+test("keeps what the engine writes to stderr out of the chat and in the debug log (#6977)", async () => {
+	await withDebugLog("ATOMIC_DEBUG", async (log) => {
+		const view = { showStatus: vi.fn(), showError: vi.fn(), stopWorkingLoader: vi.fn() };
+		const message = "Warning! Postgres only supports 63 characters for query names.\n";
 		renderEngineDiagnostic({ activity: undefined, elapsedMs: 0, level: "blocking", source: "stderr", message }, view);
-	}
-	status("old ordinary status");
-	status("current ordinary status");
-	const text = stripAnsi(mode.chatContainer.render(120).join("\n"));
-	expect(text).toContain("first diagnostic");
-	expect(text).toContain("second diagnostic");
-	expect(text).toContain("current ordinary status");
-	expect(text).not.toContain("old ordinary status");
+		expect(view.showStatus).not.toHaveBeenCalled();
+		expect(view.showError).not.toHaveBeenCalled();
+		expect(view.stopWorkingLoader).not.toHaveBeenCalled();
+		const records = (await log.records()).map(({ area, event, data }) => ({ area, event, data }));
+		expect(records).toEqual([{ area: "engine", event: "engine-stderr", data: { message } }]);
+	});
 });
 
 test("stderr delivery does not create engine callback activity", () => {
@@ -40,63 +35,48 @@ test("stderr delivery does not create engine callback activity", () => {
 	expect(publish).toHaveBeenCalledOnce();
 });
 
-// Regression #2965: status components are ANSI-aware, not a terminal-control boundary.
-test("renders child diagnostics as inert text without mutating the raw diagnostic", () => {
+// Regression #2964: ordinary status coalescing erased persisted statuses.
+test("keeps adjacent persisted statuses and later status updates in the rendered transcript", () => {
 	initTheme("dark");
 	const mode = Object.create(InteractiveMode.prototype) as InteractiveMode;
 	Object.assign(mode, { chatContainer: new Container(), ui: { requestRender: vi.fn() } });
-	mode.showStatus("transcript before diagnostic", true);
-	const message =
-		"  CONTROL_BEFORE\x1b[2J\x1b[1;1HCONTROL_AFTER\n\tduplicate\n\tduplicate\n" +
-		"\x1b]52;c;Y2xpcGJvYXJk\x07\x1bPpayload\x1b\\\x9b2J\x9dtitle\x9c\r\b\x00\x7f\x1b";
-	const diagnostic = {
-		activity: undefined,
-		elapsedMs: 0,
-		level: "blocking" as const,
-		source: "stderr" as const,
-		message,
-	};
-	const showStatus = vi.fn(mode.showStatus.bind(mode));
-	renderEngineDiagnostic(diagnostic, { showStatus, showError: vi.fn(), stopWorkingLoader: vi.fn() });
-	expect(diagnostic.message).toBe(message);
-	const displayed = showStatus.mock.calls[0]![0];
-	expect(displayed).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/);
-	expect(displayed).toContain("  CONTROL_BEFORECONTROL_AFTER\n\tduplicate\n\tduplicate\n");
-	const rendered = mode.chatContainer.render(120).join("\n");
-	expect(rendered).not.toContain("\x1b[2J");
-	expect(rendered).not.toContain("\x1b[1;1H");
-	expect(stripAnsi(rendered)).toContain("transcript before diagnostic");
-	expect(stripAnsi(rendered)).toContain("CONTROL_BEFORECONTROL_AFTER");
+	mode.showStatus("first notice", true);
+	mode.showStatus("second notice", true);
+	mode.showStatus("old ordinary status");
+	mode.showStatus("current ordinary status");
+	const text = stripAnsi(mode.chatContainer.render(120).join("\n"));
+	expect(text).toContain("first notice");
+	expect(text).toContain("second notice");
+	expect(text).toContain("current ordinary status");
+	expect(text).not.toContain("old ordinary status");
 });
 
-// Regression #2995: sustained stderr must not retain an unlimited transcript.
-test("bounds diagnostic history while preserving ordinary chat, recent duplicates and order after clear", () => {
+// Regression #2995: sustained persisted statuses must not retain an unlimited transcript.
+test("bounds persisted status history while preserving ordinary chat, recent duplicates and order after clear", () => {
 	initTheme("dark");
 	const mode = Object.create(InteractiveMode.prototype) as InteractiveMode;
 	Object.assign(mode, { chatContainer: new Container(), ui: { requestRender: vi.fn() } });
-	const view = { showStatus: mode.showStatus.bind(mode), showError: vi.fn(), stopWorkingLoader: vi.fn() };
-	const report = (message: string) =>
-		renderEngineDiagnostic({ activity: undefined, elapsedMs: 0, level: "blocking", source: "stderr", message }, view);
+	const report = (message: string) => mode.showStatus(message, true);
 	for (const large of [false, true]) {
 		mode.chatContainer.clear();
 		mode.showStatus("ordinary status retained");
 		mode.chatContainer.addChild(new Text("user chat retained"));
 		const ordinaryChildren = [...mode.chatContainer.children];
-		for (let i = 0; i < 200; i++) report(`diagnostic-${i} ${large ? "😀".repeat(4096) : ""}`);
+		for (let i = 0; i < 200; i++) report(`notice-${i} ${large ? "😀".repeat(4096) : ""}`);
 		report("recent duplicate");
 		report("recent duplicate");
-		report("latest diagnostic");
+		report("latest notice");
 		mode.showStatus("old ordinary status");
 		mode.showStatus("current ordinary status");
 		const rendered = stripAnsi(mode.chatContainer.render(120).join("\n"));
 		expect(mode.chatContainer.children.length).toBeLessThanOrEqual(ordinaryChildren.length + 64 * 2 + 2);
 		expect(Buffer.byteLength(rendered)).toBeLessThan(280 * 1024);
 		for (const child of ordinaryChildren) expect(mode.chatContainer.children).toContain(child);
-		expect(rendered).not.toContain("diagnostic-0 ");
-		expect(rendered).toContain("diagnostic-199 ");
+		expect(rendered).not.toContain("notice-0 ");
+		expect(rendered).toContain("notice-199 ");
 		expect(rendered.match(/recent duplicate/g)).toHaveLength(2);
-		expect(rendered.indexOf("diagnostic-199 ")).toBeLessThan(rendered.indexOf("recent duplicate"));
-		expect(rendered.lastIndexOf("recent duplicate")).toBeLessThan(rendered.indexOf("latest diagnostic"));
+		expect(rendered.indexOf("notice-199 ")).toBeLessThan(rendered.indexOf("recent duplicate"));
+		expect(rendered.lastIndexOf("recent duplicate")).toBeLessThan(rendered.indexOf("latest notice"));
 		expect(rendered).toContain("current ordinary status");
 		expect(rendered).not.toContain("old ordinary status");
 	}

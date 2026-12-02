@@ -252,15 +252,17 @@ it(
 );
 
 it(
-	"skips a broken legacy extension when RPC is serving the interactive host",
+	"skips a broken legacy extension when RPC is serving the interactive host, and tells the host to show why (#6977)",
 	async () => {
 		const result = await run(
 			"broken-interactive",
 			'throw new Error("legacy dependency unavailable"); export default () => {};',
 			"interactive",
 		);
-		expect(result.stderr).toContain("legacy.ts");
-		expect(result.stderr).toContain("legacy dependency unavailable");
+		const warning = result.stdout.split("\n").find((line) => line.includes('"type":"engine_deprecation_warning"'));
+		expect(warning, result.stderr).toContain("legacy.ts");
+		expect(warning).toContain("legacy dependency unavailable");
+		expect(result.stderr).not.toContain("legacy dependency unavailable");
 		expect(result.stdout).toContain('"id":"probe"');
 		expect(result.stdout).toContain('"success":true');
 		expect(result.stderr).not.toContain("missing sourcemaps");

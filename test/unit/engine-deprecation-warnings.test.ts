@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { stripVTControlCharacters } from "node:util";
 import { afterEach, beforeEach, type MockInstance, test, vi } from "vitest";
 import { AgentSessionRuntime } from "../../packages/coding-agent/src/core/agent-session-runtime.ts";
+import { reportStartupDiagnostics } from "../../packages/coding-agent/src/main-stdio.ts";
 import { startInteractiveEngineLiveness } from "../../packages/coding-agent/src/modes/interactive-engine/engine-child-liveness.ts";
 import { renderEngineDiagnostic } from "../../packages/coding-agent/src/modes/interactive-engine/engine-diagnostic-view.ts";
 import { IsolatedInteractiveRuntime } from "../../packages/coding-agent/src/modes/interactive-engine/isolated-runtime.ts";
@@ -20,6 +22,7 @@ import { createHarness } from "../../packages/coding-agent/test/suite/harness.ts
 vi.mock("../../packages/coding-agent/src/utils/interactive-engine-env.ts", async (importOriginal) => ({
 	...(await importOriginal<typeof import("../../packages/coding-agent/src/utils/interactive-engine-env.ts")>()),
 	interactiveEngineStartupEnv: () => ({ child: "1", hostPid: undefined, guardFile: undefined, apiKey: undefined }),
+	isInteractiveEngineChild: () => true,
 }));
 
 const IGNORED = 'Ignored legacy "routerModel" because "decisionModel" is already set.';
@@ -43,7 +46,7 @@ function engineMessages(lines: string[]): InteractiveEngineMessage[] {
 test("the engine sends its deprecation warnings to the host as messages, never on its stderr", () => {
 	deferDeprecationWarnings();
 	warnDeprecation(IGNORED, { once: "settings.json\0openai/gpt-6.1-sol" });
-	assert.deepEqual(warn.mock.calls, [], "nothing on the engine's stderr, which its host shows as diagnostics");
+	assert.deepEqual(warn.mock.calls, [], "nothing on the engine's stderr, which its host keeps in the debug log");
 
 	const lines: string[] = [];
 	const liveness = startInteractiveEngineLiveness((line) => lines.push(line));
@@ -61,6 +64,35 @@ test("the engine sends its deprecation warnings to the host as messages, never o
 	);
 });
 
+test("the engine shows its startup diagnostics in the host's UI, and still writes an error it exits on to stderr (#6977)", () => {
+	const error = vi.spyOn(console, "error").mockImplementation(() => {});
+	try {
+		deferDeprecationWarnings();
+		reportStartupDiagnostics([
+			{ type: "warning", message: 'No models match pattern "github-copilot/missing-model"' },
+			{ type: "error", message: "The saved model could not be resolved" },
+		]);
+		assert.deepEqual(warn.mock.calls, []);
+		assert.deepEqual(
+			error.mock.calls.map(([text]) => stripVTControlCharacters(String(text))),
+			["Error: The saved model could not be resolved"],
+		);
+
+		const lines: string[] = [];
+		const liveness = startInteractiveEngineLiveness((line) => lines.push(line));
+		liveness.stop();
+		assert.deepEqual(
+			engineMessages(lines).filter((message) => message.type === "engine_deprecation_warning"),
+			[
+				{ type: "engine_deprecation_warning", message: 'No models match pattern "github-copilot/missing-model"' },
+				{ type: "engine_deprecation_warning", message: "The saved model could not be resolved" },
+			],
+		);
+	} finally {
+		error.mockRestore();
+	}
+});
+
 test("an engine that exits before it can send its warnings writes them to stderr", () => {
 	deferDeprecationWarnings();
 	warnDeprecation(IGNORED);
@@ -69,7 +101,7 @@ test("an engine that exits before it can send its warnings writes them to stderr
 	assert.match(String(warn.mock.calls[0]?.[0]), /Ignored legacy "routerModel"/);
 });
 
-test("the host shows an engine's deprecation warning once with its own, and stderr text that looks like one stays a diagnostic", async () => {
+test("the host shows an engine's deprecation warning once with its own, and stderr text that looks like one never reaches the chat (#6977)", async () => {
 	const harness = await createHarness();
 	const engineListeners: Array<(message: InteractiveEngineMessage) => void> = [];
 	const client = {
@@ -128,8 +160,7 @@ test("the host shows an engine's deprecation warning once with its own, and stde
 			{ showStatus: (message) => statuses.push(message), showError: () => {}, stopWorkingLoader: () => {} },
 		);
 		assert.deepEqual(shown, [IGNORED, "an engine-only notice"], "stderr text is never taken for a warning");
-		assert.equal(statuses.length, 1);
-		assert.doesNotMatch(statuses[0]!, /\u0007/, "and its display is sanitized");
+		assert.deepEqual(statuses, [], "nor shown in the chat");
 	} finally {
 		restore();
 		await runtime.dispose();

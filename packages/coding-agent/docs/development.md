@@ -23,12 +23,12 @@ When debug mode is active, Atomic appends one JSON line per event to `~/.atomic/
 | Area | What it records |
 | --- | --- |
 | `decision` | A [classifier decision](/settings#decisionmodel) that failed and fell back to the current chat model. |
-| `engine` | Background session recovery events and late tool results dropped after the conversation moved past them (`stale-detached-call`). |
+| `engine` | Background session recovery events, late tool results dropped after the conversation moved past them (`stale-detached-call`), and log and warning output an interactive session keeps off the screen: what the background session worker writes to stderr (`engine-stderr`), what other code prints while the TUI draws (`terminal-output`, with its `source`: `console`, `stdout` or `stderr`), and PDF reader diagnostics (`mupdf-diagnostic`). |
 | `storage` | Storage fallback and diagnostic events across SQLite [writer queues](/storage), worktree snapshot pools (locks, leases, evictions, seeds, refs), lock releases, compaction backups, resume checkouts and timings, startup progress, and migrations. Writer-queue degradation records its code, reason, adapter, path, and error code; other storage fallback events include redacted error messages and causes. |
 
-Debug mode logs record IDs, names, counts, and status details—never prompts or conversation text. Common credential formats (bearer tokens, JWTs, GitHub tokens, private key blocks, `sk-...` API keys, URL credentials, and key/token/secret/password pairs) are replaced with `[redacted]`, and individual text fields truncate at 2,000 characters. Review the log before sharing it because unusual secret formats can still pass through.
+Debug mode logs record IDs, names, counts, and status details—never prompts or conversation text, except what code printed to the terminal, which `engine-stderr` and `terminal-output` keep as printed. Common credential formats (bearer tokens, JWTs, GitHub tokens, private key blocks, `sk-...` API keys, URL credentials, and key/token/secret/password pairs) are replaced with `[redacted]`, and individual text fields truncate at 2,000 characters. Review the log before sharing it because unusual secret formats can still pass through.
 
-The Intercom broker and other child processes started while debug mode is on inherit it, and subagents follow it right away. Already-running processes keep the setting they started with until restart. If the debug log cannot be written, Atomic prints one warning and continues.
+The Intercom broker and other child processes started while debug mode is on inherit it, and subagents follow it right away. Already-running processes keep the setting they started with until restart. If the debug log cannot be written, Atomic prints one warning and continues; a failure that happens while the interactive TUI is on screen is not shown, since that warning would be drawn over it.
 
 Extensions and SDK programs can read debug state and append records with the [debug output API](/sdk/reference#debug-output).
 
@@ -113,9 +113,9 @@ For process-spawning or native-module errors:
 
 ## Document conversion diagnostics
 
-Diagnostics from document conversion (`.pdf`, `.doc`, `.docx`, `.ppt`, `.pptx`, `.xls`, `.xlsx`, `.rtf`, and `.epub`) and background session workers appear as status messages in interactive sessions, on stderr or console output in other modes, and in tool error results when conversion fails.
+Diagnostics from document conversion (`.pdf`, `.doc`, `.docx`, `.ppt`, `.pptx`, `.xls`, `.xlsx`, `.rtf`, and `.epub`) appear in tool error results when conversion fails. Interactive sessions never show them, or anything else the background session worker writes to stderr, in the chat: they go to the [debug log](#debugging) while debug mode is on. Other modes write them to stderr or console output, and RPC clients receive them separately from JSON responses.
 
-Long or noisy diagnostics may truncate, and interactive sessions retain only recent messages. Atomic strips ANSI escape codes and control characters so diagnostics render as plain text, and RPC clients receive them separately from JSON responses. Copy the displayed diagnostic text and conversion error when reporting a document conversion issue.
+Long or noisy diagnostics may truncate. Copy the conversion error, and the debug log's `mupdf-diagnostic` and `engine-stderr` records, when reporting a document conversion issue.
 
 ## Startup timing and bug reports
 
