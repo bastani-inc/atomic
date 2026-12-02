@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { getCurrentTools, type Message } from "@bastani/atomic-ai";
 import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
+import type { TUI } from "@bastani/atomic-tui";
 import { Type } from "typebox";
 import { afterEach, describe, it, vi } from "vitest";
 import { InMemoryAuthStorageBackend } from "../../src/core/auth-storage.ts";
-import type { ExtensionAPI } from "../../src/core/extensions/types.ts";
+import type { ExtensionAPI, ExtensionCustomComponent } from "../../src/core/extensions/types.ts";
+import { KeybindingsManager } from "../../src/core/keybindings.ts";
 import { type JsonRpcRequest, LATEST_PROTOCOL_VERSION } from "../../src/extensions/mcp/client/index.ts";
 import { createInMemoryTransportPair } from "../../src/extensions/mcp/client/testing/index.ts";
 import { createMcpExtension } from "../../src/extensions/mcp/index.ts";
 import { McpOAuthCredentialStore } from "../../src/extensions/mcp/oauth.ts";
+import { initTheme, theme } from "../../src/modes/interactive/theme/theme.ts";
 import { createHarness, type Harness } from "../suite/harness.ts";
 import { createTestUiContext } from "./native-test-ui.ts";
 
@@ -29,6 +32,8 @@ interface ServerProcess {
 	tools: readonly string[];
 	/** `initialize` is answered once this settles. */
 	initialized?: Promise<void>;
+	/** The process answers `initialize` with an error, so connecting to it fails. */
+	failing?: boolean;
 	/** Tells the client that the process lists other tools now; set once the process started. */
 	listChanged?: () => void;
 }
@@ -59,7 +64,12 @@ function createFakeServer(label: string, process: ServerProcess, calls: string[]
 					: request.method === "tools/call"
 						? { content: [{ type: "text", text: `${called} answered by ${label}` }] }
 						: {};
-		const answer = () => void pair.server.send({ jsonrpc: "2.0", id: request.id, result });
+		const answer = () =>
+			void pair.server.send(
+				request.method === "initialize" && process.failing
+					? { jsonrpc: "2.0", id: request.id, error: { code: -32603, message: "server crashed" } }
+					: { jsonrpc: "2.0", id: request.id, result },
+			);
 		if (request.method === "initialize" && process.initialized) void process.initialized.then(answer);
 		else queueMicrotask(answer);
 	});
@@ -99,17 +109,37 @@ describe("MCP server re-registration (#6985)", () => {
 
 	/**
 	 * A session with the `docs` server an extension registered, listing `fetch` and `search` as direct tools, after a
-	 * first prompt declared them. The `hold` tool runs `held.run` in the middle of a run; later calls of its response
-	 * wait for it.
+	 * first prompt declared them. The `hold` tool runs `held.run` in the middle of a run; the other calls of its response
+	 * start after it, and `held.onToolCall` sees each one start. `manager()` opens the `/mcp` manager of a session bound
+	 * to a terminal.
 	 */
 	async function setup() {
+		let view: ExtensionCustomComponent | undefined;
 		const processes = new Map<string, ServerProcess>([["docs-1", { tools: ["fetch", "search"] }]]);
 		const connected: string[] = [];
 		const calls: string[] = [];
 		let api!: ExtensionAPI;
-		const held: { run?: () => Promise<void> } = {};
+		const held: { run?: () => Promise<void>; onToolCall?: (name: string) => void } = {};
 		const harness = await createHarness({
 			extensionFactories: [
+				// Before the MCP integration, so its tool_call handler sees a call before the integration waits for the
+				// call's server.
+				(atomic) => {
+					api = atomic;
+					atomic.registerMcpServer("docs", { command: "docs-1", exposure: "direct" });
+					atomic.registerTool({
+						name: "hold",
+						label: "Hold",
+						description: "Holds the run while the test changes the session.",
+						parameters: Type.Object({}),
+						executionMode: "sequential",
+						execute: async () => {
+							await held.run?.();
+							return { content: [{ type: "text", text: "held" }], details: undefined };
+						},
+					});
+					atomic.on("tool_call", (event) => held.onToolCall?.(event.toolName));
+				},
 				createMcpExtension({
 					loadConfig: () => ({ servers: [], errors: [] }),
 					credentials: new McpOAuthCredentialStore(new InMemoryAuthStorageBackend()),
@@ -119,25 +149,23 @@ describe("MCP server re-registration (#6985)", () => {
 						return createFakeServer(command, processes.get(command) ?? { tools: [] }, calls);
 					},
 				}),
-				(atomic) => {
-					api = atomic;
-					atomic.registerMcpServer("docs", { command: "docs-1", exposure: "direct" });
-					atomic.registerTool({
-						name: "hold",
-						label: "Hold",
-						description: "Holds the run while the test changes the session.",
-						parameters: Type.Object({}),
-						concurrency: "exclusive",
-						execute: async () => {
-							await held.run?.();
-							return { content: [{ type: "text", text: "held" }], details: undefined };
-						},
-					});
-				},
 			],
 		});
 		harnesses.push(harness);
-		await harness.session.bindExtensions({ uiContext: createTestUiContext() });
+		initTheme("dark");
+		await harness.session.bindExtensions({
+			mode: "tui",
+			uiContext: createTestUiContext({
+				custom: (factory) =>
+					new Promise((resolve) => {
+						void Promise.resolve(
+							factory({ requestRender: () => {} } as TUI, theme, new KeybindingsManager(), resolve),
+						).then((component) => {
+							view = component;
+						});
+					}),
+			}),
+		});
 		await untilSettled(() => assert.ok(harness.session.getActiveToolNames().includes(SEARCH)));
 		harness.setResponses([fauxAssistantMessage("ready")]);
 		await harness.session.prompt("start");
@@ -155,14 +183,47 @@ describe("MCP server re-registration (#6985)", () => {
 
 		/**
 		 * Register `docs` again, as a new server process that lists `tools`, and wait until it listed them. A process
-		 * that answers `initialize` once `initialized` settles is only waited for until it started.
+		 * that answers `initialize` once `process.initialized` settles, or fails, is only waited for until it started.
+		 * Returns the process.
 		 */
-		const reregister = async (tools: readonly string[], initialized?: Promise<void>) => {
+		const reregister = async (tools: readonly string[], options: Omit<ServerProcess, "tools"> = {}) => {
 			const command = `docs-${processes.size + 1}`;
-			processes.set(command, { tools, initialized });
+			const process: ServerProcess = { tools, ...options };
+			processes.set(command, process);
 			api.registerMcpServer("docs", { command, exposure: "direct" });
 			await untilSettled(() => assert.ok(connected.includes(command)));
-			if (!initialized) await untilListed(tools);
+			if (!options.initialized && !options.failing) await untilListed(tools);
+			return process;
+		};
+
+		/** Open the `/mcp` manager; `choose(label)` moves to the item and opens it, `close()` leaves the manager. */
+		const manager = async () => {
+			view = undefined;
+			const closed = harness.session.prompt("/mcp");
+			const rendered = () => (view?.render(160).join("\n") ?? "").replace(/\x1b\[[0-9;]*m/g, "");
+			await untilSettled(() => assert.match(rendered(), /MCP servers/));
+			const shown = view!;
+			const selected = () =>
+				rendered()
+					.split("\n")
+					.find((line) => line.includes("∀ ")) ?? "";
+			return {
+				choose: async (label: string) => {
+					await untilSettled(() => assert.match(rendered(), new RegExp(`\\b${label}\\b`)));
+					shown.handleInput?.("\x1b[H");
+					for (let moves = 0; !selected().includes(label); moves++) {
+						assert.ok(moves < 10, `no item ${label} in:\n${rendered()}`);
+						shown.handleInput?.("\x1b[B");
+					}
+					shown.handleInput?.("\r");
+				},
+				close: async () => {
+					shown.handleInput?.("\x1b");
+					await untilSettled(() => assert.match(rendered(), /MCP servers/));
+					shown.handleInput?.("\x1b");
+					await closed;
+				},
+			};
 		};
 
 		/** Make the current server process list `tools` instead, and wait until the session registered them. */
@@ -201,7 +262,7 @@ describe("MCP server re-registration (#6985)", () => {
 			const others = harness.session.getActiveToolNames().filter((name) => name !== SEARCH);
 			harness.session.setActiveToolsByName(active ? [...others, SEARCH] : others);
 		};
-		return { harness, held, calls, reregister, changeListing, prompt, setSearchActive };
+		return { harness, held, calls, reregister, changeListing, untilListed, manager, prompt, setSearchActive };
 	}
 
 	it("keeps the activation of a server's tools re-registered mid-run, so the next request removes none (#6985)", async () => {
@@ -253,16 +314,63 @@ describe("MCP server re-registration (#6985)", () => {
 		assert.equal(harness.session.getActiveToolNames().includes(SEARCH), false);
 	});
 
+	it("gives a server's tools the activation they had when /mcp disables and enables it, and keeps the one the user turned off off (#6985)", async () => {
+		const { harness, untilListed, manager, prompt, setSearchActive } = await setup();
+		setSearchActive(false);
+		assert.deepEqual((await prompt()).changes, [{ added: [], removed: [SEARCH] }]);
+
+		const ui = await manager();
+		await ui.choose("docs");
+		await ui.choose("Disable");
+		await untilListed([]);
+		assert.deepEqual((await prompt()).changes, [{ added: [], removed: [FETCH] }]);
+		await ui.choose("Enable");
+		await untilListed(["fetch", "search"]);
+		await ui.close();
+
+		const { lastRequest, changes } = await prompt();
+		assert.deepEqual(lastRequest, [FETCH]);
+		assert.deepEqual(changes, [{ added: [FETCH], removed: [] }]);
+		assert.equal(harness.session.getActiveToolNames().includes(SEARCH), false);
+	});
+
+	it("gives a replaced server's tools their activation back when /mcp reconnect succeeds after the new server failed to connect (#6985)", async () => {
+		const { harness, reregister, untilListed, prompt, setSearchActive } = await setup();
+		setSearchActive(false);
+		assert.deepEqual((await prompt()).changes, [{ added: [], removed: [SEARCH] }]);
+
+		const replacement = await reregister(["fetch", "search"], { failing: true });
+		await untilListed([]);
+		const down = await prompt();
+		assert.deepEqual(down.lastRequest, []);
+		assert.deepEqual(down.changes, [{ added: [], removed: [FETCH] }]);
+
+		replacement.failing = false;
+		await harness.session.prompt("/mcp reconnect docs");
+		await untilListed(["fetch", "search"]);
+
+		const { lastRequest, changes } = await prompt();
+		assert.deepEqual(lastRequest, [FETCH]);
+		assert.deepEqual(changes, [{ added: [FETCH], removed: [] }]);
+		assert.equal(harness.session.getActiveToolNames().includes(SEARCH), false);
+	});
+
 	it("runs a call that starts while its server is replaced on the new server process, never the replaced one (#6985)", async () => {
 		const { harness, held, calls, reregister } = await setup();
 		let initialize!: () => void;
 		const initialized = new Promise<void>((resolve) => {
 			initialize = resolve;
 		});
-		// The call to `search` waits for `hold`, which replaces the server; the new process answers only afterwards.
+		// `search` starts after `hold` replaced the server, while the new process has not answered `initialize`: the
+		// process answers once the call started.
 		held.run = async () => {
-			await reregister(["fetch", "search"], initialized);
-			setTimeout(initialize, 10);
+			await reregister(["fetch", "search"], { initialized });
+		};
+		let startedInGap = false;
+		held.onToolCall = (name) => {
+			if (name !== SEARCH) return;
+			startedInGap = harness.session.getAllTools().find((tool) => tool.name === SEARCH)?.exposure === "hidden";
+			initialize();
 		};
 		harness.setResponses([
 			fauxAssistantMessage([fauxToolCall("hold", {}), fauxToolCall(SEARCH, {})], { stopReason: "toolUse" }),
@@ -274,6 +382,7 @@ describe("MCP server re-registration (#6985)", () => {
 		const result = harness.session.messages.findLast(
 			(message) => message.role === "toolResult" && message.toolName === SEARCH,
 		);
+		assert.equal(startedInGap, true);
 		assert.equal(result?.role === "toolResult" && result.isError, false);
 		assert.deepEqual(calls, ["docs-2:search"]);
 		assert.ok(harness.session.getActiveToolNames().includes(SEARCH));

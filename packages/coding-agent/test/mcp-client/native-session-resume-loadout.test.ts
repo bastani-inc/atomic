@@ -1784,4 +1784,40 @@ describe("MCP tools of a resumed session while their server reconnects", () => {
 			"4bc6c60d855bcca8",
 		);
 	});
+
+	it("declares a resumed tool again once its server, which failed to reconnect, lists it, and keeps the tool the user turned off off (#6985, #6989)", async () => {
+		const fixture = await createFixture();
+		const manager = await SessionManager.create(fixture.cwd, join(fixture.cwd, "sessions"));
+		const live = await startSession(fixture, manager, { servers: { docs: { tools: [SEARCH, FETCH], calls: [] } } });
+		await untilServerSettled(() => expect(live.getActiveToolNames()).toContain("mcp__docs__fetch"));
+		await promptReply(fixture, live, "first");
+		live.setActiveToolsByName(live.getActiveToolNames().filter((name) => name !== "mcp__docs__fetch"));
+		await promptReply(fixture, live, "second");
+		await live.dispose();
+
+		const server = held();
+		const script: ServerScript = { tools: [SEARCH, FETCH], ready: server.ready, calls: [] };
+		const resumed = await resume(fixture, manager.getSessionFile()!, { servers: { docs: script } });
+		const before = resumed.messages.length;
+		server.fail(new Error("server crashed"));
+		await settled(resumed);
+		await promptReply(fixture, resumed, "while the server is down");
+		expect(mcpToolNames(fixture.requests.at(-1)!)).toEqual([]);
+
+		script.ready = undefined;
+		await resumed.prompt("/mcp reconnect docs");
+		await promptReply(fixture, resumed, "after the reconnect");
+
+		expect(mcpToolNames(fixture.requests.at(-1)!)).toEqual(["mcp__docs__search"]);
+		expect(resumed.getActiveToolNames()).not.toContain("mcp__docs__fetch");
+		expect(toolChanges(resumed, before)).toEqual([
+			{ added: [], removed: ["mcp__docs__search"] },
+			{ added: ["mcp__docs__search"], removed: [] },
+		]);
+	});
 });
+
+/** The MCP tools of a request's top-level tools field. */
+function mcpToolNames(tools: string): string[] {
+	return toolNames(tools).filter((name) => name.startsWith("mcp__"));
+}

@@ -186,7 +186,8 @@ export interface StreamableHttpTransportOptions {
 	/**
 	 * Resolves the headers again; its result replaces `headers`. It is called with `refresh` false before every request,
 	 * so a header value that changed applies from the next request on. After a 401 answer that no auth provider handles,
-	 * it is called with `refresh` true, and the request is sent once more when that changed the headers it carried.
+	 * it is called with `refresh` false and, when that does not change the headers the request carried, with `refresh`
+	 * true; the request is sent once more when either changed them.
 	 */
 	resolveHeaders?: (refresh: boolean) => Promise<Record<string, string> | undefined>;
 	fetch?: McpFetch;
@@ -470,22 +471,31 @@ export class StreamableHttpTransport extends TransportEvents implements McpTrans
 	}
 
 	/**
-	 * Resolve the headers again after a 401 answer, refreshing values that are not read for every request. Returns
-	 * whether they differ from the headers the rejected request carried; then the rejected response is discarded.
+	 * Resolve the headers again after a 401 answer: first as for every request, which picks up a value that changed while
+	 * the request was sent, then, if that changed nothing, refreshing the values that are not read for every request.
+	 * Returns whether they differ from the headers the rejected request carried; then the rejected response is discarded.
 	 */
 	private async headersChangedSince(sent: Record<string, string> | undefined, response: Response): Promise<boolean> {
-		if (!this.options.resolveHeaders) return false;
+		const resolve = this.options.resolveHeaders;
+		if (!resolve) return false;
+		const changed = () => {
+			const current = Object.entries(this.currentHeaders ?? {});
+			return (
+				current.length !== Object.keys(sent ?? {}).length || current.some(([name, value]) => sent?.[name] !== value)
+			);
+		};
 		try {
-			this.useHeaders(await this.options.resolveHeaders(true));
+			for (const refresh of [false, true]) {
+				this.useHeaders(await resolve(refresh));
+				if (!changed()) continue;
+				await discard(response);
+				return true;
+			}
 		} catch (error) {
 			await discard(response);
 			throw error;
 		}
-		const current = Object.entries(this.currentHeaders ?? {});
-		const changed =
-			current.length !== Object.keys(sent ?? {}).length || current.some(([name, value]) => sent?.[name] !== value);
-		if (changed) await discard(response);
-		return changed;
+		return false;
 	}
 
 	private recordSeenToken(token: string | undefined): void {

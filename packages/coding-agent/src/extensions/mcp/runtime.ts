@@ -11,9 +11,10 @@ import { pathToFileURL } from "node:url";
 import { VERSION } from "../../config.js";
 import { resolveMcpServerUrl } from "../../core/mcp-servers.ts";
 import {
-	isCommandConfigValue,
 	resolveConfigValueOrThrowAsync,
+	resolveConfigValueUncachedAsync,
 	resolveHeadersOrThrowAsync,
+	resolveTemplateConfigValue,
 } from "../../core/resolve-config-value.ts";
 import { sliceTail } from "../../core/tools/truncate.ts";
 import {
@@ -181,31 +182,46 @@ function expandHome(value: string): string {
 }
 
 /**
- * The headers of an HTTP server, and how to resolve them again. Values that read environment variables are read again
- * for every request, so a rotated variable reaches the next request without a reconnect. `!command` values run when
- * the server connects and again, with the others, after the server answers 401 (#6985).
+ * The headers of an HTTP server, and how to resolve them again (#6985). Values that read environment variables are read
+ * again for every request, so a rotated variable reaches the next request without a reconnect. `!command` values run
+ * when the server connects and again, once for all the requests that are waiting, when a refresh is asked for after a
+ * 401. A value that no longer resolves, such as an unset variable or a failing command, keeps its last value; the
+ * server then answers with an error if that value no longer works.
  */
 async function httpHeaders(entry: McpServerEntry): Promise<{
 	headers: Record<string, string> | undefined;
-	resolveHeaders?: (refresh: boolean) => Promise<Record<string, string> | undefined>;
+	resolveHeaders?: (refresh: boolean) => Promise<Record<string, string>>;
 }> {
 	const configured = "url" in entry.config ? entry.config.headers : undefined;
-	const description = `MCP server "${entry.name}"`;
-	let headers = await resolveHeadersOrThrowAsync(configured, description);
-	if (!configured || !headers) return { headers };
+	const resolved = await resolveHeadersOrThrowAsync(configured, `MCP server "${entry.name}"`);
+	if (!configured || !resolved) return { headers: resolved };
+	let headers = resolved;
+	let refreshing: Promise<Record<string, string>> | undefined;
+	const refresh = async () => {
+		const next = { ...headers };
+		for (const [name, value] of Object.entries(configured)) {
+			const current = await resolveConfigValueUncachedAsync(value);
+			if (current !== undefined) next[name] = current;
+		}
+		headers = next;
+		return next;
+	};
 	return {
 		headers,
-		resolveHeaders: async (refresh) => {
-			if (refresh) headers = await resolveHeadersOrThrowAsync(configured, description);
-			else {
-				const next = { ...headers };
-				for (const [name, value] of Object.entries(configured)) {
-					if (!isCommandConfigValue(value))
-						next[name] = await resolveConfigValueOrThrowAsync(value, `${description} header "${name}"`);
-				}
-				headers = next;
+		resolveHeaders: (refreshCommands) => {
+			if (refreshCommands) {
+				refreshing ??= refresh().finally(() => {
+					refreshing = undefined;
+				});
+				return refreshing;
 			}
-			return headers;
+			const next = { ...headers };
+			for (const [name, value] of Object.entries(configured)) {
+				const current = resolveTemplateConfigValue(value);
+				if (current !== undefined) next[name] = current;
+			}
+			headers = next;
+			return Promise.resolve(next);
 		},
 	};
 }
@@ -564,8 +580,13 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		this.shutdown.signal.addEventListener("abort", closeClient, { once: true });
 		let transport: McpTransport | undefined;
 		if (log) {
+			// With the secrets of the connection's earlier transports: a server may repeat a header value it got before a
+			// reconnect, such as a bearer that rotated since (#6985).
 			client.onNotification("notifications/message", (params) =>
-				log.write(this.entry.name, params, transport ? transportSecrets(transport) : this.activeSecrets()),
+				log.write(this.entry.name, params, [
+					...(transport ? transportSecrets(transport) : []),
+					...this.activeSecrets(),
+				]),
 			);
 		}
 		try {

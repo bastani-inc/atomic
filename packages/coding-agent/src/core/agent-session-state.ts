@@ -194,6 +194,7 @@ export function _setActiveTools(this: AgentSession, toolNames: string[]): void {
 	for (const tool of tools) {
 		this._pendingToolNames.delete(tool.name);
 		this._explicitToolDeactivations.delete(tool.name);
+		this._branchToolDeactivations.delete(tool.name);
 	}
 	this._rebuildSystemPrompt(tools.map((tool) => tool.name));
 }
@@ -641,6 +642,7 @@ export function _restoreToolsFromTranscript(this: AgentSession, options?: { star
 	this._pendingToolNames.clear();
 	this._restoredToolNames.clear();
 	const recorded = recordedToolLoadout(this);
+	this._branchToolDeactivations = new Set(recorded?.explicitlyRemoved);
 	// No recorded loadout: keep the current tools.
 	if (!recorded) return;
 	const keepLoadout = options?.startup && preservesInitialToolLoadout(this);
