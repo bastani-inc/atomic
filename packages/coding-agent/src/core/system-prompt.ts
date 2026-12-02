@@ -6,7 +6,7 @@ import { getSystemMessageText, type SystemMessage } from "@bastani/atomic-ai";
 import { getAgentDir, getDocsPath, getExamplesPath, getReadmePath } from "../config.js";
 import { getDefaultSessionDirPath } from "./session-manager-paths.ts";
 import { formatSkillsForPrompt, type Skill } from "./skills.ts";
-import { defaultSessionDatabasePath } from "./storage/file-identity.js";
+import { defaultSessionDatabasePath, defaultSessionDatabasePathAsync } from "./storage/file-identity.js";
 
 const DEFAULT_PROMPT_TOOLS = ["read", "bash", "edit", "write", "find", "search", "ask_user_question", "todo"] as const;
 
@@ -145,6 +145,26 @@ function refersToSessionFolderSection(section: string | undefined, cwd: string):
 	return [["read"], ["read", "search"], ["read", "bash"], ["read", "search", "bash"]].some(
 		(tools) => section === `- ${buildSessionMemoryGuideline(tools, cwd, "section")}`,
 	);
+}
+
+/**
+ * Finds the SQLite file the Session memory guideline names without blocking the event loop, so that the prompts built
+ * afterwards read it from memory. Finding it can look at every entry of the agent directory's parent, when that parent
+ * holds the claim of a store shared with the directories beside it (#6974). With the `options` of a prompt that does not
+ * name the file, it finds nothing. A failure is left for building the prompt to report.
+ */
+export async function prepareSessionMemoryGuideline(options?: BuildSystemPromptOptions): Promise<void> {
+	if (options !== undefined && !namesSessionDatabase(options)) return;
+	try {
+		await defaultSessionDatabasePathAsync(getAgentDir());
+	} catch {}
+}
+
+/** Whether a prompt built from `options` has the Session memory guideline, which names the session database. */
+function namesSessionDatabase(options: BuildSystemPromptOptions): boolean {
+	if (options.customPrompt) return options.sections?.session_memory !== undefined;
+	const excluded = new Set([...(options.excludedTools ?? []), ...(options.hiddenTools ?? [])]);
+	return (options.selectedTools ?? DEFAULT_PROMPT_TOOLS).some((name) => name === "read" && !excluded.has(name));
 }
 
 /**

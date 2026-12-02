@@ -26,6 +26,7 @@ import type { CreateAgentSessionOptions } from "../../src/core/sdk-types.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import type { Settings } from "../../src/core/settings-manager.ts";
 import { SettingsManager } from "../../src/core/settings-manager.ts";
+import { prepareSessionMemoryGuideline } from "../../src/core/system-prompt.ts";
 import type { ExtensionFactory, ResourceLoader } from "../../src/index.ts";
 import {
 	type CreateTestExtensionsResultInput,
@@ -205,6 +206,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 	const resourceLoader =
 		options.resourceLoader ?? createTestResourceLoader(extensionsResult ? { extensionsResult } : undefined);
 
+	// As createAgentSession does, find where sessions are stored before the first prompt waits for it (#6974), so tests
+	// that count event loop turns do not count the file system's.
+	await prepareSessionMemoryGuideline();
 	const session = new AgentSession({
 		agent,
 		sessionManager,

@@ -1958,6 +1958,8 @@ function* coLocatesWorkflowStoreSteps(agentDir: string, settings?: StorageHomeSe
 const pendingStorageHomes = new Map<string, Promise<SettledStorageHome>>();
 
 function resolveStorageHomeEntryAsync(agentDir?: string, settings?: StorageHomeSettings): Promise<SettledStorageHome> {
+	const cached = resolveStorageHomeEntrySteps(agentDir, settings).next();
+	if (cached.done) return Promise.resolve(cached.value);
 	const rawHome = getHomeDir();
 	const rawAgentDir = agentDir ?? resolveConfiguredAgentDir(rawHome);
 	const key = [
