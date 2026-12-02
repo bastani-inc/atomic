@@ -155,6 +155,10 @@ Relative paths in storage settings (`path`, `dir`, `secrets.file`), relative `--
 
 An older layout stored a custom agent directory's session database in its parent directory. When an older profile upgrades, the first profile that finds an existing parent session database continues using it and prints a one-time notice; profiles with their own database keep theirs. Relative `secrets.file` paths also fall back to an existing file in the parent directory. To share one local store across profiles intentionally, use absolute paths.
 
+The profile that continues using a parent store is recorded in `.atomic-storage-parent-owner` in the parent directory. If that profile is moved or deleted, Atomic looks through the parent directory's entries to find it. When none of them is that profile, Atomic records in the claim that its owner is missing, so later starts skip the search while the parent directory stays the same directory. A copy of the directory is searched again. If the profile comes back under another name, it uses the store again the next time it starts. If the parent directory is read-only, Atomic keeps that result in memory until an entry of the directory changes.
+
+Atomic checks at most 50,000 entries for at most 1 second, both for that search and for the check of whether another profile in the directory uses its store. Past either limit, the agent directory uses its own store. Atomic reports why as a process warning and, in [debug mode](/development#debugging), in the debug log. To skip the search in a large directory such as `/tmp`, delete `.atomic-storage-parent-owner` if its profile is gone, or replace the file's contents with the profile's new absolute path.
+
 `atomic storage status` never creates a missing agent directory. A read-only agent directory works as long as the storage home is writable.
 
 ## Locks in the agent directory
