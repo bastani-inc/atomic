@@ -227,10 +227,10 @@ export function registerContentTools(atomic: ExtensionAPI, deps: RegisterContent
 			"Use after web_search/fetch_content when full stored content is needed via responseId plus query/url selectors.",
 		parameters: Type.Object({
 			responseId: Type.String({ description: "The responseId from web_search or fetch_content" }),
-			query: Type.Optional(Type.String({ description: "Get content for this query (web_search)" })),
-			queryIndex: Type.Optional(Type.Number({ description: "Get content for query at index" })),
-			url: Type.Optional(Type.String({ description: "Get content for this URL" })),
-			urlIndex: Type.Optional(Type.Number({ description: "Get content for URL at index" })),
+			query: Type.Optional(Type.String({ description: "For a web_search responseId: the exact query text to get full content for." })),
+			queryIndex: Type.Optional(Type.Number({ description: "For a web_search responseId: the 0-based position of the query to get full content for." })),
+			url: Type.Optional(Type.String({ description: "For a fetch_content responseId, or the content ID in brackets that web_search with includeContent reports: the exact URL to get full content for." })),
+			urlIndex: Type.Optional(Type.Number({ description: "For a fetch_content responseId, or the content ID in brackets that web_search with includeContent reports: the 0-based position of the URL to get full content for." })),
 		}),
 
 		async execute(_toolCallId, params) {

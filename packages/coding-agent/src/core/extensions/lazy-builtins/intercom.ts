@@ -186,6 +186,50 @@ const intercomScriptAccess: ToolScriptAccess<{ action: string; to?: string; repl
 	refuse: refuseIntercomScriptCall,
 };
 
+const INTERCOM_ACTIONS = [
+	"list",
+	"groups",
+	"join",
+	"leave",
+	"send",
+	"ask",
+	"reply",
+	"pending",
+	"cancel",
+	"status",
+] as const;
+const MISPLACED_INTERCOM_WAIT_FIELDS = ["budgetMs", "timeout"] as const;
+const INTERCOM_ASK_WAIT_EXAMPLE = 'wait: { kind: "foreground", budgetMs: 60000 }';
+
+function unknownIntercomActionMessage(action: unknown): string {
+	const hint =
+		action === "wait"
+			? ` Intercom has no action "wait": to wait for a reply, call ask directly, not from a codemode script, with ${INTERCOM_ASK_WAIT_EXAMPLE}; a reply that misses the wait arrives later as a message.`
+			: "";
+	return `Unknown action: ${String(action)}. Valid actions: ${INTERCOM_ACTIONS.join(", ")}.${hint}`;
+}
+
+function prepareIntercomArguments<T>(args: unknown): T {
+	if (typeof args !== "object" || args === null || Array.isArray(args)) {
+		return prepareObservationWait(args, "intercom wait");
+	}
+	const record = args as Record<string, unknown>;
+	const { action } = record;
+	if (typeof action === "string" && !(INTERCOM_ACTIONS as readonly string[]).includes(action)) {
+		throw new Error(unknownIntercomActionMessage(action));
+	}
+	const misplaced =
+		action === "ask"
+			? MISPLACED_INTERCOM_WAIT_FIELDS.filter((key) => record[key] !== undefined && record[key] !== null)
+			: [];
+	if (misplaced.length > 0) {
+		throw new Error(
+			`Invalid intercom ask: remove top-level ${misplaced.join(" and ")}. An ask takes no top-level budgetMs or timeout; set how long it waits for a reply with ${INTERCOM_ASK_WAIT_EXAMPLE}.`,
+		);
+	}
+	return prepareObservationWait(args, action === "ask" ? "ask wait" : "intercom wait");
+}
+
 const askWaitSchema = {
 	...observationWaitSchema,
 	description: `For 'ask'. ${observationWaitSchema.description} The ask stays pending after a yield and its reply arrives later as a message.`,
@@ -197,8 +241,9 @@ const askIdSchema = Type.String({
 });
 
 const ASK_DESCRIPTION = `\`ask\` never blocks you: it returns once the question is delivered, with an ask id and whether the recipient is
-idle or busy. A reply that comes within the wait (\`wait\` as in bash: omitted waits up to the automatic yield,
-\`{ kind: "foreground", budgetMs }\` up to the budget, \`{ kind: "background" }\` not at all) is returned inline;
+idle or busy. Its \`wait\` object works like bash's \`wait\` parameter: omitted waits up to the automatic yield,
+\`{ kind: "foreground", budgetMs }\` up to the budget, and \`{ kind: "background" }\` not at all. Intercom has no
+action "wait" and no top-level budgetMs or timeout. A reply that comes within the wait is returned inline;
 otherwise the ask stays pending with no expiry and its reply arrives later as a message starting
 "Reply to your ask <id> from <name>", which starts a turn when you are idle or arrives after your current tool call.
 A refusal or a recipient that ended arrives the same way as a failed-ask message. Do not re-ask while one is pending.`;
@@ -257,6 +302,7 @@ const INTERCOM_PROMPT_SNIPPET = `Use to coordinate with other local agent sessio
 function createIntercomParameters() {
 	return Type.Object({
 		action: Type.String({
+			enum: [...INTERCOM_ACTIONS],
 			description:
 				"Action: 'list', 'groups', 'join', 'leave', 'send', 'ask', 'reply', 'pending', 'cancel', or 'status'",
 		}),
@@ -328,7 +374,8 @@ function createContactSupervisorParameters() {
 		}),
 		message: Type.Optional(
 			Type.String({
-				description: "Decision request, optional interview note, or meaningful progress update for the supervisor",
+				description:
+					"Required for progress_update. For need_decision, the question for the supervisor; always supply one. For interview_request, an optional note.",
 			}),
 		),
 		interview: Type.Optional(
@@ -775,7 +822,7 @@ export const intercomLazyBuiltinSpec: LazyBuiltinSpec = {
 			description: INTERCOM_DESCRIPTION,
 			promptSnippet: INTERCOM_PROMPT_SNIPPET,
 			parameters: createIntercomParameters(),
-			prepareArguments: (args) => prepareObservationWait(args, "ask wait"),
+			prepareArguments: prepareIntercomArguments,
 			execute: (...args) => controller.executeTool("intercom", args),
 			renderCall: (...args) => renderCallFallback(controller, "intercom", args),
 			renderResult: (...args) => renderResultFallback(controller, "intercom", args),

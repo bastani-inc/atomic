@@ -244,7 +244,10 @@ test("a codemode send without a target rejects instead of resolving an outcome (
 		harness,
 		'return await tools.intercom({ action: "send", message: "hi" }).then((value) => value, (error) => error.message);',
 	);
-	assert.equal(result.text.split("\n").at(-1), "Missing 'to' or 'message' parameter");
+	assert.equal(
+		result.text.split("\n").at(-1),
+		"Missing 'to' for send. 'to' takes a live session name, full session ID, unique 8-hex session UUID prefix, or, outside codemode scripts, a pattern such as subagent-worker-* or subagents:*.",
+	);
 	assert.deepEqual(sent, []);
 });
 

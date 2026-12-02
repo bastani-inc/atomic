@@ -198,10 +198,14 @@ export async function waitForSupervisedCommand(
 	}
 }
 
-export function validateBashWait(wait: WaitPolicy | null | undefined, ownerSupported = true): WaitPolicy | undefined {
-	const normalized = normalizeWaitPolicy(wait, "bash wait");
+export function validateBashWait(
+	wait: WaitPolicy | null | undefined,
+	ownerSupported = true,
+	toolName: "bash" | "powershell" = "bash",
+): WaitPolicy | undefined {
+	const normalized = normalizeWaitPolicy(wait, `${toolName} wait`);
 	if (normalized?.kind === "background" && !ownerSupported)
-		throw new Error("Background bash observation requires a supported task owner");
+		throw new Error(`Background ${toolName} observation requires a supported task owner`);
 	return normalized;
 }
 

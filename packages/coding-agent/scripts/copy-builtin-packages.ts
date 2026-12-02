@@ -79,6 +79,7 @@ const bundledWaitHelpers = new Set([
 	"normalizeWaitPolicy",
 	"observationWaitSchema",
 	"prepareObservationWait",
+	"prepareWaitAction",
 	"prepareWaitActionBudget",
 	"waitBudgetSchema",
 ]);

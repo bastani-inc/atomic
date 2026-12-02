@@ -137,7 +137,9 @@ test("registered kill rejects malformed, unknown, foreign and agent IDs without 
 		for (const id of ["", "not-a-task", "task-999999-999999-999999", " task-1-1-1 ", started.value.taskId]) {
 			await assert.rejects(registered.kill.execute("invalid", { id }));
 		}
-		await assert.rejects(registered.kill.execute("agent", { id: agent.value.taskId }), /only supports shell/);
+		await assert.rejects(registered.kill.execute("agent", { id: agent.value.taskId }), {
+			message: `kill stops only bash and PowerShell commands and history:// reads or searches; ${agent.value.taskId} is a subagent. Stop it with subagent({ action: "quit", id: "${agent.value.taskId}" }), which keeps it resumable.`,
+		});
 		assert.equal(cancel.mock.calls.length, 0);
 	} finally {
 		cancel.mockRestore();

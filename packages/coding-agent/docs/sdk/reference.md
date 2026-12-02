@@ -465,7 +465,7 @@ Inspection preserves optional-property identity (`undefined` stays present when 
 
 Factory-created `createBashTool()` instances receive the same execution-time `ATOMIC_SESSION_*` and `PI_SESSION_*` snapshot as the built-in `bash` tool unless you pass `exposeSessionEnvironment: false`. `MessageRenderOptions.outputPad` is forwarded to all custom message renderers.
 
-Normal sessions expose `kill({ id: taskId })` for owned `bash` and `powershell` background tasks. Include `kill` in any explicit `tools` allowlist if the agent should be able to stop tasks. `createKillTool` and `createKillToolDefinition` accept `KillToolOptions.taskOwner` (the same trusted binding used by shell launches) and reject without one. Result details carry the supervisor's `CancelReceipt`. See [Stopping tasks and `CancelReceipt`](/background-tasks/reference#stop-a-shell-task-from-a-tool-call).
+Normal sessions expose `kill({ id: taskId })` for owned `bash` and `powershell` background tasks, and for `history://` reads or searches that continued in the background (`history-N` task IDs). Include `kill` in any explicit `tools` allowlist if the agent should be able to stop tasks. `createKillTool` and `createKillToolDefinition` accept `KillToolOptions.taskOwner` (the same trusted binding used by shell launches) and `KillToolOptions.historyTasks` (the session's history task registry); a shell task is rejected without `taskOwner`, and a history task without `historyTasks`. A subagent's task ID is rejected with a pointer to `subagent({ action: "quit", id })`. Result details carry the supervisor's `CancelReceipt` for shell tasks. See [Stopping tasks and `CancelReceipt`](/background-tasks/reference#stop-a-shell-task-from-a-tool-call).
 
 #### Detachable tool calls
 

@@ -47,7 +47,7 @@ const searchBaseSchema = Type.Object(
 	{
 		pattern: Type.String({
 			description:
-				"Regex pattern. Whitespace-only patterns are rejected; otherwise the pattern is preserved verbatim.",
+				'Regex pattern. Required unless action is "wait". Whitespace-only patterns are rejected; otherwise the pattern is preserved verbatim.',
 		}),
 		paths: Type.Optional(
 			Type.Union([
@@ -987,7 +987,7 @@ export function createSearchToolDefinition(
 		name: "search",
 		label: "search",
 		description:
-			'Search file contents with a regex across files, directories, globs, and internal URLs, including history:// for past sessions, or observe an existing background history:// search with action: "wait", id, and optional budgetMs.',
+			'Search file contents with a regex across files, directories, globs, and internal URLs, including history:// for past sessions, or wait for a history:// read or search that continued in the background with only action: "wait", id, and optional budgetMs.',
 		promptSnippet: searchToolSystemPromptContribution.snippet,
 		promptGuidelines: [...searchToolSystemPromptContribution.guidelines],
 		...experimentalToolSamplingProperty(),

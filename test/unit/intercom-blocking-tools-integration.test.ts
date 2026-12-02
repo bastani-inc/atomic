@@ -492,11 +492,23 @@ describe("registered blocking intercom tools", () => {
 		);
 
 		assert.equal(result.isError, true);
-		assert.equal(result.content[0]?.text, "Missing 'to' or 'message' parameter");
+		assert.equal(result.content[0]?.text, "Missing 'message' for ask.");
 		assert.equal(parentAskEvents, 0);
 		assert.equal(current.resolverCalls, 2);
 		assert.equal(current.sent.length, 0);
 		assert.equal(current.waiterCalls.length, 0);
+	});
+	test("intercom ask without to or message names both at once (#6971)", async () => {
+		const current = fixture("intercom");
+
+		const result = await current.tool.execute("call", { action: "ask" }, undefined, undefined, context);
+
+		assert.equal(result.isError, true);
+		assert.equal(
+			result.content[0]?.text,
+			"Missing 'to' and 'message' for ask. 'to' takes one exact live session name, full session ID, or unique 8-hex session UUID prefix.",
+		);
+		assert.equal(current.sent.length, 0);
 	});
 	test("non-parent intercom ask sends attachments unchanged", async () => {
 		const current = fixture("intercom");

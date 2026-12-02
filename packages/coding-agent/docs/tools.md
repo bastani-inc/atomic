@@ -67,7 +67,7 @@ Control which tools a session exposes from the CLI, settings, SDK, or extensions
 It supports two mutually exclusive call modes:
 
 1. **Read a target:** pass `path` (required), plus optional `wait` (used only for `history://` URLs; ignored for local files, directories, archives, SQLite, and web URLs).
-2. **Wait on a background history read:** pass `action: "wait"`, `id` (the task ID returned earlier, such as `"history-3"`), and optional `budgetMs` (milliseconds; omit for the default 10-second wait, or pass `0` to check immediately). Do not combine `action: "wait"` with `path` or `wait`.
+2. **Wait on a background history read:** pass only `action: "wait"`, `id` (the task ID returned earlier, such as `"history-3"`), and optional `budgetMs` (milliseconds; omit for the default 10-second wait, or pass `0` to check immediately). Do not combine `action: "wait"` with `path` or `wait`. This wait observes only `history-N` tasks from a `history://` read or search that continued in the background. It is not a general sleep: wait for a shell command with [`bash`](#bash) and for a subagent with [`subagent`](/subagents).
 
 ```json
 { "path": "src/example.ts:10-40" }
@@ -240,7 +240,7 @@ Reopen the file and copy the exact lines, including their indentation, into `old
 `bash` runs shell commands in the workspace and can observe or wait on background shell tasks. It supports two mutually exclusive call modes:
 
 1. **Run a command:** pass `command` (required) with optional `cwd`, `env`, `timeout`, `wait`, `pty`, and `heartbeatMs`.
-2. **Wait on an existing background task:** pass `action: "wait"`, `id` (the owned task ID), and optional `budgetMs`. Do not combine `action: "wait"` with command fields.
+2. **Wait on a command that continued in the background:** pass only `action: "wait"`, `id` (the shell task ID, such as `"task-1-0-3"`), and optional `budgetMs`. `budgetMs` sets how long the wait lasts, so leave out `timeout`, `wait`, and the other command fields.
 
 ```json
 { "command": "npm test", "wait": { "kind": "foreground", "budgetMs": 30000 } }
@@ -251,7 +251,7 @@ Reopen the file and copy the exact lines, including their indentation, into `old
 ```
 
 ```json
-{ "action": "wait", "id": "task-1234", "budgetMs": 15000 }
+{ "action": "wait", "id": "task-1-0-3", "budgetMs": 15000 }
 ```
 
 - **Observation and background yield (`wait`, `action: "wait"`).** `wait` controls how long the tool observes output and never changes the execution `timeout`. When `wait` is omitted (or `wait: { kind: "foreground" }` omits `budgetMs`) in interactive and standard sessions, Atomic yields automatically after 10 seconds while the command keeps running in the background. Pass `wait: { kind: "background" }` (without `budgetMs`) to return immediately with the task ID after the command starts, or `wait: { kind: "foreground", budgetMs }` to wait up to `budgetMs` milliseconds before yielding. Passing `null` for optional fields works the same as omitting them; non-null conflicting fields or invalid values are rejected. Background mode and task waits require a session with background task support (standalone SDK sessions without a task supervisor wait until the command finishes).
@@ -322,7 +322,7 @@ Entries in `paths` can be files, directories (including filesystem roots), globs
 `search` searches file and resource contents with a regular expression and can observe background `history://` searches using the same `wait` and `action: "wait"` model as `bash` and `read`. It supports two mutually exclusive call modes:
 
 1. **Search contents:** pass `pattern` (required), plus optional `paths` (string or string array; omitted or empty searches `.`), `i` (boolean), `case` (boolean), `gitignore` (default `true`), `skip` (non-negative integer or `null`, floored; ignored in single-file mode), and `wait` (used when `paths` includes a `history://` URL). Hidden files are searched by default.
-2. **Wait on a background history search:** pass `action: "wait"`, `id` (such as `"history-3"`), and optional `budgetMs` (omit for the default 10-second wait, or pass `0` to check immediately). Do not combine `action: "wait"` with search fields (`pattern`, `paths`, `i`, `case`, `gitignore`, `skip`, or `wait`).
+2. **Wait on a background history search:** pass only `action: "wait"`, `id` (such as `"history-3"`), and optional `budgetMs` (omit for the default 10-second wait, or pass `0` to check immediately). Do not combine `action: "wait"` with search fields (`pattern`, `paths`, `i`, `case`, `gitignore`, `skip`, or `wait`). Like a `read` wait, it observes only `history-N` tasks.
 
 ```json
 { "pattern": "connection refused", "paths": "history://sessions" }
@@ -363,7 +363,7 @@ Entries in `paths` can be files, directories (including filesystem roots), globs
 
 When `ask_user_question` is enabled, the agent displays interactive multiple-choice and free-text prompts in the TUI for clarifications, preferences, and explicit confirmations instead of asking in plain chat text. `ask_user_question` is model-only and cannot be called inside codemode scripts.
 
-- **Limits and validation.** Each call accepts 1 to 4 questions with 2 to 4 options per question, `header` up to 16 characters, and option `label` up to 60 characters. Duplicate questions and duplicate option labels are rejected. Reserved labels (`"Other"`, `"Type something."`, `"Chat about this"`, and `"Next"`) are rejected even on `multiSelect: true`.
+- **Limits and validation.** Each call accepts 1 to 4 questions with 2 to 4 options per question, `header` up to 16 characters (a longer header is shortened with "…" rather than rejected), and option `label` up to 60 characters. Duplicate questions and duplicate option labels are rejected. Reserved labels (`"Other"`, `"Type something."`, `"Chat about this"`, and `"Next"`) are rejected even on `multiSelect: true`.
 - **Multi-select and previews.** Pass `multiSelect: true` to let the user choose multiple options (this hides the custom `"Type something."` choice). On single-select questions, options can include a markdown `preview` rendered side by side (which also hides `"Type something."` while keeping `"Chat about this"`). See [Keybindings](/keybindings#tui-fullscreen-viewport) for dialog controls.
 - **Custom prompt guidance.** Machine-level overrides in `~/.config/rpiv-ask-user-question/config.json` can customize `guidance.promptSnippet` and `guidance.promptGuidelines`.
 - **Decision context.** The question and options should tell you what you’re deciding, the facts you need, and what happens for each choice, without relying on earlier progress updates.

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `subagent({ action: "wait" })` without an `id`, or with other fields such as a `wait` object, now fails with one error that names the missing `id` and each field to remove, instead of reporting an unknown task or silently ignoring the budget. The `id` description says which actions require it, and a call with no mode says to pass `action` with `id` to observe or control a child ([#6971](https://github.com/bastani-inc/atomic/issues/6971))
+
 ## [0.10.25] - 2026-12-01
 
 ### Changed

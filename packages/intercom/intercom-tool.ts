@@ -7,7 +7,6 @@ import {
   isProjectGroupError,
   isRetryableIntercomRoutingError,
   normalizeWaitPolicy,
-  prepareObservationWait,
   sliceHead,
   type WaitPolicy,
 } from "@bastani/atomic";
@@ -28,6 +27,7 @@ import {
 import { PeerDisconnectedError } from "./peer-disconnect-routing.js";
 import { describeMultiNodeStatus } from "./broker/broker-status.js";
 import { appendEntryUnlessReleased, intercomCallMayDetach } from "./detachable-calls.js";
+import { prepareIntercomArguments, unknownIntercomActionMessage } from "./intercom-arguments.js";
 import { requestParentAskHandoff } from "./parent-ask-handoff.js";
 import { ReleasedReplyHandoff, type ReplyWait, type ReplyWaitAdmission } from "./reply-waiter.ts";
 import { prepareReleasedReplyWait, releasedReplyHandoffResult } from "./released-reply-wait.js";
@@ -96,6 +96,14 @@ function resumingRecipientText(to: string, queue: "resuming" | "paused", ask: bo
 
 function retryErrorDetails(retryToken: string | undefined): Record<string, unknown> {
 	return retryToken === undefined ? { error: true } : { error: true, retryToken };
+}
+
+function missingIntercomFieldsMessage(action: "send" | "ask" | "reply", fields: readonly ("to" | "message")[]): string {
+	const names = fields.map((field) => `'${field}'`).join(" and ");
+	const targets = action === "send"
+		? "a live session name, full session ID, unique 8-hex session UUID prefix, or, outside codemode scripts, a pattern such as subagent-worker-* or subagents:*"
+		: "one exact live session name, full session ID, or unique 8-hex session UUID prefix";
+	return `Missing ${names} for ${action}.${fields.includes("to") ? ` 'to' takes ${targets}.` : ""}`;
 }
 
 /**
@@ -316,7 +324,7 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
       readonly sendOne: (recipient: string, sendTo: string, broadcastId: string) => Promise<IntercomAttemptResult>;
     },
   ): Promise<IntercomAttemptResult> => {
-    if (!request.message) return patternError("Missing 'to' or 'message' parameter");
+    if (!request.message) return patternError(missingIntercomFieldsMessage("send", ["message"]));
     if (pattern.kind === "invalid") return patternError(pattern.reason);
     if (request.replyTo) {
       return patternError(`replyTo answers one ask, so it needs one exact target; "${target}" is a pattern.`);
@@ -411,7 +419,7 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
     description: INTERCOM_TOOL_DESCRIPTION,
     promptSnippet: INTERCOM_TOOL_PROMPT_SNIPPET,
     parameters: createIntercomToolParameters(),
-    prepareArguments: (args) => prepareObservationWait(args, "ask wait"),
+    prepareArguments: prepareIntercomArguments,
 
     async execute(toolCallId, params, signal, _onUpdate, ctx) {
       if ("retryToken" in params) {
@@ -684,7 +692,7 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
         case "send": {
           if (!to || !message) {
             const errorText = retryToken === undefined
-              ? "Missing 'to' or 'message' parameter"
+              ? missingIntercomFieldsMessage("send", [...(to ? [] : ["to" as const]), ...(message ? [] : ["message" as const])])
               : getErrorMessage(new RetryTokenError("mismatch"));
             return {
               content: [{ type: "text", text: errorText }],
@@ -883,7 +891,7 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
         case "ask": {
           if (!to) {
             const errorText = retryToken === undefined
-              ? "Missing 'to' or 'message' parameter"
+              ? missingIntercomFieldsMessage("ask", message ? ["to"] : ["to", "message"])
               : getErrorMessage(new RetryTokenError("mismatch"));
             return {
               content: [{ type: "text", text: errorText }],
@@ -1017,7 +1025,7 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
               retryIdentities.release(retryIdentity);
               retryIdentity = undefined;
               return {
-                content: [{ type: "text", text: "Missing 'to' or 'message' parameter" }],
+                content: [{ type: "text", text: missingIntercomFieldsMessage("ask", ["message"]) }],
                 isError: true,
                 details: { error: true },
               };
@@ -1248,7 +1256,7 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
         case "reply": {
           if (!message) {
             const errorText = retryToken === undefined
-              ? "Missing 'message' parameter"
+              ? missingIntercomFieldsMessage("reply", ["message"])
               : getErrorMessage(new RetryTokenError("mismatch"));
             return {
               content: [{ type: "text", text: errorText }],
@@ -1599,7 +1607,7 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
 
         default:
           return {
-            content: [{ type: "text", text: `Unknown action: ${action}` }],
+            content: [{ type: "text", text: unknownIntercomActionMessage(action) }],
             isError: true,
             details: { error: true },
           };

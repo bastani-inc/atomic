@@ -35,7 +35,11 @@ function todoActionResult(
 }
 
 function idRequiredResult(action: TodoRecordAction): AgentToolResult<TodoToolDetails> {
-	return todoActionResult(action, "Error: id required", "id required");
+	return todoActionResult(
+		action,
+		`Error: id required for ${action}. Pass the todo's id, such as TODO-1a2b3c4d.`,
+		"id required",
+	);
 }
 
 function todoSuccessResult(action: TodoRecordAction, todo: TodoRecord): AgentToolResult<TodoToolDetails> {

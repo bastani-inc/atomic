@@ -1,6 +1,7 @@
 import { forwardReleaseObservation } from "./broker/released-child-receipts.js";
 import { reportOwnedIntercomDiagnostic } from "./diagnostics.js";
-import { APP_NAME, type ExtensionAPI, type ExtensionContext, getEnvValue, prepareObservationWait, type SessionStartEvent, type ToolDefinition } from "@bastani/atomic";
+import { APP_NAME, type ExtensionAPI, type ExtensionContext, getEnvValue, type SessionStartEvent, type ToolDefinition } from "@bastani/atomic";
+import { prepareIntercomArguments } from "./intercom-arguments.js";
 import { getExtensionContextOwner } from "./context-owner.js";
 import { renderContactSupervisorCall, renderIntercomCall, renderIntercomToolResult } from "./result-renderers.js";
 import { renderIntercomCustomMessage } from "./ui/inline-message.js";
@@ -991,7 +992,7 @@ export default function intercom(atomic: ExtensionAPI, options: LightweightInter
 		description: INTERCOM_TOOL_DESCRIPTION,
 		promptSnippet: INTERCOM_TOOL_PROMPT_SNIPPET,
 		parameters: createIntercomToolParameters(),
-		prepareArguments: (args) => prepareObservationWait(args, "ask wait"),
+		prepareArguments: prepareIntercomArguments,
 		execute: (...args) => {
 			const invocationLease = activeLease;
 			return executeHeavyTool((ctx) => {

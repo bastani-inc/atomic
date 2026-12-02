@@ -1,6 +1,7 @@
 import { Type } from "@bastani/atomic-ai";
 import { ASK_DESCRIPTION, ASK_PROMPT_SNIPPET, ASK_USAGE, askIdSchema, askWaitSchema } from "./ask-wait.js";
 import { RETURN_PATH_TOOL_NOTE } from "./group.js";
+import { INTERCOM_ACTIONS } from "./intercom-arguments.js";
 
 export const INTERCOM_TOOL_DESCRIPTION = `Send a message to another local agent session running on this machine.
 Use this to communicate findings, request help, or coordinate work with other sessions.
@@ -48,6 +49,7 @@ export const INTERCOM_TOOL_PROMPT_SNIPPET = `Use to coordinate with other local 
 export function createIntercomToolParameters() {
 	return Type.Object({
 		action: Type.String({
+			enum: [...INTERCOM_ACTIONS],
 			description: "Action: 'list', 'groups', 'join', 'leave', 'send', 'ask', 'reply', 'pending', 'cancel', or 'status'",
 		}),
 		to: Type.Optional(
@@ -122,7 +124,8 @@ export function createContactSupervisorToolParameters() {
 		}),
 		message: Type.Optional(
 			Type.String({
-				description: "Decision request, optional interview note, or meaningful progress update for the supervisor",
+				description:
+					"Required for progress_update. For need_decision, the question for the supervisor; always supply one. For interview_request, an optional note.",
 			}),
 		),
 		interview: Type.Optional(

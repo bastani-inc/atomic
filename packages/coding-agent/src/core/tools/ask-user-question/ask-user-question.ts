@@ -9,6 +9,7 @@ import { type AskUserQuestionConfig, loadConfig, loadedConfig, validateGuidanceF
 import { QuestionnaireSession } from "./state/questionnaire-session.ts";
 import { ROW_INTENT_META, sentinelsToAppend } from "./state/row-intent.ts";
 import { formatAnswerScalar } from "./tool/format-answer.ts";
+import { prepareQuestionParams } from "./tool/prepare-arguments.ts";
 import { buildQuestionnaireResponse, buildToolResult } from "./tool/response-envelope.ts";
 import { summarizeQuestions } from "./tool/transcript-summary.ts";
 import {
@@ -126,6 +127,7 @@ Preview content is rendered as markdown in a monospace box. Multi-line text with
 		promptSnippet: guidance.promptSnippet ?? askUserQuestionToolSystemPromptContribution.snippet,
 		promptGuidelines: guidance.promptGuidelines ?? [...askUserQuestionToolSystemPromptContribution.guidelines],
 		...experimentalToolSamplingProperty(),
+		prepareArguments: prepareQuestionParams,
 		parameters: QuestionParamsSchema,
 
 		renderCall(args, theme) {

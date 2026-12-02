@@ -25,7 +25,12 @@ export const TodoParams = Type.Object({
 	action: StringEnum(["list", "list-all", "get", "create", "update", "append", "delete", "claim", "release"] as const),
 	id: Type.Optional(Type.String({ description: "Todo id (TODO-<hex> or raw hex filename)" })),
 	title: Type.Optional(Type.String({ description: "Short summary shown in lists" })),
-	status: Type.Optional(Type.String({ description: "Todo status" })),
+	status: Type.Optional(
+		Type.String({
+			description:
+				'Todo status. New todos are "open". Set "closed" or "done" when the work is finished; any other status, such as "in-progress", keeps the todo open.',
+		}),
+	),
 	tags: Type.Optional(Type.Array(Type.String({ description: "Todo tag" }))),
 	body: Type.Optional(
 		Type.String({

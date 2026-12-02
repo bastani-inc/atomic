@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- `web_search` uses `query` when `queries` is empty or holds only blank entries, instead of failing with "No query provided". The `query` description says how it combines with `queries`, and `get_search_content` says which selectors fit which response and that its indexes count from 0 ([#6971](https://github.com/bastani-inc/atomic/issues/6971))
+
 ## [0.10.24] - 2026-11-30
 
 ### Changed

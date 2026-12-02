@@ -158,6 +158,73 @@ describe("lazy builtin intercom", () => {
 		assert.equal(serializeToolSurface(eagerExt.tools.get("contact_supervisor")?.definition), heavySupervisorSurface);
 	});
 
+	test("lazy, light, and heavy intercom name a misplaced wait or an unknown action the same way (#6971)", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "atomic-lazy-intercom-args-"));
+		tempDirs.push(dir);
+		const [intercomEntry] = getMandatoryBuiltinExtensionPaths();
+		assert.ok(intercomEntry);
+		const lazyLoaded = await loadExtensions([intercomEntry], dir);
+		const load = (factory: typeof intercomEagerFactory) =>
+			loadExtensionFromFactory(factory, dir, createEventBus(), createExtensionRuntime(), intercomEntry);
+		const prepares = [
+			lazyLoaded.extensions[0]!,
+			await load(intercomEagerFactory),
+			await load(intercomHeavyFactory),
+		].map((extension) => {
+			const prepare = extension.tools.get("intercom")?.definition.prepareArguments;
+			assert.ok(prepare);
+			return (args: Record<string, unknown>) => {
+				try {
+					return { ok: prepare(args) };
+				} catch (error) {
+					return { error: (error as Error).message };
+				}
+			};
+		});
+		const valid = "Valid actions: list, groups, join, leave, send, ask, reply, pending, cancel, status.";
+		const askWait = 'wait: { kind: "foreground", budgetMs: 60000 }';
+		const cases: ReadonlyArray<readonly [Record<string, unknown>, { ok: unknown } | { error: string }]> = [
+			[
+				{ action: "ask", to: "peer", message: "hi", budgetMs: 60000 },
+				{
+					error: `Invalid intercom ask: remove top-level budgetMs. An ask takes no top-level budgetMs or timeout; set how long it waits for a reply with ${askWait}.`,
+				},
+			],
+			[
+				{ action: "ask", to: "peer", message: "hi", timeout: 30, budgetMs: 5 },
+				{
+					error: `Invalid intercom ask: remove top-level budgetMs and timeout. An ask takes no top-level budgetMs or timeout; set how long it waits for a reply with ${askWait}.`,
+				},
+			],
+			[
+				{ action: "send", to: "peer", message: "hi", timeout: 30 },
+				{ ok: { action: "send", to: "peer", message: "hi", timeout: 30 } },
+			],
+			[
+				{ action: "wait", id: "ask-1" },
+				{
+					error: `Unknown action: wait. ${valid} Intercom has no action "wait": to wait for a reply, call ask directly, not from a codemode script, with ${askWait}; a reply that misses the wait arrives later as a message.`,
+				},
+			],
+			[{ action: "broadcast" }, { error: `Unknown action: broadcast. ${valid}` }],
+			[
+				{ action: "ask", to: "peer", message: "hi", budgetMs: null, timeout: null },
+				{ ok: { action: "ask", to: "peer", message: "hi", budgetMs: null, timeout: null } },
+			],
+			[
+				{ action: "ask", to: "peer", message: "hi", wait: { budgetMs: "50" } },
+				{ ok: { action: "ask", to: "peer", message: "hi", wait: { kind: "foreground", budgetMs: 50 } } },
+			],
+		];
+		for (const [args, expected] of cases) {
+			for (const prepare of prepares) assert.deepEqual(prepare(args), expected, JSON.stringify(args));
+		}
+		for (const prepare of prepares) {
+			const result = prepare({ action: "send", to: "peer", message: "hi", wait: { kind: "later" } });
+			assert.ok("error" in result && result.error.startsWith("Invalid intercom wait: "), JSON.stringify(result));
+		}
+	});
+
 	test("typed subagent contact_supervisor registration matches heavy schema byte-for-byte", async () => {
 		delete process.env.ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET;
 		const dir = mkdtempSync(join(tmpdir(), "atomic-lazy-intercom-typed-"));

@@ -152,6 +152,7 @@ export function runIntercomFixture<T>(heavySource: string, scriptBody: string): 
 			"group.ts",
 			"hosted-session-timeout-error.ts",
 			"ask-wait.ts",
+			"intercom-arguments.ts",
 			"codemode-access.ts",
 			"reach-errors.ts",
 			"startup-join.ts",

@@ -29,7 +29,7 @@ const HISTORY_TASK_ID = /^history-\d+$/;
 let lastHistoryTaskNumber = 0;
 
 /** The model-facing rule for history:// calls that outlive their observation budget, shared by `read` and `search`. */
-export const HISTORY_TASK_GUIDELINE = `A history:// read or search waits for its result like bash does: 10 seconds by default, or as set by wait (wait: { kind: "background" } returns at once). If it is still running then, it keeps running in the background with no time limit and returns a task ID, and its result arrives later as a completion notice. To wait for that result, call the same tool with { action: "wait", id }; to stop it, call kill({ id }). Never repeat the call to get its result. Up to ${MAX_ACTIVE_HISTORY_TASKS} run at once in a session; at that limit a new one is refused until one finishes or is stopped.`;
+export const HISTORY_TASK_GUIDELINE = `A history:// read or search waits for its result like bash does: 10 seconds by default, or as set by wait (wait: { kind: "background" } returns at once). If it is still running then, it keeps running in the background with no time limit and returns a task ID, and its result arrives later as a completion notice. To wait for that result, call the same tool with only { action: "wait", id } and an optional budgetMs; to stop it, call kill({ id }). Never repeat the call to get its result. Up to ${MAX_ACTIVE_HISTORY_TASKS} run at once in a session; at that limit a new one is refused until one finishes or is stopped.`;
 
 export type HistoryTaskKind = "search" | "read";
 
@@ -332,10 +332,14 @@ export const historyWaitActionProperties = {
 	action: {
 		type: "string",
 		enum: ["wait"],
-		description: "Wait for a background history task started earlier, instead of starting a new call.",
+		description:
+			'Set to "wait" only to wait for a history:// read or search that continued in the background, instead of starting a new call. It is not a general sleep: it cannot wait for shell commands, subagents or a fixed time. A wait takes only action, id and budgetMs.',
 	},
-	id: { type: "string", description: "History task ID returned by an earlier call, such as history-3." },
-	budgetMs: waitBudgetSchema,
+	id: {
+		type: "string",
+		description: 'Required with action "wait": the task ID a background history:// call returned, such as history-3.',
+	},
+	budgetMs: { ...waitBudgetSchema, description: `With action "wait" only. ${waitBudgetSchema.description}` },
 } as const;
 
 export type HistoryWaitInput = { action: "wait"; id: string; budgetMs?: number };
@@ -357,6 +361,10 @@ export function prepareHistoryAwareInput<T>(
 		waitLabel: `${tool} wait`,
 		callLabel: `${tool} call`,
 		waitPolicyLabel: "wait",
+		exampleTaskId: "history-3",
+		waitTarget: "a history:// read or search that continued in the background",
+		otherWaits:
+			"It waits for nothing else: wait for a shell command with bash or powershell, for a subagent with subagent, or end your turn and continue when a completion notice arrives.",
 	});
 }
 

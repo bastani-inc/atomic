@@ -13,8 +13,9 @@ export const askIdSchema = Type.String({
 
 /** What the tool description says about `ask`, shared by the lightweight and loaded registrations. */
 export const ASK_DESCRIPTION = `\`ask\` never blocks you: it returns once the question is delivered, with an ask id and whether the recipient is
-idle or busy. A reply that comes within the wait (\`wait\` as in bash: omitted waits up to the automatic yield,
-\`{ kind: "foreground", budgetMs }\` up to the budget, \`{ kind: "background" }\` not at all) is returned inline;
+idle or busy. Its \`wait\` object works like bash's \`wait\` parameter: omitted waits up to the automatic yield,
+\`{ kind: "foreground", budgetMs }\` up to the budget, and \`{ kind: "background" }\` not at all. Intercom has no
+action "wait" and no top-level budgetMs or timeout. A reply that comes within the wait is returned inline;
 otherwise the ask stays pending with no expiry and its reply arrives later as a message starting
 "Reply to your ask <id> from <name>", which starts a turn when you are idle or arrives after your current tool call.
 A refusal or a recipient that ended arrives the same way as a failed-ask message. Do not re-ask while one is pending.`;
