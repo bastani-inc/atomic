@@ -4,6 +4,10 @@ This package is Atomic's fork of `@earendil-works/pi-ai`, published as `@bastani
 
 ## [Unreleased]
 
+### Fixed
+
+- Tool argument validation names each field that an object's schema does not allow and lists the fields it does allow, instead of `must not have additional properties` and `schema is false` without the field's name ([#6971](https://github.com/bastani-inc/atomic/issues/6971))
+
 ## [0.10.24] - 2026-11-30
 
 ### Fixed

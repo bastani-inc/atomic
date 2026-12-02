@@ -308,6 +308,55 @@ function formatValidationPath(error: TLocalizedValidationError): string {
 	return path || "root";
 }
 
+const ADDITIONAL_PROPERTIES_PATH = "/additionalProperties";
+
+/** The schema a TypeBox `schemaPath` (`#`, `#/properties/wait`) points at in `root`. */
+function schemaAtPath(root: JsonSchemaObject, schemaPath: string): JsonSchemaObject | undefined {
+	if (!schemaPath.startsWith("#")) return undefined;
+	let node: unknown = root;
+	for (const segment of schemaPath.slice(1).split("/").slice(1)) {
+		if (typeof node !== "object" || node === null) return undefined;
+		node = (node as Record<string, unknown>)[segment.replace(/~1/g, "/").replace(/~0/g, "~")];
+	}
+	return typeof node === "object" && node !== null ? (node as JsonSchemaObject) : undefined;
+}
+
+function unknownFieldsMessage(names: readonly string[], object: JsonSchemaObject): string {
+	const unknown = `unknown field${names.length === 1 ? "" : "s"} ${names.map((name) => JSON.stringify(name)).join(", ")}`;
+	if (Object.hasOwn(object, "patternProperties")) return unknown;
+	const allowed = Object.keys(object.properties ?? {});
+	return `${unknown}; ${allowed.length === 0 ? "it takes no fields" : `allowed fields: ${allowed.join(", ")}`}`;
+}
+
+/**
+ * One line per TypeBox error. A field an object with `additionalProperties: false` does not declare is reported once,
+ * on the object, by name and with the fields the object allows, instead of TypeBox's `schema is false` per field and
+ * its generic `must not have additional properties`.
+ */
+function formatTypeBoxErrors(errors: readonly TLocalizedValidationError[], schema: JsonSchemaObject): string[] {
+	const closedObjects = new Map<string, JsonSchemaObject>();
+	for (const error of errors) {
+		if (error.keyword !== "additionalProperties") continue;
+		const object = schemaAtPath(schema, error.schemaPath);
+		if (object?.additionalProperties === false) closedObjects.set(error.schemaPath, object);
+	}
+	return errors.flatMap((error) => {
+		if (
+			error.keyword === "boolean" &&
+			error.schemaPath.endsWith(ADDITIONAL_PROPERTIES_PATH) &&
+			closedObjects.has(error.schemaPath.slice(0, -ADDITIONAL_PROPERTIES_PATH.length))
+		) {
+			return [];
+		}
+		const closedObject = error.keyword === "additionalProperties" ? closedObjects.get(error.schemaPath) : undefined;
+		const message =
+			error.keyword === "additionalProperties" && closedObject
+				? unknownFieldsMessage(error.params.additionalProperties, closedObject)
+				: error.message;
+		return [`  - ${formatValidationPath(error)}: ${message}`];
+	});
+}
+
 /**
  * Finds a tool by name and validates the tool call arguments against its parameter schema
  * @param tools Array of tool definitions
@@ -397,11 +446,7 @@ export function validateToolArguments(tool: Tool, toolCall: ToolCall): any {
 		return args;
 	}
 
-	const errors =
-		validator
-			.Errors(args)
-			.map((error) => `  - ${formatValidationPath(error)}: ${error.message}`)
-			.join("\n") || "Unknown validation error";
+	const errors = formatTypeBoxErrors(validator.Errors(args), schema).join("\n") || "Unknown validation error";
 
 	const errorMessage = `Validation failed for tool "${toolCall.name}":\n${errors}\n\nReceived arguments:\n${JSON.stringify(toolCall.arguments, null, 2)}`;
 

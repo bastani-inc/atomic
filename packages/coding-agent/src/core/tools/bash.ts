@@ -69,7 +69,7 @@ const envSchema = Type.Unsafe<Record<string, string>>({
 });
 const bashBaseSchema = Type.Object(
 	{
-		command: Type.String({ description: "Shell command to execute." }),
+		command: Type.String({ description: 'Shell command to execute. Required unless action is "wait".' }),
 		env: Type.Optional(envSchema),
 		timeout: Type.Optional(
 			Type.Number({
@@ -100,24 +100,39 @@ const bashSchema = Type.Unsafe<ShellCommandInput | ShellWaitInput>({
 		action: {
 			type: "string",
 			enum: ["wait"],
-			description: "Observe an existing asynchronous task without executing a command.",
+			description:
+				'Set to "wait" to observe a command that continued in the background instead of running one. A wait takes only action, id and budgetMs: leave out command, timeout, wait, cwd, env, pty and heartbeatMs.',
 		},
-		id: { type: "string", description: "Existing task ID owned by this session." },
-		budgetMs: waitBudgetSchema,
+		id: {
+			type: "string",
+			description: 'Required with action "wait": the task ID a background command returned, such as task-1-0-2.',
+		},
+		budgetMs: {
+			...waitBudgetSchema,
+			description: `With action "wait" only, in place of wait and timeout. ${waitBudgetSchema.description}`,
+		},
 	},
 	required: [],
 });
 const shellOptionalCallKeys = Object.keys(bashBaseSchema.properties).filter((key) => key !== "command");
 
-export function prepareShellInput(args: unknown): BashToolInput {
-	return prepareWaitableToolInput<BashToolInput>(args, {
+export type ShellToolName = "bash" | "powershell";
+
+export function createShellInputPreparer(toolName: ShellToolName): (args: unknown) => BashToolInput {
+	const spec = {
 		requiredKey: "command",
 		optionalCallKeys: shellOptionalCallKeys,
 		waitLabel: "shell wait",
 		callLabel: "shell command",
-		waitPolicyLabel: "bash wait",
-	});
+		waitPolicyLabel: `${toolName} wait`,
+		exampleTaskId: "task-1-0-2",
+		waitTarget: "a command that continued in the background",
+		otherWaits: "Wait for a subagent with subagent, and for a background history:// read or search with that tool.",
+	};
+	return (args) => prepareWaitableToolInput<BashToolInput>(args, spec);
 }
+
+export const prepareShellInput = createShellInputPreparer("bash");
 export const bashToolSystemPromptContribution = Object.freeze({
 	snippet: "Execute a shell command.",
 	guidelines: Object.freeze([
@@ -374,7 +389,7 @@ export interface BashToolOptions {
 }
 export interface ShellToolPresentation {
 	prompt: string;
-	toolName?: "bash" | "powershell";
+	toolName?: ShellToolName;
 	/** Prefix for the temp file that holds truncated output. */
 	tempFilePrefix: string;
 }
@@ -464,22 +479,24 @@ export function createBashToolDefinition(
 	const sessionTempDirOption = options?.sessionTempDir;
 	const resolveSessionTempDir = (): string | undefined =>
 		typeof sessionTempDirOption === "function" ? sessionTempDirOption() : sessionTempDirOption;
+	const toolName = presentation.toolName ?? "bash";
+	const prepareInput = createShellInputPreparer(toolName);
 	const definition: ToolDefinition<typeof bashSchema, BashToolDetails | undefined, ToolTimerState> = {
 		name: "bash",
 		concurrency: (args) => (args.pty === true ? "exclusive" : "shared"),
 		detachable: (args) => args.action === "wait" && args.budgetMs == null,
 		label: "bash",
 		description:
-			'Execute a shell command with optional PTY handling and foreground/background observation, or observe an existing task with action: "wait", id, and optional budgetMs. Omitted command wait uses owner policy (default 10s). A command runs until it exits or is stopped unless timeout sets a deadline in seconds; observation never stops it. A background command can run indefinitely, such as a dev server; stop it with kill. Background and existing-task waits require a supported task owner; unbound foreground execution waits until completion.',
+			'Execute a shell command with optional PTY handling and foreground/background observation, or observe a command that continued in the background with only action: "wait", id, and optional budgetMs. Omitted command wait uses owner policy (default 10s). A command runs until it exits or is stopped unless timeout sets a deadline in seconds; observation never stops it. A background command can run indefinitely, such as a dev server; stop it with kill. Background and existing-task waits require a supported task owner; unbound foreground execution waits until completion.',
 		promptSnippet: bashToolSystemPromptContribution.snippet,
 		constrainedSampling: { type: "json_schema", strict: "prefer" },
 		promptGuidelines: exposeSessionEnvironment ? [...bashToolSystemPromptContribution.guidelines] : undefined,
-		prepareArguments: prepareShellInput,
+		prepareArguments: prepareInput,
 		parameters: bashSchema,
 		outputSchema: bashOutputSchema,
 		maxResultSizeChars: Infinity,
 		async execute(_toolCallId, rawCommand: BashToolInput, signal?: AbortSignal, onUpdate?, ctx?: ExtensionContext) {
-			const bashCommand = prepareShellInput(rawCommand);
+			const bashCommand = prepareInput(rawCommand);
 			if (!isPlainObject(bashCommand))
 				throw new Error("Invalid shell command: command is required; id and budgetMs require action wait");
 			if (bashCommand.action !== undefined) {
@@ -496,7 +513,7 @@ export function createBashToolDefinition(
 				throw new Error("Invalid shell command: command is required; id and budgetMs require action wait");
 			const { command } = bashCommand;
 			const timeout = normalizeTimeoutSeconds(bashCommand.timeout);
-			const wait = validateBashWait(bashCommand.wait, !!options?.operations || !!options?.taskOwner);
+			const wait = validateBashWait(bashCommand.wait, !!options?.operations || !!options?.taskOwner, toolName);
 			if (bashCommand.heartbeatMs !== undefined) validateTaskHeartbeatMs(bashCommand.heartbeatMs);
 			const sessionEnvironment = snapshotBashSessionEnvironment(ctx, exposeSessionEnvironment);
 			const resourceCtx = ctx as InternalResourceContext | undefined;

@@ -11,7 +11,7 @@ import {
 	type BashToolOptions,
 	bashToolSystemPromptContribution,
 	createBashToolDefinition,
-	prepareShellInput,
+	createShellInputPreparer,
 	type ShellToolPresentation,
 	validateExplicitTimeoutSeconds,
 } from "./bash.js";
@@ -29,6 +29,8 @@ const POWERSHELL_PRESENTATION: ShellToolPresentation = {
 	prompt: "PS>",
 	tempFilePrefix: `${APP_NAME}-powershell`,
 };
+
+const preparePowerShellInput = createShellInputPreparer("powershell");
 
 const UTF8_OUTPUT_PREFIX = "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n";
 const WINDOWS_POWERSHELL_EXIT_SUFFIX =
@@ -144,14 +146,14 @@ export function createPowerShellToolDefinition(cwd: string, options: PowerShellT
 		name: "powershell",
 		label: "powershell",
 		async execute(...args: Parameters<typeof definition.execute>) {
-			const prepared = prepareShellInput(args[1]);
+			const prepared = preparePowerShellInput(args[1]);
 			// The internal local adapter is not evidence of a supported owner.
 			if (typeof prepared === "object" && prepared !== null && prepared.action === undefined)
-				validateBashWait(prepared.wait, !!options.operations || !!options.taskOwner);
+				validateBashWait(prepared.wait, !!options.operations || !!options.taskOwner, "powershell");
 			return definition.execute(args[0], prepared, args[2], args[3], args[4]);
 		},
 		description:
-			'Execute a PowerShell command or observe an existing task with action: "wait", id, and optional budgetMs. A command runs until it exits or is stopped unless timeout sets a deadline in seconds. A background command can run indefinitely, such as a dev server; stop it with kill. Owner-bound commands automatically yield after 10s by default without stopping execution. Unbound commands wait for completion; background and existing-task waits require a task owner.',
+			'Execute a PowerShell command or observe a command that continued in the background with only action: "wait", id, and optional budgetMs. A command runs until it exits or is stopped unless timeout sets a deadline in seconds. wait: { kind: "background" } returns as soon as the command starts and wait: { kind: "foreground", budgetMs } caps the first wait; neither stops the command. A background command can run indefinitely, such as a dev server; stop it with kill. Owner-bound commands automatically yield after 10s by default without stopping execution. Unbound commands wait for completion; background and existing-task waits require a task owner.',
 		promptSnippet: powershellToolSystemPromptContribution.snippet,
 		promptGuidelines:
 			options.exposeSessionEnvironment === false

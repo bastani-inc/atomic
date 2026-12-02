@@ -78,7 +78,7 @@ const readBaseSchema = Type.Object(
 	{
 		path: Type.String({
 			description:
-				"File, directory, archive member, SQLite selector, internal resource (skill://, local://, artifact://, conflict://, history://), image, document, or URL to read. Append selectors such as :raw, :conflicts, :N, :A-B, :A+C, or :A-B,C-D to scope output.",
+				'File, directory, archive member, SQLite selector, internal resource (skill://, local://, artifact://, conflict://, history://), image, document, or URL to read. Append selectors such as :raw, :conflicts, :N, :A-B, :A+C, or :A-B,C-D to scope output. Required unless action is "wait".',
 		}),
 		wait: Type.Optional({
 			...observationWaitSchema,
@@ -995,7 +995,7 @@ export function createReadToolDefinition(
 		name: "read",
 		label: "read",
 		description:
-			'Read files, directories, archives, SQLite databases, internal resources (including history:// for past sessions), images, documents, and URLs through one path string, or observe an existing background history:// read with action: "wait", id, and optional budgetMs.',
+			'Read files, directories, archives, SQLite databases, internal resources (including history:// for past sessions), images, documents, and URLs through one path string, or wait for a history:// read or search that continued in the background with only action: "wait", id, and optional budgetMs.',
 		promptSnippet: readToolSystemPromptContribution.snippet,
 		promptGuidelines: [...readToolSystemPromptContribution.guidelines],
 		constrainedSampling: { type: "json_schema", strict: "prefer" },

@@ -12,6 +12,7 @@ import {
 	waitForScriptChild,
 } from "../../extension/codemode-access.js";
 import { clearPendingForegroundControlNotices } from "../../extension/control-notices.js";
+import { SUBAGENT_WAIT_ACTION } from "../../extension/schemas.js";
 import {
 	REMOVED_SUBAGENT_ACTIONS,
 	removedSubagentActionMessage,
@@ -139,7 +140,11 @@ async function handleManagementRequest(input: {
 		};
 	}
 	if (action === "wait") {
-		const budgetMs = normalizeWaitActionBudget(params.budgetMs, "subagent wait");
+		const budgetMs = normalizeWaitActionBudget(
+			params.budgetMs,
+			SUBAGENT_WAIT_ACTION.waitLabel,
+			SUBAGENT_WAIT_ACTION.exampleTaskId,
+		);
 		if (isScriptSubagentCall(ctx)) return waitForScriptChild(ctx, { ...params, budgetMs }, signal);
 		const tree = params.id && subagentChildCardRecord(undefined, params.id);
 		const deadline = tree && tree.taskId === params.id ? worktreeWaitDeadline(tree) : undefined;

@@ -26,7 +26,15 @@ import {
 } from "@bastani/atomic";
 import type { AgentToolResult } from "@bastani/atomic-agent-core";
 import type { Message } from "@bastani/atomic-ai/compat";
-import { type Component, Container, getKeybindings, Text, truncateToWidth, visibleWidth } from "@bastani/atomic-tui";
+import {
+	type Component,
+	Container,
+	getKeybindings,
+	Text,
+	truncateToWidth,
+	visibleWidth,
+	wrapTextWithAnsi,
+} from "@bastani/atomic-tui";
 import type { TaskResult, WaitOutcome } from "../../../coding-agent/src/core/tasks/contracts.js";
 import { currentChildWorktreeNote } from "../runs/foreground/run-worktrees.js";
 import {
@@ -69,6 +77,7 @@ type RenderContext = Parameters<typeof renderLiveSubagentResult>[3] & {
 };
 
 const SHORT_TITLE_CHARS = 60;
+const COLLAPSED_TASK_TITLE_ROWS = 3;
 
 const TOOL_DISPLAY_NAMES: Readonly<Record<string, string>> = {
 	read: "Read",
@@ -287,6 +296,13 @@ function managementPreview(
 }
 
 const managementText = (text: string) => terminalDisplayText(text).replaceAll("\t", "    ").trim();
+
+/** The first `limit` rows of `text` wrapped to `width`, the last one ending in "…" when rows are left out. */
+function previewRows(text: string, width: number, limit: number): string[] {
+	const rows = wrapTextWithAnsi(text, Math.max(1, width));
+	if (rows.length <= limit) return rows;
+	return [...rows.slice(0, limit - 1), truncateToWidth(`${rows[limit - 1]?.trimEnd() ?? ""}…`, width, "…")];
+}
 
 const displayText = (text: string) =>
 	text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
@@ -1383,31 +1399,44 @@ export function renderSubagentToolResult(
 		return output;
 	}
 	if (result.details?.taskRecords && !result.details.taskResponse) {
-		const lines = result.details.taskRecords.flatMap((task) => {
-			const state =
-				task.execution.kind === "settled" ? subagentTaskResultLabel(task.execution.result) : task.execution.kind;
-			return [
-				theme.bold(`${displayText(task.agentName ?? "bash")} · ${state}`),
-				...(task.kind === "agent"
-					? [
-							theme.fg(
-								"dim",
-								displayText(formatModelThinking(task.model, task.thinking) || "model / thinking unavailable"),
-							),
-						]
-					: []),
-				theme.fg("muted", displayText(task.title)),
-				...(options.expanded ? [theme.fg("dim", task.ref.taskId)] : []),
-				...(task.execution.kind === "settled" && task.execution.result.kind === "failed"
-					? [theme.fg("error", displayText(task.execution.result.message))]
-					: []),
-			];
-		});
-		if (!options.expanded && lines.length > 0) {
-			const hint = atomicHost.toolBlockExpandHint?.();
-			if (hint) lines.push(hint);
-		}
-		return new Text(lines.join("\n"), 0, 0);
+		const records = result.details.taskRecords;
+		const lines = (titleRows: (title: string) => string[]) =>
+			records.flatMap((task) => {
+				const state =
+					task.execution.kind === "settled" ? subagentTaskResultLabel(task.execution.result) : task.execution.kind;
+				return [
+					theme.bold(`${displayText(task.agentName ?? "bash")} · ${state}`),
+					...(task.kind === "agent"
+						? [
+								theme.fg(
+									"dim",
+									displayText(
+										formatModelThinking(task.model, task.thinking) || "model / thinking unavailable",
+									),
+								),
+							]
+						: []),
+					...titleRows(displayText(task.title)).map((row) => theme.fg("muted", row)),
+					...(options.expanded ? [theme.fg("dim", task.ref.taskId)] : []),
+					...(task.execution.kind === "settled" && task.execution.result.kind === "failed"
+						? [theme.fg("error", displayText(task.execution.result.message))]
+						: []),
+				];
+			});
+		if (options.expanded) return new Text(lines((title) => [title]).join("\n"), 0, 0);
+		const hint = records.length > 0 ? atomicHost.toolBlockExpandHint?.() : undefined;
+		return {
+			invalidate() {},
+			render: (width) =>
+				new Text(
+					[
+						...lines((title) => previewRows(title, width, COLLAPSED_TASK_TITLE_ROWS)),
+						...(hint ? [hint] : []),
+					].join("\n"),
+					0,
+					0,
+				).render(width),
+		};
 	}
 	const response = result.details?.taskResponse;
 	if (response) {

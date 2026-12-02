@@ -98,6 +98,12 @@ function normalizeCuratorTimeoutSeconds(value: unknown): number | undefined {
 	return Math.min(normalized, MAX_CURATOR_TIMEOUT_SECONDS);
 }
 
+/** The queries of a web_search call: its non-blank `queries`, or else its `query`. */
+export function resolveQueryList(input: { query?: unknown; queries?: unknown } | undefined): string[] {
+	const listed = normalizeQueryList(Array.isArray(input?.queries) ? input.queries : []);
+	return listed.length > 0 ? listed : normalizeQueryList([input?.query]);
+}
+
 export function normalizeQueryList(queryList: unknown[]): string[] {
 	const normalized: string[] = [];
 	for (const query of queryList) {

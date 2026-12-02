@@ -280,6 +280,41 @@ describe("validateToolArguments", () => {
 		expect(() => validateToolArguments(tool, call(-1))).toThrow("count must be positive");
 	});
 
+	it("names unknown TypeBox fields and the fields their object allows (#6971)", () => {
+		const tool: Tool = {
+			name: "bash",
+			description: "Shell tool",
+			parameters: Type.Object(
+				{
+					action: Type.Optional(Type.String()),
+					id: Type.Optional(Type.String()),
+					wait: Type.Optional(Type.Object({ kind: Type.String() }, { additionalProperties: false })),
+				},
+				{ additionalProperties: false },
+			),
+		};
+		const call = (args: Record<string, JsonValue>): ToolCall => ({
+			type: "toolCall",
+			id: "tool-1",
+			name: "bash",
+			arguments: args,
+		});
+
+		expect(() => validateToolArguments(tool, call({ action: "wait", id: "task-1-0-2", timeout: 120, cwd: "/tmp" }))).toThrow(
+			'Validation failed for tool "bash":\n  - root: unknown fields "timeout", "cwd"; allowed fields: action, id, wait\n\nReceived arguments:',
+		);
+		expect(() => validateToolArguments(tool, call({ action: "wait", wait: { kind: "foreground", budgetMs: 10 } }))).toThrow(
+			'Validation failed for tool "bash":\n  - wait: unknown field "budgetMs"; allowed fields: kind\n\nReceived arguments:',
+		);
+		const env: Tool = {
+			...tool,
+			parameters: Type.Object({
+				env: Type.Unsafe<Record<string, string>>({ type: "object", additionalProperties: { type: "string" } }),
+			}),
+		};
+		expect(() => validateToolArguments(env, call({ env: { A: [] } }))).toThrow("  - env.A: must be string\n");
+	});
+
 	it("reports malformed arguments JSON instead of validating empty arguments (#10897)", () => {
 		const tool: Tool = {
 			name: "echo",

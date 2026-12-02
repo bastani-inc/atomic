@@ -179,7 +179,7 @@ When `worktreeSetupHook` is configured, Atomic runs the hook once for each tempo
 | `id` | Control / inspect | Target for `status`, `wait` (task ID), or `pause`/`resume`/`quit` (child ID `<runId>:<index>`, task ID, Intercom name, or single-child run ID). |
 | `all` | `pause` / `quit` | Act on every running subagent launched by this session (`quit` also covers paused subagents). Not valid with `resume` or `id`. |
 | `message` | `resume` | Optional prompt delivered once when resuming a subagent. |
-| `budgetMs` | `wait` | Wait duration in milliseconds (`0` polls immediately; omitted uses session default `30000` ms). Must be a non-negative safe integer in codemode. |
+| `budgetMs` | `wait` | Wait duration in milliseconds (`0` polls immediately; omitted uses session default `30000` ms). Pass a finite non-negative number or a plain decimal string such as `"2000"`. |
 | `context` | Launch | `"fresh"` or `"fork"`. If omitted and any requested agent has `defaultContext: "fork"`, the entire launch runs forked. |
 | `worktree` | Launch | `true` (parallel mode only: isolated temporary Git worktrees) or `{ branch, base?, path? }` (single or parallel: permanent named worktree). |
 | `concurrency` | Parallel launch | Overrides `parallel.concurrency` for this batch. |

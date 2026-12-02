@@ -226,7 +226,7 @@ Setting `intercomBridge.mode` to `"off"` (or `"fork-only"` for fresh subagents) 
 | `interview_request` | Waits inside the requesting subagent (up to 10 minutes) for structured answers from the supervisor, then continues in that same subagent. | The subagent needs multiple machine-readable answers in one exchange. |
 | `progress_update` | Fire-and-forget update to the supervisor. Returns immediately without waiting or disrupting siblings. Under multi-node routing, queues automatically (`queued: true`) if the supervisor has no live session and delivers when the supervisor reconnects. | Meaningful progress or unexpected discoveries change the plan. |
 
-Do not use `contact_supervisor` for routine completion handoffs; return the final subagent result normally. A parent's `subagent({ action: "wait" })` call yields so the supervisor can reply without cancelling active or queued siblings. If the broker refused a subagent's supervisor authorization when it registered, `contact_supervisor` retries that authorization once on the next call.
+Do not use `contact_supervisor` for routine completion handoffs; return the final subagent result normally. A parent's `subagent({ action: "wait", id })` call yields so the supervisor can reply without cancelling active or queued siblings. If the broker refused a subagent's supervisor authorization when it registered, `contact_supervisor` retries that authorization once on the next call.
 
 ```typescript
 // Blocked subagent asks for guidance

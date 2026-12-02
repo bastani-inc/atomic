@@ -23,6 +23,13 @@ export interface KillToolOptions {
 	historyTasks?: () => HistoryTaskRegistry | undefined;
 }
 
+function notStoppableMessage(id: string, kind: "agent" | "command" | undefined): string {
+	const scope = "kill stops only bash and PowerShell commands and history:// reads or searches";
+	return kind === "agent"
+		? `${scope}; ${id} is a subagent. Stop it with subagent({ action: "quit", id: "${id}" }), which keeps it resumable.`
+		: `${scope}; ${id} is not one of them.`;
+}
+
 export function createKillToolDefinition(
 	options?: KillToolOptions,
 ): ToolDefinition<typeof killSchema, CancelReceipt | undefined> {
@@ -48,7 +55,7 @@ export function createKillToolDefinition(
 			if (!watched.ok) throw new TaskToolError(watched.error, id);
 			try {
 				const record = watched.value.snapshot.tasks.find((entry) => entry.ref.taskId === id);
-				if (record?.kind !== "command") throw new Error("kill only supports shell tasks");
+				if (record?.kind !== "command") throw new Error(notStoppableMessage(id, record?.kind));
 				const result = await supervisor.cancelTask(task, "user");
 				if (!result.ok) throw new TaskToolError(result.error, id);
 				const receipt = result.value;

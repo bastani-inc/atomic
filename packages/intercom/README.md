@@ -175,7 +175,7 @@ To coordinate two chat sessions privately without changing startup settings, hav
 
 `send` delivers a message and returns once the recipient saves it. Sends run immediately by default. Set `"confirmSend": true` in config to require an interactive approval dialog before non-reply sends; replies carrying `replyTo` always skip confirmation.
 
-`ask` delivers a question to one exact target and returns once delivered, including `askId`, `delivered`, and the recipient's state (`idle` or `busy`, plus `currentAction` when known). The `wait` parameter matches `bash`. Omitting `wait` waits up to the automatic yield (default 10 seconds), `{ kind: "foreground", budgetMs }` waits up to that budget, and `{ kind: "background" }` returns at delivery. If a reply arrives within the wait, `ask` returns it inline. Otherwise the ask stays pending with no expiry until the reply arrives as a message, or until a refusal or recipient exit arrives as a failed-ask message.
+`ask` delivers a question to one exact target and returns once delivered, including `askId`, `delivered`, and the recipient's state (`idle` or `busy`, plus `currentAction` when known). The `wait` object matches bash's `wait` parameter; Intercom has no `action: "wait"`, and an `ask` that passes a top-level `budgetMs` or `timeout` is rejected. Omitting `wait` waits up to the automatic yield (default 10 seconds), `{ kind: "foreground", budgetMs }` waits up to that budget, and `{ kind: "background" }` returns at delivery. If a reply arrives within the wait, `ask` returns it inline. Otherwise the ask stays pending with no expiry until the reply arrives as a message, or until a refusal or recipient exit arrives as a failed-ask message.
 
 `reply` answers an inbound ask. In the turn triggered by an incoming message, `intercom({ action: "reply", message: "..." })` targets that sender and thread automatically. Outside that turn, omitting selectors falls back to the single unresolved inbound ask. When several asks are pending, call `intercom({ action: "pending" })` and pass `to` or the exact `replyTo` message ID (or unique 8-hex UUID prefix). Explicit selectors never silently fall back to another thread.
 
@@ -276,7 +276,7 @@ Registered only in subagent sessions launched with supervisor coordination.
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `reason` | string | `"need_decision"`, `"interview_request"`, or `"progress_update"`. |
-| `message` | string | Decision request (required for `need_decision`), optional interview note, or progress update. |
+| `message` | string | Required for `progress_update`. For `need_decision`, the question for the supervisor; leaving it out sends an empty question, so always supply one. For `interview_request`, an optional note. |
 | `interview` | object | Required for `interview_request`: `{ title?, description?, questions: [...] }`. |
 
 ### Actions

@@ -231,7 +231,9 @@ export {
 	normalizeWaitPolicy,
 	observationWaitSchema,
 	prepareObservationWait,
+	prepareWaitAction,
 	prepareWaitActionBudget,
+	type WaitActionSpec,
 	waitBudgetSchema,
 } from "./core/tools/wait-args.js";
 export {

@@ -14,7 +14,7 @@ export function validateExecutionInput(
 			content: [
 				{
 					type: "text",
-					text: `Provide exactly one mode. Agents: ${agents.map((a) => a.name).join(", ") || "none"}`,
+					text: `Provide exactly one mode: { agent, task } for one child or { tasks: [...] } for parallel children. To observe or control a child you launched, pass action ("wait", "status", "pause", "resume" or "quit") with its id. Agents: ${agents.map((a) => a.name).join(", ") || "none"}`,
 				},
 			],
 			isError: true,

@@ -2,7 +2,7 @@
  * TypeBox schemas for subagent tool parameters
  */
 
-import { prepareWaitActionBudget, waitBudgetSchema } from "@bastani/atomic";
+import { prepareWaitAction, type WaitActionSpec, waitBudgetSchema } from "@bastani/atomic";
 import { type Static, Type } from "@bastani/atomic-ai";
 import { withoutLegacyWait } from "../runs/foreground/legacy-foreground-wait.js";
 import { warnRemovedRoutingOption } from "../shared/removed-routing-warning.js";
@@ -161,7 +161,7 @@ export const SubagentParams = Type.Object(
 	{
 		budgetMs: Type.Optional({
 			...waitBudgetSchema,
-			description: `For action 'wait' only. ${waitBudgetSchema.description} The task keeps running when the wait ends.`,
+			description: `For action 'wait' only, which takes just action, id and budgetMs. ${waitBudgetSchema.description} The task keeps running when the wait ends.`,
 		}),
 		heartbeatMs: Type.Optional(heartbeatSchema("each child; a task's own wins")),
 		agent: Type.Optional(
@@ -179,7 +179,7 @@ export const SubagentParams = Type.Object(
 		id: Type.Optional(
 			Type.String({
 				description:
-					"Target for action='status' (run id or prefix), 'wait' (task id), or 'pause'/'resume'/'quit' (child id <runId>:<index>, its task id, Intercom name, or a single-child run id).",
+					"Required for action='wait' (the task id a launch returned, such as task-1-0-2) and 'resume', and for 'pause'/'quit' unless all is true; optional for 'status' (run id or prefix). pause/resume/quit also take the child id <runId>:<index>, its Intercom name, or a single-child run id. Not used by launches.",
 			}),
 		),
 		runId: Type.Optional(
@@ -290,18 +290,29 @@ function withoutRemovedLaunchFields<T extends object>(value: T): T {
 	return Object.fromEntries(Object.entries(value).filter(([key]) => !removed.has(key))) as T;
 }
 
+export const SUBAGENT_WAIT_ACTION: WaitActionSpec = {
+	waitLabel: "subagent wait",
+	exampleTaskId: "task-1-0-2",
+	waitTarget: "a subagent you launched",
+	otherWaits:
+		"Wait for a shell command with bash or powershell, and for a background history:// read or search with that tool.",
+};
+
 /**
  * Reject removed control actions before schema validation, so the error names their replacement
  * instead of reporting an unknown enum value. Fields of removed automatic model routing are dropped, and so is the
- * removed launch `wait`: every launch runs in the background.
+ * removed launch `wait`: every launch runs in the background. A wait takes only action, id and budgetMs: any other
+ * field, a `wait` object included, is rejected with an error that names it.
  */
 export function prepareSubagentArguments(args: unknown): Static<typeof SubagentParams> {
 	const action = typeof args === "object" && args !== null ? (args as { action?: string }).action : undefined;
 	if (action !== undefined && (REMOVED_SUBAGENT_ACTIONS as readonly string[]).includes(action))
 		throw new Error(removedSubagentActionMessage(action));
 	if (typeof args !== "object" || args === null || Array.isArray(args)) return args as Static<typeof SubagentParams>;
-	const cleaned = withoutLegacyWait(withoutRemovedLaunchFields(args as { tasks?: unknown }));
-	const params = action === "wait" ? prepareWaitActionBudget(cleaned, "subagent wait") : cleaned;
+	const withoutRemovedFields = withoutRemovedLaunchFields(args as { tasks?: unknown });
+	if (action === "wait")
+		return prepareWaitAction(withoutRemovedFields, SUBAGENT_WAIT_ACTION) as Static<typeof SubagentParams>;
+	const params = withoutLegacyWait(withoutRemovedFields);
 	const tasks = Array.isArray(params.tasks)
 		? params.tasks.map((task: unknown) =>
 				typeof task === "object" && task !== null && !Array.isArray(task) ? withoutRemovedLaunchFields(task) : task,

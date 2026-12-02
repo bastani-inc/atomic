@@ -10,7 +10,7 @@ Background subagents, shell commands, and history searches keep running after th
 | --- | --- |
 | See running subagents and switch views | Focus the [agent panel](#the-agent-panel) (`↓` on an empty prompt) |
 | Inspect all subagents, shells, and full output | Run [`/tasks`](#open-the-task-inspector) (or `/tasks <id>`) |
-| Wait for a task's result from a tool call | Pass `{ action: "wait", id, budgetMs? }` to `subagent`, `bash`, `powershell`, `read`, or `search` |
+| Wait for a task's result from a tool call | Pass only `{ action: "wait", id, budgetMs? }` to `subagent` for a subagent, `bash` or `powershell` for a shell, or `read` or `search` for a `history-N` task |
 | Stop one shell or history task | Call `kill({ id })`, or press `x` twice in `/tasks` |
 | Pause, quit, or resume a subagent | Call `subagent({ action: "pause" \| "quit" \| "resume", id })`, or press `x` twice in `/tasks` or the agent panel |
 | Stop all background subagents and shells | Press `Ctrl+X` then `Ctrl+K` (twice within 3 seconds) |
@@ -100,7 +100,7 @@ Subagents can run background `bash` and `powershell` commands. Your launching ma
 
 ## Background history searches
 
-A `read` or `search` over `history://` follows the same 10-second default watch window and continues in the background as `history-N` with no time limit. Each session allows up to **4** concurrent `history://` searches or reads (separate from the 64 shell cap). Stop one with `kill({ id: "history-3" })` (`Ctrl+X Ctrl+K` stops subagents and shells only, not history tasks). History tasks do not appear in `/tasks` or the agent panel and emit no heartbeats. See [Slow history searches](/sessions#slow-history-searches).
+A `read` or `search` over `history://` follows the same 10-second default watch window and continues in the background as `history-N` with no time limit. Each session allows up to **4** concurrent `history://` searches or reads (separate from the 64 shell cap). Wait for one with `read({ action: "wait", id: "history-3" })` or the same call to `search`. Stop one with `kill({ id: "history-3" })` (`Ctrl+X Ctrl+K` stops subagents and shells only, not history tasks). History tasks do not appear in `/tasks` or the agent panel and emit no heartbeats. See [Slow history searches](/sessions#slow-history-searches).
 
 ## The agent panel
 

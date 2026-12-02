@@ -101,7 +101,7 @@ export const webAccessLazyBuiltinSpec: LazyBuiltinSpec = {
 				query: Type.Optional(
 					Type.String({
 						description:
-							"Single search query. For research tasks, prefer 'queries' with multiple varied angles instead.",
+							"Single search query. Pass query or queries, not both: when queries has any query, query is ignored. For research tasks, prefer 'queries' with multiple varied angles instead.",
 					}),
 				),
 				queries: Type.Optional(
@@ -128,12 +128,19 @@ export const webAccessLazyBuiltinSpec: LazyBuiltinSpec = {
 			execute: (...args) => controller.executeTool("web_search", args),
 			renderResult: (...args) => renderResultFallback(controller, "web_search", args),
 			renderCall(args, theme) {
-				const input = args as { query?: string; queries?: string[] } | undefined;
-				const list = Array.isArray(input?.queries)
-					? input.queries.map((q) => String(q ?? "").trim()).filter(Boolean)
-					: typeof input?.query === "string" && input.query.trim()
-						? [input.query.trim()]
-						: [];
+				const input = args as { query?: unknown; queries?: unknown } | undefined;
+				const listed = Array.isArray(input?.queries)
+					? input.queries
+							.filter((q): q is string => typeof q === "string")
+							.map((q) => q.trim())
+							.filter(Boolean)
+					: [];
+				const list =
+					listed.length > 0
+						? listed
+						: typeof input?.query === "string" && input.query.trim()
+							? [input.query.trim()]
+							: [];
 				const label = list.join(" · ");
 				return new Text(`${theme.fg("toolTitle", theme.bold("WebSearch"))}${theme.fg("text", `(${label})`)}`, 0, 0);
 			},
@@ -248,10 +255,29 @@ export const webAccessLazyBuiltinSpec: LazyBuiltinSpec = {
 				"Use after web_search/fetch_content when full stored content is needed via responseId plus query/url selectors.",
 			parameters: Type.Object({
 				responseId: Type.String({ description: "The responseId from web_search or fetch_content" }),
-				query: Type.Optional(Type.String({ description: "Get content for this query (web_search)" })),
-				queryIndex: Type.Optional(Type.Number({ description: "Get content for query at index" })),
-				url: Type.Optional(Type.String({ description: "Get content for this URL" })),
-				urlIndex: Type.Optional(Type.Number({ description: "Get content for URL at index" })),
+				query: Type.Optional(
+					Type.String({
+						description: "For a web_search responseId: the exact query text to get full content for.",
+					}),
+				),
+				queryIndex: Type.Optional(
+					Type.Number({
+						description:
+							"For a web_search responseId: the 0-based position of the query to get full content for.",
+					}),
+				),
+				url: Type.Optional(
+					Type.String({
+						description:
+							"For a fetch_content responseId, or the content ID in brackets that web_search with includeContent reports: the exact URL to get full content for.",
+					}),
+				),
+				urlIndex: Type.Optional(
+					Type.Number({
+						description:
+							"For a fetch_content responseId, or the content ID in brackets that web_search with includeContent reports: the 0-based position of the URL to get full content for.",
+					}),
+				),
 			}),
 			execute: (...args) => controller.executeTool("get_search_content", args),
 			renderResult: (...args) => renderResultFallback(controller, "get_search_content", args),

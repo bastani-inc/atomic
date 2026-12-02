@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { stripVTControlCharacters } from "node:util";
-import { type TUI, visibleWidth } from "@bastani/atomic-tui";
+import { getKeybindings, setKeybindings, stripHintMarkers, type TUI, visibleWidth } from "@bastani/atomic-tui";
 import { test } from "vitest";
 import type { ToolDefinition } from "../../packages/coding-agent/src/core/extensions/types.js";
+import { KeybindingsManager } from "../../packages/coding-agent/src/core/keybindings.js";
 import type { ModelParallelResponse, TaskId, WaitId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
 import { ToolExecutionComponent } from "../../packages/coding-agent/src/modes/interactive/components/tool-execution.js";
 import { initTheme, theme } from "../../packages/coding-agent/src/modes/interactive/theme/theme.js";
@@ -15,6 +16,7 @@ import type { SubagentParamsLike } from "../../packages/subagents/src/runs/foreg
 import { taskToolResult } from "../../packages/subagents/src/runs/foreground/task-execution.js";
 import type { Details } from "../../packages/subagents/src/shared/types.js";
 import type { SubagentResultRenderState } from "../../packages/subagents/src/tui/render.js";
+import { taskRecord } from "../helpers/task-record.js";
 
 const longTask =
 	"Intercom foreground smoke test only. Do not edit files, inspect repository, or launch workflows/subagents. Report readiness and wait for the parent.";
@@ -237,6 +239,49 @@ for (const themeName of ["dark", "light"] as const) {
 		}
 	});
 }
+
+test("a collapsed status card previews a long task in a few indented rows and expands to all of it (#6972)", () => {
+	initTheme("dark");
+	const previous = getKeybindings();
+	setKeybindings(new KeybindingsManager());
+	const words = Array.from({ length: 40 }, (_, index) => `w${String(index + 1).padStart(2, "0")}`);
+	const card = createCard({ action: "status", id: "task-long" });
+	try {
+		card.updateResult({
+			content: [{ type: "text" as const, text: "raw model receipt" }],
+			details: {
+				mode: "management" as const,
+				results: [],
+				taskRecords: [
+					{
+						...taskRecord("task-long"),
+						agentName: "worker",
+						model: "openai/gpt-5",
+						thinking: "high",
+						title: words.join(" "),
+					},
+				],
+			},
+			isError: false,
+		});
+		const rows = () => card.render(40).map((line) => stripVTControlCharacters(stripHintMarkers(line)).trimEnd());
+		assert.deepEqual(rows().slice(2), [
+			"   ⎿  worker · running",
+			"      openai/gpt-5  high",
+			"      w01 w02 w03 w04 w05 w06 w07 w08",
+			"      w09 w10 w11 w12 w13 w14 w15 w16",
+			"      w17 w18 w19 w20 w21 w22 w23 w24…",
+			"      (ctrl+o to expand)",
+		]);
+		card.setExpanded(true);
+		const expanded = rows();
+		assert.match(expanded.join("\n"), /w33 w34 w35 w36 w37 w38 w39 w40\n {6}task-long$/);
+		for (const row of expanded.slice(3)) assert.match(row, /^ {6}\S/);
+	} finally {
+		setKeybindings(previous);
+		card.dispose();
+	}
+});
 
 test("a child released while it waits shows waiting on its launch card, not paused or stopped (#5031)", () => {
 	initTheme("dark");

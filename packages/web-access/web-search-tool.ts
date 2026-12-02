@@ -11,7 +11,7 @@ import {
 	loadConfigForExtensionInit,
 	loadCuratorBootstrap,
 	normalizeProviderInput,
-	normalizeQueryList,
+	resolveQueryList,
 	resolveWorkflow,
 	type CuratorWorkflow,
 } from "./web-search-config.js";
@@ -36,7 +36,7 @@ export function registerWebSearchTool(atomic: ExtensionAPI, deps: RegisterWebSea
 		promptSnippet:
 			"Use for web research questions. Prefer {queries:[...]} with 2-4 varied angles over a single query for broader coverage.",
 		parameters: Type.Object({
-			query: Type.Optional(Type.String({ description: "Single search query. For research tasks, prefer 'queries' with multiple varied angles instead." })),
+			query: Type.Optional(Type.String({ description: "Single search query. Pass query or queries, not both: when queries has any query, query is ignored. For research tasks, prefer 'queries' with multiple varied angles instead." })),
 			queries: Type.Optional(Type.Array(Type.String(), { description: "Multiple queries searched in sequence, each returning its own synthesized answer. Prefer this for research — vary phrasing, scope, and angle across 2-4 queries to maximize coverage. Good: ['React vs Vue performance benchmarks 2026', 'React vs Vue developer experience comparison', 'React ecosystem size vs Vue ecosystem']. Bad: ['React vs Vue', 'React vs Vue comparison', 'React vs Vue review'] (too similar, redundant results)." })),
 			numResults: Type.Optional(Type.Number({ description: "Results per query (default: 5, max: 20)" })),
 			includeContent: Type.Optional(Type.Boolean({ description: "Fetch full page content (async)" })),
@@ -50,10 +50,7 @@ export function registerWebSearchTool(atomic: ExtensionAPI, deps: RegisterWebSea
 		}),
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
-			const rawQueryList: unknown[] = Array.isArray(params.queries)
-				? params.queries
-				: (params.query !== undefined ? [params.query] : []);
-			const queryList = normalizeQueryList(rawQueryList);
+			const queryList = resolveQueryList(params);
 			const configWorkflow = (await loadConfigForExtensionInit()).workflow;
 			// The curator needs a person at a browser. A session that renders UI but has no human input
 			// (a subagent) can never complete it, so it gets raw results instead.
@@ -287,13 +284,7 @@ export function registerWebSearchTool(atomic: ExtensionAPI, deps: RegisterWebSea
 		},
 
 		renderCall(args, theme) {
-			const input = args as { query?: unknown; queries?: unknown } | undefined;
-			const rawQueryList: unknown[] = Array.isArray(input?.queries)
-				? input.queries
-				: input?.query !== undefined
-					? [input.query]
-					: [];
-			const queryList = normalizeQueryList(rawQueryList);
+			const queryList = resolveQueryList(args as { query?: unknown; queries?: unknown } | undefined);
 			const label = queryList.join(" · ");
 			return new Text(`${theme.fg("toolTitle", theme.bold("WebSearch"))}${theme.fg("text", `(${label})`)}`, 0, 0);
 		},

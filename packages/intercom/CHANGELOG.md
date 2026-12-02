@@ -4,6 +4,10 @@ All notable changes to Atomic's Intercom extension, `@bastani/intercom`, are doc
 
 ## [Unreleased]
 
+### Fixed
+
+- `intercom` rejects an `ask` with a top-level `budgetMs` or `timeout`, which it used to ignore, with an error that says to pass `wait: { budgetMs }` instead, lists the valid actions for an unknown one, including `"wait"`, and names exactly which of `to` or `message` a `send`, `ask` or `reply` is missing. The `contact_supervisor` `message` description says when it is required ([#6971](https://github.com/bastani-inc/atomic/issues/6971))
+
 ## [0.10.24] - 2026-11-30
 
 ### Fixed

@@ -6,12 +6,12 @@ import { expect, test, vi } from "vitest";
 import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.js";
 import { NODE_TS_SOURCE_HOOK } from "../../../test/helpers/node-ts-sources.js";
 import {
-	makeTempDirectory,
 	moduleDir,
 	removeTempDirectory,
 	spawnSyncCollect,
 	writeFileEnsuringDir,
 } from "../../../test/helpers/runtime.js";
+import { temporaryAgentDir } from "../../../test/helpers/temporary-agent-dir.js";
 import type { AccountUsage, SubscriptionUsageReport, UsageRow } from "../src/core/subscription-usage.js";
 import type { UsageWindow } from "../src/core/subscription-usage-endpoints.js";
 import { subscriptionUsageObserver } from "../src/core/subscription-usage-observations.js";
@@ -659,7 +659,7 @@ test("invalid usage window lengths stay unknown in the overlay, CLI JSON, RPC, a
 		expires: Date.now() + 3_600_000,
 	};
 	const chat = await startMainChat("isolated");
-	const agentDir = makeTempDirectory("atomic-usage-window-");
+	const agentDir = temporaryAgentDir(process.env.ATOMIC_TEST_RUN_DIR);
 	const originalFetch = globalThis.fetch;
 	const fetchSpy = vi.spyOn(globalThis, "fetch");
 	const accounts = ["openai", "kimi-coding"] as const;

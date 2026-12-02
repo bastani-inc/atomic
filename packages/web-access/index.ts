@@ -343,7 +343,7 @@ export default function webAccess(atomic: ExtensionAPI) {
 		description: "Search the web using Perplexity AI, Exa, or Gemini. Returns an AI-synthesized answer with source citations. For comprehensive research, prefer queries (plural) with 2-4 varied angles over a single query — each query gets its own synthesized answer, so varying phrasing and scope gives much broader coverage. When includeContent is true, full page content is fetched in the background. Searches return raw results by default. Enable the interactive browser curator with /curator on or by setting workflow to \"summary-review\" in web-search config. Provider auto-selects: Exa (direct API with key, MCP fallback without), else Perplexity (needs key), else Gemini API (needs key), else Gemini Web (needs a supported Chromium-based browser login).",
 		promptSnippet: "Use for web research questions. Prefer {queries:[...]} with 2-4 varied angles over a single query for broader coverage.",
 		parameters: Type.Object({
-			query: Type.Optional(Type.String({ description: "Single search query. For research tasks, prefer 'queries' with multiple varied angles instead." })),
+			query: Type.Optional(Type.String({ description: "Single search query. Pass query or queries, not both: when queries has any query, query is ignored. For research tasks, prefer 'queries' with multiple varied angles instead." })),
 			queries: Type.Optional(Type.Array(Type.String(), { description: "Multiple queries searched in sequence, each returning its own synthesized answer. Prefer this for research — vary phrasing, scope, and angle across 2-4 queries to maximize coverage. Good: ['React vs Vue performance benchmarks 2026', 'React vs Vue developer experience comparison', 'React ecosystem size vs Vue ecosystem']. Bad: ['React vs Vue', 'React vs Vue comparison', 'React vs Vue review'] (too similar, redundant results)." })),
 			numResults: Type.Optional(Type.Number({ description: "Results per query (default: 5, max: 20)" })),
 			includeContent: Type.Optional(Type.Boolean({ description: "Fetch full page content (async)" })),
@@ -354,12 +354,12 @@ export default function webAccess(atomic: ExtensionAPI) {
 		execute: (...args) => executeHeavyTool(loadHeavy, "web_search", args),
 		renderResult: (...args) => renderHeavyToolResult(loadedHeavy?.heavy ?? null, "web_search", args),
 		renderCall(args, theme) {
-			const input = args as { query?: string; queries?: string[] } | undefined;
-			const list = Array.isArray(input?.queries)
-				? input.queries.map((q) => String(q ?? "").trim()).filter(Boolean)
-				: typeof input?.query === "string" && input.query.trim()
-					? [input.query.trim()]
-					: [];
+			const input = args as { query?: unknown; queries?: unknown } | undefined;
+			const listed = Array.isArray(input?.queries)
+				? input.queries.filter((q): q is string => typeof q === "string").map((q) => q.trim()).filter(Boolean)
+				: [];
+			const list =
+				listed.length > 0 ? listed : typeof input?.query === "string" && input.query.trim() ? [input.query.trim()] : [];
 			const label = list.join(" · ");
 			return new Text(`${theme.fg("toolTitle", theme.bold("WebSearch"))}${theme.fg("text", `(${label})`)}`, 0, 0);
 		},
@@ -426,10 +426,10 @@ export default function webAccess(atomic: ExtensionAPI) {
 		promptSnippet: "Use after web_search/fetch_content when full stored content is needed via responseId plus query/url selectors.",
 		parameters: Type.Object({
 			responseId: Type.String({ description: "The responseId from web_search or fetch_content" }),
-			query: Type.Optional(Type.String({ description: "Get content for this query (web_search)" })),
-			queryIndex: Type.Optional(Type.Number({ description: "Get content for query at index" })),
-			url: Type.Optional(Type.String({ description: "Get content for this URL" })),
-			urlIndex: Type.Optional(Type.Number({ description: "Get content for URL at index" })),
+			query: Type.Optional(Type.String({ description: "For a web_search responseId: the exact query text to get full content for." })),
+			queryIndex: Type.Optional(Type.Number({ description: "For a web_search responseId: the 0-based position of the query to get full content for." })),
+			url: Type.Optional(Type.String({ description: "For a fetch_content responseId, or the content ID in brackets that web_search with includeContent reports: the exact URL to get full content for." })),
+			urlIndex: Type.Optional(Type.Number({ description: "For a fetch_content responseId, or the content ID in brackets that web_search with includeContent reports: the 0-based position of the URL to get full content for." })),
 		}),
 		execute: (...args) => executeHeavyTool(loadHeavy, "get_search_content", args),
 		renderResult: (...args) => renderHeavyToolResult(loadedHeavy?.heavy ?? null, "get_search_content", args),
