@@ -17,9 +17,11 @@ import { afterEach, beforeEach, test, vi } from "vitest";
 import { makeTempDirectory, removeTempDirectory } from "../../../test/helpers/runtime.js";
 import {
 	coLocatesWorkflowStore,
+	coLocatesWorkflowStoreAsync,
 	defaultSessionDatabasePath,
 	defaultSessionDatabasePathAsync,
 	resetStorageHomeCacheForTests,
+	storagePathBaseDir,
 } from "../src/core/storage/file-identity.ts";
 
 /**
@@ -629,5 +631,47 @@ test.each(DRIVERS)(
 		// so those it started before the first one decided.
 		const later = fileSystem.decisionsChecked.filter((path) => basename(dirname(path)).startsWith("z-")).length;
 		assert.ok(later < (driver === "blocking" ? 1 : 250), `${later} of 500 siblings after the first were checked`);
+	},
+);
+
+const LEFT_BEHIND = [
+	["its parent's claim was deleted and the legacy adoption record remains", ["claim"]],
+	["its parent's claim and the legacy adoption record were deleted", ["claim", "adopted-by"]],
+	["only the legacy adoption record remains, without its decision", ["claim", "decision"]],
+] as const;
+const WHY_UNCLAIMABLE = [
+	...(process.platform === "win32" ? [] : (["shared with other users"] as const)),
+	"of more than 50,000 entries",
+] as const;
+
+test.each(LEFT_BEHIND.flatMap(([state, removed]) => WHY_UNCLAIMABLE.map((why) => [state, why, removed] as const)))(
+	"every way of finding where an owner's sessions are stored agrees once %s, in a parent %s (#6975)",
+	async (_state, why, removed) => {
+		const { parent, owner } = parentAdoptedByOwner();
+		const files = {
+			claim: join(parent, ".atomic-storage-parent-owner"),
+			"adopted-by": join(parent, "workflows", ".adopted-by"),
+			decision: join(owner, ".atomic-storage-home"),
+		};
+		for (const file of removed) rmSync(files[file]);
+		if (why === "shared with other users") chmodSync(parent, 0o1777);
+		else fileSystem.extraEntries.set(parent, 50_001);
+		try {
+			const own = ownStore(owner);
+			resetStorageHomeCacheForTests();
+			assert.equal(defaultSessionDatabasePath(owner), own);
+			resetStorageHomeCacheForTests();
+			assert.equal(coLocatesWorkflowStore(owner, {}), true);
+			resetStorageHomeCacheForTests();
+			assert.equal(await coLocatesWorkflowStoreAsync(owner, {}), true);
+			resetStorageHomeCacheForTests();
+			assert.equal(await defaultSessionDatabasePathAsync(owner, {}), own);
+			resetStorageHomeCacheForTests();
+			assert.equal(defaultSessionDatabasePath(owner, {}), own);
+			assert.equal(storagePathBaseDir("history.sqlite", owner, {}), owner);
+			assert.equal(existsSync(files.claim), false);
+		} finally {
+			chmodSync(parent, 0o755);
+		}
 	},
 );

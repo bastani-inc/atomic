@@ -607,6 +607,14 @@ function mayClaimParentStore(sharedWithOthers: boolean, entries: number, limit: 
 }
 
 /**
+ * Whether the store in `parent` may be an agent directory's: its claim is there, or a new one may be made. Every way of
+ * finding the storage home asks this before taking the parent's store, so they agree.
+ */
+function* parentClaimHonoredSteps(parent: string): StorageSteps<boolean> {
+	return (yield* io("exists", join(parent, PARENT_CLAIM_FILE))) || (yield* parentStoreClaimableSteps(parent));
+}
+
+/**
  * Whether other users share `parent`, as one any user may write to or with the sticky bit set, like /tmp (Windows
  * reports neither); undefined when it cannot be read.
  */
@@ -2310,7 +2318,7 @@ function* replaceClaimFileSteps(
 		yield* io("writeNewFile", staged, contents, undefined);
 		if (replaced !== undefined) {
 			try {
-				yield* io("chmod", staged, replaced.mode);
+				yield* io("chmod", staged, replaced.mode & 0o777);
 			} catch {
 				// A file system without permission bits, such as FAT or some network shares, has none to keep.
 			}
@@ -2575,7 +2583,7 @@ function* applyStorageHomeDecisionSteps(
 	}
 	if (!(yield* io("exists", claim))) {
 		// A claim that is gone is made again only where a new one may be made.
-		if (!(yield* parentStoreClaimableSteps(decision.home)))
+		if (!(yield* parentClaimHonoredSteps(decision.home)))
 			return createStorageHomeEntry(agentPath, undefined, false, decision.id, canonicalAgentPath);
 		// A directory that claims the parent for itself names itself in the claim by an owner ID.
 		if (yield* sameDirectorySteps(preferred, agentPath)) yield* ensureOwnerIdSteps(agentPath);
@@ -2715,7 +2723,8 @@ function* resolveStorageHomeEntrySteps(
 	let decision: StorageHomeDecision = { home: agentPath };
 	if (!(yield* hasOwnStoreEntriesSteps(agentPath, parent, relativeTargets))) {
 		if (existingOwner !== undefined) {
-			if (existingOwnerIsSelf) decision = { home: parent, parentOwner: existingOwner };
+			if (existingOwnerIsSelf && (yield* parentClaimHonoredSteps(parent)))
+				decision = { home: parent, parentOwner: existingOwner };
 		} else if (yield* hasParentStoreEntriesSteps(parent, agentPath, relativeTargets)) {
 			const validHostIdOwner = yield* eligibleLegacyHostOwnerSteps(parentWorkflows, rawHome);
 			if (
@@ -2760,6 +2769,7 @@ function* coLocatesWorkflowStoreSteps(agentDir: string, settings?: StorageHomeSe
 	const decision = yield* readStorageHomeDecisionSteps(storageHomeDecisionFile(agentPath));
 	if (decision !== undefined) {
 		if (decision.defaultHome || decision.parentOwner === undefined) return true;
+		if (!(yield* parentClaimHonoredSteps(decision.home))) return true;
 		const { existingOwner, isSelf } = yield* parentStorageOwnerMatchesSelfSteps(decision.home, {
 			path: agentPath,
 			canonicalPath: decisionCanonicalPaths.get(decision),
@@ -2780,7 +2790,7 @@ function* coLocatesWorkflowStoreSteps(agentDir: string, settings?: StorageHomeSe
 		fresh: true,
 		onlySelf: true,
 	});
-	if (existingOwner !== undefined) return !existingOwnerIsSelf;
+	if (existingOwner !== undefined) return !existingOwnerIsSelf || !(yield* parentClaimHonoredSteps(parent));
 	if (!(yield* hasParentStoreEntriesSteps(parent, agentPath, relativeTargets))) return true;
 	const hostIdOwner = yield* eligibleLegacyHostOwnerSteps(parentWorkflows, rawHome);
 	if (hostIdOwner !== undefined) {
