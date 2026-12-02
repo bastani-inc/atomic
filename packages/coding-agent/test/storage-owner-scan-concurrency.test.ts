@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { afterEach, beforeEach, test, vi } from "vitest";
@@ -170,9 +171,10 @@ interface ParentState {
 	readonly faults: ReadonlyMap<string, string>;
 	/**
 	 * Whether the parent has no claim, or one that records its owner missing from the parent (`"missing"`) or from another
-	 * directory (`"missing elsewhere"`).
+	 * directory (`"missing elsewhere"`), or that the search for its owner stopped at the cap an hour ago, two days ago or
+	 * in another directory.
 	 */
-	readonly claim?: "absent" | "missing" | "missing elsewhere";
+	readonly claim?: "absent" | "missing" | "missing elsewhere" | "stopped" | "stopped expired" | "stopped elsewhere";
 	/** The directory entry the next start finds the store for, without settings. */
 	readonly nextStart?: string;
 	/**
@@ -229,7 +231,17 @@ function generateState(random: () => number, entryCount: number): ParentState {
 		},
 		faults,
 	};
-	const claim = pick(random, [undefined, undefined, undefined, "absent", "missing", "missing elsewhere"] as const);
+	const claim = pick(random, [
+		undefined,
+		undefined,
+		undefined,
+		"absent",
+		"missing",
+		"missing elsewhere",
+		"stopped",
+		"stopped expired",
+		"stopped elsewhere",
+	] as const);
 	const directories = entries.filter((entry) => entry.kind === "directory").map((entry) => entry.name);
 	const nextStart = pick(random, directories);
 	const ownerId =
@@ -298,20 +310,30 @@ function buildState(copy: string, state: ParentState): string {
 	}
 	if (state.claim === "absent") return join(parent, "agent");
 	const { dev, ino } = statSync(parent, { bigint: true });
-	writeFileSync(
-		join(parent, ".atomic-storage-parent-owner"),
-		`${JSON.stringify({
-			path: join(parent, owner.path),
-			identity: identityOf(owner.identity),
-			homeIdentity: owner.homeIdentity,
-			...(owner.decisionId === undefined ? {} : { decisionId: owner.decisionId }),
-			...(owner.directoryIdentity === undefined ? {} : { directoryIdentity: identityOf(owner.directoryIdentity) }),
-			...(state.claim === undefined
+	const said = {
+		path: join(parent, owner.path),
+		identity: identityOf(owner.identity),
+		homeIdentity: owner.homeIdentity,
+		...(owner.decisionId === undefined ? {} : { decisionId: owner.decisionId }),
+		...(owner.directoryIdentity === undefined ? {} : { directoryIdentity: identityOf(owner.directoryIdentity) }),
+		...(ownerId === undefined ? {} : { ownerId: OWNER_ID }),
+	};
+	// Records hold for the digest of what the claim says about its owner.
+	const claim = createHash("sha256").update(JSON.stringify(said)).digest("hex").slice(0, 32);
+	const here = `${dev}:${ino}`;
+	const record =
+		state.claim === "missing" || state.claim === "missing elsewhere"
+			? { ownerMissing: { parent: state.claim === "missing" ? here : "1:3", claim } }
+			: state.claim === undefined
 				? {}
-				: { ownerMissing: { parent: state.claim === "missing" ? `${dev}:${ino}` : "1:3" } }),
-			...(ownerId === undefined ? {} : { ownerId: OWNER_ID }),
-		})}\n`,
-	);
+				: {
+						searchStopped: {
+							parent: state.claim === "stopped elsewhere" ? "1:3" : here,
+							claim,
+							at: Date.now() - (state.claim === "stopped expired" ? 2 * 86_400_000 : 3_600_000),
+						},
+					};
+	writeFileSync(join(parent, ".atomic-storage-parent-owner"), `${JSON.stringify({ ...said, ...record })}\n`);
 	return join(parent, "agent");
 }
 
@@ -342,6 +364,8 @@ function snapshotOf(copy: string): Record<string, string> {
 			.replace(/\d+:\d+/g, (identity) => (identities.has(identity) ? `<${identities.get(identity)}>` : identity))
 			.replace(/"claimBirthtimeNs":"\d+"/g, '"claimBirthtimeNs":"<birthtime>"')
 			.replace(/"directory":"[^"]*"/g, '"directory":"<directory>"')
+			.replace(/"claim":"[0-9a-f]{32}"/g, '"claim":"<digest>"')
+			.replace(/"at":\d+/g, '"at":"<time>"')
 			.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<id>");
 	return Object.fromEntries(files.map(([path, contents]) => [neutral(path), neutral(contents)]));
 }

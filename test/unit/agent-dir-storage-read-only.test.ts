@@ -781,12 +781,14 @@ test("a moved and renamed owner keeps its parent store when a sibling or recreat
 			// A minimal record without decisionId keeps existing behavior and never breaks sibling isolation. No entry of the
 			// copy matches it, so the sibling records only that its owner is missing there.
 			const parent = statSync(moved, { bigint: true });
-			assert.deepEqual(JSON.parse(readFileSync(claimFile, "utf8")), {
-				...JSON.parse(staleClaimRaw),
-				ownerMissing: {
-					parent: `${parent.dev}:${parent.ino}`,
-					...(claimCreated > 0n ? { claimBirthtimeNs: String(claimCreated) } : {}),
-				},
+			const { ownerMissing, ...said } = JSON.parse(readFileSync(claimFile, "utf8")) as {
+				ownerMissing: { claim: string };
+			};
+			assert.deepEqual(said, JSON.parse(staleClaimRaw));
+			assert.deepEqual(ownerMissing, {
+				parent: `${parent.dev}:${parent.ino}`,
+				claim: ownerMissing.claim,
+				...(claimCreated > 0n ? { claimBirthtimeNs: String(claimCreated) } : {}),
 			});
 			resetStorageHomeCacheForTests();
 			assert.equal(storageHomeDir(movedSibling, {}), movedSibling);

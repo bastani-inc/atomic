@@ -96,7 +96,8 @@ let root: string;
 
 beforeEach(() => {
 	root = makeTempDirectory("atomic-stale-parent-claim-");
-	// An agent directory that becomes the owner of its parent's store records where it is under the home directory.
+	// An agent directory that becomes the owner of its parent's store records where it is under the home directory,
+	// and when Atomic last warned about a claim is kept there too.
 	vi.stubEnv("HOME", join(root, "home"));
 	vi.stubEnv("USERPROFILE", join(root, "home"));
 	resetStorageHomeCacheForTests();
@@ -166,13 +167,14 @@ test.each(DRIVERS)(
 
 		assert.equal(await LOOKUPS[driver](agent), ownStore(agent));
 		assert.equal(listingsOf(parent), 1);
-		assert.deepEqual(JSON.parse(readFileSync(claim, "utf8")), {
-			...stale,
-			ownerMissing: {
-				parent: identityOf(parent),
-				...(birthtimeNs > 0n ? { claimBirthtimeNs: String(birthtimeNs) } : {}),
-			},
+		const { ownerMissing, ...said } = JSON.parse(readFileSync(claim, "utf8")) as { ownerMissing: { claim: string } };
+		assert.deepEqual(said, stale);
+		assert.deepEqual(ownerMissing, {
+			parent: identityOf(parent),
+			claim: ownerMissing.claim,
+			...(birthtimeNs > 0n ? { claimBirthtimeNs: String(birthtimeNs) } : {}),
 		});
+		assert.match(ownerMissing.claim, /^[0-9a-f]{32}$/);
 
 		resetStorageHomeCacheForTests();
 		fileSystem.listed.length = 0;
@@ -249,25 +251,91 @@ test.each(DRIVERS)(
 	},
 );
 
+/** The warning that the search for the owner `claim` names in `parent` stopped at the cap. */
+function searchStoppedWarning(parent: string, claim: string): string {
+	return `Atomic stopped looking for the agent directory that ${claim} names as the owner of storage in ${parent} after finding more than 50,000 entries there, so agent directories there use their own storage; it looks again after a day, or once the claim changes. If ${join(parent, "gone")} was deleted, delete ${claim}; if it moved, replace that file's contents with its new absolute path.`;
+}
+
+const HOUR_MS = 3_600_000;
+
 test.each(DRIVERS)(
-	"stops looking for a parent claim's owner among more than 50,000 entries, uses the agent directory's own store and says why once (%s) (#6975)",
+	"records in the claim that the search for its owner stopped among more than 50,000 entries, so starts within a day neither search nor warn, and a day later both happen once more (%s) (#6975)",
+	async (driver) => {
+		const warnings = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+		let now = Date.parse("2026-12-02T08:00:00.000Z");
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const { parent, claim, agent } = parentClaimedByGoneOwner();
+		const stale = JSON.parse(readFileSync(claim, "utf8")) as object;
+		fileSystem.extraEntries.set(parent, 50_001);
+
+		assert.equal(await LOOKUPS[driver](agent), ownStore(agent));
+		const { searchStopped, ...said } = JSON.parse(readFileSync(claim, "utf8")) as {
+			searchStopped: { claim: string };
+		};
+		assert.deepEqual(said, stale);
+		assert.deepEqual(searchStopped, { parent: identityOf(parent), claim: searchStopped.claim, at: now });
+
+		// Later starts that day, also after the parent gained an entry.
+		now += 23 * HOUR_MS;
+		const late = join(parent, "late");
+		mkdirSync(late);
+		resetStorageHomeCacheForTests();
+		assert.equal(await LOOKUPS[driver](late), ownStore(late));
+		resetStorageHomeCacheForTests();
+		assert.equal(await LOOKUPS[driver](agent), ownStore(agent));
+		assert.equal(listingsOf(parent), 1);
+
+		now += HOUR_MS;
+		resetStorageHomeCacheForTests();
+		assert.equal(await LOOKUPS[driver](agent), ownStore(agent));
+		assert.equal(listingsOf(parent), 2);
+		assert.deepEqual(
+			warnings.mock.calls.map(([message]) => message),
+			[searchStoppedWarning(parent, claim), searchStoppedWarning(parent, claim)],
+		);
+	},
+);
+
+test.each(DRIVERS)(
+	"keeps in memory that the search for a read-only parent's owner stopped at the cap, and still warns once a day across starts (%s) (#6975)",
 	async (driver) => {
 		const warnings = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
 		const { parent, claim, agent } = parentClaimedByGoneOwner();
 		const stale = readFileSync(claim, "utf8");
+		fileSystem.readOnly.add(parent);
 		fileSystem.extraEntries.set(parent, 50_001);
 
 		assert.equal(await LOOKUPS[driver](agent), ownStore(agent));
 		assert.equal(await LOOKUPS[driver](join(parent, "one")), ownStore(join(parent, "one")));
-
-		assert.equal(readFileSync(claim, "utf8"), stale);
 		assert.equal(listingsOf(parent), 1);
+		assert.equal(readFileSync(claim, "utf8"), stale);
+
+		resetStorageHomeCacheForTests();
+		assert.equal(await LOOKUPS[driver](join(parent, "two")), ownStore(join(parent, "two")));
+		assert.equal(listingsOf(parent), 2);
 		assert.deepEqual(
 			warnings.mock.calls.map(([message]) => message),
-			[
-				`Atomic stopped looking for the agent directory that ${claim} names as the owner of storage in ${parent} after finding more than 50,000 entries there, and treats it as gone, so agent directories there use their own storage. If ${join(parent, "gone")} was deleted, delete ${claim}; if it moved, replace that file's contents with its new absolute path.`,
-			],
+			[searchStoppedWarning(parent, claim)],
 		);
+	},
+);
+
+test.each(["ownerMissing", "searchStopped"] as const)(
+	"a %s record left in a claim edited in place does not hold for what the claim now says (#6975)",
+	(record) => {
+		vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+		const { parent, claim, agent } = parentClaimedByGoneOwner();
+		if (record === "searchStopped") fileSystem.extraEntries.set(parent, 50_001);
+		assert.equal(defaultSessionDatabasePath(agent), ownStore(agent));
+		const recorded = JSON.parse(readFileSync(claim, "utf8")) as Record<string, unknown>;
+		assert.notEqual(recorded[record], undefined);
+
+		// The claim now names another owner, also gone; the record stays, and the file keeps its inode.
+		writeFileSync(claim, `${JSON.stringify({ ...recorded, path: join(parent, "also-gone"), identity: "1:9" })}\n`);
+		resetStorageHomeCacheForTests();
+		fileSystem.listed.length = 0;
+		assert.equal(defaultSessionDatabasePath(agent), ownStore(agent));
+		assert.equal(listingsOf(parent), 1);
 	},
 );
 
@@ -276,7 +344,6 @@ test.each(DRIVERS)(
 	async (driver) => {
 		const warnings = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
 		const { parent, claim, agent } = parentClaimedByGoneOwner();
-		const stale = readFileSync(claim, "utf8");
 		// Listing the parent takes 2 s, so the lookup starts on none of its entries.
 		let listed = false;
 		vi.spyOn(performance, "now").mockImplementation(() => (listed ? 2_000 : 0));
@@ -285,10 +352,10 @@ test.each(DRIVERS)(
 		};
 
 		assert.equal(await LOOKUPS[driver](agent), ownStore(agent));
-		assert.equal(readFileSync(claim, "utf8"), stale);
+		assert.notEqual((JSON.parse(readFileSync(claim, "utf8")) as { searchStopped?: object }).searchStopped, undefined);
 		assert.match(
 			String(warnings.mock.calls[0]?.[0]),
-			/after checking 0 entries for 1 s there, and treats it as gone/,
+			/after checking 0 entries for 1 s there, so agent directories there use their own storage/,
 		);
 	},
 );
