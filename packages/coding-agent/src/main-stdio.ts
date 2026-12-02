@@ -136,16 +136,16 @@ export function reportDiagnostics(diagnostics: readonly AgentSessionRuntimeDiagn
 
 /**
  * Report diagnostics a session's startup finds for the person using it. The interactive engine's host keeps what the
- * engine writes to stderr off the screen (#6977), so there each one is shown in the host's UI as a warning, once, the
- * way the engine's deprecation warnings are. An error also goes to stderr: the engine exits on it, and the host reports
- * that exit with the end of the engine's stderr.
+ * engine writes to stderr off the screen (#6977), so there each one is shown once in the host's UI, as an error, a
+ * warning or a notice, the way the engine's deprecation warnings are. An error also goes to stderr: the engine exits on
+ * it, and the host reports that exit with the end of the engine's stderr.
  */
 export function reportStartupDiagnostics(diagnostics: readonly AgentSessionRuntimeDiagnostic[]): void {
 	if (!isInteractiveEngineChild()) {
 		reportDiagnostics(diagnostics);
 		return;
 	}
-	for (const diagnostic of diagnostics) warnDeprecation(diagnostic.message);
+	for (const diagnostic of diagnostics) warnDeprecation(diagnostic.message, { level: diagnostic.type });
 	reportDiagnostics(diagnostics.filter((diagnostic) => diagnostic.type === "error"));
 }
 

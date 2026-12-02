@@ -12,6 +12,7 @@ import type {
 import { parseHostSessionPickerRows } from "../../core/host-session-picker-rows.js";
 import type { KeyId } from "../../core/keybindings.ts";
 import type { SessionTrustDecisions } from "../../core/project-trust-state.ts";
+import type { NoticeLevel } from "../../utils/deprecation.js";
 import type { AgentViewState, AgentViewStatus } from "../interactive/agent-view/contracts.ts";
 import type { ToolGroupFamily, ToolGroupRole } from "../interactive/components/tool-block.ts";
 import { parseTranscriptFrameLayout, type TranscriptFrameLayout } from "./transcript-frame-layout.ts";
@@ -115,9 +116,10 @@ export type InteractiveEngineMessage =
 	  }
 	/**
 	 * A deprecation warning the engine raised, for the host to show as it shows its own: once per message, and with
-	 * `once`, the notice's identity, once across starts.
+	 * `once`, the notice's identity, once across starts. With `level`, it is another message for the user, such as a
+	 * startup diagnostic, shown as an error, a warning or a plain notice.
 	 */
-	| { type: "engine_deprecation_warning"; message: string; once?: string }
+	| { type: "engine_deprecation_warning"; message: string; once?: string; level?: NoticeLevel }
 	/** The status of a subagent the host shows on its main screen (view `viewId`), on every change. */
 	| { type: "engine_agent_view_status"; viewId: string; status: AgentViewStatus }
 	/**
@@ -593,6 +595,10 @@ function parseHostInputFormRequest(value: JsonObject): HostInputFormRequest | un
 		: undefined;
 }
 
+function isNoticeLevel(value: unknown): value is NoticeLevel {
+	return value === "info" || value === "warning" || value === "error";
+}
+
 export function parseInteractiveEngineMessage(line: string): InteractiveEngineMessage | undefined {
 	const value = parseJsonObject(line);
 	if (!value || typeof value.type !== "string") return undefined;
@@ -646,8 +652,15 @@ export function parseInteractiveEngineMessage(line: string): InteractiveEngineMe
 		case "engine_heartbeat":
 			return typeof value.at === "number" ? { type: value.type, at: value.at } : undefined;
 		case "engine_deprecation_warning":
-			return typeof value.message === "string" && (value.once === undefined || typeof value.once === "string")
-				? { type: value.type, message: value.message, ...(value.once === undefined ? {} : { once: value.once }) }
+			return typeof value.message === "string" &&
+				(value.once === undefined || typeof value.once === "string") &&
+				(value.level === undefined || isNoticeLevel(value.level))
+				? {
+						type: value.type,
+						message: value.message,
+						...(value.once === undefined ? {} : { once: value.once }),
+						...(value.level === undefined ? {} : { level: value.level }),
+					}
 				: undefined;
 		case "engine_agent_view_status": {
 			const status = parseAgentViewStatus(value.status);

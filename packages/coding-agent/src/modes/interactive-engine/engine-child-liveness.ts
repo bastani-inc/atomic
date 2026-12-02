@@ -43,9 +43,15 @@ export function startInteractiveEngineLiveness(write: (line: string) => void): I
 	const send = (message: Parameters<typeof serializeInteractiveEngineMessage>[0]) => {
 		write(serializeInteractiveEngineMessage(message));
 	};
-	// The host shows the engine's deprecation warnings as it shows its own: once, and in its UI.
-	const restoreDeprecationSink = setDeprecationWarningSink((message, { once }) =>
-		send({ type: "engine_deprecation_warning", message, ...(once === undefined ? {} : { once }) }),
+	// The host shows the engine's deprecation warnings, and its other warnings for the user, as it shows its own: once,
+	// and in its UI.
+	const restoreDeprecationSink = setDeprecationWarningSink((message, { once, level }) =>
+		send({
+			type: "engine_deprecation_warning",
+			message,
+			...(once === undefined ? {} : { once }),
+			...(level === undefined ? {} : { level }),
+		}),
 	);
 	setCallbackActivityReporter({
 		started: (activity) =>

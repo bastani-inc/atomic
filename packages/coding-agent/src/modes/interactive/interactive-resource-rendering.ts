@@ -1,3 +1,4 @@
+import { replaceControlCharacters } from "@bastani/atomic-tui";
 import type { ResourceOverlap } from "../../core/diagnostics.ts";
 import {
 	getInteractiveEngineResourceExtensions,
@@ -302,11 +303,20 @@ InteractiveModeBase.prototype.showLoadedResources = function (
 		const extensionDiagnostics: ResourceDiagnostic[] = [];
 		const extensionsResult = this.session.resourceLoader.getExtensions();
 		const engineIssues = getInteractiveEngineResourceIssues(this.runtimeHost);
+		// An extension's load error can quote anything, such as a terminal control sequence: it is shown as text only.
 		for (const error of [...extensionsResult.errors, ...engineIssues.errors]) {
-			extensionDiagnostics.push({ type: "error", message: error.error, path: error.path });
+			extensionDiagnostics.push({
+				type: "error",
+				message: replaceControlCharacters(error.error),
+				path: replaceControlCharacters(error.path),
+			});
 		}
 		for (const warning of [...(extensionsResult.warnings ?? []), ...engineIssues.warnings]) {
-			extensionDiagnostics.push({ type: "warning", message: warning.warning, path: warning.path });
+			extensionDiagnostics.push({
+				type: "warning",
+				message: replaceControlCharacters(warning.warning),
+				path: replaceControlCharacters(warning.path),
+			});
 		}
 
 		const commandDiagnostics = this.session.extensionRunner.getCommandDiagnostics();

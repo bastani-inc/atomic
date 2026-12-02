@@ -940,10 +940,10 @@ export async function main(argv: string[], options?: MainOptions) {
 			const diagnostics: AgentSessionRuntimeDiagnostic[] = [
 				...services.diagnostics,
 				...collectSettingsDiagnostics(settingsManager, "runtime creation"),
-				...collectExtensionLoadDiagnostics(
-					resourceLoader.getExtensions(),
-					appMode === "interactive" || engineEnv.child === "1",
-				),
+				// The interactive engine's host lists the engine's extension load failures under [Extension issues].
+				...(engineEnv.child === "1"
+					? []
+					: collectExtensionLoadDiagnostics(resourceLoader.getExtensions(), appMode === "interactive")),
 			];
 			const modelPatterns = isolateInteractiveHost
 				? undefined
@@ -1084,9 +1084,11 @@ export async function main(argv: string[], options?: MainOptions) {
 						}
 						services.resourceLoader = finalServices.resourceLoader;
 						services.diagnostics = finalServices.diagnostics;
-						finalServices.diagnostics.push(
-							...collectExtensionLoadDiagnostics(finalServices.resourceLoader.getExtensions(), true),
-						);
+						if (engineEnv.child !== "1") {
+							finalServices.diagnostics.push(
+								...collectExtensionLoadDiagnostics(finalServices.resourceLoader.getExtensions(), true),
+							);
+						}
 						const patterns = parsed.models ?? settingsManager.getEnabledModels();
 						const { scopedModels: finalScope, diagnostics: finalScopeDiagnostics } = patterns?.length
 							? await resolveModelScopeWithDiagnostics(patterns, modelRuntime)

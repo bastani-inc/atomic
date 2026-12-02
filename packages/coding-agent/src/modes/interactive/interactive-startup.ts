@@ -1,6 +1,7 @@
 import { ProcessTerminal, replaceControlCharacters, ScrollView, TuiAltScreen, VStack } from "@bastani/atomic-tui";
 import { reportDebugAsync } from "../../core/debug.ts";
 import { markEventLoopStartupComplete } from "../../core/event-loop-monitor.ts";
+import { rememberKeptOutput } from "../../core/kept-terminal-output.ts";
 import { markLifecycleTiming } from "../../core/lifecycle-timings.ts";
 import { formatModelLabel } from "../../core/model-label.ts";
 import { isOfflineModeEnabled } from "../../core/package-manager-env.ts";
@@ -443,9 +444,10 @@ async function initialize(this: InteractiveModeBase): Promise<void> {
 		this.ui.invalidate();
 		this.ui.requestRender();
 	});
-	this.disposeMarkitDiagnosticSink = setMarkitDiagnosticSink(
-		(message) => void reportDebugAsync("engine", "mupdf-diagnostic", { message }),
-	);
+	this.disposeMarkitDiagnosticSink = setMarkitDiagnosticSink((message) => {
+		rememberKeptOutput("mupdf-diagnostic", () => message);
+		void reportDebugAsync("engine", "mupdf-diagnostic", { message });
+	});
 	// A deprecation found once the UI owns the terminal (a settings reload after trust, a tool call) is shown as a
 	// warning in the chat instead of being written over the screen.
 	this.disposeDeprecationWarningSink = installDeprecationWarningSink(this);
@@ -590,14 +592,26 @@ InteractiveModeBase.prototype.updateTerminalTitle = function (this: InteractiveM
  * follows deferred startup.
  */
 /**
- * Show deprecation warnings in the UI once it owns the terminal, instead of writing them over the screen. A warning
- * raised while deferred startup is still pending (accepting startup project trust loads the project's settings) joins the
- * retained startup notices: deferred startup rebuilds the chat before releasing it, and that rebuild would drop it.
+ * Show deprecation warnings, and the other messages for the user that go the same way (startup diagnostics, the
+ * engine's warnings, configuration errors), in the UI once it owns the terminal, instead of writing them over the
+ * screen. Their text is shown without control characters, so none can drive the terminal. A message raised while
+ * deferred startup is still pending (accepting startup project trust loads the project's settings) joins the retained
+ * startup notices: deferred startup rebuilds the chat before releasing it, and that rebuild would drop it.
  */
 export function installDeprecationWarningSink(mode: InteractiveModeBase): () => void {
-	return setDeprecationWarningSink((message) =>
-		mode.showWarning(message, mode.deferredStartupPending ? mode.startupNoticesContainer : mode.chatContainer),
-	);
+	return setDeprecationWarningSink((message, { level }) => {
+		const text = replaceControlCharacters(message);
+		const container = mode.deferredStartupPending ? mode.startupNoticesContainer : mode.chatContainer;
+		if (level === undefined || level === "warning") {
+			mode.showWarning(text, container);
+			return;
+		}
+		container.addChild(new Spacer(1));
+		container.addChild(
+			new Text(level === "error" ? theme.fg("error", `Error: ${text}`) : theme.fg("dim", text), 1, 0),
+		);
+		mode.ui.requestRender();
+	});
 }
 
 export function showResumeNotices(

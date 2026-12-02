@@ -84,8 +84,12 @@ test("the engine shows its startup diagnostics in the host's UI, and still write
 		assert.deepEqual(
 			engineMessages(lines).filter((message) => message.type === "engine_deprecation_warning"),
 			[
-				{ type: "engine_deprecation_warning", message: 'No models match pattern "github-copilot/missing-model"' },
-				{ type: "engine_deprecation_warning", message: "The saved model could not be resolved" },
+				{
+					type: "engine_deprecation_warning",
+					message: 'No models match pattern "github-copilot/missing-model"',
+					level: "warning",
+				},
+				{ type: "engine_deprecation_warning", message: "The saved model could not be resolved", level: "error" },
 			],
 		);
 	} finally {
@@ -101,7 +105,11 @@ test("an engine that exits before it can send its warnings writes them to stderr
 	assert.match(String(warn.mock.calls[0]?.[0]), /Ignored legacy "routerModel"/);
 });
 
-test("the host shows an engine's deprecation warning once with its own, and stderr text that looks like one never reaches the chat (#6977)", async () => {
+/** A host runtime attached to a fake engine connection, and the listeners the engine's messages reach. */
+async function hostWithEngine(): Promise<{
+	send(message: InteractiveEngineMessage): void;
+	dispose(): Promise<void>;
+}> {
 	const harness = await createHarness();
 	const engineListeners: Array<(message: InteractiveEngineMessage) => void> = [];
 	const client = {
@@ -140,12 +148,25 @@ test("the host shows an engine's deprecation warning once with its own, and stde
 		},
 		client as never,
 	);
+	return {
+		send: (message) => {
+			for (const listener of [...engineListeners]) listener(message);
+		},
+		dispose: async () => {
+			await runtime.dispose();
+			await harness.cleanup();
+		},
+	};
+}
+
+test("the host shows an engine's deprecation warning once with its own, and stderr text that looks like one never reaches the chat (#6977)", async () => {
+	const host = await hostWithEngine();
 	const shown: string[] = [];
 	const restore = setDeprecationWarningSink((message) => shown.push(message));
 	try {
 		warnDeprecation(IGNORED);
 		for (const message of [IGNORED, "an engine-only notice"])
-			for (const listener of [...engineListeners]) listener({ type: "engine_deprecation_warning", message });
+			host.send({ type: "engine_deprecation_warning", message });
 		assert.deepEqual(shown, [IGNORED, "an engine-only notice"]);
 
 		const statuses: string[] = [];
@@ -163,7 +184,53 @@ test("the host shows an engine's deprecation warning once with its own, and stde
 		assert.deepEqual(statuses, [], "nor shown in the chat");
 	} finally {
 		restore();
-		await runtime.dispose();
-		await harness.cleanup();
+		await host.dispose();
+	}
+});
+
+test("the host holds an engine's warnings that arrive before its UI, then shows them there, labelled and without control characters (#6977)", async () => {
+	const host = await hostWithEngine();
+	const error = vi.spyOn(console, "error").mockImplementation(() => {});
+	try {
+		host.send({ type: "engine_deprecation_warning", message: 'No models match pattern "x/y"', level: "warning" });
+		host.send({ type: "engine_deprecation_warning", message: "bad \u001b]2;PWNED\u0007 config", level: "error" });
+		host.send({ type: "engine_deprecation_warning", message: IGNORED });
+		assert.deepEqual([warn.mock.calls, error.mock.calls], [[], []], "nothing is printed before the UI starts");
+
+		const shown: Array<[string, string | undefined]> = [];
+		const restore = setDeprecationWarningSink((message, { level }) => shown.push([message, level]));
+		restore();
+		assert.deepEqual(shown, [
+			['No models match pattern "x/y"', "warning"],
+			["bad  ]2;PWNED  config", "error"],
+			[IGNORED, undefined],
+		]);
+		finishDeprecationWarningsAtExit();
+		assert.deepEqual([warn.mock.calls, error.mock.calls], [[], []], "nothing the UI showed is printed at exit");
+	} finally {
+		error.mockRestore();
+		await host.dispose();
+	}
+});
+
+test("an engine's warning no UI ever showed is printed at exit, labelled as what it is (#6977)", async () => {
+	const host = await hostWithEngine();
+	const error = vi.spyOn(console, "error").mockImplementation(() => {});
+	try {
+		host.send({ type: "engine_deprecation_warning", message: "a warning", level: "warning" });
+		host.send({ type: "engine_deprecation_warning", message: "an error", level: "error" });
+		host.send({ type: "engine_deprecation_warning", message: IGNORED });
+		finishDeprecationWarningsAtExit();
+		assert.deepEqual(
+			warn.mock.calls.map(([text]) => stripVTControlCharacters(String(text))),
+			["Warning: a warning", `Deprecation warning: ${IGNORED}`],
+		);
+		assert.deepEqual(
+			error.mock.calls.map(([text]) => stripVTControlCharacters(String(text))),
+			["Error: an error"],
+		);
+	} finally {
+		error.mockRestore();
+		await host.dispose();
 	}
 });
