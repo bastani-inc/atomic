@@ -7,6 +7,7 @@ import { compilesInvalidPattern, matchesModulePatterns } from "./patterns.ts";
 import { Session } from "./session.ts";
 import { scheduleStartupWork } from "./startup.ts";
 import { queryStatement, recordDurably } from "./statements.ts";
+import { runAsyncFileOp, runFileOp, runListingByName } from "./keyed.ts";
 import { FileStore, type Store } from "./stores.ts";
 import { Terminal } from "./terminal.ts";
 import {
@@ -67,6 +68,9 @@ function handleKey(data: string): void {
 	openDatabase(data);
 	readThroughCast(data);
 	existsByElement(data);
+	runFileOp("stat", data);
+	void runAsyncFileOp("read", data);
+	runListingByName("list", data);
 	nativeProcessQueries(data.length);
 	queryStatement(data);
 	recordDurably();

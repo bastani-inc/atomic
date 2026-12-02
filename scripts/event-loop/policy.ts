@@ -285,6 +285,12 @@ export interface ReviewedEdge {
 
 export const GUARDED_CALLS: readonly ReviewedEdge[] = [
 	{
+		from: { file: "packages/coding-agent/src/core/system-prompt.ts", name: "buildSessionMemoryGuideline" },
+		to: { file: "packages/coding-agent/src/core/storage/file-identity.ts", name: "defaultSessionDatabasePath" },
+		reason:
+			"names the session database, which createAgentSession starts finding without blocking and a user prompt waits for before it builds the prompt (prepareSessionMemoryGuideline, #6974), so the call reads the storage home's cache; a run started by queued input, an extension or a task message in the first moments of a session can still find it with blocking calls until #6975 lands",
+	},
+	{
 		from: { file: "packages/coding-agent/src/core/storage/node-sqlite.ts", name: "send" },
 		to: { file: "packages/coding-agent/src/core/storage/node-sqlite.ts", name: "CallerThreadConnection.request" },
 		reason:

@@ -112,6 +112,7 @@ export interface CallGraphStats {
 	unresolved: number;
 	resolvedThroughType: number;
 	resolvedThroughFlow: number;
+	resolvedThroughKeyType: number;
 	objectMembersTyped: number;
 	dispatchTargets: number;
 }
@@ -131,6 +132,15 @@ interface PendingReference {
 	readonly role: ReferenceRole;
 	readonly line: number;
 	readonly name: string;
+}
+
+/** `object[key]` with a key that is not a literal, resolved once the key's type is known. */
+interface ComputedKeyAccess {
+	readonly container: number;
+	readonly object: Node;
+	readonly key: Node;
+	readonly role: ReferenceRole;
+	readonly line: number;
 }
 
 interface ValueSources {
@@ -372,6 +382,40 @@ function isValuePosition(node: Node): boolean {
 	}
 }
 
+/** How an element access is used: as a value, or as what a call or `new` invokes. Undefined for anything else. */
+function elementAccessRole(node: Node): ReferenceRole | undefined {
+	if (isValuePosition(node)) return "value";
+	let child = node;
+	let parent = node.parent as Node | undefined;
+	while (parent !== undefined && EXPRESSION_WRAPPERS.has(parent.kind)) {
+		child = parent;
+		parent = parent.parent as Node | undefined;
+	}
+	if (parent?.kind === SyntaxKind.CallExpression && (parent as CallExpression).expression === child) return "call";
+	if (
+		parent?.kind === SyntaxKind.NewExpression &&
+		(parent as Node & { readonly expression: Node }).expression === child
+	)
+		return "new";
+	return undefined;
+}
+
+/** The names a key can hold when its type is a string literal or a union of string literals only. */
+function stringLiteralKeys(type: TsType | undefined): readonly string[] | undefined {
+	if (type === undefined) return undefined;
+	try {
+		const members = type.isUnionType() ? type.getTypes() : [type];
+		const names: string[] = [];
+		for (const member of members) {
+			if (!member.isStringLiteralType()) return undefined;
+			names.push(member.value);
+		}
+		return names.length > 0 ? names : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 function isFloating(node: Node): boolean {
 	let parent = node.parent as Node | undefined;
 	while (parent !== undefined && EXPRESSION_WRAPPERS.has(parent.kind)) parent = parent.parent as Node | undefined;
@@ -445,6 +489,7 @@ export class CallGraphBuilder {
 	private readonly staticImports = new Map<string, Set<string>>();
 	private readonly sinkRegistrations: SinkRegistration[] = [];
 	private readonly typeFallbacks: number[] = [];
+	private readonly computedKeyAccesses: ComputedKeyAccess[] = [];
 	private readonly assignedHandlers: Array<{
 		readonly container: number;
 		readonly sink: string;
@@ -491,6 +536,7 @@ export class CallGraphBuilder {
 		unresolved: 0,
 		resolvedThroughType: 0,
 		resolvedThroughFlow: 0,
+		resolvedThroughKeyType: 0,
 		objectMembersTyped: 0,
 		dispatchTargets: 0,
 	};
@@ -662,9 +708,20 @@ export class CallGraphBuilder {
 				if (isValuePosition(node)) this.addReference(context, node, "value");
 				break;
 			case SyntaxKind.ElementAccessExpression: {
-				const argument = (node as Node & { readonly argumentExpression: Node }).argumentExpression;
-				if (stringArgument(argument) !== undefined && isValuePosition(node)) {
-					this.addReference(context, argument, "value");
+				const access = node as Node & { readonly expression: Node; readonly argumentExpression: Node };
+				if (stringArgument(access.argumentExpression) !== undefined) {
+					if (isValuePosition(node)) this.addReference(context, access.argumentExpression, "value");
+					break;
+				}
+				const role = elementAccessRole(node);
+				if (role !== undefined) {
+					this.computedKeyAccesses.push({
+						container: context.container,
+						object: access.expression,
+						key: access.argumentExpression,
+						role,
+						line: this.lineOf(context.file, node),
+					});
 				}
 				break;
 			}
@@ -1933,6 +1990,7 @@ export class CallGraphBuilder {
 			});
 		}
 		this.resolveThroughTypes(resolved);
+		this.resolveComputedKeyAccesses();
 		this.propagateValues(resolved);
 		this.applyNameChecks(resolved);
 		for (const call of this.calls) this.applySinks(call, resolved, symbolsByReference);
@@ -2027,6 +2085,68 @@ export class CallGraphBuilder {
 			for (const id of added)
 				this.addEdge(reference.container, id, reference.role === "value" ? "reference" : "call");
 		});
+	}
+
+	/**
+	 * `object[key]` where the key's type is a string literal or a union of them (`syncIo[request.op]`) reaches the
+	 * member each literal names. A key of any other type, such as `string`, names no member the types can check.
+	 */
+	private resolveComputedKeyAccesses(): void {
+		const keyed: Array<{ readonly access: ComputedKeyAccess; readonly names: readonly string[] }> = [];
+		const keyTypes = this.typesAt(this.computedKeyAccesses.map((access) => access.key));
+		this.computedKeyAccesses.forEach((access, index) => {
+			const names = stringLiteralKeys(keyTypes[index]);
+			if (names !== undefined) keyed.push({ access, names });
+		});
+		const objectTypes = this.typesAt(keyed.map(({ access }) => access.object));
+		keyed.forEach(({ access, names }, index) => {
+			const objectType = objectTypes[index];
+			if (objectType === undefined) return;
+			const targets = new Set<number>();
+			const blocking = new Map<string, BlockingApi>();
+			const resolveMember = (type: TsType | undefined, name: string): boolean => {
+				let property: TsSymbol | undefined;
+				try {
+					property = type === undefined ? undefined : this.project.checker.getPropertyOfType(type, name);
+				} catch {
+					property = undefined;
+				}
+				if (property === undefined) return false;
+				const resolution = this.resolveSymbol(property, access.role);
+				for (const id of resolution.functions) targets.add(id);
+				if (resolution.blocking !== undefined) blocking.set(resolution.blocking.label, resolution.blocking);
+				return resolution.functions.length > 0 || resolution.blocking !== undefined;
+			};
+			const unresolved = names.filter((name) => !resolveMember(objectType, name));
+			if (unresolved.length > 0) {
+				const literalTypes = this.typesAt(this.objectLiteralValuesOf(access.object));
+				for (const name of unresolved) for (const type of literalTypes) resolveMember(type, name);
+			}
+			for (const api of blocking.values()) {
+				this.functions[access.container].blocking.push({ line: access.line, api });
+			}
+			if (targets.size === 0 && blocking.size === 0) return;
+			this.stats.resolvedThroughKeyType++;
+			const edge: EdgeKind = access.role === "value" ? "reference" : targets.size > 1 ? "dispatch" : "call";
+			for (const id of targets) this.addEdge(access.container, id, edge);
+		});
+	}
+
+	/**
+	 * The object literals a constant was initialized with. A member of a type with no declarations of its own, such as
+	 * a mapped type, is found on the literal that implements it.
+	 */
+	private objectLiteralValuesOf(object: Node): Node[] {
+		const symbol = this.symbolAt(this.resolvableNode(object));
+		if (symbol === undefined) return [];
+		const literals: Node[] = [];
+		for (const handle of this.aliased(symbol).declarations) {
+			const declaration = this.resolveHandle(handle) as (Node & { readonly initializer?: Node }) | undefined;
+			if (declaration?.kind !== SyntaxKind.VariableDeclaration || declaration.initializer === undefined) continue;
+			const value = unwrapExpression(declaration.initializer);
+			if (value.kind === SyntaxKind.ObjectLiteralExpression) literals.push(value);
+		}
+		return literals;
 	}
 
 	private resolveThroughTypes(resolved: Array<readonly number[]>): void {

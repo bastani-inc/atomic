@@ -29,7 +29,10 @@ callbacks passed or stored as values, interface and base-class dispatch (to ever
 literal checked against the interface), functions passed through parameters and stored in properties, methods and
 accessors installed with `Object.assign(X.prototype, …)` or `Object.defineProperty`/`defineProperties` (as members of
 the target's type and of their own `this` type), the exports of a `require()` call whatever its result is cast to,
-element access with a literal key, and dynamic `import()` of modules not already loaded at startup.
+element access with a literal key, or with a key whose type is a string literal or a union of them (`syncIo[request.op]`
+reaches every member the key can name, on the object's type or, for a type such as a mapped type that declares no
+members of its own, on the object literal the constant holds), and dynamic `import()` of modules not already loaded at
+startup.
 
 A constant that renames a class or function through a cast constructs or calls what it names, and a constant holding
 a factory's result holds the functions the factory returns.
@@ -88,7 +91,8 @@ An async call whose result is only chained with `.then()` or `.catch()`, as `wor
 detached work the way `void work()` is: the CLI starts its whole run that way, so rooting it would take the startup
 for interaction. Start such background work with `void` so the check sees it.
 
-The graph cannot see calls through `any`, through functions kept in collections, or through a callback that only
+The graph cannot see calls through `any`, through functions kept in collections or looked up with a key typed
+`string`, or through a callback that only
 reaches its caller through a structural type nobody declares. It treats an interface call as able to reach every
 implementation, and a parameter as able to hold every function any caller passes, so it can report a path that no
 real input takes. When that happens, show the path with `--explain` and fix the analysis or the policy, not the code.
