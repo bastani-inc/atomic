@@ -13,6 +13,7 @@ import { isStorageError } from "./storage/errors.js";
 import { readSessionRange, readSessionTail } from "./storage/session/session-resume.js";
 import { storeSnapshotIndex } from "./storage/session/snapshot-records.js";
 import type { SessionBranchSnapshotMetadata, SessionRecordHeader, SessionStore } from "./storage/session/types.js";
+import { timeStep } from "./timings.ts";
 import {
 	type BestWorktreeRestore,
 	isRecoverableRestoreFailure,
@@ -2637,9 +2638,11 @@ export async function openResumedSession(
 }> {
 	const opened =
 		cwd !== sessionManager.getCwd()
-			? await sessionManager.openSessionById(sessionManager.getSessionId(), cwd, sessionDirectory, {
-					history: "tail",
-				})
+			? await timeStep("reopen session", "resume", () =>
+					sessionManager.openSessionById(sessionManager.getSessionId(), cwd, sessionDirectory, {
+						history: "tail",
+					}),
+				)
 			: sessionManager;
 	// A session manager of an earlier Atomic version has none to hand over.
 	if (opened !== sessionManager && typeof sessionManager.handOverStartedSession === "function")

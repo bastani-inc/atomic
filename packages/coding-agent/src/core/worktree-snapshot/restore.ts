@@ -24,6 +24,7 @@ import { releaseLock } from "../lock-release.ts";
 import { lockHolderAsync, takeTakeoverMutexAsync } from "../lock-takeover.js";
 import { renameWithRetry } from "../rename-retry.ts";
 import { deferRestorePhase, noteRestoreFetch, timeRestorePhase } from "../resume/timings.ts";
+import { timeStep } from "../timings.ts";
 import {
 	locateCheckout,
 	RESTORED_TREE_FILE,
@@ -3160,7 +3161,7 @@ export async function verifyWorktree(
 	if (typeof dir !== "string" || dir.length === 0) throw new WorkspaceConfigError("sdk", "dir", "a directory path");
 	const settings = resolveWorktreeSnapshotSettings(options.settings, "sdk", "settings");
 	assertUsableSnapshotRecord(binding, isSnapshot(binding) ? binding : null);
-	const checkout = await locateCheckout(dir, options.signal);
+	const checkout = await timeStep("verify locate", "resume", () => locateCheckout(dir, options.signal));
 	if (checkout instanceof Error) throw checkout;
 	if (!(await hasObject({ cwd: checkout.root, signal: options.signal }, `${binding.tree}^{tree}`))) {
 		throw new WorkspaceDriftError({
@@ -3173,8 +3174,10 @@ export async function verifyWorktree(
 		});
 	}
 	const policy = await loadSnapshotPathPolicy(checkout.root);
-	const state = await withScratchDirectory((scratch) =>
-		writeWorkingTree(checkout, settings, policy, scratch, { signal: options.signal, seedTree: binding.tree }),
+	const state = await timeStep("verify tree", "resume", () =>
+		withScratchDirectory((scratch) =>
+			writeWorkingTree(checkout, settings, policy, scratch, { signal: options.signal, seedTree: binding.tree }),
+		),
 	);
 	if (checkout.head !== binding.head || state.tree !== binding.tree) {
 		throw new WorkspaceDriftError({
@@ -3186,10 +3189,10 @@ export async function verifyWorktree(
 			snapshotId: isSnapshot(binding) ? binding.id : null,
 		});
 	}
-	return {
+	return timeStep("verify env", "resume", async () => ({
 		remotes: (await readRepositoryConfig(checkout.root, options.signal)).remotes,
 		head: checkout.head,
 		tree: state.tree,
 		envHash: await computeEnvironmentHash(checkout.root),
-	};
+	}));
 }

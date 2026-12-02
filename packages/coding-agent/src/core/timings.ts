@@ -4,8 +4,14 @@
  */
 
 import { ENV_TIMING, getEnvValue } from "../config.js";
+import { isTimingTraced, traceTiming } from "./lifecycle-timings.ts";
 
 const ENABLED = getEnvValue(ENV_TIMING) === "1";
+
+/** Whether timings are taken: `ATOMIC_TIMING` prints them, and a startup trace keeps them, an engine child's included. */
+function active(): boolean {
+	return ENABLED || isTimingTraced();
+}
 
 interface TimingNamespace {
 	timings: Array<{ label: string; ms: number }>;
@@ -40,36 +46,39 @@ function ensureNamespace(namespace: TimingLabel): TimingNamespace {
 }
 
 export function resetTimings(namespace: TimingLabel = "main"): void {
-	if (!ENABLED) return;
+	if (!active()) return;
 	const now = Date.now();
 	timingNamespaces.set(namespace, { timings: [], lines: [], lastTime: now, resetTime: now });
 }
 
 export function time(label: string, namespace: TimingLabel = "main"): void {
-	if (!ENABLED) return;
+	if (!active()) return;
 	const now = Date.now();
 	const timingNamespace = ensureNamespace(namespace);
 	timingNamespace.timings.push({ label, ms: now - timingNamespace.lastTime });
+	traceTiming(namespace, label, now - timingNamespace.lastTime);
 	timingNamespace.lastTime = now;
 }
 
 export function startTimingSpan(label: string, namespace: TimingLabel = "main"): TimingSpan | null {
-	if (!ENABLED) return null;
+	if (!active()) return null;
 	return { label, start: Date.now(), namespace };
 }
 
 export function endTimingSpan(span: TimingSpan | null): void {
-	if (!ENABLED || !span) return;
+	if (!active() || !span) return;
 	const now = Date.now();
 	const timingNamespace = ensureNamespace(span.namespace);
 	timingNamespace.timings.push({ label: span.label, ms: now - span.start });
+	traceTiming(span.namespace, span.label, now - span.start);
 	timingNamespace.lastTime = now;
 }
 
 export function recordTiming(label: string, ms: number, namespace: TimingLabel = "main"): void {
-	if (!ENABLED) return;
+	if (!active()) return;
 	const timingNamespace = ensureNamespace(namespace);
 	timingNamespace.timings.push({ label, ms });
+	traceTiming(namespace, label, ms);
 }
 
 /** Records lines that are already formatted, such as where a resume's time went. */
@@ -79,7 +88,7 @@ export function recordTimingLines(lines: readonly string[], namespace: TimingLab
 }
 
 export function recordTimeSinceReset(label: string, namespace: TimingLabel = "main"): void {
-	if (!ENABLED) return;
+	if (!active()) return;
 	const timingNamespace = ensureNamespace(namespace);
 	timingNamespace.timings.push({ label, ms: Date.now() - timingNamespace.resetTime });
 }
@@ -100,5 +109,15 @@ export function printTimings(): void {
 	if (!ENABLED) return;
 	for (const [namespace, timingNamespace] of timingNamespaces) {
 		printTimingGroup(`Startup Timings: ${namespace}`, timingNamespace);
+	}
+}
+
+/** Runs `action`, timed as the step `label` of `namespace` when timing is enabled. */
+export async function timeStep<T>(label: string, namespace: TimingLabel, action: () => Promise<T>): Promise<T> {
+	const span = startTimingSpan(label, namespace);
+	try {
+		return await action();
+	} finally {
+		endTimingSpan(span);
 	}
 }

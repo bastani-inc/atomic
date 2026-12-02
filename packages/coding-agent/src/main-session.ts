@@ -50,6 +50,7 @@ import { MemorySessionStore } from "./core/storage/session/memory-session-store.
 import { describeSessionParentRepairs } from "./core/storage/session/parent-links.js";
 import { findMostRecentResumable } from "./core/storage/session/session-summary.js";
 import type { SessionStore } from "./core/storage/session/types.js";
+import { timeStep } from "./core/timings.ts";
 import type { ProjectTrustStore } from "./core/trust-manager.ts";
 import type { AppMode } from "./main-app-mode.ts";
 import { keepStartupDialogDraft, withEarlyInputHeldForStartupDialog } from "./main-early-input.ts";
@@ -304,8 +305,8 @@ async function forkSessionOrExit(
 ): Promise<SessionManager> {
 	await reserve?.(sessionId, store);
 	try {
-		const source = await SessionManager.open(store, sourceId);
-		return await source.forkTo(cwd, store, { id: sessionId });
+		const source = await timeStep("session read", "resume", () => SessionManager.open(store, sourceId));
+		return await timeStep("fork", "resume", () => source.forkTo(cwd, store, { id: sessionId }));
 	} catch (error) {
 		progress?.pause();
 		const message = error instanceof Error ? error.message : String(error);
@@ -322,7 +323,9 @@ async function openSessionOrExit(
 ): Promise<SessionManager> {
 	await reserve?.(sessionId, store);
 	try {
-		return await SessionManager.open(store, sessionId, undefined, { history: "tail" });
+		return await timeStep("session read", "resume", () =>
+			SessionManager.open(store, sessionId, undefined, { history: "tail" }),
+		);
 	} catch (error) {
 		progress?.pause();
 		const message = error instanceof Error ? error.message : String(error);
@@ -421,16 +424,18 @@ export async function createSessionManager(
 	reserve?: ReserveCliSession,
 ): Promise<SessionManager> {
 	validateImportFlags(parsed);
-	const store = probe
-		? await openProbedSessionStorage(cwd, probe.selection, probe.agentDir, parsed.session, probe.timeoutMs)
-		: await resolveSessionStore(cwd, {
-				sessionStore,
-				settings: settingsManager.getSettings(),
-				noSession: parsed.noSession,
-				sessionDir: parsed.sessionDir ?? sessionDir,
-				sessionStorePath: parsed.sessionStorePath,
-				sessionPrefix: parsed.sessionPrefix,
-			});
+	const store = await timeStep("store", "resume", () =>
+		probe
+			? openProbedSessionStorage(cwd, probe.selection, probe.agentDir, parsed.session, probe.timeoutMs)
+			: resolveSessionStore(cwd, {
+					sessionStore,
+					settings: settingsManager.getSettings(),
+					noSession: parsed.noSession,
+					sessionDir: parsed.sessionDir ?? sessionDir,
+					sessionStorePath: parsed.sessionStorePath,
+					sessionPrefix: parsed.sessionPrefix,
+				}),
+	);
 	try {
 		const manager = await createSessionManagerWithStore(parsed, cwd, settingsManager, store, progress, reserve);
 		if (store !== sessionStore) ownedSessionManagerStores.set(manager, store);
@@ -564,10 +569,14 @@ async function createSessionManagerWithStore(
 	}
 
 	if (parsed.continue) {
-		const recent = await findMostRecentResumable(store, { cwd: resolvePath(cwd) });
+		const recent = await timeStep("find recent", "resume", () =>
+			findMostRecentResumable(store, { cwd: resolvePath(cwd) }),
+		);
 		if (recent === undefined) return createProvisionalSession(store, cwd, undefined, reserve);
 		await reserve?.(recent.id, store);
-		return SessionManager.open(store, recent.id, undefined, { history: "tail" });
+		return timeStep("session read", "resume", () =>
+			SessionManager.open(store, recent.id, undefined, { history: "tail" }),
+		);
 	}
 
 	if (parsed.sessionId !== undefined) {
@@ -801,10 +810,12 @@ export async function openCliSession(
 	let releaseClaim: (() => Promise<void>) | undefined;
 	const reserveClaim: ReserveCliSession = async (sessionId, store) => {
 		if (store instanceof MemorySessionStore || reservedId === sessionId) return;
-		const release = await acquireLiveSessionClaim(sessionId, {
-			agentDir: options.agentDir,
-			hostPid: options.hostClaimPid,
-		});
+		const release = await timeStep("claim", "resume", () =>
+			acquireLiveSessionClaim(sessionId, {
+				agentDir: options.agentDir,
+				hostPid: options.hostClaimPid,
+			}),
+		);
 		await releaseClaim?.();
 		releaseClaim = release;
 		reservedId = sessionId;
@@ -839,21 +850,23 @@ export async function openCliSession(
 		if (owned) await closeStoreAfter(sessionManager.getSessionStore(), failure);
 	};
 	const choose = options.chooseDirtyCheckout;
-	const prepared = await prepareSessionResume(sessionManager, {
-		...sessionResumeOptions("cli", cwd, options.agentDir, settingsManager, options.trusted, options.interactive),
-		chooseDirtyCheckout:
-			choose &&
-			(async (prompt) => {
-				progress?.pause();
-				const choice = await choose(prompt);
-				if (choice !== "cancel") progress?.phase("Preparing saved checkout");
-				return choice;
-			}),
-		io: options.io,
-		trustDecidedLater: options.trustDecidedLater,
-		blueprints: resuming || parsed.fork !== undefined ? options.blueprints : "skip",
-		onProgress: options.progress?.phase,
-	})
+	const prepared = await timeStep("prepare", "resume", () =>
+		prepareSessionResume(sessionManager, {
+			...sessionResumeOptions("cli", cwd, options.agentDir, settingsManager, options.trusted, options.interactive),
+			chooseDirtyCheckout:
+				choose &&
+				(async (prompt) => {
+					progress?.pause();
+					const choice = await choose(prompt);
+					if (choice !== "cancel") progress?.phase("Preparing saved checkout");
+					return choice;
+				}),
+			io: options.io,
+			trustDecidedLater: options.trustDecidedLater,
+			blueprints: resuming || parsed.fork !== undefined ? options.blueprints : "skip",
+			onProgress: options.progress?.phase,
+		}),
+	)
 		.catch(async (error: unknown) => {
 			await release(error);
 			throw error;
