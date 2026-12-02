@@ -48,10 +48,11 @@ export class CheckoutComparisons {
 		for (const [root, snapshot] of checkouts) void this.needsRestore(snapshot, root);
 	}
 
-	/** Stops the comparisons still running and waits until every one has ended. */
+	/** Stops the comparisons still running and waits until every one has ended. A checkout read later is compared anew. */
 	async settle(): Promise<void> {
 		this.stopping.abort();
 		await Promise.allSettled(this.verdicts.values());
+		this.stopping = new AbortController();
 	}
 
 	/**
@@ -62,17 +63,18 @@ export class CheckoutComparisons {
 		await this.settle();
 		const kept = comparisonKey(snapshot, root);
 		for (const key of this.verdicts.keys()) if (key !== kept) this.verdicts.delete(key);
-		this.stopping = new AbortController();
 	}
 
 	private async bounded<T>(task: () => Promise<T>): Promise<T> {
+		// A comparison that ends hands its slot to the next one waiting, so one started meanwhile cannot take it too.
 		if (this.running >= this.limit) await new Promise<void>((resume) => this.waiting.push(resume));
-		this.running++;
+		else this.running++;
 		try {
 			return await task();
 		} finally {
-			this.running--;
-			this.waiting.shift()?.();
+			const next = this.waiting.shift();
+			if (next) next();
+			else this.running--;
 		}
 	}
 }

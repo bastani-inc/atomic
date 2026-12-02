@@ -506,8 +506,9 @@ async function prepareResume(
 	const match = await latestSessionSnapshotAsync(sessionManager, await latestRestoreTargets(sessionManager));
 	// The checkout the session works in is compared first, and the others at the same time: each is read below where it
 	// decides something.
+	const others = [...recorded].filter(([root]) => root !== match?.root);
 	comparisons.start(
-		[...(match === undefined ? [] : [[match.root, match.snapshot] as const]), ...recorded].filter(
+		[...(match === undefined ? [] : [[match.root, match.snapshot] as const]), ...others].filter(
 			([root]) => !options.keepInPlace?.has(root),
 		),
 	);
