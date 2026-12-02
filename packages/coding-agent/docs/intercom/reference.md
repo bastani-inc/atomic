@@ -189,7 +189,7 @@ Create `~/.atomic/agent/intercom/config.json` (or under `ATOMIC_CODING_AGENT_DIR
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `brokerStartupTimeoutMs` | `30000` | Integer >= `1000`. Milliseconds a spawn attempt waits for a newly started broker to answer on its socket. A session also waits this long (at least 5 seconds) for the broker to report its routing state before registering, because a broker that has just started can take seconds to answer on a busy machine. |
+| `brokerStartupTimeoutMs` | `30000` | Integer >= `1000`. Milliseconds a spawn attempt waits for a newly started broker to answer on its socket. A session also waits this long for the broker to report its routing state (at least 5 seconds) and to accept its registration (at least 10 seconds), because a broker that has just started can take seconds to answer on a busy machine. |
 | `confirmSend` | `false` | Boolean. Show a confirmation dialog before single or broadcast non-reply sends in interactive sessions with UI. |
 | `maxPendingAsks` | `6` | Integer >= `1`. Maximum concurrent blocking reply waits per session (shared by `intercom` `ask` and `contact_supervisor`); further asks still send and deliver replies as messages. |
 | `replyHint` | `true` | Boolean. Include the `intercom({ action: "reply", ... })` hint in incoming messages. |

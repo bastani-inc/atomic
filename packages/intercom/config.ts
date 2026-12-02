@@ -14,7 +14,7 @@ export interface IntercomConfig {
 
   /**
    * How long a spawn attempt waits for a new broker to answer on its socket, in milliseconds; also how long a session
-   * waits for a broker's routing state before registering (#6980), never less than 5 s.
+   * waits for a broker's routing state (never less than 5 s) and its registration (never less than 10 s) (#6980).
    */
   brokerStartupTimeoutMs: number;
 

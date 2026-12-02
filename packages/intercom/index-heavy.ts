@@ -49,6 +49,7 @@ import { appendFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+	BROKER_CONNECT_TIMEOUT_MS,
 	type EndedChildWakeNotice,
 	EndedQueueMemory,
 	type LostEndedQueuedMessage,
@@ -1392,6 +1393,8 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     const nextReconnectPromise = (async () => {
       let connectFailed = false;
       await ownershipRecorded.promise;
+      // The registration's wait below follows the loaded `brokerStartupTimeoutMs`.
+      await configReady;
       let retiringRetries = 0;
       let retiringDeadline: number | undefined;
       try {
@@ -1408,7 +1411,11 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
 			acknowledgesReceipt: true,
 			takesIdHandoff: true,
 			...(idHandoff === undefined ? {} : { idHandoff }),
-			connectTimeoutMs: testOverrides.connectTimeoutMs?.(sessionIdAtStart),
+			// #6980: a broker that has just answered its routing state may still be starting, and on a loaded machine take longer
+			// than a registration's 10 s to answer it: the registration gets as long as a start, as the routing check does.
+			connectTimeoutMs:
+				testOverrides.connectTimeoutMs?.(sessionIdAtStart) ??
+				Math.max(BROKER_CONNECT_TIMEOUT_MS, config.brokerStartupTimeoutMs),
 			reach: currentReachPolicy,
 			// #5999: what a lost broker kept for subagents that ended is known to the next connection.
 			endedQueue: endedQueueMemory,

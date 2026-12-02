@@ -7,46 +7,47 @@ import { afterEach, beforeEach, test, vi } from "vitest";
 import { createEventBus } from "../../packages/coding-agent/src/core/event-bus.js";
 import { queryBrokerRouting } from "../../packages/intercom/broker/broker-routing.js";
 import { IntercomClient } from "../../packages/intercom/broker/client.js";
-import { createMessageReader, writeMessage } from "../../packages/intercom/broker/framing.js";
+import { createMessageReader, type JsonWireValue, writeMessage } from "../../packages/intercom/broker/framing.js";
 import { getAgentDir, getBrokerSocketPath, getIntercomDirPath } from "../../packages/intercom/broker/paths.js";
 import { spawnBrokerIfNeeded } from "../../packages/intercom/broker/spawn.js";
 import intercomHeavy from "../../packages/intercom/index-heavy.js";
+import { IntercomBrokerTimeoutError } from "../../packages/intercom/recoverable-disconnect.js";
 import { requestSupervisorAuthorization } from "../../packages/subagents/src/intercom/supervisor-authorization.js";
 
 /**
- * #6980: on a loaded host a broker accepts connections while it is still starting, and answers its routing state late.
- * The first subagent launch connects the session, so the launch waits for that answer as long as a start may take.
+ * #6980: on a loaded host a broker accepts connections while it is still starting, and answers its routing state and
+ * then the session's registration late. The first subagent launch connects the session, so the launch waits for each
+ * answer as long as a start may take.
  */
 
 vi.mock("../../packages/intercom/broker/spawn.js", () => ({ spawnBrokerIfNeeded: vi.fn(), upgradeBroker: vi.fn() }));
 
 /** Later than the 5 s a routing answer was given before #6980, and well within the default 30 s start-up budget. */
 const STARTING_BROKER_ANSWER_MS = 8_000;
-/** A `brokerStartupTimeoutMs` unlike both 5 s and the 30 s default, so the bound it sets is the config's. */
+/** Later than the 10 s a registration answer was given before #6980, and well within the default 30 s budget. */
+const STARTING_BROKER_REGISTRATION_MS = 18_000;
+/** A `brokerStartupTimeoutMs` above both 5 s and 10 s and unlike the 30 s default, so the bound it sets is the config's. */
 const CONFIGURED_STARTUP_TIMEOUT_MS = 12_000;
 const AUTHORIZATION = { capability: "capability-1", supervisorSessionId: "supervisor-1", childName: "worker" };
 
+/** A broker frame this fake answers: when held, each one waits for `answer` of its kind. */
+type Answered = "broker_status" | "register";
+
 interface FakeBroker {
-	statusRequests: number;
-	/** Settles once a status request has arrived. */
-	readonly statusRequested: Promise<void>;
-	/** Answers every status request received so far, and every later one at once. */
-	answer(): void;
+	readonly requests: Record<Answered, number>;
+	/** Settles once a request of the kind has arrived. */
+	requested(kind: Answered): Promise<void>;
+	/** Answers every request of the kind received so far, and every later one at once. */
+	answer(kind: Answered): void;
 }
 
 const agentDir = getAgentDir();
 const configPath = join(getIntercomDirPath(agentDir), "config.json");
 const cleanups: Array<() => Promise<void> | void> = [];
-let registrations = 0;
 
 beforeEach(() => {
 	mkdirSync(getIntercomDirPath(agentDir), { recursive: true, mode: 0o700 });
-	registrations = 0;
 	vi.mocked(spawnBrokerIfNeeded).mockReset().mockResolvedValue(undefined);
-	vi.spyOn(IntercomClient.prototype, "connect").mockImplementation(async () => {
-		registrations += 1;
-	});
-	vi.spyOn(IntercomClient.prototype, "disconnect").mockResolvedValue();
 	vi.spyOn(IntercomClient.prototype, "authorizeSupervisorChild").mockImplementation(async (childName: string) => ({
 		...AUTHORIZATION,
 		childName,
@@ -61,17 +62,37 @@ afterEach(async () => {
 	rmSync(configPath, { force: true });
 });
 
-async function startFakeBroker(): Promise<FakeBroker> {
+function reply(kind: Answered, message: { [key: string]: JsonWireValue }): { [key: string]: JsonWireValue } {
+	if (kind === "broker_status") {
+		return {
+			type: "broker_status",
+			requestId: message.requestId ?? null,
+			report: { pid: 1, sessions: 0, multiNode: { status: "off" }, protocol: { min: 1, max: 4 } },
+		};
+	}
+	return {
+		type: "registered",
+		sessionId: "registered-session",
+		multiNodeRouting: "off",
+		protocol: { min: 1, max: 4 },
+	};
+}
+
+/** A broker on this agent directory's socket that holds the kinds of request in `held` until the test answers them. */
+async function startFakeBroker(held: readonly Answered[]): Promise<FakeBroker> {
 	const sockets = new Set<net.Socket>();
-	const waiting: Array<() => void> = [];
-	const requested = Promise.withResolvers<void>();
-	let answering = false;
+	const waiting: Record<Answered, Array<() => void>> = { broker_status: [], register: [] };
+	const arrived: Record<Answered, PromiseWithResolvers<void>> = {
+		broker_status: Promise.withResolvers<void>(),
+		register: Promise.withResolvers<void>(),
+	};
+	const holding = new Set<Answered>(held);
 	const broker: FakeBroker = {
-		statusRequests: 0,
-		statusRequested: requested.promise,
-		answer() {
-			answering = true;
-			for (const reply of waiting.splice(0)) reply();
+		requests: { broker_status: 0, register: 0 },
+		requested: (kind) => arrived[kind].promise,
+		answer(kind) {
+			holding.delete(kind);
+			for (const send of waiting[kind].splice(0)) send();
 		},
 	};
 	const server = net.createServer((socket) => {
@@ -83,18 +104,18 @@ async function startFakeBroker(): Promise<FakeBroker> {
 			createMessageReader(
 				(message) => {
 					if (typeof message !== "object" || message === null || Array.isArray(message)) return;
-					if (message.type !== "broker_status") return;
-					broker.statusRequests += 1;
-					const requestId = message.requestId;
-					const reply = () =>
-						writeMessage(socket, {
-							type: "broker_status",
-							requestId,
-							report: { pid: 1, sessions: 0, multiNode: { status: "off" }, protocol: { min: 1, max: 4 } },
-						});
-					if (answering) reply();
-					else waiting.push(reply);
-					requested.resolve();
+					const kind: Answered | undefined =
+						message.type === "broker_status"
+							? "broker_status"
+							: message.type === "register" || message.type === "register_verified"
+								? "register"
+								: undefined;
+					if (kind === undefined) return;
+					broker.requests[kind] += 1;
+					const send = () => writeMessage(socket, reply(kind, message));
+					if (holding.has(kind)) waiting[kind].push(send);
+					else send();
+					arrived[kind].resolve();
 				},
 				() => {},
 			),
@@ -170,42 +191,67 @@ async function untilSettled(outcome: () => Outcome): Promise<Outcome> {
 	return outcome();
 }
 
-function routingTimeout(outcome: Outcome) {
+function failure(outcome: Outcome): unknown {
 	assert.ok(outcome.settled && "error" in outcome, `expected a failure, got ${JSON.stringify(outcome)}`);
-	assert.ok(isIntercomRoutingTimeoutError(outcome.error), String(outcome.error));
 	return outcome.error;
 }
 
+function routingTimeout(outcome: Outcome) {
+	const error = failure(outcome);
+	assert.ok(isIntercomRoutingTimeoutError(error), String(error));
+	return error;
+}
+
+/** Moves the clock to just before `boundMs` after the held request, checks the launch still waits, then to the bound. */
+async function passBound(launch: () => Outcome, boundMs: number): Promise<Outcome> {
+	await vi.advanceTimersByTimeAsync(boundMs - 1);
+	await realTurn();
+	assert.deepEqual(launch(), { settled: false });
+	await vi.advanceTimersByTimeAsync(1);
+	return untilSettled(launch);
+}
+
 test("the first subagent launch waits for a starting broker that answers its routing state after 5 s (#6980)", async () => {
-	const broker = await startFakeBroker();
+	const broker = await startFakeBroker(["broker_status"]);
 	const session = await startSession();
 
 	const launch = track(session.launchSubagent("worker"));
-	await broker.statusRequested;
+	await broker.requested("broker_status");
 	await vi.advanceTimersByTimeAsync(STARTING_BROKER_ANSWER_MS);
 	await realTurn();
 	assert.deepEqual(launch(), { settled: false });
-	broker.answer();
+	broker.answer("broker_status");
 
 	assert.deepEqual(await untilSettled(launch), { settled: true, value: AUTHORIZATION });
-	assert.equal(broker.statusRequests, 1);
-	assert.equal(registrations, 1);
+	assert.deepEqual(broker.requests, { broker_status: 1, register: 1 });
+	assert.equal(vi.mocked(spawnBrokerIfNeeded).mock.calls.length, 1);
+});
+
+test("the first subagent launch waits for a broker still busy starting for more than 10 s after its routing answer (#6980)", async () => {
+	const broker = await startFakeBroker(["register"]);
+	const session = await startSession();
+
+	const launch = track(session.launchSubagent("worker"));
+	await broker.requested("register");
+	await vi.advanceTimersByTimeAsync(STARTING_BROKER_REGISTRATION_MS);
+	await realTurn();
+	assert.deepEqual(launch(), { settled: false });
+	broker.answer("register");
+
+	assert.deepEqual(await untilSettled(launch), { settled: true, value: AUTHORIZATION });
+	assert.deepEqual(broker.requests, { broker_status: 1, register: 1 });
 	assert.equal(vi.mocked(spawnBrokerIfNeeded).mock.calls.length, 1);
 });
 
 test("a broker that never answers its routing state fails the launch with broker-routing-timeout at the configured start-up bound (#6980)", async () => {
 	writeFileSync(configPath, JSON.stringify({ brokerStartupTimeoutMs: CONFIGURED_STARTUP_TIMEOUT_MS }));
-	const broker = await startFakeBroker();
+	const broker = await startFakeBroker(["broker_status"]);
 	const session = await startSession();
 
 	const launch = track(session.launchSubagent("worker"));
-	await broker.statusRequested;
-	await vi.advanceTimersByTimeAsync(CONFIGURED_STARTUP_TIMEOUT_MS - 1);
-	await realTurn();
-	assert.deepEqual(launch(), { settled: false });
-	await vi.advanceTimersByTimeAsync(1);
+	await broker.requested("broker_status");
 
-	const error = routingTimeout(await untilSettled(launch));
+	const error = routingTimeout(await passBound(launch, CONFIGURED_STARTUP_TIMEOUT_MS));
 	assert.equal(error.code, "broker-routing-timeout");
 	assert.equal(error.phase, "broker_status");
 	assert.equal(error.timeoutMs, CONFIGURED_STARTUP_TIMEOUT_MS);
@@ -214,31 +260,45 @@ test("a broker that never answers its routing state fails the launch with broker
 		"The Intercom broker did not report its routing state within 12000 ms (broker_status), so this session cannot tell " +
 			"whether it routes across machines (broker-routing-timeout). Run `atomic intercom restart` to replace the broker, then retry.",
 	);
-	assert.equal(broker.statusRequests, 1);
-	assert.equal(registrations, 0);
+	assert.deepEqual(broker.requests, { broker_status: 1, register: 0 });
 	assert.equal(vi.mocked(spawnBrokerIfNeeded).mock.calls.length, 1);
 });
 
-test("a ready broker answers the launch's routing check at once, with one request (#6980)", async () => {
-	const broker = await startFakeBroker();
-	broker.answer();
+test.each([
+	{ brokerStartupTimeoutMs: CONFIGURED_STARTUP_TIMEOUT_MS, boundMs: CONFIGURED_STARTUP_TIMEOUT_MS },
+	{ brokerStartupTimeoutMs: 1_000, boundMs: 10_000 },
+])(
+	"a broker that never answers the registration fails the launch with the connection timeout at $boundMs ms for a $brokerStartupTimeoutMs ms start-up budget (#6980)",
+	async ({ brokerStartupTimeoutMs, boundMs }) => {
+		writeFileSync(configPath, JSON.stringify({ brokerStartupTimeoutMs }));
+		const broker = await startFakeBroker(["register"]);
+		const session = await startSession();
+
+		const launch = track(session.launchSubagent("worker"));
+		await broker.requested("register");
+
+		const error = failure(await passBound(launch, boundMs));
+		assert.ok(error instanceof IntercomBrokerTimeoutError, String(error));
+		assert.equal(error.message, "Connection timeout");
+		assert.deepEqual(broker.requests, { broker_status: 1, register: 1 });
+		assert.equal(vi.mocked(spawnBrokerIfNeeded).mock.calls.length, 1);
+	},
+);
+
+test("a ready broker answers the launch's routing check and registration at once, one request each (#6980)", async () => {
+	const broker = await startFakeBroker([]);
 	const session = await startSession();
 
 	assert.deepEqual(await session.launchSubagent("worker"), AUTHORIZATION);
-	assert.equal(broker.statusRequests, 1);
-	assert.equal(registrations, 1);
+	assert.deepEqual(broker.requests, { broker_status: 1, register: 1 });
 	assert.equal(vi.mocked(spawnBrokerIfNeeded).mock.calls.length, 1);
 });
 
 test("a start-up budget below 5 s still gives the routing answer a control request's 5 s (#6980)", async () => {
-	const broker = await startFakeBroker();
+	const broker = await startFakeBroker(["broker_status"]);
 
 	const query = track(queryBrokerRouting(agentDir, 1_000));
-	await broker.statusRequested;
-	await vi.advanceTimersByTimeAsync(4_999);
-	await realTurn();
-	assert.deepEqual(query(), { settled: false });
-	await vi.advanceTimersByTimeAsync(1);
+	await broker.requested("broker_status");
 
-	assert.equal(routingTimeout(await untilSettled(query)).timeoutMs, 5_000);
+	assert.equal(routingTimeout(await passBound(query, 5_000)).timeoutMs, 5_000);
 });
