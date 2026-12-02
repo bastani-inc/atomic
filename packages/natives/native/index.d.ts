@@ -857,6 +857,9 @@ export interface OwnerSnapshot {
   cursor: Cursor
 }
 
+/** Where this module's panic messages go. */
+export type PanicOutput = 'stderr' | 'buffer'
+
 /**
  * How much input waits unread on this process's standard input: bytes on Unix, input events for a Windows console.
  * `null` where the OS cannot say without waiting: for a Windows pipe, whose peek waits behind a read already pending
@@ -982,6 +985,14 @@ export interface SearchResult {
   error?: string
 }
 
+/**
+ * Sends the messages this module's panic hook prints to standard error or to the buffer `takePanicMessages()` drains,
+ * from now on. Messages already buffered stay there until taken. A panic on a JavaScript thread, which aborts the
+ * process unless napi-rs catches it, prints in either mode, after the buffered messages. Until the first call, Rust's
+ * own panic hook prints them.
+ */
+export declare function setPanicOutput(mode: PanicOutput): void
+
 export interface SettlementReceipt {
   taskId: string
   cursor: Cursor
@@ -1013,6 +1024,13 @@ export interface SubscriptionDrain {
   events: Array<NativeEvent>
   failed: boolean
 }
+
+/**
+ * Removes and returns the buffered panic messages, oldest first. When messages were dropped since the last call, the
+ * first line says how many: the buffer keeps the 64 most recent, each cut to 16 KiB. A message ends with a backtrace
+ * when `RUST_LIB_BACKTRACE` or `RUST_BACKTRACE` asks for one.
+ */
+export declare function takePanicMessages(): Array<string>
 
 export type TaskEvent =
   | { kind: 'task-admitted'; task: TaskRecord }
