@@ -36,13 +36,7 @@ import { basename, dirname, isAbsolute, join, normalize, parse, posix, relative,
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { memoizeAsync } from "../../utils/memoize-async.js";
-import {
-	creationTimeStays,
-	fileGenerationOf,
-	learnCreationTime,
-	learnCreationTimeSync,
-	legacyFileGenerationOf,
-} from "./creation-time.js";
+import { fileGenerationOf, learnCreationTime, learnCreationTimeSync, legacyFileGenerationOf } from "./creation-time.js";
 import type { SqliteDatabase } from "./database.js";
 import type { StorageInputSelection, StorageSettingsSelection } from "./selection.js";
 
@@ -1652,16 +1646,15 @@ function* ensureOwnerIdSteps(path: string): StorageSteps<string | undefined> {
 }
 
 /**
- * The directory's device and inode, with its creation time where creation times stay put (see `creation-time.ts`): a
- * rename keeps them, while a copy, or a new directory given a deleted one's inode, does not. Undefined where it cannot
- * tell those apart: on a file system without inodes, or one that reuses inodes and reports no creation time.
+ * The directory's device, inode and creation time: a rename keeps them, while a copy, or a new directory given a
+ * deleted one's inode, does not. Undefined without an inode or a creation time, where those cannot be told apart. On
+ * macOS a backup tool that sets a directory's modified time earlier moves its creation time too (see
+ * `creation-time.ts`); such a directory then no longer has its ID, and is found by the search as before, which gives
+ * it a new one.
  */
 function* directoryStampSteps(path: string): StorageSteps<string | undefined> {
 	const stat = yield* statIfReachableSteps(path);
-	if (stat === undefined || stat.ino === 0n) return undefined;
-	yield* io("learnCreationTime", dirname(path));
-	// Where creation times stay put, one is needed to tell a copy from a deleted directory whose inode it reuses.
-	return creationTimeStays(stat.dev) && stat.birthtimeNs <= 0n ? undefined : fileGenerationOf(stat);
+	return stat === undefined || stat.ino === 0n || stat.birthtimeNs <= 0n ? undefined : legacyFileGenerationOf(stat);
 }
 
 interface OwnersIndexEntry {
