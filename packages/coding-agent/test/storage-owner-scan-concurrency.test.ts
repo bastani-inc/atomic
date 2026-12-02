@@ -410,3 +410,31 @@ test("reads a decision file whose stat failed for a reason other than its absenc
 		parentStore,
 	);
 });
+
+test("leaves a parent's store to a sibling agent directory whose type the directory listing does not report (#6975)", async () => {
+	const ownStore = "<copy>/parent/agent/workflows/journal.sqlite";
+	/** A parent store, a new agent directory, and a sibling an earlier agent used: the store is the sibling's. */
+	const buildParentOfUsedSibling = (copy: string) => {
+		const parent = join(copy, "parent");
+		mkdirSync(join(parent, "workflows"), { recursive: true });
+		writeFileSync(join(parent, "workflows", "journal.sqlite"), "");
+		mkdirSync(join(parent, "agent"));
+		mkdirSync(join(parent, "earlier-agent"));
+		writeFileSync(join(parent, "earlier-agent", "trust.json"), "{}\n");
+		return join(parent, "agent");
+	};
+	fileSystem.untypedListings = true;
+	const blocking = join(root, "blocking");
+	assert.equal(
+		outcomeOf(blocking, () => defaultSessionDatabasePath(buildParentOfUsedSibling(blocking), {})),
+		ownStore,
+	);
+
+	resetStorageHomeCacheForTests();
+	const nonBlocking = join(root, "non-blocking");
+	const nonBlockingAgent = buildParentOfUsedSibling(nonBlocking);
+	assert.equal(
+		(await defaultSessionDatabasePathAsync(nonBlockingAgent, {})).replaceAll(nonBlocking, "<copy>"),
+		ownStore,
+	);
+});

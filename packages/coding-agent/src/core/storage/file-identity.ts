@@ -1142,7 +1142,10 @@ function* canClaimParentStoreSteps(
 				continue;
 			}
 			const siblingPath = join(parent, name);
-			if (!(entry.directory || (entry.symbolicLink && (yield* io("isDirectory", siblingPath))))) continue;
+			// A link, or an entry of a type the file system did not report, is a directory only if following it says so.
+			const directory =
+				entry.directory || ((entry.symbolicLink || !entry.file) && (yield* io("isDirectory", siblingPath)));
+			if (!directory) continue;
 			if (yield* sameDirectorySteps(siblingPath, agentPath)) continue;
 			const siblingDecision = yield* readStorageHomeDecisionSteps(storageHomeDecisionFile(siblingPath));
 			if (siblingDecision !== undefined && siblingDecision.parentOwner === undefined) continue;
