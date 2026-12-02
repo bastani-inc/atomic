@@ -17,8 +17,14 @@ import { makeTempDirectory, removeTempDirectory, spawnSyncCollect } from "../hel
 /** Structural cost: making, attaching and detaching a disk image takes seconds. */
 const VOLUME_TEST_TIMEOUT_MS = 120_000;
 
+let home: string | undefined;
+
 beforeEach(() => {
 	resetStorageHomeCacheForTests();
+	// An agent directory that becomes the owner of its parent's store records where it is under the home directory.
+	home = makeTempDirectory("storage-volume-home-");
+	vi.stubEnv("HOME", home);
+	vi.stubEnv("USERPROFILE", home);
 	for (const name of [
 		"ATOMIC_STORAGE",
 		"ATOMIC_SESSIONS_STORAGE",
@@ -32,6 +38,8 @@ beforeEach(() => {
 
 afterEach(() => {
 	vi.unstubAllEnvs();
+	if (home !== undefined) removeTempDirectory(home);
+	home = undefined;
 });
 
 function hdiutil(...args: string[]): void {
