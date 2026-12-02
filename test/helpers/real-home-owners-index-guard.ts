@@ -11,10 +11,11 @@ import {
 	recordViolations,
 } from "./real-home-storage-guard.js";
 
-const OWNERS_INDEX = join(".atomic", "agent", "storage-owners");
+/** The owners index, and when Atomic last warned about a claim, both in the default agent directory. */
+const PROTECTED = [join(".atomic", "agent", "storage-owners"), join(".atomic", "agent", "storage-notices")] as const;
 
 const REMEDY =
-	"Atomic records the agent directory that owns a parent directory's store in the owners index under the home directory; a test whose agent directory becomes such an owner must point HOME and USERPROFILE at a temporary directory";
+	"Atomic records the agent directory that owns a parent directory's store, and when it last warned about a claim, under the home directory; a test whose agent directory becomes such an owner, or that stops the search for one, must point HOME and USERPROFILE at a temporary directory";
 
 /** A test wrote to the owners index of the user's own Atomic installation under the real home directory. */
 export class RealHomeOwnersIndexWriteError extends RealHomeAccessError {
@@ -34,9 +35,9 @@ export interface RealHomeOwnersIndexGuard extends RealHomeViolationCheck {
 	readonly directories: readonly string[];
 }
 
-/** The owners index Atomic would write under every home directory it could resolve for this process. */
+/** The owners index and notices Atomic would write under every home directory it could resolve for this process. */
 export function realHomeOwnersIndexDirectories(env: NodeJS.ProcessEnv = process.env): string[] {
-	return [...new Set(realHomeDirectories(env).map((home) => join(home, OWNERS_INDEX)))];
+	return [...new Set(realHomeDirectories(env).flatMap((home) => PROTECTED.map((directory) => join(home, directory))))];
 }
 
 /** The protected directory a path is in or names, with symlinks and Windows short names resolved on both sides. */
@@ -48,7 +49,7 @@ export function protectedOwnersIndexOf(
 	const path = target instanceof URL ? fileURLToPath(target) : target.toString();
 	const comparable = (value: string) => (foldsCase(platform) ? value.toLowerCase() : value);
 	// Every other write pays one string comparison.
-	if (!comparable(path).includes("storage-owners")) return undefined;
+	if (!comparable(path).includes("storage-owners") && !comparable(path).includes("storage-notices")) return undefined;
 	const canonical = comparable(canonicalPath(path));
 	return directories.find((directory) => {
 		const root = comparable(canonicalPath(directory));

@@ -64,6 +64,13 @@ const OWNER_ID_FILE = ".atomic-storage-owner-id";
 const OWNERS_INDEX_DIR = "storage-owners";
 const OWNER_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ADOPTION_NOTICE_SUFFIX = ".notified";
+/**
+ * When Atomic last warned that a search for a claim's owner stopped at the cap: one file per claim, in the default
+ * agent directory every profile of a user shares, so the warning is shown once a day whichever profile starts.
+ */
+const SEARCH_NOTICES_DIR = "storage-notices";
+/** How long a lookup trusts a record that the search for a claim's owner stopped at the cap, and how long a warning about it stays shown: a day. */
+const SEARCH_STOP_TTL_MS = 86_400_000;
 const CLI_SELECTION = Symbol.for("@bastani/atomic/storage/cli-selection");
 const STORAGE_ENV_NAMES = ["ATOMIC_STORAGE", "ATOMIC_SESSIONS_STORAGE", "ATOMIC_WORKFLOWS_JOURNAL"] as const;
 const ATOMIC_SETTING_KEYS: ReadonlySet<string> = new Set([
@@ -86,6 +93,7 @@ const AGENT_DIR_STATE_ENTRIES: ReadonlySet<string> = new Set([
 	HOME_DECISION_FILE,
 	OWNER_ID_FILE,
 	OWNERS_INDEX_DIR,
+	SEARCH_NOTICES_DIR,
 	"open-sessions",
 	"extensions",
 	"skills",
@@ -1536,7 +1544,71 @@ interface StorageOwner {
 	 * identity, a lookup that does not find the owner at its recorded path does not look through it again, unless the
 	 * caller would itself be a candidate.
 	 */
-	readonly ownerMissing?: { readonly parent: string; readonly claimBirthtimeNs?: string };
+	readonly ownerMissing?: { readonly parent: string; readonly claim?: string; readonly claimBirthtimeNs?: string };
+	/**
+	 * Recorded in a parent claim when the search for its owner stopped at the cap: the identity of the claim's directory,
+	 * the digest of the claim it was made for (`claimDigest`) and when. For a day, a lookup that does not find the owner
+	 * at its recorded path does not search again, unless the claim or the directory changed.
+	 */
+	readonly searchStopped?: {
+		readonly parent: string;
+		readonly claim: string;
+		readonly at: number;
+		readonly claimBirthtimeNs?: string;
+	};
+}
+
+/** When a claim was created, as the record a lookup replaced it with keeps it. */
+function recordedClaimBirthtimeNs(owner: StorageOwner): string | undefined {
+	return owner.ownerMissing?.claimBirthtimeNs ?? owner.searchStopped?.claimBirthtimeNs;
+}
+
+/** When the claim at `file` was created: as its records keep it, else as the file says, if it says. */
+function* claimCreationSteps(owner: StorageOwner, file: string): StorageSteps<{ readonly claimBirthtimeNs?: string }> {
+	const created = recordedClaimBirthtimeNs(owner) ?? (yield* statIfReachableSteps(file))?.birthtimeNs;
+	return created ? { claimBirthtimeNs: String(created) } : {};
+}
+
+/** A digest of what a claim says about its owner: its contents without the records lookups add to it. */
+function claimDigest(contents: string): string {
+	const said = Object.entries(JSON.parse(contents) as Record<string, unknown>).filter(
+		([key]) => key !== "ownerMissing" && key !== "searchStopped",
+	);
+	return createHash("sha256")
+		.update(JSON.stringify(Object.fromEntries(said)))
+		.digest("hex")
+		.slice(0, 32);
+}
+
+/** Whether a record that no entry of a claim's directory is its owner was made for this claim and this directory. */
+function ownerMissingHolds(
+	recordedClaim: string | undefined,
+	recordedParent: string,
+	claim: string,
+	parent: string,
+): boolean {
+	return recordedClaim === claim && recordedParent === parent;
+}
+
+/**
+ * Whether a record that the search for a claim's owner stopped still holds: made for this claim and directory, at most
+ * `ttlMs` ago.
+ */
+function searchStopHolds(
+	recordedClaim: string,
+	recordedParent: string,
+	recordedAt: number,
+	claim: string,
+	parent: string,
+	now: number,
+	ttlMs: number,
+): boolean {
+	return recordedClaim === claim && recordedParent === parent && recordedAt <= now && now < recordedAt + ttlMs;
+}
+
+/** Whether a warning last shown at `shownAt` is due again at `now`: `ttlMs` or more later, or the clock went back. */
+function noticeDue(shownAt: number, now: number, ttlMs: number): boolean {
+	return now < shownAt || now >= shownAt + ttlMs;
 }
 
 /** The file each owner read from a claim came from, and its contents then, so the claim can be replaced only if unchanged. */
@@ -1729,9 +1801,19 @@ function* readStorageOwnerSteps(file: string): StorageSteps<StorageOwner | undef
 			(owner.ownerMissing === null ||
 				typeof owner.ownerMissing !== "object" ||
 				typeof owner.ownerMissing.parent !== "string" ||
+				(owner.ownerMissing.claim !== undefined && typeof owner.ownerMissing.claim !== "string") ||
 				(owner.ownerMissing.claimBirthtimeNs !== undefined &&
 					(typeof owner.ownerMissing.claimBirthtimeNs !== "string" ||
-						!/^\d+$/.test(owner.ownerMissing.claimBirthtimeNs)))))
+						!/^\d+$/.test(owner.ownerMissing.claimBirthtimeNs))))) ||
+		(owner.searchStopped !== undefined &&
+			(owner.searchStopped === null ||
+				typeof owner.searchStopped !== "object" ||
+				typeof owner.searchStopped.parent !== "string" ||
+				typeof owner.searchStopped.claim !== "string" ||
+				typeof owner.searchStopped.at !== "number" ||
+				(owner.searchStopped.claimBirthtimeNs !== undefined &&
+					(typeof owner.searchStopped.claimBirthtimeNs !== "string" ||
+						!/^\d+$/.test(owner.searchStopped.claimBirthtimeNs)))))
 	) {
 		throw new Error(`Invalid storage owner at ${file}`);
 	}
@@ -1763,11 +1845,10 @@ function* isReusedParentDecisionInodeSteps(
 	// The decision file used to publish the claim already existed when the claim was created. Copying the
 	// parent can make the claim file newer, but a subsequent backup can be newer still. A directory inode
 	// match does not overturn that evidence: the backup can reuse the original directory's inode too. A claim
-	// that records its owner missing was replaced since it was created, and records when the claim was created.
-	const claimCreatedNs =
-		owner.ownerMissing?.claimBirthtimeNs === undefined
-			? claimStat.birthtimeNs
-			: BigInt(owner.ownerMissing.claimBirthtimeNs);
+	// that records its owner missing, or that the search for its owner stopped, was replaced since it was created,
+	// and records when the claim was created.
+	const recordedCreation = recordedClaimBirthtimeNs(owner);
+	const claimCreatedNs = recordedCreation === undefined ? claimStat.birthtimeNs : BigInt(recordedCreation);
 	return (
 		claimStat.dev === decisionStat.dev &&
 		claimCreatedNs > 0n &&
@@ -1882,11 +1963,13 @@ function* classifyOwnerCandidateSteps(
 
 /**
  * The candidates for the owner `scan` looks for: the directory at its recorded path and every entry of its claim's
- * directory. `"stopped"` when the claim's directory is too large to look through (see `scanDirectoryEntriesSteps`),
- * which is logged, and undefined when it cannot be read.
+ * directory. When the claim's directory is too large to look through (see `scanDirectoryEntriesSteps`), what stopped
+ * the search, which the caller reports by what it then does; undefined when the directory cannot be read.
  */
-function* scanStorageOwnerCandidatesSteps(scan: OwnerScan): StorageSteps<OwnerCandidates | "stopped" | undefined> {
-	const { owner, claimDirectory, recordedPath } = scan;
+function* scanStorageOwnerCandidatesSteps(
+	scan: OwnerScan,
+): StorageSteps<OwnerCandidates | { readonly stopped: string } | undefined> {
+	const { claimDirectory, recordedPath } = scan;
 	const exact: { readonly path: string; readonly stat?: StorageFileStat }[] = [];
 	const recorded: { readonly path: string; readonly metadata?: StorageDecisionMetadata }[] = [];
 	const fallback: { readonly path: string; readonly metadata?: StorageDecisionMetadata }[] = [];
@@ -1907,15 +1990,7 @@ function* scanStorageOwnerCandidatesSteps(scan: OwnerScan): StorageSteps<OwnerCa
 		const scanned = yield* scanDirectoryEntriesSteps(claimDirectory, startedAt, (entry) =>
 			classifyOwnerCandidateSteps(scan, join(claimDirectory, entry.name), entry),
 		);
-		if (scanned.stopped !== undefined) {
-			const claim = ownerClaimReads.get(owner)?.file;
-			reportStorageLookup(`owner\0${claimDirectory}\0${claim ?? recordedPath}`, "owner-scan-stopped", true, {
-				message: `Atomic stopped looking for the agent directory that ${claim ?? `the claim in ${claimDirectory}`} names as the owner of storage in ${claimDirectory} after ${scanned.stopped} there, and treats it as gone, so agent directories there use their own storage. If ${recordedPath} was deleted, delete ${claim ?? "that claim"}; if it moved, replace that file's contents with its new absolute path.`,
-				directory: claimDirectory,
-				owner: recordedPath,
-			});
-			return "stopped";
-		}
+		if (scanned.stopped !== undefined) return { stopped: scanned.stopped };
 		for (const candidate of scanned.results) {
 			if (candidate !== undefined) yield* keep(candidate);
 		}
@@ -2014,7 +2089,15 @@ function* maybeDisplaceConflictingExactCandidateSteps(
 		recordedPath,
 		excludedExactCandidate: candidate,
 	});
-	if (demoted === undefined || demoted === "stopped") return { ownerPath: candidate, isSelf };
+	if (demoted !== undefined && "stopped" in demoted) {
+		const claim = ownerClaimReads.get(owner)?.file ?? `the claim in ${claimDirectory}`;
+		reportStorageLookup(`kept\0${claimDirectory}\0${candidate}`, "owner-scan-stopped", true, {
+			message: `Atomic stopped looking through ${claimDirectory} for another agent directory that ${claim} could mean after ${demoted.stopped} there, so it keeps ${candidate} as the owner of storage there.`,
+			directory: claimDirectory,
+			owner: candidate,
+		});
+	}
+	if (demoted === undefined || "stopped" in demoted) return { ownerPath: candidate, isSelf };
 	if (demoted.exact.length > 0) {
 		if (demoted.exact.length !== 1) return { ownerPath: candidate, isSelf };
 		const other = demoted.exact[0]!.path;
@@ -2084,11 +2167,11 @@ function* resolveStorageOwnerForCallerSteps(
 		return { ownerPath: undefined };
 	const version = yield* directoryVersionSteps(claimDirectory);
 	const scanned = yield* scanStorageOwnerCandidatesSteps(scan);
-	if (scanned === "stopped") {
-		if (version !== undefined) ownerScanOutcomes.set(ownerScanKey(scan), { version, outcome: "stopped" });
+	if (scanned === undefined) return { ownerPath: undefined };
+	if ("stopped" in scanned) {
+		yield* recordSearchStoppedSteps(scan, scanned.stopped);
 		return { ownerPath: undefined };
 	}
-	if (scanned === undefined) return { ownerPath: undefined };
 	if (scanned.exact.length === 0 && scanned.recorded.length === 0 && scanned.fallback.length === 0) {
 		yield* recordMissingOwnerSteps(scan, version);
 		return { ownerPath: undefined };
@@ -2138,7 +2221,8 @@ function* refreshStorageOwnerSteps(
 		current.relativePath === owner.relativePath &&
 		current.homeIdentity === owner.homeIdentity &&
 		(owner.ownerId === undefined || current.ownerId === owner.ownerId) &&
-		owner.ownerMissing === undefined
+		owner.ownerMissing === undefined &&
+		owner.searchStopped === undefined
 	)
 		return owner;
 	// A claim that is rewritten anyway names its owner by its ID from then on.
@@ -2191,10 +2275,15 @@ function* replaceClaimFileSteps(
 }
 
 /**
- * What lookups in this process concluded about a claim whose owner they looked for through every entry of its directory
- * and did not find, or stopped looking for, with the version of that directory they looked through.
+ * What lookups in this process concluded about a claim whose owner they did not find in any entry of its directory,
+ * with the version of the directory they looked through, or stopped looking for at the cap, with the directory's
+ * identity and when, where the claim itself could not record that.
  */
-const ownerScanOutcomes = new Map<string, { readonly version: string; readonly outcome: "missing" | "stopped" }>();
+const ownerScanOutcomes = new Map<
+	string,
+	| { readonly outcome: "missing"; readonly version: string }
+	| { readonly outcome: "stopped"; readonly parent: string; readonly at: number }
+>();
 
 function ownerScanKey(scan: OwnerScan): string {
 	return [scan.claimDirectory, scan.claimedTarget ?? "", scan.recordedPath, JSON.stringify(scan.owner)].join("\0");
@@ -2207,15 +2296,44 @@ function* directoryVersionSteps(path: string): StorageSteps<string | undefined> 
 }
 
 /**
- * Whether looking for `scan`'s owner through its claim's directory is known to find none, because the claim records so
- * for the directory it is in, or a lookup in this process found none or stopped while the directory has not changed.
+ * Whether looking for `scan`'s owner through its claim's directory is known to find none, or to stop at the cap: the
+ * claim records so for its own contents and the directory it is in, or a lookup in this process found so, while the
+ * directory has not changed (none found) or for a day in the same directory (stopped).
  */
 function* knownOwnerScanOutcomeSteps(scan: OwnerScan): StorageSteps<"missing" | "stopped" | undefined> {
-	const missing = scan.owner.ownerMissing;
-	if (missing !== undefined && missing.parent === (yield* fileIdentitySteps(scan.claimDirectory))) return "missing";
-	const known = ownerScanOutcomes.get(ownerScanKey(scan));
-	if (known === undefined || known.version !== (yield* directoryVersionSteps(scan.claimDirectory))) return undefined;
-	return known.outcome;
+	const { ownerMissing, searchStopped } = scan.owner;
+	const contents = ownerClaimReads.get(scan.owner)?.contents;
+	const now = Date.now();
+	if ((ownerMissing !== undefined || searchStopped !== undefined) && contents !== undefined) {
+		const parent = yield* fileIdentitySteps(scan.claimDirectory);
+		const claim = claimDigest(contents);
+		if (parent !== undefined) {
+			if (
+				searchStopped !== undefined &&
+				searchStopHolds(
+					searchStopped.claim,
+					searchStopped.parent,
+					searchStopped.at,
+					claim,
+					parent,
+					now,
+					SEARCH_STOP_TTL_MS,
+				)
+			)
+				return "stopped";
+			if (ownerMissing !== undefined && ownerMissingHolds(ownerMissing.claim, ownerMissing.parent, claim, parent))
+				return "missing";
+		}
+	}
+	const key = ownerScanKey(scan);
+	const known = ownerScanOutcomes.get(key);
+	if (known === undefined) return undefined;
+	if (known.outcome === "missing")
+		return known.version === (yield* directoryVersionSteps(scan.claimDirectory)) ? "missing" : undefined;
+	const parent = yield* fileIdentitySteps(scan.claimDirectory);
+	return parent !== undefined && searchStopHolds(key, known.parent, known.at, key, parent, now, SEARCH_STOP_TTL_MS)
+		? "stopped"
+		: undefined;
 }
 
 /** Whether the claim at `file` still reads `contents`. */
@@ -2235,11 +2353,12 @@ function* recordMissingOwnerSteps(scan: OwnerScan, version: string | undefined):
 	const file = join(scan.claimDirectory, PARENT_CLAIM_FILE);
 	const parent = yield* fileIdentitySteps(scan.claimDirectory);
 	if (read !== undefined && scan.claimedTarget === undefined && read.file === file && parent !== undefined) {
-		if (scan.owner.ownerMissing?.parent === parent) return;
-		const created = scan.owner.ownerMissing?.claimBirthtimeNs ?? (yield* statIfReachableSteps(file))?.birthtimeNs;
+		const digest = claimDigest(read.contents);
+		if (ownerMissingHolds(scan.owner.ownerMissing?.claim, scan.owner.ownerMissing?.parent ?? "", digest, parent))
+			return;
 		const claim = {
-			...(JSON.parse(read.contents) as object),
-			ownerMissing: { parent, ...(created ? { claimBirthtimeNs: String(created) } : {}) },
+			...claimWithoutRecords(read.contents),
+			ownerMissing: { parent, claim: digest, ...(yield* claimCreationSteps(scan.owner, file)) },
 		};
 		const replaced = yield* replaceClaimFileSteps(file, `${JSON.stringify(claim)}\n`, () =>
 			claimReadsSteps(file, read.contents),
@@ -2254,6 +2373,78 @@ function* recordMissingOwnerSteps(scan: OwnerScan, version: string | undefined):
 		if (replaced !== "failed") return;
 	}
 	if (version !== undefined) ownerScanOutcomes.set(ownerScanKey(scan), { version, outcome: "missing" });
+}
+
+/** What a claim says about its owner, without the records lookups added to it. */
+function claimWithoutRecords(contents: string): Record<string, unknown> {
+	return Object.fromEntries(
+		Object.entries(JSON.parse(contents) as Record<string, unknown>).filter(
+			([key]) => key !== "ownerMissing" && key !== "searchStopped",
+		),
+	);
+}
+
+/**
+ * Records that the search for `scan`'s owner stopped at the cap, so lookups for a day do not search again: in a parent
+ * claim itself, replaced only if it still reads as it did, else in this process. Then warns, once a day for the claim
+ * whichever process gets there first, with why and how to avoid it.
+ */
+function* recordSearchStoppedSteps(scan: OwnerScan, stopped: string): StorageSteps<void> {
+	const read = ownerClaimReads.get(scan.owner);
+	const file = join(scan.claimDirectory, PARENT_CLAIM_FILE);
+	const parent = yield* fileIdentitySteps(scan.claimDirectory);
+	const now = Date.now();
+	let recorded = false;
+	if (read !== undefined && scan.claimedTarget === undefined && read.file === file && parent !== undefined) {
+		const claim = {
+			...claimWithoutRecords(read.contents),
+			searchStopped: {
+				parent,
+				claim: claimDigest(read.contents),
+				at: now,
+				...(yield* claimCreationSteps(scan.owner, file)),
+			},
+		};
+		const replaced = yield* replaceClaimFileSteps(file, `${JSON.stringify(claim)}\n`, () =>
+			claimReadsSteps(file, read.contents),
+		);
+		recorded = replaced !== "failed";
+	}
+	if (!recorded && parent !== undefined)
+		ownerScanOutcomes.set(ownerScanKey(scan), { outcome: "stopped", parent, at: now });
+	const named = read?.file ?? `the claim in ${scan.claimDirectory}`;
+	// The directory by its identity, so every path that names it shares one notice.
+	const directory = parent ?? getPathComparisonKey(yield* canonicalPathSteps(scan.claimDirectory));
+	const notice = createHash("sha256")
+		.update(`${directory}\0${read === undefined ? scan.recordedPath : claimDigest(read.contents)}`)
+		.digest("hex")
+		.slice(0, 32);
+	if (!(yield* takeSearchNoticeSteps(notice, now))) return;
+	// The notice file says when it is due; a process that runs for days warns again when it is.
+	reportStorageLookup(`owner\0${notice}\0${now}`, "owner-scan-stopped", true, {
+		message: `Atomic stopped looking for the agent directory that ${named} names as the owner of storage in ${scan.claimDirectory} after ${stopped} there, so agent directories there use their own storage; it looks again after a day, or once the claim changes. If ${scan.recordedPath} was deleted, delete ${named}; if it moved, replace that file's contents with its new absolute path.`,
+		directory: scan.claimDirectory,
+		owner: scan.recordedPath,
+	});
+}
+
+/**
+ * Whether the warning `key` is due, and if so records that it is shown now, so it is shown once a day whichever process
+ * gets there first. Where that cannot be recorded, it is due.
+ */
+function* takeSearchNoticeSteps(key: string, now: number): StorageSteps<boolean> {
+	const file = join(getHomeDir(), CONFIG_DIR_NAME, "agent", SEARCH_NOTICES_DIR, key);
+	const shown = yield* readPublishedClaimSteps(file);
+	const contents = shown.state === "published" ? shown.contents : undefined;
+	const shownAt = contents === undefined ? undefined : Number(contents);
+	if (shownAt !== undefined && Number.isFinite(shownAt) && !noticeDue(shownAt, now, SEARCH_STOP_TTL_MS)) return false;
+	try {
+		yield* io("mkdir", dirname(file));
+	} catch {
+		return true;
+	}
+	if (contents === undefined) return (yield* publishClaimFileSteps(file, `${now}\n`)) !== "exists";
+	return (yield* replaceClaimFileSteps(file, `${now}\n`, () => claimReadsSteps(file, contents))) !== "changed";
 }
 
 function* parentStorageOwnerSteps(parent: string, context?: OwnerLookupContext): StorageSteps<string | undefined> {

@@ -29,6 +29,8 @@ const fsFaults = vi.hoisted(() => ({
 	renameTargets: new Map<string, FaultCode>(),
 	unreadableFiles: new Map<string, FaultCode>(),
 	unreadableOpenDirs: new Map<string, FaultCode>(),
+	/** Made-up directory entries a listing of the directory ends with, which nothing on disk backs. */
+	extraListingEntries: new Map<string, number>(),
 	statOverrides: new Map<string, StatIdentityOverride>(),
 	globalZeroIno: false,
 	recordedReads: [] as string[],
@@ -129,7 +131,23 @@ vi.mock("node:fs", async (original) => {
 				const code = fsFaults.unreadableOpenDirs.get(resolve(args[0]));
 				if (code !== undefined) throw errnoException(code, "opendir", args[0]);
 			}
-			return fs.opendirSync(...args);
+			const directory = fs.opendirSync(...args);
+			const extra = typeof args[0] === "string" ? (fsFaults.extraListingEntries.get(resolve(args[0])) ?? 0) : 0;
+			if (extra === 0) return directory;
+			let index = 0;
+			return Object.assign(Object.create(directory) as typeof directory, {
+				readSync: () =>
+					directory.readSync() ??
+					(index < extra
+						? {
+								name: `filler-${index++}`,
+								isDirectory: () => true,
+								isFile: () => false,
+								isSymbolicLink: () => false,
+							}
+						: null),
+				closeSync: () => directory.closeSync(),
+			});
 		},
 		statSync: ((...args: Parameters<typeof fs.statSync>) =>
 			applyStatOverride(args[0], fs.statSync(...args))) as typeof fs.statSync,
@@ -184,7 +202,21 @@ vi.mock("node:fs/promises", async (original) => {
 				const code = fsFaults.unreadableOpenDirs.get(resolve(args[0]));
 				if (code !== undefined) throw errnoException(code, "opendir", args[0]);
 			}
-			return fs.opendir(...args);
+			const directory = await fs.opendir(...args);
+			const extra = typeof args[0] === "string" ? (fsFaults.extraListingEntries.get(resolve(args[0])) ?? 0) : 0;
+			if (extra === 0) return directory;
+			return {
+				async *[Symbol.asyncIterator]() {
+					for await (const entry of directory) yield entry;
+					for (let index = 0; index < extra; index++)
+						yield {
+							name: `filler-${index}`,
+							isDirectory: () => true,
+							isFile: () => false,
+							isSymbolicLink: () => false,
+						};
+				},
+			} as unknown as typeof directory;
 		},
 		stat: (async (...args: Parameters<typeof fs.stat>) =>
 			applyStatOverride(args[0], await fs.stat(...args))) as typeof fs.stat,
@@ -235,6 +267,7 @@ beforeEach(() => {
 	fsFaults.renameTargets.clear();
 	fsFaults.unreadableFiles.clear();
 	fsFaults.unreadableOpenDirs.clear();
+	fsFaults.extraListingEntries.clear();
 	fsFaults.statOverrides.clear();
 	fsFaults.globalZeroIno = false;
 	fsFaults.recordedReads.length = 0;
@@ -262,6 +295,7 @@ afterEach(() => {
 	fsFaults.renameTargets.clear();
 	fsFaults.unreadableFiles.clear();
 	fsFaults.unreadableOpenDirs.clear();
+	fsFaults.extraListingEntries.clear();
 	fsFaults.statOverrides.clear();
 	fsFaults.globalZeroIno = false;
 	fsFaults.recordedReads.length = 0;
@@ -781,12 +815,14 @@ test("a moved and renamed owner keeps its parent store when a sibling or recreat
 			// A minimal record without decisionId keeps existing behavior and never breaks sibling isolation. No entry of the
 			// copy matches it, so the sibling records only that its owner is missing there.
 			const parent = statSync(moved, { bigint: true });
-			assert.deepEqual(JSON.parse(readFileSync(claimFile, "utf8")), {
-				...JSON.parse(staleClaimRaw),
-				ownerMissing: {
-					parent: `${parent.dev}:${parent.ino}`,
-					...(claimCreated > 0n ? { claimBirthtimeNs: String(claimCreated) } : {}),
-				},
+			const { ownerMissing, ...said } = JSON.parse(readFileSync(claimFile, "utf8")) as {
+				ownerMissing: { claim: string };
+			};
+			assert.deepEqual(said, JSON.parse(staleClaimRaw));
+			assert.deepEqual(ownerMissing, {
+				parent: `${parent.dev}:${parent.ino}`,
+				claim: ownerMissing.claim,
+				...(claimCreated > 0n ? { claimBirthtimeNs: String(claimCreated) } : {}),
 			});
 			resetStorageHomeCacheForTests();
 			assert.equal(storageHomeDir(movedSibling, {}), movedSibling);
@@ -878,44 +914,46 @@ test.each(["decision file", "decision file and agent directory"])(
 	},
 );
 
-test("a backup that reuses the deleted owner's decision inode stays off the parent store once a lookup records that owner missing (#6975)", () => {
-	const original = join(root, "missing-owner-parent");
-	const moved = join(root, "missing-owner-moved");
-	const journal = join("workflows", "journal.sqlite");
-	const decision = ".atomic-storage-home";
-	mkdirSync(join(original, "a1"), { recursive: true });
-	mkdirSync(join(original, "sibling"));
-	mkdirSync(join(original, "workflows"));
-	writeFileSync(join(original, journal), "parent history");
-	assert.equal(defaultSessionDatabasePath(join(original, "a1"), {}), join(original, journal));
-	const oldDecision = statSync(join(original, "a1", decision), { bigint: true });
-	const claimCreated = statSync(join(original, ".atomic-storage-parent-owner"), { bigint: true }).birthtimeNs;
+test.each(["ownerMissing", "searchStopped"] as const)(
+	"a backup that reuses the deleted owner's decision inode stays off the parent store once a lookup records %s in the claim (#6975)",
+	(record) => {
+		const original = join(root, "missing-owner-parent");
+		const moved = join(root, "missing-owner-moved");
+		const journal = join("workflows", "journal.sqlite");
+		const decision = ".atomic-storage-home";
+		mkdirSync(join(original, "a1"), { recursive: true });
+		mkdirSync(join(original, "sibling"));
+		mkdirSync(join(original, "workflows"));
+		writeFileSync(join(original, journal), "parent history");
+		assert.equal(defaultSessionDatabasePath(join(original, "a1"), {}), join(original, journal));
+		const oldDecision = statSync(join(original, "a1", decision), { bigint: true });
+		const claimCreated = statSync(join(original, ".atomic-storage-parent-owner"), { bigint: true }).birthtimeNs;
 
-	// The parent moves, so its claim keeps its creation time and names the owner by an old path; then the owner is
-	// replaced by a backup with a store of its own, whose decision file reuses the deleted one's inode and is newer
-	// than the claim.
-	renameSyncWithRetry(original, moved);
-	const backup = join(moved, "a1");
-	cpSync(backup, join(moved, "a1-copy"), { recursive: true });
-	rmSync(backup, { recursive: true });
-	renameSyncWithRetry(join(moved, "a1-copy"), backup);
-	mkdirSync(join(backup, "workflows"));
-	writeFileSync(join(backup, journal), "backup history");
-	fsFaults.statOverrides.set(join(backup, decision), {
-		dev: oldDecision.dev,
-		ino: oldDecision.ino,
-		birthtimeNs: claimCreated + 1n,
-	});
+		// The parent moves, so its claim keeps its creation time and names the owner by an old path; then the owner is
+		// replaced by a backup with a store of its own, whose decision file reuses the deleted one's inode and is newer
+		// than the claim.
+		renameSyncWithRetry(original, moved);
+		const backup = join(moved, "a1");
+		cpSync(backup, join(moved, "a1-copy"), { recursive: true });
+		rmSync(backup, { recursive: true });
+		renameSyncWithRetry(join(moved, "a1-copy"), backup);
+		mkdirSync(join(backup, "workflows"));
+		writeFileSync(join(backup, journal), "backup history");
+		fsFaults.statOverrides.set(join(backup, decision), {
+			dev: oldDecision.dev,
+			ino: oldDecision.ino,
+			birthtimeNs: claimCreated + 1n,
+		});
 
-	resetStorageHomeCacheForTests();
-	assert.equal(defaultSessionDatabasePath(join(moved, "sibling")), join(moved, "sibling", journal));
-	assert.notEqual(
-		JSON.parse(readFileSync(join(moved, ".atomic-storage-parent-owner"), "utf8")).ownerMissing,
-		undefined,
-	);
-	resetStorageHomeCacheForTests();
-	assert.equal(defaultSessionDatabasePath(backup, {}), join(backup, journal));
-});
+		// The record is written for a search that found no owner, or that stopped at the cap in a large parent.
+		if (record === "searchStopped") fsFaults.extraListingEntries.set(resolve(moved), 50_001);
+		resetStorageHomeCacheForTests();
+		assert.equal(defaultSessionDatabasePath(join(moved, "sibling")), join(moved, "sibling", journal));
+		assert.notEqual(JSON.parse(readFileSync(join(moved, ".atomic-storage-parent-owner"), "utf8"))[record], undefined);
+		resetStorageHomeCacheForTests();
+		assert.equal(defaultSessionDatabasePath(backup, {}), join(backup, journal));
+	},
+);
 
 test("relative storage target ownership rejects reused sibling decision inodes while preserving a local-home owner's target claim (#5242)", () => {
 	const home = join(root, "target-reuse-home");
