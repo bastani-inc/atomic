@@ -36,8 +36,6 @@ interface LifecycleTimingState {
 	 * installs the trace with its own copy of this module and the app it loads handles the quit with another.
 	 */
 	flushTrace?: () => void;
-	/** Appends an `ATOMIC_TIMING` record to the installed trace; kept here for the same reason. */
-	traceTiming?: (namespace: string, label: string, ms: number) => void;
 }
 
 const STATE_KEY = Symbol.for("@bastani/atomic/lifecycle-timings");
@@ -105,26 +103,6 @@ export function markLifecycleTiming(label: LifecycleTimingLabel): void {
 /** Variables naming the startup trace file; `PI_` is the legacy alias, as for every Atomic variable. */
 const STARTUP_TRACE_ENV_NAMES = ["ATOMIC_STARTUP_TRACE", "PI_STARTUP_TRACE"] as const;
 
-/** An `ATOMIC_TIMING` record in the startup trace file: a step of `namespace` that took `ms`, ending at `epochMs`. */
-export interface TimingTraceLine {
-	readonly timing: string;
-	readonly namespace: string;
-	readonly ms: number;
-	readonly epochMs: number;
-	readonly pid: number;
-	readonly ppid: number;
-}
-
-/** Appends an `ATOMIC_TIMING` record to the startup trace when one is installed, so an engine child's timings are kept. */
-export function traceTiming(namespace: string, label: string, ms: number): void {
-	getState().traceTiming?.(namespace, label, ms);
-}
-
-/** Whether a startup trace takes timing records, with `ATOMIC_TIMING` off too. */
-export function isTimingTraced(): boolean {
-	return getState().traceTiming !== undefined;
-}
-
 /** One line of the startup trace file. */
 export interface LifecycleTraceLine {
 	readonly label: LifecycleTimingLabel | "process-start";
@@ -169,18 +147,6 @@ export function installLifecycleTraceFromEnv(env: NodeJS.ProcessEnv = process.en
 	process.once("exit", writeRemainingAtExit);
 	const state = getState();
 	state.flushTrace = writeRemainingAtExit;
-	const traceTimingLine = (namespace: string, label: string, ms: number): void => {
-		const line: TimingTraceLine = {
-			timing: label,
-			namespace,
-			ms,
-			epochMs: performance.timeOrigin + performance.now(),
-			pid: process.pid,
-			ppid: process.ppid,
-		};
-		void writer.append(file, `${JSON.stringify(line)}\n`);
-	};
-	state.traceTiming = traceTimingLine;
 	write("process-start", performance.timeOrigin);
 	const uninstallSink = installLifecycleTimingSink((record) =>
 		write(record.label, performance.timeOrigin + performance.now()),
@@ -190,6 +156,5 @@ export function installLifecycleTraceFromEnv(env: NodeJS.ProcessEnv = process.en
 		process.removeListener("exit", writeRemainingAtExit);
 		if (traceWriter === writer) traceWriter = undefined;
 		if (state.flushTrace === writeRemainingAtExit) state.flushTrace = undefined;
-		if (state.traceTiming === traceTimingLine) state.traceTiming = undefined;
 	};
 }

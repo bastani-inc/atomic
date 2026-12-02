@@ -4,13 +4,33 @@
  */
 
 import { ENV_TIMING, getEnvValue } from "../config.js";
-import { isTimingTraced, traceTiming } from "./lifecycle-timings.ts";
+import { DiagnosticWriter } from "./diagnostic-writer.ts";
 
 const ENABLED = getEnvValue(ENV_TIMING) === "1";
+/**
+ * The startup trace file (`ATOMIC_STARTUP_TRACE`), which keeps the timings too while they are on: an engine child,
+ * whose output nobody reads, inherits both variables, so its timings land beside its host's.
+ */
+const TRACE_FILE = (ENABLED && getEnvValue("ATOMIC_STARTUP_TRACE")) || undefined;
+let traceWriter: DiagnosticWriter | undefined;
 
-/** Whether timings are taken: `ATOMIC_TIMING` prints them, and a startup trace keeps them, an engine child's included. */
-function active(): boolean {
-	return ENABLED || isTimingTraced();
+/** Appends a timing to the startup trace, as one JSON line, when there is one. */
+function traceTiming(namespace: string, label: string, ms: number): void {
+	if (TRACE_FILE === undefined) return;
+	if (traceWriter === undefined) {
+		const writer = new DiagnosticWriter(() => {});
+		process.once("exit", () => writer.flushSync());
+		traceWriter = writer;
+	}
+	const line = {
+		timing: label,
+		namespace,
+		ms,
+		epochMs: performance.timeOrigin + performance.now(),
+		pid: process.pid,
+		ppid: process.ppid,
+	};
+	void traceWriter.append(TRACE_FILE, `${JSON.stringify(line)}\n`);
 }
 
 interface TimingNamespace {
@@ -46,13 +66,13 @@ function ensureNamespace(namespace: TimingLabel): TimingNamespace {
 }
 
 export function resetTimings(namespace: TimingLabel = "main"): void {
-	if (!active()) return;
+	if (!ENABLED) return;
 	const now = Date.now();
 	timingNamespaces.set(namespace, { timings: [], lines: [], lastTime: now, resetTime: now });
 }
 
 export function time(label: string, namespace: TimingLabel = "main"): void {
-	if (!active()) return;
+	if (!ENABLED) return;
 	const now = Date.now();
 	const timingNamespace = ensureNamespace(namespace);
 	timingNamespace.timings.push({ label, ms: now - timingNamespace.lastTime });
@@ -61,12 +81,12 @@ export function time(label: string, namespace: TimingLabel = "main"): void {
 }
 
 export function startTimingSpan(label: string, namespace: TimingLabel = "main"): TimingSpan | null {
-	if (!active()) return null;
+	if (!ENABLED) return null;
 	return { label, start: Date.now(), namespace };
 }
 
 export function endTimingSpan(span: TimingSpan | null): void {
-	if (!active() || !span) return;
+	if (!ENABLED || !span) return;
 	const now = Date.now();
 	const timingNamespace = ensureNamespace(span.namespace);
 	timingNamespace.timings.push({ label: span.label, ms: now - span.start });
@@ -75,7 +95,7 @@ export function endTimingSpan(span: TimingSpan | null): void {
 }
 
 export function recordTiming(label: string, ms: number, namespace: TimingLabel = "main"): void {
-	if (!active()) return;
+	if (!ENABLED) return;
 	const timingNamespace = ensureNamespace(namespace);
 	timingNamespace.timings.push({ label, ms });
 	traceTiming(namespace, label, ms);
@@ -88,7 +108,7 @@ export function recordTimingLines(lines: readonly string[], namespace: TimingLab
 }
 
 export function recordTimeSinceReset(label: string, namespace: TimingLabel = "main"): void {
-	if (!active()) return;
+	if (!ENABLED) return;
 	const timingNamespace = ensureNamespace(namespace);
 	timingNamespace.timings.push({ label, ms: Date.now() - timingNamespace.resetTime });
 }
