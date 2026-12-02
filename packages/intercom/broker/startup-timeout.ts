@@ -22,3 +22,9 @@ export const BROKER_READY_TIMEOUT_MS = 30_000;
 
 /** The smallest `brokerStartupTimeoutMs` the config accepts: below this a broker cannot listen on any host. */
 export const MIN_BROKER_STARTUP_TIMEOUT_MS = 1_000;
+
+/**
+ * The largest `brokerStartupTimeoutMs` the config accepts: the longest delay `setTimeout` takes. Node and Bun run a
+ * longer one after 1 ms, and the routing check and registration wait on timers of this length (#6980).
+ */
+export const MAX_BROKER_STARTUP_TIMEOUT_MS = 2_147_483_647;

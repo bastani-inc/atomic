@@ -197,6 +197,7 @@ export async function runForegroundParallelTasks(input: ForegroundParallelRunInp
 			input.ctx.getChildSessionOptions?.({
 				tools: (input.agentConfigs?.[index] ?? input.agents.find((agent) => agent.name === task.agent))?.tools,
 			}),
+			input.signal,
 		);
 		const childIntercomGroup = resolveChildIntercomGroup(
 			task.group ?? input.setIntercomGroup,

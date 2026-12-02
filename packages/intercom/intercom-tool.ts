@@ -205,7 +205,8 @@ function automaticAskWaitBudgetMs(ctx: Pick<ExtensionContext, "getAgentTaskHost"
 
 interface IntercomToolDeps {
   childOrchestratorMetadata?: ChildOrchestratorMetadata | null | (() => ChildOrchestratorMetadata | null);
-  ensureConnected(reason: "tool"): Promise<IntercomClient>;
+  /** #6980: `signal` is the call's cancellation, which ends its wait for the connection at once. */
+  ensureConnected(reason: "tool", signal?: AbortSignal): Promise<IntercomClient>;
   syncPresenceIdentity(sessionId: string): void;
   resolveSessionTarget?(activeClient: IntercomClient, nameOrId: string): Promise<string | null>;
   homeGroup(): string;
@@ -333,9 +334,9 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
     let recipients: Array<{ readonly target: string; readonly label: string; readonly sendTo?: string; readonly refusal?: string }> = [];
     let lookupFailure = "";
     // Connecting and finding the recipients retry recoverable disconnects as a direct send does; nothing is sent yet.
-    const lookup = await runIntercomOperation(async () => {
+    const lookup = await runIntercomOperation(async (_token, lookupSignal) => {
       try {
-        const client = await ensureConnected("tool");
+        const client = await ensureConnected("tool", lookupSignal);
         syncPresenceIdentity(request.toolSessionId);
         if (pattern.kind === "sessions") {
           const sessions = await client.listSessions();
@@ -374,6 +375,9 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
         }
         return { content: [], isError: false, details: {} };
       } catch (error) {
+        if (lookupSignal.aborted) {
+          return { content: [{ type: "text", text: "Cancelled" }], isError: true, details: { error: true } };
+        }
         const retryable = isRecoverableIntercomDisconnect(error) || isRetryableIntercomRoutingError(error);
         lookupFailure = getErrorMessage(error);
         return {
@@ -479,8 +483,11 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
 
       let connectedClient: IntercomClient;
       try {
-        connectedClient = await ensureConnected("tool");
+        connectedClient = await ensureConnected("tool", _signal);
       } catch (error) {
+        if (_signal?.aborted) {
+          return { content: [{ type: "text", text: "Cancelled" }], isError: true, details: retryErrorDetails(retryToken) };
+        }
         const retryable = isRecoverableIntercomDisconnect(error) || isRetryableIntercomRoutingError(error);
         const retainedToken = retryToken !== undefined && retryable ? retryToken : undefined;
         return {

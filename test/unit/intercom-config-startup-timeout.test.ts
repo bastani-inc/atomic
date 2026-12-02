@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, test, vi } from "vitest";
 import {
 	BROKER_READY_TIMEOUT_MS,
+	MAX_BROKER_STARTUP_TIMEOUT_MS,
 	MIN_BROKER_STARTUP_TIMEOUT_MS,
 } from "../../packages/intercom/broker/startup-timeout.js";
 
@@ -57,11 +58,20 @@ describe("brokerStartupTimeoutMs", () => {
 		assert.equal(config.brokerStartupTimeoutMs, 90_000);
 	});
 
+	test("takes the longest delay a timer can wait, 2147483647 ms (#6980)", async () => {
+		const config = await loadIntercomConfig({ brokerStartupTimeoutMs: 2_147_483_647 });
+
+		assert.equal(config.brokerStartupTimeoutMs, 2_147_483_647);
+	});
+
 	for (const [label, value] of [
 		["below the smallest a broker can start in", MIN_BROKER_STARTUP_TIMEOUT_MS - 1],
 		["fractional", 12_500.5],
 		["text", "slow"],
 		["negative", -1],
+		// #6980: a timer runs a longer delay after 1 ms, which would end the routing check and registration at once.
+		["longer than a timer can wait (#6980)", MAX_BROKER_STARTUP_TIMEOUT_MS + 1],
+		["huge (#6980)", Number.MAX_SAFE_INTEGER],
 	] as const) {
 		test(`rejects a value that is ${label} and keeps every default`, async () => {
 			const errors = vi.spyOn(console, "error").mockImplementation(() => {});

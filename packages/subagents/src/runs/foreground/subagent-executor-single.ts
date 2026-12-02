@@ -222,6 +222,7 @@ export async function runSinglePath(
 			deps.pi.events,
 			childIntercomTarget,
 			ctx.getChildSessionOptions?.({ tools: agentConfig.tools }),
+			signal,
 		);
 		const cwdVerdict = await checkLaunchCwd(effectiveCwd);
 		const childIntercomGroup = resolveChildIntercomGroup(

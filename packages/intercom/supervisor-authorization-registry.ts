@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { untilSettledOrAborted } from "./abortable-wait.js";
 import { type IntercomClient, type SupervisorAuthorization, SupervisorAuthorizationTimeoutError } from "./broker/client.js";
 
 const DYNAMIC_SLOT = "*";
@@ -16,15 +17,27 @@ export class SupervisorAuthorizationRegistry {
 		return this.byChild.size + this.dynamicSlots.size;
 	}
 
-	async authorize(childName: string, connect: () => Promise<IntercomClient>): Promise<SupervisorAuthorization> {
+	/**
+	 * #6980: a launch cancelled by `signal` stops waiting at once; one cancelled before it is connected asks the broker
+	 * for nothing.
+	 */
+	async authorize(
+		childName: string,
+		connect: () => Promise<IntercomClient>,
+		signal?: AbortSignal,
+	): Promise<SupervisorAuthorization> {
 		const client = await connect();
-		const authorization = await client.authorizeSupervisorChild(childName.trim()).catch((error: unknown) => {
-			// #4697: the broker answers authorization at once, so a timeout on a connection that then passed its health
-			// check is a passing stall. Ask once more; the broker handles requests in order, so this answer's
-			// capability is the one it keeps for the child, and the unanswered request's late reply is dropped.
-			if (!(error instanceof SupervisorAuthorizationTimeoutError)) throw error;
-			return client.authorizeSupervisorChild(childName.trim());
-		});
+		signal?.throwIfAborted();
+		const authorization = await untilSettledOrAborted(
+			client.authorizeSupervisorChild(childName.trim()).catch((error: unknown) => {
+				// #4697: the broker answers authorization at once, so a timeout on a connection that then passed its health
+				// check is a passing stall. Ask once more; the broker handles requests in order, so this answer's
+				// capability is the one it keeps for the child, and the unanswered request's late reply is dropped.
+				if (!(error instanceof SupervisorAuthorizationTimeoutError)) throw error;
+				return client.authorizeSupervisorChild(childName.trim());
+			}),
+			signal,
+		);
 		this.remember(authorization);
 		return authorization;
 	}

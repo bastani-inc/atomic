@@ -25,7 +25,11 @@ interface SubagentRelayDeps {
   currentSessionTargetMatches(to: string, resolvedTo?: string | null, activeClient?: IntercomClient): boolean;
   sendIncomingMessage(entry: { from: SessionInfo; message: Message; bodyText: string }, delivery: "trigger" | "followUp", generation?: number): unknown;
   ensureConnected(reason: "background"): Promise<IntercomClient>;
-  authorizeSupervisorChild?(childName: string): Promise<import("./broker/client.js").SupervisorAuthorization>;
+  /** #6980: `signal` is the launch's own cancellation; it ends the wait for the authorization at once. */
+  authorizeSupervisorChild?(
+    childName: string,
+    signal?: AbortSignal,
+  ): Promise<import("./broker/client.js").SupervisorAuthorization>;
   forgetSupervisedChildren?(childNames: readonly string[]): void;
   resolveSessionTarget(activeClient: IntercomClient, nameOrId: string): Promise<string | null>;
   homeGroup?(): string;
@@ -306,10 +310,13 @@ export function registerSubagentRelay(atomic: ExtensionAPI, deps: SubagentRelayD
   }
   atomic.events.on(SUBAGENT_SUPERVISOR_AUTHORIZATION_EVENT, (payload) => {
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) return;
-    const request = payload as { childName?: unknown; completion?: Promise<unknown> };
+    const request = payload as { childName?: unknown; signal?: unknown; completion?: Promise<unknown> };
     const childName = typeof request.childName === "string" ? request.childName.trim() : "";
     if (!childName || request.completion || !deps.authorizeSupervisorChild) return;
-    request.completion = deps.authorizeSupervisorChild(childName);
+    request.completion = deps.authorizeSupervisorChild(
+      childName,
+      request.signal instanceof AbortSignal ? request.signal : undefined,
+    );
   });
   atomic.events.on(SUBAGENT_CONTROL_INTERCOM_EVENT, (payload) => {
     relaySubagentIntercomPayload(payload, {

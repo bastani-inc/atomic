@@ -9,14 +9,23 @@ export type ControlReply =
 	| { readonly connected: false }
 	| { readonly connected: true; readonly reply?: JsonWireValue; readonly timedOut?: true };
 
-/** Send one control frame and wait for the reply of `replyType`; a broker that closes without one yields no reply. */
+/**
+ * Send one control frame and wait for the reply of `replyType`; a broker that closes without one yields no reply.
+ * #6980: an aborted `signal` sends nothing, and ends a wait in progress at once, its socket closed and timer cleared;
+ * the caller checks the signal.
+ */
 export function controlRequest(
 	socketPath: string,
 	type: "broker_status" | "shutdown",
 	replyType: "broker_status" | "shutdown_ack",
 	timeoutMs: number,
+	signal?: AbortSignal,
 ): Promise<ControlReply> {
 	return new Promise((resolve) => {
+		if (signal?.aborted) {
+			resolve({ connected: false });
+			return;
+		}
 		const requestId = randomUUID();
 		const socket = net.connect(socketPath);
 		let connected = false;
@@ -25,10 +34,13 @@ export function controlRequest(
 			if (settled) return;
 			settled = true;
 			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
 			socket.destroy();
 			resolve(result);
 		};
+		const onAbort = (): void => finish({ connected });
 		const timer = setTimeout(() => finish(connected ? { connected, timedOut: true } : { connected: false }), timeoutMs);
+		signal?.addEventListener("abort", onAbort, { once: true });
 		socket.on("connect", () => {
 			connected = true;
 			writeMessage(socket, { type, requestId });

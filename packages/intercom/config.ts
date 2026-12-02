@@ -3,7 +3,11 @@ import { existsSync, readFileSync } from "fs";
 import { readFile } from "node:fs/promises";
 import { getAgentConfigPaths } from "@bastani/atomic";
 import { DEFAULT_MAX_PENDING_REPLY_WAITS } from "./reply-waiter.ts";
-import { BROKER_READY_TIMEOUT_MS, MIN_BROKER_STARTUP_TIMEOUT_MS } from "./broker/startup-timeout.js";
+import {
+  BROKER_READY_TIMEOUT_MS,
+  MAX_BROKER_STARTUP_TIMEOUT_MS,
+  MIN_BROKER_STARTUP_TIMEOUT_MS,
+} from "./broker/startup-timeout.js";
 
 export interface IntercomConfig {
   /** Broker command used to spawn the broker process (e.g. "npx", "bun", or "node") */
@@ -12,7 +16,10 @@ export interface IntercomConfig {
   /** Arguments passed to the broker command before the broker script path */
   brokerArgs: string[];
 
-  /** How long a spawn attempt waits for a new broker to answer on its socket, in milliseconds */
+  /**
+   * How long a spawn attempt waits for a new broker to answer on its socket, in milliseconds; also how long a session
+   * waits for a broker's routing state (never less than 5 s) and its registration (never less than 10 s) (#6980).
+   */
   brokerStartupTimeoutMs: number;
 
   /** Require confirmation before non-reply sends from interactive sessions */
@@ -92,8 +99,11 @@ function parseConfig(raw: string): IntercomConfig {
     if (
       !Number.isInteger(parsedConfig.brokerStartupTimeoutMs)
       || Number(parsedConfig.brokerStartupTimeoutMs) < MIN_BROKER_STARTUP_TIMEOUT_MS
+      || Number(parsedConfig.brokerStartupTimeoutMs) > MAX_BROKER_STARTUP_TIMEOUT_MS
     ) {
-      throw new Error(`"brokerStartupTimeoutMs" must be an integer of at least ${MIN_BROKER_STARTUP_TIMEOUT_MS}`);
+      throw new Error(
+        `"brokerStartupTimeoutMs" must be an integer from ${MIN_BROKER_STARTUP_TIMEOUT_MS} to ${MAX_BROKER_STARTUP_TIMEOUT_MS}`,
+      );
     }
     config.brokerStartupTimeoutMs = Number(parsedConfig.brokerStartupTimeoutMs);
   }

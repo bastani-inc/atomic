@@ -48,7 +48,9 @@ import { APP_NAME, createGitEnvironment, type ExtensionAPI, IntercomRoutingMisma
 import { appendFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { untilSettledOrAborted } from "./abortable-wait.js";
 import {
+	BROKER_CONNECT_TIMEOUT_MS,
 	type EndedChildWakeNotice,
 	EndedQueueMemory,
 	type LostEndedQueuedMessage,
@@ -504,7 +506,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
       upgradeFailure = error;
     }
     await startBrokerIfNeeded(signal);
-    return { routing: await queryBrokerRouting(agentDir), upgradeFailure };
+    return { routing: await queryBrokerRouting(agentDir, config.brokerStartupTimeoutMs, signal), upgradeFailure };
   }
   /**
    * The routing this session registers with. #4538: a broker that cannot verify it (no `broker_status`, or a protocol
@@ -523,7 +525,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     let routing: BrokerRouting | undefined;
     let unverified: IntercomRoutingUnavailableError | undefined;
     try {
-      routing = await queryBrokerRouting(agentDir);
+      routing = await queryBrokerRouting(agentDir, config.brokerStartupTimeoutMs, signal);
       let upgradeFailure: Error | undefined;
       if (decideBrokerProtocol(BROKER_PROTOCOL, routing.protocol) === "upgrade") {
         ({ routing, upgradeFailure } = await upgradeOlderBroker(agentDir, signal));
@@ -1360,7 +1362,13 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
       // Best effort: without the record a later restart registers under a fresh id, as before.
     }
   }
-  async function ensureConnected(reason: IntercomConnectReason): Promise<IntercomClient> {
+  /**
+   * The session's connection to the broker. #6980: `signal` is the caller's own cancellation (Esc on the tool or launch
+   * that asked): it ends that caller's wait at once, while the connect, which other callers and the background
+   * reconnect share, goes on until it settles or the session ends.
+   */
+  async function ensureConnected(reason: IntercomConnectReason, signal?: AbortSignal): Promise<IntercomClient> {
+    signal?.throwIfAborted();
     if (reason !== "join") connectionWanted = true;
     if (disposed || shuttingDown) {
       throw new Error("Intercom shutting down");
@@ -1376,7 +1384,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     }
     clearReconnectTimer();
     if (reconnectPromise && reconnectPromiseGeneration === generationAtStart) {
-      return reconnectPromise;
+      return untilSettledOrAborted(reconnectPromise, signal);
     }
     // Ownership has to be recorded before the connect body can settle. A body that rejects
     // before its first suspension point runs its `finally` while `reconnectPromise` is still
@@ -1388,13 +1396,15 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     const sessionIdAtStart = currentSessionId;
     // #3760: a resumed session or restored subagent registers under the Intercom id its peers already know.
     const preferredSessionId = persistedIntercomSessionId(contextAtStart, sessionIdAtStart);
-    const { signal } = liveConnectAbort();
+    const { signal: connectSignal } = liveConnectAbort();
     const nextReconnectPromise = (async () => {
       let connectFailed = false;
       await ownershipRecorded.promise;
       let retiringRetries = 0;
       let retiringDeadline: number | undefined;
       try {
+        // The registration's wait below follows the loaded `brokerStartupTimeoutMs`.
+        await configReady;
         for (;;) {
 		// Kept until a registration presents it: an attempt that fails before then leaves it for the next one.
 		const pending = pendingIdHandoff;
@@ -1408,7 +1418,11 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
 			acknowledgesReceipt: true,
 			takesIdHandoff: true,
 			...(idHandoff === undefined ? {} : { idHandoff }),
-			connectTimeoutMs: testOverrides.connectTimeoutMs?.(sessionIdAtStart),
+			// #6980: a broker that has just answered its routing state may still be starting, and on a loaded machine take longer
+			// than a registration's 10 s to answer it: the registration gets as long as a start, as the routing check does.
+			connectTimeoutMs:
+				testOverrides.connectTimeoutMs?.(sessionIdAtStart) ??
+				Math.max(BROKER_CONNECT_TIMEOUT_MS, config.brokerStartupTimeoutMs),
 			reach: currentReachPolicy,
 			// #5999: what a lost broker kept for subagents that ended is known to the next connection.
 			endedQueue: endedQueueMemory,
@@ -1418,23 +1432,35 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
           let childMetadata: ReturnType<typeof currentChildOrchestratorMetadata> = null;
           try {
             await testOverrides.beforeConnectAttempt?.(reason);
-            await startBrokerIfNeeded(signal);
-            const expectedRouting = await settleBrokerRouting(contextAtStart, generationAtStart, signal);
+            await startBrokerIfNeeded(connectSignal);
+            const expectedRouting = await settleBrokerRouting(contextAtStart, generationAtStart, connectSignal);
             childMetadata = currentChildOrchestratorMetadata();
-            // Snapshot after startup awaits: execution may have ended while disconnected.
-            // connect writes registration synchronously, so no abort can interleave before that write.
-            await nextClient.connect(
-              buildRegistration(),
-              childMetadata?.supervisor,
-              supervisorAuthorizations.ownerToken,
-              readSubagentMessageSource(runtimeContext?.subagentPolicy),
-              // The registration group is the session's origin, not its memberships or a child's inheritance.
-              resolveSessionHomeGroup(),
-              expectedRouting,
-            );
-            // Termination may have won while registration was in flight.
-            if (replyCapability() === "terminal") nextClient.updatePresence({ replyCapability: "terminal" });
-            await supervisorAuthorizations.restore(nextClient);
+            // #6980: a session that ended (or began to quit or reload) since its last check registers nothing, and one
+            // that ends while registering or restoring its authorizations closes the connection at once: no request
+            // from this attempt reaches the broker after the session's end.
+            connectSignal.throwIfAborted();
+            const stopRegistering = (): void => void nextClient.disconnect().catch(() => {});
+            connectSignal.addEventListener("abort", stopRegistering, { once: true });
+            try {
+              // Snapshot after startup awaits: execution may have ended while disconnected.
+              // connect writes registration synchronously, so no abort can interleave before that write.
+              await nextClient.connect(
+                buildRegistration(),
+                childMetadata?.supervisor,
+                supervisorAuthorizations.ownerToken,
+                readSubagentMessageSource(runtimeContext?.subagentPolicy),
+                // The registration group is the session's origin, not its memberships or a child's inheritance.
+                resolveSessionHomeGroup(),
+                expectedRouting,
+              );
+              // Termination may have won while registration was in flight.
+              if (replyCapability() === "terminal") nextClient.updatePresence({ replyCapability: "terminal" });
+              connectSignal.throwIfAborted();
+              await supervisorAuthorizations.restore(nextClient);
+            } finally {
+              connectSignal.removeEventListener("abort", stopRegistering);
+            }
+            connectSignal.throwIfAborted();
             if (!getLiveContext(contextAtStart, generationAtStart)) {
               await nextClient.disconnect();
               throw new IntercomRuntimeInactiveError();
@@ -1485,8 +1511,8 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
             ) {
               supervisorRefusedSince ??= Date.now();
               if (Date.now() - supervisorRefusedSince < SUPERVISOR_REFUSAL_RETRY_MS) {
-                await pauseUnlessAborted(supervisorRefusalRetryDelayMs(supervisorRefusalAttempts++), signal);
-                if (!signal.aborted && getLiveContext(contextAtStart, generationAtStart)) continue;
+                await pauseUnlessAborted(supervisorRefusalRetryDelayMs(supervisorRefusalAttempts++), connectSignal);
+                if (!connectSignal.aborted && getLiveContext(contextAtStart, generationAtStart)) continue;
               } else {
                 supervisorRefusal = error instanceof Error ? error.message : String(error);
                 continue;
@@ -1503,7 +1529,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
                 !shuttingDown &&
                 getLiveContext(contextAtStart, generationAtStart)
               ) {
-                await delay(brokerRetiringRetryDelayMs(retiringRetries++), undefined, { signal });
+                await delay(brokerRetiringRetryDelayMs(retiringRetries++), undefined, { signal: connectSignal });
                 // The session can be replaced during the wait: the next attempt would then assign its client over the
                 // replacement's and register a session that is gone, so the retry goes on only while it is still this one.
                 if (getLiveContext(contextAtStart, generationAtStart)) continue;
@@ -1541,7 +1567,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     reconnectPromise = nextReconnectPromise;
     reconnectPromiseGeneration = generationAtStart;
     ownershipRecorded.resolve();
-    return nextReconnectPromise;
+    return untilSettledOrAborted(nextReconnectPromise, signal);
   }
   registerSubagentRelay(atomic, {
     runtimeGeneration: () => runtimeGeneration,
@@ -1551,7 +1577,8 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     currentSessionTargetMatches,
     sendIncomingMessage,
     ensureConnected,
-    authorizeSupervisorChild: (childName) => supervisorAuthorizations.authorize(childName, () => ensureConnected("background")),
+    authorizeSupervisorChild: (childName, signal) =>
+      supervisorAuthorizations.authorize(childName, () => ensureConnected("background", signal), signal),
     forgetSupervisedChildren: (childNames) => supervisorAuthorizations.forget(childNames),
     resolveSessionTarget: resolveSessionTargetId,
     homeGroup: currentIntercomGroup,

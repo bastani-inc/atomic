@@ -338,7 +338,7 @@ Create `~/.atomic/agent/intercom/config.json`. When that file is absent and neit
 | `maxPendingAsks` | `6` | Maximum concurrent waiting asks per session (minimum `1`). |
 | `replyHint` | `true` | Include the `intercom({ action: "reply", ... })` hint in incoming messages. |
 | `status` | none | Optional status suffix appended after automatic lifecycle states (`idle`, `thinking`, `tool:<name>`). |
-| `brokerStartupTimeoutMs` | `30000` | Maximum milliseconds a session waits for a newly spawned broker to answer on its socket (minimum `1000`). Raise this if slow source-checkout starts time out. |
+| `brokerStartupTimeoutMs` | `30000` | Maximum milliseconds a session waits for a newly spawned broker to answer on its socket (from `1000` to `2147483647`), and for a broker to report its routing state (at least 5 seconds) and accept the session's registration (at least 10 seconds). Raise this if slow source-checkout starts time out; a higher value also makes a broker that accepts connections but never answers hold up a connection for longer before it fails. |
 | `brokerCommand` | `"npx"` | Advanced override for the broker spawn command. By default Atomic spawns the broker with its own runtime without invoking `npx` or `tsx` from `PATH`. |
 | `brokerArgs` | `["--no-install", "tsx"]` | Arguments passed to a custom `brokerCommand` before the broker script path. |
 
