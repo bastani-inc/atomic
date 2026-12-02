@@ -48,21 +48,23 @@ export class CheckoutComparisons {
 		for (const [root, snapshot] of checkouts) void this.needsRestore(snapshot, root);
 	}
 
-	/** Stops the comparisons still running and waits until every one has ended. A checkout read later is compared anew. */
+	/**
+	 * Stops the comparisons still running, waits until every one has ended and forgets them all: a checkout read later
+	 * is compared as it is then.
+	 */
 	async settle(): Promise<void> {
 		this.stopping.abort();
 		await Promise.allSettled(this.verdicts.values());
+		this.verdicts.clear();
 		this.stopping = new AbortController();
 	}
 
-	/**
-	 * Stops and forgets every comparison but the one of `root` with `snapshot`, which was read before: a checkout read
-	 * later is compared as it is then.
-	 */
+	/** Settles every comparison but the one of `root` with `snapshot`, which was read before and is kept. */
 	async forgetAllBut(snapshot: WorktreeSnapshot, root: string): Promise<void> {
+		const key = comparisonKey(snapshot, root);
+		const kept = this.verdicts.get(key);
 		await this.settle();
-		const kept = comparisonKey(snapshot, root);
-		for (const key of this.verdicts.keys()) if (key !== kept) this.verdicts.delete(key);
+		if (kept !== undefined) this.verdicts.set(key, kept);
 	}
 
 	private async bounded<T>(task: () => Promise<T>): Promise<T> {

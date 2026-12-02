@@ -36,18 +36,26 @@ test("a comparison asked for as another ends waits for the one already waiting, 
 	assert.equal(most, 1);
 });
 
-test("a checkout read after its comparison was stopped is compared again (#4660)", async () => {
+test("a checkout read after its comparisons were stopped is compared as it is then (#4660)", async () => {
 	let compared = 0;
-	const comparisons = new CheckoutComparisons(4, async () => {
+	const comparisons = new CheckoutComparisons(4, (_snapshot, root, signal) => {
 		compared++;
-		return true;
+		// The first comparison of "/running" runs until it is stopped.
+		if (root === "/running" && compared === 1)
+			return new Promise<boolean>((_resolve, reject) =>
+				signal.addEventListener("abort", () => reject(signal.reason)),
+			);
+		return Promise.resolve(true);
 	});
 
-	assert.equal(await comparisons.needsRestore(snapshot, "/checkout"), true);
-	await comparisons.forgetAllBut(snapshot, "/other");
-	assert.equal(await comparisons.needsRestore(snapshot, "/checkout"), true);
-	await comparisons.settle();
-	assert.equal(await comparisons.needsRestore({ id: "later" } as WorktreeSnapshot, "/checkout"), true);
-
+	const running = comparisons.needsRestore(snapshot, "/running");
+	assert.equal(await comparisons.needsRestore(snapshot, "/kept"), true);
+	await comparisons.forgetAllBut(snapshot, "/kept");
+	await assert.rejects(running);
+	assert.equal(await comparisons.needsRestore(snapshot, "/running"), true);
+	assert.equal(await comparisons.needsRestore(snapshot, "/kept"), true);
 	assert.equal(compared, 3);
+	await comparisons.settle();
+	assert.equal(await comparisons.needsRestore(snapshot, "/kept"), true);
+	assert.equal(compared, 4);
 });
