@@ -2,10 +2,23 @@ import { Console } from "node:console";
 import { Writable } from "node:stream";
 import { formatWithOptions } from "node:util";
 
-/** Where output that a guard kept off the terminal was headed. */
-export type TerminalOutputSource = "console" | "stdout" | "stderr";
+/**
+ * Where output that a guard kept off the terminal was headed: a console call, a stream, or `panic`, a message the native
+ * module held instead of printing.
+ */
+export type TerminalOutputSource = "console" | "stdout" | "stderr" | "panic";
 
 type TerminalStream = "stdout" | "stderr";
+
+/**
+ * The native module's panic output. A Rust panic prints its message to standard error itself, past this guard, unless
+ * the module holds it until it is taken. Both functions are optional: a native module from before they existed has
+ * neither, and its panics still print.
+ */
+export interface NativePanicOutput {
+	readonly setPanicOutput?: (mode: "stderr" | "buffer") => void;
+	readonly takePanicMessages?: () => string[];
+}
 
 export interface TerminalOutputGuardOptions {
 	/** Whether the interactive renderer draws on the terminal right now. */
@@ -19,13 +32,25 @@ export interface TerminalOutputGuardOptions {
 	readonly isTerminal?: (stream: TerminalStream) => boolean;
 	/** Keeps output the terminal did not get. `text` formats it, so a record that drops it formats nothing. */
 	readonly record: (source: TerminalOutputSource, text: () => string) => void;
+	/**
+	 * Call `listener` with `ownsTerminal()` each time it changes, until the returned function is called. With it, native
+	 * panic messages are held while the renderer owns the terminal.
+	 */
+	readonly watchOwnership?: (listener: (owns: boolean) => void) => () => void;
+	/** The native module, loaded the first time the renderer owns the terminal; undefined when it cannot load. */
+	readonly natives?: () => NativePanicOutput | undefined;
 }
 
 type StreamWrite = typeof process.stdout.write;
 
 /** Console methods that print to standard error; every other one prints to standard output. */
 const STDERR_METHODS: ReadonlySet<string> = new Set(["warn", "error", "trace", "assert"]);
-/** Console methods whose output depends on earlier calls: they are formatted as they are called, kept or not. */
+/**
+ * Console methods whose output depends on earlier calls. The guard formats them with one console of its own for its
+ * whole installed lifetime, whether or not the renderer owns the terminal, so a timer started before the TUI and ended
+ * while it draws, a count, or a group keeps its state. Only state from before the guard was installed stays with the
+ * runtime's console.
+ */
 const STATEFUL_METHODS: ReadonlySet<string> = new Set([
 	"count",
 	"countReset",
@@ -83,9 +108,9 @@ export function writeTerminalControl(sequence: string): void {
 /**
  * The text a console call would print, formatted as the runtime's console formats it, with the counters, timers and
  * group indentation of the calls this formatter saw before. Both runtimes' consoles format `trace` differently, so it
- * is formatted here, with the message Node prints.
+ * is formatted here, with the message Node prints and `stack`, the frames above the call.
  */
-function createConsoleFormatter(): (method: ConsoleMethod, args: readonly unknown[]) => string {
+function createConsoleFormatter(): (method: ConsoleMethod, args: readonly unknown[], stack?: string) => string {
 	let text = "";
 	const sink = new Writable({
 		write(chunk: Buffer, _encoding, done) {
@@ -96,11 +121,10 @@ function createConsoleFormatter(): (method: ConsoleMethod, args: readonly unknow
 	const formatter = new Console({ stdout: sink, stderr: sink, colorMode: false });
 	const call = (method: ConsoleMethod, args: readonly unknown[]) =>
 		Reflect.apply(Reflect.get(formatter, method), formatter, args);
-	return (method, args) => {
+	return (method, args, stack = "") => {
 		text = "";
 		if (method === "trace") {
 			const message = formatWithOptions({ colors: false }, ...args);
-			const stack = new Error().stack?.split("\n").slice(3).join("\n") ?? "";
 			call("error", [`Trace${message ? `: ${message}` : ""}\n${stack}`]);
 		} else call(method, args);
 		return text;
@@ -155,23 +179,37 @@ export function installTerminalOutputGuard(options: TerminalOutputGuardOptions):
 		...CONSOLE_METHODS,
 		...(typeof Reflect.get(console, BUN_CONSOLE_WRITE) === "function" ? [BUN_CONSOLE_WRITE] : []),
 	];
+	let groupDepth = 0;
 	const consoles = consoleWrites.map((method) => {
 		const original = Reflect.get(console, method) as (...args: unknown[]) => unknown;
 		const wrapper = (...args: unknown[]): void => {
-			if (!guarding(STDERR_METHODS.has(method) ? "stderr" : "stdout")) {
+			const stream = STDERR_METHODS.has(method) ? "stderr" : "stdout";
+			// Output that depends on the guard's console state (a counter, a timer, an open group's indentation) is
+			// formatted by that console whether or not the renderer owns the terminal.
+			const tracked =
+				method !== BUN_CONSOLE_WRITE && method !== "clear" && (STATEFUL_METHODS.has(method) || groupDepth > 0);
+			const owned = guarding(stream);
+			if (removed || (!owned && !tracked)) {
 				Reflect.apply(original, console, args);
 				return;
 			}
-			if (method === BUN_CONSOLE_WRITE || method === "clear" || (method === "assert" && args[0])) return;
-			if (STATEFUL_METHODS.has(method)) {
-				const text = consoleText(method, args);
-				if (text) keep("console", () => text);
+			if (owned && (method === BUN_CONSOLE_WRITE || method === "clear" || (method === "assert" && args[0]))) return;
+			const consoleMethod = method as ConsoleMethod;
+			// A trace shows where it was called from, so its stack is taken now, even when its text is formatted later.
+			const stack = method === "trace" ? (new Error().stack?.split("\n").slice(2).join("\n") ?? "") : undefined;
+			if (!tracked) {
+				keep(
+					"console",
+					once(() => consoleText(consoleMethod, args, stack)),
+				);
 				return;
 			}
-			keep(
-				"console",
-				once(() => consoleText(method, args)),
-			);
+			const text = consoleText(consoleMethod, args, stack);
+			if (method === "group" || method === "groupCollapsed") groupDepth++;
+			else if (method === "groupEnd" && groupDepth > 0) groupDepth--;
+			if (!text) return;
+			if (owned) keep("console", () => text);
+			else process[stream].write(text);
 		};
 		Reflect.set(console, method, wrapper);
 		return { method, original, wrapper };
@@ -196,12 +234,56 @@ export function installTerminalOutputGuard(options: TerminalOutputGuardOptions):
 		wrapStream("stdout", () => options.isRendererOutput() || terminalControlWrites > 0),
 		wrapStream("stderr", () => false),
 	];
+	const panics = followOwnershipWithPanics(options, (message) => keep("panic", () => message));
 
 	return () => {
 		if (removed) return;
 		removed = true;
+		panics();
 		for (const { method, original, wrapper } of consoles)
 			if (Reflect.get(console, method) === wrapper) Reflect.set(console, method, original);
 		for (const { target, original, wrapper } of streams) if (target.write === wrapper) target.write = original;
+	};
+}
+
+/**
+ * Have the native module hold its panic messages while the renderer owns the terminal, and keep them with `keep` when
+ * it stops owning it, when the guard is removed, and as the process exits. Returns what stops following ownership.
+ */
+function followOwnershipWithPanics(options: TerminalOutputGuardOptions, keep: (message: string) => void): () => void {
+	const { watchOwnership, natives: loadNatives } = options;
+	if (watchOwnership === undefined || loadNatives === undefined) return () => {};
+	let natives: NativePanicOutput | undefined;
+	let holding = false;
+	const hold = () => {
+		if (holding) return;
+		holding = true;
+		try {
+			natives ??= loadNatives();
+			natives?.setPanicOutput?.("buffer");
+		} catch {
+			// A native module that cannot hold its panics prints them, as it did before.
+		}
+	};
+	const release = () => {
+		if (!holding) return;
+		holding = false;
+		let messages: string[] = [];
+		try {
+			natives?.setPanicOutput?.("stderr");
+			messages = natives?.takePanicMessages?.() ?? [];
+		} catch {
+			// Nothing was taken, so nothing is lost: what is still held stays with the native module.
+		}
+		for (const message of messages) keep(message);
+	};
+	const unwatch = watchOwnership((owns) => (owns ? hold() : release()));
+	if (options.ownsTerminal()) hold();
+	// First of the exit listeners, so what it keeps is in the debug log's last flush as the process exits.
+	process.prependOnceListener("exit", release);
+	return () => {
+		unwatch();
+		process.off("exit", release);
+		release();
 	};
 }

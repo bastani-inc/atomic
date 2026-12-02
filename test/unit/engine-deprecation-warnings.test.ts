@@ -193,7 +193,11 @@ test("the host holds an engine's warnings that arrive before its UI, then shows 
 	const error = vi.spyOn(console, "error").mockImplementation(() => {});
 	try {
 		host.send({ type: "engine_deprecation_warning", message: 'No models match pattern "x/y"', level: "warning" });
-		host.send({ type: "engine_deprecation_warning", message: "bad \u001b]2;PWNED\u0007 config", level: "error" });
+		host.send({
+			type: "engine_deprecation_warning",
+			message: "bad \u001b]2;PWNED\u0007 config\u001b[2J\u001b[H",
+			level: "error",
+		});
 		host.send({ type: "engine_deprecation_warning", message: IGNORED });
 		assert.deepEqual([warn.mock.calls, error.mock.calls], [[], []], "nothing is printed before the UI starts");
 
@@ -202,7 +206,7 @@ test("the host holds an engine's warnings that arrive before its UI, then shows 
 		restore();
 		assert.deepEqual(shown, [
 			['No models match pattern "x/y"', "warning"],
-			["bad  ]2;PWNED  config", "error"],
+			["bad  ]2;PWNED  config [2J [H", "error"],
 			[IGNORED, undefined],
 		]);
 		finishDeprecationWarningsAtExit();

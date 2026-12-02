@@ -2,6 +2,7 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { ENV_DEBUG, getDebugLogPath, getEnvNames } from "../config.js";
 import { redactCredentialShapes } from "../utils/credential-redaction.js";
+import { printWarningsNoUiShowed, warnDeprecation } from "../utils/deprecation.js";
 import { DebugLogUnwritableError } from "./debug-errors.ts";
 import { isDebugSettingOn } from "./debug-setting.ts";
 import { DiagnosticWriter } from "./diagnostic-writer.ts";
@@ -53,9 +54,16 @@ let exitFlushRegistered = false;
 function appendLine(path: string, line: string): Promise<void> {
 	if (!exitFlushRegistered) {
 		exitFlushRegistered = true;
-		process.once("exit", () => writer.flushSync());
+		process.once("exit", flushAtExit);
 	}
 	return writer.append(path, `${line}\n`);
+}
+
+/** Write what is still queued as the process exits, and print a failure that finds, which nothing else would show. */
+function flushAtExit(): void {
+	const failedBefore = debugLogFailure !== undefined;
+	writer.flushSync();
+	if (!failedBefore && debugLogFailure !== undefined) printWarningsNoUiShowed();
 }
 
 function appendLineSync(path: string, line: string): void {
@@ -71,7 +79,8 @@ function appendLineSync(path: string, line: string): void {
 function recordFailure(path: string, error: unknown): void {
 	if (debugLogFailure !== undefined) return;
 	debugLogFailure = new DebugLogUnwritableError(path, { cause: error });
-	console.warn(debugLogFailure.message);
+	// Shown once: in the chat while the interactive UI runs, never over its screen, or printed as the process exits.
+	warnDeprecation(debugLogFailure.message, { forUi: true, level: "warning" });
 }
 
 export async function flushDebugLog(): Promise<void> {

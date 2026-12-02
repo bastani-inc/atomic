@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { afterEach, describe, test, vi } from "vitest";
 import { ENV_DEBUG, getEnvNames } from "../../packages/coding-agent/src/config.js";
 import {
@@ -27,17 +28,24 @@ import {
 	setDebugSetting,
 } from "../../packages/coding-agent/src/core/debug-setting.js";
 import { createChildProcessEnvironment } from "../../packages/coding-agent/src/utils/child-process.js";
+import {
+	clearDeprecationWarningsForTests,
+	setDeprecationWarningSink,
+} from "../../packages/coding-agent/src/utils/deprecation.js";
 import { getBrokerSpawnOptions } from "../../packages/intercom/broker/spawn.js";
 import { DEBUG_ENV_VARS } from "../helpers/debug-env.js";
 import { areaRecords, DEBUG_MODE_SOURCES, withDebugLog } from "../helpers/debug-mode.js";
 import { bunExecutable, makeTempDirectory, removeTempDirectory, spawnSyncCollect } from "../helpers/runtime.js";
 
 const AREAS = Object.keys(DEBUG_AREA_VARIABLES) as DebugArea[];
+/** A Bun child that loads the debug module, reports, and exits. */
+const EXITING_CHILD_TIMEOUT_MS = 60_000;
 
 afterEach(() => {
 	setDebugSetting(false);
 	vi.unstubAllEnvs();
 	vi.restoreAllMocks();
+	clearDeprecationWarningsForTests();
 });
 
 describe("isDebugEnabled (#4360)", () => {
@@ -348,7 +356,6 @@ describe("decision area", () => {
 });
 
 describe("debug log writes", () => {
-	const EXITING_CHILD_TIMEOUT_MS = 60_000;
 	test("writes every record when the process exits right after reporting it", {
 		timeout: EXITING_CHILD_TIMEOUT_MS,
 	}, () => {
@@ -377,7 +384,7 @@ process.exit(0);`;
 });
 
 describe("debug log failures (#4360)", () => {
-	test("an unwritable debug log is recorded once as a typed error and never thrown", async () => {
+	test("an unwritable debug log is recorded once as a typed error, never thrown, and shown once in the UI, never over it (#6977)", async () => {
 		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 		await withDebugLog("setting", async (log) => {
 			const blocker = join(log.agentDir, "file");
@@ -402,8 +409,39 @@ describe("debug log failures (#4360)", () => {
 				failure.message,
 				`Debug log is not writable: ${join(blocker, "agent", "atomic-debug.log")} (debug-log-unwritable). ${failure.hint}`,
 			);
-			assert.deepEqual(warn.mock.calls, [[failure.message]], "reported once");
+			assert.deepEqual(warn.mock.calls, [], "nothing is written over the screen of a UI that may be drawing");
+			const shown: Array<[string, string | undefined]> = [];
+			const restore = setDeprecationWarningSink((message, { level }) => shown.push([message, level]));
+			restore();
+			assert.deepEqual(shown, [[failure.message, "warning"]], "shown once, as a warning, by the next UI");
 		});
+	});
+
+	test("an unwritable debug log found only as the process exits is printed once, as a warning (#6977)", {
+		timeout: EXITING_CHILD_TIMEOUT_MS,
+	}, () => {
+		const agentDir = makeTempDirectory("atomic-debug-exit-failure-");
+		try {
+			const blocker = join(agentDir, "file");
+			writeFileSync(blocker, "");
+			const script = `import { reportDebugAsync } from ${JSON.stringify(join(process.cwd(), "packages/coding-agent/src/core/debug.ts"))};
+void reportDebugAsync("storage", "queued", {});
+process.exit(0);`;
+			const result = spawnSyncCollect([bunExecutable(), "-e", script], {
+				env: createChildProcessEnvironment(undefined, {
+					...process.env,
+					ATOMIC_DEBUG: "1",
+					ATOMIC_CODING_AGENT_DIR: join(blocker, "agent"),
+				}),
+			});
+			assert.equal(result.exitCode, 0, result.stderr.toString());
+			const path = join(blocker, "agent", "atomic-debug.log");
+			assert.deepEqual(stripVTControlCharacters(result.stderr.toString()).trimEnd().split("\n"), [
+				`Warning: Debug log is not writable: ${path} (debug-log-unwritable). Make ${join(blocker, "agent")} writable, or turn debug mode off.`,
+			]);
+		} finally {
+			removeTempDirectory(agentDir);
+		}
 	});
 
 	test("a synchronous report is in the debug log when it returns (#5377)", async () => {

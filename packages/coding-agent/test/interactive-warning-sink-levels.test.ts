@@ -20,14 +20,14 @@ test("the chat labels each message for the user as what it is and shows none of 
 	const restore = installDeprecationWarningSink(mode);
 	try {
 		warnDeprecation('No models match pattern "x/y"', { level: "warning" });
-		warnDeprecation("Could not read the config \u001b]2;PWNED\u0007 here", { level: "error" });
+		warnDeprecation("Could not read the config \u001b]2;PWNED\u0007 here\u001b[2J\u001b[H", { level: "error" });
 		warnDeprecation("Using the default settings", { level: "info" });
 		warnDeprecation('"modelRouting" is ignored');
 	} finally {
 		restore();
 	}
 	const raw = mode.chatContainer.render(200).join("\n");
-	assert.doesNotMatch(raw, /\u001b\]2;/, "no title sequence reaches the terminal");
+	assert.doesNotMatch(raw, /\u001b\]2;|\u001b\[2J|\u001b\[H/, "no sequence from the message reaches the terminal");
 	assert.deepEqual(
 		stripTerminalSequences(raw)
 			.split("\n")
@@ -35,7 +35,7 @@ test("the chat labels each message for the user as what it is and shows none of 
 			.filter(Boolean),
 		[
 			'Warning: No models match pattern "x/y"',
-			"Error: Could not read the config  ]2;PWNED  here",
+			"Error: Could not read the config  ]2;PWNED  here [2J [H",
 			"Using the default settings",
 			'Warning: "modelRouting" is ignored',
 		],

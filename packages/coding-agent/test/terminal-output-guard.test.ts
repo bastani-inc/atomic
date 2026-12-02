@@ -1,15 +1,27 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { ProcessTerminal, TuiAltScreen } from "@bastani/atomic-tui";
 import { test, vi } from "vitest";
 import { withDebugLog } from "../../../test/helpers/debug-mode.js";
+import {
+	bunExecutable,
+	makeTempDirectory,
+	moduleDir,
+	removeTempDirectory,
+	spawnSyncCollect,
+} from "../../../test/helpers/runtime.js";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import {
 	installTerminalOutputGuard,
+	type NativePanicOutput,
 	type TerminalOutputSource,
 	writeTerminalControl,
 } from "../src/core/terminal-output-guard.js";
 import { guardInteractiveTerminalOutput } from "../src/modes/interactive/interactive-terminal-output.js";
+import { createChildProcessEnvironment } from "../src/utils/child-process.js";
 
 /** Every console method that writes, or changes how later console output is written. */
 const CONSOLE_METHODS = [
@@ -107,6 +119,12 @@ interface Writer {
 	readonly stdout: boolean;
 	/** Needs Bun's `console.write`. */
 	readonly bunWrite?: boolean;
+	/**
+	 * For calls whose output depends on console state (counters, timers, groups): what reaches the terminal while a
+	 * guard is installed but keeps nothing. The guard's console formats them and writes the text to the stream, and
+	 * `console` calls outside any group go to the runtime's console.
+	 */
+	readonly formattedByGuard?: { readonly stream: readonly (string | RegExp)[]; readonly console: number };
 	write(done: () => void): void;
 }
 
@@ -116,7 +134,7 @@ function consoleWriter(
 	stream: Writer["stream"],
 	kept: Writer["kept"],
 	calls: Array<() => void>,
-	bunWrite?: boolean,
+	extra: Pick<Writer, "bunWrite" | "formattedByGuard"> = {},
 ): Writer {
 	return {
 		name,
@@ -125,7 +143,7 @@ function consoleWriter(
 		terminalWrites: calls.length,
 		stream,
 		stdout: false,
-		bunWrite,
+		...extra,
 		write: (done) => {
 			for (const call of calls) call();
 			done();
@@ -163,24 +181,33 @@ const writers: readonly Writer[] = [
 		"stdout",
 		["c: 1\n", "c: 2\n", "c: 1\n"],
 		[() => console.count("c"), () => console.count("c"), () => console.countReset("c"), () => console.count("c")],
+		{ formattedByGuard: { stream: ["c: 1\n", "c: 2\n", "c: 1\n"], console: 0 } },
 	),
 	consoleWriter(
 		"console.time, timeLog and timeEnd",
 		"stdout",
 		[new RegExp(`^t: ${TIMING} mid\\n$`), new RegExp(`^t: ${TIMING}\\n$`)],
 		[() => console.time("t"), () => console.timeLog("t", "mid"), () => console.timeEnd("t")],
+		{
+			formattedByGuard: {
+				stream: [new RegExp(`^t: ${TIMING} mid\\n$`), new RegExp(`^t: ${TIMING}\\n$`)],
+				console: 0,
+			},
+		},
 	),
 	consoleWriter(
 		"console.group and groupEnd",
 		"stdout",
 		["g\n", "  x\n", "y\n"],
 		[() => console.group("g"), () => console.log("x"), () => console.groupEnd(), () => console.log("y")],
+		{ formattedByGuard: { stream: ["g\n", "  x\n"], console: 1 } },
 	),
 	consoleWriter(
 		"console.groupCollapsed",
 		"stdout",
 		["gc\n", "  z\n"],
 		[() => console.groupCollapsed("gc"), () => console.log("z"), () => console.groupEnd()],
+		{ formattedByGuard: { stream: ["gc\n", "  z\n"], console: 0 } },
 	),
 	consoleWriter("console.clear", "stdout", [], [() => console.clear()]),
 	consoleWriter(
@@ -188,7 +215,7 @@ const writers: readonly Writer[] = [
 		"stdout",
 		[],
 		[() => Reflect.apply(Reflect.get(console, "write"), console, ["raw text"])],
-		true,
+		{ bunWrite: true },
 	),
 	{
 		name: "process.stdout.write(string)",
@@ -252,13 +279,45 @@ function expectedSink(state: GuardState, writer: Writer): Sink {
 	return "kept";
 }
 
+function matchesTexts(texts: readonly string[], expected: readonly (string | RegExp)[]): boolean {
+	return (
+		texts.length === expected.length &&
+		texts.every((text, index) => {
+			const pattern = expected[index]!;
+			return typeof pattern === "string" ? text === pattern : pattern.test(text);
+		})
+	);
+}
+
 function matchesKept(kept: ReadonlyArray<[TerminalOutputSource, string]>, writer: Writer): boolean {
 	return (
-		kept.length === writer.kept.length &&
-		kept.every(([source, text], index) => {
-			const expected = writer.kept[index]!;
-			return source === writer.source && (typeof expected === "string" ? text === expected : expected.test(text));
-		})
+		kept.every(([source]) => source === writer.source) &&
+		matchesTexts(
+			kept.map(([, text]) => text),
+			writer.kept,
+		)
+	);
+}
+
+interface Outcome {
+	readonly console: number;
+	readonly stdout: readonly string[];
+	readonly stderr: readonly string[];
+	readonly kept: ReadonlyArray<[TerminalOutputSource, string]>;
+}
+
+/** Whether what reached the terminal and what was kept are what the spec says for `writer` in `state`. */
+function matchesSpec(state: GuardState, writer: Writer, outcome: Outcome): boolean {
+	const reachedTerminal = outcome.console + outcome.stdout.length + outcome.stderr.length;
+	if (expectedSink(state, writer) === "kept") return reachedTerminal === 0 && matchesKept(outcome.kept, writer);
+	if (outcome.kept.length > 0) return false;
+	const formatted = state.installed ? writer.formattedByGuard : undefined;
+	if (formatted === undefined) return reachedTerminal === writer.terminalWrites;
+	const other = writer.stream === "stdout" ? outcome.stderr : outcome.stdout;
+	return (
+		outcome.console === formatted.console &&
+		other.length === 0 &&
+		matchesTexts(outcome[writer.stream], formatted.stream)
 	);
 }
 
@@ -295,18 +354,18 @@ test("sends every writer to the terminal or the record exactly as the ownership 
 					} finally {
 						remove();
 					}
-					return { reached: reached(terminal), kept: [...kept] };
+					return {
+						console: terminal.console.length,
+						stdout: [...terminal.stdout],
+						stderr: [...terminal.stderr],
+						kept: [...kept],
+					};
 				},
 				{ ttys: state.ttys, bunWrite: writer.bunWrite },
 			);
-			const expected = expectedSink(state, writer);
-			const ok =
-				expected === "terminal"
-					? outcome.reached === writer.terminalWrites && outcome.kept.length === 0
-					: outcome.reached === 0 && matchesKept(outcome.kept, writer);
-			if (!ok) {
+			if (!matchesSpec(state, writer, outcome)) {
 				const label = JSON.stringify({ ...state, writer: writer.name });
-				failures.push(`${label}: expected ${expected}, got ${JSON.stringify(outcome)}`);
+				failures.push(`${label}: expected ${expectedSink(state, writer)}, got ${JSON.stringify(outcome)}`);
 			}
 		}
 	assert.deepEqual(failures, []);
@@ -364,6 +423,65 @@ test("keeps console.trace with its message and stack while the renderer owns the
 	});
 	assert.equal(kept.length, 1);
 	assert.match(kept[0]!, /^Trace: where 2\n\s+at /);
+});
+
+function traceFromHere(): void {
+	console.trace("here");
+}
+
+test("a console.trace formatted after the call still shows where it was called from (#6977)", async () => {
+	const texts: Array<() => string> = [];
+	await withFakeTerminal(() => {
+		const remove = installTerminalOutputGuard({
+			ownsTerminal: () => true,
+			isRendererOutput: () => false,
+			record: (_source, text) => texts.push(text),
+		});
+		try {
+			traceFromHere();
+		} finally {
+			remove();
+		}
+	});
+	assert.equal(texts.length, 1);
+	assert.match(texts[0]!(), /^Trace: here\n\s+at traceFromHere /);
+});
+
+test("keeps one console state from before the renderer owns the terminal until after, for timers, counts and groups (#6977)", async () => {
+	const kept: string[] = [];
+	let owns = false;
+	await withFakeTerminal((terminal) => {
+		const remove = installTerminalOutputGuard({
+			ownsTerminal: () => owns,
+			isRendererOutput: () => false,
+			record: (_source, text) => kept.push(text()),
+		});
+		try {
+			console.time("t");
+			console.count("c");
+			console.group("g");
+			console.log("before");
+			owns = true;
+			console.timeEnd("t");
+			console.count("c");
+			console.log("during");
+			console.time("u");
+			owns = false;
+			console.groupEnd();
+			console.timeEnd("u");
+			console.count("c");
+		} finally {
+			remove();
+		}
+		assert.deepEqual(terminal.console, [], "the guard's console wrote what depends on its state");
+		assert.equal(terminal.stderr.length, 0);
+		assert.deepEqual(terminal.stdout.slice(0, 3), ["c: 1\n", "g\n", "  before\n"]);
+		assert.match(terminal.stdout[3]!, new RegExp(`^u: ${TIMING}\\n$`));
+		assert.deepEqual(terminal.stdout.slice(4), ["c: 3\n"]);
+	});
+	assert.equal(kept.length, 3);
+	assert.match(kept[0]!, new RegExp(`^  t: ${TIMING}\\n$`), "a timer started before the renderer ends while it draws");
+	assert.deepEqual(kept.slice(1), ["  c: 2\n", "  during\n"]);
 });
 
 test("drops output a record writes while it keeps other output, instead of looping or reaching the terminal (#6977)", async () => {
@@ -531,4 +649,121 @@ test("lets the renderer's own frames through while it owns the terminal (#6977)"
 		}
 		assert.deepEqual(terminal.stdout, ["frame"]);
 	});
+});
+
+/** A native module whose panic messages are held in `held` while its panic output is `buffer`. */
+function stubNatives(): { modes: string[]; held: string[]; natives: NativePanicOutput } {
+	const modes: string[] = [];
+	const held: string[] = [];
+	return {
+		modes,
+		held,
+		natives: { setPanicOutput: (mode) => modes.push(mode), takePanicMessages: () => held.splice(0) },
+	};
+}
+
+test("has the native module hold its panics while the renderer owns the terminal, and keeps each one once (#6977)", async () => {
+	const stub = stubNatives();
+	const kept: Array<[TerminalOutputSource, string]> = [];
+	let loads = 0;
+	await withFakeTerminal((terminal) => {
+		const renderer = new TuiAltScreen(new HandOffTerminal(80, 24));
+		const remove = installTerminalOutputGuard({
+			ownsTerminal: () => renderer.isRunning,
+			isRendererOutput: () => false,
+			record: (source, text) => kept.push([source, text()]),
+			watchOwnership: (listener) => renderer.onRunningChange(listener),
+			natives: () => {
+				loads++;
+				return stub.natives;
+			},
+		});
+		try {
+			assert.equal(loads, 0, "the native module is loaded only once the renderer owns the terminal");
+			renderer.start();
+			assert.deepEqual(stub.modes, ["buffer"]);
+			stub.held.push("first panic");
+			renderer.handOffTerminal();
+			assert.deepEqual(kept, [["panic", "first panic"]]);
+			renderer.start();
+			stub.held.push("second panic");
+			renderer.stop();
+			renderer.stop();
+			renderer.start();
+			stub.held.push("third panic");
+		} finally {
+			remove();
+			remove();
+			renderer.stop();
+		}
+		assert.equal(reached(terminal), 0);
+	});
+	assert.deepEqual(stub.modes, ["buffer", "stderr", "buffer", "stderr", "buffer", "stderr"]);
+	assert.deepEqual(kept, [
+		["panic", "first panic"],
+		["panic", "second panic"],
+		["panic", "third panic"],
+	]);
+	assert.equal(loads, 1);
+});
+
+/** A Bun child that loads the debug module, holds a panic, and exits. */
+const EXITING_CHILD_TIMEOUT_MS = 60_000;
+
+test("keeps the panics the native module still holds as the process exits, once, in the debug log (#6977)", {
+	timeout: EXITING_CHILD_TIMEOUT_MS,
+}, () => {
+	const agentDir = makeTempDirectory("atomic-panic-exit-");
+	try {
+		const source = moduleDir(import.meta.url);
+		const debug = pathToFileURL(join(source, "../src/core/debug.ts")).href;
+		const guard = pathToFileURL(join(source, "../src/core/terminal-output-guard.ts")).href;
+		const script = `
+			import { writeSync } from "node:fs";
+			import { reportDebugAsync } from ${JSON.stringify(debug)};
+			import { installTerminalOutputGuard } from ${JSON.stringify(guard)};
+			const modes = [];
+			const held = [];
+			let owns = false;
+			let notify = () => {};
+			// As in a session, the debug log has written before the guard is installed, so its exit flush comes first.
+			void reportDebugAsync("engine", "before-guard", {});
+			installTerminalOutputGuard({
+				ownsTerminal: () => owns,
+				isRendererOutput: () => false,
+				record: (source, text) => void reportDebugAsync("engine", "terminal-output", { source, text: text() }),
+				watchOwnership: (listener) => {
+					notify = listener;
+					return () => {};
+				},
+				natives: () => ({ setPanicOutput: (mode) => modes.push(mode), takePanicMessages: () => held.splice(0) }),
+			});
+			owns = true;
+			notify(true);
+			held.push("panicked before exit");
+			process.on("exit", () => writeSync(1, JSON.stringify(modes)));
+			process.exit(0);
+		`;
+		const result = spawnSyncCollect([bunExecutable(), "--eval", script], {
+			env: createChildProcessEnvironment(undefined, {
+				...process.env,
+				ATOMIC_DEBUG: "1",
+				ATOMIC_CODING_AGENT_DIR: agentDir,
+			}),
+			timeout: EXITING_CHILD_TIMEOUT_MS,
+		});
+		assert.equal(result.exitCode, 0, result.stderr.toString());
+		assert.deepEqual(JSON.parse(result.stdout.toString()), ["buffer", "stderr"]);
+		const records = readFileSync(join(agentDir, "atomic-debug.log"), "utf8")
+			.trimEnd()
+			.split("\n")
+			.map((line) => JSON.parse(line) as { event: string; data: Record<string, string> })
+			.filter((record) => record.event === "terminal-output");
+		assert.deepEqual(
+			records.map((record) => record.data),
+			[{ source: "panic", text: "panicked before exit" }],
+		);
+	} finally {
+		removeTempDirectory(agentDir);
+	}
 });

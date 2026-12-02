@@ -235,7 +235,7 @@ test("interactive mode shows the engine's duplicate-tool warning under [Extensio
 
 test("[Extension issues] shows an engine's load error as text, without the terminal control sequences it quotes (#6977)", async () => {
 	const { loader, extensionPath } = createExtensionFixture(
-		'export default function () { throw new Error("bad \\u001b]2;PWNED\\u0007 title"); }',
+		'export default function () { throw new Error("bad \\u001b]2;PWNED\\u0007 title\\u001b[2J\\u001b[H"); }',
 	);
 	await loader.reload();
 	pair = await createEngineHostPair({ resourceLoader: loader });
@@ -246,7 +246,10 @@ test("[Extension issues] shows an engine's load error as text, without the termi
 
 	const rendered = renderReloadDiagnostics(pair.runtime);
 	assert.doesNotMatch(rendered, /\u001b|\u0007/);
-	assert.equal(rendered, `[Extension issues]\n${extensionPath}: Failed to load extension: bad  ]2;PWNED  title`);
+	assert.equal(
+		rendered,
+		`[Extension issues]\n${extensionPath}: Failed to load extension: bad  ]2;PWNED  title [2J [H`,
+	);
 });
 
 test("an engine that reports no load issues, or a session in this process, shows no [Extension issues] (#4968)", async () => {

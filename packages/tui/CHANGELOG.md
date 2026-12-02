@@ -6,7 +6,7 @@ This package is Atomic's fork of `@earendil-works/pi-tui`. Its history up to the
 
 ### Added
 
-- `TUI.isRunning` says whether a renderer draws on its terminal, from `start()` until `stop()` or `handOffTerminal()`, so a host can tell when other output would be drawn over the screen. It is optional in the `TUI` interface, so other implementations still type-check ([#6977](https://github.com/bastani-inc/atomic/issues/6977))
+- `TUI.isRunning` says whether a renderer draws on its terminal, from `start()` until `stop()` or `handOffTerminal()`, and `TUI.onRunningChange()` calls a listener each time that changes, so a host can tell when other output would be drawn over the screen. Both are optional in the `TUI` interface, so other implementations still type-check ([#6977](https://github.com/bastani-inc/atomic/issues/6977))
 
 ## [0.10.26] - 2026-12-01
 
