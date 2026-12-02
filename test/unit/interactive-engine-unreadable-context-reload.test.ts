@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, vi } from "vitest";
@@ -131,7 +131,9 @@ for (const [mode, storage] of [
 	unreadableTest(
 		`an AGENTS.md that cannot be read is listed once in the chat after each /reload while it stays unreadable, and not once it can be read, ${mode} (#6977)`,
 		async () => {
-			const root = mkdtempSync(join(tmpdir(), "atomic-unreadable-context-reload-"));
+			// The CLI names the file under its own working directory, which is the real path: on macOS the temporary
+			// directory is reached through the /var -> /private/var link.
+			const root = realpathSync(mkdtempSync(join(tmpdir(), "atomic-unreadable-context-reload-")));
 			const cwd = join(root, "project");
 			const agentDir = join(root, "agent");
 			const agentsFile = join(cwd, "AGENTS.md");
