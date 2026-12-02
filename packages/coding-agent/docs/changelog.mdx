@@ -10,6 +10,25 @@ description: "What's new in Atomic"
   The publish-release skill regenerates this page as part of preparing the release PR.
 */}
 
+<Update label="December 1, 2026" description="0.10.27-alpha.1">
+
+Atomic tells models exactly what was wrong with an invalid tool call, so they fix it on the next try, and keeps a collapsed subagent status short.
+
+**Tool calls**
+
+- **Fix a malformed wait in one retry.** When a model sends a malformed wait to `bash`, `powershell`, `read`, `search` or `subagent`, one error names every problem: a missing `id`, each field to remove, such as `timeout` or `wait`, and a bad `budgetMs`. It gives an example in that tool's own task ID format, so models such as GPT-6.2 Astra stop repeating the same call ([#6971](https://github.com/bastani-inc/atomic/issues/6971), [#6973](https://github.com/bastani-inc/atomic/pull/6973)).
+- **See which field a tool doesn't take.** Argument validation names each unknown field and lists the fields the tool takes ([#6973](https://github.com/bastani-inc/atomic/pull/6973)).
+- **Set an Intercom ask's wait where it works.** `intercom` rejects a top-level `budgetMs` or `timeout` on `ask`, which it used to ignore, says to use `wait: { budgetMs }` instead, and names every missing field at once ([#6973](https://github.com/bastani-inc/atomic/pull/6973)).
+- **Clearer errors from kill and todo.** `kill` given a subagent's task ID says to stop it with `subagent({ action: "quit", id })`, and a `todo` call without an `id` names the action that needs one ([#6973](https://github.com/bastani-inc/atomic/pull/6973)).
+- **Search with `query` when `queries` is empty.** `web_search` searches `query` instead of failing with "No query provided" ([#6973](https://github.com/bastani-inc/atomic/pull/6973)).
+- **Ask questions with long headers.** `ask_user_question` shortens a header over 16 characters with "…" instead of rejecting the call ([#6973](https://github.com/bastani-inc/atomic/pull/6973)).
+
+**Subagents**
+
+- **Keep a collapsed status short.** A collapsed `subagent` status shows the first three rows of a long task and the expand key instead of the whole task ([#6972](https://github.com/bastani-inc/atomic/issues/6972), [#6973](https://github.com/bastani-inc/atomic/pull/6973)).
+
+</Update>
+
 <Update label="December 1, 2026" description="0.10.26">
 
 Atomic puts what you type ahead of background traffic, keeps API keys off the screen at login, and fixes images in subagent chats and while scrolling.
