@@ -11,8 +11,8 @@ import {
 import { open, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, sep } from "node:path";
 import { promisify } from "node:util";
-import chalk from "chalk";
 import { getAgentDir, getAgentDirs } from "../config.js";
+import { warnDeprecation } from "../utils/deprecation.js";
 import { pathExists as exists } from "../utils/path-exists.ts";
 import { canonicalizePath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
@@ -20,14 +20,18 @@ import { findGitPaths, findGitPathsAsync } from "./footer-data-provider.ts";
 
 type ContextFile = { path: string; content: string };
 
-const emitWarningDefault = (message: string): void => {
-	console.error(message);
-};
+/**
+ * Tell the person using Atomic about a context or prompt file it could not read, once: in the chat while the interactive
+ * UI runs, where console output is kept off the screen, and on stderr otherwise.
+ */
+export function warnUnreadableResource(message: string): void {
+	warnDeprecation(message, { level: "warning", showInUi: true });
+}
 
 export async function resolvePromptInput(
 	input: string | undefined,
 	description: string,
-	onWarning: (message: string) => void = emitWarningDefault,
+	onWarning: (message: string) => void = warnUnreadableResource,
 ): Promise<string | undefined> {
 	if (!input) {
 		return undefined;
@@ -37,7 +41,7 @@ export async function resolvePromptInput(
 		try {
 			return stripBom(await readFile(input, "utf-8"));
 		} catch (error) {
-			onWarning(chalk.yellow(`Warning: Could not read ${description} file ${input}: ${error}`));
+			onWarning(`Could not read ${description} file ${input}: ${error}`);
 			return input;
 		}
 	}
@@ -94,7 +98,7 @@ function loadContextFileFromDir(dir: string): ContextFile | null {
 			const code = (error as NodeJS.ErrnoException).code;
 			if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR" || code === "ELOOP") continue;
 			if ((code === "EACCES" || code === "EPERM") && !isExistingFileAfterOpenErrorSync(filePath)) continue;
-			console.error(chalk.yellow(`Warning: Could not read ${filePath}: ${error}`));
+			warnUnreadableResource(`Could not read ${filePath}: ${error}`);
 		}
 	}
 	return null;
@@ -102,7 +106,7 @@ function loadContextFileFromDir(dir: string): ContextFile | null {
 
 async function loadContextFileFromDirAsync(
 	dir: string,
-	onWarning: (message: string) => void = emitWarningDefault,
+	onWarning: (message: string) => void = warnUnreadableResource,
 ): Promise<ContextFile | null> {
 	for (const filename of CONTEXT_FILE_NAMES) {
 		const filePath = join(dir, filename);
@@ -121,7 +125,7 @@ async function loadContextFileFromDirAsync(
 			const code = (error as NodeJS.ErrnoException).code;
 			if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR" || code === "ELOOP") continue;
 			if ((code === "EACCES" || code === "EPERM") && !(await isExistingFileAfterOpenErrorAsync(filePath))) continue;
-			onWarning(chalk.yellow(`Warning: Could not read ${filePath}: ${error}`));
+			onWarning(`Could not read ${filePath}: ${error}`);
 		}
 	}
 	return null;
@@ -218,7 +222,7 @@ function findShadowedContextFile(cwd: string): string | undefined {
 
 async function findShadowedContextFileAsync(
 	cwd: string,
-	onWarning: (message: string) => void = emitWarningDefault,
+	onWarning: (message: string) => void = warnUnreadableResource,
 ): Promise<string | undefined> {
 	const gitPaths = await findGitPathsAsync(cwd);
 	if (!gitPaths) return undefined;
@@ -291,7 +295,7 @@ export function loadProjectContextFiles(options: ProjectContextFileOptions): Arr
 
 export async function loadProjectContextFilesAsync(
 	options: ProjectContextFileOptions,
-	onWarning: (message: string) => void = emitWarningDefault,
+	onWarning: (message: string) => void = warnUnreadableResource,
 ): Promise<ContextFile[]> {
 	const resolvedCwd = resolvePath(options.cwd);
 	const agentDirs = contextAgentDirs(resolvePath(options.agentDir));

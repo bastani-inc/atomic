@@ -1,4 +1,4 @@
-import type { Terminal } from "@bastani/atomic-tui";
+import { stripTerminalSequences, type Terminal } from "@bastani/atomic-tui";
 import { main } from "../../../packages/coding-agent/src/main.ts";
 import type { InteractiveMode } from "../../../packages/coding-agent/src/modes/interactive/interactive-mode.ts";
 import { IsolatedInteractiveRuntime } from "../../../packages/coding-agent/src/modes/interactive-engine/isolated-runtime.ts";
@@ -147,6 +147,9 @@ async function runHost(): Promise<void> {
 					});
 				}
 				else if (command.type === "state") terminal.snapshot(mode);
+				else if (command.type === "chat_text") {
+					report({ type: "chat_text", output: mode ? stripTerminalSequences(mode.chatContainer.render(200).join("\n")) : undefined });
+				}
 				else if (command.type === "mutate") void mutateSession();
 				else if (command.type === "reload") void reloadSession();
 				else if (command.type === "autocomplete" && typeof command.data === "string") void reportAutocomplete(mode, command.data);

@@ -592,6 +592,16 @@ export interface TUI extends Component {
 	terminal: Terminal;
 	onDebug?: () => void;
 	readonly fullRedraws: number;
+	/**
+	 * Whether this renderer draws on its terminal: from `start()` until `stop()` or `handOffTerminal()`. Optional for
+	 * implementations outside this package; the built-in renderers always report it.
+	 */
+	readonly isRunning?: boolean;
+	/**
+	 * Call `listener` with `isRunning` each time it changes, until the returned function is called. Optional, like
+	 * `isRunning`.
+	 */
+	onRunningChange?(listener: (running: boolean) => void): () => void;
 	addChild(component: Component): void;
 	removeChild(component: Component): void;
 	clear(): void;
@@ -664,6 +674,8 @@ export abstract class TuiBase extends Container implements TUI {
 	private clearOnShrink = false;
 	protected fullRedrawCount = 0;
 	protected stopped = false;
+	private running = false;
+	private readonly runningListeners = new Set<(running: boolean) => void>();
 	protected stopOutput: Promise<void> = Promise.resolve();
 	/**
 	 * Color queries waiting for their DA1 reply, oldest first. Terminals answer in order, so color
@@ -681,6 +693,23 @@ export abstract class TuiBase extends Container implements TUI {
 	protected overlayVisibilityVersion = 0;
 	private overlayStack: OverlayStackEntry[] = [];
 	private renderedOverlayLayouts: RenderedOverlayLayout[] = [];
+
+	get isRunning(): boolean {
+		return this.running;
+	}
+
+	onRunningChange(listener: (running: boolean) => void): () => void {
+		this.runningListeners.add(listener);
+		return () => {
+			this.runningListeners.delete(listener);
+		};
+	}
+
+	private setRunning(running: boolean): void {
+		if (this.running === running) return;
+		this.running = running;
+		for (const listener of [...this.runningListeners]) listener(running);
+	}
 
 	get hasOverlayEntries(): boolean {
 		return this.overlayStack.length > 0;
@@ -1120,6 +1149,7 @@ export abstract class TuiBase extends Container implements TUI {
 
 	start(): void {
 		this.stopped = false;
+		this.setRunning(true);
 		process.off("exit", this.exitRestoreHandler);
 		process.on("exit", this.exitRestoreHandler);
 		this.beforeTerminalStart();
@@ -1212,6 +1242,7 @@ export abstract class TuiBase extends Container implements TUI {
 
 	stop(options: TuiStopOptions = {}): void {
 		this.stopped = true;
+		this.setRunning(false);
 		process.off("exit", this.exitRestoreHandler);
 		this.cancelRenderTimer();
 		if (this.terminalColorSchemeNotificationsEnabled) {
@@ -1238,6 +1269,7 @@ export abstract class TuiBase extends Container implements TUI {
 			return;
 		}
 		this.stopped = true;
+		this.setRunning(false);
 		process.off("exit", this.exitRestoreHandler);
 		this.cancelRenderTimer();
 		this.terminal.handOff(held);

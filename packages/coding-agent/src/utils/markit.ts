@@ -15,15 +15,16 @@ export interface MarkitConversionResult {
  * `mupdf/dist/mupdf.js` builds that module at import time from
  * `globalThis["$libmupdf_wasm_Module"]`. A PDF with a damaged `/FlateDecode`
  * stream therefore writes diagnostics straight to the terminal. Capture a
- * bounded batch and deliver it through the active TUI sink or console.log.
- * RPC mode's stdout guard forwards console.log to the host through stderr.
+ * bounded batch and deliver it through the active sink, which interactive mode
+ * points at the debug log, or console.log. RPC mode's stdout guard forwards
+ * console.log through stderr, which an interactive host keeps in its debug log.
  */
 const MUPDF_MODULE_GLOBAL = "$libmupdf_wasm_Module";
 const MAX_MUPDF_DIAGNOSTIC_LINES = 32;
 const MAX_MUPDF_DIAGNOSTIC_LENGTH = 4096;
 let diagnosticSink: ((message: string) => void) | undefined;
 
-/** Bind the in-process interactive renderer for its lifetime. */
+/** Bind where MuPDF diagnostics go while an interactive session draws on the terminal. */
 export function setMarkitDiagnosticSink(sink: (message: string) => void): () => void {
 	const previous = diagnosticSink;
 	diagnosticSink = sink;

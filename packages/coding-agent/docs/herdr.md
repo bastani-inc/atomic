@@ -67,7 +67,7 @@ If Atomic does not appear in Herdr:
 
 Custom launchers must supply `HERDR_ENV=1` along with non-empty `HERDR_BIN_PATH`, `HERDR_PANE_ID`, and `HERDR_SOCKET_PATH` values. See [Herdr's integration guide](https://herdr.dev/docs/integrations/#integrate-your-own-agent).
 
-Status calls time out quickly, never interrupt the agent, and log each error category to stderr at most once per session. Reloading or compacting a session keeps Atomic registered while enabled; if status stops updating, check Herdr's connection and run `/reload` (Atomic does not poll to reconnect).
+Status calls time out quickly, never interrupt the agent, and log each error category at most once per session: to stderr, or in an interactive session to the [debug log](/development#debugging) while debug mode is on. Reloading or compacting a session keeps Atomic registered while enabled; if status stops updating, check Herdr's connection and run `/reload` (Atomic does not poll to reconnect).
 
 ## Privacy
 

@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { getAncestorDirectories, loadProjectContextFilesAsync } from "../src/core/resource-loader-context-files.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
+import { clearDeprecationWarningsForTests, setDeprecationWarningSink } from "../src/utils/deprecation.js";
 
 describe("project context ancestor traversal", () => {
 	it("terminates at a Windows drive root using dirname fixed points", () => {
@@ -70,6 +73,102 @@ describe("project context ancestor traversal", () => {
 				assert.doesNotMatch(warnings[0]!, /blocked-agent/);
 			} finally {
 				await chmod(untraversableAgentDir, 0o755).catch(() => {});
+				await chmod(unreadableFile, 0o644).catch(() => {});
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"shows an unreadable AGENTS.md once, as a warning for the chat, however often resources reload (#6977)",
+		async () => {
+			const root = await mkdtemp(join(tmpdir(), "atomic-context-unreadable-"));
+			const agentDir = join(root, "agent");
+			const projectDir = join(root, "project");
+			const unreadableFile = join(projectDir, "AGENTS.md");
+			const shown: Array<[string, string | undefined]> = [];
+			const restore = setDeprecationWarningSink((message, { level }) => shown.push([message, level]));
+			const printed = [
+				vi.spyOn(console, "error").mockImplementation(() => {}),
+				vi.spyOn(console, "warn").mockImplementation(() => {}),
+			];
+			try {
+				await Promise.all([mkdir(agentDir), mkdir(projectDir)]);
+				await writeFile(unreadableFile, "secret");
+				await chmod(unreadableFile, 0o000);
+				const settingsManager = await SettingsManager.createAsync(projectDir, agentDir, { projectTrusted: true });
+				const loader = new DefaultResourceLoader({
+					cwd: projectDir,
+					agentDir,
+					settingsManager,
+					builtinPackagePaths: [],
+					noExtensions: true,
+					noSkills: true,
+					noPromptTemplates: true,
+					noThemes: true,
+				});
+				await loader.reload();
+				await loader.reload();
+
+				assert.equal(shown.length, 1, JSON.stringify(shown));
+				assert.ok(shown[0]![0].startsWith(`Could not read ${unreadableFile}: Error: EACCES`), shown[0]![0]);
+				assert.equal(shown[0]![1], "warning");
+				assert.deepEqual(
+					printed.map((spy) => spy.mock.calls.length),
+					[0, 0],
+					"nothing is printed over the screen",
+				);
+			} finally {
+				restore();
+				clearDeprecationWarningsForTests();
+				vi.restoreAllMocks();
+				await chmod(unreadableFile, 0o644).catch(() => {});
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"keeps an unreadable AGENTS.md for the resource listing instead of warning, as of the last reload, when told to (#6977)",
+		async () => {
+			const root = await mkdtemp(join(tmpdir(), "atomic-context-diagnostics-"));
+			const agentDir = join(root, "agent");
+			const projectDir = join(root, "project");
+			const unreadableFile = join(projectDir, "AGENTS.md");
+			const shown: string[] = [];
+			const restore = setDeprecationWarningSink((message) => shown.push(message));
+			try {
+				await Promise.all([mkdir(agentDir), mkdir(projectDir)]);
+				await writeFile(unreadableFile, "secret");
+				await chmod(unreadableFile, 0o000);
+				const settingsManager = await SettingsManager.createAsync(projectDir, agentDir, { projectTrusted: true });
+				const loader = new DefaultResourceLoader({
+					cwd: projectDir,
+					agentDir,
+					settingsManager,
+					builtinPackagePaths: [],
+					noExtensions: true,
+					noSkills: true,
+					noPromptTemplates: true,
+					noThemes: true,
+					reportUnreadableContextFiles: false,
+				});
+				await loader.reload();
+				const [diagnostic, ...rest] = loader.getContextDiagnostics();
+				assert.deepEqual(rest, []);
+				assert.equal(diagnostic?.type, "warning");
+				assert.ok(
+					diagnostic?.message.startsWith(`Could not read ${unreadableFile}: Error: EACCES`),
+					diagnostic?.message,
+				);
+
+				await chmod(unreadableFile, 0o644);
+				await loader.reload();
+				assert.deepEqual(loader.getContextDiagnostics(), []);
+				assert.deepEqual(shown, [], "no warning goes to the chat");
+			} finally {
+				restore();
+				clearDeprecationWarningsForTests();
 				await chmod(unreadableFile, 0o644).catch(() => {});
 				await rm(root, { recursive: true, force: true });
 			}

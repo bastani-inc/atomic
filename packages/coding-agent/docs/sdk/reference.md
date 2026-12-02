@@ -1029,6 +1029,7 @@ Key `DefaultResourceLoader` discovery options:
 - `noSkills`: set `true` to disable automatic skill discovery (paths in `additionalSkillPaths` still load).
 - `additionalExtensionPaths`, `noExtensions`, `disabledBuiltinExtensions`, `extensionFactories`: control extension loading and inline builtin extensions.
 - `additionalPromptTemplatePaths`, `noPromptTemplates`, `additionalThemePaths`, `noThemes`, `noContextFiles`: add or disable prompt templates, themes, and `AGENTS.md` context files.
+- `reportUnreadableContextFiles`: by default a reload warns once about each context or system prompt file it finds but cannot read. Set `false` when you show `loader.getContextDiagnostics()` yourself, or embed `InteractiveMode`, which lists them after each reload. A loader built from another's inheritance snapshot follows it, and `createAgentSession` takes the same option for the loader it creates when you pass none.
 
 Package MCP servers discovered by `DefaultResourceLoader` connect through the bundled MCP client extension and register their tools as `mcp__<server>__<tool>` (defaulting to `codemode` exposure). Extensions can also register MCP servers dynamically with `atomic.registerMcpServer(name, config)` and inspect the merged package and extension list via `atomic.getMcpServerContributions()` (or subscribe with `atomic.onMcpServerContributionsChanged(listener)`). Custom `ResourceLoader` implementations can provide `getMcpServerContributions()` returning `McpServerContribution[]`; return only contributions allowed by your loader's trust policy. Normal MCP configuration overrides still apply. See [MCP servers](/mcp-servers) for connection and tool invocation.
 
@@ -1240,6 +1241,8 @@ const mode = new InteractiveMode(runtime, {
 
 await mode.run();
 ```
+
+While the TUI draws on your process's terminal, `InteractiveMode` keeps other output off the screen, your program's included: `console.*` calls and writes through `process.stdout` and `process.stderr` (when they are the terminal, not a file or pipe) go to the [debug log](/development#debugging) while debug mode is on, and `/debug` shows the most recent ones. Output reaches the terminal as usual before `run()` starts the TUI, while an external editor has the terminal, and after the mode stops. Show anything the user should see in the UI instead.
 
 If you quit the host or call `session.dispose()` during the initial interactive extension bind, `await mode.init()` or `await mode.run()` returns normally. The disposed session does not enter the input loop. This also applies when an incoming event or a pending provider retry started the UI. Track your own shutdown request instead of checking for `code: "SessionClosed"` errors to detect it.
 

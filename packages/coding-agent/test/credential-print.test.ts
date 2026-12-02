@@ -1954,7 +1954,7 @@ describe("credential egress chokepoint", () => {
 
 	/** Every function that reaches the real stdout the guard protects. */
 	const RAW_STDOUT_WRITER =
-		/(?:writeRawStdoutOnce|writeRawStdoutControl|writeRawStdout|process\.stdout\.write)\s*\(/gu;
+		/(?:writeRawStdoutOnce|writeRawStdoutControl|writeRawStdout|writeTerminalControl|process\.stdout\.write)\s*\(/gu;
 
 	/** Console methods that reach stdout when the guard has not taken it over. */
 	const CONSOLE_WRITER = /console\.(?:log|info|debug|dir)\s*\(/gu;
@@ -2019,6 +2019,8 @@ describe("credential egress chokepoint", () => {
 		`cli/auth-terminal.ts: process.stdout.write(message)`,
 		`cli/blueprint-command.ts: process.stdout.write(text)`,
 		`cli/credential-print.ts: writeRawStdoutOnce(payload)`,
+		// Writes only what writeTerminalControl is given; each caller of it is listed here.
+		`core/terminal-output-guard.ts: process.stdout.write(sequence)`,
 		// Usage stdout contains only fixed help or the normalized account report, not credentials or provider response bodies.
 		`main.ts: writeRawStdout(usageHelp)`,
 		`main.ts: writeRawStdout(args.includes("--json") ? \`\${JSON.stringify(report)}\\n\` : formatUsageReport(report))`,
@@ -2048,7 +2050,7 @@ describe("credential egress chokepoint", () => {
 		`modes/rpc/rpc-output-buffer.ts: writeRawStdout(serializeRpcOutputRecord(record))`,
 		`package-manager-cli.ts: process.stdout.write(chalk.dim(\`\${event.message}\\n\`))`,
 		`package-manager-cli.ts: process.stdout.write(chalk.yellow(\`\${event.message}\\n\`))`,
-		`utils/clipboard.ts: process.stdout.write(\`\\x1b]52;c;\${encoded}\\x07\`)`,
+		`utils/clipboard.ts: writeTerminalControl(\`\\x1b]52;c;\${encoded}\\x07\`)`,
 	];
 
 	const modules = sourceFiles(SRC_ROOT).map((path) => ({

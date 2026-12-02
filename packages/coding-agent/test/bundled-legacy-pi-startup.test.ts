@@ -252,16 +252,31 @@ it(
 );
 
 it(
-	"skips a broken legacy extension when RPC is serving the interactive host",
+	"skips a broken legacy extension when RPC is serving the interactive host, which lists it once under its issues (#6977)",
 	async () => {
 		const result = await run(
 			"broken-interactive",
 			'throw new Error("legacy dependency unavailable"); export default () => {};',
 			"interactive",
 		);
-		expect(result.stderr).toContain("legacy.ts");
-		expect(result.stderr).toContain("legacy dependency unavailable");
-		expect(result.stdout).toContain('"id":"probe"');
+		const lines = result.stdout.split("\n");
+		const probe = lines
+			.map((line) => {
+				try {
+					return JSON.parse(line) as {
+						id?: string;
+						data?: { resourceErrors?: { path: string; error: string }[] };
+					};
+				} catch {
+					return undefined;
+				}
+			})
+			.find((event) => event?.id === "probe");
+		const issues = JSON.stringify(probe?.data?.resourceErrors ?? []);
+		expect(issues, result.stderr).toContain("legacy.ts");
+		expect(issues).toContain("legacy dependency unavailable");
+		expect(lines.filter((line) => line.includes("legacy dependency unavailable"))).toHaveLength(1);
+		expect(result.stderr).not.toContain("legacy dependency unavailable");
 		expect(result.stdout).toContain('"success":true');
 		expect(result.stderr).not.toContain("missing sourcemaps");
 	},

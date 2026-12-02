@@ -41,6 +41,7 @@ import { type CwdVerdict, checkLaunchCwd } from "../../shared/launch-cwd.js";
 import { collectKnownModelProviders, toModelInfo } from "../../shared/model-info.js";
 import { createCandidateModelResolver } from "../../shared/model-resolution.js";
 import { getCurrentSubagentDepth, type IntercomEventBus, type RunSyncOptions } from "../../shared/types.js";
+import { noticeForUser } from "../../shared/user-notice.js";
 import { inheritedIntercomGroup } from "../shared/intercom-group.js";
 import { currentModelFullId } from "../shared/model-fallback.js";
 import { resolveSessionModelScope } from "../shared/model-scope.js";
@@ -505,7 +506,9 @@ function reportSettingsNotHeldDiagnostic(
 			// A failing diagnostic listener must never abort subagent restoration.
 		}
 	}
-	if (!delivered) console.warn(`atomic-subagents: ${message}`);
+	// The restored subagent runs with its launch model and thinking level, not the ones it was switched to, which the
+	// person can switch to again; the host's diagnostics show it as a warning too.
+	if (!delivered) noticeForUser(`atomic-subagents: ${message}`, "warning");
 	void reportDebugAsync("storage", "subagent-restore-settings-not-held", {
 		childId: record.childId,
 		childSessionId: sessionManager.getSessionId(),
@@ -722,8 +725,13 @@ async function continueChildWhereItWorked(
 			settingsManager,
 			savedProjectTrustAsync(agentDir, settingsManager),
 		),
+		// The warnings are about the subagent's blueprint builds (one that failed, or did not finish and was set aside),
+		// which the person can fix, as `/resume` shows them in the chat. A notice that only informs goes to the debug log.
 		onNotices: (notices) => {
-			for (const notice of notices) console.warn(`atomic-subagents: ${notice.message}`);
+			for (const notice of notices) {
+				if (notice.type === "warning") noticeForUser(`atomic-subagents: ${notice.message}`, "warning");
+				else void reportDebugAsync("storage", "subagent-restore-notice", { message: notice.message });
+			}
 		},
 	});
 }

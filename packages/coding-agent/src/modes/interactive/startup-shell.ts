@@ -27,6 +27,10 @@ import {
 import { ENV_HARDWARE_CURSOR, getEnvValue } from "../../config.js";
 import { KEYBINDINGS, KeybindingsManager } from "../../core/keybindings.ts";
 import { SETTINGS_DEFAULTS } from "../../core/settings-defaults.ts";
+import {
+	installPendingTerminalOutputGuard,
+	type PendingTerminalOutputGuard,
+} from "../../core/terminal-output-guard.ts";
 import { applyEarlyInputChunk, type EarlyInputState, linkStartupShell } from "../../main-early-input.ts";
 import { CustomEditor } from "./components/custom-editor.ts";
 import { isPhysicalCtrlC } from "./interactive-key-identity.ts";
@@ -139,6 +143,9 @@ class StartupShell {
 		this.tui.setLayoutRoot(root);
 		this.tui.setFocus(this.editor);
 		this.tui.addInputListener((data) => this.route(data));
+		// The session's output guard goes in first, beneath the early editor's wrappers and what other code wraps while
+		// it shows: those keep their place once the session takes over (#6977).
+		outputGuard ??= installPendingTerminalOutputGuard();
 		this.restoreOutput = this.guardOutput();
 		try {
 			this.tui.start();
@@ -339,6 +346,14 @@ class StartupShell {
 }
 
 let shell: StartupShell | undefined;
+let outputGuard: PendingTerminalOutputGuard | undefined;
+
+/** The output guard the early editor installed for the session's interface to start, once; undefined without one. */
+export function takeStartupOutputGuard(): PendingTerminalOutputGuard | undefined {
+	const guard = outputGuard;
+	outputGuard = undefined;
+	return guard;
+}
 
 /** Shows the early editor for the session this process starts. */
 export function startStartupShell(plan: StartupShellPlan): void {

@@ -402,6 +402,8 @@ export interface RpcSessionState {
 	resourceErrors?: Array<{ path: string; error: string }>;
 	/** Extension load warnings of the last (re)load; absent on older RPC peers. */
 	resourceWarnings?: Array<{ path: string; warning: string }>;
+	/** Context and system prompt files the last (re)load could not read; absent on older RPC peers. */
+	resourceContextWarnings?: string[];
 }
 
 export interface RpcLogoutProviderResult {

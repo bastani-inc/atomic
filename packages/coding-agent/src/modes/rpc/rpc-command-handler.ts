@@ -401,6 +401,9 @@ export function createRpcCommandHandler({
 					resourceOverlaps: extensionResult.overlaps ?? [],
 					resourceErrors: extensionResult.errors,
 					resourceWarnings: extensionResult.warnings ?? [],
+					resourceContextWarnings: (session.resourceLoader.getContextDiagnostics?.() ?? []).map(
+						(diagnostic) => diagnostic.message,
+					),
 					resourceExtensions: extensionResult.extensions.map((extension) => ({
 						path: extension.path,
 						sourceInfo: extension.sourceInfo,

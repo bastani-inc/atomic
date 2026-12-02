@@ -8,6 +8,7 @@ import { afterEach, test, vi } from "vitest";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
 import { MemorySessionStore } from "../../packages/coding-agent/src/core/storage/session/memory-session-store.js";
 import type { SessionResume, SessionStore } from "../../packages/coding-agent/src/core/storage/session/types.js";
+import { clearDeprecationWarningsForTests } from "../../packages/coding-agent/src/utils/deprecation.js";
 import type { AgentConfig } from "../../packages/subagents/src/agents/agents.js";
 import {
 	SUBAGENT_CHILD_RECORD_TYPE,
@@ -57,6 +58,7 @@ const WORKER_AGENT: AgentConfig = {
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
 	while (cleanups.length > 0) await cleanups.pop()?.();
+	clearDeprecationWarningsForTests();
 });
 
 function tempDir(): string {
@@ -338,7 +340,7 @@ test("when a partial resume explicitly marks both axes not-held and leaves a sta
 	}
 });
 
-test("a throwing host diagnostic reporter does not abort restoration and falls back to console.warn", async () => {
+test("a throwing host diagnostic reporter does not abort restoration and falls back to a notice for the user, on stderr without a UI (#6977)", async () => {
 	const cwd = tempDir();
 	const { ctx, deps, observedOptions } = await setupCompactedChild(cwd, (resume) => ({
 		...resume,

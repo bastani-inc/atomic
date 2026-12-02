@@ -1,8 +1,4 @@
-import { Container } from "@bastani/atomic-tui";
 import { afterEach, expect, test, vi } from "vitest";
-import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
-import { initTheme } from "../src/modes/interactive/theme/theme.js";
-import { renderDiagnosticStatus } from "../src/modes/interactive-engine/engine-diagnostic-view.js";
 import { convertBufferWithMarkit, setMarkitDiagnosticSink } from "../src/utils/markit.js";
 
 const fixture = vi.hoisted(() => ({ lines: [] as string[], markdown: "converted" }));
@@ -46,20 +42,13 @@ test("bounds diagnostic count and oversized lines, and clears them between conve
 	}
 });
 
-// Regression #2965: in-process presentation must not sanitize the stored failure suffix.
-test("displays MuPDF controls inertly while retaining raw failure diagnostics", async () => {
-	initTheme("dark");
-	const mode = Object.create(InteractiveMode.prototype) as InteractiveMode;
-	Object.assign(mode, { chatContainer: new Container(), ui: { requestRender: vi.fn() } });
+// Regression #2965: the stored failure suffix keeps MuPDF's text as written.
+test("retains raw MuPDF failure diagnostics", async () => {
 	const line = "  MUPDF_BEFORE\x1b[2J\x1b[1;1HMUPDF_AFTER\x07\r\x9b2J  ";
 	fixture.lines = [line, line, ""];
 	fixture.markdown = "";
 	const raw: string[] = [];
-	const showStatus = vi.fn(mode.showStatus.bind(mode));
-	const dispose = setMarkitDiagnosticSink((message) => {
-		raw.push(message);
-		renderDiagnosticStatus(message, { showStatus });
-	});
+	const dispose = setMarkitDiagnosticSink((message) => raw.push(message));
 	try {
 		const result = await convertBufferWithMarkit(new Uint8Array(), ".pdf");
 		expect(result).toEqual({
@@ -68,25 +57,9 @@ test("displays MuPDF controls inertly while retaining raw failure diagnostics", 
 			error: `Conversion produced no output (mupdf: ${line}; ${line}; )`,
 		});
 		expect(raw).toEqual([`${line}\n${line}\n`]);
-		expect(showStatus.mock.calls[0]![0]).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/);
-		const rendered = mode.chatContainer.render(120).join("\n");
-		expect(rendered).not.toContain("\x1b[2J");
-		expect(rendered.match(/MUPDF_BEFOREMUPDF_AFTER/g)).toHaveLength(2);
 	} finally {
 		dispose();
 		fixture.markdown = "converted";
 		fixture.lines = [];
 	}
-});
-
-// Regression #2965: CSI must not consume printable text up to a later BEL (Node 26).
-test.each([
-	["\x1b[2J\x1b[1;1HAFTER\x07", "AFTER "],
-	["\x9b2JAFTER", "AFTER"],
-	["\x1b]0;hidden title\x07AFTER", "AFTER"],
-	["\x1b]0;hidden title\x1b\\AFTER", "AFTER"],
-])("preserves diagnostic text around terminal controls %j", (input, expected) => {
-	const showStatus = vi.fn();
-	renderDiagnosticStatus(`BEFORE${input}`, { showStatus });
-	expect(showStatus).toHaveBeenCalledExactlyOnceWith(`BEFORE${expected}`, true);
 });

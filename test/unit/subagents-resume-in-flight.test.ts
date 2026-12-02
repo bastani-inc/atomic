@@ -3,8 +3,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@bastani/atomic";
-import { afterEach, test, vi } from "vitest";
+import { afterEach, onTestFinished, test, vi } from "vitest";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
+import {
+	clearDeprecationWarningsForTests,
+	setDeprecationWarningSink,
+} from "../../packages/coding-agent/src/utils/deprecation.js";
 import { loadConfig } from "../../packages/subagents/src/extension/config.js";
 import registerSubagentExtension from "../../packages/subagents/src/extension/index.js";
 import {
@@ -40,17 +44,16 @@ function useSubagentConfig(config: string | undefined): void {
 	writeFileSync(join(agentDir, "extensions", "subagent", "config.json"), config);
 }
 
-function errorMessages(spy: { mock: { calls: string[][] } }): string[] {
-	return spy.mock.calls.map((call) => call.join(" "));
-}
-
 test("loadConfig accepts every resumeInFlight value without reporting (#3827)", () => {
 	const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+	const shown: string[] = [];
+	const restore = setDeprecationWarningSink((message) => shown.push(message));
+	onTestFinished(restore);
 	for (const mode of ["ask", "auto", "never"]) {
 		useSubagentConfig(JSON.stringify({ resumeInFlight: mode }));
 		assert.equal(loadConfig().resumeInFlight, mode);
 	}
-	assert.deepEqual(errors.mock.calls, []);
+	assert.deepEqual([errors.mock.calls, shown], [[], []]);
 });
 
 test("loadConfig leaves resumeInFlight unset when the config omits it (#3827)", () => {
@@ -59,13 +62,18 @@ test("loadConfig leaves resumeInFlight unset when the config omits it (#3827)", 
 });
 
 test("loadConfig reports an invalid resumeInFlight and ignores only that setting (#3827)", () => {
-	const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+	const shown: string[] = [];
+	const restore = setDeprecationWarningSink((message) => shown.push(message));
+	onTestFinished(() => {
+		restore();
+		clearDeprecationWarningsForTests();
+	});
 	for (const invalid of ["sometimes", true, 1, null]) {
 		useSubagentConfig(JSON.stringify({ resumeInFlight: invalid, parallel: { maxTasks: 7 } }));
 
 		assert.deepEqual(loadConfig(), { parallel: { maxTasks: 7 } });
 		assert.match(
-			errorMessages(errors).at(-1) ?? "",
+			shown.at(-1) ?? "",
 			new RegExp(
 				`"resumeInFlight" must be "ask", "auto", or "never", got ${JSON.stringify(invalid).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`,
 			),

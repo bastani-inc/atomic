@@ -35,8 +35,18 @@ const SHOWN_NOTICES_LOCK_POLL_MS = 10;
 const SHOWN_NOTICES_LOCK_STALE_MS = 10_000;
 const lockPoll = new Int32Array(new SharedArrayBuffer(4));
 
+/** How a UI shows a message that is not about a deprecation: as an error, a warning, or a plain notice. */
+export type NoticeLevel = "info" | "warning" | "error";
+
 export interface DeprecationOptions {
 	showInUi?: boolean;
+	/** Set for a message that is not about a deprecation, such as a startup diagnostic: how it is labelled and shown. */
+	level?: NoticeLevel;
+	/**
+	 * Hold the message for the next sink installed instead of writing it to stderr now, such as one the interactive
+	 * engine relayed before its host's UI started. It is written to stderr as the process exits if no sink showed it.
+	 */
+	forUi?: boolean;
 	/** Hold the warning while {@link holdDeprecationWarnings} holds this key. */
 	hold?: string;
 	/**
@@ -46,8 +56,11 @@ export interface DeprecationOptions {
 	once?: string;
 }
 
-/** Where warnings are shown while a UI owns the terminal. `once` identifies a notice shown once across starts. */
-export type DeprecationWarningSink = (message: string, notice: { once?: string }) => void;
+/**
+ * Where warnings are shown while a UI owns the terminal. `once` identifies a notice shown once across starts; `level`
+ * is set for a message that is not about a deprecation.
+ */
+export type DeprecationWarningSink = (message: string, notice: { once?: string; level?: NoticeLevel }) => void;
 
 interface ShownNotices {
 	path: string;
@@ -59,7 +72,7 @@ type DeprecationRegistry = typeof globalThis & {
 	[EMITTED_KEY]?: Set<string>;
 	[SINK_KEY]?: DeprecationWarningSink;
 	/** Warnings written to stderr (or deferred) that the next sink shows again; `once` is recorded when it does. */
-	[UI_PENDING_KEY]?: { message: string; once?: string; printed: boolean }[];
+	[UI_PENDING_KEY]?: { message: string; once?: string; level?: NoticeLevel; printed: boolean }[];
 	[HELD_KEY]?: Map<string, { message: string; options: DeprecationOptions }[]>;
 	[DEFERRED_KEY]?: boolean;
 	[WARN_KEY]?: (message: string, options?: DeprecationOptions) => void;
@@ -74,7 +87,8 @@ function registry(): DeprecationRegistry {
  * Show a deprecation warning once per process: through the installed sink (the interactive UI renders it as a warning
  * in the chat), or on stderr when no UI owns the terminal. With `showInUi`, a warning written to stderr is shown again
  * by the next sink installed, because the interactive UI clears what was printed before it started; use it for a
- * warning only this process can give, such as a change it made to a file.
+ * warning only this process can give, such as a change it made to a file. With `level`, it shows any other message the
+ * person using Atomic should see the same way, such as a startup diagnostic or a configuration error.
  */
 export function warnDeprecation(message: string, options: DeprecationOptions = {}): void {
 	const state = registry();
@@ -88,19 +102,32 @@ export function warnDeprecation(message: string, options: DeprecationOptions = {
 	state[EMITTED_KEY] ??= new Set<string>();
 	if (state[EMITTED_KEY].has(message)) return;
 	state[EMITTED_KEY].add(message);
+	const level = options.level;
 	const sink = state[SINK_KEY];
 	if (sink !== undefined) {
-		sink(message, { once });
+		sink(message, notice(once, level));
 		recordShown(once, message);
 		return;
 	}
-	const deferred = state[DEFERRED_KEY] === true;
-	if (!deferred) console.warn(chalk.yellow(`Deprecation warning: ${message}`));
+	const deferred = state[DEFERRED_KEY] === true || options.forUi === true;
+	if (!deferred) printWarning(message, level);
 	// A notice shown once across starts must reach the UI too, which clears what was printed before it started.
 	if (deferred || options.showInUi || once !== undefined) {
 		state[UI_PENDING_KEY] ??= [];
-		state[UI_PENDING_KEY].push({ message, once, printed: !deferred });
+		state[UI_PENDING_KEY].push({ message, once, level, printed: !deferred });
 	}
+	if (options.forUi) registerExitHandler();
+}
+
+function notice(once: string | undefined, level: NoticeLevel | undefined): { once?: string; level?: NoticeLevel } {
+	return { ...(once === undefined ? {} : { once }), ...(level === undefined ? {} : { level }) };
+}
+
+/** Write a warning no UI showed to stderr, labelled as what it is. */
+function printWarning(message: string, level: NoticeLevel | undefined): void {
+	if (level === "error") console.error(chalk.red(`Error: ${message}`));
+	else if (level === "info") console.warn(chalk.dim(message));
+	else console.warn(chalk.yellow(`${level === "warning" ? "Warning" : "Deprecation warning"}: ${message}`));
 }
 
 registry()[WARN_KEY] = warnDeprecation;
@@ -124,8 +151,8 @@ export function setDeprecationWarningSink(sink: DeprecationWarningSink): () => v
 	const state = registry();
 	const previous = state[SINK_KEY];
 	state[SINK_KEY] = sink;
-	for (const { message, once } of state[UI_PENDING_KEY]?.splice(0) ?? []) {
-		sink(message, { once });
+	for (const { message, once, level } of state[UI_PENDING_KEY]?.splice(0) ?? []) {
+		sink(message, notice(once, level));
 		recordShown(once, message);
 	}
 	return () => {
@@ -135,7 +162,7 @@ export function setDeprecationWarningSink(sink: DeprecationWarningSink): () => v
 
 /**
  * Keep this process's deprecation warnings off stderr until a sink is installed, which then shows them: the
- * interactive engine, whose stderr its host shows as diagnostics, sends them to the host instead. Warnings no sink
+ * interactive engine, whose stderr its host keeps off the screen, sends them to the host instead. Warnings no sink
  * took are written to stderr as the process exits.
  */
 export function deferDeprecationWarnings(): void {
@@ -198,10 +225,10 @@ function registerExitHandler(): void {
 export function finishDeprecationWarningsAtExit(): void {
 	const state = registry();
 	showHeldDeprecationWarnings();
-	if (state[DEFERRED_KEY] === true && state[SINK_KEY] === undefined) {
+	if (state[SINK_KEY] === undefined) {
 		for (const pending of state[UI_PENDING_KEY] ?? []) {
 			if (pending.printed) continue;
-			console.warn(chalk.yellow(`Deprecation warning: ${pending.message}`));
+			printWarning(pending.message, pending.level);
 			pending.printed = true;
 		}
 	}

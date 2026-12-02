@@ -232,7 +232,8 @@ Response:
     "queuedMessagesPaused": false,
     "projectTrusted": true,
     "resourceErrors": [{"path": "/path/to/extension.ts", "error": "Failed to load extension: ..."}],
-    "resourceWarnings": []
+    "resourceWarnings": [],
+    "resourceContextWarnings": []
   }
 }
 ```
@@ -249,6 +250,7 @@ Key fields on `data`:
 - `compactionReason` / `compactionStartedAt`: present only while `isCompacting` is `true`, reporting why compaction started and its start timestamp in Unix epoch milliseconds.
 - `projectTrusted`: current project trust state (`true` or `false`; omitted while undecided). `pendingProjectResourcesTrusted` appears only during deferred interactive-engine startup while trust is pending.
 - `resourceErrors` / `resourceWarnings`: extension load failures and warnings from the last startup or reload.
+- `resourceContextWarnings`: context and system prompt files (`AGENTS.md`, `CLAUDE.md`, `SYSTEM.md`, `APPEND_SYSTEM.md`) the last startup or reload found but could not read, one message each.
 - `resourceOverlaps`: array of `{ resourceType: "tool" | "command" | "prompt" | "flag" | "shortcut", name: string, bundled: SourceInfo, inherited: SourceInfo }` diagnostics when a bundled resource overlaps an inherited one.
 - `resourceExtensions`: loaded extension descriptors (`{ path: string, sourceInfo?: SourceInfo, hidden: boolean }`).
 

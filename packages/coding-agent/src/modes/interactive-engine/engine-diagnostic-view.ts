@@ -1,5 +1,5 @@
 import { reportDebugAsync as reportDebug } from "../../core/debug.ts";
-import { stripAnsi } from "../../utils/ansi.js";
+import { rememberKeptOutput } from "../../core/kept-terminal-output.ts";
 import { type ActivityWatchdogDiagnostic, shouldRenderEngineDiagnosticAsChatError } from "./activity-watchdog.ts";
 
 export interface EngineDiagnosticView {
@@ -10,25 +10,21 @@ export interface EngineDiagnosticView {
 	showRepeatedError?(message: string, series: object): void;
 }
 
-/** Sanitize only the display copy, like task-detail's multiline presentation. */
-export function renderDiagnosticStatus(message: string, view: Pick<EngineDiagnosticView, "showStatus">): void {
-	// ANSI stripping alone misses bare C0/C1 controls and incomplete escape sequences.
-	const text = stripAnsi(message).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, " ");
-	view.showStatus(text, true);
-}
-
 /**
  * Host presentation policy for interactive-engine diagnostics.
  *
- * Engine recovery is operational status, not a failure: the engine-death
- * teardown has already remounted the editor and restored focus, so a replacement
- * that succeeds is silent and its reason goes to the debug log. A replacement
- * that fails is a concrete failure and still surfaces. Heartbeat-watchdog gaps stay
- * internal. Concrete engine failures still surface as chat errors.
+ * What the engine writes to its stderr is log and warning output from Atomic, its dependencies and extensions, not a
+ * message for the person using it: it goes to the debug log, never the chat (#6977). An engine that exits still reports
+ * that exit with the tail of its stderr. Engine recovery is operational status, not a failure: the engine-death
+ * teardown has already remounted the editor and restored focus, so a replacement that succeeds is silent and its reason
+ * goes to the debug log. A replacement that fails is a concrete failure and still surfaces. Heartbeat-watchdog gaps
+ * stay internal. Concrete engine failures still surface as chat errors.
  */
 export function renderEngineDiagnostic(diagnostic: ActivityWatchdogDiagnostic, view: EngineDiagnosticView): void {
 	if (diagnostic.source === "stderr") {
-		renderDiagnosticStatus(diagnostic.message, view);
+		const { message } = diagnostic;
+		rememberKeptOutput("engine-stderr", message);
+		reportDebug("engine", "engine-stderr", { message });
 		return;
 	}
 	if (diagnostic.source === "recovery") {

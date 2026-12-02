@@ -138,6 +138,10 @@ class MandatoryResourceLoader implements ResourceLoader {
 		return this.delegate.getAgentsFiles();
 	}
 
+	getContextDiagnostics(): ReturnType<NonNullable<ResourceLoader["getContextDiagnostics"]>> {
+		return this.delegate.getContextDiagnostics?.() ?? [];
+	}
+
 	getSystemPrompt(): ReturnType<ResourceLoader["getSystemPrompt"]> {
 		return this.delegate.getSystemPrompt();
 	}

@@ -4,6 +4,7 @@ import { unlink, writeFile } from "fs/promises";
 import { platform, tmpdir } from "os";
 import { join } from "path";
 import { ENV_CLIPBOARD_OSC52, getEnvNames } from "../config.js";
+import { writeTerminalControl } from "../core/terminal-output-guard.ts";
 import { createChildProcessEnvironment } from "./child-process.ts";
 import { isWaylandSession } from "./clipboard-image.ts";
 import { type ClipboardModule, getNativeClipboard } from "./clipboard-native.ts";
@@ -87,7 +88,7 @@ function emitOsc52(text: string): boolean {
 	if (encoded.length > MAX_OSC52_ENCODED_LENGTH) {
 		return false;
 	}
-	process.stdout.write(`\x1b]52;c;${encoded}\x07`);
+	writeTerminalControl(`\x1b]52;c;${encoded}\x07`);
 	return true;
 }
 

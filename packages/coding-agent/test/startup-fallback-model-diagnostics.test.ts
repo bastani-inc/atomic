@@ -85,12 +85,26 @@ async function createStartupFallbackFixture(defaultProjectTrust: "always" | "ask
 	return { root, cwd, agentDir, source };
 }
 
+/**
+ * The warnings an interactive engine sends its host to show in the chat, and a wait for one that contains `text`. The
+ * host keeps the engine's stderr off the screen, so the engine sends these instead (#6977).
+ */
+function engineWarnings(client: RpcClient, text: string): { warnings: string[]; seen: Promise<void> } {
+	const warnings: string[] = [];
+	const seen = Promise.withResolvers<void>();
+	client.onInteractiveEngineMessage((message) => {
+		if (message.type !== "engine_deprecation_warning") return;
+		warnings.push(message.message);
+		if (message.message.includes(text)) seen.resolve();
+	});
+	return { warnings, seen: seen.promise };
+}
+
 test(
 	"startup trust checks bare fallback ids against the restored provider and warns once for invalid entries (#5247)",
 	async () => {
 		const { root, cwd, agentDir, source } = await createStartupFallbackFixture("ask");
 		const trustPrompt = Promise.withResolvers<RpcExtensionUIRequest>();
-		const invalidWarning = Promise.withResolvers<void>();
 		const client = new RpcClient({
 			cliPath,
 			cwd,
@@ -106,12 +120,9 @@ test(
 				"--no-context-files",
 			],
 			env: { ATOMIC_CODING_AGENT_DIR: agentDir, PI_CODING_AGENT_DIR: "" },
-			interactiveEngine: {
-				onDiagnostic: ({ message }) => {
-					if (message.includes('fallbackModels setting entry "ghost/no-model"')) invalidWarning.resolve();
-				},
-			},
+			interactiveEngine: { onDiagnostic: () => {} },
 		});
+		const invalidWarning = engineWarnings(client, 'fallbackModels setting entry "ghost/no-model"');
 		client.onExtensionUIRequest((request) => {
 			if (request.method === "select") trustPrompt.resolve(request);
 		});
@@ -139,11 +150,14 @@ test(
 			);
 			assert.equal(fallback?.model.provider, "restored-provider");
 			assert.equal(fallback?.model.id, "shared-model");
-			await invalidWarning.promise;
+			await invalidWarning.seen;
 			assert.deepEqual(
-				[...client.getStderr().matchAll(/fallbackModels setting entry "([^"]+)"/g)].map((match) => match[1]),
+				invalidWarning.warnings.flatMap((warning) =>
+					[...warning.matchAll(/fallbackModels setting entry "([^"]+)"/g)].map((match) => match[1]),
+				),
 				["ghost/no-model"],
 			);
+			assert.doesNotMatch(client.getStderr(), /fallbackModels setting entry/);
 		} finally {
 			await client.stop();
 			rmSync(root, { recursive: true, force: true });
@@ -224,7 +238,6 @@ test(
 			}),
 		);
 		const trustPrompt = Promise.withResolvers<RpcExtensionUIRequest>();
-		const invalidWarning = Promise.withResolvers<void>();
 		const client = new RpcClient({
 			cliPath,
 			cwd,
@@ -238,12 +251,9 @@ test(
 				"--no-context-files",
 			],
 			env: { ATOMIC_CODING_AGENT_DIR: agentDir, PI_CODING_AGENT_DIR: "" },
-			interactiveEngine: {
-				onDiagnostic: ({ message }) => {
-					if (message.includes('fallbackModels setting entry "ghost/no-model"')) invalidWarning.resolve();
-				},
-			},
+			interactiveEngine: { onDiagnostic: () => {} },
 		});
+		const invalidWarning = engineWarnings(client, 'fallbackModels setting entry "ghost/no-model"');
 		client.onExtensionUIRequest((request) => {
 			if (request.method === "select") trustPrompt.resolve(request);
 		});
@@ -257,7 +267,7 @@ test(
 				value: "Trust (this session only)",
 			});
 			await client.waitForInteractiveEngineResources();
-			await invalidWarning.promise;
+			await invalidWarning.seen;
 			const after = await client.getState();
 			assert.equal(after.model?.provider, "unknown");
 			assert.equal(after.model?.id, "unknown");
@@ -268,9 +278,12 @@ test(
 			assert.equal(fallback?.model.provider, "github-copilot");
 			assert.equal(fallback?.model.id, "gpt-5.3-codex");
 			assert.deepEqual(
-				[...client.getStderr().matchAll(/fallbackModels setting entry "([^"]+)"/g)].map((match) => match[1]),
+				invalidWarning.warnings.flatMap((warning) =>
+					[...warning.matchAll(/fallbackModels setting entry "([^"]+)"/g)].map((match) => match[1]),
+				),
 				["ghost/no-model"],
 			);
+			assert.doesNotMatch(client.getStderr(), /fallbackModels setting entry/);
 		} finally {
 			await client.stop();
 			rmSync(root, { recursive: true, force: true });
@@ -315,7 +328,6 @@ test(
 			`${[saved.getHeader(), ...saved.getEntries()].map((entry) => JSON.stringify(entry)).join("\n")}\n`,
 		);
 		const trustPrompt = Promise.withResolvers<RpcExtensionUIRequest>();
-		const restoreWarning = Promise.withResolvers<void>();
 		const expectedWarning = "Could not restore model gone-provider/old-model. Using ext-provider/ext-primary";
 		const client = new RpcClient({
 			cliPath,
@@ -332,12 +344,9 @@ test(
 				"--no-context-files",
 			],
 			env: { ATOMIC_CODING_AGENT_DIR: agentDir, PI_CODING_AGENT_DIR: "" },
-			interactiveEngine: {
-				onDiagnostic: ({ message }) => {
-					if (message.includes(expectedWarning)) restoreWarning.resolve();
-				},
-			},
+			interactiveEngine: { onDiagnostic: () => {} },
 		});
+		const restoreWarning = engineWarnings(client, expectedWarning);
 		client.onExtensionUIRequest((request) => {
 			if (request.method === "select") trustPrompt.resolve(request);
 		});
@@ -358,11 +367,12 @@ test(
 			assert.equal(after.model?.id, "ext-primary");
 			assert.equal(after.thinkingLevel, "high");
 			assert.equal(after.modelFallbackMessage, undefined);
-			await restoreWarning.promise;
+			await restoreWarning.seen;
 			assert.deepEqual(
-				[...client.getStderr().matchAll(/Could not restore model [^\r\n]+/g)].map((match) => match[0].trim()),
+				restoreWarning.warnings.filter((warning) => warning.includes("Could not restore model")),
 				[expectedWarning],
 			);
+			assert.doesNotMatch(client.getStderr(), /Could not restore model/);
 		} finally {
 			await client.stop();
 			rmSync(root, { recursive: true, force: true });

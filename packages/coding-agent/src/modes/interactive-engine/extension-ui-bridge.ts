@@ -229,7 +229,17 @@ export function getInteractiveEngineResourceExtensions(runtime: AgentSessionRunt
 
 /** The interactive engine's extension load errors and warnings; empty for a session that runs in this process. */
 export function getInteractiveEngineResourceIssues(runtime: AgentSessionRuntime): EngineResourceIssues {
-	return runtime instanceof IsolatedInteractiveRuntime ? runtime.getResourceIssues() : { errors: [], warnings: [] };
+	return runtime instanceof IsolatedInteractiveRuntime
+		? runtime.getResourceIssues()
+		: { errors: [], warnings: [], contextWarnings: [] };
+}
+
+/**
+ * The context and system prompt files the engine's last (re)load could not read; undefined without an engine, where the
+ * session's own resource loader read them. The host's loader is not reloaded with the engine, so it would go stale.
+ */
+export function getInteractiveEngineContextWarnings(runtime: AgentSessionRuntime): readonly string[] | undefined {
+	return runtime instanceof IsolatedInteractiveRuntime ? runtime.getResourceIssues().contextWarnings : undefined;
 }
 
 export function onInteractiveEngineResourceExtensionsChanged(

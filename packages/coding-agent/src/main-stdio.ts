@@ -5,6 +5,8 @@ import chalk from "chalk";
 import { ENV_STDIN_TIMEOUT_MS, getEnvValue } from "./config.js";
 import type { AgentSessionRuntimeDiagnostic } from "./core/agent-session-services.ts";
 import type { SettingsManager } from "./core/settings-manager.ts";
+import { warnDeprecation } from "./utils/deprecation.js";
+import { isInteractiveEngineChild } from "./utils/interactive-engine-env.ts";
 
 /** How long a run waits for the first piped byte, or the end of stdin, by default. */
 export const DEFAULT_STDIN_TIMEOUT_MS = 2_000;
@@ -130,6 +132,21 @@ export function reportDiagnostics(diagnostics: readonly AgentSessionRuntimeDiagn
 		const prefix = diagnostic.type === "error" ? "Error: " : diagnostic.type === "warning" ? "Warning: " : "";
 		console.error(color(`${prefix}${diagnostic.message}`));
 	}
+}
+
+/**
+ * Report diagnostics a session's startup finds for the person using it. The interactive engine's host keeps what the
+ * engine writes to stderr off the screen (#6977), so there each one is shown once in the host's UI, as an error, a
+ * warning or a notice, the way the engine's deprecation warnings are. An error also goes to stderr: the engine exits on
+ * it, and the host reports that exit with the end of the engine's stderr.
+ */
+export function reportStartupDiagnostics(diagnostics: readonly AgentSessionRuntimeDiagnostic[]): void {
+	if (!isInteractiveEngineChild()) {
+		reportDiagnostics(diagnostics);
+		return;
+	}
+	for (const diagnostic of diagnostics) warnDeprecation(diagnostic.message, { level: diagnostic.type });
+	reportDiagnostics(diagnostics.filter((diagnostic) => diagnostic.type === "error"));
 }
 
 export function isTruthyEnvFlag(value: string | undefined): boolean {

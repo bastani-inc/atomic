@@ -4,6 +4,7 @@ import { yieldToEventLoopIfSlow } from "../utils/event-loop.ts";
 import { pathExists as exists } from "../utils/path-exists.ts";
 import { canonicalizePathAsync, isLocalPath, resolvePath } from "../utils/paths.ts";
 import { getAllBuiltinPackageLocations, getMandatoryBuiltinExtensionPaths } from "./builtin-packages.ts";
+import type { ResourceDiagnostic } from "./diagnostics.ts";
 import { filterSupersededHerdrIntegrationPaths } from "./extensions/herdr-file-integration.ts";
 import { clearExtensionCache, createExtensionRuntime, setExtensionRuntimeEventBus } from "./extensions/loader.ts";
 import type { Extension, LoadExtensionsResult } from "./extensions/types.ts";
@@ -25,6 +26,7 @@ import {
 	resolveExistingPromptSourcePath,
 	resolveExistingPromptSourcePaths,
 	resolvePromptInput,
+	warnUnreadableResource,
 } from "./resource-loader-context-files.ts";
 import type { DefaultResourceLoader } from "./resource-loader-core.ts";
 import { discoverAppendSystemPromptFile, discoverSystemPromptFile } from "./resource-loader-discovery.ts";
@@ -41,7 +43,7 @@ import {
 	omitInlineFactories,
 	resolveInheritedExtensionOverlaps,
 } from "./resource-loader-extensions.ts";
-import { resourceInternals } from "./resource-loader-internals.ts";
+import { type ResourceLoaderInternals, resourceInternals } from "./resource-loader-internals.ts";
 import {
 	collectMcpServerContributions,
 	collectPackageAgentFiles,
@@ -153,6 +155,19 @@ function addCliMetadata(cliExtensionPaths: ResolvedPaths, metadataByPath: Map<st
 			metadataByPath.set(r.path, r.metadata);
 		}
 	}
+}
+
+function unreadableDiagnostics(warnings: readonly string[]): ResourceDiagnostic[] {
+	return warnings.map((message) => ({ type: "warning", message }));
+}
+
+/**
+ * Keep what a reload could not read for `getContextDiagnostics`, and warn about it now unless the interactive resource
+ * listing shows it instead.
+ */
+function noteUnreadableResources(state: ResourceLoaderInternals, warnings: readonly string[]): void {
+	state.contextDiagnostics = unreadableDiagnostics(warnings);
+	if (state.reportUnreadableContextFiles) for (const warning of warnings) warnUnreadableResource(warning);
 }
 
 async function resolvePromptInputs(
@@ -333,12 +348,14 @@ export async function prepareDefaultResourceLoaderReload(
 			state.agentsFiles = state.agentsFilesOverride
 				? state.agentsFilesOverride(emptyAgentsFiles).agentsFiles
 				: emptyAgentsFiles.agentsFiles;
+			const unreadable: string[] = [];
 			const baseSystemPrompt = state.systemPromptSource
-				? await resolvePromptInput(state.systemPromptSource, "system prompt")
+				? await resolvePromptInput(state.systemPromptSource, "system prompt", (warning) => unreadable.push(warning))
 				: undefined;
 			const systemPromptSourcePath = await resolveExistingPromptSourcePath(state.systemPromptSource);
 			const appendSources = state.appendSystemPromptSource ?? [];
-			const baseAppend = await resolvePromptInputs(appendSources);
+			const baseAppend = await resolvePromptInputs(appendSources, (warning) => unreadable.push(warning));
+			noteUnreadableResources(state, unreadable);
 			const appendSystemPromptSourcePaths = await resolveExistingPromptSourcePaths(appendSources);
 			state.systemPrompt = state.systemPromptOverride
 				? state.systemPromptOverride(baseSystemPrompt)
@@ -664,11 +681,13 @@ export async function prepareDefaultResourceLoaderReload(
 			metadataByPath,
 			themesIoRes.value.missingThemes,
 		);
-		for (const warning of contextIoRes.value.warnings) console.error(warning);
+		if (state.reportUnreadableContextFiles)
+			for (const warning of contextIoRes.value.warnings) warnUnreadableResource(warning);
 		const resolvedAgentsFiles = state.agentsFilesOverride
 			? state.agentsFilesOverride(contextIoRes.value.agentsFiles)
 			: contextIoRes.value.agentsFiles;
-		for (const warning of promptFilesIoRes.value.warnings) console.error(warning);
+		if (state.reportUnreadableContextFiles)
+			for (const warning of promptFilesIoRes.value.warnings) warnUnreadableResource(warning);
 		const resolvedSystemPrompt = state.systemPromptOverride
 			? state.systemPromptOverride(promptFilesIoRes.value.baseSystemPrompt)
 			: promptFilesIoRes.value.baseSystemPrompt;
@@ -698,6 +717,10 @@ export async function prepareDefaultResourceLoaderReload(
 		state.themeDiagnostics = themesCommit.themeDiagnostics;
 
 		state.agentsFiles = resolvedAgentsFiles.agentsFiles;
+		state.contextDiagnostics = unreadableDiagnostics([
+			...contextIoRes.value.warnings,
+			...promptFilesIoRes.value.warnings,
+		]);
 		state.systemPrompt = resolvedSystemPrompt;
 		state.systemPromptSourcePath = promptFilesIoRes.value.systemPromptSourcePath;
 		state.appendSystemPrompt = resolvedAppendSystemPrompt;

@@ -1,5 +1,7 @@
 import type { ResourceOverlap } from "../../core/diagnostics.ts";
+import { singleLineDisplayText, terminalDisplayText } from "../../utils/terminal-text.ts";
 import {
+	getInteractiveEngineContextWarnings,
 	getInteractiveEngineResourceExtensions,
 	getInteractiveEngineResourceIssues,
 	getInteractiveEngineResourceOverlaps,
@@ -296,17 +298,34 @@ InteractiveModeBase.prototype.showLoadedResources = function (
 			);
 			targetContainer.addChild(new Spacer(1));
 		};
+		// Shown again after each reload, while the file still cannot be read.
+		const contextWarnings =
+			getInteractiveEngineContextWarnings(this.runtimeHost) ??
+			(this.session.resourceLoader.getContextDiagnostics?.() ?? []).map((diagnostic) => diagnostic.message);
+		addDiagnostics(
+			"Context warnings",
+			contextWarnings.map((message) => ({ type: "warning", message: singleLineDisplayText(message) })),
+		);
 		addDiagnostics("Skill warnings", skillsResult.diagnostics);
 		addDiagnostics("Prompt conflicts", promptsResult.diagnostics);
 
 		const extensionDiagnostics: ResourceDiagnostic[] = [];
 		const extensionsResult = this.session.resourceLoader.getExtensions();
 		const engineIssues = getInteractiveEngineResourceIssues(this.runtimeHost);
+		// An extension's load error can quote anything, such as a terminal control sequence: it is shown as text only.
 		for (const error of [...extensionsResult.errors, ...engineIssues.errors]) {
-			extensionDiagnostics.push({ type: "error", message: error.error, path: error.path });
+			extensionDiagnostics.push({
+				type: "error",
+				message: terminalDisplayText(error.error),
+				path: singleLineDisplayText(error.path),
+			});
 		}
 		for (const warning of [...(extensionsResult.warnings ?? []), ...engineIssues.warnings]) {
-			extensionDiagnostics.push({ type: "warning", message: warning.warning, path: warning.path });
+			extensionDiagnostics.push({
+				type: "warning",
+				message: terminalDisplayText(warning.warning),
+				path: singleLineDisplayText(warning.path),
+			});
 		}
 
 		const commandDiagnostics = this.session.extensionRunner.getCommandDiagnostics();

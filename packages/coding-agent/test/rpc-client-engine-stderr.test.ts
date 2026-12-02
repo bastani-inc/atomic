@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { renderEngineDiagnostic } from "../src/modes/interactive-engine/engine-diagnostic-view.js";
+import type { ActivityWatchdogDiagnostic } from "../src/modes/interactive-engine/activity-watchdog.js";
 import { RpcClient } from "../src/modes/rpc/rpc-client.js";
 import { appendBoundedStderr, createStderrReporter } from "../src/modes/rpc/rpc-client-process.js";
 
@@ -33,38 +33,49 @@ afterEach(() => {
 });
 
 describe("RpcClient engine stderr routing", () => {
-	// Regression #2964: diagnostics must reach the TUI, not a hidden file or raw fd 2.
-	test("renders child stderr as status without changing engine health or writing raw output", async () => {
-		const shown = Promise.withResolvers<string>();
+	// Regression #2964: engine stderr never reaches raw fd 2; #6977: the host keeps it out of the chat.
+	test("reports child stderr as a stderr diagnostic without changing engine health or writing raw output", async () => {
+		const reported = Promise.withResolvers<ActivityWatchdogDiagnostic>();
 		const raw = vi.spyOn(process.stderr, "write").mockReturnValue(true);
 		const log = vi.spyOn(console, "log").mockImplementation(() => {});
-		const stopWorkingLoader = vi.fn();
-		const showError = vi.fn();
 		const client = new RpcClient({
 			cliPath: writeChildScript(),
-			interactiveEngine: {
-				onDiagnostic: (diagnostic) =>
-					renderEngineDiagnostic(diagnostic, {
-						stopWorkingLoader,
-						showError,
-						showStatus: shown.resolve,
-					}),
-			},
+			interactiveEngine: { onDiagnostic: reported.resolve },
 		});
 		try {
 			await client.start();
-			expect(await shown.promise).toBe(`${ZLIB_LINE}\n`);
+			const diagnostic = await reported.promise;
+			expect(diagnostic).toMatchObject({ source: "stderr", level: "blocking", message: `${ZLIB_LINE}\n` });
 			expect(raw).not.toHaveBeenCalled();
 			expect(log).not.toHaveBeenCalled();
-			expect(stopWorkingLoader).not.toHaveBeenCalled();
-			expect(showError).not.toHaveBeenCalled();
+		} finally {
+			await client.stop();
+		}
+	});
+	test("an engine that exits still reports its exit with the tail of its stderr (#6977)", async () => {
+		const path = writeChildScript();
+		writeFileSync(
+			path,
+			`process.stdout.write(JSON.stringify({type:"engine_ready",protocolVersion:4,pid:process.pid})+"\\n");
+			process.stderr.write("fatal: engine gave up\\n", () => process.exit(3));`,
+		);
+		const exited = Promise.withResolvers<string>();
+		const client = new RpcClient({
+			cliPath: path,
+			runtimeExecutable: process.execPath,
+			interactiveEngine: { onDiagnostic: () => {} },
+		});
+		client.onGenerationEnded((ended) => exited.resolve(ended.error.message));
+		try {
+			await client.start().catch((error: Error) => exited.resolve(error.message));
+			expect(await exited.promise).toMatch(/exited[\s\S]*fatal: engine gave up/);
 		} finally {
 			await client.stop();
 		}
 	});
 	// After a memory-pressure event macOS prints this from inside fork(), to the forking engine's stderr, for every command
 	// the engine starts. It is the OS's notice, not the engine's, and showed up in the TUI once per command.
-	test("does not show the macOS stack-logging notice a forked command writes to the engine's stderr", async () => {
+	test("does not report the macOS stack-logging notice a forked command writes to the engine's stderr", async () => {
 		const path = writeChildScript();
 		const notice =
 			"node(31280) MallocStackLogging: can't turn off malloc stack logging because it was not enabled.\n";
@@ -76,27 +87,22 @@ describe("RpcClient engine stderr routing", () => {
 			setTimeout(() => { writeSync(2, ${JSON.stringify(notice)} + ${JSON.stringify(`${ZLIB_LINE}\n`)} + ${JSON.stringify(notice)}); }, 50);
 			process.stdin.resume();`,
 		);
-		const shown: string[] = [];
+		const reported: string[] = [];
 		const real = Promise.withResolvers<void>();
 		const client = new RpcClient({
 			cliPath: path,
 			runtimeExecutable: process.execPath,
 			interactiveEngine: {
-				onDiagnostic: (diagnostic) =>
-					renderEngineDiagnostic(diagnostic, {
-						stopWorkingLoader: () => {},
-						showError: () => {},
-						showStatus: (message) => {
-							shown.push(message);
-							if (message.includes(ZLIB_LINE)) real.resolve();
-						},
-					}),
+				onDiagnostic: (diagnostic) => {
+					reported.push(diagnostic.message);
+					if (diagnostic.message.includes(ZLIB_LINE)) real.resolve();
+				},
 			},
 		});
 		try {
 			await client.start();
 			await real.promise;
-			expect(shown).toEqual([`${ZLIB_LINE}\n`]);
+			expect(reported).toEqual([`${ZLIB_LINE}\n`]);
 		} finally {
 			await client.stop();
 		}

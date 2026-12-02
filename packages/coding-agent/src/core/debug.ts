@@ -48,15 +48,31 @@ function safeFields(fields: DebugFields): Record<string, DebugValue> {
 }
 
 const writer = new DiagnosticWriter(recordFailure, true);
-let exitFlushRegistered = false;
+/** Set once the process exits: no UI is left to show a failure, so it is printed. */
+let exiting = false;
+
+/**
+ * The host's warning function, which `utils/deprecation.ts` registers on `globalThis` as it loads (the bundled
+ * packages find it the same way). Looked up rather than imported, so this module stays small on the startup path.
+ */
+const WARN_KEY = "__atomicWarnDeprecation";
+type HostWarn = (message: string, options: { forUi: boolean; level: "warning" }) => void;
 
 function appendLine(path: string, line: string): Promise<void> {
-	if (!exitFlushRegistered) {
-		exitFlushRegistered = true;
-		process.once("exit", () => writer.flushSync());
-	}
 	return writer.append(path, `${line}\n`);
 }
+
+/**
+ * Write what is still queued as the process exits. Registered as this module loads: a record appended by an exit
+ * listener that runs first, such as the native panics the terminal output guard takes, is written even when it is the
+ * first one.
+ */
+function flushAtExit(): void {
+	exiting = true;
+	writer.flushSync();
+}
+
+process.once("exit", flushAtExit);
 
 function appendLineSync(path: string, line: string): void {
 	writer.flushSync();
@@ -71,7 +87,11 @@ function appendLineSync(path: string, line: string): void {
 function recordFailure(path: string, error: unknown): void {
 	if (debugLogFailure !== undefined) return;
 	debugLogFailure = new DebugLogUnwritableError(path, { cause: error });
-	console.warn(debugLogFailure.message);
+	// Shown once: through the host's warnings, in the chat while the interactive UI runs and never over its screen, or
+	// as the process exits when no UI took it. A process without them, or one exiting, prints it now.
+	const warn = Reflect.get(globalThis, WARN_KEY) as HostWarn | undefined;
+	if (warn !== undefined && !exiting) warn(debugLogFailure.message, { forUi: true, level: "warning" });
+	else console.warn(`Warning: ${debugLogFailure.message}`);
 }
 
 export async function flushDebugLog(): Promise<void> {

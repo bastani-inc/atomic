@@ -47,6 +47,7 @@ import { releaseUnownedPaneRegistration } from "../../extensions/herdr/pane-owne
 import { warnDeprecation } from "../../utils/deprecation.js";
 import { canonicalizePathAsync } from "../../utils/paths.ts";
 import { sleep } from "../../utils/sleep.ts";
+import { terminalDisplayText } from "../../utils/terminal-text.ts";
 import type { JsonAgentSessionEvent } from "../json-event.ts";
 import type { AgentPanelCounts } from "../rpc/agent-panel-bridge.ts";
 import type { AgentViewRpcCommandBody } from "../rpc/agent-view-rpc-types.ts";
@@ -87,10 +88,11 @@ import { RemoteModelCatalog } from "./remote-model-catalog.ts";
 import { RemoteQueuePause } from "./remote-queue-pause.js";
 import { InteractiveEngineResourceReadinessError } from "./resource-readiness-error.ts";
 
-/** The extension load errors and warnings of the engine's last (re)load. */
+/** The extension load errors and warnings, and the context files it could not read, of the engine's last (re)load. */
 export interface EngineResourceIssues {
 	errors: Array<{ path: string; error: string }>;
 	warnings: Array<{ path: string; warning: string }>;
+	contextWarnings: string[];
 }
 type ResourceExtensionsListener = (extensions: readonly RpcResourceExtension[], forNextView?: true) => void;
 type QueueSnapshot = { steering: string[]; followUp: string[] };
@@ -317,7 +319,7 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 	private readonly resourceExtensionsListeners: ResourceExtensionsListener[] = [];
 	private resourceExtensions: RpcResourceExtension[] = [];
 	private legacyWorkflowFileCount = 0;
-	private resourceIssues: EngineResourceIssues = { errors: [], warnings: [] };
+	private resourceIssues: EngineResourceIssues = { errors: [], warnings: [], contextWarnings: [] };
 	private resourcesInitializedGeneration = 0;
 	private resourceInitialization: { generation: number; promise: Promise<void> } | undefined;
 	private readonly retiredResourceGenerations = new Set<number>();
@@ -491,7 +493,12 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 				return;
 			}
 			if (message.type === "engine_deprecation_warning") {
-				warnDeprecation(message.message, message.once === undefined ? {} : { once: message.once });
+				// Held for the UI, which may not have started yet: printed now, it would be lost behind the screen (#6977).
+				warnDeprecation(terminalDisplayText(message.message), {
+					forUi: true,
+					...(message.once === undefined ? {} : { once: message.once }),
+					...(message.level === undefined ? {} : { level: message.level }),
+				});
 				return;
 			}
 			if (message.type === "engine_agent_panel_state") {
@@ -1319,12 +1326,20 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 	private updateResources(
 		state: Pick<
 			RpcSessionState,
-			"resourceExtensions" | "resourceErrors" | "resourceWarnings" | "legacyWorkflowFileCount"
+			| "resourceExtensions"
+			| "resourceErrors"
+			| "resourceWarnings"
+			| "resourceContextWarnings"
+			| "legacyWorkflowFileCount"
 		>,
 		forNextView = false,
 	): void {
 		this.legacyWorkflowFileCount = state.legacyWorkflowFileCount ?? 0;
-		this.resourceIssues = { errors: state.resourceErrors ?? [], warnings: state.resourceWarnings ?? [] };
+		this.resourceIssues = {
+			errors: state.resourceErrors ?? [],
+			warnings: state.resourceWarnings ?? [],
+			contextWarnings: state.resourceContextWarnings ?? [],
+		};
 		this.resourceExtensions = [...(state.resourceExtensions ?? [])];
 		for (const listener of [...this.resourceExtensionsListeners]) {
 			if (forNextView) listener(this.resourceExtensions, true);

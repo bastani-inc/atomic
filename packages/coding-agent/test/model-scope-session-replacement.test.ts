@@ -159,6 +159,11 @@ describe("model scope warnings on session replacement", () => {
 				},
 			});
 
+			const warnings: string[] = [];
+			client.onInteractiveEngineMessage((message) => {
+				if (message.type === "engine_deprecation_warning") warnings.push(message.message);
+			});
+
 			try {
 				await client.start();
 				await client.waitForInteractiveEngineResources();
@@ -173,7 +178,8 @@ describe("model scope warnings on session replacement", () => {
 				await client.getState();
 				await new Promise<void>((resolve) => setImmediate(resolve));
 
-				const renderedChat = chatStatuses.join("\n");
+				assert.deepEqual(chatStatuses, [], "the engine's stderr never reaches the chat (#6977)");
+				const renderedChat = warnings.join("\n");
 				assert.equal(chatErrors.length, 0);
 				assert.equal(renderedChat.match(/No models match pattern "ext-provider\/ext-model"/g)?.length ?? 0, 0);
 				assert.equal(
@@ -237,6 +243,10 @@ describe("model scope warnings on session replacement", () => {
 					},
 				},
 			});
+			const warnings: string[] = [];
+			client.onInteractiveEngineMessage((message) => {
+				if (message.type === "engine_deprecation_warning") warnings.push(message.message);
+			});
 			const trustPrompt = Promise.withResolvers<RpcExtensionUIRequest>();
 			client.onExtensionUIRequest((request) => {
 				if (request.method === "select") trustPrompt.resolve(request);
@@ -257,7 +267,8 @@ describe("model scope warnings on session replacement", () => {
 				await client.getState();
 				await new Promise<void>((resolve) => setImmediate(resolve));
 
-				const renderedChat = chatStatuses.join("\n");
+				assert.deepEqual(chatStatuses, [], "the engine's stderr never reaches the chat (#6977)");
+				const renderedChat = warnings.join("\n");
 				assert.equal(chatErrors.length, 0);
 				assert.equal(
 					renderedChat.match(/No models match pattern "github-copilot\/missing-model"/g)?.length ?? 0,

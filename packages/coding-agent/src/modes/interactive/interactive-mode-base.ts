@@ -365,6 +365,7 @@ export class InteractiveModeBase {
 	disposeInteractiveEngineHost: () => void = () => {};
 	disposeMarkitDiagnosticSink: () => void = () => {};
 	disposeDeprecationWarningSink: () => void = () => {};
+	disposeTerminalOutputGuard: (() => void) | undefined;
 
 	version: string;
 
@@ -761,6 +762,8 @@ export class InteractiveModeBase {
 		if (this.writeExitOutputInSlices) this.exitOutputWritten = this.ui.whenStopped();
 		this.disposeMarkitDiagnosticSink();
 		this.disposeDeprecationWarningSink();
+		this.disposeTerminalOutputGuard?.();
+		this.disposeTerminalOutputGuard = undefined;
 	}
 
 	declare options: InteractiveModeOptions;

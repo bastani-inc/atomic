@@ -232,6 +232,9 @@ class BuiltinResourceLoader implements ResourceLoader {
 	getAgentsFiles() {
 		return this.delegate.getAgentsFiles();
 	}
+	getContextDiagnostics() {
+		return this.delegate.getContextDiagnostics?.() ?? [];
+	}
 	getSystemPrompt() {
 		return this.delegate.getSystemPrompt();
 	}

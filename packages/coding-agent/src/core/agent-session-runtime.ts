@@ -12,6 +12,7 @@ import { type AtomicOAuthLoginCallbacks, loginRuntimeOAuthProvider } from "./age
 import type { AgentSessionRuntimeDiagnostic, AgentSessionServices } from "./agent-session-services.ts";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-types.js";
 import { asyncScope } from "./async-scope.ts";
+import { reportDebugAsync } from "./debug.ts";
 import type {
 	ProjectTrustContext,
 	ReplacedSessionContext,
@@ -663,9 +664,10 @@ export class AgentSessionRuntime {
 			);
 			this.assertOpen();
 			if (timedOut) {
-				console.error(
-					"Warning: UI prompt observers did not settle within 1,000 ms; continuing session replacement.",
-				);
+				// Nothing the person using Atomic can act on: the replacement goes on, as it would have.
+				void reportDebugAsync("engine", "session-replacement-ui-prompts-unsettled", {
+					timeoutMs: SESSION_REPLACEMENT_UI_PROMPT_SETTLEMENT_TIMEOUT_MS,
+				});
 			}
 			await this.disposeCurrentSession({ type: "session_shutdown", reason, targetSessionId });
 		});
