@@ -13,7 +13,14 @@ import { copyFile, lstat, readFile, rename, rm, stat, utimes, writeFile } from "
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { VERSION } from "../../config.js";
-import { gitEnvironment, runGit } from "../worktree-snapshot/git.ts";
+import {
+	type GitExecutable,
+	type GitRunOptions,
+	gitEnvironment,
+	runGit,
+	withWorktreeSnapshotGit,
+	worktreeSnapshotGit,
+} from "../worktree-snapshot/git.ts";
 import { SNAPSHOT_IGNORE_FILE } from "../worktree-snapshot/policy.ts";
 import { LFS_PENDING_FILE } from "../worktree-snapshot/restore.ts";
 import type { WorktreeSnapshot, WorktreeSnapshotSettings } from "../worktree-snapshot/types.ts";
@@ -239,11 +246,14 @@ function expandHome(path: string, home: string): string {
 	return path;
 }
 
-/** The last value `git var -l` gives `name`: its variables follow the configuration it lists. */
-function gitVar(listing: string, name: string): string | undefined {
-	let value: string | undefined;
-	for (const line of listing.split("\n")) if (line.startsWith(`${name}=`)) value = line.slice(name.length + 1);
-	return value;
+/**
+ * The file Git names for the variable `name` (`git var GIT_ATTR_SYSTEM`), or undefined when it reads none. A Git that
+ * does not know the variable fails, and with it what needs the answer.
+ */
+async function gitVarPath(name: string, git: GitRunOptions): Promise<string | undefined> {
+	const { exitCode, stdout } = await runGit(["var", name], { ...git, allowExitCodes: [1] });
+	const path = Buffer.from(stdout).toString("utf8").trim();
+	return exitCode === 0 && path !== "" ? path : undefined;
 }
 
 /** Whether `git version` output names a Git at least `minimum`. */
@@ -295,15 +305,17 @@ async function surroundingsOf(
 	signal: AbortSignal | undefined,
 ): Promise<CheckoutSurroundings> {
 	const git = { cwd: places.root, signal };
-	const [listing, staged, ignoredAttributes, variables, version, env, identities] = await Promise.all([
-		runGit(["config", "--list", "--show-origin", "--show-scope", "-z"], git),
-		runGit(STAGED_IGNORED, git),
-		runGit(IGNORED_ATTRIBUTES, { ...git, env: PATHSPEC_ENV }),
-		runGit(["var", "-l"], git),
-		runGit(["version"], git),
-		gitEnvironment(signal),
-		Promise.all([identityOf(places.root), identityOf(places.gitDir)]),
-	]);
+	const [listing, staged, ignoredAttributes, systemAttributes, globalAttributes, version, env, identities] =
+		await Promise.all([
+			runGit(["config", "--list", "--show-origin", "--show-scope", "-z"], git),
+			runGit(STAGED_IGNORED, git),
+			runGit(IGNORED_ATTRIBUTES, { ...git, env: PATHSPEC_ENV }),
+			gitVarPath("GIT_ATTR_SYSTEM", git),
+			gitVarPath("GIT_ATTR_GLOBAL", git),
+			runGit(["version"], git),
+			gitEnvironment(signal),
+			Promise.all([identityOf(places.root), identityOf(places.gitDir)]),
+		]);
 	const config = Buffer.from(listing.stdout).toString("utf8");
 	const gitVersion = Buffer.from(version.stdout).toString("utf8").trim();
 	if (!gitAtLeast(gitVersion, GIT_NAMING_ATTRIBUTE_FILES)) {
@@ -313,12 +325,9 @@ async function surroundingsOf(
 		throw new UnobservableCheckoutError("Git reads attributes from a revision");
 	}
 	if (definesFilterPrograms(config)) throw new UnobservableCheckoutError("a filter runs a program outside the tree");
-	const vars = Buffer.from(variables.stdout).toString("utf8");
 	const home = env.HOME ?? homedir();
 	const xdg = env.XDG_CONFIG_HOME ? env.XDG_CONFIG_HOME : join(home, ".config");
 	const excludesFile = configValue(config, "core.excludesfile");
-	const systemAttributes = gitVar(vars, "GIT_ATTR_SYSTEM");
-	const globalAttributes = gitVar(vars, "GIT_ATTR_GLOBAL");
 	const files = [
 		// A linked worktree's `.git` file names its Git directory; a `.git` directory is that directory, whose identity
 		// is compared, while its time changes with every lock Git takes in it.
@@ -447,14 +456,8 @@ export async function verifiedCheckoutHolds(
 		const files = recordFiles(pending.places);
 		const record = await readRecord(files.json);
 		if (record === undefined || record.snapshotId !== snapshot.id) return false;
-		const observed = await observe(
-			pending.places,
-			files.index,
-			record.cutoffMs,
-			snapshot,
-			settings,
-			signal,
-			pending.before,
+		const observed = await withWorktreeSnapshotGit(pending.executable, () =>
+			observe(pending.places, files.index, record.cutoffMs, snapshot, settings, signal, pending.before),
 		);
 		return verificationHolds(record, snapshotIdentity(snapshot), observed);
 	} catch {
@@ -466,6 +469,8 @@ export async function verifiedCheckoutHolds(
 /** What a comparison that will record leaves before it reads the checkout. */
 export interface PendingVerification {
 	readonly places: CheckoutPlaces;
+	/** The Git every command about the checkout runs, resolved once. */
+	readonly executable: GitExecutable;
 	readonly before: CheckoutSurroundings;
 	readonly cutoffMs: number;
 }
@@ -485,7 +490,7 @@ export async function beginVerification(
 ): Promise<PendingVerification | undefined> {
 	if (process.platform === "win32") return undefined;
 	try {
-		const places = await placesOf(root);
+		const [places, executable] = await Promise.all([placesOf(root), worktreeSnapshotGit(signal)]);
 		if (places === undefined) return undefined;
 		const probe = join(places.gitDir, `atomic-verify-${process.pid}-${randomUUID()}.tmp`);
 		let stamp: FileStamp;
@@ -496,7 +501,8 @@ export async function beginVerification(
 			await rm(probe, { force: true });
 		}
 		const cutoffMs = Math.min(stamp.mtimeMs, stamp.ctimeMs, Date.now()) - CUTOFF_MARGIN_MS;
-		return { places, before: await surroundingsOf(places, settings, signal), cutoffMs };
+		const before = await withWorktreeSnapshotGit(executable, () => surroundingsOf(places, settings, signal));
+		return { places, executable, before, cutoffMs };
 	} catch {
 		signal?.throwIfAborted();
 		return undefined;
@@ -552,10 +558,12 @@ export async function finishVerification(
 	const files = recordFiles(pending.places);
 	const temporary = `${files.json}.${process.pid}.${randomUUID()}.tmp`;
 	try {
-		const [after, uncompared] = await Promise.all([
-			observe(pending.places, kept.path, pending.cutoffMs, snapshot, settings, options.signal),
-			holdsUncompared(pending.places.root, kept.path, options.signal),
-		]);
+		const [after, uncompared] = await withWorktreeSnapshotGit(pending.executable, () =>
+			Promise.all([
+				observe(pending.places, kept.path, pending.cutoffMs, snapshot, settings, options.signal),
+				holdsUncompared(pending.places.root, kept.path, options.signal),
+			]),
+		);
 		const record: CheckoutVerification = {
 			version: CHECKOUT_VERIFICATION_VERSION,
 			snapshotId: snapshot.id,
