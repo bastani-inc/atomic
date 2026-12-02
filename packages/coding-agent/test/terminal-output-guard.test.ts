@@ -341,7 +341,7 @@ test("sends every writer to the terminal or the record exactly as the ownership 
 					const remove = installTerminalOutputGuard({
 						ownsTerminal: () => state.owns,
 						isRendererOutput: () => state.rendererOutput,
-						record: (source, text) => kept.push([source, text()]),
+						record: (source, text) => kept.push([source, text]),
 					});
 					if (!state.installed) remove();
 					try {
@@ -371,39 +371,42 @@ test("sends every writer to the terminal or the record exactly as the ownership 
 	assert.deepEqual(failures, []);
 });
 
-test("formats nothing a record drops, and keeps counters, timers and groups consistent (#6977)", async () => {
+test("keeps a console call as formatted at the call, bounded, so it holds on to none of its arguments (#6977)", async () => {
 	const kept: string[] = [];
-	let keeping = false;
-	let inspected = 0;
-	const costly = {
-		[Symbol.for("nodejs.util.inspect.custom")]: () => {
-			inspected++;
-			return "costly";
-		},
+	const changing = { state: "at the call" };
+	const huge = {
+		text: "x".repeat(1_000_000),
+		items: Array.from({ length: 1_000 }, (_, index) => index),
+		deep: { a: { b: { c: { d: 1 } } } },
 	};
 	await withFakeTerminal((terminal) => {
 		const remove = installTerminalOutputGuard({
 			ownsTerminal: () => true,
 			isRendererOutput: () => false,
-			record: (_source, text) => {
-				if (keeping) kept.push(text());
-			},
+			record: (_source, text) => kept.push(text),
 		});
 		try {
-			console.log("dropped", costly);
-			console.error("dropped", costly);
-			console.count("c");
 			console.group("g");
-			keeping = true;
-			console.count("c");
-			console.log("kept", costly);
+			console.log("kept", changing);
+			changing.state = "later";
+			console.log(huge);
+			console.groupEnd();
 		} finally {
 			remove();
 		}
 		assert.equal(reached(terminal), 0);
 	});
-	assert.deepEqual(kept, ["  c: 2\n", "  kept costly\n"]);
-	assert.equal(inspected, 1, "only the kept call was formatted");
+	assert.deepEqual(kept.slice(0, 2), ["g\n", "  kept { state: 'at the call' }\n"]);
+	const formatted = kept[2]!;
+	assert.equal(kept.length, 3);
+	assert.ok(formatted.length < 3_000, `${formatted.length} characters`);
+	assert.ok(
+		formatted.split("\n").every((line) => line === "" || line.startsWith("  ")),
+		"indented as in the group",
+	);
+	assert.match(formatted, /\.\.\. 998000 more characters/);
+	assert.match(formatted, /\.\.\. 900 more items/);
+	assert.match(formatted, /c: \[Object\]/);
 });
 
 test("keeps console.trace with its message and stack while the renderer owns the terminal (#6977)", async () => {
@@ -412,7 +415,7 @@ test("keeps console.trace with its message and stack while the renderer owns the
 		const remove = installTerminalOutputGuard({
 			ownsTerminal: () => true,
 			isRendererOutput: () => false,
-			record: (_source, text) => kept.push(text()),
+			record: (_source, text) => kept.push(text),
 		});
 		try {
 			console.trace("where", 2);
@@ -429,8 +432,8 @@ function traceFromHere(): void {
 	console.trace("here");
 }
 
-test("a console.trace formatted after the call still shows where it was called from (#6977)", async () => {
-	const texts: Array<() => string> = [];
+test("a kept console.trace shows where it was called from (#6977)", async () => {
+	const texts: string[] = [];
 	await withFakeTerminal(() => {
 		const remove = installTerminalOutputGuard({
 			ownsTerminal: () => true,
@@ -444,7 +447,7 @@ test("a console.trace formatted after the call still shows where it was called f
 		}
 	});
 	assert.equal(texts.length, 1);
-	assert.match(texts[0]!(), /^Trace: here\n\s+at traceFromHere /);
+	assert.match(texts[0]!, /^Trace: here\n\s+at traceFromHere /);
 });
 
 test("keeps one console state from before the renderer owns the terminal until after, for timers, counts and groups (#6977)", async () => {
@@ -454,7 +457,7 @@ test("keeps one console state from before the renderer owns the terminal until a
 		const remove = installTerminalOutputGuard({
 			ownsTerminal: () => owns,
 			isRendererOutput: () => false,
-			record: (_source, text) => kept.push(text()),
+			record: (_source, text) => kept.push(text),
 		});
 		try {
 			console.time("t");
@@ -491,7 +494,7 @@ test("drops output a record writes while it keeps other output, instead of loopi
 			ownsTerminal: () => true,
 			isRendererOutput: () => false,
 			record: (_source, text) => {
-				kept.push(text());
+				kept.push(text);
 				console.warn("the debug log could not be written");
 				process.stderr.write("and neither could this\n");
 			},
@@ -514,13 +517,13 @@ test("restores only its own wrappers, so guards removed out of order leave outpu
 		const removeA = installTerminalOutputGuard({
 			ownsTerminal: () => true,
 			isRendererOutput: () => false,
-			record: (_source, text) => keptA.push(text()),
+			record: (_source, text) => keptA.push(text),
 		});
 		const afterA = { log: console.log, stdout: process.stdout.write, stderr: process.stderr.write };
 		const removeB = installTerminalOutputGuard({
 			ownsTerminal: () => true,
 			isRendererOutput: () => false,
-			record: (_source, text) => keptB.push(text()),
+			record: (_source, text) => keptB.push(text),
 		});
 		removeA();
 		console.log("while B is installed");
@@ -546,7 +549,7 @@ test("keeps what a worker thread prints while the renderer owns the terminal (#6
 		const remove = installTerminalOutputGuard({
 			ownsTerminal: () => true,
 			isRendererOutput: () => false,
-			record: (source, text) => kept.push([source, text()]),
+			record: (source, text) => kept.push([source, text]),
 		});
 		try {
 			const worker = new Worker(
@@ -671,7 +674,7 @@ test("has the native module hold its panics while the renderer owns the terminal
 		const remove = installTerminalOutputGuard({
 			ownsTerminal: () => renderer.isRunning,
 			isRendererOutput: () => false,
-			record: (source, text) => kept.push([source, text()]),
+			record: (source, text) => kept.push([source, text]),
 			watchOwnership: (listener) => renderer.onRunningChange(listener),
 			natives: () => {
 				loads++;
@@ -707,18 +710,45 @@ test("has the native module hold its panics while the renderer owns the terminal
 	assert.equal(loads, 1);
 });
 
+test("looks for a native module that cannot load only once, however often the renderer starts (#6977)", async () => {
+	let loads = 0;
+	await withFakeTerminal((terminal) => {
+		const renderer = new TuiAltScreen(new HandOffTerminal(80, 24));
+		const remove = installTerminalOutputGuard({
+			ownsTerminal: () => renderer.isRunning,
+			isRendererOutput: () => false,
+			record: () => assert.fail("nothing to keep"),
+			watchOwnership: (listener) => renderer.onRunningChange(listener),
+			natives: () => {
+				loads++;
+				throw new Error("Cannot find module '@bastani/atomic-natives'");
+			},
+		});
+		try {
+			for (let start = 0; start < 3; start++) {
+				renderer.start();
+				renderer.stop();
+			}
+		} finally {
+			remove();
+		}
+		assert.equal(reached(terminal), 0);
+	});
+	assert.equal(loads, 1);
+});
+
 /** A Bun child that loads the debug module, holds a panic, and exits. */
 const EXITING_CHILD_TIMEOUT_MS = 60_000;
 
-test("keeps the panics the native module still holds as the process exits, once, in the debug log (#6977)", {
-	timeout: EXITING_CHILD_TIMEOUT_MS,
-}, () => {
-	const agentDir = makeTempDirectory("atomic-panic-exit-");
-	try {
-		const source = moduleDir(import.meta.url);
-		const debug = pathToFileURL(join(source, "../src/core/debug.ts")).href;
-		const guard = pathToFileURL(join(source, "../src/core/terminal-output-guard.ts")).href;
-		const script = `
+test(
+	"keeps the panics the native module still holds as the process exits, once, in the debug log (#6977)",
+	() => {
+		const agentDir = makeTempDirectory("atomic-panic-exit-");
+		try {
+			const source = moduleDir(import.meta.url);
+			const debug = pathToFileURL(join(source, "../src/core/debug.ts")).href;
+			const guard = pathToFileURL(join(source, "../src/core/terminal-output-guard.ts")).href;
+			const script = `
 			import { writeSync } from "node:fs";
 			import { reportDebugAsync } from ${JSON.stringify(debug)};
 			import { installTerminalOutputGuard } from ${JSON.stringify(guard)};
@@ -726,12 +756,11 @@ test("keeps the panics the native module still holds as the process exits, once,
 			const held = [];
 			let owns = false;
 			let notify = () => {};
-			// As in a session, the debug log has written before the guard is installed, so its exit flush comes first.
-			void reportDebugAsync("engine", "before-guard", {});
+			// Nothing is written to the debug log before the process exits: the panic is its first record.
 			installTerminalOutputGuard({
 				ownsTerminal: () => owns,
 				isRendererOutput: () => false,
-				record: (source, text) => void reportDebugAsync("engine", "terminal-output", { source, text: text() }),
+				record: (source, text) => void reportDebugAsync("engine", "terminal-output", { source, text }),
 				watchOwnership: (listener) => {
 					notify = listener;
 					return () => {};
@@ -744,26 +773,28 @@ test("keeps the panics the native module still holds as the process exits, once,
 			process.on("exit", () => writeSync(1, JSON.stringify(modes)));
 			process.exit(0);
 		`;
-		const result = spawnSyncCollect([bunExecutable(), "--eval", script], {
-			env: createChildProcessEnvironment(undefined, {
-				...process.env,
-				ATOMIC_DEBUG: "1",
-				ATOMIC_CODING_AGENT_DIR: agentDir,
-			}),
-			timeout: EXITING_CHILD_TIMEOUT_MS,
-		});
-		assert.equal(result.exitCode, 0, result.stderr.toString());
-		assert.deepEqual(JSON.parse(result.stdout.toString()), ["buffer", "stderr"]);
-		const records = readFileSync(join(agentDir, "atomic-debug.log"), "utf8")
-			.trimEnd()
-			.split("\n")
-			.map((line) => JSON.parse(line) as { event: string; data: Record<string, string> })
-			.filter((record) => record.event === "terminal-output");
-		assert.deepEqual(
-			records.map((record) => record.data),
-			[{ source: "panic", text: "panicked before exit" }],
-		);
-	} finally {
-		removeTempDirectory(agentDir);
-	}
-});
+			const result = spawnSyncCollect([bunExecutable(), "--eval", script], {
+				env: createChildProcessEnvironment(undefined, {
+					...process.env,
+					ATOMIC_DEBUG: "1",
+					ATOMIC_CODING_AGENT_DIR: agentDir,
+				}),
+				timeout: EXITING_CHILD_TIMEOUT_MS,
+			});
+			assert.equal(result.exitCode, 0, result.stderr.toString());
+			assert.deepEqual(JSON.parse(result.stdout.toString()), ["buffer", "stderr"]);
+			const records = readFileSync(join(agentDir, "atomic-debug.log"), "utf8")
+				.trimEnd()
+				.split("\n")
+				.map((line) => JSON.parse(line) as { event: string; data: Record<string, string> })
+				.filter((record) => record.event === "terminal-output");
+			assert.deepEqual(
+				records.map((record) => record.data),
+				[{ source: "panic", text: "panicked before exit" }],
+			);
+		} finally {
+			removeTempDirectory(agentDir);
+		}
+	},
+	EXITING_CHILD_TIMEOUT_MS,
+);

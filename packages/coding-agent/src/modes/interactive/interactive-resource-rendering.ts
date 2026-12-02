@@ -1,5 +1,5 @@
-import { replaceControlCharacters } from "@bastani/atomic-tui";
 import type { ResourceOverlap } from "../../core/diagnostics.ts";
+import { terminalDisplayText } from "../../utils/terminal-text.ts";
 import {
 	getInteractiveEngineResourceExtensions,
 	getInteractiveEngineResourceIssues,
@@ -307,15 +307,15 @@ InteractiveModeBase.prototype.showLoadedResources = function (
 		for (const error of [...extensionsResult.errors, ...engineIssues.errors]) {
 			extensionDiagnostics.push({
 				type: "error",
-				message: replaceControlCharacters(error.error),
-				path: replaceControlCharacters(error.path),
+				message: terminalDisplayText(error.error),
+				path: terminalDisplayText(error.path),
 			});
 		}
 		for (const warning of [...(extensionsResult.warnings ?? []), ...engineIssues.warnings]) {
 			extensionDiagnostics.push({
 				type: "warning",
-				message: replaceControlCharacters(warning.warning),
-				path: replaceControlCharacters(warning.path),
+				message: terminalDisplayText(warning.warning),
+				path: terminalDisplayText(warning.path),
 			});
 		}
 

@@ -39,12 +39,15 @@ describe("Pi 0.82.1 remaining direct coding-agent parity", () => {
 		mkdirSync(join(cwd, "AGENTS.md"), { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
 		writeFileSync(join(cwd, "CLAUDE.md"), "fallback instructions");
-		const error = vi.spyOn(console, "error").mockImplementation(() => {});
+		const printed = [
+			vi.spyOn(console, "error").mockImplementation(() => {}),
+			vi.spyOn(console, "warn").mockImplementation(() => {}),
+		];
 
 		const files = loadProjectContextFiles({ cwd, agentDir });
 
 		expect(files).toContainEqual({ path: join(cwd, "CLAUDE.md"), content: "fallback instructions" });
-		expect(error.mock.calls.flat().join("\n")).not.toContain("EISDIR");
+		expect(printed.flatMap((spy) => spy.mock.calls.flat()).join("\n")).not.toContain("EISDIR");
 	});
 
 	it("passes outputPad to normal and isolated custom renderers verbatim", () => {

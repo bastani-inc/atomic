@@ -246,10 +246,7 @@ test("[Extension issues] shows an engine's load error as text, without the termi
 
 	const rendered = renderReloadDiagnostics(pair.runtime);
 	assert.doesNotMatch(rendered, /\u001b|\u0007/);
-	assert.equal(
-		rendered,
-		`[Extension issues]\n${extensionPath}: Failed to load extension: bad  ]2;PWNED  title [2J [H`,
-	);
+	assert.equal(rendered, `[Extension issues]\n${extensionPath}: Failed to load extension: bad  title`);
 });
 
 test("an engine that reports no load issues, or a session in this process, shows no [Extension issues] (#4968)", async () => {

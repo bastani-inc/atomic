@@ -417,32 +417,34 @@ describe("debug log failures (#4360)", () => {
 		});
 	});
 
-	test("an unwritable debug log found only as the process exits is printed once, as a warning (#6977)", {
-		timeout: EXITING_CHILD_TIMEOUT_MS,
-	}, () => {
-		const agentDir = makeTempDirectory("atomic-debug-exit-failure-");
-		try {
-			const blocker = join(agentDir, "file");
-			writeFileSync(blocker, "");
-			const script = `import { reportDebugAsync } from ${JSON.stringify(join(process.cwd(), "packages/coding-agent/src/core/debug.ts"))};
+	test(
+		"an unwritable debug log found only as the process exits is printed once, as a warning (#6977)",
+		() => {
+			const agentDir = makeTempDirectory("atomic-debug-exit-failure-");
+			try {
+				const blocker = join(agentDir, "file");
+				writeFileSync(blocker, "");
+				const script = `import { reportDebugAsync } from ${JSON.stringify(join(process.cwd(), "packages/coding-agent/src/core/debug.ts"))};
 void reportDebugAsync("storage", "queued", {});
 process.exit(0);`;
-			const result = spawnSyncCollect([bunExecutable(), "-e", script], {
-				env: createChildProcessEnvironment(undefined, {
-					...process.env,
-					ATOMIC_DEBUG: "1",
-					ATOMIC_CODING_AGENT_DIR: join(blocker, "agent"),
-				}),
-			});
-			assert.equal(result.exitCode, 0, result.stderr.toString());
-			const path = join(blocker, "agent", "atomic-debug.log");
-			assert.deepEqual(stripVTControlCharacters(result.stderr.toString()).trimEnd().split("\n"), [
-				`Warning: Debug log is not writable: ${path} (debug-log-unwritable). Make ${join(blocker, "agent")} writable, or turn debug mode off.`,
-			]);
-		} finally {
-			removeTempDirectory(agentDir);
-		}
-	});
+				const result = spawnSyncCollect([bunExecutable(), "-e", script], {
+					env: createChildProcessEnvironment(undefined, {
+						...process.env,
+						ATOMIC_DEBUG: "1",
+						ATOMIC_CODING_AGENT_DIR: join(blocker, "agent"),
+					}),
+				});
+				assert.equal(result.exitCode, 0, result.stderr.toString());
+				const path = join(blocker, "agent", "atomic-debug.log");
+				assert.deepEqual(stripVTControlCharacters(result.stderr.toString()).trimEnd().split("\n"), [
+					`Warning: Debug log is not writable: ${path} (debug-log-unwritable). Make ${join(blocker, "agent")} writable, or turn debug mode off.`,
+				]);
+			} finally {
+				removeTempDirectory(agentDir);
+			}
+		},
+		EXITING_CHILD_TIMEOUT_MS,
+	);
 
 	test("a synchronous report is in the debug log when it returns (#5377)", async () => {
 		await withDebugLog("setting", async (log) => {

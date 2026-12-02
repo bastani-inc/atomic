@@ -206,7 +206,7 @@ test("the host holds an engine's warnings that arrive before its UI, then shows 
 		restore();
 		assert.deepEqual(shown, [
 			['No models match pattern "x/y"', "warning"],
-			["bad  ]2;PWNED  config [2J [H", "error"],
+			["bad  config", "error"],
 			[IGNORED, undefined],
 		]);
 		finishDeprecationWarningsAtExit();
@@ -237,4 +237,19 @@ test("an engine's warning no UI ever showed is printed at exit, labelled as what
 		error.mockRestore();
 		await host.dispose();
 	}
+});
+
+test("an engine warning with a level the host does not know is still shown, without a level (#6977)", () => {
+	const line = (fields: Record<string, unknown>) =>
+		JSON.stringify({ type: "engine_deprecation_warning", message: "a warning", ...fields });
+	assert.deepEqual(parseInteractiveEngineMessage(line({ level: "fatal" })), {
+		type: "engine_deprecation_warning",
+		message: "a warning",
+	});
+	assert.deepEqual(parseInteractiveEngineMessage(line({ level: "error", once: "notice" })), {
+		type: "engine_deprecation_warning",
+		message: "a warning",
+		once: "notice",
+		level: "error",
+	});
 });

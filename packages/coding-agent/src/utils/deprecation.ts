@@ -223,20 +223,16 @@ function registerExitHandler(): void {
 
 /** What the exit handler does. Exported for tests, which cannot let their process exit. */
 export function finishDeprecationWarningsAtExit(): void {
-	showHeldDeprecationWarnings();
-	printWarningsNoUiShowed();
-	saveShownDeprecationNotices();
-}
-
-/** Print each warning held for a UI that never showed it, once, when no sink is installed to show it. */
-export function printWarningsNoUiShowed(): void {
 	const state = registry();
-	if (state[SINK_KEY] !== undefined) return;
-	for (const pending of state[UI_PENDING_KEY] ?? []) {
-		if (pending.printed) continue;
-		printWarning(pending.message, pending.level);
-		pending.printed = true;
+	showHeldDeprecationWarnings();
+	if (state[SINK_KEY] === undefined) {
+		for (const pending of state[UI_PENDING_KEY] ?? []) {
+			if (pending.printed) continue;
+			printWarning(pending.message, pending.level);
+			pending.printed = true;
+		}
 	}
+	saveShownDeprecationNotices();
 }
 
 /** A short hash of what a notice is about and what it says, that needs no synchronous crypto. */

@@ -25,7 +25,7 @@ export function guardInteractiveTerminalOutput(renderer: Pick<TUI, "isRunning" |
 		isRendererOutput: () => ProcessTerminal.isWritingOwnOutput(),
 		record: (source, text) => {
 			rememberKeptOutput(`terminal-output ${source}`, text);
-			if (isDebugEnabled("engine")) void reportDebugAsync("engine", "terminal-output", { source, text: text() });
+			if (isDebugEnabled("engine")) void reportDebugAsync("engine", "terminal-output", { source, text });
 		},
 		watchOwnership: renderer.onRunningChange?.bind(renderer),
 		natives: loadNativePanicOutput,

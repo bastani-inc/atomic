@@ -652,14 +652,13 @@ export function parseInteractiveEngineMessage(line: string): InteractiveEngineMe
 		case "engine_heartbeat":
 			return typeof value.at === "number" ? { type: value.type, at: value.at } : undefined;
 		case "engine_deprecation_warning":
-			return typeof value.message === "string" &&
-				(value.once === undefined || typeof value.once === "string") &&
-				(value.level === undefined || isNoticeLevel(value.level))
+			// A level this build does not know leaves the message without one, shown as a warning, rather than lost.
+			return typeof value.message === "string" && (value.once === undefined || typeof value.once === "string")
 				? {
 						type: value.type,
 						message: value.message,
 						...(value.once === undefined ? {} : { once: value.once }),
-						...(value.level === undefined ? {} : { level: value.level }),
+						...(isNoticeLevel(value.level) ? { level: value.level } : {}),
 					}
 				: undefined;
 		case "engine_agent_view_status": {

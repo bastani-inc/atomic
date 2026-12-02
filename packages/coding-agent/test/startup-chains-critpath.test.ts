@@ -11,6 +11,7 @@ import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { hasProjectTrustInputs, hasProjectTrustInputsAsync } from "../src/core/trust-manager.ts";
 import { shouldPrewarmInteractiveEngine } from "../src/modes/interactive-engine/engine-prewarm.ts";
+import { clearDeprecationWarningsForTests, setDeprecationWarningSink } from "../src/utils/deprecation.js";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -566,11 +567,9 @@ describe("startup serial chains and CLI spare-DB helpers", () => {
 			writeFileSync(appPath, "app");
 			chmodSync(sysPath, 0o000);
 			chmodSync(appPath, 0o000);
+			const warnings: string[] = [];
+			const restoreSink = setDeprecationWarningSink((message) => warnings.push(message));
 			try {
-				const warnings: string[] = [];
-				vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
-					warnings.push(args.map(String).join(" "));
-				});
 				vi.spyOn(fsp, "readFile").mockImplementation((async (...args: Parameters<typeof fsp.readFile>) => {
 					const target = String(args[0]);
 					if (target.endsWith("SYSTEM.md") && !target.endsWith("APPEND_SYSTEM.md")) await sleep(45);
@@ -598,6 +597,8 @@ describe("startup serial chains and CLI spare-DB helpers", () => {
 					`expected append second: ${warnings[1]}`,
 				);
 			} finally {
+				restoreSink();
+				clearDeprecationWarningsForTests();
 				chmodSync(sysPath, 0o644);
 				chmodSync(appPath, 0o644);
 				vi.restoreAllMocks();

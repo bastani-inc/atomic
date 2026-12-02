@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import type { AuthInteraction } from "@bastani/atomic-ai";
 import type { Api, Model } from "@bastani/atomic-ai/compat";
-import { replaceControlCharacters } from "@bastani/atomic-tui";
 import type { AgentSession, ClearedQueue, CompactionReason } from "../../core/agent-session.js";
 import { AgentSessionRuntime, type CreateAgentSessionRuntimeFactory } from "../../core/agent-session-runtime.ts";
 import type {
@@ -48,6 +47,7 @@ import { releaseUnownedPaneRegistration } from "../../extensions/herdr/pane-owne
 import { warnDeprecation } from "../../utils/deprecation.js";
 import { canonicalizePathAsync } from "../../utils/paths.ts";
 import { sleep } from "../../utils/sleep.ts";
+import { terminalDisplayText } from "../../utils/terminal-text.ts";
 import type { JsonAgentSessionEvent } from "../json-event.ts";
 import type { AgentPanelCounts } from "../rpc/agent-panel-bridge.ts";
 import type { AgentViewRpcCommandBody } from "../rpc/agent-view-rpc-types.ts";
@@ -493,7 +493,7 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 			}
 			if (message.type === "engine_deprecation_warning") {
 				// Held for the UI, which may not have started yet: printed now, it would be lost behind the screen (#6977).
-				warnDeprecation(replaceControlCharacters(message.message), {
+				warnDeprecation(terminalDisplayText(message.message), {
 					forUi: true,
 					...(message.once === undefined ? {} : { once: message.once }),
 					...(message.level === undefined ? {} : { level: message.level }),

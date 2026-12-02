@@ -25,6 +25,7 @@ import {
 	resolveExistingPromptSourcePath,
 	resolveExistingPromptSourcePaths,
 	resolvePromptInput,
+	warnUnreadableResource,
 } from "./resource-loader-context-files.ts";
 import type { DefaultResourceLoader } from "./resource-loader-core.ts";
 import { discoverAppendSystemPromptFile, discoverSystemPromptFile } from "./resource-loader-discovery.ts";
@@ -664,11 +665,11 @@ export async function prepareDefaultResourceLoaderReload(
 			metadataByPath,
 			themesIoRes.value.missingThemes,
 		);
-		for (const warning of contextIoRes.value.warnings) console.error(warning);
+		for (const warning of contextIoRes.value.warnings) warnUnreadableResource(warning);
 		const resolvedAgentsFiles = state.agentsFilesOverride
 			? state.agentsFilesOverride(contextIoRes.value.agentsFiles)
 			: contextIoRes.value.agentsFiles;
-		for (const warning of promptFilesIoRes.value.warnings) console.error(warning);
+		for (const warning of promptFilesIoRes.value.warnings) warnUnreadableResource(warning);
 		const resolvedSystemPrompt = state.systemPromptOverride
 			? state.systemPromptOverride(promptFilesIoRes.value.baseSystemPrompt)
 			: promptFilesIoRes.value.baseSystemPrompt;

@@ -15,6 +15,7 @@ import { ensurePngTranscoder } from "../../utils/image-convert.ts";
 import { setMarkitDiagnosticSink } from "../../utils/markit.js";
 import { shortenHomePath } from "../../utils/paths.ts";
 import { loadAllHighlightLanguages } from "../../utils/syntax-highlight.ts";
+import { terminalDisplayText } from "../../utils/terminal-text.ts";
 import type { ToolStatus } from "../../utils/tools-manager.ts";
 import { engineHeapRuntimeArgsForHost } from "../interactive-engine/engine-heap.ts";
 import {
@@ -445,7 +446,7 @@ async function initialize(this: InteractiveModeBase): Promise<void> {
 		this.ui.requestRender();
 	});
 	this.disposeMarkitDiagnosticSink = setMarkitDiagnosticSink((message) => {
-		rememberKeptOutput("mupdf-diagnostic", () => message);
+		rememberKeptOutput("mupdf-diagnostic", message);
 		void reportDebugAsync("engine", "mupdf-diagnostic", { message });
 	});
 	// A deprecation found once the UI owns the terminal (a settings reload after trust, a tool call) is shown as a
@@ -594,13 +595,14 @@ InteractiveModeBase.prototype.updateTerminalTitle = function (this: InteractiveM
 /**
  * Show deprecation warnings, and the other messages for the user that go the same way (startup diagnostics, the
  * engine's warnings, configuration errors), in the UI once it owns the terminal, instead of writing them over the
- * screen. Their text is shown without control characters, so none can drive the terminal. A message raised while
+ * screen. Their text is shown without escape sequences or control characters other than line breaks and tabs, so none
+ * can drive the terminal. A message raised while
  * deferred startup is still pending (accepting startup project trust loads the project's settings) joins the retained
  * startup notices: deferred startup rebuilds the chat before releasing it, and that rebuild would drop it.
  */
 export function installDeprecationWarningSink(mode: InteractiveModeBase): () => void {
 	return setDeprecationWarningSink((message, { level }) => {
-		const text = replaceControlCharacters(message);
+		const text = terminalDisplayText(message);
 		const container = mode.deferredStartupPending ? mode.startupNoticesContainer : mode.chatContainer;
 		if (level === undefined || level === "warning") {
 			mode.showWarning(text, container);

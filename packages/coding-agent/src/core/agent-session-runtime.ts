@@ -2,7 +2,6 @@ import { dirname } from "node:path";
 import type { ThinkingLevel } from "@bastani/atomic-agent-core";
 import { type AuthInteraction, drainPendingOAuthRotations, OAUTH_SHUTDOWN_DRAIN_MS } from "@bastani/atomic-ai";
 import { type Api, type Model, modelsAreEqual } from "@bastani/atomic-ai/compat";
-import { warnDeprecation } from "../utils/deprecation.js";
 import { interactiveEngineStartupEnv } from "../utils/interactive-engine-env.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { AgentRehydrateError, isLocalOnlySessionStorage } from "./agent-rehydrate-errors.ts";
@@ -13,6 +12,7 @@ import { type AtomicOAuthLoginCallbacks, loginRuntimeOAuthProvider } from "./age
 import type { AgentSessionRuntimeDiagnostic, AgentSessionServices } from "./agent-session-services.ts";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-types.js";
 import { asyncScope } from "./async-scope.ts";
+import { reportDebugAsync } from "./debug.ts";
 import type {
 	ProjectTrustContext,
 	ReplacedSessionContext,
@@ -664,8 +664,9 @@ export class AgentSessionRuntime {
 			);
 			this.assertOpen();
 			if (timedOut) {
-				warnDeprecation("UI prompt observers did not settle within 1,000 ms; continuing session replacement.", {
-					level: "warning",
+				// Nothing the person using Atomic can act on: the replacement goes on, as it would have.
+				void reportDebugAsync("engine", "session-replacement-ui-prompts-unsettled", {
+					timeoutMs: SESSION_REPLACEMENT_UI_PROMPT_SETTLEMENT_TIMEOUT_MS,
 				});
 			}
 			await this.disposeCurrentSession({ type: "session_shutdown", reason, targetSessionId });

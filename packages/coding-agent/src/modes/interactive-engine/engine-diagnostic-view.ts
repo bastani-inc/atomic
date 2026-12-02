@@ -23,7 +23,7 @@ export interface EngineDiagnosticView {
 export function renderEngineDiagnostic(diagnostic: ActivityWatchdogDiagnostic, view: EngineDiagnosticView): void {
 	if (diagnostic.source === "stderr") {
 		const { message } = diagnostic;
-		rememberKeptOutput("engine-stderr", () => message);
+		rememberKeptOutput("engine-stderr", message);
 		reportDebug("engine", "engine-stderr", { message });
 		return;
 	}

@@ -1,6 +1,6 @@
 import { Console } from "node:console";
 import { Writable } from "node:stream";
-import { formatWithOptions } from "node:util";
+import { formatWithOptions, type InspectOptions } from "node:util";
 
 /**
  * Where output that a guard kept off the terminal was headed: a console call, a stream, or `panic`, a message the native
@@ -30,8 +30,11 @@ export interface TerminalOutputGuardOptions {
 	 * Defaults to the stream's `isTTY`.
 	 */
 	readonly isTerminal?: (stream: TerminalStream) => boolean;
-	/** Keeps output the terminal did not get. `text` formats it, so a record that drops it formats nothing. */
-	readonly record: (source: TerminalOutputSource, text: () => string) => void;
+	/**
+	 * Keeps output the terminal did not get, as it was at the write. A console call's arguments are formatted with
+	 * {@link KEPT_INSPECT_OPTIONS}; a stream write is passed whole.
+	 */
+	readonly record: (source: TerminalOutputSource, text: string) => void;
 	/**
 	 * Call `listener` with `ownsTerminal()` each time it changes, until the returned function is called. With it, native
 	 * panic messages are held while the renderer owns the terminal.
@@ -106,11 +109,24 @@ export function writeTerminalControl(sequence: string): void {
 }
 
 /**
- * The text a console call would print, formatted as the runtime's console formats it, with the counters, timers and
- * group indentation of the calls this formatter saw before. Both runtimes' consoles format `trace` differently, so it
- * is formatted here, with the message Node prints and `stack`, the frames above the call.
+ * How a console call kept off the terminal formats its arguments: bounded, so a huge object or string costs little to
+ * format and to keep.
  */
-function createConsoleFormatter(): (method: ConsoleMethod, args: readonly unknown[], stack?: string) => string {
+const KEPT_INSPECT_OPTIONS = {
+	depth: 3,
+	maxArrayLength: 100,
+	maxStringLength: 2_000,
+	breakLength: Number.POSITIVE_INFINITY,
+} as const satisfies InspectOptions;
+
+/**
+ * The text a console call would print, formatted as the runtime's console formats it (with `inspectOptions`), with the
+ * counters, timers and group indentation of the calls this formatter saw before. Both runtimes' consoles format `trace`
+ * differently, so it is formatted here, with the message Node prints and `stack`, the frames above the call.
+ */
+function createConsoleFormatter(
+	inspectOptions: InspectOptions = {},
+): (method: ConsoleMethod, args: readonly unknown[], stack?: string) => string {
 	let text = "";
 	const sink = new Writable({
 		write(chunk: Buffer, _encoding, done) {
@@ -118,26 +134,31 @@ function createConsoleFormatter(): (method: ConsoleMethod, args: readonly unknow
 			done();
 		},
 	});
-	const formatter = new Console({ stdout: sink, stderr: sink, colorMode: false });
+	// A copy: a console sets `colors` on the inspect options it is given, the first time it writes.
+	const formatter = new Console({
+		stdout: sink,
+		stderr: sink,
+		colorMode: false,
+		inspectOptions: { ...inspectOptions },
+	});
 	const call = (method: ConsoleMethod, args: readonly unknown[]) =>
 		Reflect.apply(Reflect.get(formatter, method), formatter, args);
 	return (method, args, stack = "") => {
 		text = "";
 		if (method === "trace") {
-			const message = formatWithOptions({ colors: false }, ...args);
+			const message = formatWithOptions({ ...inspectOptions, colors: false }, ...args);
 			call("error", [`Trace${message ? `: ${message}` : ""}\n${stack}`]);
 		} else call(method, args);
 		return text;
 	};
 }
 
-/** `text` evaluated once, when first asked for. */
-function once(text: () => string): () => string {
-	let value: string | undefined;
-	return () => {
-		value ??= text();
-		return value;
-	};
+/** `text` indented as a console indents output inside `depth` open groups: two spaces a level, on every line. */
+function indented(text: string, depth: number): string {
+	if (depth === 0) return text;
+	const indent = "  ".repeat(depth);
+	const body = text.endsWith("\n") ? text.slice(0, -1) : text;
+	return `${indent}${body.replaceAll("\n", `\n${indent}`)}\n`;
 }
 
 function chunkText(chunk: unknown, encoding: unknown): string {
@@ -161,7 +182,7 @@ export function installTerminalOutputGuard(options: TerminalOutputGuardOptions):
 	let removed = false;
 	let recording = false;
 	const isTerminal = options.isTerminal ?? ((stream: TerminalStream) => process[stream].isTTY === true);
-	const keep = (source: TerminalOutputSource, text: () => string): void => {
+	const keep = (source: TerminalOutputSource, text: string): void => {
 		if (recording) return;
 		recording = true;
 		try {
@@ -174,7 +195,10 @@ export function installTerminalOutputGuard(options: TerminalOutputGuardOptions):
 	};
 	const guarding = (stream: TerminalStream) => !removed && options.ownsTerminal() && isTerminal(stream);
 
+	// One console keeps the state of counters, timers and groups and formats what depends on it; calls kept off the
+	// terminal that depend on nothing but the open groups' indentation are formatted bounded.
 	const consoleText = createConsoleFormatter();
+	const keptConsoleText = createConsoleFormatter(KEPT_INSPECT_OPTIONS);
 	const consoleWrites: ReadonlyArray<ConsoleMethod | typeof BUN_CONSOLE_WRITE> = [
 		...CONSOLE_METHODS,
 		...(typeof Reflect.get(console, BUN_CONSOLE_WRITE) === "function" ? [BUN_CONSOLE_WRITE] : []),
@@ -195,20 +219,17 @@ export function installTerminalOutputGuard(options: TerminalOutputGuardOptions):
 			}
 			if (owned && (method === BUN_CONSOLE_WRITE || method === "clear" || (method === "assert" && args[0]))) return;
 			const consoleMethod = method as ConsoleMethod;
-			// A trace shows where it was called from, so its stack is taken now, even when its text is formatted later.
+			// The frames above this call: a trace shows where it was called from.
 			const stack = method === "trace" ? (new Error().stack?.split("\n").slice(2).join("\n") ?? "") : undefined;
-			if (!tracked) {
-				keep(
-					"console",
-					once(() => consoleText(consoleMethod, args, stack)),
-				);
+			if (owned && !STATEFUL_METHODS.has(method)) {
+				keep("console", indented(keptConsoleText(consoleMethod, args, stack), groupDepth));
 				return;
 			}
 			const text = consoleText(consoleMethod, args, stack);
 			if (method === "group" || method === "groupCollapsed") groupDepth++;
 			else if (method === "groupEnd" && groupDepth > 0) groupDepth--;
 			if (!text) return;
-			if (owned) keep("console", () => text);
+			if (owned) keep("console", text);
 			else process[stream].write(text);
 		};
 		Reflect.set(console, method, wrapper);
@@ -221,8 +242,7 @@ export function installTerminalOutputGuard(options: TerminalOutputGuardOptions):
 		const wrapper = function (this: NodeJS.WriteStream, ...args: Parameters<StreamWrite>): boolean {
 			if (!guarding(stream) || passes()) return Reflect.apply(original, this, args);
 			const [chunk, encodingOrCallback, callback] = args as [unknown, unknown, unknown];
-			const text = chunkText(chunk, encodingOrCallback);
-			keep(stream, () => text);
+			keep(stream, chunkText(chunk, encodingOrCallback));
 			const done = typeof encodingOrCallback === "function" ? encodingOrCallback : callback;
 			if (typeof done === "function") process.nextTick(done as () => void);
 			return true;
@@ -234,7 +254,7 @@ export function installTerminalOutputGuard(options: TerminalOutputGuardOptions):
 		wrapStream("stdout", () => options.isRendererOutput() || terminalControlWrites > 0),
 		wrapStream("stderr", () => false),
 	];
-	const panics = followOwnershipWithPanics(options, (message) => keep("panic", () => message));
+	const panics = followOwnershipWithPanics(options, (message) => keep("panic", message));
 
 	return () => {
 		if (removed) return;
@@ -254,12 +274,17 @@ function followOwnershipWithPanics(options: TerminalOutputGuardOptions, keep: (m
 	const { watchOwnership, natives: loadNatives } = options;
 	if (watchOwnership === undefined || loadNatives === undefined) return () => {};
 	let natives: NativePanicOutput | undefined;
+	// Loaded once: a native module that could not load is not looked for again each time the renderer starts.
+	let loaded = false;
 	let holding = false;
 	const hold = () => {
 		if (holding) return;
 		holding = true;
 		try {
-			natives ??= loadNatives();
+			if (!loaded) {
+				loaded = true;
+				natives = loadNatives();
+			}
 			natives?.setPanicOutput?.("buffer");
 		} catch {
 			// A native module that cannot hold its panics prints them, as it did before.

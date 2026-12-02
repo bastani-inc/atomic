@@ -9,7 +9,7 @@ import { clearDeprecationWarningsForTests, warnDeprecation } from "../src/utils/
 beforeAll(() => initTheme("dark"));
 afterEach(() => clearDeprecationWarningsForTests());
 
-test("the chat labels each message for the user as what it is and shows none of its control characters (#6977)", () => {
+test("the chat labels each message for the user as what it is and shows none of its control characters but line breaks (#6977)", () => {
 	const mode = Object.create(InteractiveMode.prototype) as InteractiveMode;
 	Object.assign(mode, {
 		chatContainer: new Container(),
@@ -23,6 +23,7 @@ test("the chat labels each message for the user as what it is and shows none of 
 		warnDeprecation("Could not read the config \u001b]2;PWNED\u0007 here\u001b[2J\u001b[H", { level: "error" });
 		warnDeprecation("Using the default settings", { level: "info" });
 		warnDeprecation('"modelRouting" is ignored');
+		warnDeprecation("No models available. See:\n  docs/providers.md", { level: "warning" });
 	} finally {
 		restore();
 	}
@@ -35,9 +36,11 @@ test("the chat labels each message for the user as what it is and shows none of 
 			.filter(Boolean),
 		[
 			'Warning: No models match pattern "x/y"',
-			"Error: Could not read the config  ]2;PWNED  here [2J [H",
+			"Error: Could not read the config  here",
 			"Using the default settings",
 			'Warning: "modelRouting" is ignored',
+			"Warning: No models available. See:",
+			"docs/providers.md",
 		],
 	);
 });
