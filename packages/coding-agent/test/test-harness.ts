@@ -423,7 +423,7 @@ async function createHarnessWithResourceLoader(
 		api: model.api,
 		models: [model],
 	});
-	// As createAgentSession does, find where sessions are stored before the first prompt waits for it (#6974), so tests
+	// As createAgentSession does, find where sessions are stored before the session exists (#6975), so tests
 	// that count event loop turns do not count the file system's.
 	await prepareSessionMemoryGuideline();
 	const session = new AgentSession({

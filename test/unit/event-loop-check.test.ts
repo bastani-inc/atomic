@@ -81,6 +81,10 @@ describe("event-loop check", () => {
 			"src/host.ts readLazily fs.readFileSync",
 			"src/host.ts sleepWithAtomics Atomics.wait",
 			"src/host.ts spin loop polling a clock",
+			"src/keyed.ts asyncFileIo.read fs.realpathSync",
+			"src/keyed.ts asyncFileIo.stat fs.lstatSync",
+			"src/keyed.ts fileIo.read fs.readFileSync",
+			"src/keyed.ts fileIo.stat fs.statSync",
 			"src/session.ts SessionBase.constructor fs.statSync",
 			"src/session.ts exportText fs.writeFileSync",
 			"src/session.ts installSessionAccessors/title.get fs.readFileSync",
@@ -103,6 +107,26 @@ describe("event-loop check", () => {
 			"src/values.ts readThroughCast fs.readFileSync",
 		]);
 		assert.deepEqual(report.policyErrors, []);
+	});
+
+	test("follows an element access to every member its literal-union key can name, and not one through a string key (#6975)", () => {
+		const named = (file: string, name: string) => {
+			const fn = graph.functions.find((candidate) => candidate.file === file && candidate.name === name);
+			assert.ok(fn, `${file}#${name}`);
+			return fn;
+		};
+		const dispatch = named("src/keyed.ts", "runFileOp");
+		const members = [named("src/keyed.ts", "fileIo.stat"), named("src/keyed.ts", "fileIo.read")];
+		for (const member of members) assert.ok(dispatch.edges.has(member.id), member.name);
+		const mapped = named("src/keyed.ts", "runAsyncFileOp");
+		for (const name of ["asyncFileIo.stat", "asyncFileIo.read"])
+			assert.ok(mapped.edges.has(named("src/keyed.ts", name).id), name);
+		const byName = named("src/keyed.ts", "runListingByName");
+		assert.equal(byName.edges.has(named("src/keyed.ts", "listings.list").id), false);
+		assert.equal(
+			report.violations.some((v) => v.file === "src/keyed.ts" && v.api === "fs.readdirSync"),
+			false,
+		);
 	});
 
 	test("does not report startup code, exit handlers, or classes that are never rendered", () => {

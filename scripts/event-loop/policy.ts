@@ -285,6 +285,12 @@ export interface ReviewedEdge {
 
 export const GUARDED_CALLS: readonly ReviewedEdge[] = [
 	{
+		from: { file: "packages/coding-agent/src/core/system-prompt.ts", name: "buildSessionMemoryGuideline" },
+		to: { file: "packages/coding-agent/src/core/storage/file-identity.ts", name: "defaultSessionDatabasePath" },
+		reason:
+			"cache-only for a session createAgentSession built whose lookup succeeded: it awaits the non-blocking lookup (prepareSessionMemoryGuideline) before it constructs the session, so every turn that builds the prompt reads the storage home's cache. A directly constructed AgentSession, or one whose lookup failed, falls back to the blocking lookup, as before #6974 (#6974, #6975)",
+	},
+	{
 		from: { file: "packages/coding-agent/src/core/storage/node-sqlite.ts", name: "send" },
 		to: { file: "packages/coding-agent/src/core/storage/node-sqlite.ts", name: "CallerThreadConnection.request" },
 		reason:

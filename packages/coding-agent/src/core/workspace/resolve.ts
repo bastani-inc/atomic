@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { sleepFor } from "@bastani/atomic-timers";
 import { getAgentDir } from "../../config.js";
 import { renameReplacingAsync } from "../rename-retry.ts";
-import { storageHomeDir } from "../storage/file-identity.js";
+import { storageHomeDirAsync } from "../storage/file-identity.js";
 import type { WorkspaceBinding } from "../worktree-snapshot/types.ts";
 import {
 	attachCleanupCause,
@@ -87,8 +87,8 @@ const pendingClones = new Map<string, Promise<void>>();
 const pendingWorktrees = new Map<string, Promise<void>>();
 
 /** The agent directory's storage home: `~/.atomic` for the default agent directory, the custom agent directory itself, or the parent that directory adopted. */
-export function atomicHome(): string {
-	return storageHomeDir(getAgentDir());
+export function atomicHome(): Promise<string> {
+	return storageHomeDirAsync(getAgentDir());
 }
 
 function safeSegment(segment: string): string {
@@ -118,10 +118,10 @@ function remoteKey(remote: Extract<WorkspaceRepository, { kind: "remote" }>): st
 	return ["file", `${segments.at(-1)}-${shortDigest(remote.segments.join("/"))}`];
 }
 
-export function sharedStorePath(remote: Extract<WorkspaceRepository, { kind: "remote" }>): string {
+export async function sharedStorePath(remote: Extract<WorkspaceRepository, { kind: "remote" }>): Promise<string> {
 	const key = remoteKey(remote);
 	const last = key.pop()!;
-	return join(atomicHome(), "repos", ...key, `${last}.git`);
+	return join(await atomicHome(), "repos", ...key, `${last}.git`);
 }
 
 function repositoryKey(spec: WorkspaceRepository, root: string): string[] {
@@ -218,7 +218,7 @@ async function openRemote(
 	spec: Extract<WorkspaceRepository, { kind: "remote" }>,
 	signal?: AbortSignal,
 ): Promise<OpenRepository> {
-	const store = sharedStorePath(spec);
+	const store = await sharedStorePath(spec);
 	if (await pathExists(join(store, "HEAD"))) {
 		const root = await realpath(store);
 		return { spec, root, commonDir: root };
@@ -603,8 +603,8 @@ export function setWorktreeAdditionWait(wait: { readonly probes: number; readonl
 	};
 }
 
-function isAtomicWorktreePath(path: string): boolean {
-	const inside = relative(join(atomicHome(), "worktrees"), path);
+async function isAtomicWorktreePath(path: string): Promise<boolean> {
+	const inside = relative(join(await atomicHome(), "worktrees"), path);
 	return inside !== "" && inside !== ".." && !inside.startsWith(`..${sep}`) && !isAbsolute(inside);
 }
 
@@ -637,7 +637,7 @@ async function removeIncompleteWorktree(
 	state: Extract<WorktreeState, { kind: "interrupted" | "orphaned" }>,
 ): Promise<WorktreeBusy | undefined> {
 	const fields = incompleteFields(repository, repo, path, branch, state);
-	if (fields.marker !== WORKTREE_ADDING_REASON && !isAtomicWorktreePath(path))
+	if (fields.marker !== WORKTREE_ADDING_REASON && !(await isAtomicWorktreePath(path)))
 		throw new WorkspaceBindingError({
 			code: "incomplete-worktree",
 			reason: state.kind === "orphaned" ? "orphaned-directory" : "interrupted-add",
@@ -719,7 +719,7 @@ async function addWorktree(
 			const state = await worktreeState(repository, path);
 			if (adder !== undefined) return { fields: incompleteFields(repository, repo, path, branch, state), adder };
 			if (state.kind === "complete") return undefined;
-			if (state.kind === "unsettled" && !(isAtomicWorktreePath(path) && (await isEmptyDirectory(path))))
+			if (state.kind === "unsettled" && !((await isAtomicWorktreePath(path)) && (await isEmptyDirectory(path))))
 				return undefined;
 			const recordedAdder = await readState(record).catch(() => undefined);
 			const hadDeadAdderRecord =
@@ -812,7 +812,7 @@ async function worktreePath(repository: OpenRepository, requested: string, branc
 			existing = candidate.path;
 			break;
 		}
-	return existing ?? join(atomicHome(), "worktrees", ...repositoryKey(repository.spec, repository.root), branch);
+	return existing ?? join(await atomicHome(), "worktrees", ...repositoryKey(repository.spec, repository.root), branch);
 }
 
 /** Snapshot tree of the working state (tracked and untracked, honouring ignores), without touching the real index. */

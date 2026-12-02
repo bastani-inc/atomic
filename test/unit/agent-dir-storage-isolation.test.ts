@@ -456,7 +456,7 @@ test("a relative agent directory resolves against the current working directory 
 	}
 });
 
-test("workspace shared repository stores and worktrees follow the isolated storage home and adopt an existing parent (#5242)", () => {
+test("workspace shared repository stores and worktrees follow the isolated storage home and adopt an existing parent (#5242)", async () => {
 	const freshParent = join(root, "ws-fresh");
 	const freshA1 = join(freshParent, "a1");
 	const freshA2 = join(freshParent, "a2");
@@ -464,9 +464,9 @@ test("workspace shared repository stores and worktrees follow the isolated stora
 	mkdirSync(freshA2, { recursive: true });
 
 	vi.stubEnv("ATOMIC_CODING_AGENT_DIR", freshA1);
-	assert.equal(atomicHome(), freshA1);
+	assert.equal(await atomicHome(), freshA1);
 	vi.stubEnv("ATOMIC_CODING_AGENT_DIR", freshA2);
-	assert.equal(atomicHome(), freshA2);
+	assert.equal(await atomicHome(), freshA2);
 
 	const legacyParent = join(root, "ws-legacy");
 	const legacyA1 = join(legacyParent, "a1");
@@ -479,9 +479,9 @@ test("workspace shared repository stores and worktrees follow the isolated stora
 
 	assert.equal(storageHomeDir(legacyA1, {}), legacyParent);
 	vi.stubEnv("ATOMIC_CODING_AGENT_DIR", legacyA1);
-	assert.equal(atomicHome(), legacyParent);
+	assert.equal(await atomicHome(), legacyParent);
 	vi.stubEnv("ATOMIC_CODING_AGENT_DIR", legacyA2);
-	assert.equal(atomicHome(), legacyA2);
+	assert.equal(await atomicHome(), legacyA2);
 });
 
 test("legacy worker host-id claims preserve storage-home adoption by a single owner (#5242, #5219)", async () => {

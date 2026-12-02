@@ -278,8 +278,9 @@ describe("publishPullRequest (#3109)", () => {
 		assert.equal(processAlive(hung), false, "the call rejects only once gh has exited");
 		const remote = classifyRepository(changeSet.repo);
 		assert.ok(remote?.kind === "remote");
-		rmSync(sharedStorePath(remote), { recursive: true });
-		assert.equal(existsSync(sharedStorePath(remote)), false, "nothing gh ran in still holds the store");
+		const store = await sharedStorePath(remote);
+		rmSync(store, { recursive: true });
+		assert.equal(existsSync(store), false, "nothing gh ran in still holds the store");
 	});
 
 	test("publishes under a live signal, running origin lookup and push as network commands (#3109)", async () => {

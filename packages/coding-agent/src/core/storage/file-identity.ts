@@ -139,6 +139,7 @@ interface StorageFileStat {
 interface StorageDirectoryEntry {
 	readonly name: string;
 	readonly directory: boolean;
+	readonly file: boolean;
 	readonly symbolicLink: boolean;
 }
 
@@ -168,14 +169,19 @@ type StorageIoRequest = {
 }[StorageIoOp];
 type StorageIoResult = ReturnType<StorageIo[StorageIoOp]>;
 type StorageSettingsRequest = { readonly op: "settings"; readonly args: readonly [] };
-type StorageRequest = StorageIoRequest | StorageSettingsRequest;
+type StorageAllRequest = {
+	readonly op: "all";
+	readonly args: readonly [readonly unknown[], (item: unknown) => StorageSteps<unknown>];
+};
+type StorageRequest = StorageIoRequest | StorageSettingsRequest | StorageAllRequest;
 type AsyncStorageIo = {
 	readonly [Op in StorageIoOp]: (...args: Parameters<StorageIo[Op]>) => Promise<ReturnType<StorageIo[Op]>>;
 };
 
 export type StorageSteps<T> = Generator<StorageRequest, T, unknown>;
 
-interface ClaimRenamer {
+/** The native addon's no-replace renames, as the addon exports them. */
+export interface ClaimRenamer {
 	readonly renameNoReplace: (from: string, to: string) => boolean;
 	readonly renameNoReplaceAsync?: (from: string, to: string) => Promise<boolean>;
 }
@@ -187,20 +193,32 @@ function nativeClaimRenamer(): ClaimRenamer | null {
 		claimRenamer = null;
 		for (const anchor of [import.meta.url, process.execPath]) {
 			try {
-				const binding = createRequire(anchor)("@bastani/atomic-natives") as Partial<ClaimRenamer>;
+				const binding = createRequire(anchor)("@bastani/atomic-natives") as ClaimRenamer;
 				if (typeof binding.renameNoReplace === "function") {
-					claimRenamer = {
-						renameNoReplace: binding.renameNoReplace,
-						...(typeof binding.renameNoReplaceAsync === "function"
-							? { renameNoReplaceAsync: binding.renameNoReplaceAsync }
-							: {}),
-					};
+					claimRenamer = binding;
 					break;
 				}
 			} catch {}
 		}
 	}
 	return claimRenamer;
+}
+
+/**
+ * Renames `from` to `to` unless `to` exists, with the addon's non-blocking rename: true when renamed, false when `to`
+ * exists. Undefined without that rename, which leaves the claim to exclusive create, as without the addon.
+ */
+export async function renameNoReplaceWithoutBlocking(
+	renamer: ClaimRenamer | null,
+	from: string,
+	to: string,
+): Promise<boolean | undefined> {
+	if (typeof renamer?.renameNoReplaceAsync !== "function") return undefined;
+	try {
+		return await renamer.renameNoReplaceAsync(from, to);
+	} catch (error) {
+		throw withNativeErrorCode(error);
+	}
 }
 
 /** Windows system error numbers a native call reports, as the errno codes Node reports for them. */
@@ -249,6 +267,12 @@ function isMissingEntry(error: unknown): boolean {
 	return (error as NodeJS.ErrnoException).code === "ENOENT";
 }
 
+/** Whether a failed operation found nothing at its path: a missing entry, or a parent that is not a directory. */
+function isAbsentEntry(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException).code;
+	return code === "ENOENT" || code === "ENOTDIR";
+}
+
 const syncIo: StorageIo = {
 	stat: (path) => fileStat(statSync(path, { bigint: true })),
 	lstat: (path) => {
@@ -271,7 +295,12 @@ const syncIo: StorageIo = {
 		try {
 			const entries: StorageDirectoryEntry[] = [];
 			for (let entry = directory.readSync(); entry !== null; entry = directory.readSync()) {
-				entries.push({ name: entry.name, directory: entry.isDirectory(), symbolicLink: entry.isSymbolicLink() });
+				entries.push({
+					name: entry.name,
+					directory: entry.isDirectory(),
+					file: entry.isFile(),
+					symbolicLink: entry.isSymbolicLink(),
+				});
 			}
 			return entries;
 		} finally {
@@ -328,24 +357,19 @@ const asyncIo: AsyncStorageIo = {
 	listDirectory: async (path) => {
 		const entries: StorageDirectoryEntry[] = [];
 		for await (const entry of await opendir(path)) {
-			entries.push({ name: entry.name, directory: entry.isDirectory(), symbolicLink: entry.isSymbolicLink() });
+			entries.push({
+				name: entry.name,
+				directory: entry.isDirectory(),
+				file: entry.isFile(),
+				symbolicLink: entry.isSymbolicLink(),
+			});
 		}
 		return entries;
 	},
 	writeNewFile: (path, contents, mode) =>
 		writeFile(path, contents, mode === undefined ? { flag: "wx" } : { flag: "wx", mode }),
 	link: (from, to) => link(from, to),
-	renameNoReplace: async (from, to) => {
-		const renamer = nativeClaimRenamer();
-		if (renamer === null) return undefined;
-		try {
-			return renamer.renameNoReplaceAsync === undefined
-				? renamer.renameNoReplace(from, to)
-				: await renamer.renameNoReplaceAsync(from, to);
-		} catch (error) {
-			throw withNativeErrorCode(error);
-		}
-	},
+	renameNoReplace: (from, to) => renameNoReplaceWithoutBlocking(nativeClaimRenamer(), from, to),
 	rename: (from, to) => rename(from, to),
 	remove: (path) => rm(path, { force: true }),
 	mkdir: async (path) => {
@@ -366,16 +390,46 @@ export function* storageSettingsSteps<S>(): StorageSteps<S> {
 	return (yield { op: "settings", args: [] }) as S;
 }
 
+/**
+ * Runs `steps` for every item, where the steps only read and do not depend on each other, and returns their results in
+ * the order of the items. The blocking driver runs them one after another; the non-blocking one keeps up to
+ * `STORAGE_STEPS_IN_FLIGHT` of them waiting on the file system at once. Either way a failure is the one the steps of the
+ * first failing item report, as if they had run in order.
+ */
+function* allStorageSteps<I, T>(items: readonly I[], steps: (item: I) => StorageSteps<T>): StorageSteps<T[]> {
+	return (yield { op: "all", args: [items, steps as (item: unknown) => StorageSteps<unknown>] }) as T[];
+}
+
+/** How many independent steps the non-blocking driver keeps waiting on the file system at once. */
+const STORAGE_STEPS_IN_FLIGHT = 32;
+
+/** The settings a run of storage steps loaded, once, for every step of the run. */
+interface LoadedStorageSettings<S> {
+	loaded?: { readonly value: S };
+}
+
 export function runStorageStepsSync<T>(steps: StorageSteps<T>, loadSettings?: () => unknown): T {
-	let settings: { readonly value: unknown } | undefined;
+	return driveStorageStepsSync(steps, loadSettings, {});
+}
+
+function driveStorageStepsSync<T>(
+	steps: StorageSteps<T>,
+	loadSettings: (() => unknown) | undefined,
+	settings: LoadedStorageSettings<unknown>,
+): T {
 	let next = steps.next();
 	while (!next.done) {
 		const request = next.value;
 		let result: unknown;
 		try {
 			if (request.op === "settings") {
-				settings ??= { value: loadSettings?.() };
-				result = settings.value;
+				settings.loaded ??= { value: loadSettings?.() };
+				result = settings.loaded.value;
+			} else if (request.op === "all") {
+				const [items, itemSteps] = request.args;
+				const results: unknown[] = [];
+				for (const item of items) results.push(driveStorageStepsSync(itemSteps(item), loadSettings, settings));
+				result = results;
 			} else {
 				const operation = syncIo[request.op] as (...args: StorageIoRequest["args"]) => StorageIoResult;
 				result = operation(...request.args);
@@ -390,15 +444,31 @@ export function runStorageStepsSync<T>(steps: StorageSteps<T>, loadSettings?: ()
 }
 
 export async function runStorageSteps<T>(steps: StorageSteps<T>, loadSettings?: () => Promise<unknown>): Promise<T> {
-	let settings: Promise<unknown> | undefined;
+	return driveStorageSteps(steps, loadSettings, {}, STORAGE_STEPS_IN_FLIGHT);
+}
+
+async function driveStorageSteps<T>(
+	steps: StorageSteps<T>,
+	loadSettings: (() => Promise<unknown>) | undefined,
+	settings: LoadedStorageSettings<Promise<unknown>>,
+	inFlight: number,
+): Promise<T> {
 	let next = steps.next();
 	while (!next.done) {
 		const request = next.value;
 		let result: unknown;
 		try {
 			if (request.op === "settings") {
-				settings ??= Promise.resolve(loadSettings?.());
-				result = await settings;
+				settings.loaded ??= { value: Promise.resolve(loadSettings?.()) };
+				result = await settings.loaded.value;
+			} else if (request.op === "all") {
+				// Steps run here wait on one operation at a time, so the whole run never waits on more than `inFlight`.
+				const [items, itemSteps] = request.args;
+				result = await settleInOrder(
+					items,
+					(item) => driveStorageSteps(itemSteps(item), loadSettings, settings, 1),
+					inFlight,
+				);
 			} else {
 				const operation = asyncIo[request.op] as (...args: StorageIoRequest["args"]) => Promise<StorageIoResult>;
 				result = await operation(...request.args);
@@ -410,6 +480,32 @@ export async function runStorageSteps<T>(steps: StorageSteps<T>, loadSettings?: 
 		next = steps.next(result);
 	}
 	return next.value;
+}
+
+/**
+ * Runs `run` on every item, at most `limit` at a time and starting them in order, and returns the results in that order.
+ * After a failure no further item starts; once the started ones settle, it rejects with the failure of the earliest
+ * item. Every item before a failing one has started by then, so that is the failure running them in order would meet.
+ */
+async function settleInOrder<I, R>(items: readonly I[], run: (item: I) => Promise<R>, limit: number): Promise<R[]> {
+	const results = new Array<R>(items.length);
+	const failures: { readonly index: number; readonly error: unknown }[] = [];
+	let started = 0;
+	const lane = async () => {
+		while (failures.length === 0 && started < items.length) {
+			const index = started++;
+			try {
+				results[index] = await run(items[index]!);
+			} catch (error) {
+				failures.push({ index, error });
+			}
+		}
+	};
+	await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
+	if (failures.length > 0) {
+		throw failures.reduce((earliest, failure) => (failure.index < earliest.index ? failure : earliest)).error;
+	}
+	return results;
 }
 
 /**
@@ -463,9 +559,31 @@ function sameDecisionStamp(left: DecisionFileStamp, right: DecisionFileStamp): b
 function* fileIdentityWithStatSteps(
 	path: string,
 ): StorageSteps<{ readonly identity: string; readonly stat?: StorageFileStat } | undefined> {
+	const stat = yield* statIfReachableSteps(path);
+	return stat === undefined ? undefined : yield* fileIdentityOfStatSteps(path, stat);
+}
+
+/** The file's stat, or undefined when it is missing or cannot be reached. */
+function* statIfReachableSteps(path: string): StorageSteps<StorageFileStat | undefined> {
+	const stat = yield* statOrAbsenceSteps(path);
+	return stat === "absent" ? undefined : stat;
+}
+
+/** The file's stat, `"absent"` when nothing is at its path, or undefined when it could not be read for another reason. */
+function* statOrAbsenceSteps(path: string): StorageSteps<StorageFileStat | "absent" | undefined> {
 	try {
-		const stat = yield* io("stat", path);
-		if (stat.ino !== 0n) return { identity: `${stat.dev}:${stat.ino}`, stat };
+		return yield* io("stat", path);
+	} catch (error) {
+		return isAbsentEntry(error) ? "absent" : undefined;
+	}
+}
+
+function* fileIdentityOfStatSteps(
+	path: string,
+	stat: StorageFileStat,
+): StorageSteps<{ readonly identity: string; readonly stat?: StorageFileStat } | undefined> {
+	if (stat.ino !== 0n) return { identity: `${stat.dev}:${stat.ino}`, stat };
+	try {
 		return { identity: realPathIdentity(yield* io("realpath", path)) };
 	} catch {
 		return undefined;
@@ -1024,7 +1142,10 @@ function* canClaimParentStoreSteps(
 				continue;
 			}
 			const siblingPath = join(parent, name);
-			if (!(entry.directory || (entry.symbolicLink && (yield* io("isDirectory", siblingPath))))) continue;
+			// A link, or an entry of a type the file system did not report, is a directory only if following it says so.
+			const directory =
+				entry.directory || ((entry.symbolicLink || !entry.file) && (yield* io("isDirectory", siblingPath)));
+			if (!directory) continue;
 			if (yield* sameDirectorySteps(siblingPath, agentPath)) continue;
 			const siblingDecision = yield* readStorageHomeDecisionSteps(storageHomeDecisionFile(siblingPath));
 			if (siblingDecision !== undefined && siblingDecision.parentOwner === undefined) continue;
@@ -1400,6 +1521,14 @@ function* isReusedParentDecisionInodeSteps(
 	);
 }
 
+/** What one entry of a claim's directory turned out to be, before it is compared with the other entries. */
+type ScannedOwnerCandidate =
+	| { readonly bucket: "exact"; readonly found: { readonly path: string; readonly stat?: StorageFileStat } }
+	| {
+			readonly bucket: "recorded" | "fallback";
+			readonly found: { readonly path: string; readonly metadata?: StorageDecisionMetadata };
+	  };
+
 function* scanStorageOwnerCandidatesSteps(
 	owner: StorageOwner,
 	claimDirectory: string,
@@ -1417,11 +1546,24 @@ function* scanStorageOwnerCandidatesSteps(
 	const exact: { readonly path: string; readonly stat?: StorageFileStat }[] = [];
 	const recorded: { readonly path: string; readonly metadata?: StorageDecisionMetadata }[] = [];
 	const fallback: { readonly path: string; readonly metadata?: StorageDecisionMetadata }[] = [];
-	function* consider(candidate: string): StorageSteps<void> {
-		if (!(yield* io("isDirectory", candidate))) return;
-		const identityInfo = yield* fileIdentityWithStatSteps(
-			owner.homeIdentity ? storageHomeDecisionFile(candidate) : candidate,
-		);
+	/** Reads what `candidate` is without looking at other candidates, so candidates can be read at the same time. */
+	function* classify(
+		candidate: string,
+		listed?: StorageDirectoryEntry,
+	): StorageSteps<ScannedOwnerCandidate | undefined> {
+		// The listing says what an entry is, unless it is a link, which only following it tells, or of a type the file
+		// system did not report.
+		const directory =
+			listed === undefined || listed.symbolicLink || (!listed.directory && !listed.file)
+				? yield* io("isDirectory", candidate)
+				: listed.directory;
+		if (!directory) return undefined;
+		const identityPath = owner.homeIdentity ? storageHomeDecisionFile(candidate) : candidate;
+		const identityStat = yield* statOrAbsenceSteps(identityPath);
+		const identityInfo =
+			identityStat === undefined || identityStat === "absent"
+				? undefined
+				: yield* fileIdentityOfStatSteps(identityPath, identityStat);
 		const isExcludedExact =
 			excludedExactCandidate !== undefined && (yield* sameDirectorySteps(candidate, excludedExactCandidate));
 		if (
@@ -1431,18 +1573,22 @@ function* scanStorageOwnerCandidatesSteps(
 			(claimedTarget !== undefined ||
 				!(yield* isReusedParentDecisionInodeSteps(owner, claimDirectory, candidate, identityInfo.stat)))
 		) {
-			for (const match of exact) {
-				if (yield* sameDirectorySteps(match.path, candidate)) return;
-			}
-			exact.push({ path: candidate, stat: identityInfo.stat });
-			return;
+			return { bucket: "exact", found: { path: candidate, stat: identityInfo.stat } };
 		}
-		const metadata = yield* storageDecisionMetadataSteps(candidate);
+		// A decision file found absent where its identity was read is absent for reading too; any other failure, such as a
+		// busy or exhausted file system, is read again as before.
+		const decisionReadable = !owner.homeIdentity || identityStat !== "absent";
+		// Only an owner that recorded its decision's ID needs the decision before its directory's identity is compared.
+		let metadata =
+			owner.decisionId !== undefined && decisionReadable
+				? yield* storageDecisionMetadataSteps(candidate)
+				: undefined;
 		if (
 			(owner.decisionId === undefined || metadata?.id !== owner.decisionId) &&
 			(owner.directoryIdentity === undefined || (yield* fileIdentitySteps(candidate)) !== owner.directoryIdentity)
 		)
-			return;
+			return undefined;
+		if (owner.decisionId === undefined && decisionReadable) metadata = yield* storageDecisionMetadataSteps(candidate);
 		const atRecordedPath = yield* sameDirectorySteps(candidate, recordedPath);
 		const targets = [
 			...(metadata?.targets ?? []),
@@ -1477,17 +1623,26 @@ function* scanStorageOwnerCandidatesSteps(
 				? yield* hasOwnTargetEntriesSteps(candidate, claimDirectory, ownTargets)
 				: yield* hasRelativeTargetEntriesSteps(candidate, candidate, unownedTargets, true))
 		)
-			return;
-		const bucket = atRecordedPath ? recorded : fallback;
-		for (const match of bucket) {
-			if (yield* sameDirectorySteps(match.path, candidate)) return;
+			return undefined;
+		return { bucket: atRecordedPath ? "recorded" : "fallback", found: { path: candidate, metadata } };
+	}
+	/** Adds a candidate to its kind, unless one added earlier is the same directory: the first one found stays. */
+	function* keep(candidate: ScannedOwnerCandidate): StorageSteps<void> {
+		const kept: { readonly path: string }[] =
+			candidate.bucket === "exact" ? exact : candidate.bucket === "recorded" ? recorded : fallback;
+		for (const match of kept) {
+			if (yield* sameDirectorySteps(match.path, candidate.found.path)) return;
 		}
-		bucket.push({ path: candidate, metadata });
+		if (candidate.bucket === "exact") exact.push(candidate.found);
+		else (candidate.bucket === "recorded" ? recorded : fallback).push(candidate.found);
 	}
 	try {
-		yield* consider(recordedPath);
-		for (const entry of yield* io("listDirectory", claimDirectory)) {
-			yield* consider(join(claimDirectory, entry.name));
+		const atRecordedPath = yield* classify(recordedPath);
+		if (atRecordedPath !== undefined) yield* keep(atRecordedPath);
+		const entries = yield* io("listDirectory", claimDirectory);
+		const candidates = yield* allStorageSteps(entries, (entry) => classify(join(claimDirectory, entry.name), entry));
+		for (const candidate of candidates) {
+			if (candidate !== undefined) yield* keep(candidate);
 		}
 	} catch {
 		return undefined;
