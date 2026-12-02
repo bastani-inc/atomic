@@ -3,6 +3,7 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import { afterEach, test } from "vitest";
 import {
 	describeAsyncResourcesSince,
+	describeLiveAsyncResources,
 	markAsyncResources,
 	trackAsyncResources,
 } from "../../scripts/perf/idle-agents/async-resources.js";
@@ -29,6 +30,7 @@ test("a leak check names where each resource created since its baseline was crea
 	assert.match(described, /Timeout/);
 	assert.match(described, /armHeldTimer/);
 	assert.equal(described.match(/armHeldTimer/g)?.length, 1, "the timer from before the baseline is not listed");
+	assert.equal(describeLiveAsyncResources().match(/armHeldTimer/g)?.length, 2, "every live timer is listed");
 	clearTimeout(held);
 	await nextTurn();
 	assert.equal(describeAsyncResourcesSince(mark), "");
