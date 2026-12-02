@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `setPanicOutput(mode)` and `takePanicMessages()`: Rust prints a panic's message to standard error even when the native module catches the panic and returns it to JavaScript as an error, so `thread '…' panicked at …` could land inside the TUI's editor. After `setPanicOutput("buffer")`, the module keeps its 64 most recent panic messages, each cut to 16 KiB, until `takePanicMessages()` returns them, first saying how many it dropped. `"stderr"`, the default, prints them as before ([#6977](https://github.com/bastani-inc/atomic/issues/6977)).
+
 ## [0.10.24] - 2026-11-30
 
 ### Changed

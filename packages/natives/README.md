@@ -44,6 +44,7 @@ for (const match of result.matches) {
 - **Process spawning and containment:** `HostProcess`, `startHostProcess()`, `containProcessTree()`, `containProcessTreeAllowingBreakaway()`, `holdProcessDescendants()`, `holdWindowsProcessExit()`, `processCreationTime()`, `terminateProcessCreatedAt()`, and `killSupervisedProcessTrees()` manage helper subprocesses and ensure process trees shut down cleanly across Unix and Windows.
 - **Advisory file locks and atomic renames:** `AdvisoryLock`, `tryAdvisoryLock()`, `tryAdvisoryLockAsync()`, `trySharedAdvisoryLock()`, `trySharedAdvisoryLockAsync()`, `renameNoReplace()`, and `renameNoReplaceAsync()` coordinate cross-process file access.
 - **Runtime and OS helpers:** `nativeVersion()`, `pendingStdinInput()`, `signalIgnored()`, `watchSessionEnd()`, and Windows directory security, file-pinning, and monotonic clock helpers.
+- **Panic output:** `setPanicOutput("buffer")` keeps the module's Rust panic messages off standard error while a TUI owns the terminal, and `takePanicMessages()` collects them. `setPanicOutput("stderr")`, the default, prints them as Rust does.
 
 ## Supported platforms
 

@@ -7,6 +7,7 @@ mod glob_util;
 pub mod grep;
 pub mod host_process;
 pub mod native_version;
+pub mod panic_output;
 pub mod process_exit;
 pub mod process_start;
 pub mod process_tree;
