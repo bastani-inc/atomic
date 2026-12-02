@@ -15,14 +15,12 @@ import {
 } from "../../packages/subagents/src/runs/foreground/subagent-child-records.ts";
 import { subagentRegistrySizes } from "../../packages/subagents/src/runs/foreground/subagent-registry-sizes.ts";
 import { clearSubagentControls } from "../../packages/subagents/src/runs/inprocess/control-registry.ts";
-import {
-	describeAsyncResourcesSince,
-	describeLiveAsyncResources,
-	liveAsyncResources,
-	markAsyncResources,
-	trackAsyncResources,
-} from "../../scripts/perf/idle-agents/async-resources.js";
+import { trackAsyncResources } from "../../scripts/perf/idle-agents/async-resources.js";
 import { liveChildEnvironment } from "../helpers/live-child-environment.js";
+import {
+	assertReleasedChildrenAddNoResources,
+	releasedChildResourceBaseline,
+} from "../helpers/released-child-resources.js";
 import { launchReleasedShellWait, SHELL_TOOL } from "../helpers/released-shell-launch.js";
 import { launchReleasedTask } from "../helpers/released-task-launch.js";
 
@@ -45,25 +43,6 @@ function growth(before: Readonly<Record<string, number>>, after: Readonly<Record
 		if (added !== 0) grown[name] = added / children;
 	}
 	return grown;
-}
-
-/** The live resources after the first child, counted, and what they are, for a failure to name. */
-function resourceBaseline() {
-	const counts = liveAsyncResources();
-	return { counts, mark: markAsyncResources(), live: describeLiveAsyncResources() };
-}
-
-/**
- * Taken right after the first child, a baseline can still hold shared work that ends later: the released children may
- * leave fewer resources than it, never more.
- */
-function assertNoResourceAdded(baseline: ReturnType<typeof resourceBaseline>): void {
-	const atCheck = liveAsyncResources();
-	assert.deepEqual(
-		Object.fromEntries(Object.entries(atCheck).filter(([type, count]) => count > (baseline.counts[type] ?? 0))),
-		{},
-		`${JSON.stringify(atCheck)}, more than the ${JSON.stringify(baseline.counts)} after the first child. Live at the baseline:\n${baseline.live}\n\nLive and created since the baseline:\n${describeAsyncResourcesSince(baseline.mark)}`,
-	);
 }
 
 function assertPlainData(value: unknown): void {
@@ -132,12 +111,12 @@ test(
 		});
 		await launchReleasedTask(0, env, host, owner, dispatcher);
 		await env.settleResources();
-		const baseline = resourceBaseline();
+		const baseline = releasedChildResourceBaseline();
 
 		for (let index = 1; index <= 6; index++) await launchReleasedTask(index, env, host, owner, dispatcher);
 		await env.settleResources();
 
-		assertNoResourceAdded(baseline);
+		assertReleasedChildrenAddNoResources(baseline);
 	},
 	CHILD_LOAD_TIMEOUT_MS,
 );
@@ -202,13 +181,13 @@ test(
 		const parentCommandTaskOwner = createChildCommandTaskOwner(() => host);
 		await launchReleasedShellWait(0, env, host, owner, dispatcher, parentCommandTaskOwner);
 		await env.settleResources();
-		const baseline = resourceBaseline();
+		const baseline = releasedChildResourceBaseline();
 
 		for (let index = 1; index <= 4; index++)
 			await launchReleasedShellWait(index, env, host, owner, dispatcher, parentCommandTaskOwner);
 		await env.settleResources();
 
-		assertNoResourceAdded(baseline);
+		assertReleasedChildrenAddNoResources(baseline);
 	},
 	CHILD_LOAD_TIMEOUT_MS,
 );

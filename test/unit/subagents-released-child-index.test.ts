@@ -30,13 +30,12 @@ import {
 } from "../../packages/subagents/src/runs/foreground/task-execution.js";
 import { createExecutionScheduler } from "../../packages/subagents/src/runs/shared/parallel-utils.js";
 import type { RunSyncOptions, SingleResult } from "../../packages/subagents/src/shared/types.js";
-import {
-	describeAsyncResourcesSince,
-	liveAsyncResources,
-	markAsyncResources,
-	trackAsyncResources,
-} from "../../scripts/perf/idle-agents/async-resources.js";
+import { trackAsyncResources } from "../../scripts/perf/idle-agents/async-resources.js";
 import { settle } from "../../scripts/perf/idle-agents/scripted-model.js";
+import {
+	assertReleasedChildrenAddNoResources,
+	releasedChildResourceBaseline,
+} from "../helpers/released-child-resources.js";
 import { makeTempDirectory, removeTempDirectory } from "../helpers/runtime.js";
 import { useTemporaryAgentDir } from "../helpers/temporary-agent-dir.js";
 
@@ -247,8 +246,7 @@ test(
 		await settle();
 		const before = subagentRegistrySizes();
 		const indexed = subagentChildIndexSize();
-		const resources = liveAsyncResources();
-		const baseline = markAsyncResources();
+		const baseline = releasedChildResourceBaseline();
 
 		const childIds: string[] = [];
 		for (let index = 1; index <= RELEASED_CHILDREN; index++) childIds.push(await releaseChild(at, index));
@@ -257,12 +255,7 @@ test(
 
 		assert.deepEqual(growth(before, subagentRegistrySizes(), RELEASED_CHILDREN), { records: 1 });
 		assert.equal(subagentChildIndexSize() - indexed, RELEASED_CHILDREN);
-		const atCheck = liveAsyncResources();
-		assert.deepEqual(
-			atCheck,
-			resources,
-			`no timer, socket or process grows with released children, but ${JSON.stringify(atCheck)} instead of ${JSON.stringify(resources)}. Live and created since the baseline:\n${describeAsyncResourcesSince(baseline)}`,
-		);
+		assertReleasedChildrenAddNoResources(baseline);
 
 		const saved = readSubagentChildRecords(at.sessionManager.getEntries(), ownerSessionId);
 		const entryBytesByTaskIdLength = new Map<number, Set<number>>();
