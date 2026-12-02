@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
 	type BigIntStats,
+	chmodSync,
 	existsSync,
 	linkSync,
 	lstatSync,
@@ -16,6 +17,7 @@ import {
 } from "node:fs";
 import {
 	access,
+	chmod,
 	link,
 	lstat,
 	mkdir,
@@ -149,6 +151,8 @@ interface StorageFileStat {
 	readonly ctimeNs: bigint;
 	readonly birthtimeNs: bigint;
 	readonly symbolicLink: boolean;
+	/** The permission bits. */
+	readonly mode: number;
 }
 
 interface StorageDirectoryEntry {
@@ -172,6 +176,7 @@ interface StorageIo {
 	link(from: string, to: string): void;
 	renameNoReplace(from: string, to: string): boolean | undefined;
 	rename(from: string, to: string): void;
+	chmod(path: string, mode: number): void;
 	remove(path: string): void;
 	mkdir(path: string): void;
 	sleep(ms: number): void;
@@ -276,6 +281,7 @@ function fileStat(stats: BigIntStats): StorageFileStat {
 		ctimeNs: stats.ctimeNs,
 		birthtimeNs: stats.birthtimeNs,
 		symbolicLink: stats.isSymbolicLink(),
+		mode: Number(stats.mode & 0o777n),
 	};
 }
 
@@ -338,6 +344,7 @@ const syncIo: StorageIo = {
 		}
 	},
 	rename: (from, to) => renameSync(from, to),
+	chmod: (path, mode) => chmodSync(path, mode),
 	remove: (path) => rmSync(path, { force: true }),
 	mkdir: (path) => {
 		mkdirSync(path, { recursive: true });
@@ -389,6 +396,7 @@ const asyncIo: AsyncStorageIo = {
 	link: (from, to) => link(from, to),
 	renameNoReplace: (from, to) => renameNoReplaceWithoutBlocking(nativeClaimRenamer(), from, to),
 	rename: (from, to) => rename(from, to),
+	chmod: (path, mode) => chmod(path, mode),
 	remove: (path) => rm(path, { force: true }),
 	mkdir: async (path) => {
 		await mkdir(path, { recursive: true });
@@ -1633,7 +1641,7 @@ function* ensureOwnerIdSteps(path: string): StorageSteps<string | undefined> {
 	const contents = `${JSON.stringify({ id: randomUUID(), directory })}\n`;
 	const copied = yield* readOwnerIdFileSteps(path);
 	if (copied === undefined) yield* claimFileAtomicallySteps(file, contents);
-	else yield* replaceClaimFileSteps(file, contents, undefined, () => claimReadsSteps(file, copied.contents));
+	else yield* replaceClaimFileSteps(file, contents, () => claimReadsSteps(file, copied.contents));
 	return yield* readOwnerIdSteps(path);
 }
 
@@ -1687,7 +1695,7 @@ function* registerOwnerSteps(agentPath: string, ownerId: string): StorageSteps<v
 	} catch {
 		return;
 	}
-	yield* replaceClaimFileSteps(file, `${JSON.stringify({ path })}\n`, undefined, () => hasOwnerIdSteps(path, ownerId));
+	yield* replaceClaimFileSteps(file, `${JSON.stringify({ path })}\n`, () => hasOwnerIdSteps(path, ownerId));
 }
 
 function* readStorageOwnerSteps(file: string): StorageSteps<StorageOwner | undefined> {
@@ -2123,26 +2131,37 @@ function* refreshStorageOwnerSteps(
 	// A claim that is rewritten anyway names its owner by its ID from then on.
 	const ownerId = current.ownerId ?? (yield* ensureOwnerIdSteps(agentPath));
 	const record: StorageOwner = ownerId === undefined ? current : { ...current, ownerId };
-	return (yield* replaceClaimFileSteps(file, `${JSON.stringify(record)}\n`, 0o600)) === "replaced" ? record : owner;
+	return (yield* replaceClaimFileSteps(file, `${JSON.stringify(record)}\n`)) === "replaced" ? record : owner;
 }
 
 /**
- * Replaces a file by writing `contents` to a staged file and renaming it over the file. With `onlyIf`, only while it
- * still holds just before the rename, such as the file still reading as it did, so what another process wrote since is
- * kept.
+ * Replaces a file by writing `contents` to a staged file and renaming it over the file, which keeps the permission bits
+ * the file had: a claim others read stays readable to them. With `onlyIf`, only while it still holds just before the
+ * rename, such as the file still reading as it did, so what another process wrote since is kept. Nothing locks the file
+ * between that check and the rename, so a write in that moment can still be replaced. A rename that another process
+ * holds busy (a sharing violation, on Windows) is retried, checking again, for up to `CLAIM_PUBLICATION_WAIT_MS` in all.
  */
 function* replaceClaimFileSteps(
 	file: string,
 	contents: string,
-	mode: number | undefined,
 	onlyIf?: () => StorageSteps<boolean>,
 ): StorageSteps<"replaced" | "changed" | "failed"> {
 	const staged = `${file}.${randomUUID()}.tmp`;
 	try {
-		yield* io("writeNewFile", staged, contents, mode);
-		if (onlyIf !== undefined && !(yield* onlyIf())) return "changed";
-		yield* io("rename", staged, file);
-		return "replaced";
+		const replaced = yield* statIfReachableSteps(file);
+		yield* io("writeNewFile", staged, contents, undefined);
+		if (replaced !== undefined) yield* io("chmod", staged, replaced.mode);
+		for (let waitedMs = 0; ; ) {
+			if (onlyIf !== undefined && !(yield* onlyIf())) return "changed";
+			try {
+				yield* io("rename", staged, file);
+				return "replaced";
+			} catch (error) {
+				if (!isTransientClaimError(error) || waitedMs >= CLAIM_PUBLICATION_WAIT_MS) return "failed";
+			}
+			yield* io("sleep", CLAIM_PUBLICATION_POLL_MS);
+			waitedMs += CLAIM_PUBLICATION_POLL_MS;
+		}
 	} catch {
 		return "failed";
 	} finally {
@@ -2203,7 +2222,7 @@ function* recordMissingOwnerSteps(scan: OwnerScan, version: string | undefined):
 			...(JSON.parse(read.contents) as object),
 			ownerMissing: { parent, ...(created ? { claimBirthtimeNs: String(created) } : {}) },
 		};
-		const replaced = yield* replaceClaimFileSteps(file, `${JSON.stringify(claim)}\n`, undefined, () =>
+		const replaced = yield* replaceClaimFileSteps(file, `${JSON.stringify(claim)}\n`, () =>
 			claimReadsSteps(file, read.contents),
 		);
 		if (replaced === "replaced") {

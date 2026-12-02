@@ -1,5 +1,15 @@
 import assert from "node:assert/strict";
-import { cpSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	cpSync,
+	mkdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, test, vi } from "vitest";
 import { makeTempDirectory, removeTempDirectory } from "../../../test/helpers/runtime.js";
@@ -370,3 +380,27 @@ test("a copy of the owner put where the owners index says the owner is, after th
 
 	assert.equal(defaultSessionDatabasePath(owner, {}), ownStore(owner));
 });
+
+// Windows has no permission bits to keep.
+test.skipIf(process.platform === "win32")(
+	"a claim a lookup rewrites keeps its permission bits, so other users of a shared directory can still read it (#6975)",
+	() => {
+		const { claim, agent } = parentClaimedByGoneOwner();
+		chmodSync(claim, 0o664);
+		assert.equal(defaultSessionDatabasePath(agent), ownStore(agent));
+		assert.notEqual((JSON.parse(readFileSync(claim, "utf8")) as { ownerMissing?: object }).ownerMissing, undefined);
+		assert.equal(statSync(claim).mode & 0o777, 0o664);
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"an owner that moved updates its claim with the claim's permission bits, so other users of a shared directory can still read it (#6975)",
+	() => {
+		const { parent, owner, claim, parentStore } = parentAdoptedByOwner();
+		chmodSync(claim, 0o644);
+		renameSync(owner, join(parent, "main"));
+		assert.equal(defaultSessionDatabasePath(join(parent, "main"), {}), parentStore);
+		assert.equal((JSON.parse(readFileSync(claim, "utf8")) as { relativePath?: string }).relativePath, "main");
+		assert.equal(statSync(claim).mode & 0o777, 0o644);
+	},
+);
