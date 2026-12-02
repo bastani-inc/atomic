@@ -370,7 +370,7 @@ const MOVED_OWNER: ParentState = {
 };
 
 test("finds the storage owner among entries whose type the directory listing does not report (#6975)", async () => {
-	const parentStore = "<copy>/parent/workflows/journal.sqlite";
+	const parentStore = join("<copy>", "parent", "workflows", "journal.sqlite");
 	fileSystem.untypedListings = true;
 	const blocking = join(root, "blocking");
 	assert.equal(
@@ -388,7 +388,7 @@ test("finds the storage owner among entries whose type the directory listing doe
 });
 
 test("reads a decision file whose stat failed for a reason other than its absence, as a busy one (#6975)", async () => {
-	const parentStore = "<copy>/parent/workflows/journal.sqlite";
+	const parentStore = join("<copy>", "parent", "workflows", "journal.sqlite");
 	const byDecisionId: ParentState = {
 		...MOVED_OWNER,
 		owner: { path: "gone", identity: "unknown", homeIdentity: true, decisionId: "decision-a" },
@@ -412,7 +412,7 @@ test("reads a decision file whose stat failed for a reason other than its absenc
 });
 
 test("leaves a parent's store to a sibling agent directory whose type the directory listing does not report (#6975)", async () => {
-	const ownStore = "<copy>/parent/agent/workflows/journal.sqlite";
+	const ownStore = join("<copy>", "parent", "agent", "workflows", "journal.sqlite");
 	/** A parent store, a new agent directory, and a sibling an earlier agent used: the store is the sibling's. */
 	const buildParentOfUsedSibling = (copy: string) => {
 		const parent = join(copy, "parent");
