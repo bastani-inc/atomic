@@ -4,9 +4,12 @@
  */
 
 /** The version of the record's contents and of how its parts are observed. */
-export const CHECKOUT_VERIFICATION_VERSION = 1;
+export const CHECKOUT_VERIFICATION_VERSION = 2;
 
-/** A file's `lstat`, or its absence. Times are in whole milliseconds and in nanoseconds, as decimal text. */
+/**
+ * A file's `lstat`, or the `stat` of what a link to it leads to, or its absence. Times are in whole milliseconds and in
+ * nanoseconds, as decimal text.
+ */
 export interface FileStamp {
 	readonly path: string;
 	readonly present: boolean;
@@ -22,16 +25,21 @@ export interface FileStamp {
 
 /** What decides a comparison besides the working files: settings, Git configuration and files outside the tree. */
 export interface CheckoutSurroundings {
-	/** Hash of the snapshot settings the comparison uses. */
+	/** Hash of the snapshot settings the comparison uses, and of the release that compares. */
 	readonly settings: string;
-	/** Hash of every Git configuration value and where it comes from. */
+	/** Hash of every Git configuration value and where it comes from, Git's version and its environment. */
 	readonly config: string;
-	/** `device:inode` of the checkout's directory and of its Git directory. */
+	/** `device:inode:birth time` of the checkout's directory and of its Git directory. */
 	readonly identities: readonly string[];
-	/** The files outside the working tree that decide what is ignored, filtered or pending. */
+	/**
+	 * The files outside the working tree that decide what is ignored, filtered or pending: each as itself, then as what
+	 * it leads to when it is a link.
+	 */
 	readonly files: readonly FileStamp[];
-	/** The files staged in the user's index although ignored, in order. */
-	readonly stagedIgnored: readonly string[];
+	/** The files staged in the user's index although ignored, in order, as each is in the working tree. */
+	readonly stagedIgnored: readonly FileStamp[];
+	/** The attribute files in the working tree that the user's index lacks and an ignore rule covers, in order. */
+	readonly ignoredAttributes: readonly FileStamp[];
 }
 
 /** What a resume sees of a checkout against a recorded index. */
@@ -41,6 +49,8 @@ export interface CheckoutObservation {
 	readonly indexSha256: string;
 	/** HEAD's commit. */
 	readonly head: string;
+	/** Whether the repository holds the snapshot's tree. */
+	readonly treePresent: boolean;
 	/** Whether any file differs from the recorded index, or is unmerged. */
 	readonly worktreeChanged: boolean;
 	/** Each file the recorded index does not hold and no ignore rule covers, in order, with its `lstat` now. */
@@ -136,15 +146,16 @@ export function sameSurroundings(left: CheckoutSurroundings, right: CheckoutSurr
 		left.config === right.config &&
 		sameTexts(left.identities, right.identities) &&
 		sameStamps(left.files, right.files) &&
-		sameTexts(left.stagedIgnored, right.stagedIgnored)
+		sameStamps(left.stagedIgnored, right.stagedIgnored) &&
+		sameStamps(left.ignoredAttributes, right.ignoredAttributes)
 	);
 }
 
 /**
  * Whether `record` proves the checkout equal to `snapshot` as `observed`: it was recorded for that snapshot by this
  * version, under the same settings, configuration and files outside the working tree, the recorded index is intact,
- * HEAD is the snapshot's, no file differs from that index, and the files it leaves out are exactly those it left out,
- * each unchanged.
+ * HEAD is the snapshot's, the repository holds the snapshot's tree, no file differs from that index, and the files it
+ * leaves out are exactly those it left out, each unchanged.
  */
 export function verificationHolds(
 	record: CheckoutVerification,
@@ -157,6 +168,7 @@ export function verificationHolds(
 		record.tree === snapshot.tree &&
 		record.head === snapshot.head &&
 		observed.head === record.head &&
+		observed.treePresent &&
 		!observed.worktreeChanged &&
 		record.indexSha256 === observed.indexSha256 &&
 		sameSurroundings(record.surroundings, observed.surroundings) &&
@@ -180,6 +192,8 @@ export function mayRecordVerification(certificate: VerificationCertificate): boo
 		sameSurroundings(certificate.before, certificate.after.surroundings) &&
 		verificationHolds(record, certificate.snapshot, certificate.after) &&
 		changedBefore(record.surroundings.files, record.cutoffMs) &&
+		changedBefore(record.surroundings.stagedIgnored, record.cutoffMs) &&
+		changedBefore(record.surroundings.ignoredAttributes, record.cutoffMs) &&
 		changedBefore(record.omitted, record.cutoffMs)
 	);
 }

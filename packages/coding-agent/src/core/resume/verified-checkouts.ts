@@ -9,9 +9,10 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import type { BigIntStats } from "node:fs";
-import { copyFile, lstat, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
+import { copyFile, lstat, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { VERSION } from "../../config.ts";
 import { gitEnvironment, runGit } from "../worktree-snapshot/git.ts";
 import { SNAPSHOT_IGNORE_FILE } from "../worktree-snapshot/policy.ts";
 import { LFS_PENDING_FILE } from "../worktree-snapshot/restore.ts";
@@ -58,6 +59,29 @@ const STATUS_COMMAND = [
 /** The files staged in the user's index although an ignore rule covers them: the comparison adds them to the tree. */
 const STAGED_IGNORED = ["ls-files", "-z", "--cached", "--ignored", "--exclude-standard"];
 
+/**
+ * The attribute files anywhere in the working tree, ignored ones inside ignored directories too, that the user's index
+ * lacks and an ignore rule covers: `git status` does not show them, and Git applies them to every file it reads. On a
+ * filesystem that ignores case, Git reads `.GitAttributes` as `.gitattributes`.
+ */
+const IGNORED_ATTRIBUTES = [
+	"ls-files",
+	"-z",
+	"--others",
+	"--ignored",
+	"--exclude-standard",
+	"--",
+	":(glob,icase)**/.gitattributes",
+];
+/** Pathspecs as written, whatever the environment says about them. */
+const PATHSPEC_ENV = { GIT_LITERAL_PATHSPECS: "0", GIT_NOGLOB_PATHSPECS: "0", GIT_ICASE_PATHSPECS: "0" };
+
+/** The first Git that names the attribute files it reads (`git var GIT_ATTR_SYSTEM`, `GIT_ATTR_GLOBAL`). */
+const GIT_NAMING_ATTRIBUTE_FILES = [2, 42];
+
+/** A checkout whose comparison cannot be recorded, or a record relied on: whatever decides it cannot all be seen. */
+class UnobservableCheckoutError extends Error {}
+
 /** Where a checkout's Git keeps what decides a comparison besides the working files. */
 interface CheckoutPlaces {
 	readonly root: string;
@@ -78,8 +102,9 @@ function sha256(bytes: Uint8Array | string): string {
 	return createHash("sha256").update(bytes).digest("hex");
 }
 
+/** The settings, and the release whose comparison they decide: another release may compare otherwise. */
 function settingsHash(settings: WorktreeSnapshotSettings): string {
-	return sha256(JSON.stringify([CHECKOUT_VERIFICATION_VERSION, settings]));
+	return sha256(JSON.stringify([CHECKOUT_VERIFICATION_VERSION, VERSION, settings]));
 }
 
 function nulFields(bytes: Uint8Array): string[] {
@@ -130,14 +155,40 @@ export async function fileStamp(path: string, name = path): Promise<FileStamp> {
 	}
 }
 
+/** The `stat` of what `path` leads to through any links, or its absence when nothing is there. */
+async function targetStamp(path: string): Promise<FileStamp> {
+	try {
+		return stampOf(path, await stat(path, { bigint: true }));
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") return absent(path);
+		throw error;
+	}
+}
+
+/** `path` as itself, then as what it leads to: an edit through a link changes only the second. */
+async function linkAndTargetStamps(path: string): Promise<FileStamp[]> {
+	return Promise.all([fileStamp(path), targetStamp(path)]);
+}
+
+/** The `lstat` of each of `paths`, relative to `root`, in order. */
+function stampsUnder(root: string, paths: readonly string[]): Promise<FileStamp[]> {
+	return Promise.all([...paths].sort().map((path) => fileStamp(join(root, path), path)));
+}
+
 /** The stamp of a file `lstat` already read, as a comparison saw it. */
 export function seenStamp(path: string, stats: BigIntStats | undefined): FileStamp {
 	return stats === undefined ? absent(path) : stampOf(path, stats);
 }
 
+/**
+ * What tells the directory at `path` from another one later at the same path: its device, inode and birth time. A
+ * filesystem that numbers no inodes tells none apart.
+ */
 async function identityOf(path: string): Promise<string> {
 	const stats = await lstat(path, { bigint: true });
-	return `${stats.dev}:${stats.ino}`;
+	if (stats.ino === 0n) throw new UnobservableCheckoutError(`${path} has no inode number`);
+	return `${stats.dev}:${stats.ino}:${stats.birthtimeNs}`;
 }
 
 /** The Git directory of the checkout at `root` and its common directory, from the files Git itself reads. */
@@ -178,16 +229,64 @@ function configValue(listing: string, key: string): string | undefined {
 	return value;
 }
 
+/** The path Git reads for a configured `path`: only `~` and `~/` are known here, as Git expands them. */
 function expandHome(path: string, home: string): string {
 	if (path === "~") return home;
-	return path.startsWith("~/") ? join(home, path.slice(2)) : path;
+	if (path.startsWith("~/")) return join(home, path.slice(2));
+	if (path.startsWith("~") || path.startsWith("%(prefix)/")) {
+		throw new UnobservableCheckoutError(`Git expands ${path} by its own rules`);
+	}
+	return path;
+}
+
+/** The last value `git var -l` gives `name`: its variables follow the configuration it lists. */
+function gitVar(listing: string, name: string): string | undefined {
+	let value: string | undefined;
+	for (const line of listing.split("\n")) if (line.startsWith(`${name}=`)) value = line.slice(name.length + 1);
+	return value;
+}
+
+/** Whether `git version` output names a Git at least `minimum`. */
+function gitAtLeast(version: string, minimum: readonly number[]): boolean {
+	const parts = /(\d+)\.(\d+)/.exec(version);
+	if (parts === null) return false;
+	const major = Number(parts[1]);
+	const minor = Number(parts[2]);
+	return major > minimum[0]! || (major === minimum[0] && minor >= minimum[1]!);
 }
 
 /**
- * Everything besides the working files that decides a comparison of the checkout: the settings, every Git
- * configuration value and its origin, the identities of the checkout and its Git directory, the ignore, attribute and
- * sparse-checkout files Git reads outside the tree, a pending LFS download, the snapshot-ignore file, and the files
- * staged in the user's index although ignored.
+ * The filter drivers the configuration defines besides Git LFS's: each runs a program outside the tree, which can
+ * start to write other blobs for the same files without any file Git reads changing.
+ */
+function definesFilterPrograms(listing: string): boolean {
+	const fields = listing.split("\0");
+	for (let index = 2; index < fields.length; index += 3) {
+		const entry = fields[index]!;
+		const newline = entry.indexOf("\n");
+		const name = newline === -1 ? entry : entry.slice(0, newline);
+		const filter = /^filter\.(.+)\.(clean|process)$/i.exec(name);
+		if (filter !== null && filter[1] !== "lfs") return true;
+	}
+	return false;
+}
+
+/** The environment Git runs in as it bears on what Git reads: every `GIT_` variable. */
+function gitVariables(env: NodeJS.ProcessEnv): string {
+	return JSON.stringify(
+		Object.entries(env)
+			.filter(([name]) => name.toUpperCase().startsWith("GIT_"))
+			.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)),
+	);
+}
+
+/**
+ * Everything besides the working files that decides a comparison of the checkout: the settings and the release, Git's
+ * version, environment and every configuration value with its origin, the identities of the checkout and its Git
+ * directory, the ignore, attribute and sparse-checkout files Git reads outside the tree and what links among them lead
+ * to, a pending LFS download, the snapshot-ignore file, the files staged in the user's index although ignored, and the
+ * ignored attribute files in the tree. Throws {@link UnobservableCheckoutError} when Git reads something else that
+ * decides it: an attribute source it does not name, a program a filter runs, or a path it expands by its own rules.
  */
 async function surroundingsOf(
 	places: CheckoutPlaces,
@@ -195,17 +294,28 @@ async function surroundingsOf(
 	signal: AbortSignal | undefined,
 ): Promise<CheckoutSurroundings> {
 	const git = { cwd: places.root, signal };
-	const [listing, staged, env, identities] = await Promise.all([
+	const [listing, staged, ignoredAttributes, variables, version, env, identities] = await Promise.all([
 		runGit(["config", "--list", "--show-origin", "--show-scope", "-z"], git),
 		runGit(STAGED_IGNORED, git),
+		runGit(IGNORED_ATTRIBUTES, { ...git, env: PATHSPEC_ENV }),
+		runGit(["var", "-l"], git),
+		runGit(["version"], git),
 		gitEnvironment(signal),
 		Promise.all([identityOf(places.root), identityOf(places.gitDir)]),
 	]);
 	const config = Buffer.from(listing.stdout).toString("utf8");
+	const gitVersion = Buffer.from(version.stdout).toString("utf8").trim();
+	if (!gitAtLeast(gitVersion, GIT_NAMING_ATTRIBUTE_FILES)) {
+		throw new UnobservableCheckoutError(`${gitVersion} does not name the attribute files it reads`);
+	}
+	if (env.GIT_ATTR_SOURCE !== undefined) throw new UnobservableCheckoutError("Git reads attributes from a revision");
+	if (definesFilterPrograms(config)) throw new UnobservableCheckoutError("a filter runs a program outside the tree");
+	const vars = Buffer.from(variables.stdout).toString("utf8");
 	const home = env.HOME ?? homedir();
 	const xdg = env.XDG_CONFIG_HOME ? env.XDG_CONFIG_HOME : join(home, ".config");
 	const excludesFile = configValue(config, "core.excludesfile");
-	const attributesFile = configValue(config, "core.attributesfile");
+	const systemAttributes = gitVar(vars, "GIT_ATTR_SYSTEM");
+	const globalAttributes = gitVar(vars, "GIT_ATTR_GLOBAL");
 	const files = [
 		// A linked worktree's `.git` file names its Git directory; a `.git` directory is that directory, whose identity
 		// is compared, while its time changes with every lock Git takes in it.
@@ -217,24 +327,38 @@ async function surroundingsOf(
 		join(places.gitDir, "info", "sparse-checkout"),
 		join(places.gitDir, LFS_PENDING_FILE),
 		excludesFile ? resolve(places.root, expandHome(excludesFile, home)) : join(xdg, "git", "ignore"),
-		attributesFile ? resolve(places.root, expandHome(attributesFile, home)) : join(xdg, "git", "attributes"),
+		...(globalAttributes ? [resolve(places.root, globalAttributes)] : []),
+		...(systemAttributes ? [resolve(places.root, systemAttributes)] : []),
 	];
+	const [stamps, stagedIgnored, attributes] = await Promise.all([
+		Promise.all(files.map(linkAndTargetStamps)),
+		stampsUnder(places.root, nulFields(staged.stdout)),
+		stampsUnder(places.root, nulFields(ignoredAttributes.stdout)),
+	]);
 	return {
 		settings: settingsHash(settings),
-		config: sha256(config),
+		config: sha256(JSON.stringify([config, gitVersion, gitVariables(env)])),
 		identities,
-		files: await Promise.all(files.map((path) => fileStamp(path))),
-		stagedIgnored: nulFields(staged.stdout).sort(),
+		files: stamps.flat(),
+		stagedIgnored,
+		ignoredAttributes: attributes,
 	};
 }
 
-/** What `git status` against a recorded index shows: HEAD, whether any file changed, and the files it lacks. */
+/**
+ * What `git status` against a recorded index shows: HEAD, whether any file changed, and the files it lacks; and whether
+ * the repository holds the snapshot's `tree`.
+ */
 async function statusAgainst(
 	places: CheckoutPlaces,
 	index: string,
+	tree: string,
 	signal: AbortSignal | undefined,
-): Promise<{ readonly head: string; readonly worktreeChanged: boolean; readonly untracked: readonly FileStamp[] }> {
-	const { stdout } = await runGit(STATUS_COMMAND, { cwd: places.root, env: { GIT_INDEX_FILE: index }, signal });
+): Promise<Omit<CheckoutObservation, "surroundings" | "indexSha256">> {
+	const [{ stdout }, treeObject] = await Promise.all([
+		runGit(STATUS_COMMAND, { cwd: places.root, env: { GIT_INDEX_FILE: index }, signal }),
+		runGit(["cat-file", "-e", `${tree}^{tree}`], { cwd: places.root, signal, allowExitCodes: [1, 128] }),
+	]);
 	let head = "";
 	let worktreeChanged = false;
 	const untracked: string[] = [];
@@ -248,39 +372,49 @@ async function statusAgainst(
 	untracked.sort();
 	return {
 		head,
+		treePresent: treeObject.exitCode === 0,
 		worktreeChanged,
 		untracked: await Promise.all(untracked.map((path) => fileStamp(join(places.root, path), path))),
 	};
 }
 
-/** A copy of the recorded index for Git to read, its time set to the cutoff so Git reads again what changed since. */
-async function indexCopy(index: string, cutoffMs: number): Promise<{ readonly path: string; readonly sha256: string }> {
+/**
+ * Runs `use` on a copy of the recorded index for Git to read, its time set to the cutoff so Git reads again what changed
+ * since, with the hash of the copy's bytes; the copy is removed however it ends.
+ */
+async function withIndexCopy<T>(
+	index: string,
+	cutoffMs: number,
+	use: (path: string, sha256: string) => Promise<T>,
+): Promise<T> {
 	const path = `${index}.${process.pid}.${randomUUID()}.read`;
-	await copyFile(index, path);
-	const at = new Date(cutoffMs);
-	await utimes(path, at, at);
-	return { path, sha256: sha256(await readFile(path)) };
+	try {
+		await copyFile(index, path);
+		const at = new Date(cutoffMs);
+		await utimes(path, at, at);
+		return await use(path, sha256(await readFile(path)));
+	} finally {
+		await rm(path, { force: true });
+	}
 }
 
 /** What the checkout shows against the recorded `index`; `surroundings` when they were just observed. */
-async function observe(
+function observe(
 	places: CheckoutPlaces,
 	index: string,
 	cutoffMs: number,
+	snapshot: WorktreeSnapshot,
 	settings: WorktreeSnapshotSettings,
 	signal: AbortSignal | undefined,
 	observed?: CheckoutSurroundings,
 ): Promise<CheckoutObservation> {
-	const copy = await indexCopy(index, cutoffMs);
-	try {
+	return withIndexCopy(index, cutoffMs, async (copy, indexSha256) => {
 		const [surroundings, status] = await Promise.all([
 			observed ?? surroundingsOf(places, settings, signal),
-			statusAgainst(places, copy.path, signal),
+			statusAgainst(places, copy, snapshot.tree, signal),
 		]);
-		return { surroundings, indexSha256: copy.sha256, ...status };
-	} finally {
-		await rm(copy.path, { force: true });
-	}
+		return { surroundings, indexSha256, ...status };
+	});
 }
 
 async function readRecord(json: string): Promise<CheckoutVerification | undefined> {
@@ -310,7 +444,15 @@ export async function verifiedCheckoutHolds(
 		const files = recordFiles(pending.places);
 		const record = await readRecord(files.json);
 		if (record === undefined || record.snapshotId !== snapshot.id) return false;
-		const observed = await observe(pending.places, files.index, record.cutoffMs, settings, signal, pending.before);
+		const observed = await observe(
+			pending.places,
+			files.index,
+			record.cutoffMs,
+			snapshot,
+			settings,
+			signal,
+			pending.before,
+		);
 		return verificationHolds(record, snapshotIdentity(snapshot), observed);
 	} catch {
 		signal?.throwIfAborted();
@@ -328,20 +470,24 @@ export interface PendingVerification {
 /**
  * Notes what decides the comparison of the checkout at `root` before it reads the working files, and the time on the
  * checkout's own filesystem from which a changed file may go unseen. Undefined when its Git directory cannot be found
- * or written, so the comparison records nothing.
+ * or written, or what decides the comparison cannot all be seen, so the comparison records nothing and no record is
+ * relied on. Git for Windows takes a file's creation time for its change time and has no inode numbers, so there
+ * `git status` misses an edit that keeps a file's size and modification time, which the comparison sees in a file the
+ * user's index does not hold: Windows records nothing.
  */
 export async function beginVerification(
 	root: string,
 	settings: WorktreeSnapshotSettings,
 	signal?: AbortSignal,
 ): Promise<PendingVerification | undefined> {
+	if (process.platform === "win32") return undefined;
 	try {
 		const places = await placesOf(root);
 		if (places === undefined) return undefined;
 		const probe = join(places.gitDir, `atomic-verify-${process.pid}-${randomUUID()}.tmp`);
-		await writeFile(probe, "");
 		let stamp: FileStamp;
 		try {
+			await writeFile(probe, "");
 			stamp = await fileStamp(probe);
 		} finally {
 			await rm(probe, { force: true });
@@ -401,9 +547,10 @@ export async function finishVerification(
 	options: { readonly partial: boolean; readonly signal?: AbortSignal },
 ): Promise<void> {
 	const files = recordFiles(pending.places);
+	const temporary = `${files.json}.${process.pid}.${randomUUID()}.tmp`;
 	try {
 		const [after, uncompared] = await Promise.all([
-			observe(pending.places, kept.path, pending.cutoffMs, settings, options.signal),
+			observe(pending.places, kept.path, pending.cutoffMs, snapshot, settings, options.signal),
 			holdsUncompared(pending.places.root, kept.path, options.signal),
 		]);
 		const record: CheckoutVerification = {
@@ -427,13 +574,17 @@ export async function finishVerification(
 			snapshot: snapshotIdentity(snapshot),
 		});
 		if (!allowed) return;
-		await rename(kept.path, files.index);
-		const temporary = `${files.json}.${process.pid}.${randomUUID()}.tmp`;
+		// An aborted resume writes no record. One stopped between the two renames leaves an index the record it replaces
+		// does not name, which the next resume does not rely on.
+		options.signal?.throwIfAborted();
 		await writeFile(temporary, JSON.stringify(record));
+		options.signal?.throwIfAborted();
+		await rename(kept.path, files.index);
+		options.signal?.throwIfAborted();
 		await rename(temporary, files.json);
 	} catch {
 		options.signal?.throwIfAborted();
 	} finally {
-		await rm(kept.path, { force: true });
+		await Promise.all([rm(kept.path, { force: true }), rm(temporary, { force: true })]);
 	}
 }
