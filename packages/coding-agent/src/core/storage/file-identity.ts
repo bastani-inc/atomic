@@ -2199,18 +2199,18 @@ function* knownOwnerScanOutcomeSteps(scan: OwnerScan): StorageSteps<"missing" | 
 	return known.outcome;
 }
 
-/**
- * Records that no entry of a claim's directory is the owner it names, so the next lookup does not look through it again.
- * A parent claim records it itself, replaced only if it still reads as it did when it was read. A claim that cannot be
- * replaced, such as one in a read-only directory, or of a storage target, is remembered in this process instead.
- * `version` is the directory's version from before it was looked through.
- */
 /** Whether the claim at `file` still reads `contents`. */
 function* claimReadsSteps(file: string, contents: string): StorageSteps<boolean> {
 	const current = yield* readPublishedClaimSteps(file);
 	return current.state === "published" && current.contents === contents;
 }
 
+/**
+ * Records that no entry of a claim's directory is the owner it names, so the next lookup does not look through it again.
+ * A parent claim records it itself, replaced only if it still reads as it did when it was read. A claim that cannot be
+ * replaced, such as one in a read-only directory, or of a storage target, is remembered in this process instead.
+ * `version` is the directory's version from before it was looked through.
+ */
 function* recordMissingOwnerSteps(scan: OwnerScan, version: string | undefined): StorageSteps<void> {
 	const read = ownerClaimReads.get(scan.owner);
 	const file = join(scan.claimDirectory, PARENT_CLAIM_FILE);
