@@ -143,7 +143,8 @@ function toolStatusReport(session: AgentSession, git: GitToolStatus | undefined)
 
 /**
  * Set active tools by name.
- * Only tools in the registry can be enabled. Unknown tool names are ignored.
+ * Only registered tools are activated now. A name whose tool has not registered yet is activated when it registers:
+ * it is pending until the next prompt starts, and the branch's deliberate deactivation of it no longer applies (#6989).
  * Also rebuilds the system prompt to reflect the new tool set.
  * Changes take effect on the next agent turn.
  */
@@ -156,6 +157,11 @@ export function setActiveToolsByName(this: AgentSession, toolNames: string[]): v
 	for (const name of deactivated) this._explicitToolDeactivations.add(name);
 	if (deactivated.some((name) => this._restoredToolNames.has(name))) {
 		this._pendingToolNames.clear();
+	}
+	for (const name of toolNames) {
+		if (this._toolRegistry.has(name)) continue;
+		this._pendingToolNames.add(name);
+		this._branchToolDeactivations.delete(name);
 	}
 }
 
@@ -194,6 +200,7 @@ export function _setActiveTools(this: AgentSession, toolNames: string[]): void {
 	for (const tool of tools) {
 		this._pendingToolNames.delete(tool.name);
 		this._explicitToolDeactivations.delete(tool.name);
+		this._branchToolDeactivations.delete(tool.name);
 	}
 	this._rebuildSystemPrompt(tools.map((tool) => tool.name));
 }
@@ -641,6 +648,7 @@ export function _restoreToolsFromTranscript(this: AgentSession, options?: { star
 	this._pendingToolNames.clear();
 	this._restoredToolNames.clear();
 	const recorded = recordedToolLoadout(this);
+	this._branchToolDeactivations = new Set(recorded?.explicitlyRemoved);
 	// No recorded loadout: keep the current tools.
 	if (!recorded) return;
 	const keepLoadout = options?.startup && preservesInitialToolLoadout(this);

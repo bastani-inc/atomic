@@ -707,6 +707,8 @@ const all = atomic.getAllTools();
 atomic.setActiveTools([...new Set([...active, "my_custom_tool"])]);
 ```
 
+`setActiveTools()` can name a tool that has not registered yet, such as an MCP tool whose server is still connecting: the tool is activated when it registers, also when the session turned it off before a resume. For an opt-in tool (`defaultActive: false`) this holds until the next prompt starts. Leaving out a tool that has not registered does not turn it off.
+
 Each entry from `atomic.getAllTools()` includes `name`, `description`, `parameters`, `promptGuidelines`, `exposure`, `namespace`, `annotations`, `constrainedSampling`, `explicitDefaultOptOut`, and `sourceInfo` (`source: "builtin" | "sdk" | ...`). Respect `explicitDefaultOptOut: true` before re-enabling a tool automatically. See [Tool exposure](/extensions/authoring#tool-exposure).
 
 ### atomic.setModel(model)
@@ -874,7 +876,8 @@ export default function (atomic: ExtensionAPI) {
 
 Registration rules:
 
-- Call from the extension factory or `session_start`; servers connect immediately without `/reload`, and re-registering the exact same name replaces the previous registration.
+- Call from the extension factory or `session_start`; servers connect immediately without `/reload`, and re-registering the exact same name replaces the previous registration. The replaced server's tools are hidden until the new server lists them, and each tool it lists again keeps the activation it had, even in the middle of a run.
+- To rotate a credential in `headers`, such as `Authorization: "Bearer ${DOCS_TOKEN}"`, update the variable (`process.env.DOCS_TOKEN = token`) instead of registering the server again: each request reads the header again. Child processes, including the `bash` tool's commands, inherit the variable; a `!command` header keeps the token out of them. See [Rotate a header credential](/mcp-servers#rotate-a-header-credential).
 - `registerMcpServer()` throws if `name` is empty/whitespace, if `config` is not a plain object, or if `name` collides with a different registered server after normalizing `-` to `_` (for example `my-api` vs `my_api`).
 - If no loaded extension consumes MCP servers (for example under `--no-mcp` or when built-in MCP support was replaced), Atomic emits an extension error naming the unhandled server.
 - Extension-registered servers override package-manifest servers while user and trusted-project `mcp.json` entries take precedence over both (set `"enabled": false` on a file-configured entry to disable it).

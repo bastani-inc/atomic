@@ -80,7 +80,17 @@ Interpolation rules differ by field:
 | `oauth.clientId`, `oauth.scope`, `oauth.callbackUrl`, `oauth.authServerMetadataUrl` | Literal strings only | No environment variable, `!command`, or `~` expansion. |
 
 <Warning>
-Only use `!command` in MCP configuration you trust. Each `!command` runs uncached on every connect or refresh with a **10-second timeout**, a **1 MiB stdout cap**, and stderr discarded.
+Only use `!command` in MCP configuration you trust. Each `!command` runs uncached on every connect or refresh, and a `!command` in `headers` also after the server answers `401`, with a **10-second timeout**, a **1 MiB stdout cap**, and stderr discarded.
+</Warning>
+
+#### Rotate a header credential
+
+Atomic reads `${NAME}` and `$NAME` in `headers` again for every request to a streamable HTTP server, so a bearer that expires can rotate without reconnecting: update the environment variable, and the next request sends the new value. An extension that registers the server can set the variable itself, for example `process.env.DOCS_TOKEN = token`, instead of calling `registerMcpServer()` again. If the variable is unset during the session, Atomic keeps sending the last value it read until the server reconnects; connecting again fails while the variable is unset. `!command` values run when the server connects, not for every request.
+
+When a server whose `headers` set `Authorization`, or that uses `auth.provider`, answers `401`, Atomic first reads the variables again. If that changes no header, it runs the `!command` values in `headers` again, once for all the requests the server rejected at that time; a command that fails keeps its last value. If a header changed, Atomic sends the request once more. Otherwise, or when the server rejects the new header too, the request fails with `MCP server requires authentication`, or asks for the provider login with `auth.provider`. A request is retried at most once after a `401`, and the old and new header values are kept out of error messages and `mcp.log`.
+
+<Warning>
+Environment variables reach every process Atomic starts, including the commands the agent runs with the `bash` tool, so the model can read a token kept in one, for example with `printenv`. To keep a token out of them, have a `!command` print it, such as `"Authorization": "!echo Bearer $(my-token-helper)"`: Atomic runs the command when the server connects and again after a `401`, and keeps its output in memory.
 </Warning>
 
 ### Shared transport fields
@@ -115,7 +125,8 @@ Tab completion suggests subcommands and eligible server names. When you omit a s
 ### Connection lifecycle, retries, and resume
 
 - **Background startup.** Enabled servers connect in the background at startup. The first prompt waits up to 10 seconds for servers with `direct` tools, while codemode, `tool_search`, and resource calls wait for the servers they need.
-- **Automatic retries and session recovery.** Streamable HTTP connections automatically retry transient failures (`408`, `429`, `5xx` except `501`, network errors, and transient OAuth failures) twice after 250 ms and 1,000 ms. Read-only resource calls retry once after 250 ms; tool calls are never retried automatically. Dropped connections reconnect on the next call, expired HTTP sessions re-initialize once automatically, and server-announced tool list changes apply automatically.
+- **Automatic retries and session recovery.** Streamable HTTP connections automatically retry transient failures (`408`, `429`, `5xx` except `501`, network errors, and transient OAuth failures) twice after 250 ms and 1,000 ms. Read-only resource calls retry once after 250 ms; tool calls are never retried automatically, except once after a `401` when resolving the headers again changed them (see [Rotate a header credential](#rotate-a-header-credential)). Dropped connections reconnect on the next call, expired HTTP sessions re-initialize once automatically, and server-announced tool list changes apply automatically.
+- **Replaced servers.** When an extension registers a server again under the same name, the old connection closes and its tools are hidden until the new server lists its tools. A call that starts after that never reaches the old server: it runs on the new one once it connects, or fails saying the server is still starting. Each tool listed again with the same exposure keeps the activation it had, including in the middle of a run, so a tool you turned off stays off; a tool listed again with another exposure is not turned back on. Tools the new server no longer lists are removed, and tools it adds activate like other new tools. Tools also get back the activation they had when a server stops listing a tool and lists it again, when `/mcp` disables and enables a server, and when `/mcp reconnect` brings back a server that failed to connect, for example after a resume.
 - **Session resume.** Previously used MCP tools stay available and keep their summaries while servers reconnect, as long as the server stays defined in the same scope with the same command and `cwd` (or the same URL scheme, host, port, and path; argument and query changes do not invalidate it). Calls wait for reconnect and run only if the tool still exists. Tools from servers that fail to reconnect, require sign-in, or removed them update on the next turn.
 
 ### Shell commands

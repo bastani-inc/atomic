@@ -183,6 +183,13 @@ export interface StreamableHttpReconnectOptions {
 export interface StreamableHttpTransportOptions {
 	url: string | URL;
 	headers?: Record<string, string>;
+	/**
+	 * Resolves the headers again; its result replaces `headers`. It is called with `refresh` false before every request,
+	 * so a header value that changed applies from the next request on. After a 401 answer that no auth provider handles,
+	 * it is called with `refresh` false and, when that does not change the headers the request carried, with `refresh`
+	 * true; the request is sent once more when either changed them.
+	 */
+	resolveHeaders?: (refresh: boolean) => Promise<Record<string, string> | undefined>;
 	fetch?: McpFetch;
 	/** Open the server-to-client GET stream after initialization. Default: true. */
 	openGetStream?: boolean;
@@ -322,11 +329,16 @@ export class StreamableHttpTransport extends TransportEvents implements McpTrans
 	private lastToken: string | undefined;
 	/** Every access token seen on this connection (kept across rotations for the connection lifetime). */
 	private readonly seenTokens = new Set<string>();
+	/** The headers of the latest request: `headers`, or what `resolveHeaders` returned last. */
+	private currentHeaders: Record<string, string> | undefined;
+	/** Secrets of every header value seen on this connection, kept across rotations like `seenTokens`. */
+	private readonly seenHeaderSecrets = new Set<string>();
 
 	constructor(options: StreamableHttpTransportOptions) {
 		super();
 		this.options = Object.freeze({ ...options, headers: options.headers ? { ...options.headers } : undefined });
 		this.url = new URL(options.url);
+		this.useHeaders(this.options.headers);
 		const fetch = options.fetch ?? globalThis.fetch;
 		// Call fetch without a receiver. `this.fetch(...)` and `context.fetch(...)` would pass the transport or
 		// the auth context as `this`, which Cloudflare Workers reject for the platform fetch ("Illegal invocation").
@@ -415,7 +427,8 @@ export class StreamableHttpTransport extends TransportEvents implements McpTrans
 
 	/**
 	 * Fetch with auth headers. A 401 (or a 403 asking for more scope) is handed to the auth provider
-	 * once, and the request is retried with whatever credentials it left behind.
+	 * once, and the request is retried with whatever credentials it left behind. Without an auth
+	 * provider, a 401 resolves the headers again, and the request is retried once if they changed.
 	 */
 	private async authorizedFetch(
 		method: "GET" | "POST",
@@ -427,10 +440,12 @@ export class StreamableHttpTransport extends TransportEvents implements McpTrans
 		const fetchSignal = signal ? AbortSignal.any([this.controller.signal, signal]) : this.controller.signal;
 		for (let attempt = 0; ; attempt++) {
 			let token: string | undefined;
+			let sentHeaders: Record<string, string> | undefined;
 			let response: Response;
 			try {
 				const resolved = await this.headers(init.headers);
 				token = resolved.token;
+				sentHeaders = resolved.sent;
 				if (signal?.aborted) throw new McpAbortError();
 				response = await this.fetch(this.url, {
 					method,
@@ -442,13 +457,45 @@ export class StreamableHttpTransport extends TransportEvents implements McpTrans
 				if (error instanceof McpAbortError || error instanceof McpHttpError) throw error;
 				throw scrubFetchError(error, this.activeSecrets(token));
 			}
-			if (attempt > 0 || !onUnauthorized || !needsAuthorization(response)) return { response, token };
+			if (attempt > 0 || !needsAuthorization(response)) return { response, token };
+			if (!onUnauthorized) {
+				if (response.status === 401 && (await this.headersChangedSince(sentHeaders, response))) continue;
+				return { response, token };
+			}
 			try {
 				await onUnauthorized({ response, serverUrl: this.url, fetch: this.fetch, token });
 			} finally {
 				await discard(response);
 			}
 		}
+	}
+
+	/**
+	 * Resolve the headers again after a 401 answer: first as for every request, which picks up a value that changed while
+	 * the request was sent, then, if that changed nothing, refreshing the values that are not read for every request.
+	 * Returns whether they differ from the headers the rejected request carried; then the rejected response is discarded.
+	 */
+	private async headersChangedSince(sent: Record<string, string> | undefined, response: Response): Promise<boolean> {
+		const resolve = this.options.resolveHeaders;
+		if (!resolve) return false;
+		const changed = () => {
+			const current = Object.entries(this.currentHeaders ?? {});
+			return (
+				current.length !== Object.keys(sent ?? {}).length || current.some(([name, value]) => sent?.[name] !== value)
+			);
+		};
+		try {
+			for (const refresh of [false, true]) {
+				this.useHeaders(await resolve(refresh));
+				if (!changed()) continue;
+				await discard(response);
+				return true;
+			}
+		} catch (error) {
+			await discard(response);
+			throw error;
+		}
+		return false;
 	}
 
 	private recordSeenToken(token: string | undefined): void {
@@ -462,15 +509,32 @@ export class StreamableHttpTransport extends TransportEvents implements McpTrans
 		this.seenTokens.add(token);
 	}
 
-	private async headers(extra: Record<string, string> = {}): Promise<{ headers: Headers; token?: string }> {
+	private async headers(
+		extra: Record<string, string> = {},
+	): Promise<{ headers: Headers; token?: string; sent: Record<string, string> | undefined }> {
+		if (this.options.resolveHeaders) this.useHeaders(await this.options.resolveHeaders(false));
 		const token = await this.options.authProvider?.token();
 		this.lastToken = token;
 		this.recordSeenToken(token);
-		return { headers: this.buildHeaders(extra, token), ...(token ? { token } : {}) };
+		const sent = this.currentHeaders;
+		return { headers: this.buildHeaders(extra, token), sent, ...(token ? { token } : {}) };
+	}
+
+	private useHeaders(headers: Record<string, string> | undefined): void {
+		this.currentHeaders = headers;
+		for (const secret of collectSecretsForMasking({ headers, nonSecretHeaders: NON_SECRET_HTTP_HEADERS })) {
+			if (this.seenHeaderSecrets.has(secret)) {
+				this.seenHeaderSecrets.delete(secret);
+			} else if (this.seenHeaderSecrets.size >= 64) {
+				const oldest = this.seenHeaderSecrets.values().next().value;
+				if (oldest !== undefined) this.seenHeaderSecrets.delete(oldest);
+			}
+			this.seenHeaderSecrets.add(secret);
+		}
 	}
 
 	private buildHeaders(extra: Record<string, string>, token: string | undefined): Headers {
-		const headers = new Headers(this.options.headers);
+		const headers = new Headers(this.currentHeaders);
 		for (const [name, value] of Object.entries(extra)) headers.set(name, value);
 		if (this.sessionIdValue) headers.set("Mcp-Session-Id", this.sessionIdValue);
 		if (this.protocolVersion) headers.set("MCP-Protocol-Version", this.protocolVersion);
@@ -495,10 +559,11 @@ export class StreamableHttpTransport extends TransportEvents implements McpTrans
 		secrets.push(
 			...collectSecretsForMasking({
 				url: this.url,
-				headers: this.options.headers,
+				headers: this.currentHeaders,
 				nonSecretHeaders: NON_SECRET_HTTP_HEADERS,
 			}),
 		);
+		for (const seen of this.seenHeaderSecrets) if (!secrets.includes(seen)) secrets.push(seen);
 		return secrets;
 	}
 

@@ -182,7 +182,11 @@ export function _refreshToolRegistry(
 		}
 	} else if (!options?.activeToolNames) {
 		for (const toolName of this._toolRegistry.keys()) {
-			if (!previousRegistryNames.has(toolName) && activatesOnRegistration(toolName)) {
+			if (
+				!previousRegistryNames.has(toolName) &&
+				!this._branchToolDeactivations.has(toolName) &&
+				activatesOnRegistration(toolName)
+			) {
 				nextActiveToolNames.push(toolName);
 			}
 		}
