@@ -252,7 +252,7 @@ test("creating a session waits for where sessions are stored, so no turn of it l
 	assert.equal(sessionMemoryOf(prompts[1]!), guidelineFoundWithBlockingCalls(session.getActiveToolNames(), root));
 });
 
-test("stopping or closing a session does not wait for the lookup its first prompt waits for (#6974)", async () => {
+test("stopping or closing a directly constructed AgentSession does not wait for the lookup its first prompt waits for (#6974)", async () => {
 	harness = await createHarness({ responses: ["first"], resourceLoader: createTestResourceLoader() });
 	const { parent } = useAgentDirBesideGoneOwner();
 	const held = holdListing(parent);
@@ -283,7 +283,7 @@ test("a prompt does not wait for a lookup whose result a blocking lookup has alr
 	assert.ok(sessionMemoryOf(systemPromptOf(harness.faux.contexts[0])).includes(defaultDatabaseLine(agentDir)));
 });
 
-test("a session whose prompt never names where sessions are stored does not wait to find it (#6974)", async () => {
+test("a directly constructed AgentSession whose prompt never names where sessions are stored does not wait to find it (#6974)", async () => {
 	harness = await createHarness({
 		responses: ["first"],
 		resourceLoader: createTestResourceLoader(),
