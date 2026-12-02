@@ -171,6 +171,19 @@ test.runIf(RECORDS_COMPARISONS)(
 	},
 );
 
+test("a resume does not record a checkout whose Git reads attributes from a revision (#4660)", async () => {
+	const fixture = await sessionWithProject({
+		prepare: async (project) => {
+			await sandbox().git(project, "config", "attr.tree", "HEAD");
+		},
+	});
+
+	await fixture.resume();
+	await fixture.resume();
+
+	assert.equal(comparisons.full, 2);
+});
+
 test("a resume does not record a checkout with a submodule (#4660)", async () => {
 	const fixture = await sessionWithProject({
 		prepare: async (project) => {

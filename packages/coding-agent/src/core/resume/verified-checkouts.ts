@@ -286,7 +286,8 @@ function gitVariables(env: NodeJS.ProcessEnv): string {
  * directory, the ignore, attribute and sparse-checkout files Git reads outside the tree and what links among them lead
  * to, a pending LFS download, the snapshot-ignore file, the files staged in the user's index although ignored, and the
  * ignored attribute files in the tree. Throws {@link UnobservableCheckoutError} when Git reads something else that
- * decides it: an attribute source it does not name, a program a filter runs, or a path it expands by its own rules.
+ * decides it: attributes from a revision (`GIT_ATTR_SOURCE`, `attr.tree`), whose ref can move, a program a filter
+ * runs, or a path it expands by its own rules.
  */
 async function surroundingsOf(
 	places: CheckoutPlaces,
@@ -308,7 +309,9 @@ async function surroundingsOf(
 	if (!gitAtLeast(gitVersion, GIT_NAMING_ATTRIBUTE_FILES)) {
 		throw new UnobservableCheckoutError(`${gitVersion} does not name the attribute files it reads`);
 	}
-	if (env.GIT_ATTR_SOURCE !== undefined) throw new UnobservableCheckoutError("Git reads attributes from a revision");
+	if (env.GIT_ATTR_SOURCE !== undefined || configValue(config, "attr.tree") !== undefined) {
+		throw new UnobservableCheckoutError("Git reads attributes from a revision");
+	}
 	if (definesFilterPrograms(config)) throw new UnobservableCheckoutError("a filter runs a program outside the tree");
 	const vars = Buffer.from(variables.stdout).toString("utf8");
 	const home = env.HOME ?? homedir();
