@@ -373,15 +373,20 @@ export async function keepIndex(
 ): Promise<KeptIndex> {
 	const root = pending.places.root;
 	const path = `${recordFiles(pending.places).index}.${process.pid}.${randomUUID()}.kept`;
-	await copyFile(index, path);
-	const { stdout } = await runGit(["ls-files", "-z", "-s", "-v"], {
-		cwd: root,
-		env: { GIT_INDEX_FILE: path },
-		signal,
-	});
-	// `-v` tags assume-unchanged entries in lower case and skip-worktree ones `S`; a submodule has mode 160000.
-	const uncompared = nulFields(stdout).some((line) => /^[a-zS]/.test(line) || line.slice(2).startsWith("160000 "));
-	return { path, omitted: [...omitted].sort((left, right) => (left.path < right.path ? -1 : 1)), uncompared };
+	try {
+		await copyFile(index, path);
+		const { stdout } = await runGit(["ls-files", "-z", "-s", "-v"], {
+			cwd: root,
+			env: { GIT_INDEX_FILE: path },
+			signal,
+		});
+		// `-v` tags assume-unchanged entries in lower case and skip-worktree ones `S`; a submodule has mode 160000.
+		const uncompared = nulFields(stdout).some((line) => /^[a-zS]/.test(line) || line.slice(2).startsWith("160000 "));
+		return { path, omitted: [...omitted].sort((left, right) => (left.path < right.path ? -1 : 1)), uncompared };
+	} catch (error) {
+		await rm(path, { force: true });
+		throw error;
+	}
 }
 
 /**
