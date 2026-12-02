@@ -24,6 +24,7 @@ import { releaseLock } from "../lock-release.ts";
 import { lockHolderAsync, takeTakeoverMutexAsync } from "../lock-takeover.js";
 import { renameWithRetry } from "../rename-retry.ts";
 import { deferRestorePhase, noteRestoreFetch, timeRestorePhase } from "../resume/timings.ts";
+import { timeStep } from "../timings.ts";
 import {
 	locateCheckout,
 	RESTORED_TREE_FILE,
@@ -1908,7 +1909,7 @@ async function pullLfsObjects(
  * before a worktree whose download is deferred is published, removed once every LFS file has its content, so a resume
  * interrupted during the download leaves the next one a way to finish it.
  */
-const LFS_PENDING_FILE = "atomic-lfs-pending.json";
+export const LFS_PENDING_FILE = "atomic-lfs-pending.json";
 
 interface PendingLfs {
 	readonly head: string;
@@ -3156,11 +3157,27 @@ export async function verifyWorktree(
 	dir: string,
 	options: VerifyWorktreeOptions = {},
 ): Promise<WorkspaceBinding> {
+	return verifyWorktreeKeeping(binding, dir, options);
+}
+
+/** The index of a comparison that found the checkout equal, and the untracked files it left out as it saw them. */
+export type KeepVerifiedIndex = (index: string, omitted: ReadonlyMap<string, BigIntStats | undefined>) => Promise<void>;
+
+/**
+ * {@link verifyWorktree}, handing `keep` the comparison's own index while it still exists when the checkout's HEAD and
+ * tree equal `binding`'s.
+ */
+export async function verifyWorktreeKeeping(
+	binding: WorkspaceBinding | WorktreeSnapshot,
+	dir: string,
+	options: VerifyWorktreeOptions = {},
+	keep?: KeepVerifiedIndex,
+): Promise<WorkspaceBinding> {
 	if (!isBinding(binding)) throw new WorkspaceConfigError("sdk", "binding", "a WorkspaceBinding");
 	if (typeof dir !== "string" || dir.length === 0) throw new WorkspaceConfigError("sdk", "dir", "a directory path");
 	const settings = resolveWorktreeSnapshotSettings(options.settings, "sdk", "settings");
 	assertUsableSnapshotRecord(binding, isSnapshot(binding) ? binding : null);
-	const checkout = await locateCheckout(dir, options.signal);
+	const checkout = await timeStep("verify locate", "resume", () => locateCheckout(dir, options.signal));
 	if (checkout instanceof Error) throw checkout;
 	if (!(await hasObject({ cwd: checkout.root, signal: options.signal }, `${binding.tree}^{tree}`))) {
 		throw new WorkspaceDriftError({
@@ -3173,8 +3190,19 @@ export async function verifyWorktree(
 		});
 	}
 	const policy = await loadSnapshotPathPolicy(checkout.root);
-	const state = await withScratchDirectory((scratch) =>
-		writeWorkingTree(checkout, settings, policy, scratch, { signal: options.signal, seedTree: binding.tree }),
+	const omitted = new Map<string, BigIntStats | undefined>();
+	const state = await timeStep("verify tree", "resume", () =>
+		withScratchDirectory(async (scratch) => {
+			const written = await writeWorkingTree(checkout, settings, policy, scratch, {
+				signal: options.signal,
+				seedTree: binding.tree,
+				...(keep === undefined ? {} : { omittedSeen: (path, stats) => omitted.set(path, stats) }),
+			});
+			if (keep !== undefined && checkout.head === binding.head && written.tree === binding.tree) {
+				await keep(join(scratch, "index"), omitted);
+			}
+			return written;
+		}),
 	);
 	if (checkout.head !== binding.head || state.tree !== binding.tree) {
 		throw new WorkspaceDriftError({
@@ -3186,10 +3214,10 @@ export async function verifyWorktree(
 			snapshotId: isSnapshot(binding) ? binding.id : null,
 		});
 	}
-	return {
+	return timeStep("verify env", "resume", async () => ({
 		remotes: (await readRepositoryConfig(checkout.root, options.signal)).remotes,
 		head: checkout.head,
 		tree: state.tree,
 		envHash: await computeEnvironmentHash(checkout.root),
-	};
+	}));
 }

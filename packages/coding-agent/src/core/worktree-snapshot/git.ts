@@ -361,7 +361,15 @@ function environmentOf(executable: GitExecutable): NodeJS.ProcessEnv {
 
 /** The environment Git runs in through {@link runGit}, before a command's own variables. */
 export async function gitEnvironment(signal?: AbortSignal): Promise<NodeJS.ProcessEnv> {
-	return environmentOf(scopedExecutable.getStore() ?? (await resolveExecutable(signal)));
+	return environmentOf(await worktreeSnapshotGit(signal));
+}
+
+/**
+ * The Git {@link runGit} runs here: the scope's, or the resolver's. Resolving it once for many commands, and running
+ * them in {@link withWorktreeSnapshotGit}, spares each its own resolution.
+ */
+export async function worktreeSnapshotGit(signal?: AbortSignal): Promise<GitExecutable> {
+	return scopedExecutable.getStore() ?? (await resolveExecutable(signal));
 }
 
 /**

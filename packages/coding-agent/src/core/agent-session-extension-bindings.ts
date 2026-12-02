@@ -65,6 +65,7 @@ import type { SlashCommandInfo } from "./slash-commands.js";
 import { createSyntheticSourceInfo } from "./source-info.ts";
 import { migrateDecisionModelSettings } from "./structured-output/resolver.js";
 import { notifyAgentPanelSourceHubRebound } from "./tasks/agent-panel-source.ts";
+import { timeStep } from "./timings.ts";
 import { activatesOnRegistration, isRegisteredToolAllowed, isToolActivatable } from "./tool-selection.ts";
 import { defaultToolSelectionFor } from "./tools/index.js";
 
@@ -292,7 +293,7 @@ function startExtensions(
 			});
 			try {
 				if (session._extensionProviderIds.size > 0) await session.refreshCurrentModelFromRegistry();
-				await runner.emit(event);
+				await timeStep(event.type, "extensions", () => runner.emit(event));
 				await extendRunnerResources(
 					session,
 					runner,

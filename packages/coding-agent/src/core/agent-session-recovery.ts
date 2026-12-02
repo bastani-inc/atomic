@@ -9,6 +9,7 @@ import type { SessionRecoveryReport } from "./agent-session-types.js";
 import type { SessionRecoveryReason } from "./extensions/index.js";
 import { assertSessionOpen, sessionGenerationClosing, trackSessionWork } from "./session-lifecycle-work.ts";
 import { pendingTaskCompletionIntents } from "./tasks/completion.js";
+import { timeStep } from "./timings.ts";
 
 export const SESSION_RECOVERY_NOTICE_TYPE = "session-recovery-notice";
 export const SESSION_RECOVERY_REPLAY_TYPE = "session-recovery-replay";
@@ -140,10 +141,12 @@ function runFullRestorePhase(
 			// finish before full recovery runs extensions (such as Intercom) that skipped `engineRestart: true`.
 			if (phases.restart !== undefined) await phases.restart.catch(() => undefined);
 			if (isClosing(session)) return [];
-			const restored = await session.extensionRunner.emitSessionRecovery({
-				type: "session_recovery_restore",
-				reason,
-			});
+			const restored = await timeStep("subagent restore", "resume", () =>
+				session.extensionRunner.emitSessionRecovery({
+					type: "session_recovery_restore",
+					reason,
+				}),
+			);
 			return restored.notices;
 		})();
 	}

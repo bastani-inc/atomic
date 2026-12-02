@@ -1,4 +1,5 @@
-import { stat } from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
+import { rm, stat } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import { type GitUnavailableError, isGitUnavailableError } from "../../utils/git-errors.ts";
 import { failureDebugFields, reportDebugAsync as reportDebug } from "../debug.ts";
@@ -22,7 +23,7 @@ import {
 	resumeSessionWorktree,
 } from "../session-worktree-snapshots.ts";
 import type { SettingsManager } from "../settings-manager.ts";
-import { recordTimingLines } from "../timings.ts";
+import { endTimingSpan, recordTimingLines, startTimingSpan, timeStep } from "../timings.ts";
 import { pathExists } from "../tools/path-utils.ts";
 import { ProjectTrustStore } from "../trust-manager.ts";
 import { locateCheckout, readRepositoryConfig } from "../worktree-snapshot/capture.ts";
@@ -46,8 +47,10 @@ import {
 	pendingLfsDownload,
 	type VerifyWorktreeOptions,
 	verifyWorktree,
+	verifyWorktreeKeeping,
 } from "../worktree-snapshot/restore.ts";
 import { holdsSessionSnapshotRef } from "../worktree-snapshot/session-refs.ts";
+import { resolveWorktreeSnapshotSettings } from "../worktree-snapshot/settings.ts";
 import { withWorktreeLockProgress } from "../worktree-snapshot/shared-lock.js";
 import type {
 	WorktreeRootMapping,
@@ -82,6 +85,14 @@ import { LfsDownloads } from "./lfs-downloads.ts";
 import { isInside } from "./path-mapping.ts";
 import { defaultResumePreflightIo, type ResumePreflightIo } from "./preflight.ts";
 import { formatResumeTimings, type ResumeTimings, ResumeTimingsRecorder, recordResumeTimings } from "./timings.ts";
+import {
+	beginVerification,
+	finishVerification,
+	type KeptIndex,
+	keepIndex,
+	seenStamp,
+	verifiedCheckoutHolds,
+} from "./verified-checkouts.ts";
 
 /** What to do when the checkout a resume was started in belongs to the session's repository but differs from it. */
 export type DirtyCheckoutChoice = "restore" | "use" | "cancel";
@@ -416,7 +427,9 @@ async function prepareSessionResumeWithTimings(
 	const storeDir = resolveStoreDir(options);
 	// The session holds the pooled worktrees it owns before anything is restored, so evicting idle slots never removes
 	// one it continues in, and until it closes (#4748).
-	await holdSessionWorktrees(sessionManager, sessionManager, storeDir, options.signal);
+	await timeStep("hold worktrees", "resume", () =>
+		holdSessionWorktrees(sessionManager, sessionManager, storeDir, options.signal),
+	);
 	// `atomic --session` counts from the launch of the process, which is 0 on the clock the recorder uses.
 	const timings = new ResumeTimingsRecorder(options.entryPoint === "cli" ? 0 : undefined);
 	let firstRecorded!: (recorded: ResumeTimings | undefined) => void;
@@ -438,9 +451,14 @@ async function prepareSessionResumeWithTimings(
 	// A pooled worktree another session owns is restored fresh, as if it were gone (#4748).
 	const comparisons = new CheckoutComparisons(
 		VERIFY_CONCURRENCY,
-		async (snapshot, root, signal) =>
-			(await pooledWorktreeOwnedElsewhere(storeDir, root, sessionManager.getSessionId())) ||
-			worktreeNeedsRestore(snapshot, root, { ...options, signal }),
+		(snapshot, root, signal) =>
+			timeStep(
+				"compare",
+				"resume",
+				async () =>
+					(await pooledWorktreeOwnedElsewhere(storeDir, root, sessionManager.getSessionId())) ||
+					checkoutNeedsRestore(snapshot, root, { ...options, signal }, partlyRestored(sessionManager, root)),
+			),
 		options.signal,
 	);
 	let prepared: PreparedSessionResume;
@@ -475,21 +493,29 @@ async function prepareResume(
 	const io = options.io ?? defaultResumePreflightIo;
 	const storeDir = resolve(options.storeDir ?? defaultWorktreeSnapshotStoreDir());
 	// A checkout the session's finished subagents captured after it last did is restored as they left it.
-	if (options.settings.enabled) await adoptSubagentCaptures(sessionManager, options.signal);
+	if (options.settings.enabled)
+		await timeStep("adopt captures", "resume", () => adoptSubagentCaptures(sessionManager, options.signal));
 	if (!options.settings.enabled || sessionManager.getLatestWorktreeSnapshots().size === 0) {
 		const missing = options.settings.enabled ? await missingSnapshotRecords(sessionManager) : [];
 		if (missing.length > 0) return continueWithoutRecords(sessionManager, missing, storeDir, options);
-		const unchanged = await describeBlueprintsInPlace(sessionManager, storeDir, options);
+		const unchanged = await timeStep("blueprints", "resume", () =>
+			describeBlueprintsInPlace(sessionManager, storeDir, options),
+		);
 		return { status: "ready", sessionManager, notices: [], blueprintNotices: [], blueprintContext: unchanged };
 	}
 	// Work a full restore carried over but could not record is recorded now, where its worktree is here (#5009).
-	await recordPendingCarriedWork(sessionManager, { settings: options.settings, storeDir, signal: options.signal });
+	await timeStep("carried work", "resume", () =>
+		recordPendingCarriedWork(sessionManager, { settings: options.settings, storeDir, signal: options.signal }),
+	);
 	// A partial restore pinned for longer than its retention no longer holds its snapshot (#4922).
+	const setAside = startTimingSpan("set aside", "resume");
 	const notices: ResumeNotice[] = (await lapsedDegradedRestores(sessionManager)).map((lapsed) => ({
 		type: "warning",
 		message: formatLapsedPinNotice(lapsed),
 	}));
 	notices.push(...(await setAsideCancelledBuilds(sessionManager, storeDir, options)));
+	endTimingSpan(setAside);
+	const records = startTimingSpan("snapshot records", "resume");
 	const recorded = await currentWorktreeSnapshots(sessionManager);
 	options.onProgress?.(
 		`Checking ${recorded.size === 1 ? "1 checkout" : `${recorded.size} checkouts`} against the session's snapshots`,
@@ -504,6 +530,7 @@ async function prepareResume(
 	};
 	// A checkout restored only partly is compared with the snapshot it lacks, which stays its restore target (#4922).
 	const match = await latestSessionSnapshotAsync(sessionManager, await latestRestoreTargets(sessionManager));
+	endTimingSpan(records);
 	// The checkout the session works in is compared first, and the others at the same time: each is read below where it
 	// decides something.
 	const others = [...recorded].filter(([root]) => root !== match?.root);
@@ -517,7 +544,9 @@ async function prepareResume(
 	let needsRestore: boolean;
 	try {
 		needsRestore =
-			match !== undefined && !options.keepInPlace?.has(match.root) && (await verifyOnce(match.snapshot, match.root));
+			match !== undefined &&
+			!options.keepInPlace?.has(match.root) &&
+			(await timeStep("compare own checkout", "resume", () => verifyOnce(match.snapshot, match.root)));
 	} catch (error) {
 		if (!isGitUnavailableError(error)) throw error;
 		await comparisons.settle();
@@ -525,8 +554,10 @@ async function prepareResume(
 	}
 	const project =
 		match !== undefined && !needsRestore && !options.keepInPlace?.has(match.root)
-			? await orFallBack(options, "return-to-checkout", undefined, () =>
-					returnToStartingCheckout(sessionManager, match, storeDir, options),
+			? await timeStep("return to checkout", "resume", () =>
+					orFallBack(options, "return-to-checkout", undefined, () =>
+						returnToStartingCheckout(sessionManager, match, storeDir, options),
+					),
 				)
 			: undefined;
 	if (project !== undefined) {
@@ -580,12 +611,14 @@ async function prepareResume(
 		}
 	}
 	const checkouts = withMapping(sessionManager, reused);
-	const candidates = await restoreCandidates(
-		checkouts,
-		await mapRestoredPathAsync(sessionManager.getCwd(), checkouts.getWorktreeRootMappings()),
-		resume,
-		verifyOnce,
-		partial,
+	const candidates = await timeStep("compare others", "resume", async () =>
+		restoreCandidates(
+			checkouts,
+			await mapRestoredPathAsync(sessionManager.getCwd(), checkouts.getWorktreeRootMappings()),
+			resume,
+			verifyOnce,
+			partial,
+		),
 	);
 	// Every comparison that decides something has been read: none still runs while the checkouts are restored.
 	await comparisons.settle();
@@ -595,7 +628,9 @@ async function prepareResume(
 	const recordedBefore = sessionManager.getWorktreeRootMappings().length;
 	// Each fresh worktree's LFS download runs behind the other restores and the builds; its own build waits (#5099).
 	const lfs = new LfsDownloads();
-	const resumed = await restorePlanned(sessionManager, plan, reused, storeDir, resume, lfs);
+	const resumed = await timeStep("restore", "resume", () =>
+		restorePlanned(sessionManager, plan, reused, storeDir, resume, lfs),
+	);
 	const cwd =
 		resumed.cwd ?? (await mapRestoredPathAsync(sessionManager.getCwd(), sessionManager.getWorktreeRootMappings()));
 	const opened = await openResumedSession(
@@ -675,7 +710,9 @@ async function prepareResume(
 	if (restoredNow.size > 0 && options.blueprints !== "skip") {
 		options.onProgress?.("Setting up the blueprints of restored worktrees");
 	}
-	const blueprints = await setUpCheckoutBlueprints(opened.sessionManager, restoredNow, storeDir, options, lfs);
+	const blueprints = await timeStep("blueprints", "resume", () =>
+		setUpCheckoutBlueprints(opened.sessionManager, restoredNow, storeDir, options, lfs),
+	);
 	notices.push(...blueprints.notices);
 	await recordBlueprintContext(opened.sessionManager, blueprints.context);
 	return {
@@ -1499,6 +1536,55 @@ export async function worktreeNeedsRestore(
 		if (isWorkspaceSnapshotError(error) && error.code !== "unreadable-path") return true;
 		throw error;
 	}
+}
+
+/** Whether a restore left the checkout at `root` partial: it is compared with the snapshot it lacks, never a record. */
+function partlyRestored(sessionManager: SessionManager, root: string): boolean {
+	return sessionManager
+		.getWorktreeRootMappings()
+		.some((mapping) => mapping.degraded !== undefined && resolve(mapping.to) === resolve(root));
+}
+
+/**
+ * {@link worktreeNeedsRestore} for a resume's comparison of a checkout the session recorded (#4660). A comparison
+ * recorded on this machine that still holds answers without comparing again, and a comparison that finds the checkout
+ * exactly equal is recorded for the next resume. A partly restored checkout is always compared and never recorded.
+ */
+async function checkoutNeedsRestore(
+	snapshot: WorktreeSnapshot,
+	root: string,
+	options: VerifyWorktreeOptions,
+	partial: boolean,
+): Promise<boolean> {
+	const settings = resolveWorktreeSnapshotSettings(options.settings, "sdk", "settings");
+	const pending = partial ? undefined : await beginVerification(root, settings, options.signal);
+	if (
+		pending !== undefined &&
+		(await timeStep("compare recorded", "resume", () =>
+			verifiedCheckoutHolds(snapshot, pending, settings, options.signal),
+		))
+	) {
+		return false;
+	}
+	let kept: KeptIndex | undefined;
+	const keep =
+		pending &&
+		(async (index: string, omitted: ReadonlyMap<string, BigIntStats | undefined>) => {
+			const seen = [...omitted].map(([path, stats]) => seenStamp(path, stats));
+			kept = await keepIndex(pending, index, seen).catch(() => undefined);
+		});
+	try {
+		await verifyWorktreeKeeping(snapshot, root, options, keep);
+	} catch (error) {
+		if (kept !== undefined) await rm(kept.path, { force: true });
+		if (isWorkspaceDriftError(error)) return !(await isHeadOnlyAdvance(error, options.signal));
+		if (isWorkspaceSnapshotError(error) && error.code !== "unreadable-path") return true;
+		throw error;
+	}
+	if (pending !== undefined && kept !== undefined) {
+		await finishVerification(snapshot, pending, kept, settings, { partial, signal: options.signal });
+	}
+	return false;
 }
 
 /** The outcome of starting or provisioning Git once for a resume: the typed reason it cannot run, or undefined. */

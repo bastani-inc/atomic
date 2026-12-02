@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { BigIntStats } from "node:fs";
 import {
 	copyFile,
 	type FileHandle,
@@ -223,11 +224,15 @@ export interface WorkingTreeState {
 	readonly omitted: readonly WorktreeSnapshotOmission[];
 }
 
+/** Each file a comparison leaves out of the tree that is not in it, with its `lstat` when it decided to. */
+export type OmittedFileSeen = (path: string, stats: BigIntStats | undefined) => void;
+
 interface WorkingTreeOptions {
 	readonly signal?: AbortSignal;
 	readonly neutral?: boolean;
 	readonly seedTree?: string;
 	readonly attributesFile?: string;
+	readonly omittedSeen?: OmittedFileSeen;
 }
 
 /**
@@ -807,7 +812,7 @@ async function writeTreeThrough(
 		...nulFields((await runGit(["ls-files", "-z", "--others", "--exclude-standard"], git)).stdout),
 		...forceAdded,
 	];
-	const { admitted, omitted } = await admittedFiles(root, changed, untracked, settings, policy);
+	const { admitted, omitted } = await admittedFiles(root, changed, untracked, settings, policy, options.omittedSeen);
 	if (options.seedTree !== undefined && omitted.length > 0) {
 		await runGit(["reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul", checkout.head], {
 			...git,
@@ -834,6 +839,7 @@ async function admittedFiles(
 	untracked: readonly string[],
 	settings: WorktreeSnapshotSettings,
 	policy: SnapshotPathPolicy,
+	omittedSeen?: OmittedFileSeen,
 ): Promise<{ readonly admitted: string[]; readonly omitted: PathOmission[] }> {
 	const omitted: PathOmission[] = [];
 	const admitted: string[] = [];
@@ -842,27 +848,34 @@ async function admittedFiles(
 		...changed.map((path) => ({ path, tracked: true })),
 		...untracked.map((path) => ({ path, tracked: false })),
 	].sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
+	// An untracked file left out is seen as it was when it was left out, so a later change to it is noticed.
+	const leaveOut = async (omission: PathOmission, tracked: boolean, stats?: BigIntStats) => {
+		omitted.push(omission);
+		if (omittedSeen !== undefined && !tracked)
+			omittedSeen(omission.path, stats ?? (await fileStats(join(root, omission.path))));
+	};
 	for (const { path, tracked } of candidates) {
 		const exclusion = policy.exclusion(path);
 		if (exclusion) {
-			omitted.push({ reason: exclusion, path });
+			await leaveOut({ reason: exclusion, path }, tracked);
 			continue;
 		}
 		if (!tracked && !settings.includeUntracked) {
-			omitted.push({ reason: "untracked-excluded", path });
+			await leaveOut({ reason: "untracked-excluded", path }, tracked);
 			continue;
 		}
 		if (path.endsWith("/")) {
-			omitted.push({ reason: "nested-repository", path });
+			await leaveOut({ reason: "nested-repository", path }, tracked);
 			continue;
 		}
-		const bytes = await fileBytes(join(root, path));
+		const stats = await fileStats(join(root, path));
+		const bytes = stats === undefined ? 0 : Number(stats.size);
 		if (bytes > settings.maxFileBytes) {
-			omitted.push({ reason: "over-file-cap", path, bytes });
+			await leaveOut({ reason: "over-file-cap", path, bytes }, tracked, stats);
 			continue;
 		}
 		if (total + bytes > settings.maxSnapshotBytes) {
-			omitted.push({ reason: "over-snapshot-cap", path, bytes });
+			await leaveOut({ reason: "over-snapshot-cap", path, bytes }, tracked, stats);
 			continue;
 		}
 		total += bytes;
@@ -1101,12 +1114,13 @@ async function withRecordedModes(
 	});
 }
 
-async function fileBytes(path: string): Promise<number> {
+/** The `lstat` of `path`, or undefined when it is gone. */
+async function fileStats(path: string): Promise<BigIntStats | undefined> {
 	try {
-		return (await lstat(path)).size;
+		return await lstat(path, { bigint: true });
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "ENOTDIR") {
-			return 0;
+			return undefined;
 		}
 		throw unreadablePathError(path, error);
 	}
