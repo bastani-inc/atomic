@@ -1,10 +1,11 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { vi } from "vitest";
 import { flushDebugLog } from "../../packages/coding-agent/src/core/debug.js";
 import { setDebugSetting } from "../../packages/coding-agent/src/core/debug-setting.js";
 import { DEBUG_ENV_VARS } from "./debug-env.js";
-import { makeTempDirectory, removeTempDirectory } from "./runtime.js";
+import { removeTempDirectory } from "./runtime.js";
+import { temporaryAgentDir } from "./temporary-agent-dir.js";
 
 /** How a test turns debug mode on: the `debug` setting, or `ATOMIC_DEBUG=1`. */
 export type DebugModeSource = "setting" | "ATOMIC_DEBUG";
@@ -34,7 +35,7 @@ export async function withDebugLog<T>(
 	source: DebugModeSource | "off",
 	body: (log: DebugLogFixture) => T | Promise<T>,
 ): Promise<T> {
-	const agentDir = makeTempDirectory("atomic-debug-log-");
+	const agentDir = realpathSync(temporaryAgentDir(process.env.ATOMIC_TEST_RUN_DIR));
 	const path = join(agentDir, "atomic-debug.log");
 	vi.stubEnv("ATOMIC_CODING_AGENT_DIR", agentDir);
 	for (const name of DEBUG_ENV_VARS) vi.stubEnv(name, undefined);
