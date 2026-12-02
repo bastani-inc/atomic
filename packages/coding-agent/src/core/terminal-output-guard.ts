@@ -1,4 +1,6 @@
-import { formatWithOptions, type InspectOptions, inspect } from "node:util";
+import { Console } from "node:console";
+import { Writable } from "node:stream";
+import { formatWithOptions } from "node:util";
 
 /** Where output that a guard kept off the terminal was headed. */
 export type TerminalOutputSource = "console" | "stdout" | "stderr";
@@ -13,9 +15,30 @@ export interface TerminalOutputGuardOptions {
 }
 
 type StreamWrite = typeof process.stdout.write;
-type ConsoleMethod = "log" | "info" | "warn" | "error" | "debug" | "trace" | "dir";
 
-const CONSOLE_METHODS: readonly ConsoleMethod[] = ["log", "info", "warn", "error", "debug", "trace", "dir"];
+/** Every console method that writes, or changes how later console output is written (counters, timers, groups). */
+const CONSOLE_METHODS = [
+	"log",
+	"info",
+	"warn",
+	"error",
+	"debug",
+	"trace",
+	"dir",
+	"dirxml",
+	"table",
+	"assert",
+	"count",
+	"countReset",
+	"time",
+	"timeEnd",
+	"timeLog",
+	"group",
+	"groupCollapsed",
+	"groupEnd",
+] as const satisfies readonly (keyof typeof console)[];
+
+type ConsoleMethod = (typeof CONSOLE_METHODS)[number];
 
 let terminalControlWrites = 0;
 
@@ -32,12 +55,31 @@ export function writeTerminalControl(sequence: string): void {
 	}
 }
 
-function consoleText(method: ConsoleMethod, args: readonly unknown[]): string {
-	if (method === "dir") return `${inspect(args[0], args[1] as InspectOptions | undefined)}\n`;
-	const text = formatWithOptions({ colors: false }, ...args);
-	if (method !== "trace") return `${text}\n`;
-	const stack = new Error().stack?.split("\n").slice(3).join("\n") ?? "";
-	return `Trace${text ? `: ${text}` : ""}\n${stack}\n`;
+/**
+ * The text a console call would print, formatted as the runtime's console formats it, with the counters, timers and
+ * group indentation of the calls this formatter saw before. Both runtimes' consoles format `trace` differently, so it
+ * is formatted here, with the message Node prints.
+ */
+function createConsoleFormatter(): (method: ConsoleMethod, args: readonly unknown[]) => string {
+	let text = "";
+	const sink = new Writable({
+		write(chunk: Buffer, _encoding, done) {
+			text += chunk.toString();
+			done();
+		},
+	});
+	const formatter = new Console({ stdout: sink, stderr: sink, colorMode: false });
+	const call = (method: ConsoleMethod, args: readonly unknown[]) =>
+		Reflect.apply(Reflect.get(formatter, method), formatter, args);
+	return (method, args) => {
+		text = "";
+		if (method === "trace") {
+			const message = formatWithOptions({ colors: false }, ...args);
+			const stack = new Error().stack?.split("\n").slice(3).join("\n") ?? "";
+			call("error", [`Trace${message ? `: ${message}` : ""}\n${stack}`]);
+		} else call(method, args);
+		return text;
+	};
 }
 
 function chunkText(chunk: unknown, encoding: unknown): string {
@@ -73,11 +115,16 @@ export function installTerminalOutputGuard(options: TerminalOutputGuardOptions):
 	};
 	const guarding = () => !removed && options.ownsTerminal();
 
+	const consoleText = createConsoleFormatter();
 	const consoles = CONSOLE_METHODS.map((method) => {
 		const original = console[method];
 		const wrapper = (...args: unknown[]): void => {
-			if (guarding()) keep("console", consoleText(method, args));
-			else Reflect.apply(original, console, args);
+			if (!guarding()) {
+				Reflect.apply(original, console, args);
+				return;
+			}
+			const text = consoleText(method, args);
+			if (text) keep("console", text);
 		};
 		console[method] = wrapper;
 		return { method, original, wrapper };
@@ -104,7 +151,8 @@ export function installTerminalOutputGuard(options: TerminalOutputGuardOptions):
 	return () => {
 		if (removed) return;
 		removed = true;
-		for (const { method, original, wrapper } of consoles) if (console[method] === wrapper) console[method] = original;
+		for (const { method, original, wrapper } of consoles)
+			if (console[method] === wrapper) Reflect.set(console, method, original);
 		for (const { stream, original, wrapper } of streams) if (stream.write === wrapper) stream.write = original;
 	};
 }

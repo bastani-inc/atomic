@@ -11,7 +11,29 @@ import {
 } from "../src/core/terminal-output-guard.js";
 import { guardInteractiveTerminalOutput } from "../src/modes/interactive/interactive-terminal-output.js";
 
-type ConsoleMethod = "log" | "info" | "warn" | "error" | "debug" | "trace" | "dir";
+/** Every console method that writes, or changes how later console output is written. */
+const CONSOLE_METHODS = [
+	"log",
+	"info",
+	"warn",
+	"error",
+	"debug",
+	"trace",
+	"dir",
+	"dirxml",
+	"table",
+	"assert",
+	"count",
+	"countReset",
+	"time",
+	"timeEnd",
+	"timeLog",
+	"group",
+	"groupCollapsed",
+	"groupEnd",
+] as const;
+
+type ConsoleMethod = (typeof CONSOLE_METHODS)[number];
 type Sink = "terminal" | "kept";
 
 interface Terminal {
@@ -19,8 +41,6 @@ interface Terminal {
 	readonly stdout: string[];
 	readonly stderr: string[];
 }
-
-const CONSOLE_METHODS: readonly ConsoleMethod[] = ["log", "info", "warn", "error", "debug", "trace", "dir"];
 
 /**
  * Point the console and both streams at a fake terminal for `body`, so a test can tell what reached the terminal from
@@ -32,7 +52,7 @@ async function withFakeTerminal<T>(body: (terminal: Terminal) => T | Promise<T>)
 	const stdoutWrite = process.stdout.write;
 	const stderrWrite = process.stderr.write;
 	for (const method of CONSOLE_METHODS)
-		console[method] = (...args: unknown[]) => terminal.console.push([method, args]);
+		Reflect.set(console, method, (...args: unknown[]) => terminal.console.push([method, args]));
 	const fakeWrite = (into: string[]) =>
 		((chunk: string | Uint8Array, encodingOrCallback?: unknown, callback?: unknown) => {
 			into.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
@@ -45,7 +65,7 @@ async function withFakeTerminal<T>(body: (terminal: Terminal) => T | Promise<T>)
 	try {
 		return await body(terminal);
 	} finally {
-		for (const [method, original] of consoles) console[method] = original;
+		for (const [method, original] of consoles) Reflect.set(console, method, original);
 		process.stdout.write = stdoutWrite;
 		process.stderr.write = stderrWrite;
 	}
@@ -58,38 +78,70 @@ function reached(terminal: Terminal): number {
 interface Writer {
 	readonly name: string;
 	readonly source: TerminalOutputSource;
-	readonly text: string;
+	/** What a guard that owns the terminal keeps, in order: the text, or a pattern for text with a timing in it. */
+	readonly kept: readonly (string | RegExp)[];
+	/** How many writes reach the terminal when no guard is in the way. */
+	readonly terminalWrites: number;
 	readonly stdout: boolean;
 	write(done: () => void): void;
 }
 
-const writers: readonly Writer[] = [
-	...CONSOLE_METHODS.filter((method) => method !== "trace" && method !== "dir").map(
-		(method): Writer => ({
-			name: `console.${method}`,
-			source: "console",
-			text: "a 1 {}\n",
-			stdout: false,
-			write: (done) => {
-				console[method]("a", 1, {});
-				done();
-			},
-		}),
-	),
-	{
-		name: "console.dir",
+/** A writer that makes `calls` console calls in a row and finishes. */
+function consoleWriter(name: string, kept: Writer["kept"], calls: Array<() => void>): Writer {
+	return {
+		name,
 		source: "console",
-		text: "{ a: 1 }\n",
+		kept,
+		terminalWrites: calls.length,
 		stdout: false,
 		write: (done) => {
-			console.dir({ a: 1 });
+			for (const call of calls) call();
 			done();
 		},
-	},
+	};
+}
+
+const TIMING = String.raw`[\d.]+(?:ms|s)`;
+
+const writers: readonly Writer[] = [
+	...(["log", "info", "warn", "error", "debug"] as const).map((method) =>
+		consoleWriter(`console.${method}`, ["a 1 {}\n"], [() => console[method]("a", 1, {})]),
+	),
+	consoleWriter("console.dir", ["{ a: 1 }\n"], [() => console.dir({ a: 1 })]),
+	consoleWriter("console.dirxml", ["a 1\n"], [() => console.dirxml("a", 1)]),
+	consoleWriter(
+		"console.table",
+		[/^┌─+┬───┐\n│ \(index\) │ a │\n├─+┼───┤\n│ +0 +│ 1 │\n└─+┴───┘\n$/],
+		[() => console.table([{ a: 1 }])],
+	),
+	consoleWriter("console.trace", [/^Trace: where\n\s+at /], [() => console.trace("where")]),
+	consoleWriter("console.assert that fails", ["Assertion failed: boom\n"], [() => console.assert(false, "boom")]),
+	consoleWriter("console.assert that holds", [], [() => console.assert(true, "boom")]),
+	consoleWriter(
+		"console.count and countReset",
+		["c: 1\n", "c: 2\n", "c: 1\n"],
+		[() => console.count("c"), () => console.count("c"), () => console.countReset("c"), () => console.count("c")],
+	),
+	consoleWriter(
+		"console.time, timeLog and timeEnd",
+		[new RegExp(`^t: ${TIMING} mid\\n$`), new RegExp(`^t: ${TIMING}\\n$`)],
+		[() => console.time("t"), () => console.timeLog("t", "mid"), () => console.timeEnd("t")],
+	),
+	consoleWriter(
+		"console.group and groupEnd",
+		["g\n", "  x\n", "y\n"],
+		[() => console.group("g"), () => console.log("x"), () => console.groupEnd(), () => console.log("y")],
+	),
+	consoleWriter(
+		"console.groupCollapsed",
+		["gc\n", "  z\n"],
+		[() => console.groupCollapsed("gc"), () => console.log("z"), () => console.groupEnd()],
+	),
 	{
 		name: "process.stdout.write(string)",
 		source: "stdout",
-		text: "out",
+		kept: ["out"],
+		terminalWrites: 1,
 		stdout: true,
 		write: (done) => {
 			process.stdout.write("out");
@@ -99,21 +151,24 @@ const writers: readonly Writer[] = [
 	{
 		name: "process.stdout.write(bytes, callback)",
 		source: "stdout",
-		text: "bytes",
+		kept: ["bytes"],
+		terminalWrites: 1,
 		stdout: true,
 		write: (done) => process.stdout.write(Buffer.from("bytes"), () => done()),
 	},
 	{
 		name: "process.stderr.write(string, encoding, callback)",
 		source: "stderr",
-		text: "err",
+		kept: ["err"],
+		terminalWrites: 1,
 		stdout: false,
 		write: (done) => process.stderr.write("err", "utf8", () => done()),
 	},
 	{
 		name: "process.stderr.write(bytes)",
 		source: "stderr",
-		text: "é",
+		kept: ["é"],
+		terminalWrites: 1,
 		stdout: false,
 		write: (done) => {
 			process.stderr.write(Buffer.from("é"));
@@ -135,6 +190,16 @@ function expectedSink(
 	return "kept";
 }
 
+function matchesKept(kept: ReadonlyArray<[TerminalOutputSource, string]>, writer: Writer): boolean {
+	return (
+		kept.length === writer.kept.length &&
+		kept.every(([source, text], index) => {
+			const expected = writer.kept[index]!;
+			return source === writer.source && (typeof expected === "string" ? text === expected : expected.test(text));
+		})
+	);
+}
+
 test("sends every writer to the terminal or the record exactly as the ownership spec says (#6977)", async () => {
 	const failures: string[] = [];
 	for (const installed of [true, false])
@@ -153,7 +218,7 @@ test("sends every writer to the terminal or the record exactly as the ownership 
 							try {
 								await new Promise<void>((done) => {
 									if (control && writer.stdout) {
-										writeTerminalControl(writer.text);
+										writeTerminalControl("control");
 										done();
 									} else writer.write(done);
 								});
@@ -163,14 +228,13 @@ test("sends every writer to the terminal or the record exactly as the ownership 
 							return { reached: reached(terminal), kept: [...kept] };
 						});
 						const expected = expectedSink(installed, owns, rendererOutput, control, writer);
-						const actual: Sink = outcome.reached === 1 && outcome.kept.length === 0 ? "terminal" : "kept";
-						const label = JSON.stringify({ installed, owns, rendererOutput, control, writer: writer.name });
-						if (actual !== expected || outcome.reached + outcome.kept.length !== 1) {
+						const ok =
+							expected === "terminal"
+								? outcome.reached === writer.terminalWrites && outcome.kept.length === 0
+								: outcome.reached === 0 && matchesKept(outcome.kept, writer);
+						if (!ok) {
+							const label = JSON.stringify({ installed, owns, rendererOutput, control, writer: writer.name });
 							failures.push(`${label}: expected ${expected}, got ${JSON.stringify(outcome)}`);
-						} else if (actual === "kept") {
-							const [[source, text]] = outcome.kept as [[TerminalOutputSource, string]];
-							if (source !== writer.source || text !== writer.text)
-								failures.push(`${label}: kept ${JSON.stringify([source, text])}`);
 						}
 					}
 	assert.deepEqual(failures, []);
