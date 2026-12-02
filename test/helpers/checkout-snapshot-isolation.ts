@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeEach } from "vitest";
 import { setWorktreeSnapshotExcludedRootsForTest } from "../../packages/coding-agent/src/core/worktree-snapshot/excluded-roots.js";
+import { installRealHomeOwnersIndexGuard, realHomeOwnersIndexDirectories } from "./real-home-owners-index-guard.js";
 import { installRealHomeSettingsGuard, realHomeSettingsFiles } from "./real-home-settings-guard.js";
 import {
 	failTestsThatTouchRealHome,
@@ -43,9 +44,12 @@ installMiddayTimezoneIsolation({ beforeEach, afterEach, afterAll });
  * user's own `~/.atomic/workflows/journal.sqlite`, shared with every other test file and the user's sessions, and a
  * settings load reads the user's own settings, which fail the test when they hold a renamed key. Each guard refuses
  * before the file is opened and fails the test even when the code that was refused caught the error, as the settings
- * manager does. They cover this test process; children are covered by the inherited agent directory. The guard
- * modules import only Node built-ins.
+ * manager does. Nor does a test write to the owners index under the real home's default agent directory, where an
+ * agent directory that owns a parent directory's store records where it is; a test that makes such an owner points
+ * HOME and USERPROFILE at a temporary directory. They cover this test process; children are covered by the inherited
+ * agent directory, except for the owners index, which follows HOME. The guard modules import only Node built-ins.
  */
 installTemporaryAgentDirDefault();
 failTestsThatTouchRealHome(installRealHomeStorageGuard(realHomeAtomicRoots()), { afterEach, afterAll });
 failTestsThatTouchRealHome(installRealHomeSettingsGuard(realHomeSettingsFiles()), { afterEach, afterAll });
+failTestsThatTouchRealHome(installRealHomeOwnersIndexGuard(realHomeOwnersIndexDirectories()), { afterEach, afterAll });

@@ -111,6 +111,8 @@ let root: string;
 
 beforeEach(() => {
 	root = makeTempDirectory("atomic-owner-scan-");
+	// An agent directory that becomes the owner of its parent's store records where it is under the home directory.
+	useHome(join(root, "home"));
 	fileSystem.faults.clear();
 	fileSystem.statFaults.clear();
 	fileSystem.untypedListings = false;
@@ -120,9 +122,15 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	vi.unstubAllEnvs();
 	resetStorageHomeCacheForTests();
 	removeTempDirectory(root);
 });
+
+function useHome(home: string): void {
+	vi.stubEnv("HOME", home);
+	vi.stubEnv("USERPROFILE", home);
+}
 
 /** A seeded generator of numbers in [0, 1), so every generated case can be built again from its seed. */
 function seeded(seed: number): () => number {
@@ -167,7 +175,14 @@ interface ParentState {
 	readonly claim?: "absent" | "missing" | "missing elsewhere";
 	/** The directory entry the next start finds the store for, without settings. */
 	readonly nextStart?: string;
+	/**
+	 * Whether the claim names its owner by an ID; the entry with an ID file for it, written for that entry or copied
+	 * from another directory; and where the owners index says the owner is.
+	 */
+	readonly ownerId?: { readonly idFileIn?: string; readonly copied: boolean; readonly indexed?: string };
 }
+
+const OWNER_ID = "00000000-0000-4000-8000-000000000001";
 
 function generateState(random: () => number, entryCount: number): ParentState {
 	const names = ["agent", ...Array.from({ length: entryCount }, (_, index) => `sibling-${index}`)];
@@ -216,7 +231,21 @@ function generateState(random: () => number, entryCount: number): ParentState {
 	};
 	const claim = pick(random, [undefined, undefined, undefined, "absent", "missing", "missing elsewhere"] as const);
 	const directories = entries.filter((entry) => entry.kind === "directory").map((entry) => entry.name);
-	return { ...state, ...(claim === undefined ? {} : { claim }), nextStart: pick(random, directories) };
+	const nextStart = pick(random, directories);
+	const ownerId =
+		random() < 0.4
+			? {
+					idFileIn: pick(random, [undefined, ...directories]),
+					copied: random() < 0.3,
+					indexed: pick(random, [undefined, "gone", ...names]),
+				}
+			: undefined;
+	return {
+		...state,
+		...(claim === undefined ? {} : { claim }),
+		nextStart,
+		...(ownerId === undefined ? {} : { ownerId }),
+	};
 }
 
 /** Builds `state` under `copy` and returns its agent directory; identities name this copy's own files. */
@@ -255,7 +284,18 @@ function buildState(copy: string, state: ParentState): string {
 			return "1:2";
 		}
 	};
-	const { owner } = state;
+	const { owner, ownerId } = state;
+	if (ownerId?.idFileIn !== undefined) {
+		const holder = join(parent, ownerId.idFileIn);
+		const { dev, ino, birthtimeNs } = statSync(holder, { bigint: true });
+		const directory = ownerId.copied ? "1:2:3" : `${dev}:${ino}:${birthtimeNs}`;
+		writeFileSync(join(holder, ".atomic-storage-owner-id"), `${JSON.stringify({ id: OWNER_ID, directory })}\n`);
+	}
+	if (ownerId?.indexed !== undefined) {
+		const index = join(copy, "home", ".atomic", "agent", "storage-owners");
+		mkdirSync(index, { recursive: true });
+		writeFileSync(join(index, OWNER_ID), `${JSON.stringify({ path: join(parent, ownerId.indexed) })}\n`);
+	}
 	if (state.claim === "absent") return join(parent, "agent");
 	const { dev, ino } = statSync(parent, { bigint: true });
 	writeFileSync(
@@ -269,6 +309,7 @@ function buildState(copy: string, state: ParentState): string {
 			...(state.claim === undefined
 				? {}
 				: { ownerMissing: { parent: state.claim === "missing" ? `${dev}:${ino}` : "1:3" } }),
+			...(ownerId === undefined ? {} : { ownerId: OWNER_ID }),
 		})}\n`,
 	);
 	return join(parent, "agent");
@@ -300,8 +341,9 @@ function snapshotOf(copy: string): Record<string, string> {
 			.replaceAll(copy, "<copy>")
 			.replace(/\d+:\d+/g, (identity) => (identities.has(identity) ? `<${identities.get(identity)}>` : identity))
 			.replace(/"claimBirthtimeNs":"\d+"/g, '"claimBirthtimeNs":"<birthtime>"')
+			.replace(/"directory":"[^"]*"/g, '"directory":"<directory>"')
 			.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, "<id>");
-	return Object.fromEntries(files.map(([path, contents]) => [path, neutral(contents)]));
+	return Object.fromEntries(files.map(([path, contents]) => [neutral(path), neutral(contents)]));
 }
 
 function outcomeOf(copy: string, run: () => string): string {
@@ -332,12 +374,14 @@ test("finding a parent's storage owner without blocking gives what the blocking 
 		const nextStart = (copy: string) => join(copy, "parent", state.nextStart!);
 
 		resetStorageHomeCacheForTests();
+		useHome(join(blocking, "home"));
 		withFaults(blocking, state);
 		const expected = outcomeOf(blocking, () => defaultSessionDatabasePath(blockingAgent, {}));
 		resetStorageHomeCacheForTests();
 		const expectedNext = outcomeOf(blocking, () => defaultSessionDatabasePath(nextStart(blocking)));
 
 		resetStorageHomeCacheForTests();
+		useHome(join(nonBlocking, "home"));
 		withFaults(nonBlocking, state);
 		const turns = seeded(seed * 7919);
 		fileSystem.turns = () => Math.floor(turns() * 4);

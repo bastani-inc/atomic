@@ -15,6 +15,9 @@ import { bunExecutable, makeTempDirectory, removeTempDirectory, sleep, spawnProc
 let root: string;
 beforeEach(() => {
 	root = makeTempDirectory("storage-claims-");
+	// An agent directory that becomes the owner of its parent's store records where it is under the home directory.
+	vi.stubEnv("HOME", join(root, "home"));
+	vi.stubEnv("USERPROFILE", join(root, "home"));
 	resetStorageHomeCacheForTests();
 	for (const name of [
 		"ATOMIC_STORAGE",

@@ -46,6 +46,9 @@ beforeEach(() => {
 	resetStorageHomeCacheForTests();
 	for (const key of STORAGE_ENV_KEYS) vi.stubEnv(key, "");
 	root = makeTempDirectory("agent-dir-storage-isolation-");
+	// An agent directory that becomes the owner of its parent's store records where it is under the home directory.
+	vi.stubEnv("HOME", join(root, "home"));
+	vi.stubEnv("USERPROFILE", join(root, "home"));
 	project = join(root, "project");
 	mkdirSync(project, { recursive: true });
 });

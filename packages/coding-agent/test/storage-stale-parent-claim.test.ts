@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, renameSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, test, vi } from "vitest";
 import { makeTempDirectory, removeTempDirectory } from "../../../test/helpers/runtime.js";
@@ -86,6 +86,9 @@ let root: string;
 
 beforeEach(() => {
 	root = makeTempDirectory("atomic-stale-parent-claim-");
+	// An agent directory that becomes the owner of its parent's store records where it is under the home directory.
+	vi.stubEnv("HOME", join(root, "home"));
+	vi.stubEnv("USERPROFILE", join(root, "home"));
 	resetStorageHomeCacheForTests();
 	fileSystem.listed.length = 0;
 	fileSystem.onList = undefined;
@@ -95,6 +98,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	vi.restoreAllMocks();
+	vi.unstubAllEnvs();
 	resetStorageHomeCacheForTests();
 	removeTempDirectory(root);
 });
@@ -105,6 +109,11 @@ const LOOKUPS = {
 	"non-blocking": (agentDir: string) => defaultSessionDatabasePathAsync(agentDir),
 };
 const DRIVERS = Object.keys(LOOKUPS) as (keyof typeof LOOKUPS)[];
+/** Where a start that settles its storage home finds sessions, as one with the default store does. */
+const SETTLED_LOOKUPS: typeof LOOKUPS = {
+	blocking: (agentDir) => Promise.resolve(defaultSessionDatabasePath(agentDir, {})),
+	"non-blocking": (agentDir) => defaultSessionDatabasePathAsync(agentDir, {}),
+};
 
 function ownStore(agentDir: string): string {
 	return join(agentDir, "workflows", "journal.sqlite");
@@ -258,13 +267,9 @@ test.each(DRIVERS)(
 		const warnings = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
 		const { parent, claim, agent } = parentClaimedByGoneOwner();
 		const stale = readFileSync(claim, "utf8");
-		// Once the parent is listed, each entry the lookup starts on finds 0.4 s more gone: the third finds 1.2 s.
-		let now = 0;
+		// Listing the parent takes 2 s, so the lookup starts on none of its entries.
 		let listed = false;
-		vi.spyOn(performance, "now").mockImplementation(() => {
-			if (listed) now += 400;
-			return now;
-		});
+		vi.spyOn(performance, "now").mockImplementation(() => (listed ? 2_000 : 0));
 		fileSystem.onList = (path) => {
 			if (path === parent) listed = true;
 		};
@@ -273,7 +278,7 @@ test.each(DRIVERS)(
 		assert.equal(readFileSync(claim, "utf8"), stale);
 		assert.match(
 			String(warnings.mock.calls[0]?.[0]),
-			/after checking 2 entries for 1 s there, and treats it as gone/,
+			/after checking 0 entries for 1 s there, and treats it as gone/,
 		);
 	},
 );
@@ -298,3 +303,70 @@ test.each(DRIVERS)(
 		);
 	},
 );
+
+/** A parent holding an Atomic store that the agent directory `a1` beside `sibling` took over, as a start does. */
+function parentAdoptedByOwner(): {
+	readonly parent: string;
+	readonly owner: string;
+	readonly sibling: string;
+	readonly claim: string;
+	readonly parentStore: string;
+} {
+	const parent = resolve(root, "parent");
+	const owner = join(parent, "a1");
+	const sibling = join(parent, "sibling");
+	const parentStore = join(parent, "workflows", "journal.sqlite");
+	mkdirSync(owner, { recursive: true });
+	mkdirSync(sibling);
+	mkdirSync(join(parent, "workflows"));
+	writeFileSync(parentStore, "");
+	writeFileSync(join(owner, "settings.json"), JSON.stringify({ defaultThinkingLevel: "high" }));
+	assert.equal(defaultSessionDatabasePath(owner, {}), parentStore);
+	resetStorageHomeCacheForTests();
+	return { parent, owner, sibling, claim: join(parent, ".atomic-storage-parent-owner"), parentStore };
+}
+
+test.each(DRIVERS)(
+	"an owner moved inside a parent of more than 50,000 entries finds its store by its owner ID, without listing the parent (%s) (#6975)",
+	async (driver) => {
+		const { parent, owner, claim, parentStore } = parentAdoptedByOwner();
+		const moved = join(parent, "main");
+		renameSync(owner, moved);
+		fileSystem.extraEntries.set(parent, 50_001);
+		fileSystem.listed.length = 0;
+
+		assert.equal(await SETTLED_LOOKUPS[driver](moved), parentStore);
+		assert.equal(listingsOf(parent), 0);
+		assert.equal((JSON.parse(readFileSync(claim, "utf8")) as { relativePath?: string }).relativePath, "main");
+	},
+);
+
+test.each(DRIVERS)(
+	"a sibling finds a moved owner through the owners index, without listing the parent, when the parent's claim cannot be updated (%s) (#6975)",
+	async (driver) => {
+		const { parent, owner, sibling, claim, parentStore } = parentAdoptedByOwner();
+		const stale = readFileSync(claim, "utf8");
+		const moved = join(parent, "main");
+		renameSync(owner, moved);
+		fileSystem.readOnly.add(parent);
+
+		assert.equal(await SETTLED_LOOKUPS[driver](moved), parentStore);
+		assert.equal(readFileSync(claim, "utf8"), stale);
+		resetStorageHomeCacheForTests();
+		fileSystem.listed.length = 0;
+		assert.equal(await LOOKUPS[driver](sibling), ownStore(sibling));
+		assert.equal(listingsOf(parent), 0);
+	},
+);
+
+test("a copy of the owner put where the owners index says the owner is, after the owner was deleted, is not taken for the owner (#6975)", () => {
+	const { parent, owner } = parentAdoptedByOwner();
+	const copy = join(parent, "copy");
+	cpSync(owner, copy, { recursive: true });
+	mkdirSync(join(copy, "workflows"));
+	writeFileSync(join(copy, "workflows", "journal.sqlite"), "");
+	rmSync(owner, { recursive: true });
+	renameSync(copy, owner);
+
+	assert.equal(defaultSessionDatabasePath(owner, {}), ownStore(owner));
+});

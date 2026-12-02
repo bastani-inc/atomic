@@ -49,6 +49,18 @@ const ATOMIC_STORE_FILES = [
 const ADOPTION_CLAIM_FILE = ".adopted-by";
 const PARENT_CLAIM_FILE = ".atomic-storage-parent-owner";
 const HOME_DECISION_FILE = ".atomic-storage-home";
+/**
+ * An owner's ID, in its agent directory: a parent claim names its owner by it, and the owners index finds it by it. The
+ * file also records the identity of the directory it was written for, so a copy of the directory, which copies the
+ * file, does not take the ID for its own.
+ */
+const OWNER_ID_FILE = ".atomic-storage-owner-id";
+/**
+ * The owners index, in the default agent directory every profile of a user shares: one file per owner ID, naming where
+ * the agent directory with that ID was when it last started.
+ */
+const OWNERS_INDEX_DIR = "storage-owners";
+const OWNER_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ADOPTION_NOTICE_SUFFIX = ".notified";
 const CLI_SELECTION = Symbol.for("@bastani/atomic/storage/cli-selection");
 const STORAGE_ENV_NAMES = ["ATOMIC_STORAGE", "ATOMIC_SESSIONS_STORAGE", "ATOMIC_WORKFLOWS_JOURNAL"] as const;
@@ -70,6 +82,8 @@ const ATOMIC_SETTING_KEYS: ReadonlySet<string> = new Set([
 ]);
 const AGENT_DIR_STATE_ENTRIES: ReadonlySet<string> = new Set([
 	HOME_DECISION_FILE,
+	OWNER_ID_FILE,
+	OWNERS_INDEX_DIR,
 	"open-sessions",
 	"extensions",
 	"skills",
@@ -1506,6 +1520,8 @@ interface StorageOwner {
 	readonly decisionId?: string;
 	readonly homeIdentity?: boolean;
 	readonly legacyTargets?: readonly string[];
+	/** The owner's ID (`OWNER_ID_FILE`), which the owners index resolves to where the owner is now. */
+	readonly ownerId?: string;
 	/**
 	 * Recorded in a parent claim once a lookup looked through every entry of the claim's directory and found no owner:
 	 * the identity of that directory then, and when the claim it replaced was created. While the directory keeps that
@@ -1548,6 +1564,7 @@ function* storageOwnerSteps(path: string, claimDirectory?: string): StorageSteps
 	const identity = homeIdentity ?? (yield* fileIdentitySteps(path));
 	const decisionId = (yield* storageDecisionMetadataSteps(path))?.id;
 	const directoryIdentity = yield* fileIdentitySteps(path);
+	const ownerId = yield* readOwnerIdSteps(path);
 	return {
 		path: physical,
 		...(relativePath === undefined || isAbsolute(relativePath) ? {} : { relativePath: relativePath || "." }),
@@ -1555,7 +1572,122 @@ function* storageOwnerSteps(path: string, claimDirectory?: string): StorageSteps
 		decisionId,
 		directoryIdentity,
 		homeIdentity: homeIdentity !== undefined,
+		...(ownerId === undefined ? {} : { ownerId }),
 	};
+}
+
+interface OwnerIdRecord {
+	readonly id: string;
+	readonly directory: string;
+}
+
+/** The owner ID file at `path` as it reads, and what it records, whichever directory it was written for. */
+function* readOwnerIdFileSteps(
+	path: string,
+): StorageSteps<{ readonly contents: string; readonly record?: OwnerIdRecord } | undefined> {
+	const contents = yield* readClaimFileSteps(join(path, OWNER_ID_FILE));
+	if (contents === undefined) return undefined;
+	try {
+		const record = JSON.parse(contents) as Partial<OwnerIdRecord> | null;
+		return record !== null &&
+			typeof record === "object" &&
+			typeof record.id === "string" &&
+			OWNER_ID_PATTERN.test(record.id) &&
+			typeof record.directory === "string"
+			? { contents, record: { id: record.id, directory: record.directory } }
+			: { contents };
+	} catch {
+		return { contents };
+	}
+}
+
+/**
+ * The owner ID an ID file gives the directory it is in: the ID it records, only if it records that very directory. A
+ * copy's ID file records the directory it was copied from, so a copy has no ID until it is given one of its own.
+ */
+function ownOwnerId(
+	recordedId: string | undefined,
+	recordedDirectory: string | undefined,
+	directory: string | undefined,
+): string | undefined {
+	return recordedDirectory !== undefined && recordedDirectory === directory ? recordedId : undefined;
+}
+
+/** The owner ID of the agent directory at `path`, if it has one of its own. */
+function* readOwnerIdSteps(path: string): StorageSteps<string | undefined> {
+	const record = (yield* readOwnerIdFileSteps(path))?.record;
+	return ownOwnerId(record?.id, record?.directory, yield* directoryStampSteps(path));
+}
+
+/**
+ * The agent directory's owner ID, which it is given first if it has none of its own: a new one, written in place of an
+ * ID file copied from another directory unless another process wrote the file meanwhile. Undefined if it cannot be
+ * written, or on a file system without inodes.
+ */
+function* ensureOwnerIdSteps(path: string): StorageSteps<string | undefined> {
+	const existing = yield* readOwnerIdSteps(path);
+	if (existing !== undefined) return existing;
+	const directory = yield* directoryStampSteps(path);
+	if (directory === undefined) return undefined;
+	const file = join(path, OWNER_ID_FILE);
+	const contents = `${JSON.stringify({ id: randomUUID(), directory })}\n`;
+	const copied = yield* readOwnerIdFileSteps(path);
+	if (copied === undefined) yield* claimFileAtomicallySteps(file, contents);
+	else yield* replaceClaimFileSteps(file, contents, undefined, () => claimReadsSteps(file, copied.contents));
+	return yield* readOwnerIdSteps(path);
+}
+
+/**
+ * The directory's device, inode and creation time: a rename keeps them, while a copy, or a new directory given a
+ * deleted one's inode, does not. Undefined on a file system without inodes, where it cannot tell them apart.
+ */
+function* directoryStampSteps(path: string): StorageSteps<string | undefined> {
+	const stat = yield* statIfReachableSteps(path);
+	return stat === undefined || stat.ino === 0n ? undefined : `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+}
+
+interface OwnersIndexEntry {
+	readonly path: string;
+}
+
+function ownersIndexFile(ownerId: string): string {
+	return join(getHomeDir(), CONFIG_DIR_NAME, "agent", OWNERS_INDEX_DIR, ownerId);
+}
+
+function* readOwnersIndexEntrySteps(ownerId: string): StorageSteps<OwnersIndexEntry | undefined> {
+	const contents = yield* readClaimFileSteps(ownersIndexFile(ownerId));
+	if (contents === undefined) return undefined;
+	try {
+		const entry = JSON.parse(contents) as Partial<OwnersIndexEntry> | null;
+		return entry !== null && typeof entry === "object" && typeof entry.path === "string" && isAbsolute(entry.path)
+			? { path: entry.path }
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Whether the agent directory at `path` has the owner ID `ownerId` of its own. */
+function* hasOwnerIdSteps(path: string, ownerId: string): StorageSteps<boolean> {
+	return (yield* readOwnerIdSteps(path)) === ownerId;
+}
+
+/**
+ * Records in the owners index that the owner `ownerId` is the agent directory at `agentPath`, unless the index says
+ * so already. Each owner has an entry of its own, so owners starting at the same time never write the same file; the
+ * entry is replaced only while the directory is still there with that ID, so a process that started before the
+ * directory moved does not record where it was.
+ */
+function* registerOwnerSteps(agentPath: string, ownerId: string): StorageSteps<void> {
+	const path = yield* canonicalPathSteps(agentPath);
+	if ((yield* readOwnersIndexEntrySteps(ownerId))?.path === path) return;
+	const file = ownersIndexFile(ownerId);
+	try {
+		yield* io("mkdir", dirname(file));
+	} catch {
+		return;
+	}
+	yield* replaceClaimFileSteps(file, `${JSON.stringify({ path })}\n`, undefined, () => hasOwnerIdSteps(path, ownerId));
 }
 
 function* readStorageOwnerSteps(file: string): StorageSteps<StorageOwner | undefined> {
@@ -1581,6 +1713,7 @@ function* readStorageOwnerSteps(file: string): StorageSteps<StorageOwner | undef
 		(owner.homeIdentity !== undefined && typeof owner.homeIdentity !== "boolean") ||
 		(owner.legacyTargets !== undefined &&
 			(!Array.isArray(owner.legacyTargets) || owner.legacyTargets.some((target) => typeof target !== "string"))) ||
+		(owner.ownerId !== undefined && (typeof owner.ownerId !== "string" || !OWNER_ID_PATTERN.test(owner.ownerId))) ||
 		(owner.ownerMissing !== undefined &&
 			(owner.ownerMissing === null ||
 				typeof owner.ownerMissing !== "object" ||
@@ -1893,6 +2026,14 @@ function* resolveStorageOwnerForCallerSteps(
 	claimedTarget?: string,
 	context?: OwnerLookupContext,
 ): StorageSteps<{ readonly ownerPath: string | undefined; readonly isSelf?: boolean }> {
+	if (owner.ownerId !== undefined) {
+		// Where the owners index says the owner is, or the caller, whichever has the owner's ID of its own.
+		const indexed = yield* readOwnersIndexEntrySteps(owner.ownerId);
+		if (indexed !== undefined && (yield* hasOwnerIdSteps(indexed.path, owner.ownerId)))
+			return { ownerPath: indexed.path };
+		if (context !== undefined && (yield* hasOwnerIdSteps(context.path, owner.ownerId)))
+			return { ownerPath: context.path, isSelf: true };
+	}
 	const path = owner.relativePath === undefined ? owner.path : resolve(claimDirectory, owner.relativePath);
 	if (owner.identity === undefined) return { ownerPath: path };
 	const fastInfo = yield* fileIdentityWithStatSteps(owner.homeIdentity ? storageHomeDecisionFile(path) : path);
@@ -1957,12 +2098,13 @@ function* currentStorageOwnerPathSteps(
 	return (yield* resolveStorageOwnerForCallerSteps(owner, claimDirectory, claimedTarget, context)).ownerPath;
 }
 
+/** Updates the claim of the owner at `agentPath` to describe it as it is now; returns the record the claim holds. */
 function* refreshStorageOwnerSteps(
 	file: string,
 	owner: StorageOwner,
 	agentPath: string,
 	claimDirectory: string,
-): StorageSteps<void> {
+): StorageSteps<StorageOwner> {
 	const current = {
 		...(yield* storageOwnerSteps(agentPath, claimDirectory)),
 		path: owner.path,
@@ -1974,29 +2116,31 @@ function* refreshStorageOwnerSteps(
 		current.decisionId === owner.decisionId &&
 		current.relativePath === owner.relativePath &&
 		current.homeIdentity === owner.homeIdentity &&
+		(owner.ownerId === undefined || current.ownerId === owner.ownerId) &&
 		owner.ownerMissing === undefined
 	)
-		return;
-	yield* replaceClaimFileSteps(file, `${JSON.stringify(current)}\n`, 0o600);
+		return owner;
+	// A claim that is rewritten anyway names its owner by its ID from then on.
+	const ownerId = current.ownerId ?? (yield* ensureOwnerIdSteps(agentPath));
+	const record: StorageOwner = ownerId === undefined ? current : { ...current, ownerId };
+	return (yield* replaceClaimFileSteps(file, `${JSON.stringify(record)}\n`, 0o600)) === "replaced" ? record : owner;
 }
 
 /**
- * Replaces a claim by writing `contents` to a staged file and renaming it over the claim. With `unchanged`, only while the
- * claim still reads `unchanged` just before the rename, so a claim another process wrote since is kept.
+ * Replaces a file by writing `contents` to a staged file and renaming it over the file. With `onlyIf`, only while it
+ * still holds just before the rename, such as the file still reading as it did, so what another process wrote since is
+ * kept.
  */
 function* replaceClaimFileSteps(
 	file: string,
 	contents: string,
 	mode: number | undefined,
-	unchanged?: string,
+	onlyIf?: () => StorageSteps<boolean>,
 ): StorageSteps<"replaced" | "changed" | "failed"> {
 	const staged = `${file}.${randomUUID()}.tmp`;
 	try {
 		yield* io("writeNewFile", staged, contents, mode);
-		if (unchanged !== undefined) {
-			const current = yield* readPublishedClaimSteps(file);
-			if (current.state !== "published" || current.contents !== unchanged) return "changed";
-		}
+		if (onlyIf !== undefined && !(yield* onlyIf())) return "changed";
 		yield* io("rename", staged, file);
 		return "replaced";
 	} catch {
@@ -2042,6 +2186,12 @@ function* knownOwnerScanOutcomeSteps(scan: OwnerScan): StorageSteps<"missing" | 
  * replaced, such as one in a read-only directory, or of a storage target, is remembered in this process instead.
  * `version` is the directory's version from before it was looked through.
  */
+/** Whether the claim at `file` still reads `contents`. */
+function* claimReadsSteps(file: string, contents: string): StorageSteps<boolean> {
+	const current = yield* readPublishedClaimSteps(file);
+	return current.state === "published" && current.contents === contents;
+}
+
 function* recordMissingOwnerSteps(scan: OwnerScan, version: string | undefined): StorageSteps<void> {
 	const read = ownerClaimReads.get(scan.owner);
 	const file = join(scan.claimDirectory, PARENT_CLAIM_FILE);
@@ -2053,7 +2203,9 @@ function* recordMissingOwnerSteps(scan: OwnerScan, version: string | undefined):
 			...(JSON.parse(read.contents) as object),
 			ownerMissing: { parent, ...(created ? { claimBirthtimeNs: String(created) } : {}) },
 		};
-		const replaced = yield* replaceClaimFileSteps(file, `${JSON.stringify(claim)}\n`, undefined, read.contents);
+		const replaced = yield* replaceClaimFileSteps(file, `${JSON.stringify(claim)}\n`, undefined, () =>
+			claimReadsSteps(file, read.contents),
+		);
 		if (replaced === "replaced") {
 			reportStorageLookup(`missing\0${file}\0${read.contents}`, "parent-owner-missing-recorded", false, {
 				message: `No entry of ${scan.claimDirectory} is ${scan.recordedPath}, which ${file} names as the owner of the Atomic store there, so Atomic recorded that in the claim and no longer looks for it. If that agent directory is back under another name, it uses the store again when it next starts; for other agent directories to see it before that, replace the contents of ${file} with its new absolute path.`,
@@ -2131,6 +2283,9 @@ function* applyStorageHomeDecisionSteps(
 		)
 			legacyTargets.push(target);
 	}
+	// A directory that claims the parent for itself names itself in the claim by an owner ID.
+	if (!(yield* io("exists", claim)) && (yield* sameDirectorySteps(preferred, agentPath)))
+		yield* ensureOwnerIdSteps(agentPath);
 	yield* claimFileAtomicallySteps(
 		claim,
 		`${JSON.stringify({ ...(yield* storageOwnerSteps(preferred, decision.home)), legacyTargets })}\n`,
@@ -2139,7 +2294,9 @@ function* applyStorageHomeDecisionSteps(
 	if (winner === undefined) throw new Error(`Cannot claim storage home at ${claim}`);
 	const winnerPath = yield* currentStorageOwnerPathSteps(winner, decision.home, undefined, context);
 	if (winnerPath !== undefined && (yield* sameDirectorySteps(winnerPath, agentPath))) {
-		yield* refreshStorageOwnerSteps(claim, winner, agentPath, decision.home);
+		const record = yield* refreshStorageOwnerSteps(claim, winner, agentPath, decision.home);
+		if (record.ownerId !== undefined && (yield* hasOwnerIdSteps(agentPath, record.ownerId)))
+			yield* registerOwnerSteps(agentPath, record.ownerId);
 	}
 	if (
 		(yield* io("isDirectory", workflows)) ||
