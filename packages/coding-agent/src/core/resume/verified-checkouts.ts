@@ -262,17 +262,19 @@ async function indexCopy(index: string, cutoffMs: number): Promise<{ readonly pa
 	return { path, sha256: sha256(await readFile(path)) };
 }
 
+/** What the checkout shows against the recorded `index`; `surroundings` when they were just observed. */
 async function observe(
 	places: CheckoutPlaces,
 	index: string,
 	cutoffMs: number,
 	settings: WorktreeSnapshotSettings,
 	signal: AbortSignal | undefined,
+	observed?: CheckoutSurroundings,
 ): Promise<CheckoutObservation> {
 	const copy = await indexCopy(index, cutoffMs);
 	try {
 		const [surroundings, status] = await Promise.all([
-			surroundingsOf(places, settings, signal),
+			observed ?? surroundingsOf(places, settings, signal),
 			statusAgainst(places, copy.path, signal),
 		]);
 		return { surroundings, indexSha256: copy.sha256, ...status };
@@ -295,22 +297,20 @@ function snapshotIdentity(snapshot: WorktreeSnapshot): SnapshotIdentity {
 }
 
 /**
- * Whether a comparison recorded on this machine proves the checkout at `root` equal to `snapshot` now. Any failure to
- * tell is no.
+ * Whether a comparison recorded on this machine proves the checkout equal to `snapshot` now, with its surroundings as
+ * `pending` just saw them. Any failure to tell is no.
  */
 export async function verifiedCheckoutHolds(
 	snapshot: WorktreeSnapshot,
-	root: string,
+	pending: PendingVerification,
 	settings: WorktreeSnapshotSettings,
 	signal?: AbortSignal,
 ): Promise<boolean> {
 	try {
-		const places = await placesOf(root);
-		if (places === undefined) return false;
-		const files = recordFiles(places);
+		const files = recordFiles(pending.places);
 		const record = await readRecord(files.json);
 		if (record === undefined || record.snapshotId !== snapshot.id) return false;
-		const observed = await observe(places, files.index, record.cutoffMs, settings, signal);
+		const observed = await observe(pending.places, files.index, record.cutoffMs, settings, signal, pending.before);
 		return verificationHolds(record, snapshotIdentity(snapshot), observed);
 	} catch {
 		signal?.throwIfAborted();
@@ -356,12 +356,10 @@ export async function beginVerification(
 
 /** What a comparison that found the checkout equal kept of its index. */
 export interface KeptIndex {
-	/** A copy of the comparison's index, in the record directory. */
+	/** A copy of the comparison's index, in the checkout's Git directory. */
 	readonly path: string;
 	/** Each file the comparison left out of the tree, as it saw it then. */
 	readonly omitted: readonly FileStamp[];
-	/** Whether the index holds an entry Git does not compare: assume-unchanged, skip-worktree, or a submodule. */
-	readonly uncompared: boolean;
 }
 
 /** Copies the index of a comparison that found the checkout equal next to the record it may become. */
@@ -369,24 +367,26 @@ export async function keepIndex(
 	pending: PendingVerification,
 	index: string,
 	omitted: readonly FileStamp[],
-	signal?: AbortSignal,
 ): Promise<KeptIndex> {
-	const root = pending.places.root;
 	const path = `${recordFiles(pending.places).index}.${process.pid}.${randomUUID()}.kept`;
 	try {
 		await copyFile(index, path);
-		const { stdout } = await runGit(["ls-files", "-z", "-s", "-v"], {
-			cwd: root,
-			env: { GIT_INDEX_FILE: path },
-			signal,
-		});
-		// `-v` tags assume-unchanged entries in lower case and skip-worktree ones `S`; a submodule has mode 160000.
-		const uncompared = nulFields(stdout).some((line) => /^[a-zS]/.test(line) || line.slice(2).startsWith("160000 "));
-		return { path, omitted: [...omitted].sort((left, right) => (left.path < right.path ? -1 : 1)), uncompared };
 	} catch (error) {
 		await rm(path, { force: true });
 		throw error;
 	}
+	return { path, omitted: [...omitted].sort((left, right) => (left.path < right.path ? -1 : 1)) };
+}
+
+/** Whether `index` holds an entry Git does not compare: assume-unchanged, skip-worktree, or a submodule. */
+async function holdsUncompared(root: string, index: string, signal: AbortSignal | undefined): Promise<boolean> {
+	const { stdout } = await runGit(["ls-files", "-z", "-s", "-v"], {
+		cwd: root,
+		env: { GIT_INDEX_FILE: index },
+		signal,
+	});
+	// `-v` tags assume-unchanged entries in lower case and skip-worktree ones `S`; a submodule has mode 160000.
+	return nulFields(stdout).some((line) => /^[a-zS]/.test(line) || line.slice(2).startsWith("160000 "));
 }
 
 /**
@@ -402,7 +402,10 @@ export async function finishVerification(
 ): Promise<void> {
 	const files = recordFiles(pending.places);
 	try {
-		const after = await observe(pending.places, kept.path, pending.cutoffMs, settings, options.signal);
+		const [after, uncompared] = await Promise.all([
+			observe(pending.places, kept.path, pending.cutoffMs, settings, options.signal),
+			holdsUncompared(pending.places.root, kept.path, options.signal),
+		]);
 		const record: CheckoutVerification = {
 			version: CHECKOUT_VERIFICATION_VERSION,
 			snapshotId: snapshot.id,
@@ -417,7 +420,7 @@ export async function finishVerification(
 			exact: true,
 			fromRestore: false,
 			partial: options.partial,
-			uncompared: kept.uncompared,
+			uncompared,
 			before: pending.before,
 			after,
 			record,

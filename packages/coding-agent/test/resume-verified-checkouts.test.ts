@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cpSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, test, vi } from "vitest";
 import { sleep } from "../../../test/helpers/runtime.js";
@@ -222,3 +222,22 @@ test("a recorded comparison gives the answer a full comparison gives after a fil
 	assert.equal(comparisons.full, full + 1);
 	assert.equal(recorded, compared);
 });
+
+// Windows does not stop a process from creating files in a read-only directory, and root ignores the mode.
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+	"a checkout whose Git directory cannot be written is compared on every resume, and resumes as before (#4660)",
+	async () => {
+		const fixture = await sessionWithProject();
+		const gitDir = join(fixture.project, ".git");
+		chmodSync(gitDir, 0o555);
+		try {
+			assert.equal(await fixture.resume(), false);
+			assert.equal(await fixture.resume(), false);
+		} finally {
+			chmodSync(gitDir, 0o755);
+		}
+
+		assert.equal(comparisons.full, 2);
+		assert.equal(existsSync(join(gitDir, "atomic-verified-checkout.json")), false);
+	},
+);

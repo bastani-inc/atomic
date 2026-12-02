@@ -1557,21 +1557,21 @@ async function checkoutNeedsRestore(
 	partial: boolean,
 ): Promise<boolean> {
 	const settings = resolveWorktreeSnapshotSettings(options.settings, "sdk", "settings");
+	const pending = partial ? undefined : await beginVerification(root, settings, options.signal);
 	if (
-		!partial &&
+		pending !== undefined &&
 		(await timeStep("compare recorded", "resume", () =>
-			verifiedCheckoutHolds(snapshot, root, settings, options.signal),
+			verifiedCheckoutHolds(snapshot, pending, settings, options.signal),
 		))
 	) {
 		return false;
 	}
-	const pending = partial ? undefined : await beginVerification(root, settings, options.signal);
 	let kept: KeptIndex | undefined;
 	const keep =
 		pending &&
 		(async (index: string, omitted: ReadonlyMap<string, BigIntStats | undefined>) => {
 			const seen = [...omitted].map(([path, stats]) => seenStamp(path, stats));
-			kept = await keepIndex(pending, index, seen, options.signal).catch(() => undefined);
+			kept = await keepIndex(pending, index, seen).catch(() => undefined);
 		});
 	try {
 		await verifyWorktreeKeeping(snapshot, root, options, keep);
