@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	lstatSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { afterEach, beforeEach, test, vi } from "vitest";
 import { makeTempDirectory, removeTempDirectory } from "../../../test/helpers/runtime.js";
@@ -182,6 +191,8 @@ interface ParentState {
 	 * from another directory; and where the owners index says the owner is.
 	 */
 	readonly ownerId?: { readonly idFileIn?: string; readonly copied: boolean; readonly indexed?: string };
+	/** Whether other users share the parent, as any user may write to it with the sticky bit set, like /tmp. */
+	readonly shared?: boolean;
 }
 
 const OWNER_ID = "00000000-0000-4000-8000-000000000001";
@@ -252,11 +263,14 @@ function generateState(random: () => number, entryCount: number): ParentState {
 					indexed: pick(random, [undefined, "gone", ...names]),
 				}
 			: undefined;
+	// Windows reports no such bits.
+	const shared = random() < 0.15 && process.platform !== "win32";
 	return {
 		...state,
 		...(claim === undefined ? {} : { claim }),
 		nextStart,
 		...(ownerId === undefined ? {} : { ownerId }),
+		...(shared ? { shared } : {}),
 	};
 }
 
@@ -395,6 +409,11 @@ test("finding a parent's storage owner without blocking gives what the blocking 
 		const nonBlocking = join(root, `${seed}-non-blocking`);
 		const blockingAgent = buildState(blocking, state);
 		const nonBlockingAgent = buildState(nonBlocking, state);
+		const share = (copy: string, mode: number) => {
+			if (state.shared) chmodSync(join(copy, "parent"), mode);
+		};
+		share(blocking, 0o1777);
+		share(nonBlocking, 0o1777);
 		const nextStart = (copy: string) => join(copy, "parent", state.nextStart!);
 
 		resetStorageHomeCacheForTests();
@@ -416,6 +435,8 @@ test("finding a parent's storage owner without blocking gives what the blocking 
 		);
 		fileSystem.faults.clear();
 		fileSystem.turns = () => 0;
+		share(blocking, 0o755);
+		share(nonBlocking, 0o755);
 
 		if (actual !== expected) failures.push(`seed ${seed}: blocking ${expected}, non-blocking ${actual}`);
 		else if (actualNext !== expectedNext)
