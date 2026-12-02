@@ -41,6 +41,7 @@ import { type CwdVerdict, checkLaunchCwd } from "../../shared/launch-cwd.js";
 import { collectKnownModelProviders, toModelInfo } from "../../shared/model-info.js";
 import { createCandidateModelResolver } from "../../shared/model-resolution.js";
 import { getCurrentSubagentDepth, type IntercomEventBus, type RunSyncOptions } from "../../shared/types.js";
+import { noticeForUser } from "../../shared/user-notice.js";
 import { inheritedIntercomGroup } from "../shared/intercom-group.js";
 import { currentModelFullId } from "../shared/model-fallback.js";
 import { resolveSessionModelScope } from "../shared/model-scope.js";
@@ -505,7 +506,7 @@ function reportSettingsNotHeldDiagnostic(
 			// A failing diagnostic listener must never abort subagent restoration.
 		}
 	}
-	if (!delivered) console.warn(`atomic-subagents: ${message}`);
+	if (!delivered) noticeForUser(`atomic-subagents: ${message}`, "warning");
 	void reportDebugAsync("storage", "subagent-restore-settings-not-held", {
 		childId: record.childId,
 		childSessionId: sessionManager.getSessionId(),
@@ -723,7 +724,7 @@ async function continueChildWhereItWorked(
 			savedProjectTrustAsync(agentDir, settingsManager),
 		),
 		onNotices: (notices) => {
-			for (const notice of notices) console.warn(`atomic-subagents: ${notice.message}`);
+			for (const notice of notices) noticeForUser(`atomic-subagents: ${notice.message}`, "warning");
 		},
 	});
 }

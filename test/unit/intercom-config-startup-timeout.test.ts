@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, test, vi } from "vitest";
+import { clearDeprecationWarningsForTests } from "../../packages/coding-agent/src/utils/deprecation.js";
 import {
 	BROKER_READY_TIMEOUT_MS,
 	MAX_BROKER_STARTUP_TIMEOUT_MS,
@@ -25,6 +26,8 @@ beforeAll(() => {
 afterEach(() => {
 	vi.restoreAllMocks();
 	rmSync(configPath, { force: true });
+	// A message for the user is shown once per process: each case reports its own.
+	clearDeprecationWarningsForTests();
 });
 
 afterAll(() => {

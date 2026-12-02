@@ -3,8 +3,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionContext } from "@bastani/atomic";
-import { afterEach, test, vi } from "vitest";
+import { afterEach, onTestFinished, test, vi } from "vitest";
 import { SessionStartConfigError } from "../../packages/coding-agent/src/index.js";
+import {
+	clearDeprecationWarningsForTests,
+	setDeprecationWarningSink,
+} from "../../packages/coding-agent/src/utils/deprecation.js";
 import type { AgentConfig } from "../../packages/subagents/src/agents/agents.js";
 import { loadConfig } from "../../packages/subagents/src/extension/config.js";
 import { createSubagentExecutor } from "../../packages/subagents/src/runs/foreground/subagent-executor.js";
@@ -46,7 +50,12 @@ test("loadConfig keeps a valid sessionStartTimeoutMs without reporting (#4319)",
 });
 
 test("loadConfig reports an invalid sessionStartTimeoutMs once, by its typed error, and ignores only that setting (#4319)", () => {
-	const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+	const shown: string[] = [];
+	const restore = setDeprecationWarningSink((message) => shown.push(message));
+	onTestFinished(() => {
+		restore();
+		clearDeprecationWarningsForTests();
+	});
 	const cases: readonly [unknown, SessionStartConfigError][] = [
 		["5m", new SessionStartConfigError("settings", "sessionStartTimeoutMs", "not-a-positive-integer", '"5m"')],
 		[0, new SessionStartConfigError("settings", "sessionStartTimeoutMs", "not-a-positive-integer", "0")],
@@ -56,10 +65,10 @@ test("loadConfig reports an invalid sessionStartTimeoutMs once, by its typed err
 		],
 	];
 	for (const [value, expected] of cases) {
-		errors.mockClear();
+		shown.splice(0);
 		const path = useSubagentConfig({ sessionStartTimeoutMs: value, resumeInFlight: "ask" });
 		assert.deepEqual(loadConfig(), { resumeInFlight: "ask" });
-		assert.deepEqual(errors.mock.calls, [[`Invalid subagent config '${path}': ${expected.message}`]]);
+		assert.deepEqual(shown, [`Invalid subagent config '${path}': ${expected.message}`]);
 	}
 });
 

@@ -2,6 +2,7 @@ import { dirname } from "node:path";
 import type { ThinkingLevel } from "@bastani/atomic-agent-core";
 import { type AuthInteraction, drainPendingOAuthRotations, OAUTH_SHUTDOWN_DRAIN_MS } from "@bastani/atomic-ai";
 import { type Api, type Model, modelsAreEqual } from "@bastani/atomic-ai/compat";
+import { warnDeprecation } from "../utils/deprecation.js";
 import { interactiveEngineStartupEnv } from "../utils/interactive-engine-env.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { AgentRehydrateError, isLocalOnlySessionStorage } from "./agent-rehydrate-errors.ts";
@@ -663,9 +664,9 @@ export class AgentSessionRuntime {
 			);
 			this.assertOpen();
 			if (timedOut) {
-				console.error(
-					"Warning: UI prompt observers did not settle within 1,000 ms; continuing session replacement.",
-				);
+				warnDeprecation("UI prompt observers did not settle within 1,000 ms; continuing session replacement.", {
+					level: "warning",
+				});
 			}
 			await this.disposeCurrentSession({ type: "session_shutdown", reason, targetSessionId });
 		});

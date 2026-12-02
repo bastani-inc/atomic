@@ -1,4 +1,4 @@
-import { reportOwnedIntercomDiagnostic } from "./diagnostics.js";
+import { reportIgnoredIntercomConfig, reportOwnedIntercomDiagnostic } from "./diagnostics.js";
 import { existsSync, readFileSync } from "fs";
 import { readFile } from "node:fs/promises";
 import { getAgentConfigPaths } from "@bastani/atomic";
@@ -162,7 +162,7 @@ export function loadConfig(): IntercomConfig {
   try {
     return parseConfig(readFileSync(configPath, "utf-8"));
   } catch (error) {
-    if (!reportOwnedIntercomDiagnostic()) console.error(`Failed to load intercom config at ${configPath}:`, error);
+    if (!reportOwnedIntercomDiagnostic()) reportIgnoredIntercomConfig(configPath, error);
     return defaultConfig();
   }
 }
@@ -174,13 +174,13 @@ export async function loadConfigAsync(): Promise<IntercomConfig> {
       raw = await readFile(configPath, "utf-8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-      if (!reportOwnedIntercomDiagnostic()) console.error(`Failed to load intercom config at ${configPath}:`, error);
+      if (!reportOwnedIntercomDiagnostic()) reportIgnoredIntercomConfig(configPath, error);
       return defaultConfig();
     }
     try {
       return parseConfig(raw);
     } catch (error) {
-      if (!reportOwnedIntercomDiagnostic()) console.error(`Failed to load intercom config at ${configPath}:`, error);
+      if (!reportOwnedIntercomDiagnostic()) reportIgnoredIntercomConfig(configPath, error);
       return defaultConfig();
     }
   }
