@@ -15,6 +15,7 @@ import {
 } from "../../../test/helpers/runtime.js";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import {
+	installPendingTerminalOutputGuard,
 	installTerminalOutputGuard,
 	type NativePanicOutput,
 	type TerminalOutputSource,
@@ -541,6 +542,62 @@ test("restores only its own wrappers, so guards removed out of order leave outpu
 		removeB();
 		assert.notEqual(console.log, before.log, "a wrapper something else replaced stays");
 	});
+});
+
+test("a writer installed over a guard before it starts keeps its place and sees output the guard keeps off the terminal (#6977)", async () => {
+	const kept: Array<[TerminalOutputSource, string]> = [];
+	const seen: string[] = [];
+	await withFakeTerminal((terminal) => {
+		const guard = installPendingTerminalOutputGuard();
+		// As a diagnostics tool wraps them while the early editor shows, before the session's interface starts.
+		const warn = console.warn;
+		const stderrWrite = process.stderr.write;
+		const stdoutWrite = process.stdout.write;
+		const mine = {
+			warn: (...args: unknown[]) => {
+				seen.push(`warn ${args.join(" ")}`);
+				warn.apply(console, args);
+			},
+			stderrWrite: ((chunk: string, ...rest: unknown[]) => {
+				seen.push(`stderr ${chunk}`);
+				return Reflect.apply(stderrWrite, process.stderr, [chunk, ...rest]);
+			}) as typeof process.stderr.write,
+			stdoutWrite: ((chunk: string, ...rest: unknown[]) => {
+				seen.push(`stdout ${chunk}`);
+				return Reflect.apply(stdoutWrite, process.stdout, [chunk, ...rest]);
+			}) as typeof process.stdout.write,
+		};
+		console.warn = mine.warn;
+		process.stderr.write = mine.stderrWrite;
+		process.stdout.write = mine.stdoutWrite;
+		const inPlace = () =>
+			console.warn === mine.warn &&
+			process.stderr.write === mine.stderrWrite &&
+			process.stdout.write === mine.stdoutWrite;
+		console.warn("before the session");
+		const remove = guard.start({
+			ownsTerminal: () => true,
+			isRendererOutput: () => false,
+			record: (source, text) => kept.push([source, text]),
+		});
+		try {
+			assert.ok(inPlace(), "starting the guard replaces no wrapper");
+			console.warn("while the session draws");
+			process.stderr.write("err");
+			process.stdout.write("out");
+		} finally {
+			remove();
+		}
+		assert.ok(inPlace(), "removing it neither");
+		assert.deepEqual(terminal.console, [["warn", ["before the session"]]]);
+		assert.deepEqual([terminal.stdout, terminal.stderr], [[], []]);
+	});
+	assert.deepEqual(seen, ["warn before the session", "warn while the session draws", "stderr err", "stdout out"]);
+	assert.deepEqual(kept, [
+		["console", "while the session draws\n"],
+		["stderr", "err"],
+		["stdout", "out"],
+	]);
 });
 
 test("keeps what a worker thread prints while the renderer owns the terminal (#6977)", async () => {

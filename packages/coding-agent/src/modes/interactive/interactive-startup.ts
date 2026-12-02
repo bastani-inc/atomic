@@ -94,6 +94,7 @@ import {
 	handOverStartupShell,
 	releaseStartupShellSignals,
 	startupShellTerminal,
+	takeStartupOutputGuard,
 	whenStartupShellCanHandOver,
 } from "./startup-shell.ts";
 import { watchWindowsSessionEnd } from "./windows-session-end.js";
@@ -431,8 +432,14 @@ async function initialize(this: InteractiveModeBase): Promise<void> {
 	this.tuiStarted = true;
 	this.terminalStopped = false;
 	this.disposeTerminalOutputGuard?.();
-	this.disposeTerminalOutputGuard =
-		this.ui.terminal instanceof ProcessTerminal ? guardInteractiveTerminalOutput(this.ui) : undefined;
+	// The guard the early editor installed, beneath what other code wrapped while it showed, if it ran.
+	const earlyOutputGuard = takeStartupOutputGuard();
+	if (this.ui.terminal instanceof ProcessTerminal) {
+		this.disposeTerminalOutputGuard = guardInteractiveTerminalOutput(this.ui, earlyOutputGuard);
+	} else {
+		earlyOutputGuard?.remove();
+		this.disposeTerminalOutputGuard = undefined;
+	}
 	this.ui.start();
 	if (earlyEditor) {
 		this.defaultEditor.restoreDraft(earlyEditor.draft);

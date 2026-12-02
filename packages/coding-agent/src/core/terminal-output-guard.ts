@@ -171,6 +171,14 @@ function chunkText(chunk: unknown, encoding: unknown): string {
 	return String(chunk);
 }
 
+/** A terminal output guard installed before it knows what owns the terminal. */
+export interface PendingTerminalOutputGuard {
+	/** Keep output off the terminal as `options` say from now on. Returns what removes the guard. */
+	start(options: TerminalOutputGuardOptions): () => void;
+	/** Remove the guard; a wrapper something else replaced since stays, passing output on. */
+	remove(): void;
+}
+
 /**
  * While the interactive renderer owns the terminal, send what other code writes there (console calls, standard output
  * that is not the renderer's own, standard error, and what worker threads print through them) to `record` instead, so
@@ -179,11 +187,21 @@ function chunkText(chunk: unknown, encoding: unknown): string {
  * what removes the guard; a wrapper something else replaced since stays, passing output on.
  */
 export function installTerminalOutputGuard(options: TerminalOutputGuardOptions): () => void {
+	return installPendingTerminalOutputGuard().start(options);
+}
+
+/**
+ * Install a terminal output guard that keeps nothing until it is started, as {@link installTerminalOutputGuard} does
+ * once started. Installed before other code wraps the console and the streams, such as before the early editor draws,
+ * it stays beneath their wrappers: they keep their place, and see output before the guard keeps it off the terminal.
+ */
+export function installPendingTerminalOutputGuard(): PendingTerminalOutputGuard {
+	let options: TerminalOutputGuardOptions | undefined;
 	let removed = false;
 	let recording = false;
-	const isTerminal = options.isTerminal ?? ((stream: TerminalStream) => process[stream].isTTY === true);
+	let panics = () => {};
 	const keep = (source: TerminalOutputSource, text: string): void => {
-		if (recording) return;
+		if (recording || options === undefined) return;
 		recording = true;
 		try {
 			options.record(source, text);
@@ -193,7 +211,11 @@ export function installTerminalOutputGuard(options: TerminalOutputGuardOptions):
 			recording = false;
 		}
 	};
-	const guarding = (stream: TerminalStream) => !removed && options.ownsTerminal() && isTerminal(stream);
+	const guarding = (stream: TerminalStream) =>
+		!removed &&
+		options !== undefined &&
+		options.ownsTerminal() &&
+		(options.isTerminal ?? ((name: TerminalStream) => process[name].isTTY === true))(stream);
 
 	// One console keeps the state of counters, timers and groups and formats what depends on it; calls kept off the
 	// terminal that depend on nothing but the open groups' indentation are formatted bounded.
@@ -251,18 +273,27 @@ export function installTerminalOutputGuard(options: TerminalOutputGuardOptions):
 		return { target, original, wrapper };
 	};
 	const streams = [
-		wrapStream("stdout", () => options.isRendererOutput() || terminalControlWrites > 0),
+		wrapStream("stdout", () => options?.isRendererOutput() === true || terminalControlWrites > 0),
 		wrapStream("stderr", () => false),
 	];
-	const panics = followOwnershipWithPanics(options, (message) => keep("panic", message));
 
-	return () => {
+	const remove = () => {
 		if (removed) return;
 		removed = true;
 		panics();
 		for (const { method, original, wrapper } of consoles)
 			if (Reflect.get(console, method) === wrapper) Reflect.set(console, method, original);
 		for (const { target, original, wrapper } of streams) if (target.write === wrapper) target.write = original;
+	};
+	return {
+		start: (started) => {
+			if (!removed && options === undefined) {
+				options = started;
+				panics = followOwnershipWithPanics(started, (message) => keep("panic", message));
+			}
+			return remove;
+		},
+		remove,
 	};
 }
 
