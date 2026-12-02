@@ -36,7 +36,13 @@ import { basename, dirname, isAbsolute, join, normalize, parse, posix, relative,
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { memoizeAsync } from "../../utils/memoize-async.js";
-import { fileGenerationOf, learnCreationTime, learnCreationTimeSync, legacyFileGenerationOf } from "./creation-time.js";
+import {
+	creationTimeStays,
+	fileGenerationOf,
+	learnCreationTime,
+	learnCreationTimeSync,
+	legacyFileGenerationOf,
+} from "./creation-time.js";
 import type { SqliteDatabase } from "./database.js";
 import type { StorageInputSelection, StorageSettingsSelection } from "./selection.js";
 
@@ -1646,12 +1652,16 @@ function* ensureOwnerIdSteps(path: string): StorageSteps<string | undefined> {
 }
 
 /**
- * The directory's device, inode and creation time: a rename keeps them, while a copy, or a new directory given a
- * deleted one's inode, does not. Undefined on a file system without inodes, where it cannot tell them apart.
+ * The directory's device and inode, with its creation time where creation times stay put (see `creation-time.ts`): a
+ * rename keeps them, while a copy, or a new directory given a deleted one's inode, does not. Undefined where it cannot
+ * tell those apart: on a file system without inodes, or one that reuses inodes and reports no creation time.
  */
 function* directoryStampSteps(path: string): StorageSteps<string | undefined> {
 	const stat = yield* statIfReachableSteps(path);
-	return stat === undefined || stat.ino === 0n ? undefined : `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+	if (stat === undefined || stat.ino === 0n) return undefined;
+	yield* io("learnCreationTime", dirname(path));
+	// Where creation times stay put, one is needed to tell a copy from a deleted directory whose inode it reuses.
+	return creationTimeStays(stat.dev) && stat.birthtimeNs <= 0n ? undefined : fileGenerationOf(stat);
 }
 
 interface OwnersIndexEntry {
@@ -2035,11 +2045,21 @@ function* resolveStorageOwnerForCallerSteps(
 	context?: OwnerLookupContext,
 ): StorageSteps<{ readonly ownerPath: string | undefined; readonly isSelf?: boolean }> {
 	if (owner.ownerId !== undefined) {
-		// Where the owners index says the owner is, or the caller, whichever has the owner's ID of its own.
+		// Where the owners index says the owner is, or the caller, whichever is an entry of the claim's directory with the
+		// owner's ID of its own. An owner that left the directory, and the original of a copied directory, are not.
 		const indexed = yield* readOwnersIndexEntrySteps(owner.ownerId);
-		if (indexed !== undefined && (yield* hasOwnerIdSteps(indexed.path, owner.ownerId)))
+		if (
+			indexed !== undefined &&
+			(yield* sameDirectorySteps(dirname(indexed.path), claimDirectory)) &&
+			(yield* hasOwnerIdSteps(indexed.path, owner.ownerId))
+		)
 			return { ownerPath: indexed.path };
-		if (context !== undefined && (yield* hasOwnerIdSteps(context.path, owner.ownerId)))
+		if (
+			context !== undefined &&
+			((yield* sameDirectorySteps(dirname(context.path), claimDirectory)) ||
+				(yield* sameDirectorySteps(dirname(yield* canonicalPathSteps(context.path)), claimDirectory))) &&
+			(yield* hasOwnerIdSteps(context.path, owner.ownerId))
+		)
 			return { ownerPath: context.path, isSelf: true };
 	}
 	const path = owner.relativePath === undefined ? owner.path : resolve(claimDirectory, owner.relativePath);
@@ -2150,7 +2170,13 @@ function* replaceClaimFileSteps(
 	try {
 		const replaced = yield* statIfReachableSteps(file);
 		yield* io("writeNewFile", staged, contents, undefined);
-		if (replaced !== undefined) yield* io("chmod", staged, replaced.mode);
+		if (replaced !== undefined) {
+			try {
+				yield* io("chmod", staged, replaced.mode);
+			} catch {
+				// A file system without permission bits, such as FAT or some network shares, has none to keep.
+			}
+		}
 		for (let waitedMs = 0; ; ) {
 			if (onlyIf !== undefined && !(yield* onlyIf())) return "changed";
 			try {

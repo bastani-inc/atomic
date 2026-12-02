@@ -404,3 +404,26 @@ test.skipIf(process.platform === "win32")(
 		assert.equal(statSync(claim).mode & 0o777, 0o644);
 	},
 );
+
+test("a copy of a parent whose owner is still in the original resolves the copy's claim in the copy, not to the original (#6975)", () => {
+	const { parent, parentStore } = parentAdoptedByOwner();
+	const copy = resolve(root, "parent-copy");
+	cpSync(parent, copy, { recursive: true });
+
+	assert.equal(defaultSessionDatabasePath(join(copy, "a1"), {}), join(copy, "workflows", "journal.sqlite"));
+	resetStorageHomeCacheForTests();
+	assert.equal(defaultSessionDatabasePath(join(parent, "a1"), {}), parentStore);
+});
+
+test("an owner that left its parent for another is no longer the owner of the parent it left (#6975)", () => {
+	const { owner, sibling, claim } = parentAdoptedByOwner();
+	const elsewhere = resolve(root, "elsewhere");
+	mkdirSync(elsewhere);
+	renameSync(owner, join(elsewhere, "a1"));
+	// It starts in its new place, so the owners index names it there.
+	defaultSessionDatabasePath(join(elsewhere, "a1"), {});
+	resetStorageHomeCacheForTests();
+
+	assert.equal(defaultSessionDatabasePath(sibling), ownStore(sibling));
+	assert.notEqual((JSON.parse(readFileSync(claim, "utf8")) as { ownerMissing?: object }).ownerMissing, undefined);
+});

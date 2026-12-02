@@ -119,7 +119,7 @@ test(
 			.filter((name) => !name.endsWith(".tmp"))
 			.map((name) => (JSON.parse(readFileSync(join(index, name), "utf8")) as { path: string }).path)
 			.sort();
-		assert.deepEqual(recorded, parents.map((parent) => realpathSync(join(parent, "a2"))).sort());
+		assert.deepEqual(recorded, parents.map((parent) => realpathSync.native(join(parent, "a2"))).sort());
 	},
 	CHILD_PROCESSES_TIMEOUT_MS,
 );
