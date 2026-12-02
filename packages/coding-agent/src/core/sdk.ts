@@ -478,7 +478,7 @@ async function constructAgentSession(
 			acquisition.releaseClaim = await acquireLiveSessionClaim(id, { agentDir });
 		sessionManager = await SessionManager.create(store, cwd, { id });
 	}
-	void prepareSessionMemoryGuideline();
+	const sessionMemoryLookup = prepareSessionMemoryGuideline();
 	setUsageObservationStore(modelRuntime, usageObservationStore(sessionManager.getSessionStore()));
 
 	if (workspace !== undefined && persistInitialState) await recordSessionWorkspace(sessionManager, workspace);
@@ -1097,6 +1097,7 @@ async function constructAgentSession(
 				type: "child_session_usage",
 				usage,
 			});
+		await sessionMemoryLookup;
 		session = new AgentSession({
 			agent,
 			sessionManager,
