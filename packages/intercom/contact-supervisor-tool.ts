@@ -27,7 +27,8 @@ import {
 
 interface ContactSupervisorDeps {
   childOrchestratorMetadata: ChildOrchestratorMetadata | null | (() => ChildOrchestratorMetadata | null);
-  ensureConnected(reason: "tool"): Promise<IntercomClient>;
+  /** #6980: `signal` is the call's cancellation, which ends its wait for the connection at once. */
+  ensureConnected(reason: "tool", signal?: AbortSignal): Promise<IntercomClient>;
   syncPresenceIdentity(sessionId: string): void;
   resolveSessionTarget(activeClient: IntercomClient, nameOrId: string): Promise<string | null>;
 	/** Atomically reserves one correlation-keyed reply waiter from the shared capacity. */
@@ -150,8 +151,11 @@ export function registerContactSupervisorTool(atomic: ExtensionAPI, deps: Contac
 		try {
 			// A refused supervisor authorization is offered again first: its supervisor may be back since.
 			if (metadata.supervisorRefusal !== undefined) await deps.retrySupervisorAuthorization?.().catch(() => undefined);
-			connectedClient = await ensureConnected("tool");
+			connectedClient = await ensureConnected("tool", signal);
 		} catch (error) {
+			if (signal?.aborted) {
+				return { content: [{ type: "text", text: "Cancelled" }], isError: true, details: { error: true } };
+			}
 			return {
 				content: [{ type: "text", text: `Intercom not connected: ${getErrorMessage(error)}` }],
 				isError: true,

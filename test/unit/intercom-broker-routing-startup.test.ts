@@ -68,6 +68,7 @@ interface Loaded {
 	readonly intercomHeavy: typeof import("../../packages/intercom/index-heavy.js").default;
 	readonly spawnBrokerIfNeeded: typeof import("../../packages/intercom/broker/spawn.js").spawnBrokerIfNeeded;
 	readonly IntercomBrokerTimeoutError: typeof import("../../packages/intercom/recoverable-disconnect.js").IntercomBrokerTimeoutError;
+	readonly IntercomClientPrototype: typeof import("../../packages/intercom/broker/client.js").IntercomClient.prototype;
 }
 
 /** A session a test started: ended after the test, then checked to stay quiet once its broker has closed. */
@@ -102,6 +103,7 @@ beforeEach(async () => {
 		intercomHeavy: heavy.default,
 		spawnBrokerIfNeeded: spawn.spawnBrokerIfNeeded,
 		IntercomBrokerTimeoutError: disconnects.IntercomBrokerTimeoutError,
+		IntercomClientPrototype: client.IntercomClient.prototype,
 	};
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 });
@@ -207,9 +209,19 @@ async function startFakeBroker(behaviour: Partial<Record<Answered, Behaviour>> =
 	return broker;
 }
 
+interface ToolResult {
+	readonly isError?: boolean;
+	readonly content: ReadonlyArray<{ readonly type: string; readonly text?: string }>;
+}
+
 interface Session {
-	/** A subagent launch: it asks the session to authorize the child, which connects the session first. */
-	launchSubagent(childName: string): () => Outcome;
+	/**
+	 * A subagent launch: it asks the session to authorize the child, which connects the session first. `signal` is the
+	 * launch's own cancellation (Esc).
+	 */
+	launchSubagent(childName: string, signal?: AbortSignal): () => Outcome;
+	/** Runs the session's `intercom` tool as a model call would, with the call's cancellation. */
+	runIntercomTool(params: Record<string, JsonWireValue>, signal: AbortSignal): () => Outcome;
 	/** The session ends: its runtime is cleaned up, as on `session_shutdown`. */
 	end(): Promise<void>;
 	/** The session begins to quit or reload: its lifetime signal aborts before its shutdown handlers run. */
@@ -220,11 +232,14 @@ interface Session {
 async function startSession(): Promise<Session> {
 	const handlers = new Map<string, Array<(event: never, ctx: ExtensionContext) => unknown>>();
 	const events = createEventBus();
+	const tools = new Map<string, { execute(...args: unknown[]): Promise<ToolResult> }>();
 	const pi = {
 		on(name: string, handler: (event: never, ctx: ExtensionContext) => unknown) {
 			handlers.set(name, [...(handlers.get(name) ?? []), handler]);
 		},
-		registerTool() {},
+		registerTool(tool: { name: string; execute(...args: unknown[]): Promise<ToolResult> }) {
+			tools.set(tool.name, tool);
+		},
 		registerCommand() {},
 		registerShortcut() {},
 		registerMessageRenderer() {},
@@ -266,11 +281,18 @@ async function startSession(): Promise<Session> {
 			assert.equal(connectAttempts, attemptsAtEnd, "an ended session started another connect");
 		},
 	});
+	const follow = (work: Promise<unknown>): (() => Outcome) => {
+		const outcome = track(work);
+		launches.push(outcome);
+		return outcome;
+	};
 	return {
-		launchSubagent: (childName) => {
-			const launch = track(requestSupervisorAuthorization(events, childName));
-			launches.push(launch);
-			return launch;
+		launchSubagent: (childName, signal) =>
+			follow(requestSupervisorAuthorization(events, childName, undefined, signal)),
+		runIntercomTool: (params, signal) => {
+			const tool = tools.get("intercom");
+			assert.ok(tool, "the intercom tool is registered");
+			return follow(tool.execute("call-6980", params, signal, undefined, ctx));
 		},
 		end,
 		quitBegins: () => lifetime.abort(),
@@ -494,3 +516,38 @@ test.each(CONNECT_PHASES.flatMap((phase) => SESSION_ENDINGS.map((ending) => ({ p
 		await untilTrue(() => broker.openConnections() === 0, "a connection outlived the session");
 	},
 );
+
+test("Esc during a subagent launch ends its wait for the broker at once, and the launch asks for no authorization (#6980)", async () => {
+	const broker = await startFakeBroker({ broker_status: "hold" });
+	const session = await startSession();
+	const esc = new AbortController();
+	const authorizations = vi.mocked(loaded.IntercomClientPrototype.authorizeSupervisorChild);
+
+	const launch = session.launchSubagent("worker", esc.signal);
+	await broker.requested("broker_status");
+	const pressed = new Error("Esc");
+	esc.abort(pressed);
+
+	assert.equal(failure(await settledByRealIo(launch)), pressed);
+	// The session's own connect goes on, and registers once the broker answers; the launch's child is never authorized.
+	broker.answer("broker_status");
+	await broker.requested("register");
+	await realTurn();
+	assert.equal(authorizations.mock.calls.length, 0);
+});
+
+test("Esc during an intercom tool call that waits for the broker ends the call at once as cancelled (#6980)", async () => {
+	const broker = await startFakeBroker({ broker_status: "hold" });
+	const session = await startSession();
+	const esc = new AbortController();
+
+	const call = session.runIntercomTool({ action: "status" }, esc.signal);
+	await broker.requested("broker_status");
+	esc.abort();
+
+	const outcome = await settledByRealIo(call);
+	assert.ok(outcome.settled && "value" in outcome, JSON.stringify(outcome));
+	const result = outcome.value as ToolResult;
+	assert.equal(result.isError, true);
+	assert.deepEqual(result.content, [{ type: "text", text: "Cancelled" }]);
+});

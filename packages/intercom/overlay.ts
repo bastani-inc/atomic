@@ -10,7 +10,8 @@ interface OverlayDeps {
   runtimeGeneration(): number;
   getLiveContext(ctx?: ExtensionContext | null, generation?: number): ExtensionContext | null;
   notifyIfLive(ctx: ExtensionContext, message: string, level: "info" | "warning" | "error", generation?: number): void;
-  ensureConnected(reason: "overlay"): Promise<IntercomClient>;
+  /** #6980: `signal` (the session's lifetime) ends the overlay's wait for the connection at once. */
+  ensureConnected(reason: "overlay", signal?: AbortSignal): Promise<IntercomClient>;
   syncPresenceIdentity(sessionId: string): void;
 }
 
@@ -22,7 +23,7 @@ export function registerIntercomOverlay(atomic: ExtensionAPI, deps: OverlayDeps)
 
     let overlayClient: IntercomClient;
     try {
-      overlayClient = await deps.ensureConnected("overlay");
+      overlayClient = await deps.ensureConnected("overlay", ctx.sessionSignal);
     } catch (error) {
       deps.notifyIfLive(ctx, `Intercom unavailable: ${getErrorMessage(error)}`, "error", overlayGeneration);
       return;
@@ -60,7 +61,7 @@ export function registerIntercomOverlay(atomic: ExtensionAPI, deps: OverlayDeps)
     if (!selectedSession || !deps.getLiveContext(ctx, overlayGeneration)) return;
 
     try {
-      overlayClient = await deps.ensureConnected("overlay");
+      overlayClient = await deps.ensureConnected("overlay", ctx.sessionSignal);
     } catch (error) {
       deps.notifyIfLive(ctx, `Intercom unavailable: ${getErrorMessage(error)}`, "error", overlayGeneration);
       return;

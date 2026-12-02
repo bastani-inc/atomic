@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { visibleWidth } from "@bastani/atomic-tui";
-import { afterEach, test } from "vitest";
+import { afterEach, test, vi } from "vitest";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
 import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
 import type { ModelParallelResponse } from "../../packages/coding-agent/src/core/tasks/contracts.js";
@@ -43,8 +43,11 @@ const agent: AgentConfig = {
 	filePath: "/tmp/echo.md",
 };
 
-/** A parallel executor whose supervisor authorization fails for the children `failing` names (1-based). */
-function harness(options: { host: boolean; failing: ReadonlySet<number> }) {
+/**
+ * A parallel executor whose supervisor authorization fails for the children `failing` names (1-based). With
+ * `pendingAuthorization`, no authorization settles until the launch's signal aborts, as the Intercom extension ends it.
+ */
+function harness(options: { host: boolean; failing: ReadonlySet<number>; pendingAuthorization?: boolean }) {
 	const cwd = mkdtempSync(join(tmpdir(), "atomic-parallel-partial-"));
 	const parentManager = SessionManager.inMemory(cwd);
 	const ready = parentManager.appendMessage({ role: "user", content: "parent", timestamp: Date.now() });
@@ -76,13 +79,22 @@ function harness(options: { host: boolean; failing: ReadonlySet<number> }) {
 		...(options.host ? { getAgentTaskHost: () => host } : {}),
 	} as unknown as ExtensionContext;
 	const authorizations: string[] = [];
+	const authorizationSignals: Array<AbortSignal | undefined> = [];
 	const executor = createSubagentExecutor({
 		pi: {
 			events: {
 				on: () => () => {},
-				emit(channel: string, payload: { childName: string; completion?: Promise<unknown> }) {
+				emit(channel: string, payload: { childName: string; signal?: AbortSignal; completion?: Promise<unknown> }) {
 					if (channel !== SUBAGENT_SUPERVISOR_AUTHORIZATION_EVENT) return;
 					authorizations.push(payload.childName);
+					authorizationSignals.push(payload.signal);
+					const signal = payload.signal;
+					if (options.pendingAuthorization && signal !== undefined) {
+						payload.completion = new Promise((_resolve, reject) =>
+							signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
+						);
+						return;
+					}
 					const ordinal = Number(payload.childName.split("-").at(-1));
 					payload.completion = options.failing.has(ordinal)
 						? Promise.reject(new Error(AUTH_TIMEOUT))
@@ -121,9 +133,13 @@ function harness(options: { host: boolean; failing: ReadonlySet<number> }) {
 		host,
 		started,
 		authorizations,
+		authorizationSignals,
 		params,
-		call: (): Promise<SubagentToolResult> =>
-			ready.then(() => executor.execute("call-4697", params, new AbortController().signal, undefined, ctx)),
+		call: (
+			signal: AbortSignal = new AbortController().signal,
+			callParams: SubagentParamsLike = params,
+		): Promise<SubagentToolResult> =>
+			ready.then(() => executor.execute("call-4697", callParams, signal, undefined, ctx)),
 	};
 }
 
@@ -268,3 +284,27 @@ test("without a task host the partial and all-failed cards render per-child bloc
 		assert.equal((rendered.match(/● Agent\(echo · T\d\)/g) ?? []).length, failing.size === 5 ? 0 : 4);
 	}
 });
+
+test.each([
+	{ mode: "parallel", children: 3, params: { tasks: [1, 2, 3].map((n) => ({ agent: "echo", task: `T${n}` })) } },
+	{ mode: "single", children: 1, params: { agent: "echo", task: "T1" } },
+])(
+	"Esc while a $mode launch waits for its supervisor authorization ends the call, and every request carries the call's signal (#6980)",
+	async ({ children, params }) => {
+		const h = harness({ host: true, failing: new Set(), pendingAuthorization: true });
+		const esc = new AbortController();
+		let result: SubagentToolResult | undefined;
+		void h.call(esc.signal, params as SubagentParamsLike).then((settled) => {
+			result = settled;
+		});
+		await vi.waitFor(() => assert.equal(h.authorizations.length, children));
+		esc.abort(new Error("Esc"));
+
+		// Ended by the abort alone: before #6980 the launch kept waiting on an authorization that never settled.
+		await vi.waitFor(() => assert.ok(result));
+		assert.equal(result?.isError, true);
+		assert.equal(result && text(result), "Esc");
+		assert.ok(h.authorizationSignals.every((signal) => signal === esc.signal));
+		assert.deepEqual(h.started, []);
+	},
+);
