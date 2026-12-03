@@ -1,18 +1,8 @@
-/**
- * Decodes the CLIXML that PowerShell writes for its error-side streams in the output of a `powershell` tool task.
- *
- * Under `-EncodedCommand`, non-interactive and with stderr on a pipe, PowerShell's console host serializes each error,
- * warning, verbose, debug, information and progress record to stderr: it writes a `#< CLIXML` line when it first
- * serializes one, and the `<Objs>` document body when it flushes, normally at exit. The task supervisor merges stdout
- * and stderr into one stream, so the command's stdout usually arrives between the marker and the body.
- */
-
 const MARKER = Buffer.from("#< CLIXML\r\n");
 const BODY_START = Buffer.from("<Objs ");
 const BODY_END = Buffer.from("</Objs>");
 const CR = 0x0d;
 const LF = 0x0a;
-/** The longest document body held while waiting for its end; a longer one passes through as it arrived. */
 const MAX_BODY_BYTES = 1024 * 1024;
 
 const OPEN_TAG = /^<Objs Version="[0-9.]+" xmlns="http:\/\/schemas\.microsoft\.com\/powershell\/2004\/04">/;
@@ -27,7 +17,6 @@ const NAMED_ENTITIES = new Map([
 	["quot", '"'],
 	["apos", "'"],
 ]);
-/** How the console host prints each stream's record when it writes text instead. */
 const LINE_PREFIXES = new Map([
 	["warning", "WARNING: "],
 	["verbose", "VERBOSE: "],
@@ -49,13 +38,11 @@ function decodeString(raw: string): string | undefined {
 		}
 		return String.fromCodePoint(codePoint);
 	});
-	// PowerShell writes each control character, surrogate and `_x` as the UTF-16 unit `_xHHHH_`.
 	return valid
 		? text.replace(/_x([0-9A-Fa-f]{4})_/g, (_match, unit: string) => String.fromCharCode(Number.parseInt(unit, 16)))
 		: undefined;
 }
 
-/** The index just past the `</Obj>` that closes the `<Obj` at `start`. */
 function endOfObject(body: string, start: number): number | undefined {
 	let depth = 0;
 	OBJ_TAG.lastIndex = start;
@@ -67,10 +54,6 @@ function endOfObject(body: string, start: number): number | undefined {
 	return undefined;
 }
 
-/**
- * The text the console host would have printed for a document body, or `undefined` when the body is not one this
- * decoder knows record for record.
- */
 function decodeBody(body: string): string | undefined {
 	const open = OPEN_TAG.exec(body);
 	if (!open) return undefined;
@@ -83,7 +66,6 @@ function decodeBody(body: string): string | undefined {
 			const value = decodeString(record[2] ?? "");
 			const prefix = LINE_PREFIXES.get(record[1]);
 			if (value === undefined) return undefined;
-			// The host serializes an error line with its line break and other records without one.
 			if (record[1] === "Error") text += value;
 			else if (prefix !== undefined) text += `${prefix}${value}\r\n`;
 			else return undefined;
@@ -98,7 +80,6 @@ function decodeBody(body: string): string | undefined {
 	return text;
 }
 
-/** How many bytes at the end of `data` begin `token`, so a token split across chunks is not missed. */
 function partialTokenLength(data: Buffer, token: Buffer): number {
 	for (let length = Math.min(token.length - 1, data.length); length > 0; length--) {
 		if (data.subarray(data.length - length).equals(token.subarray(0, length))) return length;
@@ -107,22 +88,13 @@ function partialTokenLength(data: Buffer, token: Buffer): number {
 }
 
 export interface PowerShellClixmlDecoder {
-	/** The bytes ready to show after `chunk`. Bytes that may still belong to a document stay buffered. */
 	push(chunk: Buffer): Buffer;
-	/** Everything still buffered, as it arrived, and the decoder starts over. */
 	flush(): Buffer;
 }
 
-/**
- * A streaming decoder for one task's merged output. Each document becomes the lines the console would show for its
- * errors, warnings, verbose and debug records, in order, where its body was; progress and information records are
- * dropped, as the console shows neither. Text outside documents passes through untouched. A document that does not
- * decode, or whose body passes 1 MiB, is emitted as it arrived, with its `#< CLIXML` marker just before its body.
- */
 export function createPowerShellClixmlDecoder(): PowerShellClixmlDecoder {
 	let state: "text" | "marked" | "body" = "text";
 	let pending: Buffer = Buffer.alloc(0);
-	// How far into a buffered body `</Objs>` is already known to be absent.
 	let searched = 0;
 	return {
 		push(chunk) {

@@ -477,7 +477,6 @@ test("silences progress records before anything else runs, for powershell.exe an
 		const [firstLine, secondLine] = Buffer.from(ptyCalls[0].command, "base64").toString("utf16le").split("\n");
 		scripts.push([fileName, firstLine.split("; ")[0], secondLine]);
 	}
-	// The command stays on line 2, so error positions name the same lines as before.
 	expect(scripts).toEqual([
 		["powershell.exe", "$ProgressPreference = 'SilentlyContinue'", "Invoke-WebRequest https://example.com"],
 		["pwsh.exe", "$ProgressPreference = 'SilentlyContinue'", "Invoke-WebRequest https://example.com"],

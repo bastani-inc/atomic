@@ -10,12 +10,7 @@ function decode(chunks: Buffer[]): string {
 	return Buffer.concat([...chunks.map((chunk) => decoder.push(chunk)), decoder.flush()]).toString("utf8");
 }
 
-// Captured from Windows PowerShell 5.1.26100 on Windows 11 Pro: `powershell.exe -NoProfile -NonInteractive
-// -ExecutionPolicy Bypass -EncodedCommand <script>` with stdout and stderr redirected to one file, which is how the
-// task supervisor merges them. The host writes `#< CLIXML` when it first serializes a record, the command's stdout
-// keeps flowing, and the document body follows when the host exits. The progress samples ran without the progress
-// preference the tool now sets. User and computer names are replaced.
-const corpus: Array<{ name: string; raw: string; decoded: string }> = [
+const windowsPowerShell51Captures: Array<{ name: string; raw: string; decoded: string }> = [
 	{
 		name: "Write-Error",
 		raw: `#< CLIXML\r\n${OBJS}<S S="Error">$ProgressPreference = 'SilentlyContinue'; try { _x000D__x000A_</S><S S="Error">[Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}_x000D__x000A_</S><S S="Error">Write-Error 'boom'_x000D__x000A_</S><S S="Error">;_x000D__x000A_</S><S S="Error">if ($?) { exit 0 }_x000D__x000A_</S><S S="Error">if (($LASTEXITCODE -eq 0) -and ("$($Error[0].FullyQualifiedErrorId)" -like _x000D__x000A_</S><S S="Error">"NativeCommandError*")) { exit 0 }_x000D__x000A_</S><S S="Error">exit 1 : boom_x000D__x000A_</S><S S="Error">    + CategoryInfo          : NotSpecified: (:) [Write-Error], WriteErrorException_x000D__x000A_</S><S S="Error">    + FullyQualifiedErrorId : Microsoft.PowerShell.Commands.WriteErrorException_x000D__x000A_</S><S S="Error"> _x000D__x000A_</S></Objs>`,
@@ -108,13 +103,13 @@ const corpus: Array<{ name: string; raw: string; decoded: string }> = [
 
 test("decodes captured Windows PowerShell 5.1 CLIXML into the text the console shows (#7007)", () => {
 	assert.deepEqual(
-		corpus.map(({ name, raw }) => [name, decode([Buffer.from(raw, "utf8")])]),
-		corpus.map(({ name, decoded }) => [name, decoded]),
+		windowsPowerShell51Captures.map(({ name, raw }) => [name, decode([Buffer.from(raw, "utf8")])]),
+		windowsPowerShell51Captures.map(({ name, decoded }) => [name, decoded]),
 	);
 });
 
 test("decodes the same at every chunk split point as from the whole stream (#7007)", () => {
-	for (const { name, raw } of corpus) {
+	for (const { name, raw } of windowsPowerShell51Captures) {
 		const bytes = Buffer.from(raw, "utf8");
 		const whole = decode([bytes]);
 		for (let split = 0; split <= bytes.length; split++) {

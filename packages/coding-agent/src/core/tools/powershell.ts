@@ -33,9 +33,6 @@ const POWERSHELL_PRESENTATION: ShellToolPresentation = {
 
 const preparePowerShellInput = createShellInputPreparer("powershell");
 
-// Under -EncodedCommand with stderr on a pipe, PowerShell writes each progress record (module auto-loading's
-// "Preparing modules for first use.", Invoke-WebRequest's download) to stderr as a "#< CLIXML" document. The
-// command stays on line 2, where error positions have always counted it.
 const SCRIPT_PREFIX =
 	"$ProgressPreference = 'SilentlyContinue'; try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n";
 const WINDOWS_POWERSHELL_EXIT_SUFFIX =
@@ -80,7 +77,6 @@ export function createLocalPowerShellOperations(binding?: {
 					taskOwner: binding?.taskOwner,
 				};
 				if (!binding?.taskOwner) return executeNativePty(encoded, cwd, execution);
-				// The supervisor merges stdout with stderr, where PowerShell writes its errors and warnings as CLIXML.
 				const decoder = createPowerShellClixmlDecoder();
 				const emit = (data: Buffer) => {
 					if (data.length) options.onData(data);
