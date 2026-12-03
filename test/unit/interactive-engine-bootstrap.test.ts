@@ -281,6 +281,33 @@ test("the CLI consumes a hostile --internal-engine-bootstrap path without touchi
 	assert.deepEqual(readdirSync(victim), ["important.txt"]);
 });
 
+test("the RPC entry reads the bootstrap record its RPC client appends (#7001)", () => {
+	const root = mkdtempSync(join(tmpdir(), "atomic-bootstrap-rpc-entry-"));
+	const handle = writeInteractiveEngineBootstrap({ hostPid: process.pid, guardFile: join(root, "guard") });
+	try {
+		const result = spawnSyncCollect(
+			[
+				bunExecutable(),
+				join(moduleDir(import.meta.url), "..", "..", "packages", "coding-agent", "src", "rpc-entry.ts"),
+				"--version",
+				INTERACTIVE_ENGINE_BOOTSTRAP_FLAG,
+				handle.path,
+			],
+			{
+				cwd: root,
+				env: { ...process.env, ATOMIC_CODING_AGENT_DIR: join(root, "agent") },
+				stdout: "pipe",
+				stderr: "pipe",
+			},
+		);
+		assert.equal(result.exitCode, 0, result.stderr.toString());
+		assert.equal(existsSync(handle.path), false, "the RPC entry left its host's record unread");
+	} finally {
+		removeOwnedInteractiveEngineBootstrap(handle);
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("a failed publication leaves no temporary file, no directory, and no secret", async () => {
 	// Scope the observed temp root: under vitest other test files run in
 	// parallel and create their own atomic-engine-bootstrap-* directories in the

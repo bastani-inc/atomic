@@ -15,7 +15,7 @@ describe("rpc-entry env marker and forced RPC mode", () => {
 		// `--` would demote it to literal message text). Caller --mode flags can
 		// only appear before the terminator, so last-option-wins is preserved.
 		expect(RPC_ENTRY_SOURCE).toMatch(
-			/main\(\s*insertForcedOptionsBeforeTerminator\(\s*process\.argv\.slice\(2\),\s*\["--mode",\s*"rpc"\]\s*\)\s*\)/,
+			/main\(\[\s*\.\.\.insertForcedOptionsBeforeTerminator\(\s*args,\s*\["--mode",\s*"rpc"\]\s*\),\s*\.\.\.bootstrap\s*\]\)/,
 		);
 		expect(RPC_ENTRY_SOURCE).toContain('import { insertForcedOptionsBeforeTerminator } from "./cli/args.ts";');
 	});
