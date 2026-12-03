@@ -15,7 +15,7 @@ import { ModelRuntime } from "../../core/model-runtime.js";
 import { ProjectTrustStore } from "../../core/trust-manager.ts";
 import { openBrowser } from "../../utils/open-browser.ts";
 import { questionTerminal } from "../../utils/terminal-question.js";
-import { terminalDisplayText, terminalSafeJson } from "../../utils/terminal-text.js";
+import { terminalDisplayText, terminalSafeJson } from "../../utils/terminal-text.ts";
 import {
 	collectDeclaredDisplaySecrets,
 	redactAuthorizationUrlForDisplay,

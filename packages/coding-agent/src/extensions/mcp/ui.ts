@@ -22,7 +22,7 @@ import { DynamicBorder } from "../../modes/interactive/components/dynamic-border
 import { keyHint } from "../../modes/interactive/components/keybinding-hints.js";
 import { FramedSelector, type SelectorItem } from "../../modes/interactive/components/selector.ts";
 import type { Theme } from "../../modes/interactive/theme/theme.js";
-import { terminalDisplayText } from "../../utils/terminal-text.js";
+import { terminalDisplayText } from "../../utils/terminal-text.ts";
 import { redactAuthorizationUrlForDisplay, redactOAuthErrorText } from "./client/oauth/redact.js";
 
 export interface McpMenu {
