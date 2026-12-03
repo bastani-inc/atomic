@@ -19,6 +19,7 @@ import {
 	providerKnownCooldownMs,
 	providerLimitScope,
 	providerRequestGate,
+	providerServerCooldownMs,
 	recordProviderRateLimit,
 	recordProviderRetryHint,
 	recordProviderServerRetryHint,
@@ -57,36 +58,57 @@ interface StreamAdmissionState {
 	observedServerCooldown?: boolean;
 	/** The limit the observed 429/402 response was recorded against. */
 	observedScope?: ProviderLimitScope;
-	refused?: boolean;
+	refusal?: ProviderCooldownRefusal;
 }
 
 const streamAdmission = asyncScope<StreamAdmissionState>();
 const admittedFetches = new WeakMap<typeof fetch, Map<string, { account?: string; fetch: typeof fetch }>>();
 
-function refusedWaitMs(
+export class ProviderCooldownRefusal extends Error {
+	readonly status: 429 | 503;
+	readonly reason: string;
+	readonly retryAfterMs: number;
+
+	constructor(retryAfterMs: number, serverError: boolean, retryCapMs: number) {
+		const seconds = Math.ceil(retryAfterMs / 1000);
+		const cap = retryCapMs % 1000 === 0 ? `${retryCapMs / 1000}s` : `${retryCapMs}ms`;
+		const reason = serverError
+			? `An earlier server error asked to wait ${seconds}s more, longer than the configured ${cap} retry limit. Switch models or try again later.`
+			: `Rate limited: an earlier response asked to wait ${seconds}s more.`;
+		super(`${serverError ? "503 Service Unavailable" : "429 Too Many Requests"}: ${reason}`);
+		this.name = "ProviderCooldownRefusal";
+		this.status = serverError ? 503 : 429;
+		this.reason = reason;
+		this.retryAfterMs = retryAfterMs;
+	}
+
+	response(): Response {
+		const error =
+			this.status === 503
+				? { type: "api_error", message: this.reason }
+				: { type: "rate_limit_error", message: this.reason };
+		return Response.json(
+			{ type: "error", error },
+			{ status: this.status, headers: { "retry-after-ms": String(this.retryAfterMs) } },
+		);
+	}
+}
+
+function cooldownRefusal(
 	provider: string,
 	model: string,
 	account: string | undefined,
 	retryCapMs: number,
-): number | undefined {
+): ProviderCooldownRefusal | undefined {
 	if (!(retryCapMs > 0)) return undefined;
-	const wait = providerKnownCooldownMs(provider, model, Date.now(), account ?? null);
-	return wait > retryCapMs ? wait : undefined;
-}
-
-function refusalReason(waitMs: number): string {
-	return `Rate limited: an earlier response asked to wait ${Math.ceil(waitMs / 1000)}s more.`;
-}
-
-export class ProviderCooldownRefusal extends Error {
-	readonly status = 429;
-	readonly retryAfterMs: number;
-
-	constructor(retryAfterMs: number) {
-		super(`429 Too Many Requests: ${refusalReason(retryAfterMs)}`);
-		this.name = "ProviderCooldownRefusal";
-		this.retryAfterMs = retryAfterMs;
-	}
+	const now = Date.now();
+	const wait = providerKnownCooldownMs(provider, model, now, account ?? null);
+	if (wait <= retryCapMs) return undefined;
+	return new ProviderCooldownRefusal(
+		wait,
+		providerServerCooldownMs(provider, now, account ?? null) >= wait,
+		retryCapMs,
+	);
 }
 
 function providerFetch(provider: string, model: string, originalFetch: typeof fetch, account?: string): typeof fetch {
@@ -106,18 +128,12 @@ function providerFetch(provider: string, model: string, originalFetch: typeof fe
 			state.observedQuotaExhaustion = false;
 			state.observedServerCooldown = false;
 			state.observedScope = undefined;
-			state.refused = false;
+			state.refusal = undefined;
 		}
-		const refused = refusedWaitMs(provider, model, account, state?.retryCapMs ?? DEFAULT_MAX_RETRY_DELAY_MS);
-		if (refused !== undefined) {
-			if (state) {
-				state.observedRateLimit = true;
-				state.refused = true;
-			}
-			return Response.json(
-				{ type: "error", error: { type: "rate_limit_error", message: refusalReason(refused) } },
-				{ status: 429, headers: { "retry-after-ms": String(refused) } },
-			);
+		const refusal = cooldownRefusal(provider, model, account, state?.retryCapMs ?? DEFAULT_MAX_RETRY_DELAY_MS);
+		if (refusal !== undefined) {
+			if (state) state.refusal = refusal;
+			return refusal.response();
 		}
 		const startedAt = performance.now();
 		const response = await originalFetch(input, init);
@@ -187,7 +203,7 @@ async function waitForAdmission(
 	timeoutMs: number = SETTINGS_DEFAULTS.httpIdleTimeoutMs,
 	account?: string,
 	retryCapMs = DEFAULT_MAX_RETRY_DELAY_MS,
-): Promise<number | undefined> {
+): Promise<ProviderCooldownRefusal | undefined> {
 	const controller = new AbortController();
 	const signal = callerSignal ? AbortSignal.any([callerSignal, controller.signal]) : controller.signal;
 	const retryAt = typeof retryDeadline === "number" ? retryDeadline : retryDeadline?.at;
@@ -213,8 +229,8 @@ async function waitForAdmission(
 				await turn;
 				check();
 			}
-			const refused = refusedWaitMs(provider, model, account, retryCapMs);
-			if (refused !== undefined) return refused;
+			const refusal = cooldownRefusal(provider, model, account, retryCapMs);
+			if (refusal !== undefined) return refusal;
 			const delay = tryAdmitProviderRequest(provider, model, account, retryCapMs);
 			if (delay === 0) {
 				const gate = providerRequestGate();
@@ -263,7 +279,7 @@ export async function admitProviderStream(
 			fetch: providerFetch(model.provider, model.id, options.fetch ?? globalThis.fetch, account),
 		};
 	} else {
-		const refused = await waitForAdmission(
+		const refusal = await waitForAdmission(
 			model.provider,
 			model.id,
 			options.signal,
@@ -272,7 +288,7 @@ export async function admitProviderStream(
 			account,
 			state.retryCapMs,
 		);
-		if (refused !== undefined) throw new ProviderCooldownRefusal(refused);
+		if (refusal !== undefined) throw refusal;
 		// Google's SDK accepts fetch but, unlike the OpenAI adapters, is admitted before the stream is opened.
 		if (
 			state.outerRetryDeadline !== undefined &&
@@ -293,10 +309,14 @@ export async function admitProviderStream(
 		},
 		observeFailure(error) {
 			if (account !== undefined) observeFailedProviderAccount(error, account);
+			if (state.refusal) {
+				error.errorMessage = state.refusal.message;
+				error.retryAfterMs = state.refusal.retryAfterMs;
+				return;
+			}
 			if (state.observedRateLimit && error.stopReason === "error" && !isProviderLimitFailure(error)) {
 				error.errorMessage = `429 Too Many Requests: ${error.errorMessage ?? "provider rate limited the request"}`;
 			}
-			if (state.refused) return;
 			if (!isProviderLimitFailure(error)) {
 				if (!state.observedServerCooldown) recordProviderServerRetryHint(model.provider, error, account);
 				return;

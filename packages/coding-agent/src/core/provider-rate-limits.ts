@@ -15,6 +15,7 @@ export interface ProviderRateLimitSnapshot {
 interface ProviderLimit {
 	cooldownUntil: number;
 	sharedCooldownUntil?: number;
+	serverCooldownUntil?: number;
 	modelCooldowns?: Map<string, number>;
 	/** Quota exhaustion: the walk skips this account until then, but requests are not held back. */
 	unavailableUntil: number;
@@ -29,6 +30,7 @@ export interface ProviderLimitScope {
 	readonly key: string;
 	readonly account?: string;
 	readonly origin?: string;
+	readonly cause?: "server-error";
 }
 
 interface ProviderLimitState {
@@ -66,6 +68,11 @@ export interface ProviderRateLimitObservation {
 	 * model. Only requests to that model are refused for it; without an origin it covers every model on the account.
 	 */
 	readonly origin?: string;
+	/**
+	 * `server-error` when a server error's retry advice set the cooldown rather than a rate limit. Requests it refuses
+	 * fail as the provider being unavailable (HTTP 503) instead of as a rate limit (HTTP 429).
+	 */
+	readonly cause?: "server-error";
 	/** `cooldown` holds requests back; `unavailable` (an exhausted quota) makes the fallback walk skip the account. */
 	readonly kind: "cooldown" | "unavailable";
 	readonly untilEpochMs: number;
@@ -227,6 +234,15 @@ export function providerKnownCooldownMs(
 	const until = Math.max(
 		0,
 		...scopedLimits(provider, model, account).map((limit) => knownCooldownUntil(limit, model)),
+	);
+	return Math.max(0, until - now);
+}
+
+/** Time until the longest cooldown that a server error's retry advice set for the provider's account ends. */
+export function providerServerCooldownMs(provider: string, now = Date.now(), account?: string | null): number {
+	const until = Math.max(
+		0,
+		...scopedLimits(provider, undefined, account).map((limit) => limit.serverCooldownUntil ?? 0),
 	);
 	return Math.max(0, until - now);
 }
@@ -430,7 +446,7 @@ export function recordProviderServerRetryHint(
 	if (status === undefined || status < 500 || status >= 600) return false;
 	const hint = providerRetryHint(error).retryAfterMs;
 	if (hint === undefined || hint <= 0) return false;
-	extendLimit({ key: provider, account }, "cooldown", hint);
+	extendLimit({ key: provider, account, cause: "server-error" }, "cooldown", hint);
 	return true;
 }
 
@@ -463,16 +479,23 @@ function raiseLimit(
 	const limit = limitForScope(scope);
 	const field = kind === "unavailable" ? "unavailableUntil" : "cooldownUntil";
 	const attributed = kind === "cooldown" && !scope.key.includes("/");
-	const grew = attributed ? attributeCooldown(limit, scope.origin, until) : until > limit[field];
+	const grew = attributed ? attributeCooldown(limit, scope, until) : until > limit[field];
 	limit[field] = Math.max(limit[field], until);
 	if (!grew) return undefined;
 	const origin = attributed && scope.origin !== undefined ? { origin: scope.origin } : {};
-	return { ...observationScope(scope), ...origin, kind, untilEpochMs: until };
+	const cause = attributed && scope.cause !== undefined ? { cause: scope.cause } : {};
+	return { ...observationScope(scope), ...origin, ...cause, kind, untilEpochMs: until };
 }
 
-function attributeCooldown(limit: ProviderLimit, origin: string | undefined, until: number): boolean {
+function attributeCooldown(limit: ProviderLimit, { origin, cause }: ProviderLimitScope, until: number): boolean {
 	if (limit.cooldownUntil > explainedCooldownUntil(limit)) limit.sharedCooldownUntil = limit.cooldownUntil;
 	const shared = limit.sharedCooldownUntil ?? 0;
+	if (cause === "server-error") {
+		const server = limit.serverCooldownUntil ?? 0;
+		limit.serverCooldownUntil = Math.max(server, until);
+		limit.sharedCooldownUntil = Math.max(shared, until);
+		return until > server;
+	}
 	if (origin === undefined) {
 		if (until <= shared) return false;
 		limit.sharedCooldownUntil = until;
@@ -495,11 +518,13 @@ export function applyProviderRateLimitObservation(observation: ProviderRateLimit
 	if (!provider || provider.includes("/") || (kind !== "cooldown" && kind !== "unavailable")) return false;
 	if (account !== undefined && !/^[a-f0-9]{64}$/.test(account)) return false;
 	if (!Number.isFinite(untilEpochMs) || untilEpochMs <= Date.now()) return false;
+	const accountWide = model === undefined && kind === "cooldown";
+	const cause = accountWide && observation.cause === "server-error" ? { cause: observation.cause } : {};
 	const origin =
-		model === undefined && kind === "cooldown" && typeof observation.origin === "string" && observation.origin
+		accountWide && cause.cause === undefined && typeof observation.origin === "string" && observation.origin
 			? { origin: observation.origin }
 			: {};
-	const scope = { key: model === undefined ? provider : modelLimitKey(provider, model), account, ...origin };
+	const scope = { key: model === undefined ? provider : modelLimitKey(provider, model), account, ...origin, ...cause };
 	return raiseLimit(scope, kind, Math.ceil(untilEpochMs)) !== undefined;
 }
 
@@ -510,21 +535,17 @@ export function providerRateLimitObservations(): ProviderRateLimitObservation[] 
 	const collect = (scope: ProviderLimitScope, limit: ProviderLimit) => {
 		if (limit.cooldownUntil <= now && limit.unavailableUntil <= now) return;
 		const fields = observationScope(scope);
-		const cooldown = (untilEpochMs: number, origin?: string) => {
-			if (untilEpochMs > now)
-				observations.push({
-					...fields,
-					...(origin === undefined ? {} : { origin }),
-					kind: "cooldown",
-					untilEpochMs,
-				});
+		const cooldown = (untilEpochMs: number, attribution: Pick<ProviderRateLimitObservation, "origin" | "cause">) => {
+			if (untilEpochMs > now) observations.push({ ...fields, ...attribution, kind: "cooldown", untilEpochMs });
 		};
-		if (limit.modelCooldowns === undefined || limit.cooldownUntil > explainedCooldownUntil(limit))
-			cooldown(limit.cooldownUntil);
-		else {
+		const server = limit.serverCooldownUntil ?? 0;
+		cooldown(server, { cause: "server-error" });
+		if (limit.modelCooldowns === undefined || limit.cooldownUntil > explainedCooldownUntil(limit)) {
+			if (limit.cooldownUntil > server) cooldown(limit.cooldownUntil, {});
+		} else {
 			const shared = limit.sharedCooldownUntil ?? 0;
-			cooldown(shared);
-			for (const [origin, until] of limit.modelCooldowns) if (until > shared) cooldown(until, origin);
+			if (shared > server) cooldown(shared, {});
+			for (const [origin, until] of limit.modelCooldowns) if (until > shared) cooldown(until, { origin });
 		}
 		if (limit.unavailableUntil > now)
 			observations.push({ ...fields, kind: "unavailable", untilEpochMs: limit.unavailableUntil });

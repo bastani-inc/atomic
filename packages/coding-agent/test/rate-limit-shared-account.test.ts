@@ -9,6 +9,7 @@ import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.ts
 import { removeTempRootReleasingBroker } from "../../../test/helpers/detached-broker.ts";
 import type { AgentSessionEvent } from "../src/core/agent-session.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
+import { normalizeModelFailureSignal } from "../src/core/model-fallback-failures.js";
 import { ModelRuntime } from "../src/core/model-runtime.js";
 import { providerAccount } from "../src/core/provider-account.js";
 import { applyProviderRateLimitObservation } from "../src/core/provider-rate-limits.js";
@@ -58,7 +59,13 @@ function reply(response: ServerResponse, model: string): void {
 	response.end(frames.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
 }
 
-async function sharedAccount() {
+const rateLimited = {
+	status: 429,
+	retryAfter: "11981",
+	error: { type: "rate_limit_error", message: "This request would exceed your account's rate limit." },
+};
+
+async function sharedAccount(failure: { status: number; retryAfter: string; error: object } = rateLimited) {
 	const requests: string[] = [];
 	const provider = `shared-${crypto.randomUUID().slice(0, 8)}`;
 	const backup = `backup-${crypto.randomUUID().slice(0, 8)}`;
@@ -70,13 +77,8 @@ async function sharedAccount() {
 			const { model } = JSON.parse(Buffer.concat(body).toString()) as { model: string };
 			requests.push(`${account}/${model}`);
 			if (model !== pinnedId) return reply(response, model);
-			response.writeHead(429, { "content-type": "application/json", "retry-after": "11981" });
-			response.end(
-				JSON.stringify({
-					type: "error",
-					error: { type: "rate_limit_error", message: "This request would exceed your account's rate limit." },
-				}),
-			);
+			response.writeHead(failure.status, { "content-type": "application/json", "retry-after": failure.retryAfter });
+			response.end(JSON.stringify({ type: "error", error: failure.error }));
 		});
 	});
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -261,6 +263,39 @@ test("a process told about another process's 11981s account limit with no origin
 		assert.match(run.lastAssistant().errorMessage ?? "", capGuidance);
 	}
 	assert.deepEqual(account.requests, []);
+});
+
+test("after a server error asks for 360s, other models on the account fail at once as the provider being unavailable, and a backup on another account answers (#6997)", async () => {
+	const account = await sharedAccount({
+		status: 503,
+		retryAfter: "360",
+		error: { type: "api_error", message: "Service temporarily unavailable." },
+	});
+	const runtime = await runtimeFor(account);
+	const pinned = `${account.provider}/${pinnedId}`;
+	const backup = `${account.backup}/${backupId}`;
+	await (await session(account, runtime, pinnedId)).prompt();
+
+	const parent = await session(account, runtime, parentId);
+	const parentMs = await parent.prompt();
+	assert.ok(parentMs < settleWithinMs, `the parent's request took ${parentMs}ms`);
+	const failure = parent.lastAssistant();
+	assert.equal(failure.stopReason, "error");
+	assert.ok(failure.retryAfterMs !== undefined && failure.retryAfterMs > 300_000 && failure.retryAfterMs <= 360_000);
+	const seconds = Math.ceil(failure.retryAfterMs / 1000);
+	assert.match(failure.errorMessage ?? "", new RegExp(`^503 Service Unavailable: .*\\b${seconds}s\\b`));
+	assert.doesNotMatch(failure.errorMessage ?? "", /rate.?limit/i);
+	assert.equal(normalizeModelFailureSignal(failure).kind, "provider_unavailable");
+	assert.equal(
+		parent.events.some((event) => event.type === "auto_retry_start"),
+		false,
+	);
+
+	const withBackup = await session(account, runtime, parentId, [backup]);
+	await withBackup.prompt();
+	assert.equal(withBackup.session.model?.id, backupId);
+	assert.equal(withBackup.lastAssistant().stopReason, "stop");
+	assert.deepEqual(account.requests, [pinned, backup]);
 });
 
 async function cli(account: Account) {

@@ -4,6 +4,7 @@ import type { Api, AssistantMessage, Model, Provider } from "@bastani/atomic-ai"
 import { createAssistantMessageEventStream } from "@bastani/atomic-ai/compat";
 import { afterEach, beforeEach, test, vi } from "vitest";
 import { AuthStorage } from "../../packages/coding-agent/src/core/auth-storage.js";
+import { normalizeModelFailureSignal } from "../../packages/coding-agent/src/core/model-fallback-failures.js";
 import { ModelRuntime } from "../../packages/coding-agent/src/core/model-runtime.js";
 import { providerAccount } from "../../packages/coding-agent/src/core/provider-account.js";
 import {
@@ -14,10 +15,12 @@ import {
 	providerKnownCooldownMs,
 	providerRateLimitObservations,
 	providerRateLimitSnapshot,
+	providerServerCooldownMs,
 	recordProviderRateLimit,
 	recordProviderServerRetryHint,
 } from "../../packages/coding-agent/src/core/provider-rate-limits.js";
 import { admitProviderStream } from "../../packages/coding-agent/src/core/provider-request-admission.js";
+import { overCapServerRetryDelay } from "../../packages/coding-agent/src/core/retry-policy.js";
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
@@ -76,7 +79,8 @@ type Source =
 	| "a 503 retry hint"
 	| "another process's limit on the provider"
 	| "another process's limit on model-b"
-	| "another process's unnamed 429 from model-b";
+	| "another process's unnamed 429 from model-b"
+	| "another process's 503 retry hint";
 
 async function record(source: Source, retryAfter: string): Promise<void> {
 	if (source.startsWith("another process's")) {
@@ -84,6 +88,7 @@ async function record(source: Source, retryAfter: string): Promise<void> {
 			provider,
 			...(source === "another process's limit on model-b" ? { model: "model-b" } : {}),
 			...(source === "another process's unnamed 429 from model-b" ? { origin: "model-b" } : {}),
+			...(source === "another process's 503 retry hint" ? { cause: "server-error" as const } : {}),
 			kind: "cooldown",
 			untilEpochMs: Date.now() + Number(retryAfter) * 1000,
 		});
@@ -135,19 +140,22 @@ async function request(
 }
 
 const longWait = "11981";
-const corpus: readonly (readonly [Source, string, "refused" | "sent"])[] = [
-	["an unnamed 429 from model-b", "model-b", "refused"],
+type Outcome = "sent" | "refused as a rate limit" | "refused as a server error";
+const corpus: readonly (readonly [Source, string, Outcome])[] = [
+	["an unnamed 429 from model-b", "model-b", "refused as a rate limit"],
 	["an unnamed 429 from model-b", "model-a", "sent"],
-	["a 429 naming model-b", "model-b", "refused"],
+	["a 429 naming model-b", "model-b", "refused as a rate limit"],
 	["a 429 naming model-b", "model-a", "sent"],
-	["a 503 retry hint", "model-b", "refused"],
-	["a 503 retry hint", "model-a", "refused"],
-	["another process's limit on the provider", "model-b", "refused"],
-	["another process's limit on the provider", "model-a", "refused"],
-	["another process's limit on model-b", "model-b", "refused"],
+	["a 503 retry hint", "model-b", "refused as a server error"],
+	["a 503 retry hint", "model-a", "refused as a server error"],
+	["another process's limit on the provider", "model-b", "refused as a rate limit"],
+	["another process's limit on the provider", "model-a", "refused as a rate limit"],
+	["another process's limit on model-b", "model-b", "refused as a rate limit"],
 	["another process's limit on model-b", "model-a", "sent"],
-	["another process's unnamed 429 from model-b", "model-b", "refused"],
+	["another process's unnamed 429 from model-b", "model-b", "refused as a rate limit"],
 	["another process's unnamed 429 from model-b", "model-a", "sent"],
+	["another process's 503 retry hint", "model-b", "refused as a server error"],
+	["another process's 503 retry hint", "model-a", "refused as a server error"],
 ];
 
 test.each(corpus)(
@@ -164,7 +172,7 @@ test.each(corpus)(
 			return;
 		}
 		assert.equal(sent.length, 0);
-		assert.equal(outcome.response.status, 429);
+		assert.equal(outcome.response.status, expected === "refused as a server error" ? 503 : 429);
 		assert.equal(outcome.response.headers.get("retry-after-ms"), "11980000");
 		assert.equal(providerRateLimitSnapshot(provider)?.rateLimitCount, count);
 		const again = await request(target);
@@ -172,7 +180,7 @@ test.each(corpus)(
 	},
 );
 
-test.each(corpus.filter(([, , expected]) => expected === "refused"))(
+test.each(corpus.filter(([, , expected]) => expected !== "sent"))(
 	"with the retry cap disabled, %s still holds a request to %s instead of failing it (#6997)",
 	async (source, target) => {
 		await record(source, longWait);
@@ -313,12 +321,47 @@ test("a provider admitted before its stream opens answers a known over-cap limit
 	assert.deepEqual(dispatched, ["model-b", "model-a"]);
 });
 
+test.each([
+	{ source: "a server error's retry advice", observation: undefined, status: 503 },
+	{ source: "another process's server-error limit", observation: { cause: "server-error" as const }, status: 503 },
+	{ source: "another process's limit with no cause", observation: {}, status: 429 },
+])(
+	"a request refused for $source asking for 360s fails at once with HTTP $status, naming the wait (#6997)",
+	async ({ observation, status }) => {
+		const dispatched: string[] = [];
+		const { runtime, models } = await nativeRuntime(dispatched);
+		if (observation === undefined) recordProviderServerRetryHint(provider, { status: 503, retryAfterMs: 360_000 });
+		else
+			applyProviderRateLimitObservation({
+				provider,
+				...observation,
+				kind: "cooldown",
+				untilEpochMs: Date.now() + 360_000,
+			});
+		const refused = await runtime.completeSimple(models[0]!, { messages: [] }, { maxRetryDelayMs: 60_000 });
+		assert.equal(refused.stopReason, "error");
+		assert.equal(refused.retryAfterMs, 360_000);
+		assert.equal(overCapServerRetryDelay(refused, 60_000), 360_000);
+		assert.deepEqual(dispatched, []);
+		const message = refused.errorMessage ?? "";
+		if (status === 429) {
+			assert.match(message, /^429 Too Many Requests: .*\b360s\b/);
+			assert.equal(normalizeModelFailureSignal(refused).kind, "rate_limit");
+			return;
+		}
+		assert.match(message, /^503 Service Unavailable: .*\b360s\b.*\b60s retry limit\b/);
+		assert.doesNotMatch(message, /rate.?limit/i);
+		assert.equal(normalizeModelFailureSignal(refused).kind, "provider_unavailable");
+	},
+);
+
 interface LimitEvent {
 	readonly name: string;
 	readonly hintMs: number;
 	readonly from?: string;
 	readonly names?: string;
 	readonly remote?: boolean;
+	readonly server?: boolean;
 	readonly record: (account: string) => void;
 }
 
@@ -349,6 +392,7 @@ const limitEvents: readonly LimitEvent[] = [
 	{
 		name: "a 503 retry hint",
 		hintMs: 300_000,
+		server: true,
 		record: (account) => recordProviderServerRetryHint(account, { status: 503, retryAfterMs: 300_000 }),
 	},
 	{
@@ -371,6 +415,19 @@ const limitEvents: readonly LimitEvent[] = [
 				untilEpochMs: Date.now() + 500_000,
 			}),
 	},
+	{
+		name: "another process's 503 retry hint",
+		hintMs: 600_000,
+		remote: true,
+		server: true,
+		record: (account) =>
+			applyProviderRateLimitObservation({
+				provider: account,
+				cause: "server-error",
+				kind: "cooldown",
+				untilEpochMs: Date.now() + 600_000,
+			}),
+	},
 ];
 
 test("a limit an older copy of the module raised still covers every model after a model's own longer limit (#6997)", () => {
@@ -391,9 +448,9 @@ function sequences(length: number): LimitEvent[][] {
 	return sequences(length - 1).flatMap((prefix) => limitEvents.map((event) => [...prefix, event]));
 }
 
-test("every sequence of up to three limits holds each model for its own limits and the account's, and never less later, in this process and in others (#6997)", () => {
+test("every sequence of up to three limits holds each model for its own limits and the account's, never less later, and keeps each wait's cause, in this process and in others (#6997)", () => {
 	const all = [1, 2, 3].flatMap(sequences);
-	assert.equal(all.length, 258);
+	assert.equal(all.length, 399);
 	const heard: ProviderRateLimitObservation[] = [];
 	const stop = observeProviderRateLimits((observation) => heard.push(observation));
 	try {
@@ -413,6 +470,12 @@ test("every sequence of up to three limits holds each model for its own limits a
 				const label = seen.map((entry) => entry.name).join(", then ");
 				const hint = (matches: (entry: LimitEvent) => boolean) =>
 					Math.max(0, ...seen.filter(matches).map((entry) => entry.hintMs));
+				for (const process of [account, peer, late])
+					assert.equal(
+						providerServerCooldownMs(process),
+						hint((entry) => entry.server === true),
+						`${process} after ${label}`,
+					);
 				for (const target of ["model-a", "model-b", "model-c"]) {
 					const shared = hint((entry) => entry.from === undefined && entry.names === undefined);
 					const own = hint((entry) => entry.from === target || entry.names === target);
