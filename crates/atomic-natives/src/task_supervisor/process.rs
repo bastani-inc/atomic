@@ -2783,6 +2783,25 @@ mod tests {
 		assert_gone(member, "zombie");
 		std::fs::remove_dir_all(dir).unwrap();
 	}
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_member_whose_name_is_not_utf8_is_still_counted_and_named() {
+		let dir = std::env::temp_dir().join(format!("atomic-ended-name-{}", std::process::id()));
+		std::fs::create_dir(&dir).unwrap();
+		let command = format!(
+			r#"mkfifo '{0}/fifo'; /bin/sh -c 'printf "ed\377it" > /proc/$$/comm; read x < "$1"' sh '{0}/fifo' </dev/null >/dev/null 2>&1 & p=$!; until grep -q it /proc/$p/comm 2>/dev/null; do sleep 0.01; done; echo $p > '{0}/member'"#,
+			dir.display()
+		);
+		let (_, record, signals, pid) = settle(&command, &CommandTerminal::Pipe {}, false);
+		let member: libc::pid_t = wait_for_file(&dir.join("member")).trim().parse().unwrap();
+		std::fs::remove_dir_all(dir).unwrap();
+		assert_eq!(
+			ended_processes_of(&record, "name"),
+			Some(EndedProcesses { count: 1, names: vec!["ed\u{FFFD}it".into()] })
+		);
+		assert_gone(member, "name");
+		assert_eq!(signals, vec![(pid, libc::SIGTERM)]);
+	}
 	// #2884: failed cleanup retains the live OS child without a blocked worker.
 	#[cfg(unix)]
 	#[test]

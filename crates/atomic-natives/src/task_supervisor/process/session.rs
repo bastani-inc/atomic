@@ -118,7 +118,8 @@ fn running_member(session: libc::pid_t, pid: libc::pid_t) -> Option<String> {
 	}
 	#[cfg(target_os = "linux")]
 	{
-		let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+		let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+		let stat = String::from_utf8_lossy(&stat);
 		let (head, rest) = stat.rsplit_once(") ")?;
 		let mut fields = rest.split_whitespace();
 		let state = fields.next()?;
