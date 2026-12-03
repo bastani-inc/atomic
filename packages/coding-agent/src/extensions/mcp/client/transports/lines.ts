@@ -3,6 +3,12 @@ import { DEFAULT_MAX_MESSAGE_BYTES } from "./transport.js";
 
 const DEFAULT_MAX_STDERR_BYTES = 64 * 1024;
 
+/** What the stderr tail shows in place of a line longer than the tail, of which only a part would fit. */
+export function omittedStderrLine(maxStderrBytes: number): string {
+	const size = maxStderrBytes % 1024 === 0 ? `${maxStderrBytes / 1024} KiB` : `${maxStderrBytes} bytes`;
+	return `[stderr line longer than ${size} omitted]`;
+}
+
 export interface JsonRpcLineReaderOptions {
 	maxMessageBytes?: number;
 	maxStderrBytes?: number;
@@ -22,8 +28,12 @@ export class JsonRpcLineReader {
 	private stdoutChunks: Buffer[] = [];
 	private stdoutPendingBytes = 0;
 	private stderrBuffer = Buffer.alloc(0);
+	/** Bytes of stderr received so far. */
+	private stderrBytes = 0;
 	/** Whether the start of the line stderr is in was cut from the tail, so the rest of that line is left out too. */
 	private stderrLineCut = false;
+	/** Where the last line longer than the tail ended: the index, in all of stderr, of its line break. */
+	private stderrLongLineEnd = -1;
 
 	constructor(options: JsonRpcLineReaderOptions) {
 		this.options = options;
@@ -31,10 +41,16 @@ export class JsonRpcLineReader {
 
 	/**
 	 * The last `maxStderrBytes` of stderr, from the first line that starts in them: a cut never keeps part of a line, so
-	 * it cannot keep part of a secret that redaction would then not recognize.
+	 * it cannot keep part of a secret that redaction would then not recognize. A line longer than the tail that they
+	 * start in is shown as {@link omittedStderrLine} in its place.
 	 */
 	get stderr(): string {
-		return this.stderrBuffer.toString("utf8");
+		const maxStderrBytes = this.options.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES;
+		const tail = this.stderrBuffer.toString("utf8");
+		if (this.stderrLineCut) return omittedStderrLine(maxStderrBytes);
+		return this.stderrLongLineEnd >= 0 && this.stderrBytes - maxStderrBytes <= this.stderrLongLineEnd
+			? `${omittedStderrLine(maxStderrBytes)}\n${tail}`
+			: tail;
 	}
 
 	/**
@@ -94,18 +110,27 @@ export class JsonRpcLineReader {
 	readStderr(chunk: Uint8Array): void {
 		const maxStderrBytes = this.options.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES;
 		const bytes = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+		const before = this.stderrBytes;
+		this.stderrBytes += bytes.length;
 		let data = bytes;
 		if (this.stderrLineCut) {
 			const newline = data.indexOf(0x0a);
 			this.stderrLineCut = newline === -1;
+			if (newline !== -1) this.stderrLongLineEnd = before + newline;
 			data = data.subarray(newline === -1 ? data.length : newline + 1);
 		}
 		this.stderrBuffer = Buffer.concat([this.stderrBuffer, data]);
 		const cut = this.stderrBuffer.length - maxStderrBytes;
-		if (cut > 0) {
-			const start = this.stderrBuffer[cut - 1] === 0x0a ? cut : this.stderrBuffer.indexOf(0x0a, cut) + 1;
-			this.stderrLineCut = start === 0;
-			this.stderrBuffer = this.stderrBuffer.subarray(start === 0 ? this.stderrBuffer.length : start);
+		if (cut > 0 && this.stderrBuffer[cut - 1] === 0x0a) {
+			this.stderrBuffer = this.stderrBuffer.subarray(cut);
+		} else if (cut > 0) {
+			const lineStart = this.stderrBuffer.lastIndexOf(0x0a, cut - 1) + 1;
+			const lineEnd = this.stderrBuffer.indexOf(0x0a, cut);
+			this.stderrLineCut = lineEnd === -1;
+			if (lineEnd - lineStart > maxStderrBytes) {
+				this.stderrLongLineEnd = this.stderrBytes - this.stderrBuffer.length + lineEnd;
+			}
+			this.stderrBuffer = this.stderrBuffer.subarray(lineEnd === -1 ? this.stderrBuffer.length : lineEnd + 1);
 		}
 		this.options.onStderr?.(bytes.toString("utf8"));
 	}

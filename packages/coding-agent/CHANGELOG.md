@@ -5,7 +5,7 @@
 ### Fixed
 
 - `/mcp` menus and status screens, MCP notifications and `atomic mcp list` now show an MCP server's tool names, tool descriptions, connection errors and stderr without their terminal control sequences, and show bidirectional overrides escaped as `<U+XXXX>`. An expanded subagent card also escapes bidirectional overrides in a tool result's first line ([#4889](https://github.com/bastani-inc/atomic/issues/4889))
-- The stderr an MCP stdio server leaves in its connection status now starts at a whole line. Before, the cut that keeps its last 64 KiB could leave part of a configured secret that redaction then did not recognize. MCP redaction also removes each line of a multi-line secret, such as a key in a server's `env`, wherever it appears on its own, and a secret's base64 inside a longer encoded value ([#4833](https://github.com/bastani-inc/atomic/issues/4833))
+- The stderr an MCP stdio server leaves in its connection status now starts at a whole line, and a line longer than the 64 KiB tail shows as `[stderr line longer than 64 KiB omitted]`. Before, the cut that keeps its last 64 KiB could leave part of a configured secret that redaction then did not recognize. MCP redaction also removes each line of a multi-line secret, such as a key in a server's `env`, wherever it appears on its own, and a secret's base64 inside a longer encoded value ([#4833](https://github.com/bastani-inc/atomic/issues/4833))
 
 ## [0.10.27] - 2026-12-02
 

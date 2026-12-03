@@ -72,6 +72,12 @@ describe("the stderr of an MCP stdio server in its connection status", () => {
 		assert.equal(connection.error, "Connection closed");
 	});
 
+	it("shows a stderr line longer than the tail as a marker instead of nothing (#4833)", async () => {
+		const connection = connectTo("fail", "x", { repeat: 70 * 1024 });
+		await assert.rejects(connection.getClient(), /failed to connect/);
+		assert.match(connection.error ?? "", /^[^\n]+\n\[stderr line longer than 64 KiB omitted\]$/u);
+	});
+
 	it("shows no part of a configured secret that the stderr tail's cut splits (#4833)", async () => {
 		const secret = Array.from({ length: 120 }, (_, index) => `word${index}`).join(" ");
 		const connection = connectTo("fail", `${secret}\n`, { repeat: 80, env: { MCP_PASSWORD: secret } });
