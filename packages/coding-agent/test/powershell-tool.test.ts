@@ -20,8 +20,8 @@ import { getPowerShellConfig, isPowerShellAvailable, POWERSHELL_ARGS } from "../
 
 const REAL_POWERSHELL_EXIT_CODES_TIMEOUT_MS = 120_000;
 const REAL_POWERSHELL_PROGRESS_WAIT_MS = 60_000;
-const PROGRESS_PREFIX = "$ProgressPreference = 'SilentlyContinue'\n";
-const SCRIPT_PREFIX = `${PROGRESS_PREFIX}try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n`;
+const SCRIPT_PREFIX =
+	"$ProgressPreference = 'SilentlyContinue'; try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n";
 const EXIT_SUFFIX =
 	'\n;\nif ($?) { exit 0 }\nif (($LASTEXITCODE -eq 0) -and ("$($Error[0].FullyQualifiedErrorId)" -like "NativeCommandError*")) { exit 0 }\nexit 1';
 
@@ -305,7 +305,7 @@ for (const fileName of ["powershell.exe", "pwsh.exe"] as const) {
 				command: "Write-Progress -Activity 'atomic progress' -Status working; Write-Output 'atomic-done'",
 				wait: { kind: "foreground", budgetMs: REAL_POWERSHELL_PROGRESS_WAIT_MS },
 			});
-			const output = result.content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
+			const output = resultText(result);
 			expect(result.isError).toBeUndefined();
 			expect(output).toContain("atomic-done");
 			expect(output).not.toContain("#< CLIXML");
@@ -313,6 +313,39 @@ for (const fileName of ["powershell.exe", "pwsh.exe"] as const) {
 			await owner.close("session-close");
 		}
 	});
+
+	test.skipIf(!shellPath)(`shows ${fileName} errors and warnings as text in results and waits (#7007)`, async () => {
+		shellOverride.path = shellPath;
+		const owner = new AgentTaskHost({
+			scope: { kind: "session", sessionId: crypto.randomUUID() },
+			authorizeLaunch() {},
+		});
+		try {
+			const tool = createPowerShellToolDefinition(process.cwd(), { taskOwner: owner.ownerBinding });
+			const command = "Write-Warning 'careful'; Write-Output 'atomic-after'; Write-Error 'atomic-boom'";
+			const foreground = await tool.execute("errors", {
+				command,
+				wait: { kind: "foreground", budgetMs: REAL_POWERSHELL_PROGRESS_WAIT_MS },
+			});
+			const launched = await tool.execute("errors-background", { command, wait: { kind: "background" } });
+			const id = launched.details?.observation?.taskId;
+			assert.ok(id);
+			const waited = await tool.execute("wait", { action: "wait", id, budgetMs: REAL_POWERSHELL_PROGRESS_WAIT_MS });
+			expect([foreground.isError, waited.details?.exitCode]).toEqual([true, 1]);
+			for (const output of [resultText(foreground), resultText(waited)]) {
+				expect(output).toContain("WARNING: careful");
+				expect(output).toContain("atomic-after");
+				expect(output).toContain("atomic-boom");
+				expect(output).not.toMatch(/#< CLIXML|<Objs|_x000D_/);
+			}
+		} finally {
+			await owner.close("session-close");
+		}
+	});
+}
+
+function resultText(result: { content: Array<{ type: string; text?: string }> }): string {
+	return result.content.map((block) => (block.type === "text" ? (block.text ?? "") : "")).join("\n");
 }
 
 const fakeShells: string[] = [];
@@ -346,6 +379,45 @@ async function spawnedScript(fileName: string, command: string): Promise<string>
 }
 
 const posixOnly = process.platform === "win32";
+
+const FAKE_CLIXML_WAIT_MS = 20_000;
+
+test.skipIf(posixOnly)("decodes CLIXML errors and warnings in owned PowerShell results and waits (#7007)", async () => {
+	const root = mkdtempSync(join(tmpdir(), "atomic-powershell-clixml-"));
+	fakeShells.push(root);
+	shellOverride.path = join(root, "powershell.exe");
+	const document =
+		'#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="warning">careful</S><S S="Error">atomic-boom_x000D__x000A_</S></Objs>';
+	writeFileSync(
+		shellOverride.path,
+		`#!${process.execPath}\nprocess.stdout.write("atomic-after\\r\\n");\nsetTimeout(() => { process.stderr.write(${JSON.stringify(document)}); process.exitCode = 1; }, 50);\n`,
+	);
+	chmodSync(shellOverride.path, 0o755);
+	const owner = new AgentTaskHost({
+		scope: { kind: "session", sessionId: crypto.randomUUID() },
+		authorizeLaunch() {},
+	});
+	try {
+		const tool = createPowerShellToolDefinition(process.cwd(), { taskOwner: owner.ownerBinding });
+		const foreground = await tool.execute("clixml", {
+			command: "Write-Error atomic-boom",
+			wait: { kind: "foreground", budgetMs: FAKE_CLIXML_WAIT_MS },
+		});
+		const launched = await tool.execute("clixml-background", {
+			command: "Write-Error atomic-boom",
+			wait: { kind: "background" },
+		});
+		const id = launched.details?.observation?.taskId;
+		assert.ok(id);
+		const waited = await tool.execute("wait", { action: "wait", id, budgetMs: FAKE_CLIXML_WAIT_MS });
+		expect([resultText(foreground), resultText(waited)]).toEqual([
+			"atomic-after\r\nWARNING: careful\r\natomic-boom\r\n\n\nCommand exited with code 1",
+			`atomic-after\r\nWARNING: careful\r\natomic-boom\r\n\n\nTask ${id} exited with code 1.`,
+		]);
+	} finally {
+		await owner.close("session-close");
+	}
+});
 
 test.skipIf(posixOnly)("appends the exit-code suffix after the user's command for powershell.exe (#4610)", async () => {
 	expect(await spawnedScript("powershell.exe", "git push 2>&1")).toBe(`${SCRIPT_PREFIX}git push 2>&1${EXIT_SUFFIX}`);
@@ -394,7 +466,7 @@ test("encoded PowerShell commands carry the suffix for powershell.exe only (#461
 test("silences progress records before anything else runs, for powershell.exe and pwsh.exe (#7007)", async () => {
 	vi.stubEnv("PI_NO_PTY", "");
 	vi.stubEnv("ATOMIC_NO_PTY", "");
-	const firstStatements: Array<[string, string | undefined]> = [];
+	const scripts: Array<[string, string | undefined, string | undefined]> = [];
 	for (const fileName of ["powershell.exe", "pwsh.exe"]) {
 		shellOverride.path = join("C:\\tools", fileName);
 		ptyCalls.length = 0;
@@ -402,12 +474,13 @@ test("silences progress records before anything else runs, for powershell.exe an
 			onData: () => {},
 			pty: true,
 		});
-		const script = Buffer.from(ptyCalls[0].command, "base64").toString("utf16le");
-		firstStatements.push([fileName, script.split("\n")[0]]);
+		const [firstLine, secondLine] = Buffer.from(ptyCalls[0].command, "base64").toString("utf16le").split("\n");
+		scripts.push([fileName, firstLine.split("; ")[0], secondLine]);
 	}
-	expect(firstStatements).toEqual([
-		["powershell.exe", "$ProgressPreference = 'SilentlyContinue'"],
-		["pwsh.exe", "$ProgressPreference = 'SilentlyContinue'"],
+	// The command stays on line 2, so error positions name the same lines as before.
+	expect(scripts).toEqual([
+		["powershell.exe", "$ProgressPreference = 'SilentlyContinue'", "Invoke-WebRequest https://example.com"],
+		["pwsh.exe", "$ProgressPreference = 'SilentlyContinue'", "Invoke-WebRequest https://example.com"],
 	]);
 });
 

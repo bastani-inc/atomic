@@ -32,6 +32,7 @@ import {
 import { applyBashSessionEnvironment, snapshotBashSessionEnvironment } from "./bash-session-environment.ts";
 import { withBuiltinToolBlockRenderers } from "./builtin-renderers.js";
 import { OutputAccumulator } from "./output-accumulator.ts";
+import { createPowerShellClixmlDecoder } from "./powershell-clixml.ts";
 import {
 	getTextOutput,
 	invalidArgText,
@@ -500,10 +501,14 @@ export function createBashToolDefinition(
 			if (!isPlainObject(bashCommand))
 				throw new Error("Invalid shell command: command is required; id and budgetMs require action wait");
 			if (bashCommand.action !== undefined) {
-				return waitForSupervisedCommand(options?.taskOwner, bashCommand.id, bashCommand.budgetMs, signal, {
-					tempFilePrefix: presentation.tempFilePrefix,
-					tempDir: resolveSessionTempDir(),
-				});
+				return waitForSupervisedCommand(
+					options?.taskOwner,
+					bashCommand.id,
+					bashCommand.budgetMs,
+					signal,
+					{ tempFilePrefix: presentation.tempFilePrefix, tempDir: resolveSessionTempDir() },
+					toolName === "powershell" ? createPowerShellClixmlDecoder : undefined,
+				);
 			}
 			if (
 				bashCommand.id !== undefined ||

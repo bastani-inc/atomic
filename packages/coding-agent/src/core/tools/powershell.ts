@@ -21,6 +21,7 @@ import {
 	type SupervisedCommandOwner,
 	validateBashWait,
 } from "./bash-pty-native.js";
+import { createPowerShellClixmlDecoder } from "./powershell-clixml.ts";
 import { startShellDeadline } from "./shell-deadline.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
@@ -33,9 +34,10 @@ const POWERSHELL_PRESENTATION: ShellToolPresentation = {
 const preparePowerShellInput = createShellInputPreparer("powershell");
 
 // Under -EncodedCommand with stderr on a pipe, PowerShell writes each progress record (module auto-loading's
-// "Preparing modules for first use.", Invoke-WebRequest's download) to stderr as a "#< CLIXML" document.
+// "Preparing modules for first use.", Invoke-WebRequest's download) to stderr as a "#< CLIXML" document. The
+// command stays on line 2, where error positions have always counted it.
 const SCRIPT_PREFIX =
-	"$ProgressPreference = 'SilentlyContinue'\ntry { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n";
+	"$ProgressPreference = 'SilentlyContinue'; try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n";
 const WINDOWS_POWERSHELL_EXIT_SUFFIX =
 	'\n;\nif ($?) { exit 0 }\nif (($LASTEXITCODE -eq 0) -and ("$($Error[0].FullyQualifiedErrorId)" -like "NativeCommandError*")) { exit 0 }\nexit 1';
 
@@ -77,9 +79,22 @@ export function createLocalPowerShellOperations(binding?: {
 					commandDescription: command,
 					taskOwner: binding?.taskOwner,
 				};
-				return binding?.taskOwner
-					? executeSupervisedCommand(encoded, cwd, execution, pty)
-					: executeNativePty(encoded, cwd, execution);
+				if (!binding?.taskOwner) return executeNativePty(encoded, cwd, execution);
+				// The supervisor merges stdout with stderr, where PowerShell writes its errors and warnings as CLIXML.
+				const decoder = createPowerShellClixmlDecoder();
+				const emit = (data: Buffer) => {
+					if (data.length) options.onData(data);
+				};
+				try {
+					return await executeSupervisedCommand(
+						encoded,
+						cwd,
+						{ ...execution, onData: (data) => emit(decoder.push(data)) },
+						pty,
+					);
+				} finally {
+					emit(decoder.flush());
+				}
 			}
 			const shellEnv = options.env ?? (await getShellEnvAsync());
 			if (options.signal?.aborted) throw new Error("aborted");
