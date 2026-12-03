@@ -2,6 +2,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { argumentStarts } from "../../cli/args.ts";
 import { markLifecycleTiming } from "../../core/lifecycle-timings.ts";
 import type { SessionTrustDecisions, StartupExtensionCheck } from "../../core/project-trust-state.ts";
 import { ENGINE_SESSION_STORAGE_FLAG } from "../../core/session-storage.js";
@@ -326,6 +327,9 @@ export function createInteractiveJsonlOptions(enabled: boolean): { maxBytesPerTu
 	return enabled ? { maxBytesPerTurn: 256 * 1024 } : {};
 }
 
+const SESSION_FLAGS = new Set(["--no-session", "--continue", "-c", "--resume", "-r"]);
+const SESSION_OPTIONS = new Set(["--session", "--session-id", "--fork", "--import"]);
+
 /**
  * CLI args for a replacement engine child: drop whatever session flag the
  * previous generation carried and bind the replacement to `sessionId`, so a
@@ -336,34 +340,27 @@ export function restartCliArgs(
 	sessionId: string | undefined,
 	sessionDirectory?: string,
 ): string[] {
-	const result: string[] = [];
-	for (let index = 0; index < (args?.length ?? 0); index += 1) {
-		const value = args![index]!;
+	const storage = args?.[0] === ENGINE_SESSION_STORAGE_FLAG ? args.slice(0, 2) : [];
+	const rest = args?.slice(storage.length) ?? [];
+	const starts = argumentStarts(rest);
+	const kept: string[] = [];
+	for (const [index, start] of starts.entries()) {
+		const end = starts[index + 1] ?? rest.length;
+		const value = rest[start]!;
 		if (
-			value === "--no-session" ||
-			value === "--continue" ||
-			value === "-c" ||
-			value === "--resume" ||
-			value === "-r"
+			SESSION_FLAGS.has(value) ||
+			(SESSION_OPTIONS.has(value) && end - start === 2) ||
+			(value === "--session-dir" && sessionDirectory !== undefined)
 		)
 			continue;
-		if (
-			value === "--session" ||
-			value === "--session-id" ||
-			value === "--fork" ||
-			value === "--import" ||
-			(value === "--session-dir" && sessionDirectory !== undefined) ||
-			(value === ENGINE_SESSION_STORAGE_FLAG && (sessionDirectory !== undefined || sessionId === undefined))
-		) {
-			index += 1;
-			continue;
-		}
-		result.push(value);
+		kept.push(...rest.slice(start, end));
 	}
-	if (sessionId === undefined) result.push("--no-session");
-	else result.push("--session", sessionId);
-	if (sessionDirectory !== undefined) result.push("--session-dir", sessionDirectory);
-	return result;
+	return [
+		...(sessionId !== undefined && sessionDirectory === undefined ? storage : []),
+		...(sessionId === undefined ? ["--no-session"] : ["--session", sessionId]),
+		...(sessionDirectory === undefined ? [] : ["--session-dir", sessionDirectory]),
+		...kept,
+	];
 }
 
 const MAX_STDERR_BYTES = 256 * 1024;
