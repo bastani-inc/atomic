@@ -1,5 +1,6 @@
 import { formatModelLabel } from "../../core/model-label.ts";
 import { getSkillCatalog } from "../../core/skill-catalog.ts";
+import { terminalDisplayText } from "../../utils/terminal-text.ts";
 import {
 	getInteractiveEngineRemoteCommandCompletions,
 	getInteractiveEngineRemoteCommands,
@@ -141,7 +142,7 @@ function builtinSlashCommands(this: InteractiveModeBase): SlashCommand[] {
 			return filtered.map((item) => ({
 				value: item.label,
 				label: item.label,
-				...(item.name ? { description: item.name } : {}),
+				...(item.name ? { description: terminalDisplayText(item.name) } : {}),
 			}));
 		};
 	}

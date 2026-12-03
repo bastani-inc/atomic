@@ -5,6 +5,7 @@ import { listModels } from "../src/cli/list-models.ts";
 import type { ExtensionCommandContext } from "../src/core/extensions/types.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { formatModelLabel, formatModelReferenceLabel } from "../src/core/model-label.ts";
+import { restoreModelFromSession } from "../src/core/model-resolver.ts";
 import type { LlamaModelInfo } from "../src/extensions/llama/client.ts";
 import { type LlamaUi, showLlamaUi } from "../src/extensions/llama/ui.ts";
 import { ModelSelectorComponent } from "../src/modes/interactive/components/model-selector.ts";
@@ -52,6 +53,33 @@ describe("provider-supplied model IDs and names on screen", () => {
 			formatModelLabel("anthropic/claude-sonnet-4-5", { thinkingLevel: "high" }),
 			"anthropic/claude-sonnet-4-5  high",
 		);
+	});
+
+	it("a notice about the model a session falls back to shows both models inert (#4889)", async () => {
+		harness = await createHarness({ models: [{ id: HOSTILE_ID, name: HOSTILE_NAME }] });
+		const model = harness.models[0]!;
+		const printed: string[] = [];
+		const record = (line: unknown) => {
+			printed.push(String(line));
+		};
+		vi.spyOn(console, "log").mockImplementation(record);
+		vi.spyOn(console, "error").mockImplementation(record);
+		const restored = await restoreModelFromSession(
+			model.provider,
+			"gone\u009b2J\u202e",
+			model,
+			true,
+			harness.session.modelRuntime,
+		);
+		assert.equal(restored.model, model);
+		assertInert(restored.fallbackMessage ?? "", [
+			`${model.provider}/gone<U+202E>`,
+			`Using ${model.provider}/${SHOWN_ID}.`,
+		]);
+		assertInert(printed.join("\n"), [
+			`${model.provider}/gone<U+202E>`,
+			`Falling back to: ${model.provider}/${SHOWN_ID}`,
+		]);
 	});
 
 	it("the model selector shows them without their terminal sequences and keeps the model exact (#4889)", async () => {
