@@ -4,8 +4,8 @@ import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-
 import { type BashToolDetails, createBashTool } from "../../packages/coding-agent/src/core/tools/bash.js";
 import { createPowerShellTool } from "../../packages/coding-agent/src/core/tools/powershell.js";
 
-const BASH_HINT =
-	'To keep a process running across calls, start it in a background call that stays open, such as `agent-desktop launch <app>; sleep infinity` with wait: { kind: "background" }, and stop that task with kill when you are done.';
+const BASH_KEEP_OPEN = process.platform === "darwin" ? "sleep 86400" : "sleep infinity";
+const BASH_HINT = `To keep a process running across calls, start it in a background call that stays open, such as \`agent-desktop launch <app>; ${BASH_KEEP_OPEN}\` with wait: { kind: "background" }, and stop that task with kill when you are done.`;
 const POWERSHELL_HINT =
 	'To keep a process running across calls, start it in a background call that stays open, such as `agent-desktop launch <app>; Start-Sleep -Seconds 86400` with wait: { kind: "background" }, and stop that task with kill when you are done.';
 const FOREGROUND = { kind: "foreground", budgetMs: 20_000 } as const;
@@ -134,6 +134,27 @@ test.runIf(posix)(
 			text,
 		);
 		assertEnded(pids);
+	},
+);
+
+test.runIf(posix)("the note's bash keep-open example keeps a background call running on this OS", async () => {
+	const tool = bash();
+	const ended = textOf(await tool.execute("call", { command: `${START_SLEEP}; echo "pid $p"`, wait: FOREGROUND }));
+	const keepOpen = /such as `agent-desktop launch <app>; ([^`]+)` with wait/u.exec(ended)?.[1];
+	assert.ok(keepOpen, ended);
+	const launched = await tool.execute("call", { command: `echo kept; ${keepOpen}`, wait: { kind: "background" } });
+	const observation = (launched.details as BashToolDetails | undefined)?.observation;
+	assert.equal(observation?.kind, "yielded");
+	const waited = await tool.execute("wait", { action: "wait", id: observation!.taskId, budgetMs: 1_000 });
+	assert.equal((waited.details as BashToolDetails | undefined)?.observation?.kind, "yielded", textOf(waited));
+});
+
+test.runIf(process.platform === "darwin")(
+	"on macOS the note's bash example is a finite sleep, because macOS's sleep rejects infinity",
+	async () => {
+		const text = textOf(await bash().execute("call", { command: `${START_SLEEP}; echo "pid $p"`, wait: FOREGROUND }));
+		assert.ok(text.includes("such as `agent-desktop launch <app>; sleep 86400` with wait"), text);
+		assert.doesNotMatch(text, /sleep infinity/u);
 	},
 );
 
