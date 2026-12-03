@@ -6,7 +6,7 @@ All notable changes to Atomic's Intercom extension, `@bastani/intercom`, are doc
 
 ### Fixed
 
-- With multi-node routing, a reply or a failed-ask message addressed to a session's Intercom id now reaches only the session that id is bound to, also while a broker is still opening shared routing, for example right after it restarts. A session that registered under an id bound to another session is disconnected and reconnects with a fresh id once the shared state is checked, also on shared storage whose database role cannot record id owners
+- With multi-node routing, a reply or a failed-ask message addressed to a session's Intercom id now reaches only the session that id is bound to, also while a broker is still opening shared routing, for example right after it restarts. A session that registered under an id bound to another session is disconnected and reconnects with a fresh id once the shared state is checked, also on shared storage whose database role cannot record id owners ([#7004](https://github.com/bastani-inc/atomic/pull/7004))
 
 ## [0.10.27] - 2026-12-02
 
