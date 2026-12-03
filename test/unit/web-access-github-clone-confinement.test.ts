@@ -584,7 +584,7 @@ test("a dangling link that points outside the clone is not followed", async () =
 });
 
 test.skipIf(!fileLinksSupported)(
-	"a link outside the clone that is changed after it was checked is never followed",
+	"a link outside the clone that is changed after it was checked is never followed (#6998)",
 	async () => {
 		const shared = join(sandbox, "shared");
 		mkdirSync(shared);
