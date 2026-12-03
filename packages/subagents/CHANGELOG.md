@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- A subagent sent to another folder with `cwd` now uses that folder's own trust decision instead of the launching session's: it loads that folder's project extensions, MCP servers and other project resources only when the folder is saved as trusted, has nothing that needs trust, or `defaultProjectTrust` is `"always"`, and its result says when they were skipped. A subagent in the launching session's folder, or in a worktree its launch made with `worktree: true` or a named worktree, keeps the launching session's decision, and no subagent is ever trusted when the launching session is not
+- A subagent sent to another folder with `cwd` now uses that folder's own trust decision instead of the launching session's: it loads that folder's project extensions, MCP servers and other project resources only when the folder is saved as trusted, has nothing that needs trust, or `defaultProjectTrust` is `"always"`, and its result says when they were skipped. A subagent in the launching session's folder, or in a worktree its launch made with `worktree: true` or a named worktree, keeps the launching session's decision, and no subagent is ever trusted when the launching session is not ([#7003](https://github.com/bastani-inc/atomic/pull/7003))
 
 ## [0.10.27] - 2026-12-02
 

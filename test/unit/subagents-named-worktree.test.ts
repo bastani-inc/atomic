@@ -433,7 +433,7 @@ test("resuming a child in a removed named worktree checks its branch out there a
 	assert.ok(existsSync(path), "releasing the resume removes nothing");
 });
 
-test("only a child in a worktree its launch made keeps the parent's project trust, wherever that worktree is", async () => {
+test("only a child in a worktree its launch made keeps the parent's project trust, wherever that worktree is (#7003)", async () => {
 	const repo = makeRepo();
 	const harness = makeHarness(repo);
 	const outside = join(repo, "..", "outside-worktree");

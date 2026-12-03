@@ -134,7 +134,7 @@ function blockCalls(count: number) {
 }
 
 test(
-	"a subagent sent to a sibling folder saved as not trusted evaluates none of its extensions and connects none of its MCP servers",
+	"a subagent sent to a sibling folder saved as not trusted evaluates none of its extensions and connects none of its MCP servers (#7003)",
 	async () => {
 		const fixture = await trustFixture();
 		const distrusted = fixture.folder(join(fixture.env.root, "distrusted"), "distrusted");
@@ -160,7 +160,7 @@ test(
 );
 
 test(
-	"a subagent sent to a sibling folder with project resources and no saved decision fails closed, even when the parent was approved",
+	"a subagent sent to a sibling folder with project resources and no saved decision fails closed, even when the parent was approved (#7003)",
 	async () => {
 		const fixture = await trustFixture();
 		const undecided = fixture.folder(join(fixture.env.root, "undecided"), "undecided");
@@ -185,7 +185,7 @@ test(
 );
 
 test(
-	"a subagent in a worktree its launch made keeps the parent's project resources wherever the worktree is",
+	"a subagent in a worktree its launch made keeps the parent's project resources wherever the worktree is (#7003)",
 	async () => {
 		const fixture = await trustFixture();
 		const worktree = fixture.folder(join(fixture.env.root, "worktrees", "feature"), "worktree");
@@ -206,7 +206,7 @@ test(
 );
 
 test(
-	"a subagent of an untrusted parent stays untrusted in the parent's folder and in a worktree its launch made",
+	"a subagent of an untrusted parent stays untrusted in the parent's folder and in a worktree its launch made (#7003)",
 	async () => {
 		const fixture = await trustFixture();
 		const inside = fixture.folder(join(fixture.parent, "packages", "app"), "inside-untrusted");
@@ -259,7 +259,7 @@ function* trustCorpus(): Generator<ChildFolderTrust> {
 							};
 }
 
-test("the child folder trust rule holds its invariants over every combination of what it reads", () => {
+test("the child folder trust rule holds its invariants over every combination of what it reads (#7003)", () => {
 	let checked = 0;
 	for (const input of trustCorpus()) {
 		checked++;
@@ -294,7 +294,7 @@ function withProjectResources(path: string): string {
 	return path;
 }
 
-test("a child's folder settings follow the folder it works in, across links, look-alike names and saved decisions", async () => {
+test("a child's folder settings follow the folder it works in, across links, look-alike names and saved decisions (#7003)", async () => {
 	const root = tempRoot();
 	const agentDir = join(root, "agent");
 	mkdirSync(agentDir);
@@ -363,7 +363,7 @@ test("a child's folder settings follow the folder it works in, across links, loo
 	assert.equal(untrustedParent.isProjectTrusted(), false, "an untrusted parent's child gets the untrusted settings");
 });
 
-test("a restored child in a worktree its launch made keeps the parent's trust, and one in a plain folder does not", async () => {
+test("a restored child in a worktree its launch made keeps the parent's trust, and one in a plain folder does not (#7003)", async () => {
 	const cwd = tempRoot();
 	const store = new MemorySessionStore();
 	const parent = await SessionManager.create(store, cwd);
