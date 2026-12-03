@@ -8,6 +8,10 @@
 - The bundled `tmux` skill now opens tmux sessions only for interactive terminal work, and says that `wait-for-text.sh` reads panes on the default tmux server; for a custom socket, capture the pane with `tmux -S <socket-path>` ([#6999](https://github.com/bastani-inc/atomic/pull/6999))
 - The bundled `tdd` skill now applies its test gate when you change a test as well as when you add one, and tells you to test through the caller when a helper's test would still pass with that caller broken. Test audits no longer aim for less production code ([#6999](https://github.com/bastani-inc/atomic/pull/6999))
 
+### Fixed
+
+- A subagent sent to another folder with `cwd` now uses that folder's own trust decision instead of the launching session's: it loads that folder's project extensions, MCP servers and other project resources only when the folder is saved as trusted, has nothing that needs trust, or `defaultProjectTrust` is `"always"`, and its result says when they were skipped. In the launching session's folder and its subfolders a subagent keeps the session's trust, except in a subfolder saved as not trusted, or in a subfolder that needs trust when the session is trusted only because its own folder needs none. A subagent in a worktree its launch made with `worktree: true` or a named worktree gets the trust of the folder the worktree was made from, and no subagent is ever trusted when the launching session is not ([#7003](https://github.com/bastani-inc/atomic/pull/7003))
+
 ## [0.10.27] - 2026-12-02
 
 ### Fixed

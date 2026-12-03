@@ -18,6 +18,7 @@ export interface NamedWorktreeRequest {
 
 export interface NamedWorktree {
 	readonly repo: string;
+	readonly source: string;
 	readonly path: string;
 	readonly agentCwd: string;
 	readonly branch: string;
@@ -492,6 +493,7 @@ export async function ensureNamedWorktree(
 			deadline = performance.now() + CONCURRENT_ADD_WAIT_MS;
 			const ready = async (): Promise<NamedWorktree> => ({
 				repo,
+				source: cwd,
 				path: worktreePath,
 				agentCwd: await withAgentCwd(worktreePath, cwdRelative),
 				branch,
