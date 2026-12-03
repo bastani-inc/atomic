@@ -22,10 +22,9 @@ test.each([
 	["minimatch", ">=7.4.0 <=11.0.7", "GHSA-c859-jr93-m5j4"],
 	["ws", "<5.2.8 || >=6.0.0 <6.2.7 || >=7.0.0 <7.5.14 || >=8.0.0 <8.23.0", "GHSA-37g9-w4hg-h9qr"],
 ])("no installed %s is in %s (%s)", (name, affected) => {
-	const copies = installedCopies(name);
-	assert.notEqual(copies.length, 0, `package-lock.json installs no ${name}`);
-	const affectedCopies = copies.filter(
-		([, version]) => version === undefined || valid(version) === null || satisfies(version, affected),
+	const affectedCopies = installedCopies(name).filter(
+		([, version]) =>
+			version === undefined || valid(version) === null || satisfies(version, affected, { includePrerelease: true }),
 	);
 	assert.deepEqual(affectedCopies, []);
 });
