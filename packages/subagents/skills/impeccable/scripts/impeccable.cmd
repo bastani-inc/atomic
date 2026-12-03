@@ -13,7 +13,9 @@ rem - The unversioned user binary and the PATH candidate are validated with
 rem   the engine-probe handshake (see :probe) so the retired 3.x npm CLI,
 rem   whose bin is also named impeccable, is never exec'd. The sibling binary
 rem   must also report the version in VERSION: it is not tracked, so a skill
-rem   upgrade can leave an old engine in place. IMPECCABLE_BIN stays trusted.
+rem   upgrade can leave an old engine in place. The user binary outlives every
+rem   skill upgrade, so it must report that version too. IMPECCABLE_BIN stays
+rem   trusted.
 rem - Downloads and the version-pinned cache are verified via certutil
 rem   against engine-checksums.txt next to this file, and fail closed; a
 rem   .verified stamp lets later runs skip hashing the cache while it holds
@@ -21,12 +23,23 @@ rem   the manifest digest and the binary's size and is not older than the
 rem   binary. On ARM64 the arm64 asset is tried first and the x64 asset is the
 rem   fallback (Windows on ARM runs x64 binaries), each only when the manifest
 rem   has a line for it.
+rem - Nothing is resolved from the working directory, which may be a project
+rem   nobody has vetted (#1735). cmd looks there before PATH for every command
+rem   run by name unless NoDefaultCurrentDirectoryInExePath is set, and so
+rem   does where unless it is given $PATH. The engine runs without the
+rem   variable when this launcher set it, so its own child shells behave as
+rem   they did.
+set "cwd_guard="
+if not defined NoDefaultCurrentDirectoryInExePath set "cwd_guard=1"& set "NoDefaultCurrentDirectoryInExePath=1"
 if not defined IMPECCABLE_SKILL_DIR set "IMPECCABLE_SKILL_DIR=%~dp0.."
 if not defined IMPECCABLE_SELF set "IMPECCABLE_SELF=%~f0"
 rem Atomic ships this skill inside its own release and cannot self-update, so
 rem the engine's daily update check and its anonymous concept-roll ping stay off.
+rem Its sign-in offers stay off too, even when another install of the engine
+rem cached the account service's offer in the shared .impeccable folder.
 if not defined IMPECCABLE_NO_TELEMETRY set "IMPECCABLE_NO_TELEMETRY=1"
 if not defined IMPECCABLE_NO_UPDATE_CHECK set "IMPECCABLE_NO_UPDATE_CHECK=1"
+if not defined IMPECCABLE_NO_SIGN_IN_OFFER set "IMPECCABLE_NO_SIGN_IN_OFFER=1"
 set "arch=x64"
 if /I "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "arch=arm64"
 
@@ -56,7 +69,15 @@ set "home_bin=%USERPROFILE%\.impeccable\bin\impeccable.exe"
 if not exist "%home_bin%" goto no_home_bin
 if defined IMPECCABLE_LAUNCHER_PROBE goto no_home_bin
 call :probe "%home_bin%"
-if not "%probe_ok%"=="1" goto no_home_bin
+if not "%probe_ok%"=="1" goto home_bin_stale
+if not defined version goto home_bin_ok
+if "%probe_version%"=="%version%" goto home_bin_ok
+:home_bin_stale
+if not defined version goto no_home_bin
+if not defined probe_version set "probe_version=unknown"
+echo impeccable: skipping "%home_bin%": it reports engine %probe_version% but this skill pins %version%; delete it to stop this warning 1>&2
+goto no_home_bin
+:home_bin_ok
 set "run=%home_bin%"
 goto run
 :no_home_bin
@@ -106,10 +127,11 @@ rem where also lists npm's extensionless POSIX shim, which cmd cannot run:
 rem take the first match with a runnable extension.
 rem Loop letters c and k are not path modifiers, so %%~xc reads as the
 rem extension of c and never as a loop variable followed by text.
-for /f "delims=" %%c in ('where impeccable 2^>nul') do if not defined path_bin for %%k in (.exe .com .cmd .bat) do if /I "%%~xc"=="%%k" set "path_bin=%%c"
+for /f "delims=" %%c in ('where $PATH:impeccable 2^>nul') do if not defined path_bin for %%k in (.exe .com .cmd .bat) do if /I "%%~xc"=="%%k" set "path_bin=%%c"
 if not defined path_bin goto download
 call :probe "%path_bin%"
 if not "%probe_ok%"=="1" goto download
+if defined cwd_guard set "NoDefaultCurrentDirectoryInExePath="
 for %%k in ("%path_bin%") do set "path_ext=%%~xk"
 if /I "%path_ext%"==".cmd" goto path_shim
 if /I "%path_ext%"==".bat" goto path_shim
@@ -127,7 +149,7 @@ if defined IMPECCABLE_LAUNCHER_PROBE exit /b 127
 if not defined version goto fail
 call :read_expected
 if not defined expected if not defined expected_x64 goto no_checksum
-where curl.exe >nul 2>nul
+where $PATH:curl.exe >nul 2>nul
 if errorlevel 1 goto curl_missing
 if not defined IMPECCABLE_DOWNLOAD_BASE set "IMPECCABLE_DOWNLOAD_BASE=https://github.com/pbakaus/impeccable/releases/download"
 if exist "%IMPECCABLE_HOME%\bin\%version%\" goto cache_ready
@@ -290,6 +312,7 @@ echo impeccable: could not cache the verified download: %url% 1>&2
 exit /b 127
 
 :run
+if defined cwd_guard set "NoDefaultCurrentDirectoryInExePath="
 "%run%" %*
 exit /b %errorlevel%
 
