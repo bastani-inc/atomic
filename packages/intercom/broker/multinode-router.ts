@@ -1667,6 +1667,7 @@ export class MultiNodeRouter {
 		}
 		if (binding.status === "refused") {
 			entry.unbound = true;
+			this.lostSessionId(session, entry);
 			return false;
 		}
 		// #5607: another live registration of the same session owns the id (it took it once this registration's
@@ -2981,7 +2982,7 @@ export class MultiNodeRouter {
 				},
 			};
 			const local = this.host.sessions.get(ask.senderSessionId);
-			if (local !== undefined) {
+			if (local !== undefined && (await this.holdsSessionId(ask.senderSessionId, local.registrationReturnAddress))) {
 				// #5145: a broker that stopped after queueing this failure, before it cleared the ask, left the failure to its
 				// row: this broker's outbox scans deliver it (at the asker's registration and every backup poll, which runs
 				// before this sweep), or already did, so only the ask is settled here. A row that expired was never delivered.
@@ -4725,6 +4726,11 @@ export class MultiNodeRouter {
 			if (matched.status !== "match") continue;
 			if (alias !== undefined && replySenderSessionId === alias.id) await this.confirmAlias(request, alias);
 			if (late.abandoned || !this.sameLocalTarget(target)) return request;
+			if (!(await this.holdsSessionId(target.info.id, target.registrationReturnAddress))) {
+				const entry = this.presence.get(target);
+				if (entry !== undefined) this.lostSessionId(target, entry);
+				return request;
+			}
 			const sending = answering(replySenderSessionId);
 			// Its alias lost meanwhile authorizes nothing; one held unconfirmed leaves the shared route where it is.
 			if (sending === UNCERTAIN_ALIAS || (sending === request && replySenderSessionId !== request.from.info.id))
@@ -6092,7 +6098,12 @@ export class MultiNodeRouter {
 				if (frame.message.expectsReply === true) {
 					const asker = this.host.sessions.get(frame.from.id);
 					// The asker is here too: the reply takes the local path, which answers only local routes.
-					if (asker !== undefined) this.host.pendingQuestions.record(frame.from.id, recipient.info.id, frame.message.id);
+					if (
+						asker !== undefined &&
+						asker.registrationReturnAddress ===
+							(frame.senderIdentity === undefined ? undefined : returnAddressOf(frame.senderIdentity))
+					)
+						this.host.pendingQuestions.record(frame.from.id, recipient.info.id, frame.message.id);
 					else {
 						await this.state.pendingAsks.record({
 							senderSessionId: frame.from.id,
