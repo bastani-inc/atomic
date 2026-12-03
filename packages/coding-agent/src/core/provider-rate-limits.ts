@@ -14,6 +14,8 @@ export interface ProviderRateLimitSnapshot {
 
 interface ProviderLimit {
 	cooldownUntil: number;
+	sharedCooldownUntil?: number;
+	modelCooldowns?: Map<string, number>;
 	/** Quota exhaustion: the walk skips this account until then, but requests are not held back. */
 	unavailableUntil: number;
 	rateLimitCount: number;
@@ -26,6 +28,7 @@ interface ProviderLimit {
 export interface ProviderLimitScope {
 	readonly key: string;
 	readonly account?: string;
+	readonly origin?: string;
 }
 
 interface ProviderLimitState {
@@ -196,6 +199,30 @@ export function providerCooldownMs(
 	return Math.max(0, until - now);
 }
 
+function knownCooldownUntil(limit: ProviderLimit, model: string): number {
+	if (limit.modelCooldowns === undefined) return limit.cooldownUntil;
+	const shared = limit.sharedCooldownUntil ?? 0;
+	const explained = Math.max(shared, ...limit.modelCooldowns.values());
+	return Math.max(
+		limit.cooldownUntil > explained ? limit.cooldownUntil : shared,
+		limit.modelCooldowns.get(model) ?? 0,
+	);
+}
+
+export function providerKnownCooldownMs(
+	provider: string | undefined,
+	model: string,
+	now = Date.now(),
+	account?: string | null,
+): number {
+	if (provider === undefined) return 0;
+	const until = Math.max(
+		0,
+		...scopedLimits(provider, model, account).map((limit) => knownCooldownUntil(limit, model)),
+	);
+	return Math.max(0, until - now);
+}
+
 /** Time until an exhausted quota on the provider (and, when given, this model) resets. */
 export function providerUnavailableMs(
 	provider: string | undefined,
@@ -208,10 +235,12 @@ export function providerUnavailableMs(
 	return Math.max(0, until - now);
 }
 
-export function providerAdmissionDelayMs(provider: string, model?: string, account?: string): number {
+export function providerAdmissionDelayMs(provider: string, model?: string, account?: string, retryCapMs = 0): number {
 	const limit = state.providers.get(provider);
 	const now = Date.now();
-	const cooldown = providerCooldownMs(provider, model, now, account ?? null);
+	let cooldown = providerCooldownMs(provider, model, now, account ?? null);
+	if (retryCapMs > 0 && cooldown > retryCapMs && model !== undefined)
+		cooldown = providerKnownCooldownMs(provider, model, now, account ?? null);
 	if (!limit?.budget) return cooldown;
 	limit.requests = limit.requests.filter((timestamp) => timestamp > now - limit.budget!.intervalMs);
 	const budgetDelay =
@@ -221,8 +250,8 @@ export function providerAdmissionDelayMs(provider: string, model?: string, accou
 	return Math.max(cooldown, budgetDelay);
 }
 
-export function tryAdmitProviderRequest(provider: string, model?: string, account?: string): number {
-	const delay = providerAdmissionDelayMs(provider, model, account);
+export function tryAdmitProviderRequest(provider: string, model?: string, account?: string, retryCapMs = 0): number {
+	const delay = providerAdmissionDelayMs(provider, model, account, retryCapMs);
 	if (delay === 0) {
 		const limit = state.providers.get(provider);
 		if (limit?.budget) limit.requests.push(Date.now());
@@ -376,9 +405,11 @@ export function providerLimitScope(
 	model?: string,
 	account?: string,
 ): ProviderLimitScope {
+	const accountScope = account === undefined ? {} : { account };
 	// An account quota can name the model that encountered it without limiting the quota to that model.
-	const perModel = model !== undefined && isProviderRateLimit(error) && failureNamesModel(error, model);
-	return { key: perModel ? modelLimitKey(provider, model) : provider, ...(account === undefined ? {} : { account }) };
+	if (model !== undefined && isProviderRateLimit(error) && failureNamesModel(error, model))
+		return { key: modelLimitKey(provider, model), ...accountScope };
+	return { key: provider, ...accountScope, ...(model === undefined ? {} : { origin: model }) };
 }
 
 /** Hold requests for an explicit wait after a server error, without counting the error as throttling. */
@@ -422,10 +453,20 @@ function raiseLimit(
 	until: number,
 ): ProviderRateLimitObservation | undefined {
 	const limit = limitForScope(scope);
+	if (kind === "cooldown" && !scope.key.includes("/")) attributeCooldown(limit, scope.origin, until);
 	const field = kind === "unavailable" ? "unavailableUntil" : "cooldownUntil";
 	if (until <= limit[field]) return undefined;
 	limit[field] = until;
 	return { ...observationScope(scope), kind, untilEpochMs: until };
+}
+
+function attributeCooldown(limit: ProviderLimit, origin: string | undefined, until: number): void {
+	if (origin === undefined) {
+		limit.sharedCooldownUntil = Math.max(limit.sharedCooldownUntil ?? 0, until);
+		return;
+	}
+	limit.modelCooldowns ??= new Map();
+	limit.modelCooldowns.set(origin, Math.max(limit.modelCooldowns.get(origin) ?? 0, until));
 }
 
 /**

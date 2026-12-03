@@ -1,5 +1,5 @@
 import type { Api, AssistantMessage, Model, RetryDeadline, StreamOptions } from "@bastani/atomic-ai";
-import { ProviderRetryTransport } from "@bastani/atomic-ai/utils/provider-retry";
+import { DEFAULT_MAX_RETRY_DELAY_MS, ProviderRetryTransport } from "@bastani/atomic-ai/utils/provider-retry";
 import {
 	readBoundedErrorBody,
 	remainingRequestTimeoutMs,
@@ -16,6 +16,7 @@ import {
 	markProviderRateLimitObserved,
 	type ProviderLimitScope,
 	providerAdmissionTurn,
+	providerKnownCooldownMs,
 	providerLimitScope,
 	providerRequestGate,
 	recordProviderRateLimit,
@@ -50,15 +51,43 @@ interface StreamAdmissionState {
 	callerSignal?: AbortSignal;
 	timeoutMs?: number;
 	admissionTimeoutMs?: number;
+	retryCapMs: number;
 	observedRateLimit: boolean;
 	observedQuotaExhaustion: boolean;
 	observedServerCooldown?: boolean;
 	/** The limit the observed 429/402 response was recorded against. */
 	observedScope?: ProviderLimitScope;
+	refused?: boolean;
 }
 
 const streamAdmission = asyncScope<StreamAdmissionState>();
 const admittedFetches = new WeakMap<typeof fetch, Map<string, { account?: string; fetch: typeof fetch }>>();
+
+function refusedWaitMs(
+	provider: string,
+	model: string,
+	account: string | undefined,
+	retryCapMs: number,
+): number | undefined {
+	if (!(retryCapMs > 0)) return undefined;
+	const wait = providerKnownCooldownMs(provider, model, Date.now(), account ?? null);
+	return wait > retryCapMs ? wait : undefined;
+}
+
+function refusalReason(waitMs: number): string {
+	return `Rate limited: an earlier response asked to wait ${Math.ceil(waitMs / 1000)}s more.`;
+}
+
+export class ProviderCooldownRefusal extends Error {
+	readonly status = 429;
+	readonly retryAfterMs: number;
+
+	constructor(retryAfterMs: number) {
+		super(`429 Too Many Requests: ${refusalReason(retryAfterMs)}`);
+		this.name = "ProviderCooldownRefusal";
+		this.retryAfterMs = retryAfterMs;
+	}
+}
 
 function providerFetch(provider: string, model: string, originalFetch: typeof fetch, account?: string): typeof fetch {
 	let providers = admittedFetches.get(originalFetch);
@@ -77,6 +106,18 @@ function providerFetch(provider: string, model: string, originalFetch: typeof fe
 			state.observedQuotaExhaustion = false;
 			state.observedServerCooldown = false;
 			state.observedScope = undefined;
+			state.refused = false;
+		}
+		const refused = refusedWaitMs(provider, model, account, state?.retryCapMs ?? DEFAULT_MAX_RETRY_DELAY_MS);
+		if (refused !== undefined) {
+			if (state) {
+				state.observedRateLimit = true;
+				state.refused = true;
+			}
+			return Response.json(
+				{ type: "error", error: { type: "rate_limit_error", message: refusalReason(refused) } },
+				{ status: 429, headers: { "retry-after-ms": String(refused) } },
+			);
 		}
 		const startedAt = performance.now();
 		const response = await originalFetch(input, init);
@@ -105,15 +146,16 @@ function providerFetch(provider: string, model: string, originalFetch: typeof fe
 		} else if (response.ok) recordProviderSuccess(provider, model, account);
 		return response;
 	}, originalFetch);
-	const admitted = createFetchWithAdmission(observedFetch, (signal, retryDeadline) => {
+	const admitted = createFetchWithAdmission(observedFetch, async (signal, retryDeadline) => {
 		const state = streamAdmission.getStore();
-		return waitForAdmission(
+		await waitForAdmission(
 			provider,
 			model,
 			signal ?? state?.callerSignal,
 			state?.outerRetryDeadline ?? retryDeadline,
 			state?.admissionTimeoutMs,
 			account,
+			state?.retryCapMs,
 		);
 	});
 	providers.set(key, { account, fetch: admitted });
@@ -144,7 +186,8 @@ async function waitForAdmission(
 	retryDeadline?: RetryDeadline,
 	timeoutMs: number = SETTINGS_DEFAULTS.httpIdleTimeoutMs,
 	account?: string,
-): Promise<void> {
+	retryCapMs = DEFAULT_MAX_RETRY_DELAY_MS,
+): Promise<number | undefined> {
 	const controller = new AbortController();
 	const signal = callerSignal ? AbortSignal.any([callerSignal, controller.signal]) : controller.signal;
 	const retryAt = typeof retryDeadline === "number" ? retryDeadline : retryDeadline?.at;
@@ -170,13 +213,15 @@ async function waitForAdmission(
 				await turn;
 				check();
 			}
-			const delay = tryAdmitProviderRequest(provider, model, account);
+			const refused = refusedWaitMs(provider, model, account, retryCapMs);
+			if (refused !== undefined) return refused;
+			const delay = tryAdmitProviderRequest(provider, model, account, retryCapMs);
 			if (delay === 0) {
 				const gate = providerRequestGate();
 				if (gate) await raceWithAbortSignal(Promise.resolve(gate(provider, model, signal)), signal);
 				// A gate can settle on the same tick as Esc or the deadline; never dispatch in that case.
 				check();
-				return;
+				return undefined;
 			}
 			await sleepForAdmission(Date.now() + Math.min(delay, 60_000), signal);
 			queued = true;
@@ -206,6 +251,7 @@ export async function admitProviderStream(
 		callerSignal: options.signal,
 		timeoutMs: options.timeoutMs,
 		admissionTimeoutMs: options[providerAdmissionTimeout],
+		retryCapMs: options.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS,
 	};
 	if (options[assistantRetryAttempt]) state.outerRetryDeadline = options.retryDeadline;
 	const usesFetch =
@@ -217,14 +263,16 @@ export async function admitProviderStream(
 			fetch: providerFetch(model.provider, model.id, options.fetch ?? globalThis.fetch, account),
 		};
 	} else {
-		await waitForAdmission(
+		const refused = await waitForAdmission(
 			model.provider,
 			model.id,
 			options.signal,
 			state.outerRetryDeadline,
 			state.admissionTimeoutMs,
 			account,
+			state.retryCapMs,
 		);
+		if (refused !== undefined) throw new ProviderCooldownRefusal(refused);
 		// Google's SDK accepts fetch but, unlike the OpenAI adapters, is admitted before the stream is opened.
 		if (
 			state.outerRetryDeadline !== undefined &&
@@ -248,6 +296,7 @@ export async function admitProviderStream(
 			if (state.observedRateLimit && error.stopReason === "error" && !isProviderLimitFailure(error)) {
 				error.errorMessage = `429 Too Many Requests: ${error.errorMessage ?? "provider rate limited the request"}`;
 			}
+			if (state.refused) return;
 			if (!isProviderLimitFailure(error)) {
 				if (!state.observedServerCooldown) recordProviderServerRetryHint(model.provider, error, account);
 				return;

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A rate limit that asks for a wait longer than `retry.provider.maxRetryDelayMs` no longer stalls later requests on the same account. Before, after one model's HTTP 429 asked for hours, every later request on that account, such as another subagent, a subagent relaunched on its fallback model, or the parent session's next turn, waited up to `httpIdleTimeoutMs` (10 minutes by default) and then retried, so subagents stayed running and `atomic -p` did not exit. Now a request to the model that was told to wait fails at once with the retry-limit message, so its `fallbackModels` apply, and a request to another model is sent without waiting, because a 429 that does not name its model may limit only that model. A fallback chain still skips the account's other models when a later fallback uses another account, and otherwise tries the next one once. A long wait from a server error's retry advice or from another Atomic process still fails every model on the account at once. With `maxRetryDelayMs` set to `0`, requests wait as before ([#6997](https://github.com/bastani-inc/atomic/issues/6997))
+
 ## [0.10.27] - 2026-12-02
 
 Atomic keeps log output out of the chat, finds its storage without freezing or searching large directories, resumes faster, keeps MCP tools active, and makes invalid tool calls name every problem.

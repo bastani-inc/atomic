@@ -1,0 +1,331 @@
+import "../helpers/provider-rate-limit-isolation.js";
+import assert from "node:assert/strict";
+import type { Api, AssistantMessage, Model, Provider } from "@bastani/atomic-ai";
+import { createAssistantMessageEventStream } from "@bastani/atomic-ai/compat";
+import { afterEach, beforeEach, test, vi } from "vitest";
+import { AuthStorage } from "../../packages/coding-agent/src/core/auth-storage.js";
+import { ModelRuntime } from "../../packages/coding-agent/src/core/model-runtime.js";
+import { providerAccount } from "../../packages/coding-agent/src/core/provider-account.js";
+import {
+	applyProviderRateLimitObservation,
+	providerCooldownMs,
+	providerKnownCooldownMs,
+	providerRateLimitSnapshot,
+	recordProviderRateLimit,
+	recordProviderServerRetryHint,
+} from "../../packages/coding-agent/src/core/provider-rate-limits.js";
+import { admitProviderStream } from "../../packages/coding-agent/src/core/provider-request-admission.js";
+
+beforeEach(() => vi.useFakeTimers());
+afterEach(() => vi.useRealTimers());
+
+const provider = "shared-account";
+const apiKey = "fixture-key";
+
+function model(id: string, api: Api = "anthropic-messages"): Model<Api> {
+	return {
+		id,
+		name: id,
+		api,
+		provider,
+		baseUrl: "https://api.shared-account.test",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1000,
+		maxTokens: 100,
+	};
+}
+
+function answering(response: () => Response) {
+	const sent: string[] = [];
+	const fetch: typeof globalThis.fetch = Object.assign(async (input: Parameters<typeof globalThis.fetch>[0]) => {
+		sent.push(String(input));
+		return response();
+	}, globalThis.fetch);
+	return { sent, fetch };
+}
+
+const unnamedRateLimit = (retryAfter: string) => () =>
+	Response.json(
+		{ type: "error", error: { type: "rate_limit_error", message: "This request would exceed your rate limit." } },
+		{ status: 429, headers: { "retry-after": retryAfter } },
+	);
+
+type Source =
+	| "an unnamed 429 from model-b"
+	| "a 429 naming model-b"
+	| "a 503 retry hint"
+	| "another process's limit on the provider"
+	| "another process's limit on model-b";
+
+async function record(source: Source, retryAfter: string): Promise<void> {
+	if (source === "another process's limit on the provider" || source === "another process's limit on model-b") {
+		const applied = applyProviderRateLimitObservation({
+			provider,
+			...(source === "another process's limit on model-b" ? { model: "model-b" } : {}),
+			kind: "cooldown",
+			untilEpochMs: Date.now() + Number(retryAfter) * 1000,
+		});
+		assert.equal(applied, true);
+		return;
+	}
+	const failure =
+		source === "an unnamed 429 from model-b"
+			? unnamedRateLimit(retryAfter)
+			: source === "a 429 naming model-b"
+				? () =>
+						Response.json(
+							{ type: "error", error: { type: "rate_limit_error", message: "Rate limit reached for model-b." } },
+							{ status: 429, headers: { "retry-after": retryAfter } },
+						)
+				: () =>
+						Response.json(
+							{ error: { message: "Backend down." } },
+							{ status: 503, headers: { "retry-after": retryAfter } },
+						);
+	const server = answering(failure);
+	const failing = model("model-b");
+	const admission = await admitProviderStream(failing, { apiKey, fetch: server.fetch }, false);
+	await admission.run(() => admission.options.fetch!(failing.baseUrl));
+	assert.equal(server.sent.length, 1);
+}
+
+async function request(
+	target: string,
+	options: { maxRetryDelayMs?: number; signal?: AbortSignal } = {},
+	response: () => Response = () => new Response(null, { status: 200 }),
+) {
+	const server = answering(response);
+	const requested = model(target);
+	const admission = await admitProviderStream(requested, { apiKey, fetch: server.fetch, ...options }, false);
+	const outcome: { response?: Response; error?: unknown } = {};
+	const done = admission
+		.run(() => admission.options.fetch!(requested.baseUrl))
+		.then(
+			(answer) => {
+				outcome.response = answer;
+			},
+			(error: unknown) => {
+				outcome.error = error;
+			},
+		);
+	await vi.advanceTimersByTimeAsync(0);
+	return { sent: server.sent, outcome, done };
+}
+
+const longWait = "11981";
+const corpus: readonly (readonly [Source, string, "refused" | "sent"])[] = [
+	["an unnamed 429 from model-b", "model-b", "refused"],
+	["an unnamed 429 from model-b", "model-a", "sent"],
+	["a 429 naming model-b", "model-b", "refused"],
+	["a 429 naming model-b", "model-a", "sent"],
+	["a 503 retry hint", "model-b", "refused"],
+	["a 503 retry hint", "model-a", "refused"],
+	["another process's limit on the provider", "model-b", "refused"],
+	["another process's limit on the provider", "model-a", "refused"],
+	["another process's limit on model-b", "model-b", "refused"],
+	["another process's limit on model-b", "model-a", "sent"],
+];
+
+test.each(corpus)(
+	"after %s asks for 11981s, a request to %s is %s at once under the default 60s retry cap (#6997)",
+	async (source, target, expected) => {
+		await record(source, longWait);
+		vi.advanceTimersByTime(1000);
+		const count = providerRateLimitSnapshot(provider)?.rateLimitCount;
+		const { sent, outcome } = await request(target);
+		assert.ok(outcome.response, `the request is still held: ${String(outcome.error)}`);
+		if (expected === "sent") {
+			assert.equal(sent.length, 1);
+			assert.equal(outcome.response.status, 200);
+			return;
+		}
+		assert.equal(sent.length, 0);
+		assert.equal(outcome.response.status, 429);
+		assert.equal(outcome.response.headers.get("retry-after-ms"), "11980000");
+		assert.equal(providerRateLimitSnapshot(provider)?.rateLimitCount, count);
+		const again = await request(target);
+		assert.equal(again.outcome.response?.headers.get("retry-after-ms"), "11980000");
+	},
+);
+
+test.each(corpus.filter(([, , expected]) => expected === "refused"))(
+	"with the retry cap disabled, %s still holds a request to %s instead of failing it (#6997)",
+	async (source, target) => {
+		await record(source, longWait);
+		const controller = new AbortController();
+		const { sent, outcome, done } = await request(target, { maxRetryDelayMs: 0, signal: controller.signal });
+		await vi.advanceTimersByTimeAsync(60_001);
+		assert.equal(sent.length, 0);
+		assert.deepEqual(outcome, {});
+		controller.abort(new Error("Esc"));
+		await done;
+		assert.equal(sent.length, 0);
+	},
+);
+
+test.each(["model-a", "model-b"])(
+	"an unnamed 429 asking for 30s, within the retry cap, still holds a request to %s for that long (#6997)",
+	async (target) => {
+		await record("an unnamed 429 from model-b", "30");
+		const { sent, done } = await request(target);
+		await vi.advanceTimersByTimeAsync(29_999);
+		assert.equal(sent.length, 0);
+		await vi.advanceTimersByTimeAsync(2);
+		await done;
+		assert.equal(sent.length, 1);
+	},
+);
+
+test("a model sent past another model's limit that is then limited itself is answered locally afterwards (#6997)", async () => {
+	await record("an unnamed 429 from model-b", longWait);
+	const probe = await request("model-a", {}, unnamedRateLimit(longWait));
+	assert.equal(probe.sent.length, 1);
+	assert.equal(probe.outcome.response?.status, 429);
+	const account = providerAccount(model("model-a"), { apiKey });
+	assert.equal(providerCooldownMs(provider, "model-a", Date.now(), account), 11_981_000);
+	const next = await request("model-a");
+	assert.equal(next.sent.length, 0);
+	assert.equal(next.outcome.response?.headers.get("retry-after-ms"), "11981000");
+	const other = await request("model-c");
+	assert.equal(other.sent.length, 1);
+});
+
+async function nativeRuntime(dispatched: string[]) {
+	const runtime = await ModelRuntime.create({
+		credentials: AuthStorage.inMemory(),
+		modelsPath: null,
+		allowModelNetwork: false,
+	});
+	const models = ["model-a", "model-b"].map((id) => model(id, "google-generative-ai"));
+	const stream: Provider["stream"] = (requested) => {
+		dispatched.push(requested.id);
+		const failed = requested.id === "model-b";
+		const message: AssistantMessage = {
+			role: "assistant",
+			api: requested.api,
+			provider,
+			model: requested.id,
+			content: failed ? [] : [{ type: "text", text: "ok" }],
+			stopReason: failed ? "error" : "stop",
+			...(failed ? { errorMessage: "429 Too Many Requests: rate limit exceeded", retryAfterMs: 11_981_000 } : {}),
+			timestamp: Date.now(),
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+		};
+		const output = createAssistantMessageEventStream();
+		output.push(
+			failed ? { type: "error", reason: "error", error: message } : { type: "done", reason: "stop", message },
+		);
+		return output;
+	};
+	runtime.registerNativeProvider({
+		id: provider,
+		name: provider,
+		getModels: () => models,
+		auth: { apiKey: { name: "fixture", resolve: async () => ({ auth: { apiKey }, source: "stored" }) } },
+		stream,
+		streamSimple: stream,
+	});
+	return { runtime, models };
+}
+
+test("a provider admitted before its stream opens answers a known over-cap limit as a rate limit without sending (#6997)", async () => {
+	const dispatched: string[] = [];
+	const { runtime, models } = await nativeRuntime(dispatched);
+	const [modelA, modelB] = models as [Model<Api>, Model<Api>];
+	const first = await runtime.completeSimple(modelB, { messages: [] }, { maxRetryDelayMs: 60_000 });
+	assert.equal(first.retryAfterMs, 11_981_000);
+	const relaunch = runtime.completeSimple(modelB, { messages: [] }, { maxRetryDelayMs: 60_000 });
+	const other = runtime.completeSimple(modelA, { messages: [] }, { maxRetryDelayMs: 60_000 });
+	await vi.advanceTimersByTimeAsync(0);
+	const refused = await relaunch;
+	assert.equal(refused.stopReason, "error");
+	assert.match(refused.errorMessage ?? "", /^429 /);
+	assert.equal(refused.retryAfterMs, 11_981_000);
+	assert.equal((await other).stopReason, "stop");
+	assert.deepEqual(dispatched, ["model-b", "model-a"]);
+});
+
+interface LimitEvent {
+	readonly name: string;
+	readonly hintMs: number;
+	readonly from?: string;
+	readonly names?: string;
+	readonly record: (account: string) => void;
+}
+
+const limitEvents: readonly LimitEvent[] = [
+	{
+		name: "an unnamed 429 from model-a",
+		hintMs: 100_000,
+		from: "model-a",
+		record: (account) => recordProviderRateLimit(account, { status: 429, retryAfterMs: 100_000 }, "model-a"),
+	},
+	{
+		name: "an unnamed 429 from model-b",
+		hintMs: 11_981_000,
+		from: "model-b",
+		record: (account) => recordProviderRateLimit(account, { status: 429, retryAfterMs: 11_981_000 }, "model-b"),
+	},
+	{
+		name: "a 429 naming model-b",
+		hintMs: 200_000,
+		names: "model-b",
+		record: (account) =>
+			recordProviderRateLimit(
+				account,
+				{ status: 429, retryAfterMs: 200_000, message: "Rate limit reached for model-b." },
+				"model-b",
+			),
+	},
+	{
+		name: "a 503 retry hint",
+		hintMs: 300_000,
+		record: (account) => recordProviderServerRetryHint(account, { status: 503, retryAfterMs: 300_000 }),
+	},
+	{
+		name: "another process's limit",
+		hintMs: 400_000,
+		record: (account) =>
+			applyProviderRateLimitObservation({ provider: account, kind: "cooldown", untilEpochMs: Date.now() + 400_000 }),
+	},
+];
+
+function sequences(length: number): LimitEvent[][] {
+	if (length === 0) return [[]];
+	return sequences(length - 1).flatMap((prefix) => limitEvents.map((event) => [...prefix, event]));
+}
+
+test("every sequence of up to three limits holds each model for its own limits and the account's, and never less later (#6997)", () => {
+	const all = [1, 2, 3].flatMap(sequences);
+	assert.equal(all.length, 155);
+	for (const [index, sequence] of all.entries()) {
+		const account = `sequence-${index}`;
+		for (const [step, event] of sequence.entries()) {
+			event.record(account);
+			const seen = sequence.slice(0, step + 1);
+			const label = seen.map((entry) => entry.name).join(", then ");
+			const hint = (matches: (entry: LimitEvent) => boolean) =>
+				Math.max(0, ...seen.filter(matches).map((entry) => entry.hintMs));
+			for (const target of ["model-a", "model-b", "model-c"]) {
+				const shared = hint((entry) => entry.from === undefined && entry.names === undefined);
+				const own = hint((entry) => entry.from === target || entry.names === target);
+				const anyUnnamed = hint((entry) => entry.from !== undefined);
+				assert.equal(providerKnownCooldownMs(account, target), Math.max(shared, own), `${target} after ${label}`);
+				assert.equal(
+					providerCooldownMs(account, target),
+					Math.max(shared, own, anyUnnamed),
+					`${target} after ${label}`,
+				);
+			}
+		}
+	}
+});
