@@ -602,7 +602,7 @@ async function constructAgentSession(
 				modelFallbackReason = result.fallbackReason ?? "no-models-available";
 			}
 		} else if (modelFallbackMessage) {
-			modelFallbackMessage += `. Using ${model.provider}/${model.id}`;
+			modelFallbackMessage += `. Using ${formatModelLabel(model)}`;
 		}
 	}
 

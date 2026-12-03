@@ -34,7 +34,7 @@ const REFRESH_MARGIN_MS = 5 * 60_000;
  * answer would arrive after the connection already failed.
  */
 const DEFAULT_TIMEOUT_MS = 8_000;
-/** The longest part of an SDK's failure message an error carries. */
+/** The longest part of an SDK's failure message an error carries, cut after redaction so no token is split. */
 const DETAIL_LIMIT = 300;
 /** A run of characters long enough to be a token, signature or key an SDK might quote in a failure. */
 const CREDENTIAL_SHAPE = /[\w+=.-]{32,}/g;
@@ -217,8 +217,8 @@ export function createCloudPasswordProvider(options) {
 			const message = String(/** @type {Error} */ (error)?.message ?? error)
 				.replace(/\s+/g, " ")
 				.trim();
-			const bounded = message.length > DETAIL_LIMIT ? `${message.slice(0, DETAIL_LIMIT)}…` : message;
-			const detail = redactSecrets(issuedTokens)(bounded).replace(CREDENTIAL_SHAPE, "[redacted]");
+			const redacted = redactSecrets(issuedTokens)(message).replace(CREDENTIAL_SHAPE, "[redacted]");
+			const detail = redacted.length > DETAIL_LIMIT ? `${redacted.slice(0, DETAIL_LIMIT)}…` : redacted;
 			throw authError("auth-unavailable", `${auth} found no token (${detail || "no reason given"}). ${HINTS[auth]}`);
 		} finally {
 			clearTimeout(timer);

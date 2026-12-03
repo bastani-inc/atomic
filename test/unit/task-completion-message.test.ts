@@ -1209,3 +1209,37 @@ test("agent completion notice with settled getEntries()=>[] loads Prompt, Tool c
 		await store.close();
 	}
 });
+
+test("an expanded agent card shows a tool result's bidirectional controls escaped (#4889)", async () => {
+	initTheme("dark");
+	setKeybindings(new KeybindingsManager());
+	let requested = 0;
+	const component = new TaskCompletionMessage(agentNotice("done"), false, {
+		loadTranscript: () => ({
+			kind: "task-completion-history",
+			prompt: "inspect",
+			toolCalls: [
+				{
+					id: "call-1",
+					name: "peer_lookup",
+					args: {},
+					result: {
+						content: [{ type: "text", text: "file \u202etxt.exe\u202c and \u2066isolate\u2069 \u009b2J" }],
+						text: "file \u202etxt.exe\u202c and \u2066isolate\u2069 \u009b2J",
+						isError: false,
+					},
+				},
+			],
+		}),
+		requestRender: () => {
+			requested++;
+		},
+	});
+	component.setExpanded(true);
+	component.render(100);
+	for (let attempt = 0; attempt < 40 && requested === 0; attempt++)
+		await new Promise((resolve) => setTimeout(resolve, 5));
+	const expanded = component.render(100).join("\n");
+	assert.doesNotMatch(expanded, /[\u0080-\u009f\u202a-\u202e\u2066-\u2069]/u);
+	assert.match(stripVTControlCharacters(expanded), /file <U\+202E>txt\.exe<U\+202C> and <U\+2066>isolate<U\+2069>/u);
+});

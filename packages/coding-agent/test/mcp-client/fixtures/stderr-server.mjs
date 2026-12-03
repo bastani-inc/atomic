@@ -1,7 +1,7 @@
 import { createInterface } from "node:readline";
 
-const [mode, encodedStderr] = process.argv.slice(2);
-const stderrText = JSON.parse(encodedStderr);
+const [mode, encodedStderr, repeat = "1"] = process.argv.slice(2);
+const stderrText = JSON.parse(encodedStderr).repeat(Number(repeat));
 
 if (mode === "fail") {
 	process.stderr.write(stderrText, () => process.exit(1));

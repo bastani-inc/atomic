@@ -22,6 +22,7 @@ import {
 	thinkingLevelForModelSwitch,
 } from "../../../core/model-switch-thinking-level.ts";
 import type { SettingsManager } from "../../../core/settings-manager.ts";
+import { terminalDisplayText } from "../../../utils/terminal-text.ts";
 import { refreshModelCatalogs } from "../model-catalog-refresh.ts";
 import { getDistinctModelName, getModelSelectorSearchText } from "../model-search.ts";
 import { navActionText } from "./nav-keys.ts";
@@ -92,7 +93,8 @@ function getModelMeta(model: Model<Api>): CachedModelMeta {
 
 function getCachedDescription(model: Model<Api>, meta: CachedModelMeta): string | undefined {
 	if (!meta.textMeta.descriptionResolved) {
-		meta.textMeta.descriptionValue = getDistinctModelName(model);
+		const name = getDistinctModelName(model);
+		meta.textMeta.descriptionValue = name === undefined ? undefined : terminalDisplayText(name);
 		meta.textMeta.descriptionResolved = true;
 	}
 	return meta.textMeta.descriptionValue;

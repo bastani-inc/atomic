@@ -1131,7 +1131,7 @@ export async function main(argv: string[], options?: MainOptions) {
 							) {
 								finalServices.diagnostics.push({
 									type: "warning",
-									message: `Could not restore model ${formatModelLabel({ provider: savedModel.provider, id: savedModel.modelId })}. Using ${finalModel.provider}/${finalModel.id}`,
+									message: `Could not restore model ${formatModelLabel({ provider: savedModel.provider, id: savedModel.modelId })}. Using ${formatModelLabel(finalModel)}`,
 								});
 							}
 							const matchesSavedModel =

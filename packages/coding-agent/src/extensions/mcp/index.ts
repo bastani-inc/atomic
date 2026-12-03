@@ -96,7 +96,7 @@ import {
 	serverIdentity,
 } from "./tool-records.ts";
 import { createMcpToolDefinition, createMcpToolName, createMcpToolRenderers, type McpToolDetails } from "./tools.ts";
-import { type McpMenu, type McpUi, showMcpManager } from "./ui.ts";
+import { type McpMenu, type McpUi, notifyMcp, showMcpManager } from "./ui.ts";
 
 function isCodemodeDiscoveryTool(tool: ToolInfo): boolean {
 	return tool.name === CODEMODE_TOOL_NAME && tool.sourceInfo.path === "builtin:codemode";
@@ -1087,7 +1087,8 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 					: needsCodemode && hasCodemode && !autoEnableCodemode
 						? " (autoEnableCodemode is false)"
 						: "";
-			ctx.ui.notify(
+			notifyMcp(
+				ctx.ui,
 				`MCP tools are only reachable from the codemode or tool_search tool, but neither is active${reason}; they cannot be called.`,
 				"warning",
 			);
@@ -1225,7 +1226,8 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 					lines.push(`${server.entry.name}: ${describeState(server)}`);
 			}
 			if (lines.length === 0) return;
-			ctx.ui.notify(
+			notifyMcp(
+				ctx.ui,
 				`MCP servers need attention:\n${lines.map((line) => `  ${line}`).join("\n")}\nRun /mcp to fix.`,
 				"warning",
 			);
@@ -1625,13 +1627,13 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		): Promise<McpServer | undefined> => {
 			if (name) {
 				const server = findServer(name);
-				if (!server) ctx.ui.notify(`No MCP server named "${name}".`, "error");
-				else if (!options.eligible(server)) ctx.ui.notify(options.none, "error");
+				if (!server) notifyMcp(ctx.ui, `No MCP server named "${name}".`, "error");
+				else if (!options.eligible(server)) notifyMcp(ctx.ui, options.none, "error");
 				return server && options.eligible(server) ? server : undefined;
 			}
 			const candidates = servers.filter(options.eligible);
 			if (candidates.length === 0) {
-				ctx.ui.notify(options.none, "info");
+				notifyMcp(ctx.ui, options.none, "info");
 				return undefined;
 			}
 			const preferred = candidates.filter(options.preferred);
@@ -1654,7 +1656,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		const loginCommand = async (server: McpServer, ctx: ExtensionCommandContext) => {
 			const { name } = server.entry;
 			if (!ctx.hasUI) {
-				ctx.ui.notify(`Signing in to MCP server "${name}" requires interactive mode.`, "error");
+				notifyMcp(ctx.ui, `Signing in to MCP server "${name}" requires interactive mode.`, "error");
 				return;
 			}
 			const { signal } = session;
@@ -1670,7 +1672,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 				failure = await signIn(server, {
 					showAuthorizationUrl: (url) => {
 						const safeUrl = redactAuthorizationUrlForDisplay(url);
-						ctx.ui.notify(`Sign in to MCP server "${name}" in your browser:\n${safeUrl}`, "info");
+						notifyMcp(ctx.ui, `Sign in to MCP server "${name}" in your browser:\n${safeUrl}`, "info");
 						openUrl(safeUrl);
 					},
 					promptForRedirectUrl: (signal) =>
@@ -1684,11 +1686,15 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			// The session ended meanwhile, which cancelled the sign-in and made ctx stale.
 			if (signal.aborted) return;
 			if (failure) {
-				ctx.ui.notify(failure, failure === "Sign-in cancelled." ? "info" : "error");
+				notifyMcp(ctx.ui, failure, failure === "Sign-in cancelled." ? "info" : "error");
 				return;
 			}
 			ensureDiscoveryActive(ctx);
-			ctx.ui.notify(`Signed in to MCP server "${name}" (${server.connection?.tools.length ?? 0} tools).`, "info");
+			notifyMcp(
+				ctx.ui,
+				`Signed in to MCP server "${name}" (${server.connection?.tools.length ?? 0} tools).`,
+				"info",
+			);
 		};
 
 		atomic.on("session_start", async (_event, ctx) => {
@@ -1728,7 +1734,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 				.catch((error: unknown) => {
 					// The session may have been disposed meanwhile, which makes ctx stale.
 					try {
-						ctx.ui.notify(`MCP failed to load: ${errorMessage(error)}`, "error");
+						notifyMcp(ctx.ui, `MCP failed to load: ${errorMessage(error)}`, "error");
 					} catch {}
 				});
 		});
@@ -1756,7 +1762,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			]);
 			timer?.clear();
 			if (!finished) {
-				ctx.ui.notify("MCP servers are still connecting; their tools become available once connected.", "info");
+				notifyMcp(ctx.ui, "MCP servers are still connecting; their tools become available once connected.", "info");
 			}
 		};
 
@@ -1902,7 +1908,8 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 					await Promise.all(connecting.map((server) => startConnection(server)));
 					if (!signal.aborted) reportProblems(latestContext!, connecting);
 				} catch (error) {
-					if (!signal.aborted) latestContext?.ui.notify(`MCP failed to load: ${errorMessage(error)}`, "error");
+					if (!signal.aborted && latestContext)
+						notifyMcp(latestContext.ui, `MCP failed to load: ${errorMessage(error)}`, "error");
 				}
 			});
 		});
@@ -1973,12 +1980,12 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 					if (ctx.mode === "tui") await showMcpManager(ctx, (ui) => manage(ui, ctx));
 					else {
 						await pending;
-						ctx.ui.notify(formatStatus(), "info");
+						notifyMcp(ctx.ui, formatStatus(), "info");
 					}
 					return;
 				}
 				if (extra.length > 0) {
-					ctx.ui.notify(MCP_USAGE, "warning");
+					notifyMcp(ctx.ui, MCP_USAGE, "warning");
 					return;
 				}
 				await pending;
@@ -1992,7 +1999,8 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 						const server = await pickServer(name, ctx, oauthPick);
 						if (!server) return;
 						const removed = await signOut(server);
-						ctx.ui.notify(
+						notifyMcp(
+							ctx.ui,
 							removed
 								? `Signed out of MCP server "${server.entry.name}".`
 								: `No stored credentials for MCP server "${server.entry.name}".`,
@@ -2009,10 +2017,11 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 						});
 						if (!server) return;
 						const failure = await reconnect(server);
-						if (failure) ctx.ui.notify(failure, "error");
+						if (failure) notifyMcp(ctx.ui, failure, "error");
 						else {
 							ensureDiscoveryActive(ctx);
-							ctx.ui.notify(
+							notifyMcp(
+								ctx.ui,
 								`Reconnected to MCP server "${server.entry.name}" (${describeState(server)}).`,
 								"info",
 							);
@@ -2020,7 +2029,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 						return;
 					}
 					default:
-						ctx.ui.notify(MCP_USAGE, "warning");
+						notifyMcp(ctx.ui, MCP_USAGE, "warning");
 				}
 			},
 		});

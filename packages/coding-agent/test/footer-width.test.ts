@@ -314,9 +314,9 @@ describe("FooterComponent composer hints (#5224)", () => {
 	it("sanitizes newlines and terminal escape sequences in the footer session name, working directory and model label (#5243)", () => {
 		for (const [raw, expected] of [
 			["my\nsession", "my session"],
-			["a\x1b]52;c;SGVsbG8=\x07b", "a ]52;c;SGVsbG8= b"],
-			["x\x1b]0;PWNED\x07y", "x ]0;PWNED y"],
-			["\x1b[2J\x1b[Hboom", "[2J [Hboom"],
+			["a\x1b]52;c;SGVsbG8=\x07b", "ab"],
+			["x\x1b]0;PWNED\x07y", "xy"],
+			["\x1b[2J\x1b[Hboom", "boom"],
 		] as const) {
 			const s = createSession({ sessionName: raw, provider: "anthropic", modelId: "claude-sonnet-4-5" });
 			const rawLine = new FooterComponent(s, createFooterData(1)).render(200)[0] ?? "";
@@ -324,7 +324,7 @@ describe("FooterComponent composer hints (#5224)", () => {
 			assert.ok(stripAnsi(rawLine).endsWith(` • ${expected}`), stripAnsi(rawLine));
 		}
 		for (const [rawCwd, expectedPwd] of [
-			["/tmp/a\x1b]52;c;SGVsbG8=\x07b", "/tmp/a ]52;c;SGVsbG8= b (main)"],
+			["/tmp/a\x1b]52;c;SGVsbG8=\x07b", "/tmp/ab (main)"],
 			["/tmp/x\ny", "/tmp/x y (main)"],
 		] as const) {
 			const s = createSession({ sessionName: "", cwd: rawCwd, provider: "anthropic", modelId: "claude-sonnet-4-5" });
@@ -333,8 +333,8 @@ describe("FooterComponent composer hints (#5224)", () => {
 			assert.ok(stripAnsi(rawLine).endsWith(` • ${expectedPwd}`), stripAnsi(rawLine));
 		}
 		for (const [rawModelId, expectedModel] of [
-			["m\x1b]0;PWNED\x07x", "m ]0;PWNED x"],
-			["m\x1b[2J\x1b[Hx", "m [2J [Hx"],
+			["m\x1b]0;PWNED\x07x", "mx"],
+			["m\x1b[2J\x1b[Hx", "mx"],
 			["m\nx", "m x"],
 		] as const) {
 			const s = createSession({ sessionName: "", provider: "anthropic", modelId: rawModelId });
@@ -347,13 +347,27 @@ describe("FooterComponent composer hints (#5224)", () => {
 	it("sanitizes the provider shown when several providers are configured (#5243)", () => {
 		for (const [rawProvider, expectedLabel] of [
 			["anthropic", "anthropic/claude-sonnet-4-5"],
-			["evil\x1b]0;PWNED\x07co", "evil ]0;PWNED co/claude-sonnet-4-5"],
-			["evil\x1b]52;c;SGVsbG8=\x1b\\\nco", "evil ]52;c;SGVsbG8= \\ co/claude-sonnet-4-5"],
+			["evil\x1b]0;PWNED\x07co", "evilco/claude-sonnet-4-5"],
+			["evil\x1b]52;c;SGVsbG8=\x1b\\\nco", "evil co/claude-sonnet-4-5"],
 		] as const) {
 			const s = createSession({ sessionName: "", provider: rawProvider, modelId: "claude-sonnet-4-5" });
 			const rawLine = new FooterComponent(s, createFooterData(2)).render(200)[0] ?? "";
 			assert.doesNotMatch(rawLine, /[\r\n\t\x07]|\x1b\]|\x1b\\/);
 			assert.ok(stripAnsi(rawLine).startsWith(`${expectedLabel} • `), stripAnsi(rawLine));
+		}
+	});
+
+	it("shows a model ID with 8-bit controls and bidirectional overrides inert in the footer (#4889)", () => {
+		for (const providers of [1, 2]) {
+			const s = createSession({
+				sessionName: "",
+				provider: "evil\u202eco",
+				modelId: "evil\u009b2J\u009d0;t\u009c\u202emodel",
+			});
+			const rawLine = new FooterComponent(s, createFooterData(providers)).render(200)[0] ?? "";
+			assert.doesNotMatch(rawLine, /[\u0080-\u009f\u202a-\u202e\u2066-\u2069]/u);
+			const expected = providers === 1 ? "evil<U+202E>model • " : "evil<U+202E>co/evil<U+202E>model • ";
+			assert.ok(stripAnsi(rawLine).startsWith(expected), stripAnsi(rawLine));
 		}
 	});
 
@@ -367,7 +381,7 @@ describe("FooterComponent composer hints (#5224)", () => {
 		});
 		const rawLine = new FooterComponent(s, createFooterData(1)).render(200)[0] ?? "";
 		assert.doesNotMatch(rawLine, /[\r\n\t\x07]|\x1b\]/);
-		assert.ok(stripAnsi(rawLine).startsWith("claude-sonnet-4-5  high ]0;PWNED • "), stripAnsi(rawLine));
+		assert.ok(stripAnsi(rawLine).startsWith("claude-sonnet-4-5  high • "), stripAnsi(rawLine));
 	});
 });
 describe("FooterComponent width handling", () => {

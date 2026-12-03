@@ -1,6 +1,7 @@
 import type { Api, Model } from "@bastani/atomic-ai/compat";
 import { getKeybindings, type Input, matchesKey } from "@bastani/atomic-tui";
 import { formatModelLabel } from "../../../core/model-label.ts";
+import { terminalDisplayText } from "../../../utils/terminal-text.ts";
 import { getDistinctModelName, getModelSearchText } from "../model-search.ts";
 import { theme } from "../theme/theme.js";
 import { navActionText } from "./nav-keys.ts";
@@ -244,14 +245,17 @@ export class ScopedModelsSelectorComponent extends FramedSelector<string> implem
 	}
 
 	resolveLabel(id: string, model: Model<Api> | undefined): string {
-		return model ? formatModelLabel(model, { thinkingLevel: this.thinkingLevelFor?.(model) }) : id;
+		return model
+			? formatModelLabel(model, { thinkingLevel: this.thinkingLevelFor?.(model) })
+			: terminalDisplayText(id);
 	}
 
 	resolveDescription(id: string, model: Model<Api> | undefined): string | undefined {
 		if (!model) return undefined;
 		const meta = this.getOrCreateMetadata(id);
 		if (!meta.descriptionResolved) {
-			meta.descriptionValue = getDistinctModelName(model);
+			const name = getDistinctModelName(model);
+			meta.descriptionValue = name === undefined ? undefined : terminalDisplayText(name);
 			meta.descriptionResolved = true;
 		}
 		return meta.descriptionValue;

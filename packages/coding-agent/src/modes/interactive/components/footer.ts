@@ -1,6 +1,6 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { Usage } from "@bastani/atomic-ai/compat";
-import { type Component, replaceControlCharacters, truncateToWidth, visibleWidth } from "@bastani/atomic-tui";
+import { type Component, truncateToWidth, visibleWidth } from "@bastani/atomic-tui";
 import type { AgentSession } from "../../../core/agent-session.js";
 import type { SessionStats } from "../../../core/agent-session-types.js";
 import { isDebugEnabled } from "../../../core/debug.ts";
@@ -16,6 +16,7 @@ import {
 	createUsageTotals,
 	type UsageTotals,
 } from "../../../core/usage-totals.ts";
+import { terminalDisplayText } from "../../../utils/terminal-text.ts";
 import { formatTokenCount } from "../../../utils/token-count.ts";
 import { getEngineSessionStats } from "../../interactive-engine/engine-session-stats.js";
 import { theme } from "../theme/theme.js";
@@ -298,7 +299,7 @@ export function isChatSessionWorking(session: ChatBoxSession): boolean {
 }
 
 function sanitizeFooterSegment(text: string): string {
-	return replaceControlCharacters(text).replace(/\s+/g, " ").trim();
+	return terminalDisplayText(text).replace(/\s+/g, " ").trim();
 }
 
 /** The work of the agent the prompt writes to, when it is not the footer's session. */

@@ -14,6 +14,7 @@ import { DynamicBorder } from "../../modes/interactive/components/dynamic-border
 import { keyHint } from "../../modes/interactive/components/keybinding-hints.js";
 import { FramedSelector, type SelectorItem } from "../../modes/interactive/components/selector.ts";
 import type { Theme } from "../../modes/interactive/theme/theme.js";
+import { terminalDisplayText } from "../../utils/terminal-text.ts";
 import { formatTokenCount } from "../../utils/token-count.ts";
 import type { LlamaModelInfo, LlamaProgress } from "./client.js";
 import type { HuggingFaceModel } from "./huggingface.js";
@@ -56,7 +57,7 @@ function modelDescription(model: LlamaModelInfo): string {
 function frame(theme: Theme, title: string, body: Component[], footer?: string): Container {
 	const container = new Container();
 	container.addChild(new DynamicBorder((text: string) => theme.fg("accent", text)));
-	container.addChild(new Text(theme.fg("accent", theme.bold(title)), 1, 0));
+	container.addChild(new Text(theme.fg("accent", theme.bold(terminalDisplayText(title))), 1, 0));
 	for (const child of body) container.addChild(child);
 	if (footer) {
 		container.addChild(new Spacer(1));
@@ -133,8 +134,8 @@ class LlamaView implements LlamaUi, Focusable {
 		const modelItems = sorted.map((model) => ({
 			id: model.id,
 			value: model.id,
-			label: model.id,
-			description: modelDescription(model),
+			label: terminalDisplayText(model.id),
+			description: terminalDisplayText(modelDescription(model)),
 		}));
 		// A long model id gives way to its status and context size, which stay whole.
 		const statusWidth = Math.max(0, ...modelItems.map((item) => visibleWidth(item.description)));
@@ -150,7 +151,7 @@ class LlamaView implements LlamaUi, Focusable {
 		return new Promise((resolve) => {
 			const picker = new FramedSelector<string>({
 				title: "llama.cpp models",
-				subtitle: serverUrl,
+				subtitle: terminalDisplayText(serverUrl),
 				items,
 				search: items.length > MAX_VISIBLE_ITEMS,
 				maxVisible: MAX_VISIBLE_ITEMS,
@@ -172,12 +173,16 @@ class LlamaView implements LlamaUi, Focusable {
 	}
 
 	select(title: string, options: string[]): Promise<string | undefined> {
-		const [heading = "", ...details] = title.split("\n");
+		const [heading = "", ...details] = terminalDisplayText(title).split("\n");
 		return new Promise((resolve) => {
 			const picker = new FramedSelector<string>({
 				title: heading,
 				subtitle: details.length > 0 ? details.join("\n") : undefined,
-				items: options.map((option, index) => ({ id: String(index), value: option, label: option })),
+				items: options.map((option, index) => ({
+					id: String(index),
+					value: option,
+					label: terminalDisplayText(option),
+				})),
 				maxVisible: MAX_VISIBLE_ITEMS,
 				keybindings: this.keybindings,
 				onSelect: (item) => resolve(item.value),
@@ -213,7 +218,12 @@ class LlamaView implements LlamaUi, Focusable {
 	}
 
 	showStatus(title: string, message: string): void {
-		this.setContent(frame(this.theme, title, [new Spacer(1), new Text(this.theme.fg("muted", message), 1, 0)]));
+		this.setContent(
+			frame(this.theme, title, [
+				new Spacer(1),
+				new Text(this.theme.fg("muted", terminalDisplayText(message)), 1, 0),
+			]),
+		);
 	}
 
 	progress(state: ProgressState): Promise<void> {
@@ -230,9 +240,9 @@ class LlamaView implements LlamaUi, Focusable {
 	updateProgress(state: ProgressState): void {
 		if (!this.showingProgress) return;
 		const body = [
-			new Text(this.theme.fg("text", state.model), 1, 0),
+			new Text(this.theme.fg("text", terminalDisplayText(state.model)), 1, 0),
 			new Spacer(1),
-			new Text(this.theme.fg("muted", state.message), 1, 0),
+			new Text(this.theme.fg("muted", terminalDisplayText(state.message)), 1, 0),
 		];
 		if (state.ratio !== undefined) {
 			const available = 40;
@@ -248,7 +258,7 @@ class LlamaView implements LlamaUi, Focusable {
 				),
 			);
 		}
-		if (state.detail) body.push(new Text(this.theme.fg("dim", state.detail), 1, 0));
+		if (state.detail) body.push(new Text(this.theme.fg("dim", terminalDisplayText(state.detail)), 1, 0));
 		this.content = frame(this.theme, state.title, body, keyHint("tui.select.cancel", "stop"));
 		this.inputHandler = undefined;
 		this.tui.requestRender();
@@ -285,7 +295,7 @@ export async function showLlamaUi(ctx: ExtensionCommandContext, run: (ui: LlamaU
 		void run(view).then(
 			() => done(),
 			(error: unknown) => {
-				ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+				ctx.ui.notify(terminalDisplayText(error instanceof Error ? error.message : String(error)), "error");
 				done();
 			},
 		);
