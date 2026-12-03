@@ -314,6 +314,15 @@ describe("buildSystemPrompt", () => {
 			/`agent-desktop permissions --guide` on macOS; on Linux a graphical session with an AT-SPI bus/,
 		);
 		assert.match(guidance, /never script around a consent dialog/);
+		assert.match(
+			guidance,
+			/An app or browser a bash or PowerShell call opens ends when that call finishes on Windows, and so do agent-desktop apps on Linux/,
+		);
+		assert.ok(
+			guidance.includes(
+				'open it in a background call that stays open (`agent-desktop launch <program>; sleep infinity` in bash or `agent-desktop launch <program>; Start-Sleep -Seconds 86400` in PowerShell, with `wait: { kind: "background" }`), drive it from later calls, and stop that task with kill when done',
+			),
+		);
 		assert.match(guidance, /computer-use\.md/);
 		assert.doesNotMatch(guidance, /PyAutoGUI|pyautogui/i);
 		assert.doesNotMatch(guidance, /uv run --with pyautogui/);

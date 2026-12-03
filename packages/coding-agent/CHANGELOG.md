@@ -4,7 +4,12 @@
 
 ### Added
 
+- When a `bash` or `powershell` command exits on its own and Atomic ends processes it started that were still running, such as an app it opened, its result now has one line after the output naming them, such as `Ended 1 process this call started (notepad.exe).`, and how to keep an app open across calls. The line names at most three processes and counts the rest, and also appears when you wait on a background command that finished. Which processes end, and when, is unchanged. See [Background tasks reference](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/docs/background-tasks/reference.md#lifetime-retention-and-cleanup) ([#7006](https://github.com/bastani-inc/atomic/pull/7006)).
 - `ProviderRateLimitObservation` has two optional fields for limits shared between processes. `origin` names the model whose own HTTP 429 set a wait for the whole account, so a process that applies it refuses only that model. `cause: "server-error"` marks a wait set by a server error's retry advice, so a process that applies it reports the provider as unavailable instead of rate limited. An observation without them covers every model as a rate limit, as before ([#6997](https://github.com/bastani-inc/atomic/issues/6997))
+
+### Changed
+
+- The system prompt now tells agents that an app or browser a `bash` or `powershell` call opens ends when that call finishes on Windows, as do `agent-desktop` apps on Linux, and that to use one across calls they should open it in a background call that stays open, drive it from later calls, and stop that task with `kill`. The [Computer use](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/docs/computer-use.md), Windows and background task guides explain the same pattern ([#7006](https://github.com/bastani-inc/atomic/pull/7006)).
 
 ### Fixed
 

@@ -578,6 +578,9 @@ function taskResult(value: native.TaskResult, taskId: string, launches: LaunchMe
 				kind: value.kind,
 				output: output(value.output),
 				...(value.exitCode === undefined ? {} : { exitCode: value.exitCode }),
+				...(value.endedProcesses === undefined
+					? {}
+					: { endedProcesses: { count: value.endedProcesses.count, names: [...value.endedProcesses.names] } }),
 			};
 		case "failed":
 			return {

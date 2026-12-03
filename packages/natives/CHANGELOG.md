@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- A `completed` task result now carries `endedProcesses` (`{ count, names }`, with at most three names) when the command exited on its own and its cleanup ended processes it started that were still running: on Windows, those left in its Job object other than `conhost.exe`; on Linux and macOS, those left in its session that are not zombies. Which processes cleanup ends, and when, is unchanged ([#7006](https://github.com/bastani-inc/atomic/pull/7006)).
+
 ## [0.10.27] - 2026-12-02
 
 ### Added

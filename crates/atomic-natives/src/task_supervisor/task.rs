@@ -100,6 +100,13 @@ pub struct OutputRef {
 	pub byte_count: JsString,
 	pub omitted_ranges: Vec<OmittedRange>,
 }
+#[napi(object)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndedProcesses {
+	pub count: u32,
+	#[napi(ts_type = "string[]")]
+	pub names: Vec<JsString>,
+}
 // Report numbers retain their representation: omitted differs from zero, -0 from +0,
 // and an identical NaN payload replays. Share this across terminal and activity DTOs.
 fn same_number(left: Option<f64>, right: Option<f64>) -> bool {
@@ -112,6 +119,7 @@ pub enum TaskResult {
 	Completed {
 		output: OutputRef,
 		exit_code: Option<f64>,
+		ended_processes: Option<EndedProcesses>,
 	},
 	Failed {
 		#[napi(ts_type = "string")]
@@ -131,9 +139,17 @@ impl PartialEq for TaskResult {
 	fn eq(&self, other: &Self) -> bool {
 		match (self, other) {
 			(
-				Self::Completed { output, exit_code },
-				Self::Completed { output: other_output, exit_code: other_exit_code },
-			) => output == other_output && same_number(*exit_code, *other_exit_code),
+				Self::Completed { output, exit_code, ended_processes },
+				Self::Completed {
+					output: other_output,
+					exit_code: other_exit_code,
+					ended_processes: other_ended_processes,
+				},
+			) => {
+				output == other_output
+					&& same_number(*exit_code, *other_exit_code)
+					&& ended_processes == other_ended_processes
+			},
 			(
 				Self::Failed { code, message, output, exit_code },
 				Self::Failed {

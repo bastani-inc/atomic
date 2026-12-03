@@ -386,6 +386,11 @@ export interface Cursor {
   sequence: string
 }
 
+export interface EndedProcesses {
+  count: number
+  names: string[]
+}
+
 export type Execution =
   | { kind: 'queued' }
   | { kind: 'running' }
@@ -1082,7 +1087,7 @@ export interface TaskRecord {
 
 /** Terminal numeric exit codes retain JavaScript number values without i32 narrowing. */
 export type TaskResult =
-  | { kind: 'completed'; output: OutputRef; exitCode?: number }
+  | { kind: 'completed'; output: OutputRef; exitCode?: number; endedProcesses?: EndedProcesses }
   | { kind: 'failed'; code: string; message: string; output?: OutputRef; exitCode?: number }
   | { kind: 'cancelled'; cause: CancelCause; output?: OutputRef }
 

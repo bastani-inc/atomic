@@ -98,6 +98,68 @@ fn outside_group(session: libc::pid_t, pid: libc::pid_t) -> bool {
 	pid > 0 && unsafe { libc::getsid(pid) } == session && unsafe { libc::getpgid(pid) } != session
 }
 
+pub(super) fn running_members(session: libc::pid_t, named: usize) -> (usize, Vec<String>) {
+	let mut names = Vec::new();
+	let count = each_pid(|pid| {
+		let Some(name) = running_member(session, pid) else {
+			return false;
+		};
+		if names.len() < named {
+			names.push(name);
+		}
+		true
+	});
+	(count, names)
+}
+
+fn running_member(session: libc::pid_t, pid: libc::pid_t) -> Option<String> {
+	if pid <= 0 || pid == session || unsafe { libc::getsid(pid) } != session {
+		return None;
+	}
+	#[cfg(target_os = "linux")]
+	{
+		let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+		let stat = String::from_utf8_lossy(&stat);
+		let (head, rest) = stat.rsplit_once(") ")?;
+		let mut fields = rest.split_whitespace();
+		let state = fields.next()?;
+		if fields.nth(2)?.parse::<libc::pid_t>().ok()? != session
+			|| state.starts_with(['Z', 'X', 'x'])
+		{
+			return None;
+		}
+		Some(head.split_once(" (")?.1.to_owned())
+	}
+	#[cfg(target_os = "macos")]
+	{
+		let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+		let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+		let read = unsafe {
+			libc::proc_pidinfo(
+				pid,
+				libc::PROC_PIDTBSDINFO,
+				0,
+				(&mut info as *mut libc::proc_bsdinfo).cast(),
+				size,
+			)
+		};
+		if read != size || info.pbi_status == libc::SZOMB || unsafe { libc::getsid(pid) } != session {
+			return None;
+		}
+		let text = |units: &[libc::c_char]| {
+			let bytes: Vec<u8> =
+				units.iter().map(|&unit| unit as u8).take_while(|&byte| byte != 0).collect();
+			String::from_utf8_lossy(&bytes).into_owned()
+		};
+		let name = text(&info.pbi_name);
+		Some(if name.is_empty() { text(&info.pbi_comm) } else { name })
+	}
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	{
+		None
+	}
+}
+
 /// Sends `signal` (0 probes) to every member of `session` outside its leader's process group that a scan of every
 /// process finds, and returns how many accepted it.
 pub(super) fn signal_outside_group(session: libc::pid_t, signal: libc::c_int) -> usize {

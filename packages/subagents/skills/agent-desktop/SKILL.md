@@ -81,6 +81,15 @@ agent-desktop get '@s8f3k2p9:e4' --property value
 agent-desktop close-app "<app>"                # a save prompt keeps the app open; see --force below
 ```
 
+In Atomic, an app that a bash or PowerShell call launches on Windows or Linux ends when that call finishes, so the next call reports `APP_NOT_FOUND` or `STALE_REF`. Apps that `launch` opens on macOS survive. To keep an app open across calls, launch it from a call that stays open in the background, act on it from later calls, and stop that task with `kill` when you are done, which also ends the app:
+
+```text
+bash:       { "command": "agent-desktop launch <program>; sleep infinity", "wait": { "kind": "background" } }
+powershell: { "command": "agent-desktop launch <program>; Start-Sleep -Seconds 86400", "wait": { "kind": "background" } }
+```
+
+The call returns a task ID at once. Read the launch result with `{ "action": "wait", "id": "<task ID>", "budgetMs": 5000 }` on the same tool, then observe the app from new calls and `kill` that task ID when you are done.
+
 If an action reports `data.surfaces`, inspect the overlay before acting on the window behind it. A menu, sheet, or alert needs its own surface observation.
 `data.details.surfaces: "not_read"` means that read failed, so run `list-surfaces` before assuming no overlay opened.
 Attached selector waits usually observe the parent window, not a separate popup.
