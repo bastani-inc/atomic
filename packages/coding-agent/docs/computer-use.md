@@ -281,6 +281,8 @@ When delegating computer use to subagents, keep desktop control with one agent a
 | `agent-desktop version` is outdated | Remove older Homebrew tap or Scoop bucket installs shadowing npm (`command -v agent-desktop` / `Get-Command agent-desktop`) and reinstall via npm. |
 | Empty app tree or `PERM_DENIED` on macOS | Run `agent-desktop permissions --guide` and grant Accessibility (plus Screen Recording for screenshots) to the launching terminal app. |
 | No apps or empty surfaces on Linux | Run inside the graphical session with an active AT-SPI bus (not a bare SSH shell, TTY, or container) and recheck `agent-desktop status`. |
+| `agent-desktop` exits at once with code `0xC0000135` on Windows | A fresh Windows install lacks the Microsoft Visual C++ runtime it needs. Install the Microsoft Visual C++ Redistributable for x64 and run it again. |
+| `agent-desktop launch` returns `POLICY_DENIED` on Linux under Xvfb | It refuses to launch an app while no window has focus. Keep a window, such as a terminal, open and focused on that display. |
 | `STALE_REF` or `SNAPSHOT_NOT_FOUND` | Take a fresh snapshot (`--root` drills invalidate earlier refs inside that subtree) and act on the new ref. |
 | `AMBIGUOUS_TARGET` on Windows or Linux | Identical twin controls that no unique ancestor (such as their row) separates have no ref path; target a unique control or, with approval for physical input, use `--headed mouse-click --xy X,Y` (X11/Windows only, refused on Wayland). If caused by an incomplete window capture, raise `--timeout-ms`. |
 | Action succeeded or timed out, and UI looks unchanged | Use `wait` or read live state back before retrying. Retry automatically only when `disposition.retry` is `"safe"`. |
