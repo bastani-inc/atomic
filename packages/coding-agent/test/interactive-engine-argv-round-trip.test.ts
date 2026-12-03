@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { afterAll, beforeAll, describe, test } from "vitest";
-import { type Args, parseArgs } from "../src/cli/args.ts";
+import { type Args, insertForcedOptionsBeforeTerminator, parseArgs } from "../src/cli/args.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import {
 	ENGINE_SESSION_STORAGE_FLAG,
@@ -53,6 +54,7 @@ const ADVERSARIAL_TOKENS = [
 	"@f",
 	"",
 ];
+const RPC_ENTRY_TOKENS = [...ADVERSARIAL_TOKENS, "--mode", "json", "--session-dir", "--name", "-p"];
 const MAX_HOST_ARGS = 3;
 const MIN_ENGINE_COMMAND_LINES = 100_000;
 
@@ -88,12 +90,20 @@ const RESTARTS: ReadonlyArray<readonly [string | undefined, string | undefined]>
 	[undefined, undefined],
 ];
 
-function* hostCommandLines(length: number): Generator<string[]> {
+function* hostCommandLines(length: number, tokens: readonly string[] = ADVERSARIAL_TOKENS): Generator<string[]> {
 	let layer: string[][] = [[]];
 	yield [];
 	for (let size = 1; size <= length; size++) {
-		layer = layer.flatMap((prefix) => ADVERSARIAL_TOKENS.map((token) => [...prefix, token]));
+		layer = layer.flatMap((prefix) => tokens.map((token) => [...prefix, token]));
 		yield* layer;
+	}
+}
+
+function parseOutcome(argv: string[]): Args | string {
+	try {
+		return parseArgs(argv);
+	} catch (error) {
+		return (error as Error).message;
 	}
 }
 
@@ -285,6 +295,37 @@ describe("interactive engine command line", () => {
 			);
 		}
 		assert.deepEqual(parseArgs(["--fallback-models", "a/b, -c"]).fallbackModels, ["a/b", "-c"]);
+	});
+});
+
+describe("RPC entry command line", () => {
+	test("the forced --mode rpc takes effect and every caller argument keeps the meaning parseArgs gave it (#7001)", () => {
+		const differences: string[] = [];
+		for (const argv of hostCommandLines(MAX_HOST_ARGS, RPC_ENTRY_TOKENS)) {
+			const caller = parseOutcome(argv);
+			const forced = parseOutcome(insertForcedOptionsBeforeTerminator(argv, ["--mode", "rpc"]));
+			if (typeof caller === "string" || typeof forced === "string") {
+				if (caller !== forced) differences.push(`${JSON.stringify(argv)}: ${JSON.stringify([caller, forced])}`);
+				continue;
+			}
+			if (
+				forced.mode !== "rpc" ||
+				!isDeepStrictEqual({ ...forced, mode: undefined }, { ...caller, mode: undefined })
+			) {
+				differences.push(`${JSON.stringify(argv)}: mode ${forced.mode}, trust ${forced.projectTrustOverride}`);
+			}
+		}
+		assert.deepEqual(differences.slice(0, 10), []);
+	});
+
+	test("a caller's --no-approve after a system prompt of -- stays an option (#7001)", () => {
+		const parsed = parseArgs(
+			insertForcedOptionsBeforeTerminator(["--system-prompt", "--", "--no-approve"], ["--mode", "rpc"]),
+		);
+		assert.equal(parsed.mode, "rpc");
+		assert.equal(parsed.systemPrompt, "--");
+		assert.equal(parsed.projectTrustOverride, false);
+		assert.deepEqual(parsed.messages, []);
 	});
 });
 

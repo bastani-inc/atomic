@@ -6,6 +6,7 @@
 
 - The background engine of an interactive session now reads exactly the options the session was started with, when it starts and when it restarts after it stopped. The value of an extension flag or of another option reaches the engine as that value, even when it looks like an option or like one of the engine's internal arguments, so it can no longer change the engine's project approval or the session it opens, and an explicit `--no-approve` always reaches the engine ([#7001](https://github.com/bastani-inc/atomic/pull/7001))
 - `--fallback-models` now reports a missing list when the first model in the list starts with `-`, as it already did when the value itself started with `-` ([#7001](https://github.com/bastani-inc/atomic/pull/7001))
+- The RPC entry point (`@bastani/atomic/rpc-entry`) now adds its `--mode rpc` where the command line is read as options. A `--` given as another option's value, or a last option still waiting for its value, no longer takes `--mode rpc` as text or turns the options after it, such as `--no-approve`, into message text ([#7001](https://github.com/bastani-inc/atomic/pull/7001))
 
 ## [0.10.27] - 2026-12-02
 

@@ -17,7 +17,7 @@ import {
 	ENV_TELEMETRY,
 } from "../config.js";
 import type { ExtensionFlag } from "../core/extensions/types.ts";
-import { StorageConfigError } from "../core/storage/errors.js";
+import { StorageConfigError, StorageError } from "../core/storage/errors.js";
 import { validateStoragePrefix } from "../core/storage/prefix.js";
 import type { StorageFlagArgument } from "../core/storage/process-selection.js";
 import { isValidThinkingLevel, VALID_THINKING_LEVELS } from "../core/thinking-levels.ts";
@@ -90,14 +90,18 @@ export { isValidThinkingLevel };
 
 /**
  * Insert forced option arguments (e.g. a dedicated entry point's `--mode rpc`)
- * immediately before the first `--` end-of-options terminator, or append them
- * when no terminator is present. Keeps the forced options parsed as options
- * (never literal message text) while preserving last-option-wins semantics,
- * since caller options can only appear before the terminator.
+ * immediately before the first `--` end-of-options terminator parseArgs reads,
+ * or append them when no terminator is present, unless the last argument would
+ * read them as its value: then they go before it. Keeps the forced options parsed
+ * as options (never literal message text or another option's value) while
+ * preserving last-option-wins semantics, since caller options can only appear
+ * before the terminator.
  */
 export function insertForcedOptionsBeforeTerminator(args: string[], forced: string[]): string[] {
-	const terminatorIndex = args.indexOf("--");
-	const insertAt = terminatorIndex === -1 ? args.length : terminatorIndex;
+	const starts = argumentStarts(args);
+	const terminatorIndex = starts.find((start) => args[start] === "--");
+	const appended = argumentStarts([...args, ...forced]).includes(args.length);
+	const insertAt = terminatorIndex ?? (appended ? args.length : (starts.at(-1) ?? 0));
 	return [...args.slice(0, insertAt), ...forced, ...args.slice(insertAt)];
 }
 
@@ -107,7 +111,11 @@ export function parseArgs(args: string[]): Args {
 
 export function argumentStarts(args: string[]): number[] {
 	const starts: number[] = [];
-	parseArgumentList(args, starts);
+	try {
+		parseArgumentList(args, starts);
+	} catch (error) {
+		if (!(error instanceof StorageError)) throw error;
+	}
 	return starts;
 }
 
