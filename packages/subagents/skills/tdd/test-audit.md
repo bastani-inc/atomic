@@ -7,7 +7,7 @@ One value bar applies to every test: it must protect observable behavior, a cred
 
 ## Authoring gate
 
-Answer all four questions before adding or changing a test. If one has no answer, do not add the test yet.
+Answer all four questions before adding or changing a test. If one has no answer, do not add or change the test yet.
 
 1. **What does it protect?** Name the observable behavior, invariant, or independent contract.
 2. **What regression makes it fail?** Describe a credible code change that would break it.
@@ -24,7 +24,7 @@ A bug regression test must fail on the pre-fix code for the intended reason, the
 
 ## Junk patterns
 
-The authoring gate rejects new tests that match these; audits hunt for existing ones.
+The authoring gate rejects new or changed tests that match these; audits hunt for existing ones.
 
 - Assertion-free coverage probes (the code runs, nothing is checked).
 - Self-comparisons and identity copies (`expect(x).toEqual(x)`, or a value compared with a copy of itself).
