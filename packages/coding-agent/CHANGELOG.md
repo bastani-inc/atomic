@@ -4,7 +4,7 @@
 
 ### Added
 
-- When a `bash` or `powershell` command exits and Atomic ends processes it started that were still running, such as an app it opened, its result now ends with one line naming them, such as `Ended 1 process this call started (notepad.exe).`, and how to keep an app open across calls. The line names at most three processes and counts the rest, and also appears when you wait on a background command that finished. Which processes end, and when, is unchanged. See [Background tasks reference](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/docs/background-tasks/reference.md#lifetime-retention-and-cleanup) ([#7006](https://github.com/bastani-inc/atomic/pull/7006)).
+- When a `bash` or `powershell` command exits on its own and Atomic ends processes it started that were still running, such as an app it opened, its result now has one line after the output naming them, such as `Ended 1 process this call started (notepad.exe).`, and how to keep an app open across calls. The line names at most three processes and counts the rest, and also appears when you wait on a background command that finished. Which processes end, and when, is unchanged. See [Background tasks reference](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/docs/background-tasks/reference.md#lifetime-retention-and-cleanup) ([#7006](https://github.com/bastani-inc/atomic/pull/7006)).
 
 ### Changed
 
