@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Updated the bundled `minimatch` dependency to 11.0.9, which fixes a compile time that grew with the square of a pattern's length ([GHSA-cf2h-pxjq-68xw](https://github.com/advisories/GHSA-cf2h-pxjq-68xw)), a pattern cache that kept large brace expansions in memory ([GHSA-hqmv-qgp3-jx75](https://github.com/advisories/GHSA-hqmv-qgp3-jx75)), and `escape()` output that could match more or less than the literal text ([GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4)). Atomic's model scope (`enabledModels`, `--models`) and resource filter patterns, including those in an installed package's manifest, went through the first two: a wildcard-only pattern near minimatch's 64 KiB length limit stalled Atomic for 17 seconds or more and now takes milliseconds. Atomic never calls `escape()`, but the fix behind it also makes an escaped backslash next to a brace group in these patterns, as in `a\\{b,c}`, match a literal backslash instead of dropping it. The `ws` version in Atomic's lockfile and standalone binaries moves to 8.23.1, which stops a peer from exhausting memory by flooding pings while it stops reading the replies ([GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)). Atomic opens no `ws` connections, so it was not exposed.
+
 ## [0.10.27] - 2026-12-02
 
 Atomic keeps log output out of the chat, finds its storage without freezing or searching large directories, resumes faster, keeps MCP tools active, and makes invalid tool calls name every problem.
