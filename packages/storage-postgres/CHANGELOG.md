@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The message of a cloud sign-in failure is redacted before it is cut to 300 characters, so the cut can no longer leave part of a previously issued token showing ([#4833](https://github.com/bastani-inc/atomic/issues/4833))
+
 ## [0.10.18] - 2026-11-28
 
 ### Fixed

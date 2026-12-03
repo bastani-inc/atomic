@@ -15,6 +15,7 @@ import { ModelRuntime } from "../../core/model-runtime.js";
 import { ProjectTrustStore } from "../../core/trust-manager.ts";
 import { openBrowser } from "../../utils/open-browser.ts";
 import { questionTerminal } from "../../utils/terminal-question.js";
+import { terminalDisplayText } from "../../utils/terminal-text.js";
 import {
 	collectDeclaredDisplaySecrets,
 	redactAuthorizationUrlForDisplay,
@@ -118,7 +119,7 @@ interface ServerReport {
 }
 
 function errorMessage(error: unknown): string {
-	return redactOAuthErrorText(error instanceof Error ? error.message : String(error));
+	return terminalDisplayText(redactOAuthErrorText(error instanceof Error ? error.message : String(error)));
 }
 
 function describeTransport(entry: McpServerEntry): string {
@@ -630,14 +631,14 @@ async function list(
 				// The connection records the state and error.
 			}
 			report.state = connection.state;
-			report.tools = connection.tools.map((tool) => tool.name);
+			report.tools = connection.tools.map((tool) => terminalDisplayText(tool.name));
 			const overrides = connection.tools.flatMap((tool) => {
 				const exposure = getMcpToolExposure(entry.config, tool.name);
-				return exposure === report.exposure ? [] : [[tool.name, exposure] as const];
+				return exposure === report.exposure ? [] : [[terminalDisplayText(tool.name), exposure] as const];
 			});
 			if (overrides.length > 0) report.toolExposure = Object.fromEntries(overrides);
 			if (connection.hasResources) report.resources = true;
-			if (connection.state !== "connected" && connection.error) report.error = connection.error;
+			if (connection.state !== "connected" && connection.error) report.error = terminalDisplayText(connection.error);
 			await connection.close();
 			return report;
 		}),
@@ -709,7 +710,7 @@ async function login(
 		return 0;
 	} catch {
 		if (connection.state !== "needs-auth") {
-			error(`MCP server "${name}" failed to connect: ${redactOAuthErrorText(connection.error ?? "unknown error")}`);
+			error(`MCP server "${name}" failed to connect: ${errorMessage(connection.error ?? "unknown error")}`);
 			return 1;
 		}
 	}

@@ -5,7 +5,13 @@ import { formatToolCallWithArgs, getTextOutput } from "../src/core/tools/render-
 import { BashExecutionComponent } from "../src/modes/interactive/components/bash-execution.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 import { stripTerminalControls } from "../src/utils/ansi.ts";
-import { MAX_CONTROL_STRING_LENGTH, UNTERMINATED_CONTROL_SEQUENCE_MARKER } from "../src/utils/terminal-text.ts";
+import {
+	MAX_CONTROL_STRING_LENGTH,
+	sanitizeTerminalText,
+	TerminalTextSanitizer,
+	terminalDisplayText,
+	UNTERMINATED_CONTROL_SEQUENCE_MARKER,
+} from "../src/utils/terminal-text.ts";
 
 // Neutral 8-bit sequences: a window title OSC, an OSC hyperlink, a CSI clear, a DCS query and an APC string.
 const EIGHT_BIT_SAMPLES: ReadonlyArray<readonly [string, string]> = [
@@ -208,6 +214,54 @@ describe("displayed output control sequences", () => {
 		for (let point = 1; point < bytes.length; point++) {
 			const { output } = await runBash(splitAt(bytes, [point]));
 			assert.equal(output, text, `split at ${point}`);
+		}
+	});
+
+	test("every chunking of every short adversarial string is sanitized as the whole string, safely and idempotently (#4889)", () => {
+		const alphabet = [
+			"\u001b",
+			"[",
+			"]",
+			"P",
+			"\\",
+			"\u0007",
+			"\u009b",
+			"\u009d",
+			"\u009c",
+			"\u0090",
+			"\u0085",
+			"a",
+			";",
+			"\n",
+			"\u202e",
+			"\ud83d",
+		];
+		let strings = [""];
+		for (let length = 1; length <= 4; length++) {
+			strings = [
+				...strings,
+				...strings
+					.filter((text) => text.length === length - 1)
+					.flatMap((text) => alphabet.map((char) => text + char)),
+			];
+		}
+		for (const text of strings) {
+			const whole = sanitizeTerminalText(text);
+			const shown = terminalDisplayText(text);
+			assert.ok(!UNSAFE.test(shown), `${JSON.stringify(text)} -> ${JSON.stringify(shown)}`);
+			assert.equal(sanitizeTerminalText(whole), whole, JSON.stringify(text));
+			assert.equal(terminalDisplayText(shown), shown, JSON.stringify(text));
+			for (let cuts = 0; cuts < 1 << Math.max(0, text.length - 1); cuts++) {
+				const sanitizer = new TerminalTextSanitizer();
+				let streamed = "";
+				let from = 0;
+				for (let at = 1; at <= text.length; at++) {
+					if (at < text.length && (cuts & (1 << (at - 1))) === 0) continue;
+					streamed += sanitizer.write(text.slice(from, at));
+					from = at;
+				}
+				assert.equal(streamed + sanitizer.end(), whole, `${JSON.stringify(text)} cuts ${cuts}`);
+			}
 		}
 	});
 

@@ -1,4 +1,4 @@
-import type { ExtensionContext } from "@bastani/atomic";
+import { type ExtensionContext, terminalDisplayText } from "@bastani/atomic";
 import { Text, truncateToWidth } from "@bastani/atomic-tui";
 import { activityMonitor, type ActivityEntry } from "./activity.js";
 
@@ -39,6 +39,10 @@ function updateWidget(ctx: ExtensionContext): void {
 	ctx.ui.setWidget("web-activity", () => new Text(lines.join("\n"), 0, 0));
 }
 
+function shown(text: string): string {
+	return terminalDisplayText(text).replace(/\s+/gu, " ");
+}
+
 function formatEntryLine(
 	entry: ActivityEntry,
 	theme: ExtensionContext["ui"]["theme"],
@@ -46,8 +50,8 @@ function formatEntryLine(
 	const typeStr = entry.type === "api" ? "API" : "GET";
 	const target =
 		entry.type === "api"
-			? `"${truncateToWidth(entry.query || "", 28, "")}"`
-			: truncateToWidth(entry.url?.replace(/^https?:\/\//, "") || "", 30, "");
+			? `"${truncateToWidth(shown(entry.query || ""), 28, "")}"`
+			: truncateToWidth(shown(entry.url?.replace(/^https?:\/\//, "") || ""), 30, "");
 
 	const duration = entry.endTime
 		? `${((entry.endTime - entry.startTime) / 1000).toFixed(1)}s`

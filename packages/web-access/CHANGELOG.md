@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- The web search activity widget shows search queries and URLs without their terminal control sequences, and shows bidirectional overrides escaped as `<U+XXXX>` ([#4889](https://github.com/bastani-inc/atomic/issues/4889))
+
 ## [0.10.27] - 2026-12-02
 
 ### Fixed

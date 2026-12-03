@@ -15,13 +15,14 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@bastani/atomic-tui";
-import type { ExtensionCommandContext } from "../../core/extensions/types.ts";
+import type { ExtensionCommandContext, ExtensionUIContext } from "../../core/extensions/types.ts";
 import type { KeybindingsManager } from "../../core/keybindings.ts";
 import { AuthUrlComponent } from "../../modes/interactive/components/auth-url.js";
 import { DynamicBorder } from "../../modes/interactive/components/dynamic-border.ts";
 import { keyHint } from "../../modes/interactive/components/keybinding-hints.js";
 import { FramedSelector, type SelectorItem } from "../../modes/interactive/components/selector.ts";
 import type { Theme } from "../../modes/interactive/theme/theme.js";
+import { terminalDisplayText } from "../../utils/terminal-text.js";
 import { redactAuthorizationUrlForDisplay, redactOAuthErrorText } from "./client/oauth/redact.js";
 
 export interface McpMenu {
@@ -59,7 +60,7 @@ export interface McpUi {
 function frame(theme: Theme, title: string, body: Component[], footer?: string): Container {
 	const container = new Container();
 	container.addChild(new DynamicBorder((text: string) => theme.fg("accent", text)));
-	container.addChild(new Text(theme.fg("accent", theme.bold(title)), 1, 0));
+	container.addChild(new Text(theme.fg("accent", theme.bold(terminalDisplayText(title))), 1, 0));
 	for (const child of body) container.addChild(child);
 	if (footer) {
 		container.addChild(new Spacer(1));
@@ -70,6 +71,21 @@ function frame(theme: Theme, title: string, body: Component[], footer?: string):
 }
 
 const MAX_VISIBLE_ITEMS = 12;
+
+/** A menu's text as the terminal shows it: tool names, descriptions and errors can quote what a server sent. */
+function displayed(menu: McpMenu): McpMenu {
+	return {
+		...menu,
+		title: terminalDisplayText(menu.title),
+		details: menu.details === undefined ? undefined : terminalDisplayText(menu.details),
+		error: menu.error === undefined ? undefined : terminalDisplayText(menu.error),
+		items: menu.items.map((item) => ({
+			...item,
+			label: terminalDisplayText(item.label),
+			description: item.description === undefined ? undefined : terminalDisplayText(item.description),
+		})),
+	};
+}
 
 function menuItems(menu: McpMenu): SelectorItem<string>[] {
 	return menu.items.map((item: SelectItem) => ({
@@ -130,7 +146,7 @@ export class McpManagerView implements McpUi, Component, Focusable {
 				unsubscribe?.();
 				resolve(value);
 			};
-			let menu = build();
+			let menu = displayed(build());
 			const picker = new FramedSelector<string>({
 				title: menu.title,
 				subtitle: menu.details,
@@ -157,7 +173,7 @@ export class McpManagerView implements McpUi, Component, Focusable {
 			this.setContent(picker, picker, picker);
 			unsubscribe = subscribe?.(() => {
 				if (settled) return;
-				const next = build();
+				const next = displayed(build());
 				menu = next;
 				picker.selector.setTitle(next.title);
 				picker.selector.setSubtitle(next.details);
@@ -169,7 +185,7 @@ export class McpManagerView implements McpUi, Component, Focusable {
 	}
 
 	status(title: string, message: string, onCancel?: () => void): void {
-		const body = [new Spacer(1), new Text(this.theme.fg("muted", message), 1, 0)];
+		const body = [new Spacer(1), new Text(this.theme.fg("muted", terminalDisplayText(message)), 1, 0)];
 		if (!onCancel) {
 			this.setContent(frame(this.theme, title, body));
 			return;
@@ -257,6 +273,15 @@ export class McpManagerView implements McpUi, Component, Focusable {
 	}
 }
 
+/** Show a notification with terminal controls removed: an MCP message can quote what a server sent. */
+export function notifyMcp(
+	ui: Pick<ExtensionUIContext, "notify">,
+	message: string,
+	type?: "info" | "warning" | "error",
+): void {
+	ui.notify(terminalDisplayText(message), type);
+}
+
 /** Run `manage` in the manager view until it returns. */
 export async function showMcpManager(
 	ctx: ExtensionCommandContext,
@@ -267,7 +292,7 @@ export async function showMcpManager(
 		void manage(view).then(
 			() => done(),
 			(error: unknown) => {
-				ctx.ui.notify(redactOAuthErrorText(error instanceof Error ? error.message : String(error)), "error");
+				notifyMcp(ctx.ui, redactOAuthErrorText(error instanceof Error ? error.message : String(error)), "error");
 				done();
 			},
 		);

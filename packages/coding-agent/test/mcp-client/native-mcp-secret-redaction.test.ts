@@ -750,6 +750,34 @@ describe("mcp CLI secret redaction", () => {
 		assertNoSecretLeaked(removeMissing, [clientSecret, headerSecret, urlSecret]);
 	});
 
+	it("redacts a secret's base64 at every byte offset inside a longer encoded value (#4833)", () => {
+		const secret = "opaqueEnvSecret-4833";
+		for (let offset = 0; offset < 3; offset++) {
+			const bytes = Buffer.from(`${"{".repeat(offset)}${secret}"}`);
+			for (const encoded of [bytes.toString("base64"), bytes.toString("base64url")]) {
+				const secretOnly = encoded.slice(
+					Math.ceil((8 * offset) / 6),
+					Math.floor((8 * (offset + secret.length)) / 6),
+				);
+				const redacted = redactSecretValues(`payload ${encoded} end`, [secret]);
+				assert.equal(redacted.includes(secretOnly), false, `offset ${offset}: ${redacted}`);
+				assert.match(redacted, /^payload .*\[redacted\].* end$/u);
+			}
+		}
+	});
+
+	it("redacts each distinctive line of a multi-line secret on its own, but not the armor lines many keys share (#4833)", () => {
+		const lines = ["MIIBOgIBAAJBAKj34GkxFhD9", "0qMLvOHfVfVvRuSy+Xq2Fc", "ab"];
+		const secret = `\n-----BEGIN TEST KEY-----\n${lines.join("\n")}\n-----END TEST KEY-----\n`;
+		const text = `-----BEGIN TEST KEY-----\n  ${lines[0]}\r\n${lines[1]}\n${lines[2]}\n-----END TEST KEY-----`;
+		assert.equal(
+			redactSecretValues(text, [secret]),
+			"-----BEGIN TEST KEY-----\n  [redacted]\r\n[redacted]\nab\n-----END TEST KEY-----",
+		);
+		assert.equal(redactSecretValues(JSON.stringify(lines[1]), [secret]), '"[redacted]"');
+		assert.equal(redactSecretValues(Buffer.from(lines[0]!).toString("base64"), [secret]), "[redacted]");
+	});
+
 	it("single-pass redaction preserves HTTP status text, does not rescan [redacted], stays idempotent, and handles all producer encodings", () => {
 		// Short secrets must not corrupt HTTP status text or [redacted].
 		assert.equal(redactOAuthErrorText("HTTP 400: invalid_client", ["40"]), "HTTP 400: invalid_client");

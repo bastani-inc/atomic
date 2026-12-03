@@ -19,12 +19,15 @@ import {
 	matchesAsciiCaseInsensitiveAt,
 	skipHorizontalWs,
 } from "../../../../utils/linear-text.js";
+import { base64Forms, distinctiveSecretLines } from "../../../../utils/secret-forms.js";
 
 const REDACTED = REDACTED_PLACEHOLDER;
 const MCP_BASIC_AUTH_OPTIONS: BasicAuthPayloadOptions = Object.freeze({ includeOpaqueTokens: true });
 const MCP_APPLY_RANGE_OPTIONS: ApplyRedactionRangesOptions = Object.freeze({ preserveAnsi: false });
 /** Minimum length for unlabelled literal secret scrubbing so 1-3 character strings (e.g. HTTP status codes) are never over-redacted. */
 const MIN_LITERAL_SECRET_LENGTH = 4;
+/** Fewest characters of a line of a multi-line secret that is redacted on its own, so short lines match no ordinary text. */
+const MIN_SECRET_LINE_LENGTH = 6;
 
 export { redactCredentialShapes, redactUrlCredentials };
 
@@ -258,6 +261,7 @@ function addSingleSecretVariants(secret: string, rawOut: Set<string>, pctOut: Se
 		const b64url = Buffer.from(secret, "utf8").toString("base64url");
 		if (b64url.length >= MIN_LITERAL_SECRET_LENGTH) rawOut.add(b64url);
 	}
+	for (const form of base64Forms(secret)) rawOut.add(form);
 
 	try {
 		const uriEncoded = encodeURIComponent(secret);
@@ -402,6 +406,9 @@ export class SecretMaskRegistry {
 		const prevPct = this.pctSet.size;
 		expandSecretVariants(secret, this.rawSet, this.pctSet);
 		if (trimmed !== secret) expandSecretVariants(trimmed, this.rawSet, this.pctSet);
+		for (const line of distinctiveSecretLines(trimmed)) {
+			if (line.length >= MIN_SECRET_LINE_LENGTH) expandSecretVariants(line, this.rawSet, this.pctSet);
+		}
 		if (this.rawSet.size !== prevRaw || this.pctSet.size !== prevPct) {
 			this.dirty = true;
 		}
@@ -498,7 +505,8 @@ export class SecretMaskRegistry {
 
 /**
  * Scrub every known secret value (raw, upper/lower/mixed percent-encoded, RFC 3986, form-urlencoded,
- * double-encoded, base64/base64url, HTML-escaped, and JSON-escaped) from `text` in a single linear pass
+ * double-encoded, base64/base64url, HTML-escaped, and JSON-escaped, and the same for each distinctive line of a
+ * multi-line secret) from `text` in a single linear pass
  * over disjoint non-`[redacted]` segments so `[redacted]` is never rescanned or corrupted.
  */
 export function redactSecretValues(text: string, secrets: Iterable<string | undefined>): string {

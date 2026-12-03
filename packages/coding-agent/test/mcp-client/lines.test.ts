@@ -148,18 +148,53 @@ describe("JsonRpcLineReader", () => {
 		const { reader } = startReader();
 		const keep = 64 * 1024;
 		reader.readStderr(Buffer.from("A".repeat(10)));
-		reader.readStderr(Buffer.from("B".repeat(keep - 5)));
+		reader.readStderr(Buffer.from(`\n${"B".repeat(keep - 6)}`));
 		reader.readStderr(Buffer.from("C".repeat(5)));
-		assert.equal(reader.stderr, "B".repeat(keep - 5) + "C".repeat(5));
+		assert.equal(reader.stderr, "B".repeat(keep - 6) + "C".repeat(5));
 	});
 
-	it("keeps the configured tail of stderr, newest bytes last", () => {
+	it("keeps the configured tail of stderr from the first line that starts in it, newest bytes last (#4833)", () => {
 		const { reader } = startReader(undefined, 8);
-		reader.readStderr(Buffer.from("abcdef"));
-		assert.equal(reader.stderr, "abcdef");
-		reader.readStderr(Buffer.from("ghij"));
-		assert.equal(reader.stderr, "cdefghij");
-		reader.readStderr(Buffer.from("k"));
-		assert.equal(reader.stderr, "defghijk");
+		reader.readStderr(Buffer.from("ab\ncdef"));
+		assert.equal(reader.stderr, "ab\ncdef");
+		reader.readStderr(Buffer.from("\ngh"));
+		assert.equal(reader.stderr, "cdef\ngh");
+		reader.readStderr(Buffer.from("ijk"));
+		assert.equal(reader.stderr, "ghijk");
+		reader.readStderr(Buffer.from("lmnop"));
+		assert.equal(reader.stderr, "");
+		reader.readStderr(Buffer.from("qr\nst"));
+		assert.equal(reader.stderr, "st");
+	});
+
+	it("never keeps part of a line, however stderr is split into chunks (#4833)", () => {
+		const alphabet = ["a", "\n", "é"];
+		const texts = [""];
+		for (let length = 1; length <= 5; length++)
+			for (const text of texts.filter((candidate) => candidate.length === length - 1))
+				for (const character of alphabet) texts.push(text + character);
+		for (const text of texts) {
+			const bytes = Buffer.from(text);
+			for (const keep of [1, 2, 4]) {
+				let expected = "";
+				for (let start = 0; start <= bytes.length; start++) {
+					const lineStart = start === 0 || bytes[start - 1] === 0x0a;
+					if (lineStart && bytes.length - start <= keep) {
+						expected = bytes.subarray(start).toString("utf8");
+						break;
+					}
+				}
+				for (let cuts = 0; cuts < 1 << Math.max(0, bytes.length - 1); cuts++) {
+					const { reader } = startReader(undefined, keep);
+					let from = 0;
+					for (let at = 1; at <= bytes.length; at++) {
+						if (at < bytes.length && (cuts & (1 << (at - 1))) === 0) continue;
+						reader.readStderr(bytes.subarray(from, at));
+						from = at;
+					}
+					assert.equal(reader.stderr, expected, `${JSON.stringify(text)} keep ${keep} cuts ${cuts}`);
+				}
+			}
+		}
 	});
 });

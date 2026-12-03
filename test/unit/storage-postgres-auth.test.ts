@@ -233,6 +233,26 @@ test("an SDK failure is reported on one bounded line with credentials and issued
 	assert.equal(error.message.includes("\n"), false);
 });
 
+test("an issued token that the failure's length bound cuts is redacted whole (#4833)", async () => {
+	const advance = useClock(Date.UTC(2026, 10, 14, 12));
+	const token = `issued:${"ab/cd:".repeat(12)}end`;
+	let offset = -1;
+	fakeAzure(async () => {
+		if (offset < 0) return { token, expiresOnTimestamp: Date.now() + 6 * MINUTE };
+		throw new Error(`${"x".repeat(offset)}${token} rejected`);
+	});
+	const password = await provider({ ...options, auth: "azure-entra" });
+	await password();
+	advance(2 * MINUTE);
+	for (offset = 300 - token.length - 2; offset <= 302; offset++) {
+		const { message } = await failure(password, [token]);
+		for (let start = 0; start + 6 <= token.length; start++) {
+			const fragment = token.slice(start, start + 6);
+			assert.equal(message.includes(fragment), false, `offset ${offset} shows ${fragment}: ${message}`);
+		}
+	}
+});
+
 test("each cloud's failure says what to do (#4793)", async () => {
 	fakeAws(() => Promise.reject(new Error("Could not load credentials from any providers")));
 	assert.equal(

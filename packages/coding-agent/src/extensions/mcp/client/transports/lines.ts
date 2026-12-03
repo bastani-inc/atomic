@@ -22,12 +22,17 @@ export class JsonRpcLineReader {
 	private stdoutChunks: Buffer[] = [];
 	private stdoutPendingBytes = 0;
 	private stderrBuffer = Buffer.alloc(0);
+	/** Whether the start of the line stderr is in was cut from the tail, so the rest of that line is left out too. */
+	private stderrLineCut = false;
 
 	constructor(options: JsonRpcLineReaderOptions) {
 		this.options = options;
 	}
 
-	/** The last `maxStderrBytes` of stderr. */
+	/**
+	 * The last `maxStderrBytes` of stderr, from the first line that starts in them: a cut never keeps part of a line, so
+	 * it cannot keep part of a secret that redaction would then not recognize.
+	 */
 	get stderr(): string {
 		return this.stderrBuffer.toString("utf8");
 	}
@@ -88,9 +93,21 @@ export class JsonRpcLineReader {
 	/** Takes the next stderr bytes into the tail and passes them to `onStderr`. */
 	readStderr(chunk: Uint8Array): void {
 		const maxStderrBytes = this.options.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES;
-		this.stderrBuffer = Buffer.concat([this.stderrBuffer, chunk]);
-		if (this.stderrBuffer.length > maxStderrBytes) this.stderrBuffer = this.stderrBuffer.subarray(-maxStderrBytes);
-		this.options.onStderr?.(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString("utf8"));
+		const bytes = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+		let data = bytes;
+		if (this.stderrLineCut) {
+			const newline = data.indexOf(0x0a);
+			this.stderrLineCut = newline === -1;
+			data = data.subarray(newline === -1 ? data.length : newline + 1);
+		}
+		this.stderrBuffer = Buffer.concat([this.stderrBuffer, data]);
+		const cut = this.stderrBuffer.length - maxStderrBytes;
+		if (cut > 0) {
+			const start = this.stderrBuffer[cut - 1] === 0x0a ? cut : this.stderrBuffer.indexOf(0x0a, cut) + 1;
+			this.stderrLineCut = start === 0;
+			this.stderrBuffer = this.stderrBuffer.subarray(start === 0 ? this.stderrBuffer.length : start);
+		}
+		this.options.onStderr?.(bytes.toString("utf8"));
 	}
 
 	/** Ends stdout: a message without its newline is reported as an error and dropped. */
