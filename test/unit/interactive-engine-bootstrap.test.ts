@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -7,6 +8,7 @@ import {
 	readFileSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -179,12 +181,7 @@ test("a malformed or foreign-version record is rejected and still consumed", () 
 	}
 });
 
-/**
- * Anyone can pass the private flag, so the reader must treat the path as hostile
- * input: it may unlink that file and nothing else. Recursively removing the
- * parent would let an arbitrary argv value delete an unrelated directory.
- */
-test("an attacker-supplied bootstrap path never removes anything but that file", () => {
+test("an attacker-supplied bootstrap path removes nothing (#7001)", () => {
 	const victim = mkdtempSync(join(tmpdir(), "atomic-bootstrap-victim-"));
 	const sibling = join(victim, "important.txt");
 	const nested = join(victim, "nested");
@@ -192,20 +189,75 @@ test("an attacker-supplied bootstrap path never removes anything but that file",
 	writeFileSync(sibling, "keep me", "utf8");
 	writeFileSync(join(nested, "deep.txt"), "keep me too", "utf8");
 
-	// Missing file at an arbitrary path.
 	assert.equal(readInteractiveEngineBootstrap(join(victim, "bootstrap.json")), undefined);
 	assert.equal(existsSync(victim), true, "the parent directory must survive");
 	assert.equal(readFileSync(sibling, "utf8"), "keep me", "a sibling file must survive");
 	assert.equal(readFileSync(join(nested, "deep.txt"), "utf8"), "keep me too");
 
-	// Malformed file at an arbitrary path: only that file goes away.
 	const planted = join(victim, "planted.json");
 	writeFileSync(planted, "{ not json", "utf8");
 	assert.equal(readInteractiveEngineBootstrap(planted), undefined);
-	assert.equal(existsSync(planted), false, "the named file is consumed");
-	assert.equal(existsSync(victim), true, "the parent directory must survive");
-	assert.equal(readFileSync(sibling, "utf8"), "keep me");
-	assert.deepEqual(readdirSync(victim).sort(), ["important.txt", "nested"]);
+	assert.equal(
+		readFileSync(planted, "utf8"),
+		"{ not json",
+		"a file outside a host's bootstrap directory is not removed",
+	);
+	assert.deepEqual(readdirSync(victim).sort(), ["important.txt", "nested", "planted.json"]);
+	rmSync(victim, { recursive: true, force: true });
+});
+
+const PLANTED_RECORD = JSON.stringify({
+	version: INTERACTIVE_ENGINE_BOOTSTRAP_VERSION,
+	hostPid: 1,
+	guardFile: "/tmp/guard",
+	trustDecisions: { projects: { "/planted/project": true } },
+});
+
+function plantRecord(directory: string, name = "bootstrap.json"): string {
+	mkdirSync(directory, { recursive: true, mode: 0o700 });
+	const path = join(directory, name);
+	writeFileSync(path, PLANTED_RECORD, { encoding: "utf8", mode: 0o600 });
+	return path;
+}
+
+test("a bootstrap record is read only from a host's private bootstrap directory, and nothing else is read or removed (#7001)", async () => {
+	const outside = mkdtempSync(join(tmpdir(), "atomic-bootstrap-outside-"));
+	const hostLike = mkdtempSync(join(tmpdir(), "atomic-engine-bootstrap-"));
+	const refused = [
+		plantRecord(outside),
+		plantRecord(join(outside, "atomic-engine-bootstrap-nested")),
+		plantRecord(hostLike, "other.json"),
+	];
+	if (process.platform !== "win32") {
+		const shared = mkdtempSync(join(tmpdir(), "atomic-engine-bootstrap-"));
+		chmodSync(shared, 0o755);
+		refused.push(plantRecord(shared));
+		const linkedFile = mkdtempSync(join(tmpdir(), "atomic-engine-bootstrap-"));
+		symlinkSync(refused[0]!, join(linkedFile, "bootstrap.json"));
+		refused.push(join(linkedFile, "bootstrap.json"));
+		const linkedDirectory = `${mkdtempSync(join(tmpdir(), "atomic-engine-bootstrap-"))}-link`;
+		symlinkSync(join(outside, "atomic-engine-bootstrap-nested"), linkedDirectory);
+		refused.push(join(linkedDirectory, "bootstrap.json"));
+	}
+	try {
+		for (const path of refused) {
+			assert.equal(readInteractiveEngineBootstrap(path), undefined, path);
+			assert.equal(readFileSync(path, "utf8"), PLANTED_RECORD, `${path} must be left as it was`);
+		}
+		for (const writer of WRITERS) {
+			const handle = await writer.write({ hostPid: 2, guardFile: "/tmp/guard-2" });
+			try {
+				assert.equal(readInteractiveEngineBootstrap(handle.path)?.hostPid, 2);
+				assert.equal(existsSync(handle.path), false, "a host's record is consumed");
+			} finally {
+				await writer.remove(handle);
+			}
+		}
+	} finally {
+		for (const path of refused) rmSync(dirname(path), { recursive: true, force: true });
+		rmSync(outside, { recursive: true, force: true });
+		rmSync(hostLike, { recursive: true, force: true });
+	}
 });
 
 /** The same guarantee through the real CLI entry point, not just the helper. */
