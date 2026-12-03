@@ -102,14 +102,29 @@ export function insertForcedOptionsBeforeTerminator(args: string[], forced: stri
 }
 
 export function parseArgs(args: string[]): Args {
+	return parseArgumentList(args, []);
+}
+
+export function argumentStarts(args: string[]): number[] {
+	const starts: number[] = [];
+	parseArgumentList(args, starts);
+	return starts;
+}
+
+function parseArgumentList(args: string[], starts: number[]): Args {
 	const result: Args = {
 		messages: [],
 		fileArgs: [],
 		unknownFlags: new Map(),
 		diagnostics: [],
 	};
+	const setUnknownFlag = (name: string, value: boolean | string): void => {
+		result.unknownFlags.delete(name);
+		result.unknownFlags.set(name, value);
+	};
 
 	for (let i = 0; i < args.length; i++) {
+		starts.push(i);
 		const arg = args[i];
 
 		if (arg === "--") {
@@ -191,7 +206,11 @@ export function parseArgs(args: string[]): Args {
 				.filter((pattern) => pattern.length > 0);
 		} else if (arg === "--fallback-models") {
 			const value = args[i + 1];
-			if (value === undefined || value.startsWith("-")) {
+			const fallbackModels = value
+				?.split(",")
+				.map((s) => s.trim())
+				.filter((model) => model.length > 0);
+			if (fallbackModels === undefined || fallbackModels[0]?.startsWith("-")) {
 				result.diagnostics.push({
 					type: "error",
 					message: "--fallback-models requires a comma-separated list of provider/model IDs",
@@ -199,10 +218,7 @@ export function parseArgs(args: string[]): Args {
 				continue;
 			}
 			i++;
-			result.fallbackModels = value
-				.split(",")
-				.map((s) => s.trim())
-				.filter((model) => model.length > 0);
+			result.fallbackModels = fallbackModels;
 		} else if (arg === "--no-fallback") {
 			result.noFallback = true;
 		} else if (arg === "--no-tools" || arg === "-nt") {
@@ -295,15 +311,15 @@ export function parseArgs(args: string[]): Args {
 		} else if (arg.startsWith("--")) {
 			const eqIndex = arg.indexOf("=");
 			if (eqIndex !== -1) {
-				result.unknownFlags.set(arg.slice(2, eqIndex), arg.slice(eqIndex + 1));
+				setUnknownFlag(arg.slice(2, eqIndex), arg.slice(eqIndex + 1));
 			} else {
 				const flagName = arg.slice(2);
 				const next = args[i + 1];
 				if (next !== undefined && !next.startsWith("-") && !next.startsWith("@")) {
-					result.unknownFlags.set(flagName, next);
+					setUnknownFlag(flagName, next);
 					i++;
 				} else {
-					result.unknownFlags.set(flagName, true);
+					setUnknownFlag(flagName, true);
 				}
 			}
 		} else if (arg.startsWith("-") && !arg.startsWith("--")) {

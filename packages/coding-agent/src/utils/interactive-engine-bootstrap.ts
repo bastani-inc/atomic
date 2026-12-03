@@ -136,21 +136,10 @@ export function takeInteractiveEngineBootstrapArg(args: readonly string[]): {
 	args: string[];
 	path: string | undefined;
 } {
-	const remaining: string[] = [];
-	let path: string | undefined;
-	for (let index = 0; index < args.length; index += 1) {
-		const value = args[index]!;
-		if (value === INTERACTIVE_ENGINE_BOOTSTRAP_FLAG && index + 1 < args.length) {
-			path = args[++index];
-			continue;
-		}
-		if (value.startsWith(`${INTERACTIVE_ENGINE_BOOTSTRAP_FLAG}=`)) {
-			path = value.slice(INTERACTIVE_ENGINE_BOOTSTRAP_FLAG.length + 1);
-			continue;
-		}
-		remaining.push(value);
-	}
-	return { args: remaining, path };
+	const at = args.length - 2;
+	return at >= 0 && args[at] === INTERACTIVE_ENGINE_BOOTSTRAP_FLAG
+		? { args: args.slice(0, at), path: args[at + 1] }
+		: { args: [...args], path: undefined };
 }
 
 /** True when this argv belongs to an isolated interactive engine child. */
