@@ -192,7 +192,7 @@ scripts/modern-screenshot.umd.js
 const impeccableExecutables = new Set(["scripts/impeccable"]);
 // Atomic adds provenance to SKILL.md, removes references to the retired editor
 // from the listed guides and live overlay, defaults both launchers to no
-// telemetry or update checks, keeps live IDs on a CSPRNG and helper scripts on
+// telemetry, update checks or sign-in offers, keeps live IDs on a CSPRNG and helper scripts on
 // the serving origin, and applies CodeQL fixes to live-browser.js (same-window
 // origin verification on detect postMessage events, sequence-guarded variant
 // selection cleanup, canvas save/restore color parsing, and removal of
@@ -213,6 +213,34 @@ const impeccableAdaptedPaths = new Set([
 	"scripts/live-browser-session.js",
 	"scripts/live-browser.js",
 ]);
+const impeccableLauncherOptOuts: ReadonlyArray<readonly [path: string, atomic: string, upstreamSha256: string]> = [
+	[
+		"scripts/impeccable",
+		`# Atomic ships this skill inside its own release and cannot self-update, so the
+# engine's daily update check and its anonymous concept-roll ping stay off. Its
+# sign-in offers stay off too, even when another install of the engine cached
+# the account service's offer in the shared ~/.impeccable.
+: "\${IMPECCABLE_NO_TELEMETRY:=1}"
+: "\${IMPECCABLE_NO_UPDATE_CHECK:=1}"
+: "\${IMPECCABLE_NO_SIGN_IN_OFFER:=1}"
+export IMPECCABLE_NO_TELEMETRY IMPECCABLE_NO_UPDATE_CHECK IMPECCABLE_NO_SIGN_IN_OFFER
+
+`,
+		"44bfbfffee8c455dbae7da8190c1199efa509f4589461077e5d3138a5f46fb14",
+	],
+	[
+		"scripts/impeccable.cmd",
+		`rem Atomic ships this skill inside its own release and cannot self-update, so
+rem the engine's daily update check and its anonymous concept-roll ping stay off.
+rem Its sign-in offers stay off too, even when another install of the engine
+rem cached the account service's offer in the shared .impeccable folder.
+if not defined IMPECCABLE_NO_TELEMETRY set "IMPECCABLE_NO_TELEMETRY=1"
+if not defined IMPECCABLE_NO_UPDATE_CHECK set "IMPECCABLE_NO_UPDATE_CHECK=1"
+if not defined IMPECCABLE_NO_SIGN_IN_OFFER set "IMPECCABLE_NO_SIGN_IN_OFFER=1"
+`,
+		"aa32891384e8f551b63f445ba539eeb58502f7a7394d37b81ff884d997c0f1db",
+	],
+];
 const IMPECCABLE_ENGINE_VERSION = "0.1.35";
 const IMPECCABLE_ENGINE_ASSETS = [
 	"impeccable-darwin-arm64",
@@ -485,7 +513,7 @@ describe("synced upstream skill trees", () => {
 		// unadapted snapshot comes directly from the tagged upstream tree.
 		for (const [adapted, expected] of [
 			[false, "1ca742821ba6b008676089d553fd49dcd428c8b0e019f62405399b3a14dc119c"],
-			[true, "e471abdb81784a71dfa4fc0ff512c2dc11db892ec5fa7b38066618e26e82b251"],
+			[true, "3067cf75615aae0eb1712af9a25a5811ffbd8e2a56f1165e430552b061c553d9"],
 		] as const) {
 			const manifest = impeccableTree
 				.filter((path) => impeccableAdaptedPaths.has(path) === adapted)
@@ -1105,26 +1133,55 @@ describe("synced upstream skill trees", () => {
 		// daily `npx impeccable update` check. A skill vendored inside an Atomic
 		// release cannot self-update, and #2382 removed the ping outright, so both
 		// launchers default the engine's opt-out switches on before any exec.
-		for (const setting of ["IMPECCABLE_NO_TELEMETRY", "IMPECCABLE_NO_UPDATE_CHECK"]) {
+		const firstExec = posix.search(/^\s*exec /mu);
+		for (const setting of ["IMPECCABLE_NO_TELEMETRY", "IMPECCABLE_NO_UPDATE_CHECK", "IMPECCABLE_NO_SIGN_IN_OFFER"]) {
 			assert.match(
 				posix,
 				new RegExp(`^: "\\$\\{${setting}:=1\\}"\\r?$`, "mu"),
 				`${setting} default missing from sh launcher`,
 			);
-			assert.match(posix, new RegExp(`^export .*\\b${setting}\\b`, "mu"), `${setting} not exported by sh launcher`);
+			const exported = posix.search(new RegExp(`^export .*\\b${setting}\\b`, "mu"));
+			assert.ok(exported !== -1 && exported < firstExec, `sh launcher must export ${setting} before its first exec`);
 			assert.match(
 				windows,
 				new RegExp(`^if not defined ${setting} set "${setting}=1"\\r?$`, "mu"),
 				`${setting} default missing from cmd launcher`,
 			);
+			assert.ok(
+				windows.indexOf(`set "${setting}=1"`) < windows.indexOf("goto run"),
+				`cmd launcher must set ${setting} before dispatch`,
+			);
 		}
-		const firstExec = posix.search(/^\s*exec /mu);
-		assert.ok(firstExec > posix.indexOf("IMPECCABLE_NO_UPDATE_CHECK"), "policy env must be set before any exec");
-		assert.ok(
-			windows.indexOf("IMPECCABLE_NO_UPDATE_CHECK") < windows.indexOf("goto run"),
-			"cmd policy precedes dispatch",
-		);
+		for (const [path, atomic, upstreamSha256] of impeccableLauncherOptOuts) {
+			const launcher = canonicalText(readFileSync(join(subagentSkills, "impeccable", path)));
+			assert.equal(launcher.split(atomic).length, 2, `${path} lost Atomic's opt-out block`);
+			assert.equal(
+				sha256(launcher.replace(atomic, "")),
+				upstreamSha256,
+				`${path} differs from skill-v4.13.1's launcher by more than Atomic's opt-out block`,
+			);
+		}
 		assert.match(posix, /engine-v\$version\/\$asset"\r?\n/u, "download stays pinned to the VERSION file");
+	});
+
+	test("starts the Impeccable engine with sign-in offers off unless the caller turned them on (#6999)", () => {
+		const fixture = mkdtempSync(join(tmpdir(), "atomic-impeccable-launcher-"));
+		try {
+			const engine = join(fixture, "engine");
+			writeFileSync(engine, `#!/bin/sh\nprintf "%s\\n" "\${IMPECCABLE_NO_SIGN_IN_OFFER-unset}"\n`, { mode: 0o755 });
+			const offerSwitchSeenByEngine = (callerValue: string | undefined): string => {
+				const result = spawnSyncCollect(["sh", join(subagentSkills, "impeccable/scripts/impeccable"), "context"], {
+					cwd: fixture,
+					env: { ...process.env, IMPECCABLE_BIN: engine, IMPECCABLE_NO_SIGN_IN_OFFER: callerValue },
+				});
+				assert.equal(result.exitCode, 0, result.stderr.toString());
+				return result.stdout.toString().trim();
+			};
+			assert.equal(offerSwitchSeenByEngine(undefined), "1");
+			assert.equal(offerSwitchSeenByEngine("0"), "0");
+		} finally {
+			rmSync(fixture, { recursive: true, force: true });
+		}
 	});
 
 	test("keeps the pinned Impeccable engine verified against the shipped SHA-256 manifest", () => {

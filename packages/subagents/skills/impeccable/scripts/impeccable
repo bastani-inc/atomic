@@ -113,10 +113,13 @@ manifest="$dir/engine-checksums.txt"
 export IMPECCABLE_SKILL_DIR IMPECCABLE_SELF
 
 # Atomic ships this skill inside its own release and cannot self-update, so the
-# engine's daily update check and its anonymous concept-roll ping stay off.
+# engine's daily update check and its anonymous concept-roll ping stay off. Its
+# sign-in offers stay off too, even when another install of the engine cached
+# the account service's offer in the shared ~/.impeccable.
 : "${IMPECCABLE_NO_TELEMETRY:=1}"
 : "${IMPECCABLE_NO_UPDATE_CHECK:=1}"
-export IMPECCABLE_NO_TELEMETRY IMPECCABLE_NO_UPDATE_CHECK
+: "${IMPECCABLE_NO_SIGN_IN_OFFER:=1}"
+export IMPECCABLE_NO_TELEMETRY IMPECCABLE_NO_UPDATE_CHECK IMPECCABLE_NO_SIGN_IN_OFFER
 
 if [ -n "${IMPECCABLE_BIN:-}" ] && [ -x "${IMPECCABLE_BIN}" ]; then
   exec "${IMPECCABLE_BIN}" "$@"
