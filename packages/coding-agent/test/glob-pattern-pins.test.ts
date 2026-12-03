@@ -7,6 +7,10 @@ import { applyNamePatterns, applyPatterns } from "../src/core/package-manager-re
 
 // Pins the glob semantics of the two minimatch call sites, so a minimatch upgrade that changes them fails here.
 
+const MAX_PATTERN_LENGTH = 64 * 1024;
+const WILDCARD_PATTERN_BUDGET_MS = 3_000;
+const NAME_BACKSLASH_IS_A_SEPARATOR = process.platform === "win32";
+
 function model(provider: string, id: string): Model<"openai-completions"> {
 	return {
 		id,
@@ -111,5 +115,55 @@ describe("resource filter globs", () => {
 		],
 	])("names %j select %j", (patterns, expected) => {
 		assert.deepEqual([...applyNamePatterns(["server-alpha", "server.beta", "other"], patterns)], expected);
+	});
+
+	it.each([
+		["a\\\\{b,c}", ["a\\b", "a\\c"]],
+		["{a,b}\\\\c", ["a\\c", "b\\c"]],
+		["a\\\\*{,}", ["a\\b", "a\\c", "a\\*", "a\\{b,c}"]],
+		["a\\\\\\*{,}", ["a\\*"]],
+		["a\\\\\\{b,c\\}", ["a\\{b,c}"]],
+	])(
+		"an escaped backslash beside a brace group stays a backslash in %j (GHSA-c859-jr93-m5j4)",
+		(pattern, expected) => {
+			const names = ["ab", "ac", "bc", "a*", "a\\b", "a\\c", "b\\c", "a\\*", "a\\{b,c}", "a{b,c}"];
+			assert.deepEqual([...applyNamePatterns(names, [pattern])], NAME_BACKSLASH_IS_A_SEPARATOR ? [] : expected);
+		},
+	);
+});
+
+describe("wildcard-only patterns at minimatch's length limit (GHSA-cf2h-pxjq-68xw)", () => {
+	const fill = (part: string, prefix = "") => {
+		const count = Math.floor((MAX_PATTERN_LENGTH - prefix.length) / (part.length + 1));
+		return prefix + Array.from({ length: count }, () => part).join("/");
+	};
+	const corpus: Array<[part: string, pattern: string]> = [
+		["*", fill("*")],
+		["?", fill("?")],
+		["*a", fill("*a")],
+		["*/a", fill("*/a")],
+		["{a,b}/*", fill("*", "{a,b}/")],
+	];
+	const timed = <T>(run: () => T): { value: T; ms: number } => {
+		const started = performance.now();
+		const value = run();
+		return { value, ms: performance.now() - started };
+	};
+
+	it.each(corpus)("a resource filter of %j parts selects nothing within the budget", (_part, pattern) => {
+		assert.ok(pattern.length < MAX_PATTERN_LENGTH);
+		const base = resolve("/atomic-glob-pins");
+		const { value, ms } = timed(() => applyPatterns([join(base, "extensions/a.ts")], [pattern], base));
+		assert.deepEqual([...value], []);
+		assert.ok(ms < WILDCARD_PATTERN_BUDGET_MS, `${Math.round(ms)} ms`);
+	});
+
+	it.each(corpus)("a model scope of %j parts selects nothing within the budget", (_part, pattern) => {
+		assert.ok(pattern.length < MAX_PATTERN_LENGTH);
+		const { value, ms } = timed(() =>
+			resolveModelScopeFromModels([pattern], [model("anthropic", "claude-sonnet-4")]),
+		);
+		assert.deepEqual(value.scopedModels, []);
+		assert.ok(ms < WILDCARD_PATTERN_BUDGET_MS, `${Math.round(ms)} ms`);
 	});
 });
