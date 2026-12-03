@@ -87,7 +87,14 @@ async function trustFixture() {
 		return { path, tag, extensionLoaded: () => existsSync(marker) };
 	};
 	const saveTrust = (decisions: Record<string, boolean>) =>
-		writeFileSync(join(agentDir, "trust.json"), `${JSON.stringify(decisions, null, 2)}\n`);
+		writeFileSync(
+			join(agentDir, "trust.json"),
+			`${JSON.stringify(
+				Object.fromEntries(Object.entries(decisions).map(([path, trusted]) => [realpathSync(path), trusted])),
+				null,
+				2,
+			)}\n`,
+		);
 	const parentSettings = SettingsManager.create(parent, agentDir, { projectTrusted: true });
 	const launch = async (
 		runId: string,
