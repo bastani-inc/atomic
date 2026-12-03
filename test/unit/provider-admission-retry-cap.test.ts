@@ -8,8 +8,11 @@ import { ModelRuntime } from "../../packages/coding-agent/src/core/model-runtime
 import { providerAccount } from "../../packages/coding-agent/src/core/provider-account.js";
 import {
 	applyProviderRateLimitObservation,
+	observeProviderRateLimits,
+	type ProviderRateLimitObservation,
 	providerCooldownMs,
 	providerKnownCooldownMs,
+	providerRateLimitObservations,
 	providerRateLimitSnapshot,
 	recordProviderRateLimit,
 	recordProviderServerRetryHint,
@@ -18,6 +21,21 @@ import { admitProviderStream } from "../../packages/coding-agent/src/core/provid
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
+
+function limitState() {
+	return Reflect.get(globalThis, Symbol.for("atomic-coding-agent/provider-rate-limits@1")) as {
+		providers: Map<string, { cooldownUntil: number }>;
+		accounts?: Map<string, object>;
+		providerAccounts?: Map<string, Set<string>>;
+	};
+}
+
+function startAnotherProcess(): void {
+	const state = limitState();
+	state.providers.clear();
+	state.accounts?.clear();
+	state.providerAccounts?.clear();
+}
 
 const provider = "shared-account";
 const apiKey = "fixture-key";
@@ -57,13 +75,15 @@ type Source =
 	| "a 429 naming model-b"
 	| "a 503 retry hint"
 	| "another process's limit on the provider"
-	| "another process's limit on model-b";
+	| "another process's limit on model-b"
+	| "another process's unnamed 429 from model-b";
 
 async function record(source: Source, retryAfter: string): Promise<void> {
-	if (source === "another process's limit on the provider" || source === "another process's limit on model-b") {
+	if (source.startsWith("another process's")) {
 		const applied = applyProviderRateLimitObservation({
 			provider,
 			...(source === "another process's limit on model-b" ? { model: "model-b" } : {}),
+			...(source === "another process's unnamed 429 from model-b" ? { origin: "model-b" } : {}),
 			kind: "cooldown",
 			untilEpochMs: Date.now() + Number(retryAfter) * 1000,
 		});
@@ -126,6 +146,8 @@ const corpus: readonly (readonly [Source, string, "refused" | "sent"])[] = [
 	["another process's limit on the provider", "model-a", "refused"],
 	["another process's limit on model-b", "model-b", "refused"],
 	["another process's limit on model-b", "model-a", "sent"],
+	["another process's unnamed 429 from model-b", "model-b", "refused"],
+	["another process's unnamed 429 from model-b", "model-a", "sent"],
 ];
 
 test.each(corpus)(
@@ -190,6 +212,43 @@ test("a model sent past another model's limit that is then limited itself is ans
 	assert.equal(next.outcome.response?.headers.get("retry-after-ms"), "11981000");
 	const other = await request("model-c");
 	assert.equal(other.sent.length, 1);
+});
+
+test("one model's unnamed 429 reaches another process with its origin, where only that model is refused (#6997)", async () => {
+	const heard: ProviderRateLimitObservation[] = [];
+	const stop = observeProviderRateLimits((observation) => heard.push(observation));
+	try {
+		await record("an unnamed 429 from model-b", longWait);
+	} finally {
+		stop();
+	}
+	const published: ProviderRateLimitObservation = {
+		provider,
+		account: providerAccount(model("model-b"), { apiKey })!,
+		origin: "model-b",
+		kind: "cooldown",
+		untilEpochMs: Date.now() + 11_981_000,
+	};
+	assert.deepEqual(heard, [published]);
+	assert.deepEqual(providerRateLimitObservations(), [published]);
+	startAnotherProcess();
+	assert.equal(applyProviderRateLimitObservation(published), true);
+	const other = await request("model-a");
+	assert.equal(other.sent.length, 1);
+	const limited = await request("model-b");
+	assert.equal(limited.sent.length, 0);
+	assert.equal(limited.outcome.response?.headers.get("retry-after-ms"), "11981000");
+});
+
+test.each([
+	{ name: "is empty", origin: "" },
+	{ name: "is not a string", origin: 42 },
+])("an observation whose origin $name covers every model on the account (#6997)", async ({ origin }) => {
+	const observation = JSON.parse(
+		JSON.stringify({ provider, kind: "cooldown", untilEpochMs: Date.now() + 11_981_000, origin }),
+	) as ProviderRateLimitObservation;
+	assert.equal(applyProviderRateLimitObservation(observation), true);
+	for (const target of ["model-a", "model-b"]) assert.equal((await request(target)).sent.length, 0, target);
 });
 
 async function nativeRuntime(dispatched: string[]) {
@@ -259,6 +318,7 @@ interface LimitEvent {
 	readonly hintMs: number;
 	readonly from?: string;
 	readonly names?: string;
+	readonly remote?: boolean;
 	readonly record: (account: string) => void;
 }
 
@@ -294,8 +354,22 @@ const limitEvents: readonly LimitEvent[] = [
 	{
 		name: "another process's limit",
 		hintMs: 400_000,
+		remote: true,
 		record: (account) =>
 			applyProviderRateLimitObservation({ provider: account, kind: "cooldown", untilEpochMs: Date.now() + 400_000 }),
+	},
+	{
+		name: "another process's unnamed 429 from model-a",
+		hintMs: 500_000,
+		from: "model-a",
+		remote: true,
+		record: (account) =>
+			applyProviderRateLimitObservation({
+				provider: account,
+				origin: "model-a",
+				kind: "cooldown",
+				untilEpochMs: Date.now() + 500_000,
+			}),
 	},
 ];
 
@@ -317,28 +391,41 @@ function sequences(length: number): LimitEvent[][] {
 	return sequences(length - 1).flatMap((prefix) => limitEvents.map((event) => [...prefix, event]));
 }
 
-test("every sequence of up to three limits holds each model for its own limits and the account's, and never less later (#6997)", () => {
+test("every sequence of up to three limits holds each model for its own limits and the account's, and never less later, in this process and in others (#6997)", () => {
 	const all = [1, 2, 3].flatMap(sequences);
-	assert.equal(all.length, 155);
-	for (const [index, sequence] of all.entries()) {
-		const account = `sequence-${index}`;
-		for (const [step, event] of sequence.entries()) {
-			event.record(account);
-			const seen = sequence.slice(0, step + 1);
-			const label = seen.map((entry) => entry.name).join(", then ");
-			const hint = (matches: (entry: LimitEvent) => boolean) =>
-				Math.max(0, ...seen.filter(matches).map((entry) => entry.hintMs));
-			for (const target of ["model-a", "model-b", "model-c"]) {
-				const shared = hint((entry) => entry.from === undefined && entry.names === undefined);
-				const own = hint((entry) => entry.from === target || entry.names === target);
-				const anyUnnamed = hint((entry) => entry.from !== undefined);
-				assert.equal(providerKnownCooldownMs(account, target), Math.max(shared, own), `${target} after ${label}`);
-				assert.equal(
-					providerCooldownMs(account, target),
-					Math.max(shared, own, anyUnnamed),
-					`${target} after ${label}`,
-				);
+	assert.equal(all.length, 258);
+	const heard: ProviderRateLimitObservation[] = [];
+	const stop = observeProviderRateLimits((observation) => heard.push(observation));
+	try {
+		for (const [index, sequence] of all.entries()) {
+			const account = `sequence-${index}`;
+			const peer = `${account}-peer`;
+			const late = `${account}-late`;
+			for (const [step, event] of sequence.entries()) {
+				heard.length = 0;
+				event.record(account);
+				if (event.remote) event.record(peer);
+				for (const observation of heard) applyProviderRateLimitObservation({ ...observation, provider: peer });
+				for (const observation of providerRateLimitObservations())
+					if (observation.provider === account)
+						applyProviderRateLimitObservation({ ...observation, provider: late });
+				const seen = sequence.slice(0, step + 1);
+				const label = seen.map((entry) => entry.name).join(", then ");
+				const hint = (matches: (entry: LimitEvent) => boolean) =>
+					Math.max(0, ...seen.filter(matches).map((entry) => entry.hintMs));
+				for (const target of ["model-a", "model-b", "model-c"]) {
+					const shared = hint((entry) => entry.from === undefined && entry.names === undefined);
+					const own = hint((entry) => entry.from === target || entry.names === target);
+					const anyUnnamed = hint((entry) => entry.from !== undefined);
+					for (const process of [account, peer, late]) {
+						const where = `${target} in ${process.slice(account.length) || "this process"} after ${label}`;
+						assert.equal(providerKnownCooldownMs(process, target), Math.max(shared, own), where);
+						assert.equal(providerCooldownMs(process, target), Math.max(shared, own, anyUnnamed), where);
+					}
+				}
 			}
 		}
+	} finally {
+		stop();
 	}
 });

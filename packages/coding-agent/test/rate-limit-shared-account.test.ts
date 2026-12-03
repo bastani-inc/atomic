@@ -10,6 +10,8 @@ import { removeTempRootReleasingBroker } from "../../../test/helpers/detached-br
 import type { AgentSessionEvent } from "../src/core/agent-session.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { ModelRuntime } from "../src/core/model-runtime.js";
+import { providerAccount } from "../src/core/provider-account.js";
+import { applyProviderRateLimitObservation } from "../src/core/provider-rate-limits.js";
 import { createAgentSession } from "../src/core/sdk.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
@@ -215,6 +217,50 @@ test("a chain with an independent backup still skips the rate-limited account's 
 	assert.deepEqual(change.fallback?.skipped, [
 		{ model: fallback, provider: account.provider, reason: "rate-limited" },
 	]);
+});
+
+function learnFromAnotherProcess(account: Account, origin?: string): void {
+	const config = account.providers[account.provider]!;
+	const applied = applyProviderRateLimitObservation({
+		provider: account.provider,
+		account: providerAccount(config.models[0]!, { apiKey: config.apiKey }),
+		...(origin === undefined ? {} : { origin }),
+		kind: "cooldown",
+		untilEpochMs: Date.now() + 11_981_000,
+	});
+	assert.equal(applied, true);
+}
+
+test("a process told that another process's pinned model asks for 11981s falls back on the same account, and its other models are sent (#6997)", async () => {
+	const account = await sharedAccount();
+	const runtime = await runtimeFor(account);
+	const fallback = `${account.provider}/${fallbackId}`;
+	learnFromAnotherProcess(account, pinnedId);
+	const subagent = await session(account, runtime, pinnedId, [fallback]);
+	const parent = await session(account, runtime, parentId);
+
+	const subagentMs = await subagent.prompt();
+	assert.ok(subagentMs < settleWithinMs, `the subagent took ${subagentMs}ms`);
+	assert.equal(subagent.session.model?.id, fallbackId);
+	assert.equal(subagent.lastAssistant().stopReason, "stop");
+	await parent.prompt();
+	assert.equal(parent.lastAssistant().stopReason, "stop");
+	assert.deepEqual(account.requests, [fallback, `${account.provider}/${parentId}`]);
+});
+
+test("a process told about another process's 11981s account limit with no origin refuses every model on the account at once (#6997)", async () => {
+	const account = await sharedAccount();
+	const runtime = await runtimeFor(account);
+	learnFromAnotherProcess(account);
+	const subagent = await session(account, runtime, pinnedId, [`${account.provider}/${fallbackId}`]);
+	const parent = await session(account, runtime, parentId);
+	for (const run of [subagent, parent]) {
+		const runMs = await run.prompt();
+		assert.ok(runMs < settleWithinMs, `the run took ${runMs}ms`);
+		assert.equal(run.lastAssistant().stopReason, "error");
+		assert.match(run.lastAssistant().errorMessage ?? "", capGuidance);
+	}
+	assert.deepEqual(account.requests, []);
 });
 
 async function cli(account: Account) {
