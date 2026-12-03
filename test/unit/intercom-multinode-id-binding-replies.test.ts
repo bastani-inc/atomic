@@ -3,6 +3,7 @@ import { afterEach, describe, test } from "vitest";
 import type { BrokerConnectedSession } from "../../packages/intercom/broker/send-handler.js";
 import type { BrokerOutboundFrame } from "../../packages/intercom/broker/socket-writes.js";
 import {
+	BUS_POLL_INTERVAL_MS,
 	cleanups,
 	cluster,
 	framesOf,
@@ -16,7 +17,7 @@ import {
 
 afterEach(() => runCleanups());
 
-const SETTLE_MS = 300;
+const SETTLE_MS = 15 * BUS_POLL_INTERVAL_MS;
 const UNTOUCHED = "the other session gets nothing addressed to the asker";
 
 function registeringUnderTheIdOf(node: Node, original: BrokerConnectedSession, name: string) {
@@ -57,7 +58,7 @@ const corpus = routes.flatMap((route) =>
 
 describe("an ask's outcome and a session registering under its asker's id with another return address", () => {
 	test.each(corpus)(
-		"the ask's route kept $route, its $outcome, its asker $asker: the outcome reaches the asker once, never the other session",
+		"the ask's route kept $route, its $outcome, its asker $asker: the outcome reaches the asker once, never the other session (#7004)",
 		async ({ route, outcome, asker: askerState }) => {
 			const [a, b] = await cluster(2, undefined, { departFenced: true });
 			const asker = await b!.connect("asker");

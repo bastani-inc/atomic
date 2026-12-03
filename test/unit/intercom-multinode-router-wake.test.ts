@@ -2032,7 +2032,7 @@ describe("an Intercom id bound to the return address that registered it", () => 
 	});
 
 	test.each(["keeps id owners", "keeps no id owners"] as const)(
-		"a session registered while routing was opening, under an id bound to another return address, is disconnected once routing is on, on a store that %s",
+		"a session registered while routing was opening, under an id bound to another return address, is disconnected once routing is on, on a store that %s (#7004)",
 		async (store) => {
 			const shared = await cluster();
 			const { original } = await awaySessionAndSender(shared);
