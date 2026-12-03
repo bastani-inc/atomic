@@ -32,7 +32,10 @@ const POWERSHELL_PRESENTATION: ShellToolPresentation = {
 
 const preparePowerShellInput = createShellInputPreparer("powershell");
 
-const UTF8_OUTPUT_PREFIX = "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n";
+// Under -EncodedCommand with stderr on a pipe, PowerShell writes each progress record (module auto-loading's
+// "Preparing modules for first use.", Invoke-WebRequest's download) to stderr as a "#< CLIXML" document.
+const SCRIPT_PREFIX =
+	"$ProgressPreference = 'SilentlyContinue'\ntry { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n";
 const WINDOWS_POWERSHELL_EXIT_SUFFIX =
 	'\n;\nif ($?) { exit 0 }\nif (($LASTEXITCODE -eq 0) -and ("$($Error[0].FullyQualifiedErrorId)" -like "NativeCommandError*")) { exit 0 }\nexit 1';
 
@@ -62,7 +65,7 @@ export function createLocalPowerShellOperations(binding?: {
 			if (options.timeout !== undefined) validateExplicitTimeoutSeconds(options.timeout);
 			if (options.signal?.aborted) throw new Error("aborted");
 			const { shell, args } = await getPowerShellConfigAsync();
-			const script = `${UTF8_OUTPUT_PREFIX}${command}${windowsPowerShellExitSuffix(shell, command)}`;
+			const script = `${SCRIPT_PREFIX}${command}${windowsPowerShellExitSuffix(shell, command)}`;
 			const pty = !!options.pty && getEnvValue(`${APP_NAME.toUpperCase()}_NO_PTY`) !== "1";
 			if (binding?.taskOwner || pty) {
 				// EncodedCommand avoids native argument parsing differences between PowerShell 5 and 7.
