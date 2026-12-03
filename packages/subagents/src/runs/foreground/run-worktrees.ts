@@ -19,6 +19,7 @@ import {
 /** Where a child's worktree came from, recorded with the child so resume can recreate it, also after a restart. */
 export interface SubagentChildWorktree {
 	readonly repo: string;
+	readonly source?: string;
 	readonly path: string;
 	readonly branch: string;
 	readonly baseCommit: string;
@@ -112,6 +113,7 @@ export function registerNamedRunWorktrees(
 	for (const [index, worktree] of worktrees)
 		records.set(index, {
 			repo: worktree.repo,
+			source: worktree.source,
 			path: worktree.path,
 			branch: worktree.branch,
 			baseCommit: worktree.baseCommit,
@@ -408,6 +410,7 @@ export function runWorktreeRecord(runId: string, index: number): SubagentChildWo
 	if (!run || !worktree) return undefined;
 	return {
 		repo: run.setup.cwd,
+		source: run.setup.source,
 		path: worktree.path,
 		branch: worktree.branch,
 		baseCommit: run.setup.baseCommit,
@@ -464,7 +467,12 @@ export async function resumeRunWorktree(
 		if (!run) {
 			run = track(
 				child.runId,
-				{ cwd: child.worktree.repo, baseCommit: child.worktree.baseCommit, worktrees: [] },
+				{
+					cwd: child.worktree.repo,
+					source: child.worktree.source ?? child.worktree.repo,
+					baseCommit: child.worktree.baseCommit,
+					worktrees: [],
+				},
 				child.worktree.diffsDir ? { diffsDir: child.worktree.diffsDir, agents: [] } : undefined,
 			);
 			run.returned = true;

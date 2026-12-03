@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the bundled `impeccable` skill to v4.13.1 with engine v0.1.35. Audits and critiques save a report's scores from a file, so page text never reaches your shell. A critique lists every finding and, when you critique the same page again, says which earlier findings are fixed. In live mode, Apply hands the variant you picked to the agent you are chatting with. `/impeccable foundations` now also checks your npm dependencies and your deployed site, so running it at the top of a git repository contacts outside services: the npm registry, about the direct dependencies in your root `package.json` that your `.npmrc` doesn't send to another registry; the site your repository names, at public addresses only, for its HTTPS, certificate, security headers and `security.txt`; and Cloudflare DNS-over-HTTPS, for the site's email DNS records. It keeps each answer for a day before asking again. On Windows the launcher no longer runs programs from the current folder, and on every platform it skips an engine in `~/.impeccable/bin` whose version differs from the skill's. The launchers also turn off Impeccable's prompts to sign in, as they already turn off its telemetry and update checks, so the skill no longer asks you to sign in when another Impeccable install on your machine has saved in `~/.impeccable` that sign-in is open ([#6999](https://github.com/bastani-inc/atomic/pull/6999))
+- The bundled `tmux` skill now opens tmux sessions only for interactive terminal work, and says that `wait-for-text.sh` reads panes on the default tmux server; for a custom socket, capture the pane with `tmux -S <socket-path>` ([#6999](https://github.com/bastani-inc/atomic/pull/6999))
+- The bundled `tdd` skill now applies its test gate when you change a test as well as when you add one, and tells you to test through the caller when a helper's test would still pass with that caller broken. Test audits no longer aim for less production code ([#6999](https://github.com/bastani-inc/atomic/pull/6999))
+
+### Fixed
+
+- A subagent sent to another folder with `cwd` now uses that folder's own trust decision instead of the launching session's: it loads that folder's project extensions, MCP servers and other project resources only when the folder is saved as trusted, has nothing that needs trust, or `defaultProjectTrust` is `"always"`, and its result says when they were skipped. In the launching session's folder and its subfolders a subagent keeps the session's trust, except in a subfolder saved as not trusted, or in a subfolder that needs trust when the session is trusted only because its own folder needs none. A subagent in a worktree its launch made with `worktree: true` or a named worktree gets the trust of the folder the worktree was made from, and no subagent is ever trusted when the launching session is not ([#7003](https://github.com/bastani-inc/atomic/pull/7003))
+
 ## [0.10.27] - 2026-12-02
 
 ### Fixed

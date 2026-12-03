@@ -8,10 +8,11 @@
 # named `impeccable`, and exec'ing it would fail every verb with
 # "Unknown command". The sibling binary must also report the version in
 # VERSION: it is gitignored, so a skill upgrade that copies files over this
-# directory leaves the old engine in place. A local build of the same version
-# passes, which is why it is not hashed. IMPECCABLE_BIN is the operator's
-# explicit choice and is exec'd without a probe. The version-pinned cache and
-# the download are verified against engine-checksums.txt (next to this
+# directory leaves the old engine in place. The home binary outlives every
+# skill upgrade, so it must report that version too. A local build of the
+# same version passes, which is why it is not hashed. IMPECCABLE_BIN is the
+# operator's explicit choice and is exec'd without a probe. The version-pinned
+# cache and the download are verified against engine-checksums.txt (next to this
 # script), never against anything published beside the binary; a
 # <binary>.verified stamp holding the manifest digest and the binary's size
 # skips rehashing until either changes or the binary is newer than the stamp.
@@ -25,6 +26,7 @@ set -eu
 # then skips its own probes and refuses to download, so probing stays cheap
 # and can never loop.
 probe_ok() {
+  probe_version=""
   probe_out=$(IMPECCABLE_LAUNCHER_PROBE=1 "$1" engine-probe 2>/dev/null) || return 1
   case "$probe_out" in
     impeccable-engine*) probe_version=${probe_out#impeccable-engine }; return 0 ;;
@@ -111,10 +113,13 @@ manifest="$dir/engine-checksums.txt"
 export IMPECCABLE_SKILL_DIR IMPECCABLE_SELF
 
 # Atomic ships this skill inside its own release and cannot self-update, so the
-# engine's daily update check and its anonymous concept-roll ping stay off.
+# engine's daily update check and its anonymous concept-roll ping stay off. Its
+# sign-in offers stay off too, even when another install of the engine cached
+# the account service's offer in the shared ~/.impeccable.
 : "${IMPECCABLE_NO_TELEMETRY:=1}"
 : "${IMPECCABLE_NO_UPDATE_CHECK:=1}"
-export IMPECCABLE_NO_TELEMETRY IMPECCABLE_NO_UPDATE_CHECK
+: "${IMPECCABLE_NO_SIGN_IN_OFFER:=1}"
+export IMPECCABLE_NO_TELEMETRY IMPECCABLE_NO_UPDATE_CHECK IMPECCABLE_NO_SIGN_IN_OFFER
 
 if [ -n "${IMPECCABLE_BIN:-}" ] && [ -x "${IMPECCABLE_BIN}" ]; then
   exec "${IMPECCABLE_BIN}" "$@"
@@ -158,8 +163,11 @@ fi
 exe=""
 [ "$os" = windows ] && exe=".exe"
 home_bin="${HOME:-/nonexistent}/.impeccable/bin/impeccable$exe"
-if [ -z "$probing" ] && [ -x "$home_bin" ] && probe_ok "$home_bin"; then
-  exec "$home_bin" "$@"
+if [ -z "$probing" ] && [ -x "$home_bin" ]; then
+  if probe_ok "$home_bin" && { [ -z "$version" ] || [ "$probe_version" = "$version" ]; }; then
+    exec "$home_bin" "$@"
+  fi
+  [ -z "$version" ] || echo "impeccable: skipping $home_bin: it reports engine ${probe_version:-unknown} but this skill pins $version; delete it to stop this warning" >&2
 fi
 # Version-pinned user cache, filled by the download below or by `impeccable update`.
 cache_root="${IMPECCABLE_HOME:-${HOME:-/nonexistent}/.impeccable}"

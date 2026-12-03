@@ -189,6 +189,7 @@ interface OutputExcerpt {
 	path?: string;
 	requestedPath?: string;
 	saveError?: string;
+	projectTrustWarning?: string;
 }
 
 function settledOutputSection(
@@ -208,6 +209,7 @@ function settledOutputSection(
 		`Output of ${taskId} (${label}, ${output.total} bytes${truncated}):${worktreeNote ? ` ${worktreeNote}` : ""}${resume ? ` ${resume}` : ""}`,
 	];
 	if (ranOn) lines.push(ranOn);
+	if (output.projectTrustWarning) lines.push(`Project trust: ${output.projectTrustWarning}`);
 	if (output.requestedPath) lines.push(`Requested output: ${output.requestedPath}`);
 	if (output.saveError) lines.push(`Output file error: ${output.saveError}`);
 	if (output.path) lines.push(`Full output: ${output.path}`);
