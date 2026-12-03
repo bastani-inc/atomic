@@ -287,7 +287,7 @@ Start dev servers, file watchers, local databases, or tunnels with `wait: { kind
 On native Windows, Atomic enables `powershell` automatically when `pwsh.exe` or `powershell.exe` resolves on `PATH`, preferring PowerShell 7 and falling back to Windows PowerShell 5.1. It takes the same parameters, wait modes, optional `timeout`, and 64-command concurrency pool as `bash`.
 
 - Resolved paths use PowerShell single-quoted literals (doubling ASCII apostrophes and `U+2018`–`U+201B` smart single quotes). `bash` always uses POSIX quoting, even on Windows.
-- PowerShell commands force UTF-8 console output (`[Console]::OutputEncoding`). Redirected stderr on a successful native command (such as `git push 2>&1 | Select-Object -Last 3`) still reports success; on Windows PowerShell 5.1, this exit-status handling is skipped if the command ends with a trailing backtick (`` ` ``).
+- PowerShell commands force UTF-8 console output (`[Console]::OutputEncoding`) and turn off progress output (`$ProgressPreference = 'SilentlyContinue'`). Errors and warnings that PowerShell writes as `#< CLIXML` appear as the console shows them, after the command's other output. Redirected stderr on a successful native command (such as `git push 2>&1 | Select-Object -Last 3`) still reports success; on Windows PowerShell 5.1, this exit-status handling is skipped if the command ends with a trailing backtick (`` ` ``).
 - Unlike `bash`, standalone SDK PowerShell sessions do **not** fall back to pipes if the native PTY fails.
 
 ## `kill`

@@ -7,6 +7,7 @@ import type { CommandLaunchOrigin, OwnerLease, TaskLease, TaskSupervisor, WaitLe
 import { withEndedProcessesNote } from "./ended-processes-note.ts";
 import { OutputAccumulator, type OutputAccumulatorOptions } from "./output-accumulator.ts";
 import { completeUtf8PrefixLength } from "./persisted-output-file.ts";
+import { createPowerShellClixmlDecoder } from "./powershell-clixml.ts";
 import { startShellDeadline } from "./shell-deadline.ts";
 import { EMPTY_OUTPUT_TEXT, TaskToolError, waitResultTail } from "./shell-task-status.ts";
 import { normalizeWaitPolicy } from "./wait-args.js";
@@ -133,6 +134,7 @@ export async function waitForSupervisedCommand(
 	};
 	signal?.addEventListener("abort", abort, { once: true });
 	const output = new OutputAccumulator(outputOptions);
+	const decoder = shell === "powershell" ? createPowerShellClixmlDecoder() : undefined;
 	try {
 		const registered = (wait: WaitLease) => {
 			lease = wait;
@@ -158,14 +160,18 @@ export async function waitForSupervisedCommand(
 			].sort((a, b) => (BigInt(a.offsets.start) < BigInt(b.offsets.start) ? -1 : 1));
 			const bytes = Buffer.concat(segments.map((segment) => segment.bytes));
 			const completeBytes = observed.value.kind === "yielded" ? completeUtf8PrefixLength(bytes) : bytes.length;
-			output.append(bytes.subarray(0, completeBytes));
+			const complete = bytes.subarray(0, completeBytes);
+			output.append(decoder ? decoder.push(complete) : complete);
 			// Re-read an incomplete UTF-8 suffix next time, including at the current live tail.
 			nextOffset = page.value.nextOffset ?? segments.at(-1)?.offsets.end ?? offset;
 			nextOffset = (BigInt(nextOffset) - BigInt(bytes.length - completeBytes)).toString();
-			if (page.value.nextOffset !== undefined && observed.value.kind === "yielded")
+			if (page.value.nextOffset !== undefined && observed.value.kind === "yielded") {
+				if (decoder) output.append(decoder.flush());
 				output.append(Buffer.from("\n[Additional output not shown; wait again to retrieve retained output.]\n"));
+			}
 			offset = observed.value.kind === "yielded" ? undefined : page.value.nextOffset;
 		} while (offset !== undefined);
+		if (decoder) output.append(decoder.flush());
 		output.finish();
 		output.snapshot({ persistIfTruncated: true });
 		await output.closeTempFile();
