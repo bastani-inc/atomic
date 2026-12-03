@@ -219,6 +219,7 @@ async function startNode(
 		readonly consumeFailures?: number;
 		/** #5607: sessions registered on this broker before its routing across nodes turned on. */
 		readonly registeredBefore?: readonly BrokerConnectedSession[];
+		readonly withoutOwners?: boolean;
 		/** #5607: the broker's host and process, as its membership records them. */
 		readonly process?: Pick<
 			MultiNodeRouterOptions,
@@ -227,10 +228,12 @@ async function startNode(
 	} = {},
 ): Promise<Node> {
 	const inner = await shared.connectState();
+	const { owners: _owners, ...ownerless } = inner.knownSessions;
 	const spied: Spied = { requestWakeCalls: [], takeWakeCalls: [], heldListCalls: 0 };
 	let consumeFailures = options.consumeFailures ?? 0;
 	const state: IntercomBrokerStateStore = {
 		...inner,
+		...(options.withoutOwners === true ? { knownSessions: ownerless } : {}),
 		leases: {
 			...inner.leases,
 			acquire: async (subject, holderId, staleAfterMs) => {
@@ -2027,6 +2030,23 @@ describe("an Intercom id bound to the return address that registered it", () => 
 		assert.deepEqual(await queuedFor(senderNode, other), []);
 		assert.deepEqual(await queuedFor(senderNode, original), [send.id]);
 	});
+
+	test.each(["keeps id owners", "keeps no id owners"] as const)(
+		"a session registered while routing was opening, under an id bound to another return address, is disconnected once routing is on, on a store that %s",
+		async (store) => {
+			const shared = await cluster();
+			const { original } = await awaySessionAndSender(shared);
+			const early = underTheSameId(original);
+
+			const opening = await startNode(shared, {
+				registeredBefore: [early],
+				withoutOwners: store === "keeps no id owners",
+			});
+
+			await vi.waitFor(() => assert.deepEqual(opening.fenced, [early]), { timeout: 5_000, interval: 10 });
+			assert.equal(opening.sessions.has(original.info.id), false);
+		},
+	);
 
 	/** What a broker that grants ids without binding them shares for `other`: its presence and known-session record. */
 	async function sharedByAnUnbindingBroker(node: Node, other: BrokerConnectedSession): Promise<void> {
