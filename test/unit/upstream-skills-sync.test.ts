@@ -115,7 +115,8 @@ const agentDesktopSkillBodySha256 = "a2cf8711f8a567c78287ef22f144af785113864d096
 const agentDesktopUpstreamSkillBodySha256 = "b609eee11bdc31680ff90909edcbabda55dcaf65a5b1e339c3e9e94177a3842a";
 
 // pbakaus/impeccable authoritative `.pi/skills/impeccable` distribution:
-// skill-v4.12.1 at defb6fd273 / commit 4192acd317acc338a5e2a931eec6ba483af81698 (engine 0.1.33)
+// skill-v4.13.1 at e5ef4aaf7a / commit 1fa36c1d1b478d7bb3bc8ec51c9a5e94ce2e7b61 (engine 0.1.35)
+// prior skill-v4.12.1 at defb6fd273 / commit 4192acd317acc338a5e2a931eec6ba483af81698 (engine 0.1.33)
 // prior skill-v4.12.0 at fa1bee0b9c / commit e8bb44356318379e054dc61c46b1340060945d4f (engine 0.1.32)
 // prior skill-v4.11.1 at 2a8a0ca09eaf4a23daab9e910a7db259b11163cb (engine 0.1.31)
 // prior skill-v4.1.1 `.agents` distribution at 5a149f3fdb1b5793f10567233b1dcab98fc305fd
@@ -192,7 +193,7 @@ scripts/modern-screenshot.umd.js
 const impeccableExecutables = new Set(["scripts/impeccable"]);
 // Atomic adds provenance to SKILL.md, removes references to the retired editor
 // from the listed guides and live overlay, defaults both launchers to no
-// telemetry or update checks, keeps live IDs on a CSPRNG and helper scripts on
+// telemetry, update checks or sign-in offers, keeps live IDs on a CSPRNG and helper scripts on
 // the serving origin, and applies CodeQL fixes to live-browser.js (same-window
 // origin verification on detect postMessage events, sequence-guarded variant
 // selection cleanup, canvas save/restore color parsing, and removal of
@@ -213,7 +214,35 @@ const impeccableAdaptedPaths = new Set([
 	"scripts/live-browser-session.js",
 	"scripts/live-browser.js",
 ]);
-const IMPECCABLE_ENGINE_VERSION = "0.1.33";
+const impeccableLauncherOptOuts: ReadonlyArray<readonly [path: string, atomic: string, upstreamSha256: string]> = [
+	[
+		"scripts/impeccable",
+		`# Atomic ships this skill inside its own release and cannot self-update, so the
+# engine's daily update check and its anonymous concept-roll ping stay off. Its
+# sign-in offers stay off too, even when another install of the engine cached
+# the account service's offer in the shared ~/.impeccable.
+: "\${IMPECCABLE_NO_TELEMETRY:=1}"
+: "\${IMPECCABLE_NO_UPDATE_CHECK:=1}"
+: "\${IMPECCABLE_NO_SIGN_IN_OFFER:=1}"
+export IMPECCABLE_NO_TELEMETRY IMPECCABLE_NO_UPDATE_CHECK IMPECCABLE_NO_SIGN_IN_OFFER
+
+`,
+		"44bfbfffee8c455dbae7da8190c1199efa509f4589461077e5d3138a5f46fb14",
+	],
+	[
+		"scripts/impeccable.cmd",
+		`rem Atomic ships this skill inside its own release and cannot self-update, so
+rem the engine's daily update check and its anonymous concept-roll ping stay off.
+rem Its sign-in offers stay off too, even when another install of the engine
+rem cached the account service's offer in the shared .impeccable folder.
+if not defined IMPECCABLE_NO_TELEMETRY set "IMPECCABLE_NO_TELEMETRY=1"
+if not defined IMPECCABLE_NO_UPDATE_CHECK set "IMPECCABLE_NO_UPDATE_CHECK=1"
+if not defined IMPECCABLE_NO_SIGN_IN_OFFER set "IMPECCABLE_NO_SIGN_IN_OFFER=1"
+`,
+		"aa32891384e8f551b63f445ba539eeb58502f7a7394d37b81ff884d997c0f1db",
+	],
+];
+const IMPECCABLE_ENGINE_VERSION = "0.1.35";
 const IMPECCABLE_ENGINE_ASSETS = [
 	"impeccable-darwin-arm64",
 	"impeccable-darwin-x64",
@@ -444,7 +473,7 @@ describe("synced upstream skill trees", () => {
 			"scripts/live-browser-ignores.js",
 			"scripts/modern-screenshot.umd.js",
 		]);
-		assert.match(readFileSync(join(subagentSkills, "impeccable/SKILL.md"), "utf8"), /^version: 4\.12\.1\r?$/m);
+		assert.match(readFileSync(join(subagentSkills, "impeccable/SKILL.md"), "utf8"), /^version: 4\.13\.1\r?$/m);
 		assert.equal(
 			readFileSync(join(subagentSkills, "impeccable/scripts/VERSION"), "utf8").trim(),
 			IMPECCABLE_ENGINE_VERSION,
@@ -479,7 +508,7 @@ describe("synced upstream skill trees", () => {
 		]);
 	});
 
-	test("ships the exact Impeccable 4.12.1 tree with the pi distribution's launcher paths and modes", () => {
+	test("ships the exact Impeccable 4.13.1 tree with the pi distribution's launcher paths and modes", () => {
 		const skillRoot = join(subagentSkills, "impeccable");
 		assert.deepEqual(collectFiles(skillRoot, [], skillRoot).sort(), [...impeccableTree]);
 		// The `.pi` distribution names the launcher by its pi-native skill path and
@@ -490,8 +519,8 @@ describe("synced upstream skill trees", () => {
 		for (const [key, value] of [
 			["github-repo", "https://github.com/pbakaus/impeccable"],
 			["github-path", ".pi/skills/impeccable"],
-			["github-ref", "refs/tags/skill-v4.12.1"],
-			["github-tree-sha", "7e4cf3f4074ecb1d42bcf54be3eff408b62bfed3"],
+			["github-ref", "refs/tags/skill-v4.13.1"],
+			["github-tree-sha", "958be6364b254a37133141e3ea46f2e422a18aef"],
 		] as const) {
 			assert.ok(frontmatter.split("\n").includes(`    ${key}: ${value}`));
 		}
@@ -503,8 +532,8 @@ describe("synced upstream skill trees", () => {
 		// Hash the sorted path and normalized content digest of each file. The
 		// unadapted snapshot comes directly from the tagged upstream tree.
 		for (const [adapted, expected] of [
-			[false, "98301e75c6fb0597336591aad27db50af9ea310cb6331602f924b0ebbe61ec02"],
-			[true, "23c4823241735a0965d69ca37593fab3ba904e89228e9125fcbd694359138b02"],
+			[false, "1ca742821ba6b008676089d553fd49dcd428c8b0e019f62405399b3a14dc119c"],
+			[true, "3067cf75615aae0eb1712af9a25a5811ffbd8e2a56f1165e430552b061c553d9"],
 		] as const) {
 			const manifest = impeccableTree
 				.filter((path) => impeccableAdaptedPaths.has(path) === adapted)
@@ -690,7 +719,8 @@ describe("synced upstream skill trees", () => {
 		] as const) {
 			assert.ok(frontmatter.split("\n").includes(`    ${key}: ${value}`), key);
 		}
-		// test-audit.md is adapted from OpenClaw's test-audit skill, so both copyright notices ship.
+		// test-audit.md is adapted from OpenClaw's test-audit skill, so both copyright notices ship. The adaptation was last
+		// reviewed against openclaw/openclaw `.agents/skills/test-audit` at 1d823ecb640480569c085fbe4706d194f4bd2001.
 		const license = canonicalText(readFileSync(join(skillRoot, "LICENSE.txt")));
 		assert.match(license, /^Copyright \(c\) 2026 Matt Pocock$/mu);
 		assert.match(license, /^Copyright \(c\) 2026 OpenClaw Foundation$/mu);
@@ -708,7 +738,8 @@ describe("synced upstream skill trees", () => {
 	});
 
 	test("ships the pinned tmux helpers with the socket directory rename and the strict wait deadline", () => {
-		// main, not the latest calendar release: v2026.11.5's skills/tmux tree (dd5ddfca) lacks seven of the nine script fixes.
+		// main, not the latest calendar release: v2026.12.1's skills/tmux tree (65bac7c6) predates the interactive-session
+		// and default-server wording that main's ef913135 added to SKILL.md; the scripts are the same in both.
 		const skillRoot = join(subagentSkills, "tmux");
 		const skill = canonicalText(readFileSync(join(skillRoot, "SKILL.md")));
 		const { frontmatter } = splitFrontmatter(skill);
@@ -717,7 +748,7 @@ describe("synced upstream skill trees", () => {
 			["github-repo", "https://github.com/openclaw/openclaw"],
 			["github-path", "skills/tmux"],
 			["github-ref", "refs/heads/main"],
-			["github-tree-sha", "65bac7c67ae8d4acaf2d8cd2e7e3fc6e7ff90803"],
+			["github-tree-sha", "5e0f9052fbc40523c8fab5c828cffdbacde383e1"],
 		] as const) {
 			assert.ok(frontmatter.split("\n").includes(`    "${key}": "${value}",`), key);
 		}
@@ -1144,26 +1175,55 @@ describe("synced upstream skill trees", () => {
 		// daily `npx impeccable update` check. A skill vendored inside an Atomic
 		// release cannot self-update, and #2382 removed the ping outright, so both
 		// launchers default the engine's opt-out switches on before any exec.
-		for (const setting of ["IMPECCABLE_NO_TELEMETRY", "IMPECCABLE_NO_UPDATE_CHECK"]) {
+		const firstExec = posix.search(/^\s*exec /mu);
+		for (const setting of ["IMPECCABLE_NO_TELEMETRY", "IMPECCABLE_NO_UPDATE_CHECK", "IMPECCABLE_NO_SIGN_IN_OFFER"]) {
 			assert.match(
 				posix,
 				new RegExp(`^: "\\$\\{${setting}:=1\\}"\\r?$`, "mu"),
 				`${setting} default missing from sh launcher`,
 			);
-			assert.match(posix, new RegExp(`^export .*\\b${setting}\\b`, "mu"), `${setting} not exported by sh launcher`);
+			const exported = posix.search(new RegExp(`^export .*\\b${setting}\\b`, "mu"));
+			assert.ok(exported !== -1 && exported < firstExec, `sh launcher must export ${setting} before its first exec`);
 			assert.match(
 				windows,
 				new RegExp(`^if not defined ${setting} set "${setting}=1"\\r?$`, "mu"),
 				`${setting} default missing from cmd launcher`,
 			);
+			assert.ok(
+				windows.indexOf(`set "${setting}=1"`) < windows.indexOf("goto run"),
+				`cmd launcher must set ${setting} before dispatch`,
+			);
 		}
-		const firstExec = posix.search(/^\s*exec /mu);
-		assert.ok(firstExec > posix.indexOf("IMPECCABLE_NO_UPDATE_CHECK"), "policy env must be set before any exec");
-		assert.ok(
-			windows.indexOf("IMPECCABLE_NO_UPDATE_CHECK") < windows.indexOf("goto run"),
-			"cmd policy precedes dispatch",
-		);
+		for (const [path, atomic, upstreamSha256] of impeccableLauncherOptOuts) {
+			const launcher = canonicalText(readFileSync(join(subagentSkills, "impeccable", path)));
+			assert.equal(launcher.split(atomic).length, 2, `${path} lost Atomic's opt-out block`);
+			assert.equal(
+				sha256(launcher.replace(atomic, "")),
+				upstreamSha256,
+				`${path} differs from skill-v4.13.1's launcher by more than Atomic's opt-out block`,
+			);
+		}
 		assert.match(posix, /engine-v\$version\/\$asset"\r?\n/u, "download stays pinned to the VERSION file");
+	});
+
+	test("starts the Impeccable engine with sign-in offers off unless the caller turned them on (#6999)", () => {
+		const fixture = mkdtempSync(join(tmpdir(), "atomic-impeccable-launcher-"));
+		try {
+			const engine = join(fixture, "engine");
+			writeFileSync(engine, `#!/bin/sh\nprintf "%s\\n" "\${IMPECCABLE_NO_SIGN_IN_OFFER-unset}"\n`, { mode: 0o755 });
+			const offerSwitchSeenByEngine = (callerValue: string | undefined): string => {
+				const result = spawnSyncCollect(["sh", join(subagentSkills, "impeccable/scripts/impeccable"), "context"], {
+					cwd: fixture,
+					env: { ...process.env, IMPECCABLE_BIN: engine, IMPECCABLE_NO_SIGN_IN_OFFER: callerValue },
+				});
+				assert.equal(result.exitCode, 0, result.stderr.toString());
+				return result.stdout.toString().trim();
+			};
+			assert.equal(offerSwitchSeenByEngine(undefined), "1");
+			assert.equal(offerSwitchSeenByEngine("0"), "0");
+		} finally {
+			rmSync(fixture, { recursive: true, force: true });
+		}
 	});
 
 	test("keeps the pinned Impeccable engine verified against the shipped SHA-256 manifest", () => {

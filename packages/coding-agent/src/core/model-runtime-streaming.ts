@@ -32,7 +32,11 @@ import { normalizeModelProvider } from "./azure-provider-compat.js";
 import { usesChatGptCodexTransport, withChatGptCodexTransportRouting } from "./fast-model-routing.ts";
 import { installCodexFastRouteWebSocketIdentity } from "./fast-model-routing-transport.ts";
 import type { ModelRuntimeAuthOverrides } from "./model-runtime-types.ts";
-import { admitProviderStream, type ProviderAdmissionOptions } from "./provider-request-admission.js";
+import {
+	admitProviderStream,
+	type ProviderAdmissionOptions,
+	ProviderCooldownRefusal,
+} from "./provider-request-admission.js";
 import {
 	openAiDirectUsageObserver,
 	subscriptionBearer,
@@ -382,8 +386,11 @@ export class ModelRuntimeStreaming {
 						}
 					}
 				} catch (error) {
-					if (!deliveredContent && options?.signal?.aborted) {
-						const aborted: AssistantMessage = {
+					const refusal =
+						!options?.signal?.aborted && error instanceof ProviderCooldownRefusal ? error : undefined;
+					if (!deliveredContent && (options?.signal?.aborted || refusal)) {
+						const reason = refusal ? "error" : "aborted";
+						const failed: AssistantMessage = {
 							role: "assistant",
 							api: prepared.model.api,
 							provider: prepared.model.provider,
@@ -397,12 +404,13 @@ export class ModelRuntimeStreaming {
 								totalTokens: 0,
 								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 							},
-							stopReason: "aborted",
+							stopReason: reason,
 							errorMessage: error instanceof Error ? error.message : String(error),
+							...(refusal ? { retryAfterMs: refusal.retryAfterMs } : {}),
 							timestamp: Date.now(),
 						};
 						yield* pending;
-						yield { type: "error", reason: "aborted", error: aborted };
+						yield { type: "error", reason, error: failed };
 						return;
 					}
 					if (
