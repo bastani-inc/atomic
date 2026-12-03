@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "../../core/extensions/types.ts";
+import { terminalDisplayText } from "../../utils/terminal-text.ts";
 import { formatBytes, LlamaClient, type LlamaModelInfo, normalizeLlamaServerUrl } from "./client.js";
 import { isLlamaServerUnreachableError } from "./errors.ts";
 import { findHuggingFaceToken, HuggingFaceClient } from "./huggingface.js";
@@ -128,7 +129,9 @@ function llamaCommand(provider: LlamaProviderController): Parameters<ExtensionAP
 			const refreshed = await syncCatalog(ctx, client);
 			const loadedModel = refreshed.find((model) => model.id === target.id);
 			ctx.ui.notify(
-				loadedModel?.status.value === "loaded" ? `Loaded ${target.id}` : `Load started for ${target.id}`,
+				terminalDisplayText(
+					loadedModel?.status.value === "loaded" ? `Loaded ${target.id}` : `Load started for ${target.id}`,
+				),
 			);
 		} catch (error) {
 			if (replace) {
@@ -151,7 +154,7 @@ function llamaCommand(provider: LlamaProviderController): Parameters<ExtensionAP
 		if (!(await ui.confirm("Unload model?", model.id))) return;
 		await client.unloadAndWait(model.id);
 		await syncCatalog(ctx, client);
-		ctx.ui.notify(`Unloaded ${model.id}`);
+		ctx.ui.notify(terminalDisplayText(`Unloaded ${model.id}`));
 	};
 
 	const downloadModel = async (ctx: ExtensionCommandContext, ui: LlamaUi, client: LlamaClient): Promise<void> => {
@@ -197,7 +200,7 @@ function llamaCommand(provider: LlamaProviderController): Parameters<ExtensionAP
 		});
 		if (result.cancelled) return;
 		await syncCatalog(ctx, client, result.value);
-		ctx.ui.notify(`Downloaded ${model}`);
+		ctx.ui.notify(terminalDisplayText(`Downloaded ${model}`));
 	};
 
 	return {
@@ -233,7 +236,11 @@ function llamaCommand(provider: LlamaProviderController): Parameters<ExtensionAP
 						else if (modelIsLoaded(action.model)) await unloadModel(ctx, ui, client, action.model);
 						else if (action.model.status.value === "unloaded")
 							await loadModel(ctx, ui, client, catalog, action.model);
-						else ctx.ui.notify(`${action.model.id} is ${action.model.status.value}`, "warning");
+						else
+							ctx.ui.notify(
+								terminalDisplayText(`${action.model.id} is ${action.model.status.value}`),
+								"warning",
+							);
 					} catch (error) {
 						actionError = error;
 					}
@@ -241,7 +248,10 @@ function llamaCommand(provider: LlamaProviderController): Parameters<ExtensionAP
 					if (!refreshed) return;
 					catalog = refreshed;
 					if (actionError && !isConnectionError(actionError)) {
-						ctx.ui.notify(actionError instanceof Error ? actionError.message : String(actionError), "error");
+						ctx.ui.notify(
+							terminalDisplayText(actionError instanceof Error ? actionError.message : String(actionError)),
+							"error",
+						);
 					}
 				}
 			});

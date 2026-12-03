@@ -16,6 +16,7 @@ import {
 	renderNavHintLine,
 } from "../../modes/interactive/components/nav-keys.ts";
 import type { Theme } from "../../modes/interactive/theme/theme.js";
+import { terminalDisplayText } from "../../utils/terminal-text.ts";
 import type { HuggingFaceModel } from "./huggingface.js";
 
 function compactCount(value: number): string {
@@ -108,8 +109,8 @@ export class HuggingFaceSearch extends Container implements Focusable {
 			this.resultsContainer.addChild(
 				new Text(
 					index === this.selectedIndex
-						? this.theme.fg("accent", `${prefix}${model.id}  ${details}`)
-						: `${prefix}${model.id}${this.theme.fg("muted", `  ${details}`)}`,
+						? this.theme.fg("accent", `${prefix}${terminalDisplayText(model.id)}  ${details}`)
+						: `${prefix}${terminalDisplayText(model.id)}${this.theme.fg("muted", `  ${details}`)}`,
 					0,
 					0,
 				),
@@ -211,7 +212,7 @@ export class HuggingFaceSearch extends Container implements Focusable {
 		} catch (error) {
 			if (this.closed || request.signal.aborted || this.query !== query) return;
 			this.results = [];
-			this.status = error instanceof Error ? error.message : String(error);
+			this.status = terminalDisplayText(error instanceof Error ? error.message : String(error));
 			this.filterResults();
 		} finally {
 			if (this.request === request) this.request = undefined;

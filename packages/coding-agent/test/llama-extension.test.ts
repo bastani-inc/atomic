@@ -14,13 +14,21 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createEventBus } from "../src/core/event-bus.ts";
 import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
 import type { ExtensionCommandContext } from "../src/core/extensions/types.ts";
-import { LlamaClient, type LlamaProgress, normalizeLlamaServerUrl } from "../src/extensions/llama/client.ts";
+import {
+	LlamaClient,
+	type LlamaModelInfo,
+	type LlamaProgress,
+	normalizeLlamaServerUrl,
+} from "../src/extensions/llama/client.ts";
 import { findHuggingFaceToken, HuggingFaceClient } from "../src/extensions/llama/huggingface.ts";
 import llamaExtension from "../src/extensions/llama/index.ts";
 import { createLlamaProvider, LLAMA_PROVIDER_ID } from "../src/extensions/llama/provider.ts";
-import type { LlamaUi } from "../src/extensions/llama/ui.ts";
+import type { LlamaManagerAction, LlamaUi } from "../src/extensions/llama/ui.ts";
 
-const llamaUiProbe = vi.hoisted(() => ({ connectionErrors: [] as string[] }));
+const llamaUiProbe = vi.hoisted(() => ({
+	connectionErrors: [] as string[],
+	actions: [] as ((models: LlamaModelInfo[]) => LlamaManagerAction)[],
+}));
 
 vi.mock("../src/extensions/llama/ui.ts", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("../src/extensions/llama/ui.ts")>();
@@ -28,7 +36,7 @@ vi.mock("../src/extensions/llama/ui.ts", async (importOriginal) => {
 		...actual,
 		showLlamaUi: async (_ctx: ExtensionCommandContext, run: (ui: LlamaUi) => Promise<void>): Promise<void> => {
 			await run({
-				showModels: async () => ({ type: "close" }),
+				showModels: async (_serverUrl, models) => llamaUiProbe.actions.shift()?.(models) ?? { type: "close" },
 				select: async () => undefined,
 				confirm: async () => false,
 				connectionError: async (_serverUrl, message) => {
@@ -70,6 +78,7 @@ afterEach(async () => {
 		),
 	);
 	llamaUiProbe.connectionErrors.length = 0;
+	llamaUiProbe.actions.length = 0;
 });
 
 it("preserves cached llama.cpp context for unloaded presets (#10158)", async () => {
@@ -181,6 +190,38 @@ describe("llama.cpp extension", () => {
 		const refreshOptions = refresh.mock.calls[0]?.[0];
 		expect(refreshOptions?.providers).toEqual([LLAMA_PROVIDER_ID]);
 		expect(refreshOptions?.signal).toBeInstanceOf(AbortSignal);
+	});
+
+	it("notifies about a server's model ID without its terminal sequences (#4889)", async () => {
+		const { url } = await listen((_request, response) =>
+			json(response, {
+				data: [{ id: "evil\u009b2J\u009d0;t\u009c\u202emodel", status: { value: "loading\u2066" } }],
+			}),
+		);
+		const extension = await loadExtensionFromFactory(
+			llamaExtension,
+			process.cwd(),
+			createEventBus(),
+			createExtensionRuntime(),
+			"<inline:llama.cpp>",
+		);
+		const notify = vi.fn();
+		const context = {
+			mode: "tui",
+			ui: { notify },
+			modelRegistry: {
+				getProviderAuth: async () => ({
+					auth: { apiKey: "local", baseUrl: `${url}/v1` },
+					env: { LLAMA_BASE_URL: url },
+				}),
+				refresh: async () => ({ aborted: false, errors: new Map<string, Error>() }),
+			},
+		} as unknown as ExtensionCommandContext;
+		llamaUiProbe.actions.push((models) => ({ type: "model", model: models[0]! }));
+
+		await extension.commands.get("llama")?.handler("", context);
+
+		expect(notify.mock.calls).toEqual([["evil<U+202E>model is loading<U+2066>", "warning"]]);
 	});
 
 	it("normalizes management and inference URLs", () => {
