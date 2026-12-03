@@ -10,6 +10,34 @@ description: "What's new in Atomic"
   The publish-release skill regenerates this page as part of preparing the release PR.
 */}
 
+<Update label="December 3, 2026" description="0.10.28-alpha.1">
+
+Atomic keeps apps open across tool calls, no longer lets one model's long rate limit stall a session, and closes security gaps in how options, project trust, Intercom replies, terminal output and secrets are handled.
+
+**Computer use**
+
+- **Apps stay open across tool calls.** The system prompt and the bundled `agent-desktop` and `agent-browser` skills show how to start an app or browser in a background call that stays open, and a `bash` or `powershell` result now names the processes its call left running that cleanup ended. In 120 measured runs on Windows 11 and Linux, the app opened first survived into the next call in 36 of 40 runs instead of 0 of 40, with a third (Linux) to half (Windows) fewer tool calls ([#7006](https://github.com/bastani-inc/atomic/pull/7006))
+- **Plain PowerShell output.** Windows PowerShell progress records no longer show up in `powershell` results, and errors and warnings show as text instead of CLIXML ([#7007](https://github.com/bastani-inc/atomic/pull/7007))
+
+**Models and subagents**
+
+- **One model's long rate limit no longer stalls the session.** A request whose rate-limit wait is longer than `retry.provider.maxRetryDelayMs` fails at once with the retry-limit message and moves to its fallback, and other models on the same account are still sent, so subagents, their fallbacks and `atomic -p` finish instead of hanging ([#7002](https://github.com/bastani-inc/atomic/pull/7002), [#6997](https://github.com/bastani-inc/atomic/issues/6997))
+
+**Security**
+
+- **Startup options reach the engine exactly.** An interactive session's background engine and the RPC entry point now read exactly the options they were started with, so an extension flag's value can no longer change project approval ([#7001](https://github.com/bastani-inc/atomic/pull/7001))
+- **Subagents respect each folder's trust.** A subagent sent to another folder, or into a worktree made from one, uses that folder's own trust decision instead of the launching session's ([#7003](https://github.com/bastani-inc/atomic/pull/7003))
+- **Intercom replies reach only their session.** With multi-node routing, a reply or failed-ask message reaches only the session its id is bound to, also right after a broker restarts ([#7004](https://github.com/bastani-inc/atomic/pull/7004))
+- **No terminal control sequences from servers or providers.** MCP server text, provider model names and web search activity are shown without terminal control sequences, and secrets are redacted before output is cut ([#7005](https://github.com/bastani-inc/atomic/pull/7005))
+- **Repository reads stay inside the clone.** Web access reads a cloned GitHub repository only through paths resolved inside the clone ([#6998](https://github.com/bastani-inc/atomic/pull/6998))
+- **Dependency fixes.** `minimatch` 11.0.9 and `ws` 8.23.1 fix the advisories reported against the bundled versions ([#7000](https://github.com/bastani-inc/atomic/pull/7000))
+
+**Skills**
+
+- **Bundled skills refreshed.** `impeccable` moves to v4.13.1 with engine v0.1.35, with its sign-in prompts turned off like its telemetry, and the `tmux` and `tdd` skills pick up upstream wording ([#6999](https://github.com/bastani-inc/atomic/pull/6999))
+
+</Update>
+
 <Update label="December 2, 2026" description="0.10.27">
 
 Atomic keeps log output out of the chat, finds its storage without freezing or searching large directories, resumes faster, keeps MCP tools active, and makes invalid tool calls name every problem.
