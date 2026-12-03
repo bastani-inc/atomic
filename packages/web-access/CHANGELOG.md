@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Files and directories of a cloned GitHub repository are read through their resolved path inside the clone, so a link that leads outside the clone and changes after it was checked is never followed
+
 ## [0.10.27] - 2026-12-02
 
 ### Fixed
