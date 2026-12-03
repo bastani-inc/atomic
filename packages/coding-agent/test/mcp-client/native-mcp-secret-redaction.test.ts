@@ -24,6 +24,7 @@ import {
 	redactSecretValues,
 	redactUrlForTransportDisplay,
 	redactWwwAuthenticateHeader,
+	secretMaskRegistryFor,
 } from "../../src/extensions/mcp/client/oauth/redact.js";
 import { createMcpExtension } from "../../src/extensions/mcp/index.js";
 import { formatMcpLogMessage } from "../../src/extensions/mcp/log.js";
@@ -776,6 +777,21 @@ describe("mcp CLI secret redaction", () => {
 		);
 		assert.equal(redactSecretValues(JSON.stringify(lines[1]), [secret]), '"[redacted]"');
 		assert.equal(redactSecretValues(Buffer.from(lines[0]!).toString("base64"), [secret]), "[redacted]");
+	});
+
+	it("reuses the compiled matcher for the same secrets and compiles a new one when they change (#4833)", () => {
+		const key = "-----BEGIN TEST KEY-----\nMIIBOgIBAAJBAKj34GkxFhD9\n-----END TEST KEY-----";
+		const first = secretMaskRegistryFor([key, "token-abcdef"]);
+		assert.equal(secretMaskRegistryFor([key, "token-abcdef"]), first);
+		assert.equal(secretMaskRegistryFor(new Set([key, undefined, "", "token-abcdef"])), first);
+		const rotated = secretMaskRegistryFor([key, "token-ghijkl"]);
+		assert.notEqual(rotated, first);
+		assert.equal(rotated.mask("token-ghijkl, token-abcdef"), "[redacted], token-abcdef");
+		assert.equal(first.mask("token-ghijkl, token-abcdef"), "token-ghijkl, [redacted]");
+		assert.equal(secretMaskRegistryFor([key, "token-abcdef"]), first);
+		assert.notEqual(secretMaskRegistryFor(["token-a", "bcdef"]), secretMaskRegistryFor(["token-ab", "cdef"]));
+		for (let index = 0; index < 64; index++) secretMaskRegistryFor([`rotated-secret-${index}`]);
+		assert.notEqual(secretMaskRegistryFor([key, "token-abcdef"]), first);
 	});
 
 	it("single-pass redaction preserves HTTP status text, does not rescan [redacted], stays idempotent, and handles all producer encodings", () => {
