@@ -29,7 +29,12 @@ import { runOwnerlessChild } from "./ownerless-children.js";
 import { boundedWorktreeReply, type registerRunWorktrees } from "./run-worktrees.js";
 import { holdStartingChild, type StartingChildHold } from "./subagent-child-hold.js";
 import type { SubagentChildRecordSink } from "./subagent-child-records.js";
-import { isScriptSubagentCall, type SubagentExecutorRuntimeDeps, type TaskParam } from "./subagent-executor-types.js";
+import {
+	isScriptSubagentCall,
+	NAMED_WORKTREE,
+	type SubagentExecutorRuntimeDeps,
+	type TaskParam,
+} from "./subagent-executor-types.js";
 import { resolveParallelTaskCwd } from "./subagent-executor-worktree.js";
 import { runAgentTask } from "./task-execution.js";
 
@@ -235,6 +240,7 @@ export async function runForegroundParallelTasks(input: ForegroundParallelRunInp
 			input.progressDir && index === input.behaviors.findIndex((candidate) => candidate.progress)
 				? join(input.progressDir, "progress.md")
 				: undefined;
+		const worktreeSource = (input.worktreeSetup ?? task[NAMED_WORKTREE])?.source;
 		const runOptions: RunSyncOptions = {
 			runningCapacity: input.runningCapacity,
 			sessionStartTimeoutMs: input.sessionStartTimeoutMs,
@@ -243,6 +249,7 @@ export async function runForegroundParallelTasks(input: ForegroundParallelRunInp
 			resourceLoaderInheritanceSnapshot: input.resourceLoaderInheritanceSnapshot,
 			cwd: taskCwd,
 			cwdVerdict: cwdVerdicts[index],
+			...(worktreeSource === undefined ? {} : { worktreeSource }),
 			signal: input.signal,
 			interruptSignal: interruptController.signal,
 			...(sharedProgress ? { progressPath: sharedProgress, progressArtifactPath: sharedProgress } : {}),

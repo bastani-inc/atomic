@@ -26,6 +26,8 @@ export function buildInteractiveEngineArgs(
 	resources: InteractiveEngineResourcePaths,
 ): string[] {
 	const args: string[] = [];
+	const storage = getEngineSessionStorage(sessionManager.getSessionStore());
+	if (storage) args.push(ENGINE_SESSION_STORAGE_FLAG, JSON.stringify(storage));
 	if (parsed.noSession || !sessionManager.isPersisted()) {
 		args.push("--no-session");
 		if (parsed.import !== undefined) args.push("--import", resolvePath(parsed.import));
@@ -35,8 +37,6 @@ export function buildInteractiveEngineArgs(
 		"--session-dir",
 		sessionManager.getSessionStore().descriptor.adapter === "jsonl" ? sessionManager.getSessionDir() : undefined,
 	);
-	const storage = getEngineSessionStorage(sessionManager.getSessionStore());
-	if (storage) args.push(ENGINE_SESSION_STORAGE_FLAG, JSON.stringify(storage));
 	if (parsed.storage) {
 		const { flag, value } = parsed.storage;
 		args.push(flag, flag === "--storage-file" ? resolvePath(value) : value);
@@ -69,9 +69,6 @@ export function buildInteractiveEngineArgs(
 	if (parsed.projectTrustOverride !== undefined) {
 		args.push(parsed.projectTrustOverride ? "--approve" : "--no-approve");
 	}
-	for (const [name, value] of parsed.unknownFlags) {
-		args.push(`--${name}`);
-		if (value !== true) args.push(String(value));
-	}
+	for (const [name, value] of parsed.unknownFlags) args.push(value === true ? `--${name}` : `--${name}=${value}`);
 	return args;
 }

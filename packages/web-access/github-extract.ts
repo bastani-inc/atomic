@@ -270,14 +270,14 @@ async function resolveWithinRepo(rootPath: string, relativePath: string): Promis
 		if (!candidate.startsWith(rootPrefix)) return null;
 	}
 
-	if (!(await pathExists(candidate))) return (await isConfined(normalizedRoot, candidate)) ? candidate : null;
-
 	try {
+		let existing = candidate;
+		while (!(await pathExists(existing))) existing = dirname(existing);
 		const realRoot = await realpath(normalizedRoot);
-		const realCandidate = await realpath(candidate);
-		if (realCandidate === realRoot) return candidate;
+		const realCandidate = join(await realpath(existing), relative(existing, candidate));
+		if (realCandidate === realRoot) return realCandidate;
 		const realRootPrefix = realRoot.endsWith(pathSep) ? realRoot : realRoot + pathSep;
-		return realCandidate.startsWith(realRootPrefix) ? candidate : null;
+		return realCandidate.startsWith(realRootPrefix) ? realCandidate : null;
 	} catch {
 		return null;
 	}

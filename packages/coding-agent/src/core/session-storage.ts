@@ -130,25 +130,18 @@ export function takeEngineSessionStorageArg(args: readonly string[]): {
 	args: string[];
 	sessionStorage?: EngineSessionStorage;
 } {
-	const remaining: string[] = [];
-	let sessionStorage: EngineSessionStorage | undefined;
-	for (let index = 0; index < args.length; index++) {
-		if (args[index] !== ENGINE_SESSION_STORAGE_FLAG) {
-			remaining.push(args[index]!);
-			continue;
-		}
-		let parsed: EngineSessionStorage;
-		try {
-			parsed = JSON.parse(args[++index]!) as EngineSessionStorage;
-		} catch {
-			throw new StorageConfigError("cli", ENGINE_SESSION_STORAGE_FLAG, "invalid-selection");
-		}
-		if (parsed?.kind !== "sqlite" || typeof parsed.path !== "string") {
-			throw new StorageConfigError("cli", ENGINE_SESSION_STORAGE_FLAG, "invalid-selection");
-		}
-		sessionStorage = parsed;
+	const at = args[0] === "--mode" && args[1] === "rpc" ? 2 : 0;
+	if (args[at] !== ENGINE_SESSION_STORAGE_FLAG) return { args: [...args] };
+	let sessionStorage: EngineSessionStorage;
+	try {
+		sessionStorage = JSON.parse(args[at + 1]!) as EngineSessionStorage;
+	} catch {
+		throw new StorageConfigError("cli", ENGINE_SESSION_STORAGE_FLAG, "invalid-selection");
 	}
-	return { args: remaining, ...(sessionStorage === undefined ? {} : { sessionStorage }) };
+	if (sessionStorage?.kind !== "sqlite" || typeof sessionStorage.path !== "string") {
+		throw new StorageConfigError("cli", ENGINE_SESSION_STORAGE_FLAG, "invalid-selection");
+	}
+	return { args: [...args.slice(0, at), ...args.slice(at + 2)], sessionStorage };
 }
 
 function resolveStoragePath(path: string, base: string, source: "cli" | "env" | "settings", field: string): string {
