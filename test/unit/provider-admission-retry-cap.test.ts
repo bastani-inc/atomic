@@ -299,6 +299,19 @@ const limitEvents: readonly LimitEvent[] = [
 	},
 ];
 
+test("a limit an older copy of the module raised still covers every model after a model's own longer limit (#6997)", () => {
+	const account = "older-copy";
+	const state = Reflect.get(globalThis, Symbol.for("atomic-coding-agent/provider-rate-limits@1")) as {
+		providers: Map<string, { cooldownUntil: number }>;
+	};
+	limitEvents[0]!.record(account);
+	state.providers.get(account)!.cooldownUntil = Date.now() + 400_000;
+	assert.equal(providerKnownCooldownMs(account, "model-c"), 400_000);
+	limitEvents[1]!.record(account);
+	for (const target of ["model-a", "model-c"]) assert.equal(providerKnownCooldownMs(account, target), 400_000, target);
+	assert.equal(providerKnownCooldownMs(account, "model-b"), 11_981_000);
+});
+
 function sequences(length: number): LimitEvent[][] {
 	if (length === 0) return [[]];
 	return sequences(length - 1).flatMap((prefix) => limitEvents.map((event) => [...prefix, event]));

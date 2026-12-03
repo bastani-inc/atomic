@@ -199,12 +199,14 @@ export function providerCooldownMs(
 	return Math.max(0, until - now);
 }
 
+function explainedCooldownUntil(limit: ProviderLimit): number {
+	return Math.max(limit.sharedCooldownUntil ?? 0, ...(limit.modelCooldowns?.values() ?? []));
+}
+
 function knownCooldownUntil(limit: ProviderLimit, model: string): number {
 	if (limit.modelCooldowns === undefined) return limit.cooldownUntil;
-	const shared = limit.sharedCooldownUntil ?? 0;
-	const explained = Math.max(shared, ...limit.modelCooldowns.values());
 	return Math.max(
-		limit.cooldownUntil > explained ? limit.cooldownUntil : shared,
+		limit.cooldownUntil > explainedCooldownUntil(limit) ? limit.cooldownUntil : (limit.sharedCooldownUntil ?? 0),
 		limit.modelCooldowns.get(model) ?? 0,
 	);
 }
@@ -461,6 +463,7 @@ function raiseLimit(
 }
 
 function attributeCooldown(limit: ProviderLimit, origin: string | undefined, until: number): void {
+	if (limit.cooldownUntil > explainedCooldownUntil(limit)) limit.sharedCooldownUntil = limit.cooldownUntil;
 	if (origin === undefined) {
 		limit.sharedCooldownUntil = Math.max(limit.sharedCooldownUntil ?? 0, until);
 		return;
