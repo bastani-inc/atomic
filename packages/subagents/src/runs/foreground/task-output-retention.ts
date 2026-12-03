@@ -19,6 +19,7 @@ export type RetainedTaskOutput = {
 	readonly requestedPath?: string;
 	/** Why the requested `output` file could not be written. */
 	readonly saveError?: string;
+	readonly projectTrustWarning?: string;
 	/** Leading bytes of the output, bounded by INLINE_TASK_OUTPUT_MAX_BYTES. */
 	readonly head: string;
 	readonly totalBytes: number;
@@ -101,6 +102,7 @@ export async function retainTaskOutput(
 			...(path ? { path } : {}),
 			...(child.outputReference ? { requestedPath: child.outputReference.path } : {}),
 			...(child.outputSaveError ? { saveError: child.outputSaveError } : {}),
+			...(child.projectTrustWarning ? { projectTrustWarning: child.projectTrustWarning } : {}),
 			...(worktree ? { worktree } : {}),
 			head: utf8Head(text, INLINE_TASK_OUTPUT_MAX_BYTES),
 			totalBytes: Buffer.byteLength(text, "utf-8"),

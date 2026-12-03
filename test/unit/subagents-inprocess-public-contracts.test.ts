@@ -393,6 +393,31 @@ test("a background subagent's saved notice omits an emoji that fits only in its 
 	}
 });
 
+test("a task-hosted subagent's result says when its folder's project resources were not loaded (#7003)", async () => {
+	const cwd = makeRoot();
+	const warning = `${join(cwd, "elsewhere")} is not trusted, so its project resources were not loaded`;
+	const { execute } = executor(cwd, new TestEvents(), {
+		runSync: async (dir, agents, name, task, options) => ({
+			...(await runSync(dir, agents, name, task, { ...options, testSession: { output: "Reviewed." } })),
+			projectTrustWarning: warning,
+		}),
+	});
+	const host = new AgentTaskHost({ scope: { kind: "session", sessionId: "trust-warning" }, authorizeLaunch() {} });
+	const ctx = { ...context(cwd), getAgentTaskHost: () => host };
+	const call = (id: string, params: Parameters<typeof execute.execute>[1]) =>
+		execute.execute(id, params, new AbortController().signal, undefined, ctx);
+	try {
+		const launched = await call("trust-warning", { agent: "qa-echo", task: "Review", artifacts: false });
+		const response = launched.details.taskResponse;
+		assert.ok(response?.kind === "admitted" && response.observation.kind === "yielded");
+		const waited = text(await call("wait", { action: "wait", id: response.observation.taskId }));
+		assert.ok(waited.includes(`\nProject trust: ${warning}\n`), waited);
+		assert.ok(waited.endsWith("\nReviewed."), waited);
+	} finally {
+		await host.close("session-close");
+	}
+});
+
 test("wait and status report OutputUnavailable for SDK output that never had a private copy (#5703)", async () => {
 	const cwd = makeRoot();
 	const { execute } = executor(cwd, new TestEvents());
