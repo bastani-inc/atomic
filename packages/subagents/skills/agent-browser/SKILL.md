@@ -36,6 +36,8 @@ bash:       { "command": "agent-browser open <url>; sleep infinity", "wait": { "
 powershell: { "command": "agent-browser open <url>; Start-Sleep -Seconds 86400", "wait": { "kind": "background" } }
 ```
 
+When you are done, `kill` that task.
+
 ## Specialized skills
 
 Load a specialized skill when the task falls outside browser web pages:

@@ -111,7 +111,7 @@ const agentDesktopUpstream = {
 	ref: "refs/tags/v1.4.0",
 	treeSha: "b509439767dfc7cb042a658b69bb21147bc3cfcc",
 } as const;
-const agentDesktopSkillBodySha256 = "206a564556c831f456c0bfa36b617f02f770d549642f18a25b6590baefede063";
+const agentDesktopSkillBodySha256 = "a2cf8711f8a567c78287ef22f144af785113864d096b95be276c2ee51566505d";
 const agentDesktopUpstreamSkillBodySha256 = "b609eee11bdc31680ff90909edcbabda55dcaf65a5b1e339c3e9e94177a3842a";
 
 // pbakaus/impeccable authoritative `.pi/skills/impeccable` distribution:
@@ -254,6 +254,11 @@ function assertAcrossCallsPattern(section: string, opener: string): void {
 		`lost the PowerShell pattern that keeps ${opener} open across tool calls`,
 	);
 	assert.match(section, /stop that task with `kill`/u);
+	assert.match(
+		section.slice(section.lastIndexOf("```")),
+		/`kill` that task ID when you are done|When you are done, `kill` that task\./u,
+		`the pattern for ${opener} must say to kill its task when done`,
+	);
 }
 
 function trackedModes(path: string): string[] {
@@ -550,7 +555,7 @@ describe("synced upstream skill trees", () => {
 		const { frontmatter, body } = splitFrontmatter(canonicalText(readFileSync(join(skillRoot, "SKILL.md"))));
 		assert.equal(
 			sha256(body.replace(/^\n/u, "")),
-			"b1ad8ccf542c5c26d9e2e0ec5bd00000b8f2bb8141a72791edaf7020be4dc415",
+			"897b8f739ea3aad98b434199c6322f994f115b658fc081c9fad2603f3b735567",
 			"agent-browser SKILL.md body drifted",
 		);
 		const start = body.indexOf("## Keep the browser open across tool calls\n");

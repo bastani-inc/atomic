@@ -88,7 +88,7 @@ bash:       { "command": "agent-desktop launch <program>; sleep infinity", "wait
 powershell: { "command": "agent-desktop launch <program>; Start-Sleep -Seconds 86400", "wait": { "kind": "background" } }
 ```
 
-The call returns a task ID at once. Read the launch result with `{ "action": "wait", "id": "<task ID>", "budgetMs": 5000 }` on the same tool, then observe the app from new calls.
+The call returns a task ID at once. Read the launch result with `{ "action": "wait", "id": "<task ID>", "budgetMs": 5000 }` on the same tool, then observe the app from new calls and `kill` that task ID when you are done.
 
 If an action reports `data.surfaces`, inspect the overlay before acting on the window behind it. A menu, sheet, or alert needs its own surface observation.
 `data.details.surfaces: "not_read"` means that read failed, so run `list-surfaces` before assuming no overlay opened.
