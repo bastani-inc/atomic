@@ -17,7 +17,7 @@ import {
 	ENV_TELEMETRY,
 } from "../config.js";
 import type { ExtensionFlag } from "../core/extensions/types.ts";
-import { StorageConfigError } from "../core/storage/errors.js";
+import { StorageConfigError, StorageError } from "../core/storage/errors.js";
 import { validateStoragePrefix } from "../core/storage/prefix.js";
 import type { StorageFlagArgument } from "../core/storage/process-selection.js";
 import { isValidThinkingLevel, VALID_THINKING_LEVELS } from "../core/thinking-levels.ts";
@@ -90,26 +90,49 @@ export { isValidThinkingLevel };
 
 /**
  * Insert forced option arguments (e.g. a dedicated entry point's `--mode rpc`)
- * immediately before the first `--` end-of-options terminator, or append them
- * when no terminator is present. Keeps the forced options parsed as options
- * (never literal message text) while preserving last-option-wins semantics,
- * since caller options can only appear before the terminator.
+ * immediately before the first `--` end-of-options terminator parseArgs reads,
+ * or append them when no terminator is present, unless the last argument would
+ * read them as its value: then they go before it. Keeps the forced options parsed
+ * as options (never literal message text or another option's value) while
+ * preserving last-option-wins semantics, since caller options can only appear
+ * before the terminator.
  */
 export function insertForcedOptionsBeforeTerminator(args: string[], forced: string[]): string[] {
-	const terminatorIndex = args.indexOf("--");
-	const insertAt = terminatorIndex === -1 ? args.length : terminatorIndex;
+	const starts = argumentStarts(args);
+	const terminatorIndex = starts.find((start) => args[start] === "--");
+	const appended = argumentStarts([...args, ...forced]).includes(args.length);
+	const insertAt = terminatorIndex ?? (appended ? args.length : (starts.at(-1) ?? 0));
 	return [...args.slice(0, insertAt), ...forced, ...args.slice(insertAt)];
 }
 
 export function parseArgs(args: string[]): Args {
+	return parseArgumentList(args, []);
+}
+
+export function argumentStarts(args: string[]): number[] {
+	const starts: number[] = [];
+	try {
+		parseArgumentList(args, starts);
+	} catch (error) {
+		if (!(error instanceof StorageError)) throw error;
+	}
+	return starts;
+}
+
+function parseArgumentList(args: string[], starts: number[]): Args {
 	const result: Args = {
 		messages: [],
 		fileArgs: [],
 		unknownFlags: new Map(),
 		diagnostics: [],
 	};
+	const setUnknownFlag = (name: string, value: boolean | string): void => {
+		result.unknownFlags.delete(name);
+		result.unknownFlags.set(name, value);
+	};
 
 	for (let i = 0; i < args.length; i++) {
+		starts.push(i);
 		const arg = args[i];
 
 		if (arg === "--") {
@@ -191,7 +214,11 @@ export function parseArgs(args: string[]): Args {
 				.filter((pattern) => pattern.length > 0);
 		} else if (arg === "--fallback-models") {
 			const value = args[i + 1];
-			if (value === undefined || value.startsWith("-")) {
+			const fallbackModels = value
+				?.split(",")
+				.map((s) => s.trim())
+				.filter((model) => model.length > 0);
+			if (fallbackModels === undefined || fallbackModels[0]?.startsWith("-")) {
 				result.diagnostics.push({
 					type: "error",
 					message: "--fallback-models requires a comma-separated list of provider/model IDs",
@@ -199,10 +226,7 @@ export function parseArgs(args: string[]): Args {
 				continue;
 			}
 			i++;
-			result.fallbackModels = value
-				.split(",")
-				.map((s) => s.trim())
-				.filter((model) => model.length > 0);
+			result.fallbackModels = fallbackModels;
 		} else if (arg === "--no-fallback") {
 			result.noFallback = true;
 		} else if (arg === "--no-tools" || arg === "-nt") {
@@ -295,15 +319,15 @@ export function parseArgs(args: string[]): Args {
 		} else if (arg.startsWith("--")) {
 			const eqIndex = arg.indexOf("=");
 			if (eqIndex !== -1) {
-				result.unknownFlags.set(arg.slice(2, eqIndex), arg.slice(eqIndex + 1));
+				setUnknownFlag(arg.slice(2, eqIndex), arg.slice(eqIndex + 1));
 			} else {
 				const flagName = arg.slice(2);
 				const next = args[i + 1];
 				if (next !== undefined && !next.startsWith("-") && !next.startsWith("@")) {
-					result.unknownFlags.set(flagName, next);
+					setUnknownFlag(flagName, next);
 					i++;
 				} else {
-					result.unknownFlags.set(flagName, true);
+					setUnknownFlag(flagName, true);
 				}
 			}
 		} else if (arg.startsWith("-") && !arg.startsWith("--")) {

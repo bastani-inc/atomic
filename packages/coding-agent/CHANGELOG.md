@@ -10,6 +10,13 @@
 
 - The system prompt now tells agents that an app or browser a `bash` or `powershell` call opens ends when that call finishes on Windows, as do `agent-desktop` apps on Linux, and that to use one across calls they should open it in a background call that stays open, drive it from later calls, and stop that task with `kill`. The [Computer use](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/docs/computer-use.md), Windows and background task guides explain the same pattern.
 
+### Fixed
+
+- The background engine of an interactive session now reads exactly the options the session was started with, when it starts and when it restarts after it stopped. The value of an extension flag or of another option reaches the engine as that value, even when it looks like an option or like one of the engine's internal arguments, so it can no longer change the engine's project approval or the session it opens, and an explicit `--no-approve` always reaches the engine ([#7001](https://github.com/bastani-inc/atomic/pull/7001))
+- The background engine reads its startup record only from the private directory its interactive session creates for it. A record path anywhere else on the command line is neither read nor deleted ([#7001](https://github.com/bastani-inc/atomic/pull/7001))
+- `--fallback-models` now reports a missing list when the first model in the list starts with `-`, as it already did when the value itself started with `-` ([#7001](https://github.com/bastani-inc/atomic/pull/7001))
+- The RPC entry point (`@bastani/atomic/rpc-entry`) now adds its `--mode rpc` where the command line is read as options. A `--` given as another option's value no longer turns the options after it, such as `--no-approve`, into message text, and a last option still waiting for its value no longer takes `--mode` as that value ([#7001](https://github.com/bastani-inc/atomic/pull/7001))
+
 ## [0.10.27] - 2026-12-02
 
 Atomic keeps log output out of the chat, finds its storage without freezing or searching large directories, resumes faster, keeps MCP tools active, and makes invalid tool calls name every problem.

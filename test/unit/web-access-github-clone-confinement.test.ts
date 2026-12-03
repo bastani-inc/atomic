@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { cpSync, existsSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { afterAll, afterEach, beforeEach, test, vi } from "vitest";
 import { toJsLiteral } from "../helpers/js-literal.js";
@@ -84,6 +84,26 @@ vi.mock("node:child_process", async (importOriginal) => {
 });
 vi.mock("../../packages/web-access/config-paths.ts", () => ({ findReadableConfigPath: () => boundary.configPath }));
 
+const adversary = vi.hoisted(() => ({ armed: false, calls: 0, at: -1, act: () => {} }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs/promises")>();
+	const observed = <F extends (...args: never[]) => unknown>(fn: F): F =>
+		((...args: Parameters<F>) => {
+			if (adversary.armed && adversary.calls++ === adversary.at) adversary.act();
+			return fn(...args);
+		}) as F;
+	return {
+		...actual,
+		access: observed(actual.access),
+		lstat: observed(actual.lstat),
+		open: observed(actual.open),
+		readFile: observed(actual.readFile),
+		readdir: observed(actual.readdir),
+		realpath: observed(actual.realpath),
+		stat: observed(actual.stat),
+	};
+});
+
 /** When enabled, records what is done to each contained clone; terminating it kills the clone, as ending its job would. */
 const containment = vi.hoisted(() => ({ enabled: false, events: [] as string[] }));
 vi.mock("../../packages/coding-agent/src/core/process-tree-containment.ts", async (importOriginal) => {
@@ -162,6 +182,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	adversary.armed = false;
 	containment.enabled = false;
 	containment.events = [];
 	await clearCloneCache();
@@ -561,6 +582,66 @@ test("a dangling link that points outside the clone is not followed", async () =
 	assert.deepEqual(cloneTargets(), []);
 	assert.equal(existsSync(join(victim, "elsewhere")), false);
 });
+
+test.skipIf(!fileLinksSupported)(
+	"a link outside the clone that is changed after it was checked is never followed (#6998)",
+	async () => {
+		const shared = join(sandbox, "shared");
+		mkdirSync(shared);
+		for (const name of ["README.md", "notes.txt", "hidden.txt"]) writeFileSync(join(victim, name), OUTSIDE_TEXT);
+		boundary.files = { "real/README.md": "Inside readme", "real/notes.txt": "Inside notes" };
+		boundary.links = {
+			"README.md": { target: join(shared, "readme"), type: "file" },
+			docs: { target: join(shared, "docs"), type: LINK_TYPE },
+		};
+		const pointShared = (readme: string, docs: string) => {
+			rmSync(join(shared, "readme"), { force: true });
+			rmSync(join(shared, "docs"), { force: true });
+			symlinkSync(readme, join(shared, "readme"), "file");
+			symlinkSync(docs, join(shared, "docs"), LINK_TYPE);
+		};
+		const requests = [
+			{ url: "https://github.com/octo/widgets", inside: /## README.md\nInside readme/ },
+			{ url: "https://github.com/octo/widgets/tree/main", inside: /\n {2}docs\/\n/ },
+			{ url: "https://github.com/octo/widgets/tree/main/docs", inside: /## docs\n {2}README\.md/ },
+			{
+				url: "https://github.com/octo/widgets/blob/main/docs/notes.txt",
+				inside: /## docs\/notes.txt\nInside notes/,
+			},
+			{
+				url: "https://github.com/octo/widgets/blob/main/docs/hidden.txt",
+				inside: /Path `docs\/hidden.txt` not found/,
+			},
+		];
+		let runs = 0;
+		for (const { url, inside } of requests) {
+			const first = await extractGitHub(url, undefined, true);
+			const checkout = /^Repository cloned to: (.+)$/m.exec(first!.content)![1]!;
+			const real = join(checkout, "real");
+			pointShared(join(real, "README.md"), real);
+			adversary.act = () => pointShared(join(victim, "README.md"), victim);
+			const baseline = await extractGitHub(url, undefined, true);
+			assert.match(baseline!.content, inside, `${url} reads through the shared links while they lead inside`);
+			adversary.armed = true;
+			adversary.calls = 0;
+			adversary.at = -1;
+			await extractGitHub(url, undefined, true);
+			const calls = adversary.calls;
+			for (let at = 0; at <= calls; at++) {
+				pointShared(join(real, "README.md"), real);
+				adversary.calls = 0;
+				adversary.at = at;
+				const result = await extractGitHub(url, undefined, true);
+				const content = result?.content ?? "";
+				assert.doesNotMatch(content, new RegExp(OUTSIDE_TEXT), `${url} with the link changed before call ${at}`);
+				assert.doesNotMatch(content, /keep\.txt/, `${url} with the link changed before call ${at}`);
+				runs++;
+			}
+			adversary.armed = false;
+		}
+		assert.ok(runs > requests.length * 5, `${runs} interleavings were checked`);
+	},
+);
 
 test.skipIf(!fileLinksSupported)("links that stay inside the repository are still read", async () => {
 	boundary.files = { "docs/intro.md": "Linked readme", "src/a.ts": "export const a = 1;\n" };
