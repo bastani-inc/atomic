@@ -6,6 +6,10 @@
 
 - The bundled `agent-desktop` and `agent-browser` skills now show how to keep an app or browser open across tool calls. On Windows, and for `agent-desktop` apps on Linux, an app that a `bash` or `powershell` call opens ends when that call finishes, so agents start it in a background call that stays open (`agent-desktop launch <program>; sleep infinity`, or `Start-Sleep -Seconds 86400` in PowerShell), drive it from later calls, and stop that task with `kill`. The `agent-browser` skill says this is needed on Windows only, since its daemon already survives between calls on Linux and macOS ([#7006](https://github.com/bastani-inc/atomic/pull/7006)).
 
+### Fixed
+
+- A subagent sent to another folder with `cwd` now uses that folder's own trust decision instead of the launching session's: it loads that folder's project extensions, MCP servers and other project resources only when the folder is saved as trusted, has nothing that needs trust, or `defaultProjectTrust` is `"always"`, and its result says when they were skipped. In the launching session's folder and its subfolders a subagent keeps the session's trust, except in a subfolder saved as not trusted, or in a subfolder that needs trust when the session is trusted only because its own folder needs none. A subagent in a worktree its launch made with `worktree: true` or a named worktree gets the trust of the folder the worktree was made from, and no subagent is ever trusted when the launching session is not ([#7003](https://github.com/bastani-inc/atomic/pull/7003))
+
 ## [0.10.27] - 2026-12-02
 
 ### Fixed
