@@ -48,6 +48,7 @@ import {
 	type ExecutionContextData,
 	type ForegroundControl,
 	isScriptSubagentCall,
+	NAMED_WORKTREE,
 	type ResolvedExecutorDeps,
 	type SubagentParamsLike,
 } from "./subagent-executor-types.js";
@@ -247,6 +248,7 @@ export async function runSinglePath(
 			resourceLoaderInheritanceSnapshot: deps.pi.getResourceLoaderInheritanceSnapshot?.(),
 			cwd: effectiveCwd,
 			cwdVerdict,
+			...(params[NAMED_WORKTREE] ? { launchWorktree: true as const } : {}),
 			signal,
 			interruptSignal: interruptController.signal,
 			...(progressDir ? { progressPath: path.join(progressDir, "progress.md") } : {}),

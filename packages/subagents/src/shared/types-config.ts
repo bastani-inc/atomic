@@ -110,6 +110,7 @@ export interface RunSyncOptions {
 	resourceLoaderInheritanceSnapshot?: import("@bastani/atomic").DefaultResourceLoaderInheritanceSnapshot;
 	cwd?: string;
 	cwdVerdict?: CwdVerdict;
+	launchWorktree?: true;
 	signal?: AbortSignal;
 	interruptSignal?: AbortSignal;
 	allowIntercomDetach?: boolean;

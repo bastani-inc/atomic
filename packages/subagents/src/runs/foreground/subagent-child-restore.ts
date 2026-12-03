@@ -1180,6 +1180,7 @@ async function relaunchChild(
 		resourceLoaderInheritanceSnapshot: deps.pi.getResourceLoaderInheritanceSnapshot?.(),
 		cwd: cwd,
 		cwdVerdict,
+		...(record.worktree ? { launchWorktree: true as const } : {}),
 		runId: record.runId,
 		index: record.index,
 		// Only a child that creates a session file of its own needs a directory: one reopened, or created in its owner's

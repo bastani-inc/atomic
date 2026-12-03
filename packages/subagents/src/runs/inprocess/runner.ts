@@ -110,6 +110,7 @@ import {
 import { finishElapsedSpan } from "../shared/elapsed.js";
 import { isModelCandidateAllowed, modelOutsideScopeReason } from "../shared/model-scope.js";
 import { type ChildModePolicy, resolveChildModePolicy } from "./child-policy.js";
+import { childFolderSettings } from "./child-project-trust.js";
 import { createInProcessChildPromptBehavior, forkedChildTools, forkedParentSessionId } from "./prompt-behavior.js";
 import {
 	SessionStartBudget,
@@ -208,6 +209,7 @@ export interface ChildSpec {
 	readonly sessionStore?: SessionStore;
 	/** The working directory of the session that launched the child, which its history URL is read from. */
 	readonly parentCwd?: string;
+	readonly launchWorktree?: true;
 	/** The child reopens its own interrupted session, so its unreconciled deliveries are recovered before the task. */
 	readonly resumeSession?: boolean;
 	/**
@@ -558,9 +560,10 @@ export interface AttemptSignals {
 }
 
 export type AttemptStats = SessionStats;
-export interface AttemptSkillReport {
+export interface AttemptStartReport {
 	readonly skills?: readonly string[];
 	readonly skillsWarning?: string;
+	readonly projectTrustWarning?: string;
 }
 
 export type AttemptOutcome = (
@@ -627,7 +630,7 @@ export type AttemptOutcome = (
 			readonly thinking?: string;
 	  }
 ) &
-	AttemptSkillReport & {
+	AttemptStartReport & {
 		readonly cleanupCause?: unknown;
 		/** The working directory the child's session records, whose project its history URL is read in. */
 		readonly sessionCwd?: string;
@@ -2604,7 +2607,7 @@ export class SubagentControlRuntime {
 		let terminationWasKill = false;
 		let unsubscribe: (() => void) | undefined;
 		let eventLog: EventLog | undefined;
-		let skillReport: AttemptSkillReport = {};
+		let startReport: AttemptStartReport = {};
 		let retryableStart = false;
 		let finalProgress: AgentProgress | undefined;
 		const terminate = async (cause: TerminationCauseName): Promise<void> => {
@@ -2737,8 +2740,14 @@ export class SubagentControlRuntime {
 						}
 					: inherited.extensionBindings;
 				const agentDir = inherited.agentDir ?? getAgentDir();
-				const settingsManager =
-					inherited.settingsManager ?? (await SettingsManager.createAsync(admitted.policy.cwd, agentDir));
+				const { settingsManager, projectTrustWarning } = await childFolderSettings({
+					parentSettings:
+						inherited.settingsManager ?? (await SettingsManager.createAsync(admitted.policy.cwd, agentDir)),
+					parentCwd: admitted.spec.parentCwd ?? admitted.policy.cwd,
+					cwd: admitted.policy.cwd,
+					agentDir,
+					launchWorktree: admitted.spec.launchWorktree === true,
+				});
 				// An explicit effort runs exactly on each model that supports it, the child's and every one its fallback
 				// chain can switch to, and at that model's default level on one that does not; never another level. The
 				// model the child starts on keeps its own `:effort`, as when it is a fallback launch moved up to. A
@@ -2790,7 +2799,15 @@ export class SubagentControlRuntime {
 					() => undefined,
 					(error: unknown) => ({ error }),
 				);
-				return { inherited, extensionBindings, settingsManager, explicitEffort, resourceLoader, reloaded };
+				return {
+					inherited,
+					extensionBindings,
+					settingsManager,
+					projectTrustWarning,
+					explicitEffort,
+					resourceLoader,
+					reloaded,
+				};
 			};
 			const preparing:
 				| Promise<Awaited<ReturnType<typeof prepareChildSession>> | { readonly error: unknown }>
@@ -2822,7 +2839,15 @@ export class SubagentControlRuntime {
 				created = { session: createTestSession(sessionManager, admitted.spec) };
 			} else {
 				if ("error" in prepared) throw prepared.error;
-				const { inherited, extensionBindings, settingsManager, explicitEffort, resourceLoader } = prepared;
+				const {
+					inherited,
+					extensionBindings,
+					settingsManager,
+					projectTrustWarning,
+					explicitEffort,
+					resourceLoader,
+				} = prepared;
+				if (projectTrustWarning !== undefined) startReport = { projectTrustWarning };
 				startBudget.enter("loading-resources");
 				const reloadFailure = await beforeStartDeadline(prepared.reloaded);
 				if (reloadFailure) throw reloadFailure.error;
@@ -2831,7 +2856,8 @@ export class SubagentControlRuntime {
 					resourceLoader.getSkillCatalog(),
 					admitted.policy.cwd,
 				);
-				skillReport = {
+				startReport = {
+					...startReport,
 					...(selectedSkills.resolved.length > 0
 						? { skills: selectedSkills.resolved.map((skill) => skill.name) }
 						: {}),
@@ -3480,7 +3506,7 @@ export class SubagentControlRuntime {
 					...(effectiveModelId === undefined ? {} : { model: effectiveModelId }),
 					...(effectiveThinking === undefined ? {} : { thinking: effectiveThinking }),
 					...(attemptedModels.length > 1 ? { attemptedModels: [...attemptedModels] } : {}),
-					...skillReport,
+					...startReport,
 				};
 			}
 			// A compaction can leave part of the attempt only in the session's store. Everything below reads how the attempt
@@ -3531,7 +3557,7 @@ export class SubagentControlRuntime {
 					...(effectiveModelId === undefined ? {} : { model: effectiveModelId }),
 					...(effectiveThinking === undefined ? {} : { thinking: effectiveThinking }),
 					...(attemptedModels.length > 1 ? { attemptedModels: [...attemptedModels] } : {}),
-					...skillReport,
+					...startReport,
 				};
 			if (status === "interrupted")
 				return {
@@ -3551,7 +3577,7 @@ export class SubagentControlRuntime {
 					...(effectiveModelId === undefined ? {} : { model: effectiveModelId }),
 					...(effectiveThinking === undefined ? {} : { thinking: effectiveThinking }),
 					...(attemptedModels.length > 1 ? { attemptedModels: [...attemptedModels] } : {}),
-					...skillReport,
+					...startReport,
 				};
 			return {
 				status,
@@ -3563,7 +3589,7 @@ export class SubagentControlRuntime {
 				...(effectiveModelId === undefined ? {} : { model: effectiveModelId }),
 				...(effectiveThinking === undefined ? {} : { thinking: effectiveThinking }),
 				...(attemptedModels.length > 1 ? { attemptedModels: [...attemptedModels] } : {}),
-				...skillReport,
+				...startReport,
 			};
 		} catch (error) {
 			const stats = statsFor(session, admitted.identity.path);
@@ -3596,7 +3622,7 @@ export class SubagentControlRuntime {
 					...(effectiveModelId === undefined ? {} : { model: effectiveModelId }),
 					...(effectiveThinking === undefined ? {} : { thinking: effectiveThinking }),
 					...(attemptedModels.length > 1 ? { attemptedModels: [...attemptedModels] } : {}),
-					...skillReport,
+					...startReport,
 				};
 			const startError = findSessionStartError(error);
 			retryableStart = startError !== undefined && isSessionStartTimeoutError(startError);
@@ -3617,7 +3643,7 @@ export class SubagentControlRuntime {
 				...(effectiveModelId === undefined ? {} : { model: effectiveModelId }),
 				...(effectiveThinking === undefined ? {} : { thinking: effectiveThinking }),
 				...(attemptedModels.length > 1 ? { attemptedModels: [...attemptedModels] } : {}),
-				...skillReport,
+				...startReport,
 			};
 		} finally {
 			// Release, stop and completion precede session disposal. A stalled start still has a retry to decide.

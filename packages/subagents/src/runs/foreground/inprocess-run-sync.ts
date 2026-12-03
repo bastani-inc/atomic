@@ -157,6 +157,7 @@ function resultFromOutcome(
 			: {}),
 		...(outcome.skills?.length ? { skills: [...outcome.skills] } : {}),
 		...(outcome.skillsWarning ? { skillsWarning: outcome.skillsWarning } : {}),
+		...(outcome.projectTrustWarning ? { projectTrustWarning: outcome.projectTrustWarning } : {}),
 		finalOutput: output,
 		sessionFile: outcome.sessionFile,
 		// A session with no file of its own, in its parent's store, is read by its history URL. Without a session the
@@ -455,6 +456,7 @@ async function launchSingleInProcess(
 		sessionManager: options.sessionManager,
 		...(options.sessionStore && !options.sessionManager ? { sessionStore: options.sessionStore } : {}),
 		parentCwd: runtimeCwd,
+		...(options.launchWorktree ? { launchWorktree: true } : {}),
 		...(options.resumeSession ? { resumeSession: true } : {}),
 		...(options.resumeFollowUps?.length ? { resumeFollowUps: options.resumeFollowUps } : {}),
 		...(options.resumeTaskLiteral ? { resumeTaskLiteral: true } : {}),
