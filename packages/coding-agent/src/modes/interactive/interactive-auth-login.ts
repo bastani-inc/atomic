@@ -1,3 +1,4 @@
+import { formatModelLabel } from "../../core/model-label.ts";
 import { findProviderDefaultModel } from "../../core/model-resolver-defaults.ts";
 import { CredentialSynchronizationError } from "../../core/model-runtime.js";
 import { isOAuthLoginCancelled } from "../../core/oauth-login.ts";
@@ -67,7 +68,9 @@ InteractiveModeBase.prototype.completeProviderAuthentication = async function (
 	this.footer.invalidate();
 	this.updateEditorBorderColor();
 	if (selectedModel) {
-		this.showStatus(`${actionLabel}. Selected ${selectedModel.id}. Credentials saved to ${getAuthPath()}`);
+		this.showStatus(
+			`${actionLabel}. Selected ${formatModelLabel(selectedModel, { omitProvider: true })}. Credentials saved to ${getAuthPath()}`,
+		);
 		void this.maybeWarnAboutAnthropicSubscriptionAuth(selectedModel);
 	} else {
 		this.showStatus(`${actionLabel}. Credentials saved to ${getAuthPath()}`);

@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from "@bastani/atomic";
-import { CONFIG_DIR_NAME } from "@bastani/atomic";
+import { CONFIG_DIR_NAME, terminalDisplayText } from "@bastani/atomic";
 import { appendFile } from "node:fs/promises";
 import { getActiveGoogleEmail, isGeminiWebAvailable } from "./gemini-web.js";
 import { isBrowserCookieAccessAllowed } from "./gemini-web-config.ts";
@@ -114,7 +114,7 @@ export default async function (atomic: ExtensionAPI) {
 				const age = Math.floor((Date.now() - r.timestamp) / 60000);
 				const ageStr = age < 60 ? `${age}m ago` : `${Math.floor(age / 60)}h ago`;
 				if (r.type === "search" && r.queries) {
-					const query = r.queries[0]?.query || "unknown";
+					const query = terminalDisplayText(r.queries[0]?.query || "unknown").replace(/\s+/gu, " ");
 					return `[${r.id.slice(0, 6)}] "${query}" (${r.queries.length} queries) - ${ageStr}`;
 				}
 				if (r.type === "fetch" && r.urls) {
@@ -154,14 +154,15 @@ export default async function (atomic: ExtensionAPI) {
 					info += "URLs:\n";
 					const urls = selected.urls.slice(0, 10);
 					for (const u of urls) {
-						const urlDisplay = u.url.length > 50 ? u.url.slice(0, 47) + "..." : u.url;
+						const url = terminalDisplayText(u.url);
+						const urlDisplay = url.length > 50 ? url.slice(0, 47) + "..." : url;
 						info += `- ${urlDisplay} (${u.error || `${u.content.length} chars`})\n`;
 					}
 					if (selected.urls.length > 10) {
 						info += `... and ${selected.urls.length - 10} more\n`;
 					}
 				}
-				ctx.ui.notify(info, "info");
+				ctx.ui.notify(terminalDisplayText(info), "info");
 			}
 		},
 	});

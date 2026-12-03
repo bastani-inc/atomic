@@ -15,6 +15,7 @@ import { ModelRuntime } from "../../core/model-runtime.js";
 import { ProjectTrustStore } from "../../core/trust-manager.ts";
 import { openBrowser } from "../../utils/open-browser.ts";
 import { questionTerminal } from "../../utils/terminal-question.js";
+import { terminalDisplayText, terminalSafeJson } from "../../utils/terminal-text.ts";
 import {
 	collectDeclaredDisplaySecrets,
 	redactAuthorizationUrlForDisplay,
@@ -118,7 +119,7 @@ interface ServerReport {
 }
 
 function errorMessage(error: unknown): string {
-	return redactOAuthErrorText(error instanceof Error ? error.message : String(error));
+	return terminalDisplayText(redactOAuthErrorText(error instanceof Error ? error.message : String(error)));
 }
 
 function describeTransport(entry: McpServerEntry): string {
@@ -646,9 +647,8 @@ async function list(
 
 	if (json) {
 		log(
-			JSON.stringify(
+			terminalSafeJson(
 				{ servers: reports, errors: loaded.errors, ...(untrustedNote ? { note: untrustedNote } : {}) },
-				null,
 				2,
 			),
 		);
@@ -679,12 +679,12 @@ async function list(
 		if (report.tools.length > 0) {
 			const tools = report.tools.map((tool) => {
 				const exposure = report.toolExposure?.[tool];
-				return exposure ? `${tool} [${exposure}]` : tool;
+				return exposure ? `${terminalDisplayText(tool)} [${exposure}]` : terminalDisplayText(tool);
 			});
 			log(`  tools: ${tools.join(", ")}`);
 		}
 		if (report.resources) log("  offers resources");
-		if (report.error) log(`  ${report.error.split("\n").join("\n  ")}`);
+		if (report.error) log(`  ${terminalDisplayText(report.error).split("\n").join("\n  ")}`);
 	}
 	for (const configError of loaded.errors) log(`config error: ${configError}`);
 	if (untrustedNote) log(untrustedNote);
@@ -709,7 +709,7 @@ async function login(
 		return 0;
 	} catch {
 		if (connection.state !== "needs-auth") {
-			error(`MCP server "${name}" failed to connect: ${redactOAuthErrorText(connection.error ?? "unknown error")}`);
+			error(`MCP server "${name}" failed to connect: ${errorMessage(connection.error ?? "unknown error")}`);
 			return 1;
 		}
 	}

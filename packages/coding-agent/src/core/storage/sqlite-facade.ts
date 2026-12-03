@@ -1,4 +1,5 @@
 import { type LongTimeout, setLongTimeoutAt } from "@bastani/atomic-timers";
+import { base64Forms, distinctiveSecretLines } from "../../utils/secret-forms.js";
 import type {
 	SqliteBatchOptions,
 	SqliteDatabase,
@@ -275,24 +276,6 @@ export interface ConfiguredSecretRedactorOptions {
  * of a secret do not match ordinary text. A secret itself is redacted at any length its caller allows.
  */
 const MIN_DERIVED_LENGTH = 6;
-/** Fewest base64 characters of a secret's encoding that are redacted, so short secrets do not match random base64. */
-const MIN_BASE64_LENGTH = 7;
-
-/**
- * The base64 runs that appear wherever `secret`'s bytes are encoded, in standard and URL-safe alphabets: for each of
- * the three alignments of its first byte in a 3-byte group, the characters that only its bits decide.
- */
-function base64Forms(secret: string): string[] {
-	const bytes = Buffer.from(secret);
-	const forms: string[] = [];
-	for (let offset = 0; offset < 3; offset++) {
-		const encoded = Buffer.concat([Buffer.alloc(offset), bytes, Buffer.alloc(2)]).toString("base64");
-		const form = encoded.slice(Math.ceil((8 * offset) / 6), Math.floor((8 * (offset + bytes.length)) / 6));
-		if (form.length >= MIN_BASE64_LENGTH) forms.push(form, form.replaceAll("+", "-").replaceAll("/", "_"));
-	}
-	return forms;
-}
-
 /** The JSON-escaped, URI-encoded, URI-decoded and base64 forms of `plain`. */
 function encodedForms(plain: string): string[] {
 	const forms = [JSON.stringify(plain).slice(1, -1), ...base64Forms(plain)];
@@ -305,25 +288,17 @@ function encodedForms(plain: string): string[] {
 	return forms;
 }
 
-/** A line of a multi-line secret that many secrets share, such as a PEM armor line (`-----BEGIN … KEY-----`). */
-const GENERIC_LINE = /^-----[A-Z0-9 ]+-----$|^[A-Za-z-]+: /u;
-
 /**
  * The forms a configured secret takes in output: trimmed, since a secret read from a file often ends with a line break
- * that the text around a printed secret need not repeat; each line of a multi-line secret, trimmed, that holds a letter
- * or digit and is not a line many secrets share (a PEM armor or header line); and the encodings of both. The secret as given holds its trimmed form, so overlapping matches still remove
- * it whole. Forms derived from the secret are kept only from {@link MIN_DERIVED_LENGTH} characters.
+ * that the text around a printed secret need not repeat; its {@link distinctiveSecretLines}; and the encodings of both.
+ * The secret as given holds its trimmed form, so overlapping matches still remove it whole. Forms derived from the
+ * secret are kept only from {@link MIN_DERIVED_LENGTH} characters.
  */
 function secretForms(secret: string, minLength: number): string[] {
 	const trimmed = secret.trim();
 	if (trimmed.length < Math.max(1, minLength)) return [];
 	const derivedLength = Math.max(minLength, MIN_DERIVED_LENGTH);
-	const lines = trimmed.includes("\n")
-		? trimmed
-				.split(/\r?\n/u)
-				.map((line) => line.trim())
-				.filter((line) => /[\p{L}\p{N}]/u.test(line) && !GENERIC_LINE.test(line))
-		: [];
+	const lines = distinctiveSecretLines(trimmed);
 	const derived = [...lines, ...[trimmed, ...lines].flatMap(encodedForms)];
 	return [trimmed, ...derived.filter((form) => form.length >= derivedLength)];
 }

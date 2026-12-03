@@ -8,6 +8,7 @@
  */
 
 import type { Api, Model } from "@bastani/atomic-ai/compat";
+import { terminalDisplayText } from "../utils/terminal-text.ts";
 import { splitFallbackModel } from "./fallback-models.ts";
 
 /** Between a model's ID and its level in the TUI and in notices. */
@@ -28,7 +29,9 @@ export interface ModelLabelOptions {
 }
 
 /**
- * A model's label: `provider/id` (or `id` with `omitProvider`), followed by its level when it has reasoning.
+ * A model's label: `provider/id` (or `id` with `omitProvider`), followed by its level when it has reasoning. A provider
+ * supplies the ID, so the label is made inert for the terminal: escape sequences and controls are removed and
+ * bidirectional controls are shown as `<U+XXXX>`. The model itself keeps its ID unchanged.
  *
  * A string is a resolved `provider/id`, shown whole: an ID may itself end in a level word such as `:high`. Since a
  * string cannot say whether the model reasons, any `thinkingLevel` given is shown. Use
@@ -45,7 +48,7 @@ export function formatModelLabel(model: ModelLabelSubject | string, options: Mod
 		reference = options.omitProvider ? model.id : `${model.provider}/${model.id}`;
 		level = model.reasoning ? options.thinkingLevel : undefined;
 	}
-	return level ? `${reference}${options.separator ?? MODEL_LABEL_SEPARATOR}${level}` : reference;
+	return terminalDisplayText(level ? `${reference}${options.separator ?? MODEL_LABEL_SEPARATOR}${level}` : reference);
 }
 
 /**

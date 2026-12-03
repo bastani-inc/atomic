@@ -675,6 +675,7 @@ impl Actor {
 		let mut expires: Option<Instant> = None;
 		let mut group_gone = false;
 		let mut preserved_background = false;
+		let mut ended_processes = None;
 		loop {
 			#[cfg(test)]
 			command.loop_iterations.fetch_add(1, Ordering::AcqRel);
@@ -782,6 +783,10 @@ impl Actor {
 			}
 			if stopping.is_none() && (cancelling || exited || read_failure.is_some()) {
 				let _ = self.acknowledge_cleanup(runner, Cleanup::Draining {});
+				if exited && !cancelling && read_failure.is_none() {
+					let (count, names) = session::running_members(pid, ENDED_PROCESS_NAMES);
+					ended_processes = ended(count, names);
+				}
 				let cause = self.state.lock().unwrap().owners[runner.cap.owner].tasks
 					[runner.cap.task.unwrap()]
 				.cancel_cause;
@@ -870,7 +875,14 @@ impl Actor {
 						break;
 					}
 					// The outcome is known, so the result settles now: only cleanup is late (#4338).
-					let result = command_result(runner, command, status, read_failure.clone(), None);
+					let result = command_result(
+						runner,
+						command,
+						status,
+						read_failure.clone(),
+						None,
+						ended_processes.clone(),
+					);
 					command.output.lock().unwrap().settle();
 					let _ = self.runner_outcome(runner, result);
 					let _ = self.acknowledge_cleanup(
@@ -950,8 +962,14 @@ impl Actor {
 		}
 		if !quarantined {
 			let status = status.expect("group confirmed only after direct child reaped");
-			let result =
-				command_result(runner, command, Some(status), read_failure, setup_failure.as_deref());
+			let result = command_result(
+				runner,
+				command,
+				Some(status),
+				read_failure,
+				setup_failure.as_deref(),
+				ended_processes,
+			);
 			let _ = self.runner_outcome(runner, result);
 		}
 		let _ = self.acknowledge_cleanup(runner, Cleanup::Reaped {});
@@ -969,6 +987,7 @@ fn command_result(
 	status: Option<std::process::ExitStatus>,
 	read_failure: Option<String>,
 	setup_failure: Option<&str>,
+	ended_processes: Option<EndedProcesses>,
 ) -> TaskResult {
 	let store = command.output.lock().unwrap();
 	let reference = runner.cap.reference();
@@ -993,8 +1012,19 @@ fn command_result(
 			exit_code,
 		}
 	} else {
-		TaskResult::Completed { output, exit_code }
+		TaskResult::Completed { output, exit_code, ended_processes }
 	}
+}
+
+#[cfg(any(unix, windows))]
+const ENDED_PROCESS_NAMES: usize = 3;
+
+#[cfg(any(unix, windows))]
+fn ended(count: usize, names: Vec<String>) -> Option<EndedProcesses> {
+	(count > 0).then(|| EndedProcesses {
+		count: u32::try_from(count).unwrap_or(u32::MAX),
+		names: names.into_iter().map(JsString::from).collect(),
+	})
 }
 
 #[cfg(unix)]
@@ -2644,6 +2674,134 @@ mod tests {
 			);
 		}
 	}
+	#[cfg(target_os = "linux")]
+	fn ended_processes_of(record: &TaskRecord, case: &str) -> Option<EndedProcesses> {
+		assert_completed(record, case);
+		match &record.execution {
+			Execution::Settled { result: TaskResult::Completed { ended_processes, .. } } => {
+				ended_processes.clone()
+			},
+			other => panic!("{case}: {other:?}"),
+		}
+	}
+	#[cfg(target_os = "linux")]
+	fn sleeps(count: usize) -> Option<EndedProcesses> {
+		Some(EndedProcesses {
+			count: count as u32,
+			names: vec!["sleep".into(); count.min(ENDED_PROCESS_NAMES)],
+		})
+	}
+	#[cfg(target_os = "linux")]
+	fn has_zombie_child(parent: libc::pid_t) -> bool {
+		std::fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+			std::fs::read_to_string(entry.path().join("stat")).ok().is_some_and(|stat| {
+				let fields: Vec<&str> =
+					stat.rsplit_once(") ").map_or(vec![], |(_, rest)| rest.split(' ').collect());
+				fields.len() > 1 && fields[0] == "Z" && fields[1] == parent.to_string()
+			})
+		})
+	}
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_member_still_running_when_the_shell_exits_is_named_and_ended() {
+		let path = std::env::temp_dir().join(format!("atomic-ended-member-{}", std::process::id()));
+		for (terminal, by_number) in group_cases() {
+			let case = format!("{terminal:?}, by number: {by_number}");
+			let command = format!(
+				"/bin/sh -c 'trap \"\" HUP; exec sleep 30' </dev/null >/dev/null 2>&1 & p=$!; until [ \"$(cat /proc/$p/comm 2>/dev/null)\" = sleep ]; do sleep 0.01; done; echo $p > '{}'",
+				path.display()
+			);
+			let (_, record, signals, pid) = settle(&command, &terminal, by_number);
+			let member: libc::pid_t = wait_for_file(&path).trim().parse().unwrap();
+			std::fs::remove_file(&path).unwrap();
+			assert_eq!(ended_processes_of(&record, &case), sleeps(1), "{case}");
+			assert_gone(member, &case);
+			assert_eq!(signals, vec![(pid, libc::SIGTERM)], "{case}: naming it changed no signal");
+		}
+	}
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_command_that_leaves_nothing_running_names_nothing() {
+		for (terminal, by_number) in group_cases() {
+			let case = format!("{terminal:?}, by number: {by_number}");
+			let (_, record, _, _) = settle("true; sleep 0.01; printf done", &terminal, by_number);
+			assert_eq!(ended_processes_of(&record, &case), None, "{case}");
+		}
+	}
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn the_named_members_are_capped_and_the_count_is_exact() {
+		let path = std::env::temp_dir().join(format!("atomic-ended-cap-{}", std::process::id()));
+		let command = format!(
+			"for i in 1 2 3 4 5; do sleep 30 </dev/null >/dev/null 2>&1 & echo $! >> '{0}'; done; for p in $(cat '{0}'); do until [ \"$(cat /proc/$p/comm 2>/dev/null)\" = sleep ]; do sleep 0.01; done; done",
+			path.display()
+		);
+		let (_, record, signals, pid) = settle(&command, &CommandTerminal::Pipe {}, false);
+		let members: Vec<libc::pid_t> = std::fs::read_to_string(&path)
+			.unwrap()
+			.lines()
+			.map(|line| line.trim().parse().unwrap())
+			.collect();
+		std::fs::remove_file(&path).unwrap();
+		assert_eq!(members.len(), 5);
+		assert_eq!(ended_processes_of(&record, "cap"), sleeps(5));
+		for member in members {
+			assert_gone(member, "cap");
+		}
+		assert_eq!(signals, vec![(pid, libc::SIGTERM)]);
+	}
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_zombie_and_a_helper_that_already_exited_are_not_named() {
+		let (actor, owner) = command_owner();
+		let dir = std::env::temp_dir().join(format!(
+			"atomic-ended-zombie-{}-{}",
+			std::process::id(),
+			actor.id
+		));
+		std::fs::create_dir(&dir).unwrap();
+		let command = format!(
+			"true; /bin/sh -c 'sleep 0 & exec sleep 30' </dev/null >/dev/null 2>&1 & echo $! > '{0}/member'; while [ ! -f '{0}/exit' ]; do sleep 0.01; done",
+			dir.display()
+		);
+		actor.start_command(&owner, pipe_intent(&command), "zombie".into()).unwrap();
+		let member: libc::pid_t = wait_for_file(&dir.join("member")).trim().parse().unwrap();
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while !(std::fs::read_to_string(format!("/proc/{member}/comm"))
+			.is_ok_and(|comm| comm == "sleep\n")
+			&& has_zombie_child(member))
+		{
+			assert!(Instant::now() < deadline, "the member never left a zombie child");
+			std::thread::sleep(PROCESS_POLL);
+		}
+		std::fs::write(dir.join("exit"), b"exit").unwrap();
+		let task = actor.state.lock().unwrap().owners[0].tasks[0].command.clone().unwrap();
+		assert!(task.join_until(Instant::now() + PROCESS_SHUTDOWN_GRACE));
+		let record = actor.snapshot(&owner).unwrap().tasks[0].clone();
+		actor.shutdown();
+		assert_eq!(ended_processes_of(&record, "zombie"), sleeps(1));
+		assert_gone(member, "zombie");
+		std::fs::remove_dir_all(dir).unwrap();
+	}
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_member_whose_name_is_not_utf8_is_still_counted_and_named() {
+		let dir = std::env::temp_dir().join(format!("atomic-ended-name-{}", std::process::id()));
+		std::fs::create_dir(&dir).unwrap();
+		let command = format!(
+			r#"mkfifo '{0}/fifo'; /bin/sh -c 'printf "ed\377it" > /proc/$$/comm; read x < "$1"' sh '{0}/fifo' </dev/null >/dev/null 2>&1 & p=$!; until grep -q it /proc/$p/comm 2>/dev/null; do sleep 0.01; done; echo $p > '{0}/member'"#,
+			dir.display()
+		);
+		let (_, record, signals, pid) = settle(&command, &CommandTerminal::Pipe {}, false);
+		let member: libc::pid_t = wait_for_file(&dir.join("member")).trim().parse().unwrap();
+		std::fs::remove_dir_all(dir).unwrap();
+		assert_eq!(
+			ended_processes_of(&record, "name"),
+			Some(EndedProcesses { count: 1, names: vec!["ed\u{FFFD}it".into()] })
+		);
+		assert_gone(member, "name");
+		assert_eq!(signals, vec![(pid, libc::SIGTERM)]);
+	}
 	// #2884: failed cleanup retains the live OS child without a blocked worker.
 	#[cfg(unix)]
 	#[test]
@@ -2797,7 +2955,7 @@ mod tests {
 		drop(holder);
 		std::fs::remove_dir_all(&dir).unwrap();
 		match &settled.execution {
-			Execution::Settled { result: TaskResult::Completed { exit_code, output } } => {
+			Execution::Settled { result: TaskResult::Completed { exit_code, output, .. } } => {
 				assert_eq!(*exit_code, Some(7.0));
 				assert_eq!(output.byte_count, JsString::from("4"));
 			},

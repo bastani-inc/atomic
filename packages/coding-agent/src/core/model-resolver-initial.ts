@@ -187,12 +187,13 @@ export async function restoreModelFromSession(
 	model: Model<Api> | undefined;
 	fallbackMessage: string | undefined;
 }> {
+	const savedLabel = formatModelLabel({ provider: savedProvider, id: savedModelId });
 	const exactRestoredModel = modelRuntime.getModel(savedProvider, savedModelId);
 	const restoredModel = await resolveRestoredModelReference(savedProvider, savedModelId, modelRuntime);
 
 	if (restoredModel) {
 		if (shouldPrintMessages) {
-			console.log(chalk.dim(`Restored model: ${savedProvider}/${savedModelId}`));
+			console.log(chalk.dim(`Restored model: ${savedLabel}`));
 		}
 		return { model: restoredModel, fallbackMessage: undefined };
 	}
@@ -202,16 +203,16 @@ export async function restoreModelFromSession(
 		: (uncachedCopilotModelHint(savedProvider, savedModelId, modelRuntime) ?? "model no longer exists");
 
 	if (shouldPrintMessages) {
-		console.error(chalk.yellow(`Warning: Could not restore model ${savedProvider}/${savedModelId} (${reason}).`));
+		console.error(chalk.yellow(`Warning: Could not restore model ${savedLabel} (${reason}).`));
 	}
 
 	if (currentModel) {
 		if (shouldPrintMessages) {
-			console.log(chalk.dim(`Falling back to: ${currentModel.provider}/${currentModel.id}`));
+			console.log(chalk.dim(`Falling back to: ${formatModelLabel(currentModel)}`));
 		}
 		return {
 			model: currentModel,
-			fallbackMessage: `Could not restore model ${savedProvider}/${savedModelId} (${reason}). Using ${currentModel.provider}/${currentModel.id}.`,
+			fallbackMessage: `Could not restore model ${savedLabel} (${reason}). Using ${formatModelLabel(currentModel)}.`,
 		};
 	}
 
@@ -219,12 +220,12 @@ export async function restoreModelFromSession(
 	const fallbackModel = findPreferredAvailableModel(availableModels);
 	if (fallbackModel) {
 		if (shouldPrintMessages) {
-			console.log(chalk.dim(`Falling back to: ${fallbackModel.provider}/${fallbackModel.id}`));
+			console.log(chalk.dim(`Falling back to: ${formatModelLabel(fallbackModel)}`));
 		}
 
 		return {
 			model: fallbackModel,
-			fallbackMessage: `Could not restore model ${savedProvider}/${savedModelId} (${reason}). Using ${fallbackModel.provider}/${fallbackModel.id}.`,
+			fallbackMessage: `Could not restore model ${savedLabel} (${reason}). Using ${formatModelLabel(fallbackModel)}.`,
 		};
 	}
 

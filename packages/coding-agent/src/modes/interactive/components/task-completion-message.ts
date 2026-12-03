@@ -1,4 +1,3 @@
-import { stripVTControlCharacters } from "node:util";
 import { isProxy } from "node:util/types";
 import type { AgentToolResult } from "@bastani/atomic-agent-core";
 import { type Component, stripTerminalSequences, Text, truncateToWidth, visibleWidth } from "@bastani/atomic-tui";
@@ -19,6 +18,7 @@ import {
 	type TaskCompletionHistory,
 } from "../../../core/tasks/task-completion-history.js";
 import { isBuiltinToolCallRenderer, isBuiltinToolResultRenderer } from "../../../core/tools/builtin-renderers.js";
+import { terminalDisplayText } from "../../../utils/terminal-text.ts";
 import { theme } from "../theme/theme.js";
 import { keyHint, keyHintIfBound, keyText } from "./keybinding-hints.js";
 import { NoticeLine, type NoticeLineSpec } from "./notice-line.ts";
@@ -298,9 +298,9 @@ export function taskNoticeLineSpec(notice: TaskCompletionNotice): NoticeLineSpec
 	};
 }
 
-/** Text a task reported, made safe for the terminal: no controls, tabs as spaces. */
+/** Text a task reported, made safe for the terminal: no escape sequences or controls, bidi controls escaped. */
 function cleanPreview(value: string): string {
-	return stripVTControlCharacters(value).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, " ");
+	return terminalDisplayText(value);
 }
 
 /**

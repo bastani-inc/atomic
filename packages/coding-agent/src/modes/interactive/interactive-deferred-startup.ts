@@ -279,7 +279,7 @@ InteractiveModeBase.prototype.retryDeferredModelRestore = async function (
 	const currentModel = this.session.model;
 	if (currentModel && this.session.modelRuntime.hasConfiguredAuth(currentModel.provider)) {
 		if (restoreFailure) {
-			this.showWarning(`${restoreFailure}. Using ${currentModel.provider}/${currentModel.id}`, targetContainer);
+			this.showWarning(`${restoreFailure}. Using ${formatModelLabel(currentModel)}`, targetContainer);
 		}
 		return;
 	}
@@ -296,7 +296,7 @@ InteractiveModeBase.prototype.retryDeferredModelRestore = async function (
 	if (result.model) {
 		await selectStartupModel(this, result.model, continued);
 		if (restoreFailure) {
-			this.showWarning(`${restoreFailure}. Using ${result.model.provider}/${result.model.id}`, targetContainer);
+			this.showWarning(`${restoreFailure}. Using ${formatModelLabel(result.model)}`, targetContainer);
 		}
 		return;
 	}

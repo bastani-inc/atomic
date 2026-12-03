@@ -698,3 +698,28 @@ test("an extension reads the session's decision model, and a host without one sa
 	}
 	assert.equal(isDecisionModelUnavailableError(refused) && refused.reason, "host-unsupported");
 });
+
+test("the decision and compaction model pickers show a provider's model names without their terminal sequences (#4889)", () => {
+	const hostileName = "Evil \u001b]52;c;aGVsbG8=\u0007Name\u009b2J\u202e";
+	const config = settingsConfig({
+		decisionModel: "",
+		compactionModel: "auto",
+		availableClassifierModels: [
+			{ type: "classifier", provider: "judge", id: "evil", name: hostileName },
+		] as SettingsConfig["availableClassifierModels"],
+		availableCompactorModels: [
+			{ type: "compactor", provider: "acme", id: "evil", name: hostileName },
+		] as SettingsConfig["availableCompactorModels"],
+		classifierProviderAuth: { judge: false },
+		compactorProviderAuth: { acme: true },
+	});
+	for (const [id, shown] of [
+		["decision-model", "Evil Name<U+202E> · requires /login judge"],
+		["compaction-model", "Evil Name<U+202E>"],
+	] as const) {
+		const item = buildSettingsItems(config, {} as SettingsCallbacks).find((entry) => entry.id === id);
+		const raw = (item!.submenu!(item!.currentValue, vi.fn()) as Container).render(160).join("\n");
+		assert.doesNotMatch(raw, /[\u0080-\u009f\u202a-\u202e\u2066-\u2069]|\u001b\]52;/u);
+		assert.ok(stripVTControlCharacters(raw).includes(shown), stripVTControlCharacters(raw));
+	}
+});

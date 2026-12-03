@@ -9,6 +9,7 @@ export interface LockEntry {
 	readonly link?: boolean;
 	readonly hasInstallScript?: boolean;
 	readonly dependencies?: Record<string, string>;
+	readonly devDependencies?: Record<string, string>;
 	readonly optionalDependencies?: Record<string, string>;
 	readonly os?: readonly string[];
 	readonly cpu?: readonly string[];
@@ -29,7 +30,7 @@ function lockPathName(lockPath: string): string {
 }
 
 /** Node's lookup from `from`: its own node_modules, then each parent's, then the root's. */
-function resolveFrom(packages: Record<string, LockEntry>, name: string, from: string): string | undefined {
+export function resolveFrom(packages: Record<string, LockEntry>, name: string, from: string): string | undefined {
 	let directory = from;
 	for (;;) {
 		const candidate = directory ? `${directory}/node_modules/${name}` : `node_modules/${name}`;

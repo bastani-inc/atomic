@@ -4,6 +4,7 @@ import { CONFIG_DIR_NAME } from "../../../config.js";
 import { formatHttpIdleTimeoutMs, HTTP_IDLE_TIMEOUT_CHOICES } from "../../../core/http-dispatcher.ts";
 import { formatModelLabel } from "../../../core/model-label.ts";
 import type { Settings } from "../../../core/settings-schema.ts";
+import { terminalDisplayText } from "../../../utils/terminal-text.ts";
 import { keyDisplayText } from "./keybinding-hints.js";
 import { DEFAULT_PROJECT_TRUST_LABELS } from "./settings-selector-options.ts";
 import { SelectSubmenu, ThemeSubmenu, WarningSettingsSubmenu } from "./settings-selector-submenus.ts";
@@ -327,9 +328,11 @@ export function buildSettingsItems(config: SettingsConfig, callbacks: SettingsCa
 					...classifiers.map((model) => ({
 						value: `${model.provider}/${model.id}`,
 						label: formatModelLabel(model),
-						description: isProviderAuthenticated(model.provider)
-							? model.name
-							: `${model.name} · requires /login ${model.provider}`,
+						description: terminalDisplayText(
+							isProviderAuthenticated(model.provider)
+								? model.name
+								: `${model.name} · requires /login ${model.provider}`,
+						),
 					})),
 				];
 				if (current && !options.some((option) => option.value === current)) {
@@ -389,9 +392,11 @@ export function buildSettingsItems(config: SettingsConfig, callbacks: SettingsCa
 					...models.map((model) => ({
 						value: `${model.provider}/${model.id}`,
 						label: formatModelLabel(model),
-						description: isProviderAuthenticated(model.provider)
-							? model.name
-							: `${model.name} · requires /login ${model.provider}`,
+						description: terminalDisplayText(
+							isProviderAuthenticated(model.provider)
+								? model.name
+								: `${model.name} · requires /login ${model.provider}`,
+						),
 					})),
 				];
 				if (current && !options.some((option) => option.value === current)) {

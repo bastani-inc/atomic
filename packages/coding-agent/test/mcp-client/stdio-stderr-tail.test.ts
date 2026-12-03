@@ -18,11 +18,19 @@ describe("the stderr of an MCP stdio server in its connection status", () => {
 		await Promise.all(connections.splice(0).map((connection) => connection.close()));
 	});
 
-	function connectTo(mode: "fail" | "die", stderr: string): McpServerConnection {
+	function connectTo(
+		mode: "fail" | "die",
+		stderr: string,
+		options: { readonly repeat?: number; readonly env?: Record<string, string> } = {},
+	): McpServerConnection {
 		const connection = new McpServerConnection({
 			entry: {
 				name: "stderr-server",
-				config: { command: process.execPath, args: [fixture, mode, JSON.stringify(stderr)] },
+				config: {
+					command: process.execPath,
+					args: [fixture, mode, JSON.stringify(stderr), String(options.repeat ?? 1)],
+					...(options.env ? { env: options.env } : {}),
+				},
 				source: "test",
 			},
 			cwd: tmpdir(),
@@ -62,5 +70,47 @@ describe("the stderr of an MCP stdio server in its connection status", () => {
 		await assert.rejects(connection.callTool("die", {}, {}));
 		await vi.waitFor(() => assert.equal(connection.state, "disconnected"));
 		assert.equal(connection.error, "Connection closed");
+	});
+
+	it("shows a stderr line longer than the tail as a marker instead of nothing (#4833)", async () => {
+		const connection = connectTo("fail", "x", { repeat: 70 * 1024 });
+		await assert.rejects(connection.getClient(), /failed to connect/);
+		assert.match(connection.error ?? "", /^[^\n]+\n\[stderr line longer than 64 KiB omitted\]$/u);
+	});
+
+	it("shows no part of a configured secret that the stderr tail's cut splits (#4833)", async () => {
+		const secret = Array.from({ length: 120 }, (_, index) => `word${index}`).join(" ");
+		const connection = connectTo("fail", `${secret}\n`, { repeat: 80, env: { MCP_PASSWORD: secret } });
+		await assert.rejects(connection.getClient(), /failed to connect/);
+		const error = connection.error ?? "";
+		assert.match(error, /\[redacted\]$/);
+		for (let start = 0; start + 12 <= secret.length; start++) {
+			const fragment = secret.slice(start, start + 12);
+			assert.equal(error.includes(fragment), false, `the error shows ${JSON.stringify(fragment)}`);
+		}
+	});
+
+	it("shows no line of a multi-line configured secret, whole or cut by the stderr tail (#4833)", async () => {
+		const lines = Array.from({ length: 4 }, (_, line) =>
+			Array.from({ length: 30 }, (_, word) => `w${line}x${word}`).join(" "),
+		);
+		const secret = ["-----BEGIN TEST KEY-----", ...lines, "-----END TEST KEY-----"].join("\n");
+		const cases: (readonly [string, number])[] = [[`  ${lines[1]}\r\n${lines[2]}\n`, 1]];
+		for (let pad = 0; pad < 8; pad++) {
+			const unit = `${secret}\n${"p".repeat(pad)}\n`;
+			cases.push([unit, Math.ceil((64 * 1024) / unit.length) + 1]);
+		}
+		for (const [stderr, repeat] of cases) {
+			const connection = connectTo("fail", stderr, { repeat, env: { MCP_KEY: secret } });
+			await assert.rejects(connection.getClient(), /failed to connect/);
+			const error = connection.error ?? "";
+			assert.match(error, /\[redacted\]/);
+			for (const line of lines) {
+				for (let start = 0; start + 12 <= line.length; start++) {
+					const fragment = line.slice(start, start + 12);
+					assert.equal(error.includes(fragment), false, `the error shows ${JSON.stringify(fragment)}`);
+				}
+			}
+		}
 	});
 });

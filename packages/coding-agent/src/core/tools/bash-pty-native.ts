@@ -2,11 +2,12 @@ import { setTimeout as poll } from "node:timers/promises";
 import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import { createModuleRequire } from "../../utils/module-require.js";
 import { getShellConfigAsync, getShellEnvAsync, type ShellConfig } from "../../utils/shell.ts";
-import type { OperationId, TaskId, WaitOutcome, WaitPolicy } from "../tasks/contracts.js";
+import type { EndedProcesses, OperationId, TaskId, WaitOutcome, WaitPolicy } from "../tasks/contracts.js";
 import type { CommandLaunchOrigin, OwnerLease, TaskLease, TaskSupervisor, WaitLease } from "../tasks/supervisor.js";
+import { withEndedProcessesNote } from "./ended-processes-note.ts";
 import { OutputAccumulator, type OutputAccumulatorOptions } from "./output-accumulator.ts";
 import { completeUtf8PrefixLength } from "./persisted-output-file.ts";
-import type { PowerShellClixmlDecoder } from "./powershell-clixml.ts";
+import { createPowerShellClixmlDecoder } from "./powershell-clixml.ts";
 import { startShellDeadline } from "./shell-deadline.ts";
 import { EMPTY_OUTPUT_TEXT, TaskToolError, waitResultTail } from "./shell-task-status.ts";
 import { normalizeWaitPolicy } from "./wait-args.js";
@@ -110,6 +111,7 @@ export function lookupOwnedTask(context: SupervisedCommandOwner, id: string): Ta
 export interface SupervisedCommandResult {
 	exitCode: number | null;
 	observation?: WaitOutcome;
+	endedProcesses?: EndedProcesses;
 }
 
 // Bind progress to the task capability, not a tool instance or replaceable session binding.
@@ -121,7 +123,7 @@ export async function waitForSupervisedCommand(
 	budgetMs?: number,
 	signal?: AbortSignal,
 	outputOptions?: OutputAccumulatorOptions,
-	createOutputDecoder?: () => PowerShellClixmlDecoder,
+	shell: "bash" | "powershell" = "bash",
 ) {
 	if (!context) throw new Error("Shell task wait requires a supported task owner");
 	if (signal?.aborted) throw new Error("aborted");
@@ -132,7 +134,7 @@ export async function waitForSupervisedCommand(
 	};
 	signal?.addEventListener("abort", abort, { once: true });
 	const output = new OutputAccumulator(outputOptions);
-	const decoder = createOutputDecoder?.();
+	const decoder = shell === "powershell" ? createPowerShellClixmlDecoder() : undefined;
 	try {
 		const registered = (wait: WaitLease) => {
 			lease = wait;
@@ -184,7 +186,12 @@ export async function waitForSupervisedCommand(
 			content: [
 				{
 					type: "text" as const,
-					text: `${snapshot.content || EMPTY_OUTPUT_TEXT}${waitResultTail({
+					text: `${withEndedProcessesNote(
+						snapshot.content || EMPTY_OUTPUT_TEXT,
+						terminal?.kind === "completed" ? terminal.endedProcesses : undefined,
+						shell,
+						"this command",
+					)}${waitResultTail({
 						observation: observed.value,
 						truncated: snapshot.truncation.truncated,
 						fullOutputPath: snapshot.truncation.truncated ? snapshot.fullOutputPath : undefined,
@@ -327,7 +334,10 @@ export async function executeSupervisedCommand(
 		if (terminal.kind === "cancelled")
 			throw new Error(terminal.cause === "execution-timeout" ? `timeout:${options.timeout}` : "aborted");
 		if (terminal.kind === "failed") throw new Error(`${terminal.code}: ${terminal.message}`);
-		return { exitCode: terminal.exitCode ?? null };
+		return {
+			exitCode: terminal.exitCode ?? null,
+			...(terminal.endedProcesses === undefined ? {} : { endedProcesses: terminal.endedProcesses }),
+		};
 	} finally {
 		options.signal?.removeEventListener("abort", abort);
 	}

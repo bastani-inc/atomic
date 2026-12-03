@@ -27,6 +27,17 @@ The core guide ends with a table of references to load for detailed commands and
 
 The CLI serves skill content that matches the installed version. This stub cannot change between releases, which is why it only points at `skills get core`.
 
+## Keep the browser open across tool calls
+
+In Atomic on Windows, the agent-browser daemon and its browser end when the bash or PowerShell call that started them finishes, so the next call starts a fresh browser on `about:blank`. On Windows, open the browser from a call that stays open in the background, drive it from later calls, and stop that task with `kill` when you are done. On Linux and macOS the daemon already survives between calls, so open the browser normally there.
+
+```text
+bash:       { "command": "agent-browser open <url>; sleep infinity", "wait": { "kind": "background" } }
+powershell: { "command": "agent-browser open <url>; Start-Sleep -Seconds 86400", "wait": { "kind": "background" } }
+```
+
+When you are done, `kill` that task.
+
 ## Specialized skills
 
 Load a specialized skill when the task falls outside browser web pages:

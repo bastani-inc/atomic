@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import type { Component } from "@bastani/atomic-tui";
 import { afterEach, test } from "vitest";
 import type { ExtensionContext, ExtensionUIContext } from "../../packages/coding-agent/src/core/extensions/index.js";
 import { KeybindingsManager } from "../../packages/coding-agent/src/core/keybindings.js";
@@ -61,6 +62,22 @@ test("the web search activity shortcut shows every entry and the rate line, then
 	tui.renderNow();
 	assert.doesNotMatch(getLayoutFrame(tui).lines.join("\n"), /Web Search Activity/);
 	assert.equal(context.extensionWidgetsAbove.has("web-activity"), false);
+});
+
+test("the web search activity widget shows queries and URLs without their terminal sequences (#4889)", () => {
+	let rendered = "";
+	const ctx = contextWith({
+		theme,
+		setWidget: (_key: string, content: unknown) => {
+			if (typeof content === "function") rendered = (content as () => Component)().render(100).join("\n");
+		},
+	});
+	activityMonitor.logStart({ type: "api", query: "\u001b]52;c;aGVsbG8=\u0007q\u009b2J\u202eone" });
+	activityMonitor.logStart({ type: "fetch", url: "https://a.example/\u001b]0;t\u0007p\u009d0;t\u009c\u2066two" });
+	toggleActivityWidget(createActivityWidgetState(), ctx);
+	assert.doesNotMatch(rendered, /[\u0080-\u009f\u202a-\u202e\u2066-\u2069]|\u001b\](?:0|52);|\u001b\[2J/u);
+	assert.match(rendered, /"q<U\+202E>one"/u);
+	assert.match(rendered, /a\.example\/p<U\+2066>two/u);
 });
 
 test("the web search activity shortcut opens and closes the widget in the isolated host (#6131)", async () => {

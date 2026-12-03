@@ -19,6 +19,18 @@ function feed(reader: JsonRpcLineReader, bytes: Buffer, chunkSize: number): void
 	for (let i = 0; i < bytes.length; i += chunkSize) reader.readStdout(bytes.subarray(i, i + chunkSize));
 }
 
+function expectedTail(bytes: Buffer, keep: number): string {
+	if (bytes.length <= keep) return bytes.toString("utf8");
+	const windowStart = bytes.length - keep;
+	if (bytes[windowStart - 1] === 0x0a) return bytes.subarray(windowStart).toString("utf8");
+	const lineStart = bytes.lastIndexOf(0x0a, windowStart - 1) + 1;
+	const lineEnd = bytes.indexOf(0x0a, windowStart);
+	const marker = `[stderr line longer than ${keep} bytes omitted]`;
+	if (lineEnd === -1) return marker;
+	const rest = bytes.subarray(lineEnd + 1).toString("utf8");
+	return lineEnd - lineStart > keep ? `${marker}\n${rest}` : rest;
+}
+
 describe("JsonRpcLineReader", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -148,18 +160,56 @@ describe("JsonRpcLineReader", () => {
 		const { reader } = startReader();
 		const keep = 64 * 1024;
 		reader.readStderr(Buffer.from("A".repeat(10)));
-		reader.readStderr(Buffer.from("B".repeat(keep - 5)));
+		reader.readStderr(Buffer.from(`\n${"B".repeat(keep - 6)}`));
 		reader.readStderr(Buffer.from("C".repeat(5)));
-		assert.equal(reader.stderr, "B".repeat(keep - 5) + "C".repeat(5));
+		assert.equal(reader.stderr, "B".repeat(keep - 6) + "C".repeat(5));
 	});
 
-	it("keeps the configured tail of stderr, newest bytes last", () => {
+	it("keeps the configured tail of stderr from the first line that starts in it, newest bytes last (#4833)", () => {
 		const { reader } = startReader(undefined, 8);
-		reader.readStderr(Buffer.from("abcdef"));
-		assert.equal(reader.stderr, "abcdef");
-		reader.readStderr(Buffer.from("ghij"));
-		assert.equal(reader.stderr, "cdefghij");
-		reader.readStderr(Buffer.from("k"));
-		assert.equal(reader.stderr, "defghijk");
+		reader.readStderr(Buffer.from("ab\ncdef"));
+		assert.equal(reader.stderr, "ab\ncdef");
+		reader.readStderr(Buffer.from("\ngh"));
+		assert.equal(reader.stderr, "cdef\ngh");
+		reader.readStderr(Buffer.from("ijk"));
+		assert.equal(reader.stderr, "ghijk");
+		reader.readStderr(Buffer.from("lmnop"));
+		assert.equal(reader.stderr, "[stderr line longer than 8 bytes omitted]");
+		reader.readStderr(Buffer.from("qr\nst"));
+		assert.equal(reader.stderr, "[stderr line longer than 8 bytes omitted]\nst");
+		reader.readStderr(Buffer.from("\nuvwxyz"));
+		assert.equal(reader.stderr, "uvwxyz");
+	});
+
+	it("shows a line longer than the stderr tail as a marker in its place (#4833)", () => {
+		const { reader } = startReader();
+		reader.readStderr(Buffer.from(`first\n${"x".repeat(70 * 1024)}`));
+		assert.equal(reader.stderr, "[stderr line longer than 64 KiB omitted]");
+		reader.readStderr(Buffer.from("x\nlast\n"));
+		assert.equal(reader.stderr, "[stderr line longer than 64 KiB omitted]\nlast\n");
+	});
+
+	it("never keeps part of a line and marks a line longer than the tail, however stderr is split into chunks (#4833)", () => {
+		const alphabet = ["a", "\n", "é"];
+		const texts = [""];
+		for (let length = 1; length <= 5; length++)
+			for (const text of texts.filter((candidate) => candidate.length === length - 1))
+				for (const character of alphabet) texts.push(text + character);
+		for (const text of texts) {
+			const bytes = Buffer.from(text);
+			for (const keep of [1, 2, 4]) {
+				const expected = expectedTail(bytes, keep);
+				for (let cuts = 0; cuts < 1 << Math.max(0, bytes.length - 1); cuts++) {
+					const { reader } = startReader(undefined, keep);
+					let from = 0;
+					for (let at = 1; at <= bytes.length; at++) {
+						if (at < bytes.length && (cuts & (1 << (at - 1))) === 0) continue;
+						reader.readStderr(bytes.subarray(from, at));
+						from = at;
+					}
+					assert.equal(reader.stderr, expected, `${JSON.stringify(text)} keep ${keep} cuts ${cuts}`);
+				}
+			}
+		}
 	});
 });
