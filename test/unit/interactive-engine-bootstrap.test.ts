@@ -274,31 +274,28 @@ test("a missing record reads as undefined without throwing", async () => {
 	await removeOwnedInteractiveEngineBootstrapAsync(undefined);
 });
 
-test("the private argument is stripped before normal CLI parsing", () => {
-	const separate = takeInteractiveEngineBootstrapArg([
+test("the private argument is stripped before normal CLI parsing, only where a host appends it (#7001)", () => {
+	const appended = takeInteractiveEngineBootstrapArg([
 		"--mode",
 		"rpc",
+		"--approve",
 		INTERACTIVE_ENGINE_BOOTSTRAP_FLAG,
 		"/tmp/b/bootstrap.json",
-		"--approve",
 	]);
-	assert.deepEqual(separate.args, ["--mode", "rpc", "--approve"]);
-	assert.equal(separate.path, "/tmp/b/bootstrap.json");
+	assert.deepEqual(appended.args, ["--mode", "rpc", "--approve"]);
+	assert.equal(appended.path, "/tmp/b/bootstrap.json");
 
-	const inline = takeInteractiveEngineBootstrapArg([
-		`${INTERACTIVE_ENGINE_BOOTSTRAP_FLAG}=/tmp/c/bootstrap.json`,
-		"--offline",
-	]);
-	assert.deepEqual(inline.args, ["--offline"]);
-	assert.equal(inline.path, "/tmp/c/bootstrap.json");
-
-	const absent = takeInteractiveEngineBootstrapArg(["--mode", "rpc"]);
-	assert.deepEqual(absent.args, ["--mode", "rpc"]);
-	assert.equal(absent.path, undefined);
-	// A trailing flag with no value is not a bootstrap and must not be swallowed.
-	assert.deepEqual(takeInteractiveEngineBootstrapArg([INTERACTIVE_ENGINE_BOOTSTRAP_FLAG]).args, [
-		INTERACTIVE_ENGINE_BOOTSTRAP_FLAG,
-	]);
+	for (const args of [
+		["--mode", "rpc", INTERACTIVE_ENGINE_BOOTSTRAP_FLAG, "/tmp/b/bootstrap.json", "--approve"],
+		["--system-prompt", `${INTERACTIVE_ENGINE_BOOTSTRAP_FLAG}=/tmp/c/bootstrap.json`],
+		[`${INTERACTIVE_ENGINE_BOOTSTRAP_FLAG}=/tmp/c/bootstrap.json`],
+		[INTERACTIVE_ENGINE_BOOTSTRAP_FLAG],
+		["--mode", "rpc"],
+	]) {
+		const taken = takeInteractiveEngineBootstrapArg(args);
+		assert.deepEqual(taken.args, args, JSON.stringify(args));
+		assert.equal(taken.path, undefined, JSON.stringify(args));
+	}
 });
 
 test("engine mode is selected by the bootstrap argument, which nothing inherits", () => {
