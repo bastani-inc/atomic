@@ -3,7 +3,7 @@ import { totalmem } from "node:os";
 import { getHeapStatistics } from "node:v8";
 import { ENV_HEAP_MB, getEnvValue } from "../config.js";
 import { commandLineSetsHeapSize, engineHeapRuntimeArgs } from "../modes/interactive-engine/engine-heap.ts";
-import { INTERACTIVE_ENGINE_BOOTSTRAP_FLAG } from "./interactive-engine-bootstrap.ts";
+import { hasInteractiveEngineBootstrapArg } from "./interactive-engine-bootstrap.ts";
 
 const HEAP_RELAUNCHED_ENV = "ATOMIC_INTERNAL_HEAP_RELAUNCHED";
 
@@ -14,7 +14,7 @@ export interface TerminalState {
 
 /** Mirrors `resolveAppMode`: rpc, json and print modes, including print selected by piped input or output. */
 export function isHeadlessInvocation(args: readonly string[], terminal: TerminalState): boolean {
-	if (args.includes(INTERACTIVE_ENGINE_BOOTSTRAP_FLAG) || args.includes("--help") || args.includes("-h")) return false;
+	if (hasInteractiveEngineBootstrapArg(args) || args.includes("--help") || args.includes("-h")) return false;
 	const explicit = args.some(
 		(arg, index) =>
 			arg === "-p" || arg === "--print" || (arg === "--mode" && ["json", "rpc"].includes(args[index + 1] ?? "")),
