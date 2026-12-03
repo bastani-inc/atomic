@@ -386,11 +386,11 @@ test.skipIf(posixOnly)("decodes CLIXML errors and warnings in owned PowerShell r
 	const root = mkdtempSync(join(tmpdir(), "atomic-powershell-clixml-"));
 	fakeShells.push(root);
 	shellOverride.path = join(root, "powershell.exe");
-	const document =
-		'#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="warning">careful</S><S S="Error">atomic-boom_x000D__x000A_</S></Objs>';
+	const merged =
+		'#< CLIXML\r\natomic-after\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="warning">careful</S><S S="Error">atomic-boom_x000D__x000A_</S></Objs>';
 	writeFileSync(
 		shellOverride.path,
-		`#!${process.execPath}\nprocess.stdout.write("atomic-after\\r\\n");\nsetTimeout(() => { process.stderr.write(${JSON.stringify(document)}); process.exitCode = 1; }, 50);\n`,
+		`#!${process.execPath}\nprocess.stdout.write(${JSON.stringify(merged)});\nprocess.exitCode = 1;\n`,
 	);
 	chmodSync(shellOverride.path, 0o755);
 	const owner = new AgentTaskHost({
