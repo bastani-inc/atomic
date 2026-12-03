@@ -81,7 +81,12 @@ const agent: AgentConfig = {
 };
 
 interface Harness {
-	readonly launches: Array<{ task: string; cwd: string | undefined; trackedWorktrees: number }>;
+	readonly launches: Array<{
+		task: string;
+		cwd: string | undefined;
+		trackedWorktrees: number;
+		worktreeSource: string | undefined;
+	}>;
 	readonly records: SubagentChildRecord[];
 	execute(params: SubagentParamsLike): Promise<SubagentToolResult>;
 }
@@ -113,7 +118,12 @@ function makeHarness(cwd: string): Harness {
 		discoverAgents: () => ({ agents: [agent] }),
 		runtime: {
 			runSync: async (_cwd, _agents, name, task, options): Promise<SingleResult> => {
-				launches.push({ task, cwd: options.cwd, trackedWorktrees: trackedRunWorktreeCount() });
+				launches.push({
+					task,
+					cwd: options.cwd,
+					trackedWorktrees: trackedRunWorktreeCount(),
+					worktreeSource: options.worktreeSource,
+				});
 				return { agent: name, task, status: "ok", messages: [], usage, finalOutput: "done" };
 			},
 		},
@@ -421,6 +431,75 @@ test("resuming a child in a removed named worktree checks its branch out there a
 	assert.equal(trackedRunWorktreeCount(), before);
 	release();
 	assert.ok(existsSync(path), "releasing the resume removes nothing");
+});
+
+test("a child in a worktree its launch made is marked with the folder the worktree was made from, never the worktree's own path (#7003)", async () => {
+	const repo = makeRepo();
+	const other = makeRepo();
+	const harness = makeHarness(repo);
+	const outside = join(repo, "..", "outside-worktree");
+	mkdirSync(join(repo, "..", "sibling"));
+
+	const launched = [
+		await harness.execute({ agent: "worker", task: "named-outside", worktree: { branch: "outside", path: outside } }),
+		await harness.execute({
+			worktree: true,
+			tasks: [
+				{ agent: "worker", task: "isolated-a" },
+				{ agent: "worker", task: "isolated-b" },
+			],
+		}),
+		await harness.execute({
+			tasks: [
+				{ agent: "worker", task: "sibling-cwd", cwd: "../sibling" },
+				{ agent: "worker", task: "named-task", worktree: { branch: "task-named" } },
+				{ agent: "worker", task: "foreign-task-named", cwd: other, worktree: { branch: "foreign-task" } },
+			],
+		}),
+		await harness.execute({ agent: "worker", task: "foreign-named", cwd: other, worktree: { branch: "foreign" } }),
+		await harness.execute({ cwd: other, worktree: true, tasks: [{ agent: "worker", task: "foreign-isolated" }] }),
+		await harness.execute({ agent: "worker", task: "own-cwd" }),
+	];
+
+	for (const result of launched) assert.equal(result.isError, undefined, text(result));
+	const marked = (task: string) => harness.launches.find((launch) => launch.task.includes(task))?.worktreeSource;
+	assert.deepEqual(
+		[
+			"named-outside",
+			"isolated-a",
+			"isolated-b",
+			"named-task",
+			"foreign-task-named",
+			"foreign-named",
+			"foreign-isolated",
+			"sibling-cwd",
+			"own-cwd",
+		].map((task) => [task, marked(task)]),
+		[
+			["named-outside", repo],
+			["isolated-a", repo],
+			["isolated-b", repo],
+			["named-task", repo],
+			["foreign-task-named", other],
+			["foreign-named", other],
+			["foreign-isolated", other],
+			["sibling-cwd", undefined],
+			["own-cwd", undefined],
+		],
+	);
+	assert.equal(
+		harness.launches.find((launch) => launch.task.includes("named-outside"))?.cwd,
+		outside,
+		"the named worktree is outside the parent's folder",
+	);
+	assert.deepEqual(
+		["foreign-task-named", "foreign-named", "foreign-isolated"].map((task) => {
+			const cwd = harness.launches.find((launch) => launch.task.includes(task))?.cwd;
+			return harness.records.find((record) => record.cwd === cwd)?.worktree?.source;
+		}),
+		[other, other, other],
+		"each child's record keeps the folder its worktree was made from, for a restore",
+	);
 });
 
 test("a branch name that git expands, such as @{-1}, is refused before launch (#5202)", async () => {

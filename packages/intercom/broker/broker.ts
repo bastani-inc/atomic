@@ -3190,7 +3190,7 @@ class IntercomBroker {
     if (this.sessions.get(id) !== session) return;
     console.error(
       reason === "lost"
-        ? `Intercom session ${id} is registered on another broker, which owns its id; this registration reconnects with a fresh id`
+        ? `Intercom session ${id} does not hold its id in shared storage, which gives it to another session or registration; this registration reconnects with a fresh id`
         : `Intercom session ${id} reconnects to take back the id it asked for, which its earlier registration no longer holds`,
     );
     this.disconnectSession(id);

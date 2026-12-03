@@ -704,7 +704,7 @@ function extractInlineSettledOutput(result: AgentToolResult<Details>, taskId: st
 	const lines = section.split("\n").slice(1);
 	while (
 		lines.length > 0 &&
-		/^(?:Model: ran on |Requested output: |Output file error: |Full output: )/.test(lines[0] ?? "")
+		/^(?:Model: ran on |Project trust: |Requested output: |Output file error: |Full output: )/.test(lines[0] ?? "")
 	) {
 		lines.shift();
 	}

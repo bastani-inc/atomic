@@ -230,6 +230,7 @@ export interface SingleResult {
 	worktreeCapturedAt?: string;
 	skills?: string[];
 	skillsWarning?: string;
+	projectTrustWarning?: string;
 	progress?: AgentProgress;
 	progressSummary?: ProgressSummary;
 	toolCalls?: ToolCallSummary[];

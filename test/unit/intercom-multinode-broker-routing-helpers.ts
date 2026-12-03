@@ -51,10 +51,12 @@ export class Node {
 	database!: SqliteDatabase;
 	/** The reader handles this node's broker opened on `database`, which its bounded reads go through (#6560). */
 	readonly readers: SqliteDatabase[] = [];
+	readonly fenced: BrokerConnectedSession[] = [];
 
 	constructor(
 		readonly name: string,
 		directory: string,
+		private readonly departFenced = false,
 	) {
 		this.deliveredMessages = new DeliveredMessageCache(
 			undefined,
@@ -74,8 +76,9 @@ export class Node {
 		wrapBus?: (bus: WakeUpBus) => WakeUpBus,
 		/** The broker state's table prefix: a storage backend scope's, on a server other scopes share. */
 		prefix = "mn_",
+		departFenced = false,
 	): Promise<Node> {
-		const node = new Node(name, directory);
+		const node = new Node(name, directory, departFenced);
 		node.database = shared;
 		const openReader = shared.openReader?.bind(shared);
 		const borrowed = borrowedDatabase(shared);
@@ -109,10 +112,17 @@ export class Node {
 				dispatch: (socket, clientMessage, senderId) => node.dispatch(socket, clientMessage, senderId),
 				revokeReleasedReservation: (key, ownerSessionId) => node.revoked.push({ key, ownerSessionId }),
 				holdsReservation: (capability) => !node.dropped.has(capability),
-				fence: () => {},
+				fence: (session) => node.fence(session),
 			},
 		});
 		return node;
+	}
+
+	private fence(session: BrokerConnectedSession): void {
+		this.fenced.push(session);
+		if (!this.departFenced || this.sessions.get(session.info.id) !== session) return;
+		this.sessions.delete(session.info.id);
+		this.router.sessionLeft(session, undefined, false);
 	}
 
 	write(socket: net.Socket, frame: BrokerOutboundFrame): boolean {
@@ -248,7 +258,11 @@ export async function runCleanups(): Promise<void> {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 }
 
-export async function cluster(count = 2, wrapBus?: (node: number, bus: WakeUpBus) => WakeUpBus): Promise<Node[]> {
+export async function cluster(
+	count = 2,
+	wrapBus?: (node: number, bus: WakeUpBus) => WakeUpBus,
+	options: { readonly departFenced?: boolean } = {},
+): Promise<Node[]> {
 	const directory = makeTempDirectory("intercom-multinode-routing-");
 	const nodes: Node[] = [];
 	const shared = await openNodeSqliteDatabase(join(directory, "shared.sqlite"));
@@ -258,7 +272,16 @@ export async function cluster(count = 2, wrapBus?: (node: number, bus: WakeUpBus
 		removeTempDirectory(directory);
 	});
 	for (let index = 0; index < count; index++) {
-		nodes.push(await Node.start(`node-${index}`, directory, shared, wrapBus && ((bus) => wrapBus(index, bus))));
+		nodes.push(
+			await Node.start(
+				`node-${index}`,
+				directory,
+				shared,
+				wrapBus && ((bus) => wrapBus(index, bus)),
+				undefined,
+				options.departFenced,
+			),
+		);
 	}
 	return nodes;
 }
