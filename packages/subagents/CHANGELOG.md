@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the bundled `impeccable` skill to v4.13.1 with engine v0.1.35. Audits and critiques save a report's scores from a file, so page text never reaches your shell. A critique lists every finding and, when you critique the same page again, says which earlier findings are fixed. In live mode, Apply hands the variant you picked to the agent you are chatting with. `/impeccable foundations` also checks your npm dependencies and your deployed site's HTTPS, security headers, email DNS records and `security.txt`, at most once a day. On Windows the launcher no longer runs programs from the current folder, and on every platform it skips an engine in `~/.impeccable/bin` whose version differs from the skill's
+- The bundled `tmux` skill now opens tmux sessions only for interactive terminal work, and says that `wait-for-text.sh` reads panes on the default tmux server; for a custom socket, capture the pane with `tmux -S <socket-path>`
+- The bundled `tdd` skill now applies its test gate when you change a test as well as when you add one, and tests through the caller when a helper's test would still pass with that caller broken. Test audits no longer aim to shrink production code, only to remove low-value tests
+
 ## [0.10.27] - 2026-12-02
 
 ### Fixed

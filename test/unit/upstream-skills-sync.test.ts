@@ -114,7 +114,8 @@ const agentDesktopSkillBodySha256 = "3c826e409386568a8d0ff2df4543db2bc9018c6bfb0
 const agentDesktopUpstreamSkillBodySha256 = "b609eee11bdc31680ff90909edcbabda55dcaf65a5b1e339c3e9e94177a3842a";
 
 // pbakaus/impeccable authoritative `.pi/skills/impeccable` distribution:
-// skill-v4.12.1 at defb6fd273 / commit 4192acd317acc338a5e2a931eec6ba483af81698 (engine 0.1.33)
+// skill-v4.13.1 at e5ef4aaf7a / commit 1fa36c1d1b478d7bb3bc8ec51c9a5e94ce2e7b61 (engine 0.1.35)
+// prior skill-v4.12.1 at defb6fd273 / commit 4192acd317acc338a5e2a931eec6ba483af81698 (engine 0.1.33)
 // prior skill-v4.12.0 at fa1bee0b9c / commit e8bb44356318379e054dc61c46b1340060945d4f (engine 0.1.32)
 // prior skill-v4.11.1 at 2a8a0ca09eaf4a23daab9e910a7db259b11163cb (engine 0.1.31)
 // prior skill-v4.1.1 `.agents` distribution at 5a149f3fdb1b5793f10567233b1dcab98fc305fd
@@ -212,7 +213,7 @@ const impeccableAdaptedPaths = new Set([
 	"scripts/live-browser-session.js",
 	"scripts/live-browser.js",
 ]);
-const IMPECCABLE_ENGINE_VERSION = "0.1.33";
+const IMPECCABLE_ENGINE_VERSION = "0.1.35";
 const IMPECCABLE_ENGINE_ASSETS = [
 	"impeccable-darwin-arm64",
 	"impeccable-darwin-x64",
@@ -424,7 +425,7 @@ describe("synced upstream skill trees", () => {
 			"scripts/live-browser-ignores.js",
 			"scripts/modern-screenshot.umd.js",
 		]);
-		assert.match(readFileSync(join(subagentSkills, "impeccable/SKILL.md"), "utf8"), /^version: 4\.12\.1\r?$/m);
+		assert.match(readFileSync(join(subagentSkills, "impeccable/SKILL.md"), "utf8"), /^version: 4\.13\.1\r?$/m);
 		assert.equal(
 			readFileSync(join(subagentSkills, "impeccable/scripts/VERSION"), "utf8").trim(),
 			IMPECCABLE_ENGINE_VERSION,
@@ -459,7 +460,7 @@ describe("synced upstream skill trees", () => {
 		]);
 	});
 
-	test("ships the exact Impeccable 4.12.1 tree with the pi distribution's launcher paths and modes", () => {
+	test("ships the exact Impeccable 4.13.1 tree with the pi distribution's launcher paths and modes", () => {
 		const skillRoot = join(subagentSkills, "impeccable");
 		assert.deepEqual(collectFiles(skillRoot, [], skillRoot).sort(), [...impeccableTree]);
 		// The `.pi` distribution names the launcher by its pi-native skill path and
@@ -470,8 +471,8 @@ describe("synced upstream skill trees", () => {
 		for (const [key, value] of [
 			["github-repo", "https://github.com/pbakaus/impeccable"],
 			["github-path", ".pi/skills/impeccable"],
-			["github-ref", "refs/tags/skill-v4.12.1"],
-			["github-tree-sha", "7e4cf3f4074ecb1d42bcf54be3eff408b62bfed3"],
+			["github-ref", "refs/tags/skill-v4.13.1"],
+			["github-tree-sha", "958be6364b254a37133141e3ea46f2e422a18aef"],
 		] as const) {
 			assert.ok(frontmatter.split("\n").includes(`    ${key}: ${value}`));
 		}
@@ -483,8 +484,8 @@ describe("synced upstream skill trees", () => {
 		// Hash the sorted path and normalized content digest of each file. The
 		// unadapted snapshot comes directly from the tagged upstream tree.
 		for (const [adapted, expected] of [
-			[false, "98301e75c6fb0597336591aad27db50af9ea310cb6331602f924b0ebbe61ec02"],
-			[true, "23c4823241735a0965d69ca37593fab3ba904e89228e9125fcbd694359138b02"],
+			[false, "1ca742821ba6b008676089d553fd49dcd428c8b0e019f62405399b3a14dc119c"],
+			[true, "e471abdb81784a71dfa4fc0ff512c2dc11db892ec5fa7b38066618e26e82b251"],
 		] as const) {
 			const manifest = impeccableTree
 				.filter((path) => impeccableAdaptedPaths.has(path) === adapted)
@@ -657,7 +658,8 @@ describe("synced upstream skill trees", () => {
 		] as const) {
 			assert.ok(frontmatter.split("\n").includes(`    ${key}: ${value}`), key);
 		}
-		// test-audit.md is adapted from OpenClaw's test-audit skill, so both copyright notices ship.
+		// test-audit.md is adapted from OpenClaw's test-audit skill, so both copyright notices ship. The adaptation was last
+		// reviewed against openclaw/openclaw `.agents/skills/test-audit` at 1d823ecb640480569c085fbe4706d194f4bd2001.
 		const license = canonicalText(readFileSync(join(skillRoot, "LICENSE.txt")));
 		assert.match(license, /^Copyright \(c\) 2026 Matt Pocock$/mu);
 		assert.match(license, /^Copyright \(c\) 2026 OpenClaw Foundation$/mu);
@@ -675,7 +677,8 @@ describe("synced upstream skill trees", () => {
 	});
 
 	test("ships the pinned tmux helpers with the socket directory rename and the strict wait deadline", () => {
-		// main, not the latest calendar release: v2026.11.5's skills/tmux tree (dd5ddfca) lacks seven of the nine script fixes.
+		// main, not the latest calendar release: v2026.12.1's skills/tmux tree (65bac7c6) predates the interactive-session
+		// and default-server wording that main's ef913135 added to SKILL.md; the scripts are the same in both.
 		const skillRoot = join(subagentSkills, "tmux");
 		const skill = canonicalText(readFileSync(join(skillRoot, "SKILL.md")));
 		const { frontmatter } = splitFrontmatter(skill);
@@ -684,7 +687,7 @@ describe("synced upstream skill trees", () => {
 			["github-repo", "https://github.com/openclaw/openclaw"],
 			["github-path", "skills/tmux"],
 			["github-ref", "refs/heads/main"],
-			["github-tree-sha", "65bac7c67ae8d4acaf2d8cd2e7e3fc6e7ff90803"],
+			["github-tree-sha", "5e0f9052fbc40523c8fab5c828cffdbacde383e1"],
 		] as const) {
 			assert.ok(frontmatter.split("\n").includes(`    "${key}": "${value}",`), key);
 		}

@@ -7,11 +7,11 @@ One value bar applies to every test: it must protect observable behavior, a cred
 
 ## Authoring gate
 
-Answer all four questions before adding a test. If one has no answer, do not add the test yet.
+Answer all four questions before adding or changing a test. If one has no answer, do not add the test yet.
 
 1. **What does it protect?** Name the observable behavior, invariant, or independent contract.
 2. **What regression makes it fail?** Describe a credible code change that would break it.
-3. **Why doesn't existing coverage catch that?** Each contract should have one primary test at the strongest boundary. A second layer needs its own risk, such as a transport or lifecycle failure the primary test cannot reach. Prefer adding a row to a table-driven test or reusing a shared fixture over writing a near-duplicate.
+3. **Why doesn't existing coverage catch that?** Each contract should have one primary test at the strongest boundary. A second layer needs its own risk, such as a transport or lifecycle failure the primary test cannot reach. If a helper's test still passes with its caller broken, test through the caller. Prefer adding a row to a table-driven test or reusing a shared fixture over writing a near-duplicate.
 4. **Does it need a production seam nothing else uses?** An export, flag, wrapper, or injection hook that exists only for the test is a sign the test sits at the wrong boundary. Move the test to the real boundary instead.
 
 Then check it against the [junk patterns](#junk-patterns). A match fails the gate unless the [retention bar](#retention-bar) names the contract the test independently guards.
@@ -79,7 +79,7 @@ A candidate is ready for removal only when every field is filled in:
 
 Choose one batch that belongs to a single owner. Delete obsolete test-only exports, globals, wrappers, and dead production paths rather than keeping aliases. Move retained regressions to the boundary that owns them. Merge repeated assertions into one table-driven contract.
 
-Aim for less production code, not a higher deletion count. Do not write replacement tests that restate the same implementation, and do not turn uncertain candidates into cleanup to inflate the numbers.
+Never chase a deletion count. Do not write replacement tests that restate the same implementation, and do not turn uncertain candidates into cleanup to inflate the numbers.
 
 ### 5. Validate
 

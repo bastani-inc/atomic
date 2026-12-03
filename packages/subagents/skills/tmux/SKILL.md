@@ -7,7 +7,7 @@ metadata:
     "github-repo": "https://github.com/openclaw/openclaw",
     "github-path": "skills/tmux",
     "github-ref": "refs/heads/main",
-    "github-tree-sha": "65bac7c67ae8d4acaf2d8cd2e7e3fc6e7ff90803",
+    "github-tree-sha": "5e0f9052fbc40523c8fab5c828cffdbacde383e1",
     "atomic":
       {
         "os": ["darwin", "linux", "windows"],
@@ -143,7 +143,9 @@ tmux send-keys -t shared:0.0 Escape
 
 Use `-l --` for arbitrary text. Split text and Enter to avoid paste/newline surprises.
 
-## Sessions
+## Interactive sessions
+
+Create a session only for an interactive terminal workflow, not a non-interactive background command.
 
 ```bash
 tmux new-session -d -s worker
@@ -216,7 +218,7 @@ If a tmux-compatible implementation does not support a specific format variable 
 ## Helpers
 
 - `scripts/find-sessions.sh`: discover sessions.
-- `scripts/wait-for-text.sh`: wait for a match observed before `-T` seconds elapse. A late capture is a timeout, even if it contains the text. `-T 0` times out without inspecting the pane.
+- `scripts/wait-for-text.sh`: wait for a match observed before `-T` seconds elapse, in a pane on the default tmux server. For a custom socket, use `tmux -S <socket-path> capture-pane` on that server. A late capture is a timeout, even if it contains the text. `-T 0` times out without inspecting the pane.
 
 The wait helper needs `sleep` with fractional seconds and a monotonic clock (`/proc/uptime`, or Perl with `Time::HiRes` on systems without it). If the system cannot start or run `sleep` on time, the helper can return late; it still rejects matches observed after the deadline.
 
