@@ -8,6 +8,7 @@ import { afterEach, test } from "vitest";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
 import { SettingsManager } from "../../packages/coding-agent/src/core/settings-manager.js";
 import { MemorySessionStore } from "../../packages/coding-agent/src/core/storage/session/memory-session-store.js";
+import { hasProjectTrustInputsAsync } from "../../packages/coding-agent/src/core/trust-manager.js";
 import { closeServers, listen } from "../../packages/coding-agent/test/mcp-client/helpers.js";
 import type { AgentConfig } from "../../packages/subagents/src/agents/agent-types.js";
 import { runSingleInProcess } from "../../packages/subagents/src/runs/foreground/inprocess-run-sync.js";
@@ -23,6 +24,7 @@ import {
 	type ChildFolderTrust,
 	childFolderSettings,
 	childKeepsParentTrust,
+	hasTrustInputsBelow,
 } from "../../packages/subagents/src/runs/inprocess/child-project-trust.js";
 import { clearSubagentControls } from "../../packages/subagents/src/runs/inprocess/control-registry.js";
 import type { RunSyncOptions, SingleResult } from "../../packages/subagents/src/shared/types.js";
@@ -491,6 +493,50 @@ test("a child's folder settings follow the folder it works in, across links, loo
 		}
 	}
 	assert.equal(untrustedParent.isProjectTrusted(), false, "an untrusted parent's child gets the untrusted settings");
+});
+
+test("a folder below one with no trust inputs has trust inputs exactly when a session started in it would (#7003)", async () => {
+	const layouts: ReadonlyArray<readonly [name: string, paths: readonly string[], expected: boolean]> = [
+		["nothing", [], false],
+		["extensions in the folder's own config dir", ["a/b/.atomic/extensions/"], true],
+		["settings in the nearest config dir above it", ["a/.atomic/settings.json"], true],
+		["only extensions in the nearest config dir above it", ["a/.atomic/extensions/"], false],
+		["a context file above it", ["a/AGENTS.md"], true],
+		["a context file in it", ["a/b/CLAUDE.md"], true],
+		["project skills above it", ["a/.agents/skills/"], true],
+		["a legacy agents dir above it", ["a/.agents/"], true],
+		["inert state in its config dir", ["a/b/.atomic/todos/"], false],
+		["the home folder's own skills, with home above it", ["a/.agents/skills/", "home:a"], false],
+	];
+	const previousHome = process.env.HOME;
+	const previousUserProfile = process.env.USERPROFILE;
+	const restoreHome = () => {
+		if (previousHome === undefined) delete process.env.HOME;
+		else process.env.HOME = previousHome;
+		if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+		else process.env.USERPROFILE = previousUserProfile;
+	};
+	cleanups.push(restoreHome);
+	for (const [name, paths, expected] of layouts) {
+		const root = tempRoot();
+		const cwd = join(root, "a", "b");
+		mkdirSync(cwd, { recursive: true });
+		restoreHome();
+		const home = paths.find((path) => path.startsWith("home:"));
+		if (home) {
+			process.env.HOME = join(root, home.slice("home:".length));
+			process.env.USERPROFILE = process.env.HOME;
+		}
+		for (const path of paths.filter((entry) => !entry.startsWith("home:"))) {
+			if (path.endsWith("/")) mkdirSync(join(root, path), { recursive: true });
+			else {
+				mkdirSync(join(root, path, ".."), { recursive: true });
+				writeFileSync(join(root, path), "{}\n");
+			}
+		}
+		assert.equal(await hasTrustInputsBelow(root, cwd), expected, name);
+		assert.equal(await hasProjectTrustInputsAsync(cwd), expected, `a session there agrees: ${name}`);
+	}
 });
 
 test("a restored child in a worktree is judged by the folder its worktree was made from, and one in a plain folder by its own (#7003)", async () => {

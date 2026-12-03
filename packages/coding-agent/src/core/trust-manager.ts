@@ -9,7 +9,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import lockfile from "proper-lockfile";
@@ -55,7 +55,6 @@ export const TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES = [
 	"SYSTEM.md",
 	"APPEND_SYSTEM.md",
 ] as const;
-const CONTEXT_FILE_NAMES = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"] as const;
 
 function normalizeCwd(cwd: string): string {
 	return canonicalizePath(resolvePath(cwd));
@@ -475,9 +474,10 @@ export function hasProjectTrustInputs(cwd: string): boolean {
 		return true;
 	}
 	const userGlobalSkillsDir = canonicalizePath(resolvePath(join(getHomeDir(), ".agents", "skills")));
+	const contextFileNames = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"];
 
 	while (true) {
-		for (const contextFileName of CONTEXT_FILE_NAMES) {
+		for (const contextFileName of contextFileNames) {
 			if (existsSync(join(currentDir, contextFileName))) {
 				return true;
 			}
@@ -540,13 +540,14 @@ export async function hasProjectTrustInputsAsync(cwd: string): Promise<boolean> 
 		canonicalizePathAsync(resolvePath(join(getHomeDir(), ".agents", "skills"))),
 	]);
 	const ancestors = collectAncestorDirs(canonicalCwd);
+	const contextFileNames = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"];
 
 	const [hasConfigResources, hasRootAgentResources, ancestorContextAndSkills] = await Promise.all([
 		hasTrustRequiringConfigResourcesCanonicalAsync(canonicalCwd),
 		hasNearestProjectRootAgentResourcesCanonicalAsync(ancestors, homeDir),
 		Promise.all(
 			ancestors.map(async (dir) => {
-				const contextChecks = CONTEXT_FILE_NAMES.map((name) => pathExists(join(dir, name)));
+				const contextChecks = contextFileNames.map((name) => pathExists(join(dir, name)));
 				const rawSkillsDir = join(dir, ".agents", "skills");
 				const skillsCheck = (async () => {
 					const skillsDir = await canonicalizePathAsync(resolvePath(rawSkillsDir));
@@ -558,32 +559,6 @@ export async function hasProjectTrustInputsAsync(cwd: string): Promise<boolean> 
 		),
 	]);
 	return hasConfigResources || hasRootAgentResources || ancestorContextAndSkills.some(Boolean);
-}
-
-export async function hasProjectTrustInputsBelowAsync(realRoot: string, realCwd: string): Promise<boolean> {
-	const below: string[] = [];
-	for (let dir = realCwd; !pathsEqual(dir, realRoot) && dirname(dir) !== dir; dir = dirname(dir)) below.push(dir);
-	const realOrSelf = (path: string) => realpath(path).catch(() => path);
-	const [homeDir, userGlobalSkillsDir] = await Promise.all([
-		realOrSelf(resolvePath(getHomeDir())),
-		realOrSelf(resolvePath(join(getHomeDir(), ".agents", "skills"))),
-	]);
-	const [hasConfigResources, hasRootAgentResources, contextAndSkills] = await Promise.all([
-		hasTrustRequiringConfigResourcesCanonicalAsync(realCwd),
-		hasNearestProjectRootAgentResourcesCanonicalAsync(below, homeDir),
-		Promise.all(
-			below.map(async (dir) => {
-				const skillsDir = join(dir, ".agents", "skills");
-				const [hasContextFile, hasSkillsDir] = await Promise.all([
-					Promise.all(CONTEXT_FILE_NAMES.map((name) => pathExists(join(dir, name)))),
-					pathExists(skillsDir),
-				]);
-				if (hasContextFile.some(Boolean)) return true;
-				return hasSkillsDir && !pathsEqual(await realOrSelf(skillsDir), userGlobalSkillsDir);
-			}),
-		),
-	]);
-	return hasConfigResources || hasRootAgentResources || contextAndSkills.some(Boolean);
 }
 
 async function hasTrustRequiringConfigResourcesCanonicalAsync(projectCwd: string): Promise<boolean> {
@@ -680,10 +655,6 @@ export class ProjectTrustStore {
 
 	async getEntryAsync(cwd: string): Promise<ProjectTrustStoreEntry | null> {
 		return findNearestTrustEntryAsync(await readTrustFileForReadAsync(this.trustPath), cwd);
-	}
-
-	async getEntryForRealPathAsync(realPath: string): Promise<ProjectTrustStoreEntry | null> {
-		return findNearestTrustEntryFrom(await readTrustFileForReadAsync(this.trustPath), realPath);
 	}
 
 	set(cwd: string, decision: ProjectTrustDecision): void {
