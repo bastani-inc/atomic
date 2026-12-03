@@ -11,8 +11,24 @@ const POWERSHELL_HINT =
 const FOREGROUND = { kind: "foreground", budgetMs: 20_000 } as const;
 const posix = process.platform !== "win32";
 const windows = process.platform === "win32";
-const START_SLEEP =
-	"sleep 30 </dev/null >/dev/null 2>&1 & p=$!; until [ \"$( (cat /proc/$p/comm || ps -o ucomm= -p $p) 2>/dev/null | tr -d ' ')\" = sleep ]; do sleep 0.01; done";
+const START_LIMIT_MS = 10_000;
+const START_POLL_MS = 50;
+
+/**
+ * Shell that polls until `started` holds for the background job `$p`, and ends the call with a message naming `program`
+ * once {@link START_LIMIT_MS} has passed. `&` returns before the job runs its program, so a call that ended at once could
+ * leave only the shell it forked for the note to name.
+ */
+function untilStarted(started: string, program: string): string {
+	return `SECONDS=0; until ${started}; do if [ $SECONDS -gt ${START_LIMIT_MS / 1000} ]; then echo "${program} did not start within ${START_LIMIT_MS / 1000} s"; exit 1; fi; sleep ${START_POLL_MS / 1000}; done`;
+}
+
+const START_SLEEP = `sleep 30 </dev/null >/dev/null 2>&1 & p=$!; ${untilStarted("[ \"$( (cat /proc/$p/comm || ps -o ucomm= -p $p) 2>/dev/null | tr -d ' ')\" = sleep ]", "sleep")}`;
+/**
+ * Git Bash's job is a forked bash.exe until msys's exec starts ping.exe and keeps that bash.exe waiting on it. The exec
+ * then sets /proc/$p/winpid to ping.exe's PID and /proc/$p/exename to its path without ".exe".
+ */
+const START_PING = `ping -n 30 127.0.0.1 >/dev/null 2>&1 & p=$!; shopt -s nocasematch; ${untilStarted("[[ $(cat /proc/$p/exename 2>/dev/null) == */ping ]]", "ping")}`;
 
 let owner: AgentTaskHost;
 
@@ -162,10 +178,11 @@ test.runIf(windows)(
 	"bash on Windows names a process left running in the call's job, with the msys bash.exe that waits on it, and ends them",
 	async () => {
 		const result = await bash().execute("call", {
-			command: 'ping -n 30 127.0.0.1 >/dev/null 2>&1 & echo "pid $(cat /proc/$!/winpid)"',
+			command: `${START_PING}; echo "pid $(cat /proc/$p/winpid)"`,
 			wait: FOREGROUND,
 		});
 		const text = textOf(result);
+		assert.equal(result.isError, undefined, text);
 		const note = /\n\nEnded (\d+) process(?:es)? this call started \(([^)]*)\)\. /u.exec(text);
 		assert.ok(note, text);
 		const names = note[2].split(", ").map((name) => name.toLowerCase());
