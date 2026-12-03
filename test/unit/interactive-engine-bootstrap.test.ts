@@ -235,7 +235,7 @@ test("a bootstrap record is read only from a host's private bootstrap directory,
 		const linkedFile = mkdtempSync(join(tmpdir(), "atomic-engine-bootstrap-"));
 		symlinkSync(refused[0]!, join(linkedFile, "bootstrap.json"));
 		refused.push(join(linkedFile, "bootstrap.json"));
-		const linkedDirectory = `${mkdtempSync(join(tmpdir(), "atomic-engine-bootstrap-"))}-link`;
+		const linkedDirectory = `${linkedFile}-link`;
 		symlinkSync(join(outside, "atomic-engine-bootstrap-nested"), linkedDirectory);
 		refused.push(join(linkedDirectory, "bootstrap.json"));
 	}
