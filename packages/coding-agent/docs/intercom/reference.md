@@ -67,6 +67,7 @@ With [multi-node routing](/intercom/operations#running-intercom-across-machines)
 - A session whose broker crashed reclaims its ID immediately on the same machine, or on another machine after the crashed broker's 30-second lease expires (until then it receives a fresh ID and automatically rebinds once the lease lapses).
 - Messages addressed to either the reclaimed ID or the temporary fresh ID reach the session, and replies keep the ID the asker used.
 - If a paused or disconnected broker reconnects after another host already reclaimed the session's ID, the stale registration disconnects and reconnects with a fresh ID.
+- A broker whose multi-node routing is not on yet, because it has just started (for example after `atomic intercom restart`) or cannot reach the shared database, gives a returning session the ID it asks for without checking shared storage. Once routing is on, it checks the ID: if shared storage binds it to another Atomic session, the registration disconnects and reconnects with a fresh ID. Until that check, messages that sessions on the same broker send to the ID reach the session that registered under it, while replies and failed-ask messages for the other session's asks still reach only that session. Atomic sessions only ask for IDs they registered under before, so this happens only with a client that asks for another session's ID.
 
 #### Sending to several sessions at once
 
