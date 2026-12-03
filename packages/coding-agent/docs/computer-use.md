@@ -103,13 +103,14 @@ agent-desktop wait --element @s8f3k2p9:e5 --predicate value --value "Done" --tim
 agent-desktop get @s8f3k2p9:e5 --property value
 ```
 
-Keep five operational rules in mind:
+Keep six operational rules in mind:
 
 - **Retry only when safe.** Action responses report delivery status (`disposition.retry` on `data` or `error`). Retry automatically only when `retry` is `"safe"` (or on a `TIMEOUT` where element identity could not be resolved, meaning nothing was sent). Otherwise inspect live state (`get`, `is`, a fresh snapshot, or `details.post_state`) before acting again so you do not submit or toggle twice. If `details.retryable` is `false`, waiting will not resolve the error.
 - **Refresh stale refs.** Refs belong to one snapshot. Drilling with `--root` replaces old refs inside that subtree (returning `STALE_REF` if reused) while keeping refs outside it valid. On `STALE_REF` or `SNAPSHOT_NOT_FOUND`, take a fresh snapshot.
 - **Repeated twin controls on Windows and Linux.** On macOS, identical twin buttons (such as Delete buttons in a list) each keep a distinct ref. On Windows and Linux, a ref only resolves when it is unique in the window or inside its nearest unique ancestor (such as a table cell inside its row). Identical twins that no unique ancestor separates return `AMBIGUOUS_TARGET`; choose a distinct control, or with approval for physical input use `--headed mouse-click --xy X,Y` (which takes focus and is refused on Linux Wayland). If a snapshot was incomplete, retake it with a larger `--timeout-ms`.
 - **Headless first and overlays.** Ref actions use semantic accessibility APIs without stealing focus, cursor, or clipboard. Use `--headed` only when physical input (double-click, hover, drag) is needed and approved—never as a fallback for a failed headless call. Destructive shortcuts (quit, lock) require `--force`. When an action opens a menu, sheet, or alert, snapshot that overlay directly without `--skeleton`.
 - **Sessions, PowerShell, and Electron CDP.** Isolate concurrent runs with `agent-desktop session start --name run-1` and `--session` (or `AGENT_DESKTOP_SESSION`), ending only your own session. In PowerShell, quote every ref (`'@s8f3k2p9:e12'`) so `@` does not trigger splatting. To inspect web content inside a freshly launched Chromium or Electron app, run `agent-desktop launch "App" --cdp` and connect with `agent-browser connect <port>`—then close the app when finished, since any local process under your user can access an open CDP port.
+- **Keep an app open across tool calls.** On Windows, and for `agent-desktop` apps on Linux, an app or browser that a `bash` or `powershell` call opens ends when that call finishes, so the next call finds it gone. Open it in a background call that stays open, such as `agent-desktop launch notepad; sleep infinity` in `bash` or `agent-desktop launch notepad; Start-Sleep -Seconds 86400` in `powershell`, each with `wait: { kind: "background" }`. Drive it from later calls, and stop that task with `kill` when you are done, which also closes the app.
 
 ### macOS VM sandboxes
 

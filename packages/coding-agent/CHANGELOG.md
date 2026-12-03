@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The system prompt now tells agents that an app or browser a `bash` or `powershell` call opens ends when that call finishes on Windows, as do `agent-desktop` apps on Linux, and that to use one across calls they should open it in a background call that stays open, drive it from later calls, and stop that task with `kill`. The [Computer use](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/docs/computer-use.md), Windows and background task guides explain the same pattern.
+
 ## [0.10.27] - 2026-12-02
 
 Atomic keeps log output out of the chat, finds its storage without freezing or searching large directories, resumes faster, keeps MCP tools active, and makes invalid tool calls name every problem.

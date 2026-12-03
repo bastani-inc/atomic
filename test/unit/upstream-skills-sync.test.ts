@@ -100,17 +100,18 @@ const liteparseCanonicalSearchSha256 = "72d960a0600ebcef1252c558159c5fa6b9e7ee23
 // `agent-desktop skills get desktop`; the platform guides stay CLI-served through
 // `agent-desktop skills get platform`. v1.4.0 dropped the core guide's
 // `commands-*` and `workflows` references. Its frontmatter is Atomic-owned and its
-// body carries one documented adaptation: the "Install and permissions" section
-// before "First run". Removing that section must reproduce upstream's body
-// byte-for-byte, so a future sync reapplies it instead of losing it, and no
-// undocumented drift can hide.
+// body carries two documented adaptations: the "Install and permissions" section
+// before "First run", and the paragraph after the fast path that keeps an app open
+// across tool calls. Removing both must reproduce upstream's body byte-for-byte,
+// so a future sync reapplies them instead of losing them, and no undocumented
+// drift can hide.
 const agentDesktopUpstream = {
 	repo: "https://github.com/vercel-labs/agent-desktop",
 	path: "skills/agent-desktop",
 	ref: "refs/tags/v1.4.0",
 	treeSha: "b509439767dfc7cb042a658b69bb21147bc3cfcc",
 } as const;
-const agentDesktopSkillBodySha256 = "3c826e409386568a8d0ff2df4543db2bc9018c6bfb08879b6581ae7d91e9d549";
+const agentDesktopSkillBodySha256 = "206a564556c831f456c0bfa36b617f02f770d549642f18a25b6590baefede063";
 const agentDesktopUpstreamSkillBodySha256 = "b609eee11bdc31680ff90909edcbabda55dcaf65a5b1e339c3e9e94177a3842a";
 
 // pbakaus/impeccable authoritative `.pi/skills/impeccable` distribution:
@@ -239,6 +240,20 @@ function splitFrontmatter(contents: string): { frontmatter: string; body: string
 	const match = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/u.exec(contents);
 	assert.ok(match, "SKILL.md must open with a YAML frontmatter block");
 	return { frontmatter: match[1], body: match[2] };
+}
+
+function assertAcrossCallsPattern(section: string, opener: string): void {
+	assert.ok(
+		section.includes(`bash:       { "command": "${opener}; sleep infinity", "wait": { "kind": "background" } }`),
+		`lost the bash pattern that keeps ${opener} open across tool calls`,
+	);
+	assert.ok(
+		section.includes(
+			`powershell: { "command": "${opener}; Start-Sleep -Seconds 86400", "wait": { "kind": "background" } }`,
+		),
+		`lost the PowerShell pattern that keeps ${opener} open across tool calls`,
+	);
+	assert.match(section, /stop that task with `kill`/u);
 }
 
 function trackedModes(path: string): string[] {
@@ -528,13 +543,26 @@ describe("synced upstream skill trees", () => {
 
 	test("pins the agent-browser v0.45.0 discovery stub and provenance", () => {
 		// vercel-labs/agent-browser v0.45.0 at f0a98351ec920bd826b22c98dacf8414f04b9832
-		// ships the same stub as v0.44.0; update the release pin without changing the body.
+		// ships the same stub as v0.44.0. Atomic adds one section that keeps the browser open
+		// across tool calls; removing it must reproduce the stub byte-for-byte.
 		const skillRoot = join(subagentSkills, "agent-browser");
 		assert.deepEqual(collectFiles(skillRoot, [], skillRoot), ["SKILL.md"]);
 		const { frontmatter, body } = splitFrontmatter(canonicalText(readFileSync(join(skillRoot, "SKILL.md"))));
 		assert.equal(
 			sha256(body.replace(/^\n/u, "")),
+			"b1ad8ccf542c5c26d9e2e0ec5bd00000b8f2bb8141a72791edaf7020be4dc415",
+			"agent-browser SKILL.md body drifted",
+		);
+		const start = body.indexOf("## Keep the browser open across tool calls\n");
+		const end = body.indexOf("## Specialized skills\n");
+		assert.ok(start >= 0 && end > start, "lost Atomic's agent-browser across-calls section");
+		const adaptation = body.slice(start, end);
+		assertAcrossCallsPattern(adaptation, "agent-browser open <url>");
+		assert.match(adaptation, /On Linux and macOS the daemon already survives between calls/u);
+		assert.equal(
+			sha256((body.slice(0, start) + body.slice(end)).replace(/^\n/u, "")),
 			"d95dc29148b9a1bc6490fe34b8b38e5d4f37af776e63902554cb07133fdc1145",
+			"agent-browser SKILL.md body diverges from upstream beyond the documented adaptation",
 		);
 		assert.match(frontmatter, /^name: agent-browser$/mu);
 		assert.match(frontmatter, /^hidden: true$/mu);
@@ -773,7 +801,7 @@ describe("synced upstream skill trees", () => {
 		assert.doesNotMatch(readFileSync(join(liteparseSkill, "SKILL.md"), "utf8"), /effective-liteparse/u);
 	});
 
-	test("pins the agent-desktop v1.4.0 core guide with only its documented adaptation", () => {
+	test("pins the agent-desktop v1.4.0 core guide with only its documented adaptations", () => {
 		assert.deepEqual(collectFiles(agentDesktopSkill, [], agentDesktopSkill), ["SKILL.md"]);
 		const { frontmatter, body } = splitFrontmatter(canonicalText(readFileSync(join(agentDesktopSkill, "SKILL.md"))));
 		assert.equal(sha256(body), agentDesktopSkillBodySha256, "agent-desktop SKILL.md body drifted");
@@ -786,10 +814,19 @@ describe("synced upstream skill trees", () => {
 		assert.match(adaptation, /ask before running `agent-desktop permissions --guide`/u);
 		assert.match(adaptation, /do not run `npx skills add`/u);
 		assert.match(adaptation, /`agent-desktop sandbox create` only when the user explicitly asks/u);
+		const acrossCallsStart = body.indexOf("In Atomic, an app that a bash or PowerShell call launches");
+		const acrossCallsEnd = body.indexOf("If an action reports `data.surfaces`");
+		assert.ok(
+			acrossCallsStart > end && acrossCallsEnd > acrossCallsStart,
+			"lost Atomic's agent-desktop across-calls paragraph",
+		);
+		const acrossCalls = body.slice(acrossCallsStart, acrossCallsEnd);
+		assertAcrossCallsPattern(acrossCalls, "agent-desktop launch <program>");
+		assert.match(acrossCalls, /Apps that `launch` opens on macOS survive/u);
 		assert.equal(
-			sha256(body.slice(0, start) + body.slice(end)),
+			sha256(body.slice(0, start) + body.slice(end, acrossCallsStart) + body.slice(acrossCallsEnd)),
 			agentDesktopUpstreamSkillBodySha256,
-			"agent-desktop SKILL.md body diverges from upstream beyond the documented adaptation",
+			"agent-desktop SKILL.md body diverges from upstream beyond the documented adaptations",
 		);
 		assert.match(body, /agent-desktop skills get platform/u);
 		// The core guide's references were retired in v1.4.0; the adaptation must not send agents to them.

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The bundled `agent-desktop` and `agent-browser` skills now show how to keep an app or browser open across tool calls. On Windows, and for `agent-desktop` apps on Linux, an app that a `bash` or `powershell` call opens ends when that call finishes, so agents start it in a background call that stays open (`agent-desktop launch <program>; sleep infinity`, or `Start-Sleep -Seconds 86400` in PowerShell), drive it from later calls, and stop that task with `kill`. The `agent-browser` skill says this is needed on Windows only, since its daemon already survives between calls on Linux and macOS.
+
 ## [0.10.27] - 2026-12-02
 
 ### Fixed
