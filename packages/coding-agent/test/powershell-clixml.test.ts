@@ -144,6 +144,15 @@ test("keeps a document it cannot decode as it arrived, with its marker (#7007)",
 	}
 });
 
+test("shows stdout at once when it lands inside a document body (#7007)", () => {
+	const decoder = createPowerShellClixmlDecoder();
+	const piece = `${OBJS}<S S="warning">warning 79 xxx`;
+	const shown = ["#< CLIXML\r\nout 78\r\n", piece, "out 79\r\n", "out 80\r\n"].map((chunk) =>
+		decoder.push(Buffer.from(chunk)).toString("utf8"),
+	);
+	assert.deepEqual(shown, ["out 78\r\n", "", `#< CLIXML\r\n${piece}out 79\r\n`, "out 80\r\n"]);
+});
+
 test("emits a document over 1 MiB as it arrived (#7007)", () => {
 	const raw = Buffer.from(`#< CLIXML\r\n${OBJS}<S S="warning">${"x".repeat(MIB)}</S></Objs>`, "utf8");
 	assert.ok(decode([raw]) === raw.toString("utf8"));

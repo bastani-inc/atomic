@@ -10,6 +10,8 @@
 const MARKER = Buffer.from("#< CLIXML\r\n");
 const BODY_START = Buffer.from("<Objs ");
 const BODY_END = Buffer.from("</Objs>");
+const CR = 0x0d;
+const LF = 0x0a;
 /** The longest document body held while waiting for its end; a longer one passes through as it arrived. */
 const MAX_BODY_BYTES = 1024 * 1024;
 
@@ -67,11 +69,9 @@ function endOfObject(body: string, start: number): number | undefined {
 
 /**
  * The text the console host would have printed for a document body, or `undefined` when the body is not one this
- * decoder knows record for record. Raw line breaks mean stdout landed inside the body: PowerShell escapes every line
- * break it serializes.
+ * decoder knows record for record.
  */
 function decodeBody(body: string): string | undefined {
-	if (/[\r\n]/.test(body)) return undefined;
 	const open = OPEN_TAG.exec(body);
 	if (!open) return undefined;
 	let text = "";
@@ -131,16 +131,19 @@ export function createPowerShellClixmlDecoder(): PowerShellClixmlDecoder {
 			for (;;) {
 				if (state === "body") {
 					const end = pending.indexOf(BODY_END, searched);
+					const size = end < 0 ? pending.length : end + BODY_END.length;
+					const unread = pending.subarray(searched, end < 0 ? size : end);
+					if (unread.includes(LF) || unread.includes(CR) || size > MAX_BODY_BYTES) {
+						out.push(MARKER);
+						state = "text";
+						continue;
+					}
 					if (end < 0) {
 						searched = Math.max(0, pending.length - BODY_END.length + 1);
-						if (pending.length <= MAX_BODY_BYTES) break;
-						out.push(MARKER, pending);
-						pending = Buffer.alloc(0);
-						state = "text";
 						break;
 					}
-					const body = pending.subarray(0, end + BODY_END.length);
-					const decoded = body.length > MAX_BODY_BYTES ? undefined : decodeBody(body.toString("utf8"));
+					const body = pending.subarray(0, size);
+					const decoded = decodeBody(body.toString("utf8"));
 					out.push(...(decoded === undefined ? [MARKER, body] : [Buffer.from(decoded, "utf8")]));
 					pending = pending.subarray(body.length);
 					state = "text";
