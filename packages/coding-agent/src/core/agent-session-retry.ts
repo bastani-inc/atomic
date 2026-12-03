@@ -24,7 +24,12 @@ import {
 	normalizeModelFailureSignal,
 } from "./model-fallback-failures.ts";
 import { failedProviderAccount, providerAccount } from "./provider-account.ts";
-import { hasBlockingAccountLimit, providerCooldownMs, providerUnavailableMs } from "./provider-rate-limits.js";
+import {
+	hasBlockingAccountLimit,
+	providerCooldownMs,
+	providerKnownCooldownMs,
+	providerUnavailableMs,
+} from "./provider-rate-limits.js";
 import {
 	isLongStreamCut,
 	LONG_STREAM_CUT_ADVICE,
@@ -484,6 +489,8 @@ export async function _trySwitchToFallbackModel(this: AgentSession, message: Ass
 	const hasBlockedAccount = [...this._fallbackBlockedProviders].some(
 		(key) => key.startsWith("account:") || key.startsWith("quota:account:"),
 	);
+	let selected: { model: Model<Api>; level: ThinkingLevel } | undefined;
+	let probe: { model: Model<Api>; level: ThinkingLevel; skippedBefore: number } | undefined;
 	for (const rawCandidate of this._fallbackModels) {
 		const candidate = resolveFallbackModel.call(this, rawCandidate);
 		if (!candidate) {
@@ -535,69 +542,81 @@ export async function _trySwitchToFallbackModel(this: AgentSession, message: Ass
 		if (cooldownMs > 0) {
 			const capMs = retryCapMs();
 			if (capMs > 0 && cooldownMs > capMs) {
+				const knownMs = providerKnownCooldownMs(nextModel.provider, nextModel.id, now, account ?? null);
+				if (probe === undefined && knownMs <= capMs)
+					probe = { model: nextModel, level: nextLevel, skippedBefore: skipped.length };
 				noteSkipped(skipped, nextModel, "rate-limited");
 				continue;
 			}
 		}
+		selected = { model: nextModel, level: nextLevel };
+		break;
+	}
+	if (selected === undefined && probe !== undefined) {
+		skipped.length = probe.skippedBefore;
+		selected = probe;
+	}
+	if (selected === undefined) {
+		if (this._fallbackOriginModel !== undefined) {
+			this._fallbackRestoreError = message.errorMessage || "Model fallback exhausted";
+		}
+		return false;
+	}
+	const { model: nextModel, level: nextLevel } = selected;
 
-		// Do not create a fallback lifecycle until a candidate can actually be
-		// selected. An exhausted or unresolvable chain has no start to close.
+	// Do not create a fallback lifecycle until a candidate can actually be
+	// selected. An exhausted or unresolvable chain has no start to close.
 
-		// Keep the failed attempt in raw history while durably omitting it from model projection.
-		const createdRetryPromise = this._retryPromise === undefined;
-		ensureRetryPromise(this); // Unresolved overflow may reach fallback without a same-model retry.
-		try {
-			await this._omitTrailingAssistantAttempt();
-		} catch {
-			if (createdRetryPromise && retryIsCurrent(this, generation)) {
+	// Keep the failed attempt in raw history while durably omitting it from model projection.
+	const createdRetryPromise = this._retryPromise === undefined;
+	ensureRetryPromise(this); // Unresolved overflow may reach fallback without a same-model retry.
+	try {
+		await this._omitTrailingAssistantAttempt();
+	} catch {
+		if (createdRetryPromise && retryIsCurrent(this, generation)) {
+			this._resolveRetry();
+			notifyRetryDrainedIfIdle(this);
+		}
+		return false;
+	}
+	if (!retryIsCurrent(this, generation)) return true;
+	await selectFallback(
+		this,
+		fromModel,
+		currentThinkingLevel,
+		nextModel,
+		nextLevel,
+		message.errorMessage || "Retryable model error",
+		skipped,
+		generation,
+	);
+	const fallbackGeneration = this._fallbackOriginGeneration;
+	scheduleRetry(this, generation, () => {
+		void this.agent.continue().catch(async (error: unknown) => {
+			const finalError = error instanceof Error ? error.message : String(error);
+			if (this._fallbackOriginGeneration === fallbackGeneration) {
+				this._fallbackRestoreError = finalError;
+				try {
+					await this._settleFallbackModelScope();
+				} catch {
+					if (this._fallbackOriginGeneration === fallbackGeneration) {
+						finishFallbackModelScope.call(this, {
+							success: false,
+							from: modelLabel(this.agent.state.model ?? this.model),
+							finalError,
+						});
+					}
+				}
+			}
+			if (retryIsCurrent(this, generation)) {
+				this._retryAttempt = 0;
+				this._longStreamCutRetries = 0;
 				this._resolveRetry();
 				notifyRetryDrainedIfIdle(this);
 			}
-			return false;
-		}
-		if (!retryIsCurrent(this, generation)) return true;
-		await selectFallback(
-			this,
-			fromModel,
-			currentThinkingLevel,
-			nextModel,
-			nextLevel,
-			message.errorMessage || "Retryable model error",
-			skipped,
-			generation,
-		);
-		const fallbackGeneration = this._fallbackOriginGeneration;
-		scheduleRetry(this, generation, () => {
-			void this.agent.continue().catch(async (error: unknown) => {
-				const finalError = error instanceof Error ? error.message : String(error);
-				if (this._fallbackOriginGeneration === fallbackGeneration) {
-					this._fallbackRestoreError = finalError;
-					try {
-						await this._settleFallbackModelScope();
-					} catch {
-						if (this._fallbackOriginGeneration === fallbackGeneration) {
-							finishFallbackModelScope.call(this, {
-								success: false,
-								from: modelLabel(this.agent.state.model ?? this.model),
-								finalError,
-							});
-						}
-					}
-				}
-				if (retryIsCurrent(this, generation)) {
-					this._retryAttempt = 0;
-					this._longStreamCutRetries = 0;
-					this._resolveRetry();
-					notifyRetryDrainedIfIdle(this);
-				}
-			});
 		});
-		return true;
-	}
-	if (this._fallbackOriginModel !== undefined) {
-		this._fallbackRestoreError = message.errorMessage || "Model fallback exhausted";
-	}
-	return false;
+	});
+	return true;
 }
 
 export async function _selectModelWithCredentials(this: AgentSession): Promise<void> {
