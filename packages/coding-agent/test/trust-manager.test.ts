@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +10,8 @@ import {
 	getProjectTrustPathAsync,
 	hasProjectConfigDir,
 	hasProjectTrustInputs,
+	hasProjectTrustInputsAsync,
+	hasProjectTrustInputsBelowAsync,
 	hasTrustRequiringProjectResources,
 	ProjectTrustStore,
 	TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES,
@@ -140,6 +143,55 @@ describe("project trust input detection", () => {
 			} else {
 				process.env.USERPROFILE = previousUserProfile;
 			}
+		}
+	});
+});
+
+describe("project trust inputs below a folder", () => {
+	it("finds what a session in a folder below one with no trust inputs would check, without the folders above (#7003)", async () => {
+		const layouts: ReadonlyArray<readonly [name: string, paths: readonly string[], expected: boolean]> = [
+			["nothing", [], false],
+			["extensions in the folder's own config dir", ["a/b/.atomic/extensions/"], true],
+			["settings in the nearest config dir above it", ["a/.atomic/settings.json"], true],
+			["only extensions in the nearest config dir above it", ["a/.atomic/extensions/"], false],
+			["a context file above it", ["a/AGENTS.md"], true],
+			["a context file in it", ["a/b/CLAUDE.md"], true],
+			["project skills above it", ["a/.agents/skills/"], true],
+			["a legacy agents dir above it", ["a/.agents/"], true],
+			["inert state in its config dir", ["a/b/.atomic/todos/"], false],
+			["the home folder's own skills, with home above it", ["a/.agents/skills/", "home:a"], false],
+		];
+		const previousHome = process.env.HOME;
+		const previousUserProfile = process.env.USERPROFILE;
+		const restoreHome = () => {
+			if (previousHome === undefined) delete process.env.HOME;
+			else process.env.HOME = previousHome;
+			if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+			else process.env.USERPROFILE = previousUserProfile;
+		};
+		try {
+			for (const [name, paths, expected] of layouts) {
+				const root = realpathSync(createTempProject());
+				const cwd = join(root, "a", "b");
+				mkdirSync(cwd, { recursive: true });
+				restoreHome();
+				const home = paths.find((path) => path.startsWith("home:"));
+				if (home) {
+					process.env.HOME = join(root, home.slice("home:".length));
+					process.env.USERPROFILE = process.env.HOME;
+				}
+				for (const path of paths.filter((entry) => !entry.startsWith("home:"))) {
+					if (path.endsWith("/")) mkdirSync(join(root, path), { recursive: true });
+					else {
+						mkdirSync(join(root, path, ".."), { recursive: true });
+						writeFileSync(join(root, path), "{}\n");
+					}
+				}
+				assert.equal(await hasProjectTrustInputsBelowAsync(root, cwd), expected, name);
+				assert.equal(await hasProjectTrustInputsAsync(cwd), expected, `a session there agrees: ${name}`);
+			}
+		} finally {
+			restoreHome();
 		}
 	});
 });

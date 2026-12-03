@@ -456,7 +456,7 @@ async function launchSingleInProcess(
 		sessionManager: options.sessionManager,
 		...(options.sessionStore && !options.sessionManager ? { sessionStore: options.sessionStore } : {}),
 		parentCwd: runtimeCwd,
-		...(options.launchWorktree ? { launchWorktree: true } : {}),
+		...(options.worktreeSource === undefined ? {} : { worktreeSource: options.worktreeSource }),
 		...(options.resumeSession ? { resumeSession: true } : {}),
 		...(options.resumeFollowUps?.length ? { resumeFollowUps: options.resumeFollowUps } : {}),
 		...(options.resumeTaskLiteral ? { resumeTaskLiteral: true } : {}),

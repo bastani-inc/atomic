@@ -1231,6 +1231,7 @@ export {
 	getProjectTrustOptionsAsync,
 	hasProjectTrustInputs,
 	hasProjectTrustInputsAsync,
+	hasProjectTrustInputsBelowAsync,
 	hasTrustRequiringProjectResources,
 	hasTrustRequiringProjectResourcesAsync,
 	type ProjectTrustDecision,

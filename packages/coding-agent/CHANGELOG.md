@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- SDK: `hasProjectTrustInputsBelowAsync(root, cwd)` tells whether a folder below `root` adds project inputs that need trust, and `ProjectTrustStore.getEntryForRealPathAsync(path)` reads the saved trust decision for a path whose links are already resolved, both without resolving each parent folder one at a time ([#7003](https://github.com/bastani-inc/atomic/pull/7003))
+
 ## [0.10.27] - 2026-12-02
 
 Atomic keeps log output out of the chat, finds its storage without freezing or searching large directories, resumes faster, keeps MCP tools active, and makes invalid tool calls name every problem.

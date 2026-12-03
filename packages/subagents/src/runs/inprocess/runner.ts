@@ -209,7 +209,7 @@ export interface ChildSpec {
 	readonly sessionStore?: SessionStore;
 	/** The working directory of the session that launched the child, which its history URL is read from. */
 	readonly parentCwd?: string;
-	readonly launchWorktree?: true;
+	readonly worktreeSource?: string;
 	/** The child reopens its own interrupted session, so its unreconciled deliveries are recovered before the task. */
 	readonly resumeSession?: boolean;
 	/**
@@ -2746,7 +2746,7 @@ export class SubagentControlRuntime {
 					parentCwd: admitted.spec.parentCwd ?? admitted.policy.cwd,
 					cwd: admitted.policy.cwd,
 					agentDir,
-					launchWorktree: admitted.spec.launchWorktree === true,
+					worktreeSource: admitted.spec.worktreeSource,
 				});
 				// An explicit effort runs exactly on each model that supports it, the child's and every one its fallback
 				// chain can switch to, and at that model's default level on one that does not; never another level. The

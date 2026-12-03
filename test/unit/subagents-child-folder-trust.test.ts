@@ -101,10 +101,11 @@ async function trustFixture() {
 		child: Folder,
 		extra: Partial<RunSyncOptions> = {},
 		settingsManager: SettingsManager = parentSettings,
+		parentCwd: string = parent,
 	) => {
 		const base = env.options(runId);
 		const stop = new AbortController();
-		const run = runSingleInProcess(parent, worker, "block until stopped", {
+		const run = runSingleInProcess(parentCwd, worker, "block until stopped", {
 			...base,
 			cwd: child.path,
 			signal: stop.signal,
@@ -126,6 +127,7 @@ async function trustFixture() {
 	};
 	return {
 		env,
+		agentDir,
 		parent,
 		folder,
 		saveTrust,
@@ -153,7 +155,7 @@ test(
 		const trustedChild = await fixture.launch("sibling-trusted", trusted);
 		let results: SingleResult[];
 		try {
-			await until(() => fixture.mcpRequested(trusted), MCP_CONNECT_WAIT_MS);
+			await until(() => fixture.mcpRequested(trusted) && fixture.env.faux.state.callCount >= 2, MCP_CONNECT_WAIT_MS);
 		} finally {
 			results = await Promise.all([untrustedChild.stop(), trustedChild.stop()]);
 		}
@@ -178,7 +180,7 @@ test(
 		const insideChild = await fixture.launch("inside-parent", inside);
 		let results: SingleResult[];
 		try {
-			await until(() => fixture.mcpRequested(inside), MCP_CONNECT_WAIT_MS);
+			await until(() => fixture.mcpRequested(inside) && fixture.env.faux.state.callCount >= 2, MCP_CONNECT_WAIT_MS);
 		} finally {
 			results = await Promise.all([undecidedChild.stop(), insideChild.stop()]);
 		}
@@ -192,28 +194,82 @@ test(
 );
 
 test(
-	"a subagent in a worktree its launch made keeps the parent's project resources wherever the worktree is (#7003)",
+	"a subagent inside the parent's folder honors a subfolder saved as not trusted, and trust its parent has only for having nothing to gate does not flow down (#7003)",
 	async () => {
 		const fixture = await trustFixture();
-		const worktree = fixture.folder(join(fixture.env.root, "worktrees", "feature"), "worktree");
-		fixture.saveTrust({ [join(fixture.env.root, "worktrees")]: false });
-		fixture.env.faux.setResponses(blockCalls(1));
+		const vendored = fixture.folder(join(fixture.parent, "vendor", "third-party"), "vendored");
+		const src = join(fixture.env.root, "src");
+		const srcRepo = fixture.folder(join(src, "repo"), "src-repo");
+		const srcSaved = fixture.folder(join(src, "saved"), "src-saved");
+		fixture.saveTrust({ [vendored.path]: false, [srcSaved.path]: true });
+		fixture.env.faux.setResponses(blockCalls(3));
+		const srcSettings = SettingsManager.create(src, fixture.agentDir, { projectTrusted: true });
 
-		const child = await fixture.launch("launch-worktree", worktree, { launchWorktree: true });
-		let result: SingleResult;
+		const vendoredChild = await fixture.launch("vendored", vendored);
+		const srcRepoChild = await fixture.launch("src-repo", srcRepo, {}, srcSettings, src);
+		const srcSavedChild = await fixture.launch("src-saved", srcSaved, {}, srcSettings, src);
+		let results: SingleResult[];
 		try {
-			await until(() => fixture.mcpRequested(worktree), MCP_CONNECT_WAIT_MS);
+			await until(
+				() => fixture.mcpRequested(srcSaved) && fixture.env.faux.state.callCount >= 3,
+				MCP_CONNECT_WAIT_MS,
+			);
 		} finally {
-			result = await child.stop();
+			results = await Promise.all([vendoredChild.stop(), srcRepoChild.stop(), srcSavedChild.stop()]);
 		}
-		assert.equal(worktree.extensionLoaded(), true);
-		assert.equal(result.projectTrustWarning, undefined);
+		assert.equal(vendored.extensionLoaded(), false, "a subfolder saved as not trusted is not trusted");
+		assert.equal(fixture.mcpRequested(vendored), false);
+		assert.equal(srcRepo.extensionLoaded(), false, "a folder with nothing to gate passes no trust to its subfolders");
+		assert.equal(fixture.mcpRequested(srcRepo), false);
+		assert.equal(srcSaved.extensionLoaded(), true, "a subfolder saved as trusted is trusted");
+		assert.deepEqual(
+			results.map((result) => result.projectTrustWarning),
+			[
+				`${vendored.path} is not trusted, so its project resources were not loaded`,
+				`${srcRepo.path} is not trusted, so its project resources were not loaded`,
+				undefined,
+			],
+		);
 	},
 	LIVE_CHILD_TIMEOUT_MS,
 );
 
 test(
-	"a subagent of an untrusted parent stays untrusted in the parent's folder and in a worktree its launch made (#7003)",
+	"a subagent in a worktree runs with the trust of the folder the worktree was made from, wherever the worktree is (#7003)",
+	async () => {
+		const fixture = await trustFixture();
+		const fromParent = fixture.folder(join(fixture.env.root, "worktrees", "feature"), "worktree");
+		const foreignSource = join(fixture.env.root, "foreign");
+		mkdirSync(foreignSource);
+		const fromForeign = fixture.folder(join(fixture.env.root, "worktrees", "foreign"), "foreign-worktree");
+		fixture.saveTrust({ [join(fixture.env.root, "worktrees")]: false, [foreignSource]: false });
+		fixture.env.faux.setResponses(blockCalls(2));
+
+		const parentChild = await fixture.launch("parent-worktree", fromParent, { worktreeSource: fixture.parent });
+		const foreignChild = await fixture.launch("foreign-worktree", fromForeign, { worktreeSource: foreignSource });
+		let results: SingleResult[];
+		try {
+			await until(
+				() => fixture.mcpRequested(fromParent) && fixture.env.faux.state.callCount >= 2,
+				MCP_CONNECT_WAIT_MS,
+			);
+		} finally {
+			results = await Promise.all([parentChild.stop(), foreignChild.stop()]);
+		}
+		assert.equal(fromParent.extensionLoaded(), true, "a worktree of the parent's folder keeps its trust");
+		assert.equal(results[0]!.projectTrustWarning, undefined);
+		assert.equal(fromForeign.extensionLoaded(), false, "a worktree of a folder saved as not trusted is not trusted");
+		assert.equal(fixture.mcpRequested(fromForeign), false);
+		assert.equal(
+			results[1]!.projectTrustWarning,
+			`${fromForeign.path} is a worktree of ${foreignSource}, which is not trusted, so its project resources were not loaded`,
+		);
+	},
+	LIVE_CHILD_TIMEOUT_MS,
+);
+
+test(
+	"a subagent of an untrusted parent stays untrusted in the parent's folder and in a worktree made from it (#7003)",
 	async () => {
 		const fixture = await trustFixture();
 		const inside = fixture.folder(join(fixture.parent, "packages", "app"), "inside-untrusted");
@@ -227,7 +283,7 @@ test(
 		const results = await Promise.all([
 			fixture.launch("untrusted-inside", inside, {}, untrustedParent).then((child) => child.finished),
 			fixture
-				.launch("untrusted-worktree", worktree, { launchWorktree: true }, untrustedParent)
+				.launch("untrusted-worktree", worktree, { worktreeSource: fixture.parent }, untrustedParent)
 				.then((child) => child.finished),
 		]);
 
@@ -245,25 +301,21 @@ const DEFAULTS: readonly DefaultProjectTrust[] = ["ask", "always", "never"];
 
 function* trustCorpus(): Generator<ChildFolderTrust> {
 	for (const parentTrusted of [false, true])
-		for (const launchWorktree of [false, true])
-			for (const insideParent of [false, true])
-				for (const childEntry of [
-					null,
-					{ path: "/w", decision: true },
-					{ path: "/w", decision: false },
-					{ path: "/w/child", decision: true },
-					{ path: "/w/child", decision: false },
-				])
+		for (const insideParent of [false, true])
+			for (const childEntry of [null, { path: "/w", decision: true }, { path: "/w", decision: false }])
+				for (const childEntryBelowParent of childEntry === null ? [false] : [false, true])
 					for (const childHasTrustInputs of [false, true])
-						for (const defaultProjectTrust of DEFAULTS)
-							yield {
-								parentTrusted,
-								launchWorktree,
-								insideParent,
-								childEntry,
-								childHasTrustInputs,
-								defaultProjectTrust,
-							};
+						for (const parentHasTrustInputs of [false, true])
+							for (const defaultProjectTrust of DEFAULTS)
+								yield {
+									parentTrusted,
+									insideParent,
+									childEntry,
+									childEntryBelowParent,
+									childHasTrustInputs,
+									parentHasTrustInputs,
+									defaultProjectTrust,
+								};
 }
 
 test("the child folder trust rule holds its invariants over every combination of what it reads (#7003)", () => {
@@ -272,22 +324,29 @@ test("the child folder trust rule holds its invariants over every combination of
 		checked++;
 		const trusted = input.parentTrusted && childKeepsParentTrust(input);
 		const label = JSON.stringify(input);
-		const outside = !input.launchWorktree && !input.insideParent;
+		const inside = input.insideParent;
+		const entry = input.childEntry;
+		const ownEntry = entry !== null && (!inside || input.childEntryBelowParent);
+		const parentDecided = entry !== null || input.parentHasTrustInputs || input.defaultProjectTrust === "always";
 		if (!input.parentTrusted) assert.equal(trusted, false, `a child never has more trust than its parent: ${label}`);
-		if (input.launchWorktree)
-			assert.equal(trusted, input.parentTrusted, `a launch worktree keeps the parent's trust: ${label}`);
-		if (input.insideParent)
-			assert.equal(trusted, input.parentTrusted, `the parent's folder tree keeps the parent's trust: ${label}`);
-		if (outside && input.childEntry?.decision === false)
-			assert.equal(trusted, false, `a saved "Do not trust" outside the parent's tree is honored: ${label}`);
-		if (outside && input.childEntry === null && input.childHasTrustInputs && input.defaultProjectTrust !== "always")
+		if (!input.parentTrusted) continue;
+		if (ownEntry) assert.equal(trusted, entry.decision, `the folder's own saved decision is honored: ${label}`);
+		if (inside && entry !== null && !input.childEntryBelowParent)
+			assert.equal(trusted, true, `a decision that covers the parent's folder covers its subfolders: ${label}`);
+		if (inside && entry === null && parentDecided)
+			assert.equal(trusted, true, `an actual decision for the parent's folder flows into its subfolders: ${label}`);
+		if (inside && entry === null && !parentDecided && input.childHasTrustInputs)
+			assert.equal(
+				trusted,
+				false,
+				`trust the parent has only for having nothing to gate does not flow down: ${label}`,
+			);
+		if (!inside && entry === null && input.childHasTrustInputs && input.defaultProjectTrust !== "always")
 			assert.equal(trusted, false, `a foreign folder with trust inputs is not trusted implicitly: ${label}`);
-		if (input.parentTrusted && input.childEntry?.decision === true)
-			assert.equal(trusted, true, `a folder saved as trusted is trusted: ${label}`);
-		if (input.parentTrusted && !input.childHasTrustInputs && input.childEntry?.decision !== false)
-			assert.equal(trusted, true, `a folder with nothing to gate is not refused: ${label}`);
+		if (!ownEntry && (!input.childHasTrustInputs || input.defaultProjectTrust === "always"))
+			assert.equal(trusted, true, `a folder with nothing to gate, or under "always", is not refused: ${label}`);
 	}
-	assert.equal(checked, 2 * 2 * 2 * 5 * 2 * 3);
+	assert.equal(checked, 2 * 2 * (1 + 2 + 2) * 2 * 2 * 3);
 });
 
 function tempRoot(): string {
@@ -301,93 +360,156 @@ function withProjectResources(path: string): string {
 	return path;
 }
 
-test("a child's folder settings follow the folder it works in, across links, look-alike names and saved decisions (#7003)", async () => {
+test("a child's folder settings follow the folder it works in, across links, look-alike names, saved decisions and worktree sources (#7003)", async () => {
 	const root = tempRoot();
 	const agentDir = join(root, "agent");
 	mkdirSync(agentDir);
 	const parent = withProjectResources(join(root, "app"));
 	const lookAlike = withProjectResources(join(root, "app-evil"));
 	const nested = withProjectResources(join(parent, "nested"));
-	const distrustedNested = withProjectResources(join(parent, "distrusted"));
+	const vendored = withProjectResources(join(parent, "vendor", "third-party"));
+	const vendoredDeeper = withProjectResources(join(vendored, "packages", "lib"));
+	const vendoredTrusted = withProjectResources(join(vendored, "packages", "reviewed"));
 	const savedSibling = withProjectResources(join(root, "saved"));
 	const plainSibling = join(root, "plain");
 	mkdirSync(plainSibling);
+	const src = join(root, "src");
+	const srcRepo = withProjectResources(join(src, "repo"));
+	const srcPlain = join(src, "plain");
+	mkdirSync(srcPlain, { recursive: true });
+	const srcSaved = withProjectResources(join(src, "saved"));
+	const worktree = withProjectResources(join(root, "worktrees", "feature"));
 	const linkIntoParent = join(root, "link-into-app");
 	symlinkSync(nested, linkIntoParent, "dir");
 	const linkOutOfParent = join(parent, "link-out");
 	symlinkSync(lookAlike, linkOutOfParent, "dir");
 	writeFileSync(
 		join(agentDir, "trust.json"),
-		JSON.stringify({ [distrustedNested]: false, [savedSibling]: true, [lookAlike]: false }),
+		JSON.stringify({
+			[vendored]: false,
+			[vendoredTrusted]: true,
+			[savedSibling]: true,
+			[lookAlike]: false,
+			[srcSaved]: true,
+			[join(root, "worktrees")]: false,
+		}),
 	);
 	const trustedParent = SettingsManager.inMemory();
 	const untrustedParent = SettingsManager.inMemory();
 	untrustedParent.setProjectTrusted(false);
 	const alwaysParent = SettingsManager.inMemory({ defaultProjectTrust: "always" });
 
-	const cases: ReadonlyArray<
-		readonly [name: string, settings: SettingsManager, cwd: string, launchWorktree: boolean, kept: boolean]
-	> = [
-		["the parent's own folder", trustedParent, parent, false, true],
-		["a folder inside the parent's", trustedParent, nested, false, true],
-		["a link from outside into the parent's folder", trustedParent, linkIntoParent, false, true],
-		["a link from inside to a look-alike sibling", trustedParent, linkOutOfParent, false, false],
-		["a look-alike sibling saved as not trusted", trustedParent, lookAlike, false, false],
-		[
-			"a folder inside the parent's keeps its trust over a saved decision of its own",
-			trustedParent,
-			distrustedNested,
-			false,
-			true,
-		],
-		["a sibling saved as trusted", trustedParent, savedSibling, false, true],
-		["a sibling with nothing to gate", trustedParent, plainSibling, false, true],
-		["a launch worktree saved as not trusted", trustedParent, lookAlike, true, true],
-		[
-			"a foreign folder under defaultProjectTrust always",
-			alwaysParent,
-			withProjectResources(join(root, "new")),
-			false,
-			true,
-		],
-		["an untrusted parent's saved sibling", untrustedParent, savedSibling, false, true],
+	const cases: ReadonlyArray<{
+		readonly name: string;
+		readonly cwd: string;
+		readonly kept: boolean;
+		readonly settings?: SettingsManager;
+		readonly parentCwd?: string;
+		readonly worktreeSource?: string;
+	}> = [
+		{ name: "the parent's own folder", cwd: parent, kept: true },
+		{ name: "a folder inside the parent's", cwd: nested, kept: true },
+		{ name: "a link from outside into the parent's folder", cwd: linkIntoParent, kept: true },
+		{ name: "a link from inside to a look-alike sibling", cwd: linkOutOfParent, kept: false },
+		{ name: "a look-alike sibling saved as not trusted", cwd: lookAlike, kept: false },
+		{ name: "a subfolder of the parent's saved as not trusted", cwd: vendored, kept: false },
+		{ name: "a folder below a subfolder saved as not trusted", cwd: vendoredDeeper, kept: false },
+		{ name: "a folder saved as trusted below one saved as not trusted", cwd: vendoredTrusted, kept: true },
+		{ name: "a sibling saved as trusted", cwd: savedSibling, kept: true },
+		{ name: "a sibling with nothing to gate", cwd: plainSibling, kept: true },
+		{
+			name: "a subfolder with project resources of a parent trusted only for having nothing to gate",
+			parentCwd: src,
+			cwd: srcRepo,
+			kept: false,
+		},
+		{
+			name: "a subfolder with nothing to gate of a parent trusted only for having nothing to gate",
+			parentCwd: src,
+			cwd: srcPlain,
+			kept: true,
+		},
+		{
+			name: "a subfolder saved as trusted of a parent trusted only for having nothing to gate",
+			parentCwd: src,
+			cwd: srcSaved,
+			kept: true,
+		},
+		{
+			name: "a subfolder with project resources under defaultProjectTrust always",
+			settings: alwaysParent,
+			parentCwd: src,
+			cwd: srcRepo,
+			kept: true,
+		},
+		{
+			name: "a worktree made from the parent's folder, where worktrees are saved as not trusted",
+			cwd: worktree,
+			worktreeSource: parent,
+			kept: true,
+		},
+		{ name: "a worktree made from a folder inside the parent's", cwd: worktree, worktreeSource: nested, kept: true },
+		{
+			name: "a worktree made from a folder saved as not trusted",
+			cwd: worktree,
+			worktreeSource: lookAlike,
+			kept: false,
+		},
+		{
+			name: "a worktree made from a folder saved as trusted",
+			cwd: worktree,
+			worktreeSource: savedSibling,
+			kept: true,
+		},
+		{
+			name: "a worktree made from a subfolder of the parent's saved as not trusted",
+			cwd: worktree,
+			worktreeSource: vendored,
+			kept: false,
+		},
+		{
+			name: "a foreign folder under defaultProjectTrust always",
+			settings: alwaysParent,
+			cwd: withProjectResources(join(root, "new")),
+			kept: true,
+		},
+		{ name: "an untrusted parent's saved sibling", settings: untrustedParent, cwd: savedSibling, kept: true },
 	];
-	for (const [name, settings, cwd, launchWorktree, kept] of cases) {
-		const result = await childFolderSettings({
-			parentSettings: settings,
-			parentCwd: parent,
-			cwd,
-			agentDir,
-			launchWorktree,
-		});
+	for (const { name, cwd, kept, settings = trustedParent, parentCwd = parent, worktreeSource } of cases) {
+		const result = await childFolderSettings({ parentSettings: settings, parentCwd, cwd, agentDir, worktreeSource });
 		assert.equal(result.settingsManager === settings, kept, name);
 		assert.equal(result.projectTrustWarning === undefined, kept, name);
 		if (!kept) {
 			assert.equal(result.settingsManager.isProjectTrusted(), false, name);
-			assert.equal(result.projectTrustWarning, `${cwd} is not trusted, so its project resources were not loaded`);
+			assert.equal(
+				result.projectTrustWarning,
+				worktreeSource === undefined
+					? `${cwd} is not trusted, so its project resources were not loaded`
+					: `${cwd} is a worktree of ${worktreeSource}, which is not trusted, so its project resources were not loaded`,
+				name,
+			);
 		}
 	}
 	assert.equal(untrustedParent.isProjectTrusted(), false, "an untrusted parent's child gets the untrusted settings");
 });
 
-test("a restored child in a worktree its launch made keeps the parent's trust, and one in a plain folder does not (#7003)", async () => {
+test("a restored child in a worktree is judged by the folder its worktree was made from, and one in a plain folder by its own (#7003)", async () => {
 	const cwd = tempRoot();
 	const store = new MemorySessionStore();
 	const parent = await SessionManager.create(store, cwd);
-	const observed: Array<true | undefined> = [];
+	const observed: Array<string | undefined> = [];
+	const recorded = {
+		repo: join(cwd, "missing-repository"),
+		path: cwd,
+		branch: "feature",
+		baseCommit: "abc1234",
+		syntheticPaths: [],
+		named: true as const,
+	};
 	for (const [index, worktree] of [
-		[
-			0,
-			{
-				repo: join(cwd, "missing-repository"),
-				path: cwd,
-				branch: "feature",
-				baseCommit: "abc1234",
-				syntheticPaths: [],
-				named: true as const,
-			},
-		],
-		[1, undefined],
+		[0, { ...recorded, source: join(cwd, "source") }],
+		[1, recorded],
+		[2, undefined],
 	] as const) {
 		const child = await SessionManager.create(store, cwd, { internal: true });
 		await child.appendMessage({ role: "user", content: "launch", timestamp: 1 });
@@ -427,7 +549,7 @@ test("a restored child in a worktree its launch made keeps the parent's trust, a
 		discoverAgents: async () => ({ agents: [worker] }),
 		runtime: {
 			runSync: async (_cwd, _agents, _agent, task, options) => {
-				observed.push(options?.launchWorktree);
+				observed.push(options?.worktreeSource);
 				return {
 					agent: "worker",
 					task,
@@ -439,10 +561,10 @@ test("a restored child in a worktree its launch made keeps the parent's trust, a
 		},
 	};
 
-	for (const childId of ["restored:0", "restored:1"]) {
+	for (const childId of ["restored:0", "restored:1", "restored:2"]) {
 		const outcome = await restoreSubagentChild(deps, ctx, childId);
 		assert.equal(outcome.kind, "restored", childId);
 	}
 
-	assert.deepEqual(observed, [true, undefined]);
+	assert.deepEqual(observed, [join(cwd, "source"), join(cwd, "missing-repository"), undefined]);
 });

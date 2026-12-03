@@ -248,7 +248,7 @@ export async function runSinglePath(
 			resourceLoaderInheritanceSnapshot: deps.pi.getResourceLoaderInheritanceSnapshot?.(),
 			cwd: effectiveCwd,
 			cwdVerdict,
-			...(params[NAMED_WORKTREE] ? { launchWorktree: true as const } : {}),
+			...(params[NAMED_WORKTREE] ? { worktreeSource: params[NAMED_WORKTREE].source } : {}),
 			signal,
 			interruptSignal: interruptController.signal,
 			...(progressDir ? { progressPath: path.join(progressDir, "progress.md") } : {}),
