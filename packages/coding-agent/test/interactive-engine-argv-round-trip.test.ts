@@ -185,7 +185,7 @@ describe("interactive engine command line", () => {
 		rmSync(root, { recursive: true, force: true });
 	});
 
-	test("the engine and every engine restarted from it read exactly the options the host parsed", () => {
+	test("the engine and every engine restarted from it read exactly the options the host parsed (#7001)", () => {
 		const differences: string[] = [];
 		let checked = 0;
 		for (const hostArgv of hostCommandLines(MAX_HOST_ARGS)) {
@@ -229,7 +229,7 @@ describe("interactive engine command line", () => {
 		assert.deepEqual(differences.slice(0, 10), []);
 	});
 
-	test("a private argument is honored only where a host puts it, and never as another option's value", () => {
+	test("a private argument is honored only where a host puts it, and never as another option's value (#7001)", () => {
 		const misread: string[] = [];
 		for (const argv of hostCommandLines(MAX_HOST_ARGS)) {
 			const last = argv.length - 2;
@@ -260,7 +260,7 @@ describe("interactive engine command line", () => {
 		assert.deepEqual(misread.slice(0, 10), []);
 	});
 
-	test("an explicit --no-approve stays in effect when the bootstrap flag is the value of another option", () => {
+	test("an explicit --no-approve stays in effect when the bootstrap flag is the value of another option (#7001)", () => {
 		const read = readCommandLine(["--no-session", "--system-prompt", `${BOOTSTRAP}=/p`, "--no-approve"]);
 		assert.equal(read.bootstrapPath, undefined);
 		const parsed = parseArgs(read.args);
@@ -268,13 +268,13 @@ describe("interactive engine command line", () => {
 		assert.equal(parsed.systemPrompt, `${BOOTSTRAP}=/p`);
 	});
 
-	test("a print run whose system prompt is the bootstrap flag still relaunches as a headless run", () => {
+	test("a print run whose system prompt is the bootstrap flag still relaunches as a headless run (#7001)", () => {
 		const terminal = { stdinIsTTY: true, stdoutIsTTY: true };
 		assert.equal(isHeadlessInvocation(["--system-prompt", BOOTSTRAP, "-p", "hi"], terminal), true);
 		assert.equal(isHeadlessInvocation(["--mode", "rpc", BOOTSTRAP, BOOTSTRAP_PATH], terminal), false);
 	});
 
-	test("--fallback-models refuses a list whose first model looks like an option", () => {
+	test("--fallback-models refuses a list whose first model looks like an option (#7001)", () => {
 		for (const value of [" --approve", ",-x", " -x,a/b"]) {
 			const parsed = parseArgs(["--fallback-models", value]);
 			assert.equal(parsed.fallbackModels, undefined, value);
@@ -299,7 +299,7 @@ describe("interactive engine started by an RPC client", () => {
 		rmSync(root, { recursive: true, force: true });
 	});
 
-	test("the engine it starts and restarts reads the options its host parsed", async () => {
+	test("the engine it starts and restarts reads the options its host parsed (#7001)", async () => {
 		const record = join(root, "argv.jsonl");
 		const script = join(root, "engine.mjs");
 		writeFileSync(

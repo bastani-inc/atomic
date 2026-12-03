@@ -4,8 +4,8 @@
 
 ### Fixed
 
-- The background engine of an interactive session now reads exactly the options the session was started with, when it starts and when it restarts after it stopped. The value of an extension flag or of another option reaches the engine as that value, even when it looks like an option or like one of the engine's internal arguments, so it can no longer change the engine's project approval or the session it opens, and an explicit `--no-approve` always reaches the engine
-- `--fallback-models` now reports a missing list when the first model in the list starts with `-`, as it already did when the value itself started with `-`
+- The background engine of an interactive session now reads exactly the options the session was started with, when it starts and when it restarts after it stopped. The value of an extension flag or of another option reaches the engine as that value, even when it looks like an option or like one of the engine's internal arguments, so it can no longer change the engine's project approval or the session it opens, and an explicit `--no-approve` always reaches the engine ([#7001](https://github.com/bastani-inc/atomic/pull/7001))
+- `--fallback-models` now reports a missing list when the first model in the list starts with `-`, as it already did when the value itself started with `-` ([#7001](https://github.com/bastani-inc/atomic/pull/7001))
 
 ## [0.10.27] - 2026-12-02
 
