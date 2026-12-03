@@ -185,8 +185,9 @@ export function modelIdForModel(model: string | object | undefined): string | un
 }
 
 /**
- * Time until requests to the provider (and, when given, this model) are admitted again. Pass `now` to compare
- * several limits against one clock reading.
+ * Time until every cooldown recorded for the provider (and, when given, this model) ends. Pass `now` to compare
+ * several limits against one clock reading. Under a retry cap, a request can be admitted sooner when the part of an
+ * account-wide wait above the cap came from other models' rate limits.
  */
 export function providerCooldownMs(
 	provider: string | undefined,
