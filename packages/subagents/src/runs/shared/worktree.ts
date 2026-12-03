@@ -22,6 +22,7 @@ import { performPostCreationSetup } from "./worktree-post-create.js";
 import { findCanonicalGitRoot } from "./worktree-root.js";
 export interface WorktreeSetup {
 	cwd: string;
+	source: string;
 	worktrees: WorktreeInfo[];
 	baseCommit: string;
 }
@@ -893,10 +894,10 @@ export async function createWorktrees(
 			);
 		}
 	} catch (error) {
-		await cleanupWorktrees({ cwd: repo.mainRoot, worktrees, baseCommit: repo.baseCommit });
+		await cleanupWorktrees({ cwd: repo.mainRoot, source: cwd, worktrees, baseCommit: repo.baseCommit });
 		throw error;
 	}
-	return { cwd: repo.mainRoot, worktrees, baseCommit: repo.baseCommit };
+	return { cwd: repo.mainRoot, source: cwd, worktrees, baseCommit: repo.baseCommit };
 }
 /**
  * Save each worktree's edits since the run's base as a patch. `patchPaths` names where a worktree's patch goes when an
