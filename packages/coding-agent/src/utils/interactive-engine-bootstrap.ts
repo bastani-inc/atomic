@@ -1,7 +1,7 @@
-import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, type Stats, writeFileSync } from "node:fs";
 import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { SessionTrustDecisions, StartupExtensionCheck } from "../core/project-trust-state.ts";
 
 /**
@@ -37,6 +37,9 @@ export const INTERACTIVE_ENGINE_PREWARM_FLAG = "--internal-engine-prewarm";
  * thread for one. Read only at process entry; the engine's own arguments arrive later.
  */
 export const INTERACTIVE_ENGINE_PREWARM_NO_DATABASE = `${INTERACTIVE_ENGINE_PREWARM_FLAG}-no-database`;
+
+const BOOTSTRAP_DIRECTORY_PREFIX = "atomic-engine-bootstrap-";
+const BOOTSTRAP_FILE = "bootstrap.json";
 
 export interface InteractiveEngineBootstrap {
 	version: number;
@@ -81,8 +84,8 @@ export interface InteractiveEngineBootstrapHandle {
 export function writeInteractiveEngineBootstrap(
 	record: Omit<InteractiveEngineBootstrap, "version">,
 ): InteractiveEngineBootstrapHandle {
-	const directory = mkdtempSync(join(tmpdir(), "atomic-engine-bootstrap-"));
-	const path = join(directory, "bootstrap.json");
+	const directory = mkdtempSync(join(tmpdir(), BOOTSTRAP_DIRECTORY_PREFIX));
+	const path = join(directory, BOOTSTRAP_FILE);
 	const tempPath = `${path}.tmp`;
 	const payload: InteractiveEngineBootstrap = { version: INTERACTIVE_ENGINE_BOOTSTRAP_VERSION, ...record };
 	try {
@@ -105,8 +108,8 @@ export function removeOwnedInteractiveEngineBootstrap(handle: InteractiveEngineB
 export async function writeInteractiveEngineBootstrapAsync(
 	record: Omit<InteractiveEngineBootstrap, "version">,
 ): Promise<InteractiveEngineBootstrapHandle> {
-	const directory = await mkdtemp(join(tmpdir(), "atomic-engine-bootstrap-"));
-	const path = join(directory, "bootstrap.json");
+	const directory = await mkdtemp(join(tmpdir(), BOOTSTRAP_DIRECTORY_PREFIX));
+	const path = join(directory, BOOTSTRAP_FILE);
 	const tempPath = `${path}.tmp`;
 	const payload: InteractiveEngineBootstrap = { version: INTERACTIVE_ENGINE_BOOTSTRAP_VERSION, ...record };
 	try {
@@ -136,21 +139,10 @@ export function takeInteractiveEngineBootstrapArg(args: readonly string[]): {
 	args: string[];
 	path: string | undefined;
 } {
-	const remaining: string[] = [];
-	let path: string | undefined;
-	for (let index = 0; index < args.length; index += 1) {
-		const value = args[index]!;
-		if (value === INTERACTIVE_ENGINE_BOOTSTRAP_FLAG && index + 1 < args.length) {
-			path = args[++index];
-			continue;
-		}
-		if (value.startsWith(`${INTERACTIVE_ENGINE_BOOTSTRAP_FLAG}=`)) {
-			path = value.slice(INTERACTIVE_ENGINE_BOOTSTRAP_FLAG.length + 1);
-			continue;
-		}
-		remaining.push(value);
-	}
-	return { args: remaining, path };
+	const at = args.length - 2;
+	return at >= 0 && args[at] === INTERACTIVE_ENGINE_BOOTSTRAP_FLAG
+		? { args: args.slice(0, at), path: args[at + 1] }
+		: { args: [...args], path: undefined };
 }
 
 /** True when this argv belongs to an isolated interactive engine child. */
@@ -158,14 +150,46 @@ export function hasInteractiveEngineBootstrapArg(args: readonly string[]): boole
 	return takeInteractiveEngineBootstrapArg(args).path !== undefined;
 }
 
+function ownedPrivately(stat: Stats): boolean {
+	if (process.platform === "win32") return true;
+	return stat.uid === process.getuid?.() && (stat.mode & 0o077) === 0;
+}
+
+function isHostBootstrapFile(path: string): boolean {
+	const directory = dirname(path);
+	if (
+		basename(path) !== BOOTSTRAP_FILE ||
+		dirname(directory) !== resolve(tmpdir()) ||
+		!basename(directory).startsWith(BOOTSTRAP_DIRECTORY_PREFIX)
+	) {
+		return false;
+	}
+	try {
+		const directoryStat = lstatSync(directory);
+		const fileStat = lstatSync(path);
+		return (
+			directoryStat.isDirectory() &&
+			ownedPrivately(directoryStat) &&
+			fileStat.isFile() &&
+			(process.platform === "win32" || fileStat.uid === process.getuid?.())
+		);
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Read and consume a bootstrap record.
  *
- * The named file is always unlinked, including on malformed content, so a stale
- * API key never outlives the handshake. The path came from argv, so nothing
- * around it is touched: no parent directory, no sibling.
+ * Only a `bootstrap.json` in a host's private bootstrap directory is read; any
+ * other path is neither read nor unlinked. That file is always unlinked,
+ * including on malformed content, so a stale API key never outlives the
+ * handshake. The path came from argv, so nothing around it is touched: no
+ * parent directory, no sibling.
  */
-export function readInteractiveEngineBootstrap(path: string): InteractiveEngineBootstrap | undefined {
+export function readInteractiveEngineBootstrap(argvPath: string): InteractiveEngineBootstrap | undefined {
+	const path = resolve(argvPath);
+	if (!isHostBootstrapFile(path)) return undefined;
 	let raw: string;
 	try {
 		raw = readFileSync(path, "utf8");
