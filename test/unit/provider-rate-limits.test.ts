@@ -195,7 +195,7 @@ test("HTTP admission reads the retry hint from a headerless 402 body (#3984)", a
 	assert.equal(providerRateLimitSnapshot("headerless-quota")?.rateLimitCount, 1);
 });
 
-test("a 503 retry hint holds another request on the same account until the server's delay expires", async () => {
+test("with the retry cap disabled, a 503 retry hint holds another request on the same account until the server's delay expires", async () => {
 	let requests = 0;
 	const fetcher: typeof fetch = Object.assign(
 		async () =>
@@ -207,7 +207,11 @@ test("a 503 retry hint holds another request on the same account until the serve
 	const model = { ...anthropicModel, provider: "hinted-server-outage" };
 	const first = await admitProviderStream(model, { apiKey: "fixture-key", fetch: fetcher }, false);
 	assert.equal((await first.run(() => first.options.fetch!(model.baseUrl))).status, 503);
-	const another = await admitProviderStream(model, { apiKey: "fixture-key", fetch: fetcher }, false);
+	const another = await admitProviderStream(
+		model,
+		{ apiKey: "fixture-key", fetch: fetcher, maxRetryDelayMs: 0 },
+		false,
+	);
 	const pending = another.run(() => another.options.fetch!(model.baseUrl));
 	await vi.advanceTimersByTimeAsync(359_999);
 	assert.equal(requests, 1);
