@@ -131,8 +131,9 @@ export type OutputRef = {
 	byteCount: string;
 	omittedRanges: Array<{ start: string; end: string }>;
 };
+export type EndedProcesses = { count: number; names: string[] };
 export type TaskResult =
-	| { kind: "completed"; output: OutputRef; exitCode?: number }
+	| { kind: "completed"; output: OutputRef; exitCode?: number; endedProcesses?: EndedProcesses }
 	| { kind: "failed"; code: string; message: string; output?: OutputRef; exitCode?: number }
 	| {
 			kind: "cancelled";

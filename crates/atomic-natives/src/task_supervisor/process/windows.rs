@@ -5,26 +5,28 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
 	Foundation::{
-		ERROR_BROKEN_PIPE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
-		WAIT_OBJECT_0,
+		ERROR_BROKEN_PIPE, ERROR_MORE_DATA, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+		STILL_ACTIVE, SetHandleInformation, WAIT_OBJECT_0,
 	},
 	Security::SECURITY_ATTRIBUTES,
 	System::{
 		JobObjects::{
-			AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT,
+			AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT,
 			JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-			JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-			JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-			QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+			JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+			JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+			JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+			SetInformationJobObject, TerminateJobObject,
 		},
 		Pipes::{CreatePipe, PeekNamedPipe},
 		Threading::{
 			CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
 			DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
-			InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-			PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread,
-			STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-			WaitForSingleObject,
+			GetProcessId, InitializeProcThreadAttributeList, OpenProcess,
+			PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+			PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+			QueryFullProcessImageNameW, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+			TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 		},
 	},
 };
@@ -102,6 +104,86 @@ impl ContainmentJob {
 		} else {
 			Ok(())
 		}
+	}
+	pub(super) fn running_processes(&self, shell: u32, named: usize) -> (usize, Vec<String>) {
+		let mut names = Vec::new();
+		let mut count = 0;
+		for id in self.process_ids() {
+			if id == shell {
+				continue;
+			}
+			let Some(name) = self.running_process_name(id) else {
+				continue;
+			};
+			if name.eq_ignore_ascii_case("conhost.exe") {
+				continue;
+			}
+			count += 1;
+			if names.len() < named {
+				names.push(name);
+			}
+		}
+		(count, names)
+	}
+	fn process_ids(&self) -> Vec<u32> {
+		let header = std::mem::size_of::<[u32; 2]>().div_ceil(std::mem::size_of::<usize>());
+		let mut capacity = 64;
+		for _ in 0..4 {
+			let mut buffer = vec![0usize; header + capacity];
+			let queried = unsafe {
+				QueryInformationJobObject(
+					raw(&self.handle),
+					JobObjectBasicProcessIdList,
+					buffer.as_mut_ptr().cast(),
+					std::mem::size_of_val(buffer.as_slice()) as u32,
+					null_mut(),
+				)
+			} != 0;
+			let list = unsafe { &*buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
+			let assigned = list.NumberOfAssignedProcesses as usize;
+			let listed = (list.NumberOfProcessIdsInList as usize).min(capacity);
+			if queried || listed >= assigned {
+				return buffer[header..header + listed].iter().map(|&id| id as u32).collect();
+			}
+			if io::Error::last_os_error().raw_os_error() != Some(ERROR_MORE_DATA as i32) {
+				return Vec::new();
+			}
+			capacity = assigned.max(capacity) + 64;
+		}
+		Vec::new()
+	}
+	fn running_process_name(&self, id: u32) -> Option<String> {
+		let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id) };
+		if process.is_null() {
+			return None;
+		}
+		let process = unsafe { OwnedHandle::from_raw_handle(process) };
+		let mut inside = 0;
+		if unsafe { IsProcessInJob(raw(&process), raw(&self.handle), &mut inside) } == 0
+			|| inside == 0
+		{
+			return None;
+		}
+		let mut code = 0;
+		if unsafe { GetExitCodeProcess(raw(&process), &mut code) } == 0 || code != STILL_ACTIVE as u32
+		{
+			return None;
+		}
+		let mut path = [0u16; 1024];
+		let mut length = path.len() as u32;
+		if unsafe {
+			QueryFullProcessImageNameW(
+				raw(&process),
+				PROCESS_NAME_WIN32,
+				path.as_mut_ptr(),
+				&mut length,
+			)
+		} == 0
+		{
+			return Some(format!("process {id}"));
+		}
+		let path = String::from_utf16_lossy(&path[..length as usize]);
+		Some(path.rsplit(['\\', '/']).next().unwrap_or(&path).to_owned())
 	}
 }
 pub(super) struct WindowsProcess {
@@ -277,6 +359,10 @@ impl WindowsProcess {
 	}
 	fn kill(&self) -> io::Result<()> {
 		self.job.terminate()
+	}
+	fn running_processes(&self) -> (usize, Vec<String>) {
+		let shell = unsafe { GetProcessId(raw(&self.process)) };
+		self.job.running_processes(shell, ENDED_PROCESS_NAMES)
 	}
 	fn wait(&self, timeout: Duration) {
 		let _ = unsafe { WaitForSingleObject(raw(&self.process), timeout.as_millis() as u32) };
@@ -592,6 +678,7 @@ impl Actor {
 		let mut stderr_eof = false;
 		let mut failure = None;
 		let mut preserved_background = false;
+		let mut ended_processes = None;
 		loop {
 			if let Some(pty) = &mut resource.pty {
 				if stopping.is_none()
@@ -674,6 +761,10 @@ impl Actor {
 			}
 			if stopping.is_none() && (cancelling || exited || failure.is_some()) {
 				let _ = self.acknowledge_cleanup(runner, Cleanup::Draining {});
+				if exited && !cancelling && failure.is_none() {
+					let (count, names) = resource.running_processes();
+					ended_processes = ended(count, names);
+				}
 				if let Err(error) = resource.kill() {
 					failure = Some(error.to_string());
 				}
@@ -789,7 +880,8 @@ impl Actor {
 		drop(store);
 		let exit_code = resource.exit_code().ok().map(f64::from);
 		drop(resource);
-		let _ = self.runner_outcome(runner, TaskResult::Completed { output, exit_code });
+		let _ =
+			self.runner_outcome(runner, TaskResult::Completed { output, exit_code, ended_processes });
 		let _ = self.acknowledge_cleanup(runner, Cleanup::Reaped {});
 	}
 }

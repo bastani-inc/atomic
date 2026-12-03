@@ -1,0 +1,183 @@
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, test } from "vitest";
+import { AgentTaskHost } from "../src/core/tasks/agent-adapter.js";
+import { createBashToolDefinition } from "../src/core/tools/bash.js";
+import { createPowerShellToolDefinition } from "../src/core/tools/powershell.js";
+
+const BASH_HINT =
+	'To keep a process running across calls, start it in a background call that stays open, such as `agent-desktop launch <app>; sleep infinity` with wait: { kind: "background" }, and stop that task with kill when you are done.';
+const POWERSHELL_HINT =
+	'To keep a process running across calls, start it in a background call that stays open, such as `agent-desktop launch <app>; Start-Sleep -Seconds 86400` with wait: { kind: "background" }, and stop that task with kill when you are done.';
+const FOREGROUND = { kind: "foreground", budgetMs: 20_000 } as const;
+const linux = process.platform === "linux";
+const windows = process.platform === "win32";
+const START_SLEEP =
+	'sleep 30 </dev/null >/dev/null 2>&1 & p=$!; until [ "$(cat /proc/$p/comm 2>/dev/null)" = sleep ]; do sleep 0.01; done';
+
+let owner: AgentTaskHost;
+
+beforeEach(() => {
+	owner = new AgentTaskHost({
+		scope: { kind: "session", sessionId: crypto.randomUUID() },
+		tasks: { wait: { kind: "automatic", commandBudgetMs: 20_000 } },
+		authorizeLaunch() {},
+	});
+});
+
+afterEach(async () => {
+	await owner.close("session-close");
+});
+
+function bash() {
+	return createBashToolDefinition(process.cwd(), { taskOwner: owner.ownerBinding });
+}
+
+function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
+	return result.content.map((part) => part.text ?? "").join("");
+}
+
+function pidsIn(text: string): number[] {
+	return [...text.matchAll(/^pid (\d+)$/gmu)].map((match) => Number(match[1]));
+}
+
+function assertEnded(pids: readonly number[]): void {
+	for (const pid of pids) assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, `process ${pid} still runs`);
+}
+
+test.runIf(linux)(
+	"bash names a process the call started that still runs when the call returns, and ends it",
+	async () => {
+		const result = await bash().execute("call", {
+			command: `${START_SLEEP}; echo "pid $p"`,
+			wait: FOREGROUND,
+		});
+		const text = textOf(result);
+		const pids = pidsIn(text);
+		assert.equal(pids.length, 1);
+		assert.equal(text, `pid ${pids[0]}\n\nEnded 1 process this call started (sleep). ${BASH_HINT}`);
+		assert.equal(result.isError, undefined);
+		assertEnded(pids);
+	},
+);
+
+test.runIf(linux)("bash names no helper that already exited and adds no note when nothing still runs", async () => {
+	const helpers = await bash().execute("call", { command: "true; sleep 0.01 & wait; printf done", wait: FOREGROUND });
+	assert.equal(textOf(helpers), "done");
+
+	const mixed = await bash().execute("call", {
+		command: `true; sleep 0.01 & wait; ${START_SLEEP}; echo "pid $p"`,
+		wait: FOREGROUND,
+	});
+	const text = textOf(mixed);
+	assert.equal(text, `pid ${pidsIn(text)[0]}\n\nEnded 1 process this call started (sleep). ${BASH_HINT}`);
+});
+
+test.runIf(linux)("bash caps the named processes and counts the rest", async () => {
+	const result = await bash().execute("call", {
+		command: `for i in 1 2 3 4 5; do ${START_SLEEP}; echo "pid $p"; done`,
+		wait: FOREGROUND,
+	});
+	const text = textOf(result);
+	const pids = pidsIn(text);
+	assert.equal(pids.length, 5);
+	assert.ok(
+		text.endsWith(`\n\nEnded 5 processes this call started (sleep, sleep, sleep and 2 more). ${BASH_HINT}`),
+		text,
+	);
+	assertEnded(pids);
+});
+
+test.runIf(linux)(
+	"bash keeps the exit status after the note and still ends the process on a failing exit",
+	async () => {
+		const result = await bash().execute("call", {
+			command: `${START_SLEEP}; echo "pid $p"; exit 3`,
+			wait: FOREGROUND,
+		});
+		const text = textOf(result);
+		assert.equal(result.isError, true);
+		assert.equal(
+			text,
+			`pid ${pidsIn(text)[0]}\n\nEnded 1 process this call started (sleep). ${BASH_HINT}\n\nCommand exited with code 3`,
+		);
+		assertEnded(pidsIn(text));
+	},
+);
+
+test.runIf(linux)("bash adds no note when a timeout stops the call", async () => {
+	await assert.rejects(
+		bash().execute("call", { command: `${START_SLEEP}; sleep 30`, timeout: 1, wait: FOREGROUND }),
+		(error: Error) => {
+			assert.match(error.message, /Command timed out after 1 seconds/u);
+			assert.doesNotMatch(error.message, /this call started/u);
+			return true;
+		},
+	);
+});
+
+test.runIf(linux)(
+	"a background call has no note when it returns, and its settled wait names what it ended",
+	async () => {
+		const tool = bash();
+		const launched = await tool.execute("call", {
+			command: `${START_SLEEP}; echo "pid $p"`,
+			wait: { kind: "background" },
+		});
+		assert.doesNotMatch(textOf(launched), /started \(/u);
+		const observation = launched.details?.observation;
+		assert.equal(observation?.kind, "yielded");
+		const waited = await tool.execute("wait", { action: "wait", id: observation!.taskId, budgetMs: 20_000 });
+		const text = textOf(waited);
+		const pids = pidsIn(text);
+		assert.ok(
+			text.startsWith(`pid ${pids[0]}\n\nEnded 1 process this command started (sleep). ${BASH_HINT}\n\nTask `),
+			text,
+		);
+		assertEnded(pids);
+	},
+);
+
+test.runIf(windows)("bash on Windows names a process left running in the call's job and ends it", async () => {
+	const result = await bash().execute("call", {
+		command: 'ping -n 30 127.0.0.1 >/dev/null 2>&1 & echo "pid $(cat /proc/$!/winpid)"',
+		wait: FOREGROUND,
+	});
+	const text = textOf(result);
+	assert.match(text, /\n\nEnded 1 process this call started \(ping\.exe\)\. /iu);
+	assert.ok(text.endsWith(BASH_HINT), text);
+	assertEnded(pidsIn(text));
+});
+
+test.runIf(windows)("powershell names a process left running in the call's job and ends it", async () => {
+	const tool = createPowerShellToolDefinition(process.cwd(), { taskOwner: owner.ownerBinding });
+	const result = await tool.execute("call", {
+		command:
+			"$p = Start-Process -PassThru -NoNewWindow -FilePath ping.exe -ArgumentList '-n','30','127.0.0.1'; \"pid $($p.Id)\"",
+		wait: FOREGROUND,
+	});
+	const text = textOf(result);
+	assert.match(text, /\n\nEnded 1 process this call started \(ping\.exe\)\. /iu);
+	assert.ok(text.endsWith(POWERSHELL_HINT), text);
+	assertEnded(pidsIn(text));
+});
+
+test.runIf(windows)(
+	"powershell caps the named processes and adds no note for a helper that already exited",
+	async () => {
+		const tool = createPowerShellToolDefinition(process.cwd(), { taskOwner: owner.ownerBinding });
+		const helper = await tool.execute("call", {
+			command: "ping.exe -n 1 127.0.0.1 | Out-Null; 'done'",
+			wait: FOREGROUND,
+		});
+		assert.equal(textOf(helper).trim(), "done");
+		const many = await tool.execute("call", {
+			command:
+				"1..5 | ForEach-Object { $p = Start-Process -PassThru -NoNewWindow -FilePath ping.exe -ArgumentList '-n','30','127.0.0.1'; \"pid $($p.Id)\" }",
+			wait: FOREGROUND,
+		});
+		const text = textOf(many);
+		assert.equal(pidsIn(text).length, 5);
+		assert.match(text, /\n\nEnded 5 processes this call started \(ping\.exe, ping\.exe, ping\.exe and 2 more\)\. /iu);
+		assertEnded(pidsIn(text));
+	},
+);

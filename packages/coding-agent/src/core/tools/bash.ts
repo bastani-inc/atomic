@@ -31,6 +31,7 @@ import {
 } from "./bash-pty-native.js";
 import { applyBashSessionEnvironment, snapshotBashSessionEnvironment } from "./bash-session-environment.ts";
 import { withBuiltinToolBlockRenderers } from "./builtin-renderers.js";
+import { withEndedProcessesNote } from "./ended-processes-note.ts";
 import { OutputAccumulator } from "./output-accumulator.ts";
 import {
 	getTextOutput,
@@ -500,10 +501,14 @@ export function createBashToolDefinition(
 			if (!isPlainObject(bashCommand))
 				throw new Error("Invalid shell command: command is required; id and budgetMs require action wait");
 			if (bashCommand.action !== undefined) {
-				return waitForSupervisedCommand(options?.taskOwner, bashCommand.id, bashCommand.budgetMs, signal, {
-					tempFilePrefix: presentation.tempFilePrefix,
-					tempDir: resolveSessionTempDir(),
-				});
+				return waitForSupervisedCommand(
+					options?.taskOwner,
+					bashCommand.id,
+					bashCommand.budgetMs,
+					signal,
+					{ tempFilePrefix: presentation.tempFilePrefix, tempDir: resolveSessionTempDir() },
+					toolName,
+				);
 			}
 			if (
 				bashCommand.id !== undefined ||
@@ -632,9 +637,13 @@ export function createBashToolDefinition(
 				}
 				return output.snapshot();
 			};
-			const formatOutput = (snapshot: Awaited<ReturnType<typeof finishOutput>>, emptyText = "(no output)") => {
+			const formatOutput = (
+				snapshot: Awaited<ReturnType<typeof finishOutput>>,
+				emptyText = "(no output)",
+				endedProcesses?: SupervisedCommandResult["endedProcesses"],
+			) => {
 				const truncation = snapshot.truncation;
-				let text = snapshot.content || emptyText;
+				let text = withEndedProcessesNote(snapshot.content || emptyText, endedProcesses, toolName, "this call");
 				let details: BashToolDetails | undefined;
 				if (truncation.truncated) {
 					details = { truncation, fullOutputPath: snapshot.fullOutputPath };
@@ -669,6 +678,7 @@ export function createBashToolDefinition(
 			try {
 				let exitCode: number | null;
 				let observation: SupervisedCommandResult["observation"];
+				let endedProcesses: SupervisedCommandResult["endedProcesses"];
 				try {
 					const result = await defaultOps.exec(executionContext.command, executionContext.cwd, {
 						onData: handleData,
@@ -681,6 +691,7 @@ export function createBashToolDefinition(
 					});
 					exitCode = result.exitCode;
 					observation = result.observation;
+					endedProcesses = result.endedProcesses;
 				} catch (err) {
 					const snapshot = await finishOutput();
 					const { text } = formatOutput(snapshot, "");
@@ -703,7 +714,7 @@ export function createBashToolDefinition(
 					throw err;
 				}
 				const snapshot = await finishOutput();
-				const { text: outputText, details } = formatOutput(snapshot);
+				const { text: outputText, details } = formatOutput(snapshot, undefined, endedProcesses);
 				if (observation?.kind === "yielded")
 					return {
 						content: [
