@@ -157,6 +157,43 @@ const { session } = await createAgentSession({ resourceAdmission });
 - **Permit lifetime and crash recovery:** Session permits release on clean `dispose()`; managed command permits release after confirmed process cleanup. On Unix, implement `permit.bindProcess({ kind: "unix-process-group", id })` to record process-group IDs for crash reconciliation (Windows reports no process-group identity).
 - **Scoping:** Wrap async flows with `withResourceAdmission(service, fn)` (explicit session service wins; `resourceAdmission: null` opts out). Child sessions always use their own or parent service rather than a sender's scope.
 
+### Sharing provider limits between processes
+
+Each process keeps its own provider rate limits. To share them between processes on one host, such as the workers of a pool, pass each limit a process records to the others:
+
+```typescript
+import {
+  applyProviderRateLimitObservation,
+  observeProviderRateLimits,
+  providerRateLimitObservations,
+} from "@bastani/atomic";
+
+const stopSharing = observeProviderRateLimits((observation) => pool.broadcast(observation));
+pool.onLimit((observation) => applyProviderRateLimitObservation(observation));
+pool.onJoin((worker) => {
+  for (const observation of providerRateLimitObservations()) pool.sendTo(worker, observation);
+});
+pool.onClose(stopSharing);
+```
+
+- `observeProviderRateLimits(listener)` calls `listener` each time this process records or extends a limit, and returns a function that stops it.
+- `providerRateLimitObservations()` lists the limits that have not ended, for a process that starts later.
+- `applyProviderRateLimitObservation(observation)` applies a limit from another process. It only ever extends a limit, ignores one that has ended, counts no failure, and does not call listeners, so the limit is not sent back.
+
+A `ProviderRateLimitObservation` has these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `provider` | The provider ID. |
+| `model` | Set when the limit covers only this model. |
+| `account` | A hash of the endpoint and credential, when known. |
+| `origin` | For a wait of the whole account, the model whose own HTTP 429 set it when the response named no model. Only requests to that model are refused for it. |
+| `cause` | `"server-error"` when a server error's retry advice set the wait. Requests it refuses fail with HTTP 503 instead of HTTP 429. |
+| `kind` | `"cooldown"` holds or refuses requests. `"unavailable"` marks an exhausted quota, so fallbacks skip the account. |
+| `untilEpochMs` | When the limit ends, in milliseconds since the Unix epoch. |
+
+Pass observations on unchanged. Without `origin`, a wait covers every model on the account, and without `cause` it counts as a rate limit. Older Atomic versions ignore both fields, so they apply such a wait to every model as a rate limit.
+
 ### Session storage
 
 Sessions default to local SQLite at `~/.atomic/workflows/journal.sqlite` with the `session_` table prefix. Override storage per session with `sessionStore`, `storage`, or an explicit `sessionManager`. Read [Configure session storage](/sdk/storage) for complete recipes across all four backends, `createAgentSessionRuntime()` wiring, `SessionManager` CRUD, `JsonlSessionStore` `exactDirectory` behavior, adapter resolution, ownership rules, and `StorageError` handling.
