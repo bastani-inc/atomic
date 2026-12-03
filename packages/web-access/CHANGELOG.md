@@ -7,7 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - Files and directories of a cloned GitHub repository are read through their resolved path inside the clone, so a link that leads outside the clone and changes after it was checked is never followed ([#6998](https://github.com/bastani-inc/atomic/pull/6998))
-- The web search activity widget shows search queries and URLs without their terminal control sequences, and shows bidirectional overrides escaped as `<U+XXXX>` ([#4889](https://github.com/bastani-inc/atomic/issues/4889))
+- The web search activity widget and `/search` show search queries, URLs and fetch errors without their terminal control sequences, and show bidirectional overrides escaped as `<U+XXXX>` ([#4889](https://github.com/bastani-inc/atomic/issues/4889))
 
 ## [0.10.27] - 2026-12-02
 
