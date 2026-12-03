@@ -137,16 +137,27 @@ test.runIf(posix)(
 	},
 );
 
-test.runIf(windows)("bash on Windows names a process left running in the call's job and ends it", async () => {
-	const result = await bash().execute("call", {
-		command: 'ping -n 30 127.0.0.1 >/dev/null 2>&1 & echo "pid $(cat /proc/$!/winpid)"',
-		wait: FOREGROUND,
-	});
-	const text = textOf(result);
-	assert.match(text, /\n\nEnded 1 process this call started \(ping\.exe\)\. /iu);
-	assert.ok(text.endsWith(BASH_HINT), text);
-	assertEnded(pidsIn(text));
-});
+test.runIf(windows)(
+	"bash on Windows names a process left running in the call's job, with the msys bash.exe that waits on it, and ends them",
+	async () => {
+		const result = await bash().execute("call", {
+			command: 'ping -n 30 127.0.0.1 >/dev/null 2>&1 & echo "pid $(cat /proc/$!/winpid)"',
+			wait: FOREGROUND,
+		});
+		const text = textOf(result);
+		const note = /\n\nEnded (\d+) process(?:es)? this call started \(([^)]*)\)\. /u.exec(text);
+		assert.ok(note, text);
+		const names = note[2].split(", ").map((name) => name.toLowerCase());
+		assert.equal(Number(note[1]), names.length, text);
+		assert.ok(names.includes("ping.exe"), text);
+		assert.ok(
+			names.every((name) => name === "ping.exe" || name === "bash.exe"),
+			`only ping.exe and the msys stub that waits on it are named: ${text}`,
+		);
+		assert.ok(text.endsWith(BASH_HINT), text);
+		assertEnded(pidsIn(text));
+	},
+);
 
 test.runIf(windows)("powershell names a process left running in the call's job and ends it", async () => {
 	const tool = createPowerShellTool(process.cwd(), { taskOwner: owner.ownerBinding });
