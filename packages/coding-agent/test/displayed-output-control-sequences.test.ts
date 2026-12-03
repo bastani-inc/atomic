@@ -10,6 +10,7 @@ import {
 	sanitizeTerminalText,
 	TerminalTextSanitizer,
 	terminalDisplayText,
+	terminalSafeJson,
 	UNTERMINATED_CONTROL_SEQUENCE_MARKER,
 } from "../src/utils/terminal-text.ts";
 
@@ -262,6 +263,18 @@ describe("displayed output control sequences", () => {
 				}
 				assert.equal(streamed + sanitizer.end(), whole, `${JSON.stringify(text)} cuts ${cuts}`);
 			}
+		}
+	});
+
+	test("JSON for the terminal escapes every character a terminal acts on and parses back exactly (#4889)", () => {
+		for (let code = 0; code <= 0xffff; code++) {
+			const value = { [`k${String.fromCharCode(code)}`]: [`a${String.fromCharCode(code)}b`] };
+			const json = terminalSafeJson(value, 2);
+			assert.ok(
+				!/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\ufff9-\ufffb]/u.test(json),
+				`U+${code}`,
+			);
+			assert.deepEqual(JSON.parse(json), value, `U+${code}`);
 		}
 	});
 

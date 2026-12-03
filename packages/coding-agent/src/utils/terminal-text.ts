@@ -178,6 +178,20 @@ export function terminalDisplayText(text: string): string {
 	return escapeBidiControls(sanitizeTerminalText(text));
 }
 
+/** Characters `JSON.stringify` leaves raw that a terminal acts on or that reorder the text around them. */
+const JSON_UNESCAPED_CONTROLS = /[\u007f-\u009f\u202a-\u202e\u2066-\u2069\ufff9-\ufffb]/g;
+
+/**
+ * `value` as JSON, with every character a terminal would act on written as a `\uXXXX` escape: the text prints inert and
+ * parses back to exactly `value`.
+ */
+export function terminalSafeJson(value: unknown, space?: number): string {
+	return JSON.stringify(value, null, space).replace(
+		JSON_UNESCAPED_CONTROLS,
+		(char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+	);
+}
+
 export function singleLineDisplayText(text: string): string {
 	return terminalDisplayText(text).replace(/\s+/gu, " ");
 }

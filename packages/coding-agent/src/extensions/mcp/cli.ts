@@ -15,7 +15,7 @@ import { ModelRuntime } from "../../core/model-runtime.js";
 import { ProjectTrustStore } from "../../core/trust-manager.ts";
 import { openBrowser } from "../../utils/open-browser.ts";
 import { questionTerminal } from "../../utils/terminal-question.js";
-import { terminalDisplayText } from "../../utils/terminal-text.js";
+import { terminalDisplayText, terminalSafeJson } from "../../utils/terminal-text.js";
 import {
 	collectDeclaredDisplaySecrets,
 	redactAuthorizationUrlForDisplay,
@@ -631,14 +631,14 @@ async function list(
 				// The connection records the state and error.
 			}
 			report.state = connection.state;
-			report.tools = connection.tools.map((tool) => terminalDisplayText(tool.name));
+			report.tools = connection.tools.map((tool) => tool.name);
 			const overrides = connection.tools.flatMap((tool) => {
 				const exposure = getMcpToolExposure(entry.config, tool.name);
-				return exposure === report.exposure ? [] : [[terminalDisplayText(tool.name), exposure] as const];
+				return exposure === report.exposure ? [] : [[tool.name, exposure] as const];
 			});
 			if (overrides.length > 0) report.toolExposure = Object.fromEntries(overrides);
 			if (connection.hasResources) report.resources = true;
-			if (connection.state !== "connected" && connection.error) report.error = terminalDisplayText(connection.error);
+			if (connection.state !== "connected" && connection.error) report.error = connection.error;
 			await connection.close();
 			return report;
 		}),
@@ -647,9 +647,8 @@ async function list(
 
 	if (json) {
 		log(
-			JSON.stringify(
+			terminalSafeJson(
 				{ servers: reports, errors: loaded.errors, ...(untrustedNote ? { note: untrustedNote } : {}) },
-				null,
 				2,
 			),
 		);
@@ -680,12 +679,12 @@ async function list(
 		if (report.tools.length > 0) {
 			const tools = report.tools.map((tool) => {
 				const exposure = report.toolExposure?.[tool];
-				return exposure ? `${tool} [${exposure}]` : tool;
+				return exposure ? `${terminalDisplayText(tool)} [${exposure}]` : terminalDisplayText(tool);
 			});
 			log(`  tools: ${tools.join(", ")}`);
 		}
 		if (report.resources) log("  offers resources");
-		if (report.error) log(`  ${report.error.split("\n").join("\n  ")}`);
+		if (report.error) log(`  ${terminalDisplayText(report.error).split("\n").join("\n  ")}`);
 	}
 	for (const configError of loaded.errors) log(`config error: ${configError}`);
 	if (untrustedNote) log(untrustedNote);

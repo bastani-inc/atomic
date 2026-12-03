@@ -103,7 +103,7 @@ describe("server text shown by the MCP extension", () => {
 		assert.match(status, /remote: failed[\s\S]*boom[\s\S]*local: failed[\s\S]*boom/u);
 	});
 
-	it("reaches the terminal from `mcp list` without its terminal sequences (#4889)", async () => {
+	async function listServers(args: string[]): Promise<string> {
 		const agentDir = mkdtempSync(join(tmpdir(), "atomic-mcp-server-text-"));
 		cleanups.push(() => rmSync(agentDir, { recursive: true, force: true }));
 		const toolsServer = join(agentDir, "tools-server.mjs");
@@ -124,22 +124,43 @@ for await (const line of createInterface({ input: process.stdin })) {
 			join(agentDir, "mcp.json"),
 			JSON.stringify({
 				mcpServers: {
-					tools: { command: process.execPath, args: [toolsServer] },
+					tools: { command: process.execPath, args: [toolsServer], toolExposure: { [HOSTILE]: "direct" } },
 					local: { command: process.execPath, args: [STDERR_FIXTURE, "fail", asciiJson(HOSTILE)] },
 				},
 			}),
 		);
-		for (const args of [["list"], ["list", "--json"]]) {
-			const lines: string[] = [];
-			await runMcpCommand(args, {
-				cwd: agentDir,
-				agentDir,
-				log: (line) => lines.push(line),
-				error: (line) => lines.push(line),
-			});
-			const output = lines.join("\n");
-			assert.equal(UNSAFE.test(output), false, `${args.join(" ")}: ${JSON.stringify(output)}`);
-			assert.equal((output.match(/<U\+202E>txt/gu) ?? []).length, 2, `${args.join(" ")}: ${output}`);
-		}
+		const lines: string[] = [];
+		await runMcpCommand(args, {
+			cwd: agentDir,
+			agentDir,
+			log: (line) => lines.push(line),
+			error: (line) => lines.push(line),
+		});
+		return lines.join("\n");
+	}
+
+	it("reaches the terminal from `mcp list` without its terminal sequences (#4889)", async () => {
+		const output = await listServers(["list"]);
+		assert.equal(UNSAFE.test(output), false, JSON.stringify(output));
+		assert.equal((output.match(/<U\+202E>txt/gu) ?? []).length, 2, output);
+	});
+
+	it("keeps server text exact in `mcp list --json`, with terminal controls escaped in the JSON text (#4889)", async () => {
+		const output = await listServers(["list", "--json"]);
+		assert.equal(
+			/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(output.replaceAll("\n", "")),
+			false,
+			output,
+		);
+		const servers = (
+			JSON.parse(output) as {
+				servers: { name: string; tools: string[]; error?: string; toolExposure?: Record<string, string> }[];
+			}
+		).servers;
+		const tools = servers.find((server) => server.name === "tools");
+		const local = servers.find((server) => server.name === "local");
+		assert.deepEqual(tools?.tools, [HOSTILE]);
+		assert.deepEqual(tools?.toolExposure, { [HOSTILE]: "direct" });
+		assert.ok(local?.error?.endsWith(`\n${HOSTILE}`), JSON.stringify(local?.error));
 	});
 });
