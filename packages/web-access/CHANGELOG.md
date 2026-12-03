@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.10.28-alpha.1] - 2026-12-03
+
 ### Fixed
 
 - Files and directories of a cloned GitHub repository are read through their resolved path inside the clone, so a link that leads outside the clone and changes after it was checked is never followed ([#6998](https://github.com/bastani-inc/atomic/pull/6998))
