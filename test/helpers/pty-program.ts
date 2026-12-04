@@ -111,6 +111,7 @@ export function startPtyProgram(options: PtyProgramOptions): PtyProgram {
 	});
 	const [command = "", ...leading] = [...options.args].reverse();
 	const outputChunks: string[] = [];
+	let lastOutputParsed: Promise<void> = Promise.resolve();
 	const exited = session
 		.start(
 			{
@@ -128,7 +129,7 @@ export function startPtyProgram(options: PtyProgramOptions): PtyProgram {
 			(error, chunk) => {
 				if (error === null && chunk) {
 					outputChunks.push(chunk);
-					terminal.write(chunk);
+					lastOutputParsed = new Promise((resolve) => terminal.write(chunk, resolve));
 				}
 			},
 		)
@@ -166,7 +167,11 @@ export function startPtyProgram(options: PtyProgramOptions): PtyProgram {
 			while (!predicate(screen())) {
 				if (startError !== undefined) throw startError;
 				if (replyError !== undefined) throw replyError;
-				if (ended) throw new Error(`The program exited while waiting for ${what}. Screen:\n${screen()}`);
+				if (ended) {
+					await lastOutputParsed;
+					if (predicate(screen())) return;
+					throw new Error(`The program exited while waiting for ${what}. Screen:\n${screen()}`);
+				}
 				if (Date.now() >= deadline) throw new Error(`No ${what} within ${timeoutMs} ms. Screen:\n${screen()}`);
 				await sleep(SCREEN_POLL_MS);
 			}
