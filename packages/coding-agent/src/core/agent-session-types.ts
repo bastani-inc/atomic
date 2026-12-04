@@ -379,6 +379,12 @@ export interface ModelMutationOptions {
 	persist?: boolean;
 }
 
+export interface ModelSelectionOptions extends ModelMutationOptions {
+	thinkingLevel?: ThinkingLevel;
+	/** The user chose this model: forget stored rate limits for its provider so the next request asks the server. */
+	recheckRateLimits?: boolean;
+}
+
 export interface ModelCycleResult {
 	model: Model<Api>;
 	thinkingLevel: ThinkingLevel;

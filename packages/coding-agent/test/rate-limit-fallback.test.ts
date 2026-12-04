@@ -355,6 +355,27 @@ test.each(cases)("SDK reaches the fallback after a 429 with $name (#6774)", asyn
 	}
 });
 
+test.each([
+	{ name: "an explicit model choice asks the server again", recheckRateLimits: true },
+	{ name: "an extension's model switch keeps the stored wait", recheckRateLimits: false },
+])("after an over-cap rate limit, $name", async ({ recheckRateLimits }) => {
+	const harness = await setupSdk(longAfter, 0);
+	const { session, requests, primaryRef, backupRef, providers, provider } = harness;
+	await prompt(harness);
+	assert.equal(session.model?.id, backupId);
+
+	const primary = session.modelRuntime.getModel(provider, primaryId);
+	assert.ok(primary, `missing ${provider}/${primaryId} in ${Object.keys(providers).join(", ")}`);
+	await session.setModel(primary, recheckRateLimits ? { recheckRateLimits } : {});
+	await prompt(harness);
+
+	assert.deepEqual(
+		requests.map(({ model }) => model),
+		recheckRateLimits ? [primaryRef, backupRef, primaryRef, backupRef] : [primaryRef, backupRef, backupRef],
+	);
+	assert.equal(session.model?.id, backupId);
+});
+
 test("the fallback waits for the previous attempt's agent_end listeners to settle (#6846)", async () => {
 	const harness = await setupSdk({}, 0);
 	const { session, events, requests, primaryRef, backupRef } = harness;

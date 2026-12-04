@@ -93,7 +93,7 @@ InteractiveModeBase.prototype.handleModelCommand = async function (
 	const model = await this.findExactModelMatch(searchTerm);
 	if (model) {
 		try {
-			await this.session.setModel(model, { persist: true });
+			await this.session.setModel(model, { persist: true, recheckRateLimits: true });
 			this.footer.invalidate();
 			this.updateEditorBorderColor();
 			this.showStatus(`Model: ${formatModelLabel(model, { thinkingLevel: this.session.thinkingLevel })}`);
@@ -213,7 +213,7 @@ InteractiveModeBase.prototype.showModelSelector = function showModelSelector(
 				if (settled) return;
 				settled = true;
 				try {
-					await this.session.setModel(model, { persist: true, thinkingLevel });
+					await this.session.setModel(model, { persist: true, thinkingLevel, recheckRateLimits: true });
 					await this.updateAvailableProviderCount();
 					this.footer.invalidate();
 					this.updateEditorBorderColor();

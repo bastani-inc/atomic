@@ -3,11 +3,17 @@ import type { ProviderHeaders } from "@bastani/atomic-ai";
 import type { Api, Model } from "@bastani/atomic-ai/compat";
 import { clampThinkingLevel, getSupportedThinkingLevels, modelsAreEqual } from "@bastani/atomic-ai/compat";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
-import { type ModelCycleResult, type ModelMutationOptions, THINKING_LEVELS } from "./agent-session-types.js";
+import {
+	type ModelCycleResult,
+	type ModelMutationOptions,
+	type ModelSelectionOptions,
+	THINKING_LEVELS,
+} from "./agent-session-types.js";
 import { formatNoApiKeyFoundMessage } from "./auth-guidance.ts";
 import { cancelFirstPromptModel } from "./first-prompt-model.ts";
 import { prewarmModelApi } from "./model-api-prewarm.ts";
 import { requestedThinkingLevelForModelSwitch } from "./model-switch-thinking-level.ts";
+import { clearProviderRateLimits } from "./provider-rate-limits.ts";
 import { assertSessionOpen, trackSessionWork } from "./session-lifecycle-work.ts";
 import type { SessionEntry, ThinkingLevelChangeEntry } from "./session-manager-types.ts";
 import { serializeSessionMutation } from "./session-mutation-queue.ts";
@@ -140,7 +146,7 @@ function addPersistedDefaultToNonEmptyScope(session: AgentSession, model: Model<
 export async function setModel(
 	this: AgentSession,
 	model: Model<Api>,
-	options: ModelMutationOptions & { thinkingLevel?: ThinkingLevel } = {},
+	options: ModelSelectionOptions = {},
 ): Promise<void> {
 	assertSessionOpen(this);
 	return trackSessionWork(this, async () => {
@@ -153,6 +159,7 @@ export async function setModel(
 			const nextModel = model;
 			await this.sessionManager.appendModelChange(nextModel.provider, nextModel.id);
 			this._clearFallbackModelScope?.();
+			if (options.recheckRateLimits) clearProviderRateLimits(nextModel.provider);
 			this.agent.state.model = nextModel;
 			void prewarmModelApi(nextModel, this._modelRuntime);
 			if (options.persist) {
@@ -236,6 +243,7 @@ export async function _cycleScopedModel(
 	// An explicit cycle finishes any active fallback lifecycle before switching.
 	await this.sessionManager.appendModelChange(nextModel.provider, nextModel.id);
 	this._clearFallbackModelScope?.();
+	clearProviderRateLimits(nextModel.provider);
 	this.agent.state.model = nextModel;
 	void prewarmModelApi(nextModel, this._modelRuntime);
 	if (options.persist) {
@@ -274,6 +282,7 @@ export async function _cycleAvailableModel(
 	// An explicit cycle finishes any active fallback lifecycle before switching.
 	await this.sessionManager.appendModelChange(selectedModel.provider, selectedModel.id);
 	this._clearFallbackModelScope?.();
+	clearProviderRateLimits(selectedModel.provider);
 	this.agent.state.model = selectedModel;
 	void prewarmModelApi(selectedModel, this._modelRuntime);
 	if (options.persist) {

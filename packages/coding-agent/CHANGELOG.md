@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Choosing a model with `/model`, the model selector or model cycling now asks its provider again after a long rate limit or exhausted quota, instead of refusing locally until the server's reset time. A limit that resets early no longer needs a CLI restart, and a limit that is still active costs one request before the fallback
+
 ## [0.10.28] - 2026-12-03
 
 Atomic keeps apps open across tool calls, no longer lets one model's long rate limit stall a session, and closes security gaps in how options, project trust, Intercom replies, terminal output and secrets are handled.

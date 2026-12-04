@@ -24,6 +24,7 @@ import type {
 	InterruptQueueHold,
 	ModelCycleResult,
 	ModelMutationOptions,
+	ModelSelectionOptions,
 	PromptDisposition,
 	PromptOptions,
 	QueuedInputDisposition,
@@ -345,7 +346,7 @@ export interface AgentSessionMethodSurface extends AgentSessionQueuePauseControl
 		previousModel: Model<Api> | undefined,
 		source: "set" | "cycle" | "restore" | "fallback",
 	): Promise<void>;
-	setModel(model: Model<Api>, options?: ModelMutationOptions & { thinkingLevel?: ThinkingLevel }): Promise<void>;
+	setModel(model: Model<Api>, options?: ModelSelectionOptions): Promise<void>;
 	cycleModel(
 		direction?: "forward" | "backward",
 		options?: ModelMutationOptions,
