@@ -121,6 +121,7 @@ import {
 	usageAccountKey,
 	usageCredentialToken,
 } from "./subscription-usage-identity.js";
+import { keepUsageNumbers } from "./subscription-usage-observations.js";
 
 export type { CreateModelRuntimeOptions, ModelRuntimeAuthOverrides } from "./model-runtime-types.ts";
 
@@ -262,7 +263,11 @@ export class ModelRuntime implements Models {
 					store.enqueue(captured ?? provider, async () => {
 						const key =
 							captured ?? (await this[readUsageAccountKey](provider, kind, AbortSignal.timeout(500), token));
-						return key ? [key, observation] : undefined;
+						if (!key) return undefined;
+						return [
+							key,
+							kind === "openai-direct" ? keepUsageNumbers(await store.read(key), observation) : observation,
+						];
 					});
 				};
 			},

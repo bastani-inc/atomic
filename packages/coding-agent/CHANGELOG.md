@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A Sign in with ChatGPT request that returns no usage numbers no longer erases the account's last numbers in `/usage`, including when another process made the request, and clearing a usage limit keeps them too
+- ChatGPT logins share stored usage numbers only when their sign-in names both the workspace and the user, so other members of a workspace never see each other's numbers
+
 ## [0.10.29] - 2026-12-03
 
 Atomic recovers from a rate limit that lifts early without a restart, shows each subscription account once in `/usage`, and keeps the retry advice of streams that fail after they start.
