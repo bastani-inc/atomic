@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+## [0.10.29] - 2026-12-03
+
+Atomic recovers from a rate limit that lifts early without a restart, shows each subscription account once in `/usage`, and keeps the retry advice of streams that fail after they start.
+
+**Models**
+
+- **Early-lifting rate limits recover without a restart.** After a long rate limit, picking a model with `/model` or model cycling checks with the provider again instead of waiting out the stored limit ([#7011](https://github.com/bastani-inc/atomic/pull/7011))
+- **Retry advice from failed streams.** A Responses or Codex stream that fails after it starts keeps the provider's `Retry-After` or `retry_after` advice, so a wait longer than the retry limit ends retries ([#7013](https://github.com/bastani-inc/atomic/pull/7013), [#7012](https://github.com/bastani-inc/atomic/issues/7012))
+
+**Usage**
+
+- **One row per subscription account.** `/usage` and `atomic usage` show each account once, even when you are signed in to it several times, and logins to one account share its latest numbers across machines that share storage ([#7014](https://github.com/bastani-inc/atomic/pull/7014))
+- **Claude usage link.** A Claude login that can't read usage, such as a setup token, links to Claude's usage page ([#7014](https://github.com/bastani-inc/atomic/pull/7014))
+
+### Added
+
+- `/usage` and `atomic usage` show each subscription account once, even when you are signed in to it several times, such as through both Codex and Sign in with ChatGPT. Logins to one account also share its latest usage numbers, including across machines that share storage. Reports add a `usageAccount` field for grouping ([#7014](https://github.com/bastani-inc/atomic/pull/7014))
+
+### Fixed
+
+- A Claude login that can't read usage, such as a setup token, now links to Claude's usage page in `/usage` ([#7014](https://github.com/bastani-inc/atomic/pull/7014))
+- After a long rate limit, picking a model with `/model` or model cycling checks with the provider again, so you no longer need to restart Atomic when the limit lifts early ([#7011](https://github.com/bastani-inc/atomic/pull/7011))
+
 ## [0.10.29-alpha.1] - 2026-12-03
 
 Atomic recovers from a rate limit that lifts early without a restart, shows each subscription account once in `/usage`, and keeps the retry advice of streams that fail after they start.
