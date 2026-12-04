@@ -4,6 +4,10 @@ This package is Atomic's fork of `@earendil-works/pi-ai`, published as `@bastani
 
 ## [Unreleased]
 
+### Fixed
+
+- A Responses or Codex stream that fails after HTTP 200 reports the provider's retry advice from a `Retry-After` header on that response or a `retry_after` on the failed event's error, so an over-cap hint ends retries instead of scheduling a short retry that is then refused locally ([#7012](https://github.com/bastani-inc/atomic/issues/7012))
+
 ## [0.10.27] - 2026-12-02
 
 ### Fixed

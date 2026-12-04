@@ -27,7 +27,7 @@ import { getAtomicEnvValue } from "../utils/provider-env.ts";
 import { ProviderRetryTransport, retryProviderRequest } from "../utils/provider-retry.ts";
 import { admitOpenAIRequests, getFetchAdmission } from "../utils/request-admission.js";
 import { skipOpenAIProviderRetry } from "../utils/responses-errors/codes.ts";
-import { getProviderRetryAfterMs } from "../utils/retry-hints.ts";
+import { getProviderRetryAfterMs, getRetryAfterMs } from "../utils/retry-hints.ts";
 import { RetryDeadlineError } from "../utils/retry-sleep.ts";
 import { withBoundedProviderHooks } from "../utils/provider-stream-hooks.ts";
 import { sdkTimerBackstop } from "../utils/sdk-timeout.js";
@@ -57,6 +57,7 @@ import {
 	type ResponsesServiceTier,
 	resolveChatGPTBackendServiceTier,
 	resolveRequestedServiceTier,
+	isResponsesStreamFailure,
 	responsesProviderErrorCode,
 } from "./openai-responses-shared.ts";
 import { RetryHintOpenAI } from "./openai-retry-hint-client.ts";
@@ -219,6 +220,7 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 		options = withBoundedProviderHooks(options, streamDeadline);
 		const streamAttempt = new GitHubCopilotStreamAttempt();
 		let startEmitted = false;
+		let acceptedHeaders: Headers | undefined;
 
 		try {
 			const thinkingOffFallback =
@@ -289,6 +291,7 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 					stream.push({ type: "start", partial: output });
 				}
 				streamAttempt.respond(response.headers);
+				acceptedHeaders = response.headers;
 				return readResponsePreamble(streamAttempt.observe(streamDeadline.wrap(data)));
 			};
 			let requestedServiceTier = resolveOpenAIRequestServiceTier(model, options?.serviceTier);
@@ -331,7 +334,7 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 			stream.end();
 		} catch (error) {
 			output.stopReason = options?.signal?.aborted || error instanceof RetryDeadlineError ? "aborted" : "error";
-			output.retryAfterMs = error instanceof Error ? getProviderRetryAfterMs(error) : undefined;
+			output.retryAfterMs = failureRetryAfterMs(error, acceptedHeaders);
 			const errorMessage = formatProviderError(
 				normalizeProviderError(error),
 				`${model.provider === "openai" || model.provider === "openai-api" ? "OpenAI" : model.provider} API error`,
@@ -371,6 +374,15 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 
 	return stream;
 };
+
+/** A failure a stream event reports after HTTP 200 can carry its retry advice on that response's headers. */
+function failureRetryAfterMs(error: unknown, acceptedHeaders: Headers | undefined): number | undefined {
+	const own = error instanceof Error ? getProviderRetryAfterMs(error) : undefined;
+	const accepted = isResponsesStreamFailure(error) ? getRetryAfterMs(acceptedHeaders) : undefined;
+	if (own === undefined) return accepted;
+	if (accepted === undefined) return own;
+	return Math.max(own, accepted);
+}
 
 const RESPONSE_PREAMBLE_EVENT_TYPES = new Set(["response.created", "response.in_progress", "response.queued"]);
 

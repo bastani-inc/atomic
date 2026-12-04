@@ -141,14 +141,27 @@ function errorBody(error: object): string | undefined {
 	return undefined;
 }
 
+/** A `retry_after` in seconds on the error object itself, as a streamed Responses `response.error` carries it. */
+function ownRetryAfterMs(error: object): number | undefined {
+	return "retry_after" in error && typeof error.retry_after === "number"
+		? positiveDelay(error.retry_after * 1000)
+		: undefined;
+}
+
+function largest(...delays: (number | undefined)[]): number | undefined {
+	const known = delays.filter((delay): delay is number => delay !== undefined);
+	return known.length ? Math.max(...known) : undefined;
+}
+
 /**
  * Server retry hint carried by a provider error (`headers` or an AWS `$response`, plus a parsed body `error`,
- * raw string `body` or a JSON body folded into the message), or an explicit `retryAfterMs`.
+ * raw string `body`, a JSON body folded into the message or the error's own `retry_after`), or an explicit
+ * `retryAfterMs`.
  */
 export function getProviderRetryAfterMs(error: object): number | undefined {
 	if ("retryAfterMs" in error && typeof error.retryAfterMs === "number") return positiveDelay(error.retryAfterMs);
 	const headers = errorHeaders(error);
-	const explicit = getRetryAfterMs(headers, errorBody(error));
+	const explicit = largest(getRetryAfterMs(headers, errorBody(error)), ownRetryAfterMs(error));
 	if (explicit !== undefined || headers === undefined || !("status" in error) || error.status !== 429) return explicit;
 	return anthropicResetDelayMs(headers);
 }
