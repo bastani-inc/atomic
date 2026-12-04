@@ -13,7 +13,7 @@ import { formatNoApiKeyFoundMessage } from "./auth-guidance.ts";
 import { cancelFirstPromptModel } from "./first-prompt-model.ts";
 import { prewarmModelApi } from "./model-api-prewarm.ts";
 import { requestedThinkingLevelForModelSwitch } from "./model-switch-thinking-level.ts";
-import { clearProviderRateLimits } from "./provider-rate-limits.ts";
+import { clearProviderRateLimits } from "./provider-rate-limits.js";
 import { assertSessionOpen, trackSessionWork } from "./session-lifecycle-work.ts";
 import type { SessionEntry, ThinkingLevelChangeEntry } from "./session-manager-types.ts";
 import { serializeSessionMutation } from "./session-mutation-queue.ts";
