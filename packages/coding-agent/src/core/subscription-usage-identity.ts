@@ -198,9 +198,7 @@ function accountStorageIdentity(
 		const workspace =
 			codexAccountId(credential.access) ??
 			(typeof credential.accountId === "string" ? credential.accountId : undefined);
-		// Direct ChatGPT limits are per-user; never merge different members by workspace alone without subject.
-		if (kind === "openai-direct") return subject ? ["account", workspace, subject] : undefined;
-		return workspace ? ["account", workspace, subject] : undefined;
+		return subject && workspace ? ["account", workspace, subject] : undefined;
 	}
 	const account = subscriptionAccount(kind, credential);
 	return account && ["account", ...account.slice(1)];
@@ -227,7 +225,7 @@ export function usageAccountKey(kind: UsageProvider, credential: Credential): st
 
 /**
  * Canonical non-secret local identity for `openai-direct` in-process observations.
- * Matches `usageAccountKey` when subject or login UUID is known (surviving token rotation and unifying
+ * Matches `usageAccountKey` when workspace and subject, or a login UUID, are known (surviving token rotation and unifying
  * same-account aliases), and falls back to an in-memory credential digest when opaque without a login UUID.
  */
 export function openAiDirectLocalAccountKey(token: string, credential?: Credential): string {
@@ -237,12 +235,12 @@ export function openAiDirectLocalAccountKey(token: string, credential?: Credenti
 		if (canonical) return canonical;
 	}
 	const subject = chatGptSubject(token);
-	if (subject) {
-		const workspace =
-			codexAccountId(token) ??
-			(matchingCredential?.type === "oauth" && typeof matchingCredential.accountId === "string"
-				? matchingCredential.accountId
-				: undefined);
+	const workspace =
+		codexAccountId(token) ??
+		(matchingCredential?.type === "oauth" && typeof matchingCredential.accountId === "string"
+			? matchingCredential.accountId
+			: undefined);
+	if (subject && workspace) {
 		return createHash("sha256")
 			.update(JSON.stringify(["openai-direct", "account", workspace, subject]))
 			.digest("hex");

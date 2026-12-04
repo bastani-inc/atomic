@@ -30,6 +30,17 @@ export interface UsageStreamObserver {
 	terminal?: UsageStreamTerminalObserver;
 }
 
+/**
+ * The reading to keep when `next` reports no usage numbers: the previous numbers stay, and only the usage limit is set
+ * or cleared. A request without usage headers says nothing about usage, so it must never erase what an earlier one saw.
+ */
+export function keepUsageNumbers(previous: StoredUsage | undefined, next: StoredUsage): StoredUsage {
+	if (!previous || next.details.windows.length || next.details.rateLimits?.length) return next;
+	const { limitReached: _previousLimit, ...numbers } = previous.details;
+	const { limitReached } = next.details;
+	return { observedAt: next.observedAt, details: { ...numbers, ...(limitReached ? { limitReached } : {}) } };
+}
+
 function record<T>(map: Map<string, T>, key: string, observation: T): void {
 	map.delete(key);
 	map.set(key, observation);
@@ -111,7 +122,10 @@ export function openAiDirectUsageObserver(
 
 	const commit = (buildDetails: (observedAt: number) => UsageDetails) => {
 		const observedAt = nextDirectObservedAt(accountKey);
-		const observation: StoredUsage = { observedAt, details: buildDetails(observedAt) };
+		const observation = keepUsageNumbers(directObservations.get(accountKey), {
+			observedAt,
+			details: buildDetails(observedAt),
+		});
 		record(directObservations, accountKey, observation);
 		publish?.("openai-direct", observation);
 	};
