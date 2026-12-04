@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the bundled `impeccable` skill to v4.13.2 with engine v0.1.36. A sign-in that fails now says why in plain words, such as that the sign-in expired or was already used, and `impeccable install` stops instead of asking for harnesses forever when it has no input left. Telemetry, update checks and sign-in offers stay off as before
+
 ## [0.10.28] - 2026-12-03
 
 ### Changed
