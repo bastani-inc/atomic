@@ -30,6 +30,32 @@ const EXPIRY_SKEW_MS = 5 * 60 * 1000;
 const SCOPES =
 	"org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
 
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+/** The Claude account a token belongs to, when a token response names it. Usage is shared per account. */
+interface ClaudeAccountIdentity {
+	accountUuid: string;
+	organizationUuid: string;
+}
+
+function uuidOf(value: unknown): string | undefined {
+	if (typeof value !== "object" || value === null || !("uuid" in value)) return undefined;
+	return typeof value.uuid === "string" && UUID.test(value.uuid) ? value.uuid.toLowerCase() : undefined;
+}
+
+function accountIdentity(response: { account?: unknown; organization?: unknown }): ClaudeAccountIdentity | undefined {
+	const accountUuid = uuidOf(response.account);
+	const organizationUuid = uuidOf(response.organization);
+	return accountUuid && organizationUuid ? { accountUuid, organizationUuid } : undefined;
+}
+
+function storedAccountIdentity(credential: OAuthCredential): ClaudeAccountIdentity | undefined {
+	const { accountUuid, organizationUuid } = credential;
+	return typeof accountUuid === "string" && typeof organizationUuid === "string"
+		? { accountUuid, organizationUuid }
+		: undefined;
+}
+
 function parseAuthorizationInput(input: string): { code?: string; state?: string } {
 	const value = input.trim();
 	if (!value) return {};
@@ -132,9 +158,15 @@ async function exchangeAuthorizationCode(
 		);
 	}
 
-	let tokenData: { access_token: string; refresh_token: string; expires_in: number };
+	let tokenData: {
+		access_token: string;
+		refresh_token: string;
+		expires_in: number;
+		account?: unknown;
+		organization?: unknown;
+	};
 	try {
-		tokenData = JSON.parse(responseBody) as { access_token: string; refresh_token: string; expires_in: number };
+		tokenData = JSON.parse(responseBody) as typeof tokenData;
 	} catch (error) {
 		throw new Error(
 			`Token exchange returned invalid JSON. url=${TOKEN_URL}; body=${responseBody}; details=${formatErrorDetails(error)}`,
@@ -146,6 +178,7 @@ async function exchangeAuthorizationCode(
 		refresh: tokenData.refresh_token,
 		access: tokenData.access_token,
 		expires: oauthTokenExpiry(tokenData.access_token, tokenData.expires_in, EXPIRY_SKEW_MS),
+		...accountIdentity(tokenData),
 	};
 }
 
@@ -248,7 +281,8 @@ async function loginAnthropicCopyCode(interaction: ProviderAuthInteraction): Pro
 /**
  * Refresh Anthropic OAuth token
  */
-async function refreshAnthropicToken(refreshToken: string, signal: AbortSignal): Promise<OAuthCredential> {
+async function refreshAnthropicToken(credential: OAuthCredential, signal: AbortSignal): Promise<OAuthCredential> {
+	const refreshToken = credential.refresh;
 	let responseBody: string;
 	try {
 		responseBody = await postJson(
@@ -265,21 +299,26 @@ async function refreshAnthropicToken(refreshToken: string, signal: AbortSignal):
 		throw new Error(`Anthropic token refresh request failed. url=${TOKEN_URL}; details=${formatErrorDetails(error)}`);
 	}
 
-	let data: { access_token: string; refresh_token?: string; expires_in?: number; scope?: string };
+	let data: {
+		access_token: string;
+		refresh_token?: string;
+		expires_in?: number;
+		scope?: string;
+		account?: unknown;
+		organization?: unknown;
+	};
 	try {
-		data = JSON.parse(responseBody) as {
-			access_token: string;
-			refresh_token?: string;
-			expires_in?: number;
-			scope?: string;
-		};
+		data = JSON.parse(responseBody) as typeof data;
 	} catch (error) {
 		throw new Error(
 			`Anthropic token refresh returned invalid JSON. url=${TOKEN_URL}; body=${responseBody}; details=${formatErrorDetails(error)}`,
 		);
 	}
 
-	return refreshedOAuthCredential(data.access_token, data, refreshToken, EXPIRY_SKEW_MS);
+	return {
+		...refreshedOAuthCredential(data.access_token, data, refreshToken, EXPIRY_SKEW_MS),
+		...(accountIdentity(data) ?? storedAccountIdentity(credential)),
+	};
 }
 
 export const anthropicOAuth: OAuthAuth = {
@@ -307,7 +346,7 @@ export const anthropicOAuth: OAuthAuth = {
 		return loginAnthropic(interaction);
 	},
 
-	refresh: (credential, signal) => refreshAnthropicToken(credential.refresh, signal),
+	refresh: (credential, signal) => refreshAnthropicToken(credential, signal),
 
 	async toAuth(credential) {
 		return { apiKey: credential.access };

@@ -127,3 +127,14 @@ export function usageExtras(usage: UsageDetails, now: number): string[] {
 	if (!usage.windows.length && !lines.length) lines.push("No usage windows reported.");
 	return lines;
 }
+
+const USAGE_SERVICES: Readonly<Record<string, string>> = {
+	"chatgpt.com": "ChatGPT",
+	"claude.ai": "Claude",
+};
+
+/** The service whose own usage page a usage link opens, such as "Claude" for claude.ai. */
+export function usageServiceName(url: string): string {
+	const host = URL.canParse(url) ? new URL(url).hostname : url;
+	return USAGE_SERVICES[host] ?? host;
+}

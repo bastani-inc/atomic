@@ -58,6 +58,14 @@ Checking usage never spends reset credits or counts toward your usage allowance.
 Pay-per-token API keys (such as an OpenAI API key, an Anthropic `sk-ant-api…` key, or a custom proxy key in `models.json`) are billed per token rather than against a subscription allowance, so they do not appear in `/usage`. GitHub Enterprise hosts, custom proxy URLs, and short-lived exchanged Copilot session tokens (`tid=…`) also show as **Not available** so Atomic never sends private or enterprise tokens to the wrong host.
 </Note>
 
+## Several logins to one account
+
+`/usage` and `atomic usage` show one row per subscription account, however many logins you have to it: Claude logins to the same Claude account, and Codex (`/login openai-codex`) and Sign in with ChatGPT (`/login openai`) logins to the same ChatGPT account, which draw from one plan. The row is headed by the login whose figures it shows and lists the others under **Same account as**. Logins to an account share its latest figures, including through shared storage, so a login that cannot read usage itself shows what another login of the account read: a Sign in with ChatGPT login shows the plan usage a Codex login checked, even on another machine. ChatGPT logins count as one account only when both the workspace and the signed-in user match, so other members of a workspace keep their own rows.
+
+A Claude login that cannot read usage and has no other login to the same account shows **Not available** with a link to [Claude Settings → Usage](https://claude.ai/settings/usage); press `m` to open it. This applies to setup tokens (`sk-ant-oat…`) and to logins without the `user:profile` scope. Sign in with `/login anthropic` to see live figures.
+
+Atomic learns which account a Claude login belongs to when you sign in, when the login refreshes, or the first time a login with usage access checks usage. Claude logins saved before this version keep their saved figures and join their account's row once Atomic learns the account. Setup tokens and `ANTHROPIC_OAUTH_TOKEN` never name an account, so they always show as their own row. Other providers do not report an account identity, so each of their logins keeps its own row.
+
 ## When a ChatGPT plan reaches its limit
 
 When you sign in to OpenAI with **Sign in with ChatGPT** (`/login openai`), OpenAI manages your plan allowance and per-app limits in [ChatGPT Settings → Usage](https://chatgpt.com/settings/usage) rather than through a live percentage meter.
@@ -124,7 +132,8 @@ The CLI (`atomic usage --json`), RPC (`get_usage`), SDK (`getSubscriptionUsage()
 | `source` | Where the data came from: `"live"` (fresh provider check), `"recent_response"` (fallback from a recent model response), `"last_request"` (observed on the latest OpenAI response), or `"stored"` (saved in local/shared storage). |
 | `windows` | The usage windows reported for the account (`label`, `usedPercent`, `durationSeconds`, `resetsAt`). Unknown lengths or reset times are `null`. |
 | `limitReached` | Present when a ChatGPT plan-sharing account hit a usage limit (`code`, plus `actionLabel` and `actionUrl` when self-service management is available at `https://chatgpt.com/settings/usage`). Cleared automatically after a subsequent request succeeds. |
-| `usageUrl` | Link to manage usage in ChatGPT (`https://chatgpt.com/settings/usage`) for personal ChatGPT plan-sharing accounts. Omitted for workspace-admin-only limits. |
+| `usageUrl` | Link to manage usage in ChatGPT (`https://chatgpt.com/settings/usage`) for personal ChatGPT plan-sharing accounts, or to Claude's usage page (`https://claude.ai/settings/usage`) for a Claude login that cannot read usage. Omitted for workspace-admin-only limits. |
+| `usageAccount` | An opaque ID shared by every login Atomic knows belongs to the same subscription account (Claude logins to one Claude account; Codex and Sign in with ChatGPT logins to one ChatGPT account). Reports keep one entry per login; group entries by this field to show each account once. |
 | `plan`, `credits`, `resetCredits`, `extraUsage`, `creditCap`, `unlimitedWindows`, `rateLimits` | Extra details reported by specific providers. `rateLimits` are per-request or per-minute capacity headers, not subscription windows. |
 | `reason`, `message` | Machine-readable reason code and human-readable explanation when an account is unavailable, failed, or showing a fallback. |
 

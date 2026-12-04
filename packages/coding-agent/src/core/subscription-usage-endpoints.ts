@@ -721,3 +721,38 @@ export function requestRateLimitsFromHeaders(headers: Record<string, string>, no
 		];
 	});
 }
+
+const CLAUDE_PROFILE_URL = "https://api.anthropic.com/api/oauth/profile";
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+function uuidField(value: unknown): string | undefined {
+	const uuid = object(value)?.uuid;
+	return typeof uuid === "string" && UUID.test(uuid) ? uuid.toLowerCase() : undefined;
+}
+
+/** The Claude account and organization of a token with the user:profile scope, or nothing when the profile is unreadable. */
+export async function fetchClaudeAccountIdentity(
+	token: string,
+	signal: AbortSignal,
+	fetcher: typeof fetch = globalThis.fetch,
+): Promise<{ accountUuid: string; organizationUuid: string } | undefined> {
+	try {
+		const response = await fetcher(CLAUDE_PROFILE_URL, {
+			headers: {
+				accept: "application/json",
+				authorization: `Bearer ${token}`,
+				"anthropic-beta": "oauth-2025-04-20",
+				"x-app": "cli",
+			},
+			signal,
+		});
+		if (!response.ok) return undefined;
+		const payload = object(await response.json());
+		const accountUuid = uuidField(payload?.account);
+		const organizationUuid = uuidField(payload?.organization);
+		return accountUuid && organizationUuid ? { accountUuid, organizationUuid } : undefined;
+	} catch {
+		signal.throwIfAborted();
+		return undefined;
+	}
+}

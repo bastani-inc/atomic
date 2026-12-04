@@ -115,6 +115,50 @@ describe("Anthropic OAuth", () => {
 		assert.equal(fetchMock.mock.calls.length, 1);
 	});
 
+	it("keeps the Claude account and organization from token responses across refreshes", async () => {
+		const account = "11111111-1111-4111-8111-111111111111";
+		const organization = "22222222-2222-4222-8222-222222222222";
+		const other = "33333333-3333-4333-8333-333333333333";
+		const responses = [
+			{
+				access_token: "access-token",
+				refresh_token: "refresh-token",
+				expires_in: 3600,
+				account: { uuid: account, email_address: "user@example.com" },
+				organization: { uuid: organization, name: "Personal" },
+			},
+			{ access_token: "second-access", refresh_token: "second-refresh", expires_in: 3600 },
+			{
+				access_token: "third-access",
+				expires_in: 3600,
+				account: { uuid: other },
+				organization: { uuid: organization },
+			},
+		];
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => jsonResponse(responses.shift())),
+		);
+		const login = await anthropicOAuth.login({
+			signal: neverAbortedSignal,
+			notify: () => {},
+			prompt: async (prompt) => (prompt.type === "select" ? "copy_code" : "the-code"),
+		});
+		assert.equal(login.accountUuid, account);
+		assert.equal(login.organizationUuid, organization);
+		assert.doesNotMatch(JSON.stringify(login), /user@example\.com|Personal/);
+
+		const refreshed = await anthropicOAuth.refresh(login, neverAbortedSignal);
+		assert.equal(refreshed.access, "second-access");
+		assert.equal(refreshed.accountUuid, account);
+		assert.equal(refreshed.organizationUuid, organization);
+
+		const switched = await anthropicOAuth.refresh(refreshed, neverAbortedSignal);
+		assert.equal(switched.accountUuid, other);
+		assert.equal(switched.organizationUuid, organization);
+		assert.equal(switched.refresh, "second-refresh");
+	});
+
 	it("does not cut off a refresh token exchange the server may already have processed", async () => {
 		const timeout = vi
 			.spyOn(AbortSignal, "timeout")

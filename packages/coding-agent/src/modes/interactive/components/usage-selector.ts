@@ -15,12 +15,13 @@ import {
 	wrapTextWithAnsi,
 } from "@bastani/atomic-tui";
 import { renderLayoutFrame } from "@bastani/atomic-tui/dist/layout.js";
-import type { AccountUsage, UsageRow } from "../../../core/subscription-usage.js";
+import { type AccountUsage, mergeSameAccountUsage, type UsageRow } from "../../../core/subscription-usage.js";
 import type { UsageWindow } from "../../../core/subscription-usage-endpoints.js";
 import {
 	sanitizedUnlimitedWindows,
 	sanitizeUsageLabel,
 	usageDetailLines,
+	usageServiceName,
 } from "../../../core/subscription-usage-format.js";
 import {
 	CHATGPT_MANAGE_USAGE_LABEL,
@@ -106,10 +107,17 @@ function rowSignature(row: UsageRow): string {
 			plan: row.plan,
 			resetCredits: row.resetCredits,
 			usageUrl: row.usageUrl,
+			usageAccount: row.usageAccount,
 		});
 	}
 	if (row.status === "unavailable") {
-		return JSON.stringify({ name: row.name, status: row.status, reason: row.reason, usageUrl: row.usageUrl });
+		return JSON.stringify({
+			name: row.name,
+			status: row.status,
+			reason: row.reason,
+			usageUrl: row.usageUrl,
+			usageAccount: row.usageAccount,
+		});
 	}
 	return JSON.stringify({ name: row.name, status: row.status });
 }
@@ -310,15 +318,16 @@ export class UsageSelector implements Component {
 
 	private sortedRows(): UsageRow[] {
 		const current = this.options.currentProvider?.();
-		return Array.from(this.rows.values(), (row) => {
-			const hasFinite = hasWindows(row);
-			const tier = limitOf(row) !== undefined ? 3 : hasFinite ? 2 : hasVisibleUsage(row) ? 1 : 0;
-			const finitePercents = hasFinite
-				? row.windows.map((window) => window.usedPercent).filter((value) => Number.isFinite(value))
-				: [];
-			const highestFinite = finitePercents.length ? Math.max(...finitePercents) : 0;
-			return { row, tier, highestFinite };
-		})
+		return mergeSameAccountUsage(Array.from(this.rows.values()))
+			.map((row) => {
+				const hasFinite = hasWindows(row);
+				const tier = limitOf(row) !== undefined ? 3 : hasFinite ? 2 : hasVisibleUsage(row) ? 1 : 0;
+				const finitePercents = hasFinite
+					? row.windows.map((window) => window.usedPercent).filter((value) => Number.isFinite(value))
+					: [];
+				const highestFinite = finitePercents.length ? Math.max(...finitePercents) : 0;
+				return { row, tier, highestFinite };
+			})
 			.sort(
 				(a, b) =>
 					b.tier - a.tier ||
@@ -373,6 +382,20 @@ export class UsageSelector implements Component {
 			if (body.length) body.push("");
 			const id = row.provider === row.name ? "" : theme.fg("muted", ` · ${safeLabel(row.provider)}`);
 			add(`${theme.bold(safeLabel(row.name))}${id}`);
+			const sameAccount = "sameAccount" in row ? row.sameAccount : undefined;
+			if (sameAccount?.length) {
+				const logins = sameAccount.map((login) =>
+					login.provider === login.name
+						? safeLabel(login.name)
+						: `${safeLabel(login.name)} · ${safeLabel(login.provider)}`,
+				);
+				for (const line of wrapTextWithAnsi(
+					theme.fg("muted", `Same account as ${logins.join(", ")}`),
+					detailWidth,
+				)) {
+					body.push(`${indent}${line}`);
+				}
+			}
 			const limit = limitOf(row);
 			const unlimited = unlimitedOf(row);
 			const hasFinite = hasWindows(row);
@@ -438,14 +461,18 @@ export class UsageSelector implements Component {
 				}
 			} else {
 				const usageUrl = "usageUrl" in row && row.usageUrl ? webUrl(row.usageUrl) : undefined;
-				let detail = "Not available";
+				const details: string[] = [];
+				if (!usageUrl || row.status !== "unavailable" || row.reason !== "not_observed")
+					details.push("Not available");
 				if (usageUrl) {
 					const label = usageUrl.replace(/^https:\/\//, "");
 					const link = getCapabilities().hyperlinks ? hyperlink(label, usageUrl) : label;
-					detail = `See usage in ChatGPT: ${link}`;
+					details.push(`See usage in ${usageServiceName(usageUrl)}: ${link}`);
 				}
-				for (const line of wrapTextWithAnsi(theme.fg("muted", detail), detailWidth)) {
-					body.push(`${indent}${line}`);
+				for (const detail of details) {
+					for (const line of wrapTextWithAnsi(theme.fg("muted", detail), detailWidth)) {
+						body.push(`${indent}${line}`);
+					}
 				}
 			}
 		}
