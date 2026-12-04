@@ -6,11 +6,11 @@ This package is Atomic's fork of `@earendil-works/pi-ai`, published as `@bastani
 
 ### Added
 
-- Anthropic OAuth credentials keep the Claude `accountUuid` and `organizationUuid` from token responses, and credentials can record a provider-reported `usageAccountId`
+- Anthropic OAuth credentials now keep the Claude account and organization IDs (`accountUuid`, `organizationUuid`), and any credential can store an account ID its provider reported (`usageAccountId`)
 
 ### Fixed
 
-- A Responses or Codex stream that fails after HTTP 200 keeps the provider's `Retry-After` or `retry_after` advice, so an over-cap hint ends retries ([#7012](https://github.com/bastani-inc/atomic/issues/7012))
+- When a Responses or Codex stream fails after it has started, the provider's retry advice (`Retry-After` or `retry_after`) is kept, so a wait longer than the retry limit ends retries instead of triggering one that Atomic then refuses ([#7012](https://github.com/bastani-inc/atomic/issues/7012))
 
 ## [0.10.27] - 2026-12-02
 

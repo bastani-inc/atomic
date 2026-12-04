@@ -4,12 +4,12 @@
 
 ### Added
 
-- `/usage` and `atomic usage` show one row per subscription account, linking logins to one Claude, ChatGPT (Codex and Sign in with ChatGPT), or Copilot account, tokens naming the same user, and duplicate keys. Linked logins share the account's latest figures, including through shared storage. Reports add a `usageAccount` field to group logins
+- `/usage` and `atomic usage` show each subscription account once, even when you are signed in to it several times, such as through both Codex and Sign in with ChatGPT. Logins to one account also share its latest usage numbers, including across machines that share storage. Reports add a `usageAccount` field for grouping
 
 ### Fixed
 
-- A Claude login that cannot read usage, such as a setup token, links to Claude's usage page in `/usage`
-- Choosing a model with `/model` or model cycling asks its provider again after a long rate limit, so a limit that resets early no longer needs a CLI restart
+- A Claude login that can't read usage, such as a setup token, now links to Claude's usage page in `/usage`
+- After a long rate limit, picking a model with `/model` or model cycling checks with the provider again, so you no longer need to restart Atomic when the limit lifts early
 
 ## [0.10.28] - 2026-12-03
 
