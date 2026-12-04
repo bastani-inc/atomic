@@ -30,15 +30,15 @@ import { sanitizedUnlimitedWindows, sanitizeUsageLabel } from "./subscription-us
 import {
 	acceptsReportedAccount,
 	legacyUsageAccountKey,
+	loginUsageAccount,
 	needsClaudeAccountIdentity,
 	openAiDirectLocalAccountKey,
 	openAiDirectOpaqueTokenKey,
 	readUsageAccountKey,
 	recordUsageAccountIdentity,
-	rememberReportedAccount,
 	sameMeterUsageAccountKeys,
 	sharedUsageAccount,
-	sharedUsageAccountOfToken,
+	type UsageLogin,
 	type UsageProvider,
 } from "./subscription-usage-identity.js";
 import {
@@ -270,20 +270,25 @@ function loginSecrets(credential: Credential | undefined, token: string): string
 	return secrets;
 }
 
+/** Every provider with a login: a stored credential, or auth from the environment or a runtime override. */
+async function signedInProviders(runtime: ModelRuntime, signal?: AbortSignal): Promise<Set<string>> {
+	const credentials = await runtime.listCredentials({ signal });
+	return new Set([
+		...credentials.map(({ providerId }) => providerId),
+		...runtime
+			.getProviders()
+			.filter(({ id }) => runtime.getProviderAuthStatus(id, { refresh: false }).configured)
+			.map(({ id }) => id),
+	]);
+}
+
 export async function listUsageAccounts(
 	runtime: ModelRuntime,
 	current?: string,
 	signal?: AbortSignal,
 	subscriptionsOnly = false,
 ): Promise<UsageRow[]> {
-	const credentials = await runtime.listCredentials({ signal });
-	const catalog = runtime.getProviders();
-	const providers = new Set([
-		...credentials.map(({ providerId }) => providerId),
-		...catalog
-			.filter(({ id }) => runtime.getProviderAuthStatus(id, { refresh: false }).configured)
-			.map(({ id }) => id),
-	]);
+	const providers = await signedInProviders(runtime, signal);
 	const inspectSignal = signal ?? new AbortController().signal;
 	const rows = await Promise.all(
 		[...providers].map(async (provider): Promise<UsageRow | undefined> => {
@@ -335,17 +340,18 @@ export async function loadAccountUsage(
 	return usageAccount ? { ...usage, usageAccount } : usage;
 }
 
-async function sharedUsageAccountOf(
+/** The credential a login uses: its stored one, or the token from the environment or a runtime override. */
+async function effectiveCredential(
 	runtime: ModelRuntime,
 	provider: string,
-	signal: AbortSignal | undefined,
-): Promise<string | undefined> {
-	const contextSignal = signal ?? new AbortController().signal;
-	const context = await runtime[readSubscriptionUsageContext](provider, contextSignal);
+	signal: AbortSignal,
+): Promise<{ kind: UsageProvider; credential: Credential; stored: boolean } | undefined> {
+	const context = await runtime[readSubscriptionUsageContext](provider, signal);
 	const { kind, status } = accountTypeFromContext(runtime, provider, context);
 	if (!kind) return undefined;
-	if (context.rawCredential && !context.isRuntimeOverride) return sharedUsageAccount(kind, context.rawCredential);
-	const credential = await runtime[readSubscriptionCredential](provider, contextSignal);
+	if (context.rawCredential && !context.isRuntimeOverride)
+		return { kind, credential: context.rawCredential, stored: true };
+	const credential = await runtime[readSubscriptionCredential](provider, signal);
 	let token: string | undefined;
 	if (isTokenUsageKind(kind)) {
 		const resolved = resolveTokenUsageAuth({
@@ -363,7 +369,25 @@ async function sharedUsageAccountOf(
 	} else if (kind === "claude" && !context.hasConfiguredApiKey) {
 		token = process.env.ANTHROPIC_OAUTH_TOKEN;
 	}
-	return token ? sharedUsageAccountOfToken(kind, token) : undefined;
+	return token?.trim() ? { kind, credential: { type: "api_key", key: token.trim() }, stored: false } : undefined;
+}
+
+async function sharedUsageAccountOf(
+	runtime: ModelRuntime,
+	provider: string,
+	signal: AbortSignal | undefined,
+): Promise<string | undefined> {
+	const contextSignal = signal ?? new AbortController().signal;
+	const login = await effectiveCredential(runtime, provider, contextSignal);
+	if (!login) return undefined;
+	if (sharedUsageAccount(login.kind, login.credential)) return sharedUsageAccount(login.kind, login.credential);
+	const others: UsageLogin[] = [];
+	for (const other of await signedInProviders(runtime, contextSignal)) {
+		if (other === provider) continue;
+		const used = await effectiveCredential(runtime, other, contextSignal);
+		if (used) others.push({ provider: other, kind: used.kind, credential: used.credential });
+	}
+	return loginUsageAccount({ provider, kind: login.kind, credential: login.credential }, others);
 }
 
 function usageRank(row: UsageRow): number {
@@ -709,7 +733,6 @@ async function resolveAccountUsage(
 							reportedAccount = id;
 						},
 					);
-					if (reportedAccount && !requestPersistable) rememberReportedAccount(fetchKind, token, reportedAccount);
 					if (reportedAccount && requestPersistable && acceptsReportedAccount(fetchKind, currentSnapshot)) {
 						await runtime[recordUsageAccountIdentity](
 							provider,

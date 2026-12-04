@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import type { Credential } from "@bastani/atomic-ai";
 import { codexAccountId } from "./provider-account.ts";
+import { resolveStaticConfigValue } from "./resolve-config-value.ts";
 import type { SubscriptionProvider } from "./subscription-usage-endpoints.js";
 import { isCopilotEnterpriseOAuth, isCopilotRawToken } from "./subscription-usage-token-auth.js";
 
@@ -106,35 +107,43 @@ function subscriptionAccount(kind: UsageProvider, credential: Credential): reado
 	return principal && [kind, ...principal];
 }
 
-/** Account IDs usage checks reported for logins without a stored credential, keyed by a per-process digest. */
-const reportedForUnstoredLogins = new Map<string, string>();
-
-function tokenSlot(kind: UsageProvider, token: string): string {
-	return createHmac("sha256", PROCESS_OPAQUE_TOKEN_KEY).update(`reported\0${kind}\0${token.trim()}`).digest("hex");
+/** The credential itself, compared in memory only: the same key, or the same access and refresh token. */
+export function credentialSecret(credential: Credential): string | undefined {
+	if (credential.type === "oauth") return `${credential.access}\0${credential.refresh}`;
+	const key = credential.key === undefined ? undefined : resolveStaticConfigValue(credential.key)?.trim();
+	return key || undefined;
 }
 
-/** Remember, for this process, the account a usage check reported for a token no stored login records it on. */
-export function rememberReportedAccount(kind: UsageProvider, token: string, accountId: string): void {
-	if (ACCOUNT_ID_RE.test(accountId)) reportedForUnstoredLogins.set(tokenSlot(kind, token), accountId);
+export interface UsageLogin {
+	readonly provider: string;
+	readonly kind: UsageProvider;
+	readonly credential: Credential;
 }
 
 /**
- * The account ID of a login that has only a token in use (an environment variable or a runtime override), under the
- * same rules as a stored login holding that token as a key.
+ * The account ID of a login, the same in every process: its proven account; else, when other logins of the same type
+ * hold the identical credential, the proven account of any of them or the first of their provider IDs, so the same key
+ * saved twice or exported in the environment shows once. Credentials are compared, never hashed.
  */
-export function sharedUsageAccountOfToken(kind: UsageProvider, token: string): string | undefined {
-	const key = token.trim();
-	if (!key) return undefined;
-	const reported = reportedForUnstoredLogins.get(tokenSlot(kind, key));
-	return sharedUsageAccount(kind, { type: "api_key", key, ...(reported ? { usageAccountId: reported } : {}) });
-}
-
-/** The credential itself, for logins whose account is unknown: the same key or login under two names is one meter. */
-function sameCredential(kind: UsageProvider, credential: Credential): string | undefined {
-	const secret = credential.type === "oauth" ? `${credential.access}\0${credential.refresh}` : credential.key?.trim();
-	return secret
-		? createHmac("sha256", PROCESS_OPAQUE_TOKEN_KEY).update(`${kind}\0${secret}`).digest("hex")
-		: undefined;
+export function loginUsageAccount(login: UsageLogin, others: readonly UsageLogin[]): string | undefined {
+	const proven = sharedUsageAccount(login.kind, login.credential);
+	if (proven) return proven;
+	const secret = credentialSecret(login.credential);
+	if (!secret) return undefined;
+	const same = others.filter(
+		(other) =>
+			other.kind === login.kind &&
+			other.provider !== login.provider &&
+			credentialSecret(other.credential) === secret,
+	);
+	for (const other of same) {
+		const account = sharedUsageAccount(other.kind, other.credential);
+		if (account) return account;
+	}
+	const first = [login.provider, ...same.map((other) => other.provider)].sort()[0]!;
+	return createHash("sha256")
+		.update(JSON.stringify(["subscription-login", login.kind, first]))
+		.digest("hex");
 }
 
 function storageKey(kind: UsageProvider, identity: readonly (string | undefined)[]): string {
@@ -144,15 +153,17 @@ function storageKey(kind: UsageProvider, identity: readonly (string | undefined)
 }
 
 /**
- * One ID for every login known to share an account and meter, so their usage rows merge: the proven account, else
- * (within this process only) the identical credential. Readings stay stored per login type.
+ * One ID for every login proven to share an account and meter, so their usage rows merge. Readings stay stored per
+ * login type. Logins without proof have none here; see {@link loginUsageAccount}.
  */
 export function sharedUsageAccount(kind: UsageProvider, credential: Credential): string | undefined {
 	const account = subscriptionAccount(kind, credential);
-	if (!account) return sameCredential(kind, credential);
-	return createHash("sha256")
-		.update(JSON.stringify(["subscription-account", ...account]))
-		.digest("hex");
+	return (
+		account &&
+		createHash("sha256")
+			.update(JSON.stringify(["subscription-account", ...account]))
+			.digest("hex")
+	);
 }
 
 /**

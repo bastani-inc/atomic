@@ -339,11 +339,10 @@ test("Copilot logins to one GitHub user merge once a usage check names the user"
 	assert.notEqual(rows[2]?.usageAccount, rows[0]?.usageAccount);
 	assert.equal((await credentials.read("copilot-work"))?.usageAccountId, "a".repeat(32));
 	assert.deepEqual(
-		mergeSameAccountUsage(rows).map((row) => [row.provider, row.sameAccount?.map((login) => login.provider)]),
-		[
-			["github-copilot", ["copilot-work"]],
-			["copilot-bob", undefined],
-		],
+		mergeSameAccountUsage(rows).map((row) =>
+			[row.provider, ...(row.sameAccount ?? []).map((login) => login.provider)].sort(),
+		),
+		[["copilot-work", "github-copilot"], ["copilot-bob"]],
 	);
 	assert.doesNotMatch(JSON.stringify(rows), /analytics_tracking_id|a{32}|b{32}/);
 });
@@ -408,7 +407,7 @@ test("the same API key under two names is one account; different keys of one use
 });
 
 test("a login from an environment variable links with a saved login holding the same token or account", async () => {
-	vi.stubEnv("COPILOT_GITHUB_TOKEN", "gho_alice_env");
+	vi.stubEnv("COPILOT_GITHUB_TOKEN", "gho_alice_cli");
 	vi.stubEnv("ANTHROPIC_OAUTH_TOKEN", "sk-ant-oat01-shared-setup");
 	try {
 		const runtime = await ModelRuntime.create({
@@ -430,8 +429,8 @@ test("a login from an environment variable links with a saved login holding the 
 				}),
 			globalThis.fetch,
 		);
-		const envCopilot = await loadAccountUsage(runtime, "github-copilot", undefined, { fetch });
 		const savedCopilot = await loadAccountUsage(runtime, "copilot-work", undefined, { fetch });
+		const envCopilot = await loadAccountUsage(runtime, "github-copilot", undefined, { fetch });
 		assert.ok(envCopilot.usageAccount);
 		assert.equal(envCopilot.usageAccount, savedCopilot.usageAccount);
 
