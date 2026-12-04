@@ -432,6 +432,7 @@ export function createRpcCommandHandler({
 					);
 				}
 				await session.setModel(model, {
+					recheckRateLimits: true,
 					...(command.persist === true ? { persist: true } : {}),
 					...(command.thinkingLevel !== undefined ? { thinkingLevel: command.thinkingLevel } : {}),
 				});

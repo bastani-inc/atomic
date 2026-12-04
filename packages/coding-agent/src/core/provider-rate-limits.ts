@@ -581,6 +581,30 @@ export function recordProviderRetryHint(provider: string | undefined, error: unk
 		extendLimit(scope, kind === "quota_exhausted" ? "unavailable" : "cooldown", retryAfterMs);
 }
 
+/**
+ * Forget every cooldown and exhausted quota recorded for `provider`, its models and its accounts, so the next
+ * request asks the server again. Configured request budgets stay in force.
+ */
+export function clearProviderRateLimits(provider: string): void {
+	const entry = state.providers.get(provider);
+	if (entry) {
+		entry.cooldownUntil = 0;
+		entry.unavailableUntil = 0;
+		entry.consecutiveLimits = 0;
+		entry.sharedCooldownUntil = undefined;
+		entry.serverCooldownUntil = undefined;
+		entry.modelCooldowns = undefined;
+	}
+	const modelPrefix = modelLimitKey(provider, "");
+	for (const key of state.providers.keys()) if (key.startsWith(modelPrefix)) state.providers.delete(key);
+	for (const account of state.providerAccounts?.get(provider) ?? []) {
+		const accountPrefix = accountLimitKey(account, "");
+		for (const key of state.accounts?.keys() ?? [])
+			if (key === account || key.startsWith(accountPrefix)) state.accounts?.delete(key);
+	}
+	state.providerAccounts?.delete(provider);
+}
+
 export function recordProviderSuccess(provider: string, model?: string, account?: string): void {
 	for (const limit of scopedLimits(provider, model, account ?? null)) limit.consecutiveLimits = 0;
 }
