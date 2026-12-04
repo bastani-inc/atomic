@@ -107,7 +107,8 @@ test("a Claude login that cannot read usage and has no shared reading links to C
 		assert.equal(row.status === "unavailable" && row.reason, "needs_profile_scope", provider);
 		assert.equal(row.status === "unavailable" && row.usageUrl, "https://claude.ai/settings/usage", provider);
 	}
-	assert.equal((await loadAccountUsage(runtime, "anthropic-3", undefined, { fetch })).usageAccount, undefined);
+	const setupToken = (await loadAccountUsage(runtime, "anthropic-3", undefined, { fetch })).usageAccount;
+	assert.notEqual(setupToken, (await loadAccountUsage(runtime, "anthropic", undefined, { fetch })).usageAccount);
 	assert.match(
 		formatUsageReport({ accounts: [await loadAccountUsage(runtime, "anthropic-3", undefined, { fetch })] }),
 		/Not available\. See usage in Claude: https:\/\/claude\.ai\/settings\/usage/,
@@ -309,4 +310,99 @@ test("a Sign in with ChatGPT login shows the quota a Codex login to its account 
 		"openai",
 	);
 	assert.equal(bob.status === "unavailable" && bob.reason, "not_observed");
+});
+
+const jwt = (claims: object) => `header.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.signature`;
+
+test("Copilot logins to one GitHub user merge once a usage check names the user", async () => {
+	const credentials = AuthStorage.inMemory({
+		"github-copilot": { type: "api_key", key: "github_pat_alice_laptop" },
+		"copilot-work": { type: "api_key", key: "gho_alice_cli" },
+		"copilot-bob": { type: "api_key", key: "gho_bob_cli" },
+	});
+	const runtime = await ModelRuntime.create({ credentials, modelsPath: null, allowModelNetwork: false });
+	runtime.registerProvider("copilot-work", { aliasOf: "github-copilot", name: "Copilot Work" });
+	runtime.registerProvider("copilot-bob", { aliasOf: "github-copilot", name: "Bob's Copilot" });
+	await runtime.whenRegistrationRefreshesSettled();
+	const fetch = Object.assign(async (_input: RequestInfo | URL, init?: RequestInit) => {
+		const bob = new Headers(init?.headers).get("authorization")?.includes("bob");
+		return Response.json({
+			analytics_tracking_id: bob ? "b".repeat(32) : "a".repeat(32),
+			quota_snapshots: { premium_interactions: { percent_remaining: 40 } },
+		});
+	}, globalThis.fetch);
+	const rows: AccountUsage[] = [];
+	for (const provider of ["github-copilot", "copilot-work", "copilot-bob"])
+		rows.push(await loadAccountUsage(runtime, provider, undefined, { fetch }));
+	assert.ok(rows[0]?.usageAccount);
+	assert.equal(rows[1]?.usageAccount, rows[0]?.usageAccount);
+	assert.notEqual(rows[2]?.usageAccount, rows[0]?.usageAccount);
+	assert.equal((await credentials.read("copilot-work"))?.usageAccountId, "a".repeat(32));
+	assert.deepEqual(
+		mergeSameAccountUsage(rows).map((row) => [row.provider, row.sameAccount?.map((login) => login.provider)]),
+		[
+			["github-copilot", ["copilot-work"]],
+			["copilot-bob", undefined],
+		],
+	);
+	assert.doesNotMatch(JSON.stringify(rows), /analytics_tracking_id|a{32}|b{32}/);
+});
+
+test("OAuth logins whose tokens name the same issuer and subject merge; other subjects stay apart", async () => {
+	const login = (sub: string, jti: string) => ({
+		type: "oauth" as const,
+		access: jwt({ iss: "https://auth.kimi.com", sub, jti }),
+		refresh: `refresh-${jti}`,
+		expires,
+	});
+	const runtime = await ModelRuntime.create({
+		credentials: AuthStorage.inMemory({
+			"kimi-coding": login("user-1", "laptop"),
+			"kimi-work": login("user-1", "desktop"),
+			"kimi-other": login("user-2", "other"),
+		}),
+		modelsPath: null,
+		allowModelNetwork: false,
+	});
+	runtime.registerProvider("kimi-work", { aliasOf: "kimi-coding", name: "Kimi Work" });
+	runtime.registerProvider("kimi-other", { aliasOf: "kimi-coding", name: "Kimi Other" });
+	await runtime.whenRegistrationRefreshesSettled();
+	vi.stubEnv("ATOMIC_OFFLINE", "1");
+	try {
+		const ids = [];
+		for (const provider of ["kimi-coding", "kimi-work", "kimi-other"])
+			ids.push((await loadAccountUsage(runtime, provider)).usageAccount);
+		assert.ok(ids[0]);
+		assert.equal(ids[1], ids[0]);
+		assert.ok(ids[2]);
+		assert.notEqual(ids[2], ids[0]);
+	} finally {
+		vi.unstubAllEnvs();
+	}
+});
+
+test("the same API key under two names is one account; different keys of one user are not", async () => {
+	const runtime = await ModelRuntime.create({
+		credentials: AuthStorage.inMemory({
+			zai: { type: "api_key", key: "zai-shared.key" },
+			"zai-copy": { type: "api_key", key: "zai-shared.key" },
+			openrouter: { type: "oauth", access: "sk-or-v1-first", refresh: "r1", expires },
+			"openrouter-2": { type: "oauth", access: "sk-or-v1-second", refresh: "r2", expires },
+		}),
+		modelsPath: null,
+		allowModelNetwork: false,
+	});
+	runtime.registerProvider("zai-copy", { aliasOf: "zai", name: "Z.AI copy" });
+	runtime.registerProvider("openrouter-2", { aliasOf: "openrouter", name: "OpenRouter 2" });
+	await runtime.whenRegistrationRefreshesSettled();
+	vi.stubEnv("ATOMIC_OFFLINE", "1");
+	try {
+		const id = async (provider: string) => (await loadAccountUsage(runtime, provider)).usageAccount;
+		assert.ok(await id("zai"));
+		assert.equal(await id("zai-copy"), await id("zai"));
+		assert.notEqual(await id("openrouter-2"), await id("openrouter"));
+		assert.doesNotMatch(String(await id("zai")), /zai-shared/);
+	} finally {
+		vi.unstubAllEnvs();
+	}
 });

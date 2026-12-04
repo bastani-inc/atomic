@@ -20,6 +20,8 @@ export interface ApiKeyCredential {
 	env?: ProviderEnv;
 	/** Atomic's non-secret identity for an opaque subscription login. */
 	usageObservationId?: string;
+	/** The provider's non-secret ID for the account a usage check reported this login belongs to. */
+	usageAccountId?: string;
 	/**
 	 * GitHub Copilot only: the model IDs the key's account lists in its model picker, saved by a model
 	 * refresh that read the account's list with this key. A replaced key starts without them.
@@ -42,6 +44,8 @@ export interface OAuthCredential extends OAuthCredentials {
 	type: "oauth";
 	/** Atomic's non-secret identity for an opaque subscription login. */
 	usageObservationId?: string;
+	/** The provider's non-secret ID for the account a usage check reported this login belongs to. */
+	usageAccountId?: string;
 }
 
 /** One type-tagged credential per provider — the shape of today's auth.json. */

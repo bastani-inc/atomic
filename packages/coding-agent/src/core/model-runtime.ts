@@ -113,10 +113,10 @@ import {
 	type UsageAccountKeyMatch,
 } from "./subscription-usage-credential.js";
 import {
-	type ClaudeAccountIdentity,
 	isUsageCredential,
 	readUsageAccountKey,
 	recordUsageAccountIdentity,
+	type UsageAccountIdentity,
 	type UsageProvider,
 	usageAccountKey,
 	usageCredentialToken,
@@ -973,10 +973,10 @@ export class ModelRuntime implements Models {
 	[recordUsageAccountIdentity](
 		provider: string,
 		token: string,
-		identity: ClaudeAccountIdentity,
+		identity: UsageAccountIdentity,
 		signal: AbortSignal,
 	): Promise<void> {
-		return this.credentials.recordClaudeAccountIdentity(provider, token, identity, signal);
+		return this.credentials.recordUsageAccountIdentity(provider, token, identity, signal);
 	}
 
 	/** Return stored credential metadata synchronously without refreshing auth. */

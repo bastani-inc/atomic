@@ -8,10 +8,16 @@ export type UsageProvider = SubscriptionProvider | "openai-direct";
 export const readUsageAccountKey = Symbol("readUsageAccountKey");
 export const recordUsageAccountIdentity = Symbol("recordUsageAccountIdentity");
 
-/** The Claude account and organization of a login, as Anthropic's token and profile responses name them. */
-export interface ClaudeAccountIdentity {
-	readonly accountUuid: string;
-	readonly organizationUuid: string;
+/** What a login records once it learns its account: Claude's organization and account, or a reported account ID. */
+export type UsageAccountIdentity = { accountUuid: string; organizationUuid: string } | { usageAccountId: string };
+
+/** Whether a stored login already records the account it belongs to. */
+export function hasUsageAccountIdentity(credential: Credential): boolean {
+	return (
+		credential.usageAccountId !== undefined ||
+		(credential.type === "oauth" &&
+			(credential.accountUuid !== undefined || credential.organizationUuid !== undefined))
+	);
 }
 
 export function isUsageCredential(kind: UsageProvider, credential: Credential | undefined): credential is Credential {
@@ -56,6 +62,58 @@ function claudeAccountIdentity(credential: Credential): readonly string[] | unde
 		: undefined;
 }
 
+const ACCOUNT_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
+
+/** The issuer and subject a signed (JWT) access token names: one principal, whichever login holds it. */
+function tokenPrincipal(token: string | undefined): readonly string[] | undefined {
+	const payload = token?.split(".");
+	if (payload?.length !== 3 || !payload[1]) return undefined;
+	try {
+		const claims: { iss?: unknown; sub?: unknown } | null = JSON.parse(
+			Buffer.from(payload[1], "base64url").toString("utf8"),
+		);
+		return typeof claims?.iss === "string" && claims.iss && typeof claims.sub === "string" && claims.sub
+			? ["jwt", claims.iss, claims.sub]
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The account a login is proven to belong to, named the same way for every login of that account and meter:
+ * - the provider names it: Claude's organization and account; ChatGPT's workspace and user for Codex and Sign in with
+ *   ChatGPT, which draw from one plan; or an account ID a usage check reported, such as Copilot's GitHub user;
+ * - or its access token is a JWT naming an issuer and subject.
+ * Logins without proof have none and keep their own rows.
+ */
+function subscriptionAccount(kind: UsageProvider, credential: Credential): readonly string[] | undefined {
+	if (kind === "claude") {
+		const identity = claudeAccountIdentity(credential);
+		return identity && ["claude", ...identity];
+	}
+	if (kind === "codex" || kind === "openai-direct") {
+		if (credential.type !== "oauth") return undefined;
+		const subject = chatGptSubject(credential.access);
+		const workspace =
+			codexAccountId(credential.access) ??
+			(typeof credential.accountId === "string" ? credential.accountId : undefined);
+		return subject && workspace ? ["chatgpt", "account", workspace, subject] : undefined;
+	}
+	const reported = credential.usageAccountId;
+	if (typeof reported === "string" && ACCOUNT_ID_RE.test(reported)) return [kind, "account", reported];
+	const principal = credential.type === "oauth" ? tokenPrincipal(credential.access) : undefined;
+	return principal && [kind, ...principal];
+}
+
+/** The credential itself, for logins whose account is unknown: the same key or login under two names is one meter. */
+function sameCredential(kind: UsageProvider, credential: Credential): string | undefined {
+	const secret = credential.type === "oauth" ? `${credential.access}\0${credential.refresh}` : credential.key?.trim();
+	return secret
+		? createHmac("sha256", PROCESS_OPAQUE_TOKEN_KEY).update(`${kind}\0${secret}`).digest("hex")
+		: undefined;
+}
+
 function storageKey(kind: UsageProvider, identity: readonly (string | undefined)[]): string {
 	return createHash("sha256")
 		.update(JSON.stringify([kind, ...identity]))
@@ -63,35 +121,15 @@ function storageKey(kind: UsageProvider, identity: readonly (string | undefined)
 }
 
 /**
- * The real account a login belongs to, named the same way for every login type that meters that account: Claude by its
- * organization and account, ChatGPT by its workspace and user for both Codex and Sign in with ChatGPT logins, which
- * draw from one plan. Logins whose account is unknown, such as Claude setup tokens, have none.
- */
-function subscriptionAccount(kind: UsageProvider, credential: Credential): readonly string[] | undefined {
-	if (kind === "claude") {
-		const identity = claudeAccountIdentity(credential);
-		return identity && ["claude", ...identity];
-	}
-	if (credential.type !== "oauth" || (kind !== "codex" && kind !== "openai-direct")) return undefined;
-	const subject = chatGptSubject(credential.access);
-	const workspace =
-		codexAccountId(credential.access) ??
-		(typeof credential.accountId === "string" ? credential.accountId : undefined);
-	return subject && workspace ? ["chatgpt", "account", workspace, subject] : undefined;
-}
-
-/**
- * One ID for every login known to belong to the same subscription account, whatever the login type, so their usage rows
- * merge. Readings stay stored per login type: each type records what its own requests and checks observe.
+ * One ID for every login known to share an account and meter, so their usage rows merge: the proven account, else
+ * (within this process only) the identical credential. Readings stay stored per login type.
  */
 export function sharedUsageAccount(kind: UsageProvider, credential: Credential): string | undefined {
 	const account = subscriptionAccount(kind, credential);
-	return (
-		account &&
-		createHash("sha256")
-			.update(JSON.stringify(["subscription-account", ...account]))
-			.digest("hex")
-	);
+	if (!account) return sameCredential(kind, credential);
+	return createHash("sha256")
+		.update(JSON.stringify(["subscription-account", ...account]))
+		.digest("hex");
 }
 
 /**
@@ -109,36 +147,47 @@ export function needsClaudeAccountIdentity(kind: UsageProvider, credential: Cred
 	return kind === "claude" && credential?.type === "oauth" && claudeAccountIdentity(credential) === undefined;
 }
 
+/** Whether a usage check's reported account ID would be this login's first proof of its account. */
+export function acceptsReportedAccount(kind: UsageProvider, credential: Credential | undefined): boolean {
+	return kind === "copilot" && credential !== undefined && subscriptionAccount(kind, credential) === undefined;
+}
+
+/** The storage identity of a login keyed by its account: the provider's own form for ChatGPT, else its account. */
+function accountStorageIdentity(
+	kind: UsageProvider,
+	credential: Credential,
+): readonly (string | undefined)[] | undefined {
+	if (kind === "claude") return claudeAccountIdentity(credential);
+	if (kind === "codex" || kind === "openai-direct") {
+		if (credential.type !== "oauth") return undefined;
+		const subject = chatGptSubject(credential.access);
+		const workspace =
+			codexAccountId(credential.access) ??
+			(typeof credential.accountId === "string" ? credential.accountId : undefined);
+		// Direct ChatGPT limits are per-user; never merge different members by workspace alone without subject.
+		if (kind === "openai-direct") return subject ? ["account", workspace, subject] : undefined;
+		return workspace ? ["account", workspace, subject] : undefined;
+	}
+	const account = subscriptionAccount(kind, credential);
+	return account && ["account", ...account.slice(1)];
+}
+
 /**
  * The per-login key a login's readings were stored under before it was keyed by its account, for logins that now have
- * an account key. Readings found only there are carried over.
+ * an account key. Readings found only there are carried over. ChatGPT logins were always keyed by account.
  */
 export function legacyUsageAccountKey(kind: UsageProvider, credential: Credential): string | undefined {
 	const loginId = credential.usageObservationId;
-	if (kind !== "claude" || !claudeAccountIdentity(credential)) return undefined;
+	if (kind === "codex" || kind === "openai-direct" || !accountStorageIdentity(kind, credential)) return undefined;
 	return typeof loginId === "string" && UUID_RE.test(loginId) ? storageKey(kind, ["login", loginId]) : undefined;
 }
 
 /** Never key shared storage by an alias or by a digest of an access or refresh token. */
 export function usageAccountKey(kind: UsageProvider, credential: Credential): string | undefined {
 	const loginId = credential.usageObservationId;
-	let identity: readonly (string | undefined)[] | undefined =
-		kind === "claude" ? claudeAccountIdentity(credential) : undefined;
-	if (credential.type === "oauth" && (kind === "codex" || kind === "openai-direct")) {
-		const subject = chatGptSubject(credential.access);
-		const workspace =
-			codexAccountId(credential.access) ??
-			(typeof credential.accountId === "string" ? credential.accountId : undefined);
-		if (kind === "openai-direct") {
-			// Direct ChatGPT limits are per-user; never merge different members by workspace alone without subject.
-			if (subject) identity = ["account", workspace, subject];
-		} else if (workspace) {
-			identity = ["account", workspace, subject];
-		}
-	}
-	if (!identity && typeof loginId === "string" && UUID_RE.test(loginId)) {
-		identity = ["login", loginId];
-	}
+	const identity =
+		accountStorageIdentity(kind, credential) ??
+		(typeof loginId === "string" && UUID_RE.test(loginId) ? ["login", loginId] : undefined);
 	return identity && storageKey(kind, identity);
 }
 

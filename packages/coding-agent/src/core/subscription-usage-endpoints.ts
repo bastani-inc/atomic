@@ -596,6 +596,7 @@ export async function fetchSubscriptionUsage(
 	signal: AbortSignal,
 	fetcher = globalThis.fetch,
 	extraSecrets: readonly string[] = [],
+	onAccount?: (accountId: string) => void,
 ): Promise<UsageFetchResult> {
 	const secrets = [token, ...extraSecrets];
 	const headers = new Headers({
@@ -627,6 +628,9 @@ export async function fetchSubscriptionUsage(
 	}
 	if (!("payload" in reply)) return reply;
 	const { payload } = reply;
+	const reportedAccount = provider === "copilot" ? payload.analytics_tracking_id : undefined;
+	if (typeof reportedAccount === "string" && /^[A-Za-z0-9_-]{8,128}$/.test(reportedAccount))
+		onAccount?.(reportedAccount);
 	if (provider === "zai" || provider === "zai-cn") {
 		const envelopeError = zaiEnvelopeError(payload);
 		if (envelopeError) return envelopeError;

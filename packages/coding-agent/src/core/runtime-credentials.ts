@@ -5,8 +5,9 @@ import { containsCredential, containsCredentialValue } from "./credential-screen
 import { resolveConfigValue, resolveStaticConfigValue } from "./resolve-config-value.ts";
 import type { UsageAccountKeyMatch } from "./subscription-usage-credential.js";
 import {
-	type ClaudeAccountIdentity,
+	hasUsageAccountIdentity,
 	isUsageCredential,
+	type UsageAccountIdentity,
 	type UsageProvider,
 	usageAccountKey,
 	usageCredentialToken,
@@ -188,20 +189,27 @@ export class RuntimeCredentials implements CredentialStore {
 		return matchesRaw(stamped) ? usageAccountKey(kind, stamped) : undefined;
 	}
 
-	/** Record the Claude account of a stored login that still uses `token`; a login replaced meanwhile is left alone. */
-	async recordClaudeAccountIdentity(
+	/**
+	 * Record the account a stored login belongs to, once, on the login that still uses `token`; a login replaced
+	 * meanwhile, or one whose account is already recorded, is left alone.
+	 */
+	async recordUsageAccountIdentity(
 		provider: string,
 		token: string,
-		identity: ClaudeAccountIdentity,
+		identity: UsageAccountIdentity,
 		signal: AbortSignal,
 	): Promise<void> {
 		if (this.overrides.has(provider) || !(this.store instanceof AuthStorage)) return;
 		await this.store.modify(
 			provider,
-			async (latest) =>
-				latest?.type === "oauth" && latest.access === token && latest.accountUuid === undefined
-					? { ...latest, ...identity }
-					: undefined,
+			async (latest) => {
+				if (!latest || hasUsageAccountIdentity(latest)) return undefined;
+				const holds =
+					latest.type === "oauth"
+						? latest.access === token || latest.refresh === token
+						: latest.key !== undefined && resolveStaticConfigValue(latest.key) === token;
+				return holds ? { ...latest, ...identity } : undefined;
+			},
 			{ signal },
 		);
 	}

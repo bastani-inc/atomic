@@ -28,6 +28,7 @@ import {
 } from "./subscription-usage-endpoints.js";
 import { sanitizedUnlimitedWindows, sanitizeUsageLabel } from "./subscription-usage-format.js";
 import {
+	acceptsReportedAccount,
 	legacyUsageAccountKey,
 	needsClaudeAccountIdentity,
 	openAiDirectLocalAccountKey,
@@ -674,7 +675,26 @@ async function resolveAccountUsage(
 						...loginSecrets(resolvedCredential ?? credential, token),
 						...loginSecrets(currentSnapshot, token),
 					];
-					const result = await fetchSubscriptionUsage(fetchKind, token, accountId, signal, options.fetch, secrets);
+					let reportedAccount: string | undefined;
+					const result = await fetchSubscriptionUsage(
+						fetchKind,
+						token,
+						accountId,
+						signal,
+						options.fetch,
+						secrets,
+						(id) => {
+							reportedAccount = id;
+						},
+					);
+					if (reportedAccount && requestPersistable && acceptsReportedAccount(fetchKind, currentSnapshot)) {
+						await runtime[recordUsageAccountIdentity](
+							provider,
+							token,
+							{ usageAccountId: reportedAccount },
+							signal,
+						);
+					}
 					if (
 						result.status === "ready" &&
 						requestPersistable &&

@@ -6,7 +6,7 @@ This package is Atomic's fork of `@earendil-works/pi-ai`, published as `@bastani
 
 ### Added
 
-- Anthropic OAuth credentials keep the Claude `accountUuid` and `organizationUuid` from token responses
+- Anthropic OAuth credentials keep the Claude `accountUuid` and `organizationUuid` from token responses, and credentials can record a provider-reported `usageAccountId`
 
 ### Fixed
 

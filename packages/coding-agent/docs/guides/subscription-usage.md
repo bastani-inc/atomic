@@ -60,9 +60,9 @@ Pay-per-token API keys (such as an OpenAI API key, an Anthropic `sk-ant-api…` 
 
 ## Several logins to one account
 
-Logins to the same account show as one row, headed by the login whose figures it shows, with the others under **Same account as**. This covers Claude logins to one Claude account, and Codex and Sign in with ChatGPT logins to one ChatGPT workspace and user. They share the account's latest figures, including through shared storage, so a Sign in with ChatGPT login shows the quota a Codex login checked. Existing Claude logins join their account's row after their next refresh or usage check.
+Logins to the same account show as one row, headed by the login whose figures it shows, with the others under **Same account as**. Atomic links logins when it can tell they share an account: one Claude account, one ChatGPT workspace and user (Codex and Sign in with ChatGPT alike), one GitHub user for Copilot, a sign-in token naming the same user, or the same key saved twice. Linked logins share the account's latest figures, including through shared storage, so a Sign in with ChatGPT login shows the quota a Codex login checked. Existing logins join their account's row after their next refresh or usage check.
 
-Claude setup tokens, `ANTHROPIC_OAUTH_TOKEN`, and other providers' logins keep their own rows. A Claude login that cannot read usage, such as a setup token, shows **Not available** with a link to [Claude Settings → Usage](https://claude.ai/settings/usage); press `m` to open it.
+Logins Atomic cannot link, such as different OpenRouter keys (each has its own limit), keep their own rows. A Claude login that cannot read usage, such as a setup token, shows **Not available** with a link to [Claude Settings → Usage](https://claude.ai/settings/usage); press `m` to open it.
 
 ## When a ChatGPT plan reaches its limit
 

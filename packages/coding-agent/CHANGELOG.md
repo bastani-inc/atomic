@@ -4,7 +4,7 @@
 
 ### Added
 
-- `/usage` and `atomic usage` show one row per subscription account: Claude logins to one Claude account, and Codex and Sign in with ChatGPT logins to one ChatGPT account. Logins share the account's latest figures, including through shared storage. Reports add a `usageAccount` field to group logins
+- `/usage` and `atomic usage` show one row per subscription account, linking logins to one Claude, ChatGPT (Codex and Sign in with ChatGPT), or Copilot account, tokens naming the same user, and duplicate keys. Linked logins share the account's latest figures, including through shared storage. Reports add a `usageAccount` field to group logins
 
 ### Fixed
 
