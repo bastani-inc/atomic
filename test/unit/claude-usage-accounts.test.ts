@@ -406,3 +406,42 @@ test("the same API key under two names is one account; different keys of one use
 		vi.unstubAllEnvs();
 	}
 });
+
+test("a login from an environment variable links with a saved login holding the same token or account", async () => {
+	vi.stubEnv("COPILOT_GITHUB_TOKEN", "gho_alice_env");
+	vi.stubEnv("ANTHROPIC_OAUTH_TOKEN", "sk-ant-oat01-shared-setup");
+	try {
+		const runtime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory({
+				"copilot-work": { type: "api_key", key: "gho_alice_cli" },
+				"claude-setup": { type: "api_key", key: "sk-ant-oat01-shared-setup" },
+			}),
+			modelsPath: null,
+			allowModelNetwork: false,
+		});
+		runtime.registerProvider("copilot-work", { aliasOf: "github-copilot", name: "Copilot Work" });
+		runtime.registerProvider("claude-setup", { aliasOf: "anthropic", name: "Claude setup token" });
+		await runtime.whenRegistrationRefreshesSettled();
+		const fetch = Object.assign(
+			async () =>
+				Response.json({
+					analytics_tracking_id: "a".repeat(32),
+					quota_snapshots: { premium_interactions: { percent_remaining: 40 } },
+				}),
+			globalThis.fetch,
+		);
+		const envCopilot = await loadAccountUsage(runtime, "github-copilot", undefined, { fetch });
+		const savedCopilot = await loadAccountUsage(runtime, "copilot-work", undefined, { fetch });
+		assert.ok(envCopilot.usageAccount);
+		assert.equal(envCopilot.usageAccount, savedCopilot.usageAccount);
+
+		vi.stubEnv("ATOMIC_OFFLINE", "1");
+		const envClaude = await loadAccountUsage(runtime, "anthropic");
+		const savedClaude = await loadAccountUsage(runtime, "claude-setup");
+		assert.ok(envClaude.usageAccount);
+		assert.equal(envClaude.usageAccount, savedClaude.usageAccount);
+		assert.notEqual(envClaude.usageAccount, envCopilot.usageAccount);
+	} finally {
+		vi.unstubAllEnvs();
+	}
+});

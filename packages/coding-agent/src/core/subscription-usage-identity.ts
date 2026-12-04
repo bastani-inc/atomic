@@ -106,6 +106,29 @@ function subscriptionAccount(kind: UsageProvider, credential: Credential): reado
 	return principal && [kind, ...principal];
 }
 
+/** Account IDs usage checks reported for logins without a stored credential, keyed by a per-process digest. */
+const reportedForUnstoredLogins = new Map<string, string>();
+
+function tokenSlot(kind: UsageProvider, token: string): string {
+	return createHmac("sha256", PROCESS_OPAQUE_TOKEN_KEY).update(`reported\0${kind}\0${token.trim()}`).digest("hex");
+}
+
+/** Remember, for this process, the account a usage check reported for a token no stored login records it on. */
+export function rememberReportedAccount(kind: UsageProvider, token: string, accountId: string): void {
+	if (ACCOUNT_ID_RE.test(accountId)) reportedForUnstoredLogins.set(tokenSlot(kind, token), accountId);
+}
+
+/**
+ * The account ID of a login that has only a token in use (an environment variable or a runtime override), under the
+ * same rules as a stored login holding that token as a key.
+ */
+export function sharedUsageAccountOfToken(kind: UsageProvider, token: string): string | undefined {
+	const key = token.trim();
+	if (!key) return undefined;
+	const reported = reportedForUnstoredLogins.get(tokenSlot(kind, key));
+	return sharedUsageAccount(kind, { type: "api_key", key, ...(reported ? { usageAccountId: reported } : {}) });
+}
+
 /** The credential itself, for logins whose account is unknown: the same key or login under two names is one meter. */
 function sameCredential(kind: UsageProvider, credential: Credential): string | undefined {
 	const secret = credential.type === "oauth" ? `${credential.access}\0${credential.refresh}` : credential.key?.trim();

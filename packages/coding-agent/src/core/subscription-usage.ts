@@ -35,8 +35,10 @@ import {
 	openAiDirectOpaqueTokenKey,
 	readUsageAccountKey,
 	recordUsageAccountIdentity,
+	rememberReportedAccount,
 	sameMeterUsageAccountKeys,
 	sharedUsageAccount,
+	sharedUsageAccountOfToken,
 	type UsageProvider,
 } from "./subscription-usage-identity.js";
 import {
@@ -338,10 +340,30 @@ async function sharedUsageAccountOf(
 	provider: string,
 	signal: AbortSignal | undefined,
 ): Promise<string | undefined> {
-	const context = await runtime[readSubscriptionUsageContext](provider, signal ?? new AbortController().signal);
-	if (context.isRuntimeOverride || !context.rawCredential) return undefined;
-	const { kind } = accountTypeFromContext(runtime, provider, context);
-	return kind ? sharedUsageAccount(kind, context.rawCredential) : undefined;
+	const contextSignal = signal ?? new AbortController().signal;
+	const context = await runtime[readSubscriptionUsageContext](provider, contextSignal);
+	const { kind, status } = accountTypeFromContext(runtime, provider, context);
+	if (!kind) return undefined;
+	if (context.rawCredential && !context.isRuntimeOverride) return sharedUsageAccount(kind, context.rawCredential);
+	const credential = await runtime[readSubscriptionCredential](provider, contextSignal);
+	let token: string | undefined;
+	if (isTokenUsageKind(kind)) {
+		const resolved = resolveTokenUsageAuth({
+			kind,
+			credential,
+			statusSource: status.source,
+			statusLabel: status.label,
+			baseUrl: runtime.getProvider(provider)?.baseUrl,
+			configuredBaseUrl: context.configuredBaseUrl,
+			env: process.env,
+		});
+		token = resolved.kind === "ready" ? resolved.token : undefined;
+	} else if (credential?.type === "api_key" && credential.key !== undefined) {
+		token = resolveStaticConfigValue(credential.key);
+	} else if (kind === "claude" && !context.hasConfiguredApiKey) {
+		token = process.env.ANTHROPIC_OAUTH_TOKEN;
+	}
+	return token ? sharedUsageAccountOfToken(kind, token) : undefined;
 }
 
 function usageRank(row: UsageRow): number {
@@ -687,6 +709,7 @@ async function resolveAccountUsage(
 							reportedAccount = id;
 						},
 					);
+					if (reportedAccount && !requestPersistable) rememberReportedAccount(fetchKind, token, reportedAccount);
 					if (reportedAccount && requestPersistable && acceptsReportedAccount(fetchKind, currentSnapshot)) {
 						await runtime[recordUsageAccountIdentity](
 							provider,
