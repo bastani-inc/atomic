@@ -115,7 +115,8 @@ const agentDesktopSkillBodySha256 = "a2cf8711f8a567c78287ef22f144af785113864d096
 const agentDesktopUpstreamSkillBodySha256 = "b609eee11bdc31680ff90909edcbabda55dcaf65a5b1e339c3e9e94177a3842a";
 
 // pbakaus/impeccable authoritative `.pi/skills/impeccable` distribution:
-// skill-v4.13.1 at e5ef4aaf7a / commit 1fa36c1d1b478d7bb3bc8ec51c9a5e94ce2e7b61 (engine 0.1.35)
+// skill-v4.13.2 at bbb45d3245 / commit 179c3919db60d1b097268e241c96cd198698a929 (engine 0.1.36)
+// prior skill-v4.13.1 at e5ef4aaf7a / commit 1fa36c1d1b478d7bb3bc8ec51c9a5e94ce2e7b61 (engine 0.1.35)
 // prior skill-v4.12.1 at defb6fd273 / commit 4192acd317acc338a5e2a931eec6ba483af81698 (engine 0.1.33)
 // prior skill-v4.12.0 at fa1bee0b9c / commit e8bb44356318379e054dc61c46b1340060945d4f (engine 0.1.32)
 // prior skill-v4.11.1 at 2a8a0ca09eaf4a23daab9e910a7db259b11163cb (engine 0.1.31)
@@ -242,7 +243,7 @@ if not defined IMPECCABLE_NO_SIGN_IN_OFFER set "IMPECCABLE_NO_SIGN_IN_OFFER=1"
 		"aa32891384e8f551b63f445ba539eeb58502f7a7394d37b81ff884d997c0f1db",
 	],
 ];
-const IMPECCABLE_ENGINE_VERSION = "0.1.35";
+const IMPECCABLE_ENGINE_VERSION = "0.1.36";
 const IMPECCABLE_ENGINE_ASSETS = [
 	"impeccable-darwin-arm64",
 	"impeccable-darwin-x64",
@@ -473,7 +474,7 @@ describe("synced upstream skill trees", () => {
 			"scripts/live-browser-ignores.js",
 			"scripts/modern-screenshot.umd.js",
 		]);
-		assert.match(readFileSync(join(subagentSkills, "impeccable/SKILL.md"), "utf8"), /^version: 4\.13\.1\r?$/m);
+		assert.match(readFileSync(join(subagentSkills, "impeccable/SKILL.md"), "utf8"), /^version: 4\.13\.2\r?$/m);
 		assert.equal(
 			readFileSync(join(subagentSkills, "impeccable/scripts/VERSION"), "utf8").trim(),
 			IMPECCABLE_ENGINE_VERSION,
@@ -508,7 +509,7 @@ describe("synced upstream skill trees", () => {
 		]);
 	});
 
-	test("ships the exact Impeccable 4.13.1 tree with the pi distribution's launcher paths and modes", () => {
+	test("ships the exact Impeccable 4.13.2 tree with the pi distribution's launcher paths and modes", () => {
 		const skillRoot = join(subagentSkills, "impeccable");
 		assert.deepEqual(collectFiles(skillRoot, [], skillRoot).sort(), [...impeccableTree]);
 		// The `.pi` distribution names the launcher by its pi-native skill path and
@@ -519,8 +520,8 @@ describe("synced upstream skill trees", () => {
 		for (const [key, value] of [
 			["github-repo", "https://github.com/pbakaus/impeccable"],
 			["github-path", ".pi/skills/impeccable"],
-			["github-ref", "refs/tags/skill-v4.13.1"],
-			["github-tree-sha", "958be6364b254a37133141e3ea46f2e422a18aef"],
+			["github-ref", "refs/tags/skill-v4.13.2"],
+			["github-tree-sha", "bbb45d324566d83d82dd59413dbef82bf5535a86"],
 		] as const) {
 			assert.ok(frontmatter.split("\n").includes(`    ${key}: ${value}`));
 		}
@@ -532,8 +533,8 @@ describe("synced upstream skill trees", () => {
 		// Hash the sorted path and normalized content digest of each file. The
 		// unadapted snapshot comes directly from the tagged upstream tree.
 		for (const [adapted, expected] of [
-			[false, "1ca742821ba6b008676089d553fd49dcd428c8b0e019f62405399b3a14dc119c"],
-			[true, "3067cf75615aae0eb1712af9a25a5811ffbd8e2a56f1165e430552b061c553d9"],
+			[false, "2fa4d5476f5ebedcfadb49e4ca744b97406ec671a03e4ac63f919ac83e9e4ea8"],
+			[true, "1a0d8abb4899c0a195126aa84af28d8a8427436003cd4856086eb0414423daf7"],
 		] as const) {
 			const manifest = impeccableTree
 				.filter((path) => impeccableAdaptedPaths.has(path) === adapted)
@@ -1200,7 +1201,7 @@ describe("synced upstream skill trees", () => {
 			assert.equal(
 				sha256(launcher.replace(atomic, "")),
 				upstreamSha256,
-				`${path} differs from skill-v4.13.1's launcher by more than Atomic's opt-out block`,
+				`${path} differs from skill-v4.13.2's launcher by more than Atomic's opt-out block`,
 			);
 		}
 		assert.match(posix, /engine-v\$version\/\$asset"\r?\n/u, "download stays pinned to the VERSION file");
