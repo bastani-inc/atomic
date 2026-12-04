@@ -2,10 +2,23 @@
 
 ## [Unreleased]
 
+## [0.10.30-alpha.1] - 2026-12-04
+
+Atomic keeps ChatGPT usage numbers in `/usage` after requests that report none, keeps each workspace member's numbers private, and updates the bundled Impeccable skill.
+
+**Usage**
+
+- **ChatGPT numbers stay put.** A Sign in with ChatGPT request that returns no usage numbers no longer erases the account's last numbers, even when another process made it, and clearing a usage limit keeps them too ([#7018](https://github.com/bastani-inc/atomic/pull/7018))
+- **Numbers stay with their owner.** ChatGPT logins share stored usage only when their sign-in names both the workspace and the user ([#7018](https://github.com/bastani-inc/atomic/pull/7018))
+
+**Skills**
+
+- **Impeccable 4.13.2.** The bundled skill moves to engine 0.1.36, which explains a failed sign-in in plain words and no longer loops when `impeccable install` has no input left ([#7020](https://github.com/bastani-inc/atomic/pull/7020))
+
 ### Fixed
 
-- A Sign in with ChatGPT request that returns no usage numbers no longer erases the account's last numbers in `/usage`, including when another process made the request, and clearing a usage limit keeps them too
-- ChatGPT logins share stored usage numbers only when their sign-in names both the workspace and the user, so other members of a workspace never see each other's numbers
+- A Sign in with ChatGPT request that returns no usage numbers no longer erases the account's last numbers in `/usage`, including when another process made the request, and clearing a usage limit keeps them too ([#7018](https://github.com/bastani-inc/atomic/pull/7018))
+- ChatGPT logins share stored usage numbers only when their sign-in names both the workspace and the user, so other members of a workspace never see each other's numbers ([#7018](https://github.com/bastani-inc/atomic/pull/7018))
 
 ## [0.10.29] - 2026-12-03
 

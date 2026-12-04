@@ -2,9 +2,11 @@
 
 ## [Unreleased]
 
+## [0.10.30-alpha.1] - 2026-12-04
+
 ### Changed
 
-- Updated the bundled `impeccable` skill to v4.13.2 with engine v0.1.36. A sign-in that fails now says why in plain words, such as that the sign-in expired or was already used, and `impeccable install` stops instead of asking for harnesses forever when it has no input left. Telemetry, update checks and sign-in offers stay off as before
+- Updated the bundled `impeccable` skill to v4.13.2 with engine v0.1.36. A sign-in that fails now says why in plain words, such as that the sign-in expired or was already used, and `impeccable install` stops instead of asking for harnesses forever when it has no input left. Telemetry, update checks and sign-in offers stay off as before ([#7020](https://github.com/bastani-inc/atomic/pull/7020))
 
 ## [0.10.28] - 2026-12-03
 
