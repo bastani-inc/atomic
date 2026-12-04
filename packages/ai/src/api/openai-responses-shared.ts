@@ -1115,6 +1115,11 @@ class ResponsesStreamError extends Error {
 	}
 }
 
+/** Whether the failure came from a Responses event after the HTTP response was accepted. */
+export function isResponsesStreamFailure(error: unknown): boolean {
+	return error instanceof ResponsesStreamError;
+}
+
 export function responsesProviderErrorCode(error: unknown): string | undefined {
 	if (error instanceof ResponsesStreamError) return error.code;
 	// The OpenAI SDK's APIError has these fields even for an SSE `error` event without an HTTP status.

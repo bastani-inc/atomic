@@ -224,6 +224,81 @@ test("a Responses stream reporting a spend limit is not retried by the assistant
 	assert.equal(fetch.mock.calls.length, 1);
 });
 
+function failedResponsesStream(
+	error: Record<string, unknown>,
+	headers: Record<string, string> = {},
+): ReturnType<typeof vi.fn<typeof globalThis.fetch>> {
+	const events = [
+		{ type: "response.created", sequence_number: 0, response: { id: "resp_1", status: "in_progress", output: [] } },
+		{
+			type: "response.failed",
+			sequence_number: 1,
+			response: { id: "resp_1", status: "failed", output: [], error: { code: "rate_limit_exceeded", ...error } },
+		},
+	];
+	return vi.fn<typeof globalThis.fetch>(
+		async () =>
+			new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
+				status: 200,
+				headers: { "content-type": "text/event-stream", ...headers },
+			}),
+	);
+}
+
+const responsesAdviceCases: {
+	name: string;
+	error: Record<string, number>;
+	headers: Record<string, string>;
+	hint: number | undefined;
+}[] = [
+	{ name: "Retry-After header on the HTTP 200 response", error: {}, headers: { "Retry-After": "1" }, hint: 1_000 },
+	{ name: "response.error.retry_after in the event", error: { retry_after: 1 }, headers: {}, hint: 1_000 },
+	{ name: "no advice", error: {}, headers: {}, hint: undefined },
+	{ name: "response.error.retryAfterMs in the event", error: { retryAfterMs: 1_000 }, headers: {}, hint: 1_000 },
+];
+
+test.each(responsesAdviceCases)("a failed Responses stream reports its provider advice from the $name (#7012)", async ({ error, headers, hint }) => {
+	const fetch = failedResponsesStream({ message: "Rate limit reached.", ...error }, headers);
+	const initialFailures: (number | undefined)[] = [];
+	const onRetryScheduled = vi.fn();
+	const result = await retryAssistantCall(
+		async () => {
+			const failure = await streamOpenAIResponses(responsesModel, context, {
+				apiKey: "k",
+				maxRetries: 0,
+				maxRetryDelayMs: 100,
+				fetch,
+			}).result();
+			initialFailures.push(failure.retryAfterMs);
+			return failure;
+		},
+		{ enabled: true, maxRetries: 1, baseDelayMs: 10, maxRetryDelayMs: 100 },
+		undefined,
+		{ onRetryScheduled },
+	);
+	assert.equal(result.stopReason, "error");
+	assert.equal(initialFailures[0], hint);
+	if (hint === undefined) {
+		assert.equal(onRetryScheduled.mock.calls.length, 1);
+		return;
+	}
+	assert.deepEqual(initialFailures, [hint]);
+	assert.equal(fetch.mock.calls.length, 1);
+	assert.equal(onRetryScheduled.mock.calls.length, 0);
+});
+
+test("a failed Codex stream reports response.error.retry_after (#7012)", async () => {
+	const fetch = failedResponsesStream({ message: "Rate limit reached.", retry_after: 1 });
+	const result = await streamOpenAICodexResponses(codexModel, context, {
+		apiKey: codexToken(),
+		transport: "sse",
+		maxRetries: 0,
+		fetch,
+	}).result();
+	assert.equal(result.stopReason, "error");
+	assert.equal(result.retryAfterMs, 1_000);
+});
+
 test("openai-responses takes the larger of Retry-After and the body retry_after (#3623)", async () => {
 	const fetch = cloudflare520({ "retry-after": "90" });
 	const result = await streamOpenAIResponses(responsesModel, context, { apiKey: "k", maxRetries: 0, fetch }).result();
