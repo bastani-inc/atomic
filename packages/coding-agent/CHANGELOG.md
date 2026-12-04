@@ -4,13 +4,12 @@
 
 ### Added
 
-- `/usage` and `atomic usage` show one row per subscription account: Claude logins to one Claude account, and Codex and Sign in with ChatGPT logins to one ChatGPT account, which draw from one plan. The row is headed by the login whose figures it shows and names the others under **Same account as**. Logins to an account share its latest figures, including through shared storage, so a login that cannot read usage, such as Sign in with ChatGPT or a Claude login without usage access, shows what another login of the account read. Reports keep one entry per login with a new `usageAccount` field to group them. Existing Claude logins keep their saved figures and join their account once Atomic learns it from a refresh or a usage check
+- `/usage` and `atomic usage` show one row per subscription account: Claude logins to one Claude account, and Codex and Sign in with ChatGPT logins to one ChatGPT account. Logins share the account's latest figures, including through shared storage. Reports add a `usageAccount` field to group logins
 
 ### Fixed
 
-- A Claude login that cannot read usage, such as a setup token or a login without the `user:profile` scope, shows **Not available** with a link to Claude's usage page that `m` opens in `/usage`
-
-- Choosing a model with `/model`, the model selector or model cycling now asks its provider again after a long rate limit or exhausted quota, instead of refusing locally until the server's reset time. A limit that resets early no longer needs a CLI restart, and a limit that is still active costs one request before the fallback
+- A Claude login that cannot read usage, such as a setup token, links to Claude's usage page in `/usage`
+- Choosing a model with `/model` or model cycling asks its provider again after a long rate limit, so a limit that resets early no longer needs a CLI restart
 
 ## [0.10.28] - 2026-12-03
 
