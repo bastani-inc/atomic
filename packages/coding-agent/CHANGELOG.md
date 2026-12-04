@@ -2,9 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `/usage` and `atomic usage` show each subscription account once, even when you are signed in to it several times, such as through both Codex and Sign in with ChatGPT. Logins to one account also share its latest usage numbers, including across machines that share storage. Reports add a `usageAccount` field for grouping
+
 ### Fixed
 
-- Choosing a model with `/model`, the model selector or model cycling now asks its provider again after a long rate limit or exhausted quota, instead of refusing locally until the server's reset time. A limit that resets early no longer needs a CLI restart, and a limit that is still active costs one request before the fallback
+- A Claude login that can't read usage, such as a setup token, now links to Claude's usage page in `/usage`
+- After a long rate limit, picking a model with `/model` or model cycling checks with the provider again, so you no longer need to restart Atomic when the limit lifts early
 
 ## [0.10.28] - 2026-12-03
 

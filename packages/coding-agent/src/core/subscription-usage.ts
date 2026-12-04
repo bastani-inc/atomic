@@ -18,6 +18,7 @@ import {
 	type UsageAccountKeyMatch,
 } from "./subscription-usage-credential.js";
 import {
+	fetchClaudeAccountIdentity,
 	fetchSubscriptionUsage,
 	type UsageDetails,
 	type UsageFailure,
@@ -27,9 +28,17 @@ import {
 } from "./subscription-usage-endpoints.js";
 import { sanitizedUnlimitedWindows, sanitizeUsageLabel } from "./subscription-usage-format.js";
 import {
+	acceptsReportedAccount,
+	legacyUsageAccountKey,
+	loginUsageAccount,
+	needsClaudeAccountIdentity,
 	openAiDirectLocalAccountKey,
 	openAiDirectOpaqueTokenKey,
 	readUsageAccountKey,
+	recordUsageAccountIdentity,
+	sameMeterUsageAccountKeys,
+	sharedUsageAccount,
+	type UsageLogin,
 	type UsageProvider,
 } from "./subscription-usage-identity.js";
 import {
@@ -52,6 +61,7 @@ import {
 	TOKEN_USAGE_ENV_VARS,
 } from "./subscription-usage-token-auth.js";
 
+export const CLAUDE_USAGE_URL = "https://claude.ai/settings/usage";
 const USAGE_TIMEOUT_MS = 5_000;
 const CACHE_MS = 60_000;
 const OBSERVATION_WAIT_MS = 1_000;
@@ -106,7 +116,13 @@ type AccountUsageResult = UsageAccount &
 		| { status: "failed"; reason: UsageFailure; message: string }
 	);
 export type SubscriptionUsageAvailability = "available" | "unavailable";
-export type AccountUsage = AccountUsageResult & { availability: SubscriptionUsageAvailability };
+export type AccountUsage = AccountUsageResult & {
+	availability: SubscriptionUsageAvailability;
+	/** Shared by every login known to belong to the same subscription account. */
+	usageAccount?: string;
+	/** Other logins to the same account, folded into this row by {@link mergeSameAccountUsage}. */
+	sameAccount?: UsageAccount[];
+};
 export type UsageRow = AccountUsage | (UsageAccount & { status: "loading" });
 
 function hasFigures(details: UsageDetails): boolean {
@@ -129,6 +145,16 @@ function hasFigures(details: UsageDetails): boolean {
 			sanitizedUnlimitedWindows(details.unlimitedWindows).length ||
 			(typeof details.plan === "string" && sanitizeUsageLabel(details.plan.replaceAll("_", " ")).length > 0),
 	);
+}
+
+/** The newer reading that reports figures, else the newer one; a reading without figures never hides one with them. */
+function newestWithFigures(own: StoredUsage | undefined, other: StoredUsage | undefined): StoredUsage | undefined {
+	if (!other) return own;
+	if (!own) return other;
+	const ownFigures = hasFigures(own.details);
+	const otherFigures = hasFigures(other.details);
+	if (ownFigures !== otherFigures) return ownFigures ? own : other;
+	return other.observedAt > own.observedAt ? other : own;
 }
 
 function withAvailability(result: AccountUsageResult): AccountUsage {
@@ -244,20 +270,25 @@ function loginSecrets(credential: Credential | undefined, token: string): string
 	return secrets;
 }
 
+/** Every provider with a login: a stored credential, or auth from the environment or a runtime override. */
+async function signedInProviders(runtime: ModelRuntime, signal?: AbortSignal): Promise<Set<string>> {
+	const credentials = await runtime.listCredentials({ signal });
+	return new Set([
+		...credentials.map(({ providerId }) => providerId),
+		...runtime
+			.getProviders()
+			.filter(({ id }) => runtime.getProviderAuthStatus(id, { refresh: false }).configured)
+			.map(({ id }) => id),
+	]);
+}
+
 export async function listUsageAccounts(
 	runtime: ModelRuntime,
 	current?: string,
 	signal?: AbortSignal,
 	subscriptionsOnly = false,
 ): Promise<UsageRow[]> {
-	const credentials = await runtime.listCredentials({ signal });
-	const catalog = runtime.getProviders();
-	const providers = new Set([
-		...credentials.map(({ providerId }) => providerId),
-		...catalog
-			.filter(({ id }) => runtime.getProviderAuthStatus(id, { refresh: false }).configured)
-			.map(({ id }) => id),
-	]);
+	const providers = await signedInProviders(runtime, signal);
 	const inspectSignal = signal ?? new AbortController().signal;
 	const rows = await Promise.all(
 		[...providers].map(async (provider): Promise<UsageRow | undefined> => {
@@ -304,7 +335,122 @@ export async function loadAccountUsage(
 	current?: string,
 	options: AccountUsageOptions = {},
 ): Promise<AccountUsage> {
-	return withAvailability(await resolveAccountUsage(runtime, provider, current, options));
+	const usage = withAvailability(await resolveAccountUsage(runtime, provider, current, options));
+	const usageAccount = await sharedUsageAccountOf(runtime, provider, options.signal);
+	return usageAccount ? { ...usage, usageAccount } : usage;
+}
+
+/** The credential a login uses: its stored one, or the token from the environment or a runtime override. */
+async function effectiveCredential(
+	runtime: ModelRuntime,
+	provider: string,
+	signal: AbortSignal,
+): Promise<{ kind: UsageProvider; credential: Credential; stored: boolean } | undefined> {
+	const context = await runtime[readSubscriptionUsageContext](provider, signal);
+	const { kind, status } = accountTypeFromContext(runtime, provider, context);
+	if (!kind) return undefined;
+	if (context.rawCredential && !context.isRuntimeOverride)
+		return { kind, credential: context.rawCredential, stored: true };
+	const credential = await runtime[readSubscriptionCredential](provider, signal);
+	let token: string | undefined;
+	if (isTokenUsageKind(kind)) {
+		const resolved = resolveTokenUsageAuth({
+			kind,
+			credential,
+			statusSource: status.source,
+			statusLabel: status.label,
+			baseUrl: runtime.getProvider(provider)?.baseUrl,
+			configuredBaseUrl: context.configuredBaseUrl,
+			env: process.env,
+		});
+		token = resolved.kind === "ready" ? resolved.token : undefined;
+	} else if (credential?.type === "api_key" && credential.key !== undefined) {
+		token = resolveStaticConfigValue(credential.key);
+	} else if (kind === "claude" && !context.hasConfiguredApiKey) {
+		token = process.env.ANTHROPIC_OAUTH_TOKEN;
+	}
+	return token?.trim() ? { kind, credential: { type: "api_key", key: token.trim() }, stored: false } : undefined;
+}
+
+async function sharedUsageAccountOf(
+	runtime: ModelRuntime,
+	provider: string,
+	signal: AbortSignal | undefined,
+): Promise<string | undefined> {
+	const contextSignal = signal ?? new AbortController().signal;
+	const login = await effectiveCredential(runtime, provider, contextSignal);
+	if (!login) return undefined;
+	if (sharedUsageAccount(login.kind, login.credential)) return sharedUsageAccount(login.kind, login.credential);
+	const others: UsageLogin[] = [];
+	for (const other of await signedInProviders(runtime, contextSignal)) {
+		if (other === provider) continue;
+		const used = await effectiveCredential(runtime, other, contextSignal);
+		if (used) others.push({ provider: other, kind: used.kind, credential: used.credential });
+	}
+	return loginUsageAccount({ provider, kind: login.kind, credential: login.credential }, others);
+}
+
+function usageRank(row: UsageRow): number {
+	if (row.status !== "ready") return 0;
+	return (hasFigures(row) ? 2 : 0) + (row.source === "live" ? 1 : 0);
+}
+
+function usageUrlOf(row: UsageRow): string | undefined {
+	return row.status === "ready" || row.status === "unavailable" ? row.usageUrl : undefined;
+}
+
+function observedMs(row: UsageRow): number {
+	const at = row.status === "ready" || row.status === "unavailable" ? row.observedAt : undefined;
+	const ms = at === undefined ? Number.NaN : Date.parse(at);
+	return Number.isFinite(ms) ? ms : 0;
+}
+
+/**
+ * Fold the rows of logins to the same subscription account into one, placed where the first of them was. The row shown
+ * is the login whose usage is best known: figures before none, a live check before a stored one, then the newest. It
+ * keeps the account's usage link and a usage limit another login reached since.
+ */
+export function mergeSameAccountUsage<T extends UsageRow>(rows: readonly T[]): T[] {
+	const groups = new Map<string, T[]>();
+	for (const row of rows) {
+		const key = "usageAccount" in row ? row.usageAccount : undefined;
+		if (key) groups.set(key, [...(groups.get(key) ?? []), row]);
+	}
+	const merged: T[] = [];
+	for (const row of rows) {
+		const key = "usageAccount" in row ? row.usageAccount : undefined;
+		const group = key ? groups.get(key) : undefined;
+		if (!group || group.length < 2) {
+			merged.push(row);
+			continue;
+		}
+		if (group[0] !== row) continue;
+		const shown = group.reduce((best, candidate) =>
+			usageRank(candidate) > usageRank(best) ||
+			(usageRank(candidate) === usageRank(best) && observedMs(candidate) > observedMs(best))
+				? candidate
+				: best,
+		);
+		const others = group.filter((login) => login !== shown);
+		const usageUrl = [shown, ...others].map(usageUrlOf).find((url) => url !== undefined);
+		const newerLimit =
+			shown.status === "ready" && !normalizeOpenAiLimitReached(shown.limitReached)
+				? others
+						.filter((login) => observedMs(login) >= observedMs(shown))
+						.map((login) =>
+							login.status === "ready" ? normalizeOpenAiLimitReached(login.limitReached) : undefined,
+						)
+						.find((limit) => limit !== undefined)
+				: undefined;
+		merged.push({
+			...shown,
+			current: group.some((login) => login.current),
+			sameAccount: others.map(({ provider, name, current }) => ({ provider, name, current })),
+			...(usageUrl && shown.status !== "loading" && shown.status !== "failed" ? { usageUrl } : {}),
+			...(newerLimit ? { limitReached: newerLimit } : {}),
+		});
+	}
+	return merged;
 }
 
 async function resolveAccountUsage(
@@ -360,10 +506,18 @@ async function resolveAccountUsage(
 			? attempt(async (signal) => {
 					const key = await runtime[readUsageAccountKey](provider, storageKind, signal, initialKeyMatch);
 					if (!key) return undefined;
-					const observation = await store.read(key);
-					const stamped = (await runtime[readSubscriptionUsageContext](provider, signal)).rawCredential
-						?.usageObservationId;
-					return { key, observation, stamped };
+					let observation = await store.read(key);
+					const latest = (await runtime[readSubscriptionUsageContext](provider, signal)).rawCredential;
+					const legacyKey = latest && legacyUsageAccountKey(storageKind, latest);
+					const legacy = legacyKey ? await store.read(legacyKey) : undefined;
+					if (legacy && (!observation || legacy.observedAt > observation.observedAt)) {
+						await store.write(key, legacy);
+						observation = legacy;
+					}
+					for (const sameMeterKey of latest ? sameMeterUsageAccountKeys(storageKind, latest) : []) {
+						observation = newestWithFigures(observation, await store.read(sameMeterKey));
+					}
+					return { key, observation, stamped: latest?.usageObservationId };
 				})
 			: undefined;
 	let token =
@@ -567,7 +721,34 @@ async function resolveAccountUsage(
 						...loginSecrets(resolvedCredential ?? credential, token),
 						...loginSecrets(currentSnapshot, token),
 					];
-					const result = await fetchSubscriptionUsage(fetchKind, token, accountId, signal, options.fetch, secrets);
+					let reportedAccount: string | undefined;
+					const result = await fetchSubscriptionUsage(
+						fetchKind,
+						token,
+						accountId,
+						signal,
+						options.fetch,
+						secrets,
+						(id) => {
+							reportedAccount = id;
+						},
+					);
+					if (reportedAccount && requestPersistable && acceptsReportedAccount(fetchKind, currentSnapshot)) {
+						await runtime[recordUsageAccountIdentity](
+							provider,
+							token,
+							{ usageAccountId: reportedAccount },
+							signal,
+						);
+					}
+					if (
+						result.status === "ready" &&
+						requestPersistable &&
+						needsClaudeAccountIdentity(fetchKind, currentSnapshot)
+					) {
+						const identity = await fetchClaudeAccountIdentity(token, signal, options.fetch);
+						if (identity) await runtime[recordUsageAccountIdentity](provider, token, identity, signal);
+					}
 					const observedAt = Date.now();
 					if (!signal.aborted) {
 						const persisted = await persistObservation(observedAt, result);
@@ -698,6 +879,9 @@ async function resolveAccountUsage(
 			status: "ready",
 			source: "live",
 		};
+	}
+	if (kind === "claude" && result.status === "unavailable" && result.reason === "needs_profile_scope") {
+		return { ...account, ...result, message: usageReason[result.reason], usageUrl: CLAUDE_USAGE_URL };
 	}
 	return { ...account, ...result, message: usageReason[result.reason] };
 }

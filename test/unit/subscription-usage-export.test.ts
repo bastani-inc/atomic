@@ -77,18 +77,18 @@ test("extension, installed SDK, CLI JSON, and RPC agree on account availability 
 		assert.deepEqual(report, sdk);
 		assert.deepEqual(report, rpc);
 		assert.deepEqual(report, await readJson<SubscriptionUsageReport>(extensionReport));
-		assert.deepEqual(
-			report.accounts.find((entry: { provider: string }) => entry.provider === provider),
-			{
-				provider,
-				name: "OpenAI Codex",
-				current: true,
-				status: "unavailable",
-				availability: "unavailable",
-				reason: "offline",
-				message: "Usage checks are off in offline mode.",
-			},
-		);
+		const { usageAccount: codexAccount, ...codex } =
+			report.accounts.find((entry: { provider: string }) => entry.provider === provider) ?? {};
+		assert.match(String(codexAccount), /^[0-9a-f]{64}$/);
+		assert.deepEqual(codex, {
+			provider,
+			name: "OpenAI Codex",
+			current: true,
+			status: "unavailable",
+			availability: "unavailable",
+			reason: "offline",
+			message: "Usage checks are off in offline mode.",
+		});
 		assert.deepEqual(
 			report.accounts.find((entry: { provider: string }) => entry.provider === "anthropic-api"),
 			{
@@ -206,7 +206,9 @@ test("extension, installed SDK, CLI JSON, and RPC agree on remembered ChatGPT li
 		assert.deepEqual(report, rpc);
 		assert.deepEqual(report, await readJson<SubscriptionUsageReport>(extensionReport));
 
-		const openai = report.accounts.find((entry) => entry.provider === "openai");
+		const { usageAccount: openaiAccount, ...openai } =
+			report.accounts.find((entry) => entry.provider === "openai") ?? {};
+		assert.match(String(openaiAccount), /^[0-9a-f]{64}$/);
 		assert.deepEqual(openai, {
 			provider: "openai",
 			name: "OpenAI",

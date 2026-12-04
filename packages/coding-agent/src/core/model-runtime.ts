@@ -115,6 +115,8 @@ import {
 import {
 	isUsageCredential,
 	readUsageAccountKey,
+	recordUsageAccountIdentity,
+	type UsageAccountIdentity,
 	type UsageProvider,
 	usageAccountKey,
 	usageCredentialToken,
@@ -966,6 +968,15 @@ export class ModelRuntime implements Models {
 		expected?: string | UsageAccountKeyMatch,
 	): Promise<string | undefined> {
 		return this.credentials.usageAccountKey(provider, kind, signal, expected);
+	}
+
+	[recordUsageAccountIdentity](
+		provider: string,
+		token: string,
+		identity: UsageAccountIdentity,
+		signal: AbortSignal,
+	): Promise<void> {
+		return this.credentials.recordUsageAccountIdentity(provider, token, identity, signal);
 	}
 
 	/** Return stored credential metadata synchronously without refreshing auth. */

@@ -126,6 +126,75 @@ test.each([true, false])(
 	},
 );
 
+test("merges logins to one Claude account and links a login that cannot read usage to Claude's usage page", async () => {
+	initTheme("dark");
+	const sameAccount = "a".repeat(64);
+	const windows = [{ label: "Session", usedPercent: 42, durationSeconds: 18_000, resetsAt: null }];
+	const rows: Record<string, AccountUsage> = {
+		anthropic: {
+			provider: "anthropic",
+			name: "Claude (desktop)",
+			current: true,
+			status: "ready",
+			availability: "available",
+			source: "stored",
+			observedAt: new Date(Date.now() - 60_000).toISOString(),
+			reason: "needs_profile_scope",
+			message: "This login lacks usage access.",
+			windows,
+			usageAccount: sameAccount,
+		},
+		"anthropic-2": {
+			provider: "anthropic-2",
+			name: "Claude (work laptop)",
+			current: false,
+			status: "ready",
+			availability: "available",
+			source: "live",
+			observedAt: new Date().toISOString(),
+			windows,
+			usageAccount: sameAccount,
+		},
+		"anthropic-3": {
+			provider: "anthropic-3",
+			name: "Claude (setup token)",
+			current: false,
+			status: "unavailable",
+			availability: "unavailable",
+			reason: "needs_profile_scope",
+			message: "This login lacks usage access.",
+			usageUrl: "https://claude.ai/settings/usage",
+		},
+	};
+	const opened: string[] = [];
+	const view = new UsageSelector({
+		list: async () =>
+			Object.values(rows).map(({ provider, name, current }) => ({ provider, name, current, status: "loading" })),
+		load: async (provider) => rows[provider]!,
+		openUrl: (url) => opened.push(url),
+		requestRender() {},
+		close() {},
+		terminalRows: () => 24,
+	});
+	try {
+		await vi.waitFor(() => assert.match(panelText(view), /setup token/));
+		const text = panelText(view);
+		assert.match(
+			text,
+			/ {2}Claude \(work laptop\) · anthropic-2\n {4}Same account as Claude \(desktop\) · anthropic\n {4}Session \(5h\) .*42% used/,
+		);
+		assert.equal(text.match(/42% used/g)?.length, 1);
+		assert.match(
+			text,
+			/ {2}Claude \(setup token\) · anthropic-3\n {4}Not available\n {4}See usage in Claude: claude\.ai\/settings\/usage/,
+		);
+		assert.equal(view.handleInput("m"), true);
+		assert.deepEqual(opened, ["https://claude.ai/settings/usage"]);
+	} finally {
+		view.dispose();
+	}
+});
+
 test("orders accounts by their highest usage, then current account and name, with unknowns last (#6849)", async () => {
 	initTheme("dark");
 	const account = (name: string, ...percents: number[]): AccountUsage => ({
