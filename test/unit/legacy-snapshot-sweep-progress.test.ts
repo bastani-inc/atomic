@@ -144,9 +144,12 @@ describe("background removal of snapshot data from older versions", () => {
 			});
 			assert.equal(first.tombstonedEntries, 7);
 			assert.equal(first.scannedRows, 7);
+			assert.equal(first.done, false, "the walk is not over");
+			assert.equal(first.deletedBlobs, 0);
 			assert.equal(await countLegacyEntries(db), 33);
 			let passes = 1;
 			let done = false;
+			let tombstoned = first.tombstonedEntries;
 			while (!done && passes < 20) {
 				const result = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), {
 					nowMs,
@@ -154,11 +157,50 @@ describe("background removal of snapshot data from older versions", () => {
 					maxEntriesPerTransaction: 7,
 				});
 				assert.ok(result.tombstonedEntries <= 7);
+				tombstoned += result.tombstonedEntries;
 				done = result.done === true;
 				passes += 1;
 			}
+			assert.equal(tombstoned, 40, "every old entry replaced exactly once");
 			assert.equal(await countLegacyEntries(db), 0);
 			assert.equal(await countRows(db, "snapshot_blobs"), 0);
+		} finally {
+			await db.close();
+		}
+	});
+
+	test("a walk that read only new rows never allows blob removal, and is followed by a whole walk while old data remains", async () => {
+		const db = await openLegacyStore();
+		try {
+			const nowMs = Date.now();
+			await insertLegacySession(db, "s", new Date(nowMs - 2 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString());
+			for (let seq = 1; seq <= 5; seq += 1) await insertMessageEntry(db, "s", seq);
+			const cleanStart = async () =>
+				Number(
+					(
+						await db.get<{ watermark: number }>(
+							"SELECT watermark FROM snapshot_index_sources WHERE source = ?",
+							LEGACY_SWEEP_STATE_SOURCES.clean,
+						)
+					)?.watermark,
+				);
+			const first = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), { nowMs });
+			assert.equal(first.scannedRows, 5);
+			assert.equal(first.done, true);
+			const firstClean = await cleanStart();
+
+			// Something old appears, with one more row: the next walk reads only that row and records no clean walk.
+			await insertLegacyBlob(db, blobHash(1), Math.floor(Date.now() / 1000));
+			await insertMessageEntry(db, "s", 6);
+			await sleep(1_100);
+			const incremental = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), { nowMs });
+			assert.equal(incremental.scannedRows, 1);
+			assert.equal(await cleanStart(), firstClean);
+
+			// While old data remains, the next walk reads the whole table and records a newer clean walk.
+			const whole = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), { nowMs });
+			assert.equal(whole.scannedRows, 6);
+			assert.ok((await cleanStart()) > firstClean);
 		} finally {
 			await db.close();
 		}
