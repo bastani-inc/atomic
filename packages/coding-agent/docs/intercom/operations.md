@@ -55,7 +55,7 @@ Sessions on one machine share a single local broker that keeps running after you
 
 For exported SDK broker errors (`IntercomBrokerProtocolError`, `IntercomBrokerUpgradeError`, `IntercomBrokerStopTimeoutError`, and `IntercomBrokerSuccessorTimeoutError`), see [Broker errors](/intercom/reference#broker-errors).
 
-### Mixed versions and legacy workflows
+### Mixed versions and legacy workflows {#mixed-versions-and-workflows}
 
 Because the Intercom protocol range stays backward-compatible, sessions running 0.9.x and 0.10.x+ exchange sends, asks, replies, groups, subagent messages, and multi-node traffic through whichever broker is running.
 

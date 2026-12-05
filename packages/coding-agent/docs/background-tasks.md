@@ -206,7 +206,7 @@ The following table lists common background task errors and how to fix them:
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `kill only supports shell tasks` | You passed a subagent task ID to `kill`. | Use `subagent({ action: "quit", id: CHILD_ID })` or `subagent({ action: "pause", id: CHILD_ID })` instead. |
+| `kill stops only bash and PowerShell commands and history:// reads or searches; <id> is a subagent. Stop it with subagent({ action: "quit", id: "<id>" }), which keeps it resumable.` | You passed a subagent task ID to `kill`. | Use `subagent({ action: "quit", id: CHILD_ID })` or `subagent({ action: "pause", id: CHILD_ID })` instead. |
 | New shell command is refused at the concurrency cap | Your session (including subagents) already has 64 live shell commands running. | Wait for a shell to finish, or stop unused shells with `kill` or `/tasks`. |
 | New `history://` scan is refused | Your session already has 4 live `history://` reads or searches running. | Wait for one to finish, or stop one with `kill({ id: "history-N" })`. |
 | `TaskEvicted` when waiting on an older shell task | More than 256 finished tasks completed after it, so its record and output file were evicted. | Read the original completion notice in chat or rerun the command if you need fresh output. |

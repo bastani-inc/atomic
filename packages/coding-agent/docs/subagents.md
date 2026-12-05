@@ -271,7 +271,7 @@ Every subagent stores its session in the launching session's own [session storag
 
 - **Visibility and `history://`.** Subagent sessions are marked internal, so `/resume`, `atomic -r`, `-c`, and `history://sessions` omit them. You can still read a subagent session directly with `history://sessions/SESSION_ID` (add `?project=DIR` if it ran in another directory or worktree). In SQLite and PostgreSQL session storage, forked subagents share their parent's conversation history instead of copying it (see [Shared-history forks](/storage#shared-history-forks)).
 - **Unsaved sessions.** Sessions started with `--no-session` or in-memory session storage keep subagent sessions in memory and move finished transcripts to a temporary file cleaned on exit.
-- **Worktree snapshots.** When [worktree snapshots](/worktree-snapshots) are enabled, subagents record snapshots of checkouts they modify so reopening restores the newest state cleanly.
+- **Worktree snapshots.** In blob-capable stores, subagents record [worktree snapshots](/worktree-snapshots) of checkouts they modify so reopening restores the newest state cleanly.
 
 ## Coordination and swarms
 

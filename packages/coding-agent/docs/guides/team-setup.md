@@ -217,7 +217,7 @@ In the agent job, restore those cache entries before running Atomic:
       - run: atomic --session "$SESSION_ID" -p "Continue"
 ```
 
-When the agent job resumes a session (for example, in a host that sleeps sessions and wakes them on fresh machines), Atomic fetches only commits missing from the cached Git store and restores parked build output at the same path used during prebuild (preserving path-sensitive artifacts such as Cargo's `target`).
+When the agent job resumes a session, Atomic fetches only commits missing from the cached Git store and restores parked build output at the same path used during prebuild (preserving path-sensitive artifacts such as Cargo's `target`).
 
 - Keys hash lockfiles, `keyFiles`, `resume.cache`, the repository blueprint, OS, architecture, and Atomic version; `restore-keys` falls back to the newest older cache for incremental updates.
 - `cache-key` skips paths that might hold credentials and warns on stderr while keeping `$GITHUB_OUTPUT` clean. Skip `build` steps when `build-key` is empty so `actions/cache` never receives an empty `path`.
