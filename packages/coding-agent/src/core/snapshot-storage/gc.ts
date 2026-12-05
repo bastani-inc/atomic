@@ -413,7 +413,7 @@ export async function publishSnapshot(
 	const manifestRes = await putManifest(store, options.snapshotId, options.manifestBytes, {
 		signal: options.signal,
 	});
-	const manifestStoreTimeMs = manifestRes.storeNow?.getTime() ?? Date.now();
+	const manifestStoreTimeMs = await manifestStoreClockMs(store, manifestRes, options.signal);
 
 	// Step 3 (Rule 3): Post-manifest re-stamp keyed on store clock `m` against lower-bound `τ` (concurrently).
 	const staleStates = blobStates.filter((state) => manifestStoreTimeMs - state.lastStoreTimeMs >= halfGraceMs);
@@ -449,7 +449,9 @@ export async function publishSnapshot(
 			manifestKey: manifestRes.key,
 			manifestSha256: manifestRes.sha256,
 			baseFingerprint: options.chain.baseFingerprint,
-			updatedAt: options.chain.updatedAt ?? new Date(manifestStoreTimeMs).toISOString(),
+			updatedAt:
+				options.chain.updatedAt ??
+				new Date(Number.isFinite(manifestStoreTimeMs) ? manifestStoreTimeMs : Date.now()).toISOString(),
 		};
 		const casRes = await store.compareAndSwapHead(options.chain.chainId, nextHead, {
 			expectedHeadGeneration: options.chain.expectedHeadGeneration,
@@ -471,6 +473,24 @@ export async function publishSnapshot(
 		headGeneration,
 		headEtag,
 	};
+}
+
+/**
+ * Store-clock time at or after the manifest became visible to collectors: the PUT's Date header, else the
+ * HEAD's Date header, else the manifest's own Last-Modified. When the store reports none of these it
+ * returns +Infinity, so every blob is re-stamped. The local clock is never used: it can run behind the
+ * store's and skip a re-stamp a concurrent collector made necessary.
+ */
+async function manifestStoreClockMs(
+	store: SnapshotObjectStore,
+	manifestRes: { readonly key: string; readonly storeNow?: Date },
+	signal: AbortSignal | undefined,
+): Promise<number> {
+	if (manifestRes.storeNow !== undefined) return manifestRes.storeNow.getTime();
+	const meta = await store.head(manifestRes.key, { signal });
+	if (meta?.storeNow !== undefined) return meta.storeNow.getTime();
+	const lastModifiedMs = meta?.lastModified.getTime();
+	return lastModifiedMs !== undefined && lastModifiedMs > 0 ? lastModifiedMs : Number.POSITIVE_INFINITY;
 }
 
 interface GcLockPayload {
@@ -506,14 +526,20 @@ export interface CollectSnapshotStoreGarbageResult {
 	readonly skippedPrecondition: readonly string[];
 	readonly failed: readonly SnapshotDeleteFailure[];
 	readonly bytesReclaimed: number;
-	readonly storeNow: Date;
+	/** Store clock this run observed, when the store sent a Date header or listed any object. */
+	readonly storeNow?: Date;
 }
 
+/**
+ * Lists every object under `prefix` with the store's clock: the first page's Date header, or else the newest
+ * listed Last-Modified. Both are at most the store's true time, so grace and lock-expiry checks err toward
+ * keeping objects. The local clock is never used, since it can run ahead of the store's.
+ */
 async function listAllWithStoreClock(
 	store: SnapshotObjectStore,
 	prefix: string,
 	signal?: AbortSignal,
-): Promise<{ readonly objects: SnapshotObjectMeta[]; readonly storeNow: Date }> {
+): Promise<{ readonly objects: SnapshotObjectMeta[]; readonly storeNow?: Date }> {
 	const objects: SnapshotObjectMeta[] = [];
 	let cursor: string | undefined;
 	let storeNow: Date | undefined;
@@ -524,7 +550,16 @@ async function listAllWithStoreClock(
 		if (page.nextCursor === undefined) break;
 		cursor = page.nextCursor;
 	}
-	return { objects, storeNow: storeNow ?? new Date() };
+	return { objects, storeNow: storeNow ?? latestDate(...objects.map((object) => object.lastModified)) };
+}
+
+function latestDate(...dates: readonly (Date | undefined)[]): Date | undefined {
+	let latest: Date | undefined;
+	for (const date of dates) {
+		if (date === undefined || !(date.getTime() > 0)) continue;
+		if (latest === undefined || date.getTime() > latest.getTime()) latest = date;
+	}
+	return latest;
 }
 
 /**
@@ -578,16 +613,23 @@ export async function collectSnapshotStoreGarbage(
 		const expiredLocks: string[] = [];
 		let competingLock: string | undefined;
 
+		// A lock expires on the store clock: its Last-Modified plus the shorter of our TTL and the TTL its holder
+		// chose (expiresAt - createdAt, a duration on the holder's own clock, so skew cancels out).
+		const storeNowMs = storeNow?.getTime();
 		for (const lockMeta of locks) {
 			if (lockMeta.key === ownLockKey) continue;
-			let expired = lockMeta.lastModified.getTime() <= storeNow.getTime() - lockTtlSeconds * 1000;
+			const lockAgeMs = storeNowMs === undefined ? 0 : storeNowMs - lockMeta.lastModified.getTime();
+			let expired = lockAgeMs >= lockTtlSeconds * 1000;
 			if (!expired) {
 				const raw = await store.get(lockMeta.key, { signal: options.signal }).catch(() => undefined);
 				if (raw !== undefined) {
 					try {
 						const parsed = JSON.parse(new TextDecoder().decode(raw)) as Partial<GcLockPayload>;
-						const expMs = typeof parsed.expiresAt === "string" ? Date.parse(parsed.expiresAt) : Number.NaN;
-						if (!Number.isNaN(expMs) && expMs <= storeNow.getTime()) {
+						const holderTtlMs =
+							typeof parsed.expiresAt === "string" && typeof parsed.createdAt === "string"
+								? Date.parse(parsed.expiresAt) - Date.parse(parsed.createdAt)
+								: Number.NaN;
+						if (!Number.isNaN(holderTtlMs) && lockAgeMs >= holderTtlMs) {
 							expired = true;
 						}
 					} catch {
@@ -714,17 +756,21 @@ export async function collectSnapshotStoreGarbage(
 		const markManifestsAndHeads = async (
 			prunableManifestCandidates: Map<string, SnapshotObjectMeta>,
 			recordPrunable: boolean,
-		): Promise<{ readonly storeNow: Date }> => {
-			const [{ objects: manifestMetas, storeNow }, { objects: headMetas }, { objects: baseMetas }] =
-				await Promise.all([
-					listAllWithStoreClock(store, "manifests/", options.signal),
-					listAllWithStoreClock(store, "heads/", options.signal),
-					listAllWithStoreClock(store, "bases/", options.signal),
-				]);
+		): Promise<{ readonly storeNow?: Date }> => {
+			const [manifestList, headList, baseList] = await Promise.all([
+				listAllWithStoreClock(store, "manifests/", options.signal),
+				listAllWithStoreClock(store, "heads/", options.signal),
+				listAllWithStoreClock(store, "bases/", options.signal),
+			]);
+			const manifestMetas = manifestList.objects;
+			const headMetas = headList.objects;
+			const baseMetas = baseList.objects;
+			const storeNow = latestDate(manifestList.storeNow, headList.storeNow, baseList.storeNow);
 			headsScanned = Math.max(headsScanned, headMetas.length);
 			// Each pass judges supersession only from the heads it lists itself.
 			const liveHeadGenByChain = new Map<string, number>();
-			const manifestGraceCutoffMs = storeNow.getTime() - graceSeconds * 1000;
+			const manifestGraceCutoffMs =
+				storeNow === undefined ? Number.NEGATIVE_INFINITY : storeNow.getTime() - graceSeconds * 1000;
 
 			// 0. Every prepared base keeps its compact object, with or without snapshots that use it.
 			for (const baseMeta of baseMetas) {
@@ -830,7 +876,7 @@ export async function collectSnapshotStoreGarbage(
 			"data/sha256/",
 			options.signal,
 		);
-		const graceCutoffMs = tList.getTime() - graceSeconds * 1000;
+		const graceCutoffMs = tList === undefined ? Number.NEGATIVE_INFINITY : tList.getTime() - graceSeconds * 1000;
 		const candidates = new Map<string, SnapshotObjectMeta>();
 		for (const obj of dataObjects) {
 			if (liveKeys.has(obj.key)) continue;
@@ -870,7 +916,7 @@ export async function collectSnapshotStoreGarbage(
 				bytesReclaimed:
 					candidateList.reduce((sum, c) => sum + c.size, 0) +
 					prunableManifestList.reduce((sum, m) => sum + m.size, 0),
-				storeNow: pass2.storeNow ?? pass1.storeNow,
+				storeNow: latestDate(pass1.storeNow, tList, pass2.storeNow),
 			};
 		}
 
@@ -913,7 +959,7 @@ export async function collectSnapshotStoreGarbage(
 			skippedPrecondition: [...deleteRes.skippedPrecondition, ...manifestDeleteRes.skippedPrecondition],
 			failed: [...deleteRes.failed, ...manifestDeleteRes.failed],
 			bytesReclaimed,
-			storeNow: pass2.storeNow ?? pass1.storeNow,
+			storeNow: latestDate(pass1.storeNow, tList, pass2.storeNow),
 		};
 	} finally {
 		if (ownLockKey !== undefined) {
