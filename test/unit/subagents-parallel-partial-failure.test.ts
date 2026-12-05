@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -52,7 +53,7 @@ function harness(options: { host: boolean; failing: ReadonlySet<number>; pending
 	const parentManager = SessionManager.inMemory(cwd);
 	const ready = parentManager.appendMessage({ role: "user", content: "parent", timestamp: Date.now() });
 	const host = new AgentTaskHost({
-		scope: { kind: "session", sessionId: `partial-${cleanups.length}-${Date.now()}` },
+		scope: { kind: "session", sessionId: `partial-${randomUUID()}` },
 		authorizeLaunch() {},
 	});
 	const started: string[] = [];
