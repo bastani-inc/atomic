@@ -1,0 +1,165 @@
+/**
+ * Persistent verified-object memo for zero-download deduplication.
+ *
+ * Records `(storageUrl, key, sha256, size, token)` ONLY after full integrity verification
+ * (verified upload-time commit or full streaming SHA-256 read-back), where `token` is a
+ * non-empty backend version identifier guaranteed to change on any write to the object's
+ * bytes (Azure ETag, S3 ETag, GCS generation).
+ *
+ * On dedupe, a HEAD whose version token and size match a recorded entry proves the object
+ * has not been overwritten since full verification, avoiding redundant multi-megabyte
+ * downloads. Any mismatch (tampered/overwritten object) or missing memo triggers full
+ * streaming SHA-256 read-back verification.
+ */
+
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { stripEtagQuotes } from "./stream-utils.js";
+
+const MAX_MEMORY_ENTRIES = 4096;
+
+interface VerifiedMemoRecord {
+	readonly version: 1;
+	readonly storageUrl: string;
+	readonly key: string;
+	readonly sha256: string;
+	readonly size: number;
+	readonly token: string;
+	readonly verifiedAt: string;
+}
+
+function normalizeVersionToken(token: string | undefined): string | undefined {
+	if (token === undefined) return undefined;
+	const cleaned = (stripEtagQuotes(token) ?? token).trim();
+	return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function memoFileName(storageUrl: string, key: string): string {
+	return `${createHash("sha256").update(`${storageUrl}\0${key}`).digest("hex")}.json`;
+}
+
+export class SnapshotVerifiedMemo {
+	private readonly storageUrl: string;
+	private readonly memoDir: string | undefined;
+	private readonly entries = new Map<string, VerifiedMemoRecord>();
+
+	constructor(storageUrl: string, cacheDir?: string) {
+		this.storageUrl = storageUrl;
+		const trimmed = cacheDir?.trim();
+		this.memoDir = trimmed ? join(resolve(trimmed), "verified-memo") : undefined;
+	}
+
+	private setMemory(key: string, record: VerifiedMemoRecord): void {
+		this.entries.delete(key);
+		this.entries.set(key, record);
+		while (this.entries.size > MAX_MEMORY_ENTRIES) {
+			const oldest = this.entries.keys().next().value;
+			if (oldest === undefined) break;
+			this.entries.delete(oldest);
+		}
+	}
+
+	private matches(
+		record: VerifiedMemoRecord | undefined,
+		key: string,
+		expectedSha256: string,
+		expectedSize: number,
+		normToken: string,
+	): boolean {
+		return (
+			record !== undefined &&
+			record.version === 1 &&
+			record.storageUrl === this.storageUrl &&
+			record.key === key &&
+			record.sha256 === expectedSha256 &&
+			record.size === expectedSize &&
+			record.token === normToken
+		);
+	}
+
+	async has(key: string, expectedSha256: string, expectedSize: number, token: string | undefined): Promise<boolean> {
+		const normToken = normalizeVersionToken(token);
+		if (normToken === undefined) return false;
+
+		const inMem = this.entries.get(key);
+		if (this.matches(inMem, key, expectedSha256, expectedSize, normToken)) {
+			this.setMemory(key, inMem!);
+			return true;
+		}
+
+		if (this.memoDir === undefined) return false;
+		const path = join(this.memoDir, memoFileName(this.storageUrl, key));
+		try {
+			const raw = await readFile(path, "utf8");
+			const parsed = JSON.parse(raw) as Partial<VerifiedMemoRecord>;
+			if (
+				parsed.version === 1 &&
+				parsed.storageUrl === this.storageUrl &&
+				parsed.key === key &&
+				parsed.sha256 === expectedSha256 &&
+				parsed.size === expectedSize &&
+				parsed.token === normToken &&
+				typeof parsed.verifiedAt === "string"
+			) {
+				const valid: VerifiedMemoRecord = {
+					version: 1,
+					storageUrl: parsed.storageUrl,
+					key: parsed.key,
+					sha256: parsed.sha256,
+					size: parsed.size,
+					token: parsed.token,
+					verifiedAt: parsed.verifiedAt,
+				};
+				this.setMemory(key, valid);
+				return true;
+			}
+		} catch {
+			// Missing or unreadable memo file falls back safely to full read-back verification.
+		}
+		return false;
+	}
+
+	async record(key: string, sha256: string, size: number, token: string | undefined): Promise<void> {
+		const normToken = normalizeVersionToken(token);
+		if (normToken === undefined) return;
+		const rec: VerifiedMemoRecord = {
+			version: 1,
+			storageUrl: this.storageUrl,
+			key,
+			sha256,
+			size,
+			token: normToken,
+			verifiedAt: new Date().toISOString(),
+		};
+		this.setMemory(key, rec);
+
+		if (this.memoDir === undefined) return;
+		const target = join(this.memoDir, memoFileName(this.storageUrl, key));
+		const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
+		try {
+			await mkdir(this.memoDir, { recursive: true, mode: 0o700 });
+			await writeFile(tmp, JSON.stringify(rec), { mode: 0o600 });
+			await rename(tmp, target);
+		} catch {
+			await unlink(tmp).catch(() => {});
+		}
+	}
+
+	/**
+	 * Updates a verified memo entry when a metadata-only touch rotates a backend's ETag
+	 * conditionally (`If-Match: oldToken`) without altering the underlying bytes.
+	 */
+	async rotateToken(
+		key: string,
+		expectedSha256: string,
+		expectedSize: number,
+		oldToken: string | undefined,
+		newToken: string | undefined,
+	): Promise<void> {
+		const normNew = normalizeVersionToken(newToken);
+		if (normNew === undefined) return;
+		if (!(await this.has(key, expectedSha256, expectedSize, oldToken))) return;
+		await this.record(key, expectedSha256, expectedSize, normNew);
+	}
+}
