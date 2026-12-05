@@ -239,6 +239,15 @@ describe("snapshot storage error classification", () => {
 			await blobStore.close();
 		});
 
+		it("retries an HTTP 408 answer instead of reporting it as refused", async () => {
+			const srv = await startHttpServer(answer(408, "RequestTimeout", "The request timed out."));
+			closers.push(srv.close);
+			const store = await openAzure(srv.url);
+			await assert.rejects(() => store.get("manifests/a.json"), isStoreError("unreachable", true));
+			assert.equal(srv.requests.length, 3, "the first attempt and two retries");
+			await store.close();
+		});
+
 		it("names the account's network rules when its firewall refuses the request", async () => {
 			const srv = await startHttpServer(
 				answer(403, "AuthorizationFailure", "This request is not authorized to perform this operation."),
@@ -346,6 +355,15 @@ describe("snapshot storage error classification", () => {
 			res.writeHead(status, { "content-type": "application/json" });
 			res.end(JSON.stringify({ error: { code: status, message, errors: [{ message, reason: "x" }] } }));
 		};
+
+		it("retries an HTTP 408 answer instead of reporting it as refused", async () => {
+			const srv = await startHttpServer(answer(408, "Request Timeout"));
+			closers.push(srv.close);
+			const store = await openGcs(srv.url);
+			await assert.rejects(() => store.get("manifests/a.json"), isStoreError("unreachable", true));
+			assert.equal(srv.requests.length, 3, "the first attempt and two retries");
+			await store.close();
+		});
 
 		it("reports a missing bucket as storage-not-found and a malformed request as rejected", async () => {
 			const missing = await startHttpServer(answer(404, "The specified bucket does not exist."));
