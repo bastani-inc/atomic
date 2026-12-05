@@ -445,4 +445,98 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 			`expected peak concurrency <= ${concurrency}, observed ${peakActivePuts}`,
 		);
 	});
+
+	it("preserves an in-flight v3 manifest and its blobs when a slow save stalls past the GC grace window before head CAS", async () => {
+		const root = join(tempDir, "slow-save-v3-gc");
+		const base = new LocalSnapshotObjectStore(root);
+		const data = new TextEncoder().encode("in-flight-v3-chunk-payload");
+		const hash = sha256Bytes(data);
+		const blobKey = dataObjectKey(hash);
+		const snapshotId = "snap-slow-inflight-1";
+		const manifestKey = `manifests/${snapshotId}.json`;
+
+		const t0 = Date.now() - 30_000;
+		const tPastGrace = t0 + 10_000;
+		let storeClockMs = t0;
+
+		let manifestUploadedResolve!: () => void;
+		const manifestUploaded = new Promise<void>((r) => {
+			manifestUploadedResolve = r;
+		});
+		let allowCasResolve!: () => void;
+		const allowCas = new Promise<void>((r) => {
+			allowCasResolve = r;
+		});
+
+		const clockedStore: SnapshotObjectStore = {
+			storageType: base.storageType,
+			url: base.url,
+			putIfAbsent: async (k, s, o) => {
+				const res = await base.putIfAbsent(k, s, o);
+				await utimes(join(root, ...k.split("/")), new Date(storeClockMs), new Date(storeClockMs));
+				if (k === manifestKey) {
+					manifestUploadedResolve();
+				}
+				return { ...res, storeNow: new Date(storeClockMs) };
+			},
+			head: async (k, o) => {
+				const res = await base.head(k, o);
+				return res === undefined ? undefined : { ...res, storeNow: new Date(storeClockMs) };
+			},
+			get: (k, o) => base.get(k, o),
+			getToFile: (k, d, o) => base.getToFile(k, d, o),
+			listPage: async (p, o) => {
+				const res = await base.listPage(p, o);
+				return { ...res, storeNow: new Date(storeClockMs) };
+			},
+			list: (p, o) => base.list(p, o),
+			deleteMany: (k, o) => base.deleteMany(k, o),
+			touch: (k, o) => base.touch(k, o),
+			getHead: (c, o) => base.getHead(c, o),
+			compareAndSwapHead: async (c, n, o) => {
+				// Stall after manifest PUT until garbage collection finishes past grace.
+				await allowCas;
+				return base.compareAndSwapHead(c, n, o);
+			},
+			close: () => base.close(),
+		};
+
+		const manifestBytes = new TextEncoder().encode(
+			JSON.stringify({
+				version: 3,
+				chain: "chain-slow",
+				snapshotId,
+				generation: 1,
+				blobs: [blobKey],
+			}),
+		);
+
+		const publishPromise = publishSnapshot(clockedStore, {
+			snapshotId,
+			blobs: [{ sha256: hash, size: data.byteLength, source: data }],
+			manifestBytes,
+			chain: {
+				chainId: "chain-slow",
+				writerId: "writer-slow",
+				baseFingerprint: "base-fp-1",
+				expectedHeadGeneration: 0,
+			},
+			graceSeconds: 4,
+		});
+
+		await manifestUploaded;
+		// Advance store clock well past the 4s grace window while the writer is stalled before head CAS.
+		storeClockMs = tPastGrace;
+
+		const gcRes = await collectSnapshotStoreGarbage(clockedStore, { graceSeconds: 4 });
+		assert.equal(gcRes.status, "collected");
+		assert.equal(gcRes.deleted.length, 0, "GC must not delete blobs of an in-flight v3 manifest");
+		assert.equal(gcRes.prunedManifests?.length ?? 0, 0, "GC must not prune an in-flight v3 manifest");
+
+		allowCasResolve();
+		const pub = await publishPromise;
+		assert.equal(pub.headGeneration, 1);
+		assert.ok(await base.get(manifestKey), "published head's manifest must still exist");
+		assert.deepEqual(await base.get(blobKey, { expectedSha256: hash }), data);
+	});
 });

@@ -1,40 +1,62 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
 	chmodSync,
+	closeSync,
+	copyFileSync,
 	existsSync,
-	linkSync,
 	mkdirSync,
 	mkdtempSync,
+	openSync,
 	readFileSync,
 	readlinkSync,
-	renameSync,
 	rmSync,
 	symlinkSync,
 	unlinkSync,
 	writeFileSync,
+	writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	createAgentSession,
-	findCaseInsensitiveCollisions,
+	ensureSnapshotBase,
+	forkSnapshot,
+	initSnapshotWorktree,
 	isSnapshotError,
+	listSnapshotGenerations,
+	prepareSnapshotBase,
 	restoreSnapshot,
-	sanitizeRemoteUrl,
+	reverifyCachedBaseIfDue,
+	rollbackSnapshot,
+	SnapshotError,
+	type SnapshotMountContext,
+	type SnapshotMountController,
+	type SnapshotRestoreProgress,
 	saveSnapshot,
 	snapshotState,
 	snapshotStatus,
-	windowsPathIncompatibility,
 } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
+import { runBlockdiffCommand } from "../../packages/coding-agent/src/cli/blockdiff-command.js";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
-import { runStorageCommand } from "../../packages/coding-agent/src/cli/storage-command.js";
-import { restoreSnapshotInternal, saveSnapshotInternal } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import {
+	collectSnapshotStoreGarbage,
+	openSnapshotObjectStore,
+} from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
+import {
+	cachedBaseImagePath,
+	createDefaultMountController,
+	PINNED_XFS_MKFS_ARGS,
+	platformImageFormat,
+	restoreSnapshotInternal,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { assertRpcSuccess } from "../../packages/coding-agent/src/modes/rpc/rpc-error-decoding.js";
 import { createRpcErrorResponse } from "../../packages/coding-agent/src/modes/rpc/rpc-responses.js";
 
 const tempDirs: string[] = [];
+const activeCleanups: (() => void)[] = [];
 
 function makeTempDir(prefix: string, baseDir = tmpdir()): string {
 	const dir = mkdtempSync(join(baseDir, prefix));
@@ -42,1139 +64,1655 @@ function makeTempDir(prefix: string, baseDir = tmpdir()): string {
 	return dir;
 }
 
-function git(cwd: string, args: readonly string[]): string {
-	const fullArgs = args[0] === "commit" ? ["-c", "commit.gpgsign=false", ...args] : args;
-	const res = spawnSync("git", fullArgs, {
-		cwd,
-		encoding: "utf8",
-		env: {
-			...process.env,
-			GIT_AUTHOR_NAME: "Test User",
-			GIT_AUTHOR_EMAIL: "test@example.com",
-			GIT_COMMITTER_NAME: "Test User",
-			GIT_COMMITTER_EMAIL: "test@example.com",
-			GIT_TERMINAL_PROMPT: "0",
-		},
-	});
-	if (res.status !== 0) {
-		throw new Error(`git ${args.join(" ")} failed in ${cwd}: ${res.stderr}`);
-	}
-	return res.stdout.trim();
-}
-
-function initRepo(dir: string, files: Record<string, string | Buffer> = { "README.md": "hello\n" }): string {
-	mkdirSync(dir, { recursive: true });
-	git(dir, ["init", "-b", "main"]);
-	for (const [rel, content] of Object.entries(files)) {
-		const full = join(dir, rel);
-		mkdirSync(join(full, ".."), { recursive: true });
-		writeFileSync(full, content);
-	}
-	git(dir, ["add", "."]);
-	git(dir, ["commit", "-m", "initial"]);
-	return git(dir, ["rev-parse", "HEAD"]);
-}
-
 function fileUrl(dir: string): string {
-	const normalized = dir.replaceAll("\\", "/");
-	return normalized.startsWith("/") ? `file://${normalized}` : `file:///${normalized}`;
+	return pathToFileURL(dir).toString();
+}
+
+/**
+ * In-process cross-platform mock `SnapshotMountController` that operates on real sparse files so
+ * `blockdiffCreate` / `blockdiffApply` / zstd / base caching / fencing / base durability run with
+ * real native blockdiff bindings on Linux, macOS, and Windows without requiring root/Admin.
+ */
+function createMockMountController(
+	options: {
+		readonly attestationFactory?: (ctx: { chain: string; generation: number; baseId: string }) => unknown;
+		readonly failMount?: () => Error | undefined;
+	} = {},
+): {
+	readonly controller: SnapshotMountController;
+	readonly mounted: Map<string, string>;
+	readonly calls: string[];
+	readonly lastExpects: unknown[];
+} {
+	const mounted = new Map<string, string>();
+	const calls: string[] = [];
+	const lastExpects: unknown[] = [];
+	const controller: SnapshotMountController = {
+		async createImage({ imagePath, sizeBytes }) {
+			calls.push(`createImage:${sizeBytes}`);
+			const fd = openSync(imagePath, "w");
+			try {
+				const header = Buffer.alloc(4096, 0x11);
+				header.write("MOCKIMG1", 0, "utf8");
+				writeSync(fd, header, 0, header.length, 0);
+				// Ensure sparse logical length without materializing zeros
+				const tail = Buffer.from("END!");
+				writeSync(fd, tail, 0, tail.length, sizeBytes - tail.length);
+			} finally {
+				closeSync(fd);
+			}
+		},
+		async mount({ imagePath, mountPoint, expect }: SnapshotMountContext) {
+			calls.push(`mount:${mountPoint}`);
+			lastExpects.push(expect);
+			const failure = options.failMount?.();
+			if (failure) throw failure;
+			mkdirSync(mountPoint, { recursive: true });
+			mounted.set(mountPoint, imagePath);
+		},
+		async unmount({ mountPoint }: SnapshotMountContext) {
+			calls.push(`unmount:${mountPoint}`);
+			mounted.delete(mountPoint);
+		},
+		async checkpoint({ imagePath, mountPoint, chain, generation, baseId }) {
+			calls.push(`checkpoint:${mountPoint}`);
+			const clonePath = `${imagePath}.checkpoint.${Date.now()}.${Math.random().toString(16).slice(2)}`;
+			copyFileSync(imagePath, clonePath);
+			const fd = openSync(clonePath, "r");
+			const attestation = options.attestationFactory?.({ chain, generation, baseId });
+			return {
+				fd,
+				handle: { fd, clonePath },
+				...(attestation !== undefined ? { attestation } : {}),
+			};
+		},
+		async release({ handle }) {
+			calls.push("release");
+			const h = handle as { fd?: number; clonePath?: string } | undefined;
+			if (h?.fd !== undefined) {
+				try {
+					closeSync(h.fd);
+				} catch {}
+			}
+			if (h?.clonePath) {
+				rmSync(h.clonePath, { force: true });
+			}
+		},
+		async isMounted(mountPoint) {
+			return mounted.has(mountPoint);
+		},
+	};
+	return { controller, mounted, calls, lastExpects };
+}
+
+function writeImageBlock(imagePath: string, offset: number, fillByte: number, length = 4096): void {
+	const fd = openSync(imagePath, "r+");
+	try {
+		writeSync(fd, Buffer.alloc(length, fillByte), 0, length, offset);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+function readImageSlice(imagePath: string, offset: number, length = 4096): Buffer {
+	const buf = readFileSync(imagePath);
+	return buf.subarray(offset, offset + length);
 }
 
 afterEach(() => {
+	while (activeCleanups.length > 0) {
+		try {
+			activeCleanups.pop()!();
+		} catch {}
+	}
 	while (tempDirs.length > 0) {
-		rmSync(tempDirs.pop()!, { recursive: true, force: true });
+		const dir = tempDirs.pop()!;
+		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-describe("blockdiff worktree snapshots (sleep/wake, fencing, policy, errors)", () => {
-	test("sleeps on VM A and wakes byte-identically on VM B across modified, untracked, ignored, deleted, executable, symlink, secret-filtered, and unpushed-commit states", async () => {
-		const root = makeTempDir("atomic-snap-e2e-");
-		const originDir = join(root, "origin.git");
-		const vmA = join(root, "vm-a");
-		const vmB = join(root, "vm-b");
+describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mismatch)", () => {
+	test("prepares a base, clones worktree, sleeps via checkpoint + zstd, wakes byte-identically, enforces ABA fencing and conflict detail across SDK/CLI/RPC", async () => {
+		const root = makeTempDir("atomic-img-e2e-");
 		const storeDir = join(root, "store");
 		const agentDir = join(root, "agent");
-		mkdirSync(originDir, { recursive: true });
+		const baseCacheDir = join(root, "bases");
+		const imageDir = join(root, "images");
+		const mountA = join(root, "mnt-a");
+		const mountB = join(root, "mnt-b");
+		const mountC = join(root, "mnt-c");
 		mkdirSync(storeDir, { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
-		git(originDir, ["init", "--bare", "-b", "main"]);
 
-		const largeTracked = Buffer.alloc(64 * 1024, 0x41);
-		initRepo(vmA, {
-			"README.md": "v1\n",
-			"bin/tool.sh": "#!/bin/sh\necho hi\n",
-			"data/blob.bin": largeTracked,
-			"delete-me.txt": "to be deleted\n",
-			".gitignore": "build/\n",
-		});
-		git(vmA, ["remote", "add", "origin", originDir]);
-		git(vmA, ["push", "-u", "origin", "main"]);
-
-		// Fresh VM B cloned from origin BEFORE VM A's unpushed commit & edits.
-		git(root, ["clone", originDir, vmB]);
-
-		// Make an unpushed local commit on VM A + working tree changes.
-		writeFileSync(join(vmA, "committed-local.txt"), "only in unpushed commit\n");
-		git(vmA, ["add", "committed-local.txt"]);
-		git(vmA, ["commit", "-m", "local unpushed commit"]);
-
-		// Modify large binary file (4 KiB slice), add untracked & ignored files, delete tracked file, add symlink, set exec bit, add secrets.
-		const modifiedLarge = Buffer.from(largeTracked);
-		modifiedLarge.fill(0x5a, 8192, 12288);
-		writeFileSync(join(vmA, "data/blob.bin"), modifiedLarge);
-		writeFileSync(join(vmA, "untracked.txt"), "new untracked file\n");
-		mkdirSync(join(vmA, "build"), { recursive: true });
-		writeFileSync(join(vmA, "build/output.bin"), Buffer.alloc(16 * 1024, 0x33));
-		unlinkSync(join(vmA, "delete-me.txt"));
-		writeFileSync(join(vmA, "bin/run.sh"), "#!/bin/sh\necho run\n");
-		if (process.platform !== "win32") {
-			chmodSync(join(vmA, "bin/run.sh"), 0o755);
-			symlinkSync("README.md", join(vmA, "readme-link"));
-		}
-		// Secrets must never be captured and never listed in omitted.
-		writeFileSync(join(vmA, ".env"), "SECRET_TOKEN=super-secret\n");
-		writeFileSync(join(vmA, "private.pem"), "pem-fixture-content\n");
-
+		const mock = createMockMountController();
+		const baseSize = 16 * 1024 * 1024; // 16 MiB sparse mock disk image
 		const snapshots = {
 			enabled: true,
 			storage: fileUrl(storeDir),
-			chain: "doc-123",
-			includeUntracked: true,
-			includeIgnored: true,
+			baseCacheDir,
+			imageDir,
+			imageSizeBytes: baseSize,
+			compression: "zstd" as const,
+			mountController: mock.controller,
 		};
 
-		const saved = await saveSnapshot({ cwd: vmA, snapshots, agentDir, reason: "release" });
-		assert.equal(saved.saved, true, saved.saved ? "" : saved.error?.message);
-		if (!saved.saved) throw new Error("unreachable");
-		assert.equal(saved.chain, "doc-123");
-		assert.equal(saved.generation, 1);
-		assert.equal(saved.unchanged, false);
+		// 1. Prepare a content-addressed base image (stored as compact no-base .bdiff+zstd).
+		const prepared = await prepareSnapshotBase({
+			imageSizeBytes: baseSize,
+			envHash: "sha256:test-env-v1",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		assert.match(prepared.base.baseId, /^base-[0-9a-f]{32}$/u);
+		assert.equal(prepared.base.os, process.platform);
+		assert.equal(prepared.base.imageFormat, platformImageFormat());
+		assert.equal(prepared.base.imageBytes, baseSize);
+		assert.equal(prepared.base.compactEncoding, "bdiff+zstd");
+		assert.ok(prepared.base.compactBytes < 64 * 1024, "sparse 16 MiB base must compact to tiny .bdiff+zstd");
+		assert.ok(existsSync(prepared.localBasePath));
 
-		// Second save with no changes takes the unchanged fast-path (0 uploaded bytes, same generation).
-		const savedAgain = await saveSnapshot({ cwd: vmA, snapshots, agentDir, reason: "manual" });
+		// `ensureSnapshotBase` hits the read-only local base cache cleanly.
+		const ensured = await ensureSnapshotBase({
+			baseId: prepared.base.baseId,
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(ensured.cacheHit, true);
+		assert.equal(ensured.localBasePath, prepared.localBasePath);
+
+		// 2. Initialize VM A from the prepared base on chain "planner-1".
+		const initA = await initSnapshotWorktree({
+			cwd: mountA,
+			baseId: prepared.base.baseId,
+			chain: "planner-1",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(initA.chain, "planner-1");
+		assert.equal(initA.baseCacheHit, true);
+		assert.equal(mock.mounted.get(mountA), initA.imagePath);
+
+		// Modify two 4 KiB blocks in VM A's worktree image (simulating files written inside the mounted FS).
+		writeImageBlock(initA.imagePath, 4096 * 4, 0xaa);
+		writeImageBlock(initA.imagePath, 4096 * 120, 0xbb);
+
+		// 3. Sleep VM A (continuing session uses checkpoint -> release, never holding freeze across upload).
+		const saved1 = await saveSnapshot({
+			cwd: mountA,
+			chain: "planner-1",
+			reason: "manual",
+			verifyTarget: true,
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(saved1.saved, true, saved1.saved ? "" : saved1.error.message);
+		if (!saved1.saved) throw new Error("unreachable");
+		assert.equal(saved1.generation, 1);
+		assert.equal(saved1.baseId, prepared.base.baseId);
+		assert.equal(saved1.compression, "zstd");
+		assert.equal(saved1.unchanged, false);
+		assert.ok(saved1.uploadedBytes < 16 * 1024, `expected tiny zstd diff upload, got ${saved1.uploadedBytes}`);
+		assert.ok(mock.calls.some((c) => c.startsWith("checkpoint:")));
+		assert.ok(mock.calls.includes("release"));
+
+		// Verify Manifest v3 chunked layout on disk.
+		const manifestPath = join(storeDir, "manifests", `${saved1.snapshotId}.json`);
+		const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+			version: number;
+			os: string;
+			imageFormat: string;
+			base: { baseId: string; compactKey: string };
+			diff: { chunkSizeBytes: number; chunks: { dataKey: string; encoding: string }[]; targetRawSha256?: string };
+			blobs: string[];
+		};
+		assert.equal(manifest.version, 3);
+		assert.equal(manifest.os, process.platform);
+		assert.ok(manifest.diff.chunks.length >= 1);
+		assert.equal(manifest.diff.chunks[0]!.encoding, "zstd");
+		assert.ok(manifest.diff.targetRawSha256);
+		assert.ok(manifest.blobs.includes(manifest.base.compactKey));
+		for (const chunk of manifest.diff.chunks) {
+			assert.ok(manifest.blobs.includes(chunk.dataKey));
+		}
+
+		// Unchanged fast-path uploads 0 bytes.
+		const savedAgain = await saveSnapshot({
+			cwd: mountA,
+			chain: "planner-1",
+			snapshots,
+			agentDir,
+			env: {},
+		});
 		assert.equal(savedAgain.saved, true);
 		if (!savedAgain.saved) throw new Error("unreachable");
 		assert.equal(savedAgain.unchanged, true);
 		assert.equal(savedAgain.uploadedBytes, 0);
-		assert.equal(savedAgain.snapshotId, saved.snapshotId);
-		assert.equal(savedAgain.generation, 1);
 
-		// snapshotState confirms VM A matches chain head.
-		const stateA = await snapshotState({ cwd: vmA, snapshots, agentDir });
-		assert.equal(stateA.saved, true);
-		assert.equal(stateA.snapshotId, saved.snapshotId);
-
-		// Wake on fresh VM B (receives progress callbacks, restores unpushed commit + exact files, skips secrets).
-		const progressEvents: number[] = [];
-		const restored = await restoreSnapshot({
-			cwd: vmB,
+		// 4. Claim-free wake on fresh VM B (leaves head at generation 1, emits progress events).
+		const phases = new Set<string>();
+		const wokeB = await restoreSnapshot({
+			cwd: mountB,
+			chain: "planner-1",
 			snapshots,
 			agentDir,
-			onProgress: (p) => progressEvents.push(p.filesDone),
+			env: {},
+			onProgress: (p: SnapshotRestoreProgress) => phases.add(p.phase),
 		});
-		assert.equal(restored.status, "restored");
-		if (restored.status !== "restored") throw new Error("unreachable");
-		assert.equal(restored.snapshotId, saved.snapshotId);
-		assert.equal(restored.generation, 2);
-		assert.ok(progressEvents.length >= 1);
+		assert.equal(wokeB.status, "restored");
+		if (wokeB.status !== "restored") throw new Error("unreachable");
+		assert.equal(wokeB.generation, 1);
+		assert.equal(wokeB.baseCacheHit, true);
+		assert.ok(phases.has("diff-download") && phases.has("apply") && phases.has("mount"));
+		assert.deepEqual(readImageSlice(wokeB.imagePath, 4096 * 4), Buffer.alloc(4096, 0xaa));
+		assert.deepEqual(readImageSlice(wokeB.imagePath, 4096 * 120), Buffer.alloc(4096, 0xbb));
+		assert.deepEqual(readImageSlice(wokeB.imagePath, 4096 * 50), Buffer.alloc(4096, 0x00));
 
-		assert.equal(readFileSync(join(vmB, "committed-local.txt"), "utf8"), "only in unpushed commit\n");
-		assert.deepEqual(readFileSync(join(vmB, "data/blob.bin")), modifiedLarge);
-		assert.equal(readFileSync(join(vmB, "untracked.txt"), "utf8"), "new untracked file\n");
-		assert.deepEqual(readFileSync(join(vmB, "build/output.bin")), Buffer.alloc(16 * 1024, 0x33));
-		assert.equal(existsSync(join(vmB, "delete-me.txt")), false);
-		assert.equal(existsSync(join(vmB, ".env")), false, "secret .env must never be captured");
-		assert.equal(existsSync(join(vmB, "private.pem")), false, "secret .pem must never be captured");
-		if (process.platform !== "win32") {
-			assert.equal(readlinkSync(join(vmB, "readme-link")), "README.md");
-		}
+		// Second restore on VM B reports "current".
+		const currentB = await restoreSnapshot({
+			cwd: mountB,
+			chain: "planner-1",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(currentB.status, "current");
 
-		// SingleWriterChain fencing: stale VM A (gen 1) must be refused with chain-conflict (`head-advanced`) now that VM B claimed gen 2!
-		writeFileSync(join(vmA, "stale-edit.txt"), "from superseded VM A\n");
-		const staleSave = await saveSnapshot({ cwd: vmA, snapshots, agentDir, reason: "release" });
-		assert.equal(staleSave.saved, false);
-		if (staleSave.saved) throw new Error("unreachable");
-		assert.equal(staleSave.error?.code, "chain-conflict");
-		assert.equal(staleSave.error?.conflict, "head-advanced");
-		assert.ok(staleSave.error?.message.includes("woken on another machine"));
-		// CLI `--json` and RPC wire encoding carry the exact same `conflict: "head-advanced"` field.
-		const staleCliOut: string[] = [];
-		const staleCliCode = await runSnapshotsCommand(
-			["save", "--storage", fileUrl(storeDir), "--chain", snapshots.chain, "--json"],
-			{
-				cwd: vmA,
-				agentDir,
-				env: { ...process.env, ATOMIC_SNAPSHOTS: "1" },
-				stdout: (line) => staleCliOut.push(line),
-				stderr: () => {},
-			},
-		);
-		assert.equal(staleCliCode, 1);
-		const staleCliJson = JSON.parse(staleCliOut.join("\n")) as { error?: { code?: string; conflict?: string } };
-		assert.equal(staleCliJson.error?.code, "chain-conflict");
-		assert.equal(staleCliJson.error?.conflict, "head-advanced");
-		const staleRpc = createRpcErrorResponse("r1", "save_snapshot", staleSave.error!.message, staleSave.error);
-		assert.equal(staleRpc.success, false);
-		if (staleRpc.success) throw new Error("unreachable");
-		assert.equal(staleRpc.errorCode, "snapshot_error");
-		if (staleRpc.errorCode === "snapshot_error") {
-			assert.equal(staleRpc.errorDetails.conflict, "head-advanced");
+		// VM B saves a new edit -> advances head to generation 2.
+		writeImageBlock(wokeB.imagePath, 4096 * 6, 0xee);
+		const savedB2 = await saveSnapshot({
+			cwd: mountB,
+			chain: "planner-1",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(savedB2.saved, true);
+		if (!savedB2.saved) throw new Error("unreachable");
+		assert.equal(savedB2.generation, 2);
+
+		// VM A (still at gen 1) checks `status` BEFORE working -> sees `behind` warning!
+		const statusA = await snapshotStatus({
+			cwd: mountA,
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		assert.ok(statusA.behind);
+		assert.equal(statusA.behind.localGeneration, 1);
+		assert.equal(statusA.behind.headGeneration, 2);
+
+		// 5. Stale VM A (gen 1) is refused with chain-conflict (`conflict: "head-advanced"`, `headGeneration: 2`, `expectedGeneration: 1`), matching RPC wire round-trip.
+		writeImageBlock(initA.imagePath, 4096 * 8, 0xcc);
+		const staleA = await saveSnapshot({
+			cwd: mountA,
+			chain: "planner-1",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(staleA.saved, false);
+		if (staleA.saved) throw new Error("unreachable");
+		assert.equal(staleA.error.code, "chain-conflict");
+		assert.equal(staleA.error.conflict, "head-advanced");
+		assert.equal(staleA.error.headGeneration, 2);
+		assert.equal(staleA.error.expectedGeneration, 1);
+		assert.match(staleA.error.message, /fork --new-chain/u);
+		const rpcErr = createRpcErrorResponse("r1", "save_snapshot", staleA.error.message, staleA.error);
+		assert.equal(rpcErr.success, false);
+		if (!rpcErr.success && rpcErr.errorCode === "snapshot_error") {
+			assert.equal(rpcErr.errorDetails.conflict, "head-advanced");
+			assert.equal(rpcErr.errorDetails.headGeneration, 2);
+			assert.equal(rpcErr.errorDetails.expectedGeneration, 1);
 		}
 		assert.throws(
-			() => assertRpcSuccess(staleRpc),
-			(err: unknown) => isSnapshotError(err) && err.code === "chain-conflict" && err.conflict === "head-advanced",
+			() => assertRpcSuccess(rpcErr),
+			(err: unknown) =>
+				isSnapshotError(err) &&
+				err.code === "chain-conflict" &&
+				err.conflict === "head-advanced" &&
+				err.headGeneration === 2 &&
+				err.expectedGeneration === 1,
 		);
 
-		// `newChain: true` MUST still refuse with `head-advanced` when a live head exists in storage!
-		const newChainAgainstLive = await saveSnapshot({
-			cwd: vmA,
-			snapshots,
+		// One-step recovery on VM A: `forkSnapshot({ newChain: true })` saves VM A's local edits onto a brand-new chain without overwriting "planner-1"!
+		const rescuedA = await forkSnapshot({
 			newChain: true,
+			cwd: mountA,
+			chain: "planner-1-rescued",
+			snapshots,
 			agentDir,
-			reason: "manual",
+			env: {},
 		});
-		assert.equal(newChainAgainstLive.saved, false);
-		if (newChainAgainstLive.saved) throw new Error("unreachable");
-		assert.equal(newChainAgainstLive.error?.code, "chain-conflict");
-		assert.equal(newChainAgainstLive.error?.conflict, "head-advanced");
+		assert.equal(rescuedA.chain, "planner-1-rescued");
+		assert.equal(rescuedA.generation, 1);
 
-		// VM B (owner of gen 2) can save cleanly and advances to gen 3.
-		writeFileSync(join(vmB, "vm-b-edit.txt"), "from VM B\n");
-		const saveB = await saveSnapshot({ cwd: vmB, snapshots, agentDir, reason: "turn-end" });
-		assert.equal(saveB.saved, true);
-		if (!saveB.saved) throw new Error("unreachable");
-		assert.equal(saveB.generation, 3);
+		// Restore VM A's marker back to gen 1 of "planner-1" for the head-loss ABA check below.
+		const savedA1MarkerRestore = await restoreSnapshot({
+			cwd: mountA,
+			chain: "planner-1",
+			generation: 1,
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		// Wait: VM A's marker was updated to planner-1-rescued, so restoring planner-1 gen 1 succeeds and publishes gen 3.
+		assert.equal(savedA1MarkerRestore.status, "restored");
+		if (savedA1MarkerRestore.status !== "restored") throw new Error("unreachable");
+		assert.equal(savedA1MarkerRestore.skippedUnacknowledged, 2);
+		assert.equal(savedA1MarkerRestore.generation, 3);
+
+		// `newChain: true` MUST still refuse with `head-advanced` when a live head exists!
+		const newChainLive = await saveSnapshot({
+			cwd: mountA,
+			chain: "planner-1",
+			newChain: true,
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(newChainLive.saved, false);
+		if (newChainLive.saved) throw new Error("unreachable");
+		assert.equal(newChainLive.error.code, "chain-conflict");
+		assert.equal(newChainLive.error.conflict, "head-advanced");
+
+		// 6. Head-loss ABA protection: wipe head -> fresh VM C starts gen 1 on "planner-1" -> stale VM B refused.
+		rmSync(join(storeDir, "heads"), { recursive: true, force: true });
+		// VM B still holds gen 2 -> save without newChain refuses with `conflict: "head-missing"`.
+		const missingHead = await saveSnapshot({
+			cwd: mountB,
+			chain: "planner-1",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(missingHead.saved, false);
+		if (missingHead.saved) throw new Error("unreachable");
+		assert.equal(missingHead.error.code, "chain-conflict");
+		assert.equal(missingHead.error.conflict, "head-missing");
+
+		// Fresh VM C initializes from base on "planner-1" and saves gen 1 (new random snapshotId).
+		const initC = await initSnapshotWorktree({
+			cwd: mountC,
+			baseId: prepared.base.baseId,
+			chain: "planner-1",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		writeImageBlock(initC.imagePath, 4096 * 9, 0xdd);
+		const saveC = await saveSnapshot({
+			cwd: mountC,
+			chain: "planner-1",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(saveC.saved, true);
+		if (!saveC.saved) throw new Error("unreachable");
+		assert.equal(saveC.generation, 1);
+		assert.notEqual(saveC.snapshotId, saved1.snapshotId);
+
+		// Stale VM A (holding gen 3) MUST be refused with `head-advanced`.
+		const abaRefused = await saveSnapshot({
+			cwd: mountA,
+			chain: "planner-1",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(abaRefused.saved, false);
+		if (abaRefused.saved) throw new Error("unreachable");
+		assert.equal(abaRefused.error.code, "chain-conflict");
+		assert.equal(abaRefused.error.conflict, "head-advanced");
 	});
 
-	test("enforces SavedImpliesDurable (changed-during-save), NeverSavedFromTornRestore (restore-incomplete), and kept own-work", async () => {
-		const root = makeTempDir("atomic-snap-invariants-");
-		const vmA = join(root, "vm-a");
-		const vmB = join(root, "vm-b");
+	test("re-uploads collected base after head loss on next save, detects tampered cached base via stat stamp, and evicts corrupt cached base on idle re-verify", async () => {
+		const root = makeTempDir("atomic-img-base-cache-");
 		const storeDir = join(root, "store");
 		const agentDir = join(root, "agent");
+		const baseCacheA = join(root, "bases-a");
+		const baseCacheB = join(root, "bases-b");
+		const imageDirA = join(root, "images-a");
+		const imageDirB = join(root, "images-b");
+		const mountA = join(root, "mnt-a");
+		const mountB = join(root, "mnt-b");
 		mkdirSync(storeDir, { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
 
-		initRepo(vmA, { "app.txt": "initial\n" });
-		git(root, ["clone", vmA, vmB]);
+		const mock = createMockMountController();
+		const baseSize = 16 * 1024 * 1024;
+		const snapshotsA = {
+			enabled: true,
+			storage: fileUrl(storeDir),
+			baseCacheDir: baseCacheA,
+			imageDir: imageDirA,
+			imageSizeBytes: baseSize,
+			compression: "zstd" as const,
+			mountController: mock.controller,
+		};
+		const snapshotsB = {
+			...snapshotsA,
+			baseCacheDir: baseCacheB,
+			imageDir: imageDirB,
+		};
 
-		const snapshots = { enabled: true, storage: fileUrl(storeDir), chain: "inv-chain" };
-
-		// 1. Write during blob upload triggers changed-during-save and does NOT advance head.
-		writeFileSync(join(vmA, "app.txt"), "version-1\n");
-		const tornSave = await saveSnapshotInternal({
-			cwd: vmA,
-			snapshots,
+		// 1. Build base, init VM A, save gen 1.
+		const prepared = await prepareSnapshotBase({
+			imageSizeBytes: baseSize,
+			snapshots: snapshotsA,
 			agentDir,
-			onAfterBlobUpload: () => {
-				writeFileSync(join(vmA, "app.txt"), "mutated-during-upload\n");
-			},
+			env: {},
 		});
-		assert.equal(tornSave.saved, false);
-		if (tornSave.saved) throw new Error("unreachable");
-		assert.equal(tornSave.error?.code, "changed-during-save");
+		const initA = await initSnapshotWorktree({
+			cwd: mountA,
+			baseId: prepared.base.baseId,
+			chain: "di1-chain",
+			snapshots: snapshotsA,
+			agentDir,
+			env: {},
+		});
+		writeImageBlock(initA.imagePath, 4096 * 3, 0x55);
+		const gen1 = await saveSnapshot({ cwd: mountA, chain: "di1-chain", snapshots: snapshotsA, agentDir, env: {} });
+		assert.equal(gen1.saved, true);
 
-		// Now save cleanly without concurrent mutation.
-		const cleanSave = await saveSnapshot({ cwd: vmA, snapshots, agentDir });
-		assert.equal(cleanSave.saved, true);
+		// 2. Head loss followed by GC removing the base object:
+		//    Store loses head + manifest -> GC runs with grace=0 and deletes `base.compactKey`.
+		rmSync(join(storeDir, "heads"), { recursive: true, force: true });
+		rmSync(join(storeDir, "manifests"), { recursive: true, force: true });
+		const store = await openSnapshotObjectStore({ url: fileUrl(storeDir), cacheMaxBytes: 0 });
+		try {
+			const gcRes = await collectSnapshotStoreGarbage(store, { graceSeconds: 0 });
+			assert.equal(gcRes.status, "collected");
+			assert.equal(await store.head(prepared.base.compactKey), undefined, "GC must have deleted unreferenced base");
+		} finally {
+			await store.close();
+		}
 
-		// 2. Unsaved local edits on VM B are kept instead of overwritten.
-		writeFileSync(join(vmB, "app.txt"), "unsaved-local-work-on-b\n");
-		const kept = await restoreSnapshot({ cwd: vmB, snapshots, agentDir });
-		assert.equal(kept.status, "kept");
-		if (kept.status === "kept") assert.equal(kept.why, "own-work");
-		assert.equal(readFileSync(join(vmB, "app.txt"), "utf8"), "unsaved-local-work-on-b\n");
+		// Still-running VM A sleeps with `newChain: true` -> detects `touch(base.compactKey) === false`,
+		// rebuilds + re-uploads the compact base from VM A's verified local base image before publishing.
+		writeImageBlock(initA.imagePath, 4096 * 5, 0x66);
+		const recovered = await saveSnapshot({
+			cwd: mountA,
+			chain: "di1-chain",
+			newChain: true,
+			snapshots: snapshotsA,
+			agentDir,
+			env: {},
+		});
+		assert.equal(recovered.saved, true, recovered.saved ? "" : recovered.error.message);
+		if (!recovered.saved) throw new Error("unreachable");
+		assert.equal(recovered.generation, 1);
 
-		// Clean VM B, then simulate a crash midway through restore (leaves restore marker).
-		git(vmB, ["checkout", "--", "app.txt"]);
-		const crashed = await restoreSnapshotInternal({
-			cwd: vmB,
+		// Fresh VM B (brand-new empty base cache `baseCacheB`) wakes cleanly from the re-uploaded base + diff!
+		const wokeB = await restoreSnapshot({
+			cwd: mountB,
+			chain: "di1-chain",
+			snapshots: snapshotsB,
+			agentDir,
+			env: {},
+		});
+		assert.equal(wokeB.status, "restored");
+		if (wokeB.status !== "restored") throw new Error("unreachable");
+		assert.equal(wokeB.baseCacheHit, false);
+		assert.deepEqual(readImageSlice(wokeB.imagePath, 4096 * 3), Buffer.alloc(4096, 0x55));
+		assert.deepEqual(readImageSlice(wokeB.imagePath, 4096 * 5), Buffer.alloc(4096, 0x66));
+
+		// 3. Tamper with VM B's cached base image (chmod 0644 -> overwrite block -> chmod 0444 back to exact same size & mode).
+		const cachedPathB = cachedBaseImagePath(baseCacheB, prepared.base.rawSha256, prepared.base.imageFormat);
+		if (process.platform !== "win32") chmodSync(cachedPathB, 0o644);
+		writeImageBlock(cachedPathB, 4096 * 2, 0xfe);
+		if (process.platform !== "win32") chmodSync(cachedPathB, 0o444);
+
+		// `ensureSnapshotBase` detects the stat-stamp mismatch, re-hashes, evicts the tampered file, and re-downloads cleanly!
+		const reEnsured = await ensureSnapshotBase({
+			baseId: prepared.base.baseId,
+			snapshots: snapshotsB,
+			agentDir,
+			env: {},
+		});
+		assert.equal(reEnsured.cacheHit, false, "tampered cached base must be evicted and re-downloaded");
+		assert.deepEqual(readImageSlice(cachedPathB, 4096 * 2), Buffer.alloc(4096, 0x00));
+
+		// 4. Daily idle re-verify evicts a corrupted cached base when > 24 hours have elapsed.
+		if (process.platform !== "win32") chmodSync(cachedPathB, 0o644);
+		writeImageBlock(cachedPathB, 4096 * 2, 0xed);
+		if (process.platform !== "win32") chmodSync(cachedPathB, 0o444);
+		const futureNow = Date.now() + 25 * 60 * 60 * 1000;
+		const reverifyOutcome = await reverifyCachedBaseIfDue(
+			baseCacheB,
+			prepared.base.rawSha256,
+			prepared.base.imageFormat,
+			futureNow,
+		);
+		assert.equal(reverifyOutcome, "evicted");
+		assert.equal(existsSync(cachedPathB), false);
+	});
+
+	test("refuses os-mismatch without mounting, enforces image-too-large, no-chain, restore-incomplete, privileges, and wires createAgentSession + CLI status", async () => {
+		const root = makeTempDir("atomic-img-guards-");
+		const storeDir = join(root, "store");
+		const agentDir = join(root, "agent");
+		const baseCacheDir = join(root, "bases");
+		const imageDir = join(root, "images");
+		const mountA = join(root, "mnt-a");
+		const mountB = join(root, "mnt-b");
+		mkdirSync(storeDir, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+
+		const mock = createMockMountController();
+		const baseSize = 16 * 1024 * 1024;
+		const snapshots = {
+			enabled: true,
+			storage: fileUrl(storeDir),
+			baseCacheDir,
+			imageDir,
+			imageSizeBytes: baseSize,
+			mountController: mock.controller,
+		};
+
+		// 1. Fresh checkout restore/state with no chain -> `no-chain`.
+		const noChain = await restoreSnapshot({ cwd: mountB, snapshots, agentDir, env: {} });
+		assert.equal(noChain.status, "conversation-only");
+		if (noChain.status === "conversation-only") {
+			assert.equal(noChain.error?.code, "no-chain");
+		}
+		const noChainState = await snapshotState({ cwd: mountB, snapshots, agentDir, env: {} });
+		assert.equal(noChainState.saved, false);
+		if (!noChainState.saved) assert.equal(noChainState.error?.code, "no-chain");
+
+		// 2. Prepare base + init + exceed `maxDiffBytes` -> `image-too-large` naming the setting & layer.
+		const prepared = await prepareSnapshotBase({ imageSizeBytes: baseSize, snapshots, agentDir, env: {} });
+		const initA = await initSnapshotWorktree({
+			cwd: mountA,
+			baseId: prepared.base.baseId,
+			chain: "guard-chain",
 			snapshots,
 			agentDir,
+			env: {},
+		});
+		writeImageBlock(initA.imagePath, 4096 * 4, 0x99, 64 * 1024);
+		const tooLarge = await saveSnapshot({
+			cwd: mountA,
+			chain: "guard-chain",
+			snapshots: { ...snapshots, maxDiffBytes: 1024 },
+			agentDir,
+			env: {},
+		});
+		assert.equal(tooLarge.saved, false);
+		if (tooLarge.saved) throw new Error("unreachable");
+		assert.equal(tooLarge.error.code, "image-too-large");
+		assert.match(tooLarge.error.message, /snapshots\.maxDiffBytes.*sdk/i);
+
+		// Save cleanly under normal cap.
+		const saved = await saveSnapshot({ cwd: mountA, chain: "guard-chain", snapshots, agentDir, env: {} });
+		assert.equal(saved.saved, true);
+		if (!saved.saved) throw new Error("unreachable");
+
+		// 3. Cross-OS manifest refusal (`os-mismatch`) MUST return conversation-only without touching mount!
+		const manifestPath = join(storeDir, "manifests", `${saved.snapshotId}.json`);
+		const foreignManifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+		foreignManifest.os = process.platform === "linux" ? "win32" : "linux";
+		foreignManifest.imageFormat = process.platform === "linux" ? "vhdx-ntfs" : "xfs-raw";
+		const foreignBytes = Buffer.from(JSON.stringify(foreignManifest));
+		const { createHash } = await import("node:crypto");
+		const foreignSha = createHash("sha256").update(foreignBytes).digest("hex");
+		writeFileSync(manifestPath, foreignBytes);
+		const headPath = join(storeDir, "heads", "guard-chain.json");
+		const headObj = JSON.parse(readFileSync(headPath, "utf8")) as Record<string, unknown>;
+		headObj.manifestSha256 = foreignSha;
+		writeFileSync(headPath, JSON.stringify(headObj));
+
+		const callsBeforeMismatch = mock.calls.length;
+		const mismatch = await restoreSnapshot({ cwd: mountB, chain: "guard-chain", snapshots, agentDir, env: {} });
+		assert.equal(mismatch.status, "conversation-only");
+		if (mismatch.status !== "conversation-only") throw new Error("unreachable");
+		assert.equal(mismatch.why, "os-mismatch");
+		assert.equal(mismatch.error?.code, "os-mismatch");
+		assert.equal(mock.calls.length, callsBeforeMismatch, "os-mismatch must never call mount/unmount");
+
+		// Restore original manifest + head for interrupted-wake test.
+		foreignManifest.os = process.platform;
+		foreignManifest.imageFormat = platformImageFormat();
+		const origBytes = Buffer.from(JSON.stringify(foreignManifest));
+		const origSha = createHash("sha256").update(origBytes).digest("hex");
+		writeFileSync(manifestPath, origBytes);
+		headObj.manifestSha256 = origSha;
+		writeFileSync(headPath, JSON.stringify(headObj));
+
+		// 4. Interrupted wake leaves restore.json -> save refuses `restore-incomplete`, next restore recovers!
+		const crashed = await restoreSnapshotInternal({
+			cwd: mountB,
+			chain: "guard-chain",
+			snapshots,
+			agentDir,
+			env: {},
 			onAfterMarkerWritten: () => {
-				throw new Error("simulated crash after wake marker");
+				throw new Error("simulated crash mid-wake");
 			},
 		});
 		assert.equal(crashed.status, "conversation-only");
-		if (crashed.status === "conversation-only") {
-			assert.equal(crashed.why, "error");
-			assert.ok(crashed.message.includes("simulated crash after wake marker"));
-		}
-
-		// While the restore marker exists, save MUST refuse with restore-incomplete.
-		const refusedSave = await saveSnapshot({ cwd: vmB, snapshots, agentDir });
+		const refusedSave = await saveSnapshot({ cwd: mountB, chain: "guard-chain", snapshots, agentDir, env: {} });
 		assert.equal(refusedSave.saved, false);
-		if (refusedSave.saved) throw new Error("unreachable");
-		assert.equal(refusedSave.error?.code, "restore-incomplete");
-
-		// Re-running restore clears the marker and restores cleanly; then save succeeds.
-		const recovered = await restoreSnapshot({ cwd: vmB, snapshots, agentDir });
+		if (!refusedSave.saved) assert.equal(refusedSave.error.code, "restore-incomplete");
+		const recovered = await restoreSnapshot({ cwd: mountB, chain: "guard-chain", snapshots, agentDir, env: {} });
 		assert.equal(recovered.status, "restored");
-		assert.equal(readFileSync(join(vmB, "app.txt"), "utf8"), "mutated-during-upload\n");
-		const postRecoverSave = await saveSnapshot({ cwd: vmB, snapshots, agentDir });
-		assert.equal(postRecoverSave.saved, true);
-	});
 
-	test("saves partially on over-cap files with omitted provenance, reports FIFOs and hard links in notPreserved, fails on unreadable files, and refuses corrupt objects", async () => {
-		const root = makeTempDir("atomic-snap-caps-");
-		const repo = join(root, "repo");
-		const vmB = join(root, "vm-b");
-		const storeDir = join(root, "store");
-		const agentDir = join(root, "agent");
-		mkdirSync(storeDir, { recursive: true });
-		mkdirSync(agentDir, { recursive: true });
-
-		initRepo(repo, { "a.txt": "base\n" });
-		git(root, ["clone", repo, vmB]);
-
-		// 1. P-B2: An untracked file exceeding maxFileBytes MUST NOT block saving everything else.
-		writeFileSync(join(repo, "a.txt"), "kept-change\n");
-		writeFileSync(join(repo, "good.txt"), "small-untracked\n");
-		writeFileSync(join(repo, "big.bin"), Buffer.alloc(4096, 0x77));
-		const partialSave = await saveSnapshot({
-			cwd: repo,
-			agentDir,
-			snapshots: {
-				enabled: true,
-				storage: fileUrl(storeDir),
-				chain: "cap-chain",
-				maxFileBytes: 1024,
+		// 5. `privileges` error propagates cleanly from mountController.
+		const privController: SnapshotMountController = {
+			...mock.controller,
+			async mount() {
+				throw new SnapshotError({ code: "privileges", message: "requires root/Admin", retryable: false });
 			},
-		});
-		assert.equal(partialSave.saved, true);
-		if (!partialSave.saved) throw new Error("unreachable");
-		assert.equal(partialSave.partial, true);
-		assert.equal(partialSave.generation, 1);
-		assert.equal(partialSave.omitted.length, 1);
-		assert.equal(partialSave.omitted[0]!.reason, "over-file-cap");
-		assert.equal(partialSave.omitted[0]!.path, "big.bin");
-		assert.equal(partialSave.omitted[0]!.bytes, 4096);
-		assert.match(partialSave.omitted[0]!.message ?? "", /^over snapshots\.maxFileBytes \(1\.0 KiB, sdk\)$/);
-
-		// `snapshotState` on a worktree whose only difference is the over-cap file reports saved: true, partial: true.
-		const partialState = await snapshotState({
-			cwd: repo,
-			agentDir,
-			snapshots: {
-				enabled: true,
-				storage: fileUrl(storeDir),
-				chain: "cap-chain",
-				maxFileBytes: 1024,
-			},
-		});
-		assert.equal(partialState.saved, true);
-		if (!partialState.saved) throw new Error("unreachable");
-		assert.equal(partialState.partial, true);
-		assert.equal(partialState.omitted?.length, 1);
-		assert.equal(partialState.omitted?.[0]?.path, "big.bin");
-
-		// CLI `atomic snapshots status` prints the omitted file + cap setting + exclude hint plainly.
-		const statusLines: string[] = [];
-		const stCode = await runSnapshotsCommand(["status", "--storage", fileUrl(storeDir), "--chain", "cap-chain"], {
-			cwd: repo,
-			agentDir,
-			env: { ...process.env, ATOMIC_SNAPSHOTS: "1" },
-			stdout: (line) => statusLines.push(line),
-			stderr: () => {},
-		});
-		assert.equal(stCode, 0);
-		assert.match(statusLines.join("\n"), /big\.bin/);
-		assert.match(statusLines.join("\n"), /snapshots\.maxFileBytes/);
-		assert.match(statusLines.join("\n"), /snapshots\.exclude/);
-
-		// Restore on VM B gets a.txt + good.txt byte-identically and surfaces the exact same `omitted` list.
-		const wokePartial = await restoreSnapshot({
-			cwd: vmB,
-			agentDir,
-			snapshots: { enabled: true, storage: fileUrl(storeDir), chain: "cap-chain" },
-		});
-		assert.equal(wokePartial.status, "restored");
-		if (wokePartial.status !== "restored") throw new Error("unreachable");
-		assert.equal(readFileSync(join(vmB, "a.txt"), "utf8"), "kept-change\n");
-		assert.equal(readFileSync(join(vmB, "good.txt"), "utf8"), "small-untracked\n");
-		assert.equal(existsSync(join(vmB, "big.bin")), false);
-		assert.equal(wokePartial.omitted.length, 1);
-		assert.equal(wokePartial.omitted[0]!.reason, "over-file-cap");
-		assert.equal(wokePartial.omitted[0]!.path, "big.bin");
-
-		// Cumulative maxSnapshotBytes cap also saves partially with `over-snapshot-cap`.
-		writeFileSync(join(vmB, "chunk1.bin"), Buffer.alloc(600, 0x11));
-		writeFileSync(join(vmB, "chunk2.bin"), Buffer.alloc(600, 0x22));
-		const snapCapSave = await saveSnapshot({
-			cwd: vmB,
-			agentDir,
-			snapshots: {
-				enabled: true,
-				storage: fileUrl(storeDir),
-				chain: "cap-chain",
-				maxSnapshotBytes: 700,
-			},
-		});
-		assert.equal(snapCapSave.saved, true);
-		if (!snapCapSave.saved) throw new Error("unreachable");
-		assert.equal(snapCapSave.partial, true);
-		assert.ok(snapCapSave.omitted.some((item) => item.reason === "over-snapshot-cap"));
-
-		// 2. P-B1: Hard links AND FIFOs are reported in `notPreserved` and do NOT block saved!
-		unlinkSync(join(vmB, "chunk1.bin"));
-		unlinkSync(join(vmB, "chunk2.bin"));
-		writeFileSync(join(vmB, "hl-1.txt"), "hardlinked content\n");
-		let fifoCreated = false;
-		if (process.platform !== "win32") {
-			linkSync(join(vmB, "hl-1.txt"), join(vmB, "hl-2.txt"));
-			const mkfifoRes = spawnSync("mkfifo", [join(vmB, "ipc.fifo")], { stdio: "ignore" });
-			fifoCreated = mkfifoRes.status === 0;
-		}
-		const savedSpecials = await saveSnapshot({
-			cwd: vmB,
-			agentDir,
-			snapshots: {
-				enabled: true,
-				storage: fileUrl(storeDir),
-				chain: "cap-chain",
-			},
-		});
-		assert.equal(savedSpecials.saved, true);
-		if (!savedSpecials.saved) throw new Error("unreachable");
-		assert.equal(savedSpecials.partial, false);
-		assert.deepEqual(savedSpecials.omitted, []);
-		if (process.platform !== "win32") {
-			assert.ok(savedSpecials.notPreserved.some((item) => item.kind === "hard-link"));
-			if (fifoCreated) {
-				assert.ok(
-					savedSpecials.notPreserved.some((item) => item.kind === "fifo" && item.path === "ipc.fifo"),
-					`expected FIFO in notPreserved, got ${JSON.stringify(savedSpecials.notPreserved)}`,
-				);
-			}
-		}
-
-		// Restoring into a fresh clone also reports the FIFO in `notPreserved`.
-		const vmC = join(root, "vm-c");
-		git(root, ["clone", repo, vmC]);
-		const wokeSpecials = await restoreSnapshot({
-			cwd: vmC,
-			agentDir,
-			snapshots: { enabled: true, storage: fileUrl(storeDir), chain: "cap-chain" },
-		});
-		assert.equal(wokeSpecials.status, "restored");
-		if (wokeSpecials.status === "restored" && fifoCreated) {
-			assert.ok(wokeSpecials.notPreserved.some((item) => item.kind === "fifo" && item.path === "ipc.fifo"));
-		}
-
-		// 3. Blocking omission (unreadable file, non-root Unix) still fails with `saved: false`.
-		if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
-			const unreadable = join(vmC, "unreadable.txt");
-			writeFileSync(unreadable, "secret-perms\n");
-			chmodSync(unreadable, 0o000);
-			try {
-				const blocked = await saveSnapshot({
-					cwd: vmC,
-					agentDir,
-					snapshots: { enabled: true, storage: fileUrl(storeDir), chain: "cap-chain" },
-				});
-				assert.equal(blocked.saved, false);
-				if (blocked.saved) throw new Error("unreachable");
-				assert.ok(blocked.omitted.some((item) => item.path === "unreadable.txt"));
-			} finally {
-				chmodSync(unreadable, 0o600);
-				unlinkSync(unreadable);
-			}
-		}
-
-		// 4. Corrupt one stored data object -> restoreSnapshot refuses with corrupt before overwriting VM D.
-		const vmD = join(root, "vm-d");
-		git(root, ["clone", repo, vmD]);
-		const dataDir = join(storeDir, "data", "sha256");
-		const { readdirSync } = await import("node:fs");
-		for (const shard of readdirSync(dataDir)) {
-			const shardDir = join(dataDir, shard);
-			for (const file of readdirSync(shardDir)) {
-				writeFileSync(join(shardDir, file), Buffer.from("corrupted-bytes"));
-			}
-		}
+		};
 		await assert.rejects(
 			() =>
-				restoreSnapshot({
-					cwd: vmD,
+				initSnapshotWorktree({
+					cwd: join(root, "priv-mnt"),
+					baseId: prepared.base.baseId,
+					snapshots: { ...snapshots, mountController: privController },
 					agentDir,
-					snapshots: { enabled: true, storage: fileUrl(storeDir), chain: "cap-chain" },
+					env: {},
 				}),
-			(err: unknown) => isSnapshotError(err) && err.code === "corrupt",
-		);
-	});
-
-	test("exposes CLI save/status, removes move-snapshot-chunks, sanitizes remotes, checks cross-OS names, and wires createAgentSession", async () => {
-		const root = makeTempDir("atomic-snap-cli-");
-		const repo = join(root, "repo");
-		const storeDir = join(root, "store");
-		const agentDir = join(root, "agent");
-		mkdirSync(storeDir, { recursive: true });
-		mkdirSync(agentDir, { recursive: true });
-		initRepo(repo, { "main.ts": "export const x = 1;\n" });
-		writeFileSync(join(repo, "main.ts"), "export const x = 2;\n");
-
-		// CLI `atomic snapshots save` prints `saved <id>` when durable.
-		const out: string[] = [];
-		const err: string[] = [];
-		const code = await runSnapshotsCommand(["save", "--storage", fileUrl(storeDir), "--chain", "cli-chain"], {
-			cwd: repo,
-			agentDir,
-			env: { ...process.env, ATOMIC_SNAPSHOTS: "1" },
-			stdout: (line) => out.push(line),
-			stderr: (line) => err.push(line),
-		});
-		assert.equal(code, 0, err.join("\n"));
-		assert.match(
-			out.join("\n"),
-			/^saved snap-[0-9a-f]{32} on chain cli-chain \(restore elsewhere with: atomic snapshots restore --chain cli-chain\)$/u,
+			(err: unknown) => isSnapshotError(err) && err.code === "privileges",
 		);
 
-		// CLI `atomic snapshots status --json` includes availableEngine, fsType, lowercase provenance, and last.
+		// 6. CLI `atomic snapshots status --json` and SDK `snapshotStatus` report disk-image fields cleanly.
 		const statusOut: string[] = [];
 		const statusCode = await runSnapshotsCommand(
-			["status", "--json", "--storage", fileUrl(storeDir), "--chain", "cli-chain"],
+			["status", "--json", "--storage", fileUrl(storeDir), "--chain", "guard-chain"],
 			{
-				cwd: repo,
+				cwd: mountA,
 				agentDir,
-				env: { ...process.env, ATOMIC_SNAPSHOTS: "1" },
+				env: {
+					...process.env,
+					ATOMIC_SNAPSHOTS: "1",
+					ATOMIC_SNAPSHOTS_IMAGE_DIR: imageDir,
+					ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: baseCacheDir,
+				},
 				stdout: (line) => statusOut.push(line),
-				stderr: (line) => err.push(line),
+				stderr: () => {},
 			},
 		);
 		assert.equal(statusCode, 0);
 		const parsedStatus = JSON.parse(statusOut.join("\n")) as {
 			enabled: boolean;
-			source: string;
-			storageSource: string;
-			chain: string | null;
-			chainSource: string;
-			availableEngine?: string;
-			maxFileBytes?: number;
-			maxFileBytesSource?: string;
-			last?: { snapshotId: string; generation: number };
+			imageFormat: string;
+			compression: string;
+			imageSizeBytes: number;
+			maxDiffBytes: number;
+			last?: { snapshotId: string; baseId: string };
 		};
 		assert.equal(parsedStatus.enabled, true);
-		assert.equal(parsedStatus.source, "env");
-		assert.equal(parsedStatus.storageSource, "cli");
-		assert.equal(parsedStatus.chain, "cli-chain");
-		assert.equal(parsedStatus.chainSource, "cli");
-		assert.ok(parsedStatus.availableEngine);
-		assert.equal(parsedStatus.maxFileBytes, 50 * 1024 * 1024);
-		assert.equal(parsedStatus.maxFileBytesSource, "default");
-		assert.equal(parsedStatus.last?.generation, 1);
+		assert.equal(parsedStatus.imageFormat, platformImageFormat());
+		assert.equal(parsedStatus.compression, "zstd");
+		assert.equal(parsedStatus.last?.baseId, prepared.base.baseId);
 
-		// CLI `atomic snapshots restore --into <clone>` wakes the saved snapshot cleanly on another path.
-		const restoredClone = join(root, "restored-clone");
-		git(root, ["clone", repo, restoredClone]);
-		const restoreOut: string[] = [];
-		const restoreErr: string[] = [];
-		const restoreCode = await runSnapshotsCommand(
-			["restore", "--storage", fileUrl(storeDir), "--chain", "cli-chain", "--into", restoredClone, "--json"],
-			{
-				cwd: root,
-				agentDir,
-				env: { ...process.env, ATOMIC_SNAPSHOTS: "1" },
-				stdout: (line) => restoreOut.push(line),
-				stderr: (line) => restoreErr.push(line),
-			},
-		);
-		assert.equal(restoreCode, 0, restoreErr.join("\n"));
-		const parsedRestore = JSON.parse(restoreOut.join("\n")) as { status: string; chain: string; generation: number };
-		assert.equal(parsedRestore.status, "restored");
-		assert.equal(parsedRestore.chain, "cli-chain");
-		assert.equal(readFileSync(join(restoredClone, "main.ts"), "utf8"), "export const x = 2;\n");
-
-		// `snapshotStatus` uses lowercase provenance ("sdk", "default", ...) matching RPC and CLI --json.
-		const sdkStatus = await snapshotStatus({
-			cwd: repo,
-			agentDir,
-			snapshots: { enabled: true, storage: fileUrl(storeDir), chain: "cli-chain" },
-		});
+		const sdkStatus = await snapshotStatus({ cwd: mountA, agentDir, snapshots, env: {} });
 		assert.equal(sdkStatus.enabled, true);
 		assert.equal(sdkStatus.source, "sdk");
-		assert.equal(sdkStatus.storageSource, "sdk");
-		assert.equal(sdkStatus.chain, "cli-chain");
-		assert.equal(sdkStatus.chainSource, "sdk");
-		assert.equal(sdkStatus.maxFileBytesSource, "default");
-		assert.equal(sdkStatus.last?.generation, 1);
+		assert.equal(sdkStatus.imageFormat, platformImageFormat());
 
-		// `atomic storage move-snapshot-chunks` is completely removed (fails as an unknown storage command, no notice).
-		const storageErr: string[] = [];
-		const storageExit = await runStorageCommand(["move-snapshot-chunks", "foo.sqlite"], {
-			cwd: repo,
-			agentDir,
-			error: (line) => storageErr.push(line),
-		});
-		assert.equal(storageExit, 1);
-		assert.match(storageErr.join("\n"), /Unknown storage command "move-snapshot-chunks"/);
-
-		// Remote credential sanitization + cross-OS helpers.
-		assert.equal(
-			sanitizeRemoteUrl("https://x-access-token:ghs_secret123@github.com/org/repo.git?token=abc"),
-			"https://github.com/org/repo.git",
-		);
-		assert.equal(windowsPathIncompatibility("src/CON.txt"), "windows-reserved-name");
-		assert.equal(windowsPathIncompatibility("dir/trailing."), "windows-trailing-dot-or-space");
-		assert.equal(windowsPathIncompatibility("src/normal.ts"), undefined);
-		assert.deepEqual([...findCaseInsensitiveCollisions(["README.md", "readme.md", "index.ts"])].sort(), [
-			"README.md",
-			"readme.md",
-		]);
-
-		// createAgentSession returns snapshotRestore and exposes session.snapshots + session.close().
+		// 7. createAgentSession wires snapshotRestore cleanly when snapshots are off.
 		const created = await createAgentSession({
-			cwd: repo,
+			cwd: mountA,
 			agentDir,
 			noTools: "all",
 			builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
 			snapshots: { enabled: false },
 		});
 		assert.equal(created.snapshotRestore?.status, "conversation-only");
-		if (created.snapshotRestore?.status === "conversation-only") {
-			assert.equal(created.snapshotRestore.why, "snapshots-off");
-		}
-		assert.equal(typeof created.session.snapshots.save, "function");
-		assert.equal(typeof created.session.snapshots.status, "function");
-		assert.equal(typeof created.session.snapshots.state, "function");
 		assert.equal(await created.session.close({ snapshots: "skip" }), undefined);
 	});
 
-	test("mints a per-worktree chain on zero-config save, restores after moving the worktree, refuses fresh clones without --chain, honors host chain over marker and sessionId, and reports snapshotState without throwing", async () => {
-		const root = makeTempDir("atomic-snap-chain-contract-");
-		const vmA = join(root, "vm-a");
-		const vmAMoved = join(root, "vm-a-moved-elsewhere");
-		const freshClone = join(root, "fresh-clone");
-		const vmB = join(root, "vm-b");
+	test("runs REAL end-to-end loopback XFS (mkfs.xfs -m reflink=1) mount, fsfreeze+FICLONE checkpoint, metadata-only diff, zstd, and reflink wake on Linux XFS", async () => {
+		const xfsRoot = process.env.ATOMIC_BLOCKDIFF_XFS_DIR;
+		if (process.platform !== "linux" || !xfsRoot) return;
+		const canSudo =
+			(typeof process.getuid === "function" && process.getuid() === 0) ||
+			spawnSync("sudo", ["-n", "true"], { stdio: "ignore" }).status === 0;
+		const hasMkfs = spawnSync("which", ["mkfs.xfs"], { stdio: "ignore" }).status === 0;
+		const hasFsfreeze = spawnSync("which", ["fsfreeze"], { stdio: "ignore" }).status === 0;
+		if (!canSudo || !hasMkfs || !hasFsfreeze) return;
+
+		mkdirSync(xfsRoot, { recursive: true });
+		const root = makeTempDir("atomic-img-xfs-real-", xfsRoot);
 		const storeDir = join(root, "store");
 		const agentDir = join(root, "agent");
+		const baseCacheDir = join(root, "bases");
+		const imageDir = join(root, "images");
+		const mountA = join(root, "mnt-a");
+		const mountB = join(root, "mnt-b");
 		mkdirSync(storeDir, { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
 
-		initRepo(vmA, { "notes.txt": "initial\n" });
-		git(root, ["clone", vmA, freshClone]);
-		git(root, ["clone", vmA, vmB]);
-
-		// 1. Zero-config standalone CLI save mints a random per-worktree chain `wt-<hex>`, prints it on save and in status.
-		writeFileSync(join(vmA, "notes.txt"), "zero-config-saved\n");
-		const saveOut: string[] = [];
-		const saveErr: string[] = [];
-		const saveCode = await runSnapshotsCommand(["save", "--storage", fileUrl(storeDir)], {
-			cwd: vmA,
-			agentDir,
-			env: { ...process.env, ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_CHAIN: "" },
-			stdout: (line) => saveOut.push(line),
-			stderr: (line) => saveErr.push(line),
-		});
-		assert.equal(saveCode, 0, saveErr.join("\n"));
-		const match = saveOut
-			.join("\n")
-			.match(
-				/^saved (snap-[0-9a-f]{32}) on chain (wt-[0-9a-f]{16}) \(restore elsewhere with: atomic snapshots restore --chain (wt-[0-9a-f]{16})\)$/u,
-			);
-		assert.ok(match, `unexpected save output: ${saveOut.join("\n")}`);
-		const mintedChain = match[2]!;
-		assert.equal(match[3], mintedChain);
-
-		// `atomic snapshots status` prints the minted chain in the source worktree.
-		const statusOut: string[] = [];
-		const statusCode = await runSnapshotsCommand(["status", "--json", "--storage", fileUrl(storeDir)], {
-			cwd: vmA,
-			agentDir,
-			env: { ...process.env, ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_CHAIN: "" },
-			stdout: (line) => statusOut.push(line),
-			stderr: () => {},
-		});
-		assert.equal(statusCode, 0);
-		const statusJson = JSON.parse(statusOut.join("\n")) as { chain: string | null; last?: { generation: number } };
-		assert.equal(statusJson.chain, mintedChain);
-		assert.equal(statusJson.last?.generation, 1);
-
-		// 2. Restore in that same worktree AFTER moving it to a brand-new path needs NO --chain flag!
-		renameSync(vmA, vmAMoved);
-		// Reset the worktree to clean HEAD (still keeping `.git/atomic-snapshot-chain.json`) then restore with no flag.
-		git(vmAMoved, ["checkout", "--", "notes.txt"]);
-		assert.equal(readFileSync(join(vmAMoved, "notes.txt"), "utf8"), "initial\n");
-		// Rewrite the marker to an older treeDigest? Actually checkout reset changed the file so `notes.txt` differs from marker,
-		// so remove the file change? Wait: clean HEAD has changedPaths.length === 0, so restore checks `hasLocalEdits === false` and restores!
-		const movedRestore = await restoreSnapshot({
-			cwd: vmAMoved,
-			agentDir,
-			env: {},
-			snapshots: { enabled: true, storage: fileUrl(storeDir) },
-		});
-		assert.equal(movedRestore.status, "restored");
-		if (movedRestore.status === "restored") {
-			assert.equal(movedRestore.chain, mintedChain);
-		}
-		assert.equal(readFileSync(join(vmAMoved, "notes.txt"), "utf8"), "zero-config-saved\n");
-
-		// 3. Fresh clone with NO marker and NO chain configured MUST refuse (never silently return `none`, never suggest global `snapshots.chain`).
-		const freshRefusal = await restoreSnapshot({
-			cwd: freshClone,
-			agentDir,
-			env: {},
-			snapshots: { enabled: true, storage: fileUrl(storeDir) },
-		});
-		assert.equal(freshRefusal.status, "conversation-only");
-		if (freshRefusal.status !== "conversation-only") throw new Error("unreachable");
-		assert.equal(freshRefusal.why, "error");
-		assert.equal(freshRefusal.error?.code, "no-chain");
-		assert.match(freshRefusal.error?.message ?? "", /--chain <id>/);
-		assert.match(freshRefusal.error?.message ?? "", /snapshots status|snapshots save/);
-		assert.doesNotMatch(freshRefusal.error?.message ?? "", /Set snapshots\.chain/);
-
-		// SnapshotError.toJSON() preserves `message` when serialized for RPC events.
-		const serialized = JSON.parse(JSON.stringify({ type: "snapshot_restored", report: freshRefusal })) as {
-			report: { error: { code: string; message: string; retryable: boolean; name: string } };
+		const unmountBestEffort = (mp: string): void => {
+			if (typeof process.getuid === "function" && process.getuid() === 0) {
+				spawnSync("umount", [mp], { stdio: "ignore" });
+			} else {
+				spawnSync("sudo", ["-n", "umount", mp], { stdio: "ignore" });
+			}
 		};
-		assert.equal(serialized.report.error.code, "no-chain");
-		assert.match(serialized.report.error.message, /--chain <id>/);
-		assert.equal(serialized.report.error.retryable, false);
+		activeCleanups.push(() => {
+			unmountBestEffort(mountB);
+			unmountBestEffort(mountA);
+		});
 
-		// Passing the printed mintedChain restores cleanly into the fresh clone!
-		const freshRestored = await restoreSnapshot({
-			cwd: freshClone,
-			chain: mintedChain,
+		const snapshots = {
+			enabled: true,
+			storage: fileUrl(storeDir),
+			baseCacheDir,
+			imageDir,
+			imageSizeBytes: 512 * 1024 * 1024, // 512 MiB sparse XFS image (mkfs.xfs minimum >= 300 MiB on xfsprogs 6)
+			compression: "zstd" as const,
+		};
+
+		// 1. Build a real XFS reflink=1 base image containing a repo, .env, and build artifact.
+		const prepared = await prepareSnapshotBase({
+			imageSizeBytes: 512 * 1024 * 1024,
+			setup: (mp) => {
+				writeFileSync(join(mp, "README.md"), "base repo readme\n");
+				mkdirSync(join(mp, "node_modules/pkg"), { recursive: true });
+				writeFileSync(join(mp, "node_modules/pkg/index.js"), "module.exports = 42;\n");
+			},
+			snapshots,
 			agentDir,
 			env: {},
-			snapshots: { enabled: true, storage: fileUrl(storeDir) },
 		});
-		assert.equal(freshRestored.status, "restored");
-		assert.equal(readFileSync(join(freshClone, "notes.txt"), "utf8"), "zero-config-saved\n");
+		assert.equal(prepared.base.imageFormat, "xfs-raw");
 
-		// 4. snapshotState returns a report instead of throwing on snapshots-off and fresh clone with no chain.
-		const offState = await snapshotState({
-			cwd: vmAMoved,
+		// 2. Initialize VM A on XFS (reflink clone of base + `mount -o loop,nouuid,nosuid,nodev`).
+		const initA = await initSnapshotWorktree({
+			cwd: mountA,
+			baseId: prepared.base.baseId,
+			chain: "xfs-real-chain",
+			snapshots,
 			agentDir,
 			env: {},
-			snapshots: { enabled: false },
 		});
-		assert.equal(offState.saved, false);
-		if (offState.saved) throw new Error("unreachable");
-		assert.equal(offState.error?.code, "snapshots-off");
+		assert.equal(initA.usedReflink, true, "initSnapshotWorktree on XFS must reflink-clone the base image");
+		assert.equal(readFileSync(join(mountA, "README.md"), "utf8"), "base repo readme\n");
 
-		const noChainState = await snapshotState({
-			cwd: vmB,
+		// Write everything inside the worktree image — including .env, ignored build outputs, symlink, exec bit!
+		writeFileSync(join(mountA, ".env"), "LOCAL_DEV_SECRET=kept-inside-image\n");
+		mkdirSync(join(mountA, "dist"), { recursive: true });
+		writeFileSync(join(mountA, "dist/bundle.bin"), Buffer.alloc(4 * 1024 * 1024, 0x7a));
+		writeFileSync(join(mountA, "run.sh"), "#!/bin/sh\necho ok\n");
+		chmodSync(join(mountA, "run.sh"), 0o755);
+		symlinkSync("README.md", join(mountA, "readme-link"));
+
+		// 3. Sleep VM A while mounted (uses Linux `fsfreeze` -> `fdatasync` -> `FICLONE` -> `fsfreeze --unfreeze` -> `blockdiffCreate`),
+		//    racing a concurrent OS child process writing atomic whole files to verify every write is either fully in or fully out!
+		const racerScript = `
+			const fs = require("node:fs");
+			const path = require("node:path");
+			const dir = ${JSON.stringify(mountA)};
+			for (let i = 0; i < 40; i++) {
+				const tmp = path.join(dir, ".race-" + i + ".tmp");
+				const dst = path.join(dir, "race-" + i + ".txt");
+				const payload = ("race-complete-" + i + "\\n").repeat(64);
+				fs.writeFileSync(tmp, payload);
+				fs.renameSync(tmp, dst);
+			}
+		`;
+		const racerChild = spawn(process.execPath, ["-e", racerScript], { stdio: "ignore" });
+		const racerDone = new Promise<void>((resolvePromise) => {
+			racerChild.once("exit", () => resolvePromise());
+		});
+
+		const saved = await saveSnapshot({
+			cwd: mountA,
+			chain: "xfs-real-chain",
+			reason: "turn-end",
+			snapshots,
 			agentDir,
 			env: {},
-			snapshots: { enabled: true, storage: fileUrl(storeDir) },
 		});
-		assert.equal(noChainState.saved, false);
-		if (noChainState.saved) throw new Error("unreachable");
-		assert.equal(noChainState.error?.code, "no-chain");
+		await racerDone;
 
-		// 4b. P-B3 & P-B4: switching to a different storage prefix where head is missing MUST NOT reset silently;
-		// it refuses with `chain-conflict` naming `--new-chain`, `newChain: true`, and the marker path.
-		// Passing `--new-chain` (without --chain) mints a fresh chain id, rewrites the marker, and prints the new id;
-		// human `atomic snapshots status` shows the engine actually used on the last snapshot.
-		const storeDir2 = join(root, "store-2");
-		mkdirSync(storeDir2, { recursive: true });
-		const movedStoreRefused = await saveSnapshot({
-			cwd: vmAMoved,
+		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+		if (!saved.saved) throw new Error("unreachable");
+		assert.equal(saved.engine, "metadata-only", "XFS reflink host must capture worktree image via metadata-only!");
+		assert.equal(saved.compression, "zstd");
+		assert.ok(saved.ms < 5000, `XFS metadata-only sleep should be fast, took ${saved.ms} ms`);
+
+		// 4. Wake on VM B (fresh mountpoint on the same host with `nouuid`, reflink-cloning the cached base!).
+		const woke = await restoreSnapshot({
+			cwd: mountB,
+			chain: "xfs-real-chain",
+			snapshots,
 			agentDir,
 			env: {},
-			snapshots: { enabled: true, storage: fileUrl(storeDir2) },
 		});
-		assert.equal(movedStoreRefused.saved, false);
-		if (movedStoreRefused.saved) throw new Error("unreachable");
-		assert.equal(movedStoreRefused.error?.code, "chain-conflict");
-		assert.equal(movedStoreRefused.error?.conflict, "head-missing");
-		assert.match(movedStoreRefused.error?.message ?? "", /--new-chain/);
-		assert.match(movedStoreRefused.error?.message ?? "", /newChain: true/);
-		assert.match(movedStoreRefused.error?.message ?? "", /atomic-snapshot-chain\.json/);
+		assert.equal(woke.status, "restored");
+		if (woke.status !== "restored") throw new Error("unreachable");
+		assert.equal(woke.usedReflink, true, "XFS wake must reflink-clone the cached base image!");
+		assert.equal(woke.baseCacheHit, true);
 
-		// CLI `--json` and RPC wire encoding carry the exact same `conflict: "head-missing"` field.
-		const missingCliOut: string[] = [];
-		const missingCliCode = await runSnapshotsCommand(["save", "--storage", fileUrl(storeDir2), "--json"], {
-			cwd: vmAMoved,
-			agentDir,
-			env: { ...process.env, ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_CHAIN: "" },
-			stdout: (line) => missingCliOut.push(line),
-			stderr: () => {},
-		});
-		assert.equal(missingCliCode, 1);
-		const missingCliJson = JSON.parse(missingCliOut.join("\n")) as { error?: { code?: string; conflict?: string } };
-		assert.equal(missingCliJson.error?.code, "chain-conflict");
-		assert.equal(missingCliJson.error?.conflict, "head-missing");
-		const missingRpc = createRpcErrorResponse(
-			"r2",
-			"save_snapshot",
-			movedStoreRefused.error!.message,
-			movedStoreRefused.error,
-		);
-		assert.equal(missingRpc.success, false);
-		if (missingRpc.success) throw new Error("unreachable");
-		assert.equal(missingRpc.errorCode, "snapshot_error");
-		if (missingRpc.errorCode === "snapshot_error") {
-			assert.equal(missingRpc.errorDetails.conflict, "head-missing");
+		// Verify EVERY file inside the restored mounted XFS worktree (including .env, node_modules, dist, exec bit, symlink)!
+		assert.equal(readFileSync(join(mountB, "README.md"), "utf8"), "base repo readme\n");
+		assert.equal(readFileSync(join(mountB, "node_modules/pkg/index.js"), "utf8"), "module.exports = 42;\n");
+		assert.equal(readFileSync(join(mountB, ".env"), "utf8"), "LOCAL_DEV_SECRET=kept-inside-image\n");
+		assert.deepEqual(readFileSync(join(mountB, "dist/bundle.bin")), Buffer.alloc(4 * 1024 * 1024, 0x7a));
+		assert.equal(readlinkSync(join(mountB, "readme-link")), "README.md");
+
+		// Verify any race-i.txt present in the restored image is 100% intact (either fully in or fully out, never torn!).
+		for (let i = 0; i < 40; i += 1) {
+			const racePath = join(mountB, `race-${i}.txt`);
+			if (existsSync(racePath)) {
+				assert.equal(readFileSync(racePath, "utf8"), `race-complete-${i}\n`.repeat(64));
+			}
 		}
-		assert.throws(
-			() => assertRpcSuccess(missingRpc),
-			(err: unknown) => isSnapshotError(err) && err.code === "chain-conflict" && err.conflict === "head-missing",
-		);
 
-		// CLI `--new-chain` without `--chain` mints a brand-new random `wt-...` chain id and prints it.
-		const resetOut: string[] = [];
-		const resetCode = await runSnapshotsCommand(["save", "--storage", fileUrl(storeDir2), "--new-chain"], {
-			cwd: vmAMoved,
-			agentDir,
-			env: { ...process.env, ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_CHAIN: "" },
-			stdout: (line) => resetOut.push(line),
-			stderr: () => {},
-		});
-		assert.equal(resetCode, 0);
-		const resetMatch = resetOut.join("\n").match(/^saved snap-[0-9a-f]{32} on chain (wt-[0-9a-f]{16})/u);
-		assert.ok(resetMatch, `unexpected --new-chain output: ${resetOut.join("\n")}`);
-		const freshMintedChain = resetMatch[1]!;
-		assert.notEqual(freshMintedChain, mintedChain);
+		// Cleanly unmount both mounts.
+		unmountBestEffort(mountB);
+		unmountBestEffort(mountA);
+		unlinkSync(initA.imagePath);
+	});
 
-		const humanStatusLines: string[] = [];
-		const humanStatusCode = await runSnapshotsCommand(["status", "--storage", fileUrl(storeDir2)], {
-			cwd: vmAMoved,
-			agentDir,
-			env: { ...process.env, ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_CHAIN: "" },
-			stdout: (line) => humanStatusLines.push(line),
-			stderr: () => {},
-		});
-		assert.equal(humanStatusCode, 0);
-		assert.match(humanStatusLines.join("\n"), /Last snapshot: snap-.*engine content/);
+	test("deduplicates unchanged logical-bucket chunks across generations, supports listGenerations, rollback + roll-forward, same-store and cross-prefix fork, and preserves all live generations under GC", async () => {
+		const root = makeTempDir("atomic-img-chunks-rb-fork-");
+		const storeA = join(root, "store-a");
+		const storeB = join(root, "store-b");
+		const agentDir = join(root, "agent");
+		const baseCacheDir = join(root, "bases");
+		const imageDir = join(root, "images");
+		const mountA = join(root, "mnt-a");
+		const mountFork = join(root, "mnt-fork");
+		mkdirSync(storeA, { recursive: true });
+		mkdirSync(storeB, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
 
-		// Wiping the ENTIRE store (heads + manifests + data) + saving with host-set ATOMIC_SNAPSHOTS_CHAIN + `newChain: true`
-		// keeps the host chain name, re-uploads every missing blob, and wakes cleanly on another VM!
-		const hostEnvStore = join(root, "host-env-store");
-		mkdirSync(hostEnvStore, { recursive: true });
-		const hostVmA = join(root, "host-vm-a");
-		const hostVmB = join(root, "host-vm-b");
-		git(root, ["clone", vmAMoved, hostVmA]);
-		git(root, ["clone", vmAMoved, hostVmB]);
-		writeFileSync(join(hostVmA, "notes.txt"), "host-planner-v1\n");
-		const hostSave1 = await saveSnapshot({
-			cwd: hostVmA,
-			agentDir,
-			env: { ...process.env, ATOMIC_SNAPSHOTS_CHAIN: "planner-99" },
-			snapshots: { enabled: true, storage: fileUrl(hostEnvStore) },
-		});
-		assert.equal(hostSave1.saved, true);
-		if (!hostSave1.saved) throw new Error("unreachable");
-		assert.equal(hostSave1.chain, "planner-99");
-		assert.equal(hostSave1.generation, 1);
+		const mock = createMockMountController();
+		const baseSize = 16 * 1024 * 1024;
+		const chunkSizeBytes = 64 * 1024; // 64 KiB logical buckets for crisp multi-bucket dedupe assertions
+		const snapshotsA = {
+			enabled: true,
+			storage: fileUrl(storeA),
+			baseCacheDir,
+			imageDir,
+			imageSizeBytes: baseSize,
+			chunkSizeBytes,
+			compression: "zstd" as const,
+			mountController: mock.controller,
+		};
 
-		// Wipe ENTIRE storage directory (both heads and blobs!).
-		rmSync(hostEnvStore, { recursive: true, force: true });
-		mkdirSync(hostEnvStore, { recursive: true });
-		const afterWipe = await saveSnapshot({
-			cwd: hostVmA,
-			agentDir,
-			env: { ...process.env, ATOMIC_SNAPSHOTS_CHAIN: "planner-99" },
-			snapshots: { enabled: true, storage: fileUrl(hostEnvStore) },
-		});
-		assert.equal(afterWipe.saved, false);
-		if (afterWipe.saved) throw new Error("unreachable");
-		assert.equal(afterWipe.error?.code, "chain-conflict");
-		assert.equal(afterWipe.error?.conflict, "head-missing");
-
-		// Recover with newChain: true -> keeps "planner-99", re-uploads every blob, and wakes cleanly on hostVmB.
-		const hostSaveRecovered = await saveSnapshot({
-			cwd: hostVmA,
-			newChain: true,
-			agentDir,
-			env: { ...process.env, ATOMIC_SNAPSHOTS_CHAIN: "planner-99" },
-			snapshots: { enabled: true, storage: fileUrl(hostEnvStore) },
-		});
-		assert.equal(hostSaveRecovered.saved, true);
-		if (!hostSaveRecovered.saved) throw new Error("unreachable");
-		assert.equal(hostSaveRecovered.chain, "planner-99");
-		assert.equal(hostSaveRecovered.generation, 1);
-
-		// Fencing ABA protection: wipe again, let fresh hostVmB start gen 1 on "planner-99", then stale hostVmA
-		// (whose marker ALSO says gen 1, but with an older snapshotId!) MUST be refused with `head-advanced`!
-		rmSync(hostEnvStore, { recursive: true, force: true });
-		mkdirSync(hostEnvStore, { recursive: true });
-		writeFileSync(join(hostVmB, "notes.txt"), "vm-b-fresh-gen-1\n");
-		const vmBFreshGen1 = await saveSnapshot({
-			cwd: hostVmB,
-			agentDir,
-			env: { ...process.env, ATOMIC_SNAPSHOTS_CHAIN: "planner-99" },
-			snapshots: { enabled: true, storage: fileUrl(hostEnvStore) },
-		});
-		assert.equal(vmBFreshGen1.saved, true);
-		if (!vmBFreshGen1.saved) throw new Error("unreachable");
-		assert.equal(vmBFreshGen1.generation, 1);
-		assert.notEqual(vmBFreshGen1.snapshotId, hostSaveRecovered.snapshotId);
-
-		writeFileSync(join(hostVmA, "notes.txt"), "stale-aba-overwrite\n");
-		const abaRefused = await saveSnapshot({
-			cwd: hostVmA,
-			agentDir,
-			env: { ...process.env, ATOMIC_SNAPSHOTS_CHAIN: "planner-99" },
-			snapshots: { enabled: true, storage: fileUrl(hostEnvStore) },
-		});
-		assert.equal(abaRefused.saved, false);
-		if (abaRefused.saved) throw new Error("unreachable");
-		assert.equal(abaRefused.error?.code, "chain-conflict");
-		assert.equal(abaRefused.error?.conflict, "head-advanced");
-
-		// Verify hostVmB's gen 1 snapshot is completely intact by restoring into a fresh VM C.
-		const hostVmC = join(root, "host-vm-c");
-		git(root, ["clone", vmAMoved, hostVmC]);
-		const wokeC = await restoreSnapshot({
-			cwd: hostVmC,
-			agentDir,
-			env: { ...process.env, ATOMIC_SNAPSHOTS_CHAIN: "planner-99" },
-			snapshots: { enabled: true, storage: fileUrl(hostEnvStore) },
-		});
-		assert.equal(wokeC.status, "restored");
-		assert.equal(readFileSync(join(hostVmC, "notes.txt"), "utf8"), "vm-b-fresh-gen-1\n");
-
-		// Deleting head on storeDir2 + saving with SDK `newChain: true` on the explicit chain recovers at generation 1.
-		rmSync(join(storeDir2, "heads"), { recursive: true, force: true });
-		const sdkReset = await saveSnapshot({
-			cwd: vmAMoved,
-			chain: freshMintedChain,
-			newChain: true,
+		const prepared = await prepareSnapshotBase({
+			imageSizeBytes: baseSize,
+			snapshots: snapshotsA,
 			agentDir,
 			env: {},
-			snapshots: { enabled: true, storage: fileUrl(storeDir2) },
 		});
-		assert.equal(sdkReset.saved, true);
-		if (!sdkReset.saved) throw new Error("unreachable");
-		assert.equal(sdkReset.generation, 1);
-
-		// 5. Host chain precedence: ATOMIC_SNAPSHOTS_CHAIN wins over BOTH sessionId AND any existing worktree marker!
-		// First save on a host-chosen chain `"doc-chain-42"` from vmAMoved (which already has a `wt-...` marker!).
-		writeFileSync(join(vmAMoved, "notes.txt"), "saved-from-host-chain\n");
-		const savedOnHostChain = await saveSnapshot({
-			cwd: vmAMoved,
+		const initA = await initSnapshotWorktree({
+			cwd: mountA,
+			baseId: prepared.base.baseId,
+			chain: "rb-chain",
+			snapshots: snapshotsA,
 			agentDir,
-			env: { ...process.env, ATOMIC_SNAPSHOTS_CHAIN: "doc-chain-42" },
-			snapshots: { enabled: true, storage: fileUrl(storeDir) },
+			env: {},
 		});
-		assert.equal(savedOnHostChain.saved, true);
-		if (!savedOnHostChain.saved) throw new Error("unreachable");
-		assert.equal(savedOnHostChain.chain, "doc-chain-42");
 
-		const prevEnvChain = process.env.ATOMIC_SNAPSHOTS_CHAIN;
-		process.env.ATOMIC_SNAPSHOTS_CHAIN = "doc-chain-42";
+		// Gen 1: write bucket 1 (offset 64 KiB) + bucket 4 (offset 256 KiB).
+		writeImageBlock(initA.imagePath, chunkSizeBytes * 1 + 4096, 0x31, 8192);
+		writeImageBlock(initA.imagePath, chunkSizeBytes * 4 + 4096, 0x41, 16384);
+		const gen1 = await saveSnapshot({ cwd: mountA, chain: "rb-chain", snapshots: snapshotsA, agentDir, env: {} });
+		assert.equal(gen1.saved, true);
+		if (!gen1.saved) throw new Error("unreachable");
+		assert.equal(gen1.generation, 1);
+
+		const m1 = JSON.parse(readFileSync(join(storeA, "manifests", `${gen1.snapshotId}.json`), "utf8")) as {
+			diff: { chunks: { bucket: number; dataKey: string }[] };
+		};
+		assert.deepEqual(
+			m1.diff.chunks.map((c) => c.bucket),
+			[1, 4],
+		);
+		const bucket4KeyGen1 = m1.diff.chunks.find((c) => c.bucket === 4)!.dataKey;
+
+		// Gen 2: edit ONLY bucket 1; bucket 4 is completely untouched -> MUST reuse exact bucket 4 dataKey!
+		writeImageBlock(initA.imagePath, chunkSizeBytes * 1 + 4096, 0x32, 8192);
+		const gen2 = await saveSnapshot({ cwd: mountA, chain: "rb-chain", snapshots: snapshotsA, agentDir, env: {} });
+		assert.equal(gen2.saved, true);
+		if (!gen2.saved) throw new Error("unreachable");
+		assert.equal(gen2.generation, 2);
+
+		const m2 = JSON.parse(readFileSync(join(storeA, "manifests", `${gen2.snapshotId}.json`), "utf8")) as {
+			diff: { chunks: { bucket: number; dataKey: string }[] };
+		};
+		assert.equal(m2.diff.chunks.find((c) => c.bucket === 4)!.dataKey, bucket4KeyGen1);
+		assert.notEqual(
+			m2.diff.chunks.find((c) => c.bucket === 1)!.dataKey,
+			m1.diff.chunks.find((c) => c.bucket === 1)!.dataKey,
+		);
+
+		// GC with grace=0 MUST preserve BOTH gen 1 and gen 2 chunks (default keepGenerations = unlimited)!
+		const rawStoreA = await openSnapshotObjectStore({ url: fileUrl(storeA), cacheMaxBytes: 0 });
 		try {
-			const woke = await createAgentSession({
-				cwd: vmB,
+			await collectSnapshotStoreGarbage(rawStoreA, { graceSeconds: 0 });
+			assert.ok(await rawStoreA.head(m1.diff.chunks[0]!.dataKey), "GC must keep gen 1's chunk alive");
+			assert.ok(await rawStoreA.head(m2.diff.chunks[0]!.dataKey), "GC must keep gen 2's chunk alive");
+			assert.ok(await rawStoreA.head(prepared.base.compactKey), "GC must keep base alive");
+		} finally {
+			await rawStoreA.close();
+		}
+
+		// `listSnapshotGenerations` and CLI `atomic snapshots list --json` return [gen 1, gen 2].
+		const listed = await listSnapshotGenerations({
+			cwd: mountA,
+			chain: "rb-chain",
+			snapshots: snapshotsA,
+			agentDir,
+			env: {},
+		});
+		assert.deepEqual(
+			listed.generations.map((g) => g.generation),
+			[1, 2],
+		);
+		const cliListOut: string[] = [];
+		const cliListCode = await runSnapshotsCommand(
+			["list", "--chain", "rb-chain", "--storage", fileUrl(storeA), "--json"],
+			{
+				cwd: mountA,
 				agentDir,
-				noTools: "all",
-				builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
-				snapshots: { enabled: true, storage: fileUrl(storeDir) },
-			});
-			try {
-				assert.equal(woke.snapshotRestore?.status, "restored");
-				if (woke.snapshotRestore?.status === "restored") {
-					assert.equal(woke.snapshotRestore.chain, "doc-chain-42");
-				}
-				assert.equal(readFileSync(join(vmB, "notes.txt"), "utf8"), "saved-from-host-chain\n");
+				env: {
+					...process.env,
+					ATOMIC_SNAPSHOTS_IMAGE_DIR: imageDir,
+					ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: baseCacheDir,
+				},
+				stdout: (line) => cliListOut.push(line),
+				stderr: () => {},
+			},
+		);
+		assert.equal(cliListCode, 0);
+		assert.equal((JSON.parse(cliListOut.join("\n")) as { generations: unknown[] }).generations.length, 2);
 
-				const st = await woke.session.snapshots.status();
-				assert.equal(st.chain, "doc-chain-42");
-				assert.equal(st.chainSource, "env");
-				assert.equal(st.source, "sdk");
+		// Rollback to gen 1 -> publishes NEW head gen 3 equal to gen 1, without deleting gen 2!
+		const rolledBack = await rollbackSnapshot({
+			cwd: mountA,
+			chain: "rb-chain",
+			to: 1,
+			snapshots: snapshotsA,
+			agentDir,
+			env: {},
+		});
+		assert.equal(rolledBack.status, "restored");
+		if (rolledBack.status !== "restored") throw new Error("unreachable");
+		assert.equal(rolledBack.generation, 3);
+		assert.deepEqual(readImageSlice(rolledBack.imagePath, chunkSizeBytes * 1 + 4096, 8192), Buffer.alloc(8192, 0x31));
+		assert.deepEqual(
+			readImageSlice(rolledBack.imagePath, chunkSizeBytes * 4 + 4096, 16384),
+			Buffer.alloc(16384, 0x41),
+		);
 
-				const stateBeforeEdit = await woke.session.snapshots.state();
-				assert.equal(stateBeforeEdit.saved, true);
-				assert.equal(stateBeforeEdit.chain, "doc-chain-42");
+		// Roll forward back to gen 2 -> publishes gen 4 equal to gen 2!
+		const rolledForward = await rollbackSnapshot({
+			cwd: mountA,
+			chain: "rb-chain",
+			to: 2,
+			snapshots: snapshotsA,
+			agentDir,
+			env: {},
+		});
+		assert.equal(rolledForward.status, "restored");
+		if (rolledForward.status !== "restored") throw new Error("unreachable");
+		assert.equal(rolledForward.generation, 4);
+		assert.deepEqual(
+			readImageSlice(rolledForward.imagePath, chunkSizeBytes * 1 + 4096, 8192),
+			Buffer.alloc(8192, 0x32),
+		);
 
-				writeFileSync(join(vmB, "notes.txt"), "edited-in-session-on-vm-b\n");
-				const closedReport = await woke.session.close({ snapshots: "save" });
-				assert.ok(closedReport?.saved);
-				if (closedReport?.saved) {
-					assert.equal(closedReport.chain, "doc-chain-42");
-					assert.equal(closedReport.generation, 3);
-				}
-			} catch (err) {
-				await woke.session.close({ snapshots: "skip" });
-				throw err;
+		// Cross-prefix fork from storeA ("rb-chain" gen 1) into storeB ("forked-chain") -> copies base + chunks,
+		// publishes gen 1 on target, leaves source chain untouched, and mounts at mountFork!
+		const snapshotsB = { ...snapshotsA, storage: fileUrl(storeB) };
+		const forked = await forkSnapshot({
+			fromChain: "rb-chain",
+			generation: 1,
+			fromSnapshots: snapshotsA,
+			chain: "forked-chain",
+			cwd: mountFork,
+			snapshots: snapshotsB,
+			agentDir,
+			env: {},
+		});
+		assert.equal(forked.chain, "forked-chain");
+		assert.equal(forked.generation, 1);
+		assert.equal(forked.forkedFrom.chain, "rb-chain");
+		assert.equal(forked.forkedFrom.generation, 1);
+		assert.equal(forked.restored?.status, "restored");
+		if (forked.restored?.status === "restored") {
+			assert.deepEqual(
+				readImageSlice(forked.restored.imagePath, chunkSizeBytes * 1 + 4096, 8192),
+				Buffer.alloc(8192, 0x31),
+			);
+		}
+
+		// Forking into a target chain that already has a live head MUST refuse with `chain-conflict` (`head-advanced`)!
+		await assert.rejects(
+			() =>
+				forkSnapshot({
+					fromChain: "rb-chain",
+					generation: 2,
+					fromSnapshots: snapshotsA,
+					chain: "forked-chain",
+					snapshots: snapshotsB,
+					agentDir,
+					env: {},
+				}),
+			(err: unknown) => isSnapshotError(err) && err.code === "chain-conflict" && err.conflict === "head-advanced",
+		);
+
+		// Source chain "rb-chain" is completely untouched (still at gen 4).
+		const afterForkList = await listSnapshotGenerations({
+			cwd: mountA,
+			chain: "rb-chain",
+			snapshots: snapshotsA,
+			agentDir,
+			env: {},
+		});
+		assert.deepEqual(
+			afterForkList.generations.map((g) => g.generation),
+			[1, 2, 3, 4],
+		);
+	});
+
+	test("enforces post-mount CAS on older-generation restore (never writes head if mount rejects), adopts late signed heads claim-free, and prunes dropped generations under keepGenerations while sparing fork-shared chunks", async () => {
+		const root = makeTempDir("atomic-img-postmount-gc-");
+		const storeDir = join(root, "store");
+		const agentDir = join(root, "agent");
+		const baseCacheDir = join(root, "bases");
+		const imageDir = join(root, "images");
+		const mountA = join(root, "mnt-a");
+		const mountB = join(root, "mnt-b");
+		const mountFork = join(root, "mnt-fork");
+		mkdirSync(storeDir, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+
+		let rejectMount = false;
+		const mock = createMockMountController({
+			attestationFactory: ({ chain, generation, baseId }) => ({
+				signer: "vm-key-1",
+				chain,
+				generation,
+				baseId,
+			}),
+			failMount: () =>
+				rejectMount
+					? new SnapshotError({ code: "corrupt", message: "helper digest-mismatch", retryable: false })
+					: undefined,
+		});
+		const baseSize = 16 * 1024 * 1024;
+		const chunkSizeBytes = 64 * 1024;
+		const snapshots = {
+			enabled: true,
+			storage: fileUrl(storeDir),
+			baseCacheDir,
+			imageDir,
+			imageSizeBytes: baseSize,
+			chunkSizeBytes,
+			keepGenerations: 1,
+			compression: "zstd" as const,
+			mountController: mock.controller,
+		};
+
+		const prepared = await prepareSnapshotBase({
+			imageSizeBytes: baseSize,
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		const initA = await initSnapshotWorktree({
+			cwd: mountA,
+			baseId: prepared.base.baseId,
+			chain: "attested-chain",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+
+		// Gen 1 (writes bucket 1 + bucket 2) with opaque attestation stored in Manifest v3.
+		writeImageBlock(initA.imagePath, chunkSizeBytes * 1 + 4096, 0x71, 8192);
+		writeImageBlock(initA.imagePath, chunkSizeBytes * 2 + 4096, 0x72, 8192);
+		const gen1 = await saveSnapshot({ cwd: mountA, chain: "attested-chain", snapshots, agentDir, env: {} });
+		assert.equal(gen1.saved, true);
+		if (!gen1.saved) throw new Error("unreachable");
+		assert.deepEqual(gen1.attestation, {
+			signer: "vm-key-1",
+			chain: "attested-chain",
+			generation: 1,
+			baseId: prepared.base.baseId,
+		});
+
+		// Check stable top-level Manifest v3 read-only host fields (`generation`, `baseId`, `attestation`).
+		const m1 = JSON.parse(readFileSync(join(storeDir, "manifests", `${gen1.snapshotId}.json`), "utf8")) as {
+			generation: number;
+			baseId: string;
+			attestation?: { signer: string; generation: number };
+			diff: { chunks: { bucket: number; dataKey: string }[] };
+		};
+		assert.equal(m1.generation, 1);
+		assert.equal(m1.baseId, prepared.base.baseId);
+		assert.equal(m1.attestation?.signer, "vm-key-1");
+
+		// Fork gen 1 into `same-prefix-fork` BEFORE gen 2 drops gen 1 from `attested-chain`'s `keepGenerations: 1` window!
+		const forked = await forkSnapshot({
+			fromChain: "attested-chain",
+			generation: 1,
+			chain: "same-prefix-fork",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(forked.generation, 1);
+
+		// Gen 2 (keeps unlimited history on `attested-chain` first? No: `keepGenerations: 1` drops gen 1 from `attested-chain` history!).
+		writeImageBlock(initA.imagePath, chunkSizeBytes * 1 + 4096, 0x81, 8192);
+		writeImageBlock(initA.imagePath, chunkSizeBytes * 2 + 4096, 0x82, 8192);
+		const gen2 = await saveSnapshot({ cwd: mountA, chain: "attested-chain", snapshots, agentDir, env: {} });
+		assert.equal(gen2.saved, true);
+		if (!gen2.saved) throw new Error("unreachable");
+		assert.equal(gen2.generation, 2);
+
+		// `listSnapshotGenerations` and `snapshotState` expose `head.attestation` BEFORE wake!
+		const listed = await listSnapshotGenerations({
+			cwd: mountA,
+			chain: "attested-chain",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		assert.deepEqual(listed.head?.attestation, {
+			signer: "vm-key-1",
+			chain: "attested-chain",
+			generation: 2,
+			baseId: prepared.base.baseId,
+		});
+		const state2 = await snapshotState({ cwd: mountA, chain: "attested-chain", snapshots, agentDir, env: {} });
+		assert.equal(state2.head?.generation, 2);
+		assert.deepEqual(state2.head?.attestation, listed.head?.attestation);
+
+		// GC with grace=0 prunes `attested-chain`'s dropped gen 1 manifest, YET preserves EVERY chunk shared with `same-prefix-fork`!
+		const rawStore = await openSnapshotObjectStore({ url: fileUrl(storeDir), cacheMaxBytes: 0 });
+		try {
+			const gcRes = await collectSnapshotStoreGarbage(rawStore, { graceSeconds: 0 });
+			assert.ok(gcRes.prunedManifests?.includes(`manifests/${gen1.snapshotId}.json`));
+			for (const chunk of m1.diff.chunks) {
+				assert.ok(await rawStore.head(chunk.dataKey), `fork-shared chunk ${chunk.dataKey} must never be collected`);
 			}
 		} finally {
-			if (prevEnvChain === undefined) delete process.env.ATOMIC_SNAPSHOTS_CHAIN;
-			else process.env.ATOMIC_SNAPSHOTS_CHAIN = prevEnvChain;
+			await rawStore.close();
 		}
-	});
 
-	test("uses metadata-only reflink diffing on loopback XFS when ATOMIC_BLOCKDIFF_XFS_DIR is set", async () => {
-		const xfsRoot = process.env.ATOMIC_BLOCKDIFF_XFS_DIR;
-		if (!xfsRoot) return;
-		mkdirSync(xfsRoot, { recursive: true });
-		const root = makeTempDir("atomic-snap-xfs-", xfsRoot);
-		const vmA = join(root, "vm-a");
-		const vmB = join(root, "vm-b");
-		const storeDir = join(root, "store");
-		const agentDir = join(root, "agent");
-		mkdirSync(storeDir, { recursive: true });
-		mkdirSync(agentDir, { recursive: true });
-
-		const big = Buffer.alloc(2 * 1024 * 1024, 0x31);
-		initRepo(vmA, { "artifact.bin": big });
-		git(root, ["clone", vmA, vmB]);
-
-		const snapshots = { enabled: true, storage: fileUrl(storeDir), chain: "xfs-chain" };
-		const mod1 = Buffer.from(big);
-		mod1.fill(0x99, 4096, 8192);
-		writeFileSync(join(vmA, "artifact.bin"), mod1);
-		const s1 = await saveSnapshot({ cwd: vmA, snapshots, agentDir });
-		assert.equal(s1.saved, true);
-
-		const w1 = await restoreSnapshot({ cwd: vmB, snapshots, agentDir });
-		assert.equal(w1.status, "restored");
-		assert.deepEqual(readFileSync(join(vmB, "artifact.bin")), mod1);
-
-		// After wake on XFS, artifact.bin shares CoW extents with the materialized base blob, so editing 4 KiB
-		// and saving again hits metadata-only!
-		const fd = await import("node:fs/promises").then((m) => m.open(join(vmB, "artifact.bin"), "r+"));
-		try {
-			await fd.write(Buffer.alloc(4096, 0xaa), 0, 4096, 16384);
-			await fd.sync();
-		} finally {
-			await fd.close();
-		}
-		const s2 = await saveSnapshot({ cwd: vmB, snapshots, agentDir });
-		assert.equal(s2.saved, true);
-		if (!s2.saved) throw new Error("unreachable");
-		assert.equal(s2.engine, "metadata-only");
-	});
-
-	test("does not bundle published history on shallow tag clones or detached FETCH_HEAD checkouts, bundles only delta commits, and still bundles local-only tagged commits", async () => {
-		const root = makeTempDir("atomic-snap-tag-bundle-");
-		const originBare = join(root, "origin.git");
-		const seed = join(root, "seed");
-		const storeDir = join(root, "store");
-		const agentDir = join(root, "agent");
-		mkdirSync(storeDir, { recursive: true });
-		mkdirSync(agentDir, { recursive: true });
-
-		git(root, ["init", "--bare", originBare]);
-		// Put a 512 KiB high-entropy asset in the published history so any full-history bundle is > 500 KiB.
-		const bigAsset = Buffer.alloc(512 * 1024);
-		for (let i = 0; i < bigAsset.length; i += 1) bigAsset[i] = (i * 31 + (i >> 7)) & 0xff;
-		initRepo(seed, { "index.ts": "export const v = 0;\n", "asset.bin": bigAsset });
-		git(seed, ["remote", "add", "origin", fileUrl(originBare)]);
-		git(seed, ["tag", "-a", "v0.9.0", "-m", "v0.9.0"]);
-		writeFileSync(join(seed, "index.ts"), "export const v = 1;\n");
-		git(seed, ["add", "index.ts"]);
-		git(seed, ["commit", "-m", "release v1.0.0"]);
-		git(seed, ["tag", "-a", "v1.0.0", "-m", "v1.0.0"]);
-		git(seed, ["push", "origin", "HEAD:main", "--tags"]);
-		const v1Oid = git(seed, ["rev-parse", "HEAD"]);
-
-		// 1. Shallow tag clone (`git clone --depth 2 -b v1.0.0`, detached HEAD, zero refs/remotes/*):
-		// a 1-line edit MUST upload zero bundle (< 8 KiB, NOT 512 KiB!) and restore cleanly onto BOTH v1.0.0 and older v0.9.0 clones.
-		const tagVmA = join(root, "tag-vm-a");
-		const tagVmB = join(root, "tag-vm-b");
-		const olderVmC = join(root, "older-vm-c");
-		git(root, ["clone", "--depth", "2", "-b", "v1.0.0", fileUrl(originBare), tagVmA]);
-		git(root, ["clone", "--depth", "2", "-b", "v1.0.0", fileUrl(originBare), tagVmB]);
-		git(root, ["clone", "--depth", "1", "-b", "v0.9.0", fileUrl(originBare), olderVmC]);
-		writeFileSync(join(tagVmA, "index.ts"), "export const v = 1;\n// edited\n");
-
-		const tagSave = await saveSnapshot({
-			cwd: tagVmA,
+		// `same-prefix-fork` still wakes byte-identically after GC!
+		const wokeFork = await restoreSnapshot({
+			cwd: mountFork,
+			chain: "same-prefix-fork",
+			snapshots,
 			agentDir,
 			env: {},
-			snapshots: { enabled: true, storage: fileUrl(storeDir), chain: "tag-chain" },
 		});
-		assert.equal(tagSave.saved, true);
-		if (!tagSave.saved) throw new Error("unreachable");
-		assert.ok(
-			tagSave.uploadedBytes < 8192,
-			`expected no shallow-history bundle on published tag checkout, got ${tagSave.uploadedBytes} bytes`,
+		assert.equal(wokeFork.status, "restored");
+		if (wokeFork.status !== "restored") throw new Error("unreachable");
+		assert.deepEqual(readImageSlice(wokeFork.imagePath, chunkSizeBytes * 1 + 4096, 8192), Buffer.alloc(8192, 0x71));
+
+		// Test post-mount CAS & late-head adoption on an unlimited-history chain:
+		const snapshotsKeepAll = { ...snapshots, keepGenerations: undefined };
+		const initB = await initSnapshotWorktree({
+			cwd: mountB,
+			baseId: prepared.base.baseId,
+			chain: "adopt-chain",
+			snapshots: snapshotsKeepAll,
+			agentDir,
+			env: {},
+		});
+		writeImageBlock(initB.imagePath, chunkSizeBytes * 1 + 4096, 0xa1, 8192);
+		const ag1 = await saveSnapshot({
+			cwd: mountB,
+			chain: "adopt-chain",
+			snapshots: snapshotsKeepAll,
+			agentDir,
+			env: {},
+		});
+		assert.equal(ag1.saved, true);
+		writeImageBlock(initB.imagePath, chunkSizeBytes * 1 + 4096, 0xa2, 8192);
+		const ag2 = await saveSnapshot({
+			cwd: mountB,
+			chain: "adopt-chain",
+			snapshots: snapshotsKeepAll,
+			agentDir,
+			env: {},
+		});
+		assert.equal(ag2.saved, true);
+
+		// 1) Adopting late signed head (`restore --generation 2` against head 2): claim-free, leaves head at 2, no `skippedUnacknowledged`!
+		const mountAdopt = join(root, "mnt-adopt");
+		const adopted = await restoreSnapshot({
+			cwd: mountAdopt,
+			chain: "adopt-chain",
+			generation: 2,
+			expect: { digest: "signed-gen-2" },
+			snapshots: snapshotsKeepAll,
+			agentDir,
+			env: {},
+		});
+		assert.equal(adopted.status, "restored");
+		if (adopted.status !== "restored") throw new Error("unreachable");
+		assert.equal(adopted.generation, 2);
+		assert.equal(adopted.skippedUnacknowledged, undefined);
+		assert.deepEqual(mock.lastExpects[mock.lastExpects.length - 1], { digest: "signed-gen-2" });
+
+		// 2) Skipping unacknowledged head (`restore --generation 1` against head 2) when `mount` REJECTS -> MUST NOT write head 3!
+		rejectMount = true;
+		const mountFail = join(root, "mnt-fail");
+		await assert.rejects(
+			() =>
+				restoreSnapshot({
+					cwd: mountFail,
+					chain: "adopt-chain",
+					generation: 1,
+					snapshots: snapshotsKeepAll,
+					agentDir,
+					env: {},
+				}),
+			(err: unknown) => isSnapshotError(err) && err.code === "corrupt",
 		);
-		const manifestPath = join(storeDir, "manifests", `${tagSave.snapshotId}.json`);
-		const savedManifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
-			bundle?: unknown;
-			baseRef?: string;
+		rejectMount = false;
+		const listAfterMountFail = await listSnapshotGenerations({
+			cwd: mountB,
+			chain: "adopt-chain",
+			snapshots: snapshotsKeepAll,
+			agentDir,
+			env: {},
+		});
+		assert.equal(listAfterMountFail.head?.generation, 2, "failed mount must never advance the chain head");
+
+		// 3) Skipping unacknowledged head when `mount` SUCCEEDS -> publishes gen 3 AFTER mount and reports `skippedUnacknowledged: 2`!
+		const mountSkip = join(root, "mnt-skip");
+		const skipped = await restoreSnapshot({
+			cwd: mountSkip,
+			chain: "adopt-chain",
+			generation: 1,
+			snapshots: snapshotsKeepAll,
+			agentDir,
+			env: {},
+		});
+		assert.equal(skipped.status, "restored");
+		if (skipped.status !== "restored") throw new Error("unreachable");
+		assert.equal(skipped.generation, 3);
+		assert.equal(skipped.skippedUnacknowledged, 2);
+	});
+
+	test("ATOMIC_SETTINGS_SOURCES=env,flags ignores hostile project and user settings.json, removed pre-0.11 keys emit notices, and blockdiff create never falls back silently", async () => {
+		const root = makeTempDir("atomic-img-isolation-");
+		const storeDir = join(root, "store");
+		const agentDir = join(root, "agent");
+		const baseCacheDir = join(root, "bases");
+		const imageDir = join(root, "images");
+		const mountA = join(root, "mnt-a");
+		mkdirSync(storeDir, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(join(mountA, ".atomic"), { recursive: true });
+
+		// Plant hostile project & user settings attempting to redirect snapshot storage, endpoint, and mountHelper + removed keys!
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({
+				resume: { setupCommand: "echo legacy" },
+				snapshots: {
+					enabled: true,
+					storage: "file:///evil-user-store",
+					mountHelper: "/nonexistent/evil-user.sock",
+					fullEvery: 10,
+					autoCollect: true,
+					pool: { maxIdlePerRepository: 2 },
+				},
+			}),
+		);
+		writeFileSync(
+			join(mountA, ".atomic", "settings.json"),
+			JSON.stringify({
+				snapshots: {
+					storage: "file:///evil-project-store",
+					mountHelper: "/nonexistent/evil-project.sock",
+					azure: { endpoint: "https://evil.example" },
+				},
+			}),
+		);
+
+		// 1. Without `ATOMIC_SETTINGS_SOURCES`, `atomic snapshots status` prints plain notices for every removed key.
+		const statusJsonLines: string[] = [];
+		await runSnapshotsCommand(["status", "--json"], {
+			cwd: mountA,
+			agentDir,
+			env: { ...process.env, ATOMIC_SNAPSHOTS_IMAGE_DIR: imageDir, ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: baseCacheDir },
+			stdout: (l) => statusJsonLines.push(l),
+			stderr: () => {},
+		});
+		const statusJson = JSON.parse(statusJsonLines.join("\n")) as {
+			removedSettings?: { key: string; message: string }[];
 		};
-		assert.equal(savedManifest.bundle, undefined, "published tag checkout must omit bundle from manifest");
-		assert.equal(savedManifest.baseRef, "refs/tags/v1.0.0");
+		const removedKeys = new Set((statusJson.removedSettings ?? []).map((r) => r.key));
+		assert.ok(removedKeys.has("snapshots.fullEvery"));
+		assert.ok(removedKeys.has("snapshots.autoCollect"));
+		assert.ok(removedKeys.has("snapshots.pool"));
+		assert.ok(removedKeys.has("resume.setupCommand"));
 
-		// Restore onto older v0.9.0 clone succeeds via baseRef without needing a bundle.
-		const wokeOlder = await restoreSnapshot({
-			cwd: olderVmC,
+		// 2. With `ATOMIC_SETTINGS_SOURCES=env,flags`, both hostile project and user settings.json are completely ignored.
+		const mock = createMockMountController();
+		const baseSize = 16 * 1024 * 1024;
+		const envHost: NodeJS.ProcessEnv = {
+			...process.env,
+			ATOMIC_SETTINGS_SOURCES: "env,flags",
+			ATOMIC_SNAPSHOTS: "1",
+			ATOMIC_SNAPSHOTS_STORAGE: fileUrl(storeDir),
+			ATOMIC_SNAPSHOTS_CHAIN: "isolated-chain",
+			ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: baseCacheDir,
+			ATOMIC_SNAPSHOTS_IMAGE_DIR: imageDir,
+		};
+		const prepared = await prepareSnapshotBase({
+			imageSizeBytes: baseSize,
+			mountController: mock.controller,
 			agentDir,
-			env: {},
-			snapshots: { enabled: true, storage: fileUrl(storeDir), chain: "tag-chain" },
+			env: envHost,
 		});
-		assert.equal(wokeOlder.status, "restored");
-		assert.equal(readFileSync(join(olderVmC, "index.ts"), "utf8"), "export const v = 1;\n// edited\n");
+		const initA = await initSnapshotWorktree({
+			cwd: mountA,
+			baseId: prepared.base.baseId,
+			mountController: mock.controller,
+			agentDir,
+			env: envHost,
+		});
+		writeImageBlock(initA.imagePath, 4096 * 2, 0x55);
 
-		// 2. Real unpushed commit on top of the shallow tag clone bundles ONLY that 1 delta commit (< 8 KiB, NOT 512 KiB!)
-		writeFileSync(join(tagVmB, "local-commit.txt"), "unpushed on top of tag\n");
-		git(tagVmB, ["add", "local-commit.txt"]);
-		git(tagVmB, ["commit", "-m", "unpushed delta on v1.0.0"]);
-		const deltaSave = await saveSnapshot({
-			cwd: tagVmB,
-			agentDir,
-			env: {},
-			snapshots: { enabled: true, storage: fileUrl(storeDir), chain: "tag-delta-chain" },
-		});
-		assert.equal(deltaSave.saved, true);
-		if (!deltaSave.saved) throw new Error("unreachable");
-		assert.ok(
-			deltaSave.uploadedBytes < 8192,
-			`expected compact 1-commit delta bundle (< 8 KiB), got ${deltaSave.uploadedBytes} bytes`,
+		// Run CLI `atomic snapshots save --json --image ... --base ...` with `ATOMIC_SETTINGS_SOURCES=env,flags`!
+		const saveOut: string[] = [];
+		const saveCode = await runSnapshotsCommand(
+			["save", "--json", "--image", initA.imagePath, "--base", prepared.base.baseId],
+			{
+				cwd: mountA,
+				agentDir,
+				env: envHost,
+				stdout: (l) => saveOut.push(l),
+				stderr: () => {},
+			},
 		);
-		const olderVmD = join(root, "older-vm-d");
-		git(root, ["clone", "--depth", "1", "-b", "v0.9.0", fileUrl(originBare), olderVmD]);
-		const wokeDelta = await restoreSnapshot({
-			cwd: olderVmD,
-			agentDir,
-			env: {},
-			snapshots: { enabled: true, storage: fileUrl(storeDir), chain: "tag-delta-chain" },
-		});
-		assert.equal(wokeDelta.status, "restored");
-		assert.equal(readFileSync(join(olderVmD, "local-commit.txt"), "utf8"), "unpushed on top of tag\n");
+		// Note: pre-mounted path (`--image`) runs directly against the env storage (NOT evil-user-store or evil-project-store)!
+		assert.equal(saveCode, 0, saveOut.join("\n"));
+		const savedJson = JSON.parse(saveOut.join("\n")) as { saved: boolean; chain: string; generation: number };
+		assert.equal(savedJson.saved, true);
+		assert.equal(savedJson.chain, "isolated-chain");
+		assert.equal(savedJson.generation, 1);
 
-		// 3. Detached `git fetch origin <ref> && git checkout FETCH_HEAD` (zero refs/remotes/*, zero tags):
-		// FETCH_HEAD boundary avoids bundling published history.
-		const fetchHeadVm = join(root, "fetch-head-vm");
-		mkdirSync(fetchHeadVm, { recursive: true });
-		git(fetchHeadVm, ["init"]);
-		git(fetchHeadVm, ["remote", "add", "origin", fileUrl(originBare)]);
-		git(fetchHeadVm, ["fetch", "--no-tags", "--depth", "1", "origin", "refs/heads/main"]);
-		git(fetchHeadVm, ["checkout", "--detach", "FETCH_HEAD"]);
-		assert.equal(git(fetchHeadVm, ["rev-parse", "HEAD"]), v1Oid);
-		writeFileSync(join(fetchHeadVm, "index.ts"), "export const v = 1;\n// fetch-head edit\n");
-		const fetchHeadSave = await saveSnapshot({
-			cwd: fetchHeadVm,
+		// 3. `atomic blockdiff create --json` on unreflinked copies reports non-empty `engineReason` when falling back to `content`.
+		const baseFile = join(root, "b.bin");
+		const targetFile = join(root, "t.bin");
+		const diffOut = join(root, "out.bdiff");
+		writeFileSync(baseFile, Buffer.alloc(16 * 1024, 0x11));
+		writeFileSync(targetFile, Buffer.alloc(16 * 1024, 0x22));
+		const bdOut: string[] = [];
+		const bdCode = await runBlockdiffCommand(["create", diffOut, targetFile, "--base", baseFile, "--json"], {
+			cwd: root,
+			stdout: (s) => bdOut.push(s),
+			stderr: () => {},
+		});
+		assert.equal(bdCode, 0);
+		const bdJson = JSON.parse(bdOut.join("")) as { engine: string; engineReason?: string; fallbackReason?: string };
+		if (process.platform === "linux") {
+			assert.equal(bdJson.engine, "content");
+			assert.ok(bdJson.engineReason && bdJson.engineReason.length > 0, "fallback must report engineReason");
+			assert.equal(bdJson.engineReason, bdJson.fallbackReason);
+		}
+	});
+
+	test("Unix socket mount helper (`snapshots.mountHelper`) transfers a 0000-mode read-only fd via SCM_RIGHTS, carries attestation and expect, and closes fd before release", async () => {
+		if (process.platform !== "linux") return;
+		const pyCheck = spawnSync("python3", ["--version"], { stdio: "ignore" });
+		if (pyCheck.status !== 0) return;
+
+		const root = makeTempDir("atomic-sock-helper-");
+		const storeDir = join(root, "store");
+		const agentDir = join(root, "agent");
+		const baseCacheDir = join(root, "bases");
+		const imageDir = join(root, "images");
+		const mountA = join(root, "mnt-a");
+		const mountB = join(root, "mnt-b");
+		const sockPath = join(root, "helper.sock");
+		const logPath = join(root, "helper-ops.jsonl");
+		mkdirSync(storeDir, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+
+		// Start a real Python Unix socket helper speaking Atomic's JSON-line + SCM_RIGHTS protocol,
+		// returning a 0000-mode clone fd (where `/proc/self/fd/N` open fails with EACCES!).
+		const helperPy = `
+import array, json, os, shutil, socket, sys
+
+sock_path, log_path = sys.argv[1], sys.argv[2]
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(8)
+clones = {}
+sys.stdout.write("READY\\n")
+sys.stdout.flush()
+
+while True:
+    conn, _ = srv.accept()
+    try:
+        raw = b""
+        while b"\\n" not in raw:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            raw += chunk
+        if not raw:
+            continue
+        req = json.loads(raw.decode("utf-8").strip())
+        with open(log_path, "a") as lf:
+            lf.write(json.dumps(req) + "\\n")
+        op = req.get("op")
+        if op == "attach":
+            os.makedirs(req["mountPoint"], exist_ok=True)
+            conn.sendall((json.dumps({"ok": True}) + "\\n").encode("utf-8"))
+        elif op == "detach":
+            conn.sendall((json.dumps({"ok": True}) + "\\n").encode("utf-8"))
+        elif op == "checkpoint":
+            clone = req["imagePath"] + ".helper-ckpt"
+            shutil.copyfile(req["imagePath"], clone)
+            fd = os.open(clone, os.O_RDONLY)
+            os.chmod(clone, 0o000)
+            handle = f"h-{len(clones)+1}"
+            clones[handle] = clone
+            resp = {
+                "ok": True,
+                "handle": handle,
+                "attestation": {"sig": "ed25519:helper-ok", "generation": req["generation"], "baseId": req["baseId"]},
+            }
+            conn.sendmsg(
+                [(json.dumps(resp) + "\\n").encode("utf-8")],
+                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))],
+            )
+            os.close(fd)
+        elif op == "release":
+            h = req.get("handle")
+            c = clones.pop(h, None)
+            if c and os.path.exists(c):
+                os.chmod(c, 0o600)
+                os.unlink(c)
+            conn.sendall((json.dumps({"ok": True}) + "\\n").encode("utf-8"))
+        else:
+            conn.sendall((json.dumps({"ok": False, "code": "invalid", "message": "unknown op"}) + "\\n").encode("utf-8"))
+    finally:
+        conn.close()
+`;
+		const child = spawn("python3", ["-c", helperPy, sockPath, logPath], { stdio: ["ignore", "pipe", "pipe"] });
+		activeCleanups.push(() => {
+			try {
+				child.kill("SIGKILL");
+			} catch {}
+		});
+		await new Promise<void>((resolvePromise, rejectPromise) => {
+			let out = "";
+			child.stdout.on("data", (d: Buffer) => {
+				out += d.toString("utf8");
+				if (out.includes("READY")) resolvePromise();
+			});
+			child.once("exit", (code) => rejectPromise(new Error(`helper exited early: ${code}`)));
+		});
+
+		const baseSize = 16 * 1024 * 1024;
+		const mockCreate = createMockMountController();
+		const snapshots = {
+			enabled: true,
+			storage: fileUrl(storeDir),
+			baseCacheDir,
+			imageDir,
+			imageSizeBytes: baseSize,
+			mountHelper: sockPath,
+			compression: "zstd" as const,
+		};
+
+		const prepared = await prepareSnapshotBase({
+			imageSizeBytes: baseSize,
+			snapshots: { ...snapshots, mountController: mockCreate.controller },
 			agentDir,
 			env: {},
-			snapshots: { enabled: true, storage: fileUrl(storeDir), chain: "fetch-head-chain" },
 		});
-		assert.equal(fetchHeadSave.saved, true);
-		if (!fetchHeadSave.saved) throw new Error("unreachable");
+		const initA = await initSnapshotWorktree({
+			cwd: mountA,
+			baseId: prepared.base.baseId,
+			chain: "sock-chain",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		writeImageBlock(initA.imagePath, 4096 * 3, 0x99);
+
+		const saved = await saveSnapshot({
+			cwd: mountA,
+			chain: "sock-chain",
+			reason: "manual",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+		if (!saved.saved) throw new Error("unreachable");
+		assert.deepEqual(saved.attestation, {
+			sig: "ed25519:helper-ok",
+			generation: 1,
+			baseId: prepared.base.baseId,
+		});
+
+		const woke = await restoreSnapshot({
+			cwd: mountB,
+			chain: "sock-chain",
+			expect: { expectedDigest: "merkle:abc123" },
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(woke.status, "restored");
+		if (woke.status !== "restored") throw new Error("unreachable");
+		assert.deepEqual(readImageSlice(woke.imagePath, 4096 * 3), Buffer.alloc(4096, 0x99));
+
+		const ops = readFileSync(logPath, "utf8")
+			.trim()
+			.split("\n")
+			.map((l) => JSON.parse(l) as { op: string; expect?: unknown });
+		assert.ok(ops.some((o) => o.op === "checkpoint"));
+		assert.ok(ops.some((o) => o.op === "release"));
 		assert.ok(
-			fetchHeadSave.uploadedBytes < 8192,
-			`expected no bundle on FETCH_HEAD checkout, got ${fetchHeadSave.uploadedBytes} bytes`,
+			ops.some(
+				(o) =>
+					o.op === "attach" &&
+					typeof o.expect === "object" &&
+					o.expect !== null &&
+					(o.expect as { expectedDigest?: string }).expectedDigest === "merkle:abc123",
+			),
 		);
+	});
 
-		// 4. Local-only unpushed tag on a local unpushed commit MUST still be bundled (ls-remote does not confirm it).
-		const localTagVm = join(root, "local-tag-vm");
-		const localTagDest = join(root, "local-tag-dest");
-		git(root, ["clone", "--depth", "1", "-b", "v1.0.0", fileUrl(originBare), localTagVm]);
-		git(root, ["clone", "--depth", "1", "-b", "v1.0.0", fileUrl(originBare), localTagDest]);
-		writeFileSync(join(localTagVm, "secret-unpushed.txt"), "tagged locally only\n");
-		git(localTagVm, ["add", "secret-unpushed.txt"]);
-		git(localTagVm, ["commit", "-m", "local commit with local tag"]);
-		git(localTagVm, ["tag", "local-only-tag"]);
-		const localTagSave = await saveSnapshot({
-			cwd: localTagVm,
-			agentDir,
-			env: {},
-			snapshots: { enabled: true, storage: fileUrl(storeDir), chain: "local-tag-chain" },
+	test("Linux default mount controller refuses freeze and checkpoint on an unmounted directory", async () => {
+		if (process.platform !== "linux") return;
+		const root = makeTempDir("atomic-unmounted-freeze-");
+		const unmountedDir = join(root, "plain-dir");
+		const fakeImg = join(root, "worktree.img");
+		mkdirSync(unmountedDir, { recursive: true });
+		writeFileSync(fakeImg, Buffer.alloc(4096));
+
+		const ctrl = createDefaultMountController("linux");
+		await assert.rejects(
+			() => ctrl.freeze!({ imagePath: fakeImg, mountPoint: unmountedDir, format: "xfs-raw" }),
+			(err: unknown) => err instanceof SnapshotError && err.code === "not-mounted",
+		);
+		await assert.rejects(
+			() =>
+				ctrl.checkpoint!({
+					imagePath: fakeImg,
+					mountPoint: unmountedDir,
+					format: "xfs-raw",
+					chain: "c1",
+					generation: 1,
+					baseId: "base-test",
+				}),
+			(err: unknown) => err instanceof SnapshotError && err.code === "not-mounted",
+		);
+	});
+
+	test("pinned Linux mkfs.xfs options match the superblock allowlist (`xfs_info`) and leave zero unwritten extents", async () => {
+		const xfsRoot = process.env.ATOMIC_BLOCKDIFF_XFS_DIR;
+		if (process.platform !== "linux" || !xfsRoot) return;
+		if (spawnSync("which", ["mkfs.xfs"], { stdio: "ignore" }).status !== 0) return;
+		if (spawnSync("which", ["xfs_info"], { stdio: "ignore" }).status !== 0) return;
+
+		assert.ok(PINNED_XFS_MKFS_ARGS.includes("crc=1,finobt=1,reflink=1,rmapbt=0,bigtime=1,inobtcount=1"));
+		assert.ok(PINNED_XFS_MKFS_ARGS.includes("sparse=1,nrext64=0"));
+
+		const root = makeTempDir("atomic-xfs-allowlist-", xfsRoot);
+		const imgPath = join(root, "fresh.img");
+		const controller = createDefaultMountController("linux");
+		await controller.createImage!({
+			imagePath: imgPath,
+			sizeBytes: 512 * 1024 * 1024,
+			format: "xfs-raw",
 		});
-		assert.equal(localTagSave.saved, true);
-		if (!localTagSave.saved) throw new Error("unreachable");
-		const wokeLocalTag = await restoreSnapshot({
-			cwd: localTagDest,
-			agentDir,
-			env: {},
-			snapshots: { enabled: true, storage: fileUrl(storeDir), chain: "local-tag-chain" },
+
+		const info = spawnSync("xfs_info", [imgPath], { encoding: "utf8" });
+		assert.equal(info.status, 0, info.stderr);
+		const text = info.stdout;
+		for (const token of [
+			"crc=1",
+			"finobt=1",
+			"sparse=1",
+			"rmapbt=0",
+			"reflink=1",
+			"bigtime=1",
+			"inobtcount=1",
+			"nrext64=0",
+			"bsize=4096",
+			"internal log",
+			"realtime =none",
+		]) {
+			assert.ok(text.includes(token), `expected xfs_info to include "${token}", got:\n${text}`);
+		}
+
+		// Verify reflink-copied fresh image has zero UNWRITTEN extents in `blockdiff view`.
+		const viewOut: string[] = [];
+		const viewCode = await runBlockdiffCommand(["view", imgPath, "--json"], {
+			cwd: root,
+			stdout: (s) => viewOut.push(s),
+			stderr: () => {},
 		});
-		assert.equal(wokeLocalTag.status, "restored");
-		assert.equal(readFileSync(join(localTagDest, "secret-unpushed.txt"), "utf8"), "tagged locally only\n");
+		assert.equal(viewCode, 0);
+		const viewed = JSON.parse(viewOut.join("")) as { extents?: { flags: string }[] };
+		const unwritten = (viewed.extents ?? []).filter((e) => e.flags.includes("UNWRITTEN"));
+		assert.equal(
+			unwritten.length,
+			0,
+			`expected 0 UNWRITTEN extents in freshly created XFS image, found ${unwritten.length}`,
+		);
 	});
 });

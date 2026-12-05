@@ -1,0 +1,42 @@
+/**
+ * Lazy loader for `@bastani/atomic-natives` blockdiff and host mount-helper bindings using
+ * `createModuleRequire` so the compiled CLI respects Atomic's binary-boundary import gates.
+ */
+
+import type {
+	BlockdiffApplyOptions,
+	BlockdiffApplyResult,
+	BlockdiffCapabilities,
+	BlockdiffCreateOptions,
+	BlockdiffCreateResult,
+	MountHelperRequestOptions,
+	MountHelperResponse,
+} from "@bastani/atomic-natives";
+import { createModuleRequire } from "../../utils/module-require.js";
+
+export interface NativeBlockdiffBinding {
+	blockdiffProbe(directory: string): Promise<BlockdiffCapabilities>;
+	blockdiffCreate(options: BlockdiffCreateOptions): Promise<BlockdiffCreateResult>;
+	blockdiffApply(options: BlockdiffApplyOptions): Promise<BlockdiffApplyResult>;
+	mountHelperRequest(options: MountHelperRequestOptions): Promise<MountHelperResponse>;
+	closeNativeFd(fd: number): void;
+}
+
+const NATIVE_PACKAGE = "@bastani/atomic-natives";
+let cachedBinding: NativeBlockdiffBinding | undefined;
+
+export function loadNativeBlockdiff(): NativeBlockdiffBinding {
+	if (cachedBinding !== undefined) return cachedBinding;
+	const binding = createModuleRequire(import.meta.url)(NATIVE_PACKAGE) as Partial<NativeBlockdiffBinding>;
+	if (
+		typeof binding.blockdiffProbe !== "function" ||
+		typeof binding.blockdiffCreate !== "function" ||
+		typeof binding.blockdiffApply !== "function" ||
+		typeof binding.mountHelperRequest !== "function" ||
+		typeof binding.closeNativeFd !== "function"
+	) {
+		throw new Error("Atomic's native module does not export blockdiff bindings. Rebuild or reinstall Atomic.");
+	}
+	cachedBinding = binding as NativeBlockdiffBinding;
+	return cachedBinding;
+}

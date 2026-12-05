@@ -9,8 +9,8 @@ use std::path::PathBuf;
 
 use blockdiff::{
 	ApplyOptions, BlockdiffError, CapabilityReport, CaptureEngine, CreateOptions, EngineRequest,
-	ViewResult, apply_diff, compute_block_hashes, create_diff, format_view, parse_hex_offset,
-	probe_capabilities, view_path,
+	ViewResult, apply_diff, compute_block_hashes, create_diff, create_diff_from_file, dup_target_fd,
+	format_view, parse_hex_offset, probe_capabilities, view_path,
 };
 use napi::bindgen_prelude::{Buffer, Env, JsObjectValue, PromiseRaw, ToNapiValue};
 use napi_derive::napi;
@@ -131,8 +131,12 @@ impl TryFrom<CapabilityReport> for BlockdiffCapabilities {
 pub struct BlockdiffCreateOptions {
 	/// Output path for the `.bdiff` file (written via temp file and atomic rename).
 	pub bdiff_output: String,
-	/// Path to the target file to snapshot or compactify.
-	pub target_file: String,
+	/// Path to the target file to snapshot or compactify. Omit when passing `targetFd`.
+	pub target_file: Option<String>,
+	/// Already-open read-only OS file descriptor (Unix) or `HANDLE` (Windows) for the target file.
+	/// Diffs directly from a duplicated handle without reopening any path (required when a privileged
+	/// mount helper hands over a root-only clone via `SCM_RIGHTS` or `DuplicateHandle`).
+	pub target_fd: Option<i64>,
 	/// Optional path to the base file to diff against.
 	pub base_file: Option<String>,
 	/// Engine selection mode (default: `"auto"`).
@@ -143,6 +147,26 @@ pub struct BlockdiffCreateOptions {
 	pub base_size: Option<i64>,
 	/// When true, read back and SHA-256 hash the generated `.bdiff` before publishing it.
 	pub verify: Option<bool>,
+}
+
+/// Input options for [`mount_helper_request`].
+#[napi(object)]
+pub struct MountHelperRequestOptions {
+	/// Unix domain socket path on Linux/macOS or named pipe path (`\\.\pipe\...`) on Windows.
+	pub socket_path: String,
+	/// Single-line JSON request payload (at most 4096 UTF-8 bytes).
+	pub request_json: String,
+	/// Read/write timeout in milliseconds (default: 60000).
+	pub timeout_ms: Option<u32>,
+}
+
+/// Response returned by [`mount_helper_request`].
+#[napi(object)]
+pub struct MountHelperResponse {
+	/// Single-line JSON response returned by the privileged mount helper.
+	pub response_json: String,
+	/// Optional read-only file descriptor received via Unix `SCM_RIGHTS` ancillary data.
+	pub fd: Option<i64>,
 }
 
 /// Result returned by [`blockdiff_create`].
@@ -157,6 +181,8 @@ pub struct BlockdiffCreateResult {
 	pub shared_extents_found: bool,
 	/// Present when `engine: "auto"` fell back from a faster engine, explaining why.
 	pub fallback_reason: Option<String>,
+	/// Alias of `fallback_reason` naming why a slower engine was used instead of the platform's fastest tier.
+	pub engine_reason: Option<String>,
 	/// Lowercase hex SHA-256 of the written `.bdiff` when `verify` was true.
 	pub bdiff_sha256: Option<String>,
 }
@@ -257,27 +283,56 @@ pub fn blockdiff_create<'env>(
 	options: BlockdiffCreateOptions,
 ) -> napi::Result<PromiseRaw<'env, BlockdiffCreateResult>> {
 	let bdiff_output = PathBuf::from(options.bdiff_output);
-	let target_file = PathBuf::from(options.target_file);
+	let target_file_opt = options.target_file.map(PathBuf::from);
+	let target_fd_opt = options.target_fd;
 	let base_file = options.base_file.map(PathBuf::from);
 	let engine = options.engine.map(EngineRequest::from).unwrap_or(EngineRequest::Auto);
 	let base_block_hashes = options.base_block_hashes.map(|b| b.to_vec());
 	let base_size_raw = options.base_size;
 	let verify = options.verify.unwrap_or(false);
 
+	// Duplicate `targetFd` synchronously on the calling thread so the Tokio worker owns an
+	// independent descriptor even if the caller releases or closes its handle concurrently.
+	let duped_target = target_fd_opt.map(|fd| (fd, dup_target_fd(fd)));
+
 	spawn_blockdiff(env, move || {
 		let base_size = match base_size_raw {
 			Some(v) => Some(i64_to_u64(v, "baseSize")?),
 			None => None,
 		};
-		let res = create_diff(&CreateOptions {
-			bdiff_output: &bdiff_output,
-			target_file: &target_file,
-			base_file: base_file.as_deref(),
-			engine,
-			base_block_hashes: base_block_hashes.as_deref(),
-			base_size,
-			verify,
-		})?;
+		let res = match duped_target {
+			Some((fd, file_res)) => {
+				let mut file = file_res?;
+				let label = target_file_opt.unwrap_or_else(|| PathBuf::from(format!("<fd:{fd}>")));
+				create_diff_from_file(
+					&mut file,
+					&label,
+					&CreateOptions {
+						bdiff_output: &bdiff_output,
+						target_file: &label,
+						base_file: base_file.as_deref(),
+						engine,
+						base_block_hashes: base_block_hashes.as_deref(),
+						base_size,
+						verify,
+					},
+				)?
+			},
+			None => {
+				let target_file = target_file_opt.ok_or_else(|| {
+					BlockdiffError::invalid_input("either targetFile or targetFd is required")
+				})?;
+				create_diff(&CreateOptions {
+					bdiff_output: &bdiff_output,
+					target_file: &target_file,
+					base_file: base_file.as_deref(),
+					engine,
+					base_block_hashes: base_block_hashes.as_deref(),
+					base_size,
+					verify,
+				})?
+			},
+		};
 		Ok(BlockdiffCreateResult {
 			engine: res.engine.into(),
 			target_size: u64_to_i64(res.target_size, "targetSize")?,
@@ -286,6 +341,7 @@ pub fn blockdiff_create<'env>(
 			diff_data_bytes: u64_to_i64(res.diff_data_bytes, "diffDataBytes")?,
 			bdiff_file_bytes: u64_to_i64(res.bdiff_file_bytes, "bdiffFileBytes")?,
 			shared_extents_found: res.shared_extents_found,
+			engine_reason: res.fallback_reason.clone(),
 			fallback_reason: res.fallback_reason,
 			bdiff_sha256: res.bdiff_sha256,
 		})
@@ -412,6 +468,236 @@ pub fn blockdiff_block_hashes<'env>(
 			block_hashes: Buffer::from(res.block_hashes),
 		})
 	})
+}
+
+const MAX_HELPER_REQUEST_BYTES: usize = 4096;
+const MAX_HELPER_RESPONSE_BYTES: usize = 64 * 1024;
+
+#[cfg(unix)]
+fn send_mount_helper_request_sync(
+	socket_path: &str,
+	request_json: &str,
+	timeout_ms: u32,
+) -> Result<MountHelperResponse, BlockdiffError> {
+	use std::io::Write;
+	use std::os::fd::{AsRawFd, RawFd};
+	use std::os::unix::net::UnixStream;
+	use std::time::Duration;
+
+	let mut payload = request_json.as_bytes().to_vec();
+	if !payload.ends_with(b"\n") {
+		payload.push(b'\n');
+	}
+	if payload.len() > MAX_HELPER_REQUEST_BYTES {
+		return Err(BlockdiffError::invalid_input(format!(
+			"mount helper request exceeds {MAX_HELPER_REQUEST_BYTES} bytes"
+		)));
+	}
+
+	let mut stream = UnixStream::connect(socket_path).map_err(|err| {
+		BlockdiffError::io(format!("Failed to connect to mount helper socket '{socket_path}'"), err)
+	})?;
+	let timeout = Duration::from_millis(u64::from(timeout_ms.max(100)));
+	let _ = stream.set_read_timeout(Some(timeout));
+	let _ = stream.set_write_timeout(Some(timeout));
+
+	stream.write_all(&payload).map_err(|err| {
+		BlockdiffError::io(format!("Failed to write request to mount helper '{socket_path}'"), err)
+	})?;
+
+	let sock_fd = stream.as_raw_fd();
+	let mut response_bytes = Vec::with_capacity(512);
+	let mut received_fd: Option<RawFd> = None;
+	let mut read_buf = [0u8; 4096];
+
+	#[cfg(target_os = "linux")]
+	let recv_flags = libc::MSG_CMSG_CLOEXEC;
+	#[cfg(not(target_os = "linux"))]
+	let recv_flags = 0;
+
+	loop {
+		// SAFETY: CMSG_SPACE computes aligned control buffer size for up to 4 RawFds.
+		let cmsg_len =
+			unsafe { libc::CMSG_SPACE((std::mem::size_of::<RawFd>() * 4) as u32) } as usize;
+		let mut cmsg_buf = vec![0u8; cmsg_len];
+		let mut iov = libc::iovec { iov_base: read_buf.as_mut_ptr().cast(), iov_len: read_buf.len() };
+		let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+		msg.msg_iov = &mut iov;
+		msg.msg_iovlen = 1;
+		msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+		#[allow(clippy::useless_conversion)]
+		{
+			msg.msg_controllen = cmsg_buf.len().try_into().unwrap_or(0);
+		}
+
+		// SAFETY: `sock_fd` is open and `msg` points to valid stack/heap buffers.
+		let n = unsafe { libc::recvmsg(sock_fd, &mut msg, recv_flags) };
+		if n < 0 {
+			let err = std::io::Error::last_os_error();
+			if err.kind() == std::io::ErrorKind::Interrupted {
+				continue;
+			}
+			if let Some(fd) = received_fd.take() {
+				unsafe { libc::close(fd) };
+			}
+			return Err(BlockdiffError::io(
+				format!("Failed to read response from mount helper '{socket_path}'"),
+				err,
+			));
+		}
+
+		// Extract any SCM_RIGHTS file descriptors.
+		// SAFETY: walking cmsg headers populated by kernel recvmsg on `msg`.
+		unsafe {
+			let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+			while !cmsg.is_null() {
+				if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+					let data_ptr = libc::CMSG_DATA(cmsg);
+					let header_len = libc::CMSG_LEN(0) as usize;
+					#[allow(clippy::unnecessary_cast)]
+					let total_len = (*cmsg).cmsg_len as usize;
+					if total_len >= header_len {
+						let fd_count = (total_len - header_len) / std::mem::size_of::<RawFd>();
+						for idx in 0..fd_count {
+							let mut fd: RawFd = -1;
+							std::ptr::copy_nonoverlapping(
+								data_ptr.add(idx * std::mem::size_of::<RawFd>()),
+								(&mut fd as *mut RawFd).cast::<u8>(),
+								std::mem::size_of::<RawFd>(),
+							);
+							if fd >= 0 {
+								#[cfg(not(target_os = "linux"))]
+								{
+									libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+								}
+								if received_fd.is_none() {
+									received_fd = Some(fd);
+								} else {
+									libc::close(fd);
+								}
+							}
+						}
+					}
+				}
+				cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+			}
+		}
+
+		if n == 0 {
+			break;
+		}
+		let chunk = &read_buf[..(n as usize)];
+		if response_bytes.len() + chunk.len() > MAX_HELPER_RESPONSE_BYTES {
+			if let Some(fd) = received_fd.take() {
+				unsafe { libc::close(fd) };
+			}
+			return Err(BlockdiffError::corrupt(format!(
+				"mount helper response exceeded {MAX_HELPER_RESPONSE_BYTES} bytes"
+			)));
+		}
+		response_bytes.extend_from_slice(chunk);
+		if chunk.contains(&b'\n') {
+			break;
+		}
+	}
+
+	let line = match response_bytes.iter().position(|&b| b == b'\n') {
+		Some(pos) => &response_bytes[..pos],
+		None => &response_bytes[..],
+	};
+	let response_json = String::from_utf8(line.to_vec()).map_err(|err| {
+		if let Some(fd) = received_fd.take() {
+			unsafe { libc::close(fd) };
+		}
+		BlockdiffError::corrupt(format!("mount helper response is not valid UTF-8: {err}"))
+	})?;
+
+	Ok(MountHelperResponse { response_json, fd: received_fd.map(i64::from) })
+}
+
+#[cfg(windows)]
+fn send_mount_helper_request_sync(
+	socket_path: &str,
+	request_json: &str,
+	_timeout_ms: u32,
+) -> Result<MountHelperResponse, BlockdiffError> {
+	use std::fs::OpenOptions;
+	use std::io::{BufRead, BufReader, Read, Write};
+
+	let mut payload = request_json.as_bytes().to_vec();
+	if !payload.ends_with(b"\n") {
+		payload.push(b'\n');
+	}
+	if payload.len() > MAX_HELPER_REQUEST_BYTES {
+		return Err(BlockdiffError::invalid_input(format!(
+			"mount helper request exceeds {MAX_HELPER_REQUEST_BYTES} bytes"
+		)));
+	}
+
+	let mut pipe = OpenOptions::new().read(true).write(true).open(socket_path).map_err(|err| {
+		BlockdiffError::io(format!("Failed to connect to mount helper pipe '{socket_path}'"), err)
+	})?;
+	pipe.write_all(&payload).map_err(|err| {
+		BlockdiffError::io(format!("Failed to write request to mount helper '{socket_path}'"), err)
+	})?;
+	pipe.flush().map_err(|err| {
+		BlockdiffError::io(format!("Failed to flush mount helper pipe '{socket_path}'"), err)
+	})?;
+
+	let mut reader = BufReader::new(pipe.take((MAX_HELPER_RESPONSE_BYTES + 1) as u64));
+	let mut line = String::new();
+	reader.read_line(&mut line).map_err(|err| {
+		BlockdiffError::io(format!("Failed to read response from mount helper '{socket_path}'"), err)
+	})?;
+	if line.len() > MAX_HELPER_RESPONSE_BYTES {
+		return Err(BlockdiffError::corrupt(format!(
+			"mount helper response exceeded {MAX_HELPER_RESPONSE_BYTES} bytes"
+		)));
+	}
+	while line.ends_with('\n') || line.ends_with('\r') {
+		line.pop();
+	}
+	Ok(MountHelperResponse { response_json: line, fd: None })
+}
+
+/// Sends one JSON-line request to a host mount helper Unix socket (receiving optional `SCM_RIGHTS`
+/// read-only file descriptors on Unix) or Windows named pipe, off the JS event loop.
+#[napi(js_name = "mountHelperRequest")]
+pub fn mount_helper_request<'env>(
+	env: &'env Env,
+	options: MountHelperRequestOptions,
+) -> napi::Result<PromiseRaw<'env, MountHelperResponse>> {
+	let socket_path = options.socket_path;
+	let request_json = options.request_json;
+	let timeout_ms = options.timeout_ms.unwrap_or(60_000);
+	spawn_blockdiff(env, move || {
+		send_mount_helper_request_sync(&socket_path, &request_json, timeout_ms)
+	})
+}
+
+/// Closes an OS file descriptor (Unix) or `HANDLE` (Windows) obtained from a mount helper.
+#[napi(js_name = "closeNativeFd")]
+pub fn close_native_fd(fd: i64) -> napi::Result<()> {
+	#[cfg(unix)]
+	{
+		use std::os::fd::RawFd;
+		if let Ok(raw) = RawFd::try_from(fd)
+			&& raw >= 0
+		{
+			// SAFETY: closing caller-owned fd received from mount helper.
+			unsafe { libc::close(raw) };
+		}
+		Ok(())
+	}
+	#[cfg(windows)]
+	{
+		use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+		if fd != 0 && fd != INVALID_HANDLE_VALUE as isize as i64 {
+			// SAFETY: closing caller-owned Windows HANDLE received from mount helper.
+			unsafe { CloseHandle(fd as isize as HANDLE) };
+		}
+		Ok(())
+	}
 }
 
 #[cfg(test)]

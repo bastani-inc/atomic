@@ -355,8 +355,14 @@ export declare function blockdiffCreate(options: BlockdiffCreateOptions): Promis
 export interface BlockdiffCreateOptions {
   /** Output path for the `.bdiff` file (written via temp file and atomic rename). */
   bdiffOutput: string
-  /** Path to the target file to snapshot or compactify. */
-  targetFile: string
+  /** Path to the target file to snapshot or compactify. Omit when passing `targetFd`. */
+  targetFile?: string
+  /**
+   * Already-open read-only OS file descriptor (Unix) or `HANDLE` (Windows) for the target file.
+   * Diffs directly from a duplicated handle without reopening any path (required when a privileged
+   * mount helper hands over a root-only clone via `SCM_RIGHTS` or `DuplicateHandle`).
+   */
+  targetFd?: number
   /** Optional path to the base file to diff against. */
   baseFile?: string
   /** Engine selection mode (default: `"auto"`). */
@@ -380,6 +386,8 @@ export interface BlockdiffCreateResult {
   sharedExtentsFound: boolean
   /** Present when `engine: "auto"` fell back from a faster engine, explaining why. */
   fallbackReason?: string
+  /** Alias of `fallback_reason` naming why a slower engine was used instead of the platform's fastest tier. */
+  engineReason?: string
   /** Lowercase hex SHA-256 of the written `.bdiff` when `verify` was true. */
   bdiffSha256?: string
 }
@@ -459,6 +467,9 @@ export type Cleanup =
   | { kind: 'reaped' }
   | { kind: 'quarantined'; resources: Array<ResourceFailure> }
   | { kind: 'failed'; resources: Array<ResourceFailure> }
+
+/** Closes an OS file descriptor (Unix) or `HANDLE` (Windows) obtained from a mount helper. */
+export declare function closeNativeFd(fd: number): void
 
 export interface CommandIntent {
   kind: CommandTaskKind
@@ -879,6 +890,30 @@ export interface Match {
   contextAfter?: Array<ContextLine>
   /** Whether the line was truncated. */
   truncated?: boolean
+}
+
+/**
+ * Sends one JSON-line request to a host mount helper Unix socket (receiving optional `SCM_RIGHTS`
+ * read-only file descriptors on Unix) or Windows named pipe, off the JS event loop.
+ */
+export declare function mountHelperRequest(options: MountHelperRequestOptions): Promise<MountHelperResponse>
+
+/** Input options for [`mount_helper_request`]. */
+export interface MountHelperRequestOptions {
+  /** Unix domain socket path on Linux/macOS or named pipe path (`\\.\pipe\...`) on Windows. */
+  socketPath: string
+  /** Single-line JSON request payload (at most 4096 UTF-8 bytes). */
+  requestJson: string
+  /** Read/write timeout in milliseconds (default: 60000). */
+  timeoutMs?: number
+}
+
+/** Response returned by [`mount_helper_request`]. */
+export interface MountHelperResponse {
+  /** Single-line JSON response returned by the privileged mount helper. */
+  responseJson: string
+  /** Optional read-only file descriptor received via Unix `SCM_RIGHTS` ancillary data. */
+  fd?: number
 }
 
 export interface NativeAdmissionRefusal {
