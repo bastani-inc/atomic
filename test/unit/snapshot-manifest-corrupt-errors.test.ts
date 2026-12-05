@@ -179,8 +179,8 @@ function assertCorruptGeneration(error: unknown, generation: number, label: stri
 		assert.match(error.message, /atomic snapshots save --new-chain/u, label);
 		assert.doesNotMatch(error.message, /atomic snapshots rollback/u, label);
 	} else {
-		assert.match(error.message, /atomic snapshots rollback --chain c1 --generation <n>/u, label);
-		assert.match(error.message, /atomic snapshots fork --from-chain c1 --generation <n>/u, label);
+		assert.match(error.message, /atomic snapshots rollback --chain c1 --generation N/u, label);
+		assert.match(error.message, /atomic snapshots fork --from-chain c1 --generation N/u, label);
 	}
 	assert.doesNotMatch(error.message, /Checksum mismatch|expected SHA-256|file:\/\/|\/store\//u, label);
 }
