@@ -28,7 +28,7 @@ A few settings fail strictly instead of falling back:
 
 - **Startup or `/reload`:** invalid `httpIdleTimeoutMs`, or an invalid active `storage` or `sessions.storage` selection.
 - **First model request:** invalid `websocketConnectTimeoutMs` or `streamDeadlineMs`.
-- **When the feature runs:** an invalid `snapshots` block (except `snapshots.pool.maxIdlePerRepository`, which falls back to `2`); a negative or non-integer `compaction.reserveTokens`; an unset or invalid `decisionModel` (wrong type, whitespace-padded string, unregistered ID, bare ID without `provider/`, or a non-classifier model—`/settings` shows unavailable IDs without failing); or a non-string `compactionModel`.
+- **When the feature runs:** an invalid `snapshots` block; a negative or non-integer `compaction.reserveTokens`; an unset or invalid `decisionModel` (wrong type, whitespace-padded string, unregistered ID, bare ID without `provider/`, or a non-classifier model—`/settings` shows unavailable IDs without failing); or a non-string `compactionModel`.
 
 For programmatic error classes, see [SDK reference](/sdk/reference).
 </Note>
@@ -524,7 +524,7 @@ See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage), [Worktree
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `resume.waitForBlueprint` | `"prompt" \| "tools"` | `"prompt"` (interactive) / `"tools"` (non-interactive) | Wait for restored worktree builds before opening (`"prompt"`), or open immediately while holding tool calls until the build finishes (`"tools"`). Falls back to `"tools"` whenever a `project_trust` hook can still decline trust. See [Start the first turn while the build runs](/guides/resume-on-any-machine#start-the-first-turn-while-the-build-runs) |
-| `resume.cache` | array | unset | Extra entries for [`atomic blueprint cache-key`](/guides/resume-on-any-machine#caches-for-runners): `{ "paths": [...], "kind"?: "store" \| "build", "keyFiles"?: [...] }`. `"store"` paths are absolute or `~` outside the repo; `"build"` paths are repo-relative. Globs, `!` exclusions, and credential paths are refused with a warning. Project list replaces global |
+| `resume.cache` | array | unset | Extra package-store entries for [`atomic blueprint cache-key`](/guides/resume-on-any-machine#caches-for-runners): `{ "paths": [...], "kind"?: "store", "keyFiles"?: [...] }`. Paths must be absolute or `~` outside the repo. Globs, `!` exclusions, and credential paths are refused with a warning. Project list replaces global |
 
 ## HTTP
 

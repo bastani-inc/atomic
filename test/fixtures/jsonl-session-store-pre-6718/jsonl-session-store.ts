@@ -78,7 +78,6 @@ import {
 	sessionResumeFrom,
 	sessionResumePlan,
 	sessionTailFrom,
-	snapshotCutOf,
 	stateSeqsBefore,
 	transcriptBranchSpan,
 } from "../../../packages/coding-agent/src/core/storage/session/session-resume.js";
@@ -106,7 +105,6 @@ import type {
 	SessionRecordHeader,
 	SessionResume,
 	SessionSnapshot,
-	SessionSnapshotCut,
 	SessionStore,
 	SessionStoredEntry,
 	SessionSummary,
@@ -2255,17 +2253,6 @@ export class JsonlSessionStore implements SessionStore {
 
 	readChildCatalogCut(sessionId: string) {
 		return this.run(async () => childCatalogCut((await this.indexed(sessionId)).jsonl.index));
-	}
-	/** The snapshot entries the session's index locates; no line of the file is read (#5554). */
-	readSnapshotCut(
-		sessionId: string,
-		options: { readonly leafSeq?: number } = {},
-	): Promise<SessionSnapshotCut | undefined> {
-		return this.run(async () => {
-			const { index } = (await this.indexed(sessionId)).jsonl;
-			if (options.leafSeq !== undefined && options.leafSeq > index.seq) return undefined;
-			return snapshotCutOf(index, options.leafSeq);
-		});
 	}
 	/** The lines at `seqs`, each read from where the index places it, without reading the lines between them. */
 	readSelectedPage(

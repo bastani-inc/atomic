@@ -21,12 +21,6 @@ import {
 	SqlSessionStore,
 } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import { registerSqliteDatabaseConformance } from "../../packages/coding-agent/src/core/storage/testing.js";
-import {
-	SNAPSHOT_BLOB_CHUNK_BYTES,
-	SqlSnapshotBlobStore,
-	snapshotIndexTables,
-} from "../../packages/coding-agent/src/core/worktree-snapshot/blob-store.js";
-import { snapshotBlob } from "../../packages/coding-agent/src/core/worktree-snapshot/env-hash.js";
 import { databaseSubject, storageBackends } from "../helpers/storage-backends.js";
 import { useTemporaryAgentDir } from "../helpers/temporary-agent-dir.js";
 import { gate, instrumented } from "./storage-conformance-matrix-fork-staging-helpers.js";
@@ -42,13 +36,6 @@ useTemporaryAgentDir();
 
 /** Generous for the concurrent rows below, which each run some hundred transactions on a shared server. */
 const CONCURRENT_SESSION_WRITES_TIMEOUT_MS = 120_000;
-
-/** A blob of `chunks` chunk rows, its bytes derived from `seed`. */
-function chunkedBlob(seed: number, chunks = 2) {
-	const data = new Uint8Array(SNAPSHOT_BLOB_CHUNK_BYTES * (chunks - 1) + 500);
-	for (let index = 0; index < data.length; index++) data[index] = (index * 7 + seed) % 253;
-	return snapshotBlob(data);
-}
 
 function customEntry(id: string): SessionEntry {
 	return { type: "custom", id, parentId: null, timestamp: "2026-11-25T00:00:00.000Z", customType: "concurrency" };
@@ -118,48 +105,6 @@ for (const backend of storageBackends) {
 		runnerFor(backend, { includeSuite: (suite) => !suite.endsWith(" (reopen)") }),
 		`SqlSessionStore on ${name}`,
 		withSqlSessionStore(backend),
-	);
-
-	run(
-		`concurrent snapshot blob puts and refreshes on ${name}, of the same and of different hashes, leave every blob whole (#6560)`,
-		async () => {
-			const scope = await backend.openScope();
-			try {
-				// One store per connection, as separate hosts would open the database; opened in turn, as hosts start.
-				const stores: SqlSnapshotBlobStore[] = [];
-				for (let index = 0; index < 4; index++)
-					stores.push(await SqlSnapshotBlobStore.open(await scope.connect(), scope.prefix));
-				const encoder = new TextEncoder();
-				const shared = [snapshotBlob(encoder.encode("shared by every writer")), chunkedBlob(1)];
-				const own = stores.map((_, index) =>
-					index === 0 ? chunkedBlob(2) : snapshotBlob(encoder.encode(`writer ${index}'s own`)),
-				);
-				for (let round = 0; round < 3; round++) {
-					const refreshed = await Promise.all(
-						stores.flatMap((store, index) => [
-							// Each writer lists the shared blobs in its own order.
-							store.putBlobs(index % 2 === 0 ? [...shared, own[index]!] : [own[index]!, ...shared].reverse()),
-							round === 0 ? Promise.resolve(true) : store.refreshBlobs(shared.map((blob) => blob.hash)),
-						]),
-					);
-					assert.ok(refreshed.every((result) => result !== false));
-				}
-				const all = [...shared, ...own];
-				for (const store of stores)
-					for (const blob of all) assert.deepEqual(await store.getBlob(blob.hash), blob.data, blob.hash);
-				assert.deepEqual([...(await stores[1]!.listBlobHashes())].sort(), all.map((blob) => blob.hash).sort());
-				const chunks = await (await scope.connect()).all<{ hash: string; rows: number }>(
-					`SELECT hash, count(*) AS rows FROM ${snapshotIndexTables(scope.prefix).blobChunks} GROUP BY hash ORDER BY hash`,
-				);
-				assert.deepEqual(
-					chunks.map((row) => [row.hash, Number(row.rows)]),
-					[shared[1]!.hash, own[0]!.hash].sort().map((hash) => [hash, 2]),
-				);
-			} finally {
-				await scope.close();
-			}
-		},
-		CONCURRENT_SESSION_WRITES_TIMEOUT_MS,
 	);
 
 	run(
@@ -366,7 +311,6 @@ for (const backend of storageBackends) {
 					const appending = countingRuns(await scope.connect());
 					const forker = await SqlSessionStore.open(forking.database, { prefix: scope.prefix });
 					const appender = await SqlSessionStore.open(appending.database, { prefix: scope.prefix });
-					await SqlSnapshotBlobStore.open(control, scope.prefix);
 					const big = "x".repeat(SESSION_ENTRY_CHUNK_BYTES + 1_000);
 					await forker.create(sessionHeader("src"), [textEntry("s1", null, "first")]);
 					await forker.append("src", [textEntry("s2", "s1", big), textEntry("s3", "s2", "last")], {

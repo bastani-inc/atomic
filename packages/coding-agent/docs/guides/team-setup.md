@@ -137,13 +137,11 @@ Store `ATOMIC_DB_PASSWORD` in an encrypted secret and scope it only to the step 
 
 ### Cache dependencies between runs {#caching-between-runs}
 
-Hosted CI runners start with an empty home directory. Use `atomic blueprint cache-key` to emit cache keys and paths for detected package stores and any extra `resume.cache` paths in `.atomic/settings.json` (see [Caches for runners](/guides/resume-on-any-machine#caches-for-runners)).
+Hosted CI runners start with an empty home directory. Use `atomic blueprint cache-key` to emit cache keys and paths for detected package stores, any extra `resume.cache` store paths in `.atomic/settings.json`, and Atomic's compiled extension cache (see [Caches for runners](/guides/resume-on-any-machine#caches-for-runners)).
 
-Save caches only from a trusted job on the default branch (`push`, `schedule`, or `workflow_dispatch`), and restore them read-only in agent jobs with `actions/cache/restore`.
+Save caches only from a trusted job on the default branch (`push`, `schedule`, or `workflow_dispatch`), and restore them read-only in agent jobs with `actions/cache/restore`. Install your project's dependencies and any required Atomic packages before saving, and run `atomic --list-models` to warm the compiled extension cache.
 
-In the trusted job, [`atomic blueprint prebuild --park --approve`](/guides/resume-on-any-machine#prebuilt-worktrees) checks out the committed `HEAD` into a worktree, runs repository blueprints to warm package stores, writes the commit into Atomic's Git object store, and parks `"kind": "build"` paths from `resume.cache`. Prebuild requires a Git remote, enabled [worktree snapshots](/worktree-snapshots), no uncommitted edits to tracked files, and no unpushed commits touching denied secret files. Install any required Atomic packages before running `atomic --list-models` to warm the compiled extension cache.
-
-The following GitHub Actions job builds and saves all four runner caches from the default branch:
+The following GitHub Actions job builds and saves both runner caches from the default branch:
 
 ```yaml
 on:
@@ -151,7 +149,7 @@ on:
     branches: [main]
   workflow_dispatch:
 jobs:
-  prebuild:
+  warm-cache:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     steps:
@@ -162,21 +160,13 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - id: keys
         run: atomic blueprint cache-key --format github-output >> "$GITHUB_OUTPUT"
-      - run: atomic blueprint prebuild --park --approve   # Runs blueprints to populate stores; trust only the default branch
+      - run: npm ci                                       # Populate package stores on the default branch
       - run: atomic --list-models                         # Compiles installed extensions into Atomic's cache
       - uses: actions/cache/save@v4
+        if: steps.keys.outputs.stores-key != ''
         with:
           key: ${{ steps.keys.outputs.stores-key }}
           path: ${{ steps.keys.outputs.stores-paths }}
-      - uses: actions/cache/save@v4
-        if: steps.keys.outputs.build-key != ''
-        with:
-          key: ${{ steps.keys.outputs.build-key }}
-          path: ${{ steps.keys.outputs.build-paths }}
-      - uses: actions/cache/save@v4
-        with:
-          key: ${{ steps.keys.outputs.git-key }}
-          path: ${{ steps.keys.outputs.git-paths }}
       - uses: actions/cache/save@v4
         with:
           key: ${{ steps.keys.outputs.atomic-key }}
@@ -194,21 +184,11 @@ In the agent job, restore those cache entries before running Atomic:
       - id: keys
         run: atomic blueprint cache-key --format github-output >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
+        if: steps.keys.outputs.stores-key != ''
         with:
           key: ${{ steps.keys.outputs.stores-key }}
           restore-keys: ${{ steps.keys.outputs.stores-restore-prefix }}
           path: ${{ steps.keys.outputs.stores-paths }}
-      - uses: actions/cache/restore@v4
-        if: steps.keys.outputs.build-key != ''
-        with:
-          key: ${{ steps.keys.outputs.build-key }}
-          restore-keys: ${{ steps.keys.outputs.build-restore-prefix }}
-          path: ${{ steps.keys.outputs.build-paths }}
-      - uses: actions/cache/restore@v4
-        with:
-          key: ${{ steps.keys.outputs.git-key }}
-          restore-keys: ${{ steps.keys.outputs.git-restore-prefix }}
-          path: ${{ steps.keys.outputs.git-paths }}
       - uses: actions/cache/restore@v4
         with:
           key: ${{ steps.keys.outputs.atomic-key }}
@@ -217,14 +197,8 @@ In the agent job, restore those cache entries before running Atomic:
       - run: atomic --session "$SESSION_ID" -p "Continue"
 ```
 
-When the agent job resumes a session, Atomic fetches only commits missing from the cached Git store and restores parked build output at the same path used during prebuild (preserving path-sensitive artifacts such as Cargo's `target`).
-
 - Keys hash lockfiles, `keyFiles`, `resume.cache`, the repository blueprint, OS, architecture, and Atomic version; `restore-keys` falls back to the newest older cache for incremental updates.
-- `cache-key` skips paths that might hold credentials and warns on stderr while keeping `$GITHUB_OUTPUT` clean. Skip `build` steps when `build-key` is empty so `actions/cache` never receives an empty `path`.
-
-<Warning>
-Omit `"kind": "build"` paths from `resume.cache` if untrusted external contributor code builds on the default branch, because agent jobs reuse the trusted job's parked build output.
-</Warning>
+- `cache-key` skips paths that might hold credentials and warns on stderr while keeping `$GITHUB_OUTPUT` clean. Skip `stores` steps when `stores-key` is empty so `actions/cache` never receives an empty `path`.
 
 ## Query the team layout from the SDK
 
@@ -270,7 +244,6 @@ The following table lists common team and CI setup issues and how to resolve the
 | Teammates in the same repo can't see each other in `intercom list` | Their Git `origin` URLs differ in casing, their broker predates the config change, or `--prefix` values don't match. | Match remote URL casing (or set `ATOMIC_INTERCOM_GROUP`), align `--prefix`, and run `atomic intercom restart`. |
 | `atomic team join` or `atomic team leave` fails | Those commands were removed with libSQL support. | Use `atomic storage join` to connect to PostgreSQL, or remove `storage` from `settings.json` to leave. |
 | Spawned `atomic` subprocesses can't connect using `inMemorySecret` | In-memory secrets serialize as `[redacted]` across child processes. | Pass `{ "env": "ATOMIC_DB_PASSWORD" }` inside `ATOMIC_STORAGE` for subprocesses. |
-| `atomic blueprint prebuild` fails on dirty files or untrusted project | Prebuild requires a trusted project (`--approve`), a Git remote, and no uncommitted edits to tracked files. | Commit or stash tracked edits and pass `--approve` in trusted default-branch CI jobs. |
 
 ## Next steps
 

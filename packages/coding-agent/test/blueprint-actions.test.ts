@@ -59,8 +59,8 @@ import {
 	stepStartingWatcher,
 } from "../src/core/resume/blueprint/process.ts";
 import { BLUEPRINT_STEP_TIMEOUT_MS } from "../src/core/resume/blueprint/steps.ts";
+import { setWorktreeSnapshotGit } from "../src/core/resume/git.ts";
 import { isWorkspaceGitError } from "../src/core/workspace/errors.ts";
-import { setWorktreeSnapshotGit } from "../src/core/worktree-snapshot/git.ts";
 import { createGitEnvironment } from "../src/utils/git-env.ts";
 import * as shell from "../src/utils/shell.ts";
 import { getShellConfig, type ShellConfig } from "../src/utils/shell.ts";

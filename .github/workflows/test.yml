@@ -522,7 +522,7 @@ jobs:
           ATOMIC_TEST_GCS_EMULATOR_URL: http://127.0.0.1:19300
         run: >-
           bun run scripts/run-test-suite.ts --label "storage conformance (linux-x64)"
-          -- npm run test:integration -- storage-conformance-matrix storage-postgres intercom-postgres multinode-resume
+          -- npm run test:integration -- storage-conformance-matrix storage-postgres intercom-postgres
           intercom-outbox-claim in-place-update-forks snapshot-storage-conformance snapshot-storage-faults --maxWorkers=8
       - name: Stop snapshot storage emulators
         if: always()

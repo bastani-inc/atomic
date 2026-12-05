@@ -108,7 +108,6 @@ import {
 	type OpenedCliSession,
 	openCliSession,
 	openSessionInCurrentCwdOrExit,
-	promptForDirtyCheckout,
 	promptForMissingSessionCwd,
 	refreshSessionStorage,
 	SessionSelectorConflictError,
@@ -1418,8 +1417,6 @@ export async function main(argv: string[], options?: MainOptions) {
 			hostClaimPid:
 				engineEnv.child === "1" && engineEnv.hostPid !== undefined ? Number(engineEnv.hostPid) : undefined,
 			progress: startupProgress,
-			chooseDirtyCheckout:
-				appMode === "interactive" ? (prompt) => promptForDirtyCheckout(prompt, startupSettingsManager) : undefined,
 		});
 		stopAnnouncingWaits?.();
 		if (opened === "cancelled") {

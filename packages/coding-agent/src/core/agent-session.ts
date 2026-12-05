@@ -39,7 +39,7 @@ import {
 } from "./agent-session-snapshots.js";
 import { agentSessionStateMethods } from "./agent-session-state.ts";
 import { agentSessionSummaryMethods, type SessionSummaryRun } from "./agent-session-summary.ts";
-import { agentSessionTaskMethods, isSubagentChildSession } from "./agent-session-tasks.js";
+import { agentSessionTaskMethods } from "./agent-session-tasks.js";
 import { agentSessionToolHooksMethods } from "./agent-session-tool-hooks.ts";
 import { agentSessionToolRegistryMethods } from "./agent-session-tool-registry.ts";
 import { agentSessionTreeMethods } from "./agent-session-tree.ts";
@@ -70,7 +70,6 @@ import type { ResourceLoader } from "./resource-loader.ts";
 import { currentWorktreeRestoreNotices, currentWorktreeRootMappings } from "./resume/path-mapping.ts";
 import { abortSessionWork, registerSessionWorkOwner, sessionLifetime } from "./session-lifecycle-work.ts";
 import type { SessionManager } from "./session-manager.ts";
-import { SessionWorktreeSnapshotRecorder } from "./session-worktree-snapshots.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import { applyToolModifiers } from "./settings-merge.js";
 import { splitProviderModelId, validateDecisionModelFormat } from "./structured-output/resolver.js";
@@ -84,7 +83,6 @@ import { acquireProtectedPaths, type ProtectedPathLease, setActiveSessionTempId 
 import { ToolExecutionScheduler } from "./tools/tool-concurrency.ts";
 import { TOOL_RESULTS_SUBDIR } from "./tools/tool-limits.js";
 import { withWindowsDirectorySecurityOwner } from "./tools/windows-directory-security.ts";
-import { serializeWorkspaceError } from "./worktree-snapshot/errors.ts";
 
 export type { SessionCompactOptions } from "./agent-session-methods.ts";
 export type { ParsedSkillBlock } from "./agent-session-skill-block.ts";
@@ -333,7 +331,6 @@ class AgentSessionBase {
 	protected _historyTasks: import("./tools/history-tasks.ts").HistoryTaskRegistry | undefined;
 	protected _taskAdmission: MessageAdmissionBoundary | undefined;
 	protected _cacheWarmer?: import("./cache-warmer.ts").CacheWarmer;
-	protected _worktreeSnapshots: SessionWorktreeSnapshotRecorder;
 	protected _snapshotsOptions?: import("./snapshots/types.js").SnapshotSdkOptions;
 	protected _rpcSnapshotsOverride?: import("./snapshots/types.js").SnapshotSdkOptions;
 	readonly snapshots: import("./snapshots/types.js").AgentSessionSnapshotsHandle;
@@ -412,20 +409,6 @@ class AgentSessionBase {
 		this._modelRuntime = config.modelRuntime;
 		this._snapshotsOptions = config.snapshotsOptions;
 		this.snapshots = createSessionSnapshotsHandle(this as unknown as AgentSessionInternalSurface);
-		const snapshotSettings = config.worktreeSnapshots;
-		this._worktreeSnapshots = new SessionWorktreeSnapshotRecorder({
-			sessionManager: this.sessionManager,
-			cwd: () => this._cwd,
-			settings: () => snapshotSettings ?? this.settingsManager.getWorktreeSnapshotSettings(),
-			declaresWrites: (name) => this._toolDefinitions.get(name)?.definition.writesFiles === true,
-			isSubagent: () =>
-				isSubagentChildSession(this as unknown as import("./agent-session-methods.ts").AgentSessionInternalSurface),
-			onUnavailable: (reason) =>
-				(this as unknown as import("./agent-session-methods.ts").AgentSessionInternalSurface)._emit({
-					type: "worktree_snapshot_unavailable",
-					reason: serializeWorkspaceError(reason),
-				}),
-		});
 		this._cacheWarmer = config.cacheWarmer;
 		if (this._cacheWarmer)
 			this._cacheWarmer.onWarmed = (entry) =>

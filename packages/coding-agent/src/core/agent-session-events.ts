@@ -93,6 +93,7 @@ import { isSessionLoadEvent, replaySessionOpen } from "./session-load-events.js"
 import { physicalForkHeader } from "./session-manager-core.ts";
 import { retryStatusUpdate } from "./session-retry-status.js";
 import { assertSettingsWrites, ownedSettingsManagers } from "./settings-write-ownership.ts";
+import { cancelPendingLegacySweep } from "./snapshots/legacy-sweep-scheduler.js";
 import { saveChatRecord } from "./storage/session/chat-records.js";
 import { observeToolExecutionTiming } from "./tool-execution-timing.ts";
 import { releaseToolAbortGraceTimers } from "./tools/tool-abort-grace.ts";
@@ -973,8 +974,7 @@ export function closeAgentSession(
 			const unfinished = await transpileCacheWritesSettled(session, TRANSPILE_CACHE_WRITE_WAIT_MS);
 			if (unfinished > 0) await reportDebugAsync("engine", "transpile-cache-writes-unfinished", { unfinished });
 		});
-		await attempt("snapshot collection", () => session._worktreeSnapshots.scheduleCollection());
-		await attempt("pooled worktrees", () => session._worktreeSnapshots.releaseWorktrees());
+		await attempt("legacy snapshot sweep", () => cancelPendingLegacySweep(session));
 		if (ownedSettingsManagers.get(session.settingsManager) === session)
 			ownedSettingsManagers.delete(session.settingsManager);
 		if (!handoff) await attempt("host subscriptions", () => beforeInvalidate?.());

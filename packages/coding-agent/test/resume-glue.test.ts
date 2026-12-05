@@ -10,7 +10,7 @@ import { StorageAdapterLoadError, StorageTransientError, StorageUnavailableError
 import { resetStorageHomeCacheForTests } from "../src/core/storage/file-identity.js";
 import type { StorageSelection } from "../src/core/storage/provider.js";
 import { inMemorySecret, POSTGRES_ADAPTER_PACKAGE } from "../src/core/storage/selection.js";
-import { GitUnavailableError, isGitUnavailableError } from "../src/core/worktree-snapshot/errors.ts";
+import { GitUnavailableError, isGitUnavailableError } from "../src/core/workspace/errors.ts";
 import {
 	checkResumeStoragePreconditions,
 	findResumeError,
@@ -922,7 +922,7 @@ describe("resume storage precondition messages (#4329)", () => {
 
 	test("the default I/O loads adapters without opening storage, reads files, reads the environment and probes Git", async () => {
 		const { defaultResumePreflightIo } = await import("../src/core/resume/preflight.ts");
-		const { setWorktreeSnapshotGit } = await import("../src/core/worktree-snapshot/git.ts");
+		const { setWorktreeSnapshotGit } = await import("../src/core/resume/git.ts");
 		await assert.rejects(
 			defaultResumePreflightIo.loadAdapter("@acme/atomic-storage-missing", agentDir, "sessions"),
 			StorageAdapterLoadError,
@@ -1014,7 +1014,7 @@ describe("resume glue: remaining edge cases (#4329)", () => {
 		"the default I/O loads an installed adapter and reports a failing Git as a failure, not as missing",
 		async () => {
 			const { defaultResumePreflightIo } = await import("../src/core/resume/preflight.ts");
-			const { setWorktreeSnapshotGit } = await import("../src/core/worktree-snapshot/git.ts");
+			const { setWorktreeSnapshotGit } = await import("../src/core/resume/git.ts");
 			const adapter = join(
 				dirname(new URL(import.meta.url).pathname),
 				"..",

@@ -1260,32 +1260,6 @@ function promptAndAnswer(manager: SessionManager, inheritedThroughId: string | n
 	return [...(prompt ? [prompt] : []), ...(answer ? [answer] : [])];
 }
 
-/**
- * When this attempt last recorded a worktree snapshot a turn captured, rather than one a restore or a resume wrote, in
- * the entries it added after `since`, its session's leaf when it opened: the time its parent's resume compares with its
- * own captures before it reads the child's session. Snapshots an earlier run recorded, or a fork copied from its parent,
- * are not this attempt's. When the attempt's first entries already left the session's window, the time it ended stands
- * for its captures, a time no capture of it is later than.
- */
-function latestWorktreeCapture(manager: SessionManager, since: string | null): string | undefined {
-	if (typeof manager.getBranch !== "function") return undefined;
-	const branch = manager.getBranch();
-	let latest: string | undefined;
-	let reachedLaunch = since === null;
-	for (let index = branch.length - 1; index >= 0; index--) {
-		const entry = branch[index]!;
-		if (entry.id === since) {
-			reachedLaunch = true;
-			break;
-		}
-		if (entry.type !== "worktree_snapshot" || entry.captureMs === undefined) continue;
-		if (entry.restore !== undefined || entry.unrestored !== undefined) continue;
-		if (latest === undefined || Date.parse(entry.timestamp) > Date.parse(latest)) latest = entry.timestamp;
-	}
-	if (latest !== undefined || reachedLaunch) return latest;
-	return manager.getLatestWorktreeSnapshots().size > 0 ? new Date().toISOString() : undefined;
-}
-
 /** Why a finished child's saved history could not be read, as a task view shows it. */
 async function historyUnavailable(sessionFile: string | undefined, cause?: unknown): Promise<string> {
 	if (sessionFile !== undefined && !(await pathExists(sessionFile)))
@@ -2426,7 +2400,6 @@ export class SubagentControlRuntime {
 	): Promise<AttemptOutcome> {
 		let disposal: Promise<SessionDisposal> | undefined;
 		let opened: SessionManager | undefined;
-		let openedAt: string | null | undefined;
 		const attempted = await this.attemptChild(
 			admitted,
 			candidate,
@@ -2439,16 +2412,12 @@ export class SubagentControlRuntime {
 			},
 			(manager) => {
 				opened = manager;
-				openedAt = typeof manager.getLeafId === "function" ? manager.getLeafId() : undefined;
 			},
 		);
 		const sessionCwd = opened?.getHeader?.()?.cwd;
-		const worktreeCapturedAt =
-			opened === undefined || openedAt === undefined ? undefined : latestWorktreeCapture(opened, openedAt);
 		const outcome: AttemptOutcome = {
 			...attempted,
 			...(sessionCwd === undefined ? {} : { sessionCwd }),
-			...(worktreeCapturedAt === undefined ? {} : { worktreeCapturedAt }),
 		};
 		if (onCleanup || disposal === undefined) return outcome;
 		if (outcome.status === "error" && outcome.startError && isSessionStartTimeoutError(outcome.startError)) {

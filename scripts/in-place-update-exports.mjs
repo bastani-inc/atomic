@@ -42,7 +42,7 @@ import { pathToFileURL } from "node:url";
 import { parse } from "acorn";
 import { ancestor } from "acorn-walk";
 import semver from "semver";
-import { GUARDED_SINCE } from "../packages/coding-agent/scripts/in-place-update-gate.mjs";
+import { GUARDED_SINCE, moduleOfPath } from "../packages/coding-agent/scripts/in-place-update-gate.mjs";
 
 /** A file's export names when one of its `export *` comes from a module outside Atomic's packages: any name. */
 const ANY = "*";
@@ -447,6 +447,13 @@ function splitKey(key) {
 }
 
 /**
+ * @typedef {{
+ *   modules?: Record<string, Record<string, string>>,
+ *   exports?: Record<string, Record<string, string[]>>,
+ * }} RetiredDeclarations
+ */
+
+/**
  * What the build in `dirs` breaks for a process of the `earlier` release when an in-place update replaces it with this
  * build. Two processes are considered:
  *
@@ -460,10 +467,12 @@ function splitKey(key) {
  * Each loads the files of this build reachable from there, which must link against the earlier copies it may hold.
  * `allowed` names the bare specifiers this build may import although the earlier release's exports map lacks them, each
  * with the reason no process of that release meets them.
+ * `retired` names modules and exports intentionally retired across a breaking release (`in-place-update/retired.json`).
  * @param {ReleaseRecord} earlier @param {string[]} dirs @param {Record<string, string>} [allowed]
+ * @param {RetiredDeclarations} [retired]
  * @returns {string[]}
  */
-export function checkRelease(earlier, dirs, allowed = {}) {
+export function checkRelease(earlier, dirs, allowed = {}, retired = undefined) {
 	const packages = loadPackages(dirs);
 	const current = resolvableOf(packages, exportNames(packages));
 	const before = new Map(Object.entries(earlier.packages));
@@ -563,7 +572,9 @@ export function checkRelease(earlier, dirs, allowed = {}) {
 			}
 		}
 	}
-	// What the earlier release's own code loads on demand is still there, with what it exported.
+	// What the earlier release's own code loads on demand is still there, with what it exported,
+	// unless explicitly declared retired in `in-place-update/retired.json`.
+	const guarded = semver.valid(at) !== null && semver.gte(at, GUARDED_SINCE);
 	for (const [name, record] of before)
 		for (const [verb, references] of [
 			["imports", record.lazy],
@@ -574,6 +585,14 @@ export function checkRelease(earlier, dirs, allowed = {}) {
 				const now = current.get(target.name)?.files[target.path];
 				// What the earlier release did not ship, its process cannot have loaded from it either.
 				if (!current.has(target.name) || earlierFile(key) === undefined) continue;
+				const normalizedTargetPath = moduleOfPath(target.path);
+				const isRetiredModule =
+					retired?.modules?.[target.name]?.[target.path] !== undefined ||
+					retired?.modules?.[target.name]?.[normalizedTargetPath] !== undefined;
+				// Guarded releases (>= GUARDED_SINCE) wrap every dynamic import in a call-site restart guard,
+				// so retired modules need no file or historical exports for them. Unguarded releases (< GUARDED_SINCE)
+				// must still find a restart-only gate at the path.
+				if (verb === "imports" && isRetiredModule && guarded) continue;
 				if (now === undefined) {
 					problems.add(
 						`${at}'s ${name}/${importers[0]} ${verb} ${target.name}/${target.path}: this build lacks it`,
@@ -581,9 +600,13 @@ export function checkRelease(earlier, dirs, allowed = {}) {
 					continue;
 				}
 				if (verb !== "imports") continue;
+				const retiredExports = new Set([
+					...(retired?.exports?.[target.name]?.[target.path] ?? []),
+					...(retired?.exports?.[target.name]?.[normalizedTargetPath] ?? []),
+				]);
 				const missing = lacking(
 					now,
-					(earlierFile(key) ?? []).filter((exported) => exported !== ANY),
+					(earlierFile(key) ?? []).filter((exported) => exported !== ANY && !retiredExports.has(exported)),
 				);
 				if (missing.length > 0)
 					problems.add(
@@ -747,21 +770,25 @@ export function releasesBefore(version, versions) {
 	return latestPublishedReleases(versions.filter((published) => semver.lt(published, version)));
 }
 
-/** The records in `dir` (`<version>.json`) and the specifiers `allowed.json` there allows, by release. */
+/** The records in `dir` (`<version>.json`), the specifiers `allowed.json` allows, and `retired.json` declarations. */
 function readRecords(dir) {
 	const records = readdirSync(dir)
 		.filter((file) => /^\d.*\.json$/.test(file))
 		.map((file) => /** @type {ReleaseRecord} */ (JSON.parse(readFileSync(join(dir, file), "utf8"))));
 	const allowedFile = join(dir, "allowed.json");
 	const allowed = existsSync(allowedFile) ? JSON.parse(readFileSync(allowedFile, "utf8")) : {};
-	return { records, allowed };
+	const retiredFile = join(dir, "retired.json");
+	const retired = existsSync(retiredFile)
+		? /** @type {RetiredDeclarations} */ (JSON.parse(readFileSync(retiredFile, "utf8")))
+		: undefined;
+	return { records, allowed, retired };
 }
 
 /** Prints what the build in `dirs` breaks for each of `records`; whether it breaks nothing. */
-function report(records, allowed, dirs) {
+function report(records, allowed, dirs, retired) {
 	let ok = true;
 	for (const record of records) {
-		const problems = checkRelease(record, dirs, allowed[record.version] ?? {});
+		const problems = checkRelease(record, dirs, allowed[record.version] ?? {}, retired);
 		for (const problem of problems) console.error(problem);
 		if (problems.length > 0) ok = false;
 		else console.log(`An in-place update from ${record.version} breaks nothing.`);
@@ -829,8 +856,8 @@ function main(argv) {
 		return 0;
 	}
 	if (command === "check" && rest.length >= 2) {
-		const { records, allowed } = readRecords(rest[0]);
-		return report(records, allowed, rest.slice(1)) ? 0 : 1;
+		const { records, allowed, retired } = readRecords(rest[0]);
+		return report(records, allowed, rest.slice(1), retired) ? 0 : 1;
 	}
 	if (command === "published" && rest.length >= 2) {
 		// Before a release: this build against every recorded release and the latest published ones, which `release`
@@ -838,7 +865,7 @@ function main(argv) {
 		const [recordsDir, ...dirs] = rest;
 		const into = work();
 		try {
-			const { records, allowed } = readRecords(recordsDir);
+			const { records, allowed, retired } = readRecords(recordsDir);
 			const resolved = resolvePublishedRecords(
 				records,
 				latestPublishedReleases(publishedVersions()),
@@ -849,7 +876,7 @@ function main(argv) {
 				console.error(resolved.error);
 				return 1;
 			}
-			return report(resolved.records, allowed, dirs) ? 0 : 1;
+			return report(resolved.records, allowed, dirs, retired) ? 0 : 1;
 		} finally {
 			rmSync(into, { recursive: true, force: true });
 		}
@@ -861,7 +888,7 @@ function main(argv) {
 		const into = work();
 		try {
 			const dirs = unpackRelease(tarballs, into);
-			const { records, allowed } = readRecords(recordsDir);
+			const { records, allowed, retired } = readRecords(recordsDir);
 			const resolved = resolvePublishedRecords(
 				records,
 				releasesBefore(version, publishedVersions()),
@@ -872,7 +899,7 @@ function main(argv) {
 				console.error(resolved.error);
 				return 1;
 			}
-			return report(resolved.records, allowed, dirs) ? 0 : 1;
+			return report(resolved.records, allowed, dirs, retired) ? 0 : 1;
 		} finally {
 			rmSync(into, { recursive: true, force: true });
 		}
