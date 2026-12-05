@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { visibleWidth } from "@bastani/atomic-tui";
-import { afterEach, test, vi } from "vitest";
+import { afterEach, test } from "vitest";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
 import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
 import type { ModelParallelResponse } from "../../packages/coding-agent/src/core/tasks/contracts.js";
@@ -80,6 +80,7 @@ function harness(options: { host: boolean; failing: ReadonlySet<number>; pending
 	} as unknown as ExtensionContext;
 	const authorizations: string[] = [];
 	const authorizationSignals: Array<AbortSignal | undefined> = [];
+	const authorizationWaiters: Array<{ readonly count: number; readonly resolve: () => void }> = [];
 	const executor = createSubagentExecutor({
 		pi: {
 			events: {
@@ -88,6 +89,7 @@ function harness(options: { host: boolean; failing: ReadonlySet<number>; pending
 					if (channel !== SUBAGENT_SUPERVISOR_AUTHORIZATION_EVENT) return;
 					authorizations.push(payload.childName);
 					authorizationSignals.push(payload.signal);
+					for (const waiter of authorizationWaiters) if (authorizations.length >= waiter.count) waiter.resolve();
 					const signal = payload.signal;
 					if (options.pendingAuthorization && signal !== undefined) {
 						payload.completion = new Promise((_resolve, reject) =>
@@ -134,6 +136,12 @@ function harness(options: { host: boolean; failing: ReadonlySet<number>; pending
 		started,
 		authorizations,
 		authorizationSignals,
+		/** Resolves once `count` children have asked for their supervisor authorization. */
+		authorized: (count: number) =>
+			new Promise<void>((resolve) => {
+				if (authorizations.length >= count) resolve();
+				else authorizationWaiters.push({ count, resolve });
+			}),
 		params,
 		call: (
 			signal: AbortSignal = new AbortController().signal,
@@ -293,17 +301,19 @@ test.each([
 	async ({ children, params }) => {
 		const h = harness({ host: true, failing: new Set(), pendingAuthorization: true });
 		const esc = new AbortController();
-		let result: SubagentToolResult | undefined;
-		void h.call(esc.signal, params as SubagentParamsLike).then((settled) => {
-			result = settled;
-		});
-		await vi.waitFor(() => assert.equal(h.authorizations.length, children));
+		const call = h.call(esc.signal, params as SubagentParamsLike);
+		const endedFirst = await Promise.race([h.authorized(children).then(() => false), call.then(() => true)]);
+		assert.equal(
+			endedFirst,
+			false,
+			`the launch ended after ${h.authorizations.length} of ${children} authorization requests`,
+		);
 		esc.abort(new Error("Esc"));
 
 		// Ended by the abort alone: before #6980 the launch kept waiting on an authorization that never settled.
-		await vi.waitFor(() => assert.ok(result));
-		assert.equal(result?.isError, true);
-		assert.equal(result && text(result), "Esc");
+		const result = await call;
+		assert.equal(result.isError, true);
+		assert.equal(text(result), "Esc");
 		assert.ok(h.authorizationSignals.every((signal) => signal === esc.signal));
 		assert.deepEqual(h.started, []);
 	},
