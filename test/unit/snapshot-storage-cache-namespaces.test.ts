@@ -468,6 +468,83 @@ describe("snapshot read-through cache keys and per-location namespaces", () => {
 		assert.deepEqual(kept, [otherSha, smallSha].sort());
 	});
 
+	it("reads with its own store when a download it joined fails for another reader", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const payload = new TextEncoder().encode("one location, two credentials");
+		const sha = sha256Bytes(payload);
+		await raw.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+		let enterDenied: () => void = () => {};
+		const deniedEntered = new Promise<void>((resolve) => {
+			enterDenied = resolve;
+		});
+		let releaseDenied: () => void = () => {};
+		const deniedHeld = new Promise<void>((resolve) => {
+			releaseDenied = resolve;
+		});
+		const revoked = forwardingStore(raw, {
+			getToFile: async () => {
+				enterDenied();
+				await deniedHeld;
+				throw accessDenied(raw.url);
+			},
+		});
+		const cacheDir = join(tempDir, "cache");
+		const cachedA = new CachedSnapshotObjectStore(revoked, { cacheDir });
+		const cachedB = new CachedSnapshotObjectStore(forwardingStore(raw), { cacheDir });
+
+		const readA = cachedA.get(dataObjectKey(sha));
+		await deniedEntered;
+		const readB = cachedB.get(dataObjectKey(sha));
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		releaseDenied();
+		await assert.rejects(readA, isStoreError("access-denied"));
+		assert.deepEqual(await readB, payload);
+	});
+
+	it("applies the lower cap when two caches with different caps evict at once", async () => {
+		const cacheDir = join(tempDir, "shared-cache");
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const large = new CachedSnapshotObjectStore(raw, { cacheDir, cacheMaxBytes: 1000 });
+		const small = new CachedSnapshotObjectStore(raw, { cacheDir, cacheMaxBytes: 250 });
+		for (let i = 0; i < 6; i++) {
+			const data = new Uint8Array(100).fill(0x40 + i);
+			const sha = sha256Bytes(data);
+			await large.putIfAbsent(dataObjectKey(sha), data, { sha256: sha, size: data.byteLength });
+		}
+		await Promise.all([large.evictIfNeeded(), small.evictIfNeeded()]);
+		const stats = await small.cacheStats();
+		assert.ok(stats.bytes <= 250, `${stats.bytes} cached bytes remain under a 250-byte cap`);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"checks the cache directories again on every operation, not only the first",
+		async () => {
+			const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+			const cacheDir = join(tempDir, "cache");
+			const cached = new CachedSnapshotObjectStore(raw, { cacheDir });
+			const first = new TextEncoder().encode("first object");
+			const firstSha = sha256Bytes(first);
+			const second = new TextEncoder().encode("second object");
+			const secondSha = sha256Bytes(second);
+			for (const [bytes, sha] of [
+				[first, firstSha],
+				[second, secondSha],
+			] as const) {
+				await raw.putIfAbsent(dataObjectKey(sha), bytes, { sha256: sha, size: bytes.byteLength });
+			}
+			assert.deepEqual(await cached.get(dataObjectKey(firstSha)), first);
+
+			const outside = join(tempDir, "outside");
+			await mkdir(outside, { recursive: true });
+			await rename(join(cacheDir, "stores"), join(tempDir, "old-stores"));
+			await symlink(outside, join(cacheDir, "stores"), "dir");
+
+			assert.deepEqual(await cached.get(dataObjectKey(firstSha)), first);
+			assert.deepEqual(await cached.get(dataObjectKey(secondSha)), second);
+			assert.deepEqual(await listFilesRecursive(outside), []);
+		},
+	);
+
 	it("keeps cacheMaxBytes as the total across every location sharing the cache directory", async () => {
 		const cacheDir = join(tempDir, "shared-cache");
 		const cachedA = new CachedSnapshotObjectStore(new LocalSnapshotObjectStore(join(tempDir, "a")), {

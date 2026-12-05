@@ -108,8 +108,9 @@ class CacheDirectoryState {
 	readonly inFlightFills = new Map<string, { readonly staging: string; readonly done: Promise<FillOutcome> }>();
 	estimatedBytes: number | undefined;
 	bytesAddedSinceScan = 0;
+	/** Bytes ever added in this process; a scan compares it before and after to catch fills it didn't list. */
+	bytesAddedTotal = 0;
 	pendingEviction: Promise<number> | undefined;
-	evictionNeedsRescan = false;
 }
 
 const cacheDirectoryStates = new Map<string, CacheDirectoryState>();
@@ -586,6 +587,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		}
 		shared.estimatedBytes += delta;
 		shared.bytesAddedSinceScan += delta;
+		shared.bytesAddedTotal += delta;
 		const periodicResyncBytes = Math.max(4 * 1024 * 1024, Math.floor(this.cacheMaxBytes * 0.2));
 		if (shared.estimatedBytes > this.cacheMaxBytes || shared.bytesAddedSinceScan >= periodicResyncBytes) {
 			await this.evictIfNeeded();
@@ -594,21 +596,22 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 
 	/**
 	 * Evicts the oldest entries of every storage location under `cacheDir` until the total fits within
-	 * `cacheMaxBytes`, skipping entries a read is using (coalescing concurrent calls in this process).
+	 * `cacheMaxBytes`, skipping entries a read is using. Scans in one process run one at a time; a caller that waited
+	 * for another cache's scan still applies its own cap.
 	 */
 	async evictIfNeeded(): Promise<number> {
 		if (this.cacheMaxBytes <= 0) return 0;
 		const shared = this.shared;
-		while (shared.pendingEviction !== undefined) {
-			// Another cache sharing this directory is evicting, maybe with a higher cap: wait, then apply this cap.
-			shared.evictionNeedsRescan = true;
-			const removed = await shared.pendingEviction;
-			if (shared.estimatedBytes !== undefined && shared.estimatedBytes <= this.cacheMaxBytes) return removed;
+		if (shared.pendingEviction !== undefined) {
+			while (shared.pendingEviction !== undefined) {
+				await shared.pendingEviction.catch(() => 0);
+			}
+			if (shared.estimatedBytes !== undefined && shared.estimatedBytes <= this.cacheMaxBytes) return 0;
 		}
 		const run = (async (): Promise<number> => {
 			let totalRemoved = 0;
-			for (;;) {
-				shared.evictionNeedsRescan = false;
+			for (let pass = 0; pass < 3; pass += 1) {
+				const addedBefore = shared.bytesAddedTotal;
 				const entries = await this.scanCacheEntries(true);
 				let totalBytes = entries.reduce((sum, entry) => sum + entry.size, 0);
 				if (totalBytes > this.cacheMaxBytes) {
@@ -626,11 +629,11 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 						}
 					}
 				}
-				shared.estimatedBytes = Math.max(0, totalBytes);
+				const addedDuringScan = shared.bytesAddedTotal - addedBefore;
+				// Fills that landed after the scan listed their directory aren't in its total: count them, scan again.
+				shared.estimatedBytes = Math.max(0, totalBytes) + addedDuringScan;
 				shared.bytesAddedSinceScan = 0;
-				if (!shared.evictionNeedsRescan || shared.estimatedBytes <= this.cacheMaxBytes) {
-					break;
-				}
+				if (addedDuringScan === 0 || shared.estimatedBytes <= this.cacheMaxBytes) break;
 			}
 			return totalRemoved;
 		})().finally(() => {
