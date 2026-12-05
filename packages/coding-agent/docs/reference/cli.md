@@ -458,28 +458,49 @@ See [Joining a machine to a shared database](/storage#joining-a-machine-to-a-sha
 
 ## Snapshots commands
 
-Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage.
+Session storage keeps conversations and small snapshot pointers. Snapshot storage keeps prepared repository bases, chunked disk-image diffs, manifests, and chain heads. Snapshot data never goes into session storage.
+
+Snapshots are off by default on fresh installs and after upgrading from Atomic 0.10.x. They are effectively on only when requested on and backed by valid `snapshots.storage`; otherwise no snapshot data is written anywhere and the session continues normally with one plain notice.
+
+The following syntax covers every `atomic snapshots` subcommand:
 
 ```bash
-atomic snapshots status [--check] [--json] [--chain <key>]                   # Effective snapshots setting, storage URL, chain, engine/caps provenance, and optional probe
-atomic snapshots on [--storage <url>] [--project]                           # Enable snapshots (requires configured snapshot storage)
-atomic snapshots off [--project]                                            # Disable snapshots
-atomic snapshots storage <url> [--project]                                  # Validate and save snapshots.storage (no secrets allowed)
-atomic snapshots save [--chain <key>] [--new-chain] [--storage <url>] [--credential-file <path>] [--engine <mode>] [--json]
-atomic snapshots restore [--chain <key>] [--into <dir>] [--storage <url>] [--credential-file <path>] [--json]
-atomic snapshots collect [--dry-run] [--grace <seconds>] [--storage <url>] [--json]
+atomic snapshots status [--check] [--json] [--snapshots | --no-snapshots] [--storage URL] [--base-storage URL] [--chain KEY] [--credential-file PATH] [--base-credential-file PATH] [--mount-helper PATH]
+atomic snapshots on [--storage URL] [--project]
+atomic snapshots off [--project]
+atomic snapshots storage URL [--project]
+atomic snapshots base create [--repo URL_OR_PATH] [--ref REF] [--source-image PATH] [--size BYTES] [--env-hash HASH] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--json]
+atomic snapshots base ensure BASE_ID [--verify-base] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--json]
+atomic snapshots base seed FILE_OR_BASE_ID [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--json]
+atomic snapshots base verify [BASE_ID] [--force] [--json]
+atomic snapshots init --base BASE_ID [--chain KEY] [--image PATH] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--json]
+atomic snapshots save [--chain KEY] [--new-chain] [--base BASE_ID] [--image PATH] [--base-image PATH] [--mount-helper PATH] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--engine MODE] [--json]
+atomic snapshots restore [--chain KEY] [--generation N | --snapshot ID] [--force] [--expect JSON_OR_STR] [--mount-helper PATH] [--from-chain SRC --new-chain] [--into DIR] [--image PATH] [--verify-base] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--json]
+atomic snapshots head [--chain KEY] [--storage URL] [--credential-file PATH] [--json]
+atomic snapshots list [--chain KEY] [--storage URL] [--credential-file PATH] [--json]
+atomic snapshots rollback (--generation N | --snapshot ID) [--chain KEY] [--force] [--expect JSON_OR_STR] [--mount-helper PATH] [--into DIR] [--image PATH] [--verify-base] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--json]
+atomic snapshots fork (--from-chain SRC [--generation N | --snapshot ID] | --new-chain) [--chain TARGET] [--from-storage URL] [--from-credential-file PATH] [--mount-helper PATH] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--into DIR] [--image PATH] [--verify-base] [--json]
+atomic snapshots collect [--dry-run] [--grace SECONDS] [--force] [--storage URL] [--json]
 ```
 
-- **`atomic snapshots status [--check] [--json] [--chain <key>]`:** Prints whether snapshots are on or off, which configuration layer chose each value, the configured snapshot storage URL, effective chain, local engine/filesystem probe, cap provenance, last snapshot, and local cache settings. Pass `--check` to write and read back a single fixed `.atomic-probe` object under the prefix (requires only read and write permissions, never `list` or `delete`) and diagnose missing permissions. Exits `1` if snapshots are on without storage or `--check` fails.
-- **`atomic snapshots on [--storage <url>] [--project]`:** Enables snapshots in global settings (or `.atomic/settings.json` with `--project`). Refuses with exit `1` if no snapshot storage URL is configured on any surface.
-- **`atomic snapshots off [--project]`:** Disables snapshots in global or project settings.
-- **`atomic snapshots storage <url> [--project]`:** Validates and saves `snapshots.storage` (`az://`, `abfss://`, `https://<acct>.blob.core.windows.net/...`, `https://<acct>.dfs.core.windows.net/...`, `s3://`, `gs://`, or `file://`). Rejects database URLs and URLs carrying credentials.
-- **`atomic snapshots save [--chain <key>] [--new-chain] [--storage <url>] [--credential-file <path>] [--engine <mode>] [--json]`:** Captures and durably uploads a blockdiff snapshot of the current Git worktree. If no chain is configured, mints a random per-worktree chain id (`wt-<hex>`), stores it in `.git/atomic-snapshot-chain.json`, and prints `saved <snapshotId> on chain <chain> (restore elsewhere with: atomic snapshots restore --chain <chain>)`. If the chain's head is missing from storage (for example after moving to a new storage prefix or clearing storage), save refuses with `chain-conflict` rather than silently resetting; pass `--new-chain` to mint a fresh chain id or start the chain over at generation 1 (never overwrites an existing live head). Exits `0` only after every object, manifest, and fenced chain head are durable; exits `1` on omissions, conflicts, or errors.
-- **`atomic snapshots restore [--chain <key>] [--into <dir>] [--storage <url>] [--credential-file <path>] [--json]`:** Restores the latest snapshot on `<key>` (or `ATOMIC_SNAPSHOTS_CHAIN`, project settings, or the worktree's own `.git/atomic-snapshot-chain.json` marker — even after moving the worktree directory) into the current Git worktree (or `--into <dir>`). Refuses in a fresh clone that has no saved chain yet until you pass `--chain <id>`. Verifies the base commit, base blob SHA-256s, and reconstructed file SHA-256s, and preserves unsaved local edits (`kept`). Exits `0` on `restored`, `current`, `none`, or `kept`, and `1` on `conversation-only` errors or missing config.
-- **`atomic snapshots collect [--dry-run] [--grace <seconds>] [--storage <url>] [--json]`:** Runs mark-and-sweep garbage collection on snapshot storage, deleting unreferenced data objects older than `--grace` seconds (default `3600`) while preserving every object referenced by any manifest or chain head under the prefix.
-- **Per-run flags:** Pass `--snapshots` / `--no-snapshots`, `--snapshots-storage <url>`, `--snapshots-credential-file <path>`, `--snapshots-chain <id>`, or `--snapshots-engine <engine>` on any `atomic` run to override settings without modifying `settings.json`.
+Each subcommand behaves as follows:
 
-See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
+- **`atomic snapshots status`:** Prints requested and effective snapshot state (for example, `Requested: on (global settings) · Storage: not configured · Snapshots: off, nothing is being saved`, or `Storage: invalid (...)` for a bad URL), configuration layer provenance, `snapshots.storage` and optional `snapshots.baseStorage`, effective chain, image format, local engine and filesystem probe, size limits (`imageSizeBytes`, `maxDiffBytes`), compression, turn-end capture support, behind-head warnings, removed pre-0.11 setting notices, last snapshot, and cache settings (`--json` reports `requested` and effective `enabled`, plus `configError` when misconfigured). Pass `--check` to write and read back one fixed `.atomic-probe` object under the prefix (requires only read and write permissions, never `list` or `delete`). `status` exits `0` when reporting an unconfigured state; `status --check` exits `1` if storage is missing, invalid, or the probe fails.
+- **`atomic snapshots on [--storage URL] [--project]`:** Requests snapshots on in global settings (or `.atomic/settings.json` with `--project`). Refuses with exit `1` if no snapshot storage URL is configured on any surface.
+- **`atomic snapshots off [--project]`:** Turns snapshots off in global or project settings.
+- **`atomic snapshots storage URL [--project]`:** Validates and saves `snapshots.storage` (`az://`, `abfss://`, `https://ACCOUNT.blob.core.windows.net/...`, `https://ACCOUNT.dfs.core.windows.net/...`, `s3://`, `gs://`, or `file://`). Rejects database URLs and URLs carrying credentials.
+- **`atomic snapshots base create|ensure|seed|verify`:** Manages prepared repository base images. `create` builds (or packages `--source-image`) a content-addressed sparse base image and uploads it as a compact no-base `.bdiff` under `bases/BASE_ID.json`; repeating on identical image bytes reuses and validates the existing record (re-uploading the base object if missing). `ensure` downloads and caches `BASE_ID` read-only (`0444`) into `snapshots.baseCacheDir` scoped per store URL (pass `--verify-base` to rehash). `seed` packages a local image file or ensures an existing `BASE_ID`. `verify [--force]` re-verifies cached base images on disk for host idle jobs (pass `--force` to ignore the 24-hour interval) and evicts any corrupt cache entry.
+- **`atomic snapshots init --base BASE_ID`:** Reflink-clones a verified prepared base into `snapshots.imageDir`, mounts it at the current directory, and writes the local chain marker at generation `0`.
+- **`atomic snapshots save`:** Quiesces the workspace disk image, computes an 8 MiB chunked `.bdiff` against its prepared base, uploads durably, and advances the fenced chain head (`G` to `G + 1`). If no chain is configured, mints a random per-worktree chain ID (`wt-HEX`) stored under `snapshots.imageDir` and prints the restore command. If the head is missing from storage, refuses with `chain-conflict` (`head-missing`) until you pass `--new-chain` (never overwrites an existing live head). Exits `0` only after objects, manifest, and head are durable.
+- **`atomic snapshots restore`:** Verifies OS and format compatibility (`os-mismatch` refuses cross-OS restores before touching mounts), ensures the cached base, reassembles chunks, applies onto a writable (`0600`) image, and mounts. Claim-free on the latest head; pass `--generation N` or `--snapshot ID` to restore an earlier generation (mounts first, then publishes `head + 1`). Refuses to overwrite an existing local image that has unsaved edits or belongs to an unowned target unless you pass `--force` (otherwise suggests `atomic snapshots fork --new-chain` or `--force`). Pass `--from-chain SRC --new-chain` to fork on restore.
+- **`atomic snapshots head`:** Checks whether the local worktree matches the store head and prints head metadata (including opaque `attestation`) without uploading. Exits `0` when saved and `1` when unsaved or on error.
+- **`atomic snapshots list`:** Prints every retained generation on the chain alongside its snapshot ID, timestamp, stored diff size, and base ID.
+- **`atomic snapshots rollback (--generation N | --snapshot ID)`:** Restores an earlier generation and publishes it as new head `head + 1` after mount succeeds without deleting prior generations. Requires `--force` to overwrite an existing local image with unsaved edits.
+- **`atomic snapshots fork (--from-chain SRC | --new-chain)`:** Creates generation 1 of a target chain from a stored generation (copying base and chunks first, supporting cross-prefix forks with `--from-storage` and `--from-credential-file`) or from this worktree's current local image (`--new-chain`). Refuses if the target chain already has a live head.
+- **`atomic snapshots collect [--dry-run] [--grace SECONDS] [--force]`:** Runs two-pass mark-and-sweep garbage collection on snapshot storage. Keeps every object referenced by live chain heads, retained generation histories, and published `bases/` metadata records; prunes superseded version-3 manifests past the grace window (when their chain's live head is newer) and unreferenced data objects older than `--grace` seconds on the storage service's clock (default `3600`). Values under `1800` seconds (half the default) require `--force` (safe only when no machine is actively saving; `--dry-run` doesn't require `--force`). Concurrent collection while machines are actively saving is safe on Azure Blob, Azurite, and `file://`; on Amazon S3 and S3-compatible stores (such as MinIO), run `collect` only when no machine is actively saving until server-side conditional-delete support is confirmed for your store.
+- **Per-run session flags:** Pass `--snapshots` or `--no-snapshots`, `--snapshots-storage URL`, `--snapshots-base-storage URL`, `--snapshots-credential-file PATH`, `--snapshots-base-credential-file PATH`, `--snapshots-chain ID`, or `--snapshots-engine {auto|metadata-only|content}` on any `atomic` run to override settings without editing `settings.json`. Set `ATOMIC_SETTINGS_SOURCES=env,flags` on hosts to ignore project and global `settings.json` files completely.
+
+See [Save and restore worktree snapshots](/worktree-snapshots), [Store snapshots in the cloud](/worktree-snapshots/cloud-storage), and [Worktree snapshots reference](/worktree-snapshots/reference).
 
 ## Blueprint commands
 
@@ -494,10 +515,10 @@ Each entry includes a key, restore prefix, and paths. `--format github-output` (
 ## Blockdiff commands {#blockdiff}
 
 ```bash
-atomic blockdiff create <bdiff_output> <target_file> [--base <base_file>] [--engine auto|metadata-only|content] [--verify] [--json]
-atomic blockdiff apply <bdiff_input> <target_file> [--base <base_file> | --no-base] [--expected-base-sha256 <hex>] [--verify] [--json]
-atomic blockdiff view <input_file> [offset] [--json]
-atomic blockdiff probe [dir] [--json]
+atomic blockdiff create BDIFF_OUTPUT TARGET_FILE [--base BASE_FILE] [--engine auto|metadata-only|content] [--verify] [--verbose] [--json]
+atomic blockdiff apply BDIFF_INPUT TARGET_FILE [--base BASE_FILE | --no-base] [--expected-base-sha256 HEX] [--verify] [--json]
+atomic blockdiff view INPUT_FILE [OFFSET] [--json]
+atomic blockdiff probe [DIR] [--json]
 ```
 
 `atomic blockdiff` creates, applies, and inspects `.bdiff` files—a compact binary format that stores only the 4 KiB blocks where a file differs from a base file (or only the non-zero blocks of a sparse file when `--base` is omitted). Hosts that sleep and wake virtual machines can use `atomic blockdiff` directly to snapshot and restore VM disk images without copying unchanged blocks.
@@ -562,7 +583,7 @@ atomic blockdiff view vm1.img   # Linux only (FIEMAP extents)
 
 See [Environment variables](/environment-variables) for the complete registry, exact boolean parsing rules, legacy `PI_*` aliases, color controls, and diagnostic knobs. Key CLI variables:
 
-- **Config & storage:** `ATOMIC_CODING_AGENT_DIR`, `ATOMIC_CODING_AGENT_SESSION_DIR`, `ATOMIC_STORAGE`, `ATOMIC_SESSIONS_STORAGE`, `ATOMIC_PACKAGE_DIR`.
+- **Config and storage:** `ATOMIC_CODING_AGENT_DIR`, `ATOMIC_CODING_AGENT_SESSION_DIR`, `ATOMIC_STORAGE`, `ATOMIC_SESSIONS_STORAGE`, `ATOMIC_SETTINGS_SOURCES`, `ATOMIC_SNAPSHOTS`, `ATOMIC_SNAPSHOTS_STORAGE`, `ATOMIC_SNAPSHOTS_BASE_STORAGE`, `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE`, `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE`, `ATOMIC_SNAPSHOTS_CHAIN`, `ATOMIC_SNAPSHOTS_ENGINE`, `ATOMIC_SNAPSHOTS_MOUNT_HELPER`, `ATOMIC_PACKAGE_DIR`.
 - **Network & updates:** `ATOMIC_OFFLINE`, `ATOMIC_SKIP_VERSION_CHECK`, `ATOMIC_SELF_UPDATE_COMMAND` ([Custom update command](#custom-update-command)), `ATOMIC_TELEMETRY`, `ATOMIC_CACHE_RETENTION` ([Prompt-cache retention](/environment-variables#prompt-cache-retention)).
 - **Interactive & shell:** `NO_COLOR`, `FORCE_COLOR`, `ATOMIC_REDUCED_MOTION`, `ATOMIC_DEBUG`, `ATOMIC_NO_PTY`, `ATOMIC_STDIN_TIMEOUT_MS`, `VISUAL` / `EDITOR`, `AI_AGENT` (set to `atomic` on Atomic and its child processes).
 

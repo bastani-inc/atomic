@@ -1,120 +1,244 @@
 ---
 title: "Worktree snapshots reference"
 sidebarTitle: "Reference"
-description: "SDK functions, AgentSession handle, RPC commands and events, SnapshotError codes, manifest v2 layout, and garbage collection."
+description: "SDK functions, mount-helper protocol, AgentSession handle, RPC commands and events, SnapshotError codes, Manifest v3 layout, and garbage collection."
 ---
 
-This reference documents Atomic's blockdiff worktree snapshot APIs across the SDK (`@bastani/atomic`), `AgentSession`, RPC mode, and storage layout. For a plain-language introduction, see [Save and restore worktree snapshots](/worktree-snapshots).
+Use this reference if you integrate Atomic's disk-image worktree snapshots from the TypeScript SDK (`@bastani/atomic`), drive a session over RPC, or operate a host with a privileged mount helper. For a plain-language introduction and day-to-day CLI workflows, see [Save and restore worktree snapshots](/worktree-snapshots). For cloud storage setup and credentials, see [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
+
+## Effective-on gate and provenance
+
+Across the SDK, RPC, CLI, environment variables, and `settings.json`, worktree snapshots follow one rule: snapshots are effectively on (`enabled: true` in status and `get_state.snapshots`) only when requested on (`requested: true`) and backed by valid, configured snapshot storage (`snapshots.storage`). Otherwise `enabled` is `false`, Atomic writes no snapshot data anywhere, reports one plain notice naming the fix for the active surface (with `configError: { code, message }`), and continues the session normally.
+
+Every provenance field (`source`, `storageSource`, `baseStorageSource`, `chainSource`, `engineSource`, `imageSizeBytesSource`, `maxDiffBytesSource`, `chunkSizeBytesSource`, `compressionSource`, `keepGenerationsSource`, `baseCacheDirSource`, `imageDirSource`, `mountHelperSource`) uses one lowercase enum: `"rpc"`, `"sdk"`, `"cli"`, `"env"`, `"project"`, `"global"`, or `"default"`.
+
+## CLI, SDK, and RPC surface mapping
+
+Every worktree snapshot operation is exposed consistently across the CLI, TypeScript SDK, and RPC mode. The following table maps equivalent commands across surfaces:
+
+| Operation | CLI (`atomic snapshots ...`) | TypeScript SDK (`@bastani/atomic`) | RPC command |
+| --- | --- | --- | --- |
+| Turn on/off or update config | `on`, `off`, `storage` | `createAgentSession({ snapshots })` | `set_snapshots` |
+| Inspect requested and effective status | `status [--check]` | `snapshotStatus` / `session.snapshots.status()` | `get_state` (`data.snapshots`) |
+| Inspect local alignment and head metadata | `head` | `snapshotHead` / `session.snapshots.head()` | `get_state` (`data.snapshots.last`) |
+| Prepare, cache, or verify a base image | `base create\|ensure\|seed\|verify [--force]` | `prepareSnapshotBase`, `ensureSnapshotBase`, `verifyLocalBaseCache` | None (host or CLI) |
+| Initialize a worktree from a base | `init --base BASE_ID` | `initSnapshotWorktree` | None (host or CLI) |
+| Save a quiesced snapshot | `save` | `saveSnapshot` / `session.snapshots.save()` | `save_snapshot` |
+| Restore latest or a specific generation | `restore [--generation N] [--force]` | `restoreSnapshot` | None (handled on open/resume or CLI) |
+| List retained generations | `list` | `listSnapshotGenerations` | `list_snapshots` |
+| Roll back to an earlier generation | `rollback --generation N [--force]` | `rollbackSnapshot` | `rollback_snapshot` |
+| Fork a stored generation or local edits | `fork (--from-chain SRC \| --new-chain)` | `forkSnapshot` | `fork_snapshot` |
+| Collect unreferenced storage objects | `collect [--dry-run] [--grace SECONDS] [--force]` | `collectSnapshotStoreGarbage` | None (operator CLI or SDK) |
 
 ## Standalone SDK functions
 
-Hosts that manage worktrees outside or before creating an `AgentSession` (for example, restoring a worktree on VM wake before opening the first turn, or saving after disposing the session) can call these standalone functions exported from `@bastani/atomic`:
+Hosts that manage worktree disk images outside or before creating an `AgentSession` (for example, preparing repository bases, waking a worktree before opening the first turn, or saving after closing a session) import the following functions from `@bastani/atomic`:
 
-```ts
+```typescript
 import {
+  prepareSnapshotBase,
+  ensureSnapshotBase,
+  initSnapshotWorktree,
   saveSnapshot,
   restoreSnapshot,
-  snapshotState,
+  rollbackSnapshot,
+  forkSnapshot,
+  listSnapshotGenerations,
+  snapshotHead,
   snapshotStatus,
   SnapshotError,
 } from "@bastani/atomic";
 
-// Save the worktree durably and advance the fenced chain head
+const snapshots = {
+  enabled: true,
+  storage: "az://ACCOUNT_NAME/snapshots/workspace-42",
+  credentialFile: "/run/secrets/snapshot-sas.json",
+  baseStorage: "az://ACCOUNT_NAME/snapshots/_bases",
+  baseCredentialFile: "/run/secrets/base-sas.json",
+  mountHelper: "/run/atomic/mount-helper.sock",
+};
+
+// Prepare a content-addressed repository base image once per repo/OS
+const { base } = await prepareSnapshotBase({
+  repoUrl: "https://github.com/org/repo.git",
+  ref: "main",
+  snapshots,
+});
+
+// Clone and mount the base into a worktree directory
+await initSnapshotWorktree({
+  cwd: "/work/repo",
+  baseId: base.baseId,
+  chain: "workspace-42",
+  snapshots,
+});
+
+// Save a quiesced, chunked .bdiff snapshot and advance the chain head
 const saved = await saveSnapshot({
   cwd: "/work/repo",
   chain: "workspace-42",
   reason: "release",
-  snapshots: {
-    enabled: true,
-    storage: "az://myaccount/snapshots/workspace-42",
-    credentialFile: "/run/secrets/snapshot-sas.json",
-  },
+  snapshots,
 });
 
-// Check whether the worktree matches the chain head without uploading anything
-const state = await snapshotState({ cwd: "/work/repo", chain: "workspace-42" });
-
-// Restore in place on a fresh machine with progress updates
+// Restore on a fresh machine with progress updates
 const restored = await restoreSnapshot({
   cwd: "/work/repo",
   chain: "workspace-42",
-  onProgress: ({ bytesDone, bytesTotal, filesDone, filesTotal }) => {
-    console.log(`${filesDone}/${filesTotal} files (${bytesDone}/${bytesTotal} bytes)`);
+  expect: { digest: "SIGNED_DIGEST" },
+  snapshots,
+  onProgress: ({ phase, bytesDone, bytesTotal }) => {
+    console.log(`${phase}: ${bytesDone}/${bytesTotal} bytes`);
   },
 });
 
-// Inspect effective settings, provenance, active engine, and last saved generation
-const status = await snapshotStatus({ cwd: "/work/repo" });
+// List generations, roll back to generation 1, or fork to a new chain
+const history = await listSnapshotGenerations({ chain: "workspace-42", snapshots });
+await rollbackSnapshot({ cwd: "/work/repo", chain: "workspace-42", to: 1, snapshots });
+await forkSnapshot({
+  fromChain: "workspace-42",
+  generation: 1,
+  chain: "workspace-42-experiment",
+  snapshots,
+});
+
+// Inspect effective settings, provenance, and head alignment
+const status = await snapshotStatus({ cwd: "/work/repo", snapshots });
+const head = await snapshotHead({ cwd: "/work/repo", chain: "workspace-42", snapshots });
 ```
 
-### Options and portability notes
+Replace `ACCOUNT_NAME` with your storage account name and `SIGNED_DIGEST` with your host's expected digest payload (when using a mount helper).
 
-- **Chain identity (`chain`).** Explicit host or user configuration (`rpc > sdk > cli > env (ATOMIC_SNAPSHOTS_CHAIN) > project > global`) always wins over defaults and local markers. When unset:
-  - Inside an `AgentSession`, the session defaults to its `sessionId` (`chainSource: "default"`).
-  - For standalone `saveSnapshot` / `atomic snapshots save`, Atomic reuses the chain id stored in `<gitDir>/atomic-snapshot-chain.json` (surviving moves of the worktree directory) or mints a new random `wt-<hex>` id on the first save, and `snapshotStatus` / `atomic snapshots status` prints it.
-  - For standalone `restoreSnapshot` / `snapshotState` / `atomic snapshots restore` in a fresh clone that has no marker and no explicit chain, Atomic refuses with `code: "no-chain"` naming `--chain <id>` and telling you to read it from `atomic snapshots status` or the `save` output in the source worktree. Avoid setting `snapshots.chain` globally because it causes unrelated repositories on the machine to share one chain.
-- **Reports, not throws.** `saveSnapshot`, `restoreSnapshot`, and `snapshotState` all return structured reports rather than throwing on `snapshots-off`, missing storage, missing chain, or storage errors (for example, `snapshotState` returns `{ saved: false, ..., error }` with `error.code === "snapshots-off"`).
-- **Partial saves for size-cap omissions.** If one or more files exceed `snapshots.maxFileBytes` (`reason: "over-file-cap"`) or push total snapshot bytes past `snapshots.maxSnapshotBytes` (`reason: "over-snapshot-cap"`), Atomic still saves everything else, advances the chain head, and returns `{ saved: true, partial: true, omitted: [{ reason, path, bytes, message }], ... }`. Each `message` names the cap, which settings layer set it, and how to raise it or exclude the path via `snapshots.exclude`. `restoreSnapshot`, `snapshotState`, `snapshotStatus`, `snapshot_saved`, and `atomic snapshots status` all surface the same `omitted` list. Real failures (unreadable files, dirty submodules, `changed-during-save`, credentials, conflicts, I/O) still return `{ saved: false, error, ... }` without advancing the chain head.
-- **Upgraded 0.10.31 sessions (`hadLegacySnapshots`).** `RestoreSnapshotOptions` accepts `hadLegacySnapshots?: boolean` (and optional `legacySnapshotsAlreadyRemoved?: boolean`). Pass `hadLegacySnapshots: true` on standalone wakes when the host knows the session contained pre-0.11.0 git-format snapshot entries (for example via `isLegacySnapshotEntry(entry)`), so an empty v2 chain reports `{ status: "conversation-only", why: "older-format", ... }` instead of `{ status: "none" }`. `createAgentSession` detects both unswept legacy entries and already-removed tombstones and passes accurate flags automatically.
-- **Lowercase provenance.** All `source`, `storageSource`, `chainSource`, `engineSource`, `maxFileBytesSource`, and `maxSnapshotBytesSource` fields across `snapshotStatus`, `session.snapshots.status()`, RPC `get_state.snapshots`, and `atomic snapshots status --json` use one lowercase layer enum: `"rpc" | "sdk" | "cli" | "env" | "project" | "global" | "default"`.
+The following table summarizes each standalone snapshot function exported from `@bastani/atomic`:
+
+| Function | Description | Return / error behavior |
+| --- | --- | --- |
+| `prepareSnapshotBase(options)` | Creates (or packages `sourceImagePath`), compresses as a compact no-base `.bdiff`, uploads, and caches a prepared repository base image. Repeating on identical image bytes reuses and validates the existing `bases/BASE_ID.json` record. | Returns `{ base, localBasePath }`. Throws `SnapshotError` on storage, privilege, or corrupt-record errors. |
+| `ensureSnapshotBase(options)` | Ensures `baseId` is present in `baseCacheDir` (checking the read-only `0444` file and full stat stamp; pass `verifyBase: true` to rehash). Cold wakes check the downloaded compact object byte-for-byte without hashing all sparse zeros. | Returns `{ base, localBasePath, cacheHit }`. Throws `SnapshotError` if the base is missing or corrupt. |
+| `verifyLocalBaseCache(baseCacheDir, { force? })` | Re-verifies cached base images on disk (skipping entries verified within 24 hours unless `force: true`) and evicts any corrupt entry. Useful for host idle jobs where short-lived CLI processes don't run background timers. | Returns `{ checked, valid, evicted }`. |
+| `initSnapshotWorktree(options)` | Reflink-clones a verified prepared base into `imageDir`, mounts it at `cwd`, and writes the local chain marker at generation `0`. | Returns `{ chain, base, imagePath, mountPoint, usedReflink }`. Throws `SnapshotError` on failure. |
+| `saveSnapshot(options)` | Quiesces the workspace image, diffs against its prepared base into 8 MiB aligned chunks, re-stamps reused objects, and advances the fenced chain head (`G` to `G + 1`). | Returns `SnapshotSaveReport` (`saved: true` or `{ saved: false, error }`) instead of throwing on configuration, conflict, or storage errors. |
+| `restoreSnapshot(options)` | Verifies OS and format match, ensures the cached base, reassembles chunks, applies onto a writable (`0600`) image, and mounts. Claim-free on the latest head; pass `generation` or `snapshotId` to roll back (mounts first, then publishes `head + 1`). Pass `force: true` to overwrite an existing local image with unsaved edits. | Returns `SnapshotRestoreReport` (`restored`, `current`, `none`, or `conversation-only` with `why`: `"snapshots-off"`, `"older-format"`, `"no-storage"`, `"os-mismatch"`, `"kept"`, or `"error"`). |
+| `rollbackSnapshot(options)` | Convenience wrapper for `restoreSnapshot` targeting a specific generation number or snapshot ID (`to: number \| string`), with optional `force: true`. | Returns `SnapshotRestoreReport`. |
+| `forkSnapshot(options)` | Creates generation 1 of a target chain either from a stored generation (`fromChain`, optional `fromSnapshots` for cross-prefix forks, copying base and chunks before publishing) or from this worktree's current local image (`newChain: true`). Refuses if the target chain already has a live head. | Returns `ForkSnapshotReport`. Throws `SnapshotError` (`chain-conflict` if target exists) on failure. |
+| `listSnapshotGenerations(options)` | Reads the chain head and its manifest generation history without modifying storage. | Returns `{ chain, head?, generations }`. |
+| `snapshotHead(options)` | Checks whether the local worktree matches the store head and returns head metadata (including opaque `attestation`) without uploading. | Returns `SnapshotHeadReport` (never throws on `snapshots-off` or missing storage). |
+| `snapshotStatus(options)` | Resolves requested (`requested`) and effective (`enabled`) snapshot state, storage URLs, engine/filesystem probe, size limits, compression, turn-end support, behind-head warning, removed pre-0.11 setting notices, and last snapshot. | Returns `SnapshotStatusReport`. |
+
+### SDK options and behaviors
+
+- **Configuration (`SnapshotSdkOptions`):** Accepts `enabled`, `storage`, `baseStorage`, `engine`, `chain`, `imageSizeBytes`, `maxDiffBytes`, `chunkSizeBytes`, `compression`, `keepGenerations`, `baseCacheDir`, `imageDir`, `mountHelper`, `cacheDir`, `cacheMaxBytes`, `credentialFile`, `credential`, `baseCredentialFile`, `baseCredential`, and `mountController`.
+- **Chain identity (`chain`):** Explicit configuration (`rpc > sdk > cli > env > project > global`) wins over defaults and markers. Inside an `AgentSession`, the default chain is `sessionId`. For standalone `saveSnapshot`, Atomic reuses the chain in `IMAGE_DIR/WORKTREE_ID/chain.json` or mints a random `wt-HEX` ID on the first save. Standalone `restoreSnapshot` or `snapshotHead` in an uninitialized directory with no chain returns `no-chain`.
+- **Save report (`SnapshotSaveReport`):** Includes `fallbackReason` when capture falls back from a faster engine (for example, `metadata-only` to `content`) so engine downgrades are never silent.
+- **Dirty-image protection (`force`):** Restoring over an existing local image with unsaved edits or an unowned target refuses by default (automatic session open keeps local edits with `why: "kept"`; explicit restore refuses and suggests `atomic snapshots fork --new-chain` or `--force`). Pass `force: true` on `restoreSnapshot` or `rollbackSnapshot` to discard unsaved local edits.
+- **Target verification (`verifyTarget`):** Pass `verifyTarget: true` on `saveSnapshot` to record the quiesced image's full SHA-256 (`diff.targetRawSha256`) in Manifest v3 so restores detect silent corruption loudly.
+- **Upgraded 0.10.x sessions (`hadLegacySnapshots`):** `RestoreSnapshotOptions` accepts `hadLegacySnapshots?: boolean` and `legacySnapshotsAlreadyRemoved?: boolean`. Pass `hadLegacySnapshots: true` on standalone wakes when the session contains pre-0.11 `worktree_snapshot` entries (detected with `isLegacySnapshotEntry(entry)`), so an empty chain reports `{ status: "conversation-only", why: "older-format" }` instead of `{ status: "none" }`. `createAgentSession` passes these flags automatically.
+
+## Mount controller and mount-helper protocol
+
+By default, Atomic uses its built-in OS mount controller (Linux `mount` and `fsfreeze`, Windows `diskpart` and `Mount-DiskImage`, macOS `hdiutil`). Hosts running Atomic unprivileged can supply either an in-process SDK `SnapshotMountController` or an out-of-process privileged service through `snapshots.mountHelper` (`ATOMIC_SNAPSHOTS_MOUNT_HELPER` or `--mount-helper PATH`).
+
+### In-process `SnapshotMountController`
+
+Implement `SnapshotMountController` to override OS image creation, mounting, and quiescing:
+
+- `mount({ imagePath, mountPoint, format, expect?, signal? })`: Attaches and mounts the disk image. Forward opaque `expect` to verify host-signed digests before attach.
+- `unmount({ imagePath, mountPoint, format, signal? })`: Detaches and unmounts the disk image. On release saves with a checkpoint controller, Atomic detaches only after publication succeeds so failed uploads leave the live image intact for retry.
+- `checkpoint?({ imagePath, mountPoint, format, chain, generation, baseId, signal? })`: Atomically freezes, clones `imagePath` to a read-only copy, thaws immediately, and returns `{ fd?, clonePath?, handle?, attestation? }`. Atomic diffs from `fd` (Unix) or `clonePath` (Windows) without holding a freeze across diffing or network uploads, and records opaque `attestation` verbatim in Manifest v3.
+- `release?({ fd?, handle?, signal? })`: Cleans up the checkpoint clone after diffing finishes.
+- `freeze?`, `thaw?`, `createImage?`, `isMounted?`: Optional fallback hooks when `checkpoint` isn't implemented.
+
+### Out-of-process `snapshots.mountHelper`
+
+When `snapshots.mountHelper` is set to a Unix domain socket path (Linux and macOS) or Windows named pipe path, Atomic sends one newline-delimited JSON request per connection and reads one JSON response (plus an optional `SCM_RIGHTS` read-only file descriptor with `MSG_CMSG_CLOEXEC` on Unix):
+
+The following table lists the JSON-line requests and responses for `snapshots.mountHelper`:
+
+| Request `op` | Request fields | Response fields |
+| --- | --- | --- |
+| `attach` | `imagePath`, `mountPoint`, `format`, `expect?` | `{ "ok": true }` |
+| `detach` | `imagePath`, `mountPoint` | `{ "ok": true }` |
+| `checkpoint` | `imagePath`, `mountPoint`, `format`, `chain`, `generation`, `baseId` | `{ "ok": true, "handle"?, "attestation"?, "clonePath"? }` (and an `SCM_RIGHTS` read-only `fd` on Unix) |
+| `release` | `handle?` | `{ "ok": true }` |
+
+Error responses return `{ "ok": false, "code": ERROR_CODE, "message": MESSAGE }`. Atomic maps helper error codes `privileges`, `permission-denied`, and `access-denied` to `privileges`; `digest-mismatch`, `corrupt`, and `dirty-log` to `corrupt`; `not-mounted` to `not-mounted`; `image-too-large` and `enospc` to `image-too-large`; and `checkpoint-timeout`, `busy`, and `attached` to `busy` (retryable).
 
 ## `AgentSession` integration
 
-- `createAgentSession({ snapshots, ... })` accepts `SnapshotSdkOptions` (including an in-memory `credential` object or async `() => Promise<SnapshotCredential>` rotation callback) and returns `{ session, ..., snapshotRestore }`.
-- `session.snapshots.save({ reason?, stopBackgroundWork?, signal? })` refuses with `busy` if a turn is currently streaming, optionally stops background subagents and shells first (`stopBackgroundWork: true`), uploads durably, appends a tiny `custom` `"atomic.snapshot"` pointer to the session, and emits `snapshot_saved` or `snapshot_save_failed`.
-- `session.snapshots.status()` and `session.snapshots.state({ signal? })` inspect the live session's snapshot config and state.
-- `session.close({ snapshots: "save" | "skip", signal? })` stops background work, saves a final `"release"` snapshot when `snapshots: "save"`, and disposes the session.
+The following methods and options integrate snapshots into a live `AgentSession`:
+
+- **`createAgentSession({ snapshots, ... })`:** Accepts `SnapshotSdkOptions` (including `credential` / `baseCredential` callbacks and `mountController`) and returns `{ session, ..., snapshotRestore }`. Missing or invalid snapshot storage never rejects `createAgentSession`; it reports a `conversation-only` restore outcome and emits one plain notice so the session stays usable.
+- **`session.snapshots.save({ reason?, stopBackgroundWork?, newChain?, signal? })`:** Refuses with `busy` while a turn is streaming, optionally stops background subagents and shells first (`stopBackgroundWork: true`), uploads durably, appends a small `custom` `"atomic.snapshot"` pointer to the session, and emits `snapshot_saved` or `snapshot_save_failed`.
+- **`session.snapshots.status()` and `session.snapshots.head({ signal? })`:** Inspect requested (`requested`) and effective (`enabled`) snapshot settings and head alignment for the live session.
+- **`session.close({ snapshots: "save" | "skip", signal? })`:** Stops background work, saves a final `"release"` snapshot when `snapshots: "save"`, and disposes the session.
+- **Automatic turn-end capture:** Runs after file-writing turns only on platforms or controllers that support non-disruptive quiescing (Linux `checkpoint` or `freeze`). On Windows and macOS, turn-end capture is skipped automatically because quiescing requires dismounting; snapshots save on release, close, or explicit `save`.
 
 ## RPC commands and events
 
-| Command / Event | Shape | Behavior |
+The following table lists every snapshot command and streamed event in RPC mode:
+
+| Command or event | Wire shape | Behavior |
 | --- | --- | --- |
-| `set_snapshots` | `{ type: "set_snapshots", enabled?, storage?, chain?, credential?, scope?, persist? }` | Updates session-scoped (or persisted with `persist: true`) snapshot config and rotates host credentials without writing secrets to disk. |
-| `save_snapshot` | `{ type: "save_snapshot", reason?: "manual" \| "release", stopBackgroundWork?: boolean, newChain?: boolean }` | Runs `session.snapshots.save(...)` and answers only after every object, manifest, and chain head are durable. Pass `newChain: true` to start a fresh chain if the head is missing from a new or cleared store. |
-| `get_state` | `state.snapshots` | Reports `enabled`, `source`, `storage`, `storageType`, `storageSource`, `chain`, `chainSource`, `engine`, credential summary (`{ type, expiresAt, source }` — never the secret), `last` snapshot info, and `configError` when misconfigured. |
-| `snapshot_saved` | `{ type: "snapshot_saved", reason, report }` | Emitted after every durable save (automatic turn-end, manual, or release). |
-| `snapshot_save_failed` | `{ type: "snapshot_save_failed", reason, report }` | Emitted when a save is omitted, busy, conflicted, or fails (`report.error` serializes `{ name, code, message, retryable, conflict? }`). |
-| `snapshot_restored` | `{ type: "snapshot_restored", report }` | Emitted when a session wake finishes. |
-| `snapshot_restore_progress` | `{ type: "snapshot_restore_progress", bytesDone, bytesTotal, filesDone, filesTotal }` | Emitted at least every 5 seconds while restore downloads and applies files. |
+| `set_snapshots` | `{ "type": "set_snapshots", "enabled"?, "storage"?, "chain"?, "credential"?, "scope"?, "persist"? }` | Updates session-scoped snapshot configuration (default `persist: false`, reporting `source: "rpc"`) or persists to `settings.json` when `persist: true`. Rotates in-memory host credentials without writing secrets to disk. |
+| `save_snapshot` | `{ "type": "save_snapshot", "reason"?: "manual" \| "release", "stopBackgroundWork"?, "newChain"? }` | Runs `session.snapshots.save(...)` and responds only after objects, manifest, and chain head are durable. |
+| `list_snapshots` | `{ "type": "list_snapshots", "chain"? }` | Returns `{ chain, head?, generations }` for the active or named chain. |
+| `rollback_snapshot` | `{ "type": "rollback_snapshot", "to": NUMBER_OR_ID, "chain"? }` | Rolls back the active or named chain to generation `to`, mounting before publishing `head + 1`. |
+| `fork_snapshot` | `{ "type": "fork_snapshot", "fromChain"?, "newChain"?, "generation"?, "snapshotId"?, "chain"? }` | Forks a stored generation or the current local worktree into generation 1 of a target chain. |
+| `get_state` | `data.snapshots` | Reports `requested`, `enabled` (effective: `true` only when requested on and backed by valid storage), `source`, `storage`, `storageType`, `storageSource`, `chain`, `chainSource`, `engine`, non-secret `credential` summary, `last` snapshot info, and `configError` when misconfigured. |
+| `snapshot_saved` | `{ "type": "snapshot_saved", "reason", "report" }` | Emitted after every durable save (automatic turn-end, manual, or release). |
+| `snapshot_save_failed` | `{ "type": "snapshot_save_failed", "reason", "report" }` | Emitted when a save fails, conflicts, or is rejected as `busy` (`report.error` serializes `{ name, code, message, retryable, conflict?, headGeneration?, expectedGeneration?, headUpdatedAt? }`). |
+| `snapshot_restored` | `{ "type": "snapshot_restored", "report" }` | Emitted once per session after the mode binds, carrying the session open report (`restored`, `current`, `none`, or `conversation-only` with `why` and `message`). For restore progress updates in the SDK, pass `onProgress` to `restoreSnapshot`. |
 
-## `SnapshotError` codes
+## `SnapshotError` codes {#errors}
 
-Every snapshot failure throws or reports a `SnapshotError` with a stable `code`, plain `message`, and `retryable` boolean:
+Every snapshot failure throws or returns a `SnapshotError` with a stable `code`, plain `message`, and `retryable` boolean. The following table lists every `SnapshotError` code:
 
 | `code` | `retryable` | Meaning |
 | --- | --- | --- |
-| `snapshots-off` | `false` | Save was requested while snapshots are turned off. |
-| `no-storage` | `false` | Snapshots are enabled, but `snapshots.storage` is not set on any layer. |
-| `bad-storage-url` | `false` | `snapshots.storage` URL failed to parse or contained an embedded credential. |
-| `credential-in-config` | `false` | A credential or credential-file key was placed in `settings.json`. |
-| `invalid-setting` | `false` | A `snapshots.*` setting had an invalid type or value. |
-| `credentials-missing` | `false` | Configured credential file does not exist (access withdrawn) or default cloud chain found no identity. |
-| `credentials-invalid` | `false` | Credential file is empty, malformed JSON, unknown type, or mismatched with storage URL. |
-| `credentials-expired` | `true` | Host credential remained expired after one re-read and retry. |
-| `access-denied` | `false` | Storage rejected the operation with 403 outside expiry (names operation and prefix). |
+| `snapshots-off` | `false` | A save was requested while snapshots are off. |
+| `no-storage` | `false` | Snapshots are requested on, but `snapshots.storage` is unset on every layer. |
+| `bad-storage-url` | `false` | `snapshots.storage` or `snapshots.baseStorage` failed to parse or uses an unsupported scheme (such as `postgres://` or `sqlite://`). |
+| `credential-in-config` | `false` | A credential, SAS query string, or credential file key was placed in `settings.json` or a storage URL. |
+| `invalid-setting` | `false` | A `snapshots.*` setting, environment variable, `ATOMIC_SETTINGS_SOURCES` token, encryption key, or runtime option has an invalid value. |
+| `credentials-missing` | `false` | The configured credential file doesn't exist (access withdrawn), an optional cloud auth SDK isn't installed, or the ambient cloud chain found no identity. |
+| `credentials-invalid` | `false` | The credential file is empty, malformed JSON, wrong `type` for the storage URL, or has a non-ISO-8601 `expiresAt`. |
+| `credentials-expired` | `true` | The host credential remained expired after one reread and retry. |
+| `access-denied` | `false` | Storage rejected the operation with HTTP `403` outside credential expiry. |
 | `unreachable` | `true` | Network or storage endpoint unreachable after retries. |
-| `throttled` | `true` | Storage returned 429/503 after retries. |
-| `no-chain` | `false` | Standalone `restore` or `state` ran in a fresh checkout with no local chain marker and no configured chain (`--chain <id>` or `ATOMIC_SNAPSHOTS_CHAIN`). |
-| `chain-conflict` | `false` | Carries machine-readable `conflict`: `"head-advanced"` when storage has a live head from another writer (or when `newChain: true` is passed against a chain with an existing live head, or on a double-wake CAS race), or `"head-missing"` when the local marker holds generation `>= 1` but storage has no head for that chain (for example after moving or clearing snapshot storage). Hosts should auto-recover with `newChain: true` **only** when `conflict === "head-missing"`; `newChain: true` always refuses when a live head exists. The same `conflict` field is carried on SDK `SnapshotError.conflict`, CLI `--json` `error.conflict`, RPC `errorDetails.conflict`, and RPC event payloads. |
-| `base-unavailable` | `false` | Base `HEAD` commit could not be found locally, in `baseFrom`, on remotes, or in the manifest bundle. |
-| `wrong-base` | `false` | Local base tree OID or base file size/SHA-256 did not match the manifest. |
-| `corrupt` | `false` | Stored object, manifest, or reconstructed file failed SHA-256 verification or `.bdiff` validation. |
-| `busy` | `true` | `save` was called while an agent turn was streaming. |
-| `restore-incomplete` | `false` | An earlier wake left `.git/atomic-snapshot-restore.json` behind; re-run restore before saving. |
-| `changed-during-save` | `true` | Worktree files changed during capture or upload; chain head was not advanced. |
-| `not-a-repository` | `false` | Working directory is not inside a Git repository. |
-| `unborn-head` | `false` | Repository has no commits yet (`HEAD` is unborn). |
-| `cross-os` | `false` | Cross-OS restore could not map a path. |
-| `io` | `false` | Underlying filesystem or Git I/O failure. |
+| `throttled` | `true` | Storage returned HTTP `429` or `503` after automatic jittered retries. |
+| `no-chain` | `false` | Standalone `restore` or `head` ran without a local chain marker or configured chain (`--chain` or `ATOMIC_SNAPSHOTS_CHAIN`). |
+| `chain-conflict` | `false` | Carries `conflict`: `"head-advanced"` when another writer advanced the store head (with `headGeneration`, `expectedGeneration`, and `headUpdatedAt`), or when `newChain: true` targets an existing live head; `"head-missing"` when the local marker has generation `>= 1` but storage has no head for that chain. Auto-recover with `newChain: true` only when `conflict === "head-missing"`. |
+| `base-unavailable` | `false` | The requested `baseId` or target generation isn't found in storage or history. |
+| `wrong-base` | `false` | A supplied or cached base image failed size or SHA-256 verification before diff or apply. |
+| `os-mismatch` | `false` | The snapshot's `os` or `imageFormat` doesn't match this machine (same-OS restore only). |
+| `privileges` | `false` | Mounting, freezing, or creating an image requires root/`sudo -n` (Linux), Administrator (Windows), or access to `snapshots.mountHelper`. |
+| `image-too-large` | `false` | The snapshot diff exceeded `snapshots.maxDiffBytes`, the mount helper reported out-of-space, or storage returned `size-limit-exceeded` (such as S3 presigned 5 GiB limit). |
+| `not-mounted` | `false` | A freeze, checkpoint, or save targeted a directory that isn't a mounted workspace disk image (or resides on the same filesystem device as its backing image). |
+| `no-quick-copy` | `false` | A live-mounted save (`save` without `release`) ran on a directory whose filesystem can't make a quick reflink copy (such as ext4, XFS `reflink=0`, tmpfs, NFS, SMB, or overlayfs). Save on sleep or close (`reason: "release"`), or place `snapshots.imageDir` on XFS (`reflink=1`) or btrfs. |
+| `corrupt` | `false` | A stored object, manifest, base record, `.bdiff` chunk, identifier, or reconstructed image failed validation or SHA-256 verification. |
+| `busy` | `true` | `save` ran while a turn was streaming, the mount helper reported an active checkpoint or attach lock, or on macOS another process (shell, editor, or dev server) still has the mounted worktree open during detach (the error names the blocking processes). |
+| `path-collision` | `false` | `base create --repo` detected repository paths that collide on the target image filesystem (case collisions on Windows NTFS, or Unicode-normalization collisions on macOS case-sensitive APFS) and lists each colliding group before checking out. |
+| `restore-incomplete` | `false` | An earlier restore crashed mid-flight and left `restore.json` behind; rerun `restore` before saving. |
+| `changed-during-save` | `true` | The backing image file changed while diffing outside a checkpoint; chain head wasn't advanced. |
+| `io` | `false` | Underlying filesystem, `mkfs.xfs`, `diskpart`, `hdiutil`, or helper I/O failure. |
 
 ## Storage layout and garbage collection
 
-Every object written for a snapshot lives under the configured storage URL prefix:
+Every snapshot object lives under the configured `snapshots.storage` prefix (and prepared bases may optionally live under `snapshots.baseStorage`):
 
-- `data/sha256/<2-hex>/<64-hex>`: immutable content-addressed `.bdiff` files, small raw files, and optional unpushed-commits bundles.
-- `manifests/<snapshotId>.json`: version 2 JSON manifest listing `head`, `tree`, sanitized `remotes`, `baseFingerprint`, `treeDigest`, file entries (`encoding`, `dataKey`, `dataSha256`, `targetSha256`, `baseBlobOid`, `baseSha256`, `mode`), `deleted`, `symlinks`, `notPreserved`, and flat `blobs` reference list.
-- `heads/<chainId>.json`: fenced chain head `{ version: 1, generation, writerId, snapshotId, manifestKey, manifestSha256, baseFingerprint, updatedAt }`, updated strictly via conditional compare-and-swap.
+- **`bases/BASE_ID.json`:** Prepared repository base metadata (`version: 1`, `baseId`, `os`, `arch`, `imageFormat`, `imageBytes`, `rawSha256`, `compactKey`, `compactSha256`, `compactBytes`, `compactEncoding`, `compactRawSha256`, `compactRawBytes`, `envHash`, sanitized `repoUrl`, `head`, `blueprintHash`, `createdAt`).
+- **`data/sha256/XX/SHA256`:** Immutable content-addressed objects (compact no-base `.bdiff` base images and 8 MiB logical-bucket `.bdiff` chunks, compressed with zstd level 1 by default).
+- **`manifests/SNAPSHOT_ID.json`:** Immutable Manifest v3 JSON naming `version: 3`, `chain`, `snapshotId`, `generation`, `baseId`, `createdAt`, `os`, `arch`, `imageFormat`, `imageBytes`, optional opaque `attestation`, `base`, `diff` (chunks, range count, sizes, `rawBdiffSha256`, optional `targetRawSha256`), `engine`, `rolledBackFromGeneration`, `forkedFrom`, chronological `history[]`, and flat `blobs[]`.
+- **`heads/CHAIN_ID.json`:** Conditional compare-and-swap chain head (`version: 1`, `generation`, `writerId`, `snapshotId`, `manifestKey`, `manifestSha256`, `baseFingerprint`, `updatedAt`).
+- **`locks/gc-LOCK_ID.json`:** Coordination lock written by operator garbage collection runs.
 
-The save and restore hot path uses **only** get-by-key, head-by-key, conditional create (`If-None-Match: *`), metadata re-stamp, and conditional head update (`If-Match`) — zero `list` or `delete` calls, so prefix-scoped read/create/write credentials (`sp=rcw`) work directly.
+Local machine state lives outside the mounted worktree so guest processes can't overwrite markers or cached bases:
 
-Run `atomic snapshots collect [--dry-run] [--grace <seconds>]` from an identity with list and delete permissions to sweep unreferenced data objects older than the grace period (default 3600 seconds). See [Cloud snapshot storage](/worktree-snapshots/cloud-storage) for full storage details.
+- **`snapshots.baseCacheDir` (default `~/.atomic/agent/snapshot-bases`):** Read-only (`0444`) cached base images scoped per store URL (`STORE_HASH/RAW_SHA256.EXT`) and atomic stat stamps (`STORE_HASH/RAW_SHA256.stamp.json`) storing `(dev, ino, size, mtimeNs, ctimeNs, mode)` plus the last 24-hour idle re-verification timestamp. Scoping by store URL ensures a base cached from one store is never reused for another.
+- **`snapshots.imageDir` (default `~/.atomic/agent/snapshot-images`):** Active sparse worktree images, `mounts.json` (mount-point index), `WORKTREE_ID/chain.json` (local chain and generation fence), and `WORKTREE_ID/restore.json` (in-flight restore guard).
+
+In the preceding paths, `STORE_HASH` is the first 16 hex characters of `sha256(storeUrl)`, `RAW_SHA256` is the base image's SHA-256 hex digest, `EXT` is `.img`, `.vhdx`, or `.sparseimage`, and `WORKTREE_ID` is the derived identifier for the mount point.
+
+The save and restore hot path uses only get-by-key, head-by-key, conditional create (`If-None-Match`), metadata re-stamp (`touch`), and conditional head compare-and-swap (`If-Match`) — zero `list` or `delete` calls, so prefix-scoped read/create/write credentials (`sp=rcw`) work directly.
+
+Run `atomic snapshots collect [--dry-run] [--grace SECONDS] [--force] [--storage URL] [--json]` from an operator identity with list and delete permissions. Collection marks every live chain head, every retained generation in each chain's history, and every published `bases/BASE_ID.json` record across two mark passes, prunes superseded version-3 manifests past the grace window, and deletes unreferenced data objects older than `--grace` seconds on the storage service's clock (default `3600` seconds; values under `1800` seconds require `--force`, except with `--dry-run`). See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage) for storage provider setup.
