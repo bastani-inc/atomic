@@ -395,7 +395,8 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 
 		const targetUrl = this.endpoint ?? `https://s3.${this.region}.amazonaws.com`;
 		this.proxy = resolveSnapshotProxy(targetUrl, { proxyUrl: options.proxyUrl, env });
-		this.cacheNamespace = targetUrl;
+		// Path-style and virtual-hosted requests to one endpoint can reach different buckets on a custom gateway.
+		this.cacheNamespace = `${targetUrl} ${this.forcePathStyle ? "path-style" : "virtual-hosted"}`;
 		this.verifiedMemo = new SnapshotVerifiedMemo(snapshotCacheNamespace(this), options.cacheDir);
 	}
 

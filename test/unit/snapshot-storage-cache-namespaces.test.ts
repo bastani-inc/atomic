@@ -30,10 +30,12 @@ import {
 } from "../../packages/coding-agent/src/core/snapshot-storage/stream-utils.js";
 import {
 	dataObjectKey,
+	manifestObjectKey,
 	type OpenSnapshotObjectStoreOptions,
 	type SnapshotObjectStore,
 	snapshotCacheNamespace,
 } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
+import { SnapshotVerifiedMemo } from "../../packages/coding-agent/src/core/snapshot-storage/verified-memo.js";
 import { probeSnapshotStorage } from "../../packages/coding-agent/src/core/snapshot-storage/verify.js";
 
 interface CallCounts {
@@ -242,6 +244,11 @@ describe("snapshot read-through cache keys and per-location namespaces", () => {
 			await namespaceOf({ url: s3, env: {}, s3: { region: "eu-west-1" } }),
 			await namespaceOf({ url: s3, env: {}, s3: { endpoint: "http://minio-a.internal:9000" } }),
 			await namespaceOf({ url: s3, env: {}, s3: { endpoint: "http://minio-b.internal:9000" } }),
+			await namespaceOf({
+				url: s3,
+				env: {},
+				s3: { endpoint: "http://minio-b.internal:9000", forcePathStyle: false },
+			}),
 			await namespaceOf({ url: "s3://snapshots/other", env: {} }),
 			await namespaceOf({ url: "gs://snapshots/team", env: {} }),
 			await namespaceOf({ url: "gs://snapshots/team", env: { STORAGE_EMULATOR_HOST: "http://127.0.0.1:4443" } }),
@@ -356,6 +363,111 @@ describe("snapshot read-through cache keys and per-location namespaces", () => {
 		assert.ok(stats.bytes <= 1000, `kept ${stats.bytes} bytes after the reads finished; the cap is 1000`);
 	});
 
+	it("refuses an invalid key on writes before calling the store", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const counts: CallCounts = { put: 0, get: 0, getToFile: 0 };
+		const lenient = forwardingStore(raw, { putIfAbsent: async () => ({ created: true, bytes: 1 }) }, counts);
+		const cached = new CachedSnapshotObjectStore(lenient, { cacheDir: join(tempDir, "cache") });
+		const payload = new TextEncoder().encode("x");
+		const sha = sha256Bytes(payload);
+		for (const badKey of ["../outside", "/abs/key", "a//b", "data/sha256/../x", ""]) {
+			await assert.rejects(
+				() => cached.putIfAbsent(badKey, payload, { sha256: sha, size: payload.byteLength }),
+				isStoreError("invalid-key"),
+			);
+		}
+		assert.deepEqual(counts, { put: 0, get: 0, getToFile: 0 });
+		assert.deepEqual(await listFilesRecursive(join(tempDir, "cache")), []);
+	});
+
+	it("answers a key that names no content from the store, never from another key's cached bytes", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const cached = new CachedSnapshotObjectStore(raw, { cacheDir: join(tempDir, "cache") });
+		const manifest = new TextEncoder().encode('{"version":3}');
+		const sha = sha256Bytes(manifest);
+		await cached.putIfAbsent(manifestObjectKey("present"), manifest, { sha256: sha, size: manifest.byteLength });
+		assert.deepEqual(await cached.get(manifestObjectKey("present"), { expectedSha256: sha }), manifest);
+
+		assert.equal(await cached.get(manifestObjectKey("absent"), { expectedSha256: sha }), undefined);
+		assert.equal(
+			await cached.getToFile(manifestObjectKey("absent"), join(tempDir, "absent.json"), { expectedSha256: sha }),
+			false,
+		);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"never evicts or counts files through a linked stores directory",
+		async () => {
+			const outside = join(tempDir, "outside");
+			const fakeShard = join(outside, "a".repeat(64), "aa");
+			await mkdir(fakeShard, { recursive: true });
+			const victim = join(fakeShard, "a".repeat(64));
+			await writeFile(victim, new Uint8Array(500));
+			const cacheDir = join(tempDir, "cache");
+			await mkdir(cacheDir, { recursive: true });
+			await symlink(outside, join(cacheDir, "stores"), "dir");
+
+			const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+			const cached = new CachedSnapshotObjectStore(raw, { cacheDir, cacheMaxBytes: 100 });
+			const payload = new Uint8Array(80).fill(7);
+			const sha = sha256Bytes(payload);
+			await cached.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+			assert.deepEqual(await cached.get(dataObjectKey(sha)), payload);
+			await cached.evictIfNeeded();
+
+			assert.equal((await stat(victim)).size, 500);
+			assert.equal((await cached.cacheStats()).files, 0);
+		},
+	);
+
+	it("keeps an object over the cap out of eviction while it is being read", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const big = new Uint8Array(1001).fill(0x0e);
+		const bigSha = sha256Bytes(big);
+		const small = new Uint8Array(300).fill(0x0f);
+		const smallSha = sha256Bytes(small);
+		const other = new Uint8Array(600).fill(0x10);
+		const otherSha = sha256Bytes(other);
+		for (const [bytes, sha] of [
+			[big, bigSha],
+			[other, otherSha],
+		] as const) {
+			await raw.putIfAbsent(dataObjectKey(sha), bytes, { sha256: sha, size: bytes.byteLength });
+		}
+		let releaseBig: () => void = () => {};
+		const bigHeld = new Promise<void>((resolve) => {
+			releaseBig = resolve;
+		});
+		let bigDownloaded: () => void = () => {};
+		const bigStaged = new Promise<void>((resolve) => {
+			bigDownloaded = resolve;
+		});
+		const gated = forwardingStore(raw, {
+			getToFile: async (key, dest, options) => {
+				const found = await raw.getToFile(key, dest, options);
+				if (key === dataObjectKey(bigSha)) {
+					bigDownloaded();
+					await bigHeld;
+				}
+				return found;
+			},
+		});
+		const cacheDir = join(tempDir, "cache");
+		const cached = new CachedSnapshotObjectStore(gated, { cacheDir, cacheMaxBytes: 1000 });
+		await cached.putIfAbsent(dataObjectKey(smallSha), small, { sha256: smallSha, size: small.byteLength });
+
+		const bigRead = cached.getToFile(dataObjectKey(bigSha), join(tempDir, "big.bin"));
+		await bigStaged;
+		assert.equal(await cached.getToFile(dataObjectKey(otherSha), join(tempDir, "other.bin")), true);
+		await cached.evictIfNeeded();
+		releaseBig();
+		assert.equal(await bigRead, true);
+
+		assert.deepEqual(new Uint8Array(await readFile(join(tempDir, "big.bin"))), big);
+		const kept = (await listFilesRecursive(cacheDir)).map((file) => file.slice(-64)).sort();
+		assert.deepEqual(kept, [otherSha, smallSha].sort());
+	});
+
 	it("keeps cacheMaxBytes as the total across every location sharing the cache directory", async () => {
 		const cacheDir = join(tempDir, "shared-cache");
 		const cachedA = new CachedSnapshotObjectStore(new LocalSnapshotObjectStore(join(tempDir, "a")), {
@@ -371,8 +483,11 @@ describe("snapshot read-through cache keys and per-location namespaces", () => {
 			const sha = sha256Bytes(data);
 			const store = i % 2 === 0 ? cachedA : cachedB;
 			await store.putIfAbsent(dataObjectKey(sha), data, { sha256: sha, size: data.byteLength });
+			const kept = await listFilesRecursive(cacheDir);
+			let keptBytes = 0;
+			for (const file of kept) keptBytes += (await stat(file)).size;
+			assert.ok(keptBytes <= 250, `after put ${i + 1}: ${keptBytes} cached bytes exceed the 250-byte cap`);
 		}
-		await cachedA.evictIfNeeded();
 		const files = await listFilesRecursive(cacheDir);
 		let total = 0;
 		for (const file of files) total += (await stat(file)).size;
@@ -434,6 +549,51 @@ describe("snapshot read-through cache keys and per-location namespaces", () => {
 			assert.deepEqual(await readdir(outside), [sha]);
 		},
 	);
+});
+
+describe("verified-object memo version tokens", () => {
+	let tempDir: string;
+
+	beforeEach(async () => {
+		tempDir = await mkdtemp(join(tmpdir(), "atomic-snap-memo-"));
+	});
+
+	afterEach(async () => {
+		await rm(tempDir, { recursive: true, force: true });
+	});
+
+	const sha = "a".repeat(64);
+
+	it("matches only the exact strong ETag that was recorded, in memory and on disk", async () => {
+		const memo = new SnapshotVerifiedMemo("location-1", tempDir);
+		await memo.record("data/k", sha, 10, '"0x8DCAbC"');
+		const reopened = new SnapshotVerifiedMemo("location-1", tempDir);
+		for (const current of [memo, reopened]) {
+			assert.equal(await current.has("data/k", sha, 10, '"0x8DCAbC"'), true);
+			assert.equal(
+				await current.has("data/k", sha, 10, "0x8DCAbC"),
+				true,
+				"an unquoted listing ETag is the same token",
+			);
+			assert.equal(
+				await current.has("data/k", sha, 10, '"0x8dcabc"'),
+				false,
+				"ETags differing in case are different",
+			);
+			assert.equal(await current.has("data/k", sha, 10, 'W/"0x8DCAbC"'), false, "a weak validator never matches");
+		}
+		assert.equal(await new SnapshotVerifiedMemo("location-2", tempDir).has("data/k", sha, 10, '"0x8DCAbC"'), false);
+	});
+
+	it("never records a weak or empty version token", async () => {
+		const memo = new SnapshotVerifiedMemo("location-1", tempDir);
+		await memo.record("data/weak", sha, 10, 'W/"abc"');
+		await memo.record("data/empty", sha, 10, '""');
+		assert.equal(await memo.has("data/weak", sha, 10, 'W/"abc"'), false);
+		assert.equal(await memo.has("data/weak", sha, 10, '"abc"'), false);
+		assert.equal(await memo.has("data/empty", sha, 10, '""'), false);
+		assert.deepEqual(await listFilesRecursive(tempDir), []);
+	});
 });
 
 describe("stream helpers refuse a malformed expected SHA-256 before any file work", () => {

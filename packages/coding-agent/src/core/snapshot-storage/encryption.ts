@@ -23,7 +23,7 @@ import {
 	type SnapshotConfigSource,
 	SnapshotStoreError,
 } from "./errors.js";
-import { readByteSourceToBuffer, sha256Bytes, stripEtagQuotes, writeStreamToFileAtomic } from "./stream-utils.js";
+import { readByteSourceToBuffer, sha256Bytes, writeStreamToFileAtomic } from "./stream-utils.js";
 import {
 	assertSha256Hex,
 	type CompareAndSwapHeadOptions,
@@ -47,7 +47,7 @@ import {
 	sha256FromDataObjectKey,
 	snapshotCacheNamespace,
 } from "./types.js";
-import { SnapshotVerifiedMemo } from "./verified-memo.js";
+import { SnapshotVerifiedMemo, strongVersionToken } from "./verified-memo.js";
 
 export const SNAPSHOT_ENCRYPTION_KEY_ENV = "ATOMIC_SNAPSHOTS_ENCRYPTION_KEY";
 const ENVELOPE_MAGIC = new Uint8Array([0x41, 0x54, 0x45, 0x4e, 0x43, 0x31, 0x00, 0x00]); // "ATENC1\0\0"
@@ -265,7 +265,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		readonly etag?: string;
 		readonly size?: number;
 	}): string | undefined {
-		const ver = meta.generation ?? stripEtagQuotes(meta.etag);
+		const ver = meta.generation ?? strongVersionToken(meta.etag);
 		if (!ver) return undefined;
 		return meta.size !== undefined ? `${ver}:${meta.size}` : ver;
 	}

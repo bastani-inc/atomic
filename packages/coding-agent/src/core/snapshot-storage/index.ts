@@ -97,6 +97,7 @@ export {
 	parseHttpDate,
 	readByteSourceToBuffer,
 	readFileByteRange,
+	readFileRangeVerified,
 	type SourceChunk,
 	sha256Bytes,
 	stripEtagQuotes,

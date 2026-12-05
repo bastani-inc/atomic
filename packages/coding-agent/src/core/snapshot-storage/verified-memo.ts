@@ -3,9 +3,9 @@
  *
  * Records `(location, key, sha256, size, token)` ONLY after full integrity verification
  * (verified upload-time commit or full streaming SHA-256 read-back), where `token` is a
- * non-empty backend version identifier guaranteed to change on any write to the object's
- * bytes (Azure ETag, S3 ETag, GCS generation). `location` is the store's `snapshotCacheNamespace`, so two
- * endpoints (or encryption keys) serving the same URL never share a record.
+ * strong backend version identifier guaranteed to change on any write to the object's
+ * bytes (Azure ETag, S3 ETag, GCS generation), compared exactly. `location` is the store's
+ * `snapshotCacheNamespace`, so two endpoints (or encryption keys) serving the same URL never share a record.
  *
  * On dedupe, a HEAD whose version token and size match a recorded entry proves the object
  * has not been overwritten since full verification, avoiding redundant multi-megabyte
@@ -16,7 +16,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { stripEtagQuotes } from "./stream-utils.js";
 
 const MAX_MEMORY_ENTRIES = 4096;
 
@@ -30,10 +29,17 @@ interface VerifiedMemoRecord {
 	readonly verifiedAt: string;
 }
 
-function normalizeVersionToken(token: string | undefined): string | undefined {
-	if (token === undefined) return undefined;
-	const cleaned = (stripEtagQuotes(token) ?? token).trim();
-	return cleaned.length > 0 ? cleaned : undefined;
+/**
+ * Returns a strong version token (an ETag or generation) without its surrounding quotes, keeping its case so that
+ * tokens compare exactly. A weak validator (`W/"..."`) or an empty token returns undefined: it never proves the
+ * bytes are unchanged, so it is never recorded or matched.
+ */
+export function strongVersionToken(token: string | undefined): string | undefined {
+	const trimmed = token?.trim();
+	if (trimmed === undefined || trimmed.startsWith("W/")) return undefined;
+	const unquoted =
+		trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"') ? trimmed.slice(1, -1) : trimmed;
+	return unquoted.length > 0 ? unquoted : undefined;
 }
 
 function memoFileName(location: string, key: string): string {
@@ -81,7 +87,7 @@ export class SnapshotVerifiedMemo {
 	}
 
 	async has(key: string, expectedSha256: string, expectedSize: number, token: string | undefined): Promise<boolean> {
-		const normToken = normalizeVersionToken(token);
+		const normToken = strongVersionToken(token);
 		if (normToken === undefined) return false;
 
 		const inMem = this.entries.get(key);
@@ -123,7 +129,7 @@ export class SnapshotVerifiedMemo {
 	}
 
 	async record(key: string, sha256: string, size: number, token: string | undefined): Promise<void> {
-		const normToken = normalizeVersionToken(token);
+		const normToken = strongVersionToken(token);
 		if (normToken === undefined) return;
 		const rec: VerifiedMemoRecord = {
 			version: 2,
@@ -159,7 +165,7 @@ export class SnapshotVerifiedMemo {
 		oldToken: string | undefined,
 		newToken: string | undefined,
 	): Promise<void> {
-		const normNew = normalizeVersionToken(newToken);
+		const normNew = strongVersionToken(newToken);
 		if (normNew === undefined) return;
 		if (!(await this.has(key, expectedSha256, expectedSize, oldToken))) return;
 		await this.record(key, expectedSha256, expectedSize, normNew);
