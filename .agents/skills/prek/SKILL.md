@@ -2,9 +2,9 @@
 description: Use when setting up or running hooks with prek in any repository. prek is a Rust drop-in alternative to pre-commit for running Git hooks that check, format, lint, and validate code and repository files. Prefer it when speed, workspace mode, built-in hooks, shared toolchains, or native TOML configuration matter.
 metadata:
     github-path: skills/prek
-    github-ref: refs/tags/v0.3.13
+    github-ref: refs/tags/v0.6.0
     github-repo: https://github.com/j178/prek
-    github-tree-sha: 63e8d158f48892cd9555eb59bf4045db4c463c2c
+    github-tree-sha: 426fcf46c5fb613c211de618e95e3a81380091c8
     internal: true
 name: prek
 ---
@@ -25,11 +25,12 @@ Per that file, prefer explicit markdown docs when you need details:
 - [Introduction](https://prek.j178.dev/index.md)
 - [Installation](https://prek.j178.dev/installation/index.md)
 - [Quickstart](https://prek.j178.dev/quickstart/index.md)
-- [Common Workflows](https://prek.j178.dev/usage/index.md)
+- [Running Hooks](https://prek.j178.dev/running-hooks/index.md)
+- [Cookbook](https://prek.j178.dev/cookbook/index.md)
 - [Configuration](https://prek.j178.dev/configuration/index.md)
-- [Workspace Mode](https://prek.j178.dev/workspace/index.md)
-- [Language Support](https://prek.j178.dev/languages/index.md)
-- [Built-in Hooks](https://prek.j178.dev/builtin/index.md)
+- [Monorepos](https://prek.j178.dev/monorepos/index.md)
+- [Language Support](https://prek.j178.dev/reference/language-support/index.md)
+- [Built-in Hooks](https://prek.j178.dev/built-in-hooks/index.md)
 - [CLI Reference](https://prek.j178.dev/reference/cli/index.md)
 - [Configuration Reference](https://prek.j178.dev/reference/configuration/index.md)
 - [Environment Variable Reference](https://prek.j178.dev/reference/environment-variables/index.md)
@@ -110,11 +111,14 @@ Scheduling:
 
 - smaller `priority` values run earlier
 - hooks with the same `priority` can run concurrently
+- top-level `priorities` can declare configuration-local aliases for numeric priorities
+- hook `priority` accepts either a non-negative integer or a declared alias
 - `priority` is evaluated within one config file, not across workspace projects
 
 Useful `prek`-specific hook/config fields when editing TOML:
 
 - `env` for per-hook environment variables
+- `priorities` for readable, reusable priority aliases
 - `priority` for hook ordering and concurrency
 - `minimum_prek_version` for gating newer config features
 - `orphan = true` to isolate a nested workspace project from parent configs
@@ -155,7 +159,7 @@ Common install methods:
 - `prek run <hook-id>`: run only one hook
 - `prek list`: list discovered hooks and projects
 - `prek validate-config`: validate `prek.toml` or `.pre-commit-config.yaml`
-- `prek auto-update`: update pinned hook revisions
+- `prek update`: update pinned hook revisions
 - `prek util yaml-to-toml`: convert an existing YAML config to `prek.toml`
 - `prek util identify <path>`: inspect file tags when `types`, `types_or`, or `exclude_types` do not match as expected
 
@@ -193,6 +197,7 @@ Builtin hooks called out by the docs include:
 - `fix-byte-order-marker`
 - `check-json`
 - `check-json5`
+- `check-jsonc`
 - `pretty-format-json`
 - `check-toml`
 - `check-vcs-permalinks`
@@ -204,6 +209,8 @@ Builtin hooks called out by the docs include:
 - `check-merge-conflict`
 - `detect-private-key`
 - `no-commit-to-branch`
+- `check-signed-commit`
+- `check-commit-trailers`
 - `check-shebang-scripts-are-executable`
 - `check-executables-have-shebangs`
 
@@ -216,4 +223,4 @@ Builtin hooks called out by the docs include:
 - If the repo already uses `pre-commit-hooks`, remember that `prek` can use built-in Rust implementations for some common hooks.
 - Start with a small default hook set, then add language-specific hooks the project already uses.
 - Use `prek util yaml-to-toml` instead of hand-converting YAML when migrating.
-- Before promising parity for a specific hook language, verify it in [Language Support](https://prek.j178.dev/languages/index.md).
+- Before promising parity for a specific hook language, verify it in [Language Support](https://prek.j178.dev/reference/language-support/index.md).
