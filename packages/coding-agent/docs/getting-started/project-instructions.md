@@ -1,32 +1,48 @@
 ---
 title: "Add project instructions"
 sidebarTitle: "Add project instructions"
-description: "Guide Atomic with repository conventions in AGENTS.md and CLAUDE.md files, including precedence and system prompt rules."
+description: "Guide Atomic with repository conventions in AGENTS.md and CLAUDE.md files, including precedence and system prompt overrides."
 ---
 
-**Outcome:** Atomic loads your repository's build commands, coding conventions, and guardrails automatically at startup.
+This guide shows how to add standing instructions (`AGENTS.md` or `CLAUDE.md`) so Atomic automatically follows your repository's build commands, test rules, and conventions. To customize Atomic's settings instead of model instructions, see [Configure Atomic](/guides/configuration).
 
-**Prerequisites:** [Run your first session](/getting-started/first-session) is complete.
+## Before you begin
 
-## Create an AGENTS.md file
+Complete [Run your first session](/getting-started/first-session) inside a Git repository.
 
-Add an `AGENTS.md` file at the root of your repository:
+## Create an `AGENTS.md` file
 
-```markdown
-# Project Instructions
+<Steps>
+  <Step title="Add `AGENTS.md` at your repository root">
+    Create an `AGENTS.md` file with the commands and rules you want Atomic to follow:
 
-- Run `npm run typecheck` after code changes.
-- Do not run production migrations locally.
-- Keep responses concise.
-```
+    ```markdown
+    # Project instructions
 
-Run `/reload` (or restart Atomic) after editing instruction files so the updated rules take effect.
+    - Run `npm run typecheck` after code changes.
+    - Do not run production migrations locally.
+    - Keep responses concise.
+    ```
+  </Step>
+  <Step title="Reload Atomic">
+    Inside an open session, run `/reload` (or restart Atomic) so the updated instructions take effect.
+  </Step>
+  <Step title="Verify Atomic loaded your rules">
+    Ask Atomic what instructions it sees:
+
+    ```text
+    What project instructions are you following in this repository?
+    ```
+
+    Confirm that Atomic cites the rules from your file, such as `npm run typecheck`.
+  </Step>
+</Steps>
 
 ## Discovery and precedence
 
-Atomic loads at most **one** instruction file per directory, choosing the first regular file (or symlink to one) in this exact order:
+Atomic loads at most **one** instruction file per directory, choosing the first regular file (or symlink to one) in this order:
 
-| Priority | Filename | Notes |
+| Priority | Filename | Behavior |
 | --- | --- | --- |
 | 1 | `AGENTS.override.md` | Shadows all other instruction files in the same directory. |
 | 2 | `AGENTS.md` | Recommended default; shadows `CLAUDE.md`. |
@@ -34,25 +50,25 @@ Atomic loads at most **one** instruction file per directory, choosing the first 
 | 4 | `CLAUDE.md` | Loaded when no `AGENTS*` file exists in the same directory. |
 | 5 | `CLAUDE.MD` | Uppercase fallback. |
 
-Files load top-down—first from your global config directory (`~/.atomic/agent/`), then from ancestor directories down to your current working directory—and are concatenated in that order.
+Atomic loads files top-down—starting with your global config directory (`~/.atomic/agent/`), then ancestor directories down to your current working directory—and concatenates them in that order.
 
 <Note>
-**Project trust:** In an untrusted project, Atomic still loads your global instruction files from `~/.atomic/agent/`, while skipping all project and ancestor-directory instruction files until you trust the project. See [Security](/security).
+**Project trust:** In an untrusted project, Atomic loads your global instruction files from `~/.atomic/agent/` and skips all project and ancestor instruction files until you trust the project. See [Security](/security).
 </Note>
 
 <Accordion title="Traversal, linked worktrees, and legacy directory details">
 
-- **Root-to-cwd traversal:** Atomic walks from your current working directory all the way up to the filesystem root (`/` or the Windows drive root); it does not stop at the Git repository root or `$HOME`.
-- **File matching details:** Leading UTF-8 BOMs are stripped automatically. Uppercase `AGENTS.override.MD` is not recognized.
+- **Root-to-cwd traversal:** Atomic walks from your current working directory up to the filesystem root (`/` or the Windows drive root); it doesn't stop at the Git repository root or `$HOME`.
+- **File matching:** Leading UTF-8 BOMs are stripped automatically. Uppercase `AGENTS.override.MD` is not recognized.
 - **Global directories:** When `ATOMIC_CODING_AGENT_DIR` is unset, Atomic checks both `~/.pi/agent/` and `~/.atomic/agent/` and loads both when they resolve to different directories (`~/.pi/agent/` first, then `~/.atomic/agent/`). When `ATOMIC_CODING_AGENT_DIR` is set, Atomic checks only that directory.
-- **Nested linked Git worktrees:** When your working directory is inside a linked Git worktree nested under a repository (for example `<repo>/.worktrees/feature`) and the worktree root has an instruction file, Atomic skips the matching file from the main repository root (or any file in the main repository root when the worktree uses `AGENTS.override.md`) so instructions are not loaded twice.
+- **Nested linked Git worktrees:** When your working directory is inside a linked Git worktree nested under a repository (for example `REPO/.worktrees/feature`) and the worktree root has an instruction file, Atomic skips the matching file from the main repository root (or any file in the main repository root when the worktree uses `AGENTS.override.md`) so instructions aren't loaded twice.
 - **Disable for one run:** Pass `--no-context-files` (`-nc`) to skip all instruction files for a single run.
 
 </Accordion>
 
-## System prompt files
+## Override or append to the system prompt
 
-To replace or append to Atomic's base system prompt—rather than adding project conventions—create `SYSTEM.md` (replaces the default prompt) or `APPEND_SYSTEM.md` (appends to it).
+To replace Atomic's base system prompt (instead of adding project conventions), create `SYSTEM.md`. To append standing instructions directly to the base prompt, create `APPEND_SYSTEM.md`.
 
 Atomic loads only the **first existing file** in this order:
 
@@ -61,28 +77,20 @@ Atomic loads only the **first existing file** in this order:
 3. `~/.atomic/agent/SYSTEM.md`
 4. `~/.pi/agent/SYSTEM.md`
 
-`APPEND_SYSTEM.md` uses the exact same four-path order. Unlike `AGENTS.md` context files, a project `APPEND_SYSTEM.md` **replaces** a global `APPEND_SYSTEM.md` rather than concatenating with it.
+`APPEND_SYSTEM.md` uses the same four-path order. Unlike `AGENTS.md` context files, a project `APPEND_SYSTEM.md` **replaces** a global `APPEND_SYSTEM.md` rather than concatenating with it.
 
-- `--system-prompt <text|path>` overrides `SYSTEM.md`.
-- `--append-system-prompt <text|path>` replaces any discovered `APPEND_SYSTEM.md`.
-- Instruction files (`AGENTS.md`/`CLAUDE.md`) and skills still append even when `SYSTEM.md` or `--system-prompt` replaces the base prompt.
+- `--system-prompt TEXT_OR_PATH` overrides `SYSTEM.md`.
+- `--append-system-prompt TEXT_OR_PATH` replaces any discovered `APPEND_SYSTEM.md` (and can be repeated).
+- Instruction files (`AGENTS.md` and `CLAUDE.md`) and skills still append when `SYSTEM.md` or `--system-prompt` replaces the base prompt.
 
-## Verify Atomic loaded them
+## Troubleshoot missing project instructions
 
-Run `/reload`, then ask:
+If Atomic gives generic advice instead of citing your `AGENTS.md` rules, check these causes:
 
-```text
-What project instructions are you following in this repository?
-```
+- **Project isn't trusted:** Run `/trust` inside Atomic to trust the directory, or pass `--approve` (`-a`) for a non-interactive run. See [Security](/security).
+- **Filename mismatch or shadowing:** Confirm the filename matches one of the five supported names in the precedence table (`AGENTS.override.MD` is ignored) and isn't shadowed by a higher-priority file such as `AGENTS.override.md` in the same folder.
+- **Unreadable file or broken symlink:** Confirm the file is a readable regular file or symlink. Atomic lists unreadable instruction files under `[Context warnings]` at startup and after each `/reload`.
 
-Atomic should cite the rules from your file (such as `npm run typecheck`). If it gives generic advice instead, check that:
-
-- The filename matches one of the five supported names in the table above.
-- The file is a regular file (or symlink to one) in your current directory or an ancestor directory.
-- No higher-priority file in the same directory shadows it.
-- The project is trusted (run `/trust` or see [Security](/security)).
-- Atomic can read it: a file it finds but cannot read is listed under `[Context warnings]` with the loaded resources at startup and after each `/reload`.
-
-## Next step
+## Next steps
 
 Read [How Atomic works](/how-atomic-works) for the full mental model, or continue to [Use interactive mode](/usage) and [Configure Atomic](/guides/configuration).

@@ -4,7 +4,9 @@ sidebarTitle: "Task guides"
 description: "Task guides for everyday terminal work, sessions, compaction, subagents, models, and security."
 ---
 
-New to Atomic? Start with the [Quickstart](/quickstart) to install, authenticate, run your first session, and add project instructions, or read [How Atomic works](/how-atomic-works) for the complete mental model.
+Use these task guides to accomplish specific goals in Atomic—from daily terminal workflows and session management to multi-agent delegation, model selection, and isolation.
+
+New to Atomic? Start with the [Quickstart](/quickstart) to install, sign in, and finish your first task, or read [How Atomic works](/how-atomic-works) for a plain-language overview.
 
 ## Use Atomic daily
 
@@ -16,7 +18,7 @@ New to Atomic? Start with the [Quickstart](/quickstart) to install, authenticate
     One-shot prompts with `-p`, piped stdin, JSON event streams, and headless scripting.
   </Card>
   <Card title="Configure Atomic" href="/guides/configuration">
-    Set up global defaults in `~/.atomic/agent/settings.json` and project-level overrides.
+    Set global defaults in `~/.atomic/agent/settings.json` and override settings per project.
   </Card>
   <Card title="Manage sessions" href="/sessions">
     Resume, name, search, branch with `/tree`, fork, clone, and recall past sessions.
@@ -25,10 +27,10 @@ New to Atomic? Start with the [Quickstart](/quickstart) to install, authenticate
     Capture and restore Git repository state alongside your session history.
   </Card>
   <Card title="Resume on any machine" href="/guides/resume-on-any-machine">
-    Continue sessions across hosts over shared PostgreSQL and rebuild environments with `.atomic/blueprint.yaml`.
+    Share PostgreSQL session storage across hosts and rebuild dependencies with `.atomic/blueprint.yaml`.
   </Card>
-  <Card title="Context and compaction" href="/compaction">
-    Keep long runs within context limits with zero-call memory compaction or custom remote compactors.
+  <Card title="Manage context and compaction" href="/compaction">
+    Keep long runs within context limits with memory compaction or custom remote compactors.
   </Card>
   <Card title="Custom compaction models" href="/compaction/custom-compactors">
     Use built-in Morph compaction or connect your own remote compactor endpoint with automatic fallback.
@@ -65,7 +67,7 @@ New to Atomic? Start with the [Quickstart](/quickstart) to install, authenticate
 
 <Columns cols={2}>
   <Card title="Choose a model" href="/models/choose-a-model">
-    Decide between subscriptions, API keys, local models, and custom endpoints, and configure model cycling.
+    Compare subscriptions, API keys, local models, and custom endpoints, and configure model cycling.
   </Card>
   <Card title="Check subscription usage" href="/guides/subscription-usage">
     Check limits and resets in the terminal, from a script, or with the SDK.
@@ -91,7 +93,7 @@ New to Atomic? Start with the [Quickstart](/quickstart) to install, authenticate
 
 ## Build and reference
 
-Looking to extend, embed, or look up exact flags and schemas?
+Looking to extend Atomic, embed it in code, or look up exact flags and schemas?
 
-- **[Build with Atomic](/build):** Write [skills](/skills), [prompt templates](/prompt-templates), [themes](/themes), [extensions](/extensions), [custom models](/models) and [providers](/custom-provider), [Atomic packages](/packages), or embed Atomic via the [TypeScript SDK, RPC, or JSON mode](/programmatic).
-- **[Reference index](/reference):** Look up [CLI options](/reference/cli), [Slash commands](/slash-commands), [Settings](/settings), [Environment variables](/environment-variables), [Keybindings](/keybindings), [Built-in tools](/tools), [Codemode](/codemode), [MCP servers](/mcp-servers), [Web access](/web-access), [Storage](/storage), [Platform setup](/reference#platform-setup), and [Diagnostics and debugging](/development).
+- **[Build with Atomic](/build):** Write [skills](/skills), [prompt templates](/prompt-templates), [themes](/themes), [extensions](/extensions), [custom models](/models), [custom providers](/custom-provider), or [Atomic packages](/packages), or embed Atomic with the [TypeScript SDK, RPC, or JSON mode](/programmatic).
+- **[Reference index](/reference):** Look up [CLI options](/reference/cli), [Slash commands](/slash-commands), [Settings](/settings), [Environment variables](/environment-variables), [Keybindings](/keybindings), [Built-in tools](/tools), [Codemode](/codemode), [MCP servers](/mcp-servers), [Web access](/web-access), [Session storage](/storage), [Platform setup](/reference#platform-setup), and [Diagnostics and debugging](/development).

@@ -1,65 +1,69 @@
 ---
 title: "Run your first session"
 sidebarTitle: "Run your first session"
-description: "Complete first-time setup, run your first task in a repository, inspect background work, and verify saved sessions."
+description: "Complete first-time setup, finish a real task in your repository, verify the saved session, and explore built-in tools and skills."
 ---
 
-**Outcome:** You complete first-time setup, finish one interactive task in a repository, and verify that the session was saved.
+This walkthrough guides you through first-time setup, running a bounded task in a repository, confirming that Atomic saved your session, and trying built-in tools and skills.
 
-**Prerequisites:** [Authenticate a provider](/getting-started/authentication) is complete.
+## Before you begin
 
-## Start Atomic and finish first-time setup
+Complete [Authenticate a provider](/getting-started/authentication) so Atomic has at least one working model provider.
 
-Start Atomic inside a repository directory:
+## Start Atomic and complete first-time setup
+
+Change into a project repository and start Atomic:
 
 ```bash
-cd /path/to/project
+cd PROJECT_DIR
 atomic
 ```
 
-### First-Time Setup wizard
+Replace `PROJECT_DIR` with the path to your repository.
 
-On a fresh install (when using the default `~/.atomic/agent/` directory before `settings.json` exists), interactive mode opens a two-step **First-Time Setup** screen before the prompt:
+### First-time setup
+
+On a fresh install (when using the default `~/.atomic/agent/` directory before `settings.json` exists), interactive mode opens a two-step **First-Time Setup** screen before the editor:
 
 1. **Pick a theme:** Choose **Dark**, **Light**, or **System** (matching your terminal colors). Atomic pre-selects the option matching your detected terminal appearance and updates the theme live as you move through the list.
-2. **Anonymous usage analytics:** Choose **Share anonymous usage data** or **Don't share**. Your choice and a local random tracking ID are written to `~/.atomic/agent/settings.json`. Atomic does not transmit analytics data in this release, and you can change this setting anytime in `/settings`.
+2. **Choose an analytics preference:** Select **Share anonymous usage data** or **Don't share**. Atomic stores your choice and a random local tracking ID in `~/.atomic/agent/settings.json`. Atomic does not transmit analytics data, and you can change this setting anytime in `/settings`.
 
-Use `↑`/`↓` or `j`/`k` to move between choices, `Enter` to continue or finish, and `Esc` or `Ctrl+C` to skip setup without writing `settings.json`.
+Use `↑` and `↓` (or `j` and `k`) to move between choices, `Enter` to continue or finish, and `Esc` or `Ctrl+C` to skip setup without writing `settings.json`.
 
 ### Your first prompt
 
-After setup finishes—on your first empty interactive session launched with no CLI prompt—Atomic displays a brief one-time welcome overview above the input box. Returning users skip both setup and the welcome overview automatically.
+After setup finishes on a fresh empty session launched with no CLI prompt, Atomic shows a brief one-time welcome overview above the input box. Returning sessions skip both setup and the welcome overview.
 
-Type any request to start working, run `/login` to connect a provider, or run `/agents` to browse available subagents.
+Type any request to start working, run `/login` to connect another provider, or run `/agents` to browse available subagents.
 
-## Verify the session
+## Run a task and verify the saved session
 
 <Steps>
-  <Step title="Run a bounded repository task">
-    Ask Atomic to inspect a repository you know:
+  <Step title="Ask Atomic to inspect your repository">
+    Send a bounded prompt about a repository you know:
 
     ```text
     List the top-level directories in this repository and say what each one holds.
     ```
 
-    Atomic streams its response and calls tools such as `read`, `find`, or `bash` inline as it works, then summarizes the directories in your checkout. If it mentions nothing from your repository, exit, `cd` into the repository, and launch `atomic` again.
+    Atomic streams its answer and calls tools such as `read`, `find`, or `bash` inline, then summarizes your checkout's directories.
   </Step>
-  <Step title="Confirm the session saved">
-    Exit Atomic with `/exit`, then open the session picker:
+  <Step title="Confirm that your session saved">
+    Exit Atomic with `/exit`, then open the session picker from the same directory:
 
     ```bash
     atomic -r
     ```
 
-    Your completed session appears at the top of the list. Select it with `Enter`, or run `atomic -c` next time to continue the most recent session immediately.
+    Confirm that your completed session appears at the top of the list. Press `Enter` to reopen it, or run `atomic -c` next time to continue your most recent session immediately.
   </Step>
 </Steps>
 
 ## Explore built-in capabilities
 
-Once your first session works, reach for these capabilities as your tasks grow.
+After your first session succeeds, use subagents, skills, and built-in tools as your tasks grow.
 
-### Delegate a larger task
+### Delegate a larger task {#delegate-a-larger-task}
 
 Ask Atomic to split independent work across background [subagents](/subagents):
 
@@ -67,49 +71,54 @@ Ask Atomic to split independent work across background [subagents](/subagents):
 Ask one subagent to trace the retry logic and another to find its tests. Compare their findings and show me any gaps.
 ```
 
-- Run `/tasks` to inspect background subagents and shells, peek at their output, or send them follow-up instructions.
+- Run `/tasks` to inspect background subagents and shells, read their output, or send them follow-up instructions.
 - Run `/resume` to return to any saved session.
 
-### Top skills to invoke directly
+### Top skills to invoke directly {#top-skills-to-invoke-directly}
 
-Skills are reusable procedures invoked with `/skill:<name>`:
+Skills are reusable procedures that you run with `/skill:SKILL_NAME`. The following bundled skills cover common engineering tasks:
 
 | Skill | When to use | Example |
 | --- | --- | --- |
-| `research-codebase` | Scoped research that writes a grounded summary for one subsystem or question. | `/skill:research-codebase how the rate limiter works in src/middleware/` |
-| `create-spec` | Turn research into an implementation-ready plan. | `/skill:create-spec from research/docs/2026-03-rate-limit.md` |
-| `no-comments` | Audit and remove unnecessary comments, fix comment-masked workarounds, and encode real constraints. | `/skill:no-comments` |
+| `research-codebase` | Write a grounded research summary for one subsystem or question. | `/skill:research-codebase how the rate limiter works in src/middleware/` |
+| `create-spec` | Turn research into an implementation plan. | `/skill:create-spec from research/docs/2026-03-rate-limit.md` |
+| `no-comments` | Audit and remove unnecessary comments, fix workarounds, and encode real constraints. | `/skill:no-comments` |
 | `tdd` | Test-first feature or bug work. | `/skill:tdd` |
 | `impeccable` | Critique or refine web and native frontend UI. | `/skill:impeccable` |
 | `agent-browser` | Drive a real browser for end-to-end UI checks, screenshots, and proof videos. | `/skill:agent-browser` |
-| `agent-desktop` | Drive a native desktop app through its accessibility tree: snapshot, act on a ref, wait for postcondition. | `/skill:agent-desktop` |
-| `qlty` | Lint, auto-format, and measure complexity, duplication, and code smells across languages. | `/skill:qlty check this branch before I hand it off` |
+| `agent-desktop` | Drive a native desktop app through its accessibility tree. | `/skill:agent-desktop` |
+| `qlty` | Lint, auto-format, and check complexity, duplication, and code smells. | `/skill:qlty check this branch before I hand it off` |
 | `liteparse` | Extract text, tables, or values from PDF, DOCX, PPTX, XLSX, and images locally. | `/skill:liteparse` |
 | `show-me` | Explain topics visually with diagrams, code sketches, or focused HTML views. | `/skill:show-me` |
 
-Atomic bundles these skills with every release, and you can add your own user or project skills. `agent-browser`, `agent-desktop`, `qlty`, and `liteparse` require their corresponding external CLI tools to be installed on your machine. See [Skills](/skills) for discovery and authoring details.
+Atomic bundles these skills with every release, and you can add your own user or project skills. `agent-browser`, `agent-desktop`, `qlty`, and `liteparse` require their external CLIs on your machine. See [Use and organize skills](/skills) for discovery and authoring rules.
 
-### Built-in tools
+### Built-in tools {#built-in-tools}
 
-By default, Atomic gives the model these core coding tools (see [Built-in tools](/tools) for full inputs and options):
+By default, Atomic provides the model with these core coding tools (see [Built-in tools](/tools) for every input and option):
 
-- **`read`:** Read files, directories, images, archives, URLs, and SQLite databases (using table/row selectors).
+- **`read`:** Read files, directories, images, archives, URLs, and SQLite databases (using table and row selectors).
 - **`bash`:** Run shell commands.
-- **`kill`:** Stop background shell tasks by task ID.
+- **`kill`:** Stop background shell or history tasks by task ID.
 - **`edit`:** Patch files with exact text replacement.
 - **`write`:** Create or overwrite files.
 - **`find`:** Find files by glob pattern.
 - **`search`:** Search file contents with regular expressions.
 - **`ask_user_question`:** Prompt you with structured choices or text questions in the terminal UI.
 - **`todo`:** Track file-based todos for multi-step work.
-- **`codemode`:** Compose permitted tool calls inside a sandboxed JavaScript runtime (see [Codemode](/codemode)).
+- **`codemode`:** Compose permitted tool calls inside a sandboxed JavaScript runtime. See [Codemode](/codemode).
 
-On native Windows, `powershell` is also enabled when a PowerShell executable is available. Bundled integration tools—including `subagent`, `intercom`, `web_search`, and `fetch_content`—are enabled alongside the coding tools by default. Run `/tools` anytime to see every active tool.
+On native Windows, `powershell` is also enabled when a PowerShell executable is available. Built-in integration tools—including `subagent`, `intercom`, `web_search`, and `fetch_content`—are enabled alongside the coding tools by default. Run `/tools` anytime to list every active tool.
 
 <Note>
-Atomic runs in your current working directory and can edit files or run shell commands with your OS permissions. Work inside a Git repository (or rely on [Worktree snapshots](/worktree-snapshots)) for easy rollback, and see [Security](/security) for trust boundaries.
+Atomic runs in your current working directory and edits files or runs shell commands with your OS permissions. Work inside a Git repository (or use [Worktree snapshots](/worktree-snapshots)) for easy rollback, and review [Security](/security) for trust boundaries.
 </Note>
 
-## Next step
+## Troubleshoot your first session
+
+- **Atomic gives generic answers instead of reading your repo:** Check that you started `atomic` inside the repository directory (`pwd`), not your home directory. Exit, `cd` into the repository, and run `atomic` again.
+- **Session doesn't appear in `atomic -r`:** Confirm you didn't pass `--no-session` and that you ran `atomic -r` from the same folder (or press `Tab` inside `/resume` to show sessions across all folders).
+
+## Next steps
 
 Continue to [Add project instructions](/getting-started/project-instructions).

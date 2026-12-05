@@ -1,21 +1,26 @@
 ---
 title: "Quickstart"
 sidebarTitle: "Quickstart"
-description: "Install Atomic, authenticate a model provider, run your first session, and add project instructions."
+description: "Install Atomic, connect a model provider, run your first session, and add project instructions."
 ---
 
-**Outcome:** Atomic is installed, connected to a model provider, and has completed a real task in your repository.
+This guide takes you from a fresh terminal to a working Atomic setup. By the end, Atomic is installed, connected to a model provider, has completed a task in your repository, and reads your project instructions.
 
-## Prerequisites
+For full install options, see [Install Atomic](/getting-started/installation). For programmatic or CI integration, see [Run Atomic non-interactively](/guides/non-interactive).
 
-- **Native installer:** On macOS, Linux, or WSL, have `curl` and `tar` available. On Windows, use PowerShell.
-- **Model provider:** A supported subscription or account login (`/login`), an API key, or a local `llama.cpp` server.
+## Before you begin
 
-## Get up and running
+Make sure you have:
+
+- **macOS, Linux, or WSL:** `curl` and `tar` available in your shell.
+- **Windows:** PowerShell.
+- **A model provider:** A supported subscription or account login for `/login`, a provider API key, or a local `llama.cpp` server.
+
+## Install and run your first task
 
 <Steps>
-  <Step title="Native install (recommended)">
-    Run the command for your system. If you use WSL, run the macOS/Linux/WSL command inside your WSL terminal.
+  <Step title="Install Atomic with the native installer">
+    Run the command for your operating system. On WSL, run the macOS, Linux, and WSL command inside your WSL terminal:
 
     <Tabs>
       <Tab title="macOS, Linux, WSL">
@@ -30,21 +35,23 @@ description: "Install Atomic, authenticate a model provider, run your first sess
       </Tab>
     </Tabs>
 
-    Open a new terminal and verify the install:
+    Open a new terminal and confirm that `atomic` is on your `PATH`:
 
     ```bash
     atomic --version
     ```
 
-    If you installed Atomic with npm, pnpm, or Bun, [switch to the native installer](/getting-started/installation#switch-to-the-native-installer). See [Advanced installation options](/getting-started/installation#advanced-installation-options) if you need to use a package manager.
+    The command prints the installed Atomic version.
+
+    If you already installed Atomic with npm, pnpm, or Bun, [switch to the native installer](/getting-started/installation#switch-to-the-native-installer). If you need a package manager, see [Advanced installation options](/getting-started/installation#advanced-installation-options).
   </Step>
 
-  <Step title="Authenticate a provider">
+  <Step title="Sign in to a model provider">
     Connect a subscription, sign in from your shell, or export an API key:
 
     <Tabs>
       <Tab title="Interactive /login">
-        Start Atomic and run `/login`, then pick a subscription, account, or API key provider:
+        Start Atomic and run `/login`, then choose a subscription, account, or API key provider:
 
         ```bash
         atomic
@@ -62,25 +69,29 @@ description: "Install Atomic, authenticate a model provider, run your first sess
         ```
       </Tab>
       <Tab title="API key">
-        Export an API key before launching Atomic:
+        Export an API key before starting Atomic:
 
         ```bash
-        export ANTHROPIC_API_KEY=sk-ant-...
+        export ANTHROPIC_API_KEY="API_KEY"
         atomic
         ```
+
+        Replace `API_KEY` with your Anthropic API key.
       </Tab>
     </Tabs>
 
-    See [Authenticate a provider](/getting-started/authentication) for all login flows and verification steps.
+    See [Authenticate a provider](/getting-started/authentication) for all sign-in flows and verification commands.
   </Step>
 
-  <Step title="Run your first session">
-    Start Atomic inside a repository. On a fresh install, Atomic opens a brief two-step **First-Time Setup** screen (theme and analytics preference) before showing the prompt.
+  <Step title="Run a task in your repository">
+    Open your project directory and start Atomic:
 
     ```bash
-    cd /path/to/project
+    cd PROJECT_DIR
     atomic
     ```
+
+    Replace `PROJECT_DIR` with the path to your repository. On a fresh install, Atomic opens a two-step **First-Time Setup** screen (theme and analytics preference) before showing the prompt.
 
     Ask Atomic to inspect the repository:
 
@@ -88,21 +99,25 @@ description: "Install Atomic, authenticate a model provider, run your first sess
     List the top-level directories in this repository and say what each one holds.
     ```
 
+    Confirm that Atomic reads your checkout and lists real directories from your repository.
+
     - Run `/tasks` to inspect background subagents and shells.
-    - Run `/skill:<name>` to invoke a reusable skill directly (see [Top skills to invoke directly](/getting-started/first-session#top-skills-to-invoke-directly)).
+    - Run `/skill:SKILL_NAME` to run a reusable skill directly (see [Top skills to invoke directly](/getting-started/first-session#top-skills-to-invoke-directly)).
     - Ask Atomic to split independent work across subagents (see [Delegate a larger task](/getting-started/first-session#delegate-a-larger-task)).
 
-    See [Run your first session](/getting-started/first-session) for the full walkthrough and [built-in tools](/getting-started/first-session#built-in-tools).
+    See [Run your first session](/getting-started/first-session) for the full walkthrough and [Built-in tools](/getting-started/first-session#built-in-tools).
   </Step>
 
   <Step title="Add project instructions">
-    Create an `AGENTS.md` file in your repository root with your build commands, test commands, and coding conventions, then run `/reload` so Atomic picks it up immediately.
+    Create an `AGENTS.md` file in your repository root with your build commands, test commands, and coding conventions, then run `/reload` so Atomic picks up your changes right away.
 
-    See [Add project instructions](/getting-started/project-instructions) for precedence rules and system prompt files.
+    See [Add project instructions](/getting-started/project-instructions) for file precedence and system prompt overrides.
   </Step>
 </Steps>
 
-## Try common workflows
+## Try everyday workflows
+
+After your first task succeeds, try these common shortcuts and commands.
 
 ### Reference files and images
 
@@ -113,11 +128,11 @@ atomic @README.md "Summarize this"
 atomic @src/app.ts @src/app.test.ts "Review these together"
 ```
 
-Paste images into the editor with `Cmd+V` on macOS, `Ctrl+V` on Linux (or inside tmux on macOS), and `Alt+V` or `Ctrl+V` on Windows and WSL, or drag images directly into supported terminals.
+Paste images into the editor with `Cmd+V` on macOS, `Ctrl+V` on Linux (or inside tmux on macOS), and `Alt+V` or `Ctrl+V` on Windows and WSL. You can also drag images into supported terminals.
 
 ### Run shell commands
 
-Prefix a command in the editor with `!` to run it and include its output in the model context, or `!!` to run it locally without sending output to the model:
+Start a line with `!` to run a shell command and include its output in the conversation, or `!!` to run it locally without sending its output to the model:
 
 ```text
 !npm test
@@ -125,25 +140,29 @@ Prefix a command in the editor with `!` to run it and include its output in the 
 
 ### Switch models and thinking levels
 
-- `/model` or `Ctrl+L`: open the model selector (`←`/`→` adjusts thinking effort on reasoning models).
+Use these commands and shortcuts to change models or reasoning depth mid-session:
+
+- `/model` or `Ctrl+L`: open the model picker (`←` and `→` adjust thinking effort on reasoning models).
 - `Shift+Tab`: cycle the thinking level.
-- `Ctrl+P` / `Shift+Ctrl+P` (`Alt+P` on Windows and WSL): cycle forward or backward through scoped models.
+- `Ctrl+P` and `Shift+Ctrl+P` (`Alt+P` on Windows and WSL): cycle forward or backward through scoped models.
 
 ### Continue or branch a session
 
-Sessions auto-save per working directory:
+Atomic saves sessions automatically per working directory. Resume or organize them from the shell:
 
 ```bash
-atomic -c                    # Continue the most recent session
-atomic -r                    # Pick from saved sessions
-atomic --name "my task"      # Set a display name at startup
-atomic --session <id|prefix> # Open by exact ID or unique 8-hex prefix
-atomic --import <file.jsonl> # Import an exported JSONL session
+atomic -c                       # Continue the most recent session
+atomic -r                       # Pick from saved sessions
+atomic --name "my task"         # Set a display name at startup
+atomic --session SESSION_ID     # Open by exact ID or unique 8-hex prefix
+atomic --import EXPORT_FILE     # Import an exported .jsonl session
 ```
+
+Replace `SESSION_ID` with an exact session ID or unique 8-character hexadecimal prefix, and `EXPORT_FILE` with the path to a `.jsonl` export.
 
 Inside interactive mode, use `/resume`, `/new`, `/tree`, `/fork`, and `/clone`. See [Manage sessions](/sessions).
 
-### Run non-interactively
+### Run one-shot commands
 
 Use `-p` (`--print`) for one-shot prompts, or pipe input into `atomic` (non-TTY stdin or stdout enters print mode automatically):
 
@@ -153,13 +172,21 @@ cat README.md | atomic -p "Summarize this text"
 atomic -p @screenshot.png "What's in this image?"
 ```
 
-Use `--mode json` for a JSON event stream or `--mode rpc` for stdin/stdout process integration. See [Non-interactive mode](/guides/non-interactive).
+Use `--mode json` for a JSON event stream or `--mode rpc` to drive Atomic over stdin and stdout. See [Run Atomic non-interactively](/guides/non-interactive).
+
+## Troubleshoot setup issues
+
+If something goes wrong on your first run, check these common causes:
+
+- **`atomic: command not found` after installing:** Open a new terminal or run the `PATH` command printed by the installer. On macOS and Linux, the default launcher is `~/.local/bin/atomic`.
+- **Empty `/model` list:** Confirm you completed `/login` or exported the provider's API key in the same shell. Run `atomic auth check --provider PROVIDER_ID` (for example `anthropic` or `openai`) to confirm credentials are ready.
+- **Project `AGENTS.md` ignored:** Atomic skips repository instructions until you trust the project. Run `/trust` inside Atomic or pass `--approve` (`-a`) in non-interactive runs. See [Security](/security).
 
 ## Next steps
 
 <Columns cols={2}>
   <Card title="How Atomic works" href="/how-atomic-works">
-    Understand the agent loop, two-process terminal UI, context assembly, and trust model.
+    Understand turns, context assembly, compaction, and project trust.
   </Card>
   <Card title="Use interactive mode" href="/usage">
     Learn editor shortcuts, message queueing, startup typing, and prompt history search.
@@ -167,15 +194,15 @@ Use `--mode json` for a JSON event stream or `--mode rpc` for stdin/stdout proce
   <Card title="Choose a model" href="/models/choose-a-model">
     Compare subscriptions, API keys, local llama.cpp models, and scoped model cycling.
   </Card>
-  <Card title="Context and compaction" href="/compaction">
+  <Card title="Manage context and compaction" href="/compaction">
     Keep long sessions within budget with memory compaction or custom remote compactors.
   </Card>
-  <Card title="Subagents and orchestration" href="/subagents">
-    Delegate independent work to background subagents, coordinate via Intercom, and verify results.
+  <Card title="Run subagents" href="/subagents">
+    Delegate independent work to background subagents, coordinate with Intercom, and verify results.
   </Card>
-  <Card title="Security and isolation" href="/security">
+  <Card title="Security" href="/security">
     Review project trust, OS tool permissions, and container isolation before running untrusted code.
   </Card>
 </Columns>
 
-Also explore [Slash commands](/slash-commands), [Custom compaction models](/compaction/custom-compactors), [Worktree snapshots](/worktree-snapshots), [Resume on any machine](/guides/resume-on-any-machine), [Storage](/storage), [MCP servers](/mcp-servers), [CLI reference](/reference/cli), and [Platform setup](/reference#platform-setup) ([Windows](/windows), [Terminal setup](/terminal-setup), [tmux](/tmux), [Herdr](/herdr), [Shell aliases](/shell-aliases)).
+Also explore [Slash commands](/slash-commands), [Custom compaction models](/compaction/custom-compactors), [Worktree snapshots](/worktree-snapshots), [Resume on any machine](/guides/resume-on-any-machine), [Session storage](/storage), [MCP servers](/mcp-servers), [CLI reference](/reference/cli), and [Platform setup](/reference#platform-setup) ([Windows](/windows), [Terminal setup](/terminal-setup), [tmux](/tmux), [Herdr](/herdr), [Shell aliases](/shell-aliases)).
