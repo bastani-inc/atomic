@@ -1009,8 +1009,10 @@ jobs:
     # `npm run check` now also walks the call graph for blocking calls (about 25 s more), so 6 minutes. A cold job
     # also builds the native binding (over 4.5 minutes in run 44226304327) and may retry the Rust install (4 minutes).
     # The native panic output tests build the crate's tests without a build cache in 23 s on 4 local cores; allow
-    # 2 minutes: 6 + 5 + 4 + 2 = 17. The bindings cache below keeps the binding build off a warm job.
-    timeout-minutes: 17
+    # 2 minutes. Rust formatting and lints took 6 s together in run 47523093319, and clippy alone checks the
+    # workspace without a build cache in 13 s with 4 local build jobs; allow 1 minute: 6 + 5 + 4 + 2 + 1 = 18. The
+    # bindings cache below keeps the binding build off a warm job.
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
