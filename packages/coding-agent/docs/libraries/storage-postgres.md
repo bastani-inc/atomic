@@ -6,9 +6,7 @@ description: "Connect Atomic CLI or TypeScript SDK apps to PostgreSQL 16+ sessio
 
 Use `@bastani/atomic-storage-postgres` to store Atomic sessions and Intercom multi-node routing in one shared [PostgreSQL](https://www.postgresql.org) database across multiple machines or SDK hosts. Unlike the six core libraries in [Standalone libraries](/libraries), Atomic doesn't bundle this session storage adapter into `@bastani/atomic`; install it only when you use PostgreSQL session storage.
 
-Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage; see [Storage](/storage) and [Worktree snapshots](/worktree-snapshots).
-
-This page covers installing the package, connecting from the TypeScript SDK, configuring `PostgresDatabaseOptions`, cloud IAM auth, TLS, proxies, and CLI setup. For database role creation SQL, migrations, and server administration, see [PostgreSQL setup](/storage/postgres). For all four SDK session stores and `createAgentSessionRuntime()`, see [Configure session storage](/sdk/storage).
+This page covers installing the package, connecting from the TypeScript SDK, configuring `PostgresDatabaseOptions`, cloud IAM auth, TLS, proxies, and CLI setup. For database role creation SQL, migrations, and server administration, see [PostgreSQL setup](/storage/postgres). For all four SDK session stores and `createAgentSessionRuntime()`, see [Configure session storage](/sdk/storage). For repository snapshots, see [Worktree snapshots](/worktree-snapshots).
 
 ## Before you begin
 

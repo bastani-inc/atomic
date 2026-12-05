@@ -39,7 +39,7 @@ Atomic bundles six core libraries inside `@bastani/atomic` and provides them to 
 
 ## Add the PostgreSQL session storage adapter
 
-Atomic doesn't bundle remote SQL session storage inside `@bastani/atomic`. Install the optional PostgreSQL adapter when you store sessions or Intercom multi-node routing in a shared PostgreSQL 16+ database. Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage; see [Storage](/storage) and [Worktree snapshots](/worktree-snapshots).
+Atomic doesn't bundle remote SQL session storage inside `@bastani/atomic`. Install the optional PostgreSQL adapter when you store sessions or Intercom multi-node routing in a shared PostgreSQL 16+ database; see [Storage](/storage).
 
 <Columns cols={2}>
   <Card title="@bastani/atomic-storage-postgres" href="/libraries/storage-postgres">
