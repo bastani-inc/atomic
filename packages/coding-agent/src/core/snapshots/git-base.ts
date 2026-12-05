@@ -7,7 +7,7 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createWriteStream, type Dirent } from "node:fs";
-import { lstat, mkdir, open, readdir, rename, stat, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import type { SnapshotObjectStore } from "../snapshot-storage/index.js";
 import { sanitizeRemoteUrl, toPosixRelPath } from "./policy.js";
@@ -567,38 +567,378 @@ export interface UnpushedBundleCaptureResult {
 	readonly size?: number;
 	readonly sha256?: string;
 	readonly commits?: number;
+	readonly baseCommit?: string;
+	readonly baseRef?: string;
+}
+
+const PUBLISHED_REFS_CACHE_FILENAME = "atomic-snapshot-published-refs.json";
+const HEX_OID_RE = /^[0-9a-f]{40,64}$/iu;
+const LS_REMOTE_TIMEOUT_MS = 5000;
+const MAX_LOCAL_TAGS_TO_CHECK = 16;
+
+interface PublishedRefsCache {
+	readonly version: 1;
+	/** Map of `<remoteName>\0<refName>` -> confirmed commit OID on that remote. */
+	readonly refs: Record<string, string>;
+}
+
+async function readPublishedRefsCache(gitDir: string): Promise<Record<string, string>> {
+	try {
+		const raw = await readFile(join(gitDir, PUBLISHED_REFS_CACHE_FILENAME), "utf8");
+		const parsed = JSON.parse(raw) as Partial<PublishedRefsCache>;
+		if (parsed.version === 1 && parsed.refs && typeof parsed.refs === "object") {
+			return { ...parsed.refs };
+		}
+	} catch {
+		// Cache absent or unreadable.
+	}
+	return {};
+}
+
+async function writePublishedRefsCache(gitDir: string, refs: Record<string, string>): Promise<void> {
+	try {
+		const dest = join(gitDir, PUBLISHED_REFS_CACHE_FILENAME);
+		const tmp = join(gitDir, `.${PUBLISHED_REFS_CACHE_FILENAME}.${process.pid}.${randomUUID()}.tmp`);
+		await writeFile(tmp, `${JSON.stringify({ version: 1, refs }, null, 2)}\n`, { mode: 0o600 });
+		await rename(tmp, dest).catch(() => unlink(tmp).catch(() => {}));
+	} catch {
+		// Cache persistence is best-effort.
+	}
+}
+
+function withNonInteractiveRemoteEnv(env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const base = env ?? process.env;
+	return {
+		...base,
+		GIT_TERMINAL_PROMPT: "0",
+		...(base.GIT_SSH_COMMAND === undefined ? { GIT_SSH_COMMAND: "ssh -o BatchMode=yes -o ConnectTimeout=5" } : {}),
+	};
+}
+
+function combineSignalWithTimeout(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+	const timeout = AbortSignal.timeout(timeoutMs);
+	return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
 /**
- * Captures local commits not yet present on any remote tracking ref as a compact Git bundle so
- * another machine can materialize the base commit even when the user has not pushed.
+ * Discovers commit OIDs already published on configured remotes beyond `refs/remotes/*`:
+ * 1. Commits recorded in `<gitDir>/FETCH_HEAD` from remote fetches (e.g. `git fetch origin <sha>`)
+ * 2. Local tags merged into `HEAD` that are confirmed advertised on a configured remote via
+ *    targeted `git ls-remote` (cached per-worktree in `<gitDir>/atomic-snapshot-published-refs.json`),
+ *    with offline fallback to explicit single-tag clone refspecs (`+refs/tags/<t>:refs/tags/<t>`)
+ * 3. Remote `HEAD` when the repo has no `refs/remotes/*` (detached clones)
+ */
+async function discoverPublishedBoundary(
+	repoRoot: string,
+	gitDir: string,
+	head: string,
+	options: { readonly env?: NodeJS.ProcessEnv; readonly signal?: AbortSignal } = {},
+): Promise<{ readonly publishedOids: readonly string[]; readonly baseRef?: string }> {
+	const remotesRes = await runGitAsync(["remote"], {
+		cwd: repoRoot,
+		env: options.env,
+		signal: options.signal,
+	});
+	const remoteNames =
+		remotesRes.exitCode === 0
+			? remotesRes.stdout
+					.toString("utf8")
+					.split(/\r?\n/u)
+					.map((r) => r.trim())
+					.filter(Boolean)
+			: [];
+	if (remoteNames.length === 0) {
+		return { publishedOids: [] };
+	}
+
+	const publishedOids = new Set<string>();
+	const oidToRef = new Map<string, string>();
+	const recordConfirmed = (oid: string, refName?: string): void => {
+		publishedOids.add(oid);
+		if (refName && !oidToRef.has(oid)) {
+			oidToRef.set(oid, refName);
+		}
+	};
+
+	const isLocalCommit = async (oid: string): Promise<boolean> => {
+		if (!HEX_OID_RE.test(oid)) return false;
+		const res = await runGitAsync(["cat-file", "-e", `${oid}^{commit}`], {
+			cwd: repoRoot,
+			env: options.env,
+			signal: options.signal,
+		});
+		return res.exitCode === 0;
+	};
+
+	// 1. Check `<gitDir>/FETCH_HEAD` for commits fetched directly from a remote (0 ms, no network).
+	try {
+		const fetchHead = await readFile(join(gitDir, "FETCH_HEAD"), "utf8");
+		for (const line of fetchHead.split(/\r?\n/u)) {
+			const trimmed = line.trim();
+			if (!trimmed) continue;
+			const firstTab = trimmed.indexOf("\t");
+			const oid = (firstTab >= 0 ? trimmed.slice(0, firstTab) : (trimmed.split(/\s+/u)[0] ?? "")).trim();
+			const desc = firstTab >= 0 ? trimmed.slice(firstTab + 1) : "";
+			// Ignore local unbundling fetches created by restoreSnapshot.
+			if (desc.includes("restore-bundle-") || desc.includes(".bundle")) continue;
+			if (await isLocalCommit(oid)) {
+				publishedOids.add(oid);
+			}
+		}
+	} catch {
+		// No FETCH_HEAD (for example right after `git clone -b <tag>`).
+	}
+
+	// If FETCH_HEAD already covers HEAD, we are done with zero network calls.
+	if (publishedOids.has(head)) {
+		return { publishedOids: [...publishedOids] };
+	}
+
+	// 2. Collect local tags merged into HEAD (newest first).
+	const tagsRes = await runGitAsync(
+		[
+			"for-each-ref",
+			"--merged",
+			head,
+			"--sort=-creatordate",
+			"--format=%(refname) %(objectname) %(*objectname)",
+			"refs/tags",
+		],
+		{ cwd: repoRoot, env: options.env, signal: options.signal },
+	);
+	const localTags: { readonly refName: string; readonly commitOid: string }[] = [];
+	if (tagsRes.exitCode === 0) {
+		for (const line of tagsRes.stdout.toString("utf8").split(/\r?\n/u)) {
+			const parts = line.trim().split(/\s+/u);
+			const refName = parts[0];
+			const objOid = parts[1];
+			const peeledOid = parts[2];
+			const commitOid = peeledOid && HEX_OID_RE.test(peeledOid) ? peeledOid : objOid;
+			if (refName && commitOid && HEX_OID_RE.test(commitOid)) {
+				localTags.push({ refName, commitOid });
+				if (localTags.length >= MAX_LOCAL_TAGS_TO_CHECK) break;
+			}
+		}
+	}
+
+	// Check local cache first so repeated saves on a tag clone take 0 ms.
+	const cachedRefs = await readPublishedRefsCache(gitDir);
+	let cacheDirty = false;
+	const uncachedTags: typeof localTags = [];
+	for (const tag of localTags) {
+		let confirmed = false;
+		for (const remote of remoteNames) {
+			if (cachedRefs[`${remote}\0${tag.refName}`] === tag.commitOid) {
+				recordConfirmed(tag.commitOid, tag.refName);
+				confirmed = true;
+				break;
+			}
+		}
+		if (!confirmed) uncachedTags.push(tag);
+	}
+
+	if (publishedOids.has(head)) {
+		const ref = oidToRef.get(head);
+		return { publishedOids: [head], ...(ref ? { baseRef: ref } : {}) };
+	}
+
+	// Targeted `git ls-remote` only for uncached local tags merged into HEAD.
+	if (uncachedTags.length > 0) {
+		const remoteEnv = withNonInteractiveRemoteEnv(options.env);
+		const refPatterns = uncachedTags.flatMap((t) => [t.refName, `${t.refName}^{}`]);
+		let anyLsRemoteSucceeded = false;
+
+		for (const remote of remoteNames) {
+			let lsRes: GitCommandResult;
+			try {
+				lsRes = await runGitAsync(["ls-remote", remote, ...refPatterns], {
+					cwd: repoRoot,
+					env: remoteEnv,
+					signal: combineSignalWithTimeout(options.signal, LS_REMOTE_TIMEOUT_MS),
+				});
+			} catch {
+				continue;
+			}
+			if (lsRes.exitCode !== 0) continue;
+			anyLsRemoteSucceeded = true;
+
+			const advertised = new Map<string, string>();
+			for (const line of lsRes.stdout.toString("utf8").split(/\r?\n/u)) {
+				const tab = line.indexOf("\t");
+				if (tab < 0) continue;
+				const oid = line.slice(0, tab).trim();
+				const ref = line.slice(tab + 1).trim();
+				if (!HEX_OID_RE.test(oid) || !ref) continue;
+				if (ref.endsWith("^{}")) {
+					advertised.set(ref.slice(0, -3), oid);
+				} else if (!advertised.has(ref)) {
+					advertised.set(ref, oid);
+				}
+			}
+
+			for (const tag of uncachedTags) {
+				if (advertised.get(tag.refName) === tag.commitOid) {
+					recordConfirmed(tag.commitOid, tag.refName);
+					cachedRefs[`${remote}\0${tag.refName}`] = tag.commitOid;
+					cacheDirty = true;
+				}
+			}
+		}
+
+		// Offline fallback: if `ls-remote` could not reach any remote, trust explicit single-tag
+		// fetch refspecs created by `git clone -b <tag>` (`+refs/tags/<t>:refs/tags/<t>`).
+		if (!anyLsRemoteSucceeded) {
+			const cfgRes = await runGitAsync(["config", "--get-regexp", "^remote\\.[^.]+\\.fetch$"], {
+				cwd: repoRoot,
+				env: options.env,
+				signal: options.signal,
+			});
+			if (cfgRes.exitCode === 0) {
+				const clonedTagRefs = new Set<string>();
+				for (const line of cfgRes.stdout.toString("utf8").split(/\r?\n/u)) {
+					const m = line.match(/\+?(refs\/tags\/[^:\s]+):(refs\/tags\/[^\s]+)$/u);
+					if (m && m[1] === m[2]) clonedTagRefs.add(m[1]!);
+				}
+				for (const tag of uncachedTags) {
+					if (clonedTagRefs.has(tag.refName)) {
+						recordConfirmed(tag.commitOid, tag.refName);
+					}
+				}
+			}
+		}
+	}
+
+	// 3. If HEAD is still not covered and there are no remote-tracking refs at all, check remote HEAD (1 line).
+	if (!publishedOids.has(head)) {
+		const remoteRefsRes = await runGitAsync(["for-each-ref", "--count=1", "refs/remotes"], {
+			cwd: repoRoot,
+			env: options.env,
+			signal: options.signal,
+		});
+		const hasRemoteTrackingRefs =
+			remoteRefsRes.exitCode === 0 && remoteRefsRes.stdout.toString("utf8").trim().length > 0;
+		if (!hasRemoteTrackingRefs) {
+			const remoteEnv = withNonInteractiveRemoteEnv(options.env);
+			for (const remote of remoteNames) {
+				if (cachedRefs[`${remote}\0HEAD`] === head) {
+					publishedOids.add(head);
+					break;
+				}
+				try {
+					const lsHead = await runGitAsync(["ls-remote", remote, "HEAD"], {
+						cwd: repoRoot,
+						env: remoteEnv,
+						signal: combineSignalWithTimeout(options.signal, LS_REMOTE_TIMEOUT_MS),
+					});
+					if (lsHead.exitCode === 0) {
+						const remoteHeadOid = lsHead.stdout.toString("utf8").trim().split(/\s+/u)[0] ?? "";
+						if (remoteHeadOid && (await isLocalCommit(remoteHeadOid))) {
+							publishedOids.add(remoteHeadOid);
+							cachedRefs[`${remote}\0HEAD`] = remoteHeadOid;
+							cacheDirty = true;
+						}
+					}
+				} catch {
+					// Remote unreachable or timed out; fall through to bundling.
+				}
+			}
+		}
+	}
+
+	if (cacheDirty) {
+		await writePublishedRefsCache(gitDir, cachedRefs);
+	}
+
+	// Pick the published boundary commit closest to HEAD (minimum `git rev-list --count <oid>..<head>`)
+	// so `baseRef` and `bundle.baseCommit` always match the exact prerequisite of any delta bundle.
+	let closestOid: string | undefined;
+	let closestDist = Number.POSITIVE_INFINITY;
+	for (const oid of publishedOids) {
+		if (oid === head) {
+			closestOid = oid;
+			closestDist = 0;
+			break;
+		}
+		const distRes = await runGitAsync(["rev-list", "--count", `${oid}..${head}`], {
+			cwd: repoRoot,
+			env: options.env,
+			signal: options.signal,
+		});
+		if (distRes.exitCode === 0) {
+			const dist = Number.parseInt(distRes.stdout.toString("utf8").trim(), 10);
+			if (Number.isFinite(dist) && dist < closestDist) {
+				closestDist = dist;
+				closestOid = oid;
+			}
+		}
+	}
+
+	const orderedOids = closestOid
+		? [closestOid, ...[...publishedOids].filter((o) => o !== closestOid)]
+		: [...publishedOids];
+	const baseRef = closestOid ? oidToRef.get(closestOid) : undefined;
+
+	return {
+		publishedOids: orderedOids,
+		...(baseRef ? { baseRef } : {}),
+	};
+}
+
+/**
+ * Captures local commits not yet present on any remote tracking ref (or remote-confirmed tag /
+ * `FETCH_HEAD` boundary) as a compact Git bundle so another machine can materialize the base
+ * commit even when the user has not pushed.
  */
 export async function captureUnpushedCommitsBundle(
 	repoRoot: string,
+	gitDir: string,
 	head: string,
 	tempDir: string,
 	maxBytes: number,
 	options: { readonly env?: NodeJS.ProcessEnv; readonly signal?: AbortSignal } = {},
 ): Promise<UnpushedBundleCaptureResult> {
-	const countRes = await runGitAsync(["rev-list", "--count", head, "--not", "--remotes"], {
+	// Fast path (purely local): if HEAD is already reachable from `refs/remotes/*`, nothing is unpushed.
+	const fastCountRes = await runGitAsync(["rev-list", "--count", head, "--not", "--remotes"], {
 		cwd: repoRoot,
 		env: options.env,
 		signal: options.signal,
 	});
-	if (countRes.exitCode !== 0) return { kind: "none" };
-	const unpushedCount = Number.parseInt(countRes.stdout.toString("utf8").trim(), 10);
-	if (!Number.isFinite(unpushedCount) || unpushedCount <= 0) {
+	if (fastCountRes.exitCode !== 0) return { kind: "none" };
+	const fastCount = Number.parseInt(fastCountRes.stdout.toString("utf8").trim(), 10);
+	if (!Number.isFinite(fastCount) || fastCount <= 0) {
 		return { kind: "none" };
+	}
+
+	// Check additional remote-confirmed boundaries (`FETCH_HEAD`, remote-advertised tags, remote HEAD)
+	// so shallow tag clones and detached `git fetch <sha>` checkouts don't bundle published history.
+	const { publishedOids, baseRef } = await discoverPublishedBoundary(repoRoot, gitDir, head, options);
+	const boundaryArgs = ["--not", "--remotes", ...publishedOids];
+
+	let unpushedCount = fastCount;
+	if (publishedOids.length > 0) {
+		const refinedRes = await runGitAsync(["rev-list", "--count", head, ...boundaryArgs], {
+			cwd: repoRoot,
+			env: options.env,
+			signal: options.signal,
+		});
+		if (refinedRes.exitCode === 0) {
+			const refined = Number.parseInt(refinedRes.stdout.toString("utf8").trim(), 10);
+			if (Number.isFinite(refined)) unpushedCount = refined;
+		}
+	}
+	if (unpushedCount <= 0) {
+		return { kind: "none", ...(baseRef ? { baseRef } : {}) };
 	}
 
 	const bundlePath = join(tempDir, `unpushed-${head.slice(0, 12)}.bundle`);
 	// `git bundle create` requires a symbolic ref name (`HEAD`), not a raw commit OID.
-	const bundleRes = await runGitAsync(["bundle", "create", bundlePath, "HEAD", "--not", "--remotes"], {
+	const bundleRes = await runGitAsync(["bundle", "create", bundlePath, "HEAD", ...boundaryArgs], {
 		cwd: repoRoot,
 		env: options.env,
 		signal: options.signal,
 	});
-	if (bundleRes.exitCode !== 0) {
+	const usedBoundary = bundleRes.exitCode === 0;
+	if (!usedBoundary) {
 		// Repository might have zero remote refs at all: bundle full HEAD history.
 		const fullRes = await runGitAsync(["bundle", "create", bundlePath, "HEAD"], {
 			cwd: repoRoot,
@@ -634,6 +974,8 @@ export async function captureUnpushedCommitsBundle(
 		size: st.size,
 		sha256: hash.digest("hex"),
 		commits: unpushedCount,
+		...(usedBoundary && publishedOids[0] ? { baseCommit: publishedOids[0] } : {}),
+		...(baseRef ? { baseRef } : {}),
 	};
 }
 
@@ -704,6 +1046,21 @@ export async function acquireBaseCommit(
 			signal: options.signal,
 		});
 		if (res.exitCode === 0 && (await hasCommit())) return;
+		if (manifest.baseRef) {
+			const refRes = await runGitAsync(["fetch", "--no-tags", remote, manifest.baseRef], {
+				cwd: repoRoot,
+				env: options.env,
+				signal: options.signal,
+			});
+			if (refRes.exitCode === 0 && (await hasCommit())) return;
+		}
+		if (manifest.bundle?.baseCommit) {
+			await runGitAsync(["fetch", "--no-tags", remote, manifest.bundle.baseCommit], {
+				cwd: repoRoot,
+				env: options.env,
+				signal: options.signal,
+			});
+		}
 	}
 
 	// 4. Manifest's unpushed commits bundle (SHA-256 verified before unbundling)
