@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, open, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, beforeEach, describe, it } from "vitest";
+import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import { SnapshotStoreError } from "../../packages/coding-agent/src/core/snapshot-storage/errors.js";
 import {
 	collectSnapshotStoreGarbage,
@@ -16,6 +16,7 @@ import {
 	dataObjectKey,
 	gcLockObjectKey,
 	manifestObjectKey,
+	type SnapshotObjectMeta,
 	type SnapshotObjectStore,
 } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
 import {
@@ -23,6 +24,59 @@ import {
 	prepareSnapshotBase,
 	type SnapshotMountController,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+
+/** Drops the store's Date header from an object description, as a store that sends none would. */
+function withoutDateHeader(meta: SnapshotObjectMeta | undefined): SnapshotObjectMeta | undefined {
+	if (meta === undefined) return undefined;
+	const { storeNow: _dropped, ...rest } = meta;
+	return rest;
+}
+
+/**
+ * A local store whose replies carry no Date header and whose object times follow `storeClockMs`
+ * (which can differ from this machine's clock). Listings carry `listClockMs()` when given.
+ */
+function storeWithOwnClock(
+	local: LocalSnapshotObjectStore,
+	root: string,
+	storeClockMs: () => number,
+	listClockMs?: () => number,
+): SnapshotObjectStore {
+	const stamp = async (key: string): Promise<Date> => {
+		const time = new Date(storeClockMs());
+		await utimes(join(root, ...key.split("/")), time, time);
+		return time;
+	};
+	return {
+		storageType: local.storageType,
+		url: local.url,
+		putIfAbsent: async (k, s, o) => {
+			const res = await local.putIfAbsent(k, s, o);
+			return {
+				created: res.created,
+				bytes: res.bytes,
+				lastModified: res.created ? await stamp(k) : res.lastModified,
+			};
+		},
+		head: async (k, o) => withoutDateHeader(await local.head(k, o)),
+		get: (k, o) => local.get(k, o),
+		getToFile: (k, d, o) => local.getToFile(k, d, o),
+		listPage: async (p, o) => {
+			const { storeNow: _dropped, ...page } = await local.listPage(p, o);
+			return listClockMs === undefined ? page : { ...page, storeNow: new Date(listClockMs()) };
+		},
+		list: (p, o) => local.list(p, o),
+		deleteMany: (k, o) => local.deleteMany(k, o),
+		touch: async (k, o) => {
+			const touched = await local.touch(k, o);
+			if (touched) await stamp(k);
+			return touched;
+		},
+		getHead: (c, o) => local.getHead(c, o),
+		compareAndSwapHead: (c, n, o) => local.compareAndSwapHead(c, n, o),
+		close: () => local.close(),
+	};
+}
 
 /** Mount controller that writes a small sparse image and mounts nothing, so prepared bases need no root. */
 const fileOnlyMountController: SnapshotMountController = {
@@ -751,5 +805,96 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		assert.deepEqual(swept.prunedManifests ?? [], []);
 		assert.ok(await store.head(gen1.manifestKey), "generation 1 manifest must survive the head loss");
 		assert.ok(await store.head(gen1.key), "generation 1 blob must survive the head loss");
+	});
+
+	it("re-creates a blob a collector deleted during a writer stall when the store sends no Date header and the writer's clock runs behind", async () => {
+		const root = join(tempDir, "store");
+		const local = new LocalSnapshotObjectStore(root);
+		// The store's clock runs 6 minutes ahead of this machine's.
+		let storeClockMs = Date.now() + 6 * 60_000;
+		const collectorStore = storeWithOwnClock(
+			local,
+			root,
+			() => storeClockMs,
+			() => storeClockMs,
+		);
+		const writerBase = storeWithOwnClock(local, root, () => storeClockMs);
+		let collected: Awaited<ReturnType<typeof collectSnapshotStoreGarbage>> | undefined;
+		const writerStore: SnapshotObjectStore = {
+			...writerBase,
+			putIfAbsent: async (k, s, o) => {
+				if (k.startsWith("manifests/")) {
+					// The writer stalls 80 s before its manifest; a collector with a 60 s grace runs meanwhile.
+					storeClockMs += 80_000;
+					collected = await collectSnapshotStoreGarbage(collectorStore, { graceSeconds: 60 });
+					storeClockMs += 40_000;
+				}
+				return writerBase.putIfAbsent(k, s, o);
+			},
+		};
+
+		const data = new TextEncoder().encode("blob-written-before-a-long-stall");
+		const hash = sha256Bytes(data);
+		const key = dataObjectKey(hash);
+		const pub = await publishSnapshot(writerStore, {
+			snapshotId: "skewed-writer-snap",
+			blobs: [{ sha256: hash, size: data.byteLength, source: data }],
+			manifestBytes: new TextEncoder().encode(JSON.stringify({ version: 2, blobs: [hash] })),
+			chain: {
+				chainId: "chain-skewed",
+				writerId: "writer-behind",
+				baseFingerprint: "d".repeat(64),
+				expectedHeadGeneration: 0,
+			},
+			graceSeconds: 60,
+		});
+
+		assert.deepEqual(collected?.deleted, [key], "the collector deleted the blob during the stall");
+		assert.equal(pub.headGeneration, 1);
+		assert.equal(pub.restampedBlobs, 1);
+		assert.deepEqual(await local.get(key, { expectedSha256: hash }), data);
+	});
+
+	it("judges grace on the store's clock when listings carry no Date header and this machine's clock runs ahead", async () => {
+		const root = join(tempDir, "store");
+		const local = new LocalSnapshotObjectStore(root);
+		const data = new TextEncoder().encode("fresh-unreferenced-blob");
+		const hash = sha256Bytes(data);
+		const key = dataObjectKey(hash);
+		await local.putIfAbsent(key, data, { sha256: hash, size: data.byteLength });
+		const store = storeWithOwnClock(local, root, () => Date.now());
+
+		vi.useFakeTimers({ toFake: ["Date"] });
+		vi.setSystemTime(Date.now() + 10 * 60_000);
+		let swept: Awaited<ReturnType<typeof collectSnapshotStoreGarbage>>;
+		try {
+			swept = await collectSnapshotStoreGarbage(store, { graceSeconds: 60 });
+		} finally {
+			vi.useRealTimers();
+		}
+		assert.equal(swept.status, "collected");
+		assert.deepEqual(swept.deleted, []);
+		assert.ok(await local.head(key));
+	});
+
+	it("does not expire another collector's lock early because that collector's clock runs behind the store's", async () => {
+		const root = join(tempDir, "store");
+		const store = new LocalSnapshotObjectStore(root);
+		// Written just now by a collector whose clock is 20 minutes behind, with a 15 minute TTL on that clock.
+		const holderNowMs = Date.now() - 20 * 60_000;
+		const lockKey = gcLockObjectKey("00000000-skewed-collector");
+		const lockBytes = new TextEncoder().encode(
+			JSON.stringify({
+				version: 1,
+				gcId: "00000000-skewed-collector",
+				createdAt: new Date(holderNowMs).toISOString(),
+				expiresAt: new Date(holderNowMs + 15 * 60_000).toISOString(),
+			}),
+		);
+		await store.putIfAbsent(lockKey, lockBytes, { sha256: sha256Bytes(lockBytes), size: lockBytes.byteLength });
+
+		const swept = await collectSnapshotStoreGarbage(store, { graceSeconds: 3600 });
+		assert.equal(swept.status, "skipped");
+		assert.ok(await store.head(lockKey), "the other collector's lock must stay");
 	});
 });
