@@ -39,6 +39,9 @@ export const LEGACY_SWEEP_STATE_SOURCES = Object.freeze({
 
 const LEGACY_SWEEP_STATE_PREFIX = "atomic-legacy-sweep:";
 
+/** How many index rows that name no old entry one pass removes from each index table. */
+const ORPHAN_INDEX_ROWS_PER_PASS = 4096;
+
 interface MemorySweepState {
 	cycle?: { startedAt: number; cursor: number };
 	/** Undefined when the count of the walk in progress is not recorded: that walk is started over. */
@@ -681,6 +684,26 @@ export function createLegacySqlSweepAdapter(
 
 		async clearLeftoversWhenNoOldEntries() {
 			return runWriteTransaction(async (tx) => {
+				// Index rows whose entry is gone or is no longer an old snapshot entry name nothing; a clean walk has run,
+				// so they are leftovers, and keeping them would pin blobs forever.
+				const hasEntries = await tableExists(tx, dialect, tEntries);
+				const filter = legacyTypeSqlFilter(dialect, "e.entry_json");
+				for (const table of indexTables) {
+					if (!(await tableExists(tx, dialect, table))) continue;
+					await tx.run(
+						`DELETE FROM ${table} WHERE (session_id, seq) IN (
+							SELECT r.session_id, r.seq FROM ${table} r
+							WHERE ${
+								hasEntries
+									? `NOT EXISTS (SELECT 1 FROM ${tEntries} e WHERE e.session_id = r.session_id AND e.seq = r.seq AND ${filter.sql})`
+									: "true"
+							}
+							LIMIT ?
+						)`,
+						...(hasEntries ? filter.params : []),
+						ORPHAN_INDEX_ROWS_PER_PASS,
+					);
+				}
 				for (const table of indexTables) {
 					if (await hasAnyRow(tx, dialect, table)) return false;
 				}
