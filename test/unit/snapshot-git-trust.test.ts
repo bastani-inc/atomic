@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
-import { withSnapshotWorktreeTrustedByGit } from "../../packages/coding-agent/src/core/snapshots/git-trust.js";
+import {
+	trustSnapshotWorktreeForGit,
+	withSnapshotWorktreeTrustedByGit,
+} from "../../packages/coding-agent/src/core/snapshots/git-trust.js";
 
 const tempDirs: string[] = [];
 
@@ -50,6 +53,19 @@ describe("git trusts a restored snapshot worktree for the session's own commands
 		assert.notEqual(refused.status, 0);
 		assert.match(refused.stderr, /dubious ownership/u);
 		assert.equal(trusted.status, 0, trusted.stderr);
+		assert.equal(readFileSync(globalConfig, "utf8"), before);
+	});
+
+	test("a session trusts the restored worktree in its own environment, through a symlinked path too", async () => {
+		const { repo, env, globalConfig } = repoOwnedByAnotherAccount();
+		const link = `${repo}-link`;
+		symlinkSync(repo, link, "dir");
+		const before = readFileSync(globalConfig, "utf8");
+
+		await trustSnapshotWorktreeForGit(link, env);
+
+		assert.equal(gitStatus(repo, env).status, 0, gitStatus(repo, env).stderr);
+		assert.equal(gitStatus(link, env).status, 0, gitStatus(link, env).stderr);
 		assert.equal(readFileSync(globalConfig, "utf8"), before);
 	});
 

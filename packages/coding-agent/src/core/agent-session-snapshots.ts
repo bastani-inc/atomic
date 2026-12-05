@@ -17,6 +17,7 @@ import type { AgentSession } from "./agent-session.js";
 import type { AgentSessionInternalSurface } from "./agent-session-methods.ts";
 import type { SessionManager } from "./session-manager.js";
 import { manifestObjectKey } from "./snapshot-storage/index.js";
+import { trustSnapshotWorktreeForGit } from "./snapshots/git-trust.js";
 import {
 	type AgentSessionCloseOptions,
 	type AgentSessionSnapshotsHandle,
@@ -104,6 +105,10 @@ export async function openSessionSnapshots(options: {
 		if (options.signal?.aborted) throw error;
 		const err = toSnapshotError(error);
 		report = { status: "conversation-only", why: "error", message: err.message, error: err };
+	}
+	// Git refuses a folder another account owns; trust exactly the worktree Atomic just restored or verified.
+	if (report.status === "restored" || report.status === "current") {
+		await trustSnapshotWorktreeForGit(options.cwd).catch(() => {});
 	}
 	const opened = await openNoticeText(report, options);
 	const olderFormat =

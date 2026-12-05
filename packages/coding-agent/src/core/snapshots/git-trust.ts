@@ -8,6 +8,9 @@
  * user's global or system Git config.
  */
 
+import { resolve } from "node:path";
+import { canonicalWorktreePath } from "./markers.js";
+
 /** Returns `env` with `safe.directory` set to `worktree` for Git, added after any config entries already there. */
 export function withSnapshotWorktreeTrustedByGit(env: NodeJS.ProcessEnv, worktree: string): NodeJS.ProcessEnv {
 	const value = worktree.replace(/\\/gu, "/").replace(/(.)\/+$/u, "$1");
@@ -22,4 +25,19 @@ export function withSnapshotWorktreeTrustedByGit(env: NodeJS.ProcessEnv, worktre
 		[`GIT_CONFIG_KEY_${existing}`]: "safe.directory",
 		[`GIT_CONFIG_VALUE_${existing}`]: value,
 	};
+}
+
+/**
+ * Makes this process's git commands, and every program it starts (the session's tool shells), trust the snapshot
+ * worktree at `worktree`: both the path as given and its canonical path, since Git compares the folder it resolved.
+ */
+export async function trustSnapshotWorktreeForGit(
+	worktree: string,
+	env: NodeJS.ProcessEnv = process.env,
+): Promise<void> {
+	let next = withSnapshotWorktreeTrustedByGit(env, resolve(worktree));
+	next = withSnapshotWorktreeTrustedByGit(next, await canonicalWorktreePath(worktree));
+	for (const [key, value] of Object.entries(next)) {
+		if (env[key] !== value) env[key] = value;
+	}
 }
