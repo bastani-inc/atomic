@@ -219,6 +219,9 @@ export async function checkoutBaseRepository(
 	}
 	await rm(join(options.dir, ".git", "FETCH_HEAD"), { force: true });
 	await addVolumeRootExcludes(options.dir);
+	// Git for Windows records the volume's temporary mount folder as `core.worktree` when it initialises a
+	// repository at a volume root; every later mount of the image is at another folder.
+	await git(["config", "--unset-all", "core.worktree"]);
 	return { head: commit };
 }
 

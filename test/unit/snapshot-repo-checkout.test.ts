@@ -6,13 +6,15 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
+	renameSync,
 	rmSync,
 	statSync,
 	truncateSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { prepareSnapshotBase, type SnapshotMountController } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
@@ -135,6 +137,19 @@ function repoState(dir: string, env: NodeJS.ProcessEnv): Record<string, string> 
 	};
 }
 
+function filesUnderGitDirContaining(repo: string, needles: readonly string[]): string[] {
+	const found: string[] = [];
+	const walk = (folder: string): void => {
+		for (const name of readdirSync(folder)) {
+			const path = join(folder, name);
+			if (statSync(path).isDirectory()) walk(path);
+			else if (needles.some((needle) => readFileSync(path).includes(needle))) found.push(path);
+		}
+	};
+	walk(join(repo, ".git"));
+	return found;
+}
+
 function emptyMountedVolume(): string {
 	const root = makeTempDir("atomic-checkout-dst-");
 	const dir = join(root, "mnt");
@@ -222,6 +237,34 @@ describe("prepared base repository checkout", () => {
 		},
 	);
 
+	test("the checked-out repository keeps working when the image is mounted at another folder", async () => {
+		const source = makeSourceRepo();
+		const dir = emptyMountedVolume();
+		// Git for Windows records the mount folder as core.worktree when it initialises a volume root; a template
+		// config makes `git init` do the same on any host.
+		const template = join(source.root, "template");
+		mkdirSync(template);
+		writeFileSync(join(template, "config"), `[core]\n\tworktree = ${dir.replace(/\\/gu, "/")}\n`);
+
+		await checkoutBaseRepository({
+			dir,
+			repoUrl: source.url,
+			originUrl: source.url,
+			env: {
+				...source.env,
+				GIT_CONFIG_COUNT: "1",
+				GIT_CONFIG_KEY_0: "init.templateDir",
+				GIT_CONFIG_VALUE_0: template,
+			},
+		});
+		const remounted = join(dirname(dir), "remounted");
+		renameSync(dir, remounted);
+
+		assert.deepEqual(filesUnderGitDirContaining(remounted, [dir, dir.replace(/\\/gu, "/")]), []);
+		assert.equal(git(remounted, source.env, ["status", "--porcelain"]), "");
+		assert.equal(realpathSync(git(remounted, source.env, ["rev-parse", "--show-toplevel"])), realpathSync(remounted));
+	});
+
 	test("keeps credentials in the fetch URL out of the repository", async () => {
 		const source = makeSourceRepo();
 		const dir = emptyMountedVolume();
@@ -237,16 +280,7 @@ describe("prepared base repository checkout", () => {
 		await checkoutBaseRepository({ dir, repoUrl: secretUrl, originUrl, env });
 
 		assert.equal(git(dir, source.env, ["config", "--get", "remote.origin.url"]), originUrl);
-		const leaks: string[] = [];
-		const walk = (folder: string): void => {
-			for (const name of readdirSync(folder)) {
-				const path = join(folder, name);
-				if (statSync(path).isDirectory()) walk(path);
-				else if (readFileSync(path).includes("s3cret")) leaks.push(path);
-			}
-		};
-		walk(join(dir, ".git"));
-		assert.deepEqual(leaks, []);
+		assert.deepEqual(filesUnderGitDirContaining(dir, ["s3cret"]), []);
 	});
 
 	test("refuses a ref that would be read as a git option", async () => {
