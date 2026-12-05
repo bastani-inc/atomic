@@ -268,21 +268,15 @@ Sessions auto-save per working directory in the default local SQLite session sto
 Use the following CLI flags to open, import, name, or fork sessions:
 
 ```bash
-atomic -c                         # Continue the most recent session
-atomic -r                         # Browse and pick a past session
-atomic --no-session               # No resumable session (released history might use disk)
-atomic --session SESSION_ID       # Open an exact ID or unique 8-hex UUID prefix
-atomic --import EXPORT_FILE       # Import a format-4 JSONL export into storage
-atomic --session-id PROJECT_ID    # Open or create an exact project-local session ID
-atomic --name "Refactor"          # Set the session display name
-atomic --fork SESSION_ID          # Fork an exact ID or unique 8-hex UUID prefix
+atomic -c                    # Continue the most recent session
+atomic -r                    # Browse and pick a past session
+atomic --no-session          # No resumable session (released history might use disk)
+atomic --session <id|prefix> # Open an exact ID or unique 8-hex UUID prefix
+atomic --import <file>       # Import a format-4 JSONL export into storage
+atomic --session-id <id>     # Open or create an exact project-local session ID
+atomic --name "Refactor"     # Set the session display name
+atomic --fork <id|prefix>    # Fork an exact ID or unique 8-hex UUID prefix
 ```
-
-Replace the following:
-
-- `SESSION_ID`: An exact session ID or unique 8-hex UUID prefix.
-- `EXPORT_FILE`: The path to a format-4 JSONL export file.
-- `PROJECT_ID`: An exact project-local session ID to open or create.
 
 Run `/session` interactively to copy the current session ID for `--session`, `--session-id`, or `--fork`.
 
@@ -553,33 +547,29 @@ The following subcommands manage packages, authentication, integrations, storage
 
 ```bash
 # Packages and resources
-atomic install SOURCE [-l]          # Install package (-l for project-local)
-atomic remove SOURCE [-l]           # Remove package (alias: uninstall)
-atomic update [SOURCE|self|atomic]  # Update Atomic or one package
-atomic update --all                 # Update Atomic and packages
-atomic update --extensions          # Update packages only
-atomic update --models              # Force-refresh authenticated model catalogs
-atomic update --self                # Update Atomic only
-atomic update --self --force        # Reinstall Atomic even if current
-atomic update --extension SOURCE    # Update one package
-atomic list                         # List installed packages
-atomic config [-l]                  # Enable or disable package resources
+atomic install <source> [-l]         # Install package (-l for project-local)
+atomic remove <source> [-l]          # Remove package (alias: uninstall)
+atomic update [source|self|atomic]   # Update Atomic or one package
+atomic update --all                  # Update Atomic and packages
+atomic update --extensions           # Update packages only
+atomic update --models               # Force-refresh authenticated model catalogs
+atomic update --self                 # Update Atomic only
+atomic update --self --force         # Reinstall Atomic even if current
+atomic update --extension <source>   # Update one package
+atomic list                          # List installed packages
+atomic config [-l]                   # Enable or disable package resources
 
 # Credentials, usage, integrations, and storage
-atomic auth {login|logout|check|print-api-key|print-bearer-token}
-atomic usage [--json]               # Show usage for signed-in accounts
-atomic mcp {add|remove|list|login|logout}
-atomic storage {status|join|migrate|move-snapshot-chunks|search-session|export|import}
-atomic team status
-atomic intercom {status|restart|upgrade}
-atomic blueprint {cache-key|prebuild}  # Blueprint cache keys and worktree prebuilds
+atomic auth <command>                # login, logout, check, print-api-key, print-bearer-token
+atomic usage [--json]                # Show usage for signed-in accounts
+atomic mcp <command>                 # add, remove, list, login, logout
+atomic storage <command>             # status, join, migrate, move-snapshot-chunks, search-session, export, import
+atomic team <command>                # Show the storage layout in effect
+atomic intercom <command>            # status, restart, upgrade
+atomic blueprint <command>           # cache-key, prebuild
 ```
 
-Replace the following:
-
-- `SOURCE`: An npm package spec (such as `npm:@scope/atomic-tools`), Git spec, or local path.
-
-Run `atomic COMMAND --help` for full subcommand options, or see [CLI reference](docs/reference/cli.md).
+Run `atomic <command> --help` for full subcommand options, or see [CLI reference](docs/reference/cli.md).
 
 ### Modes
 

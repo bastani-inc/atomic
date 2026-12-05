@@ -54,27 +54,18 @@ The following table lists the interactive MCP slash commands:
 
 Tab completion suggests actions and eligible server names. Omitting the server name selects an eligible server when unambiguous or opens a picker. Interactive sign-in requires a TUI; if your browser runs on another machine, paste its complete redirected URL into the waiting sign-in prompt.
 
-To configure servers or sign in without starting a session (and without loading extensions), run the following CLI commands:
+To configure servers or sign in without starting a session (and without loading extensions), use the following `atomic mcp` subcommands (matching `atomic mcp --help`):
 
 ```bash
-atomic mcp add SERVER [OPTIONS] -- COMMAND [ARGS...]
-atomic mcp add SERVER [OPTIONS] --url URL
-atomic mcp remove SERVER [-l]
+atomic mcp add <server> [options] -- <command> [args...]
+atomic mcp add <server> [options] --url <url>
+atomic mcp remove <server> [-l]
 atomic mcp list [--json]
-atomic mcp login SERVER [-l] [--timeout SECONDS]
-atomic mcp logout SERVER [-l]
+atomic mcp login <server> [-l] [--timeout <seconds>]
+atomic mcp logout <server> [-l]
 ```
 
-Replace the following:
-
-- `SERVER`: The name you assign to the server entry in `mcp.json`.
-- `OPTIONS`: Optional flags for `atomic mcp add`, listed after this block.
-- `COMMAND`: The executable for a stdio server.
-- `ARGS`: Optional arguments passed to `COMMAND`.
-- `URL`: The streamable HTTP endpoint URL.
-- `SECONDS`: Maximum total seconds to wait for browser OAuth sign-in (default `300`).
-
-Common `atomic mcp add` options include `-l`/`--local`, `--env KEY=VALUE`, `--cwd DIR`, `--header KEY=VALUE`, `--bearer-token-env-var ENV_VAR`, `--oauth-client-id`, `--oauth-client-secret`, `--oauth-callback-port`, `--oauth-client-name`, `--exposure MODE`, and `--description TEXT`.
+Common `atomic mcp add` options include `-l`/`--local`, `--env <KEY=VALUE>`, `--cwd <dir>`, `--header <KEY=VALUE>`, `--bearer-token-env-var <NAME>`, `--oauth-client-id <id>`, `--oauth-client-secret <secret>`, `--oauth-callback-port <port>`, `--oauth-client-name <name>`, `--exposure <mode>`, and `--description <text>`.
 
 `atomic mcp list` connects to enabled servers and exits with status `1` if any entry is invalid or any enabled server fails to connect. CLI sign-in opens the browser and waits up to 300 seconds by default. Run `atomic mcp --help` for every option.
 
@@ -151,7 +142,7 @@ Use these checks when an MCP server fails to load or authenticate:
 
 - **Project `.atomic/mcp.json` servers aren't loading:** Run `/trust` inside the project or start Atomic with `--approve`.
 - **`--header` fails during `atomic mcp add`:** Pass `KEY=VALUE` (for example `--header "X-API-Key=VALUE"`), not `Name: Value`.
-- **OAuth sign-in times out or runs on a headless machine:** Pass `--timeout SECONDS` to `atomic mcp login`, or paste the redirected callback URL into the interactive `/mcp login` prompt. For OAuth error diagnostics, see [OAuth](OAUTH.md).
+- **OAuth sign-in times out or runs on a headless machine:** Pass `--timeout <seconds>` to `atomic mcp login`, or paste the redirected callback URL into the interactive `/mcp login` prompt. For OAuth error diagnostics, see [OAuth](OAUTH.md).
 
 ## Supported transports and limits
 
