@@ -187,7 +187,7 @@ describe("upgrading from Atomic 0.10.31: snapshots stay off until snapshot stora
 		assert.equal(json.enabled, false);
 		assert.equal(json.active, false);
 		assert.equal(json.source, "default");
-		assert.equal(json.configError, undefined);
+		assert.equal(json.configError, null);
 		const text = await cli(["status"], repo, agentDir);
 		assert.match(text.stdout, /^Snapshots: off \(default\)$/m);
 	});
