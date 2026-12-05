@@ -4,7 +4,7 @@ sidebarTitle: "@bastani/atomic-tui"
 description: "Build flicker-free interactive terminal UIs with differential rendering, alternate-screen viewports, overlays, keyboard and mouse input, and inline images."
 ---
 
-Use `@bastani/atomic-tui` to build standalone interactive terminal user interfaces (TUIs) in TypeScript with differential rendering, CSI 2026 synchronized output, overlays, keyboard and mouse input, and inline images.
+Use `@bastani/atomic-tui` to build standalone interactive terminal user interfaces (TUIs) in TypeScript with differential rendering, Control Sequence Introducer (CSI) 2026 synchronized output, overlays, keyboard and mouse input, and inline images.
 
 If you're building custom UI inside an Atomic extension instead of a standalone CLI app, see [Build TUI components](/tui) and [TUI API reference](/tui/reference). For all published packages, see [Standalone libraries](/libraries).
 
@@ -72,7 +72,7 @@ tui.addInputListener((data) => {
 tui.start();
 ```
 
-Run the script in a terminal, type a message, and press **Enter** to see your text appended. Press **Ctrl+C** to restore the terminal and exit.
+Confirm that running the script in a terminal displays the greeting and appends each message when you press **Enter**. Press **Ctrl+C** to restore the terminal and exit.
 
 ## Core API
 
@@ -83,7 +83,7 @@ Run the script in a terminal, type a message, and press **Enter** to see your te
 `TUI` is the shared interface for component trees, focus, overlays, input listeners, terminal queries, and rendering. Pick one of two concrete renderers:
 
 - **`new TuiMainScreen(terminal, showHardwareCursor?, logDirectory?)`:** Renders into the main terminal buffer and preserves native terminal scrollback. It outputs all lines on the first render without clearing scrollback, clears and re-renders on width changes or edits outside the viewport, and otherwise updates from the first changed line down.
-- **`new TuiAltScreen(terminal, showHardwareCursor?, logDirectory?, options?)`:** Renders a fixed-height viewport in the alternate terminal buffer with application-owned scrolling, hover-expanding draggable scrollbars, OSC 133 prompt jumps, OSC 8 clickable links, drag-to-select with auto-scroll and OSC 52 copy, and Kitty image cropping. When stopped, it restores the main buffer and prints the complete final document.
+- **`new TuiAltScreen(terminal, showHardwareCursor?, logDirectory?, options?)`:** Renders a fixed-height viewport in the alternate terminal buffer with application-owned scrolling, hover-expanding draggable scrollbars, Operating System Command (OSC) 133 prompt jumps, OSC 8 clickable links, drag-to-select with auto-scroll and OSC 52 copy, and Kitty image cropping. When stopped, it restores the main buffer and prints the complete final document.
 
 Both renderers wrap frames in CSI 2026 synchronized output (`\x1b[?2026h` ... `\x1b[?2026l`) for flicker-free updates.
 
@@ -123,9 +123,9 @@ Four environment variables control standalone TUI diagnostics and escape-key tim
 
 | Variable | Behavior |
 | --- | --- |
-| `ATOMIC_TUI_WRITE_LOG` | Captures raw ANSI bytes written to stdout. Pass a file path, or a directory path to write one `tui-<timestamp>-<pid>.log` file per process. |
-| `ATOMIC_TUI_DEBUG=1` | Writes main-screen render snapshots to `/tmp/tui/render-<timestamp>-<random>.log` (`TuiMainScreen` only, not `TuiAltScreen`). |
-| `ATOMIC_TUI_DEBUG_REDRAW=1` | Logs main-screen full-redraw triggers to `LOG_DIR/pi-tui-debug.log` (`TuiMainScreen` only; requires `logDirectory` in the constructor; the `pi-` filename prefix is intentional). |
+| `ATOMIC_TUI_WRITE_LOG` | Captures raw ANSI bytes written to stdout. Pass a file path, or a directory path to write one `tui-TIMESTAMP-PID.log` file per process. |
+| `ATOMIC_TUI_DEBUG=1` | Writes main-screen render snapshots to `/tmp/tui/render-TIMESTAMP-RANDOM.log` (`TuiMainScreen` only, not `TuiAltScreen`). |
+| `ATOMIC_TUI_DEBUG_REDRAW=1` | Logs main-screen full-redraw triggers to `LOG_DIR/pi-tui-debug.log`, where `LOG_DIR` is the `logDirectory` passed to `new TuiMainScreen()` (`TuiMainScreen` only; the `pi-` filename prefix is intentional). |
 | `ATOMIC_TUI_ESC_TIMEOUT` | Milliseconds to wait after a lone `ESC` byte before dispatching `Escape` instead of a legacy `Alt` or escape sequence. Defaults to `10` ms locally, or `100` ms when `SSH_CONNECTION` or `SSH_TTY` is set. |
 
 ### Style text and mix colors
@@ -299,7 +299,7 @@ The following table describes each `Component` member:
 | `selectionTextMayChangeOnReplay` | If true on a `WindowedContainer` child whose text can't be recreated from saved input, keeps selected fragments in memory until dismissed. |
 | `historyReplayable` | If true, lets `WindowedContainer` evict the component offscreen and recreate it from saved input without losing state. |
 | `wantsKeyRelease` | If true, delivers Kitty key release events to `handleInput()`. Default: `false`. |
-| `capturesViewportInput` | If true while focused, `TuiAltScreen` forwards viewport navigation keys (`tui.altScreen.pageUp`, `pageDown`, `halfPageUp`, `halfPageDown`, `lineUp`, `lineDown`, `previousPrompt`, `nextPrompt`, `top`, `bottom`) to the component instead of scrolling the viewport (search keys `tui.altScreen.search*` remain handled by `TuiAltScreen`). `SelectList`, `SettingsList`, and `Editor` (while autocomplete is open) set this flag. |
+| `capturesViewportInput` | If true while focused, `TuiAltScreen` forwards viewport navigation keys (`tui.altScreen.pageUp`, `pageDown`, `halfPageUp`, `halfPageDown`, `lineUp`, `lineDown`, `previousPrompt`, `nextPrompt`, `top`, `bottom`) to the component instead of scrolling the viewport (`TuiAltScreen` still handles search keys `tui.altScreen.search*`). `SelectList`, `SettingsList`, and `Editor` (while autocomplete is open) set this flag. |
 | `invalidate()` | Clears cached render state so the next `render()` rebuilds cleanly. Required on every component. |
 
 For selectable lists that set `capturesViewportInput = true`, use `getSelectPageIndex()` to compute page jumps cleanly:
@@ -321,7 +321,7 @@ if (nextIndex !== undefined && items.length > 0) {
 }
 ```
 
-The TUI appends a full SGR reset and OSC 8 reset at the end of every rendered line so styles never leak across lines; reapply styles per line or use `wrapTextWithAnsi()`.
+The TUI appends a full Select Graphic Rendition (SGR) reset and OSC 8 reset at the end of every rendered line so styles never leak across lines; reapply styles per line or use `wrapTextWithAnsi()`.
 
 ### Handle mouse input
 
@@ -418,7 +418,7 @@ class SearchDialog extends Container implements Focusable {
 
 ### `Container`
 
-Groups child components vertically:
+`Container` groups child components vertically:
 
 ```typescript
 const container = new Container();
@@ -428,7 +428,7 @@ container.removeChild(component);
 
 ### `WindowedContainer`
 
-Virtualized vertical container for large transcripts inside `ScrollView`. It keeps only visible children mounted in memory and materializes or evicts off-screen rows on demand while respecting `historyReplayable` and `selectionTextMayChangeOnReplay`.
+`WindowedContainer` is a virtualized vertical container for large transcripts inside `ScrollView`. It keeps only visible children mounted in memory and materializes or evicts off-screen rows on demand while respecting `historyReplayable` and `selectionTextMayChangeOnReplay`.
 
 The following table lists the supporting contracts exported alongside `WindowedContainer`:
 
@@ -441,7 +441,7 @@ The following table lists the supporting contracts exported alongside `WindowedC
 
 ### `Box`
 
-Applies horizontal padding, vertical padding, and an optional background function to all children:
+`Box` applies horizontal padding, vertical padding, and an optional background function to all children:
 
 ```typescript
 import {
@@ -467,7 +467,7 @@ box.setBgFn(bgBlue); // Update background dynamically
 
 ### `Text`
 
-Renders multi-line text with word wrapping, padding (defaults: `paddingX = 1`, `paddingY = 1`), and an optional background function:
+`Text` renders multi-line text with word wrapping, padding (defaults: `paddingX = 1`, `paddingY = 1`), and an optional background function:
 
 ```typescript
 import {
@@ -488,7 +488,7 @@ text.setCustomBgFn(bgBlue);
 
 ### `TruncatedText`
 
-Renders single-line text truncated to the viewport width, useful for headers and status bars:
+`TruncatedText` renders single-line text truncated to the viewport width, useful for headers and status bars:
 
 ```typescript
 const truncated = new TruncatedText(
@@ -500,7 +500,7 @@ const truncated = new TruncatedText(
 
 ### `Input`
 
-Single-line text input with horizontal scrolling, optional `InputOptions` (`prompt`, `placeholder`, `placeholderStyle`), and click-to-position cursor and focus in `TuiAltScreen`:
+`Input` provides a single-line text input with horizontal scrolling, optional `InputOptions` (`prompt`, `placeholder`, `placeholderStyle`), and click-to-position cursor and focus in `TuiAltScreen`:
 
 ```typescript
 const input = new Input({ placeholder: "Search..." });
@@ -513,7 +513,7 @@ input.getValue();
 
 ### `Editor`
 
-Multi-line text editor with autocomplete, compact paste markers (for pastes over 10 lines or 1,000 characters), prompt history, click-to-position cursor, and height-aware scrolling:
+`Editor` provides a multi-line text editor with autocomplete, compact paste markers (for pastes over 10 lines or 1,000 characters), prompt history, click-to-position cursor, and height-aware scrolling:
 
 ```typescript
 interface EditorTheme {
@@ -547,7 +547,7 @@ editor.getHistory(); // Past prompts, newest first
 
 ### `Markdown`
 
-Renders Markdown with optional syntax highlighting, Unicode LaTeX math rendering, per-block caching across resizes, and per-instance options:
+`Markdown` renders Markdown with optional syntax highlighting, Unicode LaTeX math rendering, per-block caching across resizes, and per-instance options:
 
 ```typescript
 interface MarkdownTheme {
@@ -602,7 +602,7 @@ HTML tags render as plain text, and top-level blocks cache syntax-highlighted li
 
 ### `Loader` and `CancellableLoader`
 
-Animated spinners (`CancellableLoader` adds **Escape** cancellation and exposes an `AbortSignal`):
+`Loader` and `CancellableLoader` render animated spinners (`CancellableLoader` adds **Escape** cancellation and exposes an `AbortSignal`):
 
 ```typescript
 import { CancellableLoader, Loader } from "@bastani/atomic-tui";
@@ -623,7 +623,7 @@ doAsyncWork(cancellable.signal).then(done);
 
 ### `SelectList`
 
-Interactive selection list with keyboard and mouse navigation, plus optional `SelectListLayoutOptions` as the fourth argument:
+`SelectList` renders an interactive selection list with keyboard and mouse navigation, plus optional `SelectListLayoutOptions` as the fourth argument:
 
 ```typescript
 interface SelectItem {
@@ -650,14 +650,14 @@ const list = new SelectList(
 );
 
 list.onSelect = (item) => console.log("Selected:", item);
-list.onCancel = () => console.log("Cancelled");
+list.onCancel = () => console.log("Canceled");
 list.onSelectionChange = (item) => console.log("Highlighted:", item);
 list.setFilter("opt");
 ```
 
 ### `SettingsList`
 
-Interactive settings panel with value cycling and nested submenus:
+`SettingsList` renders an interactive settings panel with value cycling and nested submenus:
 
 ```typescript
 interface SettingItem {
@@ -693,22 +693,22 @@ const settings = new SettingsList(
   10,
   theme,
   (id, newValue) => console.log(`${id} changed to ${newValue}`),
-  () => console.log("Cancelled"),
+  () => console.log("Canceled"),
 );
 settings.updateValue("theme", "light");
 ```
 
 ### `Spacer`
 
-Inserts empty lines for vertical spacing:
+`Spacer` inserts empty lines for vertical spacing:
 
 ```typescript
-const spacer = new Spacer(2); // 2 empty lines (default: 1)
+const spacer = new Spacer(2); // Two empty lines (default: 1)
 ```
 
 ### `Image`
 
-Renders PNG, JPEG, GIF, and WebP images inline in Kitty or iTerm2-capable terminals (automatically parsing header dimensions), falling back to a text placeholder elsewhere:
+`Image` renders PNG, JPEG, GIF, and WebP images inline in Kitty or iTerm2-capable terminals (automatically parsing header dimensions), falling back to a text placeholder elsewhere:
 
 ```typescript
 interface ImageTheme {
@@ -750,8 +750,8 @@ editor.setAutocompleteProvider(provider);
 
 Keep these lifecycle behaviors in mind when attaching or swapping providers:
 
-- **Pending lookups and drafts:** A lookup triggered before a provider attaches runs automatically after `setAutocompleteProvider()` is called (unless canceled by edits, cursor moves, undo, history, or **Escape**). `snapshotDraft()` and `restoreDraft()` preserve pending lookups across editor swaps, and `setTextAsTyped(text)` inserts text while triggering any completion its last character would start.
-- **Swapping providers cleanly:** Pass `{ preserveSelection: true }` to `setAutocompleteProvider()` to keep an open menu active while updating the provider for future lookups, and add `refreshMenu: true` to re-query open menus silently when the user hasn't picked a row yet.
+- **Pending lookups and drafts:** A lookup triggered before a provider attaches runs automatically after you call `setAutocompleteProvider()` (unless edits, cursor moves, undo, history, or **Escape** cancel it). `snapshotDraft()` and `restoreDraft()` preserve pending lookups across editor swaps, and `setTextAsTyped(text)` inserts text while triggering any completion its last character would start.
+- **Provider swaps:** Pass `{ preserveSelection: true }` to `setAutocompleteProvider()` to keep an open menu active while updating the provider for future lookups, and add `refreshMenu: true` to re-query open menus silently before you pick a row.
 - **Error isolation:** Lookups that throw or reject yield no suggestions; providers that ignore their abort signal hold the next lookup for at most 100 ms.
 
 ## Key detection
