@@ -17,10 +17,10 @@ const CHILD_PROCESS_TIMEOUT_MS = 30_000;
 const ABORT_GRACE_MS = 200;
 /** Detachment deadline shorter than the abort grace so the detachment timer expires before grace does. */
 const SHORT_DETACH_MS = 50;
-/** Grace window long enough to distinguish immediate exit from lingering through grace. */
-const LINGER_GRACE_MS = 4_000;
-/** Maximum acceptable process-exit linger after a script reaches its end with no awaited timer. */
-const MAX_EXIT_LINGER_MS = 1_500;
+/** Grace window long enough to distinguish immediate exit from lingering through grace; see {@link assertExitNotPinned}. */
+const LINGER_GRACE_MS = 20_000;
+/** How long an ended task's settling and a queued worktree capture each wait at most: what they would pin exit for. */
+const SETTLE_WAIT_PIN_MS = 10_000;
 /** Maximum acceptable process-exit linger for the 2 s remote-port frame timer regression test. */
 const MAX_REMOTE_PORT_LINGER_MS = 1_000;
 /** Large grace window used to prove idle and clean-abort processes do not wait for grace before exiting. */
@@ -105,6 +105,21 @@ async function runScript(
 		readStreamText(child.stderr),
 	]);
 	return { exitCode, stdout, stderr, elapsedMs: performance.now() - startedAt, exitedWallMs: Date.now() };
+}
+
+/**
+ * Fails when the process lingered after the end of its script for half or more of `pinMs`, how long the timer a
+ * regression would leave holding it runs for. A process that exits at once lingers only for its own teardown, which a
+ * loaded Windows runner has stretched to 1.7 s; one that waits for the timer lingers for all of `pinMs`. Half of it tells
+ * the two apart whatever the runner adds.
+ */
+function assertExitNotPinned(
+	run: { readonly stdout: string; readonly stderr: string; readonly exitedWallMs: number },
+	pinMs: number,
+	what: string,
+): void {
+	const lingerMs = exitLingerMs(run);
+	assert.ok(lingerMs < pinMs / 2, `${what} lingered ${lingerMs} ms; a timer holding it would take ${pinMs} ms`);
 }
 
 /** Milliseconds the process lingered after printing `EXIT_AT:<epochMs>` at the end of its script. */
@@ -414,8 +429,7 @@ describe("awaited abort-grace and teardown timers keep standalone SDK scripts al
 					{ ATOMIC_TOOL_ABORT_GRACE_MS: String(LINGER_GRACE_MS) },
 				);
 				assert.equal(run.exitCode, 0, `stderr:\n${run.stderr}\nstdout:\n${run.stdout}`);
-				const lingerMs = exitLingerMs(run);
-				assert.ok(lingerMs < MAX_EXIT_LINGER_MS, `${runtime} bare void session.prompt() lingered ${lingerMs} ms`);
+				assertExitNotPinned(run, LINGER_GRACE_MS, `${runtime} bare void session.prompt()`);
 			},
 			CHILD_PROCESS_TIMEOUT_MS,
 		);
@@ -527,8 +541,7 @@ console.log("EXIT_AT:" + Date.now());
 			assert.equal(run.exitCode, 0, `stderr:\n${run.stderr}\nstdout:\n${run.stdout}`);
 			assert.match(run.stdout, /RELEASED_GRACE_EXITED/);
 			assert.doesNotMatch(run.stdout, /SHOULD_NOT_HOLD_EXIT/);
-			const lingerMs = exitLingerMs(run);
-			assert.ok(lingerMs < MAX_EXIT_LINGER_MS, `released grace lingered ${lingerMs} ms`);
+			assertExitNotPinned(run, LONG_GRACE_MS, "released grace");
 		},
 		CHILD_PROCESS_TIMEOUT_MS,
 	);
@@ -694,8 +707,7 @@ console.log("EXIT_AT:" + Date.now());
 				{ ATOMIC_TOOL_ABORT_GRACE_MS: String(LINGER_GRACE_MS) },
 			);
 			assert.equal(run.exitCode, 0, `stderr:\n${run.stderr}\nstdout:\n${run.stdout}`);
-			const lingerMs = exitLingerMs(run);
-			assert.ok(lingerMs < MAX_EXIT_LINGER_MS, `nested custom-signal grace lingered ${lingerMs} ms after dispose()`);
+			assertExitNotPinned(run, LINGER_GRACE_MS, "nested custom-signal grace after dispose()");
 		},
 		CHILD_PROCESS_TIMEOUT_MS,
 	);
@@ -814,11 +826,7 @@ ${wrapped}
 					{ ATOMIC_TOOL_ABORT_GRACE_MS: String(LINGER_GRACE_MS) },
 				);
 				assert.equal(run.exitCode, 0, `stderr:\n${run.stderr}\nstdout:\n${run.stdout}`);
-				const lingerMs = exitLingerMs(run);
-				assert.ok(
-					lingerMs < MAX_EXIT_LINGER_MS,
-					`${runtime} unawaited void session.abort() lingered ${lingerMs} ms`,
-				);
+				assertExitNotPinned(run, LINGER_GRACE_MS, `${runtime} unawaited void session.abort()`);
 			},
 			CHILD_PROCESS_TIMEOUT_MS,
 		);
@@ -856,8 +864,7 @@ console.log("EXIT_AT:" + Date.now());
 				{ sourceTs: true },
 			);
 			assert.equal(run.exitCode, 0, `stderr:\n${run.stderr}\nstdout:\n${run.stdout}`);
-			const lingerMs = exitLingerMs(run);
-			assert.ok(lingerMs < MAX_EXIT_LINGER_MS, `agentTaskSettles lingered ${lingerMs} ms after store.dispose()`);
+			assertExitNotPinned(run, SETTLE_WAIT_PIN_MS, "agentTaskSettles after store.dispose()");
 		},
 		CHILD_PROCESS_TIMEOUT_MS,
 	);
@@ -939,8 +946,7 @@ console.log("EXIT_AT:" + Date.now());
 				{ sourceTs: true },
 			);
 			assert.equal(run.exitCode, 0, `stderr:\n${run.stderr}\nstdout:\n${run.stdout}`);
-			const lingerMs = exitLingerMs(run);
-			assert.ok(lingerMs < MAX_EXIT_LINGER_MS, `enqueueBehindActiveCapture lingered ${lingerMs} ms`);
+			assertExitNotPinned(run, SETTLE_WAIT_PIN_MS, "enqueueBehindActiveCapture");
 		},
 		CHILD_PROCESS_TIMEOUT_MS,
 	);
