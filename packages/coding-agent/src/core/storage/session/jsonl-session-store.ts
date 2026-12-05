@@ -23,7 +23,9 @@ import {
 	LEGACY_SWEEP_QUIET_WINDOW_MS,
 	type LegacyBackgroundSweepOptions,
 	type LegacySqlSweepResult,
+	readLegacyJsonlSweepMarker,
 	sweepLegacySessionInJsonl,
+	writeLegacyJsonlSweepMarker,
 } from "../../snapshots/legacy-cleanup.js";
 import { cancelStoreBackgroundLegacySweep } from "../../snapshots/legacy-sweep-scheduler.js";
 import { learnCreationTime } from "../creation-time.js";
@@ -2637,13 +2639,31 @@ export class JsonlSessionStore implements SessionStore {
 		const nowMs = options.nowMs ?? Date.now();
 		if (maxSessions <= 0) return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0 };
 
+		// Files whose status last changed before the marker were found free of old snapshot entries by an earlier pass.
+		const passStartMs = Date.now();
+		const cleanBeforeMs = await readLegacyJsonlSweepMarker(this.directory);
 		const allPaths = await this.paths();
 		let tombstonedEntries = 0;
 		let sessionsTouched = 0;
+		let scannedFiles = 0;
+		let complete = true;
+		let unverifiedFromMs = Number.POSITIVE_INFINITY;
 		for (const path of allPaths) {
-			if (sessionsTouched >= maxSessions || this.closed) break;
+			if (this.closed) {
+				complete = false;
+				break;
+			}
 			const st = await stat(path).catch(() => undefined);
-			if (!st || nowMs - st.mtimeMs < quietWindowMs) continue;
+			if (!st || st.ctimeMs < cleanBeforeMs) continue;
+			if (sessionsTouched >= maxSessions) {
+				complete = false;
+				break;
+			}
+			if (nowMs - st.mtimeMs < quietWindowMs) {
+				unverifiedFromMs = Math.min(unverifiedFromMs, st.ctimeMs);
+				continue;
+			}
+			scannedFiles += 1;
 			const res = await this.run(
 				async () => {
 					await this.closeKept(path);
@@ -2662,12 +2682,22 @@ export class JsonlSessionStore implements SessionStore {
 				},
 				{ kind: "stripes", stripes: sortedStripesForPaths([path]), create: false },
 			);
+			if (res.skippedReason === "within-quiet-window" || res.skippedReason === "lock-unavailable") {
+				unverifiedFromMs = Math.min(unverifiedFromMs, st.ctimeMs);
+			}
 			if (res.rewritten) {
 				tombstonedEntries += res.tombstonedEntries;
 				sessionsTouched += 1;
 			}
 		}
-		return { tombstonedEntries, sessionsTouched, deletedBlobs: 0 };
+		let done = false;
+		if (complete && !this.closed) {
+			// Two seconds below the pass's start covers file systems that keep coarse timestamps.
+			const nextCleanBeforeMs = Math.min(passStartMs - 2_000, unverifiedFromMs);
+			if (nextCleanBeforeMs > cleanBeforeMs) await writeLegacyJsonlSweepMarker(this.directory, nextCleanBeforeMs);
+			done = tombstonedEntries === 0 && unverifiedFromMs === Number.POSITIVE_INFINITY;
+		}
+		return { tombstonedEntries, sessionsTouched, deletedBlobs: 0, scannedRows: scannedFiles, done };
 	}
 	/** The lines at `seqs`, each read from where the index places it, without reading the lines between them. */
 	readSelectedPage(
