@@ -304,6 +304,28 @@ describe("SQL reservation store wake rows (#4326)", () => {
 		assert.equal(again.status === "active" && again.reservation.wake, true);
 	});
 
+	test("a failed take leaves the entire batch of wake requests available to retry (#7023)", async () => {
+		const { store, database } = await open();
+		await store.reserve({ ...base, reservationKey: "first", wake: true });
+		await store.reserve({ ...base, reservationKey: "second", childName: "two", childTarget: "two", wake: true });
+		await store.requestWake("first");
+		await store.requestWake("second");
+		await database.run(`UPDATE ${TABLE} SET child_name = ? WHERE reservation_key = ?`, "not JSON", "second");
+		await assert.rejects(store.takeWakeRequests(base.ownerBrokerId), SyntaxError);
+		await database.run(
+			`UPDATE ${TABLE} SET child_name = ? WHERE reservation_key = ?`,
+			JSON.stringify("two"),
+			"second",
+		);
+		assert.deepEqual(await store.takeWakeRequests(base.ownerBrokerId), {
+			status: "taken",
+			requests: [
+				{ reservationKey: "first", ownerSessionId: "owner", childName: "child" },
+				{ reservationKey: "second", ownerSessionId: "owner", childName: "two" },
+			],
+		});
+	});
+
 	test("a wake request is taken once by the owning broker and only for live wake reservations (#4326)", async () => {
 		const { store, database } = await open();
 		await store.reserve({ ...base, reservationKey: "first", wake: true });
