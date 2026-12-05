@@ -1,6 +1,7 @@
 /**
- * Snapshot publication (`SavedImpliesDurable` + `SingleWriterChain`) and mark-and-sweep
- * garbage collection (`GCSafeUnderConcurrentWrite` + `NoLiveRefCollected`).
+ * Snapshot publication (a snapshot is saved only once its objects are durable, and one writer
+ * advances a chain at a time) and mark-and-sweep garbage collection (safe under concurrent writes,
+ * and never deleting an object a manifest or head references).
  *
  * Modeled on restic's forget/prune bucket-root separation and kopia's two-phase server-time
  * mark-and-sweep, with zero `list`, `delete`, or lock calls on the writer hot path so
@@ -258,7 +259,7 @@ export function extractManifestDataKeys(manifestBytes: Uint8Array, storageUrl = 
  * 2. Writes the immutable manifest last and records the manifest store clock `m`.
  * 3. Re-stamps (or re-creates if gone) any blob whose last put/touch store time `τ` has
  *    `m - τ >= graceSeconds / 2`, closing slow-writer stalls against concurrent GC.
- * 4. Conditionally advances the chain head (`SingleWriterChain`), if a chain is provided.
+ * 4. Conditionally advances the chain head (one writer wins), if a chain is provided.
  */
 export async function publishSnapshot(
 	store: SnapshotObjectStore,
@@ -397,7 +398,7 @@ export async function publishSnapshot(
 		restampedBlobs += 1;
 	});
 
-	// Step 4: Conditionally advance chain head (`SingleWriterChain`).
+	// Step 4: Conditionally advance chain head (one writer wins).
 	let headGeneration: number | undefined;
 	let headEtag: string | undefined;
 	if (options.chain !== undefined) {

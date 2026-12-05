@@ -152,7 +152,7 @@ describe("LocalSnapshotObjectStore, retry engine, and host credential rotation",
 		assert.deepEqual(idempotent.deleted, [key]);
 	});
 
-	it("enforces SingleWriterChain via compareAndSwapHead under concurrent writers", async () => {
+	it("lets one of several concurrent writers advance a chain via compareAndSwapHead", async () => {
 		const store = new LocalSnapshotObjectStore(join(tempDir, "store"));
 		const mkHead = (generation: number, writerId: string, snapshotId: string): SnapshotChainHead => ({
 			version: 1,

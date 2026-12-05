@@ -319,7 +319,7 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		assert.equal(res.headGeneration, 1);
 	});
 
-	it("anchors τ to a lower bound of object lastModified (closing GC-τ stall between touch and head)", async () => {
+	it("anchors τ to a lower bound of object lastModified (a writer stalled between touch and head)", async () => {
 		const root = join(tempDir, "store");
 		const base = new LocalSnapshotObjectStore(root);
 
