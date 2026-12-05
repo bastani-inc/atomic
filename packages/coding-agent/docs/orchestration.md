@@ -16,6 +16,13 @@ The following table matches each orchestration task to the right entry point:
 | Pick a proven coordination structure | Start from the seven [orchestration patterns](/orchestration/patterns). |
 | Convert an earlier workflow file or replace a removed built-in | Run `/skill:workflow` and follow [Migrate an earlier workflow to a skill](/orchestration/migrating-workflows). |
 
+## Before you begin
+
+Confirm the following in your Atomic session before coordinating multi-step work:
+
+- Both `codemode` and `subagent` are active (run `/tools` to check).
+- For parallel edits in the same repository, your repository is a Git checkout so writers can run in isolated worktrees.
+
 ## Start in plain language
 
 For one-off tasks, give Atomic three things in chat: your goal, how to verify the result, and any limits on edits, cost, or time. Atomic can answer directly, run checks in [codemode](/codemode), or delegate independent jobs to [subagents](/subagents).
@@ -46,7 +53,9 @@ The following script starts two independent reviews in one parallel batch and st
 const launch = await tools.subagent({
   tasks: ["Linux", "Windows"].map((platform) => ({
     agent: "codebase-analyzer",
-    task: `Check the ${platform} installation guide against the CLI. Return commands and file:line evidence; don't edit.`,
+    task:
+      `Check the ${platform} installation guide against the CLI. ` +
+      "Return commands and file:line evidence; don't edit.",
   })),
 });
 store("guide-review", launch.tasks);
@@ -82,7 +91,7 @@ Each field in the launch response serves a specific purpose:
 - `childId`: The persistent subagent session ID used to pause, stop, or resume the subagent, including after reopening the main session.
 - `intercomTarget`: The exact address other sessions use to message this subagent over [Intercom](/intercom).
 
-A launch response only confirms admission, not success. Wait for the completion notice, or check `/tasks` or the [agent panel](/background-tasks#the-agent-panel), then verify the work against your checks.
+A launch response only confirms admission, not success. Wait for the completion notice, or check `/tasks` or the [agent panel](/background-tasks#the-agent-panel), and confirm that every required subagent settles and passes your checks.
 
 ### Rules for scripted orchestration
 
@@ -91,23 +100,35 @@ Follow these rules when writing codemode orchestration snippets:
 - **Batch parallel launches explicitly.** Atomic doesn't merge separate `tools.subagent()` calls inside one script. Pass `tasks: [...]` to run jobs in parallel.
 - **Wait on an existing `taskId` instead of relaunching.** When a later step needs a result immediately, pass `action: "wait"` with `id` (codemode rejects the legacy `runId` alias). `budgetMs` sets the wait window in milliseconds (default `30000` ms; both `2000` and `"2000"` wait up to two seconds). Use a `// @options` comment to set per-script [codemode options](/codemode) such as `timeout_ms`:
 
-```js
-// @options: {"timeout_ms": 10000}
-const task = load("guide-review").find((t) => t.taskId);
-if (!task) return "No review was started.";
-return await tools.subagent({ action: "wait", id: task.taskId, budgetMs: 2000 });
-```
+  ```js
+  // @options: {"timeout_ms": 10000}
+  const task = load("guide-review").find((t) => t.taskId);
+  if (!task) return "No review was started.";
+  return await tools.subagent({
+    action: "wait",
+    id: task.taskId,
+    budgetMs: 2000,
+  });
+  ```
 
-- **Stop subagents explicitly.** Ending a wait or hitting a script timeout leaves launched subagents running. Stop a subagent with `tools.subagent({ action: "quit", id: CHILD_ID })` (both `pause` and `quit` report `result.status: "paused"` on settled non-released waits).
 - **Keep delegation one level deep.** Only the main session launches subagents. If a subagent finds follow-up work, it reports back so the main session can launch the next batch.
 - **Coordinate peers through Intercom groups.** Pass `group: true` to give a batch its own shared [Intercom](/intercom) group, or reuse a named `group` across launches. Address each peer by its exact `intercomTarget`, not its `taskId`. Keep independent reviewers ungrouped until each reaches an independent verdict.
 - **Track long runs with progress files.** Pass `progress: true` to give a long-running writer an isolated `progress.md` outside your checkout. Progress notes help with handoffs, not as proof that checks passed.
+- **Stop subagents explicitly.** Ending a wait or hitting a script timeout leaves launched subagents running. To stop a subagent, call `quit` with its `childId` (both `pause` and `quit` report `result.status: "paused"` on settled non-released waits):
+
+  ```js
+  await tools.subagent({ action: "quit", id: "CHILD_ID" });
+  ```
+
+  Replace the following:
+
+  - `CHILD_ID`: The `childId` value returned at launch (for example `a1b2c3d4:0`).
 
 ## What survives interruption
 
 Subagents are saved sessions; codemode scripts aren't checkpointed programs. If Atomic closes or restarts mid-run, know what survives:
 
-- **Running subagents relaunch automatically.** Reopening the original main session relaunches subagents that were running. Paused and quit subagents stay awaiting manual resume in `/tasks` or through `tools.subagent({ action: "resume", id: CHILD_ID })` unless you change `resumeInFlight` in [subagent `config.json`](/subagents/reference#subagent-config-json-reference).
+- **Running subagents relaunch automatically.** Reopening the original main session relaunches subagents that were running. Paused and quit subagents stay awaiting manual resume in `/tasks` or through `tools.subagent({ action: "resume", id: "<childId>" })` unless you change `resumeInFlight` in [subagent `config.json`](/subagents/reference#subagent-config-json-reference).
 - **Forks and unsaved sessions don't restore subagents.** Forking a session (`/fork` or `--fork`) never restores the original session's subagents. Sessions started with `--no-session` aren't saved, so their subagents can't be restored after exit.
 - **Codemode store values persist per branch on success.** Save small handoff state—task IDs, round counts, and next checks—with [the codemode store](/codemode#store-values). `store()` writes persist only when the script finishes without throwing or timing out, even though admitted subagents keep running.
 - **Reconcile before relaunching.** After a restart, run `await tools.subagent({ action: "status" })` and match `children` against stored `childId` values before starting new work. Collect settled results, resume paused work that is still needed, and inspect `/tasks`, chat, and modified files before repeating side effects.
@@ -118,8 +139,8 @@ The following table lists common issues when coordinating multi-step work and ho
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `Use id instead of runId in subagent scripts.` | Codemode scripts reject the legacy `runId` alias. | Pass `id: TASK_ID` (for `wait`) or `id: CHILD_ID` (for `pause`, `quit`, `resume`, or `status`). |
-| A subagent keeps running after a wait or script timeout | Ending a wait or timing out a script never stops an admitted subagent. | Check `/tasks` or wait again on the same `taskId`; call `tools.subagent({ action: "quit", id: CHILD_ID })` to stop it. |
+| `Use id instead of runId in subagent scripts.` | Codemode scripts reject the legacy `runId` alias. | Pass `id: "<taskId>"` (for `wait`) or `id: "<childId>"` (for `pause`, `quit`, `resume`, or `status`). |
+| A subagent keeps running after a wait or script timeout | Ending a wait or timing out a script never stops an admitted subagent. | Check `/tasks` or wait again on the same `taskId`; call `tools.subagent({ action: "quit", id: "<childId>" })` to stop it. |
 | `load(...)` returns `undefined` after a failed script | `store()` writes discard if the script throws or hits `timeout_ms`. | Run `await tools.subagent({ action: "status" })` to recover the running `childId` and `taskId` values before launching again. |
 | `codemode` or `subagent` tool is unavailable | The session excluded one of those tools. | Run `/tools` to check active tools, and verify `--tools`, `--exclude-tools`, or `defaultTools` in settings. |
 

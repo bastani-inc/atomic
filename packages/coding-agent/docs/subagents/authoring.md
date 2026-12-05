@@ -96,8 +96,8 @@ The following table lists deprecated and compatibility frontmatter fields:
 
 | Field | Status | Behavior |
 | --- | --- | --- |
-| `thinking` | Deprecated | Thinking level string. Prefer `:effort` suffixes directly on `model`; applies only when `model` has no suffix. |
-| `fallbackThinkingLevels` | Deprecated | Index-aligned thinking levels for `fallbackModels`; prefer `:effort` suffixes on each `fallbackModels` entry. |
+| `thinking` | Deprecated | Deprecated: attach `:effort` directly to `model` instead. Thinking level string; applies only when `model` has no suffix. |
+| `fallbackThinkingLevels` | Deprecated | Deprecated: attach `:effort` directly to each `fallbackModels` entry instead. Index-aligned thinking levels for `fallbackModels`. |
 | `interactive` | Compatibility no-op | Accepted in frontmatter and preserved across tool-based updates, but not enforced. |
 
 <Warning>
@@ -114,10 +114,10 @@ Atomic parses frontmatter with a strict YAML parser:
 
 ## Tool and MCP allowlists {#tool-and-mcp-allowlists}
 
-Use the `tools` field to limit what a subagent can invoke:
+Use the `tools` field to limit which built-in and Model Context Protocol (MCP) tools a subagent can invoke:
 
 - **Built-in tools.** List tool names such as `read`, `search`, `find`, `ls`, `edit`, `write`, `bash`, `todo`, `web_search`, `fetch_content`, or `intercom`.
-- **MCP tools.** Use `mcp:SERVER` to allow every tool on an MCP server, or `mcp:SERVER/TOOL` to allow a single tool.
+- **MCP tools.** Use `mcp:<server>` to allow every tool on an MCP server, or `mcp:<server>/<tool>` to allow a single tool.
 - **Parent restrictions still apply.** An agent's `tools` list can narrow what the subagent can use, never re-enable tools or packages excluded by the launching session.
 - **Automatic Intercom tools.** By default (`intercomBridge.mode: "always"` in `config.json`), Atomic automatically adds `intercom` and `contact_supervisor` to every subagent whose launching session has Intercom active, even if the agent's `tools` list omits them.
 
@@ -155,12 +155,17 @@ subagent({
   config: {
     model: "anthropic/claude-sonnet-4-6:high",
     output: false,      // Clears output
-    extensions: false,  // Clears extensions so the agent inherits parent extensions
+    // Clears extensions so the agent inherits parent extensions
+    extensions: false,
   },
 });
 
 // Delete a user or project agent
-subagent({ action: "delete", agent: "strict-inspector", agentScope: "project" });
+subagent({
+  action: "delete",
+  agent: "strict-inspector",
+  agentScope: "project",
+});
 ```
 
 Keep these management rules in mind:

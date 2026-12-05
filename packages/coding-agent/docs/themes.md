@@ -4,21 +4,30 @@ sidebarTitle: "Create themes"
 description: "Switch built-in terminal themes, follow system light or dark appearance, and author custom JSON themes with hot reload."
 ---
 
-Use themes to control every color in the Atomic terminal UI. You can switch between built-in palettes, match your terminal's light or dark appearance automatically, or author a custom JSON theme with live hot reload.
+This guide is for developers customizing Atomic's terminal colors. By the end of this page, you can switch built-in palettes, match your terminal's light or dark appearance automatically, and create a custom JSON theme with live hot reload.
 
 For the complete JSON schema, all 51 required and 3 optional color tokens, color formats, and terminal color modes, see [Theme format reference](/themes/reference).
+
+## Before you begin
+
+Before creating a custom theme, confirm the following:
+
+- Atomic is installed and available on your `PATH`.
+- For project themes under `.atomic/themes/`, you have granted [project trust](/security#project-trust) with `/trust` or `--approve`.
 
 ## Built-in themes
 
 Atomic ships seven built-in themes:
 
-- `system` — derives colors from your terminal's reported foreground, background, and ANSI palette, and follows terminal appearance changes where supported. If the terminal doesn't report colors, Atomic uses ANSI palette colors and faint secondary text.
-- `dark`
-- `light`
-- `catppuccin-frappe`
-- `catppuccin-latte`
-- `catppuccin-macchiato`
-- `catppuccin-mocha`
+- `system`: derives colors from your terminal's reported foreground, background, and ANSI palette, and follows appearance changes where supported.
+- `dark`: dark palette (the fallback when a theme fails to load).
+- `light`: light palette.
+- `catppuccin-frappe`: medium-dark Catppuccin palette.
+- `catppuccin-latte`: light Catppuccin palette.
+- `catppuccin-macchiato`: darker Catppuccin palette.
+- `catppuccin-mocha`: deepest dark Catppuccin palette.
+
+If your terminal doesn't report colors for `system`, Atomic uses ANSI palette colors and faint secondary text.
 
 <Warning>
 Choose a distinct `"name"` for custom themes. The name `system` is reserved, so Atomic ignores any custom theme named `system`. Reusing another built-in name (`dark`, `light`, or `catppuccin-*`) overrides interactive rendering, while `/export` still uses the built-in theme and live hot reload turns off.
@@ -36,7 +45,7 @@ To set a single theme, add `"theme"` to `~/.atomic/agent/settings.json` (`%USERP
 }
 ```
 
-To follow your terminal's light or dark appearance automatically, set `"theme"` to `"LIGHT_THEME/DARK_THEME"` with one `/` and non-empty names on both sides (Atomic trims surrounding spaces):
+To follow your terminal's light or dark appearance automatically, set `"theme"` to `"<light-theme>/<dark-theme>"` with one `/` and non-empty theme names on both sides (Atomic trims surrounding spaces). For example:
 
 ```json
 {
@@ -67,23 +76,22 @@ atomic --use-theme light
 atomic --use-theme light/dark
 ```
 
-`--use-theme` applies in interactive mode only and is ignored in print, JSON, and RPC modes. Selecting a different theme later in `/settings` applies immediately and saves normally. If the requested name is unknown or invalid, Atomic prints `Failed to load theme "<name>": ...` followed by `Fell back to dark theme.`
+`--use-theme` applies in interactive mode only; Atomic ignores it in print, JSON, and Remote Procedure Call (RPC) modes. Selecting a different theme later in `/settings` applies immediately and saves normally. If the requested name is unknown or invalid, Atomic prints `Failed to load theme "<name>": ...` followed by `Fell back to dark theme.`
 
 ## Create a custom theme
 
-Follow these steps to create a custom theme and see edits apply live:
+Follow these steps to create a custom theme and confirm live hot reload:
 
 <Steps>
-  <Step title="Create the theme file">
-    Create a JSON file under `~/.atomic/agent/themes/` (global) or `.atomic/themes/` (trusted project):
+  <Step title="Create the themes folder">
+    Create a custom themes directory under `~/.atomic/agent/themes/` (global) or `.atomic/themes/` (trusted project):
 
     ```bash
     mkdir -p ~/.atomic/agent/themes
-    vim ~/.atomic/agent/themes/ocean-slate.json
     ```
   </Step>
-  <Step title="Define variables and all 51 required color tokens">
-    Include `$schema` for editor completion and define every required token (plus optional `scrollbarThumb`, as in the following starter theme; see [Color tokens](/themes/reference#color-tokens)):
+  <Step title="Write the theme JSON file">
+    Save `~/.atomic/agent/themes/ocean-slate.json` with `$schema` for editor completion and every required token (plus optional `scrollbarThumb`, as in the following starter theme; see [Color tokens](/themes/reference#color-tokens)):
 
     ```json
     {
@@ -150,8 +158,11 @@ Follow these steps to create a custom theme and see edits apply live:
     }
     ```
   </Step>
-  <Step title="Activate and verify live reload">
-    If Atomic is already open, run `/reload`. Open `/settings` and select `ocean-slate`. Confirm that the palette switches immediately, then change `"primary"` in `ocean-slate.json` and save to verify that live hot reload updates the terminal without restarting.
+  <Step title="Reload your session">
+    Optional: If Atomic is already open, run `/reload` so Atomic discovers the theme file.
+  </Step>
+  <Step title="Select the theme and verify hot reload">
+    Open `/settings` and select `ocean-slate`. Confirm that the terminal palette switches immediately, then change `"primary"` in `ocean-slate.json` and save to verify that live hot reload updates colors without restarting.
   </Step>
 </Steps>
 

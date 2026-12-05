@@ -14,13 +14,13 @@ Atomic implements the [Agent Skills specification](https://agentskills.io/specif
 
 | Field | Required | Used by Atomic | Description |
 | --- | --- | --- | --- |
-| `name` | Spec required (optional in Atomic) | Yes | Skill identifier, up to 64 characters using lowercase `a-z`, `0-9`, and hyphens. Defaults to the parent directory name if omitted. Standalone root `.md` files must set `name` explicitly or they default to `skills` and collide. |
-| `description` | Yes | Yes | Non-empty summary of what the skill does and when to use it, up to 1,024 characters. |
-| `disable-model-invocation` | No | Yes | If strictly boolean `true`, hides the skill from the automatic system prompt list so it runs only through `/skill:<name>`. A string `"true"` doesn't disable model invocation. |
-| `license` | No | Ignored | License name or reference to a bundled file. Accepted for spec portability. |
-| `compatibility` | No | Ignored | Environment requirements (spec max 500 characters; not enforced by Atomic). |
-| `metadata` | No | Ignored | Arbitrary key-value mapping. Accepted for spec portability. |
-| `allowed-tools` | No | Ignored | Space-delimited tool list from the Agent Skills spec. Parsed without error; doesn't grant or pre-approve tool permissions in Atomic. |
+| `name` | Spec required (optional in Atomic) | Yes | The skill identifier, up to 64 characters using lowercase `a-z`, `0-9`, and hyphens. Defaults to the parent directory name when omitted. Standalone root `.md` files must set `name` explicitly or they default to `skills` and collide. |
+| `description` | Yes | Yes | A non-empty summary of what the skill does and when to use it, up to 1,024 characters. |
+| `disable-model-invocation` | No | Yes | If strictly boolean `true`, hides the skill from the automatic system prompt list so it runs only through `/skill:<name>`. If `false`, omitted, or a string such as `"true"`, keeps the skill eligible for automatic model invocation. |
+| `license` | No | Ignored | The license name or reference to a bundled license file. Accepted for spec portability. |
+| `compatibility` | No | Ignored | The environment requirements for the skill (spec max 500 characters; not enforced by Atomic). |
+| `metadata` | No | Ignored | An arbitrary key-value mapping. Accepted for spec portability. |
+| `allowed-tools` | No | Ignored | A space-delimited tool list from the Agent Skills spec. Parsed without error; doesn't grant or pre-approve tool permissions in Atomic. |
 
 ### Name rules
 
@@ -39,7 +39,9 @@ The description determines when the model decides to load the skill. Name concre
 
 ```yaml
 # Good: specific capabilities and clear trigger
-description: Extracts text and tables from PDF files, fills PDF forms, and merges multiple PDFs. Use when working with PDF documents.
+description: >-
+  Extracts text and tables from PDF files, fills PDF forms, and merges
+  multiple PDFs. Use when working with PDF documents.
 
 # Poor: too vague to trigger reliably
 description: Helps with PDFs.
@@ -57,10 +59,10 @@ Atomic ignores unknown frontmatter fields.
 
 Missing descriptions and malformed YAML behave differently for `SKILL.md` files compared with other Markdown files:
 
-- A `SKILL.md` file with a missing, empty, or whitespace-only `description`—or with malformed YAML frontmatter—emits a warning and is skipped.
-- Any other `.md` file (such as `README.md` or a root `.md` file) without a valid non-empty string `description` or with malformed frontmatter is ignored silently.
+- If a `SKILL.md` file has a missing, empty, or whitespace-only `description`—or malformed YAML frontmatter—Atomic emits a warning and skips the file.
+- If any other `.md` file (such as `README.md` or a root `.md` file) lacks a valid non-empty string `description` or has malformed frontmatter, Atomic ignores it silently.
 
-Symlinks pointing to the same real file are deduplicated silently. Name collisions (the same `name` declared by two or more distinct real files) emit diagnostics, keep the first skill in [resource precedence order](/packages/reference#resource-precedence-order) for bare `/skill:<name>`, and generate `@source` qualified aliases for the colliding candidates.
+Atomic deduplicates symlinks pointing to the same real file silently. When two or more distinct real files declare the same `name`, Atomic emits collision diagnostics, keeps the first skill in [resource precedence order](/packages/reference#resource-precedence-order) for bare `/skill:<name>`, and generates `@source` qualified aliases for the colliding candidates.
 
 ## Collision qualifiers and expansion
 
@@ -90,13 +92,13 @@ References are relative to skill://brave-search/.
 </skill>
 ```
 
-Any arguments after `/skill:<selector>` are trimmed and appended after `</skill>`, separated by a blank line with no `User:` prefix.
+Atomic trims any arguments after `/skill:<selector>` and appends them after `</skill>`, separated by a blank line with no `User:` prefix.
 
 Qualified selectors are exact: an unknown or ambiguous `/skill:<name>@<qualifier>` never falls back to the bare winner. Atomic reports an expansion diagnostic and returns the original prompt text unchanged, sending it verbatim to the model.
 
 ### Programmatic and RPC catalog access
 
-Use the following APIs to inspect loaded skills and skill commands from code or RPC clients:
+Use the following APIs to inspect loaded skills and skill commands from extensions, Remote Procedure Call (RPC) clients, or the SDK:
 
 - **Extensions:** `ctx.getSkillCatalog()` exposes the loaded `SkillCatalog`, and `atomic.getCommands()` returns the advertised `/skill:<name>` and `/skill:<name>@<qualifier>` command names (see [Extension API reference](/extensions/api-reference)).
 - **RPC:** `get_commands` returns the same advertised skill command names (see [RPC protocol](/rpc/protocol)).

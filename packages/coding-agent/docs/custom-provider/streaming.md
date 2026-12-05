@@ -8,8 +8,8 @@ Use this guide when your model provider speaks a streaming protocol that none of
 
 ## Before you begin
 
-- A custom provider extension calling `atomic.registerProvider()` (see [Register a custom provider](/custom-provider/registration)).
-- Familiarity with your upstream provider's HTTP or streaming response format.
+- Register a custom provider extension calling `atomic.registerProvider()` (see [Register a custom provider](/custom-provider/registration)).
+- Have your upstream provider's HTTP or streaming response format ready.
 
 ## Overview of the streaming lifecycle
 
@@ -59,10 +59,10 @@ import {
   getCurrentTools,
 } from "@bastani/atomic-ai";
 
-function streamMyProvider(
+function streamCustomProvider(
   model: Model<Api>,
   context: Context,
-  options?: SimpleStreamOptions
+  options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
   const stream = createAssistantMessageEventStream();
 
@@ -91,10 +91,10 @@ function streamMyProvider(
     try {
       stream.push({ type: "start", partial: output });
 
-      // Send your upstream request using systemPrompt, tools, context.messages, and options.
-      // Push content block events as chunks arrive, populate output.usage, call
-      // calculateCost(model, output.usage), and set output.stopReason from the terminal event.
-      // Throw on any unrecognized provider stop reason instead of defaulting to "stop".
+      // Send your upstream request with systemPrompt, tools, context.messages,
+      // and options. Push content block events as chunks arrive, populate
+      // output.usage, call calculateCost(model, output.usage), and assign
+      // output.stopReason from the terminal event. Throw on unknown values.
 
       if (output.stopReason === "pending") {
         throw new Error("Provider stream ended without a stop reason");
@@ -111,7 +111,8 @@ function streamMyProvider(
       stream.end();
     } catch (error) {
       output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-      output.errorMessage = error instanceof Error ? error.message : String(error);
+      output.errorMessage =
+        error instanceof Error ? error.message : String(error);
       stream.push({ type: "error", reason: output.stopReason, error: output });
       stream.end();
     }
@@ -165,7 +166,7 @@ Map every upstream finish reason explicitly and **throw on any unrecognized valu
 
 ## Content blocks
 
-Append each new block to `output.content`, update it as deltas arrive, and emit its closing event:
+Append each block to `output.content`, update it as deltas arrive, and emit its closing event:
 
 ```typescript
 // Start a text block.
@@ -182,7 +183,12 @@ if (block.type === "text") {
 
 // Complete the text block.
 if (block.type === "text") {
-  stream.push({ type: "text_end", contentIndex, content: block.text, partial: output });
+  stream.push({
+    type: "text_end",
+    contentIndex,
+    content: block.text,
+    partial: output,
+  });
 }
 ```
 
@@ -210,11 +216,21 @@ const args = new ToolCallArgumentsStream();
 
 // Append each JSON delta.
 block.arguments = args.append(jsonDelta);
-stream.push({ type: "toolcall_delta", contentIndex, delta: jsonDelta, partial: output });
+stream.push({
+  type: "toolcall_delta",
+  contentIndex,
+  delta: jsonDelta,
+  partial: output,
+});
 
 // Finalize: full parse; malformed JSON records `argumentsError` on `block`.
 Object.assign(block, args.finish());
-stream.push({ type: "toolcall_end", contentIndex, toolCall: block, partial: output });
+stream.push({
+  type: "toolcall_end",
+  contentIndex,
+  toolCall: block,
+  partial: output,
+});
 ```
 
 ## Usage and cost
@@ -236,13 +252,13 @@ calculateCost(model, output.usage);
 
 `calculateCost(model, output.usage)` mutates `output.usage.cost` in place and returns it, applying any long-context `cost.tiers` configured on the model. See [Request-wide cost tiers](/models/reference#request-wide-cost-tiers) for threshold matching and `modelOverrides` rules.
 
-## Registration
+## Register the streaming handler {#registration}
 
 Pass `streamSimple` alongside a provider-level `api` string in `atomic.registerProvider()`. Supplying `streamSimple` requires `api` at the provider level and suppresses derived `-fast` variants for that `api`:
 
 ```typescript
 await atomic.registerProvider("acme-custom", {
-  baseUrl: "https://api.example.com",
+  baseUrl: "https://API_HOST",
   apiKey: "$ACME_CUSTOM_API_KEY",
   api: "acme-custom-api",
   models: [
@@ -256,11 +272,24 @@ await atomic.registerProvider("acme-custom", {
       maxTokens: 8192,
     },
   ],
-  streamSimple: streamMyProvider,
+  streamSimple: streamCustomProvider,
 });
 ```
 
-Export `ACME_CUSTOM_API_KEY`, replace `https://api.example.com` with your API endpoint, and confirm streaming behavior against the [verification checklist](/custom-provider#verify-your-implementation).
+Replace the following:
+
+- `API_HOST`: the hostname of your provider endpoint, for example `api.example.com`.
+- `ACME_CUSTOM_API_KEY`: the environment variable name holding your provider API key (keep the leading `$`).
+
+Confirm that streaming, cancellation, usage reporting, and tool calls work end to end against the [verification checklist](/custom-provider#verify-your-implementation).
+
+## Troubleshooting
+
+Use these checks when a custom stream hangs or fails:
+
+- **Turn hangs after the final chunk:** Confirm that your handler pushes a terminal `done` or `error` event and always calls `stream.end()`, including in the `catch` block.
+- **Duration isn't recorded on completed turns:** Return a stream from `createAssistantMessageEventStream()` (or `new AssistantMessageEventStream()`) rather than a plain `EventStream` subclass.
+- **Cut or refused responses look complete:** Initialize `output.stopReason` to `"pending"` and throw on any unrecognized upstream stop reason rather than defaulting to `"stop"`.
 
 <Tip>
 For general streaming utilities, transcript helpers, and standalone `@bastani/atomic-ai` usage outside extensions, see the [AI library reference](/libraries/ai).

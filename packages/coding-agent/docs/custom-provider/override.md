@@ -8,45 +8,54 @@ Use this guide when you want an Atomic extension to route a built-in provider th
 
 ## Before you begin
 
-- An Atomic extension file under `~/.atomic/agent/extensions/EXTENSION_NAME/` or `.atomic/extensions/`, or an inline SDK `extensionFactories` entry. See [Author extensions](/extensions/authoring).
+- Create an extension file under `~/.atomic/agent/extensions/<name>/` or `.atomic/extensions/`, or prepare an inline SDK `extensionFactories` entry (see [Author extensions](/extensions/authoring)).
 
 ## Proxy or attach headers {#override-existing-provider}
 
-Call `atomic.registerProvider()` inside an `async` extension factory with the built-in provider's ID and only the fields you want to override (`baseUrl`, `headers`, or both):
+To override a built-in provider while keeping all of its built-in models and authentication flows:
 
-```typescript
-import type { ExtensionAPI } from "@bastani/atomic";
+1. In your extension file, call `atomic.registerProvider()` inside an `async` factory with the built-in provider's ID and only the fields you want to override (`baseUrl`, `headers`, or both):
 
-export default async function (atomic: ExtensionAPI) {
-  // Route all Anthropic requests through a proxy.
-  await atomic.registerProvider("anthropic", {
-    baseUrl: "https://proxy.example.com",
-  });
+   ```typescript
+   import type { ExtensionAPI } from "@bastani/atomic";
 
-  // Add custom headers to OpenAI requests.
-  await atomic.registerProvider("openai", {
-    headers: {
-      "X-Custom-Header": "value",
-    },
-  });
+   export default async function (atomic: ExtensionAPI) {
+     // Route all Anthropic requests through a proxy.
+     await atomic.registerProvider("anthropic", {
+       baseUrl: "https://PROXY_HOST",
+     });
 
-  // Override both baseUrl and headers on Google.
-  await atomic.registerProvider("google", {
-    baseUrl: "https://ai-gateway.example.com/google",
-    headers: {
-      // Supports $ENV_VAR, ${ENV_VAR}, !command, or literal values ($$ for $, $! for leading !).
-      "X-Corp-Auth": "$CORP_AUTH_TOKEN",
-    },
-  });
-}
-```
+     // Add custom headers to OpenAI requests.
+     await atomic.registerProvider("openai", {
+       headers: {
+         "X-Custom-Header": "HEADER_VALUE",
+       },
+     });
 
-Replace the example URLs with your proxy endpoints and export `CORP_AUTH_TOKEN` before launching Atomic.
+     // Override both baseUrl and headers on Google.
+     await atomic.registerProvider("google", {
+       baseUrl: "https://GATEWAY_HOST/google",
+       headers: {
+         // Supports $ENV_VAR, ${ENV_VAR}, !command, or literal values
+         // ($$ for $, $! for leading !).
+         "X-Corp-Auth": "$CORP_AUTH_TOKEN",
+       },
+     });
+   }
+   ```
 
-When you omit `models`, Atomic keeps every built-in model and existing authentication flow for that provider. Start Atomic, select a model from the overridden provider in `/model`, and send a prompt to confirm that traffic reaches your proxy.
+   Replace the following:
+
+   - `PROXY_HOST`: the hostname of your Anthropic proxy, for example `proxy.example.com`.
+   - `HEADER_VALUE`: the header value to attach to OpenAI requests.
+   - `GATEWAY_HOST`: the hostname of your Google gateway, for example `ai-gateway.example.com`.
+   - `CORP_AUTH_TOKEN`: the environment variable name holding your corporate authentication token (keep the leading `$`).
+
+2. Export any referenced environment variables (such as `CORP_AUTH_TOKEN`) and start Atomic.
+3. Open `/model`, select a model from the overridden provider, and send a prompt to confirm that traffic reaches your proxy with the configured headers.
 
 <Note>
-Supplying a `models` array switches from an override to a full replacement across chat, image, classifier, and compactor models for that provider. To register new models or a brand-new provider, see [Register a custom provider](/custom-provider/registration).
+Supplying a `models` array switches from an override to a full replacement across chat, image, classifier, and compactor models for that provider. To register custom models or another provider, see [Register a custom provider](/custom-provider/registration).
 </Note>
 
 ## How overrides merge and revert

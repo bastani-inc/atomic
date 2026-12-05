@@ -23,7 +23,7 @@ In an untrusted folder, an interactive session waits until you trust the folder 
 
 Non-interactive and restricted sessions connect on first use when you or the model invoke `intercom`, `/intercom`, or `Alt+M`. This applies to:
 
-- Print (`-p`), JSON, RPC, and SDK sessions
+- Print (`-p`), JSON, remote procedure call (RPC), and SDK sessions
 - Interactive sessions whose tool selection excludes `intercom`
 - Interactive sessions with `joinAtStartup: false` in [Intercom configuration](/intercom/reference#configuration) or `ATOMIC_INTERCOM_JOIN_AT_STARTUP=0` (or `false`; `1` or `true` turns startup join back on; legacy alias `PI_INTERCOM_JOIN_AT_STARTUP`)
 
@@ -43,7 +43,7 @@ If startup keeps failing, inspect the error message and `~/.atomic/agent/interco
 
 ### Upgrade Atomic with sessions running {#upgrading-atomic-with-sessions-running}
 
-Sessions on one machine share a single local broker that keeps running after you install a newer Atomic release. Run `atomic intercom status` to inspect the broker's PID, connected session count, storage match, multi-node state, and protocol version.
+Sessions on one machine share a single local broker that keeps running after you install a newer Atomic release. Run `atomic intercom status` to inspect the broker's process ID (PID), connected session count, storage match, multi-node state, and protocol version. Upgrades follow these handover rules:
 
 - **Automatic handover.** When a session on a newer Atomic version finds an older compatible broker, it asks that broker to shut down, waits up to one minute for exit (older Windows brokers can take around 30 seconds with active sessions), and starts the new broker. Existing sessions reconnect automatically, keep their session IDs, and continue exchanging messages.
 - **When replacement fails.** If the older broker doesn't stop, uses a different shared storage selection, or speaks an incompatible protocol, the session leaves it running. Without multi-node storage, the session warns once and runs locally on the existing broker, failing only requests that require newer protocol features (`IntercomBrokerProtocolError`). With multi-node storage configured, the session refuses to register (`IntercomRoutingUnavailableError`) until you run `atomic intercom restart`.
@@ -63,6 +63,8 @@ Atomic 0.10.0 removed workflows and `workflow:<rootRunId>/...` stage targets, wh
 
 ## Broker lifecycle and crash recovery {#broker-lifecycle-and-crash-recovery}
 
+Atomic starts the local broker on demand, retries recoverable disconnects automatically, and persists delivery receipts and local queues across restarts.
+
 ### Lifecycle and automatic retries
 
 The local broker starts on demand when the first session connects and exits five seconds after its last session disconnects. Clients reconnect with backoff (1, 2, 5, 10, then 30 seconds) while keeping explicit connection errors visible.
@@ -79,11 +81,11 @@ If the recipient doesn't confirm saving within about eight seconds, the sender r
 
 ### Local files, logs, and locks {#local-files-logs-and-locks}
 
-Configuration, logs, sockets, and durable local queues live in `~/.atomic/agent/intercom/` (or under `ATOMIC_CODING_AGENT_DIR`, falling back to `PI_CODING_AGENT_DIR`). Edit `config.json` to change [Intercom settings](/intercom/reference#configuration).
+Configuration, logs, sockets, and durable local queues live in `~/.atomic/agent/intercom/` (or under `ATOMIC_CODING_AGENT_DIR`, falling back to `PI_CODING_AGENT_DIR`). Edit `config.json` to change [Intercom settings](/intercom/reference#configuration). Intercom manages these local files and locks:
 
 - **Logs.** Read `broker.log` when startup fails (ordinary diagnostics cap at 8 KiB per broker). The previous broker's log is saved as `broker.log.previous`, and `broker-watchdog.log` records the latest watchdog stop's time, PID, and reason.
 - **Local queues and deduplication.** On first registration, the broker creates owner-only local databases:
-  - `delivered-messages.sqlite` and its paired HMAC key `delivered-messages.key` track recently delivered message IDs across restarts so retries never duplicate messages.
+  - `delivered-messages.sqlite` and its paired hash-based message authentication code (HMAC) key `delivered-messages.key` track recently delivered message IDs across restarts so retries never duplicate messages.
   - `away-asks.sqlite` stores open asks waiting on closed sessions and replies held for away askers.
   - `ended-child-queue.sqlite` stores queued messages for finished or paused subagents (see [Across restarts](/intercom/reference#across-restarts)).
 - **Unix socket path relocation.** On Linux and macOS, if `<agentDir>/intercom/broker.sock` exceeds the OS Unix socket path limit (107 bytes on Linux, 103 bytes on macOS and BSDs), the broker binds under `$XDG_RUNTIME_DIR/atomic-intercom-<uid>/<digest>.sock` (falling back to `<tmpdir>/atomic-intercom-<uid>/<digest>.sock`) and writes the chosen path to `broker.sock.path`. That directory must be a real directory owned by your user with `0700` permissions; otherwise startup fails with `Intercom refuses the broker socket directory ...`.
@@ -116,19 +118,27 @@ By default, each machine's broker serves only local sessions. With multi-node ro
 
 ### Enable multi-node routing
 
-Point every machine at the same [PostgreSQL](/storage/postgres) database using the same `prefix`:
+Before you begin, confirm you have a reachable [PostgreSQL](/storage/postgres) database, the runtime role's URL and password, and your team's `--prefix` if multiple teams share one database. Point every machine at the same PostgreSQL database using the same `prefix`:
 
 <Steps>
   <Step title="Set up the PostgreSQL database once">
     Follow [Set up the database](/storage/postgres#set-up-the-database). If you use a table prefix (such as `team_`), pass the same `--prefix` to `atomic storage migrate`.
   </Step>
-  <Step title="Install the adapter and join on each machine">
-    Install the PostgreSQL adapter, save the runtime role's password in a temporary file, join the database, and restart the broker:
+  <Step title="Install the storage adapter and join on each machine">
+    Install the PostgreSQL storage adapter (`@bastani/atomic-storage-postgres`), save the runtime role's password in a temporary file, join the database, and restart the broker:
 
     ```bash
     atomic install npm:@bastani/atomic-storage-postgres
-    (umask 077; printf 'Runtime password: '; read -rs password; printf '\n'; printf '%s' "$password" > ~/atomic-db-password)
-    atomic storage join 'postgresql://atomic_runtime@db.example.com:5432/atomic' --password-file ~/atomic-db-password --prefix team_
+    (
+      umask 077
+      printf 'Runtime password: '
+      read -rs password
+      printf '\n'
+      printf '%s' "$password" > ~/atomic-db-password
+    )
+    atomic storage join \
+      'postgresql://atomic_runtime@db.example.com:5432/atomic' \
+      --password-file ~/atomic-db-password --prefix team_
     rm ~/atomic-db-password  # atomic storage join keeps its own copy
     atomic intercom restart
     ```
@@ -141,11 +151,11 @@ Point every machine at the same [PostgreSQL](/storage/postgres) database using t
     ```
   </Step>
   <Step title="Verify multi-node routing">
-    Run `atomic intercom status`, `atomic storage status`, or `intercom({ action: "status" })`. Confirm that the `Multi-node routing:` line shows your adapter, prefix, and live peer broker count.
+    Run `atomic intercom status`, `atomic storage status`, or `intercom({ action: "status" })`. Confirm that the `Multi-node routing:` line shows your storage adapter, prefix, and live peer broker count.
   </Step>
 </Steps>
 
-For all options, see [Sharing storage across hosts](/storage#sharing-storage-across-hosts) and [Storage and Intercom CLI commands](/reference/cli#storage-and-intercom-commands). Any database-backed [custom adapter](/storage/custom-adapters#selecting-an-adapter) also works when every machine uses the same `storage` setting and `prefix`, on both npm installs and standalone binaries.
+For all options, see [Sharing storage across hosts](/storage#sharing-storage-across-hosts) and [Storage and Intercom CLI commands](/reference/cli#storage-and-intercom-commands). Any database-backed [custom storage adapter](/storage/custom-adapters#selecting-an-adapter) also works when every machine uses the same `storage` setting and `prefix`, on both npm installs and standalone binaries.
 
 The broker resolves its storage selection in this order:
 
@@ -158,7 +168,9 @@ The following `settings.json` snippet configures shared PostgreSQL session and I
 {
   "storage": {
     "adapter": "@bastani/atomic-storage-postgres",
-    "options": { "url": "postgresql://atomic_runtime@db.example.com:5432/atomic" },
+    "options": {
+      "url": "postgresql://atomic_runtime@db.example.com:5432/atomic"
+    },
     "secrets": { "password": { "env": "ATOMIC_DB_PASSWORD" } },
     "prefix": "team_"
   }
@@ -217,9 +229,11 @@ If a machine or broker crashes abruptly, its sessions appear connected for up to
 
 ### Data and security
 
+Multi-node Intercom routing enforces these retention and transport properties:
+
 - **Retention.** Cross-machine messages, attachments, and sender metadata stay in shared storage until delivered, and delivered rows are pruned within about 15 minutes to prevent duplicate retries. Offline messages stay until delivered or expired after seven days. One broker handles cleanup every five minutes, with another taking over within about 15 minutes if it stops.
 - **Database access.** Anyone who can read the shared database can read cross-machine Intercom messages. Keep credentials in `secrets` (`{ "env": ... }` or `{ "file": ... }`) rather than plain `options`, and use project groups instead of `default`.
-- **No open ports.** Intercom opens no network listeners or broker-to-broker sockets; network security matches your database's authentication and TLS configuration.
+- **No open ports.** Intercom opens no network listeners or broker-to-broker sockets; network security matches your database's authentication and Transport Layer Security (TLS) configuration.
 
 ### Troubleshoot multi-node
 
@@ -236,7 +250,7 @@ Use the following checks when cross-machine messaging doesn't behave as expected
 
 ## Connection states and recovery {#connection-states-and-recovery}
 
-Use the following table to diagnose chat warnings, `/intercom` behavior, or tool responses. For underlying broker retries and crash recovery, see [Broker lifecycle and crash recovery](#broker-lifecycle-and-crash-recovery).
+For underlying broker retries and crash recovery, see [Broker lifecycle and crash recovery](#broker-lifecycle-and-crash-recovery). The following table maps chat warnings, `/intercom` behavior, and tool responses to recovery actions:
 
 | State | What you see | What to do |
 | --- | --- | --- |

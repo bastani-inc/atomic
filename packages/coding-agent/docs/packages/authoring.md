@@ -4,7 +4,7 @@ sidebarTitle: "Create packages"
 description: "Declare Atomic package manifests for extensions, skills, subagents, prompts, themes, MCP servers, and storage adapters."
 ---
 
-Use this guide to bundle extensions, skills, prompt templates, themes, subagents, MCP servers, or storage adapters into a shareable npm, Git, or local Atomic package.
+This guide is for package authors bundling extensions, skills, prompt templates, themes, subagents, Model Context Protocol (MCP) servers, or storage adapters into a shareable npm, Git, or local Atomic package.
 
 To install and update existing packages, see [Install and manage packages](/packages) and [Package CLI commands](/reference/cli#package-commands). For filtering and precedence rules, see [Package reference](/packages/reference).
 
@@ -36,7 +36,7 @@ Declare package resources under the `atomic` key in `package.json` (legacy `pi` 
 <Warning>
 **Manifest and convention discovery:** For an unfiltered string package entry (`"npm:acme-kit"`), adding an `"atomic"` (or legacy `"pi"`) key stops auto-discovery of omitted convention directories. For example, declaring only `"mcpServers"` prevents `extensions/` from loading automatically. List every resource directory your package exposes.
 
-When someone configures a **package filter object** in `settings.json` (`{ "source": "...", ... }`), omitted manifest keys—and omitted or empty (`[]`) manifest arrays under a configured filter or `autoload: false`—fall back to scanning the package's convention directories (`extensions/`, `skills/`, `prompts/`, and `themes/`).
+When `settings.json` configures a **package filter object** (`{ "source": "...", ... }`), omitted manifest keys—and omitted or empty (`[]`) manifest arrays under a configured filter or `autoload: false`—fall back to scanning the package's convention directories (`extensions/`, `skills/`, `prompts/`, and `themes/`).
 </Warning>
 
 Manifest arrays follow these rules:
@@ -73,20 +73,21 @@ Save each subagent definition as a Markdown file inside `agents/`, for example `
 ```markdown
 ---
 name: reviewer
-description: Review a diff for correctness and security regressions without editing files
+description: Review a diff for correctness and security bugs without editing
 model: anthropic/claude-sonnet-5-5:high
 fallbackModels: openai/gpt-6-sol:medium, anthropic/claude-haiku-5-5:low
 tools: read, search, bash, mcp:acme-search
 ---
 
-Review the change you are given without editing files. Cite each issue with file:line evidence and stop after the diff and its call paths are covered.
+Review the change you are given without editing files. Cite each issue with
+file:line evidence and stop after the diff and its call paths are covered.
 ```
 
 The following table summarizes how package subagents are named, launched, and overridden:
 
 | Aspect | Behavior |
 | --- | --- |
-| **Qualified name** | Runs as `<namespace>.<name>`, where `<namespace>` is the lowercased `package.json` `name` with `@scope/` converted to `scope.` (`@acme/review-kit` + `reviewer` becomes `acme.review-kit.reviewer`; unnamed packages use their directory name). Frontmatter `package:` is ignored. Subagent names with dots, or packages without a valid namespace identifier, are skipped with a diagnostic. |
+| **Qualified name** | Runs as `<namespace>.<name>`, where `<namespace>` is the lowercased `package.json` `name` with `@scope/` converted to `scope.` (`@acme/review-kit` + `reviewer` becomes `acme.review-kit.reviewer`; unnamed packages use their directory name). Atomic ignores frontmatter `package:` and skips subagent names with dots or packages without a valid namespace identifier with a diagnostic. |
 | **Models and tools** | Attach [reasoning levels](/subagents/reference#reasoning-levels) directly to `model` and `fallbackModels`. `tools` is an exact allowlist: `mcp:<server>` adds every tool on that server and `mcp:<server>/<tool>` adds one. Ship the server through [`mcpServers`](#mcp-servers). |
 | **Launching** | From codemode, call `await tools.subagent({ agent: "acme.review-kit.reviewer", task })` without a per-call `model` so the agent's model pins apply. |
 | **Overrides and trust** | User or project agents with matching `name:` and `package:` override the package agent. Builtins have no dots and can't be replaced by packages. Project-installed package agents require [project trust](/security); `-e` package agents load for that run. |
@@ -131,7 +132,7 @@ Package MCP servers follow these rules:
 - A referenced JSON file accepts a top-level `"mcpServers"` or `"mcp-servers"` key.
 - Contributed servers follow the standard `mcp.json` schema (URL environment interpolation, `exposure`, `toolExposure`, and positive `timeout` in seconds), and server names must match `^[A-Za-z0-9_-]+$`.
 - Relative `cwd` values resolve against the package root when they don't start with `/`, `~`, or `$` (`"cwd": "."` points at the package root; absolute, home-relative, and `$VAR` paths stay as written).
-- `type: "sse"` is rejected (use streamable HTTP), and `auth.provider` isn't allowed in package manifests.
+- Atomic rejects `type: "sse"` (use streamable HTTP) and disallows `auth.provider` in package manifests.
 - Contributed servers have lowest precedence so user and project configs can override or disable them by name, and settings can filter them with `mcpServers` patterns. Project packages contribute servers only in trusted projects.
 - For dynamically computed server configs, call [`atomic.registerMcpServer()`](/extensions/api-reference#atomic-registermcpserver-name-config) from an extension.
 
@@ -211,12 +212,15 @@ Declare dependencies carefully so Atomic installs runtime packages cleanly witho
 ```json
 {
   "dependencies": {
-    "my-team-extensions": "^1.0.1"
+    "acme-team-extensions": "^1.0.1"
   },
-  "bundledDependencies": ["my-team-extensions"],
+  "bundledDependencies": ["acme-team-extensions"],
   "atomic": {
-    "extensions": ["extensions", "node_modules/my-team-extensions/extensions"],
-    "skills": ["skills", "node_modules/my-team-extensions/skills"]
+    "extensions": [
+      "extensions",
+      "node_modules/acme-team-extensions/extensions"
+    ],
+    "skills": ["skills", "node_modules/acme-team-extensions/skills"]
   }
 }
 ```
@@ -226,8 +230,12 @@ Declare dependencies carefully so Atomic installs runtime packages cleanly witho
 Test your package in an isolated session before publishing:
 
 ```bash
-atomic -e ./path/to/your-package
+atomic -e ./PACKAGE_DIR
 ```
+
+Replace the following:
+
+- `PACKAGE_DIR`: the relative path to your package directory, for example `acme-kit`.
 
 Confirm that your extensions, skills, prompts, themes, subagents, or MCP servers load cleanly with no warnings at startup.
 

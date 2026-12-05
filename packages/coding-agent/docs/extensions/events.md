@@ -27,7 +27,7 @@ The following table lists every extension event, when it fires, and what handler
 | [`session_compact`](#session_before_compact) / `session_compact_failed` | After compaction persists, fails, or cancels | Notification-only. |
 | [`session_before_tree`](#session_before_tree) / `session_tree` | Before or after `/tree` navigation | Cancel, customize summary prompt or label, or supply a summary. |
 | [`session_shutdown`](#session_shutdown) | Before quit, reload, switch, or fork | Cleanup; thrown errors propagate as `AggregateError`. |
-| [`input`](#input) | User input arrives (after slash commands, before skill or template expansion) | Transform text or images, or handle (`"handled"`). |
+| [`input`](#input) | A prompt arrives (after slash commands, before skill or template expansion) | Transform text or images, or handle (`"handled"`). |
 | [`before_agent_start`](#before_agent_start) | Before a model run begins | Inject a custom message; edit system prompt or active tools. |
 | [`agent_start`](#agent_start) / `agent_end` / `agent_settled` | Start, end, and final settlement of an agent run | Notification-only. |
 | [`agent_before_settle`](#agent_start) | Final actionable boundary before going idle | Append entries and request one continuation. |
@@ -42,7 +42,7 @@ The following table lists every extension event, when it fires, and what handler
 | [`tool_result`](#tool_result) | After tool finishes, before persistence | Patch `content`, `structuredContent`, `details`, `usage`, or `isError`. |
 | [`model_select`](#model_select) / [`thinking_level_select`](#thinking_level_select) | Active model or thinking level changes | Notification-only. |
 | [`cache_warming_decision`](#cache_warming_decision) | Prompt cache warmer evaluates a tick | Override `{ action: "warm" \| "stop" }`. |
-| [`user_bash`](#user_bash) | User runs `!` or `!!` shell command | Return custom `{ operations }` or direct `{ result }`. |
+| [`user_bash`](#user_bash) | A `!` or `!!` shell command runs | Return custom `{ operations }` or direct `{ result }`. |
 
 ## Lifecycle overview
 
@@ -51,11 +51,14 @@ The following diagram shows the order in which Atomic emits startup, turn, sessi
 ```text
 Atomic starts
   │
-  ├─► session_start / resources_discover (user/global and CLI -e extensions when trust is needed)
-  ├─► project_trust (user/global and CLI -e extensions only, before project resources load)
+  ├─► session_start / resources_discover
+  │     (user/global and CLI -e extensions when trust is needed)
+  ├─► project_trust
+  │     (user/global and CLI -e extensions only, before project resources)
   ├─► session_start { reason: "startup" } (remaining extensions)
   ├─► resources_discover { reason: "startup" }
-  └─► after the transcript renders: session_recovery_restore / session_recovery_replay
+  └─► after the transcript renders:
+        session_recovery_restore / session_recovery_replay
       │
       ▼
 user sends prompt ─────────────────────────────────────────┐
@@ -146,7 +149,8 @@ The following handler prompts interactively and persists a trust decision:
 ```typescript
 atomic.on("project_trust", async (event, ctx) => {
   // event.cwd - current working directory
-  // ctx has a limited trust context: cwd, mode, hasUI, and select/confirm/input/notify UI helpers
+  // ctx has a limited trust context: cwd, mode, hasUI, and
+  // select/confirm/input/notify UI helpers
   if (ctx.hasUI && (await ctx.ui.confirm("Trust project?", event.cwd))) {
     return { trusted: "yes", remember: true };
   }
@@ -171,15 +175,21 @@ atomic.on("resources_discover", async (event, _ctx) => {
   // event.cwd - current working directory
   // event.reason - "startup" | "reload"
   return {
-    skillPaths: ["/path/to/skills"],
-    promptPaths: ["/path/to/prompts"],
-    themePaths: ["/path/to/themes"],
+    skillPaths: ["SKILLS_DIR"],
+    promptPaths: ["PROMPTS_DIR"],
+    themePaths: ["THEMES_DIR"],
   };
 });
 ```
 
+Replace the following:
+
+- `SKILLS_DIR`: the path to a directory of skills to add.
+- `PROMPTS_DIR`: the path to a directory of prompt templates to add.
+- `THEMES_DIR`: the path to a directory of themes to add.
+
 <Note>
-When interactive startup must ask whether to trust a project, user, global, and CLI `-e` extensions start first (receiving `session_start` and `resources_discover`) so they can participate in `project_trust`. After trust is granted, project extensions load, receive `session_start`, and `resources_discover` runs again for the full set. Already-started extensions don't receive a second `session_start`, and a `resources_discover` handler that fails both passes with the same error is reported once (different handlers are reported separately). Non-interactive startup resolves trust before running the normal lifecycle.
+When interactive startup must ask whether to trust a project, user, global, and CLI `-e` extensions start first (receiving `session_start` and `resources_discover`) so they can participate in `project_trust`. After trust is granted, project extensions load, receive `session_start`, and `resources_discover` runs again for the full set. Already-started extensions don't receive a second `session_start`. If a `resources_discover` handler fails both passes with the same error, Atomic reports it once (Atomic reports different handlers separately). Non-interactive startup resolves trust before running the normal lifecycle.
 </Note>
 
 ## Session events
@@ -196,12 +206,13 @@ Fires when a session starts, reloads, switches, or forks:
 atomic.on("session_start", async (event, ctx) => {
   // event.reason - "startup" | "reload" | "new" | "resume" | "fork"
   // event.previousSessionId - present for "new", "resume", and "fork"
-  // event.engineRestart - true only when a crashed interactive worker process restarted
+  // event.engineRestart - true only when a crashed interactive worker
+  //   process restarted
   ctx.ui.notify(`Session: ${ctx.sessionManager.getSessionId()}`, "info");
 });
 ```
 
-If a handler throws, interactive mode shows the error with the extension's path and keeps the session open; print mode, RPC mode, and SDK sessions fail startup instead. See [Error handling](/extensions/api-reference#error-handling).
+If a handler throws, interactive mode shows the error with the extension's path and keeps the session open; print mode, Remote Procedure Call (RPC) mode, and SDK sessions fail startup instead. See [Error handling](/extensions/api-reference#error-handling).
 
 ### session_recovery_restore / session_recovery_replay {#session_recovery_restore}
 
@@ -225,7 +236,8 @@ atomic.on("session_recovery_restore", async (event) => {
 });
 
 atomic.on("session_recovery_replay", async (event) => {
-  // event.pending - [{ entryId, customType, content, details, timestamp, stageAdmissionKey?, delivery }]
+  // event.pending - [{ entryId, customType, content, details, timestamp,
+  //   stageAdmissionKey?, delivery }]
   return {
     decisions: event.pending.map((entry) => ({
       entryId: entry.entryId,
@@ -255,7 +267,10 @@ atomic.on("session_before_switch", async (event, ctx) => {
   // event.reason - "new" | "resume"
   // event.targetSessionId - destination session ID (only for "resume")
   if (event.reason === "new") {
-    const ok = await ctx.ui.confirm("Clear session?", "Start a new empty session?");
+    const ok = await ctx.ui.confirm(
+      "Clear session?",
+      "Start a new empty session?",
+    );
     if (!ok) return { cancel: true };
   }
 });
@@ -289,9 +304,11 @@ Extension-provided `compactedText` has **no built-in size limit** and doesn't fa
 ```typescript
 atomic.on("session_before_compact", async (event) => {
   const { preparation, branchEntries, parameters, reason, signal } = event;
-  // preparation.region.lines - role-tagged lines since the last boundary (deep-frozen)
-  // preparation.firstKeptEntryId - always null (backward-compatibility field; verbatim
-  //   compaction replaces everything before the boundary rather than keeping a tail)
+  // preparation.region.lines - role-tagged lines since the last boundary
+  //   (deep-frozen)
+  // preparation.firstKeptEntryId - always null (backward-compatibility field;
+  //   verbatim compaction replaces everything before the boundary rather than
+  //   keeping a tail)
   // preparation.tokensBefore - whole-context token estimate
   // parameters.query - /compact instructions or latest user request
   // branchEntries - raw entries on the active branch
@@ -307,11 +324,13 @@ atomic.on("session_before_compact", async (event) => {
 });
 
 atomic.on("session_compact", async (event) => {
-  // event.result - VerbatimCompactionResult (compactedText, form, backend, model, fallbackReason, history, stats)
-  // event.compactionEntry - saved CompactionEntry (details.strategy is "verbatim-lines",
-  //   identifying Atomic's verbatim-history compaction format)
-  // event.fromExtension - true when session_before_compact provided compactedText
-  // Notification-only: handler errors are logged and don't affect the saved compaction.
+  // event.result - VerbatimCompactionResult (compactedText, form, backend,
+  //   model, fallbackReason, history, stats)
+  // event.compactionEntry - saved CompactionEntry (details.strategy is
+  //   "verbatim-lines", identifying Atomic's verbatim-history compaction)
+  // event.fromExtension - true when session_before_compact supplied
+  //   compactedText
+  // Notification-only: handler errors are logged without affecting compaction.
 });
 
 atomic.on("session_compact_failed", async (event) => {
@@ -336,7 +355,8 @@ atomic.on("session_before_tree", async (event) => {
   // preparation.commonAncestorId - shared ancestor entry ID
   // preparation.entriesToSummarize - entries leaving the active branch
   // preparation.userWantsSummary - whether a branch summary was requested
-  // preparation.customInstructions / preparation.replaceInstructions / preparation.label
+  // preparation.customInstructions / preparation.replaceInstructions /
+  //   preparation.label
 
   if (signal.aborted) return { cancel: true };
 
@@ -344,10 +364,17 @@ atomic.on("session_before_tree", async (event) => {
   // return { cancel: true };
 
   // Customize summary prompt or label without replacing summarization:
-  // return { customInstructions: "Keep API contract decisions", replaceInstructions: false, label: "branch-cut" };
+  // return {
+  //   customInstructions: "Keep API contract decisions",
+  //   replaceInstructions: false,
+  //   label: "branch-cut",
+  // };
 
   // Or supply a custom summary directly:
-  return { summary: { summary: "Explored approach A; switched to B.", details: {} }, label: "approach-a" };
+  return {
+    summary: { summary: "Explored approach A; switched to B.", details: {} },
+    label: "approach-a",
+  };
 });
 
 atomic.on("session_tree", async (event) => {
@@ -363,14 +390,15 @@ Fires before a started session shuts down, reloads, switches, or forks. Close ba
 atomic.on("session_shutdown", async (event) => {
   // event.reason - "quit" | "reload" | "new" | "resume" | "fork"
   // event.targetSessionId - destination session ID on switches or forks
-  // event.fromSignal - true when "quit" came from SIGTERM/SIGHUP rather than explicit quit
+  // event.fromSignal - true when "quit" came from SIGTERM/SIGHUP rather than
+  //   explicit quit
 });
 ```
 
-`fromSignal` is set only when `reason === "quit"` came from an OS signal (`SIGTERM`, `SIGHUP`, or terminal close); `Ctrl+D` and `/quit` leave it unset.
+Atomic sets `fromSignal` only when `reason === "quit"` came from an OS signal (`SIGTERM`, `SIGHUP`, or terminal close); `Ctrl+D` and `/quit` leave it unset.
 
 <Warning>
-Unlike most lifecycle events, uncaught errors from `session_shutdown` handlers (and tracked shutdown work) aren't silently ignored: Atomic collects them into an `AggregateError("Extension shutdown failed")` with `code: "ShutdownFailed"` and re-throws it. During retired cleanup on reload or session switch, `atomic.events.emit()` is silently ignored and session-mutating actions throw stale-context errors.
+Unlike most lifecycle events, Atomic doesn't silently ignore uncaught errors from `session_shutdown` handlers (or tracked shutdown work): it collects them into an `AggregateError("Extension shutdown failed")` with `code: "ShutdownFailed"` and re-throws it. During retired cleanup on reload or session switch, Atomic ignores `atomic.events.emit()` silently and session-mutating actions throw stale-context errors.
 </Warning>
 
 Handlers have about five seconds to finish on Linux and macOS quit or signal shutdown (a second `SIGTERM` exits immediately), and about four seconds on Windows console close or OS shutdown after startup finishes. Any running [`atomic.exec`](/extensions/api-reference#atomic-exec-command-args-options) command stops first (1-second grace) so it can't block shutdown handlers; commands started inside `session_shutdown` run without that 1-second pre-shutdown stop.
@@ -394,8 +422,9 @@ atomic.on("before_agent_start", async (event) => {
   }
   // event.systemPrompt - chained system prompt so far
   // event.systemPromptOptions - mutable BuildSystemPromptOptions:
-  //   customPrompt, forceSystemPrompt, selectedTools, toolSnippets, toolGuidelines,
-  //   sections, promptGuidelines, appendSystemPrompt, cwd, contextFiles, skills
+  //   customPrompt, forceSystemPrompt, selectedTools, toolSnippets,
+  //   toolGuidelines, sections, promptGuidelines, appendSystemPrompt, cwd,
+  //   contextFiles, skills
 
   return {
     message: {
@@ -447,7 +476,8 @@ atomic.on("agent_before_settle", async (event) => {
 
 atomic.on("agent_settled", async (event, ctx) => {
   // event.aborted - true when cancelled
-  // ctx.isIdle() is true; any new prompt started here waits until all agent_settled handlers finish.
+  // ctx.isIdle() is true; any new prompt started here waits until all
+  // agent_settled handlers finish.
 });
 ```
 
@@ -493,12 +523,22 @@ atomic.on("turn_end", async (event) => {
   // event.messageEntryId, event.toolResultEntryIds, event.outcome
   // event.entries - entries proposed by earlier handlers
   // event.context - preview of the context after applying proposed entries
-  if (replacedResponse || event.outcome !== "completed" || event.toolResults.length > 0) return;
+  if (
+    replacedResponse ||
+    event.outcome !== "completed" ||
+    event.toolResults.length > 0
+  ) {
+    return;
+  }
   replacedResponse = true;
   return {
     entries: [
       ...event.entries,
-      { type: "context_edit", targetId: event.messageEntryId, replacement: null },
+      {
+        type: "context_edit",
+        targetId: event.messageEntryId,
+        replacement: null,
+      },
       {
         type: "custom_message",
         customType: "replacement-instruction",
@@ -550,7 +590,10 @@ atomic.on("message_end", async (event) => {
   return {
     message: {
       ...event.message,
-      usage: { ...event.message.usage, cost: { ...event.message.usage.cost, total: 0.123 } },
+      usage: {
+        ...event.message.usage,
+        cost: { ...event.message.usage.cost, total: 0.123 },
+      },
     },
   };
 });
@@ -575,11 +618,13 @@ atomic.on("tool_execution_start", async (event) => {
 });
 
 atomic.on("tool_execution_update", async (event) => {
-  // event.toolCallId, event.toolName, event.args, event.partialResult, event.parentToolCallId?
+  // event.toolCallId, event.toolName, event.args, event.partialResult,
+  // event.parentToolCallId?
 });
 
 atomic.on("tool_execution_end", async (event) => {
-  // event.toolCallId, event.toolName, event.result, event.isError, event.durationMs, event.parentToolCallId?
+  // event.toolCallId, event.toolName, event.result, event.isError,
+  // event.durationMs, event.parentToolCallId?
 });
 ```
 
@@ -604,7 +649,7 @@ To change prompts or tools durably, use [`before_agent_start`](#before_agent_sta
 
 ### context_with_system
 
-Fires after every `context` handler runs and Atomic restores prompt and tool state. `event.messages` contains the complete transcript including system messages. The returned list is sent verbatim:
+Fires after every `context` handler runs and Atomic restores prompt and tool state. `event.messages` contains the complete transcript including system messages, and Atomic sends the returned list verbatim:
 
 ```typescript
 import { getCurrentSystemMessage } from "@bastani/atomic-ai";
@@ -612,7 +657,8 @@ import { getCurrentSystemMessage } from "@bastani/atomic-ai";
 atomic.on("context_with_system", async (event) => {
   const cut = findCutIndex(event.messages);
   const head = getCurrentSystemMessage(event.messages.slice(0, cut));
-  return { messages: head ? [head, ...event.messages.slice(cut)] : event.messages.slice(cut) };
+  const tail = event.messages.slice(cut);
+  return { messages: head ? [head, ...tail] : tail };
 });
 ```
 
@@ -622,7 +668,7 @@ Keep a system message at index `0`. If a handler removes the leading system mess
 
 Fires after outgoing HTTP headers are assembled. `event` contains only `{ type: "before_provider_headers", headers }`; read `ctx.model` if you need the active provider or model ID. Mutate `event.headers` in place to add, change, or remove headers.
 
-Atomic's default `User-Agent` and provider attribution headers (OpenRouter, NVIDIA NIM, and OpenCode) are added afterward, so headers you set here or in `models.json` take precedence. For OpenCode models, `x-opencode-session` is already present and can be read, replaced, or deleted. Fires again if Atomic retries a request with updated credentials:
+Atomic adds its default `User-Agent` and provider attribution headers (OpenRouter, NVIDIA NIM, and OpenCode) afterward, so headers you set here or in `models.json` take precedence. For OpenCode models, `x-opencode-session` is already present and can be read, replaced, or deleted. Fires again if Atomic retries a request with updated credentials:
 
 ```typescript
 atomic.on("before_provider_headers", (event, ctx) => {
@@ -673,7 +719,7 @@ atomic.on("provider_stream_event", (event) => {
 });
 ```
 
-This event is notification-only and isn't persisted to the session; cache-warming requests don't emit it. Handlers are awaited in stream order, so keep them fast. Custom providers using `streamSimple` emit this event only when they call `options.onProviderStreamEvent`. See [`debug-provider.ts`](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/debug-provider.ts).
+This event is notification-only and isn't persisted to the session; cache-warming requests don't emit it. Atomic awaits handlers in stream order, so keep them fast. Custom providers using `streamSimple` emit this event only when they call `options.onProviderStreamEvent`. See [`debug-provider.ts`](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/debug-provider.ts).
 
 ## Model events
 
@@ -723,7 +769,7 @@ Tool events let extensions inspect, patch, or block tool calls before execution 
 
 Fires after `tool_execution_start` and before `execute()`. Handlers can block the call or patch arguments in place.
 
-Before `tool_call` runs, `ctx.sessionManager` is synchronized through the current assistant tool-calling message. In parallel tool mode, sibling calls from the same assistant message are checked sequentially before running concurrently, so `tool_call` might not see sibling tool results from that message. Nested `ctx.executeTool()` calls run `tool_call` too and include `event.parentToolCallId` (see [Structured results and nested tools](/extensions/authoring#structured-results-and-nested-tools)).
+Before `tool_call` runs, Atomic synchronizes `ctx.sessionManager` through the current assistant tool-calling message. In parallel tool mode, Atomic checks sibling calls from the same assistant message sequentially before running them concurrently, so `tool_call` might not see sibling tool results from that message. Nested `ctx.executeTool()` calls run `tool_call` too and include `event.parentToolCallId` (see [Structured results and nested tools](/extensions/authoring#structured-results-and-nested-tools)).
 
 Chaining and mutation follow these rules:
 
@@ -738,7 +784,8 @@ The following example patches arguments and blocks dangerous shell commands:
 import { isToolCallEventType } from "@bastani/atomic";
 
 atomic.on("tool_call", async (event) => {
-  // event.toolName, event.toolCallId, event.input (mutable), event.parentToolCallId?
+  // event.toolName, event.toolCallId, event.input (mutable),
+  // event.parentToolCallId?
   if (isToolCallEventType("bash", event)) {
     event.input.command = `source ~/.profile\n${event.input.command}`;
     if (event.input.command.includes("rm -rf")) {
@@ -747,7 +794,8 @@ atomic.on("tool_call", async (event) => {
   }
 
   if (isToolCallEventType("powershell", event)) {
-    event.input.command = `$ErrorActionPreference = "Stop"\n${event.input.command}`;
+    const prefix = '$ErrorActionPreference = "Stop"';
+    event.input.command = `${prefix}\n${event.input.command}`;
   }
 
   if (isToolCallEventType("read", event)) {
@@ -799,15 +847,25 @@ import {
 
 atomic.on("tool_result", async (event, ctx) => {
   // event.toolName, event.toolCallId, event.input, event.parentToolCallId?
-  // event.content, event.structuredContent, event.details, event.usage, event.isError
+  // event.content, event.structuredContent, event.details, event.usage,
+  // event.isError
 
   if (isBashToolResult(event)) {
     // event.details is BashToolDetails | undefined
   }
-  if (isReadToolResult(event) || isEditToolResult(event) || isWriteToolResult(event)) {
+  if (
+    isReadToolResult(event) ||
+    isEditToolResult(event) ||
+    isWriteToolResult(event)
+  ) {
     // Narrowed built-in details types
   }
-  if (isFindToolResult(event) || isSearchToolResult(event) || isLsToolResult(event) || isPowerShellToolResult(event)) {
+  if (
+    isFindToolResult(event) ||
+    isSearchToolResult(event) ||
+    isLsToolResult(event) ||
+    isPowerShellToolResult(event)
+  ) {
     // Narrowed built-in details types
   }
 
@@ -817,7 +875,11 @@ atomic.on("tool_result", async (event, ctx) => {
     signal: ctx.signal,
   });
 
-  return { content: event.content, details: await response.json(), isError: false };
+  return {
+    content: event.content,
+    details: await response.json(),
+    isError: false,
+  };
 });
 ```
 
@@ -827,9 +889,9 @@ User bash events intercept interactive `!` and `!!` shell commands.
 
 ### user_bash
 
-Fires when someone runs `!` or `!!` shell commands. Return `{ operations }` to customize execution (optionally wrapping `createLocalBashOperations()` from `@bastani/atomic`) or `{ result }` to return a result directly.
+Fires when a `!` or `!!` shell command runs. Return `{ operations }` to customize execution (optionally wrapping `createLocalBashOperations()` from `@bastani/atomic`) or `{ result }` to return a result directly.
 
-The **first** handler returning a non-`undefined` value wins and short-circuits later handlers. Return shapes are strictly validated: returning both `operations` and `result`, or omitting required fields (`operations.exec` or `{ output, exitCode, cancelled, truncated }`), throws an invalid-result error. Unlike most events, any error thrown by a `user_bash` handler is re-thrown and stops the `!` command rather than falling back to local execution:
+The **first** handler returning a non-`undefined` value wins and short-circuits later handlers. Atomic validates return shapes strictly: returning both `operations` and `result`, or omitting required fields (`operations.exec` or `{ output, exitCode, cancelled, truncated }`), throws an invalid-result error. Unlike most events, Atomic re-throws any error from a `user_bash` handler and stops the `!` command rather than falling back to local execution:
 
 ```typescript
 import { createLocalBashOperations } from "@bastani/atomic";
@@ -851,7 +913,14 @@ atomic.on("user_bash", (event) => {
   };
 
   // Option 3: Full replacement
-  // return { result: { output: "...", exitCode: 0, cancelled: false, truncated: false } };
+  // return {
+  //   result: {
+  //     output: "...",
+  //     exitCode: 0,
+  //     cancelled: false,
+  //     truncated: false,
+  //   },
+  // };
 });
 ```
 
@@ -878,10 +947,14 @@ atomic.on("input", async (event, ctx) => {
   // event.text - raw text before skill/template expansion
   // event.images - attached images, if any
   // event.source - "interactive" | "rpc" | "extension"
-  // event.streamingBehavior - undefined (immediate) | "steer" | "followUp" (queued while streaming)
+  // event.streamingBehavior - undefined (immediate) | "steer" | "followUp"
+  //   (queued while streaming)
 
   if (event.text.startsWith("?quick ")) {
-    return { action: "transform", text: `Respond briefly: ${event.text.slice(7)}` };
+    return {
+      action: "transform",
+      text: `Respond briefly: ${event.text.slice(7)}`,
+    };
   }
 
   if (event.text === "ping") {

@@ -10,6 +10,7 @@
 ### Fixed
 
 - Updated the bundled `minimatch` dependency to 11.0.10, which fixes a shared pattern cache that one call passing a `__proto__` key in its options could poison, so later calls with the same pattern and no options matched with the first call's settings ([GHSA-3924-r96c-gp9w](https://github.com/advisories/GHSA-3924-r96c-gp9w)). Atomic passes only fixed options to `minimatch`, so it was not exposed ([#7058](https://github.com/bastani-inc/atomic/pull/7058))
+- Snapshot storage URLs keep percent-escaped text literal: `s3://bucket/team%2541` stores under the prefix `team%41` instead of `teamA`, and a prefix with `%3F` or `%23` no longer stops the store from opening. Storage URLs that decode to `.` or `..` segments, hold an encoded `/` or `\`, include a port, or use a `file://` form other than an absolute folder below the filesystem root (such as `file:///var/lib/atomic/snapshots`) are refused, and storage URL errors no longer quote the URL or a credential in it ([#7061](https://github.com/bastani-inc/atomic/pull/7061))
 - Fixed the snapshot storage read-through cache so stores that share a cache directory never read each other's objects, malformed object keys and SHA-256 digests are refused before any cache file is touched, and objects larger than `snapshots.cacheMaxBytes` download instead of failing with `ENOENT` ([#7064](https://github.com/bastani-inc/atomic/pull/7064))
 
 ## [0.10.31] - 2026-12-05

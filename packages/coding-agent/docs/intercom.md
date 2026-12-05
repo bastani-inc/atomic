@@ -19,13 +19,22 @@ The following table matches each coordination task to the right tool or shortcut
 
 ## How sessions join
 
-The `/intercom` command, `Alt+M` shortcut, and `intercom` tool are available as soon as Atomic starts. Interactive sessions join Intercom in the background three seconds after startup so other sessions in their group can list and message them without slowing startup.
+The `/intercom` command, `Alt+M` shortcut, and `intercom` tool are available when Atomic starts. Interactive sessions join Intercom in the background three seconds after startup so other sessions in their group can list and message them without slowing startup.
 
-Print (`-p`), JSON, RPC, and SDK sessions connect on first Intercom use or when launching a subagent with Intercom. Interactive sessions do the same when startup join is disabled (`joinAtStartup: false` in [Intercom configuration](/intercom/reference#configuration), or `ATOMIC_INTERCOM_JOIN_AT_STARTUP=0` / `false`). Subagents launched with Intercom connect immediately before their first turn and inherit the launching session's group unless the launch sets `group`.
+Print (`-p`), JSON, remote procedure call (RPC), and SDK sessions connect on first Intercom use or when launching a subagent with Intercom. Interactive sessions do the same when startup join is disabled (`joinAtStartup: false` in [Intercom configuration](/intercom/reference#configuration), or `ATOMIC_INTERCOM_JOIN_AT_STARTUP=0` / `false`). Subagents launched with Intercom connect immediately before their first turn and inherit the launching session's group unless the launch sets `group`.
 
 Atomic enables `intercom` by default unless excluded by tool allowlists, exclusions, or `noTools: "all"`. For programmatic setup, `builtins: { intercom: false }`, and group reach policies, see [SDK tools](/sdk/reference#tools) and [Reach policies](/intercom/reference#reach-policies).
 
 ## Quick start
+
+You can message another session interactively from the keyboard or let your agent call the `intercom` tool directly.
+
+### Before you begin
+
+Confirm the following before sending your first message:
+
+- At least two Atomic sessions are open on the same machine (or across machines with [multi-node routing](/intercom/operations#running-intercom-across-machines) enabled).
+- Neither session excludes the `intercom` tool (check `/tools` if Intercom is unavailable).
 
 ### Send a message from the keyboard
 
@@ -59,25 +68,55 @@ intercom({ action: "list" });
 // - `6332faab-1111-4222-8333-123456789abc` [same cwd, thinking] ~/projects/api (claude-sonnet-4) name: research
 
 // Send a fire-and-forget message
-intercom({ action: "send", to: "research", message: "Check if UserService.validate() handles null" });
+intercom({
+  action: "send",
+  to: "research",
+  message: "Check if UserService.validate() handles null",
+});
 // Output: Message sent to research
 
-// Broadcast to matching sessions (requires broadcast: true) or to all launched subagents
-intercom({ action: "send", to: "subagent-worker-*", message: "Scope changed: skip the migration", broadcast: true });
-intercom({ action: "send", to: "subagents:*", message: "Stop and report what you have" });
-// Output lists each recipient's outcome: delivered, queued, or not delivered with the reason
+// Broadcast to matching sessions (requires broadcast: true) or
+// to all launched subagents
+intercom({
+  action: "send",
+  to: "subagent-worker-*",
+  message: "Scope changed: skip the migration",
+  broadcast: true,
+});
+intercom({
+  action: "send",
+  to: "subagents:*",
+  message: "Stop and report what you have",
+});
+// Output lists each recipient's outcome: delivered, queued, or
+// not delivered with the reason
 
-// Ask a non-blocking question (session IDs from list are valid targets too)
-intercom({ action: "ask", to: "6332faab-1111-4222-8333-123456789abc", message: "Which validation path should I use?" });
+// Ask a non-blocking question (session IDs from list work too)
+intercom({
+  action: "ask",
+  to: "6332faab-1111-4222-8333-123456789abc",
+  message: "Which validation path should I use?",
+});
 // Quick replies return inline. Otherwise:
 // Ask 4c4d8427-... delivered to research (busy: running bash).
-// The reply arrives later as a message starting "Reply to your ask 4c4d8427-... from research".
+// The reply arrives later as a message starting:
+// "Reply to your ask 4c4d8427-... from research".
 
-// Control how long ask waits for an inline reply (same wait shape as bash)
-intercom({ action: "ask", to: "research", message: "Any blockers?", wait: { kind: "background" } });
-intercom({ action: "ask", to: "research", message: "Any blockers?", wait: { kind: "foreground", budgetMs: 60000 } });
+// Control how long ask waits for an inline reply (same shape as bash)
+intercom({
+  action: "ask",
+  to: "research",
+  message: "Any blockers?",
+  wait: { kind: "background" },
+});
+intercom({
+  action: "ask",
+  to: "research",
+  message: "Any blockers?",
+  wait: { kind: "foreground", budgetMs: 60000 },
+});
 
-// Inspect pending asks, cancel an outbound ask, or close an inbound ask without replying
+// Inspect pending asks, cancel an outbound ask, or close an inbound ask
 intercom({ action: "pending" });
 intercom({ action: "cancel", askId: "4c4d8427" });
 intercom({ action: "cancel", replyTo: "9f2c1e07" });
@@ -124,7 +163,7 @@ See auth.ts:142-156.
 
 Because the reply hint is enabled by default, recipients can answer with `intercom({ action: "reply", message: "..." })` without tracking raw message IDs. Idle recipients start a new turn immediately; busy interactive main sessions receive incoming messages when they become idle. Attachment content appears inside the model-visible body, and messages are stored in session history.
 
-The recipient saves each message before confirming `delivered` to the sender. If a busy recipient closes or crashes before displaying a saved message, resuming it with `atomic --session SESSION_ID` or `/resume` replays unread messages once in arrival order when the sender is still connected. Messages from a sender that is gone are recorded once without starting a turn, and sessions started with `--no-session` can't recover unread messages after exit.
+The recipient saves each message before confirming `delivered` to the sender. If a busy recipient closes or crashes before displaying a saved message, resuming it with `atomic --session <id|prefix>` or `/resume` replays unread messages once in arrival order when the sender is still connected. Messages from a sender that is gone are recorded once without starting a turn, and sessions started with `--no-session` can't recover unread messages after exit.
 
 ### Delivery modes for working subagents
 
@@ -164,19 +203,25 @@ Confirm both sessions appear in `intercom({ action: "list" })`, then coordinate:
 intercom({
   action: "send",
   to: "worker",
-  message: "Task-3: Add retry logic to API client. Key files: src/api/client.ts, src/api/types.ts. Ask if anything is unclear.",
+  message:
+    "Task-3: Add retry logic to API client. " +
+    "Key files: src/api/client.ts, src/api/types.ts. " +
+    "Ask if anything is unclear.",
 });
 
 // Worker hits an ambiguity, asks, and continues unblocked work
 intercom({
   action: "ask",
   to: "planner",
-  message: "Should retry apply to all endpoints or only idempotent ones? Also, max retry count and backoff strategy?",
+  message:
+    "Should retry apply to all endpoints or only idempotent ones? " +
+    "Also, max retry count and backoff strategy?",
 });
 // If planner replies within the wait budget, the answer returns inline.
 // Otherwise the ask stays pending and arrives later as a message:
 // Reply to your ask 4c4d8427-... from planner
-// Only GET/PUT/DELETE, never POST. Max 3 retries, exponential backoff starting at 100ms.
+// Only GET/PUT/DELETE, never POST.
+// Max 3 retries, exponential backoff starting at 100ms.
 ```
 
 The following table matches common coordination patterns to the right Intercom action:
@@ -244,13 +289,17 @@ The following examples show a blocking decision request and a non-blocking progr
 // Blocked subagent asks for guidance
 contact_supervisor({
   reason: "need_decision",
-  message: "The auth service returns 403 instead of 401 for expired tokens. Should I treat 403 as a re-auth trigger or a hard failure?",
+  message:
+    "The auth service returns 403 instead of 401 for expired tokens. " +
+    "Should I treat 403 as a re-auth trigger or a hard failure?",
 });
 
 // Fire-and-forget progress update
 contact_supervisor({
   reason: "progress_update",
-  message: "Discovered the bug is in the retry wrapper, not the API client. Fixing the wrapper also closes issue #42.",
+  message:
+    "Discovered the bug is in the retry wrapper, not the API client. " +
+    "Fixing the wrapper also closes issue #42.",
 });
 // Output: Progress update sent to supervisor planner
 ```
@@ -277,8 +326,17 @@ contact_supervisor({
   interview: {
     title: "API migration choices",
     questions: [
-      { id: "api", type: "single", question: "Which API should I target?", options: ["Stable API", "Experimental API"] },
-      { id: "constraints", type: "text", question: "What constraints should I preserve?" },
+      {
+        id: "api",
+        type: "single",
+        question: "Which API should I target?",
+        options: ["Stable API", "Experimental API"],
+      },
+      {
+        id: "constraints",
+        type: "text",
+        question: "What constraints should I preserve?",
+      },
     ],
   },
 });
@@ -323,7 +381,7 @@ The following table lists common messaging issues and how to resolve them:
     Complete `intercom` tool specification, targeting rules, groups, wake queues, `config.json`, and SDK errors.
   </Card>
   <Card title="Set up teams and CI" href="/guides/team-setup">
-    Share Intercom across a team with PostgreSQL while keeping personal sessions local, plus CI runner setup.
+    Share Intercom across a team with PostgreSQL while keeping personal sessions local, plus continuous integration (CI) runner setup.
   </Card>
   <Card title="Run subagents" href="/subagents">
     Delegated subagent runs, peer coordination, worktrees, run control, and released subagents.
