@@ -33,6 +33,14 @@ export function requestSecrets(
 	return [...new Set(secrets)].filter((secret) => secret.length >= MIN_MASKED_SECRET_LENGTH);
 }
 
+/**
+ * A failed request's error text as its observers may see it: without `secrets`, in any of their common encodings,
+ * and without anything else that looks like a credential.
+ */
+export function redactRequestErrorText(text: string, secrets: readonly string[]): string {
+	return redactOAuthErrorText(text, secrets);
+}
+
 /** Each session's most recently used credentials, most recent first. */
 const rememberedSecrets = new WeakMap<object, readonly string[]>();
 
@@ -51,5 +59,5 @@ export function rememberRequestSecrets(session: object, secrets: readonly string
  * recent requests used, in any of their common encodings, and without anything else that looks like a credential.
  */
 export function redactSessionErrorText(session: object, text: string): string {
-	return redactOAuthErrorText(text, rememberedSecrets.get(session) ?? []);
+	return redactRequestErrorText(text, rememberedSecrets.get(session) ?? []);
 }

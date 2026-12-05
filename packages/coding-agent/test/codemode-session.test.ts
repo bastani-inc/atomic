@@ -1100,6 +1100,92 @@ test("codemode returns a classifier error for images on text-only models", async
 	}
 });
 
+test("codemode keeps a model call's credentials out of its error (#PRNUM)", async () => {
+	const harness = await createHarness({
+		extensionFactories: [createCodemodeExtension()],
+		initialActiveToolNames: ["codemode"],
+	});
+	const key = "echo-secret-key-1234567890";
+	const echoed = (apiKey: string | undefined) => `401 Incorrect API key provided: ${apiKey}. Check your key.`;
+	try {
+		harness.session.modelRuntime.registerProvider("echo", {
+			apiKey: key,
+			models: [
+				{
+					type: "image",
+					id: "painter",
+					name: "Painter",
+					api: "echo-images",
+					provider: "echo",
+					baseUrl: "https://images.test/v1",
+					input: ["text"],
+					output: ["image"],
+					cost: ZERO_COST,
+				},
+				{
+					type: "classifier",
+					id: "judge",
+					name: "Judge",
+					api: "echo-classifier",
+					provider: "echo",
+					baseUrl: "https://classify.test/v1",
+					input: ["text"],
+					contextWindow: 8000,
+					cost: ZERO_COST,
+				},
+			],
+			images: {
+				"echo-images": {
+					generateImages: async (model, _context, options) => ({
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						timestamp: 0,
+						output: [],
+						stopReason: "error",
+						errorMessage: echoed(options?.apiKey),
+					}),
+				},
+			},
+			classifiers: {
+				"echo-classifier": {
+					classify: async (model, _context, options) => ({
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						answers: {},
+						stopReason: "error",
+						errorMessage: echoed(options?.apiKey),
+						timestamp: 0,
+					}),
+				},
+			},
+		});
+		const result = await runScript(
+			harness,
+			`
+				const question = { ok: { type: "bool", instructions: "Fine?", criteria: { true: "yes", false: "no" } } };
+				const classified = await models.classify({ provider: "echo", id: "judge" }, { state: {}, questions: question });
+				const painted = await models.generateImages({ provider: "echo", id: "painter" }, { input: [{ type: "text", text: "a fox" }] });
+				return [classified.errorMessage, painted.errorMessage];
+			`,
+		);
+
+		const expected = "401 Incorrect API key provided: [redacted]. Check your key.";
+		assert.deepEqual(JSON.parse(getMessageText(result).split("Output:\n")[1] ?? "[]"), [expected, expected]);
+		assert.deepEqual(
+			(result.details as CodemodeToolDetails).calls.map((call) => [call.name, call.error]),
+			[
+				["models.classify", expected],
+				["models.generateImages", expected],
+			],
+		);
+		assert(!JSON.stringify(harness.session.messages).includes(key));
+	} finally {
+		await harness.cleanup();
+	}
+});
+
 test("codemode description points to the models reference only when models are enabled", () => {
 	const withModels = createCodemodeDescription([], { models: true });
 
