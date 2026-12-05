@@ -73,7 +73,7 @@ else console.error(result.error.kind, result.error.message);
 await sandbox.close();
 ```
 
-Confirm that the script prints the `result.output` array containing the byte count and the package name from `package.json`.
+Confirm that the script prints the `result.output` array (the `bytes ...` text item), then the package name from `result.value`.
 
 ## Subpath exports
 

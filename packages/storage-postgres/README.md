@@ -270,7 +270,7 @@ Replace the following:
 - `AWS_ACCOUNT_ID`: Your 12-digit AWS account ID.
 - `DB_RESOURCE_ID`: The RDS `DbiResourceId` or Aurora cluster resource ID.
 
-**Google Cloud SQL for PostgreSQL:** Enable `cloudsql.iam_authentication=on`, add the service account as an IAM database role, and grant `roles/cloudsql.instanceUser` (add `roles/cloudsql.client` only when connecting through the Cloud SQL Auth Proxy or a connector). Use the service account email without `.gserviceaccount.com` as the database username:
+**Google Cloud SQL for PostgreSQL:** Enable `cloudsql.iam_authentication=on`, add the service account as an IAM database user, and grant `roles/cloudsql.instanceUser` (add `roles/cloudsql.client` only when connecting through the Cloud SQL Auth Proxy or a connector). Use the service account email without `.gserviceaccount.com` as the database username:
 
 ```bash
 gcloud sql users create atomic-hosts@PROJECT_ID.iam \
@@ -284,7 +284,7 @@ Replace the following:
 
 - `PROJECT_ID`: Your Google Cloud project ID.
 
-Grant database connect access to that IAM role:
+Grant database connect access to that IAM database user:
 
 ```sql
 GRANT CONNECT ON DATABASE atomic TO "atomic-hosts@PROJECT_ID.iam";

@@ -63,7 +63,7 @@ for f in packages/coding-agent/examples/extensions/subagent/agents/*.md; do
 done
 ```
 
-This example registers a tool named `subagent`, which shares its name with Atomic's bundled `@bastani/subagents` tool. Start Atomic and run `/tools` to confirm the `subagent` tool is active.
+This example registers a tool named `subagent`, which shares its name with Atomic's bundled `@bastani/subagents` tool. To confirm this example is active, start Atomic, run a task with the sample `scout` agent, and verify that the collapsed view shows this example's usage line (such as `3 turns ↑… ↓… $… ctx:… model`).
 
 ## Security model
 

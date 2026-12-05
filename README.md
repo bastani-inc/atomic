@@ -827,7 +827,7 @@ The documentation source lives in [`packages/coding-agent/docs`](./packages/codi
 
 ## FAQ
 
-Answers to common questions about Atomic's runtime model, scope, and artifacts.
+This section answers common questions about Atomic's runtime model, scope, and artifacts.
 
 ### Is Atomic another coding agent?
 
@@ -866,6 +866,8 @@ See [Orchestration with codemode and subagents](./packages/coding-agent/docs/orc
 ## Support and ideas
 
 Join the [Atomic Discord community](https://discord.gg/9CvdXUGXR4) for questions, help, feedback, feature ideas, and examples of what you have built.
+
+<a id="contributing"></a>
 
 ## Contribute
 

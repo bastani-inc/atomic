@@ -451,9 +451,9 @@ atomic update                                   # Update Atomic only
 atomic update --all                             # Update Atomic and packages
 atomic update --extensions                      # Update packages only
 atomic update --models                          # Force-refresh model catalogs
-atomic update --self --force          # Reinstall Atomic even if current
-atomic update npm:@scope/atomic-tools # Update one package
-atomic config [-l]                    # Enable or disable resources
+atomic update --self --force                    # Reinstall even if current
+atomic update npm:@scope/atomic-tools           # Update one package
+atomic config [-l]                              # Enable or disable resources
 ```
 
 Keep these details in mind when managing packages:
@@ -562,10 +562,12 @@ atomic list                          # List installed packages
 atomic config [-l]                   # Enable or disable package resources
 
 # Credentials, usage, integrations, and storage
-atomic auth <command>                # login, logout, check, print-*
+atomic auth <command>                # login, logout, check, print-api-key,
+                                     # print-bearer-token
 atomic usage [--json]                # Show usage for signed-in accounts
 atomic mcp <command>                 # add, remove, list, login, logout
-atomic storage <command>             # status, join, migrate, export, import
+atomic storage <command>             # status, join, migrate, export, import,
+                                     # move-snapshot-chunks, search-session
 atomic team status [--json]          # Show the storage layout in effect
 atomic intercom <command>            # status, restart, upgrade
 atomic blueprint <command>           # cache-key, prebuild
@@ -757,6 +759,8 @@ Use these checks to resolve common installation, authentication, and trust issue
 - **No models available or authentication errors:** Run `atomic auth check --provider <provider>` (or `--model <model>`) to verify credentials, or start `atomic` and run `/login`. See [Providers](docs/providers.md).
 - **Project extensions, skills, or `.atomic/settings.json` aren't loading:** Run `/trust` inside the project or start with `atomic --approve` for a single run. See [Security](docs/security.md).
 - **Working offline or behind a restricted network:** Pass `--offline` or set `ATOMIC_OFFLINE=1` to skip update checks and telemetry.
+
+<a id="contributing-and-development"></a>
 
 ## Contribute and develop
 

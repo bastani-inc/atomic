@@ -25,7 +25,7 @@
 
 Before you start, confirm you have the following:
 
-- Node.js 24.20.0 or later (or any ES2022+ JavaScript runtime)
+- Node.js 24.20.0 or later
 
 ## Install
 
