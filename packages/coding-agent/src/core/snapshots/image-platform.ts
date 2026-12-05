@@ -2679,6 +2679,39 @@ export async function attachImageReadOnly(
 	throw new Error(`Atomic has no read-only attach for "${format}" images.`);
 }
 
+/** Where a Windows save records the shadow copy it is making of the drive holding `imagePath`. */
+function shadowMarkerPath(imagePath: string): string {
+	return join(dirname(imagePath), `.${basename(imagePath)}.shadow.json`);
+}
+
+/** Deletes the shadow copy an earlier save of `imagePath` recorded but couldn't delete, if any. */
+async function deleteLeftoverShadow(imagePath: string): Promise<void> {
+	const marker = shadowMarkerPath(imagePath);
+	let recorded: { readonly startedAt?: unknown; readonly shadowId?: unknown };
+	try {
+		recorded = JSON.parse(await readFile(marker, "utf8")) as typeof recorded;
+	} catch {
+		return;
+	}
+	if (typeof recorded.startedAt === "string" && !Number.isNaN(Date.parse(recorded.startedAt))) {
+		const script = windowsLeftoverShadowCleanupScript(
+			imagePath,
+			recorded.startedAt,
+			typeof recorded.shadowId === "string" ? recorded.shadowId : undefined,
+		);
+		const res = await runCommandAsync("powershell.exe", [
+			"-NoProfile",
+			"-NonInteractive",
+			"-ExecutionPolicy",
+			"Bypass",
+			"-Command",
+			`${script}; exit 0`,
+		]).catch(() => undefined);
+		if (res?.exitCode !== 0) return;
+	}
+	await unlink(marker).catch(() => {});
+}
+
 /** `name (pid N)` for each `HOLDER<tab><pid><tab><name>` line, one per process (the first name found for it). */
 function windowsHolders(stdout: string): string[] {
 	const byPid = new Map<string, string>();
@@ -3211,6 +3244,23 @@ export async function probeWindowsShadowCopy(
 	return result;
 }
 
+/**
+ * PowerShell that deletes a shadow copy a save made but couldn't delete (the process was killed or the machine lost
+ * power): the one with `shadowId` when the save recorded it, otherwise the client-accessible shadow copies of the
+ * drive holding `imagePath` that were made within two minutes after `startedAt`.
+ */
+export function windowsLeftoverShadowCleanupScript(imagePath: string, startedAt: string, shadowId?: string): string {
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		`$img = ${psEscapeSingle(imagePath)}`,
+		`$id = ${psEscapeSingle(shadowId ?? "")}`,
+		`$from = [DateTimeOffset]::Parse(${psEscapeSingle(startedAt)}).LocalDateTime.AddSeconds(-5)`,
+		"$to = $from.AddSeconds(125)",
+		"$volume = (Get-Volume -DriveLetter ([System.IO.Path]::GetPathRoot($img)).Substring(0, 1)).Path",
+		"Get-CimInstance -ClassName Win32_ShadowCopy | Where-Object { if ($id) { $_.ID -eq $id } else { $_.VolumeName -eq $volume -and $_.ClientAccessible -and $_.InstallDate -ge $from -and $_.InstallDate -le $to } } | Remove-CimInstance",
+	].join("; ");
+}
+
 /** PowerShell that deletes the shadow copy a checkpoint made. */
 export function windowsReleaseCheckpointScript(shadowId: string): string {
 	return [
@@ -3586,6 +3636,7 @@ function createWindowsMountController(): SnapshotMountController {
 				throw windowsCommandFailure(`dismount VHDX "${imagePath}"`, res);
 			}
 			if (movedOff) cwdToRestoreByMount.set(resolve(mountPoint).toUpperCase(), previousCwd);
+			await deleteLeftoverShadow(imagePath);
 			if (unprotectedBefore !== undefined) {
 				// This detach ran with the folder taking new files: that is reported even when it refuses them from now on.
 				noteUnprotectedFolder(mountPoint, unprotectedBefore);
@@ -3605,9 +3656,16 @@ function createWindowsMountController(): SnapshotMountController {
 		},
 
 		async checkpoint({ imagePath, mountPoint, signal }) {
+			// A shadow copy outlives a killed process or a power cut, so the save records it next to the image
+			// before making it and the next save (or detach) deletes what a crash left.
+			await deleteLeftoverShadow(imagePath);
+			const marker = shadowMarkerPath(imagePath);
+			const startedAt = new Date().toISOString();
+			await writeFile(marker, JSON.stringify({ startedAt }));
 			const res = await runPsRaw(windowsCheckpointImageScript(imagePath, mountPoint), signal);
 			const lines = res.stdout.split(/\r?\n/u);
 			if (res.exitCode === 4) {
+				await unlink(marker).catch(() => {});
 				const reason =
 					lines.find((line) => line.startsWith("UNAVAILABLE\t"))?.slice("UNAVAILABLE\t".length) ?? "unknown";
 				throw new SnapshotError({
@@ -3618,6 +3676,7 @@ function createWindowsMountController(): SnapshotMountController {
 			}
 			const shadow = lines.find((line) => line.startsWith("SHADOW\t"))?.split("\t");
 			if (res.exitCode !== 0 || !shadow?.[1] || !shadow[2]) {
+				await deleteLeftoverShadow(imagePath);
 				const msg = res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`;
 				throw new SnapshotError({
 					code: "io",
@@ -3625,13 +3684,16 @@ function createWindowsMountController(): SnapshotMountController {
 					retryable: true,
 				});
 			}
-			return { clonePath: shadow[2].trim(), handle: { shadowId: shadow[1].trim() } };
+			const shadowId = shadow[1].trim();
+			await writeFile(marker, JSON.stringify({ startedAt, shadowId }));
+			return { clonePath: shadow[2].trim(), handle: { shadowId, marker } };
 		},
 
 		async release({ handle, signal }) {
-			const shadowId = (handle as { readonly shadowId?: unknown } | undefined)?.shadowId;
+			const { shadowId, marker } = (handle ?? {}) as { readonly shadowId?: unknown; readonly marker?: unknown };
 			if (typeof shadowId !== "string") return;
 			await runPs(windowsReleaseCheckpointScript(shadowId), `delete shadow copy ${shadowId}`, signal);
+			if (typeof marker === "string") await unlink(marker).catch(() => {});
 		},
 
 		async isMounted(mountPoint: string): Promise<boolean> {
@@ -4242,6 +4304,7 @@ export async function withQuiescedImage<T>(
 	else await trimLinuxWorktreeIfWasteful(context);
 	const hasFreeze = typeof controller.freeze === "function" && typeof controller.thaw === "function";
 	let quickCopy: QuickImageCopyProbe | undefined;
+	let noCopy: SnapshotError | undefined;
 	if (hasFreeze) {
 		quickCopy = await probeQuickImageCopy(dirname(context.imagePath));
 		if (quickCopy.supported) return await diffFrozenCopy(controller, context, fn);
@@ -4254,6 +4317,7 @@ export async function withQuiescedImage<T>(
 		const value = await diffCheckpointCopy(controller, context, fn).catch((error: unknown) => {
 			if (!(error instanceof SnapshotError && error.code === "no-quick-copy")) throw error;
 			copied = false;
+			noCopy = error;
 			return undefined;
 		});
 		if (copied) return { value: value as T, liveStillMounted: true, ...(cleanImageStamp ? { cleanImageStamp } : {}) };
@@ -4264,8 +4328,19 @@ export async function withQuiescedImage<T>(
 	try {
 		detached = await detachForDiff(controller, context, options.onDetached);
 	} catch (error) {
-		if (!hasFreeze || !(error instanceof SnapshotError) || error.code !== "busy") throw error;
-		return await diffBoundedFullCopy(controller, context, fn, error, quickCopy);
+		if (hasFreeze && error instanceof SnapshotError && error.code === "busy") {
+			return await diffBoundedFullCopy(controller, context, fn, error, quickCopy);
+		}
+		if (!(noCopy && error instanceof SnapshotError && error.code === "busy")) throw error;
+		// Say why the save had to detach, next to what stopped the detach.
+		const busy = new SnapshotError({
+			code: "busy",
+			message: `${error.message} (A save without detaching wasn't possible: ${noCopy.message})`,
+			retryable: error.retryable,
+			cause: error,
+		});
+		if (isUnnamedHolderRefusal(error)) unnamedHolderRefusals.add(busy);
+		throw busy;
 	}
 	const { cleanImageStamp, forcedWhileInUse, bareFolder } = detached;
 	// Where the image's volume block-clones (Windows ReFS, Dev Drive), the worktree is away only while the save detaches it,
