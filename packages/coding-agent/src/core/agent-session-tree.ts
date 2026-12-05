@@ -2,6 +2,7 @@ import type { AgentSessionInternalSurface as AgentSession } from "./agent-sessio
 import { authForStream } from "./agent-session-models.ts";
 import { collectEntriesForBranchSummary, generateBranchSummary } from "./compaction/index.ts";
 import type { SessionBeforeTreeResult, TreePreparation } from "./extensions/index.js";
+import { redactSessionErrorText } from "./request-secret-redaction.ts";
 import { assertSessionOpen } from "./session-lifecycle-work.ts";
 import type { BranchSummaryEntry } from "./session-manager.ts";
 import { SessionHistoryNotLoadedError } from "./session-manager-errors.js";
@@ -180,7 +181,7 @@ export async function navigateTree(
 				return { cancelled: true, aborted: true };
 			}
 			if (result.error) {
-				throw new Error(result.error);
+				throw new Error(redactSessionErrorText(this, result.error));
 			}
 			summaryText = result.summary;
 			summaryUsage = result.usage;

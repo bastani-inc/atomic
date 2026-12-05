@@ -16,6 +16,7 @@ import {
 	shouldCompact,
 } from "./compaction/index.ts";
 import { MIN_RESPONSES_MAX_OUTPUT_TOKENS } from "./openai-responses-payload-sanitizer.ts";
+import { redactSessionErrorText } from "./request-secret-redaction.ts";
 import { clearsForResumedBudget, isAddedByResume } from "./resume-cache-checkpoint.ts";
 import { type ContextEditEntry, getLatestCompactionBoundaryEntry } from "./session-manager.ts";
 
@@ -52,6 +53,15 @@ const OUTPUT_BUDGET_UNDERFLOW_PATTERN = new RegExp(
 	`(?:integer\\s+below\\s+minimum\\s+value|expected\\s+(?:a\\s+)?value\\s*>=\\s*${MIN_RESPONSES_MAX_OUTPUT_TOKENS}|got\\s+1\\s+instead)`,
 );
 
+/**
+ * Whether `errorMessage` is the failure reply to the post-tool compaction preflight's error. The reply carries that
+ * error as observers see it, with credentials redacted.
+ */
+export function isPostToolPreflightFailure(session: AgentSession, errorMessage: string | undefined): boolean {
+	const failure = session._postToolCompactionPreflightError;
+	return failure !== undefined && errorMessage === redactSessionErrorText(session, failure);
+}
+
 export async function _checkCompaction(
 	this: AgentSession,
 	assistantMessage: AssistantMessage,
@@ -71,10 +81,7 @@ export async function _checkCompaction(
 			...(hasPendingManualCompactionTakeover.call(this) ? { manualTakeoverPending: true } : {}),
 		});
 	}
-	if (
-		this._postToolCompactionPreflightError !== undefined &&
-		assistantMessage.errorMessage === this._postToolCompactionPreflightError
-	) {
+	if (isPostToolPreflightFailure(this, assistantMessage.errorMessage)) {
 		this._postToolCompactionPreflightError = undefined;
 		return;
 	}

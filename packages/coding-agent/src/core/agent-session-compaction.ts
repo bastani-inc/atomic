@@ -39,6 +39,7 @@ import type {
 	SessionCompactFailedEvent,
 } from "./extensions/index.js";
 import { isVerbatimCompactionMessage } from "./messages.ts";
+import { redactSessionErrorText } from "./request-secret-redaction.ts";
 import { assertSessionOpen as assertCompactionOpen, trackSessionWork } from "./session-lifecycle-work.ts";
 import type { CompactionEntry, SessionEntry } from "./session-manager.ts";
 import { buildSessionProjection } from "./session-manager-history.ts";
@@ -536,7 +537,9 @@ export async function emitSessionCompactFailed(
 	event: Omit<SessionCompactFailedEvent, "type">,
 ): Promise<void> {
 	if (session._extensionRunner?.hasHandlers("session_compact_failed")) {
-		await session._extensionRunner.emit({ type: "session_compact_failed", ...event });
+		const errorMessage =
+			event.errorMessage === undefined ? undefined : redactSessionErrorText(session, event.errorMessage);
+		await session._extensionRunner.emit({ type: "session_compact_failed", ...event, errorMessage });
 	}
 }
 

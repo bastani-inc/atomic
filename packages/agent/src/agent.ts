@@ -14,6 +14,7 @@ import {
 	toToolDeclaration,
 } from "@bastani/atomic-ai";
 import { runAgentLoop, runAgentLoopContinue } from "./agent-loop.ts";
+import { type RedactErrorText, redactEventErrorText } from "./error-text-redaction.ts";
 import { assistantRequestIds } from "./request-identity.js";
 import { getDefaultStreamFn } from "./stream-fn.ts";
 import type {
@@ -152,6 +153,12 @@ export interface AgentOptions {
 	 * (`{ attribution: ATOMIC_ATTRIBUTION }`). Pass `{ attribution: null }` to send no attribution headers.
 	 */
 	identity?: ClientIdentity;
+	/**
+	 * Rewrites the error text of an assistant message (`errorMessage`, and each diagnostic's error message, stack and
+	 * text details) before the agent's state takes the message and before any listener sees it, for example to remove
+	 * credentials a provider echoed. Called once per text a message gets; without it, the text is kept as written.
+	 */
+	redactErrorText?: RedactErrorText;
 }
 
 class PendingMessageQueue {
@@ -282,6 +289,8 @@ export class Agent {
 	public toolExecution: ToolExecutionMode;
 	/** Request identity forwarded to the stream function, over `DEFAULT_AGENT_IDENTITY`. */
 	public identity?: ClientIdentity;
+	/** See {@link AgentOptions.redactErrorText}. */
+	public redactErrorText?: RedactErrorText;
 
 	constructor(options: AgentOptions) {
 		// Older compiled consumers may omit options or streamFn even though the current API requires them.
@@ -311,6 +320,7 @@ export class Agent {
 		this.maxRetryDelayMs = runtimeOptions.maxRetryDelayMs;
 		this.toolExecution = runtimeOptions.toolExecution ?? "parallel";
 		this.identity = runtimeOptions.identity;
+		this.redactErrorText = runtimeOptions.redactErrorText;
 	}
 
 	/**
@@ -667,6 +677,7 @@ export class Agent {
 	 * and `finishRun()` clears runtime-owned state.
 	 */
 	private async processEvents(event: AgentEvent): Promise<void> {
+		if (this.redactErrorText) redactEventErrorText(event, this.redactErrorText);
 		switch (event.type) {
 			case "message_start":
 				this._state.streamingMessage = event.message;

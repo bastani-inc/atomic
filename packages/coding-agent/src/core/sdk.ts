@@ -81,6 +81,7 @@ import { sanitizeOpenAIResponsesPayload } from "./openai-responses-payload-sanit
 import { scrubPreCompactionAssistantUsage } from "./provider-context-usage.ts";
 import { providerAdmissionTimeout } from "./provider-request-admission.js";
 import { notifySessionProviderRequestDispatched } from "./provider-request-dispatch.ts";
+import { rememberRequestSecrets, requestSecrets } from "./request-secret-redaction.ts";
 import { currentResourceAdmission } from "./resource-admission-scope.ts";
 import { canCloneDefaultResourceDiscovery, DefaultResourceLoader } from "./resource-loader.ts";
 import { prepareSessionResume, savedProjectTrustAsync, sessionResumeOptions } from "./resume/session-resume.ts";
@@ -892,6 +893,8 @@ async function constructAgentSession(
 					throw new Error(`No API key found for "${model.provider}"`);
 				}
 				const env = auth.env || streamOptions?.env ? { ...auth.env, ...streamOptions?.env } : undefined;
+				// Before the request goes out, so its failure never shows the credentials it was sent with.
+				rememberRequestSecrets(session, requestSecrets(auth.apiKey, transportHeaders, env));
 				const cacheRetentionEnv = getAtomicEnvValue("CACHE_RETENTION", env);
 				// Shared by the main chat and subagents; provider capability gates still apply.
 				const cacheRetention =
