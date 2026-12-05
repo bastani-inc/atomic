@@ -1,29 +1,38 @@
-# @bastani/atomic-codemode on Cloudflare
+# Run `@bastani/atomic-codemode` on Cloudflare Workers
 
-This example has two Workers:
+This example shows how to run `@bastani/atomic-codemode` on Cloudflare Workers by splitting tool ownership and sandbox execution across two Workers:
 
-- **`sandbox/`** deploys `CodemodeSandboxDurableObject` as its own Worker, `atomic-codemode-sandbox`.
-  Scripts run there, in a separate isolate.
-- **`agent/`** has a `Session` Durable Object that owns the tools. It runs scripts through
-  `RemoteCodemodeSandbox`, which keeps the tools and results in `Session` while the sandbox Worker
-  runs the VM.
+- **`sandbox/`:** Deploys `CodemodeSandboxDurableObject` as its own Worker (`atomic-codemode-sandbox`) so untrusted scripts run in a separate isolate.
+- **`agent/`:** Hosts a `Session` Durable Object that owns the tools and runs scripts through `RemoteCodemodeSandbox`, keeping tool implementations and state inside `Session` while the sandbox Worker runs the QuickJS VM.
 
-The [`@bastani/atomic-codemode` guide](https://docs.bastani.ai/libraries/codemode#usage-on-cloudflare-workers) explains why the
-sandbox must be a separate Worker, and which limits apply.
+For why the sandbox must be a separate Worker and which Cloudflare limits apply, see [Usage on Cloudflare Workers](https://docs.bastani.ai/libraries/codemode#usage-on-cloudflare-workers).
 
-## Try it locally
+## Before you begin
 
-Install `@bastani/atomic-codemode` and `wrangler` in each directory, then start both Workers in
-one process:
+- Node.js 24.20.0 or later
+- A Cloudflare account (required for deployment)
 
-```sh
-npx wrangler dev -c agent/wrangler.jsonc -c sandbox/wrangler.jsonc
-curl -X POST http://localhost:8787 --data 'const n = await tools.count({ add: 2 }); text("n=" + n); return n'
-```
+## Run locally
+
+1. Install `@bastani/atomic-codemode` and `wrangler` in both `sandbox/` and `agent/`.
+2. From this directory, start both Workers in one local Wrangler session:
+
+   ```sh
+   npx wrangler dev -c agent/wrangler.jsonc -c sandbox/wrangler.jsonc
+   ```
+
+3. In another terminal, send a test script to confirm the `Session` Durable Object and sandbox Worker communicate:
+
+   ```sh
+   curl -X POST http://localhost:8787 \
+     --data 'const n = await tools.count({ add: 2 }); text("n=" + n); return n'
+   ```
+
+   On the first request, the Worker returns JSON with `"ok": true`, `"value": 2`, and `"output": [{ "type": "text", "text": "n=2" }]` (each later request increments the persisted `Session` counter by `2`).
 
 ## Deploy
 
-Deploy the sandbox first, because the agent's binding refers to it by name:
+Deploy the `sandbox` Worker first because the `agent` Worker's service binding references it by name:
 
 ```sh
 (cd sandbox && npx wrangler deploy)

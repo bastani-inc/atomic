@@ -1,35 +1,45 @@
-# SDK Examples
+# SDK examples
 
-Programmatic usage of Atomic via `createAgentSession()` and `createAgentSessionRuntime()`.
+Runnable TypeScript examples showing how to embed Atomic programmatically through `createAgentSession()` and `createAgentSessionRuntime()`.
 
-The runtime example shows how to build a recreate function that closes over process-global fixed inputs and recreates cwd-bound services and sessions as the active session cwd changes.
+The runtime example (`13-session-runtime.ts`) shows how to build a recreate function that closes over process-global inputs and recreates `cwd`-bound services and sessions as the active working directory changes.
+
+For full SDK guides and session storage recipes, see [TypeScript SDK](../../docs/sdk.md), [SDK session storage](../../docs/sdk/storage.md), and [Worktree snapshots](../../docs/worktree-snapshots.md).
 
 ## Examples
 
-| File | Description |
-|------|-------------|
-| `01-minimal.ts` | Simplest usage with all defaults |
-| `02-custom-model.ts` | Select model and thinking level |
-| `03-custom-prompt.ts` | Replace or modify system prompt |
-| `04-skills.ts` | Discover, filter, or replace skills |
-| `05-tools.ts` | Tool allowlists and exclusions |
-| `06-extensions.ts` | Logging, blocking, result modification |
-| `07-context-files.ts` | AGENTS.md context files |
-| `08-prompt-templates.ts` | File-based prompt templates |
-| `09-api-keys-and-oauth.ts` | API key resolution, OAuth config |
-| `10-settings.ts` | Override compaction, retry, terminal settings |
-| `11-sessions.ts` | In-memory, persistent, continue, list sessions |
-| `12-full-control.ts` | Replace everything, no discovery |
-| `13-session-runtime.ts` | Manage runtime-backed session replacement |
+The following table lists every example script in order of complexity:
 
-## Running
+| File | Description |
+| --- | --- |
+| `01-minimal.ts` | Minimal session with all defaults. |
+| `02-custom-model.ts` | Select a specific model and thinking level. |
+| `03-custom-prompt.ts` | Replace or append to the system prompt. |
+| `04-skills.ts` | Discover, filter, or replace skills. |
+| `05-tools.ts` | Apply tool allowlists and exclusions. |
+| `06-extensions.ts` | Log, block, or modify tool results with inline extensions. |
+| `07-context-files.ts` | Load or override `AGENTS.md` context files. |
+| `08-prompt-templates.ts` | Load file-based prompt templates. |
+| `09-api-keys-and-oauth.ts` | Resolve API keys and configure OAuth credentials. |
+| `10-settings.ts` | Override compaction, retry, and terminal settings. |
+| `11-sessions.ts` | Use in-memory, persistent, continued, and listed sessions. |
+| `12-full-control.ts` | Replace every default loader with no filesystem discovery. |
+| `13-session-runtime.ts` | Manage runtime-backed session replacement across directories. |
+
+## Run an example
+
+Before you run an example, configure credentials for a provider (for example, export `ANTHROPIC_API_KEY` or sign in with `atomic auth login`).
+
+From `packages/coding-agent`, run any script with Bun:
 
 ```bash
 cd packages/coding-agent
 bun examples/sdk/01-minimal.ts
 ```
 
-## Quick Reference
+## Quick reference
+
+The following snippets show common `createAgentSession()` configurations. Always call `await session.dispose()` when finished so open resources and storage handles close cleanly:
 
 ```typescript
 import { getModel } from "@bastani/atomic-ai/compat";
@@ -47,37 +57,37 @@ const modelRuntime = await ModelRuntime.create();
 // Minimal (omitting modelRuntime uses the active agent directory)
 const { session } = await createAgentSession();
 
-// Custom model
+// Custom model and thinking level
 const model = getModel("anthropic", "claude-opus-4-5");
 const { session } = await createAgentSession({ model, thinkingLevel: "high", modelRuntime });
 
-// Modify prompt
+// Modify system prompt
 const loader = new DefaultResourceLoader({
   systemPromptOverride: (base) => `${base}\n\nBe concise.`,
 });
 await loader.reload();
 const { session } = await createAgentSession({ resourceLoader: loader, modelRuntime });
 
-// Read-only
+// Read-only tools
 const { session } = await createAgentSession({ tools: ["read", "search", "find", "ls"], modelRuntime });
 
-// Defaults minus one tool
+// Default tools minus one tool
 const { session } = await createAgentSession({ excludedTools: ["ask_user_question"], modelRuntime });
 
-// In-memory
+// In-memory session storage
 const { session } = await createAgentSession({
   sessionManager: SessionManager.inMemory(),
   modelRuntime,
 });
 
-// Full control
+// Full control without filesystem discovery
 const customRuntime = await ModelRuntime.create({
   authPath: "/my/app/auth.json",
   modelsPath: "/my/app/models.json",
 });
 const providerId = "anthropic";
 const authController = new AbortController();
-await customRuntime.setRuntimeApiKey(providerId, process.env.MY_KEY!, { signal: authController.signal });
+await customRuntime.setRuntimeApiKey(providerId, process.env.API_KEY!, { signal: authController.signal });
 await customRuntime.refresh({ providers: [providerId], signal: authController.signal });
 const resourceLoader = new DefaultResourceLoader({
   systemPromptOverride: () => "You are helpful.",
@@ -98,32 +108,43 @@ const { session } = await createAgentSession({
   settingsManager: SettingsManager.inMemory(),
 });
 
-// Run prompts
+// Stream output and run a prompt
 session.subscribe((event) => {
   if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
     process.stdout.write(event.assistantMessageEvent.delta);
   }
 });
-await session.prompt("Hello");
+try {
+  await session.prompt("Hello");
+} finally {
+  await session.dispose();
+}
 ```
 
 ## Options
 
+The following table summarizes common `CreateAgentSessionOptions` fields:
+
 | Option | Default | Description |
-|--------|---------|-------------|
-| `modelRuntime` | Runtime created from the active agent directory | Credential and model runtime override |
-| `cwd` | `process.cwd()` | Working directory |
-| `agentDir` | `~/.atomic/agent` (legacy `~/.pi/agent` also works) | Config directory |
-| `model` | From settings/first available | Model to use |
-| `thinkingLevel` | From settings/"off" | off, low, medium, high |
-| `tools` | Default active built-ins | Allowlist tool names across built-in, extension, and custom tools |
-| `excludedTools` | `[]` | Blocklist tool names across built-in, extension, and custom tools; applied after `tools` |
-| `customTools` | `[]` | Additional tool definitions |
-| `resourceLoader` | DefaultResourceLoader | Resource loader for extensions, skills, prompts, themes |
-| `sessionManager` | `await SessionManager.create(cwd)` | Persistence |
-| `settingsManager` | `SettingsManager.create(cwd, agentDir)` | Settings overrides |
+| --- | --- | --- |
+| `modelRuntime` | Runtime created from the active agent directory | Credential and model runtime override. |
+| `cwd` | `process.cwd()` | Working directory for project-local discovery. |
+| `agentDir` | `~/.atomic/agent` (legacy `~/.pi/agent` also works) | Global config directory. |
+| `model` | From settings, else first available | Model to use. |
+| `thinkingLevel` | From settings, else `"medium"` (clamped to model capabilities) | Thinking level: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. |
+| `tools` | Default active built-ins | Allowlist of tool names or `*` patterns across built-in, extension, and custom tools. |
+| `excludedTools` | `[]` | Blocklist of tool names or `*` patterns applied after `tools`. |
+| `customTools` | `[]` | Additional tool definitions. |
+| `resourceLoader` | `DefaultResourceLoader` | Loader for extensions, skills, prompts, and themes. |
+| `sessionStore` | Resolved settings or local SQLite session storage | Session storage selection or `SessionStore` instance (SQLite, JSONL, in-memory, or PostgreSQL). |
+| `storage` | Process storage selection | Shorthand session-storage selection (`path`, `database`, `memory`, or `adapter`). |
+| `sessionManager` | `await SessionManager.create(cwd)` | Explicit session manager override (outranks `sessionStore` and `storage`). |
+| `snapshots` | From settings | Per-session [worktree snapshot](../../docs/worktree-snapshots.md) overrides. |
+| `settingsManager` | `SettingsManager.create(cwd, agentDir)` | Settings overrides. |
 
 ## Events
+
+Subscribe to session events with `session.subscribe()` to stream model output, monitor tool calls, and detect completion:
 
 ```typescript
 session.subscribe((event) => {

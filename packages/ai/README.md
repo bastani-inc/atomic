@@ -17,23 +17,27 @@
 
 ---
 
-`@bastani/atomic-ai` is the LLM client library that powers Atomic. Build a `Models` collection of providers to stream, complete, generate images, or classify with token and cost tracking, automatic credential resolution, and portable conversation contexts you can move between models mid-session.
+`@bastani/atomic-ai` is the unified LLM client library that powers Atomic. Use it to build a `Models` collection across providers and stream, complete, generate images, or classify with token and cost tracking, automatic credential resolution, and portable conversation contexts you can move between models mid-session.
 
-[Atomic](https://github.com/bastani-inc/atomic) runs on this package and publishes it with every release at the same version.
+[Atomic](https://github.com/bastani-inc/atomic) runs on this package and publishes it with every release at the same version. It requires Node.js 24.20.0 or later.
 
 ## Install
+
+Install the package with npm:
 
 ```bash
 npm install @bastani/atomic-ai
 ```
 
-Inside an Atomic extension, you can import it without installing it because the running Atomic process provides it. See [Libraries](https://docs.bastani.ai/libraries).
+Inside an Atomic extension, you can import it without installing it because the running Atomic process provides it. See [Standalone libraries](https://docs.bastani.ai/libraries).
 
 ## Quick start
 
-Export `OPENAI_API_KEY` before running these examples. Import a single provider (such as `@bastani/atomic-ai/providers/openai`) in production bundles to avoid pulling in every built-in provider, or use `builtinModels()` to load the full catalog.
+Before you run the examples, export `OPENAI_API_KEY` in your shell. In production bundles, import a single provider (such as `@bastani/atomic-ai/providers/openai`) to avoid loading every built-in provider, or call `builtinModels()` to load the full catalog.
 
-### Streaming with tool calls
+### Stream responses with tool calls
+
+The following example streams text and tool-call deltas, executes the `get_time` tool, sends the tool result back to the model, and prints token usage and cost:
 
 ```typescript
 import { type Context, createModels, type Tool, Type } from "@bastani/atomic-ai";
@@ -118,7 +122,9 @@ console.log(`Tokens: ${finalMessage.usage.input} in, ${finalMessage.usage.output
 console.log(`Cost: $${finalMessage.usage.cost.total.toFixed(4)}`);
 ```
 
-### Non-streaming completion
+### Run a non-streaming completion
+
+The following example sends one prompt and prints the text blocks in the response:
 
 ```typescript
 import { type Context, createModels } from "@bastani/atomic-ai";
@@ -142,7 +148,7 @@ for (const block of response.content) {
 
 ## OAuth helper CLI
 
-The package exposes an `atomic-ai` binary (with `pi-ai` kept as a legacy alias) for interactive OAuth login that saves credentials to `auth.json`:
+The package exposes an `atomic-ai` binary (with `pi-ai` kept as a legacy alias) for interactive OAuth sign-in. Run the following command to authenticate a supported provider and save credentials to `auth.json` in the current directory:
 
 ```bash
 npx @bastani/atomic-ai login
@@ -150,7 +156,7 @@ npx @bastani/atomic-ai login
 
 ## Documentation
 
-The full guide and API reference are in Atomic's docs: **[@bastani/atomic-ai](https://docs.bastani.ai/libraries/ai)**.
+For the full guide, providers, image generation, classification, and API reference, see [@bastani/atomic-ai](https://docs.bastani.ai/libraries/ai).
 
 ## License
 

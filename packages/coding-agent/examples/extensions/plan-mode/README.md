@@ -1,65 +1,75 @@
-# Plan Mode Extension
+# Plan mode extension
 
-Read-only exploration mode for safe code analysis.
+An example Atomic extension that adds a read-only exploration mode for analyzing a codebase and building a step-by-step plan before editing files.
 
 ## Features
 
-- **Read-only tools**: Restricts available tools to read, bash, grep, find, ls, question
-- **Bash allowlist**: Only read-only bash commands are allowed
-- **Plan extraction**: Extracts numbered steps from `Plan:` sections
-- **Progress tracking**: Widget shows completion status during execution
-- **[DONE:n] markers**: Explicit step completion tracking
-- **Session persistence**: State survives session resume
+The extension adds the following capabilities:
 
-## Commands
+- **Read-only tool set:** Restricts active tools in plan mode to `read`, `bash`, `grep`, `find`, `ls`, and `questionnaire`. Note that `grep` and `questionnaire` aren't Atomic built-in tools (Atomic's built-ins are `search` and `ask_user_question`; `questionnaire` comes from `examples/extensions/questionnaire.ts`), so unless you also load those tools, only `read`, `bash`, `find`, and `ls` are active in plan mode.
+- **Bash allowlist:** Allows only read-only shell commands while plan mode is on.
+- **Plan extraction:** Parses numbered steps from `Plan:` sections in assistant output.
+- **Progress widget:** Displays step completion status in the TUI during execution.
+- **`[DONE:n]` markers:** Tracks completed steps automatically as the agent executes the plan.
+- **Session persistence:** Restores plan mode and step progress when you resume the session.
 
-- `/plan` - Toggle plan mode
-- `/todos` - Show current plan progress
-- `Ctrl+Alt+P` - Toggle plan mode (shortcut)
+## Commands and shortcuts
 
-## Usage
+Use the following commands and shortcuts after loading the extension:
 
-1. Enable plan mode with `/plan` or `--plan` flag
-2. Ask the agent to analyze code and create a plan
-3. The agent should output a numbered plan under a `Plan:` header:
+- `/plan`: Turn plan mode on or off.
+- `/todos`: Show the current plan step list.
+- `Ctrl+Alt+P`: Turn plan mode on or off.
 
-```
-Plan:
-1. First step description
-2. Second step description
-3. Third step description
-```
+## Run plan mode
 
-4. Choose "Execute the plan" when prompted
-5. During execution, the agent marks steps complete with `[DONE:n]` tags
-6. Progress widget shows completion status
+1. Start Atomic with the extension loaded (add `--plan` to start directly in plan mode):
 
-## How It Works
+   ```bash
+   atomic --extension ./examples/extensions/plan-mode --plan
+   ```
 
-### Plan Mode (Read-Only)
-- Only read-only tools available
-- Bash commands filtered through allowlist
-- Agent creates a plan without making changes
+2. Ask the agent to explore the code and produce a numbered plan under a `Plan:` heading:
 
-### Execution Mode
-- Full tool access restored
-- Agent executes steps in order
-- `[DONE:n]` markers track completion
-- Widget shows progress
+   ```text
+   Plan:
+   1. First step description
+   2. Second step description
+   3. Third step description
+   ```
 
-### Command Allowlist
+3. When prompted after the plan appears, choose **Execute the plan** to switch to execution mode.
+4. Watch the progress widget update as the agent marks finished steps with `[DONE:n]` markers.
 
-Safe commands (allowed):
-- File inspection: `cat`, `head`, `tail`, `less`, `more`
-- Search: `grep`, `find`, `rg`, `fd`
-- Directory: `ls`, `pwd`, `tree`
-- Git read: `git status`, `git log`, `git diff`, `git branch`
-- Package info: `npm list`, `npm outdated`, `yarn info`
-- System info: `uname`, `whoami`, `date`, `uptime`
+## How it works
 
-Blocked commands:
-- File modification: `rm`, `mv`, `cp`, `mkdir`, `touch`
-- Git write: `git add`, `git commit`, `git push`
-- Package install: `npm install`, `yarn add`, `pip install`
-- System: `sudo`, `kill`, `reboot`
-- Editors: `vim`, `nano`, `code`
+### Plan mode (read-only)
+
+- Activates only the read-only tool set (`read`, `bash`, `grep`, `find`, `ls`, `questionnaire`).
+- Filters `bash` calls through the read-only allowlist and blocks destructive patterns.
+- Guides the agent to analyze and plan without modifying files.
+
+### Execution mode
+
+- Restores standard editing tools (`read`, `bash`, `edit`, `write`).
+- Tracks completion as the agent emits `[DONE:n]` markers for each step.
+- Updates the footer status and progress widget after each turn.
+
+### Command allowlist
+
+In plan mode, `bash` commands must match the safe allowlist and avoid destructive patterns. Examples of allowed commands include:
+
+- File inspection: `cat`, `head`, `tail`, `less`, `more`, `bat`
+- Search: `grep`, `find`, `rg`, `fd`, `jq`, `sed -n`, `awk`
+- Directory listing: `ls`, `pwd`, `tree`, `eza`
+- Git read operations: `git status`, `git log`, `git diff`, `git show`, `git branch`, `git ls-*`
+- Package inspection: `npm list`, `npm outdated`, `npm audit`, `yarn list`, `yarn info`
+- System info: `uname`, `whoami`, `date`, `uptime`, `ps`, `df`, `du`
+
+Examples of blocked commands include:
+
+- File changes and redirects: `rm`, `mv`, `cp`, `mkdir`, `touch`, `>`, `>>`
+- Git writes: `git add`, `git commit`, `git push`, `git checkout`, `git reset`
+- Package installation: `npm install`, `yarn add`, `pnpm add`, `pip install`
+- Privileged and control commands: `sudo`, `su`, `kill`, `reboot`, `shutdown`
+- Interactive editors: `vim`, `nano`, `emacs`, `code`

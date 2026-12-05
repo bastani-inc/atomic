@@ -1,10 +1,12 @@
 # @bastani/mcp
 
-Atomic's bundled [Model Context Protocol](https://modelcontextprotocol.io) support connects to servers over stdio and streamable HTTP. It provides an interactive manager, shell commands, OAuth, codemode and deferred tool discovery, direct tools, and standard resource tools. No separate installation is needed with Atomic.
+`@bastani/mcp` is Atomic's bundled [Model Context Protocol](https://modelcontextprotocol.io) extension. Use it to connect external tools and data sources over stdio and streamable HTTP with an interactive manager, CLI commands, OAuth sign-in, codemode and deferred tool discovery, direct tools, and standard MCP resource tools. No separate installation is required with Atomic.
 
-See the [MCP servers guide](https://docs.bastani.ai/mcp-servers) for full configuration details and [OAuth](OAUTH.md) for authentication troubleshooting.
+For full configuration guides, see [MCP servers](https://docs.bastani.ai/mcp-servers); for authentication details and troubleshooting, see [OAuth](OAUTH.md).
 
-## Quick setup
+## Quick start
+
+Add a stdio or HTTP server, confirm it connects, and start Atomic:
 
 ```bash
 atomic mcp add filesystem -- npx -y @modelcontextprotocol/server-filesystem .
@@ -14,9 +16,11 @@ atomic mcp list
 atomic
 ```
 
-Commands write `~/.atomic/agent/mcp.json` by default. Add `--local` (`-l`) to use `.atomic/mcp.json` in the current project. Project servers are read only after [project trust](https://docs.bastani.ai/security) is granted. A project entry defining `command`, `url`, or `type` replaces a user-level entry of the same name. A project entry without `command`, `url`, or `type` overrides only `enabled`, `exposure`, and `toolExposure` while inheriting the user-level server's connection and credentials.
+`atomic mcp list` connects to every enabled server and exits with status `0` when all servers connect cleanly (or `1` if any entry is invalid or fails to connect).
 
-Both files use this shape:
+Commands write `~/.atomic/agent/mcp.json` by default. Add `--local` (`-l`) to use `.atomic/mcp.json` in the current project. Atomic reads project servers only after you grant [project trust](https://docs.bastani.ai/security). A project entry defining `command`, `url`, or `type` replaces a user-level entry of the same name. A project entry without `command`, `url`, or `type` overrides only `enabled`, `exposure`, and `toolExposure` while inheriting the user-level server's connection and credentials.
+
+Both files use the following JSON structure:
 
 ```json
 {
@@ -37,7 +41,9 @@ Pass `--no-mcp` to disable built-in MCP support for one run.
 
 ## Commands
 
-Run `/mcp` to inspect connection state, tools, exposure, source, and errors. Select a server to sign in or out, reconnect, change exposure, or enable and disable it. File-backed changes save to the defining file; extension-server changes apply only to the current session. Run `/reload` or restart Atomic after editing configuration files outside the session.
+Run `/mcp` inside Atomic to inspect connection state, tools, exposure, source, and errors. Select a server to sign in or out, reconnect, change exposure, or turn it on or off. File-backed changes save to the defining file; extension-server changes apply only to the current session. Run `/reload` or restart Atomic after editing configuration files outside the session.
+
+The following table lists the interactive MCP slash commands:
 
 | Session command | Action |
 | --- | --- |
@@ -46,9 +52,9 @@ Run `/mcp` to inspect connection state, tools, exposure, source, and errors. Sel
 | `/mcp logout [server]` | Remove stored OAuth credentials. |
 | `/mcp reconnect [server]` | Reconnect one server and refresh tools. |
 
-Tab completion suggests actions and eligible server names. Omitting the server name selects an eligible server when unambiguous or opens a picker. Session login requires an interactive UI. If your browser runs on another machine, paste its complete redirected URL into the waiting sign-in prompt.
+Tab completion suggests actions and eligible server names. Omitting the server name selects an eligible server when unambiguous or opens a picker. Interactive sign-in requires a TUI; if your browser runs on another machine, paste its complete redirected URL into the waiting sign-in prompt.
 
-Shell commands work without starting a session and do not load extensions:
+To configure servers or sign in without starting a session (and without loading extensions), run the following CLI commands:
 
 ```bash
 atomic mcp add <server> [options] -- <command> [args...]
@@ -59,15 +65,17 @@ atomic mcp login <server> [-l] [--timeout <seconds>]
 atomic mcp logout <server> [-l]
 ```
 
-Common `atomic mcp add` options include `-l`/`--local`, `--env KEY=VALUE`, `--cwd <dir>`, `--header "Name: Value"`, `--bearer-token-env-var <VAR>`, `--oauth-*` flags, `--exposure <mode>`, and `--description <text>`.
+Common `atomic mcp add` options include `-l`/`--local`, `--env KEY=VALUE`, `--cwd <dir>`, `--header KEY=VALUE`, `--bearer-token-env-var <NAME>`, `--oauth-client-id`, `--oauth-client-secret`, `--oauth-callback-port`, `--oauth-client-name`, `--exposure <mode>`, and `--description <text>`.
 
-`list` connects to enabled servers and exits with status 1 if any entry is invalid or any enabled server fails to connect. Shell login opens the browser and waits up to 300 seconds by default. Run `atomic mcp --help` for every option.
+`atomic mcp list` connects to enabled servers and exits with status `1` if any entry is invalid or any enabled server fails to connect. CLI sign-in opens the browser and waits up to 300 seconds by default. Run `atomic mcp --help` for every option.
 
 ## Configuration
 
 Stdio servers use `command`, `args`, `env`, and `cwd`. HTTP servers use `url`, `headers`, and `oauth`. Set optional `type` to `"stdio"`, `"http"`, or `"streamable-http"` when you want to make the transport explicit.
 
 URLs support `${NAME}` and `$env:NAME` environment references, resolved in memory before validation without rewriting files. `env`, `headers`, and `oauth.clientSecret` support `${NAME}` references and whole-value `!command` expressions. Escape literal `$` as `$$` and a leading literal `!` as `$!`. Only use `!command` expressions in configuration you trust ([Security](https://docs.bastani.ai/security)).
+
+The following table lists common server fields:
 
 | Setting | Meaning |
 | --- | --- |
@@ -96,11 +104,13 @@ export default function (atomic: ExtensionAPI) {
 
 ## Tools and resources
 
-Tools use names such as `mcp__github__search_code`. Collisions after identifier normalization receive deterministic hash suffixes. Call names returned by discovery instead of constructing them manually.
+MCP tools use names such as `mcp__github__search_code`. Collisions after identifier normalization receive deterministic hash suffixes, so call names returned by discovery instead of constructing them manually.
 
-The default exposure is [`codemode`](https://docs.bastani.ai/codemode): scripts discover tools through `searchTools()`, `describeTool()`, and `ALL_TOOLS`, then call them. `deferred` tools become declared after `tool_search` loads a match (`codemode-deferred` is accepted as an alias). `direct` tools are declared immediately; `hidden` tools are unreachable. `toolExposure` overrides the server's default. Exact names win over patterns, and among patterns the first match wins.
+The default exposure is [`codemode`](https://docs.bastani.ai/codemode): scripts discover tools through `searchTools()`, `describeTool()`, and `ALL_TOOLS`, then call them. `deferred` tools become declared after `tool_search` loads a match (`codemode-deferred` is accepted as an alias). `direct` tools are declared immediately; `hidden` tools are unreachable. `toolExposure` overrides the server's default (exact names win over patterns, and among patterns the first match wins).
 
-Atomic activates `codemode` automatically for codemode servers and `tool_search` for deferred servers. An explicit `-codemode` in `defaultTools` or `--tools` prevents MCP from activating codemode; omission from a plain `defaultTools` list does not. Set `"autoEnableCodemode": false` beside `mcpServers` to disable automatic activation without removing codemode from the defaults. A project value overrides the user-level value. Scripts read server instructions with `describeNamespace("mcp__github")`:
+Atomic activates `codemode` automatically for codemode servers and `tool_search` for deferred servers. An explicit `-codemode` in `defaultTools` or `--tools` prevents MCP from activating codemode; omission from a plain `defaultTools` list doesn't. Set `"autoEnableCodemode": false` beside `mcpServers` to disable automatic activation without removing codemode from the defaults (a project value overrides the user-level value).
+
+The following codemode snippet reads server instructions, searches tools in the `mcp__github` namespace, and invokes a match:
 
 ```typescript
 const server = await describeNamespace("mcp__github");
@@ -112,23 +122,29 @@ if (server && matches.length > 0) {
 }
 ```
 
-Enabled servers connect in the background. The first prompt waits up to 10 seconds for direct-tool servers. Discovery and calls wait for the servers they need. Dropped connections reconnect on the next call, and tool-list notifications refresh registrations automatically.
+Enabled servers connect in the background. The first prompt waits up to 10 seconds for direct-tool servers; discovery and calls wait for the servers they need. Dropped connections reconnect on the next call, and tool-list notifications refresh registrations automatically.
 
-The resource tools are `list_mcp_resources`, `list_mcp_resource_templates`, and `read_mcp_resource`. They reach enabled, non-hidden resource servers. Text and image resources return directly; other binary content is saved to temporary files.
+The resource tools are `list_mcp_resources`, `list_mcp_resource_templates`, and `read_mcp_resource`. They reach enabled, non-hidden resource servers. Text and image resources return directly; other binary content saves to temporary files.
 
 MCP calls pass through Atomic's tool-call hooks, including nested calls from codemode. Scripts receive the full MCP result. Model-facing text over 20 KB is truncated, with the full output saved to a temporary file named in the result.
 
 ## Authentication
 
-Run `/mcp login <server>`, choose **Sign in** in `/mcp`, or run `atomic mcp login <server>`. HTTP servers without an `Authorization` header or provider-token configuration use OAuth when challenged. Atomic registers as `atomic` and stores credentials in `~/.atomic/agent/mcp-auth.json`.
+To sign in to an OAuth-protected HTTP server, run `/mcp login <server>`, select **Sign in** in `/mcp`, or run `atomic mcp login <server>`. HTTP servers without an `Authorization` header or provider-token configuration use OAuth when challenged. Atomic registers as `atomic` and stores credentials in `~/.atomic/agent/mcp-auth.json`.
 
-OAuth options include `clientId`, `clientSecret`, `scope`, `clientName`, `callbackPort`, `callbackUrl`, and `authServerMetadataUrl`. See [OAuth](OAUTH.md) for examples and troubleshooting.
+OAuth options include `clientId`, `clientSecret`, `scope`, `clientName`, `callbackPort`, `callbackUrl`, and `authServerMetadataUrl`. For examples and troubleshooting, see [OAuth](OAUTH.md).
 
 An HTTP server can alternatively set `"auth": { "provider": "openrouter" }` to reuse the active `/login openrouter` token (or any other built-in provider token). This option is allowed only in global configuration and extension registrations, never in project files or package manifests. HTTPS is required except on loopback hosts, and credentials are sent only to the configured origin.
 
+## Troubleshooting
+
+- **Project `.atomic/mcp.json` servers aren't loading:** Run `/trust` inside the project or start Atomic with `--approve`.
+- **`--header` fails during `atomic mcp add`:** Pass `KEY=VALUE` (for example `--header "X-API-Key=VALUE"`), not `Name: Value`.
+- **OAuth sign-in times out or runs on a headless machine:** Pass `--timeout <seconds>` to `atomic mcp login`, or paste the redirected callback URL into the interactive `/mcp login` prompt. For OAuth error diagnostics, see [OAuth](OAUTH.md).
+
 ## Supported transports and limits
 
-Atomic reads `~/.atomic/agent/mcp.json` and trusted `.atomic/mcp.json` files and connects over stdio and streamable HTTP. Legacy HTTP SSE transport and MCP Apps UI resource rendering are not supported.
+Atomic reads `~/.atomic/agent/mcp.json` and trusted `.atomic/mcp.json` files and connects over stdio and streamable HTTP. Legacy HTTP SSE transport and MCP Apps UI resource rendering aren't supported.
 
 ## License
 

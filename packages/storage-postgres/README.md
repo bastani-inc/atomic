@@ -1,48 +1,49 @@
 # @bastani/atomic-storage-postgres
 
-A [PostgreSQL](https://www.postgresql.org) storage adapter for [Atomic](https://github.com/bastani-inc/atomic). With it, several machines keep their sessions and Intercom messages in one shared PostgreSQL database, so a team, a CI fleet, or one person on several computers sees the same sessions and can message agents on other machines. Install it only when you want PostgreSQL storage. The full guide is [PostgreSQL setup](https://docs.bastani.ai/storage/postgres).
+`@bastani/atomic-storage-postgres` is Atomic's optional [PostgreSQL](https://www.postgresql.org) storage adapter. Use it when several machines—a team, a CI fleet, a host that sleeps sessions and wakes them on fresh machines, or one person on multiple computers—need to share sessions, worktree snapshots, and Intercom messages in one PostgreSQL 16+ database. Install it only when you use PostgreSQL. See [PostgreSQL storage](https://docs.bastani.ai/storage/postgres), [Session storage](https://docs.bastani.ai/storage), and [Worktree snapshots](https://docs.bastani.ai/worktree-snapshots).
 
 ## Install
 
 Choose the installation method that matches how you use the adapter:
 
-- **CLI, `settings.json`, `ATOMIC_STORAGE`, and SDK `{ kind: "adapter" }` selections.** Install the adapter in user scope (without `-l`). Atomic searches user-scope packages, host extension directories, and the agent directory for adapter modules, not an embedding application's `node_modules`:
+- **CLI, `settings.json`, `ATOMIC_STORAGE`, and SDK `{ kind: "adapter" }` selections:** Install the adapter in user scope (without `-l`). Atomic searches user-scope packages, host extension directories, and the agent directory for adapter modules rather than an embedding app's `node_modules`:
 
-```bash
-atomic install npm:@bastani/atomic-storage-postgres
-```
+  ```bash
+  atomic install npm:@bastani/atomic-storage-postgres
+  ```
 
-- **Node.js and TypeScript SDK apps (`openPostgresDatabase()` with `{ kind: "database", database }`).** Install the package directly in your project alongside `@bastani/atomic`:
+- **Node.js and TypeScript SDK apps (`openPostgresDatabase()` with `{ kind: "database", database }`):** Install the package directly in your project alongside `@bastani/atomic`:
 
-```bash
-npm install @bastani/atomic-storage-postgres
-```
+  ```bash
+  npm install @bastani/atomic-storage-postgres
+  ```
 
 ## Configure
 
-**Atomic needs PostgreSQL 16 or newer.**
+Before you begin, make sure you have a PostgreSQL 16 or newer database with owner and runtime roles (see [Set up the database](https://docs.bastani.ai/storage/postgres#set-up-the-database)).
 
 ### Join with the CLI
 
-After creating your database and roles (see [Set up the database](https://docs.bastani.ai/storage/postgres#set-up-the-database)), run `atomic storage migrate` as the owner role to create or upgrade the schema, then join each machine as the runtime role:
+1. Run `atomic storage migrate` as the owner role to create or upgrade the schema.
+2. On each machine, save the runtime password to a temporary mode-`600` file, join the database, remove the temporary file, restart the local Intercom broker, and verify connectivity:
 
-```bash
-(umask 077; printf 'Runtime password: '; read -rs password; printf '\n'; printf '%s' "$password" > ~/atomic-db-password)
-atomic storage join 'postgresql://atomic_runtime@db.example.com:5432/atomic' --password-file ~/atomic-db-password
-rm ~/atomic-db-password  # atomic storage join keeps its own copy
-atomic intercom restart
-atomic storage status
-```
+   ```bash
+   (umask 077; printf 'Runtime password: '; read -rs password; printf '\n'; printf '%s' "$password" > ~/atomic-db-password)
+   atomic storage join 'postgresql://atomic_runtime@db.example.com:5432/atomic' --password-file ~/atomic-db-password
+   rm ~/atomic-db-password  # atomic storage join keeps its own copy
+   atomic intercom restart
+   atomic storage status
+   ```
 
-`atomic storage join` verifies connectivity with `SELECT 1` before writing anything, then updates the `storage` block in `~/.atomic/agent/settings.json`. Pass one credential flag:
+`atomic storage join` verifies connectivity with `SELECT 1` before writing anything, then updates the `storage` block in `~/.atomic/agent/settings.json`. Pass one of the following credential flags:
 
 - `--password-file <path>`: Trims surrounding whitespace and copies the password into a private mode-`600` file under `~/.atomic/agent/`.
 - `--token-file <path>`: References an external rotated password file in place and rereads it on every new connection, stripping only one trailing `\n` or `\r\n` (avoid extra trailing spaces or blank lines).
-- `--auth azure|aws|gcp`: Authenticates using a cloud identity instead of a password.
+- `--auth azure|aws|gcp`: Authenticates with a cloud identity instead of a password.
 
 ### Configure settings manually
 
-You can also edit `~/.atomic/agent/settings.json` directly:
+To configure `~/.atomic/agent/settings.json` directly instead of running `atomic storage join`, add a `storage` block:
 
 ```json
 {
@@ -54,31 +55,35 @@ You can also edit `~/.atomic/agent/settings.json` directly:
 }
 ```
 
+Save the password in `~/.atomic/postgres-password` with owner-only permissions:
+
 ```bash
 (umask 077; printf 'Password: '; read -rs password; printf '\n'; printf '%s' "$password" > ~/.atomic/postgres-password)
 ```
+
+The following table lists the supported adapter options:
 
 | Option | Required | Description |
 | --- | --- | --- |
 | `url` | Yes | A `postgres://` or `postgresql://` URL with a username and no embedded password. Any password in the URL or a `password=` query parameter is refused (`credential-in-url`). |
 | `password` | When using password auth | Pass through `secrets.password` (`{ "file": ... }`, `{ "env": ... }`, or `inMemorySecret()` in SDK `{ kind: "adapter" }` selections). Because the adapter declares `liveSecrets: ["password"]`, Atomic rereads `secrets.password` for every new connection and ignores `options.password`, throwing `StorageConfigError` (`reason: "secret-missing"`) when `secrets.password` is omitted. |
 | `auth` | No | `"password"` (default), or `"azure-entra"`, `"aws-iam"`, or `"gcp-iam"` for [cloud IAM authentication](#cloud-iam-authentication). Omit `secrets.password` when using cloud `auth`; direct SDK calls to `openPostgresDatabase()` reject combining cloud `auth` with `password` (`conflicting-token`). |
-| `maxConnections` | No | Most connections one Atomic process opens in its main pool. Default `8`. A positive integer. Every store a process opens on the same URL, role, password, schema and pool options shares one main pool and one reader pool. See [Tuning for many agents](#tuning-for-many-agents) for how to size it. |
+| `maxConnections` | No | Most connections one Atomic process opens in its main pool. Default `8`. Must be a positive integer. Every store a process opens on the same URL, role, password, schema, and pool options shares one main pool and one reader pool. See [Tuning for many agents](#tuning-for-many-agents). |
 | `readerMaxConnections` | No | Most connections in the process's separate pool for reads, capped at `maxConnections`. Default `2`. `0` turns the separate pool off, so reads share the main pool. |
-| `statementTimeoutMs` | No | How long one statement may run, in milliseconds, before the server cancels it. Default `30000`. |
-| `connectTimeoutMs` | No | How long opening a connection, or waiting for a free one, may take, in milliseconds. Default `10000`. |
+| `statementTimeoutMs` | No | How long one statement can run, in milliseconds, before the server cancels it. Default `30000`. |
+| `connectTimeoutMs` | No | How long opening a connection, or waiting for a free one, can take, in milliseconds. Default `10000`. |
 | `idleTimeoutMs` | No | How long, in milliseconds, a pool's last connection stays open after the pool's last call. Default `300000`. Connections opened for a burst close after 10 seconds idle. |
 | `keepAliveIdleMs` | No | How long a connection sits unused, in milliseconds, before TCP keepalive probes start. Default `60000`. |
-| `maxPreparedStatements` | No | How many statements each pooled connection keeps prepared, so the server parses and plans each one once per connection instead of on every call. Default `256`, or `0` (off) when `listenUrl` is set or the URL's port is `6432` or `6543`, where a transaction pooler usually sits, unless the first connection finds PgBouncer 1.21 or later there with `max_prepared_statements` above `0`. Set `0` to turn them off, for example behind a pooler without prepared-statement support. Each prepared statement uses some server memory on its connection. |
+| `maxPreparedStatements` | No | How many statements each pooled connection keeps prepared, so the server parses and plans each one once per connection instead of on every call. Default `256`, or `0` (off) when `listenUrl` is set or the URL's port is `6432` or `6543` (typical transaction-pooler ports), unless the first connection detects PgBouncer 1.21 or later with `max_prepared_statements` above `0`. Set `0` to turn prepared statements off behind a pooler that doesn't support them. Each prepared statement uses server memory on its connection. |
 | `listenUrl` | No | Direct session-mode endpoint for wake-up notifications when `url` goes through a transaction pooler. Defaults to `url`. Enforces the same URL, TLS, proxy, and no-embedded-password rules as `url` (`credential-in-url`). |
 | `schema` | No | Lowercase schema name for Atomic's tables. Default `atomic`. Databases with earlier tables in `public` and no `atomic` schema keep using `public` until `atomic storage migrate` moves them. Every transaction sets `SET LOCAL search_path`. |
 | `proxy` | No | An `http://` or `https://` proxy URL for `CONNECT` tunneling, or `"none"` to connect directly. Defaults to environment proxy settings. |
 
-Add a `prefix` to the `storage` block to isolate projects or teams inside one database. PostgreSQL prefixes must match `[a-z_][a-z0-9_]*` (lowercase ASCII only), cannot start with `sqlite_`, and must be at most 24 characters so generated identifiers stay within PostgreSQL's 63-byte limit; invalid prefixes throw `StoragePrefixError`. Atomic redacts passwords and tokens from error messages and diagnostics. See [Storage backends](https://docs.bastani.ai/storage) and [`@bastani/atomic-storage-postgres` docs](https://docs.bastani.ai/libraries/storage-postgres) for selection precedence and additional storage options.
+Add a `prefix` to the `storage` block to isolate projects or teams inside one database. PostgreSQL prefixes must match `[a-z_][a-z0-9_]*` (lowercase ASCII only), can't start with `sqlite_`, and must be at most 24 characters so generated identifiers stay within PostgreSQL's 63-byte limit; invalid prefixes throw `StoragePrefixError`. Atomic redacts passwords and tokens from error messages and diagnostics. For selection precedence and additional session-storage options, see [Session storage](https://docs.bastani.ai/storage) and [`@bastani/atomic-storage-postgres` docs](https://docs.bastani.ai/libraries/storage-postgres).
 
 ### TLS and SSL modes
 
-When `url` omits `sslmode`, Atomic applies `sslmode=verify-full` for remote hosts (checking `PGHOST` if the URL omits the host), encrypting the connection and verifying both the server certificate and hostname.
+When `url` omits `sslmode`, Atomic applies `sslmode=verify-full` for remote hosts (checking `PGHOST` if the URL omits the host), encrypting the connection and verifying both the server certificate and hostname. Keep the following options in mind:
 
 - Add `sslrootcert=/path/to/ca.pem` when the server certificate is signed by a private or custom CA.
 - `verify-ca` checks the certificate's CA (`sslrootcert`, or Node's trusted CAs) without verifying the hostname.
@@ -88,7 +93,7 @@ When `url` omits `sslmode`, Atomic applies `sslmode=verify-full` for remote host
 
 ### HTTP proxies
 
-In environments that require an outbound HTTP proxy, every connection (pooled connections, wake-up listeners, cancel requests, and reconnects) tunnels through the proxy using `CONNECT`.
+In environments that require an outbound HTTP proxy, every connection (pooled connections, wake-up listeners, cancel requests, and reconnects) tunnels through the proxy using `CONNECT`:
 
 - **Environment precedence:** Atomic checks `HTTPS_PROXY` (or `https_proxy`), then `ALL_PROXY` when it names an HTTP or HTTPS proxy, then `HTTP_PROXY`, unless `NO_PROXY` exempts the database host. Atomic's other HTTPS clients read `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY` but not `ALL_PROXY`.
 - **Direct overrides:** Loopback hosts and Unix socket directories bypass environment proxies. Setting `options.proxy` overrides environment variables for TCP hosts, while socket directories always connect directly.
@@ -96,25 +101,27 @@ In environments that require an outbound HTTP proxy, every connection (pooled co
 
 ### Connections and readers
 
-Calls from one process that cannot conflict run at the same time, each on its own connection. Writes to different sessions are one example, and read-only transactions are another. Calls that conflict, such as two writes to one session, run in the order they were made. Saving new entries to a session takes 1 round trip to the server once `atomic storage migrate` has run, and 2 before.
+Calls from one process that can't conflict run concurrently on separate connections (for example, writes to different sessions or read-only transactions). Calls that conflict, such as two writes to one session, run in the order they were made. Saving new entries to a session takes one round trip to the server after `atomic storage migrate` has run, and two before.
 
-`openReader()` returns a handle for reads. Every reader of the process shares one pool of up to `readerMaxConnections` connections, so reads do not wait for connections that writes are using. Closing the database also closes its readers.
+`openReader()` returns a handle for reads. Every reader of the process shares one pool of up to `readerMaxConnections` connections, so reads don't wait for connections that writes are using. Closing the database also closes its readers.
 
-Connections opened for a burst close after 10 seconds without use. A pool's last connection stays open for `idleTimeoutMs` after the pool's last call, so the next call does not wait for a new connection. Open connections never keep the process from exiting.
+Connections opened for a burst close after 10 seconds without use. A pool's last connection stays open for `idleTimeoutMs` after the pool's last call, so the next call doesn't wait for a new connection. Open connections never keep the process from exiting.
 
 ### Tuning for many agents
 
-Every Atomic process on every machine shares the server's `max_connections`. Give each process as many connections as the server can spare. When the server cannot give each process at least 2, connect through PgBouncer in transaction mode, as the [PgBouncer guide](https://docs.bastani.ai/storage/postgres/pgbouncer) describes. [Tuning for many concurrent agents](https://docs.bastani.ai/storage/postgres#tuning-for-many-concurrent-agents) shows how to count connections, with worked examples, and the queries and errors that tell you what to change.
+Every Atomic process on every machine shares the server's `max_connections`. Give each process as many connections as the server can spare. When the server can't give each process at least two connections, connect through PgBouncer in transaction mode; see the [PgBouncer guide](https://docs.bastani.ai/storage/postgres/pgbouncer). For worked connection budgets, monitoring queries, and tuning advice, see [Tuning PostgreSQL for many agents](https://docs.bastani.ai/storage/postgres/tuning).
 
 ### Connection poolers and wake-ups
 
 The adapter works through poolers in transaction mode, such as PgBouncer and Supabase's Supavisor. It keeps no state on a connection between transactions.
 
-Behind a pooler, prepared statements are off by default: when `listenUrl` is set, or the URL's port is `6432` (PgBouncer) or `6543` (Supavisor). The adapter turns them on by itself when its first connection finds PgBouncer 1.21 or later with `max_prepared_statements` above `0`, which is the default from PgBouncer 1.24. Anything it cannot confirm leaves them off. If your pooler listens on another port, set `listenUrl` or `maxPreparedStatements: 0`. If a pooler loses prepared statements, the server reports `prepared statement "atomic_…" does not exist` or `already exists`. The adapter then runs the call again and stops preparing statements, and you can set `maxPreparedStatements` to `0` to avoid that first failure.
+Behind a pooler, prepared statements are off by default—when `listenUrl` is set, or when the URL's port is `6432` (PgBouncer) or `6543` (Supavisor). The adapter turns them on automatically when its first connection detects PgBouncer 1.21 or later with `max_prepared_statements` above `0` (the default from PgBouncer 1.24). Anything it can't confirm leaves them off. If your pooler listens on another port, set `listenUrl` or `maxPreparedStatements: 0`. If a pooler loses prepared statements, the server reports `prepared statement "atomic_…" does not exist` or `already exists`; the adapter retries the call and turns prepared statements off, and you can set `maxPreparedStatements: 0` to avoid that first failure.
 
-Each Intercom broker also holds one connection outside the pools to `LISTEN` for wake-up notifications, so it learns of new messages at once. Poolers in transaction mode do not pass `LISTEN` and `NOTIFY`, so behind one the adapter checks for new messages every half second instead, unless `listenUrl` points at the server directly. No message is lost either way. Run `atomic storage status` to see which mode is active.
+Each Intercom broker also holds one connection outside the pools to `LISTEN` for wake-up notifications so it learns of new messages immediately. Poolers in transaction mode don't pass `LISTEN` and `NOTIFY`, so behind one the adapter polls every half second instead unless `listenUrl` points at the server directly. No message is lost either way. Run `atomic storage status` to see which mode is active.
 
 ### Errors and retries
+
+The adapter classifies failures into three categories:
 
 - **Transient failures:** Connection drops, lock conflicts (SQLSTATE `40001`, `40P01`, `55P03`), and canceled statements (`57014`) throw `StorageTransientError`. Read-only or unwritten calls retry automatically.
 - **Immediate failures:** Invalid credentials (`28P01`), missing databases (`3D000`), and certificate errors fail immediately without retrying.
@@ -156,7 +163,7 @@ On Azure, AWS, and Google Cloud, the adapter can sign in with the machine's clou
 }
 ```
 
-Each cloud provider uses its own SDK, which the adapter does not bundle. Install the matching package in user scope (listed below at the versions tested with the adapter). The adapter searches beside itself and in `~/.atomic/agent/npm`, where `atomic install npm:<package>` installs user packages:
+Each cloud provider uses its own SDK, which the adapter doesn't bundle. Install the matching package in user scope (listed in the following table at the versions tested with the adapter). The adapter searches beside itself and in `~/.atomic/agent/npm`, where `atomic install npm:<package>` installs user packages:
 
 | `auth` | SDK | Install | Credential source |
 | --- | --- | --- | --- |
@@ -230,7 +237,7 @@ Compute Engine VMs require the `cloud-platform` access scope for metadata tokens
 
 ## Use from the SDK
 
-Install `@bastani/atomic` and `@bastani/atomic-storage-postgres` with `npm install`, open a `SqliteDatabase` with `openPostgresDatabase()`, and pass it to `createAgentSession()` via `sessionStore: { kind: "database", database, prefix? }`:
+Install `@bastani/atomic` and `@bastani/atomic-storage-postgres` with `npm install`, open a `SqliteDatabase` with `openPostgresDatabase()`, and pass it to `createAgentSession()` through `sessionStore: { kind: "database", database, prefix? }`:
 
 ```typescript
 import { readFile } from "node:fs/promises";
@@ -259,13 +266,13 @@ try {
 
 `session.dispose()` closes the `SqlSessionStore` wrapper opened for `{ kind: "database", database }` and leaves your caller-owned `database` open so multiple sessions can share one pool. Close `database` in a `finally` block after all sessions are disposed. If you open `SqlSessionStore.open(database, { prefix })` directly, close the store once before closing `database`.
 
-Additional SDK options and exports:
+The package also exports the following SDK options and helpers:
 
 - `sdkSearchPaths`: Extra npm prefix directories to search when loading cloud IAM SDKs.
-- `socket`: Custom transport callback receiving `{ host, port }` (from `url`, or `PGHOST`/`PGPORT`) and returning a stream carrying the PostgreSQL protocol. Atomic negotiates TLS over it as over a normal socket. Cannot be combined with `proxy` (`conflicting-transport`), and socket directories still connect directly.
+- `socket`: Custom transport callback receiving `{ host, port }` (from `url`, or `PGHOST`/`PGPORT`) and returning a stream carrying the PostgreSQL protocol. Atomic negotiates TLS over it as over a normal socket. You can't combine `socket` with `proxy` (`conflicting-transport`), and socket directories still connect directly.
 - `numberPlaceholders(sql)` and `physicalIdentifiers(sql)`: Exported SQL rewrite helpers for converting positional `?` parameters to `$1, $2, ...` and shortening unquoted identifiers longer than 63 bytes.
 
-The package ships plain ESM JavaScript with TypeScript declarations and works directly in supported Node.js versions without a TypeScript loader. See [SDK session storage](https://docs.bastani.ai/sdk/storage) and [`@bastani/atomic-storage-postgres`](https://docs.bastani.ai/libraries/storage-postgres) for full SDK recipes, store ownership rules, and error handling.
+The package ships plain ESM JavaScript with TypeScript declarations and works directly in supported Node.js versions without a TypeScript loader. For full SDK recipes, store ownership rules, and error handling, see [SDK session storage](https://docs.bastani.ai/sdk/storage) and [`@bastani/atomic-storage-postgres`](https://docs.bastani.ai/libraries/storage-postgres).
 
 ## License
 

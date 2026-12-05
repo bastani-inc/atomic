@@ -1,145 +1,184 @@
-# Extension Examples
+# Extension examples
 
-Example extensions for Atomic.
+Runnable TypeScript extension examples for Atomic. Browse these files to see how to hook lifecycle events, register custom tools and commands, customize the terminal UI, or add custom providers.
 
-## Usage
+## Try an example
+
+Pass any example file or directory to `atomic --extension` to test it for a single run, or copy it into `~/.atomic/agent/extensions/` for automatic loading on startup:
 
 ```bash
-# Load an extension with --extension flag
+# Load an example for one session
 atomic --extension examples/extensions/permission-gate.ts
 
-# Or copy to extensions directory for auto-discovery
-cp permission-gate.ts ~/.atomic/agent/extensions/
+# Copy into your global extensions directory for auto-discovery
+cp examples/extensions/permission-gate.ts ~/.atomic/agent/extensions/
 ```
+
+To try an example inside a specific project instead, copy it into `.atomic/extensions/` and run `/trust` in that project.
 
 ## Examples
 
-### Lifecycle & Safety
+### Lifecycle and safety
+
+The following examples intercept tool calls, guard destructive actions, or isolate execution:
 
 | Extension | Description |
-|-----------|-------------|
-| `permission-gate.ts` | Prompts for confirmation before dangerous bash commands (rm -rf, sudo, etc.) |
-| `protected-paths.ts` | Blocks writes to protected paths (.env, .git/, node_modules/) |
-| `confirm-destructive.ts` | Confirms before destructive session actions (clear, switch, fork) |
-| `dirty-repo-guard.ts` | Prevents session changes with uncommitted git changes |
-| `project-trust.ts` | Demonstrates the `project_trust` event for user/global and CLI extensions |
-| `gondolin/` | Route built-in tools and `!` commands into a Gondolin micro-VM |
+| --- | --- |
+| `permission-gate.ts` | Prompts for confirmation before risky shell commands such as `rm -rf` and `sudo`. |
+| `protected-paths.ts` | Blocks writes to protected paths (`.env`, `.git/`, `node_modules/`). |
+| `confirm-destructive.ts` | Confirms before destructive session actions (clear, switch, fork). |
+| `dirty-repo-guard.ts` | Prevents session changes when the Git working tree has uncommitted edits. |
+| `project-trust.ts` | Demonstrates the `project_trust` event for user, global, and CLI extensions. |
+| `bash-spawn-hook.ts` | Adjusts shell command, `cwd`, and `env` before execution through `createBashTool()`. |
+| `gondolin/` | Routes built-in tools and `!` shell commands into a Gondolin micro-VM. |
 
-For isolation setup and limitations, see [Run Atomic in an isolated environment](../../docs/containerization.md).
+For isolation setup and limitations, see [Containerization](../../docs/containerization.md).
 
-### Custom Tools
+### Custom tools
 
-| Extension | Description |
-|-----------|-------------|
-| `todo.ts` | Todo list tool + `/todos` command with custom rendering and state persistence |
-| `hello.ts` | Minimal custom tool example |
-| `question.ts` | Width-wrapped custom UI for a single question with option descriptions and typed answers |
-| `questionnaire.ts` | Width-wrapped multi-question input with tab bar navigation between questions |
-| `tool-override.ts` | Override built-in tools (e.g., add logging/access control to `read`) |
-| `dynamic-tools.ts` | Register tools after startup (`session_start`) and at runtime via command, with prompt snippets and tool-specific prompt guidelines |
-| `structured-output.ts` | Opt-in schema-specific `structured_output` tool using Atomic's canonical terminating output factory |
-| `built-in-tool-renderer.ts` | Custom compact rendering for built-in tools (read, bash, edit, write) while keeping original behavior |
-| `minimal-mode.ts` | Override built-in tool rendering for minimal display (only tool calls, no output in collapsed mode) |
-| `truncated-tool.ts` | Wraps ripgrep with proper output truncation (50KB/2000 lines) |
-| `ssh.ts` | Delegate all tools to a remote machine via SSH using pluggable operations |
-| `subagent/` | Delegate tasks to specialized subagents with isolated context windows |
-
-### Commands & UI
+The following examples register new tools, wrap built-in tools, or change how tools render:
 
 | Extension | Description |
-|-----------|-------------|
-| `preset.ts` | Named presets for model, thinking level, tools, and instructions via `--preset` flag and `/preset` command |
-| `plan-mode/` | Claude Code-style plan mode for read-only exploration with `/plan` command and step tracking |
-| `tools.ts` | Interactive `/tools` command to enable/disable tools with session persistence |
-| `handoff.ts` | Transfer context to a new focused session via `/handoff <goal>` |
-| `qna.ts` | Extracts questions from last response into editor via `ctx.ui.setEditorText()` |
-| `status-line.ts` | Shows turn progress in footer via `ctx.ui.setStatus()` with themed colors |
-| `github-issue-autocomplete.ts` | Adds `#1234` issue completions by stacking a custom autocomplete provider that preloads open issues from `gh issue list` |
-| `widget-placement.ts` | Shows widgets above and below the editor via `ctx.ui.setWidget()` placement |
-| `hidden-thinking-label.ts` | Customizes the collapsed thinking label via `ctx.ui.setHiddenThinkingLabel()` |
-| `working-indicator.ts` | Customizes the Working indicator shown from accepted prompt startup through active agent turns via `ctx.ui.setWorkingIndicator()` |
-| `model-status.ts` | Shows model changes in status bar via `model_select` hook |
-| `snake.ts` | Snake game with custom UI, keyboard handling, and session persistence |
-| `tic-tac-toe.ts` | Tic-tac-toe vs the agent with `executionMode: "sequential"` tools to prevent race conditions on shared cursor state |
-| `send-user-message.ts` | Demonstrates `atomic.sendUserMessage()` for sending user messages from extensions |
-| `timed-confirm.ts` | Demonstrates AbortSignal for auto-dismissing `ctx.ui.confirm()` and `ctx.ui.select()` dialogs |
-| `rpc-demo.ts` | Exercises all RPC-supported extension UI methods; pair with [`examples/rpc-extension-ui.ts`](../rpc-extension-ui.ts) |
-| `modal-editor.ts` | Custom vim-like modal editor via `ctx.ui.setEditorComponent()` |
-| `rainbow-editor.ts` | Animated rainbow text effect via custom editor |
-| `notify.ts` | Desktop notifications via OSC 777 when agent finishes (Ghostty, iTerm2, WezTerm) |
-| `titlebar-spinner.ts` | Braille spinner animation in terminal title while the agent is working |
-| `summarize.ts` | Summarize conversation with GPT-5.2 and show in transient UI |
-| `custom-footer.ts` | Custom footer with git branch and token stats via `ctx.ui.setFooter()` |
-| `custom-header.ts` | Custom header via `ctx.ui.setHeader()` |
-| `overlay-test.ts` | Test overlay compositing with inline text inputs and edge cases |
-| `overlay-qa-tests.ts` | Comprehensive overlay QA tests: anchors, margins, stacking, overflow, animation |
-| `doom-overlay/` | DOOM game running as an overlay at 35 FPS (demonstrates real-time game rendering) |
-| `shutdown-command.ts` | Adds `/quit` command demonstrating `ctx.shutdown()` |
-| `reload-runtime.ts` | Adds `/reload-runtime` and `reload_runtime` tool showing safe reload flow |
-| `interactive-shell.ts` | Run interactive commands (vim, htop) with full terminal via `user_bash` hook |
-| `inline-bash.ts` | Expands `!{command}` patterns in prompts via `input` event transformation |
-| `input-transform-streaming.ts` | Skips expensive input preprocessing for mid-stream steering via `streamingBehavior` |
+| --- | --- |
+| `todo.ts` | Todo list tool and `/todos` command with custom rendering and session state persistence. |
+| `hello.ts` | Minimal custom tool example. |
+| `question.ts` | Width-wrapped custom UI for a single question with option descriptions and typed answers. |
+| `questionnaire.ts` | Width-wrapped multi-question input with a tab bar between questions. |
+| `tool-override.ts` | Overrides a built-in tool (for example, adding logging or access control to `read`). |
+| `dynamic-tools.ts` | Registers tools on `session_start` and at runtime with a command, including prompt snippets and guidelines. |
+| `structured-output.ts` | Opt-in schema-specific `structured_output` tool using Atomic's terminating output factory. |
+| `built-in-tool-renderer.ts` | Custom compact rendering for built-in tools (`read`, `bash`, `edit`, `write`) while keeping default behavior. |
+| `minimal-mode.ts` | Minimal built-in tool rendering (shows tool calls without output when collapsed). |
+| `truncated-tool.ts` | Wraps ripgrep with output truncation (50 KB / 2,000 lines). |
+| `ssh.ts` | Delegates built-in tools to a remote machine over SSH using pluggable operations. |
+| `subagent/` | Standalone example extension that spawns subprocess subagents with isolated context windows. |
 
-### Git Integration
+### Commands and UI
+
+The following examples add slash commands, shortcuts, custom editors, widgets, overlays, and status indicators:
 
 | Extension | Description |
-|-----------|-------------|
-| `git-checkpoint.ts` | Creates git stash checkpoints at each turn for code restoration on fork |
-| `auto-commit-on-exit.ts` | Auto-commits on exit using last assistant message for commit message |
+| --- | --- |
+| `commands.ts` | Lists available slash commands using `atomic.getCommands()`, with optional source filtering. |
+| `preset.ts` | Named presets for model, thinking level, tools, and instructions using `--preset` and `/preset`. |
+| `plan-mode/` | Read-only exploration mode with `/plan`, `/todos`, a bash command allowlist, and step tracking. |
+| `tools.ts` | Interactive `/tools` command to turn tools on or off with session persistence. |
+| `handoff.ts` | Transfers context to a new focused session with `/handoff <goal>`. |
+| `qna.ts` | Extracts questions from the last response into the editor using `ctx.ui.setEditorText()`. |
+| `status-line.ts` | Shows turn progress in the footer using `ctx.ui.setStatus()` with themed colors. |
+| `github-issue-autocomplete.ts` | Adds `#1234` issue completions by stacking an autocomplete provider preloaded from `gh issue list`. |
+| `widget-placement.ts` | Places widgets above and below the editor using `ctx.ui.setWidget()`. |
+| `hidden-thinking-label.ts` | Customizes the collapsed thinking label using `ctx.ui.setHiddenThinkingLabel()`. |
+| `working-indicator.ts` | Customizes the working indicator from prompt startup through active turns using `ctx.ui.setWorkingIndicator()`. |
+| `working-message-test.ts` | Verifies custom working messages and indicators persist across turns. |
+| `model-status.ts` | Shows model changes in the status bar using the `model_select` event. |
+| `snake.ts` | Interactive Snake game with custom UI, keyboard handling, and session persistence. |
+| `space-invaders.ts` | Space Invaders game (`/invaders`) using Kitty keyboard press/release events. |
+| `tic-tac-toe.ts` | Tic-tac-toe against the agent with `executionMode: "sequential"` tools to avoid cursor races. |
+| `send-user-message.ts` | Demonstrates `atomic.sendUserMessage()` for sending user messages from extensions. |
+| `timed-confirm.ts` | Uses `AbortSignal` to auto-dismiss `ctx.ui.confirm()` and `ctx.ui.select()` dialogs. |
+| `rpc-demo.ts` | Exercises all RPC-supported extension UI methods; pair with [`examples/rpc-extension-ui.ts`](../rpc-extension-ui.ts). |
+| `modal-editor.ts` | Custom Vim-style modal editor using `ctx.ui.setEditorComponent()`. |
+| `border-status-editor.ts` | Custom editor that displays status metadata in the editor border. |
+| `rainbow-editor.ts` | Animated rainbow text effect using a custom editor. |
+| `notify.ts` | Sends desktop notifications using OSC 777 when the agent finishes (Ghostty, iTerm2, WezTerm). |
+| `titlebar-spinner.ts` | Animates a Braille spinner in the terminal title while the agent works. |
+| `summarize.ts` | Summarizes the conversation and displays it in a transient UI. |
+| `custom-footer.ts` | Custom footer with Git branch and token stats using `ctx.ui.setFooter()`. |
+| `custom-header.ts` | Custom header using `ctx.ui.setHeader()`. |
+| `overlay-test.ts` | Tests overlay compositing with inline text inputs and edge cases. |
+| `overlay-qa-tests.ts` | Comprehensive overlay QA suite covering anchors, margins, stacking, overflow, and animation. |
+| `doom-overlay/` | Plays DOOM in an overlay at 35 FPS to demonstrate real-time rendering. |
+| `shutdown-command.ts` | Adds a `/quit` command demonstrating `ctx.shutdown()`. |
+| `reload-runtime.ts` | Adds `/reload-runtime` and a `reload_runtime` tool showing safe runtime reload. |
+| `interactive-shell.ts` | Runs interactive commands (`vim`, `htop`) with full terminal access using the `user_bash` hook. |
+| `inline-bash.ts` | Expands `!{command}` patterns in prompts with an `input` event handler. |
+| `input-transform.ts` | Intercepts and rewrites prompts or handles instant local commands using the `input` event. |
+| `input-transform-streaming.ts` | Skips expensive input preprocessing for mid-stream steering by checking `streamingBehavior`. |
 
-### System Prompt & Compaction
+### Git integration
+
+The following examples automate Git checkpoints, commits, and branch merges:
 
 | Extension | Description |
-|-----------|-------------|
-| `pirate.ts` | Demonstrates `systemPromptAppend` to dynamically modify system prompt |
-| `claude-rules.ts` | Scans `.claude/rules/` folder and lists rules in system prompt |
-| `custom-compaction.ts` | Custom compaction policy that replaces the context with its own text, without a model call |
-| `trigger-compact.ts` | Triggers compaction when context usage exceeds 100k tokens and adds a `/trigger-compact [instructions]` command |
+| --- | --- |
+| `git-checkpoint.ts` | Creates Git stash checkpoints at each turn for code restoration on fork. |
+| `auto-commit-on-exit.ts` | Auto-commits on exit using the last assistant message as the commit message. |
+| `git-merge-and-resolve.ts` | Fetches and merges upstream after each turn and prompts the agent to resolve any conflicts. |
 
-### System Integration
+### System prompt and compaction
+
+The following examples inspect or modify the system prompt and customize compaction:
 
 | Extension | Description |
-|-----------|-------------|
-| `mac-system-theme.ts` | Syncs Atomic theme with macOS dark/light mode |
+| --- | --- |
+| `pirate.ts` | Demonstrates modifying the system prompt dynamically on `before_agent_start`. |
+| `claude-rules.ts` | Scans `.claude/rules/` and injects matching rules into the system prompt. |
+| `prompt-customizer.ts` | Adapts system-prompt guidance to active tools and skills using `systemPromptOptions`. |
+| `system-prompt-header.ts` | Displays the effective system prompt length in the status bar using `ctx.getSystemPrompt()`. |
+| `custom-compaction.ts` | Replaces context with custom text during compaction without a model call. |
+| `trigger-compact.ts` | Triggers compaction above 100k tokens and adds `/trigger-compact [instructions]`. |
+
+### System integration
+
+The following example integrates with host OS preferences:
+
+| Extension | Description |
+| --- | --- |
+| `mac-system-theme.ts` | Syncs the Atomic theme with macOS dark and light mode. |
 
 ### Resources
 
-| Extension | Description |
-|-----------|-------------|
-| `dynamic-resources/` | Loads skills, prompts, and themes using `resources_discover` |
-
-### Messages & Communication
+The following example registers skills, prompts, and themes dynamically:
 
 | Extension | Description |
-|-----------|-------------|
-| `message-renderer.ts` | Custom message rendering with colors and expandable details via `registerMessageRenderer` |
-| `debug-provider.ts` | Toggle raw provider stream capture with `/debug-provider` and inspect each assistant message in a TUI-only session entry |
-| `event-bus.ts` | Inter-extension communication via `atomic.events` |
+| --- | --- |
+| `dynamic-resources/` | Loads skills, prompts, and themes using the `resources_discover` event. |
 
-### Session Metadata
+### Messages and communication
 
-| Extension | Description |
-|-----------|-------------|
-| `session-name.ts` | Name sessions for the session selector via `setSessionName` |
-| `bookmark.ts` | Bookmark entries with labels for `/tree` navigation via `setLabel` |
-
-### Custom Providers
+The following examples customize message rendering, inspect provider payloads, or pass events between extensions:
 
 | Extension | Description |
-|-----------|-------------|
-| `custom-provider-anthropic/` | Custom Anthropic provider with OAuth support and custom streaming implementation |
-| `custom-provider-gitlab-duo/` | GitLab Duo provider using `@bastani/atomic-ai`'s built-in Anthropic/OpenAI streaming via proxy |
+| --- | --- |
+| `message-renderer.ts` | Custom message rendering with colors and expandable details using `registerMessageRenderer()`. |
+| `debug-provider.ts` | Turns raw provider stream capture on or off with `/debug-provider` and records a TUI-only entry. |
+| `provider-payload.ts` | Logs or transforms outgoing provider request bodies in a `before_provider_request` handler. |
+| `event-bus.ts` | Inter-extension communication using `atomic.events`. |
 
-### External Dependencies
+### Session metadata
+
+The following examples tag and name sessions programmatically:
 
 | Extension | Description |
-|-----------|-------------|
-| `with-deps/` | Extension with its own package.json and dependencies (demonstrates jiti module resolution) |
-| `file-trigger.ts` | Watches a trigger file and injects contents into conversation |
+| --- | --- |
+| `session-name.ts` | Names sessions for the session picker using `setSessionName()`. |
+| `bookmark.ts` | Bookmarks entries with labels for `/tree` navigation using `setLabel()`. |
 
-## Writing Extensions
+### Custom providers
 
-See [docs/extensions.md](../../docs/extensions.md) for full documentation. The factory parameter can have any name; older extensions and examples call it `pi`.
+The following examples register custom providers or provider account aliases:
+
+| Extension | Description |
+| --- | --- |
+| `custom-provider-anthropic/` | Custom Anthropic provider with OAuth support and custom streaming. |
+| `custom-provider-gitlab-duo/` | GitLab Duo provider using `@bastani/atomic-ai` Anthropic/OpenAI streaming through a proxy. |
+| `provider-accounts.ts` | Registers multiple account aliases for a built-in provider using `registerProviderAlias()`. |
+
+### External dependencies
+
+The following examples show third-party package resolution and external triggers:
+
+| Extension | Description |
+| --- | --- |
+| `with-deps/` | Extension with its own `package.json` and dependencies demonstrating `jiti` module resolution. |
+| `file-trigger.ts` | Watches a trigger file and injects its contents into the conversation. |
+
+## Write an extension
+
+For the full authoring guide and event reference, see [Extensions](../../docs/extensions.md). You can give the factory parameter any name; older extensions and examples call it `pi`.
+
+The following example subscribes to `tool_call`, registers a custom `greet` tool, and adds a `/hello` slash command:
 
 ```typescript
 import type { ExtensionAPI } from "@bastani/atomic";
@@ -149,12 +188,12 @@ export default function (atomic: ExtensionAPI) {
   // Subscribe to lifecycle events
   atomic.on("tool_call", async (event, ctx) => {
     if (event.toolName === "bash" && event.input.command?.includes("rm -rf")) {
-      const ok = await ctx.ui.confirm("Dangerous!", "Allow rm -rf?");
+      const ok = await ctx.ui.confirm("Dangerous command", "Allow rm -rf?");
       if (!ok) return { block: true, reason: "Blocked by user" };
     }
   });
 
-  // Register custom tools
+  // Register a custom tool
   atomic.registerTool({
     name: "greet",
     label: "Greeting",
@@ -162,7 +201,7 @@ export default function (atomic: ExtensionAPI) {
     parameters: Type.Object({
       name: Type.String({ description: "Name to greet" }),
     }),
-    async execute(toolCallId, params, signal, onUpdate, ctx) {
+    async execute(_toolCallId, params) {
       return {
         content: [{ type: "text", text: `Hello, ${params.name}!` }],
         details: {},
@@ -170,46 +209,48 @@ export default function (atomic: ExtensionAPI) {
     },
   });
 
-  // Register commands
+  // Register a slash command
   atomic.registerCommand("hello", {
     description: "Say hello",
-    handler: async (args, ctx) => {
+    handler: async (_args, ctx) => {
       ctx.ui.notify("Hello!", "info");
     },
   });
 }
 ```
 
-## Key Patterns
+## Key patterns
 
-**Use StringEnum for string parameters** (required for Google API compatibility):
-Atomic's export preserves Pi's Google-compatible schema while keeping it composable with Atomic's direct TypeBox version.
+Follow these two patterns so your extensions stay compatible across providers and session branching:
 
-```typescript
-import { StringEnum } from "@bastani/atomic";
+- **Use `StringEnum` for string enum parameters (required for Google API compatibility):** Atomic's export keeps schemas compatible with Google models while composing cleanly with TypeBox:
 
-// Good
-action: StringEnum(["list", "add"] as const)
+  ```typescript
+  import { StringEnum } from "@bastani/atomic";
 
-// Bad - doesn't work with Google
-action: Type.Union([Type.Literal("list"), Type.Literal("add")])
-```
+  // Recommended
+  action: StringEnum(["list", "add"] as const)
 
-**State persistence via details:**
-```typescript
-// Store state in tool result details for proper forking support
-return {
-  content: [{ type: "text", text: "Done" }],
-  details: { todos: [...todos], nextId },  // Persisted in session
-};
+  // Avoid — unsupported by Google's schema validator
+  action: Type.Union([Type.Literal("list"), Type.Literal("add")])
+  ```
 
-// Reconstruct on session events
-atomic.on("session_start", async (_event, ctx) => {
-  for (const entry of ctx.sessionManager.getBranch()) {
-    if (entry.type === "message" && entry.message.toolName === "my_tool") {
-      const details = entry.message.details;
-      // Reconstruct state from details
+- **Persist state in tool result `details` for clean `/tree` and `/fork` support:** Store state snapshots on tool results and reconstruct state from `ctx.sessionManager.getBranch()` on `session_start`:
+
+  ```typescript
+  // Save state in tool result details
+  return {
+    content: [{ type: "text", text: "Done" }],
+    details: { todos: [...todos], nextId },
+  };
+
+  // Reconstruct state when a session loads or branches
+  atomic.on("session_start", async (_event, ctx) => {
+    for (const entry of ctx.sessionManager.getBranch()) {
+      if (entry.type === "message" && entry.message.toolName === "my_tool") {
+        const details = entry.message.details;
+        // Restore state from details
+      }
     }
-  }
-});
-```
+  });
+  ```

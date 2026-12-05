@@ -17,19 +17,23 @@
 
 ---
 
-`@bastani/atomic-tui` is the terminal UI framework behind Atomic's interactive mode. It provides main-screen and alternate-screen renderers, differential rendering with synchronized output, reusable components, overlays, keyboard and mouse input, and inline image support.
+`@bastani/atomic-tui` is the terminal UI framework behind Atomic's interactive mode. Use it to build flicker-free interactive CLIs with main-screen and alternate-screen renderers, differential rendering with synchronized output, reusable components, overlays, keyboard and mouse input, and inline image support.
 
-[Atomic](https://github.com/bastani-inc/atomic) runs on this package and publishes it with every release at the same version.
+[Atomic](https://github.com/bastani-inc/atomic) runs on this package and publishes it with every release at the same version. It requires Node.js 24.20.0 or later and an interactive TTY terminal.
 
 ## Install
+
+Install the package with npm:
 
 ```bash
 npm install @bastani/atomic-tui
 ```
 
-Inside an Atomic extension, you can import it without installing it because the running Atomic process provides it. See [Libraries](https://docs.bastani.ai/libraries).
+Inside an Atomic extension, you can import it without installing it because the running Atomic process provides it. See [Standalone libraries](https://docs.bastani.ai/libraries).
 
 ## Quick start
+
+The following example creates a main-screen TUI with a greeting, an interactive text editor that echoes submitted lines, and a `Ctrl+C` exit handler:
 
 ```typescript
 import {
@@ -65,10 +69,10 @@ editor.onSubmit = (text) => {
 };
 tui.addChild(editor);
 
-// Focus the editor so it receives keyboard input
+// Focus the editor so it receives keyboard input.
 tui.setFocus(editor);
 
-// In raw mode Ctrl+C does not send SIGINT, so intercept it here to exit
+// In raw mode Ctrl+C does not send SIGINT, so intercept it here to exit.
 tui.addInputListener((data) => {
 	if (matchesKey(data, Key.ctrl("c"))) {
 		tui.stop();
@@ -79,9 +83,11 @@ tui.addInputListener((data) => {
 tui.start();
 ```
 
+Run the script in a terminal, type a message, and press **Enter** to see it appended above the editor. Press `Ctrl+C` to exit cleanly.
+
 ## Documentation
 
-The full guide and API reference are in Atomic's docs: **[@bastani/atomic-tui](https://docs.bastani.ai/libraries/tui)**.
+For built-in components, overlays, key handling, and the full API reference, see [@bastani/atomic-tui](https://docs.bastani.ai/libraries/tui).
 
 ## License
 
