@@ -1080,6 +1080,8 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 				["compactEncoding unknown", { compactEncoding: "gzip" }],
 				["imageBytes negative", { imageBytes: -1 }],
 				["compactRawBytes fractional", { compactRawBytes: 0.5 }],
+				["imageBytes over 1 TiB", { imageBytes: 2 ** 40 + 4096 }],
+				["compactRawBytes larger than any .bdiff of the image", { compactRawBytes: prepared.base.imageBytes * 2 }],
 				["baseId of another image", { baseId: computeBaseId(prepared.base.imageFormat, "e".repeat(64)) }],
 			];
 			const recordKey = `bases/${prepared.base.baseId}.json`;

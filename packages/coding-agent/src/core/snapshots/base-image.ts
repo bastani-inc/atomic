@@ -52,6 +52,14 @@ const STORE_SCOPE_DIR = /^[0-9a-f]{16}$/u;
 const STAMP_FILE = /^([0-9a-f]{64})\.stamp\.json$/u;
 const IMAGE_FORMATS: readonly string[] = ["xfs-raw", "vhdx-ntfs", "apfs-sparseimage"];
 const BLOB_ENCODINGS: readonly string[] = ["bdiff", "bdiff+zstd"];
+/** Largest prepared base image accepted: 1 TiB. */
+export const MAX_BASE_IMAGE_BYTES = 2 ** 40;
+
+/** Largest no-base `.bdiff` of an `imageBytes` image: its header and range table, plus every data block. */
+function maxCompactRawBytes(imageBytes: number): number {
+	const alignUp4096 = (n: number) => Math.ceil(n / 4096) * 4096;
+	return alignUp4096(32 + 16 * Math.ceil(imageBytes / 4096)) + alignUp4096(imageBytes);
+}
 
 /** The fields of a prepared base that become storage keys, cache paths or sizes. */
 type BaseImageFields = Pick<
@@ -103,6 +111,10 @@ export function invalidBaseRefField(base: BaseImageFields): string | undefined {
 	for (const field of ["imageBytes", "compactBytes", "compactRawBytes"] as const) {
 		const value: unknown = base[field];
 		if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return `${field} is not a byte count`;
+	}
+	if (base.imageBytes > MAX_BASE_IMAGE_BYTES) return "imageBytes is larger than 1 TiB";
+	if (base.compactRawBytes > maxCompactRawBytes(base.imageBytes)) {
+		return "compactRawBytes is larger than any .bdiff of the image can be";
 	}
 	if (base.baseId !== computeBaseId(base.imageFormat, base.rawSha256)) {
 		return "baseId does not match its imageFormat and rawSha256";
@@ -782,6 +794,13 @@ export async function buildAndUploadSnapshotBase(
 
 		await fdatasyncFile(imagePath);
 		const rawHash = await sha256FileStreaming(imagePath, options.signal);
+		if (rawHash.size > MAX_BASE_IMAGE_BYTES) {
+			throw new SnapshotError({
+				code: "image-too-large",
+				message: `The base image is ${rawHash.size} bytes; prepared bases can be at most 1 TiB (${MAX_BASE_IMAGE_BYTES} bytes).`,
+				retryable: false,
+			});
+		}
 		const baseId = computeBaseId(format, rawHash.sha256);
 		const image = { path: imagePath, rawSha256: rawHash.sha256, imageBytes: rawHash.size, format };
 		const reuse = (existing: BlockdiffImageBaseRef) =>
