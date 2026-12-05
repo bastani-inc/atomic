@@ -29,6 +29,8 @@ import { type AmbientTokenFailure, AmbientTokenSource, transientTokenFailure } f
 import { HostCredentialManager } from "./credentials.js";
 import {
 	describeSnapshotStorageOperation,
+	knownRejectionCode,
+	refusalCause,
 	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
 	SnapshotStoreError,
 	snapshotEndpointOrigin,
@@ -341,6 +343,8 @@ function isExpiredAuthS3Error(error: unknown, credManager?: HostCredentialManage
 
 /** True only when the server says it does not support a checksum header; any other answer keeps checksums on. */
 function isChecksumUnsupportedError(error: unknown): boolean {
+	const fact = (error as { checksumUnsupported?: unknown } | undefined)?.checksumUnsupported;
+	if (typeof fact === "boolean") return fact;
 	const err = error as S3HttpError | undefined;
 	const status = err?.statusCode;
 	const code = (err?.errorCode ?? "").toLowerCase();
@@ -1118,20 +1122,34 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				retryAfter,
 			);
 		}
+		if (status === 408 || code === "RequestTimeout") {
+			return new SnapshotStoreError({
+				code: "unreachable",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: status,
+				summary: `S3 timed out waiting for the request body while ${describeSnapshotStorageOperation(operation)} ${targetDesc}`,
+				hint: "Atomic retries the request automatically; check the network if this repeats.",
+				retryable: true,
+				cause: error,
+			});
+		}
 		if (status === 501 || (status !== undefined && status >= 400 && status < 500)) {
+			const shownCode = knownRejectionCode(code);
 			return new SnapshotStoreError({
 				code: "request-rejected",
 				storageUrl: this.url,
 				key,
 				operation,
 				statusCode: status,
-				summary: `S3 rejected ${operation} on ${targetDesc} with HTTP ${status} ${code || "error"}: ${rawMsg}`,
+				summary: `S3 refused the request with HTTP ${status}${shownCode === undefined ? "" : ` ${shownCode}`} while ${describeSnapshotStorageOperation(operation)} ${targetDesc}`,
 				hint:
 					status === 501
 						? "The service or S3-compatible server does not implement this request; retrying won't help."
 						: "Retrying the same request won't help. Check the storage URL and settings, or report this answer if they are correct.",
 				retryable: false,
-				cause: error,
+				cause: refusalCause("S3", status, code, { checksumUnsupported: isChecksumUnsupportedError(error) }),
 			});
 		}
 		if (status !== undefined && status >= 500) {

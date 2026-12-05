@@ -35,6 +35,8 @@ import { type AmbientTokenFailure, AmbientTokenSource, transientTokenFailure } f
 import { HostCredentialManager } from "./credentials.js";
 import {
 	describeSnapshotStorageOperation,
+	knownRejectionCode,
+	refusalCause,
 	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
 	SnapshotConfigError,
 	SnapshotStoreError,
@@ -316,6 +318,7 @@ function isExpiredAuthAzureError(error: unknown, credManager?: HostCredentialMan
 	const status = err?.statusCode;
 	if (status !== 401 && status !== 403) return false;
 	if (status === 401) return true;
+	if (isInvalidSasAzureError(error)) return false;
 	if (isExplicitlyExpiredAzureError(error)) return true;
 	if (credManager?.isCurrentlyExpired()) return true;
 	if (credManager?.isKnownUnexpired()) return false;
@@ -762,10 +765,10 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: status,
-				summary: `Azure rejected the host-supplied SAS as invalid on ${targetDesc} (${code}: ${rawMsg.split(".")[0]})`,
+				summary: `Azure rejected the host-supplied SAS as invalid while ${describeSnapshotStorageOperation(operation)} ${targetDesc}`,
 				hint: "The SAS signature or fields are wrong, so refreshing the same SAS won't help; mint a new SAS for this prefix.",
 				retryable: false,
-				cause: error,
+				cause: refusalCause("Azure Blob Storage", status, code),
 			});
 		}
 		const hostExpired = this.hostCredentials !== undefined && isExpiredAuthAzureError(error, this.hostCredentials);
@@ -903,20 +906,34 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				retryAfter,
 			);
 		}
+		if (status === 408) {
+			return new SnapshotStoreError({
+				code: "unreachable",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: status,
+				summary: `Azure Blob Storage timed out waiting for the request while ${describeSnapshotStorageOperation(operation)} ${targetDesc}`,
+				hint: "Atomic retries the request automatically; check the network if this repeats.",
+				retryable: true,
+				cause: error,
+			});
+		}
 		if (status === 501 || (status !== undefined && status >= 400 && status < 500)) {
+			const shownCode = knownRejectionCode(code);
 			return new SnapshotStoreError({
 				code: "request-rejected",
 				storageUrl: this.url,
 				key,
 				operation,
 				statusCode: status,
-				summary: `Azure Blob Storage rejected ${operation} on ${targetDesc} with HTTP ${status} ${code || "error"}: ${rawMsg}`,
+				summary: `Azure Blob Storage refused the request with HTTP ${status}${shownCode === undefined ? "" : ` ${shownCode}`} while ${describeSnapshotStorageOperation(operation)} ${targetDesc}`,
 				hint:
 					status === 501
 						? "The service does not implement this request; retrying won't help."
 						: "Retrying the same request won't help. Check the storage URL and settings, or report this answer if they are correct.",
 				retryable: false,
-				cause: error,
+				cause: refusalCause("Azure Blob Storage", status, code),
 			});
 		}
 		if (status !== undefined && status >= 500) {

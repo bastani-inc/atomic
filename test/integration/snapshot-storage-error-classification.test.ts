@@ -138,6 +138,47 @@ describe("snapshot storage error classification", () => {
 			await assert.rejects(() => store.getHead("chain-a"), isStoreError("storage-not-found", false));
 			await store.close();
 		});
+		it("retries an S3 RequestTimeout answer instead of reporting it as refused", async () => {
+			const srv = await startHttpServer(async (req, res) => {
+				await drain(req);
+				res.writeHead(400, { "content-type": "application/xml" });
+				res.end(
+					"<Error><Code>RequestTimeout</Code><Message>Your socket connection was not read from.</Message></Error>",
+				);
+			});
+			closers.push(srv.close);
+			const store = await openS3(srv.url);
+			await assert.rejects(() => store.get("manifests/a.json"), isStoreError("unreachable", true));
+			assert.equal(srv.requests.length, 3, "the first attempt and two retries");
+			await store.close();
+		});
+
+		it("keeps the service's own text out of a refusal and its cause", async () => {
+			const canary = "CANARYsecretText";
+			for (const code of ["InvalidRequest", "CanaryCode"]) {
+				const srv = await startHttpServer(async (req, res) => {
+					await drain(req);
+					res.writeHead(400, { "content-type": "application/xml" });
+					res.end(`<Error><Code>${code}</Code><Message>${canary}</Message></Error>`);
+				});
+				closers.push(srv.close);
+				const store = await openS3(srv.url);
+				await assert.rejects(
+					() => store.get("manifests/a.json"),
+					(err: unknown) => {
+						const text = `${String(err)} ${String((err as { cause?: unknown }).cause)}`;
+						return (
+							isStoreError("request-rejected", false)(err) &&
+							!text.includes(canary) &&
+							!text.includes("CanaryCode") &&
+							(code !== "InvalidRequest" || text.includes("InvalidRequest"))
+						);
+					},
+				);
+				await store.close();
+			}
+		});
+
 		it("names the endpoint it couldn't reach and where it came from, in plain words", async () => {
 			const srv = await startHttpServer(() => undefined);
 			const closedUrl = srv.url;
@@ -241,6 +282,31 @@ describe("snapshot storage error classification", () => {
 				(err: unknown) => err instanceof SnapshotStoreError && err.code === "credentials-expired",
 			);
 			await expiredStore.close();
+		});
+
+		it("keeps Azure's own text out of an invalid-SAS error and its cause", async () => {
+			const canary = "CANARYsasDetail";
+			const srv = await startHttpServer(answer(403, "AuthenticationFailed", `Signature did not match. ${canary}`));
+			closers.push(srv.close);
+			const store = await openAzure(srv.url);
+			await assert.rejects(
+				() => store.get("manifests/a.json"),
+				(err: unknown) =>
+					isStoreError("credentials-invalid", false)(err) &&
+					!`${String(err)} ${String((err as { cause?: unknown }).cause)}`.includes(canary),
+			);
+			await store.close();
+		});
+
+		it("sends a malformed SAS only once, even when Azure's answer mentions the signed expiry", async () => {
+			const srv = await startHttpServer(
+				answer(403, "AuthenticationFailed", "Signature fields not well formed: the signed expiry time is missing."),
+			);
+			closers.push(srv.close);
+			const store = await openAzure(srv.url);
+			await assert.rejects(() => store.get("manifests/a.json"), isStoreError("credentials-invalid", false));
+			assert.equal(srv.requests.length, 1);
+			await store.close();
 		});
 
 		it("refuses a SAS without a signature before sending any request", async () => {

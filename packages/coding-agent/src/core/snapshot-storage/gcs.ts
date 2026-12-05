@@ -31,6 +31,7 @@ import { AmbientTokenSource, transientTokenFailure } from "./ambient-token.js";
 import { HostCredentialManager } from "./credentials.js";
 import {
 	describeSnapshotStorageOperation,
+	refusalCause,
 	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
 	SnapshotStoreError,
 	snapshotEndpointOrigin,
@@ -610,6 +611,19 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				retryAfter,
 			);
 		}
+		if (status === 408) {
+			return new SnapshotStoreError({
+				code: "unreachable",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: status,
+				summary: `GCS timed out waiting for the request while ${describeSnapshotStorageOperation(operation)} ${targetDesc}`,
+				hint: "Atomic retries the request automatically; check the network if this repeats.",
+				retryable: true,
+				cause: error,
+			});
+		}
 		if (status === 501 || (status !== undefined && status >= 400 && status < 500)) {
 			return new SnapshotStoreError({
 				code: "request-rejected",
@@ -617,13 +631,13 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: status,
-				summary: `GCS rejected ${operation} on ${targetDesc} with HTTP ${status}: ${rawMsg}`,
+				summary: `GCS refused the request with HTTP ${status} while ${describeSnapshotStorageOperation(operation)} ${targetDesc}`,
 				hint:
 					status === 501
 						? "The service or emulator does not implement this request; retrying won't help."
 						: "Retrying the same request won't help. Check the storage URL and settings, or report this answer if they are correct.",
 				retryable: false,
-				cause: error,
+				cause: refusalCause("GCS", status, undefined),
 			});
 		}
 		if (status !== undefined && status >= 500) {

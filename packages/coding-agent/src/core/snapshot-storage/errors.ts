@@ -39,6 +39,63 @@ const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = {
 	publishSnapshot: "saving a snapshot",
 };
 
+/**
+ * Service error codes that name why a request was refused. Only these appear in a `request-rejected` message; any
+ * other code a service sends stays out of it.
+ */
+const KNOWN_REJECTION_CODES: ReadonlySet<string> = new Set([
+	"AuthorizationPermissionMismatch",
+	"BadRequest",
+	"EntityTooLarge",
+	"EntityTooSmall",
+	"FeatureVersionMismatch",
+	"InvalidArgument",
+	"InvalidBlobTier",
+	"InvalidBucketName",
+	"InvalidHeaderValue",
+	"InvalidInput",
+	"InvalidObjectState",
+	"InvalidPart",
+	"InvalidPartOrder",
+	"InvalidQueryParameterValue",
+	"InvalidRange",
+	"InvalidRequest",
+	"InvalidResourceName",
+	"InvalidUri",
+	"KeyTooLongError",
+	"MalformedXML",
+	"MethodNotAllowed",
+	"MissingContentLength",
+	"MissingRequiredHeader",
+	"NotImplemented",
+	"OutOfRangeInput",
+	"UnsupportedHeader",
+	"UnsupportedHttpVerb",
+	"UnsupportedQueryParameter",
+]);
+
+/** The service error code to show in a refusal message, or undefined when it isn't a known one. */
+export function knownRejectionCode(code: string | undefined): string | undefined {
+	return code !== undefined && KNOWN_REJECTION_CODES.has(code) ? code : undefined;
+}
+
+/**
+ * The cause attached to a refusal: the HTTP status and a known service code, without the service's own message.
+ * `facts` carries conclusions drawn from the full answer for callers inside the library.
+ */
+export function refusalCause(
+	service: string,
+	statusCode: number | undefined,
+	errorCode: string | undefined,
+	facts: Readonly<Record<string, boolean>> = {},
+): Error {
+	const shownCode = knownRejectionCode(errorCode);
+	return Object.assign(
+		new Error(`${service} answered HTTP ${statusCode ?? "error"}${shownCode === undefined ? "" : ` ${shownCode}`}`),
+		{ statusCode, errorCode: shownCode, ...facts },
+	);
+}
+
 /** Describes a storage operation in plain words for messages, for example "writing the test object". */
 export function describeSnapshotStorageOperation(operation: string): string {
 	return OPERATION_DESCRIPTIONS[operation] ?? "accessing storage";
