@@ -25,7 +25,10 @@ import {
 	saveSnapshot,
 } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
-import { windowsCreateImageScript } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
+import {
+	windowsCreateImageScript,
+	windowsUnmountImageScript,
+} from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	createDefaultMountController,
 	platformImageFormat,
@@ -213,8 +216,7 @@ describe("worktree images on macOS", () => {
 describe("worktree images on Windows", () => {
 	const powershell = findPowerShell();
 
-	test.skipIf(powershell === undefined)("the PowerShell that creates a worktree image parses", () => {
-		const script = windowsCreateImageScript("C:\\Users\\O'Brien\\atomic images\\wt-1.vhdx", 20 * 1024 ** 3);
+	const parseErrors = (script: string): string => {
 		const res = spawnSync(
 			powershell!,
 			[
@@ -226,9 +228,44 @@ describe("worktree images on Windows", () => {
 			{ encoding: "utf8", env: { ...process.env, ATOMIC_TEST_SCRIPT: script } },
 		);
 		assert.equal(res.status, 0, res.stderr);
-		assert.equal(res.stdout.trim(), "");
-		assert.match(script, /maximum=20480 type=expandable/u);
+		return res.stdout.trim();
+	};
+
+	test.skipIf(powershell === undefined)("the PowerShell that creates and detaches a worktree image parses", () => {
+		const imagePath = "C:\\Users\\O'Brien\\atomic images\\wt-1.vhdx";
+		const createScript = windowsCreateImageScript(imagePath, 20 * 1024 ** 3);
+
+		assert.equal(parseErrors(createScript), "");
+		assert.equal(parseErrors(windowsUnmountImageScript(imagePath, "C:\\Users\\O'Brien\\wt")), "");
+		assert.match(createScript, /maximum=20480 type=expandable/u);
 	});
+
+	test.skipIf(powershell === undefined)(
+		"detaching an image that doesn't exist yet succeeds, as a restore on a fresh machine does",
+		() => {
+			const root = makeTempDir("atomic-windows-fresh-");
+			const script = windowsUnmountImageScript(join(root, "never-created.vhdx"), join(root, "wt"));
+
+			const res = spawnSync(powershell!, ["-NoProfile", "-NonInteractive", "-Command", `${script}; exit 0`], {
+				encoding: "utf8",
+			});
+
+			assert.equal(res.status, 0, `${res.stdout}${res.stderr}`);
+		},
+	);
+
+	test.skipIf(process.platform !== "win32")(
+		"the Windows mount controller detaches an image that doesn't exist yet without an error",
+		async () => {
+			const root = makeTempDir("atomic-windows-fresh-");
+
+			await createDefaultMountController("win32").unmount({
+				imagePath: join(root, "never-created.vhdx"),
+				mountPoint: join(root, "wt"),
+				format: "vhdx-ntfs",
+			});
+		},
+	);
 
 	test.skipIf(!isElevatedWindows())(
 		"a base from a repository checks out into the NTFS volume root, saves and restores",
