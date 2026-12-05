@@ -666,6 +666,13 @@ export async function loadImageManifestV3(
 		) {
 			failCorrupt("forkedFrom must name a valid source chain, generation, and snapshotId");
 		}
+		if (
+			manifest.generation !== 1 ||
+			(manifest.history !== undefined && (!Array.isArray(manifest.history) || manifest.history.length > 0)) ||
+			manifest.rolledBackFromGeneration !== undefined
+		) {
+			failCorrupt("forkedFrom is only allowed on generation 1 of a forked chain, with no history and no rollback");
+		}
 	}
 	if (manifest.history !== undefined) {
 		if (!Array.isArray(manifest.history)) {
