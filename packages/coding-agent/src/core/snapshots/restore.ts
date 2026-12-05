@@ -397,17 +397,8 @@ async function restoreSnapshotAttempt(
 			};
 		}
 
-		// Enforce configured imageSizeBytes and maxDiffBytes BEFORE downloading chunks or allocating staging space.
-		if (
-			manifestToApply.imageBytes > config.imageSizeBytes ||
-			manifestToApply.base.imageBytes > config.imageSizeBytes
-		) {
-			throw new SnapshotError({
-				code: "image-too-large",
-				message: `Snapshot "${manifestToApply.snapshotId}" declares a ${Math.max(manifestToApply.imageBytes, manifestToApply.base.imageBytes)}-byte image, exceeding snapshots.imageSizeBytes (${config.imageSizeBytes} bytes, ${config.imageSizeBytesSource}). Raise snapshots.imageSizeBytes to restore it.`,
-				retryable: false,
-			});
-		}
+		// Enforce configured maxDiffBytes BEFORE downloading chunks or allocating staging space. snapshots.imageSizeBytes
+		// sizes only images this machine creates, so a stored snapshot of any valid size wakes here.
 		if (
 			manifestToApply.diff.diffDataBytes > config.maxDiffBytes ||
 			manifestToApply.diff.storedBytes > config.maxDiffBytes
@@ -672,7 +663,6 @@ async function restoreSnapshotAttempt(
 			{ ...manifestToApply.base, imageFormat: manifestToApply.imageFormat },
 			{
 				baseCacheDir: config.baseCacheDir,
-				maxImageBytes: config.imageSizeBytes,
 				verifyBase: options.verifyBase,
 				onProgress: (p) => emitProgress(p),
 				signal: options.signal,
@@ -1351,16 +1341,6 @@ export async function forkSnapshot(options: ForkSnapshotOptions): Promise<ForkSn
 						{ chain: options.fromChain, generation: sourceRecord.generation },
 					);
 		assertHistoryRecordMatchesManifest(options.fromChain, sourceRecord, sourceManifest);
-		if (
-			sourceManifest.imageBytes > targetConfig.imageSizeBytes ||
-			sourceManifest.base.imageBytes > targetConfig.imageSizeBytes
-		) {
-			throw new SnapshotError({
-				code: "image-too-large",
-				message: `Source snapshot "${sourceManifest.snapshotId}" declares a ${Math.max(sourceManifest.imageBytes, sourceManifest.base.imageBytes)}-byte image, exceeding snapshots.imageSizeBytes (${targetConfig.imageSizeBytes} bytes, ${targetConfig.imageSizeBytesSource}).`,
-				retryable: false,
-			});
-		}
 
 		// 3. Copy missing objects (chunks, plus base when using single-prefix storage) into target prefix
 		//    with SHA-256 verification and publish through `publishSnapshot` (manifest last, post-manifest

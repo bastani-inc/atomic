@@ -324,7 +324,7 @@ The following table lists the most common `snapshots.*` settings (see [Settings]
 | `snapshots.storage` | None | Credential-free URL for snapshot objects (`az://`, `abfss://`, `https://...`, `s3://`, `gs://`, or `file://`). |
 | `snapshots.baseStorage` | None | Optional separate read-only storage URL for shared prepared repository bases. |
 | `snapshots.engine` | `"auto"` | Diff engine: `"auto"`, `"metadata-only"`, or `"content"`. |
-| `snapshots.imageSizeBytes` | `21474836480` (20 GiB) | Virtual size in bytes for newly created sparse disk images. |
+| `snapshots.imageSizeBytes` | `21474836480` (20 GiB) | Virtual size in bytes for newly created sparse disk images. Restore and fork don't check it. |
 | `snapshots.maxDiffBytes` | `4294967296` (4 GiB) | Maximum stored snapshot diff size in bytes before save refuses with `image-too-large`. |
 | `snapshots.chunkSizeBytes` | `8388608` (8 MiB) | 4 KiB-aligned logical bucket size for chunking `.bdiff` data across generations. |
 | `snapshots.compression` | `"zstd"` | Per-chunk compression (`"zstd"` level 1 or `"none"`). |

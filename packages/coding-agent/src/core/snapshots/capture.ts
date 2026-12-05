@@ -614,6 +614,11 @@ export function validateImageManifestV3(
 	) {
 		failCorrupt("base size fields must be bounded non-negative integers");
 	}
+	if (manifest.imageBytes !== manifest.base.imageBytes) {
+		failCorrupt(
+			`the image size (${manifest.imageBytes} bytes) differs from its base's (${manifest.base.imageBytes} bytes)`,
+		);
+	}
 	if (
 		typeof manifest.diff.chunkSizeBytes !== "number" ||
 		!Number.isSafeInteger(manifest.diff.chunkSizeBytes) ||
@@ -1027,7 +1032,6 @@ export async function ensureSnapshotBase(
 		}
 		const ensured = await ensureLocalBaseImage(store, base, {
 			baseCacheDir: config.baseCacheDir,
-			maxImageBytes: config.imageSizeBytes,
 			verifyBase: options.verifyBase,
 			onProgress: options.onProgress,
 			signal: options.signal,
@@ -1634,7 +1638,6 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			} else {
 				const ensured = await ensureLocalBaseImage(baseStore, baseRef, {
 					baseCacheDir: config.baseCacheDir,
-					maxImageBytes: config.imageSizeBytes,
 					signal: options.signal,
 				});
 				localBasePath = ensured.filePath;
@@ -1851,6 +1854,17 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		const fallbackReason = created.fallbackReason;
 		const rawBdiffSha256 = created.bdiffSha256 ?? (await sha256FileStreaming(rawBdiffPath, options.signal)).sha256;
 		const rawBdiffBytes = created.bdiffFileBytes;
+
+		if (created.targetSize !== baseRef.imageBytes) {
+			throw new SnapshotError({
+				code: "wrong-base",
+				message:
+					`Worktree image "${imagePath}" is ${created.targetSize} bytes, but its base "${baseRef.baseId}" is ${baseRef.imageBytes} bytes. ` +
+					"A snapshot stores an image as changes to its base, so the image must stay the size of its base, and this one can't be saved. " +
+					"Restore the chain to get an image of the right size, or start a new chain from a base of this size.",
+				retryable: false,
+			});
+		}
 
 		if (rawBdiffBytes > config.maxDiffBytes) {
 			throw new SnapshotError({
@@ -2135,13 +2149,6 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			...(keptHistory.length > 0 ? { history: keptHistory } : {}),
 			blobs: manifestBlobs,
 		};
-		if (created.targetSize > config.imageSizeBytes) {
-			throw new SnapshotError({
-				code: "image-too-large",
-				message: `Worktree image is ${created.targetSize} bytes, exceeding snapshots.imageSizeBytes (${config.imageSizeBytes} bytes, ${config.imageSizeBytesSource}). Raise snapshots.imageSizeBytes to save it.`,
-				retryable: false,
-			});
-		}
 		validateImageManifestV3(manifest, snapshotId);
 		const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
 		const expectedManifestSha256 = sha256Bytes(manifestBytes);
