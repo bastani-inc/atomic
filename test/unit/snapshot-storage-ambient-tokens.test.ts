@@ -373,6 +373,37 @@ describe("ambient cloud identity tokens", () => {
 		assert.equal(calls, 3);
 	});
 
+	it("a token storage already rejected is never sent again while it is the last one rejected", async () => {
+		respond = async (req, res) => {
+			res.writeHead(req.headers.authorization === "Bearer stale" ? 401 : 404);
+			res.end();
+		};
+		const issued = ["stale", "stale", "fresh"];
+		let calls = 0;
+		hooks.azureGetToken = async () => {
+			const token = issued[calls] ?? "unexpected";
+			calls++;
+			return { token, expiresOnTimestamp: Date.now() + 3_600_000 };
+		};
+		const store = await azureStore();
+
+		await assert.rejects(
+			() => store.head(KEY),
+			(error: unknown) => error instanceof SnapshotStoreError && error.statusCode === 401,
+		);
+		await assert.rejects(
+			() => store.head(KEY),
+			(error: unknown) =>
+				error instanceof SnapshotStoreError && error.code === "credentials-missing" && !error.retryable,
+		);
+		assert.equal(calls, 2);
+		assert.deepEqual(seenAuthorization, ["Bearer stale"]);
+
+		assert.equal(await store.head(KEY), undefined);
+		assert.equal(calls, 3);
+		assert.deepEqual(seenAuthorization, ["Bearer stale", "Bearer fresh"]);
+	});
+
 	it("a late 401 for an older token keeps the newer cached token", async () => {
 		vi.useFakeTimers({ toFake: ["Date"] });
 		const t0 = Date.now();

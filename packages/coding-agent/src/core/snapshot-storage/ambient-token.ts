@@ -13,7 +13,7 @@
  *   `unreachable` error instead of `credentials-missing`.
  */
 
-import { SnapshotStoreError } from "./errors.js";
+import { SNAPSHOT_CLOUD_STORAGE_DOCS_URL, SnapshotStoreError } from "./errors.js";
 import { createRequestAbortScope, isTransientNetworkError, sleepAbortable } from "./retry.js";
 
 /** How a failed token request is handled. */
@@ -118,12 +118,14 @@ export class AmbientTokenSource<T> {
 		if (token.expiresAtMs !== undefined && Date.now() >= token.expiresAtMs) {
 			throw this.expiredError(token.expiresAtMs);
 		}
+		if (this.rejected !== undefined && token.value === this.rejected) throw this.rejectedError();
 		return token.value;
 	}
 
 	/**
-	 * Forgets `token` after the service rejected it with HTTP 401, and never caches it again. A late
-	 * rejection of an older token leaves a newer cached token in place.
+	 * Forgets `token` after the service rejected it with HTTP 401. Until another token is rejected, a
+	 * request that gets this token back from the identity SDK fails instead of sending or caching it.
+	 * A late rejection of an older token leaves a newer cached token in place.
 	 */
 	invalidate(token: T): void {
 		this.rejected = token;
@@ -157,6 +159,7 @@ export class AmbientTokenSource<T> {
 					if (token.expiresAtMs !== undefined && Date.now() >= token.expiresAtMs) {
 						throw this.expiredError(token.expiresAtMs);
 					}
+					if (this.rejected !== undefined && token.value === this.rejected) throw this.rejectedError();
 					return token;
 				} catch (error) {
 					if (scope.timedOut()) throw this.timeoutError(error);
@@ -197,6 +200,17 @@ export class AmbientTokenSource<T> {
 			});
 		}
 		return error;
+	}
+
+	private rejectedError(): SnapshotStoreError {
+		const { cloud, storageUrl } = this.options;
+		return new SnapshotStoreError({
+			code: "credentials-missing",
+			storageUrl,
+			summary: `The ${cloud} identity returned the token that ${storageUrl} just rejected`,
+			hint: `Check that this machine's identity is allowed to use this storage, or sign in again. Atomic asks for a new token on the next attempt. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
+			retryable: false,
+		});
 	}
 
 	private expiredError(expiresAtMs: number): SnapshotStoreError {
