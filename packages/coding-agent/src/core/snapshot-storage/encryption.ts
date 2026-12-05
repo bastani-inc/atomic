@@ -232,6 +232,8 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 	readonly storageType: SnapshotStorageKind;
 	readonly url: string;
 	readonly usesHostCredential?: boolean;
+	/** Present only when the wrapped store has one, so probes fall back to put/get/delete otherwise. */
+	readonly writeProbe?: (payload: Uint8Array, signal?: AbortSignal) => Promise<void>;
 	private readonly inner: SnapshotObjectStore;
 	private readonly encryptionKey: Uint8Array;
 	private readonly verifiedMemo: SnapshotVerifiedMemo;
@@ -246,6 +248,8 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		this.usesHostCredential = inner.usesHostCredential;
 		this.encryptionKey = new Uint8Array(encryptionKey);
 		this.verifiedMemo = new SnapshotVerifiedMemo(`${inner.url}\0enc:${sha256Bytes(this.encryptionKey)}`, cacheDir);
+		const innerWriteProbe = inner.writeProbe?.bind(inner);
+		if (innerWriteProbe !== undefined) this.writeProbe = innerWriteProbe;
 	}
 
 	private encryptedToken(meta: {
@@ -536,20 +540,6 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		options: CompareAndSwapHeadOptions,
 	): Promise<CompareAndSwapHeadResult> {
 		return this.inner.compareAndSwapHead(chainId, nextHead, options);
-	}
-
-	writeProbe(payload: Uint8Array, signal?: AbortSignal): Promise<void> {
-		if (typeof this.inner.writeProbe === "function") {
-			return this.inner.writeProbe(payload, signal);
-		}
-		throw new SnapshotStoreError({
-			code: "unreachable",
-			storageUrl: this.url,
-			operation: "writeProbe",
-			summary: `Snapshot storage ${this.url} does not implement fixed-key writeProbe`,
-			hint: "Implement writeProbe() on custom SnapshotObjectStore providers.",
-			retryable: false,
-		});
 	}
 
 	close(): Promise<void> {

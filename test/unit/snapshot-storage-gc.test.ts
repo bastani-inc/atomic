@@ -11,6 +11,11 @@ import {
 	forgetManifest,
 	publishSnapshot,
 } from "../../packages/coding-agent/src/core/snapshot-storage/gc.js";
+import {
+	CachedSnapshotObjectStore,
+	EncryptedSnapshotObjectStore,
+	probeSnapshotStorage,
+} from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/local.js";
 import { sha256Bytes } from "../../packages/coding-agent/src/core/snapshot-storage/stream-utils.js";
 import {
@@ -1087,6 +1092,40 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 				err.message.includes('"manifests/snap-swapped.json", named by chain head "heads/chain-swapped.json"'),
 		);
 		assert.ok(await store.head(dataObjectKey(hash)));
+	});
+
+	it("probes a store without a fixed-key probe through the cache and encryption wrappers by writing a temporary object", async () => {
+		const local = new LocalSnapshotObjectStore(join(tempDir, "store"));
+		// A custom provider that implements everything except writeProbe.
+		const custom: SnapshotObjectStore = {
+			storageType: local.storageType,
+			url: local.url,
+			putIfAbsent: (k, s, o) => local.putIfAbsent(k, s, o),
+			head: (k, o) => local.head(k, o),
+			get: (k, o) => local.get(k, o),
+			getToFile: (k, d, o) => local.getToFile(k, d, o),
+			listPage: (p, o) => local.listPage(p, o),
+			list: (p, o) => local.list(p, o),
+			deleteMany: (k, o) => local.deleteMany(k, o),
+			touch: (k, o) => local.touch(k, o),
+			getHead: (c, o) => local.getHead(c, o),
+			compareAndSwapHead: (c, n, o) => local.compareAndSwapHead(c, n, o),
+			close: () => local.close(),
+		};
+		const wrappers = [
+			new CachedSnapshotObjectStore(custom, { cacheDir: join(tempDir, "cache") }),
+			new EncryptedSnapshotObjectStore(custom, new Uint8Array(32).fill(7)),
+		];
+		for (const wrapper of wrappers) {
+			assert.equal(wrapper.writeProbe, undefined);
+			const probe = await probeSnapshotStorage(wrapper);
+			assert.equal(probe.ok, true, probe.message);
+			assert.equal(probe.canWrite, true);
+		}
+		assert.equal(
+			typeof new CachedSnapshotObjectStore(local, { cacheDir: join(tempDir, "cache") }).writeProbe,
+			"function",
+		);
 	});
 
 	describe("stores that cannot refuse a delete after a re-stamp", () => {
