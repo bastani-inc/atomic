@@ -149,9 +149,16 @@ describe("upgrading from Atomic 0.10.31: a leftover snapshots.enabled never turn
 			announceSessionSnapshots(created.session);
 			const notices = events.filter((event) => event.type === "snapshot_restored");
 			assert.equal(notices.length, 1);
+			const notice = notices[0]?.type === "snapshot_restored" ? (notices[0].notice ?? "") : "";
 			assert.match(
-				notices[0]?.type === "snapshot_restored" ? (notices[0].notice ?? "") : "",
+				notice,
 				/^`snapshots\.enabled` is the switch of Atomic 0\.10's older snapshots and no longer turns snapshots on\./,
+			);
+			assert.ok(
+				notice.endsWith(
+					" This session's files were saved by an older Atomic (0.10) and can't be restored; the conversation is intact.",
+				),
+				notice,
 			);
 
 			const status = await created.session.snapshots.status();

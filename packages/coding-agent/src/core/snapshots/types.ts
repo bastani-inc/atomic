@@ -54,6 +54,8 @@ export type SnapshotErrorCode =
 	| "path-collision"
 	| "no-quick-copy"
 	| "target-not-empty"
+	| "storage-not-found"
+	| "request-rejected"
 	| "io";
 
 export type SnapshotChainConflictDetail = "head-missing" | "head-advanced";
@@ -164,6 +166,8 @@ export function toSnapshotError(error: unknown): SnapshotError {
 			"invalid-key": "corrupt",
 			"not-found": "corrupt",
 			"precondition-failed": "chain-conflict",
+			"storage-not-found": "storage-not-found",
+			"request-rejected": "request-rejected",
 			unsupported: "io",
 		};
 		const mappedCode = codeMap[error.code] ?? "io";
