@@ -12,7 +12,7 @@ For full install options, see [Install Atomic](/getting-started/installation). F
 
 Make sure you have:
 
-- **macOS, Linux, or WSL:** `curl` and `tar` available in your shell.
+- **macOS, Linux, or Windows Subsystem for Linux (WSL):** `curl` and `tar` available in your shell.
 - **Windows:** PowerShell.
 - **A model provider:** A supported subscription or account login for `/login`, a provider API key, or a local `llama.cpp` server.
 
@@ -76,7 +76,9 @@ Make sure you have:
         atomic
         ```
 
-        Replace `API_KEY` with your Anthropic API key.
+        Replace the following:
+
+        - `API_KEY`: your Anthropic API key.
       </Tab>
     </Tabs>
 
@@ -91,7 +93,11 @@ Make sure you have:
     atomic
     ```
 
-    Replace `PROJECT_DIR` with the path to your repository. On a fresh install, Atomic opens a two-step **First-Time Setup** screen (theme and analytics preference) before showing the prompt.
+    Replace the following:
+
+    - `PROJECT_DIR`: the path to your repository.
+
+    On a fresh install, Atomic opens a two-step **First-Time Setup** screen (theme and analytics preference) before showing the prompt.
 
     Ask Atomic to inspect the repository:
 
@@ -99,10 +105,10 @@ Make sure you have:
     List the top-level directories in this repository and say what each one holds.
     ```
 
-    Confirm that Atomic reads your checkout and lists real directories from your repository.
+    Confirm that Atomic reads your checkout and lists real directories from your repository. From there, try these features:
 
     - Run `/tasks` to inspect background subagents and shells.
-    - Run `/skill:SKILL_NAME` to run a reusable skill directly (see [Top skills to invoke directly](/getting-started/first-session#top-skills-to-invoke-directly)).
+    - Run `/skill:SKILL_NAME` (for example `/skill:tdd`) to run a reusable skill directly (see [Top skills to invoke directly](/getting-started/first-session#top-skills-to-invoke-directly)).
     - Ask Atomic to split independent work across subagents (see [Delegate a larger task](/getting-started/first-session#delegate-a-larger-task)).
 
     See [Run your first session](/getting-started/first-session) for the full walkthrough and [Built-in tools](/getting-started/first-session#built-in-tools).
@@ -158,7 +164,10 @@ atomic --session SESSION_ID     # Open by exact ID or unique 8-hex prefix
 atomic --import EXPORT_FILE     # Import an exported .jsonl session
 ```
 
-Replace `SESSION_ID` with an exact session ID or unique 8-character hexadecimal prefix, and `EXPORT_FILE` with the path to a `.jsonl` export.
+Replace the following:
+
+- `SESSION_ID`: an exact session ID or unique 8-character hexadecimal prefix.
+- `EXPORT_FILE`: the path to an exported `.jsonl` session file.
 
 Inside interactive mode, use `/resume`, `/new`, `/tree`, `/fork`, and `/clone`. See [Manage sessions](/sessions).
 

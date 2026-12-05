@@ -4,13 +4,13 @@ sidebarTitle: "Run non-interactively"
 description: "Run Atomic from shell scripts, CI pipelines, and editors using print mode (-p), JSON event streams, RPC, or the TypeScript SDK."
 ---
 
-This guide shows how to run Atomic without the fullscreen terminal UI—for one-shot shell commands, CI pipelines, and automation. Pick the mode that fits your integration:
+This guide shows how to run Atomic without the fullscreen terminal UI—for one-shot shell commands, continuous integration (CI) pipelines, and automation. Pick the mode that fits your integration:
 
 | Goal | Mode | Reference |
 | --- | --- | --- |
 | Send a prompt, get one plain-text answer, and exit | Print mode (`-p`, `--print`) | [CLI modes](/reference/cli#modes) |
 | Stream structured JSON events for every message and tool call | JSON event stream (`--mode json`) | [JSON event stream](/json) |
-| Control a long-lived session from another program over stdin and stdout | RPC (`--mode rpc`) | [RPC](/rpc) |
+| Control a long-lived session from another program over stdin and stdout | Remote procedure call (RPC) mode (`--mode rpc`) | [RPC](/rpc) |
 | Embed Atomic directly in a Node.js or TypeScript app | TypeScript SDK | [Use the TypeScript SDK](/sdk) |
 
 ## Before you begin
@@ -18,10 +18,14 @@ This guide shows how to run Atomic without the fullscreen terminal UI—for one-
 In CI or automated scripts, verify that your provider credentials are ready before launching a run:
 
 ```bash
-atomic auth check --provider anthropic
+atomic auth check --provider PROVIDER_ID
 ```
 
-Replace `anthropic` with your provider ID. The command prints `ready` and exits `0` when credentials are usable. See [Verify readiness before a session](/providers#verify-readiness-before-a-session).
+Replace the following:
+
+- `PROVIDER_ID`: the provider ID you configured, for example `anthropic` or `openai`.
+
+The command prints `ready` and exits `0` when credentials are usable. See [Verify readiness before a session](/providers#verify-readiness-before-a-session).
 
 ## Run one-shot tasks in print mode
 
@@ -43,8 +47,10 @@ atomic --mode json --tools read,search,find -p "Audit src/ for hardcoded secrets
 
 ### How print mode behaves
 
-- **Automatic print mode on pipes and redirects:** When standard input or standard output isn't a TTY (for example piping into `atomic` or redirecting `atomic > out.txt`), Atomic enters print mode automatically even without `-p`.
-- **Piped stdin and timeouts:** Atomic trims piped stdin and separates it from CLI prompt text or `@file` blocks with a blank line when needed. When a prompt argument or `@file` is present, Atomic waits up to **2 seconds** for the first piped byte before starting without stdin (so an open, idle pipe from a harness never hangs). Override with [`ATOMIC_STDIN_TIMEOUT_MS`](/environment-variables#diagnostics-and-performance), or set `0` to wait until EOF.
+Print mode follows these rules:
+
+- **Automatic print mode on pipes and redirects:** When standard input or standard output isn't an interactive terminal (TTY)—for example piping into `atomic` or redirecting `atomic > out.txt`—Atomic enters print mode automatically even without `-p`.
+- **Piped stdin and timeouts:** Atomic trims piped stdin and separates it from CLI prompt text or `@file` blocks with a blank line when needed. When a prompt argument or `@file` is present, Atomic waits up to **2 seconds** for the first piped byte before starting without stdin (so an open, idle pipe from a harness never hangs). Override with [`ATOMIC_STDIN_TIMEOUT_MS`](/environment-variables#diagnostics-and-performance), or set `0` to wait until end of file (EOF).
 - **Multiple prompts:** Passing multiple positional prompts runs them sequentially in the same session. Plain-text print mode prints only the final prompt's answer to stdout; `--mode json` emits events for every turn.
 - **No interactive prompts or trust dialogs:** Print mode and `--mode json` disable `ask_user_question` and never prompt for project trust. If an untrusted repository contains `.atomic/` files or project instructions, Atomic warns on stderr and skips them unless you pass `--approve` (`-a`) or set global `defaultProjectTrust` to `"always"`. See [Project trust](/security#project-trust).
 - **Truncated answers exit non-zero:** If a reply hits the model's output token limit, print mode keeps the partial text on stdout, writes a truncation warning to stderr, and exits `1`. Always check the exit code before treating redirected output as complete.
@@ -52,6 +58,8 @@ atomic --mode json --tools read,search,find -p "Audit src/ for hardcoded secrets
 - **Structured outputs:** For typed classification or guaranteed JSON outputs in scripts and SDK hosts, see [Structured decisions](/sdk/structured-decisions).
 
 ### Check exit codes and signals
+
+Atomic exits with the following status codes:
 
 | Exit code | Meaning |
 | --- | --- |
@@ -89,6 +97,8 @@ atomic --mode rpc --no-session
 Start with [RPC](/rpc) and the [RPC protocol](/rpc/protocol).
 
 ## Troubleshoot non-interactive runs
+
+Check these common fixes if a script or CI job fails:
 
 - **Command warns about untrusted project and skips `AGENTS.md` or `.atomic/settings.json`:** Pass `--approve` (`-a`) for that run, or save a trust decision once with `/trust` in an interactive session.
 - **Script exits with code `75`:** Another live Atomic process already holds that `--session`. Close the other session, use a new session, or fork it with `--fork SESSION_ID`.

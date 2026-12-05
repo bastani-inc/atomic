@@ -95,10 +95,10 @@ Interactive chat, shell scripts, and embedded apps all share the same turn loop,
 
 | Interface | How to start it | Best for |
 | --- | --- | --- |
-| Interactive TUI | `atomic` | Everyday coding, live tool inspection, `/tasks`, `/tree`, and subagents. |
+| Interactive terminal UI (TUI) | `atomic` | Everyday coding, live tool inspection, `/tasks`, `/tree`, and subagents. |
 | Print mode | `atomic -p "PROMPT"` or piped stdin | One-shot scripts, CI checks, and shell pipelines. |
 | JSON event stream | `atomic --mode json` | Reading structured turn, message, and tool events from stdout. |
-| RPC mode | `atomic --mode rpc` | Driving a separate Atomic process over stdin and stdout JSON commands. |
+| Remote procedure call (RPC) mode | `atomic --mode rpc` | Driving a separate Atomic process over stdin and stdout JSON commands. |
 | TypeScript SDK | `createAgentSession()` | Embedding Atomic directly inside a Node.js or TypeScript application. |
 
 See [Run Atomic non-interactively](/guides/non-interactive) and [Programmatic use](/programmatic) to choose an integration path.
