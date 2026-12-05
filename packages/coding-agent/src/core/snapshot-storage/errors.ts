@@ -25,6 +25,7 @@ export type SnapshotStoreErrorCode =
 	| "chain-conflict"
 	| "invalid-key"
 	| "gc-active"
+	| "conditional-delete-unsupported"
 	| "writer-expired"
 	| "aborted";
 
