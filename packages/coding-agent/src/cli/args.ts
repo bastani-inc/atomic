@@ -52,6 +52,11 @@ export interface Args {
 	sessionStorePath?: string;
 	sessionPrefix?: string;
 	storage?: StorageFlagArgument;
+	snapshotsEnabled?: boolean;
+	snapshotsStorage?: string;
+	snapshotsCredentialFile?: string;
+	snapshotsChain?: string;
+	snapshotsEngine?: string;
 	models?: string[];
 	/** `--fallback-models`: the only models this run may fall back to, in order. */
 	fallbackModels?: string[];
@@ -207,6 +212,46 @@ function parseArgumentList(args: string[], starts: number[]): Args {
 				throw new StorageConfigError("cli", "--storage, --storage-file", "conflicting-flags");
 			}
 			result.storage = { flag: arg, value: args[++i] };
+		} else if (arg === "--snapshots") {
+			result.snapshotsEnabled = true;
+		} else if (arg === "--no-snapshots") {
+			result.snapshotsEnabled = false;
+		} else if (arg === "--snapshots-storage") {
+			if (i + 1 === args.length || args[i + 1]?.startsWith("-")) {
+				result.diagnostics.push({
+					type: "error",
+					message: "--snapshots-storage requires a storage URL (az://, s3://, gs://, or file://)",
+				});
+				continue;
+			}
+			result.snapshotsStorage = args[++i];
+		} else if (arg === "--snapshots-credential-file") {
+			if (i + 1 === args.length || args[i + 1]?.startsWith("-")) {
+				result.diagnostics.push({
+					type: "error",
+					message: "--snapshots-credential-file requires a path to a JSON credential file",
+				});
+				continue;
+			}
+			result.snapshotsCredentialFile = args[++i];
+		} else if (arg === "--snapshots-chain") {
+			if (i + 1 === args.length || args[i + 1]?.startsWith("-")) {
+				result.diagnostics.push({
+					type: "error",
+					message: "--snapshots-chain requires a chain identifier",
+				});
+				continue;
+			}
+			result.snapshotsChain = args[++i];
+		} else if (arg === "--snapshots-engine") {
+			if (i + 1 === args.length || args[i + 1]?.startsWith("-")) {
+				result.diagnostics.push({
+					type: "error",
+					message: "--snapshots-engine requires auto, metadata-only, clone-base, or content",
+				});
+				continue;
+			}
+			result.snapshotsEngine = args[++i];
 		} else if (arg === "--models" && i + 1 < args.length) {
 			result.models = args[++i]
 				.split(",")
@@ -427,9 +472,16 @@ ${chalk.bold("Options:")}
   --session-store <path>         Select a SQLite session database
   --session-prefix <prefix>      Table prefix for --session-store (default: empty)
   --no-session                   Don't save session (ephemeral)
-  --storage <json>               Shared storage selection for this process,
+  --storage <json>               Shared session storage selection for this process,
                                  in the same JSON form as the "storage" setting; never saved
   --storage-file <path>          Read the --storage selection from a JSON file
+  --snapshots                    Enable workspace snapshots for this run (requires snapshot storage)
+  --no-snapshots                 Disable workspace snapshots for this run
+  --snapshots-storage <url>      Snapshot storage URL (az://, abfss://, https://<acct>.blob.core.windows.net/..., s3://, gs://, file://)
+  --snapshots-credential-file <path>
+                                 Host-rotated JSON credential file for prefix-scoped snapshot storage access
+  --snapshots-chain <id>         Snapshot chain key for worktrees shared across multiple sessions
+  --snapshots-engine <engine>    Snapshot engine (auto, metadata-only, clone-base, content)
   --name, -n <name>              Set session display name
   --models <patterns>            Comma-separated model patterns for ctrl+p cycling
                                  Supports globs (anthropic/*, *sonnet*) and fuzzy matching
@@ -589,8 +641,14 @@ ${chalk.bold("Environment Variables:")}
   ${ENV_TELEMETRY.padEnd(32)} - Override install telemetry when set to 1/true/yes or 0/false/no
   ${ENV_SHARE_VIEWER_URL.padEnd(32)} - Base URL for /share command (default: https://bastani.ai/session/)
   PI_* aliases are also supported for app-specific variables above.
-  ATOMIC_STORAGE                   - Shared storage selection JSON for sessions and Intercom (overridden by --storage)
+  ATOMIC_STORAGE                   - Shared session storage selection JSON for sessions and Intercom (overridden by --storage)
   ATOMIC_SESSIONS_STORAGE          - Session-only storage selection JSON (cannot be combined with ${ENV_SESSION_DIR})
+  ATOMIC_SNAPSHOTS                 - Enable (1) or disable (0) workspace snapshots (default off)
+  ATOMIC_SNAPSHOTS_STORAGE         - Snapshot storage URL (az://, abfss://, https://<acct>.blob.core.windows.net/..., s3://, gs://, file://)
+  ATOMIC_SNAPSHOTS_CREDENTIAL_FILE - Host-rotated JSON credential file for prefix-scoped snapshot storage access
+  ATOMIC_SNAPSHOTS_CHAIN           - Snapshot chain key for worktrees shared across multiple sessions
+  ATOMIC_SNAPSHOTS_ENGINE          - Snapshot engine (auto, metadata-only, clone-base, content)
+  ATOMIC_SNAPSHOTS_ENCRYPTION_KEY  - Base64 or hex 32-byte key for optional client-side AES-256-GCM snapshot encryption
 
 ${chalk.bold("Built-in Tool Names:")}
 ${formatBuiltinToolHelpLines()}

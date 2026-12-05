@@ -10,6 +10,13 @@ import { resolveDefaultTools, resolveDefaultToolsWith } from "./settings-merge.j
 import type { Settings } from "./settings-schema.ts";
 import type { CompactionSettings, TransportSetting } from "./settings-types.ts";
 import { CACHE_WARMING_MODES, type CacheWarmingMode } from "./settings-types.ts";
+import {
+	type RawSnapshotSettingsInput,
+	type ResolvedSnapshotStorageConfig,
+	resolveSnapshotStorageConfig,
+	type SnapshotConfigResolutionInput,
+} from "./snapshot-storage/config.js";
+import { parseSnapshotStorageUrl } from "./snapshot-storage/url.js";
 import { validateDecisionModelFormat } from "./structured-output/resolver.js";
 import type { WorktreePoolSettings } from "./worktree-snapshot/pool.ts";
 import { resolveWorktreeSnapshotSettings } from "./worktree-snapshot/settings.ts";
@@ -106,6 +113,21 @@ interface SettingsManagerBasicAccessors {
 	getSessionSummarySettings(): { enabled: boolean };
 	/** Merged `snapshots.*` settings; throws WorkspaceConfigError (source "settings") for an invalid value. */
 	getWorktreeSnapshotSettings(): WorktreeSnapshotSettings;
+	/** Resolves effective snapshot storage config across global/project settings, env, CLI, SDK, and RPC layers. */
+	getSnapshotStorageConfig(
+		overrides?: Pick<SnapshotConfigResolutionInput, "env" | "cli" | "sdk" | "rpc" | "agentDir" | "cwd">,
+		options?: { readonly requireStorageWhenEnabled?: boolean },
+	): ResolvedSnapshotStorageConfig;
+	/** Persists `snapshots.enabled`, `snapshots.storage`, or `snapshots.chain` to global or project settings.json. */
+	setSnapshotStorageSettings(
+		patch: {
+			readonly enabled?: boolean;
+			readonly storage?: string | null;
+			readonly chain?: string | null;
+		},
+		scope?: "global" | "project",
+		options?: { readonly persist?: boolean },
+	): void;
 	/** `snapshots.pool.*` settings; an invalid value falls back to its default, so a resume is never refused for it. */
 	getWorktreePoolSettings(): WorktreePoolSettings;
 	/**
@@ -550,6 +572,67 @@ const basicAccessors: SettingsManagerBasicAccessors = {
 
 	getWorktreeSnapshotSettings() {
 		return resolveWorktreeSnapshotSettings(settingsInternals(this).settings.snapshots, "settings", "snapshots");
+	},
+
+	getSnapshotStorageConfig(overrides, options) {
+		const state = settingsInternals(this);
+		return resolveSnapshotStorageConfig(
+			{
+				globalSettings: state.globalSettings.snapshots as RawSnapshotSettingsInput | undefined,
+				projectSettings: state.projectSettings.snapshots as RawSnapshotSettingsInput | undefined,
+				projectTrusted: state.projectTrusted,
+				...overrides,
+			},
+			options,
+		);
+	},
+
+	setSnapshotStorageSettings(patch, scope = "global", options) {
+		const state = settingsInternals(this);
+		if (patch.storage !== undefined && patch.storage !== null) {
+			parseSnapshotStorageUrl(patch.storage, scope === "project" ? "project" : "global", "snapshots.storage");
+		}
+		const applyPatch = (existing: Settings["snapshots"] | undefined): NonNullable<Settings["snapshots"]> => {
+			const next: Record<string, unknown> = { ...(existing ?? {}) };
+			if (patch.enabled !== undefined) next.enabled = patch.enabled;
+			if (patch.storage === null) delete next.storage;
+			else if (patch.storage !== undefined) {
+				next.storage = parseSnapshotStorageUrl(
+					patch.storage,
+					scope === "project" ? "project" : "global",
+					"snapshots.storage",
+				).canonicalUrl;
+			}
+			if (patch.chain === null) delete next.chain;
+			else if (patch.chain !== undefined) next.chain = patch.chain;
+			return next as NonNullable<Settings["snapshots"]>;
+		};
+
+		if (options?.persist === false) {
+			if (scope === "project") {
+				state.assertProjectTrustedForWrite();
+				state.projectSettings = {
+					...state.projectSettings,
+					snapshots: applyPatch(state.projectSettings.snapshots),
+				};
+			} else {
+				state.globalSettings.snapshots = applyPatch(state.globalSettings.snapshots);
+			}
+			state.settings = state.mergeEffectiveSettings();
+			return;
+		}
+
+		if (scope === "project") {
+			state.markProjectModified("snapshots");
+			state.saveProjectSettings({
+				...state.projectSettings,
+				snapshots: applyPatch(state.projectSettings.snapshots),
+			});
+			return;
+		}
+		state.globalSettings.snapshots = applyPatch(state.globalSettings.snapshots);
+		state.markModified("snapshots");
+		state.save();
 	},
 
 	getWorktreePoolSettings() {

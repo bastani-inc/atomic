@@ -220,6 +220,12 @@ export interface AgentSessionMethodSurface extends AgentSessionQueuePauseControl
 	subscribe(listener: AgentSessionEventListener): () => void;
 	_disconnectFromAgent(): void;
 	dispose(): Promise<void>;
+	close(
+		options?: import("./snapshots/types.js").AgentSessionCloseOptions,
+	): Promise<import("./snapshots/types.js").SnapshotSaveReport | undefined>;
+	_setRuntimeSnapshotsOverride(override: import("./snapshots/types.js").SnapshotSdkOptions | undefined): void;
+	_saveTurnEndSnapshot(message: AssistantMessage): Promise<void>;
+	readonly snapshots: import("./snapshots/types.js").AgentSessionSnapshotsHandle;
 	getAgentTaskHost(): import("./tasks/agent-adapter.js").AgentTaskHost;
 	_getCommandTaskOwner(): import("./tools/bash-pty-native.js").SupervisedCommandOwner | undefined;
 	/** This session's background history:// reads and searches; `undefined` while the session closes or reloads. */
@@ -545,6 +551,7 @@ export interface AgentSessionPublicSurface
 		| "resumeQueuedMessages"
 		| "subscribe"
 		| "dispose"
+		| "close"
 		| "getActiveToolNames"
 		| "getCallableToolNames"
 		| "getAllTools"
@@ -714,6 +721,8 @@ export interface AgentSessionInternalSurface extends AgentSessionMethodSurface, 
 	_persistenceFailure: string | undefined;
 	_turnStopReason: string | undefined;
 	_worktreeSnapshots: import("./session-worktree-snapshots.ts").SessionWorktreeSnapshotRecorder;
+	_snapshotsOptions?: import("./snapshots/types.js").SnapshotSdkOptions;
+	_rpcSnapshotsOverride?: import("./snapshots/types.js").SnapshotSdkOptions;
 	readonly _reissuedToolCallIds: Set<string>;
 	_lastAssistantToolResults: AgentMessage[];
 	_lastActivityOutcome: AgentActivityOutcome;
