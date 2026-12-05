@@ -26,7 +26,10 @@ export type SnapshotObjectStoreProviderFactory = (
 
 const customProviders = new Map<string, SnapshotObjectStoreProviderFactory>();
 
-/** Registers a custom storage factory for a URL scheme (e.g. for custom host storage adapters). */
+/**
+ * Registers a custom storage factory for the scheme of a canonical storage URL: `az`, `abfss`, `https`, `s3`, `gs`, or
+ * `file` (e.g. for custom host storage adapters). An `abfs://` URL opens through the `abfss` factory.
+ */
 export function registerSnapshotObjectStoreProvider(
 	scheme: string,
 	factory: SnapshotObjectStoreProviderFactory,
@@ -50,11 +53,14 @@ export function registerSnapshotObjectStoreProvider(
 export async function openSnapshotObjectStore(options: OpenSnapshotObjectStoreOptions): Promise<SnapshotObjectStore> {
 	const parsed = parseSnapshotStorageUrl(options.url, "sdk", "snapshots.storage");
 	const validatedTuning = validateSnapshotStorageTuning(options.tuning, parsed.storageType, "sdk");
-	const normalizedOptions: OpenSnapshotObjectStoreOptions = { ...options, tuning: validatedTuning };
+	const normalizedOptions: OpenSnapshotObjectStoreOptions = {
+		...options,
+		url: parsed.canonicalUrl,
+		tuning: validatedTuning,
+	};
 
 	let rawStore: SnapshotObjectStore;
-	const customScheme = /^([A-Za-z][A-Za-z0-9+.-]*):/u.exec(options.url.trim())?.[1]?.toLowerCase() ?? "";
-	const customFactory = customProviders.get(customScheme);
+	const customFactory = customProviders.get(parsed.canonicalUrl.slice(0, parsed.canonicalUrl.indexOf(":")));
 	if (customFactory !== undefined) {
 		rawStore = await customFactory(parsed, normalizedOptions);
 	} else if (parsed.storageType === "local") {

@@ -112,7 +112,7 @@ const BACKSLASH_OR_CONTROL = /[\\\p{Cc}]/u;
 const CONTROL_CHARACTER = /\p{Cc}/u;
 const WINDOWS_DRIVE = /^[A-Za-z]:$/u;
 const WINDOWS_RESERVED_CHARACTER = /[<>:"|?*]/u;
-const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\..*)?$/iu;
+const WINDOWS_DEVICE_STEM = /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]|conin\$|conout\$)$/iu;
 
 function invalidUrl(
 	source: SnapshotConfigSource,
@@ -273,6 +273,12 @@ function validateAzureAccountName(account: string, source: SnapshotConfigSource,
 	return account;
 }
 
+/** Windows opens a device for its name before the first "." or ":", ignoring trailing spaces (`nul .txt`, `CONIN$`). */
+function isWindowsDeviceName(segment: string): boolean {
+	const stem = segment.split(/[.:]/u, 1)[0]!.replace(/ +$/u, "");
+	return WINDOWS_DEVICE_STEM.test(stem);
+}
+
 function assertWindowsFolderNames(segments: readonly string[], source: SnapshotConfigSource, field: string): void {
 	for (const [index, segment] of segments.entries()) {
 		if (index === 0 && WINDOWS_DRIVE.test(segment)) continue;
@@ -280,7 +286,7 @@ function assertWindowsFolderNames(segments: readonly string[], source: SnapshotC
 			WINDOWS_RESERVED_CHARACTER.test(segment) ||
 			segment.endsWith(".") ||
 			segment.endsWith(" ") ||
-			WINDOWS_DEVICE_NAME.test(segment)
+			isWindowsDeviceName(segment)
 		) {
 			invalidUrl(
 				source,
@@ -355,7 +361,8 @@ function parseLocalStorageUrl(
 }
 
 /**
- * Parses and strictly validates a `snapshots.storage` URL.
+ * Parses and strictly validates a `snapshots.storage` URL. Whitespace around the whole URL is ignored; a name that ends
+ * with a space must spell it `%20`.
  */
 export function parseSnapshotStorageUrl(
 	rawUrl: string | undefined,

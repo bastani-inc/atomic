@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -18,7 +19,10 @@ import {
 	SnapshotStoreError,
 	storageNotConfiguredError,
 } from "../../packages/coding-agent/src/core/snapshot-storage/errors.js";
-import { openSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/registry.js";
+import {
+	openSnapshotObjectStore,
+	registerSnapshotObjectStoreProvider,
+} from "../../packages/coding-agent/src/core/snapshot-storage/registry.js";
 import {
 	Crc32cHasher,
 	crc32cBase64Bytes,
@@ -486,27 +490,113 @@ describe("snapshot storage URL canonical form and error text", () => {
 			assert.equal(existsSync(join(dir, "team%41", "manifests", "m1.json")), true);
 			assert.equal(existsSync(join(dir, "teamA")), false);
 
-			for (const [input, canonicalUrl] of [
-				["s3://bucket-1/team%2541", "s3://bucket-1/team%2541"],
-				["gs://bucket-1/x%23y", "gs://bucket-1/x%23y"],
-				["az://acct1/cont/a%3Fb", "az://acct1/cont/a%3Fb"],
-			] as const) {
-				const cloudConfig = resolveSnapshotStorageConfig({
-					cli: { enabled: true, storage: input },
-					env: {},
-					agentDir: join(dir, "agent"),
-					cwd: dir,
-				});
-				assert.equal(cloudConfig.storage, canonicalUrl);
-				const cloudStore = await openSnapshotObjectStore({
-					...toOpenSnapshotObjectStoreOptions(cloudConfig, {}),
-					cacheDir: undefined,
-				});
-				assert.equal(cloudStore.url, canonicalUrl);
-				await cloudStore.close();
+			const requestPaths: string[] = [];
+			const server = createServer((req, res) => {
+				requestPaths.push((req.url ?? "").split("?")[0]!);
+				res.writeHead(404);
+				res.end();
+			});
+			await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+			const address = server.address();
+			assert.ok(address !== null && typeof address === "object");
+			const endpoint = `http://127.0.0.1:${address.port}`;
+			const expiresAt = "2099-01-01T00:00:00Z";
+			try {
+				for (const { input, options, objectPath } of [
+					{
+						input: "s3://bucket-1/team%2541",
+						options: {
+							s3: { endpoint, region: "us-east-1", forcePathStyle: true },
+							credential: {
+								type: "aws-session",
+								accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+								secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+								sessionToken: "session",
+								expiresAt,
+							},
+						},
+						objectPath: "/bucket-1/team%2541/manifests/m1.json",
+					},
+					{
+						input: "gs://bucket-1/x%23y",
+						options: { gcs: { endpoint }, credential: { type: "gcs-token", accessToken: "token", expiresAt } },
+						objectPath: "/storage/v1/b/bucket-1/o/x%23y%2Fmanifests%2Fm1.json",
+					},
+					{
+						input: "az://acct1/cont/a%3Fb",
+						options: {
+							azure: { endpoint },
+							credential: { type: "azure-sas", sas: "sv=2025-01-05&sp=rcw&sig=OK", expiresAt },
+						},
+						objectPath: "/cont/a%3Fb/manifests/m1.json",
+					},
+				] as const) {
+					const cloudConfig = resolveSnapshotStorageConfig({
+						cli: { enabled: true, storage: input },
+						env: {},
+						agentDir: join(dir, "agent"),
+						cwd: dir,
+					});
+					assert.equal(cloudConfig.storage, input);
+					const cloudStore = await openSnapshotObjectStore({
+						...toOpenSnapshotObjectStoreOptions(cloudConfig, {}),
+						cacheDir: undefined,
+						...options,
+					});
+					assert.equal(cloudStore.url, input);
+					requestPaths.length = 0;
+					assert.equal(await cloudStore.head(manifestObjectKey("m1")), undefined);
+					assert.deepEqual([...new Set(requestPaths)], [objectPath], input);
+					await cloudStore.close();
+				}
+			} finally {
+				server.closeAllConnections();
+				await new Promise<void>((resolve) => server.close(() => resolve()));
 			}
 		} finally {
 			await rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("chooses the same custom provider and URL whether a store opens directly or through the settings", async () => {
+		const calls: string[] = [];
+		const reached = new Error("custom factory reached");
+		const unregister = ["abfs", "abfss"].map((scheme) =>
+			registerSnapshotObjectStoreProvider(scheme, (parsed, options) => {
+				calls.push(`${scheme} ${options.url} ${parsed.canonicalUrl}`);
+				throw reached;
+			}),
+		);
+		try {
+			const direct = "abfs://cont@acct1.dfs.core.windows.net/p";
+			await assert.rejects(() => openSnapshotObjectStore({ url: direct }), reached);
+			const config = resolveSnapshotStorageConfig({ cli: { enabled: true, storage: direct }, env: {} });
+			await assert.rejects(
+				() => openSnapshotObjectStore({ ...toOpenSnapshotObjectStoreOptions(config, {}), cacheDir: undefined }),
+				reached,
+			);
+			const expected = "abfss abfss://cont@acct1.dfs.core.windows.net/p abfss://cont@acct1.dfs.core.windows.net/p";
+			assert.deepEqual(calls, [expected, expected]);
+		} finally {
+			for (const remove of unregister) remove();
+		}
+	});
+
+	it("ignores whitespace around the URL the same way on every surface", () => {
+		for (const [input, canonicalUrl] of [
+			[" s3://bucket-1/p \n", "s3://bucket-1/p"],
+			["\ts3://bucket-1/p%20", "s3://bucket-1/p%20"],
+		] as const) {
+			assert.equal(parseSnapshotStorageUrl(input).canonicalUrl, canonicalUrl);
+			assert.equal(resolveSnapshotStorageConfig({ cli: { storage: input }, env: {} }).storage, canonicalUrl);
+			assert.equal(resolveSnapshotStorageConfig({ env: { ATOMIC_SNAPSHOTS_STORAGE: input } }).storage, canonicalUrl);
+		}
+		const spaced = parseSnapshotStorageUrl("s3://bucket-1/p%20");
+		assert.ok(spaced.storageType === "s3");
+		assert.equal(spaced.prefix, "p ");
+		for (const inside of ["s3://bucket-1/p\tq", "s3://bucket-1/p\nq"]) {
+			assertRefused(inside);
+			assert.throws(() => resolveSnapshotStorageConfig({ env: { ATOMIC_SNAPSHOTS_STORAGE: inside } }));
 		}
 	});
 
@@ -603,6 +693,11 @@ describe("snapshot storage URL canonical form and error text", () => {
 				"file:///C:/a:b/x",
 				"file:///C:/nul/x",
 				"file:///C:/COM1.txt/x",
+				"file:///C:/nul .txt/x",
+				"file:///C:/CONIN$/x",
+				"file:///C:/conout$.log/x",
+				"file:///C:/COM%C2%B9/x",
+				"file:///C:/lpt0/x",
 			);
 		}
 		for (const url of refused) {
