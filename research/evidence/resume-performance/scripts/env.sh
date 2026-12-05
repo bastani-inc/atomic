@@ -1,5 +1,5 @@
 # Source with H=<home dir>. Sets a throwaway HOME for Atomic and the toolchains.
-REAL_HOME=${REAL_HOME:-$HOME}
+export REAL_HOME=${REAL_HOME:-$HOME}
 NODE_BIN=$(dirname "$(command -v node)")
 export RP=${RP:-/tmp/resume-perf}
 export ATOMIC_REPO=${ATOMIC_REPO:-$REAL_HOME/atomic}
