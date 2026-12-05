@@ -348,15 +348,16 @@ export function registerSnapshotObjectStoreConformance(
 					size: orphanBytes.byteLength,
 				});
 
-				// Verify touch() rotates precondition token and conditional delete with stale token fails when supported.
+				// Verify touch() rotates the precondition a collector sends, and a delete with the stale precondition fails when
+				// supported. Collectors send the time and version conditions only, never If-Match beside them.
 				if (subject.supportsConditionalDeleteOnTouch ?? true) {
 					const before = await subject.store.head(orphanKey);
 					assert.ok(before);
+					await new Promise((resolve) => setTimeout(resolve, 1100));
 					assert.equal(await subject.store.touch(orphanKey, { expectedSha256: orphanHash }), true);
 					const staleDelete = await subject.store.deleteMany([
 						{
 							key: orphanKey,
-							...(before.etag !== undefined ? { ifMatchEtag: before.etag } : {}),
 							...(before.generation !== undefined ? { ifGenerationMatch: before.generation } : {}),
 							...(before.metageneration !== undefined ? { ifMetagenerationMatch: before.metageneration } : {}),
 							ifUnmodifiedSince: before.lastModified,
@@ -366,15 +367,20 @@ export function registerSnapshotObjectStoreConformance(
 					assert.ok(await subject.store.head(orphanKey));
 				}
 
-				// Mark-and-sweep GC deletes orphanKey while preserving liveKey. A store that can't refuse a stale delete stops
-				// collection until the caller confirms that no save is running; a grace of 0 needs that confirmation too.
-				if (!(subject.supportsConditionalDeleteOnTouch ?? true)) {
+				// While saves may run, collection first checks that the store refuses a stale delete: a store that can't refuses
+				// to collect, and one that can collects (the fresh orphan is still inside the grace window). With no save running,
+				// collection with graceSeconds 0 deletes the orphan and keeps the live blob.
+				if (subject.supportsConditionalDeleteOnTouch ?? true) {
+					const fencedRun = await collectSnapshotStoreGarbage(subject.store, { graceSeconds: 3600 });
+					assert.equal(fencedRun.status, "collected");
+					assert.deepEqual(fencedRun.deleted, []);
+				} else {
 					await assert.rejects(
 						() => collectSnapshotStoreGarbage(subject.store, { graceSeconds: 3600 }),
 						(err: unknown) => err instanceof SnapshotStoreError && err.code === "conditional-delete-unsupported",
 					);
-					assert.ok(await subject.store.head(orphanKey));
 				}
+				assert.ok(await subject.store.head(orphanKey));
 				const gc = await collectSnapshotStoreGarbage(subject.store, { graceSeconds: 0, noActiveWriters: true });
 				assert.equal(gc.status, "collected");
 				assert.ok(gc.deleted.includes(orphanKey), `expected orphanKey in deleted: ${JSON.stringify(gc.deleted)}`);
