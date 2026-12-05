@@ -25,6 +25,7 @@
 import { createHash, createHmac } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { Readable } from "node:stream";
+import { type AmbientTokenFailure, AmbientTokenSource, transientTokenFailure } from "./ambient-token.js";
 import { HostCredentialManager } from "./credentials.js";
 import { SNAPSHOT_CLOUD_STORAGE_DOCS_URL, SnapshotStoreError } from "./errors.js";
 import { chainConflictError, isSameChainHeadWrite } from "./local.js";
@@ -137,6 +138,17 @@ interface S3RawObjectMeta {
 	readonly sseAlgorithm?: string;
 	readonly sseCustomerAlgorithm?: string;
 	readonly storeNow?: Date;
+}
+
+/**
+ * The AWS node provider chain reports a metadata-service failure as the generic "Could not load
+ * credentials from any providers" error, so a busy endpoint and a machine without credentials look
+ * the same. Those failures get one retry; a throttle or server error the chain does surface is retryable.
+ */
+function classifyAwsCredentialFailure(error: unknown): AmbientTokenFailure {
+	const transient = transientTokenFailure(error);
+	if (transient !== undefined) return transient;
+	return (error as { readonly name?: unknown } | null)?.name === "CredentialsProviderError" ? "unavailable" : "final";
 }
 
 function encodeRfc3986(value: string): string {
@@ -356,8 +368,8 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 	private readonly proxy?: ResolvedProxyConfig;
 	private readonly hasExplicitPartBytes: boolean;
 	private readonly verifiedMemo: SnapshotVerifiedMemo;
-	private ambientProviderPromise?: Promise<() => Promise<AwsResolvedCredentials>>;
-	private cachedAmbientCreds?: AwsResolvedCredentials;
+	private ambientProviderPromise?: Promise<ReturnType<AwsCredentialProvidersModule["fromNodeProviderChain"]>>;
+	private ambientCredentials?: AmbientTokenSource<AwsResolvedCredentials>;
 	private lastResponseDate?: Date;
 	private bulkDeleteUnsupported = false;
 	private checksumHeaderUnsupported = false;
@@ -499,38 +511,42 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 			};
 		}
 
-		const now = Date.now();
-		if (
-			this.cachedAmbientCreds !== undefined &&
-			(this.cachedAmbientCreds.expirationMs === undefined ||
-				now + AWS_CRED_REFRESH_MARGIN_MS < this.cachedAmbientCreds.expirationMs)
-		) {
-			return this.cachedAmbientCreds;
-		}
-
 		// Ambient AWS profiles, SSO, IRSA, ECS, EC2 IMDSv2 lazily load optional @aws-sdk/credential-providers.
-		this.ambientProviderPromise ??= (async () => {
-			const searchPaths = defaultOptionalSdkSearchPaths(this.options, env);
-			const mod = await loadOptionalCloudAuthPackage<AwsCredentialProvidersModule>("aws", this.url, searchPaths);
-			const provider = mod.fromNodeProviderChain();
-			return async (): Promise<AwsResolvedCredentials> => {
+		this.ambientCredentials ??= new AmbientTokenSource<AwsResolvedCredentials>({
+			storageUrl: this.url,
+			cloud: "AWS",
+			refreshMarginMs: AWS_CRED_REFRESH_MARGIN_MS,
+			timeoutMs: this.tuning.requestTimeoutMs,
+			retryDelayMs: this.tuning.retryBaseDelayMs,
+			classifyFailure: classifyAwsCredentialFailure,
+			fetchToken: async () => {
+				this.ambientProviderPromise ??= (async () => {
+					const searchPaths = defaultOptionalSdkSearchPaths(this.options, env);
+					const mod = await loadOptionalCloudAuthPackage<AwsCredentialProvidersModule>(
+						"aws",
+						this.url,
+						searchPaths,
+					);
+					return mod.fromNodeProviderChain();
+				})().catch((error) => {
+					this.ambientProviderPromise = undefined;
+					throw error;
+				});
+				const provider = await this.ambientProviderPromise;
 				const resolved = await provider();
+				const expirationMs = resolved.expiration?.getTime();
 				return {
-					accessKeyId: resolved.accessKeyId,
-					secretAccessKey: resolved.secretAccessKey,
-					sessionToken: resolved.sessionToken,
-					expirationMs: resolved.expiration?.getTime(),
+					value: {
+						accessKeyId: resolved.accessKeyId,
+						secretAccessKey: resolved.secretAccessKey,
+						sessionToken: resolved.sessionToken,
+						expirationMs,
+					},
+					expiresAtMs: expirationMs ?? Number.POSITIVE_INFINITY,
 				};
-			};
-		})().catch((error) => {
-			this.ambientProviderPromise = undefined;
-			throw error;
+			},
 		});
-
-		const resolveChain = await this.ambientProviderPromise;
-		const resolved = await resolveChain();
-		this.cachedAmbientCreds = resolved;
-		return resolved;
+		return this.ambientCredentials.get(signal);
 	}
 
 	private async isPresignedMode(

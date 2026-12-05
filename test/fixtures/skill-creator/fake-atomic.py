@@ -14,6 +14,13 @@ FAKE_ATOMIC_PLAN (a JSON object of prompt -> scenario) or FAKE_ATOMIC_SCENARIO n
                     skill://<name>:1-40
   read-skill-url-raw, read-skill-url-at
                     the same as skill://<name>:RAW (Atomic reads selectors in any case) and @skill://<name>
+  read-skill-lowercase, read-skill-url-lowercase
+                    the first tool call reads the folder's skill.md, by path and as skill://<name>/skill.md
+  read-skill-url-dotdot
+                    the first tool call reads skill://<name>/missing/../SKILL.md, through a folder that does not exist
+  read-skill-url-out-and-back
+                    the first tool call reads skill://<name>/../<NAME>/SKILL.md, leaving the folder and coming back
+                    to it in upper case
   read-other-url    the first tool call reads skill://<name>/helper.py
   read-installed-url
                     the first tool call reads skill://sample, a skill of that name the project could have
@@ -142,6 +149,14 @@ elif scenario == "read-skill-url-raw":
     tool_call("read", {"path": f"skill://{skill_name}:RAW"})
 elif scenario == "read-skill-url-at":
     tool_call("read", {"path": f"@skill://{skill_name}"})
+elif scenario == "read-skill-lowercase":
+    tool_call("read", {"path": str(skill_dir / "skill.md")})
+elif scenario == "read-skill-url-lowercase":
+    tool_call("read", {"path": f"skill://{skill_name}/skill.md"})
+elif scenario == "read-skill-url-dotdot":
+    tool_call("read", {"path": f"skill://{skill_name}/missing/../SKILL.md"})
+elif scenario == "read-skill-url-out-and-back":
+    tool_call("read", {"path": f"skill://{skill_name}/../{skill_dir.name.upper()}/SKILL.md"})
 elif scenario == "read-other-url":
     tool_call("read", {"path": f"skill://{skill_name}/helper.py"})
 elif scenario == "read-installed-url":

@@ -1,95 +1,54 @@
 ---
 name: gh-create-pr
-description: Commit unstaged changes, push changes, submit a pull request.
+description: Open or update a GitHub pull request for the requested changes. Use to check its branch and base, commit and push the requested work, or write the pull request title and body.
 metadata:
     internal: true
 ---
 
-# Create Pull Request
+# Create or update a pull request
 
-Commit changes, push to remote, and create a pull request with a conventional commit-style title and comprehensive description: $ARGUMENTS
+Use this skill to put the requested changes up for review. It doesn't merge a pull request or make it ready for review without a request.
 
-## Current Repository State
+## Check the destination
 
-- Git status: !`git status --porcelain`
-- Current branch: !`git branch --show-current`
-- Default branch: !`git rev-parse --abbrev-ref origin/HEAD 2>/dev/null | sed 's|origin/||' || echo main`
-- Staged changes: !`git diff --cached --stat`
-- Unstaged changes: !`git diff --stat`
-- Recent commits on this branch: !`git log --oneline -10`
-- Existing PR for branch: !`gh pr view --json number,title,body 2>/dev/null || echo "No existing PR"`
+1. Run `git status --short` and `git branch --show-current`. If Git reports no branch, stop and ask which branch to use.
+2. Check `git remote -v` and `gh auth status`. Identify the repository that receives the pull request and the remote that receives the push. They differ if you use a fork. Check that Git uses a credential that can push to the head repository and that `gh` uses the account you intend for the pull request. Follow the repository's contribution rules before opening a pull request.
+3. Use the requested base branch, or look up the receiving repository's default branch. Don't assume a branch name if the lookup fails. For example, run:
 
-## What This Command Does
+   ```sh
+   gh repo view "$repo" --json defaultBranchRef --jq .defaultBranchRef.name
+   ```
 
-1. **Stage and commit changes** using conventional commit format (follow the gh-commit skill conventions)
-    - If there are unstaged changes, stage and commit them with appropriate conventional commit messages
-    - If multiple distinct logical changes exist, create separate commits for each
-    - ALWAYS attribute AI-assisted code authorship in commits
-2. **Push the branch** to the remote repository
-    - If the current branch is the default branch (main/master), create a new feature branch first
-    - Use `git push -u origin <branch>` to set upstream tracking
-3. **Analyze all changes** in the branch relative to the base branch
-    - Run `git diff origin/<default-branch>...HEAD` to review the full scope of changes
-    - Read relevant modified files to understand the context and impact of changes
-4. **Generate a PR title** following Conventional Commits format:
-    - Format: `<type>[optional scope]: <description>`
-    - Types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`
-    - Use `!` after type/scope for breaking changes: `feat(api)!: change response format`
-    - Keep the title concise (under 72 characters)
-    - For multi-commit PRs, synthesize a higher-level title that captures the overall theme
-5. **Generate a PR description** with the structure defined in the PR Description Template below
-6. **Create or update the pull request**
-    - If no PR exists for this branch: `gh pr create --title "TITLE" --body "DESCRIPTION"`
-    - If a PR already exists: `gh pr edit <number> --title "TITLE" --body "DESCRIPTION"`
+   Set `repo` to the receiving repository in `OWNER/REPO` form. The command prints its default branch name.
+4. If you are on the base branch, use a feature branch before committing or pushing. If the base already has local commits, confirm their scope before creating the feature branch. Don't push the base itself.
 
-## PR Title Examples
+## Review and publish the branch
 
-```
-feat(auth): add JWT token refresh endpoint
-fix(ui): resolve layout shift on mobile navigation
-docs: update API reference for v2 endpoints
-refactor(db): migrate from raw SQL to query builder
-feat(api)!: change pagination response format
-chore(deps): bump TypeScript to 5.x
-```
+1. If the requested changes aren't committed, follow the [commit skill](../gh-commit/SKILL.md). Leave unrelated work untouched.
+2. Fetch the verified base from the receiving repository's remote. Then review the complete proposed diff:
 
-## PR Description Template
+   ```sh
+   git fetch "$base_remote" "$base"
+   git diff FETCH_HEAD...HEAD
+   ```
 
-Use this structure for the PR body. Omit sections that are not applicable.
+   Set `base_remote` to the local remote name for the receiving repository and `base` to the branch verified earlier. If the fetch fails, stop. Read the diff before writing the title and body.
+3. List open pull requests on the head branch:
 
-```markdown
-## Summary
+   ```sh
+   gh pr list --repo "$repo" --state open --head "$branch" \
+     --json number,url,headRepository,headRepositoryOwner,baseRefName,title,body
+   ```
 
-[1-2 sentence overview of what this PR does and why]
+   Set `branch` to the current branch. An empty array after a successful lookup means there is no open pull request for that branch name; a failed lookup doesn't. Verify the head repository and owner before choosing a match because branch names can repeat across forks. If the matching pull request has a different base than expected, confirm the intended base before continuing.
+4. Push the verified feature branch with `git push -u "$push_remote" "$branch"`. Set `push_remote` to the remote that owns the head branch. Don't force-push.
+5. Write a Conventional Commits title and a body that states the problem, what changed, and the checks you ran. Include migration steps for a breaking change. Link the relevant issue. On an existing pull request, keep valid content and update what's stale.
+6. If there is no match, create a draft pull request with the verified head and base:
 
-## Changes
+   ```sh
+   gh pr create --repo "$repo" --base "$base" --head "$head" --draft \
+     --title "$title" --body-file "$body_file"
+   ```
 
-- [Key change 1]
-- [Key change 2]
-- [Key change 3]
-
-## Breaking Changes
-
-[Describe what breaks and required migration steps]
-
-## Notes
-
-[Additional context, testing instructions, or deployment considerations]
-```
-
-## Guidelines
-
-- **Respect existing content**: If the PR title already follows conventional commit format, keep it unless it's inaccurate. If a PR already has a meaningful description, enhance it rather than replace it entirely.
-- **Issue references**: If the branch name contains an issue number (e.g., `feat/123-add-auth`), reference it in the description with `Closes #123` or `Refs #123`.
-- **Holistic analysis**: The PR title should capture the overall intent of the changes, not just list individual commits.
-- **Single-commit PRs**: The PR title can mirror the commit message.
-- **Multi-commit PRs**: Synthesize a higher-level title that captures the full scope.
-- Use markdown formatting in the description for readability.
-
-## Important Notes
-
-- By default, pre-commit checks (defined in `prek.toml`) will run to ensure code quality
-    - IMPORTANT: DO NOT SKIP pre-commit checks
-- ALWAYS attribute AI-Assisted Code Authorship in commit messages
-- Always review the diff before generating the title and description to ensure accuracy
-- If `gh` CLI is not authenticated, prompt the user to run `gh auth login` first
+   Set `head` to the branch name for the same repository, or `FORK_OWNER:BRANCH` for a personal fork. Set `title` to the title and `body_file` to the Markdown body file. The command returns the pull request URL. If there is already a verified matching pull request, use `gh pr edit "$number" --repo "$repo" --title "$title" --body-file "$body_file"` instead; `number` is the matching pull request number.
+7. Read back the pull request with `gh pr view` and the `url,baseRefName,headRefOid,isDraft` JSON fields. Confirm the base, `headRefOid` against `git rev-parse HEAD`, and the requested draft state. If a push or pull request command fails with an uncertain result, inspect the remote branch and pull request before retrying.

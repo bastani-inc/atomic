@@ -139,22 +139,19 @@ def check_tooling():
         all_deps = {**pkg.get("dependencies", {}), **pkg.get("devDependencies", {})}
         
         tools = {
-            "biome": "Biome (linter/formatter)",
+            "@biomejs/biome": "Biome (linter/formatter)",
             "eslint": "ESLint",
             "prettier": "Prettier",
             "vitest": "Vitest (testing)",
             "jest": "Jest (testing)",
-            "turborepo": "Turborepo (monorepo)",
-            "turbo": "Turbo (monorepo)",
+            "turbo": "Turborepo (monorepo)",
             "nx": "Nx (monorepo)",
             "lerna": "Lerna (monorepo)"
         }
         
         for tool, desc in tools.items():
-            for dep in all_deps:
-                if tool in dep.lower():
-                    print(f"  ✅ {desc}")
-                    break
+            if tool in all_deps:
+                print(f"  ✅ {desc}")
                     
     except json.JSONDecodeError:
         print("❌ Invalid JSON in package.json")
@@ -171,7 +168,15 @@ def check_monorepo():
         ("turbo.json", "Turborepo")
     ]
     
-    found = False
+    manifest = Path("package.json")
+    try:
+        workspaces = json.loads(manifest.read_text(encoding="utf-8")).get("workspaces")
+    except (OSError, json.JSONDecodeError):
+        workspaces = None
+
+    found = isinstance(workspaces, (list, dict)) and bool(workspaces)
+    if found:
+        print("  ✅ package.json workspaces detected")
     for file, name in indicators:
         if Path(file).exists():
             print(f"  ✅ {name} detected")
