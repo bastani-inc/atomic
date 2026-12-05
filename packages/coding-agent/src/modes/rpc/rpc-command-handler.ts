@@ -29,8 +29,11 @@ import {
 	validateHostCredential,
 } from "../../core/snapshot-storage/index.js";
 import {
-	inspectRepository,
+	forkSnapshot,
+	listSnapshotGenerations,
 	readChainMarker,
+	resolveWorktreeStateDir,
+	rollbackSnapshot,
 	type SnapshotSdkOptions,
 	toSnapshotError,
 } from "../../core/snapshots/index.js";
@@ -239,19 +242,19 @@ export function createRpcCommandHandler({
 				(cfg.credentialFile !== undefined ? { type: "file", source: "file" as const } : undefined);
 			let last: RpcSnapshotsState["last"];
 			try {
-				const repo = await inspectRepository(runtimeHost.services.cwd);
-				const marker = await readChainMarker(repo.gitDir);
-				if (marker) {
+				const { stateDir } = await resolveWorktreeStateDir(cfg.imageDir, runtimeHost.services.cwd);
+				const marker = await readChainMarker(stateDir);
+				if (marker?.snapshotId) {
 					last = {
 						snapshotId: marker.snapshotId,
 						savedAt: marker.updatedAt,
 						generation: marker.generation,
+						baseId: marker.baseId,
 						...(marker.engine ? { engine: marker.engine } : {}),
-						...(marker.omitted && marker.omitted.length > 0 ? { omitted: marker.omitted } : {}),
 					};
 				}
 			} catch {
-				// Not a git repository or unborn HEAD: leave `last` unset.
+				// No disk-image chain marker yet: leave `last` unset.
 			}
 			return {
 				enabled: cfg.enabled,
@@ -929,6 +932,54 @@ export function createRpcCommandHandler({
 					return createRpcErrorResponse(id, "save_snapshot", report.error.message, report.error);
 				}
 				return createRpcSuccessResponse(id, "save_snapshot", report);
+			}
+			case "list_snapshot_generations": {
+				try {
+					const sdkOptions = (session as unknown as { _snapshotsOptions?: SnapshotSdkOptions })._snapshotsOptions;
+					const listed = await listSnapshotGenerations({
+						cwd: runtimeHost.services.cwd,
+						chain: command.chain ?? rpcSnapshotsOverride.chain ?? sdkOptions?.chain ?? session.sessionId,
+						agentDir: runtimeHost.services.agentDir,
+						snapshots: { ...(sdkOptions ?? {}), ...(rpcSnapshotsOverride ?? {}) },
+					});
+					return createRpcSuccessResponse(id, "list_snapshot_generations", listed);
+				} catch (error) {
+					return createRpcErrorResponse(id, "list_snapshot_generations", formatRpcErrorMessage(error), error);
+				}
+			}
+			case "rollback_snapshot": {
+				try {
+					const sdkOptions = (session as unknown as { _snapshotsOptions?: SnapshotSdkOptions })._snapshotsOptions;
+					const report = await rollbackSnapshot({
+						cwd: runtimeHost.services.cwd,
+						chain: command.chain ?? rpcSnapshotsOverride.chain ?? sdkOptions?.chain ?? session.sessionId,
+						to: command.to,
+						agentDir: runtimeHost.services.agentDir,
+						snapshots: { ...(sdkOptions ?? {}), ...(rpcSnapshotsOverride ?? {}) },
+					});
+					return createRpcSuccessResponse(id, "rollback_snapshot", report);
+				} catch (error) {
+					return createRpcErrorResponse(id, "rollback_snapshot", formatRpcErrorMessage(error), error);
+				}
+			}
+			case "fork_snapshot": {
+				try {
+					const sdkOptions = (session as unknown as { _snapshotsOptions?: SnapshotSdkOptions })._snapshotsOptions;
+					const report = await forkSnapshot({
+						...(command.fromChain !== undefined ? { fromChain: command.fromChain } : {}),
+						...(command.newChain !== undefined
+							? { newChain: command.newChain, cwd: runtimeHost.services.cwd }
+							: {}),
+						generation: command.generation,
+						snapshotId: command.snapshotId,
+						chain: command.chain,
+						agentDir: runtimeHost.services.agentDir,
+						snapshots: { ...(sdkOptions ?? {}), ...(rpcSnapshotsOverride ?? {}) },
+					});
+					return createRpcSuccessResponse(id, "fork_snapshot", report);
+				} catch (error) {
+					return createRpcErrorResponse(id, "fork_snapshot", formatRpcErrorMessage(error), error);
+				}
 			}
 			case "abort_retry":
 				session.abortRetry();

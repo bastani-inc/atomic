@@ -134,7 +134,7 @@ describe("legacy 0.10.31 snapshot lazy deletion invariants", () => {
 		assert.doesNotThrow(() => validateSessionEntryStructure([tomb as unknown as SessionEntry], "test.jsonl"));
 	});
 
-	test("SQLite real SqlSessionStore schema: per-session sweep (SQ-1/SQ-2), 24h quiet window, chunked blob refs, fork child revision bump, and budgeted PK cursor (SQ-3)", async () => {
+	test("SQLite real SqlSessionStore schema: per-session sweep, 24h quiet window, chunked blob refs, fork child revision bump, and budgeted PK cursor", async () => {
 		const dir = makeTempDir("atomic-legacy-sql-");
 		const dbPath = join(dir, "sessions.sqlite");
 		const db = await openNodeSqliteDatabase(dbPath);
@@ -455,7 +455,7 @@ describe("legacy 0.10.31 snapshot lazy deletion invariants", () => {
 			).map((r) => r.hash);
 			assert.deepEqual(blobsAfterBg1, [sharedHash, orphanFreshHash, chunkedOnlyHash]);
 
-			// 3. Budget exhaustion (SQ-3): scanIncomplete returns 0 deleted blobs rather than deleting unchecked blobs.
+			// 3. Budget exhaustion: scanIncomplete returns 0 deleted blobs rather than deleting unchecked blobs.
 			const futureMs = nowMs + LEGACY_SWEEP_QUIET_WINDOW_MS + 7200_000;
 			const bgBudget = await sweepLegacySnapshotsBackgroundInSql(adapter, {
 				nowMs: futureMs,
@@ -608,8 +608,8 @@ describe("legacy 0.10.31 snapshot lazy deletion invariants", () => {
 		}
 	});
 
-	test("LD-WIRE + LP-1 end-to-end: resuming a 0.10.31 session with snapshots on never git-restores, writes nothing before first prompt, sweeps after first prompt, and respects the 24h quiet window in background", async () => {
-		const dir = makeTempDir("atomic-legacy-ldwire-lp1-");
+	test("end-to-end lazy deletion: resuming a 0.10.31 session with snapshots on never git-restores, writes nothing before first prompt, sweeps after first prompt, and respects the 24h quiet window in background", async () => {
+		const dir = makeTempDir("atomic-legacy-e2e-");
 		const repoDir = join(dir, "repo");
 		const agentDir = join(dir, "agent");
 		const storageDir = join(dir, "snapshot-store");
@@ -727,7 +727,7 @@ describe("legacy 0.10.31 snapshot lazy deletion invariants", () => {
 			});
 
 			const sm = await SessionManager.open(store, activeId);
-			// LP-1: prepareSessionResume with snapshots enabled NEVER git-restores the old 0.10.31 snapshot.
+			// prepareSessionResume with snapshots enabled never git-restores the old 0.10.31 snapshot.
 			const prepared = await prepareSessionResume(sm, {
 				entryPoint: "cli",
 				launchCwd: repoDir,

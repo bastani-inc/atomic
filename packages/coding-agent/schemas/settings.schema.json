@@ -310,43 +310,58 @@
             }
           }
         },
-        "includeUntracked": {
-          "type": "boolean",
-          "description": "Capture untracked files that no ignore rule or deny pattern excludes.",
-          "default": true
-        },
-        "includeIgnored": {
-          "type": "boolean",
-          "description": "Also capture gitignored files (such as build outputs) that are not in the secret deny list or exclude globs.",
-          "default": false
-        },
-        "maxFileBytes": {
+        "imageSizeBytes": {
           "type": "integer",
           "minimum": 1,
           "maximum": 9007199254740991,
-          "description": "Largest file a snapshot captures, in bytes; larger files are listed as omitted.",
-          "default": 52428800
+          "description": "Sparse disk-image virtual size in bytes for newly created worktree and base images (default 20 GiB).",
+          "default": 21474836480
         },
-        "maxSnapshotBytes": {
+        "maxDiffBytes": {
           "type": "integer",
           "minimum": 1,
           "maximum": 9007199254740991,
-          "description": "Largest total of captured file content, and largest unpushed-commit bundle, in bytes.",
-          "default": 524288000
+          "description": "Maximum stored snapshot diff size in bytes before save fails with image-too-large (default 4 GiB).",
+          "default": 4294967296
         },
-        "exclude": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "description": "Additional repo-relative glob patterns excluded from snapshots (never reported as omitted)."
+        "chunkSizeBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "Fixed 4 KiB-aligned logical bucket size in bytes for chunking .bdiff range data across generations (default 8 MiB).",
+          "default": 8388608
         },
-        "baseFrom": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "description": "Local Git repository paths searched for base commits before fetching from remotes."
+        "compression": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "zstd"
+            },
+            {
+              "type": "string",
+              "const": "none"
+            }
+          ],
+          "description": "Per-chunk compression mode for snapshot diff and base objects: \"zstd\" (fast level 1, default) or \"none\".",
+          "default": "zstd"
+        },
+        "keepGenerations": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "Optional maximum number of generations retained per chain; unset keeps every generation of a live chain."
+        },
+        "baseCacheDir": {
+          "type": "string",
+          "description": "Directory storing verified read-only prepared base images (defaults to ~/.atomic/agent/snapshot-bases). Place on the same reflink filesystem as imageDir."
+        },
+        "imageDir": {
+          "type": "string",
+          "description": "Directory storing active sparse worktree disk images and local chain markers (defaults to ~/.atomic/agent/snapshot-images)."
+        },
+        "mountHelper": {
+          "type": "string",
+          "description": "Optional Unix domain socket path (Linux/macOS) or Windows named pipe path for a privileged host mount helper speaking Atomic's JSON-line mount protocol."
         }
       }
     },

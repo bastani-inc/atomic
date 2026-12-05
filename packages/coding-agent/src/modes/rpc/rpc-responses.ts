@@ -132,6 +132,9 @@ export function createRpcErrorResponse(
 				code: snapErr.code,
 				retryable: snapErr.retryable,
 				...(snapErr.conflict !== undefined ? { conflict: snapErr.conflict } : {}),
+				...(snapErr.headGeneration !== undefined ? { headGeneration: snapErr.headGeneration } : {}),
+				...(snapErr.expectedGeneration !== undefined ? { expectedGeneration: snapErr.expectedGeneration } : {}),
+				...(snapErr.headUpdatedAt !== undefined ? { headUpdatedAt: snapErr.headUpdatedAt } : {}),
 			},
 		};
 	}

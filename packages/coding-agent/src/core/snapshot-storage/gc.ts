@@ -463,6 +463,7 @@ export interface CollectSnapshotStoreGarbageResult {
 	readonly liveObjects: number;
 	readonly candidateObjects: readonly string[];
 	readonly deleted: readonly string[];
+	readonly prunedManifests?: readonly string[];
 	readonly skippedPrecondition: readonly string[];
 	readonly failed: readonly SnapshotDeleteFailure[];
 	readonly bytesReclaimed: number;
@@ -593,19 +594,98 @@ export async function collectSnapshotStoreGarbage(
 			else liveKeys.add(pinned);
 		}
 		const processedManifests = new Set<string>();
+		const manifestPayloadCache = new Map<
+			string,
+			{
+				readonly raw: Uint8Array;
+				readonly version?: number;
+				readonly chain?: string;
+				readonly generation?: number;
+			}
+		>();
+		const reachableChainManifests = new Set<string>();
+		const liveHeadGenByChain = new Map<string, number>();
 		let headsScanned = 0;
 
-		const markManifestsAndHeads = async (): Promise<{ readonly storeNow: Date }> => {
+		const chainIdFromHeadKey = (headKey: string): string | undefined => {
+			if (!headKey.startsWith("heads/") || !headKey.endsWith(".json")) return undefined;
+			const id = headKey.slice("heads/".length, -".json".length);
+			return id.length > 0 ? id : undefined;
+		};
+
+		const readManifestCached = async (
+			manifestKey: string,
+		): Promise<
+			| {
+					readonly raw: Uint8Array;
+					readonly version?: number;
+					readonly chain?: string;
+					readonly generation?: number;
+			  }
+			| undefined
+		> => {
+			const cached = manifestPayloadCache.get(manifestKey);
+			if (cached !== undefined) return cached;
+			const raw = await store.get(manifestKey, { signal: options.signal });
+			if (raw === undefined) return undefined;
+			let version: number | undefined;
+			let chain: string | undefined;
+			let generation: number | undefined;
+			try {
+				const parsed = JSON.parse(new TextDecoder().decode(raw)) as {
+					readonly version?: unknown;
+					readonly chain?: unknown;
+					readonly generation?: unknown;
+				};
+				if (typeof parsed?.version === "number") version = parsed.version;
+				if (typeof parsed?.chain === "string" && parsed.chain.length > 0) chain = parsed.chain;
+				if (typeof parsed?.generation === "number" && Number.isSafeInteger(parsed.generation)) {
+					generation = parsed.generation;
+				}
+			} catch {
+				// Let extractManifestDataKeys raise the fail-closed corrupt SnapshotStoreError.
+			}
+			const entry = { raw, version, chain, generation };
+			manifestPayloadCache.set(manifestKey, entry);
+			return entry;
+		};
+
+		const extractV3HistoryManifestKeys = (raw: Uint8Array): string[] => {
+			try {
+				const parsed = JSON.parse(new TextDecoder().decode(raw)) as {
+					readonly version?: unknown;
+					readonly history?: unknown;
+				};
+				if (parsed?.version !== 3 || !Array.isArray(parsed.history)) return [];
+				const keys: string[] = [];
+				for (const item of parsed.history) {
+					if (
+						typeof item === "object" &&
+						item !== null &&
+						typeof (item as { readonly manifestKey?: unknown }).manifestKey === "string"
+					) {
+						keys.push((item as { readonly manifestKey: string }).manifestKey);
+					}
+				}
+				return keys;
+			} catch {
+				return [];
+			}
+		};
+
+		const markManifestsAndHeads = async (
+			prunableManifestCandidates: Map<string, SnapshotObjectMeta>,
+			recordPrunable: boolean,
+		): Promise<{ readonly storeNow: Date }> => {
 			const [{ objects: manifestMetas, storeNow }, { objects: headMetas }] = await Promise.all([
 				listAllWithStoreClock(store, "manifests/", options.signal),
 				listAllWithStoreClock(store, "heads/", options.signal),
 			]);
 			headsScanned = Math.max(headsScanned, headMetas.length);
+			const manifestGraceCutoffMs = storeNow.getTime() - graceSeconds * 1000;
 
-			const manifestKeysToRead = new Set<string>();
-			for (const meta of manifestMetas) {
-				if (!processedManifests.has(meta.key)) manifestKeysToRead.add(meta.key);
-			}
+			// 1. Walk EVERY live chain head across the entire prefix (including fork chains!)
+			//    and collect EVERY manifest key reachable from head + head.history[].
 			for (const headMeta of headMetas) {
 				const rawHead = await store.get(headMeta.key, { signal: options.signal });
 				if (rawHead === undefined) continue;
@@ -624,24 +704,73 @@ export async function collectSnapshotStoreGarbage(
 						cause: error,
 					});
 				}
-				if (typeof parsedHead.manifestKey === "string" && !processedManifests.has(parsedHead.manifestKey)) {
-					manifestKeysToRead.add(parsedHead.manifestKey);
+				const chainId = chainIdFromHeadKey(headMeta.key);
+				if (
+					chainId !== undefined &&
+					typeof parsedHead.generation === "number" &&
+					Number.isSafeInteger(parsedHead.generation)
+				) {
+					liveHeadGenByChain.set(chainId, Math.max(liveHeadGenByChain.get(chainId) ?? 0, parsedHead.generation));
+				}
+				if (typeof parsedHead.manifestKey === "string") {
+					reachableChainManifests.add(parsedHead.manifestKey);
+					prunableManifestCandidates.delete(parsedHead.manifestKey);
+					const headManifestEntry = await readManifestCached(parsedHead.manifestKey);
+					if (headManifestEntry !== undefined) {
+						for (const histKey of extractV3HistoryManifestKeys(headManifestEntry.raw)) {
+							reachableChainManifests.add(histKey);
+							prunableManifestCandidates.delete(histKey);
+						}
+					}
 				}
 			}
 
-			for (const manifestKey of manifestKeysToRead) {
+			// 2. Mark EVERY data key from EVERY reachable chain manifest (head + history[] of all chains).
+			for (const manifestKey of reachableChainManifests) {
+				if (processedManifests.has(manifestKey)) continue;
 				options.signal?.throwIfAborted();
-				const raw = await store.get(manifestKey, { signal: options.signal });
-				if (raw === undefined) continue;
-				const refs = extractManifestDataKeys(raw, store.url, manifestKey);
+				const entry = await readManifestCached(manifestKey);
+				if (entry === undefined) continue;
+				const refs = extractManifestDataKeys(entry.raw, store.url, manifestKey);
 				for (const ref of refs) liveKeys.add(ref);
 				processedManifests.add(manifestKey);
+			}
+
+			// 3. Inspect remaining manifests in `manifests/`:
+			//    - A v3 manifest is prunable ONLY when its own chain has a live head strictly past its
+			//      generation (`head.generation > manifest.generation`) AND it is older than `graceSeconds`.
+			//      This prevents pruning an in-flight save whose manifest landed before a stalled head CAS,
+			//      a manifest left behind after head loss, or a concurrent write at the current generation.
+			//    - Every other manifest is preserved and all of its referenced data keys are marked live.
+			for (const meta of manifestMetas) {
+				if (reachableChainManifests.has(meta.key) || processedManifests.has(meta.key)) continue;
+				options.signal?.throwIfAborted();
+				const entry = await readManifestCached(meta.key);
+				if (entry === undefined) continue;
+				const pastGrace = graceSeconds === 0 || meta.lastModified.getTime() <= manifestGraceCutoffMs;
+				const liveChainHeadGen = entry.chain !== undefined ? liveHeadGenByChain.get(entry.chain) : undefined;
+				const supersededByLiveHead =
+					entry.version === 3 &&
+					liveChainHeadGen !== undefined &&
+					entry.generation !== undefined &&
+					liveChainHeadGen > entry.generation;
+				if (supersededByLiveHead && pastGrace) {
+					if (recordPrunable) {
+						prunableManifestCandidates.set(meta.key, meta);
+					}
+					continue;
+				}
+				const refs = extractManifestDataKeys(entry.raw, store.url, meta.key);
+				for (const ref of refs) liveKeys.add(ref);
+				processedManifests.add(meta.key);
 			}
 			return { storeNow };
 		};
 
-		// Step 2: Mark pass 1 (roots = every manifest + chain head under prefix).
-		const pass1 = await markManifestsAndHeads();
+		const prunableManifestCandidates = new Map<string, SnapshotObjectMeta>();
+
+		// Step 2: Mark pass 1 (roots = every live chain head + history[] + in-grace/non-v3 manifests).
+		const pass1 = await markManifestsAndHeads(prunableManifestCandidates, true);
 
 		// Step 3: Candidate scan of data/sha256/ using store clock `t_list`.
 		const { objects: dataObjects, storeNow: tList } = await listAllWithStoreClock(
@@ -659,14 +788,19 @@ export async function collectSnapshotStoreGarbage(
 			}
 		}
 
-		// Step 4 (Rule 4): Mark pass 2 — re-list manifests and heads, sparing any newly referenced blobs.
-		const pass2 = await markManifestsAndHeads();
+		// Step 4 (Rule 4): Mark pass 2 — re-list manifests and heads, sparing any newly referenced
+		// manifests or blobs (including newly published heads or forks).
+		const pass2 = await markManifestsAndHeads(prunableManifestCandidates, false);
 		for (const key of liveKeys) {
 			candidates.delete(key);
+		}
+		for (const key of reachableChainManifests) {
+			prunableManifestCandidates.delete(key);
 		}
 
 		const candidateList = [...candidates.values()];
 		const candidateKeys = candidateList.map((c) => c.key);
+		const prunableManifestList = [...prunableManifestCandidates.values()];
 
 		if (dryRun) {
 			return {
@@ -678,28 +812,41 @@ export async function collectSnapshotStoreGarbage(
 				liveObjects: liveKeys.size,
 				candidateObjects: candidateKeys,
 				deleted: [],
+				prunedManifests: prunableManifestList.map((m) => m.key),
 				skippedPrecondition: [],
 				failed: [],
-				bytesReclaimed: candidateList.reduce((sum, c) => sum + c.size, 0),
+				bytesReclaimed:
+					candidateList.reduce((sum, c) => sum + c.size, 0) +
+					prunableManifestList.reduce((sum, m) => sum + m.size, 0),
 				storeNow: pass2.storeNow ?? pass1.storeNow,
 			};
 		}
 
-		// Step 5 (Rule 2): Conditional delete using the precondition tokens captured during candidate scan.
-		const deleteTargets: SnapshotDeleteTarget[] = candidateList.map((c) => ({
+		// Step 5 (Rule 2): Conditional delete using the precondition tokens captured during scan.
+		const toDeleteTarget = (c: SnapshotObjectMeta): SnapshotDeleteTarget => ({
 			key: c.key,
 			...(c.etag === undefined ? {} : { ifMatchEtag: c.etag }),
 			...(c.generation === undefined ? {} : { ifGenerationMatch: c.generation }),
 			...(c.metageneration === undefined ? {} : { ifMetagenerationMatch: c.metageneration }),
 			ifUnmodifiedSince: c.lastModified,
-		}));
+		});
+		const deleteTargets: SnapshotDeleteTarget[] = candidateList.map(toDeleteTarget);
+		const manifestDeleteTargets: SnapshotDeleteTarget[] = prunableManifestList.map(toDeleteTarget);
+
 		const deleteRes =
 			deleteTargets.length === 0
 				? { deleted: [], skippedPrecondition: [], failed: [] }
 				: await store.deleteMany(deleteTargets, { signal: options.signal });
+		const manifestDeleteRes =
+			manifestDeleteTargets.length === 0
+				? { deleted: [], skippedPrecondition: [], failed: [] }
+				: await store.deleteMany(manifestDeleteTargets, { signal: options.signal });
 
 		const deletedSet = new Set(deleteRes.deleted);
-		const bytesReclaimed = candidateList.filter((c) => deletedSet.has(c.key)).reduce((sum, c) => sum + c.size, 0);
+		const deletedManifestSet = new Set(manifestDeleteRes.deleted);
+		const bytesReclaimed =
+			candidateList.filter((c) => deletedSet.has(c.key)).reduce((sum, c) => sum + c.size, 0) +
+			prunableManifestList.filter((m) => deletedManifestSet.has(m.key)).reduce((sum, m) => sum + m.size, 0);
 
 		return {
 			status: "collected",
@@ -710,8 +857,9 @@ export async function collectSnapshotStoreGarbage(
 			liveObjects: liveKeys.size,
 			candidateObjects: candidateKeys,
 			deleted: deleteRes.deleted,
-			skippedPrecondition: deleteRes.skippedPrecondition,
-			failed: deleteRes.failed,
+			...(manifestDeleteRes.deleted.length > 0 ? { prunedManifests: manifestDeleteRes.deleted } : {}),
+			skippedPrecondition: [...deleteRes.skippedPrecondition, ...manifestDeleteRes.skippedPrecondition],
+			failed: [...deleteRes.failed, ...manifestDeleteRes.failed],
 			bytesReclaimed,
 			storeNow: pass2.storeNow ?? pass1.storeNow,
 		};

@@ -20,10 +20,10 @@ export const SETTINGS_DEFAULTS = {
 	},
 	snapshots: {
 		enabled: false,
-		includeUntracked: true,
-		includeIgnored: false,
-		maxFileBytes: 50 * 1024 * 1024,
-		maxSnapshotBytes: 500 * 1024 * 1024,
+		imageSizeBytes: 20 * 1024 * 1024 * 1024,
+		maxDiffBytes: 4 * 1024 * 1024 * 1024,
+		chunkSizeBytes: 8 * 1024 * 1024,
+		compression: "zstd",
 	},
 	retry: {
 		enabled: true,

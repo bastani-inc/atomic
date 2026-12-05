@@ -312,15 +312,48 @@ pub fn create_diff_content(
 	let mut target = File::open(target_path).map_err(|err| {
 		BlockdiffError::io(format!("Failed to open target file '{}'", target_path.display()), err)
 	})?;
-	let target_size = target
-		.metadata()
-		.map_err(|err| {
-			BlockdiffError::io(format!("Failed to stat '{}'", target_path.display()), err)
-		})?
-		.len();
+	create_diff_content_from_file(
+		bdiff_output,
+		&mut target,
+		target_path,
+		base_path,
+		base_block_hashes,
+		explicit_base_size,
+		reported_engine,
+		verify,
+	)
+}
+
+/// Same as [`create_diff_content`], operating on an already-open `target` file handle (for example
+/// a read-only descriptor received from a privileged mount helper over `SCM_RIGHTS`) without
+/// reopening any path.
+#[allow(clippy::too_many_arguments)]
+pub fn create_diff_content_from_file(
+	bdiff_output: &Path,
+	target: &mut File,
+	target_path: &Path,
+	base_path: Option<&Path>,
+	base_block_hashes: Option<&[u8]>,
+	explicit_base_size: Option<u64>,
+	reported_engine: CaptureEngine,
+	verify: bool,
+) -> Result<CreateResult, BlockdiffError> {
+	let target_meta = target.metadata().map_err(|err| {
+		BlockdiffError::io(format!("Failed to stat '{}'", target_path.display()), err)
+	})?;
+	if !target_meta.is_file() {
+		return Err(BlockdiffError::invalid_input(format!(
+			"target '{}' is not a regular file",
+			target_path.display()
+		)));
+	}
+	let target_size = target_meta.len();
 	if target_size > i64::MAX as u64 {
 		return Err(BlockdiffError::invalid_input("target file size exceeds i64::MAX"));
 	}
+	target.seek(SeekFrom::Start(0)).map_err(|err| {
+		BlockdiffError::io(format!("Failed to seek '{}'", target_path.display()), err)
+	})?;
 
 	let (base_size, diff_ranges) = if let Some(hashes) = base_block_hashes {
 		let b_size = match (explicit_base_size, base_path) {
@@ -351,8 +384,7 @@ pub fn create_diff_content(
 				expected_hash_bytes
 			)));
 		}
-		let ranges =
-			diff_target_against_hashes(&mut target, target_path, target_size, hashes, b_size)?;
+		let ranges = diff_target_against_hashes(target, target_path, target_size, hashes, b_size)?;
 		(b_size, ranges)
 	} else if let Some(bp) = base_path {
 		let mut base = File::open(bp).map_err(|err| {
@@ -368,16 +400,16 @@ pub fn create_diff_content(
 			return Err(BlockdiffError::invalid_input("base file size exceeds i64::MAX"));
 		}
 		let ranges =
-			diff_target_against_base(&mut target, target_path, target_size, &mut base, bp, b_size)?;
+			diff_target_against_base(target, target_path, target_size, &mut base, bp, b_size)?;
 		(b_size, ranges)
 	} else {
-		let ranges = diff_target_against_zeros(&mut target, target_path, target_size)?;
+		let ranges = diff_target_against_zeros(target, target_path, target_size)?;
 		(0, ranges)
 	};
 
 	write_bdiff_from_ranges(
 		bdiff_output,
-		&mut target,
+		target,
 		target_path,
 		target_size,
 		base_size,
@@ -829,7 +861,7 @@ pub fn write_bdiff_from_ranges(
 		.checked_add(diff_data_bytes)
 		.ok_or_else(|| BlockdiffError::corrupt("bdiff file size overflows u64"))?;
 
-	let target_mode = file_permission_mode(target);
+	let target_mode = file_permission_mode(target).filter(|m| (m & 0o400) != 0);
 	let mut temp = TempOutput::create_next_to(bdiff_output, "create")?;
 	let temp_path = temp.path().to_path_buf();
 	temp.file_mut().write_all(&header_bytes).map_err(|err| {

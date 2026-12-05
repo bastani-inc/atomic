@@ -46,7 +46,7 @@ function loadNativeBlockdiff(): NativeBlockdiffBinding {
 const ENGINES: readonly BlockdiffEngine[] = ["auto", "metadata-only", "clone-base", "content"];
 
 const HELP = `Usage:
-  ${APP_NAME} blockdiff create <bdiff_output> <target_file> [--base <base_file>] [--engine <mode>] [--verify] [--json]
+  ${APP_NAME} blockdiff create <bdiff_output> <target_file> [--base <base_file>] [--engine <mode>] [--verify] [--verbose] [--json]
   ${APP_NAME} blockdiff apply <bdiff_input> <target_file> [--base <base_file> | --no-base] [--expected-base-sha256 <hex>] [--verify] [--json]
   ${APP_NAME} blockdiff view <input_file> [offset] [--json]
   ${APP_NAME} blockdiff probe [dir] [--json]
@@ -77,6 +77,7 @@ Options:
   --engine <mode>               (create) auto (default), metadata-only (Linux XFS reflink=1 / btrfs),
                                 or content (clone-base is reserved and unavailable in this release)
   --verify                      (create, apply) Read back and SHA-256 hash the output before publishing
+  --verbose                     (create) Print detailed engine selection and fallback diagnostics
   --expected-base-sha256 <hex>  (apply) Require base file SHA-256 to match before writing output
   --json                        Print machine-readable JSON to stdout`;
 
@@ -89,6 +90,7 @@ export type BlockdiffCommand =
 			readonly baseFile: string | undefined;
 			readonly engine: BlockdiffEngine;
 			readonly verify: boolean;
+			readonly verbose: boolean;
 			readonly json: boolean;
 	  }
 	| {
@@ -141,6 +143,7 @@ export function parseBlockdiffCommand(args: readonly string[]): BlockdiffCommand
 	let baseFile: string | undefined;
 	let engine: BlockdiffEngine = "auto";
 	let verify = false;
+	let verbose = false;
 	let allowNoBase = false;
 	let expectedBaseSha256: string | undefined;
 	let json = false;
@@ -155,6 +158,10 @@ export function parseBlockdiffCommand(args: readonly string[]): BlockdiffCommand
 		}
 		if (!endOfOptions && arg === "--json") {
 			json = true;
+			continue;
+		}
+		if (!endOfOptions && command === "create" && (arg === "--verbose" || arg === "-v")) {
+			verbose = true;
 			continue;
 		}
 		if (!endOfOptions && (command === "create" || command === "apply") && arg === "--verify") {
@@ -219,6 +226,7 @@ export function parseBlockdiffCommand(args: readonly string[]): BlockdiffCommand
 				baseFile,
 				engine,
 				verify,
+				verbose,
 				json,
 			};
 		case "apply":
@@ -301,14 +309,26 @@ export async function runBlockdiffCommand(args: readonly string[], options: Bloc
 					engine: command.engine,
 					...(command.verify ? { verify: true } : {}),
 				});
+				const engineReason = result.engineReason ?? result.fallbackReason;
 				if (command.json) {
-					stdout(`${JSON.stringify({ ...result, bdiffOutput, targetFile, ...(baseFile ? { baseFile } : {}) })}\n`);
+					stdout(
+						`${JSON.stringify({
+							...result,
+							...(engineReason ? { engineReason, fallbackReason: engineReason } : {}),
+							bdiffOutput,
+							targetFile,
+							...(baseFile ? { baseFile } : {}),
+						})}\n`,
+					);
 				} else {
-					const fallbackNote = result.fallbackReason ? ` (fallback: ${result.fallbackReason})` : "";
+					const fallbackNote = engineReason ? ` (engineReason: ${engineReason})` : "";
 					const verifyNote = result.bdiffSha256 ? `, sha256=${result.bdiffSha256}` : "";
 					stdout(
 						`Created ${command.bdiffOutput} (${formatBytes(result.bdiffFileBytes)}, ${formatRangeCount(result.rangeCount)}, ${formatBytes(result.diffDataBytes)} diff data, engine=${result.engine}${verifyNote}${fallbackNote})\n`,
 					);
+					if (command.verbose && engineReason) {
+						stdout(`Engine note: fell back to ${result.engine} (${engineReason})\n`);
+					}
 				}
 				return 0;
 			}
