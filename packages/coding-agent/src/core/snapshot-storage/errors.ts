@@ -82,23 +82,77 @@ export function isSnapshotConfigError(error: unknown): error is SnapshotConfigEr
 	return error instanceof SnapshotConfigError;
 }
 
+interface StorageSurface {
+	/** Who turned snapshots on, as the person would recognize it. */
+	readonly turnedOnBy: string;
+	/** How to set storage on that same surface. */
+	readonly setStorage: string;
+	/** How to turn snapshots off on that same surface. */
+	readonly turnOff: string;
+}
+
+const SETTINGS_SURFACE: StorageSurface = {
+	turnedOnBy: "in settings.json",
+	setStorage: "`atomic snapshots on --storage <url>` (saved in settings.json as snapshots.storage)",
+	turnOff: "`atomic snapshots off`",
+};
+
+const STORAGE_SURFACES: Readonly<Record<SnapshotConfigSource, StorageSurface>> = {
+	settings: SETTINGS_SURFACE,
+	global: SETTINGS_SURFACE,
+	project: {
+		turnedOnBy: "in the project's .atomic/settings.json",
+		setStorage: "`atomic snapshots on --project --storage <url>`",
+		turnOff: "`atomic snapshots off --project`",
+	},
+	env: {
+		turnedOnBy: "by ATOMIC_SNAPSHOTS",
+		setStorage: "ATOMIC_SNAPSHOTS_STORAGE=<url>",
+		turnOff: "unset ATOMIC_SNAPSHOTS",
+	},
+	cli: {
+		turnedOnBy: "by --snapshots",
+		setStorage: "--snapshots-storage <url>",
+		turnOff: "leave out --snapshots",
+	},
+	sdk: {
+		turnedOnBy: "by the SDK option snapshots.enabled",
+		setStorage: "the SDK option snapshots.storage",
+		turnOff: "pass snapshots.enabled: false",
+	},
+	rpc: {
+		turnedOnBy: "by the RPC command set_snapshots",
+		setStorage: "the RPC command set_snapshots",
+		turnOff: "send set_snapshots with enabled: false",
+	},
+};
+
+const EVERY_STORAGE_SURFACE = [
+	SETTINGS_SURFACE.setStorage,
+	"--snapshots-storage <url>",
+	"ATOMIC_SNAPSHOTS_STORAGE=<url>",
+	"the SDK option snapshots.storage",
+	"the RPC command set_snapshots",
+];
+
 /**
- * The one error for missing snapshot storage. Every surface reports this text, so it names each way to set
- * storage (settings, CLI, environment, SDK, RPC) and links the storage guide. `requested` says whether snapshots
- * are turned on, in which case nothing is being saved until storage is set.
+ * The one error for missing snapshot storage. Every surface reports this text. It says who turned snapshots on, leads
+ * with the fix on that same surface, still names every other way to set storage, and links the storage guide. When
+ * snapshots are off (`requested` false) it only says that no storage is set.
  */
 export function storageNotConfiguredError(source: SnapshotConfigSource, requested = true): SnapshotConfigError {
+	const surface = STORAGE_SURFACES[source];
+	const others = EVERY_STORAGE_SURFACE.filter((way) => way !== surface.setStorage);
 	return new SnapshotConfigError({
 		code: "no-storage",
 		source,
 		field: "snapshots.storage",
 		summary: requested
-			? "Snapshots are turned on, but no snapshot storage is set, so no snapshots are being saved"
+			? `Snapshots are turned on ${surface.turnedOnBy}, but no snapshot storage is set, so no snapshots are being saved`
 			: "No snapshot storage is set",
 		hint:
-			"Set an az://, s3://, gs://, or file:// URL with `atomic snapshots on --storage <url>` (saved in settings.json as snapshots.storage), " +
-			"--snapshots-storage <url>, ATOMIC_SNAPSHOTS_STORAGE=<url>, the SDK option snapshots.storage, or the RPC command set_snapshots" +
-			(requested ? "; or turn snapshots off with `atomic snapshots off`" : "") +
+			`Set an az://, s3://, gs://, or file:// URL with ${surface.setStorage} (or ${others.join(", ")})` +
+			(requested ? `, or turn snapshots off: ${surface.turnOff}` : "") +
 			`. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
 	});
 }

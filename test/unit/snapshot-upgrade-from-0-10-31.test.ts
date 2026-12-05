@@ -145,7 +145,7 @@ describe("upgrading from Atomic 0.10.31: snapshots stay off until snapshot stora
 			assert.equal(notices.length, 1);
 			assert.match(
 				notices[0]?.type === "snapshot_restored" ? (notices[0].notice ?? "") : "",
-				/^Snapshots are turned on, but no snapshot storage is set, so no snapshots are being saved/,
+				/^Snapshots are turned on in settings\.json, but no snapshot storage is set, so no snapshots are being saved/,
 			);
 
 			const status = await created.session.snapshots.status();

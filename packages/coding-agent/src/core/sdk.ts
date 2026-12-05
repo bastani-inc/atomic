@@ -1068,7 +1068,7 @@ async function constructAgentSession(
 				usage,
 			});
 		await sessionMemoryLookup;
-		snapshotRestore = restoreSnapshots
+		const snapshotOpening = restoreSnapshots
 			? await openSessionSnapshots({
 					cwd,
 					agentDir,
@@ -1077,6 +1077,7 @@ async function constructAgentSession(
 					signal: options.signal,
 				})
 			: undefined;
+		snapshotRestore = snapshotOpening?.report;
 		session = new AgentSession({
 			agent,
 			sessionManager,
@@ -1085,7 +1086,7 @@ async function constructAgentSession(
 			powerShellAvailable,
 			storageAgentDir: agentDir,
 			snapshotsOptions: options.snapshots,
-			snapshotRestore,
+			snapshotOpening,
 			childSessionOptions: (child) => {
 				const parentScopedModels = session.scopedModels;
 				const scopeGate =

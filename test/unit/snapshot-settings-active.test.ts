@@ -107,7 +107,7 @@ describe("snapshot settings: turned on versus actually saving", () => {
 		assert.equal(config.storageError?.code, "no-storage");
 		assert.match(
 			config.storageError?.message ?? "",
-			/^Snapshots are turned on, but no snapshot storage is set, so no snapshots are being saved/,
+			/^Snapshots are turned on in settings\.json, but no snapshot storage is set, so no snapshots are being saved/,
 		);
 	});
 
@@ -127,6 +127,46 @@ describe("snapshot settings: turned on versus actually saving", () => {
 		const off = resolveSnapshotStorageConfig({ sdk: { storage: INVALID_STORAGE }, env: {} });
 		assert.equal(off.enabled, false);
 		assert.equal(off.storageError?.code, "bad-storage-url");
+	});
+
+	test("the no-storage message says who turned snapshots on and leads with the fix on that same surface", () => {
+		const byEnv = resolveSnapshotStorageConfig(
+			{ env: { ATOMIC_SNAPSHOTS: "1" } },
+			{ requireStorageWhenEnabled: false },
+		);
+		assert.match(
+			byEnv.storageError?.message ?? "",
+			/^Snapshots are turned on by ATOMIC_SNAPSHOTS, but no snapshot storage is set, so no snapshots are being saved \(no-storage\)\. Set an az:\/\/, s3:\/\/, gs:\/\/, or file:\/\/ URL with ATOMIC_SNAPSHOTS_STORAGE=<url> \(or /,
+		);
+		assert.match(byEnv.storageError?.message ?? "", /, or turn snapshots off: unset ATOMIC_SNAPSHOTS\. See https:/);
+		const byFlag = resolveSnapshotStorageConfig(
+			{ cli: { enabled: true }, env: {} },
+			{ requireStorageWhenEnabled: false },
+		);
+		assert.match(
+			byFlag.storageError?.message ?? "",
+			/turned on by --snapshots,.*with --snapshots-storage <url> \(or /,
+		);
+		assert.match(byFlag.storageError?.message ?? "", /turn snapshots off: leave out --snapshots\./);
+		const byProject = resolveSnapshotStorageConfig(
+			{ projectSettings: { enabled: true }, projectTrusted: true, env: {} },
+			{ requireStorageWhenEnabled: false },
+		);
+		assert.match(byProject.storageError?.message ?? "", /turned on in the project's \.atomic\/settings\.json/);
+		assert.match(byProject.storageError?.message ?? "", /turn snapshots off: `atomic snapshots off --project`/);
+		for (const config of [byEnv, byFlag, byProject]) {
+			const message = config.storageError?.message ?? "";
+			for (const surface of [
+				"settings.json",
+				"--snapshots-storage <url>",
+				"ATOMIC_SNAPSHOTS_STORAGE=<url>",
+				"the SDK option snapshots.storage",
+				"the RPC command set_snapshots",
+				"https://docs.bastani.ai/worktree-snapshots/cloud-storage",
+			]) {
+				assert.ok(message.includes(surface), `${surface} in ${message}`);
+			}
+		}
 	});
 
 	test("the no-storage message for commands that need storage while snapshots are off does not say they are on", () => {

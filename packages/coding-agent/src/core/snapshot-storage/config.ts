@@ -773,13 +773,9 @@ export function formatSnapshotSettingSource(
 		case "env":
 			return "environment variable";
 		case "project":
-			return paths?.cwd
-				? `project settings (${join(paths.cwd, ".atomic", "settings.json")})`
-				: "project settings (.atomic/settings.json)";
+			return `project settings: ${paths?.cwd ? join(paths.cwd, ".atomic", "settings.json") : ".atomic/settings.json"}`;
 		case "global":
-			return paths?.agentDir
-				? `global settings (${join(paths.agentDir, "settings.json")})`
-				: "global settings (~/.atomic/agent/settings.json)";
+			return `global settings: ${paths?.agentDir ? join(paths.agentDir, "settings.json") : "~/.atomic/agent/settings.json"}`;
 		case "default":
 			return "default";
 	}
