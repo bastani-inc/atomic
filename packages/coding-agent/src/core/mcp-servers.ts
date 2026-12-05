@@ -41,12 +41,34 @@ export interface McpToolCallOptions {
 	/** Cancels the call, including the wait for the server's connection. */
 	signal?: AbortSignal;
 }
-/** Calls a tool through the session's connection to an MCP server; the built-in MCP integration provides it. */
+/** The extension calling `callMcpTool()`: its path, as the loader recorded it before the extension ran. */
+export interface McpToolCaller {
+	readonly path: string;
+}
+/** Where the session's server of a name comes from: a package or extension contribution, or an `mcp.json` entry. */
+export type McpToolCallTarget = "contribution" | "file";
+/** The `code` of each error `callMcpTool()` itself raises; errors from the server or the network carry none. */
+export type McpToolCallErrorCode =
+	| "McpServerNotCallable"
+	| "McpNotStarted"
+	| "McpServerNotConfigured"
+	| "McpServerDisabled"
+	| "McpServerStarting"
+	| "McpSignInRequired"
+	| "McpRequestTimedOut";
+export function mcpToolCallError(code: McpToolCallErrorCode, message: string): Error & { code: McpToolCallErrorCode } {
+	return Object.assign(new Error(message), { code });
+}
+/**
+ * Calls a tool through the session's connection to an MCP server; the built-in MCP integration provides it. It calls
+ * `permit` with where the server it is about to call comes from, right before the call; `permit` throws a refusal.
+ */
 export type McpToolCallHandler = (
 	server: string,
 	tool: string,
 	args: Record<string, unknown>,
 	options: McpToolCallOptions,
+	permit: (target: McpToolCallTarget) => void,
 ) => Promise<McpToolCallResult>;
 export interface McpOAuthConfig {
 	clientId?: string;

@@ -46,7 +46,12 @@ import type {
 	ToolInfo,
 } from "../../core/extensions/types.ts";
 import { markNativeMcpToolDefinition, matchesMcpDirectToolSelection } from "../../core/mcp-child-policy.ts";
-import { type McpToolCallHandler, mcpNamespace } from "../../core/mcp-servers.ts";
+import {
+	type McpToolCallErrorCode,
+	type McpToolCallHandler,
+	mcpNamespace,
+	mcpToolCallError,
+} from "../../core/mcp-servers.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import { sliceHead } from "../../core/tools/truncate.ts";
@@ -1702,24 +1707,52 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		 * tools goes: after the server's connection attempt, with its timeout, and with the same errors. The server
 		 * named is the one the session uses: an `mcp.json` entry of that name takes the registered server's place.
 		 */
-		const callToolForExtension: McpToolCallHandler = async (name, tool, args, { signal }) => {
+		const callToolForExtension: McpToolCallHandler = async (name, tool, args, { signal }, permit) => {
 			const named = () => servers.find((candidate) => mcpNamespace(candidate.entry.name) === mcpNamespace(name));
+			const disabled = () => mcpToolCallError("McpServerDisabled", `MCP server "${name}" is disabled.`);
 			const found = named();
-			if (!found) throw new Error(`MCP server "${name}" is not configured in this session.`);
-			if (!isEnabled(found)) throw new Error(`MCP server "${name}" is disabled.`);
+			if (!found)
+				throw mcpToolCallError("McpServerNotConfigured", `MCP server "${name}" is not configured in this session.`);
+			if (!isEnabled(found)) throw disabled();
 			await waitForServers([found], signal);
-			signal?.throwIfAborted();
+			// The same error the MCP client raises when a request under way is cancelled.
+			if (signal?.aborted) throw Object.assign(new Error("MCP request aborted"), { name: "AbortError" });
+			// The server is looked up, and the caller's permission checked for it, again after the wait: the call goes
+			// to exactly the server checked, with no wait in between.
 			const current = named();
-			if (!current || !isEnabled(current)) throw new Error(`MCP server "${name}" is disabled.`);
+			if (!current || !isEnabled(current)) throw disabled();
+			permit(current.entry.scope === "extension" ? "contribution" : "file");
 			const connection = current.connection;
-			if (!connection) throw new Error(`MCP server "${name}" is still starting.`);
-			return connection.callTool(tool, args, { signal, timeoutMs: mcpRequestTimeoutMs(current.entry.config) });
+			if (!connection) throw mcpToolCallError("McpServerStarting", `MCP server "${name}" is still starting.`);
+			try {
+				return await connection.callTool(tool, args, {
+					signal,
+					timeoutMs: mcpRequestTimeoutMs(current.entry.config),
+				});
+			} catch (error) {
+				// The model's call fails with these same errors; the code lets an extension tell them apart. The MCP
+				// client loads lazily, so its timeout is told apart by name.
+				const code: McpToolCallErrorCode | undefined =
+					connection.state === "needs-auth"
+						? "McpSignInRequired"
+						: error instanceof Error && error.name === "McpTimeoutError"
+							? "McpRequestTimedOut"
+							: undefined;
+				if (code && error instanceof Error) Object.assign(error, { code });
+				throw error;
+			}
 		};
 		let stopServingToolCalls: (() => void) | undefined;
 
 		atomic.on("session_start", async (_event, ctx) => {
 			stopServingToolCalls?.();
-			stopServingToolCalls = atomic.serveMcpToolCalls?.(callToolForExtension);
+			try {
+				stopServingToolCalls = atomic.serveMcpToolCalls?.(callToolForExtension);
+			} catch {
+				// A copy of this integration loaded from a file other than Atomic's own may not serve extensions' calls;
+				// those calls then fail with McpNotStarted, and the session runs on.
+				stopServingToolCalls = undefined;
+			}
 			const loaded = await (options.loadConfig ?? defaultLoadConfig)(ctx);
 			latestContext = ctx;
 			subagentMcpDirectTools = ctx.subagentPolicy?.mcpDirectTools;

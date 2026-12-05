@@ -8,6 +8,7 @@ import { getNativeMcpToolIdentity, markNativeMcpToolDefinition } from "../mcp-ch
 import type {
 	McpServerConfig,
 	McpServerContribution,
+	McpToolCaller,
 	McpToolCallHandler,
 	McpToolCallOptions,
 	McpToolCallResult,
@@ -16,6 +17,7 @@ import { lifecycleScopeForOwner } from "../session-lifecycle-scope.ts";
 import { drainSessionWork, hasCallingSessionWork, trackSessionWork } from "../session-lifecycle-work.ts";
 import { checkedCustomMessage, checkedCustomType, checkedLabel } from "../session-manager-entries.ts";
 import type { AgentPanelSource } from "../tasks/agent-panel-source.ts";
+import { isBuiltinMcpEntry } from "./builtin-extension-entry-labels.ts";
 import {
 	assertExtensionAction,
 	extensionWorkOpen,
@@ -127,6 +129,9 @@ export function createExtensionAPI(
 	runtime = invocationRuntime(runtime);
 	extension = invocationExtension(extension);
 	if (packageSource) originalRuntime.mcpServerRegistry.addPackageSource(packageSource);
+	// Who this extension is for `callMcpTool()`, and whether it is Atomic's MCP integration, as the loader knew it before
+	// the extension ran, so nothing the extension changes later counts.
+	const mcpCaller: McpToolCaller = Object.freeze({ path: extension.path });
 	const pendingRuntimeChanges: Array<{ apply: () => void; rollback: () => void }> = [];
 	const loadingUnsubscribers: Array<() => void> = [];
 	const nextStartupHandlerSlot = new Map<string, number>();
@@ -376,7 +381,7 @@ export function createExtensionAPI(
 			let previous: McpServerContribution | undefined;
 			applyRuntimeChange({
 				apply: () => {
-					previous = runtime.mcpServerRegistry.register(contribution);
+					previous = runtime.mcpServerRegistry.register(contribution, mcpCaller.path);
 				},
 				rollback: () => runtime.mcpServerRegistry.restore(name, previous),
 			});
@@ -384,7 +389,8 @@ export function createExtensionAPI(
 
 		getMcpServerContributions() {
 			assertActive(true);
-			return runtime.mcpServerRegistry.list();
+			// Copies: an extension can't change what the registry, and `callMcpTool()`'s ownership check, rely on.
+			return structuredClone(runtime.mcpServerRegistry.list());
 		},
 
 		callMcpTool(
@@ -394,27 +400,17 @@ export function createExtensionAPI(
 			options: McpToolCallOptions = {},
 		): Promise<McpToolCallResult> {
 			assertActive();
-			// An extension reaches only the servers it registered, or that its own package declares in its manifest.
-			const contribution = runtime.mcpServerRegistry.list().find((candidate) => candidate.name === server);
-			const owned =
-				contribution !== undefined &&
-				(contribution.origin === "extension"
-					? contribution.sourceInfo.path === extension.sourceInfo.path
-					: contribution.sourceInfo.origin === "package" &&
-						extension.sourceInfo.origin === "package" &&
-						contribution.sourceInfo.source === extension.sourceInfo.source);
-			if (!owned) {
-				return Promise.reject(
-					new Error(
-						`MCP server "${server}" can't be called by extension "${extension.path}": an extension can call only the MCP servers it registers or its package declares.`,
-					),
-				);
-			}
-			return trackAPIWork(() => runtime.mcpServerRegistry.callTool(server, tool, args, options));
+			return trackAPIWork(() => runtime.mcpServerRegistry.callTool(server, tool, args, options, mcpCaller));
 		},
 
 		serveMcpToolCalls(handler: McpToolCallHandler) {
 			assertActive(true);
+			// It answers every extension's calls, so only Atomic's own MCP integration may, or code the host passes in as
+			// an inline extension, which no package or settings file can add.
+			if (!isBuiltinMcpEntry(mcpCaller.path) && !mcpCaller.path.startsWith("<inline:"))
+				throw new Error(
+					`Extension "${extension.path}" can't serve MCP tool calls: only the built-in MCP integration does.`,
+				);
 			return runtime.mcpServerRegistry.serveToolCalls(handler);
 		},
 

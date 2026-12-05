@@ -4,6 +4,8 @@ import type { DefaultResourceLoaderInheritanceSnapshot } from "../resource-loade
 /** Package-manifest MCP servers available to this loader's extensions. */
 export interface PackageMcpServerSource {
 	getMcpServers(): McpServerContribution[];
+	/** The root of the package the extension at `extensionPath` came from, as the package manager resolved it. */
+	packageRootOf?(extensionPath: string): string | undefined;
 }
 
 export type ResourceLoaderInheritanceSnapshotProvider = () => DefaultResourceLoaderInheritanceSnapshot;

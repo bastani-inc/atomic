@@ -568,6 +568,13 @@ export class StreamableHttpTransport extends TransportEvents implements McpTrans
 	}
 
 	private scrubIncomingMessage(message: JsonRpcMessage, requestToken?: string): JsonRpcMessage {
+		// A tool's error result is the server's own words, like a JSON-RPC error, and may echo the request's credentials.
+		if (isJsonRpcResponse(message) && "result" in message && isToolErrorResult(message.result)) {
+			return {
+				...message,
+				result: scrubUnknownErrorData(message.result, this.activeSecrets(requestToken)) as typeof message.result,
+			};
+		}
 		if (!isJsonRpcResponse(message) || !("error" in message)) return message;
 		const secrets = this.activeSecrets(requestToken);
 		return {
@@ -794,4 +801,9 @@ export class StreamableHttpTransport extends TransportEvents implements McpTrans
 			() => false,
 		);
 	}
+}
+
+/** A `tools/call` result the server marked as an error. */
+function isToolErrorResult(result: unknown): boolean {
+	return typeof result === "object" && result !== null && (result as { isError?: unknown }).isError === true;
 }

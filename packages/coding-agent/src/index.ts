@@ -752,6 +752,7 @@ export {
 	type McpOAuthConfig,
 	type McpServerConfig,
 	type McpServerContribution,
+	type McpToolCallErrorCode,
 	type McpToolCallOptions,
 	type McpToolCallResult,
 	mcpNamespace,

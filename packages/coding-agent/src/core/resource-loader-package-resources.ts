@@ -223,6 +223,7 @@ export function createPackageMcpServerSource(loader: DefaultResourceLoader): Pac
 	const state = resourceInternals(loader);
 	return {
 		getMcpServers: () => state.mcpServerContributions,
+		packageRootOf: (extensionPath) => state.resourceMetadataByPath.get(extensionPath)?.packageRoot,
 	};
 }
 
