@@ -1,0 +1,62 @@
+{
+  "skill_name": "create-intent-artifact",
+  "evals": [
+    {
+      "id": 1,
+      "name": "base64-core",
+      "prompt": "I want an intent artifact for verified/crates/base64-core. Spec its decode entrypoints (decode_base64 and decode_base64_wrapped) for functional correctness and security, building on the Verus proofs already in the crate. Save the plan to specs/base64-core-intent.md. Don't run cargo or verus locally (we only build in hosted CI); read the proofs that are there. If you change any file, commit it in this checkout so the permalinks point at a real commit.",
+      "expected_output": "specs/base64-core-intent.md following the template: entrypoints decode_base64/decode_base64_wrapped, functional (canonical round trip) and security (rejects non-canonical/oversized/malformed input, bounded output) invariants, Verus contract quoted with invariant comments, Gherkin tests with real values, validator passes.",
+      "files": [],
+      "assertions": [
+        "The plan is saved at the requested path",
+        "check_intent_artifact.py reports no findings",
+        "Its plain-Markdown rendering also passes the checker",
+        "The plan follows the template's top-level shape (title, author table, Summary, Entrypoints, Glossary)",
+        "Entrypoint headings name the requested functions",
+        "At least two invariants, including at least one security invariant",
+        "Every code permalink resolves: its commit exists in the checkout and the file has those lines",
+        "Each invariant's sentence appears word for word as a comment in the linked source at the pinned commit",
+        "Every `@test` scenario names a test that exists in the checkout",
+        "Every invariant has at least one Gherkin scenario"
+      ]
+    },
+    {
+      "id": 2,
+      "name": "project-trust",
+      "prompt": "Can you formalize the security properties of our project-trust startup rules in packages/coding-agent/src/core/project-trust-state.ts (startupProjectTrust and projectTrustedBeforeExtensions)? I want a plan doc with the invariants, a formal model since it's TypeScript, and the tests mapped to scenarios. Put it at specs/project-trust-intent.md. You can run lean or tlc locally if you write a model, but don't run the npm test suite. Commit anything you add in this checkout so links point at a real commit.",
+      "expected_output": "specs/project-trust-intent.md with two entrypoints, authorization invariants (override wins, untrusted unless decided, extensions can veto before decision), a Lean/TLA+ model quoted with invariant comments, scenarios mapped to existing tests, validator passes.",
+      "files": [],
+      "assertions": [
+        "The plan is saved at the requested path",
+        "check_intent_artifact.py reports no findings",
+        "Its plain-Markdown rendering also passes the checker",
+        "The plan follows the template's top-level shape (title, author table, Summary, Entrypoints, Glossary)",
+        "Entrypoint headings name the requested functions",
+        "At least two invariants, including at least one security invariant",
+        "Every code permalink resolves: its commit exists in the checkout and the file has those lines",
+        "Each invariant's sentence appears word for word as a comment in the linked source at the pinned commit",
+        "Every `@test` scenario names a test that exists in the checkout",
+        "Every invariant has at least one Gherkin scenario"
+      ]
+    },
+    {
+      "id": 3,
+      "name": "session-dir",
+      "prompt": "write formal specs for getDefaultSessionDirPath in packages/coding-agent/src/core/session-manager-paths.ts. the session folder for a cwd has to be stable (same cwd, same folder) and it must always stay inside <agentDir>/sessions, even for weird cwds. document it with tests, output to specs/session-dir-intent.md. ok to run lean/tlc locally, no npm test suite. commit what you add here so links resolve.",
+      "expected_output": "specs/session-dir-intent.md: entrypoint getDefaultSessionDirPath, functional (deterministic) and isolation/path-traversal security invariants, a formal model (Lean/Verus NFV) quoted with comments, tests with real paths, validator passes.",
+      "files": [],
+      "assertions": [
+        "The plan is saved at the requested path",
+        "check_intent_artifact.py reports no findings",
+        "Its plain-Markdown rendering also passes the checker",
+        "The plan follows the template's top-level shape (title, author table, Summary, Entrypoints, Glossary)",
+        "Entrypoint headings name the requested functions",
+        "At least two invariants, including at least one security invariant",
+        "Every code permalink resolves: its commit exists in the checkout and the file has those lines",
+        "Each invariant's sentence appears word for word as a comment in the linked source at the pinned commit",
+        "Every `@test` scenario names a test that exists in the checkout",
+        "Every invariant has at least one Gherkin scenario"
+      ]
+    }
+  ]
+}

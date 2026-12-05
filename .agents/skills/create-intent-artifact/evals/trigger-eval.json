@@ -1,0 +1,86 @@
+[
+ {
+  "query": "can you spec out the invariants for crates/sdk-private-temp/src/admission.rs? mainly plain_segment and plain_relative_parts \u2014 i want each entrypoint's correctness + security rules written down with the verus contract and tests, in our plan format",
+  "should_trigger": true
+ },
+ {
+  "query": "write formal specs / proofs for the rate limiter module in verified/crates/provider-limit-core, admit() and reprobe() are the public doors. we need to be able to show reviewers what it promises",
+  "should_trigger": true
+ },
+ {
+  "query": "Please write an intent artifact for the share-link service: GET /s/{token} and POST /v1/links/{id}:revoke. Functional + security invariants, TLA+ model for the revoke race, gherkin tests",
+  "should_trigger": true
+ },
+ {
+  "query": "formalize the security properties of packages/coding-agent/src/core/credential-screening.ts \u2014 containsCredential and containsAuthConfig must never miss a stored secret. it's TS so we'll need a model somewhere",
+  "should_trigger": true
+ },
+ {
+  "query": "I need a plan artifact documenting the auth-cli-core entrypoints (hoosh auth login / logout) with their formal specs and the tests that pin each rule",
+  "should_trigger": true
+ },
+ {
+  "query": "our auditors want to see what decode_base64 guarantees. document the entrypoints with formal specs and tests, diagrams per rule, permalinks to the exact commit",
+  "should_trigger": true
+ },
+ {
+  "query": "spec this codebase's invariants: it's a small go service in ~/work/ledger-api with POST /transfer and GET /balance, I care about authz and no double spend",
+  "should_trigger": true
+ },
+ {
+  "query": "We're adding an expiry to session tokens in crates/session-store. Add the Verus ensures for the new expiry rule on issue_token and update whatever plan doc describes the store's invariants",
+  "should_trigger": true
+ },
+ {
+  "query": "turn the existing TLA+ model in models/tla/Lease.tla and the lease tests into a reviewer-facing doc: each public operation, what it must always hold, the model statement and a scenario per test",
+  "should_trigger": true
+ },
+ {
+  "query": "verus says 'postcondition not satisfied' on line 212 of verified/crates/base64-core/src/lib.rs after I changed the loop, can you fix the proof? the ensures itself shouldn't change",
+  "should_trigger": false
+ },
+ {
+  "query": "write a TLA+ spec for our raft-ish leader election in src/election.rs and run TLC with 3 nodes to see if two leaders can exist in one term",
+  "should_trigger": true
+ },
+ {
+  "query": "can you write unit tests for getDefaultSessionDirPath? cover windows paths and paths with spaces, using bun test",
+  "should_trigger": false
+ },
+ {
+  "query": "write an RFC / design doc for moving session storage from sqlite to postgres, with alternatives considered and a rollout plan",
+  "should_trigger": false
+ },
+ {
+  "query": "explain how the project trust decision works at startup in atomic, like what happens between the prompt and extensions loading",
+  "should_trigger": false
+ },
+ {
+  "query": "prove in lean that my list reverse function is an involution, file is Proofs/Reverse.lean, lake build currently fails on the inductive step",
+  "should_trigger": false
+ },
+ {
+  "query": "add gherkin feature files for the checkout flow so QA can run them in cucumber; scenarios for coupon, out of stock, and payment declined",
+  "should_trigger": false
+ },
+ {
+  "query": "review PR #12701 for security issues \u2014 it touches route.rs and I want to know if anything lets an unauthenticated caller through",
+  "should_trigger": false
+ },
+ {
+  "query": "set up cargo verus for the new crate verified/crates/foo-core, it needs vstd and the package.metadata.verus section, nothing compiles yet",
+  "should_trigger": false
+ },
+ {
+  "query": "make a mermaid diagram of the request flow through the gateway for the onboarding doc",
+  "should_trigger": false
+ },
+ {
+  "query": "write a threat model for the extension sandbox: assets, attackers, trust boundaries, STRIDE table",
+  "should_trigger": false
+ },
+ {
+  "query": "quick q: in verus what's the actual difference between a spec fn, a proof fn and an exec fn? when would I use open vs closed spec",
+  "should_trigger": false
+ }
+]
