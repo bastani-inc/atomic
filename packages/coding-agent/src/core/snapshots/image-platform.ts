@@ -97,41 +97,140 @@ export function imageExtensionForFormat(format: WorktreeImageFormat): string {
 	}
 }
 
+/** Whether the folder that holds a worktree's disk image can make a quick (reflink) copy of it. */
+export interface QuickImageCopyProbe {
+	readonly supported: boolean;
+	/** The folder that was tested (the nearest existing folder at or above the one asked about). */
+	readonly dir: string;
+	/** File system type of `dir` when known, for messages. */
+	readonly fsType?: string;
+}
+
+const quickCopyProbeCache = new Map<string, QuickImageCopyProbe>();
+const NO_REFLINK_ERROR_CODES = new Set(["EOPNOTSUPP", "ENOTSUP", "EXDEV", "EINVAL", "ENOSYS", "ENOTTY"]);
+
+async function nearestExistingDir(dir: string): Promise<string> {
+	let current = resolve(dir);
+	for (;;) {
+		const st = await lstat(current).catch(() => undefined);
+		if (st?.isDirectory()) return current;
+		const parent = dirname(current);
+		if (parent === current) return current;
+		current = parent;
+	}
+}
+
 /**
- * Returns whether automatic turn-end snapshots can run without dismounting a live session.
- * Automatic turn-end saves require a fast point-in-time copy (host `mountController`/`mountHelper`
- * or Linux `imageDir` on a reflink filesystem such as XFS `reflink=1` or btrfs). On non-reflink
- * Linux filesystems (ext4, XFS `reflink=0`, tmpfs, NFS/SMB), Windows, and macOS, snapshots save
- * at sleep, release, session close, or manual `atomic snapshots save` without holding a live freeze.
+ * Tries a reflink copy of a small temporary file in `dir` (the same `COPYFILE_FICLONE_FORCE` copy
+ * a save makes of the disk image) and remembers the answer per folder and device.
+ */
+export async function probeQuickImageCopy(dir: string): Promise<QuickImageCopyProbe> {
+	const probeDir = await nearestExistingDir(dir);
+	const st = await lstat(probeDir, { bigint: true }).catch(() => undefined);
+	const cacheKey = `${st?.dev ?? "?"}:${probeDir}`;
+	const cached = quickCopyProbeCache.get(cacheKey);
+	if (cached) return cached;
+
+	let fsType: string | undefined;
+	try {
+		fsType = (await loadNativeBlockdiff().blockdiffProbe(probeDir)).fsType || undefined;
+	} catch {
+		// File system type is only used in messages.
+	}
+	const source = join(probeDir, `.atomic-copy-probe-${process.pid}-${randomUUID()}`);
+	const copy = `${source}.copy`;
+	let supported = false;
+	let definitive = true;
+	try {
+		await writeFile(source, Buffer.alloc(4096, 0x61), { flag: "wx", mode: 0o600 });
+		try {
+			await copyFile(source, copy, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE_FORCE);
+			supported = true;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			definitive = code !== undefined && NO_REFLINK_ERROR_CODES.has(code);
+		}
+	} catch {
+		definitive = false;
+	} finally {
+		await unlink(copy).catch(() => {});
+		await unlink(source).catch(() => {});
+	}
+	const result: QuickImageCopyProbe = { supported, dir: probeDir, ...(fsType ? { fsType } : {}) };
+	if (definitive) quickCopyProbeCache.set(cacheKey, result);
+	return result;
+}
+
+function describeImageFolder(probe: QuickImageCopyProbe | undefined): string {
+	if (!probe) return "the folder that holds its disk image";
+	return `the folder that holds its disk image (${probe.dir}, ${probe.fsType ?? "unknown file system"})`;
+}
+
+const QUICK_COPY_FIX = "set snapshots.imageDir to a folder on XFS (formatted with reflink=1) or btrfs";
+
+/** The error for a save that would keep the worktree mounted where its image folder can't make a quick copy. */
+export function noQuickCopyError(probe: QuickImageCopyProbe | undefined): SnapshotError {
+	return new SnapshotError({
+		code: "no-quick-copy",
+		message:
+			`Can't save while the worktree is mounted: ${describeImageFolder(probe)} can't make a quick copy, ` +
+			"so saving now would pause every write in the worktree until the whole diff finished. " +
+			"Snapshots of this worktree are saved when its session sleeps or closes. " +
+			`To save at any time, ${QUICK_COPY_FIX}.`,
+		retryable: false,
+	});
+}
+
+/**
+ * Returns whether automatic turn-end snapshots can run while the session keeps working.
+ *
+ * A turn-end save may pause the worktree only for a point-in-time copy of its disk image:
+ * - a host `mountController` with `checkpoint`, or a mount helper, makes that copy itself;
+ * - the built-in Linux controller, or a host controller with only `freeze`/`thaw`, needs the
+ *   image folder to make a quick (reflink) copy, so pass the folder's `quickCopy` probe;
+ * - macOS and Windows have to detach the image to save it, so turn-end snapshots are off.
  */
 export function supportsTurnEndSnapshots(
 	os: NodeJS.Platform = process.platform,
 	controller?: SnapshotMountController,
-	options?: {
-		readonly availableEngine?: string;
-		readonly mountHelper?: string;
-		readonly fsType?: string;
-	},
+	quickCopy?: QuickImageCopyProbe,
+	mountHelper?: string,
 ): { readonly supported: boolean; readonly note?: string } {
-	if (options?.mountHelper) {
-		return { supported: true };
-	}
 	if (controller && typeof controller.checkpoint === "function") {
 		return { supported: true };
 	}
-	if (os === "linux") {
-		if (options?.availableEngine !== undefined && options.availableEngine !== "metadata-only") {
-			const fsLabel = options.fsType ? ` (${options.fsType})` : "";
+	if (!controller && mountHelper && os === "linux") {
+		return { supported: true };
+	}
+	const freezesInPlace = controller
+		? typeof controller.freeze === "function" && typeof controller.thaw === "function"
+		: os === "linux";
+	if (freezesInPlace) {
+		if (quickCopy?.supported) return { supported: true };
+		if (!quickCopy) {
 			return {
 				supported: false,
-				note: `Turn-end snapshots are off on this filesystem${fsLabel} because it does not support fast copy-on-write checkpoints; snapshots save on release, close, or manual save. Place snapshots.imageDir on XFS (reflink=1) or btrfs, or configure snapshots.mountHelper, to enable turn-end saves.`,
+				note: "Turn-end snapshots are off: Atomic couldn't check whether the folder that holds this worktree's disk image can make a quick copy. Snapshots are saved when the session sleeps or closes.",
 			};
 		}
-		return { supported: true };
+		return {
+			supported: false,
+			note:
+				`Turn-end snapshots are off for this worktree: ${describeImageFolder(quickCopy)} can't make a quick copy, ` +
+				"so a save would pause the worktree until the whole diff finished. " +
+				"Snapshots are saved when the session sleeps or closes. " +
+				`For snapshots at every turn end, ${QUICK_COPY_FIX}.`,
+		};
+	}
+	if (os === "darwin" || os === "win32") {
+		return {
+			supported: false,
+			note: "Turn-end snapshots are off on macOS and Windows: saving needs the worktree image detached, so snapshots are saved when the session ends or when you run `atomic snapshots save`.",
+		};
 	}
 	return {
 		supported: false,
-		note: `Turn-end snapshots are off on ${os} because quiescing the disk image requires dismounting it; snapshots save on release, session close, or manual save.`,
+		note: "Turn-end snapshots are off: the host's mount controller can't copy or pause the worktree image while it is mounted, so snapshots are saved when the session ends or when you run `atomic snapshots save`.",
 	};
 }
 
@@ -577,6 +676,36 @@ async function runLinuxPrivileged(
 	return res;
 }
 
+const LINUX_THAW_TIMEOUT_MS = 30_000;
+
+/**
+ * Unfreezes `mountPoint`, ignoring the caller's abort signal (a frozen worktree blocks every writer)
+ * but bounding each attempt. If both attempts fail the error names the exact command that resumes writes.
+ */
+async function thawLinuxMount(mountPoint: string): Promise<void> {
+	let lastError: unknown;
+	for (let attempt = 0; attempt < 2; attempt += 1) {
+		try {
+			await runLinuxPrivileged(
+				"fsfreeze",
+				["--unfreeze", mountPoint],
+				`unfreeze "${mountPoint}"`,
+				AbortSignal.timeout(LINUX_THAW_TIMEOUT_MS),
+			);
+			return;
+		} catch (error) {
+			lastError = error;
+		}
+	}
+	const detail = lastError instanceof Error ? lastError.message : String(lastError);
+	throw new SnapshotError({
+		code: "io",
+		message: `The worktree at "${mountPoint}" may still be paused: unfreezing it failed (${detail}). Run \`sudo fsfreeze --unfreeze ${mountPoint}\` to resume writes.`,
+		retryable: false,
+		cause: lastError,
+	});
+}
+
 async function isLinuxMountPointMounted(mountPoint: string): Promise<boolean> {
 	let target: string;
 	try {
@@ -744,27 +873,36 @@ function createLinuxMountController(): SnapshotMountController {
 			await runLinuxPrivileged("fsfreeze", ["--freeze", mountPoint], `freeze "${mountPoint}"`, signal);
 		},
 
-		async thaw({ mountPoint, signal }) {
+		async thaw({ mountPoint }) {
 			if (!(await isLinuxMountPointMounted(mountPoint))) return;
-			await runLinuxPrivileged("fsfreeze", ["--unfreeze", mountPoint], `unfreeze "${mountPoint}"`, signal);
+			await thawLinuxMount(mountPoint);
 		},
 
 		async checkpoint({ imagePath, mountPoint, signal }) {
-			// Freeze -> fdatasync backing file -> FICLONE to immutable sibling -> thaw IMMEDIATELY.
-			// Open read-only fd so the diff path exercises the exact same fd-based `blockdiffCreate`.
+			// Flush while writers still run, then freeze only for fdatasync + FICLONE to a private sibling,
+			// and thaw before the diff. The diff reads the clone through a read-only fd.
 			await assertLinuxMountPointReadyForFreeze(mountPoint, imagePath);
+			await runCommandAsync("sync", ["-f", mountPoint], { signal }).catch(() => undefined);
+			await fdatasyncFile(imagePath);
 			const clonePath = join(dirname(imagePath), `.atomic-checkpoint-${process.pid}-${randomUUID()}.img`);
-			await runLinuxPrivileged("fsfreeze", ["--freeze", mountPoint], `freeze "${mountPoint}"`, signal);
+			signal?.throwIfAborted();
+			await runLinuxPrivileged("fsfreeze", ["--freeze", mountPoint], `freeze "${mountPoint}"`);
+			let copyError: unknown;
 			try {
 				await fdatasyncFile(imagePath);
 				await cloneImageReflinkOrCopy(imagePath, clonePath, { requireReflink: true, mode: 0o600 });
 			} catch (error) {
+				copyError = error ?? new Error("point-in-time copy failed");
+			}
+			try {
+				await thawLinuxMount(mountPoint);
+			} catch (thawError) {
 				await unlink(clonePath).catch(() => {});
-				throw error;
-			} finally {
-				await runLinuxPrivileged("fsfreeze", ["--unfreeze", mountPoint], `unfreeze "${mountPoint}"`).catch(
-					() => {},
-				);
+				throw thawError;
+			}
+			if (copyError !== undefined) {
+				await unlink(clonePath).catch(() => {});
+				throw copyError;
 			}
 			const fileHandle = await open(clonePath, "r");
 			return {
@@ -1158,18 +1296,33 @@ export interface QuiescedImageTarget {
 	readonly attestation?: unknown;
 }
 
+/** What `withQuiescedImage` hands back besides the diff callback's value. */
+export interface QuiescedImageOutcome<T> {
+	readonly value: T;
+	/** Whether the live worktree is still mounted (a release save detaches it only after publishing). */
+	readonly liveStillMounted: boolean;
+	/**
+	 * Stat stamp of the live image file at the instant the diffed content was fixed (while frozen,
+	 * or while detached). A later write changes it. Absent when Atomic could not read the image.
+	 */
+	readonly cleanImageStamp?: BackingFileStatStamp;
+}
+
 /**
- * Acquires an immutable quiesced image target (`fd` or `path`) for `blockdiffCreate`:
- * - On release (`releaseMount: true`) without a strict checkpoint host: unmounts `mountPoint`,
- *   syncs the backing image, and leaves unmounted.
- * - On continuing session or strict checkpoint host:
- *   1. Prefers `controller.checkpoint` (freeze -> clone -> immediate thaw -> returns `{ fd?, clonePath?, handle?, attestation? }`),
- *      closing any received `fd` before calling `release`. The live mount is NEVER unmounted inside
- *      this helper so an upload or CAS failure preserves the live image for retry; callers unmount
- *      only after publication is durable.
- *   2. Falls back to `controller.freeze` -> `fdatasync` -> diff -> `controller.thaw` if `checkpoint` is
- *      absent or fails with a non-privilege/non-helper-fatal error (e.g. non-reflink host FS in standalone mode).
- *   3. Otherwise unmounts, diffs, and remounts in `finally`.
+ * Acquires an immutable quiesced image target (`fd` or `path`) for `blockdiffCreate`. The worktree
+ * is paused only while a point-in-time copy of its image is made, never during the diff, upload
+ * or publish:
+ * - Host checkpoint (`strictCheckpoint`: a mount helper, or a `mountController` with `checkpoint`):
+ *   the host copies the image; its copy is released right after `fn`. The live mount is never
+ *   detached here, so callers detach on release only after publication succeeded.
+ * - Release without a host checkpoint: detaches the image (verified with `isMounted`), syncs it and
+ *   diffs it in place. If `fn` fails the image is mounted again; after a successful `fn` the caller
+ *   remounts with `remountAfterFailedRelease` when publication fails.
+ * - Continuing session with `freeze`/`thaw` (the built-in Linux controller, or a host controller
+ *   without `checkpoint`): needs the image folder to make a quick (reflink) copy; flushes while
+ *   writers run, freezes only around `fdatasync` + that copy, and diffs the copy. Without a quick
+ *   copy it fails with `no-quick-copy` before anything is paused.
+ * - Otherwise (macOS, Windows): detaches, diffs, and mounts again when `keepMountedAfterSave`.
  */
 export async function withQuiescedImage<T>(
 	controller: SnapshotMountController,
@@ -1180,67 +1333,168 @@ export async function withQuiescedImage<T>(
 		readonly strictCheckpoint?: boolean;
 	},
 	fn: (target: QuiescedImageTarget) => Promise<T>,
-): Promise<{ readonly value: T; readonly liveStillMounted: boolean }> {
-	if (options.releaseMount && !options.strictCheckpoint) {
-		await controller.unmount(context);
-		await fdatasyncFile(context.imagePath);
-		const value = await fn({ path: context.imagePath });
-		return { value, liveStillMounted: false };
+): Promise<QuiescedImageOutcome<T>> {
+	if (options.strictCheckpoint && typeof controller.checkpoint === "function") {
+		// The host's copy happens inside `checkpoint`; a stamp read first may only make a later restore
+		// treat the image as changed, never as unchanged when it is not.
+		const cleanImageStamp = await readBackingFileStamp(context.imagePath).catch(() => undefined);
+		const value = await diffCheckpointCopy(controller, context, fn);
+		return { value, liveStillMounted: true, ...(cleanImageStamp ? { cleanImageStamp } : {}) };
 	}
 
-	if (typeof controller.checkpoint === "function") {
-		let ckpt: {
-			readonly fd?: number;
-			readonly clonePath?: string;
-			readonly handle?: unknown;
-			readonly attestation?: unknown;
-		};
+	if (options.releaseMount) {
+		const cleanImageStamp = await detachForDiff(controller, context);
 		try {
-			ckpt = await controller.checkpoint(context);
+			return { value: await fn({ path: context.imagePath }), liveStillMounted: false, cleanImageStamp };
 		} catch (error) {
-			if (
-				options.strictCheckpoint ||
-				(error instanceof SnapshotError &&
-					(error.code === "privileges" || error.code === "busy" || error.code === "corrupt"))
-			) {
-				throw error;
-			}
-			// Standalone non-reflink host filesystem (e.g. ext4): fall back to freeze/thaw or unmount below.
-			ckpt = undefined as never;
-		}
-
-		if (ckpt !== undefined) {
-			try {
-				const value = await fn({
-					...(ckpt.fd !== undefined ? { fd: ckpt.fd } : {}),
-					...(ckpt.clonePath !== undefined ? { path: ckpt.clonePath } : {}),
-					...(ckpt.attestation !== undefined ? { attestation: ckpt.attestation } : {}),
-				});
-				return { value, liveStillMounted: true };
-			} finally {
-				if (typeof controller.release === "function") {
-					await controller.release({ fd: ckpt.fd, handle: ckpt.handle, signal: context.signal }).catch(() => {});
-				} else if (ckpt.fd !== undefined) {
-					try {
-						loadNativeBlockdiff().closeNativeFd(ckpt.fd);
-					} catch {
-						// Best-effort close.
-					}
-				}
-			}
+			throw await remountAfterFailedRelease(controller, context, toQuiesceError(error));
 		}
 	}
 
-	// Never hold a filesystem freeze across diffing or network upload: if fast CoW checkpointing is
-	// unavailable (e.g. ext4 or XFS reflink=0), cleanly unmount, diff, and remount on continuing saves.
-	await controller.unmount(context);
+	const hasFreeze = typeof controller.freeze === "function" && typeof controller.thaw === "function";
+	if (hasFreeze || typeof controller.checkpoint === "function") {
+		const quickCopy = await probeQuickImageCopy(dirname(context.imagePath));
+		if (!quickCopy.supported) throw noQuickCopyError(quickCopy);
+		if (hasFreeze) return await diffFrozenCopy(controller, context, fn);
+		const value = await diffCheckpointCopy(controller, context, fn);
+		return { value, liveStillMounted: true };
+	}
+
+	const cleanImageStamp = await detachForDiff(controller, context);
+	let value: T;
+	try {
+		value = await fn({ path: context.imagePath });
+	} catch (error) {
+		if (!options.keepMountedAfterSave) throw error;
+		throw await remountAfterFailedRelease(controller, context, toQuiesceError(error));
+	}
+	if (options.keepMountedAfterSave) {
+		await controller.mount({ ...context, signal: undefined });
+	}
+	return { value, liveStillMounted: options.keepMountedAfterSave, cleanImageStamp };
+}
+
+function toQuiesceError(error: unknown): SnapshotError {
+	if (error instanceof SnapshotError) return error;
+	return new SnapshotError({
+		code: "io",
+		message: error instanceof Error ? error.message : String(error),
+		retryable: false,
+		cause: error,
+	});
+}
+
+async function diffCheckpointCopy<T>(
+	controller: SnapshotMountController,
+	context: SnapshotCheckpointContext,
+	fn: (target: QuiescedImageTarget) => Promise<T>,
+): Promise<T> {
+	const ckpt = await controller.checkpoint!(context);
+	try {
+		return await fn({
+			...(ckpt.fd !== undefined ? { fd: ckpt.fd } : {}),
+			...(ckpt.clonePath !== undefined ? { path: ckpt.clonePath } : {}),
+			...(ckpt.attestation !== undefined ? { attestation: ckpt.attestation } : {}),
+		});
+	} finally {
+		if (typeof controller.release === "function") {
+			await controller.release({ fd: ckpt.fd, handle: ckpt.handle }).catch(() => {});
+		} else if (ckpt.fd !== undefined) {
+			try {
+				loadNativeBlockdiff().closeNativeFd(ckpt.fd);
+			} catch {
+				// Best-effort close.
+			}
+		}
+	}
+}
+
+async function diffFrozenCopy<T>(
+	controller: SnapshotMountController,
+	context: SnapshotCheckpointContext,
+	fn: (target: QuiescedImageTarget) => Promise<T>,
+): Promise<QuiescedImageOutcome<T>> {
+	const clonePath = join(dirname(context.imagePath), `.atomic-checkpoint-${process.pid}-${randomUUID()}.img`);
+	// Flush while writers still run so the frozen window only covers the last few writes.
+	if (process.platform === "linux") {
+		await runCommandAsync("sync", ["-f", context.mountPoint], { signal: context.signal }).catch(() => undefined);
+	}
+	await fdatasyncFile(context.imagePath);
+	context.signal?.throwIfAborted();
+	await controller.freeze!({ ...context, signal: undefined });
+	let copyError: unknown;
+	let cleanImageStamp: BackingFileStatStamp | undefined;
 	try {
 		await fdatasyncFile(context.imagePath);
-		const value = await fn({ path: context.imagePath });
-		return { value, liveStillMounted: options.keepMountedAfterSave };
+		await cloneImageReflinkOrCopy(context.imagePath, clonePath, { requireReflink: true, mode: 0o400 });
+		cleanImageStamp = await readBackingFileStamp(context.imagePath);
+	} catch (error) {
+		copyError = error ?? new Error("point-in-time copy failed");
+	}
+	try {
+		await controller.thaw!({ ...context, signal: undefined });
+	} catch (thawError) {
+		await unlink(clonePath).catch(() => {});
+		if (thawError instanceof SnapshotError) throw thawError;
+		const detail = thawError instanceof Error ? thawError.message : String(thawError);
+		throw new SnapshotError({
+			code: "io",
+			message: `The worktree at "${context.mountPoint}" may still be paused: the mount controller's thaw failed (${detail}).`,
+			retryable: false,
+			cause: thawError,
+		});
+	}
+	try {
+		if (copyError !== undefined) throw copyError;
+		const value = await fn({ path: clonePath });
+		return { value, liveStillMounted: true, ...(cleanImageStamp ? { cleanImageStamp } : {}) };
 	} finally {
-		if (options.keepMountedAfterSave) {
-			await controller.mount({ ...context, signal: undefined });
-		}
+		await unlink(clonePath).catch(() => {});
+	}
+}
+
+async function detachForDiff(
+	controller: SnapshotMountController,
+	context: SnapshotCheckpointContext,
+): Promise<BackingFileStatStamp> {
+	await controller.unmount(context);
+	if (typeof controller.isMounted === "function" && (await controller.isMounted(context.mountPoint))) {
+		throw new SnapshotError({
+			code: "busy",
+			message: `Could not detach the worktree image from "${context.mountPoint}": it is still mounted. Close programs that use the worktree, then save again.`,
+			retryable: true,
+		});
+	}
+	await fdatasyncFile(context.imagePath);
+	return await readBackingFileStamp(context.imagePath);
+}
+
+/**
+ * Mounts the worktree image again after a release save detached it and then failed, so the
+ * worktree is left as it was. Ignores the caller's abort signal. If mounting fails the returned
+ * error says so in addition to the save's own error.
+ */
+export async function remountAfterFailedRelease(
+	controller: SnapshotMountController,
+	context: SnapshotCheckpointContext,
+	error: SnapshotError,
+): Promise<SnapshotError> {
+	try {
+		const mounted =
+			typeof controller.isMounted === "function" ? await controller.isMounted(context.mountPoint) : false;
+		if (!mounted) await controller.mount({ ...context, signal: undefined });
+		return error;
+	} catch (mountError) {
+		const detail = mountError instanceof Error ? mountError.message : String(mountError);
+		return new SnapshotError({
+			code: error.code,
+			message: `${error.message} The worktree image "${context.imagePath}" still holds every change, but mounting it again at "${context.mountPoint}" failed: ${detail}`,
+			retryable: error.retryable,
+			...(error.conflict !== undefined ? { conflict: error.conflict } : {}),
+			...(error.headGeneration !== undefined ? { headGeneration: error.headGeneration } : {}),
+			...(error.expectedGeneration !== undefined ? { expectedGeneration: error.expectedGeneration } : {}),
+			...(error.headUpdatedAt !== undefined ? { headUpdatedAt: error.headUpdatedAt } : {}),
+			cause: mountError,
+		});
 	}
 }

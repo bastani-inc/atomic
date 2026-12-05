@@ -52,6 +52,7 @@ export type SnapshotErrorCode =
 	| "restore-incomplete"
 	| "changed-during-save"
 	| "path-collision"
+	| "no-quick-copy"
 	| "io";
 
 export type SnapshotChainConflictDetail = "head-missing" | "head-advanced";
