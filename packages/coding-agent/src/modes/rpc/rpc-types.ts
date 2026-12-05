@@ -796,6 +796,7 @@ export type RpcErrorDetails =
 			errorDetails: {
 				code: import("../../core/snapshots/types.js").SnapshotErrorCode;
 				retryable: boolean;
+				conflict?: import("../../core/snapshots/types.js").SnapshotChainConflictDetail;
 			};
 	  };
 

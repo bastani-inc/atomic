@@ -60,6 +60,7 @@ export function assertRpcSuccess(response: RpcResponse): void {
 			code: response.errorDetails.code,
 			message: response.error,
 			retryable: response.errorDetails.retryable,
+			...(response.errorDetails.conflict !== undefined ? { conflict: response.errorDetails.conflict } : {}),
 		});
 	}
 	throw new Error(response.error);

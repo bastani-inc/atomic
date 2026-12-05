@@ -128,7 +128,11 @@ export function createRpcErrorResponse(
 			success: false,
 			error: message,
 			errorCode: "snapshot_error",
-			errorDetails: { code: snapErr.code, retryable: snapErr.retryable },
+			errorDetails: {
+				code: snapErr.code,
+				retryable: snapErr.retryable,
+				...(snapErr.conflict !== undefined ? { conflict: snapErr.conflict } : {}),
+			},
 		};
 	}
 	return { id, type: "response", command, success: false, error: message };
