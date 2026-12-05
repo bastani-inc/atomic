@@ -159,29 +159,21 @@ Atomic manages MCP connections across startup, transient failures, server replac
 
 CLI subcommands operate on file-configured servers and don't load extensions (see [MCP CLI commands](/reference/cli#mcp-commands)).
 
-The following syntax covers all `atomic mcp` subcommands:
+The following usage syntax covers all `atomic mcp` subcommands (matching `atomic mcp --help`):
 
 ```bash
-atomic mcp add SERVER [OPTIONS] -- COMMAND [ARG...]
-atomic mcp add SERVER [OPTIONS] --url URL
-atomic mcp remove SERVER [-l]
+atomic mcp add <server> [options] -- <command> [args...]
+atomic mcp add <server> [options] --url <url>
+atomic mcp remove <server> [-l]
 atomic mcp list [--json]
-atomic mcp login SERVER [-l] [--timeout SECONDS]
-atomic mcp logout SERVER [-l]
+atomic mcp login <server> [-l] [--timeout <seconds>]
+atomic mcp logout <server> [-l]
 ```
-
-Replace the following:
-
-- `SERVER`: the MCP server name in `mcp.json`.
-- `OPTIONS`: optional transport, authentication, exposure, or description flags described in the following list.
-- `COMMAND` and `ARG...`: the stdio executable and any arguments to pass to it.
-- `URL`: the streamable HTTP endpoint URL.
-- `SECONDS`: maximum total duration for the sign-in flow (default `300`).
 
 Use the following options with `atomic mcp`:
 
 - `add` replaces an existing entry with the same name. `add` and `remove` accept `--local` (`-l`) to edit `.atomic/mcp.json`; `login` and `logout` accept `-l` to require a project-defined server (otherwise they search both files).
-- For stdio servers, pass repeatable `--env KEY=VALUE` and `--cwd`. For HTTP servers, pass repeatable `--header KEY=VALUE`, `--bearer-token-env-var NAME`, and `--oauth-client-id`, `--oauth-client-secret`, `--oauth-callback-port`, or `--oauth-client-name`. Both transports accept `--exposure` and `--description`.
+- For stdio servers, pass repeatable `--env <KEY=VALUE>` and `--cwd <dir>`. For HTTP servers, pass repeatable `--header <KEY=VALUE>`, `--bearer-token-env-var <NAME>`, and `--oauth-client-id <id>`, `--oauth-client-secret <secret>`, `--oauth-callback-port <port>`, or `--oauth-client-name <name>`. Both transports accept `--exposure <mode>` and `--description <text>`.
 - Edit `mcp.json` directly for options without CLI flags (`timeout`, `enabled`, `toolExposure`, `autoEnableCodemode`, `auth.provider`, `oauth.callbackUrl`, `oauth.scope`, and `oauth.authServerMetadataUrl`). Passing `--help` or `-h` after `--` (for example `atomic mcp add srv -- cmd --help`) or as a flag value passes through instead of printing MCP help. Run `atomic mcp --help` for full usage.
 - `list` connects to enabled servers and reports state, tools, and errors, exiting `1` on invalid config or any disconnected enabled server. An untrusted `.atomic/mcp.json` is skipped with a note without causing `list` to exit nonzero. Pass `--json` for machine-readable output. Resource-capable servers show `offers resources` rather than counts (`resources: true` in `--json` output); use the following resource tools to list resources on demand.
 - `login` times out after 300 seconds by default (`--timeout` caps the entire sign-in flow, including authorization-server requests, not MCP request timeouts). Running sessions pick up fresh credentials on their next turn.

@@ -49,9 +49,9 @@ With Herdr 0.9.2 or newer, Atomic also reports a resume command so Herdr can reo
 
 Atomic formats and manages the resume command as follows:
 
-- **Local SQLite sessions (default):** Reports `atomic --session-store STORE_PATH --session SESSION_ID` (plus `--session-prefix PREFIX` when a table prefix is configured).
-- **JSON Lines (JSONL) directory sessions:** Reports `atomic --session-dir SESSION_DIR --session SESSION_ID`. Session IDs ending in `.jsonl` still use `--session SESSION_ID`.
-- **Other persisted session storage (such as PostgreSQL):** Reports `atomic --session SESSION_ID`.
+- **Local SQLite sessions (default):** Reports `atomic --session-store <path> --session <id>` (plus `--session-prefix <prefix>` when a table prefix is configured).
+- **JSON Lines (JSONL) directory sessions:** Reports `atomic --session-dir <dir> --session <id>`. Session IDs ending in `.jsonl` still use `--session <id>`.
+- **Other persisted session storage (such as PostgreSQL):** Reports `atomic --session <id>`.
 - **Switching sessions:** Running `/new`, `/resume`, `/fork`, or `/clone` updates the pane to the new session's ID and resume command.
 - **Unsaved sessions:** Sessions started with `--no-session` report status without a resume command. For a fresh persisted session, Atomic reports the resume command right away, though reopening succeeds only after the first entry is saved.
 - **Quit versus stop signals:** Quitting Atomic yourself (`Ctrl+D`, `Ctrl+C` twice, `/quit`, or `/exit`) clears the resume command so Herdr doesn't reopen the pane. When Herdr or the OS stops Atomic with `SIGTERM`, `SIGHUP`, or a Windows console close or sign-out, the resume command stays registered for restore.
