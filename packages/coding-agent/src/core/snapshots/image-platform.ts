@@ -35,6 +35,7 @@ import {
 	rename,
 	rm,
 	rmdir,
+	stat,
 	statfs,
 	unlink,
 	utimes,
@@ -54,6 +55,7 @@ import {
 	type SnapshotMountController,
 	type WorktreeImageFormat,
 } from "./types.js";
+import { chainVhdxIdentity, randomVhdxIdentity, readVhdxIdentity, setVhdxIdentity } from "./vhdx-identity.js";
 
 const fstatAsync = promisify(fstatCallback);
 
@@ -1626,25 +1628,89 @@ export function windowsUnmountImageScript(
 	].join("; ");
 }
 
+/** C# for Windows folder mount points: the volume a folder shows, its reparse target, and removing one. */
+const WINDOWS_MOUNT_POINT_HELPER_SOURCE =
+	'using System; using System.Runtime.InteropServices; using System.Text; using Microsoft.Win32.SafeHandles; public static class AtomicMountPoint { [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool GetVolumeNameForVolumeMountPointW(string mountPoint, StringBuilder name, uint size); [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool DeleteVolumeMountPointW(string mountPoint); [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template); [DllImport("kernel32.dll", SetLastError = true)] static extern bool DeviceIoControl(SafeFileHandle handle, uint code, IntPtr inBuffer, uint inSize, byte[] outBuffer, uint outSize, out uint returned, IntPtr overlapped); public static string VolumeAt(string folder) { var name = new StringBuilder(64); return GetVolumeNameForVolumeMountPointW(folder, name, 64) ? name.ToString() : null; } public static bool Remove(string folder) { return DeleteVolumeMountPointW(folder); } public static string ReparseTarget(string folder) { using (SafeFileHandle handle = CreateFileW(folder.TrimEnd(new char[] { (char)92 }), 0x80, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) { if (handle.IsInvalid) return null; var buffer = new byte[16384]; uint returned; if (!DeviceIoControl(handle, 0x000900A8, IntPtr.Zero, 0, buffer, (uint)buffer.Length, out returned, IntPtr.Zero)) return null; uint tag = BitConverter.ToUInt32(buffer, 0); if (tag != 0xA0000003) return "tag 0x" + tag.ToString("x8"); int offset = BitConverter.ToUInt16(buffer, 8); int length = BitConverter.ToUInt16(buffer, 10); return Encoding.Unicode.GetString(buffer, 16 + offset, length); } } }';
+
+/** Exit codes of the Windows mount scripts when the folder or another disk would show the wrong volume. */
+const WINDOWS_MOUNT_CLASH = 5;
+const WINDOWS_MOUNT_IDENTITY = 6;
+const WINDOWS_MOUNT_FOREIGN = 7;
+const WINDOWS_MOUNT_NOT_MOUNT_POINT = 8;
+
+function windowsFolder(mountPoint: string): string {
+	return mountPoint.endsWith("\\") ? mountPoint : `${mountPoint}\\`;
+}
+
 /**
- * PowerShell that attaches a VHDX at a mount folder. Before attaching, it gives the image file an explicit access
- * list (SYSTEM and Administrators full control, the user running Atomic Modify): Windows gives the attached disk the
- * image file's security, so a folder default such as Users read-only would make the worktree read-only.
+ * PowerShell that makes a folder usable as a mount point: a volume mount point whose volume is gone (left by a crash
+ * or power cut) is removed, and the folder is created. A link that isn't a volume mount point is refused (exit 8).
  */
-export function windowsMountImageScript(imagePath: string, mountPoint: string): string {
+export function windowsPrepareMountPointScript(mountPoint: string): string {
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		`$mp = ${psEscapeSingle(windowsFolder(mountPoint))}`,
+		`Add-Type -TypeDefinition ${psEscapeSingle(WINDOWS_MOUNT_POINT_HELPER_SOURCE)}`,
+		"$attributes = $null",
+		"try { $attributes = [System.IO.File]::GetAttributes($mp.TrimEnd('\\')) } catch { }",
+		"if ($attributes -ne $null -and ($attributes -band [System.IO.FileAttributes]::ReparsePoint)) { $target = [AtomicMountPoint]::ReparseTarget($mp); if (-not ($target -like '\\??\\Volume{*')) { Write-Output ('LINK' + [char]9 + $target); exit 8 }; if (-not [AtomicMountPoint]::VolumeAt($mp)) { if (-not [AtomicMountPoint]::Remove($mp)) { throw ('Could not remove the mount point of a missing volume at ' + $mp) }; Write-Output ('REMOVED' + [char]9 + $target) } }",
+		"if (-not (Test-Path -LiteralPath $mp -PathType Container)) { New-Item -ItemType Directory -Path $mp -Force | Out-Null }",
+	].join("; ");
+}
+
+/** The identity read from a VHDX file before it is attached: its GPT disk GUID and each partition's unique GUID. */
+export interface WindowsExpectedIdentity {
+	readonly diskGuid: string;
+	readonly partitionGuids: readonly string[];
+}
+
+/**
+ * PowerShell that attaches a VHDX at a mount folder so that the folder shows exactly this image's volume.
+ * - Refuses (exit 5) when another attached disk carries this image's disk or partition identity: Windows would
+ *   show one image's volume in the other's folders.
+ * - Before attaching, it gives the image file an explicit access list (SYSTEM and Administrators full control, the
+ *   user running Atomic Modify): Windows gives the attached disk the image file's security, so a folder default such
+ *   as Users read-only would make the worktree read-only.
+ * - After attaching, refuses (exit 6) when the data partition isn't the one the file holds; removes every other
+ *   folder of this volume (left by a crash or power cut); when the folder shows another volume that is also mounted
+ *   elsewhere, takes the folder back from it, and otherwise refuses (exit 7); and checks the folder now shows this
+ *   volume (exit 7). A refusal detaches what this script attached.
+ */
+export function windowsMountImageScript(
+	imagePath: string,
+	mountPoint: string,
+	expected?: WindowsExpectedIdentity,
+): string {
+	const guids = (expected?.partitionGuids ?? []).map((g) => psEscapeSingle(`{${g}}`)).join(", ");
 	return [
 		"$ErrorActionPreference = 'Stop'",
 		`$img = ${psEscapeSingle(imagePath)}`,
-		`$mp = ${psEscapeSingle(mountPoint.endsWith("\\") ? mountPoint : `${mountPoint}\\`)}`,
+		`$mp = ${psEscapeSingle(windowsFolder(mountPoint))}`,
+		`$wantDisk = ${psEscapeSingle(expected ? `{${expected.diskGuid}}` : "")}`,
+		`$wantParts = @(${guids})`,
+		`Add-Type -TypeDefinition ${psEscapeSingle(WINDOWS_MOUNT_POINT_HELPER_SOURCE)}`,
 		"$pre = Get-DiskImage -ImagePath $img -ErrorAction SilentlyContinue",
-		"if (-not ($pre -and $pre.Attached)) { $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $acl = (& icacls.exe $img /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' ('*' + $sid + ':(M)') 2>&1 | Out-String); if ($LASTEXITCODE -ne 0) { throw ('icacls could not set the access list of ' + $img + ': ' + $acl.Trim()) }; Mount-DiskImage -ImagePath $img -NoDriveLetter | Out-Null }",
+		"$attachedHere = [bool]($pre -and $pre.Attached)",
+		"if (-not $attachedHere) { $clash = $null; if ($wantDisk) { $clash = Get-Disk | Where-Object { $_.Guid -and $_.Guid -ieq $wantDisk } | Select-Object -First 1 }; if (-not $clash -and $wantParts.Count -gt 0) { $p = Get-Partition | Where-Object { $_.Guid -and ($wantParts -icontains $_.Guid) } | Select-Object -First 1; if ($p) { $clash = Get-Disk -Number $p.DiskNumber } }; if ($clash) { Write-Output ('CLASH' + [char]9 + $clash.Location); exit 5 } }",
+		"if (-not $attachedHere) { $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $acl = (& icacls.exe $img /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' ('*' + $sid + ':(M)') 2>&1 | Out-String); if ($LASTEXITCODE -ne 0) { throw ('icacls could not set the access list of ' + $img + ': ' + $acl.Trim()) }; Mount-DiskImage -ImagePath $img -NoDriveLetter | Out-Null }",
+		"$detachOurs = { param($code, $line) if (-not $attachedHere) { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null }; Write-Output $line; exit $code }",
 		"$disk = Get-DiskImage -ImagePath $img | Get-Disk",
 		"if ($disk.IsOffline) { Set-Disk -Number $disk.Number -IsOffline $false }",
 		"$part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -eq 'Basic' } | Select-Object -Last 1",
 		"if (-not $part) { $part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -ne 'Reserved' -and $_.Size -gt 0 } | Select-Object -First 1 }",
 		"if (-not $part) { throw 'No data partition found in VHDX' }",
-		"$existing = @($part.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') })",
+		"if ($wantParts.Count -gt 0 -and -not ($wantParts -icontains $part.Guid)) { & $detachOurs 6 ('IDENTITY' + [char]9 + $part.Guid) }",
+		"$twin = Get-Partition | Where-Object { $_.Guid -and $_.Guid -ieq $part.Guid -and $_.DiskNumber -ne $disk.Number } | Select-Object -First 1",
+		"if ($twin) { & $detachOurs 5 ('CLASH' + [char]9 + (Get-Disk -Number $twin.DiskNumber).Location) }",
+		"$ourVolume = @($part.AccessPaths | Where-Object { $_ -like '\\\\?\\Volume{*' }) | Select-Object -First 1",
+		"if (-not $ourVolume) { throw ('Windows gave the worktree volume no volume name: ' + $img) }",
+		"$shown = [AtomicMountPoint]::VolumeAt($mp)",
+		"if ($shown -and $shown -ine $ourVolume) { $other = Get-Partition | Where-Object { $_.AccessPaths -icontains $shown } | Select-Object -First 1; $elsewhere = @(if ($other) { $other.AccessPaths | Where-Object { $_ -notlike '\\\\?\\Volume{*' -and $_.TrimEnd('\\') -ine $mp.TrimEnd('\\') } }); if ($other -and $elsewhere.Count -gt 0) { Remove-PartitionAccessPath -InputObject $other -AccessPath $mp } else { $what = if ($other) { (Get-Disk -Number $other.DiskNumber).Location } else { $shown }; & $detachOurs 7 ('FOREIGN' + [char]9 + $what) } }",
+		"foreach ($path in @($part.AccessPaths | Where-Object { $_ -notlike '\\\\?\\Volume{*' -and $_.TrimEnd('\\') -ine $mp.TrimEnd('\\') })) { Remove-PartitionAccessPath -InputObject $part -AccessPath $path -ErrorAction SilentlyContinue }",
+		"$existing = @((Get-Partition -DiskNumber $disk.Number -PartitionNumber $part.PartitionNumber).AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') })",
 		"if ($existing.Count -eq 0) { Add-PartitionAccessPath -InputObject $part -AccessPath $mp }",
+		"$now = [AtomicMountPoint]::VolumeAt($mp)",
+		"if ($now -ine $ourVolume) { Remove-PartitionAccessPath -InputObject $part -AccessPath $mp -ErrorAction SilentlyContinue; & $detachOurs 7 ('FOREIGN' + [char]9 + $now) }",
 	].join("; ");
 }
 
@@ -1657,6 +1723,79 @@ function windowsHolders(stdout: string): string[] {
 		if (pid && !byPid.has(pid)) byPid.set(pid, `${name.trim() || "unknown"} (pid ${pid})`);
 	}
 	return [...byPid.values()];
+}
+
+/**
+ * PowerShell that checks a folder shows the volume of the disk attached from `imagePath`, or no volume at all. When
+ * it shows another disk's volume it prints `FOREIGN<tab><that disk's image or volume>` and exits with code 7.
+ */
+export function windowsVerifyMountScript(imagePath: string, mountPoint: string): string {
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		`$img = ${psEscapeSingle(imagePath)}`,
+		`$mp = ${psEscapeSingle(windowsFolder(mountPoint))}`,
+		`Add-Type -TypeDefinition ${psEscapeSingle(WINDOWS_MOUNT_POINT_HELPER_SOURCE)}`,
+		"$shown = [AtomicMountPoint]::VolumeAt($mp)",
+		"if (-not $shown) { exit 0 }",
+		"$part = Get-Partition | Where-Object { $_.AccessPaths -icontains $shown } | Select-Object -First 1",
+		"$location = if ($part) { (Get-Disk -Number $part.DiskNumber).Location } else { '' }",
+		"if (-not $location -or [System.IO.Path]::GetFullPath($location) -ine [System.IO.Path]::GetFullPath($img)) { Write-Output ('FOREIGN' + [char]9 + $(if ($location) { $location } else { $shown })); exit 7 }",
+	].join("; ");
+}
+
+/** A refusal from a Windows mount script, as a typed error that says what happened and the fix. */
+function windowsMountRefusal(
+	exitCode: number,
+	stdout: string,
+	context: { readonly imagePath: string; readonly mountPoint: string },
+): SnapshotError | undefined {
+	const detail =
+		stdout
+			.split(/\r?\n/u)
+			.map((line) => line.split("\t"))
+			.find(([tag]) => tag === "CLASH" || tag === "IDENTITY" || tag === "FOREIGN" || tag === "LINK")?.[1]
+			?.trim() ?? "";
+	const { imagePath, mountPoint } = context;
+	let message: string | undefined;
+	if (exitCode === WINDOWS_MOUNT_CLASH) {
+		message =
+			`Can't attach the worktree image "${imagePath}": the attached disk image "${detail}" has the same disk identity, ` +
+			"so Windows would show one image's files in the other's folder. They are copies of the same snapshot chain. " +
+			"Close the session that uses the other worktree (its save detaches it), then try again; to use both at once, fork one into a new chain with `atomic snapshots fork`.";
+	} else if (exitCode === WINDOWS_MOUNT_IDENTITY) {
+		message = `Can't attach the worktree image "${imagePath}": Windows reports its partition as ${detail}, not the partition the image file holds. Nothing was mounted at "${mountPoint}".`;
+	} else if (exitCode === WINDOWS_MOUNT_FOREIGN) {
+		message =
+			`The folder "${mountPoint}" shows another disk's volume (${detail || "unknown"}), not this worktree's image "${imagePath}". ` +
+			`Atomic didn't attach or save anything there. Check that volume for edits made in the folder, then remove the mount point in an administrator shell (mountvol "${windowsFolder(mountPoint)}" /D) and try again.`;
+	} else if (exitCode === WINDOWS_MOUNT_NOT_MOUNT_POINT) {
+		message = `"${mountPoint}" is a link (${detail || "not a volume mount point"}), not a folder Atomic can attach a worktree image at. Remove the link or choose another folder.`;
+	}
+	return message === undefined ? undefined : new SnapshotError({ code: "mount-mismatch", message, retryable: false });
+}
+
+/**
+ * Gives a worktree image the disk identity of its chain before it is attached (Windows VHDX images only; other formats
+ * mount by path and keep theirs): two chains never share an identity, and every image of one chain carries the same
+ * one; without a chain it gets a fresh random identity. Call it only after the image's bytes were checked against
+ * what they should be: it changes the identity fields.
+ */
+export async function assignWorktreeImageIdentity(options: {
+	readonly imagePath: string;
+	readonly format: WorktreeImageFormat;
+	readonly chain?: string;
+}): Promise<void> {
+	if (options.format !== "vhdx-ntfs") return;
+	await setVhdxIdentity(
+		options.imagePath,
+		options.chain !== undefined ? chainVhdxIdentity(options.chain) : randomVhdxIdentity(),
+	);
+}
+
+/** Makes `mountPoint` ready to mount at: the controller's own preparation when it has one, otherwise the folder. */
+export async function prepareMountFolder(controller: SnapshotMountController, mountPoint: string): Promise<void> {
+	if (typeof controller.prepareMountPoint === "function") await controller.prepareMountPoint(mountPoint);
+	else await mkdir(mountPoint, { recursive: true });
 }
 
 function windowsBusyError(mountPoint: string, holders: readonly string[]): SnapshotError {
@@ -1694,7 +1833,37 @@ function createWindowsMountController(): SnapshotMountController {
 		return res;
 	};
 
+	const prepareMountPoint = async (mountPoint: string): Promise<void> => {
+		try {
+			if ((await stat(mountPoint)).isDirectory()) return;
+		} catch {
+			// Missing, or a mount point whose volume is gone.
+		}
+		try {
+			await mkdir(mountPoint, { recursive: true });
+			return;
+		} catch {
+			// Node can't create or see through a mount point whose volume is gone (ENOENT): the script below removes it.
+		}
+		const res = await runPsRaw(windowsPrepareMountPointScript(mountPoint));
+		const refusal = windowsMountRefusal(res.exitCode, res.stdout, { imagePath: "", mountPoint });
+		if (refusal) throw refusal;
+		if (res.exitCode !== 0) {
+			const msg = res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`;
+			if (/access is denied|requires elevation|administrator|unauthorized/iu.test(msg)) {
+				throw windowsPrivilegesError(`prepare the mount folder "${mountPoint}"`, msg);
+			}
+			throw new SnapshotError({
+				code: "io",
+				message: `Failed to prepare the mount folder "${mountPoint}": ${msg}`,
+				retryable: false,
+			});
+		}
+	};
+
 	return {
+		prepareMountPoint,
+
 		async createImage({ imagePath, sizeBytes, format, signal }) {
 			if (format !== "vhdx-ntfs") {
 				throw new SnapshotError({
@@ -1709,12 +1878,26 @@ function createWindowsMountController(): SnapshotMountController {
 		},
 
 		async mount({ imagePath, mountPoint, signal }) {
-			await mkdir(mountPoint, { recursive: true });
-			await runPs(
-				windowsMountImageScript(imagePath, mountPoint),
-				`mount VHDX "${imagePath}" at "${mountPoint}"`,
-				signal,
-			);
+			await prepareMountPoint(mountPoint);
+			// A file whose log wasn't written back can't be read before attaching; the checks after attaching still run.
+			const identity = await readVhdxIdentity(imagePath).catch(() => undefined);
+			const expected = identity
+				? { diskGuid: identity.diskGuid, partitionGuids: identity.partitions.map((p) => p.uniqueGuid) }
+				: undefined;
+			const res = await runPsRaw(windowsMountImageScript(imagePath, mountPoint, expected), signal);
+			const refusal = windowsMountRefusal(res.exitCode, res.stdout, { imagePath, mountPoint });
+			if (refusal) throw refusal;
+			if (res.exitCode !== 0) {
+				const msg = res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`;
+				if (/access is denied|requires elevation|administrator|unauthorized/iu.test(msg)) {
+					throw windowsPrivilegesError(`mount VHDX "${imagePath}" at "${mountPoint}"`, msg);
+				}
+				throw new SnapshotError({
+					code: "io",
+					message: `Failed to mount VHDX "${imagePath}" at "${mountPoint}": ${msg}`,
+					retryable: false,
+				});
+			}
 			const previousCwd = cwdToRestoreByMount.get(resolve(mountPoint).toUpperCase());
 			if (previousCwd !== undefined) {
 				cwdToRestoreByMount.delete(resolve(mountPoint).toUpperCase());
@@ -1723,6 +1906,20 @@ function createWindowsMountController(): SnapshotMountController {
 				} catch {
 					// The process keeps its current folder.
 				}
+			}
+		},
+
+		async verifyMountIdentity({ imagePath, mountPoint, signal }: SnapshotMountContext): Promise<void> {
+			const res = await runPsRaw(windowsVerifyMountScript(imagePath, mountPoint), signal);
+			const refusal = windowsMountRefusal(res.exitCode, res.stdout, { imagePath, mountPoint });
+			if (refusal) throw refusal;
+			if (res.exitCode !== 0) {
+				const msg = res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`;
+				throw new SnapshotError({
+					code: "io",
+					message: `Failed to check which volume "${mountPoint}" shows: ${msg}`,
+					retryable: false,
+				});
 			}
 		},
 
@@ -2345,6 +2542,7 @@ async function detachForDiff(
 	controller: SnapshotMountController,
 	context: SnapshotCheckpointContext,
 ): Promise<{ readonly cleanImageStamp: BackingFileStatStamp; readonly forcedWhileInUse?: readonly string[] }> {
+	if (typeof controller.verifyMountIdentity === "function") await controller.verifyMountIdentity(context);
 	const detached = await controller.unmount(context);
 	if (typeof controller.isMounted === "function" && (await controller.isMounted(context.mountPoint))) {
 		throw new SnapshotError({

@@ -55,6 +55,7 @@ import {
 	assertImageHostRoom,
 	assertNoWorktreeWriteErrorSinceMount,
 	backingFileUnchanged,
+	assignWorktreeImageIdentity,
 	cloneImageReflinkOrCopy,
 	fdatasyncFile,
 	formatBytesHuman,
@@ -62,6 +63,7 @@ import {
 	linuxImageUnchangedSince,
 	measureImageHostSpace,
 	platformImageFormat,
+	prepareMountFolder,
 	readBackingFileStamp,
 	readFdStatStamp,
 	remountAfterFailedRelease,
@@ -1152,7 +1154,9 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 			: join(stateDir, `worktree${imageExtensionForFormat(format)}`);
 		await assertImageHostRoom(dirname(imagePath), base.imageBytes);
 		const cloned = await cloneImageReflinkOrCopy(ensured.filePath, imagePath, { mode: 0o600 });
-		await mkdir(mountPoint, { recursive: true });
+		const chain = resolveChainKey({ config, mintIfMissing: true });
+		await assignWorktreeImageIdentity({ imagePath, format, chain });
+		await prepareMountFolder(controller, mountPoint);
 		const mountedAt = await readClock();
 		await controller.mount({ imagePath, mountPoint, format, signal: options.signal });
 		const imageStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
@@ -1160,7 +1164,6 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 			() => undefined,
 		);
 
-		const chain = resolveChainKey({ config, mintIfMissing: true });
 		await writeChainMarker(stateDir, {
 			version: 2,
 			worktreeId,

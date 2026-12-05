@@ -60,6 +60,7 @@ export type SnapshotErrorCode =
 	| "restore-incomplete"
 	| "changed-during-save"
 	| "path-collision"
+	| "mount-mismatch"
 	| "no-quick-copy"
 	| "target-not-empty"
 	| "storage-not-found"
@@ -302,6 +303,16 @@ export interface SnapshotMountController {
 		readonly format: WorktreeImageFormat;
 		readonly signal?: AbortSignal;
 	}): Promise<void>;
+	/**
+	 * Makes `mountPoint` ready to mount at: creates the folder, and removes what an earlier attach left there after a
+	 * crash or power cut (a mount point whose volume is gone). Without it, Atomic creates the folder itself.
+	 */
+	prepareMountPoint?(mountPoint: string): Promise<void>;
+	/**
+	 * Checks that the folder shows the volume of `imagePath`, or no volume. Throws `mount-mismatch` when it shows
+	 * another disk image's volume, so a save never stores the wrong image.
+	 */
+	verifyMountIdentity?(context: SnapshotMountContext): Promise<void>;
 }
 
 /** Content-addressed prepared repository base metadata stored at `bases/<baseId>.json`. */

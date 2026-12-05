@@ -36,6 +36,7 @@ import {
 	fdatasyncFile,
 	imageExtensionForFormat,
 	platformImageFormat,
+	prepareMountFolder,
 	readBackingFileStamp,
 } from "./image-platform.js";
 import { sweepStalePidTempEntries } from "./markers.js";
@@ -966,7 +967,7 @@ export async function buildAndUploadSnapshotBase(
 				format,
 				signal: options.signal,
 			});
-			await mkdir(mountPoint, { recursive: true });
+			await prepareMountFolder(controller, mountPoint);
 			await controller.mount({ imagePath, mountPoint, format, signal: options.signal });
 			try {
 				if (options.repoUrl) {
