@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- PostgreSQL rolls back a serial-domain write transaction after at most five seconds idle between statements, so a stalled client cannot hold an advisory lock indefinitely. A connection already known to have failed before commit can be retried without replaying a commit that may have succeeded ([#7023](https://github.com/bastani-inc/atomic/issues/7023)).
+
 ## [0.10.28] - 2026-12-03
 
 ### Fixed

@@ -57,7 +57,14 @@ type ReservationRow = SqliteRow & {
 	age_ms: number;
 };
 
-type Counter = "order" | "token";
+type ReservationCounterRow = SqliteRow & { name: "order" | "token"; value: number };
+
+type WakeRequestRow = SqliteRow & {
+	reservation_key: string;
+	owner_session_id: string;
+	child_name_json: string;
+	reservation_order: number | bigint;
+};
 
 type RenewedReservationRow = SqliteRow & {
 	reservation_key: string | null;
@@ -257,13 +264,22 @@ async function openRestoringReservationStoreInCatalog({
 			childTarget,
 			reservationKey ?? childTarget,
 		);
-	const next = async (executor: SqliteExecutor, counter: Counter): Promise<number> => {
-		const row = await executor.get<SqliteRow & { value: number }>(
-			`UPDATE ${counters} SET value = value + 1 WHERE name = ? RETURNING value`,
-			counter,
+	const nextToken = async (executor: SqliteExecutor): Promise<number> => {
+		const row = await executor.get<ReservationCounterRow>(
+			`UPDATE ${counters} SET value = value + 1 WHERE name = 'token' RETURNING value`,
 		);
-		if (row === undefined) throw new Error(`Missing ${counters} row ${counter}`);
+		if (row === undefined) throw new Error(`Missing ${counters} row token`);
 		return row.value;
+	};
+	const nextOrderAndToken = async (executor: SqliteExecutor): Promise<{ order: number; token: number }> => {
+		const rows = await executor.all<ReservationCounterRow>(
+			`UPDATE ${counters} SET value = value + 1 WHERE name IN ('order', 'token') RETURNING name, value`,
+		);
+		const order = rows.find((row) => row.name === "order")?.value;
+		const token = rows.find((row) => row.name === "token")?.value;
+		if (order === undefined || token === undefined)
+			throw new Error(`Missing ${counters} row ${order === undefined ? "order" : "token"}`);
+		return { order, token };
 	};
 	const end = (executor: SqliteExecutor, reservationKey: string, outcome: RestoringReservationEnd) =>
 		executor.run(
@@ -271,6 +287,15 @@ async function openRestoringReservationStoreInCatalog({
 			JSON.stringify(outcome),
 			reservationKey,
 		);
+	const endMany = async (executor: SqliteExecutor, keys: readonly string[], outcome: RestoringReservationEnd) => {
+		if (keys.length === 0) return;
+		await executor.run(
+			`UPDATE ${table} SET end_json = ?, ended_at = ${nowMs}
+			 WHERE reservation_key IN (SELECT value FROM ${jsonValues("?")})`,
+			JSON.stringify(outcome),
+			JSON.stringify(keys, wellFormed),
+		);
+	};
 	const owned = async (
 		executor: SqliteExecutor,
 		lease: RestoringReservationLease,
@@ -316,7 +341,7 @@ async function openRestoringReservationStoreInCatalog({
 					fencingToken =
 						existing.owner_session_id === request.ownerSessionId
 							? existing.fencing_token
-							: await next(tx, "token");
+							: await nextToken(tx);
 					await tx.run(
 						`UPDATE ${table} SET owner_session_id = ?, owner_broker_id = ?, "group" = ?, dormant = ?, wake = ?,
 						 wake_generation = ?, wake_requested = CASE WHEN ? = 1 THEN 0 ELSE wake_requested END,
@@ -337,18 +362,18 @@ async function openRestoringReservationStoreInCatalog({
 						request.reservationKey,
 					);
 				} else {
-					const order = await next(tx, "order");
-					fencingToken = await next(tx, "token");
+					const { order, token } = await nextOrderAndToken(tx);
+					fencingToken = token;
 					const targets = [request.childTarget];
 					for (const previous of await activeRowsForChild(tx, request.childTarget)) {
 						if (previous.child_target !== request.childTarget) continue;
 						const sameOwner = previous.owner_session_id === request.ownerSessionId;
 						const dormantInGroup = previous.dormant === 1 && previous.reservation_group === request.group;
 						if (!sameOwner && !dormantInGroup) continue;
-						await end(tx, previous.reservation_key, { outcome: "superseded", by: request.reservationKey });
 						mergeTargets(targets, JSON.parse(previous.targets_json) as string[]);
 						superseded.push(previous.reservation_key);
 					}
+					await endMany(tx, superseded, { outcome: "superseded", by: request.reservationKey });
 					await tx.run(
 						// An ended row under the same key is replaced whole: the columns this insert leaves out start from their defaults.
 						`INSERT INTO ${table}(reservation_key, "order", owner_session_id, owner_broker_id,
@@ -425,15 +450,15 @@ async function openRestoringReservationStoreInCatalog({
 		},
 		async takeWakeRequests(ownerBrokerId): Promise<RestoringReservationTakeWakeResult> {
 			if (ownerBrokerId.length === 0) return invalid("empty-broker-id");
+			const take: SqliteStatement = {
+				sql: `UPDATE ${table} SET wake_requested = 0
+					WHERE owner_broker_id = ? AND wake_requested = 1 AND end_json IS NULL
+					RETURNING reservation_key, owner_session_id, child_name AS child_name_json, "order" AS reservation_order`,
+				params: [ownerBrokerId],
+			};
 			return database.transaction(async (tx) => {
-				const rows = await tx.all<ReservationRow>(
-					`SELECT ${columns} FROM ${table}
-					 WHERE owner_broker_id = ? AND wake_requested = 1 AND end_json IS NULL ORDER BY "order"`,
-					ownerBrokerId,
-				);
-				for (const row of rows) {
-					await tx.run(`UPDATE ${table} SET wake_requested = 0 WHERE reservation_key = ?`, row.reservation_key);
-				}
+				const rows = await tx.all<WakeRequestRow>(take.sql, ...take.params);
+				rows.sort((a, b) => (a.reservation_order < b.reservation_order ? -1 : a.reservation_order > b.reservation_order ? 1 : 0));
 				return {
 					status: "taken",
 					requests: rows.map((row) => ({
@@ -442,7 +467,7 @@ async function openRestoringReservationStoreInCatalog({
 						childName: JSON.parse(row.child_name_json) as string,
 					})),
 				};
-			}, serial);
+			}, { ...serial, leading: [take] });
 		},
 		async renew(lease): Promise<RestoringReservationRenewResult> {
 			const bad = invalidLease(lease);
@@ -695,9 +720,9 @@ async function openRestoringReservationStoreInCatalog({
 						row.child_target === registered.childTarget &&
 						registered.groups.includes(row.reservation_group);
 					if (!own && !dormantChild) continue;
-					await end(tx, row.reservation_key, { outcome: "consumed" });
 					ended.push(row.reservation_key);
 				}
+				await endMany(tx, ended, { outcome: "consumed" });
 				return { status: "consumed", reservationKeys: ended };
 			}, serial);
 		},
