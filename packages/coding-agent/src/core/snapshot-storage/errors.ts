@@ -83,18 +83,23 @@ export function isSnapshotConfigError(error: unknown): error is SnapshotConfigEr
 }
 
 /**
- * Standard actionable error when snapshots are enabled without an explicit `snapshots.storage` URL.
+ * The one error for missing snapshot storage. Every surface reports this text, so it names each way to set
+ * storage (settings, CLI, environment, SDK, RPC) and links the storage guide. `requested` says whether snapshots
+ * are turned on, in which case nothing is being saved until storage is set.
  */
-export function storageNotConfiguredError(source: SnapshotConfigSource): SnapshotConfigError {
+export function storageNotConfiguredError(source: SnapshotConfigSource, requested = true): SnapshotConfigError {
 	return new SnapshotConfigError({
 		code: "no-storage",
 		source,
 		field: "snapshots.storage",
-		summary: "Snapshots are enabled, but no snapshot storage is set",
+		summary: requested
+			? "Snapshots are turned on, but no snapshot storage is set, so no snapshots are being saved"
+			: "No snapshot storage is set",
 		hint:
-			'Set snapshots.storage to an az://, s3://, gs://, or file:// URL (in settings.json under "snapshots.storage", ' +
-			"with --snapshots-storage <url>, with ATOMIC_SNAPSHOTS_STORAGE, via SDK snapshots.storage, or via RPC set_snapshots), " +
-			`or set snapshots.enabled to false. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
+			"Set an az://, s3://, gs://, or file:// URL with `atomic snapshots on --storage <url>` (saved in settings.json as snapshots.storage), " +
+			"--snapshots-storage <url>, ATOMIC_SNAPSHOTS_STORAGE=<url>, the SDK option snapshots.storage, or the RPC command set_snapshots" +
+			(requested ? "; or turn snapshots off with `atomic snapshots off`" : "") +
+			`. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
 	});
 }
 

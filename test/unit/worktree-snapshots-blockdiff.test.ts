@@ -29,14 +29,13 @@ import {
 	listSnapshotGenerations,
 	prepareSnapshotBase,
 	restoreSnapshot,
-	reverifyCachedBaseIfDue,
 	rollbackSnapshot,
 	SnapshotError,
 	type SnapshotMountContext,
 	type SnapshotMountController,
 	type SnapshotRestoreProgress,
 	saveSnapshot,
-	snapshotState,
+	snapshotHead,
 	snapshotStatus,
 } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
@@ -54,6 +53,7 @@ import {
 	PINNED_XFS_MKFS_ARGS,
 	platformImageFormat,
 	restoreSnapshotInternal,
+	reverifyCachedBaseIfDue,
 	worktreeIdForMountPoint,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { assertRpcSuccess } from "../../packages/coding-agent/src/modes/rpc/rpc-error-decoding.js";
@@ -646,7 +646,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		if (noChain.status === "conversation-only") {
 			assert.equal(noChain.error?.code, "no-chain");
 		}
-		const noChainState = await snapshotState({ cwd: mountB, snapshots, agentDir, env: {} });
+		const noChainState = await snapshotHead({ cwd: mountB, snapshots, agentDir, env: {} });
 		assert.equal(noChainState.saved, false);
 		if (!noChainState.saved) assert.equal(noChainState.error?.code, "no-chain");
 
@@ -1250,7 +1250,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		if (!gen2.saved) throw new Error("unreachable");
 		assert.equal(gen2.generation, 2);
 
-		// `listSnapshotGenerations` and `snapshotState` expose `head.attestation` BEFORE wake!
+		// `listSnapshotGenerations` and `snapshotHead` expose `head.attestation` BEFORE wake!
 		const listed = await listSnapshotGenerations({
 			cwd: mountA,
 			chain: "attested-chain",
@@ -1264,7 +1264,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 			generation: 2,
 			baseId: prepared.base.baseId,
 		});
-		const state2 = await snapshotState({ cwd: mountA, chain: "attested-chain", snapshots, agentDir, env: {} });
+		const state2 = await snapshotHead({ cwd: mountA, chain: "attested-chain", snapshots, agentDir, env: {} });
 		assert.equal(state2.head?.generation, 2);
 		assert.deepEqual(state2.head?.attestation, listed.head?.attestation);
 
@@ -1379,7 +1379,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		assert.equal(skipped.skippedUnacknowledged, 2);
 	});
 
-	test("ATOMIC_SETTINGS_SOURCES=env,flags ignores hostile project and user settings.json, removed pre-0.11 keys emit notices, and blockdiff create never falls back silently", async () => {
+	test("ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags ignores hostile project and user settings.json, removed pre-0.11 keys emit notices, and blockdiff create never falls back silently", async () => {
 		const root = makeTempDir("atomic-img-isolation-");
 		const storeDir = join(root, "store");
 		const agentDir = join(root, "agent");
@@ -1416,7 +1416,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 			}),
 		);
 
-		// 1. Without `ATOMIC_SETTINGS_SOURCES`, `atomic snapshots status` prints plain notices for every removed key.
+		// 1. Without `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES`, `atomic snapshots status` prints plain notices for every removed key.
 		const statusJsonLines: string[] = [];
 		await runSnapshotsCommand(["status", "--json"], {
 			cwd: mountA,
@@ -1434,12 +1434,12 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		assert.ok(removedKeys.has("snapshots.pool"));
 		assert.ok(removedKeys.has("resume.setupCommand"));
 
-		// 2. With `ATOMIC_SETTINGS_SOURCES=env,flags`, both hostile project and user settings.json are completely ignored.
+		// 2. With `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags`, both hostile project and user settings.json are completely ignored.
 		const mock = createMockMountController();
 		const baseSize = 16 * 1024 * 1024;
 		const envHost: NodeJS.ProcessEnv = {
 			...process.env,
-			ATOMIC_SETTINGS_SOURCES: "env,flags",
+			ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env,flags",
 			ATOMIC_SNAPSHOTS: "1",
 			ATOMIC_SNAPSHOTS_STORAGE: fileUrl(storeDir),
 			ATOMIC_SNAPSHOTS_CHAIN: "isolated-chain",
@@ -1474,7 +1474,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		});
 		writeImageBlock(initA.imagePath, 4096 * 2, 0x55);
 
-		// Run CLI `atomic snapshots save --json --image ... --base ...` with `ATOMIC_SETTINGS_SOURCES=env,flags`!
+		// Run CLI `atomic snapshots save --json --image ... --base ...` with `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags`!
 		const saveOut: string[] = [];
 		const saveCode = await runSnapshotsCommand(
 			["save", "--json", "--image", initA.imagePath, "--base", prepared.base.baseId],
@@ -2086,8 +2086,8 @@ while True:
 		writeFileSync(join(deadTmp, "orphan.bdiff"), "stale");
 		writeFileSync(join(liveTmp, "active.bdiff"), "live");
 
-		// 1. snapshotState recognizes the pending-save head, repairs chain.json, and reports saved:true!
-		const st = await snapshotState({ cwd: mountA, chain: "crash-chain", snapshots, agentDir, env: {} });
+		// 1. snapshotHead recognizes the pending-save head, repairs chain.json, and reports saved:true!
+		const st = await snapshotHead({ cwd: mountA, chain: "crash-chain", snapshots, agentDir, env: {} });
 		assert.equal(st.saved, true);
 		if (!st.saved) throw new Error("unreachable");
 		assert.equal(st.generation, 1);

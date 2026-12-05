@@ -406,7 +406,7 @@ export type SnapshotSaveReport =
 			readonly ms: number;
 	  };
 
-export type SnapshotStateReport =
+export type SnapshotHeadReport =
 	| {
 			readonly saved: true;
 			readonly snapshotId: string | null;
@@ -471,9 +471,14 @@ export type SnapshotRestoreReport =
 	  };
 
 export interface SnapshotStatusReport {
+	/** Whether snapshots are turned on: what the highest layer that sets `snapshots.enabled` asks for. */
 	readonly enabled: boolean;
-	/** True only when snapshots are enabled AND valid snapshot storage is configured. */
-	readonly active?: boolean;
+	/**
+	 * True only when snapshots are turned on AND snapshot storage is valid: snapshots are being saved. When `enabled` is
+	 * true and `active` is false, nothing is saved and `configError` says why.
+	 */
+	readonly active: boolean;
+	/** The layer `enabled` came from. */
 	readonly source: SnapshotSettingLayer;
 	readonly storage?: string;
 	readonly storageType?: SnapshotStorageKind;
@@ -524,6 +529,7 @@ export interface SnapshotStatusReport {
 		readonly baseId?: string;
 		readonly engine?: BlockdiffActiveEngine;
 	};
+	/** Why snapshots are not active although turned on, why the storage URL is invalid, or which setting does not resolve. */
 	readonly configError?: {
 		readonly code: SnapshotErrorCode;
 		readonly message: string;
@@ -666,7 +672,7 @@ export interface ForkSnapshotReport {
 	readonly ms: number;
 }
 
-export interface SnapshotStateOptions {
+export interface SnapshotHeadOptions {
 	readonly cwd: string;
 	readonly chain?: string;
 	readonly imagePath?: string;
@@ -736,7 +742,7 @@ export interface AgentSessionSnapshotsHandle {
 		readonly signal?: AbortSignal;
 	}): Promise<SnapshotSaveReport>;
 	status(): Promise<SnapshotStatusReport>;
-	state(options?: { readonly signal?: AbortSignal }): Promise<SnapshotStateReport>;
+	head(options?: { readonly signal?: AbortSignal }): Promise<SnapshotHeadReport>;
 }
 
 export interface AgentSessionCloseOptions {
@@ -745,6 +751,23 @@ export interface AgentSessionCloseOptions {
 }
 
 export const SNAPSHOT_POINTER_CUSTOM_TYPE = "atomic.snapshot";
+
+/**
+ * The small record a session keeps for each saved generation (custom entry `atomic.snapshot`). It names where the
+ * snapshot lives; the snapshot data itself stays in snapshot storage.
+ */
+export interface SessionSnapshotPointer {
+	readonly version: 3;
+	readonly snapshotId: string;
+	readonly chain: string;
+	readonly generation: number;
+	readonly storageUrl: string;
+	readonly manifestKey: string;
+	readonly manifestSha256: string;
+	readonly baseId: string;
+	readonly baseRawSha256: string;
+	readonly savedAt: string;
+}
 export const LEGACY_SNAPSHOT_TOMBSTONE_TYPE = "atomic.snapshot.removed";
 export const DEFAULT_WORKTREE_IMAGE_BYTES = 20 * 1024 * 1024 * 1024;
 export const DEFAULT_MAX_DIFF_BYTES = 4 * 1024 * 1024 * 1024;

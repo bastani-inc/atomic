@@ -112,7 +112,9 @@ describe("snapshot storage URL parsing, key validation, and error redaction", ()
 				assert.match(err.message, /snapshots\.storage/);
 				assert.match(err.message, /--snapshots-storage/);
 				assert.match(err.message, /ATOMIC_SNAPSHOTS_STORAGE/);
-				assert.match(err.message, /snapshots\.enabled to false/);
+				assert.match(err.message, /atomic snapshots on --storage <url>/);
+				assert.match(err.message, /the SDK option snapshots\.storage/);
+				assert.match(err.message, /the RPC command set_snapshots/);
 				assert.ok(err.message.includes(SNAPSHOT_CLOUD_STORAGE_DOCS_URL));
 				assert.doesNotMatch(err.message, /\bbackend\b/i);
 				return true;
@@ -121,7 +123,15 @@ describe("snapshot storage URL parsing, key validation, and error redaction", ()
 
 		const err = storageNotConfiguredError("settings");
 		assert.equal(err.code, "no-storage");
-		assert.match(err.message, /Snapshots are enabled, but no snapshot storage is set/);
+		assert.match(
+			err.message,
+			/Snapshots are turned on, but no snapshot storage is set, so no snapshots are being saved/,
+		);
+		assert.match(err.message, /turn snapshots off with `atomic snapshots off`/);
+
+		const offErr = storageNotConfiguredError("cli", false);
+		assert.match(offErr.message, /^No snapshot storage is set \(no-storage\)\./);
+		assert.doesNotMatch(offErr.message, /turned on|atomic snapshots off/);
 	});
 
 	it("rejects database URLs and unknown schemes with bad-storage-url", () => {

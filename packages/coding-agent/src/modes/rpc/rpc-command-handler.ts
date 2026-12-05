@@ -4,6 +4,7 @@ import type { Api, Model } from "@bastani/atomic-ai/compat";
 import { type LongTimeout, setLongTimeout } from "@bastani/atomic-timers";
 import type { KeyId } from "@bastani/atomic-tui";
 import type { AgentSession } from "../../core/agent-session.js";
+import type { AgentSessionInternalSurface } from "../../core/agent-session-methods.ts";
 import { type AgentSessionRuntime, HOST_STARTED_SESSION } from "../../core/agent-session-runtime.ts";
 import { THINKING_LEVELS } from "../../core/agent-session-types.js";
 import { asyncScope } from "../../core/async-scope.ts";
@@ -30,8 +31,11 @@ import {
 } from "../../core/snapshot-storage/index.js";
 import {
 	forkSnapshot,
+	isSnapshotError,
 	listSnapshotGenerations,
 	readChainMarker,
+	resolveEffectiveSnapshotConfig,
+	resolveEffectiveSnapshotEnabledRequest,
 	resolveWorktreeStateDir,
 	rollbackSnapshot,
 	type SnapshotSdkOptions,
@@ -210,31 +214,21 @@ export function createRpcCommandHandler({
 		chain?: string;
 		credential?: SnapshotCredential;
 	} = {};
+	/** The snapshot layers of `session` as its saves resolve them, with `rpc` standing in for the RPC layer. */
+	const sessionSnapshotLayers = (session: AgentSession, rpc: SnapshotSdkOptions | undefined) => {
+		const internal = session as unknown as AgentSessionInternalSurface;
+		return {
+			cwd: runtimeHost.services.cwd,
+			agentDir: runtimeHost.services.agentDir,
+			...(internal._snapshotsOptions !== undefined ? { sdk: internal._snapshotsOptions } : {}),
+			...(rpc !== undefined && Object.keys(rpc).length > 0 ? { rpc } : {}),
+		};
+	};
 	const currentRpcSnapshotsState = async (session: AgentSession): Promise<RpcSnapshotsState> => {
+		const layers = sessionSnapshotLayers(session, rpcSnapshotsOverride);
 		try {
-			const hasRpcOverride =
-				rpcSnapshotsOverride.enabled !== undefined ||
-				rpcSnapshotsOverride.storage !== undefined ||
-				rpcSnapshotsOverride.chain !== undefined ||
-				rpcSnapshotsOverride.credential !== undefined;
-			const sdkOptions = (session as unknown as { _snapshotsOptions?: SnapshotSdkOptions })._snapshotsOptions;
-			const cfg = session.settingsManager.getSnapshotStorageConfig(
-				{
-					agentDir: runtimeHost.services.agentDir,
-					cwd: runtimeHost.services.cwd,
-					...(sdkOptions ? { sdk: { ...sdkOptions } } : {}),
-					rpc: hasRpcOverride ? rpcSnapshotsOverride : undefined,
-				},
-				{ requireStorageWhenEnabled: false },
-			);
-			const missingStorageError =
-				cfg.enabled && cfg.storage === undefined
-					? {
-							code: "no-storage" as const,
-							message:
-								"Snapshots are enabled, but no snapshot storage URL is configured. Set snapshots.storage or pass a storage URL.",
-						}
-					: undefined;
+			const cfg = await resolveEffectiveSnapshotConfig({ ...layers, requireStorageWhenEnabled: false });
+			const storageError = cfg.storageError ? toSnapshotError(cfg.storageError) : undefined;
 			const effectiveChain = cfg.chain ?? (session.sessionId || undefined);
 			const effectiveChainSource = cfg.chain !== undefined ? cfg.chainSource : ("default" as const);
 			const credential =
@@ -242,7 +236,7 @@ export function createRpcCommandHandler({
 				(cfg.credentialFile !== undefined ? { type: "file", source: "file" as const } : undefined);
 			let last: RpcSnapshotsState["last"];
 			try {
-				const { stateDir } = await resolveWorktreeStateDir(cfg.imageDir, runtimeHost.services.cwd);
+				const { stateDir } = await resolveWorktreeStateDir(cfg.imageDir, layers.cwd);
 				const marker = await readChainMarker(stateDir);
 				if (marker?.snapshotId) {
 					last = {
@@ -258,6 +252,7 @@ export function createRpcCommandHandler({
 			}
 			return {
 				enabled: cfg.enabled,
+				active: cfg.active,
 				source: cfg.enabledSource,
 				...(cfg.storage !== undefined ? { storage: cfg.storage } : {}),
 				...(cfg.storageType !== undefined ? { storageType: cfg.storageType } : {}),
@@ -267,13 +262,17 @@ export function createRpcCommandHandler({
 				engine: cfg.engine,
 				...(credential !== undefined ? { credential } : {}),
 				...(last !== undefined ? { last } : {}),
-				...(missingStorageError !== undefined ? { configError: missingStorageError } : {}),
+				...(storageError !== undefined
+					? { configError: { code: storageError.code, message: storageError.message } }
+					: {}),
 			};
 		} catch (error) {
 			const snapErr = toSnapshotError(error);
+			const request = await resolveEffectiveSnapshotEnabledRequest(layers);
 			return {
-				enabled: false,
-				source: "default",
+				enabled: request.enabled,
+				active: false,
+				source: request.source,
 				storageSource: "default",
 				engine: "auto",
 				configError: { code: snapErr.code, message: snapErr.message },
@@ -848,14 +847,10 @@ export function createRpcCommandHandler({
 					else if (command.chain !== undefined) nextRpcOverride.chain = command.chain;
 					if (command.credential !== undefined) nextRpcOverride.credential = command.credential;
 
-					const preview = session.settingsManager.getSnapshotStorageConfig(
-						{
-							agentDir: runtimeHost.services.agentDir,
-							cwd: runtimeHost.services.cwd,
-							rpc: nextRpcOverride,
-						},
-						{ requireStorageWhenEnabled: true },
-					);
+					const preview = await resolveEffectiveSnapshotConfig({
+						...sessionSnapshotLayers(session, nextRpcOverride),
+						requireStorageWhenEnabled: true,
+					});
 					if (command.credential !== undefined) {
 						if (!preview.storageType || !preview.storage) {
 							return createRpcErrorResponse(
@@ -897,7 +892,7 @@ export function createRpcCommandHandler({
 					const nextState = await currentRpcSnapshotsState(session);
 					return createRpcSuccessResponse(id, "set_snapshots", nextState);
 				} catch (error) {
-					if (isSnapshotConfigError(error) || isSnapshotStoreError(error)) {
+					if (isSnapshotError(error) || isSnapshotConfigError(error) || isSnapshotStoreError(error)) {
 						return createRpcErrorResponse(id, "set_snapshots", error.message, error);
 					}
 					throw error;
