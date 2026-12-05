@@ -532,7 +532,7 @@ function modelGlobals(
 			model: ModelTypeMap[TType],
 			context: TContext,
 			callOptions: unknown,
-			noteHeaders: (headers: ProviderHeaders) => ProviderHeaders,
+			noteHeaders: (headers: ProviderHeaders) => Promise<ProviderHeaders>,
 		) => Promise<TResult>,
 	): Promise<TResult> => {
 		const listHint = `List the ${type} models you can use with models.getAvailableOfType("${type}").`;
@@ -568,22 +568,24 @@ function modelGlobals(
 		calls.push(record);
 		publish();
 		const start = performance.now();
-		// The headers the request is sent with, so its error never shows their credentials.
-		let sentHeaders: ProviderHeaders = {};
-		const noteHeaders = (headers: ProviderHeaders) => {
-			sentHeaders = headers;
+		// The credentials the request is sent with, read as it is sent, so its error never shows them.
+		const sentSecrets: string[] = [];
+		const providerSecrets = async (headers?: ProviderHeaders) => {
+			const auth = await models.getProviderAuth(model.provider).catch(() => undefined);
+			return requestSecrets(auth?.auth.apiKey, { ...auth?.auth.headers, ...headers }, auth?.env);
+		};
+		const noteHeaders = async (headers: ProviderHeaders) => {
+			sentSecrets.push(...(await providerSecrets(headers)));
 			return headers;
 		};
 		const result = await limit(() => run(model, checked, checkedOptions, noteHeaders));
 		record.durationMs = performance.now() - start;
 		record.status = result.stopReason === "stop" ? "ok" : result.stopReason === "aborted" ? "cancelled" : "error";
 		if (result.errorMessage) {
-			const auth = await models.getProviderAuth(model.provider).catch(() => undefined);
-			// Redact before cutting: a cut credential may no longer look like one.
-			result.errorMessage = redactRequestErrorText(
-				result.errorMessage,
-				requestSecrets(auth?.auth.apiKey, { ...auth?.auth.headers, ...sentHeaders }, auth?.env),
-			);
+			// Also the provider's credentials now, in case they changed after the request was sent. Redact before
+			// cutting: a cut credential may no longer look like one.
+			const secrets = [...new Set([...sentSecrets, ...(await providerSecrets())])];
+			result.errorMessage = redactRequestErrorText(result.errorMessage, secrets);
 			record.error = result.errorMessage.slice(0, 500);
 		}
 		if (result.usage) {
