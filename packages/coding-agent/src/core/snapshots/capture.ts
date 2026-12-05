@@ -22,6 +22,7 @@ import {
 	DEFAULT_SNAPSHOT_GRACE_SECONDS,
 	dataObjectKey,
 	getManifest,
+	isSnapshotStoreError,
 	MAX_SNAPSHOT_CHUNK_SIZE_BYTES,
 	manifestObjectKey,
 	openSnapshotObjectStore,
@@ -446,76 +447,96 @@ export interface InternalSnapshotStatusOptions extends SnapshotStatusOptions {
 	readonly rpc?: SnapshotSdkOptions;
 }
 
+/** Which chain and generation named a manifest, so a failure to load it can say what to restore instead. */
+export interface ManifestLoadContext {
+	readonly chain?: string;
+	readonly generation?: number;
+}
+
+function corruptManifestError(
+	snapshotId: string,
+	context: ManifestLoadContext | undefined,
+	problem: string,
+	cause?: unknown,
+): SnapshotError {
+	const chain = context?.chain;
+	const which =
+		chain !== undefined && context?.generation !== undefined
+			? `Generation ${context.generation} of chain "${chain}" (snapshot "${snapshotId}")`
+			: chain !== undefined
+				? `Snapshot "${snapshotId}" on chain "${chain}"`
+				: `Snapshot "${snapshotId}"`;
+	const chainFlag = chain !== undefined ? chain : "<chain>";
+	return new SnapshotError({
+		code: "corrupt",
+		message:
+			`${which} cannot be used: ${problem}. ` +
+			`Run \`atomic snapshots list --chain ${chainFlag}\` to see its other generations, then restore a good one with ` +
+			`\`atomic snapshots rollback --chain ${chainFlag} --generation <n>\`, or continue from it on a new chain with ` +
+			`\`atomic snapshots fork --from-chain ${chainFlag} --generation <n>\`.`,
+		retryable: false,
+		...(cause !== undefined ? { cause } : {}),
+	});
+}
+
 /** Loads and strictly validates a v3 chunked disk-image manifest from storage (verifying SHA-256, hashes, keys, and bounds). */
 export async function loadImageManifestV3(
 	store: SnapshotObjectStore,
 	snapshotId: string,
 	expectedSha256?: string,
 	signal?: AbortSignal,
+	context?: ManifestLoadContext,
 ): Promise<BlockdiffImageManifestV3> {
 	assertValidSnapshotId(snapshotId);
 	if (expectedSha256 !== undefined && !SHA256_HEX_RE.test(expectedSha256)) {
-		throw new SnapshotError({
-			code: "corrupt",
-			message: `Expected manifest SHA-256 for "${snapshotId}" is not a valid 64-character hex digest.`,
-			retryable: false,
-		});
+		throw corruptManifestError(snapshotId, context, "the manifest checksum recorded for it is not a SHA-256 digest");
 	}
-	const manifestKey = manifestObjectKey(snapshotId);
-	let manifestMeta: Awaited<ReturnType<SnapshotObjectStore["head"]>>;
 	let raw: Uint8Array | undefined;
 	try {
-		manifestMeta = await store.head(manifestKey, { signal });
+		const manifestMeta = await store.head(manifestObjectKey(snapshotId), { signal });
 		if (!manifestMeta) {
-			throw new SnapshotError({
-				code: "corrupt",
-				message: `Snapshot manifest "${snapshotId}" is missing from storage.`,
-				retryable: false,
-			});
+			throw corruptManifestError(snapshotId, context, "its manifest is missing from storage");
 		}
 		if (manifestMeta.size > MAX_MANIFEST_JSON_BYTES) {
-			throw new SnapshotError({
-				code: "corrupt",
-				message: `Snapshot manifest "${snapshotId}" is ${manifestMeta.size} bytes, exceeding the ${MAX_MANIFEST_JSON_BYTES}-byte manifest limit.`,
-				retryable: false,
-			});
+			throw corruptManifestError(
+				snapshotId,
+				context,
+				`its manifest is ${manifestMeta.size} bytes, over the ${MAX_MANIFEST_JSON_BYTES}-byte limit for a manifest`,
+			);
 		}
 		raw = await getManifest(store, snapshotId, { expectedSha256, signal });
 	} catch (error) {
+		if (error instanceof SnapshotError) throw error;
+		if (isSnapshotStoreError(error) && error.code === "corrupt") {
+			throw corruptManifestError(
+				snapshotId,
+				context,
+				"its stored manifest does not match the checksum recorded for it",
+				error,
+			);
+		}
 		throw toSnapshotError(error);
 	}
 	if (!raw) {
-		throw new SnapshotError({
-			code: "corrupt",
-			message: `Snapshot manifest "${snapshotId}" is missing from storage.`,
-			retryable: false,
-		});
+		throw corruptManifestError(snapshotId, context, "its manifest is missing from storage");
 	}
 	let parsed: Partial<BlockdiffImageManifestV3>;
 	try {
 		parsed = JSON.parse(new TextDecoder().decode(raw)) as Partial<BlockdiffImageManifestV3>;
-	} catch (error) {
-		throw new SnapshotError({
-			code: "corrupt",
-			message: `Snapshot manifest "${snapshotId}" is not valid JSON.`,
-			retryable: false,
-			cause: error,
-		});
+	} catch {
+		throw corruptManifestError(snapshotId, context, "its manifest is not valid JSON");
 	}
-	return validateImageManifestV3(parsed, snapshotId);
+	return validateImageManifestV3(parsed, snapshotId, context);
 }
 
 /** Validates an in-memory or parsed Manifest v3 payload before publication or restore. */
 export function validateImageManifestV3(
 	parsed: Partial<BlockdiffImageManifestV3>,
 	snapshotId: string,
+	context?: ManifestLoadContext,
 ): BlockdiffImageManifestV3 {
 	const failCorrupt = (detail: string): never => {
-		throw new SnapshotError({
-			code: "corrupt",
-			message: `Snapshot manifest "${snapshotId}" failed validation: ${detail}`,
-			retryable: false,
-		});
+		throw corruptManifestError(snapshotId, context, `its manifest is invalid (${detail})`);
 	};
 	if (
 		parsed.version !== 3 ||
@@ -910,6 +931,7 @@ export async function listSnapshotGenerations(options: ListSnapshotGenerationsOp
 			headState.head.snapshotId,
 			headState.head.manifestSha256,
 			options.signal,
+			{ chain, generation: headState.head.generation },
 		);
 		assertHeadMatchesManifest(chain, headState.head, headManifest);
 		return {
@@ -1199,12 +1221,17 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 					changedCount: 0,
 				};
 			}
+			let headManifestError: SnapshotError | undefined;
 			const headManifest = await loadImageManifestV3(
 				store,
 				headState.head.snapshotId,
 				headState.head.manifestSha256,
 				options.signal,
-			).catch(() => undefined);
+				{ chain, generation: headState.head.generation },
+			).catch((error: unknown) => {
+				headManifestError = toSnapshotError(error);
+				return undefined;
+			});
 			const headSummary = headManifest ? buildHeadSummary(headState, headManifest) : undefined;
 			let effectiveMarker = localMarker;
 			const pendingSave = await readPendingSaveMarker(stateDir);
@@ -1236,7 +1263,7 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 						imageClean = false;
 					}
 				}
-				if (imageClean) {
+				if (imageClean && !headManifestError) {
 					return {
 						saved: true,
 						snapshotId: headState.head.snapshotId,
@@ -1253,8 +1280,9 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 					baseId: effectiveMarker.baseId,
 					...(headSummary ? { head: headSummary } : {}),
 					omitted: [],
-					changedPaths: [effectiveMarker.imagePath],
-					changedCount: 1,
+					changedPaths: imageClean ? [] : [effectiveMarker.imagePath],
+					changedCount: imageClean ? 0 : 1,
+					...(headManifestError ? { error: headManifestError } : {}),
 				};
 			}
 			return {
@@ -1270,6 +1298,7 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 				omitted: [],
 				changedPaths: [],
 				changedCount: 0,
+				...(headManifestError ? { error: headManifestError } : {}),
 			};
 		} finally {
 			await store.close();
@@ -1457,6 +1486,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					headState.head.snapshotId,
 					headState.head.manifestSha256,
 					options.signal,
+					{ chain, generation: headState.head.generation },
 				);
 			} catch (loadErr) {
 				const mapped = toSnapshotError(loadErr);

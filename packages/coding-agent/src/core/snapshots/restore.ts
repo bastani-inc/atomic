@@ -335,6 +335,7 @@ async function restoreSnapshotAttempt(
 				headState.head.snapshotId,
 				headState.head.manifestSha256,
 				options.signal,
+				{ chain, generation: headState.head.generation },
 			);
 		} catch (loadErr) {
 			if (await shouldRetryStalePrunedRead(loadErr)) {
@@ -357,7 +358,10 @@ async function restoreSnapshotAttempt(
 			manifestToApply =
 				record.snapshotId === headManifest.snapshotId
 					? headManifest
-					: await loadImageManifestV3(store, record.snapshotId, record.manifestSha256, options.signal);
+					: await loadImageManifestV3(store, record.snapshotId, record.manifestSha256, options.signal, {
+							chain,
+							generation: record.generation,
+						});
 			assertHistoryRecordMatchesManifest(chain, record, manifestToApply);
 		}
 
@@ -1307,6 +1311,7 @@ export async function forkSnapshot(options: ForkSnapshotOptions): Promise<ForkSn
 			sourceHead.head.snapshotId,
 			sourceHead.head.manifestSha256,
 			options.signal,
+			{ chain: options.fromChain, generation: sourceHead.head.generation },
 		);
 		assertHeadMatchesManifest(options.fromChain, sourceHead.head, sourceHeadManifest);
 		const sourceHistory = extractChainHistory(
@@ -1331,6 +1336,7 @@ export async function forkSnapshot(options: ForkSnapshotOptions): Promise<ForkSn
 						sourceRecord.snapshotId,
 						sourceRecord.manifestSha256,
 						options.signal,
+						{ chain: options.fromChain, generation: sourceRecord.generation },
 					);
 		assertHistoryRecordMatchesManifest(options.fromChain, sourceRecord, sourceManifest);
 		if (

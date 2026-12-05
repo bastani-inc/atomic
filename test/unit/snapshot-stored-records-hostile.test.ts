@@ -146,6 +146,15 @@ function validManifest(rng: Rng): Json {
 			createdAt: createdAt(i * 60_000),
 		};
 	});
+	const lineageRoll = rng();
+	const lineage =
+		generation === 1 && lineageRoll < 0.3
+			? { forkedFrom: { chain: "c0", generation: 1 + int(rng, 9), snapshotId: `snap-${hex(rng, 32)}` }, history: [] }
+			: generation > 1 && lineageRoll < 0.3
+				? { rolledBackFromGeneration: 1 + int(rng, generation - 1) }
+				: rng() < 0.5
+					? { attestation: { checkpointOf: `c1@${generation}` } }
+					: {};
 	return {
 		version: 3,
 		chain: "c1",
@@ -169,10 +178,7 @@ function validManifest(rng: Rng): Json {
 		},
 		engine: pick(rng, ENGINES),
 		...(history.length > 0 ? { history } : {}),
-		...(generation === 1 && rng() < 0.3
-			? { forkedFrom: { chain: "c0", generation: 1 + int(rng, 9), snapshotId: `snap-${hex(rng, 32)}` }, history: [] }
-			: {}),
-		...(generation > 1 && rng() < 0.3 ? { rolledBackFromGeneration: 1 + int(rng, generation - 1) } : {}),
+		...lineage,
 		blobs: [...new Set([base.compactKey, ...chunks.map((c) => c.dataKey)])].sort(),
 	};
 }
@@ -211,6 +217,7 @@ function manifestProblems(m: Json, requestedId: string): string[] {
 		fail("base is an object");
 	} else {
 		if (base.baseId !== m.baseId) fail("baseId equals base.baseId");
+		if (base.imageBytes !== m.imageBytes) fail("imageBytes equals the base's imageBytes");
 		if (!isDigest(base.rawSha256)) fail("base.rawSha256 is a SHA-256 digest");
 		else if (base.baseId !== computeBaseId(m.imageFormat, base.rawSha256))
 			fail("base.baseId is derived from imageFormat and base.rawSha256");
@@ -347,6 +354,8 @@ function manifestProblems(m: Json, requestedId: string): string[] {
 		if (m.generation !== 1 || !historyEmpty || m.rolledBackFromGeneration !== undefined)
 			fail("only generation 1 of a forked chain, with no history and no rollback, records forkedFrom");
 	}
+	if (m.attestation !== undefined && (m.forkedFrom !== undefined || m.rolledBackFromGeneration !== undefined))
+		fail("a rollback or fork generation carries no attestation");
 	const expectedBlobs = new Set([...(isObject(base) ? [base.compactKey] : []), ...dataKeys]);
 	if (
 		!Array.isArray(m.blobs) ||
@@ -538,6 +547,7 @@ function mutateManifest(rng: Rng, m: Json): string {
 	}
 	if (kind === 11) {
 		const op = pick(rng, ["rolledBack", "forkedFrom"]);
+		if (rng() < 0.3) m.attestation = { checkpointOf: "c9@9" };
 		if (op === "rolledBack") m.rolledBackFromGeneration = pick(rng, [m.generation, m.generation + 1, 0, "1"]);
 		else
 			m.forkedFrom = pick(rng, [
