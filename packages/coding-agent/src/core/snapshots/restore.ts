@@ -20,7 +20,8 @@ import { randomUUID } from "node:crypto";
 import { chmod, copyFile, mkdir, mkdtemp, rename, rm, symlink, unlink } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { blockdiffApply } from "@bastani/atomic-natives";
+import type { BlockdiffApplyOptions, BlockdiffApplyResult } from "@bastani/atomic-natives";
+import { createModuleRequire } from "../../utils/module-require.js";
 import {
 	openSnapshotObjectStore,
 	type ResolvedSnapshotStorageConfig,
@@ -47,6 +48,23 @@ import {
 	type SnapshotSdkOptions,
 	toSnapshotError,
 } from "./types.js";
+
+interface NativeBlockdiffApplyBinding {
+	blockdiffApply(options: BlockdiffApplyOptions): Promise<BlockdiffApplyResult>;
+}
+
+const NATIVE_PACKAGE = "@bastani/atomic-natives";
+let cachedApplyNative: NativeBlockdiffApplyBinding | undefined;
+
+function loadNativeBlockdiffApply(): NativeBlockdiffApplyBinding {
+	if (cachedApplyNative !== undefined) return cachedApplyNative;
+	const binding = createModuleRequire(import.meta.url)(NATIVE_PACKAGE) as Partial<NativeBlockdiffApplyBinding>;
+	if (typeof binding.blockdiffApply !== "function") {
+		throw new Error("Atomic's native module does not export blockdiff bindings. Rebuild or reinstall Atomic.");
+	}
+	cachedApplyNative = binding as NativeBlockdiffApplyBinding;
+	return cachedApplyNative;
+}
 
 const PROGRESS_HEARTBEAT_MS = 4000;
 
@@ -419,7 +437,7 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 						baseFile = base.filePath;
 					}
 
-					const applied = await blockdiffApply({
+					const applied = await loadNativeBlockdiffApply().blockdiffApply({
 						bdiffInput: downloadedObj,
 						targetFile: destPath,
 						...(baseFile ? { baseFile } : {}),
