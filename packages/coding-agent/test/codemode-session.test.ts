@@ -1144,6 +1144,15 @@ test("codemode keeps a model call's credentials out of its error (#7065)", async
 						output: [],
 						stopReason: "error",
 						errorMessage: echoed(options?.apiKey),
+						error: {
+							name: "ImageGenerationApiError",
+							code: "authentication",
+							message: echoed(options?.apiKey),
+							hint: `Check the key ${options?.apiKey}.`,
+							retryable: false,
+							fields: { requestId: "req_123", upstreamCode: `bad_key_${options?.apiKey}` },
+							cause: { name: "Error", message: echoed(options?.apiKey) },
+						},
 					}),
 				},
 			},
@@ -1156,6 +1165,7 @@ test("codemode keeps a model call's credentials out of its error (#7065)", async
 						answers: {},
 						stopReason: "error",
 						errorMessage: echoed(options?.apiKey),
+						code: `401 ${options?.apiKey}`,
 						timestamp: 0,
 					}),
 				},
@@ -1167,12 +1177,25 @@ test("codemode keeps a model call's credentials out of its error (#7065)", async
 				const question = { ok: { type: "bool", instructions: "Fine?", criteria: { true: "yes", false: "no" } } };
 				const classified = await models.classify({ provider: "echo", id: "judge" }, { state: {}, questions: question });
 				const painted = await models.generateImages({ provider: "echo", id: "painter" }, { input: [{ type: "text", text: "a fox" }] });
-				return [classified.errorMessage, painted.errorMessage];
+				return [classified.errorMessage, painted.errorMessage, classified.code, painted.error];
 			`,
 		);
 
 		const expected = "401 Incorrect API key provided: [redacted]. Check your key.";
-		assert.deepEqual(JSON.parse(getMessageText(result).split("Output:\n")[1] ?? "[]"), [expected, expected]);
+		assert.deepEqual(JSON.parse(getMessageText(result).split("Output:\n")[1] ?? "[]"), [
+			expected,
+			expected,
+			"401 [redacted]",
+			{
+				name: "ImageGenerationApiError",
+				code: "authentication",
+				message: expected,
+				hint: "Check the key [redacted].",
+				retryable: false,
+				fields: { requestId: "req_123", upstreamCode: "bad_key_[redacted]" },
+				cause: { name: "Error", message: expected },
+			},
+		]);
 		assert.deepEqual(
 			(result.details as CodemodeToolDetails).calls.map((call) => [call.name, call.error]),
 			[
