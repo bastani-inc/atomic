@@ -55,7 +55,7 @@ const HELP = `Usage:
   ${APP_NAME} snapshots base seed <file|baseId> [--storage <url>] [--base-storage <url>] [--json]
   ${APP_NAME} snapshots base verify [--all] [--json]
   ${APP_NAME} snapshots init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--storage <url>] [--base-storage <url>] [--json]
-  ${APP_NAME} snapshots save [--worktree <dir>] [--chain <chain-id>] [--new-chain] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--engine <mode>] [--json]
+  ${APP_NAME} snapshots save [--worktree <dir>] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--engine <mode>] [--json]
   ${APP_NAME} snapshots restore [--chain <chain-id>] [--generation <n>] [--force] [--expect <json|str>] [--mount-helper <path>] [--from-chain <chain-id> --new-chain] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
   ${APP_NAME} snapshots head [--worktree <dir>] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
   ${APP_NAME} snapshots list [--worktree <dir>] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
@@ -79,6 +79,8 @@ Commands:
            from outside that folder (--worktree <dir>), then cd into it.
   save     Quiesce the worktree image, compute chunked .bdiff against its base, upload durably, and
            advance the fenced chain head. Pass --new-chain to recover when a head is missing.
+           On macOS and Windows a save detaches the image and refuses while programs use the worktree;
+           pass --force to detach anyway (those programs lose their open files and fail their writes).
   restore  Download the verified base + chunks, apply onto a reflink clone of the base, and mount.
            Pass --generation <n> to restore a specific generation, or --from-chain <chain-id> --new-chain to fork.
            Pass --force to replace a local image that has unsaved changes.
@@ -948,6 +950,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 	if (subcommand === "save") {
 		let asJson = false;
 		let newChain = false;
+		let force = false;
 		let chainOverride: string | undefined;
 		let baseId: string | undefined;
 		let imagePath: string | undefined;
@@ -962,6 +965,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			const arg = args[i]!;
 			if (arg === "--json") asJson = true;
 			else if (arg === "--new-chain") newChain = true;
+			else if (arg === "--force") force = true;
 			else if (arg === "--chain" || arg === "--snapshots-chain") {
 				chainOverride = parseFlagValue(args, i, arg);
 				i += 1;
@@ -1000,9 +1004,15 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			}
 		}
 
+		if (force) {
+			errOut(
+				"--force detaches the worktree even if programs are using it; those programs lose their open files and fail their writes.",
+			);
+		}
 		const saveOptions = {
 			cwd: context.cwd,
 			newChain,
+			...(force ? { force: true } : {}),
 			baseId,
 			imagePath,
 			baseImagePath,
