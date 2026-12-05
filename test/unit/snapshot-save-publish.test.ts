@@ -318,7 +318,7 @@ describe("saving without the pieces a snapshot needs", () => {
 		assert.equal(noImage.error.code, "not-mounted");
 		assert.equal(
 			noImage.error.message,
-			`No disk image is initialized for "${mount}". Run \`atomic snapshots init --base <baseId>\` or pass an explicit imagePath.`,
+			`${mount} isn't a snapshot worktree, so there is nothing to save. To make one, create a base with \`atomic snapshots base create --repo <url>\`, then run \`atomic snapshots init --base <baseId> --worktree <dir>\` and work in that folder.`,
 		);
 
 		const image = join(sandbox.root, "loose.img");

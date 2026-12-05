@@ -1412,7 +1412,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		if (!imagePath) {
 			throw new SnapshotError({
 				code: "not-mounted",
-				message: `No disk image is initialized for "${mountPoint}". Run \`atomic snapshots init --base <baseId>\` or pass an explicit imagePath.`,
+				message: `${mountPoint} isn't a snapshot worktree, so there is nothing to save. To make one, create a base with \`atomic snapshots base create --repo <url>\`, then run \`atomic snapshots init --base <baseId> --worktree <dir>\` and work in that folder.`,
 				retryable: false,
 			});
 		}
