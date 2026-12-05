@@ -159,6 +159,8 @@ describe.skipIf(python === undefined)("skill-creator scripts run Atomic", () => 
 			"read-skill-url": 1,
 			"read-skill-url-file": 1,
 			"read-skill-url-selector": 1,
+			"read-skill-url-raw": 1,
+			"read-skill-url-at": 1,
 			"read-other-url": 0,
 			"read-installed-url": 0,
 		};

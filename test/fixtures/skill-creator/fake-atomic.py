@@ -12,6 +12,8 @@ FAKE_ATOMIC_PLAN (a JSON object of prompt -> scenario) or FAKE_ATOMIC_SCENARIO n
                     the first tool call reads the --skill folder's skill at its skill:// address, which
                     Atomic builds from the name in its SKILL.md: skill://<name>, skill://<name>/SKILL.md,
                     skill://<name>:1-40
+  read-skill-url-raw, read-skill-url-at
+                    the same as skill://<name>:RAW (Atomic reads selectors in any case) and @skill://<name>
   read-other-url    the first tool call reads skill://<name>/helper.py
   read-installed-url
                     the first tool call reads skill://sample, a skill of that name the project could have
@@ -136,6 +138,10 @@ elif scenario == "read-skill-url-file":
     tool_call("read", {"path": f"skill://{skill_name}/SKILL.md"})
 elif scenario == "read-skill-url-selector":
     tool_call("read", {"path": f"skill://{skill_name}:1-40"})
+elif scenario == "read-skill-url-raw":
+    tool_call("read", {"path": f"skill://{skill_name}:RAW"})
+elif scenario == "read-skill-url-at":
+    tool_call("read", {"path": f"@skill://{skill_name}"})
 elif scenario == "read-other-url":
     tool_call("read", {"path": f"skill://{skill_name}/helper.py"})
 elif scenario == "read-installed-url":

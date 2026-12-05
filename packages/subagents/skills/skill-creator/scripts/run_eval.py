@@ -31,8 +31,9 @@ from scripts.atomic_cli import (
 )
 from scripts.utils import parse_skill_md, write_output_in_utf8
 
-# A trailing read selector such as :raw, :conflicts, :12, :10-20, :5+3 or :1-5,9-12.
-_READ_SELECTOR = re.compile(r":(?:raw|conflicts|\d+(?:[-+]\d+)?(?:,\d+(?:[-+]\d+)?)*)$")
+# A trailing read selector such as :raw, :conflicts, :12, :10-20, :5+3 or :1-5,9-12. Like Atomic, any case of raw
+# and conflicts.
+_READ_SELECTOR = re.compile(r":(?:(?i:raw|conflicts)|\d+(?:[-+]\d+)?(?:,\d+(?:[-+]\d+)?)*)$")
 
 
 def find_project_root() -> Path:
@@ -91,9 +92,11 @@ def _names_skill_file(address: str, skill_file: Path) -> bool:
 def reads_skill_file(path: object, skill_file: Path, cwd: Path) -> bool:
     """Whether a read tool call's path names the candidate's SKILL.md.
 
-    Accepts what Atomic's read tool accepts for that file: a relative or ~
+    Accepts the ways Atomic's read tool names that file: a relative or ~
     path, the skill's skill:// address, an @ prefix, and trailing selectors
-    such as :1-40 or :raw.
+    such as :1-40 or :raw. The read itself need not succeed: @ before the
+    skill:// address, or a line selector Atomic rejects such as :0, still
+    shows that the model chose the skill.
     """
     if not isinstance(path, str) or not path:
         return False
