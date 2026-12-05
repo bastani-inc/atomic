@@ -536,6 +536,22 @@ describe("compaction with a configured compactor model", () => {
 		assert.ok(!everything.includes(key), "the key leaked into a result, event or entry");
 	});
 
+	it("names only the status when the stored key is too short to hide in the error (#7065)", async () => {
+		const key = "Q9z";
+		const fake = endpoint(() => json({ error: { message: `invalid key ${key}` } }, 503));
+		vi.stubGlobal("fetch", fake.fetch);
+		harness = await createHarness({ settings: { compactionModel: COMPACTOR, retry: { enabled: false } } });
+		await harness.authStorage.modify("morph", async () => ({ type: "api_key", key }));
+		harness.setResponses([fauxAssistantMessage("answer one")]);
+		await harness.session.prompt("fix the parser in src/parser.ts");
+
+		const result = await harness.session.compact();
+
+		assert.equal(result.form, "cleared");
+		assert.equal(result.fallbackReason, `${COMPACTOR} failed: HTTP 503`);
+		assert.ok(!JSON.stringify({ result, events: harness.events }).includes(`key ${key}`));
+	});
+
 	it("falls back to clearing the context when the compactor request times out", async () => {
 		const started = Promise.withResolvers<void>();
 		const fake = endpoint(() => new Promise<Response>(() => {}));
