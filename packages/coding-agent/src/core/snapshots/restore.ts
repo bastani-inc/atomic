@@ -58,6 +58,7 @@ import {
 	platformImageFormat,
 	readBackingFileStamp,
 	remountLinuxReadOnly,
+	remountLinuxReadWrite,
 	resolveMountController,
 } from "./image-platform.js";
 import {
@@ -995,21 +996,31 @@ async function restoreSnapshotAttempt(
 				options.mountController === undefined &&
 				options.snapshots?.mountController === undefined &&
 				!config.mountHelper;
-			const filesUnchangedAtUnmount =
+			const madeReadOnly =
 				wasMounted &&
 				usesBuiltInMount &&
 				options.force !== true &&
 				localMarker !== undefined &&
 				localMarker.chain === chain &&
 				localMarker.worktreeListingDigest !== undefined &&
-				(await remountLinuxReadOnly(mountPoint, options.signal)) &&
-				(await worktreeMatchesRecordedListing(mountPoint, localMarker.worktreeListingDigest, filesCheck));
-			await controller.unmount({
-				imagePath: targetImagePath,
-				mountPoint,
-				format: localFormat,
-				signal: options.signal,
-			});
+				(await remountLinuxReadOnly(mountPoint, targetImagePath, options.signal));
+			// Every way out that doesn't detach the worktree leaves it writable again.
+			let filesUnchangedAtUnmount = false;
+			try {
+				filesUnchangedAtUnmount =
+					madeReadOnly &&
+					(await worktreeMatchesRecordedListing(mountPoint, localMarker?.worktreeListingDigest, filesCheck));
+				if (madeReadOnly && !filesUnchangedAtUnmount) await remountLinuxReadWrite(mountPoint);
+				await controller.unmount({
+					imagePath: targetImagePath,
+					mountPoint,
+					format: localFormat,
+					signal: options.signal,
+				});
+			} catch (error) {
+				if (madeReadOnly) await remountLinuxReadWrite(mountPoint).catch(() => {});
+				throw error;
+			}
 
 			// Post-unmount live re-check: unmounting flushes any mounted filesystem page-cache writes
 			// into the backing image, and a concurrent actor may have created or modified targetImagePath

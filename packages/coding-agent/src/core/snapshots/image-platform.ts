@@ -823,19 +823,50 @@ async function assertLinuxCanMount(): Promise<void> {
 	if (blocker) throw blocker;
 }
 
+/** The file behind the loop device mounted at `mountPoint` (the last mount there), or `undefined`. */
+async function linuxLoopBackingFile(mountPoint: string): Promise<string | undefined> {
+	const target = await realpath(mountPoint).catch(() => resolve(mountPoint));
+	const mountInfo = await readFile("/proc/self/mountinfo", "utf8").catch(() => "");
+	let device: string | undefined;
+	for (const line of mountInfo.split("\n")) {
+		const parts = line.split(" ");
+		if (parts[4]?.replace(/\\040/gu, " ") !== target) continue;
+		const separator = parts.indexOf("-");
+		device = separator >= 0 ? parts[separator + 2] : undefined;
+	}
+	const loop = device?.match(/^\/dev\/(loop\d+)$/u)?.[1];
+	if (loop === undefined) return undefined;
+	const backing = (await readFile(`/sys/block/${loop}/loop/backing_file`, "utf8").catch(() => "")).trim();
+	return backing === "" ? undefined : backing;
+}
+
 /**
- * Makes the built-in Linux mount at `mountPoint` read-only, so nothing can write the worktree until it is
- * detached. Returns false when it isn't mounted, isn't Linux, or a program holds a file open for writing
- * (the kernel then refuses the remount and the mount stays writable).
+ * Makes the built-in Linux mount of `imagePath` at `mountPoint` read-only, so nothing can write the
+ * worktree until it is detached. Returns false when that image isn't what is mounted there, this isn't
+ * Linux, or a program holds a file open for writing (the kernel then refuses and the mount stays writable).
  */
-export async function remountLinuxReadOnly(mountPoint: string, signal?: AbortSignal): Promise<boolean> {
-	if (process.platform !== "linux" || !(await isLinuxMountPointMounted(mountPoint))) return false;
+export async function remountLinuxReadOnly(
+	mountPoint: string,
+	imagePath: string,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	if (process.platform !== "linux") return false;
+	const [backing, image] = await Promise.all([
+		linuxLoopBackingFile(mountPoint),
+		realpath(imagePath).catch(() => undefined),
+	]);
+	if (backing === undefined || backing !== image) return false;
 	try {
 		await runLinuxPrivileged("mount", ["-o", "remount,ro", mountPoint], `make "${mountPoint}" read-only`, signal);
 		return true;
 	} catch {
 		return false;
 	}
+}
+
+/** Makes a built-in Linux mount that `remountLinuxReadOnly` made read-only writable again. */
+export async function remountLinuxReadWrite(mountPoint: string): Promise<void> {
+	await runLinuxPrivileged("mount", ["-o", "remount,rw", mountPoint], `make "${mountPoint}" writable again`);
 }
 
 const LINUX_THAW_TIMEOUT_MS = 30_000;

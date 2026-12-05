@@ -804,6 +804,27 @@ describe("what counts as a change on a real XFS mount", () => {
 				}
 				assert.equal(readFileSync(join(wt.mountA, "work.txt"), "utf8"), "second\n");
 
+				const reader = openSync(join(wt.mountA, "work.txt"), "r");
+				try {
+					const busy = await restoreSnapshot({
+						cwd: wt.mountA,
+						chain: "xfs",
+						generation: first.generation,
+						snapshots: wt.snapshots,
+						agentDir: wt.agentDir,
+						env: {},
+					}).catch((error: unknown) => error);
+					assert.notEqual((busy as { status?: string }).status, "restored");
+				} finally {
+					closeSync(reader);
+				}
+				const mountOptions = readFileSync("/proc/mounts", "utf8")
+					.split("\n")
+					.find((line) => line.split(" ")[1] === wt.mountA)
+					?.split(" ")[3]
+					?.split(",");
+				assert.equal(mountOptions?.[0], "rw", "a restore that couldn't detach leaves the worktree writable");
+
 				const rolledBack = await restoreSnapshot({
 					cwd: wt.mountA,
 					chain: "xfs",
