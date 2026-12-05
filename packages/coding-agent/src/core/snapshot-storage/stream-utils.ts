@@ -9,7 +9,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, rename, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { SnapshotStoreError } from "./errors.js";
-import type { SnapshotByteSource } from "./types.js";
+import { assertSha256Hex, type SnapshotByteSource } from "./types.js";
 
 const STREAM_BUFFER_BYTES = 256 * 1024;
 
@@ -356,6 +356,17 @@ export async function hashFileStreaming(
 	}
 }
 
+/** Refuses an expected digest that is not 64 lowercase hex characters before any file is opened or created. */
+function assertExpectedSha256(options: {
+	readonly expectedSha256?: string;
+	readonly storageUrl: string;
+	readonly key: string;
+}): void {
+	if (options.expectedSha256 !== undefined) {
+		assertSha256Hex(options.expectedSha256, options.storageUrl, options.key);
+	}
+}
+
 /** Verifies an on-disk file's size (optional) and SHA-256 without loading it into memory. */
 export async function verifyFileIntegrity(
 	filePath: string,
@@ -367,6 +378,7 @@ export async function verifyFileIntegrity(
 		readonly signal?: AbortSignal;
 	},
 ): Promise<{ readonly sha256: string; readonly bytes: number }> {
+	assertExpectedSha256(options);
 	const actual = await hashFileStreaming(filePath, options.signal);
 	if (options.expectedSize !== undefined && actual.bytes !== options.expectedSize) {
 		throw new SnapshotStoreError({
@@ -422,6 +434,7 @@ export async function writeStreamToFileAtomic(
 		readonly signal?: AbortSignal;
 	},
 ): Promise<{ readonly bytes: number; readonly sha256: string }> {
+	assertExpectedSha256(options);
 	const dir = dirname(destPath);
 	await mkdir(dir, { recursive: true });
 	const tmpPath = join(dir, `.atomic-tmp-${randomUUID()}`);
@@ -482,6 +495,7 @@ export async function collectStreamVerified(
 		readonly signal?: AbortSignal;
 	},
 ): Promise<Uint8Array> {
+	assertExpectedSha256(options);
 	const parts: Uint8Array[] = [];
 	const hash = options.expectedSha256 !== undefined ? createHash("sha256") : undefined;
 	let total = 0;
@@ -642,6 +656,7 @@ export async function downloadRangesToFileAtomic(options: {
 		signal: AbortSignal,
 	) => Promise<{ readonly bytes: Uint8Array; readonly status: number }>;
 }): Promise<{ readonly bytes: number }> {
+	assertExpectedSha256(options);
 	const { destPath, totalSize, rangeBytes, expectedSha256, storageUrl, key, signal, fetchRange } = options;
 	const dir = dirname(destPath);
 	await mkdir(dir, { recursive: true });

@@ -87,6 +87,7 @@ import {
 	type SnapshotStorageTuning,
 	type SnapshotTouchOptions,
 	sha256FromDataObjectKey,
+	snapshotCacheNamespace,
 	validateRelativeKey,
 	validateRelativePrefix,
 } from "./types.js";
@@ -313,6 +314,7 @@ function isAzureIncompatibleBlockListError(error: unknown): boolean {
 export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 	readonly storageType = "azure" as const;
 	readonly url: string;
+	readonly cacheNamespace: string;
 	readonly usesHostCredential: boolean;
 	private readonly parsed: ParsedAzureStorageUrl;
 	private readonly options: OpenSnapshotObjectStoreOptions;
@@ -331,7 +333,6 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 		this.url = parsed.canonicalUrl;
 		this.tuning = { ...DEFAULT_SNAPSHOT_STORAGE_TUNING, ...options.tuning };
 		this.hasExplicitPartBytes = options.tuning?.multipartPartBytes !== undefined;
-		this.verifiedMemo = new SnapshotVerifiedMemo(this.url, options.cacheDir);
 		const hasHostCred = options.credential !== undefined || options.credentialFile !== undefined;
 		this.usesHostCredential = hasHostCred;
 		if (hasHostCred) {
@@ -384,6 +385,8 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 			connectionSas,
 			useEntra: !hasHostCred && sharedKey === undefined && connectionSas === undefined,
 		};
+		this.cacheNamespace = resolvedEndpoint;
+		this.verifiedMemo = new SnapshotVerifiedMemo(snapshotCacheNamespace(this), options.cacheDir);
 	}
 
 	credentialSummary() {

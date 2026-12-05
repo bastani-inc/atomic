@@ -20,6 +20,7 @@ import {
 	dataObjectKey,
 	manifestObjectKey,
 	type SnapshotObjectStore,
+	snapshotCacheNamespace,
 } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
 
 describe("CachedSnapshotObjectStore and EncryptedSnapshotObjectStore", () => {
@@ -80,7 +81,7 @@ describe("CachedSnapshotObjectStore and EncryptedSnapshotObjectStore", () => {
 		assert.equal(stats.files, 1);
 
 		// Corrupt cached file on disk -> cache self-heals by evicting & re-fetching from origin!
-		const cachedFilePath = join(cacheDir, "objects", hash.slice(0, 2), hash);
+		const cachedFilePath = join(cacheDir, "stores", snapshotCacheNamespace(counted), hash.slice(0, 2), hash);
 		await writeFile(cachedFilePath, "corrupted-bytes");
 		const recovered = await cached.get(key, { range: { start: 0, endInclusive: 9 } });
 		assert.equal(new TextDecoder().decode(recovered), "0123456789");

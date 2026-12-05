@@ -48,6 +48,8 @@ export async function probeSnapshotStorage(
 	let writeError: unknown;
 	const probeWriter = store as unknown as ProbeWritableStore;
 
+	// Every read-back passes `expectedSha256: null` and compares locally, so no content-addressed cache layer
+	// can answer for the store: only bytes the store returns count as a successful read.
 	try {
 		if (typeof probeWriter.writeProbe === "function") {
 			await probeWriter.writeProbe(payload, options?.signal);
@@ -60,9 +62,17 @@ export async function probeSnapshotStorage(
 				contentType: "application/octet-stream",
 				signal: options?.signal,
 			});
-			const readBack = await store.get(fallbackKey, { expectedSha256: expectedSha, signal: options?.signal });
-			const ok = readBack !== undefined && sha256Bytes(readBack) === expectedSha;
+			let readBack: Uint8Array | undefined;
+			let fallbackReadError: unknown;
+			try {
+				readBack = await store.get(fallbackKey, { expectedSha256: null, signal: options?.signal });
+			} catch (error) {
+				fallbackReadError = error;
+			}
 			await store.deleteMany([fallbackKey], { signal: options?.signal }).catch(() => {});
+			const latencyMs = Math.round(performance.now() - started);
+			if (fallbackReadError !== undefined) return cannotReadResult(store, fallbackReadError, latencyMs);
+			const ok = readBack !== undefined && sha256Bytes(readBack) === expectedSha;
 			return {
 				ok,
 				canRead: ok,
@@ -72,7 +82,7 @@ export async function probeSnapshotStorage(
 				message: ok
 					? `Storage ${store.url} is reachable (read and write verified).`
 					: `Storage ${store.url} wrote probe object but read-back did not match.`,
-				latencyMs: Math.round(performance.now() - started),
+				latencyMs,
 			};
 		}
 		canWrite = true;
@@ -111,10 +121,7 @@ export async function probeSnapshotStorage(
 	let readError: unknown;
 	let matched = false;
 	try {
-		const readBack = await store.get(SNAPSHOT_PROBE_KEY, {
-			expectedSha256: canWrite ? expectedSha : null,
-			signal: options?.signal,
-		});
+		const readBack = await store.get(SNAPSHOT_PROBE_KEY, { expectedSha256: null, signal: options?.signal });
 		canRead = true;
 		matched = canWrite && readBack !== undefined && sha256Bytes(readBack) === expectedSha;
 	} catch (error) {
@@ -156,21 +163,7 @@ export async function probeSnapshotStorage(
 	}
 
 	if (canWrite && !canRead) {
-		const code = readError instanceof SnapshotStoreError ? readError.code : "unreachable";
-		const detail =
-			code === "access-denied"
-				? `can write, can't read: the credential lacks read (r) permission on ${store.url}`
-				: `can write, can't read: ${readError instanceof Error ? readError.message : String(readError)}`;
-		return {
-			ok: false,
-			canRead: false,
-			canWrite: true,
-			storageUrl: store.url,
-			storageType: store.storageType,
-			message: detail,
-			errorCode: code,
-			latencyMs,
-		};
+		return cannotReadResult(store, readError, latencyMs);
 	}
 
 	const primary = writeError ?? readError;
@@ -182,6 +175,28 @@ export async function probeSnapshotStorage(
 		storageUrl: store.url,
 		storageType: store.storageType,
 		message: primary instanceof Error ? primary.message : String(primary),
+		errorCode: code,
+		latencyMs,
+	};
+}
+
+function cannotReadResult(
+	store: SnapshotObjectStore,
+	readError: unknown,
+	latencyMs: number,
+): SnapshotStorageProbeResult {
+	const code = readError instanceof SnapshotStoreError ? readError.code : "unreachable";
+	const detail =
+		code === "access-denied"
+			? `can write, can't read: the credential lacks read (r) permission on ${store.url}`
+			: `can write, can't read: ${readError instanceof Error ? readError.message : String(readError)}`;
+	return {
+		ok: false,
+		canRead: false,
+		canWrite: true,
+		storageUrl: store.url,
+		storageType: store.storageType,
+		message: detail,
 		errorCode: code,
 		latencyMs,
 	};

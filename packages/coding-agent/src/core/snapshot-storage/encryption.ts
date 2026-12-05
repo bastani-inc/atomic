@@ -15,7 +15,7 @@
  * SHA-256 matches the caller's expected hash before returning `{ created: false }`.
  */
 
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import {
 	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
@@ -45,6 +45,7 @@ import {
 	type SnapshotStorageKind,
 	type SnapshotTouchOptions,
 	sha256FromDataObjectKey,
+	snapshotCacheNamespace,
 } from "./types.js";
 import { SnapshotVerifiedMemo } from "./verified-memo.js";
 
@@ -231,7 +232,9 @@ export function decryptSnapshotPayload(
 export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 	readonly storageType: SnapshotStorageKind;
 	readonly url: string;
+	readonly cacheNamespace: string;
 	readonly usesHostCredential?: boolean;
+	readonly writeProbe?: (payload: Uint8Array, signal?: AbortSignal) => Promise<void>;
 	private readonly inner: SnapshotObjectStore;
 	private readonly encryptionKey: Uint8Array;
 	private readonly verifiedMemo: SnapshotVerifiedMemo;
@@ -244,8 +247,17 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		this.storageType = inner.storageType;
 		this.url = inner.url;
 		this.usesHostCredential = inner.usesHostCredential;
+		const innerWriteProbe = inner.writeProbe;
+		if (typeof innerWriteProbe === "function") {
+			this.writeProbe = (payload, signal) => innerWriteProbe.call(inner, payload, signal);
+		}
 		this.encryptionKey = new Uint8Array(encryptionKey);
-		this.verifiedMemo = new SnapshotVerifiedMemo(`${inner.url}\0enc:${sha256Bytes(this.encryptionKey)}`, cacheDir);
+		// Plaintext cached under one key must never answer a store opened with another key or none.
+		const keyFingerprint = createHmac("sha256", this.encryptionKey)
+			.update("atomic snapshot cache namespace")
+			.digest("hex");
+		this.cacheNamespace = `${inner.cacheNamespace ?? ""}\0aes-256-gcm:${keyFingerprint}`;
+		this.verifiedMemo = new SnapshotVerifiedMemo(snapshotCacheNamespace(this), cacheDir);
 	}
 
 	private encryptedToken(meta: {
@@ -536,20 +548,6 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		options: CompareAndSwapHeadOptions,
 	): Promise<CompareAndSwapHeadResult> {
 		return this.inner.compareAndSwapHead(chainId, nextHead, options);
-	}
-
-	writeProbe(payload: Uint8Array, signal?: AbortSignal): Promise<void> {
-		if (typeof this.inner.writeProbe === "function") {
-			return this.inner.writeProbe(payload, signal);
-		}
-		throw new SnapshotStoreError({
-			code: "unreachable",
-			storageUrl: this.url,
-			operation: "writeProbe",
-			summary: `Snapshot storage ${this.url} does not implement fixed-key writeProbe`,
-			hint: "Implement writeProbe() on custom SnapshotObjectStore providers.",
-			retryable: false,
-		});
 	}
 
 	close(): Promise<void> {

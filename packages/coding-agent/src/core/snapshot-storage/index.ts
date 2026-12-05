@@ -145,6 +145,7 @@ export {
 	type SnapshotStorageTuning,
 	type SnapshotTouchOptions,
 	sha256FromDataObjectKey,
+	snapshotCacheNamespace,
 	validateRelativeKey,
 	validateRelativePrefix,
 	validateSnapshotStorageTuning,

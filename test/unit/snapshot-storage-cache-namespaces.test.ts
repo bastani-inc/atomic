@@ -1,0 +1,600 @@
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import {
+	chmod,
+	mkdir,
+	mkdtemp,
+	readdir,
+	readFile,
+	rename,
+	rm,
+	stat,
+	symlink,
+	truncate,
+	utimes,
+	writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, it } from "vitest";
+import { CachedSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/cache.js";
+import { EncryptedSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/encryption.js";
+import { SnapshotStoreError } from "../../packages/coding-agent/src/core/snapshot-storage/errors.js";
+import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/local.js";
+import { openSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/registry.js";
+import {
+	sha256Bytes,
+	verifyFileIntegrity,
+	writeStreamToFileAtomic,
+} from "../../packages/coding-agent/src/core/snapshot-storage/stream-utils.js";
+import {
+	dataObjectKey,
+	type OpenSnapshotObjectStoreOptions,
+	type SnapshotObjectStore,
+	snapshotCacheNamespace,
+} from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
+import { probeSnapshotStorage } from "../../packages/coding-agent/src/core/snapshot-storage/verify.js";
+
+interface CallCounts {
+	put: number;
+	get: number;
+	getToFile: number;
+}
+
+/** Forwards every required store method to `inner` and leaves out the optional `writeProbe` and `putConditional`. */
+function forwardingStore(
+	inner: SnapshotObjectStore,
+	overrides: Partial<SnapshotObjectStore> = {},
+	counts?: CallCounts,
+): SnapshotObjectStore {
+	return {
+		storageType: inner.storageType,
+		url: inner.url,
+		putIfAbsent: (key, source, options) => {
+			if (counts) counts.put += 1;
+			return inner.putIfAbsent(key, source, options);
+		},
+		head: (key, options) => inner.head(key, options),
+		get: (key, options) => {
+			if (counts) counts.get += 1;
+			return inner.get(key, options);
+		},
+		getToFile: (key, dest, options) => {
+			if (counts) counts.getToFile += 1;
+			return inner.getToFile(key, dest, options);
+		},
+		listPage: (prefix, options) => inner.listPage(prefix, options),
+		list: (prefix, options) => inner.list(prefix, options),
+		deleteMany: (keys, options) => inner.deleteMany(keys, options),
+		touch: (key, options) => inner.touch(key, options),
+		getHead: (chainId, options) => inner.getHead(chainId, options),
+		compareAndSwapHead: (chainId, next, options) => inner.compareAndSwapHead(chainId, next, options),
+		close: () => inner.close(),
+		...overrides,
+	};
+}
+
+function isStoreError(code: string): (error: unknown) => boolean {
+	return (error: unknown) => error instanceof SnapshotStoreError && error.code === code;
+}
+
+function accessDenied(storageUrl: string): SnapshotStoreError {
+	return new SnapshotStoreError({
+		code: "access-denied",
+		storageUrl,
+		summary: "read denied",
+		hint: "The credential cannot read this prefix.",
+		retryable: false,
+	});
+}
+
+async function listFilesRecursive(dir: string): Promise<string[]> {
+	const out: string[] = [];
+	let entries: import("node:fs").Dirent[];
+	try {
+		entries = await readdir(dir, { withFileTypes: true });
+	} catch {
+		return out;
+	}
+	for (const entry of entries) {
+		const full = join(dir, entry.name);
+		if (entry.isDirectory()) out.push(...(await listFilesRecursive(full)));
+		else out.push(full);
+	}
+	return out;
+}
+
+describe("snapshot read-through cache keys and per-location namespaces", () => {
+	let tempDir: string;
+
+	beforeEach(async () => {
+		tempDir = await mkdtemp(join(tmpdir(), "atomic-snap-cache-ns-"));
+	});
+
+	afterEach(async () => {
+		await rm(tempDir, { recursive: true, force: true });
+	});
+
+	it("refuses an expectedSha256 that is not 64 lowercase hex before touching the cache or the store", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const counts: CallCounts = { put: 0, get: 0, getToFile: 0 };
+		const cacheDir = join(tempDir, "a", "b", "cache");
+		const cached = new CachedSnapshotObjectStore(forwardingStore(raw, {}, counts), { cacheDir });
+
+		const payload = new TextEncoder().encode("payload for the escape test");
+		const sha = sha256Bytes(payload);
+		await raw.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+
+		// A file outside the cache directory that a path built from "../../victim" can reach.
+		const victim = join(tempDir, "a", "victim");
+		await mkdir(dirname(victim), { recursive: true });
+		await writeFile(victim, "keep me");
+
+		for (const bad of ["../../victim", sha.toUpperCase(), `${sha}0`, ""]) {
+			await assert.rejects(
+				() => cached.get(dataObjectKey(sha), { expectedSha256: bad }),
+				isStoreError("invalid-key"),
+			);
+			await assert.rejects(
+				() => cached.getToFile(dataObjectKey(sha), join(tempDir, "out.bin"), { expectedSha256: bad }),
+				isStoreError("invalid-key"),
+			);
+			await assert.rejects(
+				() => cached.putIfAbsent("manifests/m.json", payload, { sha256: bad, size: payload.byteLength }),
+				isStoreError("invalid-key"),
+			);
+		}
+
+		assert.equal(await readFile(victim, "utf8"), "keep me");
+		assert.deepEqual(counts, { put: 0, get: 0, getToFile: 0 });
+		assert.equal(existsSync(join(tempDir, "out.bin")), false);
+		assert.deepEqual(await listFilesRecursive(cacheDir), []);
+	});
+
+	it("refuses an invalid object key even when the cache already holds the requested digest", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const counts: CallCounts = { put: 0, get: 0, getToFile: 0 };
+		const cached = new CachedSnapshotObjectStore(forwardingStore(raw, {}, counts), {
+			cacheDir: join(tempDir, "cache"),
+		});
+		const payload = new TextEncoder().encode("cached bytes");
+		const sha = sha256Bytes(payload);
+		await cached.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+		counts.put = 0;
+
+		for (const badKey of ["../outside", "/abs/key", "a//b", "data/sha256/../x"]) {
+			await assert.rejects(() => cached.get(badKey, { expectedSha256: sha }), isStoreError("invalid-key"));
+			await assert.rejects(
+				() => cached.getToFile(badKey, join(tempDir, "out.bin"), { expectedSha256: sha }),
+				isStoreError("invalid-key"),
+			);
+		}
+		assert.deepEqual(counts, { put: 0, get: 0, getToFile: 0 });
+		assert.equal(existsSync(join(tempDir, "out.bin")), false);
+	});
+
+	it("never serves a data key from the cache when expectedSha256 names different content", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const cached = new CachedSnapshotObjectStore(raw, { cacheDir: join(tempDir, "cache") });
+		const p = new TextEncoder().encode("object P");
+		const q = new TextEncoder().encode("object Q");
+		const pSha = sha256Bytes(p);
+		const qSha = sha256Bytes(q);
+		await cached.putIfAbsent(dataObjectKey(pSha), p, { sha256: pSha, size: p.byteLength });
+		await cached.putIfAbsent(dataObjectKey(qSha), q, { sha256: qSha, size: q.byteLength });
+
+		await assert.rejects(() => cached.get(dataObjectKey(qSha), { expectedSha256: pSha }), isStoreError("corrupt"));
+		await assert.rejects(
+			() => cached.getToFile(dataObjectKey(qSha), join(tempDir, "out.bin"), { expectedSha256: pSha }),
+			isStoreError("corrupt"),
+		);
+		assert.equal(existsSync(join(tempDir, "out.bin")), false);
+	});
+
+	it("keeps two storage locations that share one cache directory from reading each other's objects", async () => {
+		const cacheDir = join(tempDir, "shared-cache");
+		const rawA = new LocalSnapshotObjectStore(join(tempDir, "prefix-a"));
+		const rawB = new LocalSnapshotObjectStore(join(tempDir, "prefix-b"));
+		const countsB: CallCounts = { put: 0, get: 0, getToFile: 0 };
+		const cachedA = new CachedSnapshotObjectStore(rawA, { cacheDir });
+		const cachedB = new CachedSnapshotObjectStore(forwardingStore(rawB, {}, countsB), { cacheDir });
+
+		const secret = new TextEncoder().encode("only prefix A holds this object");
+		const sha = sha256Bytes(secret);
+		await cachedA.putIfAbsent(dataObjectKey(sha), secret, { sha256: sha, size: secret.byteLength });
+		assert.deepEqual(await cachedA.get(dataObjectKey(sha)), secret);
+
+		assert.equal(await cachedB.get(dataObjectKey(sha)), undefined);
+		assert.equal(await cachedB.get(dataObjectKey(sha), { range: { start: 0, endInclusive: 3 } }), undefined);
+		assert.equal(await cachedB.getToFile(dataObjectKey(sha), join(tempDir, "b-out.bin")), false);
+		assert.equal(existsSync(join(tempDir, "b-out.bin")), false);
+		assert.ok(countsB.getToFile > 0, "prefix B must ask its own store, not answer from prefix A's cache");
+	});
+
+	it("separates locations that share a URL but use different service endpoints", async () => {
+		const cacheDir = join(tempDir, "shared-cache");
+		const rawA = new LocalSnapshotObjectStore(join(tempDir, "minio-a"));
+		const rawB = new LocalSnapshotObjectStore(join(tempDir, "minio-b"));
+		const url = "s3://snapshots/team";
+		const storeA = forwardingStore(rawA, { url, cacheNamespace: "http://minio-a.internal:9000" });
+		const storeB = forwardingStore(rawB, { url, cacheNamespace: "http://minio-b.internal:9000" });
+		const cachedA = new CachedSnapshotObjectStore(storeA, { cacheDir });
+		const cachedB = new CachedSnapshotObjectStore(storeB, { cacheDir });
+
+		const bytes = new TextEncoder().encode("endpoint A only");
+		const sha = sha256Bytes(bytes);
+		await cachedA.putIfAbsent(dataObjectKey(sha), bytes, { sha256: sha, size: bytes.byteLength });
+		assert.deepEqual(await cachedA.get(dataObjectKey(sha)), bytes);
+		assert.equal(await cachedB.get(dataObjectKey(sha)), undefined);
+	});
+
+	it("gives each service endpoint, region and encryption key its own cache space", async () => {
+		const namespaceOf = async (options: Omit<OpenSnapshotObjectStoreOptions, "cacheDir">) => {
+			const store = await openSnapshotObjectStore({ ...options, cacheDir: join(tempDir, "cache") });
+			const namespace = snapshotCacheNamespace(store);
+			await store.close();
+			return namespace;
+		};
+		const s3 = "s3://snapshots/team";
+		const names = [
+			await namespaceOf({ url: s3, env: {} }),
+			await namespaceOf({ url: s3, env: {}, s3: { region: "eu-west-1" } }),
+			await namespaceOf({ url: s3, env: {}, s3: { endpoint: "http://minio-a.internal:9000" } }),
+			await namespaceOf({ url: s3, env: {}, s3: { endpoint: "http://minio-b.internal:9000" } }),
+			await namespaceOf({ url: "s3://snapshots/other", env: {} }),
+			await namespaceOf({ url: "gs://snapshots/team", env: {} }),
+			await namespaceOf({ url: "gs://snapshots/team", env: { STORAGE_EMULATOR_HOST: "http://127.0.0.1:4443" } }),
+			await namespaceOf({ url: "az://account1/snapshots/team", env: {} }),
+			await namespaceOf({
+				url: "az://account1/snapshots/team",
+				env: {},
+				azure: { endpoint: "http://127.0.0.1:10000/account1" },
+			}),
+			await namespaceOf({
+				url: s3,
+				env: {},
+				encryption: { mode: "aes-256-gcm", key: new Uint8Array(32).fill(1) },
+			}),
+			await namespaceOf({
+				url: s3,
+				env: {},
+				encryption: { mode: "aes-256-gcm", key: new Uint8Array(32).fill(2) },
+			}),
+		];
+		for (const name of names) assert.match(name, /^[0-9a-f]{64}$/u);
+		assert.equal(new Set(names).size, names.length);
+		assert.equal(
+			await namespaceOf({ url: s3, env: { AWS_ENDPOINT_URL_S3: "http://minio-a.internal:9000" } }),
+			names[2],
+			"the endpoint from the environment and from settings name the same location",
+		);
+	});
+
+	it("does not serve cached plaintext to a configuration without the client-side encryption key", async () => {
+		const cacheDir = join(tempDir, "shared-cache");
+		const origin = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const keyed = new CachedSnapshotObjectStore(
+			new EncryptedSnapshotObjectStore(origin, new Uint8Array(randomBytes(32))),
+			{
+				cacheDir,
+			},
+		);
+		const otherKey = new CachedSnapshotObjectStore(
+			new EncryptedSnapshotObjectStore(origin, new Uint8Array(randomBytes(32))),
+			{ cacheDir },
+		);
+		const keyless = new CachedSnapshotObjectStore(origin, { cacheDir });
+
+		const plaintext = new TextEncoder().encode("plaintext only the key holder may read");
+		const sha = sha256Bytes(plaintext);
+		await keyed.putIfAbsent(dataObjectKey(sha), plaintext, { sha256: sha, size: plaintext.byteLength });
+		assert.deepEqual(await keyed.get(dataObjectKey(sha)), plaintext);
+
+		await assert.rejects(() => keyless.get(dataObjectKey(sha)), isStoreError("corrupt"));
+		await assert.rejects(() => otherKey.get(dataObjectKey(sha)), isStoreError("corrupt"));
+	});
+
+	it("reads an object larger than cacheMaxBytes from the store after the cache evicts it", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const cached = new CachedSnapshotObjectStore(raw, { cacheDir: join(tempDir, "cache"), cacheMaxBytes: 100 });
+		const big = new Uint8Array(400).fill(0x61);
+		const sha = sha256Bytes(big);
+		await raw.putIfAbsent(dataObjectKey(sha), big, { sha256: sha, size: big.byteLength });
+
+		assert.deepEqual(await cached.get(dataObjectKey(sha)), big);
+		assert.deepEqual(
+			await cached.get(dataObjectKey(sha), { range: { start: 10, endInclusive: 12 } }),
+			new Uint8Array([0x61, 0x61, 0x61]),
+		);
+		const out = join(tempDir, "big.bin");
+		assert.equal(await cached.getToFile(dataObjectKey(sha), out), true);
+		assert.deepEqual(new Uint8Array(await readFile(out)), big);
+	});
+
+	it("serves an object just over cacheMaxBytes once without keeping it or evicting other entries", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const counts: CallCounts = { put: 0, get: 0, getToFile: 0 };
+		const cacheDir = join(tempDir, "cache");
+		const cached = new CachedSnapshotObjectStore(forwardingStore(raw, {}, counts), { cacheDir, cacheMaxBytes: 1000 });
+		const small = new Uint8Array(300).fill(0x01);
+		const smallSha = sha256Bytes(small);
+		await cached.putIfAbsent(dataObjectKey(smallSha), small, { sha256: smallSha, size: small.byteLength });
+		const big = new Uint8Array(1001).fill(0x02);
+		const bigSha = sha256Bytes(big);
+		await raw.putIfAbsent(dataObjectKey(bigSha), big, { sha256: bigSha, size: big.byteLength });
+
+		const out = join(tempDir, "big.bin");
+		assert.equal(await cached.getToFile(dataObjectKey(bigSha), out, { expectedSha256: bigSha }), true);
+		assert.deepEqual(new Uint8Array(await readFile(out)), big);
+		assert.equal(counts.getToFile, 1, "the object over the cap is downloaded once");
+
+		const files = await listFilesRecursive(cacheDir);
+		assert.deepEqual(
+			files.map((file) => file.slice(-64)),
+			[smallSha],
+			"the small entry stays cached and the object over the cap is not kept",
+		);
+	});
+
+	it("does not evict an entry another read is still copying when concurrent reads exceed the cap", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const cached = new CachedSnapshotObjectStore(raw, { cacheDir: join(tempDir, "cache"), cacheMaxBytes: 1000 });
+		const objects = [new Uint8Array(600).fill(0x0a), new Uint8Array(600).fill(0x0b), new Uint8Array(600).fill(0x0c)];
+		for (const bytes of objects) {
+			const sha = sha256Bytes(bytes);
+			await raw.putIfAbsent(dataObjectKey(sha), bytes, { sha256: sha, size: bytes.byteLength });
+		}
+		const results = await Promise.all(
+			objects.map((bytes, i) => cached.getToFile(dataObjectKey(sha256Bytes(bytes)), join(tempDir, `out-${i}.bin`))),
+		);
+		assert.deepEqual(results, [true, true, true]);
+		for (const [i, bytes] of objects.entries()) {
+			assert.deepEqual(new Uint8Array(await readFile(join(tempDir, `out-${i}.bin`))), bytes);
+		}
+		const stats = await cached.cacheStats();
+		assert.ok(stats.bytes <= 1000, `kept ${stats.bytes} bytes after the reads finished; the cap is 1000`);
+	});
+
+	it("keeps cacheMaxBytes as the total across every location sharing the cache directory", async () => {
+		const cacheDir = join(tempDir, "shared-cache");
+		const cachedA = new CachedSnapshotObjectStore(new LocalSnapshotObjectStore(join(tempDir, "a")), {
+			cacheDir,
+			cacheMaxBytes: 250,
+		});
+		const cachedB = new CachedSnapshotObjectStore(new LocalSnapshotObjectStore(join(tempDir, "b")), {
+			cacheDir,
+			cacheMaxBytes: 250,
+		});
+		for (let i = 0; i < 4; i++) {
+			const data = new Uint8Array(100).fill(i + 1);
+			const sha = sha256Bytes(data);
+			const store = i % 2 === 0 ? cachedA : cachedB;
+			await store.putIfAbsent(dataObjectKey(sha), data, { sha256: sha, size: data.byteLength });
+		}
+		await cachedA.evictIfNeeded();
+		const files = await listFilesRecursive(cacheDir);
+		let total = 0;
+		for (const file of files) total += (await stat(file)).size;
+		assert.ok(total <= 250, `expected at most 250 cached bytes across locations, got ${total}`);
+		const stats = await cachedB.cacheStats();
+		assert.equal(stats.bytes, total);
+	});
+
+	it("does not report read access from bytes the cache kept during the probe", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const denyRead = forwardingStore(raw, {
+			get: async () => {
+				throw accessDenied(raw.url);
+			},
+			getToFile: async () => {
+				throw accessDenied(raw.url);
+			},
+		});
+		const cached = new CachedSnapshotObjectStore(denyRead, { cacheDir: join(tempDir, "cache") });
+		// A host wrapper without the optional writeProbe makes the probe write, then read back, a unique object.
+		const hostWrapper = forwardingStore(cached);
+
+		const probe = await probeSnapshotStorage(hostWrapper);
+		assert.equal(probe.ok, false);
+		assert.equal(probe.canWrite, true);
+		assert.equal(probe.canRead, false);
+		assert.equal(probe.errorCode, "access-denied");
+	});
+
+	it("probes a cached custom store that has no fixed-key writeProbe", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const cached = new CachedSnapshotObjectStore(forwardingStore(raw), { cacheDir: join(tempDir, "cache") });
+		const probe = await probeSnapshotStorage(cached);
+		assert.equal(probe.ok, true, probe.message);
+		assert.equal(probe.canRead, true);
+		assert.equal(probe.canWrite, true);
+		assert.deepEqual(await listFilesRecursive(join(tempDir, "cache")), []);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"never follows a cache directory that links outside the cache root",
+		async () => {
+			const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+			const cacheDir = join(tempDir, "cache");
+			const cached = new CachedSnapshotObjectStore(raw, { cacheDir });
+			const payload = new TextEncoder().encode("served from the store");
+			const sha = sha256Bytes(payload);
+			await raw.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+
+			const outside = join(tempDir, "outside");
+			await mkdir(outside, { recursive: true });
+			await writeFile(join(outside, sha), "not the object");
+			const shardDir = join(cacheDir, "stores", snapshotCacheNamespace(raw), sha.slice(0, 2));
+			await mkdir(dirname(shardDir), { recursive: true });
+			await symlink(outside, shardDir, "dir");
+
+			assert.deepEqual(await cached.get(dataObjectKey(sha)), payload);
+			assert.equal(await readFile(join(outside, sha), "utf8"), "not the object");
+			assert.deepEqual(await readdir(outside), [sha]);
+		},
+	);
+});
+
+describe("stream helpers refuse a malformed expected SHA-256 before any file work", () => {
+	let tempDir: string;
+
+	beforeEach(async () => {
+		tempDir = await mkdtemp(join(tmpdir(), "atomic-snap-stream-sha-"));
+	});
+
+	afterEach(async () => {
+		await rm(tempDir, { recursive: true, force: true });
+	});
+
+	it("writeStreamToFileAtomic creates no directory or temporary file", async () => {
+		const dest = join(tempDir, "not-created", "dest.bin");
+		await assert.rejects(
+			() =>
+				writeStreamToFileAtomic(
+					(async function* () {
+						yield new Uint8Array([1, 2, 3]);
+					})(),
+					dest,
+					{ expectedSha256: "../escape", storageUrl: "file:///x", key: "k" },
+				),
+			isStoreError("invalid-key"),
+		);
+		assert.equal(existsSync(join(tempDir, "not-created")), false);
+	});
+
+	it("verifyFileIntegrity rejects before hashing", async () => {
+		await assert.rejects(
+			() =>
+				verifyFileIntegrity(join(tempDir, "missing.bin"), {
+					expectedSha256: "ABC",
+					storageUrl: "file:///x",
+					key: "k",
+				}),
+			isStoreError("invalid-key"),
+		);
+	});
+});
+
+describe("read-through cache serves only verified bytes under random tampering (seeded)", () => {
+	let tempDir: string;
+
+	beforeEach(async () => {
+		tempDir = await mkdtemp(join(tmpdir(), "atomic-snap-cache-prop-"));
+	});
+
+	afterEach(async () => {
+		await rm(tempDir, { recursive: true, force: true });
+	});
+
+	function mulberry32(seed: number): () => number {
+		let a = seed >>> 0;
+		return () => {
+			a = (a + 0x6d2b79f5) >>> 0;
+			let t = a;
+			t = Math.imul(t ^ (t >>> 15), t | 1);
+			t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+			return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+		};
+	}
+
+	for (const seed of [1, 7, 4242]) {
+		it(`every read returns the named bytes, nothing, or a corrupt error (seed ${seed})`, async () => {
+			const rand = mulberry32(seed);
+			const pick = <T>(items: readonly T[]): T => items[Math.floor(rand() * items.length)]!;
+			const cacheDir = join(tempDir, "cache");
+			const rootA = join(tempDir, "a");
+			const rootB = join(tempDir, "b");
+			const stores = {
+				a: new CachedSnapshotObjectStore(new LocalSnapshotObjectStore(rootA), { cacheDir, cacheMaxBytes: 600 }),
+				b: new CachedSnapshotObjectStore(new LocalSnapshotObjectStore(rootB), { cacheDir, cacheMaxBytes: 600 }),
+			};
+			const payloads = Array.from({ length: 6 }, (_, i) => {
+				const bytes = new Uint8Array(60 + i * 30);
+				for (let j = 0; j < bytes.length; j++) bytes[j] = Math.floor(rand() * 256);
+				return bytes;
+			});
+			const shas = payloads.map((p) => sha256Bytes(p));
+			const held = { a: new Set<number>(), b: new Set<number>() };
+			const originCorrupt = { a: new Set<number>(), b: new Set<number>() };
+
+			const cacheFilesFor = async (sha: string) =>
+				(await listFilesRecursive(cacheDir)).filter((file) => file.endsWith(sha));
+
+			for (let step = 0; step < 120; step++) {
+				const which = pick(["a", "b"] as const);
+				const i = Math.floor(rand() * payloads.length);
+				const key = dataObjectKey(shas[i]!);
+				const op = pick(["put", "get", "range", "toFile", "tamper", "originCorrupt", "evict", "unlink"] as const);
+				if (op === "put") {
+					if (originCorrupt[which].has(i)) continue;
+					await stores[which].putIfAbsent(key, payloads[i]!, { sha256: shas[i]!, size: payloads[i]!.byteLength });
+					held[which].add(i);
+				} else if (op === "get" || op === "range" || op === "toFile") {
+					let result: Uint8Array | undefined;
+					try {
+						if (op === "get") {
+							result = await stores[which].get(key);
+						} else if (op === "range") {
+							const slice = await stores[which].get(key, { range: { start: 5, endInclusive: 24 } });
+							if (slice !== undefined) {
+								assert.deepEqual(slice, payloads[i]!.subarray(5, 25), `seed ${seed} step ${step}: range bytes`);
+							}
+							result = slice === undefined ? undefined : payloads[i];
+						} else {
+							const out = join(tempDir, `out-${step}.bin`);
+							result = (await stores[which].getToFile(key, out))
+								? new Uint8Array(await readFile(out))
+								: undefined;
+						}
+					} catch (error) {
+						assert.ok(
+							error instanceof SnapshotStoreError && error.code === "corrupt" && originCorrupt[which].has(i),
+							`seed ${seed} step ${step}: unexpected ${String(error)}`,
+						);
+						continue;
+					}
+					if (result === undefined) {
+						assert.equal(held[which].has(i), false, `seed ${seed} step ${step}: held object reported missing`);
+					} else {
+						assert.equal(sha256Bytes(result), shas[i], `seed ${seed} step ${step}: served other bytes`);
+						assert.ok(
+							held[which].has(i) || originCorrupt[which].has(i),
+							`seed ${seed} step ${step}: store ${which} served an object it never held`,
+						);
+					}
+				} else if (op === "tamper") {
+					for (const file of await cacheFilesFor(shas[i]!)) {
+						await chmod(file, 0o600);
+						const before = await stat(file);
+						const kind = pick(["overwrite", "replace", "truncate", "chmod"] as const);
+						const bytes = new Uint8Array(await readFile(file));
+						if (kind === "overwrite" && bytes.length > 0) {
+							bytes[0] = bytes[0]! ^ 0xff;
+							await writeFile(file, bytes);
+							await utimes(file, before.atime, before.mtime);
+						} else if (kind === "replace") {
+							await writeFile(`${file}.swap`, randomBytes(bytes.length));
+							await rename(`${file}.swap`, file);
+						} else if (kind === "truncate") {
+							await truncate(file, 0);
+							await truncate(file, bytes.length);
+						} else if (process.platform !== "win32") {
+							await chmod(file, 0o000);
+						}
+					}
+				} else if (op === "originCorrupt") {
+					if (!held[which].has(i)) continue;
+					const path = join(which === "a" ? rootA : rootB, ...key.split("/"));
+					await writeFile(path, randomBytes(payloads[i]!.byteLength));
+					originCorrupt[which].add(i);
+					held[which].delete(i);
+				} else if (op === "evict") {
+					await stores[which].evictIfNeeded();
+				} else {
+					for (const file of await cacheFilesFor(shas[i]!)) await rm(file, { force: true });
+				}
+			}
+		});
+	}
+});

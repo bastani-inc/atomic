@@ -84,6 +84,7 @@ import {
 	type SnapshotStorageTuning,
 	type SnapshotTouchOptions,
 	sha256FromDataObjectKey,
+	snapshotCacheNamespace,
 	validateRelativeKey,
 	validateRelativePrefix,
 } from "./types.js";
@@ -203,6 +204,7 @@ async function* webStreamToAsyncIterable(stream: ReadableStream<Uint8Array> | nu
 export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 	readonly storageType = "gcs" as const;
 	readonly url: string;
+	readonly cacheNamespace: string;
 	readonly usesHostCredential: boolean;
 	private readonly parsed: ParsedGcsStorageUrl;
 	private readonly options: OpenSnapshotObjectStoreOptions;
@@ -227,7 +229,6 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 		this.url = parsed.canonicalUrl;
 		this.tuning = { ...DEFAULT_SNAPSHOT_STORAGE_TUNING, ...options.tuning };
 		this.hasExplicitPartBytes = options.tuning?.multipartPartBytes !== undefined;
-		this.verifiedMemo = new SnapshotVerifiedMemo(this.url, options.cacheDir);
 		const hasHostCred = options.credential !== undefined || options.credentialFile !== undefined;
 		this.usesHostCredential = hasHostCred;
 		if (hasHostCred) {
@@ -245,6 +246,8 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 		this.apiBaseUrl = (explicitEndpoint || emulatorHost || GCS_DEFAULT_ENDPOINT).replace(/\/+$/u, "");
 		this.isEmulator = Boolean(emulatorHost) || Boolean(explicitEndpoint?.startsWith("http://"));
 		this.proxy = resolveSnapshotProxy(this.apiBaseUrl, { proxyUrl: options.proxyUrl, env });
+		this.cacheNamespace = this.apiBaseUrl;
+		this.verifiedMemo = new SnapshotVerifiedMemo(snapshotCacheNamespace(this), options.cacheDir);
 	}
 
 	credentialSummary() {
