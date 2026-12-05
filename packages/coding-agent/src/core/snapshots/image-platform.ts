@@ -1101,11 +1101,22 @@ export function windowsCreateImageScript(imagePath: string, sizeBytes: number): 
 	].join("; ");
 }
 
+/** C# for the Windows detach check: an exclusive volume lock, and the programs Restart Manager finds using files. */
+const WINDOWS_VOLUME_HELPER_SOURCE =
+	'using System; using System.Collections.Generic; using System.ComponentModel; using System.IO; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles; public static class AtomicWorktreeVolume { [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template); [DllImport("kernel32.dll", SetLastError = true)] static extern bool DeviceIoControl(SafeFileHandle handle, uint code, IntPtr inBuffer, uint inSize, IntPtr outBuffer, uint outSize, out uint returned, IntPtr overlapped); public static SafeFileHandle LockAndDismount(string volume) { SafeFileHandle handle = CreateFileW(volume, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error()); uint returned; if (!DeviceIoControl(handle, 0x00090018, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero)) { handle.Dispose(); return null; } if (!DeviceIoControl(handle, 0x00090020, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero)) { int error = Marshal.GetLastWin32Error(); handle.Dispose(); throw new Win32Exception(error); } return handle; } [StructLayout(LayoutKind.Sequential)] struct RM_UNIQUE_PROCESS { public int dwProcessId; public System.Runtime.InteropServices.ComTypes.FILETIME ProcessStartTime; } [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct RM_PROCESS_INFO { public RM_UNIQUE_PROCESS Process; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string strAppName; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string strServiceShortName; public int ApplicationType; public uint AppStatus; public uint TSSessionId; [MarshalAs(UnmanagedType.Bool)] public bool bRestartable; } [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmStartSession(out uint session, int flags, string key); [DllImport("rstrtmgr.dll")] static extern int RmEndSession(uint session); [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmRegisterResources(uint session, uint fileCount, string[] files, uint appCount, RM_UNIQUE_PROCESS[] apps, uint serviceCount, string[] services); [DllImport("rstrtmgr.dll")] static extern int RmGetList(uint session, out uint needed, ref uint count, [In, Out] RM_PROCESS_INFO[] info, ref uint reasons); public static string[] RecentFiles(string root, int limit) { var files = new List<FileInfo>(); var folders = new Queue<DirectoryInfo>(); folders.Enqueue(new DirectoryInfo(root)); int visited = 0; while (folders.Count > 0 && visited < 50000) { DirectoryInfo folder = folders.Dequeue(); FileSystemInfo[] entries; try { entries = folder.GetFileSystemInfos(); } catch (Exception) { continue; } foreach (FileSystemInfo entry in entries) { visited++; if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) continue; DirectoryInfo sub = entry as DirectoryInfo; if (sub != null) { if (sub.Name != ".git" && sub.Name != "node_modules" && sub.Name != "System Volume Information" && sub.Name != "$RECYCLE.BIN") folders.Enqueue(sub); } else files.Add((FileInfo)entry); } } files.Sort((a, b) => b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc)); var names = new List<string>(); for (int i = 0; i < files.Count && i < limit; i++) names.Add(files[i].FullName); return names.ToArray(); } public static string[] Holders(string[] files) { var found = new List<string>(); uint session; if (files.Length == 0 || RmStartSession(out session, 0, Guid.NewGuid().ToString()) != 0) return found.ToArray(); try { if (RmRegisterResources(session, (uint)files.Length, files, 0, null, 0, null) != 0) return found.ToArray(); uint needed = 0, count = 0, reasons = 0; if (RmGetList(session, out needed, ref count, null, ref reasons) == 234 && needed > 0) { var info = new RM_PROCESS_INFO[needed]; count = needed; if (RmGetList(session, out needed, ref count, info, ref reasons) == 0) for (int i = 0; i < count; i++) found.Add(info[i].Process.dwProcessId + "\\t" + info[i].strAppName); } } finally { RmEndSession(session); } return found.ToArray(); } }';
+
 /**
  * PowerShell that detaches a VHDX and removes its mount folder. An image that doesn't exist yet or isn't attached
- * is already detached; a dismount that fails, or leaves the image attached, is an error.
+ * is already detached. Unless `force` is set, the volume is first locked exclusively (the check Windows' own safe
+ * removal uses); when a program still uses it, the script prints `HOLDER<tab><pid><tab><name>` lines for the
+ * programs it can find and exits with code 3, detaching nothing. A dismount that fails, or leaves the image
+ * attached, is an error.
  */
-export function windowsUnmountImageScript(imagePath: string, mountPoint: string): string {
+export function windowsUnmountImageScript(
+	imagePath: string,
+	mountPoint: string,
+	options: { readonly force?: boolean } = {},
+): string {
 	return [
 		"$ErrorActionPreference = 'Stop'",
 		`$img = ${psEscapeSingle(imagePath)}`,
@@ -1114,19 +1125,67 @@ export function windowsUnmountImageScript(imagePath: string, mountPoint: string)
 		"$di = Get-DiskImage -ImagePath $img",
 		"if (-not $di.Attached) { exit 0 }",
 		"$disk = $di | Get-Disk -ErrorAction SilentlyContinue",
-		"if ($disk) { foreach ($pt in @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue)) { if ($pt.AccessPaths -and ($pt.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') })) { Remove-PartitionAccessPath -InputObject $pt -AccessPath $mp -ErrorAction SilentlyContinue } } }",
-		"Dismount-DiskImage -ImagePath $img | Out-Null",
+		"$parts = @(if ($disk) { Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue })",
+		"$locks = @()",
+		...(options.force
+			? []
+			: [
+					`Add-Type -TypeDefinition ${psEscapeSingle(WINDOWS_VOLUME_HELPER_SOURCE)}`,
+					"foreach ($volume in @($parts | ForEach-Object { (Get-Volume -Partition $_ -ErrorAction SilentlyContinue).Path } | Where-Object { $_ })) { $lock = $null; for ($try = 0; $try -lt 3 -and -not $lock; $try++) { if ($try -gt 0) { Start-Sleep -Milliseconds 500 }; $lock = [AtomicWorktreeVolume]::LockAndDismount($volume.TrimEnd('\\')) }; if (-not $lock) { foreach ($l in $locks) { $l.Dispose() }; $found = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($mp, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { [string]$_.ProcessId + [char]9 + $_.Name }); $found += @([AtomicWorktreeVolume]::Holders([AtomicWorktreeVolume]::RecentFiles($mp.TrimEnd('\\'), 1000))); $found | Sort-Object -Unique | ForEach-Object { 'HOLDER' + [char]9 + $_ }; exit 3 }; $locks += $lock }",
+				]),
+		"foreach ($pt in $parts) { if ($pt.AccessPaths -and ($pt.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') })) { Remove-PartitionAccessPath -InputObject $pt -AccessPath $mp -ErrorAction SilentlyContinue } }",
+		"try { Dismount-DiskImage -ImagePath $img | Out-Null } finally { foreach ($l in $locks) { $l.Dispose() } }",
 		"if ((Get-DiskImage -ImagePath $img).Attached) { throw ('The image is still attached after Dismount-DiskImage: ' + $img) }",
 	].join("; ");
 }
 
+/**
+ * PowerShell that attaches a VHDX at a mount folder. Before attaching, it gives the image file an explicit access
+ * list (SYSTEM and Administrators full control, the user running Atomic Modify): Windows gives the attached disk the
+ * image file's security, so a folder default such as Users read-only would make the worktree read-only.
+ */
+export function windowsMountImageScript(imagePath: string, mountPoint: string): string {
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		`$img = ${psEscapeSingle(imagePath)}`,
+		`$mp = ${psEscapeSingle(mountPoint.endsWith("\\") ? mountPoint : `${mountPoint}\\`)}`,
+		"$pre = Get-DiskImage -ImagePath $img -ErrorAction SilentlyContinue",
+		"if (-not ($pre -and $pre.Attached)) { $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $acl = (& icacls.exe $img /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' ('*' + $sid + ':(M)') 2>&1 | Out-String); if ($LASTEXITCODE -ne 0) { throw ('icacls could not set the access list of ' + $img + ': ' + $acl.Trim()) }; Mount-DiskImage -ImagePath $img -NoDriveLetter | Out-Null }",
+		"$disk = Get-DiskImage -ImagePath $img | Get-Disk",
+		"if ($disk.IsOffline) { Set-Disk -Number $disk.Number -IsOffline $false }",
+		"$part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -eq 'Basic' } | Select-Object -Last 1",
+		"if (-not $part) { $part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -ne 'Reserved' -and $_.Size -gt 0 } | Select-Object -First 1 }",
+		"if (-not $part) { throw 'No data partition found in VHDX' }",
+		"$existing = @($part.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') })",
+		"if ($existing.Count -eq 0) { Add-PartitionAccessPath -InputObject $part -AccessPath $mp }",
+	].join("; ");
+}
+
+function windowsBusyError(mountPoint: string, holders: readonly string[]): SnapshotError {
+	const using =
+		holders.length > 0
+			? `: ${holders.join(", ")}`
+			: " (a shell or editor whose current folder is inside it, or a program watching it)";
+	return new SnapshotError({
+		code: "busy",
+		message:
+			`Windows can't detach the worktree image at "${mountPoint}" to save it, because programs are using the folder${using}. ` +
+			"Stop them (or leave the folder and close them), then save again. To detach anyway, run `atomic snapshots save --force`: " +
+			"those programs then lose their open files and fail their writes.",
+		retryable: true,
+	});
+}
+
 function createWindowsMountController(): SnapshotMountController {
-	const runPs = async (script: string, action: string, signal?: AbortSignal): Promise<CommandResult> => {
-		const res = await runCommandAsync(
+	const cwdToRestoreByMount = new Map<string, string>();
+	const runPsRaw = (script: string, signal?: AbortSignal): Promise<CommandResult> =>
+		runCommandAsync(
 			"powershell.exe",
 			["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", `${script}; exit 0`],
 			{ signal },
 		);
+	const runPs = async (script: string, action: string, signal?: AbortSignal): Promise<CommandResult> => {
+		const res = await runPsRaw(script, signal);
 		if (res.exitCode !== 0) {
 			const msg = res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`;
 			if (/access is denied|requires elevation|administrator|unauthorized/iu.test(msg)) {
@@ -1153,27 +1212,72 @@ function createWindowsMountController(): SnapshotMountController {
 
 		async mount({ imagePath, mountPoint, signal }) {
 			await mkdir(mountPoint, { recursive: true });
-			const p = psEscapeSingle(imagePath);
-			const mp = psEscapeSingle(mountPoint.endsWith("\\") ? mountPoint : `${mountPoint}\\`);
-			const script = [
-				"$ErrorActionPreference = 'Stop'",
-				`$img = ${p}`,
-				`$mp = ${mp}`,
-				`Mount-DiskImage -ImagePath $img -NoDriveLetter | Out-Null`,
-				`$disk = Get-DiskImage -ImagePath $img | Get-Disk`,
-				`if ($disk.IsOffline) { Set-Disk -Number $disk.Number -IsOffline $false }`,
-				`$part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -eq 'Basic' } | Select-Object -Last 1`,
-				`if (-not $part) { $part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -ne 'Reserved' -and $_.Size -gt 0 } | Select-Object -First 1 }`,
-				`if (-not $part) { throw 'No data partition found in VHDX' }`,
-				`$existing = @($part.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') })`,
-				`if ($existing.Count -eq 0) { Add-PartitionAccessPath -InputObject $part -AccessPath $mp }`,
-			].join("; ");
-			await runPs(script, `mount VHDX "${imagePath}" at "${mountPoint}"`, signal);
+			await runPs(
+				windowsMountImageScript(imagePath, mountPoint),
+				`mount VHDX "${imagePath}" at "${mountPoint}"`,
+				signal,
+			);
+			const previousCwd = cwdToRestoreByMount.get(resolve(mountPoint).toUpperCase());
+			if (previousCwd !== undefined) {
+				cwdToRestoreByMount.delete(resolve(mountPoint).toUpperCase());
+				try {
+					process.chdir(previousCwd);
+				} catch {
+					// The process keeps its current folder.
+				}
+			}
 		},
 
-		async unmount({ imagePath, mountPoint, signal }) {
-			const script = windowsUnmountImageScript(imagePath, mountPoint);
-			await runPs(script, `dismount VHDX "${imagePath}"`, signal);
+		async unmount({ imagePath, mountPoint, force, signal }) {
+			// This process's own current folder inside the worktree would keep the volume in use.
+			const previousCwd = process.cwd();
+			const movedOff = isSameOrInsidePath(mountPoint, previousCwd);
+			if (movedOff) {
+				try {
+					process.chdir(dirname(resolve(mountPoint)));
+				} catch {
+					// The volume lock below reports this process if it still holds the folder.
+				}
+			}
+			const restoreCwd = (): void => {
+				if (!movedOff) return;
+				try {
+					process.chdir(previousCwd);
+				} catch {
+					// The process keeps its current folder.
+				}
+			};
+			let res: CommandResult;
+			try {
+				res = await runPsRaw(windowsUnmountImageScript(imagePath, mountPoint, { force }), signal);
+			} catch (error) {
+				restoreCwd();
+				throw error;
+			}
+			if (res.exitCode === 3) {
+				restoreCwd();
+				const holders = res.stdout
+					.split(/\r?\n/u)
+					.filter((line) => line.startsWith("HOLDER\t"))
+					.map((line) => {
+						const [, pid, name] = line.split("\t");
+						return `${name?.trim() || "unknown"} (pid ${pid})`;
+					});
+				throw windowsBusyError(mountPoint, holders.slice(0, 8));
+			}
+			if (res.exitCode !== 0) {
+				restoreCwd();
+				const msg = res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`;
+				if (/access is denied|requires elevation|administrator|unauthorized/iu.test(msg)) {
+					throw windowsPrivilegesError(`dismount VHDX "${imagePath}"`, msg);
+				}
+				throw new SnapshotError({
+					code: "io",
+					message: `Failed to dismount VHDX "${imagePath}": ${msg}`,
+					retryable: false,
+				});
+			}
+			if (movedOff) cwdToRestoreByMount.set(resolve(mountPoint).toUpperCase(), previousCwd);
 		},
 
 		async isMounted(mountPoint: string): Promise<boolean> {
@@ -1314,7 +1418,7 @@ function createMacOsMountController(): SnapshotMountController {
 			}
 		},
 
-		async unmount({ mountPoint, signal }) {
+		async unmount({ mountPoint, force, signal }) {
 			// If this process's own working directory sits inside `mountPoint`, chdir out first so
 			// `hdiutil detach` does not fail with "Resource busy" caused by our own CLI process.
 			let resolvedMp: string;
@@ -1361,7 +1465,7 @@ function createMacOsMountController(): SnapshotMountController {
 			let res: CommandResult = { stdout: "", stderr: "", exitCode: 0 };
 			let attempts = 0;
 			for (;;) {
-				res = await runCommandAsync("hdiutil", ["detach", mountPoint], { signal });
+				res = await runCommandAsync("hdiutil", ["detach", ...(force ? ["-force"] : []), mountPoint], { signal });
 				attempts += 1;
 				if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) {
 					return;
@@ -1392,7 +1496,7 @@ function createMacOsMountController(): SnapshotMountController {
 				}
 				throw new SnapshotError({
 					code: "busy",
-					message: `Cannot detach macOS worktree image at "${mountPoint}" because it is busy (tried ${attempts} times over ${waitedSeconds(attempts)} seconds).${holders} Close shells or editors inside the worktree or run \`atomic snapshots save --worktree "${mountPoint}"\` from outside the worktree and retry. (${detail})`,
+					message: `Cannot detach macOS worktree image at "${mountPoint}" because it is busy (tried ${attempts} times over ${waitedSeconds(attempts)} seconds).${holders} Close shells or editors inside the worktree or run \`atomic snapshots save --worktree "${mountPoint}"\` from outside the worktree and retry; to detach anyway, run \`atomic snapshots save --force\` (those programs then lose their open files). (${detail})`,
 					retryable: true,
 				});
 			}

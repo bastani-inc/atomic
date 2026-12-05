@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
 	chmodSync,
 	closeSync,
+	copyFileSync,
 	mkdirSync,
 	mkdtempSync,
 	openSync,
@@ -27,6 +28,7 @@ import {
 import { afterEach, describe, test } from "vitest";
 import {
 	windowsCreateImageScript,
+	windowsMountImageScript,
 	windowsUnmountImageScript,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
@@ -329,6 +331,32 @@ describe("detaching a macOS worktree image", () => {
 			},
 		);
 	});
+
+	test.skipIf(process.platform === "win32")(
+		"a forced detach detaches at once, without waiting for the folder",
+		async () => {
+			const root = makeTempDir("atomic-macos-force-");
+			const mountPoint = join(root, "worktree");
+			mkdirSync(mountPoint);
+			const calls = join(root, "detach-calls");
+			await withFakeTools(
+				root,
+				{
+					hdiutil: `echo "$*" >> "${calls}"; if [ "$2" = "-force" ]; then exit 0; fi; echo 'hdiutil: couldn'"'"'t unmount "disk11" - Resource busy' >&2; exit 16`,
+				},
+				async () => {
+					await createDefaultMountController("darwin").unmount({
+						imagePath: join(root, "worktree.sparseimage"),
+						mountPoint,
+						format,
+						force: true,
+					});
+
+					assert.equal(readFileSync(calls, "utf8"), `detach -force ${mountPoint}\n`);
+				},
+			);
+		},
+	);
 });
 
 describe("worktree images on Windows", () => {
@@ -355,8 +383,37 @@ describe("worktree images on Windows", () => {
 
 		assert.equal(parseErrors(createScript), "");
 		assert.equal(parseErrors(windowsUnmountImageScript(imagePath, "C:\\Users\\O'Brien\\wt")), "");
+		assert.equal(parseErrors(windowsUnmountImageScript(imagePath, "C:\\Users\\O'Brien\\wt", { force: true })), "");
+		assert.equal(parseErrors(windowsMountImageScript(imagePath, "C:\\Users\\O'Brien\\wt")), "");
 		assert.match(createScript, /maximum=20480 type=expandable/u);
 	});
+
+	test.skipIf(powershell === undefined)(
+		"the C# the detach check loads compiles, and finds the most recently written files",
+		{ timeout: 60_000 },
+		() => {
+			const root = makeTempDir("atomic-windows-helper-");
+			writeFileSync(join(root, "older.txt"), "a");
+			mkdirSync(join(root, "node_modules"));
+			writeFileSync(join(root, "node_modules", "skipped.js"), "b");
+			mkdirSync(join(root, "logs"));
+			writeFileSync(join(root, "logs", "newest.log"), "c");
+			const script = windowsUnmountImageScript("C:\\images\\wt.vhdx", "C:\\wt");
+			const res = spawnSync(
+				powershell!,
+				[
+					"-NoProfile",
+					"-NonInteractive",
+					"-Command",
+					"$ast = [System.Management.Automation.Language.Parser]::ParseInput($env:ATOMIC_TEST_SCRIPT, [ref]$null, [ref]$null); $addType = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Add-Type' }, $true) | Select-Object -First 1; Add-Type -TypeDefinition $addType.CommandElements[2].Value; [AtomicWorktreeVolume]::RecentFiles($env:ATOMIC_TEST_ROOT, 10) | ForEach-Object { Split-Path -Leaf $_ }",
+				],
+				{ encoding: "utf8", env: { ...process.env, ATOMIC_TEST_SCRIPT: script, ATOMIC_TEST_ROOT: root } },
+			);
+
+			assert.equal(res.status, 0, res.stderr);
+			assert.deepEqual(res.stdout.trim().split(/\r?\n/u).sort(), ["newest.log", "older.txt"]);
+		},
+	);
 
 	test.skipIf(powershell === undefined)(
 		"detaching an image that doesn't exist yet succeeds, as a restore on a fresh machine does",
@@ -399,6 +456,76 @@ describe("worktree images on Windows", () => {
 			]);
 		},
 		300_000,
+	);
+
+	test.skipIf(!isElevatedWindows())(
+		"a program running from the worktree stops a save, which names it; a forced save detaches anyway",
+		{ timeout: 300_000 },
+		async () => {
+			const root = makeTempDir("atomic-windows-busy-");
+			const repo = makeRepo(root, ["README.md"]);
+			const snapshots = snapshotSettings(root);
+			const prepared = await prepareSnapshotBase({ repoUrl: repo.url, snapshots, env: repo.env });
+			const worktree = join(root, "worktree");
+			const init = await initSnapshotWorktree({
+				cwd: worktree,
+				baseId: prepared.base.baseId,
+				snapshots,
+				env: repo.env,
+			});
+			unmountLater(init.imagePath, worktree);
+			const acl = spawnSync(
+				"powershell.exe",
+				[
+					"-NoProfile",
+					"-Command",
+					"$a = Get-Acl -LiteralPath $env:ATOMIC_TEST_IMAGE; $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User; [string]$a.AreAccessRulesProtected; @($a.Access | Where-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]) -eq $me -and ($_.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::Modify) -eq [System.Security.AccessControl.FileSystemRights]::Modify }).Count",
+				],
+				{ encoding: "utf8", env: { ...process.env, ATOMIC_TEST_IMAGE: init.imagePath } },
+			);
+			assert.deepEqual(acl.stdout.trim().split(/\r?\n/u), ["True", "1"], acl.stderr);
+			mkdirSync(join(worktree, "bin"));
+			copyFileSync(
+				join(process.env.SystemRoot ?? "C:\\Windows", "System32", "PING.EXE"),
+				join(worktree, "bin", "ping.exe"),
+			);
+			const holder = spawn(join(worktree, "bin", "ping.exe"), ["-n", "120", "127.0.0.1"], {
+				cwd: join(worktree, "bin"),
+				stdio: "ignore",
+			});
+			try {
+				await new Promise((resolve) => setTimeout(resolve, 1_000));
+				writeFileSync(join(worktree, "README.md"), "edited\n");
+
+				const refused = await saveSnapshot({
+					cwd: worktree,
+					chain: init.chain,
+					reason: "manual",
+					snapshots,
+					env: {},
+				});
+
+				assert.equal(refused.saved, false);
+				if (refused.saved) return;
+				assert.equal(refused.error.code, "busy");
+				assert.ok(refused.error.message.includes(`ping.exe (pid ${holder.pid})`), refused.error.message);
+				assert.ok(refused.error.message.includes("--force"), refused.error.message);
+				assert.equal(readFileSync(join(worktree, "README.md"), "utf8"), "edited\n");
+
+				const forced = await saveSnapshot({
+					cwd: worktree,
+					chain: init.chain,
+					reason: "manual",
+					force: true,
+					snapshots,
+					env: {},
+				});
+
+				assert.equal(forced.saved, true, forced.saved ? "" : forced.error.message);
+			} finally {
+				holder.kill();
+			}
+		},
 	);
 
 	test.skipIf(!isElevatedWindows())(
