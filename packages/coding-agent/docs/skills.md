@@ -4,13 +4,15 @@ sidebarTitle: "Use skills"
 description: "Install, discover, and invoke reusable Agent Skills instructions, scripts, and reference documents in Atomic."
 ---
 
-Skills are self-contained folders or Markdown files of instructions that Atomic loads on demand. A skill can bundle specialized procedures, helper scripts, and reference docs without filling the context window until a task matches.
+Use skills to give Atomic reusable procedures, helper scripts, and reference documents that load on demand instead of filling the context window on every turn.
 
-Atomic implements the [Agent Skills standard](https://agentskills.io/specification), warning about validation issues while still loading valid skills leniently.
+This guide covers how to run bundled skills, organize skill folders, reference files with `skill://` addresses, and fix common loading issues. To write a skill from scratch, see [Write a custom skill](/skills/authoring). To check every frontmatter field and validation rule, see [Skill format reference](/skills/reference).
+
+Atomic implements the [Agent Skills standard](https://agentskills.io/specification). It reports validation warnings while still loading valid skills leniently.
 
 <Columns cols={2}>
   <Card title="Write a custom skill" href="/skills/authoring">
-    Structure a skill directory, reference helper scripts with `skill://`, and follow a complete example.
+    Structure a skill folder, invoke helper scripts with `skill://`, and follow a complete example.
   </Card>
   <Card title="Skill format reference" href="/skills/reference">
     Check `SKILL.md` frontmatter fields, validation rules, collision qualifiers, and XML expansion format.
@@ -25,60 +27,73 @@ Atomic implements the [Agent Skills standard](https://agentskills.io/specificati
 
 ## Quick start
 
-Invoke a bundled skill directly in chat:
+Invoke any bundled skill directly in chat with `/skill:<name>`. For example, to start a test-driven bug fix, enter the following prompt:
 
 ```text
 /skill:tdd Write a failing regression test before fixing the parser bug.
 ```
 
-Create a project skill in `.atomic/skills/my-skill/SKILL.md`:
+To add your own project skill, complete these steps in a [trusted project](/security#project-trust):
 
-```markdown
----
-name: my-skill
-description: Check release readiness before tagging
----
+<Steps>
+  <Step title="Create the skill file">
+    Save the following file as `.atomic/skills/release-check/SKILL.md`:
 
-Run `npm run check` and report any failing checks with file paths.
-```
+    ```markdown
+    ---
+    name: release-check
+    description: Check release readiness before tagging
+    ---
 
-Run `/reload` in an active session, then invoke `/skill:my-skill`. See [Write a custom skill](/skills/authoring) for directory layouts, helper scripts, and reference files.
+    Run `npm run check` and report any failing checks with file paths.
+    ```
+  </Step>
+  <Step title="Reload your session">
+    Run `/reload` in an active Atomic session so Atomic picks up the skill without restarting.
+  </Step>
+  <Step title="Verify the skill">
+    Type `/skill:release-check` in the editor. Confirm that autocomplete lists `release-check` with its description and submitting the command runs the checklist.
+  </Step>
+</Steps>
+
+For multi-file layouts, helper scripts, and reference folders, see [Write a custom skill](/skills/authoring).
 
 ## Locations
 
 <Warning>
-Skills can instruct the model to run commands and may bundle executable scripts. Review third-party skill content before enabling it. Project skills load only after you grant [project trust](/security).
+Skills can instruct the model to run shell commands and can bundle executable scripts. Review third-party skills before you enable them. Project skills load only after you grant [project trust](/security#project-trust).
 </Warning>
 
-Atomic loads skills from these sources:
+Atomic loads skills from the following sources:
 
-- **Global directories:** `~/.atomic/agent/skills/` (legacy `~/.pi/agent/skills/`) and `~/.agents/skills/`
-- **Project directories** (trusted projects only): `.atomic/skills/` (legacy `.pi/skills/`), plus `.agents/skills/` in `cwd` and ancestor directories up to the Git repository root (or the filesystem root outside a repository)
-- **Packages:** `skills/` directories, `atomic.skills`, or legacy `pi.skills` entries in `package.json`
-- **Settings:** `skills` array in global or project [`settings.json`](/settings), accepting files, directories, and filter patterns (`!glob`, `+path`, `-path` with `~` expansion; see [Package filtering](/packages/reference#package-filtering))
-- **CLI:** `--skill <path>` (repeatable; still loads even with `--no-skills` / `-ns`; see [CLI resource options](/reference/cli#resource-options))
+- **Global directories:** `~/.atomic/agent/skills/` (`%USERPROFILE%\.atomic\agent\skills\` on Windows; legacy `~/.pi/agent/skills/` is also read) and `~/.agents/skills/`.
+- **Project directories** (trusted projects only): `.atomic/skills/` (legacy `.pi/skills/` is also read), plus `.agents/skills/` in `cwd` and ancestor directories up to the Git repository root (or the filesystem root outside a repository).
+- **Packages:** `skills/` directories, `atomic.skills`, or legacy `pi.skills` entries in `package.json`.
+- **Settings:** The `skills` array in global or project [`settings.json`](/settings), which accepts files, directories, and filter patterns (`!glob`, `+path`, and `-path` with `~` expansion; see [Package filtering](/packages/reference#package-filtering)).
+- **CLI:** `--skill <path>`, which can be repeated and still loads when `--no-skills` (`-ns`) is set (see [CLI resource options](/reference/cli#resource-options)).
 
 ### Discovery rules
 
-- **Skill directories (`SKILL.md`).** In every skill location, directories containing `SKILL.md` are discovered recursively. Once a directory contains `SKILL.md`, Atomic treats it as a single skill root and stops recursing inside it.
-  - **Root `SKILL.md` pitfall:** Never place a `SKILL.md` directly inside a top-level skills directory such as `~/.atomic/agent/skills/SKILL.md`. Doing so turns the entire directory into one skill and skips every sibling `.md` file and subdirectory.
-- **Standalone `.md` files.** In `~/.atomic/agent/skills/`, `.atomic/skills/` (plus legacy `.pi/skills/`), and directories passed via `--skill` or `settings.json` `skills`, direct root `.md` files with valid skill frontmatter load as individual skills. Set `name:` explicitly in frontmatter so they do not default to `skills` and collide.
-- **`.agents/skills/` directories.** Root `.md` files in `~/.agents/skills/` and `.agents/skills/` are ignored—put each skill in its own subdirectory with `SKILL.md`. Inside subdirectories that lack a `SKILL.md`, other `.md` files with valid skill frontmatter also load.
-- **Filtering and symlinks.** Non-skill Markdown files (such as `README.md` without skill frontmatter) are ignored silently. Scanning respects `.gitignore`, `.ignore`, and `.fdignore`, skips dotfiles, dot-directories, and `node_modules`, follows symlinks, skips broken symlinks, and deduplicates multiple symlinks pointing to the same real file. Passing a non-`.md` file to `--skill` emits a `"skill path is not a markdown file"` warning.
+Atomic applies the following rules when scanning skill directories:
 
-Disable default and bundled skill discovery with `--no-skills` (`-ns`). Skills from `-e` packages and explicit `--skill <path>` flags still load.
+- **Skill directories (`SKILL.md`):** Atomic scans every skill location recursively for directories containing `SKILL.md`. After a directory contains `SKILL.md`, Atomic treats it as one skill root and stops recursing inside it. Never place a `SKILL.md` directly inside a top-level skills directory such as `~/.atomic/agent/skills/SKILL.md`—that turns the entire directory into one skill and hides every sibling `.md` file and subfolder.
+- **Standalone `.md` files:** In `~/.atomic/agent/skills/`, `.atomic/skills/` (and legacy `.pi/skills/`), and directories passed with `--skill` or `settings.json` `skills`, direct root `.md` files with valid skill frontmatter load as individual skills. Set `name:` explicitly in frontmatter so standalone files don't default to `skills` and collide.
+- **`.agents/skills/` directories:** Atomic ignores root `.md` files in `~/.agents/skills/` and `.agents/skills/`. Place each skill in its own subdirectory with `SKILL.md`. Inside subdirectories that don't contain `SKILL.md`, other `.md` files with valid skill frontmatter also load.
+- **Filtering and symlinks:** Atomic ignores non-skill Markdown files (such as `README.md` without a `description` in frontmatter) silently. Scanning respects `.gitignore`, `.ignore`, and `.fdignore`, skips dotfiles, dot-directories, and `node_modules`, follows symlinks, skips broken symlinks, and deduplicates multiple symlinks pointing to the same real file. Passing a non-`.md` file to `--skill` emits a `"skill path is not a markdown file"` warning.
+
+To disable default and bundled skill discovery, pass `--no-skills` (`-ns`). Skills from `-e` packages and explicit `--skill <path>` flags still load.
 
 ### Precedence
 
-When multiple distinct skill files share the same name, bare `/skill:<name>` uses the first match: packages passed with `-e` win first, then project skills override global skills, both override configured and bundled packages, and explicit CLI `--skill` paths apply last. Pass `--no-skills` (`-ns`) if you want a `--skill` path to win bare `/skill:<name>` over an existing or bundled skill.
+When multiple distinct skill files declare the same name, bare `/skill:<name>` runs the first match in this order: packages passed with `-e` win first, then project skills override global skills, both override configured and bundled packages, and explicit CLI `--skill` paths apply last.
 
-See [Resource precedence order](/packages/reference#resource-precedence-order) for the complete 8-level precedence list.
+To let a `--skill` path win bare `/skill:<name>` over an existing or bundled skill, pass `--no-skills` (`-ns`) alongside `--skill`. See [Resource precedence order](/packages/reference#resource-precedence-order) for the complete eight-level precedence list.
 
 <div id="using-skills-from-other-harnesses" />
 
 ### Use skills from other tools
 
-To reuse skills already stored for other coding agents, add their directories to `~/.atomic/agent/settings.json`:
+To reuse skills stored for other coding agents, add their directories to `~/.atomic/agent/settings.json`:
 
 ```json
 {
@@ -89,7 +104,7 @@ To reuse skills already stored for other coding agents, add their directories to
 }
 ```
 
-For project-level shared skill directories, add a relative path to `.atomic/settings.json` (legacy `.pi/settings.json` is also supported):
+To share a skill directory at the project level, add a relative path to `.atomic/settings.json` (legacy `.pi/settings.json` is also supported):
 
 ```json
 {
@@ -98,29 +113,29 @@ For project-level shared skill directories, add a relative path to `.atomic/sett
 ```
 
 <Note>
-To load, filter, or override skills programmatically from Node.js—or to remove the 21 bundled `@bastani/subagents` skills (`builtins: { subagents: false }`) or keep them without exposing the `subagent` tool (`excludedTools: ["subagent"]`)—see [SDK skills](/sdk/reference#skills).
+To load, filter, or override skills programmatically from Node.js—or to disable the 20 bundled `@bastani/subagents` skills (`builtins: { subagents: false }`) or keep them without exposing the `subagent` tool (`excludedTools: ["subagent"]`)—see [SDK skills](/sdk/reference#skills).
 </Note>
 
 ## How skills work
 
-1. At startup, Atomic scans skill locations and reads each skill's name and description.
-2. The system prompt includes available skills (excluding skills with `disable-model-invocation: true`) in XML format per the [Agent Skills integration specification](https://agentskills.io/integrate-skills).
-3. When a task matches, the agent opens the skill's `skill://` address with `read` (or `bash` if `read` is disabled). Models do not always load a skill on their own, so prompt explicitly or run `/skill:name` when you want a specific skill used.
-4. When a skill mentions a supporting file such as `references/guide.md`, the agent reads it via `skill://<name>/references/guide.md`.
+Only skill names and descriptions stay in context by default; full instructions load on demand. At runtime, Atomic follows these steps:
 
-Only skill descriptions stay in context by default; full instructions load on demand.
+1. At startup, Atomic scans every skill location and reads each skill's name and description.
+2. Atomic adds available skills (excluding skills with `disable-model-invocation: true`) to the system prompt in XML format per the [Agent Skills integration specification](https://agentskills.io/integrate-skills).
+3. When a task matches a description, the model opens the skill's `skill://` address with `read` (or `bash` if `read` is disabled). Models don't always load a skill automatically, so ask explicitly or run `/skill:<name>` when you want a specific skill.
+4. When the skill references a supporting file such as `references/guide.md`, the model reads it at `skill://<name>/references/guide.md`.
 
 <Note>
-If both `read` and `bash` tools are disabled (for example with `--no-tools` or `--tools edit,write`), Atomic omits the automatic `<available_skills>` list from the system prompt because the model has no tool to open `skill://` files. Manual `/skill:<name>` invocation still expands into your prompt.
+If both `read` and `bash` are disabled (for example with `--no-tools` or `--tools edit,write`), Atomic omits `<available_skills>` from the system prompt because the model has no tool to open `skill://` files. Manual `/skill:<name>` invocation still expands into your prompt.
 </Note>
 
 ## Skill addresses
 
-Every loaded skill gets a short `skill://<name>` address (such as `skill://tdd`). Naming the skill instead of its filesystem path keeps the system prompt short, keeps local home paths out of model context, and keeps sessions portable across machines.
+Every loaded skill receives a short `skill://<name>` address, such as `skill://tdd`. Using `skill://` addresses keeps the system prompt concise, hides local home paths from model context, and keeps sessions portable across machines.
 
 ### What the model sees
 
-With `read` enabled and one skill installed, the system prompt includes:
+When `read` is enabled and one skill is installed, Atomic adds the following XML block to the system prompt:
 
 ```xml
 The following skills provide specialized instructions for specific tasks.
@@ -138,32 +153,34 @@ A file the skill references relative to its own directory is skill://<name>/<rel
 
 When `read` is disabled and `bash` is active, the instruction tells the model to run `cat skill://<name>` instead.
 
-### Reading a skill or files inside it
+### Read a skill or files inside it
 
-Use `skill://` addresses with `read`, `search`, and `find`:
+Use `skill://` addresses with `read`, `search`, and `find`. The following table lists common address patterns:
 
-| To get | Use |
+| Goal | Address or call |
 | --- | --- |
-| The skill's instructions (`SKILL.md`) | `skill://tdd` |
-| Another file inside the skill folder | `skill://tdd/references/mocking.md` |
-| A specific line range | `skill://tdd:10-40` or `skill://tdd/references/mocking.md:1-20` |
-| Matching lines inside a skill | `search` in `skill://tdd` |
-| Files in the skill folder | `find` with `skill://tdd/references/*.md` |
+| Read the skill's instructions (`SKILL.md`) | `skill://tdd` |
+| Read another file inside the skill folder | `skill://tdd/references/mocking.md` |
+| Read a specific line range | `skill://tdd:10-40` or `skill://tdd/references/mocking.md:1-20` |
+| Search matching lines inside a skill | `search` with path `skill://tdd` |
+| List files in the skill folder | `find` with pattern `skill://tdd/references/*.md` |
 
-Reading a full skill begins with `Base directory for this skill: skill://tdd/`. Relative paths inside the instructions resolve against that folder.
+Reading a full skill (`skill://<name>` with no subpath or line range) prepends `Base directory for this skill: skill://<name>/` so relative paths inside the instructions resolve against that folder.
 
-### Running a skill's scripts
+### Run a skill's scripts
 
-Shell commands accept an unquoted `skill://` address wherever a file path is expected. Atomic replaces the address with the file's real path before running the command:
+Shell commands accept an unquoted `skill://` address wherever a file path is expected. Atomic replaces each unquoted address with the file's real path before running the command:
 
 ```bash
-bash skill://my-skill/scripts/check.sh
-python3 skill://my-skill/scripts/report.py --summary
+bash skill://release-check/scripts/check.sh
+python3 skill://release-check/scripts/report.py --summary
 ```
 
-- Write the address as a separate unquoted word. Quoted strings (`"skill://..."`) stay literal.
+Keep the following shell expansion rules in mind:
+
+- Write the address as a separate unquoted word; quoted strings (`"skill://..."`) stay literal.
 - `bash` also expands `skill://` addresses inside its `cwd` and `env` arguments.
-- If a `skill://<name>` name is not in the loaded skill catalog, Atomic falls back to `<cwd>/.agents/skills/<name>/...` and `<cwd>/packages/subagents/skills/<name>/...`. In `bash`, an address that still does not resolve passes through as literal text rather than erroring.
+- If `skill://<name>` isn't in the loaded skill catalog, Atomic falls back to `<cwd>/.agents/skills/<name>/...` and `<cwd>/packages/subagents/skills/<name>/...`. In `bash`, an address that still doesn't resolve passes through as literal text instead of failing.
 
 ### Two skills with the same name
 
@@ -171,21 +188,21 @@ When only one file declares a name, its address is `skill://<name>`.
 
 When two or more distinct files share a name (for example your own `tdd` skill alongside Atomic's bundled `tdd`), Atomic assigns source-qualified addresses such as `skill://tdd@user` and `skill://tdd@builtin`, matching the [`/skill:` commands](#skill-commands). The bare address `skill://tdd` still opens the precedence winner.
 
-A qualified address must match exactly one skill. If two project directories both define `tdd`, `skill://tdd@project` is refused with the disambiguating addresses. Characters that would break a URI (such as `:`, `/`, or spaces) are percent-encoded (for example `skill://acme%3Adeploy`); the skill list always shows the ready-to-use address.
+A qualified address must match exactly one skill. If two project directories both define `tdd`, Atomic refuses `skill://tdd@project` and lists the disambiguating addresses. Characters that would break a URI (such as `:`, `/`, or spaces) are percent-encoded (for example `skill://acme%3Adeploy`); the skill list always shows the ready-to-use address.
 
-### Addresses are read-only
+### Read-only containment
 
-`skill://` is read-only. Atomic refuses to write or edit through it and rejects traversal paths that leave the skill folder (such as `skill://tdd/../other`). Containment is checked lexically, so symlinks that a skill author intentionally places inside the skill folder are followed. To modify a skill, edit its files on disk.
+`skill://` addresses are read-only. Atomic refuses writes and edits through `skill://` and rejects traversal paths that leave the skill folder (such as `skill://tdd/../other`). Containment checks are lexical, so symlinks that a skill author places inside the skill folder are followed. To modify a skill, edit its files on disk.
 
 ### Subagents and older sessions
 
-Subagents receive their assigned skills with the same `skill://` addresses and resolve supporting files the same way. Older sessions that recorded absolute skill file paths remain readable when resumed.
+Subagents receive their assigned skills with the same `skill://` addresses and resolve supporting files the same way. Older sessions that recorded absolute skill file paths remain readable when you resume them.
 
 ### Skills as workflows
 
-Save a routine as a skill when you want to repeat the same steps. For a one-off job, ask in chat instead. A workflow skill can tell the main session to use codemode for short tool calls and subagents for separate background jobs, but it doesn't grant tools or permissions.
+Save a repeatable multi-step routine as a skill when you expect to run the same steps again. For a one-off job, ask in chat instead. A workflow skill can instruct the main session to use codemode for short tool calls and subagents for separate background jobs, though a skill doesn't grant extra tools or permissions.
 
-In a [trusted project](/security#project-trust), save this example as `.atomic/skills/review-guide/SKILL.md`:
+In a [trusted project](/security#project-trust), save the following example as `.atomic/skills/review-guide/SKILL.md`:
 
 ```markdown
 ---
@@ -201,58 +218,70 @@ Take the path to the installation guide as input. Ask if no path was given.
    could not finish, name the missing platform instead of calling it verified.
 ```
 
-Run `/reload`, then `/skill:review-guide docs/install.md`. Replace `docs/install.md` with the guide you want reviewed. If the work is interrupted, open the original chat and check `/tasks` before retrying. A subagent may still be running. See [Orchestration](/orchestration) for launch and recovery examples.
+Run `/reload`, then invoke the skill with a target path:
 
-Ask `/skill:workflow` to help design a workflow like this, explain how the parts fit together, or [convert an older workflow file or removed built-in](/orchestration/migrating-workflows).
+```text
+/skill:review-guide GUIDE_PATH
+```
+
+Replace `GUIDE_PATH` with the path to the guide you want reviewed, for example `docs/install.md`.
+
+If a run is interrupted, open the original chat and check `/tasks` before retrying because a subagent might still be running. For launch and recovery patterns, see [Orchestration](/orchestration).
+
+Ask `/skill:workflow` to help design a workflow skill, explain how orchestration pieces fit together, or [convert an older workflow file or removed built-in](/orchestration/migrating-workflows).
 
 ## Bundled skills
 
-Atomic ships 21 bundled skills (20 from `@bastani/subagents` and `intercom` from `@bastani/intercom`). Every bundled skill can be loaded automatically by the model or invoked directly with `/skill:<name>`.
+Atomic ships 21 bundled skills: 20 from `@bastani/subagents` and `intercom` from `@bastani/intercom`. The model can load any bundled skill automatically when a task matches, or you can invoke it directly with `/skill:<name>`.
+
+The following table lists every bundled skill:
 
 | Skill | Invocation | Purpose |
 | --- | --- | --- |
-| `agent-browser` | Auto or `/skill:agent-browser` | Automate Chrome, Chromium, Mobile Safari in iOS Simulator, Electron apps, and cloud browsers via `agent-browser` |
-| `agent-desktop` | Auto or `/skill:agent-desktop` | Operate native macOS, Windows, and Linux desktop GUIs via `agent-desktop` |
-| `bro` | Auto or `/skill:bro` | Restate the last message in plain human language with no jargon |
-| `create-spec` | Auto or `/skill:create-spec` | Draft a detailed implementation specification or PRD around codebase entrypoints |
-| `feedback` | Auto or `/skill:feedback` | Draft, privacy-scrub, and post an Atomic bug report or enhancement via `gh` |
-| `herdr` | Auto or `/skill:herdr` | Inspect or control Herdr panes, tabs, workspaces, and commands inside a Herdr pane |
-| `how` | Auto or `/skill:how` | Walk through how a subsystem works, its runtime flow, and package ownership |
-| `impeccable` | Auto or `/skill:impeccable` | Design, audit, polish, and harden frontend web and mobile interfaces |
-| `intercom` | Auto or `/skill:intercom` | Coordinate messages and tasks across live Atomic sessions with Intercom |
-| `liteparse` | Auto or `/skill:liteparse` | Extract text, tables, and data from PDF, Office documents, and images locally with `lit` |
-| `no-comments` | Auto or `/skill:no-comments` | Audit and remove unnecessary comments, fix underlying workarounds, and encode real constraints |
-| `qlty` | Auto or `/skill:qlty` | Run linting, formatting, complexity metrics, and code-smell checks with the `qlty` CLI |
-| `research-codebase` | Auto or `/skill:research-codebase` | Document a codebase as-is into a research directory for historical context |
-| `show-me` | Auto or `/skill:show-me` | Explain the current topic visually with diagrams, code sketches, and focused HTML artifacts |
-| `skill-creator` | Auto or `/skill:skill-creator` | Create, edit, benchmark, and optimize custom skills and their trigger descriptions |
-| `subagent` | Auto or `/skill:subagent` (parent only) | Delegate focused work to built-in or custom subagents in single, parallel, or forked runs |
-| `tdd` | Auto or `/skill:tdd` | Follow red-green-refactor test-driven development and audit existing test suites |
-| `teach` | Auto or `/skill:teach` | Combine `how` and `why` analysis to explain a change or subsystem plainly |
-| `tmux` | Auto or `/skill:tmux` | Control `tmux` (or `psmux` on Windows) sessions, windows, and panes for interactive CLIs |
-| `why` | Auto or `/skill:why` | Investigate design rationale, regressions, and tradeoffs across git, issues, docs, and MCPs |
-| `workflow` | Auto or `/skill:workflow` | Explain or organize multi-step work, and convert earlier workflows into reusable skills |
+| `agent-browser` | Auto or `/skill:agent-browser` | Automate Chrome, Chromium, Mobile Safari in iOS Simulator, Electron apps, and cloud browsers with `agent-browser`. |
+| `agent-desktop` | Auto or `/skill:agent-desktop` | Operate native macOS, Windows, and Linux desktop GUIs with `agent-desktop`. |
+| `bro` | Auto or `/skill:bro` | Restate the last message in plain human language with no jargon. |
+| `create-spec` | Auto or `/skill:create-spec` | Draft a detailed implementation specification or PRD around codebase entrypoints. |
+| `feedback` | Auto or `/skill:feedback` | Draft, privacy-scrub, and post an Atomic bug report or enhancement with `gh`. |
+| `herdr` | Auto or `/skill:herdr` | Inspect or control Herdr panes, tabs, workspaces, and commands inside a Herdr pane. |
+| `how` | Auto or `/skill:how` | Walk through how a subsystem works, its runtime flow, and package ownership. |
+| `impeccable` | Auto or `/skill:impeccable` | Design, audit, polish, and harden frontend web and mobile interfaces. |
+| `intercom` | Auto or `/skill:intercom` | Coordinate messages and tasks across live Atomic sessions with Intercom. |
+| `liteparse` | Auto or `/skill:liteparse` | Extract text, tables, and data from PDF, Office documents, and images locally with `lit`. |
+| `no-comments` | Auto or `/skill:no-comments` | Audit and remove unnecessary comments, fix underlying workarounds, and encode real constraints. |
+| `qlty` | Auto or `/skill:qlty` | Run linting, formatting, complexity metrics, and code-smell checks with the `qlty` CLI. |
+| `research-codebase` | Auto or `/skill:research-codebase` | Document a codebase as-is into a research directory for historical context. |
+| `show-me` | Auto or `/skill:show-me` | Explain the current topic visually with diagrams, code sketches, and focused HTML artifacts. |
+| `skill-creator` | Auto or `/skill:skill-creator` | Create, edit, benchmark, and optimize custom skills and their trigger descriptions. |
+| `subagent` | Auto or `/skill:subagent` (parent only) | Delegate focused work to built-in or custom subagents in single, parallel, or forked runs. |
+| `tdd` | Auto or `/skill:tdd` | Follow red-green-refactor test-driven development and audit existing test suites. |
+| `teach` | Auto or `/skill:teach` | Combine `how` and `why` analysis to explain a change or subsystem plainly. |
+| `tmux` | Auto or `/skill:tmux` | Control `tmux` (or `psmux` on Windows) sessions, windows, and panes for interactive CLIs. |
+| `why` | Auto or `/skill:why` | Investigate design rationale, regressions, and tradeoffs across Git, issues, docs, and MCPs. |
+| `workflow` | Auto or `/skill:workflow` | Explain or organize multi-step work, and convert earlier workflows into reusable skills. |
 
 ### Setup notes for specific bundled skills
 
+Some bundled skills require external CLIs or permissions. The following table lists their prerequisites and behavior notes:
+
 | Skill | External prerequisites and notes |
 | --- | --- |
-| `qlty` | Install the `qlty` CLI separately (`curl https://qlty.sh \| sh` on macOS/Linux, or `powershell -c "iwr https://qlty.sh \| iex"` on Windows) and keep `~/.qlty/bin` on `PATH`. Run `qlty init` per repository. `qlty metrics` and `qlty smells` run offline; `qlty check` and `qlty fmt` need network access on first use to download plugins. |
-| `liteparse` | Requires Node.js 18+ and `@llamaindex/liteparse` (`npm i -g @llamaindex/liteparse`), plus LibreOffice for Office files, ImageMagick for images, and `uv` for local search helpers. |
-| `agent-browser`, `agent-desktop`, `herdr`, `tmux` | See [Computer use](/computer-use) for install commands, readiness checks, coverage limits, and safety rules. `agent-desktop` leaves OS accessibility permissions to you (`agent-desktop permissions --guide` on macOS). `herdr` runs only inside a Herdr-managed pane (`HERDR_ENV=1`) when explicitly requested. |
-| `feedback` | Run `/skill:feedback <summary>` to draft a bug report (runs a debugger pass) or enhancement (no subagent) and review the privacy-scrubbed Markdown before posting via your authenticated `gh` CLI login. Redaction strips recognized tokens, keys, emails, and home paths, though custom secrets or business details may remain and content already sent to your model provider cannot be undone. |
-| `skill-creator` | Evaluates skill trigger descriptions in isolated non-interactive `atomic -p` runs (pass `--model provider/id` to test a specific model) and generates a browser review viewer. On Windows, configure an API key or non-interactive credential because evaluation runs cannot accept interactive login prompts. |
+| `qlty` | Install the `qlty` CLI separately (`curl https://qlty.sh \| sh` on macOS or Linux, or `powershell -c "iwr https://qlty.sh \| iex"` on Windows) and keep `~/.qlty/bin` on `PATH`. Run `qlty init` per repository. `qlty metrics` and `qlty smells` run offline; `qlty check` and `qlty fmt` need network access on first use to download plugins. |
+| `liteparse` | Requires Node.js 18 or later and `@llamaindex/liteparse` (`npm i -g @llamaindex/liteparse`), plus LibreOffice for Office files, ImageMagick for images, and `uv` for local search helpers. |
+| `agent-browser`, `agent-desktop`, `herdr`, `tmux` | See [Computer use](/computer-use) for install commands, readiness checks, coverage limits, and safety rules. `agent-desktop` leaves OS accessibility permissions to you (`agent-desktop permissions --guide` on macOS). `herdr` runs only inside a Herdr-managed pane (`HERDR_ENV=1`) when requested. |
+| `feedback` | Run `/skill:feedback SUMMARY` to draft a bug report (runs a debugger pass) or enhancement (no subagent) and review the privacy-scrubbed Markdown before posting through your authenticated `gh` CLI login. Redaction strips recognized tokens, keys, emails, and home paths, though custom secrets or business details can remain and content already sent to your model provider can't be undone. |
+| `skill-creator` | Evaluates skill trigger descriptions in isolated non-interactive `atomic -p` runs (pass `--model provider/id` to test a specific model) and generates a browser review viewer. On Windows, configure an API key or non-interactive credential because evaluation runs can't accept interactive sign-in prompts. |
 
 ## Skill commands
 
-Every loaded skill registers a `/skill:name` slash command:
+Every loaded skill registers a `/skill:<name>` slash command. For example, run a skill alone or pass extra instructions after its name:
 
 ```text
-/skill:brave-search           # Load and run the skill
-/skill:pdf-tools extract      # Load the skill with extra instructions
+/skill:brave-search
+/skill:pdf-tools extract all invoice tables
 ```
 
-When multiple distinct skill files share the same name, bare `/skill:name` runs the precedence winner and Atomic adds source-qualified commands for each candidate:
+When two or more distinct skill files share the same name, bare `/skill:<name>` runs the precedence winner and Atomic adds source-qualified commands for each candidate:
 
 ```text
 /skill:review                 # Current precedence winner
@@ -261,13 +290,15 @@ When multiple distinct skill files share the same name, bare `/skill:name` runs 
 /skill:review@builtin         # Bundled candidate
 ```
 
-Source-qualified aliases exist only while a name collision exists—if only one skill defines `tdd`, `/skill:tdd` exists and `/skill:tdd@builtin` does not. Aliases recalculate on `/reload`.
+Source-qualified aliases exist only while a name collision exists. If only one skill defines `tdd`, `/skill:tdd` exists and `/skill:tdd@builtin` doesn't. Aliases recalculate on `/reload`.
 
-- **Qualified selection is exact.** An unknown or ambiguous qualified selector (such as `/skill:review@missing`) reports an error and never falls back to the bare winner. The original `/skill:...` text is left unexpanded and sent verbatim to the model.
-- **Subagent overrides.** Subagent definitions and per-call `skills` overrides accept the same selectors and resolve them against the child's own loaded skills (reporting missing or ambiguous selectors in the child result). The parent-only `subagent` skill cannot be injected into a child, even via `subagent@builtin`.
-- **Technical format.** See [Collision qualifiers and expansion](/skills/reference#collision-qualifiers-and-expansion) for the full tie-breaking qualifier rules, the `<skill>` XML wrapper format, and programmatic inspection from extensions and RPC.
+Keep these selection rules in mind:
 
-Toggle `/skill:` autocomplete suggestions in `/settings` or [`settings.json`](/settings) (default `true`):
+- **Qualified selection is exact:** An unknown or ambiguous qualified selector (such as `/skill:review@missing`) reports an error and never falls back to the bare winner. Atomic leaves the original `/skill:...` text unexpanded and sends it verbatim to the model.
+- **Subagent overrides:** Subagent definitions and per-call `skills` overrides accept the same selectors and resolve them against the child's own loaded skills, reporting missing or ambiguous selectors in the child result. The parent-only `subagent` skill can't be injected into a child, even with `subagent@builtin`.
+- **Technical format:** For tie-breaking qualifier rules, the `<skill>` XML wrapper format, and programmatic inspection from extensions and RPC, see [Collision qualifiers and expansion](/skills/reference#collision-qualifiers-and-expansion).
+
+To turn `/skill:` autocomplete suggestions on or off, use `/settings` or set `enableSkillCommands` in [`settings.json`](/settings) (default `true`):
 
 ```json
 {
@@ -275,17 +306,29 @@ Toggle `/skill:` autocomplete suggestions in `/settings` or [`settings.json`](/s
 }
 ```
 
-Setting `enableSkillCommands` to `false` hides `/skill:` suggestions from autocomplete only; manually typed `/skill:<name>` commands still expand in both the main chat and subagent views.
+Setting `enableSkillCommands` to `false` hides `/skill:` suggestions from autocomplete only. Manually typed `/skill:<name>` commands still expand in both the main chat and subagent views.
 
-### Skills while viewing a subagent
+### Use skills while viewing a subagent
 
-When you select a subagent from the agent panel or `/tasks`, `/skill:` suggestions, `@`/`Tab` path completions, and `/skill:<selector>` expansion use that subagent's own skills and working directory (finished subagents keep the skills and directory they had when they ended).
+When you select a subagent from the agent panel or `/tasks`, `/skill:` suggestions, `@` and `Tab` path completions, and `/skill:<selector>` expansion use that subagent's own skills and working directory. Finished subagents keep the skills and directory they had when they ended.
 
-- `Enter` starts a turn when idle or steers a streaming turn; `app.message.followUp` (`Alt+Enter`, or `Ctrl+Q` on Windows and WSL) queues the expanded skill as a follow-up.
-- Unknown bare selectors pass through as plain text; unknown or ambiguous qualified selectors and file-read errors display diagnostics under the subagent transcript without falling back to another skill.
-- If a skill command was queued while the session was paused, restore it to the editor and submit again after resuming so it expands.
+- Press **Enter** to start a turn when idle or steer a streaming turn. Press `app.message.followUp` (`Alt+Enter`, or `Ctrl+Q` on Windows and WSL) to queue the expanded skill as a follow-up.
+- Unknown bare selectors pass through as plain text. Unknown or ambiguous qualified selectors and file-read errors display diagnostics under the subagent transcript without falling back to another skill.
+- If a skill command was queued while the session was paused, restore it to the editor and submit it again after resuming so it expands.
 - Inside an interactive dialog or custom UI prompt, text starting with `/skill:` is treated as plain text. Skills never grant extra tools, workspace access, or permission to start subagents.
+
+## Troubleshooting
+
+The following table lists common skill loading and invocation issues and how to fix them:
+
+| Symptom | Likely cause | Fix |
+| --- | --- | --- |
+| Project skill doesn't appear after `/reload` | Project isn't trusted yet, or `SKILL.md` is missing a `description` field. | Grant trust with `/trust` (or start with `--approve`), confirm `description` is non-empty in YAML frontmatter, and run `/reload`. |
+| Sibling skills in a folder disappeared | A `SKILL.md` file was placed directly inside `~/.atomic/agent/skills/` or `.atomic/skills/`. | Move that `SKILL.md` into its own named subdirectory (for example `.atomic/skills/my-skill/SKILL.md`) and run `/reload`. |
+| YAML parse warning on `SKILL.md` | An unquoted `: ` appears inside `description`, such as `description: Search docs: local`. | Wrap the value in double quotes (`description: "Search docs: local"`) and run `/reload`. |
+| `/skill:<name>@source` sends verbatim text instead of expanding | Only one skill has that name (no collision exists), or the qualifier is misspelled or ambiguous. | Use bare `/skill:<name>` when there's no collision, or pick an exact qualified command from autocomplete. |
+| Model never loads a skill automatically | `disable-model-invocation: true` is set, both `read` and `bash` are disabled, or the description is too vague. | Invoke `/skill:<name>` directly, make `description` specific about when to trigger, and confirm `read` or `bash` is active. |
 
 ## Skill repositories
 
-- [Anthropic Skills](https://github.com/anthropics/skills) — document processing (`docx`, `pdf`, `pptx`, `xlsx`) and web development examples compatible with the Agent Skills standard.
+- [Anthropic Skills](https://github.com/anthropics/skills) — document processing (`docx`, `pdf`, `pptx`, and `xlsx`) and web development examples compatible with the Agent Skills standard.

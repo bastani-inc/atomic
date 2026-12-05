@@ -4,90 +4,107 @@ sidebarTitle: "Write a skill"
 description: "Structure a skill directory or standalone file, write SKILL.md instructions, and follow a complete worked example."
 ---
 
-Create a custom skill to teach Atomic a repeatable workflow, domain convention, or script-backed procedure that loads only when relevant. Save project skills in `.atomic/skills/<name>/SKILL.md` or personal global skills in `~/.atomic/agent/skills/<name>/SKILL.md`.
+Use this guide to build a custom skill that teaches Atomic a repeatable workflow, team convention, or script-backed procedure that loads only when relevant.
 
-## Skill structure
+For installing and invoking existing skills, see [Use and organize skills](/skills). For exact frontmatter constraints and collision qualifiers, see [Skill format reference](/skills/reference).
 
-A skill is usually a directory containing a required `SKILL.md` file plus any optional scripts, references, or assets it needs:
+## Before you begin
+
+Before you create a skill, confirm the following:
+
+- Atomic is installed and available on your `PATH`.
+- For project skills under `.atomic/skills/`, your project is trusted (run `/trust` in Atomic or start with `--approve`; see [Security](/security#project-trust)).
+
+## Skill directory structure
+
+Most skills live in a directory containing a required `SKILL.md` file plus optional scripts, reference docs, or static assets:
 
 ```text
-my-skill/
-├── SKILL.md              # Required: YAML frontmatter + instructions
+release-check/
+├── SKILL.md              # Required: YAML frontmatter and instructions
 ├── scripts/              # Optional helper scripts
-│   └── process.sh
+│   └── validate.sh
 ├── references/           # Optional detailed docs loaded on demand
-│   └── api-reference.md
+│   └── error-codes.md
 └── assets/               # Optional templates or static files
-    └── template.json
+    └── manifest-template.json
 ```
 
-Once a directory contains `SKILL.md`, Atomic treats that directory as a single skill root and stops recursing inside it. Markdown files under `references/` are never mistaken for separate skills, and subdirectories cannot declare nested skills.
+When a directory contains `SKILL.md`, Atomic treats that directory as one skill root and stops recursing inside it. Markdown files under `references/` are never mistaken for separate skills, and subdirectories can't declare nested skills.
 
 <Note>
-You can also create a single-file skill directly inside `~/.atomic/agent/skills/<name>.md` or `.atomic/skills/<name>.md` (always set `name:` in frontmatter so standalone files do not default to `skills` and collide). In `~/.agents/skills/` and `.agents/skills/`, root `.md` files are ignored—place each skill inside its own subdirectory with `SKILL.md`.
+You can also save a single-file skill directly inside `~/.atomic/agent/skills/<name>.md` or `.atomic/skills/<name>.md`. Always set `name:` in frontmatter so standalone files don't default to `skills` and collide. In `~/.agents/skills/` and `.agents/skills/`, Atomic ignores root `.md` files—put each skill in its own subdirectory with `SKILL.md`.
 </Note>
 
 ## Create your first skill
 
+Follow these steps to create, load, and verify a project skill:
+
 <Steps>
   <Step title="Create the skill folder">
-    Create a directory named after your skill in your project (`.atomic/skills/my-skill`) or global agent folder (`~/.atomic/agent/skills/my-skill`):
+    Create a directory named after your skill in your project (`.atomic/skills/release-check`) or your global folder (`~/.atomic/agent/skills/release-check`):
 
     ```bash
-    mkdir -p .atomic/skills/my-skill/scripts .atomic/skills/my-skill/references
+    mkdir -p .atomic/skills/release-check/scripts .atomic/skills/release-check/references
     ```
   </Step>
   <Step title="Write SKILL.md">
-    Add YAML frontmatter with `name` and `description`, followed by concise Markdown instructions. Reference supporting files with relative paths and invoke helper scripts through `skill://` addresses so commands work from any working directory:
+    Save `.atomic/skills/release-check/SKILL.md` with YAML frontmatter (`name` and `description`) and concise Markdown instructions. Reference supporting files with relative paths and invoke helper scripts with unquoted `skill://` addresses so commands work from any working directory:
 
     ````markdown
     ---
-    name: my-skill
-    description: Process input files with the team validator and report schema errors. Use when validating release manifests.
+    name: release-check
+    description: Validate release manifests with the team checker and report schema errors. Use when preparing a release or checking manifest files.
     ---
 
-    # My Skill
+    # Release check
 
     ## One-time setup
 
-    If dependencies are not installed yet, run `npm install` once inside this skill's directory (for example `cd .atomic/skills/my-skill && npm install`).
+    If dependencies aren't installed yet, run `npm install` once inside this skill's directory (for example `cd .atomic/skills/release-check && npm install`).
 
     ## Usage
 
     Run the validator from any working directory:
 
     ```bash
-    bash skill://my-skill/scripts/process.sh <input>
+    bash skill://release-check/scripts/validate.sh MANIFEST_PATH
     ```
 
-    Read `references/api-reference.md` for full error code definitions.
+    Replace `MANIFEST_PATH` with the path to the manifest file to validate.
+
+    Read `references/error-codes.md` for full error code definitions.
     ````
   </Step>
-  <Step title="Reload and test">
-    Run `/reload` in an active Atomic session, then test the skill with `/skill:my-skill` or ask a matching question in chat to confirm the model loads it from its description.
+  <Step title="Reload and verify">
+    Run `/reload` in an active Atomic session, then type `/skill:release-check` in the editor. Confirm that `release-check` appears in autocomplete with its description and that invoking `/skill:release-check manifest.json` runs the instructions.
   </Step>
 </Steps>
 
 <Warning>
-Quote any `description` that contains a colon followed by a space (for example `description: "Search docs: fast local lookup"`). An unquoted `: ` triggers a YAML parse error and prevents the skill from loading.
+Quote any `description` value that contains a colon followed by a space (for example `description: "Search docs: fast local lookup"`). An unquoted `: ` causes a YAML parse error and prevents the skill from loading.
 </Warning>
 
-## Referencing files and scripts
+## Reference files and scripts
 
-- **Reference documents.** Write relative paths from the skill folder in prose, such as `references/api-reference.md`. When Atomic loads a skill, it tells the model `Base directory for this skill: skill://<name>/`, so the model reads supporting files via `skill://<name>/references/api-reference.md` without ever needing an absolute path (see [Skill addresses](/skills#skill-addresses)).
-- **Helper scripts.** Invoke scripts with unquoted `skill://` paths—such as `bash skill://my-skill/scripts/process.sh` or `node skill://my-skill/scripts/check.js`—so they work regardless of the user's current working directory. Either make scripts executable (`chmod +x`) or invoke them with an explicit interpreter (`bash`, `node`, `python3`).
+Follow these conventions so your skill works from any working directory and stays portable across machines:
 
-## Writing effective instructions
+- **Reference documents:** Write relative paths from the skill folder in prose, such as `references/error-codes.md`. When Atomic loads a skill, it prepends `Base directory for this skill: skill://<name>/`, so the model opens supporting files at `skill://<name>/references/error-codes.md` without an absolute filesystem path (see [Skill addresses](/skills#skill-addresses)).
+- **Helper scripts:** Invoke scripts with unquoted `skill://` paths—such as `bash skill://release-check/scripts/validate.sh` or `node skill://release-check/scripts/check.js`—so they resolve regardless of the working directory. Make scripts executable (`chmod +x`) or run them with an explicit interpreter (`bash`, `node`, or `python3`).
+
+## Write effective instructions
 
 Keep `SKILL.md` concise and lead with the intended outcome:
 
 - State clear completion and stop conditions so the agent knows when to finish.
-- Give a short reason for important constraints rather than relying on blanket `ALWAYS`/`NEVER` rules.
-- Use explicit decision rules for judgment calls.
-- Move bulky or model-specific reference tables into `references/` so they load only when needed.
-- Ask for observed tool output or verification results rather than reconstructed reasoning.
+- Give a short reason for important constraints instead of relying on blanket `ALWAYS` or `NEVER` rules.
+- Provide explicit decision rules for judgment calls.
+- Move bulky or model-specific tables into `references/` so they load only when needed.
+- Ask for observed tool output or verification results instead of reconstructed reasoning.
 
 ## Worked example
+
+The following folder layout shows a complete script-backed skill for web search:
 
 ```text
 brave-search/
@@ -97,12 +114,12 @@ brave-search/
 └── content.js
 ```
 
-`SKILL.md`:
+Save the following instructions as `brave-search/SKILL.md`:
 
 ````markdown
 ---
 name: brave-search
-description: Web search and content extraction via the Brave Search API. Use when searching documentation, facts, or web pages.
+description: Web search and content extraction using the Brave Search API. Use when searching documentation, facts, or web pages.
 ---
 
 # Brave Search
@@ -113,17 +130,35 @@ Install dependencies once from the skill folder (for example `cd ~/.atomic/agent
 
 ## Search
 
+Run a basic search or include extracted page content:
+
 ```bash
-node skill://brave-search/search.js "query"           # Basic search
-node skill://brave-search/search.js "query" --content # Include extracted page content
+node skill://brave-search/search.js "QUERY"
+node skill://brave-search/search.js "QUERY" --content
 ```
+
+Replace `QUERY` with the search terms to look up.
 
 ## Extract a page
 
+Fetch readable text from a single URL:
+
 ```bash
-node skill://brave-search/content.js https://example.com
+node skill://brave-search/content.js PAGE_URL
 ```
+
+Replace `PAGE_URL` with the full `https://` address to extract.
 ````
+
+## Troubleshooting
+
+The following table covers common problems when authoring a new skill:
+
+| Symptom | Likely cause | Fix |
+| --- | --- | --- |
+| Skill loads with a warning about its name | `name` contains uppercase letters, underscores, consecutive hyphens, or exceeds 64 characters. | Rename `name` using lowercase `a-z`, `0-9`, and single hyphens (`-`). |
+| Helper script fails with "No such file or directory" | The `skill://` URI was wrapped in quotes inside a shell command. | Remove quotes around the `skill://` argument so Atomic expands it to the file's real path. |
+| Standalone `.md` skill collides with another skill named `skills` | `name:` was omitted from frontmatter, so Atomic fell back to the parent folder name (`skills`). | Add an explicit `name:` field to the file's frontmatter and run `/reload`. |
 
 ## Next steps
 
