@@ -498,13 +498,13 @@ Storage adapter modules execute code with Atomic's permissions. Review any adapt
 
 Session storage (SQLite or PostgreSQL) keeps conversations and small snapshot pointers. Snapshot storage (`snapshots.storage`) keeps prepared repository bases, chunked disk-image diffs, manifests, and chain heads. Snapshot data never goes into SQLite or PostgreSQL.
 
-Snapshots are off by default on fresh installs and after upgrading from Atomic 0.10.x. They are effectively on only when `snapshots.enabled` is `true` (on any surface) and valid snapshot storage is configured (`snapshots.storage` with resolvable credentials). If you request snapshots on without valid storage—including when upgrading a 0.10.x `settings.json` that contains `"snapshots": { "enabled": true }`—Atomic writes no snapshot data anywhere, shows one plain notice explaining how to configure storage or turn snapshots off, and continues the session normally.
+Snapshots are off by default on fresh installs and after upgrading from Atomic 0.10.x. In `settings.json`, worktree snapshots use `snapshots.on` (default `false`); a leftover 0.10.x `snapshots.enabled` key is ignored and never counts as requested, even after you set `snapshots.storage`. Snapshots are effectively on (`active: true`) only when requested on (with `snapshots.on: true`, CLI flags, `ATOMIC_SNAPSHOTS`, SDK, or RPC) and backed by valid `snapshots.storage` with resolvable credentials. If you request snapshots on without valid storage, Atomic writes no snapshot data anywhere, shows one plain notice naming the enabling surface and its fix, and continues the session normally.
 
 The following table lists every supported `snapshots.*` setting in `settings.json`:
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `snapshots.enabled` | boolean | `false` | Request worktree snapshots on (`true`) or off (`false`). Snapshots run only when valid `snapshots.storage` is also configured. |
+| `snapshots.on` | boolean | `false` | Request worktree snapshots on (`true`) or off (`false`) in `settings.json`. Snapshots run only when valid `snapshots.storage` is also configured. Managed by `atomic snapshots on` and `atomic snapshots off` (which also remove any leftover 0.10.x `snapshots.enabled` key). |
 | `snapshots.storage` | string | None | Credential-free snapshot storage URL (`az://`, `abfss://`, `https://ACCOUNT.blob.core.windows.net/...`, `https://ACCOUNT.dfs.core.windows.net/...`, `s3://`, `gs://`, or `file://`). Database URLs and URLs carrying credentials are rejected. |
 | `snapshots.baseStorage` | string | None | Optional separate credential-free storage URL for shared read-only prepared repository bases. |
 | `snapshots.chain` | string | None | Optional snapshot chain identifier for worktrees shared across sessions. Inside an `AgentSession`, defaults to the session ID; standalone saves reuse `IMAGE_DIR/WORKTREE_ID/chain.json` or mint a per-worktree `wt-HEX` ID. Avoid setting `snapshots.chain` globally so unrelated repositories don't share one chain. |
@@ -533,6 +533,7 @@ If your `settings.json` contains snapshot or resume settings removed in 0.11.0, 
 
 | Removed setting | Replacement |
 | --- | --- |
+| `snapshots.enabled` | Atomic 0.10's switch is ignored and no longer turns snapshots on, even if `snapshots.storage` is set. Run `atomic snapshots on --storage URL` (which writes `snapshots.on` and removes `snapshots.enabled`), or delete the key. |
 | `snapshots.includeUntracked`, `snapshots.includeIgnored` | Disk-image snapshots capture every file inside the mounted image, including untracked files and build artifacts. |
 | `snapshots.maxFileBytes`, `snapshots.maxSnapshotBytes` | Set `snapshots.imageSizeBytes` and `snapshots.maxDiffBytes`. |
 | `snapshots.exclude` | Disk-image snapshots capture the entire image. Keep credentials outside the mounted image and optionally enable `snapshots.encryption`. |

@@ -40,7 +40,7 @@ Why turn worktree snapshots on:
 
 ## Off by default and the storage requirement
 
-Worktree snapshots are **off by default** on fresh installs and after upgrading from Atomic 0.10.x. Nothing carried over from 0.10.x—including an existing `"snapshots": { "enabled": true }` in `settings.json`, removed settings, or pre-0.11 session database entries—turns snapshots on.
+Worktree snapshots are **off by default** on fresh installs and after upgrading from Atomic 0.10.x. In `settings.json`, Atomic 0.11 uses the `snapshots.on` key—a leftover 0.10.x `"snapshots": { "enabled": true }` is ignored and never counts as requested, even after you configure `snapshots.storage`. Nothing carried over from 0.10.x (old settings, removed flags, or pre-0.11 session database entries) turns snapshots on.
 
 Across every surface (`settings.json`, CLI, environment variables, SDK, and RPC), Atomic applies one uniform rule:
 
@@ -53,6 +53,8 @@ When you run `atomic snapshots status` while snapshots are requested on without 
 ```text
 Requested: on (global settings: ~/.atomic/agent/settings.json) · Storage: not configured · Snapshots: off, nothing is being saved
 ```
+
+If your `settings.json` still holds a leftover 0.10.x `snapshots.enabled` key, `atomic snapshots status` prints `Requested: off (snapshots.enabled from Atomic 0.10 is ignored) · Snapshots: off` along with one notice pointing to `atomic snapshots on --storage URL`, and interactive or print sessions show that notice at most once per session while the leftover key exists. Running `atomic snapshots on` or `atomic snapshots off` writes `snapshots.on` and removes the old `snapshots.enabled` key.
 
 In a folder that isn't a snapshot worktree yet, `atomic snapshots status` also tells you plainly that nothing in that folder is saved and shows the `base create` and `init` commands to set one up.
 
@@ -96,12 +98,12 @@ In the following copy-paste examples, replace `ACCOUNT_NAME` with your Azure sto
     ```
   </Tab>
   <Tab title="settings.json">
-    Add `snapshots.enabled` and `snapshots.storage` to `~/.atomic/agent/settings.json` (or `.atomic/settings.json` in a trusted project):
+    Add `snapshots.on` and `snapshots.storage` to `~/.atomic/agent/settings.json` (or `.atomic/settings.json` in a trusted project):
 
     ```json
     {
       "snapshots": {
-        "enabled": true,
+        "on": true,
         "storage": "az://ACCOUNT_NAME/atomic-snapshots/team-a"
       }
     }
@@ -306,10 +308,10 @@ Worktree snapshots use both local disk space and external object storage:
 
 Atomic 0.11.0 does **not** migrate Git-patch snapshots written by 0.10.31 or earlier:
 
-- **Off by default after upgrade:** Upgrading from 0.10.x leaves worktree snapshots off until you configure `snapshots.storage` and request them on. A 0.10.x `settings.json` containing `"snapshots": { "enabled": true }` without `snapshots.storage` reads as effectively off and shows one plain notice naming how to configure storage.
+- **Off by default after upgrade:** Upgrading from 0.10.x leaves worktree snapshots off until you turn them on with the 0.11 setting (`atomic snapshots on --storage URL`). A leftover 0.10.x `snapshots.enabled: true` in `settings.json` is ignored and never counts as requested, even after `snapshots.storage` is configured; `atomic snapshots status` shows `Requested: off` and names the leftover key once, sessions show the notice at most once per session while it exists, and `atomic snapshots on` or `off` writes `snapshots.on` and deletes `snapshots.enabled`.
 - **Lazy deletion, never blocking startup or the first prompt:** When you open a session containing pre-0.11 `worktree_snapshot` entries, Atomic opens your entire conversation intact (every message, branch, and fork link stays untouched) and shows a plain notice that older-format saved files aren't restored. Old snapshot entries are replaced in place in the background after your first prompt—never during startup and never holding the first prompt—with lightweight tombstones (`custom` entries with `customType: "atomic.snapshot.removed"`), and old blob rows are removed only after a resumable background sweep has tombstoned every legacy entry (past a 24-hour quiet window and grace period).
 - **Mixed-version safety:** Older 0.10.31 clients sharing the same database still open tombstoned sessions cleanly (conversation-only), while 0.10.31 clients that continue writing old snapshots have those entries cleaned up later by 0.11.0.
-- **Removed settings:** Old `settings.json` keys (`snapshots.includeUntracked`, `snapshots.includeIgnored`, `snapshots.maxFileBytes`, `snapshots.maxSnapshotBytes`, `snapshots.exclude`, `snapshots.baseFrom`, `snapshots.fullEvery`, `snapshots.pool`, `snapshots.autoCollect`, `snapshots.collectIntervalSeconds`, `snapshots.graceSeconds`, and `resume.setupCommand`) don't crash Atomic; `atomic snapshots status` prints one plain notice per key naming its replacement.
+- **Removed settings:** Old `settings.json` keys (`snapshots.enabled`, `snapshots.includeUntracked`, `snapshots.includeIgnored`, `snapshots.maxFileBytes`, `snapshots.maxSnapshotBytes`, `snapshots.exclude`, `snapshots.baseFrom`, `snapshots.fullEvery`, `snapshots.pool`, `snapshots.autoCollect`, `snapshots.collectIntervalSeconds`, `snapshots.graceSeconds`, and `resume.setupCommand`) don't crash Atomic; `atomic snapshots status` prints one plain notice per key naming its replacement.
 
 ## Key settings
 
@@ -317,7 +319,7 @@ The following table lists the most common `snapshots.*` settings (see [Settings]
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `snapshots.enabled` | `false` | Request worktree snapshots on (`true`) or off (`false`); requires valid `snapshots.storage` to take effect. |
+| `snapshots.on` | `false` | Request worktree snapshots on (`true`) or off (`false`) in `settings.json`; requires valid `snapshots.storage` to take effect. |
 | `snapshots.storage` | None | Credential-free URL for snapshot objects (`az://`, `abfss://`, `https://...`, `s3://`, `gs://`, or `file://`). |
 | `snapshots.baseStorage` | None | Optional separate read-only storage URL for shared prepared repository bases. |
 | `snapshots.engine` | `"auto"` | Diff engine: `"auto"`, `"metadata-only"`, or `"content"`. |

@@ -209,7 +209,7 @@ Use an `s3://BUCKET_NAME/PREFIX` URL together with `snapshots.s3` endpoint setti
        ```json
        {
          "snapshots": {
-           "enabled": true,
+           "on": true,
            "storage": "s3://BUCKET_NAME/atomic-snapshots",
            "s3": {
              "endpoint": "https://ACCOUNT_ID.r2.cloudflarestorage.com",
@@ -233,7 +233,7 @@ Use an `s3://BUCKET_NAME/PREFIX` URL together with `snapshots.s3` endpoint setti
        ```json
        {
          "snapshots": {
-           "enabled": true,
+           "on": true,
            "storage": "s3://BUCKET_NAME/atomic-snapshots",
            "s3": {
              "endpoint": "https://s3.B2_REGION.backblazeb2.com",
@@ -257,7 +257,7 @@ Use an `s3://BUCKET_NAME/PREFIX` URL together with `snapshots.s3` endpoint setti
        ```json
        {
          "snapshots": {
-           "enabled": true,
+           "on": true,
            "storage": "s3://BUCKET_NAME/atomic-snapshots",
            "s3": {
              "endpoint": "https://MINIO_HOST:9000",
@@ -345,12 +345,12 @@ Run `atomic snapshots status` at any time to see the requested state, the effect
 
 <Tabs>
   <Tab title="settings.json">
-    Add `snapshots.enabled` and `snapshots.storage` to `~/.atomic/agent/settings.json` (or `.atomic/settings.json` in a trusted project):
+    Add `snapshots.on` and `snapshots.storage` to `~/.atomic/agent/settings.json` (or `.atomic/settings.json` in a trusted project):
 
     ```json
     {
       "snapshots": {
-        "enabled": true,
+        "on": true,
         "storage": "az://ACCOUNT_NAME/atomic-snapshots/team-a"
       }
     }
@@ -501,7 +501,7 @@ To encrypt snapshot data and manifests before they leave the machine, opt in to 
    ```json
    {
      "snapshots": {
-       "enabled": true,
+       "on": true,
        "storage": "s3://BUCKET_NAME/atomic-snapshots",
        "encryption": {
          "mode": "aes-256-gcm",
@@ -637,7 +637,7 @@ Every snapshot storage failure returns a stable error code, describes what happe
 
 | Error code | Retryable | What happened | How to fix (and host action) |
 | --- | --- | --- | --- |
-| `no-storage` | No | Snapshots are requested on, but `snapshots.storage` is unset on every layer. | Set `snapshots.storage` to an `az://`, `s3://`, `gs://`, or `file://` URL, or set `snapshots.enabled` to `false`. Hosts: treat as a launch configuration error. |
+| `no-storage` | No | Snapshots are requested on, but `snapshots.storage` is unset on every layer. | Set `snapshots.storage` to an `az://`, `s3://`, `gs://`, or `file://` URL, or run `atomic snapshots off` (setting `snapshots.on` to `false`). Hosts: treat as a launch configuration error. |
 | `bad-storage-url` | No | `snapshots.storage` or `snapshots.baseStorage` is malformed, uses an unsupported scheme (such as `postgres://` or `sqlite://`), or contains `..` segments. | Use a supported URL format; see [Configure a storage provider](#quick-setup-by-provider). |
 | `credential-in-config` | No | A secret, SAS query string (`?sig=`), URL password, or credential file key was placed in `settings.json` or a storage URL. | Remove the secret from `settings.json` or the URL and use your cloud credential chain or `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE`. |
 | `invalid-setting` | No | A `snapshots.*` setting, environment variable, encryption key, or runtime option (`concurrency`, `graceSeconds`, `AZURE_STORAGE_CONNECTION_STRING` account mismatch) has an invalid value. | Fix the named setting or option to match the accepted type and bounds in [Settings](/settings#snapshots). |
