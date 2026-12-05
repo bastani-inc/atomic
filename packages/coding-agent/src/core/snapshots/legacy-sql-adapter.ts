@@ -466,11 +466,13 @@ export function createLegacySqlSweepAdapter(
 			const cycle = restart ? { startedAt: await dbNowSeconds(tx), cursor: 0 } : state.cycle!;
 			const skippedBefore = restart ? 0 : state.skipped!;
 
-			const window = await tx.all<SqliteRow & { ro: number | string }>(
-				`SELECT ${rowOrder} AS ro FROM ${tEntries} WHERE ${rowOrder} > ? ORDER BY ${rowOrder} ASC LIMIT ?`,
-				cycle.cursor,
-				pageSize,
-			);
+			const window = (await tableExists(tx, dialect, tEntries))
+				? await tx.all<SqliteRow & { ro: number | string }>(
+						`SELECT ${rowOrder} AS ro FROM ${tEntries} WHERE ${rowOrder} > ? ORDER BY ${rowOrder} ASC LIMIT ?`,
+						cycle.cursor,
+						pageSize,
+					)
+				: [];
 			const scannedRows = window.length;
 			const lastRowOrder = scannedRows > 0 ? Number(window[scannedRows - 1]!.ro) : cycle.cursor;
 
