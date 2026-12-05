@@ -1,12 +1,6 @@
 import { join, relative, sep } from "node:path";
 import { isProxy } from "node:util/types";
-import {
-	Agent,
-	type AgentMessage,
-	redactReplyErrorText,
-	setDefaultStreamFn,
-	type ThinkingLevel,
-} from "@bastani/atomic-agent-core";
+import { Agent, type AgentMessage, setDefaultStreamFn, type ThinkingLevel } from "@bastani/atomic-agent-core";
 import { getOpenCodeSessionHeaders, normalizeProviderId } from "@bastani/atomic-ai";
 import { stageAnthropicSerializedBody } from "@bastani/atomic-ai/api/anthropic-serialized-body";
 import {
@@ -841,7 +835,8 @@ async function constructAgentSession(
 			const tracked = <T extends { result(): Promise<AgentMessage> }>(stream: T): T => {
 				void stream.result().then((reply) => {
 					try {
-						if (agent.redactErrorText) redactReplyErrorText(reply, agent.redactErrorText);
+						// A process that loaded an earlier agent-core before an in-place update has no such method.
+						agent.redactReplyErrorText?.(reply);
 					} finally {
 						endRequests();
 					}
