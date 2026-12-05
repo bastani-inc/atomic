@@ -1,6 +1,13 @@
 # Extension examples
 
-Runnable TypeScript extension examples for Atomic. Browse these files to see how to hook lifecycle events, register custom tools and commands, customize the terminal UI, or add custom providers.
+Runnable TypeScript extension examples for developers customizing Atomic. Browse these files to see how to hook lifecycle events, register custom tools and commands, customize the terminal user interface (TUI), or add custom providers. For full authoring concepts and API details, see [Extensions](../../docs/extensions.md).
+
+## Before you begin
+
+Before you run an example, confirm you have the following:
+
+- Atomic installed on your `PATH` (see [Install Atomic](../../docs/getting-started/installation.md))
+- Provider credentials configured with `/login` or an API key environment variable
 
 ## Try an example
 
@@ -14,9 +21,11 @@ atomic --extension examples/extensions/permission-gate.ts
 cp examples/extensions/permission-gate.ts ~/.atomic/agent/extensions/
 ```
 
-To try an example inside a specific project instead, copy it into `.atomic/extensions/` and run `/trust` in that project.
+Confirm that the extension appears in the startup header's loaded extensions list (or run `/commands` to inspect any slash commands it registered). To load an example inside a single project instead, copy it into `.atomic/extensions/` and run `/trust` in that project.
 
 ## Examples
+
+Browse the shipped examples by category:
 
 ### Lifecycle and safety
 
@@ -67,7 +76,7 @@ The following examples add slash commands, shortcuts, custom editors, widgets, o
 | `qna.ts` | Extracts questions from the last response into the editor using `ctx.ui.setEditorText()`. |
 | `status-line.ts` | Shows turn progress in the footer using `ctx.ui.setStatus()` with themed colors. |
 | `github-issue-autocomplete.ts` | Adds `#1234` issue completions by stacking an autocomplete provider preloaded from `gh issue list`. |
-| `widget-placement.ts` | Places widgets above and below the editor using `ctx.ui.setWidget()`. |
+| `widget-placement.ts` | Places widgets using `ctx.ui.setWidget()` placement (`"aboveEditor"` and `"belowEditor"`). |
 | `hidden-thinking-label.ts` | Customizes the collapsed thinking label using `ctx.ui.setHiddenThinkingLabel()`. |
 | `working-indicator.ts` | Customizes the working indicator from prompt startup through active turns using `ctx.ui.setWorkingIndicator()`. |
 | `working-message-test.ts` | Verifies custom working messages and indicators persist across turns. |
@@ -77,11 +86,11 @@ The following examples add slash commands, shortcuts, custom editors, widgets, o
 | `tic-tac-toe.ts` | Tic-tac-toe against the agent with `executionMode: "sequential"` tools to avoid cursor races. |
 | `send-user-message.ts` | Demonstrates `atomic.sendUserMessage()` for sending user messages from extensions. |
 | `timed-confirm.ts` | Uses `AbortSignal` to auto-dismiss `ctx.ui.confirm()` and `ctx.ui.select()` dialogs. |
-| `rpc-demo.ts` | Exercises all RPC-supported extension UI methods; pair with [`examples/rpc-extension-ui.ts`](../rpc-extension-ui.ts). |
+| `rpc-demo.ts` | Exercises all Remote Procedure Call (RPC) extension UI methods; pair with [`examples/rpc-extension-ui.ts`](../rpc-extension-ui.ts). |
 | `modal-editor.ts` | Custom Vim-style modal editor using `ctx.ui.setEditorComponent()`. |
 | `border-status-editor.ts` | Custom editor that displays status metadata in the editor border. |
 | `rainbow-editor.ts` | Animated rainbow text effect using a custom editor. |
-| `notify.ts` | Sends desktop notifications using OSC 777 when the agent finishes (Ghostty, iTerm2, WezTerm). |
+| `notify.ts` | Sends desktop notifications using Operating System Command (OSC) 777 when the agent finishes (Ghostty, iTerm2, WezTerm). |
 | `titlebar-spinner.ts` | Animates a Braille spinner in the terminal title while the agent works. |
 | `summarize.ts` | Summarizes the conversation and displays it in a transient UI. |
 | `custom-footer.ts` | Custom footer with Git branch and token stats using `ctx.ui.setFooter()`. |

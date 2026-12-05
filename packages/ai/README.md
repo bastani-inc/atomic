@@ -17,9 +17,14 @@
 
 ---
 
-`@bastani/atomic-ai` is the unified LLM client library that powers Atomic. Use it to build a `Models` collection across providers and stream, complete, generate images, or classify with token and cost tracking, automatic credential resolution, and portable conversation contexts you can move between models mid-session.
+`@bastani/atomic-ai` is the unified large language model (LLM) client library that powers Atomic. Use it to build a `Models` collection across providers and stream, complete, generate images, or classify with token and cost tracking, automatic credential resolution, and portable conversation contexts you can move between models mid-session. For a stateful tool-calling loop, use [`@bastani/atomic-agent-core`](https://docs.bastani.ai/libraries/agent-core); for the full coding-agent CLI and SDK, use [`@bastani/atomic`](https://docs.bastani.ai/).
 
-[Atomic](https://github.com/bastani-inc/atomic) runs on this package and publishes it with every release at the same version. It requires Node.js 24.20.0 or later.
+[Atomic](https://github.com/bastani-inc/atomic) runs on this package and publishes it with every release at the same version.
+
+## Before you begin
+
+- Node.js 24.20.0 or later
+- An `OPENAI_API_KEY` environment variable (for the quick-start examples)
 
 ## Install
 
@@ -33,7 +38,7 @@ Inside an Atomic extension, you can import it without installing it because the 
 
 ## Quick start
 
-Before you run the examples, export `OPENAI_API_KEY` in your shell. In production bundles, import a single provider (such as `@bastani/atomic-ai/providers/openai`) to avoid loading every built-in provider, or call `builtinModels()` to load the full catalog.
+In production bundles, import a single provider (such as `@bastani/atomic-ai/providers/openai`) to avoid loading every built-in provider, or call `builtinModels()` to load the full catalog.
 
 ### Stream responses with tool calls
 
@@ -146,6 +151,8 @@ for (const block of response.content) {
 }
 ```
 
+Confirm that the script prints a one-sentence explanation of HTTP 429 to stdout.
+
 ## OAuth helper CLI
 
 The package exposes an `atomic-ai` binary (with `pi-ai` kept as a legacy alias) for interactive OAuth sign-in. Run the following command to authenticate a supported provider and save credentials to `auth.json` in the current directory:
@@ -153,6 +160,8 @@ The package exposes an `atomic-ai` binary (with `pi-ai` kept as a legacy alias) 
 ```bash
 npx @bastani/atomic-ai login
 ```
+
+Confirm that `auth.json` appears in the current directory with mode `0600` on POSIX platforms.
 
 ## Documentation
 

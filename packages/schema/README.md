@@ -17,9 +17,13 @@
 
 ---
 
-`@bastani/atomic-schema` provides typed JSON Schema builders and a validator that compiles Draft 2020-12 and Draft 7 schemas into plain JavaScript closures without `eval`. Use it when you need fast runtime validation with TypeScript inference under strict Content Security Policies.
+`@bastani/atomic-schema` provides typed JSON Schema builders and a validator that compiles Draft 2020-12 and Draft 7 schemas into plain JavaScript closures without `eval`. Use it when you need fast runtime validation with TypeScript inference under strict Content Security Policies (CSP). It covers validation and coercion, not code generation or OpenAPI bundling.
 
-[Atomic](https://github.com/bastani-inc/atomic) runs on this package to validate tool arguments and publishes it with every release at the same version. It requires Node.js 24.20.0 or later.
+[Atomic](https://github.com/bastani-inc/atomic) runs on this package to validate tool arguments and publishes it with every release at the same version.
+
+## Before you begin
+
+- Node.js 24.20.0 or later (or any ES2022+ JavaScript runtime)
 
 ## Install
 
