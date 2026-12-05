@@ -1457,10 +1457,17 @@ async function diffFrozenCopy<T>(
  * returns the resulting stamp. Any later write sets mtime to the current time, so the stamp changes
  * whatever the time granularity of the image's file system (coarse kernel ticks, whole seconds).
  */
-async function markImageClean(imagePath: string): Promise<BackingFileStatStamp> {
+export async function markImageClean(imagePath: string): Promise<BackingFileStatStamp> {
 	const st = await lstat(imagePath);
-	await utimes(imagePath, st.atime, new Date(st.mtimeMs - 10_000));
+	await utimes(imagePath, st.atime, new Date(st.mtimeMs - CLEAN_MTIME_OFFSET_MS));
 	return await readBackingFileStamp(imagePath);
+}
+
+const CLEAN_MTIME_OFFSET_MS = 10_000;
+
+/** Whether `stamp` was recorded by `markImageClean` (its mtime sits well before its ctime), not read after a write. */
+function stampMarkedClean(stamp: BackingFileStatStamp): boolean {
+	return BigInt(stamp.ctimeNs) - BigInt(stamp.mtimeNs) >= BigInt(CLEAN_MTIME_OFFSET_MS - 1_000) * 1_000_000n;
 }
 
 async function detachForDiff(
@@ -1483,13 +1490,21 @@ async function detachForDiff(
  * Whether nothing has reached the mounted worktree's image since `stamp` was recorded as clean, so a
  * save can skip the pause, the diff and the upload. Only for the built-in Linux mount, where syncfs
  * pushes every completed write in the worktree into the image file (changing its mtime) before the
- * stamp is read. Writes still in flight when the check runs belong to the next save.
+ * stamp is read. Writes still in flight when the check runs belong to the next save. Only a stamp a
+ * save marked clean counts: a stamp read right after a write (for example after a restore mounted the
+ * image) could share its time with the next write on a coarse-time file system.
  */
 export async function linuxImageUnchangedSince(
 	context: SnapshotCheckpointContext,
 	stamp: BackingFileStatStamp,
 ): Promise<boolean> {
-	if (process.platform !== "linux" || !(await isLinuxMountPointMounted(context.mountPoint))) return false;
+	if (
+		process.platform !== "linux" ||
+		!stampMarkedClean(stamp) ||
+		!(await isLinuxMountPointMounted(context.mountPoint))
+	) {
+		return false;
+	}
 	const flushed = await runCommandAsync("sync", ["-f", context.mountPoint], { signal: context.signal }).catch(
 		() => undefined,
 	);

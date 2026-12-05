@@ -30,6 +30,10 @@ import {
 import { afterEach, describe, test } from "vitest";
 import { openSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import {
+	linuxImageUnchangedSince,
+	markImageClean,
+} from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
+import {
 	isSnapshotError,
 	readBackingFileStamp,
 	turnEndSnapshotSupport,
@@ -210,6 +214,35 @@ describe("a save pauses the worktree only for a point-in-time copy of its disk i
 			assert.ok(isSnapshotError(error), String(error));
 			assert.match(error.message, /may still be paused/u);
 			assert.deepEqual(events, ["freeze", "thaw"]);
+		},
+	);
+});
+
+describe("the clean stamp of a saved image", () => {
+	test("changes with any write made right after the image was marked clean", async () => {
+		const dir = makeTempDir("atomic-clean-stamp-");
+		const { imagePath } = makeImage(dir);
+		const clean = await markImageClean(imagePath);
+		writeBlock(imagePath, 0, 0x42);
+		assert.notDeepEqual(await readBackingFileStamp(imagePath), clean);
+	});
+
+	test.skipIf(process.platform !== "linux")(
+		"lets an idle save skip the pause only when a save marked it clean and nothing was written since",
+		async () => {
+			const dir = makeTempDir("atomic-clean-stamp-idle-");
+			const { imagePath } = makeImage(dir);
+			// Any mounted folder works for the flush step; the comparison is on the image file's stamp.
+			const context = quiesceContext(imagePath, "/");
+
+			const readAfterWrite = await readBackingFileStamp(imagePath);
+			assert.equal(await linuxImageUnchangedSince(context, readAfterWrite), false, "a stamp read after a write");
+
+			const clean = await markImageClean(imagePath);
+			assert.equal(await linuxImageUnchangedSince(context, clean), true, "marked clean, nothing written since");
+
+			writeBlock(imagePath, 0, 0x43);
+			assert.equal(await linuxImageUnchangedSince(context, clean), false, "written after it was marked clean");
 		},
 	);
 });
