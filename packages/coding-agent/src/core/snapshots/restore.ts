@@ -134,6 +134,17 @@ function findGenerationRecord(
 			(target.generation !== undefined && entry.generation === target.generation) ||
 			(target.snapshotId !== undefined && entry.snapshotId === target.snapshotId),
 	);
+	const oldestKept = history.reduce((oldest, entry) => Math.min(oldest, entry.generation), Number.POSITIVE_INFINITY);
+	if (!found && target.generation !== undefined && target.generation >= 1 && target.generation < oldestKept) {
+		throw new SnapshotError({
+			code: "generation-pruned",
+			message:
+				`Generation ${target.generation} of chain "${chain}" is no longer kept (snapshots.keepGenerations removed it); ` +
+				`the oldest generation still kept is ${oldestKept}. ` +
+				`Run \`atomic snapshots list --chain ${chain}\` to see the generations you can restore or fork.`,
+			retryable: false,
+		});
+	}
 	if (!found) {
 		const label =
 			target.generation !== undefined ? `generation ${target.generation}` : `snapshot "${target.snapshotId}"`;
@@ -1152,6 +1163,7 @@ async function restoreSnapshotAttempt(
 		if (
 			err.code === "chain-conflict" ||
 			err.code === "base-unavailable" ||
+			err.code === "generation-pruned" ||
 			err.code === "wrong-base" ||
 			err.code === "corrupt" ||
 			err.code === "privileges" ||

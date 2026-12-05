@@ -42,6 +42,7 @@ export type SnapshotErrorCode =
 	| "no-chain"
 	| "chain-conflict"
 	| "base-unavailable"
+	| "generation-pruned"
 	| "wrong-base"
 	| "os-mismatch"
 	| "privileges"

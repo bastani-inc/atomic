@@ -210,6 +210,7 @@ Every snapshot failure throws or returns a `SnapshotError` with a stable `code`,
 | `no-chain` | `false` | Standalone `restore` or `head` ran without a local chain marker or configured chain (`--chain` or `ATOMIC_SNAPSHOTS_CHAIN`). |
 | `chain-conflict` | `false` | Carries `conflict`: `"head-advanced"` when another writer advanced the store head (with `headGeneration`, `expectedGeneration`, and `headUpdatedAt`), or when `newChain: true` targets an existing live head; `"head-missing"` when the local marker has generation `>= 1` but storage has no head for that chain. Auto-recover with `newChain: true` only when `conflict === "head-missing"`. |
 | `base-unavailable` | `false` | The requested `baseId` or target generation isn't found in storage or history. |
+| `generation-pruned` | `false` | A rollback or fork named a generation that `snapshots.keepGenerations` no longer keeps. The message names the oldest generation still kept; `atomic snapshots list` shows the rest. |
 | `wrong-base` | `false` | A supplied or cached base image failed size or SHA-256 verification before diff or apply. |
 | `os-mismatch` | `false` | The snapshot's `os` or `imageFormat` doesn't match this machine (same-OS restore only). |
 | `privileges` | `false` | Mounting, freezing, or creating an image requires root/`sudo -n` (Linux), Administrator (Windows), or access to `snapshots.mountHelper`. |
