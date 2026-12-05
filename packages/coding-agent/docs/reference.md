@@ -4,7 +4,7 @@ sidebarTitle: "Reference index"
 description: "Look up Atomic CLI flags, slash commands, settings, environment variables, keybindings, tools, sessions and worktree snapshots, customization schemas, and APIs."
 ---
 
-Use this reference index to look up exact Atomic commands, flags, configuration schemas, tool contracts, and API signatures. For step-by-step walkthroughs, start with [Task guides](/guides) or [Build with Atomic](/build).
+For developers and operators using or extending Atomic, this reference index maps every CLI flag, slash command, setting, tool contract, storage option, and API signature. For step-by-step walkthroughs, see [Task guides](/guides) or [Build with Atomic](/build).
 
 ## Core reference
 
@@ -17,7 +17,7 @@ The following pages document daily CLI usage, interactive controls, built-in too
 - [Keybindings](/keybindings): default keyboard shortcuts, selector controls, reserved keys, and `keybindings.json` customization rules.
 - [Built-in tools](/tools): default coding tools, path selectors, and [exact-text editing](/tools#edit).
 - [Codemode](/codemode): sandbox globals, tool calls, branch storage, classifier and image models, and runtime limits.
-- [MCP servers](/mcp-servers): server configuration, tool exposure, resources, and authentication.
+- [MCP servers](/mcp-servers): Model Context Protocol (MCP) server configuration, tool exposure, resources, and authentication.
 - [Web access](/web-access): `web_search`, `fetch_content`, `get_search_content`, `code_search`, slash commands, shortcuts, and `web-search.json`.
 - [Background tasks reference](/background-tasks/reference): observation wait modes, heartbeat batching, Linux cgroup cleanup, and task error classes.
 
@@ -28,10 +28,10 @@ The following pages specify provider resolution, model configuration, sessions a
 - [Provider reference](/providers/reference): credential resolution order, normalized stop reasons, and cross-provider error handling.
 - [Model configuration reference](/models/reference): supported APIs, value resolution, capabilities, overrides, fast variants, and API compatibility.
 - [`models.json` field reference](/models-configuration): provider, model, override, and compatibility fields, including [remote compaction models](/models#remote-compaction-models).
-- [Session format](/session-format): JSONL format, entry types, and the `SessionManager` API.
+- [Session format](/session-format): JSON Lines (JSONL) format, entry types, and the `SessionManager` API.
 - [Compaction reference](/compaction/reference): parameters, compactor HTTP contract, saved boundaries, hooks, exports, branch summary format, settings, and historical formats.
 - [Worktree snapshots reference](/worktree-snapshots/reference): snapshot SDK API, `WorkspaceError` classes, retention and garbage collection, and environment-hash inputs.
-- [Storage](/storage): choosing session storage, sharing one database between machines, `atomic storage` commands, exporting and importing sessions, and session storage errors. Adapter details live on [SQLite](/storage/sqlite), [JSONL](/storage/jsonl), [PostgreSQL](/storage/postgres), [`@bastani/atomic-storage-postgres`](/libraries/storage-postgres), [PgBouncer](/storage/postgres/pgbouncer), [server tuning](/storage/postgres/tuning), and [custom adapters](/storage/custom-adapters). For SDK apps, see [SDK session storage](/sdk/storage).
+- [Storage](/storage): session storage selection, shared databases across machines, `atomic storage` commands, session export and import, and storage errors; see adapter details on [SQLite](/storage/sqlite), [JSONL](/storage/jsonl), [PostgreSQL](/storage/postgres), [`@bastani/atomic-storage-postgres`](/libraries/storage-postgres), [PgBouncer](/storage/postgres/pgbouncer), [server tuning](/storage/postgres/tuning), [custom adapters](/storage/custom-adapters), and [SDK session storage](/sdk/storage).
 - [Environment blueprints](/guides/resume-on-any-machine#set-the-environment-up-with-a-blueprint): `.atomic/blueprint.yaml`, `atomic blueprint cache-key`, and `atomic blueprint prebuild`.
 
 ## Customization reference
@@ -54,16 +54,16 @@ The following pages document programmatic interfaces for embedding and extending
 - [SDK API reference](/sdk/reference): options, loaders, return values, run modes, and exports.
 - [SDK session storage](/sdk/storage): `sessionStore`, `storage`, `resolveSessionStore()`, `StorageProvider`, and `createAgentSessionRuntime()` session storage wiring.
 - [Structured decisions](/sdk/structured-decisions): `decide()`, structured output tools, and provider limits.
-- [RPC protocol](/rpc/protocol) and [RPC extension UI](/rpc/extension-ui): RPC commands, events, UI dialogs, types, and errors.
+- [RPC protocol](/rpc/protocol) and [RPC extension UI](/rpc/extension-ui): remote procedure call (RPC) commands, events, UI dialogs, types, and errors.
 - [JSON event stream](/json): `--mode json` event output.
-- [TUI API reference](/tui/reference): component, focusable, input, and rendering interfaces.
+- [TUI API reference](/tui/reference): terminal user interface (TUI) component, focusable, input, and rendering interfaces.
 
 ## Platform setup
 
 The following guides help you configure terminals, shells, operating systems, and multiplexers:
 
 - [Configure your terminal](/terminal-setup): modified keys, `Shift+Enter`, mouse and clipboard behavior, inline images, hyperlinks, and status reporting.
-- [Enable shell aliases](/shell-aliases): load Bash or Zsh aliases with `shellCommandPrefix` and avoid platform pitfalls.
+- [Enable shell aliases](/shell-aliases): Bash and Zsh alias expansion with `shellCommandPrefix` and platform caveats.
 - [Run Atomic on Windows](/windows): native PowerShell installation, Bash and PowerShell setup, terminal choices, and Windows or WSL troubleshooting.
 - [Run Atomic in tmux](/tmux): extended keys, Escape timing, hyperlinks, clipboard copy, mouse scrolling, and image paste inside tmux.
 - [Run Atomic in Herdr](/herdr): built-in Herdr status indicators, automatic session restore, troubleshooting, and privacy controls.

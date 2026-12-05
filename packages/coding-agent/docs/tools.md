@@ -4,7 +4,7 @@ sidebarTitle: "Built-in tools"
 description: "Reference for Atomic's built-in coding tools, path and resource selectors, background shell execution, task tracking, output persistence, and error codes."
 ---
 
-Use this reference to look up Atomic's built-in coding tools, path selectors, shell observation options, output caps, and typed error codes. Atomic enables 10 core tools by default on macOS and Linux (11 on native Windows when PowerShell is installed), while `ls` and `tool_search` stay off until you enable them. For script composition, external tool servers, and web tools, see [Codemode](/codemode), [MCP servers](/mcp-servers), and [Web access](/web-access).
+For developers configuring Atomic's built-in tools and extension or SDK authors checking exact tool contracts, this reference covers default tools, path selectors, shell observation, output caps, and typed error codes. Atomic enables 10 core tools by default on macOS and Linux (11 on native Windows when PowerShell is installed), while `ls` and `tool_search` stay off until you enable them. For script composition, external tool servers, and web tools, see [Codemode](/codemode), [MCP servers](/mcp-servers), and [Web access](/web-access).
 
 The following table lists every built-in tool and its default state:
 
@@ -41,15 +41,15 @@ Bundled integrations also add [`code_search`](#code_search), web search and fetc
   </Card>
 </Columns>
 
-### Execution rules and diagnostics
+## Execution rules and diagnostics
 
 Within a single assistant turn, Atomic schedules tool calls using the following rules:
 
 - **Tool concurrency:** Built-in tools run in two scheduling modes:
-  - **Exclusive:** `codemode`, `edit`, `write`, `todo`, `ask_user_question`, and `bash` or `powershell` with `pty: true` each wait for earlier calls in the same turn to finish and block later calls until they complete.
-  - **Parallel:** `read`, `find`, `search`, `ls`, `kill`, `tool_search`, non-PTY shell commands, MCP tools, and web-access tools can run in parallel between exclusive calls.
-- **Interrupting stuck tools:** When you interrupt a turn (for example with `Esc`), Atomic waits up to 10 seconds for a tool call that ignores cancellation to stop before abandoning it with an `Operation aborted` error and discarding any late return. Override this grace period in milliseconds with `ATOMIC_TOOL_ABORT_GRACE_MS` (`0` skips waiting).
-- **Inspecting active tools:** Run `/tools` to see active tools, why inactive tools are off, and any unrecognized names in `defaultTools`. Its **Git** section reports which `git` binary Atomic uses (`system`, `provisioned` portable Git, or `unavailable` with an install command) and any failed portable Git update. See [Git](/getting-started/installation#git). SDK and RPC clients get the same report from [`session.getToolStatus()`](/sdk/reference#checking-tool-status) and [`get_tools`](/rpc/protocol#get_tools).
+  - **Exclusive:** `codemode`, `edit`, `write`, `todo`, `ask_user_question`, and `bash` or `powershell` with `pty: true` (pseudo-terminal mode) each wait for earlier calls in the same turn to finish and block later calls until they complete.
+  - **Parallel:** `read`, `find`, `search`, `ls`, `kill`, `tool_search`, non-PTY shell commands, Model Context Protocol (MCP) tools, and web-access tools can run in parallel between exclusive calls.
+- **Stuck tool cancellation:** When you interrupt a turn (for example with `Esc`), Atomic waits up to 10 seconds for a tool call that ignores cancellation to stop before abandoning it with an `Operation aborted` error and discarding any late return. Override this grace period in milliseconds with `ATOMIC_TOOL_ABORT_GRACE_MS` (`0` skips waiting).
+- **Active tool inspection:** Run `/tools` to see active tools, why inactive tools are off, and any unrecognized names in `defaultTools`. Its **Git** section reports which `git` binary Atomic uses (`system`, `provisioned` portable Git, or `unavailable` with an install command) and any failed portable Git update. See [Git](/getting-started/installation#git). SDK and remote procedure call (RPC) clients get the same report from [`session.getToolStatus()`](/sdk/reference#checking-tool-status) and [`get_tools`](/rpc/protocol#get_tools).
 - **Malformed tool arguments:** If a model produces invalid or truncated JSON arguments, Atomic rejects the call without running a partial request and returns the original arguments so the model can retry.
 
 ## Enable and restrict tools
@@ -71,28 +71,31 @@ The following table shows where to configure active tools:
 
 `read` supports two mutually exclusive call modes:
 
-1. **Read a target:** Pass `path` (required), plus optional `wait` (used only for `history://` URLs; ignored for local files, directories, archives, SQLite, and web URLs).
-2. **Wait on a background history read:** Pass only `action: "wait"`, `id` (the task ID returned earlier, such as `"history-3"`), and optional `budgetMs` (milliseconds; omit for the default 10-second wait, or pass `0` to check immediately). Don't combine `action: "wait"` with `path` or `wait`. This wait observes only `history-N` tasks from a `history://` read or search that continued in the background. To wait for a shell command use [`bash`](#bash), and to wait for a subagent use [`subagent`](/subagents).
+- **Read a target:** Pass `path` (required), plus optional `wait` (used only for `history://` URLs; ignored for local files, directories, archives, SQLite, and web URLs).
+- **Wait on a background history read:** Pass only `action: "wait"`, `id` (the task ID returned earlier, such as `"history-3"`), and optional `budgetMs` (milliseconds; omit for the default 10-second wait, or pass `0` to check immediately). Don't combine `action: "wait"` with `path` or `wait`. This wait observes only `history-N` tasks from a `history://` read or search that continued in the background. To wait for a shell command use [`bash`](#bash), and to wait for a subagent use [`subagent`](/subagents).
 
-To read lines 10 through 40 of a local file:
+The following call reads lines 10 through 40 of a local file:
 
 ```json
 { "path": "src/example.ts:10-40" }
 ```
 
-To read past session entries with a 30-second foreground wait budget:
+The following call reads past session entries with a 30-second foreground wait budget:
 
 ```json
-{ "path": "history://sessions/019f6a2e:1-50", "wait": { "kind": "foreground", "budgetMs": 30000 } }
+{
+  "path": "history://sessions/019f6a2e:1-50",
+  "wait": { "kind": "foreground", "budgetMs": 30000 }
+}
 ```
 
-To start a background history read and get a task ID immediately:
+The following call starts a background history read and returns a task ID immediately:
 
 ```json
 { "path": "history://sessions/019f6a2e", "wait": { "kind": "background" } }
 ```
 
-To wait up to 15 seconds on a running history task:
+The following call waits up to 15 seconds on a running history task:
 
 ```json
 { "action": "wait", "id": "history-3", "budgetMs": 15000 }
@@ -108,9 +111,9 @@ Reading a directory returns a depth-2 tree sorted by most-recent modification ti
 
 ### Lines and local resources
 
-For local text files, `read` returns plain text with LF line endings, no per-line numbers, and no trailing newline. Existing file or directory names take priority over selector parsing (so `notes:0` or `build:12` reads that literal file when it exists). Otherwise, Atomic parses a trailing `:...` as a selector:
+For local text files, `read` returns plain text with line feed (LF) line endings, no per-line numbers, and no trailing newline. Existing file or directory names take priority over selector parsing (so `notes:0` or `build:12` reads that literal file when it exists). Otherwise, Atomic parses a trailing `:...` as a selector:
 
-- **Line selectors:** Supported forms are `file.ts:5-16`, `file.ts:L5-L16`, `file.ts:5..16`, `file.ts:5+3` (start plus count), `file.ts:5-` or `file.ts:5` (line 5 to end of file without widening), `file.ts:5:16` (colon range or grep-style `file:LINE:COL`), comma-separated ranges (`file.ts:5-16,960-973`), and URL line ranges (`https://example.test/page:5-8`). Line numbers are 1-indexed (`:0` fails with an error), and adjacent or overlapping ranges sort and merge automatically. Bounded reads add 1 leading and 3 trailing context lines, prefix each slice with `[Lines 9-14 of 40]`, and end limited reads with the continuation selector. Append `:raw` for exact bytes, CRLF endings, or raw notebook JSON without labels. Out-of-range selectors report beyond EOF. On `history://sessions/<id>:A-B`, numbers select 1-indexed session entries rather than lines.
+- **Line selectors:** Supported forms are `file.ts:5-16`, `file.ts:L5-L16`, `file.ts:5..16`, `file.ts:5+3` (start plus count), `file.ts:5-` or `file.ts:5` (line 5 to end of file without widening), `file.ts:5:16` (colon range or grep-style `file:<line>:<col>`), comma-separated ranges (`file.ts:5-16,960-973`), and URL line ranges (`https://example.test/page:5-8`). Line numbers are 1-indexed (`:0` fails with an error), and adjacent or overlapping ranges sort and merge automatically. Bounded reads add one leading and three trailing context lines, prefix each slice with `[Lines 9-14 of 40]`, and end limited reads with the continuation selector. Append `:raw` for exact bytes, carriage return and line feed (CRLF) endings, or raw notebook JSON without labels. Out-of-range selectors report beyond end of file (EOF). On `history://sessions/<id>:A-B`, numbers select 1-indexed session entries rather than lines.
 - **Oversized reads (blocking compared with truncation):** Local text reads—both unselected whole-file reads and explicit line ranges—stop with an error when the output exceeds 50,000 characters, asking for a narrower line range or byte slice instead of silently truncating. Head truncation at 3,000 lines or 50 KiB applies only when the read stays within 50,000 characters (for example, more than 3,000 short lines or multi-byte UTF-8 exceeding 50 KiB inside 50,000 characters). Archive, SQLite, document, and internal-URL reads also stop with an error whenever the unselected or selected text exceeds 50,000 characters or 50 KiB. Only unselected HTTP(S) URL reads truncate automatically (see [Documents and URLs](#documents-and-urls)).
 - **Images:** `read` detects supported image files, resizes them automatically by default to match the active model's resize profile, and returns an image block. If the active model doesn't accept images, Atomic warns you and sends a placeholder instead.
 - **Archives (`read`, `search`, `write`):** Supports `.zip`, `.jar`, `.tar`, `.tgz`, `.tar.gz`, and `.gz` (gzipped tar archives only—not standalone single-file `.gz` streams) without Python. Limits are 256 MiB per tar archive, 64 MiB per member, and 500 entries per directory listing. ZIP reading supports stored and deflate entries; ZIP selective writes reject entries with data descriptors. Tar rejects sparse files and base-256 numeric fields, and tar writes preserve other members and file modes while refusing to overwrite links, directories, duplicate members, or damaged headers. Member names can contain `raw`, `conflicts`, `1`, `L1`, or `raw:notes.txt`. Archive writes reject directory targets ending in `/`.
@@ -140,19 +143,21 @@ Any other `scheme://` is rejected by `read`, `search`, and `write`, and stays li
 
 Use colon and query selectors to inspect tables, filter rows, run read-only SQL, or write individual rows.
 
-To filter and sort rows from a table:
+The following call filters and sorts rows from a table:
 
 ```json
 { "path": "data/app.db:users?where=active=1&order=created_at:desc&limit=10" }
 ```
 
-To run a read-only `SELECT` query:
+The following call runs a read-only `SELECT` query:
 
 ```json
-{ "path": "data/app.db?q=SELECT id, email FROM users WHERE active = 1 LIMIT 20" }
+{
+  "path": "data/app.db?q=SELECT id, email FROM users WHERE active = 1 LIMIT 20"
+}
 ```
 
-To read a single row by primary key:
+The following call reads a single row by primary key:
 
 ```json
 { "path": "data/app.db:users:42" }
@@ -160,25 +165,25 @@ To read a single row by primary key:
 
 SQLite selectors enforce the following rules and limits:
 
-- **Read limits:** Reading a table (`app.db:users`) returns its schema plus 5 sample rows by default. Supported query parameters are `limit` (max `500`), `offset`, `where`, `order` (`col:asc,col2:desc`, defaulting to `asc`), `schema=true` (or `1`), `sampleRows` or `sample_rows` (clamped `0` to `100`), and `id` (aliases `:rowId`). Query reads default to 20 rows (max `500`). Table listings cap at 500 (excluding `sqlite_%`); row counts probe up to 50,001 rows.
-- **Query and filter safety:** Raw `?q=` accepts a single `SELECT` statement (max 1,000 rows). Both `?q=` and `where=` block `sqlite_%`, `pragma_*`, `ATTACH`, `DETACH`, `UNION`, `INTERSECT`, `EXCEPT`, `load_extension`, comments (`--`, `/*`, `*/`), and `;`. Raw `?q=` also blocks mutating DDL and DML (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, `REPLACE`, `VACUUM`, `REINDEX`), and `where=` also blocks `SELECT`, `LIMIT`, `OFFSET`, and `PRAGMA`.
+- **Read limits:** Reading a table (`app.db:users`) returns its schema plus five sample rows by default. Supported query parameters are `limit` (max `500`), `offset`, `where`, `order` (`col:asc,col2:desc`, defaulting to `asc`), `schema=true` (or `1`), `sampleRows` or `sample_rows` (clamped `0` to `100`), and `id` (aliases `:rowId`). Query reads default to 20 rows (max `500`). Table listings cap at 500 (excluding `sqlite_%`); row counts probe up to 50,001 rows.
+- **Query and filter safety:** Raw `?q=` accepts a single `SELECT` statement (max 1,000 rows). Both `?q=` and `where=` block `sqlite_%`, `pragma_*`, `ATTACH`, `DETACH`, `UNION`, `INTERSECT`, `EXCEPT`, `load_extension`, comments (`--`, `/*`, `*/`), and `;`. Raw `?q=` also blocks mutating schema and data statements (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, `REPLACE`, `VACUUM`, `REINDEX`), and `where=` also blocks `SELECT`, `LIMIT`, `OFFSET`, and `PRAGMA`.
 - **Writes:** Table writes (`write` to `app.db:users`) accept `{}` (`INSERT DEFAULT VALUES`) or a JSON5 object (unquoted keys, single quotes, comments, trailing commas, `+`, and hex numbers) with valid column names and scalar values. On table inserts, a JSON `"id"` key maps automatically to a single primary key column of another name. Row writes (`app.db:users:42`) update that row; empty content deletes the row only when a row ID is specified. SQLite writes reply `Inserted row into <table>`, `Updated row ...`, or `Deleted row ...`.
-- **Row addressing:** Target a row by primary key (`data.sqlite:users:42`), `rowid` (tables without a primary key), or a JSON array for composite keys (`data.sqlite:members:["acme",2]`; partial keys are rejected). Row IDs are never misread as line ranges (`data.sqlite:events:2024-01-05`), untyped key columns match numeric IDs numerically, and any update or delete affecting more than 1 row is stopped.
+- **Row addressing:** Target a row by primary key (`data.sqlite:users:42`), `rowid` (tables without a primary key), or a JSON array for composite keys (`data.sqlite:members:["acme",2]`; partial keys are rejected). Row IDs are never misread as line ranges (`data.sqlite:events:2024-01-05`), untyped key columns match numeric IDs numerically, and Atomic stops any update or delete affecting more than one row.
 
 ### Conflict resolution and file writes
 
 Use `conflict://` selectors to inspect and resolve Git merge conflicts in place:
 
-- **Reading:** `conflict://*` lists up to 100 conflict regions across up to 10,000 scanned files under the working directory (skipping `.git`, `node_modules`, and `.gitignore` or `.ignore` paths; files previously read with `:conflicts` appear first in read order). Conflict IDs are 1-indexed (`conflict://1`, never `conflict://0`). `conflict://<id>` shows `ours`, `theirs`, and `base`; `conflict://<id>/ours`, `theirs`, or `base` returns one read-only side.
-- **Matching:** Matches exact Git 7-character markers (`<<<<<<<`, `|||||||`, `=======`, `>>>>>>>`, alone or followed by a space and label) in order. Longer runs such as Markdown `==========` stay untouched, and malformed regions are skipped.
-- **Writing:** Write to `conflict://<id>` or `conflict://*` using literal text or `@ours`, `@theirs`, and `@base` (preserving that side's exact bytes). Other text writes as UTF-8 using the region's line endings while keeping the rest of the file byte-identical. Stale conflicts that changed on disk since reading are refused.
+- **Conflict reads:** `conflict://*` lists up to 100 conflict regions across up to 10,000 scanned files under the working directory (skipping `.git`, `node_modules`, and `.gitignore` or `.ignore` paths; files previously read with `:conflicts` appear first in read order). Conflict IDs are 1-indexed (`conflict://1`, never `conflict://0`). `conflict://<id>` shows `ours`, `theirs`, and `base`; `conflict://<id>/ours`, `theirs`, or `base` returns one read-only side.
+- **Marker matching:** Matches exact Git 7-character markers (`<<<<<<<`, `|||||||`, `=======`, `>>>>>>>`, alone or followed by a space and label) in order. Longer runs such as Markdown `==========` stay untouched, and malformed regions are skipped.
+- **Conflict writes:** Write to `conflict://<id>` or `conflict://*` using literal text or `@ours`, `@theirs`, and `@base` (preserving that side's exact bytes). Other text writes as UTF-8 using the region's line endings while keeping the rest of the file byte-identical. Atomic refuses stale conflicts that changed on disk since reading.
 
 ### Documents and URLs
 
 When `read` opens documents or HTTP(S) URLs, the following rules apply:
 
 - **Formats:** Extracts readable text from HTML URLs, Jupyter notebooks (0-based `cell:N` IDs, preserving unknown fields), and PDF, `.doc`, `.docx`, `.ppt`, `.pptx`, `.xls`, `.xlsx`, `.rtf`, and `.epub` documents (including extensionless downloads identified by `Content-Type`).
-- **URL normalization and fetching:** `read` accepts `http://`, `https://`, bare `www.*` URLs (defaulting to `https://`), and repairs collapsed single-slash schemes (`https:/example.com`). Fetches use a 10-second timeout, follow up to 5 redirects, cap response bodies at 10 MiB, and keep a session-scoped cache of 100 entries.
+- **URL normalization and fetching:** `read` accepts `http://`, `https://`, bare `www.*` URLs (defaulting to `https://`), and repairs collapsed single-slash schemes (`https:/example.com`). Fetches use a 10-second timeout, follow up to five redirects, cap response bodies at 10 MiB, and keep a session-scoped cache of 100 entries.
 - **Markdown discovery:** For HTML pages, `read` checks for a native Markdown representation through an alternate `<link>` tag, a `.md` URL suffix, or `Accept: text/markdown` content negotiation. Otherwise it converts the HTML to Markdown; only if conversion yields 100 characters or fewer or looks low-quality does it probe `llms.txt` and `llms.md` endpoints (including `/.well-known/llms.txt` and parent path segments).
 - **Output caps and line ranges on URLs:** Unselected HTTP(S) URL reads cap at 300 rendered lines or 50 KiB and truncate instead of blocking, saving the full output as an artifact (`Full output: artifact://<id>`). Passing a line range on a URL (`https://example.com/page:5-20`) bypasses the session cache, Markdown discovery, and HTML-to-Markdown conversion (falling back to plain HTML stripping), and blocks with an error if the selected range exceeds 50,000 characters or 50 KiB.
 
@@ -266,22 +271,22 @@ Reopen the file and copy the exact lines, including their indentation, into `old
 
 `bash` runs shell commands in the workspace and observes or waits on background shell tasks. It supports two mutually exclusive call modes:
 
-1. **Run a command:** Pass `command` (required) with optional `cwd`, `env`, `timeout`, `wait`, `pty`, and `heartbeatMs`.
-2. **Wait on a command that continued in the background:** Pass only `action: "wait"`, `id` (the shell task ID, such as `"task-1-0-3"`), and optional `budgetMs`. Leave out `timeout`, `wait`, and other command fields.
+- **Run a command:** Pass `command` (required) with optional `cwd`, `env`, `timeout`, `wait`, `pty`, and `heartbeatMs`.
+- **Wait on a command that continued in the background:** Pass only `action: "wait"`, `id` (the shell task ID, such as `"task-1-0-3"`), and optional `budgetMs`. Leave out `timeout`, `wait`, and other command fields.
 
-To run a test suite and wait up to 30 seconds before yielding:
+The following call runs a test suite and waits up to 30 seconds before yielding:
 
 ```json
 { "command": "npm test", "wait": { "kind": "foreground", "budgetMs": 30000 } }
 ```
 
-To start a dev server in the background immediately:
+The following call starts a dev server in the background immediately:
 
 ```json
 { "command": "npm run dev", "wait": { "kind": "background" } }
 ```
 
-To wait up to 15 seconds for more output from a background shell task:
+The following call waits up to 15 seconds for more output from a background shell task:
 
 ```json
 { "action": "wait", "id": "task-1-0-3", "budgetMs": 15000 }
@@ -309,7 +314,7 @@ The following table describes `timeout` values:
 | Positive number (for example `7200`) | Stops the command after that many seconds. No upper limit. |
 | `0` or negative number | Refused before starting (`Invalid timeout ...`). Omit `timeout` for no limit. |
 
-### Long-running servers and watchers
+### Background servers and watchers {#long-running-servers-and-watchers}
 
 Start dev servers, file watchers, local databases, or tunnels with `wait: { kind: "background" }`. They run with no timeout until you stop them with `kill({ id })` or `/tasks`, they exit, or the session closes (resuming a session doesn't restart prior servers). They count toward the 64-command limit while active. See [Background tasks](/background-tasks) for day-to-day management and `/tasks` controls.
 
@@ -348,13 +353,13 @@ Use `find` to locate paths by glob and `search` to match file and resource conte
 
 `find` requires a non-empty `paths` string array (unlike `search`, it doesn't accept a bare string), plus optional `hidden` (default `true`), `gitignore` (default `true`), `limit` (default `200`, clamped `1`–`200`), and `timeout` (default 5 seconds, clamped `0.5`–`60`).
 
-Entries in `paths` can be files, directories (including filesystem roots), globs, or `local://`, `skill://`, and `artifact://` selectors. A `skill://<name>` selector with a glob (such as `skill://tmux/**/*.sh`) searches the skill folder instead of `SKILL.md`. Virtual schemes (`history://`, `conflict://`, `tool-output://`) are rejected with an error directing you to `read` or `search`.
+Entries in `paths` can be files, directories (including filesystem roots), globs, or `local://`, `skill://`, and `artifact://` selectors. A `skill://<name>` selector with a glob (such as `skill://tmux/**/*.sh`) searches the skill folder instead of `SKILL.md`. `find` rejects virtual schemes (`history://`, `conflict://`, `tool-output://`) with an error directing you to `read` or `search`.
 
 `find` applies the following matching and output rules:
 
 - **Anchoring and case:** Relative globs start at `cwd` (`src/**/*.ts` searches `src/`; `**/src/**/*.ts` searches any nested `src/`). Rooted globs (`/**/*.ts`, `C:\**\*.ts`, `\\server\share\**\*.ts`) search that root. Glob matching is case-sensitive on every platform (`*.ts` never matches `A.TS`).
 - **Defaults and pruning:** Includes hidden files and respects nested `.gitignore` rules by default. Prunes `.git` and `node_modules` even with `gitignore: false` (name `node_modules` explicitly to scan it).
-- **Literal glob characters:** If a path exists verbatim on disk (such as `app/[id]/page.tsx`), it matches literally. Otherwise escape `[`, `]`, `*`, `?`, `{`, or `}` with `\` (`app/\[id\]/*.tsx`); on Windows and UNC paths `\` is always a separator, so only the exact-path rule applies.
+- **Literal glob characters:** If a path exists verbatim on disk (such as `app/[id]/page.tsx`), it matches literally. Otherwise escape `[`, `]`, `*`, `?`, `{`, or `}` with `\` (`app/\[id\]/*.tsx`); on Windows and Universal Naming Convention (UNC) paths, `\` is always a separator, so only the exact-path rule applies.
 - **Path splitting and missing paths:** Strips surrounding quotes. Existing paths with spaces, commas, or semicolons stay intact; otherwise comma or semicolon lists split if any part resolves, and whitespace lists split only if every part resolves. When multiple targets are passed, missing paths are skipped and noted instead of failing the call; a single missing target returns an error.
 - **Output and sorting:** Formats results as a Markdown heading tree with collapsed single-child directories (`# a/b/\nfile.ts`), sorts native results by most-recent modification time before applying `limit`, and caps output at 50 KiB.
 
@@ -362,22 +367,26 @@ Entries in `paths` can be files, directories (including filesystem roots), globs
 
 `search` searches file and resource contents with a regular expression and can observe background `history://` searches using the same `wait` and `action: "wait"` model as `bash` and `read`. It supports two mutually exclusive call modes:
 
-1. **Search contents:** Pass `pattern` (required), plus optional `paths` (string or string array; omitted or empty searches `.`), `i` (boolean), `case` (boolean), `gitignore` (default `true`), `skip` (non-negative integer or `null`, floored; ignored in single-file mode), and `wait` (used when `paths` includes a `history://` URL). Hidden files are searched by default.
-2. **Wait on a background history search:** Pass only `action: "wait"`, `id` (such as `"history-3"`), and optional `budgetMs` (omit for the default 10-second wait, or pass `0` to check immediately). Don't combine `action: "wait"` with search fields (`pattern`, `paths`, `i`, `case`, `gitignore`, `skip`, or `wait`). Like a `read` wait, it observes only `history-N` tasks.
+- **Search contents:** Pass `pattern` (required), plus optional `paths` (string or string array; omitted or empty searches `.`), `i` (boolean), `case` (boolean), `gitignore` (default `true`), `skip` (non-negative integer or `null`, floored; ignored in single-file mode), and `wait` (used when `paths` includes a `history://` URL). Atomic searches hidden files by default.
+- **Wait on a background history search:** Pass only `action: "wait"`, `id` (such as `"history-3"`), and optional `budgetMs` (omit for the default 10-second wait, or pass `0` to check immediately). Don't combine `action: "wait"` with search fields (`pattern`, `paths`, `i`, `case`, `gitignore`, `skip`, or `wait`). Like a `read` wait, it observes only `history-N` tasks.
 
-To search past sessions for a pattern with the default 10-second wait:
+The following call searches past sessions for a pattern with the default 10-second wait:
 
 ```json
 { "pattern": "connection refused", "paths": "history://sessions" }
 ```
 
-To start a background history search immediately:
+The following call starts a background history search immediately:
 
 ```json
-{ "pattern": "connection refused", "paths": "history://sessions", "wait": { "kind": "background" } }
+{
+  "pattern": "connection refused",
+  "paths": "history://sessions",
+  "wait": { "kind": "background" }
+}
 ```
 
-To wait up to 15 seconds on a running history search:
+The following call waits up to 15 seconds on a running history search:
 
 ```json
 { "action": "wait", "id": "history-3", "budgetMs": 15000 }
@@ -385,16 +394,18 @@ To wait up to 15 seconds on a running history search:
 
 Keep the following `search` limits and matching rules in mind:
 
-- **Slow history searches and reads:** On `history://` targets, `wait` works the same as in `bash` and `read`: omitting `wait` waits 10 seconds before yielding, `wait: { kind: "background" }` returns a task ID immediately, and `wait: { kind: "foreground", budgetMs }` waits up to `budgetMs` milliseconds. Running history tasks have no time limit and return a completion notice when finished. You can wait through either `search({ action: "wait", id })` or `read({ action: "wait", id })` (both share the session's history tasks, retaining the 16 most recently finished tasks for late waits) or stop one with `kill({ id })`. A session runs at most 4 active history searches or reads at once (separate from the 64 shell commands). History tasks are process-local, don't appear in `/tasks`, and cancel without completion notices on session close or `/reload`. See [Slow history searches](/sessions#slow-history-searches).
+- **Slow history searches and reads:** On `history://` targets, `wait` works the same as in `bash` and `read`: omitting `wait` waits 10 seconds before yielding, `wait: { kind: "background" }` returns a task ID immediately, and `wait: { kind: "foreground", budgetMs }` waits up to `budgetMs` milliseconds. Running history tasks have no time limit and return a completion notice when finished. You can wait through either `search({ action: "wait", id })` or `read({ action: "wait", id })` (both share the session's history tasks, retaining the 16 most recently finished tasks for late waits) or stop one with `kill({ id })`. A session runs at most four active history searches or reads at once (separate from the 64 shell commands). History tasks are process-local, don't appear in `/tasks`, and cancel without completion notices on session close or `/reload`. See [Slow history searches](/sessions#slow-history-searches).
 - **Targets and path splitting:** Searches files, directories, globs, archive members, SQLite selectors (`.sqlite`, `.sqlite3`, `.db`, `.db3`), and supported internal URLs (`local://`, `skill://`, `artifact://`, `conflict://`, `history://`, `tool-output://`). Rejects `http://` and `https://`. String `paths` values use the same comma, semicolon, and whitespace splitting rules as `find`; missing paths are skipped when multiple targets are supplied (a single missing target returns an error).
 - **Patterns and case sensitivity:** Whitespace-only patterns are rejected; all other patterns pass verbatim, including inline `(?i)`, `(?m)`, `(?s)`, and `(?x)` flags at the start of patterns on resource-backed selectors. Setting `i: true` or `case: false` enables case-insensitive matching (if both `i: true` and `case: true` are passed, case-insensitive matching wins).
 - **Line selectors:** Line-range selectors work on single files only (directories and globs fail with an error) and restrict matches before adding context lines. Unlike `read`, `search` supports only `:N` (matches only line `N`, not `N`-to-EOF), `:A-B`, `:A..B`, `:A+C`, and comma-separated combinations; open-ended `:N-`, `L`-prefixed `:L5-L10`, and colon `:5:10` forms are rejected.
-- **Paging, caps, and context:** Multi-file searches return 20 files per page (up to 20 matches per file), and `skip` paginates files in multi-file mode. Single-file searches return up to 200 matches. Regular filesystem searches collect at most 2,000 matches before `skip` pagination (refine the pattern or path if that cap is hit). Archive, SQLite, and internal-URL searches don't use the 2,000-match cap (SQLite tables default to 1,000 rows; `history://` uses its own byte, row, and time budgets and cursor pagination). Context defaults to 1 line before and 3 after (`search.contextBefore` and `search.contextAfter`).
-- **Limits and format:** Local files cap at 4 MiB, lines truncate at 512 characters, combined output caps at 50 KiB, and native filesystem grep uses a 30-second timeout. Output is plain text (`path:LINE: text` for matches, `path-LINE- text` for context).
+- **Paging, caps, and context:** Multi-file searches return 20 files per page (up to 20 matches per file), and `skip` paginates files in multi-file mode. Single-file searches return up to 200 matches. Regular filesystem searches collect at most 2,000 matches before `skip` pagination (refine the pattern or path if that cap is hit). Archive, SQLite, and internal-URL searches don't use the 2,000-match cap (SQLite tables default to 1,000 rows; `history://` uses its own byte, row, and time budgets and cursor pagination). Context defaults to one line before and three after (`search.contextBefore` and `search.contextAfter`).
+- **Limits and format:** Local files cap at 4 MiB, lines truncate at 512 characters, combined output caps at 50 KiB, and native filesystem grep uses a 30-second timeout. Output is plain text (`<path>:<line>: <text>` for matches, `<path>-<line>- <text>` for context).
 
 ## `ls`
 
 `ls` is a built-in directory listing tool that stays off by default. To enable it for one run, pass `atomic --tools +ls`; to enable it permanently, add `"defaultTools": ["+ls"]` to settings.
+
+The following parameters and output rules apply to `ls`:
 
 - **Parameters:** Optional `path` (defaults to the current directory) and optional `limit` (maximum entries to return, default `500`).
 - **Output:** Lists directory entries sorted alphabetically, appends `/` to directories, includes dotfiles, and truncates at `limit` entries or 50 KiB (whichever comes first).
@@ -403,7 +414,9 @@ Keep the following `search` limits and matching rules in mind:
 
 `todo` manages file-based task lists stored in `.atomic/todos` (override the directory with `ATOMIC_TODO_PATH`). Each task is a standalone `<hex>.md` file starting with a JSON frontmatter object (`id`, `title`, `tags`, `status`, `created_at`, and optional `assigned_to_session`) followed by optional Markdown notes.
 
-- **IDs:** Task IDs are 8 lowercase hex characters (`^[a-f0-9]{8}$`, matched case-insensitively). Tasks display as `TODO-<hex>`, and `id` accepts `TODO-<hex>`, `#<hex>`, or the raw 8-hex string.
+The `todo` tool uses the following IDs, statuses, locks, and actions:
+
+- **IDs:** Task IDs are eight lowercase hex characters (`^[a-f0-9]{8}$`, matched case-insensitively). Tasks display as `TODO-<hex>`, and `id` accepts `TODO-<hex>`, `#<hex>`, or the raw 8-hex string.
 - **Statuses and ordering:** New tasks default to `"open"`. Only `"closed"` and `"done"` (case-insensitive) count as closed; updating a task to `"closed"` or `"done"` clears `assigned_to_session` automatically. `list` returns open tasks sorted with assigned tasks first, then unassigned tasks by `created_at` ascending. `list-all` returns every task including closed ones.
 - **Locking:** While a session edits a task, Atomic creates a `<hex>.lock` file with a 30-minute lifetime. Within 30 minutes, conflicting writes fail immediately. After 30 minutes, interactive mode prompts to take over the stale lock while non-interactive mode fails with an error.
 - **Actions and parameters:** Required `action` is one of `list`, `list-all`, `get`, `create`, `update` (replaces `body` and updates fields), `append` (appends to `body`), `delete`, `claim` (assigns an open task to the current session—fails on closed tasks; pass `force: true` to override another session's assignment), or `release` (clears assignment; pass `force: true` to release another session's assignment). Optional parameters are `id`, `title`, `body`, `status`, `tags`, and `force`. Validation and lock errors return plain-text error messages in the tool result instead of throwing.
@@ -412,7 +425,9 @@ Keep the following `search` limits and matching rules in mind:
 
 When `ask_user_question` is enabled, the agent displays interactive multiple-choice and free-text prompts in the terminal UI for clarifications, preferences, and explicit confirmations instead of asking in plain chat text. `ask_user_question` is model-only and can't be called inside codemode scripts.
 
-- **Limits and validation:** Each call accepts 1 to 4 questions with 2 to 4 options per question, `header` up to 16 characters (a longer header is shortened with `…` rather than rejected), and option `label` up to 60 characters. Duplicate questions and duplicate option labels are rejected. Reserved labels (`"Other"`, `"Type something."`, `"Chat about this"`, and `"Next"`) are rejected even on `multiSelect: true`.
+The `ask_user_question` tool enforces the following rules and options:
+
+- **Limits and validation:** Each call accepts 1 to 4 questions with 2 to 4 options per question, `header` up to 16 characters (a longer header is shortened with `…` rather than rejected), and option `label` up to 60 characters. The tool rejects duplicate questions, duplicate option labels, and reserved labels (`"Other"`, `"Type something."`, `"Chat about this"`, and `"Next"`) even on `multiSelect: true`.
 - **Multi-select and previews:** Pass `multiSelect: true` to let you choose multiple options (this hides the custom `"Type something."` choice). On single-select questions, options can include a Markdown `preview` rendered side by side (which also hides `"Type something."` while keeping `"Chat about this"`). See [Dialog controls](/keybindings#transcript-scrolling-and-mouse) for keyboard controls.
 - **Custom prompt guidance:** Machine-level overrides in `~/.config/rpiv-ask-user-question/config.json` can customize `guidance.promptSnippet` and `guidance.promptGuidelines`.
 - **Decision context:** Each question and option list states what you're deciding, the facts you need, and what happens for each choice, without relying on earlier progress updates.
@@ -485,8 +500,13 @@ Provided by the bundled [web access](/web-access#code_search) integration, `code
 The following example queries `facebook/react`:
 
 ```typescript
-code_search({ repoName: "facebook/react", query: "How does useEffect cleanup work?" })
+code_search({
+  repoName: "facebook/react",
+  query: "How does useEffect cleanup work?",
+})
 ```
+
+The `code_search` tool uses the following parameters and limits:
 
 - **Parameters:** `repoName` (`owner/repo`, single repository, not a URL) and non-empty `query` (sent verbatim to DeepWiki's `ask_question`) are required. Optional `maxTokens` defaults to `5000` (range `1000` to `50000`, best-effort output cap of about 4 characters per token plus a truncation notice).
 - **Limits and fallback:** Uses a 60-second deadline with cancellation support. Results depend on DeepWiki indexing; errors and empty responses don't fall back to Exa. Use `web_search` for broader discovery or unindexed repositories.
@@ -547,7 +567,7 @@ Extension and SDK integrations can also rely on the following helpers and detail
 
 Use the following checks when a built-in tool rejects a call or fails:
 
-- **`read` stops with an oversized-read error:** Pass a narrower line range such as `path/to/file.ts:1-200`, or use `search` to locate matching lines first.
+- **`read` stops with an oversized-read error:** Pass a narrower line range such as `src/app.ts:1-200`, or use `search` to locate matching lines first.
 - **`read` blocks a `localhost` or private-network URL:** Use [`fetch_content`](/web-access#fetch-pages-and-media) for local development servers, or set `ATOMIC_ALLOW_PRIVATE_URL_READS=1` if your workflow requires `read`.
 - **`bash` fails with a 64-command concurrency limit:** Open `/tasks` or call `kill({ id })` to stop finished or unneeded background servers and watchers.
 - **`bash` fails on native Windows with `ContainmentUnavailable`:** Install [Git for Windows](https://git-scm.com/download/win) so Atomic uses Git Bash instead of legacy WSL `bash.exe`, or run Atomic inside WSL. See [Run Atomic on Windows](/windows).

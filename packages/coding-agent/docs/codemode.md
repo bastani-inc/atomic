@@ -4,7 +4,7 @@ sidebarTitle: "Codemode"
 description: "Write JavaScript scripts inside Atomic's sandbox to compose tool calls, persist branch state, and call classifier or image models."
 ---
 
-Use this reference to write and debug JavaScript scripts for Atomic's `codemode` tool. `codemode` runs JavaScript inside a sandboxed QuickJS worker so the model can chain or parallelize permitted tool calls, call classifier and image models, persist state across turns, and return only filtered output. It is enabled by default. To turn `codemode` on or off, see [Enable or disable codemode](/tools#codemode); to embed the sandbox in your own app, see [`@bastani/atomic-codemode`](/libraries/codemode).
+For developers writing or debugging JavaScript scripts that run inside Atomic's `codemode` tool, this reference documents the sandbox globals, tool return shapes, persistent branch storage, classifier and image model calls, and runtime limits. Atomic enables `codemode` by default so the model can chain or parallelize permitted tool calls and return only filtered output. To turn `codemode` on or off, see [Enable or disable codemode](/tools#codemode); to embed the sandbox in your own app, see [`@bastani/atomic-codemode`](/libraries/codemode).
 
 <Columns cols={2}>
   <Card title="Enable or disable codemode" href="/tools#codemode">
@@ -33,6 +33,15 @@ const [readme, pkg] = await Promise.all([
   tools.read({ path: "package.json" }),
 ]);
 return { name: JSON.parse(pkg).name, excerpt: readme.slice(0, 400) };
+```
+
+A successful run produces output shaped like the following block:
+
+```text
+Script completed
+Wall time 0.0 seconds
+Output:
+{"name":"acme-cli","excerpt":"# Acme CLI\n..."}
 ```
 
 Keep the following script runtime rules in mind:
@@ -78,7 +87,7 @@ The following table lists every global available inside a codemode script:
 
 ## Call tools
 
-Every script-callable tool is exposed on `tools` under both its normalized JavaScript identifier (non-identifier characters replaced with `_`, such as `tools.mcp__dev_docs__search`) and its raw tool name (`tools["mcp__dev-docs__search"]`). If two tool names normalize to the same identifier, the first registered tool keeps the normalized key. Each method accepts one argument object.
+Atomic exposes every script-callable tool on `tools` under both its normalized JavaScript identifier (non-identifier characters replaced with `_`, such as `tools.mcp__dev_docs__search`) and its raw tool name (`tools["mcp__dev-docs__search"]`). If two tool names normalize to the same identifier, the first registered tool keeps the normalized key. Each method accepts one argument object.
 
 ### Return values by tool
 
@@ -90,7 +99,7 @@ The following table shows what each tool resolves to inside a codemode script an
 | `bash`, `powershell` (background yield or `action: "wait"`) | Plain `string` | When a command yields to the background (with `wait: { kind: "background" }` or after the default 10-second wait) or is observed with `{ action: "wait", id }`, the call returns a plain string instead of a structured object. Rejects if a waited command stopped on its execution timeout or was cancelled. |
 | `read` (text and URLs) | Plain `string` | Plain LF text with `[Lines S-E of N]` headers on partial reads (`:raw` returns exact bytes). Unselected HTTP(S) URL reads include `URL:`, `Content-Type:`, `Method:` (and optional `Notes:`) followed by `---`; only line-selected URL reads include `URL:`, `Status:`, and `Content-Type:`. |
 | `read` (images) | `{ type: "image", data, mimeType, note }` | Pass directly to `image()` or `models.classify()`. |
-| MCP tools | `{ content, isError?, structuredContent? }` | Complete untruncated MCP result (`_meta` stripped). Doesn't throw on `isError: true`—check `res.isError`, then read `res.structuredContent` or text blocks in `res.content`. |
+| Model Context Protocol (MCP) tools | `{ content, isError?, structuredContent? }` | Complete untruncated MCP result (`_meta` stripped). Doesn't throw on `isError: true`—check `res.isError`, then read `res.structuredContent` or text blocks in `res.content`. |
 | `subagent`, `intercom`, other structured tools | Tool-specific structured object | Returns structured results, including structured error objects when the tool defines an output schema. |
 | `edit`, `write`, `find`, `search`, `todo`, `kill`, other text tools | Plain `string` | Rejects with `Error` on failure. |
 
@@ -110,8 +119,8 @@ return textOut;
 Use the following patterns when checking tool availability and handling errors:
 
 - **Forwarded error details:** Failed, blocked, or invalid calls reject with `Error` (except structured tools that return `exit_code` or `isError`). When a tool throws an `Error` with extra JSON-serializable own properties (such as `code`, `hint`, or `fields`), Atomic copies those properties onto the `Error` caught in your script. Use `Promise.allSettled()` for independent parallel calls.
-- **Checking tool availability:** Accessing an unknown property on `tools` throws with close-match suggestions (for example, `tools.Bash` suggests `tools.bash`). Check availability with `"name" in tools`.
-- **Inline catalog and schema limits:** Inline tool declarations share a 3,000-token budget (`codemode.inlineBudget` in [settings](/settings#tools)); deferred tools stay unlisted and are found with `await searchTools()`, `await describeTool()`, `await describeNamespace()`, or `ALL_TOOLS`. Declarations carry each tool's usage instructions. If a tool's input schema exceeds 16,000 characters, `describeTool()` and inline declarations drop constraint annotations first and collapse it to `unknown` if still oversized.
+- **Tool availability:** Accessing an unknown property on `tools` throws with close-match suggestions (for example, `tools.Bash` suggests `tools.bash`). Check availability with `"name" in tools`.
+- **Inline catalog and schema limits:** Inline tool declarations share a 3,000-token budget (`codemode.inlineBudget` in [settings](/settings#tools)); deferred tools stay unlisted, and scripts discover them with `await searchTools()`, `await describeTool()`, `await describeNamespace()`, or `ALL_TOOLS`. Declarations carry each tool's usage instructions. If a tool's input schema exceeds 16,000 characters, `describeTool()` and inline declarations drop constraint annotations first and collapse it to `unknown` if still oversized.
 - **Visibility mode:** `codemode.mode` in [settings](/settings#tools) defaults to `"on"` (direct tools declared alongside codemode). Setting `"only"` hides ordinary direct tools so the model calls them through codemode while keeping active model-only tools (such as `ask_user_question`) top-level.
 
 ### Model-only tools
@@ -135,7 +144,7 @@ Keep the following persistence rules and size limits in mind:
 
 ## Models
 
-`models` accesses the model catalog and calls non-LLM models using the session's credentials:
+`models` accesses the model catalog and calls classifier and image models (models other than chat LLMs) with the session's credentials:
 
 - **Classifiers:** Answer typed questions about JSON state (and images when supported). Examples include [TypeSafe Jev](/providers#typesafe-jev), [Gemini Decision 1](/providers#gemini-decisions), [OpenAI GPT-6 Luna](/models#use-classifier-models), and [local `llama.cpp` models](/llama-cpp).
 - **Image models:** Generate or edit images. Examples include OpenRouter (`provider: "openrouter"`, IDs such as `google/gemini-2.5-flash-image` and `black-forest-labs/flux.2-pro`, reusing your OpenRouter credential) and OpenAI (`provider: "openai-images"`, such as `gpt-image-2.6-flare`, reusing your [OpenAI API key](/providers#subscription-and-api-key-at-the-same-time)).
@@ -161,23 +170,48 @@ interface ModelInfo {
   reasoning?: boolean;
   contextWindow?: number;
   maxTokens?: number;
-  cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
+  cost?: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+  };
   [key: string]: unknown;
 }
 
 declare const models: {
   getModelsOfType(type: ModelType, provider?: string): Promise<ModelInfo[]>;
   getAvailableOfType(type: ModelType, provider?: string): Promise<ModelInfo[]>;
-  getModelOfType(type: ModelType, provider: string, id: string): Promise<ModelInfo | undefined>;
-  classify(model: ModelInfo, context: ClassifierContext): Promise<ClassifierResult>;
-  generateImages(model: ModelInfo, context: ImagesContext, options?: ImagesOptions): Promise<ImagesResult>;
+  getModelOfType(
+    type: ModelType,
+    provider: string,
+    id: string,
+  ): Promise<ModelInfo | undefined>;
+  classify(
+    model: ModelInfo,
+    context: ClassifierContext,
+  ): Promise<ClassifierResult>;
+  generateImages(
+    model: ModelInfo,
+    context: ImagesContext,
+    options?: ImagesOptions,
+  ): Promise<ImagesResult>;
 };
 ```
+
+The following table documents every `models` method, its return value, and when it throws:
+
+| Method | Description | Returns | Errors |
+| --- | --- | --- | --- |
+| `getModelsOfType(type, provider?)` | Lists registered catalog models matching `type` and optional `provider`. | Array of `ModelInfo` objects (empty array when none match). | Throws `Error` when `type` isn't `"chat"`, `"image"`, or `"classifier"`, or `provider` isn't a string. |
+| `getAvailableOfType(type, provider?)` | Lists catalog models matching `type` and optional `provider` that have usable credentials in the active session. | Array of `ModelInfo` objects (empty array when none are available). | Throws `Error` on invalid `type` or `provider`. |
+| `getModelOfType(type, provider, id)` | Gets one catalog model by `type`, `provider`, and `id`. | Matching `ModelInfo`, or `undefined` when no model matches. | Throws `Error` when `provider` or `id` isn't a string, or `type` is invalid. |
+| `classify(model, context)` | Runs a classifier model against `context.state`, optional `context.images`, and `context.questions`. | `ClassifierResult` with `answers` and `stopReason`. Provider errors return `stopReason: "error"` and `errorMessage`. | Throws `Error` on an invalid model reference, unknown model, or wrong model type (pointing to `models.getAvailableOfType("classifier")`), or on a malformed `context`. |
+| `generateImages(model, context, options?)` | Generates or edits images from `context.input` and optional `ImagesOptions`. | `ImagesResult` with `output` blocks and `stopReason`. Provider errors return `stopReason: "error"`, `errorMessage`, and structured `error`. | Throws `Error` on an invalid model reference, unknown model, or wrong model type (pointing to `models.getAvailableOfType("image")`), or on a malformed `context` or unsupported `options`. |
 
 Keep these calling rules in mind:
 
 - Pass a `ModelInfo` or `{ provider, id }`; Atomic ignores script-supplied `baseUrl` or headers so credentials can't be redirected.
-- Provider errors don't throw; check `stopReason`, `errorMessage`, and (for images) `error`. Malformed arguments or unknown models do throw and point to `models.getAvailableOfType(type)`.
 - Up to 4 model calls run concurrently per script (extra calls queue, so `Promise.all()` is safe). Token usage and cost count toward the session total.
 
 ### Classify
@@ -193,8 +227,12 @@ interface ClassifierContext {
 
 type ClassifierQuestion =
   | { type: "choice"; instructions: string; criteria: Record<string, string> }
-  | { type: "score"; instructions: string; criteria: string[] } // Lowest level first
-  | { type: "bool"; instructions: string; criteria: { true: string; false: string } };
+  | { type: "score"; instructions: string; criteria: string[] } // Lowest first
+  | {
+      type: "bool";
+      instructions: string;
+      criteria: { true: string; false: string };
+    };
 
 interface ClassifierResult {
   provider: string;
@@ -209,11 +247,21 @@ interface ClassifierResult {
 }
 
 type ClassifierAnswer =
-  | { type: "choice"; choice: string; probabilities: Record<string, number>; confidence: number }
-  | { type: "score"; score: number; confidence: number } // Expected index, 0..criteria.length - 1
+  | {
+      type: "choice";
+      choice: string;
+      probabilities: Record<string, number>;
+      confidence: number;
+    }
+  | { type: "score"; score: number; confidence: number } // 0..criteria.length-1
   | { type: "bool"; probability: number };
 
-type ModelUsage = { input: number; output: number; totalTokens: number; cost: { total: number } };
+type ModelUsage = {
+  input: number;
+  output: number;
+  totalTokens: number;
+  cost: { total: number };
+};
 ```
 
 The following script classifies an array of messages in parallel:
@@ -259,7 +307,11 @@ When a classifier's `input` includes `"image"`, pass image blocks (such as those
 The following script checks a screenshot with a vision-capable classifier:
 
 ```javascript
-const luna = await models.getModelOfType("classifier", "openai-decisions", "gpt-6-luna");
+const luna = await models.getModelOfType(
+  "classifier",
+  "openai-decisions",
+  "gpt-6-luna",
+);
 const photo = await tools.read({ path: "screenshot.png" });
 const result = await models.classify(luna, {
   state: { task: "Settings page redesign" },
@@ -298,7 +350,12 @@ interface ImagesOptions {
   frameCount?: number;
   frameDurationMs?: number;
   complexity?: "low" | "medium" | "high";
-  svg?: { model: string; reasoning?: { effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" } };
+  svg?: {
+    model: string;
+    reasoning?: {
+      effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+    };
+  };
   moderation?: "auto" | "low";
   safetyIdentifier?: string;
 }
@@ -311,11 +368,23 @@ interface ImagesResult {
   svgModel?: string;
   stopReason: "stop" | "error" | "aborted";
   errorMessage?: string;
-  error?: { name: string; code: string; message: string; hint?: string; retryable: boolean; fields: Record<string, unknown> };
+  error?: {
+    name: string;
+    code: string;
+    message: string;
+    hint?: string;
+    retryable: boolean;
+    fields: Record<string, unknown>;
+  };
 }
 
 type TextBlock = { type: "text"; text: string };
-type ImageBlock = { type: "image"; data: string; mimeType: string; role?: "markup" | "mask" };
+type ImageBlock = {
+  type: "image";
+  data: string;
+  mimeType: string;
+  role?: "markup" | "mask";
+};
 ```
 
 #### OpenAI image options and constraints
@@ -333,7 +402,7 @@ The following table lists validation constraints for OpenAI image options:
 | `outputFormat: "gif"` | Requires GPT Image 2.6 and text-only input. `frameCount` (`2`–`16`, API default `9`) and `frameDurationMs` (`20`–`2000`, API default `200`, rounded to 10 ms) are valid only with `"gif"`. |
 | `outputFormat: "svg"` | Requires GPT Image 2.6 and text-only input; `n` must be `1` or omitted; `svg` is valid only with `"svg"`. Allow at least `timeout_ms: 180000` (Atomic's own request timeout is at least 10 minutes). |
 
-`{ outputFormat: "svg" }` works without extra options. If an account requires `svg.model` and you omitted `svg`, Atomic retries once with `gpt-6.1-sol` (reported in `result.svgModel`), and retries once without `svg` if rejected as unsupported. An explicit `svg: { model, reasoning }` is sent verbatim without automatic fallback.
+`{ outputFormat: "svg" }` works without extra options. If an account requires `svg.model` and you omitted `svg`, Atomic retries once with `gpt-6.1-sol` (reported in `result.svgModel`), and retries once without `svg` if rejected as unsupported. Atomic sends an explicit `svg: { model, reasoning }` verbatim without automatic fallback.
 
 #### Structured errors
 
@@ -360,7 +429,11 @@ The following script generates a raster image through OpenRouter and emits it:
 
 ```javascript
 // @options: {"timeout_ms": 300000}
-const painter = await models.getModelOfType("image", "openrouter", "google/gemini-2.5-flash-image");
+const painter = await models.getModelOfType(
+  "image",
+  "openrouter",
+  "google/gemini-2.5-flash-image",
+);
 const result = await models.generateImages(painter, {
   input: [{ type: "text", text: "A red fox in the snow, watercolor" }],
 });
@@ -375,7 +448,11 @@ The following script generates an SVG icon and an animated GIF with GPT Image 2.
 
 ```javascript
 // @options: {"timeout_ms": 180000}
-const flare = await models.getModelOfType("image", "openai-images", "gpt-image-2.6-flare");
+const flare = await models.getModelOfType(
+  "image",
+  "openai-images",
+  "gpt-image-2.6-flare",
+);
 const logo = await models.generateImages(
   flare,
   { input: [{ type: "text", text: "A flat red paper lantern icon" }] },
@@ -385,12 +462,22 @@ if (logo.stopReason !== "stop") return logo.error ?? logo.errorMessage;
 
 const gif = await models.generateImages(
   flare,
-  { input: [{ type: "text", text: "A paper lantern swinging gently, flat vector style" }] },
+  {
+    input: [
+      {
+        type: "text",
+        text: "A paper lantern swinging gently, flat vector style",
+      },
+    ],
+  },
   { outputFormat: "gif", frameCount: 4, frameDurationMs: 200, size: "512x512" },
 );
 if (gif.stopReason !== "stop") return gif.error ?? gif.errorMessage;
 for (const block of gif.output) if (block.type === "image") image(block);
-return { svgModel: logo.svgModel, svg: logo.output.map((block) => block.mimeType) };
+return {
+  svgModel: logo.svgModel,
+  svg: logo.output.map((block) => block.mimeType),
+};
 ```
 
 Extensions can call `ctx.modelRegistry.classify()` and `ctx.modelRegistry.generateImages()` directly without codemode.
@@ -402,7 +489,7 @@ Every codemode script runs under the following sandbox limits:
 - **Memory and stack:** Each script sandbox gets a 256 MiB heap; exceeding it stops the script with an uncatchable `InternalError: out of memory`. A 512 KiB QuickJS recursion stack guard makes deep recursion throw a catchable `RangeError` instead of crashing the worker. Filter or aggregate data instead of buffering everything in memory.
 - **Hard output caps:** Across `text()`, `image()`, and `console.*`, a script can emit at most 16 MiB (16,777,216 characters) total and 100,000 items. Exceeding either cap stops the script immediately with an uncatchable `RangeError`.
 - **Frozen built-in prototypes:** Standard JavaScript globals and built-in prototypes are frozen before your script starts. Monkey-patching built-in prototypes throws `TypeError`; normal own properties on your own objects (`name`, `message`, `toString`, `toJSON`, and custom keys) work normally.
-- **Worker concurrency:** The default limit is 2 concurrent script workers per Atomic process (override with `ATOMIC_CODEMODE_MAX_WORKERS`). Cancelled workers occupy a slot until they exit. Additional scripts queue in FIFO order and fail if no slot opens within 60 seconds (or `timeout_ms`).
+- **Worker concurrency:** The default limit is 2 concurrent script workers per Atomic process (override with `ATOMIC_CODEMODE_MAX_WORKERS`). Cancelled workers occupy a slot until they exit. Additional scripts queue in first in, first out (FIFO) order and fail if no slot opens within 60 seconds (or `timeout_ms`).
 - **Deadlocks and nesting:** Waiting on a promise with no pending tool call fails immediately because there are no timers. Scripts can't invoke `codemode` recursively.
 
 <Note>
