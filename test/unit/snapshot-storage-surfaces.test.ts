@@ -246,7 +246,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		assert.equal(shortRefused.code, 1);
 		assert.match(shortRefused.stdout, /1800/);
 
-		const swept = await run(["collect", "--grace", "0", "--force", "--json"]);
+		const swept = await run(["collect", "--grace", "0", "--no-active-writers", "--json"]);
 		assert.equal(swept.code, 0, swept.stderr);
 		const sweptJson = JSON.parse(swept.stdout);
 		assert.deepEqual(sweptJson.deleted, [dataObjectKey(orphanHash)]);

@@ -376,7 +376,7 @@ async function reverifyCachedBase(
 	baseCacheDir: string,
 	rawSha256: string,
 	format: WorktreeImageFormat,
-	options: { readonly nowMs: number; readonly force?: boolean; readonly signal?: AbortSignal },
+	options: { readonly nowMs: number; readonly all?: boolean; readonly signal?: AbortSignal },
 ): Promise<"skipped" | "ok" | "evicted"> {
 	const nowMs = options.nowMs;
 	const destPath = cachedBaseImagePath(baseCacheDir, rawSha256, format);
@@ -384,7 +384,7 @@ async function reverifyCachedBase(
 	const savedStamp = await readBaseStamp(stampPath);
 	if (!savedStamp) return "skipped";
 	if (
-		options.force !== true &&
+		options.all !== true &&
 		savedStamp.verifiedAtMs !== undefined &&
 		nowMs - savedStamp.verifiedAtMs < BASE_IDLE_REVERIFY_INTERVAL_MS
 	) {
@@ -411,13 +411,13 @@ async function reverifyCachedBase(
 }
 
 /**
- * Re-hashes every cached base whose daily check is due (every cached base with `force`) and evicts any whose
- * bytes no longer match its SHA-256. Short-lived processes and host idle jobs call this, because the
- * background check that `ensureLocalBaseImage` schedules only runs in a process that stays up.
+ * Re-hashes every cached base whose daily check is due (every cached base with `all`) and evicts any whose bytes no
+ * longer match its SHA-256. Short-lived processes and host idle jobs call this, because the background check that
+ * `ensureLocalBaseImage` schedules only runs in a process that stays up.
  */
 export async function verifyLocalBaseCache(
 	baseCacheDir: string,
-	options: { readonly force?: boolean; readonly signal?: AbortSignal } = {},
+	options: { readonly all?: boolean; readonly signal?: AbortSignal } = {},
 ): Promise<{ readonly checked: number; readonly valid: number; readonly evicted: number }> {
 	const entries = await readdir(baseCacheDir, { withFileTypes: true }).catch(() => []);
 	const folders = [
@@ -439,7 +439,7 @@ export async function verifyLocalBaseCache(
 				continue;
 			const outcome = await reverifyCachedBase(folder, rawSha256, stamp.imageFormat, {
 				nowMs: Date.now(),
-				force: options.force,
+				all: options.all,
 				signal: options.signal,
 			});
 			if (outcome === "skipped") continue;
