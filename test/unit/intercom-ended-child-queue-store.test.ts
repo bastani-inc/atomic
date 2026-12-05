@@ -397,34 +397,41 @@ test("giving space back after a drain never waits for another process's write lo
 		{ database, prefix: "" },
 		{ home: "local", holder: "broker-1", lockWaitMs: TIDY_UP_LOCK_WAIT_MS, compact: true },
 	);
+	// Another process takes the write lock while the store tidies up after a drain (once the freed pages are folded
+	// into the file), and holds it for longer than a message write waits for it.
+	const { DatabaseSync } = await import("node:sqlite");
+	let other: InstanceType<typeof DatabaseSync> | undefined;
+	let release: ReturnType<typeof setTimeout> | undefined;
+	let holding = false;
+	const released = Promise.withResolvers<void>();
+	const exec = database.exec.bind(database);
+	database.exec = async (sql) => {
+		await exec(sql);
+		if (other === undefined && /wal_checkpoint/i.test(sql)) {
+			const holder = new DatabaseSync(path);
+			other = holder;
+			holder.exec("BEGIN IMMEDIATE");
+			holding = true;
+			release = setTimeout(() => {
+				holder.exec("ROLLBACK");
+				holder.close();
+				holding = false;
+				released.resolve();
+			}, TIDY_UP_LOCK_WAIT_MS + 300);
+		}
+	};
 	try {
-		// Another process takes the write lock while the store tidies up after a drain (once the freed pages are folded
-		// into the file), and holds it for longer than a message write waits for it.
-		const { DatabaseSync } = await import("node:sqlite");
-		let other: InstanceType<typeof DatabaseSync> | undefined;
-		let lockedAt = 0;
-		const exec = database.exec.bind(database);
-		database.exec = async (sql) => {
-			await exec(sql);
-			if (other === undefined && /wal_checkpoint/i.test(sql)) {
-				other = new DatabaseSync(path);
-				other.exec("BEGIN IMMEDIATE");
-				lockedAt = performance.now();
-				setTimeout(() => {
-					other!.exec("ROLLBACK");
-					other!.close();
-				}, TIDY_UP_LOCK_WAIT_MS + 300);
-			}
-		};
 		await fillAndDrain(store, 4);
 		await vi.waitFor(() => assert.ok(other !== undefined, "the store tidied up"), { timeout: 10_000, interval: 10 });
-		await sleep(lockedAt + TIDY_UP_LOCK_WAIT_MS + 400 - performance.now());
+		await released.promise;
 		// The lock is free again: a message sent now is kept, at once: within less than a lock wait.
 		const started = performance.now();
 		assert.equal(await store.add(entry("after")), "added");
 		const keptAfterMs = performance.now() - started;
 		assert.ok(keptAfterMs < TIDY_UP_LOCK_WAIT_MS, `kept after ${keptAfterMs.toFixed(0)} ms`);
 	} finally {
+		clearTimeout(release);
+		if (holding) other?.close();
 		await store.close();
 		await database.close();
 	}
