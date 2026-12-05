@@ -42,7 +42,7 @@ Run all suites from the repository root:
 node test/distributed/run.mjs
 ```
 
-The command starts the database stack, runs the `security` gate, runs every remaining suite, writes the report, and removes every container, volume, and network it started. A full run takes 15 to 30 minutes.
+The command starts the database stack, runs the `security` gate, runs every remaining suite, writes the report, and removes every container, volume, and network it started. A full run takes 15 to 30 minutes. After the run finishes, confirm that `report.md` in the run directory lists every selected suite as passed.
 
 To run selected suites or faults, pass `--suite` or `--faults`:
 
@@ -52,7 +52,7 @@ node test/distributed/run.mjs --suite database-faults \
   --faults primary-restart,disk-full
 ```
 
-To inspect what a run does without starting containers, pass `--plan-only`. Pass `--help` to list every option. Confirm that `report.md` in the run directory lists every selected suite as passed.
+To inspect what a run does without starting containers or writing a report, pass `--plan-only`. Pass `--help` to list every option.
 
 The `security` suite always runs first. If it fails, no other suite runs and the database stack is removed, even when `--keep` is set.
 

@@ -13,8 +13,8 @@ For initial PostgreSQL setup and single-server tuning, see [PostgreSQL setup](/s
 Before you configure PgBouncer, confirm you have:
 
 - A working Atomic PostgreSQL database set up with `atomic_owner` and `atomic_runtime` roles (see [PostgreSQL setup](/storage/postgres)).
-- PgBouncer 1.21 or later (1.24 or later enables prepared statements by default).
-- Superuser access on PostgreSQL if you configure `auth_query` with a lookup role, or a managed provider's built-in pooler.
+- PgBouncer (1.21 or later for prepared statements and the sample `pgbouncer.ini` in this guide; 1.24 or later enables prepared statements by default; older versions work with prepared statements disabled).
+- One of the following authentication setups: PostgreSQL superuser access (to create the `auth_query` lookup function), a static PgBouncer `auth_file`, or a managed provider's built-in pooler.
 - Transport Layer Security (TLS) certificates for PgBouncer and PostgreSQL.
 
 This guide uses the following example names across commands and configuration files:
@@ -217,15 +217,23 @@ Behind PgBouncer, keep Atomic's `maxConnections` at its default of `8` or higher
 Start PgBouncer (`pgbouncer -d /etc/pgbouncer/pgbouncer.ini` or `systemctl restart pgbouncer`). After subsequent edits to `pgbouncer.ini`, run `RELOAD;` on PgBouncer's administrator console.
 
 <Warning>
-**Ubuntu and Debian default to `LimitNOFILE=1024`.** The distro unit starts PgBouncer with only 1,024 file descriptors—too low for `max_client_conn = 5000` (logged as `kernel file descriptor limit: 1024`). Raise the limit with a systemd drop-in, then run `systemctl daemon-reload && systemctl restart pgbouncer`.
+**Ubuntu and Debian default to `LimitNOFILE=1024`.** The distro unit starts PgBouncer with only 1,024 file descriptors—too low for `max_client_conn = 5000` (logged as `kernel file descriptor limit: 1024`). Raise the limit with a systemd drop-in before running a large fleet.
 </Warning>
 
-Add the following systemd drop-in at `/etc/systemd/system/pgbouncer.service.d/limits.conf`:
+To raise the limit on systemd hosts, complete these steps:
 
-```ini
-[Service]
-LimitNOFILE=16384
-```
+1. Create `/etc/systemd/system/pgbouncer.service.d/limits.conf` with the following contents:
+
+   ```ini
+   [Service]
+   LimitNOFILE=16384
+   ```
+
+2. Reload systemd and restart PgBouncer:
+
+   ```bash
+   systemctl daemon-reload && systemctl restart pgbouncer
+   ```
 
 If PgBouncer runs on the PostgreSQL host and connects through `127.0.0.1`, PostgreSQL's certificate typically doesn't include `127.0.0.1`. Set `server_tls_sslmode = verify-ca`, or connect by using the hostname on the server certificate.
 
