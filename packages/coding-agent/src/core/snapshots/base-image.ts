@@ -304,6 +304,31 @@ export async function admitLocalBaseImage(
 	return destPath;
 }
 
+/** Moves a private, already-hashed image into the cache read-only (`0444`) and records its stat stamp. */
+async function installHashedBaseImage(
+	privateImagePath: string,
+	baseCacheDir: string,
+	format: WorktreeImageFormat,
+	expected: { readonly rawSha256: string; readonly imageBytes: number },
+): Promise<string> {
+	await mkdir(baseCacheDir, { recursive: true });
+	const destPath = cachedBaseImagePath(baseCacheDir, expected.rawSha256, format);
+	if (process.platform !== "win32") {
+		await chmod(privateImagePath, 0o444);
+	}
+	await rename(privateImagePath, destPath);
+	const stamp = await readBackingFileStamp(destPath);
+	await writeBaseStampAtomic(cachedBaseStampPath(baseCacheDir, expected.rawSha256), {
+		version: BASE_STAMP_VERSION,
+		rawSha256: expected.rawSha256,
+		imageBytes: expected.imageBytes,
+		imageFormat: format,
+		verifiedAtMs: Date.now(),
+		...stamp,
+	});
+	return destPath;
+}
+
 /**
  * Schedules a non-blocking, unref'd background SHA-256 re-verification of a cached base image at
  * most once per 24 hours (never blocking wake). Removes corrupt entries on mismatch.
@@ -630,11 +655,14 @@ export async function buildCompactBaseBlobFromLocalImage(
 
 /**
  * Builds, uploads, and locally caches a prepared repository disk-image base:
- * 1. Creates a sparse image of `imageSizeBytes` (or packages `sourceImagePath`), mounts it,
+ * 1. Creates a sparse image of `imageSizeBytes` (or takes a private copy of `sourceImagePath`), mounts it,
  *    clones `repoUrl` (if given), and runs `setup(mountPoint)` (if given), then unmounts cleanly.
- * 2. Computes `rawSha256`, packs compact no-base `.bdiff` (zstd-compressed by default), uploads
- *    `compactKey` first, then publishes `bases/<baseId>.json` LAST.
- * 3. Admits the read-only (`0444`) materialized base into `baseCacheDir` with a full stat stamp.
+ * 2. Computes `rawSha256` of that private image. When `bases/<baseId>.json` already exists (the same image
+ *    was prepared before, here or on another machine), checks that it describes this image, makes sure its
+ *    compact object is in storage, and returns it unchanged. Otherwise packs a compact no-base `.bdiff`
+ *    (zstd-compressed by default), uploads `compactKey` first, then publishes `bases/<baseId>.json` LAST.
+ * 3. Moves the same private image, read-only (`0444`), into the store's base cache with a full stat stamp,
+ *    so the cached image is exactly the one hashed and uploaded.
  */
 export async function buildAndUploadSnapshotBase(
 	store: SnapshotObjectStore,
@@ -661,9 +689,9 @@ export async function buildAndUploadSnapshotBase(
 
 	let head: string | undefined;
 	try {
-		let imagePath: string;
+		const imagePath = join(workDir, `base${imageExtensionForFormat(format)}`);
 		if (options.sourceImagePath) {
-			imagePath = options.sourceImagePath;
+			await cloneImageReflinkOrCopy(options.sourceImagePath, imagePath, { mode: 0o600 });
 		} else {
 			if (typeof controller.createImage !== "function") {
 				throw new SnapshotError({
@@ -672,7 +700,6 @@ export async function buildAndUploadSnapshotBase(
 					retryable: false,
 				});
 			}
-			imagePath = join(workDir, `base${imageExtensionForFormat(format)}`);
 			const mountPoint = join(workDir, "mnt");
 			await controller.createImage({
 				imagePath,
@@ -745,80 +772,143 @@ export async function buildAndUploadSnapshotBase(
 		await fdatasyncFile(imagePath);
 		const rawHash = await sha256FileStreaming(imagePath, options.signal);
 		const baseId = computeBaseId(format, rawHash.sha256);
-		const compact = await buildCompactBaseBlobFromLocalImage(imagePath, workDir, options.compression, options.signal);
+		const image = { path: imagePath, rawSha256: rawHash.sha256, imageBytes: rawHash.size, format };
+		const reuse = (existing: BlockdiffImageBaseRef) =>
+			reusePublishedBase(store, existing, image, workDir, options.signal);
 
-		// Upload compact data object FIRST, then base metadata LAST, so a visible base always has its object.
-		const putRes = await store.putIfAbsent(
-			compact.compactKey,
-			{ filePath: compact.uploadPath, size: compact.compactBytes },
-			{
-				sha256: compact.compactSha256,
-				size: compact.compactBytes,
-				contentType: compact.compactEncoding === "bdiff+zstd" ? "application/zstd" : "application/octet-stream",
-				signal: options.signal,
-			},
-		);
-		if (!putRes.created) {
-			const touched = await store.touch(compact.compactKey, {
-				expectedSha256: compact.compactSha256,
-				signal: options.signal,
-			});
-			if (!touched) {
-				await store.putIfAbsent(
-					compact.compactKey,
-					{ filePath: compact.uploadPath, size: compact.compactBytes },
-					{
-						sha256: compact.compactSha256,
-						size: compact.compactBytes,
-						signal: options.signal,
-					},
-				);
+		const existing = await readBaseRefFromStore(store, baseId, options.signal);
+		let base: BlockdiffImageBaseRef;
+		if (existing !== undefined) {
+			base = await reuse(existing);
+		} else {
+			const compact = await buildCompactBaseBlobFromLocalImage(
+				imagePath,
+				workDir,
+				options.compression,
+				options.signal,
+			);
+			// Upload compact data object FIRST, then base metadata LAST, so a visible base always has its object.
+			await uploadCompactBaseObject(store, compact, options.signal);
+
+			const sanitizedRepoUrl = sanitizeBaseRepoUrl(options.repoUrl);
+			base = {
+				version: 1,
+				baseId,
+				os: process.platform,
+				arch: process.arch,
+				imageFormat: format,
+				imageBytes: rawHash.size,
+				rawSha256: rawHash.sha256,
+				compactKey: compact.compactKey,
+				compactSha256: compact.compactSha256,
+				compactBytes: compact.compactBytes,
+				compactEncoding: compact.compactEncoding,
+				compactRawSha256: compact.compactRawSha256,
+				compactRawBytes: compact.compactRawBytes,
+				envHash: options.envHash ?? computeDefaultEnvHash(options.blueprintHash),
+				...(sanitizedRepoUrl ? { repoUrl: sanitizedRepoUrl } : {}),
+				...(head ? { head } : {}),
+				...(options.blueprintHash ? { blueprintHash: options.blueprintHash } : {}),
+				createdAt: new Date().toISOString(),
+			};
+
+			const metaBytes = new TextEncoder().encode(JSON.stringify(base));
+			try {
+				await store.putIfAbsent(baseMetadataObjectKey(baseId), metaBytes, {
+					sha256: sha256Bytes(metaBytes),
+					size: metaBytes.byteLength,
+					contentType: "application/json",
+					signal: options.signal,
+				});
+			} catch (error) {
+				// Another machine published the same image first; its record differs only in createdAt and host fields.
+				const winner = await readBaseRefFromStore(store, baseId, options.signal);
+				if (winner === undefined) throw error;
+				base = await reuse(winner);
 			}
 		}
 
-		const sanitizedRepoUrl = sanitizeBaseRepoUrl(options.repoUrl);
-		const base: BlockdiffImageBaseRef = {
-			version: 1,
-			baseId,
-			os: process.platform,
-			arch: process.arch,
-			imageFormat: format,
-			imageBytes: rawHash.size,
-			rawSha256: rawHash.sha256,
-			compactKey: compact.compactKey,
-			compactSha256: compact.compactSha256,
-			compactBytes: compact.compactBytes,
-			compactEncoding: compact.compactEncoding,
-			compactRawSha256: compact.compactRawSha256,
-			compactRawBytes: compact.compactRawBytes,
-			envHash: options.envHash ?? computeDefaultEnvHash(options.blueprintHash),
-			...(sanitizedRepoUrl ? { repoUrl: sanitizedRepoUrl } : {}),
-			...(head ? { head } : {}),
-			...(options.blueprintHash ? { blueprintHash: options.blueprintHash } : {}),
-			createdAt: new Date().toISOString(),
-		};
-
-		const metaBytes = new TextEncoder().encode(JSON.stringify(base));
-		const metaSha = sha256Bytes(metaBytes);
-		await store.putIfAbsent(baseMetadataObjectKey(baseId), metaBytes, {
-			sha256: metaSha,
-			size: metaBytes.byteLength,
-			contentType: "application/json",
-			signal: options.signal,
-		});
-
-		const localBasePath = await admitLocalBaseImage(
+		const localBasePath = await installHashedBaseImage(
 			imagePath,
 			baseCacheDirForStore(options.baseCacheDir, store.url),
 			format,
-			{
-				rawSha256: base.rawSha256,
-				imageBytes: base.imageBytes,
-			},
+			{ rawSha256: base.rawSha256, imageBytes: base.imageBytes },
 		);
 
 		return { base, localBasePath };
 	} finally {
 		await rm(workDir, { recursive: true, force: true }).catch(() => {});
 	}
+}
+
+/** Uploads a compact base object, or re-stamps it when it is already stored (re-uploading it if it vanished). */
+async function uploadCompactBaseObject(
+	store: SnapshotObjectStore,
+	compact: Awaited<ReturnType<typeof buildCompactBaseBlobFromLocalImage>>,
+	signal: AbortSignal | undefined,
+): Promise<void> {
+	const source = { filePath: compact.uploadPath, size: compact.compactBytes };
+	const putOptions = {
+		sha256: compact.compactSha256,
+		size: compact.compactBytes,
+		contentType: compact.compactEncoding === "bdiff+zstd" ? "application/zstd" : "application/octet-stream",
+		signal,
+	};
+	const putRes = await store.putIfAbsent(compact.compactKey, source, putOptions);
+	if (!putRes.created) {
+		const touched = await store.touch(compact.compactKey, { expectedSha256: compact.compactSha256, signal });
+		if (!touched) {
+			await store.putIfAbsent(compact.compactKey, source, putOptions);
+		}
+	}
+}
+
+/**
+ * Returns an already published base for this image after checking that it describes the image and that its
+ * compact object is in storage: re-stamped when present, rebuilt and re-uploaded when it is missing.
+ */
+async function reusePublishedBase(
+	store: SnapshotObjectStore,
+	existing: BlockdiffImageBaseRef,
+	image: {
+		readonly path: string;
+		readonly rawSha256: string;
+		readonly imageBytes: number;
+		readonly format: WorktreeImageFormat;
+	},
+	workDir: string,
+	signal: AbortSignal | undefined,
+): Promise<BlockdiffImageBaseRef> {
+	const key = baseMetadataObjectKey(existing.baseId);
+	if (
+		existing.rawSha256 !== image.rawSha256 ||
+		existing.imageFormat !== image.format ||
+		existing.imageBytes !== image.imageBytes
+	) {
+		throw corruptBase(
+			`Prepared base metadata "${key}" describes a ${existing.imageBytes}-byte ${existing.imageFormat} image ` +
+				`${existing.rawSha256}, not this ${image.imageBytes}-byte ${image.format} image ${image.rawSha256}.`,
+		);
+	}
+	if (await store.touch(existing.compactKey, { expectedSha256: existing.compactSha256, signal })) {
+		return existing;
+	}
+	const rebuilt = await buildCompactBaseBlobFromLocalImage(
+		image.path,
+		workDir,
+		existing.compactEncoding === "bdiff+zstd" ? "zstd" : "none",
+		signal,
+	);
+	if (rebuilt.compactKey !== existing.compactKey) {
+		throw new SnapshotError({
+			code: "base-unavailable",
+			message:
+				`Prepared base "${existing.baseId}" names base image object "${existing.compactKey}", which is missing from ` +
+				`snapshot storage, and this machine rebuilds it as "${rebuilt.compactKey}". Delete "${key}" from snapshot ` +
+				"storage and prepare the base again.",
+			retryable: false,
+		});
+	}
+	await uploadCompactBaseObject(store, rebuilt, signal);
+	return existing;
 }

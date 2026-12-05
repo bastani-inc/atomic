@@ -1016,6 +1016,51 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 	});
 
 	describe("prepared bases", () => {
+		it("returns one published base when the same image is prepared twice, one after the other or at once", async () => {
+			const storeRoot = join(tempDir, "store");
+			const first = await prepareTestBase(tempDir, storeRoot, "a");
+			const second = await prepareTestBase(tempDir, storeRoot, "b");
+			assert.deepEqual(second.base, first.base);
+
+			const raceRoot = join(tempDir, "race-store");
+			const [left, right] = await Promise.all([
+				prepareTestBase(tempDir, raceRoot, "c"),
+				prepareTestBase(tempDir, raceRoot, "d"),
+			]);
+			assert.deepEqual(right.base, left.base);
+			const store = new LocalSnapshotObjectStore(raceRoot);
+			assert.deepEqual(await loadBaseRefFromStore(store, left.base.baseId), left.base);
+			assert.ok(await store.head(left.base.compactKey));
+		});
+
+		it("re-uploads a published base's missing compact object when the same image is prepared again", async () => {
+			const storeRoot = join(tempDir, "store");
+			const first = await prepareTestBase(tempDir, storeRoot, "a");
+			const store = new LocalSnapshotObjectStore(storeRoot);
+			await store.deleteMany([first.base.compactKey]);
+
+			const again = await prepareTestBase(tempDir, storeRoot, "b");
+			assert.deepEqual(again.base, first.base);
+			assert.ok(await store.head(first.base.compactKey));
+		});
+
+		it("refuses to reuse a published base record that describes a different image", async () => {
+			const storeRoot = join(tempDir, "store");
+			const first = await prepareTestBase(tempDir, storeRoot, "a");
+			const store = new LocalSnapshotObjectStore(storeRoot);
+			const recordKey = `bases/${first.base.baseId}.json`;
+			const altered = new TextEncoder().encode(
+				JSON.stringify({ ...first.base, imageBytes: first.base.imageBytes + 4096 }),
+			);
+			await store.deleteMany([recordKey]);
+			await store.putIfAbsent(recordKey, altered, { sha256: sha256Bytes(altered), size: altered.byteLength });
+
+			await assert.rejects(
+				() => prepareTestBase(tempDir, storeRoot, "b"),
+				(err: unknown) => err instanceof SnapshotError && err.code === "corrupt",
+			);
+		});
+
 		it("rejects base ids, hashes, keys, formats and sizes that could leave the base cache or the store layout", async () => {
 			const storeRoot = join(tempDir, "store");
 			const prepared = await prepareTestBase(tempDir, storeRoot, "a");
