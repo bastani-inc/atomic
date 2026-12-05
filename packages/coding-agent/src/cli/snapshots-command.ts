@@ -1048,6 +1048,11 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			out(
 				`saved ${report.snapshotId} on chain ${report.chain} generation ${report.generation}${engineNote}, ${formatBytesHuman(report.uploadedBytes)} uploaded; restore elsewhere with: ${APP_NAME} snapshots restore --chain ${report.chain}`,
 			);
+			if (report.forcedWhileInUse?.length) {
+				errOut(
+					`--force detached the worktree while these programs used it; they lost their open files: ${report.forcedWhileInUse.join(", ")}.`,
+				);
+			}
 			return 0;
 		}
 		errOut(`Error (${report.error.code}): ${report.error.message}`);

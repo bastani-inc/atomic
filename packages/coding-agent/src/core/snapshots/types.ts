@@ -243,6 +243,12 @@ export interface SnapshotMountContext {
 	readonly signal?: AbortSignal;
 }
 
+/** What a detach reports besides success. */
+export interface SnapshotDetachOutcome {
+	/** Programs that were using the worktree when `force` detached it anyway; they lost their open files. */
+	readonly forcedWhileInUse?: readonly string[];
+}
+
 export interface SnapshotCheckpointContext extends SnapshotMountContext {
 	readonly chain: string;
 	readonly generation: number;
@@ -262,7 +268,8 @@ export interface SnapshotCheckpointResult {
 
 export interface SnapshotMountController {
 	mount(context: SnapshotMountContext): Promise<void>;
-	unmount(context: SnapshotMountContext): Promise<void>;
+	// biome-ignore lint/suspicious/noConfusingVoidType: a host controller's unmount may return nothing
+	unmount(context: SnapshotMountContext): Promise<void | SnapshotDetachOutcome>;
 	checkpoint?(context: SnapshotCheckpointContext): Promise<SnapshotCheckpointResult>;
 	release?(options: { readonly fd?: number; readonly handle?: unknown; readonly signal?: AbortSignal }): Promise<void>;
 	freeze?(context: SnapshotMountContext): Promise<void>;
@@ -427,6 +434,11 @@ export type SnapshotSaveReport =
 			readonly attestation?: unknown;
 			readonly omitted: readonly SnapshotOmission[];
 			readonly notPreserved: readonly SnapshotNotPreserved[];
+			/**
+			 * Programs that were using the worktree when `force` detached it to save (macOS and Windows); they lost
+			 * their open files. Absent when nothing was using it.
+			 */
+			readonly forcedWhileInUse?: readonly string[];
 			readonly ms: number;
 	  }
 	| {

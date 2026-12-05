@@ -102,6 +102,18 @@ describe("atomic snapshots save --force", () => {
 		);
 	});
 
+	it("names the programs a forced save cut off", async () => {
+		saves.outcomes.push({ ...SAVED, forcedWhileInUse: ["node.exe (pid 4396)", "ping.exe (pid 5784)"] });
+
+		const result = await run(["save", "--force"]);
+
+		assert.equal(result.code, 0);
+		assert.equal(
+			result.stderr.split("\n")[1],
+			"--force detached the worktree while these programs used it; they lost their open files: node.exe (pid 4396), ping.exe (pid 5784).",
+		);
+	});
+
 	it("saves without force, and without the warning, when --force is not given", async () => {
 		saves.outcomes.push(SAVED);
 

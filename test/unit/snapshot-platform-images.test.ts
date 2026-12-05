@@ -91,9 +91,9 @@ function snapshotSettings(root: string, mountController?: SnapshotMountControlle
 }
 
 function unmountLater(imagePath: string, mountPoint: string): void {
-	cleanups.push(() =>
-		createDefaultMountController().unmount({ imagePath, mountPoint, format: platformImageFormat() }),
-	);
+	cleanups.push(async () => {
+		await createDefaultMountController().unmount({ imagePath, mountPoint, format: platformImageFormat() });
+	});
 }
 
 /** Creates a base from a repository, a worktree from it, edits a file, saves, and restores into a second folder. */
@@ -333,7 +333,7 @@ describe("detaching a macOS worktree image", () => {
 	});
 
 	test.skipIf(process.platform === "win32")(
-		"a forced detach detaches at once, without waiting for the folder",
+		"a forced detach of a busy worktree notes the programs using it, then detaches without waiting",
 		async () => {
 			const root = makeTempDir("atomic-macos-force-");
 			const mountPoint = join(root, "worktree");
@@ -343,16 +343,18 @@ describe("detaching a macOS worktree image", () => {
 				root,
 				{
 					hdiutil: `echo "$*" >> "${calls}"; if [ "$2" = "-force" ]; then exit 0; fi; echo 'hdiutil: couldn'"'"'t unmount "disk11" - Resource busy' >&2; exit 16`,
+					lsof: 'printf "p4242\\ncvim\\n"',
 				},
 				async () => {
-					await createDefaultMountController("darwin").unmount({
+					const outcome = await createDefaultMountController("darwin").unmount({
 						imagePath: join(root, "worktree.sparseimage"),
 						mountPoint,
 						format,
 						force: true,
 					});
 
-					assert.equal(readFileSync(calls, "utf8"), `detach -force ${mountPoint}\n`);
+					assert.equal(readFileSync(calls, "utf8"), `detach ${mountPoint}\ndetach -force ${mountPoint}\n`);
+					assert.deepEqual(outcome, { forcedWhileInUse: ["vim (pid 4242)"] });
 				},
 			);
 		},
@@ -522,6 +524,11 @@ describe("worktree images on Windows", () => {
 				});
 
 				assert.equal(forced.saved, true, forced.saved ? "" : forced.error.message);
+				if (forced.saved)
+					assert.ok(
+						forced.forcedWhileInUse?.includes(`ping.exe (pid ${holder.pid})`),
+						String(forced.forcedWhileInUse),
+					);
 			} finally {
 				holder.kill();
 			}
@@ -556,6 +563,52 @@ describe("images that are detached to save (macOS and Windows)", () => {
 
 		assert.equal(prepared.base.imageBytes, 8 * 1024 * 1024);
 		assert.deepEqual(readFileSync(prepared.localBasePath), readFileSync(sourceImagePath));
+	});
+
+	test("a forced save reports the programs its detach cut off; a plain save reports none", async () => {
+		const root = makeTempDir("atomic-detach-forced-");
+		const controller: SnapshotMountController = {
+			async mount({ mountPoint }) {
+				mkdirSync(mountPoint, { recursive: true });
+			},
+			async unmount({ force }) {
+				return force ? { forcedWhileInUse: ["vim (pid 7)"] } : undefined;
+			},
+		};
+		const snapshots = snapshotSettings(root, controller);
+		const sourceImagePath = join(root, "source.img");
+		writeSparseImage(sourceImagePath, 8 * 1024 * 1024);
+		const prepared = await prepareSnapshotBase({ sourceImagePath, snapshots, env: {} });
+		const init = await initSnapshotWorktree({
+			cwd: join(root, "a"),
+			baseId: prepared.base.baseId,
+			snapshots,
+			env: {},
+		});
+		writeBlock(init.imagePath, 4096 * 7, 0xaa);
+
+		const forced = await saveSnapshot({
+			cwd: join(root, "a"),
+			chain: init.chain,
+			reason: "manual",
+			force: true,
+			snapshots,
+			env: {},
+		});
+		writeBlock(init.imagePath, 4096 * 9, 0xbb);
+		const plain = await saveSnapshot({
+			cwd: join(root, "a"),
+			chain: init.chain,
+			reason: "manual",
+			snapshots,
+			env: {},
+		});
+
+		assert.equal(forced.saved, true, forced.saved ? "" : forced.error.message);
+		assert.equal(plain.saved, true, plain.saved ? "" : plain.error.message);
+		if (!forced.saved || !plain.saved) return;
+		assert.deepEqual(forced.forcedWhileInUse, ["vim (pid 7)"]);
+		assert.equal(plain.forcedWhileInUse, undefined);
 	});
 
 	test("a manual save detaches the image, saves, re-attaches it, and restores elsewhere byte for byte", async () => {
