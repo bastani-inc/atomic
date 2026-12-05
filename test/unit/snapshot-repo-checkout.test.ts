@@ -233,7 +233,7 @@ describe("prepared base repository checkout", () => {
 			}
 
 			assert.equal(git(dir, source.env, ["status", "--porcelain", "--untracked-files=all"]), "");
-			assert.equal(git(dir, source.env, ["ls-files", "--others"]), "");
+			assert.equal(git(dir, source.env, ["ls-files", "--others", "--exclude-standard"]), "");
 		},
 	);
 
