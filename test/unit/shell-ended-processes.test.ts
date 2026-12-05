@@ -41,7 +41,8 @@ const pingOutputs: string[] = [];
 function pingOutputFolder(): string {
 	const folder = makeTempDirectory("atomic-ping-output-");
 	pingOutputs.push(folder);
-	return folder;
+	// Quoted for a single-quoted PowerShell string, where only ' is special.
+	return folder.replaceAll("'", "''");
 }
 
 beforeEach(() => {
@@ -214,12 +215,13 @@ test.runIf(windows)("powershell names a process left running in the call's job a
 	const tool = createPowerShellTool(process.cwd(), { taskOwner: owner.ownerBinding });
 	const output = pingOutputFolder();
 	const result = await tool.execute("call", {
-		command: `$p = Start-Process -PassThru -NoNewWindow -FilePath ping.exe -ArgumentList '-n','30','127.0.0.1' -RedirectStandardOutput '${output}\\ping.txt'; "pid $($p.Id)"`,
+		command: `$p = Start-Process -PassThru -NoNewWindow -FilePath ping.exe -ArgumentList '-n','30','127.0.0.1' -RedirectStandardOutput (Join-Path '${output}' 'ping.txt'); "pid $($p.Id)"`,
 		wait: FOREGROUND,
 	});
 	const text = textOf(result);
 	assert.match(text, /\n\nEnded 1 process this call started \(ping\.exe\)\. /iu);
 	assert.ok(text.endsWith(POWERSHELL_HINT), text);
+	assert.equal(pidsIn(text).length, 1, text);
 	assertEnded(pidsIn(text));
 });
 
@@ -234,7 +236,7 @@ test.runIf(windows)(
 		assert.equal(textOf(helper).trim(), "done");
 		const output = pingOutputFolder();
 		const many = await tool.execute("call", {
-			command: `1..5 | ForEach-Object { $p = Start-Process -PassThru -NoNewWindow -FilePath ping.exe -ArgumentList '-n','30','127.0.0.1' -RedirectStandardOutput "${output}\\ping-$_.txt"; "pid $($p.Id)" }`,
+			command: `1..5 | ForEach-Object { $p = Start-Process -PassThru -NoNewWindow -FilePath ping.exe -ArgumentList '-n','30','127.0.0.1' -RedirectStandardOutput (Join-Path '${output}' "ping-$_.txt"); "pid $($p.Id)" }`,
 			wait: FOREGROUND,
 		});
 		const text = textOf(many);
