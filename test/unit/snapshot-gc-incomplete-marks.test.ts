@@ -55,7 +55,7 @@ describe("collecting a store whose live chain is missing a manifest", () => {
 	test("a head whose own manifest is missing makes the collector delete nothing", async () => {
 		const { store, key } = await storeWithOneObject();
 		await putJson(store, "heads/c1.json", chainHead("snap-missing", "a".repeat(64), 2));
-		const outcome = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, force: true }).then(
+		const outcome = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, noActiveWriters: true }).then(
 			(result) => result.deleted,
 			() => [] as readonly string[],
 		);
@@ -81,7 +81,7 @@ describe("collecting a store whose live chain is missing a manifest", () => {
 			],
 		});
 		await putJson(store, "heads/c1.json", chainHead("snap-2", manifestSha256, 2));
-		const outcome = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, force: true }).then(
+		const outcome = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, noActiveWriters: true }).then(
 			(result) => result.deleted,
 			() => [] as readonly string[],
 		);

@@ -545,7 +545,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		rmSync(join(storeDir, "manifests"), { recursive: true, force: true });
 		const store = await openSnapshotObjectStore({ url: fileUrl(storeDir), cacheMaxBytes: 0 });
 		try {
-			const gcRes = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, force: true });
+			const gcRes = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, noActiveWriters: true });
 			assert.equal(gcRes.status, "collected");
 			assert.ok(
 				await store.head(prepared.base.compactKey),
@@ -1026,7 +1026,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		// GC with grace=0 MUST preserve BOTH gen 1 and gen 2 chunks (default keepGenerations = unlimited)!
 		const rawStoreA = await openSnapshotObjectStore({ url: fileUrl(storeA), cacheMaxBytes: 0 });
 		try {
-			await collectSnapshotStoreGarbage(rawStoreA, { graceSeconds: 0, force: true });
+			await collectSnapshotStoreGarbage(rawStoreA, { graceSeconds: 0, noActiveWriters: true });
 			assert.ok(await rawStoreA.head(m1.diff.chunks[0]!.dataKey), "GC must keep gen 1's chunk alive");
 			assert.ok(await rawStoreA.head(m2.diff.chunks[0]!.dataKey), "GC must keep gen 2's chunk alive");
 			assert.ok(await rawStoreA.head(prepared.base.compactKey), "GC must keep base alive");
@@ -1271,7 +1271,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		// GC with grace=0 prunes `attested-chain`'s dropped gen 1 manifest, YET preserves EVERY chunk shared with `same-prefix-fork`!
 		const rawStore = await openSnapshotObjectStore({ url: fileUrl(storeDir), cacheMaxBytes: 0 });
 		try {
-			const gcRes = await collectSnapshotStoreGarbage(rawStore, { graceSeconds: 0, force: true });
+			const gcRes = await collectSnapshotStoreGarbage(rawStore, { graceSeconds: 0, noActiveWriters: true });
 			assert.ok(gcRes.prunedManifests?.includes(`manifests/${gen1.snapshotId}.json`));
 			for (const chunk of m1.diff.chunks) {
 				assert.ok(await rawStore.head(chunk.dataKey), `fork-shared chunk ${chunk.dataKey} must never be collected`);
@@ -2117,7 +2117,7 @@ while True:
 		const beforeMeta = readFileSync(baseMetaPath);
 		const docStore = await openSnapshotObjectStore({ url: fileUrl(docStoreDir) });
 		try {
-			const gcRes = await collectSnapshotStoreGarbage(docStore, { graceSeconds: 0, force: true });
+			const gcRes = await collectSnapshotStoreGarbage(docStore, { graceSeconds: 0, noActiveWriters: true });
 			assert.equal(gcRes.status, "collected");
 		} finally {
 			await docStore.close();

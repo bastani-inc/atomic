@@ -209,7 +209,7 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		// Explicit forget removes manifest, then sweep with grace=0 collects liveKey
 		await forgetManifest(store, "machine-b-snap-1");
 		await store.deleteMany(["heads/doc-b.json"]);
-		const afterForget = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, force: true });
+		const afterForget = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, noActiveWriters: true });
 		assert.ok(afterForget.deleted.includes(liveKey));
 	});
 
@@ -282,7 +282,7 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 					const oldMtime = new Date(storeClockMs - 10_000);
 					await utimes(join(root, ...key.split("/")), oldMtime, oldMtime);
 					storeClockMs = Date.parse("2026-12-05T12:00:06.000Z");
-					gcPromise = collectSnapshotStoreGarbage(gcStore, { graceSeconds: 4, force: true });
+					gcPromise = collectSnapshotStoreGarbage(gcStore, { graceSeconds: 4, noActiveWriters: true });
 					await waitGcAtDelete;
 				}
 				return clockedStore.putIfAbsent(k, s, o);
@@ -389,7 +389,7 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		await mkdir(join(root, "manifests"), { recursive: true });
 		await writeFile(join(root, ...mKey.split("/")), "{not-valid-json");
 		await assert.rejects(
-			() => collectSnapshotStoreGarbage(store, { graceSeconds: 0, force: true }),
+			() => collectSnapshotStoreGarbage(store, { graceSeconds: 0, noActiveWriters: true }),
 			(err: unknown) => err instanceof SnapshotStoreError && err.code === "corrupt",
 		);
 		assert.ok(await store.head(key));
@@ -646,7 +646,7 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		// Advance store clock well past the 4s grace window while the writer is stalled before head CAS.
 		storeClockMs = tPastGrace;
 
-		const gcRes = await collectSnapshotStoreGarbage(clockedStore, { graceSeconds: 4, force: true });
+		const gcRes = await collectSnapshotStoreGarbage(clockedStore, { graceSeconds: 4, noActiveWriters: true });
 		assert.equal(gcRes.status, "collected");
 		assert.equal(gcRes.deleted.length, 0, "GC must not delete blobs of an in-flight v3 manifest");
 		assert.equal(gcRes.prunedManifests?.length ?? 0, 0, "GC must not prune an in-flight v3 manifest");
@@ -666,7 +666,7 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		const orphanKey = dataObjectKey(sha256Bytes(orphan));
 		await store.putIfAbsent(orphanKey, orphan, { sha256: sha256Bytes(orphan), size: orphan.byteLength });
 
-		const swept = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, force: true });
+		const swept = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, noActiveWriters: true });
 		assert.equal(swept.status, "collected");
 		assert.deepEqual(swept.deleted, [orphanKey]);
 		assert.ok(await store.head(prepared.base.compactKey), "a prepared base must keep its compact object");
@@ -676,7 +676,7 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		assert.equal(freshMachine.cacheHit, false);
 
 		await store.deleteMany([`bases/${prepared.base.baseId}.json`]);
-		const retired = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, force: true });
+		const retired = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, noActiveWriters: true });
 		assert.deepEqual(retired.deleted, [prepared.base.compactKey]);
 	});
 
@@ -747,7 +747,7 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 				size: bytes.byteLength,
 			});
 			await assert.rejects(
-				() => collectSnapshotStoreGarbage(store, { graceSeconds: 0, force: true }),
+				() => collectSnapshotStoreGarbage(store, { graceSeconds: 0, noActiveWriters: true }),
 				(err: unknown) => err instanceof SnapshotStoreError && err.code === "corrupt",
 				text,
 			);
@@ -836,7 +836,10 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 				if (k.startsWith("manifests/")) {
 					// The writer stalls 80 s before its manifest; a collector with a 60 s grace runs meanwhile.
 					storeAheadMs += 80_000;
-					collected = await collectSnapshotStoreGarbage(collectorStore, { graceSeconds: 60, force: true });
+					collected = await collectSnapshotStoreGarbage(collectorStore, {
+						graceSeconds: 60,
+						noActiveWriters: true,
+					});
 					storeAheadMs += 40_000;
 				}
 				return writerBase.putIfAbsent(k, s, o);
@@ -878,7 +881,7 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		vi.setSystemTime(Date.now() + 10 * 60_000);
 		let swept: Awaited<ReturnType<typeof collectSnapshotStoreGarbage>>;
 		try {
-			swept = await collectSnapshotStoreGarbage(store, { graceSeconds: 60, force: true });
+			swept = await collectSnapshotStoreGarbage(store, { graceSeconds: 60, noActiveWriters: true });
 		} finally {
 			vi.useRealTimers();
 		}
@@ -956,7 +959,7 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 				manifestText === undefined ? goodSha : await putText("manifests/snap-1.json", manifestText);
 			await putText("heads/chain-x.json", head({ manifestSha256, ...fields }));
 			await assert.rejects(
-				() => collectSnapshotStoreGarbage(store, { graceSeconds: 0, force: true }),
+				() => collectSnapshotStoreGarbage(store, { graceSeconds: 0, noActiveWriters: true }),
 				(err: unknown) =>
 					err instanceof SnapshotStoreError && err.code === "corrupt" && (message?.test(err.message) ?? true),
 				label,
@@ -987,13 +990,13 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		const orphanKey = dataObjectKey(sha256Bytes(orphan));
 		await store.putIfAbsent(orphanKey, orphan, { sha256: sha256Bytes(orphan), size: orphan.byteLength });
 
-		const swept = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, force: true });
+		const swept = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, noActiveWriters: true });
 		assert.equal(swept.status, "collected");
 		assert.deepEqual(swept.deleted, [orphanKey]);
 		for (const key of strays) assert.ok(await store.head(key), key);
 	});
 
-	it("refuses a grace shorter than the age at which writers re-stamp reused objects unless forced", async () => {
+	it("refuses a grace shorter than the age at which writers re-stamp reused objects unless no save is running", async () => {
 		const store = new LocalSnapshotObjectStore(join(tempDir, "store"));
 		const orphan = new TextEncoder().encode("orphan-under-a-short-grace");
 		const orphanKey = dataObjectKey(sha256Bytes(orphan));
@@ -1001,14 +1004,15 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 
 		await assert.rejects(
 			() => collectSnapshotStoreGarbage(store, { graceSeconds: 1799 }),
-			(err: unknown) => err instanceof SnapshotStoreError && err.code === "invalid-key" && /1800s/.test(err.message),
+			(err: unknown) =>
+				err instanceof SnapshotStoreError && err.code === "invalid-setting" && /1800s/.test(err.message),
 		);
 		assert.ok(await store.head(orphanKey));
 		const dry = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, dryRun: true });
 		assert.deepEqual(dry.candidateObjects, [orphanKey]);
 		const atFloor = await collectSnapshotStoreGarbage(store, { graceSeconds: 1800 });
 		assert.deepEqual(atFloor.deleted, []);
-		const forced = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, force: true });
+		const forced = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, noActiveWriters: true });
 		assert.deepEqual(forced.deleted, [orphanKey]);
 	});
 
@@ -1030,7 +1034,7 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		});
 
 		await assert.rejects(
-			() => collectSnapshotStoreGarbage(store, { graceSeconds: 0, force: true }),
+			() => collectSnapshotStoreGarbage(store, { graceSeconds: 0, noActiveWriters: true }),
 			(err: unknown) =>
 				err instanceof SnapshotStoreError &&
 				err.code === "corrupt" &&
@@ -1296,7 +1300,7 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 				(err: unknown) =>
 					err instanceof SnapshotError && err.code === "corrupt" && /1099511627776-byte/.test(err.message),
 			);
-			assert.deepEqual(await verifyLocalBaseCache(cacheRoot, { force: true }), { checked: 0, valid: 0, evicted: 0 });
+			assert.deepEqual(await verifyLocalBaseCache(cacheRoot, { all: true }), { checked: 0, valid: 0, evicted: 0 });
 			assert.deepEqual(
 				(await readdir(cacheRoot)).filter((name) => !name.startsWith(".")),
 				[],
@@ -1324,7 +1328,7 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 			);
 
 			assert.deepEqual(await verifyLocalBaseCache(cacheRoot), { checked: 0, valid: 0, evicted: 0 });
-			assert.deepEqual(await verifyLocalBaseCache(cacheRoot, { force: true }), { checked: 1, valid: 1, evicted: 0 });
+			assert.deepEqual(await verifyLocalBaseCache(cacheRoot, { all: true }), { checked: 1, valid: 1, evicted: 0 });
 
 			if (process.platform !== "win32") await chmod(prepared.localBasePath, 0o644);
 			const handle = await open(prepared.localBasePath, "r+");
@@ -1333,7 +1337,7 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 			} finally {
 				await handle.close();
 			}
-			assert.deepEqual(await verifyLocalBaseCache(cacheRoot, { force: true }), { checked: 1, valid: 0, evicted: 1 });
+			assert.deepEqual(await verifyLocalBaseCache(cacheRoot, { all: true }), { checked: 1, valid: 0, evicted: 1 });
 			await assert.rejects(() => stat(prepared.localBasePath));
 		});
 		it("records a base's Git remote without any credential, dropping a remote it cannot parse safely", () => {

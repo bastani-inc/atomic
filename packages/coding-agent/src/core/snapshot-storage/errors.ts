@@ -24,6 +24,7 @@ export type SnapshotStoreErrorCode =
 	| "precondition-failed"
 	| "chain-conflict"
 	| "invalid-key"
+	| "invalid-setting"
 	| "gc-active"
 	| "conditional-delete-unsupported"
 	| "writer-expired"

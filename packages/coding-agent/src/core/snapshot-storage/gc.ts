@@ -39,7 +39,7 @@ import {
 } from "./types.js";
 
 export const DEFAULT_SNAPSHOT_GRACE_SECONDS = 3600;
-/** Shortest grace `collect` accepts without `force`: the age past which writers re-stamp reused objects. */
+/** Shortest grace `collect` accepts without `noActiveWriters`: the age past which writers re-stamp reused objects. */
 export const MIN_SAFE_SNAPSHOT_GRACE_SECONDS = DEFAULT_SNAPSHOT_GRACE_SECONDS / 2;
 export const DEFAULT_PUBLISH_CONCURRENCY = 32;
 const DEFAULT_GC_LOCK_TTL_SECONDS = 900;
@@ -536,15 +536,11 @@ export interface CollectSnapshotStoreGarbageOptions {
 	/** Operator GC lock TTL in seconds. Default 900 s. */
 	readonly lockTtlSeconds?: number;
 	/**
-	 * Allow a grace shorter than `MIN_SAFE_SNAPSHOT_GRACE_SECONDS`. Writers re-stamp reused objects only when
-	 * they are older than that, so a shorter grace can delete an object a running save is about to publish.
-	 * Use it only when no save can be running.
-	 */
-	readonly force?: boolean;
-	/**
-	 * Confirms that no snapshot save runs or starts during this collection. Required on stores that do not refuse a
-	 * delete whose precondition a re-stamp made stale, such as Amazon S3 general-purpose buckets and MinIO; without it
-	 * collection on those stores fails with `conditional-delete-unsupported` and deletes nothing.
+	 * The caller's assertion that no snapshot save runs or starts against this storage during this collection. It is
+	 * required for a grace shorter than `MIN_SAFE_SNAPSHOT_GRACE_SECONDS` (writers re-stamp reused objects only when
+	 * they are older than that) and on stores that do not refuse a delete whose precondition a re-stamp made stale,
+	 * such as Amazon S3 general-purpose buckets and MinIO, where collection otherwise fails with
+	 * `conditional-delete-unsupported` and deletes nothing. Safe only when the host has stopped every writer.
 	 */
 	readonly noActiveWriters?: boolean;
 	readonly signal?: AbortSignal;
@@ -673,7 +669,7 @@ export async function collectSnapshotStoreGarbage(
 	const graceSeconds = options.graceSeconds ?? DEFAULT_SNAPSHOT_GRACE_SECONDS;
 	if (!Number.isSafeInteger(graceSeconds) || graceSeconds < 0) {
 		throw new SnapshotStoreError({
-			code: "invalid-key",
+			code: "invalid-setting",
 			storageUrl: store.url,
 			operation: "collectGarbage",
 			summary: `Invalid graceSeconds value ${String(graceSeconds)}`,
@@ -682,13 +678,13 @@ export async function collectSnapshotStoreGarbage(
 		});
 	}
 	const dryRun = options.dryRun === true;
-	if (!dryRun && options.force !== true && graceSeconds < MIN_SAFE_SNAPSHOT_GRACE_SECONDS) {
+	if (!dryRun && options.noActiveWriters !== true && graceSeconds < MIN_SAFE_SNAPSHOT_GRACE_SECONDS) {
 		throw new SnapshotStoreError({
-			code: "invalid-key",
+			code: "invalid-setting",
 			storageUrl: store.url,
 			operation: "collectGarbage",
-			summary: `graceSeconds (${graceSeconds}) is below the minimum safe collection grace (${MIN_SAFE_SNAPSHOT_GRACE_SECONDS}s) while writers may be active`,
-			hint: "Wait for active saves to finish and pass force: true (--force) to collect anyway.",
+			summary: `graceSeconds (${graceSeconds}) is below the minimum safe collection grace (${MIN_SAFE_SNAPSHOT_GRACE_SECONDS}s) while snapshot saves may run`,
+			hint: "Saves re-stamp reused objects only once they are that old. Pass noActiveWriters: true (--no-active-writers) only when no save runs against this storage.",
 			retryable: false,
 		});
 	}

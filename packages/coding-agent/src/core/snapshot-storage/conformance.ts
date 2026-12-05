@@ -293,6 +293,8 @@ export function registerSnapshotObjectStoreConformance(
 						}),
 					(err: unknown) => err instanceof SnapshotStoreError && err.code === "chain-conflict",
 				);
+				// This head names manifests that were never written; collect refuses to sweep past such a head.
+				await subject.store.deleteMany([`heads/${chainId}.json`]);
 			},
 			CONFORMANCE_TEST_TIMEOUT_MS,
 		);
@@ -364,8 +366,16 @@ export function registerSnapshotObjectStoreConformance(
 					assert.ok(await subject.store.head(orphanKey));
 				}
 
-				// Mark-and-sweep GC with graceSeconds=0 (forced) deletes orphanKey while preserving liveKey.
-				const gc = await collectSnapshotStoreGarbage(subject.store, { graceSeconds: 0, force: true });
+				// Mark-and-sweep GC deletes orphanKey while preserving liveKey. A store that can't refuse a stale delete stops
+				// collection until the caller confirms that no save is running; a grace of 0 needs that confirmation too.
+				if (!(subject.supportsConditionalDeleteOnTouch ?? true)) {
+					await assert.rejects(
+						() => collectSnapshotStoreGarbage(subject.store, { graceSeconds: 3600 }),
+						(err: unknown) => err instanceof SnapshotStoreError && err.code === "conditional-delete-unsupported",
+					);
+					assert.ok(await subject.store.head(orphanKey));
+				}
+				const gc = await collectSnapshotStoreGarbage(subject.store, { graceSeconds: 0, noActiveWriters: true });
 				assert.equal(gc.status, "collected");
 				assert.ok(gc.deleted.includes(orphanKey), `expected orphanKey in deleted: ${JSON.stringify(gc.deleted)}`);
 				assert.equal(await subject.store.head(orphanKey), undefined);

@@ -50,7 +50,7 @@ const HELP = `Usage:
   ${APP_NAME} snapshots base create [--repo <url|path>] [--ref <ref>] [--source-image <path>] [--size <bytes>] [--env-hash <hash>] [--storage <url>] [--base-storage <url>] [--json]
   ${APP_NAME} snapshots base ensure <baseId> [--verify-base] [--storage <url>] [--base-storage <url>] [--json]
   ${APP_NAME} snapshots base seed <file|baseId> [--storage <url>] [--base-storage <url>] [--json]
-  ${APP_NAME} snapshots base verify [--force] [--json]
+  ${APP_NAME} snapshots base verify [--all] [--json]
   ${APP_NAME} snapshots init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--storage <url>] [--base-storage <url>] [--json]
   ${APP_NAME} snapshots save [--worktree <dir>] [--chain <chain-id>] [--new-chain] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--engine <mode>] [--json]
   ${APP_NAME} snapshots restore [--chain <chain-id>] [--generation <n>] [--force] [--expect <json|str>] [--mount-helper <path>] [--from-chain <chain-id> --new-chain] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
@@ -58,7 +58,7 @@ const HELP = `Usage:
   ${APP_NAME} snapshots list [--worktree <dir>] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
   ${APP_NAME} snapshots rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--chain <chain-id>] [--force] [--expect <json|str>] [--mount-helper <path>] [--into <dir>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
   ${APP_NAME} snapshots fork (--from-chain <chain-id> [--generation <n>] | --new-chain) [--chain <new-chain-id>] [--from-storage <url>] [--from-credential-file <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--into <dir>] [--json]
-  ${APP_NAME} snapshots collect [--dry-run] [--grace <seconds>] [--force] [--storage <url>] [--json]
+  ${APP_NAME} snapshots collect [--dry-run] [--grace <seconds>] [--no-active-writers] [--storage <url>] [--json]
 
 Commands:
   status   Show whether worktree snapshots are turned on and whether they are being saved, the storage URL, the
@@ -70,7 +70,7 @@ Commands:
   storage  Validate and save snapshots.storage (az://, abfss://, https://<acct>.blob.core.windows.net/...,
            s3://, gs://, or file://) without storing any credentials.
   base     Create, ensure (download + verify into baseCacheDir), or seed a prepared disk-image base.
-           \`base verify\` re-hashes the cached bases that are due (all of them with --force) and removes any
+           \`base verify\` re-hashes the cached bases that are due (all of them with --all) and removes any
            that no longer match.
   init     Clone a prepared base image into this worktree directory and mount it ready for snapshots.
   save     Quiesce the worktree image, compute chunked .bdiff against its base, upload durably, and
@@ -83,8 +83,9 @@ Commands:
   rollback Publish a new generation equal to an earlier generation (after mount succeeds) under the usual fence.
   fork     Start a new chain (generation 1) from a stored generation (--from-chain) or this worktree (--new-chain).
   collect  Run mark-and-sweep garbage collection on snapshot storage, deleting unreferenced data
-           objects older than --grace seconds (default ${DEFAULT_SNAPSHOT_GRACE_SECONDS}). Pass --dry-run to preview.
-           A grace below ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS} seconds needs --force, because a save still running could lose data.
+           objects older than --grace seconds (default ${DEFAULT_SNAPSHOT_GRACE_SECONDS}, at least ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS}). Pass --dry-run to preview.
+           --no-active-writers: you assert that no save runs against this storage while collect runs; it allows
+           a shorter --grace and stores that can't refuse a stale delete.
 
 Options:
   --worktree <dir>      The worktree folder (default: the current directory). Use it to save or inspect a worktree
@@ -630,11 +631,11 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 
 		if (action === "verify") {
 			let asJson = false;
-			let force = false;
+			let all = false;
 			for (let i = 2; i < args.length; i++) {
 				const arg = args[i]!;
 				if (arg === "--json") asJson = true;
-				else if (arg === "--force") force = true;
+				else if (arg === "--all") all = true;
 				else if (arg === "--help" || arg === "-h") {
 					out(HELP.trimEnd());
 					return 0;
@@ -646,7 +647,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				{ env: context.env, cwd: context.cwd, agentDir: context.agentDir },
 				{ requireStorageWhenEnabled: false },
 			);
-			const result = await verifyLocalBaseCache(config.baseCacheDir, { force });
+			const result = await verifyLocalBaseCache(config.baseCacheDir, { all });
 			if (asJson) {
 				out(JSON.stringify({ baseCacheDir: config.baseCacheDir, ...result }, null, 2));
 			} else {
@@ -1401,14 +1402,14 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 
 	if (subcommand === "collect") {
 		let dryRun = false;
-		let force = false;
+		let noActiveWriters = false;
 		let asJson = false;
 		let graceSeconds = DEFAULT_SNAPSHOT_GRACE_SECONDS;
 		let storageOverride: string | undefined;
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
 			if (arg === "--dry-run") dryRun = true;
-			else if (arg === "--force") force = true;
+			else if (arg === "--no-active-writers") noActiveWriters = true;
 			else if (arg === "--json") asJson = true;
 			else if (arg === "--grace") {
 				const raw = args[i + 1];
@@ -1445,7 +1446,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			);
 			const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, context.env));
 			try {
-				const result = await collectSnapshotStoreGarbage(store, { graceSeconds, dryRun, force });
+				const result = await collectSnapshotStoreGarbage(store, { graceSeconds, dryRun, noActiveWriters });
 				if (asJson) {
 					out(JSON.stringify(result, null, 2));
 				} else if (result.status === "skipped") {
