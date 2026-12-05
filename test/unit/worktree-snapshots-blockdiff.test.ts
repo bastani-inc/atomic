@@ -676,7 +676,7 @@ describe("blockdiff worktree snapshots (sleep/wake, fencing, policy, errors)", (
 		assert.equal(freshRefusal.status, "conversation-only");
 		if (freshRefusal.status !== "conversation-only") throw new Error("unreachable");
 		assert.equal(freshRefusal.why, "error");
-		assert.equal(freshRefusal.error?.code, "invalid-setting");
+		assert.equal(freshRefusal.error?.code, "no-chain");
 		assert.match(freshRefusal.error?.message ?? "", /--chain <id>/);
 		assert.match(freshRefusal.error?.message ?? "", /snapshots status|snapshots save/);
 		assert.doesNotMatch(freshRefusal.error?.message ?? "", /Set snapshots\.chain/);
@@ -685,7 +685,7 @@ describe("blockdiff worktree snapshots (sleep/wake, fencing, policy, errors)", (
 		const serialized = JSON.parse(JSON.stringify({ type: "snapshot_restored", report: freshRefusal })) as {
 			report: { error: { code: string; message: string; retryable: boolean; name: string } };
 		};
-		assert.equal(serialized.report.error.code, "invalid-setting");
+		assert.equal(serialized.report.error.code, "no-chain");
 		assert.match(serialized.report.error.message, /--chain <id>/);
 		assert.equal(serialized.report.error.retryable, false);
 
@@ -719,7 +719,66 @@ describe("blockdiff worktree snapshots (sleep/wake, fencing, policy, errors)", (
 		});
 		assert.equal(noChainState.saved, false);
 		if (noChainState.saved) throw new Error("unreachable");
-		assert.equal(noChainState.error?.code, "invalid-setting");
+		assert.equal(noChainState.error?.code, "no-chain");
+
+		// 4b. P-B3 & P-B4: switching to a different storage prefix where head is missing MUST NOT reset silently;
+		// it refuses with `chain-conflict` naming `--new-chain`, `newChain: true`, and the marker path.
+		// Passing `--new-chain` (without --chain) mints a fresh chain id, rewrites the marker, and prints the new id;
+		// human `atomic snapshots status` shows the engine actually used on the last snapshot.
+		const storeDir2 = join(root, "store-2");
+		mkdirSync(storeDir2, { recursive: true });
+		const movedStoreRefused = await saveSnapshot({
+			cwd: vmAMoved,
+			agentDir,
+			env: {},
+			snapshots: { enabled: true, storage: fileUrl(storeDir2) },
+		});
+		assert.equal(movedStoreRefused.saved, false);
+		if (movedStoreRefused.saved) throw new Error("unreachable");
+		assert.equal(movedStoreRefused.error?.code, "chain-conflict");
+		assert.match(movedStoreRefused.error?.message ?? "", /--new-chain/);
+		assert.match(movedStoreRefused.error?.message ?? "", /newChain: true/);
+		assert.match(movedStoreRefused.error?.message ?? "", /atomic-snapshot-chain\.json/);
+
+		// CLI `--new-chain` without `--chain` mints a brand-new random `wt-...` chain id and prints it.
+		const resetOut: string[] = [];
+		const resetCode = await runSnapshotsCommand(["save", "--storage", fileUrl(storeDir2), "--new-chain"], {
+			cwd: vmAMoved,
+			agentDir,
+			env: { ...process.env, ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_CHAIN: "" },
+			stdout: (line) => resetOut.push(line),
+			stderr: () => {},
+		});
+		assert.equal(resetCode, 0);
+		const resetMatch = resetOut.join("\n").match(/^saved snap-[0-9a-f]{32} on chain (wt-[0-9a-f]{16})/u);
+		assert.ok(resetMatch, `unexpected --new-chain output: ${resetOut.join("\n")}`);
+		const freshMintedChain = resetMatch[1]!;
+		assert.notEqual(freshMintedChain, mintedChain);
+
+		const humanStatusLines: string[] = [];
+		const humanStatusCode = await runSnapshotsCommand(["status", "--storage", fileUrl(storeDir2)], {
+			cwd: vmAMoved,
+			agentDir,
+			env: { ...process.env, ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_CHAIN: "" },
+			stdout: (line) => humanStatusLines.push(line),
+			stderr: () => {},
+		});
+		assert.equal(humanStatusCode, 0);
+		assert.match(humanStatusLines.join("\n"), /Last snapshot: snap-.*engine content/);
+
+		// Deleting head on storeDir2 + saving with SDK `newChain: true` on the explicit chain recovers at generation 1.
+		rmSync(join(storeDir2, "heads"), { recursive: true, force: true });
+		const sdkReset = await saveSnapshot({
+			cwd: vmAMoved,
+			chain: freshMintedChain,
+			newChain: true,
+			agentDir,
+			env: {},
+			snapshots: { enabled: true, storage: fileUrl(storeDir2) },
+		});
+		assert.equal(sdkReset.saved, true);
+		if (!sdkReset.saved) throw new Error("unreachable");
+		assert.equal(sdkReset.generation, 1);
 
 		// 5. Host chain precedence: ATOMIC_SNAPSHOTS_CHAIN wins over BOTH sessionId AND any existing worktree marker!
 		// First save on a host-chosen chain `"doc-chain-42"` from vmAMoved (which already has a `wt-...` marker!).

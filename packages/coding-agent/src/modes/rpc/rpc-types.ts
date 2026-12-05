@@ -261,6 +261,7 @@ export type RpcCommand =
 			type: "save_snapshot";
 			reason?: import("../../core/snapshots/types.js").SnapshotSaveReason;
 			stopBackgroundWork?: boolean;
+			newChain?: boolean;
 	  }
 
 	// Bash
@@ -400,6 +401,7 @@ export interface RpcSnapshotsState {
 		readonly snapshotId: string;
 		readonly savedAt: string;
 		readonly generation: number;
+		readonly engine?: import("../../core/snapshots/types.js").BlockdiffActiveEngine;
 		readonly omitted?: readonly import("../../core/snapshots/types.js").SnapshotOmission[];
 	};
 	readonly configError?: {
