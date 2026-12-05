@@ -37,8 +37,8 @@ import {
 	saveSnapshotInternal,
 	snapshotHeadInternal,
 	snapshotStatusInternal,
-	supportsTurnEndSnapshots,
 	toSnapshotError,
+	turnEndSnapshotSupport,
 } from "./snapshots/index.js";
 import { stopAllBackgroundWork } from "./tasks/stop-all.ts";
 
@@ -358,10 +358,6 @@ export async function closeSessionWithSnapshots(
 
 export async function saveTurnEndSnapshotIfEnabled(this: AgentSession, _message: AssistantMessage): Promise<void> {
 	const internal = this as unknown as AgentSessionInternalSurface;
-	// On Windows and macOS, quiescing a disk image requires dismounting it, so turn-end saves are skipped.
-	if (!supportsTurnEndSnapshots(process.platform, internal._snapshotsOptions?.mountController).supported) {
-		return;
-	}
 	let active = false;
 	try {
 		const config = await resolveEffectiveSnapshotConfig({
@@ -377,6 +373,15 @@ export async function saveTurnEndSnapshotIfEnabled(this: AgentSession, _message:
 	}
 	// Off, or on without valid storage: nothing is written and nothing is repeated; the open notice said why.
 	if (!active) return;
+	// Where a save would detach the worktree, or its image folder can't make a quick copy, the session saves when it
+	// sleeps or closes instead; status says so.
+	const turnEnd = await turnEndSnapshotSupport({
+		cwd: internal._cwd,
+		agentDir: internal._storageAgentDir,
+		snapshots: internal._snapshotsOptions,
+		rpc: internal._rpcSnapshotsOverride,
+	});
+	if (!turnEnd.supported) return;
 	await runSessionSnapshotSave(internal, {
 		reason: "turn-end",
 		allowWhileTurnFinishing: true,
