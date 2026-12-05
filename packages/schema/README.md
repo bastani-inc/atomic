@@ -17,19 +17,23 @@
 
 ---
 
-`@bastani/atomic-schema` provides typed JSON Schema builders and a validator that compiles Draft 2020-12 and Draft 7 schemas into plain JavaScript closures without `eval`, so it works under strict Content Security Policies. Atomic uses it to validate tool arguments.
+`@bastani/atomic-schema` provides typed JSON Schema builders and a validator that compiles Draft 2020-12 and Draft 7 schemas into plain JavaScript closures without `eval`. Use it when you need fast runtime validation with TypeScript inference under strict Content Security Policies.
 
-[Atomic](https://github.com/bastani-inc/atomic) runs on this package and publishes it with every release at the same version.
+[Atomic](https://github.com/bastani-inc/atomic) runs on this package to validate tool arguments and publishes it with every release at the same version. It requires Node.js 24.20.0 or later.
 
 ## Install
+
+Install the package with npm:
 
 ```bash
 npm install @bastani/atomic-schema
 ```
 
-Inside an Atomic extension, you can import it without installing it because the running Atomic process provides it. See [Libraries](https://docs.bastani.ai/libraries).
+Inside an Atomic extension, you can import it without installing it because the running Atomic process provides it. See [Standalone libraries](https://docs.bastani.ai/libraries).
 
 ## Quick start
+
+The following example builds a schema, narrows a valid value with `check()`, and collects detailed errors for an invalid object:
 
 ```typescript
 import { compile, int, obj, oneOf, opt, type Static, str } from "@bastani/atomic-schema";
@@ -56,11 +60,11 @@ console.log(read.errors({ offset: 0, extra: true }));
 // ]
 ```
 
-Pass `{ coerce: true }` to `compile()` to get a coercing validator with `parse()` for lenient string-to-number or string-to-boolean inputs. Import optional JSON Schema string format validators (`email`, `uri`, `date-time`, `uuid`, and more) from `@bastani/atomic-schema/formats`.
+Pass `{ coerce: true }` to `compile()` for a coercing validator with `parse()` that handles lenient string-to-number or string-to-boolean inputs. Import optional JSON Schema string format validators (`email`, `uri`, `date-time`, `uuid`, and more) from `@bastani/atomic-schema/formats`.
 
 ## Documentation
 
-The full guide and API reference are in Atomic's docs: **[@bastani/atomic-schema](https://docs.bastani.ai/libraries/schema)**.
+For the full guide and API reference, see [@bastani/atomic-schema](https://docs.bastani.ai/libraries/schema).
 
 ## License
 

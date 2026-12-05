@@ -1,23 +1,34 @@
-# Subagent Example
+# Subagent example extension
 
-Delegate tasks to specialized agents with isolated context windows.
+A standalone example extension that shows how to build a custom `subagent` tool by spawning separate `atomic` subprocesses with isolated context windows.
+
+> **Note:** Atomic already bundles a full in-process `@bastani/subagents` extension with background execution, Intercom coordination, worktree isolation, and session persistence. Use this example as a reference for building custom delegation extensions; for production multi-agent work, see [Subagents](../../../docs/subagents.md).
 
 ## Features
 
-- **Isolated context**: Each subagent runs in a separate `atomic` process
-- **Streaming output**: See tool calls and progress as they happen
-- **Parallel streaming**: All parallel tasks stream updates simultaneously
-- **Markdown rendering**: Final output rendered with proper formatting (expanded view)
-- **Usage tracking**: Shows turns, tokens, cost, and context usage per agent
-- **Abort support**: Ctrl+C propagates to kill subagent processes
+This example demonstrates the following capabilities:
+
+- **Isolated context:** Each subagent runs in a separate `atomic` subprocess.
+- **Streaming output:** Shows tool calls and progress as they happen.
+- **Parallel execution:** Runs up to 50 tasks with up to four running concurrently.
+- **Markdown rendering:** Renders final output as Markdown in expanded view (`Ctrl+O`).
+- **Usage tracking:** Displays turns, tokens, cost, and context usage per agent.
+- **Cancellation:** Propagates `Ctrl+C` / `Escape` to stop running child processes.
 
 ## Structure
 
-```
+The extension directory contains the following modules and sample agent definitions:
+
+```text
 subagent/
 ├── README.md            # This file
-├── index.ts             # The extension (entry point)
+├── index.ts             # Extension entry point and tool registration
 ├── agents.ts            # Agent discovery logic
+├── display.ts           # Tool call and output formatting helpers
+├── render.ts            # Collapsed and expanded TUI rendering
+├── runner.ts            # Subprocess execution and concurrency limiter
+├── schemas.ts           # Tool parameter schemas and limits
+├── types.ts             # Shared TypeScript interfaces
 └── agents/              # Sample agent definitions
     ├── scout.md         # Fast recon, returns compressed context
     ├── planner.md       # Creates implementation plans
@@ -25,112 +36,97 @@ subagent/
     └── worker.md        # General-purpose (full capabilities)
 ```
 
-## Installation
+## Install or run
 
-From the repository root, symlink the files:
+To try the extension for a single run without installing it, pass the directory to `--extension`:
 
 ```bash
-mkdir -p ~/.atomic/agent/extensions/subagent
-ln -sf "$(pwd)/packages/coding-agent/examples/extensions/subagent/index.ts" ~/.atomic/agent/extensions/subagent/index.ts
-ln -sf "$(pwd)/packages/coding-agent/examples/extensions/subagent/agents.ts" ~/.atomic/agent/extensions/subagent/agents.ts
+atomic --extension ./packages/coding-agent/examples/extensions/subagent
+```
 
-mkdir -p ~/.atomic/agent/agents
+To install the extension and sample agent definitions into `~/.atomic/agent/` from the repository root, symlink the entire extension directory and copy or symlink the sample agents:
+
+```bash
+mkdir -p ~/.atomic/agent/extensions ~/.atomic/agent/agents
+ln -sfn "$(pwd)/packages/coding-agent/examples/extensions/subagent" ~/.atomic/agent/extensions/subagent
+
 for f in packages/coding-agent/examples/extensions/subagent/agents/*.md; do
-  ln -sf "$(pwd)/$f" ~/.atomic/agent/agents/$(basename "$f")
+  ln -sf "$(pwd)/$f" ~/.atomic/agent/agents/"$(basename "$f")"
 done
 ```
 
-## Security Model
+## Security model
 
-This tool executes a separate `atomic` subprocess with a delegated system prompt and tool/model configuration.
+This extension spawns a separate `atomic` subprocess with a delegated system prompt and tool/model configuration.
 
-**Project-local agents** (`.atomic/agents/*.md`, with legacy `.pi/agents/*.md` fallback) are repo-controlled prompts that can instruct the model to read files, run bash commands, etc.
-
-**Default behavior:** Only loads **user-level agents** from `~/.atomic/agent/agents`.
-
-To enable project-local agents, pass `agentScope: "both"` (or `"project"`). Only do this for repositories you trust.
-
-When running interactively, the tool prompts for confirmation before running project-local agents. Set `confirmProjectAgents: false` to disable.
+- **Default scope:** Loads only user-level agents from `~/.atomic/agent/agents/`.
+- **Project-local agents:** `.atomic/agents/*.md` (with legacy `.pi/agents/*.md` fallback) are repository-controlled prompts that can instruct the model to read files or run shell commands. Pass `agentScope: "both"` or `"project"` only in repositories you trust.
+- **Confirmation prompt:** In interactive mode, the tool prompts for confirmation before running project-local agents. Pass `confirmProjectAgents: false` to skip the prompt.
 
 ## Usage
 
-### Single agent
+After loading the extension, ask Atomic to run single or parallel agents.
 
-```
+To delegate one task to a single agent, enter a prompt such as:
+
+```text
 Use scout to find all authentication code
 ```
 
-### Parallel execution
+To run multiple agents concurrently, enter a prompt such as:
 
-```
+```text
 Run 2 scouts in parallel: one to find models, one to find providers
 ```
 
-## Tool Modes
+## Tool modes
+
+The tool supports two execution modes:
 
 | Mode | Parameter | Description |
-|------|-----------|-------------|
-| Single | `{ agent, task }` | One agent, one task |
-| Parallel | `{ tasks: [...] }` | Multiple agents run concurrently (max 50, 4 concurrent) |
+| --- | --- | --- |
+| Single | `{ agent, task }` | Runs one agent on one task. |
+| Parallel | `{ tasks: [...] }` | Runs multiple tasks concurrently (max 50 tasks, four concurrent). |
 
-## Output Display
+## Output display
 
-**Collapsed view** (default):
+- **Collapsed view (default):** Shows the status icon (`✓`, `✗`, or `⏳`), agent name, the last 5–10 tool calls and text items, and usage stats (`3 turns ↑input ↓output RcacheRead WcacheWrite $cost ctx:contextTokens model`).
+- **Expanded view (`Ctrl+O`):** Shows the full task text, every tool call with formatted arguments, final Markdown output, and per-task usage.
+- **Parallel streaming:** Shows live status for all tasks (`⏳` running, `✓` done, `✗` failed) and an aggregate summary such as `2/3 done, 1 running`.
+- **Tool call formatting:** Formats common tool calls cleanly (for example `$ command` for `bash`, `read ~/path:1-10` for `read`, and `search /pattern/ in ~/path` for `search`).
 
-- Status icon (✓/✗/⏳) and agent name
-- Last 5-10 items (tool calls and text)
-- Usage stats: `3 turns ↑input ↓output RcacheRead WcacheWrite $cost ctx:contextTokens model`
+## Agent definitions
 
-**Expanded view** (Ctrl+O):
-
-- Full task text
-- All tool calls with formatted arguments
-- Final output rendered as Markdown
-- Per-task usage
-
-**Parallel mode streaming**:
-
-- Shows all tasks with live status (⏳ running, ✓ done, ✗ failed)
-- Updates as each task makes progress
-- Shows "2/3 done, 1 running" status
-
-**Tool call formatting** (mimics built-in tools):
-
-- `$ command` for bash
-- `read ~/path:1-10` for read
-- `search /pattern/ in ~/path` for search
-- etc.
-
-## Agent Definitions
-
-Agents are markdown files with YAML frontmatter:
+Agents are Markdown files with YAML frontmatter and a system prompt body:
 
 ```markdown
 ---
-name: my-agent
-description: What this agent does
+name: api-scout
+description: Inspect API routes and return file references
 tools: read, search, find, ls
 model: claude-haiku-4-5
 ---
 
-System prompt for the agent goes here.
+Inspect the API handlers and summarize each route with file and line references.
 ```
 
-**Locations:**
+Discovery searches the following directories:
 
-- `~/.atomic/agent/agents/*.md` - User-level (always loaded)
-- `.atomic/agents/*.md` - Project-level (legacy `.pi/agents/*.md` also works) (only with `agentScope: "project"` or `"both"`)
+- `~/.atomic/agent/agents/*.md`: User-level agents (always loaded).
+- `.atomic/agents/*.md` (legacy `.pi/agents/*.md` also works): Project-level agents (loaded only with `agentScope: "project"` or `"both"`).
 
-Project agents override user agents with the same name when `agentScope: "both"`.
+Project agents override user agents with the same name when `agentScope` is `"both"`.
 
-## Sample Agents
+## Sample agents
+
+The `agents/` directory ships four sample agent definitions:
 
 | Agent | Purpose | Model | Tools |
-|-------|---------|-------|-------|
-| `scout` | Fast codebase recon | Haiku | read, search, find, ls, bash |
-| `planner` | Implementation plans | Sonnet | read, search, find, ls |
-| `reviewer` | Code review | Sonnet | read, search, find, ls, bash |
-| `worker` | General-purpose | Sonnet | (all default) |
+| --- | --- | --- | --- |
+| `scout` | Fast codebase recon | `claude-haiku-4-5` | `read`, `search`, `find`, `ls`, `bash` |
+| `planner` | Implementation plans | `claude-sonnet-4-5` | `read`, `search`, `find`, `ls` |
+| `reviewer` | Code review | `claude-sonnet-4-5` | `read`, `search`, `find`, `ls`, `bash` |
+| `worker` | General-purpose | `claude-sonnet-4-5` | All default tools |
 
 ## Ordered work
 
@@ -138,6 +134,6 @@ This example focuses on direct single-agent and independent parallel delegation.
 
 ## Limitations
 
-- Output truncated to last 10 items in collapsed view (expand to see all)
-- Agents discovered fresh on each invocation (allows editing mid-session)
-- Parallel mode limited to 50 tasks, 4 concurrent
+- Collapsed view truncates output to the last 10 items (press `Ctrl+O` to view everything).
+- Agents are discovered fresh on each invocation so you can edit definitions mid-session.
+- Parallel mode caps at 50 tasks and four concurrent subprocesses.

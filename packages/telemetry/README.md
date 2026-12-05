@@ -17,19 +17,23 @@
 
 ---
 
-`@bastani/atomic-telemetry` defines an explicit, callback-based `TelemetryContext` and `TelemetrySpan` contract alongside a no-op context, an in-memory reference context, metrics, context propagation, and typed schemas. It ships no built-in exporter and sends nothing on its own; connect it to OpenTelemetry, Sentry, logs, or another backend through an adapter.
+`@bastani/atomic-telemetry` defines an explicit, callback-based `TelemetryContext` and `TelemetrySpan` contract alongside a no-op context, an in-memory reference context, metrics, context propagation, and typed schemas. Use it to instrument libraries or services without coupling them to a specific telemetry vendor. It ships no built-in exporter and sends nothing on its own; connect it to OpenTelemetry, Sentry, logs, or another observability system through an adapter.
 
-[Atomic](https://github.com/bastani-inc/atomic) runs on this package and publishes it with every release at the same version.
+[Atomic](https://github.com/bastani-inc/atomic) runs on this package and publishes it with every release at the same version. It requires Node.js 24.20.0 or later.
 
 ## Install
+
+Install the package with npm:
 
 ```bash
 npm install @bastani/atomic-telemetry
 ```
 
-Inside an Atomic extension, you can import it without installing it because the running Atomic process provides it. See [Libraries](https://docs.bastani.ai/libraries).
+Inside an Atomic extension, you can import it without installing it because the running Atomic process provides it. See [Standalone libraries](https://docs.bastani.ai/libraries).
 
 ## Quick start
+
+The following example records a span in memory and prints the formatted trace to stdout:
 
 ```typescript
 import {
@@ -64,13 +68,15 @@ if (traces[0]) console.log(renderTrace(traces[0].spans));
 
 ## Subpath exports
 
+Import from the subpath that matches your use case:
+
 - `@bastani/atomic-telemetry`: Core interfaces, `NOOP_TELEMETRY_CONTEXT`, `InMemoryTelemetryContext`, and typed span schemas.
 - `@bastani/atomic-telemetry/render`: `renderTrace()` to format stored traces as readable terminal text.
 - `@bastani/atomic-telemetry/testing`: `createTelemetryAdapterConformance()` to test custom telemetry adapters against the contract.
 
 ## Documentation
 
-The full guide and API reference are in Atomic's docs: **[@bastani/atomic-telemetry](https://docs.bastani.ai/libraries/telemetry)**.
+For the full guide, schema helpers, and API reference, see [@bastani/atomic-telemetry](https://docs.bastani.ai/libraries/telemetry).
 
 ## License
 

@@ -17,21 +17,25 @@
 
 ---
 
-`@bastani/atomic-codemode` runs model-written JavaScript inside a QuickJS WebAssembly sandbox. Scripts call only the tools you inject, so intermediate tool calls stay out of the model's context while the script's output and return value come back cleanly. Atomic uses it for its built-in `codemode` tool, and the package supports Node.js, Bun, and Cloudflare Workers.
+`@bastani/atomic-codemode` runs model-written JavaScript inside a QuickJS WebAssembly sandbox. Use it when you want a model to script multi-step tool calls without filling the conversation context with intermediate results. Scripts can call only the tools you inject, and the package runs on Node.js 24.20.0 or later, Bun, and Cloudflare Workers.
 
-[Atomic](https://github.com/bastani-inc/atomic) runs on this package and publishes it with every release at the same version.
+[Atomic](https://github.com/bastani-inc/atomic) runs on this package for its built-in `codemode` tool and publishes it with every release at the same version.
 
 ## Install
+
+Install the package with npm:
 
 ```bash
 npm install @bastani/atomic-codemode
 ```
 
-Inside an Atomic extension, you can import it without installing it because the running Atomic process provides it. See [Libraries](https://docs.bastani.ai/libraries).
+Inside an Atomic extension, you can import it without installing it because the running Atomic process provides it. See [Standalone libraries](https://docs.bastani.ai/libraries).
 
 ## Quick start
 
-Sandboxed scripts have access to `tools` (your injected tool functions), `text()` and `image()` (for structured output), `store()` and `load()` (for passing values between steps), `exit()`, and `ALL_TOOLS`:
+Sandboxed scripts have access to `tools` (your injected tool functions), `text()` and `image()` (for structured output), `store()` and `load()` (for passing values between steps), `exit()`, and `ALL_TOOLS`.
+
+The following example creates a sandbox with a `read` tool, runs a script that reads `package.json`, prints the output and return value, and closes the sandbox:
 
 ```typescript
 import { readFile } from "node:fs/promises";
@@ -65,16 +69,18 @@ await sandbox.close();
 
 ## Subpath exports
 
+Import from the subpath that matches your runtime or helper needs:
+
 - `@bastani/atomic-codemode`: `CodemodeSandbox` for Node.js and Bun (runs QuickJS in a worker thread).
 - `@bastani/atomic-codemode/portable`: `RemoteCodemodeSandbox`, `InlineCodemodeSandbox`, and runtime-neutral helpers without Node.js worker threads.
 - `@bastani/atomic-codemode/cloudflare`: Durable Object sandbox bindings for Cloudflare Workers.
 - `@bastani/atomic-codemode/declarations`: TypeScript declaration generation for injected tool catalogs.
 - `@bastani/atomic-codemode/source`: Source-analysis helpers for inspecting model-written scripts.
-- `@bastani/atomic-codemode/node-options` and `@bastani/atomic-codemode/worker`: Worker-thread launch options and worker entrypoint.
+- `@bastani/atomic-codemode/node-options` and `@bastani/atomic-codemode/worker`: Launch options and entry point for the Node.js worker thread.
 
 ## Documentation
 
-The full guide and API reference are in Atomic's docs: **[@bastani/atomic-codemode](https://docs.bastani.ai/libraries/codemode)**.
+For the full guide, agent integration, and API reference, see [@bastani/atomic-codemode](https://docs.bastani.ai/libraries/codemode).
 
 ## License
 

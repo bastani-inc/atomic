@@ -11,11 +11,11 @@
 </p>
 
 <p align="center">
-  Atomic prioritizes quality over quick responses. Complex runs can take hours, days, or weeks because Atomic researches, implements, and verifies the work that quick coding-agent passes tend to leave to you.
+  Atomic prioritizes verified results over quick replies. Complex runs can take hours or days because Atomic researches, implements, and verifies the work that quick coding-agent passes leave to you.
 </p>
 
 <p align="center">
-  Engineers using Atomic tell us this means less babysitting, less code review comments, and less stress. The end result is work built and verified for production review, backed by evidence instead of another round of manual prompting.
+  Engineers using Atomic report less babysitting, fewer code review comments, and less stress. You get work built and verified for production review, backed by evidence instead of another round of manual prompting.
 </p>
 
 <p align="center">
@@ -269,65 +269,79 @@ The model-family badges are representative open families, not a closed allowlist
 
 ## Get started
 
+Follow these steps to install Atomic, sign in to a model provider, and run your first session.
+
 ### Prerequisites
 
-- **Native installer:** On macOS, Linux, or WSL, have `curl` and `tar` available. On Windows, use PowerShell.
-- **Model-provider access:** Use a supported subscription login or API key.
+Before you install Atomic, confirm you have the following:
+
+- **Native installer tools:** `curl` and `tar` on macOS, Linux, or WSL, or PowerShell on Windows.
+- **Model-provider access:** A supported subscription sign-in or an API key.
 
 ### Install
 
 #### Native install (recommended)
 
-On macOS, Linux, or inside a WSL terminal:
+On macOS, Linux, or inside a WSL terminal, run the following command:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh
 ```
 
-On Windows, run this in PowerShell:
+On Windows, run the following command in PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 | iex
 ```
 
-Open a new terminal and run `atomic --version`. If your shell can't find `atomic`, follow the installer's instructions to add it to your `PATH`.
+Confirm that the installation succeeded by opening a new terminal and checking the version:
 
-If you installed Atomic with npm, pnpm, or Bun, [switch to the native installer](https://docs.bastani.ai/getting-started/installation#switch-to-the-native-installer). See [Install Atomic](https://docs.bastani.ai/getting-started/installation) for installer options, updates, and uninstalling.
+```bash
+atomic --version
+```
+
+The command prints the installed Atomic version. If your shell can't find `atomic`, follow the installer output to add the install directory to your `PATH`.
+
+If you installed Atomic with npm, pnpm, or Bun, [switch to the native installer](https://docs.bastani.ai/getting-started/installation#switch-to-the-native-installer). For installer flags, updates, and uninstalling, see [Install Atomic](https://docs.bastani.ai/getting-started/installation).
 
 ### Authenticate and run
 
-Start Atomic:
+1. Start Atomic in a project directory:
+
+   ```bash
+   atomic
+   ```
+
+2. Sign in to a provider. Atomic supports browser and subscription sign-ins for OpenRouter, ChatGPT Plus/Pro (Codex), OpenAI ChatGPT sign-in, Claude Pro/Max, GitHub Copilot, Kimi Code, Meta (Muse subscription), and xAI, as well as API-key providers. In the Atomic editor, run:
+
+   ```text
+   /login
+   ```
+
+   Select your provider and follow the prompts. Claude sign-in from a third-party client uses Anthropic extra usage billed per token rather than Claude plan limits. For provider details, see [Providers and models](./packages/coding-agent/README.md#providers-and-models). Missing a provider? [Open an issue](https://github.com/bastani-inc/atomic/issues/new) or contribute an integration.
+
+   To authenticate with an API key instead, export the key before starting Atomic:
+
+   ```bash
+   export OPENROUTER_API_KEY=API_KEY
+   atomic
+   ```
+
+   Replace `API_KEY` with your OpenRouter key. Atomic stores provider credentials in `~/.atomic/agent/auth.json` and creates the file with owner-only permissions where the platform supports them. To verify your credentials before starting a session, run `atomic auth check`.
+
+3. Type a prompt in the editor and press **Enter**. To try parallel work, ask Atomic to delegate a review and report what each child found.
+
+For non-interactive use, pass `-p` with a prompt to print the response and exit:
 
 ```bash
-atomic
+atomic -p "Summarize src/index.ts"
 ```
 
-Sign in. Atomic supports browser and subscription logins for OpenRouter, ChatGPT Plus/Pro (Codex), OpenAI ChatGPT sign-in, Claude Pro/Max, GitHub Copilot, Kimi Code, Meta (Muse subscription), and xAI, as well as API-key providers:
-
-```bash
-/login   # then select your provider
-```
-
-Claude login from a third-party client uses Anthropic extra usage billed per token rather than Claude plan limits. See [Providers and models](./packages/coding-agent/README.md#providers-and-models) for integration details.
-
-Missing a provider? [Open an issue](https://github.com/bastani-inc/atomic/issues/new) or contribute an integration.
-
-For API-key setup, export the key before starting Atomic:
-
-```bash
-export OPENROUTER_API_KEY=sk-or-...
-atomic
-```
-
-Atomic stores provider credentials in `~/.atomic/agent/auth.json` and creates the file with owner-only permissions where the platform supports them. For non-interactive use, `atomic -p "<prompt>"` prints the response and exits.
-
-After authenticating, type a message. To try parallel work, ask Atomic to delegate a review and report what each child found.
-
-> **Security warning:** Atomic has no built-in sandbox or command-level shell permission gate. Tools and extensions run with your user permissions. Run autonomous work inside a devcontainer, VM, or remote development machine, not on a host with sensitive data or credentials.
+> **Warning:** Atomic has no built-in sandbox or command-level shell permission gate. Tools and extensions run with your user permissions. Run autonomous work inside a devcontainer, VM, or remote development machine, not on a host with sensitive data or credentials.
 
 ### Advanced installation options
 
-You can also install Atomic as a global package with npm, pnpm, or Bun. This is not recommended. Package-manager installs use [Node.js 24.20.0 or newer](https://docs.bastani.ai/getting-started/installation#nodejs-version) by default, even if you install with Bun.
+You can also install Atomic as a global package with npm, pnpm, or Bun, though the native installer is recommended. Package-manager installs use [Node.js 24.20.0 or newer](https://docs.bastani.ai/getting-started/installation#nodejs-version) by default, even if you install with Bun. Run one of the following commands:
 
 ```bash
 npm install -g @bastani/atomic
@@ -335,26 +349,26 @@ npm install -g @bastani/atomic
 # or: bun add -g @bastani/atomic
 ```
 
-npm lifecycle scripts aren't required. You can pass `--ignore-scripts`. See [Package managers](https://docs.bastani.ai/getting-started/installation#package-managers) for details.
+npm lifecycle scripts aren't required, so you can pass `--ignore-scripts`. For details, see [Package managers](https://docs.bastani.ai/getting-started/installation#package-managers).
 
 <details>
 <summary><b>Devcontainer, terminal, and SDK references</b></summary>
 
-Atomic runs in a standard devcontainer or VM. See [Containerization](https://docs.bastani.ai/containerization) for a Docker example using the native installer. Pass provider credentials through environment variables.
+Atomic runs in a standard devcontainer or VM. Pass provider credentials through environment variables; for a Docker example using the native installer, see [Containerization](https://docs.bastani.ai/containerization).
 
-See [Terminal setup](./packages/coding-agent/docs/terminal-setup.md), [Security](./packages/coding-agent/docs/security.md), and [Programmatic usage](./packages/coding-agent/README.md#programmatic-usage) for the SDK and RPC entry points.
+For terminal tuning, safety controls, and programmatic integration, see [Terminal setup](./packages/coding-agent/docs/terminal-setup.md), [Security](./packages/coding-agent/docs/security.md), and [Programmatic usage](./packages/coding-agent/README.md#programmatic-usage).
 
 </details>
 
 ### Bring your skill stack
 
-Already have agent skills? Bring them into Atomic by pointing Atomic at their existing directories or placing them in its project or user skill locations. Atomic implements the Agent Skills standard, and configured Claude Code or Codex skill directories can be used without rewriting them. See [Skills](./packages/coding-agent/docs/skills.md#using-skills-from-other-harnesses).
+If you already have agent skills, point Atomic at their directories or copy them into Atomic's project or user skill locations. Atomic implements the Agent Skills standard, so you can reuse configured Claude Code or Codex skill directories without rewriting them. See [Use skills from other tools](./packages/coding-agent/docs/skills.md#use-skills-from-other-tools).
 
-A skill can [run as a workflow](./packages/coding-agent/docs/skills.md#skills-as-workflows). Describe the inputs, what may run in parallel, and what must pass. If you have an earlier Atomic workflow definition, [ask Atomic to convert it into a skill](./packages/coding-agent/docs/orchestration/migrating-workflows.md); the original stays untouched.
+You can also [run a skill as a workflow](./packages/coding-agent/docs/skills.md#skills-as-workflows) by describing its inputs, parallel steps, and required checks. If you have an earlier Atomic workflow definition, [ask Atomic to convert it into a skill](./packages/coding-agent/docs/orchestration/migrating-workflows.md); the original stays untouched.
 
 ### Migrating from another coding agent
 
-Atomic publishes an agent-readable **[`llms.txt`](https://docs.bastani.ai/llms.txt)**. Ask your current coding agent to:
+Atomic publishes an agent-readable **[`llms.txt`](https://docs.bastani.ai/llms.txt)**. Ask your coding agent to run the following prompt:
 
 ```text
 Install and set up Atomic by following https://docs.bastani.ai/llms.txt.
@@ -679,13 +693,13 @@ Explore the rest of Atomic’s real recorded capabilities, with public docs and 
 
 ## How Atomic works
 
-A skill describes the procedure. The parent chat uses codemode to call tools, launch specialist subagents, and check their results. It can do other work after launching children and continue from their completion notices.
+In Atomic, a skill describes a repeatable procedure and the parent session uses codemode to call tools, launch specialist subagents, and check their results. After launching child subagents, the parent can keep working and continue from their completion notices.
 
-Atomic is a fork of Pi, so it works with the providers, tools, MCP servers, skills, and extensions already in your Pi stack.
+Because Atomic is a fork of Pi, it works with the providers, tools, MCP servers, skills, and extensions already in your Pi stack.
 
-Use direct chat for a small task. For a larger one, tell the parent the scope, how to verify the result, and when to stop. If a repair needs another round, run the check first. Children have persisted, resumable sessions; an interrupted script does not automatically replay its actions.
+Use direct chat for a small task. For a larger task, tell the parent the scope, how to verify the result, and when to stop. If a repair needs another round, run the check first. Child subagents have persisted, resumable sessions; an interrupted script doesn't automatically replay its actions.
 
-Atomic can support:
+Teams use Atomic for the following kinds of work:
 
 - **Engineering runs:** Research, plan, implement, test, review, and release.
 - **Debugging and migrations:** Reproduce, diagnose, patch, migrate in waves, and verify.
@@ -695,19 +709,19 @@ Atomic can support:
 
 ### Examples
 
-Focused codebase research:
+To research a focused part of a codebase, run the `research-codebase` skill:
 
 ```text
 /skill:research-codebase how the rate limiter works in src/middleware/
 ```
 
-Repository-wide research with durable artifacts:
+To map a repository-wide change with durable artifacts, delegate to read-only subagents:
 
 ```text
 Give one read-only agent to each subsystem. Map the old auth middleware call sites, then combine the findings with file and line references.
 ```
 
-A task-specific implementation and review loop:
+To run a bounded implementation and review loop, specify the spec, reviewer, and stop condition:
 
 ```text
 Implement specs/2026-03-rate-limit.md. Have an independent agent review the patch, run the burst test, and stop when it returns 429 with Retry-After or after three repair attempts.
@@ -717,42 +731,45 @@ Implement specs/2026-03-rate-limit.md. Have an independent agent review the patc
 
 ## What you get
 
+Atomic combines codemode orchestration, bundled skills, specialized subagents, and shared-storage primitives in one runtime.
+
 ### 1. Codemode orchestration
 
-The parent can split a task across agents, collect their results, and decide the next step from an actual check. Use `/tasks` to inspect children and `/resume` to reopen the parent session. See [Orchestration patterns](./packages/coding-agent/docs/orchestration/patterns.md) for examples of fan-out, independent verification, tournaments, and bounded repair loops.
+The parent session can split a task across subagents, collect their results, and decide the next step from an actual check. Use `/tasks` to inspect running children and `/resume` to reopen the parent session. For fan-out, independent verification, tournaments, and bounded repair loops, see [Orchestration patterns](./packages/coding-agent/docs/orchestration/patterns.md).
 
 ### 2. Skills
 
-Skills are reusable expert instructions and process modules. Atomic can select one from its description, or you can call it with `/skill:<name>`.
+Skills are reusable expert instructions and process modules. Atomic can select a skill automatically from its description, or you can invoke it directly with `/skill:<name>`. The following table lists the 21 bundled skills:
 
 | Skill | Purpose |
 | --- | --- |
-| `research-codebase` | Analyze a focused area and write a dated research document. |
-| `create-spec` | Produce a technical execution spec grounded in research and engineer feedback. |
-| `subagent` | Delegate work through single agents, parallel groups, or forked context. |
-| `intercom` | Coordinate parent, child, and peer sessions on the same machine. |
-| `prompt-engineer` | Refine prompts, research questions, and skill inputs. |
-| `skill-creator` | Create, improve, and evaluate reusable skills. |
-| `tdd` | Apply a red-green-refactor loop and testing guidance. |
-| `herdr` | Control Herdr panes, tabs, workspaces, and agents when running inside Herdr (`HERDR_ENV=1`). |
-| `tmux` | Drive and verify terminal applications. |
-| `agent-browser` | Automate browser interactions and end-to-end UI checks. |
-| `agent-desktop` | Drive native desktop apps through their accessibility trees with agent-desktop (vercel-labs/agent-desktop, Apache-2.0). |
-| `qlty` | Lint, auto-format, and measure code quality across 70+ linters via the qlty CLI. |
-| `liteparse` | Extract text, tables, and values from documents and images. |
-| `impeccable` | Design, audit, and refine frontend interfaces. |
-| `show-me` | Explain topics visually with concise diagrams, code-shape sketches, and focused HTML artifacts (HumanLayer, MIT). |
-| `how` | Explore a codebase to explain subsystem architecture, runtime flow, and code placement. |
-| `why` | Investigate design rationale, trade-offs, and history across source control, issues, and docs. |
-| `teach` | Combine `how` and `why` to explain a change or subsystem plainly at your pace. |
+| `agent-browser` | Automate browser interactions and end-to-end UI checks with `agent-browser`. |
+| `agent-desktop` | Drive native macOS, Windows, and Linux desktop apps through their accessibility trees with `agent-desktop` (vercel-labs/agent-desktop, Apache-2.0). |
 | `bro` | Restate the last message in plain human language without jargon. |
-| `unslop` | Rewrite prose to remove AI filler, hype, and stock phrasing. |
-| `feedback` | Draft, scrub, and submit Atomic bug reports or enhancement requests. |
-| `workflow` | Use `/skill:workflow` to organize multi-step work or [convert an earlier workflow into a reusable skill](packages/coding-agent/docs/orchestration/migrating-workflows.md). |
+| `create-spec` | Produce a technical execution spec grounded in research and engineer feedback. |
+| `feedback` | Draft, privacy-scrub, and submit Atomic bug reports or enhancement requests. |
+| `herdr` | Control Herdr panes, tabs, workspaces, and agents when running inside Herdr (`HERDR_ENV=1`). |
+| `how` | Explore a codebase to explain subsystem architecture, runtime flow, and code placement. |
+| `impeccable` | Design, audit, and refine frontend interfaces. |
+| `intercom` | Coordinate parent, child, and peer sessions on the same machine or across a shared database. |
+| `liteparse` | Extract text, tables, and values from PDF, Office documents, and images locally. |
+| `no-comments` | Audit and remove unnecessary comments, fix underlying workarounds, and encode real constraints. |
+| `qlty` | Lint, auto-format, and measure code quality across 70+ linters through the `qlty` CLI. |
+| `research-codebase` | Analyze a focused area and write a dated research document. |
+| `show-me` | Explain topics visually with concise diagrams, code-shape sketches, and focused HTML artifacts (HumanLayer, MIT). |
+| `skill-creator` | Create, improve, and evaluate reusable skills. |
+| `subagent` | Delegate work through single agents, parallel groups, or forked context. |
+| `tdd` | Apply a red-green-refactor loop and audit test suites. |
+| `teach` | Combine `how` and `why` to explain a change or subsystem plainly at your pace. |
+| `tmux` | Drive and verify terminal applications in `tmux` (or `psmux` on Windows). |
+| `why` | Investigate design rationale, trade-offs, and history across source control, issues, and docs. |
+| `workflow` | Organize multi-step work or [convert an earlier workflow into a reusable skill](./packages/coding-agent/docs/orchestration/migrating-workflows.md). |
 
 ### 3. Specialized subagents
 
-Subagents are purpose-built agents with scoped context, tools, and termination conditions. Atomic bundles nine definitions from [`packages/subagents/agents/`](./packages/subagents/agents/).
+Subagents are purpose-built agents with scoped context, tools, and termination conditions. Large, mixed, or growing contexts make attention harder; specialized agents reduce that risk through isolation, focus, tool scoping, and deliberate handoffs, and independent tasks can run in parallel.
+
+The following table lists the nine bundled subagent definitions in [`packages/subagents/agents/`](./packages/subagents/agents/):
 
 | Subagent                     | Purpose                                                    |
 | ---------------------------- | ---------------------------------------------------------- |
@@ -766,20 +783,20 @@ Subagents are purpose-built agents with scoped context, tools, and termination c
 | `code-simplifier`            | Refine recent code without changing behavior.              |
 | `debugger`                   | Reproduce, diagnose, and verify fixes for failures.        |
 
-Large, mixed, or growing contexts can make attention harder. Specialized agents reduce that risk through isolation, focus, tool scoping, and deliberate handoffs. Independent tasks can also run in parallel.
-
 ### 4. Platform capabilities
 
-- **Shared storage (PostgreSQL):** Persist sessions and multi-node Intercom across machines and CI runners with [Storage backends](https://docs.bastani.ai/storage) and [SDK storage backends](https://docs.bastani.ai/sdk/storage).
-- **Worktree snapshots, cross-machine resume, and blueprints:** Capture repository state alongside session history and rebuild dependencies automatically with `.atomic/blueprint.yaml` ([Worktree snapshots](https://docs.bastani.ai/worktree-snapshots), [Resume anywhere & blueprints](https://docs.bastani.ai/guides/resume-on-any-machine#set-the-environment-up-with-a-blueprint)).
-- **MCP servers:** Connect external tools and data sources over Model Context Protocol ([MCP servers](https://docs.bastani.ai/mcp-servers)).
-- **Structured decisions:** Run typed classifier or chat decisions with `decide()` and `generateStructuredOutput()` without starting a full agent turn ([Structured decisions](https://docs.bastani.ai/sdk/structured-decisions)).
-- **Compaction and custom compactors:** Clear context without a model call by default ([Memory compaction](https://docs.bastani.ai/compaction/memory-compaction)), or register custom remote endpoints ([Custom compaction models](https://docs.bastani.ai/compaction/custom-compactors), [Remote compaction models](https://docs.bastani.ai/models#remote-compaction-models)).
+Beyond the interactive terminal, Atomic provides the following runtime capabilities:
+
+- **Shared session storage (PostgreSQL):** Persist sessions and multi-node Intercom across machines and CI runners; see [Session storage](https://docs.bastani.ai/storage) and [SDK session storage](https://docs.bastani.ai/sdk/storage).
+- **Worktree snapshots, cross-machine resume, and blueprints:** Capture repository state alongside session history and rebuild dependencies automatically with `.atomic/blueprint.yaml`; see [Worktree snapshots](https://docs.bastani.ai/worktree-snapshots) and [Resume on any machine](https://docs.bastani.ai/guides/resume-on-any-machine#set-the-environment-up-with-a-blueprint). Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage.
+- **MCP servers:** Connect external tools and data sources over the Model Context Protocol; see [MCP servers](https://docs.bastani.ai/mcp-servers).
+- **Structured decisions:** Run typed classifier or chat decisions with `decide()` and `generateStructuredOutput()` without starting a full agent turn; see [Structured decisions](https://docs.bastani.ai/sdk/structured-decisions).
+- **Compaction and custom compactors:** Clear context without a model call by default ([Memory compaction](https://docs.bastani.ai/compaction/memory-compaction)), or register custom remote endpoints ([Custom compactors](https://docs.bastani.ai/compaction/custom-compactors) and [Remote compaction models](https://docs.bastani.ai/models#remote-compaction-models)).
 - **Programmatic integration:** Embed Atomic through the [TypeScript SDK](https://docs.bastani.ai/sdk), drive long-lived subprocesses over [RPC mode](https://docs.bastani.ai/rpc), or stream structured events in [JSON mode](https://docs.bastani.ai/json).
 
 ## Published packages
 
-All public packages publish on npm under `@bastani/atomic*` (Node.js 24.20+):
+All public packages publish on npm under `@bastani/atomic*` and require Node.js 24.20.0 or later. The following table lists each package and its documentation:
 
 | Package | Purpose | Docs |
 | --- | --- | --- |
@@ -792,51 +809,51 @@ All public packages publish on npm under `@bastani/atomic*` (Node.js 24.20+):
 | `@bastani/atomic-telemetry` | Vendor-neutral telemetry contracts, metrics, and trace renderers | [Library docs](https://docs.bastani.ai/libraries/telemetry) |
 | `@bastani/atomic-storage-postgres` | Optional PostgreSQL 16+ storage adapter for shared sessions and Intercom | [Library docs](https://docs.bastani.ai/libraries/storage-postgres) |
 
-`@bastani/atomic-natives` is an internal N-API native module installed automatically with `@bastani/atomic`. See [Standalone libraries](https://docs.bastani.ai/libraries).
+`@bastani/atomic-natives` is an internal N-API native module installed automatically with `@bastani/atomic`. For details, see [Standalone libraries](https://docs.bastani.ai/libraries).
 
 ---
 
 ## Documentation
 
-Full documentation lives at **[docs.bastani.ai](https://docs.bastani.ai/)**. It covers the CLI and [TypeScript SDK](https://docs.bastani.ai/sdk), [storage backends](https://docs.bastani.ai/storage), [worktree snapshots](https://docs.bastani.ai/worktree-snapshots), [blueprints](https://docs.bastani.ai/guides/resume-on-any-machine#set-the-environment-up-with-a-blueprint), [MCP servers](https://docs.bastani.ai/mcp-servers), [structured decisions](https://docs.bastani.ai/sdk/structured-decisions), security, containerized execution, codemode orchestration, configuration, [diagnostics](https://docs.bastani.ai/development), and provider setup.
+Full documentation lives at **[docs.bastani.ai](https://docs.bastani.ai/)**. It covers the CLI and [TypeScript SDK](https://docs.bastani.ai/sdk), [session storage](https://docs.bastani.ai/storage), [worktree snapshots](https://docs.bastani.ai/worktree-snapshots), [blueprints](https://docs.bastani.ai/guides/resume-on-any-machine#set-the-environment-up-with-a-blueprint), [MCP servers](https://docs.bastani.ai/mcp-servers), [structured decisions](https://docs.bastani.ai/sdk/structured-decisions), security, containerized execution, codemode orchestration, configuration, [diagnostics](https://docs.bastani.ai/development), and provider setup.
 
-The docs live in this repository under [`packages/coding-agent/docs`](./packages/coding-agent/docs). Open a pull request to suggest a change.
+The documentation source lives in [`packages/coding-agent/docs`](./packages/coding-agent/docs). Open a pull request to suggest a change.
 
 ## FAQ
 
 ### Is Atomic another coding agent?
 
-Atomic includes a coding-agent CLI. Its main product idea is the runtime around the agent session: scoped context, tools, executable checks, subagents, and human approvals.
+Atomic includes a coding-agent CLI, and its core is the runtime around the agent session: scoped context, tools, executable checks, subagents, and human approvals.
 
 ### Why not use Claude Code, Codex, or OpenCode?
 
-Use any interactive coding tool that fits the job. Use Atomic when work needs an explicit process you can inspect, version, resume, and verify. Atomic connects to model providers directly rather than running those tools underneath it.
+Use any interactive coding tool that fits the job. Use Atomic when work needs an explicit process you can inspect, version, resume, and verify. Atomic connects to model providers directly rather than wrapping those tools.
 
 ### How is Atomic different from products that fan out many agents?
 
-Atomic can fan work out too. The difference is not whether agents run in parallel; it is whether developers control the context, handoffs, evidence, checks, and approval rules around that work. Parallel execution increases throughput. Assurance comes from the process you define and enforce.
+Atomic can fan work out too. The difference isn't whether agents run in parallel; it's whether you control the context, handoffs, evidence, checks, and approval rules around that work. Parallel execution increases throughput, while assurance comes from the process you define and enforce.
 
 ### Is Atomic deterministic?
 
-The selected model can produce different answers. Put deterministic checks in scripts and inspect their exit status and artifacts before relying on an answer.
+Model outputs vary across runs. Put deterministic checks in scripts and inspect their exit status and artifacts before relying on an answer.
 
 ### Why not Markdown checklists or `CLAUDE.md`?
 
-A skill is Markdown the model can follow. It can also include scripts for checks that prose alone cannot perform. Reserve decisions that require human approval for the user.
+A skill is Markdown the model can follow, and it can bundle scripts for checks that prose alone can't run. Reserve product and architectural decisions for human approval.
 
 ### Why not LangGraph or a generic agent framework?
 
-Atomic is repo-native and focused on software engineering work: issues, research, specs, branches, diffs, tests, lint, artifacts, reviewers, approvals, and handoffs. It provides a coding-agent runtime rather than generic application building blocks.
+Atomic is repo-native and focused on software engineering work: issues, research, specs, branches, diffs, tests, lint, artifacts, reviewers, approvals, and handoffs. It provides a coding-agent runtime rather than generic app building blocks.
 
 ### Where do artifacts live?
 
-Choose project paths for deliverables you want to keep. Research commonly lives in `research/` and specs in `specs/`. A child can return a file path for the parent to read and verify.
+Choose project paths for deliverables you want to keep. Research commonly lives in `research/` and specs in `specs/`. A child subagent can return a file path for the parent to read and verify.
 
 ---
 
 ## Orchestration guide
 
-Read [Orchestration with codemode and subagents](./packages/coding-agent/docs/orchestration.md) to plan independent work, recover after interruption, and verify results.
+See [Orchestration with codemode and subagents](./packages/coding-agent/docs/orchestration.md) to plan independent work, recover after interruption, and verify results.
 
 ## Support and ideas
 
@@ -846,7 +863,7 @@ Join the [Atomic Discord community](https://discord.gg/9CvdXUGXR4) for questions
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and [DEV_SETUP.md](DEV_SETUP.md) for development setup and testing.
 
-To share a reusable procedure, see [Writing skills](./packages/coding-agent/docs/skills/authoring.md).
+To share a reusable procedure, see [Author skills](./packages/coding-agent/docs/skills/authoring.md).
 
 ## License
 
@@ -859,6 +876,8 @@ Thanks to [Namespace](https://namespace.so/github-actions/?utm_source=oss&utm_ca
 [![CI powered by namespace badge](assets/namespace-badge.svg)](https://namespace.so/github-actions/?utm_source=oss&utm_campaign=atomic)
 
 ## Credits
+
+Atomic builds on ideas and open-source work from the following projects:
 
 - [Pi](https://pi.dev)
 - [Superpowers](https://github.com/obra/superpowers)

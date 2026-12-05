@@ -4,15 +4,15 @@
 
 Keep interactive, exploratory, and conversation-led work in the parent session. For multi-step work, coordinate children from the parent session with codemode. Every subagent runs in the background, and `subagent({ action: "wait", id })` waits when the next step needs a child's result.
 
-See the [subagents guide](https://docs.bastani.ai/subagents), [custom subagents](https://docs.bastani.ai/subagents/authoring), and [subagent reference](https://docs.bastani.ai/subagents/reference) for full documentation.
+For full walkthroughs and configuration details, see [Subagents](https://docs.bastani.ai/subagents), [Author custom subagents](https://docs.bastani.ai/subagents/authoring), and [Subagents reference](https://docs.bastani.ai/subagents/reference).
 
 ## Setup
 
-Atomic bundles `@bastani/subagents` with `@bastani/atomic` ([Installation](https://docs.bastani.ai/getting-started/installation)). No separate installation is required.
+Atomic bundles `@bastani/subagents` with `@bastani/atomic` ([Install Atomic](https://docs.bastani.ai/getting-started/installation)), so no separate installation is required.
 
 ## Try this first
 
-You do not need to create custom agents, write config, or memorize slash commands. Ask Atomic to delegate in plain language:
+You don't need to create custom agents, write config, or memorize slash commands. Ask Atomic to delegate in plain language using prompts like the following:
 
 ```text
 Use codebase-analyzer to check what this diff actually changes.
@@ -36,13 +36,15 @@ Atomic is the parent session, and each subagent is a focused child Atomic sessio
 
 Every launch runs in the background, returns immediately after starting, and later delivers its result to the parent session as a completion notice. When the next step depends on a child's output in the same turn, wait for its task ID explicitly with `subagent({ action: "wait", id })`.
 
-Subagents do not trigger automatic reviews on their own. The extension gives Atomic the `subagent` tool. If you want every implementation reviewed, say so in your prompt or add that instruction to your project's `AGENTS.md`:
+Subagents don't trigger automatic reviews on their own; the extension gives Atomic the `subagent` tool. To require a review after every implementation, say so in your prompt or add an instruction to your project's `AGENTS.md`:
 
 ```text
 When you finish implementing, run codebase-analyzer over the diff before summarizing.
 ```
 
 ## Common workflows
+
+The following table shows natural-language prompts for common delegation workflows:
 
 | Goal | Natural prompt |
 | --- | --- |
@@ -61,6 +63,8 @@ When you finish implementing, run codebase-analyzer over the diff before summari
 
 ## Built-in agents
 
+The following table lists the nine bundled subagent definitions:
+
 | Agent | Purpose |
 | --- | --- |
 | `codebase-locator` | Find the files, directories, and components behind a task so another agent knows where to start. |
@@ -75,19 +79,19 @@ When you finish implementing, run codebase-analyzer over the diff before summari
 
 There is no generic `reviewer` or `planner` built-in. Pick the specialist whose angle matches the question.
 
-## Changing a built-in agent's model
+## Change a built-in agent's model
 
-Every built-in agent defaults to `model: "auto"`, with no pinned fallback chain. `auto` runs your configured default model (the model last picked with `/model`) at its default thinking level, or the launching session's model when no default model is configured. See [automatic model selection](https://docs.bastani.ai/subagents/reference#automatic-model-selection).
+Every built-in agent defaults to `model: "auto"`, with no pinned fallback chain. `auto` runs your configured default model (the model last picked with `/model`) at its default thinking level, or the launching session's model when no default model is configured. See [Automatic model selection](https://docs.bastani.ai/subagents/reference#automatic-model-selection).
 
 When `enabledModels` is configured, subagent model selection uses the same matching rules as the main session (exact matches, `*`/`?`/`[...]` globs, fuzzy matching, and case-insensitive `:thinking` suffixes).
 
-For a single call, pass `model`:
+To override the model for a single call, pass `model`:
 
 ```typescript
 subagent({ agent: "codebase-analyzer", task: "Review this diff", model: "anthropic/claude-sonnet-4-6:high" })
 ```
 
-For a persistent override, edit `~/.atomic/agent/settings.json` (user) or `.atomic/settings.json` (project):
+To set a persistent override, edit `~/.atomic/agent/settings.json` (user) or `.atomic/settings.json` (project):
 
 ```json
 {
@@ -102,7 +106,7 @@ For a persistent override, edit `~/.atomic/agent/settings.json` (user) or `.atom
 }
 ```
 
-The `agentOverrides` block can also override `tools`, `skills`, `systemPromptMode`, `inheritProjectContext`, `inheritSkills`, `defaultContext`, `systemPrompt`, or `disabled`. Use overrides instead of copying the bundled markdown file.
+The `agentOverrides` block can also override `tools`, `skills`, `systemPromptMode`, `inheritProjectContext`, `inheritSkills`, `defaultContext`, `systemPrompt`, or `disabled`. Use overrides instead of copying the bundled Markdown file.
 
 ### Orchestrator model and group defaults
 
@@ -112,15 +116,15 @@ When a task needs a specific model, inspect the available catalog with `subagent
 
 Children inherit the launching session's Intercom group unless `group` is specified on the call or task. `contact_supervisor` crosses group boundaries for the authorized parent-child pair.
 
-## Viewing and controlling running subagents
+## View and control running subagents
 
-Background agents appear in the compact count below the prompt in the parent chat. Run `/tasks` to open the grouped inspector; background updates do not open `/tasks` automatically. Parallel receipts identify individual siblings. Completion posts one unshaded notice line with an outcome glyph and task title, followed by the first result line. Press `Ctrl+O` to expand the full retained result. Run `/agents` to browse agent definitions, or call `subagent({ action: "list" })` from the model.
+Background agents appear in the compact count below the prompt in the parent chat. Run `/tasks` to open the grouped inspector; background updates don't open `/tasks` automatically. Parallel receipts identify individual siblings. Completion posts one unshaded notice line with an outcome glyph and task title, followed by the first result line. Press `Ctrl+O` to expand the full retained result. Run `/agents` to browse agent definitions, or call `subagent({ action: "list" })` from the model.
 
-To stop a task, select it in `/tasks` and press `x` twice within 3 seconds. A stopped subagent stays resumable. Once termination finishes, the owning chat receives a `quit · awaiting resume` notice line and the parent model receives the quit context, even when the child produced no final response. Repeated stop requests do not duplicate the notice or alter an already-settled result. Closing the parent session suppresses late notifications.
+To stop a task, select it in `/tasks` and press `x` twice within 3 seconds. A stopped subagent stays resumable. After termination finishes, the owning chat receives a `quit · awaiting resume` notice line and the parent model receives the quit context, even when the child produced no final response. Repeated stop requests don't duplicate the notice or alter an already-settled result. Closing the parent session suppresses late notifications.
 
 ### Launch, then wait when needed
 
-Every subagent runs in the background. Keep immediately blocking work local unless specialist focus or context isolation adds value. Continue independent work after launching, and call `action: "wait"` only when the next step depends on the child's result.
+Every subagent runs in the background. Keep immediately blocking work local unless specialist focus or context isolation adds value. Continue independent work after launching, and call `action: "wait"` only when the next step depends on the child's result:
 
 ```typescript
 subagent({ agent: "codebase-analyzer", task: "Trace authentication." })
@@ -131,9 +135,9 @@ subagent({ action: "resume", id: taskId, message: "Focus on the failing test." }
 subagent({ action: "quit", id: taskId })
 ```
 
-`action: "wait"` uses the session's agent wait budget (default 30 seconds) unless `budgetMs` overrides it, and pressing `Esc` ends the wait immediately without stopping the child. Legacy calls that pass `wait` on a launch still run in the background. Custom SDK sessions without background task support wait for the child directly.
+`action: "wait"` uses the session's agent wait budget (default 30 seconds) unless `budgetMs` overrides it, and pressing **Escape** ends the wait immediately without stopping the child. Legacy calls that pass `wait` on a launch still run in the background. Custom SDK sessions without background task support wait for the child directly.
 
-See [background tasks](https://docs.bastani.ai/background-tasks) for shell examples, output retention, keyboard controls, and session lifetimes.
+For shell examples, output retention, keyboard controls, and session lifetimes, see [Background tasks](https://docs.bastani.ai/background-tasks).
 
 ## Recommended orchestration loop
 
@@ -147,41 +151,41 @@ A standard implementation loop runs in five steps:
 
 Packaged `worker` defaults to forked context when a launch omits `context`. Every other built-in runs with fresh context. Pass `context: "fresh"` when you want a fresh `worker` run.
 
-Delegation is strictly one level deep. Child sessions may use `list`, `get`, `status`, and `wait`, while launches and run control (`pause`, `resume`, and `quit`) are refused for every child. Management-restricted children are also refused `create`, `update`, and `delete`. The parent-only `subagent` skill is stripped from every child prompt.
+Delegation is strictly one level deep. Child sessions can use `list`, `get`, `status`, and `wait`, while launches and run control (`pause`, `resume`, and `quit`) are refused for every child. Management-restricted children are also refused `create`, `update`, and `delete`. The parent-only `subagent` skill is stripped from every child prompt.
 
 ## Intercom coordination
 
-Atomic bundles `@bastani/intercom` alongside `@bastani/subagents`. No separate install is needed for parent-child or sibling coordination. See the [Intercom guide](https://docs.bastani.ai/intercom) for full group and messaging rules.
+Atomic bundles `@bastani/intercom` alongside `@bastani/subagents`, so no separate install is needed for parent-child or sibling coordination. For full group and messaging rules, see [Intercom](https://docs.bastani.ai/intercom).
 
 When Intercom is active, subagents receive a private route back to the parent session through `contact_supervisor`:
 
-- `reason: "need_decision"` asks the supervisor for a blocking decision when the child is blocked or faces an unapproved scope or API choice (include a clear `message` explaining the decision).
-- `reason: "interview_request"` sends structured questions to the supervisor and waits for a JSON reply.
-- `reason: "progress_update"` sends a short non-blocking update when a discovery changes the plan.
+- `reason: "need_decision"`: Asks the supervisor for a blocking decision when the child is blocked or faces an unapproved scope or API choice (include a clear `message` explaining the decision).
+- `reason: "interview_request"`: Sends structured questions to the supervisor and waits for a JSON reply.
+- `reason: "progress_update"`: Sends a short non-blocking update when a discovery changes the plan.
 
-Do not ask for clarification when the only conflict is review-only/no-edit versus progress-writing or artifact-writing instructions; no-edit wins. Do not use `contact_supervisor` for routine completion handoffs; return the child's normal final result instead.
+Don't ask for clarification when the only conflict is review-only/no-edit versus progress-writing or artifact-writing instructions; no-edit wins. Don't use `contact_supervisor` for routine completion handoffs; return the child's normal final result instead.
 
 In interactive and standard sessions, blocking `contact_supervisor` requests wait only in the requesting child. The supervisor replies through `intercom({ action: "reply", message: "..." })`, and that same child continues with its original context and run identity while siblings keep working. A parent's `subagent({ action: "wait", id })` yields when a child asks so the parent can respond without cancelling any child or worktree. In custom SDK sessions without background task support, a blocking supervisor request ends the child with a `[TASK_CONTEXT]` handoff.
 
-Children launched in one parallel set (or with the same explicit `group`) also share an Intercom group and coordinate peer-to-peer. Siblings call `intercom({ action: "list" })` and use `send` or `ask` directly to pass file paths, claim files or test suites, reuse reproductions, or challenge findings with evidence. Each sibling still returns its own result. For large parallel runs, organize swarms into named team groups; see [scaling a swarm](https://docs.bastani.ai/subagents#scaling-a-swarm).
+Children launched in one parallel set (or with the same explicit `group`) also share an Intercom group and coordinate peer-to-peer. Siblings call `intercom({ action: "list" })` and use `send` or `ask` directly to pass file paths, claim files or test suites, reuse reproductions, or challenge findings with evidence. Each sibling still returns its own result. For large parallel runs, organize swarms into named team groups; see [Scaling a swarm](https://docs.bastani.ai/subagents#scaling-a-swarm).
 
-Parent-side Atomic can also deliver grouped completion results and needs-attention notices over Intercom. Check connection status with `intercom({ action: "status" })`, or customize bridge behavior under `intercomBridge` in configuration below.
+Parent-side Atomic can also deliver grouped completion results and needs-attention notices over Intercom. Check connection status with `intercom({ action: "status" })`, or customize bridge behavior under [`intercomBridge`](#intercombridge).
 
 ## Non-interactive execution
 
-Every subagent launch starts immediately without opening a preview prompt or waiting for terminal input. Gather needed context and ask the user questions in the parent conversation before launching.
+Every subagent launch starts immediately without opening a preview prompt or waiting for terminal input. Gather needed context and ask questions in the parent conversation before launching.
 
 ## Agents
 
 Agents are Markdown files with YAML frontmatter and a system prompt body. They define the specialist that runs in a child Atomic session.
 
-Discovery precedence, from lowest to highest:
+The following table lists agent discovery precedence from lowest to highest:
 
 | Scope | Path |
 | --- | --- |
-| Built-in | Bundled with `@bastani/atomic` |
-| User | `~/.atomic/agent/agents/**/*.md` |
-| Project | `.atomic/agents/**/*.md` |
+| Built-in | Bundled with `@bastani/atomic`. |
+| User | `~/.atomic/agent/agents/**/*.md`. |
+| Project | `.atomic/agents/**/*.md`. |
 
 Installed Atomic packages can also contribute read-only agents declared under `agents` in `package.json`, registered as `<namespace>.<name>`. Package agents never replace built-in, user, or project agents with the same full name.
 
@@ -189,7 +193,7 @@ Project discovery also checks `.agents/**/*.md` and legacy `.pi/agents/**/*.md` 
 
 ### Built-in overrides
 
-Override selected built-in fields in `~/.atomic/agent/settings.json` (user) or `.atomic/settings.json` (project) without copying the bundled agent file. Legacy `~/.pi/agent/settings.json` (when neither `ATOMIC_CODING_AGENT_DIR` nor `PI_CODING_AGENT_DIR` is set) and `.pi/settings.json` files are also read for compatibility, with `.atomic` taking precedence.
+Override selected built-in fields in `~/.atomic/agent/settings.json` (user) or `.atomic/settings.json` (project) without copying the bundled agent file. Legacy `~/.pi/agent/settings.json` (when neither `ATOMIC_CODING_AGENT_DIR` nor `PI_CODING_AGENT_DIR` is set) and `.pi/settings.json` files are also read for compatibility, with `.atomic` taking precedence. The following example disables project context inheritance for `codebase-analyzer`:
 
 ```json
 {
@@ -209,7 +213,9 @@ Set `disabled: true` on one agent to hide it from discovery and `subagent({ acti
 
 ### Prompt assembly
 
-Custom agents start with a focused system prompt and only the context you opt into. By default they do not inherit Atomic's full base prompt, project instruction files, or discovered skills catalog. Any agent with the `read` tool keeps Atomic's session memory guidance so it can recall prior project sessions through `history://`.
+Custom agents start with a focused system prompt and only the context you opt into. By default they don't inherit Atomic's full base prompt, project instruction files, or discovered skills catalog. Any agent with the `read` tool keeps Atomic's session memory guidance so it can recall prior project sessions through `history://`.
+
+The following frontmatter fields control what a fresh child inherits:
 
 | Field | Effect |
 | --- | --- |
@@ -221,6 +227,8 @@ Custom agents start with a focused system prompt and only the context you opt in
 `inheritProjectContext` and `inheritSkills` shape fresh children. A forked child continues the parent's conversation as the parent sent it, including project context and skills, so its first request reads from the parent's prompt cache while still respecting the child's own tool policy. Packaged `worker` sets `defaultContext: fork`, `inheritProjectContext: true`, and `defaultProgress: true`; other built-ins leave project instruction files out of fresh runs.
 
 ### Agent frontmatter
+
+The following example shows a complete agent file with YAML frontmatter and a system prompt body:
 
 ```yaml
 ---
@@ -246,13 +254,15 @@ Your system prompt goes here.
 
 Frontmatter is parsed with a strict YAML parser. Invalid YAML (such as an unquoted colon-space inside a value, duplicate keys, or tab-indented lists) skips the file with a recorded diagnostic message. List fields (`tools`, `fallbackModels`, `fallbackThinkingLevels`, `skills`/`skill`, `defaultReads`, and `extensions`) accept both comma-separated strings and YAML arrays (`[a, b]` or block lists).
 
+The following table describes each frontmatter field:
+
 | Field | Description |
 | --- | --- |
 | `package` | Optional namespace prefix. A file with `name: api-auditor` and `package: code-analysis` registers as `code-analysis.api-auditor`. |
 | `tools` | Tool allowlist as a comma-separated string or YAML list. `mcp:<server>` and `mcp:<server>/<tool>` entries expose direct tools from Atomic's bundled MCP integration. |
 | `extensions` | Omitted loads normal extensions; empty disables optional extensions; comma-separated paths or a YAML list allowlist specific optional extensions. |
 | `model` | Default model (`provider/id[:effort]` or `auto`). When omitted with no `fallbackModels` and no per-call override, the child inherits the parent session's model and thinking level. |
-| `fallbackModels` | Ordered backup models for retryable provider errors (quota, auth, timeouts, 5xx, content-filter refusals, or incompatible payloads). A concrete pinned model falls back only through these entries. For unpinned and `auto` children, the current user-selected model is appended as the final fallback. Ordinary task failures never trigger fallback. |
+| `fallbackModels` | Ordered backup models for retryable provider errors (quota, auth, timeouts, 5xx, content-filter refusals, or incompatible payloads). A concrete pinned model falls back only through these entries. For unpinned and `auto` children, the user-selected model is appended as the final fallback. Ordinary task failures never trigger fallback. |
 | `thinking` | Deprecated default thinking level used only when a model candidate carries no `:effort` suffix. |
 | `fallbackThinkingLevels` | Deprecated compatibility list aligned positionally with `fallbackModels` for entries without a `:effort` suffix. |
 | `systemPromptMode` | `replace` by default, or `append` to keep Atomic's base prompt. |
@@ -269,7 +279,7 @@ Frontmatter is parsed with a strict YAML parser. Invalid YAML (such as an unquot
 
 When `tools` is omitted, the child receives Atomic's normal built-in tools. When `tools` is present, regular names form a built-in allowlist, `mcp:` entries select direct MCP tools, and `.ts`/`.js` paths load tool extensions without restricting built-in tools by themselves.
 
-Examples:
+For example:
 
 - Omitting `tools` and `extensions` loads normal built-in tools and normal extensions.
 - Setting `tools: mcp:chrome-devtools` keeps normal built-in tools and adds direct tools from the `chrome-devtools` MCP server.
@@ -291,7 +301,7 @@ extensions: /abs/path/to/ext-a.ts, /abs/path/to/ext-b.ts
 
 ## Skills
 
-Skills are `SKILL.md` files injected into a child's system prompt. Children resolve skill names from the same skill catalog as the parent session, including qualified selectors such as `review@project`. Atomic discovers skills from `.atomic/skills/`, `.agents/skills/`, `~/.atomic/agent/skills/`, `~/.agents/skills/`, settings `skills` entries, and installed packages declaring `atomic.skills` or legacy `pi.skills`. Legacy `.pi/skills/` and `~/.pi/agent/skills/` (when neither `ATOMIC_CODING_AGENT_DIR` nor `PI_CODING_AGENT_DIR` is set) are also read for compatibility, with `.atomic` taking precedence. See [skills](https://docs.bastani.ai/skills) for discovery and project-trust rules.
+Skills are `SKILL.md` files injected into a child's system prompt. Children resolve skill names from the same skill catalog as the parent session, including qualified selectors such as `review@project`. Atomic discovers skills from `.atomic/skills/`, `.agents/skills/`, `~/.atomic/agent/skills/`, `~/.agents/skills/`, settings `skills` entries, and installed packages declaring `atomic.skills` or legacy `pi.skills`. Legacy `.pi/skills/` and `~/.pi/agent/skills/` (when neither `ATOMIC_CODING_AGENT_DIR` nor `PI_CODING_AGENT_DIR` is set) are also read for compatibility, with `.atomic` taking precedence. For discovery and project-trust rules, see [Skills](https://docs.bastani.ai/skills).
 
 Override or disable skills per launch:
 
@@ -305,11 +315,15 @@ Injected skills appear inside `<skill name="...">...</skill>` blocks with frontm
 
 ### Bundled skills
 
-This package ships 21 of Atomic's 22 bundled skills (covering research, specs, TDD, browser and desktop automation, terminal control, code quality, visual explanations, and workflow migration; `@bastani/intercom` ships the `intercom` skill). The bundled `subagent` skill stays parent-only and is stripped from every child prompt.
+This package ships 20 of Atomic's 21 bundled skills (covering research, specs, TDD, browser and desktop automation, terminal control, code quality, comment audits, visual explanations, and workflow migration; `@bastani/intercom` ships the `intercom` skill). The bundled `subagent` skill stays parent-only and is stripped from every child prompt.
 
 ## Programmatic tool usage
 
+Use the following examples and parameter tables when invoking the `subagent` tool from scripts or skills.
+
 ### Execution examples
+
+The following calls show single-agent, forked-context, parallel, and temporary-worktree launches:
 
 ```typescript
 // Single agent
@@ -379,41 +393,45 @@ Agent definitions are loaded on demand through management actions:
 
 ### Parameter reference
 
+The following table lists the parameters for the `subagent` tool:
+
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `agent` | string | none | Agent name for single mode or management actions. |
-| `task` | string | none | Task prompt for single mode. |
-| `action` | string | none | `models`, `list`, `get`, `create`, `update`, `delete`, `status`, `wait`, `pause`, `resume`, or `quit`. Removed actions `kill` and `interrupt` are rejected with an error naming `quit`. |
-| `config` | object or JSON string | none | Agent definition for `create` or `update`. |
-| `id` | string | none | Target ID for `wait` (task ID), `status` (run ID or child ID), or `pause`, `resume`, and `quit` (child ID `<runId>:<index>`, task ID, Intercom name, or single-child run ID). `runId` remains a legacy alias. |
-| `budgetMs` | number | session wait budget | Observation budget in milliseconds for `action: "wait"`; not a child execution deadline. |
+| `agent` | string | None | Agent name for single mode or management actions. |
+| `task` | string | None | Task prompt for single mode. |
+| `action` | string | None | `models`, `list`, `get`, `create`, `update`, `delete`, `status`, `wait`, `pause`, `resume`, or `quit`. Removed actions `kill` and `interrupt` fail with an error naming `quit`. |
+| `config` | object or JSON string | None | Agent definition for `create` or `update`. |
+| `id` | string | None | Target ID for `wait` (task ID), `status` (run ID or child ID), or `pause`, `resume`, and `quit` (child ID `<runId>:<index>`, task ID, Intercom name, or single-child run ID). `runId` remains a legacy alias. |
+| `budgetMs` | number | Session wait budget | Observation budget in milliseconds for `action: "wait"`; not a child execution deadline. |
 | `heartbeatMs` | number | `900000` (15 min) | Heartbeat cadence in milliseconds while a child runs (`0` disables, minimum `60000`). |
-| `message` | string | none | Optional prompt steer for `action: "resume"`. |
+| `message` | string | None | Optional prompt steer for `action: "resume"`. |
 | `all` | boolean | `false` | With `pause` or `quit`, target every running child this session launched (`quit` also covers paused children). |
-| `output` | `string \| false` | agent default | Output file path for single mode, or `false` to disable. |
+| `output` | `string \| false` | Agent default | Output file path for single mode, or `false` to disable. |
 | `outputMode` | `"inline" \| "file-only"` | `"inline"` | Return saved output inline or as a short saved-file reference (`file-only` requires `output`). |
-| `reads` | `string[] \| false` | agent default | Files to read before single-agent execution, or `false` to disable. Relative paths resolve against child `cwd`. |
-| `progress` | boolean | agent default | Enable or disable run-scoped `progress.md` tracking under isolated artifact storage without writing into child `cwd`. Suppressed by default on read-only tasks unless `progress: true`. |
-| `skill` | `string \| string[] \| false` | agent default | Override injected skills or disable all with `false`. |
-| `model` | string | agent default | Override model (`provider/id[:effort]` or `"auto"`). |
-| `group` | `string \| boolean` | parent group | Intercom group name, or `true` for a fresh shared UUID group per parallel set. |
-| `tasks` | array | none | Parallel tasks supporting `agent`, `task`, `cwd`, `worktree` (named), `count`, `output`, `outputMode`, `reads`, `progress`, `skill`, `model`, `group`, and `heartbeatMs`. |
-| `concurrency` | number | config or `1000` | Maximum concurrent tasks in parallel mode. |
-| `worktree` | `boolean \| { branch, base?, path? }` | `false` | `true` creates temporary git worktrees for parallel `tasks` (or coalesced bursts; ignored on a standalone single-agent call, so use `worktree: { branch }` for single-agent isolation). `{ branch, base?, path? }` checks out a named worktree; see [named worktrees](#named-worktrees). |
-| `context` | `"fresh" \| "fork"` | agent default or `"fresh"` | `fork` branches from the parent's current leaf. Packaged `worker` defaults to `fork`; every other built-in defaults to `fresh`. |
+| `reads` | `string[] \| false` | Agent default | Files to read before single-agent execution, or `false` to disable. Relative paths resolve against child `cwd`. |
+| `progress` | boolean | Agent default | Enable or disable run-scoped `progress.md` tracking under isolated artifact storage without writing into child `cwd`. Suppressed by default on read-only tasks unless `progress: true`. |
+| `skill` | `string \| string[] \| false` | Agent default | Override injected skills or disable all with `false`. |
+| `model` | string | Agent default | Override model (`provider/id[:effort]` or `"auto"`). |
+| `group` | `string \| boolean` | Parent group | Intercom group name, or `true` for a fresh shared UUID group per parallel set. |
+| `tasks` | array | None | Parallel tasks supporting `agent`, `task`, `cwd`, `worktree` (named), `count`, `output`, `outputMode`, `reads`, `progress`, `skill`, `model`, `group`, and `heartbeatMs`. |
+| `concurrency` | number | Config or `1000` | Maximum concurrent tasks in parallel mode. |
+| `worktree` | `boolean \| { branch, base?, path? }` | `false` | `true` creates temporary Git worktrees for parallel `tasks` (or coalesced bursts; ignored on a standalone single-agent call, so use `worktree: { branch }` for single-agent isolation). `{ branch, base?, path? }` checks out a named worktree; see [Named worktrees](#named-worktrees). |
+| `context` | `"fresh" \| "fork"` | Agent default or `"fresh"` | `fork` branches from the parent's current leaf. Packaged `worker` defaults to `fork`; every other built-in defaults to `fresh`. |
 | `agentScope` | `"user" \| "project" \| "both"` | `"both"` | Agent discovery scope. Project wins on name collisions. |
-| `cwd` | string | runtime cwd | Working directory override. |
-| `maxOutput` | `{ bytes?, lines? }` | 200 KB, 5000 lines | Truncation limits for returned output. |
+| `cwd` | string | Runtime cwd | Working directory override. |
+| `maxOutput` | `{ bytes?, lines? }` | 200 KB, 5,000 lines | Truncation limits for returned output. |
 | `artifacts` | boolean | `true` | Write debug artifacts under artifact storage. |
 | `includeProgress` | boolean | `false` | Include runtime progress telemetry in waited tool results. Independent of file-based `progress`. |
-| `control` | object | config defaults | Attention-tracking thresholds and notification channels for the run. |
-| `sessionDir` | string | parent's store | Store fresh (not forked) child sessions as JSONL files in this directory instead of the parent's session store. |
+| `control` | object | Config defaults | Attention-tracking thresholds and notification channels for the run. |
+| `sessionDir` | string | Deprecated (ignored) | Deprecated and ignored; a subagent's session is always kept in the launching session's session storage. |
 
-`context: "fork"` fails fast if the parent session is not persisted, its leaf is missing, or the branch cannot be created. It never downgrades silently to `fresh`. If any agent in a launch declares `defaultContext: fork` and the call omits `context`, the whole launch uses forked context.
+`context: "fork"` fails fast if the parent session isn't persisted, its leaf is missing, or the branch can't be created. It never downgrades silently to `fresh`. If any agent in a launch declares `defaultContext: fork` and the call omits `context`, the whole launch uses forked context.
 
 With `outputMode: "file-only"`, successful runs return a compact reference such as `Output saved to: /abs/report.md (48.2 KB, 2847 lines). Read this file if needed.` Failed runs and write errors still return inline output for debugging.
 
 ### Status and run control
+
+Use the following actions to inspect, pause, resume, or stop running subagents:
 
 ```typescript
 subagent({ action: "status" })
@@ -517,13 +535,9 @@ Any other `resumeInFlight` value is reported and treated as `"never"`.
 
 Startup timeout budget per child in milliseconds (default `300000`, 5 minutes).
 
-### `defaultSessionDir`
+### `defaultSessionDir` (deprecated)
 
-```json
-{ "defaultSessionDir": "~/.atomic/agent/sessions/subagent/" }
-```
-
-Stores fresh (not forked) child sessions as JSONL files in `params.sessionDir` if set, else `defaultSessionDir`; a `context: "fork"` child's session is always a fork kept in the parent's session store. When neither is set, child sessions are stored in the parent's session store (SQLite by default, a configured database adapter, or memory for `--no-session` parents), or beside the parent's JSONL file when the parent uses JSONL storage.
+`defaultSessionDir` is deprecated and ignored with a warning. A subagent's session is always kept in the launching parent's session storage (SQLite by default, configured shared PostgreSQL session storage, JSONL when the parent uses JSONL, or memory for `--no-session` parents). Remove `defaultSessionDir` from `config.json` and `sessionDir` from launch calls.
 
 ### `intercomBridge`
 
@@ -595,6 +609,14 @@ Migrate deprecated `thinking` frontmatter by folding the effort into the model s
 +model: openai/gpt-5.5:xhigh
 +fallbackModels: anthropic/claude-opus-4-8:xhigh
 ```
+
+## Troubleshooting
+
+- **`context: "fork"` fails immediately:** Forked subagents require a persisted parent session. Remove `--no-session` or pass `context: "fresh"`.
+- **`worktree: true` is ignored or rejected:** Temporary worktrees apply to parallel `tasks` (or coalesced bursts) in a clean Git repository. For a single isolated agent, pass `worktree: { branch: "BRANCH_NAME" }`.
+- **Launch fails with `Unknown model "<model>"`:** Inspect available models with `subagent({ action: "models" })` and pass an exact returned `fullId` (plus a valid `:effort` suffix if needed).
+- **Child fails to start with `SessionStartTimeoutError`:** Check the reported `phase` (`admission`, `setup`, `dispatch`, or `event-loop`) and raise `sessionStartTimeoutMs` in `~/.atomic/agent/extensions/subagent/config.json` if startup work legitimately takes longer than 5 minutes.
+- **Child shows `awaiting resume` after a pause or stop:** Continue it with `subagent({ action: "resume", id: "CHILD_ID" })`, or configure `resumeInFlight` (`"ask"` or `"auto"`) to recover paused and quit children on startup.
 
 ## License
 

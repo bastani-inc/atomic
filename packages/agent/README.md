@@ -17,21 +17,25 @@
 
 ---
 
-`@bastani/atomic-agent-core` provides the stateful agent loop behind Atomic sessions, built on `@bastani/atomic-ai`. It handles tool execution with before and after hooks, event streaming, steering and follow-up message queues, and custom message types.
+`@bastani/atomic-agent-core` provides the stateful agent loop behind Atomic sessions, built on `@bastani/atomic-ai`. Use it when you want to embed a tool-calling agent with before and after hooks, event streaming, steering and follow-up queues, and custom message types outside the Atomic CLI.
 
-[Atomic](https://github.com/bastani-inc/atomic) runs on this package and publishes it with every release at the same version.
+[Atomic](https://github.com/bastani-inc/atomic) runs on this package and publishes it with every release at the same version. It requires Node.js 24.20.0 or later.
 
 ## Install
+
+Install both the agent loop and the model client:
 
 ```bash
 npm install @bastani/atomic-agent-core @bastani/atomic-ai
 ```
 
-Inside an Atomic extension, you can import both packages without installing them because the running Atomic process provides them. See [Libraries](https://docs.bastani.ai/libraries).
+Inside an Atomic extension, you can import both packages without installing them because the running Atomic process provides them. See [Standalone libraries](https://docs.bastani.ai/libraries).
 
 ## Quick start
 
-Export `ANTHROPIC_API_KEY` before running this example:
+Before you run the example, export `ANTHROPIC_API_KEY` in your shell.
+
+The following example creates an agent with a `get_time` tool, streams text deltas to stdout, and asks for the current time in UTC:
 
 ```typescript
 import { Agent, type AgentTool } from "@bastani/atomic-agent-core";
@@ -85,9 +89,11 @@ agent.subscribe((event) => {
 await agent.prompt("What time is it in UTC?");
 ```
 
+When the script runs, the agent calls `get_time` and streams the formatted UTC time to stdout.
+
 ## Documentation
 
-The full guide and API reference are in Atomic's docs: **[@bastani/atomic-agent-core](https://docs.bastani.ai/libraries/agent-core)**.
+For the full guide, hooks, message queues, and API reference, see [@bastani/atomic-agent-core](https://docs.bastani.ai/libraries/agent-core).
 
 ## License
 

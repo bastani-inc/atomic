@@ -1,26 +1,26 @@
 # @bastani/intercom
 
-`@bastani/intercom` is Atomic's bundled extension for direct messaging between Atomic sessions on one machine, or across machines that share storage. Send context, findings, or requests from one session to another, or let agents coordinate directly.
+`@bastani/intercom` is Atomic's bundled extension for direct messaging between live Atomic sessions on one machine, or across machines that share session storage. Use it to coordinate separate terminals, hand off context without copy-pasting, and let parent, child, and peer agents exchange messages directly.
 
-See the [Intercom guide](https://docs.bastani.ai/intercom), [Intercom operations](https://docs.bastani.ai/intercom/operations), and [Intercom reference](https://docs.bastani.ai/intercom/reference) for full details.
+For full usage guides and operational details, see [Intercom](https://docs.bastani.ai/intercom), [Intercom operations](https://docs.bastani.ai/intercom/operations), and [Intercom reference](https://docs.bastani.ai/intercom/reference).
 
 ## Overview
 
-When you run multiple Atomic sessions at the same time, such as one researching and another implementing, Intercom lets you coordinate them without copying text between terminals:
+When you run multiple Atomic sessions at the same time—for example, one researching and another implementing—Intercom connects them through three workflows:
 
 - **User-driven orchestration:** Press `Alt+M` or run `/intercom` to pick a session and send context or instructions.
-- **Agent collaboration:** Agents can list live peers, send notifications, ask questions, and exchange file or code attachments.
-- **Subagent escalation:** Delegated subagents launched with supervisor coordination automatically receive a `contact_supervisor` tool scoped to their parent session. Regular sessions see only the `intercom` tool.
+- **Agent collaboration:** Agents list live peers, send notifications, ask questions, and exchange file or code attachments.
+- **Subagent escalation:** Delegated subagents launched with supervisor coordination receive a `contact_supervisor` tool scoped to their parent session. Regular sessions see only the `intercom` tool.
 
 ## Setup
 
-Atomic bundles `@bastani/intercom` with `@bastani/atomic`. No separate installation is required.
+Atomic bundles `@bastani/intercom` with `@bastani/atomic`, so no separate installation is required.
 
-At startup, the extension registers the `intercom` tool, `/intercom` command, `Alt+M` shortcut, and bundled `intercom` skill (`/skill:intercom`). An interactive session connects to the local broker in the background 3 seconds after startup so other sessions in its group can list and message it right away. Print (`-p`), JSON, RPC, and SDK sessions connect on first use, or when they launch a subagent with Intercom. Interactive sessions also wait for first use when `intercom` is excluded from the session's tools, or when startup join is disabled (`joinAtStartup: false` in config, or `ATOMIC_INTERCOM_JOIN_AT_STARTUP=0` or `false`; legacy alias `PI_INTERCOM_JOIN_AT_STARTUP`). Setting `ATOMIC_INTERCOM_JOIN_AT_STARTUP=1` or `true` forces startup join even when config sets `joinAtStartup` to `false`.
+At startup, the extension registers the `intercom` tool, the `/intercom` command, the `Alt+M` shortcut, and the bundled `intercom` skill (`/skill:intercom`). An interactive session connects to the local broker in the background 3 seconds after startup so other sessions in its group can list and message it immediately. Print (`-p`), JSON, RPC, and SDK sessions connect on first use or when they launch a subagent with Intercom. Interactive sessions also wait for first use when `intercom` is excluded from the session's tools, or when startup join is disabled (`joinAtStartup: false` in config, or `ATOMIC_INTERCOM_JOIN_AT_STARTUP=0` or `false`; legacy alias `PI_INTERCOM_JOIN_AT_STARTUP`). Setting `ATOMIC_INTERCOM_JOIN_AT_STARTUP=1` or `true` forces startup join even when config sets `joinAtStartup` to `false`.
 
 A subagent launched with Intercom connects as soon as its session starts so sessions in its group can list and message it immediately. Its group matches the launching session's group unless the launch specifies `group`.
 
-You can add this snippet to your project's `AGENTS.md` to guide when agents should coordinate across sessions:
+To guide when agents should coordinate across sessions, add the following snippet to your project's `AGENTS.md`:
 
 ```xml
 <intercom>
@@ -32,23 +32,26 @@ Principle: use `send` for notifications and `ask` when you need an answer. `ask`
 </intercom>
 ```
 
-The session list, `Alt+M` picker, and group counts include connected agent sessions only. An agent executing a tool or waiting for user input stays visible and messageable.
+The session list, `Alt+M` picker, and group counts include connected agent sessions only. An agent running a tool or waiting for user input stays visible and messageable.
 
-Unnamed sessions keep a runtime alias such as `subagent-chat-1a2b3c4d-1111-4222-8333-123456789abc` for name lookup. Session listings omit that generated alias and lead with the copyable full session ID while keeping user-chosen names as metadata.
+Unnamed sessions receive a runtime alias for name lookup. Session listings omit that generated alias and lead with the copyable full session ID while keeping user-chosen names as metadata.
 
 ## Quick start
 
-### From the keyboard
+Send messages from the keyboard or let the agent call the `intercom` tool.
 
-Press `Alt+M` or run `/intercom` to open the session list overlay:
+### Send from the keyboard
 
-1. Select a target session with the up and down arrow keys.
-2. Write your message in the compose overlay.
-3. Press `Enter` to send, or `Escape` to cancel.
+To send a message from the terminal UI:
 
-### From the agent
+1. Press `Alt+M` or run `/intercom` to open the session list overlay.
+2. Select a target session with the Up and Down arrow keys.
+3. Enter your message in the compose overlay.
+4. Press **Enter** to send, or press **Escape** to cancel.
 
-Agents list sessions, manage groups, and exchange messages through the `intercom` tool. The bundled `/skill:intercom` skill contains reusable coordination patterns.
+### Send from the agent
+
+Agents list sessions, manage groups, and exchange messages with the `intercom` tool. The bundled `/skill:intercom` skill includes reusable coordination patterns. The following examples show common tool calls:
 
 ```typescript
 // List active sessions in your groups
@@ -67,10 +70,10 @@ intercom({ action: "leave", group: "api-review" })
 intercom({ action: "send", to: "research", message: "Check whether UserService.validate() handles null." })
 
 // Broadcast to matching sessions in your groups, or to subagents you launched
-intercom({ action: "send", to: "subagent-worker-*", message: "Scope changed; skip the migration.", broadcast: true })
+intercom({ action: "send", to: "review-*", message: "Scope changed; skip the migration.", broadcast: true })
 intercom({ action: "send", to: "subagents:*", message: "Wrap up and report what you have." })
 
-// Ask by exact full session ID or name; replies come back inline if quick or later as a message
+// Ask by exact full session ID or name; replies return inline if quick or later as a message
 intercom({ action: "ask", to: "6332faab-1111-4222-8333-123456789abc", message: "Which validation path should I use?" })
 
 // Ask without waiting, or wait up to a custom budget
@@ -87,7 +90,7 @@ intercom({ action: "status" })
 // Send with attachments (file, snippet, or context)
 intercom({
 	action: "send",
-	to: "worker",
+	to: "implementer",
 	message: "Here is the fix:",
 	attachments: [
 		{
@@ -100,7 +103,7 @@ intercom({
 })
 ```
 
-### Receiving messages
+### Receive messages
 
 Incoming messages appear inline in chat with the sender's details and a reply hint:
 
@@ -113,11 +116,11 @@ Found the issue. UserService.validate() does not check for null input.
 See auth.ts:142-156.
 ```
 
-The reply hint is enabled by default and points to `intercom({ action: "reply", ... })` so recipients do not have to reconstruct raw sender or message IDs. Idle recipients start a new turn immediately. How a busy recipient handles an incoming message depends on `delivery` (default `"steer"`, which arrives after current tool calls finish without cancelling work). Attachment contents are included in the agent-visible body, and messages are saved in Atomic session history.
+The reply hint is enabled by default and points to `intercom({ action: "reply", ... })` so recipients don't have to reconstruct raw sender or message IDs. Idle recipients start a new turn immediately. How a busy recipient handles an incoming message depends on `delivery` (default `"steer"`, which arrives after current tool calls finish without cancelling work). Attachment contents appear in the agent-visible body, and messages save in Atomic session history.
 
 Recipients save each message to their session before the sender receives `delivered`. If a recipient closes or crashes before showing a saved message, reopening that session recovers the message in arrival order.
 
-For `send` and `ask`, the `delivery` parameter controls how a busy recipient handles the message:
+For `send` and `ask`, the following `delivery` values control how a busy recipient handles the message:
 
 | `delivery` | Behavior for a busy recipient | Use when |
 | --- | --- | --- |
@@ -129,13 +132,13 @@ A single-target `send` or `ask` to a subagent that completed or failed queues th
 
 For delegated children, queued messages and completion notices stay ordered per child, and each child's completion notice is delivered once.
 
-## Planner-worker coordination
+## Planner-implementer coordination
 
 A common setup splits a task across two terminals running `atomic`, one holding the plan and the other doing the implementation. Name each session so they can address each other:
 
 ```text
 # Terminal 1                    # Terminal 2
-/name planner                   /name worker
+/name planner                   /name implementer
 ```
 
 Confirm both sessions appear in `intercom({ action: "list" })`, then coordinate:
@@ -144,11 +147,11 @@ Confirm both sessions appear in `intercom({ action: "list" })`, then coordinate:
 // Planner delegates with send
 intercom({
 	action: "send",
-	to: "worker",
+	to: "implementer",
 	message: "Task-3: Add retry logic to src/api/client.ts and src/api/types.ts. Ask if anything is unclear.",
 })
 
-// Worker asks for clarification and keeps working if the answer is not immediate
+// Implementer asks for clarification and keeps working if the answer isn't immediate
 intercom({
 	action: "ask",
 	to: "planner",
@@ -158,13 +161,15 @@ intercom({
 
 If the planner replies within the wait budget, the reply returns inline as the tool result. Otherwise the ask stays pending with no expiry, and the answer arrives later as a message starting `"Reply to your ask <id> from planner"`.
 
-To coordinate two chat sessions privately without changing startup settings, have both call `intercom({ action: "join", group: "api-review" })`. Joining adds a membership without changing the session ID or removing existing memberships. Joined memberships survive broker reconnects and Atomic restarts; groups you leave are not rejoined. Sending to a session that is live only in another group fails with `<name> is live in group <group>; join it to send`.
+To coordinate two chat sessions privately without changing startup settings, have both call `intercom({ action: "join", group: "api-review" })`. Joining adds a membership without changing the session ID or removing existing memberships. Joined memberships survive broker reconnects and Atomic restarts; groups you leave aren't rejoined. Sending to a session that is live only in another group fails with `<name> is live in group <group>; join it to send`.
 
 ### Communication patterns
 
+The following table matches common coordination patterns to the right Intercom action:
+
 | Pattern | Action | Reason |
 | --- | --- | --- |
-| Task delegation | `send` | Fire-and-forget; the sender does not need an answer to continue. |
+| Task delegation | `send` | Fire-and-forget; the sender doesn't need an answer to continue. |
 | Clarification request | `ask` | The sender needs an answer and keeps working while waiting. |
 | Discovery escalation | `ask` | The sender needs approval before changing course. |
 | Peer handoff | `send` | A sibling subagent passes file paths, evidence, or a reproduction directly to another sibling. |
@@ -173,17 +178,19 @@ To coordinate two chat sessions privately without changing startup settings, hav
 
 ### `send`, `ask`, and `reply`
 
-`send` delivers a message and returns once the recipient saves it. Sends run immediately by default. Set `"confirmSend": true` in config to require an interactive approval dialog before non-reply sends; replies carrying `replyTo` always skip confirmation.
+`send` delivers a message and returns after the recipient saves it. Sends run immediately by default. Set `"confirmSend": true` in config to require an interactive approval dialog before non-reply sends; replies carrying `replyTo` always skip confirmation.
 
-`ask` delivers a question to one exact target and returns once delivered, including `askId`, `delivered`, and the recipient's state (`idle` or `busy`, plus `currentAction` when known). The `wait` object matches bash's `wait` parameter; Intercom has no `action: "wait"`, and an `ask` that passes a top-level `budgetMs` or `timeout` is rejected. Omitting `wait` waits up to the automatic yield (default 10 seconds), `{ kind: "foreground", budgetMs }` waits up to that budget, and `{ kind: "background" }` returns at delivery. If a reply arrives within the wait, `ask` returns it inline. Otherwise the ask stays pending with no expiry until the reply arrives as a message, or until a refusal or recipient exit arrives as a failed-ask message.
+`ask` delivers a question to one exact target and returns at delivery, including `askId`, `delivered`, and the recipient's state (`idle` or `busy`, plus `currentAction` when known). The `wait` object matches bash's `wait` parameter; Intercom has no `action: "wait"`, and an `ask` that passes a top-level `budgetMs` or `timeout` is rejected. Omitting `wait` waits up to the automatic yield (default 10 seconds), `{ kind: "foreground", budgetMs }` waits up to that budget, and `{ kind: "background" }` returns at delivery. If a reply arrives within the wait, `ask` returns it inline. Otherwise the ask stays pending with no expiry until the reply arrives as a message, or until a refusal or recipient exit arrives as a failed-ask message.
 
 `reply` answers an inbound ask. In the turn triggered by an incoming message, `intercom({ action: "reply", message: "..." })` targets that sender and thread automatically. Outside that turn, omitting selectors falls back to the single unresolved inbound ask. When several asks are pending, call `intercom({ action: "pending" })` and pass `to` or the exact `replyTo` message ID (or unique 8-hex UUID prefix). Explicit selectors never silently fall back to another thread.
 
 ## Subagent escalation with `contact_supervisor`
 
-When a [subagent](https://docs.bastani.ai/subagents) is launched with supervisor coordination, it receives the `contact_supervisor` tool alongside `intercom`. Regular sessions never see `contact_supervisor`.
+When you launch a [subagent](https://docs.bastani.ai/subagents) with supervisor coordination, it receives the `contact_supervisor` tool alongside `intercom`. Regular sessions never see `contact_supervisor`.
 
-In interactive and standard sessions, blocking `contact_supervisor` requests wait inside the requesting child and continue that same child once the supervisor replies. Active and queued siblings keep running with their original identities and worktrees. In custom SDK sessions without background task support, a blocking request ends the child with a `[TASK_CONTEXT]` handoff.
+In interactive and standard sessions, blocking `contact_supervisor` requests wait inside the requesting child and continue that same child after the supervisor replies. Active and queued siblings keep running with their original identities and worktrees. In custom SDK sessions without background task support, a blocking request ends the child with a `[TASK_CONTEXT]` handoff.
+
+The following table describes each `reason` value:
 
 | Reason | Behavior | Use when |
 | --- | --- | --- |
@@ -191,9 +198,11 @@ In interactive and standard sessions, blocking `contact_supervisor` requests wai
 | `interview_request` | Waits for structured JSON answers in the same child (or returns a `[TASK_CONTEXT]` handoff in custom SDK sessions without background task support). | The child needs multiple machine-readable answers in one exchange. |
 | `progress_update` | Sends a non-blocking update and returns at delivery. | A discovery changes the plan or merits an explicit update. |
 
-Do not use `contact_supervisor` for routine completion handoffs. Return the child's normal final result instead.
+Don't use `contact_supervisor` for routine completion handoffs; return the child's normal final result instead.
 
 Cross-group supervisor delivery is restricted strictly to the parent-child pair. Ordinary `send` calls stay group-isolated, and replies cross back only when `replyTo` matches a recorded supervisor message in the reverse direction.
+
+The following examples show each `contact_supervisor` reason:
 
 ```typescript
 // Blocked subagent asks for a decision
@@ -206,7 +215,7 @@ contact_supervisor({
 // Structured supervisor interview
 contact_supervisor({
 	reason: "interview_request",
-	message: "Please answer these questions before I continue the migration.",
+	message: "Answer these questions before I continue the migration.",
 	interview: {
 		title: "API migration choices",
 		questions: [
@@ -239,7 +248,7 @@ Child intercom target: subagent-worker-78f659a3-1
 Which API should I use?
 ```
 
-The supervisor answers with `intercom({ action: "reply", message: "..." })`. For `interview_request`, questions use `{ id, type, question, options?, context? }` where `type` is `single`, `multi`, `text`, `image`, or `info` (`info` questions need no response). The supervisor replies with plain JSON or a fenced `json` block matching this shape:
+The supervisor answers with `intercom({ action: "reply", message: "..." })`. For `interview_request`, questions use `{ id, type, question, options?, context? }` where `type` is `single`, `multi`, `text`, `image`, or `info` (`info` questions need no response). The supervisor replies with plain JSON or a fenced `json` block matching the following shape:
 
 ```json
 {
@@ -254,12 +263,16 @@ When the reply matches valid question IDs and options, the child tool result inc
 
 ## Tool reference
 
+Use the following parameter and action references when scripting or authoring skills.
+
 ### `intercom`
+
+The following table lists the parameters for the `intercom` tool:
 
 | Parameter | Type | Description |
 | --- | --- | --- |
 | `action` | string | `"list"`, `"groups"`, `"join"`, `"leave"`, `"send"`, `"ask"`, `"reply"`, `"pending"`, `"cancel"`, or `"status"`. |
-| `to` | string | Live session name, exact full session ID, or unique 8-hex UUID prefix. `send` also accepts a session-name glob (`subagent-worker-*`, `*`) or `subagents:*` / `subagents:<runId>/*`. `ask` requires one exact target. |
+| `to` | string | Live session name, exact full session ID, or unique 8-hex UUID prefix. `send` also accepts a session-name glob (`review-*`, `*`) or `subagents:*` / `subagents:<runId>/*`. `ask` requires one exact target. |
 | `message` | string | Message body for `send`, `ask`, or `reply`. |
 | `broadcast` | boolean | Required with `send` when a session-name glob matches more than one session. `subagents:` targets broadcast without it. |
 | `attachments` | array | Optional `file`, `snippet`, or `context` attachments (`{ type, name, content, language? }`). |
@@ -271,7 +284,7 @@ When the reply matches valid question IDs and options, the child tool result inc
 
 ### `contact_supervisor`
 
-Registered only in subagent sessions launched with supervisor coordination.
+Registered only in subagent sessions launched with supervisor coordination. The following table lists its parameters:
 
 | Parameter | Type | Description |
 | --- | --- | --- |
@@ -281,24 +294,28 @@ Registered only in subagent sessions launched with supervisor coordination.
 
 ### Actions
 
-- **`list`** returns the current session and every active session sharing at least one membership. Pass `group` for a read-only view of one group.
-- **`groups`** lists every group represented by a connected session with connected counts and membership markers.
-- **`join`** adds a trimmed named membership and creates that group if empty. `default` is shared; `true` and `auto` are reserved for subagent auto-groups.
-- **`leave`** removes the specified `group`, or resets memberships to your resolved home group when `group` is omitted. Leaving your last remaining group also returns you to your resolved home group (such as `project:<owner>/<repo>` under multi-node routing, or `default` otherwise).
-- **`send`** delivers a message to one target or every live match of a pattern within your groups. A session-name glob matching multiple sessions requires `broadcast: true`; without it, nothing is sent and the error lists all matches.
-- **`ask`** sends a question to one exact target, waits according to `wait`, and keeps the ask open until answered or cancelled. Up to `maxPendingAsks` (default 6) calls may wait concurrently; further asks still deliver and receive replies as messages.
-- **`reply`** answers the active incoming message or single pending inbound ask, or an explicit `to` / `replyTo` thread.
-- **`pending`** lists unresolved inbound asks and your own outbound asks still waiting for replies.
-- **`cancel`** cancels one of your outbound asks by `askId` (any later reply appears once, marked late), or closes an inbound ask sent to you by `replyTo` without notifying its sender.
-- **`status`** reports connection status, session ID, memberships, visible session count, and the `Multi-node routing:` state (including live peer brokers in shared storage).
+The `intercom` tool supports the following actions:
+
+- **`list`:** Returns the current session and every active session sharing at least one membership. Pass `group` for a read-only view of one group.
+- **`groups`:** Lists every group represented by a connected session with connected counts and membership markers.
+- **`join`:** Adds a trimmed named membership and creates that group if empty. `default` is shared; `true` and `auto` are reserved for subagent auto-groups.
+- **`leave`:** Removes the specified `group`, or resets memberships to your resolved home group when `group` is omitted. Leaving your last remaining group also returns you to your resolved home group (such as `project:<owner>/<repo>` under multi-node routing, or `default` otherwise).
+- **`send`:** Delivers a message to one target or every live match of a pattern within your groups. A session-name glob matching multiple sessions requires `broadcast: true`; without it, nothing is sent and the error lists all matches.
+- **`ask`:** Sends a question to one exact target, waits according to `wait`, and keeps the ask open until answered or cancelled. Up to `maxPendingAsks` (default `6`) calls can wait concurrently; further asks still deliver and receive replies as messages.
+- **`reply`:** Answers the active incoming message or single pending inbound ask, or an explicit `to` / `replyTo` thread.
+- **`pending`:** Lists unresolved inbound asks and your own outbound asks still waiting for replies.
+- **`cancel`:** Cancels one of your outbound asks by `askId` (any later reply appears once, marked late), or closes an inbound ask sent to you by `replyTo` without notifying its sender.
+- **`status`:** Reports connection status, session ID, memberships, visible session count, and the `Multi-node routing:` state (including live peer brokers in shared storage).
 
 Target lookup accepts an exact full Intercom session ID, an exact case-insensitive session name, a unique 8-hex UUID prefix, or a connected session's Atomic session ID when unambiguous.
 
-A session outside your groups whose message reached you (such as through a supervisor exchange) can be answered directly without joining a group, up to 3 messages within 30 minutes of its latest message. Pattern sends never use this return path.
+A session outside your groups whose message reached you (such as through a supervisor exchange) can be answered directly without joining a group, up to three messages within 30 minutes of its latest message. Pattern sends never use this return path.
 
 Only one blocking `contact_supervisor` request can wait at a time per child. One supervisor wait can coexist with peer asks, while a second concurrent supervisor wait fails with `Already waiting for a supervisor reply`.
 
 ### CLI broker commands
+
+Use the following commands to inspect, restart, or upgrade the local Intercom broker:
 
 ```bash
 atomic intercom status     # Inspect the running broker, storage alignment, and protocol version
@@ -308,16 +325,20 @@ atomic intercom upgrade    # Replace an older broker when safe
 
 ## Keyboard shortcuts
 
+The following shortcuts apply in the Intercom overlay:
+
 | Key | Action |
 | --- | --- |
-| `Alt+M` | Open the session list overlay |
-| `Up` / `Down` | Move through the session list |
-| `Enter` | Select a session or send a message |
-| `Escape` | Cancel or close the overlay |
+| `Alt+M` | Open the session list overlay. |
+| `Up` / `Down` | Move through the session list. |
+| `Enter` | Select a session or send a message. |
+| `Escape` | Cancel or close the overlay. |
 
 ## Configuration
 
 Create `~/.atomic/agent/intercom/config.json`. When that file is absent and neither `ATOMIC_CODING_AGENT_DIR` nor `PI_CODING_AGENT_DIR` is set, Atomic also checks legacy `~/.pi/agent/intercom/config.json`.
+
+The following example sets common Intercom preferences:
 
 ```json
 {
@@ -330,21 +351,23 @@ Create `~/.atomic/agent/intercom/config.json`. When that file is absent and neit
 }
 ```
 
+The following table lists every configuration option:
+
 | Setting | Default | Description |
 | --- | --- | --- |
 | `confirmSend` | `false` | Prompt for interactive confirmation before non-reply sends. |
-| `group` | none | Optional default home group. `ATOMIC_INTERCOM_GROUP` (or legacy `PI_INTERCOM_GROUP`) overrides it. |
+| `group` | None | Optional default home group. `ATOMIC_INTERCOM_GROUP` (or legacy `PI_INTERCOM_GROUP`) overrides it. |
 | `joinAtStartup` | `true` | Connect interactive sessions in the background 3 seconds after startup. `ATOMIC_INTERCOM_JOIN_AT_STARTUP=0` or `false` disables startup join; `1` or `true` forces it on (legacy `PI_INTERCOM_JOIN_AT_STARTUP`). |
 | `maxPendingAsks` | `6` | Maximum concurrent waiting asks per session (minimum `1`). |
 | `replyHint` | `true` | Include the `intercom({ action: "reply", ... })` hint in incoming messages. |
-| `status` | none | Optional status suffix appended after automatic lifecycle states (`idle`, `thinking`, `tool:<name>`). |
-| `brokerStartupTimeoutMs` | `30000` | Maximum milliseconds a session waits for a newly spawned broker to answer on its socket (from `1000` to `2147483647`), and for a broker to report its routing state (at least 5 seconds) and accept the session's registration (at least 10 seconds). Raise this if slow source-checkout starts time out; a higher value also makes a broker that accepts connections but never answers hold up a connection for longer before it fails. |
+| `status` | None | Optional status suffix appended after automatic lifecycle states (`idle`, `thinking`, `tool:<name>`). |
+| `brokerStartupTimeoutMs` | `30000` | Maximum milliseconds a session waits for a newly spawned broker to answer on its socket (from `1000` to `2147483647`), and for a broker to report its routing state (at least 5 seconds) and accept the session's registration (at least 10 seconds). Raise this if slow source-checkout starts time out; a higher value also makes an unresponsive broker hold up a connection longer before failing. |
 | `brokerCommand` | `"npx"` | Advanced override for the broker spawn command. By default Atomic spawns the broker with its own runtime without invoking `npx` or `tsx` from `PATH`. |
 | `brokerArgs` | `["--no-install", "tsx"]` | Arguments passed to a custom `brokerCommand` before the broker script path. |
 
 ### Custom broker runtime
 
-To launch the broker explicitly with a custom runtime such as Bun from `PATH`, override `brokerCommand` and `brokerArgs`:
+To launch the broker explicitly with a custom runtime such as Bun from `PATH`, set `brokerCommand` and `brokerArgs`:
 
 ```json
 {
@@ -354,6 +377,8 @@ To launch the broker explicitly with a custom runtime such as Bun from `PATH`, o
 ```
 
 ## How it works
+
+The Intercom broker is a standalone process that manages session registration and message routing over a local Unix domain socket (macOS and Linux) or named pipe (Windows).
 
 ```mermaid
 graph TB
@@ -379,35 +404,40 @@ graph TB
     B2 <-->|Local Socket/Pipe| B3
 ```
 
-The broker is a standalone process that manages session registration and message routing over length-prefixed JSON frames on a Unix domain socket (macOS and Linux) or named pipe (Windows). When [shared storage](https://docs.bastani.ai/storage) is configured through [`@bastani/atomic-storage-postgres`](https://docs.bastani.ai/libraries/storage-postgres), brokers also enable multi-node routing so sessions on different machines can list and message each other, and ungrouped sessions default to their repository's `project:<owner>/<repo>` group instead of `default`.
+When [shared session storage](https://docs.bastani.ai/storage) is configured through [`@bastani/atomic-storage-postgres`](https://docs.bastani.ai/libraries/storage-postgres), brokers also enable multi-node routing so sessions on different machines can list and message each other, and ungrouped sessions default to their repository's `project:<owner>/<repo>` group instead of `default`.
 
 ### Broker lifecycle and recovery
 
-- **Auto-spawn and idle exit:** The broker starts automatically when needed and exits after 5 seconds with no registered sessions. A spawn lock prevents duplicate brokers when multiple sessions connect concurrently.
+The broker manages its own startup, reconnection, and delivery guarantees:
+
+- **Auto-spawn and idle exit:** The broker starts automatically when needed and exits after 5 seconds with no registered sessions.
 - **Reconnects:** Clients reconnect automatically with bounded backoff (1s, 2s, 5s, 10s, then 30s) if the broker restarts or retires.
-- **Watchdog:** A broker-owned watchdog probes its local request path independently and exits after roughly one minute without a valid response so clients spawn a healthy replacement.
-- **Internal delivery retries:** Each `send`, `ask`, or `reply` call retries recoverable disconnects internally up to 3 times (after 1, 2, and 5 seconds) with the same operation identity within an 11-minute deadline. If recovery cannot confirm the outcome, the tool returns an error with `outcome: "unknown"` so callers check with the recipient instead of duplicating automatically.
-- **Durable delivery deduplication:** Accepted operations are recorded for 12 minutes in `delivered-messages.sqlite` as keyed SHA-256 HMAC digests paired with `delivered-messages.key` (never plaintext bodies or attachments). On POSIX, the Intercom directory is `0700` and database and key files are `0600`. Storage is capped at 1,000 client identity slots, 10,000 live records, and 64 MiB; once a cap is reached, new requests return an error instead of evicting existing delivery records.
+- **Internal delivery retries:** Each `send`, `ask`, or `reply` call retries recoverable disconnects internally up to three times (after 1, 2, and 5 seconds) with the same operation identity within an 11-minute deadline. If recovery can't confirm the outcome, the tool returns an error with `outcome: "unknown"` so callers check with the recipient instead of duplicating automatically.
+- **Delivery deduplication:** Accepted operations are recorded for 12 minutes in `delivered-messages.sqlite` as keyed SHA-256 HMAC digests (never plaintext bodies or attachments). On POSIX systems, the Intercom directory uses mode `0700` and database and key files use mode `0600`.
 - **Session teardown safety:** Async startup, reconnect, overlay, and relay tasks stop safely if the session shuts down or reloads before they finish.
 
 ### Runtime files
 
-Runtime files live in `~/.atomic/agent/intercom/`. Setting [`ATOMIC_CODING_AGENT_DIR`](https://docs.bastani.ai/environment-variables) (or legacy `PI_CODING_AGENT_DIR` when unset) relocates this directory.
+Intercom stores runtime files in `~/.atomic/agent/intercom/`. Setting [`ATOMIC_CODING_AGENT_DIR`](https://docs.bastani.ai/environment-variables) (or legacy `PI_CODING_AGENT_DIR` when unset) relocates this directory. The main files for inspection and troubleshooting are:
 
-- `broker.sock` holds the Unix domain socket on macOS and Linux (Windows uses a named pipe). If the path exceeds the platform Unix socket limit (107 bytes on Linux, 103 bytes on macOS), the broker creates an owner-only `atomic-intercom-<uid>/<digest>.sock` socket under `$XDG_RUNTIME_DIR` or the system temp directory and records its path in `broker.sock.path`.
-- `broker.pid`, `broker.starting`, `broker.spawn.lock`, and `broker.sock.replace.lock` coordinate broker startup and lock ownership.
-- `broker.log` (capped at 8 KiB), `broker.log.previous`, and `broker-watchdog.log` store diagnostic logs.
-- `delivered-messages.sqlite` and `delivered-messages.key` store delivery deduplication digests and their owner-only HMAC key.
-- `away-asks.sqlite` stores open asks and replies held for away sessions (retained up to about 7 days).
-- `ended-child-queue.sqlite` stores queued messages waiting to reach finished and paused subagents across broker restarts.
-- `config.json` stores user configuration.
+- `config.json`: User configuration.
+- `broker.sock`: Unix domain socket on macOS and Linux (Windows uses a named pipe). If the path exceeds the platform socket length limit, the broker creates an owner-only socket under `$XDG_RUNTIME_DIR` or the system temp directory and records its path in `broker.sock.path`.
+- `broker.log`, `broker.log.previous`, and `broker-watchdog.log`: Diagnostic logs.
+- `delivered-messages.sqlite`, `away-asks.sqlite`, and `ended-child-queue.sqlite`: Local deduplication, held away-ask, and ended-subagent queue stores.
+
+## Troubleshooting
+
+- **Target session is in another group:** If `send` fails with `<name> is live in group <group>; join it to send`, run `intercom({ action: "join", group: "GROUP_NAME" })` before sending again.
+- **Broker won't start or sessions can't see each other:** Run `atomic intercom status` to inspect broker health and storage alignment, or run `atomic intercom restart` to recycle the broker.
+- **Slow source-checkout startup times out:** Raise `brokerStartupTimeoutMs` in `~/.atomic/agent/intercom/config.json`.
+- **Disconnect returned `outcome: "unknown"`:** Check with the recipient before resending so you don't deliver a duplicate message.
 
 ## Limitations
 
-- **Local IPC by default:** Without [shared storage](https://docs.bastani.ai/storage), Intercom connects sessions on the same machine only. Cross-machine messaging requires configuring a shared storage adapter ([`@bastani/atomic-storage-postgres`](https://docs.bastani.ai/libraries/storage-postgres)).
-- **No separate transcript file:** Messages are stored in Atomic session history rather than a dedicated Intercom inbox file.
+- **Local IPC by default:** Without [shared session storage](https://docs.bastani.ai/storage), Intercom connects sessions on the same machine only. Cross-machine messaging requires configuring a shared PostgreSQL session-storage adapter ([`@bastani/atomic-storage-postgres`](https://docs.bastani.ai/libraries/storage-postgres)).
+- **No separate transcript file:** Messages save in Atomic session history rather than a dedicated Intercom inbox file.
 - **No attachments UI:** The `intercom` tool supports `file`, `snippet`, and `context` attachments, while the `Alt+M` compose overlay sends plain text only.
-- **Connected sessions only:** `intercom list` shows sessions currently registered with the broker, not disconnected or offline Atomic processes.
+- **Connected sessions only:** `intercom({ action: "list" })` shows sessions registered with the broker, not disconnected or offline Atomic processes.
 
 ## License
 

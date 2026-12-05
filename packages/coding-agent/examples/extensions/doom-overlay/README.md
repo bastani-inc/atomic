@@ -1,45 +1,58 @@
-# DOOM Overlay Demo
+# DOOM overlay demo
 
-Play DOOM as an overlay in pi. Demonstrates that the overlay system can handle real-time game rendering at 35 FPS.
+Play DOOM inside an Atomic TUI overlay. This example shows that Atomic's overlay system handles real-time rendering at 35 FPS with Kitty key-release events.
 
-## Usage
+## Before you begin
 
-```bash
-atomic --extension ./examples/extensions/doom-overlay
-```
+- An interactive terminal with 24-bit color support.
+- Internet access on first run to download the shareware WAD file (~4 MB), or a local `.wad` path to pass to `/doom-overlay`.
 
-Then run:
-```
-/doom-overlay
-```
+## Run the demo
 
-The shareware WAD file (~4MB) is auto-downloaded on first run.
+1. Start Atomic with the extension loaded:
+
+   ```bash
+   atomic --extension ./examples/extensions/doom-overlay
+   ```
+
+2. In the Atomic editor, launch the overlay (optionally passing a local `.wad` path):
+
+   ```text
+   /doom-overlay
+   ```
+
+   On first run without an argument, the extension downloads the shareware WAD file (~4 MB) automatically and opens the overlay.
 
 ## Controls
 
+The following table lists the in-game controls:
+
 | Action | Keys |
-|--------|------|
-| Move | WASD or Arrow Keys |
-| Run | Shift + WASD |
-| Fire | F or Ctrl |
-| Use/Open | Space |
-| Weapons | 1-7 |
-| Map | Tab |
-| Menu | Escape |
-| Pause/Quit | Q |
+| --- | --- |
+| Move | `WASD` or arrow keys |
+| Run | `Shift` + `WASD` |
+| Fire | `F` or `Ctrl` (except `Ctrl+C`) |
+| Use / open | `Space` |
+| Weapons | `1`–`7` (keys `0`–`9` are mapped) |
+| Map | `Tab` |
+| Menu | `Escape` |
+| Pause / exit | `Q` |
 
-## How It Works
+## How it works
 
-DOOM runs as WebAssembly compiled from [doomgeneric](https://github.com/ozkl/doomgeneric). Each frame is rendered using half-block characters (▀) with 24-bit color, where the top pixel is the foreground color and the bottom pixel is the background color.
+DOOM runs as WebAssembly compiled from [doomgeneric](https://github.com/ozkl/doomgeneric). Each frame renders with half-block characters (`▀`) and 24-bit ANSI colors—the top pixel uses the foreground color and the bottom pixel uses the background color.
 
-The overlay uses:
-- `width: "90%"` - 90% of terminal width
-- `maxHeight: "80%"` - Maximum 80% of terminal height
-- `anchor: "center"` - Centered in terminal
+The overlay opens with the following layout options:
 
-Height is calculated from width to maintain DOOM's 3.2:1 aspect ratio (accounting for half-block rendering).
+- `width: "75%"`: 75% of terminal width.
+- `maxHeight: "95%"`: Up to 95% of terminal height.
+- `anchor: "center"` with `margin: { top: 1 }`: Centered in the terminal.
+
+Height derives from width to maintain DOOM's aspect ratio for half-block cells.
 
 ## Credits
+
+This example builds on the following projects:
 
 - [id Software](https://github.com/id-Software/DOOM) for the original DOOM
 - [doomgeneric](https://github.com/ozkl/doomgeneric) for the portable DOOM implementation
