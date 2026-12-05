@@ -1,6 +1,4 @@
-import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeEach } from "vitest";
-import { setWorktreeSnapshotExcludedRootsForTest } from "../../packages/coding-agent/src/core/worktree-snapshot/excluded-roots.js";
 import { installRealHomeOwnersIndexGuard, realHomeOwnersIndexDirectories } from "./real-home-owners-index-guard.js";
 import { installRealHomeSettingsGuard, realHomeSettingsFiles } from "./real-home-settings-guard.js";
 import {
@@ -10,22 +8,6 @@ import {
 } from "./real-home-storage-guard.js";
 import { installMiddayTimezoneIsolation } from "./system-prompt-date-isolation.js";
 import { installTemporaryAgentDirDefault } from "./temporary-agent-dir.js";
-
-/**
- * Every vitest project loads this file, so no test captures, verifies or restores a worktree snapshot of the checkout
- * the suites run from (#4414). Snapshot Git treats the checkout as outside any repository, which is what a test sees
- * in a temporary directory: a workflow or session that runs with its cwd in the checkout records nothing, and a resume
- * never tries to fetch the checkout's commit from a remote. Snapshot tests use repositories under the temporary
- * directory, which this leaves alone.
- *
- * The excluded-roots module imports nothing, so loading it here evaluates none of the modules a test may mock.
- */
-const checkout = fileURLToPath(new URL("../..", import.meta.url));
-
-setWorktreeSnapshotExcludedRootsForTest([checkout]);
-beforeEach(() => {
-	setWorktreeSnapshotExcludedRootsForTest([checkout]);
-});
 
 /**
  * Pin the worker's local timezone (`TZ`) to a fixed-offset IANA `Etc/GMT` zone near local noon so midnight rollovers

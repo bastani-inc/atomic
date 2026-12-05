@@ -30,7 +30,6 @@ import {
 } from "../helpers/postgres-database.js";
 import { countRoundTrips } from "../helpers/postgres-round-trips.js";
 import { makeTempDirectory, moduleDir, removeTempDirectory, sleep } from "../helpers/runtime.js";
-import { snapshotEntry, syntheticSnapshot, textBlob } from "../helpers/snapshot-reference-index.js";
 
 /**
  * PostgreSQL with two roles (#5218): an owner role that sets up and migrates Atomic's schema, and a runtime role with
@@ -249,32 +248,6 @@ const ddl = (sql: string): string[] =>
 		.filter((statement) => /^(CREATE|ALTER|DROP|COMMENT|GRANT|REVOKE|DO)\b/i.test(statement));
 
 describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL owner and runtime roles (#5218)", () => {
-	test("only the owner can switch snapshot cleanup, and the runtime role can save and collect afterwards (#6832)", async () => {
-		await withRoles(async (_scope, roles) => {
-			const ownerDb = await roles.open("owner");
-			const owner = await SqlSessionStore.open(ownerDb, { prefix: PREFIX });
-			await grantRuntime(ownerDb, roles);
-			await owner.prepareAppendFunction();
-			assert.equal(await owner.snapshotBlobs.setRecordCoordination(true, "123.0.0"), true);
-			const runtime = await SqlSessionStore.open(await roles.open("runtime"), { prefix: PREFIX });
-			await assert.rejects(runtime.snapshotBlobs.setRecordCoordination(false, "123.0.0"), (error: Error) => {
-				assert.match(String(error.cause), /SQLSTATE 42501/);
-				return true;
-			});
-			const kept = textBlob("saved by the DML-only role");
-			const orphan = textBlob("collected by the DML-only role");
-			await runtime.snapshotBlobs.putBlobs([kept, orphan]);
-			await runtime.create(
-				{ id: "writer", version: SESSION_FORMAT_VERSION, cwd: "/repo", createdAt: "2026-01-01T00:00:00.000Z" },
-				[],
-			);
-			await runtime.append("writer", [snapshotEntry("/repo", "kept", syntheticSnapshot("kept", [kept.hash]))], {
-				expectSeq: 0,
-			});
-			assert.deepEqual(await runtime.snapshotBlobs.collectGarbage({ graceSeconds: 0 }), [orphan.hash]);
-			assert.deepEqual(await runtime.snapshotBlobs.getBlob(kept.hash), kept.data);
-		});
-	});
 	test.skipIf(process.platform === "win32")(
 		"a runtime role with only the documented grants reads sessions and receives Intercom notifications without using the public tables (#5218)",
 		async () => {

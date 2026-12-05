@@ -5,7 +5,6 @@ import { acquireLiveSessionClaim } from "../../core/session-claims.js";
 import type { SessionInfo } from "../../core/session-manager.ts";
 import { SessionAlreadyOpenError } from "../../core/session-manager-errors.js";
 import { createSessionId } from "../../core/session-manager-validation.ts";
-import { worktreeRestoreNotices } from "../../core/session-worktree-snapshots.ts";
 import { canonicalizePathAsync } from "../../utils/paths.ts";
 import { loadOnDemand } from "../../utils/updated-install.ts";
 import { withHostProjectTrustPrompt } from "../interactive-engine/extension-ui-bridge.ts";
@@ -472,7 +471,6 @@ InteractiveModeBase.prototype.handleResumeSession = async function (
 	await this.ensureDeferredStartupComplete();
 	InteractiveModeBase.prototype.clearWorkingLoader.call(this);
 	mountIdleStatus(this.statusContainer, this.settingsManager.getClearOnShrink());
-	const resumeStartedAt = new Date().toISOString();
 	try {
 		const result = await withSessionLoading(this, "Loading session", (onProgress) =>
 			this.runtimeHost.switchSession(sessionId, {
@@ -491,10 +489,7 @@ InteractiveModeBase.prototype.handleResumeSession = async function (
 			this.clearFirstRunOnboardingUi();
 		}
 		this.showStatus("Resumed session");
-		showSessionNotices(this, [
-			...worktreeRestoreNotices(this.sessionManager, resumeStartedAt),
-			...this.runtimeHost.takeResumeNotices(),
-		]);
+		showSessionNotices(this, [...this.runtimeHost.takeResumeNotices()]);
 		this.startSessionRecovery("resume");
 		return result;
 	} catch (error: unknown) {

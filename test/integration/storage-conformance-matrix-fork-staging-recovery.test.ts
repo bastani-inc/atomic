@@ -198,13 +198,12 @@ for (const backend of storageBackends) {
 					const staged = await stagedRows(destDb, destPrefix);
 					assert.ok(staged > 5, `the clone staged rows before it stopped (${staged})`);
 
-					// While it is stopped: listings, searches and snapshot collection do not see the child.
+					// While it is stopped: listings and searches do not see the child.
 					assert.deepEqual(await listedIds(dest), ["bystander"]);
 					const listed = [];
 					for await (const summary of dest.list({ includeInternal: true })) listed.push(summary.searchText);
 					assert.ok(listed.every((text) => !text.includes("crash")));
 					assert.equal(await dest.readHeader("child"), undefined);
-					assert.deepEqual(await dest.snapshotBlobs.collectGarbage({ graceSeconds: 0 }), []);
 
 					// Its process stopped. Explicit migration reclaims the lapsed transfer on all backends.
 					await destDb.run(`UPDATE ${stagingTable(destPrefix)} SET size = 0 WHERE kind = 0`);

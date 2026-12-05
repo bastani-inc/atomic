@@ -6,6 +6,7 @@ import type { SqliteDatabase, SqliteRow } from "../../packages/coding-agent/src/
 import { dialectOf } from "../../packages/coding-agent/src/core/storage/dialect.js";
 import { StorageSchemaVersionError } from "../../packages/coding-agent/src/core/storage/errors.js";
 import { completeSessionForkStream } from "../../packages/coding-agent/src/core/storage/session/branch-fork-source.js";
+import { sessionLinkTables } from "../../packages/coding-agent/src/core/storage/session/entry-links.js";
 import { SessionNotFoundError } from "../../packages/coding-agent/src/core/storage/session/errors.js";
 import { sessionForkTables } from "../../packages/coding-agent/src/core/storage/session/fork-schema.js";
 import {
@@ -17,7 +18,6 @@ import {
 	SESSION_SCHEMA_VERSION,
 	SqlSessionStore,
 } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
-import { snapshotIndexTables } from "../../packages/coding-agent/src/core/worktree-snapshot/blob-store.js";
 import { openPostgresDatabase } from "../../packages/storage-postgres/postgres.js";
 import { seedLegacyHistory } from "../helpers/legacy-session-parent-fixture.js";
 import { holdOlderBuildMarker } from "../helpers/older-build-marker.js";
@@ -140,7 +140,7 @@ async function referenceTwoStatementSeqOfEntry(
 	entryId: string,
 	sharedHistory: boolean,
 ): Promise<number | undefined> {
-	const index = snapshotIndexTables("");
+	const index = sessionLinkTables("");
 	const source = await database.get<SqliteRow & { complete: number }>(
 		`SELECT CASE WHEN backfilled_through >= watermark THEN 1 ELSE 0 END AS complete FROM ${index.sources} WHERE source = 'session-entries'`,
 	);

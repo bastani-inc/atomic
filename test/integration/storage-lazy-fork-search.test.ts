@@ -7,6 +7,7 @@ import {
 	completeSessionForkStream,
 	humanForkStream,
 } from "../../packages/coding-agent/src/core/storage/session/branch-fork-source.js";
+import { sessionLinkTables } from "../../packages/coding-agent/src/core/storage/session/entry-links.js";
 import { sessionForkTables } from "../../packages/coding-agent/src/core/storage/session/fork-schema.js";
 import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import {
@@ -15,10 +16,8 @@ import {
 } from "../../packages/coding-agent/src/core/storage/session/types.js";
 import { createHistoryRouter } from "../../packages/coding-agent/src/core/tools/history-protocol.js";
 import type { InternalSearchRequest } from "../../packages/coding-agent/src/core/tools/resource-selectors.js";
-import { snapshotIndexTables } from "../../packages/coding-agent/src/core/worktree-snapshot/blob-store.js";
 import { pathTo, seeded } from "../helpers/lazy-fork-worlds.js";
 import { holdOlderBuildMarker } from "../helpers/older-build-marker.js";
-import { snapshotEntry, syntheticSnapshot, textBlob } from "../helpers/snapshot-reference-index.js";
 import { type StorageBackend, storageBackends } from "../helpers/storage-backends.js";
 
 /**
@@ -66,7 +65,7 @@ interface Stores {
  */
 async function randomEntries(
 	random: () => number,
-	stores: Stores,
+	_stores: Stores,
 	view: readonly SessionEntry[],
 	count: number,
 	tag: string,
@@ -76,13 +75,6 @@ async function randomEntries(
 		const all = [...view, ...added];
 		const parent = all.length === 0 ? null : random() < 0.8 ? all.at(-1)! : all[Math.floor(random() * all.length)]!;
 		const id = `${tag}-${all.length + 1}-${Math.floor(random() * 1e9).toString(36)}`;
-		if (random() < 0.25) {
-			const blob = textBlob(id);
-			for (const store of [stores.copy, stores.shared]) await store.snapshotBlobs.putBlobs([blob]);
-			const root = random() < 0.5 ? "/repo" : "/other";
-			added.push({ ...snapshotEntry(root, id, syntheticSnapshot(id, [blob.hash], { root }), parent?.id), id });
-			continue;
-		}
 		const text = Array.from({ length: 3 + Math.floor(random() * 6) }, () => WORDS[Math.floor(random() * 10)]).join(
 			" ",
 		);
@@ -148,7 +140,7 @@ async function searchTexts(store: SqlSessionStore): Promise<Map<string, string>>
 /** The snapshot index's links of the entries `id` stores itself, keyed by seq. */
 async function ownLinks(database: SqliteDatabase, prefix: string, id: string, seqs?: ReadonlySet<number>) {
 	const rows = await database.all(
-		`SELECT seq, entry_id, parent_id, anchor_seq, broken FROM ${snapshotIndexTables(prefix).sessionLinks} WHERE session_id = ? ORDER BY seq`,
+		`SELECT seq, entry_id, parent_id, anchor_seq, broken FROM ${sessionLinkTables(prefix).sessionLinks} WHERE session_id = ? ORDER BY seq`,
 		id,
 	);
 	return rows

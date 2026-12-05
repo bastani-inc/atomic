@@ -32,7 +32,7 @@ The following pages specify provider resolution, model configuration, sessions a
 - [Compaction reference](/compaction/reference): parameters, compactor HTTP contract, saved boundaries, hooks, exports, branch summary format, settings, and historical formats.
 - [Worktree snapshots reference](/worktree-snapshots/reference): snapshot SDK API, `WorkspaceError` classes, retention and garbage collection, and environment-hash inputs.
 - [Storage](/storage): choosing session storage, sharing one database between machines, `atomic storage` commands, exporting and importing sessions, and session storage errors. Adapter details live on [SQLite](/storage/sqlite), [JSONL](/storage/jsonl), [PostgreSQL](/storage/postgres), [`@bastani/atomic-storage-postgres`](/libraries/storage-postgres), [PgBouncer](/storage/postgres/pgbouncer), [server tuning](/storage/postgres/tuning), and [custom adapters](/storage/custom-adapters). For SDK apps, see [SDK session storage](/sdk/storage).
-- [Environment blueprints](/guides/resume-on-any-machine#set-the-environment-up-with-a-blueprint): `.atomic/blueprint.yaml`, `atomic blueprint cache-key`, and `atomic blueprint prebuild`.
+- [Environment blueprints](/guides/resume-on-any-machine#set-the-environment-up-with-a-blueprint): `.atomic/blueprint.yaml` and `atomic blueprint cache-key`.
 
 ## Customization reference
 

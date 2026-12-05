@@ -249,7 +249,6 @@ export {
 	type TranscriptToolResultFormat,
 } from "./core/transcript.js";
 export { hasRecordedTransformedPrompt, startedAsFork } from "./core/transformed-system-prompt.ts";
-export * from "./core/worktree-snapshot/index.ts";
 export { type CodemodeExtensionOptions, createCodemodeExtension } from "./extensions/codemode/index.js";
 export {
 	type CodemodeToolDetails,
@@ -976,8 +975,6 @@ export {
 	type SessionTreeNode,
 	sessionEntryToContextMessages,
 	type ThinkingLevelChangeEntry,
-	type WorktreeRestoreHostWarning,
-	type WorktreeSnapshotEntry,
 } from "./core/session-manager.ts";
 export {
 	type PublishedChatActivity,
@@ -1013,27 +1010,6 @@ export {
 	serializeSessionStartError,
 	sessionStartStepText,
 } from "./core/session-start-errors.ts";
-export {
-	DEGRADED_RESTORE_RETENTION_DAYS,
-	type DegradedRestorePin,
-	type DiscardDegradedRestoreOptions,
-	degradedRestorePin,
-	discardDegradedRestore,
-	formatDegradedRestoreNotice,
-	formatUnrestoredNotice,
-	formatWorktreeRestoreNotice,
-	formatWorktreeRestoreWarning,
-	isRecoverableRestoreFailure,
-	type MissingSnapshotRecord,
-	mapRestoredPath,
-	mapRestoredPathAsync,
-	openSessionInWorktree,
-	type ResumeSessionWorktreeOptions,
-	resumeSessionWorktree,
-	type SessionWorktreeResume,
-	type UnrestoredWorktree,
-	type WorktreeRestoreOwner,
-} from "./core/session-worktree-snapshots.ts";
 export type { DefaultProjectTrust, QuietStartup } from "./core/settings-manager.ts";
 export {
 	type CompactionSettings,

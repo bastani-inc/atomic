@@ -763,10 +763,7 @@ export class AgentSessionRuntime {
 		this.resumeNoticeQueue.push(...prepared.blueprintNotices);
 		return {
 			sessionManager: prepared.sessionManager,
-			unrecorded:
-				this.resumeBlueprints === "build"
-					? [...(prepared.missingRecordNotices ?? []), ...parentHistoryNotices(prepared.sessionManager)]
-					: [],
+			unrecorded: this.resumeBlueprints === "build" ? [...parentHistoryNotices(prepared.sessionManager)] : [],
 		};
 	}
 

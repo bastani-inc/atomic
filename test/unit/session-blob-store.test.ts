@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
-import { Buffer } from "node:buffer";
 import { join } from "node:path";
 import { describe, test } from "vitest";
-import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
 import type { SqliteDatabase } from "../../packages/coding-agent/src/core/storage/database.js";
 import {
 	isSessionBlobError,
@@ -14,9 +12,7 @@ import {
 import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
 import { SessionNotFoundError } from "../../packages/coding-agent/src/core/storage/session/errors.js";
 import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
-import { collectSnapshotGarbage } from "../../packages/coding-agent/src/core/worktree-snapshot/garbage.js";
 import { makeTempDirectory, removeTempDirectory } from "../helpers/runtime.js";
-import { ageBlobs, openSharedSnapshotDatabase, textBlob } from "../helpers/snapshot-reference-index.js";
 import { useTemporaryAgentDir } from "../helpers/temporary-agent-dir.js";
 
 useTemporaryAgentDir();
@@ -41,29 +37,7 @@ async function blobRows(
 	};
 }
 
-describe("session blobs beside the snapshot blobs of a shared database (#4379)", () => {
-	test("snapshot collection never deletes a session's blobs, even of bytes it collects as a snapshot blob (#4379)", async () => {
-		const directory = makeTempDirectory("atomic-tool-output-gc-");
-		const shared = await openSharedSnapshotDatabase(join(directory, "shared.sqlite"));
-		try {
-			const manager = await SessionManager.create(shared.sessions, "/project");
-			const text = "x".repeat(64 * 1024);
-			const { hash } = await shared.sessions.putBlob(manager.getSessionId(), new TextEncoder().encode(text));
-			const orphan = textBlob("an unreferenced snapshot blob");
-			const sameBytes = { hash, data: new Uint8Array(Buffer.from(text, "utf8")) };
-			await shared.sessions.snapshotBlobs.putBlobs([orphan, sameBytes]);
-			await ageBlobs(shared.database, "snapshot_blobs", 3600);
-
-			const { deleted } = await collectSnapshotGarbage(shared.sessions.snapshotBlobs, { graceSeconds: 0 });
-
-			assert.deepEqual([...deleted].sort(), [orphan.hash, hash].sort());
-			assert.equal(await shared.sessions.snapshotBlobs.getBlob(hash), undefined);
-			assert.equal(Buffer.from((await shared.sessions.getBlob(manager.getSessionId(), hash))!).toString(), text);
-		} finally {
-			await shared.close();
-			removeTempDirectory(directory);
-		}
-	});
+describe("session blobs in a shared database (#4379)", () => {
 	test("a blob stored while another connection deletes its session is never left behind (#4379)", async () => {
 		const directory = makeTempDirectory("atomic-tool-output-race-");
 		const path = join(directory, "sessions.sqlite");

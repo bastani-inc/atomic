@@ -21,11 +21,8 @@ import {
 	type SessionNameState,
 	type SessionSummaryEntry,
 	type ThinkingLevelChangeEntry,
-	type WorktreeRestoreHostWarning,
-	type WorktreeSnapshotEntry,
 } from "./session-manager-types.ts";
 import { generateId } from "./session-manager-validation.ts";
-import type { WorktreeRootMapping, WorktreeSnapshot, WorktreeUnrestored } from "./worktree-snapshot/types.ts";
 
 function entryBase(
 	byId: { has(id: string): boolean; preferFullIds?: boolean },
@@ -204,34 +201,6 @@ export function createSessionInfoEntry(
 		type: "session_info",
 		...entryBase(byId, parentId),
 		name: name.trim(),
-	};
-}
-
-export function createWorktreeSnapshotEntry(
-	root: string,
-	snapshotId: string,
-	snapshot: WorktreeSnapshot | undefined,
-	restore: WorktreeRootMapping | undefined,
-	restoreWarnings: readonly WorktreeRestoreHostWarning[],
-	byId: { has(id: string): boolean; preferFullIds?: boolean },
-	parentId: string | null,
-	unrestored?: WorktreeUnrestored,
-	captureMs?: number,
-	degradedFrom?: string,
-	capturedAt?: string,
-): WorktreeSnapshotEntry {
-	return {
-		type: "worktree_snapshot",
-		...entryBase(byId, parentId),
-		root,
-		snapshotId,
-		...(snapshot === undefined ? {} : { snapshot }),
-		...(restore === undefined ? {} : { restore }),
-		...(restoreWarnings.length === 0 ? {} : { restoreWarnings: [...restoreWarnings] }),
-		...(unrestored === undefined ? {} : { unrestored }),
-		...(captureMs === undefined ? {} : { captureMs }),
-		...(degradedFrom === undefined ? {} : { degradedFrom }),
-		...(capturedAt === undefined ? {} : { capturedAt }),
 	};
 }
 

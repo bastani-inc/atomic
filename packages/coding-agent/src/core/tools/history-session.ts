@@ -63,7 +63,7 @@ const LOOKAHEAD_SYNTAX = /\(\?[=!]/;
 const MULTILINE_MODIFIER_SYNTAX = /\(\?[a-ln-zA-Z]*m[a-zA-Z]*(?:-[a-zA-Z]*)?:/;
 const CANDIDATE_PAGE = 64;
 const EXTRA_COUNT_SEQS = 500;
-const SKIPPED_TYPES: readonly string[] = ["custom", "worktree_snapshot"];
+const SKIPPED_TYPES: readonly string[] = ["custom"];
 const PREVIEW_CHARS = 72;
 
 export const MULTILINE_WINDOW_NOTE = `multi-line matches are searched up to ${MATCH_SPAN_CHARS / 1024} KB of text or ${WINDOW_MAX_SEQS} entries past where they start, so a longer match is not shown`;

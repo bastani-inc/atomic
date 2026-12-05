@@ -8,16 +8,6 @@ import {
 	type SessionUsageDetails,
 	sessionUsageDetails,
 } from "../../core/session-usage-details.ts";
-import {
-	compareWorktreeSnapshot,
-	currentWorktreeSnapshots,
-	describeExportedSnapshots,
-	describeLastCapture,
-	describeSnapshotExport,
-	describeWorktreeRestoreStatus,
-	describeWorktreeSnapshot,
-	worktreeRestoreNotices,
-} from "../../core/session-worktree-snapshots.ts";
 import { parseSlashCommand } from "../../core/slash-commands.js";
 import { describeSessionParentRepairs, type SessionParentRepair } from "../../core/storage/session/parent-links.js";
 import { formatToolStatus, type ToolStatusReport } from "../../core/tool-status.js";
@@ -146,15 +136,6 @@ InteractiveModeBase.prototype.handleExportCommand = async function (
 		if (outputPath?.toLowerCase().endsWith(".jsonl")) {
 			const filePath = await this.session.exportToJsonl(outputPath);
 			this.showStatus(`Session exported to: ${filePath}`);
-			// A session holding only its window states what the file carries from the file (#5554).
-			const contents =
-				this.sessionManager.hasFullHistory?.() === false
-					? await describeExportedSnapshots(filePath)
-					: describeSnapshotExport(
-							this.sessionManager.getBranch(),
-							this.sessionManager.getWorktreeSnapshotRecords(),
-						);
-			if (contents) this.showStatus(contents);
 		} else {
 			const filePath = await this.session.exportToHtml(outputPath, { themeName: theme.name });
 			this.showStatus(`Session exported to: ${filePath}`);
@@ -211,7 +192,6 @@ InteractiveModeBase.prototype.handleImportCommand = async function (
 		return;
 	}
 
-	const importStartedAt = new Date().toISOString();
 	const finishSuccessfulImport = (repaired: readonly SessionParentRepair[] = []) => {
 		this.renderCurrentSessionState();
 		if (this.firstRunNoticeVisible) {
@@ -221,7 +201,6 @@ InteractiveModeBase.prototype.handleImportCommand = async function (
 		const summary = describeSessionParentRepairs(repaired);
 		showSessionNotices(this, [
 			...(summary === undefined ? [] : [{ type: "info" as const, message: summary }]),
-			...worktreeRestoreNotices(this.sessionManager, importStartedAt),
 			...this.runtimeHost.takeResumeNotices(),
 		]);
 	};
@@ -564,42 +543,19 @@ InteractiveModeBase.prototype.handleToolsCommand = async function (this: Interac
 };
 
 InteractiveModeBase.prototype.handleSessionSnapshotCommand = async function (this: InteractiveModeBase): Promise<void> {
-	const latest = await currentWorktreeSnapshots(this.sessionManager);
-	if (latest.size === 0) {
-		this.showStatus("No worktree snapshots recorded in this session");
-		return;
-	}
-	const settings = this.settingsManager.getWorktreeSnapshotSettings();
+	const status = await this.session.snapshots.status();
 	const lines = [theme.bold("Worktree Snapshots"), ""];
-	for (const [root, snapshot] of latest) {
-		lines.push(...describeWorktreeSnapshot(root, snapshot));
-		const restoreStatus = describeWorktreeRestoreStatus(this.sessionManager, root);
-		if (restoreStatus) lines.push(theme.fg("warning", `  ${restoreStatus}`));
-		const capture = await describeLastCapture(this.sessionManager, root);
-		if (capture) lines.push(theme.fg("dim", `  ${capture}`));
-		const comparison = await compareWorktreeSnapshot(snapshot, root, settings);
-		if (comparison.status === "match")
-			lines.push(
-				theme.fg(
-					"success",
-					`  matches the current tree${comparison.head ? ` at ${comparison.head.slice(0, 12)}` : ""}`,
-				),
-			);
-		else if (comparison.status === "missing") lines.push(theme.fg("warning", `  ${comparison.reason.message}`));
-		else {
-			lines.push(
-				theme.fg(
-					"warning",
-					`  differs from the current tree ${comparison.tree.slice(0, 12)} at ${comparison.head.slice(0, 12)}`,
-				),
-			);
-			if (comparison.stat) lines.push(...comparison.stat.split("\n").map((line) => `  ${line}`));
-		}
-		lines.push("");
+	lines.push(`  enabled: ${status.enabled ? "on" : "off"} (${status.source})`);
+	lines.push(`  storage: ${status.storage ?? "(not configured)"}`);
+	lines.push(`  engine: ${status.engine}`);
+	if (status.last) {
+		lines.push(`  last snapshot: ${status.last.snapshotId.slice(0, 12)} (${status.last.savedAt})`);
+	} else {
+		lines.push("  last snapshot: none");
 	}
 	const timings = latestResumeTimings(this.sessionManager);
 	if (timings !== undefined) {
-		lines.push(theme.bold("Last resume"), "", ...formatResumeTimings(timings).map((line) => `  ${line}`));
+		lines.push("", theme.bold("Last resume"), "", ...formatResumeTimings(timings).map((line) => `  ${line}`));
 	}
 	this.chatContainer.addChild(new Text(lines.join("\n").trimEnd(), 1, 0));
 	this.ui.requestRender();

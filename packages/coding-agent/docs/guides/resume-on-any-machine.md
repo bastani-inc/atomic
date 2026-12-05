@@ -42,16 +42,12 @@ Work inside submodules and untracked nested repositories is not recorded, and re
 
 Resume as usual with `atomic --session <id>`, `atomic --resume`, or `/resume` (see [Resuming and deleting sessions](/sessions#resuming-and-deleting-sessions)).
 
-- **Matching local checkout.** If you start Atomic inside a checkout of the same repository whose files match the snapshot (or where the recorded edits were committed), the session continues there directly.
-- **Restored worktree.** Otherwise, Atomic restores the recorded state into a worktree under `~/.atomic/agent/worktree-snapshots` without modifying your local checkouts, and prints the restored path. Atomic reuses a clean idle worktree of the same repository when available so existing dependencies and build output stay intact ([Restored worktrees](/worktree-snapshots#restored-worktrees)).
-- **Changed local checkout.** If you start `atomic` interactively in a checkout of the same repository that differs and has uncommitted or untracked changes, Atomic asks whether to restore a fresh worktree (the default), continue in your checkout as-is, or cancel. `/resume`, non-interactive modes such as `-p`, and clean differing checkouts restore a fresh worktree automatically.
-- **Partial (degraded) restore.** If the exact tree cannot be rebuilt (for example, an unreachable remote, a missing blob, or unpushed commits touching denied secret files), the session still opens with its full conversation. Atomic restores the closest reachable state and prints a notice naming what is missing and how to recover ([Resuming](/worktree-snapshots#resuming)).
-- **Multiple checkouts.** A session that modified several checkouts restores each one that is missing on this machine. Only the checkout the session works in must be restorable; any other checkout that cannot be restored produces a warning without blocking the resume.
-- **Timing diagnostics.** Run `/session snapshot` to inspect the **Last resume** timing breakdown, or run `ATOMIC_TIMING=1 atomic --session <id>` to print timings to stderr ([Inspecting snapshots](/worktree-snapshots#inspecting-snapshots)).
+- **Conversation restore.** Atomic reads the session history from shared PostgreSQL storage and continues the conversation from its saved branch.
+- **In-place blockdiff restore.** When `snapshots.enabled` is `true` and `snapshots.storage` points at shared object storage, Atomic checks the worktree's chain head and restores saved workspace changes in place into the current Git checkout, verifying base commits and SHA-256 checksums before replacing files (see [Worktree snapshots](/worktree-snapshots)). Unsaved local edits are preserved (`kept`).
+- **Pre-0.11.0 sessions.** Sessions created before 0.11.0 open conversation-only; old Git-patch `worktree_snapshot` entries are never git-restored and are lazily replaced in place with tombstones after your first prompt.
+- **Timing diagnostics.** Run `/session snapshot` to inspect snapshot status and **Last resume** timing breakdown, or run `ATOMIC_TIMING=1 atomic --session <id>` to print timings to stderr.
 
-Absolute paths from the earlier machine keep working in built-in file tools because Atomic maps paths under the old checkout to the restored worktree. Shell commands run as written, so commands containing old absolute paths need the new worktree path.
-
-If the recorded directory is missing, `atomic --session <id>` first tries to restore the recorded checkout. If no checkout can be restored, an interactive run lets you continue in the directory you launched from or fork a new session there ([Missing working directory](/sessions#resuming-and-deleting-sessions)). If shared storage does not respond within 15 seconds, `atomic --session`, `--resume`, `--continue`, and `/resume` stop without modifying anything; verify connectivity with `atomic storage status` and try again.
+If the recorded directory is missing, an interactive run lets you continue in the directory you launched from or fork a new session there ([Missing working directory](/sessions#resuming-and-deleting-sessions)). If shared storage does not respond within 15 seconds, `atomic --session`, `--resume`, `--continue`, and `/resume` stop without modifying anything; verify connectivity with `atomic storage status` and try again.
 
 For SDK resume behavior with `createAgentSession({ sessionManager })`, see [Worktree snapshots in the SDK](/sdk#worktree-snapshots) and [SDK session storage](/sdk/storage).
 
@@ -243,34 +239,31 @@ Atomic detects package stores automatically from lockfiles at the repository roo
 Environment variables in parentheses override each store path, and `XDG_CACHE_HOME` moves Linux `~/.cache` paths. On macOS, Yarn v1 uses `~/Library/Caches/Yarn`, pip uses `~/Library/Caches/pip`, Poetry uses `~/Library/Caches/pypoetry`, Go build cache uses `~/Library/Caches/go-build`, and pnpm uses `~/Library/pnpm/store` (npm, uv, Bun, Cargo, Go modules, Gradle, and Maven match Linux). On Windows, paths use `%LOCALAPPDATA%` (`npm-cache`, `pnpm\store`, `Yarn\Cache`, `uv\cache`, `pip\Cache`, `pypoetry\Cache`, and `go-build` for `GOCACHE`).
 </Accordion>
 
-Declare additional stores or build outputs under `resume.cache` in `.atomic/settings.json` (a project list replaces the global list; blueprints themselves do not declare caches):
+Declare additional package stores under `resume.cache` in `.atomic/settings.json` (a project list replaces the global list; blueprints themselves do not declare caches):
 
 ```json
 {
   "resume": {
     "cache": [
       { "paths": ["/opt/tool-cache"] },
-      { "paths": ["target"], "kind": "build", "keyFiles": ["Cargo.lock", "rust-toolchain.toml"] }
+      { "paths": ["~/.cache/custom"], "keyFiles": ["Cargo.lock", "rust-toolchain.toml"] }
     ]
   }
 }
 ```
 
-Each entry takes `paths`, an optional `kind`, and optional `keyFiles`:
+Each entry takes `paths`, an optional `"kind": "store"` (the default), and optional `keyFiles`:
 
-- `"kind": "store"` (default) paths must be absolute or start with `~/` outside the worktree and join the `stores` entry.
-- `"kind": "build"` paths must be repository-relative and name build outputs parked by `atomic blueprint prebuild --park` under `~/.atomic/agent/worktree-snapshots/seeds/`. Build paths cannot name `.npmrc`, `.pypirc`, `.yarnrc.yml`, or snapshot-denied paths. If a `"build"` path contains Git-tracked files, `cache-key` warns and `prebuild --park` parks only untracked and ignored files under it while leaving tracked files untouched.
+- Paths must be absolute or start with `~/` outside the worktree and join the `stores` entry.
 - `keyFiles` lists root-relative files hashed into the key (defaulting to detected lockfiles and toolchain files). `keyFiles` cannot be empty (`[]` causes the entry to be ignored with a warning) and cannot contain `..` or absolute/drive paths.
 - Paths must be literal paths without glob characters (`*`, `?`, `[`, `]`, `{`, `}`) or a leading `!`. Invalid entries are skipped with a warning.
 
 | Entry | Paths | Key changes when |
 | --- | --- | --- |
-| `stores` | Detected package stores plus `"store"` paths in `resume.cache` | Lockfiles, `keyFiles`, `resume.cache`, root repository blueprint, OS, or architecture change |
-| `build` | Parked `"build"` paths and seed manifest | Same inputs as `stores` |
-| `git` | Atomic's Git object store for the repository | Checkout `HEAD` changes (omits CPU architecture; uses `"unborn"` when `HEAD` has no commits yet; restore newest via restore prefix) |
+| `stores` | Detected package stores plus `resume.cache` store paths | Lockfiles, `keyFiles`, `resume.cache`, root repository blueprint, OS, or architecture change |
 | `atomic` | Atomic's compiled extension cache | Atomic version, OS, or architecture change |
 
-Entries with no paths are omitted. The `git` and `build` entries require a Git remote. Atomic normalizes HTTPS remotes and `git@` SSH remotes by host and repository path so HTTPS runner checkouts reuse caches built from SSH checkouts (other SSH usernames stay distinct).
+Entries with no paths are omitted.
 
 <Accordion title="Excluded credential paths">
 To protect secrets, `cache-key` omits store paths inside the worktree, snapshot-denied paths ([What is left out](/worktree-snapshots#what-is-left-out)), `<agentDir>/auth.json`, and these home credential paths (along with any parent directory containing one, so `~/.cargo` is omitted because it holds `~/.cargo/credentials`, while `~/.cargo/registry` is allowed):
@@ -281,32 +274,6 @@ Checks run case-insensitively and across symlinks, printing a warning on stderr 
 </Accordion>
 
 Use `--format github-output` to emit `<name>-key`, `<name>-restore-prefix`, and `<name>-paths` lines for `$GITHUB_OUTPUT`. See [Caching between runs](/guides/team-setup#caching-between-runs) for a full GitHub Actions workflow.
-
-### Prebuilt worktrees {#prebuilt-worktrees}
-
-`atomic blueprint prebuild` prepares a repository ahead of time so a later resume starts with dependencies and build artifacts already built:
-
-```bash
-atomic blueprint prebuild [dir] [--park] [--approve|-a]
-```
-
-Prebuild restores the committed `HEAD` at `dir` (defaulting to the current directory) into a new worktree, runs `initialize` and `maintenance`, and leaves the worktree idle for the next resume to claim. Only committed files are restored, so untracked or ignored files such as `.env` never enter the worktree.
-
-Prebuild requires:
-
-- A Git remote on the checkout.
-- No uncommitted edits to tracked files, and no unpushed commits touching denied secret files.
-- A trusted project (saved trust, `"defaultProjectTrust": "always"`, or `--approve` / `-a`), because prebuild runs project code.
-
-<Note>
-`atomic blueprint prebuild` snapshots the committed `HEAD` directly (without untracked files) even if `snapshots.enabled` is set to `false` in `settings.json`.
-</Note>
-
-Exit codes: `0` when an idle worktree is ready, `1` when the project is untrusted, a precondition is not met, or a blueprint step fails (removing the new worktree while keeping earlier worktrees and seeds), and `2` on invalid CLI arguments. Timings print to stderr.
-
-With `--park`, Atomic moves untracked build output declared with `"kind": "build"` in [`resume.cache`](#caches-for-runners) into `~/.atomic/agent/worktree-snapshots/seeds/` along with a manifest naming the built commit. When another machine restores that cache and has no idle worktree, resume creates a worktree at the same path used during prebuild, moves the parked output into place (without overwriting tracked or existing files), and checks out the session snapshot. `/session snapshot` labels such restores `(seeded)` with a `seed` timing line.
-
-If parking cannot acquire the seed lock, prebuild reports the error, leaves existing seeds intact, and keeps the completed build in its idle worktree for local reuse.
 
 ## What can stop a resume
 

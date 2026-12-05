@@ -6,7 +6,6 @@ import { sleepFor } from "@bastani/atomic-timers";
 import { getAgentDir } from "../../config.js";
 import { renameReplacingAsync } from "../rename-retry.ts";
 import { storageHomeDirAsync } from "../storage/file-identity.js";
-import type { WorkspaceBinding } from "../worktree-snapshot/types.ts";
 import {
 	attachCleanupCause,
 	isWorkspaceBindingError,
@@ -30,7 +29,12 @@ import {
  * The portable identity of a workspace from #4245's worktree snapshots: the remotes that hold its history, the commit
  * it is based on, the Git tree of its content and a fingerprint of its dependency inputs.
  */
-export type { WorkspaceBinding };
+export interface WorkspaceBinding {
+	remotes: string[];
+	head: string;
+	tree: string;
+	envHash: string;
+}
 
 /** #4245's binding plus the repository, branch and worktree a workspace is bound to. */
 export type WorktreeBinding = WorkspaceBinding & {

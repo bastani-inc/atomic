@@ -152,7 +152,7 @@ export function blueprintSubject(session: Pick<AgentSession, "sessionManager">):
 	const manager = session.sessionManager;
 	return {
 		sessionId: manager.getSessionId(),
-		roots: [manager.getCwd(), ...manager.getWorktreeRootMappings().map((mapping) => mapping.to)],
+		roots: [manager.getCwd()],
 	};
 }
 

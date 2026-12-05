@@ -27,10 +27,10 @@ import {
 	setNativeProcessCreationTimeForTesting,
 	setProcessCreationTimeQueryForTesting,
 } from "../src/core/process-start-token.js";
+import { processStartToken } from "../src/core/process-start-token.ts";
 import { runBlueprintBuild } from "../src/core/resume/blueprint/build.ts";
 import { buildLockPath, settleOtherBuilds, withBuildLocks } from "../src/core/resume/blueprint/build-lock.ts";
 import { type ProcessExit, runLoggedProcess } from "../src/core/resume/blueprint/process.js";
-import { processStartToken } from "../src/core/worktree-snapshot/pool.ts";
 import { forThisHost } from "./helpers/blueprint-fixtures.ts";
 
 // Process creation is real; execFile is only watched, to tell when a build lock lists this host's processes.

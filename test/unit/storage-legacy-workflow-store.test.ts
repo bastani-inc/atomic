@@ -8,8 +8,6 @@ import { resolveSessionStore } from "../../packages/coding-agent/src/core/sessio
 import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
 import type { SessionStore } from "../../packages/coding-agent/src/core/storage/session/types.js";
 import type { StorageStatus } from "../../packages/coding-agent/src/core/storage/storage-status.js";
-import { SqlSnapshotBlobStore } from "../../packages/coding-agent/src/core/worktree-snapshot/blob-store.js";
-import { collectSnapshotGarbage } from "../../packages/coding-agent/src/core/worktree-snapshot/garbage.js";
 import {
 	dumpLegacyWorkflowTables,
 	LEGACY_STORE,
@@ -181,58 +179,6 @@ describe("a 0.9.90 store with workflow runs", () => {
 				"SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'wf\\_%' ESCAPE '\\'",
 			);
 			assert.deepEqual(tables, []);
-		} finally {
-			await database.close();
-		}
-	});
-
-	test("snapshot collection keeps the blobs a paused run of the earlier release references, and only those", async () => {
-		const before = await dumpSessionDatabase();
-		const database = await openNodeSqliteDatabase(sessionDatabase);
-		try {
-			const blobs = await SqlSnapshotBlobStore.open(database);
-			const unreferenced = new TextEncoder().encode("referenced by nothing\n");
-			const hash = createHash("sha256").update(unreferenced).digest("hex");
-			await blobs.putBlobs([{ hash, data: unreferenced }]);
-			const { deleted } = await collectSnapshotGarbage(blobs, { graceSeconds: 0 });
-			assert.deepEqual(deleted, [hash]);
-			for (const kept of [...LEGACY_STORE.runBlobs, LEGACY_STORE.sessionBlob])
-				assert.ok(await blobs.getBlob(kept), `blob ${kept} was collected`);
-		} finally {
-			await database.close();
-		}
-		const after = await dumpSessionDatabase();
-		// Collection may add the reference index's triggers on the run tables that the earlier release had not installed
-		// yet, as that release does on its next open; no table, row, index or earlier trigger changes.
-		const withoutIndexTriggers = (dump: string) =>
-			dump
-				.split("\n")
-				.filter((line) => !/^trigger \S*_snapshot_/.test(line))
-				.join("\n");
-		assert.equal(withoutIndexTriggers(after), withoutIndexTriggers(before));
-		for (const line of before.split("\n").filter((line) => line.startsWith("trigger ")))
-			assert.ok(after.includes(line), `trigger dropped or changed: ${line.slice(0, 80)}`);
-	});
-
-	test("a snapshot blob over 1 MiB writes no workflow journal table, and leaves an earlier journal's version alone", async () => {
-		const large = new Uint8Array(1024 * 1024 + 1).fill(7);
-		const hash = createHash("sha256").update(large).digest("hex");
-		// A database that never held a run journal.
-		const fresh = await openNodeSqliteDatabase(join(root, "fresh.sqlite"));
-		try {
-			await (await SqlSnapshotBlobStore.open(fresh)).putBlobs([{ hash, data: large }]);
-			assert.deepEqual(await fresh.all("SELECT name FROM sqlite_master WHERE name LIKE 'wf\\_%' ESCAPE '\\'"), []);
-		} finally {
-			await fresh.close();
-		}
-		// A journal at the schema version of builds before chunked payloads.
-		const database = await openNodeSqliteDatabase(sessionDatabase);
-		try {
-			await database.exec("UPDATE wf_meta SET schema_version = 1");
-			const before = await dumpLegacyWorkflowTables(database);
-			await (await SqlSnapshotBlobStore.open(database)).putBlobs([{ hash, data: large }]);
-			assert.deepEqual(await database.all("SELECT schema_version FROM wf_meta"), [{ schema_version: 1 }]);
-			assert.equal(await dumpLegacyWorkflowTables(database), before);
 		} finally {
 			await database.close();
 		}

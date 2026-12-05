@@ -1,24 +1,13 @@
-/**
- * Lazy deletion of all legacy 0.10.31 git-format worktree snapshots:
- * - `isLegacySnapshotEntry` is the ONLY code in Atomic that names `"worktree_snapshot"` (`NoLegacyPath`).
- * - Legacy entries are rewritten IN PLACE at the same `(session_id, seq)` into a `custom` entry
- *   with `customType: "atomic.snapshot.removed"`, preserving `id`, `parentId`, `timestamp`
- *   (`ConversationPreserved` + `MixedVersionSafe` with 0.10.31).
- * - Never blocks session open or startup (`LazyNotBlocking`).
- * - Per-session open sweep tombstones entries and clears per-session index rows in transactions
- *   and NEVER deletes shared `snapshot_blobs` rows directly.
- * - Background sweep skips sessions modified within the last 24 hours (mixed-version safety with
- *   0.10.31), tombstones older sessions' entries in budgeted batches, and runs Phase 2 blob sweep
- *   ONLY for blobs past the grace period under the collection lease that NO remaining non-tombstoned
- *   legacy entry anywhere references (`OldBlobDeletedOnlyWhenUnreferenced`).
- * - JSONL session files are rewritten ONLY while holding the existing OS advisory `.session.lock`
- *   and skipped safely where advisory locks are unavailable.
- */
-
 import { randomUUID } from "node:crypto";
 import { open, readFile, rename, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { LEGACY_SNAPSHOT_TOMBSTONE_TYPE } from "./types.js";
+
+/**
+ * The single entry type tag classified as legacy 0.10.31 snapshot data.
+ * Only `isLegacySnapshotEntry` and the lazy SQL sweeper reference this constant.
+ */
+export const LEGACY_SNAPSHOT_ENTRY_TYPE = "worktree_snapshot";
 
 /** Mixed-version quiet window: background sweep skips sessions modified within the last 24 hours. */
 export const LEGACY_SWEEP_QUIET_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -34,22 +23,14 @@ export interface LegacyTombstoneEntry {
 	readonly customType: typeof LEGACY_SNAPSHOT_TOMBSTONE_TYPE;
 }
 
-/**
- * Exact classifier for legacy 0.10.31 worktree snapshot entries.
- * Returns `true` if and only if `entry` is an object with `type === "worktree_snapshot"`.
- * Never inspects any payload field of the entry (`NoLegacyPath`).
- */
 export function isLegacySnapshotEntry(entry: unknown): boolean {
 	return (
-		typeof entry === "object" && entry !== null && (entry as { readonly type?: unknown }).type === "worktree_snapshot"
+		typeof entry === "object" &&
+		entry !== null &&
+		(entry as { readonly type?: unknown }).type === LEGACY_SNAPSHOT_ENTRY_TYPE
 	);
 }
 
-/**
- * Rewrites a legacy `worktree_snapshot` entry in place into the `custom/atomic.snapshot.removed`
- * tombstone while keeping `id`, `parentId`, and `timestamp` verbatim so conversation trees,
- * fork segments, and Atomic 0.10.31 readers stay intact.
- */
 export function tombstoneLegacyEntry(entry: {
 	readonly id: string;
 	readonly parentId: string | null;
@@ -64,51 +45,68 @@ export function tombstoneLegacyEntry(entry: {
 	};
 }
 
-/** Minimal SQL adapter used by the SQLite and Postgres legacy sweepers. */
+export interface LegacySweepCursor {
+	readonly sessionId: string;
+	readonly seq: number;
+}
+
+export interface LegacyEntryRow {
+	readonly seq: number;
+	readonly id: string;
+	readonly parentId: string | null;
+	readonly timestamp: string;
+}
+
+export interface LegacySessionEntriesPage {
+	readonly entries: readonly LegacyEntryRow[];
+	readonly nextBeforeSeq: number | null;
+}
+
+export interface LegacyBlobRefScanResult {
+	readonly hashes: ReadonlySet<string>;
+	readonly legacyCount: number;
+	readonly complete: boolean;
+	readonly nextCursor?: LegacySweepCursor;
+}
+
 export interface LegacySweepSqlAdapter {
 	readonly dialect: "sqlite" | "postgres";
-	/** Runs `fn` inside one atomic database transaction. */
 	transaction<T>(fn: (tx: LegacySweepSqlTx) => Promise<T>): Promise<T>;
-	/** Lists sessions with legacy entries whose `updated_at` is older than `modifiedBeforeIso`. */
 	listSessionsWithLegacyEntries(options: {
 		readonly modifiedBeforeIso?: string;
 		readonly limit: number;
+		readonly scanPageSize?: number;
+		readonly maxScanPages?: number;
 	}): Promise<readonly string[]>;
-	/** Attempts to claim the existing `snapshot_collection` lease for Phase 2 blob deletion. */
+	hasLegacyBlobOrRunTables?(): Promise<boolean>;
+	scanRemainingLegacyBlobRefs(options: {
+		readonly cursor?: LegacySweepCursor;
+		readonly pageSize: number;
+		readonly maxPages: number;
+	}): Promise<LegacyBlobRefScanResult>;
 	tryAcquireCollectionLease?(ownerId: string, ttlSeconds: number): Promise<boolean>;
-	/** Releases the `snapshot_collection` lease after Phase 2 finishes. */
 	releaseCollectionLease?(ownerId: string): Promise<void>;
 }
 
 export interface LegacySweepSqlTx {
-	/** Returns up to `limit` legacy entries for `sessionId`, ordered newest-first (`seq DESC`). */
 	selectLegacyEntriesNewestFirst(
 		sessionId: string,
 		limit: number,
-	): Promise<
-		readonly {
-			readonly seq: number;
-			readonly id: string;
-			readonly parentId: string | null;
-			readonly timestamp: string;
-		}[]
-	>;
-	/** Rewrites `(sessionId, seq)` in `entries` to the tombstone JSON with `chunks = 0`. */
+		options?: { readonly beforeSeq?: number; readonly scanLimit?: number },
+	): Promise<LegacySessionEntriesPage>;
 	rewriteEntryToTombstone(sessionId: string, seq: number, tombstoneJson: string): Promise<void>;
-	/** Clears `entry_chunks`, `capture_headings`, `snapshot_session_records`, `snapshot_session_refs`, `snapshot_session_links` for `seqs`. */
 	clearEntryDerivedRows(sessionId: string, seqs: readonly number[]): Promise<void>;
-	/** Clears `sessions.summary_state` and increments `sessions.revision` for `sessionId` and its fork children. */
-	bumpSessionAndChildrenRevision(sessionId: string): Promise<void>;
-	/** Counts remaining non-tombstoned legacy `worktree_snapshot` rows across ALL sessions. */
-	countRemainingLegacyEntries(): Promise<number>;
-	/**
-	 * Returns up to `limit` blob hashes from `snapshot_blobs` older than `olderThanIso` that are
-	 * referenced by ZERO remaining non-tombstoned legacy entries anywhere (`OldBlobDeletedOnlyWhenUnreferenced`).
-	 */
-	selectUnreferencedOldBlobs(olderThanIso: string, limit: number): Promise<readonly string[]>;
-	/** Deletes those exact unreferenced blob hashes from `snapshot_blob_chunks` and `snapshot_blobs`. */
+	bumpSessionAndChildrenRevision(sessionId: string): Promise<readonly string[]>;
+	collectRecentReferencedHashes?(sinceIso: string): Promise<{
+		readonly hashes: ReadonlySet<string>;
+		readonly legacyCount: number;
+	}>;
+	selectUnreferencedOldBlobs(
+		olderThanIso: string,
+		limit: number,
+		excludedHashes: ReadonlySet<string>,
+	): Promise<readonly string[]>;
 	deleteBlobsByHash(hashes: readonly string[]): Promise<number>;
-	/** Empties `snapshot_run_refs`, `snapshot_run_state`, `snapshot_carried_refs`, `snapshot_index_sources` once zero legacy entries remain. */
 	clearLegacyRunTablesIfEmpty(): Promise<void>;
 }
 
@@ -117,28 +115,43 @@ export interface LegacySqlSweepResult {
 	readonly sessionsTouched: number;
 	readonly deletedBlobs: number;
 	readonly remainingLegacyEntries?: number;
+	readonly touchedSessionIds?: readonly string[];
+	readonly scanIncomplete?: boolean;
+	readonly epoch?: string;
+	readonly skippedReason?: "lock-unavailable" | "within-quiet-window" | "no-legacy-entries";
 }
 
-/**
- * Per-session lazy sweep triggered after opening/resuming a session (never on startup).
- * Tombstones legacy entries newest-first in transactional batches and clears per-session index rows.
- * NEVER deletes shared `snapshot_blobs` rows directly (those go only via Phase 2 reachability sweep).
- */
+export interface LegacyBackgroundSweepOptions {
+	readonly nowMs?: number;
+	readonly quietWindowMs?: number;
+	readonly graceSeconds?: number;
+	readonly maxSessions?: number;
+	readonly batchSize?: number;
+	readonly maxBlobsPerPass?: number;
+	readonly scanPageSize?: number;
+	readonly maxScanPages?: number;
+}
+
 export async function sweepLegacySessionInSql(
 	sql: LegacySweepSqlAdapter,
 	sessionId: string,
-	options: { readonly batchSize?: number; readonly maxBatches?: number } = {},
+	options: { readonly batchSize?: number; readonly maxBatches?: number; readonly scanLimit?: number } = {},
 ): Promise<LegacySqlSweepResult> {
 	const batchSize = options.batchSize ?? 64;
-	const maxBatches = options.maxBatches ?? 32;
+	const maxBatches = options.maxBatches ?? 64;
+	const scanLimit = options.scanLimit ?? 512;
 	let tombstonedEntries = 0;
+	let beforeSeq: number | undefined;
+	const touched = new Set<string>();
 
 	for (let batch = 0; batch < maxBatches; batch += 1) {
-		const updated = await sql.transaction(async (tx) => {
-			const rows = await tx.selectLegacyEntriesNewestFirst(sessionId, batchSize);
-			if (rows.length === 0) return 0;
+		const outcome = await sql.transaction(async (tx) => {
+			const page = await tx.selectLegacyEntriesNewestFirst(sessionId, batchSize, { beforeSeq, scanLimit });
+			if (page.entries.length === 0) {
+				return { updated: 0, nextBeforeSeq: page.nextBeforeSeq, touchedIds: [] as readonly string[] };
+			}
 			const seqs: number[] = [];
-			for (const row of rows) {
+			for (const row of page.entries) {
 				const tombstone = tombstoneLegacyEntry({
 					id: row.id,
 					parentId: row.parentId,
@@ -148,36 +161,26 @@ export async function sweepLegacySessionInSql(
 				seqs.push(row.seq);
 			}
 			await tx.clearEntryDerivedRows(sessionId, seqs);
-			await tx.bumpSessionAndChildrenRevision(sessionId);
-			return rows.length;
+			const touchedIds = await tx.bumpSessionAndChildrenRevision(sessionId);
+			return { updated: page.entries.length, nextBeforeSeq: page.nextBeforeSeq, touchedIds };
 		});
-		tombstonedEntries += updated;
-		if (updated < batchSize) break;
+		tombstonedEntries += outcome.updated;
+		for (const id of outcome.touchedIds) touched.add(id);
+		if (outcome.nextBeforeSeq === null) break;
+		beforeSeq = outcome.nextBeforeSeq;
 	}
 
 	return {
 		tombstonedEntries,
 		sessionsTouched: tombstonedEntries > 0 ? 1 : 0,
 		deletedBlobs: 0,
+		touchedSessionIds: [...touched],
 	};
 }
 
-/**
- * Background lazy sweep across unopened sessions + Phase 2 reachability-only blob cleanup.
- * - Skips any session modified within `quietWindowMs` (default 24h) for mixed-version safety.
- * - Phase 2 runs under the collection lease and deletes a legacy blob ONLY when it is older than
- *   `graceSeconds` AND no remaining non-tombstoned legacy entry anywhere references it.
- */
 export async function sweepLegacySnapshotsBackgroundInSql(
 	sql: LegacySweepSqlAdapter,
-	options: {
-		readonly nowMs?: number;
-		readonly quietWindowMs?: number;
-		readonly graceSeconds?: number;
-		readonly maxSessions?: number;
-		readonly batchSize?: number;
-		readonly maxBlobsPerPass?: number;
-	} = {},
+	options: LegacyBackgroundSweepOptions = {},
 ): Promise<LegacySqlSweepResult> {
 	const nowMs = options.nowMs ?? Date.now();
 	const quietWindowMs = options.quietWindowMs ?? LEGACY_SWEEP_QUIET_WINDOW_MS;
@@ -185,46 +188,88 @@ export async function sweepLegacySnapshotsBackgroundInSql(
 	const maxSessions = options.maxSessions ?? 16;
 	const batchSize = options.batchSize ?? 64;
 	const maxBlobsPerPass = options.maxBlobsPerPass ?? 256;
-
-	const modifiedBeforeIso = new Date(nowMs - quietWindowMs).toISOString();
-	const sessions = await sql.listSessionsWithLegacyEntries({
-		modifiedBeforeIso,
-		limit: maxSessions,
-	});
+	const scanPageSize = options.scanPageSize ?? 512;
+	const maxScanPages = options.maxScanPages ?? 64;
 
 	let tombstonedEntries = 0;
 	let sessionsTouched = 0;
-	for (const sessionId of sessions) {
-		const res = await sweepLegacySessionInSql(sql, sessionId, { batchSize, maxBatches: 8 });
-		tombstonedEntries += res.tombstonedEntries;
-		if (res.tombstonedEntries > 0) sessionsTouched += 1;
+	const touched = new Set<string>();
+
+	if (maxSessions > 0) {
+		const modifiedBeforeIso = new Date(nowMs - quietWindowMs).toISOString();
+		const sessions = await sql.listSessionsWithLegacyEntries({
+			modifiedBeforeIso,
+			limit: maxSessions,
+			scanPageSize,
+			maxScanPages,
+		});
+
+		for (const sessionId of sessions) {
+			const res = await sweepLegacySessionInSql(sql, sessionId, {
+				batchSize,
+				maxBatches: 16,
+				scanLimit: scanPageSize,
+			});
+			tombstonedEntries += res.tombstonedEntries;
+			if (res.tombstonedEntries > 0) sessionsTouched += 1;
+			for (const id of res.touchedSessionIds ?? []) touched.add(id);
+		}
 	}
 
-	// Phase 2: reachability-only blob deletion under grace + collection lease.
+	if (sql.hasLegacyBlobOrRunTables && !(await sql.hasLegacyBlobOrRunTables())) {
+		return {
+			tombstonedEntries,
+			sessionsTouched,
+			deletedBlobs: 0,
+			touchedSessionIds: [...touched],
+		};
+	}
+
 	const ownerId = `legacy-sweep-${process.pid}-${randomUUID()}`;
 	let leaseHeld = false;
 	if (sql.tryAcquireCollectionLease) {
 		leaseHeld = await sql.tryAcquireCollectionLease(ownerId, 300);
 		if (!leaseHeld) {
-			return { tombstonedEntries, sessionsTouched, deletedBlobs: 0 };
+			return {
+				tombstonedEntries,
+				sessionsTouched,
+				deletedBlobs: 0,
+				touchedSessionIds: [...touched],
+			};
 		}
 	}
 
 	let deletedBlobs = 0;
 	let remainingLegacyEntries: number | undefined;
+	let scanIncomplete = false;
 	try {
-		const olderThanIso = new Date(nowMs - graceSeconds * 1000).toISOString();
-		const phase2 = await sql.transaction(async (tx) => {
-			const unreferenced = await tx.selectUnreferencedOldBlobs(olderThanIso, maxBlobsPerPass);
-			const deleted = unreferenced.length > 0 ? await tx.deleteBlobsByHash(unreferenced) : 0;
-			const remaining = await tx.countRemainingLegacyEntries();
-			if (remaining === 0) {
-				await tx.clearLegacyRunTablesIfEmpty();
-			}
-			return { deleted, remaining };
+		const scanStartedIso = new Date(Math.min(Date.now(), nowMs) - 5_000).toISOString();
+		const scan = await sql.scanRemainingLegacyBlobRefs({
+			pageSize: scanPageSize,
+			maxPages: maxScanPages,
 		});
-		deletedBlobs = phase2.deleted;
-		remainingLegacyEntries = phase2.remaining;
+		if (!scan.complete) {
+			scanIncomplete = true;
+		} else {
+			const olderThanIso = new Date(nowMs - graceSeconds * 1000).toISOString();
+			const phase2 = await sql.transaction(async (tx) => {
+				const referenced = new Set(scan.hashes);
+				let remaining = scan.legacyCount;
+				if (tx.collectRecentReferencedHashes) {
+					const recent = await tx.collectRecentReferencedHashes(scanStartedIso);
+					for (const hash of recent.hashes) referenced.add(hash);
+					if (recent.legacyCount > remaining) remaining = recent.legacyCount;
+				}
+				const unreferenced = await tx.selectUnreferencedOldBlobs(olderThanIso, maxBlobsPerPass, referenced);
+				const deleted = unreferenced.length > 0 ? await tx.deleteBlobsByHash(unreferenced) : 0;
+				if (remaining === 0) {
+					await tx.clearLegacyRunTablesIfEmpty();
+				}
+				return { deleted, remaining };
+			});
+			deletedBlobs = phase2.deleted;
+			remainingLegacyEntries = phase2.remaining;
+		}
 	} finally {
 		if (leaseHeld && sql.releaseCollectionLease) {
 			await sql.releaseCollectionLease(ownerId).catch(() => {});
@@ -236,6 +281,8 @@ export async function sweepLegacySnapshotsBackgroundInSql(
 		sessionsTouched,
 		deletedBlobs,
 		remainingLegacyEntries,
+		touchedSessionIds: [...touched],
+		...(scanIncomplete ? { scanIncomplete: true } : {}),
 	};
 }
 
@@ -245,23 +292,14 @@ export interface LegacyJsonlSweepResult {
 	readonly skippedReason?: "lock-unavailable" | "within-quiet-window" | "no-legacy-entries";
 }
 
-/**
- * Rewrites legacy `worktree_snapshot` lines in a JSONL session file in place into
- * `custom/atomic.snapshot.removed` tombstones while holding the caller-acquired OS advisory
- * `.session.lock` (`ConversationPreserved`). Deletes any sibling `.idx` file under
- * the same lock so stale offsets never survive the rewrite.
- */
 export async function sweepLegacySessionInJsonl(
 	sessionFilePath: string,
 	options: {
-		/** Acquires the session's exclusive OS advisory `.session.lock`, running `fn` inside it. */
 		readonly withExclusiveAdvisoryLock: <T>(
 			fn: () => Promise<T>,
 		) => Promise<{ readonly acquired: boolean; readonly value?: T }>;
-		/** Optional quiet-window guard for background sweeps (omit for immediate per-session open sweep). */
 		readonly quietWindowMs?: number;
 		readonly nowMs?: number;
-		/** Optional `.idx` file path to unlink under the lock after rewrite. */
 		readonly indexFilePath?: string;
 	},
 ): Promise<LegacyJsonlSweepResult> {

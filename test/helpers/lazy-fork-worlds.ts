@@ -6,16 +6,26 @@ import {
 	completeSessionForkStream,
 	humanForkStream,
 } from "../../packages/coding-agent/src/core/storage/session/branch-fork-source.js";
+import { sessionLinkTables } from "../../packages/coding-agent/src/core/storage/session/entry-links.js";
 import { sessionForkTables } from "../../packages/coding-agent/src/core/storage/session/fork-schema.js";
 import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import {
 	SESSION_FORMAT_VERSION,
 	type SessionRecordHeader,
 } from "../../packages/coding-agent/src/core/storage/session/types.js";
-import { snapshotIndexTables } from "../../packages/coding-agent/src/core/worktree-snapshot/blob-store.js";
-import type { SnapshotBlob } from "../../packages/coding-agent/src/core/worktree-snapshot/types.js";
 import { holdOlderBuildMarker } from "./older-build-marker.js";
-import { messageEntry, snapshotEntry, syntheticSnapshot, textBlob } from "./snapshot-reference-index.js";
+
+let nextMessageId = 1;
+export function messageEntry(tag: string, parentId: string | null): SessionEntry {
+	const id = `${tag}-m-${nextMessageId++}`;
+	return {
+		type: "message",
+		id,
+		parentId,
+		timestamp: "2026-11-01T00:00:00.000Z",
+		message: { role: "user", content: `message ${id}`, timestamp: 1 },
+	};
+}
 
 /**
  * Two worlds of the same session histories on one database, under two prefixes (#6560), both written through the
@@ -54,7 +64,7 @@ export function sessionHeader(id: string): SessionRecordHeader {
 	return { id, version: SESSION_FORMAT_VERSION, createdAt: "2026-11-01T00:00:00.000Z", cwd: "/project" };
 }
 
-/** The two stores of one history, each session's view, and every snapshot blob its entries name. */
+/** The two stores of one history and each session's view. */
 export interface Worlds {
 	readonly database: SqliteDatabase;
 	readonly copy: SqlSessionStore;
@@ -62,7 +72,6 @@ export interface Worlds {
 	readonly copyPrefix: string;
 	readonly sharedPrefix: string;
 	readonly views: Map<string, SessionEntry[]>;
-	readonly blobs: SnapshotBlob[];
 }
 
 /**
@@ -80,19 +89,17 @@ export async function openWorlds(database: SqliteDatabase, prefix: string): Prom
 		copyPrefix,
 		sharedPrefix,
 		views: new Map(),
-		blobs: [],
 	};
 }
 
 /**
- * `count` random entries after `view`: snapshots of one of two checkouts, each with a blob of its own, messages, and
- * now and then a label, which a branch fork drops, editing the entry after it to follow the one before.
+ * `count` random entries after `view`: messages, custom entries, and now and then a label, which a branch fork drops,
+ * editing the entry after it to follow the one before.
  */
 export function randomEntries(
 	random: () => number,
 	view: readonly SessionEntry[],
 	count: number,
-	blobs: SnapshotBlob[],
 	tag: string,
 ): SessionEntry[] {
 	const added: SessionEntry[] = [];
@@ -104,31 +111,19 @@ export function randomEntries(
 			added.push(createLabelEntry(target.id, `${tag}-label`, new Set(all.map((entry) => entry.id)), parent.id));
 			continue;
 		}
-		if (random() < 0.35) {
-			const blob = textBlob(`${tag}-${blobs.length}-${random()}`);
-			blobs.push(blob);
-			const root = random() < 0.5 ? "/repo" : "/other";
-			const id = `snap-${blobs.length}-${Math.floor(random() * 1e9)}`;
-			added.push(snapshotEntry(root, id, syntheticSnapshot(id, [blob.hash], { root }), parent?.id ?? null));
-		} else added.push(messageEntry(tag, parent?.id ?? null));
+		added.push(messageEntry(tag, parent?.id ?? null));
 	}
 	return added;
 }
 
-/** Stores `entries` in both worlds: a new session `id`, or appended to it. Their blobs are stored first. */
+/** Stores `entries` in both worlds: a new session `id`, or appended to it. */
 export async function writeBoth(worlds: Worlds, id: string, entries: readonly SessionEntry[]): Promise<void> {
-	await putBlobs(worlds);
 	const view = worlds.views.get(id);
 	for (const store of [worlds.copy, worlds.shared]) {
 		if (view === undefined) await store.create(sessionHeader(id), entries);
 		else if (entries.length > 0) await store.append(id, entries, { expectSeq: view.length });
 	}
 	worlds.views.set(id, [...(view ?? []), ...entries]);
-}
-
-/** Every blob of the worlds' history, stored in both. */
-export async function putBlobs(worlds: Worlds): Promise<void> {
-	for (const store of [worlds.copy, worlds.shared]) await store.snapshotBlobs.putBlobs(worlds.blobs);
 }
 
 /** How a fork keeps its parent's entries: see {@link forkBoth}. */
@@ -196,7 +191,7 @@ export function randomForkKind(random: () => number, view: readonly SessionEntry
 export async function randomHistory(worlds: Worlds, seed: number): Promise<string[]> {
 	const random = seeded(seed);
 	const append = (id: string, count: number) =>
-		writeBoth(worlds, id, randomEntries(random, worlds.views.get(id) ?? [], count, worlds.blobs, id));
+		writeBoth(worlds, id, randomEntries(random, worlds.views.get(id) ?? [], count, id));
 	const root = `root-${seed}`;
 	await append(root, 12 + Math.floor(random() * 20));
 	const forks: string[] = [];
@@ -225,10 +220,10 @@ export interface LinkRow {
 	readonly broken: number;
 }
 
-/** The snapshot index's links of session `id` under `prefix`, by seq. */
+/** The entry index's links of session `id` under `prefix`, by seq. */
 export async function linksOf(database: SqliteDatabase, prefix: string, id: string): Promise<Map<number, LinkRow>> {
 	const rows = await database.all<SqliteRow>(
-		`SELECT seq, entry_id, parent_id, anchor_seq, children, broken FROM ${snapshotIndexTables(prefix).sessionLinks} WHERE session_id = ? ORDER BY seq`,
+		`SELECT seq, entry_id, parent_id, anchor_seq, children, broken FROM ${sessionLinkTables(prefix).sessionLinks} WHERE session_id = ? ORDER BY seq`,
 		id,
 	);
 	return new Map(
