@@ -205,11 +205,37 @@ export async function runCommandAsync(
 	});
 }
 
-/** Flushes host page-cache data for `filePath` so FIEMAP / block reads see durable extents. */
+function flushError(filePath: string, error: unknown): SnapshotError {
+	return new SnapshotError({
+		code: "io",
+		message: `Could not flush "${filePath}" to disk: ${error instanceof Error ? error.message : String(error)}`,
+		retryable: false,
+		cause: error,
+	});
+}
+
+/**
+ * Flushes host page-cache data for `filePath` so FIEMAP / block reads see durable extents. Windows flushes a file
+ * only through a handle opened for writing; a file Windows won't open for writing (read-only) has nothing to flush.
+ */
 export async function fdatasyncFile(filePath: string): Promise<void> {
-	const handle = await open(filePath, "r");
+	let handle: FileHandle;
+	try {
+		handle = await open(filePath, process.platform === "win32" ? "r+" : "r");
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		if (process.platform === "win32" && (code === "EPERM" || code === "EACCES")) {
+			await lstat(filePath).catch((statError: unknown) => {
+				throw flushError(filePath, statError);
+			});
+			return;
+		}
+		throw flushError(filePath, error);
+	}
 	try {
 		await handle.datasync().catch(() => handle.sync());
+	} catch (error) {
+		throw flushError(filePath, error);
 	} finally {
 		await handle.close();
 	}
