@@ -4,7 +4,7 @@ sidebarTitle: "Create prompt templates"
 description: "Create reusable Markdown slash commands with bash-style argument placeholders, defaults, and slicing."
 ---
 
-Use prompt templates to turn recurring prompts into custom `/command` shortcuts with no code or build step. Each template is a Markdown file whose filename (without `.md`) becomes its slash command.
+This guide is for developers turning recurring prompts into reusable `/command` shortcuts with no code or build step. Each prompt template is a Markdown file whose filename (without `.md`) becomes its slash command.
 
 Choose a [skill](/skills) instead when the model should decide when to load instructions automatically, or an [extension](/extensions) when you need TypeScript code.
 
@@ -57,13 +57,13 @@ argument-hint: "<PR-URL>"
 ---
 ```
 
-Autocomplete displays hints aligned ahead of each description:
+Autocomplete renders each command's `argument-hint` ahead of its description:
 
 ```text
-→ pr   <PR-URL>       Review PRs from URLs with structured issue and code analysis
-  is   <issue>        Analyze GitHub issues (bugs or feature requests)
-  wr   [instructions] Finish the current task end-to-end
-  cl                  Audit changelog entries before release
+∀ pr          <PR-URL> — Review PRs from URLs with structured issue and code analysis
+  is          <ISSUE-URL> — Analyze GitHub issues (bugs or feature requests)
+  wr          [instructions] — Finish the current task end-to-end
+  cl          Audit changelog entries before release
 ```
 
 <Warning>
@@ -84,7 +84,7 @@ Template expansion behaves as follows across modes and views:
 
 - **Multiline arguments:** The command name ends at the first space, tab, or line break, so arguments can start on the next line with `Shift+Enter`, and line breaks inside arguments stay intact.
 - **Subagent views:** While viewing a subagent, invoking a prompt template expands and sends the prompt to that subagent instead of `main` (see [Commands while viewing a subagent](/background-tasks/reference#commands-while-viewing-a-subagent)).
-- **Non-interactive and queued inputs:** Prompt templates also expand in print (`-p`), JSON, and RPC modes as well as queued `steer` and `followUp` messages. From extensions, `atomic.sendUserMessage()` expands templates only when you pass `{ expandPromptTemplates: true }`. Skill commands (`/skill:...`) expand before prompt templates.
+- **Non-interactive and queued inputs:** Prompt templates also expand in print (`-p`), JSON, and Remote Procedure Call (RPC) modes as well as queued `steer` and `followUp` messages. From extensions, `atomic.sendUserMessage()` expands templates only when you pass `{ expandPromptTemplates: true }`. Skill commands (`/skill:...`) expand before prompt templates.
 
 ## Arguments and placeholders
 
@@ -116,13 +116,13 @@ Running `/component Button "onClick handler" "disabled support"` replaces `$1` w
 
 To pass an empty positional argument without shifting later positions, use `""` or `''`. For `Review $2. Focus: ${1:-correctness}.`, running `/review "" src/index.ts` expands to `Review src/index.ts. Focus: correctness.`
 
-### Quoting and splitting rules
+### Quote and split arguments {#quoting-and-splitting-rules}
 
 Atomic tokenizes template arguments with the following rules:
 
 - Arguments split on space (` `) and tab (`\t`) only, **not on newlines (`\n`)**. Multiline text without spaces or tabs between lines stays in one argument.
 - Quotes (`"` or `'`) start a quoted argument only at the start of a token, so apostrophes inside words (`doesn't`) stay literal. Unquoted characters immediately after a closing quote stay in the same argument (`"hello"world` becomes `helloworld`).
-- An unclosed quote is treated as a literal character, and the remaining text tokenizes normally.
+- Atomic treats an unclosed quote as a literal character and tokenizes the remaining text normally.
 - Backslash escaping applies only to a matching quote inside a quoted argument (`\"` inside `"..."` or `\'` inside `'...'`). All other backslashes (including `\\` and unquoted backslashes) stay literal.
 
 ## Locations and loading rules
@@ -137,8 +137,8 @@ Atomic loads prompt templates from the following sources:
 
 Discovery and precedence follow these rules:
 
-- Auto-discovery in `~/.atomic/agent/prompts/` and `.atomic/prompts/` is non-recursive and skips dotfiles, `node_modules`, broken symlinks, and files matched by `.gitignore`, `.ignore`, or `.fdignore` inside `prompts/`. Direct symlinks to `.md` files are followed.
-- Explicit `--prompt-template <dir>` paths read all `.md` files in that directory without applying dotfile or `.gitignore` filters. Passing a non-`.md` file path to `--prompt-template` is ignored silently.
+- Auto-discovery in `~/.atomic/agent/prompts/` and `.atomic/prompts/` is non-recursive and skips dotfiles, `node_modules`, broken symlinks, and files matched by `.gitignore`, `.ignore`, or `.fdignore` inside `prompts/`. Atomic follows direct symlinks to `.md` files.
+- Explicit `--prompt-template <dir>` paths read all `.md` files in that directory without applying dotfile or `.gitignore` filters. Atomic ignores a non-`.md` file path passed to `--prompt-template` silently.
 - Built-in [slash commands](/slash-commands) and extension slash commands always take precedence over prompt templates with the same name. Among templates themselves, `-e` packages win first, then project overrides global, both override configured and bundled packages, and explicit `--prompt-template` paths apply last (see [Resource precedence order](/packages/reference#resource-precedence-order)).
 
 <Note>

@@ -4,9 +4,9 @@ sidebarTitle: "Use skills"
 description: "Install, discover, and invoke reusable Agent Skills instructions, scripts, and reference documents in Atomic."
 ---
 
-Use skills to give Atomic reusable procedures, helper scripts, and reference documents that load on demand instead of filling the context window on every turn.
+This guide is for developers using and organizing reusable skills in Atomic. Skills bundle specialized procedures, helper scripts, and reference documents that load on demand instead of filling the context window on every turn.
 
-This guide covers how to run bundled skills, organize skill folders, reference files with `skill://` addresses, and fix common loading issues. To write a skill from scratch, see [Write a custom skill](/skills/authoring). To check every frontmatter field and validation rule, see [Skill format reference](/skills/reference).
+By the end of this page, you can run bundled skills, organize global and project skill folders, reference bundled files with `skill://` Uniform Resource Identifier (URI) addresses, and troubleshoot common loading errors. To write a custom skill from scratch, see [Write a custom skill](/skills/authoring). To check every frontmatter field and validation rule, see [Skill format reference](/skills/reference).
 
 Atomic implements the [Agent Skills standard](https://agentskills.io/specification). It reports validation warnings while still loading valid skills leniently.
 
@@ -24,6 +24,13 @@ Atomic implements the [Agent Skills standard](https://agentskills.io/specificati
     Install, update, and filter skill collections distributed as Atomic packages.
   </Card>
 </Columns>
+
+## Before you begin
+
+Before adding or running project skills, confirm the following:
+
+- Atomic is installed and available on your `PATH`.
+- For project skills under `.atomic/skills/` or `.agents/skills/`, you have granted [project trust](/security#project-trust) with `/trust` or `--approve`.
 
 ## Quick start
 
@@ -207,7 +214,7 @@ In a [trusted project](/security#project-trust), save the following example as `
 ```markdown
 ---
 name: review-guide
-description: Check installation instructions for Linux and Windows without editing.
+description: Check Linux and Windows installation instructions without editing.
 ---
 
 Take the path to the installation guide as input. Ask if no path was given.
@@ -224,7 +231,9 @@ Run `/reload`, then invoke the skill with a target path:
 /skill:review-guide GUIDE_PATH
 ```
 
-Replace `GUIDE_PATH` with the path to the guide you want reviewed, for example `docs/install.md`.
+Replace the following:
+
+- `GUIDE_PATH`: the path to the guide you want reviewed, for example `docs/install.md`.
 
 If a run is interrupted, open the original chat and check `/tasks` before retrying because a subagent might still be running. For launch and recovery patterns, see [Orchestration](/orchestration).
 
@@ -239,9 +248,9 @@ The following table lists every bundled skill:
 | Skill | Invocation | Purpose |
 | --- | --- | --- |
 | `agent-browser` | Auto or `/skill:agent-browser` | Automate Chrome, Chromium, Mobile Safari in iOS Simulator, Electron apps, and cloud browsers with `agent-browser`. |
-| `agent-desktop` | Auto or `/skill:agent-desktop` | Operate native macOS, Windows, and Linux desktop GUIs with `agent-desktop`. |
+| `agent-desktop` | Auto or `/skill:agent-desktop` | Operate native macOS, Windows, and Linux desktop graphical user interfaces (GUIs) with `agent-desktop`. |
 | `bro` | Auto or `/skill:bro` | Restate the last message in plain human language with no jargon. |
-| `create-spec` | Auto or `/skill:create-spec` | Draft a detailed implementation specification or PRD around codebase entrypoints. |
+| `create-spec` | Auto or `/skill:create-spec` | Draft a detailed implementation specification or product requirements document (PRD) around codebase entrypoints. |
 | `feedback` | Auto or `/skill:feedback` | Draft, privacy-scrub, and post an Atomic bug report or enhancement with `gh`. |
 | `herdr` | Auto or `/skill:herdr` | Inspect or control Herdr panes, tabs, workspaces, and commands inside a Herdr pane. |
 | `how` | Auto or `/skill:how` | Walk through how a subsystem works, its runtime flow, and package ownership. |
@@ -251,7 +260,7 @@ The following table lists every bundled skill:
 | `no-comments` | Auto or `/skill:no-comments` | Audit and remove unnecessary comments, fix underlying workarounds, and encode real constraints. |
 | `qlty` | Auto or `/skill:qlty` | Run linting, formatting, complexity metrics, and code-smell checks with the `qlty` CLI. |
 | `research-codebase` | Auto or `/skill:research-codebase` | Document a codebase as-is into a research directory for historical context. |
-| `show-me` | Auto or `/skill:show-me` | Explain the current topic visually with diagrams, code sketches, and focused HTML artifacts. |
+| `show-me` | Auto or `/skill:show-me` | Explain a topic visually with diagrams, code sketches, and focused HTML artifacts. |
 | `skill-creator` | Auto or `/skill:skill-creator` | Create, edit, benchmark, and optimize custom skills and their trigger descriptions. |
 | `subagent` | Auto or `/skill:subagent` (parent only) | Delegate focused work to built-in or custom subagents in single, parallel, or forked runs. |
 | `tdd` | Auto or `/skill:tdd` | Follow red-green-refactor test-driven development and audit existing test suites. |
@@ -269,7 +278,7 @@ Some bundled skills require external CLIs or permissions. The following table li
 | `qlty` | Install the `qlty` CLI separately (`curl https://qlty.sh \| sh` on macOS or Linux, or `powershell -c "iwr https://qlty.sh \| iex"` on Windows) and keep `~/.qlty/bin` on `PATH`. Run `qlty init` per repository. `qlty metrics` and `qlty smells` run offline; `qlty check` and `qlty fmt` need network access on first use to download plugins. |
 | `liteparse` | Requires Node.js 18 or later and `@llamaindex/liteparse` (`npm i -g @llamaindex/liteparse`), plus LibreOffice for Office files, ImageMagick for images, and `uv` for local search helpers. |
 | `agent-browser`, `agent-desktop`, `herdr`, `tmux` | See [Computer use](/computer-use) for install commands, readiness checks, coverage limits, and safety rules. `agent-desktop` leaves OS accessibility permissions to you (`agent-desktop permissions --guide` on macOS). `herdr` runs only inside a Herdr-managed pane (`HERDR_ENV=1`) when requested. |
-| `feedback` | Run `/skill:feedback SUMMARY` to draft a bug report (runs a debugger pass) or enhancement (no subagent) and review the privacy-scrubbed Markdown before posting through your authenticated `gh` CLI login. Redaction strips recognized tokens, keys, emails, and home paths, though custom secrets or business details can remain and content already sent to your model provider can't be undone. |
+| `feedback` | Run `/skill:feedback <summary>` to draft a bug report (runs a debugger pass) or enhancement (no subagent) and review the privacy-scrubbed Markdown before posting through your authenticated `gh` CLI login. Redaction strips recognized tokens, keys, emails, and home paths, though custom secrets or business details can remain and content already sent to your model provider can't be undone. |
 | `skill-creator` | Evaluates skill trigger descriptions in isolated non-interactive `atomic -p` runs (pass `--model provider/id` to test a specific model) and generates a browser review viewer. On Windows, configure an API key or non-interactive credential because evaluation runs can't accept interactive sign-in prompts. |
 
 ## Skill commands
@@ -284,7 +293,7 @@ Every loaded skill registers a `/skill:<name>` slash command. For example, run a
 When two or more distinct skill files share the same name, bare `/skill:<name>` runs the precedence winner and Atomic adds source-qualified commands for each candidate:
 
 ```text
-/skill:review                 # Current precedence winner
+/skill:review                 # Precedence winner
 /skill:review@project         # Project candidate
 /skill:review@user            # User candidate
 /skill:review@builtin         # Bundled candidate
@@ -296,7 +305,7 @@ Keep these selection rules in mind:
 
 - **Qualified selection is exact:** An unknown or ambiguous qualified selector (such as `/skill:review@missing`) reports an error and never falls back to the bare winner. Atomic leaves the original `/skill:...` text unexpanded and sends it verbatim to the model.
 - **Subagent overrides:** Subagent definitions and per-call `skills` overrides accept the same selectors and resolve them against the child's own loaded skills, reporting missing or ambiguous selectors in the child result. The parent-only `subagent` skill can't be injected into a child, even with `subagent@builtin`.
-- **Technical format:** For tie-breaking qualifier rules, the `<skill>` XML wrapper format, and programmatic inspection from extensions and RPC, see [Collision qualifiers and expansion](/skills/reference#collision-qualifiers-and-expansion).
+- **Technical format:** For tie-breaking qualifier rules, the `<skill>` XML wrapper format, and programmatic inspection from extensions and Remote Procedure Call (RPC) clients, see [Collision qualifiers and expansion](/skills/reference#collision-qualifiers-and-expansion).
 
 To turn `/skill:` autocomplete suggestions on or off, use `/settings` or set `enableSkillCommands` in [`settings.json`](/settings) (default `true`):
 
@@ -312,7 +321,9 @@ Setting `enableSkillCommands` to `false` hides `/skill:` suggestions from autoco
 
 When you select a subagent from the agent panel or `/tasks`, `/skill:` suggestions, `@` and `Tab` path completions, and `/skill:<selector>` expansion use that subagent's own skills and working directory. Finished subagents keep the skills and directory they had when they ended.
 
-- Press **Enter** to start a turn when idle or steer a streaming turn. Press `app.message.followUp` (`Alt+Enter`, or `Ctrl+Q` on Windows and WSL) to queue the expanded skill as a follow-up.
+Skill commands inside a subagent view follow these rules:
+
+- Press **Enter** to start a turn when idle or steer a streaming turn. Press `app.message.followUp` (`Alt+Enter`, or `Ctrl+Q` on Windows and Windows Subsystem for Linux (WSL)) to queue the expanded skill as a follow-up.
 - Unknown bare selectors pass through as plain text. Unknown or ambiguous qualified selectors and file-read errors display diagnostics under the subagent transcript without falling back to another skill.
 - If a skill command was queued while the session was paused, restore it to the editor and submit it again after resuming so it expands.
 - Inside an interactive dialog or custom UI prompt, text starting with `/skill:` is treated as plain text. Skills never grant extra tools, workspace access, or permission to start subagents.
@@ -331,4 +342,14 @@ The following table lists common skill loading and invocation issues and how to 
 
 ## Skill repositories
 
+Browse compatible Agent Skills collections in the following repository:
+
 - [Anthropic Skills](https://github.com/anthropics/skills) — document processing (`docx`, `pdf`, `pptx`, and `xlsx`) and web development examples compatible with the Agent Skills standard.
+
+## Next steps
+
+Continue customizing skills with these guides:
+
+- Follow a step-by-step layout and worked example in [Write a custom skill](/skills/authoring).
+- Check every frontmatter field and collision qualifier rule in [Skill format reference](/skills/reference).
+- Bundle skills for your team in [Create and publish packages](/packages/authoring).
