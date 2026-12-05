@@ -4,7 +4,7 @@ sidebarTitle: "Drive over RPC"
 description: "Drive a long-lived Atomic process over stdin and stdout using newline-delimited JSON commands, concurrency lanes, and streamed events."
 ---
 
-This guide is for developers integrating Atomic into editors, IDEs, custom UIs, or non-Node.js services. By the end of this page, you can start Atomic in headless RPC mode, send correlated JSON Lines commands, wait reliably for turns to settle, follow strict framing rules, and shut down the process cleanly.
+This guide is for developers integrating Atomic into editors, integrated development environments (IDEs), custom UIs, or non-Node.js services. By the end of this page, you can start Atomic in headless Remote Procedure Call (RPC) mode, send correlated JSON Lines (JSONL) commands, wait reliably for turns to settle, follow strict framing rules, and shut down the process cleanly.
 
 If you are building a Node.js or TypeScript app, you can embed `AgentSession` in-process with the [TypeScript SDK](/sdk) or use the typed `RpcClient` in [Connect with RPC clients](/rpc/examples). To compare all four programmatic modes, see [Choose an integration mode](/programmatic).
 
@@ -35,10 +35,10 @@ Before you launch an RPC process, confirm that you have:
 To launch Atomic in headless RPC mode, run:
 
 ```bash
-atomic --mode rpc [OPTIONS]
+atomic --mode rpc [options]
 ```
 
-Common startup options include:
+Common startup options from `atomic --help` include:
 
 - `--provider <name>`: Select the provider to search for `--model` (requires `--model`).
 - `--model <pattern>`: Select a model by `provider/id` or pattern, with an optional `:<thinking>` level.
@@ -50,7 +50,7 @@ Common startup options include:
 - `--session-dir <dir>`: Select a JSONL session storage and lookup directory.
 - `--session-store <path>`: Select a SQLite session database file (can't be combined with `--session-dir` or `--no-session`).
 - `--session-prefix <prefix>`: Set a table prefix for `--session-store` (defaults to empty).
-- `--storage '<json>'` or `--storage-file <path>`: Select session storage for this process.
+- `--storage <json>` or `--storage-file <path>`: Select session storage for this process.
 - `--tools <tools>`, `--no-tools`, `--no-builtin-tools`, or `--exclude-tools <tools>`: Control which tools are active.
 
 <Note>
@@ -87,14 +87,14 @@ Atomic dispatches stdin frames across two lanes so cancellations and extension U
 
 | Lane | Commands | Behavior |
 | --- | --- | --- |
-| **Sequential (FIFO) lane** | Ordinary commands (`get_state`, `set_model`, `switch_session`, `compact`, `prompt`, and similar commands) | Runs strictly one at a time in arrival order. `prompt` responds after preflight completes and detaches immediately so later commands run while the turn streams. In standalone RPC mode, `compact` holds this lane until compaction completes. |
+| **Sequential first-in, first-out (FIFO) lane** | Ordinary commands (`get_state`, `set_model`, `switch_session`, `compact`, `prompt`, and similar commands) | Runs strictly one at a time in arrival order. `prompt` responds after preflight completes and detaches immediately so later commands run while the turn streams. In standalone RPC mode, `compact` holds this lane until compaction completes. |
 | **Concurrent / control lane** | Interrupts (`abort`, `cancel_login_provider`, `abort_compaction`, `abort_branch_summary`, `abort_retry`, `abort_bash`, `pause_queued_messages`, `resume_queued_messages`, `clear_queue`), `extension_ui_response`, and concurrent commands (`bash`, `user_bash`, `refresh_models`, `list_usage_accounts`, `get_usage`, `set_compaction_model`, `set_decision_model`, `start_pending_recovery`, `start_pending_recovery_restore`, `stop_all_background`) | Bypasses the sequential queue and runs immediately even while an ordinary command (such as `compact` or a slow `switch_session`) is in flight. |
 
 Because the first sequential frame starts synchronously before the next line is read, a follow-up interrupt sent immediately after a command can't overtake the command's initialization.
 
-### Framing rules
+### Frame format and line delimiters {#framing-rules}
 
-RPC mode uses strict JSONL framing with LF (`\n`) as the only record delimiter. Atomic imposes no line-size cap on RPC JSONL records, so commands, responses, and events serialize in full. Account for memory and latency on large tool outputs or images, and don't enforce smaller line limits unless you intend to reject valid output.
+RPC mode uses strict JSONL framing with line feed (LF, `\n`) as the only record delimiter. Atomic imposes no line-size cap on RPC JSONL records, so commands, responses, and events serialize in full. Account for memory and latency on large tool outputs or images, and don't enforce smaller line limits unless you intend to reject valid output.
 
 Follow these client framing rules:
 
@@ -114,7 +114,7 @@ RPC mode shuts down cleanly when stdin closes or when the process receives a ter
 - **Platform `SIGHUP` rules:** Standalone RPC mode doesn't register `SIGHUP` on Windows, and skips `SIGHUP` on Unix when the process inherits `SIG_IGN` (for example under `nohup`).
 - **Forced exit and exit codes:** A second signal exits immediately (`143` for `SIGTERM`, `129` for `SIGHUP`), and `SIGKILL` always stops the process immediately. Orderly shutdown exits with code `0`. If disposal fails, Atomic emits a [`shutdown_error`](/rpc/protocol#shutdown_error) event and exits with code `1` (or the signal's exit code when a signal started shutdown).
 - **Extension-driven shutdown:** An extension can call `ctx.shutdown()` to end an idle RPC session without another client command. Shutdown waits for any active command response and running turn; a request sent during extension-started compaction outside a turn runs after compaction completes.
-- **Abort before exit:** [`abort`](/rpc/protocol#abort) holds queued messages (like pressing **Esc** in the TUI) so a client can abort and close stdin safely, preserving queued completion notices for the next session instead of failing disposal.
+- **Abort before exit:** [`abort`](/rpc/protocol#abort) holds queued messages (like pressing **Esc** in the terminal UI (TUI)) so a client can abort and close stdin safely, preserving queued completion notices for the next session instead of failing disposal.
 
 ## Run a Python RPC client
 
@@ -155,7 +155,11 @@ def read_events():
 
 
 try:
-    send({"id": "p-1", "type": "prompt", "message": "Say hello in one sentence."})
+    send({
+        "id": "p-1",
+        "type": "prompt",
+        "message": "Say hello in one sentence.",
+    })
     for event in read_events():
         if event.get("type") == "response" and event.get("id") == "p-1":
             if not event.get("success"):

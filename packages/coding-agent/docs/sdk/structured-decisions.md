@@ -17,7 +17,7 @@ The following table compares the three entry points:
 | Entry point | Use when | Error contract |
 | --- | --- | --- |
 | [`decide()`](#decide) | You want typed `choice`, `bool`, or `score` answers (with classifier probabilities) and built-in secret screening. | Always throws `DecisionError` subclasses (or `signal.reason` on caller abort). |
-| [`generateStructuredOutput()`](#select-the-inference-model) | You need arbitrary JSON Schema output from explicit model candidates or `settings`. | Wraps into `DecisionError` only when `settings` is passed and `model` is omitted (timeouts always throw `DecisionTimeoutError`). |
+| [`generateStructuredOutput()`](#select-the-inference-model) | You need arbitrary JSON Schema output from explicit model candidates or `settings`. | Wraps into `DecisionError` only when you pass `settings` and omit `model` (timeouts always throw `DecisionTimeoutError`). |
 | `structured_output` tool | An agent session should infer and return a final schema-validated answer. | Same as `generateStructuredOutput()`, using session `decisionModel` unless the model passes an explicit `model`. |
 
 ## Before you begin
@@ -88,6 +88,30 @@ if (approve >= 0.9 && (result.answers.complete.probability ?? 0) >= 0.8) {
 }
 ```
 
+Confirm that `result.source` is `"classifier"` and each answer carries probability fields:
+
+```json
+{
+  "source": "classifier",
+  "model": "typesafe/jev-latest",
+  "responseModel": "jev-latest",
+  "usage": { "inputTokens": 0, "outputTokens": 0 },
+  "answers": {
+    "intent": {
+      "type": "choice",
+      "choice": "approve",
+      "probabilities": { "approve": 0.96, "change": 0.04 },
+      "confidence": 0.96
+    },
+    "complete": {
+      "type": "bool",
+      "value": true,
+      "probability": 0.91
+    }
+  }
+}
+```
+
 Inside an extension handler, pass `settings: { getDecisionModel: () => ctx.getDecisionModel() }`, `modelRegistry: ctx.modelRegistry`, and `currentModel: ctx.model`. To override `decisionModel` without reading settings files, pass `SettingsManager.inMemory({ decisionModel: "typesafe/jev-latest" })` or pass `model: "typesafe/jev-latest"` directly on the request.
 
 ### Request options
@@ -118,7 +142,7 @@ interface DecisionResult<Q> {
 }
 ```
 
-Each entry in `result.answers.<id>` matches its question type:
+Each entry in `result.answers.<questionId>` (where `<questionId>` matches a key in `questions`) matches its question type:
 
 - **`choice`:** `{ type: "choice", choice: string, probabilities?: Record<string, number>, confidence?: number }`.
 - **`bool`:** `{ type: "bool", value: boolean, probability?: number }`. When a classifier answers, `value` is `probability >= 0.5`.
@@ -133,7 +157,7 @@ Keep action logic in application code. Compare probabilities against per-action 
 - `state` is empty, an array, cyclic, contains `NaN` or `Infinity`, or contains non-plain objects (such as `Date`, `Map`, or class instances).
 - `questions` is empty, has blank or whitespace-only question IDs or option keys, has blank instructions or criteria descriptions, or defines a `score` question with fewer than two levels.
 - `instructions` is blank when supplied, `deadline` isn't a positive safe integer, or `model` is `"auto"`, empty, or has leading or trailing whitespace.
-- `state` contains a credential (`reason: "credential-in-state"`): any known environment credential, `Bearer` token, PEM private key, `sk-` / `ghp_` / `github_pat_` key pattern, or credential configured in `modelRegistry`.
+- `state` contains a credential (`reason: "credential-in-state"`): any known environment credential, `Bearer` token, Privacy-Enhanced Mail (PEM) private key, `sk-` / `ghp_` / `github_pat_` key pattern, or credential configured in `modelRegistry`.
 
 If `modelRegistry.containsConfiguredCredential()` throws during screening, `decide()` rejects with `DecisionProviderError` (`detail: "configured-credential screening failed before any model was asked"`).
 
@@ -152,8 +176,8 @@ The following table lists every `DecisionError` subclass and code:
 | Class | `code` | When | Fields (`error.fields()`) | What to do |
 | --- | --- | --- | --- | --- |
 | `DecisionConfigError` | `invalid-setting` | `decisionModel` has an invalid format (wrong type, surrounding whitespace, missing `provider/model`), or an SDK or RPC setter received an invalid `scope` or `persist` value. | `source` (`"settings" \| "sdk" \| "rpc"`), `field`, optional `scope` (`"global" \| "project"`) | Set an exact classifier `provider/model` ID or `""` to unset it. |
-| `DecisionRequestError` | `invalid-request` | Invalid `state`, credential in `state`, malformed `questions`, blank `instructions`, invalid `deadline`, or invalid `model`. | `field`, `reason` | Fix the request; nothing was sent. |
-| `DecisionModelUnavailableError` | `model-unavailable` | `decisionModel` is unset (`not-configured`), names a model that isn't a registered classifier (`not-in-catalog`), no chat model is selected when required (`no-chat-model`), probabilities are required from a chat model (`no-probabilities`), or the host provides no decision model or registry (`host-unsupported`). | `reason`, optional `model` | Choose a registered classifier in `/settings`, or set it with `setDecisionModel()`. |
+| `DecisionRequestError` | `invalid-request` | Invalid `state`, credential in `state`, malformed `questions`, blank `instructions`, invalid `deadline`, or invalid `model`. | `field`, `reason` | Fix the request; Atomic sent no provider call. |
+| `DecisionModelUnavailableError` | `model-unavailable` | `decisionModel` is unset (`not-configured`), names a model that isn't a registered classifier (`not-in-catalog`), no chat model is active (`no-chat-model`), the request requires probabilities from a chat model (`no-probabilities`), or the host provides no decision model or registry (`host-unsupported`). | `reason`, optional `model` | Choose a registered classifier in `/settings`, or set it with `setDecisionModel()`. |
 | `DecisionTimeoutError` | `timeout` | The wall-clock deadline expired. | `timeoutMs`, `elapsedMs`, `phase`, `attempts` | Retry, or raise `deadline` or `timeoutMs`. `retryable` is `true`. |
 | `DecisionOutputError` | `invalid-output` | The model responded, but output failed schema validation after repairs. | `model`, `detail` | Clarify questions or pick another model. |
 | `DecisionProviderError` | `provider-failure` | The provider request failed, or credential screening threw an error. | `model`, `providerStatus`, `providerCode`, `retryAfterMs`, `detail` | `retryable` is `true` only when `providerCode` is `"rate_limit_exceeded"` or `"insufficient_quota"`; otherwise check provider status and authentication. |
@@ -161,7 +185,7 @@ The following table lists every `DecisionError` subclass and code:
 When a provider reports a throttle or exhausted quota and supplies retry advice, `DecisionProviderError` preserves that delay as `retryAfterMs` (in milliseconds) even if it exceeded the retry cap. For an exhausted quota, wait for a reset, replenish the account, or switch providers instead of retrying immediately.
 
 <Note>
-Legacy `routerModel` entries in `settings.json` migrate to `decisionModel` automatically (an existing `decisionModel` wins, and invalid legacy values are ignored with a one-time warning). `DecisionConfigError` still recognizes the legacy decode-only code `"renamed-setting"` when rehydrating serialized errors from older processes. See [decisionModel](/settings#decisionmodel).
+Legacy `routerModel` entries in `settings.json` migrate to `decisionModel` automatically (an existing `decisionModel` wins, and Atomic ignores invalid legacy values with a one-time warning). `DecisionConfigError` still recognizes the legacy decode-only code `"renamed-setting"` when rehydrating serialized errors from older processes. See [decisionModel](/settings#decisionmodel).
 </Note>
 
 The following example catches `DecisionError` failures and branches on `error.code`:
@@ -200,15 +224,17 @@ try {
     case "timeout":
       if (isDecisionTimeoutError(error)) {
         console.error(
-          `Timed out after ${error.elapsedMs}ms in ${error.phase}. ${error.hint}`,
+          `Timed out after ${error.elapsedMs}ms in ${error.phase}.` +
+            ` ${error.hint}`,
         );
       }
       break;
     case "provider-failure":
       if (isDecisionProviderError(error) && error.retryable) {
-        // retryable is true only when providerCode is "rate_limit_exceeded" or "insufficient_quota".
+        // retryable is true only for rate_limit_exceeded or insufficient_quota.
         console.error(
-          `Retryable provider error (${error.providerCode}); wait ${error.retryAfterMs ?? 0}ms.`,
+          `Retryable provider error (${error.providerCode});` +
+            ` wait ${error.retryAfterMs ?? 0}ms.`,
         );
       } else {
         console.error(error.hint);
@@ -231,11 +257,11 @@ try {
 - **`decide()`:** Always resolves `decisionModel` (or validates explicit `model`) and wraps every failure into a `DecisionError` subclass (except caller aborts, which reject with `signal.reason`).
 - **`generateStructuredOutput()` with `settings` and no explicit `model`:** Resolves `decisionModel` (throwing `DecisionConfigError` or `DecisionModelUnavailableError` immediately if invalid) and wraps inference, output, and provider failures into `DecisionError` subclasses (`DecisionOutputError`, `DecisionProviderError`). Input validation errors still throw plain `Error`.
 - **`generateStructuredOutput()` without `settings` or with an explicit `model`:** Ignores `settings` and throws plain `Error` instances on resolution, inference, output, and provider failures.
-- **Timeouts:** Always reject with `DecisionTimeoutError` regardless of whether `settings` or `model` was passed.
-- **`structured_output` tool:** Delegates to `generateStructuredOutput()` with session `settings` and `timeoutMs` resolved from the session's `httpIdleTimeoutMs`. When the calling model omits `model`, it starts on `decisionModel` and wraps inference failures into `DecisionError`; when the calling model passes an explicit `model`, `settings` is ignored and non-timeout failures throw plain `Error`.
+- **Timeouts:** Always reject with `DecisionTimeoutError` whether or not you pass `settings` or `model`.
+- **`structured_output` tool:** Delegates to `generateStructuredOutput()` with session `settings` and `timeoutMs` resolved from the session's `httpIdleTimeoutMs`. When the calling model omits `model`, Atomic starts on `decisionModel` and wraps inference failures into `DecisionError`; when the calling model passes an explicit `model`, Atomic ignores `settings` and throws plain `Error` for non-timeout failures.
 
 <Warning>
-In `generateStructuredOutput()` and the `structured_output` tool, passing an explicit `model` causes Atomic to ignore `settings` (`decisionModel` isn't consulted), so inference, output, and provider errors throw plain `Error` instances instead of `DecisionError` subclasses. Input validation errors (invalid `maxTokens`, invalid `state`, blank `instructions`, invalid `currentModel`, invalid `timeoutMs`, or missing `model` and `currentModel`) also throw plain `Error` even when `settings` is passed.
+In `generateStructuredOutput()` and the `structured_output` tool, passing an explicit `model` causes Atomic to ignore `settings` (Atomic doesn't consult `decisionModel`), so inference, output, and provider errors throw plain `Error` instances instead of `DecisionError` subclasses. Input validation errors (invalid `maxTokens`, invalid `state`, blank `instructions`, invalid `currentModel`, invalid `timeoutMs`, or missing `model` and `currentModel`) also throw plain `Error` even when you pass `settings`.
 </Warning>
 
 ### Switch `decisionModel` on a live session
@@ -246,7 +272,7 @@ To update `decisionModel` on an active `AgentSession` without restarting or runn
 // Persist a registered classifier to global settings
 session.setDecisionModel("typesafe/jev-latest", "global");
 
-// Clear the decision model for the active session only without writing settings.json
+// Clear the decision model for the active session without writing settings.json
 session.setDecisionModel("", undefined, { persist: false });
 ```
 
@@ -255,7 +281,7 @@ session.setDecisionModel("", undefined, { persist: false });
 - Pass an exact registered classifier `provider/model` ID (such as `"typesafe/jev-latest"` or `"github-copilot/gpt-6-luna-decisions"`), or `""` to unset it.
 - Omit `scope` to update the active layer (project settings if the trusted project already defines `decisionModel`, otherwise global settings), or pass `"global"` or `"project"` explicitly. Pass `{ persist: false }` to update only in-memory session state.
 - Invalid formats throw `DecisionConfigError` (`code: "invalid-setting"`) synchronously. Chat models, image models, compactors, and unknown IDs throw `DecisionModelUnavailableError` (`reason: "not-in-catalog"`) synchronously without changing the active setting.
-- RPC clients can call `set_decision_model` (`client.setDecisionModel(model, scope?, options?)`), which enforces the same classifier-only rules and returns typed `decision_error` payloads that `RpcClient` rehydrates automatically (see [RPC protocol](/rpc/protocol#set_decision_model)).
+- Remote Procedure Call (RPC) clients can call `set_decision_model` (`client.setDecisionModel(model, scope?, options?)`), which enforces the same classifier-only rules and returns typed `decision_error` payloads that `RpcClient` rehydrates automatically (see [RPC protocol](/rpc/protocol#set_decision_model)).
 
 ## Select the inference model {#select-the-inference-model}
 
@@ -263,10 +289,10 @@ In `generateStructuredOutput()`, pass an optional exact `provider/model` string 
 
 - `model`: Primary candidate (chat model or registered classifier such as `typesafe/jev-latest`).
 - `fallbackModels`: Ordered list of exact `provider/model` IDs.
-- Omit `model` to start on `decisionModel` when `settings` is passed, or on `currentModel` otherwise.
+- Omit `model` to start on `decisionModel` when you pass `settings`, or on `currentModel` otherwise.
 - After `model` and `fallbackModels`, Atomic tries `currentModel` if it hasn't already been tried.
 
-Image-generation models, wildcard patterns, reasoning suffixes, surrounding whitespace, and unregistered IDs are invalid. When `model` is explicitly passed (or `settings` is omitted), Atomic skips invalid `model` and `fallbackModels` entries, records each error in `modelAttempts`, and advances to the remaining candidates including `currentModel` (failing with the first error only when no candidate resolves). When `model` is omitted and `settings` is provided, an invalid or unregistered `decisionModel` fails immediately with a [`DecisionError`](#errors) instead of skipping.
+Image-generation models, wildcard patterns, reasoning suffixes, surrounding whitespace, and unregistered IDs are invalid. When you pass an explicit `model` (or omit `settings`), Atomic skips invalid `model` and `fallbackModels` entries, records each error in `modelAttempts`, and advances to the remaining candidates including `currentModel` (failing with the first error only when no candidate resolves). When you omit `model` and pass `settings`, an invalid or unregistered `decisionModel` fails immediately with a [`DecisionError`](#errors) instead of skipping.
 
 ### Use choice-compatible schemas with classifiers
 
@@ -292,7 +318,12 @@ if (!currentModel) {
 }
 
 const schema = Type.Object(
-  { category: Type.Union([Type.Literal("question"), Type.Literal("statement")]) },
+  {
+    category: Type.Union([
+      Type.Literal("question"),
+      Type.Literal("statement"),
+    ]),
+  },
   { additionalProperties: false },
 );
 
@@ -310,7 +341,13 @@ const result = await generateStructuredOutput({
 console.log(result.value.category, result.model);
 ```
 
-`result.value` holds the schema-validated result, `result.model` identifies the candidate that answered, and `result.modelAttempts` records skipped and failed candidates when a fallback chain ran. `result.usage` reports chat token usage when a chat candidate produced the result (classifier billing is reported separately by the classifier operation). A schema-valid result doesn't guarantee policy compliance, so verify the result against your own rules before acting.
+Expected output:
+
+```text
+question typesafe/jev-latest
+```
+
+`result.value` holds the schema-validated result, `result.model` identifies the candidate that answered, and `result.modelAttempts` records skipped and failed candidates when a fallback chain ran. `result.usage` reports chat token usage when a chat candidate produces the result (the classifier operation reports classifier billing separately). A schema-valid result doesn't guarantee policy compliance, so verify the result against your own rules before acting.
 
 The `structured_output` tool accepts required `instructions`, non-empty named `state`, and optional `model` and `fallbackModels` from the calling model. `createStructuredOutputTool({ schema })` fixes the output schema; the calling model can't override the deadline (set it with `timeoutMs`). See [Structured output final results](/sdk/reference#structured-output-final-results).
 
@@ -329,12 +366,12 @@ The following table compares how chat models and classifiers run structured deci
 | **Schema support** | Any valid JSON Schema | Finite Choice schemas only (skipped otherwise) |
 | **Execution mechanism** | One internal result tool matching `schema`, strict sampling where supported, validated without coercion or key stripping | One `classify` call with `state` and derived choice questions (no trimming of `state`) |
 | **Repair loop** | Up to three repair attempts (one initial attempt plus three repairs) for prose-only replies, extra tool calls, truncated output, or invalid payloads | No repair loop; invalid or rejected requests advance directly to the next fallback candidate |
-| **Transport and retries** | HTTP/SSE only (no WebSocket fallback; Anthropic server-side fallbacks disabled); transient transport errors follow `retry` (default `{ enabled: true, maxRetries: 3, baseDelayMs: 2000 }`) | Provider `classify` implementation owns transport retries within the shared abort signal and retry limit |
+| **Transport and retries** | HTTP and Server-Sent Events (SSE) only (no WebSocket fallback; Anthropic server-side fallbacks disabled); transient transport errors follow `retry` (default `{ enabled: true, maxRetries: 3, baseDelayMs: 2000 }`) | Provider `classify` implementation owns transport retries within the shared abort signal and retry limit |
 | **Probabilities and confidence** | Not returned | Returned on `decide()` answers; advisory and never reject an otherwise valid option |
 
 ### Optional fields and `null` placeholders
 
-Use `Type.Optional(...)` for fields that can be omitted. When a strict chat provider encodes an omitted optional field as `null`, Atomic strips that `null` placeholder if the property schema rejects `null` (including inside nested objects and array items). Allow `null` explicitly in the schema if `null` is a valid answer. Always set `additionalProperties: false` on closed objects.
+Use `Type.Optional(...)` for fields the model can omit. When a strict chat provider encodes an omitted optional field as `null`, Atomic strips that `null` placeholder if the property schema rejects `null` (including inside nested objects and array items). Allow `null` explicitly in the schema if `null` is a valid answer. Always set `additionalProperties: false` on closed objects.
 
 ## Cancellation and failures {#cancellation-and-failures}
 
@@ -369,7 +406,7 @@ Use the following table to resolve common decision errors:
 
 | Error or symptom | Cause | Fix |
 | --- | --- | --- |
-| `DecisionModelUnavailableError` (`reason: "not-configured"`) | `decisionModel` is unset and no `model` was passed to `decide()`. | Configure a classifier in `/settings`, call `session.setDecisionModel()`, or pass `model` on the request. |
+| `DecisionModelUnavailableError` (`reason: "not-configured"`) | `decisionModel` is unset and you didn't pass `model` to `decide()`. | Configure a classifier in `/settings`, call `session.setDecisionModel()`, or pass `model` on the request. |
 | `DecisionModelUnavailableError` (`reason: "not-in-catalog"`) | `decisionModel` or `setDecisionModel()` named a chat model, image model, compactor, or unknown ID. | Pass an exact registered classifier `provider/model` ID (such as `typesafe/jev-latest`). |
 | `DecisionRequestError` (`reason: "credential-in-state"`) | `state` matched a secret pattern or configured provider credential. | Strip API keys, bearer tokens, and PEM keys from `state` before calling `decide()`. |
 | `generateStructuredOutput()` throws plain `Error` instead of `DecisionError` | You passed an explicit `model` or omitted `settings`. | Omit `model` and pass `settings` if you want `DecisionError` wrapping, or handle plain `Error` for explicit-model calls. |

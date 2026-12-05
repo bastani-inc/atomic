@@ -21,7 +21,7 @@ Working examples live in [examples/sdk/](https://github.com/bastani-inc/atomic/t
     Run typed classifier or chat decisions with `decide()`, `generateStructuredOutput()`, and `structured_output`.
   </Card>
   <Card title="Stream from a web server" href="/sdk/web-server">
-    Build a streaming NDJSON HTTP endpoint with Next.js App Router and `createAgentSession()`.
+    Build a streaming newline-delimited JSON (NDJSON) HTTP endpoint with Next.js App Router and `createAgentSession()`.
   </Card>
 </Columns>
 
@@ -46,7 +46,7 @@ Follow these steps to install `@bastani/atomic` and run your first in-process se
     ```
   </Step>
   <Step title="Configure TypeScript ESM">
-    In `package.json`, set `"type": "module"`. In `tsconfig.json`, set `"module": "NodeNext"`, `"moduleResolution": "NodeNext"`, and `"strict": true`.
+    In `package.json`, set `"type": "module"` for ECMAScript Modules (ESM). In `tsconfig.json`, set `"module": "NodeNext"`, `"moduleResolution": "NodeNext"`, and `"strict": true`.
   </Step>
   <Step title="Create a session, stream deltas, and dispose cleanly">
     Save the following script and run it with your TypeScript runner or compiled ESM output:
@@ -81,7 +81,11 @@ Follow these steps to install `@bastani/atomic` and run your first in-process se
     }
     ```
 
-    Confirm that the response streams to stdout and the process exits cleanly after `session.dispose()` settles.
+    Confirm that the response streams to stdout and the process exits cleanly after `session.dispose()` settles, for example:
+
+    ```text
+    The current directory contains package.json, tsconfig.json, and src/.
+    ```
   </Step>
 </Steps>
 
@@ -113,19 +117,26 @@ The following sections cover the core capabilities for configuring, isolating, a
 
 ### Create a session
 
-`createAgentSession()` creates an `AgentSession` with bundled subagents, MCP, web access, and Intercom enabled by default, plus standard user, project, and package discovery unless you pass a custom `resourceLoader`.
+`createAgentSession()` creates an `AgentSession` with bundled subagents, Model Context Protocol (MCP), web access, and Intercom enabled by default, plus standard user, project, and package discovery unless you pass a custom `resourceLoader`.
 
 The following example shows default creation alongside a custom tool and session storage selection:
 
 ```typescript
-import { createAgentSession, SessionManager } from "@bastani/atomic";
+import {
+  createAgentSession,
+  ModelRuntime,
+  SessionManager,
+} from "@bastani/atomic";
 
 // Defaults with DefaultResourceLoader
 const { session } = await createAgentSession();
 
 // Custom selection
+const modelRuntime = await ModelRuntime.create();
+const model = modelRuntime.getModel("anthropic", "claude-opus-4-5");
 const { session: custom } = await createAgentSession({
-  model: myModel,
+  model,
+  modelRuntime,
   tools: ["read", "bash"],
   // Or keep defaults and remove specific tools:
   // excludedTools: ["ask_user_question"],
@@ -181,6 +192,7 @@ import type { ResourceAdmission } from "@bastani/atomic";
 
 const resourceAdmission: ResourceAdmission = {
   async acquire(kind, signal, request) {
+    // Replace `capacity` with your host's semaphore or permit pool.
     if (request?.delegated) {
       const permit = capacity.tryAcquire(kind);
       if (!permit) {
@@ -256,7 +268,7 @@ The following table summarizes the four session storage options:
 | Session storage | Package | How to pass it to `createAgentSession()` |
 | --- | --- | --- |
 | Local SQLite (default) | Built into `@bastani/atomic` (`@bastani/atomic/storage`) | `{ kind: "sqlite", path, prefix? }` or caller-owned `openNodeSqliteDatabase()` and `SqlSessionStore.open()` |
-| JSONL directory | Built into `@bastani/atomic` | `{ kind: "jsonl", dir }` or caller-owned `JsonlSessionStore.open()` |
+| JSON Lines (JSONL) directory | Built into `@bastani/atomic` | `{ kind: "jsonl", dir }` or caller-owned `JsonlSessionStore.open()` |
 | In-memory | Built into `@bastani/atomic` | `new MemorySessionStore()` (caller-owned) or `{ kind: "memory" }` (discarded on `dispose()`) |
 | PostgreSQL 16 or newer | [`@bastani/atomic-storage-postgres`](/libraries/storage-postgres) | `{ kind: "adapter", module: POSTGRES_ADAPTER_PACKAGE, ... }` or caller-owned `openPostgresDatabase()` |
 
@@ -343,7 +355,7 @@ Implement `HostInput` according to these contracts:
 - **Routing and cancellation:** Every method receives `{ requestId, sessionId, signal, timeout? }`. Route prompts by `sessionId` (child sessions inherit explicit `humanInput`; see [Session-local task prompts](/sdk/reference#session-local-task-prompts)) and dismiss UI immediately when `signal` aborts. Abort, reload, and disposal invalidate pending replies, including late replies from callbacks that ignored `signal`.
 - **Return contracts:** `confirm` returns a boolean; `select` returns one of the supplied options or `undefined`; `input` and `editor` return a string or `undefined` (preserving whitespace and empty strings). Malformed replies reject with an `Error` tagged with `code: "InvalidHostInput"`; `false`, cancellation, and errors never approve.
 - **Omission rules:** Omitting `humanInput` at creation leaves no input handler unless `uiContext` supplies dialogs. Without either, dialogs reject with an `Error` tagged with `code: "HumanInputUnavailable"`, and `ask_user_question` returns `{ answers: [], cancelled: true, error: "no_ui" }`. Omitting `humanInput` on `bindExtensions()` keeps the active adapter; passing `null` withdraws it. `ui.custom` isn't part of `HostInput`.
-- **Diagnostics and caches:** `onDiagnostic` receives session-attributed notices (it doesn't intercept `console.*`). MCP OAuth PKCE state and web-provider config caches remain session-local, while durable MCP tokens persist by server name.
+- **Diagnostics and caches:** `onDiagnostic` receives session-attributed notices (it doesn't intercept `console.*`). MCP OAuth Proof Key for Code Exchange (PKCE) state and web-provider config caches remain session-local, while durable MCP tokens persist by server name.
 
 ### Read stored session summaries
 
@@ -358,9 +370,13 @@ The following example reopens a saved session so Atomic restores its recorded ch
 ```typescript
 import { createAgentSession, SessionManager } from "@bastani/atomic";
 
-const sessionManager = await SessionManager.open(store, savedSessionId);
+const sessionManager = await SessionManager.open(store, "SESSION_ID");
 const { session } = await createAgentSession({ sessionManager });
 ```
+
+Replace the following:
+
+- `SESSION_ID`: The ID of a stored session in `store`.
 
 Configure snapshot and blueprint behavior with these options:
 
@@ -384,12 +400,14 @@ await session.intercom.setReachable(["doc-1907", "doc-2011"]);
 Intercom policies follow these rules:
 
 - **Home group and one-way reach:** `group` sets the session's home group, overriding `ATOMIC_INTERCOM_GROUP`, Intercom config, and project groups. `reachable` lists up to 1,000 one-way target groups (targets can reply to asks, not initiate messages). Subagents with `group: "x"` live under `<group>/x` and never inherit `reachable`.
-- **Validation:** Group names are trimmed of surrounding whitespace, can't be empty, can't exceed 1,024 characters, and can't use the reserved names `"auto"` or `"true"` (case-insensitively). Atomic removes duplicates and self-references in `reachable` automatically.
+- **Validation:** Atomic trims surrounding whitespace from group names. Names can't be empty, can't exceed 1,024 characters, and can't use the reserved names `"auto"` or `"true"` (case-insensitively). Atomic removes duplicates and self-references in `reachable` automatically.
 - **Live updates:** `setReachable()` updates live policy on the broker and leaves newly unreachable groups. Calling it on a session created without `intercom`, or passing an invalid group name or more than 1,000 reachable groups, throws `IntercomPolicyError` (which extends `TypeError`).
 
 ### Configure subagent children {#subagent-children}
 
 Subagent child sessions inherit the parent's `ModelRuntime`, settings, `agentDir`, `scopedModels`, `fallbackModels`, `customTools`, `resourceAdmission`, `humanInput`, and diagnostics. Working directory resolves in order: child `workspace`, child `cwd`, child `sessionManager.getCwd()`, then parent `cwd` or worktree.
+
+Subagent child sessions follow these additional rules:
 
 - **Permission narrowing:** Child tool lists can only narrow parent permissions, never expand them (`builtins`, `excludedTools`, `tools: []`, and `noTools: "all"` stay enforced).
 - **Human input overrides:** Pass explicit child `extensionBindings.humanInput` to override the parent adapter, or pass `null` to withdraw it. Shared callbacks distinguish children by `sessionId`.
@@ -495,7 +513,7 @@ try {
 Keep these model and extension rules in mind while driving a session:
 
 - **Model and thinking updates:** `setModel(model, { thinkingLevel: "high", persist: true })` clamps unsupported thinking levels and optionally writes global defaults (project overrides still win at startup).
-- **Live compaction and decision model switches:** `setCompactionModel(model, scope?, options?)` and `setDecisionModel(model, scope?, options?)` update the active session immediately without restarting or running `/reload`, saving to `"global"` or `"project"` settings unless `{ persist: false }` is passed. For compaction, pass `""` or `"auto"` for automatic memory compaction or an exact compactor `provider/model` ID. For decisions, pass an exact registered classifier `provider/model` ID or `""` to unset it (when `scope` is omitted, a trusted project override updates in place). Invalid values throw `CompactionConfigError`, `DecisionConfigError`, or `DecisionModelUnavailableError` synchronously without mutating the active setting. See [Compaction](/compaction) and [Make structured decisions](/sdk/structured-decisions).
+- **Live compaction and decision model switches:** `setCompactionModel(model, scope?, options?)` and `setDecisionModel(model, scope?, options?)` update the active session immediately without restarting or running `/reload`, saving to `"global"` or `"project"` settings unless you pass `{ persist: false }`. For compaction, pass `""` or `"auto"` for automatic memory compaction or an exact compactor `provider/model` ID. For decisions, pass an exact registered classifier `provider/model` ID or `""` to unset it (when you omit `scope`, a trusted project override updates in place). Invalid values throw `CompactionConfigError`, `DecisionConfigError`, or `DecisionModelUnavailableError` synchronously without mutating the active setting. See [Compaction](/compaction) and [Make structured decisions](/sdk/structured-decisions).
 - **Closed-session rejections:** Extension APIs reject new actions with an `Error` tagged with `code: "SessionClosed"` after close or reload starts. Give `atomic.exec()` calls timeouts or abort signals. Custom messages with `persistWhenStreaming: true` survive reload.
 
 #### Subscribe to external event streams
@@ -520,12 +538,14 @@ const subscription = session.subscribe(
 
 Event subscriptions follow these rules:
 
-- **Child tasks:** `child.task({ prompt, model?, thinkingLevel?, tools?, noTools?, excludedTools? })` runs a short-lived child session (`<name>#<n>/<eventId>`) equipped with `report_to_subscriber` (call `child.report()` directly when `noTools: "all"`), returning `{ text, sessionId }`. Disposing of the parent aborts children (`AbortError`, with cleanup errors in `cleanupCause`). Sessions not created with `createAgentSession()` fail with `SubscriptionChildUnavailableError`.
+- **Child tasks:** `child.task({ prompt, model?, thinkingLevel?, tools?, noTools?, excludedTools? })` runs a short-lived child session (`<name>#<index>/<eventId>`) equipped with `report_to_subscriber` (call `child.report()` directly when `noTools: "all"`), returning `{ text, sessionId }`. Disposing of the parent aborts children (`AbortError`, with cleanup errors in `cleanupCause`). Sessions not created with `createAgentSession()` fail with `SubscriptionChildUnavailableError`.
 - **Reporting and deduplication:** `child.report(text)` sends an `event_report` custom message (`details: { subscriptionId, eventId, child }`), persisted before returning if streaming. Atomic records processed event IDs in `event_subscription_processed` entries and finished child answers (up to 500 characters) in `event_subscription_child` entries. Persistence failures reject `subscription.done` with `SubscriptionRecordError`. Pass `subscription.id` to `publishEvent()` to bridge custom webhooks.
 
 #### Drain work on reload and shutdown {#finishing-admitted-work}
 
 Disposal and reload drain admitted callbacks, model refreshes, and `atomic.exec()` subprocesses. Register cleanup before acquiring resources, pass timeouts or abort signals to subprocesses, unsubscribe `atomic.events.on()` listeners when finished, and never await disposal from inside a cleanup handler.
+
+Keep these shutdown details in mind:
 
 - **`runtime.dispose()`:** Rejects new replacements, drains pending work, waits up to 3 seconds for in-flight OAuth token refreshes, and stops Intercom broker startup. Pass `{ fromSignal: true }` on `SIGTERM` or `SIGHUP` so `session_shutdown` handlers receive the signal flag.
 - **Unrecovered settings and bash IDs:** Unrecovered `persist: true` settings write failures cause `dispose()` to reject with `AggregateError` (`code: "ShutdownFailed"`). `executeBash()` IDs are correlation IDs: `abortBash(id)` cancels all active calls sharing that ID.
@@ -542,13 +562,15 @@ const result = await session.compact({ query: "keep the auth decisions" });
 console.log(result.form, result.history?.boundaryEntry);
 ```
 
+Compaction and tree navigation behave as follows:
+
 - `session.compact()` rejects with `CompactionStateError` (`code: "nothing-to-compact"`) when nothing new has entered context since the last boundary; concurrent calls coalesce.
 - Call `session.setCompactionModel(model, scope?, options?)` to change the configured compactor live. A chat, classifier, or unknown `compactionModel` ID clears the context with a notice instead of failing. See [Compaction errors](/compaction/reference#compaction-errors), [Compaction](/compaction), and [Session format](/session-format#compactionentry).
 - `session.navigateTree()` rejects if the session is streaming, compacting, or summarizing a branch, leaving the active branch unchanged.
 
 ### Replace and rehydrate sessions
 
-If users wait for sessions to open in your app, see [Show your own loading indicator](/sessions#show-your-own-loading-indicator) to wire progress events from `runtime.subscribe()`.
+When your app displays progress while opening a session, see [Show your own loading indicator](/sessions#show-your-own-loading-indicator) to wire progress events from `runtime.subscribe()`.
 
 Use `createAgentSessionRuntime()` and `AgentSessionRuntime` when your host needs session replacement (`newSession()`, `switchSession()`, `fork()`, cloning with `fork(entryId, { position: "at" })`, `importFromJsonl()`) with rebuilt working-directory services:
 
@@ -666,13 +688,14 @@ await session.prompt("List the files here");
 console.log(JSON.stringify(transcript.parts()));
 ```
 
-Pass `toolResult: (name) => "details" | "content"` to prefer structured `details` over text. Redacted thinking is omitted, and nested tool events (`parentToolCallId`) are ignored. A `toolCall` part gains its `result` (`isError`, `isPartial`) when the tool emits progress or finishes, with `isPartial: true` until completion. If the message fails or aborts, unfinished tool calls receive an error result carrying the error message.
+Pass `toolResult: (name) => "details" | "content"` to prefer structured `details` over text. `createTranscript()` omits redacted thinking and ignores nested tool events (`parentToolCallId`). A `toolCall` part gains its `result` (`isError`, `isPartial`) when the tool emits progress or finishes, with `isPartial: true` until completion. If the message fails or aborts, unfinished tool calls receive an error result carrying the error message.
 
 ## Complete example
 
 The following end-to-end example configures `ModelRuntime`, registers a custom tool using `@bastani/atomic/typebox`, applies in-memory settings, overrides the system prompt, streams text deltas, and disposes cleanly:
 
 ```typescript
+import { join } from "node:path";
 import { Type } from "@bastani/atomic/typebox";
 import {
   AuthStorage,
@@ -684,7 +707,8 @@ import {
   SettingsManager,
 } from "@bastani/atomic";
 
-const authStorage = AuthStorage.create("/custom/agent/auth.json");
+const agentDir = "AGENT_DIR";
+const authStorage = AuthStorage.create(join(agentDir, "auth.json"));
 const modelRuntime = await ModelRuntime.create({
   credentials: authStorage,
   modelsPath: null,
@@ -725,7 +749,7 @@ const settingsManager = SettingsManager.inMemory({
 
 const loader = new DefaultResourceLoader({
   cwd: process.cwd(),
-  agentDir: "/custom/agent",
+  agentDir,
   settingsManager,
   systemPromptOverride: () => "You are a minimal assistant. Be concise.",
 });
@@ -733,7 +757,7 @@ await loader.reload();
 
 const { session } = await createAgentSession({
   cwd: process.cwd(),
-  agentDir: "/custom/agent",
+  agentDir,
   model,
   thinkingLevel: "off",
   modelRuntime,
@@ -759,6 +783,10 @@ try {
   await session.dispose();
 }
 ```
+
+Replace the following:
+
+- `AGENT_DIR`: The directory where Atomic stores auth and config files for this host, for example `"/var/lib/payments-agent"`.
 
 ## Runtime notes and upgrades
 
@@ -798,10 +826,10 @@ When upgrading an older Node.js host, apply these changes:
 
 - **Builtins load automatically:** Remove manual registration of shipped builtin extensions. Disable them selectively with `builtins` and restrict tools with `tools` or `excludedTools` (`tools: []` excludes Intercom too).
 - **Host input:** Supply all five `HostInput` methods (`confirm`, `select`, `input`, `editor`, `questionnaire`) on `extensionBindings.humanInput`, honoring abort signals and returning literal `true` only on explicit approval. Omission rejects with `code: "HumanInputUnavailable"`.
-- **Removed `workflows` builtin:** Remove `workflows` from `builtins`; workflow SDK exports were removed. Convert older workflow files into skills (see [Migrating workflows](/orchestration/migrating-workflows)).
+- **Removed `workflows` builtin:** Remove `workflows` from `builtins`; Atomic removed workflow SDK exports. Convert older workflow files into skills (see [Migrating workflows](/orchestration/migrating-workflows)).
 - **Async disposal:** Always `await session.dispose()` in `finally`. Disposal can reject with `AggregateError` (`code: "ShutdownFailed"`) after attempting all cleanup; don't swallow it or call `process.exit()`.
 - **Diagnostics and packaging:** Capture operational events through `extensionBindings.onDiagnostic`. If creation fails with `code: "BuiltinUnavailable"`, reinstall the full package instead of copying only `dist/index.js`.
-- **Removed experimental client:** `@bastani/atomic/client` was removed. Embed `createAgentSession()` directly or drive [RPC mode](/rpc) (`--mode rpc` or `@bastani/atomic/rpc-entry`).
+- **Removed experimental client:** Atomic removed `@bastani/atomic/client`. Embed `createAgentSession()` directly or drive [RPC mode](/rpc) (`--mode rpc` or `@bastani/atomic/rpc-entry`).
 
 ## Troubleshooting
 
@@ -823,7 +851,7 @@ Use the following table to resolve common SDK errors:
     Look up every factory option, `AgentSession` and `AgentSessionRuntime` method, run mode, and export.
   </Card>
   <Card title="Configure session storage" href="/sdk/storage">
-    Wire SQLite, JSONL, in-memory, and PostgreSQL storage with explicit ownership and error handling.
+    Wire SQLite, JSONL, in-memory, and PostgreSQL session storage with explicit ownership and error handling.
   </Card>
   <Card title="Make structured decisions" href="/sdk/structured-decisions">
     Evaluate typed classifier and chat decisions with `decide()` and `generateStructuredOutput()`.
