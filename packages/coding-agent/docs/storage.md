@@ -4,7 +4,7 @@ sidebarTitle: "Overview"
 description: "Choose where Atomic keeps sessions and Intercom messages, share one PostgreSQL database across machines, move sessions between stores, and handle storage errors."
 ---
 
-Atomic saves every session—messages, tool output, and small snapshot pointers—in **session storage**. Session storage keeps conversations, [snapshot storage](/worktree-snapshots/cloud-storage) keeps workspace snapshots, and snapshot data never goes into session storage. By default, sessions live in a local SQLite file (`~/.atomic/workflows/journal.sqlite`) and require no setup. Intercom keeps its own local files on each machine until you point machines at a shared database.
+Atomic saves every session—messages, tool output, and small snapshot pointers—in **session storage**. Session storage keeps conversations, [snapshot storage](/worktree-snapshots/cloud-storage) keeps worktree snapshots, and snapshot data never goes into session storage. By default, sessions live in a local SQLite file (`~/.atomic/workflows/journal.sqlite`) and require no setup. Intercom keeps its own local files on each machine until you point machines at a shared database.
 
 <Columns cols={2}>
   <Card title="Local SQLite" href="/storage/sqlite">

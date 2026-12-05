@@ -17,7 +17,7 @@ For CLI setup, database role administration, migrations, and custom drivers, see
 | **In-memory** | Built into `@bastani/atomic` | `SessionManager.inMemory()`, `new MemorySessionStore()`, or `{ kind: "memory" }` | Tests, ephemeral runs, or RAM-backed release/rehydrate |
 | **PostgreSQL 16+** | [`@bastani/atomic-storage-postgres`](/libraries/storage-postgres) | `openPostgresDatabase()` + `{ kind: "database", database }` or `{ kind: "adapter", ... }` | Concurrent multi-machine session storage, managed HA, connection poolers, cloud IAM |
 
-Session storage keeps conversations, [snapshot storage](/worktree-snapshots/cloud-storage) (`snapshots.storage`) keeps workspace snapshots, and snapshot data never goes into session storage.
+Session storage keeps conversations, [snapshot storage](/worktree-snapshots/cloud-storage) (`snapshots.storage`) keeps worktree snapshots, and snapshot data never goes into session storage.
 
 ### `@bastani/atomic` vs. `@bastani/atomic/storage`
 
