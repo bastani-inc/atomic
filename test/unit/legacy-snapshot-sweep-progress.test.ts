@@ -400,6 +400,30 @@ describe("background removal of snapshot data from older versions", () => {
 		}
 	});
 
+	test("a database without a session entries table has nothing to clean and its old blobs still go", async () => {
+		const db = await openLegacyStore();
+		try {
+			await db.exec("DROP TABLE session_entries");
+			await insertLegacyBlob(db, blobHash(1), Math.floor((Date.now() - 2 * HOUR_MS) / 1000));
+			const result = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), {});
+			assert.equal(result.scannedRows, 0);
+			assert.equal(result.deletedBlobs, 1);
+			assert.equal(result.done, true);
+		} finally {
+			await db.close();
+		}
+		const dir = mkdtempSync(join(tmpdir(), "atomic-legacy-sweep-empty-"));
+		tempDirs.push(dir);
+		const empty = await openNodeSqliteDatabase(join(dir, "empty.sqlite"));
+		try {
+			const result = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(empty), {});
+			assert.equal(result.done, true);
+			assert.equal(result.scannedRows, 0);
+		} finally {
+			await empty.close();
+		}
+	});
+
 	test("a pass counts the sessions whose own entries it removed, apart from the forks whose cached state it reset", async () => {
 		const db = await openLegacyStore();
 		try {
