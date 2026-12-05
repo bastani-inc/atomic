@@ -24,6 +24,7 @@ import {
 	computeBaseId,
 	ensureLocalBaseImage,
 	loadBaseRefFromStore,
+	sanitizeBaseRepoUrl,
 	verifyLocalBaseCache,
 } from "../../packages/coding-agent/src/core/snapshots/base-image.js";
 import {
@@ -1172,6 +1173,21 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 			}
 			assert.deepEqual(await verifyLocalBaseCache(cacheRoot, { force: true }), { checked: 1, valid: 0, evicted: 1 });
 			await assert.rejects(() => stat(prepared.localBasePath));
+		});
+		it("records a base's Git remote without any credential, dropping a remote it cannot parse safely", () => {
+			const cases: readonly (readonly [string, string | undefined])[] = [
+				["https://user:tok123@host:99999/r", undefined],
+				["https://x-access-token:tok123@git hub.com/o/r", undefined],
+				["user:tok123@host:path/r", "user@host:path/r"],
+				["https://x-access-token:abc@github.com/o/r.git?token=zz&ref=main", "https://github.com/o/r.git?ref=main"],
+				["git@github.com:o/r.git", "git@github.com:o/r.git"],
+				["ssh://git:pw@host:22/o/r", "ssh://host:22/o/r"],
+				["/home/me/repo", "/home/me/repo"],
+				["C:\\repos\\x", "C:\\repos\\x"],
+				["ftp://user:pw@host/r", undefined],
+				["mirror@internal", undefined],
+			];
+			for (const [input, expected] of cases) assert.equal(sanitizeBaseRepoUrl(input), expected, input);
 		});
 	});
 });
