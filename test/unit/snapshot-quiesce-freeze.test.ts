@@ -31,6 +31,7 @@ import { afterEach, describe, test } from "vitest";
 import { openSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import {
 	linuxImageUnchangedSince,
+	linuxMountBlocker,
 	markImageClean,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
@@ -587,5 +588,51 @@ describe("an idle worktree on a real XFS mount", () => {
 		} finally {
 			unmount();
 		}
+	});
+});
+
+describe("mounting worktree images on Linux", () => {
+	const allCaps = (1n << 41n) - 1n;
+	const noSysAdmin = allCaps & ~(1n << 21n);
+
+	test("a root process in a default container is told to run privileged or use a mount helper", () => {
+		const blocker = linuxMountBlocker({
+			isRoot: true,
+			sudoAvailable: false,
+			hasLoopControl: false,
+			capEff: noSysAdmin,
+		});
+		assert.equal(blocker?.code, "privileges");
+		assert.match(blocker?.message ?? "", /loop device \(\/dev\/loop-control\) and the CAP_SYS_ADMIN capability/u);
+		assert.match(blocker?.message ?? "", /--privileged/u);
+		assert.match(blocker?.message ?? "", /snapshots\.mountHelper/u);
+	});
+
+	test("names only what is missing", () => {
+		const noLoop = linuxMountBlocker({ isRoot: true, sudoAvailable: false, hasLoopControl: false, capEff: allCaps });
+		assert.match(noLoop?.message ?? "", /needs a loop device \(\/dev\/loop-control\);/u);
+		const noCap = linuxMountBlocker({ isRoot: false, sudoAvailable: true, hasLoopControl: true, capBnd: noSysAdmin });
+		assert.match(noCap?.message ?? "", /needs the CAP_SYS_ADMIN capability;/u);
+	});
+
+	test("lets a host that can mount go ahead", () => {
+		assert.equal(
+			linuxMountBlocker({ isRoot: true, sudoAvailable: false, hasLoopControl: true, capEff: allCaps }),
+			undefined,
+		);
+		assert.equal(
+			linuxMountBlocker({ isRoot: false, sudoAvailable: true, hasLoopControl: true, capBnd: allCaps }),
+			undefined,
+		);
+		assert.equal(linuxMountBlocker({ isRoot: true, sudoAvailable: false, hasLoopControl: true }), undefined);
+	});
+
+	test("a user without root or sudo keeps the existing privileges message", () => {
+		const blocker = linuxMountBlocker({ isRoot: false, sudoAvailable: false, hasLoopControl: true, capBnd: allCaps });
+		assert.equal(blocker?.code, "privileges");
+		assert.match(
+			blocker?.message ?? "",
+			/requires root privileges \(or CAP_SYS_ADMIN\)\. Run with sudo, configure snapshots\.mountHelper/u,
+		);
 	});
 });

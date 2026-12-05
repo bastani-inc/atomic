@@ -745,6 +745,72 @@ async function cleanClonedLinuxXfsLog(clonePath: string, signal?: AbortSignal): 
 	}
 }
 
+/** Facts about this process that decide whether it can loop-mount a disk image. */
+export interface LinuxMountFacts {
+	readonly isRoot: boolean;
+	readonly sudoAvailable: boolean;
+	readonly hasLoopControl: boolean;
+	/** Effective capability mask of this process (`CapEff`), when readable. */
+	readonly capEff?: bigint;
+	/** Capability bounding set (`CapBnd`), which limits what `sudo` can gain, when readable. */
+	readonly capBnd?: bigint;
+}
+
+const CAP_SYS_ADMIN = 1n << 21n;
+
+/**
+ * Why this process can't loop-mount a disk image, or `undefined` when it can. A root process inside a default
+ * container has neither a loop device nor CAP_SYS_ADMIN, so mount fails with a bare "No such file or directory".
+ */
+export function linuxMountBlocker(facts: LinuxMountFacts): SnapshotError | undefined {
+	if (!facts.isRoot && !facts.sudoAvailable) return linuxPrivilegesError("mount");
+	const caps = facts.isRoot ? facts.capEff : facts.capBnd;
+	const missing = [
+		...(facts.hasLoopControl ? [] : ["a loop device (/dev/loop-control)"]),
+		...(caps !== undefined && (caps & CAP_SYS_ADMIN) === 0n ? ["the CAP_SYS_ADMIN capability"] : []),
+	];
+	if (missing.length === 0) return undefined;
+	return new SnapshotError({
+		code: "privileges",
+		message:
+			`Linux disk-image snapshots mount the worktree from a disk image, which needs ${missing.join(" and ")}; ` +
+			"this process has no access to it, as in a container started without extra privileges. " +
+			"Run the container with --privileged, or configure snapshots.mountHelper so the host mounts the images.",
+		retryable: false,
+	});
+}
+
+async function readLinuxCapability(field: "CapEff" | "CapBnd"): Promise<bigint | undefined> {
+	try {
+		const status = await readFile("/proc/self/status", "utf8");
+		const hex = new RegExp(`^${field}:\\s*([0-9a-f]+)$`, "mu").exec(status)?.[1];
+		return hex === undefined ? undefined : BigInt(`0x${hex}`);
+	} catch {
+		return undefined;
+	}
+}
+
+let linuxMountCheck: Promise<SnapshotError | undefined> | undefined;
+
+/** Fails before any image is built or mounted when this process can't loop-mount a disk image. */
+async function assertLinuxCanMount(): Promise<void> {
+	linuxMountCheck ??= (async () => {
+		const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+		const sudoAvailable = !isRoot && (await linuxNeedsPrivilegePrefix()) !== null;
+		const [hasLoopControl, capEff, capBnd] = await Promise.all([
+			lstat("/dev/loop-control").then(
+				() => true,
+				() => false,
+			),
+			readLinuxCapability("CapEff"),
+			readLinuxCapability("CapBnd"),
+		]);
+		return linuxMountBlocker({ isRoot, sudoAvailable, hasLoopControl, capEff, capBnd });
+	})();
+	const blocker = await linuxMountCheck;
+	if (blocker) throw blocker;
+}
+
 const LINUX_THAW_TIMEOUT_MS = 30_000;
 
 /**
@@ -888,6 +954,7 @@ async function resolveLinuxMkfsXfsArgs(signal?: AbortSignal): Promise<readonly s
 function createLinuxMountController(): SnapshotMountController {
 	return {
 		async createImage({ imagePath, sizeBytes, format, signal }) {
+			await assertLinuxCanMount();
 			if (format !== "xfs-raw") {
 				throw new SnapshotError({
 					code: "os-mismatch",
@@ -935,6 +1002,7 @@ function createLinuxMountController(): SnapshotMountController {
 		},
 
 		async mount({ imagePath, mountPoint, signal }) {
+			await assertLinuxCanMount();
 			await mkdir(mountPoint, { recursive: true });
 			await runLinuxPrivileged(
 				"mount",
