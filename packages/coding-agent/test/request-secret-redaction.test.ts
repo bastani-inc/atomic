@@ -47,6 +47,10 @@ describe("request credentials in error text (#7062)", () => {
 		assert.equal(redactRequestErrorText(text, ["test"]), expected);
 	});
 
+	it("never masks a key shorter than 4 characters by value", () => {
+		assert.equal(redactRequestErrorText("HTTP 429 from x", ["429", "x"]), "HTTP 429 from x");
+	});
+
 	it("masks a key of 8 characters or more inside a word too", () => {
 		assert.equal(redactRequestErrorText("model xQ7mZ9pLtail failed", ["xQ7mZ9pL"]), "model [redacted]tail failed");
 	});

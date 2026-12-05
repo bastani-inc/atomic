@@ -45,6 +45,8 @@ export function requestSecrets(
 	return [...new Set(secrets)];
 }
 
+/** A credential shorter than this is never masked by value: masking it would also hide status codes and words. */
+const MIN_MASKED_SECRET_LENGTH = 4;
 /** A credential shorter than this is masked only where it stands alone, so a key such as `test` keeps `claude-latest`. */
 const MIN_ANYWHERE_SECRET_LENGTH = 8;
 /** Characters that join a short credential to the text around it: letters, digits, `_` and `-`. */
@@ -84,7 +86,9 @@ function maskStandalone(text: string, secrets: readonly string[]): string {
  * a shorter one only where it stands alone, so it does not cut words such as `claude-latest` apart.
  */
 export function redactRequestErrorText(text: string, secrets: readonly string[]): string {
-	const short = secrets.filter((secret) => secret.length < MIN_ANYWHERE_SECRET_LENGTH);
+	const short = secrets.filter(
+		(secret) => secret.length >= MIN_MASKED_SECRET_LENGTH && secret.length < MIN_ANYWHERE_SECRET_LENGTH,
+	);
 	const long = secrets.filter((secret) => secret.length >= MIN_ANYWHERE_SECRET_LENGTH);
 	return redactOAuthErrorText(maskStandalone(text, short), long);
 }
