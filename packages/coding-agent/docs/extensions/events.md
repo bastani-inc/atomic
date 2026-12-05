@@ -719,7 +719,7 @@ atomic.on("provider_stream_event", (event) => {
 });
 ```
 
-This event is notification-only and isn't persisted to the session; cache-warming requests don't emit it. Atomic awaits handlers in stream order, so keep them fast. Custom providers using `streamSimple` emit this event only when they call `options.onProviderStreamEvent`. See [`debug-provider.ts`](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/debug-provider.ts).
+Chunks are raw provider data, not redacted: a provider's error chunk can repeat request details such as the API key, so don't log or forward them. This event is notification-only and isn't persisted to the session; cache-warming requests don't emit it. Atomic awaits handlers in stream order, so keep them fast. Custom providers using `streamSimple` emit this event only when they call `options.onProviderStreamEvent`. See [`debug-provider.ts`](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/debug-provider.ts).
 
 ## Model events
 

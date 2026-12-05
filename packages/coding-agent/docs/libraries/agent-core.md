@@ -282,6 +282,10 @@ const agent = new Agent({
   onResponse: (_response) => {},
   onProviderStreamEvent: (_event) => {},
 
+  // Rewrite a failed reply's error text before agent state and listeners see it,
+  // for example to remove a credential the provider repeated
+  redactErrorText: (text) => text.replaceAll(apiKey, "[redacted]"),
+
   // Tool execution mode ("parallel" default, or "sequential") and unknown-tool error text
   toolExecution: "parallel",
   unknownToolMessage: (toolName) => `Tool "${toolName}" isn't available.`,
