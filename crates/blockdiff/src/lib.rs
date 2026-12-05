@@ -2090,4 +2090,85 @@ mod tests {
 			let _ = fs::remove_dir_all(&dir);
 		}
 	}
+
+	#[test]
+	fn content_engine_multi_window_parallel_buffered_diff_round_trips_exact() {
+		let dir = temp_test_dir("content-multi-win");
+		let base = dir.join("base.img");
+		let target = dir.join("target.img");
+		let bdiff = dir.join("out.bdiff");
+		let applied = dir.join("applied.img");
+		let bdiff_hashes = dir.join("out-hashes.bdiff");
+		let applied_hashes = dir.join("applied-hashes.img");
+
+		// > 8 MiB (spans 3 x 4 MiB scan windows) with unaligned EOF, base shorter than target,
+		// edits spanning window boundaries, and zero runs.
+		let base_len = 8 * 1024 * 1024 + 5000;
+		let target_len = 9 * 1024 * 1024 + 1234;
+		let mut base_bytes = vec![0u8; base_len];
+		for (i, b) in base_bytes.iter_mut().enumerate() {
+			if (i / 4096) % 5 != 0 {
+				*b = ((i.wrapping_mul(17) ^ (i >> 9)) % 251 + 1) as u8;
+			}
+		}
+		let mut target_bytes = vec![0u8; target_len];
+		target_bytes[..base_len].copy_from_slice(&base_bytes);
+		// Edit across first 4 MiB window boundary (4 MiB - 4 KiB .. 4 MiB + 8 KiB)
+		target_bytes[4 * 1024 * 1024 - 4096..4 * 1024 * 1024 + 8192].fill(0xA5);
+		// Zero a block where base had non-zero data
+		target_bytes[4096..8192].fill(0);
+		// Write non-zero data past base EOF (including unaligned tail)
+		target_bytes[8 * 1024 * 1024 + 8192..8 * 1024 * 1024 + 16384].fill(0x5A);
+		target_bytes[target_len - 100..target_len].fill(0xCC);
+
+		fs::write(&base, &base_bytes).unwrap();
+		fs::write(&target, &target_bytes).unwrap();
+
+		let created = create_diff(&CreateOptions {
+			bdiff_output: &bdiff,
+			target_file: &target,
+			base_file: Some(&base),
+			engine: EngineRequest::Content,
+			base_block_hashes: None,
+			base_size: None,
+			verify: true,
+		})
+		.unwrap();
+		assert_eq!(created.engine, CaptureEngine::Content);
+		apply_diff(&ApplyOptions {
+			bdiff_input: &bdiff,
+			target_file: &applied,
+			base_file: Some(&base),
+			expected_base_sha256: None,
+			allow_no_base: false,
+			verify: true,
+		})
+		.unwrap();
+		assert_eq!(fs::read(&applied).unwrap(), target_bytes);
+
+		// Also verify block-hashes path across multi-window files.
+		let bh = compute_block_hashes(&base).unwrap();
+		create_diff(&CreateOptions {
+			bdiff_output: &bdiff_hashes,
+			target_file: &target,
+			base_file: None,
+			engine: EngineRequest::Content,
+			base_block_hashes: Some(&bh.block_hashes),
+			base_size: Some(bh.file_size),
+			verify: true,
+		})
+		.unwrap();
+		apply_diff(&ApplyOptions {
+			bdiff_input: &bdiff_hashes,
+			target_file: &applied_hashes,
+			base_file: Some(&base),
+			expected_base_sha256: Some(&bh.file_sha256),
+			allow_no_base: false,
+			verify: true,
+		})
+		.unwrap();
+		assert_eq!(fs::read(&applied_hashes).unwrap(), target_bytes);
+
+		let _ = fs::remove_dir_all(&dir);
+	}
 }

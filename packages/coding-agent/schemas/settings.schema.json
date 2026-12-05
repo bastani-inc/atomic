@@ -200,6 +200,10 @@
           "type": "string",
           "description": "Snapshot storage URL (az://<account>/<container>[/<prefix>], abfss://<container>@<account>.dfs.core.windows.net[/<prefix>], https://<account>.blob.core.windows.net/<container>[/<prefix>], s3://<bucket>[/<prefix>], gs://<bucket>[/<prefix>], or file:///abs/path). Credentials are never permitted in this URL."
         },
+        "baseStorage": {
+          "type": "string",
+          "description": "Optional separate snapshot storage URL for shared read-only prepared bases (az://, abfss://, https://<acct>.blob.core.windows.net/..., s3://, gs://, or file://). Credentials are never permitted in this URL."
+        },
         "chain": {
           "type": "string",
           "description": "Optional snapshot chain identifier for worktrees shared across multiple sessions. Defaults to the session ID."
@@ -213,10 +217,6 @@
             {
               "type": "string",
               "const": "metadata-only"
-            },
-            {
-              "type": "string",
-              "const": "clone-base"
             },
             {
               "type": "string",

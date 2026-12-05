@@ -32,6 +32,8 @@ import { parseSnapshotStorageUrl } from "./url.js";
 export const ENV_SNAPSHOTS = "ATOMIC_SNAPSHOTS";
 export const ENV_SNAPSHOTS_STORAGE = "ATOMIC_SNAPSHOTS_STORAGE";
 export const ENV_SNAPSHOTS_CREDENTIAL_FILE = "ATOMIC_SNAPSHOTS_CREDENTIAL_FILE";
+export const ENV_SNAPSHOTS_BASE_STORAGE = "ATOMIC_SNAPSHOTS_BASE_STORAGE";
+export const ENV_SNAPSHOTS_BASE_CREDENTIAL_FILE = "ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE";
 export const ENV_SNAPSHOTS_CHAIN = "ATOMIC_SNAPSHOTS_CHAIN";
 export const ENV_SNAPSHOTS_ENGINE = "ATOMIC_SNAPSHOTS_ENGINE";
 export const ENV_SNAPSHOTS_COMPRESSION = "ATOMIC_SNAPSHOTS_COMPRESSION";
@@ -110,6 +112,8 @@ const FORBIDDEN_SETTINGS_CREDENTIAL_KEYS = new Set([
 	"credential",
 	"credentials",
 	"credentialFile",
+	"baseCredential",
+	"baseCredentialFile",
 	"sas",
 	"sasToken",
 	"sasUrl",
@@ -128,13 +132,14 @@ const FORBIDDEN_SETTINGS_CREDENTIAL_KEYS = new Set([
 export const DEFAULT_SNAPSHOT_IMAGE_SIZE_BYTES = 20 * 1024 * 1024 * 1024;
 export const DEFAULT_SNAPSHOT_MAX_DIFF_BYTES = 4 * 1024 * 1024 * 1024;
 export const DEFAULT_SNAPSHOT_CHUNK_SIZE_BYTES = 8 * 1024 * 1024;
-const VALID_BLOCKDIFF_ENGINES = new Set<string>(["auto", "metadata-only", "clone-base", "content"]);
+const VALID_BLOCKDIFF_ENGINES = new Set<string>(["auto", "metadata-only", "content"]);
 const VALID_SNAPSHOT_COMPRESSIONS = new Set<string>(["zstd", "none"]);
 
 /** Raw snapshot settings shape as read from `settings.json` or passed from CLI/SDK/RPC. */
 export interface RawSnapshotSettingsInput {
 	readonly enabled?: boolean;
 	readonly storage?: string;
+	readonly baseStorage?: string;
 	readonly chain?: string;
 	readonly engine?: string;
 	readonly imageSizeBytes?: number;
@@ -149,6 +154,10 @@ export interface RawSnapshotSettingsInput {
 	readonly credentialFile?: string;
 	/** SDK/RPC only; refused if placed in settings.json. */
 	readonly credential?: SnapshotCredential | SnapshotCredentialProvider;
+	/** Env/CLI/SDK only; refused if placed in settings.json. */
+	readonly baseCredentialFile?: string;
+	/** SDK/RPC only; refused if placed in settings.json. */
+	readonly baseCredential?: SnapshotCredential | SnapshotCredentialProvider;
 	readonly cacheDir?: string;
 	readonly cacheMaxBytes?: number;
 	readonly azure?: AzureSnapshotStorageOptions;
@@ -177,9 +186,12 @@ export interface ResolvedSnapshotStorageConfig {
 	readonly storage?: string;
 	readonly storageType?: SnapshotStorageKind;
 	readonly storageSource: SnapshotSettingLayer;
+	readonly baseStorage?: string;
+	readonly baseStorageType?: SnapshotStorageKind;
+	readonly baseStorageSource: SnapshotSettingLayer;
 	readonly chain?: string;
 	readonly chainSource: SnapshotSettingLayer;
-	readonly engine: "auto" | "metadata-only" | "clone-base" | "content";
+	readonly engine: "auto" | "metadata-only" | "content";
 	readonly engineSource: SnapshotSettingLayer;
 	readonly imageSizeBytes: number;
 	readonly imageSizeBytesSource: SnapshotSettingLayer;
@@ -203,6 +215,9 @@ export interface ResolvedSnapshotStorageConfig {
 	readonly credentialFileSource: SnapshotSettingLayer;
 	readonly credential?: SnapshotCredential | SnapshotCredentialProvider;
 	readonly credentialSummary?: SnapshotCredentialSummary;
+	readonly baseCredentialFile?: string;
+	readonly baseCredentialFileSource: SnapshotSettingLayer;
+	readonly baseCredential?: SnapshotCredential | SnapshotCredentialProvider;
 	readonly cacheDir?: string;
 	readonly cacheMaxBytes: number;
 	readonly tuning: SnapshotStorageTuning;
@@ -315,6 +330,8 @@ export function resolveSnapshotStorageConfig(
 		enabled: parseEnvBoolean(env[ENV_SNAPSHOTS], ENV_SNAPSHOTS),
 		storage: env[ENV_SNAPSHOTS_STORAGE]?.trim() || undefined,
 		credentialFile: env[ENV_SNAPSHOTS_CREDENTIAL_FILE]?.trim() || undefined,
+		baseStorage: env[ENV_SNAPSHOTS_BASE_STORAGE]?.trim() || undefined,
+		baseCredentialFile: env[ENV_SNAPSHOTS_BASE_CREDENTIAL_FILE]?.trim() || undefined,
 		chain: env[ENV_SNAPSHOTS_CHAIN]?.trim() || undefined,
 		engine: env[ENV_SNAPSHOTS_ENGINE]?.trim() || undefined,
 		compression: env[ENV_SNAPSHOTS_COMPRESSION]?.trim() || undefined,
@@ -388,6 +405,28 @@ export function resolveSnapshotStorageConfig(
 		throw storageNotConfiguredError(enabledSource);
 	}
 
+	const baseStoragePicked = pick("baseStorage");
+	let canonicalBaseStorage: string | undefined;
+	let baseStorageType: SnapshotStorageKind | undefined;
+	if (baseStoragePicked.value !== undefined) {
+		if (typeof baseStoragePicked.value !== "string") {
+			throw new SnapshotConfigError({
+				code: "bad-storage-url",
+				source: baseStoragePicked.source === "default" ? "settings" : baseStoragePicked.source,
+				field: "snapshots.baseStorage",
+				summary: "snapshots.baseStorage must be a URL string",
+				hint: `Set snapshots.baseStorage to an az://, s3://, gs://, or file:// URL. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
+			});
+		}
+		const parsedBase = parseSnapshotStorageUrl(
+			baseStoragePicked.value,
+			baseStoragePicked.source === "default" ? "settings" : baseStoragePicked.source,
+			"snapshots.baseStorage",
+		);
+		canonicalBaseStorage = parsedBase.canonicalUrl;
+		baseStorageType = parsedBase.storageType;
+	}
+
 	const chainPicked = pick("chain");
 	const enginePicked = pick("engine");
 	const rawEngine = enginePicked.value === undefined ? "auto" : String(enginePicked.value).trim();
@@ -397,10 +436,10 @@ export function resolveSnapshotStorageConfig(
 			source: enginePicked.source === "default" ? "settings" : enginePicked.source,
 			field: "snapshots.engine",
 			summary: `Invalid snapshots.engine value "${rawEngine}"`,
-			hint: "Set snapshots.engine to one of: auto, metadata-only, clone-base, or content.",
+			hint: "Set snapshots.engine to one of: auto, metadata-only, or content.",
 		});
 	}
-	const engine = rawEngine as "auto" | "metadata-only" | "clone-base" | "content";
+	const engine = rawEngine as "auto" | "metadata-only" | "content";
 
 	const imageSizePicked = pick("imageSizeBytes");
 	const imageSizeBytes =
@@ -483,6 +522,8 @@ export function resolveSnapshotStorageConfig(
 
 	const credFilePicked = pick("credentialFile");
 	const credPicked = pick("credential");
+	const baseCredFilePicked = pick("baseCredentialFile");
+	const baseCredPicked = pick("baseCredential");
 
 	const cacheDirPicked = pick("cacheDir");
 	const cacheDir =
@@ -532,6 +573,10 @@ export function resolveSnapshotStorageConfig(
 		typeof credFilePicked.value === "string" && credFilePicked.value.trim() !== ""
 			? resolveSnapshotLocalPath(credFilePicked.value, cwd)
 			: undefined;
+	const baseCredentialFile =
+		typeof baseCredFilePicked.value === "string" && baseCredFilePicked.value.trim() !== ""
+			? resolveSnapshotLocalPath(baseCredFilePicked.value, cwd)
+			: undefined;
 
 	let credentialSummary: SnapshotCredentialSummary | undefined;
 	if (credPicked.value !== undefined && typeof credPicked.value !== "function") {
@@ -549,6 +594,9 @@ export function resolveSnapshotStorageConfig(
 		storage: canonicalStorage,
 		storageType,
 		storageSource: storagePicked.source,
+		...(canonicalBaseStorage !== undefined ? { baseStorage: canonicalBaseStorage } : {}),
+		...(baseStorageType !== undefined ? { baseStorageType } : {}),
+		baseStorageSource: baseStoragePicked.source,
 		chain: typeof chainPicked.value === "string" ? chainPicked.value : undefined,
 		chainSource: chainPicked.source,
 		engine,
@@ -574,6 +622,11 @@ export function resolveSnapshotStorageConfig(
 		credentialFileSource: credFilePicked.source,
 		credential: credPicked.value as SnapshotCredential | SnapshotCredentialProvider | undefined,
 		credentialSummary,
+		...(baseCredentialFile !== undefined ? { baseCredentialFile } : {}),
+		baseCredentialFileSource: baseCredFilePicked.source,
+		...(baseCredPicked.value !== undefined
+			? { baseCredential: baseCredPicked.value as SnapshotCredential | SnapshotCredentialProvider }
+			: {}),
 		cacheDir,
 		cacheMaxBytes,
 		tuning,
@@ -598,6 +651,27 @@ export function toOpenSnapshotObjectStoreOptions(
 		cacheMaxBytes: config.cacheMaxBytes,
 		...(config.credentialFile !== undefined ? { credentialFile: config.credentialFile } : {}),
 		...(config.credential !== undefined ? { credential: config.credential } : {}),
+		...(config.azure !== undefined ? { azure: config.azure } : {}),
+		...(config.s3 !== undefined ? { s3: config.s3 } : {}),
+		...(config.gcs !== undefined ? { gcs: config.gcs } : {}),
+		...(config.encryption !== undefined ? { encryption: config.encryption } : {}),
+		tuning: config.tuning,
+		...(env !== undefined ? { env } : {}),
+	};
+}
+
+/** Converts a resolved config into options for opening the separate prepared-base store, if configured. */
+export function toOpenSnapshotBaseStoreOptions(
+	config: ResolvedSnapshotStorageConfig,
+	env?: NodeJS.ProcessEnv,
+): OpenSnapshotObjectStoreOptions | undefined {
+	if (!config.baseStorage) return undefined;
+	return {
+		url: config.baseStorage,
+		...(config.cacheDir !== undefined ? { cacheDir: config.cacheDir } : {}),
+		cacheMaxBytes: config.cacheMaxBytes,
+		...(config.baseCredentialFile !== undefined ? { credentialFile: config.baseCredentialFile } : {}),
+		...(config.baseCredential !== undefined ? { credential: config.baseCredential } : {}),
 		...(config.azure !== undefined ? { azure: config.azure } : {}),
 		...(config.s3 !== undefined ? { s3: config.s3 } : {}),
 		...(config.gcs !== undefined ? { gcs: config.gcs } : {}),

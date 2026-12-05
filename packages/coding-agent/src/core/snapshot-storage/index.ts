@@ -11,6 +11,8 @@ export {
 	ENV_SETTINGS_SOURCES,
 	ENV_SNAPSHOTS,
 	ENV_SNAPSHOTS_BASE_CACHE_DIR,
+	ENV_SNAPSHOTS_BASE_CREDENTIAL_FILE,
+	ENV_SNAPSHOTS_BASE_STORAGE,
 	ENV_SNAPSHOTS_CHAIN,
 	ENV_SNAPSHOTS_COMPRESSION,
 	ENV_SNAPSHOTS_CREDENTIAL_FILE,
@@ -27,6 +29,7 @@ export {
 	type SnapshotConfigResolutionInput,
 	type SnapshotRemovedSettingNotice,
 	type SnapshotSettingLayer,
+	toOpenSnapshotBaseStoreOptions,
 	toOpenSnapshotObjectStoreOptions,
 } from "./config.js";
 export {

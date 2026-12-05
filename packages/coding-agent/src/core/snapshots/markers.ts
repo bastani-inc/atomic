@@ -1,17 +1,64 @@
 /**
- * Worktree-image local markers & mountpoint registry stored outside the mounted worktree under
- * `<imageDir>` (`SingleWriterChain` + `NeverSavedFromTornRestore`):
+ * Worktree-image local markers and mountpoint registry stored outside the mounted worktree under
+ * `<imageDir>`:
  * - `<imageDir>/mounts.json`: maps normalized `mountPoint` paths to `<worktreeId>` directories.
  * - `<imageDir>/<worktreeId>/chain.json`: records chain id, fencing generation, snapshotId,
- *   manifestSha256, base identity, image path, and format for THIS worktree.
+ *   manifestSha256, base identity, image path, stat stamp, and format for this worktree.
  * - `<imageDir>/<worktreeId>/restore.json`: written before wake replaces the worktree image and
- *   removed only after mount succeeds (`NeverSavedFromTornRestore`).
+ *   removed only after mount succeeds so interrupted restores are detected before any save.
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
-import type { BlockdiffActiveEngine, WorktreeImageFormat } from "./types.js";
+import { lstat, mkdir, open, readFile, realpath, rename, unlink } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import type { BackingFileStatStamp } from "./image-platform.js";
+import { type BlockdiffActiveEngine, SnapshotError, type WorktreeImageFormat } from "./types.js";
+
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/u;
+const WORKTREE_ID_PATTERN = /^wt-[0-9a-f]{24}$/u;
+
+/** Verifies that `candidatePath` stays strictly inside `rootDir` (and is not a symlink escape). */
+export function isPathConfinedUnder(rootDir: string, candidatePath: string): boolean {
+	const root = resolve(rootDir);
+	const target = resolve(candidatePath);
+	const rel = relative(root, target);
+	return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+/** Verifies `candidatePath` is confined under `rootDir` and rejects symlinks along the path. */
+export async function assertConfinedImagePath(rootDir: string, candidatePath: string): Promise<string> {
+	const resolvedRoot = resolve(rootDir);
+	const resolvedCandidate = resolve(candidatePath);
+	if (!isPathConfinedUnder(resolvedRoot, resolvedCandidate)) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `Stored worktree image path "${candidatePath}" escapes snapshot image directory "${resolvedRoot}".`,
+			retryable: false,
+		});
+	}
+	try {
+		const rootReal = await realpath(resolvedRoot);
+		const parentReal = await realpath(dirname(resolvedCandidate)).catch(() => undefined);
+		if (parentReal !== undefined && parentReal !== rootReal && !isPathConfinedUnder(rootReal, parentReal)) {
+			throw new SnapshotError({
+				code: "corrupt",
+				message: `Stored worktree image directory "${dirname(resolvedCandidate)}" resolves outside "${resolvedRoot}".`,
+				retryable: false,
+			});
+		}
+		const st = await lstat(resolvedCandidate).catch(() => undefined);
+		if (st?.isSymbolicLink()) {
+			throw new SnapshotError({
+				code: "corrupt",
+				message: `Stored worktree image path "${resolvedCandidate}" must not be a symbolic link.`,
+				retryable: false,
+			});
+		}
+	} catch (error) {
+		if (error instanceof SnapshotError) throw error;
+	}
+	return resolvedCandidate;
+}
 
 export const CHAIN_MARKER_FILENAME = "chain.json";
 export const RESTORE_MARKER_FILENAME = "restore.json";
@@ -33,6 +80,7 @@ export interface WorktreeChainMarker {
 	readonly imageBytes: number;
 	readonly engine?: BlockdiffActiveEngine;
 	readonly lastRawBdiffSha256?: string;
+	readonly imageStamp?: BackingFileStatStamp;
 	readonly updatedAt: string;
 }
 
@@ -72,7 +120,14 @@ export function worktreeIdForMountPoint(mountPoint: string): string {
 }
 
 export function worktreeStateDir(imageDir: string, worktreeId: string): string {
-	return join(imageDir, worktreeId);
+	if (!WORKTREE_ID_PATTERN.test(worktreeId)) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `Invalid worktree state identifier "${worktreeId}".`,
+			retryable: false,
+		});
+	}
+	return join(resolve(imageDir), worktreeId);
 }
 
 export function chainMarkerPath(stateDir: string): string {
@@ -88,7 +143,13 @@ export async function readMountsIndex(imageDir: string): Promise<Record<string, 
 		const raw = await readFile(join(imageDir, MOUNTS_INDEX_FILENAME), "utf8");
 		const parsed = JSON.parse(raw) as Partial<MountsIndexFile>;
 		if (parsed.version === 1 && parsed.byMountPoint && typeof parsed.byMountPoint === "object") {
-			return { ...parsed.byMountPoint };
+			const safe: Record<string, string> = {};
+			for (const [mountKey, wtId] of Object.entries(parsed.byMountPoint)) {
+				if (typeof wtId === "string" && WORKTREE_ID_PATTERN.test(wtId)) {
+					safe[mountKey] = wtId;
+				}
+			}
+			return safe;
 		}
 	} catch {
 		// Index absent or corrupt.
@@ -97,6 +158,13 @@ export async function readMountsIndex(imageDir: string): Promise<Record<string, 
 }
 
 export async function registerMountBinding(imageDir: string, mountPoint: string, worktreeId: string): Promise<void> {
+	if (!WORKTREE_ID_PATTERN.test(worktreeId)) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `Invalid worktree state identifier "${worktreeId}".`,
+			retryable: false,
+		});
+	}
 	const index = await readMountsIndex(imageDir);
 	const key = resolve(mountPoint);
 	if (index[key] === worktreeId) return;
@@ -114,7 +182,7 @@ export async function resolveWorktreeStateDir(
 	const index = await readMountsIndex(imageDir);
 	const key = resolve(mountPoint);
 	const existing = index[key];
-	const worktreeId = existing || worktreeIdForMountPoint(key);
+	const worktreeId = existing && WORKTREE_ID_PATTERN.test(existing) ? existing : worktreeIdForMountPoint(key);
 	return { worktreeId, stateDir: worktreeStateDir(imageDir, worktreeId) };
 }
 
@@ -131,6 +199,9 @@ export async function readChainMarker(stateDir: string): Promise<WorktreeChainMa
 			typeof parsed.snapshotId === "string" &&
 			typeof parsed.baseId === "string" &&
 			typeof parsed.baseRawSha256 === "string" &&
+			SHA256_HEX_PATTERN.test(parsed.baseRawSha256) &&
+			(parsed.manifestSha256 === "" ||
+				(typeof parsed.manifestSha256 === "string" && SHA256_HEX_PATTERN.test(parsed.manifestSha256))) &&
 			typeof parsed.imagePath === "string"
 		) {
 			return parsed as WorktreeChainMarker;
