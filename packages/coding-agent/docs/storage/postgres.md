@@ -534,7 +534,7 @@ GROUP BY 1, 2
 ORDER BY 3 DESC;
 ```
 
-Total client connections vs. `max_connections`:
+Total client connections compared with `max_connections`:
 
 ```sql
 SELECT count(*) AS used, current_setting('max_connections')::int AS max
