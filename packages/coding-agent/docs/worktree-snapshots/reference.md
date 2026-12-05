@@ -27,7 +27,7 @@ Every worktree snapshot operation is exposed consistently across the CLI, TypeSc
 | Restore latest or a specific generation | `restore [--generation N] [--force]` | `restoreSnapshot` | None (handled on open/resume or CLI) |
 | List retained generations | `list` | `listSnapshotGenerations` | `list_snapshots` |
 | Roll back to an earlier generation | `rollback --generation N [--force]` | `rollbackSnapshot` | `rollback_snapshot` |
-| Fork a stored generation or local edits | `fork (--from-chain SRC \| --new-chain)` | `forkSnapshot` | `fork_snapshot` |
+| Fork a stored generation or local edits | `fork (--from-chain SRC_CHAIN_ID \| --new-chain)` | `forkSnapshot` | `fork_snapshot` |
 | Collect unreferenced storage objects | `collect [--dry-run] [--grace SECONDS] [--force] [--no-active-writers]` | `collectSnapshotStoreGarbage` | None (operator CLI or SDK) |
 
 ## Standalone SDK functions

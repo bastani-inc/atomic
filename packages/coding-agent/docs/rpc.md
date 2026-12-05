@@ -46,7 +46,7 @@ Common startup options include the following flags:
 - `--session-store PATH`: Select a SQLite session database file (can't combine with `--session-dir` or `--no-session`).
 - `--session-prefix PREFIX`: Table prefix for `--session-store` (requires `--session-store`; defaults to empty).
 - `--storage JSON` / `--storage-file PATH`: Select storage for this process's sessions.
-- `--snapshots` / `--no-snapshots` / `--snapshots-storage URL` / `--snapshots-base-storage URL` / `--snapshots-credential-file PATH` / `--snapshots-base-credential-file PATH` / `--snapshots-chain ID` / `--snapshots-engine MODE`: Configure worktree snapshot storage for this process (see [Worktree snapshots over RPC](#worktree-snapshots-over-rpc) and [Store snapshots in the cloud](/worktree-snapshots/cloud-storage)).
+- `--snapshots` / `--no-snapshots` / `--snapshots-storage URL` / `--snapshots-base-storage URL` / `--snapshots-credential-file PATH` / `--snapshots-base-credential-file PATH` / `--snapshots-chain CHAIN_ID` / `--snapshots-engine MODE`: Configure worktree snapshot storage for this process (see [Worktree snapshots over RPC](#worktree-snapshots-over-rpc) and [Store snapshots in the cloud](/worktree-snapshots/cloud-storage)).
 - `--tools LIST` / `--no-tools` / `--exclude-tools LIST`: Control which tools are active.
 
 <Note>
