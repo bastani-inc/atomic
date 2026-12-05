@@ -14,6 +14,13 @@ For example, ask Atomic to draft a skill without running it yet:
 
 Give each subagent one deliverable, its inputs, its edit boundaries, and a verification check. When multiple writers might touch the same files, isolate each writer in a separate Git working copy (*worktree*). Run final checks in your main session. If a result goes missing after a restart, check `/tasks` in the original chat before launching the job again.
 
+## Before you begin
+
+Confirm the following before applying these patterns:
+
+- Your Atomic session has `codemode` and `subagent` active (run `/tools` to check).
+- For patterns that use named worktrees ([Tournament](#tournament) and [Stacked slices](#stacked-slices)), you are working inside a Git repository.
+
 ## Choose a pattern
 
 The following table compares the seven patterns by use case, isolation strategy, and key verification step:
@@ -26,7 +33,7 @@ The following table compares the seven patterns by use case, isolation strategy,
 | [Generate-and-filter](#generate-and-filter) | Multiple candidate edge cases or options need objective filtering | `context: "fresh"`, read-only | Run every parsed candidate through one deterministic check in codemode. |
 | [Tournament](#tournament) | Two or more implementation strategies compete on shared fixtures | `context: "fresh"` and separate named worktrees | Compare scores on identical fixtures; never pick a candidate failing checks. |
 | [Loop-until-done](#loop-until-done) | A failing test suite needs bounded diagnose-and-repair rounds | Main-session test runs and `debugger` rounds | Cap rounds explicitly and re-run the real suite after each fix. |
-| [Stacked slices](#stacked-slices) | Dependent implementation stages build strictly on prior commits | Named worktree branching from prior commit SHA | Verify each slice against its base and run integration checks at the tip. |
+| [Stacked slices](#stacked-slices) | Dependent implementation stages build strictly on prior commits | Named worktree branching from prior commit hash (SHA) | Verify each slice against its base and run integration checks at the tip. |
 
 Each snippet on this page is a short [codemode](/codemode) call from the main chat, not a long-lived script. After a restart, reconcile `status` with [saved task IDs](/orchestration#what-survives-interruption) from [the codemode store](/codemode#store-values) before launching more subagents.
 
@@ -62,7 +69,9 @@ const r = await tools.subagent({
   group: true,
   tasks: ["Linux", "Windows"].map((platform) => ({
     agent: "codebase-analyzer",
-    task: `Check ${platform} installation commands. Return evidence; don't edit.`,
+    task:
+      `Check ${platform} installation commands. ` +
+      "Return evidence; don't edit.",
   })),
 });
 store("platforms", r.tasks);
@@ -81,7 +90,9 @@ The following script launches an independent reviewer to break a proposed date f
 const r = await tools.subagent({
   agent: "codebase-analyzer",
   context: "fresh",
-  task: "Find a failing input for the proposed date formatter in src/date.ts. Give the input and expected output; don't edit.",
+  task:
+    "Find a failing input for the proposed date formatter in src/date.ts. " +
+    "Give the input and expected output; don't edit.",
 });
 store("date:review", r.tasks);
 return r.tasks;
@@ -100,7 +111,10 @@ const r = await tools.subagent({
   context: "fresh",
   tasks: ["year-boundary", "leap-day"].map((category) => ({
     agent: "codebase-analyzer",
-    task: `Inspect src/date.ts for ${category} edge cases. Return a JSON array of up to three { input, expected, line } test cases targeting risky branches. Don't edit files.`,
+    task:
+      `Inspect src/date.ts for ${category} edge cases. ` +
+      "Return a JSON array of up to three { input, expected, line } " +
+      "test cases targeting risky branches. Don't edit files.",
   })),
 });
 store("date:candidates", r.tasks);
@@ -120,7 +134,9 @@ const r = await tools.subagent({
   context: "fresh",
   tasks: ["lookup-table", "parser"].map((strategy) => ({
     agent: "worker",
-    task: `Implement the ${strategy} approach on your own branch; return the commit and test command.`,
+    task:
+      `Implement the ${strategy} approach on your own branch; ` +
+      "return the commit and test command.",
     worktree: { branch: `compare/${strategy}` },
   })),
 });
@@ -146,14 +162,18 @@ const check = await tools.bash({
   wait: { kind: "foreground", budgetMs: 60000 },
 });
 if (typeof check === "string") {
-  return `Test suite is still running in the background. Wait for completion before repairing.\n${check}`;
+  return (
+    "Test suite is still running in the background. " +
+    `Wait for completion before repairing.\n${check}`
+  );
 }
 if (check.exit_code === 0) return "Passed";
 
 const round = load("repair:round") ?? 0;
 if (round >= 3) return "Still failing after three repair attempts.";
 
-const output = typeof check.output === "string" ? check.output.slice(-2000) : "";
+const output =
+  typeof check.output === "string" ? check.output.slice(-2000) : "";
 const r = await tools.subagent({
   agent: "debugger",
   task: `Repair the test failure; don't suppress the test.\n${output}`,
@@ -180,7 +200,9 @@ if (!apiCommit) return "Verify the API slice and record its commit first.";
 const r = await tools.subagent({
   agent: "worker",
   worktree: { branch: "feature/cli", base: apiCommit },
-  task: `Wire the CLI to the API at ${apiCommit}. Add a CLI test, run it, and return the commit.`,
+  task:
+    `Wire the CLI to the API at ${apiCommit}. ` +
+    "Add a CLI test, run it, and return the commit.",
 });
 store("cli-slice", r.tasks);
 return r.tasks;
