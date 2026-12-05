@@ -256,6 +256,9 @@ export function _handleAgentEvent(this: AgentSession, received: AgentEvent): Pro
 	if (event.type === "agent_end" && event.messages.some((message) => persistenceStopReplies.has(message))) {
 		event = { ...event, messages: event.messages.filter((message) => !persistenceStopReplies.has(message)) };
 	}
+	// Before agent-core's state copies the reply's error at turn_end, which can happen while earlier events still wait
+	// in the queue below, so the state shows the same guidance as the events.
+	this._applyProviderErrorGuidance(event);
 	if (event.type === "message_start" && event.message.role === "toolResult")
 		recordNestedToolCalls(this, event.message);
 	else if (event.type === "agent_end") clearNestedToolCalls(this);
@@ -436,7 +439,6 @@ export async function _processAgentEvent(
 	}
 
 	this._applyInterruptAbortMessage(event);
-	this._applyProviderErrorGuidance(event);
 
 	try {
 		await this._emitExtensionEvent(event);

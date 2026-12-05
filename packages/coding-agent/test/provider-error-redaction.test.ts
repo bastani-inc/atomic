@@ -339,6 +339,24 @@ describe("provider error text never shows the request's credentials (#7062)", ()
 		assert.equal(session.model?.id, "fallback-model");
 	});
 
+	it("a rate-limit reply shows the same guidance in the agent's state as in the events when a message_start hook is slow (#PRNUM)", async () => {
+		const key = "gsk_RateLimitKey1234567890ABCdef1234567890";
+		respondWith(429, (echoed) =>
+			JSON.stringify({ error: { message: `Rate limit reached for key ${echoed}`, type: "rate_limit_exceeded" } }),
+		);
+		const { session, observed } = await startSession({ apiKey: key, slowMessageStartHook: true });
+
+		await session.prompt("hello");
+
+		const end = observed.events.find(
+			(event) => event.includes('"type":"message_end"') && event.includes('"role":"assistant"'),
+		);
+		const shown = (JSON.parse(end ?? "{}") as { message?: AssistantMessage }).message?.errorMessage;
+		assert.match(shown ?? "", /^Provider rate limit reached \(HTTP 429\)\./u);
+		assert.equal(session.agent.state.errorMessage, shown);
+		assert.ok(!observed.text().includes(key));
+	});
+
 	it("the agent's state holds the redacted text even when an extension's message_start hook is slow", async () => {
 		const key = "gsk_SlowHookKey1234567890ABCdef1234567890";
 		respondWith(401, invalidKeyBody);
