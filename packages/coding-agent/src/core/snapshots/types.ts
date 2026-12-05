@@ -166,8 +166,6 @@ export function toSnapshotError(error: unknown): SnapshotError {
 			"encryption-key-invalid": "invalid-setting",
 			"invalid-key": "corrupt",
 			"not-found": "corrupt",
-			"storage-not-found": "bad-storage-url",
-			"request-rejected": "io",
 			"precondition-failed": "chain-conflict",
 			"storage-not-found": "storage-not-found",
 			"request-rejected": "request-rejected",
