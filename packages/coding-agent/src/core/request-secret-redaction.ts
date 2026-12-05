@@ -1,4 +1,4 @@
-import { redactOAuthErrorText } from "../extensions/mcp/client/oauth/redact.ts";
+import { redactOAuthErrorText } from "../extensions/mcp/client/oauth/redact.js";
 
 /**
  * Shorter values are not masked: they are not real credentials, and local providers often take a short word such as
