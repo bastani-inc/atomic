@@ -208,7 +208,7 @@ On the first standalone save without a configured chain, Atomic mints a random p
 saved snap-01j... on chain wt-7c3f... generation 1 (metadata-only), 4.2 KiB uploaded; restore elsewhere with: atomic snapshots restore --chain wt-7c3f...
 ```
 
-A save reports success only after every changed chunk, the manifest, and the chain head are durably stored and checksum-verified. If a machine fails mid-save, the previous completed generation remains the active head. On a built-in Linux mount, saving an idle mounted worktree flushes pending writes, checks whether anything reached the backing image since the last save, and returns `unchanged: true` with zero bytes uploaded and the same generation—without pausing the worktree.
+A save reports success only after every changed chunk, the manifest, and the chain head are durably stored and checksum-verified. If a machine fails mid-save, the previous completed generation remains the active head. Saving a mounted worktree in which no file changed since the last save returns `unchanged: true` with zero bytes uploaded and the same generation, without pausing the worktree. A file counts as changed when it was written, created, deleted, renamed, or had its mode, owner, or links changed; reads, and the bookkeeping a filesystem writes when Atomic pauses, detaches, or mounts the image, don't count. The folders an operating system keeps at the top of a volume (`System Volume Information` and `$RECYCLE.BIN` on Windows; `.fseventsd`, `.Spotlight-V100`, `.Trashes`, and `.TemporaryItems` on macOS) are ignored.
 
 Inspect requested versus effective status, the active filesystem engine, turn-end support, behind-head warnings, and the last saved snapshot:
 
