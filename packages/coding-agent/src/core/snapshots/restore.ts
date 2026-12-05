@@ -876,6 +876,12 @@ async function restoreSnapshotAttempt(
 				`.atomic-restore-prev-${process.pid}-${randomUUID()}${imageExtensionForFormat(localFormat)}`,
 			);
 			await ensurePrivateStateFolder(stateDir);
+			// With --force, the image an interrupted restore had moved aside is discarded here, before the new marker
+			// stops naming it, so no backup is ever left on disk that no marker names.
+			if (discardedBackupPath) {
+				await unlink(discardedBackupPath);
+				discardedBackupPath = undefined;
+			}
 			await writeRestoreMarker(stateDir, {
 				version: 2,
 				chain,
@@ -1256,10 +1262,6 @@ async function restoreSnapshotAttempt(
 				await unlink(backupImagePath).catch(() => {});
 				backupImagePath = undefined;
 			}
-			if (discardedBackupPath) {
-				await unlink(discardedBackupPath).catch(() => {});
-			}
-
 			// Mounting wrote to the image; nothing else uses it yet, so record it clean as of now.
 			const restoredStamp = await markImageClean(targetImagePath).catch(() => undefined);
 			await writeChainMarker(stateDir, {

@@ -67,13 +67,14 @@ function gate(): Gate & { arrive(): Promise<void> } {
 	};
 }
 
-function mountController(hooks: { unmountGate?: () => Promise<void> } = {}) {
+function mountController(hooks: { unmountGate?: () => Promise<void>; failMount?: () => boolean } = {}) {
 	const mounted = new Map<string, string>();
 	const controller: SnapshotMountController = {
 		async createImage({ imagePath, sizeBytes }) {
 			writeFileSync(imagePath, Buffer.alloc(sizeBytes, 0));
 		},
 		async mount({ imagePath, mountPoint }) {
+			if (hooks.failMount?.()) throw new Error("mount failed");
 			mkdirSync(mountPoint, { recursive: true });
 			mounted.set(resolve(mountPoint), resolve(imagePath));
 		},
@@ -102,7 +103,7 @@ function blockOf(imagePath: string, offset: number): Buffer {
 }
 
 /** Chain at generation 2 saved from worktree A, with worktree B restored at generation 1 (behind head). */
-async function behindHeadWorktree(hooks: { unmountGate?: () => Promise<void> } = {}) {
+async function behindHeadWorktree(hooks: { unmountGate?: () => Promise<void>; failMount?: () => boolean } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "snap-interrupted-"));
 	tempDirs.push(root);
 	const storeDir = join(root, "store");
@@ -218,6 +219,25 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		assert.deepEqual(blockOf(env.imageB, BLOCK * 5), Buffer.alloc(BLOCK, 0x55));
 		assert.deepEqual(readFileSync(backup), backupBytes);
 		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, backup);
+	});
+
+	test("a forced retry that fails to mount leaves no image aside that no marker names", async () => {
+		let failMounts = false;
+		const env = await behindHeadWorktree({ failMount: () => failMounts });
+		const backup = await crashAfterInstall(env);
+		writeBlock(env.imageB, BLOCK * 5, 0x55);
+		const edited = readFileSync(env.imageB);
+		failMounts = true;
+
+		const outcome = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, force: true, ...env.common });
+		assert.equal(outcome.status, "conversation-only");
+
+		assert.equal(existsSync(backup), false);
+		const named = (await readRestoreMarker(env.stateDir))?.backupImagePath;
+		for (const name of backupsBeside(env.imageB)) {
+			assert.equal(join(dirname(env.imageB), name), named, `${name} is aside but no marker names it`);
+		}
+		assert.deepEqual(readFileSync(env.imageB), edited);
 	});
 
 	test("a crash after the original was moved aside puts it back and still counts it as saved", async () => {
