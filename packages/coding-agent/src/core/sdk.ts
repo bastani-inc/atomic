@@ -824,6 +824,17 @@ async function constructAgentSession(
 		},
 		convertToLlm: convertToLlmWithBlockImages,
 		streamFn: async (model, context, streamOptions) => {
+			// The credentials of each request this call prepares stay remembered until its stream ends.
+			const finishRequests: Array<() => void> = [];
+			let streamEnded = false;
+			const endRequests = () => {
+				streamEnded = true;
+				for (const finish of finishRequests.splice(0)) finish();
+			};
+			const tracked = <T extends { result(): Promise<unknown> }>(stream: T): T => {
+				void stream.result().then(endRequests, endRequests);
+				return stream;
+			};
 			let first: OpeningRequest | undefined;
 			if (openingPair) {
 				if (requestForkBoundaries && streamOptions?.onPayload === onPayload && acceptsForkReplay(model)) {
@@ -894,7 +905,10 @@ async function constructAgentSession(
 				}
 				const env = auth.env || streamOptions?.env ? { ...auth.env, ...streamOptions?.env } : undefined;
 				// Before the request goes out, so its failure never shows the credentials it was sent with.
-				rememberRequestSecrets(session, requestSecrets(auth.apiKey, transportHeaders, env));
+				const finish = rememberRequestSecrets(session, requestSecrets(auth.apiKey, transportHeaders, env));
+				// A request prepared after the stream ended, such as a later cache-warming request, shows no failure here.
+				if (streamEnded) finish();
+				else finishRequests.push(finish);
 				const cacheRetentionEnv = getAtomicEnvValue("CACHE_RETENTION", env);
 				// Shared by the main chat and subagents; provider capability gates still apply.
 				const cacheRetention =
@@ -1011,7 +1025,7 @@ async function constructAgentSession(
 					const stream = modelRuntime.streamSimple(requestModel, context, requestOptions);
 					// Also retire if the stream fails before reaching serialization.
 					void stream.result().then(release, release);
-					return stream;
+					return tracked(stream);
 				} catch (error) {
 					release();
 					throw error;
@@ -1020,7 +1034,7 @@ async function constructAgentSession(
 			const stream = modelRuntime.streamSimple(requestModel, context, requestOptions);
 			// Extension-streamed providers bypass `onPayload`, so notify dispatch directly here.
 			if (usesExtensionStream) notifySessionProviderRequestDispatched(session);
-			return stream;
+			return tracked(stream);
 		},
 		onPayload,
 		onResponse: async (response, _model) => {
