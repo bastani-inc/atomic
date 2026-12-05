@@ -6,41 +6,47 @@ description: "Reference for extension lifecycle events, payloads, handler chaini
 
 <div id="events" />
 
-Subscribe to lifecycle events with `atomic.on(event, handler)`. Every `atomic.on()` call returns an unsubscribe function `() => void` if you need to detach a listener before reload or shutdown.
+Use this reference to look up every Atomic extension lifecycle event, its payload shape, handler execution order, and return contract. Subscribe with `atomic.on(event, handler)`; every call returns an unsubscribe function `() => void` to detach the listener before reload or shutdown.
+
+To learn extension layout and custom tools, see [Write an extension](/extensions/authoring). For `ExtensionContext` properties and `ExtensionAPI` methods, see [Extension API reference](/extensions/api-reference).
 
 ## Quick-reference event index
 
+The following table lists every extension event, when it fires, and what handlers can change:
+
 | Event | Fires when | Can modify or cancel? |
 | --- | --- | --- |
-| [`project_trust`](#project_trust) | Before deciding whether to trust project config | Decide trust (`"yes"` / `"no"` / `"undecided"`) |
-| [`resources_discover`](#resources_discover) | After `session_start` on startup or `/reload` | Contribute skill, prompt, and theme paths |
-| [`session_start`](#session_start) | Session starts, reloads, switches, or forks | Notification-only |
-| [`session_recovery_restore`](#session_recovery_restore) / `session_recovery_replay` | Recovering unfinished work after an earlier exit | Return notices; replay, drop, or defer pending cards |
-| [`session_info_changed`](#session_info_changed) | Session display name changes | Notification-only |
-| [`session_before_switch`](#session_before_switch) | Before `/new` or `/resume` | Cancel |
-| [`session_before_fork`](#session_before_fork) | Before `/fork` or `/clone` | Cancel or skip conversation restore |
-| [`session_before_compact`](#session_before_compact) | Before `/compact` or automatic compaction | Cancel or return `{ compactedText }` |
-| [`session_compact`](#session_before_compact) / `session_compact_failed` | After compaction persists, fails, or cancels | Notification-only |
-| [`session_before_tree`](#session_before_tree) / `session_tree` | Before / after `/tree` navigation | Cancel, customize summary prompt/label, or supply summary |
-| [`session_shutdown`](#session_shutdown) | Before quit, reload, switch, or fork | Cleanup; thrown errors propagate as `AggregateError` |
-| [`input`](#input) | User input arrives (after slash commands, before skill/template expansion) | Transform text/images or handle (`"handled"`) |
-| [`before_agent_start`](#before_agent_start) | Before a model run begins | Inject custom message; edit system prompt or active tools |
-| [`agent_start`](#agent_start) / `agent_end` / `agent_settled` | Start, end, and final settlement of an agent run | Notification-only |
-| [`agent_before_settle`](#agent_start) | Final actionable boundary before going idle | Append entries and request one continuation |
-| [`ui_prompt_start`](#ui_prompt_start) / `ui_prompt_end` | Blocking user prompt opens or closes | Notification-only |
-| [`turn_start`](#turn_start) / `turn_end` | Around each model turn + tool batch | `turn_end`: append entries and request continuation |
-| [`message_start`](#message_start) / `message_update` / `message_end` | Message lifecycle and streaming deltas | `message_end`: replace finalized message (same role) |
-| [`context`](#context) / [`context_with_system`](#context_with_system) | Before each provider request | Filter or rewrite messages (`context_with_system` includes system messages) |
-| [`before_provider_headers`](#before_provider_headers) / [`before_provider_request`](#before_provider_request) | Before HTTP dispatch | Mutate headers / replace request payload |
-| [`after_provider_response`](#after_provider_response) / [`provider_stream_event`](#provider_stream_event) | HTTP response received / raw stream chunk arrives | Notification-only |
-| [`tool_execution_start`](#tool_execution_start) / `_update` / `_end` | Around each tool execution | Notification-only |
-| [`tool_call`](#tool_call) | Before tool `execute()` | Patch arguments, block call, or terminate turn |
-| [`tool_result`](#tool_result) | After tool finishes, before persistence | Patch `content`, `structuredContent`, `details`, `usage`, `isError` |
-| [`model_select`](#model_select) / [`thinking_level_select`](#thinking_level_select) | Active model or thinking level changes | Notification-only |
-| [`cache_warming_decision`](#cache_warming_decision) | Prompt cache warmer evaluates a tick | Override `{ action: "warm" \| "stop" }` |
-| [`user_bash`](#user_bash) | User runs `!` or `!!` shell command | Return custom `{ operations }` or direct `{ result }` |
+| [`project_trust`](#project_trust) | Before deciding whether to trust project config | Decide trust (`"yes"`, `"no"`, or `"undecided"`). |
+| [`resources_discover`](#resources_discover) | After `session_start` on startup or `/reload` | Contribute skill, prompt, and theme paths. |
+| [`session_start`](#session_start) | Session starts, reloads, switches, or forks | Notification-only. |
+| [`session_recovery_restore`](#session_recovery_restore) / `session_recovery_replay` | Recovering unfinished work after an earlier exit | Return notices; replay, drop, or defer pending cards. |
+| [`session_info_changed`](#session_info_changed) | Session display name changes | Notification-only. |
+| [`session_before_switch`](#session_before_switch) | Before `/new` or `/resume` | Cancel. |
+| [`session_before_fork`](#session_before_fork) | Before `/fork` or `/clone` | Cancel or skip conversation restore. |
+| [`session_before_compact`](#session_before_compact) | Before `/compact` or automatic compaction | Cancel or return `{ compactedText }`. |
+| [`session_compact`](#session_before_compact) / `session_compact_failed` | After compaction persists, fails, or cancels | Notification-only. |
+| [`session_before_tree`](#session_before_tree) / `session_tree` | Before or after `/tree` navigation | Cancel, customize summary prompt or label, or supply a summary. |
+| [`session_shutdown`](#session_shutdown) | Before quit, reload, switch, or fork | Cleanup; thrown errors propagate as `AggregateError`. |
+| [`input`](#input) | User input arrives (after slash commands, before skill or template expansion) | Transform text or images, or handle (`"handled"`). |
+| [`before_agent_start`](#before_agent_start) | Before a model run begins | Inject a custom message; edit system prompt or active tools. |
+| [`agent_start`](#agent_start) / `agent_end` / `agent_settled` | Start, end, and final settlement of an agent run | Notification-only. |
+| [`agent_before_settle`](#agent_start) | Final actionable boundary before going idle | Append entries and request one continuation. |
+| [`ui_prompt_start`](#ui_prompt_start) / `ui_prompt_end` | Blocking user prompt opens or closes | Notification-only. |
+| [`turn_start`](#turn_start) / `turn_end` | Around each model turn and tool batch | `turn_end`: append entries and request continuation. |
+| [`message_start`](#message_start) / `message_update` / `message_end` | Message lifecycle and streaming deltas | `message_end`: replace finalized message (same role). |
+| [`context`](#context) / [`context_with_system`](#context_with_system) | Before each provider request | Filter or rewrite messages (`context_with_system` includes system messages). |
+| [`before_provider_headers`](#before_provider_headers) / [`before_provider_request`](#before_provider_request) | Before HTTP dispatch | Mutate headers or replace request payload. |
+| [`after_provider_response`](#after_provider_response) / [`provider_stream_event`](#provider_stream_event) | HTTP response arrives or raw stream chunk arrives | Notification-only. |
+| [`tool_execution_start`](#tool_execution_start) / `_update` / `_end` | Around each tool execution | Notification-only. |
+| [`tool_call`](#tool_call) | Before tool `execute()` | Patch arguments, block call, or terminate turn. |
+| [`tool_result`](#tool_result) | After tool finishes, before persistence | Patch `content`, `structuredContent`, `details`, `usage`, or `isError`. |
+| [`model_select`](#model_select) / [`thinking_level_select`](#thinking_level_select) | Active model or thinking level changes | Notification-only. |
+| [`cache_warming_decision`](#cache_warming_decision) | Prompt cache warmer evaluates a tick | Override `{ action: "warm" \| "stop" }`. |
+| [`user_bash`](#user_bash) | User runs `!` or `!!` shell command | Return custom `{ operations }` or direct `{ result }`. |
 
 ## Lifecycle overview
+
+The following diagram shows the order in which Atomic emits startup, turn, session-switch, compaction, model, and shutdown events:
 
 ```text
 Atomic starts
@@ -129,9 +135,13 @@ exit (CTRL+C, CTRL+D, SIGHUP, SIGTERM)
 
 ## Startup events
 
+Startup events fire before project-local configuration loads.
+
 ### project_trust
 
-Fired before Atomic decides whether to trust a project with local configuration (`.atomic`, legacy `.pi`, or `.agents/skills`). Runs during startup and when switching sessions (such as `/resume`) enters a working directory whose trust has not been resolved in this process. Only user, global, and CLI `-e` extensions participate because project extensions load after trust is granted.
+Fires before Atomic decides whether to trust a project with local configuration (`.atomic`, legacy `.pi`, or `.agents/skills`). Runs during startup and when switching sessions (such as `/resume`) enters a working directory whose trust hasn't been resolved in this process. Only user, global, and CLI `-e` extensions participate because project extensions load after trust is granted.
+
+The following handler prompts interactively and persists a trust decision:
 
 ```typescript
 atomic.on("project_trust", async (event, ctx) => {
@@ -146,13 +156,15 @@ atomic.on("project_trust", async (event, ctx) => {
 
 A `project_trust` handler must return `{ trusted: "yes" | "no" | "undecided" }`. The first `"yes"` or `"no"` decision wins and suppresses the built-in trust prompt. Set `remember: true` to persist the decision; otherwise it applies to the current process only.
 
-Return `"undecided"` to pass control to later handlers or Atomic's built-in trust flow, and check `ctx.hasUI` before prompting. If a handler throws an error, Atomic records the error and continues to the next handler. Any dialogs opened by a handler are automatically aborted when that handler settles. If no handler decides, saved `trust.json` decisions apply first, then `defaultProjectTrust` decides whether Atomic asks, trusts, or declines.
+Return `"undecided"` to pass control to later handlers or Atomic's built-in trust flow, and check `ctx.hasUI` before prompting. If a handler throws an error, Atomic records the error and continues to the next handler. Any dialogs opened by a handler abort automatically when that handler settles. If no handler decides, saved `trust.json` decisions apply first, then `defaultProjectTrust` decides whether Atomic asks, trusts, or declines.
 
 ## Resource events
 
+Resource events let extensions register additional skills, prompt templates, and themes dynamically.
+
 ### resources_discover
 
-Fired after `session_start` so extensions can contribute skill, prompt template, and theme paths. Startup passes `reason: "startup"`; `/reload` passes `reason: "reload"`.
+Fires after `session_start` so extensions can contribute skill, prompt template, and theme paths. Startup passes `reason: "startup"`; `/reload` passes `reason: "reload"`:
 
 ```typescript
 atomic.on("resources_discover", async (event, _ctx) => {
@@ -167,18 +179,18 @@ atomic.on("resources_discover", async (event, _ctx) => {
 ```
 
 <Note>
-When interactive startup must ask whether to trust a project, user, global, and CLI `-e` extensions start first (receiving `session_start` and `resources_discover`) so they can participate in `project_trust`. After trust is granted, project extensions load, receive `session_start`, and `resources_discover` runs again for the full set. Already-started extensions do not receive a second `session_start`, and a `resources_discover` handler that fails both passes with the same error is reported once (different handlers are reported separately). Non-interactive startup resolves trust before running the normal lifecycle.
+When interactive startup must ask whether to trust a project, user, global, and CLI `-e` extensions start first (receiving `session_start` and `resources_discover`) so they can participate in `project_trust`. After trust is granted, project extensions load, receive `session_start`, and `resources_discover` runs again for the full set. Already-started extensions don't receive a second `session_start`, and a `resources_discover` handler that fails both passes with the same error is reported once (different handlers are reported separately). Non-interactive startup resolves trust before running the normal lifecycle.
 </Note>
 
 ## Session events
 
-See [Session format](/session-format) for session storage details and the `SessionManager` API.
+Session events cover startup, crash recovery, session switching, forking, compaction, tree navigation, and shutdown. See [Session format](/session-format) for session storage details and the `SessionManager` API.
 
-For all cancellable `session_before_*` events (`session_before_switch`, `session_before_fork`, `session_before_compact`, `session_before_tree`), the **first** handler returning `{ cancel: true }` immediately short-circuits remaining handlers and cancels the action. Otherwise, the last non-empty result wins.
+For all cancellable `session_before_*` events (`session_before_switch`, `session_before_fork`, `session_before_compact`, and `session_before_tree`), the **first** handler returning `{ cancel: true }` immediately short-circuits remaining handlers and cancels the action. Otherwise, the last non-empty result wins.
 
 ### session_start
 
-Fired when a session starts, reloads, switches, or forks.
+Fires when a session starts, reloads, switches, or forks:
 
 ```typescript
 atomic.on("session_start", async (event, ctx) => {
@@ -193,17 +205,17 @@ If a handler throws, interactive mode shows the error with the extension's path 
 
 ### session_recovery_restore / session_recovery_replay {#session_recovery_restore}
 
-Fired once per session when recovering unfinished work from an earlier process. Interactive mode runs them after the transcript renders; SDK and RPC hosts run them when calling `session.startPendingRecovery()` or sending `start_pending_recovery`.
+Fires once per session when recovering unfinished work from an earlier process. Interactive mode runs these events after the transcript renders; SDK and RPC hosts run them when calling `session.startPendingRecovery()` or sending `start_pending_recovery`.
 
 `session_recovery_restore` runs first so extensions can restore background work such as child agents. It receives `event.reason` (`"startup" | "resume"`) and `event.engineRestart` (`true` when triggered after an automatic worker restart).
 
 `session_recovery_replay` follows only when delivery cards shown before exit never reached the model. Each decision in `decisions` takes `{ entryId, action }`, where `action` is:
 
-- `"replay"`: explicitly deliver the pending card in a visible turn (also the default when no handler returns a decision for that card).
-- `"drop"`: permanently close a card whose sender or target no longer exists.
-- `"defer"`: leave the card pending without starting a turn so the next recovery offers it again (useful when a peer service is unreachable).
+- `"replay"`: Explicitly delivers the pending card in a visible turn (also the default when no handler returns a decision for that card).
+- `"drop"`: Permanently closes a card whose sender or target no longer exists.
+- `"defer"`: Leaves the card pending without starting a turn so the next recovery offers it again (useful when a peer service is unreachable).
 
-If handlers disagree on the same card, `"drop"` wins over `"defer"`. Notices returned from either event combine into one non-triggering message for the user and model.
+If handlers disagree on the same card, `"drop"` wins over `"defer"`. Notices returned from either event combine into one non-triggering message for you and the model:
 
 ```typescript
 atomic.on("session_recovery_restore", async (event) => {
@@ -225,7 +237,7 @@ atomic.on("session_recovery_replay", async (event) => {
 
 ### session_info_changed
 
-Fired when the session display name changes via `/name`, RPC, or `atomic.setSessionName()`.
+Fires when the session display name changes through `/name`, RPC, or `atomic.setSessionName()`:
 
 ```typescript
 atomic.on("session_info_changed", async (event, ctx) => {
@@ -236,14 +248,14 @@ atomic.on("session_info_changed", async (event, ctx) => {
 
 ### session_before_switch
 
-Fired before `/new` or `/resume`. The first handler returning `{ cancel: true }` stops the switch and skips later handlers.
+Fires before `/new` or `/resume`. The first handler returning `{ cancel: true }` stops the switch and skips later handlers:
 
 ```typescript
 atomic.on("session_before_switch", async (event, ctx) => {
   // event.reason - "new" | "resume"
   // event.targetSessionId - destination session ID (only for "resume")
   if (event.reason === "new") {
-    const ok = await ctx.ui.confirm("Clear?", "Delete all messages?");
+    const ok = await ctx.ui.confirm("Clear session?", "Start a new empty session?");
     if (!ok) return { cancel: true };
   }
 });
@@ -253,7 +265,7 @@ After a successful switch, Atomic emits `session_shutdown` for the previous inst
 
 ### session_before_fork
 
-Fired before `/fork` or `/clone`. The first handler returning `{ cancel: true }` cancels the action and skips later handlers.
+Fires before `/fork` or `/clone`. The first handler returning `{ cancel: true }` cancels the action and skips later handlers:
 
 ```typescript
 atomic.on("session_before_fork", async (event) => {
@@ -268,11 +280,11 @@ After a successful fork or clone, Atomic emits `session_shutdown`, reloads exten
 
 ### session_before_compact / session_compact / session_compact_failed {#session_before_compact}
 
-Fired by `/compact` and automatic compaction, including when tool output pushes the prospective next-turn context past the threshold. Atomic prepares all context since the last compaction boundary.
+Fires on `/compact` and automatic compaction, including when tool output pushes the prospective next-turn context past the threshold. Atomic prepares all context since the last compaction boundary.
 
-Handlers on `session_before_compact` can cancel compaction (`{ cancel: true }`, short-circuiting later handlers) or return `{ compactedText }`. When non-empty `compactedText` is provided, Atomic skips any configured compactor model and inserts that text verbatim into a `Context compacted` boundary message followed by history recovery instructions. Empty or whitespace-only text counts as no replacement so the configured compaction form runs instead.
+Handlers on `session_before_compact` can cancel compaction (`{ cancel: true }`, short-circuiting later handlers) or return `{ compactedText }`. When non-empty `compactedText` is returned, Atomic skips any configured compactor model and inserts that text verbatim into a `Context compacted` boundary message followed by history recovery instructions. Empty or whitespace-only text counts as no replacement so the configured compaction form runs instead.
 
-Extension-provided `compactedText` has **no built-in size limit** and does not fall back to clearing the context. Keep it concise so the rebuilt context fits comfortably in the active model's context window. (For automatic compaction, Atomic skips compaction before calling `session_before_compact` if even a cleared context plus the system prompt would still reach the threshold.) A successful post-tool compaction feeds its rebuilt context directly into the active turn loop; cancellation or failure stops the follow-up model request.
+Extension-provided `compactedText` has **no built-in size limit** and doesn't fall back to clearing the context. Keep it concise so the rebuilt context fits comfortably in the active model's context window. For automatic compaction, Atomic skips compaction before calling `session_before_compact` if even a cleared context plus the system prompt would still reach the threshold. A successful post-tool compaction feeds its rebuilt context directly into the active turn loop; cancellation or failure stops the follow-up model request:
 
 ```typescript
 atomic.on("session_before_compact", async (event) => {
@@ -299,7 +311,7 @@ atomic.on("session_compact", async (event) => {
   // event.compactionEntry - saved CompactionEntry (details.strategy is "verbatim-lines",
   //   identifying Atomic's verbatim-history compaction format)
   // event.fromExtension - true when session_before_compact provided compactedText
-  // Notification-only: handler errors are logged and do not affect the saved compaction.
+  // Notification-only: handler errors are logged and don't affect the saved compaction.
 });
 
 atomic.on("session_compact_failed", async (event) => {
@@ -312,9 +324,9 @@ atomic.on("session_compact_failed", async (event) => {
 
 ### session_before_tree / session_tree {#session_before_tree}
 
-Fired on `/tree` navigation. See [Sessions](/sessions) for tree navigation concepts.
+Fires on `/tree` navigation. See [Sessions](/sessions) for tree navigation concepts.
 
-When a handler is registered or summarization is requested, `event.preparation.entriesToSummarize` contains the entries of the abandoned branch segment (even when `userWantsSummary` is `false`). Atomic releases that array after navigation; if your extension retains a reference, it owns that memory.
+When a handler is registered or summarization is requested, `event.preparation.entriesToSummarize` contains the entries of the abandoned branch segment (even when `userWantsSummary` is `false`). Atomic releases that array after navigation; if your extension retains a reference, it owns that memory:
 
 ```typescript
 atomic.on("session_before_tree", async (event) => {
@@ -323,7 +335,7 @@ atomic.on("session_before_tree", async (event) => {
   // preparation.oldLeafId - leaf ID before navigation
   // preparation.commonAncestorId - shared ancestor entry ID
   // preparation.entriesToSummarize - entries leaving the active branch
-  // preparation.userWantsSummary - whether the user requested a branch summary
+  // preparation.userWantsSummary - whether a branch summary was requested
   // preparation.customInstructions / preparation.replaceInstructions / preparation.label
 
   if (signal.aborted) return { cancel: true };
@@ -345,7 +357,7 @@ atomic.on("session_tree", async (event) => {
 
 ### session_shutdown
 
-Fired before a started session shuts down, reloads, switches, or forks. Close background resources opened in `session_start` here.
+Fires before a started session shuts down, reloads, switches, or forks. Close background resources opened in `session_start` here:
 
 ```typescript
 atomic.on("session_shutdown", async (event) => {
@@ -358,18 +370,20 @@ atomic.on("session_shutdown", async (event) => {
 `fromSignal` is set only when `reason === "quit"` came from an OS signal (`SIGTERM`, `SIGHUP`, or terminal close); `Ctrl+D` and `/quit` leave it unset.
 
 <Warning>
-Unlike most lifecycle events, uncaught errors from `session_shutdown` handlers (and tracked shutdown work) are **not** silently ignored: Atomic collects them into an `AggregateError("Extension shutdown failed")` with `code: "ShutdownFailed"` and re-throws it. During retired cleanup on reload or session switch, `atomic.events.emit()` is silently ignored and session-mutating actions throw stale-context errors.
+Unlike most lifecycle events, uncaught errors from `session_shutdown` handlers (and tracked shutdown work) aren't silently ignored: Atomic collects them into an `AggregateError("Extension shutdown failed")` with `code: "ShutdownFailed"` and re-throws it. During retired cleanup on reload or session switch, `atomic.events.emit()` is silently ignored and session-mutating actions throw stale-context errors.
 </Warning>
 
-Handlers have about 5 seconds to finish on Linux and macOS quit or signal shutdown (a second `SIGTERM` exits immediately), and about 4 seconds on Windows console close or OS shutdown after startup finishes. Any running [`atomic.exec`](/extensions/api-reference#atomic-exec-command-args-options) command is stopped first (1-second grace) so it cannot block shutdown handlers; commands started inside `session_shutdown` run without that 1-second pre-shutdown kill.
+Handlers have about five seconds to finish on Linux and macOS quit or signal shutdown (a second `SIGTERM` exits immediately), and about four seconds on Windows console close or OS shutdown after startup finishes. Any running [`atomic.exec`](/extensions/api-reference#atomic-exec-command-args-options) command stops first (1-second grace) so it can't block shutdown handlers; commands started inside `session_shutdown` run without that 1-second pre-shutdown stop.
 
 ## Agent events
 
+Agent events track runs, turns, messages, tool execution, context assembly, and provider HTTP traffic.
+
 ### before_agent_start
 
-Fired before a run starts from a user prompt or from `atomic.sendMessage(..., { triggerTurn: true })` while idle. Multiple handlers returning `message` all inject their messages in extension load order. Returning `systemPrompt` updates `systemPromptOptions.forceSystemPrompt` (last handler wins), while `event.systemPrompt` and `ctx.getSystemPrompt()` update live for each subsequent handler.
+Fires before a run starts from a user prompt or from `atomic.sendMessage(..., { triggerTurn: true })` while idle. Multiple handlers returning `message` all inject their messages in extension load order. Returning `systemPrompt` updates `systemPromptOptions.forceSystemPrompt` (last handler wins), while `event.systemPrompt` and `ctx.getSystemPrompt()` update live for each subsequent handler.
 
-Always check `event.messageType` before reading the trigger payload: `"user"` events carry `prompt` and optional `images`, while `"custom"` events carry `message`.
+Always check `event.messageType` before reading the trigger payload: `"user"` events carry `prompt` and optional `images`, while `"custom"` events carry `message`:
 
 ```typescript
 atomic.on("before_agent_start", async (event) => {
@@ -398,10 +412,14 @@ Prefer mutating `event.systemPromptOptions.sections`, `selectedTools`, or `promp
 
 ### agent_start / agent_end / agent_before_settle / agent_settled {#agent_start}
 
+These four events track the outer lifecycle of an agent run:
+
 - `agent_start` marks the start of one low-level model run.
-- `agent_end` marks the end of that run (Atomic may still retry, compact and retry, or deliver queued follow-ups).
+- `agent_end` marks the end of that run (Atomic might still retry, compact and retry, or deliver queued follow-ups).
 - `agent_before_settle` is the final actionable boundary before going idle: handlers can append entries and request one continuation (`continue: true`).
 - `agent_settled` is final and notification-only, with `event.aborted: boolean` (`true` if cancelled, including during `agent_before_settle`).
+
+The following example injects a single final-review continuation in `agent_before_settle`:
 
 ```typescript
 atomic.on("agent_start", async () => {});
@@ -436,17 +454,17 @@ atomic.on("agent_settled", async (event, ctx) => {
 If aborted during `agent_before_settle`, valid entries still persist while `continue: true` is suppressed. Input queued from `agent_before_settle` with `deliverAs: "steer"` or `"followUp"` joins the requested continuation instead of starting a second run.
 
 <Warning>
-Each provider request builds from the persisted session only after earlier event handlers (`agent_start`, `turn_start`, `message_start`, `message_end`, `tool_execution_*`) finish, because `message_end` can modify a saved message. Never await work that depends on a later step of the same run inside those handlers; wait in `agent_end` or `agent_settled` instead.
+Each provider request builds from the persisted session only after earlier event handlers (`agent_start`, `turn_start`, `message_start`, `message_end`, and `tool_execution_*`) finish, because `message_end` can modify a saved message. Never await work that depends on a later step of the same run inside those handlers; wait in `agent_end` or `agent_settled` instead.
 </Warning>
 
 ### ui_prompt_start / ui_prompt_end {#ui_prompt_start}
 
 Notification-only events wrapping blocking user-facing prompts:
 
-- `reason: "ui_prompt"`: prompts opened via `ctx.ui.select()`, `confirm()`, `input()`, `editor()`, and `custom()` (unless `{ purpose: "navigation" }` is passed).
-- `reason: "project_trust"`: interactive trust dialogs and `/trust`.
+- `reason: "ui_prompt"`: Prompts opened with `ctx.ui.select()`, `confirm()`, `input()`, `editor()`, and `custom()` (unless `{ purpose: "navigation" }` is passed).
+- `reason: "project_trust"`: Interactive trust dialogs and `/trust`.
 
-Nested or overlapping prompts emit a single start/end pair that closes only after all nested prompts finish, preserving the original `reason`, `kind`, and `title`. Prompt display never waits for observers, so update your tracking state before awaiting async work. During session switches, pending notification delivery has a 1,000 ms limit.
+Nested or overlapping prompts emit a single start and end pair that closes only after all nested prompts finish, preserving the original `reason`, `kind`, and `title`. Prompt display never waits for observers, so update your tracking state before awaiting async work. During session switches, pending notification delivery has a 1,000 ms limit:
 
 ```typescript
 atomic.on("ui_prompt_start", (event) => {
@@ -462,7 +480,7 @@ atomic.on("ui_prompt_end", (event) => {
 
 ### turn_start / turn_end {#turn_start}
 
-Fired around each turn (one model response plus its tool calls). `turn_end` runs after the assistant message and tool results persist, and lets extensions append structural entries and request a continuation.
+Fires around each turn (one model response plus its tool calls). `turn_end` runs after the assistant message and tool results persist, and lets extensions append structural entries and request a continuation:
 
 ```typescript
 atomic.on("turn_start", async (event) => {
@@ -495,24 +513,28 @@ atomic.on("turn_end", async (event) => {
 
 `event.context` (`BoundaryContextPreview`, present on both `turn_end` and `agent_before_settle`) previews the next request after applying all `entries` proposed so far:
 
-- `contextEntries`: projected session entries that will remain in context.
-- `contextMessages`: agent messages built from `contextEntries`.
-- `llmMessages`: provider-ready messages converted from `contextMessages`.
-- `pendingMessages`: queued steering or follow-up messages waiting to be delivered.
+- `contextEntries`: Projected session entries that will remain in context.
+- `contextMessages`: Agent messages built from `contextEntries`.
+- `llmMessages`: Provider-ready messages converted from `contextMessages`.
+- `pendingMessages`: Queued steering or follow-up messages waiting to be delivered.
 - `canContinue`: `true` when the turn or run can legally start another model request (`false` after an `"aborted"` or `"error"` outcome).
 
 Boundary rules shared by `turn_end` and `agent_before_settle`:
 
 - Allowed draft entry types are `custom`, `custom_message`, `context_edit`, and `compaction` (`{ type: "compaction", summary, firstKeptEntryId, usage? }`, where `firstKeptEntryId` is either an existing entry ID to keep from that point onward or `null` to replace the entire pre-boundary transcript).
 - Returning `entries` or `continue` updates only that field; omitted fields keep earlier handlers' proposals.
-- Atomic validates the combined proposal after each handler. If a handler throws, the error is reported without stopping later handlers. **If the final combined `entries` fail validation, Atomic discards all proposed `entries` (including valid ones from earlier handlers) and forces `continue` to `false`.**
-- `continue: true` ensures one next model request when tool results, steering, or follow-ups do not already trigger one. Always guard `continue: true` so it cannot loop indefinitely. Error and aborted outcomes stop regardless.
+- Atomic validates the combined proposal after each handler. If a handler throws, Atomic reports the error without stopping later handlers. **If the final combined `entries` fail validation, Atomic discards all proposed `entries` (including valid ones from earlier handlers) and forces `continue` to `false`.**
+- `continue: true` ensures one next model request when tool results, steering, or follow-ups don't already trigger one. Always guard `continue: true` so it can't loop indefinitely. Error and aborted outcomes stop regardless.
 
 ### message_start / message_update / message_end {#message_start}
+
+These events observe and optionally replace transcript messages:
 
 - `message_start` and `message_end` fire for `user`, `assistant`, and `toolResult` messages.
 - `message_update` fires for streaming assistant deltas (`event.assistantMessageEvent`).
 - `message_end` handlers can return `{ message }` to replace the finalized message. The replacement must keep the same `role`; returning a different `role` reports an extension error and ignores that handler's replacement (keeping the previous message).
+
+The following example adjusts usage totals on finalized assistant messages:
 
 ```typescript
 atomic.on("message_start", async (event) => {
@@ -536,14 +558,16 @@ atomic.on("message_end", async (event) => {
 
 ### tool_execution_start / tool_execution_update / tool_execution_end {#tool_execution_start}
 
-Fired around each tool execution. Nested tool calls invoked through `ctx.executeTool()` include `event.parentToolCallId`.
+Fires around each tool execution. Nested tool calls invoked through `ctx.executeTool()` include `event.parentToolCallId`.
 
 In parallel tool mode:
 
 - `tool_execution_start` fires in assistant message order while calls are checked sequentially before parallel execution begins.
 - `tool_execution_update` events can interleave across concurrent calls.
-- `tool_execution_end` fires in completion order (`durationMs` measures time spent in `execute()` via a monotonic clock, or is omitted if the tool did not run).
+- `tool_execution_end` fires in completion order (`durationMs` measures time spent in `execute()` with a monotonic clock, or is omitted if the tool didn't run).
 - Final `toolResult` message events still emit in assistant message order.
+
+The following snippet subscribes to all three tool execution hooks:
 
 ```typescript
 atomic.on("tool_execution_start", async (event) => {
@@ -561,7 +585,7 @@ atomic.on("tool_execution_end", async (event) => {
 
 ### context
 
-Fired before each model request to filter or adjust conversation messages non-destructively. If tool output crossed the compaction threshold, the context-size check and compaction finish before `context` runs, so `event.messages` reflects the compacted transcript.
+Fires before each model request to filter or adjust conversation messages non-destructively. If tool output crossed the compaction threshold, the context-size check and compaction finish before `context` runs, so `event.messages` reflects the compacted transcript:
 
 ```typescript
 atomic.on("context", async (event) => {
@@ -571,16 +595,16 @@ atomic.on("context", async (event) => {
 });
 ```
 
-`event.messages` excludes system messages so filtering cannot drop Atomic's prompt or tool declarations. Handlers may either return `{ messages }` or mutate `event.messages` in place:
+`event.messages` excludes system messages so filtering can't drop Atomic's prompt or tool declarations. Handlers can either return `{ messages }` or mutate `event.messages` in place:
 
 - **In-place field edits on the same element references** preserve mid-conversation system patches so prompt caching stays intact.
 - **Splicing, filtering, or replacing message elements** triggers Atomic to replay the active prompt sections and tool declarations into one leading system message ahead of your returned messages.
 
-To change prompts or tools durably, use [`before_agent_start`](#before_agent_start) or `atomic.setActiveTools()`; to edit system messages directly for one request, use [`context_with_system`](#context_with_system).
+To change prompts or tools durably, use [`before_agent_start`](#before_agent_start) or `atomic.setActiveTools()`. To edit system messages directly for one request, use [`context_with_system`](#context_with_system).
 
 ### context_with_system
 
-Fired after every `context` handler runs and Atomic restores prompt and tool state. `event.messages` contains the complete transcript including system messages. The returned list is sent verbatim.
+Fires after every `context` handler runs and Atomic restores prompt and tool state. `event.messages` contains the complete transcript including system messages. The returned list is sent verbatim:
 
 ```typescript
 import { getCurrentSystemMessage } from "@bastani/atomic-ai";
@@ -596,9 +620,9 @@ Keep a system message at index `0`. If a handler removes the leading system mess
 
 ### before_provider_headers
 
-Fired after outgoing HTTP headers are assembled. `event` contains only `{ type: "before_provider_headers", headers }`; read `ctx.model` if you need the active provider or model ID. Mutate `event.headers` in place to add, change, or remove headers.
+Fires after outgoing HTTP headers are assembled. `event` contains only `{ type: "before_provider_headers", headers }`; read `ctx.model` if you need the active provider or model ID. Mutate `event.headers` in place to add, change, or remove headers.
 
-Atomic's default `User-Agent` and provider attribution headers (OpenRouter, NVIDIA NIM, OpenCode) are added afterward, so headers you set here or in `models.json` take precedence. For OpenCode models, `x-opencode-session` is already present and can be read, replaced, or deleted. Fires again if Atomic retries a request with updated credentials.
+Atomic's default `User-Agent` and provider attribution headers (OpenRouter, NVIDIA NIM, and OpenCode) are added afterward, so headers you set here or in `models.json` take precedence. For OpenCode models, `x-opencode-session` is already present and can be read, replaced, or deleted. Fires again if Atomic retries a request with updated credentials:
 
 ```typescript
 atomic.on("before_provider_headers", (event, ctx) => {
@@ -611,9 +635,9 @@ atomic.on("before_provider_headers", (event, ctx) => {
 
 ### before_provider_request
 
-Fired right before sending the serialized provider request body. Handlers run in load order; returning `undefined` leaves the payload unchanged, while returning any other value replaces the payload for later handlers and the request. Fires again on credential-refresh retries.
+Fires right before sending the serialized provider request body. Handlers run in load order; returning `undefined` leaves the payload unchanged, while returning any other value replaces the payload for later handlers and the request. Fires again on credential-refresh retries.
 
-Payload edits here do not update `ctx.getSystemPrompt()`. Providers using stateful continuations (OpenAI Codex WebSockets, Anthropic threads) may send only the new delta since the prior request.
+Payload edits here don't update `ctx.getSystemPrompt()`. Providers using stateful continuations (OpenAI Codex WebSockets and Anthropic threads) might send only the delta since the prior request:
 
 ```typescript
 atomic.on("before_provider_request", (event) => {
@@ -624,7 +648,7 @@ atomic.on("before_provider_request", (event) => {
 
 ### after_provider_response
 
-Fired after an HTTP response arrives and before its stream body is consumed. Header availability depends on the provider transport.
+Fires after an HTTP response arrives and before its stream body is consumed. Header availability depends on the provider transport:
 
 ```typescript
 atomic.on("after_provider_response", (event) => {
@@ -638,7 +662,7 @@ atomic.on("after_provider_response", (event) => {
 
 ### provider_stream_event
 
-Fired for each parsed provider stream chunk before Atomic normalizes it into assistant message events.
+Fires for each parsed provider stream chunk before Atomic normalizes it into assistant message events:
 
 ```typescript
 atomic.on("provider_stream_event", (event) => {
@@ -649,13 +673,15 @@ atomic.on("provider_stream_event", (event) => {
 });
 ```
 
-Notification-only and not persisted to the session; cache-warming requests do not emit it. Handlers are awaited in stream order, so keep them fast. Custom providers using `streamSimple` emit this event only when they call `options.onProviderStreamEvent`. See [`debug-provider.ts`](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/debug-provider.ts).
+This event is notification-only and isn't persisted to the session; cache-warming requests don't emit it. Handlers are awaited in stream order, so keep them fast. Custom providers using `streamSimple` emit this event only when they call `options.onProviderStreamEvent`. See [`debug-provider.ts`](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/debug-provider.ts).
 
 ## Model events
 
+Model events report active model switches, thinking-level changes, and prompt cache warming decisions.
+
 ### model_select
 
-Fired when the active model changes via `/model`, `Ctrl+P`, session restore, or fallback selection.
+Fires when the active model changes through `/model`, `Ctrl+P`, session restore, or fallback selection:
 
 ```typescript
 atomic.on("model_select", async (event, ctx) => {
@@ -668,7 +694,7 @@ atomic.on("model_select", async (event, ctx) => {
 
 ### thinking_level_select
 
-Notification-only event fired when the thinking level changes via settings, keybindings, model clamping, or `atomic.setThinkingLevel()`.
+Notification-only event that fires when the thinking level changes through settings, keybindings, model clamping, or `atomic.setThinkingLevel()`:
 
 ```typescript
 atomic.on("thinking_level_select", async (event, ctx) => {
@@ -679,7 +705,7 @@ atomic.on("thinking_level_select", async (event, ctx) => {
 
 ### cache_warming_decision
 
-Fired when prompt cache warming decides whether to send a warming request. Handlers run in load order and receive `warmCost`, `missCost`, `continuationProbability`, and the current `action` (`"warm"` or `"stop"`). Return `{ action: "warm" }` or `{ action: "stop" }` to override the decision for later handlers and the warmer.
+Fires when prompt cache warming decides whether to send a warming request. Handlers run in load order and receive `warmCost`, `missCost`, `continuationProbability`, and the current `action` (`"warm"` or `"stop"`). Return `{ action: "warm" }` or `{ action: "stop" }` to override the decision for later handlers and the warmer:
 
 ```typescript
 atomic.on("cache_warming_decision", (event) => {
@@ -691,18 +717,22 @@ atomic.on("cache_warming_decision", (event) => {
 
 ## Tool events
 
+Tool events let extensions inspect, patch, or block tool calls before execution and modify tool results before persistence.
+
 ### tool_call
 
-Fired after `tool_execution_start` and before `execute()`. **Can block or patch arguments.**
+Fires after `tool_execution_start` and before `execute()`. Handlers can block the call or patch arguments in place.
 
-Before `tool_call` runs, `ctx.sessionManager` is synced through the current assistant tool-calling message. In parallel tool mode, sibling calls from the same assistant message are checked sequentially before running concurrently, so `tool_call` may not see sibling tool results from that message. Nested `ctx.executeTool()` calls run `tool_call` too and include `event.parentToolCallId` (see [Structured results and nested tools](/extensions/authoring#structured-results-and-nested-tools)).
+Before `tool_call` runs, `ctx.sessionManager` is synchronized through the current assistant tool-calling message. In parallel tool mode, sibling calls from the same assistant message are checked sequentially before running concurrently, so `tool_call` might not see sibling tool results from that message. Nested `ctx.executeTool()` calls run `tool_call` too and include `event.parentToolCallId` (see [Structured results and nested tools](/extensions/authoring#structured-results-and-nested-tools)).
 
-Chaining and mutation rules:
+Chaining and mutation follow these rules:
 
 - `event.input` is mutable; later `tool_call` handlers and `execute()` see in-place edits without re-validation.
 - The **first** handler returning `{ block: true, reason?, terminate? }` immediately short-circuits later handlers and blocks the tool call.
 - If a `tool_call` handler **throws an error**, Atomic immediately blocks the tool call with that error and skips remaining handlers.
 - `terminate: true` applies only on a blocked call; the turn ends early only when every finalized result in the batch is terminating.
+
+The following example patches arguments and blocks dangerous shell commands:
 
 ```typescript
 import { isToolCallEventType } from "@bastani/atomic";
@@ -730,7 +760,7 @@ atomic.on("tool_call", async (event) => {
 });
 ```
 
-#### Typing custom tool input
+#### Type custom tool input
 
 Export the static input type from your tool module and pass type arguments to `isToolCallEventType`:
 
@@ -747,13 +777,13 @@ atomic.on("tool_call", (event) => {
 
 ### tool_result
 
-Fired after a tool finishes and before `tool_execution_end` and the final `toolResult` message event. **Can modify the result.**
+Fires after a tool finishes and before `tool_execution_end` and the final `toolResult` message event. Handlers can modify the result before persistence.
 
 In parallel mode, `tool_result` runs in tool completion order while final `toolResult` transcript messages still emit in assistant message order.
 
-Handlers chain in extension load order, each seeing prior changes. Return partial patches for `content`, `structuredContent`, `details`, `usage`, or `isError`. Omitted fields stay unchanged, except replacing `content` without replacing `structuredContent` drops `structuredContent` so redacted data cannot leak. After all handlers finish, Atomic applies `images.autoResize` to returned images.
+Handlers chain in extension load order, each seeing prior changes. Return partial patches for `content`, `structuredContent`, `details`, `usage`, or `isError`. Omitted fields stay unchanged, except replacing `content` without replacing `structuredContent` drops `structuredContent` so redacted data can't leak. After all handlers finish, Atomic applies `images.autoResize` to returned images.
 
-Built-in result type guards exported from `@bastani/atomic`: `isBashToolResult`, `isPowerShellToolResult`, `isReadToolResult`, `isEditToolResult`, `isWriteToolResult`, `isFindToolResult`, `isSearchToolResult`, and `isLsToolResult`.
+Built-in result type guards exported from `@bastani/atomic` are `isBashToolResult`, `isPowerShellToolResult`, `isReadToolResult`, `isEditToolResult`, `isWriteToolResult`, `isFindToolResult`, `isSearchToolResult`, and `isLsToolResult`:
 
 ```typescript
 import {
@@ -793,11 +823,13 @@ atomic.on("tool_result", async (event, ctx) => {
 
 ## User bash events
 
+User bash events intercept interactive `!` and `!!` shell commands.
+
 ### user_bash
 
-Fired when the user runs `!` or `!!` shell commands. Return `{ operations }` to customize execution (optionally wrapping `createLocalBashOperations()` from `@bastani/atomic`) or `{ result }` to return a result directly.
+Fires when someone runs `!` or `!!` shell commands. Return `{ operations }` to customize execution (optionally wrapping `createLocalBashOperations()` from `@bastani/atomic`) or `{ result }` to return a result directly.
 
-The **first** handler returning a non-`undefined` value wins and short-circuits later handlers. Return shapes are strictly validated: returning both `operations` and `result`, or omitting required fields (`operations.exec` or `{ output, exitCode, cancelled, truncated }`), throws an invalid-result error. Unlike most events, any error thrown by a `user_bash` handler is re-thrown and aborts the `!` command rather than falling back to local execution.
+The **first** handler returning a non-`undefined` value wins and short-circuits later handlers. Return shapes are strictly validated: returning both `operations` and `result`, or omitting required fields (`operations.exec` or `{ output, exitCode, cancelled, truncated }`), throws an invalid-result error. Unlike most events, any error thrown by a `user_bash` handler is re-thrown and stops the `!` command rather than falling back to local execution:
 
 ```typescript
 import { createLocalBashOperations } from "@bastani/atomic";
@@ -808,7 +840,7 @@ atomic.on("user_bash", (event) => {
   // Option 1: Custom operations (such as SSH)
   // return { operations: remoteBashOps };
 
-  // Option 2: Wrap Atomic's local bash backend
+  // Option 2: Wrap Atomic's local bash operations
   const local = createLocalBashOperations();
   return {
     operations: {
@@ -825,14 +857,16 @@ atomic.on("user_bash", (event) => {
 
 ## Input events
 
+Input events intercept prompts before skill and prompt template expansion.
+
 ### input
 
-Fired on user input after extension commands are checked and before `/skill:` and prompt template expansion. Direct `session.steer()` and `session.followUp()` calls also run `input` handlers before queueing (`source` defaults to `"interactive"`, or `"rpc"` for RPC queue commands).
+Fires on user input after extension commands are checked and before `/skill:` and prompt template expansion. Direct `session.steer()` and `session.followUp()` calls also run `input` handlers before queueing (`source` defaults to `"interactive"`, or `"rpc"` for RPC queue commands).
 
-Processing order:
+Input flows through these stages in order:
 
 1. Extension slash commands (`/cmd`) match first and skip `input`.
-2. `input` handlers run and can return `"continue"`, `"transform"`, or `"handled"`.
+2. `input` handlers run and return `"continue"`, `"transform"`, or `"handled"`.
 3. If not handled, `/skill:<name>` commands expand.
 4. If not handled, prompt templates (`/template`) expand.
 5. Agent execution begins (`before_agent_start`).
@@ -861,11 +895,11 @@ atomic.on("input", async (event, ctx) => {
 });
 ```
 
-Return actions:
+Supported return actions are:
 
-- `"continue"`: pass through unchanged (default when returning `undefined`).
-- `"transform"`: replace `text` or `images` and continue to later handlers and expansion. Transformed text is what enters the session and `Ctrl+R` search, while Up/Down editor history keeps what you typed.
-- `"handled"`: stop processing without sending to the model (first `"handled"` result wins).
+- `"continue"`: Passes input through unchanged (default when returning `undefined`).
+- `"transform"`: Replaces `text` or `images` and continues to later handlers and expansion. Transformed text enters the session and `Ctrl+R` search, while Up and Down editor history keep the raw text typed.
+- `"handled"`: Stops processing without sending to the model (first `"handled"` result wins).
 
 See [input-transform.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/input-transform.ts) and [input-transform-streaming.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/input-transform-streaming.ts).
 

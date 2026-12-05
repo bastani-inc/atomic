@@ -4,7 +4,9 @@ sidebarTitle: "Extension API"
 description: "Reference for ExtensionContext, ExtensionToolContext, ExtensionCommandContext, ExtensionAPI methods, and typed errors."
 ---
 
-This page documents `ExtensionContext`, `ExtensionToolContext`, `ExtensionCommandContext`, `ExtensionAPI` methods, and typed errors. For setup and discovery, see [Build extensions](/extensions). For patterns and custom tools, see [Write an extension](/extensions/authoring). For embedding Atomic and loading inline extension factories, see [SDK overview](/sdk), [SDK extensions](/sdk/reference#extensions), and [Structured decisions](/sdk/structured-decisions).
+Use this reference to look up `ExtensionContext`, `ExtensionToolContext`, `ExtensionCommandContext`, `ExtensionAPI` methods, and typed error classes exported from `@bastani/atomic`.
+
+For setup and discovery locations, see [Build extensions](/extensions). For extension structure and custom tools, see [Write an extension](/extensions/authoring). For embedding Atomic in Node.js, see [TypeScript SDK](/sdk), [SDK extensions](/sdk/reference#extensions), and [Structured decisions](/sdk/structured-decisions).
 
 ## ExtensionContext
 
@@ -12,29 +14,29 @@ All event handlers, tool callbacks, and command handlers receive `ctx: Extension
 
 ### ctx.ui
 
-UI methods for user interaction. See [Build custom UI](/extensions/ui#custom-ui) and the [UI API compatibility matrix](/extensions/ui#ui-api-compatibility-matrix).
+Provides UI methods for prompts, notifications, status text, widgets, and custom components. See [Build custom UI](/extensions/ui#custom-ui) and the [UI API compatibility matrix](/extensions/ui#ui-api-compatibility-matrix).
 
 ### ctx.mode
 
-Current run mode: `"tui" | "rpc" | "json" | "print"`. Use `ctx.mode === "tui"` to guard terminal-only UI such as custom components or host-native pickers.
+Current run mode: `"tui" | "rpc" | "json" | "print"`. Check `ctx.mode === "tui"` before rendering terminal-only UI such as custom components or host-native pickers.
 
 ### ctx.hasUI
 
-`false` in print (`-p`) and JSON modes; `true` in interactive and RPC modes. In RPC mode, dialog methods (`select`, `confirm`, `input`, `editor`) run through the extension UI sub-protocol and fire-and-forget methods (`notify`, `setStatus`, `setWidget`, `setTitle`, `setEditorText`) send requests to the client. See [RPC extension UI](/rpc/extension-ui#extension-ui-protocol).
+`false` in print (`-p`) and JSON modes; `true` in interactive and RPC modes. In RPC mode, dialog methods (`select`, `confirm`, `input`, and `editor`) run through the extension UI sub-protocol and fire-and-forget methods (`notify`, `setStatus`, `setWidget`, `setTitle`, and `setEditorText`) send requests to the client. See [RPC extension UI](/rpc/extension-ui#extension-ui-protocol).
 
 ### ctx.hasHumanInput
 
-`boolean` indicating whether a host input adapter is bound to answer interactive prompts (`confirm`, `select`, `input`, `editor`, `questionnaire`), even when no terminal UI is present—for example when an SDK host supplies `extensionBindings.humanInput` in a headless run. When both `ctx.hasUI` and `ctx.hasHumanInput` are `false` (default print and JSON modes), dialog methods and `ctx.ui.custom()` reject with `HumanInputUnavailable`.
+`boolean` indicating whether a host input adapter is bound to answer interactive prompts (`confirm`, `select`, `input`, `editor`, and `questionnaire`), even when no terminal UI is present—for example when an SDK host supplies `extensionBindings.humanInput` in a headless run. When both `ctx.hasUI` and `ctx.hasHumanInput` are `false` (default print and JSON modes), dialog methods and `ctx.ui.custom()` reject with `HumanInputUnavailable`.
 
 ### ctx.isPresentationOnly
 
-`true` when Atomic loads an extension in the terminal UI process while running session execution in a separate worker process. Keep UI registration active, but skip background work and recovery hooks so both processes do not start the same work. Normal SDK, print, RPC, and worker contexts leave this flag `false` or `undefined`.
+`true` when Atomic loads an extension in the terminal UI process while running session execution in a separate worker process. Keep UI registration active, and skip background work and recovery hooks so both processes don't start the same work. Normal SDK, print, RPC, and worker contexts leave this flag `false` or `undefined`.
 
 ### ctx.cwd
 
 Current working directory.
 
-Built-in cwd-sensitive tools (`read`, `write`, `edit`, `search`, `find`, `ls`, `bash`, `powershell`) resolve relative paths against `ctx.cwd` when an extension invokes them, falling back to the directory captured when the tool was created.
+Built-in cwd-sensitive tools (`read`, `write`, `edit`, `search`, `find`, `ls`, `bash`, and `powershell`) resolve relative paths against `ctx.cwd` when an extension invokes them, falling back to the directory captured when the tool was created.
 
 Use `CONFIG_DIR_NAME` instead of hardcoding `.atomic` (or legacy `.pi`) when building project config paths:
 
@@ -52,7 +54,7 @@ export default function (atomic: ExtensionAPI) {
 
 ### ctx.isProjectTrusted()
 
-Returns whether project-local trust is active for the current session, including temporary trust decisions and CLI overrides as well as saved decisions in `trust.json`. Check this before reading project-local config files or running project-scoped automation.
+Checks whether project-local trust is active for the current session, including temporary trust decisions, CLI overrides, and saved decisions in `trust.json`. Check this before reading project-local config files or running project-scoped automation:
 
 ```typescript
 atomic.registerCommand("project-status", {
@@ -65,9 +67,11 @@ atomic.registerCommand("project-status", {
 
 ### ctx.sessionManager
 
-Read-only access to session state. See [Session format](/session-format) for the full `SessionManager` API and entry types.
+Provides read-only access to session state. See [Session format](/session-format) for the full `SessionManager` API and entry types.
 
-For `tool_call`, `ctx.sessionManager` is synchronized through the current assistant tool-calling message; in parallel tool mode it may not include sibling tool results from the same assistant message.
+For `tool_call`, `ctx.sessionManager` is synchronized through the current assistant tool-calling message; in parallel tool mode it might not include sibling tool results from the same assistant message.
+
+Read the active window, branch, or leaf ID directly:
 
 ```typescript
 ctx.sessionManager.getEntries() // Entries held in the active window
@@ -75,31 +79,31 @@ ctx.sessionManager.getBranch()  // Current branch
 ctx.sessionManager.getLeafId()  // Current leaf entry ID
 ```
 
-Custom entries saved with `atomic.appendEntry()` on the current branch remain in `getBranch()` and `getEntries()`, so restoring state in `session_start` does not require extra loads.
+Custom entries saved with `atomic.appendEntry()` on the current branch stay in `getBranch()` and `getEntries()`, so restoring state in `session_start` requires no extra loads.
 
-To inspect older history without loading the entire session into memory:
+To inspect older history without loading the entire session into memory, use the paged readers:
 
 - `await ctx.sessionManager.readEntry(id)` fetches a single entry.
-- `for await (const page of ctx.sessionManager.readHistory({ fromSeq, toSeq }))` iterates entries in append order. Oversized items (`kind: "oversized"`) stream via `ctx.sessionManager.readHistoryChunks(item)`.
+- `for await (const page of ctx.sessionManager.readHistory({ fromSeq, toSeq }))` iterates entries in append order. Oversized items (`kind: "oversized"`) stream with `ctx.sessionManager.readHistoryChunks(item)`.
 - `await ctx.sessionManager.loadFullHistory()` loads every stored entry into memory; prefer paged reads for large sessions.
 
 ### ctx.modelRegistry / ctx.model / ctx.scopedModels {#ctx-modelregistry-ctx-model-ctx-scopedmodels}
 
-Access models, authentication state, and provider-aware requests through `ctx.modelRegistry` (`ModelRegistry`):
+Access models, authentication state, and provider-aware requests through `ctx.modelRegistry` (`ModelRegistry`). The following table lists its methods:
 
 | Method | Purpose |
 | --- | --- |
-| `getAll()` / `getAvailable()` | List all configured chat models, or only those with configured auth |
-| `find(provider, modelId)` | Look up one chat model by provider and ID |
-| `getModelsOfType(type, provider?)` / `getAvailableOfType(type, provider?, options?)` | List models of type `"chat" \| "image" \| "classifier" \| "compactor"` |
-| `getModelOfType(type, provider, id)` / `getClassifierModel(provider, modelId)` | Look up one typed model |
-| `complete(model, context, options?)` | Non-streaming chat completion using active provider config and request-time auth |
-| `stream(model, context, options?)` / `streamSimple(model, context, options?)` | Streaming chat completion with provider-specific or provider-neutral options |
-| `classify(model, context, options?)` | Run a registered classifier model |
-| `generateImages(model, context, options?)` | Run a registered image model (returns `stopReason`, `errorMessage`, and `error` instead of rejecting) |
-| `hasConfiguredAuth(model)` / `getProviderAuthStatus(provider)` / `isUsingOAuth(model)` | Inspect provider authentication state |
-| `getApiKeyAndHeaders(model)` / `getProvider(provider)` | Inspect resolved request auth or the underlying `Provider` object |
-| `refresh(options?)` | Reload `models.json` and dynamic provider catalogs; returns `{ aborted, errors }` |
+| `getAll()` / `getAvailable()` | Lists all configured chat models, or only those with configured auth. |
+| `find(provider, modelId)` | Looks up one chat model by provider and ID. |
+| `getModelsOfType(type, provider?)` / `getAvailableOfType(type, provider?, options?)` | Lists models of type `"chat" \| "image" \| "classifier" \| "compactor"`. |
+| `getModelOfType(type, provider, id)` / `getClassifierModel(provider, modelId)` | Looks up one typed model. |
+| `complete(model, context, options?)` | Runs a non-streaming chat completion using active provider config and request-time auth. |
+| `stream(model, context, options?)` / `streamSimple(model, context, options?)` | Runs a streaming chat completion with provider-specific or provider-neutral options. |
+| `classify(model, context, options?)` | Runs a registered classifier model. |
+| `generateImages(model, context, options?)` | Runs a registered image model (returns `stopReason`, `errorMessage`, and `error` instead of rejecting). |
+| `hasConfiguredAuth(model)` / `getProviderAuthStatus(provider)` / `isUsingOAuth(model)` | Checks provider authentication state. |
+| `getApiKeyAndHeaders(model)` / `getProvider(provider)` | Gets resolved request auth or the underlying `Provider` object. |
+| `refresh(options?)` | Reloads `models.json` and dynamic provider catalogs; returns `{ aborted, errors }`. |
 
 Always prefer `ctx.modelRegistry.complete()`, `streamSimple()`, `stream()`, `classify()`, and `generateImages()` over standalone library helpers so active provider configuration, request-time authentication, and extension-registered providers all apply:
 
@@ -110,7 +114,7 @@ if (!model) throw new Error("Model not found");
 const response = await ctx.modelRegistry.complete(model, { messages }, { signal: ctx.signal });
 ```
 
-For image generation (including OpenAI GPT Image 2.6 formats such as GIF and SVG, edit roles, and `imageGenerationErrorFromData()`), look up an image model with `getModelOfType("image", ...)` and call `generateImages()`—see [Image generation](/libraries/ai#image-generation) and [Providers reference](/providers/reference):
+For image generation (including OpenAI GPT Image 2.6 formats such as GIF and SVG, edit roles, and `imageGenerationErrorFromData()`), look up an image model with `getModelOfType("image", ...)` and call `generateImages()` (see [Image generation](/libraries/ai#image-generation) and [Providers reference](/providers/reference)):
 
 ```typescript
 const flare = ctx.modelRegistry.getModelOfType("image", "openai-images", "gpt-image-2.6-flare");
@@ -145,11 +149,11 @@ Current `ThinkingLevel` (`"off" | "minimal" | "low" | "medium" | "high" | "xhigh
 
 ### ctx.getDecisionModel()
 
-Returns the session's configured classifier `decisionModel` (`"provider/model"`, or `""` when unset). Atomic uses this for `decide()` and `structured_output` calls that omit `model`, raising `DecisionModelUnavailableError` (`reason: "not-configured"`) if unset, without changing the chat model (see [Structured decisions](/sdk/structured-decisions)). Throws `DecisionModelUnavailableError` (`reason: "host-unsupported"`) if the host does not support decision models.
+Gets the session's configured classifier `decisionModel` (`"provider/model"`, or `""` when unset). Atomic uses this for `decide()` and `structured_output` calls that omit `model`, throwing `DecisionModelUnavailableError` (`reason: "not-configured"`) if unset, without changing the chat model (see [Structured decisions](/sdk/structured-decisions)). Throws `DecisionModelUnavailableError` (`reason: "host-unsupported"`) if the host doesn't support decision models.
 
 ### ctx.signal
 
-The active turn's `AbortSignal`, or `undefined` when idle. Forward it to `fetch()`, model calls, or process helpers inside turn hooks (`tool_call`, `tool_result`, `message_update`, `turn_end`) so Escape cancels your async work too:
+Active turn's `AbortSignal`, or `undefined` when idle. Forward it to `fetch()`, model calls, or process helpers inside turn hooks (`tool_call`, `tool_result`, `message_update`, and `turn_end`) so Escape cancels your async work too:
 
 ```typescript
 atomic.on("tool_result", async (event, ctx) => {
@@ -164,7 +168,7 @@ atomic.on("tool_result", async (event, ctx) => {
 
 ### ctx.sessionSignal
 
-A read-only `AbortSignal` for the session's lifetime, available even while idle. It aborts when reload or shutdown starts, **before** Atomic finishes active commands and emits `session_shutdown`. After a reload or session switch, the new session receives a fresh signal.
+Read-only `AbortSignal` for the session's lifetime, available even while idle. It aborts when reload or shutdown starts, **before** Atomic finishes active commands and emits `session_shutdown`. After a reload or session switch, the new session receives a fresh signal.
 
 Custom UI mounted with `ctx.ui.custom()` closes automatically when the session ends. Use `ctx.sessionSignal` to cancel long-lived command watchers instead of waiting for `session_shutdown`, while still awaiting any in-progress session write so teardown drains cleanly:
 
@@ -183,19 +187,19 @@ atomic.registerCommand("monitor", {
 
 ### ctx.isIdle() / ctx.abort() / ctx.hasPendingMessages()
 
-Control-flow helpers. `ctx.isIdle()` reports whether the agent is streaming a response (it remains `true` during compaction, when `sendUserMessage()` queues behind compaction instead of starting a turn).
+Control-flow helpers for the active turn. `ctx.isIdle()` checks whether the agent is streaming a response (it stays `true` during compaction, when `sendUserMessage()` queues behind compaction instead of starting a turn).
 
 ### ctx.shutdown()
 
-Request a graceful shutdown of Atomic (emits `session_shutdown` before exiting):
+Requests a graceful shutdown of Atomic (emits `session_shutdown` before exiting):
 
-- **Interactive mode:** Deferred until the agent becomes idle after processing queued messages.
-- **RPC mode:** Runs once idle and after pending command responses are written.
+- **Interactive mode:** Defers until the agent becomes idle after processing queued messages.
+- **RPC mode:** Runs after the agent is idle and pending command responses are written.
 - **Print mode:** No-op (the process exits automatically after finishing prompts).
 
 ### ctx.getContextUsage()
 
-Returns current context usage `{ tokens, contextWindow, percent }` for the active model, or `undefined` when no model is active. Both `tokens` and `percent` are `number | null` (`null` immediately after compaction before the next assistant response arrives), so check for `null` before comparing:
+Gets current context usage `{ tokens, contextWindow, percent }` for the active model, or `undefined` when no model is active. Both `tokens` and `percent` are `number | null` (`null` immediately after compaction before the next assistant response arrives), so check for `null` before comparing:
 
 ```typescript
 const usage = ctx.getContextUsage();
@@ -206,15 +210,15 @@ if (usage && usage.tokens !== null && usage.tokens > 100_000) {
 
 ### ctx.getSubscriptionUsage(options?)
 
-Returns the [usage report](/guides/subscription-usage#json-rpc-and-sdk-report-fields) for the session’s configured accounts. By default it checks every account. Pass `accounts` for specific provider IDs, `maxAgeMs: 0` to check again, or `signal` to cancel.
+Gets the [usage report](/guides/subscription-usage#json-rpc-and-sdk-report-fields) for the session's configured accounts. By default it checks every account. Pass `accounts` for specific provider IDs, `maxAgeMs: 0` to check again, or `signal` to cancel.
 
-Each account has `availability` (`"available"` or `"unavailable"`), `status` (`"ready"`, `"unavailable"`, or `"failed"`), and optional `observedAt`, `limitReached`, and `usageUrl` fields when applicable. For example, `{ availability: "available", observedAt: "2026-11-28T16:30:00.000Z" }` says figures or a limit state were recorded at that time.
+Each account has `availability` (`"available"` or `"unavailable"`), `status` (`"ready"`, `"unavailable"`, or `"failed"`), and optional `observedAt`, `limitReached`, and `usageUrl` fields when applicable. For example, `{ availability: "available", observedAt: "2026-11-28T16:30:00.000Z" }` indicates figures or a limit state were recorded at that time.
 
 ### ctx.compact()
 
-Trigger compaction without awaiting completion. By default it clears the active context window so the agent recovers details from session history; when a compactor model is configured, the compactor's output replaces the context.
+Triggers compaction without awaiting completion. By default it clears the active context window so the agent recovers details from session history; when a compactor model is configured, the compactor's output replaces the context.
 
-Options: `query` (passed to the boundary message and compactor), `compactionModel` (`"auto"` or an exact model ID for this run only), `onComplete`, and `onError`.
+Accepted options are `query` (passed to the boundary message and compactor), `compactionModel` (`"auto"` or an exact model ID for this run only), `onComplete`, and `onError`:
 
 ```typescript
 ctx.compact({
@@ -232,18 +236,18 @@ See [Compaction](/compaction).
 
 ### ctx.getSystemPrompt()
 
-Returns Atomic's current system prompt string. Inside `before_agent_start`, it reflects changes made by earlier handlers; it does not include `context` or `before_provider_request` payload rewrites.
+Gets Atomic's current system prompt string. Inside `before_agent_start`, it reflects changes made by earlier handlers; it doesn't include `context` or `before_provider_request` payload rewrites.
 
 ### ctx.getSkillCatalog()
 
 Optional method returning the active session's `SkillCatalog`, which exposes:
 
-- `candidates`: all discovered `SkillCandidate` entries (`{ id, skill, selector }`).
-- `commands`: all invocable `/skill:...` command entries (`{ name, description, sourceInfo, candidateId, skill }`).
-- `resolve(selector)`: resolves an exact skill selector to `{ ok: true, candidate }` or `{ ok: false, kind: "unknown" | "ambiguous", selector, message, candidates }`.
-- `modelSkills()`: returns the skills visible in the model's system prompt.
+- `candidates`: All discovered `SkillCandidate` entries (`{ id, skill, selector }`).
+- `commands`: All invocable `/skill:...` command entries (`{ name, description, sourceInfo, candidateId, skill }`).
+- `resolve(selector)`: Resolves an exact skill selector to `{ ok: true, candidate }` or `{ ok: false, kind: "unknown" | "ambiguous", selector, message, candidates }`.
+- `modelSkills()`: Returns the skills visible in the model's system prompt.
 
-Source-qualified selectors such as `"tdd@builtin"` exist **only** when two or more distinct skill files collide on `"tdd"`. When only one file defines `"tdd"`, `catalog.resolve("tdd@builtin")` returns `{ ok: false, kind: "unknown" }` and you should resolve `"tdd"` instead:
+Source-qualified selectors such as `"tdd@builtin"` exist **only** when two or more distinct skill files collide on `"tdd"`. When only one file defines `"tdd"`, `catalog.resolve("tdd@builtin")` returns `{ ok: false, kind: "unknown" }`, so resolve `"tdd"` instead:
 
 ```typescript
 atomic.on("session_start", (_event, ctx) => {
@@ -255,16 +259,16 @@ atomic.on("session_start", (_event, ctx) => {
 });
 ```
 
-`atomic.getCommands()` returns the same advertised `/skill:name` and `/skill:name@source` names. See [Skill commands](/skills#skill-commands).
+`atomic.getCommands()` returns the same advertised `/skill:<name>` and `/skill:<name>@<source>` names. See [Skill commands](/skills#skill-commands).
 
 ### Additional optional context properties
 
 These optional members are present when supported by the host:
 
-- **`ctx.getHttpIdleTimeoutMs?(): number`:** Returns the session's `httpIdleTimeoutMs` setting in milliseconds (`0` means idle timeout is disabled).
-- **`ctx.getPackageAgents?(): readonly PackageAgentFile[]`:** Returns enabled subagent definition files contributed by installed packages (only from project packages when the project is trusted).
-- **`ctx.getExtensionPaths?(): string[]`:** Returns the file paths of loaded extensions.
-- **`ctx.isSessionSummaryEnabled?(): boolean`:** Returns whether background session summaries are enabled.
+- **`ctx.getHttpIdleTimeoutMs?(): number`:** Gets the session's `httpIdleTimeoutMs` setting in milliseconds (`0` means idle timeout is disabled).
+- **`ctx.getPackageAgents?(): readonly PackageAgentFile[]`:** Gets enabled subagent definition files contributed by installed packages (only from project packages when the project is trusted).
+- **`ctx.getExtensionPaths?(): string[]`:** Gets the file paths of loaded extensions.
+- **`ctx.isSessionSummaryEnabled?(): boolean`:** Checks whether background session summaries are enabled.
 - **`ctx.internalResourceRouter`:** Session-scoped internal resource router (for resolving schemes such as `artifact://`).
 - **`ctx.subagentPolicy`:** Read-only `SubagentChildPolicy` when this session is an admitted in-process subagent child.
 - **`ctx.intercomPolicy`:** Read-only `IntercomPolicyView` describing the session's Intercom home group and reach when configured by the host.
@@ -279,11 +283,11 @@ Command handlers receive `ExtensionCommandContext`, extending `ExtensionContext`
 
 ### ctx.getSystemPromptOptions()
 
-Returns the current base `BuildSystemPromptOptions` used to construct the session's system prompt.
+Gets the current base `BuildSystemPromptOptions` used to construct the session's system prompt.
 
 ### ctx.waitForIdle()
 
-Wait for the agent to finish streaming before modifying session state:
+Waits for the agent to finish streaming before modifying session state:
 
 ```typescript
 atomic.registerCommand("my-cmd", {
@@ -295,7 +299,7 @@ atomic.registerCommand("my-cmd", {
 
 ### ctx.newSession(options?)
 
-Create a new session. Options: `parentSession`, `setup(sessionManager)` (runs before switching), and `withSession(ctx)` (runs post-switch work against a fresh `ReplacedSessionContext`):
+Creates a new session. Options accept `parentSession`, `setup(sessionManager)` (runs before switching), and `withSession(ctx)` (runs post-switch work against a fresh `ReplacedSessionContext`):
 
 ```typescript
 const result = await ctx.newSession({
@@ -318,7 +322,7 @@ if (result.cancelled) {
 
 ### ctx.fork(entryId, options?)
 
-Fork from an entry into a new session file. Options: `position` (`"before"` default, restoring that user prompt into the editor; `"at"` clones through that entry without restoring editor text) and `withSession(ctx)`:
+Forks from an entry into a new session file. Options accept `position` (`"before"` default, restoring that user prompt into the editor; `"at"` clones through that entry without restoring editor text) and `withSession(ctx)`:
 
 ```typescript
 const forkResult = await ctx.fork("entry-id-123", {
@@ -332,7 +336,7 @@ const cloneResult = await ctx.fork("entry-id-456", { position: "at" });
 
 ### ctx.navigateTree(targetId, options?)
 
-Navigate to another point in the session tree. Rejects while streaming, compacting, or summarizing without changing the active branch. Options: `summarize`, `customInstructions`, `replaceInstructions`, and `label`:
+Navigates to another point in the session tree. Rejects while streaming, compacting, or summarizing without changing the active branch. Options accept `summarize`, `customInstructions`, `replaceInstructions`, and `label`:
 
 ```typescript
 await ctx.navigateTree("entry-id-456", {
@@ -345,7 +349,7 @@ await ctx.navigateTree("entry-id-456", {
 
 ### ctx.switchSession(sessionId, options?)
 
-Switch to another session by exact ID. Options: `withSession(ctx)`.
+Switches to another session by exact ID. Options accept `withSession(ctx)`.
 
 If the target session's recorded working directory no longer exists, `switchSession()` rejects with `MissingSessionCwdError` (`code: "session-cwd-missing"`; guard with `isMissingSessionCwdError`). Use `SessionManager.list(cwd)` or `SessionManager.listAll()` to discover session IDs:
 
@@ -371,19 +375,21 @@ atomic.registerCommand("switch", {
 
 ### Session replacement lifecycle and footguns
 
-`withSession` receives a fresh `ReplacedSessionContext`, which extends `ExtensionCommandContext` with async `sendMessage()` and `sendUserMessage(): Promise<void>` bound to the replacement session.
+`withSession` receives a fresh `ReplacedSessionContext`, which extends `ExtensionCommandContext` with async `sendMessage()` and `sendUserMessage(): Promise<void>` bound to the replacement session:
 
 - `withSession` runs after the old session has emitted `session_shutdown`, reloaded extensions, and emitted `session_start` on the new session.
-- Because `withSession` executes inside your original closure, old `atomic` handles, old `ctx`, and extracted objects like `const sm = ctx.sessionManager` are stale and throw if used. Use only the `nextCtx` parameter passed to `withSession`, and capture only plain serializable data (strings, IDs, config).
+- Because `withSession` runs inside your original closure, old `atomic` handles, old `ctx`, and extracted objects like `const sm = ctx.sessionManager` are stale and throw if used. Use only the `nextCtx` parameter passed to `withSession`, and capture only plain serializable data (strings, IDs, and config).
 - Use `isStaleExtensionContextError(error)` from `@bastani/atomic` to detect stale-context errors in long-lived callbacks.
 
 ### ctx.reload()
 
-Runs the same reload sequence as `/reload` (emits `session_shutdown`, reloads resources, emits `session_start` and `resources_discover` with `reason: "reload"`). Code after `await ctx.reload()` still executes in the pre-reload function frame, so return immediately (`await ctx.reload(); return;`).
+Runs the same reload sequence as `/reload` (emits `session_shutdown`, reloads resources, and emits `session_start` and `resources_discover` with `reason: "reload"`). Code after `await ctx.reload()` still runs in the pre-reload function frame, so return immediately (`await ctx.reload(); return;`).
 
-Tools receive `ExtensionContext` and cannot call `ctx.reload()` directly; register a command and have a tool queue it with `atomic.sendUserMessage("/reload-runtime", { deliverAs: "followUp" })`.
+Tools receive `ExtensionContext` and can't call `ctx.reload()` directly; register a command and have a tool queue it with `atomic.sendUserMessage("/reload-runtime", { deliverAs: "followUp" })`.
 
 ## ExtensionAPI methods
+
+Every extension factory function receives `atomic: ExtensionAPI` with the following registration, messaging, execution, and provider methods.
 
 ### atomic.getSettings()
 
@@ -391,7 +397,7 @@ Returns a snapshot of effective `Settings`. Available after the session runtime 
 
 ### atomic.on(event, handler)
 
-Subscribe to a lifecycle event and return an unsubscribe function `() => void`. See [Extension events](/extensions/events#events) for all event types, payloads, and return contracts:
+Subscribes to a lifecycle event and returns an unsubscribe function `() => void`. See [Extension events](/extensions/events#events) for all event types, payloads, and return contracts:
 
 ```typescript
 const unsubscribe = atomic.on("turn_end", (event) => {
@@ -401,24 +407,24 @@ const unsubscribe = atomic.on("turn_end", (event) => {
 
 ### atomic.registerTool(definition)
 
-Register a custom tool callable by the model. Works both during extension load and dynamically afterward (inside `session_start`, commands, or event handlers), taking effect immediately without `/reload`. See [Custom tools](/extensions/authoring#custom-tools).
+Registers a custom tool callable by the model. Works both during extension load and dynamically afterward (inside `session_start`, commands, or event handlers), taking effect immediately without `/reload`. See [Custom tools](/extensions/authoring#custom-tools).
 
-Collision rules:
+Tool name collisions follow two rules:
 
 - Within one extension, registering the same tool name twice keeps the last registration and shows a warning under `[Extension issues]`.
-- Across multiple extensions, the **first** loaded extension wins. The mandatory bundled `intercom` tool cannot be shadowed.
+- Across multiple extensions, the **first** loaded extension wins. The mandatory bundled `intercom` tool can't be shadowed.
 
-Stop promptly when `signal` aborts. A tool call that does not settle within 10 seconds after abort (`ATOMIC_TOOL_ABORT_GRACE_MS`) gets an `Operation aborted` error result and any late return value is discarded.
+Stop promptly when `signal` aborts. A tool call that doesn't settle within 10 seconds after abort (`ATOMIC_TOOL_ABORT_GRACE_MS`) gets an `Operation aborted` error result and any late return value is discarded.
 
 #### Built-in tool prompt contributions
 
-Atomic exports immutable `{ snippet, guidelines }` constants for built-in coding tools (`bashToolSystemPromptContribution`, `editToolSystemPromptContribution`, `findToolSystemPromptContribution`, `lsToolSystemPromptContribution`, `readToolSystemPromptContribution`, `searchToolSystemPromptContribution`, `writeToolSystemPromptContribution`) so overrides can reuse built-in prompt text without duplicating it.
+Atomic exports immutable `{ snippet, guidelines }` constants for seven built-in coding tools (`bashToolSystemPromptContribution`, `editToolSystemPromptContribution`, `findToolSystemPromptContribution`, `lsToolSystemPromptContribution`, `readToolSystemPromptContribution`, `searchToolSystemPromptContribution`, and `writeToolSystemPromptContribution`) so overrides can reuse built-in prompt text without duplicating it.
 
 ### atomic.sendMessage(message, options?)
 
-Queue a custom message into the session. Returns `void | Promise<void>`; wrap with `await Promise.resolve(atomic.sendMessage(...))` to catch validation or routing failures. In Atomic's standard session runtime, the returned promise resolves once the message is queued (without waiting for the resulting model turn to finish).
+Queues a custom message into the session. Returns `void | Promise<void>`; wrap with `await Promise.resolve(atomic.sendMessage(...))` to catch validation or routing failures. In Atomic's standard session runtime, the returned promise resolves after the message is queued (without waiting for the resulting model turn to finish).
 
-`customType` must be a string and `content` a string or content-block array, or the call throws `TypeError` and saves nothing.
+`customType` must be a string and `content` a string or content-block array, or the call throws `TypeError` and saves nothing:
 
 ```typescript
 await Promise.resolve(
@@ -434,20 +440,20 @@ await Promise.resolve(
 );
 ```
 
-Options (`SendMessageOptions`):
+`SendMessageOptions` supports the following fields:
 
-- `deliverAs`: `"steer"` (default; queues after current turn's tool calls), `"followUp"` (waits until all tool calls finish), `"nextTurn"` (attaches to the next user prompt without triggering a turn), or `"interrupt"` (with `triggerTurn: true`, aborts the active turn and starts a new turn immediately).
-- `triggerTurn`: start a model turn immediately if idle (required for `"interrupt"`, ignored for `"nextTurn"`).
-- `excludeFromContext`: render and persist the message without adding it to model context.
-- `interruptAbortMessage`: custom abort text when `deliverAs: "interrupt"` stops an active turn.
-- `persistWhenStreaming`: commits one visible display-only card immediately while a turn is streaming, then delivers a separate hidden model-facing reconciliation message at the next safe turn boundary. The hidden reconciliation survives queue clearing without interrupting the active response.
-- `stageAdmissionKey`: stable deduplication key so deliveries that are retried or replayed during restart recovery (see [`session_recovery_replay`](/extensions/events#session_recovery_restore)) are admitted at most once.
+- `deliverAs`: `"steer"` (default; queues after the current turn's tool calls), `"followUp"` (waits until all tool calls finish), `"nextTurn"` (attaches to the next user prompt without triggering a turn), or `"interrupt"` (with `triggerTurn: true`, aborts the active turn and starts a new turn immediately).
+- `triggerTurn`: If `true`, starts a model turn immediately while idle (required for `"interrupt"`, ignored for `"nextTurn"`).
+- `excludeFromContext`: If `true`, renders and persists the message without adding it to model context.
+- `interruptAbortMessage`: Custom abort text when `deliverAs: "interrupt"` stops an active turn.
+- `persistWhenStreaming`: If `true`, commits one visible display-only card immediately while a turn is streaming, then delivers a separate hidden model-facing reconciliation message at the next safe turn boundary. The hidden reconciliation survives queue clearing without interrupting the active response.
+- `stageAdmissionKey`: Stable deduplication key so deliveries retried or replayed during restart recovery (see [`session_recovery_replay`](/extensions/events#session_recovery_restore)) are admitted at most once.
 
 In print (`-p`) and JSON modes, Atomic waits for messages queued before a command handler returns (and the turns they trigger) before exiting.
 
 ### atomic.sendMessages(messages, options?)
 
-Queue a batch of custom messages together in array order so no other message can split them. Returns `void | Promise<void>` (resolving once queued, not when the turn finishes). Supports `triggerTurn`, `excludeFromContext`, and `deliverAs: "steer" | "followUp" | "nextTurn"` (not `"interrupt"`). If any message fails validation, throws `TypeError` and queues none.
+Queues a batch of custom messages together in array order so no other message can split them. Returns `void | Promise<void>` (resolving after queueing, not when the turn finishes). Supports `triggerTurn`, `excludeFromContext`, and `deliverAs: "steer" | "followUp" | "nextTurn"` (not `"interrupt"`). If any message fails validation, throws `TypeError` and queues none:
 
 ```typescript
 await Promise.resolve(
@@ -463,7 +469,7 @@ await Promise.resolve(
 
 ### atomic.sendUserMessage(content, options?)
 
-Send an actual user message (always triggering a turn). Returns `void` on `ExtensionAPI` (whereas `ReplacedSessionContext.sendUserMessage()` inside `withSession` returns `Promise<void>`).
+Sends an actual user message (always triggering a turn). Returns `void` on `ExtensionAPI` (whereas `ReplacedSessionContext.sendUserMessage()` inside `withSession` returns `Promise<void>`):
 
 ```typescript
 atomic.sendUserMessage("What is 2+2?");
@@ -471,18 +477,18 @@ atomic.sendUserMessage("Focus on error handling", { deliverAs: "steer" });
 atomic.sendUserMessage("/review src/index.ts", { expandPromptTemplates: true });
 ```
 
-Options:
+Options support these fields:
 
 - `deliverAs`: `"steer"` or `"followUp"` (required when the agent is streaming; omitting it while streaming throws an error).
-- `expandPromptTemplates`: defaults to `false`; set `true` to dispatch extension commands and expand `/skill:` and prompt templates.
+- `expandPromptTemplates`: If `true`, dispatches extension commands and expands `/skill:` and prompt templates. Defaults to `false`.
 
-While the session is compacting, the message waits in the queue and sends once compaction ends.
+While the session is compacting, the message waits in the queue and sends after compaction ends.
 
 ### atomic.appendEntry(customType, data?)
 
-Persist durable extension state without adding it to model context. `customType` must be a string (otherwise rejects with `TypeError`). Await the returned promise before reading the entry; appending emits `entry_appended`.
+Persists durable extension state without adding it to model context. `customType` must be a string (otherwise rejects with `TypeError`). Await the returned promise before reading the entry; appending emits `entry_appended`.
 
-During `session_start` on `/reload`, `appendEntry()`, `setSessionName()`, and `setLabel()` stage writes until reload succeeds (a failed reload discards them), so do not read staged writes back inside that `session_start` handler.
+During `session_start` on `/reload`, `appendEntry()`, `setSessionName()`, and `setLabel()` stage writes until reload succeeds (a failed reload discards them), so don't read staged writes back inside that `session_start` handler:
 
 ```typescript
 await atomic.appendEntry("my-state", { count: 42 });
@@ -490,7 +496,7 @@ await atomic.appendEntry("my-state", { count: 42 });
 
 ### atomic.registerEntryRenderer(customType, renderer)
 
-Register a TUI renderer for durable custom entries created by `atomic.appendEntry()`. `Ctrl+O` or clicking the entry in fullscreen mode toggles `expanded`.
+Registers a TUI renderer for durable custom entries created by `atomic.appendEntry()`. `Ctrl+O` or clicking the entry in fullscreen mode switches `expanded`:
 
 ```typescript
 import { Text } from "@bastani/atomic-tui";
@@ -502,17 +508,17 @@ atomic.registerEntryRenderer("status-card", (entry, { expanded }, theme) =>
 
 ### atomic.setSessionName(name) / atomic.getSessionName()
 
-Set (`Promise<void>`) or read (`string | undefined`) the session display name shown in `/resume` and the session selector.
+Sets (`Promise<void>`) or gets (`string | undefined`) the session display name shown in `/resume` and the session selector.
 
 ### atomic.setLabel(entryId, label)
 
-Set a string bookmark label on an entry (shown in `/tree`), or pass `undefined` to clear it. Any other value rejects with `TypeError`. Read labels with `ctx.sessionManager.getLabel(entryId)`.
+Sets a string bookmark label on an entry (shown in `/tree`), or clears it when passed `undefined`. Any other value rejects with `TypeError`. Read labels with `ctx.sessionManager.getLabel(entryId)`.
 
 ### atomic.registerCommand(name, options)
 
-Register a slash command. If multiple extensions register the same command name, **all** colliding commands receive numeric suffixes in load order (`/review:1`, `/review:2`), skipping any suffixed name already taken by another registration, and no bare `/review` command remains.
+Registers a slash command. If multiple extensions register the same command name, **all** colliding commands receive numeric suffixes in load order (`/review:1`, `/review:2`), skipping any suffixed name already taken by another registration, and no bare `/review` command remains.
 
-`getArgumentCompletions(prefix)` may return `AutocompleteItem[] | null` or `Promise<AutocompleteItem[] | null>`:
+`getArgumentCompletions(prefix)` returns `AutocompleteItem[] | null` or `Promise<AutocompleteItem[] | null>`:
 
 ```typescript
 import type { AutocompleteItem } from "@bastani/atomic-tui";
@@ -532,7 +538,7 @@ atomic.registerCommand("deploy", {
 
 ### atomic.getCommands()
 
-Returns all slash commands invocable via prompts (`extension`, `prompt`, and `skill` sources, in that order; excludes interactive-only built-in commands like `/model` and `/settings`). Each item contains:
+Gets all slash commands invocable through prompts (`extension`, `prompt`, and `skill` sources, in that order; excludes interactive-only built-in commands like `/model` and `/settings`). Each item has the following shape:
 
 ```typescript
 {
@@ -552,28 +558,28 @@ Returns all slash commands invocable via prompts (`extension`, `prompt`, and `sk
 
 ### atomic.registerMessageRenderer(customType, renderer)
 
-Register a TUI renderer for custom messages with `customType`. Options include `expanded`, `outputPad`, `keyHint()`, and `keyText()` in both interactive and embedded rendering. Returning a `Component` renders it, returning `null` suppresses the message completely (zero rows, no box), and returning `undefined` falls back to the default boxed rendering. Clicking the message in fullscreen mode toggles `expanded` unless a custom mouse handler consumes the click. See [Message rendering](/extensions/ui#message-rendering).
+Registers a TUI renderer for custom messages with `customType`. Options include `expanded`, `outputPad`, `keyHint()`, and `keyText()` in both interactive and embedded rendering. Returning a `Component` renders it, returning `null` suppresses the message completely (zero rows, no box), and returning `undefined` falls back to the default boxed rendering. Clicking the message in fullscreen mode switches `expanded` unless a custom mouse handler consumes the click. See [Message rendering](/extensions/ui#message-rendering).
 
 ### atomic.registerToolRenderer(resolver) {#atomic-registertoolrenderer-resolver}
 
-Register a resolver `(toolName, next) => renderers` supplying `renderCall`, `renderResult`, and optional `renderShell` and `label` overrides for any tool (including MCP tools in resumed sessions before their server connects). Resolvers run in extension load order; `next()` returns the remaining resolvers' choice and then the tool's own renderers. See [Custom rendering](/extensions/authoring#custom-rendering).
+Registers a resolver `(toolName, next) => renderers` supplying `renderCall`, `renderResult`, and optional `renderShell` and `label` overrides for any tool (including MCP tools in resumed sessions before their server connects). Resolvers run in extension load order; `next()` returns the remaining resolvers' choice and then the tool's own renderers. See [Custom rendering](/extensions/authoring#custom-rendering).
 
 ### atomic.registerMarkdownTransformer(transformer, options?)
 
 <Warning>
-Display Markdown transformers do **not** run in default interactive CLI mode because extensions execute in an isolated worker process. They run only in embedded in-process TUI sessions.
+Display Markdown transformers don't run in default interactive CLI mode because extensions run in an isolated worker process. They run only in embedded in-process TUI sessions.
 </Warning>
 
-Register a synchronous, display-only Markdown transformer for interactive rendering. Transformers run in load order (one per extension; a second call replaces the first).
+Registers a synchronous, display-only Markdown transformer for interactive rendering. Transformers run in load order (one per extension; a second call replaces the first).
 
 Optional `options.messageTypes` selects which Markdown surfaces to transform (default `["user", "assistant", "assistant-thinking"]`):
 
-- `"user"`, `"assistant"`, `"assistant-thinking"`: transcript messages (default).
-- `"custom"`: custom messages without a custom renderer, plus expanded skill blocks (content without Atomic's header).
-- `"summary"`: expanded branch summaries (content without Atomic's header).
-- `"changelog"`: startup "What's New" and `/changelog`.
+- `"user"`, `"assistant"`, `"assistant-thinking"`: Transcript messages (default).
+- `"custom"`: Custom messages without a custom renderer, plus expanded skill blocks (content without Atomic's header).
+- `"summary"`: Expanded branch summaries (content without Atomic's header).
+- `"changelog"`: Startup "What's New" and `/changelog`.
 
-Context fields passed to the transformer: `messageType`, `isStreaming`, `availableWidth`, `messageId` (`undefined` for live messages and changelog), and `timestamp` (`undefined` for live messages and changelog).
+Context fields passed to the transformer are `messageType`, `isStreaming`, `availableWidth`, `messageId` (`undefined` for live messages and changelog), and `timestamp` (`undefined` for live messages and changelog):
 
 ```typescript
 atomic.registerMarkdownTransformer((markdown, { messageType, isStreaming }) => {
@@ -584,7 +590,7 @@ atomic.registerMarkdownTransformer((markdown, { messageType, isStreaming }) => {
 
 ### atomic.registerShortcut(shortcut, options)
 
-Register a keyboard shortcut. See [Keybindings](/keybindings) for shortcut syntax.
+Registers a keyboard shortcut. See [Keybindings](/keybindings) for shortcut syntax:
 
 ```typescript
 atomic.registerShortcut("ctrl+shift+p", {
@@ -595,16 +601,16 @@ atomic.registerShortcut("ctrl+shift+p", {
 });
 ```
 
-Conflict policy:
+Shortcut conflicts follow these rules:
 
-- **17 reserved built-in actions cannot be overridden** (`app.interrupt`, `app.clear`, `app.exit`, `app.suspend`, `app.thinking.cycle`, `app.model.cycleForward`, `app.model.cycleBackward`, `app.model.select`, `app.tools.expand`, `app.thinking.toggle`, `app.editor.external`, `app.message.followUp`, `tui.input.submit`, `tui.select.confirm`, `tui.select.cancel`, `tui.input.copy`, `tui.editor.deleteToLineEnd`). Registering a literal key bound to one of these skips with a warning; using `keybinding` silently strips reserved keys without warning.
+- **17 reserved built-in actions can't be overridden:** `app.interrupt`, `app.clear`, `app.exit`, `app.suspend`, `app.thinking.cycle`, `app.model.cycleForward`, `app.model.cycleBackward`, `app.model.select`, `app.tools.expand`, `app.thinking.toggle`, `app.editor.external`, `app.message.followUp`, `tui.input.submit`, `tui.select.confirm`, `tui.select.cancel`, `tui.input.copy`, and `tui.editor.deleteToLineEnd`. Registering a literal key bound to one of these skips with a warning; using `keybinding` silently strips reserved keys without warning.
 - **Non-reserved built-in shortcuts** are overridden by extensions (with a warning) unless `preferEditor: true` is set, which yields to the editor binding.
 - **Between two extensions**, the **last** registered shortcut wins (with a warning).
 - Optional `keybinding` selects keys from an existing named action in `keybindings.json` instead of a hardcoded key; an empty action binding disables the shortcut.
 
 ### atomic.registerFlag(name, options) / atomic.getFlag(name)
 
-Register and read a custom CLI flag (`type: "boolean" | "string"`):
+Registers and reads a custom CLI flag (`type: "boolean" | "string"`):
 
 ```typescript
 atomic.registerFlag("plan", {
@@ -618,13 +624,13 @@ if (atomic.getFlag("plan")) {
 }
 ```
 
-Flag rules and CLI parsing behavior:
+Flag registration and parsing follow these rules:
 
 - Registered flags appear automatically under `Extension CLI Flags:` in `atomic --help`. Both `--name value` and `--name=value` forms are accepted.
 - `default`, if supplied, must match `type` (`boolean` or `string`) or `registerFlag()` throws.
 - Across extensions, the **first** extension registering a flag name wins.
 - `atomic.getFlag(name)` reads **only** flags registered by that same extension; it returns `undefined` for other extensions' flags or built-in CLI flags.
-- Passing a `type: "string"` flag without a value produces `Extension flag "--<name>" requires a value`. Passing an unregistered `--flag` produces `Unknown option(s): --<name>`.
+- Passing a `type: "string"` flag without a value produces `Extension flag "--<name>" requires a value`. Passing an unregistered `--flag` produces `Unknown option: --<name>` (or `Unknown options: ...` when multiple flags are unknown).
 
 <Warning>
 **Boolean flag parsing pitfalls:** CLI arguments are parsed before extensions load, so an unknown flag followed by a non-flag word (`atomic --plan "fix bug"`) consumes `"fix bug"` as the flag's value. When `plan` later resolves as `type: "boolean"`, `"fix bug"` is **silently discarded** and `plan` is set to `true`. Likewise, `--plan=false` still sets a boolean flag to `true`. Place positional prompts before boolean extension flags, or separate them with `--` (`atomic --plan -- "fix bug"`).
@@ -632,7 +638,7 @@ Flag rules and CLI parsing behavior:
 
 ### atomic.registerAgentPanelSource(source) {#atomic-registeragentpanelsource-source}
 
-Add rows to the [agent panel](/background-tasks#the-agent-panel) below the prompt and to `/tasks`. Registrations are removed automatically when the extension reloads or the session closes.
+Adds rows to the [agent panel](/background-tasks#the-agent-panel) under the prompt and to `/tasks`. Registrations are removed automatically when the extension reloads or the session closes:
 
 ```typescript
 import type { AgentPanelItem, ExtensionAPI } from "@bastani/atomic";
@@ -642,9 +648,18 @@ declare function showDeploy(id: string, options: { onBack: () => void }): void;
 export default function (atomic: ExtensionAPI) {
   const listeners = new Set<() => void>();
   let items: AgentPanelItem[] = [
-    { id: "deploys:42", kind: "agent", state: "running", name: "deployer", task: "build", progress: { done: 1, total: 3 } },
+    {
+      id: "deploys:42",
+      kind: "agent",
+      state: "running",
+      name: "deployer",
+      task: "build",
+      progress: { done: 1, total: 3 },
+    },
   ];
-  const changed = () => { for (const listener of listeners) listener(); };
+  const changed = () => {
+    for (const listener of listeners) listener();
+  };
 
   atomic.registerAgentPanelSource({
     items: () => items,
@@ -657,7 +672,9 @@ export default function (atomic: ExtensionAPI) {
       return true;
     },
     async stop(id) {
-      items = items.map((item) => (item.id === id ? { ...item, state: "stopped", endedAt: Date.now() } : item));
+      items = items.map((item) =>
+        item.id === id ? { ...item, state: "stopped", endedAt: Date.now() } : item,
+      );
       changed();
       return { ok: true };
     },
@@ -666,6 +683,8 @@ export default function (atomic: ExtensionAPI) {
 ```
 
 Keep `items()` and `subscribe()` fast and synchronous. Return at most 10,000 rows per source (extra rows are ignored with one warning), and keep `choices` to 128 items or fewer.
+
+The following table describes every `AgentPanelItem` field:
 
 | Field | Meaning |
 | --- | --- |
@@ -679,27 +698,29 @@ Keep `items()` and `subscribe()` fast and synchronous. Return at most 10,000 row
 | `question`, `choices`, `promptId` | Prompt details for `input` items (change `promptId` for every new question). |
 | `reason`, `waitingOn`, `queued`, `endedAt`, `runGeneration` | Failure summary, waiting label, queued message count, finish timestamp (epoch ms), and monotonic per-item run counter. |
 
-Optional actions (`open`, `stop`, `answer`) return `{ ok: true }` or `{ ok: false, reason }` (for `open`, `false` keeps `/tasks` open and shows `Could not open <name>`). Check `options.promptId` and `options.choiceIndex` in `answer()` rather than matching display labels.
+Optional actions (`open`, `stop`, and `answer`) return `{ ok: true }` or `{ ok: false, reason }` (for `open`, `false` keeps `/tasks` open and shows `Could not open <name>`). Check `options.promptId` and `options.choiceIndex` in `answer()` rather than matching display labels.
 
-Exported types and standalone helpers: `AgentPanelSource`, `AgentPanelItem`, `AgentPanelState`, `AgentPanelActionResult`, `AgentPanelOpenOptions`, `AgentPanelAnswerOptions`, `AgentPanelSourceRegistration`, `AgentPanelSession`, `agentPanelItems(session)`, `subscribeAgentPanel(session, listener)`, `openAgentPanelItem`, `stopAgentPanelItem`, `answerAgentPanelItem`, `dismissedAgentPanelItems(session)`, and `agentPanelTaskId(id)`.
+Exported types and standalone helpers are `AgentPanelSource`, `AgentPanelItem`, `AgentPanelState`, `AgentPanelActionResult`, `AgentPanelOpenOptions`, `AgentPanelAnswerOptions`, `AgentPanelSourceRegistration`, `AgentPanelSession`, `agentPanelItems(session)`, `subscribeAgentPanel(session, listener)`, `openAgentPanelItem`, `stopAgentPanelItem`, `answerAgentPanelItem`, `dismissedAgentPanelItems(session)`, and `agentPanelTaskId(id)`.
 
 ### atomic.exec(command, args, options?) {#atomic-exec-command-args-options}
 
-Execute a command directly without a shell:
+Runs a command directly without a shell:
 
 ```typescript
 const result = await atomic.exec("git", ["status"], { signal, timeout: 5000 });
 // result.stdout, result.stderr, result.code, result.killed, result.truncated
 ```
 
+Command execution follows these rules:
+
 - On Windows, bare command names (like `git`) resolve only from absolute directories on `PATH`, never from `cwd` or Atomic's own directory.
-- Options: `signal`, `timeout`, `cwd`, `maxBuffer` (default 256 MiB combined stdout/stderr). Exceeding `maxBuffer` kills the process and sets `truncated: true`, `killed: true`, and nonzero `code`. Signal terminations report `128 + signal`.
-- On timeout, abort, or `maxBuffer`: terminates the process tree (`SIGTERM`, then `SIGKILL` after 5 s on Unix; immediate descendant termination on Windows).
-- On interactive quit: kills running commands after 1 s (`SIGTERM` then `SIGKILL` on Unix; immediate on Windows) before `session_shutdown` runs; commands started inside `session_shutdown` are not killed this way. When Atomic is killed (`SIGKILL`), running commands and the processes they started in their process group receive `SIGKILL` on Linux and macOS, also in a session that runs in Atomic's own process; a program a command started detached keeps running.
+- Options accept `signal`, `timeout`, `cwd`, and `maxBuffer` (default 256 MiB combined stdout and stderr). Exceeding `maxBuffer` stops the process and sets `truncated: true`, `killed: true`, and a nonzero `code`. Signal terminations report `128 + signal`.
+- On timeout, abort, or `maxBuffer`, Atomic terminates the process tree (`SIGTERM`, then `SIGKILL` after five seconds on Unix; immediate descendant termination on Windows).
+- On interactive quit, Atomic stops running commands after one second (`SIGTERM`, then `SIGKILL` on Unix; immediate on Windows) before `session_shutdown` runs; commands started inside `session_shutdown` aren't stopped this way. When Atomic receives `SIGKILL`, running commands and processes in their process group receive `SIGKILL` on Linux and macOS (including in an in-process session); a program a command started detached keeps running.
 
 ### atomic.getActiveTools() / atomic.getAllTools() / atomic.setActiveTools(names)
 
-Inspect or change the active tool list (including dynamically registered tools and Intercom; tools excluded by a session allowlist or exclusions cannot be activated):
+Inspects or updates the active tool list (including dynamically registered tools and Intercom; tools excluded by a session allowlist or exclusions can't be activated):
 
 ```typescript
 const active = atomic.getActiveTools();
@@ -707,21 +728,21 @@ const all = atomic.getAllTools();
 atomic.setActiveTools([...new Set([...active, "my_custom_tool"])]);
 ```
 
-`setActiveTools()` can name a tool that has not registered yet, such as an MCP tool whose server is still connecting: the tool is activated when it registers, also when the session turned it off before a resume. For an opt-in tool (`defaultActive: false`) this holds until the next prompt starts. Leaving out a tool that has not registered does not turn it off.
+`setActiveTools()` can name a tool that hasn't registered yet, such as an MCP tool whose server is still connecting: the tool activates when it registers, even when the session turned it off before a resume. For an opt-in tool (`defaultActive: false`), this holds until the next prompt starts. Leaving out a tool that hasn't registered doesn't turn it off.
 
 Each entry from `atomic.getAllTools()` includes `name`, `description`, `parameters`, `promptGuidelines`, `exposure`, `namespace`, `annotations`, `constrainedSampling`, `explicitDefaultOptOut`, and `sourceInfo` (`source: "builtin" | "sdk" | ...`). Respect `explicitDefaultOptOut: true` before re-enabling a tool automatically. See [Tool exposure](/extensions/authoring#tool-exposure).
 
 ### atomic.setModel(model)
 
-Set the active model for the current session (recorded in session history; does not modify `defaultProvider` or `defaultModel` in settings). Returns `false` if the provider lacks credentials.
+Sets the active model for the current session (recorded in session history; doesn't modify `defaultProvider` or `defaultModel` in settings). Returns `false` if the provider lacks credentials.
 
 ### atomic.getThinkingLevel() / atomic.setThinkingLevel(level)
 
-Get or set the session's thinking level (`"off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"`), clamped to model capabilities. Changes emit `thinking_level_select`.
+Gets or sets the session's thinking level (`"off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"`), clamped to model capabilities. Changes emit `thinking_level_select`.
 
 ### atomic.events
 
-Shared event bus between active extensions in the same session. Subscriptions created with `atomic.events.on()` are cleaned up automatically on reload or disposal and return an unsubscribe function:
+Provides a shared event bus between active extensions in the same session. Subscriptions created with `atomic.events.on()` clean up automatically on reload or disposal and return an unsubscribe function:
 
 ```typescript
 const unsubscribe = atomic.events.on("my:event", (data) => { /* ... */ });
@@ -729,11 +750,11 @@ atomic.events.emit("my:event", { ok: true });
 unsubscribe();
 ```
 
-Do not retain `atomic.events` across `/reload` (calling `on()` or `emit()` on a retired handle throws; during retired `session_shutdown` cleanup, `emit()` is silently ignored). Pass `atomic.events` to [`sessionScopedExtensionState`](/extensions/authoring#session-scoped-in-memory-state) to preserve in-memory state across reloads.
+Don't retain `atomic.events` across `/reload` (calling `on()` or `emit()` on a retired handle throws; during retired `session_shutdown` cleanup, `emit()` is silently ignored). Pass `atomic.events` to [`sessionScopedExtensionState`](/extensions/authoring#session-scoped-in-memory-state) to preserve in-memory state across reloads.
 
 ### Native providers
 
-Pass a complete native `Provider` from `@bastani/atomic-ai` to `await atomic.registerProvider(provider)` when you need provider-owned API-key login flows, custom transport, or native catalog refresh:
+Pass a complete native `Provider` from `@bastani/atomic-ai` to `await atomic.registerProvider(provider)` when you need provider-owned API-key sign-in flows, custom transport, or native catalog refresh:
 
 ```typescript
 import type { Provider } from "@bastani/atomic-ai";
@@ -765,7 +786,7 @@ Provider-owned `auth.apiKey` (`{ name, login, check?, resolve? }`) is supported 
 
 ### atomic.registerProvider(name, config)
 
-Register or override a provider dynamically using a `ProviderConfig` object (for proxies, custom endpoints, OAuth flows, or custom models). Await registration, aliases, and unregistration before dependent work. Calls during an async factory complete before startup continues and appear in `atomic --list-models`; calls afterward take effect immediately without `/reload`.
+Registers or overrides a provider dynamically using a `ProviderConfig` object (for proxies, custom endpoints, OAuth flows, or custom models). Await registration, aliases, and unregistration before dependent work. Calls during an async factory complete before startup continues and appear in `atomic --list-models`; calls afterward take effect immediately without `/reload`:
 
 ```typescript
 // Register a new provider with custom models
@@ -792,11 +813,11 @@ await atomic.registerProvider("anthropic", {
   baseUrl: "https://proxy.example.com",
 });
 
-// Register a provider with OAuth login
+// Register a provider with OAuth sign-in
 await atomic.registerProvider("corporate-ai", {
   baseUrl: "https://ai.corp.com",
   api: "openai-responses",
-  models: [...],
+  models: [/* ... */],
   oauth: {
     name: "Corporate AI (SSO)",
     loginLabel: "Sign in with SSO",
@@ -818,31 +839,31 @@ await atomic.registerProvider("corporate-ai", {
 });
 ```
 
-`ProviderConfig` options:
+`ProviderConfig` supports the following options:
 
-- `name`: display name in UI such as `/login`.
+- `name`: Display name in UI such as `/login`.
 - `aliasOf`: ID of an existing provider to alias.
 - `baseUrl`: API endpoint URL (required when defining models).
-- `apiKey`: literal key or environment variable reference (`$ENV_VAR` or `${ENV_VAR}`; required when defining models unless `oauth` is set).
-- `api`: API protocol (`"anthropic-messages"`, `"openai-completions"`, `"openai-responses"`, etc.).
-- `headers`, `authHeader`: extra headers, or `authHeader: true` to send `Authorization: Bearer`.
-- `models`: array of `ProviderModelConfig` entries (`type?: "chat" | "image" | "classifier" | "compactor"`, defaulting to `"chat"`). Every model type supports base fields `id`, `name`, `input`, `cost`, plus optional `api`, `baseUrl`, `inputLimits`, and per-model `headers`:
-  - **Chat (`type?: "chat"`):** `reasoning`, `contextWindow`, `maxTokens`, plus optional `thinkingLevelMap`, `samplingParams`, `samplingParamsByThinkingLevel`, `promptCache`, and `compat`.
+- `apiKey`: Literal key or environment variable reference (`$ENV_VAR` or `${ENV_VAR}`; required when defining models unless `oauth` is set).
+- `api`: API protocol (for example `"anthropic-messages"`, `"openai-completions"`, or `"openai-responses"`).
+- `headers`, `authHeader`: Extra headers, or `authHeader: true` to send `Authorization: Bearer`.
+- `models`: Array of `ProviderModelConfig` entries (`type?: "chat" | "image" | "classifier" | "compactor"`, defaulting to `"chat"`). Every model type supports base fields `id`, `name`, `input`, and `cost`, plus optional `api`, `baseUrl`, `inputLimits`, and per-model `headers`:
+  - **Chat (`type?: "chat"`):** `reasoning`, `contextWindow`, and `maxTokens`, plus optional `thinkingLevelMap`, `samplingParams`, `samplingParamsByThinkingLevel`, `promptCache`, and `compat`.
   - **Image (`type: "image"`):** `output` (`("text" | "image")[]`) and optional `capabilities`.
   - **Classifier (`type: "classifier"`):** `contextWindow` and optional `compat`.
-  - **Compactor (`type: "compactor"`):** optional `api` (`CompactorApi`), `endpointPath`, `compactionParams`, `timeoutMs`, and `maxTokens` (when omitted, compacted output has no default size limit; see [Custom compactors](/compaction/custom-compactors)).
-- `refreshModels?(context)`: dynamically refresh the provider's model catalog (replaces extension-provided models on success).
-- `images`, `classifiers`: custom image or classifier API handlers keyed by API name.
-- `streamSimple`: custom streaming implementation for non-standard APIs.
+  - **Compactor (`type: "compactor"`):** Optional `api` (`CompactorApi`), `endpointPath`, `compactionParams`, `timeoutMs`, and `maxTokens` (when omitted, compacted output has no default size limit; see [Custom compactors](/compaction/custom-compactors)).
+- `refreshModels?(context)`: Dynamically refreshes the provider's model catalog (replaces extension-provided models on success).
+- `images`, `classifiers`: Custom image or classifier API handlers keyed by API name.
+- `streamSimple`: Custom streaming implementation for non-standard APIs.
 - `oauth`: OAuth configuration with `name`, optional `loginLabel`, optional `usesCallbackServer`, `login(callbacks, signal)`, `refreshToken(credentials, signal)`, `getApiKey(credentials)`, and optional `modifyModels(models, credentials)`.
 
-**OAuth refresh contract:** Atomic does not abort the `refreshToken` `signal` on timeout because a provider may already have rotated the refresh token once sent. Callers stop waiting after 60 seconds while the exchange keeps running and saves rotated credentials when done (on normal exit, Atomic waits up to 3 seconds). Do not add your own timeout or retry a rotated refresh token. If the provider permanently rejects the login (such as `invalid_grant`), throw `OAuthRefreshRejectedError` (exported from `@bastani/atomic`) so Atomic instructs the user to run `/login <provider>`.
+**OAuth refresh contract:** Atomic doesn't abort the `refreshToken` `signal` on timeout because a provider might already have rotated the refresh token after receiving the request. Callers stop waiting after 60 seconds while the exchange keeps running and saves rotated credentials when done (on normal exit, Atomic waits up to three seconds). Don't add your own timeout or retry a rotated refresh token. If the provider permanently rejects the sign-in (such as `invalid_grant`), throw `OAuthRefreshRejectedError` (exported from `@bastani/atomic`) so Atomic prompts for `/login <provider>`.
 
 See [Custom providers](/custom-provider) for full details.
 
 ### atomic.registerProviderAlias(config)
 
-Register an alias pointing to an existing provider (for example, multiple accounts on the same provider). Returns `Promise<void>`:
+Registers an alias pointing to an existing provider (for example, multiple accounts on the same provider). Returns `Promise<void>`:
 
 ```typescript
 await atomic.registerProviderAlias({
@@ -856,11 +877,11 @@ See [examples/extensions/provider-accounts.ts](https://github.com/bastani-inc/at
 
 ### atomic.unregisterProvider(name)
 
-Remove a previously registered provider and its models, restoring any built-in models it overrode. No-op for unknown names. Takes effect immediately without `/reload`.
+Removes a previously registered provider and its models, restoring any built-in models it overrode. No-op for unknown names. Takes effect immediately without `/reload`.
 
 ### atomic.registerMcpServer(name, config) {#atomic-registermcpserver-name-config}
 
-Contribute an MCP server whose configuration is computed at runtime (for example, a dynamically bound local port). `name` must be a non-empty string matching `^[A-Za-z0-9_-]+$`, and `config` must be a plain object following the [`mcp.json`](/mcp-servers#configure-servers) schema (`url`, `command`, `args`, `env`, `cwd`, `headers`, OAuth settings, `exposure`, positive `timeout` in seconds, `${VAR}` / `$env:VAR` URL interpolation). `type: "sse"` is rejected (use streamable HTTP).
+Contributes an MCP server whose configuration is computed at runtime (for example, a dynamically bound local port). `name` must be a non-empty string matching `^[A-Za-z0-9_-]+$`, and `config` must be a plain object following the [`mcp.json`](/mcp-servers#configure-servers) schema (`url`, `command`, `args`, `env`, `cwd`, `headers`, OAuth settings, `exposure`, positive `timeout` in seconds, and `${VAR}` or `$env:VAR` URL interpolation). `type: "sse"` is rejected (use streamable HTTP):
 
 ```typescript
 export default function (atomic: ExtensionAPI) {
@@ -874,42 +895,44 @@ export default function (atomic: ExtensionAPI) {
 }
 ```
 
-Registration rules:
+MCP server registration follows these rules:
 
-- Call from the extension factory or `session_start`; servers connect immediately without `/reload`, and re-registering the exact same name replaces the previous registration. The replaced server's tools are hidden until the new server lists them, and each tool it lists again keeps the activation it had, even in the middle of a run.
+- Call from the extension factory or `session_start`. Servers connect immediately without `/reload`, and re-registering the exact same name replaces the previous registration. The replaced server's tools are hidden until the new server lists them, and each tool it lists again keeps the activation it had, even in the middle of a run.
 - To rotate a credential in `headers`, such as `Authorization: "Bearer ${DOCS_TOKEN}"`, update the variable (`process.env.DOCS_TOKEN = token`) instead of registering the server again: each request reads the header again. Child processes, including the `bash` tool's commands, inherit the variable; a `!command` header keeps the token out of them. See [Rotate a header credential](/mcp-servers#rotate-a-header-credential).
-- `registerMcpServer()` throws if `name` is empty/whitespace, if `config` is not a plain object, or if `name` collides with a different registered server after normalizing `-` to `_` (for example `my-api` vs `my_api`).
+- `registerMcpServer()` throws if `name` is empty or whitespace, if `config` isn't a plain object, or if `name` collides with a different registered server after normalizing `-` to `_` (for example `my-api` and `my_api`).
 - If no loaded extension consumes MCP servers (for example under `--no-mcp` or when built-in MCP support was replaced), Atomic emits an extension error naming the unhandled server.
 - Extension-registered servers override package-manifest servers while user and trusted-project `mcp.json` entries take precedence over both (set `"enabled": false` on a file-configured entry to disable it).
-- `auth.provider` is allowed on extension-registered servers (requiring HTTPS or a loopback URL) and global `mcp.json`, not project config or package manifests. Shell `atomic mcp` commands do not load extensions.
+- `auth.provider` is allowed on extension-registered servers (requiring HTTPS or a loopback URL) and global `mcp.json`, not project config or package manifests. Shell `atomic mcp` commands don't load extensions.
 
-Inspection and change notifications:
+Two optional helpers expose contributed MCP servers:
 
-- `atomic.getMcpServerContributions?.()` returns all package and extension server contributions for the current session.
+- `atomic.getMcpServerContributions?.()` gets all package and extension server contributions for the current session.
 - `atomic.onMcpServerContributionsChanged?.(listener)` subscribes to post-startup `registerMcpServer()` changes and returns an unsubscribe function.
 
 ## Error handling
 
+Uncaught extension errors behave as follows:
+
 - Uncaught errors in most event handlers are logged and the session continues.
-- In interactive mode, an error thrown in `session_start` or `resources_discover` is shown once with the extension's path and error while keeping the session open and the extension loaded. In print mode (`-p`), standalone RPC mode (`--mode rpc`), and SDK sessions, startup fails with `ExtensionStartupError` naming each failing extension.
+- In interactive mode, an error thrown in `session_start` or `resources_discover` displays once with the extension's path and error while keeping the session open and the extension loaded. In print mode (`-p`), standalone RPC mode (`--mode rpc`), and SDK sessions, startup fails with `ExtensionStartupError` naming each failing extension.
 - If a `tool_call` handler throws an error, Atomic blocks the tool call and reports the error to the model instead of running the tool.
-- If a `user_bash` handler throws an error (or returns an invalid result shape), Atomic re-throws the error and aborts the `!` command.
+- If a `user_bash` handler throws an error (or returns an invalid result shape), Atomic re-throws the error and stops the `!` command.
 - Uncaught errors from `session_shutdown` handlers are collected into an `AggregateError("Extension shutdown failed")` with `code: "ShutdownFailed"` and re-thrown.
 - Inside tool `execute()`, throw an `Error` to report failure; Atomic catches it, sends it to the model with `isError: true`, and continues.
 
 ### Typed errors from built-in tools, host input, and providers
 
-These error classes, codes, and type guards are exported from `@bastani/atomic` (see [Session and storage errors](/sdk/reference#session-and-storage-errors) for session, storage, and startup errors). Branch on the class, its type guard, or `code` rather than `message`. Built-in tool and provider error classes include `hint`, `retryable`, and `toJSON()` for cross-process serialization (credentials in URLs are stripped). Use `rehydrateShellToolError()`, `rehydrateLlamaServerError()`, `rehydrateEditToolError()`, and `rehydrateWriteSelectorError()` to rebuild serialized instances.
+The following table lists the error classes, codes, and type guards exported from `@bastani/atomic` (see [Session and storage errors](/sdk/reference#session-and-storage-errors) for session, storage, and startup errors). Branch on the class, its type guard, or `code` rather than `message`. Built-in tool and provider error classes include `hint`, `retryable`, and `toJSON()` for cross-process serialization (credentials in URLs are stripped). Use `rehydrateShellToolError()`, `rehydrateLlamaServerError()`, `rehydrateEditToolError()`, and `rehydrateWriteSelectorError()` to rebuild serialized instances:
 
-| Class / Error | `code` | When | Key fields / notes |
+| Class / Error | `code` | When | Key fields and notes |
 | --- | --- | --- | --- |
-| `EditToolError` (`EditInputError`, `EditMatchError`, `EditTargetError`) | `edits-empty`, `old-text-empty`, `text-splits-character`, `text-not-found`, `text-not-unique`, `edits-overlap`, `no-change`, `target-inaccessible`, `target-not-utf8` | Built-in `edit` failed before modifying the file. | Non-retryable without a new call; guard with `isEditToolError` / subclass guards. |
+| `EditToolError` (`EditInputError`, `EditMatchError`, `EditTargetError`) | `edits-empty`, `old-text-empty`, `text-splits-character`, `text-not-found`, `text-not-unique`, `edits-overlap`, `no-change`, `target-inaccessible`, `target-not-utf8` | Built-in `edit` failed before modifying the file. | Non-retryable without a new call; guard with `isEditToolError` or subclass guards. |
 | `WriteSelectorError` | `sqlite-query-parameters`, `sqlite-not-found`, `conflict-*`, `unsupported-scheme` | Built-in `write` refused an archive, SQLite, `conflict://`, or URL selector before writing. | Guard with `isWriteSelectorError(error)`. |
-| `FileToolAbortedError` | `aborted` | Built-in `edit` or `write` aborted via `AbortSignal`. | `name === "AbortError"`, `retryable: false`; guard with `isFileToolAbortedError(error)`. |
-| `ShellTimeoutError` (`ShellToolError`) | `shell-timeout` | `createLocalBashOperations()` hit the command timeout (`phase: "draining-output"` means the shell exited while background children kept stdout/stderr open). | `timeoutMs`, `elapsedMs`, `phase`, `shellExit`. Redirect background output or increase `timeout`. |
-| Host input errors (`Error & { code }`) | `HumanInputUnavailable`, `HumanInputCancelled`, `InvalidHostInput`, `SessionClosed` | Dialog (`select`, `confirm`, `input`, `editor`) or `custom()` called without an available UI / `humanInput` adapter, cancelled by host/session teardown, invalid adapter response, or closed session. | Check `error.code` (for example `HumanInputUnavailable` in print/JSON mode without `humanInput`). |
-| `LlamaServerUnreachableError` (`LlamaServerError`) | `server-unreachable` | A `llama.cpp` router request failed before any response (connection refused, DNS error, TLS mismatch). | `serverUrl`, `detail`; `retryable: true`. Start `llama serve` or fix URL with `/login llama.cpp` / `LLAMA_BASE_URL`. |
-| `LlamaServerRequestError` (`LlamaServerError`) | `request-rejected` | The runtime refused to send a `llama.cpp` request (credentials in URL or blocked port such as `6000`). | `serverUrl`, `detail`; `retryable: false`. Use a plain `http`/`https` URL without embedded credentials. |
-| `OAuthRefreshRejectedError` | *(OAuth refresh)* | Thrown by an extension's `oauth.refreshToken()` when the provider permanently rejects stored credentials (such as `invalid_grant`). | Prompts the user to re-authenticate with `/login <provider>`. |
+| `FileToolAbortedError` | `aborted` | Built-in `edit` or `write` aborted through `AbortSignal`. | `name === "AbortError"`, `retryable: false`; guard with `isFileToolAbortedError(error)`. |
+| `ShellTimeoutError` (`ShellToolError`) | `shell-timeout` | `createLocalBashOperations()` hit the command timeout (`phase: "draining-output"` means the shell exited while background children kept stdout or stderr open). | `timeoutMs`, `elapsedMs`, `phase`, `shellExit`. Redirect background output or increase `timeout`. |
+| Host input errors (`Error & { code }`) | `HumanInputUnavailable`, `HumanInputCancelled`, `InvalidHostInput`, `SessionClosed` | Dialog (`select`, `confirm`, `input`, `editor`) or `custom()` called without an available UI or `humanInput` adapter, cancelled by host or session teardown, invalid adapter response, or closed session. | Check `error.code` (for example `HumanInputUnavailable` in print or JSON mode without `humanInput`). |
+| `LlamaServerUnreachableError` (`LlamaServerError`) | `server-unreachable` | A `llama.cpp` router request failed before any response (connection refused, DNS error, or TLS mismatch). | `serverUrl`, `detail`; `retryable: true`. Start `llama serve` or fix URL with `/login llama.cpp` or `LLAMA_BASE_URL`. |
+| `LlamaServerRequestError` (`LlamaServerError`) | `request-rejected` | The runtime refused to send a `llama.cpp` request (credentials in URL or blocked port such as `6000`). | `serverUrl`, `detail`; `retryable: false`. Use a plain `http` or `https` URL without embedded credentials. |
+| `OAuthRefreshRejectedError` | *(OAuth refresh)* | Thrown by an extension's `oauth.refreshToken()` when the provider permanently rejects stored credentials (such as `invalid_grant`). | Prompts for re-authentication with `/login <provider>`. |
 | `DecisionModelUnavailableError` | *(decision model)* | `ctx.getDecisionModel()` called in a host without decision-model support (`reason: "host-unsupported"`). | Check host support or handle gracefully before invoking decision helpers. |
 | `MissingSessionCwdError` | `session-cwd-missing` | `ctx.switchSession()` targeted a session whose recorded working directory no longer exists. | Guard with `isMissingSessionCwdError(error)`. |
