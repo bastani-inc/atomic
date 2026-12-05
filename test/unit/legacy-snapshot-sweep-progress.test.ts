@@ -379,6 +379,46 @@ describe("background removal of snapshot data from older versions", () => {
 		}
 	});
 
+	test("an old entry written into the row order of deleted rows keeps its blob, on SQLite where row orders are reused", async () => {
+		const db = await openLegacyStore();
+		try {
+			const nowMs = Date.now();
+			const quietIso = new Date(nowMs - 2 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString();
+			await insertLegacySession(db, "a", quietIso);
+			await insertMessageEntry(db, "a", 1);
+			await insertMessageEntry(db, "a", 2);
+			await insertLegacySession(db, "b", quietIso);
+			await insertMessageEntry(db, "b", 1);
+			await insertMessageEntry(db, "b", 2);
+			const budget = { nowMs, graceSeconds: 1 };
+			const first = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), budget);
+			assert.equal(first.done, true);
+
+			// The newest session is deleted, then an older version records a snapshot in a session it is using: SQLite
+			// gives the new row the order of a deleted one, behind where the first walk ended.
+			await db.run("DELETE FROM session_entries WHERE session_id = 'b'");
+			await db.run("DELETE FROM session_sessions WHERE id = 'b'");
+			await insertLegacySession(db, "in-use", new Date(nowMs - 60_000).toISOString());
+			await insertLegacyBlob(db, blobHash(1), Math.floor(Date.now() / 1000));
+			// Not indexed, as when the older version's reference index is not complete: no record names the blob.
+			await insertLegacySnapshotEntry(db, "in-use", 1, [blobHash(1)], { indexed: false });
+			const reused = await db.get<{ rowid: number }>(
+				"SELECT rowid FROM session_entries WHERE session_id = 'in-use'",
+			);
+			assert.equal(Number(reused?.rowid), 3);
+
+			// Well past the grace period, later passes still keep the blob that the old entry names.
+			await sleep(COARSE_TIMESTAMP_MS + 1_000);
+			for (let pass = 0; pass < 3; pass += 1) {
+				await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), budget);
+			}
+			assert.equal(await countRows(db, "snapshot_blobs"), 1);
+			assert.equal(await countLegacyEntries(db), 1);
+		} finally {
+			await db.close();
+		}
+	});
+
 	test("old entries in a store without the older snapshot tables, as after importing sessions, are removed too", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "atomic-legacy-sweep-imported-"));
 		tempDirs.push(dir);
