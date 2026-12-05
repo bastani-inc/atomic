@@ -13,12 +13,10 @@ Skip this path for unrelated repositories, trivial questions, or work that fits 
 
 ### Preferred: `cmux` split
 
-Prefer `cmux new-split right` over new surfaces or workspaces so both sessions stay visible side by side:
+Prefer `cmux new-split right` over new surfaces or workspaces so both sessions stay visible side by side. Its `--command` option types the command and Enter into the new split's shell:
 
 ```bash
-cmux new-split right
-sleep 0.5
-cmux send --surface right 'cd /path/to/repo && atomic\n'
+cmux new-split right --command 'cd /path/to/repo && atomic'
 ```
 
 ### Fallback: isolated `tmux` session

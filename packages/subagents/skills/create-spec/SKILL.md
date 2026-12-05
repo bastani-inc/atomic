@@ -15,7 +15,7 @@ Do not implement code during this skill; the deliverable is the reviewed spec in
 
 ## Research inputs
 
-Look for prior research in **$ARGUMENTS**, or across the whole `research/` directory when no path is given. Read research from `research/` (not `specs/`, which holds design outputs rather than neutral codebase findings). Delegate discovery and extraction to `codebase-research-locator` and `codebase-research-analyzer` when the directory has multiple documents, and cite the relevant research documents throughout the spec so decisions trace back to evidence.
+Look for prior research in the path the user gave after `/skill:create-spec` (Atomic adds that text after this skill), or across the whole `research/` directory when no path is given. Read research from `research/` (not `specs/`, which holds design outputs rather than neutral codebase findings). Delegate discovery and extraction to `codebase-research-locator` and `codebase-research-analyzer` when the directory has multiple documents, and cite the relevant research documents throughout the spec so decisions trace back to evidence.
 
 ## Before drafting
 

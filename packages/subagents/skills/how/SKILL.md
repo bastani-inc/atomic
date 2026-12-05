@@ -151,7 +151,7 @@ Use only agents returned by `subagent({ action: "list" })`. Read `references/cri
 
 ### Step 3. Lead Judgment
 
-Same framework as the interrogate skill. You're a pragmatic lead, not an aggregator.
+You're a pragmatic lead, not an aggregator.
 
 Categorize findings:
 - **Act on.** Architectural problems worth fixing now

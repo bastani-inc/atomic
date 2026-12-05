@@ -9,7 +9,7 @@ Document how a codebase works **as-is** today and save a cited research artifact
 
 Do not implement code or write files outside `research/` during this skill.
 
-The user's research query is: **$ARGUMENTS**
+The user's research query is the text after `/skill:research-codebase`, which Atomic adds after this skill, or the question in the conversation that led you to load this skill.
 
 ## Workflow
 

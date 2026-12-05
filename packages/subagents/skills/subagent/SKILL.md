@@ -23,7 +23,7 @@ Use the `subagent(...)` tool for execution, management, status, and control. If 
 
 ## Builtin Agents
 
-Precedence by parsed runtime name: project (`.atomic/agents/**`, `.agents/**`, `.pi/agents/**`) → user (`~/.atomic/agent/agents/**`, `~/.agents/**`, `~/.pi/agent/agents/**`) → builtin.
+Precedence by parsed runtime name, highest first: project (`.atomic/agents/**`, then `.pi/agents/**`, then `.agents/**`) → user (`~/.atomic/agent/agents/**`, then `~/.agents/**`, then `~/.pi/agent/agents/**`) → builtin. Project agents load only in a trusted project.
 
 | Agent | Purpose | Role | Notes |
 | --- | --- | --- | --- |
@@ -39,7 +39,7 @@ Precedence by parsed runtime name: project (`.atomic/agents/**`, `.agents/**`, `
 
 Each builtin defaults to `model: "auto"`, with no pinned fallback chain (uses your configured default model at its default thinking level, else the launching session's model). Concrete model overrides run as named and fall back only to the agent's own `fallbackModels`. Inspect effective config with `subagent({ action: "get", agent: "debugger" })` or customize persistently under `subagents.agentOverrides` in `~/.atomic/agent/settings.json` or `.atomic/settings.json`.
 
-Every builtin agent declares `intercom` for live coordination with the supervisor and same-group peers; `debugger` and `worker` also declare `contact_supervisor`. Parent tool restrictions and disabled Intercom still apply.
+Every builtin agent declares `intercom` for live coordination with the supervisor and same-group peers; `debugger` and `worker` also declare `contact_supervisor`. While Atomic's Intercom bridge is active (the default, `intercomBridge.mode: "always"`), Atomic adds both `intercom` and `contact_supervisor` to every subagent, so any child can escalate. Parent tool restrictions and disabled Intercom still apply.
 
 ## Prompting specialist subagents
 
@@ -96,11 +96,11 @@ subagent({ action: "resume", id: taskId, message: "Focus on the failing test fir
 
 ## Intercom and peer coordination
 
-All builtin specialists declare `intercom`; `debugger` and `worker` also declare `contact_supervisor` when Atomic's Intercom bridge is active (always respecting parent tool restrictions).
+All builtin specialists declare `intercom`; `debugger` and `worker` also declare `contact_supervisor`. While the Intercom bridge is active (the default), every subagent gets both tools, within parent tool restrictions.
 
 - **Default to peer-to-peer (swarm) coordination:** children in the same parallel batch or named `group` share an Intercom group. Siblings discover each other with `intercom({ action: "list" })` and `send`/`ask` directly to exchange file paths, reproductions, ownership claims, and evidence-backed challenges rather than routing through the supervisor.
 - **Escalate decisions upward:** reserve `contact_supervisor` (`need_decision`, `interview_request`, `progress_update`) for supervisor decisions; answer inbound asks with `intercom({ action: "reply", message })`.
-- **Group isolation & scale:** use `group: true` for a private batch group or a named `group` across launches. Only the parent launches children; to scale past 1000 concurrent children, raise `parallel.maxTasks`, `parallel.concurrency`, and `parallel.runningCapacity`.
+- **Group isolation & scale:** use `group: true` for a private batch group or a named `group` across launches. Only the parent launches children; to scale past 1000 concurrent children, raise `parallel.maxTasks`, `parallel.concurrency`, and `parallel.runningCapacity` in `~/.atomic/agent/extensions/subagent/config.json`.
 - **Noninteractive children:** `intercom` `ask` cannot revive a terminated child; use `subagent({ action: "resume", id, message })` or a fresh launch.
 
 ## Managing custom agents
@@ -109,7 +109,7 @@ Create, inspect, update, or delete user/project agents via `subagent({ action: "
 
 ## Key constraints
 
-- **One-level delegation:** children can call only `list`, `get`, `status`, and `wait`; launches and run controls (`pause`, `resume`, `quit`) are refused inside any child.
+- **One-level delegation:** children can call only `list`, `get`, `models`, `status`, and `wait`; launches and run controls (`pause`, `resume`, `quit`) are refused inside any child.
 - **Forked history:** forking requires at least one settled parent turn and carries the parent's sent project context and skills while still enforcing the child's own tool policy.
 
 ## Bundled reference
