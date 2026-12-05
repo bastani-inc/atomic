@@ -43,6 +43,7 @@ export type SnapshotErrorCode =
 	| "chain-conflict"
 	| "base-unavailable"
 	| "generation-pruned"
+	| "generation-not-found"
 	| "wrong-base"
 	| "os-mismatch"
 	| "privileges"

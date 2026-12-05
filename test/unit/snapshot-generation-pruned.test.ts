@@ -90,8 +90,8 @@ function machineIn(root: string, store: string, name: string) {
 	};
 }
 
-describe("a generation that snapshots.keepGenerations no longer keeps", () => {
-	test("rolling back or forking to it is refused as generation-pruned, naming the oldest kept generation", async () => {
+describe("rolling back or forking to a generation the chain does not have", () => {
+	test("a pruned generation is generation-pruned and one above the head is generation-not-found, each naming what exists", async () => {
 		const root = mkdtempSync(join(tmpdir(), "snap-pruned-"));
 		roots.push(root);
 		const store = join(root, "store");
@@ -128,5 +128,19 @@ describe("a generation that snapshots.keepGenerations no longer keeps", () => {
 
 		const kept = await rollbackSnapshot({ ...machineIn(root, store, "e"), chain: "c1", to: 3 });
 		assert.equal(kept.status, "restored", JSON.stringify(kept));
+
+		const missing = [
+			() => rollbackSnapshot({ ...machineIn(root, store, "f"), chain: "c1", to: 9 }),
+			() => forkSnapshot({ ...machineIn(root, store, "g"), fromChain: "c1", generation: 9, chain: "c3" }),
+		];
+		for (const run of missing) {
+			await assert.rejects(run, (error: unknown) => {
+				assert.ok(error instanceof SnapshotError, String(error));
+				assert.equal(error.code, "generation-not-found", error.message);
+				assert.match(error.message, /Generation 9 does not exist on chain "c1"; its newest generation is 5/u);
+				assert.match(error.message, /atomic snapshots list --chain c1/u);
+				return true;
+			});
+		}
 	}, 120_000);
 });
