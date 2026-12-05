@@ -65,22 +65,28 @@ export async function cancelPendingLegacySweep(session: AgentSessionInternalSurf
 	}
 }
 
-function scheduleStoreBackgroundSweep(store: SessionStore): void {
+function scheduleStoreBackgroundSweep(store: SessionStore, delayMs = backgroundSweepDelayMs): void {
 	if (typeof store.sweepLegacyBackground !== "function") return;
 	const state = stateOfStore(store);
 	if (state.closed || state.timer !== undefined || state.inFlight !== undefined) return;
 	const now = Date.now();
-	if (state.lastRunAt > 0 && now - state.lastRunAt < backgroundSweepMinIntervalMs) return;
+	const sinceLastRun = now - state.lastRunAt;
+	const wait =
+		state.lastRunAt > 0 && sinceLastRun < backgroundSweepMinIntervalMs
+			? Math.max(delayMs, backgroundSweepMinIntervalMs - sinceLastRun)
+			: delayMs;
 
 	const timer = setLongTimeout(
 		() => {
 			state.timer = undefined;
 			if (state.closed || typeof store.sweepLegacyBackground !== "function") return;
 			state.lastRunAt = Date.now();
+			let more = false;
 			const run = store
 				.sweepLegacyBackground({ quietWindowMs: LEGACY_SWEEP_QUIET_WINDOW_MS })
 				.then(
 					(res) => {
+						more = res.done === false;
 						if (res.tombstonedEntries > 0 || res.deletedBlobs > 0) {
 							void reportDebugAsync("storage", "legacy-snapshot-background-sweep", {
 								tombstonedEntries: res.tombstonedEntries,
@@ -97,20 +103,22 @@ function scheduleStoreBackgroundSweep(store: SessionStore): void {
 				)
 				.finally(() => {
 					if (state.inFlight === run) state.inFlight = undefined;
+					if (more) scheduleStoreBackgroundSweep(store, backgroundSweepMinIntervalMs);
 				});
 			state.inFlight = run;
 		},
-		backgroundSweepDelayMs,
+		wait,
 		{ ref: false },
 	);
 	state.timer = timer;
 }
 
 /**
- * Triggers per-session lazy deletion of legacy 0.10.31 snapshot entries after the session's first prompt settles
- * (never on startup or open), then schedules an unref'd background sweep across unopened sessions older than 24h.
+ * Starts the lazy deletion of the session's legacy 0.10.31 snapshot entries once its first prompt has settled (never on
+ * startup or open) as tracked background work the run does not wait for, then schedules an unref'd background pass over
+ * the store that repeats until no old snapshot data is left. `cancelPendingLegacySweep` waits for it on dispose.
  */
-export async function runLegacySweepAfterFirstPrompt(session: AgentSessionInternalSurface): Promise<void> {
+export function runLegacySweepAfterFirstPrompt(session: AgentSessionInternalSurface): void {
 	if (session._disposed || triggeredSessions.has(session)) return;
 	if (!session.sessionManager.isPersisted()) return;
 	triggeredSessions.add(session);
@@ -138,5 +146,4 @@ export async function runLegacySweepAfterFirstPrompt(session: AgentSessionIntern
 	});
 
 	inFlightSessionSweeps.set(session, work);
-	await work;
 }

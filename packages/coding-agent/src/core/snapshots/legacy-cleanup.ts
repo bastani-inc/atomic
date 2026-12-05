@@ -45,12 +45,8 @@ export function tombstoneLegacyEntry(entry: {
 	};
 }
 
-export interface LegacySweepCursor {
-	readonly sessionId: string;
-	readonly seq: number;
-}
-
 export interface LegacyEntryRow {
+	readonly sessionId: string;
 	readonly seq: number;
 	readonly id: string;
 	readonly parentId: string | null;
@@ -59,64 +55,56 @@ export interface LegacyEntryRow {
 
 export interface LegacySessionEntriesPage {
 	readonly entries: readonly LegacyEntryRow[];
-	readonly nextBeforeSeq: number | null;
+	readonly nextAfterSeq: number | null;
 }
 
-export interface LegacyBlobRefScanResult {
-	readonly hashes: ReadonlySet<string>;
-	readonly legacyCount: number;
-	readonly complete: boolean;
-	readonly nextCursor?: LegacySweepCursor;
+/** Where the background sweep stands, as the database records it. */
+export interface LegacySweepState {
+	/** False when the database has no old progress table, so the sweep keeps its place in this process only. */
+	readonly persisted: boolean;
+	/** The walk of the entries table in progress: when it began on the database clock, where it is, what it left. */
+	readonly cycle?: { readonly startedAt: number; readonly cursor: number; readonly skipped: number };
+	/** The last walk that reached the end without leaving any old entry in place. */
+	readonly clean?: { readonly startedAt: number; readonly completedAt: number };
+	/** Whether any old blob, chunk, index, run or carried row is still stored. */
+	readonly leftovers: boolean;
+}
+
+export interface LegacyCyclePage {
+	readonly scannedRows: number;
+	readonly tombstonedEntries: number;
+	readonly skippedEntries: number;
+	readonly touchedSessionIds: readonly string[];
+	readonly cycleEnded: boolean;
+	readonly clean: boolean;
 }
 
 export interface LegacySweepSqlAdapter {
 	readonly dialect: "sqlite" | "postgres";
 	transaction<T>(fn: (tx: LegacySweepSqlTx) => Promise<T>): Promise<T>;
-	listSessionsWithLegacyEntries(options: {
-		readonly modifiedBeforeIso?: string;
-		readonly limit: number;
-		readonly scanPageSize?: number;
-		readonly maxScanPages?: number;
-	}): Promise<readonly string[]>;
-	hasLegacyBlobOrRunTables?(): Promise<boolean>;
-	scanRemainingLegacyBlobRefs(options: {
-		readonly cursor?: LegacySweepCursor;
-		readonly pageSize: number;
-		readonly maxPages: number;
-	}): Promise<LegacyBlobRefScanResult>;
+	hasLegacyTables(): Promise<boolean>;
+	readState(): Promise<LegacySweepState>;
+	scanCyclePage(options: { readonly pageSize: number; readonly quietBeforeIso: string }): Promise<LegacyCyclePage>;
+	deleteUnreferencedBlobs(options: { readonly cutoffSeconds: number; readonly limit: number }): Promise<number>;
+	clearLeftoversWhenNoOldEntries(): Promise<boolean>;
 	tryAcquireCollectionLease?(ownerId: string, ttlSeconds: number): Promise<boolean>;
 	releaseCollectionLease?(ownerId: string): Promise<void>;
 }
 
 export interface LegacySweepSqlTx {
-	selectLegacyEntriesNewestFirst(
-		sessionId: string,
-		limit: number,
-		options?: { readonly beforeSeq?: number; readonly scanLimit?: number },
-	): Promise<LegacySessionEntriesPage>;
-	rewriteEntryToTombstone(sessionId: string, seq: number, tombstoneJson: string): Promise<void>;
-	clearEntryDerivedRows(sessionId: string, seqs: readonly number[]): Promise<void>;
-	bumpSessionAndChildrenRevision(sessionId: string): Promise<readonly string[]>;
-	collectRecentReferencedHashes?(sinceIso: string): Promise<{
-		readonly hashes: ReadonlySet<string>;
-		readonly legacyCount: number;
-	}>;
-	selectUnreferencedOldBlobs(
-		olderThanIso: string,
-		limit: number,
-		excludedHashes: ReadonlySet<string>,
-	): Promise<readonly string[]>;
-	deleteBlobsByHash(hashes: readonly string[]): Promise<number>;
-	clearLegacyRunTablesIfEmpty(): Promise<void>;
+	selectLegacyEntriesAfter(sessionId: string, afterSeq: number, scanLimit: number): Promise<LegacySessionEntriesPage>;
+	tombstoneEntries(sessionId: string, rows: readonly LegacyEntryRow[]): Promise<readonly string[]>;
 }
 
 export interface LegacySqlSweepResult {
 	readonly tombstonedEntries: number;
 	readonly sessionsTouched: number;
 	readonly deletedBlobs: number;
-	readonly remainingLegacyEntries?: number;
 	readonly touchedSessionIds?: readonly string[];
-	readonly scanIncomplete?: boolean;
+	/** Rows of the entries table the background pass read. */
+	readonly scannedRows?: number;
+	/** True once a pass finds no old snapshot data left and no longer reads the entries table. */
+	readonly done?: boolean;
 	readonly epoch?: string;
 	readonly skippedReason?: "lock-unavailable" | "within-quiet-window" | "no-legacy-entries";
 }
@@ -125,49 +113,45 @@ export interface LegacyBackgroundSweepOptions {
 	readonly nowMs?: number;
 	readonly quietWindowMs?: number;
 	readonly graceSeconds?: number;
+	/** JSONL stores: how many session files one pass may rewrite. */
 	readonly maxSessions?: number;
-	readonly batchSize?: number;
 	readonly maxBlobsPerPass?: number;
 	readonly scanPageSize?: number;
 	readonly maxScanPages?: number;
 }
 
+/**
+ * Whole seconds a blob's `created_at` must lie before a clean walk's start for the blob to be at least `graceSeconds`
+ * older than it: `created_at` holds the start of the second the blob was stored in, so one second more covers it.
+ */
+function collectableAge(graceSeconds: number): number {
+	return graceSeconds <= 0 ? 0 : graceSeconds + 1;
+}
+
+const DEFAULT_SESSION_SCAN_LIMIT = 512;
+const BLOB_DELETE_BATCH = 128;
+const COLLECTION_LEASE_SECONDS = 300;
+
 export async function sweepLegacySessionInSql(
 	sql: LegacySweepSqlAdapter,
 	sessionId: string,
-	options: { readonly batchSize?: number; readonly maxBatches?: number; readonly scanLimit?: number } = {},
+	options: { readonly scanLimit?: number } = {},
 ): Promise<LegacySqlSweepResult> {
-	const batchSize = options.batchSize ?? 64;
-	const maxBatches = options.maxBatches ?? 64;
-	const scanLimit = options.scanLimit ?? 512;
+	const scanLimit = Math.max(1, options.scanLimit ?? DEFAULT_SESSION_SCAN_LIMIT);
 	let tombstonedEntries = 0;
-	let beforeSeq: number | undefined;
+	let afterSeq = -1;
 	const touched = new Set<string>();
 
-	for (let batch = 0; batch < maxBatches; batch += 1) {
+	for (;;) {
 		const outcome = await sql.transaction(async (tx) => {
-			const page = await tx.selectLegacyEntriesNewestFirst(sessionId, batchSize, { beforeSeq, scanLimit });
-			if (page.entries.length === 0) {
-				return { updated: 0, nextBeforeSeq: page.nextBeforeSeq, touchedIds: [] as readonly string[] };
-			}
-			const seqs: number[] = [];
-			for (const row of page.entries) {
-				const tombstone = tombstoneLegacyEntry({
-					id: row.id,
-					parentId: row.parentId,
-					timestamp: row.timestamp,
-				});
-				await tx.rewriteEntryToTombstone(sessionId, row.seq, JSON.stringify(tombstone));
-				seqs.push(row.seq);
-			}
-			await tx.clearEntryDerivedRows(sessionId, seqs);
-			const touchedIds = await tx.bumpSessionAndChildrenRevision(sessionId);
-			return { updated: page.entries.length, nextBeforeSeq: page.nextBeforeSeq, touchedIds };
+			const page = await tx.selectLegacyEntriesAfter(sessionId, afterSeq, scanLimit);
+			const touchedIds = await tx.tombstoneEntries(sessionId, page.entries);
+			return { updated: page.entries.length, nextAfterSeq: page.nextAfterSeq, touchedIds };
 		});
 		tombstonedEntries += outcome.updated;
 		for (const id of outcome.touchedIds) touched.add(id);
-		if (outcome.nextBeforeSeq === null) break;
-		beforeSeq = outcome.nextBeforeSeq;
+		if (outcome.nextAfterSeq === null) break;
+		afterSeq = outcome.nextAfterSeq;
 	}
 
 	return {
@@ -178,6 +162,14 @@ export async function sweepLegacySessionInSql(
 	};
 }
 
+/**
+ * One budgeted background pass over a SQL store. The pass walks the entries table in row order from where the last pass
+ * stopped, a page per transaction, tombstoning old snapshot entries of sessions nobody used in the quiet window and
+ * counting the ones it leaves. A walk that reaches the end without leaving any is clean: every old entry that existed
+ * when it began is gone, and an older build that writes one later refreshes the blobs it names first, so blobs stored
+ * at least the grace period before that walk began, and named by no record, run or carried reference, are deleted in
+ * batches, each blob re-checked by its own delete. Once nothing old is stored, a pass reads nothing more.
+ */
 export async function sweepLegacySnapshotsBackgroundInSql(
 	sql: LegacySweepSqlAdapter,
 	options: LegacyBackgroundSweepOptions = {},
@@ -185,104 +177,68 @@ export async function sweepLegacySnapshotsBackgroundInSql(
 	const nowMs = options.nowMs ?? Date.now();
 	const quietWindowMs = options.quietWindowMs ?? LEGACY_SWEEP_QUIET_WINDOW_MS;
 	const graceSeconds = options.graceSeconds ?? LEGACY_BLOB_GRACE_SECONDS;
-	const maxSessions = options.maxSessions ?? 16;
-	const batchSize = options.batchSize ?? 64;
-	const maxBlobsPerPass = options.maxBlobsPerPass ?? 256;
-	const scanPageSize = options.scanPageSize ?? 512;
+	const maxBlobsPerPass = options.maxBlobsPerPass ?? 1024;
+	const scanPageSize = Math.max(1, options.scanPageSize ?? 512);
 	const maxScanPages = options.maxScanPages ?? 64;
 
+	if (!(await sql.hasLegacyTables())) {
+		return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0, scannedRows: 0, done: true };
+	}
+
+	const before = await sql.readState();
+	if (before.clean !== undefined && !before.leftovers) {
+		return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0, scannedRows: 0, done: true };
+	}
+
 	let tombstonedEntries = 0;
-	let sessionsTouched = 0;
+	let scannedRows = 0;
 	const touched = new Set<string>();
-
-	if (maxSessions > 0) {
-		const modifiedBeforeIso = new Date(nowMs - quietWindowMs).toISOString();
-		const sessions = await sql.listSessionsWithLegacyEntries({
-			modifiedBeforeIso,
-			limit: maxSessions,
-			scanPageSize,
-			maxScanPages,
-		});
-
-		for (const sessionId of sessions) {
-			const res = await sweepLegacySessionInSql(sql, sessionId, {
-				batchSize,
-				maxBatches: 16,
-				scanLimit: scanPageSize,
-			});
-			tombstonedEntries += res.tombstonedEntries;
-			if (res.tombstonedEntries > 0) sessionsTouched += 1;
-			for (const id of res.touchedSessionIds ?? []) touched.add(id);
+	const sessionsWithTombstones = new Set<string>();
+	const quietBeforeIso = new Date(nowMs - quietWindowMs).toISOString();
+	for (let page = 0; page < maxScanPages; page += 1) {
+		const step = await sql.scanCyclePage({ pageSize: scanPageSize, quietBeforeIso });
+		scannedRows += step.scannedRows;
+		tombstonedEntries += step.tombstonedEntries;
+		for (const id of step.touchedSessionIds) touched.add(id);
+		if (step.tombstonedEntries > 0) {
+			for (const id of step.touchedSessionIds) sessionsWithTombstones.add(id);
 		}
-	}
-
-	if (sql.hasLegacyBlobOrRunTables && !(await sql.hasLegacyBlobOrRunTables())) {
-		return {
-			tombstonedEntries,
-			sessionsTouched,
-			deletedBlobs: 0,
-			touchedSessionIds: [...touched],
-		};
-	}
-
-	const ownerId = `legacy-sweep-${process.pid}-${randomUUID()}`;
-	let leaseHeld = false;
-	if (sql.tryAcquireCollectionLease) {
-		leaseHeld = await sql.tryAcquireCollectionLease(ownerId, 300);
-		if (!leaseHeld) {
-			return {
-				tombstonedEntries,
-				sessionsTouched,
-				deletedBlobs: 0,
-				touchedSessionIds: [...touched],
-			};
-		}
+		if (step.cycleEnded) break;
 	}
 
 	let deletedBlobs = 0;
-	let remainingLegacyEntries: number | undefined;
-	let scanIncomplete = false;
-	try {
-		const scanStartedIso = new Date(Math.min(Date.now(), nowMs) - 5_000).toISOString();
-		const scan = await sql.scanRemainingLegacyBlobRefs({
-			pageSize: scanPageSize,
-			maxPages: maxScanPages,
-		});
-		if (!scan.complete) {
-			scanIncomplete = true;
-		} else {
-			const olderThanIso = new Date(nowMs - graceSeconds * 1000).toISOString();
-			const phase2 = await sql.transaction(async (tx) => {
-				const referenced = new Set(scan.hashes);
-				let remaining = scan.legacyCount;
-				if (tx.collectRecentReferencedHashes) {
-					const recent = await tx.collectRecentReferencedHashes(scanStartedIso);
-					for (const hash of recent.hashes) referenced.add(hash);
-					if (recent.legacyCount > remaining) remaining = recent.legacyCount;
+	const state = await sql.readState();
+	if (state.clean !== undefined && maxBlobsPerPass > 0) {
+		const ownerId = `legacy-sweep-${process.pid}-${randomUUID()}`;
+		const leaseHeld = sql.tryAcquireCollectionLease
+			? await sql.tryAcquireCollectionLease(ownerId, COLLECTION_LEASE_SECONDS)
+			: true;
+		if (leaseHeld) {
+			try {
+				const cutoffSeconds = state.clean.startedAt - collectableAge(graceSeconds);
+				while (deletedBlobs < maxBlobsPerPass) {
+					const limit = Math.min(BLOB_DELETE_BATCH, maxBlobsPerPass - deletedBlobs);
+					const deleted = await sql.deleteUnreferencedBlobs({ cutoffSeconds, limit });
+					deletedBlobs += deleted;
+					if (deleted < limit) break;
 				}
-				const unreferenced = await tx.selectUnreferencedOldBlobs(olderThanIso, maxBlobsPerPass, referenced);
-				const deleted = unreferenced.length > 0 ? await tx.deleteBlobsByHash(unreferenced) : 0;
-				if (remaining === 0) {
-					await tx.clearLegacyRunTablesIfEmpty();
+				await sql.clearLeftoversWhenNoOldEntries();
+			} finally {
+				if (sql.releaseCollectionLease) {
+					await sql.releaseCollectionLease(ownerId).catch(() => {});
 				}
-				return { deleted, remaining };
-			});
-			deletedBlobs = phase2.deleted;
-			remainingLegacyEntries = phase2.remaining;
-		}
-	} finally {
-		if (leaseHeld && sql.releaseCollectionLease) {
-			await sql.releaseCollectionLease(ownerId).catch(() => {});
+			}
 		}
 	}
 
+	const after = await sql.readState();
 	return {
 		tombstonedEntries,
-		sessionsTouched,
+		sessionsTouched: sessionsWithTombstones.size,
 		deletedBlobs,
-		remainingLegacyEntries,
 		touchedSessionIds: [...touched],
-		...(scanIncomplete ? { scanIncomplete: true } : {}),
+		scannedRows,
+		done: after.clean !== undefined && !after.leftovers,
 	};
 }
 
