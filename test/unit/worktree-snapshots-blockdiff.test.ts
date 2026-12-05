@@ -1904,6 +1904,7 @@ while True:
 
 		// VM A edits locally, attempts release save -> fails with head-advanced -> mountA MUST stay mounted!
 		writeImageBlock(initA.imagePath, 4096 * 5, 0x66);
+		writeFileSync(join(mountA, "local-edit.txt"), "edited on A");
 		const failedReleaseA = await saveSnapshot({
 			cwd: mountA,
 			chain: "split-chain",
@@ -2093,8 +2094,9 @@ while True:
 		assert.equal(st.generation, 1);
 		assert.equal(existsSync(join(stateDir, "pending-save.json")), false);
 
-		// 2. Mutating the image locally makes snapshotHead report saved:false before the next save!
+		// 2. Editing the worktree makes snapshotHead report saved:false before the next save!
 		writeImageBlock(initA.imagePath, 4096 * 3, 0x32);
+		writeFileSync(join(mountA, "edited.txt"), "edited");
 		const dirtyState = await snapshotHead({ cwd: mountA, chain: "crash-chain", snapshots, agentDir, env: {} });
 		assert.equal(dirtyState.saved, false, "snapshotHead must report saved:false when backing image changed locally");
 		const saved2 = await saveSnapshot({

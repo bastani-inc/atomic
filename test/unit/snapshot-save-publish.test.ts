@@ -402,12 +402,13 @@ describe("snapshot state of a worktree", () => {
 		assert.equal(behind.error, undefined);
 	});
 
-	test("reports a worktree whose image changed after its last save as not saved", async () => {
+	test("reports a worktree edited after its last save as not saved", async () => {
 		const env = await savedChain();
 		const before = await snapshotHead({ cwd: env.mountA, ...env.common });
 		assert.equal(before.saved, true);
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		writeImageBlock(env.imageA, BLOCK * 11, 0x1b);
+		writeFileSync(join(env.mountA, "edited.txt"), "edited");
 		const after = await snapshotHead({ cwd: env.mountA, ...env.common });
 		assert.equal(after.saved, false);
 		if (after.saved) throw new Error("unreachable");

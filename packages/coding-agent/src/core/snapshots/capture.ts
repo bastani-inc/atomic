@@ -110,6 +110,13 @@ import {
 	type SnapshotStatusReport,
 	toSnapshotError,
 } from "./types.js";
+import {
+	readMountedWorktreeBaseline,
+	readWorktreeRoot,
+	type WorktreeRootRecord,
+	waitOutChangeTimeMargin,
+	worktreeUnchangedSinceMarker,
+} from "./worktree-changes.js";
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/u;
 const SAFE_SNAPSHOT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
@@ -1147,8 +1154,10 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 		await assertImageHostRoom(dirname(imagePath), base.imageBytes);
 		const cloned = await cloneImageReflinkOrCopy(ensured.filePath, imagePath, { mode: 0o600 });
 		await mkdir(mountPoint, { recursive: true });
+		const mountedAtMs = Date.now();
 		await controller.mount({ imagePath, mountPoint, format, signal: options.signal });
 		const imageStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
+		const changeBaseline = await readMountedWorktreeBaseline(mountPoint, mountedAtMs).catch(() => undefined);
 
 		const chain = resolveChainKey({ config, mintIfMissing: true });
 		await writeChainMarker(stateDir, {
@@ -1166,6 +1175,7 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 			imageFormat: format,
 			imageBytes: base.imageBytes,
 			...(imageStamp ? { imageStamp } : {}),
+			...(changeBaseline ?? {}),
 			updatedAt: new Date().toISOString(),
 		});
 		await registerMountBinding(config.imageDir, mountPoint, worktreeId);
@@ -1309,6 +1319,20 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 						imageClean = false;
 					}
 				}
+				if (!imageClean) {
+					// The image file moved (a pause, a detach and mount, or the file system's own writes all move
+					// it): decide from the files of the mounted worktree instead.
+					const controller = resolveMountController({
+						mountController: options.snapshots?.mountController,
+						mountHelper: config.mountHelper,
+					});
+					imageClean = await worktreeUnchangedSinceMarker(mountPoint, effectiveMarker, {
+						...(typeof controller.isMounted === "function"
+							? { isMounted: controller.isMounted.bind(controller) }
+							: {}),
+						signal: options.signal,
+					});
+				}
 				if (imageClean && !headManifestError) {
 					return {
 						saved: true,
@@ -1388,6 +1412,7 @@ async function lowDiskSpaceOf(imagePath: string): Promise<{ readonly lowDiskSpac
 
 export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions): Promise<SnapshotSaveReport> {
 	const started = performance.now();
+	const startedAtMs = Date.now();
 	const mountPoint = resolve(options.cwd);
 
 	let config: ResolvedSnapshotStorageConfig;
@@ -1726,32 +1751,44 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		const releaseMount = options.reason === "release" || options.keepMounted === false;
 		const keepMountedAfterSave = options.keepMounted ?? options.reason !== "release";
 
-		// Nothing reached the image since the last save recorded it clean: skip the pause, the diff and the
-		// upload, so an idle worktree does not add a generation (pausing alone rewrites file system metadata).
+		// Nothing in the worktree changed since the head generation's content was fixed: skip the pause, the
+		// diff and the upload, so an idle worktree does not add a generation (pausing, detaching and mounting
+		// alone rewrite file system bookkeeping in the image). First the image stamp, which proves that
+		// nothing at all reached the image, then the files themselves (see worktree-changes.ts). A host
+		// that attests each checkpoint always gets a checkpoint, and so a generation of its own.
 		const usesBuiltInMount =
 			options.mountController === undefined &&
 			options.snapshots?.mountController === undefined &&
 			!config.mountHelper;
+		const idleContext: SnapshotCheckpointContext = {
+			imagePath,
+			mountPoint,
+			format,
+			chain,
+			generation: expectedHeadGeneration,
+			baseId: baseRef.baseId,
+			signal: options.signal,
+		};
 		if (
 			headState &&
 			headManifest &&
-			usesBuiltInMount &&
+			!hasExplicitCheckpointHost &&
 			!releaseMount &&
-			localMarker?.imageStamp &&
+			localMarker !== undefined &&
+			localMarker.chain === chain &&
+			localMarker.generation === headState.head.generation &&
+			localMarker.snapshotId === headState.head.snapshotId &&
 			resolve(localMarker.imagePath) === imagePath &&
 			headManifest.base.rawSha256 === baseRef.rawSha256 &&
-			(await linuxImageUnchangedSince(
-				{
-					imagePath,
-					mountPoint,
-					format,
-					chain,
-					generation: expectedHeadGeneration,
-					baseId: baseRef.baseId,
+			((usesBuiltInMount &&
+				localMarker.imageStamp !== undefined &&
+				(await linuxImageUnchangedSince(idleContext, localMarker.imageStamp))) ||
+				(await worktreeUnchangedSinceMarker(mountPoint, localMarker, {
+					...(typeof controller.isMounted === "function"
+						? { isMounted: controller.isMounted.bind(controller) }
+						: {}),
 					signal: options.signal,
-				},
-				localMarker.imageStamp,
-			))
+				})))
 		) {
 			const liveHead = await store.getHead(chain, { signal: options.signal });
 			const baseAlive =
@@ -1798,6 +1835,15 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				!config.mountHelper &&
 				!(typeof controller.isMounted === "function" ? await controller.isMounted(mountPoint) : false),
 		);
+		// The moment this save fixes the worktree's content (taken before the pause or detach, so a write that
+		// races it only ever makes the next save run in full). Waiting out the margin first keeps every write
+		// the caller made before this save older than that moment.
+		let changeBaseline: { readonly contentFixedAtMs: number; readonly worktreeRoot: WorktreeRootRecord } | undefined;
+		if (!preMountedRawOnly) {
+			await waitOutChangeTimeMargin(startedAtMs);
+			const worktreeRoot = await readWorktreeRoot(mountPoint).catch(() => undefined);
+			if (worktreeRoot !== undefined) changeBaseline = { contentFixedAtMs: Date.now(), worktreeRoot };
+		}
 		const quiescedOutcome = await (preMountedRawOnly
 			? (async () => {
 					await fdatasyncFile(imagePath);
@@ -1968,8 +2014,12 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						signal: options.signal,
 					});
 			if (baseAlive) {
-				if (localMarker && quiescedOutcome.cleanImageStamp) {
-					await writeChainMarker(stateDir, { ...localMarker, imageStamp: quiescedOutcome.cleanImageStamp });
+				if (localMarker && (quiescedOutcome.cleanImageStamp || changeBaseline)) {
+					await writeChainMarker(stateDir, {
+						...localMarker,
+						...(quiescedOutcome.cleanImageStamp ? { imageStamp: quiescedOutcome.cleanImageStamp } : {}),
+						...(changeBaseline ?? {}),
+					});
 				}
 				const detached =
 					releaseMount && liveStillMounted
@@ -2227,6 +2277,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			engine: created.engine,
 			lastRawBdiffSha256: rawBdiffSha256,
 			...(cleanImageStamp ? { imageStamp: cleanImageStamp } : {}),
+			...(changeBaseline ?? {}),
 			updatedAt: createdAt,
 		});
 
@@ -2375,6 +2426,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			engine: created.engine,
 			lastRawBdiffSha256: rawBdiffSha256,
 			...(cleanImageStamp ? { imageStamp: cleanImageStamp } : {}),
+			...(changeBaseline ?? {}),
 			updatedAt: createdAt,
 		});
 		await clearPendingSaveMarker(stateDir);

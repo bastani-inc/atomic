@@ -487,7 +487,10 @@ describe("a write made while a save uploads stays unsaved", () => {
 		});
 		const { root, agentDir, snapshots, mountA, imagePath } = await preparedWorktree(mock.controller);
 		writeBlock(imagePath, 8192, 0xaa);
-		pendingWrite = () => writeBlock(imagePath, 65536, 0xbb);
+		pendingWrite = () => {
+			writeBlock(imagePath, 65536, 0xbb);
+			writeFileSync(join(mountA, "written-after-the-copy.txt"), "late");
+		};
 
 		const savedA = await saveSnapshot({
 			cwd: mountA,

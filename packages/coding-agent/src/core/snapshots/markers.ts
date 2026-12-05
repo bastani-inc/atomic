@@ -14,6 +14,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import type { BackingFileStatStamp } from "./image-platform.js";
 import { assertPrivateStateFolder, ensurePrivateStateFolder } from "./private-state.js";
 import { type BlockdiffActiveEngine, SnapshotError, type WorktreeImageFormat } from "./types.js";
+import type { WorktreeRootRecord } from "./worktree-changes.js";
 
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/u;
 const WORKTREE_ID_PATTERN = /^wt-[0-9a-f]{24}$/u;
@@ -83,6 +84,14 @@ export interface WorktreeChainMarker {
 	readonly engine?: BlockdiffActiveEngine;
 	readonly lastRawBdiffSha256?: string;
 	readonly imageStamp?: BackingFileStatStamp;
+	/**
+	 * When this generation's content was fixed in the worktree (milliseconds since the epoch, this
+	 * machine's clock): the pause or detach of a save, or the mount of a restore. Every file the worktree
+	 * held then changed before this time.
+	 */
+	readonly contentFixedAtMs?: number;
+	/** The worktree's top folder at `contentFixedAtMs`. */
+	readonly worktreeRoot?: WorktreeRootRecord;
 	readonly updatedAt: string;
 }
 

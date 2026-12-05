@@ -95,6 +95,7 @@ import {
 	type SnapshotSdkOptions,
 	toSnapshotError,
 } from "./types.js";
+import { readMountedWorktreeBaseline, worktreeUnchangedSinceMarker } from "./worktree-changes.js";
 
 const PROGRESS_HEARTBEAT_MS = 4000;
 
@@ -439,6 +440,11 @@ async function restoreSnapshotAttempt(
 	let discardedBackupPath: string | undefined;
 	let slotLock: RestoreSlotLock | undefined;
 	let heartbeat: ReturnType<typeof setInterval> | undefined;
+	let mountedAtMs: number | undefined;
+	const filesCheck = {
+		...(typeof controller.isMounted === "function" ? { isMounted: controller.isMounted.bind(controller) } : {}),
+		signal: options.signal,
+	};
 
 	try {
 		const { worktreeId, stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint);
@@ -749,6 +755,11 @@ async function restoreSnapshotAttempt(
 					// Behind-head worktree with no recorded clean stamp: treat conservatively as potentially dirty.
 					hasUnsavedLocalEdits = true;
 				}
+				// The image file also moves when the worktree is only paused, detached and mounted again, so for a
+				// mounted worktree the files decide (see worktree-changes.ts).
+				if (hasUnsavedLocalEdits && (await worktreeUnchangedSinceMarker(mountPoint, localMarker, filesCheck))) {
+					hasUnsavedLocalEdits = false;
+				}
 			}
 			if (hasUnsavedLocalEdits) {
 				const keepMessage =
@@ -972,6 +983,13 @@ async function restoreSnapshotAttempt(
 				typeof controller.isMounted === "function"
 					? await controller.isMounted(mountPoint, targetImagePath)
 					: false;
+			// Checked right before the detach: unmounting rewrites file system bookkeeping in the image, so the
+			// stamp check below can't tell those writes from unsaved edits, while the files can.
+			const filesUnchangedAtUnmount =
+				wasMounted &&
+				localMarker !== undefined &&
+				localMarker.chain === chain &&
+				(await worktreeUnchangedSinceMarker(mountPoint, localMarker, filesCheck));
 			await controller.unmount({
 				imagePath: targetImagePath,
 				mountPoint,
@@ -1043,9 +1061,10 @@ async function restoreSnapshotAttempt(
 				}
 				const flushedStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
 				if (
-					!localMarker?.imageStamp ||
-					!flushedStamp ||
-					!backingFileUnchanged(localMarker.imageStamp, flushedStamp)
+					!filesUnchangedAtUnmount &&
+					(!localMarker?.imageStamp ||
+						!flushedStamp ||
+						!backingFileUnchanged(localMarker.imageStamp, flushedStamp))
 				) {
 					return await abortKeepLocal(
 						`Local worktree image "${targetImagePath}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ` +
@@ -1190,6 +1209,7 @@ async function restoreSnapshotAttempt(
 					bytesTotal: manifestToApply.diff.diffDataBytes,
 				});
 				await mkdir(mountPoint, { recursive: true });
+				mountedAtMs = Date.now();
 				await controller.mount({
 					imagePath: targetImagePath,
 					mountPoint,
@@ -1357,6 +1377,10 @@ async function restoreSnapshotAttempt(
 
 			// Mounting wrote to the image; nothing else uses it yet, so record it clean as of now.
 			const restoredStamp = await markImageClean(targetImagePath).catch(() => undefined);
+			const changeBaseline =
+				mountedAtMs === undefined
+					? undefined
+					: await readMountedWorktreeBaseline(mountPoint, mountedAtMs).catch(() => undefined);
 			await writeChainMarker(stateDir, {
 				version: 2,
 				worktreeId,
@@ -1374,6 +1398,7 @@ async function restoreSnapshotAttempt(
 				engine: manifestToApply.engine,
 				lastRawBdiffSha256: manifestToApply.diff.rawBdiffSha256,
 				...(restoredStamp ? { imageStamp: restoredStamp } : {}),
+				...(changeBaseline ?? {}),
 				updatedAt: isOlderThanHead ? restoreTimeIso : manifestToApply.createdAt,
 			});
 			await registerMountBinding(config.imageDir, mountPoint, worktreeId);
