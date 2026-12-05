@@ -1,8 +1,8 @@
 // Adapted from CognitionAI/blockdiff (https://github.com/CognitionAI/blockdiff)
 // Pinned commit: 8d10a60bfb31a9dd773843395e9ab3d7bb6dff9c
-// Change from upstream: crash-atomic temporary file creation (O_EXCL / create_new),
-// sync, rename, and parent-directory sync so interrupted create/apply calls never
-// leave a truncated or partially written output file behind.
+// Change from upstream: crash-atomic temporary file creation (O_TMPFILE + linkat on Linux
+// where supported so kill -9 leaves zero directory entries, falling back to O_EXCL named
+// temp files with dead-PID sibling reaping), sync, rename, and parent-directory sync.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -13,29 +13,57 @@ use crate::error::BlockdiffError;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// A freshly created temporary file in the destination's parent directory that removes itself
-/// on drop unless [`TempOutput::persist`] succeeds.
+/// A freshly created temporary file in the destination's parent directory that leaves no
+/// partial output behind on drop or crash unless [`TempOutput::persist`] succeeds.
 pub struct TempOutput {
+	/// Path on disk when backed by a named temp file, or synthetic diagnostic path for `O_TMPFILE`.
 	path: PathBuf,
+	/// True when backed by an unnamed Linux `O_TMPFILE` inode (no directory entry until persist).
+	#[cfg(target_os = "linux")]
+	unnamed: bool,
 	file: Option<File>,
 	persisted: bool,
 }
 
 impl TempOutput {
-	/// Creates a unique file in the same directory as `final_path` with `O_CREAT | O_EXCL`.
+	/// Creates a temporary file in the same directory as `final_path`.
+	///
+	/// On Linux, tries `O_TMPFILE` first so a `SIGKILL` during a large copy/apply leaves zero
+	/// files behind; falls back to a unique `O_CREAT | O_EXCL` file and reaps stale sibling
+	/// `.blockdiff-*-<pid>-*.tmp` files whose owner process has exited.
 	pub fn create_next_to(final_path: &Path, tag: &str) -> Result<Self, BlockdiffError> {
+		let parent = parent_dir_of(final_path);
+		reap_stale_siblings(parent);
+
+		#[cfg(target_os = "linux")]
+		{
+			if let Some(file) = try_open_o_tmpfile(parent) {
+				let label = parent.join(format!(".blockdiff-{tag}-tmpfile"));
+				return Ok(Self { path: label, unnamed: true, file: Some(file), persisted: false });
+			}
+		}
+
+		Self::create_named_next_to(final_path, tag)
+	}
+
+	/// Creates a named unique file in the same directory as `final_path` with `O_CREAT | O_EXCL`.
+	pub fn create_named_next_to(final_path: &Path, tag: &str) -> Result<Self, BlockdiffError> {
 		let parent = parent_dir_of(final_path);
 		let pid = std::process::id();
 
 		for _ in 0..128 {
-			let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-			let nanos = std::time::SystemTime::now()
-				.duration_since(std::time::UNIX_EPOCH)
-				.map_or(0, |d| d.as_nanos());
-			let name = format!(".blockdiff-{tag}-{pid}-{seq}-{nanos:x}.tmp");
-			let candidate = parent.join(name);
+			let candidate = unique_temp_path(parent, tag, pid);
 			match OpenOptions::new().read(true).write(true).create_new(true).open(&candidate) {
-				Ok(file) => return Ok(Self { path: candidate, file: Some(file), persisted: false }),
+				Ok(file) => {
+					let _ = file.try_lock();
+					return Ok(Self {
+						path: candidate,
+						#[cfg(target_os = "linux")]
+						unnamed: false,
+						file: Some(file),
+						persisted: false,
+					});
+				},
 				Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
 				Err(err) => {
 					return Err(BlockdiffError::io(
@@ -57,12 +85,8 @@ impl TempOutput {
 	#[cfg(target_os = "macos")]
 	pub fn reserve_path_next_to(final_path: &Path, tag: &str) -> PathBuf {
 		let parent = parent_dir_of(final_path);
-		let pid = std::process::id();
-		let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-		let nanos = std::time::SystemTime::now()
-			.duration_since(std::time::UNIX_EPOCH)
-			.map_or(0, |d| d.as_nanos());
-		parent.join(format!(".blockdiff-{tag}-{pid}-{seq}-{nanos:x}.tmp"))
+		reap_stale_siblings(parent);
+		unique_temp_path(parent, tag, std::process::id())
 	}
 
 	/// Wraps a temporary file that was already atomically created at `path` (for example by `clonefile`).
@@ -83,11 +107,21 @@ impl TempOutput {
 		self.file.as_mut().expect("TempOutput file still open before persist")
 	}
 
-	/// Syncs file contents, closes the handle, atomically renames to `final_path`, and syncs the
+	/// Syncs file contents, materializes or atomically renames to `final_path`, and syncs the
 	/// parent directory on Unix.
 	pub fn persist(mut self, final_path: &Path) -> Result<(), BlockdiffError> {
 		let file = self.file.take().expect("TempOutput file still open before persist");
 		sync_file_all(&file, &self.path)?;
+
+		#[cfg(target_os = "linux")]
+		if self.unnamed {
+			link_o_tmpfile_into_place(&file, final_path)?;
+			drop(file);
+			self.persisted = true;
+			sync_parent_dir(final_path)?;
+			return Ok(());
+		}
+
 		drop(file);
 
 		std::fs::rename(&self.path, final_path).map_err(|err| {
@@ -111,9 +145,212 @@ impl Drop for TempOutput {
 	fn drop(&mut self) {
 		if !self.persisted {
 			let _ = self.file.take();
+			#[cfg(target_os = "linux")]
+			if self.unnamed {
+				return;
+			}
 			let _ = std::fs::remove_file(&self.path);
 		}
 	}
+}
+
+fn unique_temp_path(parent: &Path, tag: &str, pid: u32) -> PathBuf {
+	let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+	let nanos = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.map_or(0, |d| d.as_nanos());
+	parent.join(format!(".blockdiff-{tag}-{pid}-{seq}-{nanos:x}.tmp"))
+}
+
+/// Parses `.blockdiff-<tag>-<pid>-<seq>-<hex>.tmp` and returns `<pid>` if valid.
+pub(crate) fn parse_temp_sibling_pid(file_name: &str) -> Option<u32> {
+	let rest = file_name.strip_prefix(".blockdiff-")?.strip_suffix(".tmp")?;
+	// Format ends with `-<pid>-<seq>-<hex>` (tag itself may contain hyphens like `probe-src`).
+	let mut parts = rest.rsplitn(4, '-');
+	let _hex = parts.next()?;
+	let _seq = parts.next()?;
+	let pid_str = parts.next()?;
+	let tag = parts.next()?;
+	if tag.is_empty() {
+		return None;
+	}
+	pid_str.parse::<u32>().ok().filter(|&pid| pid > 0)
+}
+
+/// Best-effort cleanup of stale `.blockdiff-*-<pid>-*.tmp` files whose owner process has exited.
+pub fn reap_stale_siblings(dir: &Path) {
+	let Ok(entries) = std::fs::read_dir(dir) else {
+		return;
+	};
+	let my_pid = std::process::id();
+	for entry in entries.flatten() {
+		let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+			continue;
+		};
+		let Some(pid) = parse_temp_sibling_pid(&name) else {
+			continue;
+		};
+		if pid == my_pid {
+			continue;
+		}
+		let path = entry.path();
+		let dead = is_process_dead(pid);
+		let unlocked = match OpenOptions::new().read(true).write(true).open(&path) {
+			Ok(f) => f.try_lock().is_ok(),
+			Err(_) => false,
+		};
+		// Reap immediately if owner PID is gone and no live handle holds the advisory lock,
+		// or if unlocked and older than 5 s (handles PID reuse after a crash).
+		let stale_reused = unlocked
+			&& entry
+				.metadata()
+				.ok()
+				.and_then(|m| m.modified().ok())
+				.and_then(|t| t.elapsed().ok())
+				.is_some_and(|age| age >= std::time::Duration::from_secs(5));
+		if (dead && unlocked) || stale_reused {
+			let _ = std::fs::remove_file(&path);
+		}
+	}
+}
+
+#[cfg(unix)]
+fn is_process_dead(pid: u32) -> bool {
+	let Ok(c_pid) = libc::pid_t::try_from(pid) else {
+		return false;
+	};
+	// SAFETY: signal 0 checks process existence without sending a signal.
+	let rc = unsafe { libc::kill(c_pid, 0) };
+	if rc == 0 {
+		return false;
+	}
+	io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(windows)]
+fn is_process_dead(pid: u32) -> bool {
+	use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER};
+	use windows_sys::Win32::System::Threading::{
+		GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+	};
+	const STILL_ACTIVE: u32 = 259;
+
+	let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+	if handle.is_null() {
+		return io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32);
+	}
+	let mut code = 0u32;
+	let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+	unsafe {
+		CloseHandle(handle);
+	}
+	ok != 0 && code != STILL_ACTIVE
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_process_dead(_pid: u32) -> bool {
+	false
+}
+
+#[cfg(target_os = "linux")]
+fn try_open_o_tmpfile(dir: &Path) -> Option<File> {
+	use std::ffi::CString;
+	use std::os::fd::FromRawFd;
+	use std::os::unix::ffi::OsStrExt;
+
+	// Require `/proc/self/fd` to be accessible so `linkat` can materialize the inode on persist.
+	if !Path::new("/proc/self/fd").is_dir() {
+		return None;
+	}
+	let c_dir = CString::new(dir.as_os_str().as_bytes()).ok()?;
+	// Note: omit O_EXCL so `linkat` is allowed to attach the inode to a directory entry on persist.
+	let flags = libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC;
+	// SAFETY: `c_dir` is NUL-terminated; mode `0o600` is valid for `O_TMPFILE`.
+	let fd = unsafe { libc::open(c_dir.as_ptr(), flags, 0o600 as libc::c_uint) };
+	if fd < 0 {
+		return None;
+	}
+	// SAFETY: `fd` is a newly opened, valid file descriptor owned exclusively by this `File`.
+	Some(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "linux")]
+fn link_o_tmpfile_into_place(file: &File, final_path: &Path) -> Result<(), BlockdiffError> {
+	use std::ffi::CString;
+	use std::os::fd::AsRawFd;
+	use std::os::unix::ffi::OsStrExt;
+
+	let proc_fd = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
+		.map_err(|_| BlockdiffError::invalid_input("invalid proc fd path"))?;
+	let c_final = CString::new(final_path.as_os_str().as_bytes())
+		.map_err(|_| BlockdiffError::invalid_input("destination path contains a NUL byte"))?;
+
+	// Fast path: destination does not exist -> link directly with zero temp directory entry ever created.
+	// SAFETY: Both paths are NUL-terminated; `AT_SYMLINK_FOLLOW` dereferences `/proc/self/fd/<fd>`.
+	let rc = unsafe {
+		libc::linkat(
+			libc::AT_FDCWD,
+			proc_fd.as_ptr(),
+			libc::AT_FDCWD,
+			c_final.as_ptr(),
+			libc::AT_SYMLINK_FOLLOW,
+		)
+	};
+	if rc == 0 {
+		return Ok(());
+	}
+	let err = io::Error::last_os_error();
+	if err.kind() != io::ErrorKind::AlreadyExists {
+		return Err(BlockdiffError::io(
+			format!("Failed to link temporary file to '{}'", final_path.display()),
+			err,
+		));
+	}
+
+	// Destination already exists: link to a unique sibling name and immediately atomically rename.
+	let parent = parent_dir_of(final_path);
+	let pid = std::process::id();
+	for _ in 0..128 {
+		let staging = unique_temp_path(parent, "link", pid);
+		let c_staging = CString::new(staging.as_os_str().as_bytes())
+			.map_err(|_| BlockdiffError::invalid_input("staging path contains a NUL byte"))?;
+		let lrc = unsafe {
+			libc::linkat(
+				libc::AT_FDCWD,
+				proc_fd.as_ptr(),
+				libc::AT_FDCWD,
+				c_staging.as_ptr(),
+				libc::AT_SYMLINK_FOLLOW,
+			)
+		};
+		if lrc != 0 {
+			let lerr = io::Error::last_os_error();
+			if lerr.kind() == io::ErrorKind::AlreadyExists {
+				continue;
+			}
+			return Err(BlockdiffError::io(
+				format!("Failed to stage temporary link in '{}'", parent.display()),
+				lerr,
+			));
+		}
+		if let Err(rerr) = std::fs::rename(&staging, final_path) {
+			let _ = std::fs::remove_file(&staging);
+			return Err(BlockdiffError::io(
+				format!(
+					"Failed to rename staged file '{}' to '{}'",
+					staging.display(),
+					final_path.display()
+				),
+				rerr,
+			));
+		}
+		return Ok(());
+	}
+
+	Err(BlockdiffError::io(
+		format!("Failed to allocate staging link in '{}'", parent.display()),
+		io::Error::new(io::ErrorKind::AlreadyExists, "exhausted staging link attempts"),
+	))
 }
 
 pub fn parent_dir_of(path: &Path) -> &Path {
@@ -162,7 +399,6 @@ pub fn sync_parent_dir(path: &Path) -> Result<(), BlockdiffError> {
 			Ok(dir) => {
 				use std::os::fd::AsRawFd;
 				if let Err(err) = fsync_fd(dir.as_raw_fd()) {
-					// Some virtual filesystems (e.g. certain FUSE/tmpfs mounts) return EINVAL/EROFS on dir fsync.
 					let raw = err.raw_os_error();
 					if raw != Some(libc::EINVAL) && raw != Some(libc::EROFS) && raw != Some(libc::EBADF)
 					{

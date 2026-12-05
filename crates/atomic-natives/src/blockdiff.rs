@@ -131,6 +131,8 @@ pub struct BlockdiffCreateOptions {
 	pub base_block_hashes: Option<Buffer>,
 	/// Base file size in bytes when `baseBlockHashes` is supplied without `baseFile`.
 	pub base_size: Option<i64>,
+	/// When true, read back and SHA-256 hash the generated `.bdiff` to confirm readability.
+	pub verify: Option<bool>,
 }
 
 /// Result returned by [`blockdiff_create`].
@@ -145,6 +147,8 @@ pub struct BlockdiffCreateResult {
 	pub shared_extents_found: bool,
 	/// Present when `engine: "auto"` fell back from a faster engine, explaining why.
 	pub fallback_reason: Option<String>,
+	/// Lowercase hex SHA-256 of the written `.bdiff` when `verify` was true.
+	pub bdiff_sha256: Option<String>,
 }
 
 /// Input options for [`blockdiff_apply`].
@@ -158,6 +162,9 @@ pub struct BlockdiffApplyOptions {
 	pub base_file: Option<String>,
 	/// Optional expected lowercase hex SHA-256 of the base file, checked before apply.
 	pub expected_base_sha256: Option<String>,
+	/// Explicitly apply without a base even when `header.baseSize > 0` (only for self-contained
+	/// compact `.bdiff` files created with no base, such as upstream `blockdiff create <out> <target>`).
+	pub allow_no_base: Option<bool>,
 }
 
 /// Result returned by [`blockdiff_apply`].
@@ -240,6 +247,7 @@ pub async fn blockdiff_create(
 	let base_file = options.base_file.map(PathBuf::from);
 	let engine = options.engine.map(EngineRequest::from).unwrap_or(EngineRequest::Auto);
 	let base_block_hashes = options.base_block_hashes.map(|b| b.to_vec());
+	let verify = options.verify.unwrap_or(false);
 
 	let res = napi::tokio::task::spawn_blocking(move || {
 		create_diff(&CreateOptions {
@@ -249,6 +257,7 @@ pub async fn blockdiff_create(
 			engine,
 			base_block_hashes: base_block_hashes.as_deref(),
 			base_size,
+			verify,
 		})
 	})
 	.await
@@ -264,6 +273,7 @@ pub async fn blockdiff_create(
 		bdiff_file_bytes: u64_to_i64(res.bdiff_file_bytes, "bdiffFileBytes")?,
 		shared_extents_found: res.shared_extents_found,
 		fallback_reason: res.fallback_reason,
+		bdiff_sha256: res.bdiff_sha256,
 	})
 }
 
@@ -274,6 +284,7 @@ pub async fn blockdiff_apply(options: BlockdiffApplyOptions) -> napi::Result<Blo
 	let target_file = PathBuf::from(options.target_file);
 	let base_file = options.base_file.map(PathBuf::from);
 	let expected_base_sha256 = options.expected_base_sha256;
+	let allow_no_base = options.allow_no_base.unwrap_or(false);
 
 	let res = napi::tokio::task::spawn_blocking(move || {
 		apply_diff(&ApplyOptions {
@@ -281,6 +292,7 @@ pub async fn blockdiff_apply(options: BlockdiffApplyOptions) -> napi::Result<Blo
 			target_file: &target_file,
 			base_file: base_file.as_deref(),
 			expected_base_sha256: expected_base_sha256.as_deref(),
+			allow_no_base,
 		})
 	})
 	.await

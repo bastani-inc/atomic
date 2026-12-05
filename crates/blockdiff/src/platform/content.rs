@@ -551,22 +551,28 @@ pub fn write_bdiff_from_ranges(
 		bdiff_file_bytes,
 		shared_extents_found,
 		fallback_reason: None,
+		bdiff_sha256: None,
 	})
 }
 
-/// Checks that `options.base_file` and `options.expected_base_sha256` are compatible with `header.base_size`.
+/// Checks that `options.base_file`, `options.allow_no_base`, and `options.expected_base_sha256`
+/// are compatible with `header.base_size`.
 pub fn check_no_base_allowed(
 	base_file: Option<&Path>,
 	expected_base_sha256: Option<&str>,
 	header_base_size: u64,
+	allow_no_base: bool,
 ) -> Result<(), BlockdiffError> {
+	if base_file.is_some() && allow_no_base {
+		return Err(BlockdiffError::invalid_input("cannot combine --base with --no-base"));
+	}
 	if base_file.is_none() {
 		if expected_base_sha256.is_some() {
 			return Err(BlockdiffError::invalid_input(
 				"expected_base_sha256 cannot be verified without a base file",
 			));
 		}
-		if header_base_size != 0 {
+		if header_base_size != 0 && !allow_no_base {
 			return Err(BlockdiffError::BaseSizeMismatch { expected: header_base_size, actual: 0 });
 		}
 	}
@@ -586,7 +592,12 @@ pub fn apply_diff_portable(options: &ApplyOptions<'_>) -> Result<ApplyResult, Bl
 		read_and_validate_header(&mut diff_in, options.bdiff_input)?;
 	let diff_data_bytes = header.total_diff_bytes()?;
 
-	check_no_base_allowed(options.base_file, options.expected_base_sha256, header.base_size)?;
+	check_no_base_allowed(
+		options.base_file,
+		options.expected_base_sha256,
+		header.base_size,
+		options.allow_no_base,
+	)?;
 
 	let mut temp = TempOutput::create_next_to(options.target_file, "apply")?;
 	let temp_path = temp.path().to_path_buf();

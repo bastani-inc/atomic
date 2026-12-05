@@ -42,20 +42,22 @@ function loadNativeBlockdiff(): NativeBlockdiffBinding {
 const ENGINES: readonly BlockdiffEngine[] = ["auto", "metadata-only", "clone-base", "content"];
 
 const HELP = `Usage:
-  ${APP_NAME} blockdiff create <bdiff_output> <target_file> [--base <base_file>] [--engine <mode>] [--json]
-  ${APP_NAME} blockdiff apply <bdiff_input> <target_file> [--base <base_file>] [--expected-base-sha256 <hex>] [--json]
+  ${APP_NAME} blockdiff create <bdiff_output> <target_file> [--base <base_file>] [--engine <mode>] [--verify] [--json]
+  ${APP_NAME} blockdiff apply <bdiff_input> <target_file> [--base <base_file> | --no-base] [--expected-base-sha256 <hex>] [--json]
   ${APP_NAME} blockdiff view <input_file> [offset] [--json]
   ${APP_NAME} blockdiff probe [dir] [--json]
 
 Commands:
   create  Create a block-level diff (.bdiff) from <target_file>, optionally against --base <base_file>.
-          Without --base, compactifies a sparse file by storing only its non-zero blocks.
+          Without --base, compactifies a sparse file by storing only its non-zero blocks (base_size=0).
           On XFS (reflink=1) and btrfs (Linux) or ReFS 4 KiB (Windows), create operates on filesystem
-          metadata and reflinks changed blocks without reading file data. Elsewhere, --engine auto
-          falls back to clone-base (APFS) or 4 KiB content diffing using the same .bdiff format.
+          metadata and reflinks changed blocks without reading file data. Pass --verify to read back
+          and SHA-256 hash the written .bdiff so unreadable storage blocks fail immediately.
   apply   Rebuild <target_file> from <bdiff_input> and an optional --base <base_file>.
           Validates the .bdiff header and base file size (and optional SHA-256) before writing,
           builds into a temporary file, syncs it, and renames it atomically into place.
+          Refuses a missing --base when header base_size > 0 unless --no-base is passed (only valid
+          for self-contained compact diffs such as upstream blockdiff's no-base output).
   view    Inspect a .bdiff header and range table, or a regular file's filesystem extents.
           Pass an optional hex [offset] (such as 0x10000) to highlight the containing range.
   probe   Probe [dir] (default: current directory) and report filesystem capabilities and the
@@ -63,7 +65,10 @@ Commands:
 
 Options:
   --base <path>                 Base file to diff against (create) or apply onto (apply)
+  --no-base                     (apply) Apply without a base even if header base_size > 0
+                                (only for self-contained compact diffs, e.g. upstream blockdiff)
   --engine <mode>               (create) auto (default), metadata-only, clone-base, or content
+  --verify                      (create) Read back and SHA-256 hash the generated .bdiff file
   --expected-base-sha256 <hex>  (apply) Require base file SHA-256 to match before writing output
   --json                        Print machine-readable JSON to stdout`;
 
@@ -75,6 +80,7 @@ export type BlockdiffCommand =
 			readonly targetFile: string;
 			readonly baseFile: string | undefined;
 			readonly engine: BlockdiffEngine;
+			readonly verify: boolean;
 			readonly json: boolean;
 	  }
 	| {
@@ -82,6 +88,7 @@ export type BlockdiffCommand =
 			readonly bdiffInput: string;
 			readonly targetFile: string;
 			readonly baseFile: string | undefined;
+			readonly allowNoBase: boolean;
 			readonly expectedBaseSha256: string | undefined;
 			readonly json: boolean;
 	  }
@@ -124,6 +131,8 @@ export function parseBlockdiffCommand(args: readonly string[]): BlockdiffCommand
 
 	let baseFile: string | undefined;
 	let engine: BlockdiffEngine = "auto";
+	let verify = false;
+	let allowNoBase = false;
 	let expectedBaseSha256: string | undefined;
 	let json = false;
 	const positional: string[] = [];
@@ -137,6 +146,14 @@ export function parseBlockdiffCommand(args: readonly string[]): BlockdiffCommand
 		}
 		if (!endOfOptions && arg === "--json") {
 			json = true;
+			continue;
+		}
+		if (!endOfOptions && command === "create" && arg === "--verify") {
+			verify = true;
+			continue;
+		}
+		if (!endOfOptions && command === "apply" && arg === "--no-base") {
+			allowNoBase = true;
 			continue;
 		}
 		if (
@@ -192,17 +209,25 @@ export function parseBlockdiffCommand(args: readonly string[]): BlockdiffCommand
 				targetFile: positional[1]!,
 				baseFile,
 				engine,
+				verify,
 				json,
 			};
 		case "apply":
 			if (positional.length !== 2) {
 				return { kind: "error", message: "apply requires <bdiff_input> and <target_file>." };
 			}
+			if (allowNoBase && baseFile !== undefined) {
+				return { kind: "error", message: "Cannot combine --base with --no-base." };
+			}
+			if (allowNoBase && expectedBaseSha256 !== undefined) {
+				return { kind: "error", message: "Cannot combine --no-base with --expected-base-sha256." };
+			}
 			return {
 				kind: "apply",
 				bdiffInput: positional[0]!,
 				targetFile: positional[1]!,
 				baseFile,
+				allowNoBase,
 				expectedBaseSha256,
 				json,
 			};
@@ -264,13 +289,15 @@ export async function runBlockdiffCommand(args: readonly string[], options: Bloc
 					targetFile,
 					...(baseFile === undefined ? {} : { baseFile }),
 					engine: command.engine,
+					...(command.verify ? { verify: true } : {}),
 				});
 				if (command.json) {
 					stdout(`${JSON.stringify({ ...result, bdiffOutput, targetFile, ...(baseFile ? { baseFile } : {}) })}\n`);
 				} else {
 					const fallbackNote = result.fallbackReason ? ` (fallback: ${result.fallbackReason})` : "";
+					const verifyNote = result.bdiffSha256 ? `, sha256=${result.bdiffSha256}` : "";
 					stdout(
-						`Created ${command.bdiffOutput} (${formatBytes(result.bdiffFileBytes)}, ${formatRangeCount(result.rangeCount)}, ${formatBytes(result.diffDataBytes)} diff data, engine=${result.engine}${fallbackNote})\n`,
+						`Created ${command.bdiffOutput} (${formatBytes(result.bdiffFileBytes)}, ${formatRangeCount(result.rangeCount)}, ${formatBytes(result.diffDataBytes)} diff data, engine=${result.engine}${verifyNote}${fallbackNote})\n`,
 					);
 				}
 				return 0;
@@ -283,6 +310,7 @@ export async function runBlockdiffCommand(args: readonly string[], options: Bloc
 					bdiffInput,
 					targetFile,
 					...(baseFile === undefined ? {} : { baseFile }),
+					...(command.allowNoBase ? { allowNoBase: true } : {}),
 					...(command.expectedBaseSha256 === undefined ? {} : { expectedBaseSha256: command.expectedBaseSha256 }),
 				});
 				if (command.json) {

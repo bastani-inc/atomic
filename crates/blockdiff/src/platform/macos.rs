@@ -315,7 +315,12 @@ pub fn apply_diff_macos(options: &ApplyOptions<'_>) -> Result<ApplyResult, Block
 		read_and_validate_header(&mut diff_in, options.bdiff_input)?;
 	let diff_data_bytes = header.total_diff_bytes()?;
 
-	check_no_base_allowed(options.base_file, options.expected_base_sha256, header.base_size)?;
+	check_no_base_allowed(
+		options.base_file,
+		options.expected_base_sha256,
+		header.base_size,
+		options.allow_no_base,
+	)?;
 
 	let mut buf = vec![0u8; 256 * 1024];
 	let mut used_reflink = false;

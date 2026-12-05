@@ -477,8 +477,8 @@ Because `prebuild` executes project code, the project must be trusted or `--appr
 ## Blockdiff commands {#blockdiff}
 
 ```bash
-atomic blockdiff create <bdiff_output> <target_file> [--base <base_file>] [--engine auto|metadata-only|clone-base|content] [--json]
-atomic blockdiff apply <bdiff_input> <target_file> [--base <base_file>] [--expected-base-sha256 <hex>] [--json]
+atomic blockdiff create <bdiff_output> <target_file> [--base <base_file>] [--engine auto|metadata-only|clone-base|content] [--verify] [--json]
+atomic blockdiff apply <bdiff_input> <target_file> [--base <base_file> | --no-base] [--expected-base-sha256 <hex>] [--json]
 atomic blockdiff view <input_file> [offset] [--json]
 atomic blockdiff probe [dir] [--json]
 ```
@@ -535,8 +535,10 @@ atomic blockdiff view vm1.img
 
 ### Safety and exit codes
 
-- `create` and `apply` write to a temporary file in the output directory, sync it to disk, and atomically rename it into place, so an interrupted run never leaves a half-written file behind.
-- `apply` validates the `.bdiff` header, range alignment, bounds, file length, and the actual base file size before writing anything. Omitting `--base` when the `.bdiff` was created against a non-empty base is refused with `[BASE_SIZE_MISMATCH]`.
+- `create` and `apply` write to a temporary file (`O_TMPFILE` + `linkat` on Linux where supported, so a `SIGKILL` leaves no file behind; elsewhere an `O_EXCL` temporary file with automatic dead-process orphan cleanup), sync it to disk, and atomically replace the destination.
+- On the `metadata-only` engine, `create` reflinks extents without reading data blocks; pass `--verify` to read back and SHA-256 hash the generated `.bdiff` so unreadable storage blocks fail immediately.
+- `apply` validates the `.bdiff` header, range alignment, bounds, file length, and the actual base file size before writing anything. Omitting `--base` when `header.base_size > 0` is refused with `[BASE_SIZE_MISMATCH]`.
+- Upstream `blockdiff create <out> <target>` (without `--base`) records `base_size = target_size` instead of `0`, which is indistinguishable in the header from a diff against a same-size base. Atomic writes `base_size = 0` for no-base compact files; to apply an upstream compact file without a base, pass `--no-base` explicitly (use `--no-base` only for self-contained compact files made without a base).
 - Because the `.bdiff` format does not embed a base checksum, without `--expected-base-sha256` `apply` checks only the base file's size (so a different base file of the exact same size would apply without error). Always pass `--expected-base-sha256` whenever the base file is not content-addressed or could have changed.
 - Exit codes: `0` on success, `1` on an I/O, verification, corrupt-input, or unsupported-engine error, and `2` on invalid CLI arguments.
 

@@ -24,12 +24,13 @@ describe("atomic blockdiff CLI", () => {
 	test("parses upstream argument shapes and rejects malformed options", () => {
 		assert.deepEqual(parseBlockdiffCommand([]), { kind: "help" });
 		assert.deepEqual(parseBlockdiffCommand(["--help"]), { kind: "help" });
-		assert.deepEqual(parseBlockdiffCommand(["create", "out.bdiff", "vm.img", "--base", "base.img"]), {
+		assert.deepEqual(parseBlockdiffCommand(["create", "out.bdiff", "vm.img", "--base", "base.img", "--verify"]), {
 			kind: "create",
 			bdiffOutput: "out.bdiff",
 			targetFile: "vm.img",
 			baseFile: "base.img",
 			engine: "auto",
+			verify: true,
 			json: false,
 		});
 		assert.deepEqual(parseBlockdiffCommand(["apply", "in.bdiff", "vm2.img", "--base=base.img", "--json"]), {
@@ -37,9 +38,20 @@ describe("atomic blockdiff CLI", () => {
 			bdiffInput: "in.bdiff",
 			targetFile: "vm2.img",
 			baseFile: "base.img",
+			allowNoBase: false,
 			expectedBaseSha256: undefined,
 			json: true,
 		});
+		assert.deepEqual(parseBlockdiffCommand(["apply", "compact.bdiff", "out.img", "--no-base"]), {
+			kind: "apply",
+			bdiffInput: "compact.bdiff",
+			targetFile: "out.img",
+			baseFile: undefined,
+			allowNoBase: true,
+			expectedBaseSha256: undefined,
+			json: false,
+		});
+		assert.equal(parseBlockdiffCommand(["apply", "a", "b", "--base", "c", "--no-base"]).kind, "error");
 		assert.deepEqual(parseBlockdiffCommand(["view", "in.bdiff", "0x2000"]), {
 			kind: "view",
 			inputFile: "in.bdiff",
@@ -97,15 +109,36 @@ describe("atomic blockdiff CLI", () => {
 		assert.equal(probed.blockSize, 4096);
 		assert.ok(["metadata-only", "clone-base", "content"].includes(probed.recommendedEngine));
 
-		// Create --json
+		// Create --verify --json returns bdiffSha256
 		assert.equal(
-			await run(["create", "snap.bdiff", "target.img", "--base", "base.img", "--engine", "content", "--json"]),
+			await run([
+				"create",
+				"snap.bdiff",
+				"target.img",
+				"--base",
+				"base.img",
+				"--engine",
+				"content",
+				"--verify",
+				"--json",
+			]),
 			0,
 		);
-		const created = JSON.parse(out) as { engine: string; rangeCount: number; diffDataBytes: number };
+		const created = JSON.parse(out) as {
+			engine: string;
+			rangeCount: number;
+			diffDataBytes: number;
+			bdiffSha256?: string;
+		};
 		assert.equal(created.engine, "content");
 		assert.equal(created.rangeCount, 1);
 		assert.equal(created.diffDataBytes, 4096);
+		assert.equal(
+			created.bdiffSha256,
+			createHash("sha256")
+				.update(readFileSync(join(dir, "snap.bdiff")))
+				.digest("hex"),
+		);
 
 		// View (text + JSON)
 		assert.equal(await run(["view", "snap.bdiff", "0x1000"]), 0);
@@ -133,7 +166,22 @@ describe("atomic blockdiff CLI", () => {
 		// Apply without --base when header expects a non-empty base exits 1 with BASE_SIZE_MISMATCH
 		assert.equal(await run(["apply", "snap.bdiff", "missing-base.img"]), 1);
 		assert.ok(err.includes("[BASE_SIZE_MISMATCH]"));
-		assert.ok(err.includes("pass --base"));
+		assert.ok(err.includes("--no-base"));
+
+		// Upstream-style compact .bdiff (base_size == target_size) restores with explicit --no-base
+		const compactBuf = Buffer.alloc(4096 + 4096);
+		compactBuf.write("BDIFFv1\0", 0, "ascii");
+		compactBuf.writeBigUInt64LE(4096n, 8);
+		compactBuf.writeBigUInt64LE(4096n, 16);
+		compactBuf.writeBigUInt64LE(1n, 24);
+		compactBuf.writeBigUInt64LE(0n, 32);
+		compactBuf.writeBigUInt64LE(4096n, 40);
+		compactBuf.fill(0x55, 4096, 8192);
+		writeFileSync(join(dir, "upstream-compact.bdiff"), compactBuf);
+		assert.equal(await run(["apply", "upstream-compact.bdiff", "upstream-out.img"]), 1);
+		assert.ok(err.includes("[BASE_SIZE_MISMATCH]"));
+		assert.equal(await run(["apply", "upstream-compact.bdiff", "upstream-out.img", "--no-base"]), 0);
+		assert.deepEqual(readFileSync(join(dir, "upstream-out.img")), Buffer.alloc(4096, 0x55));
 
 		// Apply with wrong SHA-256 exits 1
 		assert.equal(

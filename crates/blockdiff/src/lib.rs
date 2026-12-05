@@ -39,6 +39,8 @@ pub struct CreateOptions<'a> {
 	pub base_block_hashes: Option<&'a [u8]>,
 	/// Base file size in bytes when `base_block_hashes` is supplied without `base_file`.
 	pub base_size: Option<u64>,
+	/// When true, read back and SHA-256 hash the generated `.bdiff` to confirm media readability.
+	pub verify: bool,
 }
 
 /// Result returned by [`create_diff`].
@@ -54,6 +56,8 @@ pub struct CreateResult {
 	pub shared_extents_found: bool,
 	/// Present when `--engine auto` fell back from a faster engine, explaining why.
 	pub fallback_reason: Option<String>,
+	/// Lowercase hex SHA-256 of the written `.bdiff` when `verify` was true.
+	pub bdiff_sha256: Option<String>,
 }
 
 /// Options for [`apply_diff`].
@@ -64,6 +68,9 @@ pub struct ApplyOptions<'a> {
 	pub base_file: Option<&'a Path>,
 	/// Optional expected lowercase hex SHA-256 of `base_file`, verified before writing output.
 	pub expected_base_sha256: Option<&'a str>,
+	/// Explicitly apply without a base even when `header.base_size > 0` (only for self-contained
+	/// compact `.bdiff` files created with no base, such as upstream `blockdiff create <out> <target>`).
+	pub allow_no_base: bool,
 }
 
 /// Result returned by [`apply_diff`].
@@ -89,6 +96,16 @@ pub struct BlockHashesResult {
 
 /// Creates a `.bdiff` file atomically using the requested (or auto-probed) capture engine.
 pub fn create_diff(options: &CreateOptions<'_>) -> Result<CreateResult, BlockdiffError> {
+	let mut result = create_diff_inner(options)?;
+	if options.verify {
+		// Read back and hash every byte of the output so unreadable blocks on CoW media surface EIO.
+		let digest = sha256_file(options.bdiff_output)?;
+		result.bdiff_sha256 = Some(digest);
+	}
+	Ok(result)
+}
+
+fn create_diff_inner(options: &CreateOptions<'_>) -> Result<CreateResult, BlockdiffError> {
 	match options.engine {
 		EngineRequest::Content => platform::content::create_diff_content(
 			options.bdiff_output,
@@ -505,11 +522,13 @@ mod tests {
 			engine: EngineRequest::Content,
 			base_block_hashes: None,
 			base_size: None,
+			verify: true,
 		})
 		.unwrap();
 		assert_eq!(res.engine, CaptureEngine::Content);
 		assert_eq!(res.target_size, target_data.len() as u64);
 		assert_eq!(res.base_size, base_data.len() as u64);
+		assert_eq!(res.bdiff_sha256, Some(sha256_file(&bdiff).unwrap()));
 
 		// Also create using only block hashes (no base file read!)
 		let hashes = compute_block_hashes(&base).unwrap();
@@ -520,9 +539,11 @@ mod tests {
 			engine: EngineRequest::Content,
 			base_block_hashes: Some(&hashes.block_hashes),
 			base_size: Some(hashes.file_size),
+			verify: false,
 		})
 		.unwrap();
 		assert_eq!(res_h.range_count, res.range_count);
+		assert!(res_h.bdiff_sha256.is_none());
 		assert_eq!(fs::read(&bdiff).unwrap(), fs::read(&bdiff_hashed).unwrap());
 
 		// Pre-populate restored with larger stale data to verify bug B3 fix (truncation + atomic replace).
@@ -536,6 +557,7 @@ mod tests {
 			expected_base_sha256: Some(
 				"0000000000000000000000000000000000000000000000000000000000000000",
 			),
+			allow_no_base: false,
 		});
 		assert_eq!(bad_hash.unwrap_err().code(), "BASE_HASH_MISMATCH");
 		assert_eq!(fs::read(&restored).unwrap().len(), 32_768);
@@ -546,6 +568,7 @@ mod tests {
 			target_file: &restored,
 			base_file: Some(&base),
 			expected_base_sha256: Some(&hashes.file_sha256),
+			allow_no_base: false,
 		})
 		.unwrap();
 		assert_eq!(applied.target_size, target_data.len() as u64);
@@ -559,6 +582,7 @@ mod tests {
 			target_file: &restored,
 			base_file: Some(&wrong_base),
 			expected_base_sha256: None,
+			allow_no_base: false,
 		})
 		.unwrap_err();
 		assert_eq!(err.code(), "BASE_SIZE_MISMATCH");
@@ -569,10 +593,56 @@ mod tests {
 			target_file: &restored,
 			base_file: None,
 			expected_base_sha256: None,
+			allow_no_base: false,
 		})
 		.unwrap_err();
 		assert_eq!(no_base_err.code(), "BASE_SIZE_MISMATCH");
-		assert!(no_base_err.to_string().contains("pass --base"));
+		assert!(no_base_err.to_string().contains("--no-base"));
+
+		// Upstream-style compact .bdiff (writes base_size == target_size with all non-zero blocks)
+		// is refused without --no-base and restored accurately with allow_no_base: true (A6).
+		let upstream_compact = dir.join("upstream-compact.bdiff");
+		let compact_data = vec![b'U'; 8192];
+		let mut compact_hdr = serialize_header(&BDiffHeader::new(
+			8192,
+			8192,
+			vec![DiffRange { logical_offset: 0, length: 8192 }],
+		))
+		.unwrap();
+		compact_hdr.extend_from_slice(&compact_data);
+		fs::write(&upstream_compact, &compact_hdr).unwrap();
+
+		let compact_out = dir.join("compact-restored.bin");
+		assert_eq!(
+			apply_diff(&ApplyOptions {
+				bdiff_input: &upstream_compact,
+				target_file: &compact_out,
+				base_file: None,
+				expected_base_sha256: None,
+				allow_no_base: false,
+			})
+			.unwrap_err()
+			.code(),
+			"BASE_SIZE_MISMATCH"
+		);
+		assert!(!compact_out.exists());
+
+		apply_diff(&ApplyOptions {
+			bdiff_input: &upstream_compact,
+			target_file: &compact_out,
+			base_file: None,
+			expected_base_sha256: None,
+			allow_no_base: true,
+		})
+		.unwrap();
+		assert_eq!(fs::read(&compact_out).unwrap(), compact_data);
+
+		// Dead-PID stale sibling temp files are reaped on next create/apply (A1).
+		let orphan = dir.join(".blockdiff-apply-99999999-0-deadbeef.tmp");
+		fs::write(&orphan, b"stale-orphan").unwrap();
+		assert!(orphan.exists());
+		atomic_file::reap_stale_siblings(&dir);
+		assert!(!orphan.exists());
 
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -590,6 +660,7 @@ mod tests {
 			engine: EngineRequest::Content,
 			base_block_hashes: None,
 			base_size: None,
+			verify: false,
 		})
 		.unwrap();
 
@@ -647,6 +718,7 @@ mod tests {
 			target_file: &target_out,
 			base_file: None,
 			expected_base_sha256: None,
+			allow_no_base: false,
 		})
 		.unwrap_err();
 		assert_eq!(err.code(), "CORRUPT");
@@ -668,6 +740,7 @@ mod tests {
 					target_file: &target_out,
 					base_file: None,
 					expected_base_sha256: None,
+					allow_no_base: false,
 				})
 				.unwrap_err();
 				assert_eq!(err40.code(), "CORRUPT");
@@ -721,18 +794,21 @@ mod tests {
 			engine: EngineRequest::MetadataOnly,
 			base_block_hashes: None,
 			base_size: None,
+			verify: true,
 		})
 		.unwrap();
 		assert_eq!(res.engine, CaptureEngine::MetadataOnly);
 		assert!(res.shared_extents_found);
 		assert_eq!(res.range_count, 1);
 		assert_eq!(res.diff_data_bytes, 4096);
+		assert!(res.bdiff_sha256.is_some());
 
 		let applied = apply_diff(&ApplyOptions {
 			bdiff_input: &bdiff,
 			target_file: &out,
 			base_file: Some(&base),
 			expected_base_sha256: None,
+			allow_no_base: false,
 		})
 		.unwrap();
 		assert!(applied.used_reflink);
@@ -756,6 +832,7 @@ mod tests {
 			engine: EngineRequest::MetadataOnly,
 			base_block_hashes: None,
 			base_size: None,
+			verify: false,
 		})
 		.unwrap();
 		assert_eq!(sres.target_size, 5207);
@@ -764,6 +841,7 @@ mod tests {
 			target_file: &small_out,
 			base_file: Some(&small_base),
 			expected_base_sha256: None,
+			allow_no_base: false,
 		})
 		.unwrap();
 		assert_eq!(fs::read(&small_out).unwrap(), fs::read(&small_target).unwrap());
@@ -798,6 +876,7 @@ mod tests {
 			engine: EngineRequest::MetadataOnly,
 			base_block_hashes: None,
 			base_size: None,
+			verify: false,
 		})
 		.unwrap();
 		assert_eq!(append_res.engine, CaptureEngine::MetadataOnly);
@@ -809,6 +888,7 @@ mod tests {
 			target_file: &append_out,
 			base_file: Some(&append_base),
 			expected_base_sha256: None,
+			allow_no_base: false,
 		})
 		.unwrap();
 		assert_eq!(fs::read(&append_out).unwrap(), fs::read(&append_target).unwrap());
@@ -826,6 +906,7 @@ mod tests {
 				engine: EngineRequest::MetadataOnly,
 				base_block_hashes: None,
 				base_size: None,
+				verify: false,
 			})
 			.unwrap_err();
 			assert_eq!(xdev_err.code(), "UNSUPPORTED");
@@ -837,6 +918,7 @@ mod tests {
 				engine: EngineRequest::Auto,
 				base_block_hashes: None,
 				base_size: None,
+				verify: false,
 			})
 			.unwrap();
 			assert_eq!(auto_res.engine, CaptureEngine::Content);

@@ -619,6 +619,7 @@ pub fn create_diff_metadata(
 		bdiff_file_bytes,
 		shared_extents_found,
 		fallback_reason: None,
+		bdiff_sha256: None,
 	})
 }
 
@@ -635,7 +636,12 @@ pub fn apply_diff_linux(options: &ApplyOptions<'_>) -> Result<ApplyResult, Block
 		read_and_validate_header(&mut diff_in, options.bdiff_input)?;
 	let diff_data_bytes = header.total_diff_bytes()?;
 
-	check_no_base_allowed(options.base_file, options.expected_base_sha256, header.base_size)?;
+	check_no_base_allowed(
+		options.base_file,
+		options.expected_base_sha256,
+		header.base_size,
+		options.allow_no_base,
+	)?;
 
 	let mut temp = TempOutput::create_next_to(options.target_file, "apply")?;
 	let temp_path = temp.path().to_path_buf();

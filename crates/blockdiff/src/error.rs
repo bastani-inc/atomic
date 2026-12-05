@@ -65,7 +65,7 @@ impl fmt::Display for BlockdiffError {
 				if *actual == 0 && *expected > 0 {
 					write!(
 						f,
-						"Base file size mismatch: bdiff expects a {} ({expected} bytes) base file, but no base file was provided (or base is empty); pass --base <file>",
+						"Base file size mismatch: bdiff expects a {} ({expected} bytes) base file, but no base file was provided (or base is empty); pass --base <file> (or --no-base only for self-contained compact diffs)",
 						crate::format::format_size(*expected)
 					)
 				} else {

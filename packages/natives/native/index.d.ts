@@ -300,6 +300,11 @@ export interface BlockdiffApplyOptions {
   baseFile?: string
   /** Optional expected lowercase hex SHA-256 of the base file, checked before apply. */
   expectedBaseSha256?: string
+  /**
+   * Explicitly apply without a base even when `header.baseSize > 0` (only for self-contained
+   * compact `.bdiff` files created with no base, such as upstream `blockdiff create <out> <target>`).
+   */
+  allowNoBase?: boolean
 }
 
 /** Result returned by [`blockdiff_apply`]. */
@@ -354,6 +359,8 @@ export interface BlockdiffCreateOptions {
   baseBlockHashes?: Buffer
   /** Base file size in bytes when `baseBlockHashes` is supplied without `baseFile`. */
   baseSize?: number
+  /** When true, read back and SHA-256 hash the generated `.bdiff` to confirm readability. */
+  verify?: boolean
 }
 
 /** Result returned by [`blockdiff_create`]. */
@@ -367,6 +374,8 @@ export interface BlockdiffCreateResult {
   sharedExtentsFound: boolean
   /** Present when `engine: "auto"` fell back from a faster engine, explaining why. */
   fallbackReason?: string
+  /** Lowercase hex SHA-256 of the written `.bdiff` when `verify` was true. */
+  bdiffSha256?: string
 }
 
 /** Requested blockdiff engine selection mode. */

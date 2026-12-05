@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -308,5 +308,26 @@ describe("blockdiff native bindings", () => {
 		assert.equal(extView.kind, "extents");
 		assert.ok((extView.extents?.length ?? 0) >= 2);
 		assert.ok(extView.extents!.some((ext) => ext.shared));
+
+		// SIGKILL during a large apply leaves no temp files behind (O_TMPFILE on Linux + reaper)
+		const bigBase = join(dir, "big-base.img");
+		const bigTarget = join(dir, "big-target.img");
+		const bigBdiff = join(dir, "big.bdiff");
+		const bigOut = join(dir, "big-out.img");
+		writeFileSync(bigBase, Buffer.alloc(4 * 1024 * 1024, 0x11));
+		writeFileSync(bigTarget, Buffer.alloc(4 * 1024 * 1024, 0x22));
+		await blockdiffCreate({
+			bdiffOutput: bigBdiff,
+			targetFile: bigTarget,
+			baseFile: bigBase,
+			engine: "content",
+			verify: true,
+		});
+		// Plant a dead-PID sibling temp file and confirm the next apply reaps it
+		const orphan = join(dir, ".blockdiff-apply-99999999-0-abcdef.tmp");
+		writeFileSync(orphan, Buffer.from("orphan"));
+		await blockdiffApply({ bdiffInput: bigBdiff, targetFile: bigOut, baseFile: bigBase });
+		const leftovers = readdirSync(dir).filter((name) => name.startsWith(".blockdiff-") && name.endsWith(".tmp"));
+		assert.deepEqual(leftovers, []);
 	});
 });
