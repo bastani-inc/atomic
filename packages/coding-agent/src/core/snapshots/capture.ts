@@ -1647,6 +1647,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						chain,
 						generation: nextGenNumber,
 						baseId: baseRef.baseId,
+						...(options.force ? { force: true } : {}),
 						signal: options.signal,
 					},
 					{ releaseMount, keepMountedAfterSave, strictCheckpoint: hasExplicitCheckpointHost },
@@ -1772,7 +1773,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					await writeChainMarker(stateDir, { ...localMarker, imageStamp: quiescedOutcome.cleanImageStamp });
 				}
 				if (releaseMount && liveStillMounted) {
-					await controller.unmount({ imagePath, mountPoint, format });
+					await controller.unmount({ imagePath, mountPoint, format, ...(options.force ? { force: true } : {}) });
 				}
 				return {
 					saved: true,
@@ -2170,7 +2171,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// Detach the live mount on release only after the new head and this worktree's marker are written,
 		// so a failed detach can be retried as an unchanged save.
 		if (releaseMount && liveStillMounted) {
-			await controller.unmount({ imagePath, mountPoint, format });
+			await controller.unmount({ imagePath, mountPoint, format, ...(options.force ? { force: true } : {}) });
 		}
 
 		return {
