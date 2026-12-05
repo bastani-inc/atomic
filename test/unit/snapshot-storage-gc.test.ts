@@ -897,4 +897,89 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		assert.equal(swept.status, "skipped");
 		assert.ok(await store.head(lockKey), "the other collector's lock must stay");
 	});
+
+	it("deletes nothing when a chain head or its history names anything but its own snapshot's manifest", async () => {
+		const storeRoot = join(tempDir, "store");
+		const store = new LocalSnapshotObjectStore(storeRoot);
+		const putText = async (key: string, text: string) => {
+			const bytes = new TextEncoder().encode(text);
+			await store.deleteMany([key]);
+			await store.putIfAbsent(key, bytes, { sha256: sha256Bytes(bytes), size: bytes.byteLength });
+			return sha256Bytes(bytes);
+		};
+		const data = new TextEncoder().encode("blob-only-a-hostile-head-names");
+		const hash = sha256Bytes(data);
+		const key = dataObjectKey(hash);
+		await store.putIfAbsent(key, data, { sha256: hash, size: data.byteLength });
+		const goodSha = "a".repeat(64);
+		const head = (fields: Record<string, unknown>) =>
+			JSON.stringify({
+				version: 1,
+				generation: 1,
+				writerId: "w",
+				snapshotId: "snap-1",
+				manifestKey: "manifests/snap-1.json",
+				manifestSha256: goodSha,
+				baseFingerprint: "f",
+				updatedAt: "2026-12-05T12:00:00.000Z",
+				...fields,
+			});
+		const manifest = (history: unknown) =>
+			JSON.stringify({ version: 3, chain: "chain-x", snapshotId: "snap-1", generation: 1, blobs: [], history });
+
+		const cases: readonly (readonly [string, string, string?])[] = [
+			["manifestKey outside manifests/", head({ manifestKey: key })],
+			["manifestKey of another snapshot", head({ manifestKey: "manifests/snap-2.json" })],
+			[
+				"snapshotId that escapes its folder",
+				head({ snapshotId: "../snap-1", manifestKey: "manifests/../snap-1.json" }),
+			],
+			["manifestSha256 that is not a hash", head({ manifestSha256: "../x" })],
+			["generation that is not a number", head({ generation: "1" })],
+			["history that is not a list", head({}), manifest("snap-0")],
+			[
+				"history record naming another object",
+				head({}),
+				manifest([{ snapshotId: "snap-0", manifestKey: key, manifestSha256: goodSha }]),
+			],
+		];
+		for (const [label, headText, manifestText] of cases) {
+			await putText("heads/chain-x.json", headText);
+			if (manifestText !== undefined) await putText("manifests/snap-1.json", manifestText);
+			await assert.rejects(
+				() => collectSnapshotStoreGarbage(store, { graceSeconds: 0 }),
+				(err: unknown) => err instanceof SnapshotStoreError && err.code === "corrupt",
+				label,
+			);
+			assert.ok(await store.head(key), label);
+			await store.deleteMany(["heads/chain-x.json", "manifests/snap-1.json"]);
+		}
+	});
+
+	it("never reads or deletes listed objects whose keys are not in the store's layout", async () => {
+		const storeRoot = join(tempDir, "store");
+		const store = new LocalSnapshotObjectStore(storeRoot);
+		const putText = async (key: string, text: string) => {
+			const bytes = new TextEncoder().encode(text);
+			await store.putIfAbsent(key, bytes, { sha256: sha256Bytes(bytes), size: bytes.byteLength });
+		};
+		const misplacedHash = sha256Bytes(new TextEncoder().encode("misplaced"));
+		const strays = [
+			"data/sha256/zz/not-a-hash",
+			`data/sha256/${misplacedHash.startsWith("00") ? "11" : "00"}/${misplacedHash}`,
+			"manifests/notes.txt",
+			"heads/README",
+			"bases/README.md",
+			"locks/gc-notes.txt",
+		];
+		for (const key of strays) await putText(key, "{not-json");
+		const orphan = new TextEncoder().encode("orphan-in-the-layout");
+		const orphanKey = dataObjectKey(sha256Bytes(orphan));
+		await store.putIfAbsent(orphanKey, orphan, { sha256: sha256Bytes(orphan), size: orphan.byteLength });
+
+		const swept = await collectSnapshotStoreGarbage(store, { graceSeconds: 0 });
+		assert.equal(swept.status, "collected");
+		assert.deepEqual(swept.deleted, [orphanKey]);
+		for (const key of strays) assert.ok(await store.head(key), key);
+	});
 });

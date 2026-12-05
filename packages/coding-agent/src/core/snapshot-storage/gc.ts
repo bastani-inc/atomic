@@ -37,6 +37,21 @@ export const DEFAULT_SNAPSHOT_GRACE_SECONDS = 3600;
 export const DEFAULT_PUBLISH_CONCURRENCY = 32;
 const DEFAULT_GC_LOCK_TTL_SECONDS = 900;
 const SHA256_HEX = /^[0-9a-f]{64}$/u;
+/** Listed keys outside these shapes are never read as marks and never deleted. */
+const HEAD_OBJECT_KEY = /^heads\/([A-Za-z0-9._-]+)\.json$/u;
+const MANIFEST_OBJECT_KEY = /^manifests\/[A-Za-z0-9._-]+\.json$/u;
+const BASE_OBJECT_KEY = /^bases\/[A-Za-z0-9._-]+\.json$/u;
+const GC_LOCK_OBJECT_KEY = /^locks\/gc-[A-Za-z0-9._-]+\.json$/u;
+
+/** The manifest key a snapshot id read from storage names, or `undefined` when the id is malformed. */
+function canonicalManifestKey(snapshotId: unknown): string | undefined {
+	if (typeof snapshotId !== "string") return undefined;
+	try {
+		return manifestObjectKey(snapshotId);
+	} catch {
+		return undefined;
+	}
+}
 
 async function runBoundedPool<T>(
 	items: readonly T[],
@@ -617,7 +632,7 @@ export async function collectSnapshotStoreGarbage(
 		// chose (expiresAt - createdAt, a duration on the holder's own clock, so skew cancels out).
 		const storeNowMs = storeNow?.getTime();
 		for (const lockMeta of locks) {
-			if (lockMeta.key === ownLockKey) continue;
+			if (lockMeta.key === ownLockKey || !GC_LOCK_OBJECT_KEY.test(lockMeta.key)) continue;
 			const lockAgeMs = storeNowMs === undefined ? 0 : storeNowMs - lockMeta.lastModified.getTime();
 			let expired = lockAgeMs >= lockTtlSeconds * 1000;
 			if (!expired) {
@@ -687,10 +702,45 @@ export async function collectSnapshotStoreGarbage(
 		const reachableChainManifests = new Set<string>();
 		let headsScanned = 0;
 
-		const chainIdFromHeadKey = (headKey: string): string | undefined => {
-			if (!headKey.startsWith("heads/") || !headKey.endsWith(".json")) return undefined;
-			const id = headKey.slice("heads/".length, -".json".length);
-			return id.length > 0 ? id : undefined;
+		const corruptMark = (key: string, summary: string, cause?: unknown): SnapshotStoreError =>
+			new SnapshotStoreError({
+				code: "corrupt",
+				storageUrl: store.url,
+				key,
+				operation: "collectGarbage",
+				summary,
+				hint: "Aborting garbage collection so blobs reachable from this chain head are preserved.",
+				retryable: false,
+				cause,
+			});
+
+		/** Reads a chain head's manifest key from its snapshot id, failing closed on anything malformed. */
+		const parseHead = (
+			headKey: string,
+			raw: Uint8Array,
+		): { readonly manifestKey: string; readonly generation: number } => {
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(new TextDecoder().decode(raw));
+			} catch (error) {
+				throw corruptMark(headKey, `Chain head "${headKey}" is unreadable during garbage collection`, error);
+			}
+			const head = (typeof parsed === "object" && parsed !== null ? parsed : {}) as {
+				readonly [K in keyof SnapshotChainHead]?: unknown;
+			};
+			const manifestKey = canonicalManifestKey(head.snapshotId);
+			if (
+				manifestKey === undefined ||
+				head.manifestKey !== manifestKey ||
+				typeof head.manifestSha256 !== "string" ||
+				!SHA256_HEX.test(head.manifestSha256) ||
+				typeof head.generation !== "number" ||
+				!Number.isSafeInteger(head.generation) ||
+				head.generation < 1
+			) {
+				throw corruptMark(headKey, `Chain head "${headKey}" does not name a valid snapshot manifest`);
+			}
+			return { manifestKey, generation: head.generation };
 		};
 
 		const readManifestCached = async (
@@ -730,27 +780,39 @@ export async function collectSnapshotStoreGarbage(
 			return entry;
 		};
 
-		const extractV3HistoryManifestKeys = (raw: Uint8Array): string[] => {
+		/** Manifest keys a v3 head manifest's history names, failing closed on any malformed record. */
+		const historyManifestKeys = (manifestKey: string, raw: Uint8Array): string[] => {
+			let parsed: { readonly version?: unknown; readonly history?: unknown };
 			try {
-				const parsed = JSON.parse(new TextDecoder().decode(raw)) as {
-					readonly version?: unknown;
-					readonly history?: unknown;
-				};
-				if (parsed?.version !== 3 || !Array.isArray(parsed.history)) return [];
-				const keys: string[] = [];
-				for (const item of parsed.history) {
-					if (
-						typeof item === "object" &&
-						item !== null &&
-						typeof (item as { readonly manifestKey?: unknown }).manifestKey === "string"
-					) {
-						keys.push((item as { readonly manifestKey: string }).manifestKey);
-					}
-				}
-				return keys;
+				parsed = JSON.parse(new TextDecoder().decode(raw)) as typeof parsed;
 			} catch {
+				// extractManifestDataKeys raises the fail-closed corrupt error when this manifest is marked.
 				return [];
 			}
+			if (parsed?.version !== 3 || parsed.history === undefined) return [];
+			if (!Array.isArray(parsed.history)) {
+				throw corruptMark(manifestKey, `Snapshot manifest "${manifestKey}" has a history that is not a list`);
+			}
+			return parsed.history.map((record: unknown) => {
+				const entry = (typeof record === "object" && record !== null ? record : {}) as {
+					readonly snapshotId?: unknown;
+					readonly manifestKey?: unknown;
+					readonly manifestSha256?: unknown;
+				};
+				const key = canonicalManifestKey(entry.snapshotId);
+				if (
+					key === undefined ||
+					entry.manifestKey !== key ||
+					typeof entry.manifestSha256 !== "string" ||
+					!SHA256_HEX.test(entry.manifestSha256)
+				) {
+					throw corruptMark(
+						manifestKey,
+						`Snapshot manifest "${manifestKey}" has a history record that does not name a valid manifest`,
+					);
+				}
+				return key;
+			});
 		};
 
 		const markManifestsAndHeads = async (
@@ -762,9 +824,9 @@ export async function collectSnapshotStoreGarbage(
 				listAllWithStoreClock(store, "heads/", options.signal),
 				listAllWithStoreClock(store, "bases/", options.signal),
 			]);
-			const manifestMetas = manifestList.objects;
-			const headMetas = headList.objects;
-			const baseMetas = baseList.objects;
+			const manifestMetas = manifestList.objects.filter((meta) => MANIFEST_OBJECT_KEY.test(meta.key));
+			const headMetas = headList.objects.filter((meta) => HEAD_OBJECT_KEY.test(meta.key));
+			const baseMetas = baseList.objects.filter((meta) => BASE_OBJECT_KEY.test(meta.key));
 			const storeNow = latestDate(manifestList.storeNow, headList.storeNow, baseList.storeNow);
 			headsScanned = Math.max(headsScanned, headMetas.length);
 			// Each pass judges supersession only from the heads it lists itself.
@@ -783,40 +845,18 @@ export async function collectSnapshotStoreGarbage(
 			// 1. Walk EVERY live chain head across the entire prefix (including fork chains!)
 			//    and collect EVERY manifest key reachable from head + head.history[].
 			for (const headMeta of headMetas) {
+				options.signal?.throwIfAborted();
 				const rawHead = await store.get(headMeta.key, { signal: options.signal });
 				if (rawHead === undefined) continue;
-				let parsedHead: Partial<SnapshotChainHead>;
-				try {
-					parsedHead = JSON.parse(new TextDecoder().decode(rawHead)) as Partial<SnapshotChainHead>;
-				} catch (error) {
-					throw new SnapshotStoreError({
-						code: "corrupt",
-						storageUrl: store.url,
-						key: headMeta.key,
-						operation: "collectGarbage",
-						summary: `Chain head "${headMeta.key}" is unreadable during garbage collection`,
-						hint: "Aborting garbage collection so blobs reachable from this chain head are preserved.",
-						retryable: false,
-						cause: error,
-					});
-				}
-				const chainId = chainIdFromHeadKey(headMeta.key);
-				if (
-					chainId !== undefined &&
-					typeof parsedHead.generation === "number" &&
-					Number.isSafeInteger(parsedHead.generation)
-				) {
-					liveHeadGenByChain.set(chainId, parsedHead.generation);
-				}
-				if (typeof parsedHead.manifestKey === "string") {
-					reachableChainManifests.add(parsedHead.manifestKey);
-					prunableManifestCandidates.delete(parsedHead.manifestKey);
-					const headManifestEntry = await readManifestCached(parsedHead.manifestKey);
-					if (headManifestEntry !== undefined) {
-						for (const histKey of extractV3HistoryManifestKeys(headManifestEntry.raw)) {
-							reachableChainManifests.add(histKey);
-							prunableManifestCandidates.delete(histKey);
-						}
+				const head = parseHead(headMeta.key, rawHead);
+				liveHeadGenByChain.set(HEAD_OBJECT_KEY.exec(headMeta.key)![1]!, head.generation);
+				reachableChainManifests.add(head.manifestKey);
+				prunableManifestCandidates.delete(head.manifestKey);
+				const headManifestEntry = await readManifestCached(head.manifestKey);
+				if (headManifestEntry !== undefined) {
+					for (const histKey of historyManifestKeys(head.manifestKey, headManifestEntry.raw)) {
+						reachableChainManifests.add(histKey);
+						prunableManifestCandidates.delete(histKey);
 					}
 				}
 			}
@@ -879,7 +919,7 @@ export async function collectSnapshotStoreGarbage(
 		const graceCutoffMs = tList === undefined ? Number.NEGATIVE_INFINITY : tList.getTime() - graceSeconds * 1000;
 		const candidates = new Map<string, SnapshotObjectMeta>();
 		for (const obj of dataObjects) {
-			if (liveKeys.has(obj.key)) continue;
+			if (liveKeys.has(obj.key) || sha256FromDataObjectKey(obj.key) === undefined) continue;
 			// graceSeconds === 0 explicitly disables grace protection (avoids sub-second HTTP Date header truncation).
 			if (graceSeconds === 0 || obj.lastModified.getTime() <= graceCutoffMs) {
 				candidates.set(obj.key, obj);
