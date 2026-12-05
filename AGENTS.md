@@ -142,7 +142,7 @@ Ask for a missing version. Infer release or prerelease from the version and clar
 Other bases must be protected by the required CI checks. Use `scripts/release/publish-release.ts` for the exact PR, head, and tag gates, not the PR badge.
 
 Use `--dry-run` on the release gate commands to verify without changes. Do not merge, push, or tag without an explicit publish request.
-After the pre-cut gates pass, run `bun run scripts/cut-release.ts <version> --base <base> --push --yes` and verify the exact publish run.
+After the pre-cut gates pass, run `bun run scripts/cut-release.ts <version> --base <base> --base-sha <sha> --push --yes` with the synchronized `baseSha`. Verify the exact publish run.
 If a release action fails or its result is unclear, stop and inspect Git and GitHub before resuming. Never bypass a gate, repeat a push
 with an unclear result, reset, force-push, move a tag, or dispatch a duplicate publication. See [release recovery](docs/ci.md#recovering-a-failed-publication).
 
