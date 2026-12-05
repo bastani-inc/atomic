@@ -1326,7 +1326,9 @@ describe("atomic snapshots collect", () => {
 		assert.equal(graceKept.code, 0, graceKept.out.join("\n"));
 		assert.deepEqual(json(graceKept).deleted, []);
 
-		const collected = await cli(ws, ["collect", "--grace", "0", "--no-active-writers", "--storage", ws.storageUrl], { env });
+		const collected = await cli(ws, ["collect", "--grace", "0", "--no-active-writers", "--storage", ws.storageUrl], {
+			env,
+		});
 		assert.deepEqual(collected, {
 			code: 0,
 			out: [
