@@ -4,32 +4,36 @@ sidebarTitle: "Build Custom Providers"
 description: "Register custom model providers, proxies, OAuth login flows, multi-account aliases, and streaming APIs from an Atomic extension."
 ---
 
-Extensions can register custom model providers with `atomic.registerProvider()`, create multi-account aliases with `atomic.registerProviderAlias()`, and remove registrations with `atomic.unregisterProvider()`.
+Use this guide if you write Atomic extensions or embed Atomic through the TypeScript SDK and need dynamic model discovery, proxy overrides in code, custom OAuth sign-in, multi-account aliases, or a custom streaming protocol. Extensions register providers with `atomic.registerProvider()`, create multi-account aliases with `atomic.registerProviderAlias()`, and remove registrations with `atomic.unregisterProvider()`.
 
-If you only need to add chat or compactor models for an API Atomic already supports, configure `~/.atomic/agent/models.json` instead. SDK hosts can register extension providers inline through `extensionFactories` ([SDK extensions](/sdk/reference#extensions)).
+If you only need to add chat or compactor models for an API Atomic already supports without writing TypeScript, configure `~/.atomic/agent/models.json` instead (see [Configure custom models](/models)). SDK hosts can register extension providers inline through `extensionFactories` ([SDK extensions](/sdk/reference#extensions)).
 
 ## Choose the right approach
 
-| What you want | Use this |
+The following table maps common goals to the right guide:
+
+| Goal | Start here |
 | --- | --- |
 | Add a local server, proxy, or custom model on a supported API without writing TypeScript | [Configure custom models](/models) (`models.json`) |
 | Route a built-in provider through a proxy or attach dynamic headers while keeping its models | [Override a built-in provider](/custom-provider/override) |
 | Register static or dynamically discovered models, or add multi-account aliases | [Register a custom provider](/custom-provider/registration) |
-| Add interactive OAuth or SSO login and dynamic catalog refresh | [Add OAuth login to a provider](/custom-provider/oauth) |
+| Add interactive OAuth or SSO sign-in and dynamic catalog refresh | [Add OAuth login to a provider](/custom-provider/oauth) |
 | Connect a non-standard chat streaming protocol | [Implement provider streaming](/custom-provider/streaming) |
 | Control auth, credential-scoped filtering, and persisted catalog state directly | [Native `Provider` registration](/custom-provider/api-reference#native-provider-registration) |
 
 ## Guides and reference
 
+Browse the focused guides and API reference to build each part of your custom provider:
+
 <Columns cols={2}>
   <Card title="Override a built-in provider" href="/custom-provider/override">
-    Change `baseUrl` or headers for a built-in provider while keeping its existing models and login.
+    Change `baseUrl` or headers for a built-in provider while keeping its existing models and sign-in.
   </Card>
   <Card title="Register a custom provider" href="/custom-provider/registration">
     Register static or dynamically discovered models, choose a built-in API, add account aliases, or unregister a provider.
   </Card>
   <Card title="Add OAuth login" href="/custom-provider/oauth">
-    Integrate browser, device-code, or manual-code login with `/login`, handle token refresh, and refresh catalogs.
+    Integrate browser, device-code, or manual-code sign-in with `/login`, handle token refresh, and refresh catalogs.
   </Card>
   <Card title="Implement streaming" href="/custom-provider/streaming">
     Build a custom `streamSimple` handler with stream events, tool calls, stop reasons, and usage cost calculation.
@@ -47,21 +51,21 @@ Register providers inside an `async` extension factory so Atomic waits for regis
 import type { ExtensionAPI } from "@bastani/atomic";
 
 export default async function (atomic: ExtensionAPI) {
-  // Override baseUrl for an existing built-in provider
+  // Override baseUrl for an existing built-in provider.
   await atomic.registerProvider("anthropic", {
     baseUrl: "https://proxy.example.com",
   });
 
-  // Register a new provider with a chat model
-  await atomic.registerProvider("my-provider", {
-    name: "My Provider",
+  // Register a new provider with a chat model.
+  await atomic.registerProvider("acme-llm", {
+    name: "Acme LLM",
     baseUrl: "https://api.example.com/v1",
-    apiKey: "$MY_API_KEY",
+    apiKey: "$ACME_API_KEY",
     api: "openai-completions",
     models: [
       {
-        id: "my-model",
-        name: "My Model",
+        id: "acme-chat-1",
+        name: "Acme Chat 1",
         reasoning: false,
         input: ["text", "image"],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -73,17 +77,21 @@ export default async function (atomic: ExtensionAPI) {
 }
 ```
 
+Replace `https://proxy.example.com` and `https://api.example.com/v1` with your endpoints, and export `ACME_API_KEY` (or save a key with `/login acme-llm`).
+
 ### Registration and merge rules
+
+Provider registration follows these runtime rules:
 
 - **Await registration in the extension factory.** Fetch and register dynamic models inside the `async` factory rather than `session_start` so the provider is available immediately at startup and in `atomic --list-models`.
 - **Two `registerProvider` overloads.** Pass `(id, config)` for config-object registration, or pass a native `Provider` instance from `@bastani/atomic-ai` (`await atomic.registerProvider(provider)`) for full control over authentication, model filtering, and persisted catalogs.
 - **Repeated registrations merge defined fields.** Calling `registerProvider(id, config)` again for the same `id` merges defined fields over the previous registration while leaving `undefined` fields untouched. Setting or replacing `aliasOf` resets the previous registration instead.
 - **Interaction with `models.json` and credentials.** Extension `headers` merge over `models.json` `headers` (extension values win on key collision), and `models.json` `modelOverrides` still apply on top of extension-registered chat and compactor models. See [Credential resolution order](/providers/reference#resolution-order).
-- **Partial override vs. full model replacement.** Passing only `baseUrl` or `headers` for an existing provider preserves its built-in models. Supplying `models` replaces that provider's models across chat, image, classifier, and compactor operations.
+- **Partial override versus full model replacement.** Passing only `baseUrl` or `headers` for an existing provider preserves its built-in models. Supplying `models` replaces that provider's models across chat, image, classifier, and compactor operations.
 
 ### Required model fields
 
-Every entry in `models` requires `id`, `name`, `input`, and `cost`. Additional requirements depend on `type`:
+Every entry in `models` requires `id`, `name`, `input`, and `cost`. The following table lists the additional required and optional fields by model `type`:
 
 | Model type | Required fields | Optional and handler fields |
 | --- | --- | --- |
@@ -134,25 +142,27 @@ await atomic.registerProvider("media-tools", {
 });
 ```
 
+Export `MEDIA_TOOLS_API_KEY` and replace `https://media.example.com/v1` with your service URL.
+
 Model-level `baseUrl` overrides the provider endpoint. Equal model IDs across different operations (chat, image, classifier, compactor) stay distinct, including model-specific headers.
 
 ## Verify your implementation
 
-Test each provider and model pair against these scenarios before shipping:
+Test each provider and model pair against the scenarios in the following table before shipping:
 
 | Scenario | What to verify |
 | --- | --- |
-| Basic streaming | Text chunks stream incrementally and finalize with `stopReason: "stop"` |
-| Token usage reporting | `usage.input`, `usage.output`, `cacheRead`, `cacheWrite`, and `cost` populate accurately |
-| Total token calculation | `usage.totalTokens` matches the sum of billed token buckets and updates cost tiers |
-| Cancellation | Aborting `options.signal` stops the upstream request and emits `stopReason: "aborted"` |
-| Empty and minimal responses | Short replies and empty streams settle cleanly without hanging or misreporting `"stop"` |
-| Context overflow | Context-window limit errors surface as error events so Atomic can compact and retry |
-| Image inputs and limits | Image attachments serialize cleanly and respect `inputLimits` resizing constraints |
-| Unicode surrogate pairs | Multi-byte UTF-8 characters and surrogate pairs survive chunk boundaries intact |
-| Tool calls without results | Incomplete or interrupted tool-call turns serialize without upstream 400 errors |
-| Images in tool results | Image blocks returned inside tool results reach the model cleanly |
-| Cross-provider handoff | Conversations started on another provider continue cleanly when switched to yours |
+| Basic streaming | Text chunks stream incrementally and finalize with `stopReason: "stop"`. |
+| Token usage reporting | `usage.input`, `usage.output`, `cacheRead`, `cacheWrite`, and `cost` populate accurately. |
+| Total token calculation | `usage.totalTokens` matches the sum of billed token buckets and updates cost tiers. |
+| Cancellation | Aborting `options.signal` stops the upstream request and emits `stopReason: "aborted"`. |
+| Empty and minimal responses | Short replies and empty streams settle cleanly without hanging or misreporting `"stop"`. |
+| Context overflow | Context-window limit errors surface as error events so Atomic can compact and retry. |
+| Image inputs and limits | Image attachments serialize cleanly and respect `inputLimits` resizing constraints. |
+| Unicode surrogate pairs | Multi-byte UTF-8 characters and surrogate pairs survive chunk boundaries intact. |
+| Tool calls without results | Incomplete or interrupted tool-call turns serialize without upstream 400 errors. |
+| Images in tool results | Image blocks returned inside tool results reach the model cleanly. |
+| Cross-provider handoff | Conversations started on another provider continue cleanly when switched to yours. |
 
 ## Example extensions
 
