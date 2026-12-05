@@ -25,11 +25,15 @@ from scripts.atomic_cli import (
     Cancelled,
     Owner,
     atomic_command,
+    check_batch_arguments,
     remove_file,
     remove_folder,
     run_main,
 )
 from scripts.utils import parse_skill_md, write_output_in_utf8
+
+# The fewest seconds an evaluation waits for Atomic to list its skills, whatever --timeout says.
+LISTING_TIMEOUT_FLOOR = 60
 
 # A trailing read selector such as :raw, :conflicts, :12, :10-20, :5+3 or :1-5,9-12. Like Atomic, any case of raw
 # and conflicts.
@@ -232,10 +236,11 @@ def list_skills(
                         raise RuntimeError(f"Atomic did not list its skills: {event.get('error')}")
                     paths = []
                     for entry in event["data"]["commands"]:
+                        if entry.get("source") != "skill":
+                            continue
                         name = entry["name"].removeprefix("skill:")
                         path = entry["sourceInfo"]["path"]
-                        listed = entry["source"] == "skill" and "@" not in name and name != skill_name
-                        if listed and path not in paths:
+                        if "@" not in name and name != skill_name and path not in paths:
                             paths.append(path)
                     return paths
             status = atomic.wait_for_exit(polls=5)
@@ -349,7 +354,15 @@ def _run_queries(
     folder = Path(tempfile.mkdtemp(prefix="skill-eval-"))
     try:
         skill_file = write_candidate_skill(folder, skill_name, description)
-        skills = list_skills(skill_name, str(project_root), folder, cancellation, command)
+        # A stalled Atomic must not hold the evaluation forever; a slow start, as on a busy Windows machine, may.
+        listing_seconds = max(timeout, LISTING_TIMEOUT_FLOOR)
+        listing_deadline_ns = time.monotonic_ns() + listing_seconds * 1_000_000_000
+        try:
+            skills = list_skills(skill_name, str(project_root), folder, cancellation, command, listing_deadline_ns)
+        except TimeoutError:
+            raise TimeoutError(f"Atomic did not list its skills within {listing_seconds}s") from None
+        # Checked once here: a command line Atomic cannot be given would otherwise fail every query alike.
+        check_batch_arguments(command, query_arguments(skill_file, model, skills))
         executor = ThreadPoolExecutor(max_workers=num_workers)
         try:
             future_to_info = {}

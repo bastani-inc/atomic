@@ -215,14 +215,15 @@ describe.skipIf(python === undefined)("skill-creator scripts run Atomic", () => 
 		const evalSet = box.writeEvalSet([{ query: "make the report", should_trigger: true }]);
 		const result = runScript(
 			box,
-			["scripts.run_eval", "--eval-set", evalSet, "--skill-path", box.skill, "--runs-per-query", "1"],
+			["scripts.run_eval", "--eval-set", evalSet, "--skill-path", box.skill, "--runs-per-query", "2"],
 			{ FAKE_ATOMIC_SKILLS: JSON.stringify(listed) },
 		);
 		assert.equal(result.exitCode, 0, result.stderr.toString());
-		assert.deepEqual(triggersByQuery(result.stdout), { "make the report": 1 });
+		assert.deepEqual(triggersByQuery(result.stdout), { "make the report": 2 });
 
 		const listings = readdirSync(box.log).filter((name) => name.endsWith(".rpc"));
-		assert.equal(listings.length, 1, "one listing for the evaluation");
+		assert.equal(box.records().length, 2, "two query runs");
+		assert.equal(listings.length, 1, "one listing for the whole evaluation");
 		const listing = JSON.parse(readFileSync(join(box.log, listings[0] ?? ""), "utf8")) as {
 			args: string[];
 			cwd: string;
@@ -239,13 +240,36 @@ describe.skipIf(python === undefined)("skill-creator scripts run Atomic", () => 
 		assert.equal(realpathSync(listing.cwd), realpathSync(box.project), "listed where the queries run");
 		assert.deepEqual(listing.requests, [{ type: "get_commands" }]);
 
-		const [record] = box.records();
-		assert.ok(record);
-		const skills = record.args.flatMap((arg, index) => (record.args[index - 1] === "--skill" ? [arg] : []));
-		assert.ok(record.args.includes("--no-skills"));
-		assert.deepEqual(skills, [listed.other, listed.tdd, skills.at(-1)]);
-		assert.match(basename(skills.at(-1) ?? ""), /^sample-skill-[0-9a-f]{8}$/u, "the candidate");
+		for (const record of box.records()) {
+			const skills = record.args.flatMap((arg, index) => (record.args[index - 1] === "--skill" ? [arg] : []));
+			assert.ok(record.args.includes("--no-skills"));
+			assert.deepEqual(skills, [listed.other, listed.tdd, skills.at(-1)]);
+			assert.match(basename(skills.at(-1) ?? ""), /^sample-skill-[0-9a-f]{8}$/u, "the candidate");
+		}
 	});
+
+	test.skipIf(process.platform !== "win32")(
+		"stop before any query when a batch-file Atomic cannot take the listed skills on one command line (#7095)",
+		() => {
+			const box = sandbox();
+			// Far past cmd.exe's 8191 characters: 40 skills whose paths are over 200 characters long.
+			const listed = Object.fromEntries(
+				Array.from({ length: 40 }, (_, index) => [
+					`s${index}`,
+					join(box.dir, "x".repeat(200), `s${index}`, "SKILL.md"),
+				]),
+			);
+			const evalSet = box.writeEvalSet([{ query: "make the report", should_trigger: true }]);
+			const result = runScript(
+				box,
+				["scripts.run_eval", "--eval-set", evalSet, "--skill-path", box.skill, "--runs-per-query", "1"],
+				{ FAKE_ATOMIC_SKILLS: JSON.stringify(listed) },
+			);
+			assert.notEqual(result.exitCode, 0, result.stdout.toString());
+			assert.match(result.stderr.toString(), /cmd\.exe cuts command lines longer than 8191 characters/u);
+			assert.deepEqual(box.records(), [], "no query started");
+		},
+	);
 
 	test("report a failed Atomic run with its exit status and error output (#5625)", () => {
 		const box = sandbox();
