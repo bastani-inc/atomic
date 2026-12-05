@@ -42,7 +42,8 @@ git diff | atomic -p "Write a concise commit message for these changes"
 atomic -p "Inspect src/auth.ts" "List any edge cases you found"
 
 # Read-only analysis with structured JSON event output
-atomic --mode json --tools read,search,find -p "Audit src/ for hardcoded secrets"
+atomic --mode json --tools read,search,find \
+  -p "Audit src/ for hardcoded secrets"
 ```
 
 ### How print mode behaves
@@ -54,7 +55,7 @@ Print mode follows these rules:
 - **Multiple prompts:** Passing multiple positional prompts runs them sequentially in the same session. Plain-text print mode prints only the final prompt's answer to stdout; `--mode json` emits events for every turn.
 - **No interactive prompts or trust dialogs:** Print mode and `--mode json` disable `ask_user_question` and never prompt for project trust. If an untrusted repository contains `.atomic/` files or project instructions, Atomic warns on stderr and skips them unless you pass `--approve` (`-a`) or set global `defaultProjectTrust` to `"always"`. See [Project trust](/security#project-trust).
 - **Truncated answers exit non-zero:** If a reply hits the model's output token limit, print mode keeps the partial text on stdout, writes a truncation warning to stderr, and exits `1`. Always check the exit code before treating redirected output as complete.
-- **Extension slash commands:** You can run extension slash commands in print mode (for example `atomic --session SESSION_ID -p "/curator off"`). If the command triggers a turn, print mode waits for the reply and prints it before exiting.
+- **Extension slash commands:** You can run extension slash commands in print mode (for example `atomic --session <id> -p "/curator off"`). If the command triggers a turn, print mode waits for the reply and prints it before exiting.
 - **Structured outputs:** For typed classification or guaranteed JSON outputs in scripts and SDK hosts, see [Structured decisions](/sdk/structured-decisions).
 
 ### Check exit codes and signals
@@ -101,7 +102,7 @@ Start with [RPC](/rpc) and the [RPC protocol](/rpc/protocol).
 Check these common fixes if a script or CI job fails:
 
 - **Command warns about untrusted project and skips `AGENTS.md` or `.atomic/settings.json`:** Pass `--approve` (`-a`) for that run, or save a trust decision once with `/trust` in an interactive session.
-- **Script exits with code `75`:** Another live Atomic process already holds that `--session`. Close the other session, use a new session, or fork it with `--fork SESSION_ID`.
+- **Script exits with code `75`:** Another live Atomic process already holds that `--session`. Close the other session, use a new session, or fork it with `--fork <id|prefix>`.
 - **Script hangs waiting for stdin with no prompt argument:** Close stdin explicitly (`< /dev/null`) or pass a prompt argument. With a prompt argument, Atomic waits at most `ATOMIC_STDIN_TIMEOUT_MS` (default `2000` ms) for piped bytes before starting.
 - **Redirected output looks cut off:** Check the exit code (`$?`). Exit code `1` with a stderr warning means the reply hit the model's output limit.
 

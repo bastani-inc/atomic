@@ -45,7 +45,8 @@ Type any request to start working, run `/login` to connect another provider, or 
     Send a bounded prompt about a repository you know:
 
     ```text
-    List the top-level directories in this repository and say what each one holds.
+    List the top-level directories in this repository
+    and explain what each one holds.
     ```
 
     Atomic streams its answer and calls tools such as `read`, `find`, or `bash` inline, then summarizes your checkout's directories.
@@ -70,7 +71,8 @@ After your first session succeeds, use subagents, skills, and built-in tools as 
 Ask Atomic to split independent work across background [subagents](/subagents):
 
 ```text
-Ask one subagent to trace the retry logic and another to find its tests. Compare their findings and show me any gaps.
+Ask one subagent to trace the retry logic and another to find its tests.
+Compare their findings and show me any gaps.
 ```
 
 After delegating, monitor or return to saved work with these commands:
@@ -80,7 +82,7 @@ After delegating, monitor or return to saved work with these commands:
 
 ### Top skills to invoke directly {#top-skills-to-invoke-directly}
 
-Skills are reusable procedures that you run with `/skill:SKILL_NAME`. The following bundled skills cover common engineering tasks:
+Skills are reusable procedures that you run with `/skill:<name>`. The following bundled skills cover common engineering tasks:
 
 | Skill | When to use | Example |
 | --- | --- | --- |

@@ -6,7 +6,7 @@ description: "Atomic's default compaction form: clear the active context window 
 
 This guide explains how **memory compaction**—Atomic's default compaction form—works, how to pin critical rules with `<keepContext>` tags, and how restricted agents recover history without `read` or `search`.
 
-Memory compaction is active whenever `compactionModel` is unset, `""`, or `"auto"`. It needs no setup, sends no extra model call, and requires no tuning parameters. Instead of asking a model to write a lossy summary, Atomic clears the active context window and gives the agent a `Context cleared` pointer to this session's verbatim history (`history://sessions/SESSION_ID`). On the next turn, the agent searches and reads exact earlier entries on demand.
+Memory compaction is active whenever `compactionModel` is unset, `""`, or `"auto"`. It needs no setup, sends no extra model call, and requires no tuning parameters. Instead of asking a model to write a lossy summary, Atomic clears the active context window and gives the agent a `Context cleared` pointer to this session's verbatim history (`history://sessions/<id>`). On the next turn, the agent searches and reads exact earlier entries on demand.
 
 ## How memory compaction works
 
@@ -17,12 +17,12 @@ Memory compaction is active whenever `compactionModel` is unset, `""`, or `"auto
   <Step title="Give the agent an exact history pointer">
     After the boundary, the model sees only the system prompt and one `Context cleared` message naming:
     - how many tokens the earlier conversation held;
-    - the exact `history://sessions/SESSION_ID` URL for this session;
+    - the exact `history://sessions/<id>` URL for this session;
     - which saved entry numbers hold the earlier conversation, the boundary's entry position, and the total entry count;
     - any `/compact` focus instructions you passed.
   </Step>
   <Step title="Recover exact details on demand">
-    On its next turn, the agent searches that exact session URL first (a plain `history://sessions` search skips the current session), then reads narrow ranges of about 200 entries with `read history://sessions/SESSION_ID:N-M`. It follows continuation URLs when a read stops early and opens full saved tool outputs (`tool-output://` or `artifact://`) when it needs untruncated logs.
+    On its next turn, the agent searches that exact session URL first (a plain `history://sessions` search skips the current session), then reads narrow ranges of about 200 entries with `read history://sessions/<id>:N-M`. It follows continuation URLs when a read stops early and opens full saved tool outputs (`tool-output://` or `artifact://`) when it needs untruncated logs.
   </Step>
 </Steps>
 

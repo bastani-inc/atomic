@@ -155,17 +155,18 @@ Every compactor failure falls back automatically to **Automatic** ([memory compa
 
 ```text
 Compaction starts
-  ├─ Cancelled by user or extension                                    -> Cancelled (context unchanged)
-  ├─ Extension supplies replacement text                               -> Context compacted (extension)
-  ├─ Compaction model is "" / "auto"                                   -> Memory compaction (Context cleared)
-  ├─ Compaction model is unknown / chat / classifier                   -> Automatic fallback (Context cleared)
-  └─ Compaction model is a registered compactor
-       ├─ success (within maxTokens, if you set one)                   -> Context compacted (compactor)
-       └─ missing auth / HTTP or network error / timeout / Esc /
-          malformed or empty output / longer than a maxTokens you set  -> Automatic fallback (Context cleared)
+  ├─ Cancelled by user or extension        -> Cancelled (context unchanged)
+  ├─ Extension supplies replacement text   -> Context compacted (extension)
+  ├─ Compaction model is "" or "auto"      -> Memory compaction (cleared)
+  ├─ Unknown, chat, or classifier model    -> Automatic fallback (cleared)
+  └─ Registered compactor model
+       ├─ Success (within maxTokens)       -> Context compacted (compactor)
+       └─ Missing auth, HTTP/network error,
+          timeout, Esc, empty/malformed
+          output, or exceeds maxTokens     -> Automatic fallback (cleared)
 ```
 
-Atomic prints a one-line notice (`Compaction model not used (REASON); context cleared instead`) without exposing your API key or sensitive headers. Pressing `Esc` while a compactor request is running also falls back to memory compaction with reason `request aborted`. Taking over with `/compact`, closing the session, or an extension cancelling compaction stops compaction completely.
+Atomic prints a one-line notice (`Compaction model not used (<reason>); context cleared instead`) without exposing your API key or sensitive headers. Pressing `Esc` while a compactor request is running also falls back to memory compaction with reason `request aborted`. Taking over with `/compact`, closing the session, or an extension cancelling compaction stops compaction completely.
 
 ## Troubleshoot network and DNS errors
 

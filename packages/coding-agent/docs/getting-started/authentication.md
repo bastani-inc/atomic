@@ -17,18 +17,20 @@ Pick the authentication method that fits your setup:
 | Goal | Command or action |
 | --- | --- |
 | Sign in with a subscription or account inside Atomic | Run `/login` in interactive mode |
-| Sign in from a terminal, SSH session, or setup script | Run `atomic auth login PROVIDER_ID` |
+| Sign in from a terminal, SSH session, or setup script | Run `atomic auth login <provider>` |
 | Use an API key for the current shell only | Export the provider's environment variable (for example `ANTHROPIC_API_KEY`) |
-| Save an API key for all future sessions | Run `/login` and choose **Use an API key**, or run `atomic auth login PROVIDER_ID --api-key` |
+| Save an API key for all future sessions | Run `/login` and choose **Use an API key**, or run `atomic auth login <provider> --api-key` |
 | Connect Bedrock, Vertex AI, Azure, or local `llama.cpp` | See [Model providers](/providers) or [Local models with llama.cpp](/llama-cpp) |
 
 <Tabs>
   <Tab title="Interactive /login">
-    Start Atomic and run `/login`:
+    Start Atomic:
 
     ```bash
     atomic
     ```
+
+    Then, at the Atomic prompt, run:
 
     ```text
     /login
@@ -115,17 +117,17 @@ Confirm that Atomic detects your credentials and can reach the provider:
 The interactive authentication commands follow these rules:
 
 - **Bare `/login`:** Opens **Select authentication method:** with **Use a subscription** and **Use an API key**.
-- **Provider `/login PROVIDER_ID`:** Jumps straight to sign-in when the provider supports only one method, opens the method chooser when both OAuth and API key exist, or pre-fills the provider search filter otherwise. For OAuth providers that aren't subscription plans (such as OpenRouter), the chooser labels the OAuth option **Use an account** instead of **Use a subscription**, and provider lists label it **account**.
+- **Provider `/login <provider>`:** Jumps straight to sign-in when the provider supports only one method, opens the method chooser when both OAuth and API key exist, or pre-fills the provider search filter otherwise. For OAuth providers that aren't subscription plans (such as OpenRouter), the chooser labels the OAuth option **Use an account** instead of **Use a subscription**, and provider lists label it **account**.
 - **Status indicators:** Provider status shows whether credentials exist (`auth.json`, an environment variable, `--api-key`, or `models.json`); it doesn't test live connectivity.
 - **Cancel safely:** Press `Esc` or `Ctrl+C` to cancel a sign-in and return to the previous menu without changing saved credentials.
-- **Sign out:** Run `/logout [PROVIDER_ID]` (or `atomic auth logout PROVIDER_ID`) to remove credentials stored in `~/.atomic/agent/auth.json` (and legacy `~/.pi/agent/auth.json`). Signing out never clears environment variables, `--api-key` flags, or `models.json` entries.
+- **Sign out:** Run `/logout [<provider>]` (or `atomic auth logout <provider>`) to remove credentials stored in `~/.atomic/agent/auth.json` (and legacy `~/.pi/agent/auth.json`). Signing out never clears environment variables, `--api-key` flags, or `models.json` entries.
 
 ## Troubleshoot authentication
 
 Check these common causes if sign-in fails or models don't appear:
 
-- **`/model` shows no models:** Confirm you finished `/login` or exported the provider's environment variable in the same shell. Run `atomic auth check --provider PROVIDER_ID` to see whether Atomic detects the credential and why it isn't ready.
-- **Browser callback fails over SSH or remote host:** Pass `--no-browser` to `atomic auth login PROVIDER_ID`, or paste the browser's final redirect URL into the `/login` prompt.
+- **`/model` shows no models:** Confirm you finished `/login` or exported the provider's environment variable in the same shell. Run `atomic auth check --provider <provider>` to see whether Atomic detects the credential and why it isn't ready.
+- **Browser callback fails over SSH or remote host:** Pass `--no-browser` to `atomic auth login <provider>`, or paste the browser's final redirect URL into the `/login` prompt.
 - **Provider still appears signed in after `/logout`:** Check your shell environment variables (`env | grep _API_KEY`) and `~/.atomic/agent/models.json`. `/logout` removes only saved entries in `auth.json`.
 
 ## Next steps

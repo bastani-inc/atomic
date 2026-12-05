@@ -21,12 +21,16 @@ Open a terminal and run the command for your operating system. If you use WSL, r
 <Tabs>
   <Tab title="macOS, Linux, WSL">
     ```bash
-    curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh
+    curl -fsSL \
+      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh \
+      | sh
     ```
   </Tab>
   <Tab title="Windows PowerShell">
     ```powershell
-    irm https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 | iex
+    irm `
+      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 `
+      | iex
     ```
   </Tab>
 </Tabs>
@@ -48,7 +52,7 @@ Customize the native installer with CLI flags or environment variables:
 
 | Option or variable | Behavior |
 | --- | --- |
-| `ATOMIC_VERSION`, `--ref TAG`, `-r TAG`, `--ref=TAG` (Unix), `-Ref TAG` (Windows) | Pin an exact release tag (`MAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH-alpha.REVISION`). CLI flags override `ATOMIC_VERSION`; if GitHub returns a different tag, the installer aborts before downloading. |
+| `ATOMIC_VERSION`, `--ref <tag>`, `-r <tag>`, `--ref=<tag>` (Unix), `-Ref <tag>` (Windows) | Pin an exact release tag (`<major>.<minor>.<patch>` or `<major>.<minor>.<patch>-alpha.<revision>`). CLI flags override `ATOMIC_VERSION`; if GitHub returns a different tag, the installer aborts before downloading. |
 | `ATOMIC_INSTALL_DIR` | Override the install root (default `~/.local/share/atomic` on macOS/Linux, `%LOCALAPPDATA%\atomic` on Windows). Relative paths resolve from the starting directory and cannot equal or sit inside the launcher path. |
 | `ATOMIC_BIN_DIR` | Override the launcher directory. Defaults to `~/.local/bin` on macOS/Linux (unchanged if `ATOMIC_INSTALL_DIR` changes) and `ATOMIC_INSTALL_DIR\bin` on Windows. Cannot sit inside `current` or `versions`. Paths containing `:` (Unix) or `;` (Windows) cannot be added as a single `PATH` entry, so the installer prints direct-run instructions instead. |
 | `ATOMIC_FORCE_INSTALL=1`, `--force` (Unix), `-Force` (Windows) | Reinstall even when the target version is already installed and healthy. Only exact `"1"` enables `ATOMIC_FORCE_INSTALL` (`true` and `yes` do not). |
@@ -58,29 +62,50 @@ Customize the native installer with CLI flags or environment variables:
 
 To pin an exact release version, run:
 
-```bash
-# macOS, Linux, WSL
-curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh -s -- --ref 0.10.14
-```
-
-```powershell
-# Windows PowerShell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1))) -Ref 0.10.14
-```
+<Tabs>
+  <Tab title="macOS, Linux, WSL">
+    ```bash
+    curl -fsSL \
+      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh \
+      | sh -s -- --ref 0.10.14
+    ```
+  </Tab>
+  <Tab title="Windows PowerShell">
+    ```powershell
+    & ([scriptblock]::Create((irm `
+      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1
+    ))) -Ref 0.10.14
+    ```
+  </Tab>
+</Tabs>
 
 To force a reinstall, run:
 
-```bash
-# macOS, Linux, WSL
-curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh -s -- --force
-curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | ATOMIC_FORCE_INSTALL=1 sh
-```
+<Tabs>
+  <Tab title="macOS, Linux, WSL">
+    ```bash
+    curl -fsSL \
+      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh \
+      | sh -s -- --force
 
-```powershell
-# Windows PowerShell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1))) -Force
-$env:ATOMIC_FORCE_INSTALL = "1"; irm https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 | iex
-```
+    curl -fsSL \
+      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh \
+      | ATOMIC_FORCE_INSTALL=1 sh
+    ```
+  </Tab>
+  <Tab title="Windows PowerShell">
+    ```powershell
+    & ([scriptblock]::Create((irm `
+      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1
+    ))) -Force
+
+    $env:ATOMIC_FORCE_INSTALL = "1"
+    irm `
+      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 `
+      | iex
+    ```
+  </Tab>
+</Tabs>
 
 **Reruns and safe switches:** If the target version is already installed and healthy, the installer skips downloading, prints the install path and `PATH` guidance, and exits `0`. Pinned reruns make no network request; unpinned reruns check for the latest tag. If any required file is missing or damaged, the installer runs a repair install while keeping the previous version usable until the final switch.
 
@@ -117,7 +142,7 @@ The following commands handle common update tasks:
 | --- | --- |
 | Update Atomic and all installed packages | `atomic update --all` |
 | Include prereleases (previews of upcoming stable releases) | `atomic update --prerelease` |
-| Install a specific release | `atomic update --version VERSION` (use a [published version](https://github.com/bastani-inc/atomic/releases) that has an archive for your platform, without a `v` prefix, for example `0.10.19-alpha.1`) |
+| Install a specific release | `atomic update --version <release>` (use a [published version](https://github.com/bastani-inc/atomic/releases) that has an archive for your platform, without a `v` prefix, for example `0.10.19-alpha.1`) |
 
 Running `atomic update` without `--version` never downgrades a prerelease to an older stable release. To switch back, pass `--version` explicitly (for example `atomic update --version 0.10.18`). The oldest supported archive is `0.8.30-alpha.1`, or `0.9.11-alpha.11` on Alpine and other musl-based Linux distributions.
 
@@ -136,12 +161,16 @@ Installing with npm, pnpm, or Bun is not recommended. If you installed Atomic th
     <Tabs>
       <Tab title="macOS, Linux, WSL">
         ```bash
-        curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh
+        curl -fsSL \
+          https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh \
+          | sh
         ```
       </Tab>
       <Tab title="Windows PowerShell">
         ```powershell
-        irm https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 | iex
+        (irm `
+          https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1
+        ) | iex
         ```
       </Tab>
     </Tabs>
@@ -202,7 +231,7 @@ Keep these package-manager requirements in mind:
 
 - To update a global package-manager install, rerun the same command with `@latest` appended to `@bastani/atomic`.
 - npm lifecycle scripts aren't required; you can pass `--ignore-scripts`.
-- Keep optional dependencies enabled so your package manager installs the native package for your platform (`@bastani/atomic-natives-PLATFORM`, for example `@bastani/atomic-natives-linux-x64-gnu`).
+- Keep optional dependencies enabled so your package manager installs the native package for your platform (`@bastani/atomic-natives-<platform>`, for example `@bastani/atomic-natives-linux-x64-gnu`).
 
 ### Node.js version {#nodejs-version}
 

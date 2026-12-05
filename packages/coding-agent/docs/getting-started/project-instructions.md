@@ -61,7 +61,7 @@ Atomic loads files top-down—starting with your global config directory (`~/.at
 - **Root-to-cwd traversal:** Atomic walks from your current working directory up to the filesystem root (`/` or the Windows drive root); it doesn't stop at the Git repository root or `$HOME`.
 - **File matching:** Leading UTF-8 byte order marks (BOMs) are stripped automatically. Uppercase `AGENTS.override.MD` is not recognized.
 - **Global directories:** When `ATOMIC_CODING_AGENT_DIR` is unset, Atomic checks both `~/.pi/agent/` and `~/.atomic/agent/` and loads both when they resolve to different directories (`~/.pi/agent/` first, then `~/.atomic/agent/`). When `ATOMIC_CODING_AGENT_DIR` is set, Atomic checks only that directory.
-- **Nested linked Git worktrees:** When your working directory is inside a linked Git worktree nested under a repository (for example `REPO/.worktrees/feature`) and the worktree root has an instruction file, Atomic skips the matching file from the main repository root (or any file in the main repository root when the worktree uses `AGENTS.override.md`) so instructions aren't loaded twice.
+- **Nested linked Git worktrees:** When your working directory is inside a linked Git worktree nested under a repository (for example `<repo>/.worktrees/feature`) and the worktree root has an instruction file, Atomic skips the matching file from the main repository root (or any file in the main repository root when the worktree uses `AGENTS.override.md`) so instructions aren't loaded twice.
 - **Disable for one run:** Pass `--no-context-files` (`-nc`) to skip all instruction files for a single run.
 
 </Accordion>
@@ -81,8 +81,8 @@ Atomic loads only the **first existing file** in this order:
 
 CLI flags interact with system prompt files as follows:
 
-- `--system-prompt TEXT_OR_PATH` overrides `SYSTEM.md`.
-- `--append-system-prompt TEXT_OR_PATH` replaces any discovered `APPEND_SYSTEM.md` (and can be repeated).
+- `--system-prompt <text>` overrides `SYSTEM.md`.
+- `--append-system-prompt <text>` replaces any discovered `APPEND_SYSTEM.md` (and can be repeated).
 - Instruction files (`AGENTS.md` and `CLAUDE.md`) and skills still append when `SYSTEM.md` or `--system-prompt` replaces the base prompt.
 
 ## Troubleshoot missing project instructions

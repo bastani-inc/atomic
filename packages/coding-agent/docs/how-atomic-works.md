@@ -58,14 +58,14 @@ Atomic places stable instructions first and changing metadata last so providers 
 1. **Base prompt, tools, and guidelines:** Atomic's default instructions (or your replacement from `SYSTEM.md` or `--system-prompt`), summaries of active tools, coding guidelines, and any `APPEND_SYSTEM.md` or `--append-system-prompt` text.
 2. **Built-in documentation pointers:** Locations of Atomic's local guides so the agent can check Atomic features accurately when asked.
 3. **Project instructions:** Discovered `AGENTS.override.md`, `AGENTS.md`, or `CLAUDE.md` files loaded from your global config down through ancestor directories to your working directory. See [Add project instructions](/getting-started/project-instructions).
-4. **Skill catalog:** Short descriptions of available skills. Full `SKILL.md` instructions load on demand only when you run `/skill:SKILL_NAME` or the agent reads the skill.
+4. **Skill catalog:** Short descriptions of available skills. Full `SKILL.md` instructions load on demand only when you run `/skill:<name>` or the agent reads the skill.
 5. **Session metadata:** The active model and thinking level, current working directory, session folder, and current date.
 
 ### Conversation history and input expansion
 
 On each turn, Atomic builds the message history from your active branch:
 
-- **Input expansion:** Prompt templates (`/template`) and skill commands (`/skill:SKILL_NAME`) expand before reaching the model. `@file` references, pasted images, and `!` shell command outputs enter the conversation, while `!!` shell commands run locally without entering model context.
+- **Input expansion:** Prompt templates (`/template`) and skill commands (`/skill:<name>`) expand before reaching the model. `@file` references, pasted images, and `!` shell command outputs enter the conversation, while `!!` shell commands run locally without entering model context.
 - **Clean active history:** Atomic replays entries from the most recent compaction boundary forward and omits failed attempts that Atomic already recovered from (while keeping them in raw history for inspection).
 - **Extension hooks:** Extensions can inspect or adjust input and context before a request leaves Atomic.
 
@@ -96,7 +96,7 @@ Interactive chat, shell scripts, and embedded apps all share the same turn loop,
 | Interface | How to start it | Best for |
 | --- | --- | --- |
 | Interactive terminal UI (TUI) | `atomic` | Everyday coding, live tool inspection, `/tasks`, `/tree`, and subagents. |
-| Print mode | `atomic -p "PROMPT"` or piped stdin | One-shot scripts, CI checks, and shell pipelines. |
+| Print mode | `atomic -p "<prompt>"` or piped stdin | One-shot scripts, CI checks, and shell pipelines. |
 | JSON event stream | `atomic --mode json` | Reading structured turn, message, and tool events from stdout. |
 | Remote procedure call (RPC) mode | `atomic --mode rpc` | Driving a separate Atomic process over stdin and stdout JSON commands. |
 | TypeScript SDK | `createAgentSession()` | Embedding Atomic directly inside a Node.js or TypeScript application. |
