@@ -78,7 +78,7 @@ interface Observed {
 	text(): string;
 }
 
-describe("provider error text never shows the request's credentials (#PRNUM)", () => {
+describe("provider error text never shows the request's credentials (#7062)", () => {
 	let tempDir: string;
 	let session: AgentSession | undefined;
 

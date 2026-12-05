@@ -54,7 +54,7 @@ function recordObservations(agent: Agent): string[] {
 	return seen;
 }
 
-describe("Agent redactErrorText", () => {
+describe("Agent redactErrorText (#7062)", () => {
 	it("redacts a failed reply's error text before agent state or any listener sees it", async () => {
 		const streamFn: StreamFn = () => {
 			const stream = createAssistantMessageEventStream();
