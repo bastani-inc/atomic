@@ -687,4 +687,69 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 			await store.deleteMany(["bases/base-hostile.json"]);
 		}
 	});
+
+	it("keeps a superseded manifest and its blob when its chain head disappears between the two mark passes", async () => {
+		const storeRoot = join(tempDir, "store");
+		const store = new LocalSnapshotObjectStore(storeRoot);
+		const publishGeneration = async (generation: number, payload: string) => {
+			const data = new TextEncoder().encode(payload);
+			const hash = sha256Bytes(data);
+			const snapshotId = `snap-lost-head-${generation}`;
+			await publishSnapshot(store, {
+				snapshotId,
+				blobs: [{ sha256: hash, size: data.byteLength, source: data }],
+				manifestBytes: new TextEncoder().encode(
+					JSON.stringify({
+						version: 3,
+						chain: "chain-lost",
+						snapshotId,
+						generation,
+						blobs: [dataObjectKey(hash)],
+					}),
+				),
+				chain: {
+					chainId: "chain-lost",
+					writerId: "writer-a",
+					baseFingerprint: "b".repeat(64),
+					expectedHeadGeneration: generation - 1,
+				},
+			});
+			return { key: dataObjectKey(hash), manifestKey: manifestObjectKey(snapshotId) };
+		};
+		const gen1 = await publishGeneration(1, "generation-one-only-blob");
+		const gen2 = await publishGeneration(2, "generation-two-only-blob");
+		for (const key of [gen1.key, gen1.manifestKey, gen2.key, gen2.manifestKey]) {
+			await backdateLocalFile(storeRoot, key, 7200);
+		}
+
+		let headListings = 0;
+		const gcStore: SnapshotObjectStore = {
+			storageType: store.storageType,
+			url: store.url,
+			putIfAbsent: (k, s, o) => store.putIfAbsent(k, s, o),
+			head: (k, o) => store.head(k, o),
+			get: (k, o) => store.get(k, o),
+			getToFile: (k, d, o) => store.getToFile(k, d, o),
+			listPage: async (p, o) => {
+				if (p === "heads/") {
+					headListings += 1;
+					if (headListings === 2) await store.deleteMany(["heads/chain-lost.json"]);
+				}
+				return store.listPage(p, o);
+			},
+			list: (p, o) => store.list(p, o),
+			deleteMany: (k, o) => store.deleteMany(k, o),
+			touch: (k, o) => store.touch(k, o),
+			getHead: (c, o) => store.getHead(c, o),
+			compareAndSwapHead: (c, n, o) => store.compareAndSwapHead(c, n, o),
+			close: () => store.close(),
+		};
+
+		const swept = await collectSnapshotStoreGarbage(gcStore, { graceSeconds: 3600 });
+		assert.equal(headListings, 2);
+		assert.deepEqual(swept.deleted, []);
+		assert.deepEqual(swept.prunedManifests ?? [], []);
+		assert.ok(await store.head(gen1.manifestKey), "generation 1 manifest must survive the head loss");
+		assert.ok(await store.head(gen1.key), "generation 1 blob must survive the head loss");
+	});
 });
