@@ -1,7 +1,7 @@
 ---
 title: "Reference index"
 sidebarTitle: "Reference index"
-description: "Look up Atomic CLI flags, slash commands, settings, environment variables, keybindings, tools, session storage, worktree snapshots, customization schemas, and APIs."
+description: "Look up Atomic CLI flags, slash commands, settings, environment variables, keybindings, tools, sessions and worktree snapshots, customization schemas, and APIs."
 ---
 
 Use this reference index to look up exact Atomic commands, flags, configuration schemas, tool contracts, and API signatures. For step-by-step walkthroughs, start with [Task guides](/guides) or [Build with Atomic](/build).
@@ -23,7 +23,7 @@ The following pages document daily CLI usage, interactive controls, built-in too
 
 ## Models, sessions, and storage
 
-The following pages specify provider resolution, model configuration, session persistence, worktree snapshots, and session storage adapters:
+The following pages specify provider resolution, model configuration, sessions and worktree snapshots, session storage, and storage adapters:
 
 - [Provider reference](/providers/reference): credential resolution order, normalized stop reasons, and cross-provider error handling.
 - [Model configuration reference](/models/reference): supported APIs, value resolution, capabilities, overrides, fast variants, and API compatibility.
