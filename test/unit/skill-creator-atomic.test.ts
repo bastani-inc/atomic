@@ -153,6 +153,27 @@ describe.skipIf(python === undefined)("skill-creator scripts run Atomic", () => 
 		assert.doesNotMatch(result.stderr.toString(), /query failed/u);
 	});
 
+	test("count a read of the candidate's skill:// address as a trigger, and no other skill:// read (#7057)", () => {
+		const box = sandbox();
+		const expected: Record<string, number> = {
+			"read-skill-url": 1,
+			"read-skill-url-file": 1,
+			"read-skill-url-selector": 1,
+			"read-other-url": 0,
+			"read-installed-url": 0,
+		};
+		const scenarios = Object.keys(expected);
+		const evalSet = box.writeEvalSet(scenarios.map((query) => ({ query, should_trigger: true })));
+		const result = runScript(
+			box,
+			["scripts.run_eval", "--eval-set", evalSet, "--skill-path", box.skill, "--runs-per-query", "1"],
+			{ FAKE_ATOMIC_PLAN: JSON.stringify(Object.fromEntries(scenarios.map((name) => [name, name]))) },
+		);
+		assert.equal(result.exitCode, 0, result.stderr.toString());
+		assert.deepEqual(triggersByQuery(result.stdout), expected);
+		assert.doesNotMatch(result.stderr.toString(), /query failed/u);
+	});
+
 	test("report a failed Atomic run with its exit status and error output (#5625)", () => {
 		const box = sandbox();
 		const evalSet = box.writeEvalSet([{ query: "fails", should_trigger: true }]);

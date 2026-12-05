@@ -8,6 +8,13 @@ FAKE_ATOMIC_PLAN (a JSON object of prompt -> scenario) or FAKE_ATOMIC_SCENARIO n
   read-skill-relative, read-skill-selector, read-skill-at
                     the same file as a cwd-relative path, with a :1-40 selector, with an @ prefix
   read-other        the first tool call reads another file in the same folder
+  read-skill-url, read-skill-url-file, read-skill-url-selector
+                    the first tool call reads the --skill folder's skill at its skill:// address, which
+                    Atomic builds from the name in its SKILL.md: skill://<name>, skill://<name>/SKILL.md,
+                    skill://<name>:1-40
+  read-other-url    the first tool call reads skill://<name>/helper.py
+  read-installed-url
+                    the first tool call reads skill://sample, a skill of that name the project could have
   bash-first        the first tool call is bash
   answer            an answer without tool calls
   retry-then-read   a failed request, then a read of SKILL.md
@@ -32,6 +39,7 @@ FAKE_ATOMIC_PLAN (a JSON object of prompt -> scenario) or FAKE_ATOMIC_SCENARIO n
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -111,6 +119,7 @@ save()
 emit({"type": "session", "version": 4})
 emit({"type": "agent_start"})
 skill_file = str(skill_dir / "SKILL.md") if skill_dir else ""
+skill_name = re.search(r"^name: (.+)$", record["skill"], re.MULTILINE).group(1) if skill_dir else ""
 if scenario == "read-skill":
     tool_call("read", {"path": skill_file})
 elif scenario == "read-skill-relative":
@@ -121,6 +130,16 @@ elif scenario == "read-skill-at":
     tool_call("read", {"path": "@" + skill_file})
 elif scenario == "read-other":
     tool_call("read", {"path": str(skill_dir / "helper.py")})
+elif scenario == "read-skill-url":
+    tool_call("read", {"path": f"skill://{skill_name}"})
+elif scenario == "read-skill-url-file":
+    tool_call("read", {"path": f"skill://{skill_name}/SKILL.md"})
+elif scenario == "read-skill-url-selector":
+    tool_call("read", {"path": f"skill://{skill_name}:1-40"})
+elif scenario == "read-other-url":
+    tool_call("read", {"path": f"skill://{skill_name}/helper.py"})
+elif scenario == "read-installed-url":
+    tool_call("read", {"path": "skill://sample"})
 elif scenario == "bash-first":
     tool_call("bash", {"command": f"cat {skill_file}"})
 elif scenario == "answer":

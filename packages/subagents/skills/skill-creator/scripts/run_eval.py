@@ -16,6 +16,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from urllib.parse import unquote
 
 from scripts.atomic_cli import (
     ISOLATED_RUN,
@@ -74,11 +75,25 @@ def _same_file(a: str, b: str) -> bool:
     return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
 
+def _names_skill_file(address: str, skill_file: Path) -> bool:
+    """Whether a skill:// address names the candidate's SKILL.md.
+
+    Atomic lists the candidate at skill://<name>, with the name
+    write_candidate_skill gives its folder, and reads skill://<name> and
+    skill://<name>/SKILL.md as that file.
+    """
+    name, _, inside = address[len("skill://"):].partition("/")
+    if unquote(name) != skill_file.parent.name:
+        return False
+    return not inside or _same_file(str(skill_file.parent / inside), str(skill_file))
+
+
 def reads_skill_file(path: object, skill_file: Path, cwd: Path) -> bool:
     """Whether a read tool call's path names the candidate's SKILL.md.
 
     Accepts what Atomic's read tool accepts for that file: a relative or ~
-    path, an @ prefix, and trailing selectors such as :1-40 or :raw.
+    path, the skill's skill:// address, an @ prefix, and trailing selectors
+    such as :1-40 or :raw.
     """
     if not isinstance(path, str) or not path:
         return False
@@ -88,7 +103,10 @@ def reads_skill_file(path: object, skill_file: Path, cwd: Path) -> bool:
             spelling = stripped
             spellings.add(spelling)
     for spelling in spellings:
-        if spelling and _same_file(str(cwd / os.path.expanduser(spelling)), str(skill_file)):
+        if spelling.startswith("skill://"):
+            if _names_skill_file(spelling, skill_file):
+                return True
+        elif spelling and _same_file(str(cwd / os.path.expanduser(spelling)), str(skill_file)):
             return True
     return False
 
