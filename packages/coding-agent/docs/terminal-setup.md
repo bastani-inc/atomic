@@ -4,7 +4,7 @@ sidebarTitle: "Configure your terminal"
 description: "Configure terminal emulators for modified keys, Shift+Enter, mouse and clipboard behavior, inline images, hyperlinks, and status reporting."
 ---
 
-Use this guide to configure your terminal emulator for Atomic's modified keys (`Shift+Enter` and `Option+Enter`), fast trackpad scrolling, OSC 52 clipboard copying, inline images, clickable hyperlinks, and program status reporting. Atomic enables the [Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) when supported and falls back to xterm `modifyOtherKeys` otherwise. For multiplexer or OS-specific setup, see [Run Atomic in tmux](/tmux), [Run Atomic on Windows](/windows), or [Run Atomic in Herdr](/herdr).
+For developers running Atomic interactively, this guide explains how to configure terminal emulators for modified keys (`Shift+Enter` and `Option+Enter`), fast trackpad scrolling, Operating System Command (OSC) 52 clipboard copying, inline images, OSC 8 clickable hyperlinks, and OSC 7501 program status reporting. Atomic enables the [Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) when supported and falls back to xterm `modifyOtherKeys` otherwise. For multiplexer or OS-specific setup, see [Run Atomic in tmux](/tmux), [Run Atomic on Windows](/windows), or [Run Atomic in Herdr](/herdr).
 
 <Tip>
 Both `Shift+Enter` and `Ctrl+J` insert a newline by default (`tui.input.newLine`). If your terminal can't distinguish `Shift+Enter` from `Enter`, press `Ctrl+J` right away with no configuration changes.
@@ -27,7 +27,7 @@ Atomic detects terminal capabilities automatically. The following table summariz
 | [Zed](#zed-integrated-terminal) | [Config needed](#zed-integrated-terminal) | No | Yes | Truecolor |
 | [Apple Terminal](#apple-terminal) | Local macOS fallback (use `Ctrl+J` over SSH) | No | No | 256-color |
 | [IntelliJ IDEA](#intellij-idea-integrated-terminal) (`JetBrains-JediTerm`), Windows consoles without `WT_SESSION` | Use `Ctrl+J` | No | No | Truecolor |
-| [xfce4-terminal and terminator](#xfce4-terminal-and-terminator) | Use `Ctrl+J` | No | No | Truecolor / 256-color |
+| [xfce4-terminal and terminator](#xfce4-terminal-and-terminator) | Use `Ctrl+J` | No | No | Truecolor or 256-color |
 | GNU Screen (without `COLORTERM=truecolor`) | Depends on outer terminal | No | No | 256-color |
 | [tmux](/tmux) | Requires `extended-keys` ([tmux setup](/tmux)) | Off by default | Only when `hyperlinks` is in `client_termfeatures` | Truecolor when `COLORTERM=truecolor` or `24bit`, or `TERM` ends in `-direct` |
 
@@ -47,7 +47,7 @@ iTerm2's default fast-trackpad setting can drop most of an accelerated wheel del
 
 <Steps>
   <Step title="Open iTerm2 Advanced settings">
-    Open iTerm2 settings and go to **Advanced**.
+    In iTerm2, open **Settings > Advanced**.
   </Step>
   <Step title="Disable fast-trackpad throttling">
     Search for **Trackpad scrolls fast?** and set it to **No**.
@@ -101,11 +101,11 @@ return config
 
 If you already have a `~/.wezterm.lua` or `config.keys` table, merge these settings into your existing file instead of replacing it.
 
-On WSL, WezTerm might need a visible hardware cursor to position CJK IME candidate windows. Set `"showHardwareCursor": true` in `~/.atomic/agent/settings.json`, or set `ATOMIC_HARDWARE_CURSOR=1` (legacy `PI_HARDWARE_CURSOR=1`) before launching Atomic. An explicit `showHardwareCursor` value in `settings.json` takes precedence over the environment variable.
+On Windows Subsystem for Linux (WSL), WezTerm might need a visible hardware cursor to position Chinese, Japanese, and Korean Input Method Editor (CJK IME) candidate windows. Set `"showHardwareCursor": true` in `~/.atomic/agent/settings.json`, or set `ATOMIC_HARDWARE_CURSOR=1` (legacy `PI_HARDWARE_CURSOR=1`) before launching Atomic. An explicit `showHardwareCursor` value in `settings.json` takes precedence over the environment variable.
 
 ### Alacritty
 
-Alacritty usually works out of the box for `Shift+Enter`. On macOS, `Option+Enter` might arrive as plain `Enter`. To forward `Option+Enter` for follow-up queueing, add the following entry to `~/.config/alacritty/alacritty.toml` and restart Alacritty:
+Alacritty usually works out of the box for `Shift+Enter`. On macOS, `Option+Enter` might arrive as plain `Enter`. To forward `Option+Enter` for follow-up queueing, add the following entry to `~/.config/alacritty/alacritty.toml`, restart Alacritty, and confirm `Option+Enter` queues a follow-up message in Atomic:
 
 ```toml
 [[keyboard.bindings]]
@@ -146,7 +146,7 @@ To enable `Shift+Enter`, editor undo (`Ctrl+-`), and jump-backward (`Ctrl+Alt+]`
 
 ### Windows Terminal
 
-On native Windows, Atomic checks the native Shift modifier on Return automatically. When using WSL, SSH into Linux, or explicit CSI-u reporting, press `Ctrl+Shift+,` (or open **Settings**, then **Open JSON file**) and add this `shift+enter` action to `settings.json`:
+On native Windows, Atomic checks the native Shift modifier on Return automatically. When using WSL, SSH into Linux, or explicit Control Sequence Introducer u (CSI-u) reporting, press `Ctrl+Shift+,` (or open **Settings**, then **Open JSON file**) and add this `shift+enter` action to `settings.json`:
 
 ```json
 {
@@ -177,7 +177,7 @@ Atomic integrates with local clipboards, remote OSC 52 clipboards, and fullscree
 
 ### Clipboard and OSC 52
 
-Atomic writes to your local clipboard with the platform tool (`pbcopy` on macOS, `clip` on Windows, `wl-copy` from `wl-clipboard` on Wayland, or `xclip` or `xsel` on X11):
+Atomic writes to your local clipboard with the platform tool (`pbcopy` on macOS, `clip` on Windows, `wl-copy` from `wl-clipboard` on Wayland, or `xclip` or `xsel` on X11). Clipboard behavior across local and remote sessions follows these rules:
 
 - **Remote and headless sessions:** Over SSH, Mosh, or Rex (when `SSH_CONNECTION`, `SSH_CLIENT`, `MOSH_CONNECTION`, or `REX_SESSION` is set), and on headless Linux without `DISPLAY` or `WAYLAND_DISPLAY`, Atomic automatically sends copies through OSC 52 so your local client terminal receives the text.
 - **WSL:** Inside Windows Terminal (`WT_SESSION`), Atomic prefers OSC 52 and falls back to Windows clipboard interop.
@@ -186,9 +186,9 @@ Atomic writes to your local clipboard with the platform tool (`pbcopy` on macOS,
 
 ### Mouse, trackpad, and text selection
 
-In the fullscreen terminal UI, Atomic captures mouse input for clicking expandable blocks and key hints, wheel scrolling (`Alt+wheel` scrolls five times as far when your terminal forwards Alt with wheel events), and drag, double-click, or triple-click selection:
+In the fullscreen terminal UI, Atomic captures mouse input for clicking expandable blocks and key hints, wheel scrolling (`Alt+wheel` scrolls five times as far when your terminal forwards Alt with wheel events), and drag, double-click, or triple-click selection. Configure and override mouse behavior with these rules:
 
-- **Auto-copy and scroll settings:** Text selection copies automatically on mouse release unless `"fullscreenCopyOnSelect": false` is set in [Settings](/settings). Adjust wheel speed with `fullscreenWheelScrollLines` (`"auto"` or `1` to `100`) and scrollbar visibility with `fullscreenScrollbar` (`"auto"`, `"always"`, or `"hidden"`).
+- **Auto-copy and scroll settings:** Text selection copies automatically on mouse release unless you set `"fullscreenCopyOnSelect": false` in [Settings](/settings). Adjust wheel speed with `fullscreenWheelScrollLines` (`"auto"` or `1` to `100`) and scrollbar visibility with `fullscreenScrollbar` (`"auto"`, `"always"`, or `"hidden"`).
 - **Windows right-click paste:** On native Windows outside VS Code's integrated terminal, an unmodified secondary mouse click pastes clipboard text into the focused input.
 - **Multiplexers:** Inside tmux, GNU Screen, and Zellij, Atomic reports mouse movement only while dragging instead of tracking every pointer move, keeping terminal traffic light while preserving clicks, scrolling, and drag selection.
 - **Native terminal override:** Hold `Shift` (or `Shift+Command` on macOS and `Shift+Ctrl` on Linux in Ghostty) to bypass Atomic's mouse capture and use your terminal emulator's own selection or link handling.
@@ -231,7 +231,7 @@ The following table lists each reported state and when Atomic emits it:
 | `error` | A run or manual `/compact` ended with an error that isn't retried. The message is the first line of the error. |
 | `idle` | Atomic started, or you cancelled the run or compaction. |
 
-Reports never include prompts or model output. Status messages cap at 2,048 UTF-8 bytes and control characters are replaced with spaces. On normal exit or `Ctrl+Z` suspend, Atomic sends `state=clear` to remove the indicator and re-sends its status on resume.
+Reports never include prompts or model output. Status messages cap at 2,048 UTF-8 bytes, and Atomic replaces control characters with spaces. On normal exit or `Ctrl+Z` suspend, Atomic sends `state=clear` to remove the indicator and re-sends its status on resume.
 
 Atomic sends reports only after the terminal answers its support query; tmux and GNU Screen don't forward OSC 7501. Set `ATOMIC_PROGRAM_STATUS=1` to force reports without querying, or `ATOMIC_PROGRAM_STATUS=0` to disable them (`PI_PROGRAM_STATUS` is a legacy alias). Any other value queries the terminal normally.
 
@@ -245,6 +245,8 @@ Use the following checks when terminal input, clipboard, or display behaves unex
 - **Hovering a link doesn't open it in Ghostty:** Hold `Shift+Command` on macOS or `Shift+Ctrl` on Linux to use Ghostty's native link handling.
 
 ## Next steps
+
+Continue configuring your terminal environment and shortcuts:
 
 - [Keybindings](/keybindings): customize shortcuts in `keybindings.json`.
 - [Run Atomic in tmux](/tmux): configure extended keys, hyperlinks, and Escape timing in tmux.
