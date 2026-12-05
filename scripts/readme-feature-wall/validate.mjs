@@ -22,14 +22,17 @@
 //  12  no personal string in frames (OCR) or in any tracked source here
 //  13  no script in this directory reads or prints a credential file
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 // The privacy rules live in a local file that is not in the repository (`.gitignore` leaves out `lib/`).
 const PRIVACY_RULES = join(HERE, "lib", "privacy.mjs");
-const privacy = existsSync(PRIVACY_RULES) ? await import(pathToFileURL(PRIVACY_RULES).href) : undefined;
+// Only a missing file skips the check: any other error reading or loading it stops the gate.
+const privacy = lstatSync(PRIVACY_RULES, { throwIfNoEntry: false })
+	? await import(pathToFileURL(PRIVACY_RULES).href)
+	: undefined;
 const REPO = resolve(HERE, "..", "..");
 const MANIFEST = JSON.parse(readFileSync(join(HERE, "manifest.json"), "utf8"));
 const BADGE_MANIFEST_PATH = join(REPO, "scripts", "readme-badges", "manifest.json");

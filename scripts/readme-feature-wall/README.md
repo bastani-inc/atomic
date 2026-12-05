@@ -16,7 +16,7 @@ or model response is fabricated.
 | `tapes/<id>.prepare.sh` | Optional off-camera setup for one row; it may seed lesson files but never visible output |
 | `lib/theme.tape` | Shared terminal size, font, and colours (local file, see below) |
 | `lib/workspace.sh` | Throwaway HOME and clean crash-course clone per row (local file, see below) |
-| `lib/privacy.mjs` | The provider/model label and credential patterns that masking and the privacy check match (local file, see below) |
+| `lib/privacy.mjs` | Needed by the privacy check and by frame masking (local file, see below) |
 | `capture.sh` | Records one or more rows |
 | `render.sh` | Raw capture to shipped GIF and JPG poster; optional ordered segments can cut dead time from one real recording |
 | `contact-sheet.sh` | 3x3 review grids that honor GIF frame delays, plus a longest-held-frame report |
@@ -55,7 +55,7 @@ node scripts/readme-feature-wall/validate.mjs     # run the independent feature 
 The files under `lib/` are not in the repository: the root `.gitignore` leaves out every
 `lib/` directory, so a fresh checkout does not have them. Recording (`capture.sh`) and
 rendering (`render.sh`, through `mask-frames.mjs`) stop without them, so no new clip can be
-made without the privacy patterns. `validate.mjs` runs every other check and prints
+made without them. `validate.mjs` runs every other check and prints
 `skip privacy: lib/privacy.mjs is not in this checkout` instead of scanning frames and
 sources. The badge check needs `xmllint` (`libxml2-utils` on Debian and Ubuntu, `libxml2`
 on Homebrew).
