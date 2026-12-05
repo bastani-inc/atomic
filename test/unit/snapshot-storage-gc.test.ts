@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, open, rm, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import { SnapshotStoreError } from "../../packages/coding-agent/src/core/snapshot-storage/errors.js";
@@ -20,8 +20,17 @@ import {
 	type SnapshotObjectStore,
 } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
 import {
+	cachedBaseImagePath,
+	computeBaseId,
+	ensureLocalBaseImage,
+	loadBaseRefFromStore,
+	verifyLocalBaseCache,
+} from "../../packages/coding-agent/src/core/snapshots/base-image.js";
+import {
 	type BlockdiffImageBaseRef,
+	platformImageFormat,
 	prepareSnapshotBase,
+	SnapshotError,
 	type SnapshotMountController,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 
@@ -660,6 +669,10 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		assert.equal(swept.status, "collected");
 		assert.deepEqual(swept.deleted, [orphanKey]);
 		assert.ok(await store.head(prepared.base.compactKey), "a prepared base must keep its compact object");
+		const freshMachine = await ensureLocalBaseImage(store, prepared.base, {
+			baseCacheDir: join(tempDir, "fresh-bases"),
+		});
+		assert.equal(freshMachine.cacheHit, false);
 
 		await store.deleteMany([`bases/${prepared.base.baseId}.json`]);
 		const retired = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, force: true });
@@ -1000,5 +1013,120 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		assert.deepEqual(atFloor.deleted, []);
 		const forced = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, force: true });
 		assert.deepEqual(forced.deleted, [orphanKey]);
+	});
+
+	describe("prepared bases", () => {
+		it("rejects base ids, hashes, keys, formats and sizes that could leave the base cache or the store layout", async () => {
+			const storeRoot = join(tempDir, "store");
+			const prepared = await prepareTestBase(tempDir, storeRoot, "a");
+			const store = new LocalSnapshotObjectStore(storeRoot);
+			const cacheRoot = join(tempDir, "victim-machine", "bases");
+			const victim = join(tempDir, "victim-machine", "precious", "other-worktree.img");
+			await mkdir(dirname(victim), { recursive: true });
+			await writeFile(victim, "user data that must survive");
+
+			const hostile: readonly (readonly [string, Record<string, unknown>])[] = [
+				["rawSha256 path", { rawSha256: "../../precious/other-worktree" }],
+				["compactKey outside data/", { compactKey: "heads/chain.json" }],
+				["compactSha256 not a hash", { compactSha256: "../x" }],
+				["compactRawSha256 not a hash", { compactRawSha256: "ZZ" }],
+				["imageFormat unknown", { imageFormat: "../x" }],
+				["compactEncoding unknown", { compactEncoding: "gzip" }],
+				["imageBytes negative", { imageBytes: -1 }],
+				["compactRawBytes fractional", { compactRawBytes: 0.5 }],
+				["baseId of another image", { baseId: computeBaseId(prepared.base.imageFormat, "e".repeat(64)) }],
+			];
+			const recordKey = `bases/${prepared.base.baseId}.json`;
+			for (const [label, fields] of hostile) {
+				const base = { ...prepared.base, ...fields } as BlockdiffImageBaseRef;
+				await assert.rejects(
+					() => ensureLocalBaseImage(store, base, { baseCacheDir: cacheRoot }),
+					(err: unknown) => err instanceof SnapshotError && err.code === "corrupt",
+					label,
+				);
+				assert.equal(await readFile(victim, "utf8"), "user data that must survive", label);
+
+				const record = new TextEncoder().encode(JSON.stringify(base));
+				await store.deleteMany([recordKey]);
+				await store.putIfAbsent(recordKey, record, { sha256: sha256Bytes(record), size: record.byteLength });
+				await assert.rejects(
+					() => loadBaseRefFromStore(store, prepared.base.baseId),
+					(err: unknown) => err instanceof SnapshotError && err.code === "corrupt",
+					label,
+				);
+			}
+			await assert.rejects(
+				() => loadBaseRefFromStore(store, "../heads/chain"),
+				(err: unknown) => err instanceof SnapshotError && err.code === "base-unavailable",
+			);
+		});
+
+		it("refuses a compact base object that describes an image of another size before writing or hashing it", async () => {
+			const store = new LocalSnapshotObjectStore(join(tempDir, "store"));
+			// A 4 KiB .bdiff whose header claims a 1 TiB target with no ranges.
+			const bdiff = Buffer.alloc(4096);
+			bdiff.write("BDIFFv1\0", 0, "ascii");
+			bdiff.writeBigUInt64LE(2n ** 40n, 8);
+			const compactSha256 = sha256Bytes(bdiff);
+			await store.putIfAbsent(dataObjectKey(compactSha256), bdiff, {
+				sha256: compactSha256,
+				size: bdiff.byteLength,
+			});
+			const imageFormat = platformImageFormat();
+			const rawSha256 = "a".repeat(64);
+			const base = {
+				baseId: computeBaseId(imageFormat, rawSha256),
+				imageFormat,
+				imageBytes: 16 * 1024 * 1024,
+				rawSha256,
+				compactKey: dataObjectKey(compactSha256),
+				compactSha256,
+				compactBytes: bdiff.byteLength,
+				compactEncoding: "bdiff" as const,
+				compactRawSha256: compactSha256,
+				compactRawBytes: bdiff.byteLength,
+			};
+			const cacheRoot = join(tempDir, "bases");
+
+			await assert.rejects(
+				() => ensureLocalBaseImage(store, base, { baseCacheDir: cacheRoot }),
+				(err: unknown) =>
+					err instanceof SnapshotError && err.code === "corrupt" && /1099511627776-byte/.test(err.message),
+			);
+			assert.deepEqual(await verifyLocalBaseCache(cacheRoot, { force: true }), { checked: 0, valid: 0, evicted: 0 });
+		});
+
+		it("never serves a base cached from one store to a session that uses another store", async () => {
+			const prepared = await prepareTestBase(tempDir, join(tempDir, "store-a"), "a");
+			const otherStore = new LocalSnapshotObjectStore(join(tempDir, "store-b"));
+
+			await assert.rejects(
+				() => ensureLocalBaseImage(otherStore, prepared.base, { baseCacheDir: join(tempDir, "a-bases") }),
+				(err: unknown) => err instanceof SnapshotError && err.code === "base-unavailable",
+			);
+			assert.ok(await stat(prepared.localBasePath), "the first store's cached base stays in place");
+		});
+
+		it("re-verifies cached bases on demand and evicts one whose bytes changed", async () => {
+			const prepared = await prepareTestBase(tempDir, join(tempDir, "store"), "a");
+			const cacheRoot = join(tempDir, "a-bases");
+			assert.equal(
+				prepared.localBasePath,
+				cachedBaseImagePath(dirname(prepared.localBasePath), prepared.base.rawSha256, prepared.base.imageFormat),
+			);
+
+			assert.deepEqual(await verifyLocalBaseCache(cacheRoot), { checked: 0, valid: 0, evicted: 0 });
+			assert.deepEqual(await verifyLocalBaseCache(cacheRoot, { force: true }), { checked: 1, valid: 1, evicted: 0 });
+
+			if (process.platform !== "win32") await chmod(prepared.localBasePath, 0o644);
+			const handle = await open(prepared.localBasePath, "r+");
+			try {
+				await handle.write(Buffer.alloc(4096, 0xee), 0, 4096, 8192);
+			} finally {
+				await handle.close();
+			}
+			assert.deepEqual(await verifyLocalBaseCache(cacheRoot, { force: true }), { checked: 1, valid: 0, evicted: 1 });
+			await assert.rejects(() => stat(prepared.localBasePath));
+		});
 	});
 });
