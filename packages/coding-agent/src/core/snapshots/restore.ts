@@ -18,7 +18,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, rename, rm, unlink } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readdir, rename, rm, unlink } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
@@ -38,6 +38,8 @@ import {
 import { ensureLocalBaseImage } from "./base-image.js";
 import { reassembleBdiffFromChunks, runBounded } from "./bdiff-chunks.js";
 import {
+	assertHeadMatchesManifest,
+	assertMountPointEmptyBeforeFreshMount,
 	assertValidChainHead,
 	extractChainHistory,
 	formatHeadAdvancedMessage,
@@ -256,7 +258,7 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 			}
 			return { status: "none", chain };
 		}
-		assertValidChainHead(headState.head);
+		assertValidChainHead(headState.head, chain);
 		if (
 			pendingSaveMarker &&
 			pendingSaveMarker.chain === chain &&
@@ -277,6 +279,7 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 			headState.head.manifestSha256,
 			options.signal,
 		);
+		assertHeadMatchesManifest(chain, headState.head, headManifest);
 		const fullHistory = extractChainHistory(headManifest, headState.head.generation, headState.head.manifestSha256);
 
 		let manifestToApply = headManifest;
@@ -321,8 +324,8 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 			manifestToApply.diff.storedBytes > config.maxDiffBytes
 		) {
 			throw new SnapshotError({
-				code: "corrupt",
-				message: `Snapshot manifest "${manifestToApply.snapshotId}" declares diff size (${manifestToApply.diff.diffDataBytes} raw / ${manifestToApply.diff.storedBytes} stored bytes) exceeding snapshots.maxDiffBytes (${config.maxDiffBytes} bytes).`,
+				code: "image-too-large",
+				message: `Snapshot "${manifestToApply.snapshotId}" needs ${manifestToApply.diff.diffDataBytes} diff bytes (${manifestToApply.diff.storedBytes} stored), exceeding snapshots.maxDiffBytes (${config.maxDiffBytes} bytes, ${config.maxDiffBytesSource}). Raise snapshots.maxDiffBytes to restore it.`,
 				retryable: false,
 			});
 		}
@@ -333,15 +336,57 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 			: localMarker?.imagePath
 				? await assertConfinedImagePath(config.imageDir, localMarker.imagePath)
 				: join(stateDir, `worktree${imageExtensionForFormat(localFormat)}`);
-		const targetImageStat = await lstat(targetImagePath).catch(() => undefined);
-		const targetImageExists = Boolean(targetImageStat?.isFile());
+		let targetImageStat: Awaited<ReturnType<typeof lstat>> | undefined;
+		try {
+			targetImageStat = await lstat(targetImagePath);
+		} catch (statErr) {
+			if ((statErr as NodeJS.ErrnoException)?.code !== "ENOENT") {
+				throw new SnapshotError({
+					code: "chain-conflict",
+					message: `Cannot inspect existing target image "${targetImagePath}": ${statErr instanceof Error ? statErr.message : String(statErr)}`,
+					retryable: false,
+					cause: statErr,
+				});
+			}
+		}
+		if (targetImageStat && !targetImageStat.isFile()) {
+			throw new SnapshotError({
+				code: "chain-conflict",
+				message: `Target image path "${targetImagePath}" exists and is not a regular file; refusing to overwrite it.`,
+				retryable: false,
+			});
+		}
+		let targetImageExists = Boolean(targetImageStat?.isFile());
+
+		// Crash recovery between rename(target -> prev) and rename(staged -> target):
+		// if `targetImagePath` is absent while a recorded or sibling `.atomic-restore-prev-*` backup sits beside it,
+		// put the backup back so unsaved local work is never hidden or lost.
+		if (!targetImageExists) {
+			const recordedPrev =
+				existingRestoreMarker?.backupImagePath &&
+				dirname(resolve(existingRestoreMarker.backupImagePath)) === dirname(targetImagePath)
+					? existingRestoreMarker.backupImagePath
+					: undefined;
+			let recoveryCandidate = recordedPrev;
+			if (!recoveryCandidate) {
+				const siblings = await readdir(dirname(targetImagePath)).catch(() => [] as string[]);
+				const leftoverPrev = siblings.find((name) => name.startsWith(".atomic-restore-prev-"));
+				if (leftoverPrev) recoveryCandidate = join(dirname(targetImagePath), leftoverPrev);
+			}
+			if (recoveryCandidate) {
+				await rename(recoveryCandidate, targetImagePath).catch(() => {});
+				targetImageStat = await lstat(targetImagePath).catch(() => undefined);
+				targetImageExists = Boolean(targetImageStat?.isFile());
+			}
+		}
 
 		const markerMatchesHead =
 			localMarker !== undefined &&
 			localMarker.chain === chain &&
 			localMarker.generation === headState.head.generation &&
 			localMarker.snapshotId === headState.head.snapshotId &&
-			localMarker.manifestSha256 === headState.head.manifestSha256;
+			localMarker.manifestSha256 === headState.head.manifestSha256 &&
+			resolve(localMarker.imagePath) === resolve(targetImagePath);
 
 		// Already current fast-path: ONLY when the target image actually exists on disk AND we confirm
 		// it is mounted (or mount it now if unmounted / controller lacks isMounted).
@@ -365,6 +410,15 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 				generation: headState.head.generation,
 				baseId: headManifest.base.baseId,
 			};
+		}
+
+		// Protect non-empty unmounted target directories from being hidden by a fresh mount unless `force: true`.
+		if (!targetImageExists && options.force !== true) {
+			const alreadyMounted =
+				typeof controller.isMounted === "function" ? await controller.isMounted(mountPoint) : false;
+			if (!alreadyMounted) {
+				await assertMountPointEmptyBeforeFreshMount(mountPoint);
+			}
 		}
 
 		// Protect existing / dirty local images from silent overwrite unless `force: true` is passed.
@@ -506,9 +560,9 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 		// Step 2: download all chunks in parallel, verify every chunk, and reassemble ONE `BDIFFv1\0`
 		// on the same filesystem as `targetImagePath` so `blockdiffApply` uses `copy_file_range` reflinks.
 		await mkdir(dirname(targetImagePath), { recursive: true });
-		// Reclaim any stale temporary directories/staged files left by dead crashed restore processes.
+		// Reclaim any stale temporary directories/staged files left by dead crashed restore processes
+		// (never sweep `.atomic-restore-prev-*` blindly; an orphaned backup may hold unsaved local work).
 		await sweepStalePidTempEntries(dirname(targetImagePath), ".atomic-restore-stage-");
-		await sweepStalePidTempEntries(dirname(targetImagePath), ".atomic-restore-prev-");
 		const tmpRoot = join(dirname(targetImagePath), ".atomic-restore-tmp");
 		await mkdir(tmpRoot, { recursive: true });
 		await sweepStalePidTempEntries(tmpRoot, "wake-");
@@ -564,12 +618,17 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 
 		// Step 4: write interrupted-restore marker, atomically back up existing target image (if any),
 		// swap staged image into place, and mount (rolling back cleanly if mount or rollback CAS fails).
+		const plannedBackupPath = join(
+			dirname(targetImagePath),
+			`.atomic-restore-prev-${process.pid}-${randomUUID()}${imageExtensionForFormat(localFormat)}`,
+		);
 		await mkdir(stateDir, { recursive: true });
 		await writeRestoreMarker(stateDir, {
 			version: 2,
 			chain,
 			snapshotId: manifestToApply.snapshotId,
 			generation: targetFinalGeneration,
+			backupImagePath: plannedBackupPath,
 			startedAt: restoreTimeIso,
 		});
 		if (options.onAfterMarkerWritten) {
@@ -579,15 +638,103 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 		const wasMounted = typeof controller.isMounted === "function" ? await controller.isMounted(mountPoint) : false;
 		await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat, signal: options.signal });
 
-		if (targetImageExists) {
-			backupImagePath = join(
-				dirname(targetImagePath),
-				`.atomic-restore-prev-${process.pid}-${randomUUID()}${imageExtensionForFormat(localFormat)}`,
-			);
-			await rename(targetImagePath, backupImagePath);
+		// Post-unmount live re-check: unmounting flushes any mounted filesystem page-cache writes
+		// into the backing image, and a concurrent actor may have created or modified targetImagePath
+		// while chunks were downloading and staging. Re-verify identity & clean stamp right before swap.
+		let liveTargetStat: Awaited<ReturnType<typeof lstat>> | undefined;
+		try {
+			liveTargetStat = await lstat(targetImagePath);
+		} catch (statErr) {
+			if ((statErr as NodeJS.ErrnoException)?.code !== "ENOENT") {
+				if (wasMounted) {
+					await controller.mount({ imagePath: targetImagePath, mountPoint, format: localFormat }).catch(() => {});
+				}
+				throw new SnapshotError({
+					code: "chain-conflict",
+					message: `Cannot stat target image "${targetImagePath}" before swap: ${statErr instanceof Error ? statErr.message : String(statErr)}`,
+					retryable: false,
+					cause: statErr,
+				});
+			}
 		}
-		await rename(stagedImagePath, targetImagePath);
-		stagedImagePath = undefined;
+		if (liveTargetStat && !liveTargetStat.isFile()) {
+			throw new SnapshotError({
+				code: "chain-conflict",
+				message: `Target image path "${targetImagePath}" is not a regular file; refusing to overwrite it.`,
+				retryable: false,
+			});
+		}
+		const liveTargetExists = Boolean(liveTargetStat?.isFile());
+
+		const abortKeepLocal = async (keepMessage: string): Promise<SnapshotRestoreReport> => {
+			let remountOk = true;
+			if (wasMounted && liveTargetExists) {
+				try {
+					await controller.mount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+				} catch {
+					remountOk = false;
+				}
+			}
+			if (remountOk) {
+				await clearRestoreMarker(stateDir).catch(() => {});
+			}
+			if (options.allowOverwrite === false) {
+				return { status: "conversation-only", why: "kept", message: keepMessage };
+			}
+			throw new SnapshotError({
+				code: "chain-conflict",
+				conflict: "head-advanced",
+				headGeneration: headState.head.generation,
+				expectedGeneration: localMarker?.chain === chain ? localMarker.generation : 0,
+				headUpdatedAt: headState.head.updatedAt,
+				message: keepMessage,
+				retryable: false,
+			});
+		};
+
+		if (liveTargetExists && !existingRestoreMarker && options.force !== true) {
+			if (!targetImageExists) {
+				return abortKeepLocal(
+					`A local file appeared at "${targetImagePath}" during restore staging; keeping it unchanged. Pass --force (force: true) to replace it.`,
+				);
+			}
+			const flushedStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
+			if (!localMarker?.imageStamp || !flushedStamp || !sameBackingFileStamp(flushedStamp, localMarker.imageStamp)) {
+				return abortKeepLocal(
+					`Local worktree image "${targetImagePath}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ` +
+						"Run `atomic snapshots fork --new-chain` to save local edits on a new chain, or `atomic snapshots restore --force` (force: true) to discard local edits and restore.",
+				);
+			}
+		}
+
+		const stagedPath = stagedImagePath!;
+		if (liveTargetExists) {
+			backupImagePath = plannedBackupPath;
+			await rename(targetImagePath, backupImagePath);
+			await rename(stagedPath, targetImagePath);
+			stagedImagePath = undefined;
+		} else if (options.force !== true) {
+			// Atomic no-clobber install into absent target: `link` fails with EEXIST if another actor
+			// created `targetImagePath` between lstat and install.
+			try {
+				await link(stagedPath, targetImagePath);
+				await unlink(stagedPath).catch(() => {});
+				stagedImagePath = undefined;
+			} catch (linkErr) {
+				const code = (linkErr as NodeJS.ErrnoException)?.code;
+				if (code === "EEXIST") {
+					return abortKeepLocal(
+						`A local file appeared at "${targetImagePath}" right before install; keeping it unchanged. Pass --force (force: true) to replace it.`,
+					);
+				}
+				// Filesystems without hardlink support (e.g. FAT/exFAT): fall back to rename.
+				await rename(stagedPath, targetImagePath);
+				stagedImagePath = undefined;
+			}
+		} else {
+			await rename(stagedPath, targetImagePath);
+			stagedImagePath = undefined;
+		}
 
 		let finalSnapshotId = headState.head.snapshotId;
 		let finalManifestSha256 = headState.head.manifestSha256;
@@ -597,13 +744,29 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 		const rollbackLocalSwap = async (): Promise<void> => {
 			await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat }).catch(() => {});
 			await unlink(targetImagePath).catch(() => {});
-			if (backupImagePath) {
-				await rename(backupImagePath, targetImagePath).catch(() => {});
-				backupImagePath = undefined;
-				if (wasMounted) {
-					await controller.mount({ imagePath: targetImagePath, mountPoint, format: localFormat }).catch(() => {});
+			const prevPath = backupImagePath;
+			if (prevPath) {
+				let restoredPrev = false;
+				try {
+					await rename(prevPath, targetImagePath);
+					backupImagePath = undefined;
+					restoredPrev = true;
+				} catch {
+					// Keep restore.json + backupImagePath intact so recovery can still find it.
 				}
-				await clearRestoreMarker(stateDir).catch(() => {});
+				if (restoredPrev) {
+					let remountedPrev = true;
+					if (wasMounted) {
+						try {
+							await controller.mount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+						} catch {
+							remountedPrev = false;
+						}
+					}
+					if (remountedPrev) {
+						await clearRestoreMarker(stateDir).catch(() => {});
+					}
+				}
 			}
 		};
 
@@ -969,13 +1132,14 @@ export async function forkSnapshot(options: ForkSnapshotOptions): Promise<ForkSn
 				retryable: false,
 			});
 		}
-		assertValidChainHead(sourceHead.head);
+		assertValidChainHead(sourceHead.head, options.fromChain);
 		const sourceHeadManifest = await loadImageManifestV3(
 			sourceStore,
 			sourceHead.head.snapshotId,
 			sourceHead.head.manifestSha256,
 			options.signal,
 		);
+		assertHeadMatchesManifest(options.fromChain, sourceHead.head, sourceHeadManifest);
 		const sourceHistory = extractChainHistory(
 			sourceHeadManifest,
 			sourceHead.head.generation,

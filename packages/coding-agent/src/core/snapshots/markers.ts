@@ -90,6 +90,7 @@ export interface WorktreeRestoreMarker {
 	readonly chain: string;
 	readonly snapshotId: string;
 	readonly generation: number;
+	readonly backupImagePath?: string;
 	readonly startedAt: string;
 }
 
@@ -184,10 +185,9 @@ export async function resolveWorktreeStateDir(
 	readonly worktreeId: string;
 	readonly stateDir: string;
 }> {
-	const index = await readMountsIndex(imageDir);
-	const key = resolve(mountPoint);
-	const existing = index[key];
-	const worktreeId = existing && WORKTREE_ID_PATTERN.test(existing) ? existing : worktreeIdForMountPoint(key);
+	// Always derive the slot deterministically from `mountPoint` so a tampered `mounts.json`
+	// can never redirect one worktree into another worktree's state directory.
+	const worktreeId = worktreeIdForMountPoint(resolve(mountPoint));
 	return { worktreeId, stateDir: worktreeStateDir(imageDir, worktreeId) };
 }
 
