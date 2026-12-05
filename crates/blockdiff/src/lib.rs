@@ -533,7 +533,26 @@ mod tests {
 
 	#[test]
 	fn content_engine_round_trip_unaligned_and_block_hashes() {
+		#[cfg(target_os = "linux")]
+		const READ_ONLY_TARGET_DIR: &str = "readonly_target_dir";
+
+		struct Cleanup<'a>(&'a Path);
+		impl Drop for Cleanup<'_> {
+			fn drop(&mut self) {
+				#[cfg(target_os = "linux")]
+				{
+					use std::os::unix::fs::PermissionsExt;
+					let _ = fs::set_permissions(
+						self.0.join(READ_ONLY_TARGET_DIR),
+						fs::Permissions::from_mode(0o755),
+					);
+				}
+				let _ = fs::remove_dir_all(self.0);
+			}
+		}
+
 		let dir = temp_test_dir("content");
+		let _cleanup = Cleanup(&dir);
 		let base = dir.join("base.bin");
 		let target = dir.join("target.bin");
 		let bdiff = dir.join("diff.bdiff");
@@ -865,7 +884,7 @@ mod tests {
 		#[cfg(target_os = "linux")]
 		{
 			use std::os::unix::fs::PermissionsExt;
-			let ro_dir = dir.join("readonly_target_dir");
+			let ro_dir = dir.join(READ_ONLY_TARGET_DIR);
 			let writable_out = dir.join("ro_out.bdiff");
 			let writable_restored = dir.join("ro_restored.bin");
 			fs::create_dir_all(&ro_dir).unwrap();
@@ -884,9 +903,6 @@ mod tests {
 				base_size: None,
 				verify: true,
 			});
-
-			// Restore permissions before asserting so cleanup always succeeds.
-			let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755));
 
 			// When running non-root, uncached probe on a 0555 directory cannot write probe files
 			// and returns None (treated as unverified ProbeFacts::default()), never failing with EACCES.
@@ -911,8 +927,6 @@ mod tests {
 			.unwrap();
 			assert_eq!(fs::read(&writable_restored).unwrap(), vec![0x5Au8; 8192]);
 		}
-
-		let _ = fs::remove_dir_all(&dir);
 	}
 
 	#[test]
