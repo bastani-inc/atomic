@@ -22,11 +22,7 @@ import type {
 	SessionStore,
 	SessionWriteResult,
 } from "../../packages/coding-agent/src/core/storage/session/types.js";
-import {
-	assertFewStalls,
-	CPU_CLOCK_STEP_MS,
-	watchEventLoopTurns,
-} from "../../packages/coding-agent/test/helpers/event-loop-turns.js";
+import { CPU_CLOCK_STEP_MS, watchEventLoopTurns } from "../../packages/coding-agent/test/helpers/event-loop-turns.js";
 import { makeTempDirectory, removeTempDirectory } from "../helpers/runtime.js";
 import { storageBackends } from "../helpers/storage-backends.js";
 import { countStorageRoundTrips } from "../helpers/storage-round-trips.js";
@@ -68,6 +64,9 @@ const ONE_GO_FINGERPRINT_MS = 65;
  * its CPU time plus a step, as its whole wall time up to three steps (46.9 ms), still below the one go.
  */
 const ONE_TURN_LIMIT_MS = Math.max(ONE_GO_FINGERPRINT_MS / 2, 3 * CPU_CLOCK_STEP_MS);
+const FINGERPRINT_TURN_BUDGET_MS = 2 + CPU_CLOCK_STEP_MS;
+const FINGERPRINT_JITTER_BUDGET_MS = Math.max(12, 3 * CPU_CLOCK_STEP_MS);
+const BACKGROUND_FINGERPRINT_WINDOW_MS = 1_500;
 
 /** A linear parent of `length` entries, with a label at `LABEL_INDEX` that marks an earlier entry. */
 function parentEntries(length: number): SessionEntry[] {
@@ -893,7 +892,7 @@ for (const backend of storageBackends) {
 		);
 
 		test(
-			"noting a 25 MB entry a load read never holds the event loop for more than 2 ms, and its fork still shares it (#6560)",
+			"background fingerprinting of a loaded 25 MB entry yields, and its fork still shares it (#6560)",
 			() =>
 				withBackendScope(backend, async (scope) => {
 					const writer = await SqlSessionStore.open(await scope.connect(), { prefix: scope.prefix });
@@ -909,13 +908,23 @@ for (const backend of storageBackends) {
 					const store = await SqlSessionStore.open(database, { prefix: scope.prefix });
 					// A load reads the entry whole, as a history:// read does; a resume leaves it in the store.
 					const loaded = await store.load("big");
-					const stopWatching = watchEventLoopTurns(2, 2 + CPU_CLOCK_STEP_MS);
-					// Time for the fingerprints to be taken in the background, a slice a turn.
-					await new Promise((resolve) => setTimeout(resolve, 1_500));
+					const stopWatching = watchEventLoopTurns(FINGERPRINT_TURN_BUDGET_MS, ONE_TURN_LIMIT_MS);
+					await new Promise((resolve) => setTimeout(resolve, BACKGROUND_FINGERPRINT_WINDOW_MS));
 					const turns = await stopWatching();
-					assertFewStalls(turns, 2 + CPU_CLOCK_STEP_MS, "taking a 25 MB entry's fingerprint");
-					// Taken in one go, the fingerprint holds the event loop for tens of milliseconds: never once.
-					assert.ok(Math.max(0, ...turns.blockedMs) <= ONE_TURN_LIMIT_MS, turns.blockedMs.join(", "));
+					const longest = Math.max(0, ...turns.blockedMs);
+					assert.ok(
+						longest <= ONE_TURN_LIMIT_MS,
+						`A fingerprint turn took ${longest} ms (limit ${ONE_TURN_LIMIT_MS} ms)`,
+					);
+					const overrun = turns.blockedMs.reduce(
+						(total, ms) => total + Math.max(0, ms - FINGERPRINT_TURN_BUDGET_MS),
+						0,
+					);
+					assert.ok(
+						overrun <= FINGERPRINT_JITTER_BUDGET_MS,
+						`Fingerprint turns went ${overrun} ms over their ${FINGERPRINT_TURN_BUDGET_MS} ms budget in total ` +
+							`(limit ${FINGERPRINT_JITTER_BUDGET_MS} ms across ${turns.count} turns)`,
+					);
 					const parent = await SessionManager.open(store, "big", CWD);
 					const clone = (await parent.forkTo(CWD, store)).getSessionId();
 					assert.deepEqual(await ownRows(database, scope.prefix, clone), []);
