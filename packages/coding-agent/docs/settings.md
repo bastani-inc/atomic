@@ -496,28 +496,54 @@ Storage adapter modules execute code with Atomic's permissions. Review any adapt
 
 ## Snapshots
 
-Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage.
+Session storage (SQLite or PostgreSQL) keeps conversations and small snapshot pointers. Snapshot storage (`snapshots.storage`) keeps prepared repository bases, chunked disk-image diffs, manifests, and chain heads. Snapshot data never goes into SQLite or PostgreSQL.
+
+Snapshots are off by default on fresh installs and after upgrading from Atomic 0.10.x. They are effectively on only when `snapshots.enabled` is `true` (on any surface) and valid snapshot storage is configured (`snapshots.storage` with resolvable credentials). If you request snapshots on without valid storage—including when upgrading a 0.10.x `settings.json` that contains `"snapshots": { "enabled": true }`—Atomic writes no snapshot data anywhere, shows one plain notice explaining how to configure storage or turn snapshots off, and continues the session normally.
+
+The following table lists every supported `snapshots.*` setting in `settings.json`:
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `snapshots.enabled` | boolean | `false` | Record workspace snapshots (requires `snapshots.storage`) |
-| `snapshots.storage` | string | unset | Snapshot storage URL (`az://`, `abfss://`, `https://<acct>.blob.core.windows.net/...`, `https://<acct>.dfs.core.windows.net/...`, `s3://`, `gs://`, or `file://`). Never include credentials in this URL |
-| `snapshots.chain` | string | unset | Optional snapshot chain identifier for worktrees shared across multiple sessions (defaults to the session ID) |
-| `snapshots.engine` | `"auto" \| "metadata-only" \| "content"` | `"auto"` | Snapshot engine selection (`"auto"` chooses `metadata-only` on probe-verified Linux XFS `reflink=1` / btrfs, and `content` on macOS, Windows, and other Linux filesystems) |
-| `snapshots.includeUntracked` | boolean | `true` | Capture non-ignored untracked files |
-| `snapshots.includeIgnored` | boolean | `false` | Also capture gitignored files (such as build outputs) outside the secret deny list |
-| `snapshots.maxFileBytes` | number | `52428800` (50 MiB) | Maximum size of a single captured file in bytes; larger files are listed as `omitted` with layer provenance |
-| `snapshots.maxSnapshotBytes` | number | `524288000` (500 MiB) | Maximum total captured bytes or unpushed bundle size in bytes |
-| `snapshots.exclude` | array | `[]` | Additional repo-relative glob patterns excluded silently from snapshots |
-| `snapshots.baseFrom` | array | `[]` | Local Git repository paths searched for base commits before remote fetch |
-| `snapshots.cacheDir` | string | `~/.atomic/agent/snapshot-cache` (cloud) | Local read-through cache directory for verified snapshot objects |
-| `snapshots.cacheMaxBytes` | number | `536870912` (512 MiB) | Maximum size of the local read-through cache in bytes (`0` disables disk caching) |
-| `snapshots.azure` | object | unset | Optional Azure settings: `endpoint` (custom Blob endpoint or Azurite), `encryptionScope` |
-| `snapshots.s3` | object | unset | Optional S3 settings: `endpoint` (MinIO, R2, B2), `region`, `forcePathStyle`, `kmsKeyId` |
-| `snapshots.gcs` | object | unset | Optional Google Cloud Storage settings: `endpoint` (or `fake-gcs-server`), `kmsKeyName` |
-| `snapshots.encryption` | object | `{ "mode": "sse" }` | Encryption mode (`"sse"` default server-side encryption, or `"aes-256-gcm"` opt-in client-side encryption with `keyFile` or `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`) |
+| `snapshots.enabled` | boolean | `false` | Request worktree snapshots on (`true`) or off (`false`). Snapshots run only when valid `snapshots.storage` is also configured. |
+| `snapshots.storage` | string | None | Credential-free snapshot storage URL (`az://`, `abfss://`, `https://ACCOUNT.blob.core.windows.net/...`, `https://ACCOUNT.dfs.core.windows.net/...`, `s3://`, `gs://`, or `file://`). Database URLs and URLs carrying credentials are rejected. |
+| `snapshots.baseStorage` | string | None | Optional separate credential-free storage URL for shared read-only prepared repository bases. |
+| `snapshots.chain` | string | None | Optional snapshot chain identifier for worktrees shared across sessions. Inside an `AgentSession`, defaults to the session ID; standalone saves reuse `IMAGE_DIR/WORKTREE_ID/chain.json` or mint a per-worktree `wt-HEX` ID. Avoid setting `snapshots.chain` globally so unrelated repositories don't share one chain. |
+| `snapshots.engine` | `"auto" \| "metadata-only" \| "content"` | `"auto"` | Diff engine selection. `"auto"` chooses `metadata-only` on probe-verified Linux XFS (`reflink=1`) and btrfs, and `content` on macOS, Windows, and other Linux filesystems. |
+| `snapshots.imageSizeBytes` | integer | `21474836480` (20 GiB) | Virtual size in bytes for newly created sparse worktree and base disk images (minimum `16777216`, 16 MiB). |
+| `snapshots.maxDiffBytes` | integer | `4294967296` (4 GiB) | Maximum stored snapshot diff size in bytes before `save` fails with `image-too-large` (minimum `1`). |
+| `snapshots.chunkSizeBytes` | integer | `8388608` (8 MiB) | Fixed 4 KiB-aligned logical bucket size in bytes for chunking `.bdiff` range data across generations (positive multiple of `4096`). |
+| `snapshots.compression` | `"zstd" \| "none"` | `"zstd"` | Per-chunk compression for diff chunks and compact base images (`"zstd"` level 1 or `"none"`). |
+| `snapshots.keepGenerations` | integer | None (unlimited) | Optional maximum number of generations retained per chain (minimum `1`). When unset, every generation of a live chain is retained. |
+| `snapshots.baseCacheDir` | string | `~/.atomic/agent/snapshot-bases` | Local directory for verified read-only (`0444`) prepared base images and stat stamps. Place on the same reflink-capable filesystem as `snapshots.imageDir`. |
+| `snapshots.imageDir` | string | `~/.atomic/agent/snapshot-images` | Local directory for active sparse worktree disk images, `mounts.json`, and local chain and restore markers. |
+| `snapshots.mountHelper` | string | None | Optional Unix domain socket path (Linux and macOS) or Windows named pipe path for a privileged host mount helper speaking Atomic's JSON-line protocol. |
+| `snapshots.cacheDir` | string | `~/.atomic/agent/snapshot-cache` (cloud) | Local read-through cache directory for verified cloud snapshot objects. |
+| `snapshots.cacheMaxBytes` | integer | `536870912` (512 MiB) | Maximum size of the local read-through object cache in bytes (`0` disables disk caching). |
+| `snapshots.azure` | object | None | Optional Azure settings: `endpoint` (custom Blob endpoint or Azurite) and `encryptionScope`. |
+| `snapshots.s3` | object | None | Optional S3 settings: `endpoint` (MinIO, Cloudflare R2, Backblaze B2), `region`, `forcePathStyle`, and `kmsKeyId`. |
+| `snapshots.gcs` | object | None | Optional Google Cloud Storage settings: `endpoint` (or `fake-gcs-server`) and `kmsKeyName`. |
+| `snapshots.encryption` | object | `{ "mode": "sse" }` | Encryption mode: `"sse"` (default cloud server-side encryption) or `"aes-256-gcm"` (opt-in client-side encryption with `keyFile` or `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`). Inline `encryption.key` is forbidden in `settings.json`. |
+| `snapshots.tuning` | object | Defaults | Optional storage transport tuning: `multipartThresholdBytes` (`8 MiB`), `multipartPartBytes` (`8 MiB`; S3 minimum `5 MiB`), `maxRetries` (`5`), `retryBaseDelayMs` (`200`), `retryMaxDelayMs` (`30000`), `requestTimeoutMs` (`60000`), `idleTimeoutMs` (`30000`), `multipartConcurrency` (`16`), and `objectConcurrency` (`32`). |
 
-See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage), [Worktree snapshots](/worktree-snapshots), and [Worktree snapshots reference](/worktree-snapshots/reference).
+Settings resolve from highest to lowest precedence across surfaces: **RPC** → **SDK** → **CLI flags** → **environment variables** → **trusted project `.atomic/settings.json`** → **global `~/.atomic/agent/settings.json`** → **default (`off`)**. On hosts running inside untrusted workspaces, set `ATOMIC_SETTINGS_SOURCES=env,flags` so Atomic ignores both project and global `settings.json` files completely.
+
+Atomic rejects secrets and host credential paths placed inside `settings.json` (`credential`, `credentials`, `credentialFile`, `baseCredential`, `baseCredentialFile`, `sas`, `sasToken`, `sasUrl`, `accessKey`, `accessKeyId`, `secretAccessKey`, `sessionToken`, `token`, `accessToken`, `password`, `connectionString`, `accountKey`, `encryptionKey`, and `encryption.key`) with `credential-in-config`. Supply short-lived host credentials through `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE` (and `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE`), CLI flags, SDK options, or RPC `set_snapshots`.
+
+If your `settings.json` contains snapshot or resume settings removed in 0.11.0, Atomic doesn't crash; `atomic snapshots status` prints one plain notice per key naming what replaces it. The following table lists every removed setting:
+
+| Removed setting | Replacement |
+| --- | --- |
+| `snapshots.includeUntracked`, `snapshots.includeIgnored` | Disk-image snapshots capture every file inside the mounted image, including untracked files and build artifacts. |
+| `snapshots.maxFileBytes`, `snapshots.maxSnapshotBytes` | Set `snapshots.imageSizeBytes` and `snapshots.maxDiffBytes`. |
+| `snapshots.exclude` | Disk-image snapshots capture the entire image. Keep credentials outside the mounted image and optionally enable `snapshots.encryption`. |
+| `snapshots.baseFrom` | Use `atomic snapshots base create`, `ensure`, or `seed` and `snapshots.baseCacheDir`. |
+| `snapshots.fullEvery` | Every disk-image snapshot diffs directly against its prepared base. |
+| `snapshots.pool` (`maxIdlePerRepository`) | Worktree images live under `snapshots.imageDir`. |
+| `snapshots.autoCollect`, `snapshots.collectIntervalSeconds` | Run `atomic snapshots collect` on an external schedule. |
+| `snapshots.graceSeconds` | Pass `--grace SECONDS` to `atomic snapshots collect`. |
+| `resume.setupCommand` | Move setup commands into `.atomic/blueprint.yaml` under `maintenance`. |
+
+See [Save and restore worktree snapshots](/worktree-snapshots), [Store snapshots in the cloud](/worktree-snapshots/cloud-storage), and [Worktree snapshots reference](/worktree-snapshots/reference).
 
 ## Resume
 

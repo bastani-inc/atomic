@@ -15,7 +15,7 @@ Ordinary commands execute sequentially in FIFO order, while interrupts, `extensi
 | **Models & auth** | [`set_model`](#set_model), [`cycle_model`](#cycle_model), [`set_scoped_models`](#set_scoped_models), [`get_available_models`](#get_available_models), [`login_provider`](#login_provider), [`cancel_login_provider`](#cancel_login_provider), [`save_provider_credential`](#save_provider_credential), [`logout_provider`](#logout_provider), [`refresh_models`](#refresh_models) |
 | **Thinking** | [`set_thinking_level`](#set_thinking_level), [`cycle_thinking_level`](#cycle_thinking_level), [`get_available_thinking_levels`](#get_available_thinking_levels) |
 | **Compaction & retry** | [`compact`](#compact), [`set_auto_compaction`](#set_auto_compaction), [`set_compaction_model`](#set_compaction_model), [`set_decision_model`](#set_decision_model), [`abort_compaction`](#abort_compaction), [`abort_branch_summary`](#abort_branch_summary), [`set_auto_retry`](#set_auto_retry), [`abort_retry`](#abort_retry) |
-| **Snapshots** | [`set_snapshots`](#set_snapshots), [`save_snapshot`](#save_snapshot) |
+| **Snapshots** | [`set_snapshots`](#set_snapshots), [`save_snapshot`](#save_snapshot), [`list_snapshots`](#list_snapshots), [`rollback_snapshot`](#rollback_snapshot), [`fork_snapshot`](#fork_snapshot) |
 | **Extension UI & debug** | [`set_extension_ui_capabilities`](#set_extension_ui_capabilities), [`set_debug`](#set_debug) |
 | **Shell** | [`bash`](#bash), [`user_bash`](#user_bash), [`abort_bash`](#abort_bash) |
 | **Session & history** | [`get_session_summary` / `list_sessions`](#stored-session-summaries), [`new_session`](#new_session), [`delete_session`](#delete_session), [`switch_session`](#switch_session), [`import_session`](#import_session), [`start_pending_recovery`](#start_pending_recovery), [`fork`](#fork), [`clone`](#clone), [`get_fork_messages`](#get_fork_messages), [`get_entries`](#get_entries), [`get_context_window`](#get_context_window), [`get_history_page`](#get_history_page), [`get_history_chunk`](#get_history_chunk), [`get_tree`](#get_tree), [`navigate_tree`](#navigate_tree), [`set_label`](#set_label), [`get_last_assistant_text`](#get_last_assistant_text), [`set_session_name`](#set_session_name), [`get_session_stats`](#get_session_stats), [`export_html`](#export_html), [`find_queued_messages`](#find_queued_messages), [`reload`](#reload), [`get_shortcuts`](#get_shortcuts), [`invoke_shortcut`](#invoke_shortcut) |
@@ -251,7 +251,7 @@ Key fields on `data`:
 - `compactionReason` / `compactionStartedAt`: present only while `isCompacting` is `true`, reporting why compaction started and its start timestamp in Unix epoch milliseconds.
 - `projectTrusted`: current project trust state (`true` or `false`; omitted while undecided). `pendingProjectResourcesTrusted` appears only during deferred interactive-engine startup while trust is pending.
 - `resourceErrors` / `resourceWarnings`: extension load failures and warnings from the last startup or reload.
-- `snapshots`: effective workspace snapshot configuration (`{ enabled, source, storage?, storageType?, storageSource, chain?, chainSource?, engine, credential?: { type, expiresAt?, source }, last?: { snapshotId, savedAt, generation }, configError?: { code, message } }`). Secrets are never included.
+- `snapshots`: requested and effective worktree snapshot configuration (`{ requested, enabled, source, storage?, storageType?, storageSource, chain?, chainSource?, engine, credential?: { type, expiresAt?, source }, last?: { snapshotId, savedAt, generation, baseId?, engine? }, configError?: { code, message } }`). `enabled` is `true` only when `requested` is `true` and valid storage is configured. Secrets are never included.
 - `resourceContextWarnings`: context and system prompt files (`AGENTS.md`, `CLAUDE.md`, `SYSTEM.md`, `APPEND_SYSTEM.md`) the last startup or reload found but could not read, one message each.
 - `resourceOverlaps`: array of `{ resourceType: "tool" | "command" | "prompt" | "flag" | "shortcut", name: string, bundled: SourceInfo, inherited: SourceInfo }` diagnostics when a bundled resource overlaps an inherited one.
 - `resourceExtensions`: loaded extension descriptors (`{ path: string, sourceInfo?: SourceInfo, hidden: boolean }`).
@@ -262,28 +262,38 @@ Key fields on `data`:
 
 #### set_snapshots
 
-Configure workspace snapshots for the current session (default, `persist: false`), or persist to `settings.json` when `persist: true` (using `scope`: `"global"` or `"project"`).
+Configure worktree snapshots for the current session (default, `persist: false`), or persist to `settings.json` when `persist: true` (using `scope`: `"global"` or `"project"`).
 
 ```json
 {
   "type": "set_snapshots",
   "enabled": true,
-  "storage": "az://myaccount/atomic-snapshots/team-a",
+  "storage": "az://ACCOUNT_NAME/atomic-snapshots/team-a",
   "chain": "workspace-1",
   "credential": {
     "type": "azure-sas",
-    "sas": "sv=2025-01-05&sr=d&sdd=2&sp=rcw&se=2026-12-05T13:00:00Z&sig=...",
+    "sas": "sv=2025-01-05&sr=d&sdd=2&sp=rcw&se=2026-12-05T13:00:00Z&sig=SIGNATURE",
     "expiresAt": "2026-12-05T13:00:00Z"
-  }
+  },
+  "scope": "global",
+  "persist": false
 }
 ```
 
-- Returns `data` matching `get_state.snapshots` (credentials are never echoed or persisted).
-- Invalid URLs, inline secrets, or enabling snapshots without a configured `storage` URL fail with structured `errorCode: "snapshot_error"` and `errorDetails: { code, retryable }`. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
+Supported options:
+
+- `enabled` (optional boolean): request worktree snapshots on or off. Snapshots are effectively on (`enabled: true` in `get_state.snapshots`) only when valid storage is also configured.
+- `storage` (optional string or `null`): credential-free snapshot storage URL (`az://`, `abfss://`, `https://...`, `s3://`, `gs://`, or `file://`), or `null` to clear.
+- `chain` (optional string or `null`): explicit chain key for this session, or `null` to clear.
+- `credential` (optional object): in-memory host-supplied credential (`azure-sas`, `aws-session`, or `gcs-token`). Never written to disk or echoed back.
+- `persist` (optional boolean, default `false`): when `true`, saves `enabled`, `storage`, and `chain` to `settings.json` in `scope` (`"global"` or `"project"`).
+- `scope` (optional `"global" | "project"`): target settings file when `persist` is `true`.
+
+Returns `data` matching `get_state.snapshots`. Invalid URLs, inline secrets, or enabling snapshots without a configured `storage` URL fail with structured `errorCode: "snapshot_error"` and `errorDetails: { code, retryable }`. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
 
 #### save_snapshot
 
-Capture and durably upload a blockdiff snapshot of the active session's worktree, answering only after every object, manifest, and fenced chain head are durable.
+Quiesce and durably upload a chunked disk-image `.bdiff` snapshot of the active session's worktree, answering only after every chunk, manifest, and fenced chain head are durable.
 
 ```json
 {
@@ -293,10 +303,62 @@ Capture and durably upload a blockdiff snapshot of the active session's worktree
 }
 ```
 
+Supported options:
+
 - `reason` (optional): `"manual"` (default), `"release"`, or `"turn-end"`.
 - `stopBackgroundWork` (optional boolean): when `true`, stops background subagents and shells before capturing.
 - `newChain` (optional boolean): when `true`, starts a fresh chain at generation 1 when the prior chain head is missing (`conflict: "head-missing"`). Always refuses with `chain-conflict` (`conflict: "head-advanced"`) if a live head exists in storage.
-- Refuses with `errorCode: "snapshot_error"` (`errorDetails: { code, retryable, conflict? }`, where `chain-conflict` sets `conflict` to `"head-missing"` or `"head-advanced"`) if a turn is streaming or save fails, or returns `data` matching `SnapshotSaveReport`. See [Worktree snapshots reference](/worktree-snapshots/reference).
+
+Refuses with `errorCode: "snapshot_error"` (`errorDetails: { code, retryable, conflict?, headGeneration?, expectedGeneration?, headUpdatedAt? }`) if a turn is streaming or save fails, or returns `data` matching `SnapshotSaveReport`. See [Worktree snapshots reference](/worktree-snapshots/reference).
+
+#### list_snapshots
+
+List every retained generation and the current store head summary (including opaque `attestation`) for the active or named chain.
+
+```json
+{
+  "type": "list_snapshots",
+  "chain": "workspace-1"
+}
+```
+
+- `chain` (optional string): chain identifier to inspect (defaults to the active session chain).
+- Returns `data: { chain, head?, generations }`.
+
+#### rollback_snapshot
+
+Restore an earlier (or specified) generation on the active or named chain, mounting first and then publishing a new head at `head + 1` without deleting prior generations.
+
+```json
+{
+  "type": "rollback_snapshot",
+  "to": 1,
+  "chain": "workspace-1"
+}
+```
+
+- `to` (required number or string): target generation number or snapshot ID.
+- `chain` (optional string): chain identifier (defaults to the active session chain).
+- Returns `data` matching `SnapshotRestoreReport`.
+
+#### fork_snapshot
+
+Create generation 1 of a new chain from a stored generation (`fromChain`) or from the active worktree's current local state (`newChain: true`). Refuses with `chain-conflict` if the target chain already has a live head.
+
+```json
+{
+  "type": "fork_snapshot",
+  "fromChain": "workspace-1",
+  "generation": 1,
+  "chain": "workspace-1-experiment"
+}
+```
+
+- `fromChain` (optional string): source chain to fork from.
+- `newChain` (optional boolean): when `true` without `fromChain`, saves the current local worktree image as generation 1 of a new chain.
+- `generation` / `snapshotId` (optional): specific source generation or snapshot ID to fork.
+- `chain` (optional string): target chain ID (mints a random `wt-HEX` ID when omitted).
+- Returns `data` matching `ForkSnapshotReport`.
 
 #### get_usage
 
@@ -1920,7 +1982,9 @@ Events stream to stdout as JSON lines. Most events carry no `id`. Shell updates 
 | `summarization_retry_attempt_start` | Retried branch-summary request starts |
 | `summarization_retry_finished` | Branch-summary retry loop completed |
 | `task_cleanup_quarantined` | Background task cleanup failed and was quarantined (`taskId`, `resources`) |
-| `worktree_snapshot_unavailable` | Worktree snapshot could not be captured (`reason`) |
+| `snapshot_saved` | Worktree snapshot saved durably (`reason`, `report`) |
+| `snapshot_save_failed` | Worktree snapshot save failed, conflicted, or was skipped (`reason`, `report`) |
+| `snapshot_restored` | Worktree snapshot open report emitted once per session after binding (`report`) |
 | `extension_error` | Extension threw an error or failed to load |
 | `shutdown_error` | Session disposal failed during shutdown (last line before exit) |
 | `blueprint_build_waiting` | Resume is waiting on another process's blueprint build of the same worktree (may arrive before the first response) |
@@ -2007,12 +2071,22 @@ Emitted when a PostgreSQL-backed session's ordered write queue waits on a droppe
 }
 ```
 
-`worktree_snapshot_unavailable`: emitted when a worktree snapshot could not be recorded for a turn:
+`snapshot_saved`, `snapshot_save_failed`, and `snapshot_restored`: emitted for worktree snapshot lifecycle events (`snapshot_restored` fires once per session after the mode binds with the session open report):
 
 ```json
 {
-  "type": "worktree_snapshot_unavailable",
-  "reason": {"name": "WorkspaceGitError", "code": "git-failed", "message": "...", "hint": "...", "retryable": false, "fields": {}}
+  "type": "snapshot_saved",
+  "reason": "turn-end",
+  "report": {"saved": true, "partial": false, "snapshotId": "snap-...", "chain": "workspace-1", "generation": 2, "baseId": "base-...", "engine": "metadata-only", "compression": "zstd", "diffDataBytes": 8192, "uploadedBytes": 4210, "totalBytes": 21474836480, "unchanged": false, "omitted": [], "notPreserved": [], "ms": 48}
+}
+{
+  "type": "snapshot_save_failed",
+  "reason": "manual",
+  "report": {"saved": false, "omitted": [], "error": {"name": "SnapshotError", "code": "no-storage", "message": "...", "retryable": false}, "ms": 2}
+}
+{
+  "type": "snapshot_restored",
+  "report": {"status": "conversation-only", "why": "no-storage", "message": "..."}
 }
 ```
 

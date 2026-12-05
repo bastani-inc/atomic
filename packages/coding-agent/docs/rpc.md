@@ -4,7 +4,7 @@ sidebarTitle: "Drive over RPC"
 description: "Drive a long-lived Atomic process over stdin and stdout using newline-delimited JSON commands, concurrency lanes, and streamed events."
 ---
 
-This guide is for developers integrating Atomic into editors, integrated development environments (IDEs), custom UIs, or non-Node.js services. By the end of this page, you can start Atomic in headless Remote Procedure Call (RPC) mode, send correlated JSON Lines (JSONL) commands, wait reliably for turns to settle, follow strict framing rules, and shut down the process cleanly.
+This guide is for developers integrating Atomic into editors, integrated development environments (IDEs), custom UIs, or non-Node.js services. By the end of this page, you can start Atomic in headless Remote Procedure Call (RPC) mode, send correlated JSON Lines (JSONL) commands, manage worktree snapshots and rotating credentials over RPC, wait reliably for turns to settle, follow strict framing rules, and shut down the process cleanly.
 
 If you are building a Node.js or TypeScript app, you can embed `AgentSession` in-process with the [TypeScript SDK](/sdk) or use the typed `RpcClient` in [Connect with RPC clients](/rpc/examples). To compare all four programmatic modes, see [Choose an integration mode](/programmatic).
 
@@ -35,7 +35,7 @@ Before you launch an RPC process, confirm that you have:
 To launch Atomic in headless RPC mode, run:
 
 ```bash
-atomic --mode rpc [options]
+atomic --mode rpc [OPTIONS]
 ```
 
 Common startup options from `atomic --help` include:
@@ -51,6 +51,7 @@ Common startup options from `atomic --help` include:
 - `--session-store <path>`: Select a SQLite session database file (can't be combined with `--session-dir` or `--no-session`).
 - `--session-prefix <prefix>`: Set a table prefix for `--session-store` (defaults to empty).
 - `--storage <json>` or `--storage-file <path>`: Select session storage for this process.
+- `--snapshots`, `--no-snapshots`, `--snapshots-storage <url>`, `--snapshots-base-storage <url>`, `--snapshots-credential-file <path>`, `--snapshots-base-credential-file <path>`, `--snapshots-chain <id>`, or `--snapshots-engine <mode>`: Configure worktree snapshot storage for this process (see [Worktree snapshots over RPC](#worktree-snapshots-over-rpc) and [Store snapshots in the cloud](/worktree-snapshots/cloud-storage)).
 - `--tools <tools>`, `--no-tools`, `--no-builtin-tools`, or `--exclude-tools <tools>`: Control which tools are active.
 
 <Note>
@@ -87,7 +88,7 @@ Atomic dispatches stdin frames across two lanes so cancellations and extension U
 
 | Lane | Commands | Behavior |
 | --- | --- | --- |
-| **Sequential first-in, first-out (FIFO) lane** | Ordinary commands (`get_state`, `set_model`, `switch_session`, `compact`, `prompt`, and similar commands) | Runs strictly one at a time in arrival order. `prompt` responds after preflight completes and detaches immediately so later commands run while the turn streams. In standalone RPC mode, `compact` holds this lane until compaction completes. |
+| **Sequential first-in, first-out (FIFO) lane** | Ordinary commands (`get_state`, `set_model`, `switch_session`, `compact`, `set_snapshots`, `save_snapshot`, `prompt`, and similar commands) | Runs strictly one at a time in arrival order. `prompt` responds after preflight completes and detaches immediately so later commands run while the turn streams. In standalone RPC mode, `compact` holds this lane until compaction completes. |
 | **Concurrent / control lane** | Interrupts (`abort`, `cancel_login_provider`, `abort_compaction`, `abort_branch_summary`, `abort_retry`, `abort_bash`, `pause_queued_messages`, `resume_queued_messages`, `clear_queue`), `extension_ui_response`, and concurrent commands (`bash`, `user_bash`, `refresh_models`, `list_usage_accounts`, `get_usage`, `set_compaction_model`, `set_decision_model`, `start_pending_recovery`, `start_pending_recovery_restore`, `stop_all_background`) | Bypasses the sequential queue and runs immediately even while an ordinary command (such as `compact` or a slow `switch_session`) is in flight. |
 
 Because the first sequential frame starts synchronously before the next line is read, a follow-up interrupt sent immediately after a command can't overtake the command's initialization.
@@ -105,6 +106,25 @@ Follow these client framing rules:
 <Warning>
 Node.js's `readline` module isn't protocol-compliant because it splits on `U+2028` and `U+2029`, which are valid unescaped inside JSON strings. Similarly, Python's `text=True` universal newlines mode splits on bare `\r`. Always read raw bytes and split strictly on `b"\n"`.
 </Warning>
+
+## Worktree snapshots over RPC
+
+Worktree snapshots are off by default on fresh installs and after upgrading from 0.10.x. In RPC mode, snapshots are effectively on (`enabled: true` in `get_state.snapshots`) only when requested on (`requested: true`) and backed by valid `storage`. If snapshots are requested on without valid storage, Atomic writes no snapshot data anywhere, reports one clear notice (and populates `get_state.snapshots.configError`), and keeps the RPC session running normally.
+
+Hosts running RPC inside untrusted workspaces should also set `ATOMIC_SETTINGS_SOURCES=env,flags` so project or user `settings.json` files can't override snapshot storage or `mountHelper`.
+
+The following RPC commands manage worktree snapshots for the active session:
+
+| Command | Purpose |
+| --- | --- |
+| `set_snapshots` | Updates session-scoped snapshot configuration (`enabled`, `storage`, `chain`, `credential`) without writing `settings.json` unless `"persist": true` is passed. Secrets in `credential` stay in memory and are never written to disk or echoed back. |
+| `get_state` | Returns `data.snapshots` showing both `requested` and effective `enabled` state, provenance (`source`, `storageSource`, `chainSource`), storage URL and type, active engine, non-secret `credential` metadata (`type`, `expiresAt`, `source`), `last` snapshot summary, and `configError` if misconfigured. |
+| `save_snapshot` | Saves a quiesced disk-image snapshot (`reason`: `"manual"` or `"release"`, optional `stopBackgroundWork` and `newChain`) and responds only after objects, manifest, and chain head are durable. |
+| `list_snapshots` | Lists retained generations and the store head summary (including opaque `attestation`) for the active or named `chain`. |
+| `rollback_snapshot` | Restores an earlier generation (`to`: generation number or snapshot ID) and publishes a new head at `head + 1` after mount succeeds. |
+| `fork_snapshot` | Starts generation 1 of a new chain from a stored generation (`fromChain`) or the current local worktree (`newChain: true`). |
+
+Atomic streams three snapshot events over stdout: `snapshot_saved`, `snapshot_save_failed` (with `report.error` including `code`, `message`, `retryable`, and optional `conflict`), and `snapshot_restored` (emitted once per session after binding with the open restore report). See [Worktree snapshots reference](/worktree-snapshots/reference) for exact request and response schemas.
 
 ## Shutdown and signals
 
