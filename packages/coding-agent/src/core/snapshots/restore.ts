@@ -114,8 +114,13 @@ function parseExpectOption(explicit: unknown, env: NodeJS.ProcessEnv | undefined
 
 function withoutLineage(
 	manifest: BlockdiffImageManifestV3,
-): Omit<BlockdiffImageManifestV3, "forkedFrom" | "rolledBackFromGeneration"> {
-	const { forkedFrom: _forkedFrom, rolledBackFromGeneration: _rolledBackFromGeneration, ...content } = manifest;
+): Omit<BlockdiffImageManifestV3, "forkedFrom" | "rolledBackFromGeneration" | "attestation"> {
+	const {
+		forkedFrom: _forkedFrom,
+		rolledBackFromGeneration: _rolledBackFromGeneration,
+		attestation: _attestation,
+		...content
+	} = manifest;
 	return content;
 }
 

@@ -742,6 +742,12 @@ export function validateImageManifestV3(
 			failCorrupt("forkedFrom is only allowed on generation 1 of a forked chain, with no history and no rollback");
 		}
 	}
+	if (
+		manifest.attestation !== undefined &&
+		(manifest.rolledBackFromGeneration !== undefined || manifest.forkedFrom !== undefined)
+	) {
+		failCorrupt("a rollback or fork generation carries an attestation the mount helper never made for it");
+	}
 	if (manifest.history !== undefined) {
 		if (!Array.isArray(manifest.history)) {
 			failCorrupt("history must be an array");
