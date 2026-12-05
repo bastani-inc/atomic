@@ -227,6 +227,36 @@ export function shellWords(command: string): string[] {
 
 // ---------------------------------------------------------------- checks
 
+function escapeRegExp(text: string): string {
+	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function editDistance(a: string, b: string): number {
+	let previous = Array.from({ length: b.length + 1 }, (_, index) => index);
+	for (let i = 1; i <= a.length; i++) {
+		const current = [i];
+		for (let j = 1; j <= b.length; j++) {
+			current[j] = Math.min(previous[j]! + 1, current[j - 1]! + 1, previous[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
+		}
+		previous = current;
+	}
+	return previous[b.length]!;
+}
+
+/** " Did you mean `x`?" for the closest known name within a few edits, or "". */
+function didYouMean(name: string, known: Iterable<string>, format = (value: string) => `\`${value}\``): string {
+	let best: string | undefined;
+	let bestDistance = Math.max(2, Math.floor(name.length / 4)) + 1;
+	for (const candidate of known) {
+		const distance = editDistance(name, candidate);
+		if (distance < bestDistance) {
+			best = candidate;
+			bestDistance = distance;
+		}
+	}
+	return best === undefined ? "" : ` Did you mean ${format(best)}?`;
+}
+
 function isShellFence(fence: string | undefined): boolean {
 	return (
 		fence !== undefined && ["", "bash", "sh", "shell", "console", "zsh", "powershell", "pwsh", "text"].includes(fence)
@@ -347,7 +377,7 @@ function checkSettings(context: Context, doc: DocFile, lines: readonly Line[]): 
 						doc.path,
 						row.line,
 						"setting",
-						`\`${key}\` is not a key in schemas/settings.schema.json. Fix the name, or add the setting to settings-schema.ts and run npm run generate:schemas.`,
+						`\`${key}\` is not a key in schemas/settings.schema.json. Fix the name, or add the setting to settings-schema.ts and run npm run generate:schemas.${didYouMean(key, facts.settings.keys())}`,
 					);
 					continue;
 				}
@@ -402,7 +432,13 @@ function checkCommands(context: Context, doc: DocFile, line: Line): void {
 		if (first !== undefined && /^[a-z][a-z-]*$/.test(first) && !removal) {
 			if (!facts.subcommands.has(first)) {
 				if (!exempt.covers("commands", first)) {
-					report(context, doc.path, line.number, "subcommand", `\`atomic ${first}\` is not a command the CLI dispatches.`);
+					report(
+						context,
+						doc.path,
+						line.number,
+						"subcommand",
+						`\`atomic ${first}\` is not a command the CLI dispatches.${didYouMean(first, facts.subcommands, (value) => `\`atomic ${value}\``)}`,
+					);
 				}
 				continue;
 			}
@@ -424,7 +460,11 @@ function checkCommands(context: Context, doc: DocFile, line: Line): void {
 					doc.path,
 					line.number,
 					"subcommand",
-					`\`atomic ${action}\` is not an action of \`atomic ${first}\` in its help text or parser.`,
+					`\`atomic ${action}\` is not an action of \`atomic ${first}\` in its help text or parser.${didYouMean(
+						action,
+						[...facts.subcommandActions].filter((pair) => pair.startsWith(`${first} `)),
+						(value) => `\`atomic ${value}\``,
+					)}`,
 				);
 			}
 		}
@@ -432,7 +472,13 @@ function checkCommands(context: Context, doc: DocFile, line: Line): void {
 		if (first === "snapshots" && second !== undefined && facts.snapshotFlags.size > 0) {
 			scope = second === "base" && words[3] !== undefined ? `base ${words[3]}` : second;
 			if (/^[a-z][a-z -]*$/.test(scope) && !facts.snapshotFlags.has(scope) && !removal) {
-				report(context, doc.path, line.number, "subcommand", `\`atomic snapshots ${scope}\` is not a snapshots subcommand.`);
+				report(
+					context,
+					doc.path,
+					line.number,
+					"subcommand",
+					`\`atomic snapshots ${scope}\` is not a snapshots subcommand.${didYouMean(scope, facts.snapshotFlags.keys(), (value) => `\`atomic snapshots ${value}\``)}`,
+				);
 			}
 		}
 		const scoped = scope !== undefined ? facts.snapshotFlags.get(scope) : undefined;
@@ -442,14 +488,26 @@ function checkCommands(context: Context, doc: DocFile, line: Line): void {
 			if (flag === undefined || flag === "--help") continue;
 			if (!facts.cliFlags.has(flag)) {
 				if (!exempt.covers("flags", flag)) {
-					report(context, doc.path, line.number, "flag", `\`${flag}\` is not parsed by any atomic command.`);
+					report(
+						context,
+						doc.path,
+						line.number,
+						"flag",
+						`\`${flag}\` is not parsed by any atomic command.${didYouMean(flag, facts.cliFlags)}`,
+					);
 				}
 			} else if (
 				scoped !== undefined &&
 				!scoped.has(flag) &&
 				!(flag === "--worktree" && facts.worktreeSubcommands.has(scope!.split(" ")[0]!))
 			) {
-				report(context, doc.path, line.number, "flag", `\`atomic snapshots ${scope}\` doesn't accept \`${flag}\`.`);
+				report(
+					context,
+					doc.path,
+					line.number,
+					"flag",
+					`\`atomic snapshots ${scope}\` doesn't accept \`${flag}\`.${didYouMean(flag, scoped)}`,
+				);
 			}
 		}
 	}
@@ -470,7 +528,7 @@ function checkEnvVars(context: Context, doc: DocFile, line: Line): void {
 			"env",
 			name.startsWith("PI_") && facts.envReads.has(`ATOMIC_${name.slice(3)}`)
 				? `\`${name}\` is not read: the source reads only ATOMIC_${name.slice(3)}, without the legacy PI_ name.`
-				: `\`${name}\` is not read or set anywhere in the source.`,
+				: `\`${name}\` is not read or set anywhere in the source.${didYouMean(name, [...facts.envReads.keys(), ...facts.envNames])}`,
 		);
 	}
 }
@@ -494,7 +552,13 @@ function checkRpc(context: Context, doc: DocFile, lines: readonly Line[]): void 
 	}
 	for (const [name, line] of documented) {
 		if (!facts.rpcCommands.has(name)) {
-			report(context, doc.path, line, "rpc", `\`${name}\` is not in the RpcCommand union (rpc-types.ts).`);
+			report(
+				context,
+				doc.path,
+				line,
+				"rpc",
+				`\`${name}\` is not in the RpcCommand union (rpc-types.ts).${didYouMean(name, facts.rpcCommands)}`,
+			);
 		}
 	}
 	for (const name of facts.rpcCommands) {
@@ -517,7 +581,13 @@ function checkSlashCommands(context: Context, doc: DocFile, lines: readonly Line
 				const name = /^\/([a-z][a-z0-9-]*)(?:\s|$)/.exec(span)?.[1];
 				if (name === undefined || context.facts.slashCommands.has(name)) continue;
 				if (context.exempt.covers("slashCommands", name)) continue;
-				report(context, doc.path, row.line, "slash command", `\`/${name}\` is not a built-in, bundled or registered command.`);
+				report(
+					context,
+					doc.path,
+					row.line,
+					"slash command",
+					`\`/${name}\` is not a built-in, bundled or registered command.${didYouMean(name, context.facts.slashCommands, (value) => `\`/${value}\``)}`,
+				);
 			}
 		}
 	}
@@ -531,12 +601,18 @@ function checkEvents(context: Context, doc: DocFile, lines: readonly Line[]): vo
 		if (!heading) continue;
 		for (const name of heading[1]!.match(/[a-z]+(?:_[a-z]+)+/g) ?? []) {
 			if (!facts.extensionEvents.has(name)) {
-				report(context, doc.path, line.number, "event", `\`${name}\` is not an ExtensionAPI.on event.`);
+				report(
+					context,
+					doc.path,
+					line.number,
+					"event",
+					`\`${name}\` is not an ExtensionAPI.on event.${didYouMean(name, facts.extensionEvents)}`,
+				);
 			}
 		}
 	}
 	for (const name of facts.extensionEvents) {
-		if (!doc.text.includes(`\`${name}\``) && !new RegExp(`^#+ .*\\b${name}\\b`, "m").test(doc.text)) {
+		if (!doc.text.includes(`\`${name}\``) && !new RegExp(`^#+ .*\\b${escapeRegExp(name)}\\b`, "m").test(doc.text)) {
 			report(context, doc.path, 1, "event", `Extension event \`${name}\` is not documented here.`);
 		}
 	}
@@ -548,7 +624,13 @@ function checkKeybindings(context: Context, doc: DocFile, lines: readonly Line[]
 		for (const row of table.rows) {
 			for (const id of codeSpans(row.cells[0] ?? "").filter((span) => /^[a-z]+(?:\.[A-Za-z0-9]+)+$/.test(span))) {
 				if (!context.facts.keybindingIds.has(id)) {
-					report(context, doc.path, row.line, "keybinding", `\`${id}\` is not a keybinding ID.`);
+					report(
+						context,
+						doc.path,
+						row.line,
+						"keybinding",
+						`\`${id}\` is not a keybinding ID.${didYouMean(id, context.facts.keybindingIds)}`,
+					);
 				}
 			}
 		}
@@ -574,7 +656,11 @@ function checkScriptsAndPaths(context: Context, doc: DocFile, line: Line): void 
 				doc.path,
 				line.number,
 				"npm script",
-				`\`npm run ${script}\` names no script in ${workspace ?? "any package.json"}.`,
+				`\`npm run ${script}\` names no script in ${workspace ?? "any package.json"}.${didYouMean(
+					script,
+					names.flatMap((name) => [...(facts.npmScripts.get(name) ?? [])]),
+					(value) => `\`npm run ${value}\``,
+				)}`,
 			);
 		}
 	}
@@ -1013,7 +1099,8 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 		const name = pending.pop()!;
 		if (seen.has(name)) continue;
 		seen.add(name);
-		const body = new RegExp(`^export type ${name} =([\\s\\S]*?)\\n(?=[^\\t |\\n])`, "m").exec(rpcSources)?.[1] ?? "";
+		const union = new RegExp(`^export type ${escapeRegExp(name)} =([\\s\\S]*?)\\n(?=[^\\t |\\n])`, "m");
+		const body = union.exec(rpcSources)?.[1] ?? "";
 		for (const match of body.matchAll(/type: "([a-z_]+)"/g)) rpcCommands.add(match[1]!);
 		for (const match of body.matchAll(/^\s*\|\s*([A-Z]\w*Command)\s*$/gm)) pending.push(match[1]!);
 	}

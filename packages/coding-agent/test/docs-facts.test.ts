@@ -179,7 +179,7 @@ describe("docs facts check", () => {
 			};
 			const findings = checkDocs(codeFacts, [doc]);
 			assert.deepEqual(only(findings, "subcommand"), [
-				"1: `atomic storage stats` is not an action of `atomic storage` in its help text or parser.",
+				"1: `atomic storage stats` is not an action of `atomic storage` in its help text or parser. Did you mean `atomic storage status`?",
 				"1: `atomic stash` is not a command the CLI dispatches.",
 				"1: `atomic snapshots base garbage` is not a snapshots subcommand.",
 			]);
@@ -195,7 +195,7 @@ describe("docs facts check", () => {
 				text: "```bash\natomic snapshots save \\\n  --json \\\n  --frce\n```\n",
 			};
 			assert.deepEqual(only(checkDocs(codeFacts, [doc]), "flag"), [
-				"2: `--frce` is not parsed by any atomic command.",
+				"2: `--frce` is not parsed by any atomic command. Did you mean `--force`?",
 			]);
 		});
 
@@ -241,7 +241,7 @@ describe("docs facts check", () => {
 				text: "`ATOMIC_DEBUGG` and `PI_CRASH_AT` and `ATOMIC_CRASH_AT`\n",
 			};
 			assert.deepEqual(only(checkDocs(codeFacts, [doc]), "env"), [
-				"1: `ATOMIC_DEBUGG` is not read or set anywhere in the source.",
+				"1: `ATOMIC_DEBUGG` is not read or set anywhere in the source. Did you mean `ATOMIC_DEBUG`?",
 				"1: `PI_CRASH_AT` is not read: the source reads only ATOMIC_CRASH_AT, without the legacy PI_ name.",
 			]);
 		});
@@ -279,7 +279,7 @@ describe("docs facts check", () => {
 				text: "## Commands\n\n#### prmpt\n\n#### get_state\n",
 			};
 			assert.deepEqual(only(checkDocs(codeFacts, [doc]), "rpc"), [
-				"3: `prmpt` is not in the RpcCommand union (rpc-types.ts).",
+				"3: `prmpt` is not in the RpcCommand union (rpc-types.ts). Did you mean `prompt`?",
 				'1: RPC command `prompt` has no heading under "## Commands" and isn\'t in the internal-commands note.',
 				'1: RPC command `agent_view_open` has no heading under "## Commands" and isn\'t in the internal-commands note.',
 				'1: RPC command `set_viewed_agent` has no heading under "## Commands" and isn\'t in the internal-commands note.',
@@ -297,7 +297,7 @@ describe("docs facts check", () => {
 				slashCommands: { clear: "An example extension command." },
 			});
 			assert.deepEqual(only(findings, "slash command"), [
-				"4: `/modle` is not a built-in, bundled or registered command.",
+				"4: `/modle` is not a built-in, bundled or registered command. Did you mean `/model`?",
 			]);
 		});
 
@@ -321,7 +321,7 @@ describe("docs facts check", () => {
 				text: "| Keybinding ID | Default | Description |\n| --- | --- | --- |\n| `app.clear` | `ctrl+c` | Clear |\n| `app.clean` | `ctrl+c` | Typo |\n",
 			};
 			assert.deepEqual(only(checkDocs(facts({ keybindingIds: new Set(["app.clear"]) }), [doc]), "keybinding"), [
-				"4: `app.clean` is not a keybinding ID.",
+				"4: `app.clean` is not a keybinding ID. Did you mean `app.clear`?",
 			]);
 		});
 	});
@@ -493,7 +493,7 @@ describe("docs facts check on a small repository", () => {
 			findings.map((finding) => `${finding.line} ${finding.check}: ${finding.message}`),
 			[
 				"3 flag: `--git-common-dir` is not parsed by any atomic command.",
-				"4 flag: `--dry-runn` is not parsed by any atomic command.",
+				"4 flag: `--dry-runn` is not parsed by any atomic command. Did you mean `--dry-run`?",
 				"7 subcommand: `atomic snapshots base garbage` is not a snapshots subcommand.",
 				"10 env: `PI_FIXTURE_CRASH` is not read: the source reads only ATOMIC_FIXTURE_CRASH, without the legacy PI_ name.",
 			],
