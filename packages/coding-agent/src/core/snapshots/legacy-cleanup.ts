@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { open, readFile, rename, stat, unlink } from "node:fs/promises";
+import { open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { LEGACY_SNAPSHOT_TOMBSTONE_TYPE } from "./types.js";
 
@@ -269,6 +269,9 @@ export async function sweepLegacySessionInJsonl(
 		}
 
 		const content = await readFile(sessionFilePath, "utf8");
+		if (!content.includes(`"${LEGACY_SNAPSHOT_ENTRY_TYPE}"`)) {
+			return { rewritten: false, tombstonedEntries: 0, skippedReason: "no-legacy-entries" };
+		}
 		const lines = content.split("\n");
 		let tombstonedEntries = 0;
 		const rewrittenLines: string[] = [];
@@ -329,4 +332,35 @@ export async function sweepLegacySessionInJsonl(
 		return { rewritten: false, tombstonedEntries: 0, skippedReason: "lock-unavailable" };
 	}
 	return locked.value!;
+}
+
+/**
+ * The file in a JSONL session directory where the background cleanup records that every session file whose status last
+ * changed (`ctime`) before `cleanBeforeMs` holds no old snapshot entry, so later passes read only files changed since.
+ * A file's status time moves on every write, rename and timestamp change, so a file copied in with an old modification
+ * time is still read.
+ */
+export const LEGACY_JSONL_SWEEP_MARKER = ".legacy-snapshot-sweep.json";
+
+export async function readLegacyJsonlSweepMarker(directory: string): Promise<number> {
+	try {
+		const parsed = JSON.parse(await readFile(join(directory, LEGACY_JSONL_SWEEP_MARKER), "utf8")) as {
+			cleanBeforeMs?: unknown;
+		};
+		return typeof parsed.cleanBeforeMs === "number" && Number.isFinite(parsed.cleanBeforeMs)
+			? parsed.cleanBeforeMs
+			: 0;
+	} catch {
+		return 0;
+	}
+}
+
+export async function writeLegacyJsonlSweepMarker(directory: string, cleanBeforeMs: number): Promise<void> {
+	const tmp = join(directory, `${LEGACY_JSONL_SWEEP_MARKER}.${process.pid}-${randomUUID()}.tmp`);
+	try {
+		await writeFile(tmp, JSON.stringify({ cleanBeforeMs }), { mode: 0o600 });
+		await rename(tmp, join(directory, LEGACY_JSONL_SWEEP_MARKER));
+	} catch {
+		await unlink(tmp).catch(() => {});
+	}
 }
