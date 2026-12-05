@@ -54,6 +54,7 @@ import {
 	platformImageFormat,
 	readBackingFileStamp,
 	readFdStatStamp,
+	remountAfterFailedRelease,
 	resolveMountController,
 	sameBackingFileStamp,
 	supportsTurnEndSnapshots,
@@ -73,6 +74,7 @@ import {
 	writePendingSaveMarker,
 } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
+import { type TurnEndSupport, turnEndSupportForWorktree } from "./turn-end.js";
 import {
 	assertValidBaseId,
 	type BlockdiffImageBaseRef,
@@ -83,6 +85,7 @@ import {
 	type ListSnapshotGenerationsOptions,
 	type PrepareSnapshotBaseOptions,
 	type SaveSnapshotOptions,
+	type SnapshotCheckpointContext,
 	SnapshotError,
 	type SnapshotGenerationRecord,
 	type SnapshotHeadSummary,
@@ -1222,6 +1225,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 	let store: SnapshotObjectStore | undefined;
 	let baseStore: SnapshotObjectStore | undefined;
 	let tempDir: string | undefined;
+	let releaseDismount: SnapshotCheckpointContext | undefined;
 
 	try {
 		const { worktreeId, stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint);
@@ -1508,9 +1512,6 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				!config.mountHelper &&
 				!(typeof controller.isMounted === "function" ? await controller.isMounted(mountPoint) : false),
 		);
-		// Capture backing image stat stamp AT the quiesce boundary (never after post-thaw upload!)
-		// so any write landing after thaw during upload is guaranteed to register as dirty.
-		const preQuiesceStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
 		const quiescedOutcome = await (preMountedRawOnly
 			? (async () => {
 					await fdatasyncFile(imagePath);
@@ -1534,8 +1535,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						? (await sha256FileStreaming(imagePath, options.signal)).sha256
 						: undefined;
 					return {
-						value: { created, targetRawSha256, attestation: undefined as unknown, cleanImageStamp: pre },
+						value: { created, targetRawSha256, attestation: undefined as unknown },
 						liveStillMounted: false,
+						cleanImageStamp: pre,
 					};
 				})()
 			: withQuiescedImage(
@@ -1571,12 +1573,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							const targetRawSha256 = options.verifyTarget
 								? (await sha256FdStreaming(target.fd, options.signal)).sha256
 								: undefined;
-							return {
-								created,
-								targetRawSha256,
-								attestation: target.attestation,
-								cleanImageStamp: preQuiesceStamp,
-							};
+							return { created, targetRawSha256, attestation: target.attestation };
 						}
 						const targetPath = target.path ?? imagePath;
 						const pre = await readBackingFileStamp(targetPath);
@@ -1598,17 +1595,19 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						const targetRawSha256 = options.verifyTarget
 							? (await sha256FileStreaming(targetPath, options.signal)).sha256
 							: undefined;
-						return {
-							created,
-							targetRawSha256,
-							attestation: target.attestation,
-							cleanImageStamp: targetPath === imagePath ? pre : preQuiesceStamp,
-						};
+						return { created, targetRawSha256, attestation: target.attestation };
 					},
 				));
 
-		const { created, targetRawSha256, attestation, cleanImageStamp } = quiescedOutcome.value;
+		const { created, targetRawSha256, attestation } = quiescedOutcome.value;
+		// The clean stamp is the image's stamp when the diffed content was fixed (see withQuiescedImage), so
+		// a write made while the snapshot uploads still counts as unsaved, also when a restart adopts the
+		// pending save below.
+		const cleanImageStamp = quiescedOutcome.cleanImageStamp;
 		const liveStillMounted = quiescedOutcome.liveStillMounted;
+		if (releaseMount && !preMountedRawOnly && !liveStillMounted) {
+			releaseDismount = { imagePath, mountPoint, format, chain, generation: nextGenNumber, baseId: baseRef.baseId };
+		}
 		const fallbackReason = created.fallbackReason;
 		const rawBdiffSha256 = created.bdiffSha256 ?? (await sha256FileStreaming(rawBdiffPath, options.signal)).sha256;
 		const rawBdiffBytes = created.bdiffFileBytes;
@@ -1672,7 +1671,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					});
 			if (baseAlive) {
 				if (releaseMount && liveStillMounted) {
-					await controller.unmount({ imagePath, mountPoint, format, signal: options.signal });
+					await controller.unmount({ imagePath, mountPoint, format });
 				}
 				return {
 					saved: true,
@@ -1895,8 +1894,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		};
 		const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
 		const expectedManifestSha256 = sha256Bytes(manifestBytes);
-		// Record pending save intent BEFORE head CAS using the quiesced cleanImageStamp so any
-		// post-thaw write during upload still reads as dirty, and crashes after CAS recover cleanly.
+		// Record pending save intent BEFORE head CAS so a crash or lost reply after CAS succeeds
+		// is recognized as this worktree's own write and repairs chain.json idempotently on restart.
 		await writePendingSaveMarker(stateDir, {
 			version: 2,
 			worktreeId,
@@ -2030,14 +2029,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			throw publishErr;
 		}
 
-		// Only detach the live mount on release AFTER storage commit + CAS have durably succeeded.
-		if (releaseMount && liveStillMounted) {
-			await controller.unmount({ imagePath, mountPoint, format, signal: options.signal });
-		}
-
 		const nextGeneration = published.headGeneration ?? nextGenNumber;
-		// Record the stamp captured at the quiesce boundary (never post-upload!) so edits written
-		// after thaw during a continuing save are never misclassified as clean.
 		await writeChainMarker(stateDir, {
 			version: 2,
 			worktreeId,
@@ -2060,6 +2052,12 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		await clearPendingSaveMarker(stateDir);
 		await registerMountBinding(config.imageDir, mountPoint, worktreeId);
 
+		// Detach the live mount on release only after the new head and this worktree's marker are written,
+		// so a failed detach can be retried as an unchanged save.
+		if (releaseMount && liveStillMounted) {
+			await controller.unmount({ imagePath, mountPoint, format });
+		}
+
 		return {
 			saved: true,
 			partial: false,
@@ -2080,7 +2078,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			ms: Math.round(performance.now() - started),
 		};
 	} catch (error) {
-		const err = toSnapshotError(error);
+		const err = releaseDismount
+			? await remountAfterFailedRelease(controller, releaseDismount, toSnapshotError(error))
+			: toSnapshotError(error);
 		return {
 			saved: false,
 			omitted: err.code === "changed-during-save" ? [{ reason: "changed-during-save" }] : [],
@@ -2091,6 +2091,41 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
 		if (baseStore && baseStore !== store) await baseStore.close().catch(() => {});
 		if (store) await store.close().catch(() => {});
+	}
+}
+
+/**
+ * Whether the worktree at `cwd` takes automatic turn-end snapshots, and a plain note when it does
+ * not. The session's turn-end gate and `snapshots status` both use this, so they always agree.
+ * Never throws: settings that fail to load mean no turn-end snapshots.
+ */
+export async function turnEndSnapshotSupport(options: {
+	readonly cwd: string;
+	readonly agentDir?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly cli?: SnapshotSdkOptions;
+	readonly snapshots?: SnapshotSdkOptions;
+	readonly rpc?: SnapshotSdkOptions;
+}): Promise<TurnEndSupport> {
+	const controller = options.snapshots?.mountController;
+	try {
+		const config = await resolveEffectiveSnapshotConfig({
+			cwd: resolve(options.cwd),
+			agentDir: options.agentDir ?? getAgentDir(),
+			env: options.env ?? process.env,
+			cli: options.cli,
+			sdk: options.snapshots,
+			rpc: options.rpc,
+			requireStorageWhenEnabled: false,
+		});
+		return await turnEndSupportForWorktree({
+			cwd: resolve(options.cwd),
+			imageDir: config.imageDir,
+			...(config.mountHelper ? { mountHelper: config.mountHelper } : {}),
+			...(controller ? { controller } : {}),
+		});
+	} catch {
+		return supportsTurnEndSnapshots(process.platform, controller);
 	}
 }
 
@@ -2108,7 +2143,14 @@ export async function snapshotStatusInternal(
 	const agentDir = options.agentDir ?? getAgentDir();
 	const env = options.env ?? process.env;
 	const imageFormat = platformImageFormat();
-	const turnEnd = supportsTurnEndSnapshots(process.platform, options.snapshots?.mountController);
+	const turnEnd = await turnEndSnapshotSupport({
+		cwd,
+		agentDir,
+		env,
+		cli: options.cli,
+		snapshots: options.snapshots,
+		rpc: options.rpc,
+	});
 
 	let config: ResolvedSnapshotStorageConfig;
 	try {
@@ -2186,11 +2228,6 @@ export async function snapshotStatusInternal(
 	} catch {
 		// Directory may not exist or be unreadable.
 	}
-	const resolvedTurnEnd = supportsTurnEndSnapshots(process.platform, options.snapshots?.mountController, {
-		availableEngine,
-		mountHelper: config.mountHelper,
-		fsType,
-	});
 
 	let last: SnapshotStatusReport["last"];
 	let markerChain: string | undefined;
@@ -2309,8 +2346,8 @@ export async function snapshotStatusInternal(
 		baseCacheDir: config.baseCacheDir,
 		imageDir: config.imageDir,
 		...(config.mountHelper ? { mountHelper: config.mountHelper } : {}),
-		turnEndSupported: resolvedTurnEnd.supported,
-		...(resolvedTurnEnd.note ? { turnEndNote: resolvedTurnEnd.note } : {}),
+		turnEndSupported: turnEnd.supported,
+		...(turnEnd.note ? { turnEndNote: turnEnd.note } : {}),
 		...(behind ? { behind } : {}),
 		...(removedSettings.length > 0 ? { removedSettings } : {}),
 		...(config.credentialSummary

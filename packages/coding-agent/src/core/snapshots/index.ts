@@ -46,6 +46,7 @@ export {
 	snapshotStatus,
 	snapshotStatusInternal,
 	snapshotTempRoot,
+	turnEndSnapshotSupport,
 } from "./capture.js";
 export {
 	compressFileZstd,
@@ -66,9 +67,13 @@ export {
 	imageExtensionForFormat,
 	PINNED_XFS_MKFS_ARGS,
 	platformImageFormat,
+	probeQuickImageCopy,
+	type QuickImageCopyProbe,
+	type QuiescedImageOutcome,
 	type QuiescedImageTarget,
 	readBackingFileStamp,
 	readFdStatStamp,
+	remountAfterFailedRelease,
 	resolveMountController,
 	runCommandAsync,
 	sameBackingFileStamp,

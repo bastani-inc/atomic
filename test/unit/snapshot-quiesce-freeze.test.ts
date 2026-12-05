@@ -1,0 +1,468 @@
+import assert from "node:assert/strict";
+import {
+	closeSync,
+	copyFileSync,
+	existsSync,
+	constants as fsConstants,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+	writeSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+	initSnapshotWorktree,
+	prepareSnapshotBase,
+	restoreSnapshot,
+	type SnapshotMountContext,
+	type SnapshotMountController,
+	saveSnapshot,
+	snapshotStatus,
+} from "@bastani/atomic";
+import { afterEach, describe, test } from "vitest";
+import { openSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
+import {
+	isSnapshotError,
+	readBackingFileStamp,
+	turnEndSnapshotSupport,
+	withQuiescedImage,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+function makeTempDir(prefix: string, baseDir = tmpdir()): string {
+	const dir = mkdtempSync(join(baseDir, prefix));
+	tempDirs.push(dir);
+	return dir;
+}
+
+/** Independent check: can `dir` make a reflink copy (the copy a save takes of the disk image)? */
+function canReflinkIn(dir: string): boolean {
+	const source = join(dir, `.quiesce-test-probe-${process.pid}-${Math.random().toString(16).slice(2)}`);
+	try {
+		writeFileSync(source, Buffer.alloc(4096, 0x61));
+		copyFileSync(source, `${source}.copy`, fsConstants.COPYFILE_FICLONE_FORCE);
+		return true;
+	} catch {
+		return false;
+	} finally {
+		rmSync(source, { force: true });
+		rmSync(`${source}.copy`, { force: true });
+	}
+}
+
+function findFolder(reflink: boolean): string | undefined {
+	const candidates = [process.env.ATOMIC_BLOCKDIFF_XFS_DIR, tmpdir(), "/dev/shm", process.cwd()];
+	for (const candidate of candidates) {
+		if (candidate && existsSync(candidate) && canReflinkIn(candidate) === reflink) return candidate;
+	}
+	return undefined;
+}
+
+const reflinkFolder = findFolder(true);
+const plainFolder = findFolder(false);
+
+function writeBlock(path: string, offset: number, fill: number, length = 4096): void {
+	const fd = openSync(path, "r+");
+	try {
+		writeSync(fd, Buffer.alloc(length, fill), 0, length, offset);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+function byteAt(path: string, offset: number): number {
+	return readFileSync(path)[offset]!;
+}
+
+/** A host controller that pauses the worktree with freeze/thaw and has no checkpoint of its own. */
+function freezeOnlyController(
+	events: string[],
+	options: { readonly failThaw?: boolean } = {},
+): SnapshotMountController {
+	return {
+		async mount() {
+			events.push("mount");
+		},
+		async unmount() {
+			events.push("unmount");
+		},
+		async freeze() {
+			events.push("freeze");
+		},
+		async thaw() {
+			events.push("thaw");
+			if (options.failThaw) throw new Error("thaw refused");
+		},
+		async isMounted() {
+			return true;
+		},
+	};
+}
+
+function makeImage(dir: string): { readonly imagePath: string; readonly mountPoint: string } {
+	const imagePath = join(dir, "worktree.img");
+	writeFileSync(imagePath, Buffer.alloc(64 * 1024, 0x41));
+	const mountPoint = join(dir, "mnt");
+	mkdirSync(mountPoint, { recursive: true });
+	return { imagePath, mountPoint };
+}
+
+function quiesceContext(imagePath: string, mountPoint: string) {
+	return { imagePath, mountPoint, format: "xfs-raw" as const, chain: "c", generation: 1, baseId: "base-x" };
+}
+
+describe("a save pauses the worktree only for a point-in-time copy of its disk image", () => {
+	test.skipIf(!reflinkFolder)(
+		"pauses only while copying, diffs the copy after resuming, and removes the copy",
+		async () => {
+			const dir = makeTempDir("atomic-quiesce-copy-", reflinkFolder);
+			const { imagePath, mountPoint } = makeImage(dir);
+			const events: string[] = [];
+			let stampBeforeWrite: Awaited<ReturnType<typeof readBackingFileStamp>> | undefined;
+
+			const outcome = await withQuiescedImage(
+				freezeOnlyController(events),
+				quiesceContext(imagePath, mountPoint),
+				{ releaseMount: false, keepMountedAfterSave: true },
+				async (target) => {
+					events.push("diff");
+					assert.ok(target.path && target.path !== imagePath, "the diff must read a copy, not the live image");
+					stampBeforeWrite = await readBackingFileStamp(imagePath);
+					writeBlock(imagePath, 0, 0x42);
+					return byteAt(target.path, 0);
+				},
+			);
+
+			assert.deepEqual(events, ["freeze", "thaw", "diff"]);
+			assert.equal(outcome.value, 0x41, "a write after the pause must not reach the copy being diffed");
+			assert.equal(outcome.liveStillMounted, true);
+			assert.deepEqual(outcome.cleanImageStamp, stampBeforeWrite);
+			assert.notDeepEqual(outcome.cleanImageStamp, await readBackingFileStamp(imagePath));
+			assert.deepEqual(
+				readdirSync(dir).filter((name) => name.startsWith(".atomic-")),
+				[],
+				"the copy and probe files are removed",
+			);
+		},
+	);
+
+	test.skipIf(!plainFolder)(
+		"refuses before pausing anything when the image folder can't make a quick copy",
+		async () => {
+			const dir = makeTempDir("atomic-quiesce-plain-", plainFolder);
+			const { imagePath, mountPoint } = makeImage(dir);
+			const events: string[] = [];
+			let diffed = false;
+
+			const error = await withQuiescedImage(
+				freezeOnlyController(events),
+				quiesceContext(imagePath, mountPoint),
+				{ releaseMount: false, keepMountedAfterSave: true },
+				async () => {
+					diffed = true;
+				},
+			).then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+
+			assert.ok(isSnapshotError(error), String(error));
+			assert.equal(error.code, "no-quick-copy");
+			assert.ok(error.message.includes(dir), error.message);
+			assert.match(error.message, /XFS \(formatted with reflink=1\) or btrfs/u);
+			assert.deepEqual(events, [], "nothing is paused or detached");
+			assert.equal(diffed, false);
+		},
+	);
+
+	test.skipIf(!reflinkFolder)(
+		"reports a failed resume instead of diffing as if the worktree were writable",
+		async () => {
+			const dir = makeTempDir("atomic-quiesce-thaw-", reflinkFolder);
+			const { imagePath, mountPoint } = makeImage(dir);
+			const events: string[] = [];
+
+			const error = await withQuiescedImage(
+				freezeOnlyController(events, { failThaw: true }),
+				quiesceContext(imagePath, mountPoint),
+				{ releaseMount: false, keepMountedAfterSave: true },
+				async () => {
+					events.push("diff");
+				},
+			).then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+
+			assert.ok(isSnapshotError(error), String(error));
+			assert.match(error.message, /may still be paused/u);
+			assert.deepEqual(events, ["freeze", "thaw"]);
+		},
+	);
+});
+
+describe("turn-end snapshots follow the image folder's quick copy", () => {
+	async function turnEndFor(imageDir: string, controller?: SnapshotMountController) {
+		const root = makeTempDir("atomic-turnend-");
+		const agentDir = join(root, "agent");
+		const cwd = join(root, "worktree");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(imageDir, { recursive: true });
+		const snapshots = {
+			enabled: true,
+			storage: pathToFileURL(join(root, "store")).toString(),
+			imageDir,
+			...(controller ? { mountController: controller } : {}),
+		};
+		const support = await turnEndSnapshotSupport({ cwd, agentDir, env: {}, snapshots });
+		const status = await snapshotStatus({ cwd, agentDir, env: {}, snapshots });
+		return { support, status };
+	}
+
+	test.skipIf(!plainFolder)(
+		"are off, with the folder and the fix in status, when the folder can't make a quick copy",
+		async () => {
+			const imageDir = join(makeTempDir("atomic-turnend-plain-", plainFolder), "images");
+			const { support, status } = await turnEndFor(imageDir, freezeOnlyController([]));
+
+			assert.equal(support.supported, false);
+			assert.ok(support.note?.includes(imageDir), support.note);
+			assert.match(support.note ?? "", /saved when the session sleeps or closes/u);
+			assert.equal(status.turnEndSupported, false);
+			assert.equal(status.turnEndNote, support.note);
+		},
+	);
+
+	test.skipIf(!reflinkFolder)("are on when the folder can make a quick copy", async () => {
+		const imageDir = join(makeTempDir("atomic-turnend-reflink-", reflinkFolder), "images");
+		const { support, status } = await turnEndFor(imageDir, freezeOnlyController([]));
+
+		assert.deepEqual(support, { supported: true });
+		assert.equal(status.turnEndSupported, true);
+		assert.equal(status.turnEndNote, undefined);
+	});
+
+	test.skipIf(process.platform !== "linux" || !plainFolder)(
+		"are off for the built-in Linux mount when the folder can't make a quick copy",
+		async () => {
+			const imageDir = join(makeTempDir("atomic-turnend-linux-", plainFolder), "images");
+			const { support, status } = await turnEndFor(imageDir);
+
+			assert.equal(support.supported, false);
+			assert.equal(status.turnEndSupported, false);
+		},
+	);
+});
+
+/** A file-backed mount controller: "mounted" is a flag, the worktree's bytes live in the image file. */
+function fileBackedController(options: {
+	readonly checkpoint?: boolean;
+	readonly afterCheckpointCopy?: () => void;
+	readonly onUnmount?: () => Promise<void>;
+}): { readonly controller: SnapshotMountController; readonly mounted: Set<string>; readonly calls: string[] } {
+	const mounted = new Set<string>();
+	const calls: string[] = [];
+	const controller: SnapshotMountController = {
+		async createImage({ imagePath, sizeBytes }) {
+			const fd = openSync(imagePath, "w");
+			try {
+				writeSync(fd, Buffer.alloc(4096, 0x11), 0, 4096, 0);
+				writeSync(fd, Buffer.from("END!"), 0, 4, sizeBytes - 4);
+			} finally {
+				closeSync(fd);
+			}
+		},
+		async mount({ mountPoint }: SnapshotMountContext) {
+			calls.push("mount");
+			mkdirSync(mountPoint, { recursive: true });
+			mounted.add(mountPoint);
+		},
+		async unmount({ mountPoint }: SnapshotMountContext) {
+			calls.push("unmount");
+			await options.onUnmount?.();
+			mounted.delete(mountPoint);
+		},
+		async isMounted(mountPoint) {
+			return mounted.has(mountPoint);
+		},
+	};
+	if (options.checkpoint) {
+		let copies = 0;
+		controller.checkpoint = async ({ imagePath }) => {
+			calls.push("checkpoint");
+			copies += 1;
+			const clonePath = `${imagePath}.ckpt.${copies}`;
+			copyFileSync(imagePath, clonePath);
+			return { clonePath, handle: clonePath };
+		};
+		controller.release = async ({ handle }) => {
+			rmSync(String(handle), { force: true });
+			options.afterCheckpointCopy?.();
+		};
+	}
+	return { controller, mounted, calls };
+}
+
+async function preparedWorktree(controller: SnapshotMountController) {
+	const root = makeTempDir("atomic-release-");
+	const agentDir = join(root, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	const storeDir = join(root, "store");
+	mkdirSync(storeDir, { recursive: true });
+	const snapshots = {
+		enabled: true,
+		storage: pathToFileURL(storeDir).toString(),
+		baseCacheDir: join(root, "bases"),
+		imageDir: join(root, "images"),
+		imageSizeBytes: 16 * 1024 * 1024,
+		chunkSizeBytes: 1024 * 1024,
+		compression: "none" as const,
+		mountController: controller,
+	};
+	const prepared = await prepareSnapshotBase({
+		imageSizeBytes: snapshots.imageSizeBytes,
+		envHash: "sha256:quiesce-test",
+		snapshots,
+		agentDir,
+		env: {},
+	});
+	const mountA = join(root, "mnt-a");
+	const init = await initSnapshotWorktree({
+		cwd: mountA,
+		baseId: prepared.base.baseId,
+		chain: "doc",
+		snapshots,
+		agentDir,
+		env: {},
+	});
+	return { root, agentDir, storeDir, snapshots, mountA, imagePath: init.imagePath };
+}
+
+describe("a release save detaches the worktree only once the snapshot is stored", () => {
+	test("a detach-to-save host mounts the worktree again, with its edits, when the save fails after the diff, and a retry succeeds", async () => {
+		const mock = fileBackedController({});
+		const { agentDir, snapshots, mountA, imagePath } = await preparedWorktree(mock.controller);
+		writeBlock(imagePath, 8192, 0xaa);
+
+		const failed = await saveSnapshot({
+			cwd: mountA,
+			chain: "doc",
+			reason: "release",
+			snapshots: { ...snapshots, maxDiffBytes: 1 },
+			agentDir,
+			env: {},
+		});
+		assert.equal(failed.saved, false);
+		if (failed.saved) throw new Error("unreachable");
+		assert.equal(failed.error.code, "image-too-large");
+		assert.ok(mock.mounted.has(mountA), "the worktree is mounted again after the failed save");
+		assert.equal(byteAt(imagePath, 8192), 0xaa);
+
+		const retried = await saveSnapshot({
+			cwd: mountA,
+			chain: "doc",
+			reason: "release",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(retried.saved, true, retried.saved ? "" : retried.error.message);
+		assert.equal(mock.mounted.has(mountA), false, "a successful release save leaves the worktree detached");
+	});
+
+	test("a host with its own checkpoint keeps the worktree mounted on a failed save and detaches only after the new head is stored", async () => {
+		let headAtDetach: number | undefined;
+		let storeUrl = "";
+		const mock = fileBackedController({
+			checkpoint: true,
+			onUnmount: async () => {
+				if (!storeUrl) return;
+				const store = await openSnapshotObjectStore({ url: storeUrl });
+				try {
+					headAtDetach = (await store.getHead("doc"))?.head.generation;
+				} finally {
+					await store.close();
+				}
+			},
+		});
+		const { agentDir, snapshots, mountA } = await preparedWorktree(mock.controller);
+		mock.calls.length = 0;
+
+		const failed = await saveSnapshot({
+			cwd: mountA,
+			chain: "doc",
+			reason: "release",
+			snapshots: { ...snapshots, maxDiffBytes: 1 },
+			agentDir,
+			env: {},
+		});
+		assert.equal(failed.saved, false);
+		assert.ok(mock.mounted.has(mountA));
+		assert.equal(mock.calls.includes("unmount"), false, "a failed save never detaches the worktree");
+
+		storeUrl = snapshots.storage;
+		const saved = await saveSnapshot({ cwd: mountA, chain: "doc", reason: "release", snapshots, agentDir, env: {} });
+		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+		assert.equal(headAtDetach, 1, "the new head was stored before the worktree was detached");
+		assert.equal(mock.mounted.has(mountA), false);
+	});
+});
+
+describe("a write made while a save uploads stays unsaved", () => {
+	test("restoring a newer generation over the worktree refuses instead of discarding that write", async () => {
+		let pendingWrite: (() => void) | undefined;
+		const mock = fileBackedController({
+			checkpoint: true,
+			afterCheckpointCopy: () => {
+				pendingWrite?.();
+				pendingWrite = undefined;
+			},
+		});
+		const { root, agentDir, snapshots, mountA, imagePath } = await preparedWorktree(mock.controller);
+		writeBlock(imagePath, 8192, 0xaa);
+		pendingWrite = () => writeBlock(imagePath, 65536, 0xbb);
+
+		const savedA = await saveSnapshot({
+			cwd: mountA,
+			chain: "doc",
+			reason: "turn-end",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(savedA.saved, true, savedA.saved ? "" : savedA.error.message);
+		assert.equal(byteAt(imagePath, 65536), 0xbb, "the write landed after the snapshot's content was fixed");
+
+		const mountB = join(root, "mnt-b");
+		const restoredB = await restoreSnapshot({ cwd: mountB, chain: "doc", snapshots, agentDir, env: {} });
+		assert.equal(restoredB.status, "restored");
+		if (restoredB.status !== "restored") throw new Error("unreachable");
+		writeBlock(restoredB.imagePath, 131072, 0xcc);
+		const savedB = await saveSnapshot({ cwd: mountB, chain: "doc", reason: "manual", snapshots, agentDir, env: {} });
+		assert.equal(savedB.saved, true, savedB.saved ? "" : savedB.error.message);
+
+		const restoreA = await restoreSnapshot({ cwd: mountA, chain: "doc", snapshots, agentDir, env: {} }).catch(
+			(error: unknown) => error,
+		);
+		assert.notEqual(
+			(restoreA as { status?: string }).status,
+			"restored",
+			"the unsaved write must not be overwritten",
+		);
+		assert.equal(byteAt(imagePath, 65536), 0xbb);
+		assert.ok(lstatSync(imagePath).isFile());
+	});
+});
