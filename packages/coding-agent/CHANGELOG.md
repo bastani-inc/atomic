@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.10.31] - 2026-12-05
+
+Atomic keeps Intercom responsive when brokers share PostgreSQL.
+
+**Intercom and storage**
+
+- **Stalled brokers release their locks.** PostgreSQL rolls back idle reservation transactions, and brokers process reservation changes and wake requests in batches, so peers spend less time waiting to send messages ([#7024](https://github.com/bastani-inc/atomic/pull/7024))
+
 ## [0.10.31-alpha.1] - 2026-12-04
 
 Atomic keeps Intercom responsive when brokers share PostgreSQL.
