@@ -434,6 +434,16 @@ Prepared repository bases are shared across sessions for the same repository and
 
 When `snapshots.baseStorage` is set, Atomic downloads and verifies prepared bases from `baseStorage` while writing session chunks, manifests, and chain heads to `snapshots.storage`.
 
+### Trust model for storage write access
+
+Like other object-store snapshot tools (such as restic and kopia), snapshot storage has no separate trusted monotonic counter: anyone with write access to a snapshot storage location has full control of its snapshots, including rewriting a chain head to roll a fresh machine back to an earlier generation. A machine that already saved on that chain still detects the divergence and refuses its next save with `head-advanced`, but a fresh machine with no local history trusts the head stored in the prefix unless an external coordinator pins the expected generation or verifies signed expectations through `--expect` and `snapshots.mountHelper`.
+
+Follow these access boundaries:
+
+- Grant write access only to machines that save snapshots to that prefix.
+- Scope each machine's write credential strictly to its own tenant or workspace prefix.
+- Use read-only credentials for shared prepared-base stores (`snapshots.baseStorage`).
+
 ### Rotate prefix-scoped credential files
 
 Pass the credential file path with `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE` or `--snapshots-credential-file PATH` (never in `settings.json`). The host writes one JSON object atomically (`write`, `fsync`, `rename`) using one of the following exact shapes with an ISO-8601 UTC `expiresAt`:
