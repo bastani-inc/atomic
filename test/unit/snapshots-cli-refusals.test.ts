@@ -25,6 +25,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 		restoreSnapshotInternal: answer,
 		rollbackSnapshot: answer,
 		initSnapshotWorktree: init,
+		initSnapshotWorktreeInternal: init,
 		saveSnapshotInternal: answer,
 		forkSnapshot: answer,
 		prepareSnapshotBase: answer,
@@ -218,7 +219,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 				.replace(/\$\{[^}]*\}/g, join(tempDir, "worktree"))
 				.replace(/<url>|file:\/\/\$HOME\/atomic-snapshots/g, storageUrl)
 				.replace(/<baseId>|\bX\b/g, "b1")
-				.replace(/\bN\b/g, "1")
+				.replace(/\bN\b|<n>/g, "1")
 				.split(/\s+/)
 				.map((arg) => arg.replace(/^"|"$/g, ""))
 				.filter((arg) => arg !== "");

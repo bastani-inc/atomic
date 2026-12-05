@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import {
 	closeSync,
 	copyFileSync,
@@ -6,6 +7,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	openSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	writeFileSync,
@@ -13,7 +15,7 @@ import {
 } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
@@ -1326,7 +1328,9 @@ describe("atomic snapshots collect", () => {
 		assert.equal(graceKept.code, 0, graceKept.out.join("\n"));
 		assert.deepEqual(json(graceKept).deleted, []);
 
-		const collected = await cli(ws, ["collect", "--grace", "0", "--no-active-writers", "--storage", ws.storageUrl], { env });
+		const collected = await cli(ws, ["collect", "--grace", "0", "--no-active-writers", "--storage", ws.storageUrl], {
+			env,
+		});
 		assert.deepEqual(collected, {
 			code: 0,
 			out: [
@@ -1613,7 +1617,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 				"--into",
 				intoC,
 				"--expect",
-				"plain-text",
+				'{"digest":"d10"}',
 				"--snapshots-mount-helper",
 				flagged.path,
 				"--snapshots-storage",
@@ -1628,7 +1632,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 				`restored \\S+ \\(base ${a.baseId}, skipped unacknowledged head gen 11 -> gen 12, ${SIZE} diff, (reflink|copy) in ${MS}\\)`,
 			),
 		);
-		assert.equal(flagged.requests.filter((request) => request.op === "attach").at(-1)?.expect, "plain-text");
+		assert.deepEqual(flagged.requests.filter((request) => request.op === "attach").at(-1)?.expect, { digest: "d10" });
 		assert.deepEqual(ambient.ops, []);
 
 		const intoD = join(ws.root, "wt-d");
@@ -2022,5 +2026,38 @@ describe("atomic snapshots output defaults and storage housekeeping", () => {
 		const asJson = await cli(ws, ["collect", "--json", "--storage", ws.storageUrl], { env: {} });
 		assert.equal(asJson.code, 0);
 		assert.equal(json(asJson).status, "skipped");
+	});
+});
+
+describe("a host save stopped by SIGTERM", () => {
+	test("releases the mount helper's checkpoint, reports aborted, and exits 143", async () => {
+		const ws = newWorkspace("atomic-cli-stop-");
+		const helper = await startMountHelper(ws.root);
+		const a = await initWorktree(ws, ws.cwd, "c1");
+		writeImageBlock(a.imagePath, 4096 * 3, 3);
+		const signals = new EventEmitter();
+		const lines: string[] = [];
+		const code = await runSnapshotsCommand(
+			["save", "--json-events", "--mount-helper", helper.path, "--storage", ws.storageUrl],
+			{
+				cwd: ws.cwd,
+				agentDir: ws.agentDir,
+				env: { ...ws.env, ATOMIC_SNAPSHOTS: "1" },
+				signals,
+				stdout: (line) => {
+					lines.push(line);
+					if (line.includes("checkpoint-captured")) signals.emit("SIGTERM", "SIGTERM");
+				},
+				stderr: (line) => lines.push(line),
+			},
+		);
+		assert.equal(code, 143, lines.join("\n"));
+		const result = JSON.parse(lines.at(-1)!) as { type: string; saved: boolean; error: { code: string } };
+		assert.deepEqual([result.type, result.saved, result.error.code], ["result", false, "aborted"]);
+		assert.deepEqual(helper.ops, ["checkpoint", "release"]);
+		assert.deepEqual(
+			readdirSync(dirname(a.imagePath)).filter((name) => name.includes(".helper-")),
+			[],
+		);
 	});
 });

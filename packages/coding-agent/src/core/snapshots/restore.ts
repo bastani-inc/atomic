@@ -52,6 +52,12 @@ import {
 	validateImageManifestV3,
 } from "./capture.js";
 import {
+	assertExpectedGeneration,
+	assertGenerationOption,
+	assertHeadIsExpected,
+	assertMountHelperRecord,
+} from "./host-guards.js";
+import {
 	imageExtensionForFormat,
 	platformImageFormat,
 	readBackingFileStamp,
@@ -168,6 +174,8 @@ export interface InternalRestoreSnapshotOptions extends RestoreSnapshotOptions {
 	/** When false (automatic session open), never overwrite an existing/dirty local image; return why: "kept". */
 	readonly allowOverwrite?: boolean;
 	readonly onAfterMarkerWritten?: () => Promise<void> | void;
+	/** Set by `rollbackSnapshot`: publishing an older generation is the point, so `headMustBe` alone allows it. */
+	readonly rollback?: boolean;
 }
 
 /**
@@ -198,6 +206,9 @@ export async function rollbackSnapshot(options: RollbackSnapshotOptions): Promis
 		env: options.env,
 		onProgress: options.onProgress,
 		signal: options.signal,
+		...(options.headMustBe !== undefined ? { headMustBe: options.headMustBe } : {}),
+		...(options.expectGeneration !== undefined ? { expectGeneration: options.expectGeneration } : {}),
+		rollback: true,
 	});
 }
 
@@ -274,6 +285,22 @@ async function restoreSnapshotAttempt(
 		mountHelper: config.mountHelper,
 	});
 	const expectPayload = parseExpectOption(options.expect, options.env);
+	try {
+		assertGenerationOption("headMustBe", options.headMustBe);
+		assertGenerationOption("expectGeneration", options.expectGeneration);
+		if (options.skipUnacknowledged === true && options.headMustBe === undefined) {
+			throw new SnapshotError({
+				code: "invalid-setting",
+				message:
+					"skipUnacknowledged needs headMustBe: name the unacknowledged head you expect, so no other head is replaced.",
+				retryable: false,
+			});
+		}
+		assertMountHelperRecord(expectPayload, config.mountHelper);
+	} catch (error) {
+		const err = toSnapshotError(error);
+		return { status: "conversation-only", why: "error", message: err.message, error: err };
+	}
 	let store: SnapshotObjectStore | undefined;
 	let baseStore: SnapshotObjectStore | undefined;
 	let tempDir: string | undefined;
@@ -299,6 +326,13 @@ async function restoreSnapshotAttempt(
 		baseStore = baseStoreOpts ? await openSnapshotObjectStore(baseStoreOpts) : store;
 
 		const headState = await store.getHead(chain, { signal: options.signal });
+		assertHeadIsExpected({
+			chain,
+			headMustBe: options.headMustBe,
+			observed: headState?.head.generation,
+			...(headState ? { headUpdatedAt: headState.head.updatedAt } : {}),
+			action: "restore",
+		});
 		if (!headState) {
 			if (options.hadLegacySnapshots) {
 				return {
@@ -379,6 +413,26 @@ async function restoreSnapshotAttempt(
 		const isOlderThanHead =
 			requestedSpecific &&
 			(targetGenNumber !== headState.head.generation || manifestToApply.snapshotId !== headManifest.snapshotId);
+		// Under `headMustBe`, a restore publishes an older generation over the head only when the caller says so.
+		if (
+			isOlderThanHead &&
+			options.headMustBe !== undefined &&
+			options.skipUnacknowledged !== true &&
+			options.rollback !== true
+		) {
+			throw new SnapshotError({
+				code: "chain-conflict",
+				conflict: "head-advanced",
+				headGeneration: headState.head.generation,
+				expectedGeneration: options.headMustBe,
+				headUpdatedAt: headState.head.updatedAt,
+				message:
+					`Restoring generation ${targetGenNumber} of chain "${chain}" would publish it over head generation ${headState.head.generation}; ` +
+					"nothing was mounted or changed. Pass --skip-unacknowledged (skipUnacknowledged) to replace that head on purpose.",
+				retryable: false,
+			});
+		}
+		assertExpectedGeneration({ chain, expectGeneration: options.expectGeneration, generation: targetGenNumber });
 
 		// Same-OS enforcement: refuse before touching mounts, local files, or chain heads.
 		if (manifestToApply.os !== process.platform || manifestToApply.imageFormat !== localFormat) {

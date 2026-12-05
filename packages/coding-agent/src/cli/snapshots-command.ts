@@ -3,7 +3,7 @@
  * subcommand and option. Usage mistakes print one line and exit 2; failures print one line and exit 1.
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { APP_NAME } from "../config.js";
 import { SettingsManager } from "../core/settings-manager.ts";
@@ -11,6 +11,7 @@ import {
 	CachedSnapshotObjectStore,
 	collectSnapshotStoreGarbage,
 	DEFAULT_SNAPSHOT_GRACE_SECONDS,
+	ENV_SNAPSHOTS_MOUNT_HELPER,
 	formatSnapshotSettingSource,
 	isSnapshotConfigError,
 	isSnapshotStoreError,
@@ -28,14 +29,15 @@ import {
 	ensureSnapshotBase,
 	forkSnapshot,
 	formatBytesHuman,
-	initSnapshotWorktree,
+	initSnapshotWorktreeInternal,
 	isSnapshotError,
 	listSnapshotGenerations,
+	platformImageFormat,
 	prepareSnapshotBase,
 	readChainMarker,
+	resolveMountController,
 	resolveWorktreeStateDir,
 	restoreSnapshotInternal,
-	rollbackSnapshot,
 	SnapshotError,
 	saveSnapshotInternal,
 	snapshotHeadInternal,
@@ -54,13 +56,14 @@ const HELP = `Usage:
   ${APP_NAME} snapshots base ensure <baseId> [--verify-base] [--storage <url>] [--base-storage <url>] [--json]
   ${APP_NAME} snapshots base seed <file|baseId> [--storage <url>] [--base-storage <url>] [--json]
   ${APP_NAME} snapshots base verify [--all] [--json]
-  ${APP_NAME} snapshots init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--storage <url>] [--base-storage <url>] [--json]
+  ${APP_NAME} snapshots init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--mount-helper <path>] [--expect <file|json>] [--expect-generation 0] [--head-must-be 0] [--storage <url>] [--base-storage <url>] [--json]
   ${APP_NAME} snapshots save [--worktree <dir>] [--chain <chain-id>] [--new-chain] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--engine <mode>] [--scan-secrets-file <path>] [--json | --json-events]
-  ${APP_NAME} snapshots restore [--chain <chain-id>] [--generation <n>] [--force] [--expect <json|str>] [--mount-helper <path>] [--from-chain <chain-id> --new-chain] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
+  ${APP_NAME} snapshots restore [--chain <chain-id>] [--generation <n>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n> [--skip-unacknowledged]] [--mount-helper <path>] [--from-chain <chain-id> --new-chain] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
   ${APP_NAME} snapshots head [--worktree <dir>] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
   ${APP_NAME} snapshots list [--worktree <dir>] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
-  ${APP_NAME} snapshots rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--chain <chain-id>] [--force] [--expect <json|str>] [--mount-helper <path>] [--into <dir>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
+  ${APP_NAME} snapshots rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--chain <chain-id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n>] [--mount-helper <path>] [--into <dir>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
   ${APP_NAME} snapshots fork (--from-chain <chain-id> [--generation <n>] | --new-chain) [--chain <new-chain-id>] [--from-storage <url>] [--from-credential-file <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--into <dir>] [--json]
+  ${APP_NAME} snapshots detach --image <path> [--mount-helper <socket>] [--json]
   ${APP_NAME} snapshots collect [--dry-run] [--grace <seconds>] [--no-active-writers] [--storage <url>] [--credential-file <path>] [--json]
 
 Commands:
@@ -86,6 +89,8 @@ Commands:
   list     List every retained generation on a chain (plus store head summary and attestation).
   rollback Publish a new generation equal to an earlier generation (after mount succeeds) under the usual fence.
   fork     Start a new chain (generation 1) from a stored generation (--from-chain) or this worktree (--new-chain).
+  detach   Ask the mount helper to detach one image, for example to clean up after a host run that was killed.
+           It needs --mount-helper (or ATOMIC_SNAPSHOTS_MOUNT_HELPER).
   collect  Run mark-and-sweep garbage collection on snapshot storage, deleting unreferenced data
            objects older than --grace seconds (default ${DEFAULT_SNAPSHOT_GRACE_SECONDS}, at least ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS}). Pass --dry-run to preview.
            --no-active-writers: you assert that no save runs against this storage while collect runs; it allows
@@ -98,6 +103,14 @@ Options:
   --base-credential-file <path>  Credential file for --base-storage.
   --from-storage <url>  (fork) Read the source chain from other storage.
   --from-credential-file <path>  (fork) Credential file for --from-storage; it needs --from-storage.
+  --expect <file|json>  (init, restore, rollback) The record the mount helper checks before it attaches: a file
+                        holding it, or the value itself. With a mount helper it must be JSON.
+  --expect-generation <n>  (init, restore, rollback) The generation that record names; any other generation refuses
+                        before anything is mounted. init accepts only 0.
+  --head-must-be <n>    (init, restore, rollback) Refuse unless the stored chain head is generation <n> (0 = no head),
+                        before anything is mounted or written. init accepts only 0.
+  --skip-unacknowledged  (restore, with --head-must-be) Restore an older --generation over that newer head: its
+                        files become the next generation. Without it, restore refuses rather than replace the head.
   --scan-secrets-file <path>  (save) A file listing values that must never be uploaded: JSON {"values": ["..."]},
                         mode 0600, owned by you. Before uploading, save reads every changed part of the image and
                         refuses with secret-in-diff if a listed value appears; it never prints a value.
@@ -243,12 +256,23 @@ function untrustedProjectMessage(): string {
 	);
 }
 
-function parseExpectArg(raw: string): unknown {
+/** `--expect`: the path of a file holding the expected record, or the record itself (JSON, else plain text). */
+function parseExpectArg(raw: string, cwd: string): unknown {
+	const path = resolve(cwd, raw);
+	const text = existsSync(path) && statSync(path).isFile() ? readFileSync(path, "utf8") : raw;
 	try {
-		return JSON.parse(raw);
+		return JSON.parse(text);
 	} catch {
-		return raw;
+		return text;
 	}
+}
+
+/** Reads the whole number of 0 or more that follows `flag`. */
+function parseCountValue(args: readonly string[], index: number, flag: string): number {
+	const raw = args[index + 1];
+	if (raw === undefined) throw new SnapshotsUsageError(`${flag} requires a value`);
+	if (!/^\d+$/u.test(raw)) throw new SnapshotsUsageError(`Invalid ${flag} value "${raw}": expected a whole number`);
+	return Number(raw);
 }
 
 export async function runSnapshotsCommand(args: readonly string[], context: SnapshotsCommandContext): Promise<number> {
@@ -306,6 +330,9 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Subcomma
 		else errOut(`Error: ${errorPayload(error).message}`);
 		return 1;
 	};
+	/** A run stopped by SIGTERM or SIGINT never reports success, even when its last step finished. */
+	const reportIfStopped = (asJson: boolean): number | undefined =>
+		context.signal.aborted ? reportFailure(toSnapshotError(context.signal.reason), asJson) : undefined;
 
 	if (!subcommand || subcommand === "--help" || subcommand === "-h" || subcommand === "help") {
 		out(HELP.trimEnd());
@@ -883,6 +910,10 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Subcomma
 		let baseId: string | undefined;
 		let chainOverride: string | undefined;
 		let imagePath: string | undefined;
+		let expectValue: unknown;
+		let expectGeneration: number | undefined;
+		let headMustBe: number | undefined;
+		let mountHelperOverride: string | undefined;
 		let storageOverride: string | undefined;
 		let credFileOverride: string | undefined;
 		let baseStorageOverride: string | undefined;
@@ -911,6 +942,22 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Subcomma
 			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
 				baseCredFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
+			} else if (arg === "--expect") {
+				expectValue = parseExpectArg(parseFlagValue(args, i, arg), context.cwd);
+				i += 1;
+			} else if (arg === "--expect-generation" || arg === "--head-must-be") {
+				const value = parseCountValue(args, i, arg);
+				if (value !== 0) {
+					throw new SnapshotsUsageError(
+						`${arg} on init must be 0: a new worktree starts at generation 0, before its chain has a head`,
+					);
+				}
+				if (arg === "--expect-generation") expectGeneration = value;
+				else headMustBe = value;
+				i += 1;
+			} else if (arg === "--mount-helper" || arg === "--snapshots-mount-helper") {
+				mountHelperOverride = parseFlagValue(args, i, arg);
+				i += 1;
 			} else if (arg === "--help" || arg === "-h") {
 				out(HELP.trimEnd());
 				return 0;
@@ -927,20 +974,27 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Subcomma
 			return 1;
 		}
 		try {
-			const res = await initSnapshotWorktree({
+			const res = await initSnapshotWorktreeInternal({
 				cwd: context.cwd,
 				baseId,
-				chain: chainOverride,
 				imagePath,
 				agentDir: context.agentDir,
 				env: context.env,
-				snapshots: {
+				signal: context.signal,
+				...(expectValue !== undefined ? { expect: expectValue } : {}),
+				...(expectGeneration !== undefined ? { expectGeneration } : {}),
+				...(headMustBe !== undefined ? { headMustBe } : {}),
+				cli: {
+					...(chainOverride !== undefined ? { chain: chainOverride } : {}),
 					...(storageOverride ? { storage: storageOverride } : {}),
 					...(credFileOverride ? { credentialFile: credFileOverride } : {}),
 					...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
 					...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
+					...(mountHelperOverride !== undefined ? { mountHelper: mountHelperOverride } : {}),
 				},
 			});
+			const stopped = reportIfStopped(asJson);
+			if (stopped !== undefined) return stopped;
 			if (asJson) out(JSON.stringify(res, null, 2));
 			else out(`initialized worktree on chain ${res.chain} from base ${res.base.baseId} at ${res.mountPoint}`);
 			return 0;
@@ -1204,6 +1258,8 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Subcomma
 		let asJson = false;
 		let verifyBase = false;
 		let force = false;
+		let headMustBe: number | undefined;
+		let expectGeneration: number | undefined;
 		let chainOverride: string | undefined;
 		let generationNum: number | undefined;
 		let snapshotId: string | undefined;
@@ -1236,7 +1292,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Subcomma
 				imagePath = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--expect") {
-				expectValue = parseExpectArg(parseFlagValue(args, i, arg));
+				expectValue = parseExpectArg(parseFlagValue(args, i, arg), context.cwd);
 				i += 1;
 			} else if (arg === "--mount-helper" || arg === "--snapshots-mount-helper") {
 				mountHelperOverride = parseFlagValue(args, i, arg);
@@ -1253,6 +1309,12 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Subcomma
 			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
 				baseCredFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
+			} else if (arg === "--head-must-be") {
+				headMustBe = parseCountValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--expect-generation") {
+				expectGeneration = parseCountValue(args, i, arg);
+				i += 1;
 			} else if (arg === "--help" || arg === "-h") {
 				out(HELP.trimEnd());
 				return 0;
@@ -1264,18 +1326,22 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Subcomma
 			throw new SnapshotsUsageError(`"${APP_NAME} snapshots rollback" needs --generation <n> or --snapshot <id>`);
 		}
 		try {
-			const report = await rollbackSnapshot({
+			const report = await restoreSnapshotInternal({
 				cwd: context.cwd,
-				chain: chainOverride,
-				to: generationNum ?? snapshotId!,
+				...(generationNum !== undefined ? { generation: generationNum } : { snapshotId }),
 				into: intoDir,
 				imagePath,
 				expect: expectValue,
 				verifyBase,
 				force,
+				rollback: true,
 				agentDir: context.agentDir,
 				env: context.env,
-				snapshots: {
+				signal: context.signal,
+				...(headMustBe !== undefined ? { headMustBe } : {}),
+				...(expectGeneration !== undefined ? { expectGeneration } : {}),
+				cli: {
+					...(chainOverride !== undefined ? { chain: chainOverride } : {}),
 					...(storageOverride !== undefined ? { storage: storageOverride } : {}),
 					...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
 					...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
@@ -1283,6 +1349,8 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Subcomma
 					...(mountHelperOverride !== undefined ? { mountHelper: mountHelperOverride } : {}),
 				},
 			});
+			const stopped = reportIfStopped(asJson);
+			if (stopped !== undefined) return stopped;
 			if (asJson) {
 				out(JSON.stringify(report, null, 2));
 				return report.status === "conversation-only" ? 1 : 0;
@@ -1424,6 +1492,9 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Subcomma
 		let verifyBase = false;
 		let force = false;
 		let newChainFlag = false;
+		let headMustBe: number | undefined;
+		let skipUnacknowledged = false;
+		let expectGeneration: number | undefined;
 		let fromChain: string | undefined;
 		let generationNum: number | undefined;
 		let snapshotId: string | undefined;
@@ -1461,7 +1532,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Subcomma
 				imagePath = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--expect") {
-				expectValue = parseExpectArg(parseFlagValue(args, i, arg));
+				expectValue = parseExpectArg(parseFlagValue(args, i, arg), context.cwd);
 				i += 1;
 			} else if (arg === "--mount-helper" || arg === "--snapshots-mount-helper") {
 				mountHelperOverride = parseFlagValue(args, i, arg);
@@ -1478,12 +1549,24 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Subcomma
 			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
 				baseCredFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
+			} else if (arg === "--head-must-be") {
+				headMustBe = parseCountValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--skip-unacknowledged") skipUnacknowledged = true;
+			else if (arg === "--expect-generation") {
+				expectGeneration = parseCountValue(args, i, arg);
+				i += 1;
 			} else if (arg === "--help" || arg === "-h") {
 				out(HELP.trimEnd());
 				return 0;
 			} else {
 				throw new SnapshotsUsageError(`Unknown option for "${APP_NAME} snapshots restore": ${arg}`);
 			}
+		}
+		if (skipUnacknowledged && headMustBe === undefined) {
+			throw new SnapshotsUsageError(
+				"--skip-unacknowledged needs --head-must-be <n>: name the unacknowledged head you expect, so no other head is replaced",
+			);
 		}
 
 		// Support `atomic snapshots restore --from-chain X [--generation N] --new-chain` fork form!
@@ -1532,6 +1615,10 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Subcomma
 			force,
 			agentDir: context.agentDir,
 			env: context.env,
+			signal: context.signal,
+			...(headMustBe !== undefined ? { headMustBe } : {}),
+			...(skipUnacknowledged ? { skipUnacknowledged } : {}),
+			...(expectGeneration !== undefined ? { expectGeneration } : {}),
 			cli: {
 				...(chainOverride !== undefined ? { chain: chainOverride } : {}),
 				...(storageOverride !== undefined ? { storage: storageOverride } : {}),
@@ -1541,6 +1628,8 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Subcomma
 				...(mountHelperOverride !== undefined ? { mountHelper: mountHelperOverride } : {}),
 			},
 		});
+		const stopped = reportIfStopped(asJson);
+		if (stopped !== undefined) return stopped;
 		if (asJson) {
 			out(JSON.stringify(report, null, 2));
 			return report.status === "conversation-only" ? 1 : 0;
@@ -1571,6 +1660,46 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Subcomma
 			case "conversation-only":
 				errOut(`Error (${report.error?.code ?? report.why}): ${report.message}`);
 				return 1;
+		}
+	}
+
+	if (subcommand === "detach") {
+		let asJson = false;
+		let imagePath: string | undefined;
+		let mountHelperOverride: string | undefined;
+		for (let i = 1; i < args.length; i++) {
+			const arg = args[i]!;
+			if (arg === "--json") asJson = true;
+			else if (arg === "--image") {
+				imagePath = resolve(context.cwd, parseFlagValue(args, i, arg));
+				i += 1;
+			} else if (arg === "--mount-helper" || arg === "--snapshots-mount-helper") {
+				mountHelperOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--help" || arg === "-h") {
+				out(HELP.trimEnd());
+				return 0;
+			} else {
+				throw new SnapshotsUsageError(`Unknown option for "${APP_NAME} snapshots detach": ${arg}`);
+			}
+		}
+		if (!imagePath) throw new SnapshotsUsageError(`"${APP_NAME} snapshots detach" needs --image <path>`);
+		const mountHelper = mountHelperOverride ?? (context.env ?? process.env)[ENV_SNAPSHOTS_MOUNT_HELPER]?.trim();
+		if (!mountHelper) {
+			throw new SnapshotsUsageError(
+				`"${APP_NAME} snapshots detach" asks a mount helper to detach the image: pass --mount-helper <socket> or set ${ENV_SNAPSHOTS_MOUNT_HELPER}`,
+			);
+		}
+		try {
+			const controller = resolveMountController({ mountHelper });
+			await controller.unmount({ imagePath, mountPoint: "", format: platformImageFormat(), signal: context.signal });
+			const stopped = reportIfStopped(asJson);
+			if (stopped !== undefined) return stopped;
+			if (asJson) out(JSON.stringify({ detached: true, imagePath }, null, 2));
+			else out(`detached ${imagePath}`);
+			return 0;
+		} catch (error) {
+			return reportFailure(error, asJson);
 		}
 	}
 

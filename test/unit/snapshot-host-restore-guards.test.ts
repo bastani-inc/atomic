@@ -1,0 +1,310 @@
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, test } from "vitest";
+import {
+	initSnapshotWorktree,
+	initSnapshotWorktreeInternal,
+	isSnapshotError,
+	listSnapshotGenerations,
+	restoreSnapshotInternal,
+	rollbackSnapshot,
+	type SnapshotError,
+	saveSnapshot,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
+import {
+	BLOCK,
+	createMockMount,
+	createSnapshotSandbox,
+	prepareTestBase,
+	removeSnapshotSandboxes,
+	snapshotSettings,
+	writeImageBlock,
+} from "../helpers/snapshot-image-fixtures.js";
+
+afterEach(() => {
+	removeSnapshotSandboxes();
+});
+
+const CHAIN = "host-restore";
+
+/** A chain with two generations saved from worktree A. */
+async function twoGenerations(extraSettings: object = {}) {
+	const sandbox = createSnapshotSandbox("atomic-host-restore-");
+	const mock = createMockMount();
+	const snapshots = snapshotSettings(sandbox, mock.controller, extraSettings);
+	const common = { snapshots, agentDir: sandbox.agentDir, env: {} };
+	const prepared = await prepareTestBase(sandbox, mock.controller);
+	const mountA = sandbox.mount("a");
+	const init = await initSnapshotWorktree({ cwd: mountA, baseId: prepared.base.baseId, chain: CHAIN, ...common });
+	writeImageBlock(init.imagePath, BLOCK * 4, 0xaa);
+	const gen1 = await saveSnapshot({ cwd: mountA, chain: CHAIN, ...common });
+	if (!gen1.saved) throw gen1.error;
+	writeImageBlock(init.imagePath, BLOCK * 5, 0xbb);
+	const gen2 = await saveSnapshot({ cwd: mountA, chain: CHAIN, ...common });
+	if (!gen2.saved) throw gen2.error;
+	return { sandbox, mock, snapshots, common, prepared, mountA };
+}
+
+async function head(env: Awaited<ReturnType<typeof twoGenerations>>) {
+	return listSnapshotGenerations({ cwd: env.mountA, chain: CHAIN, ...env.common });
+}
+
+async function refusal(run: () => Promise<unknown>): Promise<SnapshotError> {
+	try {
+		await run();
+	} catch (error) {
+		assert.ok(isSnapshotError(error), String(error));
+		return error;
+	}
+	assert.fail("expected the run to refuse");
+}
+
+describe("restore with --head-must-be", () => {
+	test("wakes the head it expects", async () => {
+		const env = await twoGenerations();
+		const report = await restoreSnapshotInternal({
+			cwd: env.sandbox.mount("b"),
+			chain: CHAIN,
+			headMustBe: 2,
+			...env.common,
+		});
+		assert.equal(report.status, "restored");
+		if (report.status !== "restored") return;
+		assert.equal(report.generation, 2);
+		assert.equal(report.skippedUnacknowledged, undefined);
+	});
+
+	test("refuses a different head before mounting anything, naming the head it found", async () => {
+		const env = await twoGenerations();
+		const mountB = env.sandbox.mount("b");
+		const callsBefore = env.mock.calls.length;
+		const error = await refusal(() =>
+			restoreSnapshotInternal({ cwd: mountB, chain: CHAIN, headMustBe: 1, ...env.common }),
+		);
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(error.conflict, "head-advanced");
+		assert.equal(error.headGeneration, 2);
+		assert.equal(error.expectedGeneration, 1);
+		assert.match(error.message, /head is at generation 2, but this restore expected generation 1/u);
+		assert.deepEqual(env.mock.calls.slice(callsBefore), []);
+		assert.equal(existsSync(mountB), false);
+	});
+
+	test("refuses a chain with no head when it expects one", async () => {
+		const env = await twoGenerations();
+		const error = await refusal(() =>
+			restoreSnapshotInternal({ cwd: env.sandbox.mount("b"), chain: "never-saved", headMustBe: 3, ...env.common }),
+		);
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(error.conflict, "head-missing");
+		assert.equal(error.headGeneration, undefined);
+		assert.equal(error.expectedGeneration, 3);
+	});
+
+	test("refuses to publish an older generation over the head without --skip-unacknowledged", async () => {
+		const env = await twoGenerations();
+		const callsBefore = env.mock.calls.length;
+		const error = await refusal(() =>
+			restoreSnapshotInternal({
+				cwd: env.sandbox.mount("b"),
+				chain: CHAIN,
+				generation: 1,
+				headMustBe: 2,
+				...env.common,
+			}),
+		);
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(error.headGeneration, 2);
+		assert.match(error.message, /would publish it over head generation 2.*--skip-unacknowledged/u);
+		assert.deepEqual(env.mock.calls.slice(callsBefore), []);
+		assert.equal((await head(env)).head?.generation, 2);
+	});
+
+	test("with --skip-unacknowledged, publishes the older generation's files as the next generation", async () => {
+		const env = await twoGenerations();
+		const report = await restoreSnapshotInternal({
+			cwd: env.sandbox.mount("b"),
+			chain: CHAIN,
+			generation: 1,
+			headMustBe: 2,
+			skipUnacknowledged: true,
+			...env.common,
+		});
+		assert.equal(report.status, "restored");
+		if (report.status !== "restored") return;
+		assert.equal(report.generation, 3);
+		assert.equal(report.skippedUnacknowledged, 2);
+		const listed = await head(env);
+		assert.equal(listed.head?.generation, 3);
+		assert.equal(listed.generations.at(-1)?.rolledBackFromGeneration, 1);
+	});
+
+	test("--skip-unacknowledged without --head-must-be is refused", async () => {
+		const env = await twoGenerations();
+		const report = await restoreSnapshotInternal({
+			cwd: env.sandbox.mount("b"),
+			chain: CHAIN,
+			generation: 1,
+			skipUnacknowledged: true,
+			...env.common,
+		});
+		assert.equal(report.status, "conversation-only");
+		if (report.status !== "conversation-only") return;
+		assert.equal(report.error?.code, "invalid-setting");
+		assert.equal((await head(env)).head?.generation, 2);
+	});
+});
+
+describe("restore with --expect-generation", () => {
+	test("refuses before mounting when the record names another generation", async () => {
+		const env = await twoGenerations();
+		const callsBefore = env.mock.calls.length;
+		const error = await refusal(() =>
+			restoreSnapshotInternal({ cwd: env.sandbox.mount("b"), chain: CHAIN, expectGeneration: 1, ...env.common }),
+		);
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(error.headGeneration, 2);
+		assert.equal(error.expectedGeneration, 1);
+		assert.match(error.message, /names generation 1 .* would mount generation 2/u);
+		assert.deepEqual(env.mock.calls.slice(callsBefore), []);
+	});
+
+	test("passes when it names the generation being mounted", async () => {
+		const env = await twoGenerations();
+		const report = await restoreSnapshotInternal({
+			cwd: env.sandbox.mount("b"),
+			chain: CHAIN,
+			generation: 2,
+			expectGeneration: 2,
+			...env.common,
+		});
+		assert.equal(report.status, "restored");
+	});
+});
+
+describe("the expected record with a mount helper", () => {
+	test("plain text is refused before the helper is asked anything", async () => {
+		const env = await twoGenerations({ mountHelper: "/run/no-such-helper.sock" });
+		const callsBefore = env.mock.calls.length;
+		const report = await restoreSnapshotInternal({
+			cwd: env.sandbox.mount("b"),
+			chain: CHAIN,
+			expect: "not-a-signed-record",
+			...env.common,
+		});
+		assert.equal(report.status, "conversation-only");
+		if (report.status !== "conversation-only") return;
+		assert.equal(report.error?.code, "invalid-setting");
+		assert.deepEqual(env.mock.calls.slice(callsBefore), []);
+	});
+
+	test("a JSON record reaches the mount as given", async () => {
+		const env = await twoGenerations({ mountHelper: "/run/no-such-helper.sock" });
+		const record = { payload: "eyJnIjoyfQ", signature: "c2ln" };
+		const report = await restoreSnapshotInternal({
+			cwd: env.sandbox.mount("b"),
+			chain: CHAIN,
+			expect: record,
+			...env.common,
+		});
+		assert.equal(report.status, "restored");
+		assert.deepEqual(env.mock.expects.at(-1), record);
+	});
+});
+
+describe("rollback with --head-must-be", () => {
+	test("publishes an older generation without --skip-unacknowledged when the head is the expected one", async () => {
+		const env = await twoGenerations();
+		const report = await rollbackSnapshot({ cwd: env.mountA, chain: CHAIN, to: 1, headMustBe: 2, ...env.common });
+		assert.equal(report.status, "restored");
+		assert.equal((await head(env)).head?.generation, 3);
+	});
+
+	test("refuses when the head moved", async () => {
+		const env = await twoGenerations();
+		const error = await refusal(() =>
+			rollbackSnapshot({ cwd: env.mountA, chain: CHAIN, to: 1, headMustBe: 1, ...env.common }),
+		);
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(error.headGeneration, 2);
+		assert.equal((await head(env)).head?.generation, 2);
+	});
+});
+
+describe("init with --head-must-be 0", () => {
+	test("refuses a chain that already has a head before creating the image", async () => {
+		const env = await twoGenerations();
+		const mountB = env.sandbox.mount("b");
+		const imageB = join(env.sandbox.root, "b.img");
+		const callsBefore = env.mock.calls.length;
+		const error = await refusal(() =>
+			initSnapshotWorktree({
+				cwd: mountB,
+				baseId: env.prepared.base.baseId,
+				chain: CHAIN,
+				imagePath: imageB,
+				headMustBe: 0,
+				...env.common,
+			}),
+		);
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(error.conflict, "head-advanced");
+		assert.equal(error.headGeneration, 2);
+		assert.equal(error.expectedGeneration, 0);
+		assert.equal(existsSync(imageB), false);
+		assert.deepEqual(env.mock.calls.slice(callsBefore), []);
+	});
+
+	test("initializes a new chain and hands the expected record to the mount", async () => {
+		const env = await twoGenerations();
+		const record = { payload: "eyJnIjowfQ", signature: "c2ln" };
+		const res = await initSnapshotWorktree({
+			cwd: env.sandbox.mount("b"),
+			baseId: env.prepared.base.baseId,
+			chain: "fresh-chain",
+			headMustBe: 0,
+			expectGeneration: 0,
+			expect: record,
+			...env.common,
+		});
+		assert.equal(res.chain, "fresh-chain");
+		assert.deepEqual(env.mock.expects.at(-1), record);
+	});
+
+	for (const option of ["headMustBe", "expectGeneration"] as const) {
+		test(`refuses ${option} other than 0`, async () => {
+			const env = await twoGenerations();
+			const error = await refusal(() =>
+				initSnapshotWorktree({
+					cwd: env.sandbox.mount("b"),
+					baseId: env.prepared.base.baseId,
+					chain: "fresh-chain",
+					[option]: 1,
+					...env.common,
+				}),
+			);
+			assert.equal(error.code, "invalid-setting");
+		});
+	}
+});
+
+describe("init settings from command-line flags", () => {
+	test("are read when ATOMIC_SNAPSHOTS_SETTINGS_SOURCES allows only env and flags", async () => {
+		const env = await twoGenerations();
+		const res = await initSnapshotWorktreeInternal({
+			cwd: env.sandbox.mount("b"),
+			baseId: env.prepared.base.baseId,
+			agentDir: env.sandbox.agentDir,
+			env: { ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env,flags" },
+			snapshots: { mountController: env.mock.controller },
+			cli: {
+				chain: "flag-chain",
+				storage: env.sandbox.storeUrl,
+				baseCacheDir: env.sandbox.baseCacheDir,
+				imageDir: env.sandbox.imageDir,
+			},
+		});
+		assert.equal(res.chain, "flag-chain");
+	});
+});

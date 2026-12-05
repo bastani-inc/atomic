@@ -55,6 +55,7 @@ import {
 	splitBdiffIntoAlignedChunks,
 } from "./bdiff-chunks.js";
 import { sha256FdStreaming, sha256FileStreaming } from "./compression.js";
+import { assertGenerationOption, assertHeadIsExpected, assertMountHelperRecord } from "./host-guards.js";
 import {
 	cloneImageReflinkOrCopy,
 	fdatasyncFile,
@@ -1058,18 +1059,67 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 	readonly usedReflink: boolean;
 	readonly baseCacheHit: boolean;
 }> {
+	return initSnapshotWorktreeInternal(options);
+}
+
+export interface InternalInitSnapshotWorktreeOptions extends InitSnapshotWorktreeOptions {
+	/** Settings from command-line flags, read even when `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` leaves out the SDK layer. */
+	readonly cli?: SnapshotSdkOptions;
+}
+
+export async function initSnapshotWorktreeInternal(options: InternalInitSnapshotWorktreeOptions): Promise<{
+	readonly chain: string;
+	readonly base: BlockdiffImageBaseRef;
+	readonly imagePath: string;
+	readonly mountPoint: string;
+	readonly usedReflink: boolean;
+	readonly baseCacheHit: boolean;
+}> {
 	const mountPoint = resolve(options.cwd);
 	const config = await resolveEffectiveSnapshotConfig({
 		cwd: mountPoint,
 		agentDir: options.agentDir,
 		env: options.env,
+		cli: options.cli,
 		sdk: options.snapshots,
 		chainOverride: options.chain,
 		requireStorageWhenEnabled: false,
 	});
+	assertGenerationOption("headMustBe", options.headMustBe);
+	assertGenerationOption("expectGeneration", options.expectGeneration);
+	for (const [name, value] of [
+		["headMustBe", options.headMustBe],
+		["expectGeneration", options.expectGeneration],
+	] as const) {
+		if (value !== undefined && value !== 0) {
+			throw new SnapshotError({
+				code: "invalid-setting",
+				message: `${name} on init must be 0: a new worktree starts at generation 0, before its chain has a head.`,
+				retryable: false,
+			});
+		}
+	}
+	assertMountHelperRecord(options.expect, config.mountHelper);
 	const baseStoreOpts = toOpenSnapshotBaseStoreOptions(config, options.env);
 	if (!baseStoreOpts && !config.storage) {
 		throw toSnapshotError(snapshotStorageError(config));
+	}
+	const chain = resolveChainKey({ config, mintIfMissing: true });
+	if (options.headMustBe !== undefined) {
+		if (!config.storage) throw toSnapshotError(snapshotStorageError(config));
+		const chainStore = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, options.env));
+		try {
+			const headState = await chainStore.getHead(chain, { signal: options.signal });
+			assertHeadIsExpected({
+				chain,
+				headMustBe: options.headMustBe,
+				observed: headState?.head.generation,
+				...(headState ? { headUpdatedAt: headState.head.updatedAt } : {}),
+				action: "init",
+			});
+		} finally {
+			await chainStore.close();
+		}
 	}
 	const format = platformImageFormat();
 	const controller = resolveMountController({
@@ -1107,10 +1157,15 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 			: join(stateDir, `worktree${imageExtensionForFormat(format)}`);
 		const cloned = await cloneImageReflinkOrCopy(ensured.filePath, imagePath, { mode: 0o600 });
 		await mkdir(mountPoint, { recursive: true });
-		await controller.mount({ imagePath, mountPoint, format, signal: options.signal });
+		await controller.mount({
+			imagePath,
+			mountPoint,
+			format,
+			...(options.expect !== undefined ? { expect: options.expect } : {}),
+			signal: options.signal,
+		});
 		const imageStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
 
-		const chain = resolveChainKey({ config, mintIfMissing: true });
 		await writeChainMarker(stateDir, {
 			version: 2,
 			worktreeId,
