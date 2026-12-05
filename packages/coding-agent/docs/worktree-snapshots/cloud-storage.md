@@ -1,237 +1,302 @@
 ---
 title: "Store snapshots in the cloud"
 sidebarTitle: "Cloud snapshot storage"
-description: "Configure Azure Blob Storage, Amazon S3, S3-compatible stores, Google Cloud Storage, or an explicit local directory for Atomic workspace snapshots."
+description: "Configure Azure Blob Storage, Amazon S3, S3-compatible stores, Google Cloud Storage, or a local directory for Atomic worktree snapshots."
 ---
 
-Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage.
+Use this guide if you're a developer or host operator configuring external storage for Atomic worktree snapshots. By the end of this page, you can configure snapshot storage on any supported provider, optionally separate shared read-only prepared bases from per-session snapshots, rotate short-lived host credentials, configure encryption, and diagnose storage errors.
 
-Workspace snapshots are **off by default** and have no implicit storage location. When you turn snapshots on, you point Atomic at a dedicated **snapshot storage** URL:
+This page covers snapshot storage configuration and troubleshooting. For how disk-image snapshots work, platform support, and rollback or fork workflows, see [Save and restore worktree snapshots](/worktree-snapshots). For session conversation databases (SQLite, JSONL, or PostgreSQL), see [Storage](/storage).
 
-- **Azure Blob Storage** (including **ADLS Gen2** accounts with hierarchical namespace)
-- **Amazon S3** and **S3-compatible stores** (MinIO, Cloudflare R2, Backblaze B2)
-- **Google Cloud Storage**
-- An **explicit local directory** (`file://`) for single-machine use
+## How snapshot storage separates from session storage
 
-Credentials never go in `settings.json` or in the `snapshots.storage` URL. Atomic signs in through each cloud's standard credential chain, or through a short-lived, prefix-scoped credential file rotated by a host.
+Session storage (SQLite or PostgreSQL) stores your conversations and a small pointer to each snapshot. Snapshot storage (`snapshots.storage`) stores prepared repository bases, chunked diffs, manifests, and chain heads. Snapshot data never goes into SQLite or PostgreSQL.
 
-<Note>
-**Optional cloud identity SDKs.** Host credential files (Azure user-delegation SAS, AWS session/presigned credentials, GCS downscoped tokens) and environment-key credentials work over plain HTTP with **zero extra packages** installed. Ambient cloud identity chains (`DefaultAzureCredential`, AWS profiles/IMDS/SSO, Google ADC) lazy-load optional packages on demand—install the one you use with `atomic install npm:@azure/identity@4.14.1`, `atomic install npm:@aws-sdk/credential-providers@3.1184.0`, or `atomic install npm:google-auth-library@11.3.4`.
-</Note>
+Worktree snapshots are off by default on fresh installs and after upgrading from Atomic 0.10.x, and there is no implicit storage location. Snapshots are effectively on only when both of the following conditions hold:
 
-<Note>
-**No silent fallback.** If you turn snapshots on without setting `snapshots.storage`, Atomic reports an error naming how to configure snapshot storage (or how to turn snapshots off) and continues without capturing snapshots. If snapshot storage is unreachable or denies access, Atomic shows the reason and your session continues without a snapshot.
-</Note>
+- You request snapshots on in `settings.json`, a CLI flag, an environment variable, the SDK, or RPC.
+- You configure a valid, supported snapshot storage URL with resolvable credentials.
 
-## Quick setup by provider
+If you request snapshots on without valid storage, Atomic writes no snapshot data anywhere (no local fallback, no temporary blobs, and nothing in the session database), prints one plain message naming how to configure storage on your surface (or turn snapshots off), and continues the session normally. If configured storage becomes unreachable or refuses access at save time, Atomic skips that save with one message, never falls back locally, and tries again on the next save.
 
-Pick your provider, grant the least-privilege role below, sign in with your cloud's normal identity, and run one command to turn snapshots on.
+Supported snapshot storage locations include the following standard stores:
 
-### Azure Blob Storage and ADLS Gen2
+- **Azure Blob Storage**, including Azure Data Lake Storage Gen2 (ADLS Gen2) accounts with a hierarchical namespace.
+- **Amazon S3** and S3-compatible stores (MinIO, Cloudflare R2, and Backblaze B2).
+- **Google Cloud Storage**.
+- An **explicit local directory** (`file://`) for single-machine use.
 
-Works with both flat-namespace Azure Blob accounts and ADLS Gen2 (hierarchical namespace) accounts, including accounts that disable shared-key access (`allowSharedKeyAccess: false`).
-
-1. Create a storage account and container through Azure Resource Manager (`container-rm` does not require data-plane roles beforehand), then grant your user or managed identity **Storage Blob Data Contributor** scoped to that container:
-
-```bash
-az storage account create \
-  --name <account> \
-  --resource-group <rg> \
-  --location <region> \
-  --sku Standard_LRS \
-  --allow-shared-key-access false
-
-az storage container-rm create \
-  --storage-account <account> \
-  --resource-group <rg> \
-  --name atomic-snapshots
-
-CONTAINER_SCOPE="/subscriptions/<sub-id>/resourceGroups/<rg>/providers/Microsoft.Storage/storageAccounts/<account>/blobServices/default/containers/atomic-snapshots"
-
-az role assignment create \
-  --assignee <user-or-managed-identity-object-id> \
-  --role "Storage Blob Data Contributor" \
-  --scope "$CONTAINER_SCOPE"
-```
-
-2. Sign in (or run on a VM/container with Managed Identity, AKS Workload Identity, or `AZURE_TENANT_ID` / `AZURE_CLIENT_ID` / `AZURE_CLIENT_SECRET`):
-
-```bash
-az login
-```
+Credentials never go in `settings.json` or in `snapshots.storage` or `snapshots.baseStorage` URLs. Atomic authenticates through each cloud's standard credential chain or through a short-lived, prefix-scoped credential file rotated by a host.
 
 <Note>
-**Azure Managed Identity behind `HTTPS_PROXY`.** When `HTTPS_PROXY` is set on an Azure VM using Managed Identity, add the Instance Metadata Service endpoint to `NO_PROXY` (`NO_PROXY=169.254.169.254`, plus any private identity endpoint) so Managed Identity token requests bypass the proxy.
+Host credential files (Azure user-delegation Shared Access Signature (SAS), AWS session or presigned credentials, and Google Cloud downscoped tokens) and environment-key credentials work over plain HTTP with zero extra packages installed. Ambient cloud identity chains (`DefaultAzureCredential`, AWS profiles/IMDS/SSO, and Google Application Default Credentials) load optional packages on demand. Install the package for your cloud with `atomic install npm:@azure/identity@4.14.1`, `atomic install npm:@aws-sdk/credential-providers@3.1184.0`, or `atomic install npm:google-auth-library@11.3.4`.
 </Note>
 
-3. Enable snapshots and verify read/write access:
+## Before you begin
 
-```bash
-# Flat-namespace Blob Storage:
-atomic snapshots on --storage az://<account>/atomic-snapshots/team-a
-# Or full HTTPS URL:
-# atomic snapshots on --storage https://<account>.blob.core.windows.net/atomic-snapshots/team-a
+Confirm the following prerequisites before configuring a provider:
 
-# ADLS Gen2 (hierarchical namespace):
-# atomic snapshots on --storage abfss://atomic-snapshots@<account>.dfs.core.windows.net/team-a
-# atomic snapshots on --storage https://<account>.dfs.core.windows.net/atomic-snapshots/team-a
+- Atomic 0.11.0 or later installed on every machine that saves or restores snapshots.
+- Permission to create a bucket, container, or local directory and assign a least-privilege role or policy.
+- Your cloud CLI installed (`az`, `aws`, or `gcloud`) if you plan to use the cloud's ambient credential chain.
 
-atomic snapshots status --check
-```
+## Configure a storage provider {#quick-setup-by-provider}
 
-### Amazon S3
+Pick your provider, grant the least-privilege role or policy, sign in with your cloud identity, and turn snapshots on.
 
-1. Create a bucket (server-side encryption SSE-S3 is enabled by default on Amazon S3) and attach the minimal capture/resume IAM policy scoped to your prefix (`atomic-snapshots/*`). `s3:AbortMultipartUpload` and `s3:ListMultipartUploadParts` allow best-effort multipart cleanup on interrupted large uploads (Azure Blob multipart uploads commit staged blocks directly without listing blocks):
+### Configure Azure Blob Storage and ADLS Gen2
 
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Sid": "AtomicSnapshotsCaptureAndResume",
-      "Effect": "Allow",
-      "Action": [
-        "s3:GetObject",
-        "s3:PutObject",
-        "s3:AbortMultipartUpload",
-        "s3:ListMultipartUploadParts"
-      ],
-      "Resource": "arn:aws:s3:::<bucket>/atomic-snapshots/*"
-    }
-  ]
-}
-```
+Atomic works with flat-namespace Azure Blob accounts and ADLS Gen2 accounts, including accounts with shared-key access disabled (`--allow-shared-key-access false`).
 
-For an operator identity that runs `atomic snapshots collect`, add `s3:DeleteObject` on the prefix and `s3:ListBucket` restricted to the prefix:
+1. Create a storage account and container through Azure Resource Manager (`container-rm` requires no data-plane roles beforehand), then grant your user or managed identity **Storage Blob Data Contributor** scoped to that container:
 
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Sid": "AtomicSnapshotsCollectObjects",
-      "Effect": "Allow",
-      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
-      "Resource": "arn:aws:s3:::<bucket>/atomic-snapshots/*"
-    },
-    {
-      "Sid": "AtomicSnapshotsCollectList",
-      "Effect": "Allow",
-      "Action": ["s3:ListBucket"],
-      "Resource": "arn:aws:s3:::<bucket>",
-      "Condition": {
-        "StringLike": {
-          "s3:prefix": ["atomic-snapshots/*"]
-        }
-      }
-    }
-  ]
-}
-```
+   ```bash
+   az storage account create \
+     --name ACCOUNT_NAME \
+     --resource-group RESOURCE_GROUP \
+     --location REGION \
+     --sku Standard_LRS \
+     --allow-shared-key-access false
 
-2. Sign in through the standard AWS credential chain (`aws sso login` / `AWS_PROFILE`, `~/.aws/credentials`, IAM role / IRSA, ECS task role, EC2 IMDSv2, or `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY`):
+   az storage container-rm create \
+     --storage-account ACCOUNT_NAME \
+     --resource-group RESOURCE_GROUP \
+     --name atomic-snapshots
 
-```bash
-export AWS_PROFILE=my-profile
-export AWS_REGION=us-east-1
-```
+   CONTAINER_SCOPE="/subscriptions/SUBSCRIPTION_ID/resourceGroups/RESOURCE_GROUP/providers/Microsoft.Storage/storageAccounts/ACCOUNT_NAME/blobServices/default/containers/atomic-snapshots"
 
-3. Enable snapshots and check connectivity:
+   az role assignment create \
+     --assignee ASSIGNEE_OBJECT_ID \
+     --role "Storage Blob Data Contributor" \
+     --scope "$CONTAINER_SCOPE"
+   ```
 
-```bash
-atomic snapshots on --storage s3://<bucket>/atomic-snapshots
-atomic snapshots status --check
-```
+   Replace the following:
 
-### S3-compatible stores (MinIO, Cloudflare R2, Backblaze B2)
+   - `ACCOUNT_NAME`: globally unique Azure storage account name (3–24 lowercase letters and digits).
+   - `RESOURCE_GROUP`: Azure resource group name.
+   - `REGION`: Azure region close to your machines, such as `eastus2`.
+   - `SUBSCRIPTION_ID`: Azure subscription ID.
+   - `ASSIGNEE_OBJECT_ID`: Microsoft Entra object ID of the user or managed identity.
 
-Use an `s3://<bucket>/<prefix>` URL together with `snapshots.s3` endpoint settings (or `AWS_ENDPOINT_URL_S3`):
+2. Install the optional Azure identity package (required for `az login`, Managed Identity, Workload Identity, and `AZURE_CLIENT_ID` / `AZURE_CLIENT_SECRET`; skip this step if you use a host-rotated SAS credential file) and sign in:
+
+   ```bash
+   atomic install npm:@azure/identity@4.14.1
+   az login
+   ```
+
+   If `HTTPS_PROXY` is set on an Azure VM using Managed Identity, add the Instance Metadata Service address to `NO_PROXY` (`NO_PROXY=169.254.169.254`, plus any private identity endpoint) so Managed Identity token requests bypass the proxy.
+
+3. Turn snapshots on and verify read and write access:
+
+   ```bash
+   # Flat-namespace Blob Storage:
+   atomic snapshots on --storage az://ACCOUNT_NAME/atomic-snapshots/team-a
+   # Alternative HTTPS URL:
+   # atomic snapshots on \
+   #   --storage https://ACCOUNT_NAME.blob.core.windows.net/atomic-snapshots/team-a
+
+   # ADLS Gen2 (hierarchical namespace):
+   # atomic snapshots on \
+   #   --storage abfss://atomic-snapshots@ACCOUNT_NAME.dfs.core.windows.net/team-a
+   # atomic snapshots on \
+   #   --storage https://ACCOUNT_NAME.dfs.core.windows.net/atomic-snapshots/team-a
+
+   atomic snapshots status --check
+   ```
+
+   Confirm that `atomic snapshots status --check` prints `Check: ok` and exits `0`.
+
+### Configure Amazon S3
+
+Amazon S3 turns on AES-256 server-side encryption (SSE-S3) by default for every bucket.
+
+1. Create a bucket and attach the following minimal Identity and Access Management (IAM) policy scoped to your prefix (`atomic-snapshots/*`). `s3:AbortMultipartUpload` and `s3:ListMultipartUploadParts` let Atomic clean up interrupted multipart uploads:
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Sid": "AtomicSnapshotsCaptureAndResume",
+         "Effect": "Allow",
+         "Action": [
+           "s3:GetObject",
+           "s3:PutObject",
+           "s3:AbortMultipartUpload",
+           "s3:ListMultipartUploadParts"
+         ],
+         "Resource": "arn:aws:s3:::BUCKET_NAME/atomic-snapshots/*"
+       }
+     ]
+   }
+   ```
+
+   Replace `BUCKET_NAME` with your S3 bucket name.
+
+   Optional: For an operator identity that runs `atomic snapshots collect`, attach a policy that adds `s3:DeleteObject` on the prefix and `s3:ListBucket` restricted to the prefix:
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Sid": "AtomicSnapshotsCollectObjects",
+         "Effect": "Allow",
+         "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+         "Resource": "arn:aws:s3:::BUCKET_NAME/atomic-snapshots/*"
+       },
+       {
+         "Sid": "AtomicSnapshotsCollectList",
+         "Effect": "Allow",
+         "Action": ["s3:ListBucket"],
+         "Resource": "arn:aws:s3:::BUCKET_NAME",
+         "Condition": {
+           "StringLike": {
+             "s3:prefix": ["atomic-snapshots/*"]
+           }
+         }
+       }
+     ]
+   }
+   ```
+
+2. Install the optional AWS credential package if you use AWS SSO, named profiles, IAM roles, or IMDSv2 (skip this step if you supply `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` or a host credential file), then sign in:
+
+   ```bash
+   atomic install npm:@aws-sdk/credential-providers@3.1184.0
+   export AWS_PROFILE=PROFILE_NAME
+   export AWS_REGION=AWS_REGION_CODE
+   ```
+
+   Replace `PROFILE_NAME` with your AWS CLI profile name and `AWS_REGION_CODE` with your bucket's region, such as `us-east-1`.
+
+3. Turn snapshots on and verify connectivity:
+
+   ```bash
+   atomic snapshots on --storage s3://BUCKET_NAME/atomic-snapshots
+   atomic snapshots status --check
+   ```
+
+   Confirm that `atomic snapshots status --check` prints `Check: ok` and exits `0`.
+
+### Configure S3-compatible stores
+
+Use an `s3://BUCKET_NAME/PREFIX` URL together with `snapshots.s3` endpoint settings in `~/.atomic/agent/settings.json` (or `AWS_ENDPOINT_URL_S3`).
 
 <Tabs>
   <Tab title="Cloudflare R2">
-    Put the endpoint and `"region": "auto"` in `~/.atomic/agent/settings.json`:
+    1. Set the endpoint and `"region": "auto"` in `~/.atomic/agent/settings.json`:
 
-    ```json
-    {
-      "snapshots": {
-        "enabled": true,
-        "storage": "s3://<bucket>/atomic-snapshots",
-        "s3": {
-          "endpoint": "https://<account-id>.r2.cloudflarestorage.com",
-          "region": "auto"
-        }
-      }
-    }
-    ```
+       ```json
+       {
+         "snapshots": {
+           "enabled": true,
+           "storage": "s3://BUCKET_NAME/atomic-snapshots",
+           "s3": {
+             "endpoint": "https://ACCOUNT_ID.r2.cloudflarestorage.com",
+             "region": "auto"
+           }
+         }
+       }
+       ```
 
-    Export your R2 S3 API token via `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (or a named profile in `~/.aws/credentials`), then run `atomic snapshots status --check`.
+       Replace `BUCKET_NAME` with your R2 bucket name and `ACCOUNT_ID` with your Cloudflare account ID.
+
+    2. Export your R2 S3 API token with `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (or configure a named profile in `~/.aws/credentials`), then verify access:
+
+       ```bash
+       atomic snapshots status --check
+       ```
   </Tab>
   <Tab title="Backblaze B2">
-    Put your bucket's S3-compatible endpoint and region in `~/.atomic/agent/settings.json`:
+    1. Set your bucket's S3-compatible endpoint and region in `~/.atomic/agent/settings.json`:
 
-    ```json
-    {
-      "snapshots": {
-        "enabled": true,
-        "storage": "s3://<bucket>/atomic-snapshots",
-        "s3": {
-          "endpoint": "https://s3.<region>.backblazeb2.com",
-          "region": "<region>"
-        }
-      }
-    }
-    ```
+       ```json
+       {
+         "snapshots": {
+           "enabled": true,
+           "storage": "s3://BUCKET_NAME/atomic-snapshots",
+           "s3": {
+             "endpoint": "https://s3.B2_REGION.backblazeb2.com",
+             "region": "B2_REGION"
+           }
+         }
+       }
+       ```
 
-    Provide your B2 Application Key ID and Application Key via `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (or `~/.aws/credentials`), then run `atomic snapshots status --check`.
+       Replace `BUCKET_NAME` with your B2 bucket name and `B2_REGION` with your bucket region, such as `us-west-004`.
+
+    2. Provide your B2 Application Key ID and Application Key in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (or `~/.aws/credentials`), then verify access:
+
+       ```bash
+       atomic snapshots status --check
+       ```
   </Tab>
   <Tab title="MinIO">
-    Set `"forcePathStyle": true` for MinIO in `~/.atomic/agent/settings.json`:
+    1. Set `"forcePathStyle": true` for MinIO in `~/.atomic/agent/settings.json`:
 
-    ```json
-    {
-      "snapshots": {
-        "enabled": true,
-        "storage": "s3://<bucket>/atomic-snapshots",
-        "s3": {
-          "endpoint": "https://minio.example.com:9000",
-          "region": "us-east-1",
-          "forcePathStyle": true
-        }
-      }
-    }
-    ```
+       ```json
+       {
+         "snapshots": {
+           "enabled": true,
+           "storage": "s3://BUCKET_NAME/atomic-snapshots",
+           "s3": {
+             "endpoint": "https://MINIO_HOST:9000",
+             "region": "us-east-1",
+             "forcePathStyle": true
+           }
+         }
+       }
+       ```
 
-    Export `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, then run `atomic snapshots status --check`.
+       Replace `BUCKET_NAME` with your MinIO bucket name and `MINIO_HOST` with your MinIO server hostname.
+
+    2. Export `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, then verify access:
+
+       ```bash
+       atomic snapshots status --check
+       ```
   </Tab>
 </Tabs>
 
-### Google Cloud Storage
+### Configure Google Cloud Storage
 
-1. Create a bucket (Google-managed AES-256 server-side encryption is always on) and grant `roles/storage.objectUser` (or `roles/storage.objectAdmin` for machines that run `atomic snapshots collect`) scoped with an IAM condition to your prefix:
+Google Cloud Storage turns on Google-managed AES-256 server-side encryption on every bucket by default.
 
-```bash
-gcloud storage buckets create gs://<bucket> --location=US --uniform-bucket-level-access
+1. Create a bucket and grant `roles/storage.objectUser` (or `roles/storage.objectAdmin` for machines that run `atomic snapshots collect`) scoped with an IAM condition to your prefix:
 
-gcloud storage buckets add-iam-policy-binding gs://<bucket> \
-  --member="serviceAccount:<sa-email>" \
-  --role="roles/storage.objectUser" \
-  --condition="expression=resource.name.startsWith('projects/_/buckets/<bucket>/objects/atomic-snapshots/'),title=atomic-snapshots-prefix"
-```
+   ```bash
+   gcloud storage buckets create gs://BUCKET_NAME \
+     --location=US \
+     --uniform-bucket-level-access
 
-2. Sign in with Application Default Credentials (`gcloud auth application-default login`, Workload Identity Federation, an attached GCP service account, or `GOOGLE_APPLICATION_CREDENTIALS`):
+   gcloud storage buckets add-iam-policy-binding gs://BUCKET_NAME \
+     --member="serviceAccount:SERVICE_ACCOUNT_EMAIL" \
+     --role="roles/storage.objectUser" \
+     --condition="expression=resource.name.startsWith('projects/_/buckets/BUCKET_NAME/objects/atomic-snapshots/'),title=atomic-snapshots-prefix"
+   ```
 
-```bash
-gcloud auth application-default login
-```
+   Replace `BUCKET_NAME` with your Google Cloud Storage bucket name and `SERVICE_ACCOUNT_EMAIL` with the service account email address.
 
-3. Enable snapshots and check connectivity:
+2. Install the optional Google auth package (skip this step if you use a host-rotated downscoped token file) and sign in with Application Default Credentials (ADC) by running `gcloud auth application-default login` (or use Workload Identity Federation, an attached service account, or `GOOGLE_APPLICATION_CREDENTIALS`):
 
-```bash
-atomic snapshots on --storage gs://<bucket>/atomic-snapshots
-atomic snapshots status --check
-```
+   ```bash
+   atomic install npm:google-auth-library@11.3.4
+   gcloud auth application-default login
+   ```
 
-### Local directory (`file://`)
+3. Turn snapshots on and verify connectivity:
+
+   ```bash
+   atomic snapshots on --storage gs://BUCKET_NAME/atomic-snapshots
+   atomic snapshots status --check
+   ```
+
+   Confirm that `atomic snapshots status --check` prints `Check: ok` and exits `0`.
+
+### Configure a local directory (`file://`)
 
 If you work on one machine and want snapshots stored locally without a cloud account, configure an explicit absolute directory path:
 
@@ -240,65 +305,76 @@ atomic snapshots on --storage file:///var/lib/atomic/snapshots
 atomic snapshots status --check
 ```
 
-On Windows, use `file:///C:/atomic/snapshots`. Never place a local snapshot directory inside a synced folder or on a slow network share when a cloud object store is available.
+On Windows, use `file:///C:/atomic/snapshots`. Avoid placing a local snapshot directory inside a cloud-synced folder or on a slow network share when an object store is available.
 
-## Configuring snapshot storage across every surface
+## Configure snapshot storage across every surface
 
 Every surface reads the same settings using one precedence order (highest first):
 
-1. **SDK or RPC** (`createAgentSession({ snapshots })` / `set_snapshots`)
-2. **CLI flag** (`--snapshots` / `--no-snapshots`, `--snapshots-storage <url>`, `--snapshots-credential-file <path>`, `--snapshots-chain <id>`)
-3. **Environment variable** (`ATOMIC_SNAPSHOTS`, `ATOMIC_SNAPSHOTS_STORAGE`, `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE`, `ATOMIC_SNAPSHOTS_CHAIN`)
-4. **Project settings** (`.atomic/settings.json`, only in a trusted project)
-5. **Global settings** (`~/.atomic/agent/settings.json`)
-6. **Default** (snapshots off, no storage set)
+1. **RPC** (`set_snapshots`)
+2. **SDK** (`createAgentSession({ snapshots })`)
+3. **CLI flag** (`--snapshots` or `--no-snapshots`, `--snapshots-storage URL`, `--snapshots-base-storage URL`, `--snapshots-credential-file PATH`, `--snapshots-base-credential-file PATH`, `--snapshots-chain ID`, `--snapshots-engine MODE`)
+4. **Environment variable** (`ATOMIC_SNAPSHOTS`, `ATOMIC_SNAPSHOTS_STORAGE`, `ATOMIC_SNAPSHOTS_BASE_STORAGE`, `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE`, `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE`, `ATOMIC_SNAPSHOTS_CHAIN`, `ATOMIC_SNAPSHOTS_ENGINE`)
+5. **Project settings** (`.atomic/settings.json`, only in a trusted project)
+6. **Global settings** (`~/.atomic/agent/settings.json`)
+7. **Default** (snapshots off, no storage set)
 
-Run `atomic snapshots status` at any time to see the effective values and which layer each came from.
+Run `atomic snapshots status` at any time to see the requested state, the effective state (`on` or `off`), and which configuration layer set each value. In the following examples, replace `ACCOUNT_NAME` with your Azure storage account name and `BUCKET_NAME` with your S3 bucket name.
 
 <Tabs>
   <Tab title="settings.json">
+    Add `snapshots.enabled` and `snapshots.storage` to `~/.atomic/agent/settings.json` (or `.atomic/settings.json` in a trusted project):
+
     ```json
     {
       "snapshots": {
         "enabled": true,
-        "storage": "az://myaccount/atomic-snapshots/team-a"
+        "storage": "az://ACCOUNT_NAME/atomic-snapshots/team-a"
       }
     }
     ```
   </Tab>
   <Tab title="CLI">
+    Persist snapshot settings or override them for one run:
+
     ```bash
     # Persist globally (add --project for .atomic/settings.json)
-    atomic snapshots on --storage az://myaccount/atomic-snapshots/team-a
+    atomic snapshots on --storage az://ACCOUNT_NAME/atomic-snapshots/team-a
     atomic snapshots status --check
     atomic snapshots off
 
     # Override for one run without editing settings.json
-    atomic --snapshots --snapshots-storage s3://my-bucket/atomic-snapshots
+    atomic --snapshots --snapshots-storage s3://BUCKET_NAME/atomic-snapshots
     atomic --no-snapshots
     ```
   </Tab>
   <Tab title="Environment">
+    Export the snapshot variables before starting Atomic:
+
     ```bash
     export ATOMIC_SNAPSHOTS=1
-    export ATOMIC_SNAPSHOTS_STORAGE="az://myaccount/atomic-snapshots/team-a"
+    export ATOMIC_SNAPSHOTS_STORAGE="az://ACCOUNT_NAME/atomic-snapshots/team-a"
     ```
   </Tab>
   <Tab title="TypeScript SDK">
-    ```typescript
-    import { createAgentSession, openSnapshotObjectStore, probeSnapshotStorage } from "@bastani/atomic";
+    Pass `snapshots` to `createAgentSession`, or open a store directly to run health checks or garbage collection:
 
-    // Pass snapshot storage when creating a session:
+    ```typescript
+    import {
+      createAgentSession,
+      openSnapshotObjectStore,
+      probeSnapshotStorage,
+    } from "@bastani/atomic";
+
     const { session } = await createAgentSession({
       snapshots: {
         enabled: true,
-        storage: "az://myaccount/atomic-snapshots/team-a",
+        storage: "az://ACCOUNT_NAME/atomic-snapshots/team-a",
       },
     });
 
-    // Or open the store directly to run health checks or garbage collection:
     const store = await openSnapshotObjectStore({
-      url: "az://myaccount/atomic-snapshots/team-a",
+      url: "az://ACCOUNT_NAME/atomic-snapshots/team-a",
       cacheDir: "/tmp/atomic-snapshot-cache",
     });
     const probe = await probeSnapshotStorage(store);
@@ -306,111 +382,165 @@ Run `atomic snapshots status` at any time to see the effective values and which 
     ```
   </Tab>
   <Tab title="RPC">
+    Send `set_snapshots` and inspect the effective state with `get_state`:
+
     ```json
-    { "id": "1", "type": "set_snapshots", "enabled": true, "storage": "az://myaccount/atomic-snapshots/team-a" }
+    {
+      "id": "1",
+      "type": "set_snapshots",
+      "enabled": true,
+      "storage": "az://ACCOUNT_NAME/atomic-snapshots/team-a"
+    }
     { "id": "2", "type": "get_state" }
     ```
 
-    `set_snapshots` is session-scoped by default (reporting `source: "rpc"` without editing `settings.json`); pass `"persist": true` (and optional `"scope": "global" | "project"`) to save it. `get_state` includes `data.snapshots` with `enabled`, `source`, `storage`, `storageType`, `storageSource`, `chain`, `engine`, and non-secret `credential` metadata (`type`, `expiresAt`, `source`). Secrets are never returned. See [RPC protocol](/rpc/protocol#set_snapshots).
+    `set_snapshots` is session-scoped by default (reporting `source: "rpc"` without editing `settings.json`); pass `"persist": true` and optional `"scope": "global"` or `"project"` to save it. `get_state` includes `data.snapshots` with `requested`, `enabled` (effective: `true` only when requested on and backed by valid storage), `source`, `storage`, `storageType`, `storageSource`, `chain`, `engine`, non-secret `credential` metadata (`type`, `expiresAt`, `source`), and `configError` when misconfigured. Secrets are never returned. See [RPC protocol](/rpc/protocol#set_snapshots).
   </Tab>
 </Tabs>
 
-## A host that issues each machine credentials for its own prefix
+## Isolate settings and issue per-prefix credentials on a host
 
-A host that sleeps sessions and wakes them on fresh machines should never give a worker VM broad access to the whole bucket or container. Instead, the host issues a short-lived credential scoped strictly to one session or workspace prefix and rotates it before expiry.
+A host that sleeps sessions and wakes them on fresh machines shouldn't give a worker VM broad access to an entire bucket or container, and shouldn't let untrusted files in a workspace redirect snapshot storage.
 
-### Rotating credential file
+### Restrict configuration sources
 
-Pass the path via `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE` or `--snapshots-credential-file <path>` (never in `settings.json`). The host writes one JSON object atomically (`write`, `fsync`, `rename`) using one of these exact shapes with an ISO-8601 UTC `expiresAt`:
+Set `ATOMIC_SETTINGS_SOURCES=env,flags` on host-launched processes so Atomic ignores project `.atomic/settings.json` and user `~/.atomic/agent/settings.json` completely and reads only environment variables and CLI flags. Accepted comma-separated tokens are `env`, `flags` (or `cli`), `sdk`, `rpc`, `project`, and `user` (or `global`).
+
+### Share read-only prepared bases separately (`snapshots.baseStorage`)
+
+Prepared repository bases are shared across sessions for the same repository and OS, while per-session diffs belong to one tenant or workspace prefix. To avoid duplicating prepared bases into every per-session prefix, configure a separate read-only base store:
+
+- **URL:** `snapshots.baseStorage`, `ATOMIC_SNAPSHOTS_BASE_STORAGE`, `--base-storage URL` / `--snapshots-base-storage URL`, or SDK `snapshots.baseStorage`.
+- **Optional separate credential (host-only, forbidden in `settings.json`):** `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE`, `--base-credential-file PATH` / `--snapshots-base-credential-file PATH`, or SDK `snapshots.baseCredentialFile` / `snapshots.baseCredential`.
+
+When `snapshots.baseStorage` is set, Atomic downloads and verifies prepared bases from `baseStorage` while writing session chunks, manifests, and chain heads to `snapshots.storage`.
+
+### Rotate prefix-scoped credential files
+
+Pass the credential file path with `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE` or `--snapshots-credential-file PATH` (never in `settings.json`). The host writes one JSON object atomically (`write`, `fsync`, `rename`) using one of the following exact shapes with an ISO-8601 UTC `expiresAt`:
 
 ```json
-{ "type": "azure-sas", "sas": "sv=2025-01-05&sr=d&sdd=2&sp=rcw&se=2026-12-05T13:00:00Z&sig=...", "expiresAt": "2026-12-05T13:00:00Z" }
-```
-
-```json
-{ "type": "aws-session", "accessKeyId": "...", "secretAccessKey": "...", "sessionToken": "...", "expiresAt": "2026-12-05T13:00:00Z" }
-```
-
-```json
-{ "type": "gcs-token", "accessToken": "...", "expiresAt": "2026-12-05T13:00:00Z" }
-```
-
-How Atomic handles host credentials:
-
-- **No silent widening.** When a host credential is configured, Atomic disables the machine's ambient cloud credential chain completely.
-- **Proactive rotation.** Atomic re-reads the file when within 5 minutes of `expiresAt`. If the cloud returns an expired-credential 401/403, Atomic re-reads once and retries the request once.
-- **Immediate withdrawal.** If the host deletes the credential file, Atomic fails immediately with `credentials-missing` and does not retry.
-- **Least privilege on the hot path.** Capturing, saving, and waking need only **read, create, and write** on keys under the prefix (for example Azure user-delegation SAS with `sp=rcw`). Atomic never calls `list`, `delete`, container creation, or account APIs on the hot path.
-- **Health check for minimal credentials.** `atomic snapshots status --check` writes and reads back a single fixed `.atomic-probe` object under the prefix (no `list`, no `delete`) and reports plainly which permission is missing if it fails.
-- **Shared-worktree chains.** Set `snapshots.chain` / `ATOMIC_SNAPSHOTS_CHAIN` / `--snapshots-chain` when multiple sessions share one worktree. Atomic enforces single-writer fencing with conditional writes so two VMs waking the same chain cannot fork it; the loser receives `chain-conflict`.
-
-Hosts embedding the SDK can also pass a `credential: () => Promise<SnapshotCredential>` callback (or push a rotated credential over RPC via `set_snapshots { credential }`).
-
-## Encryption
-
-**Server-side encryption (SSE) is on by default** on every cloud provider:
-
-- **Azure Blob / ADLS Gen2:** AES-256 Storage Service Encryption (optional custom scope via `snapshots.azure.encryptionScope`).
-- **Amazon S3:** SSE-S3 AES-256 (optional KMS key via `snapshots.s3.kmsKeyId`).
-- **Google Cloud Storage:** Google-managed AES-256 (optional CMEK via `snapshots.gcs.kmsKeyName`).
-
-### Optional client-side encryption
-
-If you want data and manifests encrypted before leaving the machine, opt in to AES-256-GCM client-side encryption:
-
-```bash
-# Generate a 256-bit key and save it with owner-only permissions
-openssl rand -base64 32 > ~/.atomic/agent/snapshot.key
-chmod 600 ~/.atomic/agent/snapshot.key
+{
+  "type": "azure-sas",
+  "sas": "sv=2025-01-05&sr=d&sdd=2&sp=rcw&se=2026-12-05T13:00:00Z&sig=SIGNATURE",
+  "expiresAt": "2026-12-05T13:00:00Z"
+}
 ```
 
 ```json
 {
-  "snapshots": {
-    "enabled": true,
-    "storage": "s3://my-bucket/atomic-snapshots",
-    "encryption": {
-      "mode": "aes-256-gcm",
-      "keyFile": "/home/alice/.atomic/agent/snapshot.key"
-    }
-  }
+  "type": "aws-session",
+  "accessKeyId": "ACCESS_KEY_ID",
+  "secretAccessKey": "SECRET_ACCESS_KEY",
+  "sessionToken": "SESSION_TOKEN",
+  "expiresAt": "2026-12-05T13:00:00Z"
 }
 ```
 
-Or pass the base64/hex 32-byte key in `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`. Client-side encryption is optional rather than mandatory because Atomic already excludes credential files before capture and most teams prefer cloud-managed RBAC and KMS without distributing a separate key across every machine. If you lose the client-side key, existing encrypted snapshots cannot be decrypted.
+```json
+{
+  "type": "gcs-token",
+  "accessToken": "OAUTH_ACCESS_TOKEN",
+  "expiresAt": "2026-12-05T13:00:00Z"
+}
+```
 
-## Local read-through cache and cleanup
+Replace `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `SESSION_TOKEN`, `SIGNATURE`, and `OAUTH_ACCESS_TOKEN` with the short-lived prefix-scoped values issued by your host.
 
-For cloud snapshot storage, Atomic keeps a verified local read-through cache at `~/.atomic/agent/snapshot-cache` (configurable via `snapshots.cacheDir` and `snapshots.cacheMaxBytes`, default `512 MiB`). Objects enter the cache only after a full SHA-256 check, so repeated resumes avoid re-downloading unchanged data.
+Atomic handles host-supplied credentials with these rules:
 
-To remove unreferenced snapshot data from your bucket or container, run garbage collection from a machine or operator identity that has list and delete permission on the prefix:
+- **No silent widening:** When a host credential is configured, Atomic disables the machine's ambient cloud credential chain completely. Isolation between tenants comes from the cloud credential's prefix scope.
+- **Proactive rotation:** Atomic rereads the file when within five minutes of `expiresAt`. If the cloud returns an expired-credential `401` or `403`, Atomic rereads once and retries the request once.
+- **Immediate withdrawal:** If the host deletes the credential file, Atomic fails immediately with `credentials-missing` and doesn't retry.
+- **Least privilege on the hot path:** Saving and restoring need only read, create, and write on keys under the prefix (for example, an Azure user-delegation SAS with `sp=rcw`). Atomic never calls `list`, `delete`, container creation, or account APIs on the hot path.
+- **Minimal health check:** `atomic snapshots status --check` writes and reads back one fixed `.atomic-probe` object under the prefix (no `list`, no `delete`) and reports which permission is missing if it fails.
+- **Shared-worktree chains:** Set `snapshots.chain`, `ATOMIC_SNAPSHOTS_CHAIN`, or `--snapshots-chain` when multiple sessions share one workspace. Atomic enforces single-writer fencing with conditional writes so two VMs waking the same chain can't overwrite each other; the second writer receives `chain-conflict`.
+
+Hosts embedding the SDK can also pass a `credential: () => Promise<SnapshotCredential>` callback (and `baseCredential` for `baseStorage`), or push a rotated credential over RPC with `set_snapshots`.
+
+## Configure encryption
+
+Server-side encryption (SSE) is on by default on every cloud provider:
+
+- **Azure Blob and ADLS Gen2:** AES-256 Storage Service Encryption (optional custom scope with `snapshots.azure.encryptionScope`).
+- **Amazon S3:** SSE-S3 AES-256 (optional Key Management Service (KMS) key with `snapshots.s3.kmsKeyId`).
+- **Google Cloud Storage:** Google-managed AES-256 (optional Customer-Managed Encryption Key (CMEK) with `snapshots.gcs.kmsKeyName`).
+
+### Opt in to client-side encryption
+
+To encrypt snapshot data and manifests before they leave the machine, opt in to AES-256-GCM client-side encryption:
+
+1. Generate a 256-bit key and save it with owner-only permissions:
+
+   ```bash
+   openssl rand -base64 32 > ~/.atomic/agent/snapshot.key
+   chmod 600 ~/.atomic/agent/snapshot.key
+   ```
+
+2. Point `snapshots.encryption` at the key file in `~/.atomic/agent/settings.json` (or pass the base64 or hex 32-byte key in `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`):
+
+   ```json
+   {
+     "snapshots": {
+       "enabled": true,
+       "storage": "s3://BUCKET_NAME/atomic-snapshots",
+       "encryption": {
+         "mode": "aes-256-gcm",
+         "keyFile": "/home/USERNAME/.atomic/agent/snapshot.key"
+       }
+     }
+   }
+   ```
+
+   Replace `BUCKET_NAME` with your bucket name and `USERNAME` with your local username.
+
+<Warning>
+If you lose the client-side encryption key, existing encrypted snapshots can't be decrypted. Back up the key in a secret manager before enabling `aes-256-gcm`.
+</Warning>
+
+## Manage the local cache and run garbage collection
+
+For cloud snapshot storage, Atomic maintains two local caches:
+
+- **Prepared base cache (`snapshots.baseCacheDir`, default `~/.atomic/agent/snapshot-bases`):** Stores verified read-only (`0444`) sparse base images and stat stamps so wakes skip redownloading base images. Place `baseCacheDir` on the same reflink-capable filesystem as `snapshots.imageDir`.
+- **Object read-through cache (`snapshots.cacheDir`, default `~/.atomic/agent/snapshot-cache`, cap `snapshots.cacheMaxBytes`, default `512 MiB`):** Caches downloaded chunk and manifest objects after verifying their SHA-256 checksums. Set `snapshots.cacheMaxBytes` to `0` to disable disk caching.
+
+To remove unreferenced data objects and superseded manifests from your bucket or container, run garbage collection from an operator identity with list and delete permissions on the prefix:
 
 ```bash
 # Preview what would be deleted without modifying storage
 atomic snapshots collect --dry-run
 
-# Delete unreferenced objects older than the default 1-hour grace period
+# Delete unreferenced objects and superseded manifests older than 1 hour (default 3600 s)
 atomic snapshots collect
 
-# Use a custom grace window (in seconds)
-atomic snapshots collect --grace 3600
+# Use a shorter grace window (values under 1800 s require --force)
+atomic snapshots collect --grace 600 --force
 ```
 
-Collector runs mark live data from every manifest and chain head under the prefix, so sharing one bucket across multiple machines never deletes another machine's active snapshots.
+Garbage collection follows these safety rules:
 
-<Note>
-**Concurrent collection on S3-compatible stores.** Azure Blob, ADLS Gen2, Google Cloud Storage, Amazon S3, and local directories support conditional delete tokens that protect concurrent writers automatically. Some S3-compatible stores (such as MinIO) do not enforce S3's `IfMatchLastModifiedTime` precondition on delete; on those stores, run `atomic snapshots collect` when no writer is active on that prefix (or rely on your host to collect only prefixes with no active VM).
-</Note>
+- **Marks all live references:** Collection scans all chain heads, every retained generation in each chain's history, and every published prepared base (`bases/BASE_ID.json`), keeping every referenced chunk and compact base object alive.
+- **Prunes superseded manifests:** Collection removes superseded version-3 manifests past the grace window when their chain's live head is newer, while preserving every active generation's manifest.
+- **Respects server clocks and the grace window:** Object ages, re-stamps, and collection locks use the storage service's clock, not the local machine's clock. Passing `--grace` under `1800` seconds (half the 3600-second default) requires `--force` (safe only when no machine is actively saving; `--dry-run` doesn't require `--force`).
+- **Retiring unused prepared bases:** Because published bases in `bases/` are kept live even before any snapshot uses them, retire an old prepared base by deleting its `bases/BASE_ID.json` metadata object (replace `BASE_ID` with the base identifier). The next `collect` run removes its compact data object after no manifest references it.
+
+<Caution>
+Concurrent `atomic snapshots collect` while machines are actively saving is safe on Azure Blob Storage, Azurite, and `file://` stores because they enforce conditional delete tokens. On Amazon S3 and S3-compatible stores (such as MinIO), run `atomic snapshots collect` only when no machine is actively saving on that prefix until server-side conditional-delete support is confirmed for your store.
+</Caution>
 
 ## Test locally with an emulator
 
-You can test cloud snapshot storage locally without a cloud account using Azurite, MinIO, or `fake-gcs-server`:
+You can test cloud snapshot storage locally without a cloud account by running Azurite, MinIO, or `fake-gcs-server`.
 
 <Tabs>
   <Tab title="Azurite (Azure Blob)">
+    Start Azurite, create the container, and verify access:
+
     ```bash
     docker run -d --name azurite -p 127.0.0.1:10000:10000 \
-      mcr.microsoft.com/azure-storage/azurite azurite-blob --blobHost 0.0.0.0 --loose
+      mcr.microsoft.com/azure-storage/azurite \
+      azurite-blob --blobHost 0.0.0.0 --loose
 
     export AZURE_STORAGE_CONNECTION_STRING="DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;"
     az storage container create --name atomic-snapshots \
@@ -420,12 +550,15 @@ You can test cloud snapshot storage locally without a cloud account using Azurit
     ```
   </Tab>
   <Tab title="MinIO (S3-compatible)">
+    Start MinIO, create the bucket, and verify access:
+
     ```bash
     docker run -d --name minio -p 127.0.0.1:9000:9000 \
       -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
       cgr.dev/chainguard/minio server /data
 
-    export AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin AWS_REGION=us-east-1
+    export AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin
+    export AWS_REGION=us-east-1
     export AWS_ENDPOINT_URL_S3=http://127.0.0.1:9000
     aws s3 mb s3://atomic-snapshots --endpoint-url "$AWS_ENDPOINT_URL_S3"
     atomic snapshots on --storage s3://atomic-snapshots/dev
@@ -433,9 +566,12 @@ You can test cloud snapshot storage locally without a cloud account using Azurit
     ```
   </Tab>
   <Tab title="fake-gcs-server (GCS)">
+    Start `fake-gcs-server`, create the bucket, and verify access:
+
     ```bash
     docker run -d --name fake-gcs -p 127.0.0.1:4443:4443 \
-      fsouza/fake-gcs-server -scheme http -port 4443 -external-url http://127.0.0.1:4443
+      fsouza/fake-gcs-server \
+      -scheme http -port 4443 -external-url http://127.0.0.1:4443
     curl -s -X POST "http://127.0.0.1:4443/storage/v1/b?project=local-emulator" \
       -H "content-type: application/json" -d '{"name":"atomic-snapshots"}'
 
@@ -446,48 +582,52 @@ You can test cloud snapshot storage locally without a cloud account using Azurit
   </Tab>
 </Tabs>
 
-## What it costs
+## Cost estimates
 
-Because snapshots store only changed blocks and deduplicate identical content by SHA-256, typical storage usage is modest:
+Because snapshots store only changed 8 MiB chunks compressed with zstd and deduplicate identical content by SHA-256, storage usage stays proportional to changed blocks rather than full virtual disk sizes. The following table gives approximate monthly cloud storage footprints:
 
-| Workload (approximate) | Typical stored size | Approximate cloud storage cost / month |
+| Workload | Typical stored size | Approximate cloud storage cost per month |
 | --- | --- | --- |
-| Individual developer (10–30 active sessions) | 100 MiB – 2 GiB | Under $0.05 |
-| Small team (10 developers, shared bucket) | 5 – 25 GiB | $0.15 – $0.60 |
-| Hosted fleet (100 active workspaces with build artifacts) | 100 – 500 GiB | $2 – $12 |
+| Individual developer (10–30 active sessions) | 100 MiB–2 GiB | Under $0.05 |
+| Small team (10 developers, shared bucket) | 5–25 GiB | $0.15–$0.60 |
+| Hosted fleet (100 active workspaces with build artifacts) | 100–500 GiB | $2–$12 |
 
-To keep costs low:
+Follow these practices to keep storage and transfer costs low:
 
-- **Put snapshot storage in the same cloud region as your machines.** Same-region transfers between VMs and object storage are free on Azure, AWS, and GCP; cross-region or internet egress adds per-GB transfer charges.
-- **Run `atomic snapshots collect` periodically** (for example daily or weekly) to reclaim data from deleted or expired snapshots.
-- **Keep the default read-through cache enabled** so repeated restores do not pay repeat read/egress costs.
+- **Put snapshot storage in the same cloud region as your machines.** Same-region transfers between VMs and object storage are free on Azure, AWS, and Google Cloud; cross-region or internet egress incurs per-GB transfer charges.
+- **Run `atomic snapshots collect` periodically** (for example, daily or weekly) and set `snapshots.keepGenerations` if you want a cap on retained generations per chain.
+- **Keep `snapshots.baseCacheDir` and `snapshots.cacheDir` enabled** so repeated wakes reuse verified local copies instead of redownloading objects.
 
-## Troubleshooting and error reference
+## Troubleshoot storage errors
 
-Every snapshot storage failure returns a stable error code, says what happened, and tells you how to fix it (with all credentials redacted):
+Every snapshot storage failure returns a stable error code, describes what happened, and names the fix (with all credentials redacted). The following table lists every snapshot storage error code:
 
-| Error code | Retryable | What happened | How to fix (and what a host should do) |
+| Error code | Retryable | What happened | How to fix (and host action) |
 | --- | --- | --- | --- |
-| `no-storage` | No | Snapshots are enabled, but `snapshots.storage` is unset on every surface. | Set `snapshots.storage` to an `az://`, `s3://`, `gs://`, or `file://` URL, or set `snapshots.enabled` to `false`. Hosts: treat as a launch configuration bug. |
-| `bad-storage-url` | No | `snapshots.storage` is malformed, uses an unsupported scheme (such as `postgres://` or `sqlite://`), or contains `..` segments. | Use a supported URL format from [Quick setup](#quick-setup-by-provider). |
-| `credential-in-config` | No | A secret, SAS query string (`?sig=`), URL password, or credential file path was placed in `settings.json` or `snapshots.storage`. | Remove the secret from `settings.json` / the URL and use your cloud credential chain or `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE`. |
-| `credentials-missing` | No | No cloud credentials were found, or the host credential file does not exist (`ENOENT`). | Run `az login` / configure AWS credentials / run `gcloud auth application-default login`. Hosts: missing file means access was withdrawn—stop the session. |
-| `credentials-invalid` | No | The host credential file is empty, unreadable, invalid JSON, wrong `type` for the storage URL, or has a non-ISO-8601 `expiresAt`. | Fix the host's credential writer to emit the exact JSON shape atomically. Hosts: log loudly as a host bug. |
-| `credentials-expired` | Yes | The host credential remained expired after one re-read and retry. | Rotate the credential file and retry. |
-| `access-denied` | No | The cloud returned HTTP 403 for the operation on this prefix. | Grant the least-privilege role shown above (for example Azure **Storage Blob Data Contributor** on the container, S3 prefix IAM policy, or GCS `roles/storage.objectUser`). Run `atomic snapshots status --check` to see whether read or write failed. |
-| `throttled` | Yes | The cloud returned HTTP 429 (`SlowDown` / throttling) after automatic jittered retries. | Retry later or lower concurrent snapshot traffic. |
-| `unreachable` | Yes | Network error, DNS failure, timeout, proxy refusal, or persistent HTTP 5xx after retries. | Check connectivity, firewall rules, and `HTTPS_PROXY` / `NO_PROXY`. Hosts: keep session running and retry save at next idle. |
-| `chain-conflict` | No | Another machine already advanced this snapshot chain's generation. | Reload the chain head before saving again. Hosts: on wake, map to session-held retry; on save, stop the stale copy. |
-| `corrupt` | No | A downloaded object, uploaded payload, or client-side decryption check failed SHA-256 or AES-GCM verification. | Check storage integrity and (if using client-side encryption) verify the encryption key matches. |
-| `invalid-key` | No | An object key contained `..`, a leading `/`, a backslash, a NUL byte, or a symlink escaping local storage. | Keys must stay strictly within the configured prefix. |
-| `not-found` | No | The bucket, container, or object does not exist. | Create the container or bucket named in `snapshots.storage` before enabling snapshots. |
-| `precondition-failed` | No | A conditional write or delete saw a concurrent modification (`HTTP 412`). | Handled internally by dedup and garbage collection; retry if invoked directly via SDK. |
-| `aborted` | No | The operation was canceled via `AbortSignal`. | Retry when ready. |
+| `no-storage` | No | Snapshots are requested on, but `snapshots.storage` is unset on every layer. | Set `snapshots.storage` to an `az://`, `s3://`, `gs://`, or `file://` URL, or set `snapshots.enabled` to `false`. Hosts: treat as a launch configuration error. |
+| `bad-storage-url` | No | `snapshots.storage` or `snapshots.baseStorage` is malformed, uses an unsupported scheme (such as `postgres://` or `sqlite://`), or contains `..` segments. | Use a supported URL format; see [Configure a storage provider](#quick-setup-by-provider). |
+| `credential-in-config` | No | A secret, SAS query string (`?sig=`), URL password, or credential file key was placed in `settings.json` or a storage URL. | Remove the secret from `settings.json` or the URL and use your cloud credential chain or `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE`. |
+| `invalid-setting` | No | A `snapshots.*` setting, environment variable, encryption key, or runtime option (`concurrency`, `graceSeconds`, `AZURE_STORAGE_CONNECTION_STRING` account mismatch) has an invalid value. | Fix the named setting or option to match the accepted type and bounds in [Settings](/settings#snapshots). |
+| `size-limit-exceeded` | No | A single object upload exceeded a backend or credential-mode size limit (for example, S3 `aws-presigned`'s 5 GiB single-PUT limit). | Use `aws-session` credentials (which support multipart upload), lower `snapshots.maxDiffBytes`, or reduce large generated files inside the image. |
+| `credentials-missing` | No | No cloud credentials were found, an optional cloud auth SDK isn't installed, or the host credential file doesn't exist (`ENOENT`). | Sign in (`az login`, AWS credentials, or `gcloud auth application-default login`) or install the optional auth package named in the error. Hosts: a missing file means access was withdrawn; stop the session. |
+| `credentials-invalid` | No | The host credential file is empty, unreadable, invalid JSON, wrong `type` for the storage URL, or has a non-ISO-8601 `expiresAt`. | Fix the host's credential writer to emit the exact JSON shape atomically. Hosts: treat as a host bug. |
+| `credentials-expired` | Yes | The host credential remained expired after one reread and retry. | Rotate the credential file and retry. |
+| `access-denied` | No | The cloud returned HTTP `403` for the operation on this prefix. | Grant the least-privilege role in [Configure a storage provider](#quick-setup-by-provider) and run `atomic snapshots status --check` to see whether read or write failed. |
+| `throttled` | Yes | The cloud returned HTTP `429` (`SlowDown` or throttling) after automatic jittered retries. | Retry later or reduce concurrent snapshot traffic. |
+| `unreachable` | Yes | Network error, DNS failure, timeout, proxy refusal, or persistent HTTP `5xx` after retries. | Check connectivity, firewall rules, and `HTTPS_PROXY` / `NO_PROXY`. Hosts: keep the session running and retry save at the next idle point. |
+| `chain-conflict` | No | Another machine already advanced this snapshot chain's generation, or the expected head is missing from storage. | Run `atomic snapshots status` to compare generations, pull with `atomic snapshots restore`, or branch local work with `atomic snapshots fork --new-chain`. |
+| `corrupt` | No | A downloaded object, uploaded payload, manifest, base record, or client-side decryption check failed SHA-256 or AES-GCM verification. | Check storage integrity and (if using client-side encryption) verify that every machine uses the same 32-byte key. |
+| `invalid-key` | No | An object key or identifier contained `..`, a leading `/`, a backslash, a NUL byte, or a symlink escaping local storage. | Keep keys and chain or base IDs strictly within allowed identifier characters and the configured prefix. |
+| `not-found` | No | The bucket, container, or object doesn't exist. | Create the bucket or container named in `snapshots.storage` before turning snapshots on. |
+| `precondition-failed` | No | A conditional write or delete encountered a concurrent modification (`HTTP 412`). | Handled internally by deduplication and garbage collection; retry if invoked directly through the SDK. |
+| `gc-active` | Yes | Another collector holds a non-expired garbage collection lock on this prefix. | Wait for the active `atomic snapshots collect` run to finish before starting another. |
+| `writer-expired` | No | A writer lease expired before commit. | Refresh the writer session and retry the save. |
+| `aborted` | No | The operation was canceled through an `AbortSignal`. | Retry when ready. |
 
-## Related pages
+## What's next
 
-- [Worktree snapshots](/worktree-snapshots) — overview of workspace snapshots, platforms, and resume behavior
-- [Session storage](/storage) — configure SQLite, JSONL, or PostgreSQL for conversation history
-- [Settings](/settings#snapshots) — full `snapshots.*` reference
-- [Environment variables](/environment-variables) — `ATOMIC_SNAPSHOTS*` and cloud credential variables
-- [CLI reference](/reference/cli) — `--snapshots*` flags and `atomic snapshots` commands
+- [Save and restore worktree snapshots](/worktree-snapshots) — how disk-image snapshots work, platform support, rollback, and fork workflows.
+- [Worktree snapshots reference](/worktree-snapshots/reference) — SDK functions, mount-helper protocol, RPC commands, and `SnapshotError` codes.
+- [Settings](/settings#snapshots) — complete `snapshots.*` reference.
+- [CLI reference](/reference/cli#snapshots-commands) — `--snapshots*` flags and `atomic snapshots` subcommands.
+- [Environment variables](/environment-variables) — `ATOMIC_SNAPSHOTS*` and `ATOMIC_SETTINGS_SOURCES` variables.
