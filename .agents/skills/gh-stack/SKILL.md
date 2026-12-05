@@ -8,6 +8,7 @@ metadata:
     github-repo: https://github.com/github/gh-stack
     github-tree-sha: 1f58c48379bc9fcab68e8a37cb41aad3ad937419
     internal: true
+    local-patches: Clarify how merge resolves a number and when it uses the merge queue.
     version: 0.2.0
 name: gh-stack
 ---
@@ -111,17 +112,17 @@ diverged, `sync` prints both chains, makes no changes, and exits 0 with `Sync ab
 
 ## Merging
 
-Scope the merge with an argument:
+A number passed to `gh stack merge` resolves as a stack number first. Only if that stack doesn't
+exist does it resolve as a pull request number. Check which number you have before using `--yes`:
 
 ```bash
-gh stack merge 42 --yes          # PR #42 plus every unmerged PR below it
-gh stack merge 7 --yes           # every unmerged PR in stack #7
-gh stack merge 42 --yes --squash # or --merge, --rebase, --merge-method <method>
+gh stack merge 7 --yes           # every unmerged PR in verified stack #7
+gh stack merge 42 --yes          # through PR #42, if no stack is numbered 42
+gh stack merge 42 --yes --squash # same scope; ask to squash-merge
 ```
 
-Pass a PR number to merge that PR and every unmerged PR below it, or a stack number to merge every
-unmerged PR in that stack. The operation is all-or-nothing: if any PR in that set cannot merge,
-none do.
+A stack number includes every unmerged PR in that stack. A PR number includes that PR and every
+unmerged PR below it. A direct merge is all-or-nothing: if any PR in the set can't merge, none do.
 
 Without a method flag the last-used method is reused. If the base branch uses a merge queue, the
 stack is queued instead and the queue picks the method, ignoring any flag you passed with a

@@ -2,7 +2,7 @@
 description: Use when setting up or running hooks with prek in any repository. prek is a Rust drop-in alternative to pre-commit for running Git hooks that check, format, lint, and validate code and repository files. Prefer it when speed, workspace mode, built-in hooks, shared toolchains, or native TOML configuration matter.
 metadata:
     github-path: skills/prek
-    github-ref: refs/tags/v0.6.0
+    github-ref: refs/tags/v0.5.12
     github-repo: https://github.com/j178/prek
     github-tree-sha: 426fcf46c5fb613c211de618e95e3a81380091c8
     internal: true
