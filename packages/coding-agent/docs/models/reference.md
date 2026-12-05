@@ -38,29 +38,34 @@ Provider entries in `models.json` control endpoints, credentials, default header
 
 `apiKey` and `headers` values accept three formats:
 
-- **Shell command:** `"!COMMAND"` runs the command and uses trimmed stdout (10-second timeout, 1 MiB stdout limit; nonzero exit or empty stdout fails resolution). On Windows, Atomic runs commands through your configured shell (`shellPath` or Git Bash) first and falls back to the default shell if unavailable.
+- **Shell command:** `"!<command>"` runs the command and uses trimmed stdout (10-second timeout, 1 MiB stdout limit; nonzero exit or empty stdout fails resolution). On Windows, Atomic runs commands through your configured shell (`shellPath` or Git Bash) first and falls back to the default shell if unavailable. The following examples read credentials from a password manager:
 
   ```json
   "apiKey": "!security find-generic-password -ws 'anthropic'"
   "apiKey": "!op read 'op://vault/item/credential'"
   ```
 
-- **Environment variable:** `"$ENV_VAR"` or `"${ENV_VAR}"` interpolates the variable from the environment. Empty environment variables (`API_KEY=""`) count as unset. If any variable in a composite string (`"${PART_A}_${PART_B}"`) is unset or empty, the entire value fails to resolve.
+- **Environment variable:** `"$ENV_VAR"` or `"${ENV_VAR}"` interpolates the variable from the environment. Empty environment variables (`API_KEY=""`) count as unset. If any variable in a composite string (`"${PART_A}_${PART_B}"`) is unset or empty, the entire value fails to resolve. The following example references an environment variable:
 
   ```json
   "apiKey": "$PROVIDER_API_KEY"
   ```
 
-- **Literal value:** Used directly when neither syntax matches. In non-command values, use `$$` for a literal `$` and `$!` for a literal `!`.
+- **Literal value:** Used directly when neither syntax matches. In non-command values, use `$$` for a literal `$` and `$!` for a literal `!`. The following example uses a literal string:
 
   ```json
   "apiKey": "API_KEY_LITERAL"
   ```
 
-Legacy bare uppercase names such as `PROVIDER_API_KEY` migrate to `$PROVIDER_API_KEY` on startup only when that variable is set in the environment; otherwise Atomic keeps them as literals. Use explicit `${ENV_VAR}` or `$ENV_VAR` syntax in new configurations. When resolution fails, Atomic omits `!command` text; braced `${NAME}` references always report the unset variable name, whereas unbraced `$NAME` references report the name only when it reads like a POSIX environment variable name so literal secrets containing `$` don't leak fragments.
+Replace the following:
+
+- `PROVIDER_API_KEY`: the environment variable name holding your provider API key (keep the leading `$`).
+- `API_KEY_LITERAL`: a literal API key string.
+
+Legacy bare uppercase names such as `PROVIDER_API_KEY` migrate to `$PROVIDER_API_KEY` on startup only when that variable is set in the environment; otherwise Atomic keeps them as literals. Use explicit `${ENV_VAR}` or `$ENV_VAR` syntax in custom configurations. When resolution fails, Atomic omits `!command` text; braced `${NAME}` references always report the unset variable name, whereas unbraced `$NAME` references report the name only when it reads like a POSIX-style environment variable name so literal secrets containing `$` don't leak fragments.
 
 <Note>
-**Runtime rules for `apiKey` resolution:**
+Keep two runtime rules in mind for `apiKey` resolution:
 
 - **Uncached `!command` in `models.json` versus cached in `auth.json`:** Shell commands in `models.json` run uncached on every request. Wrap slow or rate-limited commands in a local caching script. By contrast, `auth.json` caches `!command` results (including failures) for the lifetime of the process. `/model` availability checks verify auth presence without running shell commands.
 - **Built-in provider `apiKey` precedence:** Setting `apiKey` on a built-in provider in `models.json` takes precedence over that provider's built-in environment variable. If you set `"apiKey": "$UNSET_VAR"` and `UNSET_VAR` is unset or empty, resolution stops and returns no credential instead of falling back to the built-in environment variable. See [Credential resolution order](/providers/reference#resolution-order).
@@ -74,7 +79,7 @@ Attach static or dynamically resolved HTTP headers at the provider or model leve
 {
   "providers": {
     "custom-proxy": {
-      "baseUrl": "https://proxy.example.com/v1",
+      "baseUrl": "https://PROXY_HOST/v1",
       "apiKey": "$PROXY_API_KEY",
       "api": "anthropic-messages",
       "headers": {
@@ -89,6 +94,12 @@ Attach static or dynamically resolved HTTP headers at the provider or model leve
 }
 ```
 
+Replace the following:
+
+- `PROXY_HOST`: the hostname of your proxy, for example `proxy.example.com`.
+- `PROXY_API_KEY`: the environment variable name holding your proxy API key (keep the leading `$`).
+- `PORTKEY_API_KEY`: the environment variable name holding your Portkey gateway API key (keep the leading `$`).
+
 In `models.json`, every header value must be a string. A `null` header value suppresses a provider's default header only when returned by provider auth or a `before_provider_headers` extension hook.
 
 ## Model configuration
@@ -100,13 +111,13 @@ Key display and modality rules:
 - `/model`, [`--list-models`](/reference/cli#model-options), the footer, fallback notices, and subagent labels show the raw `provider/id` (or `id` when the provider is clear) followed by the active thinking level, such as `anthropic/claude-sonnet-4-6 high`. That is the exact value `--model provider/id:level` accepts.
 - `name` is used for `--model` and `enabledModels` fuzzy matching and secondary text in `/model`; it never replaces `id`.
 - `input` declares the modalities Atomic sends: `["text"]`, `["text", "image"]`, or `["text", "image", "pdf"]`.
-- `promptCache` accepts `{ "short": SECONDS, "long": SECONDS }` (positive numbers) declaring best-effort prompt-cache lifetimes for [cache warming](/settings#models-and-thinking); see [Set prompt cache lifetimes](/models#prompt-cache-lifetimes).
+- `promptCache` accepts `{ "short": <seconds>, "long": <seconds> }` (positive numbers) declaring best-effort prompt-cache lifetimes for [cache warming](/settings#models-and-thinking); see [Set prompt cache lifetimes](/models#prompt-cache-lifetimes).
 
 Anthropic documents that [all active Claude models support PDF input](https://platform.claude.com/docs/en/build-with-claude/pdf-support). Atomic advertises `"pdf"` only where it serializes document blocks (Anthropic Messages and Amazon Bedrock Converse); Claude mirrors on other providers stay at `["text", "image"]` and turn attached PDFs into a visible placeholder rather than dropping them silently. Bedrock Converse needs citations enabled for visual PDF processing and otherwise extracts text. Only `application/pdf` is accepted for `"pdf"`.
 
 ### OpenAI built-in models
 
-The following tables compare context windows, pricing, reasoning levels, and capabilities for Atomic's built-in GPT-6 models across first-party and cloud providers.
+The following tables compare context windows, pricing, thinking levels, and capabilities for Atomic's built-in GPT-6 models across first-party and cloud providers.
 
 #### Context windows and pricing
 
@@ -114,14 +125,14 @@ Prices are in USD per million tokens as `input / cached input / cache write / ou
 
 | Model | Provider IDs | Context window | Standard (up to 272,000 input) | Standard (more than 272,000 input) | Fast | Ultrafast |
 | --- | --- | --- | --- | --- | --- | --- |
-| GPT-6.2 Astra | `openai/gpt-6.2-astra`, `openai-api/gpt-6.2-astra`, `openai-codex/gpt-6.2-astra`, `azure/gpt-6.2-astra`, `github-copilot/gpt-6.2-astra` | 272,000 on `openai`, `openai-api`, `openai-codex`; 1,050,000 on `azure`, `github-copilot` | $8 / $0.40 / $10 / $40 | $16 / $0.80 / $20 / $60 | `-fast` on `openai`, `openai-api`, `openai-codex`: $16 / $0.80 / $20 / $80 (above 272K: $32 / $1.60 / $40 / $120) | `-ultrafast` on `openai`, `openai-api`, `openai-codex`: $24 / $1.20 / $30 / $120 (above 272K: $48 / $2.40 / $60 / $180) |
-| GPT-6.2 Sol | `openai/gpt-6.2-sol`, `openai-api/gpt-6.2-sol`, `openai-codex/gpt-6.2-sol`, `azure/gpt-6.2-sol`, `github-copilot/gpt-6.2-sol` | 500,000 on `openai-codex` and `openai` (ChatGPT sign-in); 272,000 on `openai` and `openai-api` (API key); 1,050,000 on `azure`, `github-copilot` | $2 / $0.10 / $2.50 / $10 | $4 / $0.20 / $5 / $15 (including Codex) | `-fast` on `openai`, `openai-api`, `openai-codex`: $4 / $0.20 / $5 / $20 (above 272K: $8 / $0.40 / $10 / $30) | `-ultrafast` on `openai`, `openai-api`, `openai-codex`: $6 / $0.30 / $7.50 / $30 (above 272K: $12 / $0.60 / $15 / $45) |
-| GPT-6 Astra | `openai/gpt-6-astra`, `openai-api/gpt-6-astra`, `openai-codex/gpt-6-astra`, `github-copilot/gpt-6-astra` | 272,000 on `openai`, `openai-api`, `openai-codex`; 1,000,000 on `github-copilot` | $10 / $1 / $12.50 / $50 | $20 / $2 / $25 / $75 | `-fast` on `openai`, `openai-api`, `openai-codex`: $20 / $2 / $25 / $100 (above 272K: $40 / $4 / $50 / $150) | `-ultrafast` on `openai`, `openai-api`, `openai-codex`: $60 / $6 / $75 / $300 (above 272K: $120 / $12 / $150 / $450) |
+| GPT-6.2 Astra | `openai/gpt-6.2-astra`, `openai-api/gpt-6.2-astra`, `openai-codex/gpt-6.2-astra`, `azure/gpt-6.2-astra`, `github-copilot/gpt-6.2-astra` | 272,000 on `openai`, `openai-api`, `openai-codex`; 1,050,000 on `azure`, `github-copilot` | $8 / $0.40 / $10 / $40 | $16 / $0.80 / $20 / $60 | `-fast` on `openai`, `openai-api`, `openai-codex`: $16 / $0.80 / $20 / $80 (over 272K: $32 / $1.60 / $40 / $120) | `-ultrafast` on `openai`, `openai-api`, `openai-codex`: $24 / $1.20 / $30 / $120 (over 272K: $48 / $2.40 / $60 / $180) |
+| GPT-6.2 Sol | `openai/gpt-6.2-sol`, `openai-api/gpt-6.2-sol`, `openai-codex/gpt-6.2-sol`, `azure/gpt-6.2-sol`, `github-copilot/gpt-6.2-sol` | 500,000 on `openai-codex` and `openai` (ChatGPT sign-in); 272,000 on `openai` and `openai-api` (API key); 1,050,000 on `azure`, `github-copilot` | $2 / $0.10 / $2.50 / $10 | $4 / $0.20 / $5 / $15 (including Codex) | `-fast` on `openai`, `openai-api`, `openai-codex`: $4 / $0.20 / $5 / $20 (over 272K: $8 / $0.40 / $10 / $30) | `-ultrafast` on `openai`, `openai-api`, `openai-codex`: $6 / $0.30 / $7.50 / $30 (over 272K: $12 / $0.60 / $15 / $45) |
+| GPT-6 Astra | `openai/gpt-6-astra`, `openai-api/gpt-6-astra`, `openai-codex/gpt-6-astra`, `github-copilot/gpt-6-astra` | 272,000 on `openai`, `openai-api`, `openai-codex`; 1,000,000 on `github-copilot` | $10 / $1 / $12.50 / $50 | $20 / $2 / $25 / $75 | `-fast` on `openai`, `openai-api`, `openai-codex`: $20 / $2 / $25 / $100 (over 272K: $40 / $4 / $50 / $150) | `-ultrafast` on `openai`, `openai-api`, `openai-codex`: $60 / $6 / $75 / $300 (over 272K: $120 / $12 / $150 / $450) |
 | GPT-6 Astra (Bedrock) | `amazon-bedrock/openai.gpt-6-astra`, `amazon-bedrock/global.openai.gpt-6-astra`, `amazon-bedrock/us.openai.gpt-6-astra` | 1,050,000 | `global.`: $10 / $1 / $12.50 / $50; `openai.`, `us.`: $11 / $1.10 / $13.75 / $55 | `global.`: $20 / $2 / $25 / $75; `openai.`, `us.`: $22 / $2.20 / $27.50 / $82.50 | Not available | Not available |
-| GPT-6.1 Sol | `openai/gpt-6.1-sol`, `openai-api/gpt-6.1-sol`, `openai-codex/gpt-6.1-sol`, `azure/gpt-6.1-sol`, `github-copilot/gpt-6.1-sol` | 500,000 on `openai-codex` and `openai` (ChatGPT sign-in); 272,000 on `openai` and `openai-api` (API key); 1,050,000 on `azure`, `github-copilot` | $2 / $0.10 / $2.50 / $10 | $4 / $0.20 / $5 / $15 with API key; none with ChatGPT sign-in | `-fast` on `openai`, `openai-api`, `openai-codex`: $4 / $0.20 / $5 / $20 (above 272K with API key: $8 / $0.40 / $10 / $30) | `-ultrafast` on `openai`, `openai-api`, `openai-codex`: $12 / $0.60 / $15 / $60 (above 272K with API key: $24 / $1.20 / $30 / $90) |
-| GPT-6.1 Terra | `openai/gpt-6.1-terra`, `openai-api/gpt-6.1-terra`, `openai-codex/gpt-6.1-terra`, `azure/gpt-6.1-terra`, `github-copilot/gpt-6.1-terra` | 500,000 on `openai-codex`; 272,000 on `openai` and `openai-api`; 1,050,000 on `azure`, `github-copilot` | $1 / $0.05 / $1.25 / $5 | $2 / $0.10 / $2.50 / $7.50 (including Codex) | `-fast` on `openai` and `openai-api`: $2 / $0.10 / $2.50 / $10 (above 272K: $4 / $0.20 / $5 / $15) | Not available |
+| GPT-6.1 Sol | `openai/gpt-6.1-sol`, `openai-api/gpt-6.1-sol`, `openai-codex/gpt-6.1-sol`, `azure/gpt-6.1-sol`, `github-copilot/gpt-6.1-sol` | 500,000 on `openai-codex` and `openai` (ChatGPT sign-in); 272,000 on `openai` and `openai-api` (API key); 1,050,000 on `azure`, `github-copilot` | $2 / $0.10 / $2.50 / $10 | $4 / $0.20 / $5 / $15 with API key; none with ChatGPT sign-in | `-fast` on `openai`, `openai-api`, `openai-codex`: $4 / $0.20 / $5 / $20 (over 272K with API key: $8 / $0.40 / $10 / $30) | `-ultrafast` on `openai`, `openai-api`, `openai-codex`: $12 / $0.60 / $15 / $60 (over 272K with API key: $24 / $1.20 / $30 / $90) |
+| GPT-6.1 Terra | `openai/gpt-6.1-terra`, `openai-api/gpt-6.1-terra`, `openai-codex/gpt-6.1-terra`, `azure/gpt-6.1-terra`, `github-copilot/gpt-6.1-terra` | 500,000 on `openai-codex`; 272,000 on `openai` and `openai-api`; 1,050,000 on `azure`, `github-copilot` | $1 / $0.05 / $1.25 / $5 | $2 / $0.10 / $2.50 / $7.50 (including Codex) | `-fast` on `openai` and `openai-api`: $2 / $0.10 / $2.50 / $10 (over 272K: $4 / $0.20 / $5 / $15) | Not available |
 
-#### Reasoning levels and capabilities
+#### Thinking levels and capabilities {#reasoning-levels-and-capabilities}
 
 The following table lists supported thinking levels and tool capabilities for each built-in model:
 
@@ -137,7 +148,7 @@ The following table lists supported thinking levels and tool capabilities for ea
 Additional rules apply across these rows:
 
 - All entries accept text and image input and have a 128,000-token output limit.
-- Above 272,000 aggregate input tokens, the long-context tier applies to the full request. OpenAI documents a 1,050,000-token API maximum for GPT-6 Astra, GPT-6.1 Terra, and both GPT-6.2 models; raise `contextWindow` with `modelOverrides` only when you want the larger window and its pricing.
+- Over 272,000 aggregate input tokens, the long-context tier applies to the full request. OpenAI documents a 1,050,000-token API maximum for GPT-6 Astra, GPT-6.1 Terra, and both GPT-6.2 models; raise `contextWindow` with `modelOverrides` only when you want the larger window and its pricing.
 - With ChatGPT sign-in, GPT-6.1 Sol has no long-context surcharge on Standard, Fast, or Ultrafast. Provider aliases inherit the limits of their own sign-in method.
 - `-fast` sends the base model ID with `service_tier: priority`, and `-ultrafast` sends `service_tier: "ultrafast"`. Don't pre-multiply catalog costs. Ultrafast is 6x Standard for GPT-6 Astra and GPT-6.1 Sol ([OpenAI API pricing](https://developers.openai.com/api/docs/pricing?latest-pricing=ultrafast)); GPT-6.2 Astra and GPT-6.2 Sol Ultrafast cost 3x Standard through February 28, 2027 and 6x Standard from March 1, 2027. See [Fast and Ultrafast tiers](/providers#fast-and-ultrafast-tiers) and [Fast models](/providers#fast-models).
 - Codex's `minimal` UI alias and `ultra` orchestration preset aren't separate API reasoning levels.
@@ -149,7 +160,7 @@ Additional rules apply across these rows:
 
 ### Image input limits
 
-Use `inputLimits.images.resize` to configure how new images are resized before entering conversation history (see [Input limits fields](/models-configuration#input-limits)):
+Use `inputLimits.images.resize` to configure how incoming images are resized before entering conversation history (see [Input limits fields](/models-configuration#input-limits)):
 
 ```json
 {
@@ -174,7 +185,7 @@ Atomic applies the active model's resize profile to `@file` attachments (after `
 
 `inputLimits.maxRequestBytes`, `images.maxPerMessage`, and `images.maxPerRequest` record provider caps as metadata; Atomic doesn't rewrite or reject history based on them.
 
-### Sampling parameters
+### Request sampling parameters {#sampling-parameters}
 
 `samplingParams` merges arbitrary keys verbatim into every request body for OpenAI-compatible APIs (`openai-completions`, `openai-responses`, and `azure-openai-responses`) after Atomic's own fields, so its keys win:
 
@@ -192,7 +203,7 @@ Atomic applies the active model's resize profile to `@file` attachments (after `
 
 Other APIs ignore `samplingParams`. Per-request keys override model defaults, and `modelOverrides` merges `samplingParams` per key. Malformed `samplingParams` fail `models.json` loading.
 
-### Sampling by thinking level
+### Per-thinking-level sampling parameters {#sampling-by-thinking-level}
 
 `samplingParamsByThinkingLevel` overlays sampling parameters per Atomic thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) on top of `samplingParams`:
 
@@ -313,11 +324,11 @@ SDK requests arriving without a reasoning level fall back automatically. OpenAI 
 
 Move older `compat.reasoningEffortMap` entries to model-level `thinkingLevelMap`.
 
-Running `/thinking` opens the thinking-level selector, and `/thinking LEVEL` selects a level directly (case-insensitive, matching `:level` suffixes in `--model`, `enabledModels`, and `fallbackModels`). Choosing a level applies it immediately and saves it as the startup default in both `settings.modelThinkingLevels` (for the active model) and `settings.defaultThinkingLevel`. Open `/settings` → **Default thinking level per model** to review saved per-model levels.
+Running `/thinking` opens the thinking-level selector, and `/thinking <level>` selects a level directly (case-insensitive, matching `:level` suffixes in `--model`, `enabledModels`, and `fallbackModels`). Choosing a level applies it immediately and saves it as the startup default in both `settings.modelThinkingLevels` (for the active model) and `settings.defaultThinkingLevel`. Open `/settings` → **Default thinking level per model** to review saved per-model levels.
 
 ### Context window
 
-`contextWindow` sets the model's context size in tokens for budgeting, compaction thresholds, footer stats, session replay, and RPC/SDK state:
+`contextWindow` sets the model's context size in tokens for budgeting, compaction thresholds, footer stats, session replay, and remote procedure call (RPC) or SDK state:
 
 ```json
 {
@@ -351,7 +362,7 @@ Add a custom model ID under a built-in provider with `models`:
     "github-copilot": {
       "models": [
         {
-          "id": "my-copilot-model",
+          "id": "custom-copilot-model",
           "contextWindow": 400000
         }
       ]
@@ -368,11 +379,15 @@ Route a built-in provider through a proxy while preserving all built-in models a
 {
   "providers": {
     "anthropic": {
-      "baseUrl": "https://proxy.example.com/v1"
+      "baseUrl": "https://PROXY_HOST/v1"
     }
   }
 }
 ```
+
+Replace the following:
+
+- `PROXY_HOST`: the hostname of your proxy, for example `proxy.example.com`.
 
 Include `models` to upsert custom entries alongside built-in models:
 
@@ -380,7 +395,7 @@ Include `models` to upsert custom entries alongside built-in models:
 {
   "providers": {
     "anthropic": {
-      "baseUrl": "https://proxy.example.com/v1",
+      "baseUrl": "https://PROXY_HOST/v1",
       "apiKey": "$ANTHROPIC_API_KEY",
       "api": "anthropic-messages",
       "models": [
@@ -391,10 +406,14 @@ Include `models` to upsert custom entries alongside built-in models:
 }
 ```
 
+Replace the following:
+
+- `PROXY_HOST`: the hostname of your proxy, for example `proxy.example.com`.
+
 Merging follows two rules:
 
 - Built-in models remain registered.
-- Custom models upsert by `id`: matching IDs replace the built-in entry, and new IDs are added alongside built-ins.
+- Custom models upsert by `id`: matching IDs replace the built-in entry, and additional IDs are added alongside built-ins.
 
 ## Per-model overrides
 
@@ -432,12 +451,12 @@ Overrides follow these rules:
 
 ## Derived fast model variants
 
-For providers that enable fast mode through a request parameter (OpenAI and xAI `service_tier`, Anthropic `speed`), Atomic derives `MODEL_ID-fast` (and eligible `MODEL_ID-ultrafast`) variants after composing built-in catalogs, `models.json` entries, extension models, and base `modelOverrides`. Any `modelOverrides` entry keyed on the derived `-fast` or `-ultrafast` ID then applies to that derived entry. GitHub Copilot publishes its own fast IDs without derivation. See [Fast models](/providers#fast-models) for eligibility.
+For providers that enable fast mode through a request parameter (OpenAI and xAI `service_tier`, Anthropic `speed`), Atomic derives `<model-id>-fast` (and eligible `<model-id>-ultrafast`) variants after composing built-in catalogs, `models.json` entries, extension models, and base `modelOverrides`. Any `modelOverrides` entry keyed on the derived `-fast` or `-ultrafast` ID then applies to that derived entry. GitHub Copilot publishes its own fast IDs without derivation. See [Fast models](/providers#fast-models) for eligibility.
 
 Keep these rules in mind when customizing providers in `models.json`:
 
 - **Custom entries in `models` never get derived fast or ultrafast variants**, even when replacing a built-in model ID. Use `modelOverrides` instead of `models` to customize a built-in model while keeping its derived sibling.
-- **Exact IDs win.** If a provider, `models.json`, or an extension defines the exact `BASE_ID-fast` or `BASE_ID-ultrafast` ID, Atomic keeps that entry without deriving a duplicate and warns at startup. The `-fast` or `-ultrafast` suffix alone never adds fast routing.
+- **Exact IDs win.** If a provider, `models.json`, or an extension defines the exact `<base-id>-fast` or `<base-id>-ultrafast` ID, Atomic keeps that entry without deriving a duplicate and warns at startup. The `-fast` or `-ultrafast` suffix alone never adds fast routing.
 - **`modelOverrides` works on derived IDs.** Overriding the base model flows down to its derived sibling; overriding the derived ID (such as `modelOverrides["gpt-6.2-sol-fast"]`) wins while keeping fast-route metadata intact.
 
 Both derived `-fast` and `-ultrafast` variants inherit the base model's standard `cost` and its built-in `serviceTiers` pricing metadata. At request time, the adapter bills from the serving tier's `serviceTiers` rates (or applies the Fast multiplier when no tier table is defined), ignoring `model.cost` whenever a matching tier rate exists. Don't pre-multiply standard costs in `modelOverrides`; overriding `cost` on a derived `-ultrafast` variant (or a `-fast` variant that carries `serviceTiers`) doesn't change billed tier rates because `modelOverrides` has no `serviceTiers` field. Other override fields (`name`, `contextWindow`, `thinkingLevelMap`, `headers`, `compat`) still apply to derived `-fast` and `-ultrafast` IDs.
@@ -452,7 +471,7 @@ By default, Atomic sends per-tool `eager_input_streaming: true`. If a proxy reje
 {
   "providers": {
     "anthropic-proxy": {
-      "baseUrl": "https://proxy.example.com",
+      "baseUrl": "https://PROXY_HOST",
       "api": "anthropic-messages",
       "apiKey": "$ANTHROPIC_PROXY_KEY",
       "compat": {
@@ -470,6 +489,11 @@ By default, Atomic sends per-tool `eager_input_streaming: true`. If a proxy reje
   }
 }
 ```
+
+Replace the following:
+
+- `PROXY_HOST`: the hostname of your Anthropic proxy, for example `proxy.example.com`.
+- `ANTHROPIC_PROXY_KEY`: the environment variable name holding your proxy API key (keep the leading `$`).
 
 `supportsMidConvoEffort` and `enforcesPreservedThinkingBinding` compose independently. Enable `supportsMidConvoEffort` only for exact transports that accept effort-only system messages; it also instructs Anthropic (`prefix_mismatch_behavior: "drop_block"`) to drop invalidated signed thinking blocks rather than rejecting the request when effort changes mid-conversation. Use `enforcesPreservedThinkingBinding` for transports that enforce preserved-thinking prefixes without supporting effort-only system messages.
 
@@ -497,7 +521,7 @@ Example target entry: `{ "provider": "anthropic", "model": "claude-opus-5", "cos
 
 ### Forced tool use on Claude Fable 5.1
 
-Claude Fable 5.1 rejects forced tool use (`tool_choice` `any` or a named tool) with HTTP 400 on every platform. Use `tool_choice: {"type": "auto"}` with strict tool schemas or structured outputs instead.
+Claude Fable 5.1 rejects forced tool use (`tool_choice` `any` or a named tool) with `HTTP 400` on every platform. Use `tool_choice: {"type": "auto"}` with strict tool schemas or structured outputs instead.
 
 Atomic's interactive agent loop sends only `auto` or `none`, so interactive sessions never hit this limit. Library callers using `@bastani/atomic-ai` (`anthropic-messages`, `bedrock-converse-stream`, or `openai-completions`) against any model with `supportsForcedToolChoice: false` fail immediately before sending the request, preventing gateways such as OpenRouter from silently dropping the forced choice.
 
@@ -511,7 +535,7 @@ Scope notes: Claude Fable 5 and Claude Fable 5.2 aren't restricted (only Fable 5
 
 On first-party `anthropic` models, switching to Claude Fable 5.1 preserves earlier Claude reasoning blocks, and switching back drops unreadable blocks without billing for them. Text, tool calls, and tool results always remain intact. See [Anthropic's preserved-thinking guide](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking).
 
-When changes to the system prompt, tools, or prefix invalidate signed reasoning, Atomic asks Fable 5.1 to drop affected thinking blocks rather than fail the turn and records an `anthropic_input_transformations` diagnostic entry on the assistant message summarizing the dropped blocks. [Compaction](/compaction) resets the signed reasoning chain; earlier thinking blocks don't cross a compaction boundary.
+When changes to the system prompt, tools, or prefix invalidate signed reasoning, Atomic instructs Fable 5.1 to drop affected thinking blocks rather than fail the turn and records an `anthropic_input_transformations` diagnostic entry on the assistant message summarizing the dropped blocks. [Compaction](/compaction) resets the signed reasoning chain; earlier thinking blocks don't cross a compaction boundary.
 
 Server-side fallback might continue a declined Claude Fable 5 (`claude-fable-5`) response with Claude Opus 4.8 or Claude Opus 5. Both Fable 5.1 (`claude-fable-5-1`) and Fable 5.2 (`claude-fable-5-2`) fall back only to Claude Opus 5 (`claude-opus-5`) because Opus 4.8 doesn't accept per-message effort. When a server-side fallback answers a turn, the assistant message keeps a `fallback` metadata marker recording which model served the response so usage and cost tracking stay accurate; keep that marker intact when replaying history in SDK callers.
 
@@ -632,7 +656,7 @@ The following example configures OpenRouter provider routing (`max_price` accept
 }
 ```
 
-The following example restricts Vercel AI Gateway routing to specific upstream providers:
+The following example restricts Vercel AI Gateway routing to specific upstream providers (export `AI_GATEWAY_API_KEY` before launching Atomic):
 
 ```json
 {
@@ -647,7 +671,12 @@ The following example restricts Vercel AI Gateway routing to specific upstream p
           "name": "Kimi K2.7 Code (Fireworks on Vercel)",
           "reasoning": true,
           "input": ["text", "image"],
-          "cost": { "input": 0.95, "output": 4, "cacheRead": 0.19, "cacheWrite": 0 },
+          "cost": {
+            "input": 0.95,
+            "output": 4,
+            "cacheRead": 0.19,
+            "cacheWrite": 0
+          },
           "contextWindow": 256000,
           "maxTokens": 32768,
           "compat": {

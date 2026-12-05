@@ -89,16 +89,21 @@ benchmarks under 100 ms move by tens of milliseconds with load.
 
 ## Re-running
 
+To re-run a measurement, build Atomic in a checkout of this repository, set up the harness, and run one project:
+
 ```sh
-cd <this worktree> && npm ci --ignore-scripts && npm run build
-mkdir -p /fast/tmp/resume-perf/{harness,src} && cp -r research/evidence/resume-performance/scripts/* /fast/tmp/resume-perf/harness/
-mkdir -p /fast/tmp/resume-perf/harness/projects && mv /fast/tmp/resume-perf/harness/blueprints/*.yaml /fast/tmp/resume-perf/harness/projects/
-# clone the four repositories into /fast/tmp/resume-perf/src/<name>; start the mock:
-node /fast/tmp/resume-perf/harness/mock-openai.mjs &
+export ATOMIC_REPO=ATOMIC_CHECKOUT && cd "$ATOMIC_REPO" && npm ci --ignore-scripts && npm run build
+mkdir -p /tmp/resume-perf/{harness,src} && cp -r research/evidence/resume-performance/scripts/* /tmp/resume-perf/harness/
+mkdir -p /tmp/resume-perf/harness/projects && mv /tmp/resume-perf/harness/blueprints/*.yaml /tmp/resume-perf/harness/projects/
+# clone the four repositories into /tmp/resume-perf/src/PROJECT; start the mock:
+node /tmp/resume-perf/harness/mock-openai.mjs &
 # seed one warm extension cache that run-project.sh copies into each new HOME:
-H=/fast/tmp/resume-perf/smoke/homeA; source /fast/tmp/resume-perf/harness/env.sh; $ATOMIC_CLI -p hi --no-session </dev/null
-cd /fast/tmp/resume-perf/harness && ./run-project.sh ripgrep prepare machineA cold warmstores warmlocal
+H=/tmp/resume-perf/smoke/homeA; source /tmp/resume-perf/harness/env.sh; $ATOMIC_CLI -p hi --no-session </dev/null
+cd /tmp/resume-perf/harness && ./run-project.sh ripgrep prepare machineA cold warmstores warmlocal
 ```
 
-`RP` (default `/fast/tmp/resume-perf`), `ATOMIC_REPO` (the built checkout whose `dist/cli.js` runs), `MOCK_PORT` and
+Replace `ATOMIC_CHECKOUT` with the path of your checkout (`env.sh` runs the `dist/cli.js` built there), and
+`PROJECT` with each of `atomic`, `fastapi`, `ripgrep`, and `t3turbo` (the names in `scripts/blueprints/`).
+
+`RP` (default `/tmp/resume-perf`), `ATOMIC_REPO` (the built checkout whose `dist/cli.js` runs), `MOCK_PORT` and
 `BENCH_PATH` (the `PATH` of each run) select the layout; `scripts/vm/common.sh` sets them for the Azure VMs.

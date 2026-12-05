@@ -1,11 +1,14 @@
 # DOOM overlay demo
 
-Play DOOM inside an Atomic TUI overlay. This example shows that Atomic's overlay system handles real-time rendering at 35 FPS with Kitty key-release events.
+Play DOOM inside an Atomic terminal user interface (TUI) overlay. This example shows that Atomic's overlay system handles real-time rendering at 35 frames per second (FPS) with Kitty key-release events.
 
 ## Before you begin
 
-- An interactive terminal with 24-bit color support.
-- Internet access on first run to download the shareware WAD file (~4 MB), or a local `.wad` path to pass to `/doom-overlay`.
+Before you run the demo, confirm you have the following:
+
+- Atomic installed on your `PATH`
+- An interactive terminal with 24-bit color support
+- Internet access on first run to download the shareware DOOM data (WAD) file (~4 MB), or a local `.wad` path to pass to `/doom-overlay`
 
 ## Run the demo
 
@@ -21,7 +24,7 @@ Play DOOM inside an Atomic TUI overlay. This example shows that Atomic's overlay
    /doom-overlay
    ```
 
-   On first run without an argument, the extension downloads the shareware WAD file (~4 MB) automatically and opens the overlay.
+   On first run without an argument, the extension downloads the shareware WAD file (~4 MB) automatically. Confirm that the DOOM title screen renders inside the centered overlay, and press `Q` at any time to pause and close it.
 
 ## Controls
 

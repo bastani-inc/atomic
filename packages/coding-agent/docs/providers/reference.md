@@ -10,20 +10,10 @@ This reference describes behavior shared across all model providers: credential 
 
 Atomic resolves credentials for every provider in the following order, from highest to lowest priority:
 
-<Steps>
-  <Step title="CLI flag or SDK runtime override">
-    The [`--api-key`](/reference/cli#model-options) flag or an [SDK runtime API key override](/sdk/reference#api-keys-and-oauth).
-  </Step>
-  <Step title="Stored credential in auth.json">
-    An API key or OAuth token saved in `~/.atomic/agent/auth.json` with `/login` or `atomic auth login` (falls back to legacy `~/.pi/agent/auth.json`).
-  </Step>
-  <Step title="Provider configuration apiKey">
-    An `apiKey` supplied by an extension's [`registerProvider()`](/custom-provider) call, followed by `apiKey` in [`~/.atomic/agent/models.json`](/models).
-  </Step>
-  <Step title="Environment variable or cloud identity">
-    The provider's built-in [environment variable](/environment-variables#provider-credentials) or ambient cloud credentials (such as `ANTHROPIC_API_KEY`, AWS profiles, IAM roles, IRSA, Google Application Default Credentials, or Anthropic Workload Identity Federation).
-  </Step>
-</Steps>
+1. **CLI flag or SDK runtime override:** The [`--api-key`](/reference/cli#model-options) flag or an [SDK runtime API key override](/sdk/reference#api-keys-and-oauth).
+2. **Stored credential in `auth.json`:** An API key or OAuth token saved in `~/.atomic/agent/auth.json` with `/login` or `atomic auth login` (falls back to legacy `~/.pi/agent/auth.json`).
+3. **Provider configuration `apiKey`:** An `apiKey` supplied by an extension's [`registerProvider()`](/custom-provider) call, followed by `apiKey` in [`~/.atomic/agent/models.json`](/models).
+4. **Environment variable or cloud identity:** The provider's built-in [environment variable](/environment-variables#provider-credentials) or ambient cloud credentials (such as `ANTHROPIC_API_KEY`, AWS profiles, Identity and Access Management (IAM) roles, IAM Roles for Service Accounts (IRSA), Google Application Default Credentials, or Anthropic Workload Identity Federation).
 
 <Note>
 Three precedence rules apply across providers:
@@ -35,7 +25,14 @@ Three precedence rules apply across providers:
 
 ## SDK login options {#sdk-login-options}
 
-Applications calling [`@bastani/atomic-ai`](/libraries/ai) directly on a `Models` collection (returned by `createModels()` or `builtinModels()`) can pass `{ agentName: "my-app" }` as the fourth argument to `models.login()` to set the OpenAI ChatGPT sign-in name hint or Codex login originator. ChatGPT sign-in defaults to `Atomic`. For host session authentication helpers, see [SDK API keys and OAuth](/sdk/reference#api-keys-and-oauth).
+Applications calling [`@bastani/atomic-ai`](/libraries/ai) directly on a `Models` collection (returned by `createModels()` or `builtinModels()`) can pass an optional `LoginOptions` fourth argument to `models.login()`:
+
+| Option | Type | Description |
+| --- | --- | --- |
+| `agentName` | `string` | Optional. The app name used for the OpenAI ChatGPT sign-in name hint and Codex login originator. Defaults to `"Atomic"` for ChatGPT sign-in. |
+| `getDeviceId` | `() => string` | Optional. A callback returning a stable device UUID for the installation. |
+
+For host session authentication helpers, see [SDK API keys and OAuth](/sdk/reference#api-keys-and-oauth).
 
 ## Stop reasons
 
@@ -53,7 +50,7 @@ The following table lists every normalized stop reason:
 | `deferred` | The request was handed off to an asynchronous batch API. |
 | `pending` | In-progress state on a streaming partial message before a terminal reason arrives. |
 
-An unrecognized terminal stop reason becomes a provider `error` naming the raw value instead of an ordinary `stop`. This surfaces new truncation or safety signals rather than letting a turn appear complete. Safety and refusal responses keep their raw reason (for example, `Provider stopped with: SAFETY`). A completed turn can't remain `pending`, so a stream that ends without a terminal reason becomes an error.
+An unrecognized terminal stop reason becomes a provider `error` naming the raw value instead of an ordinary `stop`. This surfaces unhandled truncation or safety signals rather than letting a turn appear complete. Safety and refusal responses keep their raw reason (for example, `Provider stopped with: SAFETY`). A completed turn can't remain `pending`, so a stream that ends without a terminal reason becomes an error.
 
 For custom streaming providers, see [Implement provider streaming](/custom-provider/streaming#stop-reasons).
 
@@ -76,10 +73,13 @@ For GitHub Copilot requests, Atomic classifies failures into `GitHubCopilotError
 - `GitHubCopilotEmptyResponseError`
 - `GitHubCopilotUnrecognizedResponseError`
 
-SDK callers can inspect or serialize these errors using exports from `@bastani/atomic` or `@bastani/atomic-ai`:
+The following SDK helpers inspect, classify, and serialize these errors (exported from `@bastani/atomic` and `@bastani/atomic-ai` unless noted):
 
-- Lookup and classification: `getGitHubCopilotError()`, `findGitHubCopilotError()`, `classifyGitHubCopilotFailure()`, `describeGitHubCopilotModel()`
-- Serialization: `serializeGitHubCopilotError()`, `deserializeGitHubCopilotError()`
-- Type and retry guards: `isGitHubCopilotError()`, `isRetryableGitHubCopilotError()`, and per-class `isGitHubCopilot*Error()` guards
-- Diagnostics: `GITHUB_COPILOT_ERROR_DIAGNOSTIC` (exported from `@bastani/atomic` and `@bastani/atomic-ai`) and `GITHUB_COPILOT_INFERRED_STOP_REASON_DIAGNOSTIC` (exported from `@bastani/atomic-ai`)
+- `getGitHubCopilotError()`: Gets the latest valid typed `GitHubCopilotError` recorded in an assistant message's `diagnostics`, or returns `undefined`.
+- `findGitHubCopilotError()`: Gets the first `GitHubCopilotError` in an error's cause chain, or returns `undefined`.
+- `classifyGitHubCopilotFailure()`: Classifies a raw Copilot failure into the matching `GitHubCopilotError` subclass, or returns `undefined` when the failure never reached Copilot.
+- `describeGitHubCopilotModel()`: Gets capability metadata for a GitHub Copilot `Model`, or returns `undefined`.
+- `serializeGitHubCopilotError()` / `deserializeGitHubCopilotError()`: Serializes a `GitHubCopilotError` to a JSON-safe object and reconstructs it (`deserializeGitHubCopilotError()` returns `undefined` for any value that isn't a valid serialized `GitHubCopilotError`).
+- `isGitHubCopilotError()` / `isRetryableGitHubCopilotError()` / `isGitHubCopilot*Error()`: Checks whether an error matches the base class, is retryable, or matches a specific subclass. Returns `true` if the error matches; `false` otherwise.
+- `GITHUB_COPILOT_ERROR_DIAGNOSTIC` (from `@bastani/atomic` and `@bastani/atomic-ai`) and `GITHUB_COPILOT_INFERRED_STOP_REASON_DIAGNOSTIC` (from `@bastani/atomic-ai`): Diagnostic entry type constants recorded on assistant messages.
 </Accordion>

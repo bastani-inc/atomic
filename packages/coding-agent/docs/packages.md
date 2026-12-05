@@ -4,9 +4,9 @@ sidebarTitle: "Install and manage"
 description: "Install, update, remove, and configure Atomic packages from npm, git, or local directories."
 ---
 
-Use Atomic packages to install and share bundles of extensions, skills, [subagents](/packages/authoring#subagents), prompt templates, themes, MCP servers, and [storage adapters](/storage/custom-adapters#adapters-from-atomic-packages) from npm, Git, or local directories.
+This guide is for developers installing, updating, removing, and configuring Atomic packages. Atomic packages bundle extensions, skills, [subagents](/packages/authoring#subagents), prompt templates, themes, Model Context Protocol (MCP) servers, and [storage adapters](/storage/custom-adapters#adapters-from-atomic-packages) for distribution over npm, Git, or local directories.
 
-This guide covers installing, updating, removing, previewing, and toggling package resources. To publish your own package, see [Create and publish packages](/packages/authoring). For filter syntax, precedence, and cache paths, see [Package reference](/packages/reference).
+To publish your own package, see [Create and publish packages](/packages/authoring). For filter syntax, precedence, and cache paths, see [Package reference](/packages/reference).
 
 <Columns cols={2}>
   <Card title="Create and publish packages" href="/packages/authoring">
@@ -43,7 +43,7 @@ Use the following commands to install packages globally (default) or into the cu
 atomic install npm:@acme/review-kit@1.0.0
 atomic install git:github.com/acme/review-kit@v1
 atomic install https://github.com/acme/review-kit
-atomic install ./relative/path/to/package
+atomic install ./packages/review-kit
 atomic install -l npm:@acme/review-kit
 ```
 
@@ -72,20 +72,22 @@ The preceding commands behave as follows:
 - `atomic update <source>` (or `atomic update --extension <source>`) updates one package.
 - `atomic update --models` refreshes authenticated provider model catalogs (15-second timeout).
 
-<Note>
 Plain `atomic update` (or `atomic update --self` / `atomic update atomic`) updates only the Atomic CLI and reminds you to run `atomic update --extensions` for packages. Self-update also accepts `--force`, `--version <release>`, and `--prerelease` (for release-archive installs), verifies `atomic --version` on `PATH`, and runs `atomic intercom upgrade`. See [Installation](/getting-started/installation) for `selfUpdateCommand` / `ATOMIC_SELF_UPDATE_COMMAND` overrides and uninstall steps.
-</Note>
 
 ### Global and project scope
 
-- **Global compared with project scope:** `install` and `remove` edit `~/.atomic/agent/settings.json` (`%USERPROFILE%\.atomic\agent\settings.json` on Windows) by default (see [Settings](/settings)). Pass `-l` (`--local`) to edit `.atomic/settings.json` (legacy `.pi/settings.json` is also read). Missing project packages install automatically on startup after the project is trusted.
+Package installs and removals follow these scope and trust rules:
+
+- **Global compared with project scope:** `install` and `remove` edit `~/.atomic/agent/settings.json` (`%USERPROFILE%\.atomic\agent\settings.json` on Windows) by default (see [Settings](/settings)). Pass `-l` (`--local`) to edit `.atomic/settings.json` (Atomic also reads legacy `.pi/settings.json`). Missing project packages install automatically on startup after the project is trusted.
 - **Project trust gate:** In an untrusted project, `atomic install -l` and `atomic remove -l` exit with code 1 (`Project is not trusted. Use --approve to modify local package config.`) unless you trust the project first (see [Security](/security)) or pass `-a` (`--approve`). Both `-a` (`--approve`) and `-na` (`--no-approve`) work on `install`, `remove`, `update`, `list`, and `config`.
 
 ### Update packages and work offline
 
-- **Flag combinations:** `--all`, `--models`, and `--extension` are mutually exclusive and can't be combined with positional sources. `--extension` can be passed only once.
+Package updates and offline startups follow these rules:
+
+- **Flag combinations:** `--all`, `--models`, and `--extension` are mutually exclusive and can't be combined with positional sources. Pass `--extension` at most once.
 - **Output and partial failures:** Atomic prints each updated npm version or Git commit (for example `npm:@acme/review-kit 1.2.0 -> 1.3.0`, tagged `(project)` for project scope) or prints `Packages are already up to date`. If some packages fail during a batch update, Atomic still prints the packages that succeeded before exiting non-zero.
-- **Offline mode:** Pass `--offline` or set `ATOMIC_OFFLINE` to `1`, `true`, or `yes` (case-insensitive; legacy `PI_OFFLINE` is also read) to skip automatic startup installs and package updates.
+- **Offline mode:** Pass `--offline` or set `ATOMIC_OFFLINE` to `1`, `true`, or `yes` (case-insensitive; Atomic also reads legacy `PI_OFFLINE`) to skip automatic startup installs and package updates.
 - **Startup resilience:** If an automatic startup install fails (for example offline), Atomic warns with the matching `atomic remove` command, skips that package's resources, and retries on the next start or `/reload` (`atomic install` and `atomic update --extensions` still exit non-zero). Concurrent installs serialize per package, interrupted Git clones re-clone on retry, and `atomic remove` cleans up orphaned directories.
 
 ### Preview a package with `-e`
@@ -114,8 +116,10 @@ npm:pkg@next
 npm:pkg
 ```
 
+npm package installation follows these rules:
+
 - **Install locations:** Global npm packages install under `~/.atomic/agent/npm/` (managed by Atomic rather than your system global `npm -g` root; Atomic checks system global `npm`, `pnpm`, or `bun` roots only for legacy installs already there). Project installs (`-l`) install under `.atomic/npm/` (legacy `.pi/npm/` fallback).
-- **Pinning, ranges, and dist-tags:** Exact semver versions (`npm:pkg@1.2.3`) stay pinned and are skipped by `atomic update --extensions` and `--all`. Semver ranges (`^1.2.3`, `~1.2.3`) and dist-tags (`@next`) update when you run `atomic update --extensions` or `--all`. Dist-tags also check the registry on online startup and reinstall when the tag moves.
+- **Pinning, ranges, and dist-tags:** Exact semver versions (`npm:pkg@1.2.3`) stay pinned, so `atomic update --extensions` and `--all` skip them. Semver ranges (`^1.2.3`, `~1.2.3`) and dist-tags (`@next`) update when you run `atomic update --extensions` or `--all`. Dist-tags also check the registry on online startup and reinstall when the tag moves.
 - **Custom package manager (`npmCommand`):** To use `pnpm`, `bun`, or a version manager such as `mise` or `asdf`, set `npmCommand` in `settings.json`:
 
 ```json
@@ -142,21 +146,28 @@ https://github.com/acme/review-kit#v1
 ssh://git@github.com/acme/review-kit@v1
 ```
 
+Git package installation follows these rules:
+
 - **URL syntax:** Bare protocol URLs (`https://`, `http://`, `ssh://`, and `git://`) work directly; shorthand (`github.com/acme/review-kit`, `git@github.com:acme/review-kit`) requires the `git:` prefix. Hosted URLs accept `#ref` alongside `@ref`. Repository paths must have at least two segments (`owner/repo`) and can't contain traversal (`..`, `.`), backslashes, or null bytes. Case-only path collisions on case-insensitive filesystems stop with an error.
 - **SSH and CI:** SSH uses your keys and `~/.ssh/config`. For non-interactive or CI runs, set `GIT_TERMINAL_PROMPT=0` and `GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=5"`.
 - **Clone locations:** Repositories clone to `~/.atomic/agent/git/<host>/<path>` (global) or `.atomic/git/<host>/<path>` (project; legacy `.pi/git/` fallback).
-- **Refs and updates:** `@ref` and `#ref` accept a branch, tag, or commit hash. Running `atomic update --extensions` or `--all` fetches a pinned ref (`git fetch origin -- <ref>`) and resets hard to `FETCH_HEAD`, advancing branches and reconciling tags or commits. Unpinned checkouts track `@{upstream}` (when on `origin/`) or refresh `origin/HEAD`, and repair missing `dependencies` even when `HEAD` hasn't changed. Whenever `HEAD` changes, Atomic runs `git clean -fdx` and installs production dependencies if `package.json` exists (on Windows, locked files during cleanup warn and retry on a later update). Change a ref with `atomic install git:host/owner/repo@NEW_REF`.
+- **Refs and updates:** `@ref` and `#ref` accept a branch, tag, or commit hash. Running `atomic update --extensions` or `--all` fetches a pinned ref (`git fetch origin -- <ref>`) and resets hard to `FETCH_HEAD`, advancing branches and reconciling tags or commits. Unpinned checkouts track `@{upstream}` (when on `origin/`) or refresh `origin/HEAD`, and repair missing `dependencies` even when `HEAD` hasn't changed. Whenever `HEAD` changes, Atomic runs `git clean -fdx` and installs production dependencies if `package.json` exists (on Windows, locked files during cleanup warn and retry on a later update). To switch a pinned repository to another ref, re-run `atomic install` with the target ref (for example `atomic install git:github.com/acme/review-kit@v2`).
 
 ### Local paths
 
 Install a local package file or directory by absolute or relative path:
 
 ```text
-/absolute/path/to/package
-./relative/path/to/package
+ABSOLUTE_PACKAGE_PATH
+./RELATIVE_PACKAGE_PATH
 ```
 
-Local paths load in place without copying. Running `atomic install /absolute/path/to/package` stores the path in `settings.json` relative to the settings directory (`~/.atomic/agent` or `.atomic`). A file loads as a single extension; a directory loads as a package. Running `atomic remove <local-path>` removes only the settings entry and never deletes local files.
+Replace the following:
+
+- `ABSOLUTE_PACKAGE_PATH`: the absolute path to a local package directory or extension file, for example `/opt/atomic/review-kit`.
+- `RELATIVE_PACKAGE_PATH`: the path relative to your current directory, for example `packages/review-kit`.
+
+Local paths load in place without copying. Running `atomic install /opt/atomic/review-kit` stores the path in `settings.json` relative to the settings directory (`~/.atomic/agent` or `.atomic`). A file loads as a single extension; a directory loads as a package. Running `atomic remove <local-path>` removes only the settings entry and never deletes local files.
 
 ## Enable and disable resources
 
@@ -180,6 +191,8 @@ The following table lists common package management errors and how to fix them:
 | Package fails to install on startup while offline | Network access is unavailable when resolving an uncached package. | Pass `--offline` (or set `ATOMIC_OFFLINE=1`) to skip startup network installs, or remove the entry with `atomic remove`. |
 
 ## Next steps
+
+Continue working with packages in these guides:
 
 - Learn how to bundle and publish your own resources in [Create and publish packages](/packages/authoring).
 - Fine-tune which files load from each package in [Package reference](/packages/reference).

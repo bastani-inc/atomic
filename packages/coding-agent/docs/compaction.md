@@ -30,6 +30,8 @@ For related topics and API contracts:
 
 ## Compare compaction forms
 
+The following table compares both compaction forms alongside branch summaries:
+
 | Form | When it runs | Extra model call | Parameters | What the model sees after the boundary |
 | --- | --- | --- | --- | --- |
 | [Memory compaction](/compaction/memory-compaction) | Default (`compactionModel` is `""` or `"auto"`), or automatic fallback when a compactor fails | None | None | System prompt and one `Context cleared` boundary pointing to session history |
@@ -44,7 +46,7 @@ Atomic runs compaction in five situations:
 - **Resumed near the window:** On a Claude model with a fixed thinking budget, the first prompt after resume clears earlier conversation if new resume context (updated `AGENTS.md`, blueprint context, or recovery notices) would crowd out the thinking budget. Those resume additions remain in context after the boundary. When automatic compaction is off or clearing doesn't run, Atomic shrinks the thinking budget to fit instead.
 - **Context overflow:** On a provider context-overflow error, Atomic compacts and retries the interrupted turn automatically.
 - **Truncated reply:** When a reply stops because of a token or output limit, Atomic automatically continues or compacts and retries (see [Automatic trigger and continuation limits](/compaction/reference#automatic-trigger-and-continuation-limits) for exact limits).
-- **Manual:** Run `/compact [INSTRUCTIONS]` in the terminal, or call compaction from the SDK or RPC.
+- **Manual:** Run `/compact [instructions]` in the terminal, or call compaction from the SDK or RPC.
 
 ## Run `/compact` with focus instructions
 
@@ -67,7 +69,7 @@ A compaction boundary never lands mid-stream or between a tool call and its resu
 - **Automatic continuations:** Continuations stay part of the original prompt until the chain finishes, so external status monitors such as [Herdr](/herdr) remain active across continuations.
 
 <Note>
-**Pre-compaction backups (JSONL stores only):** Before writing a boundary in a JSONL directory store, Atomic saves a best-effort copy beside the session file at `SESSION_FILE.TIMESTAMP.LABEL.bak` (these files aren't deleted automatically). If the backup fails (for example on a full disk), Atomic still writes the boundary. SQLite, PostgreSQL, and in-memory stores don't write separate backup files (see [Session storage](/storage)).
+**Pre-compaction backups (JSONL stores only):** Before writing a boundary in a JSONL directory store, Atomic saves a best-effort copy beside the session file at `<session-file>.<timestamp>.<label>.bak` (these files aren't deleted automatically). If the backup fails (for example on a full disk), Atomic still writes the boundary. SQLite, PostgreSQL, and in-memory stores don't write separate backup files (see [Session storage](/storage)).
 </Note>
 
 For SDK compaction calls, concurrency, cancellation helpers, and extension hooks, see [Compaction and tree navigation](/sdk#compaction-and-tree-navigation) and [SDK concurrency and message queuing](/compaction/reference#sdk-concurrency-and-message-queuing).
@@ -81,7 +83,7 @@ Both the main chat and subagent views in `/tasks` show one compact line per boun
 ⚛ Context compacted · morph/morph-compactor · 182.0k → 21.4k tokens
 ```
 
-A boundary supplied by an extension names `extension` as its source. If a configured compactor wasn't used, a `Compaction model not used (REASON); context cleared instead` notice appears right beneath the line. Click the line or press `Ctrl+O` to expand the recovery instructions and any compacted text.
+A boundary supplied by an extension names `extension` as its source. If a configured compactor wasn't used, a `Compaction model not used (<reason>); context cleared instead` notice appears right beneath the line. Click the line or press `Ctrl+O` to expand the recovery instructions and any compacted text.
 
 ## How failed turns affect token counts
 
@@ -89,6 +91,14 @@ When counting tokens and checking compaction thresholds, Atomic counts only what
 
 ## Troubleshoot compaction
 
+Check these causes if `/compact` doesn't behave as expected:
+
 - **`/compact` says `Nothing to compact`:** No new messages have entered context since the previous boundary. Continue working or check `/tree`.
 - **`/compact` asks you to wait for a tool call:** A tool call hasn't returned its result yet. Wait for it to finish (or press `Esc` to abort the turn), then run `/compact`.
 - **Custom compactor fell back to clearing context:** Check the `Compaction model not used (...)` line beneath the boundary for the exact cause (missing credentials, timeout, DNS block, or response longer than your `maxTokens`), and see [Automatic fallback to memory compaction](/compaction/custom-compactors#automatic-fallback-to-memory-compaction).
+
+## Next steps
+
+- Learn how Atomic's default zero-call recovery works in [Use memory compaction](/compaction/memory-compaction).
+- Configure Morph or your own remote endpoint in [Use custom compaction models](/compaction/custom-compactors).
+- Inspect wire contracts, saved entry fields, and SDK error classes in [Compaction reference](/compaction/reference).

@@ -1,6 +1,6 @@
 # Examples
 
-Runnable TypeScript examples for embedding Atomic with the SDK and customizing Atomic with extensions.
+Runnable TypeScript examples for developers embedding Atomic with the SDK or customizing the Atomic CLI with extensions. For everyday CLI usage without writing code, see [Using Atomic](../docs/usage.md).
 
 ## Directories
 

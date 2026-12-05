@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # fetch-bench.sh <name> <url> <sha> : fetch + checkout of one commit into a fresh bare store, by strategy.
 set -u
-N=$1 URL=$2 SHA=$3; B=${RP:-/fast/tmp/resume-perf}/fetch-bench/$N; rm -rf $B; mkdir -p $B
+N=$1 URL=$2 SHA=$3; B=${RP:-/tmp/resume-perf}/fetch-bench/$N; rm -rf $B; mkdir -p $B
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1
 now() { date +%s%3N; }
 run() { # strategy, setup-args...

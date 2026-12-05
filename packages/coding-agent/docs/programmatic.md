@@ -10,20 +10,20 @@ For interactive terminal sessions, see [Use Atomic daily](/usage). To extend Ato
 
 ## Compare integration modes
 
-Atomic offers four programmatic interfaces plus a terminal UI component API for interactive extensions. The following table compares the four programmatic modes:
+Atomic offers four programmatic interfaces plus a terminal UI (TUI) component API for interactive extensions. The following table compares the four programmatic modes:
 
 | Goal | Mode | Entry point |
 | --- | --- | --- |
 | Run prompts and capture plain text in a shell pipeline | [Print mode](/guides/non-interactive) | `atomic -p` |
 | Run prompts and parse structured session events in scripts or CI | [JSON event stream](/json) | `atomic --mode json` |
-| Drive a long-lived Atomic process from another language, editor, or service | [RPC mode](/rpc) | `atomic --mode rpc` |
+| Drive a long-lived Atomic process from another language, editor, or service | [Remote Procedure Call (RPC) mode](/rpc) | `atomic --mode rpc` |
 | Embed Atomic directly inside a Node.js 24.20 or newer app | [TypeScript SDK](/sdk) | `@bastani/atomic` |
 
 Each mode matches a different lifecycle:
 
 - **Print mode:** Runs one or more prompts (including piped stdin or `@file` inputs), writes the final response as plain text to stdout, and exits.
-- **JSON event stream:** Runs prompts in sequence, writes every session event as newline-delimited JSON to stdout, and exits.
-- **RPC mode:** Keeps an Atomic subprocess running over stdin and stdout JSON Lines so you can send follow-up prompts, steer or cancel turns, switch models, and answer extension dialogs and OAuth prompts.
+- **JSON event stream:** Runs prompts in sequence, writes every session event as newline-delimited JSON (NDJSON) to stdout, and exits.
+- **RPC mode:** Keeps an Atomic subprocess running over stdin and stdout JSON Lines (JSONL) so you can send follow-up prompts, steer or cancel turns, switch models, and answer extension dialogs and OAuth prompts.
 - **TypeScript SDK:** Runs the agent runtime in-process inside Node.js with direct control over extensions, skills, tools, models, workspaces, and [session storage](/sdk/storage).
 
 ## Before you begin
@@ -46,29 +46,51 @@ To pipe a Git diff into Atomic and get a plain-text commit message, run:
 git diff | atomic -p "Write a concise commit message for this diff"
 ```
 
-Atomic writes only the final response to stdout and exits with status `0`. For flags, attachments, and exit codes, see [Non-interactive mode](/guides/non-interactive).
+Atomic writes only the final response to stdout and exits with status `0`, for example:
+
+```text
+docs(embed): tighten examples across integration guides
+```
+
+For flags, attachments, and exit codes, see [Non-interactive mode](/guides/non-interactive).
 
 ### JSON event stream
 
-To run a prompt and print each completed message as a compact JSON object, run:
+To run a prompt and print the assistant's final text from the JSON event stream, run:
 
 ```bash
 atomic --mode json "List the TypeScript files in src/" 2>/dev/null \
-  | jq -c 'select(.type == "message_end")'
+  | jq -r '
+    select(.type == "message_end" and .message.role == "assistant")
+    | .message.content[] | select(.type == "text") | .text
+  '
 ```
 
-Atomic prints one JSON object per line on stdout, including loading events, a `session` header, streaming deltas, and a final `agent_settled` event. For event shapes and filtering recipes, see [Parse JSON event streams](/json).
+Atomic prints one JSON object per line on stdout—including loading events, a `session` header, streaming deltas, and a final `agent_settled` event—and `jq` extracts the assistant's text, for example:
+
+```text
+src/index.ts
+```
+
+For event shapes and filtering recipes, see [Parse JSON event streams](/json).
 
 ### RPC mode
 
 To send one newline-delimited JSON command on stdin and read JSON responses and events from stdout, run:
 
 ```bash
-printf '%s\n' '{"id":"1","type":"prompt","message":"Say hello in one sentence."}' \
+printf '%s\n' \
+  '{"id":"1","type":"prompt","message":"Say hello in one sentence."}' \
   | atomic --mode rpc --no-session
 ```
 
-Atomic prints a `response` object matching `"id": "1"`, streams session events as JSON lines, and exits cleanly after stdin closes. For multi-turn control, framing rules, and Python or TypeScript clients, see [Drive Atomic over RPC](/rpc) and [Connect with RPC clients](/rpc/examples).
+Atomic prints a `response` object matching `"id": "1"`, streams session events as JSON lines, and exits cleanly after stdin closes. The first line is the `prompt` response:
+
+```json
+{"type":"response","id":"1","command":"prompt","success":true,"data":{"disposition":"started"}}
+```
+
+For multi-turn control, framing rules, and Python or TypeScript clients, see [Drive Atomic over RPC](/rpc) and [Connect with RPC clients](/rpc/examples).
 
 ### TypeScript SDK
 

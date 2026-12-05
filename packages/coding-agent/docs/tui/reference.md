@@ -55,7 +55,7 @@ Keep these `ToolBlock` rules in mind:
 - **Records:** `new ToolBlockRecords(records, { preserveConnectors?: boolean })` renders each string or `Component` record with a leading `⎿` connector. Set `preserveConnectors: true` when child lines already carry their own connector formatting.
 - **Markdown inside blocks:** `ToolBlockMarkdown(text)` sanitizes terminal control sequences, renders links as plain text plus URLs (not clickable terminal links), and renders images as `[image]`. The base `Markdown` component from `@bastani/atomic-tui` also accepts per-instance `{ hyperlinks: false, images: false }` in its sixth constructor argument.
 - **Tool renderers:** In `renderCall`, return only the call title; in `renderResult`, return unframed result content (or `ToolBlockRecords` when multiple results need separate connectors). Atomic supplies the state glyph and outer connectors.
-- **MCP headers:** Bundled MCP tools (`mcp__<server>__<tool>`) render `<server>/<tool>` in the call header before results arrive—including on resumed sessions before the server connects—without opening connections or exposing tool arguments.
+- **MCP headers:** Bundled Model Context Protocol (MCP) tools (`mcp__<server>__<tool>`) render `<server>/<tool>` in the call header before results arrive—including on resumed sessions before the server connects—without opening connections or exposing tool arguments.
 
 ### Heartbeat blocks (`HeartbeatBlock`)
 
@@ -115,10 +115,14 @@ Overlays inspecting host inline custom UI state through `ctx.ui.getHostCustomUiS
 
 ```typescript
 interface HostCustomUiState {
-  blockingInlineCustomUiDepth: number; // Number of active non-overlay host custom UI mounts
-  blockingInlineCustomUiActive: boolean; // True when at least one inline custom UI is mounted
-  blockingInlineCustomUiFocusDeferred?: boolean; // True while inline custom UI waits behind a focused overlay
-  blockingInlineCustomUiNeedsInput?: boolean; // Distinguishes required prompts from navigation views
+  // Active non-overlay host custom UI mounts
+  blockingInlineCustomUiDepth: number;
+  // True when at least one inline custom UI is mounted
+  blockingInlineCustomUiActive: boolean;
+  // True while inline custom UI waits behind a focused overlay
+  blockingInlineCustomUiFocusDeferred?: boolean;
+  // Distinguishes required prompts from navigation views
+  blockingInlineCustomUiNeedsInput?: boolean;
 }
 ```
 
@@ -160,13 +164,13 @@ Input handling and rendering follow these contracts:
 - **Async handlers:** Atomic evaluates async `handleInput()` return values when they settle; unhandled inputs fall through to whichever component holds focus when the promise settles.
 - **Pass-through overlays:** A focused overlay without `handleInput` lets fullscreen viewport keys and mouse wheel events scroll the transcript behind it.
 - **Non-overlay mouse behavior:** Focused inline components leave mouse scrolling, scrollbar dragging, and text selection with `@bastani/atomic-tui`.
-- **Line resets:** The TUI appends full SGR and OSC 8 resets at the end of every rendered line; reapply styles per line or use `wrapTextWithAnsi()`.
+- **Line resets:** The TUI appends full Select Graphic Rendition (SGR) and Operating System Command 8 (OSC 8) resets at the end of every rendered line; reapply styles per line or use `wrapTextWithAnsi()`.
 
 See [`@bastani/atomic-tui` Component interface](/libraries/tui#component-interface) for every base `Component` member (`render`, `renderSized`, `handleMouse`, `paintedRowKey`, `selectionTextMayChangeOnReplay`, `historyReplayable`, `wantsKeyRelease`, `capturesViewportInput`, `invalidate`).
 
 ## Focusable interface (IME support)
 
-Components that display a text cursor and support CJK/IME input must implement `Focusable` (`focused: boolean`), emit `CURSOR_MARKER` right before `renderFakeCursor(...)`, and—for container dialogs wrapping an `Input` or `Editor`—propagate `focused` down to the child input. See [`@bastani/atomic-tui` Focusable interface](/libraries/tui#focusable-interface-ime-support) for the full implementation pattern.
+Components that display a text cursor and support Chinese, Japanese, and Korean (CJK) and Input Method Editor (IME) input must implement `Focusable` (`focused: boolean`), emit `CURSOR_MARKER` right before `renderFakeCursor(...)`, and—for container dialogs wrapping an `Input` or `Editor`—propagate `focused` down to the child input. See [`@bastani/atomic-tui` Focusable interface](/libraries/tui#focusable-interface-ime-support) for the full implementation pattern.
 
 ## Keyboard input
 
@@ -178,7 +182,7 @@ Every line returned by `render(width)` must fit within `width` columns or the re
 
 ## Invalidation and theme changes {#invalidation-and-theme-changes}
 
-When the user switches themes or edits a watched custom theme file, the TUI calls `invalidate()` on every mounted component.
+When you switch themes or edit a watched custom theme file, the TUI calls `invalidate()` on every mounted component.
 
 <Note>
 The `Theme` object passed to Atomic extension callbacks (`ctx.ui.custom`, `setWidget`, `setFooter`, `renderCall`, `renderResult`) is a live proxy that always resolves against the active theme. Store that `theme` reference on your component and call `this.theme.fg(...)` and `this.theme.bg(...)` when rebuilding in `invalidate()`.
@@ -193,7 +197,7 @@ import type { Theme } from "@bastani/atomic";
 import { Container, Text } from "@bastani/atomic-tui";
 
 // Avoid: pre-baked colors stay stale after theme switches
-class BadComponent extends Container {
+class StaleThemeCard extends Container {
   private content: Text;
 
   constructor(message: string, theme: Theme) {
@@ -212,7 +216,7 @@ Store `private theme: Theme` and rebuild pre-baked strings inside `invalidate()`
 import type { Theme } from "@bastani/atomic";
 import { Container, Text } from "@bastani/atomic-tui";
 
-class GoodComponent extends Container {
+class ThemedNoticeCard extends Container {
   private message: string;
   private theme: Theme;
   private content: Text;
@@ -243,15 +247,15 @@ For complex component trees, clear and rebuild children on `invalidate()`:
 import type { Theme } from "@bastani/atomic";
 import { Container, Spacer, Text } from "@bastani/atomic-tui";
 
-interface SomeData {
+interface ChecklistData {
   items: { label: string; active: boolean }[];
 }
 
-class ComplexComponent extends Container {
-  private data: SomeData;
+class ChecklistPanel extends Container {
+  private data: ChecklistData;
   private theme: Theme;
 
-  constructor(data: SomeData, theme: Theme) {
+  constructor(data: ChecklistData, theme: Theme) {
     super();
     this.data = data;
     this.theme = theme;
@@ -261,7 +265,7 @@ class ComplexComponent extends Container {
   private rebuild(): void {
     this.clear();
     this.addChild(
-      new Text(this.theme.fg("accent", this.theme.bold("Title")), 1, 0),
+      new Text(this.theme.fg("accent", this.theme.bold("Checklist")), 1, 0),
     );
     this.addChild(new Spacer(1));
 
@@ -335,19 +339,21 @@ Use the following APIs to interact cleanly with Atomic's terminal host.
 
 ### Control terminal autowrap
 
-Inside Atomic's terminal UI, components never write escape sequences directly to `process.stdout`. Use `tui.terminal.setAutowrap` when a Windows overlay needs to turn autowrap (DECAWM) on or off:
+Inside Atomic's terminal UI, components never write escape sequences directly to `process.stdout`. Use `tui.terminal.setAutowrap` when a Windows overlay needs to turn auto-wrap mode (DECAWM) on or off:
 
 ```typescript
 await ctx.ui.custom(
   (tui, _theme, _keybindings, done) => {
     tui.terminal.setAutowrap?.(false);
-    return new MyOverlay({ onClose: done });
+    return new DiffOverlay({ onClose: done });
   },
   { overlay: true },
 );
 ```
 
 Atomic restores the previous autowrap mode when the component hides, closes, or disposes, or if the terminal host recovers from a crash or restart. In standalone hosts without `setAutowrap`, write escape sequences only when your component owns the terminal directly.
+
+<a id="renderer-mode-in-an-isolated-component"></a>
 
 ### Detect fullscreen or main-screen mode
 
@@ -357,11 +363,12 @@ Each rendered frame updates `tui.mode` to match the active renderer and invalida
 
 ### Host-native session picker {#host-native-session-picker}
 
-Use `ctx.ui.hostSessionPicker(request)` for responsive session-list navigation and search even while an extension is busy. This capability exists in interactive terminal sessions and is absent in headless RPC or print mode; report that limitation instead of building a fallback picker:
+Use `ctx.ui.hostSessionPicker(request)` for responsive session-list navigation and search even while an extension is busy. This capability exists in interactive terminal sessions and is absent in headless Remote Procedure Call (RPC) or print mode; report that limitation instead of building a fallback picker:
 
 ```typescript
 const picker = ctx.ui.hostSessionPicker?.({
-  sessions: rows, // HostSessionPickerRow[]: SessionInfo with createdAt/modifiedAt epoch millis
+  // HostSessionPickerRow[]: SessionInfo with epoch-ms createdAt/modifiedAt
+  sessions: rows,
   showRenameHint: false,
   onDelete: async (path) => {
     // Deletion is extension-owned: the host keeps the row until you reply.
@@ -379,7 +386,7 @@ const path = await picker.result; // Selected row's path, or undefined on cancel
 
 Each row renders two lines (`name` or `firstMessage`, then age, message count, and summary). Set `title` and `detail` on rows to override those lines for non-session items such as runs; search matches `title`, `detail`, and the row's other text fields.
 
-Set `request.title` for the heading (default `Resume session`), and set `variant: "runs"` (default `"sessions"`) for non-session rows so the heading defaults to `Resume run` and session-only filters and path keys are hidden. Set `canDelete: false` on a row to disable `Ctrl+D` deletion even when `onDelete` is provided. Keep a row until deletion finishes, then remove it with `update()` or report errors with `error()`; rows can't be selected while deletion is pending.
+Set `request.title` for the heading (default `Resume session`), and set `variant: "runs"` (default `"sessions"`) for non-session rows so the heading defaults to `Resume run` and Atomic hides session-only filters and path keys. Set `canDelete: false` on a row to disable `Ctrl+D` deletion even when `onDelete` is provided. Keep a row until deletion finishes, then remove it with `update()` or report errors with `error()`; rows can't be selected while deletion is pending.
 
 ### Host-native input form {#host-native-input-form}
 

@@ -12,19 +12,27 @@ Atomic bundles `@bastani/subagents` with `@bastani/atomic` ([Install Atomic](htt
 
 ## Try this first
 
-You don't need to create custom agents, write config, or memorize slash commands. Ask Atomic to delegate in plain language using prompts like the following:
+You don't need to create custom agents, write config, or memorize slash commands. Ask Atomic to delegate in plain language.
+
+To review the active diff:
 
 ```text
 Use codebase-analyzer to check what this diff actually changes.
 ```
 
+To locate relevant files before clarifying requirements:
+
 ```text
 Use codebase-locator to find the files behind the auth flow, then ask me clarification questions.
 ```
 
+To recover an earlier decision from local specs or research notes:
+
 ```text
 Ask codebase-research-analyzer what we already decided about retries, and why.
 ```
+
+To run several independent review passes in parallel:
 
 ```text
 Run parallel reviewers on this diff: codebase-analyzer for correctness, debugger for failure modes, and code-simplifier for unnecessary complexity.
@@ -88,7 +96,11 @@ When `enabledModels` is configured, subagent model selection uses the same match
 To override the model for a single call, pass `model`:
 
 ```typescript
-subagent({ agent: "codebase-analyzer", task: "Review this diff", model: "anthropic/claude-sonnet-4-6:high" })
+subagent({
+	agent: "codebase-analyzer",
+	task: "Review this diff",
+	model: "anthropic/claude-sonnet-4-6:high",
+})
 ```
 
 To set a persistent override, edit `~/.atomic/agent/settings.json` (user) or `.atomic/settings.json` (project):
@@ -110,7 +122,7 @@ The `agentOverrides` block can also override `tools`, `skills`, `systemPromptMod
 
 ### Orchestrator model and group defaults
 
-When orchestrating named agents that declare a model or fallback policy, omit the per-call `model` argument unless the user requested a specific model or the task has a documented model requirement.
+When orchestrating named agents that declare a model or fallback policy, omit the per-call `model` argument unless you requested a specific model or the task has a documented model requirement.
 
 When a task needs a specific model, inspect the available catalog with `subagent({ action: "models" })` and pass only a returned `fullId` and a supported thinking level. If no catalog entry fits, leave the child unpinned instead of inventing a model ID.
 
@@ -118,7 +130,7 @@ Children inherit the launching session's Intercom group unless `group` is specif
 
 ## View and control running subagents
 
-Background agents appear in the compact count below the prompt in the parent chat. Run `/tasks` to open the grouped inspector; background updates don't open `/tasks` automatically. Parallel receipts identify individual siblings. Completion posts one unshaded notice line with an outcome glyph and task title, followed by the first result line. Press `Ctrl+O` to expand the full retained result. Run `/agents` to browse agent definitions, or call `subagent({ action: "list" })` from the model.
+Background agents appear in the compact count under the prompt in the parent chat. Run `/tasks` to open the grouped inspector; background updates don't open `/tasks` automatically. Parallel receipts identify individual siblings. Completion posts one unshaded notice line with an outcome glyph and task title, followed by the first result line. Press `Ctrl+O` to expand the full retained result. Run `/agents` to browse agent definitions, or call `subagent({ action: "list" })` from the model.
 
 To stop a task, select it in `/tasks` and press `x` twice within 3 seconds. A stopped subagent stays resumable. After termination finishes, the owning chat receives a `quit · awaiting resume` notice line and the parent model receives the quit context, even when the child produced no final response. Repeated stop requests don't duplicate the notice or alter an already-settled result. Closing the parent session suppresses late notifications.
 
@@ -131,7 +143,11 @@ subagent({ agent: "codebase-analyzer", task: "Trace authentication." })
 subagent({ action: "wait", id: taskId, budgetMs: 120000 })
 subagent({ action: "status", id: taskId })
 subagent({ action: "pause", id: taskId })
-subagent({ action: "resume", id: taskId, message: "Focus on the failing test." })
+subagent({
+	action: "resume",
+	id: taskId,
+	message: "Focus on the failing test.",
+})
 subagent({ action: "quit", id: taskId })
 ```
 
@@ -233,7 +249,8 @@ The following example shows a complete agent file with YAML frontmatter and a sy
 ```yaml
 ---
 name: api-auditor
-# Optional: registers as code-analysis.api-auditor while keeping name: api-auditor
+# Optional: registers as code-analysis.api-auditor while keeping
+# name: api-auditor
 package: code-analysis
 description: Fast codebase recon
 tools: read, search, find, ls, bash, mcp:chrome-devtools
@@ -296,8 +313,13 @@ Direct `mcp:` selections work with servers configured in Atomic's bundled `@bast
 extensions:
 
 # Explicit allowlist
-extensions: /abs/path/to/ext-a.ts, /abs/path/to/ext-b.ts
+extensions: EXT_A_PATH, EXT_B_PATH
 ```
+
+Replace the following:
+
+- `EXT_A_PATH`: Absolute path to the first extension file to load in the child session.
+- `EXT_B_PATH`: Absolute path to the second extension file to load in the child session.
 
 ## Skills
 
@@ -307,7 +329,11 @@ Override or disable skills per launch:
 
 ```typescript
 { agent: "codebase-locator", task: "Find the auth middleware." }
-{ agent: "codebase-locator", task: "Find the auth middleware.", skill: "tmux, tdd" }
+{
+	agent: "codebase-locator",
+	task: "Find the auth middleware.",
+	skill: "tmux, tdd",
+}
 { agent: "codebase-locator", task: "Find the auth middleware.", skill: false }
 ```
 
@@ -328,19 +354,44 @@ The following calls show single-agent, forked-context, parallel, and temporary-w
 ```typescript
 // Single agent
 { agent: "worker", task: "Refactor auth token refresh" }
-{ agent: "codebase-locator", task: "Find TODO comments", maxOutput: { lines: 1000 } }
+{
+	agent: "codebase-locator",
+	task: "Find TODO comments",
+	maxOutput: { lines: 1000 },
+}
 { agent: "codebase-locator", task: "Investigate caching", output: false }
-{ agent: "codebase-locator", task: "Write a full report", output: "reports/audit.md", outputMode: "file-only" }
-{ agent: "codebase-locator", task: "Review the design", cwd: "packages/api", reads: ["docs/design.md", "../shared.md"] }
+{
+	agent: "codebase-locator",
+	task: "Write a full report",
+	output: "reports/audit.md",
+	outputMode: "file-only",
+}
+{
+	agent: "codebase-locator",
+	task: "Review the design",
+	cwd: "packages/api",
+	reads: ["docs/design.md", "../shared.md"],
+}
 
 // Forked context and isolated progress tracking
 { agent: "worker", task: "Continue this thread", context: "fork" }
 { agent: "worker", task: "Implement the approved fix", progress: true }
 
 // Parallel tasks
-{ tasks: [{ agent: "codebase-locator", task: "Map auth" }, { agent: "codebase-analyzer", task: "Trace refresh" }] }
+{
+	tasks: [
+		{ agent: "codebase-locator", task: "Map auth" },
+		{ agent: "codebase-analyzer", task: "Trace refresh" },
+	],
+}
 { tasks: [{ agent: "codebase-locator", task: "Audit endpoints", count: 3 }] }
-{ tasks: [{ agent: "codebase-locator", task: "Audit frontend" }, { agent: "codebase-analyzer", task: "Audit backend" }], context: "fork" }
+{
+	tasks: [
+		{ agent: "codebase-locator", task: "Audit frontend" },
+		{ agent: "codebase-analyzer", task: "Audit backend" },
+	],
+	context: "fork",
+}
 
 // Temporary git worktree isolation (parallel tasks only)
 { tasks: [
@@ -385,7 +436,11 @@ Agent definitions are loaded on demand through management actions:
   progress: true
 }}
 
-{ action: "update", agent: "code-analysis.api-auditor", config: { model: "openai/gpt-5-mini" } }
+{
+	action: "update",
+	agent: "code-analysis.api-auditor",
+	config: { model: "openai/gpt-5-mini" },
+}
 { action: "delete", agent: "code-analysis.api-auditor" }
 ```
 
@@ -435,13 +490,22 @@ Use the following actions to inspect, pause, resume, or stop running subagents:
 
 ```typescript
 subagent({ action: "status" })
-subagent({ action: "status", id: "<run-id>" })
-subagent({ action: "pause", id: "<child-id>" })
+subagent({ action: "status", id: "RUN_ID" })
+subagent({ action: "pause", id: "CHILD_ID" })
 subagent({ action: "pause", all: true })
-subagent({ action: "resume", id: "<child-id>", message: "Focus on the failing test." })
-subagent({ action: "quit", id: "<child-id>" })
+subagent({
+	action: "resume",
+	id: "CHILD_ID",
+	message: "Focus on the failing test.",
+})
+subagent({ action: "quit", id: "CHILD_ID" })
 subagent({ action: "quit", all: true })
 ```
+
+Replace the following:
+
+- `RUN_ID`: The run ID returned when the subagent run started.
+- `CHILD_ID`: A child ID (`<runId>:<index>`), task ID, Intercom name, or single-child run ID.
 
 `status` lists the children this session launched that remain active in this process, formatted as `<run-id>/<agent>_<n> — <state> (loaded|cold) · id <child-id>`, followed by the failure or interruption cause when applicable. Children launched by other sessions are not listed. A child that fails to start within `sessionStartTimeoutMs` (default 5 minutes) fails with a `SessionStartTimeoutError` whose `phase` names what blocked it (`admission`, `setup`, `dispatch`, or `event-loop`); see [subagent start timeouts](https://docs.bastani.ai/subagents#subagent-start-timeouts).
 
@@ -449,7 +513,9 @@ subagent({ action: "quit", all: true })
 
 ## Worktree isolation
 
-`worktree: true` gives each parallel task an isolated git worktree under `<main-root>/.atomic/worktrees/<flattened-name>` on branch `worktree-<flattened-name>` (`/` flattened to `+`), anchored at the canonical main repository root even when launched inside another linked worktree. The base ref is `origin/<default-branch>` when available, else `HEAD`. In single-agent mode, pass `worktree: { branch }` instead of `worktree: true`.
+`worktree: true` gives each parallel task an isolated Git worktree under `<main-root>/.atomic/worktrees/<flattened-name>` on branch `worktree-<flattened-name>` (`/` flattened to `+`), anchored at the canonical main repository root even when launched inside another linked worktree. The base ref is `origin/<default-branch>` when available, else `HEAD`. In single-agent mode, pass `worktree: { branch }` instead of `worktree: true`.
+
+The following example runs parallel tasks in isolated temporary worktrees:
 
 ```typescript
 { tasks: [
@@ -460,27 +526,29 @@ subagent({ action: "quit", all: true })
 
 Requirements and behavior:
 
-- Must run inside a clean git repository.
+- Must run inside a clean Git repository.
 - `node_modules/` is symlinked from the main root when present.
 - Task-level `cwd` overrides must be omitted or match the shared root.
 - Configured `worktreeSetupHook` must output valid JSON before timeout.
 - `.atomic/settings.local.json` and untracked `.atomic/settings.json` are copied without overwriting tracked files.
 - Main repository hooks (Husky or populated `.git/hooks`) are shared through `core.hooksPath`.
-- Gitignored files matched by `.worktreeinclude` are copied into each worktree; if git cannot list them, creation succeeds with a warning naming the worktree and reason.
+- Gitignored files matched by `.worktreeinclude` are copied into each worktree; if Git can't list them, creation succeeds with a warning naming the worktree and reason.
 
-When a temporary worktree batch finishes, Atomic appends per-agent diff stats and saves full patch files directly from git into artifacts. Any worktree whose diff could not be captured is left on disk with a warning instead of deleted. Worktrees and temporary `worktree-*` branches are removed only after all executions finish, or after post-creation setup fails.
+When a temporary worktree batch finishes, Atomic appends per-agent diff stats and saves full patch files directly from Git into artifacts. Any worktree whose diff couldn't be captured is left on disk with a warning instead of deleted. Worktrees and temporary `worktree-*` branches are removed only after all executions finish, or after post-creation setup fails.
 
 ### Named worktrees
 
-`worktree: { branch, base?, path? }` runs a single child, a parallel call, or an individual task in a named git worktree. Atomic checks out `branch` at `path` (relative to the call's `cwd`, defaulting to `<main-root>/.atomic/worktrees/<branch>` with `/` flattened to `+`). A new branch starts from `base`, else the current branch's upstream, else `HEAD`. Existing unused branches check out as-is, and a branch already checked out at `path` is reused. Launches fail fast if the branch is checked out elsewhere or `path` holds something else.
+`worktree: { branch, base?, path? }` runs a single child, a parallel call, or an individual task in a named Git worktree. Atomic opens `branch` at `path` (relative to the call's `cwd`, defaulting to `<main-root>/.atomic/worktrees/<branch>` with `/` flattened to `+`). A new branch starts from `base`, else the current branch's upstream, else `HEAD`. Unused existing branches open as-is, and a branch already checked out at `path` is reused. Launches fail fast if the branch is checked out elsewhere or `path` holds something else.
 
-A named worktree belongs to the caller. Atomic never deletes the worktree or its branch, saves no patch, and does not link `node_modules`. Restore notices record the path so `resume` continues in the same checkout. Named worktrees cannot be combined with `worktree: true`.
+A named worktree belongs to the caller. Atomic never deletes the worktree or its branch, saves no patch, and doesn't link `node_modules`. Restore notices record the path so `resume` continues in the same checkout. Named worktrees can't be combined with `worktree: true`.
 
 ## Configuration
 
 Optional JSON configuration lives at `~/.atomic/agent/extensions/subagent/config.json`. When that file is absent and neither `ATOMIC_CODING_AGENT_DIR` nor `PI_CODING_AGENT_DIR` is set, Atomic also checks legacy `~/.pi/agent/extensions/subagent/config.json`.
 
 ### `parallel`
+
+Set parallel dispatch and concurrency limits in `config.json`:
 
 ```json
 {
@@ -492,11 +560,15 @@ Optional JSON configuration lives at `~/.atomic/agent/extensions/subagent/config
 }
 ```
 
-- `maxTasks` defaults to `1000` and limits total tasks per parallel set after `count` expansion (no hard upper cap).
-- `concurrency` defaults to `1000` and limits simultaneous dispatches (per-call `concurrency` overrides it).
-- `runningCapacity` defaults to `1000` and limits simultaneously running child turns per parent. To exceed 1,000 concurrent children, raise all three values together and restart Atomic.
+The `parallel` object supports the following fields:
+
+- `maxTasks`: Defaults to `1000` and limits total tasks per parallel set after `count` expansion (no hard upper cap).
+- `concurrency`: Defaults to `1000` and limits simultaneous dispatches (per-call `concurrency` overrides it).
+- `runningCapacity`: Defaults to `1000` and limits simultaneously running child turns per parent. To exceed 1,000 concurrent children, raise all three values together and restart Atomic.
 
 ### `control`
+
+Set default attention-tracking thresholds and notification channels (`"event"`, `"intercom"`) for runs that don't override `control` per call:
 
 ```json
 {
@@ -511,35 +583,39 @@ Optional JSON configuration lives at `~/.atomic/agent/extensions/subagent/config
 }
 ```
 
-Sets default attention-tracking thresholds and notification channels (`"event"`, `"intercom"`) for runs that do not override `control` per call. Also supports `activeNoticeAfterTurns`, `activeNoticeAfterTokens`, and `progressScores`.
+`control` also supports `activeNoticeAfterTurns`, `activeNoticeAfterTokens`, and `progressScores`.
 
 ### `resumeInFlight`
+
+Configure how startup and `/resume` recover paused and quit children launched by the session being opened (doesn't run on `/reload`, `/new`, or `/fork`):
 
 ```json
 { "resumeInFlight": "ask" }
 ```
 
-Controls startup and `/resume` recovery of paused and quit children launched by the session being opened (does not run on `/reload`, `/new`, or `/fork`):
+`resumeInFlight` accepts the following values:
 
-- `"never"` (default) keeps them listed under **Awaiting resume** for manual `resume`.
-- `"ask"` prompts once with each child's name and ID (acts like `"never"` without a UI).
-- `"auto"` resumes each child from its saved session automatically.
+- `"never"` (default): Keeps them listed under **Awaiting resume** for manual `resume`.
+- `"ask"`: Prompts once with each child's name and ID (acts like `"never"` without a UI).
+- `"auto"`: Resumes each child from its saved session automatically.
 
 Any other `resumeInFlight` value is reported and treated as `"never"`.
 
 ### `sessionStartTimeoutMs`
 
+Set the startup timeout budget per child in milliseconds (default `300000`, 5 minutes):
+
 ```json
 { "sessionStartTimeoutMs": 600000 }
 ```
-
-Startup timeout budget per child in milliseconds (default `300000`, 5 minutes).
 
 ### `defaultSessionDir` (deprecated)
 
 `defaultSessionDir` is deprecated and ignored with a warning. A subagent's session is always kept in the launching parent's session storage (SQLite by default, configured shared PostgreSQL session storage, JSONL when the parent uses JSONL, or memory for `--no-session` parents). Remove `defaultSessionDir` from `config.json` and `sessionDir` from launch calls.
 
 ### `intercomBridge`
+
+Configure runtime Intercom coordination guidance injected into child prompts and whether the bridge adds `intercom` and `contact_supervisor` to child tool allowlists:
 
 ```json
 {
@@ -550,12 +626,14 @@ Startup timeout budget per child in milliseconds (default `300000`, 5 minutes).
 }
 ```
 
-Controls runtime Intercom coordination guidance injected into child prompts and whether the bridge adds `intercom` and `contact_supervisor` to child tool allowlists. Setting `mode` to `"off"` disables both.
+Setting `mode` to `"off"` disables both injected guidance and automatic tool allowlisting. The `intercomBridge` object supports the following fields:
 
-- `mode` accepts `"always"` (default), `"fork-only"`, or `"off"`.
-- `instructionFile` points to an optional Markdown template that replaces the default instructions. Atomic interpolates `{orchestratorTarget}`, and relative paths resolve from `~/.atomic/agent/extensions/subagent/`.
+- `mode`: Accepts `"always"` (default), `"fork-only"`, or `"off"`.
+- `instructionFile`: Points to an optional Markdown template that replaces the default instructions. Atomic interpolates `{orchestratorTarget}`, and relative paths resolve from `~/.atomic/agent/extensions/subagent/`.
 
 ### `worktreeSetupHook`
+
+Configure a setup script that runs once per newly created temporary worktree (default timeout `30000` ms):
 
 ```json
 {
@@ -564,15 +642,13 @@ Controls runtime Intercom coordination guidance injected into child prompts and 
 }
 ```
 
-Runs once per newly created temporary worktree. Paths must be absolute, `~/...`, or repository-relative (bare command names are rejected). Default timeout is `30000` ms.
-
-stdin receives a JSON object containing `repoRoot`, `worktreePath`, `agentCwd`, `branch`, `index`, `runId`, and `baseCommit`. stdout must be a single JSON object, for example:
+Paths must be absolute, `~/...`, or repository-relative (bare command names are rejected). stdin receives a JSON object containing `version` (`1`), `repoRoot`, `worktreePath`, `agentCwd`, `branch`, `index`, `runId`, `baseCommit`, and `agent`. stdout must be a single JSON object, for example:
 
 ```json
 { "syntheticPaths": [".venv", ".env.local"] }
 ```
 
-`syntheticPaths` entries must be relative to the worktree root and must not name tracked files; they are removed before diff capture so setup helpers do not pollute patches.
+`syntheticPaths` entries must be relative to the worktree root and must not name tracked files; they are removed before diff capture so setup helpers don't pollute patches.
 
 ## Artifacts, sessions, and live progress
 
@@ -588,7 +664,7 @@ Debug artifacts are written under `{parent-session-dir}/subagent-artifacts/` (or
 
 Metadata records timing, usage, status, termination cause, final model, attempted models, and fallback outcomes.
 
-Fresh child sessions stored in the parent's database are hidden from `/resume` and `history://sessions`; forked child sessions branch from the parent's current leaf and stay visible. Completions post an unshaded notice line with an outcome glyph and task title, followed by the first result line. Press `Ctrl+O` to expand the full retained result (up to 8,000 characters), or open `/tasks`.
+Both fresh and forked child sessions stored in the parent's database are marked internal and omitted from `/resume` and `history://sessions` (you can still read a child session directly by ID through `history://sessions/<sessionId>`). Forked child sessions branch from the parent's current leaf and share parent history in SQLite and PostgreSQL storage. Completions post an unshaded notice line with an outcome glyph and task title, followed by the first result line. Press `Ctrl+O` to expand the full retained result (up to 8,000 characters), or open `/tasks`.
 
 Subagents report live progress for single and parallel runs, including current tool, recent output, token counts, duration, and artifact paths. File-based tracking (`progress: true`, creating a run-scoped `progress.md` under isolated artifact storage) and returned runtime telemetry (`includeProgress: true`) are independent.
 
@@ -612,11 +688,13 @@ Migrate deprecated `thinking` frontmatter by folding the effort into the model s
 
 ## Troubleshooting
 
+Use these checks to diagnose common launch, model, and worktree issues:
+
 - **`context: "fork"` fails immediately:** Forked subagents require a persisted parent session. Remove `--no-session` or pass `context: "fresh"`.
-- **`worktree: true` is ignored or rejected:** Temporary worktrees apply to parallel `tasks` (or coalesced bursts) in a clean Git repository. For a single isolated agent, pass `worktree: { branch: "BRANCH_NAME" }`.
+- **`worktree: true` is ignored or rejected:** Temporary worktrees apply to parallel `tasks` (or coalesced bursts) in a clean Git repository. For a single isolated agent, pass `worktree: { branch: "<branch>" }`.
 - **Launch fails with `Unknown model "<model>"`:** Inspect available models with `subagent({ action: "models" })` and pass an exact returned `fullId` (plus a valid `:effort` suffix if needed).
 - **Child fails to start with `SessionStartTimeoutError`:** Check the reported `phase` (`admission`, `setup`, `dispatch`, or `event-loop`) and raise `sessionStartTimeoutMs` in `~/.atomic/agent/extensions/subagent/config.json` if startup work legitimately takes longer than 5 minutes.
-- **Child shows `awaiting resume` after a pause or stop:** Continue it with `subagent({ action: "resume", id: "CHILD_ID" })`, or configure `resumeInFlight` (`"ask"` or `"auto"`) to recover paused and quit children on startup.
+- **Child shows `awaiting resume` after a pause or stop:** Continue it with `subagent({ action: "resume", id: "<child-id>" })`, or configure `resumeInFlight` (`"ask"` or `"auto"`) to recover paused and quit children on startup.
 
 ## License
 

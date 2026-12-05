@@ -1,6 +1,6 @@
 // Adapted from CognitionAI/blockdiff (https://github.com/CognitionAI/blockdiff)
 // Pinned commit: 8d10a60bfb31a9dd773843395e9ab3d7bb6dff9c
-// Public library entry point exposing Cognition's `.bdiff` format, pure verification-ready
+// Public library entry point exposing Cognition's `.bdiff` format, pure
 // core (`parse_header`, `serialize_header`, `validate_header`, `diff_ranges`), filesystem
 // capability probing, three-tier create/apply engines, and `view`.
 
