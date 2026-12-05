@@ -79,6 +79,18 @@ function parseKeyBytes(raw: Uint8Array | string, source: SnapshotConfigSource, f
 	});
 }
 
+/**
+ * Checks a key given as SDK bytes or as `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY` text without reading any file, so a key that
+ * can't be used is refused before a store is opened.
+ */
+export function assertSnapshotEncryptionKey(
+	raw: Uint8Array | string,
+	source: SnapshotConfigSource,
+	field: string,
+): void {
+	parseKeyBytes(raw, source, field);
+}
+
 /** Loads a 32-byte client-side encryption key from SDK bytes, env var, or keyFile (never settings.json). */
 export async function loadSnapshotEncryptionKey(
 	options: SnapshotEncryptionOptions,
@@ -124,7 +136,11 @@ export async function loadSnapshotEncryptionKey(
 }
 
 function shouldEncryptKey(key: string): boolean {
-	return key.startsWith("data/sha256/") || key.startsWith("manifests/");
+	return (
+		key.startsWith("data/sha256/") ||
+		key.startsWith("manifests/") ||
+		(key.startsWith("bases/") && key.endsWith(".json"))
+	);
 }
 
 function buildAad(key: string, plaintextSha256: string): Uint8Array {

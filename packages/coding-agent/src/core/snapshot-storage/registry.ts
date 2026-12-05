@@ -59,6 +59,11 @@ export async function openSnapshotObjectStore(options: OpenSnapshotObjectStoreOp
 		tuning: validatedTuning,
 	};
 
+	const encryptionKey =
+		options.encryption !== undefined && options.encryption.mode === "aes-256-gcm"
+			? await loadSnapshotEncryptionKey(options.encryption, options.env)
+			: undefined;
+
 	let rawStore: SnapshotObjectStore;
 	const customFactory = customProviders.get(parsed.canonicalUrl.slice(0, parsed.canonicalUrl.indexOf(":")));
 	if (customFactory !== undefined) {
@@ -83,9 +88,8 @@ export async function openSnapshotObjectStore(options: OpenSnapshotObjectStoreOp
 
 	let store: SnapshotObjectStore = rawStore;
 
-	if (options.encryption !== undefined && options.encryption.mode === "aes-256-gcm") {
-		const keyBytes = await loadSnapshotEncryptionKey(options.encryption, options.env);
-		store = new EncryptedSnapshotObjectStore(store, keyBytes, options.cacheDir);
+	if (encryptionKey !== undefined) {
+		store = new EncryptedSnapshotObjectStore(store, encryptionKey, options.cacheDir);
 	}
 
 	if (options.cacheDir !== undefined && options.cacheDir.trim() !== "") {

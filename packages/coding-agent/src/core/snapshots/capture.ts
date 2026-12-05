@@ -12,7 +12,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { access, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
-import { hostname, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BlockdiffActiveEngine } from "@bastani/atomic-natives";
@@ -261,12 +261,9 @@ export function resolveChainKey(options: {
 	});
 }
 
+/** An opaque per-save writer id: chain heads may sit unencrypted in shared storage, so it names no host. */
 function defaultWriterId(): string {
-	const host =
-		hostname()
-			.replace(/[^A-Za-z0-9._-]/gu, "_")
-			.slice(0, 48) || "host";
-	return `${host}-${process.pid}-${randomUUID().slice(0, 8)}`;
+	return `writer-${randomUUID()}`;
 }
 
 function sdkOptionsToRawInput(sdk: SnapshotSdkOptions | undefined): RawSnapshotSettingsInput | undefined {
@@ -292,6 +289,11 @@ function sdkOptionsToRawInput(sdk: SnapshotSdkOptions | undefined): RawSnapshotS
 		...(sdk.credential !== undefined ? { credential: sdk.credential } : {}),
 		...(sdk.baseCredentialFile !== undefined ? { baseCredentialFile: sdk.baseCredentialFile } : {}),
 		...(sdk.baseCredential !== undefined ? { baseCredential: sdk.baseCredential } : {}),
+		...(sdk.encryption !== undefined ? { encryption: sdk.encryption } : {}),
+		...(sdk.azure !== undefined ? { azure: sdk.azure } : {}),
+		...(sdk.s3 !== undefined ? { s3: sdk.s3 } : {}),
+		...(sdk.gcs !== undefined ? { gcs: sdk.gcs } : {}),
+		...(sdk.tuning !== undefined ? { tuning: sdk.tuning } : {}),
 	};
 }
 

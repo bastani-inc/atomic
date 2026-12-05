@@ -127,6 +127,18 @@ const REMOVED_NO_OP_COMMANDS: ReadonlySet<string> = new Set([
 	"set_background_compaction_threshold",
 ]);
 
+/** The fields set_snapshots applies; any other field is refused rather than ignored. */
+const SET_SNAPSHOTS_FIELDS: ReadonlySet<string> = new Set([
+	"id",
+	"type",
+	"on",
+	"storage",
+	"chain",
+	"credential",
+	"scope",
+	"persist",
+]);
+
 function compactOptions(instructions: string | undefined): { query?: string } {
 	return typeof instructions === "string" && instructions.trim() ? { query: instructions } : {};
 }
@@ -835,6 +847,20 @@ export function createRpcCommandHandler({
 						hint: "Send `on: true` to turn worktree snapshots on, or `on: false` to turn them off.",
 					});
 					return createRpcErrorResponse(id, "set_snapshots", renamed.message, renamed);
+				}
+				const unsupported = Object.keys(command).find((field) => !SET_SNAPSHOTS_FIELDS.has(field));
+				if (unsupported !== undefined) {
+					const refused = new SnapshotConfigError({
+						code: "invalid-setting",
+						source: "rpc",
+						field: `set_snapshots.${unsupported}`,
+						summary: `set_snapshots doesn't take \`${unsupported}\`, so it was not applied`,
+						hint:
+							unsupported === "encryption"
+								? "Turn on client-side encryption with ATOMIC_SNAPSHOTS_ENCRYPTION_KEY, snapshots.encryption in settings.json, or the SDK's snapshots.encryption before the session starts."
+								: "Send only on, storage, chain, credential, scope and persist.",
+					});
+					return createRpcErrorResponse(id, "set_snapshots", refused.message, refused);
 				}
 				if (command.on !== undefined && typeof command.on !== "boolean") {
 					return createRpcErrorResponse(id, "set_snapshots", "Invalid on option: expected boolean.");

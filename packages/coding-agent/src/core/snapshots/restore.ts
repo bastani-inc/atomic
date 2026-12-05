@@ -19,7 +19,6 @@
 
 import { randomUUID } from "node:crypto";
 import { chmod, link, lstat, mkdir, mkdtemp, readdir, rename, rm, unlink } from "node:fs/promises";
-import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
 	DEFAULT_SNAPSHOT_GRACE_SECONDS,
@@ -88,12 +87,9 @@ import {
 
 const PROGRESS_HEARTBEAT_MS = 4000;
 
+/** An opaque per-save writer id: chain heads may sit unencrypted in shared storage, so it names no host. */
 function defaultWriterId(): string {
-	const host =
-		hostname()
-			.replace(/[^A-Za-z0-9._-]/gu, "_")
-			.slice(0, 48) || "host";
-	return `${host}-${process.pid}-${randomUUID().slice(0, 8)}`;
+	return `writer-${randomUUID()}`;
 }
 
 function parseExpectOption(explicit: unknown, env: NodeJS.ProcessEnv | undefined): unknown {

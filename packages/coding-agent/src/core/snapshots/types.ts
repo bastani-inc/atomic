@@ -5,13 +5,18 @@
 
 import type { BlockdiffActiveEngine, BlockdiffEngine } from "@bastani/atomic-natives";
 import {
+	type AzureSnapshotStorageOptions,
+	type GcsSnapshotStorageOptions,
 	isSnapshotConfigError,
 	isSnapshotStoreError,
+	type S3SnapshotStorageOptions,
 	type SnapshotCredential,
 	type SnapshotCredentialProvider,
+	type SnapshotEncryptionOptions,
 	type SnapshotRemovedSettingNotice,
 	type SnapshotSettingLayer,
 	type SnapshotStorageKind,
+	type SnapshotStorageTuning,
 } from "../snapshot-storage/index.js";
 
 export type {
@@ -586,6 +591,12 @@ export interface SnapshotSdkOptions {
 	readonly credential?: SnapshotCredential | SnapshotCredentialProvider;
 	readonly baseCredentialFile?: string;
 	readonly baseCredential?: SnapshotCredential | SnapshotCredentialProvider;
+	/** Client-side encryption of stored snapshot data, with the key given as bytes, a key file or the environment. */
+	readonly encryption?: SnapshotEncryptionOptions;
+	readonly azure?: AzureSnapshotStorageOptions;
+	readonly s3?: S3SnapshotStorageOptions;
+	readonly gcs?: GcsSnapshotStorageOptions;
+	readonly tuning?: Partial<SnapshotStorageTuning>;
 	readonly mountController?: SnapshotMountController;
 }
 
