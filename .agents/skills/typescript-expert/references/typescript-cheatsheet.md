@@ -311,23 +311,36 @@ getOrder(orderId, userId)  // ✅ OK
 // getOrder(userId, orderId)  // ❌ Error - types don't match
 ```
 
-## Module Declarations
+## Module declarations
+
+To declare types for an untyped package, add them to a declaration file without
+top-level imports or exports:
 
 ```typescript
-// Declare module for untyped package
 declare module 'untyped-package' {
   export function doSomething(): void
   export const value: string
 }
+```
 
-// Augment existing module
+To add fields to a module that already has types, import it in a separate
+module before declaring the augmentation:
+
+```typescript
+import 'express'
+
 declare module 'express' {
   interface Request {
     user?: { id: string }
   }
 }
+```
 
-// Declare global
+To augment a global type from a module, add a global declaration:
+
+```typescript
+export {}
+
 declare global {
   interface Window {
     myGlobal: string
@@ -384,7 +397,7 @@ const config = {
 } satisfies Record<string, string>
 
 // ✅ Use unknown over any
-function parse(input: unknown) {
+function parse(input: unknown): unknown {
   if (typeof input === 'string') {
     return JSON.parse(input)
   }
@@ -392,10 +405,11 @@ function parse(input: unknown) {
 
 // ✅ Explicit return types for public APIs
 export function getUser(id: string): User | null {
-  // ...
+  return id === '1' ? { name: 'Ari' } : null
 }
 
-// ❌ Avoid
-const data: any = fetchData()
-data.anything.goes.wrong  // No type safety
+// ❌ Avoid: any bypasses property checks.
+function unsafeRead(data: any) {
+  return data.anything.goes.wrong
+}
 ```

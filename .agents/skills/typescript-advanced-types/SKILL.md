@@ -6,6 +6,7 @@ metadata:
     github-repo: https://github.com/wshobson/agents
     github-tree-sha: 7e9663cb1d15ca0aff369d35a31348b7e8cf5e95
     internal: true
+    local-patches: Correct inference and type-test examples; make endpoint and builder examples compile and enforce their stated constraints.
 name: typescript-advanced-types
 ---
 # TypeScript Advanced Types
@@ -38,7 +39,7 @@ function identity<T>(value: T): T {
 
 const num = identity<number>(42); // Type: number
 const str = identity<string>("hello"); // Type: string
-const auto = identity(true); // Type inferred: boolean
+const auto = identity(true); // Type inferred: true
 ```
 
 **Generic Constraints:**
@@ -70,6 +71,9 @@ const merged = merge({ name: "John" }, { age: 30 });
 // Type: { name: string } & { age: number }
 ```
 
+Use this signature for objects with distinct keys. For a shared key, the later
+object wins at runtime; an intersection doesn't describe that overwrite.
+
 ### 2. Conditional Types
 
 **Purpose:** Create types that depend on conditions, enabling sophisticated type logic.
@@ -86,13 +90,13 @@ type B = IsString<number>; // false
 **Extracting Return Types:**
 
 ```typescript
-type ReturnType<T> = T extends (...args: any[]) => infer R ? R : never;
+type ResultOf<T> = T extends (...args: any[]) => infer R ? R : never;
 
 function getUser() {
   return { id: 1, name: "John" };
 }
 
-type User = ReturnType<typeof getUser>;
+type User = ResultOf<typeof getUser>;
 // Type: { id: number; name: string; }
 ```
 
@@ -131,7 +135,7 @@ type T2 = TypeName<() => void>; // "function"
 **Basic Mapped Type:**
 
 ```typescript
-type Readonly<T> = {
+type ReadonlyFields<T> = {
   readonly [P in keyof T]: T[P];
 };
 
@@ -140,18 +144,18 @@ interface User {
   name: string;
 }
 
-type ReadonlyUser = Readonly<User>;
+type ReadonlyUser = ReadonlyFields<User>;
 // Type: { readonly id: number; readonly name: string; }
 ```
 
 **Optional Properties:**
 
 ```typescript
-type Partial<T> = {
+type OptionalFields<T> = {
   [P in keyof T]?: T[P];
 };
 
-type PartialUser = Partial<User>;
+type PartialUser = OptionalFields<{ id: number; name: string }>;
 // Type: { id?: number; name?: string; }
 ```
 
@@ -235,9 +239,16 @@ type ConfigPath = Path<Config>;
 
 ### 5. Utility Types
 
-**Built-in Utility Types:**
+This example applies the built-in utility types to one object type:
 
 ```typescript
+interface User {
+  id: number;
+  name: string;
+  email: string;
+  password: string;
+}
+
 // Partial<T> - Make all properties optional
 type PartialUser = Partial<User>;
 
@@ -283,26 +294,28 @@ Detailed sections (starting with `## Advanced Patterns`) live in `references/det
 9. **Use strict mode**: Enable all strict compiler options
 10. **Test your types**: Use type tests to verify type behavior
 
-## Type Testing
+## Test types
+
+To check that two types are assignable to each other, use this example in a
+TypeScript file and run your project's type check:
 
 ```typescript
-// Type assertion tests
-type AssertEqual<T, U> = [T] extends [U]
+type MutuallyAssignable<T, U> = [T] extends [U]
   ? [U] extends [T]
     ? true
     : false
   : false;
+type Assert<T extends true> = T;
 
-type Test1 = AssertEqual<string, string>; // true
-type Test2 = AssertEqual<string, number>; // false
-type Test3 = AssertEqual<string | number, string>; // false
-
-// Expect error helper
-type ExpectError<T extends never> = T;
-
-// Example usage
-type ShouldError = ExpectError<AssertEqual<string, number>>;
+type Same = Assert<MutuallyAssignable<string, string>>;
+// @ts-expect-error: string and number aren't assignable to each other.
+type Different = Assert<MutuallyAssignable<string, number>>;
+// @ts-expect-error: the union isn't assignable to string.
+type Wider = Assert<MutuallyAssignable<string | number, string>>;
 ```
+
+The compiler accepts the example and fails if an expected error disappears.
+This checks mutual assignability, not exact equality: `any` can pass the check.
 
 ## Common Pitfalls
 

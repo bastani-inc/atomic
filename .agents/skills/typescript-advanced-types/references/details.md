@@ -41,10 +41,17 @@ emitter.emit("user:created", { id: "1", name: "John" });
 // emitter.emit("user:created", { id: "1" });  // Error: missing 'name'
 ```
 
-### Pattern 2: Type-Safe API Client
+### Pattern 2: Typed API requests
+
+Type-check this example without running it. `request` declares a type signature,
+not a request implementation:
 
 ```typescript
-type HTTPMethod = "GET" | "POST" | "PUT" | "DELETE";
+interface User {
+  id: string;
+  name: string;
+  email: string;
+}
 
 type EndpointConfig = {
   "/users": {
@@ -58,78 +65,61 @@ type EndpointConfig = {
   };
 };
 
-type ExtractParams<T> = T extends { params: infer P } ? P : never;
-type ExtractBody<T> = T extends { body: infer B } ? B : never;
+type Options<T> = Pick<T, Extract<keyof T, "params" | "body">>;
 type ExtractResponse<T> = T extends { response: infer R } ? R : never;
 
-class APIClient<Config extends Record<string, Record<HTTPMethod, any>>> {
-  async request<Path extends keyof Config, Method extends keyof Config[Path]>(
-    path: Path,
-    method: Method,
-    ...[options]: ExtractParams<Config[Path][Method]> extends never
-      ? ExtractBody<Config[Path][Method]> extends never
-        ? []
-        : [{ body: ExtractBody<Config[Path][Method]> }]
-      : [
-          {
-            params: ExtractParams<Config[Path][Method]>;
-            body?: ExtractBody<Config[Path][Method]>;
-          },
-        ]
-  ): Promise<ExtractResponse<Config[Path][Method]>> {
-    // Implementation here
-    return {} as any;
-  }
-}
+declare function request<
+  Path extends keyof EndpointConfig,
+  Method extends keyof EndpointConfig[Path],
+>(
+  path: Path,
+  method: Method,
+  ...args: keyof Options<EndpointConfig[Path][Method]> extends never
+    ? []
+    : [Options<EndpointConfig[Path][Method]>]
+): Promise<ExtractResponse<EndpointConfig[Path][Method]>>;
 
-const api = new APIClient<EndpointConfig>();
-
-// Type-safe API calls
-const users = await api.request("/users", "GET");
-// Type: User[]
-
-const newUser = await api.request("/users", "POST", {
+const users: User[] = await request("/users", "GET");
+const newUser: User = await request("/users", "POST", {
   body: { name: "John", email: "john@example.com" },
 });
-// Type: User
-
-const user = await api.request("/users/:id", "GET", {
+const user: User = await request("/users/:id", "GET", {
   params: { id: "123" },
 });
-// Type: User
+await request("/users/:id", "PUT", { params: { id: "123" }, body: {} });
+
+// @ts-expect-error: PUT requires the body and the path parameters.
+await request("/users/:id", "PUT", { params: { id: "123" } });
+// @ts-expect-error: /users has no DELETE endpoint.
+await request("/users", "DELETE");
 ```
 
-### Pattern 3: Builder Pattern with Type Safety
+Each path accepts only the methods it declares. If an endpoint declares both
+`params` and `body`, the caller supplies both. The signature doesn't validate
+network responses.
+
+### Pattern 3: A builder that requires fields
+
+Track the fields set so far in the builder's second type parameter. To see the
+compile-time check, use this example in a TypeScript file:
 
 ```typescript
-type BuilderState<T> = {
-  [K in keyof T]: T[K] | undefined;
-};
-
 type RequiredKeys<T> = {
   [K in keyof T]-?: {} extends Pick<T, K> ? never : K;
 }[keyof T];
 
-type OptionalKeys<T> = {
-  [K in keyof T]-?: {} extends Pick<T, K> ? K : never;
-}[keyof T];
+class Builder<T extends object, Keys extends keyof T = never> {
+  private constructor(private readonly state: Partial<T>) {}
 
-type IsComplete<T, S> =
-  RequiredKeys<T> extends keyof S
-    ? S[RequiredKeys<T>] extends undefined
-      ? false
-      : true
-    : false;
-
-class Builder<T, S extends BuilderState<T> = {}> {
-  private state: S = {} as S;
-
-  set<K extends keyof T>(key: K, value: T[K]): Builder<T, S & Record<K, T[K]>> {
-    this.state[key] = value;
-    return this as any;
+  static start<T extends object>(): Builder<T> {
+    return new Builder<T>({});
   }
 
-  build(this: IsComplete<T, S> extends true ? this : never): T {
+  set<K extends keyof T>(key: K, value: Required<T>[K]): Builder<T, Keys | K> {
+    return new Builder<T, Keys | K>({ ...this.state, [key]: value });
+  }
+
+  build(this: RequiredKeys<T> extends Keys ? Builder<T, Keys> : never): T {
     return this.state as T;
   }
 }
@@ -141,7 +131,7 @@ interface User {
   age?: number;
 }
 
-const builder = new Builder<User>();
+const builder = Builder.start<User>();
 
 const user = builder
   .set("id", "1")
@@ -149,9 +139,8 @@ const user = builder
   .set("email", "john@example.com")
   .build(); // OK: all required fields set
 
-// const incomplete = builder
-//   .set("id", "1")
-//   .build();  // Error: missing required fields
+// @ts-expect-error: name and email haven't been set.
+builder.set("id", "1").build();
 ```
 
 ### Pattern 4: Deep Readonly/Partial
@@ -360,10 +349,10 @@ type PromiseType<T> = T extends Promise<infer U> ? U : never;
 type AsyncNum = PromiseType<Promise<number>>; // number
 
 // Extract function parameters
-type Parameters<T> = T extends (...args: infer P) => any ? P : never;
+type FunctionParameters<T> = T extends (...args: infer P) => any ? P : never;
 
 function foo(a: string, b: number) {}
-type FooParams = Parameters<typeof foo>; // [string, number]
+type FooParams = FunctionParameters<typeof foo>; // [string, number]
 ```
 
 ### 2. Type Guards
@@ -383,7 +372,7 @@ function isArrayOf<T>(
 const data: unknown = ["a", "b", "c"];
 
 if (isArrayOf(data, isString)) {
-  data.forEach((s) => s.toUpperCase()); // Type: string[]
+  data.forEach((s) => s.toUpperCase()); // `data` has type string[].
 }
 ```
 

@@ -273,7 +273,7 @@ export type AssertEqual<T, U> =
     : false
 
 /**
- * Ensure type is not never.
+ * Return true for never and false otherwise.
  */
 export type IsNever<T> = [T] extends [never] ? true : false
 

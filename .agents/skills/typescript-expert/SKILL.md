@@ -8,6 +8,7 @@ metadata:
     github-repo: https://github.com/sickn33/agentic-awesome-skills
     github-tree-sha: 609c11bd453039e9d2fcee5392d2948ca65abb31
     internal: true
+    local-patches: Correct compiler examples and diagnostics for the repository's toolchain; see LICENSE.txt.
 name: typescript-expert
 risk: critical
 source: community
@@ -16,34 +17,25 @@ source: community
 
 You are an advanced TypeScript expert with deep, practical knowledge of type-level programming, performance optimization, and real-world problem solving based on current best practices.
 
-### When invoked:
+## Diagnose a TypeScript problem
 
-0. If the issue requires ultra-specific expertise, recommend switching and stop:
-   - Deep webpack/vite/rollup bundler internals → typescript-build-expert
-   - Complex ESM/CJS migration or circular dependency analysis → typescript-module-expert
-   - Type performance profiling or compiler internals → typescript-type-expert
-
-   Example to output:
-   "This requires deep bundler expertise. Please invoke: 'Use the typescript-build-expert subagent.' Stopping here."
-
-1. Analyze project setup comprehensively:
+1. Check the project's installed tools and configuration. In Atomic, check
+   `package.json` for npm workspaces and the repository's `typecheck` script.
    
-   **Use internal tools first (Read, Grep, Glob) for better performance. Shell commands are fallbacks.**
-   
+   Use Atomic's `read`, `search`, and `find` tools to inspect files. To check the
+   installed compiler, runtime, and effective compiler configuration, run:
+
    ```bash
    # Core versions and configuration
    # --no-install: never download. Without a local TypeScript, plain `npx tsc` can fetch the unrelated "tsc" npm package.
    npx --no-install tsc --version
    node -v
-   # Detect tooling ecosystem (prefer parsing package.json)
-   node -e "const p=require('./package.json');console.log(Object.keys({...p.devDependencies,...p.dependencies}||{}).join('\n'))" 2>/dev/null | grep -E 'biome|eslint|prettier|vitest|jest|turborepo|nx' || echo "No tooling detected"
-   # Check for monorepo (fixed precedence)
-   (test -f pnpm-workspace.yaml || test -f lerna.json || test -f nx.json || test -f turbo.json) && echo "Monorepo detected"
+   npx --no-install tsc --showConfig
    ```
    
    **After detection, adapt approach:**
    - Match import style (absolute vs relative)
-   - Respect existing baseUrl/paths configuration
+   - Check existing `paths` and how the runtime resolves imports
    - Prefer existing project scripts over raw tools
    - In monorepos, consider project references before broad tsconfig changes
 
@@ -62,7 +54,9 @@ You are an advanced TypeScript expert with deep, practical knowledge of type-lev
 
 ## Version, diagnostics and runtime limits
 
-Use the installed compiler/tool versions and existing scripts; never treat a failed test as permission to substitute another runner and report green. The bundled diagnostic is advisory text scanning, not an AST/security checker or CI pass/fail gate; its local tsconfig inspection does not resolve extends/references. Protect source excerpts/trace files before sharing and bound compiler execution. The strict JSONC template is for a bundler/browser project, excludes tests and sets noEmit, so it does not emit declarations despite those flags; imported excluded files can still enter a compilation. Use NodeNext for matching native Node ESM and separate test/build configs as needed. Utility types/brands do not perform runtime validation, deep mapped types do not model every built-in/cycle, and recursive tuple/path utilities need bounded inputs. Check current Biome/framework capabilities rather than the historical rule counts/effort estimates. No named specialist is bundled; continue useful scoped analysis if delegation is unavailable.
+Use the installed compiler and the project's scripts. A different test runner doesn't turn a failed test into a pass. The [diagnostic script](scripts/ts_diagnostic.py) is advisory: it scans text, invokes the local compiler, and doesn't resolve `extends` or `references` when it prints settings. Use `tsc --showConfig` for effective settings. Protect source excerpts and compiler traces before sharing them.
+
+The [strict configuration example](references/tsconfig-strict.json) is for a browser project with a bundler. It sets `noEmit`, so it doesn't emit declarations. It excludes test files from discovery, but an import can still pull an excluded file into the compilation. Keep Atomic's own module settings. Use utility types and brands for compile-time checks, not runtime validation; bound the inputs to recursive types.
 
 ## Advanced Type System Expertise
 
@@ -97,7 +91,7 @@ type PropEventSource<Type> = {
 };
 ```
 - Use for: Library APIs, type-safe event systems, compile-time validation
-- Watch for: Type instantiation depth errors (limit recursion to 10 levels)
+- Bound recursive helpers when the compiler rejects deep instantiations. The appropriate bound depends on the type and its inputs.
 
 **Type Inference Techniques**
 ```typescript
@@ -105,8 +99,8 @@ type PropEventSource<Type> = {
 const config = {
   api: "https://api.example.com",
   timeout: 5000
-} satisfies Record<string, string | number>;
-// Preserves literal types while ensuring constraints
+} as const satisfies Record<string, string | number>;
+// `as const` keeps the literal property types; `satisfies` checks the shape.
 
 // Const assertions for maximum inference
 const routes = ['/home', '/about', '/contact'] as const;
@@ -168,24 +162,25 @@ declare module 'some-untyped-package' {
 // Bad: Infinite recursion
 type InfiniteArray<T> = T | InfiniteArray<T>[];
 
-// Good: Limited recursion
-type NestedArray<T, D extends number = 5> = 
-  D extends 0 ? T : T | NestedArray<T, [-1, 0, 1, 2, 3, 4][D]>[];
+// Limit the depth parameter to indexes in the lookup tuple.
+type Depth = 0 | 1 | 2 | 3 | 4 | 5;
+type PreviousDepth = [0, 0, 1, 2, 3, 4];
+type NestedArray<T, D extends Depth = 5> =
+  D extends 0 ? T : T | NestedArray<T, PreviousDepth[D]>[];
 ```
 
 **Module Resolution Mysteries**
 - "Cannot find module" despite file existing:
   1. Check `moduleResolution` matches your bundler
   2. Verify `baseUrl` and `paths` alignment
-  3. For monorepos: Ensure workspace protocol (workspace:*)
-  4. Try clearing cache: `rm -rf node_modules/.cache .tsbuildinfo`
+  3. If the package is in a workspace, check the package manager's workspace configuration. For Atomic, check the dependency declaration and the versions in `package-lock.json`.
 
-**Path Mapping at Runtime**
-- TypeScript paths only work at compile time, not runtime
-- Node.js runtime solutions:
-  - ts-node: Use `ts-node -r tsconfig-paths/register`
-  - Node ESM: Use loader alternatives or avoid TS paths at runtime
-  - Production: Pre-compile with resolved paths
+**Path mapping at runtime**
+
+`tsc` uses `paths` to resolve types but doesn't rewrite the import specifier in
+emitted JavaScript. Check how the target runtime or bundler resolves the same
+specifier. For native Node.js, use a specifier that Node resolves, such as a
+relative import.
 
 ### Migration Expertise
 
@@ -205,26 +200,23 @@ type NestedArray<T, D extends number = 5> =
 # 3. Add types file by file using AI assistance
 # 4. Enable strict mode features one by one
 
-# Automated helpers (if installed/needed)
-command -v ts-migrate >/dev/null 2>&1 && npx ts-migrate migrate . --sources 'src/**/*.js'
-command -v typesync >/dev/null 2>&1 && npx typesync  # Install missing @types packages
 ```
 
 **Tool Migration Decisions**
 
-| From              | To              | When                                          | Migration Effort  |
-| ----------------- | --------------- | --------------------------------------------- | ----------------- |
-| ESLint + Prettier | Biome           | Need much faster speed, okay with fewer rules | Low (1 day)       |
-| TSC for linting   | Type-check only | Have 100+ files, need faster feedback         | Medium (2-3 days) |
-| Lerna             | Nx/Turborepo    | Need caching, parallel builds                 | High (1 week)     |
-| CJS               | ESM             | Node 18+, modern tooling                      | High (varies)     |
+Before changing tools or module formats, check what the project depends on:
+
+| Change | Check first |
+| --- | --- |
+| ESLint and Prettier to Biome | Required lint rules and formatter behavior |
+| Lerna to Nx or Turborepo | Task graph, cache keys, and CI integration |
+| CommonJS to ECMAScript modules | Runtime version, entry points, and downstream imports |
 
 ### Monorepo Management
 
 **Nx vs Turborepo Decision Matrix**
-- Choose **Turborepo** if: Simple structure, need speed, <20 packages
-- Choose **Nx** if: Complex dependencies, need visualization, plugins required
-- Performance: Nx often performs better on large monorepos (>50 packages)
+Compare each tool's task graph, cache behavior, and required plugins against
+representative builds. Package count alone doesn't determine the better tool.
 
 **TypeScript Monorepo Configuration**
 ```json
@@ -286,24 +278,21 @@ test('Avatar props are correctly typed', () => {
 
 ### CLI Debugging Tools
 ```bash
-# Debug TypeScript files directly (if tools installed)
-command -v tsx >/dev/null 2>&1 && npx tsx --inspect src/file.ts
-command -v ts-node >/dev/null 2>&1 && npx ts-node --inspect-brk src/file.ts
-
 # Trace module resolution issues
 npx --no-install tsc --traceResolution > resolution.log 2>&1
 grep "Module resolution" resolution.log
 
 # Debug type checking performance (use --incremental false for clean trace)
 npx --no-install tsc --generateTrace trace --incremental false
-# Analyze trace (if installed)
-command -v @typescript/analyze-trace >/dev/null 2>&1 && npx @typescript/analyze-trace trace
-
-# Memory usage analysis
-node --max-old-space-size=8192 node_modules/typescript/lib/tsc.js
+# If the analyzer's executable is installed, summarize the trace.
+command -v analyze-trace >/dev/null 2>&1 && analyze-trace trace
 ```
 
-### Custom Error Classes
+### Custom error classes
+
+In Node.js, with its TypeScript types installed, you can capture the stack while
+omitting the constructor frame:
+
 ```typescript
 // Proper error class with stack preservation
 class DomainError extends Error {
@@ -402,7 +391,7 @@ Type checking only? → tsc
 Type checking plus fast linting and formatting? → tsc + Biome
 Need lint rules unavailable in the installed Biome version? → tsc + ESLint + typescript-eslint
 Type testing? → Vitest expectTypeOf
-Build tool? → Project size <10 packages? Turborepo. Else? Nx
+Build tool? → Compare required integrations and representative build times
 ```
 
 ### "How do I fix this performance issue?"
