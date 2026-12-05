@@ -2,11 +2,18 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `ExtensionAPI` has a new required method, `callMcpTool()`, so TypeScript code that implements `ExtensionAPI` itself, such as a test double, must add it ([#7066](https://github.com/bastani-inc/atomic/pull/7066))
+- `atomic.getMcpServerContributions()` returns copies of the contributions, so changing them no longer changes the session's MCP servers ([#7066](https://github.com/bastani-inc/atomic/pull/7066))
+
 ### Added
 
 - Added `atomic blockdiff create|apply|view|probe` CLI commands for creating, applying, inspecting, and probing block-level `.bdiff` file diffs (derived from [CognitionAI/blockdiff](https://github.com/CognitionAI/blockdiff) at commit `8d10a60bfb31a9dd773843395e9ab3d7bb6dff9c`). Uses probe-verified metadata-only CoW extent diffing on Linux XFS (`reflink=1`) and btrfs and portable 4 KiB content diffing on macOS, Windows, and other Linux filesystems, with strict input validation, `--no-base` compact interop, `--verify` read-back hashing, and atomic temp-file writes.
 - Exported `isSearchToolResult`, `createTodoToolDefinition`, and `TodoToolDetails` from `@bastani/atomic` alongside the other built-in tool result guards, tool definition factories, and detail types ([#7040](https://github.com/bastani-inc/atomic/pull/7040))
-- Added `atomic.callMcpTool(server, tool, args, { signal })`, so an extension can call a tool of an MCP server it registers or its package declares through the session's own connection, with that server's headers or OAuth sign-in. Calls to any other server are refused with the `McpServerNotCallable` code ([#7066](https://github.com/bastani-inc/atomic/pull/7066))
+- Added `atomic.callMcpTool(server, tool, args, { signal })`, so an extension can call a tool of an MCP server it registers or its package declares through the session's own connection, with that server's headers or OAuth sign-in. Calls to any other server are refused with the `McpServerNotCallable` code, and calls to a server from `mcp.json` with `McpServerNotGranted` ([#7066](https://github.com/bastani-inc/atomic/pull/7066))
+- Added `extensionAccess` to the global `mcp.json`, which lets a named extension package call named servers you configured there with `atomic.callMcpTool()`; none by default, and shown in `atomic mcp list` and `/mcp` ([#7066](https://github.com/bastani-inc/atomic/pull/7066))
+- A streamable HTTP MCP server's tool result marked `isError` keeps only its text blocks and structured content, with the request's credentials removed, as its JSON-RPC errors already were ([#7066](https://github.com/bastani-inc/atomic/pull/7066))
 
 ## [0.10.31] - 2026-12-05
 

@@ -128,7 +128,22 @@ The following optional fields apply to both stdio and streamable HTTP servers:
 
 Installed [packages](/packages/authoring#mcp-servers) and [extensions](/extensions/api-reference#atomic-registermcpserver-name-config) can contribute MCP servers using the same configuration shape. File-configured servers take precedence over package or extension contributions with the same normalized name. Project packages load only after you grant project trust.
 
-An extension can call a tool of a server it registered, or that its package declares, with [`atomic.callMcpTool()`](/extensions/api-reference#atomic-callmcptool-server-tool-args-options). The call goes through the session's connection, with the server's own headers or OAuth sign-in.
+An extension can call a tool of a server it registered, or that its package declares, with [`atomic.callMcpTool()`](/extensions/api-reference#atomic-callmcptool-server-tool-args-options). The call goes through the session's connection, with the server's own headers or OAuth sign-in. A server you configured in `mcp.json` is never called this way unless you grant access, even when it takes the place of a package's server of the same name.
+
+### Let an extension call a server you configured
+
+By default, no extension can call a server defined in `mcp.json`, because the entry holds your own configuration and credentials. To let one extension package call specific servers, add `extensionAccess` to the global `~/.atomic/agent/mcp.json`. It maps each package's `package.json` `name` to the servers that package may call:
+
+```json
+{
+  "extensionAccess": { "@example/docs-tools": ["docs"] },
+  "mcpServers": {
+    "docs": { "url": "https://docs.example.com/mcp" }
+  }
+}
+```
+
+Project `.atomic/mcp.json` files can't set `extensionAccess`, so a repository can't grant access to your servers. The model's use of the servers doesn't change. `atomic mcp list` and the server's page in `/mcp` show the packages each server is granted to.
 
 `/mcp` shows each server's source. Enabled-state and exposure changes to file-configured servers save back to `mcp.json` while preserving formatting and unrelated settings (setting a full entry back to the defaults `enabled: true` or `exposure: "codemode"` omits those default keys on disk, while project overrides keep explicit keys). In a trusted project, **Enable in this project** and **Disable in this project** create or update a project override for a user-level server, and `atomic mcp list` displays the override. Changes to extension-contributed servers apply to the current session only.
 

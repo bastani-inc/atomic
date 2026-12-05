@@ -10,6 +10,8 @@ export interface PathMetadata {
 	origin: "package" | "top-level";
 	baseDir?: string;
 	packageRoot?: string;
+	/** The `name` in the package's `package.json`, read when its resources are collected. */
+	packageName?: string;
 	configurationOrigin?: ResourceConfigurationOrigin;
 	/** True for project-local resources borrowed from an explicit temporary extension source. */
 	borrowedProjectLocal?: true;

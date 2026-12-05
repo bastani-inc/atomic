@@ -37,12 +37,23 @@ async function readPiManifest(packageRoot: string): Promise<ReturnType<typeof ge
 	}
 }
 
+async function readPackageName(packageRoot: string): Promise<string | undefined> {
+	try {
+		const parsed: unknown = JSON.parse(stripBom(await readFile(resolve(packageRoot, "package.json"), "utf-8")));
+		const name = typeof parsed === "object" && parsed !== null ? (parsed as { name?: unknown }).name : undefined;
+		return typeof name === "string" && name.trim() ? name : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 export async function collectPackageResources(
 	packageRoot: string,
 	accumulator: ResourceAccumulator,
 	filter: PackageFilter | undefined,
 	metadata: PathMetadata,
 ): Promise<boolean> {
+	metadata.packageName ??= await readPackageName(packageRoot);
 	await collectPackageMcpServers(packageRoot, accumulator.mcpServers, filter, metadata);
 	if (filter) {
 		for (const kind of FILE_KINDS) {

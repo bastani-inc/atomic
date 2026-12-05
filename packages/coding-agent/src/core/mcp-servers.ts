@@ -45,11 +45,18 @@ export interface McpToolCallOptions {
 export interface McpToolCaller {
 	readonly path: string;
 }
-/** Where the session's server of a name comes from: a package or extension contribution, or an `mcp.json` entry. */
-export type McpToolCallTarget = "contribution" | "file";
+/**
+ * The server the session is about to call for a name: a package or extension contribution, by its exact name, or an
+ * `mcp.json` entry, with its configuration.
+ */
+export type McpToolCallTarget =
+	| { kind: "contribution"; name: string }
+	/** `grantedTo`: the package names the global `mcp.json`'s `extensionAccess` lets call this entry. */
+	| { kind: "file"; name: string; grantedTo: readonly string[] };
 /** The `code` of each error `callMcpTool()` itself raises; errors from the server or the network carry none. */
 export type McpToolCallErrorCode =
 	| "McpServerNotCallable"
+	| "McpServerNotGranted"
 	| "McpNotStarted"
 	| "McpServerNotConfigured"
 	| "McpServerDisabled"
@@ -61,7 +68,7 @@ export function mcpToolCallError(code: McpToolCallErrorCode, message: string): E
 }
 /**
  * Calls a tool through the session's connection to an MCP server; the built-in MCP integration provides it. It calls
- * `permit` with where the server it is about to call comes from, right before the call; `permit` throws a refusal.
+ * `permit` with the server it is about to call, right before the call; `permit` throws a refusal.
  */
 export type McpToolCallHandler = (
 	server: string,

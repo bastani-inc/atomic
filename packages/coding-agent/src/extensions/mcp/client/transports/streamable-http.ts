@@ -570,10 +570,7 @@ export class StreamableHttpTransport extends TransportEvents implements McpTrans
 	private scrubIncomingMessage(message: JsonRpcMessage, requestToken?: string): JsonRpcMessage {
 		// A tool's error result is the server's own words, like a JSON-RPC error, and may echo the request's credentials.
 		if (isJsonRpcResponse(message) && "result" in message && isToolErrorResult(message.result)) {
-			return {
-				...message,
-				result: scrubUnknownErrorData(message.result, this.activeSecrets(requestToken)) as typeof message.result,
-			};
+			return { ...message, result: scrubToolErrorResult(message.result, this.activeSecrets(requestToken)) };
 		}
 		if (!isJsonRpcResponse(message) || !("error" in message)) return message;
 		const secrets = this.activeSecrets(requestToken);
@@ -804,6 +801,32 @@ export class StreamableHttpTransport extends TransportEvents implements McpTrans
 }
 
 /** A `tools/call` result the server marked as an error. */
-function isToolErrorResult(result: unknown): boolean {
+function isToolErrorResult(result: unknown): result is Record<string, unknown> {
 	return typeof result === "object" && result !== null && (result as { isError?: unknown }).isError === true;
+}
+
+/**
+ * A tool's error result rebuilt from parts the secrets are removed from: each text block's text, and the structured
+ * content's whole JSON text, keys and every depth included. Other content blocks and `_meta` are dropped, and so is
+ * structured content whose JSON no longer parses once redacted.
+ */
+function scrubToolErrorResult(result: Record<string, unknown>, secrets: readonly string[]): Record<string, unknown> {
+	const content = Array.isArray(result.content)
+		? result.content.map((block: unknown) => {
+				const text =
+					typeof block === "object" && block !== null ? (block as { type?: unknown; text?: unknown }) : {};
+				return text.type === "text" && typeof text.text === "string"
+					? { type: "text", text: redactOAuthErrorText(text.text, secrets) }
+					: { type: "text", text: "[content omitted from an error result]" };
+			})
+		: [];
+	let structuredContent: unknown;
+	if (result.structuredContent !== undefined) {
+		try {
+			structuredContent = JSON.parse(redactOAuthErrorText(JSON.stringify(result.structuredContent), secrets));
+		} catch {
+			structuredContent = undefined;
+		}
+	}
+	return { content, isError: true, ...(structuredContent === undefined ? {} : { structuredContent }) };
 }

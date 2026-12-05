@@ -5,7 +5,6 @@ import {
 	type McpToolCallOptions,
 	type McpToolCallResult,
 	type McpToolCallTarget,
-	mcpNamespace,
 	mcpToolCallError,
 } from "../mcp-servers.ts";
 import type { PackageMcpServerSource } from "./loader-resources.ts";
@@ -34,8 +33,8 @@ export class McpServerRegistry {
 	}
 
 	/**
-	 * Calls `tool` of `server` for `caller`, an extension that may reach only its own servers (see `permits`). The
-	 * refusal comes before anything is sent; the handler asks again for the server it is about to call.
+	 * Calls `tool` of `server` for `caller` (see `refusal`). A name another extension or package holds is refused before
+	 * anything is sent; the handler asks again for the exact server it is about to call.
 	 */
 	callTool(
 		server: string,
@@ -44,11 +43,8 @@ export class McpServerRegistry {
 		options: McpToolCallOptions,
 		caller: McpToolCaller,
 	): Promise<McpToolCallResult> {
-		const permit = (target: McpToolCallTarget) => {
-			if (!this.permits(server, caller, target)) throw this.notCallable(server, caller);
-		};
-		if (!this.permits(server, caller, "contribution") && !this.permits(server, caller, "file"))
-			return Promise.reject(this.notCallable(server, caller));
+		const contribution = this.list().find((candidate) => candidate.name === server);
+		if (contribution && !this.owns(contribution, caller)) return Promise.reject(this.notCallable(server, caller));
 		if (!this.toolCalls)
 			return Promise.reject(
 				mcpToolCallError(
@@ -56,32 +52,56 @@ export class McpServerRegistry {
 					`MCP server "${server}" is not connected: MCP has not started in this session.`,
 				),
 			);
+		const permit = (target: McpToolCallTarget) => {
+			const refused = this.refusal(server, caller, target, this.packageNameOf(caller.path));
+			if (refused) throw refused;
+		};
 		return this.toolCalls(server, tool, args, options, permit);
 	}
 
 	/**
-	 * Whether `caller` may call `server` where the session's server of that name is `target`:
-	 * - `contribution`: the namespace's contribution, the first one whose name equals `server` once `-` is `_`, as the
-	 *   session connects them, is `server` itself, and the caller registered it or its package declares it;
-	 * - `file`: an `mcp.json` entry took the namespace's place, and the first package to declare a server in that
-	 *   namespace is the caller's, under the name `server`. A runtime registration never reaches a file entry.
+	 * Why `caller` may not call `server` when the session's server of that name is `target`, or undefined when it may:
+	 * - a contribution: only the one named exactly `server`, which the caller registered or its package declares;
+	 * - an `mcp.json` entry: it holds the user's own configuration and credentials, so only a package the global
+	 *   `mcp.json`'s `extensionAccess` names for that entry may call it, whatever the package itself declares.
 	 * Ownership rests on what the loader recorded, never on objects an extension can change.
 	 */
-	permits(server: string, caller: McpToolCaller, target: McpToolCallTarget): boolean {
-		const namespace = mcpNamespace(server);
-		const inNamespace = (contribution: McpServerContribution) => mcpNamespace(contribution.name) === namespace;
-		const callerPackage = this.packageRootOf(caller.path);
-		const samePackage = (contribution: McpServerContribution) =>
-			contribution.origin === "package" &&
-			callerPackage !== undefined &&
-			contribution.sourceInfo.packageRoot === callerPackage;
-		if (target === "file") {
-			const declared = this.packageContributions().find(inNamespace);
-			return declared !== undefined && declared.name === server && samePackage(declared);
+	refusal(
+		server: string,
+		caller: McpToolCaller,
+		target: McpToolCallTarget,
+		pkg: string | undefined,
+	): Error | undefined {
+		if (target.kind === "file") {
+			if (pkg !== undefined && target.grantedTo.includes(pkg)) return undefined;
+			const grant =
+				pkg === undefined
+					? "Only an extension from a package can be given access to it."
+					: `To let package "${pkg}" call it, add "extensionAccess": { "${pkg}": ["${target.name}"] } to your global mcp.json.`;
+			return mcpToolCallError(
+				"McpServerNotGranted",
+				`MCP server "${server}" comes from mcp.json, so extension "${caller.path}" can't call it. ${grant}`,
+			);
 		}
-		const current = this.list().find(inNamespace);
-		if (!current || current.name !== server) return false;
-		return current.origin === "extension" ? this.registrants.get(current) === caller.path : samePackage(current);
+		const contribution = this.list().find((candidate) => candidate.name === server);
+		return target.name === server && contribution && this.owns(contribution, caller)
+			? undefined
+			: this.notCallable(server, caller);
+	}
+
+	private owns(contribution: McpServerContribution, caller: McpToolCaller): boolean {
+		if (contribution.origin === "extension") return this.registrants.get(contribution) === caller.path;
+		const callerPackage = this.packageRootOf(caller.path);
+		return callerPackage !== undefined && contribution.sourceInfo.packageRoot === callerPackage;
+	}
+
+	/** The `name` in the `package.json` of the package an extension came from. */
+	private packageNameOf(extensionPath: string): string | undefined {
+		for (const source of this.packageSources) {
+			const name = source.packageNameOf?.(extensionPath);
+			if (name !== undefined) return name;
+		}
+		return undefined;
 	}
 
 	/** The package an extension came from, from the loaders' own records, never from anything an extension holds. */
@@ -107,7 +127,7 @@ export class McpServerRegistry {
 
 	/**
 	 * Returns the registration it replaced so a rolled-back extension load can restore it. `registrant` is the path of
-	 * the registering extension, which the loader passes, so `permits` can tell whose registration it is.
+	 * the registering extension, which the loader passes, so `refusal` can tell whose registration it is.
 	 */
 	register(contribution: McpServerContribution, registrant?: string): McpServerContribution | undefined {
 		const clash = this.list().find(

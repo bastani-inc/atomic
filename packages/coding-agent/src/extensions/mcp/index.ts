@@ -554,7 +554,8 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 				namespaceOwners.set(namespace, { name, origin: contribution.origin });
 				registered.push({
 					entry: { name, config, source, scope: "extension" },
-					registeredConfig: JSON.stringify(config),
+					// Who contributed it counts too: the same configuration from another source is a new server.
+					registeredConfig: JSON.stringify([config, sourceInfo.path, contribution.origin]),
 				});
 			}
 			return { servers: registered, overridden: overriddenNames };
@@ -1445,6 +1446,9 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 				describeTransport(entry),
 				`${entry.scope ?? "config"}: ${entry.source}`,
 				...(entry.override ? [`project override: ${entry.override}`] : []),
+				...(entry.scope !== "extension" && grantedPackages(entry.name).length > 0
+					? [`Extension access: ${grantedPackages(entry.name).join(", ")}`]
+					: []),
 				`State: ${describeState(server, false)}`,
 			];
 			const error = [server.message, connection?.state === "connected" ? undefined : connection?.error]
@@ -1721,7 +1725,11 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			// to exactly the server checked, with no wait in between.
 			const current = named();
 			if (!current || !isEnabled(current)) throw disabled();
-			permit(current.entry.scope === "extension" ? "contribution" : "file");
+			permit(
+				current.entry.scope === "extension"
+					? { kind: "contribution", name: current.entry.name }
+					: { kind: "file", name: current.entry.name, grantedTo: grantedPackages(current.entry.name) },
+			);
 			const connection = current.connection;
 			if (!connection) throw mcpToolCallError("McpServerStarting", `MCP server "${name}" is still starting.`);
 			try {
@@ -1743,6 +1751,10 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			}
 		};
 		let stopServingToolCalls: (() => void) | undefined;
+		/** The global mcp.json's `extensionAccess`: which packages may call each file-configured server. */
+		let extensionAccess: Record<string, string[]> = {};
+		const grantedPackages = (server: string) =>
+			Object.entries(extensionAccess).flatMap(([pkg, servers]) => (servers.includes(server) ? [pkg] : []));
 
 		atomic.on("session_start", async (_event, ctx) => {
 			stopServingToolCalls?.();
@@ -1759,6 +1771,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			configErrors = loaded.errors;
 			projectConfig = loaded.projectConfig;
 			autoEnableCodemode = (ctx.subagentPolicy ? false : loaded.autoEnableCodemode) ?? true;
+			extensionAccess = loaded.extensionAccess ?? {};
 			warnedUnreachable = false;
 			waitedForStartup = false;
 			sessionCwd = ctx.cwd;
