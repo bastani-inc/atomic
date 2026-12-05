@@ -60,6 +60,9 @@ const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
 const EXT4_SUPER_MAGIC: i64 = 0xEF53;
 const TMPFS_MAGIC: i64 = 0x0102_1994;
 const OVERLAYFS_SUPER_MAGIC: i64 = 0x794C_7630;
+const SMB2_MAGIC_NUMBER: i64 = 0xFE53_4D42;
+const CIFS_MAGIC_NUMBER: i64 = 0xFF53_4D42;
+const NFS_SUPER_MAGIC: i64 = 0x6969;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -150,6 +153,9 @@ fn fs_info_from_statfs(buf: &libc::statfs) -> FsInfo {
 		EXT4_SUPER_MAGIC => "ext4",
 		TMPFS_MAGIC => "tmpfs",
 		OVERLAYFS_SUPER_MAGIC => "overlayfs",
+		SMB2_MAGIC_NUMBER => "smb2",
+		CIFS_MAGIC_NUMBER => "cifs",
+		NFS_SUPER_MAGIC => "nfs",
 		_ => "other",
 	};
 	// `statfs.f_bsize` is `i64` on glibc and `u64` on musl.
@@ -336,6 +342,33 @@ fn raw_to_extents(raw: &[RawFiemapExtent]) -> Vec<Extent> {
 			shared: (e.fe_flags & FIEMAP_EXTENT_SHARED) != 0,
 		})
 		.collect()
+}
+
+fn share_extent_at_same_offset(target: &[Extent], base: &[Extent], limit: u64) -> bool {
+	let mut ti = 0;
+	let mut bi = 0;
+	while let (Some(t), Some(b)) = (target.get(ti), base.get(bi)) {
+		let start = t.logical_offset.max(b.logical_offset);
+		if start >= limit {
+			break;
+		}
+		let target_end = t.logical_offset.saturating_add(t.length);
+		let base_end = b.logical_offset.saturating_add(b.length);
+		if t.shared
+			&& b.shared
+			&& start < target_end.min(base_end)
+			&& t.physical_offset.checked_add(start - t.logical_offset).is_some_and(|phys| {
+				Some(phys) == b.physical_offset.checked_add(start - b.logical_offset)
+			}) {
+			return true;
+		}
+		if target_end <= base_end {
+			ti += 1;
+		} else {
+			bi += 1;
+		}
+	}
+	false
 }
 
 fn ficlone(src: &File, dst: &File) -> io::Result<()> {
@@ -745,13 +778,22 @@ fn create_diff_metadata_from_file_with_cache(
 	}
 
 	let target_fs = statfs_fd(target.as_raw_fd(), target_path)?;
+	let check_metadata = |facts: &ProbeFacts| {
+		select_engine(TargetOs::Linux, target_fs.fs_type, facts, EngineRequest::MetadataOnly).map_err(
+			|err| {
+				if require_shared_with_base {
+					err
+				} else {
+					BlockdiffError::unsupported(format!(
+						"filesystem '{}': metadata-only requires Linux XFS (reflink=1) or btrfs; use --engine auto",
+						target_fs.fs_type
+					))
+				}
+			},
+		)
+	};
 	if !is_safe_cow_fs(target_fs.magic) {
-		let _ = select_engine(
-			TargetOs::Linux,
-			target_fs.fs_type,
-			&ProbeFacts::default(),
-			EngineRequest::MetadataOnly,
-		)?;
+		check_metadata(&ProbeFacts::default())?;
 	}
 	let dir = crate::atomic_file::parent_dir_of(target_path);
 	let mut outcome = if is_fd_only {
@@ -788,7 +830,7 @@ fn create_diff_metadata_from_file_with_cache(
 			)));
 		},
 	};
-	let _ = select_engine(TargetOs::Linux, target_fs.fs_type, &facts, EngineRequest::MetadataOnly)?;
+	check_metadata(&facts)?;
 	check_not_xfs_realtime(target, target_path, target_fs.magic)?;
 
 	let target_raw = read_raw_fiemap(target, target_path)?;
@@ -823,7 +865,8 @@ fn create_diff_metadata_from_file_with_cache(
 		let base_raw = read_raw_fiemap(&base, bp)?;
 		check_unsafe_fiemap_flags(&base_raw, b_size)?;
 		let b_exts = raw_to_extents(&base_raw);
-		let any_shared = target_extents.iter().any(|e| e.shared) && b_exts.iter().any(|e| e.shared);
+		let any_shared =
+			share_extent_at_same_offset(&target_extents, &b_exts, target_size.min(b_size));
 		let both_all_zero = target_extents.is_empty() && b_exts.is_empty();
 		if require_shared_with_base && !any_shared && !both_all_zero && target_size > 0 && b_size > 0
 		{

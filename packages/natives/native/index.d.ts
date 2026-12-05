@@ -386,8 +386,6 @@ export interface BlockdiffCreateResult {
   sharedExtentsFound: boolean
   /** Present when `engine: "auto"` fell back from a faster engine, explaining why. */
   fallbackReason?: string
-  /** Alias of `fallback_reason` naming why a slower engine was used instead of the platform's fastest tier. */
-  engineReason?: string
   /** Lowercase hex SHA-256 of the written `.bdiff` when `verify` was true. */
   bdiffSha256?: string
 }
@@ -468,7 +466,7 @@ export type Cleanup =
   | { kind: 'quarantined'; resources: Array<ResourceFailure> }
   | { kind: 'failed'; resources: Array<ResourceFailure> }
 
-/** Closes an OS file descriptor (Unix) or `HANDLE` (Windows) obtained from a mount helper. */
+/** Closes a live descriptor issued by `mountHelperRequest`. Other numbers are ignored. */
 export declare function closeNativeFd(fd: number): void
 
 export interface CommandIntent {
@@ -904,7 +902,10 @@ export interface MountHelperRequestOptions {
   socketPath: string
   /** Single-line JSON request payload (at most 4096 UTF-8 bytes). */
   requestJson: string
-  /** Read/write timeout in milliseconds (default: 60000). */
+  /**
+   * Timeout in milliseconds (default: 60000). On Windows it covers connect, write, and read;
+   * on Unix it applies to individual reads and writes.
+   */
   timeoutMs?: number
 }
 
@@ -912,7 +913,7 @@ export interface MountHelperRequestOptions {
 export interface MountHelperResponse {
   /** Single-line JSON response returned by the privileged mount helper. */
   responseJson: string
-  /** Optional read-only file descriptor received via Unix `SCM_RIGHTS` ancillary data. */
+  /** Optional read-only file descriptor received via Unix `SCM_RIGHTS`. Release it only with `closeNativeFd`. */
   fd?: number
 }
 
