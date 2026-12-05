@@ -40,6 +40,7 @@ import { CONFIG_DIR_NAME } from "../../config.js";
 import {
 	type McpExposure,
 	type McpServerConfig,
+	type McpServerContribution,
 	mcpNamespace,
 	validateMcpServerConfig,
 } from "../../core/mcp-servers.ts";
@@ -212,6 +213,60 @@ function finalizeLoadedMcpConfig(state: McpConfigState, projectConfig: string | 
 		errors: state.errors,
 		...(projectConfig ? { projectConfig } : {}),
 	};
+}
+
+/**
+ * The servers packages declare and extensions register that join the `mcp.json` servers, in order, each with the
+ * contribution it came from, as a session and `pi mcp` see them:
+ * - a server whose name or configuration `mcp.json` would refuse is left out with that error, and the others keep
+ *   their configuration as `mcp.json`'s are read;
+ * - a package's server may not use a provider's credential (`auth.provider`), so it is left out with an error;
+ * - an `mcp.json` server whose name has the same MCP namespace takes the place of a contributed one;
+ * - the first contribution of a namespace keeps it, so a later `a-b` after `a_b` is left out.
+ */
+export function contributedMcpServerEntries(
+	contributions: readonly McpServerContribution[],
+	configured: readonly McpServerEntry[],
+): {
+	servers: { entry: McpServerEntry; contribution: McpServerContribution }[];
+	overridden: string[];
+	errors: string[];
+} {
+	const servers: { entry: McpServerEntry; contribution: McpServerContribution }[] = [];
+	const overridden: string[] = [];
+	const errors: string[] = [];
+	const namespaceOwners = new Map<string, { name: string; origin: string }>();
+	for (const contribution of contributions) {
+		const { name, sourceInfo } = contribution;
+		const source = sourceInfo.path;
+		const config = validateMcpServerConfig(name, contribution.config);
+		if (typeof config === "string") {
+			errors.push(`${source}: ${config}`);
+			continue;
+		}
+		const hasProviderAuth =
+			"url" in config && typeof config.auth === "object" && config.auth !== null && "provider" in config.auth;
+		if (hasProviderAuth && (contribution.origin === "package" || sourceInfo.origin === "package")) {
+			errors.push(`${source}: server "${name}": auth.provider is only allowed for explicit extension registrations`);
+			continue;
+		}
+		const file = configured.find((entry) => mcpNamespace(entry.name) === mcpNamespace(name));
+		if (file) {
+			overridden.push(`"${name}" registered by ${source} is overridden by "${file.name}" in ${file.source}`);
+			continue;
+		}
+		const namespace = mcpNamespace(name);
+		const owner = namespaceOwners.get(namespace);
+		if (owner) {
+			overridden.push(
+				`"${name}" from ${contribution.origin} is ignored because its MCP namespace conflicts with "${owner.name}" from ${owner.origin}`,
+			);
+			continue;
+		}
+		namespaceOwners.set(namespace, { name, origin: contribution.origin });
+		servers.push({ entry: { name, config, source, scope: "extension" }, contribution });
+	}
+	return { servers, overridden, errors };
 }
 
 /**

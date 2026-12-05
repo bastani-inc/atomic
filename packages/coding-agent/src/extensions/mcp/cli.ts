@@ -10,8 +10,12 @@ import { join } from "node:path";
 import { createTimeoutSignal } from "@bastani/atomic-timers";
 import chalk from "chalk";
 import { APP_NAME, CONFIG_DIR_NAME } from "../../config.js";
-import { validateMcpServerConfig } from "../../core/mcp-servers.ts";
+import { getBuiltinPackagePaths } from "../../core/builtin-packages.ts";
+import { type McpServerContribution, validateMcpServerConfig } from "../../core/mcp-servers.ts";
 import { ModelRuntime } from "../../core/model-runtime.js";
+import { DefaultPackageManager } from "../../core/package-manager.ts";
+import { collectMcpServerContributions } from "../../core/package-manager-mcp-servers.ts";
+import { SettingsManager } from "../../core/settings-manager.ts";
 import { ProjectTrustStore } from "../../core/trust-manager.ts";
 import { openBrowser } from "../../utils/open-browser.ts";
 import { questionTerminal } from "../../utils/terminal-question.js";
@@ -24,6 +28,7 @@ import {
 } from "./client/oauth/redact.js";
 import {
 	addMcpServerConfigAsync,
+	contributedMcpServerEntries,
 	getMcpToolExposure,
 	type LoadedMcpConfig,
 	loadMcpConfigAsync,
@@ -48,7 +53,8 @@ const HELP = `${chalk.bold("Usage:")}
   ${APP_NAME} mcp logout <server> [-l]
 
 Configure and check MCP servers and sign in to OAuth servers without starting a session.
-Reads ~/${CONFIG_DIR_NAME}/agent/mcp.json and, in trusted projects, ${CONFIG_DIR_NAME}/mcp.json.
+Reads ~/${CONFIG_DIR_NAME}/agent/mcp.json and, in trusted projects, ${CONFIG_DIR_NAME}/mcp.json, and the servers
+installed packages declare, which list, login, and logout show and use but add and remove don't change.
 
 Commands:
   add <server>            Add or replace a server in mcp.json
@@ -74,7 +80,10 @@ Options for add:
                           Fixed OAuth callback port
   --oauth-client-name <name>
                           Client name sent when registering with the OAuth server
+  --oauth-scope <scopes>  OAuth scopes to request at sign-in, separated by spaces
   --exposure <mode>       codemode (default), deferred, direct, or hidden
+  --tool-exposure <TOOL=MODE>
+                          Exposure of one tool, or of the tools a name with * matches (repeatable)
   --description <text>    What the server offers, shown in the system prompt
 
 Other options:
@@ -101,8 +110,12 @@ export interface McpCommandOptions {
 
 interface ServerReport {
 	name: string;
+	/** `global` or `project` for an `mcp.json` server, `package` for one a package declares. */
 	scope: string;
+	/** The `mcp.json` file, or the manifest of the package, that defines the server. */
 	source: string;
+	/** For a package's server: the package's entry in `packages` of the settings. */
+	package?: string;
 	/** Project `mcp.json` that overrides `enabled`, `exposure`, or `toolExposure` of this global server. */
 	override?: string;
 	enabled: boolean;
@@ -186,6 +199,60 @@ function createProviderTokenReader(
 	};
 }
 
+/** For each server a package declares, by the server's name: the package's entry in `packages`, and its settings. */
+type PackageOfServer = Map<string, { source: string; scope: string }>;
+
+/**
+ * The MCP servers installed packages declare, read as a session reads them, but without installing a missing package
+ * or running a package's code. Project packages count only in a trusted project.
+ */
+async function loadPackageMcpServers(
+	options: McpCommandOptions,
+	projectTrusted: boolean,
+): Promise<McpServerContribution[]> {
+	const settingsManager = SettingsManager.create(options.cwd, options.agentDir, { projectTrusted });
+	const packageManager = new DefaultPackageManager({ cwd: options.cwd, agentDir: options.agentDir, settingsManager });
+	const [configured, bundled] = await Promise.all([
+		packageManager.resolve(async () => "skip"),
+		packageManager.resolveExtensionSources(getBuiltinPackagePaths(), { temporary: true }),
+	]);
+	return collectMcpServerContributions([configured, bundled]);
+}
+
+/**
+ * The servers a session starts with: those of `mcp.json`, then those packages declare that `mcp.json` doesn't replace.
+ * A package's server can't be read when its package can't, which is reported as a configuration error.
+ */
+async function loadSessionMcpServers(
+	options: McpCommandOptions,
+	projectTrusted: boolean,
+): Promise<{ loaded: LoadedMcpConfig; packageOf: PackageOfServer; overridden: string[] }> {
+	const loaded = await loadMcpConfigAsync({ agentDir: options.agentDir, cwd: options.cwd, projectTrusted });
+	let contributions: McpServerContribution[] = [];
+	const errors = [...loaded.errors];
+	try {
+		contributions = await loadPackageMcpServers(options, projectTrusted);
+	} catch (packageError) {
+		errors.push(`installed packages: ${errorMessage(packageError)}`);
+	}
+	const contributed = contributedMcpServerEntries(contributions, loaded.servers);
+	const packageOf: PackageOfServer = new Map(
+		contributed.servers.map(({ entry, contribution: { sourceInfo } }) => [
+			entry.name,
+			{ source: sourceInfo.source, scope: sourceInfo.scope },
+		]),
+	);
+	return {
+		loaded: {
+			...loaded,
+			servers: [...loaded.servers, ...contributed.servers.map(({ entry }) => entry)],
+			errors: [...errors, ...contributed.errors],
+		},
+		packageOf,
+		overridden: contributed.overridden,
+	};
+}
+
 /** Short spellings of options. `-l`/`--local` match `pi install`. */
 const OPTION_ALIASES = new Map([["-l", "--local"]]);
 
@@ -255,7 +322,9 @@ const MCP_ADD_VALUE_OPTIONS = new Set([
 	"--oauth-client-secret",
 	"--oauth-callback-port",
 	"--oauth-client-name",
+	"--oauth-scope",
 	"--exposure",
+	"--tool-exposure",
 	"--description",
 ]);
 
@@ -296,7 +365,7 @@ export async function runMcpCommand(args: string[], options: McpCommandOptions):
 			: remove(rest, projectConfig, options, log, error);
 	}
 	const projectTrusted = new ProjectTrustStore(options.agentDir).get(options.cwd) === true;
-	const loaded = await loadMcpConfigAsync({ agentDir: options.agentDir, cwd: options.cwd, projectTrusted });
+	const { loaded, packageOf, overridden } = await loadSessionMcpServers(options, projectTrusted);
 	const untrustedNote =
 		!projectTrusted && existsSync(projectConfig)
 			? `${projectConfig} is ignored because the project is not trusted. Start ${APP_NAME} in the project to trust it.`
@@ -307,6 +376,8 @@ export async function runMcpCommand(args: string[], options: McpCommandOptions):
 	try {
 		return await runServerCommand(command, rest, {
 			loaded,
+			packageOf,
+			overridden,
 			untrustedNote,
 			options,
 			credentials,
@@ -325,6 +396,8 @@ async function runServerCommand(
 	rest: string[],
 	context: {
 		loaded: LoadedMcpConfig;
+		packageOf: PackageOfServer;
+		overridden: string[];
 		untrustedNote: string | undefined;
 		options: McpCommandOptions;
 		credentials: McpOAuthCredentialStore;
@@ -334,7 +407,8 @@ async function runServerCommand(
 		error: (line: string) => void;
 	},
 ): Promise<number> {
-	const { loaded, untrustedNote, options, credentials, providerToken, serverLog, log, error } = context;
+	const { loaded, packageOf, overridden, untrustedNote, options, credentials, providerToken, serverLog, log, error } =
+		context;
 	switch (command) {
 		case "list": {
 			const parsed = parseOptions(rest, { json: "flag" }, error);
@@ -345,6 +419,8 @@ async function runServerCommand(
 			}
 			return list(
 				loaded,
+				packageOf,
+				overridden,
 				parsed.values.has("json"),
 				untrustedNote,
 				options,
@@ -376,8 +452,11 @@ async function runServerCommand(
 				);
 				return 1;
 			}
+			const fromPackage = entry.scope === "extension" ? packageOf.get(name) : undefined;
 			if (parsed.values.has("local") && entry.scope !== "project") {
-				error(`MCP server "${name}" is defined in ${entry.source}, not in the project; omit --local.`);
+				error(
+					`MCP server "${name}" is ${fromPackage ? `declared by package ${fromPackage.source}` : `defined in ${entry.source}`}, not in the project; omit --local.`,
+				);
 				return 1;
 			}
 			const authProvider = getAuthProvider(entry);
@@ -428,19 +507,21 @@ function editDistance(a: string, b: string): number {
 	return previous[b.length];
 }
 
-/** Parse `KEY=VALUE` pairs of a repeatable option into a record. */
-function parsePairs(option: string, pairs: string[] | undefined, error: (line: string) => void) {
-	if (!pairs) return {};
-	const record: Record<string, string> = {};
-	for (const pair of pairs) {
+/**
+ * Parse `KEY=VALUE` pairs of a repeatable option into a record of its own keys, so a key such as `__proto__` is kept
+ * and checked like any other; `shape` names the parts in the error.
+ */
+function parsePairs(option: string, pairs: string[] | undefined, error: (line: string) => void, shape = "KEY=VALUE") {
+	const entries: [string, string][] = [];
+	for (const pair of pairs ?? []) {
 		const separator = pair.indexOf("=");
 		if (separator <= 0) {
-			error(`--${option} expects KEY=VALUE.`);
+			error(`--${option} expects ${shape}.`);
 			return undefined;
 		}
-		record[pair.slice(0, separator)] = pair.slice(separator + 1);
+		entries.push([pair.slice(0, separator), pair.slice(separator + 1)]);
 	}
-	return record;
+	return Object.fromEntries(entries) as Record<string, string>;
 }
 
 async function add(
@@ -464,7 +545,9 @@ async function add(
 			"oauth-client-secret": "value",
 			"oauth-callback-port": "value",
 			"oauth-client-name": "value",
+			"oauth-scope": "value",
 			exposure: "value",
+			"tool-exposure": "list",
 			description: "value",
 		},
 		error,
@@ -490,6 +573,7 @@ async function add(
 		"oauth-client-secret",
 		"oauth-callback-port",
 		"oauth-client-name",
+		"oauth-scope",
 	];
 	const stdioOnly = ["env", "cwd"];
 	const misplaced = (url === undefined ? httpOnly : stdioOnly).find(
@@ -512,6 +596,7 @@ async function add(
 			...(value("oauth-client-secret") === undefined ? {} : { clientSecret: value("oauth-client-secret") }),
 			...(port === undefined ? {} : { callbackPort: Number(port) }),
 			...(value("oauth-client-name") === undefined ? {} : { clientName: value("oauth-client-name") }),
+			...(value("oauth-scope") === undefined ? {} : { scope: value("oauth-scope") }),
 		};
 		config = {
 			url,
@@ -530,6 +615,9 @@ async function add(
 		};
 	}
 	if (exposure !== undefined) config.exposure = exposure;
+	const toolExposure = parsePairs("tool-exposure", lists.get("tool-exposure"), error, "TOOL=MODE");
+	if (!toolExposure) return 1;
+	if (Object.keys(toolExposure).length > 0) config.toolExposure = toolExposure;
 	const description = value("description");
 	if (description !== undefined) config.description = description;
 	const validated = validateMcpServerConfig(name, config);
@@ -594,14 +682,32 @@ async function remove(
 	const other = (
 		await loadMcpConfigAsync({ agentDir: options.agentDir, cwd: options.cwd, projectTrusted: true })
 	).servers.find((server) => server.name === name && server.scope !== scope);
-	error(
-		`No ${scope} MCP server named "${name}" in ${path}.${other ? ` It is defined in ${other.source}${other.scope === "project" ? "; use --local" : "; omit --local"}.` : ""}`,
+	if (other) {
+		error(
+			`No ${scope} MCP server named "${name}" in ${path}. It is defined in ${other.source}${other.scope === "project" ? "; use --local" : "; omit --local"}.`,
+		);
+		return 1;
+	}
+	const projectTrusted = new ProjectTrustStore(options.agentDir).get(options.cwd) === true;
+	const declared = (await loadPackageMcpServers(options, projectTrusted).catch(() => [])).find(
+		(server) => server.name === name,
 	);
+	if (declared) {
+		const { scope: packageScope } = declared.sourceInfo;
+		const source = terminalDisplayText(declared.sourceInfo.source);
+		error(
+			`MCP server "${name}" is declared by package ${source}, not by mcp.json, so there is nothing to remove. To stop using it, remove the package with "${APP_NAME} remove${packageScope === "project" ? " -l" : ""} ${source}", or add your own "${name}" to mcp.json with "${APP_NAME} mcp add ${name}", which takes its place.`,
+		);
+		return 1;
+	}
+	error(`No ${scope} MCP server named "${name}" in ${path}.`);
 	return 1;
 }
 
 async function list(
 	loaded: LoadedMcpConfig,
+	packageOf: PackageOfServer,
+	overridden: string[],
 	json: boolean,
 	untrustedNote: string | undefined,
 	options: McpCommandOptions,
@@ -620,10 +726,12 @@ async function list(
 							servers.includes(entry.name) ? [pkg] : [],
 						)
 					: [];
+			const fromPackage = entry.scope === "extension" ? packageOf.get(entry.name) : undefined;
 			const report: ServerReport = {
 				name: entry.name,
-				scope: entry.scope ?? "global",
+				scope: fromPackage ? "package" : (entry.scope ?? "global"),
 				source: entry.source,
+				...(fromPackage ? { package: fromPackage.source } : {}),
 				...(entry.override ? { override: entry.override } : {}),
 				enabled: entry.config.enabled !== false,
 				exposure: entry.config.exposure ?? "codemode",
@@ -658,7 +766,12 @@ async function list(
 	if (json) {
 		log(
 			terminalSafeJson(
-				{ servers: reports, errors: loaded.errors, ...(untrustedNote ? { note: untrustedNote } : {}) },
+				{
+					servers: reports,
+					errors: loaded.errors,
+					...(overridden.length > 0 ? { overridden } : {}),
+					...(untrustedNote ? { note: untrustedNote } : {}),
+				},
 				2,
 			),
 		);
@@ -678,6 +791,7 @@ async function list(
 					: report.state;
 		log(`${report.name}: ${state} (${report.exposure}, ${report.scope})`);
 		log(`  ${report.transport}`);
+		if (report.package) log(`  from package ${terminalDisplayText(report.package)}`);
 		if (report.override) log(`  project override: ${report.override}`);
 		if (report.extensionAccess)
 			log(`  extension access: ${report.extensionAccess.map(terminalDisplayText).join(", ")}`);
@@ -699,6 +813,7 @@ async function list(
 		if (report.error) log(`  ${terminalDisplayText(report.error).split("\n").join("\n  ")}`);
 	}
 	for (const configError of loaded.errors) log(`config error: ${configError}`);
+	for (const note of overridden) log(`note: ${terminalDisplayText(note)}`);
 	if (untrustedNote) log(untrustedNote);
 	return failed ? 1 : 0;
 }

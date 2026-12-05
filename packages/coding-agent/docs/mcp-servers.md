@@ -126,7 +126,7 @@ The following optional fields apply to both stdio and streamable HTTP servers:
 
 ### Servers from packages and extensions
 
-Installed [packages](/packages/authoring#mcp-servers) and [extensions](/extensions/api-reference#atomic-registermcpserver-name-config) can contribute MCP servers using the same configuration shape. File-configured servers take precedence over package or extension contributions with the same normalized name. Project packages load only after you grant project trust.
+Installed [packages](/packages/authoring#mcp-servers) and [extensions](/extensions/api-reference#atomic-registermcpserver-name-config) can contribute MCP servers using the same configuration shape. Atomic checks each contributed server as it checks `mcp.json`, and reports one it refuses as a configuration error instead of starting it. File-configured servers take precedence over package or extension contributions with the same normalized name. Project packages load only after you grant project trust.
 
 An extension can call a tool of a server it registered, or that its package declares, with [`atomic.callMcpTool()`](/extensions/api-reference#atomic-callmcptool-server-tool-args-options). The call goes through the session's connection, with the server's own headers or OAuth sign-in. A server you configured in `mcp.json` is never called this way unless you grant access, even when it takes the place of a package's server of the same name.
 
@@ -181,7 +181,7 @@ Atomic manages MCP connections across startup, transient failures, server replac
 
 ### Shell commands
 
-CLI subcommands operate on file-configured servers and don't load extensions (see [MCP CLI commands](/reference/cli#mcp-commands)).
+`list`, `login`, and `logout` see the servers a session starts with: those of `mcp.json`, and those that installed packages declare. `add` and `remove` change only `mcp.json`. The commands don't run extensions, so they don't see servers that an extension registers while a session runs (see [MCP CLI commands](/reference/cli#mcp-commands)).
 
 The following usage syntax covers all `atomic mcp` subcommands (matching `atomic mcp --help`):
 
@@ -197,10 +197,11 @@ atomic mcp logout <server> [-l]
 Use the following options with `atomic mcp`:
 
 - `add` replaces an existing entry with the same name. `add` and `remove` accept `--local` (`-l`) to edit `.atomic/mcp.json`; `login` and `logout` accept `-l` to require a project-defined server (otherwise they search both files).
-- For stdio servers, pass repeatable `--env <KEY=VALUE>` and `--cwd <dir>`. For HTTP servers, pass repeatable `--header <KEY=VALUE>`, `--bearer-token-env-var <NAME>`, and `--oauth-client-id <id>`, `--oauth-client-secret <secret>`, `--oauth-callback-port <port>`, or `--oauth-client-name <name>`. Both transports accept `--exposure <mode>` and `--description <text>`.
-- Edit `mcp.json` directly for options without CLI flags (`timeout`, `enabled`, `toolExposure`, `autoEnableCodemode`, `auth.provider`, `oauth.callbackUrl`, `oauth.scope`, and `oauth.authServerMetadataUrl`). Passing `--help` or `-h` after `--` (for example `atomic mcp add srv -- cmd --help`) or as a flag value passes through instead of printing MCP help. Run `atomic mcp --help` for full usage.
-- `list` connects to enabled servers and reports state, tools, and errors, exiting `1` on invalid config or any disconnected enabled server. An untrusted `.atomic/mcp.json` is skipped with a note without causing `list` to exit nonzero. Pass `--json` for machine-readable output. Resource-capable servers show `offers resources` rather than counts (`resources: true` in `--json` output); use the following resource tools to list resources on demand.
-- `login` times out after 300 seconds by default (`--timeout` caps the entire sign-in flow, including authorization-server requests, not MCP request timeouts). Running sessions pick up fresh credentials on their next turn.
+- For stdio servers, pass repeatable `--env <KEY=VALUE>` and `--cwd <dir>`. For HTTP servers, pass repeatable `--header <KEY=VALUE>`, `--bearer-token-env-var <NAME>`, and `--oauth-client-id <id>`, `--oauth-client-secret <secret>`, `--oauth-callback-port <port>`, `--oauth-client-name <name>`, or `--oauth-scope <scopes>`. Both transports accept `--exposure <mode>`, repeatable `--tool-exposure <TOOL=MODE>`, and `--description <text>`.
+- Edit `mcp.json` directly for options without CLI flags (`timeout`, `enabled`, `autoEnableCodemode`, `auth.provider`, `oauth.callbackUrl`, and `oauth.authServerMetadataUrl`). Passing `--help` or `-h` after `--` (for example `atomic mcp add srv -- cmd --help`) or as a flag value passes through instead of printing MCP help. Run `atomic mcp --help` for full usage.
+- `list` connects to enabled servers and reports state, tools, and errors, exiting `1` on invalid config or any disconnected enabled server. A server that a package declares shows `package` as its scope and a `from package` line with the package's entry in `packages`. `list` reads the packages already installed and never installs a missing one. An untrusted `.atomic/mcp.json` is skipped with a note without causing `list` to exit nonzero. Pass `--json` for machine-readable output. Resource-capable servers show `offers resources` rather than counts (`resources: true` in `--json` output); use the following resource tools to list resources on demand.
+- `login` times out after 300 seconds by default (`--timeout` caps the entire sign-in flow, including authorization-server requests, not MCP request timeouts). Running sessions pick up fresh credentials on their next turn. For a server that a package declares, `login` asks for the `oauth.scope` that the package's manifest sets, as a session's sign-in does.
+- `remove` refuses a server that a package declares, because `mcp.json` doesn't hold it. To stop using such a server, remove the package with `atomic remove <source>`, or add a server of the same name to `mcp.json`, which takes its place.
 
 ## Find and call tools
 

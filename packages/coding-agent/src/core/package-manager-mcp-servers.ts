@@ -1,10 +1,11 @@
 import { readFile } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { stripBom } from "../utils/text.ts";
-import type { McpServerConfig } from "./mcp-servers.ts";
+import type { McpServerConfig, McpServerContribution } from "./mcp-servers.ts";
 import { getManifestFromPackageJson, sanitizeMcpServers } from "./package-manager-manifest.ts";
 import { applyAutoloadDisabledNamePatterns, applyNamePatterns } from "./package-manager-resource-patterns.ts";
-import type { PackageFilter, PathMetadata, ResolvedMcpServer } from "./package-manager-types.ts";
+import type { PackageFilter, PathMetadata, ResolvedMcpServer, ResolvedPaths } from "./package-manager-types.ts";
+import { createSourceInfo } from "./source-info.ts";
 
 interface McpServersFile {
 	mcpServers?: object;
@@ -61,4 +62,22 @@ export async function collectPackageMcpServers(
 		const config = resolvePackageCwd(declared.servers[name], packageRoot);
 		target.set(key, { name, config, enabled, path: declared.path, metadata });
 	}
+}
+
+/**
+ * Enabled manifest MCP servers in discovery order (`-e` packages, then configured, then bundled); the first package
+ * declaring a name wins.
+ */
+export function collectMcpServerContributions(discovered: readonly ResolvedPaths[]): McpServerContribution[] {
+	const contributions = new Map<string, McpServerContribution>();
+	for (const server of discovered.flatMap((paths) => paths.mcpServers)) {
+		if (!server.enabled || contributions.has(server.name)) continue;
+		contributions.set(server.name, {
+			name: server.name,
+			config: server.config,
+			origin: "package",
+			sourceInfo: createSourceInfo(server.path, server.metadata),
+		});
+	}
+	return [...contributions.values()];
 }
