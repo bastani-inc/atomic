@@ -78,7 +78,7 @@ import {
 	noteQueueUpdateDeliveries,
 	type QueuedMessageDelivery,
 } from "./queued-message-delivery.ts";
-import { redactSessionErrorText, replyRedacted } from "./request-secret-redaction.ts";
+import { redactSessionErrorText } from "./request-secret-redaction.ts";
 import {
 	abortSessionWork,
 	drainSessionReload,
@@ -236,8 +236,6 @@ function repeatsShownInput(session: AgentSession, event: AgentEvent): boolean {
 /** Internal handler for agent events - shared by subscribe and reconnect */
 
 export function _handleAgentEvent(this: AgentSession, received: AgentEvent): Promise<void> | void {
-	// Agent-core redacted this reply before calling listeners; the requests behind it are done.
-	if (received.type === "message_end") replyRedacted(received.message);
 	// #4226: a session that could not save a message stops the run that hit it; the next run tries again.
 	if (received.type === "agent_start") clearPersistenceFailure(this);
 	if (consumePersistenceStopReply(this, received)) return;

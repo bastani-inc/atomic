@@ -11,11 +11,6 @@ const SENSITIVE_NAME = /auth|key|token|secret|password|passwd|cookie|credential|
 const MIN_LIKELY_SECRET_LENGTH = 8;
 /** How many finished requests' credentials a session's errors are still checked for, beyond the running ones'. */
 const REMEMBERED_FINISHED_REQUESTS = 16;
-/**
- * How long a request counts as running after its stream ends when nothing reports that its reply was redacted, as
- * with a branch summary, whose caller handles the reply itself.
- */
-const UNCLAIMED_REPLY_MS = 60_000;
 
 /** `value` and, for an auth scheme such as `Bearer <token>`, the credentials after the scheme, trimmed. */
 function valueAndCredentials(value: string): string[] {
@@ -50,12 +45,48 @@ export function requestSecrets(
 	return [...new Set(secrets)];
 }
 
+/** A credential shorter than this is masked only where it stands alone, so a key such as `test` keeps `claude-latest`. */
+const MIN_ANYWHERE_SECRET_LENGTH = 8;
+/** Characters that join a short credential to the text around it: letters, digits, `_` and `-`. */
+const JOINING = "A-Za-z0-9_-";
+
+/** `secret` and its JSON-escaped and URL-encoded forms. */
+function secretForms(secret: string): string[] {
+	return [
+		...new Set([
+			secret,
+			JSON.stringify(secret).slice(1, -1),
+			secret.replaceAll("/", "\\/"),
+			encodeURIComponent(secret),
+		]),
+	];
+}
+
+/**
+ * `text` with each of `secrets` replaced by `[redacted]` where it stands alone: not joined to a letter, digit, `_`
+ * or `-` on either side, nor to a `.` that continues a word.
+ */
+function maskStandalone(text: string, secrets: readonly string[]): string {
+	let masked = text;
+	for (const secret of secrets) {
+		for (const form of secretForms(secret)) {
+			const literal = form.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+			const pattern = new RegExp(`(?<![.${JOINING}])${literal}(?![${JOINING}]|\\.[${JOINING}])`, "gu");
+			masked = masked.replace(pattern, "[redacted]");
+		}
+	}
+	return masked;
+}
+
 /**
  * A failed request's error text as its observers may see it: without `secrets`, in any of their common encodings,
- * and without anything else that looks like a credential.
+ * and without anything else that looks like a credential. A credential of 8 characters or more is masked anywhere;
+ * a shorter one only where it stands alone, so it does not cut words such as `claude-latest` apart.
  */
 export function redactRequestErrorText(text: string, secrets: readonly string[]): string {
-	return redactOAuthErrorText(text, secrets);
+	const short = secrets.filter((secret) => secret.length < MIN_ANYWHERE_SECRET_LENGTH);
+	const long = secrets.filter((secret) => secret.length >= MIN_ANYWHERE_SECRET_LENGTH);
+	return redactOAuthErrorText(maskStandalone(text, short), long);
 }
 
 /** A session's credentials: those of each request still running, and those of its last finished requests. */
@@ -69,7 +100,7 @@ const sessionSecrets = new WeakMap<object, SessionSecrets>();
 
 /**
  * Remember the credentials a session's provider request is sent with, so the request's errors never show them.
- * They stay remembered while the request runs; call the returned function once the request's final reply has been
+ * They stay remembered while the request runs; call the returned function once its stream's final reply has been
  * redacted, after which they are kept as long as the request is among the session's last
  * {@link REMEMBERED_FINISHED_REQUESTS} finished requests.
  */
@@ -87,32 +118,6 @@ export function rememberRequestSecrets(session: object, secrets: readonly string
 		if (!remembered.running.delete(entry)) return;
 		remembered.finished = [entry, ...remembered.finished].slice(0, REMEMBERED_FINISHED_REQUESTS);
 	};
-}
-
-/** What finishes a reply's requests once agent-core has redacted the reply. */
-const finishWhenRedacted = new WeakMap<object, () => void>();
-
-/**
- * Call `finish`, which finishes a stream's requests, when {@link replyRedacted} reports that agent-core redacted
- * `reply`, the stream's final reply, or after a minute when nothing reports it.
- */
-export function finishRequestsWhenRedacted(reply: object, finish: () => void): void {
-	const timer = setTimeout(() => {
-		finishWhenRedacted.delete(reply);
-		finish();
-	}, UNCLAIMED_REPLY_MS);
-	timer.unref?.();
-	finishWhenRedacted.set(reply, () => {
-		clearTimeout(timer);
-		finish();
-	});
-}
-
-/** Agent-core has redacted `reply`, a stream's final reply, for its state and listeners: its requests have finished. */
-export function replyRedacted(reply: object): void {
-	const finish = finishWhenRedacted.get(reply);
-	finishWhenRedacted.delete(reply);
-	finish?.();
 }
 
 /**
