@@ -412,12 +412,19 @@ interface ModelCallResult {
 	code?: string;
 	usage?: Usage;
 }
-/** `value` with every string in it, at any depth, passed through `redact`. */
+/**
+ * `value` with every string in it, at any depth, passed through `redact`. An entry whose key `redact` would change is
+ * left out, so a key that holds a credential is neither shown nor merged into another entry.
+ */
 function redactStrings<T>(value: T, redact: (text: string) => string): T {
 	if (typeof value === "string") return redact(value) as T;
 	if (Array.isArray(value)) return value.map((item) => redactStrings(item, redact)) as T;
 	if (value === null || typeof value !== "object") return value;
-	return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactStrings(item, redact)])) as T;
+	return Object.fromEntries(
+		Object.entries(value)
+			.filter(([key]) => redact(key) === key)
+			.map(([key, item]) => [key, redactStrings(item, redact)]),
+	) as T;
 }
 function createLimiter(limit: number) {
 	let active = 0;

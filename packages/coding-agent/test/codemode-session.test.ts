@@ -1150,7 +1150,11 @@ test("codemode keeps a model call's credentials out of its error (#7065)", async
 							message: echoed(options?.apiKey),
 							hint: `Check the key ${options?.apiKey}.`,
 							retryable: false,
-							fields: { requestId: "req_123", upstreamCode: `bad_key_${options?.apiKey}` },
+							fields: {
+								requestId: "req_123",
+								upstreamCode: `bad_key_${options?.apiKey}`,
+								[`header_${options?.apiKey}`]: "sent",
+							},
 							cause: { name: "Error", message: echoed(options?.apiKey) },
 						},
 					}),
