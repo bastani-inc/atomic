@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -441,6 +441,100 @@ console.log(JSON.stringify({ branchLen: branch.length, tombstones }));
 			const finalRes = JSON.parse(finalJson) as { branchLen: number; tombstones: number };
 			assert.equal(finalRes.branchLen, 18);
 			assert.equal(finalRes.tombstones, 15);
+		},
+		COMPAT_TEST_TIMEOUT_MS,
+	);
+	test(
+		"a real 0.10.31 resume of a session whose old snapshot blobs are gone keeps the conversation and does not crash",
+		async () => {
+			if (installSkipReason) {
+				throw new Error(installSkipReason);
+			}
+			const dir = makeScratch("atomic-01031-missing-blob-");
+			const repoDir = join(dir, "repo");
+			const agentDir = join(dir, "agent");
+			const dbPath = join(dir, "sessions.sqlite");
+			mkdirSync(repoDir, { recursive: true });
+			mkdirSync(agentDir, { recursive: true });
+			const git = (...args: string[]) =>
+				execFileSync("git", args, {
+					cwd: repoDir,
+					env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", HOME: dir },
+					encoding: "utf8",
+				}).trim();
+			git("init", "-q");
+			git("config", "user.name", "Fixture");
+			git("config", "user.email", "fixture@example.com");
+			git("config", "commit.gpgsign", "false");
+			writeFileSync(join(repoDir, "file.txt"), "v0\n");
+			git("add", "-A");
+			git("commit", "-q", "-m", "init");
+
+			const settings = `{ enabled: true, includeUntracked: true, maxFileBytes: 5 * 1024 * 1024, maxSnapshotBytes: 50 * 1024 * 1024, fullEvery: 10, autoCollect: false, collectIntervalSeconds: 3600, graceSeconds: 3600 }`;
+			const sessionId = runWith01031(
+				`
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+const db = await storage.openNodeSqliteDatabase(${JSON.stringify(dbPath)});
+const store = await atomic.SqlSessionStore.open(db);
+const sm = await atomic.SessionManager.create(store, ${JSON.stringify(repoDir)});
+await sm.appendMessage({ role: "user", content: "before the snapshot", timestamp: 1000 });
+writeFileSync(join(${JSON.stringify(repoDir)}, "file.txt"), "edited in 0.10.31\\n");
+const capture = await atomic.captureWorktreeSnapshot(${JSON.stringify(repoDir)}, { settings: ${settings}, blobs: store.snapshotBlobs });
+if (capture.status !== "captured") throw new Error("capture failed: " + capture.status);
+await sm.appendWorktreeSnapshot(${JSON.stringify(repoDir)}, capture.snapshot.id, capture.snapshot);
+await sm.appendMessage({ role: "user", content: "after the snapshot", timestamp: 2000 });
+await store.close();
+await db.close();
+console.log(sm.getSessionId());
+`,
+				dir,
+			);
+
+			// The checkout is gone, as on another machine, so resuming has to restore it from the blobs.
+			renameSync(repoDir, `${repoDir}-elsewhere`);
+			// The blobs go while the entry naming them stays, as when the cleanup empties the old run references.
+			const db = await openNodeSqliteDatabase(dbPath);
+			try {
+				assert.ok((await db.all("SELECT hash FROM snapshot_blobs")).length > 0);
+				await db.run("DELETE FROM snapshot_blob_chunks");
+				await db.run("DELETE FROM snapshot_blobs");
+			} finally {
+				await db.close();
+			}
+
+			const resumedJson = runWith01031(
+				`
+const db = await storage.openNodeSqliteDatabase(${JSON.stringify(dbPath)});
+const store = await atomic.SqlSessionStore.open(db);
+const sm = await atomic.SessionManager.open(store, ${JSON.stringify(sessionId)});
+const prepared = await atomic.prepareSessionResume(sm, {
+	entryPoint: "cli",
+	launchCwd: ${JSON.stringify(dir)},
+	settings: ${settings},
+	blueprint: { agentDir: ${JSON.stringify(agentDir)}, trusted: () => false },
+	storeDir: ${JSON.stringify(join(dir, "restored"))},
+	blueprints: "skip",
+});
+const ctx = (prepared.status === "ready" ? prepared.sessionManager : sm).buildSessionContext();
+const userTexts = ctx.messages.filter((m) => m.role === "user").map((m) => typeof m.content === "string" ? m.content : "");
+await store.close();
+await db.close();
+const notices = prepared.status === "ready" ? prepared.notices.map((n) => JSON.stringify(n).slice(0, 300)) : [];
+console.log(JSON.stringify({ status: prepared.status, userTexts, notices }));
+`,
+				dir,
+			);
+			const resumed = JSON.parse(resumedJson) as { status: string; userTexts: string[]; notices: string[] };
+			assert.equal(resumed.status, "ready");
+			assert.deepEqual(resumed.userTexts, ["before the snapshot", "after the snapshot"]);
+			// 0.10.31 says plainly that it continues without the worktree, because the snapshot's content is missing.
+			assert.ok(
+				resumed.notices.some((notice) =>
+					/without restoring .* part of its recorded content is not in this storage/.test(notice),
+				),
+				JSON.stringify(resumed.notices),
+			);
 		},
 		COMPAT_TEST_TIMEOUT_MS,
 	);
