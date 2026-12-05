@@ -461,6 +461,15 @@ describe("resume.cache settings overrides (#4748)", () => {
 		assert.match(keys.warnings[0] ?? "", /credentials/);
 	});
 
+	test("a resume.cache entry with the removed build kind is ignored with a notice that says what replaces it", async () => {
+		const at = fixture(undefined, {}, [{ paths: ["dist"], kind: "build" }, { paths: ["/opt/keep"] }]);
+		const keys = await keysOf(at);
+		assert.deepEqual(entry(keys, "stores")?.paths, [resolve("/opt/keep")]);
+		assert.equal(keys.warnings.length, 1, keys.warnings.join("\n"));
+		assert.match(keys.warnings[0] ?? "", /^resume\.cache\[0\]: 'kind: "build"' was removed in 0\.11\.0/);
+		assert.match(keys.warnings[0] ?? "", /worktree snapshots keep build output/);
+	});
+
 	test("resume.cache entries are trimmed and normalized, and each malformed field is named (#4748)", async () => {
 		const at = fixture(undefined, {}, [
 			{ paths: ["  /opt/a  ", "a\nb", 5, "", "   "] },
@@ -642,7 +651,11 @@ describe("cache-key formats and CLI (#4748)", () => {
 		assert.equal(parseBlueprintCommand(["cache-key", "--format", "yaml"]).kind, "error");
 		assert.equal(parseBlueprintCommand(["cache-key", "a", "b"]).kind, "error");
 		assert.equal(parseBlueprintCommand(["prebuilt"]).kind, "error");
-		assert.equal(parseBlueprintCommand(["prebuild"]).kind, "error");
+		const removed = parseBlueprintCommand(["prebuild"]);
+		assert.ok(removed.kind === "error");
+		assert.match(removed.message, /"atomic blueprint prebuild" \(and its --park option\) was removed in 0\.11\.0/);
+		assert.match(removed.message, /atomic snapshots base create/);
+		assert.match(removed.message, /atomic snapshots init --base <baseId>/);
 		assert.equal(parseBlueprintCommand(["cache-key", "--park"]).kind, "error");
 	});
 

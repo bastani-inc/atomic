@@ -42,6 +42,12 @@ export function parseBlueprintCommand(args: readonly string[]): BlueprintCommand
 	if (command === undefined || command === "help" || args.includes("--help") || args.includes("-h")) {
 		return { kind: "help" };
 	}
+	if (command === "prebuild") {
+		return {
+			kind: "error",
+			message: `"${APP_NAME} blueprint prebuild" (and its --park option) was removed in 0.11.0. Prepare a disk-image base once with "${APP_NAME} snapshots base create", then start each worktree from it with "${APP_NAME} snapshots init --base <baseId>".`,
+		};
+	}
 	if (command !== "cache-key") {
 		return { kind: "error", message: `Unknown command "${command}". Use cache-key.` };
 	}
