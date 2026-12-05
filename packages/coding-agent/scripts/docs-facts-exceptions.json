@@ -1,7 +1,9 @@
 {
 	"env": {
+		"ATOMIC_ATTRIBUTION": "An exported constant of @bastani/atomic-ai, not an environment variable.",
+		"ATOMIC_DB_PASSWORD": "An example name for the environment variable a storage adapter's secret reads; the reader chooses it.",
 		"ATOMIC_DB_URL": "An example GitHub Actions variable name in the team setup guide; the reader chooses it.",
-		"ATOMIC_ATTRIBUTION": "An exported constant of @bastani/atomic-ai, not an environment variable."
+		"PI_AI_VERSION": "An exported constant of @bastani/atomic-ai, not an environment variable."
 	},
 	"internalEnv": {
 		"ATOMIC_BLOCKDIFF_XFS_DIR": "Internal, not for users: the blockdiff crate's tests read it to find an XFS mount.",

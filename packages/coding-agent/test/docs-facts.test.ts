@@ -201,6 +201,19 @@ describe("docs facts check", () => {
 
 		it("splits words like a shell, keeping quoted text whole and stopping at a pipe", () => {
 			assert.deepEqual(shellWords('atomic -p "a --b" --json | jq --c'), ["atomic", "-p", "a --b", "--json"]);
+			assert.deepEqual(shellWords("atomic --bad-flag|cat"), ["atomic", "--bad-flag"]);
+		});
+
+		it("checks a command after environment assignments, and accepts the snapshots help forms", () => {
+			const doc: DocFile = {
+				path: `${DOCS}/storage.md`,
+				text: "```bash\nATOMIC_DEBUG=1 atomic snapshots save --repo x\natomic snapshots help\natomic snapshots base\natomic snapshots base --help\natomic snapshots\n```\n",
+			};
+			const findings = checkDocs(codeFacts, [doc]);
+			assert.deepEqual(
+				[...only(findings, "subcommand"), ...only(findings, "flag")],
+				["2: `--repo` is not parsed by any atomic command."],
+			);
 		});
 
 		it("skips commands in lines about removed features, and names listed as exceptions", () => {
@@ -235,14 +248,15 @@ describe("docs facts check", () => {
 			assert.deepEqual([...only(findings, "env"), ...only(findings, "stale exception")], []);
 		});
 
-		it("reports a variable the source never names, and a PI_ name the source doesn't read", () => {
+		it("reports a variable the source never names, a PI_ name it doesn't read, and a test-only name in a user guide", () => {
 			const doc: DocFile = {
 				path: `${DOCS}/environment-variables.md`,
-				text: "`ATOMIC_DEBUGG` and `PI_CRASH_AT` and `ATOMIC_CRASH_AT`\n",
+				text: "`ATOMIC_DEBUGG` and `PI_CRASH_AT` and `ATOMIC_CRASH_AT`\n\nTests set `ATOMIC_TEST_HOOK`.\n",
 			};
 			assert.deepEqual(only(checkDocs(codeFacts, [doc]), "env"), [
 				"1: `ATOMIC_DEBUGG` is not read or set anywhere in the source. Did you mean `ATOMIC_DEBUG`?",
 				"1: `PI_CRASH_AT` is not read: the source reads only ATOMIC_CRASH_AT, without the legacy PI_ name.",
+				"3: `ATOMIC_TEST_HOOK` is not read or set anywhere in the source.",
 			]);
 		});
 

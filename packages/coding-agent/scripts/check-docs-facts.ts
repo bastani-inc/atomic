@@ -5,6 +5,10 @@
  * paths, and #anchors in links between docs pages. It also checks the other way: every setting and every variable the
  * source reads appears in the docs. It reads files as text and needs no build or network.
  *
+ * Commands are read from shell code blocks and inline code that start with `atomic` (after any `NAME=value`
+ * assignments), up to a pipe or command list. Not checked: commands run through another program (`npx`, `bunx`,
+ * `xargs`), inside `$(…)`, or built from shell variables; flag values; and the meaning of prose around them.
+ *
  * Run it with `bun run scripts/check-docs-facts.ts` from packages/coding-agent (part of `npm run docs:check`).
  * A name the code can't show, such as an example variable a reader picks, goes in docs-facts-exceptions.json with
  * the reason.
@@ -216,12 +220,12 @@ export function shellWords(command: string): string[] {
 			started = false;
 			continue;
 		}
-		if ((char === "|" || char === ";" || char === "&") && !started) break;
+		if (char === "|" || char === ";" || char === "&") break;
 		if (char === "#" && !started) break;
 		word += char;
 		started = true;
 	}
-	if (started) words.push(word);
+	if (started && word !== "") words.push(word);
 	return words;
 }
 
@@ -263,14 +267,20 @@ function isShellFence(fence: string | undefined): boolean {
 	);
 }
 
+/** Leading `NAME=value` assignments, as in `ATOMIC_DEBUG=1 atomic …`, which set the command's environment. */
+const ASSIGNMENTS = /^(?:[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S*)\s+)*/;
+
 /** Text of `atomic …` commands on a line: a shell line in a fence, or inline code that starts with `atomic `. */
 function atomicCommands(line: Line): string[] {
+	const command = (text: string) => text.trim().replace(/^\$\s+/, "").replace(ASSIGNMENTS, "");
 	if (line.fence !== undefined) {
 		if (!isShellFence(line.fence)) return [];
-		const command = line.text.trim().replace(/^\$\s+/, "");
-		return /^atomic\s/.test(command) ? [command] : [];
+		const text = command(line.text);
+		return /^atomic\s/.test(text) ? [text] : [];
 	}
-	return codeSpans(line.text).filter((span) => /^atomic\s/.test(span));
+	return codeSpans(line.text)
+		.map(command)
+		.filter((span) => /^atomic\s/.test(span));
 }
 
 class Exempt {
@@ -469,9 +479,11 @@ function checkCommands(context: Context, doc: DocFile, line: Line): void {
 			}
 		}
 		let scope: string | undefined;
-		if (first === "snapshots" && second !== undefined && facts.snapshotFlags.size > 0) {
-			scope = second === "base" && words[3] !== undefined ? `base ${words[3]}` : second;
-			if (/^[a-z][a-z -]*$/.test(scope) && !facts.snapshotFlags.has(scope) && !removal) {
+		// `atomic snapshots`, `atomic snapshots help` and `atomic snapshots base [--help]` print the help text.
+		const helpOnly = (word: string | undefined) => word === undefined || word === "help" || word.startsWith("-");
+		if (first === "snapshots" && !helpOnly(second) && facts.snapshotFlags.size > 0) {
+			scope = second === "base" ? (helpOnly(words[3]) ? undefined : `base ${words[3]}`) : second;
+			if (scope !== undefined && /^[a-z][a-z -]*$/.test(scope) && !facts.snapshotFlags.has(scope) && !removal) {
 				report(
 					context,
 					doc.path,
@@ -518,7 +530,10 @@ function checkEnvVars(context: Context, doc: DocFile, line: Line): void {
 	const { facts, exempt } = context;
 	const text = line.fence === undefined ? codeSpans(line.text).join(" ") : line.text;
 	for (const name of new Set([...text.matchAll(ENV_NAME)].map((match) => match[1]!))) {
-		const known = facts.envReads.has(name) || facts.envNames.has(name) || facts.testEnvVars.has(name);
+		// Only contributor guides may name a variable that only the tests read; a user guide can't rely on one.
+		const forContributors = !doc.path.startsWith(`${DOCS_DIR}/`);
+		const known =
+			facts.envReads.has(name) || facts.envNames.has(name) || (forContributors && facts.testEnvVars.has(name));
 		const alias = name.startsWith("PI_") && facts.legacyAliased.has(`ATOMIC_${name.slice(3)}`);
 		if (known || alias || exempt.covers("env", name)) continue;
 		report(
