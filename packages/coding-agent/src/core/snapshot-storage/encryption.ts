@@ -91,6 +91,34 @@ export function assertSnapshotEncryptionKey(
 	parseKeyBytes(raw, source, field);
 }
 
+/**
+ * Refuses encryption options that would open a store without the encryption they ask for: a missing or unknown mode,
+ * or a key next to server-side mode. Client-side mode's key is checked when it is loaded.
+ */
+export function assertSnapshotEncryptionOptions(encryption: SnapshotEncryptionOptions | undefined): void {
+	if (encryption === undefined) return;
+	const refuse = (field: string, summary: string, hint: string): never => {
+		throw new SnapshotConfigError({ code: "invalid-setting", source: "sdk", field, summary, hint });
+	};
+	const mode: unknown = encryption.mode;
+	if (mode !== "aes-256-gcm" && mode !== "sse") {
+		refuse(
+			"snapshots.encryption.mode",
+			mode === undefined
+				? "snapshots.encryption is set without a mode"
+				: `Invalid snapshots.encryption.mode "${String(mode)}"`,
+			'Set snapshots.encryption.mode to "aes-256-gcm" for client-side encryption, or "sse" for the store\'s own.',
+		);
+	}
+	if (mode === "sse" && (encryption.key !== undefined || encryption.keyFile !== undefined)) {
+		refuse(
+			"snapshots.encryption.mode",
+			'An encryption key is set, but snapshots.encryption.mode is "sse", so it would not be used',
+			'Set snapshots.encryption.mode to "aes-256-gcm" to encrypt with that key, or remove the key.',
+		);
+	}
+}
+
 /** Loads a 32-byte client-side encryption key from SDK bytes, env var, or keyFile (never settings.json). */
 export async function loadSnapshotEncryptionKey(
 	options: SnapshotEncryptionOptions,
