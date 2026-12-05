@@ -181,9 +181,9 @@ Atomic supports five color value formats, listed in the following table:
 
 | Format | Example | Validation rules |
 | --- | --- | --- |
-| Hex | `"#ff0000"` | Strictly six hex digits (`#rrggbb`, case-insensitive). Three-digit shorthand (`#f00`) and eight-digit hex with alpha (`#ff000080`) are rejected. |
-| OKHSL | `"okhsl(295 0.6 0.5)"` or `"okhsl(295deg 60% 50%)"` | Case-insensitive, whitespace-separated only (commas are rejected). Hue accepts optional `deg`. Saturation and lightness must be in `0` to `1` or `0%` to `100%` or loading fails. Converted to hex for rendering and HTML export. Other CSS color functions such as `oklch(...)` aren't accepted. |
-| 256-color | `39` | JSON integer from `0` to `255`. Floats (such as `39.5`) fail validation, and quoted strings (such as `"39"`) are treated as variable references instead of palette indices. |
+| Hex | `"#ff0000"` | Strictly six hex digits (`#rrggbb`, case-insensitive). Atomic rejects three-digit shorthand (`#f00`) and eight-digit hex with alpha (`#ff000080`). |
+| OKHSL (perceptual hue, saturation, and lightness) | `"okhsl(295 0.6 0.5)"` or `"okhsl(295deg 60% 50%)"` | Case-insensitive and whitespace-separated only (Atomic rejects commas). Hue accepts optional `deg`. Saturation and lightness must be in `0` to `1` or `0%` to `100%` or loading fails. Atomic converts OKHSL values to hex for rendering and HTML export, and rejects other CSS color functions such as `oklch(...)`. |
+| 256-color | `39` | JSON integer from `0` to `255`. Floats (such as `39.5`) fail validation, and Atomic treats quoted strings (such as `"39"`) as variable references instead of palette indices. |
 | Variable | `"primary"` | References a key in `vars`. Chained references work; circular or missing references fail theme loading. |
 | Default | `""` | Uses the terminal's default foreground or background color. |
 
@@ -216,7 +216,11 @@ To check your terminal's advertised color capability, run the following command:
 echo "$COLORTERM"
 ```
 
-Truecolor terminals typically print `truecolor` or `24bit`.
+Truecolor terminals typically print one of the following values:
+
+```text
+truecolor
+```
 
 ### Disable colors and use `hexColorAnsi()`
 
@@ -225,5 +229,5 @@ Environment variables override terminal color output as follows:
 - `NO_COLOR` (any value) disables every theme color (foreground and background) and text style (bold, italic, underline, inverse, strikethrough, and dim) while keeping layout and text unchanged. `NO_COLOR` always takes precedence over `FORCE_COLOR`.
 - `FORCE_COLOR=0` (or `FORCE_COLOR=false`) disables colors and styles the same way.
 - `FORCE_COLOR=1` (or `true` or empty) and `FORCE_COLOR=2` cap truecolor themes at the 256-color palette.
-- `FORCE_COLOR=3` keeps the terminal's resolved color mode for `Theme` rendering (a 256-color terminal isn't upgraded to truecolor).
+- `FORCE_COLOR=3` keeps the terminal's resolved color mode for `Theme` rendering (Atomic doesn't upgrade a 256-color terminal to truecolor).
 - Extensions painting custom `#rrggbb` colors can call `hexColorAnsi(hex, "fg")` or `hexColorAnsi(hex, "bg")` from `@bastani/atomic`. It returns `""` when color is disabled (`NO_COLOR` or `FORCE_COLOR=0` / `false`), maps to 256-color under `FORCE_COLOR=1` or `2`, forces truecolor under `FORCE_COLOR=3`, and otherwise follows the active theme's resolved color mode (including `terminal.trueColor`, `ATOMIC_TRUE_COLOR` / legacy `PI_TRUE_COLOR`, and terminal auto-detection).

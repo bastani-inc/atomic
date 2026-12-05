@@ -4,7 +4,7 @@ sidebarTitle: "Build with Atomic"
 description: "Choose how to customize an Atomic session, extend it with TypeScript or MCP, or embed it in your own software."
 ---
 
-Use this guide to choose the right way to customize Atomic for your repository, connect external tools, or embed the agent runtime in your own software.
+This guide is for developers customizing Atomic for a repository, connecting external tools, or embedding the agent runtime in their own software. Use it to pick the lightest customization or integration mechanism for your task.
 
 If you're new to Atomic, start with the [Quickstart](/quickstart) or [How Atomic works](/how-atomic-works). To look up an exact CLI flag, setting, or API signature, see the [Reference index](/reference).
 
@@ -61,7 +61,7 @@ Use the following guides to adjust terminal colors and interactive keyboard shor
 
 ## Embed Atomic in your own software
 
-Compare print mode, JSON event streams, RPC mode, and the TypeScript SDK in [Programmatic modes](/programmatic), then open the integration guide that fits your stack:
+Compare print mode, JSON Lines (JSONL) event streams, Remote Procedure Call (RPC) mode, and the TypeScript SDK in [Programmatic modes](/programmatic), then open the integration guide that fits your stack:
 
 <Columns cols={2}>
   <Card title="TypeScript SDK" href="/sdk">
@@ -83,7 +83,7 @@ Compare print mode, JSON event streams, RPC mode, and the TypeScript SDK in [Pro
     Run non-interactive prompts that emit structured JSONL events.
   </Card>
   <Card title="TUI components" href="/tui">
-    Build custom terminal UI components for extensions and embedded hosts.
+    Build custom terminal user interface (TUI) components for extensions and embedded hosts.
   </Card>
   <Card title="Standalone libraries" href="/libraries">
     Use Atomic's six core packages (`ai`, `tui`, `agent-core`, `codemode`, `schema`, and `telemetry`) and the optional PostgreSQL storage adapter (`@bastani/atomic-storage-postgres`) directly.

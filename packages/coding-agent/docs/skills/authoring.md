@@ -4,9 +4,9 @@ sidebarTitle: "Write a skill"
 description: "Structure a skill directory or standalone file, write SKILL.md instructions, and follow a complete worked example."
 ---
 
-Use this guide to build a custom skill that teaches Atomic a repeatable workflow, team convention, or script-backed procedure that loads only when relevant.
+This guide is for developers authoring custom Agent Skills in Atomic. By the end of this page, you can structure a skill directory, reference helper scripts with `skill://` Uniform Resource Identifier (URI) paths, and verify that your skill loads and runs cleanly.
 
-For installing and invoking existing skills, see [Use and organize skills](/skills). For exact frontmatter constraints and collision qualifiers, see [Skill format reference](/skills/reference).
+To install and invoke existing skills, see [Use and organize skills](/skills). For exact frontmatter constraints and collision qualifiers, see [Skill format reference](/skills/reference).
 
 ## Before you begin
 
@@ -71,13 +71,18 @@ Follow these steps to create, load, and verify a project skill:
     bash skill://release-check/scripts/validate.sh MANIFEST_PATH
     ```
 
-    Replace `MANIFEST_PATH` with the path to the manifest file to validate.
+    Replace the following:
+
+    - `MANIFEST_PATH`: the path to the manifest file to validate.
 
     Read `references/error-codes.md` for full error code definitions.
     ````
   </Step>
-  <Step title="Reload and verify">
-    Run `/reload` in an active Atomic session, then type `/skill:release-check` in the editor. Confirm that `release-check` appears in autocomplete with its description and that invoking `/skill:release-check manifest.json` runs the instructions.
+  <Step title="Reload your session">
+    Run `/reload` in an active Atomic session so Atomic picks up the skill without restarting.
+  </Step>
+  <Step title="Verify the skill">
+    Type `/skill:release-check` in the editor. Confirm that `release-check` appears in autocomplete with its description and that running `/skill:release-check manifest.json` executes your checklist instructions.
   </Step>
 </Steps>
 
@@ -137,7 +142,9 @@ node skill://brave-search/search.js "QUERY"
 node skill://brave-search/search.js "QUERY" --content
 ```
 
-Replace `QUERY` with the search terms to look up.
+Replace the following:
+
+- `QUERY`: the search terms to look up.
 
 ## Extract a page
 
@@ -147,12 +154,14 @@ Fetch readable text from a single URL:
 node skill://brave-search/content.js PAGE_URL
 ```
 
-Replace `PAGE_URL` with the full `https://` address to extract.
+Replace the following:
+
+- `PAGE_URL`: the full `https://` address to extract.
 ````
 
 ## Troubleshooting
 
-The following table covers common problems when authoring a new skill:
+The following table covers common problems when authoring a skill:
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
