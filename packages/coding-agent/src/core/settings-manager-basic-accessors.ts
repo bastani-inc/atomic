@@ -119,7 +119,10 @@ interface SettingsManagerBasicAccessors {
 	getSnapshotEnabledRequest(
 		overrides?: Pick<SnapshotConfigResolutionInput, "env" | "cli" | "sdk" | "rpc" | "agentDir" | "cwd">,
 	): { readonly enabled: boolean; readonly source: SnapshotSettingLayer };
-	/** Persists `snapshots.enabled`, `snapshots.storage`, or `snapshots.chain` to global or project settings.json. */
+	/**
+	 * Persists whether snapshots are on (as `snapshots.on`, removing the ignored 0.10 key `snapshots.enabled`),
+	 * `snapshots.storage`, or `snapshots.chain` to global or project settings.json.
+	 */
 	setSnapshotStorageSettings(
 		patch: {
 			readonly enabled?: boolean;
@@ -593,7 +596,10 @@ const basicAccessors: SettingsManagerBasicAccessors = {
 		}
 		const applyPatch = (existing: Settings["snapshots"] | undefined): NonNullable<Settings["snapshots"]> => {
 			const next: Record<string, unknown> = { ...(existing ?? {}) };
-			if (patch.enabled !== undefined) next.enabled = patch.enabled;
+			if (patch.enabled !== undefined) {
+				next.on = patch.enabled;
+				delete next.enabled;
+			}
 			if (patch.storage === null) delete next.storage;
 			else if (patch.storage !== undefined) {
 				next.storage = parseSnapshotStorageUrl(

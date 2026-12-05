@@ -375,6 +375,11 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 						? "not configured"
 						: `invalid (${liveStatus.configError.code})`;
 				out(`Requested: on (${requestLabel}) · Storage: ${storageState} · Snapshots: off, nothing is being saved`);
+			} else if (
+				!liveStatus.enabled &&
+				liveStatus.removedSettings?.some((removed) => removed.key === "snapshots.enabled")
+			) {
+				out("Requested: off (snapshots.enabled from Atomic 0.10 is ignored) · Snapshots: off");
 			} else {
 				out(`Snapshots: ${liveStatus.active ? "on" : "off"} (${requestLabel})`);
 			}

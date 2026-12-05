@@ -314,8 +314,8 @@ describe("snapshot storage URL parsing, key validation, and error redaction", ()
 
 	it("resolves snapshot storage config cleanly across precedence layers with zero legacy notices", () => {
 		const res = resolveSnapshotStorageConfig({
-			globalSettings: { enabled: true, storage: "az://acct/cont/global" },
-			projectSettings: { enabled: false, storage: "s3://proj-bucket/p" },
+			globalSettings: { on: true, storage: "az://acct/cont/global" },
+			projectSettings: { on: false, storage: "s3://proj-bucket/p" },
 			projectTrusted: true,
 			env: { ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_STORAGE: "gs://env-bucket/e" },
 			cli: { enabled: false },
@@ -327,7 +327,7 @@ describe("snapshot storage URL parsing, key validation, and error redaction", ()
 		assert.equal("removedNotices" in res, false);
 
 		assert.throws(
-			() => resolveSnapshotStorageConfig({ globalSettings: { enabled: true } }),
+			() => resolveSnapshotStorageConfig({ globalSettings: { on: true } }),
 			(err: unknown) =>
 				err instanceof SnapshotConfigError &&
 				err.code === "no-storage" &&

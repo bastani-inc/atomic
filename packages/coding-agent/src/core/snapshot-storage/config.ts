@@ -108,6 +108,23 @@ const REMOVED_SNAPSHOT_SETTING_MESSAGES: Readonly<Record<string, string>> = {
 
 export type SnapshotSettingLayer = "rpc" | "sdk" | "cli" | "env" | "project" | "global" | "default";
 
+/** The settings.json key that turns worktree snapshots on. Atomic 0.10 never wrote it, so a 0.10 file can't turn them on. */
+export const SNAPSHOTS_ON_SETTING = "on";
+
+/** The removed-setting notice for the 0.10 switch `snapshots.enabled`, which 0.11 ignores in settings.json. */
+export const LEGACY_SNAPSHOTS_ENABLED_MESSAGE =
+	"`snapshots.enabled` is the switch of Atomic 0.10's older snapshots and no longer turns snapshots on. To turn worktree snapshots on, run `atomic snapshots on --storage <url>` (it writes `snapshots.on` and removes this key); otherwise delete the key.";
+
+/**
+ * A settings.json `snapshots` block as the resolver reads it: `on` is the switch, and the 0.10 key `enabled` is ignored.
+ * Other layers (RPC, SDK, CLI, environment) never existed in 0.10 and keep `enabled`.
+ */
+function settingsFileLayer(raw: RawSnapshotSettingsInput | undefined): RawSnapshotSettingsInput | undefined {
+	if (raw === undefined || raw === null || typeof raw !== "object") return raw;
+	const { enabled: _legacyEnabled, [SNAPSHOTS_ON_SETTING]: on, ...rest } = raw;
+	return on === undefined ? rest : { ...rest, enabled: on as boolean };
+}
+
 /** Forbidden secret-looking keys that must never appear inside `snapshots.*` in settings.json. */
 const FORBIDDEN_SETTINGS_CREDENTIAL_KEYS = new Set([
 	"credential",
@@ -139,7 +156,10 @@ const VALID_SNAPSHOT_COMPRESSIONS = new Set<string>(["zstd", "none"]);
 
 /** Raw snapshot settings shape as read from `settings.json` or passed from CLI/SDK/RPC. */
 export interface RawSnapshotSettingsInput {
+	/** RPC, SDK, CLI and environment layers: whether snapshots are turned on. In settings.json it is the ignored 0.10 key. */
 	readonly enabled?: boolean;
+	/** settings.json only: whether snapshots are turned on. */
+	readonly on?: boolean;
 	readonly storage?: string;
 	readonly baseStorage?: string;
 	readonly chain?: string;
@@ -183,7 +203,7 @@ export interface SnapshotConfigResolutionInput {
 }
 
 export interface ResolvedSnapshotStorageConfig {
-	/** What the highest layer that sets `snapshots.enabled` asks for. */
+	/** Whether the highest layer that turns snapshots on or off asks for them (`snapshots.on` in settings.json). */
 	readonly enabled: boolean;
 	/** The layer `enabled` came from. */
 	readonly enabledSource: SnapshotSettingLayer;
@@ -326,11 +346,13 @@ export function resolveSnapshotStorageConfig(
 	const allowedSources = parseAllowedSettingsSources(env);
 	const layerAllowed = (source: SnapshotSettingLayer): boolean =>
 		allowedSources === undefined || allowedSources.has(source);
-	const effectiveGlobal = layerAllowed("global") ? input.globalSettings : undefined;
-	const trustedProject = layerAllowed("project") && input.projectTrusted === true ? input.projectSettings : undefined;
+	const globalFile = layerAllowed("global") ? input.globalSettings : undefined;
+	const projectFile = layerAllowed("project") && input.projectTrusted === true ? input.projectSettings : undefined;
 
-	assertNoInlineSecretsInSettingsLayer(effectiveGlobal, "global");
-	assertNoInlineSecretsInSettingsLayer(trustedProject, "project");
+	assertNoInlineSecretsInSettingsLayer(globalFile, "global");
+	assertNoInlineSecretsInSettingsLayer(projectFile, "project");
+	const effectiveGlobal = settingsFileLayer(globalFile);
+	const trustedProject = settingsFileLayer(projectFile);
 
 	const cwd = input.cwd ?? process.cwd();
 	const agentDir = input.agentDir ?? defaultSnapshotAgentDir(env);
@@ -375,12 +397,16 @@ export function resolveSnapshotStorageConfig(
 
 	const enabledPicked = pick("enabled");
 	if (enabledPicked.value !== undefined && typeof enabledPicked.value !== "boolean") {
+		const field =
+			enabledPicked.source === "global" || enabledPicked.source === "project"
+				? `snapshots.${SNAPSHOTS_ON_SETTING}`
+				: "snapshots.enabled";
 		throw new SnapshotConfigError({
 			code: "invalid-setting",
 			source: enabledPicked.source === "default" ? "settings" : enabledPicked.source,
-			field: "snapshots.enabled",
-			summary: `Invalid snapshots.enabled value "${String(enabledPicked.value)}"`,
-			hint: "Set snapshots.enabled to true or false.",
+			field,
+			summary: `Invalid ${field} value "${String(enabledPicked.value)}"`,
+			hint: `Set ${field} to true or false.`,
 		});
 	}
 	const enabled = (enabledPicked.value as boolean | undefined) ?? SETTINGS_DEFAULTS.snapshots.enabled;
@@ -583,8 +609,15 @@ export function resolveSnapshotStorageConfig(
 			}
 		}
 	};
-	collectRemovedFrom(effectiveGlobal, "global");
-	collectRemovedFrom(trustedProject, "project");
+	const collectLegacyEnabled = (raw: RawSnapshotSettingsInput | undefined, source: SnapshotSettingLayer): void => {
+		if (raw !== undefined && raw !== null && typeof raw === "object" && raw.enabled !== undefined) {
+			removedSettings.push({ key: "snapshots.enabled", source, message: LEGACY_SNAPSHOTS_ENABLED_MESSAGE });
+		}
+	};
+	collectLegacyEnabled(globalFile, "global");
+	collectRemovedFrom(globalFile, "global");
+	collectLegacyEnabled(projectFile, "project");
+	collectRemovedFrom(projectFile, "project");
 
 	const credentialFile =
 		typeof credFilePicked.value === "string" && credFilePicked.value.trim() !== ""
@@ -686,8 +719,8 @@ export function resolveSnapshotEnabledRequest(input: SnapshotConfigResolutionInp
 		["sdk", input.sdk?.enabled],
 		["cli", input.cli?.enabled],
 		["env", envEnabled],
-		["project", input.projectTrusted === true ? input.projectSettings?.enabled : undefined],
-		["global", input.globalSettings?.enabled],
+		["project", input.projectTrusted === true ? input.projectSettings?.[SNAPSHOTS_ON_SETTING] : undefined],
+		["global", input.globalSettings?.[SNAPSHOTS_ON_SETTING]],
 	];
 	for (const [source, value] of candidates) {
 		if (layerAllowed(source) && typeof value === "boolean") return { enabled: value, source };

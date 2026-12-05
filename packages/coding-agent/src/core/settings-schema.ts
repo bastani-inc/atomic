@@ -56,10 +56,18 @@ function positiveSafeInteger(options: { default: number; description: string }) 
 }
 
 const SnapshotSettingsSchema = Type.Object({
+	on: Type.Optional(
+		Type.Boolean({
+			description:
+				"Turn worktree snapshots on. They are saved only when snapshots.storage is also set. `atomic snapshots on` and `off` write this key.",
+			default: SETTINGS_DEFAULTS.snapshots.enabled,
+		}),
+	),
 	enabled: Type.Optional(
 		Type.Boolean({
-			description: "Record worktree snapshots so sessions can resume with their repository state.",
-			default: SETTINGS_DEFAULTS.snapshots.enabled,
+			description:
+				"The switch of Atomic 0.10's older snapshots. Ignored since 0.11: it no longer turns snapshots on. Use snapshots.on.",
+			deprecated: true,
 		}),
 	),
 	storage: Type.Optional(

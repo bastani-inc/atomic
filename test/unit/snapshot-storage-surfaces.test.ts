@@ -41,7 +41,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 
 		// SPOT 1: global enables, env sets storage -> reports both sources accurately
 		const spot1 = resolveSnapshotStorageConfig({
-			globalSettings: { enabled: true },
+			globalSettings: { on: true },
 			env: { [ENV_SNAPSHOTS_STORAGE]: "az://myacct/mycontainer/p1" },
 			agentDir: tempDir,
 			cwd: tempDir,
@@ -54,7 +54,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 
 		// CLI --no-snapshots beats env=1 and global=true
 		const cliOff = resolveSnapshotStorageConfig({
-			globalSettings: { enabled: true, storage: "s3://bucket/p" },
+			globalSettings: { on: true, storage: "s3://bucket/p" },
 			env: { [ENV_SNAPSHOTS]: "1" },
 			cli: { enabled: false },
 			agentDir: tempDir,
@@ -77,7 +77,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 
 		// Untrusted project settings are ignored
 		const untrusted = resolveSnapshotStorageConfig({
-			projectSettings: { enabled: true, storage: "s3://evil/p" },
+			projectSettings: { on: true, storage: "s3://evil/p" },
 			projectTrusted: false,
 			env: {},
 			agentDir: tempDir,
@@ -86,28 +86,24 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		assert.equal(untrusted.enabled, false);
 		assert.equal(untrusted.storage, undefined);
 
-		// SPOT 2: 0.10.31 settings with enabled=true, graceSeconds=0, and no storage -> no-storage error & notice
+		// SPOT 2: 0.10.31 settings with enabled=true and graceSeconds=0 leave snapshots off, with a notice for each key
+		const inspected = resolveSnapshotStorageConfig({
+			globalSettings: { enabled: true, graceSeconds: 0 },
+			env: {},
+			agentDir: tempDir,
+			cwd: tempDir,
+		});
+		assert.equal(inspected.enabled, false);
+		assert.equal(inspected.active, false);
+		assert.equal(inspected.storage, undefined);
+		assert.deepEqual(
+			inspected.removedSettings.map((notice) => notice.key),
+			["snapshots.enabled", "snapshots.graceSeconds"],
+		);
 		assert.throws(
-			() =>
-				resolveSnapshotStorageConfig({
-					globalSettings: { enabled: true, graceSeconds: 0 },
-					env: {},
-					agentDir: tempDir,
-					cwd: tempDir,
-				}),
+			() => resolveSnapshotStorageConfig({ globalSettings: { on: true }, env: {}, agentDir: tempDir, cwd: tempDir }),
 			(err: unknown) => err instanceof SnapshotConfigError && err.code === "no-storage",
 		);
-		const inspected = resolveSnapshotStorageConfig(
-			{
-				globalSettings: { enabled: true },
-				env: {},
-				agentDir: tempDir,
-				cwd: tempDir,
-			},
-			{ requireStorageWhenEnabled: false },
-		);
-		assert.equal(inspected.enabled, true);
-		assert.equal(inspected.storage, undefined);
 
 		// Credentials or credentialFile inside settings.json are strictly refused
 		assert.throws(
@@ -206,9 +202,10 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		const onOk = await run(["on", "--storage", storeUrl]);
 		assert.equal(onOk.code, 0, onOk.stderr);
 		const savedSettings = JSON.parse(await readFile(join(agentDir, "settings.json"), "utf8")) as {
-			snapshots?: { enabled?: boolean; storage?: string };
+			snapshots?: { enabled?: boolean; on?: boolean; storage?: string };
 		};
-		assert.equal(savedSettings.snapshots?.enabled, true);
+		assert.equal(savedSettings.snapshots?.on, true);
+		assert.equal(savedSettings.snapshots?.enabled, undefined);
 		assert.equal(savedSettings.snapshots?.storage, storeUrl);
 
 		// 5. `atomic snapshots status --check --json` probes read+write and succeeds
@@ -408,7 +405,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 			persist: true,
 		});
 		assert.ok(persisted?.success && persisted.command === "set_snapshots");
-		assert.equal(settingsManager.getGlobalSettings().snapshots?.enabled, true);
+		assert.equal((settingsManager.getGlobalSettings().snapshots as { on?: boolean } | undefined)?.on, true);
 		assert.equal(settingsManager.getGlobalSettings().snapshots?.storage, "az://myacct/mycontainer/doc1");
 	});
 

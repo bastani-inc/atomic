@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	type AgentSessionEvent,
 	createAgentSession,
@@ -79,9 +80,9 @@ async function cli(args: string[], cwd: string, agentDir: string) {
 	return { code, stdout: stdout.join("\n"), stderr: stderr.join("\n") };
 }
 
-describe("upgrading from Atomic 0.10.31: snapshots stay off until snapshot storage is set", () => {
+describe("upgrading from Atomic 0.10.31: a leftover snapshots.enabled never turns snapshots on", () => {
 	for (const settingsFixture of ["settings-enabled.json", "settings-include-untracked.json", "settings-full.json"]) {
-		test(`${settingsFixture}: every surface says snapshots are requested but nothing is saved, and nothing is written`, async () => {
+		test(`${settingsFixture}: every surface says snapshots are off and why, and nothing is written`, async () => {
 			const { agentDir, repo, database, snapshotRows } = await upgradedAgentDir(settingsFixture);
 			const rowsBefore = await snapshotRows();
 			assert.deepEqual(rowsBefore, {
@@ -97,17 +98,22 @@ describe("upgrading from Atomic 0.10.31: snapshots stay off until snapshot stora
 			assert.equal(text.code, 0, text.stderr);
 			assert.match(
 				text.stdout,
-				/^Requested: on \(global settings[^\n]*\) · Storage: not configured · Snapshots: off, nothing is being saved$/m,
+				/^Requested: off \(snapshots\.enabled from Atomic 0\.10 is ignored\) · Snapshots: off$/m,
+			);
+			assert.match(
+				text.stdout,
+				/^Removed setting \(snapshots\.enabled, global\): `snapshots\.enabled` is the switch of Atomic 0\.10's older snapshots and no longer turns snapshots on\. To turn worktree snapshots on, run `atomic snapshots on --storage <url>`/m,
 			);
 			assert.doesNotMatch(text.stdout, /^Snapshots: on/m);
 			const json = JSON.parse((await cli(["status", "--json"], repo, agentDir)).stdout) as Record<string, unknown>;
-			assert.equal(json.enabled, true);
+			assert.equal(json.enabled, false);
 			assert.equal(json.active, false);
-			assert.equal(json.source, "global");
-			assert.equal((json.configError as { code?: string } | undefined)?.code, "no-storage");
+			assert.equal(json.source, "default");
+			assert.equal(json.configError, null);
 			const removed = ((json.removedSettings as { key: string }[] | undefined) ?? []).map((notice) => notice.key);
+			assert.equal(removed[0], "snapshots.enabled");
 			if (settingsFixture === "settings-include-untracked.json") {
-				assert.deepEqual(removed, ["snapshots.includeUntracked"]);
+				assert.deepEqual(removed, ["snapshots.enabled", "snapshots.includeUntracked"]);
 			}
 			if (settingsFixture === "settings-full.json") {
 				for (const key of [
@@ -136,7 +142,7 @@ describe("upgrading from Atomic 0.10.31: snapshots stay off until snapshot stora
 			});
 			cleanups.push(() => created.session.dispose());
 			assert.ok(created.snapshotRestore?.status === "conversation-only", JSON.stringify(created.snapshotRestore));
-			assert.equal(created.snapshotRestore.why, "no-storage");
+			assert.equal(created.snapshotRestore.why, "snapshots-off");
 
 			const events: AgentSessionEvent[] = [];
 			cleanups.push(created.session.subscribe((event) => events.push(event)));
@@ -145,13 +151,13 @@ describe("upgrading from Atomic 0.10.31: snapshots stay off until snapshot stora
 			assert.equal(notices.length, 1);
 			assert.match(
 				notices[0]?.type === "snapshot_restored" ? (notices[0].notice ?? "") : "",
-				/^Snapshots are turned on in settings\.json, but no snapshot storage is set, so no snapshots are being saved/,
+				/^`snapshots\.enabled` is the switch of Atomic 0\.10's older snapshots and no longer turns snapshots on\./,
 			);
 
 			const status = await created.session.snapshots.status();
-			assert.equal(status.enabled, true);
+			assert.equal(status.enabled, false);
 			assert.equal(status.active, false);
-			assert.equal(status.configError?.code, "no-storage");
+			assert.equal(status.configError, undefined);
 
 			const handler = createRpcCommandHandler({
 				runtimeHost: { services: { agentDir, cwd: repo } } as never,
@@ -162,9 +168,9 @@ describe("upgrading from Atomic 0.10.31: snapshots stay off until snapshot stora
 			});
 			const state = await handler({ id: "1", type: "get_state" });
 			assert.ok(state?.success && state.command === "get_state");
-			assert.equal(state.data.snapshots?.enabled, true);
+			assert.equal(state.data.snapshots?.enabled, false);
 			assert.equal(state.data.snapshots?.active, false);
-			assert.equal(state.data.snapshots?.configError?.code, "no-storage");
+			assert.equal(state.data.snapshots?.configError, undefined);
 
 			assert.deepEqual(await snapshotRows(), rowsBefore);
 			assert.deepEqual(snapshotFiles(agentDir), filesBefore);
@@ -179,6 +185,31 @@ describe("upgrading from Atomic 0.10.31: snapshots stay off until snapshot stora
 			);
 		});
 	}
+
+	test("setting storage later does not turn snapshots on through the old key; atomic snapshots on does, and drops the old key", async () => {
+		const { agentDir, repo } = await upgradedAgentDir("settings-enabled.json");
+		const storage = pathToFileURL(makeTempDir("atomic-upgrade-store-")).href;
+		assert.equal((await cli(["storage", storage], repo, agentDir)).code, 0);
+		const afterStorage = JSON.parse((await cli(["status", "--json"], repo, agentDir)).stdout) as Record<
+			string,
+			unknown
+		>;
+		assert.equal(afterStorage.enabled, false);
+		assert.equal(afterStorage.active, false);
+		assert.equal(afterStorage.storage, storage);
+
+		const turnedOn = await cli(["on"], repo, agentDir);
+		assert.equal(turnedOn.code, 0, turnedOn.stderr);
+		const settings = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8")) as {
+			snapshots: Record<string, unknown>;
+		};
+		assert.equal(settings.snapshots.on, true);
+		assert.equal("enabled" in settings.snapshots, false);
+		const afterOn = JSON.parse((await cli(["status", "--json"], repo, agentDir)).stdout) as Record<string, unknown>;
+		assert.equal(afterOn.enabled, true);
+		assert.equal(afterOn.active, true);
+		assert.equal(afterOn.removedSettings, null);
+	});
 
 	test("a fresh install with no settings file has snapshots off on every surface", async () => {
 		const agentDir = makeTempDir("atomic-fresh-agent-");

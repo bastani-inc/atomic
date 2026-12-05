@@ -404,7 +404,10 @@ export interface RpcResourceExtension {
 }
 
 export interface RpcSnapshotsState {
-	/** Whether snapshots are turned on: what the highest layer that sets `snapshots.enabled` asks for. */
+	/**
+	 * Whether snapshots are turned on, as the highest layer that says so asks: RPC or SDK `enabled`, `--snapshots`,
+	 * `ATOMIC_SNAPSHOTS`, or `snapshots.on` in settings.json.
+	 */
 	readonly enabled: boolean;
 	/** True only when snapshots are turned on AND snapshot storage is valid: snapshots are being saved. */
 	readonly active: boolean;
