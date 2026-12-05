@@ -4,6 +4,7 @@ import {
 	type ClassifierContext,
 	getServiceTierCost,
 	type ImageContent,
+	type ImageGenerationErrorData,
 	type ImagesContext,
 	isModelType,
 	type ModelsRequestAuth,
@@ -405,7 +406,18 @@ function preview(args: unknown): string {
 interface ModelCallResult {
 	stopReason: "stop" | "error" | "aborted";
 	errorMessage?: string;
+	/** An image call's typed failure. */
+	error?: ImageGenerationErrorData;
+	/** A classifier call's HTTP status and error code, as its transport reported them. */
+	code?: string;
 	usage?: Usage;
+}
+/** `value` with every string in it, at any depth, passed through `redact`. */
+function redactStrings<T>(value: T, redact: (text: string) => string): T {
+	if (typeof value === "string") return redact(value) as T;
+	if (Array.isArray(value)) return value.map((item) => redactStrings(item, redact)) as T;
+	if (value === null || typeof value !== "object") return value;
+	return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactStrings(item, redact)])) as T;
 }
 function createLimiter(limit: number) {
 	let active = 0;
@@ -581,11 +593,14 @@ function modelGlobals(
 		const result = await limit(() => run(model, checked, checkedOptions, observeRequestAuth));
 		record.durationMs = performance.now() - start;
 		record.status = result.stopReason === "stop" ? "ok" : result.stopReason === "aborted" ? "cancelled" : "error";
+		const redact = (text: string) =>
+			showsUnmaskableSecret(text, sentSecrets) ? WITHHELD_ERROR_TEXT : redactRequestErrorText(text, sentSecrets);
+		// Every copy of the failure the script receives: the text, an image call's typed error, a classifier's code.
+		if (result.error !== undefined) result.error = redactStrings(result.error, redact);
+		if (result.code !== undefined) result.code = redact(result.code);
 		if (result.errorMessage) {
 			// Redact before cutting: a cut credential may no longer look like one.
-			result.errorMessage = showsUnmaskableSecret(result.errorMessage, sentSecrets)
-				? WITHHELD_ERROR_TEXT
-				: redactRequestErrorText(result.errorMessage, sentSecrets);
+			result.errorMessage = redact(result.errorMessage);
 			record.error = result.errorMessage.slice(0, 500);
 		}
 		if (result.usage) {
