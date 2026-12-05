@@ -54,16 +54,18 @@ const MIN_ANYWHERE_SECRET_LENGTH = 8;
 /** Characters that join a short credential to the text around it: letters, digits, `_` and `-`. */
 const JOINING = "A-Za-z0-9_-";
 
-/** `secret` and its JSON-escaped and URL-encoded forms. */
+/**
+ * `secret` and its JSON-escaped and URL-encoded forms. A form `secret` cannot take, such as the URL encoding of a lone
+ * surrogate, is left out.
+ */
 function secretForms(secret: string): string[] {
-	return [
-		...new Set([
-			secret,
-			JSON.stringify(secret).slice(1, -1),
-			secret.replaceAll("/", "\\/"),
-			encodeURIComponent(secret),
-		]),
-	];
+	const forms = [secret, JSON.stringify(secret).slice(1, -1), secret.replaceAll("/", "\\/")];
+	try {
+		forms.push(encodeURIComponent(secret));
+	} catch {
+		// Not well-formed UTF-16, so no request could have sent it URL-encoded.
+	}
+	return [...new Set(forms)];
 }
 
 /**

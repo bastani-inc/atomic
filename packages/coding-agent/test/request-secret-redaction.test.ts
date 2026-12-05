@@ -47,6 +47,13 @@ describe("request credentials in error text (#7062)", () => {
 		assert.equal(redactRequestErrorText(text, ["test"]), expected);
 	});
 
+	it.each([
+		["short", "ab\uD800cd"],
+		["long", "abcdefgh\uD800ijklmn"],
+	])("masks a %s key that holds a lone surrogate without failing", (_length, key) => {
+		assert.equal(redactRequestErrorText(`bad key ${key} here`, [key]), "bad key [redacted] here");
+	});
+
 	it("never masks a key shorter than 4 characters by value", () => {
 		assert.equal(redactRequestErrorText("HTTP 429 from x", ["429", "x"]), "HTTP 429 from x");
 	});
