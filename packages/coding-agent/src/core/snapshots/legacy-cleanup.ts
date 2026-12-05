@@ -263,40 +263,43 @@ export async function sweepLegacySessionInJsonl(
 			}
 		}
 
-		const content = await readFile(sessionFilePath, "utf8");
-		if (!content.includes(`"${LEGACY_SNAPSHOT_ENTRY_TYPE}"`)) {
+		// Lines are kept as the bytes they are: only old entries are replaced, so bytes that are not valid UTF-8, such
+		// as a torn last line, stay as written.
+		const content = await readFile(sessionFilePath);
+		const marker = Buffer.from(`"${LEGACY_SNAPSHOT_ENTRY_TYPE}"`, "utf8");
+		if (content.indexOf(marker) === -1) {
 			return { rewritten: false, tombstonedEntries: 0, skippedReason: "no-legacy-entries" };
 		}
-		const lines = content.split("\n");
 		let tombstonedEntries = 0;
-		const rewrittenLines: string[] = [];
-
-		for (let i = 0; i < lines.length; i += 1) {
-			const line = lines[i]!;
-			if (line.trim() === "") {
-				rewrittenLines.push(line);
-				continue;
+		const rewrittenParts: Buffer[] = [];
+		for (let start = 0; start <= content.length; ) {
+			const newline = content.indexOf(0x0a, start);
+			const end = newline === -1 ? content.length : newline;
+			const line = content.subarray(start, end);
+			let replacement: Buffer | undefined;
+			if (line.indexOf(marker) !== -1) {
+				let parsed: unknown;
+				try {
+					parsed = JSON.parse(line.toString("utf8"));
+				} catch {
+					parsed = undefined;
+				}
+				if (
+					isLegacySnapshotEntry(parsed) &&
+					typeof (parsed as { id?: unknown }).id === "string" &&
+					((parsed as { parentId?: unknown }).parentId === null ||
+						typeof (parsed as { parentId?: unknown }).parentId === "string") &&
+					typeof (parsed as { timestamp?: unknown }).timestamp === "string"
+				) {
+					const raw = parsed as { id: string; parentId: string | null; timestamp: string };
+					replacement = Buffer.from(JSON.stringify(tombstoneLegacyEntry(raw)), "utf8");
+					tombstonedEntries += 1;
+				}
 			}
-			let parsed: unknown;
-			try {
-				parsed = JSON.parse(line);
-			} catch {
-				rewrittenLines.push(line);
-				continue;
-			}
-			if (
-				isLegacySnapshotEntry(parsed) &&
-				typeof (parsed as { id?: unknown }).id === "string" &&
-				((parsed as { parentId?: unknown }).parentId === null ||
-					typeof (parsed as { parentId?: unknown }).parentId === "string") &&
-				typeof (parsed as { timestamp?: unknown }).timestamp === "string"
-			) {
-				const raw = parsed as { id: string; parentId: string | null; timestamp: string };
-				rewrittenLines.push(JSON.stringify(tombstoneLegacyEntry(raw)));
-				tombstonedEntries += 1;
-			} else {
-				rewrittenLines.push(line);
-			}
+			rewrittenParts.push(replacement ?? line);
+			if (newline === -1) break;
+			rewrittenParts.push(content.subarray(newline, newline + 1));
+			start = newline + 1;
 		}
 
 		if (tombstonedEntries === 0) {
@@ -307,7 +310,7 @@ export async function sweepLegacySessionInJsonl(
 		const tmp = join(dir, `.legacy-sweep-${process.pid}-${randomUUID()}.tmp`);
 		const handle = await open(tmp, "wx", 0o600);
 		try {
-			await handle.writeFile(rewrittenLines.join("\n"), "utf8");
+			await handle.writeFile(Buffer.concat(rewrittenParts));
 			await handle.sync();
 		} catch (error) {
 			await handle.close().catch(() => {});
