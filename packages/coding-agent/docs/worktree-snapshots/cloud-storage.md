@@ -455,6 +455,8 @@ Chain heads (`heads/CHAIN_ID.json`) stay plaintext so cloud conditional compare-
 - **Object sizes and timestamps:** Byte lengths and last-modified times of stored objects.
 - **Chain and generation structure:** Which chains exist, how many generations each chain has, and when saves occur.
 
+Client-side encryption applies only to objects stored in snapshot storage—not the local mounted worktree, active disk images (`snapshots.imageDir`), cached prepared base images (`snapshots.baseCacheDir`), or the local read-through object cache (`snapshots.cacheDir`, which stores plaintext verified objects). Protect the machine's local storage with full-disk encryption and OS permissions (and set `snapshots.cacheMaxBytes` to `0` if you want to disable the local object cache).
+
 ### Rotate prefix-scoped credential files
 
 Pass the credential file path with `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE` or `--snapshots-credential-file PATH` (never in `settings.json`). The host writes one JSON object atomically (`write`, `fsync`, `rename`) using one of the following exact shapes with an ISO-8601 UTC `expiresAt`:
