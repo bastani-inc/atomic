@@ -356,8 +356,8 @@ function parseArgumentList(args: string[], starts: number[]): Args {
 
 const BUILTIN_TOOL_HELP_DESCRIPTIONS: Record<BuiltinHelpToolName, string> = {
 	read: "Read path selectors (files, dirs, archives, URLs) (default)",
-	bash: "Execute shell commands (default)",
-	powershell: "Execute PowerShell commands on Windows (default where PowerShell is installed)",
+	bash: "Run shell commands (default)",
+	powershell: "Run PowerShell commands on Windows (default on Windows when PowerShell is installed)",
 	kill: "Stop a background shell or history task by its task ID (default)",
 	edit: "Edit files with find/replace (default)",
 	write: "Create or overwrite writable path selectors (default)",
