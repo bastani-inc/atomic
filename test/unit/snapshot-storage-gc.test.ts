@@ -18,7 +18,7 @@ import {
 	type SnapshotObjectStore,
 } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
 
-describe("Snapshot publication and mark-and-sweep GC (TLC-verified protocol)", () => {
+describe("Snapshot publication and mark-and-sweep GC", () => {
 	let tempDir: string;
 
 	beforeEach(async () => {
@@ -95,11 +95,11 @@ describe("Snapshot publication and mark-and-sweep GC (TLC-verified protocol)", (
 		assert.ok(afterForget.deleted.includes(liveKey));
 	});
 
-	it("closes the TLC slow-writer stall counterexample via post-manifest re-stamp + conditional delete", async () => {
+	it("keeps a slow writer's blob via post-manifest re-stamp + conditional delete", async () => {
 		const root = join(tempDir, "store");
 		const base = new LocalSnapshotObjectStore(root);
 
-		// Controlled store clock simulating the exact TLC trace:
+		// Controlled store clock replaying a slow writer racing the collector:
 		// t=2: writer uploads b1; writer stalls until t=6; collector scans at t=6 (b1 age=4 >= grace=4);
 		// writer writes manifest at t=6 -> post-manifest re-stamp detects m - τ = 4 >= grace/2 -> re-stamps b1!
 		// collector's pending conditional delete with old ETag then runs and MUST skip b1!
@@ -319,7 +319,7 @@ describe("Snapshot publication and mark-and-sweep GC (TLC-verified protocol)", (
 		assert.equal(res.headGeneration, 1);
 	});
 
-	it("anchors τ to a lower bound of object lastModified (closing GC-τ stall between touch and head)", async () => {
+	it("anchors τ to a lower bound of object lastModified (a writer stalled between touch and head)", async () => {
 		const root = join(tempDir, "store");
 		const base = new LocalSnapshotObjectStore(root);
 
@@ -328,7 +328,7 @@ describe("Snapshot publication and mark-and-sweep GC (TLC-verified protocol)", (
 		const key = dataObjectKey(hash);
 		await base.putIfAbsent(key, data, { sha256: hash, size: data.byteLength });
 
-		// Simulate exact TLC trace (Grace=4, Half=2):
+		// Replay a writer stalled between touch and head (Grace=4, Half=2):
 		// t=1: deduped object touched -> its actual lastModified is t=1.
 		// Writer stalls until t=5 BEFORE head() runs -> head() returns Date=5 (storeNow=5) while lastModified=1!
 		// Collector runs at t=5 (age = 4 >= grace=4) and schedules conditional delete.
