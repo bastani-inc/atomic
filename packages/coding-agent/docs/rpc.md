@@ -104,7 +104,7 @@ Node's `readline` module is **not** protocol-compliant because it splits on `U+2
 
 ## Worktree snapshots over RPC
 
-Worktree snapshots are off by default on fresh installs and after upgrading from 0.10.x. In RPC mode, snapshots are effectively on (`active: true` in `get_state.snapshots`) only when requested on (`enabled: true`) and backed by valid `storage`. If snapshots are requested on without valid storage, Atomic writes no snapshot data anywhere, reports one clear notice (and populates `get_state.snapshots.configError`), and keeps the RPC session running normally.
+Worktree snapshots are off by default on fresh installs and after upgrading from 0.10.x. In RPC mode, snapshots are effectively on (`active: true` in `get_state.snapshots`) only when requested on (`on: true`) and backed by valid `storage`. If snapshots are requested on without valid storage, Atomic writes no snapshot data anywhere, reports one clear notice (and populates `get_state.snapshots.configError`), and keeps the RPC session running normally.
 
 Hosts running RPC inside untrusted workspaces should also set `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags` so project or user `settings.json` files can't override snapshot storage or `mountHelper`.
 
@@ -112,8 +112,8 @@ The following RPC commands manage worktree snapshots for the active session:
 
 | Command | Purpose |
 | --- | --- |
-| `set_snapshots` | Updates session-scoped snapshot configuration (`enabled`, `storage`, `chain`, `credential`) without writing `settings.json` unless `"persist": true` is passed. Secrets in `credential` stay in memory and are never written to disk or echoed back. |
-| `get_state` | Returns `data.snapshots` showing both `enabled` (requested) and `active` (effective) state, provenance (`source`, `storageSource`, `chainSource`), storage URL and type, active engine, non-secret `credential` metadata (`type`, `expiresAt`, `source`), `last` snapshot summary, and `configError` if misconfigured. |
+| `set_snapshots` | Updates session-scoped snapshot configuration (`on`, `storage`, `chain`, `credential`) without writing `settings.json` unless `"persist": true` is passed (passing `enabled` is refused with a typed error telling you to use `on`). Secrets in `credential` stay in memory and are never written to disk or echoed back. |
+| `get_state` | Returns `data.snapshots` showing both `on` (requested) and `active` (effective) state, provenance (`source`, `storageSource`, `chainSource`), storage URL and type, active engine, non-secret `credential` metadata (`type`, `expiresAt`, `source`), `last` snapshot summary, and `configError` if misconfigured. |
 | `save_snapshot` | Saves a quiesced disk-image snapshot (`reason`: `"manual"` or `"release"`, optional `stopBackgroundWork` and `newChain`) and responds only after objects, manifest, and chain head are durable. |
 | `list_snapshots` | Lists retained generations and the store head summary (including opaque `attestation`) for the active or named `chain`. |
 | `rollback_snapshot` | Restores an earlier generation (`to`: generation number or snapshot ID) and publishes a new head at `head + 1` after mount succeeds. |

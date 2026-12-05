@@ -362,7 +362,7 @@ const sessionManager = await SessionManager.open(store, savedSessionId);
 const { session, snapshotRestore } = await createAgentSession({
   sessionManager,
   snapshots: {
-    enabled: true,
+    on: true,
     storage: "az://ACCOUNT_NAME/atomic-snapshots/team-a",
   },
 });
