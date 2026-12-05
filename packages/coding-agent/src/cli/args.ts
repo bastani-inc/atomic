@@ -247,7 +247,7 @@ function parseArgumentList(args: string[], starts: number[]): Args {
 			if (i + 1 === args.length || args[i + 1]?.startsWith("-")) {
 				result.diagnostics.push({
 					type: "error",
-					message: "--snapshots-engine requires auto, metadata-only, clone-base, or content",
+					message: "--snapshots-engine requires auto, metadata-only, or content",
 				});
 				continue;
 			}
@@ -474,13 +474,13 @@ ${chalk.bold("Options:")}
   --storage <json>               Shared session storage selection for this process,
                                  in the same JSON form as the "storage" setting; never saved
   --storage-file <path>          Read the --storage selection from a JSON file
-  --snapshots                    Enable workspace snapshots for this run (requires snapshot storage)
-  --no-snapshots                 Disable workspace snapshots for this run
+  --snapshots                    Turn worktree snapshots on for this run (nothing is saved without snapshot storage)
+  --no-snapshots                 Turn worktree snapshots off for this run
   --snapshots-storage <url>      Snapshot storage URL (az://, abfss://, https://<acct>.blob.core.windows.net/..., s3://, gs://, file://)
   --snapshots-credential-file <path>
                                  Host-rotated JSON credential file for prefix-scoped snapshot storage access
   --snapshots-chain <id>         Snapshot chain key for worktrees shared across multiple sessions
-  --snapshots-engine <engine>    Snapshot engine (auto, metadata-only, clone-base, content)
+  --snapshots-engine <engine>    Snapshot engine (auto, metadata-only, content)
   --name, -n <name>              Set session display name
   --models <patterns>            Comma-separated model patterns for ctrl+p cycling
                                  Supports globs (anthropic/*, *sonnet*) and fuzzy matching
@@ -642,11 +642,22 @@ ${chalk.bold("Environment Variables:")}
   PI_* aliases are also supported for app-specific variables above.
   ATOMIC_STORAGE                   - Shared session storage selection JSON for sessions and Intercom (overridden by --storage)
   ATOMIC_SESSIONS_STORAGE          - Session-only storage selection JSON (cannot be combined with ${ENV_SESSION_DIR})
-  ATOMIC_SNAPSHOTS                 - Enable (1) or disable (0) workspace snapshots (default off)
+  ATOMIC_SNAPSHOTS                 - Turn worktree snapshots on (1) or off (0) (default off; nothing is saved without storage)
   ATOMIC_SNAPSHOTS_STORAGE         - Snapshot storage URL (az://, abfss://, https://<acct>.blob.core.windows.net/..., s3://, gs://, file://)
   ATOMIC_SNAPSHOTS_CREDENTIAL_FILE - Host-rotated JSON credential file for prefix-scoped snapshot storage access
+  ATOMIC_SNAPSHOTS_BASE_STORAGE    - Separate snapshot storage URL for shared prepared bases
+  ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE
+                                   - Credential file for ATOMIC_SNAPSHOTS_BASE_STORAGE
   ATOMIC_SNAPSHOTS_CHAIN           - Snapshot chain key for worktrees shared across multiple sessions
-  ATOMIC_SNAPSHOTS_ENGINE          - Snapshot engine (auto, metadata-only, clone-base, content)
+  ATOMIC_SNAPSHOTS_ENGINE          - Snapshot engine (auto, metadata-only, content)
+  ATOMIC_SNAPSHOTS_COMPRESSION     - Compression of stored snapshot data (zstd or none)
+  ATOMIC_SNAPSHOTS_IMAGE_DIR       - Folder for worktree disk images (default ~/.atomic/agent/snapshot-images)
+  ATOMIC_SNAPSHOTS_BASE_CACHE_DIR  - Folder for verified prepared base images (default ~/.atomic/agent/snapshot-bases)
+  ATOMIC_SNAPSHOTS_MOUNT_HELPER    - Mount helper socket (Unix) or named pipe (Windows) a host provides
+  ATOMIC_SNAPSHOTS_EXPECT          - Expected attestation a mount helper checks before mounting a restored image
+  ATOMIC_SNAPSHOTS_SETTINGS_SOURCES
+                                   - Comma-separated snapshot setting layers to read, e.g. env,flags to ignore
+                                     project and user settings.json for snapshots
   ATOMIC_SNAPSHOTS_ENCRYPTION_KEY  - Base64 or hex 32-byte key for optional client-side AES-256-GCM snapshot encryption
 
 ${chalk.bold("Built-in Tool Names:")}
