@@ -941,28 +941,28 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		const manifest = (history: unknown) =>
 			JSON.stringify({ version: 3, chain: "chain-x", snapshotId: "snap-1", generation: 1, blobs: [], history });
 
-		const cases: readonly (readonly [string, string, string?])[] = [
-			["manifestKey outside manifests/", head({ manifestKey: key })],
-			["manifestKey of another snapshot", head({ manifestKey: "manifests/snap-2.json" })],
-			[
-				"snapshotId that escapes its folder",
-				head({ snapshotId: "../snap-1", manifestKey: "manifests/../snap-1.json" }),
-			],
-			["manifestSha256 that is not a hash", head({ manifestSha256: "../x" })],
-			["generation that is not a number", head({ generation: "1" })],
-			["history that is not a list", head({}), manifest("snap-0")],
+		const cases: readonly (readonly [string, Record<string, unknown>, string?, RegExp?])[] = [
+			["manifestKey outside manifests/", { manifestKey: key }],
+			["manifestKey of another snapshot", { manifestKey: "manifests/snap-2.json" }],
+			["snapshotId that escapes its folder", { snapshotId: "../snap-1", manifestKey: "manifests/../snap-1.json" }],
+			["manifestSha256 that is not a hash", { manifestSha256: "../x" }],
+			["generation that is not a number", { generation: "1" }],
+			["history that is not a list", {}, manifest("snap-0"), /history/u],
 			[
 				"history record naming another object",
-				head({}),
+				{},
 				manifest([{ snapshotId: "snap-0", manifestKey: key, manifestSha256: goodSha }]),
+				/history/u,
 			],
 		];
-		for (const [label, headText, manifestText] of cases) {
-			await putText("heads/chain-x.json", headText);
-			if (manifestText !== undefined) await putText("manifests/snap-1.json", manifestText);
+		for (const [label, fields, manifestText, message] of cases) {
+			const manifestSha256 =
+				manifestText === undefined ? goodSha : await putText("manifests/snap-1.json", manifestText);
+			await putText("heads/chain-x.json", head({ manifestSha256, ...fields }));
 			await assert.rejects(
 				() => collectSnapshotStoreGarbage(store, { graceSeconds: 0, force: true }),
-				(err: unknown) => err instanceof SnapshotStoreError && err.code === "corrupt",
+				(err: unknown) =>
+					err instanceof SnapshotStoreError && err.code === "corrupt" && (message?.test(err.message) ?? true),
 				label,
 			);
 			assert.ok(await store.head(key), label);
@@ -1014,6 +1014,33 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		assert.deepEqual(atFloor.deleted, []);
 		const forced = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, force: true });
 		assert.deepEqual(forced.deleted, [orphanKey]);
+	});
+
+	it("deletes nothing when a manifest a live head names differs from the SHA-256 the head recorded", async () => {
+		const store = new LocalSnapshotObjectStore(join(tempDir, "store"));
+		const data = new TextEncoder().encode("blob-the-real-manifest-names");
+		const hash = sha256Bytes(data);
+		const published = await publishSnapshot(store, {
+			snapshotId: "snap-swapped",
+			blobs: [{ sha256: hash, size: data.byteLength, source: data }],
+			manifestBytes: new TextEncoder().encode(JSON.stringify({ version: 2, blobs: [hash] })),
+			chain: { chainId: "chain-swapped", writerId: "w", baseFingerprint: "f", expectedHeadGeneration: 0 },
+		});
+		const swapped = new TextEncoder().encode(JSON.stringify({ version: 2, blobs: [] }));
+		await store.deleteMany([published.manifestKey]);
+		await store.putIfAbsent(published.manifestKey, swapped, {
+			sha256: sha256Bytes(swapped),
+			size: swapped.byteLength,
+		});
+
+		await assert.rejects(
+			() => collectSnapshotStoreGarbage(store, { graceSeconds: 0, force: true }),
+			(err: unknown) =>
+				err instanceof SnapshotStoreError &&
+				err.code === "corrupt" &&
+				err.message.includes('"manifests/snap-swapped.json", named by chain head "heads/chain-swapped.json"'),
+		);
+		assert.ok(await store.head(dataObjectKey(hash)));
 	});
 
 	describe("prepared bases", () => {
