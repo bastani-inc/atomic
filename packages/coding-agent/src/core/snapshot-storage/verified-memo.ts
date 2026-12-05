@@ -14,8 +14,9 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { boundCacheRoot } from "./cache-root.js";
 
 const MAX_MEMORY_ENTRIES = 4096;
 
@@ -48,14 +49,27 @@ function memoFileName(location: string, key: string): string {
 
 export class SnapshotVerifiedMemo {
 	private readonly location: string;
-	private readonly memoDir: string | undefined;
+	private readonly cacheDir: string | undefined;
 	private readonly entries = new Map<string, VerifiedMemoRecord>();
 
 	/** `location` is the store's `snapshotCacheNamespace`. */
 	constructor(location: string, cacheDir?: string) {
 		this.location = location;
 		const trimmed = cacheDir?.trim();
-		this.memoDir = trimmed ? join(resolve(trimmed), "verified-memo") : undefined;
+		this.cacheDir = trimmed ? resolve(trimmed) : undefined;
+	}
+
+	/**
+	 * The memo directory under the cache root bound on first use, checked on every call to be a real directory;
+	 * undefined (memory only) when there is no cache directory or it can't be used safely.
+	 */
+	private async memoDir(): Promise<string | undefined> {
+		if (this.cacheDir === undefined) return undefined;
+		const root = await boundCacheRoot(this.cacheDir);
+		if (root === undefined) return undefined;
+		const dir = join(root, "verified-memo");
+		await mkdir(dir, { mode: 0o700 }).catch(() => {});
+		return (await lstat(dir).catch(() => undefined))?.isDirectory() ? dir : undefined;
 	}
 
 	private setMemory(key: string, record: VerifiedMemoRecord): void {
@@ -96,8 +110,9 @@ export class SnapshotVerifiedMemo {
 			return true;
 		}
 
-		if (this.memoDir === undefined) return false;
-		const path = join(this.memoDir, memoFileName(this.location, key));
+		const memoDir = await this.memoDir();
+		if (memoDir === undefined) return false;
+		const path = join(memoDir, memoFileName(this.location, key));
 		try {
 			const raw = await readFile(path, "utf8");
 			const parsed = JSON.parse(raw) as Partial<VerifiedMemoRecord>;
@@ -142,11 +157,11 @@ export class SnapshotVerifiedMemo {
 		};
 		this.setMemory(key, rec);
 
-		if (this.memoDir === undefined) return;
-		const target = join(this.memoDir, memoFileName(this.location, key));
+		const memoDir = await this.memoDir();
+		if (memoDir === undefined) return;
+		const target = join(memoDir, memoFileName(this.location, key));
 		const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
 		try {
-			await mkdir(this.memoDir, { recursive: true, mode: 0o700 });
 			await writeFile(tmp, JSON.stringify(rec), { mode: 0o600 });
 			await rename(tmp, target);
 		} catch {

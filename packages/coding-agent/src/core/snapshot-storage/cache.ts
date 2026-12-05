@@ -29,6 +29,7 @@ import {
 	utimes,
 } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { boundCacheRoot } from "./cache-root.js";
 import { SnapshotStoreError } from "./errors.js";
 import {
 	iterateSourceChunks,
@@ -108,8 +109,6 @@ class CacheDirectoryState {
 	readonly inFlightFills = new Map<string, { readonly staging: string; readonly done: Promise<FillOutcome> }>();
 	estimatedBytes: number | undefined;
 	bytesAddedSinceScan = 0;
-	/** Device and inode of `cacheDir` when first used; a different directory there later is never used. */
-	rootIdentity: string | undefined;
 	/** Bytes ever added in this process; a scan compares it before and after to catch fills it didn't list. */
 	bytesAddedTotal = 0;
 	pendingEviction: Promise<number> | undefined;
@@ -163,8 +162,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 	readonly writeProbe?: (payload: Uint8Array, signal?: AbortSignal) => Promise<void>;
 	private readonly inner: SnapshotObjectStore;
 	private readonly cacheDir: string;
-	private readonly storesDir: string;
-	private readonly namespaceDir: string;
+	private readonly namespace: string;
 	private readonly cacheMaxBytes: number;
 	private readonly writeThrough: boolean;
 	private readonly shared: CacheDirectoryState;
@@ -182,8 +180,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 			this.writeProbe = (payload, signal) => innerWriteProbe.call(inner, payload, signal);
 		}
 		this.cacheDir = resolve(options.cacheDir);
-		this.storesDir = join(this.cacheDir, "stores");
-		this.namespaceDir = join(this.storesDir, snapshotCacheNamespace(inner));
+		this.namespace = snapshotCacheNamespace(inner);
 		this.cacheMaxBytes = Math.max(0, options.cacheMaxBytes ?? DEFAULT_SNAPSHOT_CACHE_MAX_BYTES);
 		this.writeThrough = options.writeThrough ?? true;
 		this.shared = cacheDirectoryState(this.cacheDir);
@@ -208,18 +205,20 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		return digest !== undefined && this.cacheMaxBytes > 0 && sha256FromDataObjectKey(key) === digest;
 	}
 
-	private cachePathFor(sha256: string): string {
-		return join(this.namespaceDir, sha256.slice(0, 2), sha256);
-	}
-
 	/**
-	 * Checks, on every operation, that each directory level below the cache root is a real directory, creating
-	 * missing levels one at a time, so a link planted inside the cache never sends a read, write or unlink outside it.
+	 * Returns the cache file path for `sha256` after checking, on this operation, that the bound cache root and each
+	 * directory level below it are real directories (creating missing levels one at a time). Returns undefined when
+	 * the cache can't be used safely, so the read or write goes to the store: a link planted inside the cache, or a
+	 * cache root replaced after first use, never sends a read, write, or unlink outside it.
 	 */
-	private async ensureRealCacheDir(dir: string): Promise<boolean> {
+	private async entryPath(sha256: string): Promise<string | undefined> {
 		try {
-			if (!(await this.isSameCacheRoot())) return false;
-			for (const level of [this.storesDir, this.namespaceDir, dir]) {
+			const root = await boundCacheRoot(this.cacheDir);
+			if (root === undefined) return undefined;
+			const storesDir = join(root, "stores");
+			const namespaceDir = join(storesDir, this.namespace);
+			const shardDir = join(namespaceDir, sha256.slice(0, 2));
+			for (const level of [storesDir, namespaceDir, shardDir]) {
 				let info = await lstat(level).catch(() => undefined);
 				if (info === undefined) {
 					await mkdir(level, { mode: 0o700 }).catch((error: unknown) => {
@@ -227,30 +226,13 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 					});
 					info = await lstat(level);
 				}
-				if (!info.isDirectory()) return false;
+				if (!info.isDirectory()) return undefined;
 			}
+			return join(shardDir, sha256);
 		} catch {
 			// An unusable cache directory only costs the cache: reads go to the store.
-			return false;
+			return undefined;
 		}
-		return true;
-	}
-
-	/**
-	 * Confirms `cacheDir` is still the directory this process first used (same device and inode), creating it when
-	 * missing. The configured path and its parents are trusted; a directory swapped in later is not.
-	 */
-	private async isSameCacheRoot(): Promise<boolean> {
-		let info = await stat(this.cacheDir).catch(() => undefined);
-		if (info === undefined) {
-			await mkdir(this.cacheDir, { recursive: true, mode: 0o700 });
-			info = await stat(this.cacheDir);
-			this.shared.rootIdentity = undefined;
-		}
-		if (!info.isDirectory()) return false;
-		const identity = `${info.dev}:${info.ino}`;
-		this.shared.rootIdentity ??= identity;
-		return this.shared.rootIdentity === identity;
 	}
 
 	private async touchCacheEntry(path: string): Promise<void> {
@@ -302,8 +284,8 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		signal: AbortSignal | undefined,
 		use: (path: string) => Promise<T>,
 	): Promise<CacheUse<T>> {
-		const path = this.cachePathFor(sha256);
-		if (!(await this.ensureRealCacheDir(dirname(path)))) return { kind: "bypass" };
+		const path = await this.entryPath(sha256);
+		if (path === undefined) return { kind: "bypass" };
 		this.pin(path);
 		let staging: string | undefined;
 		try {
@@ -335,6 +317,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 				if (servePath === path && !isErrno(error, "ENOENT")) await this.dropEntry(path);
 				return { kind: "retry" };
 			}
+			signal?.throwIfAborted();
 			try {
 				const value = await use(servePath);
 				if (servePath === path) await this.touchCacheEntry(path);
@@ -418,9 +401,9 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		source: SnapshotByteSource,
 		signal?: AbortSignal,
 	): Promise<void> {
-		const path = this.cachePathFor(sha256);
 		try {
-			if (!(await this.ensureRealCacheDir(dirname(path)))) return;
+			const path = await this.entryPath(sha256);
+			if (path === undefined) return;
 			const existing = await lstat(path).catch(() => undefined);
 			if (existing?.isFile()) {
 				await this.touchCacheEntry(path);
@@ -461,6 +444,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 
 	async get(key: string, options?: SnapshotGetOptions): Promise<Uint8Array | undefined> {
 		const digest = this.requestDigest(key, options?.expectedSha256);
+		options?.signal?.throwIfAborted();
 		if (!this.usesCache(key, digest)) {
 			return this.getFromStore(key, digest, options);
 		}
@@ -468,7 +452,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 			if (options?.range !== undefined) {
 				return readFileRangeVerified(path, options.range, digest, this.url, key, options.signal);
 			}
-			const raw = await readFile(path);
+			const raw = await readFile(path, { signal: options?.signal });
 			const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
 			if (sha256Bytes(bytes) !== digest) {
 				throw new SnapshotStoreError({
@@ -490,6 +474,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 
 	async getToFile(key: string, destPath: string, options?: SnapshotGetToFileOptions): Promise<boolean> {
 		const digest = this.requestDigest(key, options?.expectedSha256);
+		options?.signal?.throwIfAborted();
 		if (!this.usesCache(key, digest)) {
 			return this.inner.getToFile(key, destPath, options);
 		}
@@ -683,11 +668,13 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 	 */
 	private async scanCacheEntries(removeStaleStaging: boolean): Promise<CacheEntry[]> {
 		const entries: CacheEntry[] = [];
-		if (!(await this.isSameCacheRoot().catch(() => false)) || !(await isRealDirectory(this.storesDir)))
-			return entries;
-		for (const location of await readdirIfPresent(this.storesDir)) {
+		const root = await boundCacheRoot(this.cacheDir);
+		if (root === undefined) return entries;
+		const storesDir = join(root, "stores");
+		if (!(await isRealDirectory(storesDir))) return entries;
+		for (const location of await readdirIfPresent(storesDir)) {
 			if (!location.isDirectory() || !HEX64.test(location.name)) continue;
-			const locationDir = join(this.storesDir, location.name);
+			const locationDir = join(storesDir, location.name);
 			for (const shard of await readdirIfPresent(locationDir)) {
 				if (!shard.isDirectory() || !HEX2.test(shard.name)) continue;
 				const shardDir = join(locationDir, shard.name);
