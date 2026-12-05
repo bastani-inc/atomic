@@ -1,7 +1,7 @@
 /**
  * Disk-image worktree snapshot capture (`saveSnapshot`), prepared-base lifecycle
  * (`prepareSnapshotBase`, `ensureSnapshotBase`, `initSnapshotWorktree`), generation history
- * (`listSnapshotGenerations`), read-only state (`snapshotState`), and status (`snapshotStatus`).
+ * (`listSnapshotGenerations`), read-only chain head (`snapshotHead`), and status (`snapshotStatus`).
  *
  * Manifest v3 stores `.bdiff` range data as fixed logical-bucket content-addressed chunks
  * (default 8 MiB, 4 KiB-aligned, per-chunk zstd level 1) so unchanged regions across generations
@@ -28,11 +28,12 @@ import {
 	publishSnapshot,
 	type RawSnapshotSettingsInput,
 	type ResolvedSnapshotStorageConfig,
+	type SnapshotConfigResolutionInput,
 	type SnapshotObjectStore,
 	type SnapshotRemovedSettingNotice,
-	type SnapshotSessionPointer,
+	type SnapshotSettingLayer,
 	sha256Bytes,
-	storageNotConfiguredError,
+	snapshotStorageError,
 	toOpenSnapshotBaseStoreOptions,
 	toOpenSnapshotObjectStoreOptions,
 } from "../snapshot-storage/index.js";
@@ -89,11 +90,11 @@ import {
 	type SnapshotCheckpointContext,
 	SnapshotError,
 	type SnapshotGenerationRecord,
+	type SnapshotHeadOptions,
+	type SnapshotHeadReport,
 	type SnapshotHeadSummary,
 	type SnapshotSaveReport,
 	type SnapshotSdkOptions,
-	type SnapshotStateOptions,
-	type SnapshotStateReport,
 	type SnapshotStatusOptions,
 	type SnapshotStatusReport,
 	toSnapshotError,
@@ -297,8 +298,17 @@ async function projectTrustAsync(cwd: string, agentDir: string): Promise<boolean
 	return globalOnly.getDefaultProjectTrust() === "always";
 }
 
-/** Loads SettingsManager (unless disabled by `ATOMIC_SETTINGS_SOURCES`) and resolves unified snapshot configuration. */
-export async function resolveEffectiveSnapshotConfig(options: {
+let cliSnapshotFlags: SnapshotSdkOptions | undefined;
+
+/**
+ * Records the `--snapshots`, `--no-snapshots` and `--snapshots-*` flags of this `atomic` run. They are the CLI layer of
+ * every session the run opens, unless a caller passes its own `cli` layer.
+ */
+export function setCliSnapshotFlags(flags: SnapshotSdkOptions | undefined): void {
+	cliSnapshotFlags = flags !== undefined && Object.keys(flags).length > 0 ? flags : undefined;
+}
+
+interface EffectiveSnapshotConfigOptions {
 	readonly cwd: string;
 	readonly agentDir?: string;
 	readonly env?: NodeJS.ProcessEnv;
@@ -307,7 +317,13 @@ export async function resolveEffectiveSnapshotConfig(options: {
 	readonly rpc?: SnapshotSdkOptions;
 	readonly chainOverride?: string;
 	readonly requireStorageWhenEnabled?: boolean;
-}): Promise<ResolvedSnapshotStorageConfig> {
+}
+
+/** Loads SettingsManager (unless disabled by `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES`) and the other layers for snapshot settings. */
+async function loadSnapshotSettingLayers(options: EffectiveSnapshotConfigOptions): Promise<{
+	readonly settings: SettingsManager;
+	readonly overrides: Pick<SnapshotConfigResolutionInput, "env" | "cli" | "sdk" | "rpc" | "agentDir" | "cwd">;
+}> {
 	const env = options.env ?? process.env;
 	const agentDir = options.agentDir ?? getAgentDir();
 	const allowedSources = parseAllowedSettingsSources(env);
@@ -323,25 +339,50 @@ export async function resolveEffectiveSnapshotConfig(options: {
 	} else {
 		settings = SettingsManager.inMemory();
 	}
-	const cliInput = sdkOptionsToRawInput(options.cli);
+	const cliInput = sdkOptionsToRawInput(options.cli ?? cliSnapshotFlags);
 	const sdkInput = sdkOptionsToRawInput(options.sdk);
 	const rpcInput = sdkOptionsToRawInput(options.rpc);
 	const sdkWithChain: RawSnapshotSettingsInput | undefined =
 		options.chainOverride !== undefined ? { ...(sdkInput ?? {}), chain: options.chainOverride } : sdkInput;
+	return {
+		settings,
+		overrides: {
+			env,
+			cwd: options.cwd,
+			agentDir,
+			...(cliInput ? { cli: cliInput } : {}),
+			...(sdkWithChain ? { sdk: sdkWithChain } : {}),
+			...(rpcInput ? { rpc: rpcInput } : {}),
+		},
+	};
+}
+
+/** Loads SettingsManager (unless disabled by `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES`) and resolves unified snapshot configuration. */
+export async function resolveEffectiveSnapshotConfig(
+	options: EffectiveSnapshotConfigOptions,
+): Promise<ResolvedSnapshotStorageConfig> {
 	try {
-		return settings.getSnapshotStorageConfig(
-			{
-				env,
-				cwd: options.cwd,
-				agentDir,
-				...(cliInput ? { cli: cliInput } : {}),
-				...(sdkWithChain ? { sdk: sdkWithChain } : {}),
-				...(rpcInput ? { rpc: rpcInput } : {}),
-			},
-			{ requireStorageWhenEnabled: options.requireStorageWhenEnabled ?? true },
-		);
+		const { settings, overrides } = await loadSnapshotSettingLayers(options);
+		return settings.getSnapshotStorageConfig(overrides, {
+			requireStorageWhenEnabled: options.requireStorageWhenEnabled ?? true,
+		});
 	} catch (error) {
 		throw toSnapshotError(error);
+	}
+}
+
+/**
+ * Whether snapshots were turned on, read leniently through the same trusted layers as `resolveEffectiveSnapshotConfig`,
+ * for reports that must still say what was asked for when another snapshot setting does not resolve.
+ */
+export async function resolveEffectiveSnapshotEnabledRequest(
+	options: EffectiveSnapshotConfigOptions,
+): Promise<{ readonly enabled: boolean; readonly source: SnapshotSettingLayer }> {
+	try {
+		const { settings, overrides } = await loadSnapshotSettingLayers(options);
+		return settings.getSnapshotEnabledRequest(overrides);
+	} catch {
+		return { enabled: false, source: "default" };
 	}
 }
 
@@ -352,7 +393,7 @@ export interface InternalSaveSnapshotOptions extends SaveSnapshotOptions {
 	readonly onBeforeManifestPut?: () => Promise<void> | void;
 }
 
-export interface InternalSnapshotStateOptions extends SnapshotStateOptions {
+export interface InternalSnapshotHeadOptions extends SnapshotHeadOptions {
 	readonly defaultChain?: string;
 	readonly cli?: SnapshotSdkOptions;
 	readonly rpc?: SnapshotSdkOptions;
@@ -745,31 +786,6 @@ export function appendGenerationHistory(
 	return combined;
 }
 
-/** Builds the tiny session-DB pointer (`custom/atomic.snapshot`, zero snapshot payload in SQLite/Postgres). */
-export function buildSessionSnapshotPointer(
-	manifest: BlockdiffImageManifestV3,
-	root: string,
-	storageUrl: string,
-	manifestKey: string,
-	manifestSha256: string,
-): SnapshotSessionPointer {
-	return {
-		version: 2,
-		snapshotId: manifest.snapshotId,
-		root,
-		storageUrl,
-		manifestKey,
-		manifestSha256,
-		baseFingerprint: manifest.base.rawSha256,
-		head: manifest.base.head ?? manifest.base.baseId,
-		branch: null,
-		remotes: manifest.base.repoUrl ? [manifest.base.repoUrl] : [],
-		engine: manifest.engine,
-		envHash: manifest.base.envHash,
-		capturedAt: manifest.createdAt,
-	};
-}
-
 /**
  * Lists every retained generation on a chain (`atomic snapshots list --json`), requiring only
  * hot-path read permissions (no `list` permission needed).
@@ -789,7 +805,7 @@ export async function listSnapshotGenerations(options: ListSnapshotGenerationsOp
 		requireStorageWhenEnabled: false,
 	});
 	if (!config.storage) {
-		throw toSnapshotError(storageNotConfiguredError("cli"));
+		throw toSnapshotError(snapshotStorageError(config));
 	}
 	const { stateDir } = await resolveWorktreeStateDir(config.imageDir, cwd);
 	const localMarker = await readChainMarker(stateDir);
@@ -837,7 +853,7 @@ export async function prepareSnapshotBase(
 	});
 	const baseStoreOpts = toOpenSnapshotBaseStoreOptions(config, options.env);
 	if (!baseStoreOpts && !config.storage) {
-		throw toSnapshotError(storageNotConfiguredError("cli"));
+		throw toSnapshotError(snapshotStorageError(config));
 	}
 	const store = await openSnapshotObjectStore(baseStoreOpts ?? toOpenSnapshotObjectStoreOptions(config, options.env));
 	try {
@@ -879,7 +895,7 @@ export async function ensureSnapshotBase(
 	});
 	const baseStoreOpts = toOpenSnapshotBaseStoreOptions(config, options.env);
 	if (!baseStoreOpts && !config.storage) {
-		throw toSnapshotError(storageNotConfiguredError("cli"));
+		throw toSnapshotError(snapshotStorageError(config));
 	}
 	const store = await openSnapshotObjectStore(baseStoreOpts ?? toOpenSnapshotObjectStoreOptions(config, options.env));
 	try {
@@ -927,7 +943,7 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 	});
 	const baseStoreOpts = toOpenSnapshotBaseStoreOptions(config, options.env);
 	if (!baseStoreOpts && !config.storage) {
-		throw toSnapshotError(storageNotConfiguredError("cli"));
+		throw toSnapshotError(snapshotStorageError(config));
 	}
 	const format = platformImageFormat();
 	const controller = resolveMountController({
@@ -1004,11 +1020,11 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
  * Checks whether the worktree's chain marker matches the remote chain head without creating a diff.
  * Returns a report rather than throwing on `snapshots-off` or configuration errors.
  */
-export async function snapshotState(options: SnapshotStateOptions): Promise<SnapshotStateReport> {
-	return snapshotStateInternal(options);
+export async function snapshotHead(options: SnapshotHeadOptions): Promise<SnapshotHeadReport> {
+	return snapshotHeadInternal(options);
 }
 
-export async function snapshotStateInternal(options: InternalSnapshotStateOptions): Promise<SnapshotStateReport> {
+export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions): Promise<SnapshotHeadReport> {
 	const mountPoint = resolve(options.cwd);
 	let resolvedChain = options.chain?.trim() || options.snapshots?.chain?.trim() || options.defaultChain?.trim() || "";
 	try {
@@ -2233,51 +2249,18 @@ export async function snapshotStatusInternal(
 		});
 	} catch (error) {
 		const err = toSnapshotError(error);
-		let requestedEnabled = false;
-		let requestedSource: SnapshotStatusReport["source"] = "default";
-		const checkLayer = (layer: SnapshotSdkOptions | undefined, src: SnapshotStatusReport["source"]): boolean => {
-			if (typeof layer?.enabled === "boolean") {
-				requestedEnabled = layer.enabled;
-				requestedSource = src;
-				return true;
-			}
-			return false;
-		};
-		if (!checkLayer(options.rpc, "rpc") && !checkLayer(options.snapshots, "sdk") && !checkLayer(options.cli, "cli")) {
-			const rawEnv = env.ATOMIC_SNAPSHOTS?.trim().toLowerCase();
-			if (rawEnv === "1" || rawEnv === "true" || rawEnv === "on" || rawEnv === "yes") {
-				requestedEnabled = true;
-				requestedSource = "env";
-			} else if (rawEnv === "0" || rawEnv === "false" || rawEnv === "off" || rawEnv === "no") {
-				requestedEnabled = false;
-				requestedSource = "env";
-			} else {
-				const allowedSources = parseAllowedSettingsSources(env);
-				const candidates: readonly (readonly [string, "project" | "global"])[] = [
-					[join(cwd, ".atomic", "settings.json"), "project"],
-					[join(agentDir, "settings.json"), "global"],
-				];
-				for (const [path, src] of candidates) {
-					if (allowedSources !== undefined && !allowedSources.has(src)) continue;
-					try {
-						const parsed = JSON.parse(await readFile(path, "utf8")) as {
-							readonly snapshots?: { readonly enabled?: unknown };
-						};
-						if (typeof parsed?.snapshots?.enabled === "boolean") {
-							requestedEnabled = parsed.snapshots.enabled;
-							requestedSource = src;
-							break;
-						}
-					} catch {
-						// Ignore absent/unreadable file.
-					}
-				}
-			}
-		}
+		const request = await resolveEffectiveSnapshotEnabledRequest({
+			cwd,
+			agentDir,
+			env,
+			cli: options.cli,
+			sdk: options.snapshots,
+			rpc: options.rpc,
+		});
 		return {
-			enabled: requestedEnabled,
+			enabled: request.enabled,
 			active: false,
-			source: requestedSource,
+			source: request.source,
 			engine: "auto",
 			imageFormat,
 			turnEndSupported: turnEnd.supported,
@@ -2345,13 +2328,8 @@ export async function snapshotStatusInternal(
 		checkRemovedResumeKey(join(cwd, ".atomic", "settings.json"), "project"),
 	]);
 
-	const missingStorageErr =
-		config.enabled && !config.storage
-			? storageNotConfiguredError(config.enabledSource === "default" ? "settings" : config.enabledSource)
-			: undefined;
-	const configError = missingStorageErr
-		? { code: missingStorageErr.code, message: missingStorageErr.message }
-		: undefined;
+	const storageErr = config.storageError ? toSnapshotError(config.storageError) : undefined;
+	const configError = storageErr ? { code: storageErr.code, message: storageErr.message } : undefined;
 
 	const effectiveChain = config.chain ?? options.defaultChain ?? markerChain;
 	const effectiveChainSource = config.chain !== undefined ? config.chainSource : "default";
@@ -2386,7 +2364,7 @@ export async function snapshotStatusInternal(
 
 	return {
 		enabled: config.enabled,
-		active: config.enabled && config.storage !== undefined && configError === undefined,
+		active: config.active,
 		source: config.enabledSource,
 		...(config.storage ? { storage: config.storage } : {}),
 		...(config.storageType ? { storageType: config.storageType } : {}),

@@ -545,8 +545,19 @@ InteractiveModeBase.prototype.handleToolsCommand = async function (this: Interac
 InteractiveModeBase.prototype.handleSessionSnapshotCommand = async function (this: InteractiveModeBase): Promise<void> {
 	const status = await this.session.snapshots.status();
 	const lines = [theme.bold("Worktree Snapshots"), ""];
-	lines.push(`  enabled: ${status.enabled ? "on" : "off"} (${status.source})`);
-	lines.push(`  storage: ${status.storage ?? "(not configured)"}`);
+	if (status.enabled && !status.active) {
+		const storageState =
+			status.configError === undefined || status.configError.code === "no-storage"
+				? "not configured"
+				: `invalid (${status.configError.code})`;
+		lines.push(
+			`  Requested: on (${status.source}) · Storage: ${storageState} · Snapshots: off, nothing is being saved`,
+		);
+	} else {
+		lines.push(`  snapshots: ${status.active ? "on" : "off"} (${status.source})`);
+		lines.push(`  storage: ${status.storage ?? "(not configured)"}`);
+	}
+	if (status.configError !== undefined) lines.push(`  ${status.configError.message}`);
 	lines.push(`  engine: ${status.engine}`);
 	if (status.last) {
 		lines.push(`  last snapshot: ${status.last.snapshotId.slice(0, 12)} (${status.last.savedAt})`);

@@ -13,8 +13,10 @@ import { CACHE_WARMING_MODES, type CacheWarmingMode } from "./settings-types.ts"
 import {
 	type RawSnapshotSettingsInput,
 	type ResolvedSnapshotStorageConfig,
+	resolveSnapshotEnabledRequest,
 	resolveSnapshotStorageConfig,
 	type SnapshotConfigResolutionInput,
+	type SnapshotSettingLayer,
 } from "./snapshot-storage/config.js";
 import { parseSnapshotStorageUrl } from "./snapshot-storage/url.js";
 import { validateDecisionModelFormat } from "./structured-output/resolver.js";
@@ -113,6 +115,10 @@ interface SettingsManagerBasicAccessors {
 		overrides?: Pick<SnapshotConfigResolutionInput, "env" | "cli" | "sdk" | "rpc" | "agentDir" | "cwd">,
 		options?: { readonly requireStorageWhenEnabled?: boolean },
 	): ResolvedSnapshotStorageConfig;
+	/** Whether the highest layer turns snapshots on, read leniently for `status` when other settings do not resolve. */
+	getSnapshotEnabledRequest(
+		overrides?: Pick<SnapshotConfigResolutionInput, "env" | "cli" | "sdk" | "rpc" | "agentDir" | "cwd">,
+	): { readonly enabled: boolean; readonly source: SnapshotSettingLayer };
 	/** Persists `snapshots.enabled`, `snapshots.storage`, or `snapshots.chain` to global or project settings.json. */
 	setSnapshotStorageSettings(
 		patch: {
@@ -568,6 +574,16 @@ const basicAccessors: SettingsManagerBasicAccessors = {
 			},
 			options,
 		);
+	},
+
+	getSnapshotEnabledRequest(overrides) {
+		const state = settingsInternals(this);
+		return resolveSnapshotEnabledRequest({
+			globalSettings: state.globalSettings.snapshots as RawSnapshotSettingsInput | undefined,
+			projectSettings: state.projectSettings.snapshots as RawSnapshotSettingsInput | undefined,
+			projectTrusted: state.projectTrusted,
+			...overrides,
+		});
 	},
 
 	setSnapshotStorageSettings(patch, scope = "global", options) {

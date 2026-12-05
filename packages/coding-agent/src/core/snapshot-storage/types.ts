@@ -186,25 +186,6 @@ export interface SnapshotObjectStore {
 	close(): Promise<void>;
 }
 
-/**
- * Small pointer recorded in the session database (NoSnapshotDataInSessionDB).
- */
-export interface SnapshotSessionPointer {
-	readonly version: 2;
-	readonly snapshotId: string;
-	readonly root: string;
-	readonly storageUrl: string;
-	readonly manifestKey: string;
-	readonly manifestSha256: string;
-	readonly baseFingerprint: string;
-	readonly head: string;
-	readonly branch: string | null;
-	readonly remotes: readonly string[];
-	readonly engine: string;
-	readonly envHash: string;
-	readonly capturedAt: string;
-}
-
 export interface SnapshotStorageTuning {
 	/** Upload payloads strictly larger than this use multipart/block upload. Default 8 MiB. */
 	readonly multipartThresholdBytes: number;

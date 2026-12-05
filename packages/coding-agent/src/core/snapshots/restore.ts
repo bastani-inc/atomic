@@ -31,7 +31,7 @@ import {
 	type ResolvedSnapshotStorageConfig,
 	type SnapshotObjectStore,
 	sha256Bytes,
-	storageNotConfiguredError,
+	snapshotStorageError,
 	toOpenSnapshotBaseStoreOptions,
 	toOpenSnapshotObjectStoreOptions,
 } from "../snapshot-storage/index.js";
@@ -210,14 +210,12 @@ async function restoreSnapshotAttempt(
 		};
 	}
 
-	if (!config.storage) {
-		const err = toSnapshotError(
-			storageNotConfiguredError(config.enabledSource === "default" ? "settings" : config.enabledSource),
-		);
+	if (!config.active) {
+		const err = toSnapshotError(snapshotStorageError(config));
 		return {
 			status: "conversation-only",
 			why: "no-storage",
-			message: `${err.message} No snapshots are being taken; the conversation continues without restoring files.`,
+			message: `${err.message} The conversation continues without restoring files.`,
 			error: err,
 		};
 	}
@@ -1115,7 +1113,7 @@ export async function forkSnapshot(options: ForkSnapshotOptions): Promise<ForkSn
 		requireStorageWhenEnabled: false,
 	});
 	if (!targetConfig.storage) {
-		throw toSnapshotError(storageNotConfiguredError("cli"));
+		throw toSnapshotError(snapshotStorageError(targetConfig));
 	}
 
 	const sourceConfig = options.fromSnapshots
@@ -1128,7 +1126,7 @@ export async function forkSnapshot(options: ForkSnapshotOptions): Promise<ForkSn
 			})
 		: targetConfig;
 	if (!sourceConfig.storage) {
-		throw toSnapshotError(storageNotConfiguredError("cli"));
+		throw toSnapshotError(snapshotStorageError(sourceConfig));
 	}
 
 	const hasExternalBaseStore = targetConfig.baseStorage !== undefined;

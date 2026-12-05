@@ -404,7 +404,11 @@ export interface RpcResourceExtension {
 }
 
 export interface RpcSnapshotsState {
+	/** Whether snapshots are turned on: what the highest layer that sets `snapshots.enabled` asks for. */
 	readonly enabled: boolean;
+	/** True only when snapshots are turned on AND snapshot storage is valid: snapshots are being saved. */
+	readonly active: boolean;
+	/** The layer `enabled` came from. */
 	readonly source: import("../../core/snapshot-storage/config.js").SnapshotSettingLayer;
 	readonly storage?: string;
 	readonly storageType?: import("../../core/snapshot-storage/types.js").SnapshotStorageKind;
@@ -424,6 +428,7 @@ export interface RpcSnapshotsState {
 		readonly baseId?: string;
 		readonly engine?: import("../../core/snapshots/types.js").BlockdiffActiveEngine;
 	};
+	/** Why snapshots are not active although turned on, or why the snapshot settings do not resolve. */
 	readonly configError?: {
 		readonly code: import("../../core/snapshots/types.js").SnapshotErrorCode;
 		readonly message: string;
