@@ -1,7 +1,7 @@
 ---
 title: "Reference index"
 sidebarTitle: "Reference index"
-description: "Look up Atomic CLI flags, slash commands, settings, environment variables, keybindings, tools, session and snapshot storage, customization schemas, and APIs."
+description: "Look up Atomic CLI flags, slash commands, settings, environment variables, keybindings, tools, session storage, worktree snapshots, customization schemas, and APIs."
 ---
 
 Use this reference index to look up exact Atomic commands, flags, configuration schemas, tool contracts, and API signatures. For step-by-step walkthroughs, start with [Task guides](/guides) or [Build with Atomic](/build).
@@ -23,14 +23,14 @@ The following pages document daily CLI usage, interactive controls, built-in too
 
 ## Models, sessions, and storage
 
-The following pages specify provider resolution, model configuration, session persistence, snapshot storage, and session storage adapters. Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage:
+The following pages specify provider resolution, model configuration, session persistence, worktree snapshots, and session storage adapters:
 
 - [Provider reference](/providers/reference): credential resolution order, normalized stop reasons, and cross-provider error handling.
 - [Model configuration reference](/models/reference): supported APIs, value resolution, capabilities, overrides, fast variants, and API compatibility.
 - [`models.json` field reference](/models-configuration): provider, model, override, and compatibility fields, including [remote compaction models](/models#remote-compaction-models).
 - [Session format](/session-format): JSONL format, entry types, and the `SessionManager` API.
 - [Compaction reference](/compaction/reference): parameters, compactor HTTP contract, saved boundaries, hooks, exports, branch summary format, settings, and historical formats.
-- [Worktree snapshots reference](/worktree-snapshots/reference): snapshot storage, snapshot SDK API, `WorkspaceError` classes, retention and garbage collection, and environment-hash inputs.
+- [Worktree snapshots reference](/worktree-snapshots/reference): snapshot SDK API, `WorkspaceError` classes, retention and garbage collection, and environment-hash inputs.
 - [Storage](/storage): choosing session storage, sharing one database between machines, `atomic storage` commands, exporting and importing sessions, and session storage errors. Adapter details live on [SQLite](/storage/sqlite), [JSONL](/storage/jsonl), [PostgreSQL](/storage/postgres), [`@bastani/atomic-storage-postgres`](/libraries/storage-postgres), [PgBouncer](/storage/postgres/pgbouncer), [server tuning](/storage/postgres/tuning), and [custom adapters](/storage/custom-adapters). For SDK apps, see [SDK session storage](/sdk/storage).
 - [Environment blueprints](/guides/resume-on-any-machine#set-the-environment-up-with-a-blueprint): `.atomic/blueprint.yaml`, `atomic blueprint cache-key`, and `atomic blueprint prebuild`.
 
