@@ -373,7 +373,9 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				const storageState =
 					liveStatus.configError?.code === "no-storage" || liveStatus.configError === undefined
 						? "not configured"
-						: `invalid (${liveStatus.configError.code})`;
+						: liveStatus.configError.code === "access-denied"
+							? "not writable"
+							: `invalid (${liveStatus.configError.code})`;
 				out(`Requested: on (${requestLabel}) · Storage: ${storageState} · Snapshots: off, nothing is being saved`);
 			} else if (
 				!liveStatus.enabled &&

@@ -125,6 +125,16 @@ export function isSnapshotError(error: unknown): error is SnapshotError {
 	return error instanceof SnapshotError;
 }
 
+/** What to say when Atomic can't write a snapshot folder: which folder, why, and the two ways to fix it. */
+export function cannotWriteMessage(path: unknown, reason: string): string {
+	const where = typeof path === "string" && path !== "" ? path : "a snapshot folder";
+	return (
+		`Atomic can't write to ${where}: ${reason}. Make that folder writable, or choose a folder you own: ` +
+		"for snapshot storage set snapshots.storage (for example `atomic snapshots on --storage file://$HOME/atomic-snapshots`), " +
+		"and for worktree images set snapshots.imageDir."
+	);
+}
+
 /** Converts storage, config, native blockdiff, or OS errors into the unified `SnapshotError` contract. */
 export function toSnapshotError(error: unknown): SnapshotError {
 	if (error instanceof SnapshotError) return error;
@@ -174,6 +184,17 @@ export function toSnapshotError(error: unknown): SnapshotError {
 		}
 		if (nativeCode === "CORRUPT") {
 			return new SnapshotError({ code: "corrupt", message: error.message, retryable: false, cause: error });
+		}
+		if (nativeCode === "EACCES" || nativeCode === "EPERM" || nativeCode === "EROFS") {
+			return new SnapshotError({
+				code: "access-denied",
+				message: cannotWriteMessage(
+					(error as Error & { path?: unknown }).path,
+					nativeCode === "EROFS" ? "the file system is read-only" : "permission denied",
+				),
+				retryable: false,
+				cause: error,
+			});
 		}
 		return new SnapshotError({ code: "io", message: error.message, retryable: false, cause: error });
 	}
