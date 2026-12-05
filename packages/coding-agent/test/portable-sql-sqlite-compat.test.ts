@@ -40,6 +40,19 @@ async function open(name: string): Promise<SqliteDatabase> {
 	return database;
 }
 
+async function schemaOf(database: SqliteDatabase, prefix = ""): Promise<SqliteRow[]> {
+	const stubs = ["runs", "events", "runs_work", "runs_pool_root_snapshot"].flatMap((name) => [
+		`wf_${name}`,
+		`${prefix}wf_${name}`,
+	]);
+	return database.all(
+		`SELECT type, name, tbl_name, sql FROM sqlite_schema
+		WHERE name NOT LIKE 'sqlite_%' AND NOT (type = 'table' AND name IN (${stubs.map(() => "?").join(", ")}))
+		ORDER BY type, name`,
+		...stubs,
+	);
+}
+
 const header = (id: string) => ({
 	id,
 	version: SESSION_FORMAT_VERSION,
