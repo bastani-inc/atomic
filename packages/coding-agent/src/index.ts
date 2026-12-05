@@ -1185,6 +1185,7 @@ export {
 	serializeFileToolError,
 	sliceHead,
 	sliceTail,
+	type TodoToolDetails,
 	type ToolsOptions,
 	type TruncationOptions,
 	type TruncationResult,

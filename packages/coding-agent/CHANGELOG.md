@@ -4,7 +4,7 @@
 
 ### Added
 
-- Exported `isSearchToolResult` and `createTodoToolDefinition` from `@bastani/atomic` alongside the other built-in tool result guards and tool definition factories
+- Exported `isSearchToolResult`, `createTodoToolDefinition`, and `TodoToolDetails` from `@bastani/atomic` alongside the other built-in tool result guards, tool definition factories, and detail types ([#7040](https://github.com/bastani-inc/atomic/pull/7040))
 
 ## [0.10.31] - 2026-12-05
 

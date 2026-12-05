@@ -27,11 +27,12 @@ import {
 	SqlSessionStore,
 	StorageImportIncompleteError,
 	StorageTransferError,
+	type TodoToolDetails,
 	type ToolResultEvent,
 } from "@bastani/atomic";
 import { describe, test } from "vitest";
 
-describe("SDK error and model-scope exports", () => {
+describe("SDK public exports", () => {
 	test("exports session concurrency, lifecycle, and storage error classes", () => {
 		const alreadyOpen = new SessionAlreadyOpenError("sess-1", { pid: 1234, host: "host-a" });
 		assert.ok(alreadyOpen instanceof SessionAlreadyOpenError);
@@ -107,7 +108,7 @@ describe("SDK error and model-scope exports", () => {
 		assert.deepEqual(result.diagnostics, []);
 	});
 
-	test("exports isSearchToolResult guard and createTodoToolDefinition factory", () => {
+	test("exports isSearchToolResult guard, createTodoToolDefinition factory, and TodoToolDetails type", () => {
 		assert.equal(typeof isSearchToolResult, "function");
 		const searchEvent: ToolResultEvent = {
 			type: "tool_result",
@@ -135,5 +136,8 @@ describe("SDK error and model-scope exports", () => {
 		assert.equal(todoTool.name, "todo");
 		assert.equal(typeof todoTool.execute, "function");
 		assert.ok(todoTool.parameters);
+
+		const todoDetails: TodoToolDetails = { action: "list", todos: [] };
+		assert.equal(todoDetails.action, "list");
 	});
 });
