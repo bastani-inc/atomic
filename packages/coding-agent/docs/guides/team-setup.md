@@ -4,9 +4,7 @@ sidebarTitle: "Set up teams and CI"
 description: "Share Intercom across a team through PostgreSQL while keeping personal sessions local, and configure CI runners with environment variables."
 ---
 
-Use this guide to share one PostgreSQL database across a team so teammates can coordinate over Intercom while keeping personal sessions local, and to configure continuous integration (CI) runners with environment variables and runner caches. For initial PostgreSQL schema and role setup, see [PostgreSQL setup](/storage/postgres). For resuming sessions across fresh machines, see [Resume sessions on any machine](/guides/resume-on-any-machine).
-
-Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage.
+Use this guide to share one PostgreSQL database across a team so teammates can coordinate over Intercom while keeping personal sessions local, and to configure continuous integration (CI) runners with environment variables and runner caches. For initial PostgreSQL schema and role setup, see [PostgreSQL setup](/storage/postgres). For [worktree snapshots](/worktree-snapshots) and resuming sessions across fresh machines, see [Resume sessions on any machine](/guides/resume-on-any-machine).
 
 ## Choose a session storage and Intercom layout
 
