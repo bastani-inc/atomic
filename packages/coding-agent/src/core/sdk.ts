@@ -107,8 +107,7 @@ import { resolveSessionStore } from "./session-storage.js";
 import { SettingsManager } from "./settings-manager.ts";
 import { applyToolModifiers, getToolListError, isToolModifier } from "./settings-merge.js";
 import { ownedSettingsManagers } from "./settings-write-ownership.ts";
-import { resolveSnapshotStorageConfig } from "./snapshot-storage/index.js";
-import { type SnapshotRestoreReport, toSnapshotError } from "./snapshots/index.js";
+import type { SnapshotRestoreReport } from "./snapshots/index.js";
 import { defaultSessionDatabasePathAsync } from "./storage/file-identity.js";
 import { validateProcessStorageAsync } from "./storage/process-selection.js";
 import { selectStorageAsync } from "./storage/selection.js";
@@ -358,16 +357,6 @@ async function constructAgentSession(
 	restoreSnapshots: boolean,
 	_phase?: SessionLoadPhase,
 ): Promise<CreateAgentSessionResult> {
-	if (options.snapshots !== undefined) {
-		try {
-			resolveSnapshotStorageConfig(
-				{ sdk: options.snapshots as import("./snapshot-storage/config.js").RawSnapshotSettingsInput },
-				{ requireStorageWhenEnabled: false },
-			);
-		} catch (error) {
-			throw toSnapshotError(error);
-		}
-	}
 	const workspace =
 		options.workspace === undefined
 			? undefined

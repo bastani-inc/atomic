@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
+
+const REPO_ROOT = resolve(import.meta.dirname, "..", "..");
 
 const restore = vi.hoisted(() => ({ outcome: undefined as unknown, initCalls: 0 }));
 
@@ -16,7 +20,18 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 		restore.initCalls += 1;
 		return answer();
 	};
-	return { ...actual, restoreSnapshotInternal: answer, rollbackSnapshot: answer, initSnapshotWorktree: init };
+	return {
+		...actual,
+		restoreSnapshotInternal: answer,
+		rollbackSnapshot: answer,
+		initSnapshotWorktree: init,
+		saveSnapshotInternal: answer,
+		forkSnapshot: answer,
+		prepareSnapshotBase: answer,
+		ensureSnapshotBase: answer,
+		listSnapshotGenerations: answer,
+		snapshotHeadInternal: answer,
+	};
 });
 
 const { runSnapshotsCommand } = await import("../../packages/coding-agent/src/cli/snapshots-command.js");
@@ -167,6 +182,49 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			assert.match(stderr.join("\n"), /`cd \.\. && atomic snapshots init --base b1 --worktree .*`, then `cd .*`\.$/);
 		},
 	);
+
+	it("every atomic snapshots command a message suggests runs as written", async () => {
+		const sources = [
+			"packages/coding-agent/src/core/snapshots",
+			"packages/coding-agent/src/core/snapshot-storage",
+			"packages/coding-agent/src/cli/snapshots-command.ts",
+			"packages/coding-agent/src/cli/storage-command.ts",
+			"packages/coding-agent/src/cli/blueprint-command.ts",
+			"packages/coding-agent/src/core/agent-session-snapshots.ts",
+		];
+		const files = sources.flatMap((source) => {
+			const path = join(REPO_ROOT, source);
+			return source.endsWith(".ts")
+				? [path]
+				: readdirSync(path)
+						.filter((name) => name.endsWith(".ts"))
+						.map((name) => join(path, name));
+		});
+		const suggested = new Set<string>();
+		for (const file of files) {
+			for (const match of readFileSync(file, "utf8").matchAll(/`atomic snapshots ([^`]+?)\\?`/g)) {
+				const command = match[1]!.trim();
+				// Usage summaries with optional parts, and a bare subcommand name, are references rather than commands to copy.
+				if (!command.includes("[") && /\s/.test(command)) suggested.add(command);
+			}
+		}
+		assert.ok(suggested.has("restore --force"), [...suggested].join("\n"));
+		const storageUrl = pathToFileURL(join(tempDir, "store")).href;
+		for (const command of suggested) {
+			restore.outcome = new SnapshotError({ code: "io", message: "engine not reached in this test" });
+			const args = command
+				.replace(/\$\{[^}]*\}/g, join(tempDir, "worktree"))
+				.replace(/<url>|file:\/\/\$HOME\/atomic-snapshots/g, storageUrl)
+				.replace(/<baseId>|\bX\b/g, "b1")
+				.replace(/\bN\b/g, "1")
+				.split(/\s+/)
+				.map((arg) => arg.replace(/^"|"$/g, ""))
+				.filter((arg) => arg !== "");
+			const result = await run(args);
+			assert.notEqual(result.code, 2, `atomic snapshots ${command}\n${result.stderr}`);
+			assert.doesNotMatch(result.stderr, /Unknown option|requires a value|Unknown snapshots subcommand/, command);
+		}
+	});
 
 	it("an unexpected error is still one line without a stack trace", async () => {
 		restore.outcome = new TypeError("Cannot read properties of undefined (reading 'chain')");
