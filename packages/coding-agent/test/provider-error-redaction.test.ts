@@ -219,6 +219,7 @@ describe("provider error text never shows the request's credentials (#7062)", ()
 		["an xAI-style key", "xai-ABCdef1234567890ABCdef1234567890ABCdef1234567890"],
 		["a Google-style key", "AIzaSyD-abcdefghijklmnopqrstuvwxyz12345"],
 		["a key saved with a trailing newline", "nvapi-TrailingNewline1234567890abcdef\n"],
+		["a short key", "Zq7x2kP"],
 	])("a 401 that echoes %s reaches no event, state, message, fallback or saved entry", async (_kind, key) => {
 		respondWith(401, invalidKeyBody);
 		const { session, observed } = await startSession({ apiKey: key, fallback: true, retries: 1 });
