@@ -38,7 +38,13 @@ import type {
 	SessionCompactFailedEvent,
 } from "./extensions/index.js";
 import { isVerbatimCompactionMessage } from "./messages.ts";
-import { redactRequestErrorText, redactSessionErrorText, requestSecrets } from "./request-secret-redaction.ts";
+import {
+	redactRequestErrorText,
+	redactSessionErrorText,
+	requestSecrets,
+	showsUnmaskableSecret,
+	WITHHELD_ERROR_TEXT,
+} from "./request-secret-redaction.ts";
 import { assertSessionOpen as assertCompactionOpen, trackSessionWork } from "./session-lifecycle-work.ts";
 import type { CompactionEntry, SessionEntry } from "./session-manager.ts";
 import { buildSessionProjection } from "./session-manager-history.ts";
@@ -165,7 +171,8 @@ export function buildPlannedBoundary(
 
 function fallbackReasonText(error: Error | string, apiKey: string | undefined): string {
 	const message = typeof error === "string" ? error : error.message || error.name;
-	return redactRequestErrorText(message, requestSecrets(apiKey));
+	const secrets = requestSecrets(apiKey);
+	return showsUnmaskableSecret(message, secrets) ? WITHHELD_ERROR_TEXT : redactRequestErrorText(message, secrets);
 }
 
 /**

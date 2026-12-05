@@ -6,10 +6,10 @@ import {
 	type ImageContent,
 	type ImagesContext,
 	isModelType,
+	type ModelsRequestAuth,
 	type ModelType,
 	type ModelTypeMap,
 	type OpenAIImagesOptions,
-	type ProviderHeaders,
 	type TextContent,
 	type Usage,
 } from "@bastani/atomic-ai";
@@ -27,7 +27,12 @@ import { setLongTimeout } from "@bastani/atomic-timers";
 import { ENV_CODEMODE_MAX_WORKERS, getCodemodeWorkerUrlAsync, getEnvValue, getQuickJSWasmPath } from "../../config.js";
 import type { ExtensionToolContext } from "../../core/extensions/context-types.ts";
 import type { ToolNamespace } from "../../core/extensions/tool-types.ts";
-import { redactRequestErrorText, requestSecrets } from "../../core/request-secret-redaction.ts";
+import {
+	redactRequestErrorText,
+	requestSecrets,
+	showsUnmaskableSecret,
+	WITHHELD_ERROR_TEXT,
+} from "../../core/request-secret-redaction.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import { formatSize, sliceHead, sliceTail } from "../../core/tools/truncate.ts";
 import { combineUsage } from "../../core/usage-totals.ts";
@@ -532,7 +537,7 @@ function modelGlobals(
 			model: ModelTypeMap[TType],
 			context: TContext,
 			callOptions: unknown,
-			noteHeaders: (headers: ProviderHeaders) => Promise<ProviderHeaders>,
+			observeRequestAuth: (auth: ModelsRequestAuth) => void,
 		) => Promise<TResult>,
 	): Promise<TResult> => {
 		const listHint = `List the ${type} models you can use with models.getAvailableOfType("${type}").`;
@@ -568,24 +573,19 @@ function modelGlobals(
 		calls.push(record);
 		publish();
 		const start = performance.now();
-		// The credentials the request is sent with, read as it is sent, so its error never shows them.
-		const sentSecrets: string[] = [];
-		const providerSecrets = async (headers?: ProviderHeaders) => {
-			const auth = await models.getProviderAuth(model.provider).catch(() => undefined);
-			return requestSecrets(auth?.auth.apiKey, { ...auth?.auth.headers, ...headers }, auth?.env);
+		// The credentials the request is sent with, so its error never shows them.
+		let sentSecrets: string[] = [];
+		const observeRequestAuth = ({ apiKey, headers, env }: ModelsRequestAuth) => {
+			sentSecrets = requestSecrets(apiKey, headers, env);
 		};
-		const noteHeaders = async (headers: ProviderHeaders) => {
-			sentSecrets.push(...(await providerSecrets(headers)));
-			return headers;
-		};
-		const result = await limit(() => run(model, checked, checkedOptions, noteHeaders));
+		const result = await limit(() => run(model, checked, checkedOptions, observeRequestAuth));
 		record.durationMs = performance.now() - start;
 		record.status = result.stopReason === "stop" ? "ok" : result.stopReason === "aborted" ? "cancelled" : "error";
 		if (result.errorMessage) {
-			// Also the provider's credentials now, in case they changed after the request was sent. Redact before
-			// cutting: a cut credential may no longer look like one.
-			const secrets = [...new Set([...sentSecrets, ...(await providerSecrets())])];
-			result.errorMessage = redactRequestErrorText(result.errorMessage, secrets);
+			// Redact before cutting: a cut credential may no longer look like one.
+			result.errorMessage = showsUnmaskableSecret(result.errorMessage, sentSecrets)
+				? WITHHELD_ERROR_TEXT
+				: redactRequestErrorText(result.errorMessage, sentSecrets);
 			record.error = result.errorMessage.slice(0, 500);
 		}
 		if (result.usage) {
@@ -636,8 +636,8 @@ function modelGlobals(
 					"classifier",
 					args as unknown[],
 					checkClassifierContext,
-					(model, context, _options, noteHeaders) =>
-						models.classify(model, context, { signal, transformHeaders: noteHeaders }),
+					(model, context, _options, observeRequestAuth) =>
+						models.classify(model, context, { signal, observeRequestAuth }),
 				),
 		},
 		{
@@ -649,11 +649,11 @@ function modelGlobals(
 					"image",
 					args as unknown[],
 					checkImagesContext,
-					async (model, context, callOptions, noteHeaders) => {
+					async (model, context, callOptions, observeRequestAuth) => {
 						const result = await models.generateImages(model, context, {
 							...(callOptions as OpenAIImagesOptions),
 							signal,
-							transformHeaders: noteHeaders,
+							observeRequestAuth,
 						});
 						addGeneratedImages(result.output.filter((block): block is ImageContent => block.type === "image"));
 						return result;
