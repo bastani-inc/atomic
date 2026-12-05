@@ -18,6 +18,7 @@ import {
 } from "../../packages/coding-agent/src/core/snapshots/capture.js";
 import {
 	assertConfinedImagePath,
+	canonicalWorktreePath,
 	resolveWorktreeStateDir,
 	worktreeIdForMountPoint,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
@@ -849,7 +850,7 @@ describe("local worktree markers", () => {
 		const imageDir = join(root, "images");
 		const mountPoint = join(root, "mnt-a");
 		const otherMount = join(root, "mnt-b");
-		const expected = join(resolve(imageDir), worktreeIdForMountPoint(mountPoint));
+		const expected = join(resolve(imageDir), worktreeIdForMountPoint(await canonicalWorktreePath(mountPoint)));
 		const entries: unknown[] = [
 			...HOSTILE_VALUES.filter((v) => typeof v !== "number" || Number.isFinite(v)),
 			worktreeIdForMountPoint(otherMount),

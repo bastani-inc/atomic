@@ -10,7 +10,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, unlink } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { BackingFileStatStamp } from "./image-platform.js";
 import { type BlockdiffActiveEngine, SnapshotError, type WorktreeImageFormat } from "./types.js";
 
@@ -116,9 +116,41 @@ async function writeJsonAtomic(filePath: string, payload: unknown): Promise<void
 	await rename(tmp, filePath);
 }
 
-/** Stable directory identifier derived from a normalized mountPoint path. */
+function withoutWindowsDevicePrefix(path: string): string {
+	if (path.startsWith("\\\\?\\UNC\\")) return `\\\\${path.slice(8)}`;
+	return path.startsWith("\\\\?\\") ? path.slice(4) : path;
+}
+
+/**
+ * The spelling of a worktree folder its identity comes from: links and aliases resolved through the real path of
+ * the folder (on Windows, of its parent: a folder with a volume mounted on it resolves to the volume), Windows'
+ * `\\?\` prefix removed. For a folder that doesn't exist yet, the nearest existing parent is resolved.
+ */
+export async function canonicalWorktreePath(folder: string): Promise<string> {
+	const absolute = resolve(withoutWindowsDevicePrefix(folder));
+	const missing: string[] = process.platform === "win32" ? [basename(absolute)] : [];
+	let existing = process.platform === "win32" ? dirname(absolute) : absolute;
+	for (;;) {
+		try {
+			return join(withoutWindowsDevicePrefix(await realpath(existing)), ...missing);
+		} catch {
+			const parent = dirname(existing);
+			if (parent === existing) return absolute;
+			missing.unshift(basename(existing));
+			existing = parent;
+		}
+	}
+}
+
+/**
+ * Stable directory identifier for a worktree folder, from its canonical path (`canonicalWorktreePath`). Letter
+ * case is folded on Windows and macOS, and Unicode normalization on macOS, as their filesystems do by default.
+ */
 export function worktreeIdForMountPoint(mountPoint: string): string {
-	return `wt-${createHash("sha256").update(resolve(mountPoint)).digest("hex").slice(0, 24)}`;
+	let key = resolve(withoutWindowsDevicePrefix(mountPoint));
+	if (process.platform === "win32") key = key.toUpperCase();
+	if (process.platform === "darwin") key = key.normalize("NFD").toUpperCase();
+	return `wt-${createHash("sha256").update(key).digest("hex").slice(0, 24)}`;
 }
 
 export function worktreeStateDir(imageDir: string, worktreeId: string): string {
@@ -172,7 +204,7 @@ export async function registerMountBinding(imageDir: string, mountPoint: string,
 		});
 	}
 	const index = await readMountsIndex(imageDir);
-	const key = resolve(mountPoint);
+	const key = await canonicalWorktreePath(mountPoint);
 	if (index[key] === worktreeId) return;
 	index[key] = worktreeId;
 	await writeJsonAtomic(join(imageDir, MOUNTS_INDEX_FILENAME), { version: 1, byMountPoint: index });
@@ -187,7 +219,7 @@ export async function resolveWorktreeStateDir(
 }> {
 	// Always derive the slot deterministically from `mountPoint` so a tampered `mounts.json`
 	// can never redirect one worktree into another worktree's state directory.
-	const worktreeId = worktreeIdForMountPoint(resolve(mountPoint));
+	const worktreeId = worktreeIdForMountPoint(await canonicalWorktreePath(mountPoint));
 	return { worktreeId, stateDir: worktreeStateDir(imageDir, worktreeId) };
 }
 

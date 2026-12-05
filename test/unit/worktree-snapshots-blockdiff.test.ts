@@ -52,9 +52,9 @@ import {
 	createDefaultMountController,
 	PINNED_XFS_MKFS_ARGS,
 	platformImageFormat,
+	resolveWorktreeStateDir,
 	restoreSnapshotInternal,
 	reverifyCachedBaseIfDue,
-	worktreeIdForMountPoint,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { assertRpcSuccess } from "../../packages/coding-agent/src/modes/rpc/rpc-error-decoding.js";
 import { createRpcErrorResponse } from "../../packages/coding-agent/src/modes/rpc/rpc-responses.js";
@@ -2069,7 +2069,7 @@ while True:
 
 		// Simulate a crash right AFTER head CAS succeeded for gen 1 and BEFORE chain.json was updated:
 		// copy the committed chain.json to pending-save.json and revert chain.json back to generation 0!
-		const stateDir = join(imageDir, worktreeIdForMountPoint(mountA));
+		const { stateDir } = await resolveWorktreeStateDir(imageDir, mountA);
 		const committedMarker = JSON.parse(readFileSync(join(stateDir, "chain.json"), "utf8")) as Record<string, unknown>;
 		writeFileSync(join(stateDir, "pending-save.json"), JSON.stringify(committedMarker));
 		writeFileSync(
