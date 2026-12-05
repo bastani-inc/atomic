@@ -8,11 +8,13 @@ import {
 	readFileSync,
 	rmSync,
 	statSync,
+	truncateSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { prepareSnapshotBase, type SnapshotMountController } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
 import {
 	checkoutBaseRepository,
@@ -301,6 +303,47 @@ describe("prepared base repository checkout", () => {
 			);
 			assert.equal(git(dir, repo.env, ["status", "--porcelain"]), "");
 		}
+	});
+});
+
+describe("snapshots base create --repo", () => {
+	test("checks the repository out even when the freshly mounted volume already holds files", async () => {
+		const source = makeSourceRepo();
+		const root = makeTempDir("atomic-base-create-");
+		const storeDir = join(root, "store");
+		mkdirSync(storeDir);
+		const seenAtSetup: string[] = [];
+		const controller: SnapshotMountController = {
+			async createImage({ imagePath, sizeBytes }) {
+				writeFileSync(imagePath, "");
+				truncateSync(imagePath, sizeBytes);
+			},
+			async mount({ mountPoint }) {
+				mkdirSync(join(mountPoint, ".fseventsd"), { recursive: true });
+				writeFileSync(join(mountPoint, ".fseventsd", "no_log"), "");
+			},
+			async unmount() {},
+		};
+
+		const prepared = await prepareSnapshotBase({
+			repoUrl: source.url,
+			ref: "feature",
+			imageSizeBytes: 4 * 1024 * 1024,
+			setup: (mountPoint) => {
+				seenAtSetup.push(...readdirSync(mountPoint).sort());
+			},
+			snapshots: {
+				enabled: true,
+				storage: pathToFileURL(storeDir).href,
+				baseCacheDir: join(root, "bases"),
+				imageDir: join(root, "images"),
+				mountController: controller,
+			},
+			env: source.env,
+		});
+
+		assert.deepEqual(seenAtSetup, [".fseventsd", ".git", "README.md", "feature.txt", "src"]);
+		assert.equal(prepared.base.head, git(source.bare, source.env, ["rev-parse", "feature"]));
 	});
 });
 

@@ -29,10 +29,10 @@ import {
 	imageExtensionForFormat,
 	platformImageFormat,
 	readBackingFileStamp,
-	runCommandAsync,
 	sameBackingFileStamp,
 } from "./image-platform.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
+import { checkoutBaseRepository } from "./repo-checkout.js";
 import {
 	type BlockdiffImageBaseRef,
 	baseMetadataObjectKey,
@@ -734,55 +734,15 @@ export async function buildAndUploadSnapshotBase(
 			await controller.mount({ imagePath, mountPoint, format, signal: options.signal });
 			try {
 				if (options.repoUrl) {
-					const cloneArgs = ["clone", ...(options.ref ? ["--branch", options.ref] : []), options.repoUrl, "."];
-					const cloned = await runCommandAsync("git", cloneArgs, {
-						cwd: mountPoint,
-						env: { ...(options.env ?? process.env), GIT_TERMINAL_PROMPT: "0" },
-						signal: options.signal,
-					});
-					if (cloned.exitCode !== 0) {
-						// If `ref` was a commit SHA rather than a branch/tag, clone then checkout `ref`.
-						if (options.ref) {
-							const plain = await runCommandAsync("git", ["clone", options.repoUrl, "."], {
-								cwd: mountPoint,
-								env: { ...(options.env ?? process.env), GIT_TERMINAL_PROMPT: "0" },
-								signal: options.signal,
-							});
-							if (plain.exitCode !== 0) {
-								throw new SnapshotError({
-									code: "io",
-									message: `Failed to clone base repository: ${plain.stderr.trim() || plain.stdout.trim()}`,
-									retryable: false,
-								});
-							}
-							const co = await runCommandAsync("git", ["checkout", "--force", options.ref], {
-								cwd: mountPoint,
-								env: options.env,
-								signal: options.signal,
-							});
-							if (co.exitCode !== 0) {
-								throw new SnapshotError({
-									code: "io",
-									message: `Failed to check out base ref "${options.ref}": ${co.stderr.trim() || co.stdout.trim()}`,
-									retryable: false,
-								});
-							}
-						} else {
-							throw new SnapshotError({
-								code: "io",
-								message: `Failed to clone base repository: ${cloned.stderr.trim() || cloned.stdout.trim()}`,
-								retryable: false,
-							});
-						}
-					}
-					const headRes = await runCommandAsync("git", ["rev-parse", "HEAD"], {
-						cwd: mountPoint,
+					const checkedOut = await checkoutBaseRepository({
+						dir: mountPoint,
+						repoUrl: options.repoUrl,
+						originUrl: sanitizeBaseRepoUrl(options.repoUrl),
+						ref: options.ref,
 						env: options.env,
 						signal: options.signal,
 					});
-					if (headRes.exitCode === 0) {
-						head = headRes.stdout.trim() || undefined;
-					}
+					head = checkedOut.head;
 				}
 				if (options.setup) {
 					await options.setup(mountPoint);
