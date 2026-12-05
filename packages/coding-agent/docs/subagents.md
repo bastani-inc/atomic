@@ -212,7 +212,7 @@ Keep these launch and wait behaviors in mind:
 
 ### Inspect and switch to tasks
 
-Run `/tasks` (or `/tasks <task-id>`) or press `↓` on an empty prompt to focus the agent panel under the prompt. From either view you can monitor running, waiting, and finished subagents and their nested shells:
+Run `/tasks` (or `/tasks <taskId>`) or press `↓` on an empty prompt to focus the agent panel under the prompt. From either view you can monitor running, waiting, and finished subagents and their nested shells:
 
 - **Switch to a subagent.** Select a subagent row and press `Enter` (or click it) to view its live transcript and message it on the shared chat screen. Press `←` on an empty prompt or select `main` in the panel to return without interrupting the subagent.
 - **Pause or stop.** While viewing a working subagent, press `Esc` (or `Ctrl+C` on an empty prompt) to pause its active turn without affecting main chat. In `/tasks` or the agent panel, press `x` twice within three seconds to stop a running task resumably, or `x` once to dismiss a finished row.

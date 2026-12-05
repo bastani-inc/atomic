@@ -264,9 +264,9 @@ When a delivery is refused, the tool result reports the human-readable reason an
 
 | `reasonCode` | Retryable | When | What to do |
 | --- | --- | --- | --- |
-| `recipient_completed` | No | The subagent completed and the send didn't trigger automatic resume (for example, a pattern send or a wake-limit refusal). | Ask the launching session to run `subagent({ action: "resume", id: "<child-id>", message })`. |
-| `recipient_failed` | No | The subagent failed and wasn't queued for resume. | Ask the launching session to run `subagent({ action: "resume", id: "<child-id>", message })`. |
-| `recipient_stopped` | No | The subagent was paused, quit, or interrupted and wasn't queued for resume. | Ask the launching session to run `subagent({ action: "resume", id: "<child-id>", message })`. |
+| `recipient_completed` | No | The subagent completed and the send didn't trigger automatic resume (for example, a pattern send or a wake-limit refusal). | Ask the launching session to run `subagent({ action: "resume", id: "<childId>", message })`. |
+| `recipient_failed` | No | The subagent failed and wasn't queued for resume. | Ask the launching session to run `subagent({ action: "resume", id: "<childId>", message })`. |
+| `recipient_stopped` | No | The subagent was paused, quit, or interrupted and wasn't queued for resume. | Ask the launching session to run `subagent({ action: "resume", id: "<childId>", message })`. |
 | `recipient_cancelled` | No | The subagent was permanently cancelled. | Launch a fresh subagent if its work is still needed. |
 | `recipient_disconnected` | Yes | The subagent disconnected, didn't reconnect within 20 seconds, and no owner report arrived. | Check `subagent({ action: "status" })` in the launching session, or retry shortly. |
 | `recipient_owner_suspended` | Yes | The subagent is released, but its launching session is disconnected or suspended. | Retry after the launching session reconnects. |
