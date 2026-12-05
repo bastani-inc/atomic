@@ -33,6 +33,7 @@ import {
 	realpath,
 	rename,
 	unlink,
+	utimes,
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1427,7 +1428,7 @@ async function diffFrozenCopy<T>(
 	try {
 		await fdatasyncFile(context.imagePath);
 		await cloneImageReflinkOrCopy(context.imagePath, clonePath, { requireReflink: true, mode: 0o400 });
-		cleanImageStamp = await readBackingFileStamp(context.imagePath);
+		cleanImageStamp = await markImageClean(context.imagePath);
 	} catch (error) {
 		copyError = error ?? new Error("point-in-time copy failed");
 	}
@@ -1453,6 +1454,17 @@ async function diffFrozenCopy<T>(
 	}
 }
 
+/**
+ * While nothing can write the image (frozen or detached), moves its mtime 10 s into the past and
+ * returns the resulting stamp. Any later write sets mtime to the current time, so the stamp changes
+ * whatever the time granularity of the image's file system (coarse kernel ticks, whole seconds).
+ */
+async function markImageClean(imagePath: string): Promise<BackingFileStatStamp> {
+	const st = await lstat(imagePath);
+	await utimes(imagePath, st.atime, new Date(st.mtimeMs - 10_000));
+	return await readBackingFileStamp(imagePath);
+}
+
 async function detachForDiff(
 	controller: SnapshotMountController,
 	context: SnapshotCheckpointContext,
@@ -1466,7 +1478,7 @@ async function detachForDiff(
 		});
 	}
 	await fdatasyncFile(context.imagePath);
-	return await readBackingFileStamp(context.imagePath);
+	return await markImageClean(context.imagePath);
 }
 
 /**
