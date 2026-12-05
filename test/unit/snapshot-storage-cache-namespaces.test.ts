@@ -517,29 +517,82 @@ describe("snapshot read-through cache keys and per-location namespaces", () => {
 		assert.equal(probe.errorCode, "access-denied");
 	});
 
-	it("checks the fixed probe object again when another machine overwrote it, and reports both rights", async () => {
+	it("passes every probe when several machines check the same storage at once", async () => {
 		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
-		const otherMachine = new TextEncoder().encode("atomic-probe-from-another-machine\n");
-		let overwrites = 1;
+		const results = await Promise.all(Array.from({ length: 8 }, () => probeSnapshotStorage(raw)));
+		for (const probe of results) {
+			assert.equal(probe.ok, true, probe.message);
+			assert.equal(probe.canRead, true);
+			assert.equal(probe.canWrite, true);
+		}
+	});
+
+	it("counts another machine's fresh probe record as a working store", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const otherMachine = new TextEncoder().encode(
+			`${JSON.stringify({ format: "atomic-storage-probe", version: 1, nonce: "other-machine", writtenAt: new Date().toISOString() })}\n`,
+		);
 		const racing = forwardingStore(raw, {
+			writeProbe: async (payload, signal) => {
+				await raw.writeProbe(payload, signal);
+				await raw.writeProbe(otherMachine, signal);
+			},
+		});
+		const probe = await probeSnapshotStorage(racing);
+		assert.equal(probe.ok, true, probe.message);
+		assert.match(probe.message, /Another machine checked the same storage/u);
+	});
+
+	it("rechecks once and reports both rights when the probe object reads back as something else", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const garbage = new TextEncoder().encode("not a probe record\n");
+		let overwrites = 1;
+		const flaky = forwardingStore(raw, {
 			writeProbe: async (payload, signal) => {
 				await raw.writeProbe(payload, signal);
 				if (overwrites > 0) {
 					overwrites -= 1;
-					await raw.writeProbe(otherMachine, signal);
+					await raw.writeProbe(garbage, signal);
 				}
 			},
 		});
-		const once = await probeSnapshotStorage(racing);
-		assert.equal(once.ok, true, once.message);
+		assert.equal((await probeSnapshotStorage(flaky)).ok, true);
 
 		overwrites = 2;
-		const twice = await probeSnapshotStorage(racing);
+		const twice = await probeSnapshotStorage(flaky);
 		assert.equal(twice.ok, false);
 		assert.equal(twice.canRead, true);
 		assert.equal(twice.canWrite, true);
-		assert.match(twice.message, /another machine/u);
+		assert.match(twice.message, /stale data/u);
 		assert.doesNotMatch(twice.message, /undefined/u);
+	});
+
+	it("treats a probe record this process wrote earlier as stale, not as another machine", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		assert.equal((await probeSnapshotStorage(raw)).ok, true);
+		// A proxy that acknowledges writes but keeps serving the earlier object.
+		const stale = forwardingStore(raw, { writeProbe: async () => {} });
+		const probe = await probeSnapshotStorage(stale);
+		assert.equal(probe.ok, false);
+		assert.match(probe.message, /stale data/u);
+	});
+
+	it("names the stage when the recheck fails", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		let writes = 0;
+		const denySecondWrite = forwardingStore(raw, {
+			writeProbe: async (_payload, signal) => {
+				writes += 1;
+				if (writes > 1) throw accessDenied(raw.url);
+				await raw.writeProbe(new TextEncoder().encode("garbage\n"), signal);
+			},
+		});
+		const probe = await probeSnapshotStorage(denySecondWrite);
+		assert.equal(probe.ok, false);
+		assert.equal(probe.canRead, true);
+		assert.equal(probe.canWrite, true);
+		assert.equal(probe.errorCode, "access-denied");
+		assert.match(probe.message, /writing the probe object again failed/u);
 	});
 
 	it("probes a cached custom store that has no fixed-key writeProbe", async () => {

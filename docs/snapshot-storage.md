@@ -46,7 +46,10 @@ The backend prefix uses five key namespaces:
 - `manifests/<snapshotId>.json` — immutable snapshot manifests, written last after every referenced data blob is durable (`SavedImpliesDurable` and `NoPartialSnapshotVisible`).
 - `heads/<chainId>.json` — mutable chain head advanced through conditional compare-and-swap (CAS) (`If-None-Match: *` for generation 0 to 1, and `If-Match` or `ifGenerationMatch` for generation `g` to `g + 1`, refusing losers with `chain-conflict`).
 - `locks/gc-<uuid>.json` — operator-only garbage collection (GC) locks, untouched by writers.
-- `.atomic-probe` — fixed probe object overwritten and read back by `probeSnapshotStorage()` without listing or deleting objects, so a credential without delete permission can run the check. If the bytes read back differ (another machine checking the same prefix can overwrite the object in between), the probe writes and reads once more, then reports both rights with a message that names the likely cause. A custom store without `writeProbe()` gets a unique `.probe/<uuid>` object instead, deleted after the read-back.
+- `.atomic-probe` — fixed probe object overwritten and read back by `probeSnapshotStorage()` without listing or deleting objects, so a credential without delete permission can run the check. The object holds a small JSON probe record (format tag, a nonce for each run, and the time it was written).
+  - Reading back this run's record, or a record another run wrote within the last five minutes, proves the store accepts writes and serves reads. Machines that check the same prefix at once overwrite each other's record, so both pass.
+  - Anything else, including a record this process wrote in an earlier check, makes the probe write and read once more. If that still fails, the probe reports both rights and warns that a proxy or cache may be serving stale data. If the second write or read fails, the message names that step and the error.
+  - A custom store without `writeProbe()` gets a unique `.probe/<nonce>` object instead, deleted after the check.
 
 ### Per-backend write and deduplication verification
 

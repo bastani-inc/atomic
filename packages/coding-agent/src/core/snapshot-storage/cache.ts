@@ -106,7 +106,6 @@ class CacheDirectoryState {
 	/** Files a reader is still using: eviction leaves them alone. */
 	readonly pins = new Map<string, number>();
 	readonly inFlightFills = new Map<string, { readonly staging: string; readonly done: Promise<FillOutcome> }>();
-	readonly realDirs = new Set<string>();
 	estimatedBytes: number | undefined;
 	bytesAddedSinceScan = 0;
 	pendingEviction: Promise<number> | undefined;
@@ -200,24 +199,26 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	/**
-	 * Creates `dir` one level at a time below the cache root and confirms every level is a real directory,
-	 * so a link planted inside the cache can never send a read, write or unlink outside it.
+	 * Checks, on every operation, that each directory level below the cache root is a real directory, creating
+	 * missing levels one at a time, so a link planted inside the cache never sends a read, write or unlink outside it.
 	 */
 	private async ensureRealCacheDir(dir: string): Promise<boolean> {
-		if (this.shared.realDirs.has(dir)) return true;
 		try {
 			await mkdir(this.cacheDir, { recursive: true, mode: 0o700 });
 			for (const level of [this.storesDir, this.namespaceDir, dir]) {
-				await mkdir(level, { mode: 0o700 }).catch((error: unknown) => {
-					if (!isErrno(error, "EEXIST")) throw error;
-				});
-				if (!(await isRealDirectory(level))) return false;
+				let info = await lstat(level).catch(() => undefined);
+				if (info === undefined) {
+					await mkdir(level, { mode: 0o700 }).catch((error: unknown) => {
+						if (!isErrno(error, "EEXIST")) throw error;
+					});
+					info = await lstat(level);
+				}
+				if (!info.isDirectory()) return false;
 			}
 		} catch {
 			// An unusable cache directory only costs the cache: reads go to the store.
 			return false;
 		}
-		this.shared.realDirs.add(dir);
 		return true;
 	}
 
@@ -283,7 +284,15 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 				const fill = this.fill(key, sha256, path, signal);
 				staging = fill.staging;
 				this.pin(staging);
-				const outcome = await fill.done;
+				let outcome: FillOutcome;
+				try {
+					outcome = await fill.done;
+				} catch (error) {
+					// A download started by another reader can fail for that reader's own reasons (its cancellation or
+					// credential); this read then starts its own download.
+					if (fill.joined && !signal?.aborted) return { kind: "retry" };
+					throw error;
+				}
 				if (outcome === "missing") return { kind: "missing" };
 				if (outcome === "staged") servePath = staging;
 			}
@@ -331,9 +340,9 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		sha256: string,
 		path: string,
 		signal: AbortSignal | undefined,
-	): { readonly staging: string; readonly done: Promise<FillOutcome> } {
+	): { readonly staging: string; readonly done: Promise<FillOutcome>; readonly joined: boolean } {
 		const existing = this.shared.inFlightFills.get(path);
-		if (existing !== undefined) return existing;
+		if (existing !== undefined) return { ...existing, joined: true };
 		const staging = join(dirname(path), `${STAGING_PREFIXES[0]}${randomUUID()}`);
 		const done = (async (): Promise<FillOutcome> => {
 			const found = await this.inner.getToFile(key, staging, { expectedSha256: sha256, sync: false, signal });
@@ -353,9 +362,8 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 				this.shared.inFlightFills.delete(path);
 			}
 		});
-		const fill = { staging, done };
-		this.shared.inFlightFills.set(path, fill);
-		return fill;
+		this.shared.inFlightFills.set(path, { staging, done });
+		return { staging, done, joined: false };
 	}
 
 	async putIfAbsent(
@@ -591,9 +599,11 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 	async evictIfNeeded(): Promise<number> {
 		if (this.cacheMaxBytes <= 0) return 0;
 		const shared = this.shared;
-		if (shared.pendingEviction !== undefined) {
+		while (shared.pendingEviction !== undefined) {
+			// Another cache sharing this directory is evicting, maybe with a higher cap: wait, then apply this cap.
 			shared.evictionNeedsRescan = true;
-			return shared.pendingEviction;
+			const removed = await shared.pendingEviction;
+			if (shared.estimatedBytes !== undefined && shared.estimatedBytes <= this.cacheMaxBytes) return removed;
 		}
 		const run = (async (): Promise<number> => {
 			let totalRemoved = 0;
