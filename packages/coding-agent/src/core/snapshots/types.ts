@@ -717,6 +717,7 @@ export interface InitSnapshotWorktreeOptions {
 	readonly baseId: string;
 	readonly chain?: string;
 	readonly imagePath?: string;
+	readonly force?: boolean;
 	readonly snapshots?: SnapshotSdkOptions;
 	readonly mountController?: SnapshotMountController;
 	readonly agentDir?: string;

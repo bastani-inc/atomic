@@ -10,7 +10,7 @@
  */
 
 import { randomBytes, randomUUID } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { BlockdiffActiveEngine } from "@bastani/atomic-natives";
@@ -25,7 +25,6 @@ import {
 	openSnapshotObjectStore,
 	type PublishSnapshotBlobInput,
 	parseAllowedSettingsSources,
-	probeSnapshotStorage,
 	publishSnapshot,
 	type RawSnapshotSettingsInput,
 	type ResolvedSnapshotStorageConfig,
@@ -41,6 +40,7 @@ import { hasProjectTrustInputsAsync, ProjectTrustStore } from "../trust-manager.
 import {
 	buildAndUploadSnapshotBase,
 	buildCompactBaseBlobFromLocalImage,
+	computeBaseId,
 	ensureLocalBaseImage,
 	loadBaseRefFromStore,
 } from "./base-image.js";
@@ -117,31 +117,100 @@ export function assertValidSnapshotId(snapshotId: string): string {
 	return snapshotId;
 }
 
-export function assertValidChainHead(head: {
-	readonly generation?: unknown;
-	readonly snapshotId?: unknown;
-	readonly manifestKey?: unknown;
-	readonly manifestSha256?: unknown;
-}): void {
-	if (
-		typeof head.generation !== "number" ||
-		!Number.isSafeInteger(head.generation) ||
-		head.generation < 1 ||
-		typeof head.snapshotId !== "string" ||
-		typeof head.manifestSha256 !== "string" ||
-		!SHA256_HEX_RE.test(head.manifestSha256)
-	) {
+function isValidIsoTimestamp(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0 && value.length <= 64 && !Number.isNaN(Date.parse(value));
+}
+
+function isSafeShortString(value: unknown, maxLen: number): value is string {
+	return typeof value === "string" && value.length > 0 && value.length <= maxLen;
+}
+
+/** Refuses mounting a fresh worktree image over a non-empty unmounted directory so existing files are not hidden. */
+export async function assertMountPointEmptyBeforeFreshMount(mountPoint: string): Promise<void> {
+	let entries: string[];
+	try {
+		entries = await readdir(mountPoint);
+	} catch {
+		return;
+	}
+	if (entries.length > 0) {
+		const sample = entries.slice(0, 3).join(", ");
+		const suffix = entries.length > 3 ? ` (+${entries.length - 3} more)` : "";
 		throw new SnapshotError({
-			code: "corrupt",
-			message: "Chain head metadata contains invalid generation, snapshotId, or manifestSha256.",
+			code: "chain-conflict",
+			message: `Target directory "${mountPoint}" is not empty (${sample}${suffix}); mounting a worktree image over it would hide those files. Choose an empty directory, move existing files aside, or pass --force (force: true).`,
 			retryable: false,
 		});
 	}
-	assertValidSnapshotId(head.snapshotId);
-	if (head.manifestKey !== undefined && head.manifestKey !== manifestObjectKey(head.snapshotId)) {
+}
+
+export function assertValidChainHead(
+	head: {
+		readonly version?: unknown;
+		readonly generation?: unknown;
+		readonly writerId?: unknown;
+		readonly snapshotId?: unknown;
+		readonly manifestKey?: unknown;
+		readonly manifestSha256?: unknown;
+		readonly baseFingerprint?: unknown;
+		readonly updatedAt?: unknown;
+	},
+	chain?: string,
+): void {
+	const prefix = chain ? `Chain "${chain}" head metadata is corrupt` : "Chain head metadata is corrupt";
+	const fail = (detail: string): never => {
+		throw new SnapshotError({ code: "corrupt", message: `${prefix}: ${detail}`, retryable: false });
+	};
+	if (typeof head !== "object" || head === null) {
+		fail("expected a JSON object");
+	}
+	if (head.version !== 1) {
+		fail(`version must be 1 (got ${String(head.version)})`);
+	}
+	if (typeof head.generation !== "number" || !Number.isSafeInteger(head.generation) || head.generation < 1) {
+		fail(`generation must be a positive integer (got ${String(head.generation)})`);
+	}
+	if (
+		typeof head.snapshotId !== "string" ||
+		!SAFE_SNAPSHOT_ID_RE.test(head.snapshotId) ||
+		head.snapshotId.includes("..")
+	) {
+		fail(`snapshotId "${String(head.snapshotId)}" is invalid`);
+	}
+	const snapId = head.snapshotId as string;
+	if (typeof head.manifestSha256 !== "string" || !SHA256_HEX_RE.test(head.manifestSha256)) {
+		fail(`manifestSha256 for "${snapId}" is not a valid 64-character hex digest`);
+	}
+	if (head.manifestKey !== manifestObjectKey(snapId)) {
+		fail(`manifestKey "${String(head.manifestKey)}" does not match snapshotId "${snapId}"`);
+	}
+	if (!isSafeShortString(head.writerId, 128)) {
+		fail("writerId must be a non-empty string up to 128 characters");
+	}
+	if (!isSafeShortString(head.baseFingerprint, 128)) {
+		fail("baseFingerprint must be a non-empty string up to 128 characters");
+	}
+	if (!isValidIsoTimestamp(head.updatedAt)) {
+		fail("updatedAt must be a valid timestamp");
+	}
+}
+
+export function assertHeadMatchesManifest(
+	chain: string,
+	head: { readonly generation: number; readonly snapshotId: string },
+	manifest: BlockdiffImageManifestV3,
+): void {
+	if (manifest.generation !== head.generation) {
 		throw new SnapshotError({
 			code: "corrupt",
-			message: `Chain head manifestKey "${String(head.manifestKey)}" does not match snapshotId "${head.snapshotId}".`,
+			message: `Chain "${chain}" head generation (${head.generation}) disagrees with manifest "${manifest.snapshotId}" generation (${manifest.generation}).`,
+			retryable: false,
+		});
+	}
+	if (manifest.chain !== undefined && manifest.chain !== chain) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `Chain "${chain}" head points to manifest "${manifest.snapshotId}" belonging to chain "${manifest.chain}".`,
 			retryable: false,
 		});
 	}
@@ -338,22 +407,37 @@ export async function loadImageManifestV3(
 		typeof parsed.generation !== "number" ||
 		!Number.isSafeInteger(parsed.generation) ||
 		parsed.generation < 1 ||
+		!isValidIsoTimestamp(parsed.createdAt) ||
 		typeof parsed.os !== "string" ||
+		!/^[a-z0-9]{1,32}$/u.test(parsed.os) ||
+		typeof parsed.arch !== "string" ||
+		!/^[a-z0-9_]{1,32}$/u.test(parsed.arch) ||
 		(parsed.imageFormat !== "xfs-raw" &&
 			parsed.imageFormat !== "vhdx-ntfs" &&
 			parsed.imageFormat !== "apfs-sparseimage") ||
 		typeof parsed.imageBytes !== "number" ||
 		!Number.isSafeInteger(parsed.imageBytes) ||
-		parsed.imageBytes < 0 ||
+		parsed.imageBytes < 1 ||
 		parsed.imageBytes > MAX_MANIFEST_IMAGE_BYTES ||
+		(parsed.engine !== "metadata-only" && parsed.engine !== "clone-base" && parsed.engine !== "content") ||
+		(parsed.chain !== undefined &&
+			(typeof parsed.chain !== "string" ||
+				!SAFE_SNAPSHOT_ID_RE.test(parsed.chain) ||
+				parsed.chain.includes(".."))) ||
 		!parsed.base ||
+		typeof parsed.base !== "object" ||
 		!parsed.diff ||
+		typeof parsed.diff !== "object" ||
 		!Array.isArray(parsed.diff.chunks)
 	) {
 		failCorrupt("does not match chunked disk-image schema v3");
 	}
 	const manifest = parsed as BlockdiffImageManifestV3;
-	assertValidBaseId(manifest.base.baseId);
+	try {
+		assertValidBaseId(manifest.base.baseId);
+	} catch {
+		failCorrupt(`base.baseId "${String(manifest.base.baseId)}" is invalid`);
+	}
 	if (manifest.baseId !== manifest.base.baseId) {
 		failCorrupt("top-level baseId does not match base.baseId");
 	}
@@ -367,13 +451,22 @@ export async function loadImageManifestV3(
 	) {
 		failCorrupt("base digest fields must be 64-character lowercase hex SHA-256 strings");
 	}
+	if (manifest.base.baseId !== computeBaseId(manifest.imageFormat, manifest.base.rawSha256)) {
+		failCorrupt("base.baseId does not match imageFormat and base.rawSha256");
+	}
+	if (manifest.base.compactEncoding !== "bdiff" && manifest.base.compactEncoding !== "bdiff+zstd") {
+		failCorrupt(`base.compactEncoding "${String(manifest.base.compactEncoding)}" must be "bdiff" or "bdiff+zstd"`);
+	}
+	if (typeof manifest.base.envHash !== "string" || manifest.base.envHash.length > 256) {
+		failCorrupt("base.envHash must be a string up to 256 characters");
+	}
 	if (manifest.base.compactKey !== dataObjectKey(manifest.base.compactSha256)) {
 		failCorrupt("base.compactKey does not match canonical data key for base.compactSha256");
 	}
 	if (
 		typeof manifest.base.imageBytes !== "number" ||
 		!Number.isSafeInteger(manifest.base.imageBytes) ||
-		manifest.base.imageBytes < 0 ||
+		manifest.base.imageBytes < 1 ||
 		manifest.base.imageBytes > MAX_MANIFEST_IMAGE_BYTES ||
 		typeof manifest.base.compactBytes !== "number" ||
 		!Number.isSafeInteger(manifest.base.compactBytes) ||
@@ -390,6 +483,9 @@ export async function loadImageManifestV3(
 		manifest.diff.chunkSizeBytes < 4096 ||
 		manifest.diff.chunkSizeBytes > MAX_SNAPSHOT_CHUNK_SIZE_BYTES ||
 		manifest.diff.chunkSizeBytes % 4096 !== 0 ||
+		typeof manifest.diff.rangeCount !== "number" ||
+		!Number.isSafeInteger(manifest.diff.rangeCount) ||
+		manifest.diff.rangeCount < 0 ||
 		typeof manifest.diff.rawBdiffSha256 !== "string" ||
 		!SHA256_HEX_RE.test(manifest.diff.rawBdiffSha256) ||
 		(manifest.diff.targetRawSha256 !== undefined &&
@@ -407,7 +503,13 @@ export async function loadImageManifestV3(
 	let prevBucket = -1;
 	let totalChunkRawBytes = 0;
 	let totalChunkDataBytes = 0;
+	let totalRangeCount = 0;
+	const chunkDataKeys = new Set<string>();
 	for (const chunk of manifest.diff.chunks) {
+		const zstdMaxBytes =
+			typeof chunk?.rawBytes === "number" && Number.isSafeInteger(chunk.rawBytes)
+				? chunk.rawBytes + Math.floor(chunk.rawBytes / 128) + 512
+				: -1;
 		if (
 			typeof chunk !== "object" ||
 			chunk === null ||
@@ -423,19 +525,24 @@ export async function loadImageManifestV3(
 			typeof chunk.dataBytes !== "number" ||
 			!Number.isSafeInteger(chunk.dataBytes) ||
 			chunk.dataBytes < 0 ||
-			chunk.dataBytes > manifest.diff.chunkSizeBytes + 1024 * 1024 ||
 			typeof chunk.rawBytes !== "number" ||
 			!Number.isSafeInteger(chunk.rawBytes) ||
 			chunk.rawBytes < 0 ||
 			chunk.rawBytes > manifest.diff.chunkSizeBytes ||
+			(chunk.encoding === "none" && chunk.dataBytes !== chunk.rawBytes) ||
+			(chunk.encoding === "zstd" && (chunk.dataBytes < 1 || chunk.dataBytes > zstdMaxBytes)) ||
 			!Array.isArray(chunk.ranges) ||
 			chunk.ranges.length === 0
 		) {
 			failCorrupt("chunk entry has invalid bucket, digest, key namespace, encoding, or size bounds");
 		}
 		prevBucket = chunk.bucket;
+		chunkDataKeys.add(chunk.dataKey);
 		const bucketStart = chunk.bucket * manifest.diff.chunkSizeBytes;
-		const bucketEnd = bucketStart + manifest.diff.chunkSizeBytes;
+		const bucketEnd = Math.min(bucketStart + manifest.diff.chunkSizeBytes, manifest.imageBytes);
+		if (!(bucketStart < bucketEnd)) {
+			failCorrupt("chunk bucket lies outside imageBytes");
+		}
 		let sumRangeBytes = 0;
 		let prevEnd = -1;
 		for (const r of chunk.ranges) {
@@ -449,14 +556,15 @@ export async function loadImageManifestV3(
 				typeof r.length !== "number" ||
 				!Number.isSafeInteger(r.length) ||
 				r.length <= 0 ||
+				(r.length % 4096 !== 0 && r.offset + r.length !== manifest.imageBytes) ||
 				r.offset < prevEnd ||
-				r.offset + r.length > bucketEnd ||
-				r.offset + r.length > manifest.imageBytes
+				r.offset + r.length > bucketEnd
 			) {
 				failCorrupt("chunk range is misaligned, overlapping, or out of bucket/image bounds");
 			}
 			prevEnd = r.offset + r.length;
 			sumRangeBytes += r.length;
+			totalRangeCount += 1;
 		}
 		if (sumRangeBytes !== chunk.rawBytes) {
 			failCorrupt("chunk rawBytes does not match sum of range lengths");
@@ -464,32 +572,91 @@ export async function loadImageManifestV3(
 		totalChunkRawBytes += chunk.rawBytes;
 		totalChunkDataBytes += chunk.dataBytes;
 	}
-	if (totalChunkRawBytes !== manifest.diff.diffDataBytes || totalChunkDataBytes !== manifest.diff.storedBytes) {
-		failCorrupt("manifest diff totals do not match sum of chunk sizes");
+	if (
+		totalRangeCount !== manifest.diff.rangeCount ||
+		totalChunkRawBytes !== manifest.diff.diffDataBytes ||
+		totalChunkDataBytes !== manifest.diff.storedBytes
+	) {
+		failCorrupt("manifest diff totals or rangeCount do not match chunks");
+	}
+	if (!Array.isArray(manifest.blobs) || !manifest.blobs.every((b) => typeof b === "string")) {
+		failCorrupt("blobs must be an array of canonical data keys");
+	}
+	const declaredBlobs = new Set(manifest.blobs);
+	const expectedWithBase = new Set<string>([manifest.base.compactKey, ...chunkDataKeys]);
+	const matchesChunksOnly =
+		declaredBlobs.size === chunkDataKeys.size && [...chunkDataKeys].every((k) => declaredBlobs.has(k));
+	const matchesWithBase =
+		declaredBlobs.size === expectedWithBase.size && [...expectedWithBase].every((k) => declaredBlobs.has(k));
+	if (manifest.blobs.length !== declaredBlobs.size || (!matchesWithBase && !matchesChunksOnly)) {
+		failCorrupt("blobs must list exactly the referenced chunk keys (and optional base compact key)");
+	}
+	if (manifest.rolledBackFromGeneration !== undefined) {
+		if (
+			typeof manifest.rolledBackFromGeneration !== "number" ||
+			!Number.isSafeInteger(manifest.rolledBackFromGeneration) ||
+			manifest.rolledBackFromGeneration < 1 ||
+			manifest.rolledBackFromGeneration >= manifest.generation
+		) {
+			failCorrupt("rolledBackFromGeneration must be an integer generation older than this manifest");
+		}
+	}
+	if (manifest.forkedFrom !== undefined) {
+		const ff = manifest.forkedFrom;
+		if (
+			typeof ff !== "object" ||
+			ff === null ||
+			typeof ff.chain !== "string" ||
+			!SAFE_SNAPSHOT_ID_RE.test(ff.chain) ||
+			ff.chain.includes("..") ||
+			typeof ff.generation !== "number" ||
+			!Number.isSafeInteger(ff.generation) ||
+			ff.generation < 1 ||
+			typeof ff.snapshotId !== "string" ||
+			!SAFE_SNAPSHOT_ID_RE.test(ff.snapshotId) ||
+			ff.snapshotId.includes("..")
+		) {
+			failCorrupt("forkedFrom must name a valid source chain, generation, and snapshotId");
+		}
 	}
 	if (manifest.history !== undefined) {
 		if (!Array.isArray(manifest.history)) {
 			failCorrupt("history must be an array");
 		}
+		let prevHistGen = 0;
 		for (const h of manifest.history) {
 			if (
 				typeof h !== "object" ||
 				h === null ||
 				typeof h.generation !== "number" ||
 				!Number.isSafeInteger(h.generation) ||
-				h.generation < 1 ||
+				h.generation <= prevHistGen ||
+				h.generation >= manifest.generation ||
 				typeof h.snapshotId !== "string" ||
+				!SAFE_SNAPSHOT_ID_RE.test(h.snapshotId) ||
+				h.snapshotId.includes("..") ||
 				typeof h.manifestSha256 !== "string" ||
 				!SHA256_HEX_RE.test(h.manifestSha256) ||
-				typeof h.baseId !== "string"
+				typeof h.baseId !== "string" ||
+				typeof h.dataBytes !== "number" ||
+				!Number.isSafeInteger(h.dataBytes) ||
+				h.dataBytes < 0 ||
+				typeof h.diffDataBytes !== "number" ||
+				!Number.isSafeInteger(h.diffDataBytes) ||
+				h.diffDataBytes < 0 ||
+				!isValidIsoTimestamp(h.createdAt)
 			) {
-				failCorrupt("history entry has invalid generation, snapshotId, baseId, or manifestSha256");
+				failCorrupt("history entry has invalid generation order, identifiers, sizes, timestamp, or manifestSha256");
 			}
-			assertValidSnapshotId(h.snapshotId);
-			assertValidBaseId(h.baseId);
+			try {
+				assertValidBaseId(h.baseId);
+			} catch {
+				failCorrupt(`history entry baseId "${String(h.baseId)}" is invalid`);
+			}
 			if (h.manifestKey !== manifestObjectKey(h.snapshotId)) {
 				failCorrupt(`history manifestKey "${String(h.manifestKey)}" does not match snapshotId "${h.snapshotId}"`);
 			}
+			prevHistGen = h.generation;
 		}
 	}
 	return manifest;
@@ -633,13 +800,14 @@ export async function listSnapshotGenerations(options: ListSnapshotGenerationsOp
 		if (!headState) {
 			return { chain, generations: [] };
 		}
-		assertValidChainHead(headState.head);
+		assertValidChainHead(headState.head, chain);
 		const headManifest = await loadImageManifestV3(
 			store,
 			headState.head.snapshotId,
 			headState.head.manifestSha256,
 			options.signal,
 		);
+		assertHeadMatchesManifest(chain, headState.head, headManifest);
 		return {
 			chain,
 			head: buildHeadSummary(headState, headManifest),
@@ -669,19 +837,9 @@ export async function prepareSnapshotBase(
 	}
 	const store = await openSnapshotObjectStore(baseStoreOpts ?? toOpenSnapshotObjectStoreOptions(config, options.env));
 	try {
-		// Fail fast on missing credentials, missing optional cloud auth SDKs, or write-denied
-		// storage BEFORE formatting or cloning a repository into the base image.
-		const probe = await probeSnapshotStorage(store, { signal: options.signal });
-		if (!probe.ok || !probe.canWrite) {
-			throw new SnapshotError({
-				code: probe.errorCode
-					? toSnapshotError({ code: probe.errorCode, message: probe.message }).code
-					: "access-denied",
-				message:
-					probe.message || `Snapshot storage "${store.url}" is not writable; cannot upload a prepared base image.`,
-				retryable: false,
-			});
-		}
+		// Fail fast on missing credentials, missing optional cloud auth SDKs, or unreachable/denied
+		// storage BEFORE formatting or cloning a repository (read-only HEAD avoids racing on shared probe keys).
+		await store.head("bases/.atomic-preflight", { signal: options.signal });
 		return await buildAndUploadSnapshotBase(store, {
 			baseCacheDir: config.baseCacheDir,
 			imageSizeBytes: options.imageSizeBytes ?? config.imageSizeBytes,
@@ -791,6 +949,11 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 		});
 
 		const { worktreeId, stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint);
+		const alreadyMounted =
+			typeof controller.isMounted === "function" ? await controller.isMounted(mountPoint) : false;
+		if (!alreadyMounted && options.force !== true) {
+			await assertMountPointEmptyBeforeFreshMount(mountPoint);
+		}
 		await mkdir(stateDir, { recursive: true });
 		const imagePath = options.imagePath
 			? resolve(options.imagePath)
@@ -1115,7 +1278,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		let headManifest: BlockdiffImageManifestV3 | undefined;
 
 		if (headState) {
-			assertValidChainHead(headState.head);
+			assertValidChainHead(headState.head, chain);
 			// Crash recovery: if our previous process committed the head CAS and exited before
 			// updating chain.json, pending-save.json matches this exact head -> repair chain.json idempotently.
 			if (
@@ -1174,6 +1337,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				headState.head.manifestSha256,
 				options.signal,
 			);
+			assertHeadMatchesManifest(chain, headState.head, headManifest);
 		} else if (localMarker && localMarker.chain === chain && localMarker.generation > 0) {
 			if (options.newChain !== true) {
 				throw new SnapshotError({
@@ -1199,6 +1363,13 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 
 		let baseRef: BlockdiffImageBaseRef;
 		let localBasePath: string;
+		await mkdir(stateDir, { recursive: true });
+		const tmpRoot = join(dirname(imagePath), ".atomic-save-tmp");
+		await mkdir(tmpRoot, { recursive: true });
+		// Reclaim any stale temporary directories left by dead crashed save processes.
+		await sweepStalePidTempEntries(tmpRoot, "save-");
+		tempDir = await mkdtemp(join(tmpRoot, `save-${process.pid}-`));
+
 		if (targetBaseId) {
 			assertValidBaseId(targetBaseId);
 			if (headManifest && headManifest.base.baseId === targetBaseId) {
@@ -1213,33 +1384,49 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			} else {
 				baseRef = await loadBaseRefFromStore(baseStore, targetBaseId, options.signal);
 			}
+			// When using a separate read-only base store, always verify the remote compact base object
+			// still exists before publishing a head that names it (even on a warm local base cache hit).
+			if (hasExternalBaseStore) {
+				const remoteBaseMeta = await baseStore.head(baseRef.compactKey, { signal: options.signal });
+				if (!remoteBaseMeta) {
+					throw new SnapshotError({
+						code: "base-unavailable",
+						message: `Prepared base object "${baseRef.compactKey}" for base "${baseRef.baseId}" is missing from base storage.`,
+						retryable: false,
+					});
+				}
+			}
 			if (options.baseImagePath) {
-				localBasePath = resolve(options.baseImagePath);
-				// Always verify an explicit caller-supplied base file against baseRef size + SHA-256
-				// so a mismatched same-size local base can never silently produce a corrupt diff.
-				const baseStat = await lstat(localBasePath).catch(() => undefined);
+				const srcBasePath = resolve(options.baseImagePath);
+				// Clone caller-supplied explicit base into a private read-only sibling temp file FIRST,
+				// then verify size + SHA-256 on THAT immutable copy and pass THAT copy to blockdiffCreate
+				// so a concurrent modification to the caller's path can never produce a silent wrong diff.
+				const baseStat = await lstat(srcBasePath).catch(() => undefined);
 				if (!baseStat?.isFile()) {
 					throw new SnapshotError({
 						code: "wrong-base",
-						message: `Explicit base image "${localBasePath}" does not exist or is not a regular file.`,
+						message: `Explicit base image "${srcBasePath}" does not exist or is not a regular file.`,
 						retryable: false,
 					});
 				}
 				if (baseStat.size !== baseRef.imageBytes) {
 					throw new SnapshotError({
 						code: "wrong-base",
-						message: `Explicit base image "${localBasePath}" size (${baseStat.size} bytes) does not match base "${baseRef.baseId}" (${baseRef.imageBytes} bytes).`,
+						message: `Explicit base image "${srcBasePath}" size (${baseStat.size} bytes) does not match base "${baseRef.baseId}" (${baseRef.imageBytes} bytes).`,
 						retryable: false,
 					});
 				}
-				const actualBaseHash = await sha256FileStreaming(localBasePath, options.signal);
+				const privateBaseCopy = join(tempDir, `explicit-base-${randomUUID()}${imageExtensionForFormat(format)}`);
+				await cloneImageReflinkOrCopy(srcBasePath, privateBaseCopy, { mode: 0o444 });
+				const actualBaseHash = await sha256FileStreaming(privateBaseCopy, options.signal);
 				if (actualBaseHash.size !== baseRef.imageBytes || actualBaseHash.sha256 !== baseRef.rawSha256) {
 					throw new SnapshotError({
 						code: "wrong-base",
-						message: `Explicit base image "${localBasePath}" digest (${actualBaseHash.sha256}) does not match base "${baseRef.baseId}" (${baseRef.rawSha256}).`,
+						message: `Explicit base image "${srcBasePath}" digest (${actualBaseHash.sha256}) does not match base "${baseRef.baseId}" (${baseRef.rawSha256}).`,
 						retryable: false,
 					});
 				}
+				localBasePath = privateBaseCopy;
 			} else {
 				const ensured = await ensureLocalBaseImage(baseStore, baseRef, {
 					baseCacheDir: config.baseCacheDir,
@@ -1269,13 +1456,6 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			localBasePath = built.localBasePath;
 		}
 
-		await mkdir(stateDir, { recursive: true });
-		const tmpRoot = join(dirname(imagePath), ".atomic-save-tmp");
-		await mkdir(tmpRoot, { recursive: true });
-		// Reclaim any stale temporary directories left by dead crashed save processes.
-		await sweepStalePidTempEntries(tmpRoot, "save-");
-		tempDir = await mkdtemp(join(tmpRoot, `save-${process.pid}-`));
-
 		const releaseMount = options.reason === "release" || options.keepMounted === false;
 		const keepMountedAfterSave = options.keepMounted ?? options.reason !== "release";
 		const rawBdiffPath = join(tempDir, `diff-${randomUUID()}.bdiff`);
@@ -1289,6 +1469,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				!config.mountHelper &&
 				!(typeof controller.isMounted === "function" ? await controller.isMounted(mountPoint) : false),
 		);
+		// Capture backing image stat stamp AT the quiesce boundary (never after post-thaw upload!)
+		// so any write landing after thaw during upload is guaranteed to register as dirty.
+		const preQuiesceStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
 		const quiescedOutcome = await (preMountedRawOnly
 			? (async () => {
 					await fdatasyncFile(imagePath);
@@ -1312,7 +1495,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						? (await sha256FileStreaming(imagePath, options.signal)).sha256
 						: undefined;
 					return {
-						value: { created, targetRawSha256, attestation: undefined as unknown },
+						value: { created, targetRawSha256, attestation: undefined as unknown, cleanImageStamp: pre },
 						liveStillMounted: false,
 					};
 				})()
@@ -1349,7 +1532,12 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							const targetRawSha256 = options.verifyTarget
 								? (await sha256FdStreaming(target.fd, options.signal)).sha256
 								: undefined;
-							return { created, targetRawSha256, attestation: target.attestation };
+							return {
+								created,
+								targetRawSha256,
+								attestation: target.attestation,
+								cleanImageStamp: preQuiesceStamp,
+							};
 						}
 						const targetPath = target.path ?? imagePath;
 						const pre = await readBackingFileStamp(targetPath);
@@ -1371,11 +1559,16 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						const targetRawSha256 = options.verifyTarget
 							? (await sha256FileStreaming(targetPath, options.signal)).sha256
 							: undefined;
-						return { created, targetRawSha256, attestation: target.attestation };
+						return {
+							created,
+							targetRawSha256,
+							attestation: target.attestation,
+							cleanImageStamp: targetPath === imagePath ? pre : preQuiesceStamp,
+						};
 					},
 				));
 
-		const { created, targetRawSha256, attestation } = quiescedOutcome.value;
+		const { created, targetRawSha256, attestation, cleanImageStamp } = quiescedOutcome.value;
 		const liveStillMounted = quiescedOutcome.liveStillMounted;
 		const fallbackReason = created.fallbackReason;
 		const rawBdiffSha256 = created.bdiffSha256 ?? (await sha256FileStreaming(rawBdiffPath, options.signal)).sha256;
@@ -1411,7 +1604,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					retryable: false,
 				});
 			}
-			assertValidChainHead(liveHead.head);
+			assertValidChainHead(liveHead.head, chain);
 			if (
 				liveHead.head.generation !== headState.head.generation ||
 				liveHead.head.snapshotId !== headState.head.snapshotId ||
@@ -1663,9 +1856,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		};
 		const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
 		const expectedManifestSha256 = sha256Bytes(manifestBytes);
-		const pendingImageStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
-		// Record pending save intent BEFORE head CAS so a crash or lost reply after CAS succeeds
-		// is recognized as this worktree's own write and repairs chain.json idempotently on restart.
+		// Record pending save intent BEFORE head CAS using the quiesced cleanImageStamp so any
+		// post-thaw write during upload still reads as dirty, and crashes after CAS recover cleanly.
 		await writePendingSaveMarker(stateDir, {
 			version: 2,
 			worktreeId,
@@ -1682,7 +1874,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			imageBytes: created.targetSize,
 			engine: created.engine,
 			lastRawBdiffSha256: rawBdiffSha256,
-			...(pendingImageStamp ? { imageStamp: pendingImageStamp } : {}),
+			...(cleanImageStamp ? { imageStamp: cleanImageStamp } : {}),
 			updatedAt: createdAt,
 		});
 
@@ -1805,7 +1997,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		}
 
 		const nextGeneration = published.headGeneration ?? nextGenNumber;
-		const postSaveStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
+		// Record the stamp captured at the quiesce boundary (never post-upload!) so edits written
+		// after thaw during a continuing save are never misclassified as clean.
 		await writeChainMarker(stateDir, {
 			version: 2,
 			worktreeId,
@@ -1822,7 +2015,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			imageBytes: created.targetSize,
 			engine: created.engine,
 			lastRawBdiffSha256: rawBdiffSha256,
-			...(postSaveStamp ? { imageStamp: postSaveStamp } : {}),
+			...(cleanImageStamp ? { imageStamp: cleanImageStamp } : {}),
 			updatedAt: createdAt,
 		});
 		await clearPendingSaveMarker(stateDir);

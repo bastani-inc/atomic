@@ -49,6 +49,7 @@ import {
 import {
 	baseCacheDirForStore,
 	cachedBaseImagePath,
+	computeBaseId,
 	createDefaultMountController,
 	PINNED_XFS_MKFS_ARGS,
 	platformImageFormat,
@@ -679,11 +680,20 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 
 		// 3. Cross-OS manifest refusal (`os-mismatch`) MUST return conversation-only without touching mount!
 		const manifestPath = join(storeDir, "manifests", `${saved.snapshotId}.json`);
-		const foreignManifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+		const origManifestBytes = readFileSync(manifestPath);
+		const foreignManifest = JSON.parse(origManifestBytes.toString("utf8")) as {
+			os: string;
+			imageFormat: "xfs-raw" | "vhdx-ntfs" | "apfs-sparseimage";
+			baseId: string;
+			base: { baseId: string; rawSha256: string };
+		};
+		const foreignFormat = process.platform === "linux" ? "vhdx-ntfs" : "xfs-raw";
 		foreignManifest.os = process.platform === "linux" ? "win32" : "linux";
-		foreignManifest.imageFormat = process.platform === "linux" ? "vhdx-ntfs" : "xfs-raw";
+		foreignManifest.imageFormat = foreignFormat;
+		const foreignBaseId = computeBaseId(foreignFormat, foreignManifest.base.rawSha256);
+		foreignManifest.baseId = foreignBaseId;
+		foreignManifest.base.baseId = foreignBaseId;
 		const foreignBytes = Buffer.from(JSON.stringify(foreignManifest));
-		const { createHash } = await import("node:crypto");
 		const foreignSha = createHash("sha256").update(foreignBytes).digest("hex");
 		writeFileSync(manifestPath, foreignBytes);
 		const headPath = join(storeDir, "heads", "guard-chain.json");
@@ -700,11 +710,8 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		assert.equal(mock.calls.length, callsBeforeMismatch, "os-mismatch must never call mount/unmount");
 
 		// Restore original manifest + head for interrupted-wake test.
-		foreignManifest.os = process.platform;
-		foreignManifest.imageFormat = platformImageFormat();
-		const origBytes = Buffer.from(JSON.stringify(foreignManifest));
-		const origSha = createHash("sha256").update(origBytes).digest("hex");
-		writeFileSync(manifestPath, origBytes);
+		const origSha = createHash("sha256").update(origManifestBytes).digest("hex");
+		writeFileSync(manifestPath, origManifestBytes);
 		headObj.manifestSha256 = origSha;
 		writeFileSync(headPath, JSON.stringify(headObj));
 
@@ -1445,9 +1452,22 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 			agentDir,
 			env: envHost,
 		});
+		// Without `force: true`, initializing over a non-empty directory (`.atomic/`) refuses so existing files are not hidden.
+		await assert.rejects(
+			() =>
+				initSnapshotWorktree({
+					cwd: mountA,
+					baseId: prepared.base.baseId,
+					mountController: mock.controller,
+					agentDir,
+					env: envHost,
+				}),
+			(err: unknown) => err instanceof SnapshotError && err.code === "chain-conflict",
+		);
 		const initA = await initSnapshotWorktree({
 			cwd: mountA,
 			baseId: prepared.base.baseId,
+			force: true,
 			mountController: mock.controller,
 			agentDir,
 			env: envHost,

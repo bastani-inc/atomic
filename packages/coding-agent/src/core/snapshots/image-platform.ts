@@ -889,7 +889,23 @@ function isSameOrInsidePath(parentDir: string, candidatePath: string): boolean {
 }
 
 async function ensureMacOsVolumeHygiene(mountPoint: string): Promise<void> {
-	// Prevent macOS fseventsd from writing `.fseventsd/*` logs inside the mounted worktree.
+	// Only write `.fseventsd/no_log` and `.git/info/exclude` once a Git repo exists inside the mounted
+	// volume so an empty freshly mounted base volume stays empty for initial checkout.
+	const gitExclude = join(mountPoint, ".git", "info", "exclude");
+	let hasGitRepo = false;
+	try {
+		const existing = await readFile(gitExclude, "utf8");
+		hasGitRepo = true;
+		const wanted = ["/.fseventsd/", "/.Spotlight-V100/", "/.Trashes/", "/.TemporaryItems/"];
+		const missing = wanted.filter((entry) => !existing.split(/\r?\n/u).includes(entry));
+		if (missing.length > 0) {
+			const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
+			await appendFile(gitExclude, `${prefix}${missing.join("\n")}\n`);
+		}
+	} catch {
+		// Not yet populated with a Git worktree.
+	}
+	if (!hasGitRepo) return;
 	const fseventsDir = join(mountPoint, ".fseventsd");
 	try {
 		await mkdir(fseventsDir, { recursive: true });
@@ -897,22 +913,10 @@ async function ensureMacOsVolumeHygiene(mountPoint: string): Promise<void> {
 	} catch {
 		// Best-effort volume hygiene.
 	}
-	// If this mounted volume contains a Git worktree, exclude macOS volume metadata locally.
-	const gitExclude = join(mountPoint, ".git", "info", "exclude");
-	try {
-		const existing = await readFile(gitExclude, "utf8");
-		const wanted = [".fseventsd/", ".Spotlight-V100/", ".Trashes/", ".TemporaryItems/"];
-		const missing = wanted.filter((entry) => !existing.split(/\r?\n/u).includes(entry));
-		if (missing.length > 0) {
-			const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
-			await appendFile(gitExclude, `${prefix}${missing.join("\n")}\n`);
-		}
-	} catch {
-		// Not a Git worktree or exclude file unavailable.
-	}
 }
 
 function createMacOsMountController(): SnapshotMountController {
+	const escapedCwdByMount = new Map<string, string>();
 	return {
 		async createImage({ imagePath, sizeBytes, format, signal }) {
 			if (format !== "apfs-sparseimage") {
@@ -970,6 +974,16 @@ function createMacOsMountController(): SnapshotMountController {
 				});
 			}
 			await ensureMacOsVolumeHygiene(mountPoint);
+			const key = resolve(mountPoint);
+			const savedCwd = escapedCwdByMount.get(key);
+			if (savedCwd) {
+				escapedCwdByMount.delete(key);
+				try {
+					process.chdir(savedCwd);
+				} catch {
+					// Best-effort cwd restore after re-attach.
+				}
+			}
 		},
 
 		async unmount({ mountPoint, signal }) {
@@ -987,48 +1001,75 @@ function createMacOsMountController(): SnapshotMountController {
 			} catch {
 				currentCwd = resolve(process.cwd());
 			}
+			const mountKey = resolve(mountPoint);
+			let escapedFrom: string | undefined;
 			if (currentCwd && isSameOrInsidePath(resolvedMp, currentCwd)) {
 				const escapeDir = dirname(resolvedMp);
 				try {
 					process.chdir(escapeDir !== resolvedMp ? escapeDir : tmpdir());
+					escapedFrom = currentCwd;
+					escapedCwdByMount.set(mountKey, currentCwd);
 				} catch {
 					try {
 						process.chdir(tmpdir());
+						escapedFrom = currentCwd;
+						escapedCwdByMount.set(mountKey, currentCwd);
 					} catch {
 						// Best-effort escape.
 					}
 				}
 			}
-			const res = await runCommandAsync("hdiutil", ["detach", mountPoint], { signal });
-			if (res.exitCode !== 0 && !/no such file|not mounted/iu.test(res.stderr)) {
+			const restoreEscapedCwd = (): void => {
+				if (!escapedFrom) return;
+				escapedCwdByMount.delete(mountKey);
+				try {
+					process.chdir(escapedFrom);
+				} catch {
+					// Best-effort restore.
+				}
+			};
+
+			// Retry transient Spotlight/fseventsd/mds busy holds up to 3 times (~1s apart), never using -force.
+			let res: CommandResult = { stdout: "", stderr: "", exitCode: 0 };
+			for (let attempt = 0; attempt < 3; attempt += 1) {
+				res = await runCommandAsync("hdiutil", ["detach", mountPoint], { signal });
+				if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) {
+					return;
+				}
 				const detail = res.stderr.trim() || res.stdout.trim();
-				if (/resource busy|couldn't unmount|busy/iu.test(detail)) {
-					let holders = "";
-					const lsof = await runCommandAsync("lsof", ["-F", "pc", "+f", "--", mountPoint]).catch(() => undefined);
-					if (lsof && lsof.exitCode === 0 && lsof.stdout.trim()) {
-						const summary: string[] = [];
-						let pid = "";
-						for (const line of lsof.stdout.split(/\r?\n/u)) {
-							if (line.startsWith("p")) pid = line.slice(1);
-							else if (line.startsWith("c") && pid) {
-								summary.push(`${line.slice(1)} (pid ${pid})`);
-								if (summary.length >= 6) break;
-							}
+				if (!/resource busy|couldn't unmount|busy/iu.test(detail) || attempt === 2) {
+					break;
+				}
+				await new Promise((r) => setTimeout(r, 1000));
+			}
+			restoreEscapedCwd();
+			const detail = res.stderr.trim() || res.stdout.trim();
+			if (/resource busy|couldn't unmount|busy/iu.test(detail)) {
+				let holders = "";
+				const lsof = await runCommandAsync("lsof", ["-F", "pc", "+f", "--", mountPoint]).catch(() => undefined);
+				if (lsof && lsof.exitCode === 0 && lsof.stdout.trim()) {
+					const summary: string[] = [];
+					let pid = "";
+					for (const line of lsof.stdout.split(/\r?\n/u)) {
+						if (line.startsWith("p")) pid = line.slice(1);
+						else if (line.startsWith("c") && pid) {
+							summary.push(`${line.slice(1)} (pid ${pid})`);
+							if (summary.length >= 6) break;
 						}
-						if (summary.length > 0) holders = ` Open processes: ${summary.join(", ")}.`;
 					}
-					throw new SnapshotError({
-						code: "busy",
-						message: `Cannot detach macOS worktree image at "${mountPoint}" because it is busy.${holders} Close shells or editors inside the worktree (or run \`atomic snapshots save\` from outside the worktree) and retry. (${detail})`,
-						retryable: true,
-					});
+					if (summary.length > 0) holders = ` Open processes: ${summary.join(", ")}.`;
 				}
 				throw new SnapshotError({
-					code: "io",
-					message: `hdiutil detach failed for "${mountPoint}": ${detail}`,
-					retryable: false,
+					code: "busy",
+					message: `Cannot detach macOS worktree image at "${mountPoint}" because it is busy.${holders} Close shells or editors inside the worktree or run \`atomic snapshots save --worktree "${mountPoint}"\` from outside the worktree and retry. (${detail})`,
+					retryable: true,
 				});
 			}
+			throw new SnapshotError({
+				code: "io",
+				message: `hdiutil detach failed for "${mountPoint}": ${detail}`,
+				retryable: false,
+			});
 		},
 
 		async isMounted(mountPoint: string): Promise<boolean> {
