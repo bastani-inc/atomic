@@ -94,7 +94,7 @@ function typicalRunMs(runs: readonly number[]): number {
 /**
  * Times each run of the background fingerprint work, which schedules itself with `setTimeout` one slice at a time, from
  * now until `settled()` finds no run left to come. Only the runs' own callbacks are timed, so other work on the event
- * loop (a collection between runs, the test runner's messages, a busy neighbour on the machine) never counts against
+ * loop (a collection between runs, the test runner's messages, a busy neighbor on the machine) never counts against
  * them. Each run counts as `turnBlockedMs` counts a turn: its wall time less collections, at most its CPU time plus a
  * clock step.
  */
@@ -109,8 +109,9 @@ function timeFingerprintRuns(): { settled(): Promise<number[]>; stop(): void } {
 	observer.observe({ entryTypes: ["gc"] });
 	let scheduled = 0;
 	let idle: (() => void) | undefined;
-	globalThis.setTimeout = ((callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
-		if (callback.name !== "takeFingerprints") return schedule(callback, delay, ...args);
+	const timed = (callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+		if (typeof callback !== "function" || callback.name !== "takeFingerprints")
+			return schedule(callback, delay, ...args);
 		scheduled++;
 		return schedule(() => {
 			scheduled--;
@@ -123,7 +124,9 @@ function timeFingerprintRuns(): { settled(): Promise<number[]>; stop(): void } {
 				if (scheduled === 0) idle?.();
 			}
 		}, delay);
-	}) as typeof setTimeout;
+	};
+	// Keeps what `setTimeout` carries besides the call itself, such as its `util.promisify` form.
+	globalThis.setTimeout = Object.assign(timed, schedule) as typeof setTimeout;
 	const stop = () => {
 		globalThis.setTimeout = schedule;
 		observer.disconnect();
@@ -986,6 +989,7 @@ for (const backend of storageBackends) {
 						// A load reads the entry whole, as a history:// read does; a resume leaves it in the store.
 						const loaded = await store.load("big");
 						const runs = await fingerprints.settled();
+						assert.ok(runs.length > 0, "no background fingerprint run was timed");
 						const longest = Math.max(0, ...runs);
 						assert.ok(
 							longest <= ONE_RUN_LIMIT_MS,
