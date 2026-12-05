@@ -40,6 +40,7 @@ export async function runSessionSnapshotSave(
 	options: {
 		readonly reason?: SnapshotSaveReason;
 		readonly stopBackgroundWork?: boolean;
+		readonly newChain?: boolean;
 		readonly signal?: AbortSignal;
 		readonly allowWhileTurnFinishing?: boolean;
 	} = {},
@@ -68,6 +69,7 @@ export async function runSessionSnapshotSave(
 	const report = await saveSnapshotInternal({
 		cwd: session._cwd,
 		defaultChain: sessionDefaultChain(session),
+		newChain: options.newChain,
 		reason,
 		snapshots: session._snapshotsOptions,
 		rpc: session._rpcSnapshotsOverride,

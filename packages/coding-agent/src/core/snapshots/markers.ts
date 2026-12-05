@@ -11,7 +11,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { SnapshotOmission } from "./types.js";
+import type { BlockdiffActiveEngine, SnapshotOmission } from "./types.js";
 
 export const CHAIN_MARKER_FILENAME = "atomic-snapshot-chain.json";
 export const RESTORE_MARKER_FILENAME = "atomic-snapshot-restore.json";
@@ -19,12 +19,14 @@ export const RESTORE_MARKER_FILENAME = "atomic-snapshot-restore.json";
 export interface WorktreeChainMarker {
 	readonly version: 1;
 	readonly chain: string;
+	readonly storageUrl?: string;
 	readonly generation: number;
 	readonly snapshotId: string;
 	readonly manifestSha256: string;
 	readonly baseFingerprint: string;
 	readonly head: string;
 	readonly treeDigest: string;
+	readonly engine?: BlockdiffActiveEngine;
 	readonly updatedAt: string;
 	readonly omitted?: readonly SnapshotOmission[];
 }
