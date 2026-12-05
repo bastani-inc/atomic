@@ -18,7 +18,7 @@ Atomic bundles six core libraries inside `@bastani/atomic` and provides them to 
 
 <Columns cols={2}>
   <Card title="@bastani/atomic-ai" href="/libraries/ai">
-    Call LLM providers through one API with catalogs, auth, streaming, tools, image generation, classification, and reasoning.
+    Call large language model (LLM) providers through one API with catalogs, auth, streaming, tools, image generation, classification, and reasoning.
   </Card>
   <Card title="@bastani/atomic-agent-core" href="/libraries/agent-core">
     Run a stateful agent loop with tool execution, event streaming, steering, follow-up queues, and browser proxy streaming.
@@ -43,11 +43,11 @@ Atomic doesn't bundle remote SQL storage inside `@bastani/atomic`. Install the o
 
 <Columns cols={2}>
   <Card title="@bastani/atomic-storage-postgres" href="/libraries/storage-postgres">
-    Connect Atomic CLI or SDK apps to PostgreSQL 16+ for shared sessions, worktree snapshots, and Intercom with connection pooling, cloud IAM auth, HTTP proxy tunneling, and transaction-pooler auto-detection.
+    Connect Atomic CLI or SDK apps to PostgreSQL 16+ for shared sessions, worktree snapshots, and Intercom with connection pooling, cloud Identity and Access Management (IAM) auth, HTTP proxy tunneling, and transaction-pooler auto-detection.
   </Card>
 </Columns>
 
-`@bastani/atomic-natives` is an internal N-API native module installed automatically as a runtime dependency of `@bastani/atomic`, with per-platform binaries in its `optionalDependencies`. Don't install or import it directly as a standalone library.
+Atomic installs `@bastani/atomic-natives` automatically as an internal Node-API (N-API) runtime dependency of `@bastani/atomic`, with per-platform binaries in its `optionalDependencies`. Don't install or import it directly as a standalone library.
 
 ## Install a library
 
@@ -86,6 +86,6 @@ Use the `@bastani/atomic-*` names in your code. Legacy specifiers resolve only i
 
 ## Next steps
 
-- Pick a library card to read its quick start and API reference.
+- Open a library guide from [Choose a core library](#choose-a-core-library) or [Add the PostgreSQL storage adapter](#add-the-postgresql-storage-adapter) for quick starts and API details.
 - Build on Atomic's full session runtime with the [TypeScript SDK](/sdk) and [Configure session storage](/sdk/storage).
 - Write an Atomic extension with [Extensions](/extensions).

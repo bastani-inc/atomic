@@ -93,7 +93,7 @@ New to Atomic? Start with the [Quickstart](/quickstart) to install, sign in, and
 
 ## Build and reference
 
-Looking to extend Atomic, embed it in code, or look up exact flags and schemas?
+To extend Atomic, embed it in code, or look up exact flags and schemas, see these sections:
 
 - **[Build with Atomic](/build):** Write [skills](/skills), [prompt templates](/prompt-templates), [themes](/themes), [extensions](/extensions), [custom models](/models), [custom providers](/custom-provider), or [Atomic packages](/packages), or embed Atomic with the [TypeScript SDK, RPC, or JSON mode](/programmatic).
 - **[Reference index](/reference):** Look up [CLI options](/reference/cli), [Slash commands](/slash-commands), [Settings](/settings), [Environment variables](/environment-variables), [Keybindings](/keybindings), [Built-in tools](/tools), [Codemode](/codemode), [MCP servers](/mcp-servers), [Web access](/web-access), [Session storage](/storage), [Platform setup](/reference#platform-setup), and [Diagnostics and debugging](/development).

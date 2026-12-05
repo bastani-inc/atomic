@@ -28,18 +28,23 @@ Atomic saves every conversation as an append-only tree in a local SQLite databas
 Start, resume, fork, export, or import sessions from the command line:
 
 ```bash
-atomic -c                           # Continue the most recent session in this folder
-atomic -r                           # Open the interactive session picker
-atomic --no-session                 # Run without saving a resumable session
-atomic --name "my task"             # Set a display name at startup
-atomic --session SESSION_ID         # Open by exact ID or unique 8-hex UUID prefix
-atomic --session-id CUSTOM_ID       # Open this project's session with CUSTOM_ID, or create it
-atomic --fork SESSION_ID            # Fork by exact ID or unique 8-hex UUID prefix
-atomic --import EXPORT_FILE         # Import an exported .jsonl session into session storage
-atomic --export EXPORT_FILE [OUT]   # Convert an exported .jsonl file on disk to HTML
+atomic -c                         # Continue the latest session in this folder
+atomic -r                         # Open the interactive session picker
+atomic --no-session               # Run without saving a resumable session
+atomic --name "my task"           # Set a display name at startup
+atomic --session SESSION_ID       # Open by exact ID or 8-hex UUID prefix
+atomic --session-id CUSTOM_ID     # Open or create project session CUSTOM_ID
+atomic --fork SESSION_ID          # Fork by exact ID or 8-hex UUID prefix
+atomic --import EXPORT_FILE       # Import a .jsonl export into storage
+atomic --export EXPORT_FILE [OUT] # Convert a .jsonl file on disk to HTML
 ```
 
-Replace `SESSION_ID` with an exact session ID or unique 8-character hexadecimal prefix, `CUSTOM_ID` with a custom project session ID, and `EXPORT_FILE` with the path to a `.jsonl` export.
+Replace the following:
+
+- `SESSION_ID`: an exact session ID or unique 8-character hexadecimal prefix.
+- `CUSTOM_ID`: a custom project session ID.
+- `EXPORT_FILE`: the path to an exported `.jsonl` session file.
+- `OUT`: optional output HTML path. Defaults to `atomic-session-<name>.html` in the current directory, where `<name>` is the input file's name without `.jsonl`.
 
 When importing a damaged file, Atomic repairs broken parent links and duplicate entry IDs automatically and reports what it fixed without modifying the source file. Opening a damaged session directly without importing shows a warning and leaves saved history unchanged.
 
@@ -47,23 +52,23 @@ Inside interactive mode, use these slash commands (see [Slash commands](/slash-c
 
 | Command | Action |
 | --- | --- |
-| `/resume [SESSION_ID]` | Open the session picker, or resume directly by exact ID or unique 8-hex UUID prefix |
+| `/resume [session-id]` | Open the session picker, or resume directly by exact ID or unique 8-hex UUID prefix |
 | `/new` | Start a fresh session |
-| `/name [NAME]` | Set the display name, or show the current name when omitted (prints usage if unnamed) |
+| `/name [<name>]` | Set the display name, or show the current name when omitted (prints usage if unnamed) |
 | `/session [snapshot]` | Show session ID, message counts, tokens, and cost; pass `snapshot` to inspect worktree snapshots and diffs |
 | `/tree` | Browse and branch inside the session tree |
 | `/fork` | Start a new session branching from a chosen user message |
 | `/clone` | Duplicate the active branch into a new session |
-| `/compact [INSTRUCTIONS]` | Clear context, or compact with a configured compactor model ([Manage context and compaction](/compaction)) |
-| `/export [FILE]` | Export to HTML by default, or export the **active branch** to `.jsonl` when `FILE` ends in `.jsonl` (case-insensitive). Quote paths with spaces. Use `atomic storage export` for full multi-branch backups. |
-| `/import FILE` | Import and resume a session from a JSONL export |
+| `/compact [instructions]` | Clear context, or compact with a configured compactor model ([Manage context and compaction](/compaction)) |
+| `/export [<path>]` | Export to HTML by default, or export the **active branch** to `.jsonl` when `<path>` ends in `.jsonl` (case-insensitive). Quote paths with spaces. Use `atomic storage export` for full multi-branch backups. |
+| `/import <path.jsonl>` | Import and resume a session from a JSONL export |
 | `/share` | Export the session as `session.jsonl` (stripping worktree snapshot and large tool-output blobs) and upload it as a secret GitHub gist (`gh gist create --public=false`). Requires `gh` installed and signed in (`gh auth login`). |
 
 ## Resume and delete sessions {#resuming-and-deleting-sessions}
 
 Run `atomic -c` to pick up your most recent conversation in the current folder. A session with messages, a name, or a summary takes priority over a newer empty session. If every saved session is empty, Atomic opens the newest one; if none exist, it starts a new session.
 
-To pick a specific session, run `/resume` or `atomic -r`, or pass `atomic --session SESSION_ID`. If you switch sessions before quitting, the resume command printed on exit points to the session you switched to.
+To pick a specific session, run `/resume` or `atomic -r`, or pass `atomic --session <id|prefix>`. If you switch sessions before quitting, the resume command printed on exit points to the session you switched to.
 
 Every session stays bound to its original working directory so tools, `@path` references, and project settings resolve there:
 
@@ -76,8 +81,8 @@ Every session stays bound to its original working directory so tools, `@path` re
 Key resume rules:
 
 - **IDs and 8-hex prefixes:** `--session` and `--fork` check for an exact, case-sensitive ID match first. Otherwise, a case-insensitive 8-character hex prefix (for example `019f6a2e`) matches UUID-backed sessions (current project first, then all projects), listing collisions if more than one matches. Other hex-and-hyphen fragments (such as 6 or 12 characters) are rejected as malformed.
-- **Custom IDs and flag rules:** `--session-id CUSTOM_ID` opens an existing project session with that exact ID or creates a new one (printing a notice on stderr). IDs use ASCII letters, digits, `.`, `_`, and `-`, starting and ending with a letter or digit. Combining `--fork` with `--session-id` names the forked session and fails if that ID already exists. Conflicting session flags exit `1`. Combining `--import` with `--no-session` inspects the export without saving it.
-- **Snapshots on resume:** When a session has [worktree snapshots](/worktree-snapshots), `atomic --session SESSION_ID` from another directory reopens it directly—reusing a matching local checkout or restoring files into `~/.atomic/agent/worktree-snapshots/` with a one-line notice. Inspect snapshots with `/session snapshot` ([Inspecting snapshots](/worktree-snapshots#inspecting-snapshots)).
+- **Custom IDs and flag rules:** `--session-id <id>` opens an existing project session with that exact ID or creates a new one (printing a notice on stderr). IDs use ASCII letters, digits, `.`, `_`, and `-`, starting and ending with a letter or digit. Combining `--fork` with `--session-id` names the forked session and fails if that ID already exists. Conflicting session flags exit `1`. Combining `--import` with `--no-session` inspects the export without saving it.
+- **Snapshots on resume:** When a session has [worktree snapshots](/worktree-snapshots), `atomic --session <id>` from another directory reopens it directly—reusing a matching local checkout or restoring files into `~/.atomic/agent/worktree-snapshots/` with a one-line notice. Inspect snapshots with `/session snapshot` ([Inspecting snapshots](/worktree-snapshots#inspecting-snapshots)).
 - **Missing working directory:** If the recorded directory no longer exists and Atomic can't restore it from a snapshot, open the session from the directory you want to use. In interactive mode, choose **Continue** (use the current folder without changing the saved path), **Fork** (start a separate session here), or **Cancel**. Non-interactive runs (`-p`, RPC) and SDK calls report a missing-directory error instead of prompting.
 - **Fast resume:** Compacted sessions open from the latest compaction boundary instead of loading full history upfront. Commands that inspect older turns (`/tree`, `/fork`, `/clone`, `/export`, `/share`, and `/session`) page older history on demand. Set `ATOMIC_REDUCED_MOTION=1` for a static loading indicator.
 - **Draft preservation:** Text typed before a startup picker or prompt appears waits as a draft and never auto-confirms pickers or `Fork this session? [y/N]`.
@@ -115,6 +120,8 @@ stop();
 {"id":"open-task","type":"switch_session","sessionId":"my-task"}
 ```
 
+Atomic replies with:
+
 ```jsonl
 {"id":"open-task","type":"session_load_started","loadId":"load-1","target":"my-task"}
 {"id":"open-task","type":"session_load_progress","loadId":"load-1","target":"my-task","message":"Reading session history"}
@@ -147,7 +154,7 @@ The following keys control the session picker:
 | `Enter`, or `→` when search is empty | Resume selected session |
 | Type / `Esc` | Filter list or clear search; a second `Esc` closes the picker |
 | `Space` | Toggle preview when search is empty |
-| `Tab` | Toggle current folder vs. all folders |
+| `Tab` | Toggle current folder or all folders |
 | `Ctrl+P` / `Ctrl+S` / `Ctrl+N` | Toggle paths, sort mode, or named-only filter |
 | `Ctrl+R` | Rename session (submit empty to clear the display name) |
 | `Ctrl+D`, then `Enter` | Delete session with confirmation (`trash` CLI for JSONL when available, record delete for database stores; the active session can't be deleted) |
@@ -164,13 +171,13 @@ Summaries read up to 4,000 tokens of recent conversation, cap the saved line at 
 
 Sessions marked **internal** stay hidden from `/resume`, `atomic -r`, `-c`, and `history://sessions`, while remaining openable by exact session ID. Every subagent session is internal (whether fresh or forked) and lives in the same session store as its parent session regardless of working directory or worktree:
 
-- `history://sessions/SESSION_ID` reads a subagent's session from any session sharing that store, including after resuming on another machine. Add `?project=DIR` if the subagent ran in another folder.
+- `history://sessions/<id>` reads a subagent's session from any session sharing that store, including after resuming on another machine. Add `?project=<dir>` if the subagent ran in another folder.
 - `/tasks` and `subagent({ action: "status" })` read transcripts from the parent session's store.
 - If an 8-hex prefix matches both a regular session and internal sessions, `--session` and `--fork` choose the regular session.
 
 ## Name sessions
 
-Set a display name inside Atomic with `/name NAME`, view the current name with bare `/name`, or pass `--name` (`-n`) from the shell:
+Set a display name inside Atomic with `/name <name>`, view the current name with bare `/name`, or pass `--name` (`-n`) from the shell:
 
 ```bash
 atomic --name "Refactor auth module"
@@ -205,11 +212,15 @@ Type anywhere inside `/tree` to filter entries with the inline search bar:
 | `Ctrl+D` / `Ctrl+T` / `Ctrl+U` / `Ctrl+L` / `Ctrl+A` | Jump straight to `default`, `no-tools`, `user-only`, `labeled-only`, or `all` |
 | `Enter` / `Esc` | Select entry or cancel |
 
+Selecting an entry in `/tree` behaves as follows:
+
 - **Selecting a user or extension message:** Moves your active position to its parent and loads its text into the editor so you can edit and branch. Selecting the first user message resets to an empty conversation with that prompt loaded.
 - **Selecting an assistant, tool, or compaction entry:** Moves your active position to that entry with an empty editor so you can continue from there.
 - Navigation saves immediately, so quitting and resuming keeps your chosen branch. Pressing `Esc` during branch-summary generation cancels it and reopens `/tree`.
 
 ## Compare `/tree`, `/fork`, and `/clone` {#tree-fork-and-clone}
+
+The following table compares Atomic's three branching commands:
 
 | Feature | `/tree` | `/fork` | `/clone` |
 | --- | --- | --- | --- |
@@ -218,7 +229,7 @@ Type anywhere inside `/tree` to filter entries with the inline search bar:
 | Best for | Exploring alternatives in place | Starting a new session from an earlier prompt | Copying the current path before continuing |
 | Summary | Optional branch summary | None | None |
 
-`/fork` and `/clone` start a new session from the active path, including its worktree snapshots. `atomic --fork SESSION_ID` and choosing **Fork** on a missing directory copy every branch in the same store. Forking across different stores carries only the current context window; to copy every branch between stores, use `atomic storage export` and `atomic storage import`.
+`/fork` and `/clone` start a new session from the active path, including its worktree snapshots. `atomic --fork <id|prefix>` and choosing **Fork** on a missing directory copy every branch in the same store. Forking across different stores carries only the current context window; to copy every branch between stores, use `atomic storage export` and `atomic storage import`.
 
 ### Shared-history forks {#forks-share-history}
 
@@ -235,17 +246,17 @@ From any session or subagent, Atomic can read and search past project sessions t
 | URL | What it returns |
 | --- | --- |
 | `history://` | Overview of history sources (when read), or searches recent project sessions (when searched) |
-| `history://sessions` | Recent sessions for this project, newest first (`?limit=N` up to 200, default 25; `?offset=N`; add `?project=all` or `?project=DIR` only when checking other projects) |
-| `history://sessions/SESSION_ID` | Full transcript, or a structured outline with `:N-M` entry ranges for large sessions (over 2,000 entries, oversized bodies, or cold JSONL files) |
-| `history://sessions/SESSION_ID:N-M` | 1-based **entry** ranges: `:N`, `:N-M`, `:N+C`, or comma-separated ranges such as `:1-20,90-120` (append `:raw` to omit the header) |
+| `history://sessions` | Recent sessions for this project, newest first (`?limit=N` up to 200, default 25; `?offset=N`; add `?project=all` or `?project=<dir>` only when checking other projects) |
+| `history://sessions/<id>` | Full transcript, or a structured outline with `:N-M` entry ranges for large sessions (over 2,000 entries, oversized bodies, or cold JSONL files) |
+| `history://sessions/<id>:N-M` | 1-based **entry** ranges: `:N`, `:N-M`, `:N+C`, or comma-separated ranges such as `:1-20,90-120` (append `:raw` to omit the header) |
 
 Key `history://` rules:
 
-- **Project isolation:** Reading or searching a session from another project fails with a project-isolation error unless `?project=DIR` or `?project=all` is passed explicitly.
-- **What is searched:** History search scans the newest 25 sessions per page, skips the current session unless you target `history://sessions/CURRENT_ID` directly, and caps output at 10 matches per session. It omits non-conversation metadata (thinking blocks, model changes, usage records, labels, context edits, internal extension state, and worktree snapshots). After compaction, the boundary message prints the exact session URL and range to recover earlier details ([Use memory compaction](/compaction/memory-compaction)).
+- **Project isolation:** Reading or searching a session from another project fails with a project-isolation error unless `?project=<dir>` or `?project=all` is passed explicitly.
+- **What is searched:** History search scans the newest 25 sessions per page, skips the current session unless you target `history://sessions/<id>` directly, and caps output at 10 matches per session. It omits non-conversation metadata (thinking blocks, model changes, usage records, labels, context edits, internal extension state, and worktree snapshots). After compaction, the boundary message prints the exact session URL and range to recover earlier details ([Use memory compaction](/compaction/memory-compaction)).
 - **Clean terminal text:** Reads and searches strip terminal color and escape codes from tool output automatically without modifying saved sessions, while leaving user and assistant text unchanged.
 - **Output caps and continuations:** Every `history://` call caps output at **40,000 bytes** and scans at most **250,000 entries**, stopping with a `continue with` URL when either limit is reached (multi-session list continuations expire after 60 seconds). Multi-line regex patterns match across up to 16,384 characters or 256 entries.
-- **Offline SQLite search:** Run a read-only regex search against a local SQLite session file from your shell without taking writer locks: `atomic storage search-session SQLITE_FILE SESSION_ID PATTERN [CURSOR]`. See [CLI reference](/reference/cli#storage-and-intercom-commands).
+- **Offline SQLite search:** Run a read-only regex search against a local SQLite session file from your shell without taking writer locks: `atomic storage search-session <sqlite-file> <session-id> <pattern> [cursor]`. See [CLI reference](/reference/cli#storage-and-intercom-commands).
 
 ### Slow history searches {#slow-history-searches}
 
@@ -260,9 +271,11 @@ For tool `wait` options and `kill({ id })`, see [Background history searches](/b
 
 Atomic saves sessions automatically in `~/.atomic/workflows/journal.sqlite` by default. See [Session storage](/storage) to switch session storage options, share PostgreSQL across machines, or migrate sessions between stores, and see [Worktree snapshots](/worktree-snapshots) for repository snapshots.
 
+Keep these session storage behaviors in mind:
+
 - **Sessions from older releases:** With the default SQLite store, legacy JSONL sessions in `~/.atomic/agent/sessions` still appear in `/resume` and `--continue`. Opening one imports a copy into SQLite and leaves the original file untouched.
 - **Project settings:** Project session storage settings apply after you [trust the project](/security). New sessions use the project store, while resumed sessions remain in their original store.
-- **Importing exports:** `--import FILE` or `/import FILE` imports a JSONL export, upgrades older formats automatically, and refuses duplicate session IDs.
+- **Importing exports:** `--import <file>` or `/import <path.jsonl>` imports a JSONL export, upgrades older formats automatically, and refuses duplicate session IDs.
 - **Temporary runs (`--no-session`):** Nothing is written to a resumable store. If Atomic releases an idle subagent from memory during a `--no-session` run, its history stays in a temporary file deleted on exit.
 
 ### Choose a store {#choosing-a-store}
@@ -289,15 +302,23 @@ The following table lists the supported session storage object shapes:
 
 A higher-precedence selection replaces any lower one as a whole object without merging fields (see [Which selection wins](/storage#which-selection-wins)). Relative paths in settings resolve against the [storage home](/storage#storage-home), whereas relative paths in `--session-dir`, `--session-store`, and `ATOMIC_CODING_AGENT_SESSION_DIR` resolve against your current directory.
 
+Session storage flags follow these rules:
+
 - `--session-store` can't be combined with `--session-dir` or `--no-session`, and `ATOMIC_CODING_AGENT_SESSION_DIR` can't be combined with `ATOMIC_SESSIONS_STORAGE`, `--storage`, or `--storage-file`.
 - `--session-prefix` applies only with `--session-store` on a local SQLite file (matching `[A-Za-z_][A-Za-z0-9_]*`, never starting with `sqlite_`). For PostgreSQL, use a lowercase prefix up to 24 characters in `storage.prefix` or `atomic storage join --prefix`.
 - Invalid storage configuration or unreachable stores always fail with an error rather than falling back to memory.
 
 ## Troubleshoot sessions
 
-- **Session is already open (`exit 75`):** Another live Atomic process holds that session. Close the other window, wait for it to exit, or branch from it with `atomic --fork SESSION_ID`.
-- **Ambiguous 8-hex prefix:** Pass the full session ID shown in the collision list.
-- **Project-isolation error when reading `history://`:** The target session belongs to another folder. Pass `?project=DIR` or `?project=all` explicitly if you want to read across projects.
-- **Missing directory when resuming:** Change into the directory where you want to work and run `atomic --session SESSION_ID`, then pick **Continue** or **Fork** at the prompt.
+Check these fixes if opening, resuming, or reading a session fails:
 
-For programmatic store selection, `SessionStore` implementations, and store-closing rules in Node.js and TypeScript, see [SDK session storage](/sdk/storage). For JSONL schemas, entry types, and `SessionManager` methods, see [Session file format](/session-format).
+- **Session is already open (`exit 75`):** Another live Atomic process holds that session. Close the other window, wait for it to exit, or branch from it with `atomic --fork <id|prefix>`.
+- **Ambiguous 8-hex prefix:** Pass the full session ID shown in the collision list.
+- **Project-isolation error when reading `history://`:** The target session belongs to another folder. Pass `?project=<dir>` or `?project=all` explicitly if you want to read across projects.
+- **Missing directory when resuming:** Change into the directory where you want to work and run `atomic --session <id|prefix>`, then pick **Continue** or **Fork** at the prompt.
+
+## Next steps
+
+- For programmatic store selection, `SessionStore` implementations, and store-closing rules in Node.js and TypeScript, see [SDK session storage](/sdk/storage).
+- For JSONL schemas, entry types, and `SessionManager` methods, see [Session file format](/session-format).
+- For capturing and restoring repository state with sessions, see [Worktree snapshots](/worktree-snapshots).

@@ -9,7 +9,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, Socket } from "node:net";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -27,11 +27,11 @@ const perSlot = Number(args["children-per-slot"] ?? 2);
 const steps = Number(args.steps ?? 20);
 const payload = Number(args.payload ?? 256);
 const pgUrl = args["pg-url"] ?? "postgres://bench:bench@127.0.0.1:55432/bench";
-const pgModule = args["pg-module"] ?? "/fast/tmp/pg-proto/node_modules/";
+const pgModule = args["pg-module"] ?? "/tmp/pg-proto/node_modules/";
 const sqld = args.sqld ?? join(homedir(), ".cache/atomic-distributed-test/sqld/v0.24.33/sqld");
 const sqldArgs = (args["sqld-args"] ?? "--checkpoint-interval-s 60").split(" ").filter(Boolean);
 const out = args.out ?? join(here, "results", `hotpath-${backend}-${Date.now()}.json`);
-const tmpRoot = args.tmp ?? "/fast/tmp";
+const tmpRoot = args.tmp ?? tmpdir();
 const STALL_MS = 60_000;
 const latencyMs = Number(args["latency-ms"] ?? 0);
 

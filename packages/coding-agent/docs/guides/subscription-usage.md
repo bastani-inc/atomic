@@ -4,7 +4,11 @@ sidebarTitle: "Subscription usage"
 description: "See how much of your AI subscriptions you have used, when limits reset, and where to adjust ChatGPT app limits."
 ---
 
-Use this guide to check remaining subscription quotas, reset times, and limit notices for your signed-in providers from inside a chat, from the terminal, or from the TypeScript SDK. To view token counts and costs for the current conversation instead of subscription quotas, run `/session`.
+Use this guide if you sign in to one or more subscription providers and want to check remaining allowances, reset times, and limit notices from inside a chat, from the terminal, or from the TypeScript SDK. To view token counts and costs for the current conversation instead of subscription quotas, run `/session`.
+
+## Before you begin
+
+- Install Atomic and sign in to at least one supported subscription provider with `/login` or `atomic auth login` (see [Subscriptions](/providers#subscriptions)).
 
 ## Check usage during a session
 
@@ -42,8 +46,8 @@ The `/usage` panel highlights your highest-usage accounts first and updates live
 
 - **Most urgent accounts appear first.** Accounts that have hit a usage limit appear at the top, followed by accounts with the highest usage percentage, then accounts with unlimited or non-percentage allowances. When two accounts tie, the account active in the current chat comes first, then the rest alphabetically. Accounts with no figures yet appear last.
 - **Color, plain-text warnings, and unlimited plans.** Each metered bar shows the percentage used and how long until it resets. Bars highlight at 80% and again at 95%. When color is turned off, `!` marks 80% or more and `!!` marks 95% or more (as well as reached limits). Unlimited allowances (such as unlimited GitHub Copilot Chat, Completions, or Premium requests) appear as **Unlimited** instead of a percentage bar.
-- **Live updates across sessions and restarts.** New figures appear automatically while `/usage` is open, even when only a subagent used the account. Atomic remembers the latest figures across restarts. After a limit's reset time passes, Atomic shows `0% used` instead of outdated numbers.
-- **Keyboard shortcuts.** Use `↑` and `↓` to scroll a line, `PgUp` and `PgDn` to scroll a page, and `Home` and `End` to jump to the top or bottom. Press `m` to open **Manage usage** in your browser when shown in the footer, `r` to refresh live figures, or `Esc` / `Ctrl+C` to close the panel without stopping an active reply.
+- **Live updates across sessions and restarts.** Updated figures appear automatically while `/usage` is open, even when only a subagent used the account. Atomic stores the latest figures across restarts. After a limit's reset time passes, Atomic shows `0% used` instead of outdated numbers.
+- **Keyboard shortcuts.** Use `↑` and `↓` to scroll a line, `PgUp` and `PgDn` to scroll a page, and `Home` and `End` to jump to the top or bottom. When the footer shows `m manage usage`, press `m` to open **Manage usage** in your browser. Press `r` to refresh live figures, or press `Esc` or `Ctrl+C` to close the panel without stopping an active reply.
 
 ## Supported accounts
 
@@ -56,7 +60,7 @@ The `/usage` panel highlights your highest-usage accounts first and updates live
 | **OpenAI (Sign in with ChatGPT)** | Limit-reached status and link to ChatGPT usage settings (plus any usage figures OpenAI returns on responses) | Sign in with ChatGPT (`/login openai`) |
 | **GitHub Copilot** | Monthly premium requests, chat, and completions | GitHub Copilot sign-in (`/login github-copilot`), GitHub token saved through `/login`, or `COPILOT_GITHUB_TOKEN` (personal, organization, or business accounts on `github.com`) |
 | **Kimi For Coding** | 5-hour session, weekly, and monthly total quota | Kimi Code sign-in (`/login kimi-coding`), saved Kimi API key, or `KIMI_API_KEY` |
-| **Z.AI and Z.AI Coding CN** | 5-hour session, weekly, and monthly MCP tool call limits | Saved API key (`/login zai` or `/login zai-coding-cn`), `ZAI_API_KEY`, or `ZAI_CODING_CN_API_KEY` |
+| **Z.AI and Z.AI Coding CN** | 5-hour session, weekly, and monthly Model Context Protocol (MCP) tool call limits | Saved API key (`/login zai` or `/login zai-coding-cn`), `ZAI_API_KEY`, or `ZAI_CODING_CN_API_KEY` |
 | **xAI (Grok)** | Weekly and monthly plan usage | Grok/X subscription sign-in (`/login xai`) |
 | **OpenRouter** | Spending cap and daily, weekly, and monthly totals | OpenRouter account sign-in (`/login openrouter`) |
 
@@ -91,9 +95,9 @@ When you sign in to OpenAI with **Sign in with ChatGPT** (`/login openai`), Open
 Atomic handles each ChatGPT limit state as follows:
 
 - **Normal state:** Atomic displays a link to **ChatGPT Settings → Usage** so you can check your allowance or adjust the limit you gave Atomic at any time.
-- **Usage limit reached:** If a request fails because your ChatGPT plan or per-app limit was reached, Atomic displays a **Usage limit reached** notice in the chat and remembers that state in `/usage`, `atomic usage`, RPC, and the SDK—even after a restart or if a subagent hit the limit. Because the limit might be an app-specific cap rather than your entire ChatGPT plan, Atomic doesn't guess a reset time. Click **Manage usage** or press `m` inside `/usage` to open [ChatGPT Settings → Usage](https://chatgpt.com/settings/usage).
-- **Workspace limits:** On a ChatGPT Business plan where your workspace administrator controls per-user limits, Atomic tells you to ask your workspace administrator to increase the limit at `admin.openai.com` instead of sending you to personal settings.
-- **Automatic recovery:** As soon as a later request on that account succeeds (for example after you raise the app limit or your window resets), Atomic clears the remembered **Usage limit reached** status automatically.
+- **Usage limit reached:** If a request fails because your ChatGPT plan or per-app limit was reached, Atomic displays a **Usage limit reached** notice in the chat and stores that state in `/usage`, `atomic usage`, remote procedure call (RPC), and the SDK—even after a restart or if a subagent hit the limit. Because the limit might be an app-specific cap rather than your entire ChatGPT plan, Atomic doesn't guess a reset time. Click **Manage usage** or press `m` inside `/usage` to open [ChatGPT Settings → Usage](https://chatgpt.com/settings/usage).
+- **Workspace limits:** On a ChatGPT Business plan where your workspace administrator controls per-user limits, Atomic displays a notice directing you to contact your workspace administrator at `admin.openai.com` instead of sending you to personal settings.
+- **Automatic recovery:** After a subsequent request on that account succeeds (for example after you raise the app limit or your window resets), Atomic clears the stored **Usage limit reached** status automatically.
 
 ## Check from a script or terminal
 
@@ -106,7 +110,7 @@ atomic usage --json
 
 `atomic usage` prints a human-readable summary, and `atomic usage --json` prints one JSON object. Both check every configured account (including pay-per-token API keys). Add `--offline` to read the latest saved figures without contacting any provider. If no accounts are configured, `atomic usage --json` outputs `{"accounts":[]}`. An [RPC client](/rpc/protocol#get_usage) returns the same report from an open session.
 
-The following example shows the JSON output from `atomic usage --json`:
+Confirm that the JSON report parses cleanly by running `atomic usage --json`. The following example shows the output structure:
 
 ```json
 {
@@ -136,7 +140,12 @@ The following example shows the JSON output from `atomic usage --json`:
       "source": "stored",
       "observedAt": "2026-11-28T16:30:00.000Z",
       "windows": [
-        { "label": "Weekly", "usedPercent": 87, "durationSeconds": 604800, "resetsAt": "2026-11-30T17:16:00.000Z" }
+        {
+          "label": "Weekly",
+          "usedPercent": 87,
+          "durationSeconds": 604800,
+          "resetsAt": "2026-11-30T17:16:00.000Z"
+        }
       ]
     }
   ]
@@ -152,9 +161,9 @@ The following table describes every field on each account entry:
 | Field | Description |
 | --- | --- |
 | `provider`, `name`, `current` | The account ID, display name, and whether it is the active provider. |
-| `availability` | `"available"` when Atomic has usage figures, a remembered limit-reached state, or a configured pay-per-token API key; `"unavailable"` otherwise. |
+| `availability` | `"available"` when Atomic has usage figures, a stored limit-reached state, or a configured pay-per-token API key; `"unavailable"` otherwise. |
 | `status` | How the check finished: `"ready"`, `"unavailable"`, or `"failed"`. A single report can include accounts in all three states. |
-| `observedAt` | When Atomic last recorded figures or a confirmed status change for this account, in UTC. Omitted when Atomic has never recorded an observation for the account. |
+| `observedAt` | When Atomic last recorded figures or a confirmed status change for this account, in Coordinated Universal Time (UTC). Omitted when Atomic has never recorded an observation for the account. |
 | `source` | Where the data came from: `"live"` (fresh provider check), `"recent_response"` (fallback from a recent model response), `"last_request"` (observed on the latest OpenAI response), or `"stored"` (saved in local or shared session storage). |
 | `windows` | The usage windows reported for the account (`label`, `usedPercent`, `durationSeconds`, `resetsAt`). Unknown lengths or reset times are `null`. |
 | `limitReached` | Present when a ChatGPT plan-sharing account hit a usage limit (`code`, plus `actionLabel` and `actionUrl` when self-service management is available at `https://chatgpt.com/settings/usage`). Cleared automatically after a subsequent request succeeds. |
@@ -173,15 +182,15 @@ import { getSubscriptionUsage } from "@bastani/atomic";
 const { accounts } = await getSubscriptionUsage();
 for (const account of accounts) {
   if (account.status === "ready" && account.limitReached) {
-    const action = account.limitReached.actionUrl
-      ? ` (${account.limitReached.actionLabel}: ${account.limitReached.actionUrl})`
-      : "";
+    const { actionLabel, actionUrl } = account.limitReached;
+    const action = actionUrl ? ` (${actionLabel}: ${actionUrl})` : "";
     console.log(`${account.name}: usage limit reached${action}`);
     continue;
   }
   if (account.status === "ready") {
     for (const window of account.windows) {
-      console.log(`${account.name}: ${window.label} — ${window.usedPercent}% used`);
+      const pct = `${window.usedPercent}% used`;
+      console.log(`${account.name}: ${window.label} — ${pct}`);
     }
   }
 }
@@ -191,9 +200,11 @@ Pass `accounts: ["github-copilot", "openai"]` to check only specific providers, 
 
 ## Troubleshooting
 
+Use the following checks when subscription usage looks missing or unexpected:
+
 - **An account doesn't appear in `/usage`:** Pay-per-token API keys (such as `OPENAI_API_KEY` or an Anthropic `sk-ant-api…` key) don't have subscription quotas, so `/usage` hides them. Run `atomic usage` from the shell to confirm whether Atomic detects the configured key.
-- **An account shows `Not available`:** GitHub Enterprise hosts, custom proxy URLs, short-lived Copilot session tokens (`tid=…`), and Claude setup tokens can't query subscription usage endpoints. Press `m` when shown to open the provider's usage page in your browser.
-- **Two logins to the same account appear as separate rows:** Run `r` inside `/usage` (or run `atomic usage`) so both logins refresh and record their account identity. Two distinct OpenRouter keys always stay separate because each key has its own limit.
+- **An account shows `Not available`:** GitHub Enterprise hosts, custom proxy URLs, short-lived Copilot session tokens (`tid=…`), and Claude setup tokens can't query subscription usage endpoints. When `m manage usage` appears in the footer, press `m` to open the provider's usage page in your browser.
+- **Two logins to the same account appear as separate rows:** Press `r` inside `/usage` (or run `atomic usage`) so both logins refresh and record their account identity. Two distinct OpenRouter keys always stay separate because each key has its own limit.
 
 ## Next steps
 

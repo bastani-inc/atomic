@@ -275,10 +275,12 @@ Follow these steps to install Atomic, sign in to a model provider, and run your 
 
 Before you install Atomic, confirm you have the following:
 
-- **Native installer tools:** `curl` and `tar` on macOS, Linux, or WSL, or PowerShell on Windows.
+- **Native installer tools:** `curl` and `tar` on macOS, Linux, or Windows Subsystem for Linux (WSL), or PowerShell on Windows.
 - **Model-provider access:** A supported subscription sign-in or an API key.
 
 ### Install
+
+Install the native binary for your platform, or use a global package manager.
 
 #### Native install (recommended)
 
@@ -327,7 +329,11 @@ If you installed Atomic with npm, pnpm, or Bun, [switch to the native installer]
    atomic
    ```
 
-   Replace `API_KEY` with your OpenRouter key. Atomic stores provider credentials in `~/.atomic/agent/auth.json` and creates the file with owner-only permissions where the platform supports them. To verify your credentials before starting a session, run `atomic auth check`.
+   Replace the following:
+
+   - `API_KEY`: Your OpenRouter API key.
+
+   Atomic stores provider credentials in `~/.atomic/agent/auth.json` and creates the file with owner-only permissions where the platform supports them. Confirm that your credentials work by running `atomic auth check --provider openrouter`.
 
 3. Type a prompt in the editor and press **Enter**. To try parallel work, ask Atomic to delegate a review and report what each child found.
 
@@ -695,7 +701,7 @@ Explore the rest of Atomic’s real recorded capabilities, with public docs and 
 
 In Atomic, a skill describes a repeatable procedure and the parent session uses codemode to call tools, launch specialist subagents, and check their results. After launching child subagents, the parent can keep working and continue from their completion notices.
 
-Because Atomic is a fork of Pi, it works with the providers, tools, MCP servers, skills, and extensions already in your Pi stack.
+Because Atomic is a fork of Pi, it works with the providers, tools, Model Context Protocol (MCP) servers, skills, and extensions already in your Pi stack.
 
 Use direct chat for a small task. For a larger task, tell the parent the scope, how to verify the result, and when to stop. If a repair needs another round, run the check first. Child subagents have persisted, resumable sessions; an interrupted script doesn't automatically replay its actions.
 
@@ -789,7 +795,7 @@ Beyond the interactive terminal, Atomic provides the following runtime capabilit
 
 - **Shared session storage (PostgreSQL):** Persist sessions and multi-node Intercom across machines and CI runners; see [Session storage](https://docs.bastani.ai/storage) and [SDK session storage](https://docs.bastani.ai/sdk/storage).
 - **Worktree snapshots, cross-machine resume, and blueprints:** Capture repository state alongside session history and rebuild dependencies automatically with `.atomic/blueprint.yaml`; see [Worktree snapshots](https://docs.bastani.ai/worktree-snapshots) and [Resume on any machine](https://docs.bastani.ai/guides/resume-on-any-machine#set-the-environment-up-with-a-blueprint).
-- **MCP servers:** Connect external tools and data sources over the Model Context Protocol; see [MCP servers](https://docs.bastani.ai/mcp-servers).
+- **MCP servers:** Connect external tools and data sources over MCP; see [MCP servers](https://docs.bastani.ai/mcp-servers).
 - **Structured decisions:** Run typed classifier or chat decisions with `decide()` and `generateStructuredOutput()` without starting a full agent turn; see [Structured decisions](https://docs.bastani.ai/sdk/structured-decisions).
 - **Compaction and custom compactors:** Clear context without a model call by default ([Memory compaction](https://docs.bastani.ai/compaction/memory-compaction)), or register custom remote endpoints ([Custom compactors](https://docs.bastani.ai/compaction/custom-compactors) and [Remote compaction models](https://docs.bastani.ai/models#remote-compaction-models)).
 - **Programmatic integration:** Embed Atomic through the [TypeScript SDK](https://docs.bastani.ai/sdk), drive long-lived subprocesses over [RPC mode](https://docs.bastani.ai/rpc), or stream structured events in [JSON mode](https://docs.bastani.ai/json).
@@ -800,7 +806,7 @@ All public packages publish on npm under `@bastani/atomic*` and require Node.js 
 
 | Package | Purpose | Docs |
 | --- | --- | --- |
-| `@bastani/atomic` | CLI, TUI, bundled extensions, and TypeScript SDK | [Docs](https://docs.bastani.ai/) / [SDK](https://docs.bastani.ai/sdk) |
+| `@bastani/atomic` | CLI, terminal user interface (TUI), bundled extensions, and TypeScript SDK | [Docs](https://docs.bastani.ai/) / [SDK](https://docs.bastani.ai/sdk) |
 | `@bastani/atomic-ai` | Unified LLM client across providers, auth, streaming, tools, and classifiers | [Library docs](https://docs.bastani.ai/libraries/ai) |
 | `@bastani/atomic-agent-core` | Stateful agent loop with tool execution, steering, and follow-up queues | [Library docs](https://docs.bastani.ai/libraries/agent-core) |
 | `@bastani/atomic-tui` | Differential terminal UI framework with components, overlays, and key handling | [Library docs](https://docs.bastani.ai/libraries/tui) |
@@ -820,6 +826,8 @@ Full documentation lives at **[docs.bastani.ai](https://docs.bastani.ai/)**. It 
 The documentation source lives in [`packages/coding-agent/docs`](./packages/coding-agent/docs). Open a pull request to suggest a change.
 
 ## FAQ
+
+This section answers common questions about Atomic's runtime model, scope, and artifacts.
 
 ### Is Atomic another coding agent?
 
@@ -859,7 +867,9 @@ See [Orchestration with codemode and subagents](./packages/coding-agent/docs/orc
 
 Join the [Atomic Discord community](https://discord.gg/9CvdXUGXR4) for questions, help, feedback, feature ideas, and examples of what you have built.
 
-## Contributing
+<a id="contributing"></a>
+
+## Contribute
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and [DEV_SETUP.md](DEV_SETUP.md) for development setup and testing.
 

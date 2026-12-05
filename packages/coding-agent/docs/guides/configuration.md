@@ -8,7 +8,13 @@ This guide shows where Atomic stores configuration files, how to create a global
 
 You can edit either settings file by hand or run `/settings` inside an interactive session to change common options. Both files use strict JSON (no `//` comments and no trailing commas).
 
+## Before you begin
+
+Complete [Install Atomic](/getting-started/installation) and [Authenticate a provider](/getting-started/authentication).
+
 ## Decide where each setting belongs
+
+Use the following table to locate the right configuration file, command, or flag:
 
 | What you want to configure | Where to put it | Guide |
 | --- | --- | --- |
@@ -28,9 +34,11 @@ Building extensions or embedding Atomic in TypeScript? Extensions can register c
 
 ## Configuration files and directories
 
+Atomic reads configuration from two scopes: global files in your home directory and optional project files inside a trusted repository.
+
 ### Global files (`~/.atomic/`)
 
-Set `ATOMIC_CODING_AGENT_DIR` to relocate `~/.atomic/agent/`. On Windows, the default global config folder is `%USERPROFILE%\.atomic\agent\`. When a file doesn't exist in `~/.atomic/agent/`, Atomic checks legacy `~/.pi/agent/` where supported.
+Set `ATOMIC_CODING_AGENT_DIR` to relocate `~/.atomic/agent/`. On Windows, the default global config folder is `%USERPROFILE%\.atomic\agent\`. When a file doesn't exist in `~/.atomic/agent/`, Atomic checks legacy `~/.pi/agent/` where supported. The following table lists Atomic's global files and directories:
 
 | Path | Purpose |
 | --- | --- |
@@ -53,7 +61,7 @@ Set `ATOMIC_CODING_AGENT_DIR` to relocate `~/.atomic/agent/`. On Windows, the de
 
 ### Project files (`.atomic/` and repository root)
 
-Atomic checks `.atomic/` first, then legacy `.pi/` at lower precedence.
+Atomic checks `.atomic/` first, then legacy `.pi/` at lower precedence. The following table lists Atomic's project-level files and whether they require project trust:
 
 | Path | Requires trust | Purpose |
 | --- | --- | --- |
@@ -161,6 +169,8 @@ Resulting settings for the project:
 ```
 
 ## Troubleshoot configuration
+
+Check these causes if a setting doesn't take effect:
 
 - **Settings file rejected at startup:** Check for trailing commas or `//` comments—`settings.json` must be strict JSON. Add `"$schema"` at the top so your editor flags syntax and key errors immediately.
 - **Project `.atomic/settings.json` doesn't apply:** Confirm the project is trusted (`/trust` in interactive mode, or `--approve` in print mode), and check that the setting isn't global-only in [Settings reference](/settings).

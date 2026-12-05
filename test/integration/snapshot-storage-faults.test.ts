@@ -1,5 +1,5 @@
 /**
- * Fault-injection, resumed-multipart, credential-rotation, and TenantIsolation tests
+ * Fault-injection, resumed-multipart, credential-rotation, and tenant-isolation tests
  * against real local HTTP mock servers speaking Azure Blob, S3, and GCS wire protocols.
  */
 
@@ -229,7 +229,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		await store.close();
 	});
 
-	it("Azure TenantIsolation & rotating host credentialFile: enforces prefix-scoped SAS, rotates once on 401/403 expiry, refuses wrong prefix with access-denied, and diagnoses sp=r vs sp=rcw", async () => {
+	it("Azure tenant isolation & rotating host credentialFile: enforces prefix-scoped SAS, rotates once on 401/403 expiry, refuses wrong prefix with access-denied, and diagnoses sp=r vs sp=rcw", async () => {
 		const storeMap = new Map<string, Buffer>();
 		const credFile = join(tempDir, "rotating-sas.json");
 		let expiredRejectedOnce = false;
@@ -316,7 +316,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		assert.equal(res.created, true);
 		assert.equal(expiredRejectedOnce, true);
 
-		// 2. TenantIsolation: using tenant-a's unexpired SAS against tenant-b's prefix MUST fail immediately
+		// 2. Tenant isolation: using tenant-a's unexpired SAS against tenant-b's prefix MUST fail immediately
 		// with access-denied (NOT credentials-expired!), and NEVER leak the SAS!
 		const tenantBWithTenantASas = await openSnapshotObjectStore({
 			url: "az://myacct/snapshots/tenant-b",

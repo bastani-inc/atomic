@@ -12,7 +12,7 @@ For full install options, see [Install Atomic](/getting-started/installation). F
 
 Make sure you have:
 
-- **macOS, Linux, or WSL:** `curl` and `tar` available in your shell.
+- **macOS, Linux, or Windows Subsystem for Linux (WSL):** `curl` and `tar` available in your shell.
 - **Windows:** PowerShell.
 - **A model provider:** A supported subscription or account login for `/login`, a provider API key, or a local `llama.cpp` server.
 
@@ -25,12 +25,16 @@ Make sure you have:
     <Tabs>
       <Tab title="macOS, Linux, WSL">
         ```bash
-        curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh
+        curl -fsSL \
+          https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh \
+          | sh
         ```
       </Tab>
       <Tab title="Windows PowerShell">
         ```powershell
-        irm https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 | iex
+        (irm `
+          https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1
+        ) | iex
         ```
       </Tab>
     </Tabs>
@@ -51,15 +55,19 @@ Make sure you have:
 
     <Tabs>
       <Tab title="Interactive /login">
-        Start Atomic and run `/login`, then choose a subscription, account, or API key provider:
+        Start Atomic:
 
         ```bash
         atomic
         ```
 
+        Then, at the Atomic prompt, run:
+
         ```text
         /login
         ```
+
+        Choose a subscription, account, or API key provider.
       </Tab>
       <Tab title="Shell login">
         Sign in without opening an interactive session (pass `--no-browser` over SSH):
@@ -76,7 +84,9 @@ Make sure you have:
         atomic
         ```
 
-        Replace `API_KEY` with your Anthropic API key.
+        Replace the following:
+
+        - `API_KEY`: your Anthropic API key.
       </Tab>
     </Tabs>
 
@@ -91,18 +101,22 @@ Make sure you have:
     atomic
     ```
 
-    Replace `PROJECT_DIR` with the path to your repository. On a fresh install, Atomic opens a two-step **First-Time Setup** screen (theme and analytics preference) before showing the prompt.
+    Replace the following:
+
+    - `PROJECT_DIR`: the path to your repository.
+
+    On a fresh install, Atomic opens a two-step **First-Time Setup** screen (theme and analytics preference) before showing the prompt.
 
     Ask Atomic to inspect the repository:
 
     ```text
-    List the top-level directories in this repository and say what each one holds.
+    List the top-level directories in this repository and explain what each one holds.
     ```
 
-    Confirm that Atomic reads your checkout and lists real directories from your repository.
+    Confirm that Atomic reads your checkout and lists real directories from your repository. From there, try these features:
 
     - Run `/tasks` to inspect background subagents and shells.
-    - Run `/skill:SKILL_NAME` to run a reusable skill directly (see [Top skills to invoke directly](/getting-started/first-session#top-skills-to-invoke-directly)).
+    - Run `/skill:<name>` (for example `/skill:tdd`) to run a reusable skill directly (see [Top skills to invoke directly](/getting-started/first-session#top-skills-to-invoke-directly)).
     - Ask Atomic to split independent work across subagents (see [Delegate a larger task](/getting-started/first-session#delegate-a-larger-task)).
 
     See [Run your first session](/getting-started/first-session) for the full walkthrough and [Built-in tools](/getting-started/first-session#built-in-tools).
@@ -158,7 +172,10 @@ atomic --session SESSION_ID     # Open by exact ID or unique 8-hex prefix
 atomic --import EXPORT_FILE     # Import an exported .jsonl session
 ```
 
-Replace `SESSION_ID` with an exact session ID or unique 8-character hexadecimal prefix, and `EXPORT_FILE` with the path to a `.jsonl` export.
+Replace the following:
+
+- `SESSION_ID`: an exact session ID or unique 8-character hexadecimal prefix.
+- `EXPORT_FILE`: the path to an exported `.jsonl` session file.
 
 Inside interactive mode, use `/resume`, `/new`, `/tree`, `/fork`, and `/clone`. See [Manage sessions](/sessions).
 
@@ -179,7 +196,7 @@ Use `--mode json` for a JSON event stream or `--mode rpc` to drive Atomic over s
 If something goes wrong on your first run, check these common causes:
 
 - **`atomic: command not found` after installing:** Open a new terminal or run the `PATH` command printed by the installer. On macOS and Linux, the default launcher is `~/.local/bin/atomic`.
-- **Empty `/model` list:** Confirm you completed `/login` or exported the provider's API key in the same shell. Run `atomic auth check --provider PROVIDER_ID` (for example `anthropic` or `openai`) to confirm credentials are ready.
+- **Empty `/model` list:** Confirm you completed `/login` or exported the provider's API key in the same shell. Run `atomic auth check --provider <provider>` (for example `anthropic` or `openai`) to confirm credentials are ready.
 - **Project `AGENTS.md` ignored:** Atomic skips repository instructions until you trust the project. Run `/trust` inside Atomic or pass `--approve` (`-a`) in non-interactive runs. See [Security](/security).
 
 ## Next steps

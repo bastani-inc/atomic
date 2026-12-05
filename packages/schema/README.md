@@ -17,9 +17,15 @@
 
 ---
 
-`@bastani/atomic-schema` provides typed JSON Schema builders and a validator that compiles Draft 2020-12 and Draft 7 schemas into plain JavaScript closures without `eval`. Use it when you need fast runtime validation with TypeScript inference under strict Content Security Policies.
+`@bastani/atomic-schema` provides typed JSON Schema builders and a validator that compiles Draft 2020-12 and Draft 7 schemas into plain JavaScript closures without `eval`. Use it when you need fast runtime validation with TypeScript inference under strict Content Security Policies (CSP). It covers validation and coercion, not code generation or OpenAPI bundling.
 
-[Atomic](https://github.com/bastani-inc/atomic) runs on this package to validate tool arguments and publishes it with every release at the same version. It requires Node.js 24.20.0 or later.
+[Atomic](https://github.com/bastani-inc/atomic) runs on this package to validate tool arguments and publishes it with every release at the same version.
+
+## Before you begin
+
+Before you start, confirm you have the following:
+
+- Node.js 24.20.0 or later
 
 ## Install
 
@@ -36,14 +42,23 @@ Inside an Atomic extension, you can import it without installing it because the 
 The following example builds a schema, narrows a valid value with `check()`, and collects detailed errors for an invalid object:
 
 ```typescript
-import { compile, int, obj, oneOf, opt, type Static, str } from "@bastani/atomic-schema";
+import {
+	compile,
+	int,
+	obj,
+	oneOf,
+	opt,
+	type Static,
+	str,
+} from "@bastani/atomic-schema";
 
 const Read = obj({
 	path: str({ description: "Path to the file", minLength: 1 }),
 	offset: opt(int({ minimum: 1 })),
 	mode: oneOf(["text", "binary"]),
 });
-type Read = Static<typeof Read>; // { path: string; mode: "text" | "binary"; offset?: number }
+// Inferred type: { path: string; mode: "text" | "binary"; offset?: number }
+type Read = Static<typeof Read>;
 
 const read = compile(Read);
 const value: unknown = { path: "README.md", mode: "text" };
@@ -56,7 +71,11 @@ console.log(read.errors({ offset: 0, extra: true }));
 //   { path: "/path", keyword: "required", message: "missing" },
 //   { path: "/mode", keyword: "required", message: "missing" },
 //   { path: "/offset", keyword: "minimum", message: "expected >= 1" },
-//   { path: "/extra", keyword: "additionalProperties", message: "unknown field" },
+//   {
+//     path: "/extra",
+//     keyword: "additionalProperties",
+//     message: "unknown field",
+//   },
 // ]
 ```
 

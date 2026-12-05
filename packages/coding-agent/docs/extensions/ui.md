@@ -6,9 +6,16 @@ description: "Build dialogs, host-native pickers and forms, status widgets, cust
 
 <div id="custom-ui" />
 
-Use `ctx.ui` methods and custom renderers to prompt for input, display status panels and widgets, mount floating overlays, and control how extension messages appear in the Atomic terminal UI.
+This guide is for extension authors building interactive terminal user interface (TUI) elements in Atomic. Use `ctx.ui` methods and custom renderers to prompt for input, display status panels and widgets, mount floating overlays, and control how extension messages appear.
 
-Check `ctx.hasUI` (or `ctx.mode === "tui"`) before rendering terminal UI, and check `ctx.hasHumanInput` before calling dialogs in extensions that might run outside interactive mode. For reusable layout and component patterns (`SelectList`, `BorderedLoader`, `SettingsList`, widgets, autocomplete, and custom footers), see [TUI components](/tui).
+Check `ctx.hasUI` (or `ctx.mode === "tui"`) before rendering terminal UI, and check `ctx.hasHumanInput` before calling dialogs in extensions that might run outside interactive mode (including Remote Procedure Call (RPC), JSON, and print modes). For reusable layout and component patterns (`SelectList`, `BorderedLoader`, `SettingsList`, widgets, autocomplete, and custom footers), see [TUI components](/tui).
+
+## Before you begin
+
+Before building custom UI, confirm the following:
+
+- Atomic is installed and available on your `PATH`.
+- You know how to structure and load an extension (see [Write an extension](/extensions/authoring)).
 
 <Warning>
 In **default interactive CLI mode** (`atomic`), extensions run in an isolated background worker process so slow code can't freeze keyboard input. Dialogs, `ctx.ui.custom()`, widgets, status text, notifications, and host-native pickers and forms work normally. Synchronous TUI callbacks, theme switching, working-indicator customization, and `registerMarkdownTransformer()` require an **embedded in-process TUI** host created with the SDK. There is no CLI flag to disable worker isolation.
@@ -60,7 +67,7 @@ ctx.ui.notify("Done!", "info"); // "info" | "warning" | "error"
 
 Notifications emitted during extension loading or startup appear under the startup `RESOURCES` line.
 
-Use `notify()` for anything the reader should see. While the interactive TUI is on screen, an extension's `console.*` output and writes through `process.stdout` and `process.stderr` never reach the screen or the chat: they go to the [debug log](/development#debugging) while debug mode is on, and `/debug` shows the most recent entries. A stream redirected to a file or pipe keeps its output. Writes that bypass those streams still reach the terminal, so avoid them in an extension: child processes started with inherited stdio, `fs.writeSync(1, ...)` or `fs.writeSync(2, ...)`, loggers that write directly to file descriptors (such as pino with sonic-boom), `Bun.write(Bun.stdout, ...)`, and another native addon's own output (such as a Rust panic message). Messages printed by Atomic's own native panic hook are held while the TUI is on screen and kept with the rest.
+Use `notify()` for anything you want to display. While the interactive TUI is on screen, an extension's `console.*` output and writes through `process.stdout` and `process.stderr` never reach the screen or the chat: they go to the [debug log](/development#debugging) while debug mode is on, and `/debug` shows the most recent entries. A stream redirected to a file or pipe keeps its output. Writes that bypass those streams still reach the terminal, so avoid them in an extension: child processes started with inherited stdio, `fs.writeSync(1, ...)` or `fs.writeSync(2, ...)`, loggers that write directly to file descriptors (such as pino with sonic-boom), `Bun.write(Bun.stdout, ...)`, and another native addon's own output (such as a Rust panic message). Atomic holds messages from its own native panic hook while the TUI is on screen and keeps them with the rest.
 
 ### Timed dialogs with countdown
 
@@ -87,7 +94,7 @@ In default interactive CLI mode and RPC mode, `select()`, `confirm()`, and `inpu
 
 ### Manual dismissal with `AbortSignal`
 
-Pass `{ signal }` to dismiss a dialog programmatically and distinguish a timeout from a user cancellation:
+Pass `{ signal }` to dismiss a dialog programmatically and distinguish a timeout from a manual cancellation:
 
 ```typescript
 const controller = new AbortController();
@@ -135,7 +142,8 @@ const picker = ctx.ui.hostSessionPicker?.({
 picker?.update(updatedRows);
 picker?.error("Could not refresh list");
 
-const selectedPath = await picker?.result; // Selected path or undefined on cancel
+// Selected path or undefined on cancel
+const selectedPath = await picker?.result;
 ```
 
 Each `HostSessionPickerRow` accepts standard session metadata (`path`, `id`, `cwd`, `createdAt`, `modifiedAt`, `messageCount`, `firstMessage`, optional `summary`, `allMessagesText`, and `name`) plus optional synthetic display fields (`title`, `detail`, `messageColor`: `"success" | "warning" | "accent" | "error"`, and `canDelete`).
@@ -201,7 +209,7 @@ ctx.ui.setTitle("atomic - my-project");
 // Request a TUI repaint after async extension state changes
 ctx.ui.requestRender();
 
-// Read built-in footer data (Git branch, extension statuses, available providers)
+// Read built-in footer data (Git branch, extension statuses, providers)
 const footerData = ctx.ui.getFooterDataProvider();
 ```
 
@@ -214,11 +222,15 @@ import { Text } from "@bastani/atomic-tui";
 
 // Plain string lines above (default) or below the editor
 ctx.ui.setWidget("my-widget", ["Line 1", "Line 2"]);
-ctx.ui.setWidget("my-widget", ["Line 1", "Line 2"], { placement: "belowEditor" });
+ctx.ui.setWidget("my-widget", ["Line 1", "Line 2"], {
+  placement: "belowEditor",
+});
 
-// Component factory (supported in default interactive CLI and embedded TUI; throws in standalone headless RPC)
+// Component factory (default interactive CLI and embedded TUI; throws in
+// standalone headless RPC)
 ctx.ui.setWidget("my-widget", (_tui, theme) => ({
-  render: (width) => new Text(theme.fg("accent", "Custom widget"), 0, 0).render(width),
+  render: (width) =>
+    new Text(theme.fg("accent", "Custom widget"), 0, 0).render(width),
   invalidate() {},
   dispose() {
     // Optional cleanup hook run when the widget is cleared or replaced
@@ -235,7 +247,10 @@ For taller content, opt into a host-managed scroll viewport (`ScrollableWidgetCo
 ctx.ui.setWidget(
   "my-scrollable",
   (_tui, _theme) => myScrollableComponent,
-  { placement: "aboveEditor", scroll: { maxHeight: 12, maxHeightFraction: 0.35 } },
+  {
+    placement: "aboveEditor",
+    scroll: { maxHeight: 12, maxHeightFraction: 0.35 },
+  },
 );
 
 const unsubscribeRelease = ctx.ui.onWidgetRelease?.("my-scrollable", () => {
@@ -270,7 +285,8 @@ const stopObserving = ctx.ui.onHostCustomUiStateChange?.((nextState) => {
   }
 });
 
-// Read active chat render preferences (see UI API compatibility matrix for worker defaults)
+// Read active chat render preferences
+// (see UI API compatibility matrix for worker defaults)
 const renderSettings = ctx.ui.getChatRenderSettings();
 ```
 
@@ -280,7 +296,7 @@ const renderSettings = ctx.ui.getChatRenderSettings();
 The following APIs require direct access to the terminal UI process and **work only in embedded in-process TUI sessions** created with the SDK. In default interactive CLI mode, working-indicator, hidden-thinking, and theme calls are silent no-ops or stubs, while header, footer, editor-read, and raw terminal input calls emit a warning and skip.
 </Note>
 
-#### Working indicator and collapsed thinking label
+#### Working indicator, working message, and collapsed thinking label {#working-indicator-and-collapsed-thinking-label}
 
 Customize the streaming working row, animation frames, and collapsed thinking placeholder as follows:
 
@@ -288,10 +304,12 @@ Customize the streaming working row, animation frames, and collapsed thinking pl
 // Customize the loading text shown from prompt submission through the turn
 ctx.ui.setWorkingMessage("Thinking deeply...");
 ctx.ui.setWorkingMessage();      // Restore default
-ctx.ui.setWorkingVisible(false); // Hide working row (compaction indicator stays visible)
+// Hide working row (compaction indicator stays visible)
+ctx.ui.setWorkingVisible(false);
 ctx.ui.setWorkingVisible(true);
 
-// Customize the animated working indicator (default pulses Atomic's ∀ spinner across 6 brightness tones)
+// Customize the animated working indicator
+// (default pulses Atomic's ∀ spinner across 6 brightness tones)
 ctx.ui.setWorkingIndicator({ frames: [ctx.ui.theme.fg("accent", "●")] });
 ctx.ui.setWorkingIndicator({
   frames: [
@@ -317,8 +335,10 @@ ctx.ui.setHiddenThinkingLabel();            // Restore default
 Replace the startup header or footer, read editor text synchronously, intercept raw keys, or switch tool expansion as follows:
 
 ```typescript
-// Replace startup header or footer (factories may return an optional dispose() cleanup hook)
-ctx.ui.setHeader((_tui, theme) => new Text(theme.fg("accent", "Custom header"), 0, 0));
+// Replace startup header or footer (factories may return a dispose() hook)
+ctx.ui.setHeader(
+  (_tui, theme) => new Text(theme.fg("accent", "Custom header"), 0, 0),
+);
 ctx.ui.setHeader(undefined); // Restore built-in header
 
 ctx.ui.setFooter((_tui, theme, footerData) => ({
@@ -352,7 +372,8 @@ ctx.ui.setToolsExpanded(wasExpanded);
 Inspect available themes or switch the active theme programmatically:
 
 ```typescript
-const themes = ctx.ui.getAllThemes(); // [{ name: "dark", path: "/..." | undefined }, ...]
+// [{ name: "dark", path: "/..." | undefined }, ...]
+const themes = ctx.ui.getAllThemes();
 const lightTheme = ctx.ui.getTheme("light");
 const result = ctx.ui.setTheme("light");
 if (!result.success) {
@@ -367,7 +388,7 @@ if (lightTheme) ctx.ui.setTheme(lightTheme);
 `ctx.ui.addAutocompleteProvider()` requires an **embedded in-process TUI** host. In default interactive CLI mode, calling it emits a warning and doesn't register the provider.
 </Note>
 
-Use `ctx.ui.addAutocompleteProvider()` to layer custom completions on top of built-in slash-command and path completion. Return the complete result from the wrapped provider, including its metadata. Slash-command suggestions can set `completeOnConfirm: false` so **Enter** submits the typed command literally until someone navigates the list, while **Tab** still accepts the highlighted item:
+Use `ctx.ui.addAutocompleteProvider()` to layer custom completions on top of built-in slash-command and path completion. Return the complete result from the wrapped provider, including its metadata. Slash-command suggestions can set `completeOnConfirm: false` so **Enter** submits the typed command literally until you navigate the list, while **Tab** still accepts the highlighted item:
 
 ```typescript
 atomic.on("session_start", (_event, ctx) => {
@@ -390,11 +411,20 @@ atomic.on("session_start", (_event, ctx) => {
     },
 
     applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
-      return current.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
+      return current.applyCompletion(
+        lines,
+        cursorLine,
+        cursorCol,
+        item,
+        prefix,
+      );
     },
 
     shouldTriggerFileCompletion(lines, cursorLine, cursorCol) {
-      return current.shouldTriggerFileCompletion?.(lines, cursorLine, cursorCol) ?? true;
+      return (
+        current.shouldTriggerFileCompletion?.(lines, cursorLine, cursorCol) ??
+        true
+      );
     },
   }));
 });
@@ -431,9 +461,11 @@ class ConfirmPrompt implements Component {
   }
 }
 
-const result = await ctx.ui.custom<boolean>(async (_tui, _theme, _keybindings, done) => {
-  return new ConfirmPrompt(done);
-});
+const result = await ctx.ui.custom<boolean>(
+  async (_tui, _theme, _keybindings, done) => {
+    return new ConfirmPrompt(done);
+  },
+);
 ```
 
 The factory receives four arguments:
@@ -504,7 +536,7 @@ const result = await ctx.ui.custom<string | null>(
 
 Keep these constraints in mind when reserving transcript rows:
 
-- Set `overlayOptions.anchor` to `bottom-left`, `bottom-center`, or `bottom-right`; `row` and nonzero `offsetY` are rejected.
+- Set `overlayOptions.anchor` to `bottom-left`, `bottom-center`, or `bottom-right`; Atomic rejects `row` and nonzero `offsetY`.
 - A reserving overlay always passes fullscreen transcript scroll keys and vertical mouse wheel input through to the transcript, even when a nested input has focus, while keeping all other keyboard and mouse input.
 - Embed `OVERLAY_ACTIVE_ROW_MARKER` from `@bastani/atomic` once per frame on the active row so it stays visible when the dialog is cropped (zero visible width, stripped before terminal output):
 
@@ -512,9 +544,10 @@ Keep these constraints in mind when reserving transcript rows:
 import { OVERLAY_ACTIVE_ROW_MARKER } from "@bastani/atomic";
 
 render(width: number): string[] {
-  return this.items.map((item, index) =>
-    index === this.selected ? `${this.row(item, width)}${OVERLAY_ACTIVE_ROW_MARKER}` : this.row(item, width),
-  );
+  return this.items.map((item, index) => {
+    const row = this.row(item, width);
+    return index === this.selected ? `${row}${OVERLAY_ACTIVE_ROW_MARKER}` : row;
+  });
 }
 ```
 
@@ -592,7 +625,7 @@ atomic.registerMessageRenderer("my-extension", (message, options, theme) => {
 - **`null`:** Suppresses the message completely (zero rows, no spacer, and no default fallback box). Useful for hiding rehydrated messages whose backing state no longer exists.
 - **`undefined`:** Falls back to Atomic's default boxed `[customType]` rendering.
 
-In fullscreen mode, clicking a custom message switches `expanded` for that message alone (just as `Ctrl+O` switches every block) and calls your renderer again. In an embedded in-process TUI, a component can intercept clicks first by returning `{ handled: true }` from `handleMouse`; in default interactive CLI mode, rendered rows are sent without custom mouse callbacks. A tool's title row always switches first.
+In fullscreen mode, clicking a custom message switches `expanded` for that message alone (just as `Ctrl+O` switches every block) and calls your renderer again. In an embedded in-process TUI, a component can intercept clicks first by returning `{ handled: true }` from `handleMouse`; in default interactive CLI mode, the worker sends rendered rows without custom mouse callbacks. A tool's title row always switches first.
 
 Send matching messages with `atomic.sendMessage()`:
 
@@ -640,7 +673,7 @@ To highlight code snippets with the active theme, call `highlightCode(code, lang
 ```typescript
 import { highlightCode, getLanguageFromPath } from "@bastani/atomic";
 
-const lang = getLanguageFromPath("/path/to/file.rs"); // "rust"
+const lang = getLanguageFromPath("src/main.rs"); // "rust"
 const highlighted = highlightCode("fn main() {}", lang);
 ```
 

@@ -4,7 +4,7 @@ sidebarTitle: "Packages"
 description: "Reference for package resource filtering patterns, glob and exact matching, autoload overrides, precedence, deduplication, and cache paths."
 ---
 
-Use this reference to check exact package resource filtering rules, `autoload: false` delta overrides, scope deduplication, temporary cache locations, and Atomic's eight-level resource precedence order.
+Use this reference to check exact package resource filtering rules, `autoload: false` delta overrides, scope deduplication, temporary cache locations, and Atomic's eight-level resource precedence order, including Model Context Protocol (MCP) server filters.
 
 To install and manage packages, see [Install and manage packages](/packages) and [Package CLI commands](/reference/cli#package-commands). To publish a package, see [Create and publish packages](/packages/authoring).
 
@@ -40,14 +40,16 @@ The following table lists every filter entry form supported inside a package obj
 
 | Entry | Mode | Meaning |
 | --- | --- | --- |
-| *(key omitted)* | Default | Load all resources of this type exposed by the package. |
-| `[]` | Empty | Load no resources of this type. |
-| `pattern` (plain) | Glob | Restrict to entries matching at least one plain pattern, or enable matching items under `autoload: false`. |
-| `!pattern` | Glob | Exclude matching entries. |
-| `+path` / `+name` | Exact match | Force-include an exact relative path, full path, or MCP server name. |
-| `-path` / `-name` | Exact match | Force-exclude an exact relative path, full path, or MCP server name. |
+| *(key omitted)* | Default | Loads all resources of this type exposed by the package. |
+| `[]` | Empty | Loads no resources of this type. |
+| `pattern` (plain) | Glob | Restricts to entries matching at least one plain pattern, or enables matching items under `autoload: false`. |
+| `!pattern` | Glob | Excludes matching entries. |
+| `+path` / `+name` | Exact match | Force-includes an exact relative path, full path, or MCP server name. |
+| `-path` / `-name` | Exact match | Force-excludes an exact relative path, full path, or MCP server name. |
 
 ### Glob and exact matching rules
+
+Glob and exact patterns match package resources differently:
 
 - **Glob patterns (plain and `!pattern`):** Case-sensitive and always use POSIX `/` separators (`*` matches within one path segment, `**` crosses segments, and `?` matches one character):
   - For file resources (`extensions`, `skills`, `prompts`, `themes`, and `agents`), globs test the relative path from the package root (or settings directory), the bare filename (`basename`), and the full path.
@@ -67,9 +69,9 @@ In **normal mode** (`autoload` omitted or `true`), operator type decides precede
 3. **`+path` / `+name` exact force-includes:** Re-add matching entries (overrides plain filters and `!pattern`).
 4. **`-path` / `-name` exact force-excludes:** Remove matching entries last (`-` always beats `+`).
 
-With **`"autoload": false`**, evaluation switches to **array order (last match wins)** across all four forms: plain globs and `+path` / `+name` enable matching items, while `!pattern` and `-path` / `-name` disable them.
+With **`"autoload": false`**, evaluation switches to **array order (last match wins)** across all four forms: plain globs and `+path` / `+name` enable matching items, while `!pattern` and `-path` / `-name` disable them. Delta behavior depends on whether the package also appears in global settings:
 
-- On a **project** entry matching a **global** package, `"autoload": false` reuses the user-scoped package installation on disk (without reinstalling into `.atomic/npm` or `.atomic/git`), starts from the inherited global selection, and applies each entry in array order as a delta override.
+- On a **project** entry matching a **global** package, `"autoload": false` reuses the global package installation on disk (without reinstalling into `.atomic/npm` or `.atomic/git`), starts from the inherited global selection, and applies each entry in array order as a delta override.
 - On a **standalone** package (not present in global settings), `"autoload": false` starts empty and loads only resources enabled by matching entries in array order.
 
 The following project `settings.json` snippet turns off one global extension and enables one project helper from the same package:
@@ -105,7 +107,7 @@ Atomic resolves overlapping global and project package declarations as follows:
 
 - **Project overrides global:** When the same package appears in both global and project settings, the project entry wins unless `"autoload": false` is set on the project entry to apply delta overrides on top of the inherited global selection.
 - **Listing packages:** `atomic list` displays `User packages` and `Project packages` separately and marks object-form entries with `(filtered)`.
-- **Package identity:** Atomic deduplicates packages by npm package name (`npm`), normalized repository URL without `@ref` / `#ref` (`git`), or resolved canonical path (`local`, so `./pkg` and `/abs/path/to/pkg` match as the same package).
+- **Package identity:** Atomic deduplicates packages by npm package name (`npm`), normalized repository URL without `@ref` / `#ref` (`git`), or resolved canonical path (`local`, so `./review-kit` and `/opt/atomic/review-kit` match as the same package when run from `/opt/atomic`).
 - **Subagent collisions:** When multiple packages define the same full subagent name, `-e` packages take precedence over project-installed packages, which take precedence over globally installed packages.
 
 ### Temporary package cache
