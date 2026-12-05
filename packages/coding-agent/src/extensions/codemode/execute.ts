@@ -31,9 +31,9 @@ import { ENV_CODEMODE_MAX_WORKERS, getCodemodeWorkerUrlAsync, getEnvValue, getQu
 import type { ExtensionToolContext } from "../../core/extensions/context-types.ts";
 import type { ToolNamespace } from "../../core/extensions/tool-types.ts";
 import {
+	hasUnmaskableSecret,
 	redactRequestErrorText,
 	requestSecrets,
-	showsUnmaskableSecret,
 	WITHHELD_ERROR_TEXT,
 } from "../../core/request-secret-redaction.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
@@ -613,7 +613,7 @@ function modelGlobals(
 		record.durationMs = performance.now() - start;
 		record.status = result.stopReason === "stop" ? "ok" : result.stopReason === "aborted" ? "cancelled" : "error";
 		const redact = (text: string) =>
-			showsUnmaskableSecret(text, sentSecrets) ? WITHHELD_ERROR_TEXT : redactRequestErrorText(text, sentSecrets);
+			hasUnmaskableSecret(sentSecrets) ? WITHHELD_ERROR_TEXT : redactRequestErrorText(text, sentSecrets);
 		// Every copy of the failure the script receives: the text, an image call's typed error, a classifier's code.
 		if (result.error !== undefined) result.error = redactImageError(result.error, redact);
 		if (result.code !== undefined) result.code = redact(result.code);

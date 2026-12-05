@@ -158,9 +158,9 @@ export interface ModelsRequestTransforms {
 	/** Transform fully assembled model/auth/request headers before provider dispatch. */
 	transformHeaders?: (headers: ProviderHeaders) => ProviderHeaders | Promise<ProviderHeaders>;
 	/**
-	 * Called once with copies of the API key, headers and environment the request is sent with, after
-	 * `transformHeaders`, for example to keep them out of the request's error text. Changing the copies does not change
-	 * the request.
+	 * Called once with copies of the API key, headers (the model's own headers included) and environment the request is
+	 * sent with, after `transformHeaders`, for example to keep them out of the request's error text. Changing the copies
+	 * does not change the request.
 	 */
 	observeRequestAuth?: (auth: ModelsRequestAuth) => void;
 }
@@ -1052,9 +1052,11 @@ class ModelsImpl implements MutableModels {
 			observeRequestAuth,
 			...providerOptions
 		} = options ?? ({} as Partial<TOptions>);
+		// Provider adapters also send the model's own headers, under the request's.
+		const sentHeaders = requestModel.headers || headers ? { ...requestModel.headers, ...headers } : undefined;
 		observeRequestAuth?.({
 			apiKey,
-			...(headers === undefined ? {} : { headers: { ...headers } }),
+			...(sentHeaders === undefined ? {} : { headers: sentHeaders }),
 			...(env === undefined ? {} : { env: { ...env } }),
 		});
 		const requestOptions = {

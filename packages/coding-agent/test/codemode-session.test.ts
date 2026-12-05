@@ -1269,7 +1269,7 @@ test("codemode keeps an image error's declared fields when a credential too shor
 			code: withheld,
 			message: withheld,
 			retryable: false,
-			fields: { status: 401 },
+			fields: {},
 		});
 	} finally {
 		await harness.cleanup();

@@ -6,9 +6,9 @@ import { createTimeoutSignal } from "@bastani/atomic-timers";
 import { messageIsLlmVisible } from "../messages.ts";
 import { normalizeModelFailureSignal } from "../model-fallback-failures.ts";
 import {
+	hasUnmaskableSecret,
 	redactRequestErrorText,
 	requestSecrets,
-	showsUnmaskableSecret,
 	WITHHELD_ERROR_TEXT,
 } from "../request-secret-redaction.ts";
 import { CompactionCancelledError, CompactorFailure } from "./errors.js";
@@ -168,7 +168,7 @@ async function readHttpErrorBody(response: Response): Promise<string> {
 }
 
 function httpErrorMessage(status: number, body: string, secrets: readonly string[]): string {
-	if (showsUnmaskableSecret(body, secrets)) return `HTTP ${status}`;
+	if (hasUnmaskableSecret(secrets)) return `HTTP ${status}`;
 	const excerpt = redactRequestErrorText(body, secrets)
 		.replace(/[\x00-\x1f\x7f-\x9f]/g, " ")
 		.replace(/\s+/g, " ")
@@ -355,7 +355,13 @@ export async function requestCompactorOutput(request: CompactorRequest): Promise
 		const signal = AbortSignal.any([request.signal, timeout, ...(request.stop ? [request.stop] : [])]);
 		const failure = (
 			error: Error | string,
-			options?: { code?: "http-error" | "network-error"; status?: number; retryable?: boolean },
+			options?: {
+				code?: "http-error" | "network-error";
+				status?: number;
+				retryable?: boolean;
+				/** The message is already safe to show, as `httpErrorMessage` builds it. */
+				safe?: boolean;
+			},
 		): never => {
 			if (request.signal.aborted) throw new CompactionCancelledError({ reason: "aborted" });
 			if (request.stop?.aborted) {
@@ -369,9 +375,11 @@ export async function requestCompactorOutput(request: CompactorRequest): Promise
 				});
 			}
 			const message = typeof error === "string" ? error : error.message || error.name;
-			const shown = showsUnmaskableSecret(message, secrets)
-				? WITHHELD_ERROR_TEXT
-				: redactRequestErrorText(message, secrets);
+			const shown = options?.safe
+				? message
+				: hasUnmaskableSecret(secrets)
+					? WITHHELD_ERROR_TEXT
+					: redactRequestErrorText(message, secrets);
 			throw new CompactorFailure(shown, {
 				code: options?.code ?? "network-error",
 				status: options?.status,
@@ -404,6 +412,7 @@ export async function requestCompactorOutput(request: CompactorRequest): Promise
 			const body = await readHttpErrorBody(response);
 			const quotaExhausted = normalizeModelFailureSignal({ status, message: body }).kind === "quota_exhausted";
 			return failure(httpErrorMessage(status, body, secrets), {
+				safe: true,
 				code: "http-error",
 				status,
 				retryable: quotaExhausted ? false : undefined,
