@@ -201,17 +201,22 @@ function referenceRows(schema: ReferenceSchema, section: ReferenceSection, prefi
 			.filter((text) => text !== undefined)
 			.join(" ")
 			.replace(/\bpi\b/gi, "Atomic");
-		if (field.default === undefined && extractInlineDefault) {
-			const extracted = extractDocumentedDefault(description);
-			if (extracted) {
-				defaultText = escapeTableText(extracted.defaultText);
-				description = extracted.description;
-			} else {
-				const parenDefault = /\s*\(default ([^)]+)\)/.exec(description);
-				if (parenDefault) {
-					defaultText = `\`${escapeTableText(parenDefault[1])}\` (compactor models)`;
+		if (field.default === undefined) {
+			const parenDefault = /\s*\(default ([^)]+)\)/.exec(description);
+			if (extractInlineDefault) {
+				const extracted = extractDocumentedDefault(description);
+				if (extracted) {
+					defaultText = escapeTableText(extracted.defaultText);
+					description = extracted.description;
+				} else if (parenDefault) {
+					const scopeSuffix = description.includes("Applies only to compactor models.")
+						? " (compactor models)"
+						: "";
+					defaultText = `\`${escapeTableText(parenDefault[1])}\`${scopeSuffix}`;
 					description = description.replace(parenDefault[0], "");
 				}
+			} else if (parenDefault) {
+				description = description.replace(parenDefault[0], "");
 			}
 		}
 		rows.push(

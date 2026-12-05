@@ -71,7 +71,7 @@ Each `modelOverrides` key is the ID of a built-in or extension model. Unknown ID
 |---|---|---|---|
 | `name` | string | None | Display name, also matched by --model patterns. |
 | `baseUrl` | string | None | Overrides the model baseUrl. |
-| `endpointPath` | string | None | Endpoint path appended to baseUrl for compactor requests (default "/compact"). Set to "" to POST directly to baseUrl. Applies only to compactor models. |
+| `endpointPath` | string | None | Endpoint path appended to baseUrl for compactor requests. Set to "" to POST directly to baseUrl. Applies only to compactor models. |
 | `reasoning` | boolean | None | Whether the model supports thinking. Applies only to chat models. |
 | `thinkingLevelMap` | object | None | Provider value sent for each thinking level. null marks a level unsupported. Levels the model doesn't map use the provider's default value through high; xhigh and max are unsupported. |
 | `input` | `("text" \| "image" \| "pdf")[]` | None | Accepted input modalities (text, image, or PDF). |
@@ -90,7 +90,7 @@ Each `modelOverrides` key is the ID of a built-in or extension model. Unknown ID
 | `promptCache` | object | None | Best-effort prompt cache lifetime in seconds for the short and long retention tiers. Atomic warms only tiers with a known lifetime. |
 | `contextWindow` | number | None | Context window in tokens. Applies only to chat models. |
 | `maxTokens` | number | None | Maximum output tokens. On compactor models, compacted output longer than this many estimated tokens clears the context instead; omit it for no size limit. |
-| `timeoutMs` | number | None | Wall-clock timeout in milliseconds for one compactor request (default 120000). Applies only to compactor models. |
+| `timeoutMs` | number | None | Wall-clock timeout in milliseconds for one compactor request. Applies only to compactor models. |
 | `samplingParams` | object | None | Fields merged into every request body. Applies only to OpenAI-compatible APIs. |
 | `samplingParamsByThinkingLevel` | object | None | samplingParams per thinking level, merged over samplingParams. |
 | `compactionParams` | object | None | API-specific request-body parameters merged into { messages, query, model } for compactor requests. Omit to let the remote API use its own defaults. Applies only to compactor models. |
