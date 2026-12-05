@@ -38,7 +38,7 @@ GROUP BY 1, 2
 ORDER BY 3 DESC;
 ```
 
-Current client connections vs. `max_connections`:
+Current client connections compared with `max_connections`:
 
 ```sql
 SELECT count(*) AS used, current_setting('max_connections')::int AS max
@@ -204,7 +204,7 @@ Because PostgreSQL uses MVCC, every update leaves a dead tuple until autovacuum 
 ALTER TABLE atomic.session_sessions SET (autovacuum_vacuum_threshold = 2000);
 ```
 
-Inspect live vs. dead tuples and last cleanup time:
+Inspect live and dead tuples and last cleanup time:
 
 ```sql
 SELECT relname, n_live_tup, n_dead_tup, last_autovacuum
