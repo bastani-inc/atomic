@@ -37,10 +37,12 @@ import {
 } from "../../packages/coding-agent/src/core/snapshots/base-image.js";
 import {
 	type BlockdiffImageBaseRef,
+	initSnapshotWorktree,
 	platformImageFormat,
 	prepareSnapshotBase,
 	SnapshotError,
 	type SnapshotMountController,
+	saveSnapshot,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 
 /** Drops the store's Date header from an object description, as a store that sends none would. */
@@ -142,6 +144,55 @@ async function prepareTestBase(
 		agentDir,
 		env: {},
 	});
+}
+
+/** Mount controller that keeps images as plain files and checkpoints by copying the image, so saves need no root. */
+function copyingMountController(): SnapshotMountController {
+	const mounted = new Set<string>();
+	return {
+		...fileOnlyMountController,
+		async mount({ mountPoint }) {
+			await mkdir(mountPoint, { recursive: true });
+			mounted.add(mountPoint);
+		},
+		async unmount({ mountPoint }) {
+			mounted.delete(mountPoint);
+		},
+		async checkpoint({ imagePath }) {
+			const clonePath = `${imagePath}.copy-${Date.now()}`;
+			await writeFile(clonePath, await readFile(imagePath));
+			const handle = await open(clonePath, "r");
+			return { fd: handle.fd, handle: { handle, clonePath } };
+		},
+		async release({ handle }) {
+			const { handle: fileHandle, clonePath } = handle as {
+				handle: Awaited<ReturnType<typeof open>>;
+				clonePath: string;
+			};
+			await fileHandle.close().catch(() => {});
+			await rm(clonePath, { force: true });
+		},
+		async isMounted(mountPoint) {
+			return mounted.has(mountPoint);
+		},
+	};
+}
+
+/** A prepared base and a worktree initialized from it, with the options a save on that machine uses. */
+async function initTestWorktree(root: string, storeRoot: string, chain: string) {
+	const prepared = await prepareTestBase(root, storeRoot, "a");
+	const snapshots = {
+		enabled: true,
+		storage: pathToFileURL(storeRoot).toString(),
+		imageSizeBytes: 16 * 1024 * 1024,
+		compression: "zstd" as const,
+		mountController: copyingMountController(),
+		baseCacheDir: join(root, "a-bases"),
+		imageDir: join(root, "a-images"),
+	};
+	const saveOptions = { cwd: join(root, "mnt-a"), chain, snapshots, agentDir: join(root, "a-agent"), env: {} };
+	const init = await initSnapshotWorktree({ ...saveOptions, baseId: prepared.base.baseId });
+	return { prepared, init, saveOptions };
 }
 
 describe("Snapshot publication and mark-and-sweep GC", () => {
@@ -1576,6 +1627,27 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 
 			await collectSnapshotStoreGarbage(store, { graceSeconds: 3600, lockTtlSeconds: 900 });
 			assert.equal(await store.head(leftover), undefined);
+		});
+	});
+
+	describe("saves", () => {
+		it("removes the temporary images and markers a killed save left beside the worktree image", async () => {
+			const storeRoot = join(tempDir, "store");
+			const { init, saveOptions } = await initTestWorktree(tempDir, storeRoot, "chain-sweep");
+			const imageFolder = dirname(init.imagePath);
+			const deadPid = spawnSync(process.execPath, ["-e", ""]).pid;
+			assert.ok(deadPid !== undefined && deadPid > 0);
+			const leftovers = [".atomic-checkpoint-", ".atomic-mkfs-", ".atomic-clean-", ".atomic-clone-"].map((prefix) =>
+				join(imageFolder, `${prefix}${deadPid}-1.img`),
+			);
+			leftovers.push(join(imageFolder, `.atomic-marker-${deadPid}-1.tmp`));
+			const running = join(imageFolder, `.atomic-checkpoint-${process.pid}-1.img`);
+			for (const file of [...leftovers, running]) await writeFile(file, "partial");
+
+			const saved = await saveSnapshot(saveOptions);
+			assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+			for (const file of leftovers) await assert.rejects(() => stat(file), /ENOENT/u, file);
+			assert.ok(await stat(running), "a running process's image is kept");
 		});
 	});
 

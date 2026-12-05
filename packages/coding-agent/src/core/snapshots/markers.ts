@@ -297,6 +297,25 @@ export async function sweepStalePidTempEntries(dir: string, prefix: string): Pro
 	}
 }
 
+/**
+ * Removes the temporary images and marker files a killed process left beside a worktree image: clone, checkpoint,
+ * mkfs and clean images, quick-copy probes and half-written markers. Only entries whose process ID is no longer running.
+ */
+export async function sweepStaleImageTempFiles(dirs: readonly string[]): Promise<void> {
+	for (const dir of new Set(dirs)) {
+		for (const prefix of [
+			".atomic-clone-",
+			".atomic-checkpoint-",
+			".atomic-mkfs-",
+			".atomic-clean-",
+			".atomic-copy-probe-",
+			".atomic-marker-",
+		]) {
+			await sweepStalePidTempEntries(dir, prefix);
+		}
+	}
+}
+
 export async function readRestoreMarker(stateDir: string): Promise<WorktreeRestoreMarker | undefined> {
 	try {
 		const raw = await readFile(restoreMarkerPath(stateDir), "utf8");
