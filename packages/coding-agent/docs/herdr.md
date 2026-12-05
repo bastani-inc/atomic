@@ -4,26 +4,28 @@ sidebarTitle: "Run in Herdr"
 description: "Use Atomic's built-in Herdr status indicators, automatic session restore, troubleshooting steps, and privacy controls."
 ---
 
-Use this guide to run Atomic inside [Herdr](https://herdr.dev) panes with automatic status indicators and session restore after Herdr restarts. Atomic reports its status to Herdr automatically when launched inside a Herdr pane—no extra extension is needed, and the pane identifies the agent as `atomic`. For interactive terminal automation, pane isolation, and fallbacks, see [Computer use](/computer-use#terminal-automation-with-herdr); to control Herdr panes, tabs, workspaces, and worktrees from inside a Herdr pane (`HERDR_ENV=1`), invoke `/skill:herdr` ([Bundled skills](/skills#bundled-skills)).
+For developers running Atomic inside [Herdr](https://herdr.dev) panes, this guide explains how Atomic reports live status indicators, restores sessions after Herdr restarts, and protects session privacy. Atomic integrates automatically when launched inside a Herdr pane—no extra extension is needed, and the pane identifies the agent as `atomic`. For interactive terminal automation, pane isolation, and fallbacks, see [Computer use](/computer-use#terminal-automation-with-herdr); to control Herdr panes, tabs, workspaces, and worktrees from inside a Herdr pane (`HERDR_ENV=1`), invoke `/skill:herdr` ([Bundled skills](/skills#bundled-skills)).
 
 ## Before you begin
+
+Before you run Atomic in Herdr, confirm your Herdr version:
 
 - Install Herdr 0.8.2 or newer for status indicators.
 - Install Herdr 0.9.2 or newer if you want automatic session restore after Herdr restarts.
 
 ## Set up Herdr integration {#setup}
 
-Herdr sets the pane environment variables automatically, so no manual Atomic configuration is required:
+Herdr sets the pane environment variables automatically, so you don't need to configure Atomic manually:
 
 1. Open a pane inside Herdr.
 2. Start `atomic` interactively in that pane.
-3. Confirm that Herdr detects the pane as `atomic` (for example by checking the pane status indicator or running `herdr agent list`).
+3. Confirm that Herdr tracks the pane as `atomic`: check the pane status indicator or run `herdr agent list` and confirm `atomic` appears for the pane.
 
 Keep the following behavior details in mind:
 
-- Status reporting runs only in interactive Atomic sessions; it stays off outside Herdr and in print, JSON, and RPC modes.
+- Status reporting runs only in interactive Atomic sessions; it stays off outside Herdr and in print, JSON, and remote procedure call (RPC) modes.
 - Reporting stays active even when you pass `--no-extensions` (`-ne`); only setting `herdr.enabled: false` turns it off.
-- Inside Herdr panes (`TERM_PROGRAM=herdr`), Atomic automatically enables Kitty inline images and clickable OSC 8 hyperlinks.
+- Inside Herdr panes (`TERM_PROGRAM=herdr`), Atomic automatically enables Kitty inline images and clickable Operating System Command (OSC) 8 hyperlinks.
 
 ## Status indicators
 
@@ -47,9 +49,9 @@ With Herdr 0.9.2 or newer, Atomic also reports a resume command so Herdr can reo
 
 Atomic formats and manages the resume command as follows:
 
-- **Local SQLite sessions (default):** Reports `atomic --session-store <path> --session <id>` (plus `--session-prefix <prefix>` when a table prefix is configured).
-- **JSONL directory sessions:** Reports `atomic --session-dir <dir> --session <id>`. Session IDs ending in `.jsonl` still use `--session <id>`.
-- **Other persisted session storage (such as PostgreSQL):** Reports `atomic --session <id>`.
+- **Local SQLite sessions (default):** Reports `atomic --session-store STORE_PATH --session SESSION_ID` (plus `--session-prefix PREFIX` when a table prefix is configured).
+- **JSON Lines (JSONL) directory sessions:** Reports `atomic --session-dir SESSION_DIR --session SESSION_ID`. Session IDs ending in `.jsonl` still use `--session SESSION_ID`.
+- **Other persisted session storage (such as PostgreSQL):** Reports `atomic --session SESSION_ID`.
 - **Switching sessions:** Running `/new`, `/resume`, `/fork`, or `/clone` updates the pane to the new session's ID and resume command.
 - **Unsaved sessions:** Sessions started with `--no-session` report status without a resume command. For a fresh persisted session, Atomic reports the resume command right away, though reopening succeeds only after the first entry is saved.
 - **Quit versus stop signals:** Quitting Atomic yourself (`Ctrl+D`, `Ctrl+C` twice, `/quit`, or `/exit`) clears the resume command so Herdr doesn't reopen the pane. When Herdr or the OS stops Atomic with `SIGTERM`, `SIGHUP`, or a Windows console close or sign-out, the resume command stays registered for restore.
@@ -58,7 +60,7 @@ Atomic formats and manages the resume command as follows:
 
 ## Disable the integration
 
-Reporting is enabled by default, and disabling it also disables resume-command reporting. To turn it off, add the following to `~/.atomic/agent/settings.json` or trusted project `.atomic/settings.json`, then run `/reload` or restart Atomic:
+Atomic enables Herdr reporting by default, and disabling it also disables resume-command reporting. To turn it off, add the following to `~/.atomic/agent/settings.json` or trusted project `.atomic/settings.json`, then run `/reload` or restart Atomic:
 
 ```json
 {
@@ -72,18 +74,20 @@ Running `/reload` after setting `herdr.enabled` to `false` releases the pane reg
 
 ## Privacy
 
-Atomic sends only status, generic attention messages, the parent session ID and local session path, and the resume command (`atomic`, `--session <id>`, and any `--session-store`, `--session-prefix`, or `--session-dir` flags) to the local Herdr server. Atomic never sends prompt text, tool arguments, or transcripts.
+Atomic sends only status, generic attention messages, the parent session ID and local session path, and the resume command (`atomic`, `--session SESSION_ID`, and any `--session-store`, `--session-prefix`, or `--session-dir` flags) to the local Herdr server. Atomic never sends prompt text, tool arguments, or transcripts.
 
 ## Troubleshooting
 
-If Atomic doesn't appear in Herdr or status stops updating:
+Use the following checks if Atomic doesn't appear in Herdr or status stops updating:
 
-- **Check launch context and settings:** Confirm that you launched Atomic inside a Herdr pane (not an external terminal), Herdr is running, and `herdr.enabled` isn't `false`.
-- **Upgrading from legacy Herdr extensions:** Inside a Herdr pane, Atomic's built-in reporter supersedes Herdr's legacy file integration and skips `herdr-agent-state.ts` and `herdr-agent-state.js` automatically (outside a Herdr pane, those files load normally). If you installed a separate `herdr-atomic-reporter` extension, remove or disable one of the two reporters to prevent flickering status updates.
-- **Custom launchers:** Supply `HERDR_ENV=1` along with non-empty `HERDR_BIN_PATH`, `HERDR_PANE_ID`, and `HERDR_SOCKET_PATH` values. See [Herdr's integration guide](https://herdr.dev/docs/integrations/#integrate-your-own-agent).
-- **Status stopped updating:** Status calls time out quickly, never interrupt the agent, and log each error category at most once per session (to stderr, or in an interactive session to the [debug log](/development#debugging) while debug mode is on). Reloading or compacting a session keeps Atomic registered while enabled; if status stops updating, check Herdr's connection and run `/reload` (Atomic doesn't poll to reconnect).
+- **Missing status indicator:** Confirm that you launched Atomic inside a Herdr pane (not an external terminal), Herdr is running, and `herdr.enabled` isn't `false`.
+- **Legacy Herdr extension conflicts:** Inside a Herdr pane, Atomic's built-in reporter supersedes Herdr's legacy file integration and skips `herdr-agent-state.ts` and `herdr-agent-state.js` automatically (outside a Herdr pane, those files load normally). If you installed a separate `herdr-atomic-reporter` extension, remove or disable one of the two reporters to prevent flickering status updates.
+- **Custom launcher environment variables:** Supply `HERDR_ENV=1` along with non-empty `HERDR_BIN_PATH`, `HERDR_PANE_ID`, and `HERDR_SOCKET_PATH` values. See [Herdr's integration guide](https://herdr.dev/docs/integrations/#integrate-your-own-agent).
+- **Stale status updates:** Status calls time out quickly, never interrupt the agent, and log each error category at most once per session (to stderr, or in an interactive session to the [debug log](/development#debugging) while debug mode is on). Reloading or compacting a session keeps Atomic registered while enabled; if status stops updating, check Herdr's connection and run `/reload` (Atomic doesn't poll to reconnect).
 
 ## Next steps
+
+Continue with Herdr automation and session management:
 
 - [Computer use](/computer-use#terminal-automation-with-herdr): use `/skill:herdr` to automate panes and commands.
 - [Sessions](/sessions) and [Storage](/storage): manage persisted sessions restored by Herdr.

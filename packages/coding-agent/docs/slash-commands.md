@@ -4,7 +4,7 @@ sidebarTitle: "Slash commands"
 description: "Reference for built-in slash commands, bundled extension commands, argument parsing, subagent view routing, and collision numbering."
 ---
 
-Use this reference to look up interactive slash commands in Atomic, understand how arguments are parsed, and check how commands behave while you view a subagent. This page covers the 27 core built-in commands, the 8 bundled extension commands, and the unlisted `/debug` command. For custom commands, see [Prompt templates](/prompt-templates), [Skills](/skills), or [Extension API reference](/extensions/api-reference).
+For developers using Atomic's interactive terminal user interface (TUI), this reference lists the 27 core built-in slash commands, the eight bundled extension commands, the unlisted `/debug` command, argument parsing rules, and subagent view routing. For custom commands, see [Prompt templates](/prompt-templates), [Skills](/skills), or [Extension API reference](/extensions/api-reference).
 
 To browse commands available in your active session, type `/` in the prompt editor and filter with autocomplete. After you add or edit extensions, skills, prompt templates, or themes on disk, run `/reload` to pick up the changes without restarting.
 
@@ -43,7 +43,7 @@ The following table lists slash commands for copying assistant output, exporting
 | Command | Arguments | Description |
 | --- | --- | --- |
 | `/copy` | None (bare only) | Copies the last assistant message (or the viewed subagent's last assistant message) to the clipboard. |
-| `/export` | `[PATH]` | Exports the active session. Defaults to `atomic-session-<sessionId>.html` in the current working directory, or exports JSONL when `PATH` ends in `.jsonl`. Wrap paths containing spaces in single or double quotes; Atomic ignores extra tokens after the first path. |
+| `/export` | `[PATH]` | Exports the active session. Defaults to `atomic-session-SESSION_ID.html` (where `SESSION_ID` is the session ID) in the current working directory, or exports JSON Lines (JSONL) when `PATH` ends in `.jsonl`. Wrap paths containing spaces in single or double quotes; Atomic ignores extra tokens after the first path. |
 | `/import` | `PATH.jsonl` | Prompts for confirmation, then imports and switches to a JSONL session while preserving its ID and working directory. Wrap paths containing spaces in quotes; Atomic ignores extra tokens after the first path. |
 | `/share` | None (bare only) | Exports the session as `session.jsonl` and uploads it as a secret GitHub gist (`gh gist create --public=false`), printing both the web viewer URL (`Share URL:`) and raw `Gist:` URL. Requires GitHub CLI (`gh`) installed and authenticated with `gh auth login`. Press `Esc` or `Ctrl+C` to cancel while uploading. |
 
@@ -76,7 +76,7 @@ The following table lists all bundled extension slash commands:
 | Command | Arguments | Description |
 | --- | --- | --- |
 | `/agents` | `[FILTER]` | Opens the interactive subagent browser to inspect available [subagents](/subagents) and their configurations, optionally pre-filtered by `FILTER`. |
-| `/mcp` | `[login\|logout\|reconnect] [SERVER]` | When bare, opens the interactive [MCP server](/mcp-servers) manager (or prints status outside the terminal UI). Subcommands sign in, sign out, or reconnect a server, with tab completion for subcommands and eligible server names. |
+| `/mcp` | `[login\|logout\|reconnect] [SERVER]` | When bare, opens the interactive [Model Context Protocol (MCP) server](/mcp-servers) manager (or prints status outside the TUI). Subcommands sign in, sign out, or reconnect a server, with tab completion for subcommands and eligible server names. |
 | `/intercom` | None | Opens the [Intercom](/intercom) overlay to view live sessions and send direct messages (also bound to `Alt+M`). |
 | `/llama` | None | Opens the interactive [`llama.cpp`](/llama-cpp) router model manager to load, unload, or download Hugging Face GGUF models (interactive mode only). |
 | `/curator` | `[on\|off\|none\|summary-review]` | Sets the [web-access](/web-access) search curator workflow (`on` sets `summary-review`, `off` sets `none`, and bare switches between them). |
@@ -94,9 +94,9 @@ The following table describes `/debug`:
 | --- | --- | --- |
 | `/debug` | None (bare only) | Appends a diagnostic snapshot of the rendered terminal lines (with visible widths) and unredacted session messages (JSONL) to `~/.atomic/agent/atomic-debug.log` (or under `ATOMIC_CODING_AGENT_DIR`), then prints the file path. |
 
-## Parsing and argument rules
+## Command syntax and argument rules
 
-When you submit a line starting with `/`, Atomic splits `/name args` at the first whitespace character (space, tab, or line break, counting CRLF as a single break). Whether Atomic intercepts a core built-in depends on whether that command accepts arguments:
+When you submit a line starting with `/`, Atomic splits `/name args` at the first whitespace character (space, tab, or line break, counting carriage return and line feed (CRLF) as a single break). Whether Atomic intercepts a core built-in depends on whether that command accepts arguments:
 
 - **Argument-taking built-ins (10 commands):** `/tasks`, `/model`, `/thinking`, `/export`, `/import`, `/name`, `/login`, `/logout`, `/compact`, and `/resume`. Atomic intercepts these whether you run them bare or pass arguments.
 - **Exact-subcommand built-in (1 command):** `/session`. Atomic intercepts `/session` only when bare or when the argument is literally `snapshot` (`/session snapshot`, with no extra trailing words). Any other text after `/session` passes through as ordinary chat text.
@@ -123,7 +123,7 @@ When you submit a line starting with `/`, Atomic resolves it in the following or
 
 If two or more loaded extensions register the same command name (for example `review`), Atomic renames every colliding command with a 1-based numeric suffix in extension load order: `/review:1`, `/review:2`, and so on. No bare `/review` command remains.
 
-## Routing while viewing a subagent
+## Slash commands in a subagent view
 
 Atomic shares one chat screen between the `main` conversation and any subagent you select from the agent panel or `/tasks`. When you run a slash command while viewing a subagent, Atomic routes it based on what it affects.
 
@@ -132,7 +132,7 @@ The following table shows how slash commands behave while you view a subagent:
 | Commands | Behavior while viewing a subagent |
 | --- | --- |
 | `/settings`, `/usage`, `/scoped-models`, `/tasks`, `/resume`, `/export`, `/share`, `/trust`, `/login`, `/logout`, `/reload`, `/exit`, `/quit` | Run on `main` in place while the subagent stays on screen. |
-| All 8 bundled extension commands (`/agents`, `/mcp`, `/intercom`, `/curator`, `/google-account`, `/search`, `/websearch`, `/llama`) | Run on `main` in place while the subagent stays on screen. |
+| All eight bundled extension commands (`/agents`, `/mcp`, `/intercom`, `/curator`, `/google-account`, `/search`, `/websearch`, `/llama`) | Run on `main` in place while the subagent stays on screen. |
 | `/session`, `/session snapshot`, `/tools`, `/changelog`, `/hotkeys`, `/name`, `/debug` | Switch the screen to `main` first so printed output lands in the main transcript (preserving main's draft). |
 | `/compact`, `/tree`, `/fork`, `/clone`, `/new`, `/import`, and any registered extension command named `/clear` or `/rewind` | Ask to confirm first (`/<command> acts on the main conversation, not <agent>`, defaulting to **Cancel**). After you confirm, `/new` and `/import` switch to `main` immediately; `/fork` and `/clone` switch after the new session is ready; cancelling restores your text to the subagent prompt. |
 | `/model`, `/thinking` | Refused with a notice under the subagent transcript. Switch back to `main` to change the main conversation's model or thinking level. |
@@ -148,12 +148,14 @@ The following table shows how slash commands behave while you view a subagent:
 Use the following checks if a slash command doesn't behave as expected:
 
 - **A bare-only command went to the model as chat text:** Remove trailing words after bare-only commands (such as `/new`, `/copy`, `/tools`, or `/settings`), or check that `/session` has no arguments other than `snapshot`.
-- **`/model` or `/thinking` was refused:** You're viewing a subagent transcript. Press `←` on an empty prompt to return to `main`, then run the command again.
+- **Atomic refuses `/model` or `/thinking`:** You're viewing a subagent transcript. Press `←` on an empty prompt to return to `main`, then run the command again.
 - **A custom extension command is missing or renamed:** Run `/reload` after saving files on disk. If two extensions registered the same name, check `/` autocomplete for numbered names such as `/review:1` and `/review:2`.
 - **`/share` reports that `gh` isn't installed or authenticated:** Install the GitHub CLI from [cli.github.com](https://cli.github.com/) and run `gh auth login`, then retry `/share`.
-- **A newly edited `/trust` choice hasn't loaded project resources yet:** Restart Atomic so the updated trust decision applies to the active session.
+- **An updated `/trust` choice hasn't loaded project resources yet:** Restart Atomic so the updated trust decision applies to the active session.
 
 ## Next steps
+
+Explore related interactive commands and customization guides:
 
 - [Keybindings](/keybindings): remap shortcuts and learn interactive navigation controls.
 - [Background tasks](/background-tasks) and [Subagents](/subagents): inspect and steer background work.

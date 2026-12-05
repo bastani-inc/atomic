@@ -4,15 +4,18 @@ sidebarTitle: "Keybindings"
 description: "Look up default keyboard shortcuts, selector controls, mouse behavior, and customize ~/.atomic/agent/keybindings.json."
 ---
 
-Use this reference to look up Atomic's default keyboard shortcuts, learn mouse and dialog controls, and remap actions in `~/.atomic/agent/keybindings.json` (or `%USERPROFILE%\.atomic\agent\keybindings.json` on Windows; relocated by `ATOMIC_CODING_AGENT_DIR`). For editor and message-queue workflows, see [Use interactive mode](/usage). If `Shift+Enter`, `Alt` shortcuts, or `Escape` misbehave in your terminal, see [Configure your terminal](/terminal-setup) or [Run Atomic in tmux](/tmux).
+For anyone using Atomic's interactive terminal user interface (TUI), this reference lists default keyboard shortcuts, selector and mouse controls, and rules for remapping actions in `~/.atomic/agent/keybindings.json` (or `%USERPROFILE%\.atomic\agent\keybindings.json` on Windows; relocated by `ATOMIC_CODING_AGENT_DIR`). For editor and message-queue workflows, see [Use interactive mode](/usage). If `Shift+Enter`, `Alt` shortcuts, or `Escape` misbehave in your terminal, see [Configure your terminal](/terminal-setup) or [Run Atomic in tmux](/tmux).
 
 ## Customize a shortcut
 
 Follow these steps to remap shortcuts and verify your changes without restarting Atomic:
 
 <Steps>
-  <Step title="Create or edit keybindings.json">
-    Open `~/.atomic/agent/keybindings.json` and add the action IDs you want to remap. Include `"$schema"` for editor completion and validation (Atomic ignores `$schema` at load time):
+  <Step title="Open keybindings.json">
+    Open or create `~/.atomic/agent/keybindings.json` in your editor.
+  </Step>
+  <Step title="Add your shortcut mappings">
+    Add the action IDs you want to remap and save the file. Including `"$schema"` gives your editor completion and validation (Atomic ignores `$schema` at load time):
 
     ```json
     {
@@ -25,7 +28,7 @@ Follow these steps to remap shortcuts and verify your changes without restarting
     ```
   </Step>
   <Step title="Reload keybindings">
-    Inside Atomic, run `/reload` to apply the updated file without restarting your session.
+    Inside Atomic, run `/reload`. Atomic loads the updated file without restarting your session.
   </Step>
   <Step title="Confirm the active shortcuts">
     Run `/hotkeys` inside Atomic and confirm that your updated bindings appear in the shortcut table.
@@ -36,12 +39,13 @@ Follow these steps to remap shortcuts and verify your changes without restarting
 
 Keep the following rules in mind when you edit `keybindings.json`:
 
-- **Replacement semantics:** Setting an action in `keybindings.json` replaces its default keys instead of appending to them. Pass an array to keep defaults alongside a new key, or pass `[]` to unbind the action.
-- **Invalid config fallback:** Atomic ignores malformed JSON or a non-object top-level value and falls back to defaults without warning. Unknown action IDs and entries whose value isn't a string or string array are also ignored.
-- **Windows and WSL defaults:** WSL defaults activate on Linux whenever `WSL_DISTRO_NAME` or `WSL_INTEROP` is set. On native Windows, `app.suspend` defaults to `alt+z` and opens an interactive PowerShell subshell (leaving `ctrl+z` for editor undo; type `exit` to return while background tasks keep running). On WSL, standard Linux `ctrl+z`/`fg` suspension applies and `tui.editor.undo` defaults to `alt+z`. See [Run Atomic on Windows](/windows).
+- **Replacement semantics:** Setting an action in `keybindings.json` replaces its default keys instead of appending to them. Pass an array to keep defaults alongside an additional key, or pass `[]` to unbind the action.
+- **Invalid config fallback:** Atomic ignores malformed JSON or a non-object top-level value and falls back to defaults without warning. Atomic also ignores unknown action IDs and entries whose value isn't a string or string array.
+- **Windows and WSL defaults:** Windows Subsystem for Linux (WSL) defaults activate on Linux whenever `WSL_DISTRO_NAME` or `WSL_INTEROP` is set. On native Windows, `app.suspend` defaults to `alt+z` and opens an interactive PowerShell subshell (leaving `ctrl+z` for editor undo; type `exit` to return while background tasks keep running). On WSL, standard Linux `ctrl+z`/`fg` suspension applies and `tui.editor.undo` defaults to `alt+z`. See [Run Atomic on Windows](/windows).
 
 <Warning>
-**Two gotchas in `keybindings.json`:**
+Watch for two behaviors when you edit `keybindings.json`:
+
 - **Unrecognized key strings unbind defaults:** Setting a valid action ID to an unrecognized key string (such as `"bogus"` or `"ctrl+ctrl+p"`) replaces its default keys and unbinds the action with no warning, because the string never matches any keypress.
 - **Legacy names rewrite the file in place:** If your file contains older pre-namespaced action names (such as `cursorUp`, `expandTools`, `app.tasks.inspect`, or `app.tasks.cancel`), Atomic migrates them automatically on startup and rewrites `~/.atomic/agent/keybindings.json` in place (sorting known keys and dropping any legacy key whose namespaced equivalent is already present).
 </Warning>
@@ -77,8 +81,8 @@ Extensions can register custom shortcuts. The following rules govern conflicts b
   - `app.thinking.cycle`, `app.thinking.toggle`, `app.model.cycleForward`, `app.model.cycleBackward`, `app.model.select`
   - `app.tools.expand`, `app.editor.external`, `app.message.followUp`
   - `tui.input.submit`, `tui.select.confirm`, `tui.select.cancel`, `tui.input.copy`, `tui.editor.deleteToLineEnd`
-- **Remapping moves the reservation:** Rebinding a reserved action in `keybindings.json` moves the reservation to its newly bound key and frees the old key for extensions.
-- **Non-reserved built-in actions can be overridden:** If an extension claims a key bound to a non-reserved built-in action, Atomic logs a warning and activates the extension's shortcut. When two extensions claim the same key, the later extension wins with a warning.
+- **Remapping moves the reservation:** Rebinding a reserved action in `keybindings.json` moves the reservation to its updated key and frees the old key for extensions.
+- **Extensions can override non-reserved built-in actions:** If an extension claims a key bound to a non-reserved built-in action, Atomic logs a warning and activates the extension's shortcut. When two extensions claim the same key, the later extension wins with a warning.
 - **Duplicate bindings in `keybindings.json` don't warn:** Atomic doesn't show a UI warning if you assign the same key to two actions in `keybindings.json`, so avoid overlapping keys within the same view.
 
 ## All actions
@@ -155,11 +159,11 @@ The following table lists selection-list controls and the reserved editor copy b
 | `tui.select.confirm` | `enter` | Confirms the highlighted selection. |
 | `tui.select.cancel` | `escape`, `ctrl+c` | Cancels the active selector or dialog. |
 
-Local copy (for `/copy` and mouse auto-copy) requires a working clipboard utility (`wl-clipboard` on Wayland, or `xclip` or `xsel` on X11). Atomic forwards copies through OSC 52 over SSH, Mosh, and Rex and as a headless Linux fallback; set `ATOMIC_CLIPBOARD_OSC52=1` (legacy `PI_CLIPBOARD_OSC52=1`) to force OSC 52 after local copy. See [Clipboard and OSC 52](/terminal-setup#clipboard-and-osc-52).
+Local copy (for `/copy` and mouse auto-copy) requires a working clipboard utility (`wl-clipboard` on Wayland, or `xclip` or `xsel` on X11). Atomic forwards copies through Operating System Command (OSC) 52 over SSH, Mosh, and Rex and as a headless Linux fallback; set `ATOMIC_CLIPBOARD_OSC52=1` (legacy `PI_CLIPBOARD_OSC52=1`) to force OSC 52 after local copy. See [Clipboard and OSC 52](/terminal-setup#clipboard-and-osc-52).
 
-### Fullscreen transcript scrolling {#tui-fullscreen-viewport}
+### Fullscreen transcript navigation {#tui-fullscreen-viewport}
 
-Actions under `tui.altScreen.*` scroll the fullscreen transcript viewport above the prompt editor. For mouse clicks, text selection, auto-copy, and `ask_user_question` dialog controls, see [Transcript scrolling and mouse](#transcript-scrolling-and-mouse).
+Actions under `tui.altScreen.*` scroll the fullscreen transcript viewport above the prompt editor. For mouse clicks, text selection, auto-copy, and `ask_user_question` dialog controls, see [Transcript navigation and mouse controls](#transcript-scrolling-and-mouse).
 
 While the main editor has focus, `home` and `end` stay with the editor, `ctrl+home` and `ctrl+end` jump to the transcript top and bottom, `pageUp` and `pageDown` scroll the transcript, and `ctrl+pageUp` and `ctrl+pageDown` scroll the editor. Focused overlays and scrollable lists (autocomplete, `/settings`, `/model`) capture scrolling keys first.
 
@@ -211,7 +215,7 @@ Keep the following paste and interrupt behaviors in mind:
 
 - **macOS clipboard paste:** Files copied in Finder paste as paths (one per line, or shell-quoted and space-separated in `!` bash mode). When the clipboard holds text instead of files or an image, `app.clipboard.pasteImage` inserts the text. Native `Cmd+V` (not configurable in `keybindings.json`) pastes images in terminals that forward empty bracketed paste or Kitty `super+v`. Inside tmux on macOS, or when a clipboard holds both text and an image, `Ctrl+V` prefers the image.
 - **`Ctrl+X` routing:** `Ctrl+X` doesn't copy text. Paired with `Ctrl+K`, it stops all background work (see [Navigation](#navigation)); on [OAuth sign-in screens](/providers), it copies the sign-in URL (`app.auth.copyUrl`); in `/scoped-models`, it clears selections. Use `/copy` to copy the viewed agent's last assistant message.
-- **Physical `Esc`:** Always requests cooperative cancellation without restarting the session. Pressing `Escape` twice within 500 ms on an empty, idle editor triggers `doubleEscapeAction`: `/tree` (`"tree"`, default), `/fork` (`"fork"`), or nothing (`"none"`). Configure it in [Interface and display settings](/settings#interface-and-display).
+- **Physical `Esc`:** Always requests cooperative cancellation without restarting the session. Pressing `Escape` twice within 500 ms on an empty, idle editor triggers `doubleEscapeAction`: `/tree` (`"tree"`, default), `/fork` (`"fork"`), or nothing (`"none"`). To change this behavior, set `doubleEscapeAction` in [Interface and display settings](/settings#interface-and-display).
 - **Physical `Ctrl+C`:** Closes stuck custom dialogs (dialogs that handle `Ctrl+C` receive the first press and close on the second) and restarts an unresponsive background session process, even if you remap `app.clear`. See [Message queue](/usage#message-queue) for full interrupt and recovery rules.
 
 ### Sessions
@@ -231,12 +235,12 @@ The following table lists session-command and session-picker shortcuts:
 | `app.session.delete` | `ctrl+d` | Deletes the selected session. |
 | `app.session.deleteNoninvasive` | `ctrl+backspace` | Deletes the selected session when the search query is empty. |
 
-Session picker behavior in `/resume` and `atomic -r`:
+The session picker in `/resume` and `atomic -r` supports these controls and limits:
 
 - Press `Tab` (`tui.input.tab`) to switch between sessions in the current directory and sessions across all directories.
 - Press `Space` when the search box is empty to show or hide a preview pane for the selected session. Press `Esc` to close the preview before cancelling the picker.
 - Press `?` (`app.keys.help`) to open the picker's key overview.
-- Deleting a session (`Ctrl+D` or `Ctrl+Backspace`) asks for confirmation (`Enter` confirms; `Esc` or `Ctrl+C` cancels), can't delete the open session, and is disabled for JSONL session storage.
+- Deleting a session (`Ctrl+D` or `Ctrl+Backspace`) asks for confirmation (`Enter` confirms; `Esc` or `Ctrl+C` cancels), can't delete the open session, and is disabled for JSON Lines (JSONL) session storage.
 - Renaming a session (`Ctrl+R`) works in interactive `/resume`, not in CLI `atomic -r` or `--resume`.
 - Cancelling `atomic -r` prints `No session selected` and exits with status `0`.
 - While viewing a subagent, `app.session.new`, `app.session.tree`, and `app.session.fork` ask for confirmation before acting on `main`; `app.session.resume` opens its picker in place.
@@ -253,12 +257,12 @@ The following table lists shortcuts for selecting models and adjusting thinking 
 | `app.thinking.cycle` | `shift+tab` | Cycles the thinking level. |
 | `app.thinking.toggle` | `ctrl+t` | Collapses or expands thinking blocks in the viewed transcript. |
 
-Inside the `/model` (`Ctrl+L`) selector:
+Inside the `/model` (`Ctrl+L`) selector, use these keys:
 
 - Press `←` or `→` to adjust the thinking effort of the highlighted reasoning model before selecting it.
 - Press `Tab` (`tui.input.tab`) to switch between scoped models and all available models when `enabledModels` or `--models` is active.
 
-Interactive model and thinking choices save automatically as startup defaults; there is no separate save-default shortcut. While viewing a subagent, model and thinking-level changes are refused with a notice (switch to `main` to change them); `app.thinking.toggle` applies to the viewed transcript.
+Interactive model and thinking choices save automatically as startup defaults; there is no separate save-default shortcut. While you view a subagent, Atomic refuses model and thinking-level changes with a notice (switch to `main` to change them); `app.thinking.toggle` applies to the viewed transcript.
 
 ### Display and message queue
 
@@ -294,7 +298,7 @@ The following table lists agent-panel and `/tasks` navigation shortcuts:
 | `app.tasks.input` | None | Opens the input box to send standard input to an interactive background shell task in `/tasks` (only when the selected task accepts input). |
 | `app.tasks.openWaited` | `alt+w` | Opens the output of the shell a waiting subagent waits on, while viewing that subagent or from its `/tasks` row. |
 
-On macOS, `Alt+W` requires your terminal to send Option as Meta (enable **Use Option as Meta key** in Terminal.app, set Option to **Esc+** in iTerm2, set `macos-option-as-alt` in Ghostty, or set `macos_option_as_alt both` in kitty). Otherwise remap `app.tasks.openWaited`. Avoid binding `alt+w` to another editor action because `app.tasks.openWaited` takes priority while viewing a waiting subagent or its `/tasks` row.
+On macOS, `Alt+W` requires your terminal to send Option as Meta (enable **Use Option as Meta key** in Terminal.app, set Option to **Esc+** in iTerm2, set `macos-option-as-alt` in Ghostty, or set `macos_option_as_alt both` in kitty). Otherwise remap `app.tasks.openWaited`. Because `app.tasks.openWaited` takes priority while you view a waiting subagent or its `/tasks` row, avoid binding `alt+w` to another editor action.
 
 Open question prompts and the main input box keep keyboard priority. Pressing `Esc` leaves task stdin or task detail before leaving task focus, and unbound actions show no key hint.
 
@@ -344,15 +348,15 @@ The following table lists global shortcuts and bundled extension shortcuts that 
 | `Ctrl+Shift+S` | Bundled [Web access](/web-access#slash-commands-and-shortcuts) extension | Opens the browser search curator while a search runs (configure with `shortcuts.curate` in `~/.atomic/web-search.json`). |
 | `Ctrl+Shift+W` | Bundled [Web access](/web-access#slash-commands-and-shortcuts) extension | Shows or hides the live web-search activity monitor (configure with `shortcuts.activity` in `~/.atomic/web-search.json`). |
 
-## Transcript scrolling and mouse
+## Transcript navigation and mouse controls {#transcript-scrolling-and-mouse}
 
-Interactive sessions run fullscreen with a scrollable transcript above the docked editor. See [Fullscreen transcript scrolling](#tui-fullscreen-viewport) for keyboard paging and jump bindings.
+Interactive sessions run fullscreen with a scrollable transcript above the docked editor. See [Fullscreen transcript navigation](#tui-fullscreen-viewport) for keyboard paging and jump bindings.
 
-The following mouse interactions work across the fullscreen terminal UI:
+The following mouse interactions work across the fullscreen TUI:
 
-- **Clicking expandable blocks:** Single-click any expandable block (title, preview, `... +N lines`, or its inline `(ctrl+o to expand)` hint) to expand or collapse that block on `main` or a subagent. This includes grouped-call summaries, finished-agent cards, `!` shell blocks, Intercom messages, task notices, skill blocks, branch summaries, and compaction boundaries. Single clicks wait 0.5 seconds after release so double-clicks, triple-clicks, and drags select text without folding blocks; clicking a link opens the link. A block keeps its clicked state until `Ctrl+O` resets every block together (thinking blocks expand or collapse separately with `Ctrl+T`).
-- **Clicking key hints:** Click a key hint under the prompt, at the bottom of `/tasks`, in dialogs or pickers, in the `?` overlay, or inside notices to trigger that key for the active view. In multi-key hints (`pgup/pgdn scroll`, `↑↓ select`, `1-4 pick`), click the specific key; clicking the trailing label triggers the last key. Slash-command hints such as `/tasks to manage` run the command while preserving your prompt draft, and empty-prompt keys (`?`, `↓`) work when clicked even if the editor holds text. Dragging across a hint selects text; hints behind an open dialog stay inactive.
-- **Mouse scrolling and selection:** The mouse wheel scrolls the region under the pointer (and scrolls the transcript when over the editor or footer). Hold `Alt` while scrolling to move five times as far when your terminal forwards Alt with wheel events. While scrolled up, a centered `↓ jump to bottom · ctrl+end` pill appears above the editor and the active turn's opening prompt stays pinned at the top. Viewed subagent transcripts and `/tasks` shell views scroll independently without moving `main`.
+- **Expandable blocks:** Single-click any expandable block (title, preview, `... +N lines`, or its inline `(ctrl+o to expand)` hint) to expand or collapse that block on `main` or a subagent. This includes grouped-call summaries, finished-agent cards, `!` shell blocks, Intercom messages, task notices, skill blocks, branch summaries, and compaction boundaries. Single clicks wait 0.5 seconds after release so double-clicks, triple-clicks, and drags select text without folding blocks; clicking a link opens the link. A block keeps its clicked state until `Ctrl+O` resets every block together (thinking blocks expand or collapse separately with `Ctrl+T`).
+- **Key hints:** Click a key hint under the prompt, at the bottom of `/tasks`, in dialogs or pickers, in the `?` overlay, or inside notices to trigger that key for the active view. In multi-key hints (`pgup/pgdn scroll`, `↑↓ select`, `1-4 pick`), click the specific key; clicking the trailing label triggers the last key. Slash-command hints such as `/tasks to manage` run the command while preserving your prompt draft, and empty-prompt keys (`?`, `↓`) work when clicked even if the editor holds text. Dragging across a hint selects text; hints behind an open dialog stay inactive.
+- **Mouse wheel and selection:** The mouse wheel scrolls the region under the pointer (and scrolls the transcript when over the editor or footer). Hold `Alt` while scrolling to move five times as far when your terminal forwards Alt with wheel events. While scrolled up, a centered `↓ jump to bottom · ctrl+end` pill appears above the editor and the active turn's opening prompt stays pinned at the top. Viewed subagent transcripts and `/tasks` shell views scroll independently without moving `main`.
 - **Auto-copy and Windows right-click paste:** Drag to select characters, double-click for a word or path, and triple-click for a line. Selection copies automatically unless `fullscreenCopyOnSelect` is `false`. On native Windows, pressing the secondary mouse button pastes clipboard text into the focused component, except inside VS Code's integrated terminal (`TERM_PROGRAM=vscode`). See [Clipboard and mouse behavior](/terminal-setup#clipboard-and-mouse-behavior).
 
 ### Dialog controls (`ask_user_question`)
@@ -361,7 +365,7 @@ Transcript scroll keys stay active while the bottom-pinned [`ask_user_question`]
 
 - `↑` / `↓`: move between options.
 - `Enter`: select an option (`Enter` or `Space` checks or clears multi-select checkboxes).
-- Type on **Type something.**: enter a custom free-text answer.
+- **Type something.** row: type a custom free-text answer.
 - `n`: add a note.
 - `Tab` or `←` / `→`: switch between questions.
 - `Esc`: cancel the dialog.
@@ -413,6 +417,8 @@ Use the following checks when a shortcut doesn't respond as configured:
 - **An extension shortcut was skipped:** Check whether its key collides with one of the 17 reserved built-in actions. Remapping the built-in action in `keybindings.json` frees its old key.
 
 ## Next steps
+
+Explore related shortcut and terminal setup guides:
 
 - [Slash commands](/slash-commands): look up every built-in and bundled extension command.
 - [Configure your terminal](/terminal-setup): enable Kitty keyboard protocol, clipboard copy, and hyperlinks.

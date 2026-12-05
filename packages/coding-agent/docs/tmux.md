@@ -4,14 +4,18 @@ sidebarTitle: "Run in tmux"
 description: "Configure tmux for modified keys, Escape timing, hyperlinks, clipboard copy, mouse scrolling, and image paste with Atomic."
 ---
 
-Use this guide to run Atomic interactively inside tmux with working `Shift+Enter`, fast `Escape` handling, mouse scrolling, OSC 52 clipboard copying, and clickable hyperlinks. Without configuration, tmux strips modifier keys, delays `Escape`, and filters hyperlinks by default, causing `Shift+Enter` and `Ctrl+Enter` to arrive as plain `Enter`. For terminal automation, prefer [Herdr](/herdr) when available, with tmux or native Windows psmux as fallbacks (see [Computer use](/computer-use#terminal-automation-with-herdr) and `/skill:tmux` in [Bundled skills](/skills#bundled-skills)).
+For developers running Atomic interactively inside tmux, this guide configures modified keys (`Shift+Enter` and `Ctrl+Enter`), fast `Escape` handling, mouse scrolling, Operating System Command (OSC) 52 clipboard copying, and OSC 8 clickable hyperlinks. Without configuration, tmux strips modifier keys, delays `Escape`, and filters hyperlinks by default, causing `Shift+Enter` and `Ctrl+Enter` to arrive as plain `Enter`. For terminal automation, prefer [Herdr](/herdr) when available, with tmux or native Windows psmux as fallbacks (see [Computer use](/computer-use#terminal-automation-with-herdr) and `/skill:tmux` in [Bundled skills](/skills#bundled-skills)).
 
 ## Before you begin
+
+Before you configure tmux, confirm the following:
 
 - Check your tmux version with `tmux -V`. You need tmux 3.5 or later for `extended-keys-format csi-u` (with tmux 3.2 through 3.4, omit that line; Atomic still parses tmux's default `xterm` format).
 - Use an outer terminal emulator that supports extended keys (Ghostty, Kitty, iTerm2, WezTerm, or Windows Terminal).
 
 ## Configure tmux for Atomic
+
+Follow these steps to enable extended keys, mouse input, clipboard forwarding, and hyperlinks in tmux:
 
 <Steps>
   <Step title="Add recommended options to ~/.tmux.conf">
@@ -36,22 +40,22 @@ Use this guide to run Atomic interactively inside tmux with working `Shift+Enter
     tmux
     ```
   </Step>
-  <Step title="Confirm that modified keys work">
-    Start `atomic` inside tmux, type a word, and press `Shift+Enter`. Confirm that Atomic inserts a newline instead of submitting the prompt and shows no tmux extended-keys startup warning.
+  <Step title="Start Atomic and confirm modified keys">
+    Run `atomic` inside tmux, type a word, and press `Shift+Enter`. Confirm that Atomic inserts a newline instead of submitting the prompt and shows no tmux extended-keys startup warning.
   </Step>
 </Steps>
 
 Each setting controls a specific terminal feature:
 
 - **`extended-keys on` (or `always`) and `extended-keys-format csi-u`:** Forwards modified keys such as `Shift+Enter` and `Ctrl+Enter`. Whenever `$TMUX` is set, Atomic checks both options at startup and warns if `extended-keys` is off or if `extended-keys-format` is `xterm`.
-- **`escape-time 10`:** Lowers tmux's Escape key delay from older defaults (up to 500 ms) to 10 ms so `Escape` cancels runs and closes dialogs without lag. Over high-latency SSH inside tmux, you can also raise `ATOMIC_TUI_ESC_TIMEOUT` if `Alt` keys register as `Escape` (see [SSH and Escape key delay](/terminal-setup#ssh-and-escape-key-delay)).
+- **`escape-time 10`:** Lowers tmux's Escape key delay from older defaults (up to 500 ms) to 10 ms so `Escape` cancels runs and closes dialogs without lag. Over high-latency SSH inside tmux, if `Alt` keys register as `Escape`, raise `ATOMIC_TUI_ESC_TIMEOUT` (see [SSH and Escape key delay](/terminal-setup#ssh-and-escape-key-delay)).
 - **`mouse on`:** Forwards clicks, wheel scrolling, and drag selection to Atomic's fullscreen viewport.
 - **`set-clipboard on`:** Lets OSC 52 clipboard copies reach your outer terminal.
 - **`terminal-features ',*:hyperlinks'`:** Advertises OSC 8 hyperlink forwarding so Atomic renders clickable links.
 
-## Why `csi-u` is recommended
+## CSI-u extended-key encoding
 
-With only `set -g extended-keys on`, tmux defaults to `extended-keys-format xterm`, which encodes modified keys using legacy xterm `modifyOtherKeys` sequences. Setting `extended-keys-format csi-u` (tmux 3.5 and later) switches to unambiguous CSI-u encoding; Atomic parses both formats, and `csi-u` works most reliably across modern outer terminals.
+With only `set -g extended-keys on`, tmux defaults to `extended-keys-format xterm`, which encodes modified keys using legacy xterm `modifyOtherKeys` sequences. Setting `extended-keys-format csi-u` (tmux 3.5 and later) switches to unambiguous Control Sequence Introducer u (CSI-u) encoding; Atomic parses both formats, and `csi-u` works most reliably across modern outer terminals.
 
 The following table compares how Enter combinations arrive with and without extended keys:
 
@@ -75,7 +79,7 @@ Keep the following multiplexer behaviors in mind when running Atomic inside tmux
 - **Clipboard over SSH (OSC 52):** Over SSH inside tmux, OSC 52 copies require `set -g set-clipboard on` (and `set -g allow-passthrough on` depending on your tmux version) so copied text reaches your local clipboard. See [Clipboard and mouse behavior](/terminal-setup#clipboard-and-mouse-behavior).
 - **Mouse scrolling and selection:** With `set -g mouse on`, Atomic handles clicks, drag selection, and wheel scrolling inside panes. Inside tmux, Atomic reports mouse movement only while dragging instead of tracking every pointer move, keeping terminal traffic light.
 - **Program status (OSC 7501):** tmux doesn't forward OSC 7501 status reports. See [Program status](/terminal-setup#program-status).
-- **Image paste:** Inside tmux on macOS, paste clipboard images with `Ctrl+V` instead of `Cmd+V`. On Linux, `Ctrl+V` pastes images as usual; on Windows and WSL, use `Alt+V` or `Ctrl+V`. See [Keybindings](/keybindings).
+- **Image paste:** Inside tmux on macOS, paste clipboard images with `Ctrl+V` instead of `Cmd+V`. On Linux, `Ctrl+V` pastes images as usual; on Windows and Windows Subsystem for Linux (WSL), use `Alt+V` or `Ctrl+V`. See [Keybindings](/keybindings).
 
 ## Troubleshooting
 
@@ -90,6 +94,8 @@ Use the following checks for other common tmux issues:
 - **Clipboard copies don't reach your local machine over SSH:** Enable `set -g set-clipboard on` (and `set -g allow-passthrough on` if your tmux version requires it), confirm your outer terminal allows OSC 52, and launch Atomic with `ATOMIC_CLIPBOARD_OSC52=1`.
 
 ## Next steps
+
+Explore related terminal and shortcut guides:
 
 - [Configure your terminal](/terminal-setup): configure your outer terminal emulator for modified keys and OSC 52.
 - [Keybindings](/keybindings): customize editor and navigation shortcuts.

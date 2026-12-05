@@ -4,21 +4,21 @@ sidebarTitle: "Diagnostics"
 description: "Enable debug logs, capture UI snapshots, profile event-loop stalls, and collect diagnostics for bug reports."
 ---
 
-Use this guide to inspect failures, diagnose slow startup or UI freezes, check subsystem health, and collect bug-report diagnostics. To build extensions, custom providers, or SDK integrations, see [Build with Atomic](/build); to install Atomic, see [Installation](/getting-started/installation). For building Atomic from source or contributing to the repository, see [DEV_SETUP.md](https://github.com/bastani-inc/atomic/blob/main/DEV_SETUP.md) and [CONTRIBUTING.md](https://github.com/bastani-inc/atomic/blob/main/CONTRIBUTING.md).
+For developers and operators troubleshooting Atomic, this guide explains how to enable debug logging, capture terminal UI snapshots, profile event-loop freezes, verify subsystem health, and collect bug-report diagnostics. To build extensions, custom providers, or SDK integrations, see [Build with Atomic](/build); to install Atomic, see [Installation](/getting-started/installation). For building Atomic from source or contributing to the repository, see [DEV_SETUP.md](https://github.com/bastani-inc/atomic/blob/main/DEV_SETUP.md) and [CONTRIBUTING.md](https://github.com/bastani-inc/atomic/blob/main/CONTRIBUTING.md).
 
 ## Enable debug mode {#debugging}
 
 Turn on debug mode in any of the following ways:
 
-- Open `/settings` and enable **Debug mode** (saves the global [`debug` setting](/settings#debug-mode)).
-- Pass `--debug` on the command line for one run.
-- Set `ATOMIC_DEBUG=1` (legacy `PI_DEBUG=1`; see [Environment variables](/environment-variables#diagnostics-and-performance)).
-- Over RPC, send [`set_debug`](/rpc/protocol#set_debug) (`{"type": "set_debug", "enabled": true}`, which leaves saved settings unchanged).
+- In `/settings`, enable **Debug mode** (saves the global [`debug` setting](/settings#debug-mode)).
+- On the command line, pass `--debug` for one run.
+- In your environment, set `ATOMIC_DEBUG=1` (legacy `PI_DEBUG=1`; see [Environment variables](/environment-variables#diagnostics-and-performance)).
+- Over remote procedure call (RPC), send [`set_debug`](/rpc/protocol#set_debug) (`{"type": "set_debug", "enabled": true}`, which leaves saved settings unchanged).
 
 Confirm that debug mode is active by checking for the `debug` badge in the footer.
 
 <Note>
-Only the exact value `"1"` enables debug mode through the environment variable (`true` and `yes` are ignored). If `"debug": true` is saved in `~/.atomic/agent/settings.json`, setting `ATOMIC_DEBUG=0` doesn't turn debug mode off for that run; turn off **Debug mode** in `/settings` or edit `settings.json` instead.
+Only the exact value `"1"` enables debug mode through the environment variable (Atomic ignores `true` and `yes`). If `"debug": true` is saved in `~/.atomic/agent/settings.json`, setting `ATOMIC_DEBUG=0` doesn't turn debug mode off for that run; turn off **Debug mode** in `/settings` or edit `settings.json` instead.
 </Note>
 
 When debug mode is active, Atomic appends one JSON line per event to `~/.atomic/agent/atomic-debug.log` in the form `{"at", "pid", "area", "event", "data"}`.
@@ -28,10 +28,10 @@ The following table describes each diagnostic area recorded in `atomic-debug.log
 | Area | What it records |
 | --- | --- |
 | `decision` | A [classifier decision](/settings#decisionmodel) that failed and fell back to the active chat model. |
-| `engine` | Background session recovery events, late tool results dropped after the conversation moved past them (`stale-detached-call`), and log and warning output an interactive session keeps off the screen: background session worker stderr (`engine-stderr`), `console.*`, `process.stdout`, or `process.stderr` output while the TUI owns the terminal (`terminal-output` with `source` set to `console`, `stdout`, or `stderr`), messages captured by Atomic's native panic hook (`terminal-output` with `source` set to `panic`), and PDF reader diagnostics (`mupdf-diagnostic`). |
+| `engine` | Background session recovery events, late tool results dropped after the conversation moved past them (`stale-detached-call`), and log and warning output an interactive session keeps off the screen: background session worker stderr (`engine-stderr`), `console.*`, `process.stdout`, or `process.stderr` output while the terminal user interface (TUI) owns the terminal (`terminal-output` with `source` set to `console`, `stdout`, or `stderr`), messages captured by Atomic's native panic hook (`terminal-output` with `source` set to `panic`), and PDF reader diagnostics (`mupdf-diagnostic`). |
 | `storage` | Storage fallback and diagnostic events across SQLite [writer queues](/storage), worktree snapshot pools (locks, leases, evictions, seeds, refs), lock releases, compaction backups, resume checkouts and timings, startup progress, and migrations. Writer-queue degradation records its code, reason, adapter, path, and error code; other fallback events include redacted error messages and causes. |
 
-Debug mode logs record IDs, names, counts, and status details—never prompts or conversation text, except what code printed to the terminal (`engine-stderr` and `terminal-output`, where console objects render three levels deep with the first 100 array items and first 2,000 string characters). Atomic replaces common credential formats (bearer tokens, JWTs, GitHub tokens, private key blocks, `sk-...` API keys, URL credentials, and key, token, secret, or password pairs) with `[redacted]` and truncates individual text fields at 2,000 characters. Review the log before sharing it because unusual secret formats can still pass through.
+Debug mode logs record IDs, names, counts, and status details—never prompts or conversation text, except what code printed to the terminal (`engine-stderr` and `terminal-output`, where console objects render three levels deep with the first 100 array items and first 2,000 string characters). Atomic replaces common credential formats (bearer tokens, JSON Web Tokens (JWTs), GitHub tokens, private key blocks, `sk-...` API keys, URL credentials, and key, token, secret, or password pairs) with `[redacted]` and truncates individual text fields at 2,000 characters. Review the log before sharing it because unusual secret formats can still pass through.
 
 The Intercom broker and other child processes started while debug mode is on inherit it, and subagents follow it right away. Already-running processes keep the setting they started with until restart. If the debug log can't be written, Atomic shows one warning and continues (in the chat when the interactive TUI starts or is on screen, and otherwise on stderr as Atomic exits).
 
@@ -45,7 +45,7 @@ Each snapshot records the following items:
 
 - Timestamp, terminal dimensions (`columns x rows`), and total rendered line count.
 - Every rendered TUI line, JSON-escaped with ANSI codes and visible widths.
-- All messages in the session context as JSONL, completely unredacted.
+- All messages in the session context as JSON Lines (JSONL), completely unredacted.
 - The most recent 200 records of log and warning output kept off the screen (`terminal-output`, `engine-stderr`, and `mupdf-diagnostic`), whether or not debug mode is on, each cut to 2,000 characters with common credential formats redacted.
 
 <Warning>
@@ -60,7 +60,7 @@ If the interactive UI stalls and keystrokes or streamed output appear late, set 
 ATOMIC_EVENT_LOOP_BLOCK_MS=100 atomic
 ```
 
-`ATOMIC_EVENT_LOOP_BLOCK_MS` must be a positive whole number (`1` or greater); `"0"`, negative numbers, decimals, and non-numeric values are ignored and no monitor starts.
+`ATOMIC_EVENT_LOOP_BLOCK_MS` must be a positive whole number (`1` or greater); Atomic ignores `"0"`, negative numbers, decimals, and non-numeric values and starts no monitor.
 
 Interactive sessions log both the terminal UI process (`role: "host"`) and the background session worker (`role: "engine"`) to `~/.atomic/agent/event-loop-blocks.jsonl`. Single-process runs write only `role: "host"`. Override the path with `ATOMIC_EVENT_LOOP_BLOCK_LOG` (relative paths resolve from the startup working directory). If the file can't be written at startup, Atomic prints one warning and skips monitoring.
 
@@ -82,7 +82,7 @@ Because CPU sampling adds some overhead, pass `ATOMIC_EVENT_LOOP_BLOCK_STACKS=0`
 ATOMIC_EVENT_LOOP_BLOCK_MS=100 ATOMIC_EVENT_LOOP_BLOCK_STACKS=0 atomic
 ```
 
-In delay-only mode, `start` records report `stacks: "disabled"` and `block` records have zero samples, while every stall duration and delay summary is still recorded.
+In delay-only mode, `start` records report `stacks: "disabled"` and `block` records have zero samples, while Atomic still records every stall duration and delay summary.
 
 ## Capture terminal rendering diagnostics
 
@@ -96,11 +96,15 @@ The following table lists each terminal rendering diagnostic variable:
 | `ATOMIC_TUI_DEBUG=1` | `/tmp/tui/render-<timestamp>-<random>.log` | Main-screen render snapshots (`TuiMainScreen` only, not fullscreen). |
 | `ATOMIC_TUI_DEBUG_REDRAW=1` | `~/.atomic/agent/pi-tui-debug.log` (or `<agentDir>/pi-tui-debug.log`) | Main-screen full-redraw triggers (`TuiMainScreen` only; the `pi-` filename prefix is intentional). |
 
-To record the raw ANSI output stream to a file:
+Run the following command to record the raw ANSI output stream to a file:
 
 ```bash
-ATOMIC_TUI_WRITE_LOG=/tmp/tui-ansi.log atomic
+ATOMIC_TUI_WRITE_LOG=LOG_FILE_PATH atomic
 ```
+
+Replace the following:
+
+- `LOG_FILE_PATH`: the destination file or directory for raw terminal output, such as `/tmp/tui-ansi.log`.
 
 <Warning>
 Terminal output logs contain everything painted to your screen, including prompts, code, and tool outputs. Review and redact captured terminal logs before sharing them.
@@ -114,7 +118,7 @@ The following table lists built-in health checks and what each one verifies:
 
 | Check | What it verifies |
 | --- | --- |
-| `atomic storage status` | Active session storage selection, adapter loading, database connectivity, and peer brokers ([Checking the selected storage](/storage#checking-the-selected-storage)). |
+| `atomic storage status` | Active storage selection across sessions and Intercom, storage adapter loading, database connectivity, and peer brokers ([Checking the selected storage](/storage#checking-the-selected-storage)). |
 | `atomic intercom status` | Local Intercom broker state; broker logs live at `~/.atomic/agent/intercom/broker.log` and `broker-watchdog.log` ([Intercom operations](/intercom/operations#local-files-logs-and-locks)). |
 | `atomic mcp list` | MCP configuration and enabled server connections ([MCP servers](/mcp-servers#shell-commands)). |
 | `/tools` | Active and inactive tools plus which `git` binary Atomic selected ([Built-in tools](/tools)). |
@@ -133,10 +137,10 @@ Long or noisy diagnostics might truncate. When reporting a document conversion i
 
 ## Profile startup timing and file a bug report
 
-To profile slow startup or session resume (see [Environment variables](/environment-variables#diagnostics-and-performance)):
+Use the following environment variables to profile slow startup or session resume (see [Environment variables](/environment-variables#diagnostics-and-performance)):
 
 - Set `ATOMIC_TIMING=1` (legacy `PI_TIMING=1`) to print startup timings and `atomic --session` resume timings to stderr ([Inspecting snapshots](/worktree-snapshots#inspecting-snapshots)).
-- Set `ATOMIC_STARTUP_TRACE=/tmp/atomic-startup.jsonl` (legacy `PI_STARTUP_TRACE`) to append JSONL startup milestones with wall-clock timestamps. The file also records every step `ATOMIC_TIMING` prints, such as resume steps, from both the terminal UI and its background session process.
+- Set `ATOMIC_STARTUP_TRACE=TRACE_FILE_PATH` (legacy `PI_STARTUP_TRACE`, for example `/tmp/atomic-startup.jsonl`) to append JSONL startup milestones with wall-clock timestamps. The file also records every step `ATOMIC_TIMING` prints, such as resume steps, from both the TUI and its background session process.
 
 <Tip>
 Inside Atomic, run `/skill:feedback SUMMARY` to draft a bug report automatically. It investigates the failure, scrubs private details from the Markdown draft, and lets you review it before posting to GitHub through your authenticated `gh` CLI (see [Bundled skills](/skills#setup-notes-for-specific-bundled-skills)).
@@ -151,3 +155,11 @@ When filing a bug or startup issue manually, include the following details:
 - Relevant redacted diagnostic logs.
 
 If you installed from a self-contained release archive, keep the archive's complete directory structure intact so Atomic can locate its bundled assets and native module. For dependency versions and official release downloads, see [Installation](/getting-started/installation#package-managers).
+
+## Next steps
+
+Explore related configuration and diagnostic references:
+
+- [Environment variables](/environment-variables#diagnostics-and-performance): complete list of diagnostic and performance environment variables.
+- [Settings](/settings#debug-mode): configure persistent debug settings in `settings.json`.
+- [Configure your terminal](/terminal-setup): resolve terminal input, clipboard, and rendering issues.
