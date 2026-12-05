@@ -658,103 +658,11 @@ mod tests {
 		.unwrap();
 		assert_eq!(fs::read(&large_out).unwrap(), large_target_bytes);
 
-		// Large sparse base and target (10 GiB apparent, 8 KiB allocated) on non-reflink FS:
-		// content create skips sparse holes in < 2s, emits byte-identical output to a dense zero-filled
-		// file, and apply preserves holes without materializing 10 GiB on disk.
+		// Large sparse base and target (10 GiB apparent, 8 KiB allocated) on Linux:
+		// content create skips sparse holes in < 2s and apply preserves holes without materializing 10 GiB.
 		#[cfg(target_os = "linux")]
 		{
 			use std::io::{Seek, SeekFrom};
-			// 1. Byte-identical comparison: sparse 2 MiB file vs dense zero-filled 2 MiB file.
-			let eq_size = 2u64 * 1024 * 1024 + 333;
-			let sparse_base = dir.join("eq_sparse_base.img");
-			let sparse_target = dir.join("eq_sparse_target.img");
-			let dense_base = dir.join("eq_dense_base.img");
-			let dense_target = dir.join("eq_dense_target.img");
-			{
-				let mut f = fs::File::create(&sparse_base).unwrap();
-				f.set_len(eq_size).unwrap();
-				f.seek(SeekFrom::Start(4096 * 10)).unwrap();
-				f.write_all(&[0x11u8; 4096]).unwrap();
-				f.seek(SeekFrom::Start(1024 * 1024)).unwrap();
-				f.write_all(&[0x22u8; 8192]).unwrap();
-			}
-			{
-				let mut f = fs::File::create(&sparse_target).unwrap();
-				f.set_len(eq_size).unwrap();
-				f.seek(SeekFrom::Start(4096 * 10)).unwrap();
-				f.write_all(&[0x11u8; 4096]).unwrap();
-				f.seek(SeekFrom::Start(4096 * 50)).unwrap();
-				f.write_all(&[0x33u8; 4096]).unwrap();
-				f.seek(SeekFrom::Start(eq_size - 100)).unwrap();
-				f.write_all(&[0x44u8; 100]).unwrap();
-			}
-			// Dense copies materialize every zero byte explicitly (no sparse holes).
-			fs::write(&dense_base, fs::read(&sparse_base).unwrap()).unwrap();
-			fs::write(&dense_target, fs::read(&sparse_target).unwrap()).unwrap();
-
-			let bdiff_sparse_base = dir.join("eq_sparse_with_base.bdiff");
-			let bdiff_dense_base = dir.join("eq_dense_with_base.bdiff");
-			create_diff(&CreateOptions {
-				bdiff_output: &bdiff_sparse_base,
-				target_file: &sparse_target,
-				base_file: Some(&sparse_base),
-				engine: EngineRequest::Content,
-				base_block_hashes: None,
-				base_size: None,
-				verify: true,
-			})
-			.unwrap();
-			create_diff(&CreateOptions {
-				bdiff_output: &bdiff_dense_base,
-				target_file: &dense_target,
-				base_file: Some(&dense_base),
-				engine: EngineRequest::Content,
-				base_block_hashes: None,
-				base_size: None,
-				verify: true,
-			})
-			.unwrap();
-			assert_eq!(fs::read(&bdiff_sparse_base).unwrap(), fs::read(&bdiff_dense_base).unwrap());
-
-			let bdiff_sparse_zero = dir.join("eq_sparse_zero.bdiff");
-			let bdiff_dense_zero = dir.join("eq_dense_zero.bdiff");
-			create_diff(&CreateOptions {
-				bdiff_output: &bdiff_sparse_zero,
-				target_file: &sparse_target,
-				base_file: None,
-				engine: EngineRequest::Content,
-				base_block_hashes: None,
-				base_size: None,
-				verify: true,
-			})
-			.unwrap();
-			create_diff(&CreateOptions {
-				bdiff_output: &bdiff_dense_zero,
-				target_file: &dense_target,
-				base_file: None,
-				engine: EngineRequest::Content,
-				base_block_hashes: None,
-				base_size: None,
-				verify: true,
-			})
-			.unwrap();
-			assert_eq!(fs::read(&bdiff_sparse_zero).unwrap(), fs::read(&bdiff_dense_zero).unwrap());
-
-			let dense_hashes = compute_block_hashes(&dense_base).unwrap();
-			let bdiff_sparse_hash = dir.join("eq_sparse_hash.bdiff");
-			create_diff(&CreateOptions {
-				bdiff_output: &bdiff_sparse_hash,
-				target_file: &sparse_target,
-				base_file: None,
-				engine: EngineRequest::Content,
-				base_block_hashes: Some(&dense_hashes.block_hashes),
-				base_size: Some(dense_hashes.file_size),
-				verify: true,
-			})
-			.unwrap();
-			assert_eq!(fs::read(&bdiff_sparse_hash).unwrap(), fs::read(&bdiff_dense_base).unwrap());
-
-			// 2. 10 GiB sparse create + apply timing and hole-preservation check.
 			let sp_base = dir.join("sparse_base.img");
 			let sp_target = dir.join("sparse_target.img");
 			let sp_bdiff = dir.join("sparse.bdiff");
@@ -961,6 +869,302 @@ mod tests {
 		assert!(text.contains(">0: offset=0x0 length=0x2000"));
 		let max_text = format_view(&view, Some(u64::MAX));
 		assert!(max_text.contains("No range contains offset"));
+
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn sparse_vs_dense_byte_equality_and_immediate_write_create() {
+		use std::io::{Seek, SeekFrom};
+
+		// 1. Policy checks: macOS and non-allowlisted Linux FSes never use SEEK_DATA.
+		assert!(!platform::content::sparse_query_allowed(TargetOs::MacOs, None));
+		assert!(!platform::content::sparse_query_allowed(TargetOs::Other, None));
+		assert!(platform::content::sparse_query_allowed(TargetOs::Windows, None));
+		assert!(platform::content::sparse_query_allowed(
+			TargetOs::Linux,
+			Some(platform::content::LINUX_EXT4_SUPER_MAGIC)
+		));
+		assert!(platform::content::sparse_query_allowed(
+			TargetOs::Linux,
+			Some(platform::content::LINUX_XFS_SUPER_MAGIC)
+		));
+		assert!(platform::content::sparse_query_allowed(
+			TargetOs::Linux,
+			Some(platform::content::LINUX_BTRFS_SUPER_MAGIC)
+		));
+		assert!(platform::content::sparse_query_allowed(
+			TargetOs::Linux,
+			Some(platform::content::LINUX_TMPFS_MAGIC)
+		));
+		// ZFS (0x2FC12FC1), overlayfs (0x794C7630), FUSE (0x65735546), NFS (0x6969), unknown -> refused.
+		for forbidden in [0x2FC1_2FC1_i64, 0x794C_7630_i64, 0x6573_5546_i64, 0x6969_i64, 0] {
+			assert!(!platform::content::sparse_query_allowed(TargetOs::Linux, Some(forbidden)));
+		}
+		assert!(!platform::content::sparse_query_allowed(TargetOs::Linux, None));
+
+		let dir = temp_test_dir("sparse-cross-platform");
+
+		#[cfg(windows)]
+		let mark_sparse = |file: &fs::File| {
+			use std::os::windows::io::AsRawHandle;
+			use windows_sys::Win32::Foundation::HANDLE;
+			use windows_sys::Win32::System::IO::DeviceIoControl;
+			use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+			let mut bytes = 0u32;
+			let _ = unsafe {
+				DeviceIoControl(
+					file.as_raw_handle() as HANDLE,
+					FSCTL_SET_SPARSE,
+					std::ptr::null(),
+					0,
+					std::ptr::null_mut(),
+					0,
+					&mut bytes,
+					std::ptr::null_mut(),
+				)
+			};
+		};
+		#[cfg(not(windows))]
+		let mark_sparse = |_file: &fs::File| {};
+
+		// 2. Sparse vs dense byte-identical `.bdiff` across base, zero-base, and block-hashes.
+		let eq_size = 2u64 * 1024 * 1024 + 333;
+		let sparse_base = dir.join("eq_sparse_base.img");
+		let sparse_target = dir.join("eq_sparse_target.img");
+		let dense_base = dir.join("eq_dense_base.img");
+		let dense_target = dir.join("eq_dense_target.img");
+		{
+			let mut f = fs::File::create(&sparse_base).unwrap();
+			mark_sparse(&f);
+			f.set_len(eq_size).unwrap();
+			f.seek(SeekFrom::Start(4096 * 10)).unwrap();
+			f.write_all(&[0x11u8; 4096]).unwrap();
+			f.seek(SeekFrom::Start(1024 * 1024)).unwrap();
+			f.write_all(&[0x22u8; 8192]).unwrap();
+		}
+		{
+			let mut f = fs::File::create(&sparse_target).unwrap();
+			mark_sparse(&f);
+			f.set_len(eq_size).unwrap();
+			f.seek(SeekFrom::Start(4096 * 10)).unwrap();
+			f.write_all(&[0x11u8; 4096]).unwrap();
+			f.seek(SeekFrom::Start(4096 * 50)).unwrap();
+			f.write_all(&[0x33u8; 4096]).unwrap();
+			f.seek(SeekFrom::Start(eq_size - 100)).unwrap();
+			f.write_all(&[0x44u8; 100]).unwrap();
+		}
+		let expected_target_bytes = fs::read(&sparse_target).unwrap();
+		fs::write(&dense_base, fs::read(&sparse_base).unwrap()).unwrap();
+		fs::write(&dense_target, &expected_target_bytes).unwrap();
+
+		#[cfg(target_os = "linux")]
+		{
+			// On allowlisted Linux filesystems (ext4/xfs/btrfs/tmpfs), query_next_data_run skips
+			// leading sparse holes after fdatasync/fsync and immediately sees fresh writes.
+			let ro = fs::File::open(&sparse_target).unwrap();
+			if let Some((start, end)) =
+				platform::content::query_next_data_run_for_test(&ro, 0, eq_size)
+			{
+				assert!(
+					start <= 4096 * 10 && end >= 4096 * 11,
+					"Linux SEEK_DATA run ({start}..{end}) must cover written bytes at 40 KiB"
+				);
+			}
+		}
+
+		#[cfg(target_os = "macos")]
+		{
+			// macOS MUST disable SEEK_DATA completely (GNU coreutils bug #61386).
+			let ro = fs::File::open(&sparse_target).unwrap();
+			assert_eq!(platform::content::query_next_data_run_for_test(&ro, 0, eq_size), None);
+		}
+
+		#[cfg(windows)]
+		{
+			// On NTFS, FSCTL_QUERY_ALLOCATED_RANGES skips leading sparse holes and finds written data.
+			let win_sparse = dir.join("win_alloc_range_probe.img");
+			let win_size = 4u64 * 1024 * 1024;
+			let mut wf = fs::File::create(&win_sparse).unwrap();
+			mark_sparse(&wf);
+			wf.set_len(win_size).unwrap();
+			wf.seek(SeekFrom::Start(2 * 1024 * 1024)).unwrap();
+			wf.write_all(&[0x77u8; 4096]).unwrap();
+			drop(wf);
+
+			let ro = fs::File::open(&win_sparse).unwrap();
+			let run = platform::content::query_next_data_run_for_test(&ro, 0, win_size);
+			assert!(run.is_some(), "FSCTL_QUERY_ALLOCATED_RANGES should report allocated range");
+			let (start, end) = run.unwrap();
+			assert!(
+				start <= 2 * 1024 * 1024 && end >= 2 * 1024 * 1024 + 4096,
+				"allocated range ({start}..{end}) must cover written bytes at 2 MiB"
+			);
+			drop(ro);
+
+			// Immediately write into the earlier hole WITHOUT sync_all() and confirm it is never skipped.
+			let mut rw = fs::OpenOptions::new().read(true).write(true).open(&win_sparse).unwrap();
+			rw.seek(SeekFrom::Start(4096 * 3)).unwrap();
+			rw.write_all(&[0x88u8; 4096]).unwrap();
+			drop(rw);
+			let ro2 = fs::File::open(&win_sparse).unwrap();
+			let (s2, e2) = platform::content::query_next_data_run_for_test(&ro2, 0, win_size).unwrap();
+			assert!(
+				s2 <= 4096 * 3 && e2 >= 4096 * 4,
+				"fresh write at 12 KiB must appear in allocated range, got {s2}..{e2}"
+			);
+		}
+
+		let bdiff_sparse_base = dir.join("eq_sparse_with_base.bdiff");
+		let bdiff_dense_base = dir.join("eq_dense_with_base.bdiff");
+		create_diff(&CreateOptions {
+			bdiff_output: &bdiff_sparse_base,
+			target_file: &sparse_target,
+			base_file: Some(&sparse_base),
+			engine: EngineRequest::Content,
+			base_block_hashes: None,
+			base_size: None,
+			verify: true,
+		})
+		.unwrap();
+		create_diff(&CreateOptions {
+			bdiff_output: &bdiff_dense_base,
+			target_file: &dense_target,
+			base_file: Some(&dense_base),
+			engine: EngineRequest::Content,
+			base_block_hashes: None,
+			base_size: None,
+			verify: true,
+		})
+		.unwrap();
+		assert_eq!(fs::read(&bdiff_sparse_base).unwrap(), fs::read(&bdiff_dense_base).unwrap());
+
+		let bdiff_sparse_zero = dir.join("eq_sparse_zero.bdiff");
+		let bdiff_dense_zero = dir.join("eq_dense_zero.bdiff");
+		create_diff(&CreateOptions {
+			bdiff_output: &bdiff_sparse_zero,
+			target_file: &sparse_target,
+			base_file: None,
+			engine: EngineRequest::Content,
+			base_block_hashes: None,
+			base_size: None,
+			verify: true,
+		})
+		.unwrap();
+		create_diff(&CreateOptions {
+			bdiff_output: &bdiff_dense_zero,
+			target_file: &dense_target,
+			base_file: None,
+			engine: EngineRequest::Content,
+			base_block_hashes: None,
+			base_size: None,
+			verify: true,
+		})
+		.unwrap();
+		assert_eq!(fs::read(&bdiff_sparse_zero).unwrap(), fs::read(&bdiff_dense_zero).unwrap());
+
+		let dense_hashes = compute_block_hashes(&dense_base).unwrap();
+		let bdiff_sparse_hash = dir.join("eq_sparse_hash.bdiff");
+		create_diff(&CreateOptions {
+			bdiff_output: &bdiff_sparse_hash,
+			target_file: &sparse_target,
+			base_file: None,
+			engine: EngineRequest::Content,
+			base_block_hashes: Some(&dense_hashes.block_hashes),
+			base_size: Some(dense_hashes.file_size),
+			verify: true,
+		})
+		.unwrap();
+		assert_eq!(fs::read(&bdiff_sparse_hash).unwrap(), fs::read(&bdiff_dense_base).unwrap());
+
+		let applied_eq = dir.join("eq_applied.img");
+		apply_diff(&ApplyOptions {
+			bdiff_input: &bdiff_sparse_base,
+			target_file: &applied_eq,
+			base_file: Some(&sparse_base),
+			expected_base_sha256: None,
+			allow_no_base: false,
+			verify: true,
+		})
+		.unwrap();
+		assert_eq!(fs::read(&applied_eq).unwrap(), expected_target_bytes);
+
+		// 3. Write-then-immediately-create (NO sync_all() by writer):
+		// freshly written data in a new sparse file AND freshly overwritten data inside a previous
+		// hole must NEVER be skipped or zeroed on Linux, macOS, or Windows.
+		let imm_size = 1024u64 * 1024;
+		let imm_base = dir.join("imm_base.img");
+		let imm_target = dir.join("imm_target.img");
+		let imm_bdiff1 = dir.join("imm1.bdiff");
+		let imm_bdiff2 = dir.join("imm2.bdiff");
+		let imm_out1 = dir.join("imm_out1.img");
+		let imm_out2 = dir.join("imm_out2.img");
+		{
+			let mut fb = fs::File::create(&imm_base).unwrap();
+			mark_sparse(&fb);
+			fb.set_len(imm_size).unwrap();
+			fb.seek(SeekFrom::Start(4096 * 2)).unwrap();
+			fb.write_all(&[0xA1u8; 4096]).unwrap();
+		}
+		{
+			let mut ft = fs::File::create(&imm_target).unwrap();
+			mark_sparse(&ft);
+			ft.set_len(imm_size).unwrap();
+			ft.seek(SeekFrom::Start(4096 * 2)).unwrap();
+			ft.write_all(&[0xA1u8; 4096]).unwrap();
+			ft.seek(SeekFrom::Start(512 * 1024)).unwrap();
+			ft.write_all(&[0xB2u8; 8192]).unwrap();
+			// Intentionally NO sync_all() before create_diff!
+		}
+		create_diff(&CreateOptions {
+			bdiff_output: &imm_bdiff1,
+			target_file: &imm_target,
+			base_file: Some(&imm_base),
+			engine: EngineRequest::Auto,
+			base_block_hashes: None,
+			base_size: None,
+			verify: true,
+		})
+		.unwrap();
+		apply_diff(&ApplyOptions {
+			bdiff_input: &imm_bdiff1,
+			target_file: &imm_out1,
+			base_file: Some(&imm_base),
+			expected_base_sha256: None,
+			allow_no_base: false,
+			verify: true,
+		})
+		.unwrap();
+		assert_eq!(fs::read(&imm_out1).unwrap(), fs::read(&imm_target).unwrap());
+
+		// Now write freshly into the middle of the sparse hole WITHOUT sync_all(), and immediately create_diff!
+		{
+			let mut ft = fs::OpenOptions::new().read(true).write(true).open(&imm_target).unwrap();
+			ft.seek(SeekFrom::Start(256 * 1024)).unwrap();
+			ft.write_all(&[0xC3u8; 4096]).unwrap();
+		}
+		create_diff(&CreateOptions {
+			bdiff_output: &imm_bdiff2,
+			target_file: &imm_target,
+			base_file: None,
+			engine: EngineRequest::Auto,
+			base_block_hashes: None,
+			base_size: None,
+			verify: true,
+		})
+		.unwrap();
+		apply_diff(&ApplyOptions {
+			bdiff_input: &imm_bdiff2,
+			target_file: &imm_out2,
+			base_file: None,
+			expected_base_sha256: None,
+			allow_no_base: false,
+			verify: true,
+		})
+		.unwrap();
+		let expected_imm2 = fs::read(&imm_target).unwrap();
+		assert_eq!(fs::read(&imm_out2).unwrap(), expected_imm2);
+		assert_eq!(&expected_imm2[256 * 1024..256 * 1024 + 4096], &[0xC3u8; 4096]);
 
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -1245,6 +1449,86 @@ mod tests {
 		}
 		let _ = fs::remove_dir_all(&other_dir);
 		let _ = fs::remove_dir_all(&xfs_dir);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn xfs_readonly_probe_reports_not_writable_reason() {
+		let Ok(xfs_root) = std::env::var("ATOMIC_BLOCKDIFF_XFS_DIR") else {
+			return;
+		};
+		if unsafe { libc::geteuid() } == 0 {
+			return;
+		}
+		use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+		let base_dir =
+			PathBuf::from(xfs_root).join(format!("blockdiff-xfs-ro-reason-{}", std::process::id()));
+		let ro_dir = base_dir.join("ro_dir");
+		fs::create_dir_all(&ro_dir).unwrap();
+		let target = ro_dir.join("target.bin");
+		fs::write(&target, vec![0x5Au8; 8192]).unwrap();
+		fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+		let other_dev_base = if fs::metadata(std::env::temp_dir()).ok().map(|m| m.dev())
+			== fs::metadata(&ro_dir).ok().map(|m| m.dev())
+		{
+			PathBuf::from("/tmp")
+		} else {
+			std::env::temp_dir()
+		};
+		let other_dev_dir =
+			other_dev_base.join(format!("atomic-blockdiff-xfs-ro-other-{}", std::process::id()));
+		fs::create_dir_all(&other_dev_dir).unwrap();
+		let out_bdiff = other_dev_dir.join("out.bdiff");
+
+		let cap = platform::linux::probe_cold_for_test(&ro_dir).unwrap();
+		let meta_res = platform::linux::create_diff_metadata_cold_for_test(
+			&out_bdiff, &target, None, false, false,
+		);
+		// Also verify public `create_diff(EngineRequest::Auto)` succeeds regardless of cache state.
+		let auto_res = create_diff(&CreateOptions {
+			bdiff_output: &out_bdiff,
+			target_file: &target,
+			base_file: None,
+			engine: EngineRequest::Auto,
+			base_block_hashes: None,
+			base_size: None,
+			verify: false,
+		})
+		.unwrap();
+
+		let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755));
+		let other_dev = fs::metadata(&other_dev_dir).unwrap().dev();
+		let ro_dev = fs::metadata(&ro_dir).unwrap().dev();
+		let _ = fs::remove_dir_all(&base_dir);
+		let _ = fs::remove_dir_all(&other_dev_dir);
+
+		assert_eq!(cap.recommended_engine, CaptureEngine::Content);
+		let probe_reason = cap.reason.as_deref().unwrap_or("");
+		assert!(
+			probe_reason.contains("could not run the reflink probe in")
+				&& probe_reason.contains("(not writable)"),
+			"unexpected probe reason: {probe_reason:?}"
+		);
+		assert!(
+			!probe_reason.contains("does not support safe FIEMAP"),
+			"must not misreport FIEMAP failure: {probe_reason:?}"
+		);
+
+		assert_eq!(auto_res.target_size, 8192);
+		if other_dev != ro_dev {
+			let meta_err = meta_res.unwrap_err();
+			assert!(
+				meta_err.to_string().contains("could not run the reflink probe in")
+					&& meta_err.to_string().contains("(not writable)"),
+				"unexpected metadata-only error: {meta_err}"
+			);
+			assert!(
+				!meta_err.to_string().contains("does not support safe FIEMAP"),
+				"must not misreport FIEMAP failure: {meta_err}"
+			);
+		}
 	}
 
 	/// Independent byte-level model of `apply` + differential check across 400 randomized

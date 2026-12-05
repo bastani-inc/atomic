@@ -8,6 +8,8 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	readlinkSync,
+	realpathSync,
 	rmSync,
 	statSync,
 	writeFileSync,
@@ -345,83 +347,200 @@ describe("blockdiff native bindings", () => {
 
 	test("survives abrupt process termination during create and apply without partial outputs or leaked temps", async () => {
 		const dir = makeTempDir("atomic-blockdiff-crash-");
+		const realDir = realpathSync(dir);
 		const base = join(dir, "base.img");
 		const target = join(dir, "target.img");
 		const completeBdiff = join(dir, "complete.bdiff");
 
-		// 32 MiB files so a child process spends noticeable time inside create/apply.
-		const size = 32 * 1024 * 1024;
+		// Large payload + verify:true keeps the native Rust worker inside write + fsync + SHA-256
+		// verification long enough to reliably observe its temp file/fd and kill mid-operation.
+		const size = (process.platform === "linux" ? 128 : 64) * 1024 * 1024;
 		const baseBuf = Buffer.alloc(size, 0x21);
 		const targetBuf = Buffer.alloc(size, 0x73);
 		writeFileSync(base, baseBuf);
 		writeFileSync(target, targetBuf);
 		await blockdiffCreate({ bdiffOutput: completeBdiff, targetFile: target, baseFile: base, engine: "content" });
-		const completeBdiffBytes = readFileSync(completeBdiff);
 		const bindingPath = createRequire(import.meta.url).resolve("@bastani/atomic-natives");
 
-		const killMidOp = (script: string, delayMs: number): Promise<void> =>
+		const tempInFlight = (pid: number, tag: "create" | "apply"): boolean => {
+			const namedPrefix = `.blockdiff-${tag}-${pid}-`;
+			try {
+				if (readdirSync(dir).some((entry) => entry.startsWith(namedPrefix) && entry.endsWith(".tmp"))) {
+					return true;
+				}
+			} catch {
+				// directory entry race while polling
+			}
+			if (process.platform === "linux") {
+				try {
+					for (const fd of readdirSync(`/proc/${pid}/fd`)) {
+						try {
+							const link = readlinkSync(`/proc/${pid}/fd/${fd}`);
+							if (
+								(link.startsWith(`${realDir}/`) || link.startsWith(`${dir}/`)) &&
+								(link.includes("(deleted)") || link.includes(namedPrefix))
+							) {
+								return true;
+							}
+						} catch {
+							// fd closed between readdir and readlink
+						}
+					}
+				} catch {
+					// process exited
+				}
+			}
+			return false;
+		};
+
+		const killMidWrite = (
+			tag: "create" | "apply",
+			script: string,
+		): Promise<{
+			sawStarted: boolean;
+			sawTempInFlight: boolean;
+			sawDone: boolean;
+			killedBySignal: boolean;
+			exitCode: number | null;
+		}> =>
 			new Promise((resolvePromise, rejectPromise) => {
-				const child = spawn(process.execPath, ["-e", script], { stdio: "ignore", windowsHide: true });
-				const timer = setTimeout(() => {
-					child.kill("SIGKILL");
-				}, delayMs);
+				const child = spawn(process.execPath, ["-e", script], {
+					stdio: ["ignore", "pipe", "pipe"],
+					windowsHide: true,
+				});
+				let stdout = "";
+				let sawStarted = false;
+				let sawTempInFlight = false;
+				let sawDone = false;
+				let killSent = false;
+				let pollTimer: NodeJS.Timeout | undefined;
+				const hardDeadline = setTimeout(() => {
+					if (pollTimer) clearInterval(pollTimer);
+					try {
+						child.kill("SIGKILL");
+					} catch {}
+				}, 15_000);
+
+				const startPolling = () => {
+					if (pollTimer || child.pid === undefined) return;
+					const pid = child.pid;
+					pollTimer = setInterval(() => {
+						if (killSent) return;
+						if (tempInFlight(pid, tag)) {
+							sawTempInFlight = true;
+							killSent = true;
+							if (pollTimer) clearInterval(pollTimer);
+							try {
+								child.kill("SIGKILL");
+							} catch {}
+						}
+					}, 1);
+				};
+
+				child.stdout.on("data", (chunk: Buffer) => {
+					stdout += chunk.toString("utf8");
+					if (!sawStarted && stdout.includes("STARTED\n")) {
+						sawStarted = true;
+						startPolling();
+					}
+					if (stdout.includes("DONE\n")) {
+						sawDone = true;
+					}
+				});
 				child.once("error", (err) => {
-					clearTimeout(timer);
+					if (pollTimer) clearInterval(pollTimer);
+					clearTimeout(hardDeadline);
 					rejectPromise(err);
 				});
-				child.once("exit", () => {
-					clearTimeout(timer);
-					resolvePromise();
+				child.once("exit", (code, signal) => {
+					if (pollTimer) clearInterval(pollTimer);
+					clearTimeout(hardDeadline);
+					const killedBySignal = signal === "SIGKILL" || (process.platform === "win32" && killSent && !sawDone);
+					resolvePromise({ sawStarted, sawTempInFlight, sawDone, killedBySignal, exitCode: code });
 				});
 			});
 
-		const sentinel = Buffer.from("previous-good-sentinel-content");
+		const runUntilCaughtMidWrite = async (
+			label: string,
+			tag: "create" | "apply",
+			outPath: string,
+			sentinel: Buffer | null,
+			script: string,
+		): Promise<void> => {
+			let caught = false;
+			for (let attempt = 0; attempt < 8; attempt++) {
+				if (sentinel !== null) {
+					writeFileSync(outPath, sentinel);
+				} else {
+					rmSync(outPath, { force: true });
+				}
+				const res = await killMidWrite(tag, script);
+				assert.equal(res.sawStarted, true, `${label}: child must start native operation before kill`);
+				if (res.sawTempInFlight && !res.sawDone && res.killedBySignal) {
+					if (sentinel === null && !existsSync(outPath)) {
+						caught = true;
+						break;
+					}
+					if (sentinel !== null && existsSync(outPath) && readFileSync(outPath).equals(sentinel)) {
+						caught = true;
+						break;
+					}
+				}
+			}
+			assert.equal(
+				caught,
+				true,
+				`${label}: must observe in-flight temp output and land SIGKILL mid-write before publish`,
+			);
+			if (sentinel === null) {
+				assert.equal(existsSync(outPath), false, `${label}: killed mid-write must leave new destination absent`);
+			} else {
+				assert.ok(
+					readFileSync(outPath).equals(sentinel),
+					`${label}: killed mid-write must leave existing sentinel untouched`,
+				);
+			}
+		};
 
-		// 1. Crash during create (new destination and existing destination)
+		const sentinel = Buffer.from("previous-good-sentinel-content");
+		const makeCreateScript = (outPath: string) =>
+			`const n = require(${JSON.stringify(bindingPath)}); const p = n.blockdiffCreate({ bdiffOutput: ${JSON.stringify(outPath)}, targetFile: ${JSON.stringify(target)}, baseFile: ${JSON.stringify(base)}, engine: "content", verify: true }); process.stdout.write("STARTED\\n"); p.then(() => process.stdout.write("DONE\\n"), () => process.exit(2));`;
+		const makeApplyScript = (outPath: string) =>
+			`const n = require(${JSON.stringify(bindingPath)}); const p = n.blockdiffApply({ bdiffInput: ${JSON.stringify(completeBdiff)}, targetFile: ${JSON.stringify(outPath)}, baseFile: ${JSON.stringify(base)}, verify: true }); process.stdout.write("STARTED\\n"); p.then(() => process.stdout.write("DONE\\n"), () => process.exit(2));`;
+
+		// 1. Crash mid-write during create (new destination and existing destination)
 		const createNewOut = join(dir, "crash-create-new.bdiff");
 		const createExistingOut = join(dir, "crash-create-existing.bdiff");
-		writeFileSync(createExistingOut, sentinel);
-		for (const [outPath, delayMs] of [
-			[createNewOut, 15],
-			[createExistingOut, 15],
-		] as const) {
-			await killMidOp(
-				`const n = require(${JSON.stringify(bindingPath)}); n.blockdiffCreate({ bdiffOutput: ${JSON.stringify(outPath)}, targetFile: ${JSON.stringify(target)}, baseFile: ${JSON.stringify(base)}, engine: "content" }).catch(() => {});`,
-				delayMs,
-			);
-		}
-		if (existsSync(createNewOut)) {
-			assert.deepEqual(readFileSync(createNewOut), completeBdiffBytes, "create must never leave a partial new file");
-		}
-		const existingCreateBytes = readFileSync(createExistingOut);
-		assert.ok(
-			existingCreateBytes.equals(sentinel) || existingCreateBytes.equals(completeBdiffBytes),
-			"create must either preserve sentinel or atomically publish the complete bdiff",
+		await runUntilCaughtMidWrite("create-new", "create", createNewOut, null, makeCreateScript(createNewOut));
+		await runUntilCaughtMidWrite(
+			"create-existing",
+			"create",
+			createExistingOut,
+			sentinel,
+			makeCreateScript(createExistingOut),
 		);
 
-		// 2. Crash during apply (new destination and existing destination)
+		// 2. Crash mid-write during apply (new destination and existing destination)
 		const applyNewOut = join(dir, "crash-apply-new.img");
 		const applyExistingOut = join(dir, "crash-apply-existing.img");
-		writeFileSync(applyExistingOut, sentinel);
-		for (const [outPath, delayMs] of [
-			[applyNewOut, 15],
-			[applyExistingOut, 15],
-		] as const) {
-			await killMidOp(
-				`const n = require(${JSON.stringify(bindingPath)}); n.blockdiffApply({ bdiffInput: ${JSON.stringify(completeBdiff)}, targetFile: ${JSON.stringify(outPath)}, baseFile: ${JSON.stringify(base)} }).catch(() => {});`,
-				delayMs,
-			);
-		}
-		if (existsSync(applyNewOut)) {
-			assert.deepEqual(readFileSync(applyNewOut), targetBuf, "apply must never leave a partial new file");
-		}
-		const existingApplyBytes = readFileSync(applyExistingOut);
-		assert.ok(
-			existingApplyBytes.equals(sentinel) || existingApplyBytes.equals(targetBuf),
-			"apply must either preserve sentinel or atomically publish the complete target",
+		await runUntilCaughtMidWrite("apply-new", "apply", applyNewOut, null, makeApplyScript(applyNewOut));
+		await runUntilCaughtMidWrite(
+			"apply-existing",
+			"apply",
+			applyExistingOut,
+			sentinel,
+			makeApplyScript(applyExistingOut),
 		);
 
-		// 3. A subsequent operation reaps any temp files left behind by terminated processes.
+		// 3. On non-Linux (named temp files), terminated children left real `.tmp` files behind;
+		// a subsequent operation must reap every orphan temp file cleanly.
+		if (process.platform !== "linux") {
+			const beforeReap = readdirSync(dir).filter((f) => f.startsWith(".blockdiff-") && f.endsWith(".tmp"));
+			assert.ok(beforeReap.length > 0, "expected killed non-Linux children to leave orphan .tmp files before reap");
+		} else {
+			// Also plant a dead-PID sibling temp file to exercise the fallback reaper on Linux O_TMPFILE hosts.
+			writeFileSync(join(dir, ".blockdiff-apply-99999999-0-deadbeef.tmp"), "stale-orphan");
+		}
 		const tinyBase = join(dir, "tiny-base.bin");
 		const tinyTarget = join(dir, "tiny-target.bin");
 		const tinyBdiff = join(dir, "tiny.bdiff");

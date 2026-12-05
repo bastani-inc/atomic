@@ -493,32 +493,48 @@ fn probe_dir_uncached(dir: &Path, fs_magic: i64) -> Option<ProbeFacts> {
 	Some(ProbeFacts { block_map, clone_ok, shared_verified, rewrite_verified })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CowProbeOutcome {
+	Measured(ProbeFacts),
+	NotWritable,
+}
+
+type ProbeCache = Mutex<HashMap<(u64, i64), ProbeFacts>>;
+
+fn global_probe_cache() -> &'static ProbeCache {
+	static CACHE: OnceLock<ProbeCache> = OnceLock::new();
+	CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Self-proving CoW divergence probe cached per `(st_dev, fs_magic)`: clones a 2-block (8 KiB)
 /// file, verifies 0 diff ranges, overwrites block 1, syncs, re-reads both FIEMAPs, and requires
 /// `diff_ranges` to return exactly `[4096, 8192)`.
 ///
 /// Only runs on allowlisted CoW filesystems (`xfs`, `btrfs`). If `dir` is not writable (for
-/// example mode `0555`), returns unverified `ProbeFacts::default()` without poisoning the device
-/// cache so callers fall back cleanly to the content engine.
-fn probe_device_cow_divergence(dir: &Path, dev: u64, fs_magic: i64) -> ProbeFacts {
+/// example mode `0555`), returns `CowProbeOutcome::NotWritable` without poisoning the device
+/// cache so callers fall back cleanly to the content engine with an accurate reason.
+fn probe_device_cow_divergence(
+	dir: &Path,
+	dev: u64,
+	fs_magic: i64,
+	cache: &ProbeCache,
+) -> CowProbeOutcome {
 	if !is_safe_cow_fs(fs_magic) {
-		return ProbeFacts::default();
+		return CowProbeOutcome::Measured(ProbeFacts::default());
 	}
-	static CACHE: OnceLock<Mutex<HashMap<(u64, i64), ProbeFacts>>> = OnceLock::new();
-	let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
 	if let Ok(guard) = cache.lock()
 		&& let Some(&known) = guard.get(&(dev, fs_magic))
 	{
-		return known;
+		return CowProbeOutcome::Measured(known);
 	}
 
 	let Some(facts) = probe_dir_uncached(dir, fs_magic) else {
-		return ProbeFacts::default();
+		return CowProbeOutcome::NotWritable;
 	};
 	if let Ok(mut guard) = cache.lock() {
 		guard.insert((dev, fs_magic), facts);
 	}
-	facts
+	CowProbeOutcome::Measured(facts)
 }
 
 #[cfg(test)]
@@ -526,15 +542,24 @@ pub(crate) fn probe_dir_uncached_for_test(dir: &Path) -> Option<ProbeFacts> {
 	probe_dir_uncached(dir, XFS_SUPER_MAGIC)
 }
 
-/// Probes FIEMAP, FICLONE, and CoW block-divergence semantics on `dir`.
-pub fn probe(dir: &Path) -> Result<CapabilityReport, BlockdiffError> {
+fn probe_with_cache(dir: &Path, cache: &ProbeCache) -> Result<CapabilityReport, BlockdiffError> {
 	let info = statfs_path(dir)?;
 	let dir_dev = std::fs::metadata(dir)
 		.map_err(|e| BlockdiffError::io(format!("Failed to stat '{}'", dir.display()), e))?
 		.dev();
-	let facts = probe_device_cow_divergence(dir, dir_dev, info.magic);
-	let (recommended_engine, reason) =
+	let outcome = probe_device_cow_divergence(dir, dir_dev, info.magic, cache);
+	let (facts, probe_not_writable) = match outcome {
+		CowProbeOutcome::Measured(f) => (f, false),
+		CowProbeOutcome::NotWritable => (ProbeFacts::default(), true),
+	};
+	let (recommended_engine, mut reason) =
 		select_engine(TargetOs::Linux, info.fs_type, &facts, EngineRequest::Auto)?;
+	if probe_not_writable {
+		reason = Some(format!(
+			"could not run the reflink probe in '{}' (not writable); using content diffing",
+			dir.display()
+		));
+	}
 
 	Ok(CapabilityReport {
 		platform: "linux".to_string(),
@@ -549,6 +574,16 @@ pub fn probe(dir: &Path) -> Result<CapabilityReport, BlockdiffError> {
 	})
 }
 
+/// Probes FIEMAP, FICLONE, and CoW block-divergence semantics on `dir`.
+pub fn probe(dir: &Path) -> Result<CapabilityReport, BlockdiffError> {
+	probe_with_cache(dir, global_probe_cache())
+}
+
+#[cfg(test)]
+pub(crate) fn probe_cold_for_test(dir: &Path) -> Result<CapabilityReport, BlockdiffError> {
+	probe_with_cache(dir, &Mutex::new(HashMap::new()))
+}
+
 /// Hole-aware sparse copy on Linux using `lseek(SEEK_DATA / SEEK_HOLE)` so a large sparse base
 /// copies only its allocated data extents on non-reflink filesystems (ext4, tmpfs, XFS reflink=0)
 /// instead of materializing gigabytes of zeros.
@@ -561,6 +596,9 @@ fn copy_base_sparse_linux(
 ) -> Result<(), BlockdiffError> {
 	if copy_len == 0 {
 		return Ok(());
+	}
+	if !crate::platform::content::prepare_linux_seek_data(src) {
+		return copy_range(src, src_path, Some(0), dst, dst_path, Some(0), copy_len);
 	}
 	let src_fd = src.as_raw_fd();
 	let limit = i64::try_from(copy_len)
@@ -610,6 +648,42 @@ pub fn create_diff_metadata(
 	require_shared_with_base: bool,
 	verify: bool,
 ) -> Result<CreateResult, BlockdiffError> {
+	create_diff_metadata_with_cache(
+		bdiff_output,
+		target_path,
+		base_path,
+		require_shared_with_base,
+		verify,
+		global_probe_cache(),
+	)
+}
+
+#[cfg(test)]
+pub(crate) fn create_diff_metadata_cold_for_test(
+	bdiff_output: &Path,
+	target_path: &Path,
+	base_path: Option<&Path>,
+	require_shared_with_base: bool,
+	verify: bool,
+) -> Result<CreateResult, BlockdiffError> {
+	create_diff_metadata_with_cache(
+		bdiff_output,
+		target_path,
+		base_path,
+		require_shared_with_base,
+		verify,
+		&Mutex::new(HashMap::new()),
+	)
+}
+
+fn create_diff_metadata_with_cache(
+	bdiff_output: &Path,
+	target_path: &Path,
+	base_path: Option<&Path>,
+	require_shared_with_base: bool,
+	verify: bool,
+	cache: &ProbeCache,
+) -> Result<CreateResult, BlockdiffError> {
 	let mut target = File::open(target_path).map_err(|err| {
 		BlockdiffError::io(format!("Failed to open target file '{}'", target_path.display()), err)
 	})?;
@@ -631,17 +705,26 @@ pub fn create_diff_metadata(
 		)?;
 	}
 	let dir = crate::atomic_file::parent_dir_of(target_path);
-	let mut facts = probe_device_cow_divergence(dir, target_meta.dev(), target_fs.magic);
+	let mut outcome = probe_device_cow_divergence(dir, target_meta.dev(), target_fs.magic, cache);
 	// If the target lives on a read-only mount/directory while the output directory is writable on
 	// the same filesystem device, probe in the output directory instead.
-	if !facts.rewrite_verified {
+	if !matches!(outcome, CowProbeOutcome::Measured(f) if f.rewrite_verified) {
 		let out_dir = crate::atomic_file::parent_dir_of(bdiff_output);
 		if let Ok(out_meta) = std::fs::metadata(out_dir)
 			&& out_meta.dev() == target_meta.dev()
 		{
-			facts = probe_device_cow_divergence(out_dir, target_meta.dev(), target_fs.magic);
+			outcome = probe_device_cow_divergence(out_dir, target_meta.dev(), target_fs.magic, cache);
 		}
 	}
+	let facts = match outcome {
+		CowProbeOutcome::Measured(f) => f,
+		CowProbeOutcome::NotWritable => {
+			return Err(BlockdiffError::unsupported(format!(
+				"could not run the reflink probe in '{}' (not writable)",
+				dir.display()
+			)));
+		},
+	};
 	let _ = select_engine(TargetOs::Linux, target_fs.fs_type, &facts, EngineRequest::MetadataOnly)?;
 	check_not_xfs_realtime(&target, target_path, target_fs.magic)?;
 

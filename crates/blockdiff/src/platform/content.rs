@@ -13,7 +13,7 @@ use crate::format::{
 	BDiffHeader, BLOCK_SIZE, DiffRange, HEADER_FIXED_LEN, MAGIC, parse_header_prefix,
 	serialize_header, validate_next_range,
 };
-use crate::platform::CaptureEngine;
+use crate::platform::{CaptureEngine, TargetOs};
 use crate::{ApplyOptions, ApplyResult, BlockHashesResult, CreateResult};
 
 const COPY_BUF_LEN: usize = 256 * 1024;
@@ -398,13 +398,80 @@ fn push_block_range(ranges: &mut Vec<DiffRange>, offset: u64, len: u64) {
 	ranges.push(DiffRange { logical_offset: offset, length: len });
 }
 
+pub(crate) const LINUX_EXT4_SUPER_MAGIC: i64 = 0xEF53;
+pub(crate) const LINUX_XFS_SUPER_MAGIC: i64 = 0x5846_5342;
+pub(crate) const LINUX_BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
+pub(crate) const LINUX_TMPFS_MAGIC: i64 = 0x0102_1994;
+
+/// Returns whether sparse-hole skipping is permitted for `(os, linux_fs_magic)`.
+///
+/// - Disabled unconditionally on macOS (GNU coreutils bug #61386: APFS `SEEK_DATA` can report
+///   freshly written data as a hole).
+/// - Enabled on Linux only on allowlisted filesystems (`ext4`, `xfs`, `btrfs`, `tmpfs`) and only
+///   after flushing the descriptor with `fdatasync`/`fsync`.
+/// - Enabled on Windows via `FSCTL_QUERY_ALLOCATED_RANGES`.
+pub(crate) fn sparse_query_allowed(os: TargetOs, linux_fs_magic: Option<i64>) -> bool {
+	match os {
+		TargetOs::MacOs | TargetOs::Other => false,
+		TargetOs::Windows => true,
+		TargetOs::Linux => matches!(
+			linux_fs_magic,
+			Some(
+				LINUX_EXT4_SUPER_MAGIC
+					| LINUX_XFS_SUPER_MAGIC
+					| LINUX_BTRFS_SUPER_MAGIC
+					| LINUX_TMPFS_MAGIC
+			)
+		),
+	}
+}
+
+/// Checks that `file` resides on an allowlisted Linux filesystem (`ext4`, `xfs`, `btrfs`, `tmpfs`)
+/// and flushes dirty page-cache data on the read-only descriptor before trusting `SEEK_DATA`.
+#[cfg(target_os = "linux")]
+pub(crate) fn prepare_linux_seek_data(file: &File) -> bool {
+	use std::os::fd::AsRawFd;
+	let fd = file.as_raw_fd();
+	let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+	// SAFETY: `fd` is open and `buf` is a valid out-pointer.
+	if unsafe { libc::fstatfs(fd, &mut buf) } != 0 {
+		return false;
+	}
+	if !sparse_query_allowed(TargetOs::Linux, Some(buf.f_type as i64)) {
+		return false;
+	}
+	loop {
+		// SAFETY: POSIX/Linux allow `fdatasync` on a read-only regular file descriptor.
+		let rc = unsafe { libc::fdatasync(fd) };
+		if rc == 0 {
+			return true;
+		}
+		if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+			continue;
+		}
+		break;
+	}
+	loop {
+		// SAFETY: fallback to `fsync` if `fdatasync` is rejected.
+		let rc = unsafe { libc::fsync(fd) };
+		if rc == 0 {
+			return true;
+		}
+		if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+			continue;
+		}
+		return false;
+	}
+}
+
 /// Tracks allocated data runs on sparse files so the portable content engine skips unallocated
 /// holes without reading or hashing gigabytes of zero bytes:
-/// - Linux & macOS: `lseek(SEEK_DATA / SEEK_HOLE)`
+/// - Linux (`ext4`/`xfs`/`btrfs`/`tmpfs`, after `fdatasync`/`fsync`): `lseek(SEEK_DATA / SEEK_HOLE)`
+/// - macOS: disabled (always treats the full file as data; avoids macOS `SEEK_DATA` data-loss bug)
 /// - Windows: `DeviceIoControl(FSCTL_QUERY_ALLOCATED_RANGES)`
 ///
 /// Falls back transparently to treating the whole file as a single data run when the filesystem
-/// does not support sparse extent queries.
+/// is not allowlisted or does not support sparse extent queries.
 struct SparseRunCursor {
 	file_size: u64,
 	supported: bool,
@@ -415,8 +482,15 @@ struct SparseRunCursor {
 }
 
 impl SparseRunCursor {
-	fn new(file_size: u64) -> Self {
-		Self { file_size, supported: true, run_start: 0, run_end: 0 }
+	fn new(file: &File, file_size: u64) -> Self {
+		#[cfg(target_os = "linux")]
+		let supported = prepare_linux_seek_data(file);
+		#[cfg(not(target_os = "linux"))]
+		let supported = {
+			let _ = file;
+			sparse_query_allowed(TargetOs::current(), None)
+		};
+		Self { file_size, supported, run_start: 0, run_end: 0 }
 	}
 
 	/// Advances internal run metadata so that `pos < run_end` (or `run_start == file_size` if no
@@ -457,7 +531,7 @@ fn query_next_data_run(file: &File, pos: u64, file_size: u64) -> Option<(u64, u6
 	use std::os::fd::AsRawFd;
 	let fd = file.as_raw_fd();
 	let pos_i64 = i64::try_from(pos).ok()?;
-	// SAFETY: `fd` is an open file descriptor and `SEEK_DATA` is a valid Linux whence.
+	// SAFETY: `fd` is an open file descriptor on an allowlisted Linux FS synced by `prepare_linux_seek_data`.
 	let data_start = unsafe { libc::lseek64(fd, pos_i64, libc::SEEK_DATA) };
 	if data_start < 0 {
 		if io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) {
@@ -476,26 +550,10 @@ fn query_next_data_run(file: &File, pos: u64, file_size: u64) -> Option<(u64, u6
 }
 
 #[cfg(target_os = "macos")]
-fn query_next_data_run(file: &File, pos: u64, file_size: u64) -> Option<(u64, u64)> {
-	use std::os::fd::AsRawFd;
-	let fd = file.as_raw_fd();
-	let pos_off = libc::off_t::try_from(pos).ok()?;
-	// SAFETY: `fd` is an open file descriptor and `SEEK_DATA` is valid on macOS.
-	let data_start = unsafe { libc::lseek(fd, pos_off, libc::SEEK_DATA) };
-	if data_start < 0 {
-		if io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) {
-			return Some((file_size, file_size));
-		}
-		return None;
-	}
-	let start = (data_start as u64).min(file_size);
-	if start >= file_size {
-		return Some((file_size, file_size));
-	}
-	// SAFETY: `fd` is an open file descriptor and `SEEK_HOLE` finds the end of this data run.
-	let hole_start = unsafe { libc::lseek(fd, data_start, libc::SEEK_HOLE) };
-	let end = if hole_start < 0 { file_size } else { (hole_start as u64).max(start).min(file_size) };
-	Some((start, end))
+fn query_next_data_run(_file: &File, _pos: u64, _file_size: u64) -> Option<(u64, u64)> {
+	// Disabled on macOS: APFS/macOS SEEK_DATA can report freshly written data as a hole
+	// (GNU coreutils bug #61386). Treat the whole file as data instead.
+	None
 }
 
 #[cfg(windows)]
@@ -546,6 +604,20 @@ fn query_next_data_run(_file: &File, _pos: u64, _file_size: u64) -> Option<(u64,
 	None
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn query_next_data_run_for_test(
+	file: &File,
+	pos: u64,
+	file_size: u64,
+) -> Option<(u64, u64)> {
+	#[cfg(target_os = "linux")]
+	if !prepare_linux_seek_data(file) {
+		return None;
+	}
+	query_next_data_run(file, pos, file_size)
+}
+
 fn read_at_checked(
 	file: &mut File,
 	offset: u64,
@@ -565,7 +637,7 @@ fn diff_target_against_zeros(
 ) -> Result<Vec<DiffRange>, BlockdiffError> {
 	let mut ranges = Vec::new();
 	let mut buf = vec![0u8; BLOCK_LEN_USIZE];
-	let mut t_cursor = SparseRunCursor::new(target_size);
+	let mut t_cursor = SparseRunCursor::new(target, target_size);
 	let mut offset = 0u64;
 
 	while offset < target_size {
@@ -605,8 +677,8 @@ fn diff_target_against_base(
 	let mut ranges = Vec::new();
 	let mut t_buf = vec![0u8; BLOCK_LEN_USIZE];
 	let mut b_buf = vec![0u8; BLOCK_LEN_USIZE];
-	let mut t_cursor = SparseRunCursor::new(target_size);
-	let mut b_cursor = SparseRunCursor::new(base_size);
+	let mut t_cursor = SparseRunCursor::new(target, target_size);
+	let mut b_cursor = SparseRunCursor::new(base, base_size);
 	let mut offset = 0u64;
 
 	while offset < target_size {
@@ -679,7 +751,7 @@ fn diff_target_against_hashes(
 	let zero_block_hash: [u8; 32] = Sha256::digest([0u8; BLOCK_LEN_USIZE]).into();
 	let mut ranges = Vec::new();
 	let mut buf = vec![0u8; BLOCK_LEN_USIZE];
-	let mut t_cursor = SparseRunCursor::new(target_size);
+	let mut t_cursor = SparseRunCursor::new(target, target_size);
 	let mut offset = 0u64;
 
 	while offset < target_size {
