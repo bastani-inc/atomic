@@ -150,11 +150,14 @@ function findGenerationRecord(
 		});
 	}
 	if (!found) {
+		const newest = history.reduce((latest, entry) => Math.max(latest, entry.generation), 0);
 		const label =
-			target.generation !== undefined ? `generation ${target.generation}` : `snapshot "${target.snapshotId}"`;
+			target.generation !== undefined ? `Generation ${target.generation}` : `Snapshot "${target.snapshotId}"`;
 		throw new SnapshotError({
-			code: "base-unavailable",
-			message: `Target ${label} was not found in chain "${chain}" history (available generations: ${history.map((h) => h.generation).join(", ") || "none"}).`,
+			code: "generation-not-found",
+			message:
+				`${label} does not exist on chain "${chain}"; its newest generation is ${newest}. ` +
+				`Run \`atomic snapshots list --chain ${chain}\` to see the generations you can restore or fork.`,
 			retryable: false,
 		});
 	}
@@ -1314,6 +1317,7 @@ async function restoreSnapshotAttempt(
 			err.code === "chain-conflict" ||
 			err.code === "base-unavailable" ||
 			err.code === "generation-pruned" ||
+			err.code === "generation-not-found" ||
 			err.code === "wrong-base" ||
 			err.code === "corrupt" ||
 			err.code === "privileges" ||

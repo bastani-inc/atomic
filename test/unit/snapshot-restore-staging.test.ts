@@ -244,23 +244,24 @@ describe("restore stages and verifies before replacing the worktree image", () =
 		assert.equal(afterRollback.head?.generation, 3);
 	});
 
-	test("names the generations that exist when the requested one does not", async () => {
+	test("names the newest generation and how to list the others when the requested one does not exist", async () => {
 		const env = await savedChain();
 		const mountE = env.sandbox.mount("e");
 		await assert.rejects(
 			restoreSnapshot({ cwd: mountE, chain: CHAIN, generation: 9, ...env.common }),
 			(error) =>
 				isSnapshotError(error) &&
-				error.code === "base-unavailable" &&
+				error.code === "generation-not-found" &&
 				error.message ===
-					`Target generation 9 was not found in chain "${CHAIN}" history (available generations: 1).`,
+					`Generation 9 does not exist on chain "${CHAIN}"; its newest generation is 1. Run \`atomic snapshots list --chain ${CHAIN}\` to see the generations you can restore or fork.`,
 		);
 		await assert.rejects(
 			restoreSnapshot({ cwd: mountE, chain: CHAIN, snapshotId: "snap-nope", ...env.common }),
 			(error) =>
 				isSnapshotError(error) &&
+				error.code === "generation-not-found" &&
 				error.message ===
-					`Target snapshot "snap-nope" was not found in chain "${CHAIN}" history (available generations: 1).`,
+					`Snapshot "snap-nope" does not exist on chain "${CHAIN}"; its newest generation is 1. Run \`atomic snapshots list --chain ${CHAIN}\` to see the generations you can restore or fork.`,
 		);
 		const bySnapshot = await restoreSnapshot({
 			cwd: mountE,

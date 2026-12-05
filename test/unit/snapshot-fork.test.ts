@@ -144,8 +144,9 @@ describe("forking a stored generation", () => {
 			forkSnapshot({ fromChain: SOURCE, chain: "new-y", generation: 7, ...env.common }),
 			(error) =>
 				isSnapshotError(error) &&
+				error.code === "generation-not-found" &&
 				error.message ===
-					`Target generation 7 was not found in chain "${SOURCE}" history (available generations: 1, 2).`,
+					`Generation 7 does not exist on chain "${SOURCE}"; its newest generation is 2. Run \`atomic snapshots list --chain ${SOURCE}\` to see the generations you can restore or fork.`,
 		);
 		assert.deepEqual(forkTempLeftovers(env.sandbox.imageDir), []);
 	});
