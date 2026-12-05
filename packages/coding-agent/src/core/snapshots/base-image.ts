@@ -586,7 +586,7 @@ export async function buildAndUploadSnapshotBase(
 		const baseId = computeBaseId(format, rawHash.sha256);
 		const compact = await buildCompactBaseBlobFromLocalImage(imagePath, workDir, options.compression, options.signal);
 
-		// Upload compact data object FIRST, then base metadata LAST (`NoPartialSnapshotVisible`).
+		// Upload compact data object FIRST, then base metadata LAST, so a visible base always has its object.
 		const putRes = await store.putIfAbsent(
 			compact.compactKey,
 			{ filePath: compact.uploadPath, size: compact.compactBytes },
