@@ -451,6 +451,8 @@ export interface InternalSnapshotStatusOptions extends SnapshotStatusOptions {
 export interface ManifestLoadContext {
 	readonly chain?: string;
 	readonly generation?: number;
+	/** True when the chain head names this manifest: its history is the only list of the chain's earlier generations. */
+	readonly isHead?: boolean;
 }
 
 function corruptManifestError(
@@ -467,13 +469,16 @@ function corruptManifestError(
 				? `Snapshot "${snapshotId}" on chain "${chain}"`
 				: `Snapshot "${snapshotId}"`;
 	const chainFlag = chain !== undefined ? chain : "<chain>";
+	const advice = context?.isHead
+		? `This is the chain's head, and its earlier generations are listed only in it, so none of them can be restored through this chain. ` +
+			`From a worktree that still has the files, save them as a new chain with \`atomic snapshots save --new-chain\` ` +
+			`(or \`atomic snapshots fork --new-chain\`), or start over with \`--chain <new id>\`.`
+		: `Run \`atomic snapshots list --chain ${chainFlag}\` to see its other generations, then restore a good one with ` +
+			`\`atomic snapshots rollback --chain ${chainFlag} --generation <n>\`, or continue from it on a new chain with ` +
+			`\`atomic snapshots fork --from-chain ${chainFlag} --generation <n>\`.`;
 	return new SnapshotError({
 		code: "corrupt",
-		message:
-			`${which} cannot be used: ${problem}. ` +
-			`Run \`atomic snapshots list --chain ${chainFlag}\` to see its other generations, then restore a good one with ` +
-			`\`atomic snapshots rollback --chain ${chainFlag} --generation <n>\`, or continue from it on a new chain with ` +
-			`\`atomic snapshots fork --from-chain ${chainFlag} --generation <n>\`.`,
+		message: `${which} cannot be used: ${problem}. ${advice}`,
 		retryable: false,
 		...(cause !== undefined ? { cause } : {}),
 	});
@@ -936,7 +941,7 @@ export async function listSnapshotGenerations(options: ListSnapshotGenerationsOp
 			headState.head.snapshotId,
 			headState.head.manifestSha256,
 			options.signal,
-			{ chain, generation: headState.head.generation },
+			{ chain, generation: headState.head.generation, isHead: true },
 		);
 		assertHeadMatchesManifest(chain, headState.head, headManifest);
 		return {
@@ -1231,7 +1236,7 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 				headState.head.snapshotId,
 				headState.head.manifestSha256,
 				options.signal,
-				{ chain, generation: headState.head.generation },
+				{ chain, generation: headState.head.generation, isHead: true },
 			).catch((error: unknown) => {
 				headManifestError = toSnapshotError(error);
 				return undefined;
@@ -1490,7 +1495,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					headState.head.snapshotId,
 					headState.head.manifestSha256,
 					options.signal,
-					{ chain, generation: headState.head.generation },
+					{ chain, generation: headState.head.generation, isHead: true },
 				);
 			} catch (loadErr) {
 				const mapped = toSnapshotError(loadErr);

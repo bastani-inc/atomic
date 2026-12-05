@@ -170,12 +170,18 @@ async function failureOf(run: () => Promise<unknown>): Promise<unknown> {
 	}
 }
 
-function assertCorruptGeneration(error: unknown, generation: number, label: string): void {
+function assertCorruptGeneration(error: unknown, generation: number, label: string, isHead: boolean): void {
 	assert.ok(error instanceof SnapshotError, `${label}: expected a snapshot error, got ${String(error)}`);
 	assert.equal(error.code, "corrupt", `${label}: ${error.message}`);
 	assert.match(error.message, new RegExp(`Generation ${generation} of chain "c1"`, "u"), label);
-	assert.match(error.message, /atomic snapshots rollback --chain c1 --generation <n>/u, label);
-	assert.match(error.message, /atomic snapshots fork --from-chain c1 --generation <n>/u, label);
+	if (isHead) {
+		assert.match(error.message, /This is the chain's head/u, label);
+		assert.match(error.message, /atomic snapshots save --new-chain/u, label);
+		assert.doesNotMatch(error.message, /atomic snapshots rollback/u, label);
+	} else {
+		assert.match(error.message, /atomic snapshots rollback --chain c1 --generation <n>/u, label);
+		assert.match(error.message, /atomic snapshots fork --from-chain c1 --generation <n>/u, label);
+	}
 	assert.doesNotMatch(error.message, /Checksum mismatch|expected SHA-256|file:\/\/|\/store\//u, label);
 }
 
@@ -191,7 +197,7 @@ describe("a damaged manifest on a chain", () => {
 				fork: () => forkSnapshot({ ...machine(), fromChain: "c1", chain: "c2" }),
 			};
 			for (const [name, run] of Object.entries(calls)) {
-				assertCorruptGeneration(await failureOf(run), 2, `${damage} via ${name}`);
+				assertCorruptGeneration(await failureOf(run), 2, `${damage} via ${name}`, true);
 			}
 		});
 	}
@@ -202,11 +208,13 @@ describe("a damaged manifest on a chain", () => {
 			await failureOf(() => rollbackSnapshot({ ...machine(), chain: "c1", to: 1 })),
 			1,
 			"rollback to 1",
+			false,
 		);
 		assertCorruptGeneration(
 			await failureOf(() => forkSnapshot({ ...machine(), fromChain: "c1", generation: 1, chain: "c2" })),
 			1,
 			"fork of 1",
+			false,
 		);
 		const listed = await listSnapshotGenerations({ ...machine(), chain: "c1" });
 		assert.deepEqual(
