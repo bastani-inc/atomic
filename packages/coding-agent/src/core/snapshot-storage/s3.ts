@@ -1925,7 +1925,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 					);
 				}
 				throw new SnapshotStoreError({
-					code: "unreachable",
+					code: "request-rejected",
 					storageUrl: this.url,
 					key,
 					operation: "uploadPart",
@@ -2128,7 +2128,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 
 	/**
 	 * Presigned S3 PUT with bounded-memory streaming for `{ filePath }` and non-file stream sources
-	 * non-file stream sources (never buffering large streams whole in memory), 5 GiB single-PUT
+	 * (never buffering large streams whole in memory), 5 GiB single-PUT
 	 * limit check, `x-amz-checksum-sha256` (+ `Content-MD5` when replayable), retry + error mapping,
 	 * and post-finalize verification.
 	 */

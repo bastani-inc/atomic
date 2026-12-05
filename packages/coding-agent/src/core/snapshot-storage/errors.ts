@@ -128,7 +128,7 @@ export function snapshotEndpointOrigin(endpoint: string): string {
  * - `precondition-failed`: conditional create (`If-None-Match`) or conditional overwrite (`If-Match` / generation) lost a race.
  * - `chain-conflict`: compare-and-swap chain head advance lost a concurrent writer race.
  * - `invalid-key`: object key, prefix, hash, or identifier is malformed or escapes the configured prefix.
- * - `request-rejected`: the service refused the request for a reason a retry can't fix (an unclassified HTTP 4xx, or 501).
+ * - `request-rejected`: the service refused the request as sent (an unclassified HTTP 4xx, or 501); sending it again won't help.
  * - `storage-not-found`: the bucket or container named by the storage URL does not exist or isn't visible.
  * - `invalid-setting`: invalid runtime option or tuning argument (such as non-positive `publishSnapshot` `concurrency` or negative `graceSeconds`).
  * - `size-limit-exceeded`: payload exceeds a backend or credential-mode size limit (such as S3 `aws-presigned` 5 GiB single-PUT limit).

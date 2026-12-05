@@ -116,6 +116,7 @@ Every backend turns an answer into one `SnapshotStoreError` code, so a caller ca
 | HTTP 429 or 503, or a throttling error code | `throttled` | Yes |
 | Any other HTTP 5xx except 501, HTTP 408, an S3 `RequestTimeout`, or no answer at all | `unreachable` | Yes, unless the failure isn't transient |
 | HTTP 501, or a 4xx that no other code covers (for example S3 `InvalidPart` or `MalformedXML`) | `request-rejected` | No |
+| An S3 part that rejects the checksum header after its multipart upload accepted it, on a one-pass stream that can't restart | `request-rejected` | Yes: the next save uploads without checksums |
 | A host-supplied Azure SAS with no signature, or one Azure calls malformed or tampered | `credentials-invalid` | No |
 | A host-supplied Azure SAS past its own `se` expiry, even when the credential file names a later `expiresAt` | `credentials-expired` | Yes, after the host refreshes it |
 | An Azure storage firewall or private endpoint refusing this machine's network (`AuthorizationFailure`) | `access-denied`, with a hint that names the account's network rules | No |
