@@ -840,8 +840,11 @@ async function constructAgentSession(
 			};
 			const tracked = <T extends { result(): Promise<AgentMessage> }>(stream: T): T => {
 				void stream.result().then((reply) => {
-					if (agent.redactErrorText) redactReplyErrorText(reply, agent.redactErrorText);
-					endRequests();
+					try {
+						if (agent.redactErrorText) redactReplyErrorText(reply, agent.redactErrorText);
+					} finally {
+						endRequests();
+					}
 				}, endRequests);
 				return stream;
 			};
