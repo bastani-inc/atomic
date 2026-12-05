@@ -46,7 +46,7 @@ Atomic runs compaction in five situations:
 - **Resumed near the window:** On a Claude model with a fixed thinking budget, the first prompt after resume clears earlier conversation if new resume context (updated `AGENTS.md`, blueprint context, or recovery notices) would crowd out the thinking budget. Those resume additions remain in context after the boundary. When automatic compaction is off or clearing doesn't run, Atomic shrinks the thinking budget to fit instead.
 - **Context overflow:** On a provider context-overflow error, Atomic compacts and retries the interrupted turn automatically.
 - **Truncated reply:** When a reply stops because of a token or output limit, Atomic automatically continues or compacts and retries (see [Automatic trigger and continuation limits](/compaction/reference#automatic-trigger-and-continuation-limits) for exact limits).
-- **Manual:** Run `/compact [<instructions>]` in the terminal, or call compaction from the SDK or RPC.
+- **Manual:** Run `/compact [instructions]` in the terminal, or call compaction from the SDK or RPC.
 
 ## Run `/compact` with focus instructions
 

@@ -26,9 +26,9 @@ Run the native installer for your operating system (inside your WSL terminal if 
   </Tab>
   <Tab title="Windows PowerShell">
     ```powershell
-    irm `
-      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 `
-      | iex
+    (irm `
+      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1
+    ) | iex
     ```
   </Tab>
 </Tabs>

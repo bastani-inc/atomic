@@ -173,6 +173,8 @@ Atomic prints a one-line notice (`Compaction model not used (<reason>); context 
 When Atomic can't reach a compactor server, the fallback notice names the connection failure while switching to memory compaction so you can keep working.
 
 <Accordion title="Host name cannot be resolved (ENOTFOUND)">
+Atomic prints:
+
 ```text
 Compaction model not used (morph/morph-compactor failed: fetch failed: getaddrinfo ENOTFOUND api.morphllm.com); context cleared instead
 ```

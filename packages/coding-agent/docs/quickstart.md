@@ -110,8 +110,7 @@ Make sure you have:
     Ask Atomic to inspect the repository:
 
     ```text
-    List the top-level directories in this repository
-    and explain what each one holds.
+    List the top-level directories in this repository and explain what each one holds.
     ```
 
     Confirm that Atomic reads your checkout and lists real directories from your repository. From there, try these features:

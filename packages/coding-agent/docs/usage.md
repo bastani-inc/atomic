@@ -111,19 +111,19 @@ The following table lists the everyday commands you use most often:
 | `/thinking [<level>]` | Set the thinking level and save your startup default (rejects levels unsupported by the active model) |
 | `/scoped-models` | Enable, disable, and reorder models for `Ctrl+P` cycling ([`enabledModels`](/settings#enabledmodels)) |
 | `/settings` | Change [theme](/themes), delivery mode, transport, and other [settings](/settings); type to search, press `Enter` or `Space` to toggle or open pickers, and `Esc` clears search before closing |
-| `/resume [<id>]` | Open a session by exact ID or unique 8-hex prefix, or browse saved sessions when omitted |
+| `/resume [session-id]` | Open a session by exact ID or unique 8-hex prefix, or browse saved sessions when omitted |
 | `/new` | Start a new session |
 | `/name [<name>]` | Set the session display name, or print the current name when omitted (warns `Usage: /name <name>` if unnamed) |
 | `/session [snapshot]` | Show session ID, name, token and cache usage, and per-model cost; pass `snapshot` to inspect [worktree snapshots](/worktree-snapshots) and diffs |
 | `/tools` | Show active [tools](/tools) and why other tools are disabled |
-| `/tasks [<id>]` | Inspect [background tasks](/background-tasks) (subagents and shells), or open one task by ID |
+| `/tasks [<task-id>]` | Inspect [background tasks](/background-tasks) (subagents and shells), or open one task by ID |
 | `/tree` | Browse the session tree and branch from any earlier turn |
 | `/fork` | Start a new session branching from an earlier user message |
 | `/clone` | Copy the active branch into a new session |
-| `/compact [<instructions>]` | Clear or compact the context window (requires at least two messages; takes over an active auto-compaction) |
+| `/compact [instructions]` | Clear or compact the context window (requires at least two messages; takes over an active auto-compaction) |
 | `/copy` | Copy the viewed agent's last assistant message to your clipboard |
 | `/export [<path>]` | Export to HTML (`atomic-session-<id>.html` in the current directory by default, or named after the JSONL file on JSONL stores), or export to JSONL when `<path>` ends in `.jsonl` |
-| `/import <file>` | Import an exported `.jsonl` session (asks for confirmation before replacing the current session) |
+| `/import <path.jsonl>` | Import an exported `.jsonl` session (asks for confirmation before replacing the current session) |
 | `/share` | Upload `session.jsonl` as a secret GitHub gist using `gh` and print both viewer and gist URLs |
 | `/trust` | Save a [project trust](/security) decision (restart Atomic for a changed decision to apply to the current session) |
 | `/reload` | Reload keybindings, extensions, skills, prompts, themes, context files, `settings.json`, and `models.json` (refused while streaming or compacting) |
@@ -177,7 +177,7 @@ To search or read earlier sessions from inside a conversation, use `history://`.
 Use these commands to export, import, or share saved sessions:
 
 - **Export to HTML or JSONL:** Run `/export [<path>]`. Without a filename, Atomic writes `atomic-session-<id>.html` in the current directory (or `atomic-session-<file>.html`, named after the JSONL file, on JSONL stores). Pass a path ending in `.jsonl` (case-insensitive) to export the active branch as JSONL. Wrap paths containing spaces in matching quotes (`"..."` or `'...'`). In exported HTML, press `T` to toggle thinking blocks, `O` to toggle tool output, and `H` to show hidden custom messages.
-- **Import a JSONL export:** Run `/import <file>`. Atomic asks for confirmation before replacing the current session.
+- **Import a JSONL export:** Run `/import <path.jsonl>`. Atomic asks for confirmation before replacing the current session.
 - **Share with `/share`:** Exports a copy of the session as `session.jsonl` (stripping worktree snapshot contents and large tool-output blobs), uploads it as a secret GitHub gist with `gh`, and prints both:
   - **`Share URL`:** Opens the gist in `https://bastani.ai/session/` (override with [`ATOMIC_SHARE_VIEWER_URL`](/environment-variables)).
   - **`Gist`:** The raw GitHub gist URL.

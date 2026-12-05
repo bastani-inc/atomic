@@ -28,7 +28,7 @@ Atomic saves every conversation as an append-only tree in a local SQLite databas
 Start, resume, fork, export, or import sessions from the command line:
 
 ```bash
-atomic -c                         # Continue the most recent session
+atomic -c                         # Continue the latest session in this folder
 atomic -r                         # Open the interactive session picker
 atomic --no-session               # Run without saving a resumable session
 atomic --name "my task"           # Set a display name at startup
@@ -44,8 +44,7 @@ Replace the following:
 - `SESSION_ID`: an exact session ID or unique 8-character hexadecimal prefix.
 - `CUSTOM_ID`: a custom project session ID.
 - `EXPORT_FILE`: the path to an exported `.jsonl` session file.
-- `OUT`: optional output HTML filename (defaults to `atomic-session-EXPORT_FILE_NAME.html`, named after the input file, in the current directory).
-- `EXPORT_FILE_NAME`: the base filename of `EXPORT_FILE` without its `.jsonl` extension.
+- `OUT`: optional output HTML path. Defaults to `atomic-session-<name>.html` in the current directory, where `<name>` is the input file's name without `.jsonl`.
 
 When importing a damaged file, Atomic repairs broken parent links and duplicate entry IDs automatically and reports what it fixed without modifying the source file. Opening a damaged session directly without importing shows a warning and leaves saved history unchanged.
 
@@ -53,16 +52,16 @@ Inside interactive mode, use these slash commands (see [Slash commands](/slash-c
 
 | Command | Action |
 | --- | --- |
-| `/resume [<id>]` | Open the session picker, or resume directly by exact ID or unique 8-hex UUID prefix |
+| `/resume [session-id]` | Open the session picker, or resume directly by exact ID or unique 8-hex UUID prefix |
 | `/new` | Start a fresh session |
 | `/name [<name>]` | Set the display name, or show the current name when omitted (prints usage if unnamed) |
 | `/session [snapshot]` | Show session ID, message counts, tokens, and cost; pass `snapshot` to inspect worktree snapshots and diffs |
 | `/tree` | Browse and branch inside the session tree |
 | `/fork` | Start a new session branching from a chosen user message |
 | `/clone` | Duplicate the active branch into a new session |
-| `/compact [<instructions>]` | Clear context, or compact with a configured compactor model ([Manage context and compaction](/compaction)) |
+| `/compact [instructions]` | Clear context, or compact with a configured compactor model ([Manage context and compaction](/compaction)) |
 | `/export [<path>]` | Export to HTML by default, or export the **active branch** to `.jsonl` when `<path>` ends in `.jsonl` (case-insensitive). Quote paths with spaces. Use `atomic storage export` for full multi-branch backups. |
-| `/import <file>` | Import and resume a session from a JSONL export |
+| `/import <path.jsonl>` | Import and resume a session from a JSONL export |
 | `/share` | Export the session as `session.jsonl` (stripping worktree snapshot and large tool-output blobs) and upload it as a secret GitHub gist (`gh gist create --public=false`). Requires `gh` installed and signed in (`gh auth login`). |
 
 ## Resume and delete sessions {#resuming-and-deleting-sessions}
@@ -276,7 +275,7 @@ Keep these session storage behaviors in mind:
 
 - **Sessions from older releases:** With the default SQLite store, legacy JSONL sessions in `~/.atomic/agent/sessions` still appear in `/resume` and `--continue`. Opening one imports a copy into SQLite and leaves the original file untouched.
 - **Project settings:** Project session storage settings apply after you [trust the project](/security). New sessions use the project store, while resumed sessions remain in their original store.
-- **Importing exports:** `--import <file>` or `/import <file>` imports a JSONL export, upgrades older formats automatically, and refuses duplicate session IDs.
+- **Importing exports:** `--import <file>` or `/import <path.jsonl>` imports a JSONL export, upgrades older formats automatically, and refuses duplicate session IDs.
 - **Temporary runs (`--no-session`):** Nothing is written to a resumable store. If Atomic releases an idle subagent from memory during a `--no-session` run, its history stays in a temporary file deleted on exit.
 
 ### Choose a store {#choosing-a-store}

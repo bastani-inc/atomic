@@ -28,9 +28,9 @@ Open a terminal and run the command for your operating system. If you use WSL, r
   </Tab>
   <Tab title="Windows PowerShell">
     ```powershell
-    irm `
-      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 `
-      | iex
+    (irm `
+      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1
+    ) | iex
     ```
   </Tab>
 </Tabs>
@@ -87,7 +87,11 @@ To force a reinstall, run:
     curl -fsSL \
       https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh \
       | sh -s -- --force
+    ```
 
+    Or set `ATOMIC_FORCE_INSTALL=1`:
+
+    ```bash
     curl -fsSL \
       https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh \
       | ATOMIC_FORCE_INSTALL=1 sh
@@ -98,11 +102,15 @@ To force a reinstall, run:
     & ([scriptblock]::Create((irm `
       https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1
     ))) -Force
+    ```
 
+    Or set `ATOMIC_FORCE_INSTALL=1`:
+
+    ```powershell
     $env:ATOMIC_FORCE_INSTALL = "1"
-    irm `
-      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 `
-      | iex
+    (irm `
+      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1
+    ) | iex
     ```
   </Tab>
 </Tabs>

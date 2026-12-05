@@ -81,8 +81,8 @@ Atomic loads only the **first existing file** in this order:
 
 CLI flags interact with system prompt files as follows:
 
-- `--system-prompt <text>` overrides `SYSTEM.md`.
-- `--append-system-prompt <text>` replaces any discovered `APPEND_SYSTEM.md` (and can be repeated).
+- `--system-prompt <text>` (text, or a path to a file) overrides `SYSTEM.md`.
+- `--append-system-prompt <text>` (text, or a path to a file) replaces any discovered `APPEND_SYSTEM.md` (and can be repeated).
 - Instruction files (`AGENTS.md` and `CLAUDE.md`) and skills still append when `SYSTEM.md` or `--system-prompt` replaces the base prompt.
 
 ## Troubleshoot missing project instructions
