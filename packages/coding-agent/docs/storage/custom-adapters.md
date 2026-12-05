@@ -10,7 +10,7 @@ Choose the adapter hook that fits your database:
 
 | Backend type | Implement | Capabilities |
 | --- | --- | --- |
-| SQLite-compatible (or PostgreSQL-dialect) SQL database | `openDatabase(options, context)` returning `SqliteDatabase` | Full support for sessions, prefixes, snapshots, and multi-node Intercom |
+| SQLite-compatible (or PostgreSQL-dialect) SQL database | `openDatabase(options, context)` returning `SqliteDatabase` | Full support for sessions, prefixes, and multi-node Intercom (worktree snapshot data lives in external [snapshot storage](/worktree-snapshots/cloud-storage)) |
 | Non-SQL or custom document/KV database | `openSessionStore(options, context, { prefix? })` returning `SessionStore` | Sessions only (Intercom multi-node routing requires a SQL `openDatabase` adapter) |
 
 ## Selecting an adapter
@@ -270,7 +270,6 @@ When `query.seqs` is provided, return only entries at those sequence numbers so 
 | Hook / property | Purpose |
 | --- | --- |
 | `putBlob(sessionId, data)` / `getBlob(sessionId, hash)` | Store and retrieve SHA-256 content-addressed tool output files (`tool-output://`); omitted stores throw `SessionBlobError` (`blobs-unsupported`). |
-| `snapshotBlobs` (`SnapshotBlobStore`) | Content-addressed storage for [worktree snapshots](/worktree-snapshots); omit to disable snapshots. |
 | `openMarkers` (`SessionOpenMarkerStore`) | Cross-host open-session tracking (`put`, `remove`, `list`) for delete protection and upgrade gating; falls back to local agent-dir files when omitted. |
 | `chatRecords` | Reader-only chat metadata (such as subagent child records) stored outside the conversation tree. |
 | `searchIndex` (`SessionSearchIndex`) | Indexed full-text search backing `history://` queries. |
@@ -295,7 +294,6 @@ Stores implementing only `load()` still work, but implementing these methods avo
 | `readScanPage(sessionId, startSeq, endSeq, epoch, limit, options?): Promise<SessionScanPage>` | Single-read byte-bounded forward scan page (with header, `epoch`, `lastSeq`, `throughSeq`, and optional oversized references) used by exports and remote readers. |
 | `readTreeOutline(sessionId, fromSeq, toSeq, epoch?)` | Body-free tree structure metadata for `/tree` navigation without reading message content. |
 | `readBranchSpan(sessionId, cut)` | Contiguous range on a single branch without reading sibling branches. |
-| `readSnapshotCut(sessionId, options?)` | Index lookup locating `worktree_snapshot` entries without scanning bodies. |
 | `readSelectedPage(sessionId, seqs, epoch, options?)` | Byte-bounded page of specific ascending sequences (forward or backward). |
 | `readForkWindow(sessionId, entryId, options?)` | Active branch window and labels needed to fork from a specific entry. |
 

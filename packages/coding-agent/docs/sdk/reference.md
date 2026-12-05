@@ -95,7 +95,7 @@ const { session, workspace: binding } = await createAgentSession({
 
 - **`WorkspaceOptions`:** `repo` (local repo root path, `file://` URL, SCP `git@host:owner/repo`, or `host/owner/repo`), `base` (starting ref/branch for new branches), `branch`, `worktree` (`"auto"` or an absolute path), `sandbox` (`"read-write"` default or `"read-only"`), and optional `label`.
 - **Workspace helpers:** `resolveWorkspace(spec, options?)`, `bindSessionWorkspace(workspace, sessionManager, signal?)`, `restoreWorkspace(binding, { recreateMissingBranch?, recordedHeads?, signal? })`, `acquireWorkspaceWriterLease(binding, options?)`, `workspaceChangeSet(binding, options?)` (returns `{ repo, baseCommit, branch, headCommit, diffStat }`), and `publishPullRequest(changeSet, options?)` (requires an authenticated `gh` CLI against a GitHub `origin` remote; idempotently returns `{ url, draft, created }`).
-- **Workspace errors:** All extend `WorkspaceError` (`isWorkspaceError`, `findWorkspaceError`, `isRetryableWorkspaceError`, `serializeWorkspaceError`, `rehydrateWorkspaceError`): `WorkspaceConfigError`, `WorkspaceBindingError`, `WorkspaceRestoreError`, `WorkspacePublicationError`, `WorkspaceTimeoutError`, `WorkspaceSandboxError`, `WorkspaceDriftError`, `WorkspaceGitError`, `WorkspaceSnapshotError`, and `WorkspaceCollectionError`.
+- **Workspace errors:** All extend `WorkspaceError` (`isWorkspaceError`, `findWorkspaceError`, `isRetryableWorkspaceError`, `serializeWorkspaceError`, `rehydrateWorkspaceError`): `WorkspaceConfigError`, `WorkspaceBindingError`, `WorkspaceRestoreError`, `WorkspacePublicationError`, `WorkspaceTimeoutError`, and `WorkspaceSandboxError`. For worktree snapshot errors (`SnapshotError`), see [Worktree snapshots reference](/worktree-snapshots/reference#errors).
 
 See [Workspaces](/sdk#workspaces).
 
@@ -908,7 +908,7 @@ await sm.createBranchedSession(leafId);       // Extract path to new file
 `runtime.switchSession()` prepares a session recorded on another machine before opening it: a matching checkout stays as is, while a missing or drifted checkout is restored into a fresh worktree (see [Resume on any machine](/guides/resume-on-any-machine)).
 
 - **`runtime.rehydrate(sessionId)`:** Applies the same preparation, keeping checkouts already used on this machine (a worktree restored here or a local repository holding the latest snapshot commit) and restoring only other checkouts.
-- **`createAgentSession({ sessionManager })`:** Prepares a supplied session that has worktree snapshots unless `cwd` or `workspace` is passed. A local path with a different tree is restored like a missing checkout. Sessions without snapshots or with `snapshots: { enabled: false }` start as supplied.
+- **`createAgentSession({ sessionManager, snapshots })`:** Worktree snapshots are off by default on fresh installs and after upgrading from 0.10.x. When requested on with a valid `snapshots.storage` URL, `createAgentSession()` restores the session's disk-image snapshot on the same OS and returns `snapshotRestore` alongside `session`. When snapshots are off, storage isn't configured or is unreachable, or the snapshot came from another OS (`os-mismatch`), `createAgentSession()` still opens the session conversation-only with one plain notice and writes no snapshot data anywhere. See [Worktree snapshots reference](/worktree-snapshots/reference).
 - **Path mapping:** Session tools map recorded checkout paths to restored worktrees. To map paths the same way in host code, run inside `withWorktreeRootMappings(sessionManager.getWorktreeRootMappings(), work, outer)` and call `mapPathForCwd(path, cwd)` (`outer` defaults to `currentWorktreeRootMappings()`).
 - **`prepareSessionResume(sessionManager, options)`:** Runs preparation for a `SessionManager` you opened yourself and returns the opened session plus `notices`.
 - **Non-blocking secondary checkouts:** Only the session's primary checkout needs to be restorable; other missing or changed checkouts emit a warning notice rather than refusing resume (`switchSession()`, `rehydrate()`, and `createAgentSession()` do not print those notices; retrieve them once via `runtime.takeResumeNotices()`).
@@ -923,7 +923,7 @@ Resume errors extend `ResumeError` (`isResumeError`, `findResumeError`, `isResum
 | `ResumeCatalogUnavailableError` | `catalog-unavailable` | Storage unreachable during lookup (`retryable: true`). | `subject` (`session` or `run`), `id`, `storage`, `phase` | `isResumeCatalogUnavailableError`, `isRetryableResumeError` |
 | `ResumeCatalogTimeoutError` | `catalog-timeout` | Storage lookup exceeded 15 seconds (`retryable: true`). | `subject` (`session` or `run`), `id`, `storage`, `phase`, `timeoutMs`, `elapsedMs` | `isResumeCatalogTimeoutError`, `isRetryableResumeError` |
 
-An unrebuildable snapshot produces a `WorkspaceDriftError` carrying the restore failure as `cause`. Blueprint failures never reject resume (see below), and cancelling via `AbortSignal` rejects with the signal's reason.
+Explicit standalone snapshot operations report or throw `SnapshotError` (see [Worktree snapshot errors](/worktree-snapshots/reference#errors)). Blueprint failures never reject resume (see [Blueprint errors](#blueprint-errors)), and canceling through `AbortSignal` rejects with the signal's reason.
 
 #### Missing session directory
 
@@ -1502,13 +1502,20 @@ On Windows, the native module reads directory ownership and access lists directl
     workspace, bindSessionWorkspace, resolveWorkspace, restoreWorkspace
     workspaceChangeSet, publishPullRequest, acquireWorkspaceWriterLease, inheritWorkspace
     isWorkspace, isBoundWorkspace, assertWorkspace, workspaceSessionCwd, workspaceSessionCwdAsync
-    WorkspaceError, WorkspaceConfigError, WorkspaceBindingError, WorkspaceGitError
-    WorkspaceSnapshotError, WorkspaceRestoreError, WorkspaceDriftError, WorkspacePublicationError
-    WorkspaceSandboxError, WorkspaceTimeoutError, WorkspaceCollectionError
+    WorkspaceError, WorkspaceConfigError, WorkspaceBindingError, WorkspaceRestoreError
+    WorkspacePublicationError, WorkspaceSandboxError, WorkspaceTimeoutError
     isWorkspaceError, findWorkspaceError, isRetryableWorkspaceError, serializeWorkspaceError, rehydrateWorkspaceError
     isWorkspaceConfigError, isWorkspaceBindingError, isWorkspacePublicationError, isWorkspaceRestoreError
-    isWorkspaceSandboxError, isWorkspaceTimeoutError, isWorkspaceCollectionError
-    isWorkspaceDriftError, isWorkspaceGitError, isWorkspaceSnapshotError
+    isWorkspaceSandboxError, isWorkspaceTimeoutError
+
+    // Worktree snapshots and snapshot object storage
+    prepareSnapshotBase, ensureSnapshotBase, verifyLocalBaseCache, initSnapshotWorktree
+    saveSnapshot, restoreSnapshot, rollbackSnapshot, forkSnapshot
+    listSnapshotGenerations, snapshotHead, snapshotStatus
+    openSnapshotObjectStore, probeSnapshotStorage, collectSnapshotStoreGarbage, publishSnapshot
+    SnapshotError, isSnapshotError
+    SnapshotConfigError, isSnapshotConfigError
+    SnapshotStoreError, isSnapshotStoreError, isRetryableSnapshotStoreError
 
     // Intercom policies and errors
     IntercomPolicyError, MAX_INTERCOM_REACHABLE_GROUPS
@@ -1568,7 +1575,6 @@ On Windows, the native module reads directory ownership and access lists directl
     readSessionHistory, readSessionHistoryChunks, findInSessionHistory
     readSessionChildCatalog, readExpandedChildDetails, readSavedChildLaunch
     copySessionBlobs, assertSessionBlobStore, sessionBlobHashes, toolOutputUrl
-    SqlSnapshotBlobStore, MemorySnapshotBlobStore, type SnapshotBlobStore
     StorageError, StorageUnavailableError, StoreClosedError, StorageTransactionClosedError, StorageRollbackError
     StorageInvalidTextError, StorageSchemaVersionError, StoragePrefixError, StorageConfigError, StorageAdapterLoadError
     StorageOutcomeUnknownError, StoragePayloadTooLargeError, StorageWriteLockTimeoutError, StorageUnsupportedOperationError
