@@ -1,123 +1,126 @@
 ---
 title: "How Atomic works"
 sidebarTitle: "How Atomic works"
-description: "Understand Atomic's turn loop, responsive terminal UI, context assembly, session trees, compaction, and trust boundaries."
+description: "Understand Atomic's agent loop, two-process terminal architecture, context assembly, session trees, compaction, and trust boundaries."
 ---
 
-This guide gives you a clear mental model of how Atomic runs tasks, manages conversation history, stays within model context limits, and enforces project trust—without diving into internal code. Read it if you want to predict how Atomic behaves before tuning settings or automating workflows.
-
-To jump straight into installation and a first task instead, see [Quickstart](/quickstart).
+Atomic coordinates model requests, tool execution, context assembly, and session persistence. A **session** is Atomic's durable record of a conversation, including messages, tool calls and results, model changes, worktree snapshots, and compaction boundaries.
 
 <Warning>
-**Tools run with your OS permissions.** Atomic checks **project trust** before loading repository settings, instructions, extensions, skills, subagents, or MCP servers, but project trust is not a sandbox. Enabled tools and extensions execute with your operating-system user permissions. Review [Security](/security) and [Containerization](/containerization) before running Atomic on untrusted code or unattended automation.
+**Tools run with your OS permissions.** Atomic checks **project trust** before loading project settings, instructions, extensions, skills, subagents, or MCP servers, but project trust is not a sandbox. Enabled tools and extensions execute with your operating-system user permissions. Review [Security](/security) and [Containerization](/containerization) before running Atomic on untrusted code or unattended automation.
 </Warning>
 
-## The agent turn loop
+## The agent loop
 
-Atomic records every conversation in a **session**—a durable history of messages, tool calls and results, model switches, snapshots, and compaction boundaries. Entries form a tree so you can jump back and branch without losing earlier work. The path from the start of the session to your current position is the **active branch**, and it supplies the history for the next model request.
+Messages and events in a session form a tree. Each path from the root to an entry is a **branch**. The branch ending at the current entry is the **active branch** and supplies conversation history for the next model request.
 
-When you send a prompt, Atomic runs a turn loop:
+When you submit a message, Atomic runs a turn loop:
 
 <Steps>
-  <Step title="Build and send the request">
-    Atomic saves your message to the active branch, assembles the system prompt and active conversation history, attaches the enabled tool definitions, and sends the request to your chosen model provider.
+  <Step title="Record and assemble the request">
+    Atomic appends your message to the active branch, builds the system prompt and model-compatible conversation history, attaches active tool definitions and model settings, and sends the request to the selected provider.
   </Step>
-  <Step title="Stream the reply and run tools">
-    The provider streams assistant text, optional reasoning blocks, and tool calls. Atomic records the reply, runs each tool call in your environment, and saves each tool result. That finishes one turn.
+  <Step title="Stream the response and execute tools">
+    The provider streams assistant text, optional reasoning blocks, and tool calls. Atomic records the response, runs each tool call in your environment, and records each tool result. That completes one turn.
   </Step>
-  <Step title="Continue or wait for you">
-    If tool results or queued messages need another model reply, Atomic starts the next turn automatically. Otherwise, it stops and waits for your next prompt.
+  <Step title="Continue or finish">
+    If tool results or queued messages require another model call, Atomic starts another turn automatically. Otherwise, the run finishes and waits for your next prompt.
   </Step>
 </Steps>
 
-### Guide or stop a running turn
+### Steering, follow-ups, and cancellation
 
-You don't have to wait for a run to finish before redirecting Atomic:
+You do not have to wait for a run to finish before guiding it:
 
-| Goal | Default shortcut | When it runs |
+| Action | Default shortcut | When it takes effect |
 | --- | --- | --- |
-| Steer the active run | `Enter` | Runs after the current assistant turn and its tool calls settle, redirecting work mid-run. |
-| Queue a follow-up | `Alt+Enter` (`Ctrl+Q` on Windows and WSL) | Waits until the agent finishes all pending turns, then starts the next task. |
-| Pull queued messages back | `Alt+Up` (`Alt+Q` on Windows and WSL) | Moves queued messages back into the editor so you can edit or discard them. |
-| Cancel the current run | `Esc` | Stops the active model stream or tool call and restores queued messages to the editor. |
+| **Steer the active run** | `Enter` | Enters after the current assistant turn and its tool calls settle, redirecting work mid-run. |
+| **Queue a follow-up** | `Alt+Enter` (`Ctrl+Q` on Windows and WSL) | Waits until the agent finishes all pending turns, then starts the next task. |
+| **Pull queued messages back** | `Alt+Up` (`Alt+Q` on Windows and WSL) | Returns queued messages to the editor so you can edit or discard them. |
+| **Cancel the current run** | `Esc` | Stops the active model stream or tool execution and restores queued messages to the editor. |
 
-See [Use interactive mode](/usage) and [Keybindings](/keybindings) for full queueing and shortcut rules.
+See [Interactive mode](/usage) and [Keybindings](/keybindings) for full queueing and shortcut details.
 
-## Why the terminal stays responsive
+## Two-process interactive architecture
 
-In interactive mode, Atomic separates your terminal screen from the process running model calls, tools, and extensions. Because they run independently, you can keep typing, scrolling, checking `/tasks`, queueing messages, or cancelling a turn even while a long command or model call is in flight. If a turn stalls or the session process exits unexpectedly, your unsent draft stays intact in the editor.
+In interactive mode, Atomic runs two cooperating processes:
 
-## What Atomic sends to the model
+- **The terminal UI host** owns your screen, input editor, scrolling transcript, overlays, and keyboard shortcuts.
+- **The background session engine** owns model requests, tool execution, extensions, and session storage.
 
-Before every request, Atomic assembles two inputs: the **system prompt** and the **conversation history**.
+Keeping the UI separate from the session engine lets you type, scroll, inspect `/tasks`, queue messages, or cancel a stuck turn even while a model call, tool, or extension is busy. If a cancellation stalls or the background engine exits unexpectedly, the terminal host recovers cleanly and preserves any unsent text in your editor.
+
+## Context assembly pipeline
+
+Before every model request, Atomic builds two inputs: the **system prompt** and the **conversation history**.
 
 ### System prompt order
 
-Atomic places stable instructions first and changing metadata last so providers can reuse cached prompt prefixes across turns:
+Atomic assembles system prompt sections in cache-friendly order so stable instructions stay cached across turns and sessions:
 
-1. **Base prompt, tools, and guidelines:** Atomic's default instructions (or your replacement from `SYSTEM.md` or `--system-prompt`), summaries of active tools, coding guidelines, and any `APPEND_SYSTEM.md` or `--append-system-prompt` text.
-2. **Built-in documentation pointers:** Locations of Atomic's local guides so the agent can check Atomic features accurately when asked.
-3. **Project instructions:** Discovered `AGENTS.override.md`, `AGENTS.md`, or `CLAUDE.md` files loaded from your global config down through ancestor directories to your working directory. See [Add project instructions](/getting-started/project-instructions).
-4. **Skill catalog:** Short descriptions of available skills. Full `SKILL.md` instructions load on demand only when you run `/skill:SKILL_NAME` or the agent reads the skill.
-5. **Session metadata:** The active model and thinking level, current working directory, session folder, and current date.
+1. **Base prompt, tools, and guidelines:** Atomic's default instructions (or a replacement from `SYSTEM.md` or `--system-prompt`), summaries of active tools, coding guidelines, and any `APPEND_SYSTEM.md` or `--append-system-prompt` addendum.
+2. **Built-in documentation pointers:** Paths to Atomic's local guides so the agent can look up Atomic features accurately when asked.
+3. **Project context files:** Discovered `AGENTS.override.md`, `AGENTS.md`, or `CLAUDE.md` files concatenated top-down from global config and ancestor directories to your working directory (see [Add project instructions](/getting-started/project-instructions)).
+4. **Skill catalog:** Short descriptions of discovered skills. Full `SKILL.md` instructions load on demand only when you invoke `/skill:<name>` or the agent reads the skill.
+5. **Dynamic session metadata:** The active model and reasoning level, current working directory, session folder, and current date. Placing these last prevents directory or date changes from invalidating earlier prompt-cache prefixes.
 
 ### Conversation history and input expansion
 
-On each turn, Atomic builds the message history from your active branch:
+Atomic reconstructs conversation history from the active branch on each turn:
 
-- **Input expansion:** Prompt templates (`/template`) and skill commands (`/skill:SKILL_NAME`) expand before reaching the model. `@file` references, pasted images, and `!` shell command outputs enter the conversation, while `!!` shell commands run locally without entering model context.
-- **Clean active history:** Atomic replays entries from the most recent compaction boundary forward and omits failed attempts that Atomic already recovered from (while keeping them in raw history for inspection).
-- **Extension hooks:** Extensions can inspect or adjust input and context before a request leaves Atomic.
+- **Input expansion:** Prompt templates (`/template`) and skill commands (`/skill:<name>`) expand before reaching the model. `@file` references, pasted images, and `!` shell command outputs attach directly to the conversation, while `!!` shell commands run locally without entering model context.
+- **Active branch conversion:** Session entries convert into model-compatible user, assistant, and tool-result messages, stopping at the most recent compaction boundary and skipping failed turns that Atomic automatically recovered from (while keeping them in raw history for inspection).
+- **Extension hooks:** Extensions can inspect or transform input and context before a request leaves Atomic.
 
-## Sessions, branching, and snapshots
+## Sessions, trees, snapshots, and persistence
 
-Because every session is a tree of entries, you can explore alternatives without overwriting earlier work:
+Because every session is a tree of entries linked to their parents, you can explore alternative approaches without losing earlier work:
 
-- **Branch in place (`/tree`):** Jump back to any earlier turn and continue from there inside the same session.
-- **Fork or clone (`/fork`, `/clone`):** Start a new session from an earlier user message (`/fork`) or copy your active branch (`/clone`).
-- **Subagent sessions:** [Subagents](/subagents) run in child sessions—either fresh or forked from your conversation—saved in the same store so you can inspect, resume, and export them alongside your main session.
-- **Session storage:** By default, Atomic keeps conversations in a local SQLite database (`~/.atomic/workflows/journal.sqlite`) with fast search and session history recall. You can switch to per-session JSONL files or a shared PostgreSQL database to resume sessions across machines. See [Session storage](/storage).
-- **Worktree snapshots:** In Git repositories, Atomic can save workspace state alongside session turns so resuming—locally or on another machine—can restore matching files and run `.atomic/blueprint.yaml` setup steps. See [Worktree snapshots](/worktree-snapshots) and [Resume on any machine](/guides/resume-on-any-machine).
+- **Branching in place (`/tree`):** Jump back to any earlier entry and continue from there to create a new branch inside the same session.
+- **Forking and cloning (`/fork`, `/clone`):** Create a new session starting from an earlier user message (`/fork`) or duplicating your current position (`/clone`). Forked sessions share their parent's stored history efficiently.
+- **Subagent sessions:** [Subagents](/subagents) run in child sessions—either fresh or forked from the parent conversation—persisted in the same store so you can inspect, resume, and export them alongside your main session.
+- **Session storage:** By default, Atomic saves conversations in a local SQLite database (`~/.atomic/workflows/journal.sqlite`) with fast search and session memory recall. You can also choose per-session JSONL files or a shared PostgreSQL database to share conversations across machines (see [Storage](/storage)).
+- **Worktree snapshots:** Snapshots are opt-in (`snapshots.enabled: false` by default). When enabled with an explicit `snapshots.storage` URL (`az://`, `s3://`, `gs://`, or `file://`), Atomic saves block-level worktree diffs in snapshot storage—never in the session database—and restores matching files plus `.atomic/blueprint.yaml` setup steps on resume (see [Worktree snapshots](/worktree-snapshots) and [Resume sessions on any machine](/guides/resume-on-any-machine)).
 
 ## Context limits and compaction
 
-Every model has a finite context window. When your active conversation nears that limit—or when you run `/compact`—Atomic writes a compaction boundary without deleting prior messages from session history:
+Every model has a finite context window. When active context nears the limit—or when you run `/compact`—Atomic writes a compaction boundary without deleting prior messages from session history:
 
-- **Memory compaction (default):** Clears the active context window with no extra model call and points the agent to exact session history (`history://`). On the next turn, the agent searches and reads exact earlier turns on demand instead of relying on a lossy summary.
+- **Memory compaction (default):** Clears the active context window with no extra model call and inserts a recovery boundary pointing to session history (`history://`). The agent reads or searches exact earlier turns on demand instead of relying on a lossy summary.
 - **Custom compaction models:** Sends the active context once to a dedicated remote compactor (such as built-in Morph or your own endpoint) and falls back automatically to memory compaction if that endpoint fails or times out.
-- **Branch summaries:** When `/tree` switches away from a branch, Atomic can optionally summarize the abandoned branch and attach that summary at your new position.
+- **Branch summaries:** When `/tree` leaves a branch, Atomic can optionally generate a separate summary of the abandoned branch and attach it to your new branch position.
 
-See [Manage context and compaction](/compaction) for details and configuration.
+See [Context and compaction](/compaction) for details and configuration.
 
 ## One runtime, five interfaces
 
-Interactive chat, shell scripts, and embedded apps all share the same turn loop, tools, extensions, and session storage:
+Interactive chat, CLI automation, and embedded apps all run on the same agent loop, tool system, extensions, and session storage:
 
 | Interface | How to start it | Best for |
 | --- | --- | --- |
-| Interactive TUI | `atomic` | Everyday coding, live tool inspection, `/tasks`, `/tree`, and subagents. |
-| Print mode | `atomic -p "PROMPT"` or piped stdin | One-shot scripts, CI checks, and shell pipelines. |
-| JSON event stream | `atomic --mode json` | Reading structured turn, message, and tool events from stdout. |
-| RPC mode | `atomic --mode rpc` | Driving a separate Atomic process over stdin and stdout JSON commands. |
-| TypeScript SDK | `createAgentSession()` | Embedding Atomic directly inside a Node.js or TypeScript application. |
+| **Interactive TUI** | `atomic` | Everyday coding, live tool inspection, `/tasks`, `/tree`, and subagents. |
+| **Print mode** | `atomic -p "..."` or piped stdin | One-shot scripts, CI checks, and shell pipelines. |
+| **JSON event stream** | `atomic --mode json` | Consuming structured turn, message, and tool events from stdout. |
+| **RPC mode** | `atomic --mode rpc` | Driving a separate Atomic process over stdin/stdout JSON commands. |
+| **TypeScript SDK** | `createAgentSession()` | Embedding Atomic directly inside a Node.js or TypeScript application. |
 
-See [Run Atomic non-interactively](/guides/non-interactive) and [Programmatic use](/programmatic) to choose an integration path.
+See [Non-interactive mode](/guides/non-interactive) and [Programmatic modes](/programmatic) to choose an integration path.
 
-## Extensions and built-in integrations
+## Extensions and bundled capabilities
 
-Extensions are TypeScript modules that add tools, slash commands, keyboard shortcuts, model providers, event handlers, and custom terminal views.
+Extensions are TypeScript modules loaded into the session engine. They can register tools, slash commands, keyboard shortcuts, model providers, event handlers, and custom terminal views.
 
-Atomic's built-in integrations—[subagents](/subagents), [Intercom](/intercom), [MCP servers](/mcp-servers), [web access](/web-access), and [`llama.cpp`](/llama-cpp)—stay ready from startup and load their full runtimes on first use so launch stays fast.
+Atomic also ships its built-in integrations—[subagents](/subagents), [Intercom](/intercom), [MCP servers](/mcp-servers), [web access](/web-access), and [`llama.cpp`](/llama-cpp)—as **lazy bundled extensions**. Their tools and slash commands are visible immediately, while their full runtimes load only when first used so startup stays fast.
 
 For lighter customization without writing TypeScript, use [skills](/skills), [prompt templates](/prompt-templates), [themes](/themes), and [Atomic packages](/packages).
 
-## Project trust and OS permissions
+## Project trust vs. OS permissions
 
-Before loading repository-controlled files, Atomic checks a **project trust** decision for your working directory:
+Before loading project-controlled configuration, Atomic resolves a **project trust** decision for your working directory:
 
-- **Blocked until trusted:** Project `settings.json`, extensions, skills, prompt templates, themes, subagents, `mcp.json`, `blueprint.yaml`, `SYSTEM.md`, `APPEND_SYSTEM.md`, and project or ancestor instruction files (`AGENTS.md` and `CLAUDE.md`).
-- **Always loaded:** Your global configuration and global instruction files in `~/.atomic/agent/`.
-- **Not a sandbox:** Project trust controls which repository files Atomic loads automatically—it does not restrict what enabled tools (`bash`, `read`, `edit`, `write`) or loaded extensions can access on your machine. Use `/trust` to update saved decisions, `--approve` (`-a`) or `--no-approve` (`-na`) for one-run CLI overrides, and containers when you need OS-level isolation.
+- **Blocked until trusted:** Project `settings.json`, extensions, skills, prompt templates, themes, subagents, `mcp.json`, `blueprint.yaml`, `SYSTEM.md`, `APPEND_SYSTEM.md`, and **project and ancestor context files** (`AGENTS.md` / `CLAUDE.md`).
+- **Always loaded:** Your global configuration and global context files in `~/.atomic/agent/`.
+- **Not a sandbox:** Trust controls which project files Atomic loads automatically—it does not restrict what enabled tools (`bash`, `read`, `edit`, `write`) or loaded extensions can access on your machine. Use `/trust` to update saved decisions, `--approve` / `--no-approve` for one-off CLI overrides, and containers when you need OS-level isolation.
 
 ## Next steps
 
@@ -128,7 +131,7 @@ Before loading repository-controlled files, Atomic checks a **project trust** de
   <Card title="Manage sessions" href="/sessions">
     Resume, search, branch with `/tree`, fork, and recall past sessions.
   </Card>
-  <Card title="Manage context and compaction" href="/compaction">
+  <Card title="Context and compaction" href="/compaction">
     See how memory compaction and custom compactors keep long runs fast.
   </Card>
   <Card title="Slash commands" href="/slash-commands">

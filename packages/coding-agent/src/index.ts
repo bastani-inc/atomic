@@ -80,6 +80,7 @@ export {
 export { CACHE_WARMING_MODES, type CacheWarmingMode } from "./core/settings-manager.ts";
 export { SettingsFileChangedError } from "./core/settings-storage.ts";
 export { type ParsedSlashCommand, parseSlashCommand } from "./core/slash-commands.js";
+export * from "./core/snapshots/index.js";
 export * from "./core/storage/index.js";
 // Process-level storage selection is separate from the storage adapter entry point.
 export {

@@ -57,12 +57,22 @@ const FORBIDDEN_SETTINGS_CREDENTIAL_KEYS = new Set([
 	"encryptionKey",
 ]);
 
+export const DEFAULT_SNAPSHOT_MAX_FILE_BYTES = 50 * 1024 * 1024;
+export const DEFAULT_SNAPSHOT_MAX_SNAPSHOT_BYTES = 500 * 1024 * 1024;
+const VALID_BLOCKDIFF_ENGINES = new Set<string>(["auto", "metadata-only", "clone-base", "content"]);
+
 /** Raw snapshot settings shape as read from `settings.json` or passed from CLI/SDK/RPC. */
 export interface RawSnapshotSettingsInput {
 	readonly enabled?: boolean;
 	readonly storage?: string;
 	readonly chain?: string;
 	readonly engine?: string;
+	readonly includeUntracked?: boolean;
+	readonly includeIgnored?: boolean;
+	readonly maxFileBytes?: number;
+	readonly maxSnapshotBytes?: number;
+	readonly exclude?: readonly string[];
+	readonly baseFrom?: readonly string[];
 	/** Env/CLI/SDK only; refused if placed in settings.json. */
 	readonly credentialFile?: string;
 	/** SDK/RPC only; refused if placed in settings.json. */
@@ -97,8 +107,20 @@ export interface ResolvedSnapshotStorageConfig {
 	readonly storageSource: SnapshotSettingLayer;
 	readonly chain?: string;
 	readonly chainSource: SnapshotSettingLayer;
-	readonly engine: string;
+	readonly engine: "auto" | "metadata-only" | "clone-base" | "content";
 	readonly engineSource: SnapshotSettingLayer;
+	readonly includeUntracked: boolean;
+	readonly includeUntrackedSource: SnapshotSettingLayer;
+	readonly includeIgnored: boolean;
+	readonly includeIgnoredSource: SnapshotSettingLayer;
+	readonly maxFileBytes: number;
+	readonly maxFileBytesSource: SnapshotSettingLayer;
+	readonly maxSnapshotBytes: number;
+	readonly maxSnapshotBytesSource: SnapshotSettingLayer;
+	readonly exclude: readonly string[];
+	readonly excludeSource: SnapshotSettingLayer;
+	readonly baseFrom: readonly string[];
+	readonly baseFromSource: SnapshotSettingLayer;
 	readonly credentialFile?: string;
 	readonly credentialFileSource: SnapshotSettingLayer;
 	readonly credential?: SnapshotCredential | SnapshotCredentialProvider;
@@ -281,6 +303,97 @@ export function resolveSnapshotStorageConfig(
 
 	const chainPicked = pick("chain");
 	const enginePicked = pick("engine");
+	const rawEngine = enginePicked.value === undefined ? "auto" : String(enginePicked.value).trim();
+	if (!VALID_BLOCKDIFF_ENGINES.has(rawEngine)) {
+		throw new SnapshotConfigError({
+			code: "invalid-setting",
+			source: enginePicked.source === "default" ? "settings" : enginePicked.source,
+			field: "snapshots.engine",
+			summary: `Invalid snapshots.engine value "${rawEngine}"`,
+			hint: "Set snapshots.engine to one of: auto, metadata-only, clone-base, or content.",
+		});
+	}
+	const engine = rawEngine as "auto" | "metadata-only" | "clone-base" | "content";
+
+	const includeUntrackedPicked = pick("includeUntracked");
+	if (includeUntrackedPicked.value !== undefined && typeof includeUntrackedPicked.value !== "boolean") {
+		throw new SnapshotConfigError({
+			code: "invalid-setting",
+			source: includeUntrackedPicked.source === "default" ? "settings" : includeUntrackedPicked.source,
+			field: "snapshots.includeUntracked",
+			summary: `Invalid snapshots.includeUntracked value "${String(includeUntrackedPicked.value)}"`,
+			hint: "Set snapshots.includeUntracked to true or false.",
+		});
+	}
+	const includeUntracked = (includeUntrackedPicked.value as boolean | undefined) ?? true;
+
+	const includeIgnoredPicked = pick("includeIgnored");
+	if (includeIgnoredPicked.value !== undefined && typeof includeIgnoredPicked.value !== "boolean") {
+		throw new SnapshotConfigError({
+			code: "invalid-setting",
+			source: includeIgnoredPicked.source === "default" ? "settings" : includeIgnoredPicked.source,
+			field: "snapshots.includeIgnored",
+			summary: `Invalid snapshots.includeIgnored value "${String(includeIgnoredPicked.value)}"`,
+			hint: "Set snapshots.includeIgnored to true or false.",
+		});
+	}
+	const includeIgnored = (includeIgnoredPicked.value as boolean | undefined) ?? false;
+
+	const maxFilePicked = pick("maxFileBytes");
+	const maxFileBytes =
+		maxFilePicked.value !== undefined
+			? validateNonNegativeInt(
+					maxFilePicked.value,
+					maxFilePicked.source === "default" ? "settings" : maxFilePicked.source,
+					"snapshots.maxFileBytes",
+					1,
+				)
+			: DEFAULT_SNAPSHOT_MAX_FILE_BYTES;
+
+	const maxSnapshotPicked = pick("maxSnapshotBytes");
+	const maxSnapshotBytes =
+		maxSnapshotPicked.value !== undefined
+			? validateNonNegativeInt(
+					maxSnapshotPicked.value,
+					maxSnapshotPicked.source === "default" ? "settings" : maxSnapshotPicked.source,
+					"snapshots.maxSnapshotBytes",
+					1,
+				)
+			: DEFAULT_SNAPSHOT_MAX_SNAPSHOT_BYTES;
+
+	const excludePicked = pick("exclude");
+	const exclude: string[] = [];
+	if (excludePicked.value !== undefined) {
+		if (!Array.isArray(excludePicked.value) || !excludePicked.value.every((v) => typeof v === "string")) {
+			throw new SnapshotConfigError({
+				code: "invalid-setting",
+				source: excludePicked.source === "default" ? "settings" : excludePicked.source,
+				field: "snapshots.exclude",
+				summary: "snapshots.exclude must be an array of glob strings",
+				hint: 'Set snapshots.exclude to an array of glob patterns such as ["dist/**", "*.log"].',
+			});
+		}
+		exclude.push(...excludePicked.value);
+	}
+
+	const baseFromPicked = pick("baseFrom");
+	const baseFrom: string[] = [];
+	if (baseFromPicked.value !== undefined) {
+		if (!Array.isArray(baseFromPicked.value) || !baseFromPicked.value.every((v) => typeof v === "string")) {
+			throw new SnapshotConfigError({
+				code: "invalid-setting",
+				source: baseFromPicked.source === "default" ? "settings" : baseFromPicked.source,
+				field: "snapshots.baseFrom",
+				summary: "snapshots.baseFrom must be an array of local Git repository paths",
+				hint: "Set snapshots.baseFrom to an array of directory paths to search for base commits before remote fetch.",
+			});
+		}
+		for (const rawPath of baseFromPicked.value) {
+			const trimmed = rawPath.trim();
+			if (trimmed) baseFrom.push(resolveSnapshotLocalPath(trimmed, cwd));
+		}
+	}
+
 	const credFilePicked = pick("credentialFile");
 	const credPicked = pick("credential");
 
@@ -333,8 +446,20 @@ export function resolveSnapshotStorageConfig(
 		storageSource: storagePicked.source,
 		chain: typeof chainPicked.value === "string" ? chainPicked.value : undefined,
 		chainSource: chainPicked.source,
-		engine: typeof enginePicked.value === "string" ? enginePicked.value : "auto",
+		engine,
 		engineSource: enginePicked.source,
+		includeUntracked,
+		includeUntrackedSource: includeUntrackedPicked.source,
+		includeIgnored,
+		includeIgnoredSource: includeIgnoredPicked.source,
+		maxFileBytes,
+		maxFileBytesSource: maxFilePicked.source,
+		maxSnapshotBytes,
+		maxSnapshotBytesSource: maxSnapshotPicked.source,
+		exclude,
+		excludeSource: excludePicked.source,
+		baseFrom,
+		baseFromSource: baseFromPicked.source,
 		credentialFile,
 		credentialFileSource: credFilePicked.source,
 		credential: credPicked.value as SnapshotCredential | SnapshotCredentialProvider | undefined,

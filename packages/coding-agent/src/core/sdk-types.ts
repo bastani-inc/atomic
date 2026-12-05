@@ -111,11 +111,9 @@ export interface CreateAgentSessionOptions {
 	/** Session storage. Defaults to the resolved settings or the shared local SQLite database. */
 	sessionStore?: SessionStore | StorageSelection;
 	/**
-	 * Worktree snapshot settings for this session, overriding `snapshots.*` in settings.json. A turn that calls a
-	 * file-writing tool records a `worktree_snapshot` entry per checkout it touched. Invalid values throw
-	 * WorkspaceConfigError before the session is created.
+	 * Blockdiff worktree snapshot options for this session, overriding `snapshots.*` in settings.json and env vars.
 	 */
-	snapshots?: import("./worktree-snapshot/settings.ts").WorktreeSnapshotSettingsInput;
+	snapshots?: import("./snapshots/types.js").SnapshotSdkOptions;
 
 	/** Settings manager. Default: SettingsManager.create(cwd, agentDir) */
 	settingsManager?: SettingsManager;
@@ -246,4 +244,6 @@ export interface CreateAgentSessionResult {
 	modelFallbackReason?: ModelFallbackReason;
 	/** The resolved workspace binding, when the session was created with `workspace`. */
 	workspace?: import("./workspace/resolve.ts").BoundWorkspace;
+	/** Outcome of the worktree snapshot restore check performed while opening the session. */
+	snapshotRestore?: import("./snapshots/types.js").SnapshotRestoreReport;
 }
