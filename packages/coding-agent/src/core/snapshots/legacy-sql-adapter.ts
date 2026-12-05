@@ -65,21 +65,35 @@ function memoryStateOf(database: SqliteDatabase, prefix: string): MemorySweepSta
 	return state;
 }
 
-async function tableExists(tx: SqliteExecutor, dialect: StorageDialect, name: string): Promise<boolean> {
-	const probe = dialect.tableExists(name);
-	const row = await tx.get<SqliteRow>(probe.sql, ...probe.params);
-	return row !== undefined;
+/** What a transaction has already read of the schema, which does not change while it runs. */
+const schemaProbes = new WeakMap<SqliteExecutor, Map<string, Promise<boolean>>>();
+
+function probeOnce(tx: SqliteExecutor, key: string, probe: () => Promise<boolean>): Promise<boolean> {
+	let known = schemaProbes.get(tx);
+	if (!known) {
+		known = new Map();
+		schemaProbes.set(tx, known);
+	}
+	let answer = known.get(key);
+	if (!answer) {
+		answer = probe();
+		known.set(key, answer);
+	}
+	return answer;
 }
 
-async function columnExists(
-	tx: SqliteExecutor,
-	dialect: StorageDialect,
-	table: string,
-	column: string,
-): Promise<boolean> {
-	const probe = dialect.columnExists(table, column);
-	const row = await tx.get<SqliteRow>(probe.sql, ...probe.params);
-	return row !== undefined;
+function tableExists(tx: SqliteExecutor, dialect: StorageDialect, name: string): Promise<boolean> {
+	return probeOnce(tx, `table:${name}`, async () => {
+		const probe = dialect.tableExists(name);
+		return (await tx.get<SqliteRow>(probe.sql, ...probe.params)) !== undefined;
+	});
+}
+
+function columnExists(tx: SqliteExecutor, dialect: StorageDialect, table: string, column: string): Promise<boolean> {
+	return probeOnce(tx, `column:${table}.${column}`, async () => {
+		const probe = dialect.columnExists(table, column);
+		return (await tx.get<SqliteRow>(probe.sql, ...probe.params)) !== undefined;
+	});
 }
 
 async function hasAnyRow(tx: SqliteExecutor, dialect: StorageDialect, table: string): Promise<boolean> {
