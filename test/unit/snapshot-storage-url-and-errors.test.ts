@@ -551,6 +551,24 @@ describe("snapshot storage URL canonical form and error text", () => {
 		assertRefused("az://acct1/cont/p?");
 	});
 
+	it("refuses account, bucket, and container names that only turn into ASCII when lowercased", () => {
+		for (const url of [
+			"s3://\u212Aucket/p",
+			"gs://\u212Aucket/p",
+			"az://\u212Aacct1/cont/p",
+			"abfss://cont@\u212Aacct1.dfs.core.windows.net/p",
+			"https://\u212Aacct1.blob.core.windows.net/cont/p",
+			"az://acct1/\u212Aont/p",
+			"az://acct1/%E2%84%AAont/p",
+			"https://acct1.blob.core.windows.net/\u212Aont/p",
+			"abfss://\u212Aont@acct1.dfs.core.windows.net/p",
+		]) {
+			assertRefused(url);
+		}
+		const upper = parseSnapshotStorageUrl("abfss://CONT@ACCT1.DFS.CORE.WINDOWS.NET/P");
+		assert.equal(upper.canonicalUrl, "abfss://cont@acct1.dfs.core.windows.net/P");
+	});
+
 	it("accepts only file URLs that name an absolute folder below the filesystem root", () => {
 		const refused = [
 			"file://",
@@ -561,6 +579,8 @@ describe("snapshot storage URL canonical form and error text", () => {
 			"file:/var/atomic",
 			"file:///",
 			"file:////",
+			"file:////var/atomic",
+			"file:////C:/snapshots",
 			"file://localhost",
 			"file://localhost/",
 			"file://server/share",

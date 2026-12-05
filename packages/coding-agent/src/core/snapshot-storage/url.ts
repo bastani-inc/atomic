@@ -176,6 +176,11 @@ function assertNoEmbeddedCredentials(
 	}
 }
 
+/** Lowercases ASCII letters only, so a letter such as U+212A KELVIN SIGN never becomes a valid ASCII name. */
+function asciiLowerCase(text: string): string {
+	return text.replace(/[A-Z]/gu, (letter) => letter.toLowerCase());
+}
+
 /** Percent-encodes every character outside RFC 3986 `pchar`, so one decode returns the segment. */
 function encodePathSegment(segment: string): string {
 	return encodeURIComponent(segment).replace(/%(?:24|26|2B|2C|3A|3B|3D|40)/gu, (pchar) => decodeURIComponent(pchar));
@@ -299,12 +304,20 @@ function parseLocalStorageUrl(
 	source: SnapshotConfigSource,
 	field: string,
 ): ParsedLocalStorageUrl {
-	const lowerHost = host.toLowerCase();
+	const lowerHost = asciiLowerCase(host);
 	if (lowerHost !== "" && lowerHost !== "localhost") {
 		invalidUrl(
 			source,
 			field,
 			"Local snapshot storage URL must point to a folder on this machine, not a remote host",
+			LOCAL_PATH_HINT,
+		);
+	}
+	if (rawPath.startsWith("//")) {
+		invalidUrl(
+			source,
+			field,
+			"Local snapshot storage URL must have exactly three slashes before the path; UNC paths are not supported",
 			LOCAL_PATH_HINT,
 		);
 	}
@@ -402,7 +415,7 @@ export function parseSnapshotStorageUrl(
 
 	if (scheme === "s3" || scheme === "gs") {
 		const bucket = validateBucketOrContainerName(
-			host.toLowerCase(),
+			asciiLowerCase(host),
 			scheme === "s3" ? "S3 bucket" : "GCS bucket",
 			source,
 			field,
@@ -415,7 +428,7 @@ export function parseSnapshotStorageUrl(
 	}
 
 	if (scheme === "abfss" || scheme === "abfs") {
-		const adlsMatch = /^([a-z0-9]{3,24})\.(dfs|blob)\.core\.windows\.net$/u.exec(host.toLowerCase());
+		const adlsMatch = /^([a-z0-9]{3,24})\.(dfs|blob)\.core\.windows\.net$/u.exec(asciiLowerCase(host));
 		if (!userinfo || !adlsMatch) {
 			invalidUrl(
 				source,
@@ -436,7 +449,7 @@ export function parseSnapshotStorageUrl(
 			);
 		}
 		const account = validateAzureAccountName(adlsMatch[1]!, source, field);
-		const container = validateBucketOrContainerName(containerName.toLowerCase(), "Azure container", source, field);
+		const container = validateBucketOrContainerName(asciiLowerCase(containerName), "Azure container", source, field);
 		return {
 			storageType: "azure",
 			account,
@@ -453,11 +466,11 @@ export function parseSnapshotStorageUrl(
 	let isAdlsGen2 = false;
 	let missingContainerHint: string;
 	if (scheme === "az") {
-		account = validateAzureAccountName(host.toLowerCase(), source, field);
+		account = validateAzureAccountName(asciiLowerCase(host), source, field);
 		authorityForUrl = `az://${account}`;
 		missingContainerHint = "Use az://<account>/<container>[/<prefix>], for example az://myaccount/atomic-snapshots.";
 	} else {
-		const azureMatch = /^([a-z0-9]{3,24})\.(blob|dfs)\.core\.windows\.net$/u.exec(host.toLowerCase());
+		const azureMatch = /^([a-z0-9]{3,24})\.(blob|dfs)\.core\.windows\.net$/u.exec(asciiLowerCase(host));
 		if (!azureMatch) {
 			invalidUrl(
 				source,
@@ -477,7 +490,7 @@ export function parseSnapshotStorageUrl(
 	if (containerName === undefined) {
 		invalidUrl(source, field, "Azure snapshot storage URL is missing a container name", missingContainerHint);
 	}
-	const container = validateBucketOrContainerName(containerName.toLowerCase(), "Azure container", source, field);
+	const container = validateBucketOrContainerName(asciiLowerCase(containerName), "Azure container", source, field);
 	return {
 		storageType: "azure",
 		account,
