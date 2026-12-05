@@ -7,6 +7,10 @@
 - Added `atomic blockdiff create|apply|view|probe` CLI commands for creating, applying, inspecting, and probing block-level `.bdiff` file diffs (derived from [CognitionAI/blockdiff](https://github.com/CognitionAI/blockdiff) at commit `8d10a60bfb31a9dd773843395e9ab3d7bb6dff9c`). Uses probe-verified metadata-only CoW extent diffing on Linux XFS (`reflink=1`) and btrfs and portable 4 KiB content diffing on macOS, Windows, and other Linux filesystems, with strict input validation, `--no-base` compact interop, `--verify` read-back hashing, and atomic temp-file writes.
 - Exported `isSearchToolResult`, `createTodoToolDefinition`, and `TodoToolDetails` from `@bastani/atomic` alongside the other built-in tool result guards, tool definition factories, and detail types ([#7040](https://github.com/bastani-inc/atomic/pull/7040))
 
+### Fixed
+
+- Updated the bundled `minimatch` dependency to 11.0.10, which fixes a shared pattern cache that one call passing a `__proto__` key in its options could poison, so later calls with the same pattern and no options matched with the first call's settings ([GHSA-3924-r96c-gp9w](https://github.com/advisories/GHSA-3924-r96c-gp9w)). Atomic passes only fixed options to `minimatch`, so it was not exposed (PRLINK)
+
 ## [0.10.31] - 2026-12-05
 
 Atomic keeps Intercom responsive when brokers share PostgreSQL.
