@@ -336,22 +336,73 @@ describe("background removal of snapshot data from older versions", () => {
 		}
 	});
 
-	test("a store without any table of the older snapshot format is left alone", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "atomic-legacy-sweep-none-"));
+	test("old entries in a store without the older snapshot tables, as after importing sessions, are removed too", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "atomic-legacy-sweep-imported-"));
 		tempDirs.push(dir);
 		const db = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
 		try {
-			await db.exec(
-				"CREATE TABLE session_entries (session_id TEXT NOT NULL, seq INTEGER NOT NULL, entry_id TEXT NOT NULL, entry_json TEXT NOT NULL, PRIMARY KEY (session_id, seq)) STRICT",
-			);
-			const result = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db));
-			assert.equal(result.done, true);
-			assert.equal(result.scannedRows, 0);
-			const tables = await db.all<{ name: string }>("SELECT name FROM sqlite_schema WHERE type = 'table'");
+			const nowMs = Date.now();
+			await db.exec(LEGACY_SNAPSHOT_SQLITE_SCHEMA);
+			for (const table of [
+				"snapshot_blobs",
+				"snapshot_blob_chunks",
+				"snapshot_session_records",
+				"snapshot_session_refs",
+				"snapshot_run_refs",
+				"snapshot_run_state",
+				"snapshot_carried_refs",
+				"snapshot_collection",
+				"session_capture_headings",
+			]) {
+				await db.exec(`DROP TABLE ${table}`);
+			}
+			await insertLegacySession(db, "imported", new Date(nowMs - 3 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString());
+			await insertMessageEntry(db, "imported", 1);
+			await insertLegacySnapshotEntry(db, "imported", 2, [], { indexed: false });
+
+			const first = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), { nowMs });
+			assert.equal(first.tombstonedEntries, 1);
+			assert.equal(first.done, true);
+			assert.equal(await countLegacyEntries(db), 0);
+			const tables = await db.all<{ name: string }>("SELECT name FROM sqlite_schema WHERE name LIKE 'snapshot_%'");
 			assert.deepEqual(
 				tables.map((row) => row.name),
-				["session_entries"],
+				["snapshot_session_links", "snapshot_index_sources"],
+				"the cleanup creates no table",
 			);
+
+			// After a clean walk a pass reads only rows added since, and finds an old entry imported later.
+			const idle = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), { nowMs });
+			assert.equal(idle.scannedRows, 0);
+			await insertLegacySession(
+				db,
+				"imported-later",
+				new Date(nowMs - 3 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString(),
+			);
+			await insertMessageEntry(db, "imported-later", 1);
+			await insertLegacySnapshotEntry(db, "imported-later", 2, [], { indexed: false });
+			const later = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), { nowMs });
+			assert.equal(later.scannedRows, 2, "only the rows added since the last walk are read");
+			assert.equal(later.tombstonedEntries, 1);
+			assert.equal(await countLegacyEntries(db), 0);
+		} finally {
+			await db.close();
+		}
+	});
+
+	test("a pass counts the sessions whose own entries it removed, apart from the forks whose cached state it reset", async () => {
+		const db = await openLegacyStore();
+		try {
+			const nowMs = Date.now();
+			const oldIso = new Date(nowMs - 3 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString();
+			await insertLegacySession(db, "parent", oldIso);
+			await insertLegacySnapshotEntry(db, "parent", 1, [blobHash(1)]);
+			await insertLegacySession(db, "child", oldIso);
+			await db.run("INSERT INTO session_fork_lineage VALUES ('child', 'parent', 1, 'gen-1')");
+
+			const result = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), { nowMs });
+			assert.equal(result.sessionsTouched, 1);
+			assert.deepEqual([...(result.touchedSessionIds ?? [])].sort(), ["child", "parent"]);
 		} finally {
 			await db.close();
 		}
