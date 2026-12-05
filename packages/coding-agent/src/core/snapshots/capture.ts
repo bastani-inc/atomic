@@ -272,7 +272,8 @@ function defaultWriterId(): string {
 function sdkOptionsToRawInput(sdk: SnapshotSdkOptions | undefined): RawSnapshotSettingsInput | undefined {
 	if (!sdk) return undefined;
 	return {
-		...(sdk.enabled !== undefined ? { enabled: sdk.enabled } : {}),
+		...(sdk.on !== undefined ? { on: sdk.on } : {}),
+		...("enabled" in sdk ? { enabled: (sdk as { readonly enabled?: unknown }).enabled } : {}),
 		...(sdk.storage !== undefined ? { storage: sdk.storage } : {}),
 		...(sdk.baseStorage !== undefined ? { baseStorage: sdk.baseStorage } : {}),
 		...(sdk.engine !== undefined ? { engine: sdk.engine } : {}),
@@ -379,14 +380,14 @@ export async function resolveEffectiveSnapshotConfig(
  * Whether snapshots were turned on, read leniently through the same trusted layers as `resolveEffectiveSnapshotConfig`,
  * for reports that must still say what was asked for when another snapshot setting does not resolve.
  */
-export async function resolveEffectiveSnapshotEnabledRequest(
+export async function resolveEffectiveSnapshotsOnRequest(
 	options: EffectiveSnapshotConfigOptions,
-): Promise<{ readonly enabled: boolean; readonly source: SnapshotSettingLayer }> {
+): Promise<{ readonly on: boolean; readonly source: SnapshotSettingLayer }> {
 	try {
 		const { settings, overrides } = await loadSnapshotSettingLayers(options);
-		return settings.getSnapshotEnabledRequest(overrides);
+		return settings.getSnapshotsOnRequest(overrides);
 	} catch {
-		return { enabled: false, source: "default" };
+		return { on: false, source: "default" };
 	}
 }
 
@@ -1057,7 +1058,7 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 			chainOverride: options.chain,
 			requireStorageWhenEnabled: true,
 		});
-		if (!config.enabled) {
+		if (!config.on) {
 			return {
 				saved: false,
 				snapshotId: null,
@@ -1237,7 +1238,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		return { saved: false, omitted: [], error: toSnapshotError(error), ms: Math.round(performance.now() - started) };
 	}
 
-	if (!config.enabled) {
+	if (!config.on) {
 		return {
 			saved: false,
 			omitted: [],
@@ -2307,7 +2308,7 @@ export async function snapshotStatusInternal(
 		});
 	} catch (error) {
 		const err = toSnapshotError(error);
-		const request = await resolveEffectiveSnapshotEnabledRequest({
+		const request = await resolveEffectiveSnapshotsOnRequest({
 			cwd,
 			agentDir,
 			env,
@@ -2316,7 +2317,7 @@ export async function snapshotStatusInternal(
 			rpc: options.rpc,
 		});
 		return {
-			enabled: request.enabled,
+			on: request.on,
 			active: false,
 			source: request.source,
 			engine: "auto",
@@ -2424,9 +2425,9 @@ export async function snapshotStatusInternal(
 	}
 
 	return {
-		enabled: config.enabled,
+		on: config.on,
 		active: config.active && storageErr === undefined,
-		source: config.enabledSource,
+		source: config.onSource,
 		...(config.storage ? { storage: config.storage } : {}),
 		...(config.storageType ? { storageType: config.storageType } : {}),
 		storageSource: config.storageSource,

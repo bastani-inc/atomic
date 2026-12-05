@@ -35,8 +35,8 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 	it("enforces settings precedence, off-by-default, no-storage error, and secret refusal", () => {
 		// Off by default
 		const def = resolveSnapshotStorageConfig({ env: {}, agentDir: tempDir, cwd: tempDir });
-		assert.equal(def.enabled, false);
-		assert.equal(def.enabledSource, "default");
+		assert.equal(def.on, false);
+		assert.equal(def.onSource, "default");
 		assert.equal(def.storage, undefined);
 
 		// SPOT 1: global enables, env sets storage -> reports both sources accurately
@@ -46,8 +46,8 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 			agentDir: tempDir,
 			cwd: tempDir,
 		});
-		assert.equal(spot1.enabled, true);
-		assert.equal(spot1.enabledSource, "global");
+		assert.equal(spot1.on, true);
+		assert.equal(spot1.onSource, "global");
 		assert.equal(spot1.storage, "az://myacct/mycontainer/p1");
 		assert.equal(spot1.storageType, "azure");
 		assert.equal(spot1.storageSource, "env");
@@ -56,23 +56,23 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		const cliOff = resolveSnapshotStorageConfig({
 			globalSettings: { on: true, storage: "s3://bucket/p" },
 			env: { [ENV_SNAPSHOTS]: "1" },
-			cli: { enabled: false },
+			cli: { on: false },
 			agentDir: tempDir,
 			cwd: tempDir,
 		});
-		assert.equal(cliOff.enabled, false);
-		assert.equal(cliOff.enabledSource, "cli");
+		assert.equal(cliOff.on, false);
+		assert.equal(cliOff.onSource, "cli");
 
 		// SDK/RPC outranks CLI
 		const sdkOn = resolveSnapshotStorageConfig({
-			cli: { enabled: false },
-			sdk: { enabled: true, storage: "gs://my-bucket/prefix" },
+			cli: { on: false },
+			sdk: { on: true, storage: "gs://my-bucket/prefix" },
 			env: {},
 			agentDir: tempDir,
 			cwd: tempDir,
 		});
-		assert.equal(sdkOn.enabled, true);
-		assert.equal(sdkOn.enabledSource, "sdk");
+		assert.equal(sdkOn.on, true);
+		assert.equal(sdkOn.onSource, "sdk");
 		assert.equal(sdkOn.storageType, "gcs");
 
 		// Untrusted project settings are ignored
@@ -83,7 +83,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 			agentDir: tempDir,
 			cwd: tempDir,
 		});
-		assert.equal(untrusted.enabled, false);
+		assert.equal(untrusted.on, false);
 		assert.equal(untrusted.storage, undefined);
 
 		// SPOT 2: 0.10.31 settings with enabled=true and graceSeconds=0 leave snapshots off, with a notice for each key
@@ -93,7 +93,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 			agentDir: tempDir,
 			cwd: tempDir,
 		});
-		assert.equal(inspected.enabled, false);
+		assert.equal(inspected.on, false);
 		assert.equal(inspected.active, false);
 		assert.equal(inspected.storage, undefined);
 		assert.deepEqual(
@@ -174,7 +174,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		// 1. Default status is off, exit 0
 		const st0 = await run(["status", "--json"]);
 		assert.equal(st0.code, 0);
-		assert.equal(JSON.parse(st0.stdout).enabled, false);
+		assert.equal(JSON.parse(st0.stdout).on, false);
 
 		// 2. `atomic snapshots on` with no storage refuses with exit 1 and crisp wording naming `--storage`
 		const onFail = await run(["on"]);
@@ -212,7 +212,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		const checked = await run(["status", "--check", "--json"]);
 		assert.equal(checked.code, 0, checked.stderr);
 		const checkedJson = JSON.parse(checked.stdout);
-		assert.equal(checkedJson.enabled, true);
+		assert.equal(checkedJson.on, true);
 		assert.equal(checkedJson.storageType, "local");
 		assert.equal(checkedJson.check.ok, true);
 		assert.equal(checkedJson.check.canRead, true);
@@ -256,7 +256,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		});
 		assert.equal(envOff.code, 0);
 		const envOffJson = JSON.parse(envOff.stdout);
-		assert.equal(envOffJson.enabled, false);
+		assert.equal(envOffJson.on, false);
 		assert.equal(envOffJson.source, "env");
 		assert.equal(envOffJson.chain, "doc-env");
 
@@ -265,7 +265,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		});
 		assert.equal(cliWins.code, 0);
 		const cliWinsJson = JSON.parse(cliWins.stdout);
-		assert.equal(cliWinsJson.enabled, true);
+		assert.equal(cliWinsJson.on, true);
 		assert.equal(cliWinsJson.source, "cli");
 
 		// 7b. Plain-text status prints the actual agentDir settings.json path (never hardcoded ~/.atomic/agent)
@@ -277,7 +277,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		const offOk = await run(["off"]);
 		assert.equal(offOk.code, 0);
 		const finalSt = await run(["status", "--json"]);
-		assert.equal(JSON.parse(finalSt.stdout).enabled, false);
+		assert.equal(JSON.parse(finalSt.stdout).on, false);
 	});
 
 	it("exposes snapshots state over RPC get_state and validates set_snapshots without leaking credentials", async () => {
@@ -318,11 +318,11 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		// 1. get_state reports snapshots off by default
 		const s0 = await handler({ id: "1", type: "get_state" });
 		assert.ok(s0?.success && s0.command === "get_state");
-		assert.equal(s0.data.snapshots?.enabled, false);
+		assert.equal(s0.data.snapshots?.on, false);
 		assert.equal(s0.data.snapshots?.source, "default");
 
-		// 2. set_snapshots({ enabled: true }) with no storage returns a structured snapshot_error
-		const noStore = await handler({ id: "2", type: "set_snapshots", enabled: true });
+		// 2. set_snapshots({ on: true }) with no storage returns a structured snapshot_error
+		const noStore = await handler({ id: "2", type: "set_snapshots", on: true });
 		assert.ok(noStore && !noStore.success);
 		assert.match(noStore.error, /no-storage/);
 		assert.equal(noStore.errorCode, "snapshot_error");
@@ -330,10 +330,18 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 			assert.equal(noStore.errorDetails.code, "no-storage");
 		}
 
+		const oldName = await handler({ id: "2a", type: "set_snapshots", enabled: true } as never);
+		assert.ok(oldName && !oldName.success);
+		assert.equal(oldName.errorCode, "snapshot_error");
+		assert.match(oldName.error, /^The set_snapshots option `enabled` is named `on`/);
+		if (oldName.errorCode === "snapshot_error") {
+			assert.equal(oldName.errorDetails.code, "invalid-setting");
+		}
+
 		const leakedSasUrl = await handler({
 			id: "2b",
 			type: "set_snapshots",
-			enabled: true,
+			on: true,
 			storage: "https://myacct.blob.core.windows.net/c/p?sig=leaked",
 		});
 		assert.ok(leakedSasUrl && !leakedSasUrl.success);
@@ -345,7 +353,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		const badUrl = await handler({
 			id: "2c",
 			type: "set_snapshots",
-			enabled: true,
+			on: true,
 			storage: "postgres://host/db",
 		});
 		assert.ok(badUrl && !badUrl.success);
@@ -358,7 +366,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		const enabled = await handler({
 			id: "3",
 			type: "set_snapshots",
-			enabled: true,
+			on: true,
 			storage: "az://myacct/mycontainer/doc1",
 			chain: "doc1",
 			credential: {
@@ -368,7 +376,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 			},
 		});
 		assert.ok(enabled?.success && enabled.command === "set_snapshots");
-		assert.equal(enabled.data.enabled, true);
+		assert.equal(enabled.data.on, true);
 		assert.equal(enabled.data.source, "rpc");
 		assert.equal(enabled.data.storage, "az://myacct/mycontainer/doc1");
 		assert.equal(enabled.data.storageSource, "rpc");
@@ -384,7 +392,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 
 		const s1 = await handler({ id: "4", type: "get_state" });
 		assert.ok(s1?.success && s1.command === "get_state");
-		assert.equal(s1.data.snapshots?.enabled, true);
+		assert.equal(s1.data.snapshots?.on, true);
 		assert.equal(s1.data.snapshots?.source, "rpc");
 		assert.equal(s1.data.snapshots?.storage, "az://myacct/mycontainer/doc1");
 		assert.equal(s1.data.snapshots?.chain, "doc1");
@@ -400,7 +408,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		const persisted = await handler({
 			id: "5",
 			type: "set_snapshots",
-			enabled: true,
+			on: true,
 			storage: "az://myacct/mycontainer/doc1",
 			persist: true,
 		});
@@ -452,7 +460,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 			);
 			assert.match(text.stdout, /bad-storage-url/);
 			const json = JSON.parse((await run(["status", "--json"], env)).stdout) as Record<string, unknown>;
-			assert.equal(json.enabled, true);
+			assert.equal(json.on, true);
 			assert.equal(json.active, false);
 			assert.equal(json.source, "env");
 			assert.equal((json.configError as { code: string }).code, "bad-storage-url");
@@ -539,7 +547,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 						text.stdout,
 					);
 					const json = JSON.parse((await run(["status", "--json"], env)).stdout) as Record<string, unknown>;
-					assert.equal(json.enabled, true);
+					assert.equal(json.on, true);
 					assert.equal(json.active, false);
 					assert.equal((json.configError as { code: string }).code, "access-denied");
 
@@ -561,7 +569,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 				string,
 				unknown
 			>;
-			assert.equal(json.enabled, false);
+			assert.equal(json.on, false);
 			assert.equal((await run(["status", "--worktree"])).code, 2);
 		});
 	});

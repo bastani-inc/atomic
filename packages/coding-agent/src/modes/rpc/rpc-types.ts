@@ -249,7 +249,7 @@ export type RpcCommand =
 	| {
 			id?: string;
 			type: "set_snapshots";
-			enabled?: boolean;
+			on?: boolean;
 			storage?: string | null;
 			chain?: string | null;
 			credential?: import("../../core/snapshot-storage/types.js").SnapshotCredential;
@@ -405,13 +405,13 @@ export interface RpcResourceExtension {
 
 export interface RpcSnapshotsState {
 	/**
-	 * Whether snapshots are turned on, as the highest layer that says so asks: RPC or SDK `enabled`, `--snapshots`,
+	 * Whether snapshots are turned on, as the highest layer that says so asks: RPC or SDK `on`, `--snapshots`,
 	 * `ATOMIC_SNAPSHOTS`, or `snapshots.on` in settings.json.
 	 */
-	readonly enabled: boolean;
+	readonly on: boolean;
 	/** True only when snapshots are turned on AND snapshot storage is valid: snapshots are being saved. */
 	readonly active: boolean;
-	/** The layer `enabled` came from. */
+	/** The layer `on` came from. */
 	readonly source: import("../../core/snapshot-storage/config.js").SnapshotSettingLayer;
 	readonly storage?: string;
 	readonly storageType?: import("../../core/snapshot-storage/types.js").SnapshotStorageKind;

@@ -27,6 +27,7 @@ import {
 	type SnapshotMountController,
 	type SnapshotRestoreReport,
 	type SnapshotSaveReport,
+	type SnapshotSdkOptions,
 	type SnapshotStatusReport,
 	saveSnapshot,
 	snapshotHead,
@@ -51,9 +52,9 @@ export const publicSnapshotFunctions = [
 export const entryTypes: readonly string[] = [SNAPSHOT_POINTER_CUSTOM_TYPE, LEGACY_SNAPSHOT_TOMBSTONE_TYPE];
 
 export function describeStatus(status: SnapshotStatusReport): string {
-	// `enabled` is what was asked for; `active` says whether anything is being saved.
+	// `on` is what was asked for; `active` says whether anything is being saved.
 	const saving: boolean = status.active;
-	const turnedOn: boolean = status.enabled;
+	const turnedOn: boolean = status.on;
 	return `${turnedOn ? "on" : "off"}/${saving ? "saving" : "not saving"}/${status.configError?.code ?? "ok"}`;
 }
 
@@ -69,6 +70,9 @@ export type Reports = SnapshotSaveReport | SnapshotRestoreReport | SnapshotHeadR
 export type Handle = Pick<AgentSessionSnapshotsHandle, "save" | "status" | "head">;
 export type RestoreForce = NonNullable<RestoreSnapshotOptions["force"]>;
 export type Controller = SnapshotMountController;
+export const turnOn: SnapshotSdkOptions = { on: true, storage: "file:///srv/snapshots" };
+// @ts-expect-error the 0.10 name `enabled` is not a snapshot option
+export const oldName: SnapshotSdkOptions = { enabled: true };
 
 // Internals are not part of the package root.
 // @ts-expect-error internal save entry point

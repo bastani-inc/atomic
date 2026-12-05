@@ -13,8 +13,8 @@ import { CACHE_WARMING_MODES, type CacheWarmingMode } from "./settings-types.ts"
 import {
 	type RawSnapshotSettingsInput,
 	type ResolvedSnapshotStorageConfig,
-	resolveSnapshotEnabledRequest,
 	resolveSnapshotStorageConfig,
+	resolveSnapshotsOnRequest,
 	type SnapshotConfigResolutionInput,
 	type SnapshotSettingLayer,
 } from "./snapshot-storage/config.js";
@@ -116,16 +116,16 @@ interface SettingsManagerBasicAccessors {
 		options?: { readonly requireStorageWhenEnabled?: boolean },
 	): ResolvedSnapshotStorageConfig;
 	/** Whether the highest layer turns snapshots on, read leniently for `status` when other settings do not resolve. */
-	getSnapshotEnabledRequest(
+	getSnapshotsOnRequest(
 		overrides?: Pick<SnapshotConfigResolutionInput, "env" | "cli" | "sdk" | "rpc" | "agentDir" | "cwd">,
-	): { readonly enabled: boolean; readonly source: SnapshotSettingLayer };
+	): { readonly on: boolean; readonly source: SnapshotSettingLayer };
 	/**
 	 * Persists whether snapshots are on (as `snapshots.on`, removing the ignored 0.10 key `snapshots.enabled`),
 	 * `snapshots.storage`, or `snapshots.chain` to global or project settings.json.
 	 */
 	setSnapshotStorageSettings(
 		patch: {
-			readonly enabled?: boolean;
+			readonly on?: boolean;
 			readonly storage?: string | null;
 			readonly chain?: string | null;
 		},
@@ -579,9 +579,9 @@ const basicAccessors: SettingsManagerBasicAccessors = {
 		);
 	},
 
-	getSnapshotEnabledRequest(overrides) {
+	getSnapshotsOnRequest(overrides) {
 		const state = settingsInternals(this);
-		return resolveSnapshotEnabledRequest({
+		return resolveSnapshotsOnRequest({
 			globalSettings: state.globalSettings.snapshots as RawSnapshotSettingsInput | undefined,
 			projectSettings: state.projectSettings.snapshots as RawSnapshotSettingsInput | undefined,
 			projectTrusted: state.projectTrusted,
@@ -596,8 +596,8 @@ const basicAccessors: SettingsManagerBasicAccessors = {
 		}
 		const applyPatch = (existing: Settings["snapshots"] | undefined): NonNullable<Settings["snapshots"]> => {
 			const next: Record<string, unknown> = { ...(existing ?? {}) };
-			if (patch.enabled !== undefined) {
-				next.on = patch.enabled;
+			if (patch.on !== undefined) {
+				next.on = patch.on;
 				delete next.enabled;
 			}
 			if (patch.storage === null) delete next.storage;

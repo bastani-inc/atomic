@@ -493,16 +493,16 @@ export type SnapshotRestoreReport =
 
 export interface SnapshotStatusReport {
 	/**
-	 * Whether snapshots are turned on, as the highest layer that says so asks: RPC or SDK `enabled`, `--snapshots`,
+	 * Whether snapshots are turned on, as the highest layer that says so asks: RPC or SDK `on`, `--snapshots`,
 	 * `ATOMIC_SNAPSHOTS`, or `snapshots.on` in settings.json.
 	 */
-	readonly enabled: boolean;
+	readonly on: boolean;
 	/**
-	 * True only when snapshots are turned on AND snapshot storage is valid: snapshots are being saved. When `enabled` is
-	 * true and `active` is false, nothing is saved and `configError` says why.
+	 * True only when snapshots are turned on AND snapshot storage is valid: snapshots are being saved. When `on` is true
+	 * and `active` is false, nothing is saved and `configError` says why.
 	 */
 	readonly active: boolean;
-	/** The layer `enabled` came from. */
+	/** The layer `on` came from. */
 	readonly source: SnapshotSettingLayer;
 	readonly storage?: string;
 	readonly storageType?: SnapshotStorageKind;
@@ -561,7 +561,8 @@ export interface SnapshotStatusReport {
 }
 
 export interface SnapshotSdkOptions {
-	readonly enabled?: boolean;
+	/** Turn worktree snapshots on (or off) for this session or call. */
+	readonly on?: boolean;
 	readonly storage?: string;
 	readonly baseStorage?: string;
 	readonly engine?: BlockdiffEngine;

@@ -545,7 +545,7 @@ InteractiveModeBase.prototype.handleToolsCommand = async function (this: Interac
 InteractiveModeBase.prototype.handleSessionSnapshotCommand = async function (this: InteractiveModeBase): Promise<void> {
 	const status = await this.session.snapshots.status();
 	const lines = [theme.bold("Worktree Snapshots"), ""];
-	if (status.enabled && !status.active) {
+	if (status.on && !status.active) {
 		const storageState =
 			status.configError === undefined || status.configError.code === "no-storage"
 				? "not configured"

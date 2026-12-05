@@ -180,7 +180,7 @@ console.log(JSON.stringify({ sessionId, snapshotId: capture.snapshot.id }));
 					model,
 					noTools: "all",
 					builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
-					snapshots: { enabled: true, storage: pathToFileURL(storageDir).href },
+					snapshots: { on: true, storage: pathToFileURL(storageDir).href },
 				});
 				try {
 					// Zero writes before first prompt, truthful older-format notice!

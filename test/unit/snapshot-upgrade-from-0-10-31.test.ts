@@ -106,7 +106,7 @@ describe("upgrading from Atomic 0.10.31: a leftover snapshots.enabled never turn
 			);
 			assert.doesNotMatch(text.stdout, /^Snapshots: on/m);
 			const json = JSON.parse((await cli(["status", "--json"], repo, agentDir)).stdout) as Record<string, unknown>;
-			assert.equal(json.enabled, false);
+			assert.equal(json.on, false);
 			assert.equal(json.active, false);
 			assert.equal(json.source, "default");
 			assert.equal(json.configError, null);
@@ -155,7 +155,7 @@ describe("upgrading from Atomic 0.10.31: a leftover snapshots.enabled never turn
 			);
 
 			const status = await created.session.snapshots.status();
-			assert.equal(status.enabled, false);
+			assert.equal(status.on, false);
 			assert.equal(status.active, false);
 			assert.equal(status.configError, undefined);
 
@@ -168,7 +168,7 @@ describe("upgrading from Atomic 0.10.31: a leftover snapshots.enabled never turn
 			});
 			const state = await handler({ id: "1", type: "get_state" });
 			assert.ok(state?.success && state.command === "get_state");
-			assert.equal(state.data.snapshots?.enabled, false);
+			assert.equal(state.data.snapshots?.on, false);
 			assert.equal(state.data.snapshots?.active, false);
 			assert.equal(state.data.snapshots?.configError, undefined);
 
@@ -194,7 +194,7 @@ describe("upgrading from Atomic 0.10.31: a leftover snapshots.enabled never turn
 			string,
 			unknown
 		>;
-		assert.equal(afterStorage.enabled, false);
+		assert.equal(afterStorage.on, false);
 		assert.equal(afterStorage.active, false);
 		assert.equal(afterStorage.storage, storage);
 
@@ -206,7 +206,7 @@ describe("upgrading from Atomic 0.10.31: a leftover snapshots.enabled never turn
 		assert.equal(settings.snapshots.on, true);
 		assert.equal("enabled" in settings.snapshots, false);
 		const afterOn = JSON.parse((await cli(["status", "--json"], repo, agentDir)).stdout) as Record<string, unknown>;
-		assert.equal(afterOn.enabled, true);
+		assert.equal(afterOn.on, true);
 		assert.equal(afterOn.active, true);
 		assert.equal(afterOn.removedSettings, null);
 	});
@@ -215,7 +215,7 @@ describe("upgrading from Atomic 0.10.31: a leftover snapshots.enabled never turn
 		const agentDir = makeTempDir("atomic-fresh-agent-");
 		const repo = makeTempDir("atomic-fresh-repo-");
 		const json = JSON.parse((await cli(["status", "--json"], repo, agentDir)).stdout) as Record<string, unknown>;
-		assert.equal(json.enabled, false);
+		assert.equal(json.on, false);
 		assert.equal(json.active, false);
 		assert.equal(json.source, "default");
 		assert.equal(json.configError, null);

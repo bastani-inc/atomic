@@ -97,7 +97,7 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 	test("snapshots on with S3 storage whose credentials are missing: the session opens and the notice says why", async () => {
 		const missingCredentials = join(tmpdir(), "atomic-no-such-credential-file.json");
 		const { session, snapshotRestore } = await openSession({
-			enabled: true,
+			on: true,
 			storage: "s3://example-bucket/worktrees",
 			credentialFile: missingCredentials,
 		});
@@ -118,7 +118,7 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 	});
 
 	test("snapshots turned on without storage: one notice that names every way to set storage, and turn ends write nothing", async () => {
-		const { session, snapshotRestore, cwd, agentDir, faux } = await openSession({ enabled: true });
+		const { session, snapshotRestore, cwd, agentDir, faux } = await openSession({ on: true });
 		assert.ok(snapshotRestore?.status === "conversation-only", JSON.stringify(snapshotRestore));
 		assert.equal(snapshotRestore.why, "no-storage");
 
@@ -128,7 +128,7 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 		const notice = events[0]?.type === "snapshot_restored" ? (events[0].notice ?? "") : "";
 		assert.match(
 			notice,
-			/^Snapshots are turned on by the SDK option snapshots\.enabled, but no snapshot storage is set, so no snapshots are being saved/,
+			/^Snapshots are turned on by the SDK option snapshots\.on, but no snapshot storage is set, so no snapshots are being saved/,
 		);
 		for (const surface of [
 			/atomic snapshots on --storage <url>/,
@@ -169,7 +169,7 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 
 	test("a turn-end save that keeps failing is reported once per error code until the settings change", async () => {
 		const storageDir = makeTempDir("atomic-snap-open-store-");
-		const { session } = await openSession({ enabled: true, storage: pathToFileURL(storageDir).href });
+		const { session } = await openSession({ on: true, storage: pathToFileURL(storageDir).href });
 		const internal = session as unknown as AgentSessionInternalSurface;
 		const events = snapshotEvents(session);
 
@@ -190,7 +190,7 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 		assert.equal(manual.saved, false);
 		assert.equal(events.filter((event) => event.type === "snapshot_save_failed").length, 2);
 
-		setRuntimeSnapshotsOverride.call(session, { enabled: true, storage: pathToFileURL(storageDir).href });
+		setRuntimeSnapshotsOverride.call(session, { on: true, storage: pathToFileURL(storageDir).href });
 		await runSessionSnapshotSave(internal, { reason: "turn-end", allowWhileTurnFinishing: true });
 		assert.equal(events.filter((event) => event.type === "snapshot_save_failed").length, 3);
 	});
@@ -198,7 +198,7 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 	test("snapshots on with storage in a folder that is not a snapshot worktree: one notice says how to make one", async () => {
 		const storageDir = makeTempDir("atomic-snap-open-store-");
 		const { session, snapshotRestore } = await openSession({
-			enabled: true,
+			on: true,
 			storage: pathToFileURL(storageDir).href,
 		});
 		assert.equal(snapshotRestore?.status, "none", JSON.stringify(snapshotRestore));
@@ -212,7 +212,7 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 	});
 
 	test("snapshots off: the session opens without a notice and nothing is written", async () => {
-		const { session, snapshotRestore, agentDir } = await openSession({ enabled: false });
+		const { session, snapshotRestore, agentDir } = await openSession({ on: false });
 		assert.ok(snapshotRestore?.status === "conversation-only");
 		assert.equal(snapshotRestore.why, "snapshots-off");
 		const events = snapshotEvents(session);
@@ -247,7 +247,7 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 			/^`snapshots\.enabled` is the switch of Atomic 0\.10's older snapshots and no longer turns snapshots on\./,
 		);
 		const status = await created.session.snapshots.status();
-		assert.equal(status.enabled, false);
+		assert.equal(status.on, false);
 		assert.equal(status.active, false);
 		assert.deepEqual(
 			filesUnder(agentDir).filter((path) => /snapshot/i.test(path)),

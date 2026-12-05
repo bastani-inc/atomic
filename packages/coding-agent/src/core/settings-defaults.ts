@@ -19,7 +19,7 @@ export const SETTINGS_DEFAULTS = {
 		enabled: true,
 	},
 	snapshots: {
-		enabled: false,
+		on: false,
 		imageSizeBytes: 20 * 1024 * 1024 * 1024,
 		maxDiffBytes: 4 * 1024 * 1024 * 1024,
 		chunkSizeBytes: 8 * 1024 * 1024,
