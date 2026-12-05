@@ -283,6 +283,24 @@ describe("prepared base repository checkout", () => {
 		assert.deepEqual(filesUnderGitDirContaining(dir, ["s3cret"]), []);
 	});
 
+	test("refuses a repository URL that would be read as a git option", async () => {
+		const source = makeSourceRepo();
+		const dir = emptyMountedVolume();
+		const marker = join(source.root, "ran");
+
+		await assert.rejects(
+			checkoutBaseRepository({
+				dir,
+				repoUrl: `--upload-pack=touch ${marker}`,
+				originUrl: undefined,
+				env: source.env,
+			}),
+			(error: unknown) => error instanceof SnapshotError && error.code === "invalid-setting",
+		);
+		assert.equal(existsSync(marker), false);
+		assert.equal(existsSync(join(dir, ".git")), false);
+	});
+
 	test("refuses a ref that would be read as a git option", async () => {
 		const source = makeSourceRepo();
 		const dir = emptyMountedVolume();
