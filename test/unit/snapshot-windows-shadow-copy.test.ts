@@ -8,6 +8,7 @@ import { initSnapshotWorktree, prepareSnapshotBase, type SnapshotMountController
 import { afterEach, describe, test } from "vitest";
 import {
 	windowsCheckpointImageScript,
+	windowsLeftoverShadowCleanupScript,
 	windowsReleaseCheckpointScript,
 	windowsShadowCopyProbeScript,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
@@ -141,6 +142,50 @@ describe("saving a mounted Windows worktree through a shadow copy", () => {
 		assert.deepEqual(calls, ["checkpoint"]);
 	});
 
+	test("a save that has to detach says why it couldn't copy the image when the detach is refused", async () => {
+		const root = makeTempDir("atomic-vss-busy-");
+		const calls: string[] = [];
+		const controller: SnapshotMountController = {
+			async mount() {
+				calls.push("mount");
+			},
+			async unmount() {
+				calls.push("unmount");
+				throw new SnapshotError({
+					code: "busy",
+					message: "Programs are using the folder: vim (pid 7).",
+					retryable: true,
+				});
+			},
+			async checkpoint() {
+				calls.push("checkpoint");
+				throw new SnapshotError({
+					code: "no-quick-copy",
+					message:
+						"Windows can't make a shadow copy of the worktree image here: the Volume Shadow Copy service is disabled.",
+				});
+			},
+		};
+
+		await assert.rejects(
+			withQuiescedImage(
+				controller,
+				context(root),
+				{ releaseMount: false, keepMountedAfterSave: true },
+				async () => 0,
+			),
+			(error: unknown) => {
+				assert.ok(error instanceof SnapshotError);
+				assert.equal(error.code, "busy");
+				assert.equal(error.retryable, true);
+				assert.match(error.message, /vim \(pid 7\)/u);
+				assert.match(error.message, /the Volume Shadow Copy service is disabled/u);
+				return true;
+			},
+		);
+		assert.deepEqual(calls, ["checkpoint", "unmount"]);
+	});
+
 	const powershell = findPowerShell();
 
 	test.skipIf(powershell === undefined)("the PowerShell for shadow copies parses", () => {
@@ -165,6 +210,20 @@ describe("saving a mounted Windows worktree through a shadow copy", () => {
 		);
 		assert.equal(parse(windowsReleaseCheckpointScript("{6E1E8B6A-2D4C-4C59-9B87-6E0D4F1B3A11}")), "");
 		assert.equal(parse(windowsShadowCopyProbeScript("C:\\Users\\O'Brien\\images")), "");
+		assert.equal(
+			parse(windowsLeftoverShadowCleanupScript("C:\\Users\\O'Brien\\images\\wt.vhdx", new Date(0).toISOString())),
+			"",
+		);
+		assert.equal(
+			parse(
+				windowsLeftoverShadowCleanupScript(
+					"C:\\images\\wt.vhdx",
+					new Date(0).toISOString(),
+					"{6E1E8B6A-2D4C-4C59-9B87-6E0D4F1B3A11}",
+				),
+			),
+			"",
+		);
 	});
 
 	test.skipIf(!isElevatedWindows())(
@@ -219,6 +278,31 @@ describe("saving a mounted Windows worktree through a shadow copy", () => {
 				assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
 				assert.equal(holder.exitCode, null);
 				assert.equal(readFileSync(join(worktree, "notes.txt"), "utf8"), "saved while in use\n");
+
+				// A shadow copy a crashed save left behind is deleted by the next copy of the same image.
+				const controller = createDefaultMountController("win32");
+				const copyContext = {
+					imagePath: init.imagePath,
+					mountPoint: worktree,
+					format: "vhdx-ntfs" as const,
+					chain: init.chain,
+					generation: 2,
+					baseId: prepared.base.baseId,
+				};
+				const leftover = await controller.checkpoint!(copyContext);
+				const next = await controller.checkpoint!(copyContext);
+				await controller.release!({ handle: next.handle });
+				const leftoverId = (leftover.handle as { readonly shadowId: string }).shadowId;
+				const remaining = spawnSync(
+					"powershell.exe",
+					[
+						"-NoProfile",
+						"-Command",
+						"@(Get-CimInstance -ClassName Win32_ShadowCopy | Where-Object { $_.ID -eq $env:ATOMIC_TEST_SHADOW }).Count",
+					],
+					{ encoding: "utf8", env: { ...process.env, ATOMIC_TEST_SHADOW: leftoverId } },
+				);
+				assert.equal(remaining.stdout.trim(), "0", remaining.stderr);
 			} finally {
 				holder.kill();
 			}
