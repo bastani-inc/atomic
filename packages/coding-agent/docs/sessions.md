@@ -147,7 +147,7 @@ The following keys control the session picker:
 | `Enter`, or `→` when search is empty | Resume selected session |
 | Type / `Esc` | Filter list or clear search; a second `Esc` closes the picker |
 | `Space` | Toggle preview when search is empty |
-| `Tab` | Toggle current folder vs. all folders |
+| `Tab` | Toggle between the current folder and all folders |
 | `Ctrl+P` / `Ctrl+S` / `Ctrl+N` | Toggle paths, sort mode, or named-only filter |
 | `Ctrl+R` | Rename session (submit empty to clear the display name) |
 | `Ctrl+D`, then `Enter` | Delete session with confirmation (`trash` CLI for JSONL when available, record delete for database stores; the active session can't be deleted) |

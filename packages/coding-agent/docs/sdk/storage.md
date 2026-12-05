@@ -19,7 +19,7 @@ For CLI setup, database role administration, migrations, and custom drivers, see
 
 Session storage keeps conversations, [snapshot storage](/worktree-snapshots/cloud-storage) (`snapshots.storage`) keeps worktree snapshots, and snapshot data never goes into session storage.
 
-### `@bastani/atomic` vs. `@bastani/atomic/storage`
+### `@bastani/atomic` versus `@bastani/atomic/storage`
 
 `@bastani/atomic` re-exports the entire `@bastani/atomic/storage` surface, so host applications can import from either entrypoint. Import directly from `@bastani/atomic/storage` in custom storage adapters, scripts, or utilities that only need SQLite handles, path helpers, or storage errors without loading the full agent runtime.
 
@@ -406,7 +406,7 @@ try {
 - **Strict close order:** Always close in order `await runtime.dispose()` (or `await session.dispose()`) → `await store.close()` → `await database.close()`.
 - **`SqlSessionStore.close()` semantics:** Closing a `SqlSessionStore` leaves the underlying caller-owned `SqliteDatabase` open so other stores can continue using it, and calling `store.close()` a second time throws `StoreClosedError`. (Stores opened by `StorageProvider` wrap `close()` idempotently and close provider-owned databases when the last store closes.)
 - **Avoid implicit store ownership with `SessionManager.create(cwd)`:** Calling `SessionManager.create(cwd)` or `SessionManager.continueRecent(cwd)` without a `SessionStore` resolves and opens an internal store on your behalf, and neither `createAgentSession()` nor `createAgentSessionRuntime()` closes that internally opened store on `dispose()`. In long-lived SDK hosts, always open the `SessionStore` explicitly (or pass `sessionStore`/`storage` directly to `createAgentSession()`) so no store handles or worker threads leak.
-- **Await every write:** Await every `SessionManager` mutation (`appendMessage`, `appendCustomEntry`, `appendSessionInfo`, etc.) — there is no `flush()`. See [`SessionManager` API](/session-format#sessionmanager-api).
+- **Await every write:** Await every `SessionManager` mutation (such as `appendMessage`, `appendCustomEntry`, and `appendSessionInfo`) — there is no `flush()`. See [`SessionManager` API](/session-format#sessionmanager-api).
 
 ## `resolveSessionStore()`, `StorageProvider`, and precedence
 
@@ -448,7 +448,7 @@ try {
 - Caller-owned `{ kind: "database", database }` handles are never closed by `StorageProvider`.
 - Opening `{ kind: "memory" }` through `StorageProvider` enables `<agentDir>/released-history/` spilling on `releaseSession()`.
 
-### `sessionStore` vs. `storage` precedence
+### `sessionStore` versus `storage` precedence
 
 When `createAgentSession()` chooses a session store, the first source set wins:
 

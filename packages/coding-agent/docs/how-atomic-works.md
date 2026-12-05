@@ -114,7 +114,7 @@ Atomic also ships its built-in integrations—[subagents](/subagents), [Intercom
 
 For lighter customization without writing TypeScript, use [skills](/skills), [prompt templates](/prompt-templates), [themes](/themes), and [Atomic packages](/packages).
 
-## Project trust vs. OS permissions
+## Project trust versus OS permissions
 
 Before loading project-controlled configuration, Atomic resolves a **project trust** decision for your working directory:
 
