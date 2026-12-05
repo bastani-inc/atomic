@@ -6,6 +6,8 @@ description: "Share Atomic sessions and Intercom across machines, teams, or CI w
 
 Use PostgreSQL when multiple machines need to share sessions and Intercom messages—such as a team, a CI fleet, or one person working across several computers. Every joined machine sees the same sessions and can message agents on other joined machines. For one person on one machine, keep the zero-setup [local SQLite](/storage/sqlite) store.
 
+PostgreSQL stores conversations, Intercom messages, and small worktree snapshot pointers. Worktree snapshot data itself (prepared bases, chunked diffs, manifests, and chain heads) lives in external object storage (`snapshots.storage`), never in PostgreSQL. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
+
 **Requirements:**
 
 - **PostgreSQL 16 or newer.** While the standalone `@bastani/atomic-storage-postgres` adapter connects to PostgreSQL 14+, Atomic's session store requires PostgreSQL 16 or newer (for `IS JSON` and `pg_input_is_valid`).
@@ -108,7 +110,11 @@ Run `atomic storage migrate` once as the owner role after upgrading Atomic and b
 - **Table tuning:** applies `fillfactor`, autovacuum thresholds, search index parameters, unlogged wake-up notices, and `lz4` compression where supported (see [Server tuning](/storage/postgres/tuning)). Each table tuning statement uses a 2-second `lock_timeout` and gracefully skips busy tables rather than failing the migration—re-run later if any table was reported busy.
 - **Search trigram index:** installs `pg_trgm` once allowed on managed providers (see [Managed PostgreSQL services](#managed-postgresql-services)).
 
-Running `atomic storage migrate` on an already up-to-date database is a no-op. Existing PostgreSQL databases where an earlier Atomic enabled the retired `--snapshot-cleanup` mode continue working without changes for both normal session writes and lazy cleanup of pre-0.11.0 snapshot data.
+Running `atomic storage migrate` on an already up-to-date database is a no-op.
+
+### Pre-0.11.0 snapshot cleanup compatibility {#enable-faster-worktree-snapshot-cleanup}
+
+Existing PostgreSQL databases upgraded from Atomic 0.10.x—including databases where an earlier Atomic enabled the retired `--snapshot-cleanup` mode—continue working without changes for normal session writes and lazy cleanup of pre-0.11.0 snapshot data (old `worktree_snapshot` entries are replaced in place with tombstones after a session's first prompt, and unreferenced legacy blobs sweep in the background after a 24-hour quiet window). Worktree snapshots stay off by default after upgrading until you configure `snapshots.storage` and turn them on.
 
 ### Share one database between teams
 

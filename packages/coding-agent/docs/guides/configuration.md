@@ -53,10 +53,13 @@ Set `ATOMIC_CODING_AGENT_DIR` to relocate `~/.atomic/agent/`. On Windows, the de
 | `~/.atomic/agent/blueprint.yaml` | Global environment setup blueprint for restored worktrees ([Resume on any machine](/guides/resume-on-any-machine)) |
 | `~/.atomic/agent/extensions/`, `skills/`, `prompts/`, `themes/` | User-level extensions, skills, prompt templates, and themes |
 | `~/.atomic/agent/sessions/` | Opt-in JSONL session files when JSONL session storage is selected ([JSONL storage](/storage/jsonl)) |
-| `~/.atomic/agent/worktree-snapshots/` | Local restored worktrees and snapshot cache ([Worktree snapshots](/worktree-snapshots)) |
-| `~/.atomic/agent/bin/`, `cache/` | Managed helper binaries (`fd`, `rg`, portable Git) and extension compile cache |
+| `~/.atomic/agent/snapshot-bases/` | Verified read-only (`0444`) prepared base disk images and stat stamps (`snapshots.baseCacheDir`) |
+| `~/.atomic/agent/snapshot-images/` | Active sparse worktree disk images and local chain and restore markers (`snapshots.imageDir`) |
+| `~/.atomic/agent/snapshot-cache/` | Verified local read-through cache for cloud snapshot storage ([Store snapshots in the cloud](/worktree-snapshots/cloud-storage)) |
+| `~/.atomic/agent/worktree-snapshots/` | Environment blueprint build logs, differential build ledger, and exported `$ENVRC` files ([Resume on any machine](/guides/resume-on-any-machine)) |
+| `~/.atomic/agent/bin/`, `cache/` | Managed helper binaries (`fd`, `rg`) and extension compile cache |
 | `~/.atomic/agent/atomic-debug.log` | Debug event log and `/debug` dumps ([Diagnostics and debugging](/development#debugging)) |
-| `~/.atomic/workflows/journal.sqlite` | Default local SQLite database for sessions and snapshots ([SQLite storage](/storage/sqlite)) |
+| `~/.atomic/workflows/journal.sqlite` | Default local SQLite database for session conversations ([SQLite storage](/storage/sqlite)); snapshot data lives in `snapshots.storage` |
 | `~/.atomic/web-search.json` | Web-access search provider settings and shortcuts ([Web access](/web-access)) |
 
 ### Project files (`.atomic/` and repository root)
@@ -71,7 +74,6 @@ Atomic checks `.atomic/` first, then legacy `.pi/` at lower precedence. The foll
 | `.atomic/SYSTEM.md`, `APPEND_SYSTEM.md` | Yes | Project system prompt replacement or appendix ([Add project instructions](/getting-started/project-instructions)) |
 | `.atomic/extensions/`, `skills/`, `prompts/`, `themes/`, `agents/` | Yes | Project-local extensions, skills, templates, themes, and custom subagents (legacy `.atomic/workflows/` is also trust-gated) |
 | `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md` | Yes | Project instructions at the repo root or subdirectories ([Add project instructions](/getting-started/project-instructions)) |
-| `.atomic/snapshot-ignore` | No | Extra `.gitignore`-style exclusions for worktree snapshots ([Worktree snapshots](/worktree-snapshots)) |
 | `.atomic/todos/` | No | File-based task items managed by the built-in `todo` tool ([Built-in tools](/tools)) |
 
 ## Create a global settings file {#example}

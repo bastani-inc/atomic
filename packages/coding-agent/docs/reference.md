@@ -30,7 +30,7 @@ The following pages specify provider resolution, model configuration, sessions a
 - [`models.json` field reference](/models-configuration): provider, model, override, and compatibility fields, including [remote compaction models](/models#remote-compaction-models).
 - [Session format](/session-format): JSON Lines (JSONL) format, entry types, and the `SessionManager` API.
 - [Compaction reference](/compaction/reference): parameters, compactor HTTP contract, saved boundaries, hooks, exports, branch summary format, settings, and historical formats.
-- [Worktree snapshots reference](/worktree-snapshots/reference): snapshot SDK API, `WorkspaceError` classes, retention and garbage collection, and environment-hash inputs.
+- [Worktree snapshots reference](/worktree-snapshots/reference): CLI/SDK/RPC mapping, SDK snapshot and base functions, mount-helper protocol, `SnapshotError` codes, Manifest v3 storage layout, and garbage collection.
 - [Storage](/storage): session storage selection, shared databases across machines, `atomic storage` commands, session export and import, and storage errors; see adapter details on [SQLite](/storage/sqlite), [JSONL](/storage/jsonl), [PostgreSQL](/storage/postgres), [`@bastani/atomic-storage-postgres`](/libraries/storage-postgres), [PgBouncer](/storage/postgres/pgbouncer), [server tuning](/storage/postgres/tuning), [custom adapters](/storage/custom-adapters), and [SDK session storage](/sdk/storage).
 - [Environment blueprints](/guides/resume-on-any-machine#set-the-environment-up-with-a-blueprint): `.atomic/blueprint.yaml` and `atomic blueprint cache-key`.
 
