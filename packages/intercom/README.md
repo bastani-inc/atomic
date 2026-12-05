@@ -434,7 +434,7 @@ Intercom stores runtime files in `~/.atomic/agent/intercom/`. Setting [`ATOMIC_C
 
 ## Limitations
 
-- **Local IPC by default:** Without [shared session storage](https://docs.bastani.ai/storage), Intercom connects sessions on the same machine only. Cross-machine messaging requires configuring a shared PostgreSQL session-storage adapter ([`@bastani/atomic-storage-postgres`](https://docs.bastani.ai/libraries/storage-postgres)).
+- **Local IPC by default:** Without [shared storage](https://docs.bastani.ai/storage), Intercom connects sessions on the same machine only. Cross-machine messaging requires configuring the PostgreSQL storage adapter ([`@bastani/atomic-storage-postgres`](https://docs.bastani.ai/libraries/storage-postgres)).
 - **No separate transcript file:** Messages save in Atomic session history rather than a dedicated Intercom inbox file.
 - **No attachments UI:** The `intercom` tool supports `file`, `snippet`, and `context` attachments, while the `Alt+M` compose overlay sends plain text only.
 - **Connected sessions only:** `intercom({ action: "list" })` shows sessions registered with the broker, not disconnected or offline Atomic processes.
