@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AuthStorage, createAgentSession, ModelRuntime, SessionManager, SqlSessionStore } from "@bastani/atomic";
@@ -8,6 +17,7 @@ import { afterEach, describe, test } from "vitest";
 import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
 import {
 	LEGACY_SWEEP_QUIET_WINDOW_MS,
+	sweepLegacySessionInJsonl,
 	sweepLegacySessionInSql,
 	sweepLegacySnapshotsBackgroundInSql,
 } from "../../packages/coding-agent/src/core/snapshots/legacy-cleanup.js";
@@ -555,6 +565,30 @@ describe("background removal in a JSONL session directory", () => {
 		utimesSync(sessionFile(dir, id), when, when);
 	};
 	const fileOf = (dir: string, id: string) => readFileSync(sessionFile(dir, id), "utf8");
+
+	test("rewriting a session file changes only the old entries' lines, byte for byte", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "atomic-legacy-jsonl-bytes-"));
+		tempDirs.push(dir);
+		const file = join(dir, "session.jsonl");
+		const message = Buffer.from(
+			`${JSON.stringify({ type: "message", id: "m1", parentId: null, timestamp: at, text: "caf\u00e9" })}\n`,
+		);
+		const old = Buffer.from(
+			`${JSON.stringify({ type: "worktree_snapshot", id: "w1", parentId: "m1", timestamp: at, root: "/repo" })}\n`,
+		);
+		// A last line cut off in the middle of a multi-byte character, as a crash can leave it.
+		const tornTail = Buffer.concat([Buffer.from('{"type":"message","id":"m2","text":"'), Buffer.from([0xe6, 0x97])]);
+		writeFileSync(file, Buffer.concat([message, old, tornTail]));
+
+		const result = await sweepLegacySessionInJsonl(file, {
+			withExclusiveAdvisoryLock: async (fn) => ({ acquired: true, value: await fn() }),
+		});
+		assert.equal(result.tombstonedEntries, 1);
+		const tombstone = Buffer.from(
+			`${JSON.stringify({ type: "custom", id: "w1", parentId: "m1", timestamp: at, customType: "atomic.snapshot.removed" })}\n`,
+		);
+		assert.deepEqual(readFileSync(file), Buffer.concat([message, tombstone, tornTail]));
+	});
 
 	test("a pass reads only files changed since the last pass that found everything clean", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "atomic-legacy-jsonl-pass-"));
