@@ -30,6 +30,8 @@ import { validateSessionEntryStructure } from "../../packages/coding-agent/src/c
 import { JsonlSessionStore } from "../../packages/coding-agent/src/core/storage/session/jsonl-session-store.js";
 import { bunExecutable, sleep } from "../helpers/runtime.js";
 
+/** End-to-end cases start sessions or child processes, which take far longer than the default test timeout. */
+const SPAWNING_TEST_TIMEOUT_MS = 60_000;
 const tempDirs: string[] = [];
 
 function makeTempDir(prefix: string): string {
@@ -44,7 +46,7 @@ afterEach(() => {
 	}
 });
 
-describe("legacy 0.10.31 snapshot lazy deletion invariants", () => {
+describe("lazy removal of snapshot data from 0.10.31", () => {
 	test("isLegacySnapshotEntry matches ONLY worktree_snapshot across all 14 entry types of 0.10.31, tombstones, and v2 pointers", () => {
 		const nonLegacyTypes = [
 			"message",
@@ -113,7 +115,7 @@ describe("legacy 0.10.31 snapshot lazy deletion invariants", () => {
 		}
 	});
 
-	test("tombstone preserves id, parentId, timestamp, is idempotent, and passes 0.10.31 strict custom validator (MixedVersionSafe)", () => {
+	test("tombstone preserves id, parentId, timestamp, is idempotent, and passes the 0.10.31 custom entry validator", () => {
 		const original = {
 			type: "worktree_snapshot",
 			id: "a1b2c3d4",
@@ -134,12 +136,12 @@ describe("legacy 0.10.31 snapshot lazy deletion invariants", () => {
 		assert.doesNotThrow(() => validateSessionEntryStructure([tomb as unknown as SessionEntry], "test.jsonl"));
 	});
 
-	test("SQLite real SqlSessionStore schema: per-session sweep, 24h quiet window, chunked blob refs, fork child revision bump, and budgeted PK cursor", async () => {
+	test("SQLite: the session sweep, the 24h quiet window, chunked old entries, fork revision bumps, and blob removal after a clean walk", async () => {
 		const dir = makeTempDir("atomic-legacy-sql-");
 		const dbPath = join(dir, "sessions.sqlite");
 		const db = await openNodeSqliteDatabase(dbPath);
 		try {
-			const nowMs = Date.parse("2026-12-05T12:00:00Z");
+			const nowMs = Date.now();
 			const oldModifiedIso = new Date(nowMs - LEGACY_SWEEP_QUIET_WINDOW_MS - 3600_000).toISOString();
 			const recentModifiedIso = new Date(nowMs - 60_000).toISOString();
 			const chunkedTimestamp = "2026-11-05T14:22:33.000Z";
@@ -394,7 +396,7 @@ describe("legacy 0.10.31 snapshot lazy deletion invariants", () => {
 			assert.ok(openRes.touchedSessionIds?.includes("s-old"));
 			assert.ok(openRes.touchedSessionIds?.includes("s-child"));
 
-			// Re-running is idempotent (`sweep_idem`).
+			// Re-running changes nothing.
 			const openRes2 = await sweepLegacySessionInSql(adapter, "s-old");
 			assert.equal(openRes2.tombstonedEntries, 0);
 
@@ -443,40 +445,41 @@ describe("legacy 0.10.31 snapshot lazy deletion invariants", () => {
 				assert.equal(state.epoch, expectedEpoch);
 			}
 
-			// 2. Background sweep respects 24h quiet window (skips s-recent!), deletes ONLY `orphanOldHash`,
-			// and KEEPS `sharedHash`, `chunkedOnlyHash` (referenced inside chunked entry!), and `orphanFreshHash`!
+			// 2. The background pass leaves s-recent alone inside the 24h quiet window. A walk that left an old entry in
+			// place deletes no blob, so every blob stays, the unreferenced old one included.
 			const bg1 = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs });
 			assert.equal(bg1.tombstonedEntries, 0, "s-recent must be skipped within 24h quiet window");
-			assert.equal(bg1.deletedBlobs, 1, "only orphanOldHash should be deleted");
-			assert.equal(bg1.remainingLegacyEntries, 1);
-
+			assert.equal(bg1.deletedBlobs, 0, "no blob goes while an old entry is left in place");
+			assert.equal(bg1.done, false);
 			const blobsAfterBg1 = (
 				await db.all<{ hash: string }>("SELECT hash FROM snapshot_blobs ORDER BY hash ASC")
 			).map((r) => r.hash);
-			assert.deepEqual(blobsAfterBg1, [sharedHash, orphanFreshHash, chunkedOnlyHash]);
+			assert.deepEqual(blobsAfterBg1, [sharedHash, orphanOldHash, orphanFreshHash, chunkedOnlyHash]);
 
-			// 3. Budget exhaustion: scanIncomplete returns 0 deleted blobs rather than deleting unchecked blobs.
+			// 3. Once 25 hours pass, the next walk tombstones s-recent's chunked entry and ends clean: the blobs stored
+			// more than the grace before it began go, whatever referenced them before; the fresh orphan stays.
 			const futureMs = nowMs + LEGACY_SWEEP_QUIET_WINDOW_MS + 7200_000;
-			const bgBudget = await sweepLegacySnapshotsBackgroundInSql(adapter, {
-				nowMs: futureMs,
-				maxSessions: 0,
-				scanPageSize: 1,
-				maxScanPages: 1,
-			});
-			assert.equal(bgBudget.deletedBlobs, 0);
-			assert.equal(bgBudget.scanIncomplete, true);
-
-			// 4. Once 25 hours pass with sufficient scan budget, background sweep tombstones s-recent and deletes all remaining blobs!
 			const bg2 = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: futureMs });
 			assert.equal(bg2.tombstonedEntries, 1);
 			assert.equal(bg2.deletedBlobs, 3);
-			assert.equal(bg2.remainingLegacyEntries, 0);
-
-			assert.deepEqual(await db.all<{ hash: string }>("SELECT hash FROM snapshot_blobs"), []);
-			assert.deepEqual(await db.all("SELECT 1 FROM snapshot_run_state"), []);
-			const remainingSources = (await db.all<{ source: string }>("SELECT source FROM snapshot_index_sources")).map(
-				(r) => r.source,
+			assert.equal(bg2.done, false, "the fresh blob is still stored");
+			assert.deepEqual(
+				(await db.all<{ hash: string }>("SELECT hash FROM snapshot_blobs")).map((r) => r.hash),
+				[orphanFreshHash],
 			);
+			assert.deepEqual(await db.all("SELECT 1 FROM snapshot_blob_chunks"), []);
+			assert.deepEqual(await db.all("SELECT 1 FROM snapshot_run_state"), []);
+
+			// 4. With no grace left, the fresh orphan goes too and the store is done.
+			const bg3 = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: futureMs, graceSeconds: 0 });
+			assert.equal(bg3.deletedBlobs, 1);
+			assert.equal(bg3.done, true);
+			assert.deepEqual(await db.all<{ hash: string }>("SELECT hash FROM snapshot_blobs"), []);
+			const remainingSources = (
+				await db.all<{ source: string }>(
+					"SELECT source FROM snapshot_index_sources WHERE source NOT LIKE 'atomic-legacy-sweep:%'",
+				)
+			).map((r) => r.source);
 			assert.deepEqual(remainingSources, ["session-entries"]);
 		} finally {
 			await db.close();
@@ -550,7 +553,7 @@ describe("legacy 0.10.31 snapshot lazy deletion invariants", () => {
 		assert.equal(lines[3]!.parentId, "w1", "parent link chain stays intact");
 	});
 
-	test("opening a session with legacy worktree_snapshot entries performs zero store writes before the first prompt (LazyNotBlocking)", async () => {
+	test("opening a session with legacy worktree_snapshot entries performs zero store writes before the first prompt", async () => {
 		const dir = makeTempDir("atomic-legacy-no-startup-write-");
 		const repoDir = join(dir, "repo");
 		const agentDir = join(dir, "agent");
@@ -608,48 +611,50 @@ describe("legacy 0.10.31 snapshot lazy deletion invariants", () => {
 		}
 	});
 
-	test("end-to-end lazy deletion: resuming a 0.10.31 session with snapshots on never git-restores, writes nothing before first prompt, sweeps after first prompt, and respects the 24h quiet window in background", async () => {
-		const dir = makeTempDir("atomic-legacy-e2e-");
-		const repoDir = join(dir, "repo");
-		const agentDir = join(dir, "agent");
-		const storageDir = join(dir, "snapshot-store");
-		const dbPath = join(dir, "sessions.sqlite");
-		mkdirSync(repoDir, { recursive: true });
-		mkdirSync(agentDir, { recursive: true });
-		mkdirSync(storageDir, { recursive: true });
+	test(
+		"end-to-end lazy deletion: resuming a 0.10.31 session with snapshots on never git-restores, writes nothing before first prompt, sweeps after first prompt, and respects the 24h quiet window in background",
+		async () => {
+			const dir = makeTempDir("atomic-legacy-e2e-");
+			const repoDir = join(dir, "repo");
+			const agentDir = join(dir, "agent");
+			const storageDir = join(dir, "snapshot-store");
+			const dbPath = join(dir, "sessions.sqlite");
+			mkdirSync(repoDir, { recursive: true });
+			mkdirSync(agentDir, { recursive: true });
+			mkdirSync(storageDir, { recursive: true });
 
-		// Real git repo with committed file + local uncommitted edit that differs from the legacy snapshot.
-		const git = (...args: string[]) =>
-			execFileSync("git", args, {
-				cwd: repoDir,
-				env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", HOME: dir },
-				encoding: "utf8",
-			}).trim();
-		git("init", "-q");
-		git("config", "user.name", "Test");
-		git("config", "user.email", "test@example.com");
-		git("config", "commit.gpgsign", "false");
-		writeFileSync(join(repoDir, "app.txt"), "committed-v1\n");
-		git("add", "-A");
-		git("commit", "-q", "-m", "init");
-		const head = git("rev-parse", "HEAD");
-		// Local dirty edit that a legacy git-restore would have moved away from or overwritten.
-		writeFileSync(join(repoDir, "app.txt"), "local-dirty-edit\n");
+			// Real git repo with committed file + local uncommitted edit that differs from the legacy snapshot.
+			const git = (...args: string[]) =>
+				execFileSync("git", args, {
+					cwd: repoDir,
+					env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", HOME: dir },
+					encoding: "utf8",
+				}).trim();
+			git("init", "-q");
+			git("config", "user.name", "Test");
+			git("config", "user.email", "test@example.com");
+			git("config", "commit.gpgsign", "false");
+			writeFileSync(join(repoDir, "app.txt"), "committed-v1\n");
+			git("add", "-A");
+			git("commit", "-q", "-m", "init");
+			const head = git("rev-parse", "HEAD");
+			// Local dirty edit that a legacy git-restore would have moved away from or overwritten.
+			writeFileSync(join(repoDir, "app.txt"), "local-dirty-edit\n");
 
-		const db = await openNodeSqliteDatabase(dbPath);
-		const faux = registerFauxProvider();
-		setLegacyBackgroundSweepTimingForTesting({ delayMs: 25, minIntervalMs: 0 });
-		try {
-			const store = await SqlSessionStore.open(db);
-			const nowMs = Date.now();
-			const oldIso = new Date(nowMs - LEGACY_SWEEP_QUIET_WINDOW_MS - 3_600_000).toISOString();
-			const recentIso = new Date(nowMs - 60_000).toISOString();
-			const oldBlobHash = "e".repeat(64);
-			const recentBlobHash = "f".repeat(64);
-			const oldBlobSec = Math.floor((nowMs - 7_200_000) / 1000);
+			const db = await openNodeSqliteDatabase(dbPath);
+			const faux = registerFauxProvider();
+			setLegacyBackgroundSweepTimingForTesting({ delayMs: 25, minIntervalMs: 60_000 });
+			try {
+				const store = await SqlSessionStore.open(db);
+				const nowMs = Date.now();
+				const oldIso = new Date(nowMs - LEGACY_SWEEP_QUIET_WINDOW_MS - 3_600_000).toISOString();
+				const recentIso = new Date(nowMs - 60_000).toISOString();
+				const oldBlobHash = "e".repeat(64);
+				const recentBlobHash = "f".repeat(64);
+				const oldBlobSec = Math.floor((nowMs - 7_200_000) / 1000);
 
-			// Seed legacy 0.10.31 snapshot tables alongside the real SqlSessionStore tables.
-			await db.exec(`
+				// Seed legacy 0.10.31 snapshot tables alongside the real SqlSessionStore tables.
+				await db.exec(`
 				CREATE TABLE IF NOT EXISTS snapshot_blobs (hash TEXT PRIMARY KEY, bytes INTEGER NOT NULL, data BLOB NOT NULL, created_at INTEGER NOT NULL) STRICT;
 				CREATE TABLE IF NOT EXISTS snapshot_blob_chunks (hash TEXT PRIMARY KEY, idx INTEGER NOT NULL, data BLOB NOT NULL) STRICT;
 				CREATE TABLE IF NOT EXISTS snapshot_session_records (session_id TEXT NOT NULL, seq INTEGER NOT NULL, snapshot_id TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (session_id, seq, hash)) STRICT;
@@ -658,228 +663,232 @@ describe("legacy 0.10.31 snapshot lazy deletion invariants", () => {
 				INSERT OR IGNORE INTO snapshot_collection (id) VALUES (1);
 			`);
 
-			const activeId = "legacy-active-1";
-			const oldUnopenedId = "legacy-old-unopened";
-			const recentUnopenedId = "legacy-recent-unopened";
+				const activeId = "legacy-active-1";
+				const oldUnopenedId = "legacy-old-unopened";
+				const recentUnopenedId = "legacy-recent-unopened";
 
-			const seedLegacySession = async (id: string, modifiedAt: string, blobHash: string) => {
-				const entries = [
-					{
-						type: "message",
-						id: `${id}-m1`,
-						parentId: null,
-						timestamp: modifiedAt,
-						message: { role: "user", content: "earlier 0.10.31 message", timestamp: Date.parse(modifiedAt) },
-					},
-					{
-						type: "worktree_snapshot",
-						id: `${id}-w1`,
-						parentId: `${id}-m1`,
-						timestamp: modifiedAt,
-						root: repoDir,
-						snapshotId: `snap-${id}`,
-						snapshot: {
-							version: 1,
-							id: `snap-${id}`,
-							root: repoDir,
-							remotes: [],
-							branch: "main",
-							head,
-							snapshot: head,
-							tree: head,
-							envHash: "env",
-							delta: { base: "head", patch: blobHash, bytes: 10 },
-							chain: [{ tree: head, patch: blobHash, bytes: 10 }],
-							bundle: null,
-							omitted: [],
-							filters: null,
-							capturedAt: modifiedAt,
+				const seedLegacySession = async (id: string, modifiedAt: string, blobHash: string) => {
+					const entries = [
+						{
+							type: "message",
+							id: `${id}-m1`,
+							parentId: null,
+							timestamp: modifiedAt,
+							message: { role: "user", content: "earlier 0.10.31 message", timestamp: Date.parse(modifiedAt) },
 						},
-					},
-				] as unknown as SessionEntry[];
-				await store.create({ id, version: 4, createdAt: modifiedAt, cwd: repoDir }, entries);
-				await db.run("UPDATE session_sessions SET modified_at = ? WHERE id = ?", modifiedAt, id);
-				await db.run(
-					"INSERT OR IGNORE INTO snapshot_blobs VALUES (?, 10, ?, ?)",
-					blobHash,
-					new Uint8Array(10),
-					oldBlobSec,
-				);
-				await db.run("INSERT INTO snapshot_session_records VALUES (?, 2, ?, ?)", id, `snap-${id}`, blobHash);
-				await db.run("INSERT INTO snapshot_session_refs VALUES (?, 2, ?, ?, NULL)", id, repoDir, `snap-${id}`);
-			};
-
-			await seedLegacySession(activeId, recentIso, oldBlobHash);
-			await seedLegacySession(oldUnopenedId, oldIso, oldBlobHash);
-			await seedLegacySession(recentUnopenedId, recentIso, recentBlobHash);
-
-			const authStorage = AuthStorage.inMemory();
-			await authStorage.modify(faux.getModel().provider, async () => ({ type: "api_key", key: "faux-key" }));
-			const modelRuntime = await ModelRuntime.create({
-				credentials: authStorage,
-				modelsPath: join(agentDir, "models.json"),
-			});
-			const model = faux.getModel();
-			modelRuntime.registerProvider(model.provider, {
-				baseUrl: model.baseUrl,
-				api: model.api,
-				models: [{ ...model }],
-			});
-
-			const sm = await SessionManager.open(store, activeId);
-			// prepareSessionResume with snapshots enabled never git-restores the old 0.10.31 snapshot.
-			const prepared = await prepareSessionResume(sm, {
-				entryPoint: "cli",
-				launchCwd: repoDir,
-				blueprint: { agentDir, trusted: () => false },
-				blueprints: "skip",
-			});
-			assert.equal(prepared.status, "ready");
-			assert.equal(prepared.sessionManager.getCwd(), repoDir);
-			assert.equal(readFileSync(join(repoDir, "app.txt"), "utf8"), "local-dirty-edit\n");
-			assert.equal(existsSync(join(agentDir, "worktree-snapshots", "worktrees")), false);
-
-			const storageUrl = pathToFileURL(storageDir).href;
-			const created = await createAgentSession({
-				cwd: repoDir,
-				agentDir,
-				sessionManager: prepared.sessionManager,
-				modelRuntime,
-				model,
-				noTools: "all",
-				builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
-				snapshots: { enabled: true, storage: storageUrl },
-			});
-			try {
-				// Before the first prompt: ZERO writes to SQLite (legacy entry is still unswept) and honest older-format wording!
-				const beforePromptRow = await db.get<{ entry_json: string }>(
-					"SELECT entry_json FROM session_entries WHERE session_id = ? AND seq = 2",
-					activeId,
-				);
-				assert.equal(JSON.parse(beforePromptRow!.entry_json).type, "worktree_snapshot");
-				const restore = created.snapshotRestore;
-				assert.ok(restore?.status === "conversation-only", JSON.stringify(restore));
-				assert.equal(restore.why, "older-format");
-				assert.match(restore.message, /will be cleared after your first prompt/i);
-				assert.doesNotMatch(restore.message, /were removed/i);
-
-				// Send first prompt -> triggers lazy sweep on active session AND schedules background sweep.
-				faux.setResponses([fauxAssistantMessage("acknowledged")]);
-				await created.session.prompt("hello after upgrade");
-
-				// Active session's legacy entry is now tombstoned in place!
-				const afterPromptRow = await db.get<{ entry_json: string }>(
-					"SELECT entry_json FROM session_entries WHERE session_id = ? AND seq = 2",
-					activeId,
-				);
-				assert.deepEqual(JSON.parse(afterPromptRow!.entry_json), {
-					type: "custom",
-					id: `${activeId}-w1`,
-					parentId: `${activeId}-m1`,
-					timestamp: recentIso,
-					customType: LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
-				});
-				assert.equal(
-					(await db.all("SELECT 1 FROM snapshot_session_records WHERE session_id = ?", activeId)).length,
-					0,
-				);
-
-				// Wait for the scheduled background sweep (delayMs = 25ms) to complete.
-				for (let attempt = 0; attempt < 40; attempt += 1) {
-					const oldRow = await db.get<{ entry_json: string }>(
-						"SELECT entry_json FROM session_entries WHERE session_id = ? AND seq = 2",
-						oldUnopenedId,
+						{
+							type: "worktree_snapshot",
+							id: `${id}-w1`,
+							parentId: `${id}-m1`,
+							timestamp: modifiedAt,
+							root: repoDir,
+							snapshotId: `snap-${id}`,
+							snapshot: {
+								version: 1,
+								id: `snap-${id}`,
+								root: repoDir,
+								remotes: [],
+								branch: "main",
+								head,
+								snapshot: head,
+								tree: head,
+								envHash: "env",
+								delta: { base: "head", patch: blobHash, bytes: 10 },
+								chain: [{ tree: head, patch: blobHash, bytes: 10 }],
+								bundle: null,
+								omitted: [],
+								filters: null,
+								capturedAt: modifiedAt,
+							},
+						},
+					] as unknown as SessionEntry[];
+					await store.create({ id, version: 4, createdAt: modifiedAt, cwd: repoDir }, entries);
+					await db.run("UPDATE session_sessions SET modified_at = ? WHERE id = ?", modifiedAt, id);
+					await db.run(
+						"INSERT OR IGNORE INTO snapshot_blobs VALUES (?, 10, ?, ?)",
+						blobHash,
+						new Uint8Array(10),
+						oldBlobSec,
 					);
-					if (JSON.parse(oldRow!.entry_json).customType === LEGACY_SNAPSHOT_TOMBSTONE_TYPE) break;
-					await sleep(25);
+					await db.run("INSERT INTO snapshot_session_records VALUES (?, 2, ?, ?)", id, `snap-${id}`, blobHash);
+					await db.run("INSERT INTO snapshot_session_refs VALUES (?, 2, ?, ?, NULL)", id, repoDir, `snap-${id}`);
+				};
+
+				await seedLegacySession(activeId, recentIso, oldBlobHash);
+				await seedLegacySession(oldUnopenedId, oldIso, oldBlobHash);
+				await seedLegacySession(recentUnopenedId, recentIso, recentBlobHash);
+
+				const authStorage = AuthStorage.inMemory();
+				await authStorage.modify(faux.getModel().provider, async () => ({ type: "api_key", key: "faux-key" }));
+				const modelRuntime = await ModelRuntime.create({
+					credentials: authStorage,
+					modelsPath: join(agentDir, "models.json"),
+				});
+				const model = faux.getModel();
+				modelRuntime.registerProvider(model.provider, {
+					baseUrl: model.baseUrl,
+					api: model.api,
+					models: [{ ...model }],
+				});
+
+				const sm = await SessionManager.open(store, activeId);
+				// prepareSessionResume with snapshots enabled never git-restores the old 0.10.31 snapshot.
+				const prepared = await prepareSessionResume(sm, {
+					entryPoint: "cli",
+					launchCwd: repoDir,
+					blueprint: { agentDir, trusted: () => false },
+					blueprints: "skip",
+				});
+				assert.equal(prepared.status, "ready");
+				assert.equal(prepared.sessionManager.getCwd(), repoDir);
+				assert.equal(readFileSync(join(repoDir, "app.txt"), "utf8"), "local-dirty-edit\n");
+				assert.equal(existsSync(join(agentDir, "worktree-snapshots", "worktrees")), false);
+
+				const storageUrl = pathToFileURL(storageDir).href;
+				const created = await createAgentSession({
+					cwd: repoDir,
+					agentDir,
+					sessionManager: prepared.sessionManager,
+					modelRuntime,
+					model,
+					noTools: "all",
+					builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+					snapshots: { enabled: true, storage: storageUrl },
+				});
+				try {
+					// Before the first prompt: ZERO writes to SQLite (legacy entry is still unswept) and honest older-format wording!
+					const beforePromptRow = await db.get<{ entry_json: string }>(
+						"SELECT entry_json FROM session_entries WHERE session_id = ? AND seq = 2",
+						activeId,
+					);
+					assert.equal(JSON.parse(beforePromptRow!.entry_json).type, "worktree_snapshot");
+					const restore = created.snapshotRestore;
+					assert.ok(restore?.status === "conversation-only", JSON.stringify(restore));
+					assert.equal(restore.why, "older-format");
+					assert.match(restore.message, /will be cleared after your first prompt/i);
+					assert.doesNotMatch(restore.message, /were removed/i);
+
+					// The first prompt starts the active session's sweep in the background and schedules a store pass.
+					faux.setResponses([fauxAssistantMessage("acknowledged")]);
+					await created.session.prompt("hello after upgrade");
+
+					const entryAt = async (sessionId: string) => {
+						const row = await db.get<{ entry_json: string }>(
+							"SELECT entry_json FROM session_entries WHERE session_id = ? AND seq = 2",
+							sessionId,
+						);
+						return JSON.parse(row!.entry_json) as Record<string, unknown>;
+					};
+					const waitForTombstone = async (sessionId: string) => {
+						for (let attempt = 0; attempt < 200; attempt += 1) {
+							if ((await entryAt(sessionId)).customType === LEGACY_SNAPSHOT_TOMBSTONE_TYPE) return;
+							await sleep(25);
+						}
+					};
+
+					// The active session's old entry is tombstoned in place, keeping its id, parent and timestamp.
+					await waitForTombstone(activeId);
+					assert.deepEqual(await entryAt(activeId), {
+						type: "custom",
+						id: `${activeId}-w1`,
+						parentId: `${activeId}-m1`,
+						timestamp: recentIso,
+						customType: LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
+					});
+					assert.equal(
+						(await db.all("SELECT 1 FROM snapshot_session_records WHERE session_id = ?", activeId)).length,
+						0,
+					);
+
+					// The background pass tombstones the session nobody opened for over 24h, leaves the recent one alone, and
+					// so deletes no blob yet.
+					await waitForTombstone(oldUnopenedId);
+					assert.equal((await entryAt(oldUnopenedId)).customType, LEGACY_SNAPSHOT_TOMBSTONE_TYPE);
+					assert.equal((await entryAt(recentUnopenedId)).type, "worktree_snapshot");
+					const remainingBlobs = (
+						await db.all<{ hash: string }>("SELECT hash FROM snapshot_blobs ORDER BY hash ASC")
+					).map((r) => r.hash);
+					assert.deepEqual(remainingBlobs, [oldBlobHash, recentBlobHash]);
+
+					// A day later the recent session is quiet as well: a pass removes its entry and then every old blob.
+					const later = await store.sweepLegacyBackground!({
+						nowMs: Date.now() + LEGACY_SWEEP_QUIET_WINDOW_MS + 3_600_000,
+					});
+					assert.equal(later.tombstonedEntries, 1);
+					assert.equal((await entryAt(recentUnopenedId)).customType, LEGACY_SNAPSHOT_TOMBSTONE_TYPE);
+					assert.deepEqual(await db.all("SELECT hash FROM snapshot_blobs"), []);
+				} finally {
+					await created.session.dispose();
 				}
 
-				// Background sweep tombstoned the >24h unopened session AND deleted unreferenced `oldBlobHash`...
-				const oldRowAfter = await db.get<{ entry_json: string }>(
-					"SELECT entry_json FROM session_entries WHERE session_id = ? AND seq = 2",
-					oldUnopenedId,
-				);
-				assert.equal(JSON.parse(oldRowAfter!.entry_json).customType, LEGACY_SNAPSHOT_TOMBSTONE_TYPE);
-
-				// ...while SKIPPING the <24h unopened session and KEEPING its referenced `recentBlobHash`!
-				const recentRowAfter = await db.get<{ entry_json: string }>(
-					"SELECT entry_json FROM session_entries WHERE session_id = ? AND seq = 2",
-					recentUnopenedId,
-				);
-				assert.equal(JSON.parse(recentRowAfter!.entry_json).type, "worktree_snapshot");
-
-				const remainingBlobs = (
-					await db.all<{ hash: string }>("SELECT hash FROM snapshot_blobs ORDER BY hash ASC")
-				).map((r) => r.hash);
-				assert.deepEqual(remainingBlobs, [recentBlobHash]);
+				// Re-open the already-swept session: restore report now truthfully says "were removed"!
+				const reopenedSm = await SessionManager.open(store, activeId);
+				const reopened = await createAgentSession({
+					cwd: repoDir,
+					agentDir,
+					sessionManager: reopenedSm,
+					modelRuntime,
+					model,
+					noTools: "all",
+					builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+					snapshots: { enabled: true, storage: storageUrl },
+				});
+				try {
+					const reopenedRestore = reopened.snapshotRestore;
+					assert.ok(reopenedRestore?.status === "conversation-only", JSON.stringify(reopenedRestore));
+					assert.equal(reopenedRestore.why, "older-format");
+					assert.match(reopenedRestore.message, /were removed/i);
+				} finally {
+					await reopened.session.dispose();
+				}
+				await store.close();
 			} finally {
-				await created.session.dispose();
+				setLegacyBackgroundSweepTimingForTesting({});
+				faux.unregister();
+				await db.close();
 			}
+		},
+		SPAWNING_TEST_TIMEOUT_MS,
+	);
 
-			// Re-open the already-swept session: restore report now truthfully says "were removed"!
-			const reopenedSm = await SessionManager.open(store, activeId);
-			const reopened = await createAgentSession({
-				cwd: repoDir,
-				agentDir,
-				sessionManager: reopenedSm,
-				modelRuntime,
-				model,
-				noTools: "all",
-				builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
-				snapshots: { enabled: true, storage: storageUrl },
-			});
-			try {
-				const reopenedRestore = reopened.snapshotRestore;
-				assert.ok(reopenedRestore?.status === "conversation-only", JSON.stringify(reopenedRestore));
-				assert.equal(reopenedRestore.why, "older-format");
-				assert.match(reopenedRestore.message, /were removed/i);
-			} finally {
-				await reopened.session.dispose();
-			}
-			await store.close();
-		} finally {
-			setLegacyBackgroundSweepTimingForTesting({});
-			faux.unregister();
-			await db.close();
-		}
-	}, 60_000);
+	test(
+		"JSONL rewrite racing a concurrent appender across processes holds the session lock and loses no append",
+		async () => {
+			const dir = makeTempDir("atomic-legacy-jsonl-race-");
+			const sessionsDir = join(dir, "sessions");
+			mkdirSync(sessionsDir, { recursive: true });
+			const store = await JsonlSessionStore.open(sessionsDir, { exactDirectory: true });
+			const sessionId = "race-jsonl-1";
+			const nowIso = "2026-11-01T00:00:00.000Z";
+			const initialEntries = [
+				{
+					type: "message",
+					id: "m0",
+					parentId: null,
+					timestamp: nowIso,
+					message: { role: "user", content: "root", timestamp: 1 },
+				},
+				...Array.from({ length: 12 }, (_, idx) => ({
+					type: "worktree_snapshot",
+					id: `w-${idx}`,
+					parentId: idx === 0 ? "m0" : `w-${idx - 1}`,
+					timestamp: nowIso,
+					root: "/repo",
+					snapshotId: `snap-${idx}`,
+					snapshot: { id: `snap-${idx}`, chain: [], payload: "x".repeat(4096) },
+				})),
+			] as unknown as SessionEntry[];
 
-	test("JSONL rewrite racing a concurrent appender across processes holds the session lock and loses no append", async () => {
-		const dir = makeTempDir("atomic-legacy-jsonl-race-");
-		const sessionsDir = join(dir, "sessions");
-		mkdirSync(sessionsDir, { recursive: true });
-		const store = await JsonlSessionStore.open(sessionsDir, { exactDirectory: true });
-		const sessionId = "race-jsonl-1";
-		const nowIso = "2026-11-01T00:00:00.000Z";
-		const initialEntries = [
-			{
-				type: "message",
-				id: "m0",
-				parentId: null,
-				timestamp: nowIso,
-				message: { role: "user", content: "root", timestamp: 1 },
-			},
-			...Array.from({ length: 12 }, (_, idx) => ({
-				type: "worktree_snapshot",
-				id: `w-${idx}`,
-				parentId: idx === 0 ? "m0" : `w-${idx - 1}`,
-				timestamp: nowIso,
-				root: "/repo",
-				snapshotId: `snap-${idx}`,
-				snapshot: { id: `snap-${idx}`, chain: [], payload: "x".repeat(4096) },
-			})),
-		] as unknown as SessionEntry[];
+			await store.create({ id: sessionId, version: 4, createdAt: nowIso, cwd: "/repo" }, initialEntries);
 
-		await store.create({ id: sessionId, version: 4, createdAt: nowIso, cwd: "/repo" }, initialEntries);
-
-		const appendCount = 20;
-		const workerScript = join(dir, "appender.ts");
-		const storeModuleUrl = pathToFileURL(
-			join(process.cwd(), "packages/coding-agent/src/core/storage/session/jsonl-session-store.ts"),
-		).href;
-		writeFileSync(
-			workerScript,
-			`import { JsonlSessionStore } from ${JSON.stringify(storeModuleUrl)};
+			const appendCount = 20;
+			const workerScript = join(dir, "appender.ts");
+			const storeModuleUrl = pathToFileURL(
+				join(process.cwd(), "packages/coding-agent/src/core/storage/session/jsonl-session-store.ts"),
+			).href;
+			writeFileSync(
+				workerScript,
+				`import { JsonlSessionStore } from ${JSON.stringify(storeModuleUrl)};
 const store = await JsonlSessionStore.open(${JSON.stringify(sessionsDir)}, { exactDirectory: true });
 let prevId = "w-11";
 for (let i = 0; i < ${appendCount}; i++) {
@@ -909,59 +918,65 @@ for (let i = 0; i < ${appendCount}; i++) {
 }
 await store.close();
 `,
-		);
-
-		const child = spawn(bunExecutable(), ["--no-install", workerScript], {
-			cwd: dir,
-			stdio: ["ignore", "pipe", "pipe"],
-		});
-		let stderr = "";
-		let startedResolve!: () => void;
-		const started = new Promise<void>((resolve) => {
-			startedResolve = resolve;
-		});
-		child.stdout?.on("data", (chunk) => {
-			if (chunk.toString().includes("APPEND_STARTED")) startedResolve();
-		});
-		child.stderr?.on("data", (chunk) => {
-			stderr += chunk.toString();
-		});
-		const childExit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
-			child.once("close", (code, signal) => resolve({ code, signal }));
-		});
-
-		try {
-			// Wait until the concurrent appender process is actively appending, then sweep concurrently!
-			await started;
-			const sweepRes = await store.sweepLegacySession(sessionId);
-			assert.equal(sweepRes.tombstonedEntries, 12);
-
-			const exit = await childExit;
-			assert.equal(exit.code, 0, `appender process failed: ${stderr}`);
-
-			const final = await store.load(sessionId);
-			assert.equal(final.entries.length, 1 + 12 + appendCount, "zero appends lost during concurrent JSONL rewrite");
-			const ids = new Set(final.entries.map((entry) => entry.id));
-			for (let i = 0; i < appendCount; i += 1) {
-				assert.equal(ids.has(`appended-${i}`), true, `missing concurrent append appended-${i}`);
-			}
-			assert.equal(
-				final.entries.filter((entry) => isLegacySnapshotEntry(entry)).length,
-				0,
-				"all legacy entries tombstoned",
 			);
-			assert.equal(
-				final.entries.filter(
-					(entry) => entry.type === "custom" && entry.customType === LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
-				).length,
-				12,
-			);
-			for (let i = 1; i < final.entries.length; i += 1) {
-				assert.equal(final.entries[i]!.parentId, final.entries[i - 1]!.id, `broken parent link at index ${i}`);
+
+			const child = spawn(bunExecutable(), ["--no-install", workerScript], {
+				cwd: dir,
+				stdio: ["ignore", "pipe", "pipe"],
+			});
+			let stderr = "";
+			let startedResolve!: () => void;
+			const started = new Promise<void>((resolve) => {
+				startedResolve = resolve;
+			});
+			child.stdout?.on("data", (chunk) => {
+				if (chunk.toString().includes("APPEND_STARTED")) startedResolve();
+			});
+			child.stderr?.on("data", (chunk) => {
+				stderr += chunk.toString();
+			});
+			const childExit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+				child.once("close", (code, signal) => resolve({ code, signal }));
+			});
+
+			try {
+				// Wait until the concurrent appender process is actively appending, then sweep concurrently!
+				await started;
+				const sweepRes = await store.sweepLegacySession(sessionId);
+				assert.equal(sweepRes.tombstonedEntries, 12);
+
+				const exit = await childExit;
+				assert.equal(exit.code, 0, `appender process failed: ${stderr}`);
+
+				const final = await store.load(sessionId);
+				assert.equal(
+					final.entries.length,
+					1 + 12 + appendCount,
+					"zero appends lost during concurrent JSONL rewrite",
+				);
+				const ids = new Set(final.entries.map((entry) => entry.id));
+				for (let i = 0; i < appendCount; i += 1) {
+					assert.equal(ids.has(`appended-${i}`), true, `missing concurrent append appended-${i}`);
+				}
+				assert.equal(
+					final.entries.filter((entry) => isLegacySnapshotEntry(entry)).length,
+					0,
+					"all legacy entries tombstoned",
+				);
+				assert.equal(
+					final.entries.filter(
+						(entry) => entry.type === "custom" && entry.customType === LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
+					).length,
+					12,
+				);
+				for (let i = 1; i < final.entries.length; i += 1) {
+					assert.equal(final.entries[i]!.parentId, final.entries[i - 1]!.id, `broken parent link at index ${i}`);
+				}
+			} finally {
+				if (child.exitCode === null) child.kill("SIGKILL");
+				await store.close();
 			}
-		} finally {
-			if (child.exitCode === null) child.kill("SIGKILL");
-			await store.close();
-		}
-	}, 60_000);
+		},
+		SPAWNING_TEST_TIMEOUT_MS,
+	);
 });

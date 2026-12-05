@@ -17,7 +17,7 @@ import {
 import { fauxAssistantMessage, registerFauxProvider } from "@bastani/atomic-ai/compat";
 import { afterAll, beforeAll, describe, test } from "vitest";
 import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
-import { bunExecutable } from "../helpers/runtime.js";
+import { bunExecutable, sleep } from "../helpers/runtime.js";
 
 const COMPAT_INSTALL_TIMEOUT_MS = 180_000;
 const COMPAT_TEST_TIMEOUT_MS = 120_000;
@@ -201,10 +201,21 @@ console.log(JSON.stringify({ sessionId, snapshotId: capture.snapshot.id }));
 					faux.setResponses([fauxAssistantMessage("ok from 0.11")]);
 					await created.session.prompt("prompt in 0.11");
 
-					const postRows = await db.all<{ seq: number; entry_json: string }>(
-						"SELECT seq, entry_json FROM session_entries WHERE session_id = ? ORDER BY seq ASC",
-						sessionId,
-					);
+					// The prompt starts the removal in the background; wait for it to land.
+					const readRows = () =>
+						db.all<{ seq: number; entry_json: string }>(
+							"SELECT seq, entry_json FROM session_entries WHERE session_id = ? ORDER BY seq ASC",
+							sessionId,
+						);
+					let postRows = await readRows();
+					for (
+						let attempt = 0;
+						attempt < 200 && postRows.some((r) => isLegacySnapshotEntry(JSON.parse(r.entry_json)));
+						attempt += 1
+					) {
+						await sleep(25);
+						postRows = await readRows();
+					}
 					assert.equal(
 						postRows.some((r) => isLegacySnapshotEntry(JSON.parse(r.entry_json))),
 						false,
@@ -303,7 +314,7 @@ console.log(JSON.stringify({ sessionId, blobCount }));
 			const { sessionId, blobCount } = JSON.parse(seededJson) as { sessionId: string; blobCount: number };
 			assert.ok(blobCount > 0, "0.10.31 should have stored snapshot blobs");
 
-			// Step 2: Spawn a child process that runs sweepLegacySessionInSql(batchSize: 1) and signals after 5 committed batches,
+			// Step 2: Spawn a child process that runs sweepLegacySessionInSql one row per page and signals after 5 committed pages,
 			// then waits so the parent's SIGKILL is GUARANTEED to land mid-sweep (never vacuous!).
 			const sweeperScript = join(dir, "sweeper-child.ts");
 			const nodeSqliteUrl = pathToFileURL(
@@ -336,7 +347,7 @@ const instrumented = {
 		return res;
 	},
 };
-await sweepLegacySessionInSql(instrumented, ${JSON.stringify(sessionId)}, { batchSize: 1 });
+await sweepLegacySessionInSql(instrumented, ${JSON.stringify(sessionId)}, { scanLimit: 1 });
 `,
 			);
 
@@ -375,8 +386,9 @@ await sweepLegacySessionInSql(instrumented, ${JSON.stringify(sessionId)}, { batc
 					(r) => JSON.parse(r.entry_json).customType === LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
 				).length;
 				const remainingLegacy = rows.filter((r) => isLegacySnapshotEntry(JSON.parse(r.entry_json))).length;
-				assert.equal(tombstoned, 5, "exactly 5 batches must have committed before SIGKILL");
-				assert.equal(remainingLegacy, 10, "10 legacy entries must remain unswept after SIGKILL");
+				// The sweep walks the session oldest first: page 1 holds the opening message, pages 2-5 an old entry each.
+				assert.equal(tombstoned, 4, "exactly 5 pages must have committed before SIGKILL");
+				assert.equal(remainingLegacy, 11, "11 legacy entries must remain unswept after SIGKILL");
 				// Phase 1 must NEVER have deleted any shared legacy blob!
 				assert.equal((await checkDb.all("SELECT hash FROM snapshot_blobs")).length, blobCount);
 			} finally {
@@ -402,12 +414,12 @@ console.log(JSON.stringify({ branchLen: branch.length, msgCount: ctx.messages.le
 			assert.equal(halfResumed.branchLen, 17);
 			assert.equal(halfResumed.msgCount, 2);
 
-			// Step 4: Finishing the sweep in 0.11 idempotently tombstones the remaining 10 entries, and 0.10.31 still opens cleanly!
+			// Step 4: Finishing the sweep in 0.11 tombstones the remaining 11 entries, and 0.10.31 still opens cleanly!
 			const finishDb = await openNodeSqliteDatabase(dbPath);
 			try {
 				const store = await SqlSessionStore.open(finishDb);
 				const finishRes = await store.sweepLegacySession(sessionId);
-				assert.equal(finishRes.tombstonedEntries, 10);
+				assert.equal(finishRes.tombstonedEntries, 11);
 				await store.close();
 			} finally {
 				await finishDb.close();

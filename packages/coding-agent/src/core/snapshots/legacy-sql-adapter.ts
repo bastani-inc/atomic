@@ -6,11 +6,13 @@ import { sessionForkTables } from "../storage/session/fork-schema.js";
 import {
 	isLegacySnapshotEntry,
 	LEGACY_SNAPSHOT_ENTRY_TYPE,
-	type LegacyBlobRefScanResult,
+	type LegacyCyclePage,
 	type LegacyEntryRow,
-	type LegacySweepCursor,
+	type LegacySessionEntriesPage,
 	type LegacySweepSqlAdapter,
 	type LegacySweepSqlTx,
+	type LegacySweepState,
+	tombstoneLegacyEntry,
 } from "./legacy-cleanup.js";
 
 const LEGACY_SESSION_TABLES = Object.freeze({
@@ -22,6 +24,45 @@ const LEGACY_SESSION_TABLES = Object.freeze({
 
 const SNAPSHOT_EPOCH_TRIGGER = "atomic_snapshot_epoch_1";
 const SNAPSHOT_PROTOCOL_SETTING = "atomic.snapshot_record_transaction";
+
+/**
+ * Rows the background sweep keeps in the old snapshot index's progress table, which builds before 0.11 read only by
+ * their own source names. `cycle` holds the database clock when the current walk of the entries table began
+ * (`watermark`) and the row order it has reached (`backfilled_through`); `skipped` holds how many old entries that walk
+ * left in place; `clean` holds the start and end of the last walk that left none.
+ */
+export const LEGACY_SWEEP_STATE_SOURCES = Object.freeze({
+	cycle: "atomic-legacy-sweep:cycle",
+	skipped: "atomic-legacy-sweep:skipped",
+	clean: "atomic-legacy-sweep:clean",
+});
+
+const LEGACY_SWEEP_STATE_PREFIX = "atomic-legacy-sweep:";
+
+interface MemorySweepState {
+	cycle?: { startedAt: number; cursor: number };
+	skipped: number;
+	clean?: { startedAt: number; completedAt: number };
+	/** Pages of this process run one after another, as the progress row's lock orders them across processes. */
+	queue?: Promise<unknown>;
+}
+
+/** Where a database without the old progress table keeps the sweep's place: for the life of this process only. */
+const memoryStates = new WeakMap<SqliteDatabase, Map<string, MemorySweepState>>();
+
+function memoryStateOf(database: SqliteDatabase, prefix: string): MemorySweepState {
+	let byPrefix = memoryStates.get(database);
+	if (!byPrefix) {
+		byPrefix = new Map();
+		memoryStates.set(database, byPrefix);
+	}
+	let state = byPrefix.get(prefix);
+	if (!state) {
+		state = { skipped: 0 };
+		byPrefix.set(prefix, state);
+	}
+	return state;
+}
 
 async function tableExists(tx: SqliteExecutor, dialect: StorageDialect, name: string): Promise<boolean> {
 	const probe = dialect.tableExists(name);
@@ -40,6 +81,11 @@ async function columnExists(
 	return row !== undefined;
 }
 
+async function hasAnyRow(tx: SqliteExecutor, dialect: StorageDialect, table: string): Promise<boolean> {
+	if (!(await tableExists(tx, dialect, table))) return false;
+	return (await tx.get(`SELECT 1 AS present FROM ${table} LIMIT 1`)) !== undefined;
+}
+
 function legacyTypeSqlFilter(dialect: StorageDialect, column: string): { sql: string; params: readonly string[] } {
 	const quotedType = JSON.stringify(LEGACY_SNAPSHOT_ENTRY_TYPE);
 	const valid = dialect.jsonValid(column);
@@ -48,33 +94,6 @@ function legacyTypeSqlFilter(dialect: StorageDialect, column: string): { sql: st
 		sql: `${dialect.contains(column, "?")} AND ${valid} AND ${typeExpr} = ?`,
 		params: [quotedType, LEGACY_SNAPSHOT_ENTRY_TYPE],
 	};
-}
-
-function extractLegacyBlobHashesFromJson(rawJson: string, into: Set<string>): void {
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(rawJson);
-	} catch {
-		return;
-	}
-	const hex64 = /^[0-9a-f]{64}$/u;
-	const walk = (node: unknown): void => {
-		if (typeof node === "string") {
-			if (hex64.test(node)) into.add(node);
-			return;
-		}
-		if (Array.isArray(node)) {
-			for (const item of node) walk(item);
-			return;
-		}
-		if (typeof node === "object" && node !== null) {
-			for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-				if (hex64.test(k)) into.add(k);
-				walk(v);
-			}
-		}
-	};
-	walk(parsed);
 }
 
 async function reassembleChunkedEntryJson(
@@ -123,6 +142,14 @@ async function authorizePostgresSnapshotEpoch(tx: SqliteExecutor, blobsTable: st
 	}
 }
 
+type RawEntryRow = SqliteRow & {
+	session_id: string;
+	seq: number | string;
+	entry_id: string;
+	entry_json: string;
+	chunks?: number | string;
+};
+
 export function createLegacySqlSweepAdapter(
 	database: SqliteDatabase,
 	options: { readonly prefix?: string } = {},
@@ -147,675 +174,545 @@ export function createLegacySqlSweepAdapter(
 	const tCarriedRefs = `${prefix}snapshot_carried_refs`;
 	const tCollection = `${prefix}snapshot_collection`;
 	const tSources = `${prefix}snapshot_index_sources`;
+	const legacyTables = [
+		tBlobs,
+		tBlobChunks,
+		tSessionRecords,
+		tSessionRefs,
+		tCaptureHeadings,
+		tRunRefs,
+		tRunState,
+		tCarriedRefs,
+		tCollection,
+	];
+	const leftoverTables = [
+		tBlobs,
+		tBlobChunks,
+		tSessionRecords,
+		tSessionRefs,
+		tCaptureHeadings,
+		tRunRefs,
+		tRunState,
+		tCarriedRefs,
+	];
+	const indexTables = [tSessionRecords, tSessionRefs, tCaptureHeadings];
+	const pinTables = [tSessionRecords, tRunRefs, tCarriedRefs];
+	const rowOrder = dialect.rowOrder();
 
-	const makeTx = (tx: SqliteExecutor): LegacySweepSqlTx => {
+	const makeTx = (
+		tx: SqliteExecutor,
+	): LegacySweepSqlTx & { legacyRowsOf(rows: readonly RawEntryRow[]): Promise<LegacyEntryRow[]> } => {
 		let entriesHasChunksPromise: Promise<boolean> | undefined;
 		const entriesHasChunks = () => {
 			entriesHasChunksPromise ??= columnExists(tx, dialect, tEntries, "chunks");
 			return entriesHasChunksPromise;
 		};
 
-		return {
-			async selectLegacyEntriesNewestFirst(sessionId, limit, opts = {}) {
-				const scanLimit = Math.max(limit, opts.scanLimit ?? 512);
-				const beforeSeq = opts.beforeSeq;
-				if (!(await tableExists(tx, dialect, tEntries))) {
-					return { entries: [], nextBeforeSeq: null };
+		const legacyRowsOf = async (rows: readonly RawEntryRow[]): Promise<LegacyEntryRow[]> => {
+			const hasChunks = await entriesHasChunks();
+			const hasEntryChunksTable = hasChunks ? await tableExists(tx, dialect, tEntryChunks) : false;
+			const matched: LegacyEntryRow[] = [];
+			for (const row of rows) {
+				const seq = Number(row.seq);
+				let rawJson = row.entry_json;
+				if (hasEntryChunksTable && Number(row.chunks ?? 0) > 0) {
+					const reassembled = await reassembleChunkedEntryJson(tx, tEntryChunks, row.session_id, seq);
+					if (reassembled !== undefined) rawJson = reassembled;
 				}
-
-				const windowRow =
-					beforeSeq !== undefined
-						? await tx.get<SqliteRow & { min_seq: number | string | null; scanned: number | string }>(
-								`SELECT MIN(seq) AS min_seq, COUNT(*) AS scanned FROM (
-									SELECT seq FROM ${tEntries} WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?
-								) AS w`,
-								sessionId,
-								beforeSeq,
-								scanLimit,
-							)
-						: await tx.get<SqliteRow & { min_seq: number | string | null; scanned: number | string }>(
-								`SELECT MIN(seq) AS min_seq, COUNT(*) AS scanned FROM (
-									SELECT seq FROM ${tEntries} WHERE session_id = ? ORDER BY seq DESC LIMIT ?
-								) AS w`,
-								sessionId,
-								scanLimit,
-							);
-
-				const scanned = Number(windowRow?.scanned ?? 0);
-				if (scanned === 0 || windowRow?.min_seq === null || windowRow?.min_seq === undefined) {
-					return { entries: [], nextBeforeSeq: null };
+				let parsed: unknown;
+				try {
+					parsed = JSON.parse(rawJson);
+				} catch {
+					continue;
 				}
-				const minSeq = Number(windowRow.min_seq);
-				const hasChunks = await entriesHasChunks();
-				const hasEntryChunksTable = hasChunks ? await tableExists(tx, dialect, tEntryChunks) : false;
-				const filter = legacyTypeSqlFilter(dialect, "entry_json");
+				if (!isLegacySnapshotEntry(parsed)) continue;
+				const obj = parsed as { id?: unknown; parentId?: unknown; timestamp?: unknown };
+				matched.push({
+					sessionId: row.session_id,
+					seq,
+					id: typeof obj.id === "string" ? obj.id : row.entry_id,
+					parentId: typeof obj.parentId === "string" ? obj.parentId : null,
+					timestamp: typeof obj.timestamp === "string" ? obj.timestamp : new Date(0).toISOString(),
+				});
+			}
+			return matched;
+		};
 
-				const rows =
-					beforeSeq !== undefined
-						? await tx.all<
-								SqliteRow & {
-									seq: number | string;
-									entry_id: string;
-									entry_json: string;
-									chunks?: number | string;
-								}
-							>(
-								`SELECT seq, entry_id, entry_json${hasChunks ? ", chunks" : ""} FROM ${tEntries}
-								 WHERE session_id = ? AND seq >= ? AND seq < ? AND ${filter.sql}
-								 ORDER BY seq DESC LIMIT ?`,
-								sessionId,
-								minSeq,
-								beforeSeq,
-								...filter.params,
-								limit,
-							)
-						: await tx.all<
-								SqliteRow & {
-									seq: number | string;
-									entry_id: string;
-									entry_json: string;
-									chunks?: number | string;
-								}
-							>(
-								`SELECT seq, entry_id, entry_json${hasChunks ? ", chunks" : ""} FROM ${tEntries}
-								 WHERE session_id = ? AND seq >= ? AND ${filter.sql}
-								 ORDER BY seq DESC LIMIT ?`,
-								sessionId,
-								minSeq,
-								...filter.params,
-								limit,
-							);
+		const rewriteEntryToTombstone = async (sessionId: string, seq: number, tombstoneJson: string) => {
+			const hasChunks = await entriesHasChunks();
+			await tx.run(
+				`UPDATE ${tEntries} SET entry_json = ?${hasChunks ? ", chunks = 0" : ""} WHERE session_id = ? AND seq = ?`,
+				tombstoneJson,
+				sessionId,
+				seq,
+			);
+		};
 
-				const matched: LegacyEntryRow[] = [];
-				for (const row of rows) {
-					const seq = Number(row.seq);
-					const chunks = hasChunks ? Number(row.chunks ?? 0) : 0;
-					let rawJson = row.entry_json;
-					if (chunks > 0 && hasEntryChunksTable) {
-						const reassembled = await reassembleChunkedEntryJson(tx, tEntryChunks, sessionId, seq);
-						if (reassembled !== undefined) rawJson = reassembled;
-					}
-					let parsed: unknown;
-					try {
-						parsed = JSON.parse(rawJson);
-					} catch {
-						continue;
-					}
-					if (!isLegacySnapshotEntry(parsed)) continue;
-					const obj = parsed as { id?: unknown; parentId?: unknown; timestamp?: unknown };
-					matched.push({
-						seq,
-						id: typeof obj.id === "string" ? obj.id : row.entry_id,
-						parentId: typeof obj.parentId === "string" ? obj.parentId : null,
-						timestamp: typeof obj.timestamp === "string" ? obj.timestamp : new Date(0).toISOString(),
-					});
+		const clearEntryDerivedRows = async (sessionId: string, seqs: readonly number[]) => {
+			if (seqs.length === 0) return;
+			const hasEntryChunks = await tableExists(tx, dialect, tEntryChunks);
+			const hasCaptureHeadings = await tableExists(tx, dialect, tCaptureHeadings);
+			const hasSessionRecords = await tableExists(tx, dialect, tSessionRecords);
+			const hasSessionRefs = await tableExists(tx, dialect, tSessionRefs);
+			const hasSessionLinks = await tableExists(tx, dialect, tSessionLinks);
+			const hasPrevSeq = hasSessionRefs ? await columnExists(tx, dialect, tSessionRefs, "prev_seq") : false;
+
+			for (const seq of seqs) {
+				if (hasEntryChunks) {
+					await tx.run(`DELETE FROM ${tEntryChunks} WHERE session_id = ? AND seq = ?`, sessionId, seq);
 				}
-
-				let nextBeforeSeq: number | null;
-				if (rows.length >= limit && matched.length > 0) {
-					nextBeforeSeq = matched[matched.length - 1]!.seq;
-				} else if (scanned >= scanLimit) {
-					nextBeforeSeq = minSeq;
-				} else {
-					nextBeforeSeq = null;
+				if (hasCaptureHeadings) {
+					await tx.run(`DELETE FROM ${tCaptureHeadings} WHERE session_id = ? AND seq = ?`, sessionId, seq);
 				}
-				return { entries: matched, nextBeforeSeq };
-			},
-
-			async rewriteEntryToTombstone(sessionId, seq, tombstoneJson) {
-				const hasChunks = await entriesHasChunks();
-				if (hasChunks) {
-					await tx.run(
-						`UPDATE ${tEntries} SET entry_json = ?, chunks = 0 WHERE session_id = ? AND seq = ?`,
-						tombstoneJson,
-						sessionId,
-						seq,
-					);
-				} else {
-					await tx.run(
-						`UPDATE ${tEntries} SET entry_json = ? WHERE session_id = ? AND seq = ?`,
-						tombstoneJson,
-						sessionId,
-						seq,
-					);
+				if (hasSessionRecords) {
+					await tx.run(`DELETE FROM ${tSessionRecords} WHERE session_id = ? AND seq = ?`, sessionId, seq);
 				}
-			},
-
-			async clearEntryDerivedRows(sessionId, seqs) {
-				if (seqs.length === 0) return;
-				const hasEntryChunks = await tableExists(tx, dialect, tEntryChunks);
-				const hasCaptureHeadings = await tableExists(tx, dialect, tCaptureHeadings);
-				const hasSessionRecords = await tableExists(tx, dialect, tSessionRecords);
-				const hasSessionRefs = await tableExists(tx, dialect, tSessionRefs);
-				const hasSessionLinks = await tableExists(tx, dialect, tSessionLinks);
-				const hasPrevSeq = hasSessionRefs ? await columnExists(tx, dialect, tSessionRefs, "prev_seq") : false;
-
-				for (const seq of seqs) {
-					if (hasEntryChunks) {
-						await tx.run(`DELETE FROM ${tEntryChunks} WHERE session_id = ? AND seq = ?`, sessionId, seq);
-					}
-					if (hasCaptureHeadings) {
-						await tx.run(`DELETE FROM ${tCaptureHeadings} WHERE session_id = ? AND seq = ?`, sessionId, seq);
-					}
-					if (hasSessionRecords) {
-						await tx.run(`DELETE FROM ${tSessionRecords} WHERE session_id = ? AND seq = ?`, sessionId, seq);
-					}
-					if (hasSessionRefs) {
-						await tx.run(`DELETE FROM ${tSessionRefs} WHERE session_id = ? AND seq = ?`, sessionId, seq);
-						if (hasPrevSeq) {
-							await tx.run(
-								`UPDATE ${tSessionRefs} SET prev_seq = NULL WHERE session_id = ? AND prev_seq = ?`,
-								sessionId,
-								seq,
-							);
-						}
-					}
-					if (hasSessionLinks) {
+				if (hasSessionRefs) {
+					await tx.run(`DELETE FROM ${tSessionRefs} WHERE session_id = ? AND seq = ?`, sessionId, seq);
+					if (hasPrevSeq) {
 						await tx.run(
-							`UPDATE ${tSessionLinks} SET anchor_seq = NULL WHERE session_id = ? AND anchor_seq = ?`,
+							`UPDATE ${tSessionRefs} SET prev_seq = NULL WHERE session_id = ? AND prev_seq = ?`,
 							sessionId,
 							seq,
 						);
 					}
 				}
-			},
-
-			async bumpSessionAndChildrenRevision(sessionId) {
-				if (!(await tableExists(tx, dialect, tSessions))) return [];
-				const targetIds = new Set<string>([sessionId]);
-				if (await tableExists(tx, dialect, tForkSegments)) {
-					const segChildren = await tx.all<SqliteRow & { session_id: string }>(
-						`SELECT DISTINCT session_id FROM ${tForkSegments} WHERE source_id = ?`,
+				if (hasSessionLinks) {
+					await tx.run(
+						`UPDATE ${tSessionLinks} SET anchor_seq = NULL WHERE session_id = ? AND anchor_seq = ?`,
 						sessionId,
+						seq,
 					);
-					for (const child of segChildren) targetIds.add(child.session_id);
 				}
-				if (await tableExists(tx, dialect, tForkLineage)) {
-					const lineageChildren = await tx.all<SqliteRow & { session_id: string }>(
-						`WITH RECURSIVE descendants(session_id) AS (
-							SELECT session_id FROM ${tForkLineage} WHERE parent_id = ?
-							UNION
-							SELECT l.session_id FROM ${tForkLineage} l JOIN descendants d ON l.parent_id = d.session_id
-						)
-						SELECT session_id FROM descendants`,
-						sessionId,
-					);
-					for (const child of lineageChildren) targetIds.add(child.session_id);
-				}
+			}
+		};
 
-				const hasSummaryState = await columnExists(tx, dialect, tSessions, "summary_state");
-				const hasRevision = await columnExists(tx, dialect, tSessions, "revision");
-				const touched: string[] = [];
+		const bumpSessionAndChildrenRevision = async (sessionId: string): Promise<string[]> => {
+			if (!(await tableExists(tx, dialect, tSessions))) return [];
+			const targetIds = new Set<string>([sessionId]);
+			if (await tableExists(tx, dialect, tForkSegments)) {
+				const segChildren = await tx.all<SqliteRow & { session_id: string }>(
+					`SELECT DISTINCT session_id FROM ${tForkSegments} WHERE source_id = ?`,
+					sessionId,
+				);
+				for (const child of segChildren) targetIds.add(child.session_id);
+			}
+			if (await tableExists(tx, dialect, tForkLineage)) {
+				const lineageChildren = await tx.all<SqliteRow & { session_id: string }>(
+					`WITH RECURSIVE descendants(session_id) AS (
+						SELECT session_id FROM ${tForkLineage} WHERE parent_id = ?
+						UNION
+						SELECT l.session_id FROM ${tForkLineage} l JOIN descendants d ON l.parent_id = d.session_id
+					)
+					SELECT session_id FROM descendants`,
+					sessionId,
+				);
+				for (const child of lineageChildren) targetIds.add(child.session_id);
+			}
 
-				for (const id of targetIds) {
-					const row = await tx.get<SqliteRow & { summary_state?: string | null }>(
-						`SELECT ${hasSummaryState ? "summary_state" : "NULL AS summary_state"} FROM ${tSessions} WHERE id = ?`,
+			const hasSummaryState = await columnExists(tx, dialect, tSessions, "summary_state");
+			const hasRevision = await columnExists(tx, dialect, tSessions, "revision");
+			const touched: string[] = [];
+
+			for (const id of targetIds) {
+				const row = await tx.get<SqliteRow & { summary_state?: string | null }>(
+					`SELECT ${hasSummaryState ? "summary_state" : "NULL AS summary_state"} FROM ${tSessions} WHERE id = ?`,
+					id,
+				);
+				if (!row) continue;
+				const nextRevision = randomUUID();
+				if (hasSummaryState && hasRevision) {
+					const cleaned =
+						typeof row.summary_state === "string" ? stripCachedResumeFromSummaryState(row.summary_state) : "{}";
+					await tx.run(
+						`UPDATE ${tSessions} SET summary_state = ?, revision = ? WHERE id = ?`,
+						cleaned,
+						nextRevision,
 						id,
 					);
-					if (!row) continue;
-					const nextRevision = randomUUID();
-					if (hasSummaryState && hasRevision) {
-						const cleaned =
-							typeof row.summary_state === "string"
-								? stripCachedResumeFromSummaryState(row.summary_state)
-								: "{}";
-						await tx.run(
-							`UPDATE ${tSessions} SET summary_state = ?, revision = ? WHERE id = ?`,
-							cleaned,
-							nextRevision,
-							id,
-						);
-					} else if (hasRevision) {
-						await tx.run(`UPDATE ${tSessions} SET revision = ? WHERE id = ?`, nextRevision, id);
-					} else if (hasSummaryState && typeof row.summary_state === "string") {
-						await tx.run(
-							`UPDATE ${tSessions} SET summary_state = ? WHERE id = ?`,
-							stripCachedResumeFromSummaryState(row.summary_state),
-							id,
-						);
-					}
-					touched.push(id);
+				} else if (hasRevision) {
+					await tx.run(`UPDATE ${tSessions} SET revision = ? WHERE id = ?`, nextRevision, id);
+				} else if (hasSummaryState && typeof row.summary_state === "string") {
+					await tx.run(
+						`UPDATE ${tSessions} SET summary_state = ? WHERE id = ?`,
+						stripCachedResumeFromSummaryState(row.summary_state),
+						id,
+					);
 				}
-				return touched;
-			},
+				touched.push(id);
+			}
+			return touched;
+		};
 
-			async collectRecentReferencedHashes(sinceIso) {
-				const hashes = new Set<string>();
-				let legacyCount = 0;
-				if (!(await tableExists(tx, dialect, tSessions)) || !(await tableExists(tx, dialect, tEntries))) {
-					return { hashes, legacyCount };
+		return {
+			legacyRowsOf,
+			async selectLegacyEntriesAfter(sessionId, afterSeq, scanLimit): Promise<LegacySessionEntriesPage> {
+				if (!(await tableExists(tx, dialect, tEntries))) {
+					return { entries: [], nextAfterSeq: null };
 				}
-				const hasChunks = await entriesHasChunks();
-				const hasEntryChunksTable = hasChunks ? await tableExists(tx, dialect, tEntryChunks) : false;
-				const filter = legacyTypeSqlFilter(dialect, "entry_json");
-				const recentSessions = await tx.all<SqliteRow & { id: string }>(
-					`SELECT id FROM ${tSessions} WHERE modified_at >= ? ORDER BY id ASC LIMIT 256`,
-					sinceIso,
+				const windowRow = await tx.get<SqliteRow & { max_seq: number | string | null; scanned: number | string }>(
+					`SELECT MAX(seq) AS max_seq, COUNT(*) AS scanned FROM (
+						SELECT seq FROM ${tEntries} WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?
+					) AS w`,
+					sessionId,
+					afterSeq,
+					scanLimit,
 				);
-				for (const session of recentSessions) {
-					let afterSeq = 0;
-					for (;;) {
-						const windowRow = await tx.get<
-							SqliteRow & { max_seq: number | string | null; scanned: number | string }
-						>(
-							`SELECT MAX(seq) AS max_seq, COUNT(*) AS scanned FROM (
-								SELECT seq FROM ${tEntries} WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT 512
-							) AS w`,
-							session.id,
-							afterSeq,
-						);
-						const scanned = Number(windowRow?.scanned ?? 0);
-						if (scanned === 0 || windowRow?.max_seq === null || windowRow?.max_seq === undefined) break;
-						const maxSeq = Number(windowRow.max_seq);
-						const rows = await tx.all<
-							SqliteRow & { seq: number | string; entry_json: string; chunks?: number | string }
-						>(
-							`SELECT seq, entry_json${hasChunks ? ", chunks" : ""} FROM ${tEntries}
-							 WHERE session_id = ? AND seq > ? AND seq <= ? AND ${filter.sql}
-							 ORDER BY seq ASC LIMIT 512`,
-							session.id,
-							afterSeq,
-							maxSeq,
-							...filter.params,
-						);
-						for (const row of rows) {
-							let rawJson = row.entry_json;
-							if (hasChunks && Number(row.chunks ?? 0) > 0 && hasEntryChunksTable) {
-								const reassembled = await reassembleChunkedEntryJson(
-									tx,
-									tEntryChunks,
-									session.id,
-									Number(row.seq),
-								);
-								if (reassembled !== undefined) rawJson = reassembled;
-							}
-							try {
-								if (isLegacySnapshotEntry(JSON.parse(rawJson))) {
-									legacyCount += 1;
-									extractLegacyBlobHashesFromJson(rawJson, hashes);
-								}
-							} catch {
-								// Ignore non-JSON rows.
-							}
-						}
-						afterSeq = maxSeq;
-						if (scanned < 512) break;
-					}
+				const scanned = Number(windowRow?.scanned ?? 0);
+				if (scanned === 0 || windowRow?.max_seq === null || windowRow?.max_seq === undefined) {
+					return { entries: [], nextAfterSeq: null };
 				}
-				return { hashes, legacyCount };
+				const maxSeq = Number(windowRow.max_seq);
+				const hasChunks = await entriesHasChunks();
+				const filter = legacyTypeSqlFilter(dialect, "entry_json");
+				const rows = await tx.all<RawEntryRow>(
+					`SELECT session_id, seq, entry_id, entry_json${hasChunks ? ", chunks" : ""} FROM ${tEntries}
+					 WHERE session_id = ? AND seq > ? AND seq <= ? AND ${filter.sql}
+					 ORDER BY seq ASC LIMIT ?`,
+					sessionId,
+					afterSeq,
+					maxSeq,
+					...filter.params,
+					scanLimit,
+				);
+				return {
+					entries: await legacyRowsOf(rows),
+					nextAfterSeq: scanned < scanLimit ? null : maxSeq,
+				};
 			},
 
-			async selectUnreferencedOldBlobs(olderThanIso, limit, excludedHashes) {
-				if (limit <= 0 || !(await tableExists(tx, dialect, tBlobs))) return [];
-				const cutoffSeconds = Math.floor(Date.parse(olderThanIso) / 1000);
-
-				const guards: string[] = [];
-				for (const refTable of [tSessionRecords, tRunRefs, tCarriedRefs]) {
-					if (await tableExists(tx, dialect, refTable)) {
-						guards.push(`NOT EXISTS (SELECT 1 FROM ${refTable} r WHERE r.hash = b.hash)`);
-					}
+			async tombstoneEntries(sessionId, rows) {
+				if (rows.length === 0) return [];
+				const seqs: number[] = [];
+				for (const row of rows) {
+					const tombstone = tombstoneLegacyEntry({ id: row.id, parentId: row.parentId, timestamp: row.timestamp });
+					await rewriteEntryToTombstone(sessionId, row.seq, JSON.stringify(tombstone));
+					seqs.push(row.seq);
 				}
-				const guardSql = guards.length > 0 ? ` AND ${guards.join(" AND ")}` : "";
-
-				const result: string[] = [];
-				let afterCreatedAt: number | undefined;
-				let afterHash: string | undefined;
-				const fetchSize = Math.max(limit, 128);
-
-				while (result.length < limit) {
-					const candidates =
-						afterCreatedAt !== undefined && afterHash !== undefined
-							? await tx.all<SqliteRow & { hash: string; created_at: number | string }>(
-									`SELECT b.hash, b.created_at FROM ${tBlobs} AS b
-									 WHERE b.created_at <= ? AND (b.created_at, b.hash) > (?, ?)${guardSql}
-									 ORDER BY b.created_at ASC, b.hash ASC LIMIT ?`,
-									cutoffSeconds,
-									afterCreatedAt,
-									afterHash,
-									fetchSize,
-								)
-							: await tx.all<SqliteRow & { hash: string; created_at: number | string }>(
-									`SELECT b.hash, b.created_at FROM ${tBlobs} AS b
-									 WHERE b.created_at <= ?${guardSql}
-									 ORDER BY b.created_at ASC, b.hash ASC LIMIT ?`,
-									cutoffSeconds,
-									fetchSize,
-								);
-					if (candidates.length === 0) break;
-					for (const c of candidates) {
-						if (!excludedHashes.has(c.hash)) {
-							result.push(c.hash);
-							if (result.length >= limit) break;
-						}
-					}
-					if (candidates.length < fetchSize) break;
-					const last = candidates[candidates.length - 1]!;
-					afterCreatedAt = Number(last.created_at);
-					afterHash = last.hash;
-				}
-				return result;
-			},
-
-			async deleteBlobsByHash(hashes) {
-				if (hashes.length === 0) return 0;
-				if (!(await tableExists(tx, dialect, tBlobs))) return 0;
-				const hasChunks = await tableExists(tx, dialect, tBlobChunks);
-				let deleted = 0;
-				for (const hash of hashes) {
-					if (hasChunks) {
-						await tx.run(`DELETE FROM ${tBlobChunks} WHERE hash = ?`, hash);
-					}
-					const res = await tx.run(`DELETE FROM ${tBlobs} WHERE hash = ?`, hash);
-					deleted += Number(res.changes ?? 0);
-				}
-				return deleted;
-			},
-
-			async clearLegacyRunTablesIfEmpty() {
-				for (const table of [tRunRefs, tRunState, tCarriedRefs]) {
-					if (await tableExists(tx, dialect, table)) {
-						await tx.run(`DELETE FROM ${table}`);
-					}
-				}
-				if (await tableExists(tx, dialect, tSources)) {
-					const hasLinks =
-						(await tableExists(tx, dialect, tSessionLinks)) &&
-						(await tx.get(`SELECT 1 AS present FROM ${tSessionLinks} LIMIT 1`)) !== undefined;
-					if (hasLinks) {
-						await tx.run(`DELETE FROM ${tSources} WHERE source <> 'session-entries'`);
-					} else {
-						await tx.run(`DELETE FROM ${tSources}`);
-					}
-				}
+				await clearEntryDerivedRows(sessionId, seqs);
+				return bumpSessionAndChildrenRevision(sessionId);
 			},
 		};
 	};
 
-	const runWriteTransaction = <T>(fn: (tx: LegacySweepSqlTx) => Promise<T>): Promise<T> =>
+	const runWriteTransaction = <T>(fn: (tx: SqliteExecutor) => Promise<T>): Promise<T> =>
 		database.transaction(async (tx) => {
 			if (dialect.name === "postgres") {
 				await authorizePostgresSnapshotEpoch(tx, tBlobs);
 			}
-			return fn(makeTx(tx));
+			return fn(tx);
 		});
+
+	const readPersistedState = async (tx: SqliteExecutor): Promise<MemorySweepState> => {
+		const rows = await tx.all<
+			SqliteRow & { source: string; watermark: number | string; backfilled_through: number | string }
+		>(
+			`SELECT source, watermark, backfilled_through FROM ${tSources} WHERE source IN (?, ?, ?)`,
+			LEGACY_SWEEP_STATE_SOURCES.cycle,
+			LEGACY_SWEEP_STATE_SOURCES.skipped,
+			LEGACY_SWEEP_STATE_SOURCES.clean,
+		);
+		const bySource = new Map(rows.map((row) => [row.source, row]));
+		const cycle = bySource.get(LEGACY_SWEEP_STATE_SOURCES.cycle);
+		const skipped = bySource.get(LEGACY_SWEEP_STATE_SOURCES.skipped);
+		const clean = bySource.get(LEGACY_SWEEP_STATE_SOURCES.clean);
+		const startedAt = cycle === undefined ? undefined : Number(cycle.watermark);
+		return {
+			...(cycle === undefined ? {} : { cycle: { startedAt: startedAt!, cursor: Number(cycle.backfilled_through) } }),
+			skipped:
+				skipped !== undefined && startedAt !== undefined && Number(skipped.watermark) === startedAt
+					? Number(skipped.backfilled_through)
+					: 0,
+			...(clean === undefined
+				? {}
+				: { clean: { startedAt: Number(clean.watermark), completedAt: Number(clean.backfilled_through) } }),
+		};
+	};
+
+	const upsertSource = async (tx: SqliteExecutor, source: string, watermark: number, through: number) => {
+		await tx.run(
+			`INSERT INTO ${tSources} (source, watermark, backfilled_through) VALUES (?, ?, ?)
+			 ON CONFLICT (source) DO UPDATE SET watermark = excluded.watermark, backfilled_through = excluded.backfilled_through`,
+			source,
+			watermark,
+			through,
+		);
+	};
+
+	const dbNowSeconds = async (tx: SqliteExecutor): Promise<number> => {
+		const row = await tx.get<SqliteRow & { now: number | string }>(`SELECT ${dialect.nowSeconds} AS now`);
+		return Number(row?.now);
+	};
+
+	const scanPage = async (
+		memory: MemorySweepState,
+		pageSize: number,
+		quietBeforeIso: string,
+	): Promise<LegacyCyclePage> => {
+		let nextMemory: MemorySweepState | undefined;
+		const page = await runWriteTransaction(async (tx): Promise<LegacyCyclePage> => {
+			const persisted = await tableExists(tx, dialect, tSources);
+			let state: MemorySweepState;
+			if (persisted) {
+				await tx.run(
+					`INSERT INTO ${tSources} (source, watermark, backfilled_through) VALUES (?, ${dialect.nowSeconds}, 0)
+						 ON CONFLICT (source) DO NOTHING`,
+					LEGACY_SWEEP_STATE_SOURCES.cycle,
+				);
+				await tx.run(
+					`UPDATE ${tSources} SET watermark = watermark WHERE source = ?`,
+					LEGACY_SWEEP_STATE_SOURCES.cycle,
+				);
+				state = await readPersistedState(tx);
+			} else {
+				state = {
+					cycle: memory.cycle ?? { startedAt: await dbNowSeconds(tx), cursor: 0 },
+					skipped: memory.skipped,
+					...(memory.clean ? { clean: memory.clean } : {}),
+				};
+			}
+			const cycle = state.cycle!;
+
+			const window = await tx.all<SqliteRow & { ro: number | string }>(
+				`SELECT ${rowOrder} AS ro FROM ${tEntries} WHERE ${rowOrder} > ? ORDER BY ${rowOrder} ASC LIMIT ?`,
+				cycle.cursor,
+				pageSize,
+			);
+			const scannedRows = window.length;
+			const lastRowOrder = scannedRows > 0 ? Number(window[scannedRows - 1]!.ro) : cycle.cursor;
+
+			const sweepTx = makeTx(tx);
+			let tombstonedEntries = 0;
+			let skipped = 0;
+			const touched = new Set<string>();
+			if (scannedRows > 0) {
+				const hasChunks = await columnExists(tx, dialect, tEntries, "chunks");
+				const filter = legacyTypeSqlFilter(dialect, "entry_json");
+				const rows = await tx.all<RawEntryRow>(
+					`SELECT session_id, seq, entry_id, entry_json${hasChunks ? ", chunks" : ""} FROM ${tEntries}
+						 WHERE ${rowOrder} > ? AND ${rowOrder} <= ? AND ${filter.sql}
+						 ORDER BY ${rowOrder} ASC LIMIT ?`,
+					cycle.cursor,
+					lastRowOrder,
+					...filter.params,
+					pageSize,
+				);
+				const bySession = new Map<string, RawEntryRow[]>();
+				for (const row of rows) {
+					const list = bySession.get(row.session_id) ?? [];
+					list.push(row);
+					bySession.set(row.session_id, list);
+				}
+				const hasSessions = await tableExists(tx, dialect, tSessions);
+				const hasSegments = hasSessions && (await tableExists(tx, dialect, tForkSegments));
+				for (const [sessionId, sessionRows] of bySession) {
+					const legacy = await sweepTx.legacyRowsOf(sessionRows);
+					if (legacy.length === 0) continue;
+					let quiet = true;
+					if (hasSessions) {
+						const own = await tx.get<SqliteRow & { modified_at: string }>(
+							`SELECT modified_at FROM ${tSessions} WHERE id = ?`,
+							sessionId,
+						);
+						if (own !== undefined && !(own.modified_at < quietBeforeIso)) quiet = false;
+						if (quiet && hasSegments) {
+							const reader = await tx.get(
+								`SELECT 1 AS active FROM ${tForkSegments} f JOIN ${tSessions} s ON s.id = f.session_id
+									 WHERE f.source_id = ? AND s.modified_at >= ? LIMIT 1`,
+								sessionId,
+								quietBeforeIso,
+							);
+							if (reader !== undefined) quiet = false;
+						}
+					}
+					if (!quiet) {
+						skipped += legacy.length;
+						continue;
+					}
+					for (const id of await sweepTx.tombstoneEntries(sessionId, legacy)) touched.add(id);
+					tombstonedEntries += legacy.length;
+				}
+			}
+
+			const skippedInCycle = state.skipped + skipped;
+			const ended = scannedRows < pageSize;
+			let clean = false;
+			let next: MemorySweepState;
+			if (ended) {
+				clean = skippedInCycle === 0;
+				const now = await dbNowSeconds(tx);
+				next = {
+					cycle: { startedAt: now, cursor: 0 },
+					skipped: 0,
+					...(clean
+						? { clean: { startedAt: cycle.startedAt, completedAt: now } }
+						: state.clean
+							? { clean: state.clean }
+							: {}),
+				};
+			} else {
+				next = {
+					cycle: { startedAt: cycle.startedAt, cursor: lastRowOrder },
+					skipped: skippedInCycle,
+					...(state.clean ? { clean: state.clean } : {}),
+				};
+			}
+			if (persisted) {
+				await upsertSource(tx, LEGACY_SWEEP_STATE_SOURCES.cycle, next.cycle!.startedAt, next.cycle!.cursor);
+				if (next.skipped > 0) {
+					await upsertSource(tx, LEGACY_SWEEP_STATE_SOURCES.skipped, next.cycle!.startedAt, next.skipped);
+				} else {
+					await tx.run(`DELETE FROM ${tSources} WHERE source = ?`, LEGACY_SWEEP_STATE_SOURCES.skipped);
+				}
+				if (clean) {
+					await upsertSource(tx, LEGACY_SWEEP_STATE_SOURCES.clean, next.clean!.startedAt, next.clean!.completedAt);
+				}
+			} else {
+				nextMemory = next;
+			}
+			return {
+				scannedRows,
+				tombstonedEntries,
+				skippedEntries: skipped,
+				touchedSessionIds: [...touched],
+				cycleEnded: ended,
+				clean,
+			};
+		});
+		if (nextMemory) {
+			memory.cycle = nextMemory.cycle;
+			memory.skipped = nextMemory.skipped;
+			if (nextMemory.clean) memory.clean = nextMemory.clean;
+		}
+		return page;
+	};
 
 	return {
 		dialect: dialect.name,
-		transaction: runWriteTransaction,
+		transaction: (fn) => runWriteTransaction((tx) => fn(makeTx(tx))),
 
-		async hasLegacyBlobOrRunTables() {
+		async hasLegacyTables() {
 			return database.transaction(async (tx) => {
-				for (const table of [tBlobs, tRunRefs, tRunState, tCarriedRefs]) {
+				if (!(await tableExists(tx, dialect, tEntries))) return false;
+				for (const table of legacyTables) {
 					if (await tableExists(tx, dialect, table)) return true;
 				}
 				return false;
 			});
 		},
 
-		async listSessionsWithLegacyEntries({ modifiedBeforeIso, limit, scanPageSize = 512, maxScanPages = 64 }) {
-			if (limit <= 0) return [];
-			const found: string[] = [];
-			const seen = new Set<string>();
-
-			await database.transaction(async (tx) => {
-				if (!(await tableExists(tx, dialect, tSessions)) || !(await tableExists(tx, dialect, tEntries))) {
-					return;
-				}
-				// Fast indexed pass: sessions that appear in legacy snapshot index tables.
-				for (const indexTable of [tSessionRefs, tSessionRecords, tCaptureHeadings]) {
-					if (found.length >= limit) break;
-					if (!(await tableExists(tx, dialect, indexTable))) continue;
-					const rows = modifiedBeforeIso
-						? await tx.all<SqliteRow & { id: string }>(
-								`SELECT s.id FROM ${tSessions} s
-								 WHERE s.modified_at < ?
-								   AND EXISTS (SELECT 1 FROM ${indexTable} idx WHERE idx.session_id = s.id)
-								 ORDER BY s.modified_at ASC LIMIT ?`,
-								modifiedBeforeIso,
-								limit - found.length,
-							)
-						: await tx.all<SqliteRow & { id: string }>(
-								`SELECT s.id FROM ${tSessions} s
-								 WHERE EXISTS (SELECT 1 FROM ${indexTable} idx WHERE idx.session_id = s.id)
-								 ORDER BY s.modified_at ASC LIMIT ?`,
-								limit - found.length,
-							);
-					for (const row of rows) {
-						if (!seen.has(row.id)) {
-							seen.add(row.id);
-							found.push(row.id);
-						}
+		async readState(): Promise<LegacySweepState> {
+			return database.transaction(async (tx) => {
+				const persisted = await tableExists(tx, dialect, tSources);
+				const state = persisted ? await readPersistedState(tx) : { ...memoryStateOf(database, prefix) };
+				let leftovers = false;
+				for (const table of leftoverTables) {
+					if (await hasAnyRow(tx, dialect, table)) {
+						leftovers = true;
+						break;
 					}
 				}
+				return {
+					persisted,
+					...(state.cycle ? { cycle: { ...state.cycle, skipped: state.skipped } } : {}),
+					...(state.clean ? { clean: { ...state.clean } } : {}),
+					leftovers,
+				};
 			});
-
-			if (found.length >= limit) return found;
-
-			// Budgeted PK-cursor fallback over session_entries for unindexed legacy entries.
-			const filter = legacyTypeSqlFilter(dialect, "p.entry_json");
-			let cursor: LegacySweepCursor | undefined;
-			const eligibleCache = new Map<string, boolean>();
-			for (let page = 0; page < maxScanPages && found.length < limit; page += 1) {
-				const batch = await database.transaction(async (tx) => {
-					if (!(await tableExists(tx, dialect, tSessions)) || !(await tableExists(tx, dialect, tEntries))) {
-						return {
-							done: true,
-							matches: [] as string[],
-							nextCursor: undefined as LegacySweepCursor | undefined,
-						};
-					}
-					const boundaryRows = cursor
-						? await tx.all<SqliteRow & { session_id: string; seq: number | string }>(
-								`SELECT session_id, seq FROM ${tEntries}
-								 WHERE (session_id, seq) > (?, ?)
-								 ORDER BY session_id ASC, seq ASC LIMIT ?`,
-								cursor.sessionId,
-								cursor.seq,
-								scanPageSize,
-							)
-						: await tx.all<SqliteRow & { session_id: string; seq: number | string }>(
-								`SELECT session_id, seq FROM ${tEntries}
-								 ORDER BY session_id ASC, seq ASC LIMIT ?`,
-								scanPageSize,
-							);
-					if (boundaryRows.length === 0) {
-						return { done: true, matches: [] as string[], nextCursor: undefined };
-					}
-					const last = boundaryRows[boundaryRows.length - 1]!;
-					const nextCursor: LegacySweepCursor = { sessionId: last.session_id, seq: Number(last.seq) };
-					const matchedRows = cursor
-						? await tx.all<SqliteRow & { session_id: string }>(
-								`SELECT DISTINCT p.session_id FROM (
-									SELECT session_id, seq, entry_json FROM ${tEntries}
-									WHERE (session_id, seq) > (?, ?)
-									ORDER BY session_id ASC, seq ASC LIMIT ?
-								) AS p
-								WHERE ${filter.sql}`,
-								cursor.sessionId,
-								cursor.seq,
-								scanPageSize,
-								...filter.params,
-							)
-						: await tx.all<SqliteRow & { session_id: string }>(
-								`SELECT DISTINCT p.session_id FROM (
-									SELECT session_id, seq, entry_json FROM ${tEntries}
-									ORDER BY session_id ASC, seq ASC LIMIT ?
-								) AS p
-								WHERE ${filter.sql}`,
-								scanPageSize,
-								...filter.params,
-							);
-					const matches: string[] = [];
-					for (const row of matchedRows) {
-						if (seen.has(row.session_id)) continue;
-						let eligible = eligibleCache.get(row.session_id);
-						if (eligible === undefined) {
-							const sess = modifiedBeforeIso
-								? await tx.get<SqliteRow>(
-										`SELECT 1 AS ok FROM ${tSessions} WHERE id = ? AND modified_at < ?`,
-										row.session_id,
-										modifiedBeforeIso,
-									)
-								: await tx.get<SqliteRow>(`SELECT 1 AS ok FROM ${tSessions} WHERE id = ?`, row.session_id);
-							eligible = sess !== undefined;
-							eligibleCache.set(row.session_id, eligible);
-						}
-						if (eligible) matches.push(row.session_id);
-					}
-					return { done: boundaryRows.length < scanPageSize, matches, nextCursor };
-				});
-
-				for (const id of batch.matches) {
-					if (!seen.has(id)) {
-						seen.add(id);
-						found.push(id);
-						if (found.length >= limit) break;
-					}
-				}
-				if (batch.done || !batch.nextCursor) break;
-				cursor = batch.nextCursor;
-			}
-
-			return found;
 		},
 
-		async scanRemainingLegacyBlobRefs({
-			cursor: initialCursor,
-			pageSize,
-			maxPages,
-		}): Promise<LegacyBlobRefScanResult> {
-			const hashes = new Set<string>();
-			let legacyCount = 0;
-			let cursor = initialCursor;
-			const filter = legacyTypeSqlFilter(dialect, "p.entry_json");
+		async scanCyclePage({ pageSize, quietBeforeIso }): Promise<LegacyCyclePage> {
+			const memory = memoryStateOf(database, prefix);
+			const turn = (memory.queue ?? Promise.resolve()).then(() => scanPage(memory, pageSize, quietBeforeIso));
+			memory.queue = turn.catch(() => {});
+			return turn;
+		},
 
-			for (let page = 0; page < maxPages; page += 1) {
-				const step = await database.transaction(async (tx) => {
-					if (!(await tableExists(tx, dialect, tEntries))) {
-						return { done: true, nextCursor: undefined as LegacySweepCursor | undefined };
+		async deleteUnreferencedBlobs({ cutoffSeconds, limit }) {
+			return runWriteTransaction(async (tx) => {
+				if (limit <= 0 || !(await tableExists(tx, dialect, tBlobs))) return 0;
+				const guards: string[] = [];
+				for (const pinTable of pinTables) {
+					if (await tableExists(tx, dialect, pinTable)) {
+						guards.push(`NOT EXISTS (SELECT 1 FROM ${pinTable} r WHERE r.hash = ${tBlobs}.hash)`);
 					}
-					const hasChunks = await columnExists(tx, dialect, tEntries, "chunks");
-					const hasEntryChunksTable = hasChunks ? await tableExists(tx, dialect, tEntryChunks) : false;
-
-					const boundaryRows = cursor
-						? await tx.all<SqliteRow & { session_id: string; seq: number | string }>(
-								`SELECT session_id, seq FROM ${tEntries}
-								 WHERE (session_id, seq) > (?, ?)
-								 ORDER BY session_id ASC, seq ASC LIMIT ?`,
-								cursor.sessionId,
-								cursor.seq,
-								pageSize,
-							)
-						: await tx.all<SqliteRow & { session_id: string; seq: number | string }>(
-								`SELECT session_id, seq FROM ${tEntries}
-								 ORDER BY session_id ASC, seq ASC LIMIT ?`,
-								pageSize,
-							);
-					if (boundaryRows.length === 0) {
-						return { done: true, nextCursor: undefined };
-					}
-					const last = boundaryRows[boundaryRows.length - 1]!;
-					const nextCursor: LegacySweepCursor = { sessionId: last.session_id, seq: Number(last.seq) };
-
-					const matched = cursor
-						? await tx.all<
-								SqliteRow & {
-									session_id: string;
-									seq: number | string;
-									entry_json: string;
-									chunks?: number | string;
-								}
-							>(
-								`SELECT p.session_id, p.seq, p.entry_json${hasChunks ? ", p.chunks" : ""} FROM (
-									SELECT session_id, seq, entry_json${hasChunks ? ", chunks" : ""} FROM ${tEntries}
-									WHERE (session_id, seq) > (?, ?)
-									ORDER BY session_id ASC, seq ASC LIMIT ?
-								) AS p
-								WHERE ${filter.sql}`,
-								cursor.sessionId,
-								cursor.seq,
-								pageSize,
-								...filter.params,
-							)
-						: await tx.all<
-								SqliteRow & {
-									session_id: string;
-									seq: number | string;
-									entry_json: string;
-									chunks?: number | string;
-								}
-							>(
-								`SELECT p.session_id, p.seq, p.entry_json${hasChunks ? ", p.chunks" : ""} FROM (
-									SELECT session_id, seq, entry_json${hasChunks ? ", chunks" : ""} FROM ${tEntries}
-									ORDER BY session_id ASC, seq ASC LIMIT ?
-								) AS p
-								WHERE ${filter.sql}`,
-								pageSize,
-								...filter.params,
-							);
-
-					for (const row of matched) {
-						let rawJson = row.entry_json;
-						if (hasChunks && Number(row.chunks ?? 0) > 0 && hasEntryChunksTable) {
-							const reassembled = await reassembleChunkedEntryJson(
-								tx,
-								tEntryChunks,
-								row.session_id,
-								Number(row.seq),
-							);
-							if (reassembled !== undefined) rawJson = reassembled;
-						}
-						try {
-							if (isLegacySnapshotEntry(JSON.parse(rawJson))) {
-								legacyCount += 1;
-								extractLegacyBlobHashesFromJson(rawJson, hashes);
-							}
-						} catch {
-							// Ignore non-JSON rows.
-						}
-					}
-
-					return { done: boundaryRows.length < pageSize, nextCursor };
-				});
-
-				if (step.done) {
-					return { hashes, legacyCount, complete: true };
 				}
-				cursor = step.nextCursor;
-			}
+				const guardSql = guards.map((guard) => ` AND ${guard}`).join("");
+				await tx.run(
+					`UPDATE ${tBlobs} SET created_at = ${dialect.nowSeconds} WHERE hash IN (
+						SELECT hash FROM ${tBlobs} WHERE created_at <= 0 LIMIT ?
+					)`,
+					limit,
+				);
+				const candidates = await tx.all<SqliteRow & { hash: string }>(
+					`SELECT hash FROM ${tBlobs}
+					 WHERE created_at > 0 AND created_at <= ?${guardSql}
+					 ORDER BY created_at ASC, hash ASC LIMIT ?`,
+					cutoffSeconds,
+					limit,
+				);
+				if (candidates.length === 0) return 0;
+				const hasChunks = await tableExists(tx, dialect, tBlobChunks);
+				let deleted = 0;
+				for (const { hash } of candidates) {
+					const res = await tx.run(
+						`DELETE FROM ${tBlobs} WHERE hash = ? AND created_at > 0 AND created_at <= ?${guardSql}`,
+						hash,
+						cutoffSeconds,
+					);
+					if (Number(res.changes ?? 0) === 0) continue;
+					deleted += 1;
+					if (hasChunks) {
+						await tx.run(`DELETE FROM ${tBlobChunks} WHERE hash = ?`, hash);
+					}
+				}
+				return deleted;
+			});
+		},
 
-			return { hashes, legacyCount, complete: false, nextCursor: cursor };
+		async clearLeftoversWhenNoOldEntries() {
+			return runWriteTransaction(async (tx) => {
+				for (const table of indexTables) {
+					if (await hasAnyRow(tx, dialect, table)) return false;
+				}
+				for (const table of [tRunRefs, tRunState, tCarriedRefs]) {
+					if (await tableExists(tx, dialect, table)) {
+						await tx.run(`DELETE FROM ${table}`);
+					}
+				}
+				if ((await tableExists(tx, dialect, tBlobChunks)) && !(await hasAnyRow(tx, dialect, tBlobs))) {
+					await tx.run(`DELETE FROM ${tBlobChunks}`);
+				}
+				if (await tableExists(tx, dialect, tSources)) {
+					const keepEntriesSource = await hasAnyRow(tx, dialect, tSessionLinks);
+					await tx.run(
+						`DELETE FROM ${tSources} WHERE source NOT LIKE ?${keepEntriesSource ? " AND source <> 'session-entries'" : ""}`,
+						`${LEGACY_SWEEP_STATE_PREFIX}%`,
+					);
+				}
+				return true;
+			});
 		},
 
 		async tryAcquireCollectionLease(ownerId, ttlSeconds) {
-			return database.transaction(async (tx) => {
+			return runWriteTransaction(async (tx) => {
 				if (!(await tableExists(tx, dialect, tCollection))) return true;
-				if (dialect.name === "postgres") {
-					await authorizePostgresSnapshotEpoch(tx, tBlobs);
-				}
 				await tx.run(`INSERT INTO ${tCollection} (id) VALUES (1) ON CONFLICT DO NOTHING`);
-				const nowSec = Math.floor(Date.now() / 1000);
-				const staleBefore = nowSec - ttlSeconds;
 				const res = await tx.run(
-					`UPDATE ${tCollection} SET claimed_at = ?, holder = ? WHERE id = 1 AND (claimed_at IS NULL OR claimed_at < ?)`,
-					nowSec,
+					`UPDATE ${tCollection} SET claimed_at = ${dialect.nowSeconds}, holder = ?, finished_at = NULL
+					 WHERE id = 1 AND (claimed_at IS NULL OR finished_at IS NOT NULL OR claimed_at < ${dialect.nowSeconds} - ?)`,
 					ownerId,
-					staleBefore,
+					ttlSeconds,
 				);
 				return Number(res.changes ?? 0) > 0;
 			});
 		},
 
 		async releaseCollectionLease(ownerId) {
-			await database.transaction(async (tx) => {
+			await runWriteTransaction(async (tx) => {
 				if (!(await tableExists(tx, dialect, tCollection))) return;
-				if (dialect.name === "postgres") {
-					await authorizePostgresSnapshotEpoch(tx, tBlobs);
-				}
-				const nowSec = Math.floor(Date.now() / 1000);
 				await tx.run(
-					`UPDATE ${tCollection} SET claimed_at = NULL, holder = NULL, finished_at = ? WHERE id = 1 AND holder = ?`,
-					nowSec,
+					`UPDATE ${tCollection} SET claimed_at = NULL, holder = NULL, finished_at = ${dialect.nowSeconds} WHERE id = 1 AND holder = ?`,
 					ownerId,
 				);
 			});
