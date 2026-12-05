@@ -50,12 +50,14 @@ import {
 import { materializeSingleChunkFromBdiff, runBounded, splitBdiffIntoAlignedChunks } from "./bdiff-chunks.js";
 import { sha256FdStreaming, sha256FileStreaming } from "./compression.js";
 import {
+	assignWorktreeImageIdentity,
 	cloneImageReflinkOrCopy,
 	fdatasyncFile,
 	formatBytesHuman,
 	imageExtensionForFormat,
 	linuxImageUnchangedSince,
 	platformImageFormat,
+	prepareMountFolder,
 	readBackingFileStamp,
 	readFdStatStamp,
 	remountAfterFailedRelease,
@@ -998,11 +1000,12 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 			? resolve(options.imagePath)
 			: join(stateDir, `worktree${imageExtensionForFormat(format)}`);
 		const cloned = await cloneImageReflinkOrCopy(ensured.filePath, imagePath, { mode: 0o600 });
-		await mkdir(mountPoint, { recursive: true });
+		const chain = resolveChainKey({ config, mintIfMissing: true });
+		await assignWorktreeImageIdentity({ imagePath, format, chain });
+		await prepareMountFolder(controller, mountPoint);
 		await controller.mount({ imagePath, mountPoint, format, signal: options.signal });
 		const imageStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
 
-		const chain = resolveChainKey({ config, mintIfMissing: true });
 		await writeChainMarker(stateDir, {
 			version: 2,
 			worktreeId,

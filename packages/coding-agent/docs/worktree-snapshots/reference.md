@@ -148,6 +148,8 @@ Implement `SnapshotMountController` to override OS image creation, mounting, and
 - `checkpoint?({ imagePath, mountPoint, format, chain, generation, baseId, signal? })`: Atomically freezes, clones `imagePath` to a read-only copy, thaws immediately, and returns `{ fd?, clonePath?, handle?, attestation? }`. Turn-end snapshots are enabled whenever `checkpoint` is provided (on Linux mount helpers or any OS SDK `mountController`). Atomic diffs from `fd` (Unix) or `clonePath` (Windows) without holding a freeze across diffing or network uploads, and records opaque `attestation` verbatim in Manifest v3.
 - `release?({ fd?, handle?, signal? })`: Cleans up the checkpoint clone after diffing finishes.
 - `freeze?`, `thaw?`, `createImage?`, `isMounted?`: Optional fallback hooks when `checkpoint` isn't implemented. An SDK `mountController` that provides only `freeze` and `thaw` follows the same quick-copy rule as built-in Linux (requires reflink copy support in the image directory so writes never pause across diff or upload).
+- `prepareMountPoint?(mountPoint)`: Makes the folder ready to mount at. Without it, Atomic creates the folder. The built-in Windows controller also removes a mount point whose volume is gone, which a crash or power cut leaves behind.
+- `verifyMountIdentity?(context)`: Called before a save detaches the image. Throw `mount-mismatch` when the folder shows another image's volume. The built-in Windows controller implements it.
 
 ### Out-of-process `snapshots.mountHelper`
 
@@ -219,6 +221,7 @@ Every snapshot failure throws or returns a `SnapshotError` with a stable `code`,
 | `corrupt` | `false` | A stored object, manifest, base record, `.bdiff` chunk, identifier, or reconstructed image failed validation or SHA-256 verification. |
 | `busy` | `true` | `save` ran while a turn was streaming, the mount helper reported an active checkpoint or attach lock, or on macOS another process (shell, editor, or dev server) still has the mounted worktree open during detach (the error names the blocking processes). |
 | `path-collision` | `false` | The repository has paths that differ only in letter case (Windows NTFS) or Unicode normalization (macOS Case-sensitive APFS), which the worktree image's filesystem stores as one name. `atomic snapshots base create --repo` refuses before checking out and names each colliding group; rename one path of each pair in the repository. |
+| `mount-mismatch` | `false` | Windows only. The worktree folder shows another disk image's volume, or another attached image has this image's disk identity (two worktrees of one snapshot chain attached at once). Nothing is attached or saved. The message names the other image or volume and the fix: close the session that uses the other worktree, fork one into a new chain with `atomic snapshots fork`, or remove a leftover mount point with `mountvol FOLDER /D` in an administrator shell. |
 | `restore-incomplete` | `false` | An earlier restore crashed mid-flight and left `restore.json` behind; rerun `restore` before saving. |
 | `changed-during-save` | `true` | The backing image file changed while diffing outside a checkpoint; chain head wasn't advanced. |
 | `io` | `false` | Underlying filesystem, `mkfs.xfs`, `diskpart`, `hdiutil`, or helper I/O failure. |

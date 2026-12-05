@@ -50,8 +50,10 @@ import {
 	saveSnapshotInternal,
 } from "./capture.js";
 import {
+	assignWorktreeImageIdentity,
 	imageExtensionForFormat,
 	platformImageFormat,
+	prepareMountFolder,
 	readBackingFileStamp,
 	resolveMountController,
 	sameBackingFileStamp,
@@ -428,7 +430,7 @@ async function restoreSnapshotAttempt(
 			const confirmedMounted =
 				typeof controller.isMounted === "function" ? await controller.isMounted(mountPoint) : false;
 			if (!confirmedMounted) {
-				await mkdir(mountPoint, { recursive: true });
+				await prepareMountFolder(controller, mountPoint);
 				await controller.mount({
 					imagePath: targetImagePath,
 					mountPoint,
@@ -652,6 +654,8 @@ async function restoreSnapshotAttempt(
 		}
 		// Cached bases are stored read-only (0444); ensure the staged worktree image is writable.
 		await chmod(stagedImagePath, process.platform === "win32" ? 0o666 : 0o600);
+		// Only after the checksum check: this changes the image's disk identity fields to the chain's own.
+		await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format: localFormat, chain });
 		emitProgress({
 			phase: "apply",
 			bytesDone: manifestToApply.diff.diffDataBytes,
@@ -818,7 +822,7 @@ async function restoreSnapshotAttempt(
 				bytesDone: manifestToApply.diff.diffDataBytes,
 				bytesTotal: manifestToApply.diff.diffDataBytes,
 			});
-			await mkdir(mountPoint, { recursive: true });
+			await prepareMountFolder(controller, mountPoint);
 			await controller.mount({
 				imagePath: targetImagePath,
 				mountPoint,

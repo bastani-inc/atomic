@@ -28,6 +28,7 @@ import {
 	fdatasyncFile,
 	imageExtensionForFormat,
 	platformImageFormat,
+	prepareMountFolder,
 	readBackingFileStamp,
 	sameBackingFileStamp,
 } from "./image-platform.js";
@@ -748,7 +749,7 @@ export async function buildAndUploadSnapshotBase(
 				format,
 				signal: options.signal,
 			});
-			await mkdir(mountPoint, { recursive: true });
+			await prepareMountFolder(controller, mountPoint);
 			await controller.mount({ imagePath, mountPoint, format, signal: options.signal });
 			try {
 				if (options.repoUrl) {

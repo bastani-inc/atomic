@@ -14,6 +14,7 @@ import {
 	writeFileSync,
 	writeSync,
 } from "node:fs";
+import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -27,14 +28,18 @@ import {
 } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
 import {
+	assignWorktreeImageIdentity,
 	windowsCreateImageScript,
 	windowsMountImageScript,
+	windowsPrepareMountPointScript,
 	windowsUnmountImageScript,
+	windowsVerifyMountScript,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	createDefaultMountController,
 	platformImageFormat,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { chainVhdxIdentity, readVhdxIdentity } from "../../packages/coding-agent/src/core/snapshots/vhdx-identity.js";
 
 const tempDirs: string[] = [];
 const cleanups: (() => Promise<void>)[] = [];
@@ -543,6 +548,190 @@ describe("worktree images on Windows", () => {
 			);
 		},
 		300_000,
+	);
+});
+
+describe("a Windows worktree folder shows its own chain's volume", () => {
+	const powershell = findPowerShell();
+	const ps = (script: string): { readonly status: number | null; readonly out: string; readonly err: string } => {
+		const res = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+			encoding: "utf8",
+		});
+		return { status: res.status, out: res.stdout.trim(), err: res.stderr.trim() };
+	};
+	const dataPartition = (image: string): string =>
+		`(Get-Partition -DiskNumber (Get-DiskImage -ImagePath '${image}' | Get-Disk).Number | Where-Object Type -eq 'Basic')`;
+	const imageShownAt = (folder: string): string =>
+		ps(
+			`$p = Get-Partition | Where-Object { $_.AccessPaths -icontains '${folder}\\' } | Select-Object -First 1; if ($p) { (Get-Disk -Number $p.DiskNumber).Location }`,
+		).out.toLowerCase();
+	const attached = (image: string): string => ps(`(Get-DiskImage -ImagePath '${image}').Attached`).out;
+
+	test.skipIf(powershell === undefined)(
+		"the PowerShell that prepares, attaches and checks a mount folder parses",
+		() => {
+			const parseErrors = (script: string): string => {
+				const res = spawnSync(
+					powershell!,
+					[
+						"-NoProfile",
+						"-NonInteractive",
+						"-Command",
+						"$errors = $null; $null = [System.Management.Automation.Language.Parser]::ParseInput($env:ATOMIC_TEST_SCRIPT, [ref]$null, [ref]$errors); $errors | ForEach-Object { $_.Message }",
+					],
+					{ encoding: "utf8", env: { ...process.env, ATOMIC_TEST_SCRIPT: script } },
+				);
+				assert.equal(res.status, 0, res.stderr);
+				return res.stdout.trim();
+			};
+			const imagePath = "C:\\Users\\O'Brien\\atomic images\\wt-1.vhdx";
+			const folder = "C:\\Users\\O'Brien\\wt";
+			const identity = chainVhdxIdentity("chain-a");
+
+			assert.equal(parseErrors(windowsPrepareMountPointScript(folder)), "");
+			assert.equal(
+				parseErrors(
+					windowsMountImageScript(imagePath, folder, {
+						diskGuid: identity.diskGuid,
+						partitionGuids: [identity.partitionGuid(0), identity.partitionGuid(1)],
+					}),
+				),
+				"",
+			);
+			assert.equal(parseErrors(windowsVerifyMountScript(imagePath, folder)), "");
+		},
+	);
+
+	test.skipIf(powershell === undefined)("the C# the mount folder checks load compiles", { timeout: 60_000 }, () => {
+		const res = spawnSync(
+			powershell!,
+			[
+				"-NoProfile",
+				"-NonInteractive",
+				"-Command",
+				"$ast = [System.Management.Automation.Language.Parser]::ParseInput($env:ATOMIC_TEST_SCRIPT, [ref]$null, [ref]$null); $addType = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Add-Type' }, $true) | Select-Object -First 1; Add-Type -TypeDefinition $addType.CommandElements[2].Value; [AtomicMountPoint].GetMethods().Name -join ','",
+			],
+			{
+				encoding: "utf8",
+				env: { ...process.env, ATOMIC_TEST_SCRIPT: windowsVerifyMountScript("C:\\i.vhdx", "C:\\wt") },
+			},
+		);
+
+		assert.equal(res.status, 0, res.stderr);
+		for (const method of ["VolumeAt", "Remove", "ReparseTarget"]) assert.ok(res.stdout.includes(method), res.stdout);
+	});
+
+	test.skipIf(!isElevatedWindows())(
+		"copies of one base carry their own chain's identity, never share a folder, and a folder left by a crash is reused",
+		{ timeout: 600_000 },
+		async () => {
+			const root = makeTempDir("atomic-windows-identity-");
+			const controller = createDefaultMountController("win32");
+			const image = (name: string) => join(root, `${name}.vhdx`);
+			const folder = (name: string) => join(root, "wt", name);
+			await controller.createImage!({ imagePath: image("base"), sizeBytes: 256 * 1024 * 1024, format: "vhdx-ntfs" });
+			for (const name of ["a", "a-copy", "b", "c", "d", "e"]) copyFileSync(image("base"), image(name));
+			for (const name of ["a", "b", "c", "d", "e"]) {
+				await assignWorktreeImageIdentity({ imagePath: image(name), format: "vhdx-ntfs", chain: `chain-${name}` });
+			}
+			copyFileSync(image("a"), image("a-copy"));
+			for (const name of ["a", "a-copy", "b", "c", "d", "e"]) {
+				cleanups.push(async () => {
+					ps(`Dismount-DiskImage -ImagePath '${image(name)}' -ErrorAction SilentlyContinue | Out-Null`);
+				});
+			}
+			const mount = (name: string, at = name) =>
+				controller.mount({ imagePath: image(name), mountPoint: folder(at), format: "vhdx-ntfs" });
+
+			await mount("a");
+			await mount("b");
+			const a = chainVhdxIdentity("chain-a");
+			const dataIndex = (await readVhdxIdentity(image("base"))).partitions.find((p) =>
+				p.typeGuid.startsWith("ebd0a0a2"),
+			)!.index;
+			assert.equal(ps(`${dataPartition(image("a"))}.Guid`).out.toLowerCase(), `{${a.partitionGuid(dataIndex)}}`);
+			writeFileSync(join(folder("a"), "only-a.txt"), "a");
+			writeFileSync(join(folder("b"), "only-b.txt"), "b");
+			assert.deepEqual(
+				readdirSync(folder("b")).filter((name) => name.startsWith("only")),
+				["only-b.txt"],
+			);
+
+			await assert.rejects(mount("a-copy"), (error: unknown) => {
+				assert.ok(error instanceof SnapshotError && error.code === "mount-mismatch", String(error));
+				assert.match(error.message, /same disk identity/u);
+				return true;
+			});
+			assert.equal(attached(image("a-copy")), "False");
+
+			mkdirSync(folder("shared"), { recursive: true });
+			assert.equal(
+				ps(`Add-PartitionAccessPath -InputObject ${dataPartition(image("b"))} -AccessPath '${folder("shared")}\\'`)
+					.status,
+				0,
+			);
+			await mount("c", "shared");
+			assert.equal(imageShownAt(folder("shared")), image("c").toLowerCase());
+			assert.equal(imageShownAt(folder("b")), image("b").toLowerCase());
+
+			mkdirSync(folder("taken"), { recursive: true });
+			assert.equal(
+				ps(
+					`Mount-DiskImage -ImagePath '${image("d")}' -NoDriveLetter | Out-Null; Add-PartitionAccessPath -InputObject ${dataPartition(image("d"))} -AccessPath '${folder("taken")}\\'`,
+				).status,
+				0,
+			);
+			await assert.rejects(mount("e", "taken"), (error: unknown) => {
+				assert.ok(error instanceof SnapshotError && error.code === "mount-mismatch", String(error));
+				assert.match(error.message, /another disk's volume/u);
+				return true;
+			});
+			assert.equal(attached(image("e")), "False");
+			assert.equal(imageShownAt(folder("taken")), image("d").toLowerCase());
+
+			assert.equal(
+				ps(
+					`Remove-PartitionAccessPath -InputObject ${dataPartition(image("a"))} -AccessPath '${folder("a")}\\'; Add-PartitionAccessPath -InputObject ${dataPartition(image("b"))} -AccessPath '${folder("a")}\\'`,
+				).status,
+				0,
+			);
+			await assert.rejects(
+				controller.verifyMountIdentity!({ imagePath: image("a"), mountPoint: folder("a"), format: "vhdx-ntfs" }),
+				(error: unknown) => error instanceof SnapshotError && error.code === "mount-mismatch",
+			);
+			await mount("a");
+			assert.equal(imageShownAt(folder("a")), image("a").toLowerCase());
+			assert.ok(readdirSync(folder("a")).includes("only-a.txt"));
+
+			assert.equal(ps(`Dismount-DiskImage -ImagePath '${image("c")}' | Out-Null`).status, 0);
+			await assert.rejects(mkdir(folder("shared"), { recursive: true }), /ENOENT/u);
+			await mount("c", "shared");
+			assert.equal(imageShownAt(folder("shared")), image("c").toLowerCase());
+		},
+	);
+
+	test.skipIf(!isElevatedWindows())(
+		"two worktrees made from one base each get their chain's identity and show only their own files",
+		{ timeout: 600_000 },
+		async () => {
+			const root = makeTempDir("atomic-windows-two-chains-");
+			const repo = makeRepo(root, ["README.md"]);
+			const snapshots = snapshotSettings(root);
+			const prepared = await prepareSnapshotBase({ repoUrl: repo.url, snapshots, env: repo.env });
+			const worktrees = [join(root, "first"), join(root, "second")];
+			const inits = [];
+			for (const cwd of worktrees) {
+				const init = await initSnapshotWorktree({ cwd, baseId: prepared.base.baseId, snapshots, env: repo.env });
+				unmountLater(init.imagePath, cwd);
+				inits.push(init);
+			}
+			writeFileSync(join(worktrees[0]!, "first-only.txt"), "1");
+
+			assert.notEqual(inits[0]!.chain, inits[1]!.chain);
+			const guids = inits.map((init) => ps(`${dataPartition(init.imagePath)}.Guid`).out.toLowerCase());
+			assert.notEqual(guids[0], guids[1]);
+			assert.ok(!readdirSync(worktrees[1]!).includes("first-only.txt"));
+		},
 	);
 });
 
