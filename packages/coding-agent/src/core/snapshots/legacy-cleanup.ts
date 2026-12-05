@@ -203,7 +203,7 @@ export async function sweepLegacySnapshotsBackgroundInSql(
 
 	let deletedBlobs = 0;
 	const state = await sql.readState();
-	if (state.clean !== undefined && maxBlobsPerPass > 0) {
+	if (state.clean !== undefined && state.leftovers && maxBlobsPerPass > 0) {
 		const ownerId = `legacy-sweep-${process.pid}-${randomUUID()}`;
 		const leaseHeld = sql.tryAcquireCollectionLease
 			? await sql.tryAcquireCollectionLease(ownerId, COLLECTION_LEASE_SECONDS)
