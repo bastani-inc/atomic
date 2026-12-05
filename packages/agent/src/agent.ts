@@ -14,7 +14,7 @@ import {
 	toToolDeclaration,
 } from "@bastani/atomic-ai";
 import { runAgentLoop, runAgentLoopContinue } from "./agent-loop.ts";
-import { type RedactErrorText, redactEventErrorText } from "./error-text-redaction.ts";
+import { type RedactErrorText, redactEventErrorText, redactReplyErrorText } from "./error-text-redaction.ts";
 import { assistantRequestIds } from "./request-identity.js";
 import { getDefaultStreamFn } from "./stream-fn.ts";
 import type {
@@ -321,6 +321,14 @@ export class Agent {
 		this.toolExecution = runtimeOptions.toolExecution ?? "parallel";
 		this.identity = runtimeOptions.identity;
 		this.redactErrorText = runtimeOptions.redactErrorText;
+	}
+
+	/**
+	 * Redact, in place, the error text of `message` with {@link redactErrorText}, as the agent does before its state or
+	 * a listener sees a reply. Without `redactErrorText`, nothing changes.
+	 */
+	redactReplyErrorText(message: AgentMessage): void {
+		if (this.redactErrorText) redactReplyErrorText(message, this.redactErrorText);
 	}
 
 	/**
