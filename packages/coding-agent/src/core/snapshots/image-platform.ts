@@ -790,6 +790,26 @@ function psEscapeSingle(value: string): string {
 	return `'${value.replace(/'/gu, "''")}'`;
 }
 
+/** PowerShell that creates a dynamic VHDX with one NTFS partition using only diskpart and the Storage module. */
+export function windowsCreateImageScript(imagePath: string, sizeBytes: number): string {
+	const maxMiB = Math.max(16, Math.ceil(sizeBytes / (1024 * 1024)));
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		`$img = ${psEscapeSingle(imagePath)}`,
+		`if (Test-Path -LiteralPath $img) { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null; Remove-Item -LiteralPath $img -Force }`,
+		`$dpFile = Join-Path ([System.IO.Path]::GetTempPath()) ("atomic-dp-" + [Guid]::NewGuid().ToString("N") + ".txt")`,
+		`try {`,
+		`  $dpLines = @(('create vdisk file="' + $img + '" maximum=${maxMiB} type=expandable'), ('select vdisk file="' + $img + '"'), 'attach vdisk', 'convert gpt', 'create partition primary', 'format fs=ntfs quick label=AtomicWorktree', 'detach vdisk')`,
+		`  [System.IO.File]::WriteAllLines($dpFile, $dpLines, [System.Text.Encoding]::ASCII)`,
+		`  $dpOut = (& diskpart.exe /s $dpFile 2>&1 | Out-String)`,
+		`  if ($LASTEXITCODE -ne 0) { throw ("diskpart failed (exit " + $LASTEXITCODE + "): " + $dpOut.Trim()) }`,
+		`} finally {`,
+		`  Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null`,
+		`  Remove-Item -LiteralPath $dpFile -Force -ErrorAction SilentlyContinue`,
+		`}`,
+	].join("; ");
+}
+
 function createWindowsMountController(): SnapshotMountController {
 	const runPs = async (script: string, action: string, signal?: AbortSignal): Promise<CommandResult> => {
 		const res = await runCommandAsync(
@@ -817,31 +837,7 @@ function createWindowsMountController(): SnapshotMountController {
 				});
 			}
 			await mkdir(dirname(imagePath), { recursive: true });
-			const maxMiB = Math.max(16, Math.ceil(sizeBytes / (1024 * 1024)));
-			const p = psEscapeSingle(imagePath);
-			const script = [
-				"$ErrorActionPreference = 'Stop'",
-				`$img = ${p}`,
-				`if (Test-Path -LiteralPath $img) { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null; Remove-Item -LiteralPath $img -Force }`,
-				`$dpFile = Join-Path ([System.IO.Path]::GetTempPath()) ("atomic-dp-" + [Guid]::NewGuid().ToString("N") + ".txt")`,
-				`try {`,
-				`  $dpLines = @(`,
-				`    ('create vdisk file="' + $img + '" maximum=${maxMiB} type=expandable'),`,
-				`    ('select vdisk file="' + $img + '"'),`,
-				`    'attach vdisk',`,
-				`    'convert gpt',`,
-				`    'create partition primary',`,
-				`    'format fs=ntfs quick label=AtomicWorktree',`,
-				`    'detach vdisk'`,
-				`  )`,
-				`  [System.IO.File]::WriteAllLines($dpFile, $dpLines, [System.Text.Encoding]::ASCII)`,
-				`  $dpOut = (& diskpart.exe /s $dpFile 2>&1 | Out-String)`,
-				`  if ($LASTEXITCODE -ne 0) { throw ("diskpart failed (exit " + $LASTEXITCODE + "): " + $dpOut.Trim()) }`,
-				`} finally {`,
-				`  Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null`,
-				`  Remove-Item -LiteralPath $dpFile -Force -ErrorAction SilentlyContinue`,
-				`}`,
-			].join("; ");
+			const script = windowsCreateImageScript(imagePath, sizeBytes);
 			await runPs(script, `create VHDX "${imagePath}"`, signal);
 		},
 

@@ -1,20 +1,41 @@
 import assert from "node:assert/strict";
-import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+	chmodSync,
+	closeSync,
+	mkdirSync,
+	mkdtempSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+	writeSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	initSnapshotWorktree,
 	prepareSnapshotBase,
 	restoreSnapshot,
+	SnapshotError,
 	type SnapshotMountController,
 	saveSnapshot,
 } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
+import { windowsCreateImageScript } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
+import {
+	createDefaultMountController,
+	platformImageFormat,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
 
 const tempDirs: string[] = [];
+const cleanups: (() => Promise<void>)[] = [];
 
-afterEach(() => {
+afterEach(async () => {
+	while (cleanups.length > 0) await cleanups.pop()!().catch(() => {});
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
@@ -22,6 +43,33 @@ function makeTempDir(prefix: string): string {
 	const dir = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
 	tempDirs.push(dir);
 	return dir;
+}
+
+function git(cwd: string, env: NodeJS.ProcessEnv, args: readonly string[], input?: string): string {
+	const res = spawnSync("git", args, { cwd, env, encoding: "utf8", input });
+	if (res.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
+	return res.stdout.trim();
+}
+
+/** A bare repository whose one commit holds `files` at the root, written with plumbing so any host can hold it. */
+function makeRepo(root: string, files: readonly string[]): { readonly url: string; readonly env: NodeJS.ProcessEnv } {
+	const globalConfig = join(root, "gitconfig");
+	writeFileSync(
+		globalConfig,
+		"[user]\n\tname = Fixture\n\temail = fixture@example.com\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgSign = false\n",
+	);
+	const env = { ...process.env, GIT_CONFIG_GLOBAL: globalConfig, GIT_CONFIG_NOSYSTEM: "1", HOME: root };
+	const bare = join(root, "repo.git");
+	git(root, env, ["init", "-q", "--bare", bare]);
+	const entries = files.map((name) => {
+		const blob = git(bare, env, ["hash-object", "-w", "--stdin"], `${name}\n`);
+		return `100644 blob ${blob}\t${name}`;
+	});
+	const tree = git(bare, env, ["mktree"], `${entries.join("\n")}\n`);
+	const commit = git(bare, env, ["commit-tree", tree, "-m", "files"]);
+	git(bare, env, ["update-ref", "refs/heads/main", commit]);
+	git(bare, env, ["symbolic-ref", "HEAD", "refs/heads/main"]);
+	return { url: pathToFileURL(bare).href, env };
 }
 
 function snapshotSettings(root: string, mountController?: SnapshotMountController) {
@@ -35,6 +83,61 @@ function snapshotSettings(root: string, mountController?: SnapshotMountControlle
 		imageSizeBytes: 256 * 1024 * 1024,
 		...(mountController ? { mountController } : {}),
 	};
+}
+
+function unmountLater(imagePath: string, mountPoint: string): void {
+	cleanups.push(() =>
+		createDefaultMountController().unmount({ imagePath, mountPoint, format: platformImageFormat() }),
+	);
+}
+
+/** Creates a base from a repository, a worktree from it, edits a file, saves, and restores into a second folder. */
+async function baseSaveRestoreRoundTrip(root: string, files: readonly string[]): Promise<string> {
+	const repo = makeRepo(root, files);
+	const snapshots = snapshotSettings(root);
+	const agentDir = join(root, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	const prepared = await prepareSnapshotBase({ repoUrl: repo.url, snapshots, agentDir, env: repo.env });
+	const worktree = join(root, "worktree");
+	const init = await initSnapshotWorktree({
+		cwd: worktree,
+		baseId: prepared.base.baseId,
+		snapshots,
+		agentDir,
+		env: repo.env,
+	});
+	unmountLater(init.imagePath, worktree);
+	assert.equal(git(worktree, repo.env, ["status", "--porcelain", "--untracked-files=all"]), "");
+	writeFileSync(join(worktree, "package.json"), '{ "edited": true }\n');
+
+	const saved = await saveSnapshot({
+		cwd: worktree,
+		chain: init.chain,
+		reason: "manual",
+		snapshots,
+		agentDir,
+		env: {},
+	});
+	assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+
+	const restoredDir = join(root, "restored");
+	const restored = await restoreSnapshot({ cwd: restoredDir, chain: init.chain, snapshots, agentDir, env: {} });
+	assert.equal(restored.status, "restored");
+	if (restored.status === "restored") unmountLater(restored.imagePath, restoredDir);
+	assert.equal(readFileSync(join(restoredDir, "package.json"), "utf8"), '{ "edited": true }\n');
+	return worktree;
+}
+
+function isElevatedWindows(): boolean {
+	return process.platform === "win32" && spawnSync("net", ["session"], { stdio: "ignore" }).status === 0;
+}
+
+function findPowerShell(): string | undefined {
+	for (const candidate of process.platform === "win32" ? ["powershell.exe", "pwsh"] : ["pwsh"]) {
+		if (spawnSync(candidate, ["-NoProfile", "-Command", "exit 0"], { stdio: "ignore" }).status === 0)
+			return candidate;
+	}
+	return undefined;
 }
 
 /** A sparse image file with a few non-zero blocks, standing in for a formatted disk image. */
@@ -56,6 +159,110 @@ function writeBlock(path: string, offset: number, fill: number): void {
 		closeSync(fd);
 	}
 }
+
+describe("worktree images on macOS", () => {
+	test.skipIf(process.platform !== "darwin")(
+		"a base from a repository with README.md and readme.md keeps both files, saves and restores",
+		async () => {
+			const root = makeTempDir("atomic-macos-base-");
+
+			const worktree = await baseSaveRestoreRoundTrip(root, ["README.md", "readme.md", "package.json"]);
+
+			const names = readdirSync(worktree).filter((name) => !name.startsWith("."));
+			assert.deepEqual(names.sort(), ["README.md", "package.json", "readme.md"]);
+		},
+		300_000,
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"a mount that macOS refuses with Permission denied says to keep the folders on the startup disk",
+		async () => {
+			const root = makeTempDir("atomic-macos-refused-");
+			const bin = join(root, "bin");
+			mkdirSync(bin);
+			writeFileSync(
+				join(bin, "hdiutil"),
+				'#!/bin/sh\nif [ "$1" = attach ]; then echo "hdiutil: attach failed - Permission denied" >&2; exit 1; fi\nexit 0\n',
+			);
+			chmodSync(join(bin, "hdiutil"), 0o755);
+			const mountPoint = join(root, "worktree");
+			const previousPath = process.env.PATH;
+			process.env.PATH = `${bin}${delimiter}${previousPath ?? ""}`;
+			try {
+				await assert.rejects(
+					createDefaultMountController("darwin").mount({
+						imagePath: join(root, "worktree.sparseimage"),
+						mountPoint,
+						format: "apfs-sparseimage",
+					}),
+					(error: unknown) => {
+						assert.ok(error instanceof SnapshotError);
+						assert.ok(error.message.includes(`"${mountPoint}"`), error.message);
+						assert.match(error.message, /startup disk/u);
+						assert.match(error.message, /snapshots\.baseCacheDir/u);
+						return true;
+					},
+				);
+			} finally {
+				process.env.PATH = previousPath;
+			}
+		},
+	);
+});
+
+describe("worktree images on Windows", () => {
+	const powershell = findPowerShell();
+
+	test.skipIf(powershell === undefined)("the PowerShell that creates a worktree image parses", () => {
+		const script = windowsCreateImageScript("C:\\Users\\O'Brien\\atomic images\\wt-1.vhdx", 20 * 1024 ** 3);
+		const res = spawnSync(
+			powershell!,
+			[
+				"-NoProfile",
+				"-NonInteractive",
+				"-Command",
+				"$errors = $null; $null = [System.Management.Automation.Language.Parser]::ParseInput($env:ATOMIC_TEST_SCRIPT, [ref]$null, [ref]$errors); $errors | ForEach-Object { $_.Message }",
+			],
+			{ encoding: "utf8", env: { ...process.env, ATOMIC_TEST_SCRIPT: script } },
+		);
+		assert.equal(res.status, 0, res.stderr);
+		assert.equal(res.stdout.trim(), "");
+		assert.match(script, /maximum=20480 type=expandable/u);
+	});
+
+	test.skipIf(!isElevatedWindows())(
+		"a base from a repository checks out into the NTFS volume root, saves and restores",
+		async () => {
+			const root = makeTempDir("atomic-windows-base-");
+
+			const worktree = await baseSaveRestoreRoundTrip(root, ["README.md", "package.json"]);
+
+			const names = readdirSync(worktree).filter((name) => !name.startsWith(".") && !name.startsWith("$"));
+			assert.deepEqual(names.filter((name) => name !== "System Volume Information").sort(), [
+				"README.md",
+				"package.json",
+			]);
+		},
+		300_000,
+	);
+
+	test.skipIf(!isElevatedWindows())(
+		"a base from a repository with README.md and readme.md is refused, naming both",
+		async () => {
+			const root = makeTempDir("atomic-windows-case-");
+			const repo = makeRepo(root, ["README.md", "readme.md"]);
+
+			await assert.rejects(
+				prepareSnapshotBase({ repoUrl: repo.url, snapshots: snapshotSettings(root), env: repo.env }),
+				(error: unknown) =>
+					error instanceof SnapshotError &&
+					error.code === "path-collision" &&
+					error.message.includes('"README.md" and "readme.md"'),
+			);
+		},
+		300_000,
+	);
+});
 
 describe("images that are detached to save (macOS and Windows)", () => {
 	test("a base packaged from an existing image file is uploaded and cached", async () => {
