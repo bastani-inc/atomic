@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, open, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -1720,6 +1721,34 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 				(err: unknown) => err instanceof SnapshotError && err.code === "base-unavailable",
 			);
 			assert.ok(await stat(prepared.localBasePath), "the first store's cached base stays in place");
+		});
+
+		it("removes what a killed process left in the base cache and keeps a running process's files", async () => {
+			const storeRoot = join(tempDir, "store");
+			const first = await prepareTestBase(tempDir, storeRoot, "a");
+			const cacheRoot = join(tempDir, "a-bases");
+			const storeFolder = dirname(first.localBasePath);
+			const deadPid = spawnSync(process.execPath, ["-e", ""]).pid;
+			assert.ok(deadPid !== undefined && deadPid > 0);
+			const leftovers = [
+				join(storeFolder, `.atomic-base-${deadPid}-1.tmp`),
+				join(storeFolder, `.atomic-stamp-${deadPid}-1.tmp`),
+				join(cacheRoot, `.atomic-clone-${deadPid}-1.tmp`),
+				join(cacheRoot, ".tmp", `base-dl-${deadPid}-abc123`, "base.bdiff"),
+				join(cacheRoot, ".tmp", `base-build-${deadPid}-abc123`, "base.img"),
+			];
+			const running = join(storeFolder, `.atomic-base-${process.pid}-1.tmp`);
+			for (const file of [...leftovers, running]) {
+				await mkdir(dirname(file), { recursive: true });
+				await writeFile(file, "partial");
+			}
+
+			await prepareTestBase(tempDir, storeRoot, "a");
+			for (const file of leftovers) {
+				await assert.rejects(() => stat(file), /ENOENT/u, file);
+			}
+			await assert.rejects(() => stat(join(cacheRoot, ".tmp", `base-dl-${deadPid}-abc123`)));
+			assert.ok(await stat(running), "a running process's file is kept");
 		});
 
 		it("re-verifies cached bases on demand and evicts one whose bytes changed", async () => {

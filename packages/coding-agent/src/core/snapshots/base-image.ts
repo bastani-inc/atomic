@@ -31,6 +31,7 @@ import {
 	readBackingFileStamp,
 	sameBackingFileStamp,
 } from "./image-platform.js";
+import { sweepStalePidTempEntries } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import { checkoutBaseRepository } from "./repo-checkout.js";
 import {
@@ -147,6 +148,21 @@ function cacheFileStem(rawSha256: string): string {
  */
 export function baseCacheDirForStore(baseCacheDir: string, storeUrl: string): string {
 	return join(baseCacheDir, createHash("sha256").update(storeUrl).digest("hex").slice(0, 16));
+}
+
+/**
+ * Removes what a killed process left in the base cache: a half-written base image or stamp in the store's folder, and
+ * its download or build folder under `.tmp` (a full image copy). Only entries whose process ID is no longer running.
+ */
+async function sweepDeadBaseCacheTemps(baseCacheDir: string, cacheDir: string): Promise<void> {
+	for (const dir of [baseCacheDir, cacheDir]) {
+		for (const prefix of [".atomic-base-", ".atomic-stamp-", ".atomic-clone-"]) {
+			await sweepStalePidTempEntries(dir, prefix);
+		}
+	}
+	for (const prefix of ["base-dl-", "base-build-"]) {
+		await sweepStalePidTempEntries(join(baseCacheDir, ".tmp"), prefix);
+	}
 }
 
 export function cachedBaseImagePath(baseCacheDir: string, rawSha256: string, format: WorktreeImageFormat): string {
@@ -482,6 +498,7 @@ export async function ensureLocalBaseImage(
 ): Promise<{ readonly filePath: string; readonly cacheHit: boolean }> {
 	assertValidBase(base, "snapshot metadata");
 	const cacheDir = baseCacheDirForStore(options.baseCacheDir, store.url);
+	await sweepDeadBaseCacheTemps(options.baseCacheDir, cacheDir);
 	const destPath = cachedBaseImagePath(cacheDir, base.rawSha256, base.imageFormat);
 	const stampPath = cachedBaseStampPath(cacheDir, base.rawSha256);
 
@@ -535,7 +552,7 @@ export async function ensureLocalBaseImage(
 	// re-hashing the whole image, which is mostly sparse zeros.
 	const tmpRoot = join(options.baseCacheDir, ".tmp");
 	await mkdir(tmpRoot, { recursive: true });
-	const workDir = await mkdtemp(join(tmpRoot, "base-dl-"));
+	const workDir = await mkdtemp(join(tmpRoot, `base-dl-${process.pid}-`));
 	try {
 		options.onProgress?.({
 			phase: "base-download",
@@ -706,9 +723,10 @@ export async function buildAndUploadSnapshotBase(
 ): Promise<{ readonly base: BlockdiffImageBaseRef; readonly localBasePath: string }> {
 	const format = platformImageFormat();
 	const controller = options.mountController ?? createDefaultMountController();
+	await sweepDeadBaseCacheTemps(options.baseCacheDir, baseCacheDirForStore(options.baseCacheDir, store.url));
 	const tmpRoot = join(options.baseCacheDir, ".tmp");
 	await mkdir(tmpRoot, { recursive: true });
-	const workDir = await mkdtemp(join(tmpRoot, "base-build-"));
+	const workDir = await mkdtemp(join(tmpRoot, `base-build-${process.pid}-`));
 
 	let head: string | undefined;
 	try {
