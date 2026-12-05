@@ -6,7 +6,7 @@ description: "Configure local SQLite, JSONL, in-memory, and PostgreSQL session s
 
 This guide is for TypeScript SDK developers choosing where sessions are stored, sharing database pools across sessions, or wiring `createAgentSessionRuntime()` and `SessionManager` with explicit stores. By the end of this page, you can configure any of Atomic's four session storage options, follow safe teardown order, and branch on typed storage errors.
 
-Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage. For CLI commands, PostgreSQL role administration, migrations, and custom drivers, see [Storage](/storage). For snapshot storage configuration and cross-machine resume, see [Worktree snapshots](/worktree-snapshots) and [Resume on any machine](/guides/resume-on-any-machine).
+For CLI commands, PostgreSQL role administration, migrations, and custom drivers, see [Storage](/storage). For [worktree snapshots](/worktree-snapshots) and cross-machine resume, see [Resume on any machine](/guides/resume-on-any-machine).
 
 ## Choose a session storage option
 

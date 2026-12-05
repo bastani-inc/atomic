@@ -249,7 +249,7 @@ Pass observations unchanged. Without `origin`, a wait covers every model on the 
 
 ### Choose session storage
 
-By default, sessions save to local SQLite at `~/.atomic/workflows/journal.sqlite` with the `session_` table prefix. Override session storage per session with `sessionStore`, `storage`, or an explicit `sessionManager`. Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage; see [Storage](/storage) and [Worktree snapshots](/worktree-snapshots). For complete recipes across all four session storage options, `createAgentSessionRuntime()` wiring, `SessionManager` operations, `JsonlSessionStore` `exactDirectory` behavior, adapter resolution, ownership rules, and `StorageError` handling, see [Configure session storage](/sdk/storage).
+By default, sessions save to local SQLite at `~/.atomic/workflows/journal.sqlite` with the `session_` table prefix. Override session storage per session with `sessionStore`, `storage`, or an explicit `sessionManager`. See [Storage](/storage) for CLI session storage setup, [Worktree snapshots](/worktree-snapshots) for repository snapshots, and [Configure session storage](/sdk/storage) for complete recipes across all four session storage options, `createAgentSessionRuntime()` wiring, `SessionManager` operations, `JsonlSessionStore` `exactDirectory` behavior, adapter resolution, ownership rules, and `StorageError` handling.
 
 The following table summarizes the four session storage options:
 
@@ -351,7 +351,7 @@ Read `session.sessionSummary` (`summary` and `summarizedThroughId`) or inspect `
 
 ### Restore checkouts with worktree snapshots {#worktree-snapshots}
 
-Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage. When snapshot storage is configured for a session (see [Worktree snapshots](/worktree-snapshots) and [Storage](/storage)), passing a reopened `sessionManager` to `createAgentSession({ sessionManager })` or `runtime.rehydrate()` restores missing or drifted checkouts into fresh worktrees while leaving matching local checkouts untouched. If a checkout can't be rebuilt or Git isn't available, resume continues with a warning notice instead of failing fast.
+When [worktree snapshots](/worktree-snapshots) are enabled for a session, passing a reopened `sessionManager` to `createAgentSession({ sessionManager })` or `runtime.rehydrate()` restores missing or drifted checkouts into fresh worktrees while leaving matching local checkouts untouched. If a checkout can't be rebuilt or Git isn't available, resume continues with a warning notice instead of failing fast.
 
 The following example reopens a saved session so Atomic restores its recorded checkout state:
 
@@ -367,7 +367,7 @@ Configure snapshot and blueprint behavior with these options:
 - **Background blueprint builds:** By default in the SDK (`resume.waitForBlueprint: "tools"`), `createAgentSession()` returns immediately while blueprint setup runs in the background and gates tool calls. Call `await blueprintBuildSettled(sessionId)` to wait explicitly, register `onBlueprintBuildFinished(listener)` for warnings, or set `resume.waitForBlueprint: "prompt"` to block startup (see [Start the first turn while the build runs](/guides/resume-on-any-machine#start-the-first-turn-while-the-build-runs)).
 - **Per-session overrides and helpers:** Override snapshot settings for one session with `createAgentSession({ snapshots: { enabled: false } })`. Exported helpers include `captureWorktreeSnapshot()`, `restoreWorktreeSnapshot()`, `verifyWorktree()`, `session.sessionManager.getWorktreeRootMappings()`, `latestResumeTimings()`, `formatResumeTimings()`, and `session.exportToJsonl()`.
 
-For snapshot storage configuration, retention, and recovery details, see [Worktree snapshots](/worktree-snapshots), [Worktree snapshots reference](/worktree-snapshots/reference), and [Resume on any machine](/guides/resume-on-any-machine).
+For worktree snapshot configuration, retention, and recovery details, see [Worktree snapshots](/worktree-snapshots), [Worktree snapshots reference](/worktree-snapshots/reference), and [Resume on any machine](/guides/resume-on-any-machine).
 
 ### Isolate Intercom groups and reach {#intercom-group-and-reach}
 
