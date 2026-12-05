@@ -536,6 +536,36 @@ To encrypt snapshot data chunks, manifests, and prepared base descriptors (`base
 
    Replace `BUCKET_NAME` with your bucket name and `USERNAME` with your local username.
 
+Hosts embedding the SDK pass the key's 32 bytes directly instead of a file:
+
+```ts
+import { createAgentSession } from "@bastani/atomic";
+
+const { session } = await createAgentSession({
+  cwd: "/home/USERNAME/work/REPO_NAME",
+  snapshots: {
+    on: true,
+    storage: "s3://BUCKET_NAME/atomic-snapshots",
+    encryption: { mode: "aes-256-gcm", key: KEY_BYTES },
+  },
+});
+```
+
+Replace `KEY_BYTES` with a `Uint8Array` holding the 32-byte key read from your secret manager.
+
+RPC clients can't send an encryption key: `set_snapshots` refuses an `encryption` field instead of ignoring it. Configure encryption with `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, `snapshots.encryption` in `settings.json`, or the SDK before the session starts.
+
+#### Encryption that can't be applied stops the save
+
+When client-side encryption is requested and Atomic can't apply it, Atomic stores nothing and reports `invalid-setting` naming the setting. It never falls back to unencrypted storage. Each of these stops the save before anything is mounted or written:
+
+- `snapshots.encryption.mode` is missing or isn't `"aes-256-gcm"` or `"sse"`.
+- `"aes-256-gcm"` is set with no key from the SDK, `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, or `snapshots.encryption.keyFile`.
+- The key doesn't decode to exactly 32 bytes, or the key file can't be read.
+- A key is set while the mode is `"sse"`, so the key would go unused.
+
+A store whose base descriptors or snapshots were written without client-side encryption can't be read with it: Atomic refuses those plaintext objects with no fallback. Use a new storage prefix when you turn client-side encryption on. See [What stays visible with client-side encryption](#what-stays-visible-with-client-side-encryption) for what remains readable in storage and on local disk.
+
 <Warning>
 If you lose the client-side encryption key, existing encrypted snapshots can't be decrypted. Back up the key in a secret manager before enabling `aes-256-gcm`.
 </Warning>

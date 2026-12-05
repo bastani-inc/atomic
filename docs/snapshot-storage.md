@@ -81,7 +81,7 @@ Concurrent writer and collector safety relies on four ordered garbage collection
 
 ## 4. Client-side encryption
 
-Server-side encryption (SSE) is enabled by default on every cloud provider. Callers that require zero-knowledge storage can opt in to client-side AES-256-GCM encryption through `EncryptedSnapshotObjectStore`, which wraps `data/sha256/*` and `manifests/*` underneath `CachedSnapshotObjectStore`.
+Server-side encryption (SSE) is enabled by default on every cloud provider. Callers that require encrypted snapshot objects in remote storage can opt in to client-side AES-256-GCM encryption through `EncryptedSnapshotObjectStore`, which wraps `data/sha256/*`, `manifests/*`, and `bases/*.json` underneath `CachedSnapshotObjectStore` (plaintext base descriptors are rejected with no fallback when encryption is enabled; `heads/*` stay plaintext with opaque `writer-<uuid>` IDs so provider conditional CAS works directly, and `CachedSnapshotObjectStore` caches decrypted verified objects on local disk).
 
 The encryption layer enforces four rules for wire format, key handling, and conflict repair:
 
