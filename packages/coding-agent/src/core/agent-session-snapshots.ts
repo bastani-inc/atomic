@@ -42,23 +42,30 @@ import {
 } from "./snapshots/index.js";
 import { stopAllBackgroundWork } from "./tasks/stop-all.ts";
 
+/** The outcome of the automatic restore that ran while a session opened, and the line to show about it. */
+export interface SessionSnapshotsOpening {
+	readonly report: SnapshotRestoreReport;
+	readonly notice?: string;
+}
+
 /** What a session remembers so that each snapshot problem reaches its user once. */
 export interface SessionSnapshotNotices {
 	/** The outcome of the automatic restore that ran while the session opened. */
-	readonly open: SnapshotRestoreReport | undefined;
+	readonly open: SessionSnapshotsOpening | undefined;
 	/** Whether the open outcome was already announced as a `snapshot_restored` event. */
 	openAnnounced: boolean;
 	/** Failure codes of turn-end saves already reported since the last successful save or settings change. */
 	readonly reportedCodes: Set<SnapshotErrorCode>;
 }
 
-export function createSessionSnapshotNotices(open: SnapshotRestoreReport | undefined): SessionSnapshotNotices {
+export function createSessionSnapshotNotices(open: SessionSnapshotsOpening | undefined): SessionSnapshotNotices {
+	const report = open?.report;
 	return {
 		open,
 		openAnnounced: false,
 		reportedCodes:
-			open?.status === "conversation-only" && open.error !== undefined
-				? new Set([open.error.code])
+			report?.status === "conversation-only" && report.error !== undefined
+				? new Set([report.error.code])
 				: new Set<SnapshotErrorCode>(),
 	};
 }
@@ -74,14 +81,15 @@ export async function openSessionSnapshots(options: {
 	readonly sessionManager: SessionManager;
 	readonly snapshots: SnapshotSdkOptions | undefined;
 	readonly signal: AbortSignal | undefined;
-}): Promise<SnapshotRestoreReport> {
+}): Promise<SessionSnapshotsOpening> {
 	const entries = options.sessionManager.getEntries();
 	const hasUnsweptLegacySnapshots = entries.some((entry) => isLegacySnapshotEntry(entry));
 	const hasRemovedLegacyTombstones = entries.some(
 		(entry) => entry.type === "custom" && entry.customType === LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
 	);
+	let report: SnapshotRestoreReport;
 	try {
-		return await restoreSnapshotInternal({
+		report = await restoreSnapshotInternal({
 			cwd: options.cwd,
 			defaultChain: options.sessionManager.getSessionId() || undefined,
 			snapshots: options.snapshots,
@@ -95,8 +103,10 @@ export async function openSessionSnapshots(options: {
 	} catch (error) {
 		if (options.signal?.aborted) throw error;
 		const err = toSnapshotError(error);
-		return { status: "conversation-only", why: "error", message: err.message, error: err };
+		report = { status: "conversation-only", why: "error", message: err.message, error: err };
 	}
+	const notice = await openNoticeText(report, options);
+	return notice === undefined ? { report } : { report, notice };
 }
 
 function sessionDefaultChain(session: AgentSessionInternalSurface): string | undefined {
@@ -104,25 +114,55 @@ function sessionDefaultChain(session: AgentSessionInternalSurface): string | und
 	return id || undefined;
 }
 
-function hasSnapshotPointers(session: AgentSessionInternalSurface): boolean {
-	return session.sessionManager
-		.getEntries()
-		.some((entry) => entry.type === "custom" && entry.customType === SNAPSHOT_POINTER_CUSTOM_TYPE);
-}
-
 /** The line a session shows for its open outcome, or `undefined` when there is nothing to tell. */
-function openNoticeText(session: AgentSessionInternalSurface, report: SnapshotRestoreReport): string | undefined {
+async function openNoticeText(
+	report: SnapshotRestoreReport,
+	options: {
+		readonly cwd: string;
+		readonly agentDir: string;
+		readonly sessionManager: SessionManager;
+		readonly snapshots: SnapshotSdkOptions | undefined;
+	},
+): Promise<string | undefined> {
+	if (report.status === "none") return (await isSnapshotWorktree(options)) ? undefined : NOT_A_WORKTREE_NOTICE;
 	if (report.status !== "conversation-only") return undefined;
 	switch (report.why) {
 		case "snapshots-off":
 			// Off is the default: say so only when this session saved worktree snapshots before.
-			return hasSnapshotPointers(session) ? report.message : undefined;
+			return options.sessionManager
+				.getEntries()
+				.some((entry) => entry.type === "custom" && entry.customType === SNAPSHOT_POINTER_CUSTOM_TYPE)
+				? report.message
+				: undefined;
 		case "no-storage":
 			return report.error?.message ?? report.message;
 		case "error":
 			return `The worktree snapshot was not restored: ${report.message} The conversation continues with the files as they are.`;
 		default:
 			return report.message;
+	}
+}
+
+const NOT_A_WORKTREE_NOTICE =
+	"Snapshots are on, but this folder is not a snapshot worktree, so nothing here is saved. To make one, prepare a base with `atomic snapshots base create --repo <url>`, then run `atomic snapshots init --base <baseId>` in an empty folder and open Atomic there.";
+
+/** Whether `cwd` holds a worktree image that `atomic snapshots init` (or a restore) set up. */
+async function isSnapshotWorktree(options: {
+	readonly cwd: string;
+	readonly agentDir: string;
+	readonly snapshots: SnapshotSdkOptions | undefined;
+}): Promise<boolean> {
+	try {
+		const config = await resolveEffectiveSnapshotConfig({
+			cwd: options.cwd,
+			agentDir: options.agentDir,
+			sdk: options.snapshots,
+			requireStorageWhenEnabled: false,
+		});
+		const { stateDir } = await resolveWorktreeStateDir(config.imageDir, options.cwd);
+		return (await readChainMarker(stateDir)) !== undefined;
+	} catch {
+		return true;
 	}
 }
 
@@ -135,11 +175,10 @@ export function announceSessionSnapshots(session: AgentSession): void {
 	const notices = internal._snapshotNotices;
 	if (notices.openAnnounced || notices.open === undefined) return;
 	notices.openAnnounced = true;
-	const notice = openNoticeText(internal, notices.open);
 	internal._emit({
 		type: "snapshot_restored",
-		report: notices.open,
-		...(notice !== undefined ? { notice } : {}),
+		report: notices.open.report,
+		...(notices.open.notice !== undefined ? { notice: notices.open.notice } : {}),
 	});
 }
 

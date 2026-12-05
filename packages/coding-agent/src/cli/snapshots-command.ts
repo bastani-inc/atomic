@@ -14,6 +14,7 @@ import {
 	formatSnapshotSettingSource,
 	isSnapshotConfigError,
 	isSnapshotStoreError,
+	MIN_SAFE_SNAPSHOT_GRACE_SECONDS,
 	openSnapshotObjectStore,
 	parseAllowedSettingsSources,
 	parseSnapshotStorageUrl,
@@ -22,6 +23,7 @@ import {
 	snapshotStorageError,
 	toOpenSnapshotObjectStoreOptions,
 } from "../core/snapshot-storage/index.js";
+import { verifyLocalBaseCache } from "../core/snapshots/base-image.js";
 import {
 	ensureSnapshotBase,
 	forkSnapshot,
@@ -30,6 +32,8 @@ import {
 	isSnapshotError,
 	listSnapshotGenerations,
 	prepareSnapshotBase,
+	readChainMarker,
+	resolveWorktreeStateDir,
 	restoreSnapshotInternal,
 	rollbackSnapshot,
 	saveSnapshotInternal,
@@ -46,6 +50,7 @@ const HELP = `Usage:
   ${APP_NAME} snapshots base create [--repo <url|path>] [--ref <ref>] [--source-image <path>] [--size <bytes>] [--env-hash <hash>] [--storage <url>] [--base-storage <url>] [--json]
   ${APP_NAME} snapshots base ensure <baseId> [--verify-base] [--storage <url>] [--base-storage <url>] [--json]
   ${APP_NAME} snapshots base seed <file|baseId> [--storage <url>] [--base-storage <url>] [--json]
+  ${APP_NAME} snapshots base verify [--force] [--json]
   ${APP_NAME} snapshots init --base <baseId> [--worktree <dir>] [--chain <key>] [--image <path>] [--storage <url>] [--base-storage <url>] [--json]
   ${APP_NAME} snapshots save [--worktree <dir>] [--chain <key>] [--new-chain] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--engine <mode>] [--json]
   ${APP_NAME} snapshots restore [--chain <key>] [--generation <n>] [--force] [--expect <json|str>] [--mount-helper <path>] [--from-chain <src> --new-chain] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
@@ -53,7 +58,7 @@ const HELP = `Usage:
   ${APP_NAME} snapshots list [--worktree <dir>] [--chain <key>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
   ${APP_NAME} snapshots rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--chain <key>] [--force] [--expect <json|str>] [--mount-helper <path>] [--into <dir>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
   ${APP_NAME} snapshots fork (--from-chain <src> [--generation <n>] | --new-chain) [--chain <target>] [--from-storage <url>] [--from-credential-file <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--into <dir>] [--json]
-  ${APP_NAME} snapshots collect [--dry-run] [--grace <seconds>] [--storage <url>] [--json]
+  ${APP_NAME} snapshots collect [--dry-run] [--grace <seconds>] [--force] [--storage <url>] [--json]
 
 Commands:
   status   Show whether worktree snapshots are turned on and whether they are being saved, the storage URL, the
@@ -65,6 +70,8 @@ Commands:
   storage  Validate and save snapshots.storage (az://, abfss://, https://<acct>.blob.core.windows.net/...,
            s3://, gs://, or file://) without storing any credentials.
   base     Create, ensure (download + verify into baseCacheDir), or seed a prepared disk-image base.
+           \`base verify\` re-hashes the cached bases that are due (all of them with --force) and removes any
+           that no longer match.
   init     Clone a prepared base image into this worktree directory and mount it ready for snapshots.
   save     Quiesce the worktree image, compute chunked .bdiff against its base, upload durably, and
            advance the fenced chain head. Pass --new-chain to recover when a head is missing.
@@ -77,6 +84,7 @@ Commands:
   fork     Start a new chain (generation 1) from a stored generation (--from-chain) or this worktree (--new-chain).
   collect  Run mark-and-sweep garbage collection on snapshot storage, deleting unreferenced data
            objects older than --grace seconds (default ${DEFAULT_SNAPSHOT_GRACE_SECONDS}). Pass --dry-run to preview.
+           A grace below ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS} seconds needs --force, because a save still running could lose data.
 
 Options:
   --worktree <dir>      The worktree folder (default: the current directory). Use it to save or inspect a worktree
@@ -253,6 +261,21 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 		});
 		const requestLabel = formatSnapshotSettingSource(liveStatus.source, sourcePaths);
 
+		let config: ReturnType<SettingsManager["getSnapshotStorageConfig"]> | undefined;
+		try {
+			config = settings.getSnapshotStorageConfig(
+				{ env: context.env, cwd: context.cwd, agentDir: context.agentDir, cli: cliLayer },
+				{ requireStorageWhenEnabled: false },
+			);
+		} catch {
+			// liveStatus.configError already says why the settings do not resolve.
+		}
+		let isWorktree = false;
+		if (liveStatus.imageDir !== undefined) {
+			const { stateDir } = await resolveWorktreeStateDir(liveStatus.imageDir, context.cwd);
+			isWorktree = (await readChainMarker(stateDir)) !== undefined;
+		}
+
 		let probe: SnapshotStorageProbeResult | undefined;
 		let cacheStats:
 			| { readonly dir: string; readonly files: number; readonly bytes: number; readonly maxBytes: number }
@@ -260,10 +283,8 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 		let checkError: { readonly code: string; readonly message: string } | undefined;
 		if (check) {
 			try {
-				const config = settings.getSnapshotStorageConfig(
-					{ env: context.env, cwd: context.cwd, agentDir: context.agentDir, cli: cliLayer },
-					{ requireStorageWhenEnabled: false },
-				);
+				if (config === undefined)
+					throw new Error(liveStatus.configError?.message ?? "Snapshot settings do not resolve");
 				const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, context.env));
 				try {
 					probe = await probeSnapshotStorage(store);
@@ -284,7 +305,12 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				JSON.stringify(
 					{
 						...liveStatus,
-						...(cacheStats !== undefined ? { cache: cacheStats } : {}),
+						worktree: isWorktree,
+						...(cacheStats !== undefined
+							? { cache: cacheStats }
+							: config?.cacheDir !== undefined
+								? { cache: { dir: config.cacheDir, maxBytes: config.cacheMaxBytes } }
+								: {}),
 						...(probe !== undefined ? { check: probe } : {}),
 						...(checkError !== undefined ? { checkError } : {}),
 					},
@@ -327,7 +353,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 						`maxDiffBytes ${formatBytesHuman(liveStatus.maxDiffBytes)} (${formatSnapshotSettingSource(liveStatus.maxDiffBytesSource ?? "default", sourcePaths)})`,
 				);
 			}
-			if (liveStatus.turnEndNote) out(`Turn-end capture: skipped (${liveStatus.turnEndNote})`);
+			if (liveStatus.enabled && liveStatus.turnEndNote) out(liveStatus.turnEndNote);
 			if (liveStatus.mountHelper) out(`Mount helper: ${liveStatus.mountHelper}`);
 			if (liveStatus.behind) {
 				out(
@@ -350,14 +376,27 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				out(
 					`Chain: ${liveStatus.chain} (this worktree's saved chain; restore elsewhere with --chain ${liveStatus.chain})`,
 				);
-			} else if (liveStatus.configError === undefined || liveStatus.active) {
-				out("Chain: none yet (made on the first save, or pass --chain / ATOMIC_SNAPSHOTS_CHAIN)");
+			} else if (isWorktree) {
+				out("Chain: none yet (made on the first save, or pass --chain <chain-id> / ATOMIC_SNAPSHOTS_CHAIN)");
+			}
+			if (liveStatus.active && !isWorktree) {
+				out(
+					`This folder: not a snapshot worktree, so nothing here is saved. To make one, prepare a base with \`${APP_NAME} snapshots base create --repo <url>\`, then run \`${APP_NAME} snapshots init --base <baseId>\` in an empty folder.`,
+				);
 			}
 			if (liveStatus.credential !== undefined) {
 				out(`Credential: ${liveStatus.credential.type} (from ${liveStatus.credential.source})`);
 			}
-			if (cacheStats !== undefined) {
-				out(`Read-through cache: ${cacheStats.dir} (limit ${Math.round(cacheStats.maxBytes / (1024 * 1024))} MiB)`);
+			const cacheLine =
+				cacheStats ??
+				(config?.cacheDir !== undefined ? { dir: config.cacheDir, maxBytes: config.cacheMaxBytes } : undefined);
+			if (cacheLine !== undefined) {
+				out(`Read-through cache: ${cacheLine.dir} (limit ${Math.round(cacheLine.maxBytes / (1024 * 1024))} MiB)`);
+			}
+			if (liveStatus.active && !check) {
+				out(
+					`Run \`${APP_NAME} snapshots status --check\` to test that Atomic can reach and write to this storage.`,
+				);
 			}
 			if (probe !== undefined)
 				out(`Check: ${probe.ok ? "ok" : "failed"} (${probe.latencyMs} ms) — ${probe.message}`);
@@ -568,6 +607,35 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			}
 		}
 
+		if (action === "verify") {
+			let asJson = false;
+			let force = false;
+			for (let i = 2; i < args.length; i++) {
+				const arg = args[i]!;
+				if (arg === "--json") asJson = true;
+				else if (arg === "--force") force = true;
+				else if (arg === "--help" || arg === "-h") {
+					out(HELP.trimEnd());
+					return 0;
+				} else {
+					throw new SnapshotsUsageError(`Unknown option for "${APP_NAME} snapshots base verify": ${arg}`);
+				}
+			}
+			const config = settings.getSnapshotStorageConfig(
+				{ env: context.env, cwd: context.cwd, agentDir: context.agentDir },
+				{ requireStorageWhenEnabled: false },
+			);
+			const result = await verifyLocalBaseCache(config.baseCacheDir, { force });
+			if (asJson) {
+				out(JSON.stringify({ baseCacheDir: config.baseCacheDir, ...result }, null, 2));
+			} else {
+				out(
+					`Checked ${result.checked} cached base image(s) in ${config.baseCacheDir}: ${result.valid} intact, ${result.evicted} removed because they no longer matched their recorded hash (they are downloaded again when needed).`,
+				);
+			}
+			return 0;
+		}
+
 		if (action === "ensure" || action === "seed") {
 			const target = args[2];
 			if (target === "--help" || target === "-h") {
@@ -657,7 +725,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 		}
 
 		throw new SnapshotsUsageError(
-			`Unknown "${APP_NAME} snapshots base" action "${action}"; expected create, ensure, or seed`,
+			`Unknown "${APP_NAME} snapshots base" action "${action}"; expected create, ensure, seed, or verify`,
 		);
 	}
 
@@ -868,7 +936,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			);
 		} else {
 			out(
-				`head: unsaved (chain ${report.chain}${report.head ? `, store head gen ${report.head.generation}` : ""}${report.error ? `, error: ${report.error.message}` : ""})`,
+				`head: unsaved (${report.chain ? `chain ${report.chain}` : "no chain yet"}${report.head ? `, store head gen ${report.head.generation}` : ""}${report.error ? `, error: ${report.error.message}` : ""})`,
 			);
 		}
 		return report.saved ? 0 : 1;

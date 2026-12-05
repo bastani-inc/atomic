@@ -410,7 +410,7 @@ class AgentSessionBase {
 		this._cwd = config.cwd;
 		this._modelRuntime = config.modelRuntime;
 		this._snapshotsOptions = config.snapshotsOptions;
-		this._snapshotNotices = createSessionSnapshotNotices(config.snapshotRestore);
+		this._snapshotNotices = createSessionSnapshotNotices(config.snapshotOpening);
 		this.snapshots = createSessionSnapshotsHandle(this as unknown as AgentSessionInternalSurface);
 		this._cacheWarmer = config.cacheWarmer;
 		if (this._cacheWarmer)

@@ -126,7 +126,10 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 		announceSessionSnapshots(session);
 		assert.equal(events.length, 1);
 		const notice = events[0]?.type === "snapshot_restored" ? (events[0].notice ?? "") : "";
-		assert.match(notice, /^Snapshots are turned on, but no snapshot storage is set, so no snapshots are being saved/);
+		assert.match(
+			notice,
+			/^Snapshots are turned on by the SDK option snapshots\.enabled, but no snapshot storage is set, so no snapshots are being saved/,
+		);
 		for (const surface of [
 			/atomic snapshots on --storage <url>/,
 			/settings\.json/,
@@ -190,6 +193,22 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 		setRuntimeSnapshotsOverride.call(session, { enabled: true, storage: pathToFileURL(storageDir).href });
 		await runSessionSnapshotSave(internal, { reason: "turn-end", allowWhileTurnFinishing: true });
 		assert.equal(events.filter((event) => event.type === "snapshot_save_failed").length, 3);
+	});
+
+	test("snapshots on with storage in a folder that is not a snapshot worktree: one notice says how to make one", async () => {
+		const storageDir = makeTempDir("atomic-snap-open-store-");
+		const { session, snapshotRestore } = await openSession({
+			enabled: true,
+			storage: pathToFileURL(storageDir).href,
+		});
+		assert.equal(snapshotRestore?.status, "none", JSON.stringify(snapshotRestore));
+		const events = snapshotEvents(session);
+		announceSessionSnapshots(session);
+		assert.equal(events.length, 1);
+		const notice = events[0]?.type === "snapshot_restored" ? (events[0].notice ?? "") : "";
+		assert.match(notice, /^Snapshots are on, but this folder is not a snapshot worktree, so nothing here is saved\./);
+		assert.match(notice, /atomic snapshots base create --repo <url>/);
+		assert.match(notice, /atomic snapshots init --base <baseId>/);
 	});
 
 	test("snapshots off: the session opens without a notice and nothing is written", async () => {

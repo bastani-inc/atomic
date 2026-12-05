@@ -2093,10 +2093,10 @@ while True:
 		assert.equal(st.generation, 1);
 		assert.equal(existsSync(join(stateDir, "pending-save.json")), false);
 
-		// 2. Mutating the image locally makes snapshotState report saved:false before the next save!
+		// 2. Mutating the image locally makes snapshotHead report saved:false before the next save!
 		writeImageBlock(initA.imagePath, 4096 * 3, 0x32);
-		const dirtyState = await snapshotState({ cwd: mountA, chain: "crash-chain", snapshots, agentDir, env: {} });
-		assert.equal(dirtyState.saved, false, "snapshotState must report saved:false when backing image changed locally");
+		const dirtyState = await snapshotHead({ cwd: mountA, chain: "crash-chain", snapshots, agentDir, env: {} });
+		assert.equal(dirtyState.saved, false, "snapshotHead must report saved:false when backing image changed locally");
 		const saved2 = await saveSnapshot({
 			cwd: mountA,
 			chain: "crash-chain",
