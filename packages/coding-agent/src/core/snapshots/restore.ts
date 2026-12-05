@@ -65,6 +65,7 @@ import {
 	readRestoreMarker,
 	registerMountBinding,
 	resolveWorktreeStateDir,
+	sweepStaleImageTempFiles,
 	sweepStalePidTempEntries,
 	writeChainMarker,
 	writeRestoreMarker,
@@ -596,6 +597,7 @@ async function restoreSnapshotAttempt(
 		// Reclaim any stale temporary directories/staged files left by dead crashed restore processes
 		// (never sweep `.atomic-restore-prev-*` blindly; an orphaned backup may hold unsaved local work).
 		await sweepStalePidTempEntries(dirname(targetImagePath), ".atomic-restore-stage-");
+		await sweepStaleImageTempFiles([dirname(targetImagePath), stateDir]);
 		const tmpRoot = join(dirname(targetImagePath), ".atomic-restore-tmp");
 		await mkdir(tmpRoot, { recursive: true });
 		await sweepStalePidTempEntries(tmpRoot, "wake-");

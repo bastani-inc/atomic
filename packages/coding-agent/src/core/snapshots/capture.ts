@@ -73,6 +73,7 @@ import {
 	readRestoreMarker,
 	registerMountBinding,
 	resolveWorktreeStateDir,
+	sweepStaleImageTempFiles,
 	sweepStalePidTempEntries,
 	writeChainMarker,
 	writePendingSaveMarker,
@@ -1438,9 +1439,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		await mkdir(tmpRoot, { recursive: true });
 		// Reclaim any stale temporary directories, image copies and probe files left by dead crashed save processes.
 		await sweepStalePidTempEntries(tmpRoot, "save-");
-		for (const prefix of [".atomic-checkpoint-", ".atomic-clone-", ".atomic-copy-probe-"]) {
-			await sweepStalePidTempEntries(dirname(imagePath), prefix);
-		}
+		await sweepStaleImageTempFiles([dirname(imagePath), stateDir]);
 		tempDir = await mkdtemp(join(tmpRoot, `save-${process.pid}-`));
 
 		if (targetBaseId) {
