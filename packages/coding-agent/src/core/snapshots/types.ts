@@ -51,6 +51,7 @@ export type SnapshotErrorCode =
 	| "busy"
 	| "restore-incomplete"
 	| "changed-during-save"
+	| "path-collision"
 	| "io";
 
 export type SnapshotChainConflictDetail = "head-missing" | "head-advanced";
