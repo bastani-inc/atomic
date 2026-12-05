@@ -14,8 +14,9 @@ or model response is fabricated.
 | `manifest.json` | The single source of truth: exact six-feature and 19-remaining order, 25 exact lesson labels, optional visible `display_title`, public Atomic docs and crash-course links, capture-source paths, copy, interactions, media paths, render windows, and privacy notes |
 | `tapes/<id>.tape` | The visible beats for one row, in VHS tape syntax |
 | `tapes/<id>.prepare.sh` | Optional off-camera setup for one row; it may seed lesson files but never visible output |
-| `lib/theme.tape` | Shared terminal size, font, and colours |
-| `lib/workspace.sh` | Throwaway HOME and clean crash-course clone per row |
+| `lib/theme.tape` | Shared terminal size, font, and colours (local file, see below) |
+| `lib/workspace.sh` | Throwaway HOME and clean crash-course clone per row (local file, see below) |
+| `lib/privacy.mjs` | The provider/model label and credential patterns that masking and the privacy check match (local file, see below) |
 | `capture.sh` | Records one or more rows |
 | `render.sh` | Raw capture to shipped GIF and JPG poster; optional ordered segments can cut dead time from one real recording |
 | `contact-sheet.sh` | 3x3 review grids that honor GIF frame delays, plus a longest-held-frame report |
@@ -50,6 +51,14 @@ node scripts/readme-feature-wall/build-readme.mjs # regenerate both feature tabl
 node scripts/readme-badges/generate.mjs           # regenerate local badge assets and README groups
 node scripts/readme-feature-wall/validate.mjs     # run the independent feature + badge gate
 ```
+
+The files under `lib/` are not in the repository: the root `.gitignore` leaves out every
+`lib/` directory, so a fresh checkout does not have them. Recording (`capture.sh`) and
+rendering (`render.sh`, through `mask-frames.mjs`) stop without them, so no new clip can be
+made without the privacy patterns. `validate.mjs` runs every other check and prints
+`skip privacy: lib/privacy.mjs is not in this checkout` instead of scanning frames and
+sources. The badge check needs `xmllint` (`libxml2-utils` on Debian and Ubuntu, `libxml2`
+on Homebrew).
 
 `capture.sh` needs a logged-in Atomic and the VHS toolchain (`vhs`, `ffmpeg`, `gifski`,
 `tesseract`). Nothing here installs anything.
