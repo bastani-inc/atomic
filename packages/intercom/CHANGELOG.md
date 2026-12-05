@@ -4,6 +4,10 @@ All notable changes to Atomic's Intercom extension, `@bastani/intercom`, are doc
 
 ## [Unreleased]
 
+### Fixed
+
+- The bundled `intercom` skill's cmux example now starts a side-by-side peer session with `cmux new-split right --command 'cd /path/to/repo && atomic'`. The old example sent the command to a surface named `right`, which cmux doesn't accept because `--surface` takes a surface ID ([#7084](https://github.com/bastani-inc/atomic/pull/7084))
+
 ## [0.10.31] - 2026-12-05
 
 ### Fixed
