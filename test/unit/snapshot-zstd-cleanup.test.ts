@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, test, vi } from "vitest";
-import { compressFileZstd, decompressFileZstd } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import {
+	compressFileZstd,
+	decompressFileZstd,
+	sha256FileStreaming,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
 
 const fixedUuid = vi.hoisted(() => ({ value: undefined as string | undefined }));
 
@@ -140,5 +144,52 @@ describe("zstd file options and temporary names", () => {
 		}
 		assert.equal(existsSync(join(outDir, "a.zst")), false);
 		assert.equal(existsSync(join(outDir, "b.bin")), false);
+	});
+});
+
+describe("zstd files and hashing before any work", () => {
+	test("an already aborted call rejects with the caller's reason before it opens the input", async () => {
+		const dir = makeTempDir();
+		const reason = new Error("caller stopped");
+		const controller = new AbortController();
+		controller.abort(reason);
+		const missing = join(dir, "missing.bin");
+
+		await assert.rejects(sha256FileStreaming(missing, controller.signal), (error) => error === reason);
+		await assert.rejects(
+			compressFileZstd(missing, join(dir, "out", "raw.zst"), { signal: controller.signal }),
+			(error) => error === reason,
+		);
+		assert.deepEqual(readdirSync(join(dir, "out")), []);
+	});
+});
+
+describe.skipIf(process.platform !== "linux")("zstd files and open descriptors", () => {
+	test("closes every descriptor it opens, whether the call succeeds or fails", async () => {
+		const dir = makeTempDir();
+		const raw = text(256 * 1024);
+		writeFileSync(join(dir, "raw.bin"), raw);
+		writeFileSync(join(dir, "raw.zst"), zstdCompressSync(raw));
+		writeFileSync(join(dir, "garbage.zst"), "this is not a zstd frame at all");
+		const openDescriptors = (): number => readdirSync("/proc/self/fd").length;
+		const before = openDescriptors();
+
+		for (let round = 0; round < 10; round += 1) {
+			await sha256FileStreaming(join(dir, "raw.bin"));
+			await compressFileZstd(join(dir, "raw.bin"), join(dir, "out", `${round}.zst`));
+			await decompressFileZstd(join(dir, "raw.zst"), join(dir, "out", `${round}.bin`), {
+				maxOutputBytes: raw.byteLength,
+			});
+			await assert.rejects(
+				compressFileZstd(join(dir, "raw.bin"), join(dir, "out", "bad.zst"), {
+					expectedRawSha256: "3".repeat(64),
+				}),
+			);
+			await assert.rejects(
+				decompressFileZstd(join(dir, "garbage.zst"), join(dir, "out", "bad.bin"), { maxOutputBytes: 1024 }),
+			);
+		}
+
+		assert.ok(openDescriptors() - before < 5, `descriptors grew from ${before} to ${openDescriptors()}`);
 	});
 });
