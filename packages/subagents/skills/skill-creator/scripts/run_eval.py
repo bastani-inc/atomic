@@ -192,12 +192,56 @@ class TriggerDecision:
         return self.result
 
 
-def query_arguments(skill_file: Path, model: str | None) -> list[str]:
-    """`atomic` arguments for one query: JSON events, the read tool only, the candidate skill."""
-    arguments = ["-p", "--mode", "json", *ISOLATED_RUN, "--tools", "read", "--skill", str(skill_file.parent)]
+def query_arguments(skill_file: Path, model: str | None, skills: list[str]) -> list[str]:
+    """`atomic` arguments for one query: JSON events, the read tool only, the listed skills and the candidate."""
+    arguments = ["-p", "--mode", "json", *ISOLATED_RUN, "--tools", "read", "--no-skills"]
+    for path in [*skills, str(skill_file.parent)]:
+        arguments.extend(["--skill", path])
     if model:
         arguments.extend(["--model", model])
     return arguments
+
+
+def list_skills(
+    skill_name: str,
+    project_root: str,
+    folder: Path,
+    cancellation: Cancellation,
+    command: list[str] | None = None,
+    deadline_ns: int | None = None,
+) -> list[str]:
+    """The skill files a query's Atomic lists, except the one named skill_name, which the candidate replaces.
+
+    Atomic answers its RPC get_commands request in the project, with the
+    queries' own flags. Each name's winner is the entry under its bare name;
+    copies that share a name are listed again as <name>@<where>.
+    """
+    request = json.dumps({"type": "get_commands"}) + "\n"
+    stderr_path = folder / f"atomic-{uuid.uuid4().hex}.log"
+    try:
+        with AtomicProcess(
+            ["--mode", "rpc", *ISOLATED_RUN], request, project_root, stderr_path, cancellation, command, deadline_ns
+        ) as atomic:
+            for line in atomic.lines(deadline_ns):
+                try:
+                    event = json.loads(line.decode("utf-8", errors="replace"))
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(event, dict) and event.get("command") == "get_commands":
+                    if not event.get("success"):
+                        raise RuntimeError(f"Atomic did not list its skills: {event.get('error')}")
+                    paths = []
+                    for entry in event["data"]["commands"]:
+                        name = entry["name"].removeprefix("skill:")
+                        path = entry["sourceInfo"]["path"]
+                        listed = entry["source"] == "skill" and "@" not in name and name != skill_name
+                        if listed and path not in paths:
+                            paths.append(path)
+                    return paths
+            status = atomic.wait_for_exit(polls=5)
+            raise RuntimeError(f"atomic --mode rpc exited {status} without listing its skills: {atomic.stderr_tail()}")
+    finally:
+        remove_file(stderr_path)
 
 
 def run_single_query(
@@ -210,12 +254,14 @@ def run_single_query(
     skill_file: Path | None = None,
     cancellation: Cancellation | None = None,
     command: list[str] | None = None,
+    skills: list[str] | None = None,
 ) -> bool:
     """Run a single query and return whether the skill was triggered.
 
     The candidate skill is loaded from a private temporary folder (skill_file,
-    or one written for this query) with `atomic -p --skill`, and the raw query
-    is sent on standard input. Triggering is decided from the event stream as
+    or one written for this query) with `atomic -p --skill`, beside the skills
+    (from list_skills, listed for this query when None), and the raw query is
+    sent on standard input. Triggering is decided from the event stream as
     soon as the model's first tool call shows it, before any tool runs: the
     query's Atomic has the read tool only.
     """
@@ -224,7 +270,8 @@ def run_single_query(
     cancellation = cancellation or Cancellation()
     try:
         return _run_query(
-            query, skill_name, skill_description, project_root, model, skill_file, cancellation, command, deadline_ns
+            query, skill_name, skill_description, project_root, model, skill_file, cancellation, command, deadline_ns,
+            skills,
         )
     except TimeoutError:
         raise TimeoutError(f"Timed out after {timeout}s waiting for a skill trigger") from None
@@ -240,6 +287,7 @@ def _run_query(
     cancellation: Cancellation,
     command: list[str] | None,
     deadline_ns: int,
+    skills: list[str] | None,
 ) -> bool:
     def check_deadline():
         if time.monotonic_ns() >= deadline_ns:
@@ -253,12 +301,17 @@ def _run_query(
         try:
             if skill_file is None:
                 skill_file = write_candidate_skill(own_folder, skill_name, skill_description)
+            if skills is None:
+                skills = list_skills(
+                    skill_name, project_root, skill_file.parent.parent, cancellation, command, deadline_ns
+                )
             root = Path(project_root)
             decision = TriggerDecision(skill_file, root)
             stderr_path = skill_file.parent.parent / f"atomic-{uuid.uuid4().hex}.log"
             try:
                 with AtomicProcess(
-                    query_arguments(skill_file, model), query, root, stderr_path, cancellation, command, deadline_ns
+                    query_arguments(skill_file, model, skills), query, root, stderr_path, cancellation, command,
+                    deadline_ns,
                 ) as atomic:
                     for line in atomic.lines(deadline_ns):
                         if decision.feed(line) is not None:
@@ -296,6 +349,7 @@ def _run_queries(
     folder = Path(tempfile.mkdtemp(prefix="skill-eval-"))
     try:
         skill_file = write_candidate_skill(folder, skill_name, description)
+        skills = list_skills(skill_name, str(project_root), folder, cancellation, command)
         executor = ThreadPoolExecutor(max_workers=num_workers)
         try:
             future_to_info = {}
@@ -312,6 +366,7 @@ def _run_queries(
                         skill_file,
                         cancellation,
                         command,
+                        skills,
                     )
                     future_to_info[future] = (item, run_idx)
 
