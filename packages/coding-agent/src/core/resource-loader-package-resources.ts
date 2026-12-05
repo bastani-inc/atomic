@@ -224,7 +224,10 @@ export function createPackageMcpServerSource(loader: DefaultResourceLoader): Pac
 	return {
 		getMcpServers: () => state.mcpServerContributions,
 		packageRootOf: (extensionPath) => state.resourceMetadataByPath.get(extensionPath)?.packageRoot,
-		packageNameOf: (extensionPath) => state.resourceMetadataByPath.get(extensionPath)?.packageName,
+		packageInstallOf: (extensionPath) => {
+			const metadata = state.resourceMetadataByPath.get(extensionPath);
+			return metadata?.origin === "package" ? { source: metadata.source, scope: metadata.scope } : undefined;
+		},
 	};
 }
 

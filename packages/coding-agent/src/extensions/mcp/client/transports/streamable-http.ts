@@ -7,7 +7,6 @@ import {
 	redactOAuthErrorTextCapped,
 	redactWwwAuthenticateHeader,
 	scrubFetchError,
-	scrubUnknownErrorData,
 } from "../oauth/redact.js";
 import {
 	isJsonRpcRequest,
@@ -579,7 +578,7 @@ export class StreamableHttpTransport extends TransportEvents implements McpTrans
 			error: {
 				...message.error,
 				message: redactOAuthErrorText(message.error.message, secrets),
-				...(message.error.data === undefined ? {} : { data: scrubUnknownErrorData(message.error.data, secrets) }),
+				...(message.error.data === undefined ? {} : { data: redactJsonValue(message.error.data, secrets) }),
 			},
 		};
 	}
@@ -820,13 +819,19 @@ function scrubToolErrorResult(result: Record<string, unknown>, secrets: readonly
 					: { type: "text", text: "[content omitted from an error result]" };
 			})
 		: [];
-	let structuredContent: unknown;
-	if (result.structuredContent !== undefined) {
-		try {
-			structuredContent = JSON.parse(redactOAuthErrorText(JSON.stringify(result.structuredContent), secrets));
-		} catch {
-			structuredContent = undefined;
-		}
-	}
+	const structuredContent =
+		result.structuredContent === undefined ? undefined : redactJsonValue(result.structuredContent, secrets);
 	return { content, isError: true, ...(structuredContent === undefined ? {} : { structuredContent }) };
+}
+
+/**
+ * A value from the server with the secrets removed from its whole JSON text, keys and every depth included, or
+ * undefined when that text no longer parses once redacted.
+ */
+function redactJsonValue(value: unknown, secrets: readonly string[]): unknown {
+	try {
+		return JSON.parse(redactOAuthErrorText(JSON.stringify(value), secrets));
+	} catch {
+		return undefined;
+	}
 }

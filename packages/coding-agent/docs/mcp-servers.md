@@ -132,18 +132,24 @@ An extension can call a tool of a server it registered, or that its package decl
 
 ### Let an extension call a server you configured
 
-By default, no extension can call a server defined in `mcp.json`, because the entry holds your own configuration and credentials. To let one extension package call specific servers, add `extensionAccess` to the global `~/.atomic/agent/mcp.json`. It maps each package's `package.json` `name` to the servers that package may call:
+By default, no extension can call a server defined in `mcp.json`, because the entry holds your own configuration and credentials. To let one extension package call specific servers, add `extensionAccess` to the global `~/.atomic/agent/mcp.json`. It maps a package to the servers that package may call. Write the package exactly as `atomic list` shows it under `User packages`, which is its entry in `packages` of your user settings, including any version or ref. For a package you installed with `atomic install npm:@example/docs-tools`:
 
 ```json
 {
-  "extensionAccess": { "@example/docs-tools": ["docs"] },
+  "extensionAccess": { "npm:@example/docs-tools": ["docs"] },
   "mcpServers": {
     "docs": { "url": "https://docs.example.com/mcp" }
   }
 }
 ```
 
-Project `.atomic/mcp.json` files can't set `extensionAccess`, so a repository can't grant access to your servers. The model's use of the servers doesn't change. `atomic mcp list` and the server's page in `/mcp` show the packages each server is granted to.
+A grant names where the package was installed from, not the `name` in its `package.json`, which any package can claim. These limits keep a repository from granting access to your servers:
+
+- Only a package that your user settings install can be granted access. A package that a project's settings install is refused, even from the same source.
+- Only an entry of the global `mcp.json` can be granted. When a trusted project's `.atomic/mcp.json` defines its own server of that name, the call is refused. A project override that only turns the server on or off, or changes its exposure, keeps your entry, and the grant still applies.
+- Project `.atomic/mcp.json` files can't set `extensionAccess`.
+
+The model's use of the servers doesn't change. `atomic mcp list` and the server's page in `/mcp` show the `packages` entries each server is granted to. A refused call's message gives the exact `extensionAccess` entry to add.
 
 `/mcp` shows each server's source. Enabled-state and exposure changes to file-configured servers save back to `mcp.json` while preserving formatting and unrelated settings (setting a full entry back to the defaults `enabled: true` or `exposure: "codemode"` omits those default keys on disk, while project overrides keep explicit keys). In a trusted project, **Enable in this project** and **Disable in this project** create or update a project override for a user-level server, and `atomic mcp list` displays the override. Changes to extension-contributed servers apply to the current session only.
 

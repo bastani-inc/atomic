@@ -1446,7 +1446,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 				describeTransport(entry),
 				`${entry.scope ?? "config"}: ${entry.source}`,
 				...(entry.override ? [`project override: ${entry.override}`] : []),
-				...(entry.scope !== "extension" && grantedPackages(entry.name).length > 0
+				...(entry.scope === "global" && grantedPackages(entry.name).length > 0
 					? [`Extension access: ${grantedPackages(entry.name).join(", ")}`]
 					: []),
 				`State: ${describeState(server, false)}`,
@@ -1728,7 +1728,12 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			permit(
 				current.entry.scope === "extension"
 					? { kind: "contribution", name: current.entry.name }
-					: { kind: "file", name: current.entry.name, grantedTo: grantedPackages(current.entry.name) },
+					: {
+							kind: "file",
+							name: current.entry.name,
+							scope: current.entry.scope === "global" ? "global" : "project",
+							grantedTo: grantedPackages(current.entry.name),
+						},
 			);
 			const connection = current.connection;
 			if (!connection) throw mcpToolCallError("McpServerStarting", `MCP server "${name}" is still starting.`);
@@ -1751,7 +1756,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			}
 		};
 		let stopServingToolCalls: (() => void) | undefined;
-		/** The global mcp.json's `extensionAccess`: which packages may call each file-configured server. */
+		/** The global mcp.json's `extensionAccess`: which `packages` entries may call each of its servers. */
 		let extensionAccess: Record<string, string[]> = {};
 		const grantedPackages = (server: string) =>
 			Object.entries(extensionAccess).flatMap(([pkg, servers]) => (servers.includes(server) ? [pkg] : []));

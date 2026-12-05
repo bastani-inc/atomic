@@ -47,12 +47,16 @@ export interface McpToolCaller {
 }
 /**
  * The server the session is about to call for a name: a package or extension contribution, by its exact name, or an
- * `mcp.json` entry, with its configuration.
+ * `mcp.json` entry, with the file that defined it.
  */
 export type McpToolCallTarget =
 	| { kind: "contribution"; name: string }
-	/** `grantedTo`: the package names the global `mcp.json`'s `extensionAccess` lets call this entry. */
-	| { kind: "file"; name: string; grantedTo: readonly string[] };
+	/**
+	 * `scope`: the `mcp.json` whose entry the session uses; a project entry that only turns the global one on or off, or
+	 * changes its exposure, keeps it global. `grantedTo`: the `packages` entries the global `mcp.json`'s
+	 * `extensionAccess` lets call it.
+	 */
+	| { kind: "file"; name: string; scope: "global" | "project"; grantedTo: readonly string[] };
 /** The `code` of each error `callMcpTool()` itself raises; errors from the server or the network carry none. */
 export type McpToolCallErrorCode =
 	| "McpServerNotCallable"

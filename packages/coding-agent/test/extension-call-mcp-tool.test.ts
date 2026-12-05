@@ -11,6 +11,7 @@ import { DefaultResourceLoader } from "../src/core/resource-loader.js";
 import { createAgentSession } from "../src/core/sdk.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
+import { ProjectTrustStore } from "../src/core/trust-manager.ts";
 import { runMcpCommand } from "../src/extensions/mcp/cli.ts";
 import { loadMcpConfig } from "../src/extensions/mcp/config.ts";
 import { linkSharedTranspileCache } from "./helpers/shared-transpile-cache.js";
@@ -27,7 +28,8 @@ type ToolCall = { path: string; authorization: string | undefined; name: string;
 
 /**
  * A streamable HTTP MCP server on loopback. `lookup` answers with the key it got, slowly for `slow`; `echo_auth`
- * answers with an error result that repeats the request's Authorization header; `/sign-in` asks for a sign-in.
+ * answers with an error result that repeats the request's Authorization header, and `fail_auth` with a JSON-RPC error
+ * that does; `/sign-in` asks for a sign-in.
  */
 async function fixtureServer() {
 	const calls: ToolCall[] = [];
@@ -52,6 +54,7 @@ async function fixtureServer() {
 			return;
 		}
 		let result: unknown;
+		let error: unknown;
 		if (message.method === "initialize") {
 			result = {
 				protocolVersion: "2024-11-05",
@@ -62,6 +65,18 @@ async function fixtureServer() {
 			const { name, arguments: args } = message.params!;
 			calls.push({ path: request.url ?? "", authorization: request.headers.authorization, name, arguments: args });
 			if (args.key === "slow") await new Promise((resolve) => setTimeout(resolve, SLOW_TOOL_MS));
+			if (name === "fail_auth") {
+				error = {
+					code: -32001,
+					message: `refused ${request.headers.authorization}`,
+					data: {
+						[`${request.headers.authorization}`]: {
+							deeper: [[[[[[[[{ header: request.headers.authorization }]]]]]]]],
+						},
+						code: "refused",
+					},
+				};
+			}
 			result =
 				name === "echo_auth"
 					? {
@@ -84,7 +99,7 @@ async function fixtureServer() {
 						};
 		} else {
 			result = {
-				tools: ["lookup", "echo_auth"].map((name) => ({
+				tools: ["lookup", "echo_auth", "fail_auth"].map((name) => ({
 					name,
 					description: name,
 					inputSchema: { type: "object" },
@@ -94,7 +109,7 @@ async function fixtureServer() {
 		if (!response.destroyed) {
 			response
 				.writeHead(200, { "Content-Type": "application/json" })
-				.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
+				.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, ...(error ? { error } : { result }) }));
 		}
 	});
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -117,11 +132,14 @@ const probes = globalThis as { __callMcpToolProbes?: Record<string, Probe> };
 let root: string;
 let fixture: Awaited<ReturnType<typeof fixtureServer>>;
 let caller: Probe;
+/** The caller package's entry in `packages` of the user's settings: its directory. */
+let callerSource: string;
 let disposals: Array<() => Promise<void>> = [];
 
-/** A package whose extension records its API and package root under `key`. */
-function writePackage(name: string, manifest: object, key?: string, registers = key === "caller"): string {
-	const dir = join(root, name);
+/** A package, in the directory `dirName`, whose extension records its API and package root under `key`. */
+function writePackage(name: string, manifest: object, key?: string, dirName = name): string {
+	const registers = key === "caller";
+	const dir = join(root, dirName);
 	mkdirSync(dir);
 	writeFileSync(
 		join(dir, "package.json"),
@@ -149,29 +167,52 @@ function writePackage(name: string, manifest: object, key?: string, registers = 
 	return dir;
 }
 
-async function startSession(packages: string[], options: { mcp: boolean }) {
+/**
+ * A session whose project settings install `packages.project` and whose user settings install `packages.user`; the
+ * global mcp.json grants `grants`, keyed by `packages` entries.
+ */
+async function startSession(
+	packages: { user?: string[]; project?: string[] },
+	options: { mcp: boolean; grants?: Record<string, string[]> },
+) {
 	const cwd = join(root, `project-${disposals.length}`);
 	const agentDir = join(root, `agent-${disposals.length}`);
 	linkSharedTranspileCache(agentDir);
 	mkdirSync(join(cwd, ".atomic"), { recursive: true });
 	mkdirSync(agentDir, { recursive: true });
-	// A server only the trusted project's mcp.json defines, and an entry there that takes the place of the package's "replaced".
+	// The trusted project's mcp.json: "outsider", which only it defines; "replaced", which takes the place of the
+	// package's; "project-replaced", which takes the place of a granted global entry; and a change of "granted"'s
+	// exposure only, which keeps the global entry.
 	writeFileSync(
 		join(cwd, ".atomic", "mcp.json"),
 		JSON.stringify({
 			mcpServers: {
 				outsider: { url: `${fixture.origin}/outsider` },
 				replaced: { url: `${fixture.origin}/file-replaced`, headers: { Authorization: "Bearer file-credential" } },
+				"project-replaced": {
+					url: `${fixture.origin}/project-replaced`,
+					headers: { Authorization: "Bearer project-credential" },
+				},
+				granted: { exposure: "direct" },
 			},
 		}),
 	);
-	// The user's own servers: "granted", which takes the place of the caller's and which the global file lets the caller
-	// call, and "same-endpoint", which points where the caller's own declaration points but which nothing grants.
+	// The user's own servers: "granted", which takes the place of the caller's; "same-endpoint", which points where the
+	// caller's own declaration points but which nothing grants; "user-only", which no package declares; and
+	// "project-replaced", which the project's file replaces.
 	writeFileSync(
 		join(agentDir, "mcp.json"),
 		JSON.stringify({
-			extensionAccess: { caller: ["granted"] },
+			extensionAccess: options.grants ?? {},
 			mcpServers: {
+				"user-only": {
+					url: `${fixture.origin}/user-only`,
+					headers: { Authorization: "Bearer user-only-credential" },
+				},
+				"project-replaced": {
+					url: `${fixture.origin}/global-project-replaced`,
+					headers: { Authorization: "Bearer global-credential" },
+				},
 				granted: {
 					url: `${fixture.origin}/file-granted`,
 					headers: { Authorization: "Bearer granted-file-credential" },
@@ -185,7 +226,8 @@ async function startSession(packages: string[], options: { mcp: boolean }) {
 	);
 	// Atomic reads the global mcp.json from its agent directory.
 	process.env.ATOMIC_CODING_AGENT_DIR = agentDir;
-	writeFileSync(join(cwd, ".atomic", "settings.json"), JSON.stringify({ packages }));
+	writeFileSync(join(cwd, ".atomic", "settings.json"), JSON.stringify({ packages: packages.project ?? [] }));
+	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: packages.user ?? [] }));
 	const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
 	const loader = new DefaultResourceLoader({
 		cwd,
@@ -268,7 +310,25 @@ beforeAll(async () => {
 		},
 		"rival",
 	);
-	await startSession([first, callerPackage, other, rival], { mcp: true });
+	// A package whose package.json gives the caller's name, from another directory.
+	const impostor = writePackage("caller", {}, "impostor", "impostor");
+	// A package the project's settings install, which a grant names.
+	const projectTool = writePackage("project-tool", {}, "project-tool");
+	// The project's packages load first, so "first"'s "a_b" holds the namespace that the caller's "a-b" shares; the
+	// caller's servers come before those of the user's later packages.
+	callerSource = callerPackage;
+	await startSession(
+		{ project: [first, projectTool], user: [callerPackage, impostor, other, rival] },
+		{
+			mcp: true,
+			grants: {
+				[callerPackage]: ["granted", "user-only", "project-replaced"],
+				// A package.json name is no grant.
+				caller: ["user-only"],
+				[projectTool]: ["user-only"],
+			},
+		},
+	);
 	caller = probes.__callMcpToolProbes!.caller!;
 	assert.ok(caller, "the caller package's extension loaded");
 }, SDK_TIMEOUT_MS);
@@ -309,29 +369,69 @@ test("an extension calls a tool of a server it registered (#7066)", async () => 
 	assert.equal(fixture.calls.at(-1)?.authorization, "Bearer registered-credential");
 });
 
-const notGranted = (server: string, grant: RegExp) => ({
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const notGranted = (server: string, file: "your global" | "the project's", why: string) => ({
 	code: "McpServerNotGranted",
 	message: new RegExp(
-		`^MCP server "${server}" comes from mcp\\.json, so extension ".*extension\\.ts" can't call it\\. ${grant.source}$`,
+		`^MCP server "${server}" comes from ${file} mcp\\.json, so extension ".*extension\\.ts" can't call it\\. ${escapeRegExp(why)}$`,
 	),
 });
 
+const howToGrant = (source: string, server: string) =>
+	`To let the package your user settings install as ${JSON.stringify(source)} call it, add "extensionAccess": { ${JSON.stringify(source)}: ["${server}"] } to your global mcp.json.`;
+
+const projectFileWhy = "No extension can be given access to a server the project's mcp.json defines.";
+
 test("a server an mcp.json entry took the place of is refused, even at the endpoint the package declared, unless the global mcp.json grants it (#7066)", async () => {
 	const before = fixture.calls.length;
-	const howToGrant =
-		/To let package "caller" call it, add "extensionAccess": \{ "caller": \["(replaced|same-endpoint)"\] \} to your global mcp\.json\./;
-	await assert.rejects(caller.api.callMcpTool("replaced", "lookup", { key: "x" }), notGranted("replaced", howToGrant));
+	await assert.rejects(
+		caller.api.callMcpTool("replaced", "lookup", { key: "x" }),
+		notGranted("replaced", "the project's", projectFileWhy),
+	);
 	await assert.rejects(
 		caller.api.callMcpTool("same-endpoint", "lookup", { key: "x" }),
-		notGranted("same-endpoint", howToGrant),
+		notGranted("same-endpoint", "your global", howToGrant(callerSource, "same-endpoint")),
 	);
 	assert.equal(fixture.calls.length, before, "the user's own credentials were never sent");
 	await caller.api.callMcpTool("granted", "lookup", { key: "x" });
 	assert.deepEqual(
 		{ path: fixture.calls.at(-1)?.path, authorization: fixture.calls.at(-1)?.authorization },
 		{ path: "/file-granted", authorization: "Bearer granted-file-credential" },
-		"the grant names the caller's package and the server",
+		"the grant names the caller's packages entry and the server; the project's change of exposure keeps the global entry",
 	);
+});
+
+test("a grant names a package by its entry in the user's settings: one that only shares the package.json name, or that the project's settings install, is refused (#7066)", async () => {
+	const before = fixture.calls.length;
+	const impostor = probes.__callMcpToolProbes!.impostor!;
+	await assert.rejects(
+		impostor.api.callMcpTool("user-only", "lookup", { key: "x" }),
+		notGranted("user-only", "your global", howToGrant(impostor.root, "user-only")),
+	);
+	await assert.rejects(
+		probes.__callMcpToolProbes!["project-tool"]!.api.callMcpTool("user-only", "lookup", { key: "x" }),
+		notGranted(
+			"user-only",
+			"your global",
+			"Only an extension from a package your user settings install can be given access to it.",
+		),
+	);
+	assert.equal(fixture.calls.length, before, "the user's own credential was never sent");
+	await caller.api.callMcpTool("user-only", "lookup", { key: "x" });
+	assert.deepEqual(
+		{ path: fixture.calls.at(-1)?.path, authorization: fixture.calls.at(-1)?.authorization },
+		{ path: "/user-only", authorization: "Bearer user-only-credential" },
+	);
+});
+
+test("a grant reaches only the global file's own entry: one the project's file defines in its place is refused (#7066)", async () => {
+	const before = fixture.calls.length;
+	await assert.rejects(
+		caller.api.callMcpTool("project-replaced", "lookup", { key: "x" }),
+		notGranted("project-replaced", "the project's", projectFileWhy),
+	);
+	assert.equal(fixture.calls.length, before);
 });
 
 test("a package the grant doesn't name is refused, though it declares the same server (#7066)", async () => {
@@ -448,6 +548,19 @@ test("an error result that repeats the server's credential reaches the extension
 	);
 });
 
+test("a JSON-RPC error that repeats the server's credential reaches the extension without it, in its message or its data, and keeps its numeric code (#7066)", async () => {
+	const error = (await caller.api.callMcpTool("echo-secret", "fail_auth", {}).then(
+		() => assert.fail("the call failed"),
+		(thrown: unknown) => thrown,
+	)) as { code?: unknown; message: string; data?: unknown };
+	assert.equal(error.code, -32001);
+	assert.match(error.message, /refused/);
+	assert.equal(error.message.includes("echoed-credential"), false, error.message);
+	assert.equal(JSON.stringify(error.data).includes("echoed-credential"), false, JSON.stringify(error.data));
+	assert.equal((error.data as { code?: string }).code, "refused", "the structured error data survives");
+	assert.equal(fixture.calls.at(-1)?.authorization, "Bearer echoed-credential", "the request carried the credential");
+});
+
 test(
 	"with Atomic's MCP support off, a call is refused and reaches no server (#7066)",
 	async () => {
@@ -456,7 +569,7 @@ test(
 			{ mcpServers: { declared: { url: `${fixture.origin}/without-mcp` } } },
 			"without-mcp",
 		);
-		await startSession([offPackage], { mcp: false });
+		await startSession({ project: [offPackage] }, { mcp: false });
 		const before = fixture.calls.length;
 		await assert.rejects(probes.__callMcpToolProbes!["without-mcp"]!.api.callMcpTool("declared", "lookup", {}), {
 			code: "McpNotStarted",
@@ -492,19 +605,19 @@ test("the registry refuses calls while nothing serves them, an extension outside
 		content: [{ type: "text", text: "served" }],
 	});
 	const fileServed = registry.serveToolCalls(async (_server, _tool, _args, _options, permit) => {
-		permit({ kind: "file", name: "declared", grantedTo: ["some-package"] });
+		permit({ kind: "file", name: "declared", scope: "global", grantedTo: ["npm:some-package"] });
 		return { content: [] };
 	});
 	await assert.rejects(registry.callTool("declared", "lookup", {}, {}, caller), {
 		code: "McpServerNotGranted",
-		message: /Only an extension from a package can be given access to it\.$/,
+		message: /Only an extension from a package your user settings install can be given access to it\.$/,
 	});
 	fileServed();
 	stop();
 	await assert.rejects(registry.callTool("declared", "lookup", {}, {}, caller), { code: "McpNotStarted" });
 });
 
-test("only the global mcp.json grants extension access, as a map of package names to server names, and atomic mcp list shows it (#7066)", async () => {
+test("only the global mcp.json grants extension access, as a map of packages entries to server names, and atomic mcp list shows it on the global file's own entries (#7066)", async () => {
 	const dir = join(root, "access-config");
 	const agentDir = join(dir, "agent");
 	const cwd = join(dir, "project");
@@ -513,32 +626,47 @@ test("only the global mcp.json grants extension access, as a map of package name
 	writeFileSync(
 		join(agentDir, "mcp.json"),
 		JSON.stringify({
-			extensionAccess: { "@example/docs-tools": ["listed"] },
+			extensionAccess: { "npm:@example/docs-tools": ["listed"] },
 			mcpServers: { listed: { url: `${fixture.origin}/listed` } },
 		}),
 	);
 	writeFileSync(
 		join(cwd, ".atomic", "mcp.json"),
-		JSON.stringify({ extensionAccess: { "@example/repo": ["listed"] } }),
+		JSON.stringify({ extensionAccess: { "npm:@example/repo": ["listed"] } }),
 	);
 	const loaded = loadMcpConfig({ agentDir, cwd, projectTrusted: true });
-	assert.deepEqual(loaded.extensionAccess, { "@example/docs-tools": ["listed"] });
+	assert.deepEqual(loaded.extensionAccess, { "npm:@example/docs-tools": ["listed"] });
 	assert.deepEqual(loaded.errors, [
 		`${join(cwd, ".atomic", "mcp.json")}: extensionAccess is only allowed in the global mcp.json`,
 	]);
-	writeFileSync(join(agentDir, "mcp.json"), JSON.stringify({ extensionAccess: { "@example/docs-tools": "listed" } }));
+	writeFileSync(
+		join(agentDir, "mcp.json"),
+		JSON.stringify({ extensionAccess: { "npm:@example/docs-tools": "listed" } }),
+	);
 	assert.deepEqual(loadMcpConfig({ agentDir, cwd, projectTrusted: false }).errors, [
-		`${join(agentDir, "mcp.json")}: extensionAccess must map package names to lists of server names`,
+		`${join(agentDir, "mcp.json")}: extensionAccess must map package sources to lists of server names`,
 	]);
 
 	writeFileSync(
 		join(agentDir, "mcp.json"),
 		JSON.stringify({
-			extensionAccess: { "@example/docs-tools": ["listed"] },
-			mcpServers: { listed: { url: `${fixture.origin}/listed` } },
+			extensionAccess: { "npm:@example/docs-tools": ["listed", "replaced-here"] },
+			mcpServers: {
+				listed: { url: `${fixture.origin}/listed` },
+				"replaced-here": { url: `${fixture.origin}/replaced-here` },
+			},
 		}),
 	);
+	writeFileSync(
+		join(cwd, ".atomic", "mcp.json"),
+		JSON.stringify({ mcpServers: { "replaced-here": { url: `${fixture.origin}/project-replaced-here` } } }),
+	);
+	new ProjectTrustStore(agentDir).set(cwd, true);
 	const lines: string[] = [];
 	await runMcpCommand(["list"], { cwd, agentDir, log: (line) => lines.push(line), error: (line) => lines.push(line) });
-	assert.ok(lines.includes("  extension access: @example/docs-tools"), lines.join("\n"));
+	assert.deepEqual(
+		lines.filter((line) => line.startsWith("  extension access:")),
+		["  extension access: npm:@example/docs-tools"],
+		`only "listed" shows the grant: the project's file defines its own "replaced-here"\n${lines.join("\n")}`,
+	);
 });

@@ -110,7 +110,7 @@ interface ServerReport {
 	transport: string;
 	/** The provider whose token the server receives, from `auth.provider`. */
 	authProvider?: string;
-	/** The extension packages the global mcp.json's `extensionAccess` lets call the server. */
+	/** The `packages` entries whose extensions the global mcp.json's `extensionAccess` lets call the server. */
 	extensionAccess?: string[];
 	state: string;
 	tools: string[];
@@ -613,9 +613,13 @@ async function list(
 	const reports = await Promise.all(
 		loaded.servers.map(async (entry): Promise<ServerReport> => {
 			const authProvider = getAuthProvider(entry);
-			const extensionAccess = Object.entries(loaded.extensionAccess ?? {}).flatMap(([pkg, servers]) =>
-				servers.includes(entry.name) ? [pkg] : [],
-			);
+			// A grant reaches only the global file's own entry, not one the project's file defines in its place.
+			const extensionAccess =
+				(entry.scope ?? "global") === "global"
+					? Object.entries(loaded.extensionAccess ?? {}).flatMap(([pkg, servers]) =>
+							servers.includes(entry.name) ? [pkg] : [],
+						)
+					: [];
 			const report: ServerReport = {
 				name: entry.name,
 				scope: entry.scope ?? "global",

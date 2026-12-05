@@ -7,6 +7,7 @@ import {
 	type McpToolCallTarget,
 	mcpToolCallError,
 } from "../mcp-servers.ts";
+import type { SourceScope } from "../source-info.ts";
 import type { PackageMcpServerSource } from "./loader-resources.ts";
 
 /**
@@ -53,7 +54,7 @@ export class McpServerRegistry {
 				),
 			);
 		const permit = (target: McpToolCallTarget) => {
-			const refused = this.refusal(server, caller, target, this.packageNameOf(caller.path));
+			const refused = this.refusal(server, caller, target, this.packageInstallOf(caller.path));
 			if (refused) throw refused;
 		};
 		return this.toolCalls(server, tool, args, options, permit);
@@ -62,25 +63,30 @@ export class McpServerRegistry {
 	/**
 	 * Why `caller` may not call `server` when the session's server of that name is `target`, or undefined when it may:
 	 * - a contribution: only the one named exactly `server`, which the caller registered or its package declares;
-	 * - an `mcp.json` entry: it holds the user's own configuration and credentials, so only a package the global
-	 *   `mcp.json`'s `extensionAccess` names for that entry may call it, whatever the package itself declares.
+	 * - an `mcp.json` entry: it holds the user's own configuration and credentials, so only an entry of the global
+	 *   `mcp.json` may be called, and only by a package the user's own settings install, from the very `packages` entry
+	 *   that file's `extensionAccess` names for that server. A package's `package.json` name is never enough: any
+	 *   package can claim one.
 	 * Ownership rests on what the loader recorded, never on objects an extension can change.
 	 */
 	refusal(
 		server: string,
 		caller: McpToolCaller,
 		target: McpToolCallTarget,
-		pkg: string | undefined,
+		install: { source: string; scope: SourceScope } | undefined,
 	): Error | undefined {
 		if (target.kind === "file") {
-			if (pkg !== undefined && target.grantedTo.includes(pkg)) return undefined;
+			if (target.scope === "global" && install?.scope === "user" && target.grantedTo.includes(install.source))
+				return undefined;
 			const grant =
-				pkg === undefined
-					? "Only an extension from a package can be given access to it."
-					: `To let package "${pkg}" call it, add "extensionAccess": { "${pkg}": ["${target.name}"] } to your global mcp.json.`;
+				target.scope !== "global"
+					? "No extension can be given access to a server the project's mcp.json defines."
+					: install?.scope !== "user"
+						? "Only an extension from a package your user settings install can be given access to it."
+						: `To let the package your user settings install as ${JSON.stringify(install.source)} call it, add "extensionAccess": { ${JSON.stringify(install.source)}: [${JSON.stringify(target.name)}] } to your global mcp.json.`;
 			return mcpToolCallError(
 				"McpServerNotGranted",
-				`MCP server "${server}" comes from mcp.json, so extension "${caller.path}" can't call it. ${grant}`,
+				`MCP server "${server}" comes from ${target.scope === "global" ? "your global" : "the project's"} mcp.json, so extension "${caller.path}" can't call it. ${grant}`,
 			);
 		}
 		const contribution = this.list().find((candidate) => candidate.name === server);
@@ -95,11 +101,11 @@ export class McpServerRegistry {
 		return callerPackage !== undefined && contribution.sourceInfo.packageRoot === callerPackage;
 	}
 
-	/** The `name` in the `package.json` of the package an extension came from. */
-	private packageNameOf(extensionPath: string): string | undefined {
+	/** The settings `packages` entry that installed the package an extension came from, and the settings' scope. */
+	private packageInstallOf(extensionPath: string): { source: string; scope: SourceScope } | undefined {
 		for (const source of this.packageSources) {
-			const name = source.packageNameOf?.(extensionPath);
-			if (name !== undefined) return name;
+			const install = source.packageInstallOf?.(extensionPath);
+			if (install !== undefined) return install;
 		}
 		return undefined;
 	}
