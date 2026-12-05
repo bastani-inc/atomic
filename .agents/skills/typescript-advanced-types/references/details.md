@@ -44,9 +44,12 @@ emitter.emit("user:created", { id: "1", name: "John" });
 ### Pattern 2: Typed API requests
 
 Type-check this example without running it. `request` declares a type signature,
-not a request implementation:
+not a request implementation. Use one known path and method per call. If a path
+is a union, narrow it before selecting the method and options:
 
 ```typescript
+export {};
+
 interface User {
   id: string;
   name: string;
@@ -100,8 +103,10 @@ network responses.
 
 ### Pattern 3: A builder that requires fields
 
-Track the fields set so far in the builder's second type parameter. To see the
-compile-time check, use this example in a TypeScript file:
+For a plain object shape, track the fields set so far in the builder's second
+type parameter. Give each `set` call one known key. If the key is a union,
+narrow it first: a call can set only one key. To see the compile-time check,
+use this example in a TypeScript file:
 
 ```typescript
 type RequiredKeys<T> = {

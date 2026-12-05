@@ -2,6 +2,7 @@
 description: Master TypeScript's advanced type system including generics, conditional types, mapped types, template literals, and utility types for building type-safe applications. Use when implementing complex type logic, creating reusable type utilities, or ensuring compile-time type safety in TypeScript projects.
 metadata:
     github-path: plugins/javascript-typescript/skills/typescript-advanced-types
+    github-pinned: be57c0b2e3c05c528ca6132b87410b385718775f
     github-ref: refs/heads/main
     github-repo: https://github.com/wshobson/agents
     github-tree-sha: 7e9663cb1d15ca0aff369d35a31348b7e8cf5e95

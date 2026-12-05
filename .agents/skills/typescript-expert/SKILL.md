@@ -172,7 +172,7 @@ type NestedArray<T, D extends Depth = 5> =
 **Module Resolution Mysteries**
 - "Cannot find module" despite file existing:
   1. Check `moduleResolution` matches your bundler
-  2. Verify `baseUrl` and `paths` alignment
+  2. Check whether the `paths` entries resolve relative to the TypeScript configuration file.
   3. If the package is in a workspace, check the package manager's workspace configuration. For Atomic, check the dependency declaration and the versions in `package-lock.json`.
 
 **Path mapping at runtime**

@@ -372,7 +372,6 @@ declare global {
     "incremental": true,
     
     // Paths
-    "baseUrl": ".",
     "paths": {
       "@/*": ["./src/*"]
     }
