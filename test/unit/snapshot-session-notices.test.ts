@@ -208,7 +208,10 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 		const notice = events[0]?.type === "snapshot_restored" ? (events[0].notice ?? "") : "";
 		assert.match(notice, /^Snapshots are on, but this folder is not a snapshot worktree, so nothing here is saved\./);
 		assert.match(notice, /atomic snapshots base create --repo <url>/);
-		assert.match(notice, /atomic snapshots init --base <baseId>/);
+		assert.match(
+			notice,
+			/`atomic snapshots init --base <baseId> --worktree <empty-folder>` and open Atomic in that folder\.$/,
+		);
 	});
 
 	test("snapshots off: the session opens without a notice and nothing is written", async () => {

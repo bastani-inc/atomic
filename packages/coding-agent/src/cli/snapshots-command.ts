@@ -512,7 +512,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			}
 			if (shown.active && !isWorktree) {
 				out(
-					`This folder: not a snapshot worktree, so nothing here is saved. To make one, prepare a base with \`${APP_NAME} snapshots base create --repo <url>\`, then run \`${APP_NAME} snapshots init --base <baseId>\` in an empty folder.`,
+					`This folder: not a snapshot worktree, so nothing here is saved. To make one, prepare a base with \`${APP_NAME} snapshots base create --repo <url>\`, then run \`${APP_NAME} snapshots init --base <baseId> --worktree <empty-folder>\` and \`cd\` into that folder.`,
 				);
 			}
 			if (shown.credential !== undefined) {
@@ -1043,6 +1043,12 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 		if (asJson) {
 			out(JSON.stringify(report, null, 2));
 			return report.saved ? 0 : 1;
+		}
+		if (report.saved && report.unchanged) {
+			out(
+				`Nothing changed since generation ${report.generation} on chain ${report.chain}; nothing uploaded. Restore elsewhere with: ${APP_NAME} snapshots restore --chain ${report.chain}`,
+			);
+			return 0;
 		}
 		if (report.saved) {
 			const engineNote = report.fallbackReason

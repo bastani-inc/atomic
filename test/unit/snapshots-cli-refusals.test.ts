@@ -357,6 +357,34 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		},
 	);
 
+	it("a save with nothing changed says so instead of reporting a new snapshot", async () => {
+		restore.saveOutcomes = [
+			{
+				saved: true,
+				partial: false,
+				snapshotId: "snap-1",
+				chain: "wt-a1",
+				generation: 1,
+				baseId: "b1",
+				engine: "content",
+				compression: "zstd",
+				diffDataBytes: 0,
+				uploadedBytes: 0,
+				totalBytes: 4096,
+				unchanged: true,
+				omitted: [],
+				notPreserved: [],
+				ms: 1,
+			},
+		];
+		const result = await run(["save"]);
+		assert.equal(result.code, 0, result.stderr);
+		assert.equal(
+			result.stdout,
+			"Nothing changed since generation 1 on chain wt-a1; nothing uploaded. Restore elsewhere with: atomic snapshots restore --chain wt-a1",
+		);
+	});
+
 	it("collect refusals say nothing was deleted and give the exact command that confirms nothing is saving", async () => {
 		const env = { ATOMIC_SNAPSHOTS_STORAGE: pathToFileURL(join(tempDir, "store")).href };
 		const short = await runSnapshotsCommand(["collect", "--grace", "10"], {
