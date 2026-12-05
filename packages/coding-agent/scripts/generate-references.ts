@@ -134,19 +134,86 @@ function documentedObject(schema: ReferenceSchema): { suffix: string; schema: Re
 
 const escapeTableText = (text: string) => text.replaceAll("|", "\\|").replaceAll("<", "&lt;");
 
+function formatExtractedDefault(raw: string): string {
+	const value = raw.trim();
+	if (value === "true" || value === "false") return `\`${value}\``;
+	if (value === "auto") return '`"auto"`';
+	if (value.startsWith("false, ")) return `\`false\` (${value.slice("false, ".length)})`;
+	return value.length > 0 ? `${value[0].toUpperCase()}${value.slice(1)}` : "None";
+}
+
+function extractDocumentedDefault(description: string): { defaultText: string; description: string } | undefined {
+	const explicit = /(?:^|\s)Default:\s*(.+?)\.(?=\s|$)/.exec(description);
+	if (explicit) {
+		const cleaned = description
+			.replace(explicit[0], " ")
+			.replace(/\s{2,}/g, " ")
+			.trim();
+		return { defaultText: formatExtractedDefault(explicit[1]), description: cleaned };
+	}
+	const defaultsTo = /(?:^|\s)Defaults to (.+?)\.(?=\s|$)/.exec(description);
+	if (defaultsTo) {
+		const cleaned = description
+			.replace(defaultsTo[0], " ")
+			.replace(/\s{2,}/g, " ")
+			.trim();
+		return { defaultText: formatExtractedDefault(defaultsTo[1]), description: cleaned };
+	}
+	const apiSpecific = /(?:^|\s)Defaults are API-specific;\s*([a-z])/.exec(description);
+	if (apiSpecific) {
+		const cleaned = description
+			.replace(apiSpecific[0], ` ${apiSpecific[1].toUpperCase()}`)
+			.replace(/\s{2,}/g, " ")
+			.trim();
+		return { defaultText: "API-specific", description: cleaned };
+	}
+	const autoDetectedWhenOmitted =
+		/(?:^|\s)When omitted, Atomic auto-detects the format from the provider URL\./.exec(description);
+	if (autoDetectedWhenOmitted) {
+		const cleaned = description
+			.replace(autoDetectedWhenOmitted[0], " ")
+			.replace(/\s{2,}/g, " ")
+			.trim();
+		return { defaultText: "Auto-detected from URL", description: cleaned };
+	}
+	const autoDetectedStandalone = /(?:^|\s)Auto-detected from (.+?)\.(?=\s|$)/.exec(description);
+	if (autoDetectedStandalone) {
+		const cleaned = description
+			.replace(autoDetectedStandalone[0], " ")
+			.replace(/\s{2,}/g, " ")
+			.trim();
+		return { defaultText: `Auto-detected from ${autoDetectedStandalone[1]}`, description: cleaned };
+	}
+	return undefined;
+}
+
 function referenceRows(schema: ReferenceSchema, section: ReferenceSection, prefix = ""): string[] {
 	const rows: string[] = [];
+	const extractInlineDefault = section.heading !== "Model overrides";
 	for (const [name, field] of Object.entries(schema.properties ?? {})) {
 		const path = `${prefix}${name}`;
 		const link = prefix === "" ? section.links?.[name] : undefined;
 		const type = escapeTableText(referenceType(field));
 		const typeText = /^[a-z]+$/.test(type) ? type : `\`${type}\``;
-		const defaultText =
+		let defaultText =
 			field.default === undefined ? "None" : `\`${escapeTableText(JSON.stringify(field.default))}\``;
-		const description = [schema.required?.includes(name) ? "Required." : undefined, field.description]
+		let description = [schema.required?.includes(name) ? "Required." : undefined, field.description]
 			.filter((text) => text !== undefined)
 			.join(" ")
 			.replace(/\bpi\b/gi, "Atomic");
+		if (field.default === undefined && extractInlineDefault) {
+			const extracted = extractDocumentedDefault(description);
+			if (extracted) {
+				defaultText = escapeTableText(extracted.defaultText);
+				description = extracted.description;
+			} else {
+				const parenDefault = /\s*\(default ([^)]+)\)/.exec(description);
+				if (parenDefault) {
+					defaultText = `\`${escapeTableText(parenDefault[1])}\` (compactor models)`;
+					description = description.replace(parenDefault[0], "");
+				}
+			}
+		}
 		rows.push(
 			`| \`${path}\` | ${link ? `[${typeText}](${link})` : typeText} | ${defaultText} | ${escapeTableText(description)} |`,
 		);

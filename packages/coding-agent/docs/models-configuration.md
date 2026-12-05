@@ -37,7 +37,7 @@ Each `models` entry adds a model to the provider, replacing any existing model w
 | `type` | `"chat" \| "compactor"` | `"chat"` | Model kind: "chat" (default) or "compactor" for a dedicated remote compaction endpoint. |
 | `api` | string | None | Overrides the provider api. |
 | `baseUrl` | string | None | Overrides the provider baseUrl. |
-| `endpointPath` | string | None | Endpoint path appended to baseUrl for compactor requests (default "/compact"). Set to "" to POST directly to baseUrl. Applies only to compactor models. |
+| `endpointPath` | string | `"/compact"` (compactor models) | Endpoint path appended to baseUrl for compactor requests. Set to "" to POST directly to baseUrl. Applies only to compactor models. |
 | `reasoning` | boolean | `false` | Whether the model supports thinking. Applies only to chat models. |
 | `thinkingLevelMap` | object | None | Provider value sent for each thinking level. null marks a level unsupported. Levels the model doesn't map use the provider's default value through high; xhigh and max are unsupported. |
 | `input` | `("text" \| "image" \| "pdf")[]` | `["text"]` | Accepted input modalities (text, image, or PDF). |
@@ -56,7 +56,7 @@ Each `models` entry adds a model to the provider, replacing any existing model w
 | `promptCache` | object | None | Best-effort prompt cache lifetime in seconds for the short and long retention tiers. Atomic warms only tiers with a known lifetime. |
 | `contextWindow` | number | `128000` | Context window in tokens. Applies only to chat models. |
 | `maxTokens` | number | `16384` | Maximum output tokens. Defaults to 16384 for chat models. On compactor models it has no default: when set, compacted output longer than this many estimated tokens clears the context instead; when omitted, output has no size limit. |
-| `timeoutMs` | number | None | Wall-clock timeout in milliseconds for one compactor request (default 120000). Applies only to compactor models. |
+| `timeoutMs` | number | `120000` (compactor models) | Wall-clock timeout in milliseconds for one compactor request. Applies only to compactor models. |
 | `samplingParams` | object | None | Fields merged into every request body. Applies only to OpenAI-compatible APIs. |
 | `samplingParamsByThinkingLevel` | object | None | samplingParams per thinking level, merged over samplingParams. |
 | `compactionParams` | object | None | API-specific request-body parameters merged into { messages, query, model } for compactor requests. Omit to let the remote API use its own defaults. Applies only to compactor models. |
@@ -123,21 +123,21 @@ The following table lists the `compat` fields for `openai-completions`:
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `supportsStore` | boolean | None | Whether the provider supports the store field. Default: auto-detected from URL. |
-| `supportsDeveloperRole` | boolean | None | Whether the provider supports the developer role instead of system. Default: auto-detected from URL. |
-| `supportsReasoningEffort` | boolean | None | Whether the provider supports reasoning_effort. Default: auto-detected from URL. |
+| `supportsStore` | boolean | Auto-detected from URL | Whether the provider supports the store field. |
+| `supportsDeveloperRole` | boolean | Auto-detected from URL | Whether the provider supports the developer role instead of system. |
+| `supportsReasoningEffort` | boolean | Auto-detected from URL | Whether the provider supports reasoning_effort. |
 | `supportsTemperature` | boolean | `true` | Whether the model accepts the temperature request field. When false, the provider omits temperature and also strips temperature, top_p, and top_k from samplingParams. |
 | `supportsForcedToolChoice` | boolean | `true` | Whether the model accepts forced tool use (tool_choice "required" or a specific function). When false, the provider rejects a forced choice with an error instead of sending a request the model can't honor. "auto" and "none" are never altered. |
 | `supportsUsageInStreaming` | boolean | `true` | Whether the provider supports stream_options.include_usage for token usage in streaming responses. |
 | `supportsFinishReason` | boolean | `true` | Whether streamed responses include finish_reason. When false, Atomic infers stop or toolUse when the stream ends. |
-| `maxTokensField` | `"max_completion_tokens" \| "max_tokens"` | None | Which field to use for max tokens. Default: auto-detected from URL. |
-| `requiresToolResultName` | boolean | None | Whether tool results require the name field. Default: auto-detected from URL. |
-| `requiresAssistantAfterToolResult` | boolean | None | Whether a user message after tool results requires an assistant message in between. Default: auto-detected from URL. |
-| `requiresNonNullAssistantContent` | boolean | None | Whether replayed assistant messages with no text (for example, tool-call-only messages) must send "" instead of null content. Default: false. |
-| `requiresToolsWithToolHistory` | boolean | None | Whether requests without tools must send "tools": [] when the conversation contains tool calls or tool results. Needed by some proxies in front of Anthropic, such as older LiteLLM versions. Default: false, the field is omitted. |
-| `requiresThinkingAsText` | boolean | None | Whether thinking blocks must be converted to text blocks with &lt;thinking> delimiters. Default: auto-detected from URL. |
-| `requiresReasoningContentOnAssistantMessages` | boolean | None | Whether all replayed assistant messages must include an empty reasoning_content field when reasoning is enabled. Default: auto-detected from URL. |
-| `thinkingFormat` | `"openai" \| "openrouter" \| "deepseek" \| "together" \| "baseten" \| "zai" \| "qwen" \| "chat-template" \| "qwen-chat-template" \| "string-thinking" \| "ant-ling"` | None | Format for reasoning or thinking parameters. When omitted, Atomic auto-detects the format from the provider URL. "openai" uses reasoning_effort, "openrouter" uses reasoning.effort, "deepseek" uses thinking.type plus reasoning_effort when supported, "together" uses reasoning.enabled plus reasoning_effort when supported, "baseten" uses configurable chat_template_args plus reasoning_effort when supported, "zai" uses thinking.type, "qwen" uses top-level enable_thinking, "qwen-chat-template" uses chat_template_kwargs.enable_thinking and preserve_thinking, "chat-template" uses configurable chat_template_kwargs, "string-thinking" uses top-level thinking, and "ant-ling" uses reasoning.effort only when the mapped effort is non-null. |
+| `maxTokensField` | `"max_completion_tokens" \| "max_tokens"` | Auto-detected from URL | Which field to use for max tokens. |
+| `requiresToolResultName` | boolean | Auto-detected from URL | Whether tool results require the name field. |
+| `requiresAssistantAfterToolResult` | boolean | Auto-detected from URL | Whether a user message after tool results requires an assistant message in between. |
+| `requiresNonNullAssistantContent` | boolean | `false` | Whether replayed assistant messages with no text (for example, tool-call-only messages) must send "" instead of null content. |
+| `requiresToolsWithToolHistory` | boolean | `false` (the field is omitted) | Whether requests without tools must send "tools": [] when the conversation contains tool calls or tool results. Needed by some proxies in front of Anthropic, such as older LiteLLM versions. |
+| `requiresThinkingAsText` | boolean | Auto-detected from URL | Whether thinking blocks must be converted to text blocks with &lt;thinking> delimiters. |
+| `requiresReasoningContentOnAssistantMessages` | boolean | Auto-detected from URL | Whether all replayed assistant messages must include an empty reasoning_content field when reasoning is enabled. |
+| `thinkingFormat` | `"openai" \| "openrouter" \| "deepseek" \| "together" \| "baseten" \| "zai" \| "qwen" \| "chat-template" \| "qwen-chat-template" \| "string-thinking" \| "ant-ling"` | Auto-detected from URL | Format for reasoning or thinking parameters. "openai" uses reasoning_effort, "openrouter" uses reasoning.effort, "deepseek" uses thinking.type plus reasoning_effort when supported, "together" uses reasoning.enabled plus reasoning_effort when supported, "baseten" uses configurable chat_template_args plus reasoning_effort when supported, "zai" uses thinking.type, "qwen" uses top-level enable_thinking, "qwen-chat-template" uses chat_template_kwargs.enable_thinking and preserve_thinking, "chat-template" uses configurable chat_template_kwargs, "string-thinking" uses top-level thinking, and "ant-ling" uses reasoning.effort only when the mapped effort is non-null. |
 | `chatTemplateKwargs` | object | None | Kwargs sent as chat_template_kwargs when thinkingFormat is "chat-template". Use $var with "thinking.enabled", "thinking.effort", or "thinking.budget" for Atomic-controlled values. |
 | `chatTemplateArgs` | object | None | Arguments sent as chat_template_args when thinkingFormat is "baseten". Use $var with "thinking.enabled", "thinking.effort", or "thinking.budget" for Atomic-controlled values. |
 | `openRouterRouting` | object | None | OpenRouter provider routing preferences. Controls which upstream providers OpenRouter routes requests to. Sent as the provider field in the OpenRouter API request body. See [OpenRouter provider routing](https://openrouter.ai/docs/guides/routing/provider-selection). |
@@ -150,11 +150,11 @@ The following table lists the `compat` fields for `openai-completions`:
 | `supportsMidConvoToolAdditions` | boolean | `false` | Whether system messages can introduce additional tools mid-conversation. Requires supportsMidConvoSystemMessages. The generated catalog enables this for capable models. |
 | `supportsStrictMode` | boolean | `false` | Whether the provider supports the strict field in tool definitions. Generated capable models enable it explicitly. |
 | `cacheControlFormat` | `"anthropic"` | None | Cache control convention for prompt caching. Anthropic applies cache_control markers to the system prompt, last tool definition, and last user, assistant, or tool-result text content. |
-| `sendSessionAffinityHeaders` | boolean | None | Whether to send session-affinity data from options.sessionId. Default: true for OpenRouter endpoints, false otherwise. |
-| `sessionAffinityFormat` | `"openai" \| "openai-nosession" \| "openrouter"` | None | Session-affinity header format. openai sends session_id and x-session-affinity; openai-nosession sends x-session-affinity; openrouter sends x-session-id. Compatible endpoints using either OpenAI format also receive the legacy x-client-request-id affinity header. api.openai.com uses that header for request tracing instead. Doesn't affect prompt_cache_key. Default: auto-detected. |
-| `sendIdempotencyKey` | boolean | None | Send an Idempotency-Key across retries of the same request. Enable only if the endpoint documents support. Default: false. |
-| `promptCacheKeyMode` | `"auto" \| "enabled" \| "disabled"` | None | Controls the prompt_cache_key request field. auto sends it to api.openai.com, or with long cache retention when supportsLongCacheRetention is true; enabled sends it whenever caching is active, for compatible proxies; disabled never sends it. Default: auto. |
-| `supportsLongCacheRetention` | boolean | None | Whether the provider supports long prompt cache retention (prompt_cache_retention: "24h" or Anthropic-style cache_control.ttl: "1h", depending on format). Default: auto-detected from provider and URL. |
+| `sendSessionAffinityHeaders` | boolean | True for OpenRouter endpoints, false otherwise | Whether to send session-affinity data from options.sessionId. |
+| `sessionAffinityFormat` | `"openai" \| "openai-nosession" \| "openrouter"` | Auto-detected | Session-affinity header format. openai sends session_id and x-session-affinity; openai-nosession sends x-session-affinity; openrouter sends x-session-id. Compatible endpoints using either OpenAI format also receive the legacy x-client-request-id affinity header. api.openai.com uses that header for request tracing instead. Doesn't affect prompt_cache_key. |
+| `sendIdempotencyKey` | boolean | `false` | Send an Idempotency-Key across retries of the same request. Enable only if the endpoint documents support. |
+| `promptCacheKeyMode` | `"auto" \| "enabled" \| "disabled"` | `"auto"` | Controls the prompt_cache_key request field. auto sends it to api.openai.com, or with long cache retention when supportsLongCacheRetention is true; enabled sends it whenever caching is active, for compatible proxies; disabled never sends it. |
+| `supportsLongCacheRetention` | boolean | Auto-detected from provider and URL | Whether the provider supports long prompt cache retention (prompt_cache_retention: "24h" or Anthropic-style cache_control.ttl: "1h", depending on format). |
 | `vllmPriority` | number | None | vLLM scheduler priority sent as the top-level priority request field. Lower values are handled earlier and the server default is 0. Only meaningful with --scheduling-policy priority. Off by default and not set on the generated catalog. |
 
 ### `openai-responses`
@@ -165,11 +165,11 @@ Also applies to `azure-openai-responses` and `openai-codex-responses`. The follo
 |---|---|---|---|
 | `supportsDeveloperRole` | boolean | `true` | Whether the provider supports the developer role instead of system. |
 | `supportsMidConvoSystemMessages` | boolean | `false` | Whether the exact model accepts developer or system messages after the conversation has started. When false, later system messages are folded into the leading system message. The generated catalog enables this for verified models. |
-| `sessionAffinityFormat` | `"openai" \| "openai-nosession" \| "openrouter"` | None | Session-affinity header format. openai sends session-id; openrouter sends x-session-id. Compatible endpoints explicitly configured with openai or openai-nosession also receive the legacy x-client-request-id affinity header. api.openai.com uses that header for request tracing instead. Doesn't affect prompt_cache_key. Default: auto-detected. |
-| `sendIdempotencyKey` | boolean | None | Send an Idempotency-Key across retries of the same openai-responses request. Enable only if the endpoint documents support. Doesn't apply to Codex or Azure Responses. Default: false. |
-| `promptCacheKeyMode` | `"auto" \| "enabled" \| "disabled"` | None | Controls the prompt_cache_key request field. auto and enabled send it whenever caching is active; disabled never sends it, for compatible proxies that reject it. Default: auto. |
+| `sessionAffinityFormat` | `"openai" \| "openai-nosession" \| "openrouter"` | Auto-detected | Session-affinity header format. openai sends session-id; openrouter sends x-session-id. Compatible endpoints explicitly configured with openai or openai-nosession also receive the legacy x-client-request-id affinity header. api.openai.com uses that header for request tracing instead. Doesn't affect prompt_cache_key. |
+| `sendIdempotencyKey` | boolean | `false` | Send an Idempotency-Key across retries of the same openai-responses request. Enable only if the endpoint documents support. Doesn't apply to Codex or Azure Responses. |
+| `promptCacheKeyMode` | `"auto" \| "enabled" \| "disabled"` | `"auto"` | Controls the prompt_cache_key request field. auto and enabled send it whenever caching is active; disabled never sends it, for compatible proxies that reject it. |
 | `supportsLongCacheRetention` | boolean | `true` | Whether the provider supports long prompt cache retention. This uses prompt_cache_options.ttl: "30m" on GPT-5.6+ and prompt_cache_retention: "24h" on earlier models. |
-| `supportsStrictMode` | boolean | None | Whether the provider supports strict JSON-schema function tools. Defaults are API-specific; generated OpenAI models enable it explicitly. |
+| `supportsStrictMode` | boolean | API-specific | Whether the provider supports strict JSON-schema function tools. Generated OpenAI models enable it explicitly. |
 | `supportsOpenAIGrammarTools` | boolean | `false` | Whether to emit OpenAI custom tools with Lark or regex grammar formats. When false, grammar-constrained tools fall back to normal function tools. The generated catalog enables this for capable models. |
 | `supportsAdditionalTools` | boolean | `false` | Whether the model supports message-anchored additional_tools input items. |
 | `supportsToolSearch` | boolean | `false` | Whether the model supports client-executed tool search for transcript-anchored additions. |
@@ -186,7 +186,7 @@ The following table lists the `compat` fields for `anthropic-messages`:
 | `thinkingDisplay` | `"updates" \| "summarized" \| "omitted"` | None | Default Anthropic thinking display for this model. Use summarized to prefer reasoning summaries over separately visible progress updates. |
 | `supportsEagerToolInputStreaming` | boolean | `true` | Whether the provider accepts per-tool eager_input_streaming. When false, the Anthropic provider omits tools[].eager_input_streaming and sends the legacy fine-grained-tool-streaming-2025-05-14 beta header for tool-enabled requests. |
 | `supportsLongCacheRetention` | boolean | `true` | Whether the provider supports Anthropic long cache retention through cache_control.ttl. |
-| `sendSessionAffinityHeaders` | boolean | None | Whether to send x-session-affinity from options.sessionId when caching is enabled. Required for providers like Fireworks that use session affinity for prompt cache routing; requests to the same replica maximize cache hits. Default: true for OpenRouter endpoints, false otherwise. |
+| `sendSessionAffinityHeaders` | boolean | True for OpenRouter endpoints, false otherwise | Whether to send x-session-affinity from options.sessionId when caching is enabled. Required for providers like Fireworks that use session affinity for prompt cache routing; requests to the same replica maximize cache hits. |
 | `sessionAffinityFormat` | `"openrouter"` | None | Session-affinity format. openrouter sends x-session-id; when unset, sends x-session-affinity. |
 | `supportsCacheControlOnTools` | boolean | `true` | Whether the provider supports Anthropic-style cache_control markers on tool definitions. When false, cache_control is omitted from tool parameters. Some Anthropic-compatible providers, such as Fireworks, don't support this field on tools and might reject or ignore it. |
 | `supportsTemperature` | boolean | `true` | Whether the model accepts the Anthropic temperature request field. Claude Opus 4.7+ rejects non-default values. |
@@ -196,7 +196,7 @@ The following table lists the `compat` fields for `anthropic-messages`:
 | `supportsMidConvoEffort` | boolean | `false` | Whether the exact model transport supports effort-only system messages and thinking binding controls. |
 | `supportsMidConvoSystemMessages` | boolean | `false` | Whether the exact model accepts system-role messages inside the conversation. When false, later system messages are folded into the top-level system prompt. |
 | `supportsMidConvoToolChanges` | boolean | `false` | Whether the exact model accepts mid-conversation tool_addition and tool_removal blocks. Requires supportsMidConvoSystemMessages. |
-| `supportsMessageThreads` | boolean | None | Whether the endpoint supports Anthropic message threads, which let a request with a session ID send only the new messages and continue from the previous reply. Default: true for a baseUrl whose host is api.anthropic.com, false otherwise. Set true for gateways that forward the thread request field. |
+| `supportsMessageThreads` | boolean | True for a baseUrl whose host is api.anthropic.com, false otherwise | Whether the endpoint supports Anthropic message threads, which let a request with a session ID send only the new messages and continue from the previous reply. Set true for gateways that forward the thread request field. |
 | `allowedFallbackModels` | `object[]` | None | Models Anthropic accepts for server-side refusal fallback, with local pricing metadata for returned fallback responses. When absent or empty, callers must omit fallbacks; Anthropic rejects the field for models with no permitted fallback targets. |
 | `allowedFallbackModels[].provider` | string | None | Required. Fallback provider ID. |
 | `allowedFallbackModels[].model` | string | None | Required. Fallback model ID. |
@@ -239,8 +239,8 @@ Also applies to `cloudflare-workers-ai-system-one`. The following table lists th
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `imageInput` | `"assets" \| "images" \| "state-image-urls"` | None | How the service takes classifier images. "assets" sends TypeSafe's assets map (PNG and JPEG) and references the images from the state, as TypeSafe and Jev on Workers AI expect. "images" sends Clef's images list of data URLs (PNG, JPEG, and WebP, at most four), as Clef on Workers AI expects. "state-image-urls" places image_url parts before the state, as OpenRouter expects; OpenRouter drops assets without an error. Auto-detected from the provider, baseUrl, and model ID. Classifier models read it from the provider-level compat; models and modelOverrides entries apply to chat and compactor models. |
-| `sendImageOptInHeader` | boolean | None | Whether requests with images send the TypeSafe-Danger-Zone-Images: true header, which TypeSafe's own API requires for its experimental image input. Defaults to true for the typesafe-system-one API unless the model is detected as OpenRouter. |
+| `imageInput` | `"assets" \| "images" \| "state-image-urls"` | Auto-detected from the provider, baseUrl, and model ID | How the service takes classifier images. "assets" sends TypeSafe's assets map (PNG and JPEG) and references the images from the state, as TypeSafe and Jev on Workers AI expect. "images" sends Clef's images list of data URLs (PNG, JPEG, and WebP, at most four), as Clef on Workers AI expects. "state-image-urls" places image_url parts before the state, as OpenRouter expects; OpenRouter drops assets without an error. Classifier models read it from the provider-level compat; models and modelOverrides entries apply to chat and compactor models. |
+| `sendImageOptInHeader` | boolean | True for the typesafe-system-one API unless the model is detected as OpenRouter | Whether requests with images send the TypeSafe-Danger-Zone-Images: true header, which TypeSafe's own API requires for its experimental image input. |
 
 ### Atomic compatibility aliases
 

@@ -35,5 +35,10 @@ describe("generated reference pages", () => {
 		assert.ok(reference.includes("Also applies to `azure-openai-responses` and `openai-codex-responses`."));
 		assert.ok(reference.includes("| `supportsGrammarTools` | boolean | None | Atomic alias"));
 		assert.equal(reference.includes("|  |"), false, "models-configuration.md must not contain empty table cells");
+		assert.equal(
+			reference.split("\n").some((line) => line.includes("| None |") && /\bDefault:/i.test(line)),
+			false,
+			"rows with an explicit Default: clause must surface it in the Default column instead of None",
+		);
 	});
 });
