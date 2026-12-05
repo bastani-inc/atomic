@@ -235,6 +235,11 @@ export interface SnapshotMountContext {
 	readonly format: WorktreeImageFormat;
 	/** Optional opaque host expectation payload (e.g. signed expected digest) passed straight through to attach/mount. */
 	readonly expect?: unknown;
+	/**
+	 * Detach even when programs are using the worktree (macOS and Windows). Those programs lose their open files and
+	 * fail their writes; without it, a detach refuses with `busy` and names them.
+	 */
+	readonly force?: boolean;
 	readonly signal?: AbortSignal;
 }
 
@@ -605,6 +610,11 @@ export interface SaveSnapshotOptions {
 	readonly keepMounted?: boolean;
 	/** Optional: hash the entire quiesced target image and store `diff.targetRawSha256` in the manifest. */
 	readonly verifyTarget?: boolean;
+	/**
+	 * Save even when programs are using the worktree (macOS and Windows, where a save detaches the image). Those
+	 * programs lose their open files and fail their writes; without it, the save refuses with `busy` and names them.
+	 */
+	readonly force?: boolean;
 	readonly snapshots?: SnapshotSdkOptions;
 	/** The mount hook to use; takes precedence over `snapshots.mountController`. */
 	readonly mountController?: SnapshotMountController;
