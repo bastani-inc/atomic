@@ -175,17 +175,6 @@ export function createLegacySqlSweepAdapter(
 	const tCarriedRefs = `${prefix}snapshot_carried_refs`;
 	const tCollection = `${prefix}snapshot_collection`;
 	const tSources = `${prefix}snapshot_index_sources`;
-	const legacyTables = [
-		tBlobs,
-		tBlobChunks,
-		tSessionRecords,
-		tSessionRefs,
-		tCaptureHeadings,
-		tRunRefs,
-		tRunState,
-		tCarriedRefs,
-		tCollection,
-	];
 	const leftoverTables = [
 		tBlobs,
 		tBlobChunks,
@@ -489,6 +478,7 @@ export function createLegacySqlSweepAdapter(
 			let tombstonedEntries = 0;
 			let skipped = 0;
 			const touched = new Set<string>();
+			const tombstonedSessions: string[] = [];
 			if (scannedRows > 0) {
 				const hasChunks = await columnExists(tx, dialect, tEntries, "chunks");
 				const filter = legacyTypeSqlFilter(dialect, "entry_json");
@@ -535,6 +525,7 @@ export function createLegacySqlSweepAdapter(
 					}
 					for (const id of await sweepTx.tombstoneEntries(sessionId, legacy)) touched.add(id);
 					tombstonedEntries += legacy.length;
+					tombstonedSessions.push(sessionId);
 				}
 			}
 
@@ -545,8 +536,11 @@ export function createLegacySqlSweepAdapter(
 			if (ended) {
 				clean = skippedInCycle === 0;
 				const now = await dbNowSeconds(tx);
+				// After a walk that left nothing in place, the rows it read stay free of old entries (only new rows can
+				// be old entries, and they come after it), so the next walk reads only rows added since. After a walk
+				// that left entries in place, the next one starts over to reach them again.
 				next = {
-					cycle: { startedAt: now, cursor: 0 },
+					cycle: { startedAt: now, cursor: clean ? lastRowOrder : 0 },
 					skipped: 0,
 					...(clean
 						? { clean: { startedAt: cycle.startedAt, completedAt: now } }
@@ -574,6 +568,7 @@ export function createLegacySqlSweepAdapter(
 				scannedRows,
 				tombstonedEntries,
 				skippedEntries: skipped,
+				tombstonedSessionIds: tombstonedSessions,
 				touchedSessionIds: [...touched],
 				cycleEnded: ended,
 				clean,
@@ -590,16 +585,6 @@ export function createLegacySqlSweepAdapter(
 	return {
 		dialect: dialect.name,
 		transaction: (fn) => runWriteTransaction((tx) => fn(makeTx(tx))),
-
-		async hasLegacyTables() {
-			return database.transaction(async (tx) => {
-				if (!(await tableExists(tx, dialect, tEntries))) return false;
-				for (const table of legacyTables) {
-					if (await tableExists(tx, dialect, table)) return true;
-				}
-				return false;
-			});
-		},
 
 		async readState(): Promise<LegacySweepState> {
 			return database.transaction(async (tx) => {
