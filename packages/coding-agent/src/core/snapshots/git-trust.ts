@@ -1,0 +1,25 @@
+/**
+ * Git refuses a repository whose folder another account owns ("detected dubious ownership"). A worktree restored
+ * from snapshots on another machine, or built by another account (a host service, an elevated shell), is owned by
+ * an account that the session's user is not, even though Atomic itself just restored that folder from its own
+ * verified chain. Atomic trusts exactly that folder for the git commands of its own session, the way
+ * actions/checkout does for a job's workspace, through Git's environment config (`GIT_CONFIG_COUNT`,
+ * `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>`), which Git reads like command-line config. It never edits the
+ * user's global or system Git config.
+ */
+
+/** Returns `env` with `safe.directory` set to `worktree` for Git, added after any config entries already there. */
+export function withSnapshotWorktreeTrustedByGit(env: NodeJS.ProcessEnv, worktree: string): NodeJS.ProcessEnv {
+	const value = worktree.replace(/\\/gu, "/").replace(/(.)\/+$/u, "$1");
+	const count = Number.parseInt(env.GIT_CONFIG_COUNT ?? "0", 10);
+	const existing = Number.isSafeInteger(count) && count > 0 ? count : 0;
+	for (let index = 0; index < existing; index += 1) {
+		if (env[`GIT_CONFIG_KEY_${index}`] === "safe.directory" && env[`GIT_CONFIG_VALUE_${index}`] === value) return env;
+	}
+	return {
+		...env,
+		GIT_CONFIG_COUNT: String(existing + 1),
+		[`GIT_CONFIG_KEY_${existing}`]: "safe.directory",
+		[`GIT_CONFIG_VALUE_${existing}`]: value,
+	};
+}
