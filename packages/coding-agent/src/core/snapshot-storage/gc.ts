@@ -32,6 +32,7 @@ import {
 	type SnapshotByteSource,
 	type SnapshotChainHead,
 	type SnapshotDeleteFailure,
+	type SnapshotDeleteManyResult,
 	type SnapshotDeleteTarget,
 	type SnapshotObjectMeta,
 	type SnapshotObjectStore,
@@ -647,6 +648,53 @@ async function probeDeleteFence(
 }
 
 /**
+ * The collector's delete step. Data deletes and manifest prunes send the same preconditions: the fenced shape only
+ * when this run's check found the store refuses a stale delete, and the version conditions every store accepts only
+ * when the caller asserted that no save runs (`noActiveWriters`; Amazon S3 general-purpose buckets reject the time
+ * condition). Without either, it refuses and deletes nothing, so a run that skipped the check can never delete.
+ */
+export async function deleteCollectedObjects(
+	store: SnapshotObjectStore,
+	options: {
+		readonly candidates: readonly SnapshotObjectMeta[];
+		readonly manifests: readonly SnapshotObjectMeta[];
+		readonly probeVerdict: DeleteFenceVerdict["outcome"] | undefined;
+		readonly noActiveWriters: boolean;
+		readonly signal?: AbortSignal;
+	},
+): Promise<{ readonly deleteRes: SnapshotDeleteManyResult; readonly manifestDeleteRes: SnapshotDeleteManyResult }> {
+	if (options.probeVerdict !== "enforced" && !options.noActiveWriters) {
+		throw new SnapshotStoreError({
+			code: "conditional-delete-unsupported",
+			storageUrl: store.url,
+			operation: "collectGarbage",
+			summary: "Skipped deleting snapshot data: the check that this storage refuses a stale delete did not run",
+			hint: "Nothing was deleted. Run garbage collection again, or pass noActiveWriters (--no-active-writers) while no save runs against this storage.",
+			retryable: false,
+		});
+	}
+	const toDeleteTarget = (c: SnapshotObjectMeta): SnapshotDeleteTarget =>
+		options.probeVerdict === "enforced"
+			? fencedDeleteTarget(c)
+			: {
+					key: c.key,
+					...(c.etag === undefined ? {} : { ifMatchEtag: c.etag }),
+					...(c.generation === undefined ? {} : { ifGenerationMatch: c.generation }),
+					...(c.metageneration === undefined ? {} : { ifMetagenerationMatch: c.metageneration }),
+				};
+	const empty: SnapshotDeleteManyResult = { deleted: [], skippedPrecondition: [], failed: [] };
+	const deleteRes =
+		options.candidates.length === 0
+			? empty
+			: await store.deleteMany(options.candidates.map(toDeleteTarget), { signal: options.signal });
+	const manifestDeleteRes =
+		options.manifests.length === 0
+			? empty
+			: await store.deleteMany(options.manifests.map(toDeleteTarget), { signal: options.signal });
+	return { deleteRes, manifestDeleteRes };
+}
+
+/**
  * Lists every object under `prefix` with the store's clock: the first page's Date header, or else the newest
  * listed Last-Modified. A listing that returns a key outside `prefix` stops the collection. Both are at most the store's true time, so grace and lock-expiry checks err toward
  * keeping objects. The local clock is never used, since it can run ahead of the store's.
@@ -826,8 +874,8 @@ export async function collectSnapshotStoreGarbage(
 		}
 
 		// Step 1b: Check that conditional deletes see a re-stamp before marking or deleting anything (skipped in dry-run).
-		// The verdict gates data deletes and manifest prunes alike; only a probe that ran can turn the fenced shape on.
-		let deleteFenceEnforced = false;
+		// The verdict is the one value the delete step reads, for data deletes and manifest prunes alike.
+		let probeVerdict: DeleteFenceVerdict["outcome"] | undefined;
 		if (!dryRun && gcId !== undefined) {
 			let verdict = await probeDeleteFence(store, gcId, 1, lockDeadlineMs, options.signal);
 			if (verdict.outcome === "interrupted") {
@@ -844,7 +892,7 @@ export async function collectSnapshotStoreGarbage(
 					retryable: true,
 				});
 			}
-			deleteFenceEnforced = verdict.outcome === "enforced";
+			probeVerdict = verdict.outcome;
 			if (verdict.outcome === "not-enforced" && options.noActiveWriters !== true) {
 				throw new SnapshotStoreError({
 					code: "conditional-delete-unsupported",
@@ -1171,28 +1219,13 @@ export async function collectSnapshotStoreGarbage(
 		}
 
 		// Step 5 (Rule 2): Conditional delete using the precondition tokens captured during scan.
-		// Data deletes and manifest prunes send the same preconditions. Without the fence (noActiveWriters), deletes keep
-		// only the version conditions every store accepts; Amazon S3 general-purpose buckets reject the time condition.
-		const toDeleteTarget = (c: SnapshotObjectMeta): SnapshotDeleteTarget =>
-			deleteFenceEnforced
-				? fencedDeleteTarget(c)
-				: {
-						key: c.key,
-						...(c.etag === undefined ? {} : { ifMatchEtag: c.etag }),
-						...(c.generation === undefined ? {} : { ifGenerationMatch: c.generation }),
-						...(c.metageneration === undefined ? {} : { ifMetagenerationMatch: c.metageneration }),
-					};
-		const deleteTargets: SnapshotDeleteTarget[] = candidateList.map(toDeleteTarget);
-		const manifestDeleteTargets: SnapshotDeleteTarget[] = prunableManifestList.map(toDeleteTarget);
-
-		const deleteRes =
-			deleteTargets.length === 0
-				? { deleted: [], skippedPrecondition: [], failed: [] }
-				: await store.deleteMany(deleteTargets, { signal: options.signal });
-		const manifestDeleteRes =
-			manifestDeleteTargets.length === 0
-				? { deleted: [], skippedPrecondition: [], failed: [] }
-				: await store.deleteMany(manifestDeleteTargets, { signal: options.signal });
+		const { deleteRes, manifestDeleteRes } = await deleteCollectedObjects(store, {
+			candidates: candidateList,
+			manifests: prunableManifestList,
+			probeVerdict,
+			noActiveWriters: options.noActiveWriters === true,
+			signal: options.signal,
+		});
 
 		const deletedSet = new Set(deleteRes.deleted);
 		const deletedManifestSet = new Set(manifestDeleteRes.deleted);

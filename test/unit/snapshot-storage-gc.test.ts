@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import { SnapshotStoreError } from "../../packages/coding-agent/src/core/snapshot-storage/errors.js";
 import {
 	collectSnapshotStoreGarbage,
+	deleteCollectedObjects,
 	forgetManifest,
 	publishSnapshot,
 } from "../../packages/coding-agent/src/core/snapshot-storage/gc.js";
@@ -1482,6 +1483,47 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 				assert.equal(target.ifGenerationMatch, "7");
 				assert.equal(target.ifMetagenerationMatch, "1");
 			}
+		});
+
+		it("deletes nothing when the delete step runs without this run's delete check, unless no save is running", async () => {
+			const root = join(tempDir, "store");
+			const store = new LocalSnapshotObjectStore(root);
+			const { orphanKey } = await seedLiveAndOrphan(root, store);
+			const orphan = await store.head(orphanKey);
+			assert.ok(orphan);
+			const sent: SnapshotDeleteTarget[] = [];
+			const deleteMany = store.deleteMany.bind(store);
+			store.deleteMany = async (targets, options) => {
+				sent.push(...targets);
+				return deleteMany(targets, options);
+			};
+
+			for (const probeVerdict of [undefined, "not-enforced", "interrupted"] as const) {
+				await assert.rejects(
+					() =>
+						deleteCollectedObjects(store, {
+							candidates: [orphan],
+							manifests: [],
+							probeVerdict,
+							noActiveWriters: false,
+						}),
+					(err: unknown) => err instanceof SnapshotStoreError && err.code === "conditional-delete-unsupported",
+					String(probeVerdict),
+				);
+			}
+			assert.deepEqual(sent, [], "a refused delete step sends no delete at all");
+			assert.ok(await store.head(orphanKey));
+
+			const unchecked = await deleteCollectedObjects(store, {
+				candidates: [orphan],
+				manifests: [],
+				probeVerdict: undefined,
+				noActiveWriters: true,
+			});
+			assert.deepEqual(unchecked.deleteRes.deleted, [orphanKey]);
+			const first = sent[0] as SnapshotDeleteTarget | undefined;
+			assert.ok(first !== undefined && typeof first !== "string");
+			assert.equal(first.ifUnmodifiedSince, undefined, "no time condition without the check");
 		});
 
 		it("removes a check object that an interrupted collection left behind once it is older than the lock TTL", async () => {
