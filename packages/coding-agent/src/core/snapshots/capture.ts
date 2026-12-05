@@ -10,9 +10,11 @@
  */
 
 import { randomBytes, randomUUID } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { access, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { BlockdiffActiveEngine } from "@bastani/atomic-natives";
 import { getAgentDir } from "../../config.js";
 import { SettingsManager } from "../settings-manager.ts";
@@ -82,6 +84,7 @@ import {
 	type BlockdiffImageBaseRef,
 	type BlockdiffImageManifestV3,
 	type BlockdiffManifestChunk,
+	cannotWriteMessage,
 	type EnsureSnapshotBaseOptions,
 	type InitSnapshotWorktreeOptions,
 	type ListSnapshotGenerationsOptions,
@@ -2220,6 +2223,22 @@ export async function snapshotStatus(options: SnapshotStatusOptions = {}): Promi
 	return snapshotStatusInternal(options);
 }
 
+/** Why Atomic can't write to a file:// snapshot storage folder (or the parent it would be created in), if it can't. */
+async function localStorageWriteProblem(storageUrl: string): Promise<SnapshotError | undefined> {
+	const folder = await nearestExistingFolder(fileURLToPath(storageUrl));
+	try {
+		await access(folder, fsConstants.W_OK);
+		return undefined;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		return new SnapshotError({
+			code: "access-denied",
+			message: cannotWriteMessage(folder, code === "EROFS" ? "the file system is read-only" : "permission denied"),
+			retryable: false,
+		});
+	}
+}
+
 /** `folder`, or its nearest parent that exists: the file system a folder that will be created ends up on. */
 async function nearestExistingFolder(folder: string): Promise<string> {
 	let current = resolve(folder);
@@ -2338,7 +2357,11 @@ export async function snapshotStatusInternal(
 		checkRemovedResumeKey(join(cwd, ".atomic", "settings.json"), "project"),
 	]);
 
-	const storageErr = config.storageError ? toSnapshotError(config.storageError) : undefined;
+	const storageErr = config.storageError
+		? toSnapshotError(config.storageError)
+		: config.storageType === "local" && config.storage !== undefined
+			? await localStorageWriteProblem(config.storage)
+			: undefined;
 	const configError = storageErr ? { code: storageErr.code, message: storageErr.message } : undefined;
 
 	const effectiveChain = config.chain ?? options.defaultChain ?? markerChain;
@@ -2374,7 +2397,7 @@ export async function snapshotStatusInternal(
 
 	return {
 		enabled: config.enabled,
-		active: config.active,
+		active: config.active && storageErr === undefined,
 		source: config.enabledSource,
 		...(config.storage ? { storage: config.storage } : {}),
 		...(config.storageType ? { storageType: config.storageType } : {}),

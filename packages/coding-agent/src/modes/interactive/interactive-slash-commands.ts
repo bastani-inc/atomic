@@ -549,7 +549,9 @@ InteractiveModeBase.prototype.handleSessionSnapshotCommand = async function (thi
 		const storageState =
 			status.configError === undefined || status.configError.code === "no-storage"
 				? "not configured"
-				: `invalid (${status.configError.code})`;
+				: status.configError.code === "access-denied"
+					? "not writable"
+					: `invalid (${status.configError.code})`;
 		lines.push(
 			`  Requested: on (${status.source}) · Storage: ${storageState} · Snapshots: off, nothing is being saved`,
 		);

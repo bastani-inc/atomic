@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -516,6 +516,44 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 				/^Error: This project is not trusted, so Atomic won't change its \.atomic\/settings\.json\./,
 			);
 		});
+
+		it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+			"file:// storage Atomic can't write to is reported plainly and nothing is saved",
+			async () => {
+				const readOnly = join(tempDir, "read-only");
+				await mkdir(readOnly, { recursive: true });
+				await chmod(readOnly, 0o555);
+				try {
+					const storage = pathToFileURL(join(readOnly, "snapshots")).href;
+					const env = { ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_STORAGE: storage };
+					const text = await run(["status"], env);
+					assert.equal(text.code, 0);
+					assert.match(
+						text.stdout,
+						/^Requested: on \(environment variable\) · Storage: not writable · Snapshots: off, nothing is being saved$/m,
+					);
+					assert.ok(
+						text.stdout.includes(
+							`Atomic can't write to ${readOnly}: permission denied. Make that folder writable, or choose a folder you own`,
+						),
+						text.stdout,
+					);
+					const json = JSON.parse((await run(["status", "--json"], env)).stdout) as Record<string, unknown>;
+					assert.equal(json.enabled, true);
+					assert.equal(json.active, false);
+					assert.equal((json.configError as { code: string }).code, "access-denied");
+
+					const saved = await run(["save", "--json"], env);
+					assert.equal(saved.code, 1);
+					const report = JSON.parse(saved.stdout) as { saved: boolean; error?: { code: string; message: string } };
+					assert.equal(report.saved, false);
+					assert.doesNotMatch(report.error?.message ?? "", /EACCES|mkdir/);
+					assert.deepEqual(await readdir(readOnly), []);
+				} finally {
+					await chmod(readOnly, 0o755);
+				}
+			},
+		);
 
 		it("--worktree points status at another folder without changing directory", async () => {
 			const elsewhere = join(tempDir, "elsewhere");

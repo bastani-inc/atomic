@@ -43,6 +43,7 @@ import {
 	type ParsedSnapshotStorageUrl,
 	parseSnapshotStorageUrl,
 } from "../../packages/coding-agent/src/core/snapshot-storage/url.js";
+import { toSnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
 
 describe("snapshot storage URL parsing, key validation, and error redaction", () => {
 	it("parses file://, az://, abfss://, Azure HTTPS blob/dfs, s3://, and gs:// URLs", () => {
@@ -414,6 +415,28 @@ describe("snapshot storage URL parsing, key validation, and error redaction", ()
 		} finally {
 			await rm(emptyDir, { recursive: true, force: true });
 		}
+	});
+
+	it("a folder Atomic can't write to becomes access-denied with the folder and the fix, never the raw system error", () => {
+		const denied = toSnapshotError(
+			Object.assign(new Error("EACCES: permission denied, mkdir '/srv/snapshots/data'"), {
+				code: "EACCES",
+				path: "/srv/snapshots/data",
+			}),
+		);
+		assert.equal(denied.code, "access-denied");
+		assert.equal(
+			denied.message,
+			"Atomic can't write to /srv/snapshots/data: permission denied. Make that folder writable, or choose a folder you own: for snapshot storage set snapshots.storage (for example `atomic snapshots on --storage file://$HOME/atomic-snapshots`), and for worktree images set snapshots.imageDir.",
+		);
+		const readOnly = toSnapshotError(
+			Object.assign(new Error("EROFS: read-only file system, open '/mnt/ro/x'"), {
+				code: "EROFS",
+				path: "/mnt/ro/x",
+			}),
+		);
+		assert.equal(readOnly.code, "access-denied");
+		assert.match(readOnly.message, /^Atomic can't write to \/mnt\/ro\/x: the file system is read-only\./);
 	});
 });
 
