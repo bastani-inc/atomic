@@ -18,9 +18,10 @@ type EnabledChoice = "unset" | "on" | "off";
 type StorageChoice = "unset" | "valid" | "invalid";
 type LayerChoice = { readonly enabled: EnabledChoice; readonly storage: StorageChoice };
 
-function layerInput(choice: LayerChoice): RawSnapshotSettingsInput {
+function layerInput(choice: LayerChoice, settingsFile = false): RawSnapshotSettingsInput {
+	const turnedOn = choice.enabled === "on";
 	return {
-		...(choice.enabled === "unset" ? {} : { enabled: choice.enabled === "on" }),
+		...(choice.enabled === "unset" ? {} : settingsFile ? { on: turnedOn } : { enabled: turnedOn }),
 		...(choice.storage === "unset" ? {} : { storage: choice.storage === "valid" ? VALID_STORAGE : INVALID_STORAGE }),
 	};
 }
@@ -41,9 +42,9 @@ function resolve(choices: Readonly<Record<Layer, LayerChoice>>) {
 			sdk: layerInput(choices.sdk),
 			cli: layerInput(choices.cli),
 			env: envFor(choices.env),
-			projectSettings: layerInput(choices.project),
+			projectSettings: layerInput(choices.project, true),
 			projectTrusted: true,
-			globalSettings: layerInput(choices.global),
+			globalSettings: layerInput(choices.global, true),
 			agentDir: "/home/user/.atomic/agent",
 			cwd: "/work/repo",
 		},
@@ -96,17 +97,31 @@ describe("snapshot settings: turned on versus actually saving", () => {
 		}
 	});
 
-	test("a 0.10.x settings file that only says enabled: true is turned on but saves nothing", () => {
-		const config = resolveSnapshotStorageConfig(
-			{ globalSettings: { enabled: true }, env: {}, agentDir: "/home/user/.atomic/agent", cwd: "/work/repo" },
+	test("a 0.10.x settings file that says enabled: true leaves snapshots off, even with storage, and says why", () => {
+		for (const globalSettings of [{ enabled: true }, { enabled: true, storage: VALID_STORAGE }]) {
+			const config = resolveSnapshotStorageConfig(
+				{ globalSettings, env: {}, agentDir: "/home/user/.atomic/agent", cwd: "/work/repo" },
+				{ requireStorageWhenEnabled: true },
+			);
+			assert.equal(config.enabled, false, JSON.stringify(globalSettings));
+			assert.equal(config.enabledSource, "default");
+			assert.equal(config.active, false);
+			assert.deepEqual(config.removedSettings, [
+				{
+					key: "snapshots.enabled",
+					source: "global",
+					message:
+						"`snapshots.enabled` is the switch of Atomic 0.10's older snapshots and no longer turns snapshots on. To turn worktree snapshots on, run `atomic snapshots on --storage <url>` (it writes `snapshots.on` and removes this key); otherwise delete the key.",
+				},
+			]);
+		}
+		const turnedOn = resolveSnapshotStorageConfig(
+			{ globalSettings: { on: true }, env: {} },
 			{ requireStorageWhenEnabled: false },
 		);
-		assert.equal(config.enabled, true);
-		assert.equal(config.enabledSource, "global");
-		assert.equal(config.active, false);
-		assert.equal(config.storageError?.code, "no-storage");
+		assert.equal(turnedOn.enabled, true);
 		assert.match(
-			config.storageError?.message ?? "",
+			turnedOn.storageError?.message ?? "",
 			/^Snapshots are turned on in settings\.json, but no snapshot storage is set, so no snapshots are being saved/,
 		);
 	});
@@ -149,7 +164,7 @@ describe("snapshot settings: turned on versus actually saving", () => {
 		);
 		assert.match(byFlag.storageError?.message ?? "", /turn snapshots off: leave out --snapshots\./);
 		const byProject = resolveSnapshotStorageConfig(
-			{ projectSettings: { enabled: true }, projectTrusted: true, env: {} },
+			{ projectSettings: { on: true }, projectTrusted: true, env: {} },
 			{ requireStorageWhenEnabled: false },
 		);
 		assert.match(byProject.storageError?.message ?? "", /turned on in the project's \.atomic\/settings\.json/);
@@ -181,26 +196,30 @@ describe("snapshot settings: turned on versus actually saving", () => {
 
 	test("the lenient read of enabled skips untrusted project settings and layers left out by the settings sources", () => {
 		assert.deepEqual(
-			resolveSnapshotEnabledRequest({ projectSettings: { enabled: true }, projectTrusted: false, env: {} }),
+			resolveSnapshotEnabledRequest({ projectSettings: { on: true }, projectTrusted: false, env: {} }),
 			{ enabled: false, source: "default" },
 		);
 		assert.deepEqual(
 			resolveSnapshotEnabledRequest({
-				globalSettings: { enabled: true },
+				globalSettings: { on: true },
 				env: { ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env,flags" },
 			}),
 			{ enabled: false, source: "default" },
 		);
 		assert.deepEqual(
 			resolveSnapshotEnabledRequest({
-				globalSettings: { enabled: true },
+				globalSettings: { on: true },
 				env: { ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env,typo" },
 			}),
 			{ enabled: false, source: "default" },
 		);
 		assert.deepEqual(
-			resolveSnapshotEnabledRequest({ globalSettings: { enabled: true }, engine: "nope", env: {} } as never),
+			resolveSnapshotEnabledRequest({ globalSettings: { on: true }, engine: "nope", env: {} } as never),
 			{ enabled: true, source: "global" },
 		);
+		assert.deepEqual(resolveSnapshotEnabledRequest({ globalSettings: { enabled: true }, env: {} }), {
+			enabled: false,
+			source: "default",
+		});
 	});
 });
