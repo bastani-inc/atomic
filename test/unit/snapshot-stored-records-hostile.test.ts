@@ -168,6 +168,10 @@ function validManifest(rng: Rng): Json {
 		},
 		engine: pick(rng, ENGINES),
 		...(history.length > 0 ? { history } : {}),
+		...(generation === 1 && rng() < 0.3
+			? { forkedFrom: { chain: "c0", generation: 1 + int(rng, 9), snapshotId: `snap-${hex(rng, 32)}` }, history: [] }
+			: {}),
+		...(generation > 1 && rng() < 0.3 ? { rolledBackFromGeneration: 1 + int(rng, generation - 1) } : {}),
 		blobs: [...new Set([base.compactKey, ...chunks.map((c) => c.dataKey)])].sort(),
 	};
 }
@@ -338,6 +342,9 @@ function manifestProblems(m: Json, requestedId: string): string[] {
 			!isStoredId(f.snapshotId)
 		)
 			fail("forkedFrom names a chain, generation and snapshot");
+		const historyEmpty = m.history === undefined || (Array.isArray(m.history) && m.history.length === 0);
+		if (m.generation !== 1 || !historyEmpty || m.rolledBackFromGeneration !== undefined)
+			fail("only generation 1 of a forked chain, with no history and no rollback, records forkedFrom");
 	}
 	const expectedBlobs = new Set([...(isObject(base) ? [base.compactKey] : []), ...dataKeys]);
 	if (
@@ -531,7 +538,13 @@ function mutateManifest(rng: Rng, m: Json): string {
 	if (kind === 11) {
 		const op = pick(rng, ["rolledBack", "forkedFrom"]);
 		if (op === "rolledBack") m.rolledBackFromGeneration = pick(rng, [m.generation, m.generation + 1, 0, "1"]);
-		else m.forkedFrom = pick(rng, [{ chain: "../c", generation: 1, snapshotId: "snap-1" }, { chain: "c0" }, "c0"]);
+		else
+			m.forkedFrom = pick(rng, [
+				{ chain: "../c", generation: 1, snapshotId: "snap-1" },
+				{ chain: "c0" },
+				"c0",
+				{ chain: "c0", generation: 2, snapshotId: `snap-${hex(rng, 32)}` },
+			]);
 		return `lineage ${op}`;
 	}
 	return "unchanged";

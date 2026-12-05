@@ -106,6 +106,13 @@ function parseExpectOption(explicit: unknown, env: NodeJS.ProcessEnv | undefined
 	}
 }
 
+function withoutLineage(
+	manifest: BlockdiffImageManifestV3,
+): Omit<BlockdiffImageManifestV3, "forkedFrom" | "rolledBackFromGeneration"> {
+	const { forkedFrom: _forkedFrom, rolledBackFromGeneration: _rolledBackFromGeneration, ...content } = manifest;
+	return content;
+}
+
 function findGenerationRecord(
 	history: readonly SnapshotGenerationRecord[],
 	target: { readonly generation?: number; readonly snapshotId?: string },
@@ -830,7 +837,7 @@ async function restoreSnapshotAttempt(
 						: fullHistory;
 
 				const rollbackManifest: BlockdiffImageManifestV3 = {
-					...manifestToApply,
+					...withoutLineage(manifestToApply),
 					chain,
 					snapshotId: newSnapshotId,
 					generation: newGen,
@@ -1278,7 +1285,7 @@ export async function forkSnapshot(options: ForkSnapshotOptions): Promise<ForkSn
 			snapshotId: sourceRecord.snapshotId,
 		};
 		const forkedManifest: BlockdiffImageManifestV3 = {
-			...sourceManifest,
+			...withoutLineage(sourceManifest),
 			chain: targetChain,
 			snapshotId: forkedSnapshotId,
 			generation: 1,
