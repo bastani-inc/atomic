@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
 	copyFileSync,
 	existsSync,
@@ -67,19 +68,26 @@ function gate(): Gate & { arrive(): Promise<void> } {
 	};
 }
 
-function mountController(hooks: { unmountGate?: () => Promise<void>; failMount?: () => boolean } = {}) {
+interface MountHooks {
+	unmountGate?: () => Promise<void>;
+	failMount?: (imagePath: string) => boolean;
+	failUnmount?: () => boolean;
+}
+
+function mountController(hooks: MountHooks = {}) {
 	const mounted = new Map<string, string>();
 	const controller: SnapshotMountController = {
 		async createImage({ imagePath, sizeBytes }) {
 			writeFileSync(imagePath, Buffer.alloc(sizeBytes, 0));
 		},
 		async mount({ imagePath, mountPoint }) {
-			if (hooks.failMount?.()) throw new Error("mount failed");
+			if (hooks.failMount?.(imagePath)) throw new Error("mount failed");
 			mkdirSync(mountPoint, { recursive: true });
 			mounted.set(resolve(mountPoint), resolve(imagePath));
 		},
 		async unmount({ mountPoint }) {
 			await hooks.unmountGate?.();
+			if (hooks.failUnmount?.()) throw new Error("unmount failed");
 			mounted.delete(resolve(mountPoint));
 		},
 		async isMounted(mountPoint) {
@@ -103,7 +111,7 @@ function blockOf(imagePath: string, offset: number): Buffer {
 }
 
 /** Chain at generation 2 saved from worktree A, with worktree B restored at generation 1 (behind head). */
-async function behindHeadWorktree(hooks: { unmountGate?: () => Promise<void>; failMount?: () => boolean } = {}) {
+async function behindHeadWorktree(hooks: MountHooks = {}) {
 	const root = mkdtempSync(join(tmpdir(), "snap-interrupted-"));
 	tempDirs.push(root);
 	const storeDir = join(root, "store");
@@ -144,7 +152,7 @@ function backupsBeside(imagePath: string): string[] {
 async function crashAfterInstall(env: Awaited<ReturnType<typeof behindHeadWorktree>>): Promise<string> {
 	await env.mount.controller.unmount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
 	const originalStamp = await readBackingFileStamp(env.imageB);
-	const backup = join(dirname(env.imageB), ".atomic-restore-prev-1-crashed.img");
+	const backup = join(dirname(env.imageB), `.atomic-restore-prev-1-${randomUUID()}.img`);
 	renameSync(env.imageB, backup);
 	copyFileSync(backup, env.imageB);
 	writeBlock(env.imageB, BLOCK, 0x20);
@@ -244,7 +252,7 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		const env = await behindHeadWorktree();
 		await env.mount.controller.unmount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
 		const originalStamp = await readBackingFileStamp(env.imageB);
-		const backup = join(dirname(env.imageB), ".atomic-restore-prev-1-moved.img");
+		const backup = join(dirname(env.imageB), `.atomic-restore-prev-1-${randomUUID()}.img`);
 		renameSync(env.imageB, backup);
 		await writeRestoreMarker(env.stateDir, {
 			version: 2,
@@ -264,6 +272,115 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		assert.equal(retried.status, "restored");
 		assert.deepEqual(blockOf(env.imageB, BLOCK), Buffer.alloc(BLOCK, 0x20));
 		assert.deepEqual(backupsBeside(env.imageB), []);
+		assert.equal(await readRestoreMarker(env.stateDir), undefined);
+	});
+
+	test("an image aside that changed since it was moved is neither moved nor deleted", async () => {
+		const env = await behindHeadWorktree();
+		await env.mount.controller.unmount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
+		const originalStamp = await readBackingFileStamp(env.imageB);
+		const backup = join(dirname(env.imageB), `.atomic-restore-prev-1-${randomUUID()}.img`);
+		renameSync(env.imageB, backup);
+		writeBlock(backup, BLOCK * 6, 0x66);
+		const backupBytes = readFileSync(backup);
+		await writeRestoreMarker(env.stateDir, {
+			version: 2,
+			chain: CHAIN,
+			snapshotId: "snap-crashed",
+			generation: 2,
+			targetImagePath: env.imageB,
+			backupImagePath: backup,
+			phase: "swapping",
+			originalStamp,
+			originalClean: true,
+			startedAt: new Date().toISOString(),
+		});
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, force: true, ...env.common }),
+			(error) =>
+				error instanceof SnapshotError &&
+				error.code === "chain-conflict" &&
+				error.message.includes(`"${backup}"`) &&
+				error.message.includes("nothing was moved or deleted"),
+		);
+		assert.deepEqual(readFileSync(backup), backupBytes);
+		assert.equal(existsSync(env.imageB), false);
+		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, backup);
+	});
+
+	test("a failed mount that wrote to the restored image keeps it and the previous image, and names both", async () => {
+		let failMounts = false;
+		const env = await behindHeadWorktree({
+			failMount: (imagePath) => {
+				if (!failMounts) return false;
+				writeBlock(imagePath, BLOCK * 7, 0x7e);
+				return true;
+			},
+		});
+		const original = readFileSync(env.imageB);
+		failMounts = true;
+
+		const outcome = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+
+		assert.equal(outcome.status, "conversation-only");
+		if (outcome.status !== "conversation-only") throw new Error("unreachable");
+		const aside = backupsBeside(env.imageB).map((name) => join(dirname(env.imageB), name));
+		assert.equal(aside.length, 1);
+		assert.deepEqual(readFileSync(aside[0]!), original);
+		assert.deepEqual(blockOf(env.imageB, BLOCK * 7), Buffer.alloc(BLOCK, 0x7e));
+		assert.match(outcome.message, /your previous image is kept at/u);
+		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, aside[0]);
+	});
+
+	test("a restore that can't detach the image after a failed mount removes nothing", async () => {
+		let failing = false;
+		let mountFailed = false;
+		const env = await behindHeadWorktree({
+			failMount: (imagePath) => {
+				if (!failing) return false;
+				writeBlock(imagePath, BLOCK * 7, 0x7e);
+				mountFailed = true;
+				return true;
+			},
+			failUnmount: () => mountFailed,
+		});
+		const original = readFileSync(env.imageB);
+		await env.mount.controller.unmount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
+		failing = true;
+
+		await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }).catch(() => undefined);
+
+		const aside = backupsBeside(env.imageB).map((name) => join(dirname(env.imageB), name));
+		assert.deepEqual(blockOf(env.imageB, BLOCK * 7), Buffer.alloc(BLOCK, 0x7e));
+		assert.equal(aside.length, 1);
+		assert.deepEqual(readFileSync(aside[0]!), original);
+	});
+
+	test("a restore that recorded its image but crashed before cleaning up finishes the cleanup on the next open", async () => {
+		const env = await behindHeadWorktree();
+		const done = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+		assert.equal(done.status, "restored");
+		const leftover = join(dirname(env.imageB), `.atomic-restore-prev-1-${randomUUID()}.img`);
+		copyFileSync(env.imageB, leftover);
+		await writeRestoreMarker(env.stateDir, {
+			version: 2,
+			chain: CHAIN,
+			snapshotId: "snap-finished",
+			generation: 2,
+			targetImagePath: env.imageB,
+			backupImagePath: leftover,
+			phase: "installed",
+			originalStamp: await readBackingFileStamp(leftover),
+			originalClean: false,
+			installedStamp: await readBackingFileStamp(leftover),
+			startedAt: new Date().toISOString(),
+		});
+
+		const reopened = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+
+		assert.equal(reopened.status, "current");
+		assert.equal(existsSync(leftover), false);
 		assert.equal(await readRestoreMarker(env.stateDir), undefined);
 	});
 

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, describe, test } from "vitest";
+import { readBackingFileStamp } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	initSnapshotWorktree,
 	isSnapshotError,
@@ -179,7 +181,8 @@ describe("leftovers of crashed processes", () => {
 			const stateDir = await stateDirOf(env.sandbox, mountB);
 			writeImageBlock(woke.imagePath, BLOCK * 9, 0x99);
 			const original = readFileSync(woke.imagePath);
-			const aside = join(dirname(woke.imagePath), `.atomic-restore-prev-${2 ** 22 + 5}-z.img`);
+			const aside = join(dirname(woke.imagePath), `.atomic-restore-prev-${2 ** 22 + 5}-${randomUUID()}.img`);
+			const originalStamp = await readBackingFileStamp(woke.imagePath);
 			renameSync(woke.imagePath, aside);
 			await writeRestoreMarker(stateDir, {
 				version: 2,
@@ -188,7 +191,7 @@ describe("leftovers of crashed processes", () => {
 				generation: 1,
 				phase: "swapping",
 				startedAt: new Date().toISOString(),
-				...(marker === "bound" ? { targetImagePath: woke.imagePath } : {}),
+				...(marker === "bound" ? { targetImagePath: woke.imagePath, originalStamp } : {}),
 				...(marker !== "no-backup" ? { backupImagePath: aside } : {}),
 			});
 			const manifest = readJson(join(env.sandbox.storeDir, "manifests", `${env.gen1.snapshotId}.json`)) as {

@@ -257,15 +257,62 @@ function boundRestoreMarker(
 	return resolve(marker.targetImagePath) === resolve(targetImagePath) ? marker : undefined;
 }
 
-/** The backup a bound marker names, while it is a regular file beside the target with the backup prefix. */
-async function recordedBackupPath(marker: WorktreeRestoreMarker, targetImagePath: string): Promise<string | undefined> {
-	if (!marker.backupImagePath) return undefined;
+type RecordedBackup =
+	| { readonly kind: "none" }
+	| { readonly kind: "ours"; readonly path: string }
+	| { readonly kind: "unsafe"; readonly path: string; readonly reason: string };
+
+const BACKUP_NAME_BODY = /^\d+-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+
+/**
+ * The image a bound marker says was moved aside: none when the marker names none or nothing is there; ours only when it
+ * is a regular file beside the target, named as a restore of this image names its backup, and unchanged since the move
+ * (`originalStamp`); unsafe otherwise, so it is neither moved nor deleted.
+ */
+async function recordedBackup(
+	marker: WorktreeRestoreMarker,
+	targetImagePath: string,
+	imageExtension: string,
+): Promise<RecordedBackup> {
+	if (!marker.backupImagePath) return { kind: "none" };
 	const backup = resolve(marker.backupImagePath);
-	if (dirname(backup) !== dirname(resolve(targetImagePath)) || !basename(backup).startsWith(RESTORE_BACKUP_PREFIX)) {
-		return undefined;
+	let st: Awaited<ReturnType<typeof lstat>>;
+	try {
+		st = await lstat(backup);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return { kind: "none" };
+		return { kind: "unsafe", path: backup, reason: `it can't be inspected (${(error as Error).message})` };
 	}
-	const st = await lstat(backup).catch(() => undefined);
-	return st?.isFile() ? backup : undefined;
+	const name = basename(backup);
+	if (
+		dirname(backup) !== dirname(resolve(targetImagePath)) ||
+		!name.startsWith(RESTORE_BACKUP_PREFIX) ||
+		!name.endsWith(imageExtension) ||
+		!BACKUP_NAME_BODY.test(name.slice(RESTORE_BACKUP_PREFIX.length, name.length - imageExtension.length))
+	) {
+		return { kind: "unsafe", path: backup, reason: "it isn't where or how a restore of this image names its backup" };
+	}
+	if (!st.isFile()) return { kind: "unsafe", path: backup, reason: "it isn't a regular file" };
+	if (
+		marker.originalStamp === undefined ||
+		!sameFileContentStamp(await readBackingFileStamp(backup), marker.originalStamp)
+	) {
+		return { kind: "unsafe", path: backup, reason: "it isn't the image that restore moved aside, unchanged" };
+	}
+	return { kind: "ours", path: backup };
+}
+
+function unsafeBackupKept(
+	targetImagePath: string,
+	backup: { readonly path: string; readonly reason: string },
+): SnapshotError {
+	return new SnapshotError({
+		code: "chain-conflict",
+		message:
+			`An earlier restore into "${targetImagePath}" names "${backup.path}" as the image it moved aside, but ${backup.reason}; ` +
+			`nothing was moved or deleted. Check that file: move it back to "${targetImagePath}" if it holds your work, or delete it, then retry.`,
+		retryable: false,
+	});
 }
 
 function interruptedRestoreKept(
@@ -561,14 +608,35 @@ async function restoreSnapshotAttempt(
 		// anything there; what can't be settled is kept and named, and no marker stands in for the dirty guards below.
 		const boundMarker = boundRestoreMarker(pendingRestoreMarker, targetImagePath);
 		if (boundMarker) {
-			const backupPath = await recordedBackupPath(boundMarker, targetImagePath);
-			if (targetImageExists) {
-				const ownReplacement =
-					boundMarker.phase === "installed" &&
-					boundMarker.installedStamp !== undefined &&
-					sameBackingFileStamp(await readBackingFileStamp(targetImagePath), boundMarker.installedStamp);
-				if (ownReplacement) {
+			const imageExtension = imageExtensionForFormat(localFormat);
+			const backup = await recordedBackup(boundMarker, targetImagePath, imageExtension);
+			if (backup.kind === "unsafe") {
+				throw unsafeBackupKept(targetImagePath, backup);
+			}
+			const backupPath = backup.kind === "ours" ? backup.path : undefined;
+			const finishedButNotCleaned =
+				targetImageExists &&
+				boundMarker.phase === "installed" &&
+				localMarker !== undefined &&
+				localMarker.chain === boundMarker.chain &&
+				localMarker.generation === boundMarker.generation &&
+				resolve(localMarker.imagePath) === resolve(targetImagePath) &&
+				localMarker.imageStamp !== undefined &&
+				sameBackingFileStamp(await readBackingFileStamp(targetImagePath), localMarker.imageStamp);
+			if (finishedButNotCleaned) {
+				// The restore finished and recorded its image; only deleting the previous image and the marker was left.
+				if (backupPath) await unlink(backupPath);
+			} else if (targetImageExists) {
+				const installedStamp = boundMarker.phase === "installed" ? boundMarker.installedStamp : undefined;
+				let ownReplacement =
+					installedStamp !== undefined &&
+					sameBackingFileStamp(await readBackingFileStamp(targetImagePath), installedStamp);
+				if (ownReplacement && installedStamp !== undefined) {
+					// Unmounting can flush writes into the image, so it counts as untouched only if it still is after.
 					await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+					ownReplacement = sameBackingFileStamp(await readBackingFileStamp(targetImagePath), installedStamp);
+				}
+				if (ownReplacement) {
 					await unlink(targetImagePath);
 					targetImageExists = false;
 				} else if (backupPath) {
@@ -587,7 +655,7 @@ async function restoreSnapshotAttempt(
 				targetImageStat = await lstat(targetImagePath).catch(() => undefined);
 				targetImageExists = Boolean(targetImageStat?.isFile());
 			}
-			if (!(await recordedBackupPath(boundMarker, targetImagePath))) {
+			if ((await recordedBackup(boundMarker, targetImagePath, imageExtension)).kind === "none") {
 				await clearRestoreMarker(stateDir);
 				pendingRestoreMarker = undefined;
 			}
@@ -1074,17 +1142,25 @@ async function restoreSnapshotAttempt(
 			let finalGeneration = headState.head.generation;
 			let skippedUnacknowledged: number | undefined;
 
-			const rollbackLocalSwap = async (): Promise<void> => {
-				await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat }).catch(() => {});
+			// Puts the previous image back, `false` when it can't be sure the restored image is still untouched (it
+			// stays, the previous image stays aside, and restore.json keeps naming both).
+			const rollbackLocalSwap = async (): Promise<boolean> => {
+				try {
+					await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+				} catch {
+					return false;
+				}
+				const liveStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
+				if (liveStamp !== undefined && !sameBackingFileStamp(liveStamp, installedMarker.installedStamp!))
+					return false;
 				try {
 					await unlink(targetImagePath);
 				} catch (unlinkErr) {
-					if ((unlinkErr as NodeJS.ErrnoException)?.code !== "ENOENT") return;
+					if ((unlinkErr as NodeJS.ErrnoException)?.code !== "ENOENT") return false;
 				}
 				const prevPath = backupImagePath;
-				if (!prevPath) return;
-				// Keep restore.json naming the backup whenever it can't be put back without replacing anything.
-				if (!(await moveNoReplace(prevPath, targetImagePath).catch(() => false))) return;
+				if (!prevPath) return true;
+				if (!(await moveNoReplace(prevPath, targetImagePath).catch(() => false))) return false;
 				backupImagePath = undefined;
 				localMarker = await readoptCleanOriginal(stateDir, targetImagePath, installedMarker, localMarker).catch(
 					() => localMarker,
@@ -1100,6 +1176,7 @@ async function restoreSnapshotAttempt(
 				if (remountedPrev) {
 					await clearRestoreMarker(stateDir).catch(() => {});
 				}
+				return true;
 			};
 
 			try {
@@ -1254,14 +1331,26 @@ async function restoreSnapshotAttempt(
 					}
 				}
 			} catch (mountOrCasErr) {
-				await rollbackLocalSwap();
+				if (!(await rollbackLocalSwap()) && backupImagePath) {
+					const failure = toSnapshotError(mountOrCasErr);
+					throw new SnapshotError({
+						code: failure.code,
+						...(failure.conflict !== undefined ? { conflict: failure.conflict } : {}),
+						...(failure.headGeneration !== undefined ? { headGeneration: failure.headGeneration } : {}),
+						...(failure.expectedGeneration !== undefined
+							? { expectedGeneration: failure.expectedGeneration }
+							: {}),
+						...(failure.headUpdatedAt !== undefined ? { headUpdatedAt: failure.headUpdatedAt } : {}),
+						message:
+							`${failure.message} The restored image stays at "${targetImagePath}" because it may have been written to while mounted; ` +
+							`your previous image is kept at "${backupImagePath}". Keep the one you want at "${targetImagePath}", delete the other, then retry.`,
+						retryable: false,
+						cause: mountOrCasErr,
+					});
+				}
 				throw mountOrCasErr;
 			}
 
-			if (backupImagePath) {
-				await unlink(backupImagePath).catch(() => {});
-				backupImagePath = undefined;
-			}
 			// Mounting wrote to the image; nothing else uses it yet, so record it clean as of now.
 			const restoredStamp = await markImageClean(targetImagePath).catch(() => undefined);
 			await writeChainMarker(stateDir, {
@@ -1284,6 +1373,11 @@ async function restoreSnapshotAttempt(
 				updatedAt: restoreTimeIso,
 			});
 			await registerMountBinding(config.imageDir, mountPoint, worktreeId);
+			// The previous image is deleted only once the chain marker durably records the restored one.
+			if (backupImagePath) {
+				await unlink(backupImagePath).catch(() => {});
+				backupImagePath = undefined;
+			}
 			await clearRestoreMarker(stateDir);
 
 			return {
