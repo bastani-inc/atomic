@@ -18,7 +18,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, open, readdir, readFile, rename, rm, unlink } from "node:fs/promises";
 import { join } from "node:path";
-import { dataObjectKey, type SnapshotObjectStore, sha256Bytes } from "../snapshot-storage/index.js";
+import {
+	dataObjectKey,
+	isSnapshotStoreError,
+	type SnapshotObjectStore,
+	sha256Bytes,
+} from "../snapshot-storage/index.js";
 import { readBdiffHeader } from "./bdiff-chunks.js";
 import { compressFileZstd, decompressFileZstd, sha256FileStreaming } from "./compression.js";
 import {
@@ -280,7 +285,20 @@ async function readBaseRefFromStore(
 		});
 	}
 	const key = baseMetadataObjectKey(baseId);
-	const raw = await store.get(key, { expectedSha256: null, signal });
+	let raw: Uint8Array | undefined;
+	try {
+		raw = await store.get(key, { expectedSha256: null, signal });
+	} catch (error) {
+		if (isSnapshotStoreError(error) && error.code === "corrupt" && error.operation === "decrypt") {
+			throw new SnapshotError({
+				code: "corrupt",
+				message: `Prepared base "${baseId}" can't be read with this snapshot encryption key: it was prepared without client-side encryption or with another key. Prepare the base again with this key (\`atomic snapshots base create\`), or use a base store prepared with it.`,
+				retryable: false,
+				cause: error,
+			});
+		}
+		throw error;
+	}
 	if (!raw) return undefined;
 	let parsed: Partial<BlockdiffImageBaseRef>;
 	try {

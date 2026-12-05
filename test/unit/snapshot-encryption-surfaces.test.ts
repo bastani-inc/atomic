@@ -8,6 +8,7 @@ import { afterEach, describe, test } from "vitest";
 import {
 	openSnapshotObjectStore,
 	registerSnapshotObjectStoreProvider,
+	type SnapshotEncryptionOptions,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import {
 	initSnapshotWorktree,
@@ -280,6 +281,32 @@ describe("encryption that can't be applied saves nothing", () => {
 		assert.equal(providersCreated, 0);
 	});
 
+	for (const [name, encryption] of [
+		["a key without a mode", { key: KEY }],
+		["an unknown mode", { mode: "aes-128", key: KEY }],
+		["a key next to server-side mode", { mode: "sse", key: KEY }],
+	] as const) {
+		test(`opening a store directly with ${name} is refused before any provider is created`, async () => {
+			const sandbox = createSnapshotSandbox("atomic-encrypt-open-");
+			let providersCreated = 0;
+			const unregister = registerSnapshotObjectStoreProvider("file", () => {
+				providersCreated += 1;
+				throw new Error("the provider must not be created");
+			});
+			disposers.push(async () => unregister());
+			await assert.rejects(
+				openSnapshotObjectStore({
+					url: sandbox.storeUrl,
+					encryption: encryption as unknown as SnapshotEncryptionOptions,
+					env: {},
+				}),
+				(error: unknown) => (error as { code?: string }).code === "invalid-setting",
+			);
+			assert.equal(providersCreated, 0);
+			assert.equal(storedObjects(sandbox).size, 0);
+		});
+	}
+
 	test("a base record stored in plaintext is refused under client-side encryption, never read as plaintext", async () => {
 		const sandbox = createSnapshotSandbox("atomic-encrypt-plain-base-");
 		const mock = createMockMount();
@@ -303,7 +330,10 @@ describe("encryption that can't be applied saves nothing", () => {
 				agentDir: sandbox.agentDir,
 				env: {},
 			}),
-			(error: unknown) => /ATENC1|encrypt/i.test(String((error as Error).message)),
+			(error: unknown) =>
+				(error as { code?: string }).code === "corrupt" &&
+				/can't be read with this snapshot encryption key/.test((error as Error).message) &&
+				/atomic snapshots base create/.test((error as Error).message),
 		);
 		assert.deepEqual(readFileSync(join(sandbox.storeDir, record)), before, "the plaintext record is left as it was");
 	});
