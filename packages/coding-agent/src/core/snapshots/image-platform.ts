@@ -3125,6 +3125,101 @@ export function isUnnamedHolderRefusal(error: unknown): boolean {
 	return error instanceof SnapshotError && unnamedHolderRefusals.has(error);
 }
 
+/**
+ * PowerShell that makes a point-in-time copy of an attached worktree image without detaching it, the way Windows
+ * backup tools read a volume in use: it flushes the worktree volume, then takes a shadow copy (VSS) of the local
+ * NTFS or ReFS volume that holds the image file. Prints `SHADOW<tab><id><tab><image path in the shadow copy>`.
+ * Where shadow copies aren't available (not elevated, the VSS service disabled, the image not on a local NTFS or
+ * ReFS drive), prints `UNAVAILABLE<tab><reason>` and exits with code 4.
+ */
+export function windowsCheckpointImageScript(imagePath: string, mountPoint: string): string {
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		`$img = ${psEscapeSingle(imagePath)}`,
+		`$mp = ${psEscapeSingle(mountPoint.endsWith("\\") ? mountPoint : `${mountPoint}\\`)}`,
+		"$principal = New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())",
+		"if (-not $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) { 'UNAVAILABLE' + [char]9 + 'Atomic is not running elevated'; exit 4 }",
+		"$vss = Get-Service -Name VSS -ErrorAction SilentlyContinue",
+		"if (-not $vss -or [string]$vss.StartType -eq 'Disabled') { 'UNAVAILABLE' + [char]9 + 'the Volume Shadow Copy service is disabled'; exit 4 }",
+		"$root = [System.IO.Path]::GetPathRoot($img)",
+		"if ($root -notmatch '^[A-Za-z]:\\\\$') { 'UNAVAILABLE' + [char]9 + 'the image is not on a drive with a letter'; exit 4 }",
+		"$hostVolume = Get-Volume -DriveLetter $root.Substring(0, 1)",
+		"if ([string]$hostVolume.DriveType -ne 'Fixed' -or @('NTFS', 'ReFS') -notcontains [string]$hostVolume.FileSystemType) { 'UNAVAILABLE' + [char]9 + ('the image is on a ' + $hostVolume.FileSystemType + ' ' + $hostVolume.DriveType + ' drive'); exit 4 }",
+		"$part = Get-Partition | Where-Object { $_.AccessPaths -and ($_.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') }) } | Select-Object -First 1",
+		"if ($part) { Get-Volume -Partition $part | Write-VolumeCache }",
+		"$created = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = $root; Context = 'ClientAccessible' }",
+		"if ($created.ReturnValue -ne 0) { 'UNAVAILABLE' + [char]9 + ('Windows could not make a shadow copy of ' + $root + ' (code ' + $created.ReturnValue + ')'); exit 4 }",
+		"$shadow = Get-CimInstance -ClassName Win32_ShadowCopy | Where-Object { $_.ID -eq $created.ShadowID }",
+		"'SHADOW' + [char]9 + $created.ShadowID + [char]9 + $shadow.DeviceObject + '\\' + $img.Substring($root.Length)",
+	].join("; ");
+}
+
+/** PowerShell that checks, without making one, whether a shadow copy of the drive holding `folder` is possible. */
+export function windowsShadowCopyProbeScript(folder: string): string {
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		`$folder = ${psEscapeSingle(folder)}`,
+		"$principal = New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())",
+		"if (-not $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) { 'UNAVAILABLE' + [char]9 + 'Atomic is not running elevated'; exit 0 }",
+		"$vss = Get-Service -Name VSS -ErrorAction SilentlyContinue",
+		"if (-not $vss -or [string]$vss.StartType -eq 'Disabled') { 'UNAVAILABLE' + [char]9 + 'the Volume Shadow Copy service is disabled'; exit 0 }",
+		"$root = [System.IO.Path]::GetPathRoot($folder)",
+		"if ($root -notmatch '^[A-Za-z]:\\\\$') { 'UNAVAILABLE' + [char]9 + 'the image folder is not on a drive with a letter'; exit 0 }",
+		"$hostVolume = Get-Volume -DriveLetter $root.Substring(0, 1)",
+		"if ([string]$hostVolume.DriveType -ne 'Fixed' -or @('NTFS', 'ReFS') -notcontains [string]$hostVolume.FileSystemType) { 'UNAVAILABLE' + [char]9 + ('the image folder is on a ' + $hostVolume.FileSystemType + ' ' + $hostVolume.DriveType + ' drive'); exit 0 }",
+		"'AVAILABLE'",
+	].join("; ");
+}
+
+const shadowCopyProbeCache = new Map<string, { readonly supported: boolean; readonly reason?: string }>();
+
+/**
+ * Whether Windows can make a shadow copy of the drive that holds `folder`, so a save of a mounted worktree whose
+ * image lives there can copy the image without detaching it: Atomic runs elevated, the Volume Shadow Copy service
+ * isn't disabled, and the drive is a local NTFS or ReFS drive with a letter. Remembered per drive for the process.
+ */
+export async function probeWindowsShadowCopy(
+	folder: string,
+): Promise<{ readonly supported: boolean; readonly reason?: string }> {
+	const key = parse(resolve(folder)).root.toUpperCase();
+	const cached = shadowCopyProbeCache.get(key);
+	if (cached) return cached;
+	let result: { readonly supported: boolean; readonly reason?: string };
+	try {
+		const res = await runCommandAsync("powershell.exe", [
+			"-NoProfile",
+			"-NonInteractive",
+			"-ExecutionPolicy",
+			"Bypass",
+			"-Command",
+			`${windowsShadowCopyProbeScript(resolve(folder))}; exit 0`,
+		]);
+		const out = res.stdout.trim();
+		result =
+			res.exitCode === 0 && out === "AVAILABLE"
+				? { supported: true }
+				: {
+						supported: false,
+						reason: out.startsWith("UNAVAILABLE\t")
+							? out.slice("UNAVAILABLE\t".length).trim()
+							: "Windows couldn't check for shadow copies",
+					};
+	} catch {
+		result = { supported: false, reason: "Windows couldn't check for shadow copies" };
+	}
+	shadowCopyProbeCache.set(key, result);
+	return result;
+}
+
+/** PowerShell that deletes the shadow copy a checkpoint made. */
+export function windowsReleaseCheckpointScript(shadowId: string): string {
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		`$id = ${psEscapeSingle(shadowId)}`,
+		"Get-CimInstance -ClassName Win32_ShadowCopy | Where-Object { $_.ID -eq $id } | Remove-CimInstance",
+	].join("; ");
+}
+
 function windowsBusyError(mountPoint: string, holders: readonly string[]): SnapshotError {
 	const using =
 		holders.length > 0
@@ -3508,6 +3603,37 @@ function createWindowsMountController(): SnapshotMountController {
 			}
 			return answer === "attached" ? [imagePath] : [];
 		},
+
+		async checkpoint({ imagePath, mountPoint, signal }) {
+			const res = await runPsRaw(windowsCheckpointImageScript(imagePath, mountPoint), signal);
+			const lines = res.stdout.split(/\r?\n/u);
+			if (res.exitCode === 4) {
+				const reason =
+					lines.find((line) => line.startsWith("UNAVAILABLE\t"))?.slice("UNAVAILABLE\t".length) ?? "unknown";
+				throw new SnapshotError({
+					code: "no-quick-copy",
+					message: `Windows can't make a shadow copy of the worktree image here: ${reason.trim()}.`,
+					retryable: false,
+				});
+			}
+			const shadow = lines.find((line) => line.startsWith("SHADOW\t"))?.split("\t");
+			if (res.exitCode !== 0 || !shadow?.[1] || !shadow[2]) {
+				const msg = res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`;
+				throw new SnapshotError({
+					code: "io",
+					message: `Failed to make a shadow copy of "${imagePath}": ${msg}`,
+					retryable: true,
+				});
+			}
+			return { clonePath: shadow[2].trim(), handle: { shadowId: shadow[1].trim() } };
+		},
+
+		async release({ handle, signal }) {
+			const shadowId = (handle as { readonly shadowId?: unknown } | undefined)?.shadowId;
+			if (typeof shadowId !== "string") return;
+			await runPs(windowsReleaseCheckpointScript(shadowId), `delete shadow copy ${shadowId}`, signal);
+		},
+
 		async isMounted(mountPoint: string): Promise<boolean> {
 			return (await this.mountedImagePath!(mountPoint)) !== undefined;
 		},
@@ -4116,14 +4242,21 @@ export async function withQuiescedImage<T>(
 	else await trimLinuxWorktreeIfWasteful(context);
 	const hasFreeze = typeof controller.freeze === "function" && typeof controller.thaw === "function";
 	let quickCopy: QuickImageCopyProbe | undefined;
-	if (hasFreeze || typeof controller.checkpoint === "function") {
+	if (hasFreeze) {
 		quickCopy = await probeQuickImageCopy(dirname(context.imagePath));
-		if (quickCopy.supported) {
-			if (hasFreeze) return await diffFrozenCopy(controller, context, fn);
-			const value = await diffCheckpointCopy(controller, context, fn);
-			return { value, liveStillMounted: true };
-		}
+		if (quickCopy.supported) return await diffFrozenCopy(controller, context, fn);
 		if (!options.allowDetach) throw noQuickCopyError(quickCopy);
+	} else if (typeof controller.checkpoint === "function") {
+		// The controller makes its own copy and pauses nothing here, so a stamp read first may only make a later
+		// restore treat the image as changed. A checkpoint that can't copy here (no-quick-copy) saves by detaching.
+		const cleanImageStamp = await readBackingFileStamp(context.imagePath).catch(() => undefined);
+		let copied = true;
+		const value = await diffCheckpointCopy(controller, context, fn).catch((error: unknown) => {
+			if (!(error instanceof SnapshotError && error.code === "no-quick-copy")) throw error;
+			copied = false;
+			return undefined;
+		});
+		if (copied) return { value: value as T, liveStillMounted: true, ...(cleanImageStamp ? { cleanImageStamp } : {}) };
 	}
 
 	if (!options.allowDetach) await trimLinuxWorktree(context);
