@@ -158,6 +158,7 @@ const FORBIDDEN_SETTINGS_CREDENTIAL_KEYS = new Set([
 ]);
 
 export const DEFAULT_SNAPSHOT_IMAGE_SIZE_BYTES = SETTINGS_DEFAULTS.snapshots.imageSizeBytes;
+export const MAX_SNAPSHOT_IMAGE_SIZE_BYTES = 1024 * 1024 * 1024 * 1024;
 export const DEFAULT_SNAPSHOT_MAX_DIFF_BYTES = SETTINGS_DEFAULTS.snapshots.maxDiffBytes;
 export const DEFAULT_SNAPSHOT_CHUNK_SIZE_BYTES = SETTINGS_DEFAULTS.snapshots.chunkSizeBytes;
 export const MAX_SNAPSHOT_CHUNK_SIZE_BYTES = 64 * 1024 * 1024;
@@ -501,6 +502,15 @@ export function resolveSnapshotStorageConfig(
 					16 * 1024 * 1024,
 				)
 			: DEFAULT_SNAPSHOT_IMAGE_SIZE_BYTES;
+	if (imageSizeBytes > MAX_SNAPSHOT_IMAGE_SIZE_BYTES) {
+		throw new SnapshotConfigError({
+			code: "invalid-setting",
+			source: imageSizePicked.source === "default" ? "settings" : imageSizePicked.source,
+			field: "snapshots.imageSizeBytes",
+			summary: `Invalid snapshots.imageSizeBytes value "${imageSizeBytes}"`,
+			hint: `snapshots.imageSizeBytes must be at most 1 TiB (${MAX_SNAPSHOT_IMAGE_SIZE_BYTES} bytes).`,
+		});
+	}
 
 	const maxDiffPicked = pick("maxDiffBytes");
 	const maxDiffBytes =

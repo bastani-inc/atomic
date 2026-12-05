@@ -480,7 +480,7 @@ atomic snapshots head [--worktree DIR] [--chain CHAIN_ID] [--storage URL] [--bas
 atomic snapshots list [--worktree DIR] [--chain CHAIN_ID] [--storage URL] [--base-storage URL] [--credential-file PATH] [--json]
 atomic snapshots rollback (--generation N | --snapshot SNAPSHOT_ID) [--worktree DIR] [--chain CHAIN_ID] [--force] [--expect JSON_OR_STR] [--mount-helper PATH] [--into DIR] [--image PATH] [--verify-base] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--json]
 atomic snapshots fork (--from-chain SRC_CHAIN_ID [--generation N | --snapshot SNAPSHOT_ID] | --new-chain) [--chain TARGET_CHAIN_ID] [--from-storage URL] [--from-credential-file PATH] [--mount-helper PATH] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--into DIR] [--image PATH] [--verify-base] [--json]
-atomic snapshots collect [--dry-run] [--grace SECONDS] [--no-active-writers] [--storage URL] [--json]
+atomic snapshots collect [--dry-run] [--grace SECONDS] [--no-active-writers] [--storage URL] [--credential-file PATH] [--json]
 ```
 
 Each subcommand behaves as follows:

@@ -28,10 +28,12 @@ import {
 	type FileHandle,
 	lstat,
 	mkdir,
+	mkdtemp,
 	open,
 	readFile,
 	realpath,
 	rename,
+	rm,
 	unlink,
 	utimes,
 	writeFile,
@@ -656,6 +658,7 @@ async function runLinuxPrivileged(
 	args: readonly string[],
 	action: string,
 	signal?: AbortSignal,
+	cwd?: string,
 ): Promise<CommandResult> {
 	const prefix = await linuxNeedsPrivilegePrefix();
 	if (prefix === null) {
@@ -663,7 +666,7 @@ async function runLinuxPrivileged(
 	}
 	const cmd = prefix.length > 0 ? prefix[0]! : command;
 	const fullArgs = prefix.length > 0 ? [...prefix.slice(1), command, ...args] : [...args];
-	const res = await runCommandAsync(cmd, fullArgs, { signal });
+	const res = await runCommandAsync(cmd, fullArgs, { signal, ...(cwd ? { cwd } : {}) });
 	if (res.exitCode !== 0) {
 		const msg = res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`;
 		if (/operation not permitted|permission denied|must be superuser|a password is required/iu.test(msg)) {
@@ -676,6 +679,70 @@ async function runLinuxPrivileged(
 		});
 	}
 	return res;
+}
+
+async function listLinuxMountHolders(mountPoint: string): Promise<string | undefined> {
+	const timeoutSignal = AbortSignal.timeout(2_000);
+	for (const [cmd, args] of [
+		["fuser", ["-vm", mountPoint]],
+		["lsof", ["+f", "--", mountPoint]],
+	] as const) {
+		try {
+			const res = await runCommandAsync(cmd, args, { cwd: "/", signal: timeoutSignal });
+			const combined = `${res.stdout}\n${res.stderr}`.trim();
+			if (combined.length > 0) {
+				const lines = combined
+					.split(/\r?\n/u)
+					.map((l) => l.trim())
+					.filter((l) => l.length > 0);
+				if (lines.length > 0) {
+					return lines.slice(0, 6).join("; ");
+				}
+			}
+		} catch {
+			// Tool unavailable or timed out; try next fallback.
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Replays and cleanly seals the XFS log of an already-cloned private checkpoint image while the
+ * live worktree is unfrozen and running, so stored snapshots always carry a clean filesystem log.
+ */
+async function cleanClonedLinuxXfsLog(clonePath: string, signal?: AbortSignal): Promise<void> {
+	const logCleanDir = await mkdtemp(join(dirname(clonePath), `.atomic-logclean-${process.pid}-`));
+	let mounted = false;
+	try {
+		await runLinuxPrivileged(
+			"mount",
+			["-o", "loop,nouuid,nosuid,nodev,noatime", clonePath, logCleanDir],
+			`replay XFS log on checkpoint "${clonePath}"`,
+			signal,
+			"/",
+		);
+		mounted = true;
+		await runLinuxPrivileged(
+			"umount",
+			[logCleanDir],
+			`unmount log-cleaned checkpoint "${clonePath}"`,
+			undefined,
+			"/",
+		);
+		mounted = false;
+		await fdatasyncFile(clonePath);
+	} finally {
+		if (mounted) {
+			await runLinuxPrivileged(
+				"umount",
+				[logCleanDir],
+				`unmount log-cleaned checkpoint "${clonePath}"`,
+				undefined,
+				"/",
+			).catch(() => {});
+		}
+		await rm(logCleanDir, { recursive: true, force: true }).catch(() => {});
+	}
 }
 
 const LINUX_THAW_TIMEOUT_MS = 30_000;
@@ -708,7 +775,7 @@ async function thawLinuxMount(mountPoint: string): Promise<void> {
 	});
 }
 
-async function isLinuxMountPointMounted(mountPoint: string): Promise<boolean> {
+async function getLinuxMountedBackingImage(mountPoint: string): Promise<string | undefined> {
 	let target: string;
 	try {
 		target = await realpath(mountPoint);
@@ -717,16 +784,38 @@ async function isLinuxMountPointMounted(mountPoint: string): Promise<boolean> {
 	}
 	try {
 		const mountInfo = await readFile("/proc/self/mountinfo", "utf8");
+		let matchedSource: string | undefined;
 		for (const line of mountInfo.split("\n")) {
 			if (!line) continue;
-			const parts = line.split(" ");
-			const mp = parts[4]?.replace(/\\040/gu, " ");
-			if (mp === target) return true;
+			const sep = line.indexOf(" - ");
+			if (sep < 0) continue;
+			const left = line.slice(0, sep).split(" ");
+			const mp = left[4]?.replace(/\\040/gu, " ");
+			if (mp !== target) continue;
+			const right = line.slice(sep + 3).split(" ");
+			matchedSource = right[1];
 		}
+		if (!matchedSource) return undefined;
+		const loopMatch = matchedSource.match(/^\/dev\/(loop\d+)$/u);
+		if (loopMatch) {
+			const backingRaw = await readFile(`/sys/block/${loopMatch[1]}/loop/backing_file`, "utf8").catch(
+				() => undefined,
+			);
+			if (backingRaw) {
+				const backing = backingRaw.trim();
+				if (backing.length > 0) {
+					return await realpath(backing).catch(() => resolve(backing));
+				}
+			}
+		}
+		return matchedSource;
 	} catch {
-		// Fall back to false if /proc/self/mountinfo is unavailable.
+		return undefined;
 	}
-	return false;
+}
+
+async function isLinuxMountPointMounted(mountPoint: string): Promise<boolean> {
+	return (await getLinuxMountedBackingImage(mountPoint)) !== undefined;
 }
 
 async function assertLinuxMountPointReadyForFreeze(mountPoint: string, imagePath?: string): Promise<void> {
@@ -867,7 +956,59 @@ function createLinuxMountController(): SnapshotMountController {
 
 		async unmount({ mountPoint, signal }) {
 			if (!(await isLinuxMountPointMounted(mountPoint))) return;
-			await runLinuxPrivileged("umount", [mountPoint], `unmount "${mountPoint}"`, signal);
+			// Escape our own process cwd before unmounting so CLI saves/restores invoked from inside
+			// the mounted worktree do not pin the mount with EBUSY.
+			let escapedFrom: string | undefined;
+			try {
+				const currentCwd = process.cwd();
+				if (isSameOrInsidePath(mountPoint, currentCwd)) {
+					escapedFrom = currentCwd;
+					try {
+						process.chdir(dirname(resolve(mountPoint)));
+					} catch {
+						process.chdir("/");
+					}
+				}
+			} catch {
+				// Best-effort cwd inspection.
+			}
+			const backoffsMs = [200, 500, 1000];
+			let lastError: unknown;
+			for (let attempt = 0; attempt <= backoffsMs.length; attempt += 1) {
+				try {
+					await runLinuxPrivileged("umount", [mountPoint], `unmount "${mountPoint}"`, signal, "/");
+					return;
+				} catch (error) {
+					lastError = error;
+					const msg = error instanceof Error ? error.message : String(error);
+					if (!/target is busy|device or resource busy|ebusy/iu.test(msg)) {
+						if (escapedFrom) {
+							try {
+								process.chdir(escapedFrom);
+							} catch {}
+						}
+						throw error;
+					}
+					if (attempt < backoffsMs.length) {
+						await sleepFor(backoffsMs[attempt]!, { signal });
+					}
+				}
+			}
+			if (escapedFrom) {
+				try {
+					process.chdir(escapedFrom);
+				} catch {}
+			}
+			const holders = await listLinuxMountHolders(mountPoint);
+			const detail = holders
+				? ` Active processes holding the mount: ${holders}.`
+				: " Another process (such as an open shell or running command) still has files or its working directory inside the worktree.";
+			throw new SnapshotError({
+				code: "busy",
+				message: `Cannot unmount "${mountPoint}" because it is busy.${detail} Change directory outside the worktree (or pass --worktree <dir>), close running processes inside it, and retry.`,
+				retryable: true,
+				cause: lastError,
+			});
 		},
 
 		async freeze({ imagePath, mountPoint, signal }) {
@@ -906,6 +1047,14 @@ function createLinuxMountController(): SnapshotMountController {
 				await unlink(clonePath).catch(() => {});
 				throw copyError;
 			}
+			// Replay and cleanly seal the clone's XFS log now that the live worktree is unfrozen,
+			// so stored snapshots never carry a dirty XFS log.
+			try {
+				await cleanClonedLinuxXfsLog(clonePath, signal);
+			} catch (logErr) {
+				await unlink(clonePath).catch(() => {});
+				throw logErr;
+			}
 			const fileHandle = await open(clonePath, "r");
 			return {
 				fd: fileHandle.fd,
@@ -924,6 +1073,7 @@ function createLinuxMountController(): SnapshotMountController {
 		},
 
 		isMounted: isLinuxMountPointMounted,
+		mountedImagePath: getLinuxMountedBackingImage,
 	};
 }
 
@@ -1027,18 +1177,29 @@ function createWindowsMountController(): SnapshotMountController {
 		},
 
 		async isMounted(mountPoint: string): Promise<boolean> {
+			return (await this.mountedImagePath!(mountPoint)) !== undefined;
+		},
+
+		async mountedImagePath(mountPoint: string): Promise<string | undefined> {
 			const mp = psEscapeSingle(mountPoint.replace(/\\+$/u, ""));
 			const script = [
 				"$ErrorActionPreference = 'SilentlyContinue'",
 				`$target = ${mp}`,
-				`$parts = Get-Partition | Where-Object { $_.AccessPaths -and ($_.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $target }) }`,
-				`if ($parts) { Write-Output 'MOUNTED' }`,
+				`$part = Get-Partition | Where-Object { $_.AccessPaths -and ($_.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $target }) } | Select-Object -First 1`,
+				`if ($part) {`,
+				`  $disk = Get-Disk -Number $part.DiskNumber`,
+				`  $img = if ($disk -and $disk.Location) { $disk.Location } else { '' }`,
+				`  if (-not $img) { $img = 'MOUNTED:' + $part.DiskNumber }`,
+				`  Write-Output $img`,
+				`}`,
+				"exit 0",
 			].join("; ");
 			try {
 				const res = await runPs(script, `check mount "${mountPoint}"`);
-				return res.stdout.includes("MOUNTED");
+				const out = res.stdout.trim();
+				return out.length > 0 ? out : undefined;
 			} catch {
-				return false;
+				return undefined;
 			}
 		},
 	};
@@ -1243,6 +1404,10 @@ function createMacOsMountController(): SnapshotMountController {
 		},
 
 		async isMounted(mountPoint: string): Promise<boolean> {
+			return (await this.mountedImagePath!(mountPoint)) !== undefined;
+		},
+
+		async mountedImagePath(mountPoint: string): Promise<string | undefined> {
 			let target: string;
 			try {
 				target = await realpath(mountPoint);
@@ -1250,16 +1415,43 @@ function createMacOsMountController(): SnapshotMountController {
 				target = resolve(mountPoint);
 			}
 			try {
+				const info = await runCommandAsync("hdiutil", ["info"]);
+				if (info.exitCode === 0) {
+					let currentImagePath: string | undefined;
+					for (const line of info.stdout.split("\n")) {
+						if (line.startsWith("image-path")) {
+							const colon = line.indexOf(":");
+							if (colon >= 0 && line.slice("image-path".length, colon).trim() === "") {
+								const value = line.slice(colon + 1).trim();
+								if (value.length > 0) currentImagePath = value;
+								continue;
+							}
+						}
+						if (line.startsWith("===")) {
+							currentImagePath = undefined;
+							continue;
+						}
+						const cols = line.split("\t");
+						const mp = cols[cols.length - 1]?.trim();
+						if (mp && mp === target && currentImagePath) {
+							return await realpath(currentImagePath).catch(() => resolve(currentImagePath!));
+						}
+					}
+				}
+			} catch {
+				// Fall back to mount table check below.
+			}
+			try {
 				const res = await runCommandAsync("mount", []);
-				if (res.exitCode !== 0) return false;
+				if (res.exitCode !== 0) return undefined;
 				for (const line of res.stdout.split("\n")) {
-					const match = line.match(/^.+ on (.+) \(/u);
-					if (match?.[1] === target) return true;
+					const match = line.match(/^(.+) on (.+) \(/u);
+					if (match?.[2] === target) return match[1];
 				}
 			} catch {
 				// Best-effort mount lookup.
 			}
-			return false;
+			return undefined;
 		},
 	};
 }

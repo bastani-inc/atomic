@@ -107,6 +107,7 @@ import {
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/u;
 const SAFE_SNAPSHOT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 const MAX_MANIFEST_IMAGE_BYTES = 1024 * 1024 * 1024 * 1024; // 1 TiB upper bound against hostile manifests
+const MAX_MANIFEST_JSON_BYTES = 64 * 1024 * 1024; // 64 MiB upper bound before buffering a manifest into memory
 
 export function assertValidSnapshotId(snapshotId: string): string {
 	if (
@@ -220,6 +221,41 @@ export function assertHeadMatchesManifest(
 		throw new SnapshotError({
 			code: "corrupt",
 			message: `Chain "${chain}" head points to manifest "${manifest.snapshotId}" belonging to chain "${manifest.chain}".`,
+			retryable: false,
+		});
+	}
+}
+
+export function assertHistoryRecordMatchesManifest(
+	chain: string,
+	record: Pick<SnapshotGenerationRecord, "generation" | "snapshotId" | "baseId">,
+	manifest: BlockdiffImageManifestV3,
+): void {
+	if (manifest.snapshotId !== record.snapshotId) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `History record for chain "${chain}" generation ${record.generation} names snapshot "${record.snapshotId}", but manifest declares "${manifest.snapshotId}".`,
+			retryable: false,
+		});
+	}
+	if (manifest.generation !== record.generation) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `History record for chain "${chain}" generation ${record.generation} disagrees with manifest "${manifest.snapshotId}" generation (${manifest.generation}).`,
+			retryable: false,
+		});
+	}
+	if (manifest.baseId !== record.baseId || manifest.base.baseId !== record.baseId) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `History record for chain "${chain}" generation ${record.generation} names base "${record.baseId}", but manifest "${manifest.snapshotId}" declares "${manifest.baseId}".`,
+			retryable: false,
+		});
+	}
+	if (manifest.chain !== undefined && manifest.chain !== chain) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `History record for chain "${chain}" generation ${record.generation} points to manifest "${manifest.snapshotId}" belonging to chain "${manifest.chain}".`,
 			retryable: false,
 		});
 	}
@@ -425,7 +461,29 @@ export async function loadImageManifestV3(
 			retryable: false,
 		});
 	}
-	const raw = await getManifest(store, snapshotId, { expectedSha256, signal });
+	const manifestKey = manifestObjectKey(snapshotId);
+	let manifestMeta: Awaited<ReturnType<SnapshotObjectStore["head"]>>;
+	let raw: Uint8Array | undefined;
+	try {
+		manifestMeta = await store.head(manifestKey, { signal });
+		if (!manifestMeta) {
+			throw new SnapshotError({
+				code: "corrupt",
+				message: `Snapshot manifest "${snapshotId}" is missing from storage.`,
+				retryable: false,
+			});
+		}
+		if (manifestMeta.size > MAX_MANIFEST_JSON_BYTES) {
+			throw new SnapshotError({
+				code: "corrupt",
+				message: `Snapshot manifest "${snapshotId}" is ${manifestMeta.size} bytes, exceeding the ${MAX_MANIFEST_JSON_BYTES}-byte manifest limit.`,
+				retryable: false,
+			});
+		}
+		raw = await getManifest(store, snapshotId, { expectedSha256, signal });
+	} catch (error) {
+		throw toSnapshotError(error);
+	}
 	if (!raw) {
 		throw new SnapshotError({
 			code: "corrupt",
@@ -444,6 +502,14 @@ export async function loadImageManifestV3(
 			cause: error,
 		});
 	}
+	return validateImageManifestV3(parsed, snapshotId);
+}
+
+/** Validates an in-memory or parsed Manifest v3 payload before publication or restore. */
+export function validateImageManifestV3(
+	parsed: Partial<BlockdiffImageManifestV3>,
+	snapshotId: string,
+): BlockdiffImageManifestV3 {
 	const failCorrupt = (detail: string): never => {
 		throw new SnapshotError({
 			code: "corrupt",
@@ -883,6 +949,7 @@ export async function prepareSnapshotBase(
 		return await buildAndUploadSnapshotBase(store, {
 			baseCacheDir: config.baseCacheDir,
 			imageSizeBytes: options.imageSizeBytes ?? config.imageSizeBytes,
+			maxImageBytes: config.imageSizeBytes,
 			compression: config.compression,
 			repoUrl: options.repoUrl,
 			ref: options.ref,
@@ -894,6 +961,8 @@ export async function prepareSnapshotBase(
 			env: options.env,
 			signal: options.signal,
 		});
+	} catch (error) {
+		throw toSnapshotError(error);
 	} finally {
 		await store.close();
 	}
@@ -930,11 +999,14 @@ export async function ensureSnapshotBase(
 		}
 		const ensured = await ensureLocalBaseImage(store, base, {
 			baseCacheDir: config.baseCacheDir,
+			maxImageBytes: config.imageSizeBytes,
 			verifyBase: options.verifyBase,
 			onProgress: options.onProgress,
 			signal: options.signal,
 		});
 		return { base, localBasePath: ensured.filePath, cacheHit: ensured.cacheHit };
+	} catch (error) {
+		throw toSnapshotError(error);
 	} finally {
 		await store.close();
 	}
@@ -984,6 +1056,7 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 		}
 		const ensured = await ensureLocalBaseImage(baseStore, base, {
 			baseCacheDir: config.baseCacheDir,
+			maxImageBytes: config.imageSizeBytes,
 			onProgress: options.onProgress,
 			signal: options.signal,
 		});
@@ -1466,13 +1539,27 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				baseRef = await loadBaseRefFromStore(baseStore, targetBaseId, options.signal);
 			}
 			// When using a separate read-only base store, always verify the remote compact base object
-			// still exists before publishing a head that names it (even on a warm local base cache hit).
+			// still exists and matches its recorded size (and checksum when returned by HEAD) before
+			// publishing a head that names it (even on a warm local base cache hit).
 			if (hasExternalBaseStore) {
 				const remoteBaseMeta = await baseStore.head(baseRef.compactKey, { signal: options.signal });
 				if (!remoteBaseMeta) {
 					throw new SnapshotError({
 						code: "base-unavailable",
 						message: `Prepared base object "${baseRef.compactKey}" for base "${baseRef.baseId}" is missing from base storage.`,
+						retryable: false,
+					});
+				}
+				if (
+					remoteBaseMeta.size !== baseRef.compactBytes ||
+					(remoteBaseMeta.sha256 !== undefined && remoteBaseMeta.sha256 !== baseRef.compactSha256)
+				) {
+					throw new SnapshotError({
+						code: "corrupt",
+						message:
+							`Prepared base object "${baseRef.compactKey}" for base "${baseRef.baseId}" in base storage ` +
+							`has size ${remoteBaseMeta.size} bytes (expected ${baseRef.compactBytes} bytes)` +
+							`${remoteBaseMeta.sha256 && remoteBaseMeta.sha256 !== baseRef.compactSha256 ? " and mismatched SHA-256" : ""}; refusing to publish.`,
 						retryable: false,
 					});
 				}
@@ -1511,6 +1598,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			} else {
 				const ensured = await ensureLocalBaseImage(baseStore, baseRef, {
 					baseCacheDir: config.baseCacheDir,
+					maxImageBytes: config.imageSizeBytes,
 					signal: options.signal,
 				});
 				localBasePath = ensured.filePath;
@@ -1527,6 +1615,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			const built = await buildAndUploadSnapshotBase(store, {
 				baseCacheDir: config.baseCacheDir,
 				imageSizeBytes: config.imageSizeBytes,
+				maxImageBytes: config.imageSizeBytes,
 				compression: config.compression,
 				sourceImagePath: resolve(options.baseImagePath!),
 				mountController: controller,
@@ -1994,6 +2083,14 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			...(keptHistory.length > 0 ? { history: keptHistory } : {}),
 			blobs: manifestBlobs,
 		};
+		if (created.targetSize > config.imageSizeBytes) {
+			throw new SnapshotError({
+				code: "image-too-large",
+				message: `Worktree image is ${created.targetSize} bytes, exceeding snapshots.imageSizeBytes (${config.imageSizeBytes} bytes, ${config.imageSizeBytesSource}). Raise snapshots.imageSizeBytes to save it.`,
+				retryable: false,
+			});
+		}
+		validateImageManifestV3(manifest, snapshotId);
 		const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
 		const expectedManifestSha256 = sha256Bytes(manifestBytes);
 		// Record pending save intent BEFORE head CAS so a crash or lost reply after CAS succeeds

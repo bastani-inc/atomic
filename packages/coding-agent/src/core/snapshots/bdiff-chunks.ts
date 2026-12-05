@@ -32,7 +32,7 @@ const BDIFF_MAGIC = Buffer.from("BDIFFv1\0", "ascii");
 const BLOCK_SIZE = 4096;
 const HEADER_FIXED_BYTES = 32;
 const REASSEMBLE_STREAM_COPY_BYTES = 1024 * 1024;
-const MAX_REASSEMBLE_IN_FLIGHT_BYTES = 128 * 1024 * 1024;
+const MAX_REASSEMBLE_IN_FLIGHT_BYTES = 32 * 1024 * 1024;
 export const DEFAULT_BDIFF_CHUNK_SIZE_BYTES = 8 * 1024 * 1024;
 
 export interface ParsedBdiffHeader {

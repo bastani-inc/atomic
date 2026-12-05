@@ -163,6 +163,8 @@ export function toSnapshotError(error: unknown): SnapshotError {
 			"encryption-key-invalid": "invalid-setting",
 			"invalid-key": "corrupt",
 			"not-found": "corrupt",
+			"storage-not-found": "bad-storage-url",
+			"request-rejected": "io",
 			"precondition-failed": "chain-conflict",
 			unsupported: "io",
 		};
@@ -264,7 +266,9 @@ export interface SnapshotMountController {
 		readonly format: WorktreeImageFormat;
 		readonly signal?: AbortSignal;
 	}): Promise<void>;
-	isMounted?(mountPoint: string): Promise<boolean>;
+	isMounted?(mountPoint: string, expectedImagePath?: string): Promise<boolean>;
+	/** Returns the actual backing image path (or device) currently mounted at `mountPoint`, or `undefined` if not mounted. */
+	mountedImagePath?(mountPoint: string): Promise<string | undefined>;
 }
 
 /** Content-addressed prepared repository base metadata stored at `bases/<baseId>.json`. */

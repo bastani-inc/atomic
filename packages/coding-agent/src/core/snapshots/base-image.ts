@@ -491,16 +491,44 @@ export async function ensureLocalBaseImage(
 	>,
 	options: {
 		readonly baseCacheDir: string;
+		readonly maxImageBytes?: number;
 		readonly verifyBase?: boolean;
 		readonly onProgress?: (progress: SnapshotRestoreProgress) => void;
 		readonly signal?: AbortSignal;
 	},
 ): Promise<{ readonly filePath: string; readonly cacheHit: boolean }> {
 	assertValidBase(base, "snapshot metadata");
-	const cacheDir = baseCacheDirForStore(options.baseCacheDir, store.url);
+	if (options.maxImageBytes !== undefined && base.imageBytes > options.maxImageBytes) {
+		throw new SnapshotError({
+			code: "image-too-large",
+			message: `Base "${base.baseId}" is ${base.imageBytes} bytes, exceeding snapshots.imageSizeBytes (${options.maxImageBytes} bytes). Raise snapshots.imageSizeBytes to use it.`,
+			retryable: false,
+		});
+	}
+	const storeNamespace = (store as { readonly cacheNamespace?: string }).cacheNamespace ?? store.url;
+	const cacheDir = baseCacheDirForStore(options.baseCacheDir, storeNamespace);
 	await sweepDeadBaseCacheTemps(options.baseCacheDir, cacheDir);
 	const destPath = cachedBaseImagePath(cacheDir, base.rawSha256, base.imageFormat);
 	const stampPath = cachedBaseStampPath(cacheDir, base.rawSha256);
+
+	// When using host-scoped credentials, verify this credential can access `base.compactKey` and that
+	// the remote compact object matches expected length/checksum before serving a shared local cache hit.
+	const authorizeCacheHit = async (): Promise<void> => {
+		if (!store.usesHostCredential) return;
+		const remoteMeta = await store.head(base.compactKey, { signal: options.signal });
+		if (!remoteMeta) {
+			throw new SnapshotError({
+				code: "base-unavailable",
+				message: `Base image object "${base.compactKey}" for base "${base.baseId}" is missing from snapshot storage.`,
+				retryable: false,
+			});
+		}
+		if (remoteMeta.size !== base.compactBytes || (remoteMeta.sha256 && remoteMeta.sha256 !== base.compactSha256)) {
+			throw corruptBase(
+				`Base image object "${base.compactKey}" for base "${base.baseId}" does not match its recorded size or checksum in storage.`,
+			);
+		}
+	};
 
 	// 1. Check read-only base cache with full stat stamp.
 	try {
@@ -513,6 +541,7 @@ export async function ensureLocalBaseImage(
 			sameBackingFileStamp(liveStamp, savedStamp);
 
 		if (stampMatches && !options.verifyBase) {
+			await authorizeCacheHit();
 			if (
 				savedStamp.verifiedAtMs === undefined ||
 				Date.now() - savedStamp.verifiedAtMs >= BASE_IDLE_REVERIFY_INTERVAL_MS
@@ -525,6 +554,7 @@ export async function ensureLocalBaseImage(
 		// Stat changed or explicit --verify-base: re-hash to verify integrity.
 		const rehashed = await sha256FileStreaming(destPath, options.signal);
 		if (rehashed.size === base.imageBytes && rehashed.sha256 === base.rawSha256) {
+			await authorizeCacheHit();
 			if (process.platform !== "win32") {
 				await chmod(destPath, 0o444);
 			}
@@ -542,7 +572,10 @@ export async function ensureLocalBaseImage(
 		// Corrupt cached base: remove before re-downloading.
 		await unlink(destPath).catch(() => {});
 		await unlink(stampPath).catch(() => {});
-	} catch {
+	} catch (error) {
+		if (error instanceof SnapshotError || (error instanceof Error && error.name === "SnapshotStoreError")) {
+			throw error;
+		}
 		// Cache miss: download and reconstruct below.
 	}
 
@@ -607,11 +640,13 @@ export async function ensureLocalBaseImage(
 			const applied = await native.blockdiffApply({
 				bdiffInput: rawBdiffPath,
 				targetFile: tempImgPath,
-				verify: false,
+				verify: true,
 			});
-			if (applied.targetSize !== base.imageBytes) {
+			if (applied.targetSize !== base.imageBytes || applied.targetSha256 !== base.rawSha256) {
 				throw corruptBase(
-					`Materialized base "${base.baseId}" is ${applied.targetSize} bytes; expected ${base.imageBytes} bytes.`,
+					`Materialized base "${base.baseId}" checksum/size mismatch ` +
+						`(got ${applied.targetSize} bytes / ${applied.targetSha256 ?? "none"}, ` +
+						`expected ${base.imageBytes} bytes / ${base.rawSha256}).`,
 				);
 			}
 			if (process.platform !== "win32") {
@@ -709,6 +744,7 @@ export async function buildAndUploadSnapshotBase(
 	options: {
 		readonly baseCacheDir: string;
 		readonly imageSizeBytes: number;
+		readonly maxImageBytes?: number;
 		readonly compression: SnapshotCompressionMode;
 		readonly repoUrl?: string;
 		readonly ref?: string;
@@ -722,6 +758,14 @@ export async function buildAndUploadSnapshotBase(
 	},
 ): Promise<{ readonly base: BlockdiffImageBaseRef; readonly localBasePath: string }> {
 	const format = platformImageFormat();
+	const effectiveMaxImageBytes = Math.min(options.maxImageBytes ?? MAX_BASE_IMAGE_BYTES, MAX_BASE_IMAGE_BYTES);
+	if (!options.sourceImagePath && options.imageSizeBytes > effectiveMaxImageBytes) {
+		throw new SnapshotError({
+			code: "image-too-large",
+			message: `Requested base image size ${options.imageSizeBytes} bytes exceeds snapshots.imageSizeBytes (${effectiveMaxImageBytes} bytes). Raise snapshots.imageSizeBytes (up to 1 TiB) to build a larger base.`,
+			retryable: false,
+		});
+	}
 	const controller = options.mountController ?? createDefaultMountController();
 	await sweepDeadBaseCacheTemps(options.baseCacheDir, baseCacheDirForStore(options.baseCacheDir, store.url));
 	const tmpRoot = join(options.baseCacheDir, ".tmp");
@@ -772,10 +816,10 @@ export async function buildAndUploadSnapshotBase(
 
 		await fdatasyncFile(imagePath);
 		const rawHash = await sha256FileStreaming(imagePath, options.signal);
-		if (rawHash.size > MAX_BASE_IMAGE_BYTES) {
+		if (rawHash.size > effectiveMaxImageBytes) {
 			throw new SnapshotError({
 				code: "image-too-large",
-				message: `The base image is ${rawHash.size} bytes; prepared bases can be at most 1 TiB (${MAX_BASE_IMAGE_BYTES} bytes).`,
+				message: `The base image is ${rawHash.size} bytes, exceeding the configured maximum (${effectiveMaxImageBytes} bytes; hard cap 1 TiB).`,
 				retryable: false,
 			});
 		}
@@ -836,9 +880,10 @@ export async function buildAndUploadSnapshotBase(
 			}
 		}
 
+		const storeNamespace = (store as { readonly cacheNamespace?: string }).cacheNamespace ?? store.url;
 		const localBasePath = await installHashedBaseImage(
 			imagePath,
-			baseCacheDirForStore(options.baseCacheDir, store.url),
+			baseCacheDirForStore(options.baseCacheDir, storeNamespace),
 			format,
 			{ rawSha256: base.rawSha256, imageBytes: base.imageBytes },
 		);

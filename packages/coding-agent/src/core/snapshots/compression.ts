@@ -267,8 +267,8 @@ export async function decompressFileZstd(
 		ownsTemp = true;
 		const sink = output;
 		await pipeline(
-			createReadStream(srcPath),
-			createZstdDecompress(),
+			createReadStream(srcPath, { highWaterMark: 4096 }),
+			createZstdDecompress({ chunkSize: 16 * 1024 }),
 			async (chunks: AsyncIterable<Buffer>) => {
 				for await (const chunk of chunks) {
 					size += chunk.byteLength;

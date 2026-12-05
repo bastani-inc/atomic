@@ -59,7 +59,7 @@ const HELP = `Usage:
   ${APP_NAME} snapshots list [--worktree <dir>] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
   ${APP_NAME} snapshots rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--chain <chain-id>] [--force] [--expect <json|str>] [--mount-helper <path>] [--into <dir>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
   ${APP_NAME} snapshots fork (--from-chain <chain-id> [--generation <n>] | --new-chain) [--chain <new-chain-id>] [--from-storage <url>] [--from-credential-file <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--into <dir>] [--json]
-  ${APP_NAME} snapshots collect [--dry-run] [--grace <seconds>] [--no-active-writers] [--storage <url>] [--json]
+  ${APP_NAME} snapshots collect [--dry-run] [--grace <seconds>] [--no-active-writers] [--storage <url>] [--credential-file <path>] [--json]
 
 Commands:
   status   Show whether worktree snapshots are turned on and whether they are being saved, the storage URL, the
@@ -1489,6 +1489,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 		let asJson = false;
 		let graceSeconds = DEFAULT_SNAPSHOT_GRACE_SECONDS;
 		let storageOverride: string | undefined;
+		let credFileOverride: string | undefined;
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
 			if (arg === "--dry-run") dryRun = true;
@@ -1504,8 +1505,11 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 					);
 				}
 				graceSeconds = Number(raw);
-			} else if (arg === "--storage") {
+			} else if (arg === "--storage" || arg === "--snapshots-storage") {
 				storageOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+				credFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--help" || arg === "-h") {
 				out(HELP.trimEnd());
@@ -1523,6 +1527,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 					agentDir: context.agentDir,
 					cli: {
 						...(storageOverride !== undefined ? { storage: storageOverride } : {}),
+						...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
 					},
 				},
 				{ requireStorageWhenEnabled: false },

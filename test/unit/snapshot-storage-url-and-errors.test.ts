@@ -633,6 +633,9 @@ describe("snapshot storage URL canonical form and error text", () => {
 			assert.equal(config.storage, undefined);
 			assert.equal(config.storageError?.code, "bad-storage-url");
 			assert.equal(config.storageError?.source, "env");
+			assert.throws(() =>
+				resolveSnapshotStorageConfig({ env: { ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_STORAGE: inside } }),
+			);
 		}
 	});
 

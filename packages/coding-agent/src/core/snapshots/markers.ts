@@ -11,6 +11,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, unlink } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { sleepFor } from "@bastani/atomic-timers";
 import type { BackingFileStatStamp } from "./image-platform.js";
 import { type BlockdiffActiveEngine, SnapshotError, type WorktreeImageFormat } from "./types.js";
 
@@ -90,7 +91,13 @@ export interface WorktreeRestoreMarker {
 	readonly chain: string;
 	readonly snapshotId: string;
 	readonly generation: number;
+	readonly targetImagePath?: string;
 	readonly backupImagePath?: string;
+	/**
+	 * `"staged"`: written before unmount/dirty checks; never authorizes bypassing dirty guards.
+	 * `"swapping"`: written immediately before renaming the live target image to backup / installing staged.
+	 */
+	readonly phase?: "staged" | "swapping";
 	readonly startedAt: string;
 }
 
@@ -331,7 +338,7 @@ export async function sweepStalePidTempEntries(dir: string, prefix: string): Pro
 
 /**
  * Removes the temporary images and marker files a killed process left beside a worktree image: clone, checkpoint,
- * mkfs and clean images, quick-copy probes and half-written markers. Only entries whose process ID is no longer running.
+ * mkfs, clean and log-cleaning images, quick-copy probes and half-written markers. Only entries whose process ID is no longer running.
  */
 export async function sweepStaleImageTempFiles(dirs: readonly string[]): Promise<void> {
 	for (const dir of new Set(dirs)) {
@@ -341,6 +348,7 @@ export async function sweepStaleImageTempFiles(dirs: readonly string[]): Promise
 			".atomic-mkfs-",
 			".atomic-clean-",
 			".atomic-copy-probe-",
+			".atomic-logclean-",
 			".atomic-marker-",
 		]) {
 			await sweepStalePidTempEntries(dir, prefix);
@@ -365,6 +373,7 @@ export async function readRestoreMarker(stateDir: string): Promise<WorktreeResto
 			chain: "",
 			snapshotId: "",
 			generation: 0,
+			phase: "swapping",
 			startedAt: new Date(0).toISOString(),
 		};
 	} catch (error) {
@@ -382,5 +391,56 @@ export async function clearRestoreMarker(stateDir: string): Promise<void> {
 		await unlink(restoreMarkerPath(stateDir));
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+	}
+}
+
+const RESTORE_LOCK_FILENAME = ".restore.lock";
+const RESTORE_LOCK_WAIT_MS = 15_000;
+const RESTORE_LOCK_POLL_MS = 25;
+
+/**
+ * Serializes local restore operations touching the same worktree state slot across processes and
+ * concurrent in-process calls, reclaiming stale lock files owned by dead PIDs.
+ */
+export async function withRestoreSlotLock<T>(stateDir: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+	await mkdir(stateDir, { recursive: true });
+	const lockPath = join(stateDir, RESTORE_LOCK_FILENAME);
+	const token = `${process.pid}:${randomUUID()}`;
+	const deadline = Date.now() + RESTORE_LOCK_WAIT_MS;
+	for (;;) {
+		signal?.throwIfAborted();
+		try {
+			const handle = await open(lockPath, "wx", 0o600);
+			try {
+				await handle.writeFile(token, "utf8");
+			} finally {
+				await handle.close();
+			}
+			break;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+			const raw = await readFile(lockPath, "utf8").catch(() => "");
+			const ownerPid = Number(raw.split(":")[0]);
+			if (Number.isSafeInteger(ownerPid) && ownerPid > 0 && !isProcessAlive(ownerPid)) {
+				await unlink(lockPath).catch(() => {});
+				continue;
+			}
+			if (Date.now() >= deadline) {
+				throw new SnapshotError({
+					code: "busy",
+					message: `Another snapshot restore is currently updating "${stateDir}". Wait for it to finish and retry.`,
+					retryable: true,
+				});
+			}
+			await sleepFor(RESTORE_LOCK_POLL_MS);
+		}
+	}
+	try {
+		return await fn();
+	} finally {
+		const current = await readFile(lockPath, "utf8").catch(() => "");
+		if (current === token) {
+			await unlink(lockPath).catch(() => {});
+		}
 	}
 }

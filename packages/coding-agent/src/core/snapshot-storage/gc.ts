@@ -1038,18 +1038,32 @@ export async function collectSnapshotStoreGarbage(
 		};
 
 		/**
-		 * Reads a manifest a live head or its history names and checks it against the SHA-256 recorded for it.
-		 * Without it the collector cannot tell which objects that snapshot still needs, so a missing or
-		 * different manifest stops the collection before anything is deleted.
+		 * Reads a manifest a live head or its history names and checks it against the SHA-256,
+		 * chain, and generation recorded for it. Without it the collector cannot tell which objects
+		 * that snapshot still needs, so a missing or mismatched manifest stops the collection before
+		 * anything is deleted.
 		 */
-		const readReachableManifest = async (manifestKey: string, expectedSha256: string, namedBy: string) => {
+		const readReachableManifest = async (
+			manifestKey: string,
+			expectedSha256: string,
+			namedBy: string,
+			expected?: { readonly chain?: string; readonly generation?: number },
+		) => {
 			const entry = await readManifestCached(manifestKey);
-			const problem =
-				entry === undefined
-					? "is missing"
-					: entry.sha256 !== expectedSha256
-						? "does not match the SHA-256 recorded for it"
-						: undefined;
+			let problem: string | undefined;
+			if (entry === undefined) {
+				problem = "is missing";
+			} else if (entry.sha256 !== expectedSha256) {
+				problem = "does not match the SHA-256 recorded for it";
+			} else if (expected?.chain !== undefined && entry.chain !== undefined && entry.chain !== expected.chain) {
+				problem = `belongs to chain "${entry.chain}" instead of "${expected.chain}"`;
+			} else if (
+				expected?.generation !== undefined &&
+				entry.version === 3 &&
+				entry.generation !== expected.generation
+			) {
+				problem = `has generation ${String(entry.generation)} instead of ${expected.generation}`;
+			}
 			if (entry === undefined || problem !== undefined) {
 				throw new SnapshotStoreError({
 					code: "corrupt",
@@ -1070,7 +1084,7 @@ export async function collectSnapshotStoreGarbage(
 		const historyManifests = (
 			manifestKey: string,
 			raw: Uint8Array,
-		): { readonly key: string; readonly sha256: string }[] => {
+		): { readonly key: string; readonly sha256: string; readonly generation?: number }[] => {
 			let parsed: { readonly version?: unknown; readonly history?: unknown };
 			try {
 				parsed = JSON.parse(new TextDecoder().decode(raw)) as typeof parsed;
@@ -1084,6 +1098,7 @@ export async function collectSnapshotStoreGarbage(
 			}
 			return parsed.history.map((record: unknown) => {
 				const entry = (typeof record === "object" && record !== null ? record : {}) as {
+					readonly generation?: unknown;
 					readonly snapshotId?: unknown;
 					readonly manifestKey?: unknown;
 					readonly manifestSha256?: unknown;
@@ -1093,14 +1108,22 @@ export async function collectSnapshotStoreGarbage(
 					key === undefined ||
 					entry.manifestKey !== key ||
 					typeof entry.manifestSha256 !== "string" ||
-					!SHA256_HEX.test(entry.manifestSha256)
+					!SHA256_HEX.test(entry.manifestSha256) ||
+					(entry.generation !== undefined &&
+						(typeof entry.generation !== "number" ||
+							!Number.isSafeInteger(entry.generation) ||
+							entry.generation < 1))
 				) {
 					throw corruptMark(
 						manifestKey,
 						`Snapshot manifest "${manifestKey}" has a history record that does not name a valid manifest`,
 					);
 				}
-				return { key, sha256: entry.manifestSha256 };
+				return {
+					key,
+					sha256: entry.manifestSha256,
+					...(typeof entry.generation === "number" ? { generation: entry.generation } : {}),
+				};
 			});
 		};
 
@@ -1127,7 +1150,12 @@ export async function collectSnapshotStoreGarbage(
 			for (const baseMeta of baseMetas) {
 				options.signal?.throwIfAborted();
 				const rawBase = await store.get(baseMeta.key, { signal: options.signal });
-				if (rawBase === undefined) continue;
+				if (rawBase === undefined) {
+					throw corruptMark(
+						baseMeta.key,
+						`Prepared base record "${baseMeta.key}" vanished during garbage collection`,
+					);
+				}
 				liveKeys.add(extractBaseCompactKey(rawBase, store.url, baseMeta.key));
 			}
 
@@ -1136,18 +1164,25 @@ export async function collectSnapshotStoreGarbage(
 			for (const headMeta of headMetas) {
 				options.signal?.throwIfAborted();
 				const rawHead = await store.get(headMeta.key, { signal: options.signal });
-				if (rawHead === undefined) continue;
+				if (rawHead === undefined) {
+					throw corruptMark(headMeta.key, `Chain head "${headMeta.key}" vanished during garbage collection`);
+				}
 				const head = parseHead(headMeta.key, rawHead);
-				liveHeadGenByChain.set(HEAD_OBJECT_KEY.exec(headMeta.key)![1]!, head.generation);
+				const chainId = HEAD_OBJECT_KEY.exec(headMeta.key)![1]!;
+				liveHeadGenByChain.set(chainId, head.generation);
 				reachableChainManifests.add(head.manifestKey);
 				prunableManifestCandidates.delete(head.manifestKey);
 				const headManifestEntry = await readReachableManifest(
 					head.manifestKey,
 					head.manifestSha256,
 					`chain head "${headMeta.key}"`,
+					{ chain: chainId, generation: head.generation },
 				);
 				for (const record of historyManifests(head.manifestKey, headManifestEntry.raw)) {
-					await readReachableManifest(record.key, record.sha256, `the history in "${head.manifestKey}"`);
+					await readReachableManifest(record.key, record.sha256, `the history in "${head.manifestKey}"`, {
+						chain: chainId,
+						...(record.generation !== undefined ? { generation: record.generation } : {}),
+					});
 					reachableChainManifests.add(record.key);
 					prunableManifestCandidates.delete(record.key);
 				}
@@ -1158,7 +1193,9 @@ export async function collectSnapshotStoreGarbage(
 				if (processedManifests.has(manifestKey)) continue;
 				options.signal?.throwIfAborted();
 				const entry = await readManifestCached(manifestKey);
-				if (entry === undefined) continue;
+				if (entry === undefined) {
+					throw corruptMark(manifestKey, `Reachable manifest "${manifestKey}" vanished during garbage collection`);
+				}
 				const refs = extractManifestDataKeys(entry.raw, store.url, manifestKey);
 				for (const ref of refs) liveKeys.add(ref);
 				processedManifests.add(manifestKey);
