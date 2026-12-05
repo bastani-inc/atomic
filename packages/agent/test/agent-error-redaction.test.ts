@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import type { AssistantMessage } from "@bastani/atomic-ai/compat";
 import { createAssistantMessageEventStream } from "@bastani/atomic-ai/compat";
 import { describe, expect, it } from "vitest";
@@ -89,6 +90,66 @@ describe("Agent redactErrorText (#7062)", () => {
 				details: { status: 401, body: { message: "echo [redacted]", echoes: ["[redacted]", "invalid_api_key"] } },
 			},
 		]);
+	});
+
+	it("redacts the provider's snapshot that a message_update carries, and each diagnostic's name and code", async () => {
+		const streamFn: StreamFn = () => {
+			const stream = createAssistantMessageEventStream();
+			const partial: AssistantMessage = {
+				...failedMessage(),
+				stopReason: "stop",
+				errorMessage: undefined,
+				diagnostics: [
+					{
+						type: "provider_transport_recovered",
+						timestamp: 1,
+						error: { name: `Retry ${TOKEN}`, message: `reset by ${KEY}`, code: `E_${TOKEN}` },
+						details: { [`header ${KEY}`]: "x" },
+					},
+				],
+			};
+			queueMicrotask(() => {
+				stream.push({ type: "start", partial });
+				stream.push({ type: "text_start", contentIndex: 0, partial });
+				stream.push({ type: "done", reason: "stop", message: { ...partial, content: [] } });
+			});
+			return stream;
+		};
+		const agent = new Agent({ streamFn, redactErrorText });
+		const seen: string[] = [];
+		agent.subscribe((event) => {
+			seen.push(JSON.stringify(event));
+		});
+
+		await agent.prompt("hello");
+
+		assert.ok(seen.some((text) => text.includes('"assistantMessageEvent"')));
+		for (const text of seen) {
+			expect(text).not.toContain(KEY);
+			expect(text).not.toContain(TOKEN);
+		}
+		expect((agent.state.messages.at(-1) as AssistantMessage).diagnostics?.[0]).toEqual({
+			type: "provider_transport_recovered",
+			timestamp: 1,
+			error: { name: "Retry [redacted]", message: "reset by [redacted]", code: "E_[redacted]" },
+			details: { "header [redacted]": "x" },
+		});
+	});
+
+	it("redacts a message again for an agent with another redactor", async () => {
+		const shared = failedMessage();
+		const streamFn: StreamFn = () => {
+			const stream = createAssistantMessageEventStream();
+			queueMicrotask(() => stream.push({ type: "error", reason: "error", error: shared }));
+			return stream;
+		};
+		const first = new Agent({ streamFn, redactErrorText: (text) => text.replaceAll(KEY, "[first]") });
+		await first.prompt("hello");
+		const second = new Agent({ streamFn, redactErrorText: (text) => text.replaceAll(TOKEN, "[second]") });
+		await second.prompt("hello");
+
+		expect(shared.errorMessage).toBe("401 Incorrect API key provided: [first] (Authorization: Bearer [second])");
+		expect(JSON.stringify(shared.diagnostics)).not.toContain(TOKEN);
 	});
 
 	it("redacts the error text of a stream function that throws", async () => {
