@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { type LongTimeout, setLongTimeout } from "@bastani/atomic-timers";
 import { SNAPSHOT_CLOUD_STORAGE_DOCS_URL, SnapshotStoreError } from "./errors.js";
 import type { ResolvedProxyConfig } from "./proxy.js";
 
@@ -147,8 +148,6 @@ export class SnapshotIdleTimeoutError extends Error {
 }
 
 const REQUEST_BODY_CHUNK_BYTES = 64 * 1024;
-/** Longest delay `setTimeout` honors (about 24.8 days); a longer limit never fires in practice. */
-const MAX_TIMER_DELAY_MS = 2_147_483_647;
 /** Statuses whose responses carry no body; `new Response()` refuses a body for them. */
 const NULL_BODY_STATUSES = new Set([101, 103, 204, 205, 304]);
 
@@ -215,24 +214,28 @@ export async function snapshotHttpFetch(
 	idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
 ): Promise<Response> {
 	const [undici, dispatcher] = await Promise.all([import("undici"), getHttpDispatcher(proxy?.url, idleTimeoutMs)]);
-	const limitMs = Math.min(Math.max(1, idleTimeoutMs), MAX_TIMER_DELAY_MS);
+	const limitMs = Math.max(1, idleTimeoutMs);
 	const controller = new AbortController();
 	let idleError: SnapshotIdleTimeoutError | undefined;
-	let timer: ReturnType<typeof setTimeout> | undefined;
+	let timer: LongTimeout | undefined;
+	let deadline = 0;
+	const onDeadline = () => {
+		const remaining = deadline - performance.now();
+		if (remaining > 0) {
+			timer = setLongTimeout(onDeadline, remaining);
+			return;
+		}
+		timer = undefined;
+		idleError = new SnapshotIdleTimeoutError(idleTimeoutMs);
+		controller.abort(idleError);
+	};
 	const disarm = () => {
-		if (timer !== undefined) clearTimeout(timer);
+		timer?.clear();
 		timer = undefined;
 	};
 	const arm = () => {
-		if (timer !== undefined) {
-			timer.refresh();
-			return;
-		}
-		timer = setTimeout(() => {
-			timer = undefined;
-			idleError = new SnapshotIdleTimeoutError(idleTimeoutMs);
-			controller.abort(idleError);
-		}, limitMs);
+		deadline = performance.now() + limitMs;
+		timer ??= setLongTimeout(onDeadline, limitMs);
 	};
 	const parent = init.signal ?? undefined;
 	const onParentAbort = () => controller.abort(parent?.reason);
