@@ -194,7 +194,7 @@ Save the worktree state manually at any quiet point (when no agent turn is runni
 atomic snapshots save
 ```
 
-On Windows, macOS, and Linux when `snapshots.imageDir` isn't on XFS (`reflink=1`) or btrfs, saving detaches the worktree image, so shells, editors, and dev servers open inside the folder block `save` with `busy` (naming the blocking programs). Close them and run `save` from outside the worktree:
+On Windows, macOS, and Linux when `snapshots.imageDir` isn't on XFS (`reflink=1`) or btrfs, saving detaches the worktree image, saves, and mounts it again. If your shell is inside the worktree, Atomic refuses up front with `busy` and prints the exact `cd PARENT_DIR && atomic snapshots save ... --worktree WORKTREE_DIR` command to run from outside; on Windows and macOS, other shells, editors, and dev servers open inside the folder also block `save` with `busy` (naming the blocking programs). Close them and run `save` from outside the worktree:
 
 ```bash
 atomic snapshots save --worktree "$HOME/work/REPO_NAME"
@@ -279,7 +279,7 @@ The following table summarizes how worktree snapshots run on each operating syst
 | OS and filesystem | Image format | Diff engine (`auto`) | Privileges or helper | Automatic turn-end saves | Notes |
 | --- | --- | --- | --- | --- | --- |
 | **Linux, image folder supports reflink** (XFS `reflink=1`, btrfs, or overlayfs backed by XFS `reflink=1`) | `xfs-raw` (`.img`) | `metadata-only` (probe-verified) | Root (`sudo -n`) or `snapshots.mountHelper` | **On** (flush pending writes, brief freeze and reflink copy, immediate thaw) | Recommended for Linux hosts and workstations. Atomic probes `snapshots.imageDir` with a test reflink copy rather than guessing by filesystem name, so writes pause only for the flush and clone, never for diff or upload. Works on Ubuntu 22.04 (`xfsprogs 5.13`) and newer. |
-| **Linux, image folder can't reflink** (ext4, XFS `reflink=0`, tmpfs, NFS, SMB) | `xfs-raw` (`.img`) | `content` | Root (`sudo -n`) or `snapshots.mountHelper` | **Off** (saves when the session sleeps or closes with `release` or `keepMounted: false`) | Automatic turn-end saves stay off and live-mounted `atomic snapshots save` refuses with `no-quick-copy` so a save never freezes the worktree across a full content diff (`atomic snapshots status` notes this and recommends moving `snapshots.imageDir` to XFS `reflink=1` or btrfs). Release saves detach the image before diffing and remount it with your edits if diff, size check, upload, or head update fails. Sparse copies preserve holes so host disk usage stays proportional to written data. NFSv4.2 works correctly, though operations take minutes over network storage. |
+| **Linux, image folder can't reflink** (ext4, XFS `reflink=0`, tmpfs, NFS, SMB) | `xfs-raw` (`.img`) | `content` | Root (`sudo -n`) or `snapshots.mountHelper` | **Off** (saves on release, close, or manual `atomic snapshots save` from outside the worktree) | Automatic turn-end saves stay off so saves never freeze the worktree across a full content diff (`atomic snapshots status` notes this and recommends moving `snapshots.imageDir` to XFS `reflink=1` or btrfs). Running `atomic snapshots save` from outside the worktree detaches the image, saves, and mounts it again—refusing with `busy` and the exact `cd` command if your shell is inside (SDK live-mounted manual saves without `release` return `no-quick-copy`). Release saves detach the image before diffing and remount it with your edits if diff, size check, upload, or head update fails. Sparse copies preserve holes so host disk usage stays proportional to written data. NFSv4.2 works correctly, though operations take minutes over network storage. |
 | **Windows (NTFS, ReFS, Dev Drive)** | `vhdx-ntfs` (`.vhdx`) | `content` | Administrator shell or `snapshots.mountHelper` | **Off** (saves on release, close, or manual `save`; turn-end skips with a notice) | Uses built-in `diskpart` and Storage module `Mount-DiskImage` / `Dismount-DiskImage` (no Hyper-V PowerShell module required). Saving detaches the VHDX after locking the volume exclusively: if shells, editors, or dev servers still hold the worktree open, `save` refuses with `busy` naming the blocking programs without detaching. Close them and run `atomic snapshots save --worktree WORKTREE_DIR` from outside the folder, or pass `--force` to detach anyway (open programs keep dead handles and fail reads/writes until restarted). Atomic sets an explicit VHDX ACL before attaching so your user can write, and passes `safe.directory` to its own session Git shells without editing `~/.gitconfig` (if an external terminal reports `dubious ownership` on a worktree woken from another machine, run `git config --global --add safe.directory WORKTREE_DIR`). Because NTFS is case-insensitive, `base create --repo` refuses repositories with case-colliding paths (`path-collision`) naming each colliding group. `System Volume Information` and `$RECYCLE.BIN` are ignored by Git automatically. |
 | **macOS (APFS, HFS+)** | `apfs-sparseimage` (`.sparseimage`) | `content` | Unprivileged (`hdiutil`) | **Off** (saves on release, close, or manual `save`; turn-end skips with a notice) | Because `hdiutil` detaches the sparse image to save, shells, editors, and dev servers open inside the worktree block it with `busy` (naming the open processes); close them and run `atomic snapshots save --worktree "$HOME/work/REPO_NAME"` from outside the folder, or pass `--force` to force-detach (programs using the folder then lose open handles and fail writes). Images are formatted as **Case-sensitive APFS** (matching Linux and Git; note that the worktree is case-sensitive even when your startup disk isn't, so imports relying on case-insensitivity behave as on Linux CI), and only Unicode-normalization collisions are refused (`path-collision`). Place the worktree, `snapshots.imageDir`, and `snapshots.baseCacheDir` on the macOS startup disk (macOS refuses to mount disk images on some volumes such as exFAT or case-sensitive APFS volumes, and Atomic prints this requirement plainly). `.fseventsd`, `.Spotlight-V100`, `.Trashes`, and `.TemporaryItems` are ignored by Git automatically. |
 
@@ -289,6 +289,43 @@ Check which engine, image format, and turn-end mode Atomic selects for your dire
 atomic blockdiff probe .
 atomic snapshots status
 ```
+
+Inside a Linux container started without extra privileges, Atomic checks for `/dev/loop-control` and `CAP_SYS_ADMIN` up front and fails with `privileges` naming what is missing—run the container with `--privileged` or configure `snapshots.mountHelper` so the host mounts worktree images.
+
+### Faster Linux saves with an XFS (`reflink=1`) image directory
+
+On stock Linux ext4 hosts, snapshots save by detaching the image at session close (or when you run `atomic snapshots save --worktree DIR` from outside). Moving `snapshots.imageDir` and `snapshots.baseCacheDir` onto an XFS (`reflink=1`) volume unlocks **automatic turn-end saves during the session** (not only at close) and metadata-only diffs, because Atomic can copy-on-write clone the frozen image in milliseconds instead of detaching or reading every block.
+
+Use a spare disk (such as `/dev/nvme1n1`) or a loop-backed image file on your existing disk, mount it, and point Atomic at it:
+
+```bash
+# Option A: format a spare disk (replace /dev/nvme1n1 with your unmounted disk)
+sudo mkfs.xfs -m reflink=1 /dev/nvme1n1
+sudo mkdir -p /mnt/atomic-snapshots
+sudo mount /dev/nvme1n1 /mnt/atomic-snapshots
+
+# Option B: create a 50 GiB sparse XFS loop file on an existing ext4 disk
+truncate -s 50G "$HOME/atomic-snapshots-xfs.img"
+mkfs.xfs -m reflink=1 "$HOME/atomic-snapshots-xfs.img"
+sudo mkdir -p /mnt/atomic-snapshots
+sudo mount -o loop "$HOME/atomic-snapshots-xfs.img" /mnt/atomic-snapshots
+
+sudo chown -R "$USER:$USER" /mnt/atomic-snapshots
+mkdir -p /mnt/atomic-snapshots/images /mnt/atomic-snapshots/bases
+```
+
+Then set both directories in `~/.atomic/agent/settings.json` (keeping both on the same XFS filesystem lets `init` and `restore` reflink-clone bases directly):
+
+```json
+{
+  "snapshots": {
+    "imageDir": "/mnt/atomic-snapshots/images",
+    "baseCacheDir": "/mnt/atomic-snapshots/bases"
+  }
+}
+```
+
+Verify that `atomic snapshots status` reports `metadata-only` and turn-end saves enabled.
 
 ## What is saved and what is left out {#what-is-left-out}
 

@@ -529,20 +529,18 @@ Settings resolve from highest to lowest precedence across surfaces: **RPC** → 
 
 Atomic rejects secrets and host credential paths placed inside `settings.json` (`credential`, `credentials`, `credentialFile`, `baseCredential`, `baseCredentialFile`, `sas`, `sasToken`, `sasUrl`, `accessKey`, `accessKeyId`, `secretAccessKey`, `sessionToken`, `token`, `accessToken`, `password`, `connectionString`, `accountKey`, `encryptionKey`, and `encryption.key`) with `credential-in-config`. Supply short-lived host credentials through `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE` (and `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE`), CLI flags, SDK options, or RPC `set_snapshots`.
 
-If your `settings.json` contains snapshot or resume settings removed in 0.11.0, Atomic doesn't crash; `atomic snapshots status` prints one plain notice per key naming what replaces it. The following table lists every removed setting:
+If your `settings.json` contains snapshot or resume settings removed in 0.11.0, Atomic doesn't crash; `atomic snapshots status` prints one plain notice per key naming what replaces it:
 
-| Removed setting | Replacement |
-| --- | --- |
-| `snapshots.enabled` | Atomic 0.10's switch is ignored and no longer turns snapshots on, even if `snapshots.storage` is set. Run `atomic snapshots on --storage URL` (which writes `snapshots.on` and removes `snapshots.enabled`), or delete the key. |
-| `snapshots.includeUntracked`, `snapshots.includeIgnored` | Disk-image snapshots capture every file inside the mounted image, including untracked files and build artifacts. |
-| `snapshots.maxFileBytes`, `snapshots.maxSnapshotBytes` | Set `snapshots.imageSizeBytes` and `snapshots.maxDiffBytes`. |
-| `snapshots.exclude` | Disk-image snapshots capture the entire image. Keep credentials outside the mounted image and optionally enable `snapshots.encryption`. |
-| `snapshots.baseFrom` | Use `atomic snapshots base create`, `ensure`, or `seed` and `snapshots.baseCacheDir`. |
-| `snapshots.fullEvery` | Every disk-image snapshot diffs directly against its prepared base. |
-| `snapshots.pool` (`maxIdlePerRepository`) | Worktree images live under `snapshots.imageDir`. |
-| `snapshots.autoCollect`, `snapshots.collectIntervalSeconds` | Run `atomic snapshots collect` on an external schedule. |
-| `snapshots.graceSeconds` | Pass `--grace SECONDS` to `atomic snapshots collect`. |
-| `resume.setupCommand` | Move setup commands into `.atomic/blueprint.yaml` under `maintenance`. |
+- **`snapshots.enabled`:** Atomic 0.10's switch is ignored and no longer turns snapshots on, even if `snapshots.storage` is set. Run `atomic snapshots on --storage URL` (which writes `snapshots.on` and removes `snapshots.enabled`), or delete the key.
+- **`snapshots.includeUntracked`, `snapshots.includeIgnored`:** Disk-image snapshots capture every file inside the mounted image, including untracked files and build artifacts.
+- **`snapshots.maxFileBytes`, `snapshots.maxSnapshotBytes`:** Set `snapshots.imageSizeBytes` and `snapshots.maxDiffBytes`.
+- **`snapshots.exclude`:** Disk-image snapshots capture the entire image. Keep credentials outside the mounted image and optionally enable `snapshots.encryption`.
+- **`snapshots.baseFrom`:** Use `atomic snapshots base create`, `ensure`, or `seed` and `snapshots.baseCacheDir`.
+- **`snapshots.fullEvery`:** Every disk-image snapshot diffs directly against its prepared base.
+- **`snapshots.pool` (`maxIdlePerRepository`):** Worktree images live under `snapshots.imageDir`.
+- **`snapshots.autoCollect`, `snapshots.collectIntervalSeconds`:** Run `atomic snapshots collect` on an external schedule.
+- **`snapshots.graceSeconds`:** Pass `--grace SECONDS` to `atomic snapshots collect`.
+- **`resume.setupCommand`:** Move setup commands into `.atomic/blueprint.yaml` under `maintenance`.
 
 See [Save and restore worktree snapshots](/worktree-snapshots), [Store snapshots in the cloud](/worktree-snapshots/cloud-storage), and [Worktree snapshots reference](/worktree-snapshots/reference).
 
