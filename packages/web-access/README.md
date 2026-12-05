@@ -301,7 +301,7 @@ Store settings in `~/.atomic/web-search.json`. Every field is optional, and envi
     "enabled": true,
     "maxRepoSizeMB": 350,
     "cloneTimeoutSeconds": 30,
-    "clonePath": "/path/to/github-repos"
+    "clonePath": "CLONE_DIR"
   },
   "youtube": {
     "enabled": true,
@@ -324,6 +324,7 @@ Replace the following:
 - `EXA_KEY`: your Exa API key.
 - `PERPLEXITY_KEY`: your Perplexity AI API key.
 - `GEMINI_KEY`: your Google Gemini API key.
+- `CLONE_DIR`: the directory for cloned repositories (optional; omit it to use the default owner-only clone cache directory).
 
 The following table describes every configuration setting:
 
