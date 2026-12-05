@@ -3,6 +3,7 @@ import { afterEach, beforeEach, test } from "vitest";
 import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
 import { type BashToolDetails, createBashTool } from "../../packages/coding-agent/src/core/tools/bash.js";
 import { createPowerShellTool } from "../../packages/coding-agent/src/core/tools/powershell.js";
+import { makeTempDirectory, removeTempDirectory } from "../helpers/runtime.js";
 
 const BASH_KEEP_OPEN = process.platform === "darwin" ? "sleep 86400" : "sleep infinity";
 const BASH_HINT = `To keep a process running across calls, start it in a background call that stays open, such as \`agent-desktop launch <app>; ${BASH_KEEP_OPEN}\` with wait: { kind: "background" }, and stop that task with kill when you are done.`;
@@ -31,6 +32,17 @@ const START_SLEEP = `sleep 30 </dev/null >/dev/null 2>&1 & p=$!; ${untilStarted(
 const START_PING = `ping -n 30 127.0.0.1 >/dev/null 2>&1 & p=$!; shopt -s nocasematch; ${untilStarted("[[ $(cat /proc/$p/exename 2>/dev/null) == */ping ]]", "ping")}`;
 
 let owner: AgentTaskHost;
+const pingOutputs: string[] = [];
+
+/**
+ * A folder for the replies of the ping.exe processes a PowerShell call starts. Started with -NoNewWindow, ping.exe would
+ * otherwise write them to the call's own output, where one can land in the middle of a "pid N" line the test reads.
+ */
+function pingOutputFolder(): string {
+	const folder = makeTempDirectory("atomic-ping-output-");
+	pingOutputs.push(folder);
+	return folder;
+}
 
 beforeEach(() => {
 	owner = new AgentTaskHost({
@@ -42,6 +54,7 @@ beforeEach(() => {
 
 afterEach(async () => {
 	await owner.close("session-close");
+	for (const folder of pingOutputs.splice(0)) removeTempDirectory(folder);
 });
 
 function bash() {
@@ -199,9 +212,9 @@ test.runIf(windows)(
 
 test.runIf(windows)("powershell names a process left running in the call's job and ends it", async () => {
 	const tool = createPowerShellTool(process.cwd(), { taskOwner: owner.ownerBinding });
+	const output = pingOutputFolder();
 	const result = await tool.execute("call", {
-		command:
-			"$p = Start-Process -PassThru -NoNewWindow -FilePath ping.exe -ArgumentList '-n','30','127.0.0.1'; \"pid $($p.Id)\"",
+		command: `$p = Start-Process -PassThru -NoNewWindow -FilePath ping.exe -ArgumentList '-n','30','127.0.0.1' -RedirectStandardOutput '${output}\\ping.txt'; "pid $($p.Id)"`,
 		wait: FOREGROUND,
 	});
 	const text = textOf(result);
@@ -219,9 +232,9 @@ test.runIf(windows)(
 			wait: FOREGROUND,
 		});
 		assert.equal(textOf(helper).trim(), "done");
+		const output = pingOutputFolder();
 		const many = await tool.execute("call", {
-			command:
-				"1..5 | ForEach-Object { $p = Start-Process -PassThru -NoNewWindow -FilePath ping.exe -ArgumentList '-n','30','127.0.0.1'; \"pid $($p.Id)\" }",
+			command: `1..5 | ForEach-Object { $p = Start-Process -PassThru -NoNewWindow -FilePath ping.exe -ArgumentList '-n','30','127.0.0.1' -RedirectStandardOutput "${output}\\ping-$_.txt"; "pid $($p.Id)" }`,
 			wait: FOREGROUND,
 		});
 		const text = textOf(many);
