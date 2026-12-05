@@ -9,7 +9,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, open, readFile, realpath, rename, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { BackingFileStatStamp } from "./image-platform.js";
 import { type BlockdiffActiveEngine, SnapshotError, type WorktreeImageFormat } from "./types.js";
@@ -61,6 +61,7 @@ export async function assertConfinedImagePath(rootDir: string, candidatePath: st
 }
 
 export const CHAIN_MARKER_FILENAME = "chain.json";
+export const PENDING_SAVE_MARKER_FILENAME = "pending-save.json";
 export const RESTORE_MARKER_FILENAME = "restore.json";
 export const MOUNTS_INDEX_FILENAME = "mounts.json";
 
@@ -132,6 +133,10 @@ export function worktreeStateDir(imageDir: string, worktreeId: string): string {
 
 export function chainMarkerPath(stateDir: string): string {
 	return join(stateDir, CHAIN_MARKER_FILENAME);
+}
+
+export function pendingSaveMarkerPath(stateDir: string): string {
+	return join(stateDir, PENDING_SAVE_MARKER_FILENAME);
 }
 
 export function restoreMarkerPath(stateDir: string): string {
@@ -215,6 +220,81 @@ export async function readChainMarker(stateDir: string): Promise<WorktreeChainMa
 
 export async function writeChainMarker(stateDir: string, marker: WorktreeChainMarker): Promise<void> {
 	await writeJsonAtomic(chainMarkerPath(stateDir), marker);
+}
+
+export async function readPendingSaveMarker(stateDir: string): Promise<WorktreeChainMarker | undefined> {
+	try {
+		const raw = await readFile(pendingSaveMarkerPath(stateDir), "utf8");
+		const parsed = JSON.parse(raw) as Partial<WorktreeChainMarker>;
+		if (
+			parsed.version === 2 &&
+			typeof parsed.chain === "string" &&
+			typeof parsed.generation === "number" &&
+			Number.isSafeInteger(parsed.generation) &&
+			parsed.generation >= 1 &&
+			typeof parsed.snapshotId === "string" &&
+			parsed.snapshotId.length > 0 &&
+			typeof parsed.manifestSha256 === "string" &&
+			SHA256_HEX_PATTERN.test(parsed.manifestSha256) &&
+			typeof parsed.baseId === "string" &&
+			typeof parsed.baseRawSha256 === "string" &&
+			SHA256_HEX_PATTERN.test(parsed.baseRawSha256) &&
+			typeof parsed.imagePath === "string"
+		) {
+			return parsed as WorktreeChainMarker;
+		}
+		return undefined;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+		return undefined;
+	}
+}
+
+export async function writePendingSaveMarker(stateDir: string, marker: WorktreeChainMarker): Promise<void> {
+	await writeJsonAtomic(pendingSaveMarkerPath(stateDir), marker);
+}
+
+export async function clearPendingSaveMarker(stateDir: string): Promise<void> {
+	try {
+		await unlink(pendingSaveMarkerPath(stateDir));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+	}
+}
+
+function isProcessAlive(pid: number): boolean {
+	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+	if (pid === process.pid) return true;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException)?.code;
+		// EPERM means the process exists but belongs to another user; ESRCH means dead.
+		return code === "EPERM";
+	}
+}
+
+/**
+ * Reclaims stale temporary directories/files left behind by crashed save or restore processes
+ * whose PID is no longer alive (prefix format `<prefix><pid>-...`).
+ */
+export async function sweepStalePidTempEntries(dir: string, prefix: string): Promise<void> {
+	let names: string[];
+	try {
+		names = await readdir(dir);
+	} catch {
+		return;
+	}
+	for (const name of names) {
+		if (!name.startsWith(prefix)) continue;
+		const rest = name.slice(prefix.length);
+		const match = rest.match(/^(\d+)-/u);
+		if (!match) continue;
+		const pid = Number(match[1]);
+		if (isProcessAlive(pid)) continue;
+		await rm(join(dir, name), { recursive: true, force: true }).catch(() => {});
+	}
 }
 
 export async function readRestoreMarker(stateDir: string): Promise<WorktreeRestoreMarker | undefined> {

@@ -22,6 +22,7 @@ export {
 	ENV_SNAPSHOTS_MOUNT_HELPER,
 	ENV_SNAPSHOTS_STORAGE,
 	formatSnapshotSettingSource,
+	MAX_SNAPSHOT_CHUNK_SIZE_BYTES,
 	parseAllowedSettingsSources,
 	type RawSnapshotSettingsInput,
 	type ResolvedSnapshotStorageConfig,

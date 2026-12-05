@@ -98,22 +98,39 @@ export function imageExtensionForFormat(format: WorktreeImageFormat): string {
 
 /**
  * Returns whether automatic turn-end snapshots can run without dismounting a live session.
- * Linux supports fast freeze/checkpoint while mounted; Windows and macOS require dismounting
- * the image file and therefore save only at release, close, or explicit manual save.
+ * Automatic turn-end saves require a fast point-in-time copy (host `mountController`/`mountHelper`
+ * or Linux `imageDir` on a reflink filesystem such as XFS `reflink=1` or btrfs). On non-reflink
+ * Linux filesystems (ext4, XFS `reflink=0`, tmpfs, NFS/SMB), Windows, and macOS, snapshots save
+ * at sleep, release, session close, or manual `atomic snapshots save` without holding a live freeze.
  */
 export function supportsTurnEndSnapshots(
 	os: NodeJS.Platform = process.platform,
 	controller?: SnapshotMountController,
+	options?: {
+		readonly availableEngine?: string;
+		readonly mountHelper?: string;
+		readonly fsType?: string;
+	},
 ): { readonly supported: boolean; readonly note?: string } {
-	if (controller && (typeof controller.checkpoint === "function" || typeof controller.freeze === "function")) {
+	if (options?.mountHelper) {
+		return { supported: true };
+	}
+	if (controller && typeof controller.checkpoint === "function") {
 		return { supported: true };
 	}
 	if (os === "linux") {
+		if (options?.availableEngine !== undefined && options.availableEngine !== "metadata-only") {
+			const fsLabel = options.fsType ? ` (${options.fsType})` : "";
+			return {
+				supported: false,
+				note: `Turn-end snapshots are off on this filesystem${fsLabel} because it does not support fast copy-on-write checkpoints; snapshots save on release, close, or manual save. Place snapshots.imageDir on XFS (reflink=1) or btrfs, or configure snapshots.mountHelper, to enable turn-end saves.`,
+			};
+		}
 		return { supported: true };
 	}
 	return {
 		supported: false,
-		note: `Turn-end snapshots are skipped on ${os} because quiescing the disk image requires dismounting it; snapshots are saved on release, session close, or manual save.`,
+		note: `Turn-end snapshots are off on ${os} because quiescing the disk image requires dismounting it; snapshots save on release, session close, or manual save.`,
 	};
 }
 
@@ -915,7 +932,7 @@ function createMacOsMountController(): SnapshotMountController {
 					"-size",
 					`${sizeBytes}b`,
 					"-fs",
-					"APFS",
+					"Case-sensitive APFS",
 					"-volname",
 					"AtomicWorktree",
 					"-ov",
@@ -938,9 +955,17 @@ function createMacOsMountController(): SnapshotMountController {
 				signal,
 			});
 			if (res.exitCode !== 0) {
+				const detail = res.stderr.trim() || res.stdout.trim();
+				if (/permission denied/iu.test(detail)) {
+					throw new SnapshotError({
+						code: "privileges",
+						message: `macOS refused to mount the worktree image at "${mountPoint}" (Permission denied). Move the worktree, snapshots.imageDir, and snapshots.baseCacheDir onto the macOS startup disk and retry. (${detail})`,
+						retryable: false,
+					});
+				}
 				throw new SnapshotError({
 					code: "io",
-					message: `hdiutil attach failed for "${imagePath}": ${res.stderr.trim() || res.stdout.trim()}`,
+					message: `hdiutil attach failed for "${imagePath}": ${detail}`,
 					retryable: false,
 				});
 			}
@@ -1132,17 +1157,8 @@ export async function withQuiescedImage<T>(
 		}
 	}
 
-	if (typeof controller.freeze === "function" && typeof controller.thaw === "function") {
-		await controller.freeze(context);
-		try {
-			await fdatasyncFile(context.imagePath);
-			const value = await fn({ path: context.imagePath });
-			return { value, liveStillMounted: true };
-		} finally {
-			await controller.thaw({ ...context, signal: undefined }).catch(() => {});
-		}
-	}
-
+	// Never hold a filesystem freeze across diffing or network upload: if fast CoW checkpointing is
+	// unavailable (e.g. ext4 or XFS reflink=0), cleanly unmount, diff, and remount on continuing saves.
 	await controller.unmount(context);
 	try {
 		await fdatasyncFile(context.imagePath);

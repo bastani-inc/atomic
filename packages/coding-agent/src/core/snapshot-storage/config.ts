@@ -132,6 +132,7 @@ const FORBIDDEN_SETTINGS_CREDENTIAL_KEYS = new Set([
 export const DEFAULT_SNAPSHOT_IMAGE_SIZE_BYTES = 20 * 1024 * 1024 * 1024;
 export const DEFAULT_SNAPSHOT_MAX_DIFF_BYTES = 4 * 1024 * 1024 * 1024;
 export const DEFAULT_SNAPSHOT_CHUNK_SIZE_BYTES = 8 * 1024 * 1024;
+export const MAX_SNAPSHOT_CHUNK_SIZE_BYTES = 64 * 1024 * 1024;
 const VALID_BLOCKDIFF_ENGINES = new Set<string>(["auto", "metadata-only", "content"]);
 const VALID_SNAPSHOT_COMPRESSIONS = new Set<string>(["zstd", "none"]);
 
@@ -473,13 +474,13 @@ export function resolveSnapshotStorageConfig(
 					4096,
 				)
 			: DEFAULT_SNAPSHOT_CHUNK_SIZE_BYTES;
-	if (chunkSizeBytes % 4096 !== 0) {
+	if (chunkSizeBytes % 4096 !== 0 || chunkSizeBytes > MAX_SNAPSHOT_CHUNK_SIZE_BYTES) {
 		throw new SnapshotConfigError({
 			code: "invalid-setting",
 			source: chunkSizePicked.source === "default" ? "settings" : chunkSizePicked.source,
 			field: "snapshots.chunkSizeBytes",
 			summary: `Invalid snapshots.chunkSizeBytes value "${chunkSizeBytes}"`,
-			hint: "snapshots.chunkSizeBytes must be a positive multiple of 4096 bytes.",
+			hint: `snapshots.chunkSizeBytes must be a multiple of 4096 bytes between 4096 and ${MAX_SNAPSHOT_CHUNK_SIZE_BYTES}.`,
 		});
 	}
 

@@ -1,12 +1,11 @@
 /**
- * Streaming multi-threaded zstd compression & decompression (Node 24 built-in `node:zlib`,
- * zero external dependencies) plus streaming SHA-256 hashing for disk-image `.bdiff` objects.
+ * Streaming zstd compression and decompression (Node 24 built-in `node:zlib`, zero external
+ * dependencies) plus streaming SHA-256 hashing for disk-image `.bdiff` objects.
  */
 
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { mkdir, rename, unlink } from "node:fs/promises";
-import { availableParallelism } from "node:os";
 import { dirname, join } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -14,11 +13,6 @@ import { createZstdCompress, createZstdDecompress, constants as zlibConstants } 
 import { SnapshotError } from "./types.js";
 
 export const DEFAULT_ZSTD_LEVEL = 1;
-
-function defaultZstdWorkers(): number {
-	const cores = typeof availableParallelism === "function" ? availableParallelism() : 4;
-	return Math.max(1, Math.min(4, cores));
-}
 
 export interface StreamHashResult {
 	readonly size: number;
@@ -86,8 +80,9 @@ export async function sha256FileStreaming(filePath: string, signal?: AbortSignal
 }
 
 /**
- * Streams `srcPath` through multi-threaded zstd (default fast level 1) into a sibling temporary
- * file and atomically renames to `destPath`, returning the exact compressed byte length and SHA-256.
+ * Streams `srcPath` through zstd (default fast level 1, single-threaded to avoid Node 24's
+ * multi-worker `ERR_STREAM_PUSH_AFTER_EOF` stream bug on large disk images) into a sibling
+ * temporary file and atomically renames to `destPath`, returning compressed byte length and SHA-256.
  */
 export async function compressFileZstd(
 	srcPath: string,
@@ -101,14 +96,14 @@ export async function compressFileZstd(
 	await mkdir(dirname(destPath), { recursive: true });
 	const tmpPath = join(dirname(destPath), `.atomic-zst-${process.pid}-${randomUUID()}.tmp`);
 	const level = options.level ?? DEFAULT_ZSTD_LEVEL;
-	const workers = options.workers ?? defaultZstdWorkers();
+	const workers = options.workers ?? 0;
 	const hash = createHash("sha256");
 	let size = 0;
 
 	const compressor = createZstdCompress({
 		params: {
 			[zlibConstants.ZSTD_c_compressionLevel]: level,
-			[zlibConstants.ZSTD_c_nbWorkers]: workers,
+			...(workers > 0 ? { [zlibConstants.ZSTD_c_nbWorkers]: workers } : {}),
 		},
 	});
 	const meter = new Transform({
