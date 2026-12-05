@@ -29,7 +29,7 @@ describe("LocalSnapshotObjectStore, retry engine, and host credential rotation",
 		await rm(tempDir, { recursive: true, force: true });
 	});
 
-	it("enforces ConditionalCreateIdempotent, integrity on conflict, streaming file/async uploads, range reads, and getToFile", async () => {
+	it("creates once under concurrent putIfAbsent, keeps integrity on conflict, and handles streaming file/async uploads, range reads, and getToFile", async () => {
 		const store = new LocalSnapshotObjectStore(join(tempDir, "store"));
 		const payload = new TextEncoder().encode("blockdiff snapshot payload 0123456789abcdef");
 		const hash = sha256Bytes(payload);

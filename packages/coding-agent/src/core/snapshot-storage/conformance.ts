@@ -82,7 +82,7 @@ export function registerSnapshotObjectStoreConformance(
 		}, CONFORMANCE_TEST_TIMEOUT_MS);
 
 		runner.it(
-			"ConditionalCreateIdempotent: concurrent putIfAbsent creates once and rejects mismatched content",
+			"concurrent putIfAbsent creates once and rejects mismatched content",
 			async () => {
 				const payload = new TextEncoder().encode(`conditional-create-${randomUUID()}`);
 				const hash = sha256Bytes(payload);
