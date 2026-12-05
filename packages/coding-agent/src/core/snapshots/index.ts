@@ -59,6 +59,7 @@ export {
 } from "./compression.js";
 export {
 	type BackingFileStatStamp,
+	backingFileUnchanged,
 	type CommandResult,
 	cloneImageReflinkOrCopy,
 	createDefaultMountController,
@@ -78,7 +79,6 @@ export {
 	remountAfterFailedRelease,
 	resolveMountController,
 	runCommandAsync,
-	sameBackingFileStamp,
 	supportsTurnEndSnapshots,
 	withQuiescedImage,
 } from "./image-platform.js";

@@ -22,6 +22,7 @@ import { afterEach, describe, test } from "vitest";
 import { noQuickCopyError } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	type BackingFileStatStamp,
+	backingFileUnchanged,
 	cloneImageReflinkOrCopy,
 	createDefaultMountController,
 	createSocketMountController,
@@ -38,7 +39,6 @@ import {
 	type SnapshotCheckpointContext,
 	SnapshotError,
 	type SnapshotMountController,
-	sameBackingFileStamp,
 	supportsTurnEndSnapshots,
 	withQuiescedImage,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
@@ -246,19 +246,27 @@ describe("backing file stamps", () => {
 		mode: 0o100600,
 	};
 
-	test("treat two stamps as the same only when every field matches", () => {
-		assert.equal(sameBackingFileStamp(stamp, { ...stamp }), true);
+	test("count an image file as unchanged only when nothing but a backwards change time differs", () => {
+		assert.equal(backingFileUnchanged(stamp, { ...stamp }), true);
 		for (const change of [
 			{ dev: "9" },
 			{ ino: "9" },
 			{ size: "9" },
 			{ mtimeNs: "9" },
-			{ ctimeNs: "9" },
+			{ mtimeNs: "3" },
+			{ ctimeNs: "6" },
 			{ mode: 0o100644 },
 		]) {
-			assert.equal(sameBackingFileStamp(stamp, { ...stamp, ...change }), false, JSON.stringify(change));
-			assert.equal(sameBackingFileStamp({ ...stamp, ...change }, stamp), false, JSON.stringify(change));
+			assert.equal(backingFileUnchanged(stamp, { ...stamp, ...change }), false, JSON.stringify(change));
 		}
+	});
+
+	test("ignore an SMB client's change time going back to the server's value after Atomic set the file's times", () => {
+		const recordedRightAfterUtimes = { ...stamp, mtimeNs: "1796505312628000000", ctimeNs: "1796505322628400900" };
+		const afterAttributeRefresh = { ...recordedRightAfterUtimes, ctimeNs: "1796505312628000000" };
+		assert.equal(backingFileUnchanged(recordedRightAfterUtimes, afterAttributeRefresh), true);
+		const afterWrite = { ...afterAttributeRefresh, mtimeNs: "1796505330000000000", ctimeNs: "1796505330000000000" };
+		assert.equal(backingFileUnchanged(recordedRightAfterUtimes, afterWrite), false);
 	});
 
 	test("read the same stamp by path and by descriptor, and notice edits, mode changes and replacement", async () => {
@@ -285,13 +293,13 @@ describe("backing file stamps", () => {
 		writeFileSync(path, Buffer.alloc(8192, 2));
 		const edited = await readBackingFileStamp(path);
 		assert.equal(edited.size, byPath.size);
-		assert.equal(sameBackingFileStamp(byPath, edited), false);
+		assert.equal(backingFileUnchanged(byPath, edited), false);
 
 		if (process.platform !== "win32") {
 			chmodSync(path, 0o400);
 			const chmodded = await readBackingFileStamp(path);
 			assert.equal(chmodded.mode & 0o777, 0o400);
-			assert.equal(sameBackingFileStamp(edited, chmodded), false);
+			assert.equal(backingFileUnchanged(edited, chmodded), false);
 		}
 
 		const replacement = join(dir, "replacement.img");

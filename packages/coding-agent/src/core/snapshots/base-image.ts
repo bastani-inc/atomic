@@ -30,13 +30,13 @@ import { compressFileZstd, decompressFileZstd, sha256FileStreaming } from "./com
 import {
 	assertImageHostRoom,
 	type BackingFileStatStamp,
+	backingFileUnchanged,
 	cloneImageReflinkOrCopy,
 	createDefaultMountController,
 	fdatasyncFile,
 	imageExtensionForFormat,
 	platformImageFormat,
 	readBackingFileStamp,
-	sameBackingFileStamp,
 } from "./image-platform.js";
 import { sweepStalePidTempEntries } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
@@ -711,7 +711,7 @@ export async function ensureLocalBaseImage(
 			savedStamp.rawSha256 === base.rawSha256 &&
 			savedStamp.imageBytes === base.imageBytes &&
 			savedStamp.imageFormat === base.imageFormat &&
-			sameBackingFileStamp(liveStamp, savedStamp);
+			backingFileUnchanged(savedStamp, liveStamp);
 
 		if (stampMatches && !options.verifyBase) {
 			await authorizeCacheHit();

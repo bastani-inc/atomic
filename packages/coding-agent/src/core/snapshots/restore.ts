@@ -52,12 +52,12 @@ import {
 } from "./capture.js";
 import {
 	assertImageHostRoom,
+	backingFileUnchanged,
 	imageExtensionForFormat,
 	markImageClean,
 	platformImageFormat,
 	readBackingFileStamp,
 	resolveMountController,
-	sameBackingFileStamp,
 } from "./image-platform.js";
 import {
 	assertConfinedImagePath,
@@ -623,7 +623,7 @@ async function restoreSnapshotAttempt(
 				localMarker.generation === boundMarker.generation &&
 				resolve(localMarker.imagePath) === resolve(targetImagePath) &&
 				localMarker.imageStamp !== undefined &&
-				sameBackingFileStamp(await readBackingFileStamp(targetImagePath), localMarker.imageStamp);
+				backingFileUnchanged(localMarker.imageStamp, await readBackingFileStamp(targetImagePath));
 			if (finishedButNotCleaned) {
 				// The restore finished and recorded its image; only deleting the previous image and the marker was left.
 				if (backupPath) await unlink(backupPath);
@@ -631,11 +631,11 @@ async function restoreSnapshotAttempt(
 				const installedStamp = boundMarker.phase === "installed" ? boundMarker.installedStamp : undefined;
 				let ownReplacement =
 					installedStamp !== undefined &&
-					sameBackingFileStamp(await readBackingFileStamp(targetImagePath), installedStamp);
+					backingFileUnchanged(installedStamp, await readBackingFileStamp(targetImagePath));
 				if (ownReplacement && installedStamp !== undefined) {
 					// Unmounting can flush writes into the image, so it counts as untouched only if it still is after.
 					await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
-					ownReplacement = sameBackingFileStamp(await readBackingFileStamp(targetImagePath), installedStamp);
+					ownReplacement = backingFileUnchanged(installedStamp, await readBackingFileStamp(targetImagePath));
 				}
 				if (ownReplacement) {
 					await unlink(targetImagePath);
@@ -698,7 +698,7 @@ async function restoreSnapshotAttempt(
 				// clean again after the mount, so a save with no changes since stays `unchanged`.
 				const liveStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
 				const cleanMarker =
-					localMarker?.imageStamp && liveStamp && sameBackingFileStamp(liveStamp, localMarker.imageStamp)
+					localMarker?.imageStamp && liveStamp && backingFileUnchanged(localMarker.imageStamp, liveStamp)
 						? localMarker
 						: undefined;
 				await mkdir(mountPoint, { recursive: true });
@@ -744,7 +744,7 @@ async function restoreSnapshotAttempt(
 			} else {
 				const liveStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
 				if (liveStamp && localMarker.imageStamp) {
-					hasUnsavedLocalEdits = !sameBackingFileStamp(liveStamp, localMarker.imageStamp);
+					hasUnsavedLocalEdits = !backingFileUnchanged(localMarker.imageStamp, liveStamp);
 				} else if (!markerMatchesHead && localMarker.generation > 0) {
 					// Behind-head worktree with no recorded clean stamp: treat conservatively as potentially dirty.
 					hasUnsavedLocalEdits = true;
@@ -1045,7 +1045,7 @@ async function restoreSnapshotAttempt(
 				if (
 					!localMarker?.imageStamp ||
 					!flushedStamp ||
-					!sameBackingFileStamp(flushedStamp, localMarker.imageStamp)
+					!backingFileUnchanged(localMarker.imageStamp, flushedStamp)
 				) {
 					return await abortKeepLocal(
 						`Local worktree image "${targetImagePath}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ` +
@@ -1071,7 +1071,7 @@ async function restoreSnapshotAttempt(
 							originalClean:
 								localMarker?.imageStamp !== undefined &&
 								resolve(localMarker.imagePath) === resolve(targetImagePath) &&
-								sameBackingFileStamp(originalStamp, localMarker.imageStamp),
+								backingFileUnchanged(localMarker.imageStamp, originalStamp),
 						}
 					: {}),
 				startedAt: restoreTimeIso,
@@ -1155,7 +1155,7 @@ async function restoreSnapshotAttempt(
 					return false;
 				}
 				const liveStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
-				if (liveStamp !== undefined && !sameBackingFileStamp(liveStamp, installedMarker.installedStamp!))
+				if (liveStamp !== undefined && !backingFileUnchanged(installedMarker.installedStamp!, liveStamp))
 					return false;
 				try {
 					await unlink(targetImagePath);

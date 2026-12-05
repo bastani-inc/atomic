@@ -385,14 +385,20 @@ export async function readFdStatStamp(fd: number): Promise<BackingFileStatStamp>
 	};
 }
 
-export function sameBackingFileStamp(a: BackingFileStatStamp, b: BackingFileStatStamp): boolean {
+/**
+ * Whether nothing wrote to an image file between `recorded` and the later stamp `live`. A write always
+ * moves the change time forward, so a change time that moved back is not a write: an SMB client shows
+ * its own clock as the change time right after Atomic sets the file's times, then shows the server's
+ * value (Samba reports the write time) once its attribute cache refreshes.
+ */
+export function backingFileUnchanged(recorded: BackingFileStatStamp, live: BackingFileStatStamp): boolean {
 	return (
-		a.dev === b.dev &&
-		a.ino === b.ino &&
-		a.size === b.size &&
-		a.mtimeNs === b.mtimeNs &&
-		a.ctimeNs === b.ctimeNs &&
-		a.mode === b.mode
+		recorded.dev === live.dev &&
+		recorded.ino === live.ino &&
+		recorded.size === live.size &&
+		recorded.mtimeNs === live.mtimeNs &&
+		BigInt(live.ctimeNs) <= BigInt(recorded.ctimeNs) &&
+		recorded.mode === live.mode
 	);
 }
 
@@ -2328,7 +2334,7 @@ export async function linuxImageUnchangedSince(
 	}
 	if (!(await syncLinuxWorktree(context))) return false;
 	await fdatasyncFile(context.imagePath);
-	return sameBackingFileStamp(await readBackingFileStamp(context.imagePath), stamp);
+	return backingFileUnchanged(stamp, await readBackingFileStamp(context.imagePath));
 }
 
 /**
