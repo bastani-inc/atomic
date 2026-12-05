@@ -135,7 +135,7 @@ jobs:
           package-manager-cache: false
       # The bindings depend only on these sources and the Rust compiler, and
       # rust-toolchain.toml tracks `stable`, so the key also carries the ISO week:
-      # a hit skips the toolchain and the build, and every week starts from source.
+      # a hit skips the build (and on Linux the toolchain), and every week starts from source.
       # Caches a pull request saves are scoped to it; a pull request reads main's.
       - name: Week for the native bindings cache key
         id: week
@@ -152,7 +152,7 @@ jobs:
       # to load at import without a binding. That takes the root unit and
       # integration suites down with it, not just the in-process runner tests.
       - id: rust
-        if: steps.natives.outputs.cache-hit != 'true'
+        if: steps.natives.outputs.cache-hit != 'true' || matrix.binary_platform != 'linux-x64'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         continue-on-error: true
         timeout-minutes: 4
