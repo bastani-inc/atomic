@@ -28,9 +28,12 @@ describe("generated reference pages", () => {
 			),
 		);
 		assert.ok(
-			overrides.includes("| `contextWindow` | number |  | Context window in tokens. Applies only to chat models. |"),
+			overrides.includes(
+				"| `contextWindow` | number | None | Context window in tokens. Applies only to chat models. |",
+			),
 		);
 		assert.ok(reference.includes("Also applies to `azure-openai-responses` and `openai-codex-responses`."));
-		assert.ok(reference.includes("| `supportsGrammarTools` | boolean |  | Atomic alias"));
+		assert.ok(reference.includes("| `supportsGrammarTools` | boolean | None | Atomic alias"));
+		assert.equal(reference.includes("|  |"), false, "models-configuration.md must not contain empty table cells");
 	});
 });

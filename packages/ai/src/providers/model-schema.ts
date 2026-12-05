@@ -14,7 +14,7 @@ export const CacheRetentionSchema = Type.Enum(CACHE_RETENTIONS);
 const ThinkingLevelMapValueSchema = Type.Union([Type.String(), Type.Null()]);
 export const ThinkingLevelMapSchema = Type.Partial(Type.Record(ModelThinkingLevelSchema, ThinkingLevelMapValueSchema), {
 	description:
-		"Provider value sent for each thinking level. null marks a level unsupported. Levels the model does not map use the provider's default value through high; xhigh and max are unsupported.",
+		"Provider value sent for each thinking level. null marks a level unsupported. Levels the model doesn't map use the provider's default value through high; xhigh and max are unsupported.",
 });
 
 export const ModelPromptCacheSchema = Type.Partial(
@@ -39,24 +39,29 @@ export const ModelCostTierSchema = Type.Object({
 	}),
 	...ModelCostRatesProperties,
 });
-export const ModelCostSchema = Type.Object({
-	...ModelCostRatesProperties,
-	tiers: Type.Optional(
-		Type.Array(ModelCostTierSchema, {
-			description: "Request-wide pricing tiers. The highest matching input threshold applies to the full request.",
-		}),
-	),
-});
+export const ModelCostSchema = Type.Object(
+	{
+		...ModelCostRatesProperties,
+		tiers: Type.Optional(
+			Type.Array(ModelCostTierSchema, {
+				description: "Request-wide pricing tiers. The highest matching input threshold applies to the full request.",
+			}),
+		),
+	},
+	{ description: "Token pricing in USD per million tokens and optional request-wide pricing tiers." },
+);
 
 function modelImageResizeOptions(options?: TSchemaOptions) {
 	return Type.Object(
 		{
-			maxWidth: Type.Optional(Type.Integer({ minimum: 1 })),
-			maxHeight: Type.Optional(Type.Integer({ minimum: 1 })),
+			maxWidth: Type.Optional(Type.Integer({ minimum: 1, description: "Maximum resized image width in pixels." })),
+			maxHeight: Type.Optional(Type.Integer({ minimum: 1, description: "Maximum resized image height in pixels." })),
 			maxBytes: Type.Optional(
 				Type.Integer({ minimum: 1, description: "Maximum base64-encoded payload size in bytes." }),
 			),
-			jpegQuality: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
+			jpegQuality: Type.Optional(
+				Type.Integer({ minimum: 1, maximum: 100, description: "JPEG compression quality from 1 to 100." }),
+			),
 		},
 		options,
 	);
@@ -64,26 +69,32 @@ function modelImageResizeOptions(options?: TSchemaOptions) {
 
 export const ModelImageResizeOptionsSchema = modelImageResizeOptions();
 
-export const ModelImageInputLimitsSchema = Type.Object({
-	resize: Type.Optional(
-		modelImageResizeOptions({
-			description: "Cache-safe resize profile applied before a new image enters conversation history.",
-		}),
-	),
-	maxPerMessage: Type.Optional(
-		Type.Integer({ minimum: 1, description: "Maximum images accepted in one provider message." }),
-	),
-	maxPerRequest: Type.Optional(
-		Type.Integer({ minimum: 1, description: "Maximum images accepted across one provider request." }),
-	),
-});
+export const ModelImageInputLimitsSchema = Type.Object(
+	{
+		resize: Type.Optional(
+			modelImageResizeOptions({
+				description: "Cache-safe resize profile applied before a new image enters conversation history.",
+			}),
+		),
+		maxPerMessage: Type.Optional(
+			Type.Integer({ minimum: 1, description: "Maximum images accepted in one provider message." }),
+		),
+		maxPerRequest: Type.Optional(
+			Type.Integer({ minimum: 1, description: "Maximum images accepted across one provider request." }),
+		),
+	},
+	{ description: "Image count and resize limits for requests sent to this model." },
+);
 
-export const ModelInputLimitsSchema = Type.Object({
-	maxRequestBytes: Type.Optional(
-		Type.Integer({ minimum: 1, description: "Maximum serialized provider request size in bytes." }),
-	),
-	images: Type.Optional(ModelImageInputLimitsSchema),
-});
+export const ModelInputLimitsSchema = Type.Object(
+	{
+		maxRequestBytes: Type.Optional(
+			Type.Integer({ minimum: 1, description: "Maximum serialized provider request size in bytes." }),
+		),
+		images: Type.Optional(ModelImageInputLimitsSchema),
+	},
+	{ description: "Per-request payload and image limits enforced before sending provider requests." },
+);
 
 export type ThinkingLevel = Static<typeof ThinkingLevelSchema>;
 export type ModelThinkingLevel = Static<typeof ModelThinkingLevelSchema>;

@@ -59,7 +59,7 @@ export const OpenRouterRoutingSchema = Type.Object(
 		data_collection: Type.Optional(
 			Type.Union([Type.Literal("deny"), Type.Literal("allow")], {
 				description:
-					'Data collection setting. "allow": allow providers that may store or train on data. "deny": only use providers that do not collect user data.',
+					'Data collection setting. "allow": allow providers that might store or train on data. "deny": only use providers that don\'t collect user data.',
 				default: "allow",
 			}),
 		),
@@ -144,7 +144,7 @@ export const OpenRouterRoutingSchema = Type.Object(
 	},
 	{
 		description:
-			"OpenRouter provider routing preferences. Controls which upstream providers OpenRouter routes requests to. Sent as the provider field in the OpenRouter API request body. See https://openrouter.ai/docs/guides/routing/provider-selection.",
+			"OpenRouter provider routing preferences. Controls which upstream providers OpenRouter routes requests to. Sent as the provider field in the OpenRouter API request body. See [OpenRouter provider routing](https://openrouter.ai/docs/guides/routing/provider-selection).",
 	},
 );
 
@@ -164,14 +164,14 @@ export const VercelGatewayRoutingSchema = Type.Object(
 	},
 	{
 		description:
-			"Vercel AI Gateway routing preferences. Controls which upstream providers the gateway routes requests to. See https://vercel.com/docs/ai-gateway/models-and-providers/provider-options.",
+			"Vercel AI Gateway routing preferences. Controls which upstream providers the gateway routes requests to. See [Vercel AI Gateway provider options](https://vercel.com/docs/ai-gateway/models-and-providers/provider-options).",
 	},
 );
 
 export const AnthropicAllowedFallbackModelSchema = Type.Object(
 	{
-		provider: Type.String({ minLength: 1 }),
-		model: Type.String({ minLength: 1 }),
+		provider: Type.String({ minLength: 1, description: "Fallback provider ID." }),
+		model: Type.String({ minLength: 1, description: "Fallback model ID." }),
 		cost: ModelCostSchema,
 	},
 	{ description: "An Anthropic server-side refusal fallback model with local pricing metadata." },
@@ -212,7 +212,7 @@ export const OpenAICompletionsCompatSchema = Type.Object(
 		}),
 		supportsForcedToolChoice: optionalCompatBoolean({
 			description:
-				'Whether the model accepts forced tool use (tool_choice "required" or a specific function). When false, the provider rejects a forced choice with an error instead of sending a request the model cannot honor. "auto" and "none" are never altered.',
+				'Whether the model accepts forced tool use (tool_choice "required" or a specific function). When false, the provider rejects a forced choice with an error instead of sending a request the model can\'t honor. "auto" and "none" are never altered.',
 			default: true,
 		}),
 		supportsUsageInStreaming: Type.Optional(
@@ -246,7 +246,7 @@ export const OpenAICompletionsCompatSchema = Type.Object(
 		requiresNonNullAssistantContent: Type.Optional(
 			Type.Boolean({
 				description:
-					'Whether replayed assistant messages with no text (e.g. tool-call-only messages) must send "" instead of null content. Default: false.',
+					'Whether replayed assistant messages with no text (for example, tool-call-only messages) must send "" instead of null content. Default: false.',
 			}),
 		),
 		requiresToolsWithToolHistory: Type.Optional(
@@ -355,7 +355,7 @@ export const OpenAICompletionsCompatSchema = Type.Object(
 		}),
 		sessionAffinityFormat: optionalSessionAffinityFormat({
 			description:
-				"Session-affinity header format. openai sends session_id and x-session-affinity; openai-nosession sends x-session-affinity; openrouter sends x-session-id. Compatible endpoints using either OpenAI format also receive the legacy x-client-request-id affinity header. api.openai.com uses that header for request tracing instead. Does not affect prompt_cache_key. Default: auto-detected.",
+				"Session-affinity header format. openai sends session_id and x-session-affinity; openai-nosession sends x-session-affinity; openrouter sends x-session-id. Compatible endpoints using either OpenAI format also receive the legacy x-client-request-id affinity header. api.openai.com uses that header for request tracing instead. Doesn't affect prompt_cache_key. Default: auto-detected.",
 		}),
 		sendIdempotencyKey: optionalCompatBoolean({
 			description:
@@ -396,11 +396,11 @@ export const OpenAIResponsesCompatSchema = Type.Object(
 		}),
 		sessionAffinityFormat: optionalSessionAffinityFormat({
 			description:
-				"Session-affinity header format. openai sends session-id; openrouter sends x-session-id. Compatible endpoints explicitly configured with openai or openai-nosession also receive the legacy x-client-request-id affinity header. api.openai.com uses that header for request tracing instead. Does not affect prompt_cache_key. Default: auto-detected.",
+				"Session-affinity header format. openai sends session-id; openrouter sends x-session-id. Compatible endpoints explicitly configured with openai or openai-nosession also receive the legacy x-client-request-id affinity header. api.openai.com uses that header for request tracing instead. Doesn't affect prompt_cache_key. Default: auto-detected.",
 		}),
 		sendIdempotencyKey: optionalCompatBoolean({
 			description:
-				"Send an Idempotency-Key across retries of the same openai-responses request. Enable only if the endpoint documents support. Does not apply to Codex or Azure Responses. Default: false.",
+				"Send an Idempotency-Key across retries of the same openai-responses request. Enable only if the endpoint documents support. Doesn't apply to Codex or Azure Responses. Default: false.",
 		}),
 		promptCacheKeyMode: optionalPromptCacheKeyMode({
 			description:
@@ -487,7 +487,7 @@ export const AnthropicMessagesCompatSchema = Type.Object(
 		supportsCacheControlOnTools: Type.Optional(
 			Type.Boolean({
 				description:
-					"Whether the provider supports Anthropic-style cache_control markers on tool definitions. When false, cache_control is omitted from tool parameters. Some Anthropic-compatible providers, such as Fireworks, do not support this field on tools and may reject or ignore it.",
+					"Whether the provider supports Anthropic-style cache_control markers on tool definitions. When false, cache_control is omitted from tool parameters. Some Anthropic-compatible providers, such as Fireworks, don't support this field on tools and might reject or ignore it.",
 				default: true,
 			}),
 		),
@@ -539,7 +539,7 @@ export const AnthropicMessagesCompatSchema = Type.Object(
 		),
 		supportsMessageThreads: optionalCompatBoolean({
 			description:
-				"Whether the endpoint supports Anthropic message threads, which let a request with a session id send only the new messages and continue from the previous reply. Default: true for a baseUrl whose host is api.anthropic.com, false otherwise. Set true for gateways that forward the thread request field.",
+				"Whether the endpoint supports Anthropic message threads, which let a request with a session ID send only the new messages and continue from the previous reply. Default: true for a baseUrl whose host is api.anthropic.com, false otherwise. Set true for gateways that forward the thread request field.",
 		}),
 		allowedFallbackModels: Type.Optional(
 			Type.Array(AnthropicAllowedFallbackModelSchema, {
@@ -558,7 +558,7 @@ export const AnthropicMessagesCompatSchema = Type.Object(
 		delegatesThinkingModelBinding: Type.Optional(
 			Type.Boolean({
 				description:
-					"Whether the API adjudicates thinking-block model binding itself, always dropping a block the target model cannot read. When true, an assistant turn produced by a different model on the same provider and API replays its signed thinking and redacted_thinking blocks unchanged instead of being rewritten into plain text.",
+					"Whether the API adjudicates thinking-block model binding itself, always dropping a block the target model can't read. When true, an assistant turn produced by a different model on the same provider and API replays its signed thinking and redacted_thinking blocks unchanged instead of being rewritten into plain text.",
 				default: false,
 			}),
 		),

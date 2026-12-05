@@ -88,7 +88,12 @@ const ModelDefinitionSchema = Type.Object({
 	endpointPath: Type.Optional(EndpointPathFieldSchema),
 	reasoning: Type.Optional(Type.Boolean({ default: false, description: ModelFieldDescriptions.reasoning })),
 	thinkingLevelMap: Type.Optional(ThinkingLevelMapSchema),
-	input: Type.Optional(Type.Array(ModelInputModalitySchema, { default: ["text"] })),
+	input: Type.Optional(
+		Type.Array(ModelInputModalitySchema, {
+			default: ["text"],
+			description: "Accepted input modalities (text, image, or PDF).",
+		}),
+	),
 	inputLimits: Type.Optional(ModelInputLimitsSchema),
 	cost: Type.Optional(ModelCostSchema),
 	promptCache: Type.Optional(ModelPromptCacheSchema),
@@ -112,9 +117,17 @@ const ModelOverrideSchema = Type.Object({
 	endpointPath: Type.Optional(EndpointPathFieldSchema),
 	reasoning: Type.Optional(Type.Boolean({ description: ModelFieldDescriptions.reasoning })),
 	thinkingLevelMap: Type.Optional(ThinkingLevelMapSchema),
-	input: Type.Optional(Type.Array(ModelInputModalitySchema)),
+	input: Type.Optional(
+		Type.Array(ModelInputModalitySchema, {
+			description: "Accepted input modalities (text, image, or PDF).",
+		}),
+	),
 	inputLimits: Type.Optional(ModelInputLimitsSchema),
-	cost: Type.Optional(Type.Partial(ModelCostSchema)),
+	cost: Type.Optional(
+		Type.Partial(ModelCostSchema, {
+			description: "Per-field overrides for token pricing in USD per million tokens and pricing tiers.",
+		}),
+	),
 	promptCache: Type.Optional(ModelPromptCacheSchema),
 	contextWindow: Type.Optional(
 		Type.Number({ exclusiveMinimum: 0, description: ModelFieldDescriptions.contextWindow }),
@@ -153,8 +166,16 @@ const ProviderConfigSchema = Type.Object({
 	authHeader: Type.Optional(
 		Type.Boolean({ default: false, description: "Whether to send the resolved API key as Authorization: Bearer." }),
 	),
-	models: Type.Optional(Type.Array(ModelDefinitionSchema)),
-	modelOverrides: Type.Optional(Type.Record(Type.String(), ModelOverrideSchema)),
+	models: Type.Optional(
+		Type.Array(ModelDefinitionSchema, {
+			description: "Custom or replacement model definitions for this provider.",
+		}),
+	),
+	modelOverrides: Type.Optional(
+		Type.Record(Type.String(), ModelOverrideSchema, {
+			description: "Per-model field overrides keyed by built-in or extension model ID.",
+		}),
+	),
 });
 
 export const ModelsConfigSchema = Type.Object({

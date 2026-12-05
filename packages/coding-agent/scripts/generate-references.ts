@@ -47,8 +47,11 @@ for (const [api, schema] of Object.entries(CompatSchemasByApi)) {
 	compatSchemaApis.set(schema, [...(compatSchemaApis.get(schema) ?? []), api]);
 }
 
-const formatList = (items: readonly string[]) =>
-	items.length > 1 ? `${items.slice(0, -1).join(", ")} and ${items.at(-1)}` : (items[0] ?? "");
+const formatList = (items: readonly string[]) => {
+	if (items.length <= 1) return items[0] ?? "";
+	if (items.length === 2) return `${items[0]} and ${items[1]}`;
+	return `${items.slice(0, -1).join(", ")}, and ${items.at(-1)}`;
+};
 
 const referenceArtifacts: readonly ReferenceArtifact[] = [
 	{
@@ -57,31 +60,31 @@ const referenceArtifacts: readonly ReferenceArtifact[] = [
 		sidebarTitle: "models.json fields",
 		description: "Complete field reference for providers, models, overrides, and API compatibility in models.json.",
 		intro: [
-			"This reference lists every field accepted in `models.json`. See [Configure custom models](/models) for examples and file locations (normally `~/.atomic/agent/models.json`).",
+			"This reference is for developers customizing providers, models, and API compatibility in `models.json`. It lists every supported field and default; for setup examples and file locations (normally `~/.atomic/agent/models.json`), see [Configure custom models](/models).",
 			'Add `"$schema": "https://raw.githubusercontent.com/bastani-inc/atomic/main/packages/coding-agent/schemas/models.schema.json"` to `models.json` for editor validation and completion.',
 		].join("\n\n"),
 		sections: [
 			{
 				heading: "Providers",
-				intro: "Each key under `providers` is a provider ID. A built-in provider ID changes that provider. Any other ID adds a provider, which needs `baseUrl` and an `api` at provider or model level.",
+				intro: "Each key under `providers` is a provider ID. A built-in provider ID changes that provider, and any other ID adds a provider (which needs `baseUrl` and an `api` at provider or model level). The following table lists the provider fields:",
 				schema: ModelsJsonSchemas.provider,
 				links: { models: "#models", modelOverrides: "#model-overrides", compat: "#compatibility" },
 			},
 			{
 				heading: "Models",
-				intro: "Each `models` entry adds a model to the provider. An entry whose `id` matches an existing model replaces it.",
+				intro: "Each `models` entry adds a model to the provider, replacing any existing model with the same `id`. The following table lists the model fields:",
 				schema: ModelsJsonSchemas.model,
 				links: { inputLimits: "#input-limits", compat: "#compatibility" },
 			},
 			{
 				heading: "Model overrides",
-				intro: "Each `modelOverrides` key is the ID of a built-in or extension model. Unknown IDs are ignored. Object fields, such as `cost`, merge with the model's value field by field; other fields replace it.",
+				intro: "Each `modelOverrides` key is the ID of a built-in or extension model. Unknown IDs are ignored. Object fields, such as `cost`, merge with the model's value field by field; other fields replace it. The following table lists the model override fields:",
 				schema: ModelsJsonSchemas.modelOverride,
 				links: { inputLimits: "#input-limits", compat: "#compatibility" },
 			},
 			{
 				heading: "Input limits",
-				intro: "See [Image input limits](/models/reference#image-input-limits).",
+				intro: "See [Image input limits](/models/reference#image-input-limits) for sizing guidance. The following table lists the `inputLimits` fields:",
 				schema: ModelInputLimitsSchema,
 			},
 			{
@@ -92,13 +95,14 @@ const referenceArtifacts: readonly ReferenceArtifact[] = [
 				heading: `### \`${api}\``,
 				intro:
 					aliases.length > 0
-						? `Also applies to ${formatList(aliases.map((alias) => `\`${alias}\``))}.`
-						: undefined,
+						? `Also applies to ${formatList(aliases.map((alias) => `\`${alias}\``))}. The following table lists the \`compat\` fields for \`${api}\`:`
+						: `The following table lists the \`compat\` fields for \`${api}\`:`,
 				schema,
 				collapsed: ["openRouterRouting", "vercelGatewayRouting"],
 			})),
 			{
 				heading: "### Atomic compatibility aliases",
+				intro: "The following table lists Atomic's compatibility field aliases:",
 				schema: Type.Object({ supportsGrammarTools: ModelsJsonCompatSchema.properties.supportsGrammarTools }),
 			},
 		],
@@ -137,7 +141,8 @@ function referenceRows(schema: ReferenceSchema, section: ReferenceSection, prefi
 		const link = prefix === "" ? section.links?.[name] : undefined;
 		const type = escapeTableText(referenceType(field));
 		const typeText = /^[a-z]+$/.test(type) ? type : `\`${type}\``;
-		const defaultText = field.default === undefined ? "" : `\`${escapeTableText(JSON.stringify(field.default))}\``;
+		const defaultText =
+			field.default === undefined ? "None" : `\`${escapeTableText(JSON.stringify(field.default))}\``;
 		const description = [schema.required?.includes(name) ? "Required." : undefined, field.description]
 			.filter((text) => text !== undefined)
 			.join(" ")
