@@ -9,6 +9,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { SETTINGS_DEFAULTS } from "../settings-defaults.ts";
 import { DEFAULT_SNAPSHOT_CACHE_MAX_BYTES } from "./cache.js";
+import { assertSnapshotEncryptionKey, SNAPSHOT_ENCRYPTION_KEY_ENV } from "./encryption.js";
 import {
 	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
 	SnapshotConfigError,
@@ -704,7 +705,7 @@ export function resolveSnapshotStorageConfig(
 		azure: pick("azure").value as AzureSnapshotStorageOptions | undefined,
 		s3: pick("s3").value as S3SnapshotStorageOptions | undefined,
 		gcs: pick("gcs").value as GcsSnapshotStorageOptions | undefined,
-		encryption: pick("encryption").value as SnapshotEncryptionOptions | undefined,
+		encryption: resolveEncryption(pick("encryption"), env),
 	};
 }
 
@@ -764,6 +765,95 @@ export function requireSnapshotStorage(
 ): string {
 	if (config.storage !== undefined) return config.storage;
 	throw snapshotStorageError(config);
+}
+
+/**
+ * The encryption to apply. Anything that could end in plaintext, or in a key that can't be loaded, is refused here,
+ * before any store is opened: an unknown or missing mode, a key next to server-side mode, client-side mode with no key,
+ * or a key given as bytes or in `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY` that isn't 32 bytes. A key file is read when the store
+ * opens. The key alone in `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY` turns client-side encryption on.
+ */
+function resolveEncryption(
+	picked: { readonly value: unknown; readonly source: SnapshotSettingLayer },
+	env: NodeJS.ProcessEnv,
+): SnapshotEncryptionOptions | undefined {
+	const envKey = env[SNAPSHOT_ENCRYPTION_KEY_ENV]?.trim() || undefined;
+	if (envKey !== undefined) assertSnapshotEncryptionKey(envKey, "env", SNAPSHOT_ENCRYPTION_KEY_ENV);
+	const source: SnapshotConfigSource = picked.source === "default" ? "env" : picked.source;
+	const refuse = (field: string, summary: string, hint: string): never => {
+		throw new SnapshotConfigError({ code: "invalid-setting", source, field, summary, hint });
+	};
+	if (picked.value === undefined) return envKey === undefined ? undefined : { mode: "aes-256-gcm" };
+	if (typeof picked.value !== "object" || picked.value === null) {
+		return refuse(
+			"snapshots.encryption",
+			"snapshots.encryption must be an object",
+			'Set snapshots.encryption to { "mode": "aes-256-gcm", "keyFile": "<path>" } or { "mode": "sse" }.',
+		);
+	}
+	const encryption = picked.value as Partial<SnapshotEncryptionOptions>;
+	const hasKey = encryption.key !== undefined || encryption.keyFile !== undefined;
+	if (encryption.mode === undefined) {
+		return hasKey
+			? refuse(
+					"snapshots.encryption.mode",
+					"An encryption key is set, but snapshots.encryption.mode is missing",
+					'Set snapshots.encryption.mode to "aes-256-gcm" to encrypt with that key.',
+				)
+			: refuse(
+					"snapshots.encryption.mode",
+					"snapshots.encryption is set without a mode",
+					'Set snapshots.encryption.mode to "aes-256-gcm" for client-side encryption, or "sse" for the store\'s own.',
+				);
+	}
+	if (encryption.mode !== "aes-256-gcm" && encryption.mode !== "sse") {
+		return refuse(
+			"snapshots.encryption.mode",
+			`Invalid snapshots.encryption.mode "${String(encryption.mode)}"`,
+			'Set snapshots.encryption.mode to "aes-256-gcm" for client-side encryption, or "sse" for the store\'s own.',
+		);
+	}
+	if (encryption.mode === "sse") {
+		if (hasKey || envKey !== undefined) {
+			return refuse(
+				"snapshots.encryption.mode",
+				'An encryption key is set, but snapshots.encryption.mode is "sse", so it would not be used',
+				'Set snapshots.encryption.mode to "aes-256-gcm" to encrypt with that key, or remove the key.',
+			);
+		}
+		return { mode: "sse" };
+	}
+	if (
+		encryption.keyFile !== undefined &&
+		(typeof encryption.keyFile !== "string" || encryption.keyFile.trim() === "")
+	) {
+		return refuse(
+			"snapshots.encryption.keyFile",
+			"snapshots.encryption.keyFile must be a path",
+			"Set snapshots.encryption.keyFile to the path of a mode-0600 file holding a 32-byte key.",
+		);
+	}
+	if (encryption.key !== undefined) {
+		if (!(encryption.key instanceof Uint8Array)) {
+			return refuse(
+				"snapshots.encryption.key",
+				"snapshots.encryption.key must be the key's bytes (a Uint8Array)",
+				`Pass the 32 key bytes as a Uint8Array, or set ${SNAPSHOT_ENCRYPTION_KEY_ENV} or snapshots.encryption.keyFile.`,
+			);
+		}
+		assertSnapshotEncryptionKey(encryption.key, source, "snapshots.encryption.key");
+	} else if (envKey === undefined && encryption.keyFile === undefined) {
+		return refuse(
+			"snapshots.encryption",
+			'Client-side snapshot encryption ("aes-256-gcm") is on, but no encryption key is configured',
+			`Set ${SNAPSHOT_ENCRYPTION_KEY_ENV} or snapshots.encryption.keyFile to a 32-byte key (generate one with \`openssl rand -base64 32\`), or set snapshots.encryption.mode to "sse". See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
+		);
+	}
+	return {
+		mode: "aes-256-gcm",
+		...(encryption.key !== undefined ? { key: encryption.key } : {}),
+		...(encryption.keyFile !== undefined ? { keyFile: encryption.keyFile } : {}),
+	};
 }
 
 /** Converts a resolved config into options for `openSnapshotObjectStore()`. */
