@@ -2,7 +2,8 @@
 /**
  * Checks that the user docs name only things the code has: settings keys, defaults and values, `atomic` subcommands
  * and flags, environment variables, RPC commands, slash commands, extension events, keybinding IDs, npm scripts, repo
- * paths, and #anchors in links between docs pages. It reads files as text and needs no build or network.
+ * paths, and #anchors in links between docs pages. It also checks the other way: every setting and every variable the
+ * source reads appears in the docs. It reads files as text and needs no build or network.
  *
  * Run it with `bun run scripts/check-docs-facts.ts` from packages/coding-agent (part of `npm run docs:check`).
  * A name the code can't show, such as an example variable a reader picks, goes in docs-facts-exceptions.json with
@@ -32,30 +33,39 @@ export interface SettingFact {
 
 export interface CodeFacts {
 	readonly settings: ReadonlyMap<string, SettingFact>;
+	/** Flags Atomic's argument parsers, help text and extension flag registrations name. */
 	readonly cliFlags: ReadonlySet<string>;
 	readonly subcommands: ReadonlySet<string>;
 	/** `<subcommand> <action>` pairs that help text or a parser names, such as `storage status`. */
 	readonly subcommandActions: ReadonlySet<string>;
+	/** Subcommands whose next word is a package source, not an action (`atomic install SOURCE`). */
+	readonly sourceSubcommands: ReadonlySet<string>;
 	/** Flags each `atomic snapshots` subcommand parses, when the CLI has that command. */
 	readonly snapshotFlags: ReadonlyMap<string, ReadonlySet<string>>;
 	readonly worktreeSubcommands: ReadonlySet<string>;
-	/** Variables the shipped source reads. */
-	readonly envVars: ReadonlySet<string>;
-	/** Variables only tests read; a contributor guide may name them. */
+	/** Variables the shipped source reads, each with the first place that reads it. */
+	readonly envReads: ReadonlyMap<string, string>;
+	/** Variables the shipped source names in any other way, such as setting them for a child process. */
+	readonly envNames: ReadonlySet<string>;
+	/** Variables the tests read or set; a contributor guide may name them. */
 	readonly testEnvVars: ReadonlySet<string>;
+	/** ATOMIC_ variables read through getEnvValue and its kin, which also read the legacy PI_ name. */
+	readonly legacyAliased: ReadonlySet<string>;
 	readonly rpcCommands: ReadonlySet<string>;
 	readonly slashCommands: ReadonlySet<string>;
 	readonly extensionEvents: ReadonlySet<string>;
 	readonly keybindingIds: ReadonlySet<string>;
-	/** Script names by package name; the root package is listed under its own name too. */
+	/** Script names by package name. */
 	readonly npmScripts: ReadonlyMap<string, ReadonlySet<string>>;
+	/** Package names by repository-relative directory, for `--workspace=packages/…`. */
+	readonly packageDirs: ReadonlyMap<string, string>;
 	readonly rootPackage: string;
 	readonly fileExists: (repoRelativePath: string) => boolean;
 }
 
 export interface Exceptions {
 	/** Names, flags or commands the docs may use, each mapped to the reason the code can't show it. */
-	readonly [check: string]: Readonly<Record<string, string>>;
+	readonly [category: string]: Readonly<Record<string, string>>;
 }
 
 export interface Finding {
@@ -66,7 +76,17 @@ export interface Finding {
 }
 
 const DOCS_DIR = "packages/coding-agent/docs";
+const EXCEPTIONS_FILE = "packages/coding-agent/scripts/docs-facts-exceptions.json";
 const REMOVAL_WORDS = /\b(?:unset|removed|no longer|ignored|renamed|retired|deprecated)\b/i;
+const EXCEPTION_CATEGORIES = [
+	"env",
+	"internalEnv",
+	"undocumentedSettings",
+	"slashCommands",
+	"commands",
+	"flags",
+] as const;
+const ENV_NAME = /\b((?:ATOMIC|PI)_[A-Z0-9]+(?:_[A-Z0-9]+)*)\b/g;
 
 // ---------------------------------------------------------------- Markdown
 
@@ -80,7 +100,16 @@ interface Line {
 function linesOf(doc: DocFile): Line[] {
 	const lines: Line[] = [];
 	let fence: { marker: string; lang: string } | undefined;
+	let continued: { number: number; text: string } | undefined;
 	doc.text.split("\n").forEach((text, index) => {
+		// A shell line ending in a backslash continues on the next line; check the whole command at its first line.
+		if (fence !== undefined && continued !== undefined) {
+			continued = { number: continued.number, text: `${continued.text.replace(/\\$/, "")} ${text.trim()}` };
+			if (text.trimEnd().endsWith("\\")) return;
+			lines.push({ number: continued.number, text: continued.text, fence: fence.lang });
+			continued = undefined;
+			return;
+		}
 		const open = /^\s*(`{3,}|~{3,})\s*([\w+-]*)/.exec(text);
 		if (open) {
 			if (fence === undefined) {
@@ -91,6 +120,10 @@ function linesOf(doc: DocFile): Line[] {
 				fence = undefined;
 				return;
 			}
+		}
+		if (fence !== undefined && text.trimEnd().endsWith("\\")) {
+			continued = { number: index + 1, text: text.trimEnd() };
+			return;
 		}
 		lines.push({ number: index + 1, text, ...(fence ? { fence: fence.lang } : {}) });
 	});
@@ -148,34 +181,91 @@ function tablesOf(lines: readonly Line[]): Table[] {
 	return tables;
 }
 
-/** The anchor Mintlify gives a heading. */
-export function headingSlug(heading: string): string {
+/** The anchor the docs site gives a heading. `collapseSpaces: false` gives the GitHub form, one hyphen per space. */
+export function headingSlug(heading: string, collapseSpaces = true): string {
 	return heading
 		.replace(/`/g, "")
 		.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
 		.trim()
 		.toLowerCase()
 		.replace(/[^\w\s-]/g, "")
-		.replace(/\s+/g, "-");
+		.replace(collapseSpaces ? /\s+/g : /\s/g, "-");
+}
+
+/** Splits a shell command into words, keeping quoted text in one word, and stops at a pipe or a command list. */
+export function shellWords(command: string): string[] {
+	const words: string[] = [];
+	let word = "";
+	let quote: string | undefined;
+	let started = false;
+	for (let index = 0; index < command.length; index++) {
+		const char = command[index]!;
+		if (quote !== undefined) {
+			if (char === quote) quote = undefined;
+			else word += char === "-" && word === "" ? "\u0000-" : char;
+			continue;
+		}
+		if (char === "'" || char === '"') {
+			quote = char;
+			started = true;
+			continue;
+		}
+		if (/\s/.test(char)) {
+			if (started) words.push(word);
+			word = "";
+			started = false;
+			continue;
+		}
+		if ((char === "|" || char === ";" || char === "&") && !started) break;
+		if (char === "#" && !started) break;
+		word += char;
+		started = true;
+	}
+	if (started) words.push(word);
+	return words;
 }
 
 // ---------------------------------------------------------------- checks
 
 function isShellFence(fence: string | undefined): boolean {
-	return fence !== undefined && ["", "bash", "sh", "shell", "console", "zsh", "powershell", "pwsh", "text"].includes(fence);
+	return (
+		fence !== undefined && ["", "bash", "sh", "shell", "console", "zsh", "powershell", "pwsh", "text"].includes(fence)
+	);
 }
 
 /** Text of `atomic …` commands on a line: a shell line in a fence, or inline code that starts with `atomic `. */
 function atomicCommands(line: Line): string[] {
 	if (line.fence !== undefined) {
 		if (!isShellFence(line.fence)) return [];
-		const command = line.text.trim().replace(/^\$\s+/, "").split(" # ")[0]!;
+		const command = line.text.trim().replace(/^\$\s+/, "");
 		return /^atomic\s/.test(command) ? [command] : [];
 	}
 	return codeSpans(line.text).filter((span) => /^atomic\s/.test(span));
 }
 
-function checkAnchors(docs: readonly DocFile[], findings: Finding[]): void {
+class Exempt {
+	readonly used = new Set<string>();
+	constructor(private readonly exceptions: Exceptions) {}
+
+	/** True when an exception covers `name`; records that the exception suppressed a finding. */
+	covers(category: string, name: string): boolean {
+		if (!Object.hasOwn(this.exceptions[category] ?? {}, name)) return false;
+		this.used.add(`${category}\u0000${name}`);
+		return true;
+	}
+}
+
+interface Context {
+	readonly facts: CodeFacts;
+	readonly exempt: Exempt;
+	readonly findings: Finding[];
+}
+
+function report(context: Context, file: string, line: number, check: string, message: string): void {
+	context.findings.push({ file, line, check, message });
+}
+
+function checkAnchors(context: Context, docs: readonly DocFile[]): void {
 	const anchors = new Map<string, Set<string>>();
 	const routeOf = (file: string) => {
 		const route = `/${path.posix.relative(DOCS_DIR, file).replace(/\.mdx?$/, "")}`;
@@ -189,6 +279,7 @@ function checkAnchors(docs: readonly DocFile[], findings: Finding[]): void {
 			const heading = /^#{1,6}\s+(.*?)\s*(?:\{#([\w-]+)\})?\s*$/.exec(line.text);
 			if (heading) {
 				ids.add(headingSlug(heading[1]!));
+				ids.add(headingSlug(heading[1]!, false));
 				if (heading[2]) ids.add(heading[2]);
 			}
 			for (const match of line.text.matchAll(/<(?:div|a|span)\b[^>]*\bid="([^"]+)"/g)) ids.add(match[1]!);
@@ -207,12 +298,13 @@ function checkAnchors(docs: readonly DocFile[], findings: Finding[]): void {
 				if (!page.startsWith("/")) page = path.posix.normalize(path.posix.join(path.posix.dirname(here), page));
 				const ids = anchors.get(page);
 				if (ids === undefined || ids.has(fragment)) continue;
-				findings.push({
-					file: doc.path,
-					line: line.number,
-					check: "anchor",
-					message: `#${fragment} doesn't match a heading or id on ${page}. Link to an existing heading, or add {#${fragment}} to the heading you mean.`,
-				});
+				report(
+					context,
+					doc.path,
+					line.number,
+					"anchor",
+					`#${fragment} doesn't match a heading or id on ${page}. Link to an existing heading, or add {#${fragment}} to the heading you mean.`,
+				);
 			}
 		}
 	}
@@ -221,7 +313,9 @@ function checkAnchors(docs: readonly DocFile[], findings: Finding[]): void {
 function parseDefaultCell(cell: string): { kind: "unset" } | { kind: "value"; value: unknown } | { kind: "text" } {
 	const spans = codeSpans(cell);
 	if (spans.length === 0) {
-		return /^(?:unset|none|—|-|not set)\b/i.test(cell.trim()) || cell.trim() === "" ? { kind: "unset" } : { kind: "text" };
+		return /^(?:unset|none|—|-|not set)\b/i.test(cell.trim()) || cell.trim() === ""
+			? { kind: "unset" }
+			: { kind: "text" };
 	}
 	try {
 		return { kind: "value", value: JSON.parse(spans[0]!) };
@@ -230,13 +324,16 @@ function parseDefaultCell(cell: string): { kind: "unset" } | { kind: "value"; va
 	}
 }
 
-function checkSettings(facts: CodeFacts, doc: DocFile, lines: readonly Line[], findings: Finding[]): void {
+function checkSettings(context: Context, doc: DocFile, lines: readonly Line[]): void {
+	const { facts } = context;
+	const canonical = doc.path === `${DOCS_DIR}/settings.md`;
 	for (const table of tablesOf(lines)) {
 		if (!/^settings?$/i.test(table.header[0] ?? "")) continue;
-		const keyOf = (cell: string) => codeSpans(cell).filter((span) => /^[$A-Za-z][\w.]*$/.test(span) && span !== span.toUpperCase());
+		const keyOf = (cell: string) =>
+			codeSpans(cell).filter((span) => /^[$A-Za-z][\w.]*$/.test(span) && span !== span.toUpperCase());
 		const keys = table.rows.flatMap((row) => keyOf(row.cells[0] ?? ""));
-		// A table of another file's options (intercom.json, mcp.json, web-search.json) names few settings.json keys.
-		if (keys.length > 0 && keys.filter((key) => facts.settings.has(key)).length * 2 < keys.length) continue;
+		// Elsewhere, a table of another file's options (intercom.json, mcp.json) names few settings.json keys.
+		if (!canonical && keys.filter((key) => facts.settings.has(key)).length * 2 < keys.length) continue;
 		const defaultColumn = table.header.findIndex((cell) => /^default/i.test(cell));
 		const typeColumn = table.header.findIndex((cell) => /^type$/i.test(cell));
 		for (const row of table.rows) {
@@ -245,45 +342,49 @@ function checkSettings(facts: CodeFacts, doc: DocFile, lines: readonly Line[], f
 				if (fact === undefined) {
 					const parent = facts.settings.get(key.split(".").slice(0, -1).join("."));
 					if (parent?.open) continue;
-					findings.push({
-						file: doc.path,
-						line: row.line,
-						check: "setting",
-						message: `\`${key}\` is not a key in schemas/settings.schema.json. Fix the name, or add the setting to settings-schema.ts and run npm run generate:schemas.`,
-					});
+					report(
+						context,
+						doc.path,
+						row.line,
+						"setting",
+						`\`${key}\` is not a key in schemas/settings.schema.json. Fix the name, or add the setting to settings-schema.ts and run npm run generate:schemas.`,
+					);
 					continue;
 				}
 				if (defaultColumn >= 0 && row.cells[defaultColumn] !== undefined) {
 					const cell = parseDefaultCell(row.cells[defaultColumn]!);
 					const code = fact.defaultValue;
-					const codeShown = JSON.stringify(code);
-					if (cell.kind === "value" && code !== undefined && JSON.stringify(cell.value) !== codeShown) {
-						findings.push({
-							file: doc.path,
-							line: row.line,
-							check: "setting default",
-							message: `\`${key}\` is documented with default ${JSON.stringify(cell.value)}, but the code default is ${codeShown}.`,
-						});
+					const shown = JSON.stringify(code);
+					if (cell.kind === "value" && code !== undefined && JSON.stringify(cell.value) !== shown) {
+						report(
+							context,
+							doc.path,
+							row.line,
+							"setting default",
+							`\`${key}\` is documented with default ${JSON.stringify(cell.value)}, but the code default is ${shown}.`,
+						);
 					}
 					if (cell.kind === "unset" && code !== undefined && (typeof code !== "object" || code === null)) {
-						findings.push({
-							file: doc.path,
-							line: row.line,
-							check: "setting default",
-							message: `\`${key}\` is documented as unset by default, but the code default is ${codeShown}.`,
-						});
+						report(
+							context,
+							doc.path,
+							row.line,
+							"setting default",
+							`\`${key}\` is documented as unset by default, but the code default is ${shown}.`,
+						);
 					}
 				}
 				if (typeColumn >= 0 && fact.values.length > 0) {
-					const listed = [...(row.cells[typeColumn] ?? "").matchAll(/"([^"]+)"/g)].map((match) => match[1]!);
+					const listed = [...new Set([...(row.cells[typeColumn] ?? "").matchAll(/"([^"]+)"/g)].map((m) => m[1]!))];
 					const expected = [...fact.values].sort().join(", ");
-					if (listed.length > 0 && [...new Set(listed)].sort().join(", ") !== expected) {
-						findings.push({
-							file: doc.path,
-							line: row.line,
-							check: "setting values",
-							message: `\`${key}\` lists ${[...new Set(listed)].sort().join(", ")}, but the schema accepts ${expected}.`,
-						});
+					if (listed.length > 0 && listed.sort().join(", ") !== expected) {
+						report(
+							context,
+							doc.path,
+							row.line,
+							"setting values",
+							`\`${key}\` lists ${listed.join(", ")}, but the schema accepts ${expected}.`,
+						);
 					}
 				}
 			}
@@ -291,84 +392,91 @@ function checkSettings(facts: CodeFacts, doc: DocFile, lines: readonly Line[], f
 	}
 }
 
-function checkCommands(facts: CodeFacts, exceptions: Exceptions, doc: DocFile, line: Line, findings: Finding[]): void {
-	const allowedCommands = exceptions.commands ?? {};
-	const allowedFlags = exceptions.flags ?? {};
+function checkCommands(context: Context, doc: DocFile, line: Line): void {
+	const { facts, exempt } = context;
+	const removal = REMOVAL_WORDS.test(line.text);
 	for (const command of atomicCommands(line)) {
-		const words = /^atomic ([a-z][a-z-]*)(?: ([a-z][a-z-]*))?(?=\s|$)/.exec(command);
-		const removal = REMOVAL_WORDS.test(line.text);
-		if (words && !removal) {
-			const [, top, action] = words as unknown as [string, string, string | undefined];
-			if (!facts.subcommands.has(top) && !(top in allowedCommands)) {
-				findings.push({
-					file: doc.path,
-					line: line.number,
-					check: "subcommand",
-					message: `\`atomic ${top}\` is not a command the CLI dispatches.`,
-				});
+		const words = shellWords(command);
+		const first = words[1];
+		const second = words[2];
+		if (first !== undefined && /^[a-z][a-z-]*$/.test(first) && !removal) {
+			if (!facts.subcommands.has(first)) {
+				if (!exempt.covers("commands", first)) {
+					report(context, doc.path, line.number, "subcommand", `\`atomic ${first}\` is not a command the CLI dispatches.`);
+				}
 				continue;
 			}
-			const hasActions = [...facts.subcommandActions].some((pair) => pair.startsWith(`${top} `));
+			// `atomic snapshots` actions are checked against its parser blocks below.
+			const hasActions =
+				!facts.sourceSubcommands.has(first) &&
+				!(first === "snapshots" && facts.snapshotFlags.size > 0) &&
+				[...facts.subcommandActions].some((pair) => pair.startsWith(`${first} `));
+			const action = `${first} ${second}`;
 			if (
-				action !== undefined &&
+				second !== undefined &&
+				/^[a-z][a-z-]*$/.test(second) &&
 				hasActions &&
-				!facts.subcommandActions.has(`${top} ${action}`) &&
-				!(`${top} ${action}` in allowedCommands)
+				!facts.subcommandActions.has(action) &&
+				!exempt.covers("commands", action)
 			) {
-				findings.push({
-					file: doc.path,
-					line: line.number,
-					check: "subcommand",
-					message: `\`atomic ${top} ${action}\` is not an action of \`atomic ${top}\` in its help text or parser.`,
-				});
+				report(
+					context,
+					doc.path,
+					line.number,
+					"subcommand",
+					`\`atomic ${action}\` is not an action of \`atomic ${first}\` in its help text or parser.`,
+				);
 			}
 		}
-		const snapshots = /^atomic snapshots ((?:base )?[a-z-]+)/.exec(command);
-		const scoped = snapshots ? facts.snapshotFlags.get(snapshots[1]!) : undefined;
-		for (const match of command.matchAll(/(?<![\w-])(--[a-z][a-z0-9]*(?:-[a-z0-9]+)*)/g)) {
-			const flag = match[1]!;
-			if (flag in allowedFlags || flag === "--help") continue;
+		let scope: string | undefined;
+		if (first === "snapshots" && second !== undefined && facts.snapshotFlags.size > 0) {
+			scope = second === "base" && words[3] !== undefined ? `base ${words[3]}` : second;
+			if (/^[a-z][a-z -]*$/.test(scope) && !facts.snapshotFlags.has(scope) && !removal) {
+				report(context, doc.path, line.number, "subcommand", `\`atomic snapshots ${scope}\` is not a snapshots subcommand.`);
+			}
+		}
+		const scoped = scope !== undefined ? facts.snapshotFlags.get(scope) : undefined;
+		for (const word of words.slice(1)) {
+			if (word === "--") break;
+			const flag = /^(--[a-z][a-z0-9]*(?:-[a-z0-9]+)*)(?:=|$)/.exec(word)?.[1];
+			if (flag === undefined || flag === "--help") continue;
 			if (!facts.cliFlags.has(flag)) {
-				findings.push({
-					file: doc.path,
-					line: line.number,
-					check: "flag",
-					message: `\`${flag}\` is not parsed anywhere in the CLI.`,
-				});
+				if (!exempt.covers("flags", flag)) {
+					report(context, doc.path, line.number, "flag", `\`${flag}\` is not parsed by any atomic command.`);
+				}
 			} else if (
-				snapshots &&
 				scoped !== undefined &&
 				!scoped.has(flag) &&
-				!(flag === "--worktree" && facts.worktreeSubcommands.has(snapshots[1]!.split(" ")[0]!))
+				!(flag === "--worktree" && facts.worktreeSubcommands.has(scope!.split(" ")[0]!))
 			) {
-				findings.push({
-					file: doc.path,
-					line: line.number,
-					check: "flag",
-					message: `\`atomic snapshots ${snapshots[1]}\` doesn't accept \`${flag}\`.`,
-				});
+				report(context, doc.path, line.number, "flag", `\`atomic snapshots ${scope}\` doesn't accept \`${flag}\`.`);
 			}
 		}
 	}
 }
 
-function checkEnvVars(facts: CodeFacts, exceptions: Exceptions, doc: DocFile, line: Line, findings: Finding[]): void {
+function checkEnvVars(context: Context, doc: DocFile, line: Line): void {
 	if (REMOVAL_WORDS.test(line.text)) return;
-	const allowed = exceptions.env ?? {};
+	const { facts, exempt } = context;
 	const text = line.fence === undefined ? codeSpans(line.text).join(" ") : line.text;
-	for (const match of new Set([...text.matchAll(/\b((?:ATOMIC|PI)_[A-Z0-9]+(?:_[A-Z0-9]+)*)\b/g)].map((m) => m[1]!))) {
-		if (facts.envVars.has(match) || facts.testEnvVars.has(match) || match in allowed) continue;
-		if (match.startsWith("PI_") && facts.envVars.has(`ATOMIC_${match.slice(3)}`)) continue;
-		findings.push({
-			file: doc.path,
-			line: line.number,
-			check: "env",
-			message: `\`${match}\` is not read anywhere in the source.`,
-		});
+	for (const name of new Set([...text.matchAll(ENV_NAME)].map((match) => match[1]!))) {
+		const known = facts.envReads.has(name) || facts.envNames.has(name) || facts.testEnvVars.has(name);
+		const alias = name.startsWith("PI_") && facts.legacyAliased.has(`ATOMIC_${name.slice(3)}`);
+		if (known || alias || exempt.covers("env", name)) continue;
+		report(
+			context,
+			doc.path,
+			line.number,
+			"env",
+			name.startsWith("PI_") && facts.envReads.has(`ATOMIC_${name.slice(3)}`)
+				? `\`${name}\` is not read: the source reads only ATOMIC_${name.slice(3)}, without the legacy PI_ name.`
+				: `\`${name}\` is not read or set anywhere in the source.`,
+		);
 	}
 }
 
-function checkRpc(facts: CodeFacts, doc: DocFile, lines: readonly Line[], findings: Finding[]): void {
+function checkRpc(context: Context, doc: DocFile, lines: readonly Line[]): void {
+	const { facts } = context;
 	const documented = new Map<string, number>();
 	const internal = new Set<string>();
 	let inCommands = false;
@@ -376,10 +484,9 @@ function checkRpc(facts: CodeFacts, doc: DocFile, lines: readonly Line[], findin
 		if (line.fence !== undefined) continue;
 		if (line.text.startsWith("## ")) inCommands = line.text.trim() === "## Commands";
 		else if (inCommands) {
-			const heading = /^#{3,5} `?([a-z][a-z_]*)`?\s*$/.exec(line.text);
-			if (heading && (heading[1]!.includes("_") || facts.rpcCommands.has(heading[1]!))) {
-				documented.set(heading[1]!, line.number);
-			}
+			// A command reference heading is one lowercase word, such as `#### prompt` or `##### get_state`.
+			const heading = /^#{4,5} `?([a-z][a-z_]*)`?\s*$/.exec(line.text);
+			if (heading) documented.set(heading[1]!, line.number);
 		}
 		if (/internal/i.test(line.text) && line.text.includes("RpcCommand")) {
 			for (const match of line.text.matchAll(/`([a-z][a-z_]*)\*?`/g)) internal.add(match[1]!);
@@ -387,70 +494,61 @@ function checkRpc(facts: CodeFacts, doc: DocFile, lines: readonly Line[], findin
 	}
 	for (const [name, line] of documented) {
 		if (!facts.rpcCommands.has(name)) {
-			findings.push({ file: doc.path, line, check: "rpc", message: `\`${name}\` is not in the RpcCommand union.` });
+			report(context, doc.path, line, "rpc", `\`${name}\` is not in the RpcCommand union (rpc-types.ts).`);
 		}
 	}
 	for (const name of facts.rpcCommands) {
-		if (documented.has(name) || internal.has(name) || [...internal].some((p) => p.endsWith("_") && name.startsWith(p))) {
-			continue;
-		}
-		findings.push({
-			file: doc.path,
-			line: 1,
-			check: "rpc",
-			message: `RPC command \`${name}\` has no heading under "## Commands" and isn't listed as internal.`,
-		});
+		const prefixed = [...internal].some((prefix) => prefix.endsWith("_") && name.startsWith(prefix));
+		if (documented.has(name) || internal.has(name) || prefixed) continue;
+		report(
+			context,
+			doc.path,
+			1,
+			"rpc",
+			`RPC command \`${name}\` has no heading under "## Commands" and isn't in the internal-commands note.`,
+		);
 	}
 }
 
-function checkSlashCommands(
-	facts: CodeFacts,
-	exceptions: Exceptions,
-	doc: DocFile,
-	lines: readonly Line[],
-	findings: Finding[],
-): void {
+function checkSlashCommands(context: Context, doc: DocFile, lines: readonly Line[]): void {
 	for (const table of tablesOf(lines)) {
 		for (const row of table.rows) {
 			for (const span of codeSpans(row.cells[0] ?? "")) {
 				const name = /^\/([a-z][a-z0-9-]*)(?:\s|$)/.exec(span)?.[1];
-				if (name === undefined || facts.slashCommands.has(name) || name in (exceptions.slashCommands ?? {})) continue;
-				findings.push({
-					file: doc.path,
-					line: row.line,
-					check: "slash command",
-					message: `\`/${name}\` is not a built-in, bundled or registered command.`,
-				});
+				if (name === undefined || context.facts.slashCommands.has(name)) continue;
+				if (context.exempt.covers("slashCommands", name)) continue;
+				report(context, doc.path, row.line, "slash command", `\`/${name}\` is not a built-in, bundled or registered command.`);
 			}
 		}
 	}
 }
 
-function checkEvents(facts: CodeFacts, doc: DocFile, lines: readonly Line[], findings: Finding[]): void {
+function checkEvents(context: Context, doc: DocFile, lines: readonly Line[]): void {
+	const { facts } = context;
 	for (const line of lines) {
 		if (line.fence !== undefined) continue;
 		const heading = /^### (.+?)(?:\s*\{#.*\})?$/.exec(line.text);
 		if (!heading) continue;
 		for (const name of heading[1]!.match(/[a-z]+(?:_[a-z]+)+/g) ?? []) {
 			if (!facts.extensionEvents.has(name)) {
-				findings.push({ file: doc.path, line: line.number, check: "event", message: `\`${name}\` is not an ExtensionAPI.on event.` });
+				report(context, doc.path, line.number, "event", `\`${name}\` is not an ExtensionAPI.on event.`);
 			}
 		}
 	}
 	for (const name of facts.extensionEvents) {
 		if (!doc.text.includes(`\`${name}\``) && !new RegExp(`^#+ .*\\b${name}\\b`, "m").test(doc.text)) {
-			findings.push({ file: doc.path, line: 1, check: "event", message: `Extension event \`${name}\` is not documented here.` });
+			report(context, doc.path, 1, "event", `Extension event \`${name}\` is not documented here.`);
 		}
 	}
 }
 
-function checkKeybindings(facts: CodeFacts, doc: DocFile, lines: readonly Line[], findings: Finding[]): void {
+function checkKeybindings(context: Context, doc: DocFile, lines: readonly Line[]): void {
 	for (const table of tablesOf(lines)) {
 		if (!/^keybinding id/i.test(table.header[0] ?? "")) continue;
 		for (const row of table.rows) {
 			for (const id of codeSpans(row.cells[0] ?? "").filter((span) => /^[a-z]+(?:\.[A-Za-z0-9]+)+$/.test(span))) {
-				if (!facts.keybindingIds.has(id)) {
-					findings.push({ file: doc.path, line: row.line, check: "keybinding", message: `\`${id}\` is not a keybinding ID.` });
+				if (!context.facts.keybindingIds.has(id)) {
+					report(context, doc.path, row.line, "keybinding", `\`${id}\` is not a keybinding ID.`);
 				}
 			}
 		}
@@ -462,124 +560,146 @@ function packageOf(file: string): string | undefined {
 	return match ? `packages/${match[1]}` : undefined;
 }
 
-function checkScriptsAndPaths(facts: CodeFacts, doc: DocFile, line: Line, findings: Finding[]): void {
-	const isUserGuide = doc.path.startsWith(`${DOCS_DIR}/`);
+function checkScriptsAndPaths(context: Context, doc: DocFile, line: Line): void {
+	const { facts } = context;
 	if (line.fence === undefined || isShellFence(line.fence)) {
 		const text = line.fence === undefined ? codeSpans(line.text).join("\n") : line.text;
 		for (const match of text.matchAll(/npm run ([a-z][\w:.-]*\w)(?:\s+--workspace[= ]([@\w/.-]*\w))?/g)) {
 			const [, script, workspace] = match as unknown as [string, string, string | undefined];
-			const names = workspace !== undefined ? [workspace] : [facts.rootPackage, ...facts.npmScripts.keys()];
+			const named = workspace === undefined ? undefined : (facts.packageDirs.get(workspace.replace(/^\.\//, "")) ?? workspace);
+			const names = named !== undefined ? [named] : [facts.rootPackage, ...facts.npmScripts.keys()];
 			if (names.some((name) => facts.npmScripts.get(name)?.has(script))) continue;
-			findings.push({
-				file: doc.path,
-				line: line.number,
-				check: "npm script",
-				message: `\`npm run ${script}\` names no script in ${workspace ?? "any package.json"}.`,
-			});
+			report(
+				context,
+				doc.path,
+				line.number,
+				"npm script",
+				`\`npm run ${script}\` names no script in ${workspace ?? "any package.json"}.`,
+			);
 		}
 	}
-	if (line.fence !== undefined || isUserGuide) return;
+	// The docs site's paths are often the reader's own files; links there are checked by validate-docs-links.ts.
+	if (line.fence !== undefined || doc.path.startsWith(`${DOCS_DIR}/`)) return;
 	const pkg = packageOf(doc.path);
 	const dir = path.posix.dirname(doc.path);
-	const candidates: string[] = [];
+	const missing: string[] = [];
 	for (const match of line.text.matchAll(/\]\((?!https?:|mailto:|#|\/)([^)\s#?]+)(?:[#?][^)\s]*)?\)/g)) {
-		candidates.push(path.posix.normalize(path.posix.join(dir, match[1]!)));
+		const target = path.posix.normalize(path.posix.join(dir, match[1]!));
+		if (!facts.fileExists(target)) missing.push(target);
 	}
 	for (const span of codeSpans(line.text)) {
 		if (!/^(?:packages|scripts|test|crates|docs|\.github)\/[\w./-]+$/.test(span) || /[A-Z]{3,}/.test(span)) continue;
 		const target = span.replace(/\/$/, "");
-		const roots = ["", ...(pkg ? [`${pkg}/`] : [])];
-		if (!roots.some((root) => facts.fileExists(`${root}${target}`))) candidates.push(target);
+		if (!facts.fileExists(target) && !(pkg && facts.fileExists(`${pkg}/${target}`))) missing.push(target);
 	}
-	for (const target of candidates) {
-		if (facts.fileExists(target) || (pkg && facts.fileExists(`${pkg}/${target}`))) continue;
-		findings.push({ file: doc.path, line: line.number, check: "path", message: `\`${target}\` doesn't exist in the repository.` });
+	for (const target of missing) {
+		report(context, doc.path, line.number, "path", `\`${target}\` doesn't exist in the repository.`);
 	}
 }
 
 /** Every settings.json key the schema lists is on settings.md, unless an exception says why not. */
-function checkSettingsCoverage(facts: CodeFacts, docs: readonly DocFile[], exceptions: Exceptions, findings: Finding[]): void {
+function checkSettingsCoverage(context: Context, docs: readonly DocFile[]): void {
 	const page = docs.find((doc) => doc.path === `${DOCS_DIR}/settings.md`);
 	if (page === undefined) return;
-	const allowed = exceptions.undocumentedSettings ?? {};
-	for (const [key, fact] of facts.settings) {
-		if (key.startsWith("$") || fact.deprecated || (fact.hasChildren && !fact.open) || key in allowed) continue;
+	const rows = page.text.split("\n");
+	for (const [key, fact] of context.facts.settings) {
+		if (key.startsWith("$") || fact.deprecated || (fact.hasChildren && !fact.open)) continue;
 		if (/^(?:storage|sessions\.storage)\./.test(key)) continue; // documented with the storage adapters
 		if (page.text.includes(`\`${key}\``)) continue;
 		// A nested key counts as documented when its parent's row names it, as in "`snapshots.s3` … `region` …".
 		const parent = key.slice(0, key.lastIndexOf("."));
 		const leaf = key.slice(key.lastIndexOf(".") + 1);
-		if (parent && page.text.split("\n").some((row) => row.includes(`\`${parent}\``) && row.includes(`\`${leaf}\``))) {
-			continue;
-		}
-		findings.push({
-			file: page.path,
-			line: 1,
-			check: "setting coverage",
-			message: `Setting \`${key}\` is in the schema but not on this page. Document it, or add it with the reason to docs-facts-exceptions.json (undocumentedSettings).`,
-		});
+		if (parent && rows.some((row) => row.includes(`\`${parent}\``) && row.includes(`\`${leaf}\``))) continue;
+		if (context.exempt.covers("undocumentedSettings", key)) continue;
+		report(
+			context,
+			page.path,
+			1,
+			"setting coverage",
+			`Setting \`${key}\` is in the schema but not on this page. Document it, or add it with the reason to docs-facts-exceptions.json (undocumentedSettings).`,
+		);
 	}
 }
 
 /** Every variable the shipped source reads is named in some doc, unless an exception says it's internal. */
-function checkEnvCoverage(facts: CodeFacts, docs: readonly DocFile[], exceptions: Exceptions, findings: Finding[]): void {
-	const allowed = exceptions.internalEnv ?? {};
-	const everything = docs.map((doc) => doc.text).join("\n");
-	for (const name of facts.envVars) {
+function checkEnvCoverage(context: Context, docs: readonly DocFile[]): void {
+	const named = new Set(docs.flatMap((doc) => [...doc.text.matchAll(ENV_NAME)].map((match) => match[1]!)));
+	for (const [name, where] of context.facts.envReads) {
 		// ATOMIC_TEST_* variables are hooks the test suites set in shipped code paths; users never set them.
-		if (name in allowed || name.includes("_TEST_") || everything.includes(name)) continue;
-		if (name.startsWith("PI_") && facts.envVars.has(`ATOMIC_${name.slice(3)}`)) continue;
-		findings.push({
-			file: `${DOCS_DIR}/environment-variables.md`,
-			line: 1,
-			check: "env coverage",
-			message: `\`${name}\` is read by the source but named in no doc. Document it, or add it to docs-facts-exceptions.json (internalEnv) with the reason users don't set it.`,
-		});
+		if (named.has(name) || name.includes("_TEST_")) continue;
+		if (name.startsWith("PI_") && context.facts.envReads.has(`ATOMIC_${name.slice(3)}`)) continue;
+		if (context.exempt.covers("internalEnv", name)) continue;
+		report(
+			context,
+			`${DOCS_DIR}/environment-variables.md`,
+			1,
+			"env coverage",
+			`\`${name}\` is read at ${where} but named in no doc. Document it, or add it to docs-facts-exceptions.json (internalEnv) with the reason users don't set it.`,
+		);
 	}
 }
 
-/** An exception the code or docs no longer need goes, so the list stays short and true. */
-function checkStaleExceptions(facts: CodeFacts, docs: readonly DocFile[], exceptions: Exceptions, findings: Finding[]): void {
-	const everything = docs.map((doc) => doc.text).join("\n");
-	const stillNeeded: Record<string, (name: string) => boolean> = {
-		internalEnv: (name) => facts.envVars.has(name) && !everything.includes(name),
-		undocumentedSettings: (name) => facts.settings.has(name),
+/** Each exception has a known category and a reason, and still hides a finding; otherwise it goes. */
+function checkExceptions(context: Context, exceptions: Exceptions, exceptionsText: string): void {
+	const lineOf = (needle: string) => {
+		const index = exceptionsText.indexOf(needle);
+		return index < 0 ? 1 : exceptionsText.slice(0, index).split("\n").length;
 	};
-	for (const [check, entries] of Object.entries(exceptions)) {
-		for (const name of Object.keys(entries)) {
-			const needed = stillNeeded[check] ?? ((value: string) => everything.includes(value));
-			if (needed(name)) continue;
-			findings.push({
-				file: "packages/coding-agent/scripts/docs-facts-exceptions.json",
-				line: 1,
-				check: "stale exception",
-				message: `The ${check} exception for \`${name}\` is no longer needed. Remove it.`,
-			});
+	for (const [category, entries] of Object.entries(exceptions)) {
+		if (!(EXCEPTION_CATEGORIES as readonly string[]).includes(category)) {
+			report(
+				context,
+				EXCEPTIONS_FILE,
+				lineOf(`"${category}"`),
+				"exception",
+				`Unknown exception category "${category}". Use one of: ${EXCEPTION_CATEGORIES.join(", ")}.`,
+			);
+			continue;
+		}
+		for (const [name, reason] of Object.entries(entries)) {
+			const at = lineOf(`"${name}"`);
+			if (typeof reason !== "string" || reason.trim() === "") {
+				report(context, EXCEPTIONS_FILE, at, "exception", `The ${category} exception for \`${name}\` needs a reason.`);
+			}
+			if (!context.exempt.used.has(`${category}\u0000${name}`)) {
+				report(
+					context,
+					EXCEPTIONS_FILE,
+					at,
+					"stale exception",
+					`The ${category} exception for \`${name}\` hides no finding any more. Remove it.`,
+				);
+			}
 		}
 	}
 }
 
 /** Checks every doc against the code facts and returns what doesn't match. */
-export function checkDocs(facts: CodeFacts, docs: readonly DocFile[], exceptions: Exceptions = {}): Finding[] {
-	const findings: Finding[] = [];
-	checkAnchors(docs, findings);
-	checkSettingsCoverage(facts, docs, exceptions, findings);
-	checkEnvCoverage(facts, docs, exceptions, findings);
-	checkStaleExceptions(facts, docs, exceptions, findings);
+export function checkDocs(
+	facts: CodeFacts,
+	docs: readonly DocFile[],
+	exceptions: Exceptions = {},
+	exceptionsText = "",
+): Finding[] {
+	const context: Context = { facts, exempt: new Exempt(exceptions), findings: [] };
+	checkAnchors(context, docs);
+	checkSettingsCoverage(context, docs);
+	checkEnvCoverage(context, docs);
 	for (const doc of docs) {
 		const lines = linesOf(doc);
-		checkSettings(facts, doc, lines, findings);
-		if (doc.path.endsWith("docs/rpc/protocol.md")) checkRpc(facts, doc, lines, findings);
-		if (doc.path.endsWith("docs/slash-commands.md")) checkSlashCommands(facts, exceptions, doc, lines, findings);
-		if (doc.path.endsWith("docs/extensions/events.md")) checkEvents(facts, doc, lines, findings);
-		checkKeybindings(facts, doc, lines, findings);
+		checkSettings(context, doc, lines);
+		if (doc.path === `${DOCS_DIR}/rpc/protocol.md`) checkRpc(context, doc, lines);
+		if (doc.path === `${DOCS_DIR}/slash-commands.md`) checkSlashCommands(context, doc, lines);
+		if (doc.path === `${DOCS_DIR}/extensions/events.md`) checkEvents(context, doc, lines);
+		checkKeybindings(context, doc, lines);
 		for (const line of lines) {
-			checkCommands(facts, exceptions, doc, line, findings);
-			checkEnvVars(facts, exceptions, doc, line, findings);
-			checkScriptsAndPaths(facts, doc, line, findings);
+			checkCommands(context, doc, line);
+			checkEnvVars(context, doc, line);
+			checkScriptsAndPaths(context, doc, line);
 		}
 	}
-	return findings;
+	checkExceptions(context, exceptions, exceptionsText);
+	return context.findings;
 }
 
 // ---------------------------------------------------------------- reading the repository
@@ -647,13 +767,12 @@ interface JsonSchema {
 	readonly type?: string | readonly string[];
 	readonly properties?: Readonly<Record<string, JsonSchema>>;
 	readonly additionalProperties?: unknown;
+	readonly deprecated?: boolean;
 	readonly $defs?: Readonly<Record<string, JsonSchema>>;
 }
 
-function settingsFacts(repoRoot: string): Map<string, SettingFact> {
-	const schema = JSON.parse(
-		readFileSync(path.join(repoRoot, "packages/coding-agent/schemas/settings.schema.json"), "utf8"),
-	) as JsonSchema;
+function settingsFacts(schemaText: string): Map<string, SettingFact> {
+	const schema = JSON.parse(schemaText) as JsonSchema;
 	const defs = schema.$defs ?? {};
 	const defaults = new Map<string, unknown>();
 	flatten(SETTINGS_DEFAULTS, "", defaults);
@@ -686,12 +805,102 @@ function settingsFacts(repoRoot: string): Map<string, SettingFact> {
 				values: [...new Set(literals(resolved))],
 				open,
 				hasChildren,
-				deprecated: (resolved as { deprecated?: boolean }).deprecated === true,
+				deprecated: resolved.deprecated === true,
 			});
 		}
 	};
 	visit(schema, "");
 	return settings;
+}
+
+/** The files that parse `atomic` arguments or print its help; Git or tool arguments elsewhere don't count as flags. */
+const CLI_FILE =
+	/^packages\/coding-agent\/src\/(?:cli\/|cli\.ts$|bun\/cli\.ts$|main[\w-]*\.ts$|package-manager-cli[\w-]*\.ts$|config-command-parser\.ts$|core\/package-manager-command\.ts$|extensions\/mcp\/cli[\w.-]*\.ts$)/;
+
+/** Flags a parser compares an argument with, or that help text lists. */
+function parserFlags(line: string): string[] {
+	const flags: string[] = [];
+	const quoted = /["'`](--[a-z][a-z0-9]*(?:-[a-z0-9]+)*)(?:=)?["'`]/g;
+	for (const match of line.matchAll(quoted)) {
+		const before = line.slice(0, match.index);
+		// A comparison, a switch case, a lookup, or a map of flags; not a list of arguments for another program.
+		if (/(?:===|!==|\bcase|startsWith\(|endsWith\(|\.has\(|includes\(|indexOf\(|\bget\(|\[)\s*$/.test(before)) {
+			flags.push(match[1]!);
+		} else if (/^\s*["'`]--/.test(line.slice(match.index)) && /^\s*:/.test(line.slice(match.index! + match[0].length))) {
+			flags.push(match[1]!);
+		} else if (/,\s*$/.test(before) && /\bparse\w*\(|\bflag\w*\(|\bvalue\w*\(/i.test(before)) {
+			flags.push(match[1]!);
+		}
+	}
+	// Help text: an option line ("  --flag <value>  Description") or a usage line ("[--flag]", "| --flag").
+	if (/^\s*(?:-[A-Za-z]{1,3},\s*)?--[a-z]/.test(line) || /\$\{APP_NAME\}|Usage|\[--|\| --/.test(line)) {
+		for (const match of line.matchAll(/(?:^|[\s[|(,])(--[a-z][a-z0-9]*(?:-[a-z0-9]+)*)/g)) flags.push(match[1]!);
+	}
+	return flags;
+}
+
+interface EnvScan {
+	readonly reads: Map<string, string>;
+	readonly names: Set<string>;
+	readonly aliased: Set<string>;
+}
+
+/** Finds variables a file reads (process.env.X, env["X"], getEnvValue("X"), $env:X, ${X}), sets, or names. */
+function scanEnv(file: string, content: string, constants: ReadonlyMap<string, string>, scan: EnvScan): void {
+	const shell = /\.(?:sh|ps1)$/.test(file);
+	const rust = file.endsWith(".rs");
+	const resolve = (token: string): string | undefined => {
+		const literal = /^["'`]((?:ATOMIC|PI)_[A-Z0-9_]+)["'`]$/.exec(token)?.[1];
+		if (literal) return literal;
+		const template = /^`\$\{(?:ENV_PREFIX|APP_PREFIX|APP_NAME\.toUpperCase\(\))\}_([A-Z0-9_]+)`$/.exec(token)?.[1];
+		if (template) return `ATOMIC_${template}`;
+		return constants.get(token);
+	};
+	content.split("\n").forEach((raw, index) => {
+		const line = stripComment(raw);
+		if (!line) return;
+		const where = `${file}:${index + 1}`;
+		const read = (name: string | undefined, aliased = false) => {
+			if (name === undefined) return;
+			if (!scan.reads.has(name)) scan.reads.set(name, where);
+			if (aliased && name.startsWith("ATOMIC_")) scan.aliased.add(name);
+		};
+		for (const match of line.matchAll(ENV_NAME)) {
+			const name = match[1]!;
+			const at = match.index!;
+			const before = line.slice(Math.max(0, at - 16), at);
+			const after = line.slice(at + name.length);
+			// A warning or error code such as { code: "ATOMIC_SESSION_TORN_LINE" } is not a variable.
+			if (/code:\s*["'`]$/.test(before)) continue;
+			if (/["'`]$/.test(before) || /(?:[eE]nv\.|\$env:|\$\{?)$/.test(before)) scan.names.add(name);
+			const assigned = /^\s*=(?!=)/.test(after);
+			const deleted = /\bdelete\s+[\w.]*$/.test(before);
+			if (/[eE]nv\.$/.test(before) && !assigned && !deleted) read(name);
+			if (/[eE]nv\[["'`]$/.test(before) && !/^["'`]\]\s*=(?!=)/.test(after) && !deleted) read(name);
+			if (/\$env:$/.test(before) && !/^\s*=(?!=)/.test(after)) read(name);
+			if (shell && /\$\{?$/.test(before)) read(name);
+			if (rust && /["]$/.test(before) && /^"/.test(after)) read(name);
+		}
+		// getEnvValue and its kin also read the legacy PI_ name; helpers that take the environment first don't.
+		for (const match of line.matchAll(/\b(?:getEnvValue|hasEnvValue|getEnvNames)\(\s*([\w$]+|["'`][^"'`]*["'`])/g)) {
+			read(resolve(match[1]!), true);
+		}
+		for (const match of line.matchAll(/\b(?:envValue\w*|nonEmptyEnv|readEnv\w*)\(\s*[\w.]+\s*,\s*([\w$]+|["'`][^"'`]*["'`])/g)) {
+			read(resolve(match[1]!));
+		}
+		for (const match of line.matchAll(/(?:process\.env|\benv)\[\s*([A-Z][A-Z0-9_]*)\s*\](?!\s*=(?!=))/g)) {
+			if (!/\bdelete\s+$/.test(line.slice(0, match.index))) read(constants.get(match[1]!));
+		}
+		for (const match of line.matchAll(/(?:getAtomicEnvValue|getTuiEnvValue)\(\s*["'`]([A-Z0-9_]+)["'`]/g)) {
+			read(`ATOMIC_${match[1]}`, true);
+		}
+		for (const match of line.matchAll(/readSubagentEnv\(\s*["'`]([A-Z0-9_]+)["'`]/g)) {
+			read(`ATOMIC_SUBAGENT_${match[1]}`, true);
+		}
+		for (const match of line.matchAll(/\$\{(?:ENV_PREFIX|APP_PREFIX|APP_NAME\.toUpperCase\(\))\}_([A-Z0-9_]*[A-Z0-9])(?![\w$])/g)) {
+			scan.names.add(`ATOMIC_${match[1]}`);
+		}
+	});
 }
 
 /** Reads the facts the docs are checked against from the source tree. */
@@ -709,37 +918,37 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 	const rust = walk(repoRoot, "crates", (file) => file.endsWith(".rs"));
 	const installers = ["install.sh", "install.ps1"].filter((file) => existsSync(path.join(repoRoot, file)));
 	const tests = [
-		...walk(repoRoot, "packages", (file) => /\.(?:test)\.[mc]?[tj]s$/.test(file), new Set(["node_modules", "dist", ".git"])),
+		...walk(repoRoot, "packages", (file) => /\.test\.[mc]?[tj]s$/.test(file), new Set(["node_modules", "dist", ".git"])),
 		...walk(repoRoot, "test", (file) => /\.[mc]?[tj]s$/.test(file), new Set(["node_modules", "dist", ".git"])),
 	];
+	const contents = new Map([...sources, ...rust, ...installers].map((file) => [file, text(file)]));
+
+	// Constants that hold a variable's name, such as DEBUG_SETTING_ENV = "ATOMIC_DEBUG_SETTING".
+	const constants = new Map<string, string>();
+	for (const content of contents.values()) {
+		for (const match of content.matchAll(/\b(?:const|let)\s+([A-Za-z_]\w*)\s*=\s*["'`]((?:ATOMIC|PI)_[A-Z0-9_]+)["'`]/g)) {
+			constants.set(match[1]!, match[2]!);
+		}
+		const template = /\b(?:const|let)\s+([A-Za-z_]\w*)\s*=\s*`\$\{(?:ENV_PREFIX|APP_PREFIX|APP_NAME\.toUpperCase\(\))\}_([A-Z0-9_]*[A-Z0-9])`/g;
+		for (const match of content.matchAll(template)) constants.set(match[1]!, `ATOMIC_${match[2]}`);
+	}
 
 	const cliFlags = new Set<string>();
-	const envVars = new Set<string>();
 	const slashCommands = new Set<string>();
 	const subcommandActions = new Set<string>();
-	for (const file of [...sources, ...rust, ...installers]) {
-		for (const raw of text(file).split("\n")) {
+	const env: EnvScan = { reads: new Map(), names: new Set(), aliased: new Set() };
+	for (const [file, content] of contents) {
+		scanEnv(file, content, constants, env);
+		for (const raw of content.split("\n")) {
 			const line = stripComment(raw);
 			if (!line) continue;
-			for (const match of line.matchAll(/(?<![\w-])(--[a-z][a-z0-9]*(?:-[a-z0-9]+)*)/g)) cliFlags.add(match[1]!);
+			if (CLI_FILE.test(file)) for (const flag of parserFlags(line)) cliFlags.add(flag);
 			for (const match of line.matchAll(/registerFlag\(\s*["']([a-z][\w-]*)["']/g)) cliFlags.add(`--${match[1]}`);
-			for (const match of line.matchAll(/\b((?:ATOMIC|PI)_[A-Z0-9]+(?:_[A-Z0-9]+)*)\b/g)) {
-				const before = line.slice(Math.max(0, match.index! - 12), match.index);
-				// A warning or error code such as { code: "ATOMIC_SESSION_TORN_LINE" } is not a variable.
-				if (/code:\s*["'`]$/.test(before)) continue;
-				if (/(?:["'`]|[eE]nv\.|[eE]nv\[|\$env:|\$\{?|getenv\(|var\()$/.test(before)) envVars.add(match[1]!);
-			}
-			for (const match of line.matchAll(/\$\{(?:ENV_PREFIX|APP_PREFIX|APP_NAME\.toUpperCase\(\))\}_([A-Z0-9_]+)/g)) {
-				envVars.add(`ATOMIC_${match[1]}`);
-			}
-			for (const match of line.matchAll(/(?:getAtomicEnvValue|getTuiEnvValue)\(\s*["'`]([A-Z0-9_]+)["'`]/g)) {
-				envVars.add(`ATOMIC_${match[1]}`);
-				envVars.add(`PI_${match[1]}`);
-			}
-			for (const match of line.matchAll(/readSubagentEnv\(\s*["'`]([A-Z0-9_]+)["'`]/g)) envVars.add(`ATOMIC_SUBAGENT_${match[1]}`);
 			for (const match of line.matchAll(/registerCommand\(\s*["']([a-z][\w:-]*)["']/g)) slashCommands.add(match[1]!);
 			for (const match of line.matchAll(/\bbare\(\s*["']([a-z][\w-]*)["']/g)) slashCommands.add(match[1]!);
-			if (line.includes("UNLISTED_COMMANDS")) for (const match of line.matchAll(/["']([a-z][\w-]*)["']/g)) slashCommands.add(match[1]!);
+			if (line.includes("UNLISTED_COMMANDS")) {
+				for (const match of line.matchAll(/["']([a-z][\w-]*)["']/g)) slashCommands.add(match[1]!);
+			}
 			for (const match of line.matchAll(/(?:\$\{APP_NAME\}|\batomic) ([a-z][a-z-]*) ([a-z][a-z-]*)/g)) {
 				subcommandActions.add(`${match[1]} ${match[2]}`);
 			}
@@ -747,10 +956,13 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 	}
 	const testEnvVars = new Set<string>();
 	for (const file of tests) {
-		for (const match of text(file).matchAll(/\b((?:ATOMIC|PI)_[A-Z0-9]+(?:_[A-Z0-9]+)*)\b/g)) testEnvVars.add(match[1]!);
+		const scan: EnvScan = { reads: new Map(), names: new Set(), aliased: new Set() };
+		scanEnv(file, text(file), constants, scan);
+		for (const name of [...scan.reads.keys(), ...scan.names]) testEnvVars.add(name);
 	}
 
 	const subcommands = new Set<string>();
+	const sourceSubcommands = new Set<string>();
 	for (const file of [
 		"packages/coding-agent/src/main.ts",
 		"packages/coding-agent/src/cli.ts",
@@ -759,12 +971,14 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 		"packages/coding-agent/src/config-command-parser.ts",
 	]) {
 		for (const line of text(file).split("\n")) {
-			for (const match of line.matchAll(/(?:args\[0\]|command|subcommand|rawCommand|first|name)\s*===\s*["']([a-z][a-z-]*)["']/g)) {
-				subcommands.add(match[1]!);
-			}
+			const dispatch = /(?:args\[0\]|command|subcommand|rawCommand|first|name)\s*===\s*["']([a-z][a-z-]*)["']/g;
+			for (const match of line.matchAll(dispatch)) subcommands.add(match[1]!);
 			for (const match of line.matchAll(/case\s+["']([a-z][a-z-]*)["']\s*:/g)) subcommands.add(match[1]!);
 			if (/COMMAND_NAMES/.test(line) && line.includes("new Set")) {
-				for (const match of line.matchAll(/["']([a-z][a-z-]*)["']/g)) subcommands.add(match[1]!);
+				for (const match of line.matchAll(/["']([a-z][a-z-]*)["']/g)) {
+					subcommands.add(match[1]!);
+					if (/PACKAGE_COMMAND_NAMES/.test(line)) sourceSubcommands.add(match[1]!);
+				}
 			}
 		}
 	}
@@ -788,15 +1002,29 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 		});
 	});
 
-	const rpcTypes = text("packages/coding-agent/src/modes/rpc/rpc-types.ts");
-	const rpcUnion = /^export type RpcCommand =([\s\S]*?)\n(?=[^\t |\n])/m.exec(rpcTypes)?.[1] ?? "";
-	const rpcCommands = new Set([...rpcUnion.matchAll(/type: "([a-z_]+)"/g)].map((match) => match[1]!));
+	// The RpcCommand union and the unions it names, such as AgentViewRpcCommand.
+	const rpcSources = walk(repoRoot, "packages/coding-agent/src/modes/rpc", (file) => file.endsWith(".ts"))
+		.map(text)
+		.join("\n");
+	const rpcCommands = new Set<string>();
+	const pending = ["RpcCommand"];
+	const seen = new Set<string>();
+	while (pending.length > 0) {
+		const name = pending.pop()!;
+		if (seen.has(name)) continue;
+		seen.add(name);
+		const body = new RegExp(`^export type ${name} =([\\s\\S]*?)\\n(?=[^\\t |\\n])`, "m").exec(rpcSources)?.[1] ?? "";
+		for (const match of body.matchAll(/type: "([a-z_]+)"/g)) rpcCommands.add(match[1]!);
+		for (const match of body.matchAll(/^\s*\|\s*([A-Z]\w*Command)\s*$/gm)) pending.push(match[1]!);
+	}
 
-	const commandNames = text("packages/tui/src/builtin-command-names.ts");
-	for (const match of commandNames.matchAll(/"([a-z][a-z-]*)"/g)) slashCommands.add(match[1]!);
-
+	for (const match of text("packages/tui/src/builtin-command-names.ts").matchAll(/"([a-z][a-z-]*)"/g)) {
+		slashCommands.add(match[1]!);
+	}
 	const extensionEvents = new Set(
-		[...text("packages/coding-agent/src/core/extensions/api-types.ts").matchAll(/event: "([a-z_]+)"/g)].map((m) => m[1]!),
+		[...text("packages/coding-agent/src/core/extensions/api-types.ts").matchAll(/event: "([a-z_]+)"/g)].map(
+			(match) => match[1]!,
+		),
 	);
 	const keybindingIds = new Set(
 		[
@@ -806,47 +1034,53 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 	);
 
 	const npmScripts = new Map<string, Set<string>>();
+	const packageDirs = new Map<string, string>();
 	const manifests = ["package.json", ...walk(repoRoot, "packages", (file) => /^packages\/[^/]+\/package\.json$/.test(file))];
 	let rootPackage = "";
 	for (const file of manifests) {
 		const manifest = JSON.parse(text(file)) as { name?: string; scripts?: Record<string, string> };
 		const name = manifest.name ?? file;
 		if (file === "package.json") rootPackage = name;
+		else packageDirs.set(path.posix.dirname(file), name);
 		npmScripts.set(name, new Set(Object.keys(manifest.scripts ?? {})));
 	}
 
 	return {
-		settings: settingsFacts(repoRoot),
+		settings: settingsFacts(text("packages/coding-agent/schemas/settings.schema.json") || "{}"),
 		cliFlags,
 		subcommands,
 		subcommandActions,
+		sourceSubcommands,
 		snapshotFlags,
 		worktreeSubcommands: new Set([...(worktreeList?.[1] ?? "").matchAll(/"([a-z-]+)"/g)].map((m) => m[1]!)),
-		envVars,
+		envReads: env.reads,
+		envNames: env.names,
 		testEnvVars,
+		legacyAliased: env.aliased,
 		rpcCommands,
 		slashCommands,
 		extensionEvents,
 		keybindingIds,
 		npmScripts,
+		packageDirs,
 		rootPackage,
 		fileExists: (file) => existsSync(path.join(repoRoot, file)),
 	};
 }
 
 function main(): void {
-	const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
-	const exceptionsFile = path.join(path.dirname(fileURLToPath(import.meta.url)), "docs-facts-exceptions.json");
-	const exceptions = JSON.parse(readFileSync(exceptionsFile, "utf8")) as Exceptions;
+	const here = path.dirname(fileURLToPath(import.meta.url));
+	const repoRoot = path.resolve(here, "../../..");
+	const exceptionsText = readFileSync(path.join(repoRoot, EXCEPTIONS_FILE), "utf8");
 	const docs = loadDocs(repoRoot);
-	const findings = checkDocs(collectCodeFacts(repoRoot), docs, exceptions);
+	const findings = checkDocs(collectCodeFacts(repoRoot), docs, JSON.parse(exceptionsText) as Exceptions, exceptionsText);
 	if (findings.length === 0) {
 		console.log(`Docs facts check passed (${docs.length} files).`);
 		return;
 	}
 	for (const finding of findings) console.error(`${finding.file}:${finding.line}: [${finding.check}] ${finding.message}`);
 	console.error(
-		`\nDocs facts check found ${findings.length} problem(s). Fix the doc, or the code it describes. If the code can't show a name (for example, a variable name a reader chooses), add it with the reason to packages/coding-agent/scripts/docs-facts-exceptions.json.`,
+		`\nDocs facts check found ${findings.length} problem(s). Fix the doc, or the code it describes. If the code can't show a name (for example, a variable name a reader chooses), add it with the reason to ${EXCEPTIONS_FILE}.`,
 	);
 	process.exitCode = 1;
 }

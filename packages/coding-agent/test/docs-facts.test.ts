@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, it } from "vitest";
+import { afterAll, beforeAll, describe, it } from "vitest";
 import {
 	type CodeFacts,
 	checkDocs,
@@ -11,6 +13,7 @@ import {
 	type Finding,
 	headingSlug,
 	type SettingFact,
+	shellWords,
 } from "../scripts/check-docs-facts.ts";
 
 const DOCS = "packages/coding-agent/docs";
@@ -21,15 +24,19 @@ function facts(overrides: Partial<CodeFacts> = {}): CodeFacts {
 		cliFlags: new Set(),
 		subcommands: new Set(),
 		subcommandActions: new Set(),
+		sourceSubcommands: new Set(),
 		snapshotFlags: new Map(),
 		worktreeSubcommands: new Set(),
-		envVars: new Set(),
+		envReads: new Map(),
+		envNames: new Set(),
 		testEnvVars: new Set(),
+		legacyAliased: new Set(),
 		rpcCommands: new Set(),
 		slashCommands: new Set(),
 		extensionEvents: new Set(),
 		keybindingIds: new Set(),
 		npmScripts: new Map([["root", new Set<string>()]]),
+		packageDirs: new Map(),
 		rootPackage: "root",
 		fileExists: () => true,
 		...overrides,
@@ -40,11 +47,7 @@ function setting(defaultValue: unknown, values: string[] = [], extra: Partial<Se
 	return { defaultValue, values, open: false, hasChildren: false, deprecated: false, ...extra };
 }
 
-function check(codeFacts: CodeFacts, docs: DocFile[], exceptions: Exceptions = {}): Finding[] {
-	return checkDocs(codeFacts, docs, exceptions);
-}
-
-function only(findings: Finding[], kind: string): string[] {
+function only(findings: readonly Finding[], kind: string): string[] {
 	return findings.filter((finding) => finding.check === kind).map((finding) => `${finding.line}: ${finding.message}`);
 }
 
@@ -52,20 +55,20 @@ describe("docs facts check", () => {
 	describe("anchors", () => {
 		const target: DocFile = {
 			path: `${DOCS}/settings.md`,
-			text: '# Settings\n\n## What\'s next\n\n## Retry settings {#retry}\n\n<div id="legacy-anchor"></div>\n',
+			text: '# Settings\n\n## What\'s next\n\n## Retry settings {#retry}\n\n## a / b\n\n<div id="legacy-anchor"></div>\n',
 		};
 
-		it("accepts a heading slug, a {#id} and an id attribute", () => {
+		it("accepts a heading slug in either form, a {#id} and an id attribute", () => {
 			const page: DocFile = {
 				path: `${DOCS}/guide.md`,
-				text: "See [next](/settings#whats-next), [retry](/settings#retry), and [old](/settings#legacy-anchor).\n",
+				text: "See [next](/settings#whats-next), [retry](/settings#retry), [ab](/settings#a--b), and [old](/settings#legacy-anchor).\n",
 			};
-			assert.deepEqual(only(check(facts(), [target, page]), "anchor"), []);
+			assert.deepEqual(only(checkDocs(facts(), [target, page]), "anchor"), []);
 		});
 
 		it("reports a fragment that matches no heading on the target page", () => {
 			const page: DocFile = { path: `${DOCS}/guide.md`, text: "Intro.\n\nSee [retry](/settings#retries).\n" };
-			assert.deepEqual(only(check(facts(), [target, page]), "anchor"), [
+			assert.deepEqual(only(checkDocs(facts(), [target, page]), "anchor"), [
 				"3: #retries doesn't match a heading or id on /settings. Link to an existing heading, or add {#retries} to the heading you mean.",
 			]);
 		});
@@ -93,7 +96,7 @@ describe("docs facts check", () => {
 					'| `retry.maxRetries` | number | `3` | Retries |\n| `transport` | `"auto" \\| "sse" \\| "websocket"` | `"auto"` | Transport |\n| `theme` | string | Auto-detected | Theme |\n',
 				),
 			};
-			const findings = check(codeFacts, [doc]);
+			const findings = checkDocs(codeFacts, [doc]);
 			assert.deepEqual(
 				[...only(findings, "setting"), ...only(findings, "setting default"), ...only(findings, "setting values")],
 				[],
@@ -104,28 +107,34 @@ describe("docs facts check", () => {
 			const doc: DocFile = {
 				path: `${DOCS}/settings.md`,
 				text: table(
-					'| `retry.maxRetry` | number | `3` | Typo |\n| `retry.maxRetries` | number | `5` | Wrong default |\n| `transport` | `"auto" \\| "sse"` | `"auto"` | Missing a value |\n| `theme` | string | `"dark"` | Runtime default |\n',
+					'| `retry.maxRetries` | number | `5` | Wrong default |\n| `transport` | `"auto" \\| "sse"` | `"auto"` | Missing a value |\n',
 				),
 			};
-			const findings = check(codeFacts, [doc]);
-			assert.equal(only(findings, "setting").length, 1);
-			assert.match(only(findings, "setting")[0]!, /`retry.maxRetry` is not a key/);
+			const findings = checkDocs(codeFacts, [doc]);
 			assert.deepEqual(only(findings, "setting default"), [
-				"4: `retry.maxRetries` is documented with default 5, but the code default is 3.",
+				"3: `retry.maxRetries` is documented with default 5, but the code default is 3.",
 			]);
 			assert.deepEqual(only(findings, "setting values"), [
-				"5: `transport` lists auto, sse, but the schema accepts auto, sse, websocket.",
+				"4: `transport` lists auto, sse, but the schema accepts auto, sse, websocket.",
 			]);
 		});
 
-		it("skips a table of another file's options", () => {
+		it("checks every table on settings.md, even one whose only key is a typo", () => {
+			const doc: DocFile = {
+				path: `${DOCS}/settings.md`,
+				text: table("| `retry.maxRetry` | number | `3` | Typo |\n"),
+			};
+			assert.equal(only(checkDocs(codeFacts, [doc]), "setting").length, 1);
+		});
+
+		it("skips a table of another file's options on other pages", () => {
 			const doc: DocFile = {
 				path: `${DOCS}/intercom/reference.md`,
 				text: table(
 					"| `confirmSend` | boolean | `false` | Intercom option |\n| `group` | string | None | Intercom option |\n",
 				),
 			};
-			assert.deepEqual(only(check(codeFacts, [doc]), "setting"), []);
+			assert.deepEqual(only(checkDocs(codeFacts, [doc]), "setting"), []);
 		});
 
 		it("requires every schema key on settings.md, counting keys a parent row names", () => {
@@ -138,7 +147,7 @@ describe("docs facts check", () => {
 			});
 			const doc: DocFile = { path: `${DOCS}/settings.md`, text: "| `s3` | object | None | Options: `region`. |\n" };
 			assert.deepEqual(
-				only(check(coverage, [doc]), "setting coverage").map((line) => line.split(" is in")[0]),
+				only(checkDocs(coverage, [doc]), "setting coverage").map((line) => line.split(" is in")[0]),
 				["1: Setting `s3.endpoint`"],
 			);
 		});
@@ -146,102 +155,134 @@ describe("docs facts check", () => {
 
 	describe("atomic commands and flags", () => {
 		const codeFacts = facts({
-			subcommands: new Set(["storage", "snapshots"]),
-			subcommandActions: new Set(["storage status", "snapshots save"]),
-			cliFlags: new Set(["--json", "--worktree", "--force"]),
+			subcommands: new Set(["storage", "snapshots", "install"]),
+			subcommandActions: new Set(["storage status", "snapshots save", "install npm"]),
+			sourceSubcommands: new Set(["install"]),
+			cliFlags: new Set(["--json", "--worktree", "--force", "--print"]),
 			snapshotFlags: new Map([["save", new Set(["--json"])]]),
 			worktreeSubcommands: new Set(["save"]),
 		});
 
-		it("accepts a dispatched command, its action and its flags", () => {
+		it("accepts a dispatched command, its action, its flags, and a package source after install", () => {
 			const doc: DocFile = {
 				path: `${DOCS}/storage.md`,
-				text: "```bash\natomic storage status --json\natomic snapshots save --worktree DIR --json\n```\n",
+				text: '```bash\natomic storage status --json\natomic snapshots save --worktree DIR --json\natomic install myextension\natomic --print "explain --not-a-flag" | jq --raw-output\n```\n',
 			};
-			const findings = check(codeFacts, [doc]);
+			const findings = checkDocs(codeFacts, [doc]);
 			assert.deepEqual([...only(findings, "subcommand"), ...only(findings, "flag")], []);
 		});
 
-		it("reports an unknown command, action or flag, and a flag the snapshots subcommand doesn't parse", () => {
+		it("reports an unknown command, action, flag, snapshots subcommand, or a flag the subcommand doesn't take", () => {
 			const doc: DocFile = {
 				path: `${DOCS}/storage.md`,
-				text: "Run `atomic storage stats`, `atomic stash`, `atomic storage status --verbose`, and `atomic snapshots save --force`.\n",
+				text: "Run `atomic storage stats`, `atomic stash`, `atomic storage status --verbose`, `atomic snapshots save --force`, and `atomic snapshots base garbage --json`.\n",
 			};
-			const findings = check(codeFacts, [doc]);
+			const findings = checkDocs(codeFacts, [doc]);
 			assert.deepEqual(only(findings, "subcommand"), [
 				"1: `atomic storage stats` is not an action of `atomic storage` in its help text or parser.",
 				"1: `atomic stash` is not a command the CLI dispatches.",
+				"1: `atomic snapshots base garbage` is not a snapshots subcommand.",
 			]);
 			assert.deepEqual(only(findings, "flag"), [
-				"1: `--verbose` is not parsed anywhere in the CLI.",
+				"1: `--verbose` is not parsed by any atomic command.",
 				"1: `atomic snapshots save` doesn't accept `--force`.",
 			]);
 		});
 
-		it("skips commands in lines about removed features and names listed as exceptions", () => {
+		it("checks a flag on the continuation line of a shell command", () => {
+			const doc: DocFile = {
+				path: `${DOCS}/storage.md`,
+				text: "```bash\natomic snapshots save \\\n  --json \\\n  --frce\n```\n",
+			};
+			assert.deepEqual(only(checkDocs(codeFacts, [doc]), "flag"), [
+				"2: `--frce` is not parsed by any atomic command.",
+			]);
+		});
+
+		it("splits words like a shell, keeping quoted text whole and stopping at a pipe", () => {
+			assert.deepEqual(shellWords('atomic -p "a --b" --json | jq --c'), ["atomic", "-p", "a --b", "--json"]);
+		});
+
+		it("skips commands in lines about removed features, and names listed as exceptions", () => {
 			const doc: DocFile = {
 				path: `${DOCS}/storage.md`,
 				text: "`atomic storage adopt` was removed.\n\nRun `atomic storage self`.\n",
 			};
-			const findings = check(codeFacts, [doc], { commands: { "storage self": "An alias the parser accepts." } });
-			assert.deepEqual(only(findings, "subcommand"), []);
+			const findings = checkDocs(codeFacts, [doc], { commands: { "storage self": "An alias the parser accepts." } });
+			assert.deepEqual([...only(findings, "subcommand"), ...only(findings, "stale exception")], []);
 		});
 	});
 
 	describe("environment variables", () => {
-		const codeFacts = facts({ envVars: new Set(["ATOMIC_DEBUG"]), testEnvVars: new Set(["ATOMIC_TEST_HOOK"]) });
-
-		it("accepts read variables, their PI_ aliases, test-only names, removed ones, and exceptions", () => {
-			const doc: DocFile = {
-				path: "CONTRIBUTING.md",
-				text: "Set `ATOMIC_DEBUG` or `PI_DEBUG`, or `ATOMIC_TEST_HOOK` in tests.\n\nUnset `ATOMIC_OLD_THING`; it was removed.\n\nPick `ATOMIC_DB_PASSWORD`.\n",
-			};
-			const findings = check(codeFacts, [doc], {
-				env: { ATOMIC_DB_PASSWORD: "An example name the reader chooses." },
-			});
-			assert.deepEqual(only(findings, "env"), []);
+		const codeFacts = facts({
+			envReads: new Map([
+				["ATOMIC_DEBUG", "src/debug.ts:1"],
+				["ATOMIC_CRASH_AT", "src/broker.ts:1"],
+			]),
+			envNames: new Set(["ATOMIC_CHILD_MARKER"]),
+			testEnvVars: new Set(["ATOMIC_TEST_HOOK"]),
+			legacyAliased: new Set(["ATOMIC_DEBUG"]),
 		});
 
-		it("reports a variable the source never reads", () => {
-			const doc: DocFile = { path: `${DOCS}/environment-variables.md`, text: "| `ATOMIC_DEBUGG` | Typo |\n" };
-			assert.deepEqual(only(check(codeFacts, [doc]), "env"), [
-				"1: `ATOMIC_DEBUGG` is not read anywhere in the source.",
+		it("accepts read and set variables, PI_ names read through getEnvValue, test-only names, and exceptions", () => {
+			const doc: DocFile = {
+				path: "CONTRIBUTING.md",
+				text: "Set `ATOMIC_DEBUG` or `PI_DEBUG`; Atomic sets `ATOMIC_CHILD_MARKER`; tests use `ATOMIC_TEST_HOOK`.\n\nUnset `ATOMIC_OLD_THING`; it was removed.\n\nPick `ATOMIC_DB_PASSWORD`.\n",
+			};
+			const findings = checkDocs(codeFacts, [doc], {
+				env: { ATOMIC_DB_PASSWORD: "An example name the reader chooses." },
+			});
+			assert.deepEqual([...only(findings, "env"), ...only(findings, "stale exception")], []);
+		});
+
+		it("reports a variable the source never names, and a PI_ name the source doesn't read", () => {
+			const doc: DocFile = {
+				path: `${DOCS}/environment-variables.md`,
+				text: "`ATOMIC_DEBUGG` and `PI_CRASH_AT` and `ATOMIC_CRASH_AT`\n",
+			};
+			assert.deepEqual(only(checkDocs(codeFacts, [doc]), "env"), [
+				"1: `ATOMIC_DEBUGG` is not read or set anywhere in the source.",
+				"1: `PI_CRASH_AT` is not read: the source reads only ATOMIC_CRASH_AT, without the legacy PI_ name.",
 			]);
 		});
 
-		it("requires every read variable in some doc unless it's an internal exception or a test hook", () => {
+		it("requires every read variable, by exact name, in some doc unless it's an internal exception", () => {
 			const coverage = facts({
-				envVars: new Set(["ATOMIC_DEBUG", "ATOMIC_CHILD_MARKER", "ATOMIC_TEST_X", "ATOMIC_NEW"]),
+				envReads: new Map([
+					["ATOMIC_EXAMPLE", "src/a.ts:3"],
+					["ATOMIC_CHILD", "src/b.ts:4"],
+					["ATOMIC_TEST_X", "src/c.ts:5"],
+				]),
 			});
-			const doc: DocFile = { path: `${DOCS}/environment-variables.md`, text: "`ATOMIC_DEBUG`\n" };
-			const findings = check(coverage, [doc], { internalEnv: { ATOMIC_CHILD_MARKER: "Internal, not for users." } });
-			assert.deepEqual(
-				only(findings, "env coverage").map((line) => line.split(" is read")[0]),
-				["1: `ATOMIC_NEW`"],
-			);
+			const doc: DocFile = { path: `${DOCS}/environment-variables.md`, text: "`ATOMIC_EXAMPLE_MODE`\n" };
+			const findings = checkDocs(coverage, [doc], { internalEnv: { ATOMIC_CHILD: "Internal, not for users." } });
+			assert.deepEqual(only(findings, "env coverage"), [
+				"1: `ATOMIC_EXAMPLE` is read at src/a.ts:3 but named in no doc. Document it, or add it to docs-facts-exceptions.json (internalEnv) with the reason users don't set it.",
+			]);
 		});
 	});
 
 	describe("RPC commands", () => {
-		const codeFacts = facts({ rpcCommands: new Set(["prompt", "get_state", "open_panel"]) });
+		const codeFacts = facts({ rpcCommands: new Set(["prompt", "get_state", "agent_view_open", "set_viewed_agent"]) });
 
 		it("accepts headings for public commands and an internal note for the rest", () => {
 			const doc: DocFile = {
 				path: `${DOCS}/rpc/protocol.md`,
-				text: "## Commands\n\n#### prompt\n\n#### get_state\n\nInternal commands on the `RpcCommand` union: `open_panel`.\n\n## Events\n",
+				text: "## Commands\n\n#### prompt\n\n#### Stored summaries\n\n##### `get_state`\n\nInternal commands on the `RpcCommand` union: `agent_view_*`, `set_viewed_agent`.\n\n## Events\n",
 			};
-			assert.deepEqual(only(check(codeFacts, [doc]), "rpc"), []);
+			assert.deepEqual(only(checkDocs(codeFacts, [doc]), "rpc"), []);
 		});
 
-		it("reports a heading the union lacks and a union member with no heading", () => {
+		it("reports a one-word heading typo and a union member with no heading or note", () => {
 			const doc: DocFile = {
 				path: `${DOCS}/rpc/protocol.md`,
-				text: "## Commands\n\n#### prompt\n\n#### get_status\n",
+				text: "## Commands\n\n#### prmpt\n\n#### get_state\n",
 			};
-			assert.deepEqual(only(check(codeFacts, [doc]), "rpc"), [
-				"5: `get_status` is not in the RpcCommand union.",
-				'1: RPC command `get_state` has no heading under "## Commands" and isn\'t listed as internal.',
-				'1: RPC command `open_panel` has no heading under "## Commands" and isn\'t listed as internal.',
+			assert.deepEqual(only(checkDocs(codeFacts, [doc]), "rpc"), [
+				"3: `prmpt` is not in the RpcCommand union (rpc-types.ts).",
+				'1: RPC command `prompt` has no heading under "## Commands" and isn\'t in the internal-commands note.',
+				'1: RPC command `agent_view_open` has no heading under "## Commands" and isn\'t in the internal-commands note.',
+				'1: RPC command `set_viewed_agent` has no heading under "## Commands" and isn\'t in the internal-commands note.',
 			]);
 		});
 	});
@@ -252,7 +293,7 @@ describe("docs facts check", () => {
 				path: `${DOCS}/slash-commands.md`,
 				text: "| Command | Use |\n| --- | --- |\n| `/model` | Pick |\n| `/modle` | Typo |\n| `/clear` | Extension |\n",
 			};
-			const findings = check(facts({ slashCommands: new Set(["model"]) }), [doc], {
+			const findings = checkDocs(facts({ slashCommands: new Set(["model"]) }), [doc], {
 				slashCommands: { clear: "An example extension command." },
 			});
 			assert.deepEqual(only(findings, "slash command"), [
@@ -266,7 +307,7 @@ describe("docs facts check", () => {
 				text: "### session_start\n\n### session_begin\n",
 			};
 			assert.deepEqual(
-				only(check(facts({ extensionEvents: new Set(["session_start", "tool_call"]) }), [doc]), "event"),
+				only(checkDocs(facts({ extensionEvents: new Set(["session_start", "tool_call"]) }), [doc]), "event"),
 				[
 					"3: `session_begin` is not an ExtensionAPI.on event.",
 					"1: Extension event `tool_call` is not documented here.",
@@ -279,7 +320,7 @@ describe("docs facts check", () => {
 				path: `${DOCS}/keybindings.md`,
 				text: "| Keybinding ID | Default | Description |\n| --- | --- | --- |\n| `app.clear` | `ctrl+c` | Clear |\n| `app.clean` | `ctrl+c` | Typo |\n",
 			};
-			assert.deepEqual(only(check(facts({ keybindingIds: new Set(["app.clear"]) }), [doc]), "keybinding"), [
+			assert.deepEqual(only(checkDocs(facts({ keybindingIds: new Set(["app.clear"]) }), [doc]), "keybinding"), [
 				"4: `app.clean` is not a keybinding ID.",
 			]);
 		});
@@ -289,18 +330,19 @@ describe("docs facts check", () => {
 		const codeFacts = facts({
 			npmScripts: new Map([
 				["root", new Set(["check", "build"])],
-				["@scope/agent", new Set(["generate:schemas"])],
+				["@scope/agent", new Set(["generate:schemas", "docs:check"])],
 			]),
+			packageDirs: new Map([["packages/agent", "@scope/agent"]]),
 			fileExists: (file) =>
 				["CONTRIBUTING.md", "packages/agent/scripts/build.mjs", "scripts/release.ts"].includes(file),
 		});
 
-		it("accepts scripts and paths that exist", () => {
+		it("accepts scripts by workspace name or path, and paths that exist", () => {
 			const doc: DocFile = {
 				path: "packages/agent/README.md",
-				text: "Run `npm run check` and `npm run generate:schemas --workspace=@scope/agent`. See [the guide](../../CONTRIBUTING.md), `scripts/build.mjs` and `scripts/release.ts`.\n",
+				text: "Run `npm run check`, `npm run generate:schemas --workspace=@scope/agent` and `npm run docs:check --workspace=packages/agent`. See [the guide](../../CONTRIBUTING.md), `scripts/build.mjs` and `scripts/release.ts`.\n",
 			};
-			const findings = check(codeFacts, [doc]);
+			const findings = checkDocs(codeFacts, [doc]);
 			assert.deepEqual([...only(findings, "npm script"), ...only(findings, "path")], []);
 		});
 
@@ -309,34 +351,169 @@ describe("docs facts check", () => {
 				path: "packages/agent/README.md",
 				text: 'Run `npm run lint`. See [setup](../../SETUP.md).\n\n```ts\nbash({ command: "npm run e2e" });\n```\n',
 			};
-			const findings = check(codeFacts, [doc]);
+			const findings = checkDocs(codeFacts, [doc]);
 			assert.deepEqual(only(findings, "npm script"), ["1: `npm run lint` names no script in any package.json."]);
 			assert.deepEqual(only(findings, "path"), ["1: `SETUP.md` doesn't exist in the repository."]);
 			const guide: DocFile = { path: `${DOCS}/packages.md`, text: "Create `packages/review-kit`.\n" };
-			assert.deepEqual(only(check(codeFacts, [guide]), "path"), []);
+			assert.deepEqual(only(checkDocs(codeFacts, [guide]), "path"), []);
 		});
 	});
 
-	it("reports an exception nothing needs any more", () => {
-		const doc: DocFile = { path: `${DOCS}/environment-variables.md`, text: "`ATOMIC_DEBUG`\n" };
-		const findings = check(facts({ envVars: new Set(["ATOMIC_DEBUG"]) }), [doc], {
-			env: { ATOMIC_GONE: "Was an example." },
-			internalEnv: { ATOMIC_DEBUG: "Now documented." },
+	describe("exceptions", () => {
+		it("reports an exception that hides no finding, an unknown category and a missing reason", () => {
+			const doc: DocFile = {
+				path: `${DOCS}/environment-variables.md`,
+				text: "`ATOMIC_DEBUG` and `ATOMIC_SAMPLE`\n",
+			};
+			const exceptions: Exceptions = {
+				env: { ATOMIC_DEBUG: "Read now.", ATOMIC_SAMPLE: " " },
+				other: { x: "Unknown category." },
+			};
+			const text = JSON.stringify(exceptions, null, "\t");
+			const findings = checkDocs(
+				facts({ envReads: new Map([["ATOMIC_DEBUG", "src/d.ts:1"]]) }),
+				[doc],
+				exceptions,
+				text,
+			);
+			assert.deepEqual(only(findings, "stale exception"), [
+				"3: The env exception for `ATOMIC_DEBUG` hides no finding any more. Remove it.",
+			]);
+			assert.deepEqual(only(findings, "exception"), [
+				"4: The env exception for `ATOMIC_SAMPLE` needs a reason.",
+				'6: Unknown exception category "other". Use one of: env, internalEnv, undocumentedSettings, slashCommands, commands, flags.',
+			]);
 		});
-		assert.deepEqual(only(findings, "stale exception"), [
-			"1: The env exception for `ATOMIC_GONE` is no longer needed. Remove it.",
-			"1: The internalEnv exception for `ATOMIC_DEBUG` is no longer needed. Remove it.",
-		]);
+	});
+});
+
+describe("docs facts check on a small repository", () => {
+	let root: string;
+	const write = (file: string, content: string) => {
+		mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+		writeFileSync(path.join(root, file), content);
+	};
+
+	beforeAll(() => {
+		root = mkdtempSync(path.join(tmpdir(), "docs-facts-"));
+		write("package.json", JSON.stringify({ name: "fixture-root", scripts: { check: "true" } }));
+		write(
+			"packages/coding-agent/package.json",
+			JSON.stringify({ name: "@fixture/agent", scripts: { "docs:check": "true" } }),
+		);
+		write(
+			"packages/coding-agent/schemas/settings.schema.json",
+			JSON.stringify({ type: "object", properties: { fixtureFlag: { type: "boolean", default: false } } }),
+		);
+		write(
+			"packages/coding-agent/src/main.ts",
+			[
+				'const PACKAGE_COMMAND_NAMES = new Set(["install"]);',
+				'if (args[0] === "storage") runStorage();',
+				'if (args[0] === "snapshots") runSnapshots();',
+			].join("\n"),
+		);
+		write(
+			"packages/coding-agent/src/cli/args.ts",
+			[
+				'if (arg === "--model") {}',
+				"const HELP = `Usage:",
+				`  \${APP_NAME} storage status [--json]`,
+				"  --print, -p             Print the answer",
+				"`;",
+			].join("\n"),
+		);
+		write(
+			"packages/coding-agent/src/cli/snapshots-command.ts",
+			[
+				'if (subcommand === "collect") { if (arg === "--dry-run") {} }',
+				'if (subcommand === "base") {',
+				'  if (action === "verify") { if (arg === "--all") {} }',
+				"}",
+			].join("\n"),
+		);
+		write("packages/coding-agent/src/core/git.ts", 'run("git", ["rev-parse", "--git-common-dir"]);');
+		write(
+			"packages/coding-agent/src/core/env.ts",
+			[
+				'const DEBUG_ENV = "ATOMIC_FIXTURE_DEBUG";',
+				"getEnvValue(DEBUG_ENV);",
+				'const CRASH_ENV = "ATOMIC_FIXTURE_CRASH";',
+				"const crash = process.env[CRASH_ENV];",
+				'process.env.ATOMIC_FIXTURE_MARKER = "1";',
+			].join("\n"),
+		);
+		write("install.ps1", '[Environment]::SetEnvironmentVariable("ATOMIC_FIXTURE_REFRESH", $null, "User")\n');
+		write(
+			"packages/coding-agent/src/modes/rpc/rpc-types.ts",
+			'export type RpcCommand =\n\t| { type: "prompt" }\n\t| ViewCommand\n\nexport type Other = string;\n',
+		);
+		write(
+			"packages/coding-agent/src/modes/rpc/view-types.ts",
+			'export type ViewCommand =\n\t| { type: "view_open" }\n\nconst x = 1;\n',
+		);
 	});
 
-	it("reads the CLI, settings, RPC, environment and command facts from this repository", () => {
+	afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+	it("reads parser flags, variable reads and referenced RPC unions, not other programs' arguments", () => {
+		const real = collectCodeFacts(root);
+		assert.ok(real.cliFlags.has("--model") && real.cliFlags.has("--print"), "parser and help flags");
+		assert.ok(!real.cliFlags.has("--git-common-dir"), "a Git argument is not an atomic flag");
+		assert.deepEqual([...real.snapshotFlags.keys()].sort(), ["base verify", "collect"]);
+		assert.deepEqual([...real.envReads.keys()].sort(), ["ATOMIC_FIXTURE_CRASH", "ATOMIC_FIXTURE_DEBUG"]);
+		assert.ok(real.envNames.has("ATOMIC_FIXTURE_MARKER"), "a variable Atomic sets is a known name");
+		assert.ok(!real.envReads.has("ATOMIC_FIXTURE_REFRESH"), "clearing a variable is not a read");
+		assert.deepEqual([...real.legacyAliased], ["ATOMIC_FIXTURE_DEBUG"]);
+		assert.deepEqual([...real.rpcCommands].sort(), ["prompt", "view_open"]);
+		assert.ok(real.sourceSubcommands.has("install"));
+	});
+
+	it("checks docs against what it read", () => {
+		const docs: DocFile[] = [
+			{
+				path: "CONTRIBUTING.md",
+				text: [
+					"```bash",
+					"atomic install myextension",
+					"atomic --git-common-dir",
+					"atomic snapshots collect \\",
+					"  --dry-run \\",
+					"  --dry-runn",
+					"atomic snapshots base garbage",
+					"```",
+					"",
+					"Set `ATOMIC_FIXTURE_DEBUG` or `PI_FIXTURE_DEBUG`, but not `PI_FIXTURE_CRASH`.",
+					"Run `npm run docs:check --workspace=packages/coding-agent`.",
+				].join("\n"),
+			},
+		];
+		const findings = checkDocs(collectCodeFacts(root), docs).filter((finding) => finding.file === "CONTRIBUTING.md");
+		assert.deepEqual(
+			findings.map((finding) => `${finding.line} ${finding.check}: ${finding.message}`),
+			[
+				"3 flag: `--git-common-dir` is not parsed by any atomic command.",
+				"4 flag: `--dry-runn` is not parsed by any atomic command.",
+				"7 subcommand: `atomic snapshots base garbage` is not a snapshots subcommand.",
+				"10 env: `PI_FIXTURE_CRASH` is not read: the source reads only ATOMIC_FIXTURE_CRASH, without the legacy PI_ name.",
+			],
+		);
+	});
+});
+
+describe("docs facts check on this repository", () => {
+	it("reads the CLI, settings, RPC, environment and command facts", () => {
 		const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 		const real = collectCodeFacts(repoRoot);
 		assert.ok(real.cliFlags.has("--model"), "the --model flag");
-		assert.ok(real.subcommands.has("install"), "the install subcommand");
+		assert.ok(!real.cliFlags.has("--show-toplevel"), "a Git argument in a CLI file is not a flag");
+		assert.ok(real.subcommands.has("install") && real.sourceSubcommands.has("install"), "the install subcommand");
 		assert.equal(real.settings.get("retry.maxRetries")?.defaultValue, 3);
-		assert.ok(real.rpcCommands.has("prompt"), "the prompt RPC command");
-		assert.ok(real.envVars.has("ATOMIC_CODING_AGENT_DIR"), "a variable built from the prefix");
+		assert.ok(
+			real.rpcCommands.has("prompt") && real.rpcCommands.has("agent_view_open"),
+			"RPC commands, referenced ones too",
+		);
+		assert.ok(real.envReads.has("ATOMIC_CODING_AGENT_DIR") && real.legacyAliased.has("ATOMIC_CODING_AGENT_DIR"));
 		assert.ok(real.slashCommands.has("model") && real.slashCommands.has("debug"), "built-in and unlisted commands");
 		assert.ok(real.extensionEvents.has("tool_call"), "the tool_call event");
 		assert.ok(real.keybindingIds.has("app.interrupt"), "an app keybinding");

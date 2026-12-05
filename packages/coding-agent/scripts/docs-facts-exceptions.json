@@ -1,13 +1,12 @@
 {
 	"env": {
-		"ATOMIC_DB_PASSWORD": "An example name for the environment variable a storage adapter's secret reads; the reader chooses it.",
 		"ATOMIC_DB_URL": "An example GitHub Actions variable name in the team setup guide; the reader chooses it.",
-		"ATOMIC_ATTRIBUTION": "An exported constant of @bastani/atomic-ai, not an environment variable.",
-		"PI_ATTRIBUTION": "The deprecated name of the exported ATOMIC_ATTRIBUTION constant, not an environment variable.",
-		"PI_AI_VERSION": "An exported constant of @bastani/atomic-ai, not an environment variable."
+		"ATOMIC_ATTRIBUTION": "An exported constant of @bastani/atomic-ai, not an environment variable."
 	},
 	"internalEnv": {
+		"ATOMIC_BLOCKDIFF_XFS_DIR": "Internal, not for users: the blockdiff crate's tests read it to find an XFS mount.",
 		"ATOMIC_BUNDLED_BUILD": "Internal, not for users: the release build sets it in the compiled binary.",
+		"ATOMIC_CODING_AGENT": "Internal, not for users: Atomic sets it to true in its own process and reads it to tell when it runs from the release launcher.",
 		"ATOMIC_DEBUG_SETTING": "Internal, not for users: Atomic passes the debug setting to its child processes with it; users set ATOMIC_DEBUG.",
 		"ATOMIC_HOST_STORAGE_ADAPTERS": "Internal, not for users: a process passes the storage adapters it loaded to the processes it starts.",
 		"ATOMIC_INTERACTIVE_ENGINE_API_KEY": "Internal, not for users: the interactive host passes it to the engine process it starts.",
@@ -21,12 +20,9 @@
 		"ATOMIC_INTERCOM_BROKER_SOCKET_PATH": "Internal, not for users: a session passes the socket path to the Intercom broker it starts.",
 		"ATOMIC_INTERCOM_ENDED_QUEUE_LOAD_WAIT_MS": "Internal, not for users: a test-only override of a broker wait.",
 		"ATOMIC_INTERCOM_ENDED_QUEUE_OPEN_WAIT_MS": "Internal, not for users: a test-only override of a broker wait.",
-		"ATOMIC_INTERCOM_HEAVY_IMPORTED": "Internal, not for users: a marker the lazy-import tests read.",
 		"ATOMIC_INTERCOM_LOST_RECIPIENT_AFTER_MS": "Internal, not for users: a test-only override of a broker bound.",
 		"ATOMIC_INTERCOM_LOST_RECIPIENT_STALE_LEASE_AFTER_MS": "Internal, not for users: a test-only override of a broker bound.",
-		"ATOMIC_INTERCOM_RUNTIME_GROUP": "Internal, not for users: Atomic passes a session's Intercom group to the processes it starts.",
 		"ATOMIC_INTERCOM_SESSION_ID": "Internal, not for users: Atomic passes the Intercom session ID to the processes it starts.",
-		"ATOMIC_INTERNAL_COMPILE_CACHE_MATCH_HOST": "Internal, not for users: the compile cache warmup sets it for its own child process.",
 		"ATOMIC_INTERNAL_COMPILE_CACHE_WARMUP": "Internal, not for users: the compile cache warmup sets it for its own child process.",
 		"ATOMIC_INTERNAL_HEAP_RELAUNCHED": "Internal, not for users: marks a process Atomic restarted with a larger heap (users set ATOMIC_HEAP_MB).",
 		"ATOMIC_NAMED_WORKTREE_LOCKS": "Internal, not for users: a subagent passes the worktree locks it holds to the processes it starts.",
@@ -37,9 +33,6 @@
 		"ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET": "Internal, not for users: a parent session passes it to the subagents it starts.",
 		"ATOMIC_UPDATE_ARCHIVE": "Internal, not for users: atomic update passes the downloaded archive to the Windows helper it starts.",
 		"ATOMIC_UPDATE_INSTALLER": "Internal, not for users: atomic update passes the installer path to the Windows helper it starts.",
-		"ATOMIC_WEB_ACCESS_HEAVY_IMPORTED": "Internal, not for users: a marker the lazy-import tests read.",
-		"ATOMIC_BLOCKDIFF_XFS_DIR": "Internal, not for users: the blockdiff crate's tests read it to find an XFS mount.",
-		"ATOMIC_INSTALL_PATH_REFRESH": "Internal, not for users: the Windows installer clears this marker from the user environment.",
 		"PI_GREP_WORKERS": "Internal, not for users: a tuning override of the native search worker count."
 	},
 	"undocumentedSettings": {
@@ -51,9 +44,9 @@
 		"rewind": "slash-commands.md names it as a command an extension might register, not a built-in."
 	},
 	"commands": {
-		"update self": "package-manager-cli-parser.ts accepts self, atomic and pi as the update target for Atomic itself.",
-		"update atomic": "package-manager-cli-parser.ts accepts self, atomic and pi as the update target for Atomic itself.",
 		"auth help": "auth-command.ts prints auth help for a bare help subcommand."
 	},
-	"flags": {}
+	"flags": {
+		"--plan": "The example extension on this page registers the flag with registerFlag(\"plan\")."
+	}
 }
