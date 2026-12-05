@@ -27,6 +27,22 @@ export const OPTIONAL_CLOUD_AUTH_PACKAGES: Readonly<
 	gcp: { name: "google-auth-library", version: "11.3.4" },
 });
 
+const NO_CREDENTIALS_LABEL: Readonly<Record<OptionalCloudAuthKind, string>> = {
+	azure: "Azure",
+	aws: "AWS",
+	gcp: "Google Cloud",
+};
+
+/** What to do when neither credentials in the environment nor the cloud's sign-in package are available. */
+const NO_CREDENTIALS_FIX: Readonly<Record<OptionalCloudAuthKind, (install: string) => string>> = {
+	aws: (install) =>
+		`Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or, to use AWS profiles, SSO, or instance and pod roles, install ${install}.`,
+	azure: (install) =>
+		`Set AZURE_STORAGE_CONNECTION_STRING (for example for Azurite), or, to use \`az login\`, a managed identity, or a service principal, install ${install}.`,
+	gcp: (install) =>
+		`For a local emulator, set STORAGE_EMULATOR_HOST; to use \`gcloud\` sign-in, a service account, or GOOGLE_APPLICATION_CREDENTIALS, install ${install}.`,
+};
+
 function isModuleNotFound(error: unknown): boolean {
 	const code = (error as NodeJS.ErrnoException | undefined)?.code;
 	return (
@@ -80,14 +96,17 @@ export async function loadOptionalCloudAuthPackage<T = Record<string, unknown>>(
 		const detail =
 			(failure as NodeJS.ErrnoException | undefined)?.code ??
 			(failure instanceof Error ? failure.message : String(failure));
+		const install = `\`atomic install npm:${spec.name}@${spec.version}\` (or \`npm install ${spec.name}@${spec.version}\` in an SDK project)`;
+		const notInstalled = isModuleNotFound(failure);
 		throw new SnapshotStoreError({
 			code: "credentials-missing",
 			storageUrl,
-			summary: `Ambient ${cloud.toUpperCase()} credential chain requires the optional package ${spec.name} (${detail})`,
-			hint:
-				`Install it with \`atomic install npm:${spec.name}@${spec.version}\` ` +
-				`(or \`npm install ${spec.name}@${spec.version}\` in an SDK project), ` +
-				`or supply a host credential file (ATOMIC_SNAPSHOTS_CREDENTIAL_FILE). See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
+			summary: notInstalled
+				? `No ${NO_CREDENTIALS_LABEL[cloud]} credentials found for ${storageUrl}`
+				: `The ${NO_CREDENTIALS_LABEL[cloud]} sign-in package ${spec.name} is installed but failed to load (${detail})`,
+			hint: notInstalled
+				? `${NO_CREDENTIALS_FIX[cloud](install)} A host can also supply a credential file (ATOMIC_SNAPSHOTS_CREDENTIAL_FILE). See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`
+				: `Reinstall it with ${install}. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
 			retryable: false,
 			cause: failure,
 		});

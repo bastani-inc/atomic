@@ -1,0 +1,299 @@
+/**
+ * Error classification for S3, Azure Blob Storage, and Google Cloud Storage answers: a refused request is never
+ * retried as an outage, and a missing bucket or container is never read as a missing object.
+ */
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { afterEach, describe, it } from "vitest";
+import {
+	dataObjectKey,
+	openSnapshotObjectStore,
+	S3_MIN_MULTIPART_PART_BYTES,
+	SnapshotStoreError,
+	sha256Bytes,
+} from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
+
+async function startHttpServer(
+	handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void,
+): Promise<{ readonly url: string; readonly close: () => Promise<void>; readonly requests: string[] }> {
+	const requests: string[] = [];
+	const server: Server = createServer((req, res) => {
+		requests.push(`${req.method} ${req.url}`);
+		void Promise.resolve(handler(req, res)).catch((err) => {
+			if (!res.headersSent) {
+				res.statusCode = 500;
+				res.end(String(err));
+			}
+		});
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const addr = server.address();
+	if (!addr || typeof addr === "string") throw new Error("Expected TCP address");
+	return {
+		url: `http://127.0.0.1:${addr.port}`,
+		requests,
+		close: () =>
+			new Promise<void>((resolve, reject) => {
+				server.closeAllConnections?.();
+				server.close((err) => (err ? reject(err) : resolve()));
+			}),
+	};
+}
+
+async function drain(req: IncomingMessage): Promise<void> {
+	for await (const _chunk of req) {
+		// discard
+	}
+}
+
+const fastRetries = { maxRetries: 2, retryBaseDelayMs: 5, retryMaxDelayMs: 20 };
+
+function isStoreError(code: string, retryable: boolean) {
+	return (err: unknown) => err instanceof SnapshotStoreError && err.code === code && err.retryable === retryable;
+}
+
+describe("snapshot storage error classification", () => {
+	const closers: (() => Promise<void>)[] = [];
+	afterEach(async () => {
+		while (closers.length > 0) await closers.pop()?.();
+	});
+
+	describe("S3", () => {
+		const openS3 = (endpoint: string) =>
+			openSnapshotObjectStore({
+				url: "s3://classified-bucket/prefix",
+				s3: { endpoint, region: "us-east-1", forcePathStyle: true },
+				env: { AWS_ACCESS_KEY_ID: "testkey", AWS_SECRET_ACCESS_KEY: "testsecret", AWS_REGION: "us-east-1" },
+				tuning: {
+					...fastRetries,
+					multipartThresholdBytes: S3_MIN_MULTIPART_PART_BYTES,
+					multipartPartBytes: S3_MIN_MULTIPART_PART_BYTES,
+				},
+			});
+
+		it("reports an InvalidPart answer to CompleteMultipartUpload once, as a rejected request", async () => {
+			let completes = 0;
+			const srv = await startHttpServer(async (req, res) => {
+				const url = new URL(req.url ?? "/", "http://127.0.0.1");
+				const chunks: Buffer[] = [];
+				for await (const chunk of req) chunks.push(chunk as Buffer);
+				const body = Buffer.concat(chunks);
+				if (req.method === "POST" && url.searchParams.has("uploads")) {
+					res.writeHead(200, { "content-type": "application/xml" });
+					res.end("<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>");
+				} else if (req.method === "PUT" && url.searchParams.has("uploadId")) {
+					res.writeHead(200, { etag: `"${createHash("md5").update(body).digest("hex")}"` });
+					res.end();
+				} else if (req.method === "POST" && url.searchParams.has("uploadId")) {
+					completes += 1;
+					res.writeHead(400, { "content-type": "application/xml" });
+					res.end(
+						"<Error><Code>InvalidPart</Code><Message>One or more of the specified parts could not be found.</Message></Error>",
+					);
+				} else {
+					res.writeHead(404, { "content-type": "application/xml" });
+					res.end("<Error><Code>NoSuchKey</Code></Error>");
+				}
+			});
+			closers.push(srv.close);
+			const store = await openS3(srv.url);
+			const payload = new Uint8Array(S3_MIN_MULTIPART_PART_BYTES + 1024).fill(7);
+			const sha = sha256Bytes(payload);
+
+			await assert.rejects(
+				() => store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength }),
+				(err: unknown) =>
+					isStoreError("request-rejected", false)(err) && /InvalidPart/u.test((err as Error).message),
+			);
+			assert.equal(completes, 1, "a rejected request isn't retried");
+			await store.close();
+		});
+
+		it("reports HTTP 501 as a rejected request without retrying it", async () => {
+			const srv = await startHttpServer(async (req, res) => {
+				await drain(req);
+				res.writeHead(501, { "content-type": "application/xml" });
+				res.end(
+					"<Error><Code>NotImplemented</Code><Message>A header you provided implies functionality that is not implemented.</Message></Error>",
+				);
+			});
+			closers.push(srv.close);
+			const store = await openS3(srv.url);
+
+			await assert.rejects(() => store.get("manifests/a.json"), isStoreError("request-rejected", false));
+			assert.equal(srv.requests.length, 1);
+			await store.close();
+		});
+
+		it("reports a missing bucket as storage-not-found, never as a missing chain head", async () => {
+			const srv = await startHttpServer(async (req, res) => {
+				await drain(req);
+				res.writeHead(404, { "content-type": "application/xml" });
+				res.end("<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message></Error>");
+			});
+			closers.push(srv.close);
+			const store = await openS3(srv.url);
+
+			await assert.rejects(() => store.getHead("chain-a"), isStoreError("storage-not-found", false));
+			await store.close();
+		});
+		it("names the endpoint it couldn't reach and where it came from, in plain words", async () => {
+			const srv = await startHttpServer(() => undefined);
+			const closedUrl = srv.url;
+			await srv.close();
+			const store = await openSnapshotObjectStore({
+				url: "s3://classified-bucket/prefix",
+				env: {
+					AWS_ACCESS_KEY_ID: "testkey",
+					AWS_SECRET_ACCESS_KEY: "testsecret",
+					AWS_REGION: "us-east-1",
+					AWS_ENDPOINT_URL_S3: closedUrl,
+				},
+				s3: { forcePathStyle: true },
+				tuning: fastRetries,
+			});
+			await assert.rejects(
+				() => store.get("manifests/a.json"),
+				(err: unknown) =>
+					err instanceof SnapshotStoreError &&
+					err.code === "unreachable" &&
+					err.summary.startsWith(`Couldn't reach ${closedUrl} (from AWS_ENDPOINT_URL_S3) while reading`),
+			);
+			await store.close();
+		});
+	});
+
+	describe("Azure Blob Storage", () => {
+		const openAzure = (endpoint: string, sas = "sv=2025-01-05&se=2099-01-01T00%3A00%3A00Z&sp=rcw&sig=OK") =>
+			openSnapshotObjectStore({
+				url: "az://devstoreaccount1/snapshots/prefix",
+				azure: { endpoint },
+				credential: { type: "azure-sas", sas, expiresAt: "2099-01-01T00:00:00Z" },
+				tuning: fastRetries,
+			});
+
+		const answer =
+			(status: number, code: string, message: string) => async (req: IncomingMessage, res: ServerResponse) => {
+				await drain(req);
+				res.writeHead(status, { "content-type": "application/xml", "x-ms-error-code": code });
+				res.end(
+					`<?xml version="1.0" encoding="utf-8"?><Error><Code>${code}</Code><Message>${message}</Message></Error>`,
+				);
+			};
+
+		it("reports a missing container as storage-not-found and a missing blob as no head", async () => {
+			const missingContainer = await startHttpServer(
+				answer(404, "ContainerNotFound", "The specified container does not exist."),
+			);
+			closers.push(missingContainer.close);
+			const store = await openAzure(missingContainer.url);
+			await assert.rejects(() => store.getHead("chain-a"), isStoreError("storage-not-found", false));
+			await store.close();
+
+			const missingBlob = await startHttpServer(answer(404, "BlobNotFound", "The specified blob does not exist."));
+			closers.push(missingBlob.close);
+			const blobStore = await openAzure(missingBlob.url);
+			assert.equal(await blobStore.getHead("chain-a"), undefined);
+			await blobStore.close();
+		});
+
+		it("names the account's network rules when its firewall refuses the request", async () => {
+			const srv = await startHttpServer(
+				answer(403, "AuthorizationFailure", "This request is not authorized to perform this operation."),
+			);
+			closers.push(srv.close);
+			const store = await openAzure(srv.url);
+			await assert.rejects(
+				() => store.get("manifests/a.json"),
+				(err: unknown) =>
+					isStoreError("access-denied", false)(err) &&
+					/firewall/u.test((err as SnapshotStoreError).hint) &&
+					!/Storage Blob Data Contributor/u.test((err as SnapshotStoreError).hint),
+			);
+			await store.close();
+		});
+
+		it("reports a tampered SAS as invalid and a SAS past its own expiry as expired", async () => {
+			const tampered = await startHttpServer(
+				answer(
+					403,
+					"AuthenticationFailed",
+					"Server failed to authenticate the request. Signature did not match. String to sign used was x.",
+				),
+			);
+			closers.push(tampered.close);
+			const tamperedStore = await openAzure(tampered.url);
+			await assert.rejects(() => tamperedStore.get("manifests/a.json"), isStoreError("credentials-invalid", false));
+			await tamperedStore.close();
+
+			const expired = await startHttpServer(
+				answer(
+					403,
+					"AuthenticationFailed",
+					"Signature not valid in the specified time frame: Start [x] - Expiry [y] - Current [z]",
+				),
+			);
+			closers.push(expired.close);
+			const expiredStore = await openAzure(expired.url);
+			await assert.rejects(
+				() => expiredStore.get("manifests/a.json"),
+				(err: unknown) => err instanceof SnapshotStoreError && err.code === "credentials-expired",
+			);
+			await expiredStore.close();
+		});
+
+		it("refuses a SAS without a signature before sending any request", async () => {
+			const srv = await startHttpServer(answer(500, "InternalError", "unused"));
+			closers.push(srv.close);
+			for (const sas of ["garbage", "sv=2025-01-05&sr=d"]) {
+				const store = await openAzure(srv.url, sas);
+				await assert.rejects(() => store.get("manifests/a.json"), isStoreError("credentials-invalid", false));
+				await store.close();
+			}
+			assert.equal(srv.requests.length, 0);
+		});
+
+		it("treats a SAS whose own expiry has passed as expired, whatever the credential file says", async () => {
+			const srv = await startHttpServer(answer(500, "InternalError", "unused"));
+			closers.push(srv.close);
+			const store = await openAzure(srv.url, "sv=2025-01-05&se=2020-01-01T00%3A00%3A00Z&sp=rcw&sig=OK");
+			await assert.rejects(
+				() => store.get("manifests/a.json"),
+				(err: unknown) => err instanceof SnapshotStoreError && err.code === "credentials-expired",
+			);
+			await store.close();
+		});
+	});
+
+	describe("Google Cloud Storage", () => {
+		const openGcs = (endpoint: string) =>
+			openSnapshotObjectStore({
+				url: "gs://classified-bucket/prefix",
+				gcs: { endpoint },
+				credential: { type: "gcs-token", accessToken: "tok", expiresAt: "2099-01-01T00:00:00Z" },
+				tuning: fastRetries,
+			});
+
+		const answer = (status: number, message: string) => async (req: IncomingMessage, res: ServerResponse) => {
+			await drain(req);
+			res.writeHead(status, { "content-type": "application/json" });
+			res.end(JSON.stringify({ error: { code: status, message, errors: [{ message, reason: "x" }] } }));
+		};
+
+		it("reports a missing bucket as storage-not-found and a malformed request as rejected", async () => {
+			const missing = await startHttpServer(answer(404, "The specified bucket does not exist."));
+			closers.push(missing.close);
+			const store = await openGcs(missing.url);
+			await assert.rejects(() => store.getHead("chain-a"), isStoreError("storage-not-found", false));
+			await store.close();
+
+			const invalid = await startHttpServer(answer(400, "Invalid argument."));
+			closers.push(invalid.close);
+			const invalidStore = await openGcs(invalid.url);
+			await assert.rejects(() => invalidStore.get("manifests/a.json"), isStoreError("request-rejected", false));
+			assert.equal(invalid.requests.length, 1);
+			await invalidStore.close();
+		});
+	});
+});

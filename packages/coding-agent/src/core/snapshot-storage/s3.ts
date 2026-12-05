@@ -27,7 +27,12 @@ import { createReadStream } from "node:fs";
 import { Readable } from "node:stream";
 import { type AmbientTokenFailure, AmbientTokenSource, transientTokenFailure } from "./ambient-token.js";
 import { HostCredentialManager } from "./credentials.js";
-import { SNAPSHOT_CLOUD_STORAGE_DOCS_URL, SnapshotStoreError } from "./errors.js";
+import {
+	describeSnapshotStorageOperation,
+	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
+	SnapshotStoreError,
+	snapshotEndpointOrigin,
+} from "./errors.js";
 import { chainConflictError, isSameChainHeadWrite } from "./local.js";
 import {
 	defaultOptionalSdkSearchPaths,
@@ -451,6 +456,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 	private readonly hostCredentials?: HostCredentialManager;
 	private readonly region: string;
 	private readonly endpoint?: string;
+	private readonly endpointSource?: string;
 	private readonly forcePathStyle: boolean;
 	private readonly proxy?: ResolvedProxyConfig;
 	private readonly hasExplicitPartBytes: boolean;
@@ -482,6 +488,13 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		const env = options.env ?? process.env;
 		this.endpoint =
 			options.s3?.endpoint?.trim() || env.AWS_ENDPOINT_URL_S3?.trim() || env.AWS_ENDPOINT_URL?.trim() || undefined;
+		this.endpointSource = options.s3?.endpoint?.trim()
+			? "s3.endpoint"
+			: env.AWS_ENDPOINT_URL_S3?.trim()
+				? "AWS_ENDPOINT_URL_S3"
+				: env.AWS_ENDPOINT_URL?.trim()
+					? "AWS_ENDPOINT_URL"
+					: undefined;
 		this.region =
 			options.s3?.region?.trim() || env.AWS_REGION?.trim() || env.AWS_DEFAULT_REGION?.trim() || "us-east-1";
 		this.forcePathStyle =
@@ -1028,13 +1041,13 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		}
 		if (code === "NoSuchBucket") {
 			return new SnapshotStoreError({
-				code: "not-found",
+				code: "storage-not-found",
 				storageUrl: this.url,
 				key,
 				operation,
 				statusCode: 404,
 				summary: `S3 bucket "${this.parsed.bucket}" does not exist (or is not visible to these credentials)`,
-				hint: `Create bucket "${this.parsed.bucket}" and verify snapshots.s3.region / endpoint settings.`,
+				hint: `Check the bucket name, region, and endpoint in the storage URL, or create bucket "${this.parsed.bucket}".`,
 				retryable: false,
 				cause: error,
 			});
@@ -1105,6 +1118,22 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				retryAfter,
 			);
 		}
+		if (status === 501 || (status !== undefined && status >= 400 && status < 500)) {
+			return new SnapshotStoreError({
+				code: "request-rejected",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: status,
+				summary: `S3 rejected ${operation} on ${targetDesc} with HTTP ${status} ${code || "error"}: ${rawMsg}`,
+				hint:
+					status === 501
+						? "The service or S3-compatible server does not implement this request; retrying won't help."
+						: "Retrying the same request won't help. Check the storage URL and settings, or report this answer if they are correct.",
+				retryable: false,
+				cause: error,
+			});
+		}
 		if (status !== undefined && status >= 500) {
 			const retryAfter = parseRetryAfterMs(httpErr?.retryAfter);
 			return attachRetryAfterMs(
@@ -1123,14 +1152,18 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 			);
 		}
 		const networkTransient = isTransientNetworkError(error);
+		const endpointDesc =
+			this.endpoint === undefined
+				? `S3 in region ${this.region}`
+				: `${snapshotEndpointOrigin(this.endpoint)} (from ${this.endpointSource})`;
 		return new SnapshotStoreError({
 			code: "unreachable",
 			storageUrl: this.url,
 			key,
 			operation,
 			statusCode: status,
-			summary: `S3 snapshot storage ${operation} failed on ${targetDesc}: ${rawMsg}`,
-			hint: "Check endpoint URL, region, proxy settings, and network connectivity.",
+			summary: `Couldn't reach ${endpointDesc} while ${describeSnapshotStorageOperation(operation)} ${targetDesc}: ${rawMsg}`,
+			hint: "Check that the endpoint and region are right and reachable from this machine, including proxy settings and network rules.",
 			retryable: networkTransient,
 			cause: error,
 		});
@@ -3224,7 +3257,12 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 	): Promise<SnapshotChainHeadState | undefined> {
 		const key = chainHeadObjectKey(chainId);
 		const meta = await this.head(key, { signal: options?.signal });
-		if (meta === undefined) return undefined;
+		if (meta === undefined) {
+			// A HEAD answer has no body, so a missing bucket and a missing head both read 404 there. A GET names the
+			// difference: it throws storage-not-found for a missing bucket.
+			await this.get(key, { signal: options?.signal });
+			return undefined;
+		}
 		const bytes = await this.get(key, { signal: options?.signal });
 		if (bytes === undefined) return undefined;
 		let head: SnapshotChainHead;

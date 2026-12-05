@@ -937,7 +937,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		assert.equal(missingBucketProbe.ok, false);
 		assert.equal(missingBucketProbe.canRead, false);
 		assert.equal(missingBucketProbe.canWrite, false);
-		assert.equal(missingBucketProbe.errorCode, "not-found");
+		assert.equal(missingBucketProbe.errorCode, "storage-not-found");
 		assert.match(missingBucketProbe.message, /does not exist/);
 		await store.close();
 	});

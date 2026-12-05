@@ -29,7 +29,12 @@
 import { createHash, randomBytes } from "node:crypto";
 import { AmbientTokenSource, transientTokenFailure } from "./ambient-token.js";
 import { HostCredentialManager } from "./credentials.js";
-import { SNAPSHOT_CLOUD_STORAGE_DOCS_URL, SnapshotStoreError } from "./errors.js";
+import {
+	describeSnapshotStorageOperation,
+	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
+	SnapshotStoreError,
+	snapshotEndpointOrigin,
+} from "./errors.js";
 import { chainConflictError, isSameChainHeadWrite } from "./local.js";
 import {
 	defaultOptionalSdkSearchPaths,
@@ -549,6 +554,19 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				cause: error,
 			});
 		}
+		if (status === 404 && /bucket does not exist|bucket not found|no such bucket/iu.test(rawMsg)) {
+			return new SnapshotStoreError({
+				code: "storage-not-found",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: 404,
+				summary: `GCS bucket "${this.parsed.bucket}" does not exist (or is not visible to these credentials)`,
+				hint: `Check the bucket name in the storage URL, or create bucket "${this.parsed.bucket}".`,
+				retryable: false,
+				cause: error,
+			});
+		}
 		if (status === 404) {
 			return new SnapshotStoreError({
 				code: "not-found",
@@ -592,6 +610,22 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				retryAfter,
 			);
 		}
+		if (status === 501 || (status !== undefined && status >= 400 && status < 500)) {
+			return new SnapshotStoreError({
+				code: "request-rejected",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: status,
+				summary: `GCS rejected ${operation} on ${targetDesc} with HTTP ${status}: ${rawMsg}`,
+				hint:
+					status === 501
+						? "The service or emulator does not implement this request; retrying won't help."
+						: "Retrying the same request won't help. Check the storage URL and settings, or report this answer if they are correct.",
+				retryable: false,
+				cause: error,
+			});
+		}
 		if (status !== undefined && status >= 500) {
 			const retryAfter = parseRetryAfterMs(httpErr?.retryAfter);
 			return attachRetryAfterMs(
@@ -616,8 +650,8 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 			key,
 			operation,
 			statusCode: status,
-			summary: `GCS snapshot storage ${operation} failed on ${targetDesc}: ${rawMsg}`,
-			hint: "Check network connectivity, endpoint URL, and proxy settings.",
+			summary: `Couldn't reach ${snapshotEndpointOrigin(this.apiBaseUrl)} while ${describeSnapshotStorageOperation(operation)} ${targetDesc}: ${rawMsg}`,
+			hint: "Check that the endpoint is right and reachable from this machine, including proxy settings and network rules.",
 			retryable: networkTransient,
 			cause: error,
 		});

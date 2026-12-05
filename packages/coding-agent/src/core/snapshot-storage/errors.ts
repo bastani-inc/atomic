@@ -12,9 +12,50 @@ export type SnapshotConfigErrorCode = "no-storage" | "bad-storage-url" | "creden
 
 export type SnapshotConfigSource = "sdk" | "rpc" | "cli" | "env" | "project" | "global" | "settings";
 
+const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = {
+	writeProbe: "writing the test object",
+	readProbe: "reading the test object",
+	get: "reading",
+	getRange: "reading",
+	getToFile: "reading",
+	head: "checking",
+	putIfAbsent: "uploading",
+	putConditional: "uploading",
+	createMultipartUpload: "uploading",
+	uploadPart: "uploading",
+	completeMultipartUpload: "uploading",
+	listParts: "uploading",
+	stageBlock: "uploading",
+	commitBlockList: "uploading",
+	createResumableUpload: "uploading",
+	list: "listing",
+	listPage: "listing",
+	delete: "deleting",
+	deleteMany: "deleting",
+	touch: "re-stamping",
+	getHead: "reading the chain head",
+	compareAndSwapHead: "updating the chain head",
+	collectGarbage: "collecting garbage",
+	publishSnapshot: "saving a snapshot",
+};
+
+/** Describes a storage operation in plain words for messages, for example "writing the test object". */
+export function describeSnapshotStorageOperation(operation: string): string {
+	return OPERATION_DESCRIPTIONS[operation] ?? "accessing storage";
+}
+
+/** The scheme, host, and port of an endpoint URL, without any path, query, or user information. */
+export function snapshotEndpointOrigin(endpoint: string): string {
+	try {
+		return new URL(endpoint).origin;
+	} catch {
+		return "the configured endpoint";
+	}
+}
+
 /**
  * Typed runtime error codes returned by `SnapshotObjectStore`, `publishSnapshot`, and garbage collection:
- * - `not-found`: target object, bucket, or container does not exist.
+ * - `not-found`: the target object does not exist.
  * - `corrupt`: checksum, size, encryption authentication, or manifest integrity verification failed.
  * - `credentials-missing`: no usable cloud or host credentials are available (or optional auth package is missing).
  * - `credentials-invalid`: credentials or signature were rejected as malformed or invalid.
@@ -25,6 +66,8 @@ export type SnapshotConfigSource = "sdk" | "rpc" | "cli" | "env" | "project" | "
  * - `precondition-failed`: conditional create (`If-None-Match`) or conditional overwrite (`If-Match` / generation) lost a race.
  * - `chain-conflict`: compare-and-swap chain head advance lost a concurrent writer race.
  * - `invalid-key`: object key, prefix, hash, or identifier is malformed or escapes the configured prefix.
+ * - `request-rejected`: the service refused the request for a reason a retry can't fix (an unclassified HTTP 4xx, or 501).
+ * - `storage-not-found`: the bucket or container named by the storage URL does not exist or isn't visible.
  * - `invalid-setting`: invalid runtime option or tuning argument (such as non-positive `publishSnapshot` `concurrency` or negative `graceSeconds`).
  * - `size-limit-exceeded`: payload exceeds a backend or credential-mode size limit (such as S3 `aws-presigned` 5 GiB single-PUT limit).
  * - `gc-active`: another collector currently holds a non-expired garbage collection lock.
@@ -45,6 +88,8 @@ export type SnapshotStoreErrorCode =
 	| "invalid-key"
 	| "invalid-setting"
 	| "size-limit-exceeded"
+	| "request-rejected"
+	| "storage-not-found"
 	| "gc-active"
 	| "writer-expired"
 	| "aborted";

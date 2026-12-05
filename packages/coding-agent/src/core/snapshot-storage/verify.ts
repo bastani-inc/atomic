@@ -85,6 +85,8 @@ export async function probeSnapshotStorage(
 	if (!canWrite && writeError instanceof SnapshotStoreError) {
 		if (
 			writeError.code === "not-found" ||
+			writeError.code === "storage-not-found" ||
+			writeError.code === "request-rejected" ||
 			writeError.code === "credentials-missing" ||
 			writeError.code === "credentials-invalid" ||
 			writeError.code === "credentials-expired" ||
@@ -99,7 +101,7 @@ export async function probeSnapshotStorage(
 				storageType: store.storageType,
 				message:
 					writeError.code === "not-found"
-						? `Bucket or container for ${store.url} does not exist (or is not visible to these credentials).`
+						? `Bucket or container for ${store.url} does not exist (or is not visible to these credentials) (not-found). Create it, or check its name in snapshots.storage.`
 						: writeError.message,
 				errorCode: writeError.code,
 				latencyMs: Math.round(performance.now() - started),
