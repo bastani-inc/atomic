@@ -1100,7 +1100,7 @@ test("codemode returns a classifier error for images on text-only models", async
 	}
 });
 
-test("codemode keeps a model call's credentials out of its error (#PRNUM)", async () => {
+test("codemode keeps a model call's credentials out of its error (#7065)", async () => {
 	const harness = await createHarness({
 		extensionFactories: [createCodemodeExtension()],
 		initialActiveToolNames: ["codemode"],

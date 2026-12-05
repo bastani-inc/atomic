@@ -3,9 +3,9 @@ import type { AgentMessage } from "@bastani/atomic-agent-core";
 import type { CompactorApi } from "@bastani/atomic-ai";
 import type { Usage } from "@bastani/atomic-ai/compat";
 import { createTimeoutSignal } from "@bastani/atomic-timers";
-import { redactCredentialShapes } from "../../utils/credential-redaction.js";
 import { messageIsLlmVisible } from "../messages.ts";
 import { normalizeModelFailureSignal } from "../model-fallback-failures.ts";
+import { redactRequestErrorText, requestSecrets } from "../request-secret-redaction.ts";
 import { CompactionCancelledError, CompactorFailure } from "./errors.js";
 
 export { CompactorFailure };
@@ -17,7 +17,6 @@ const COMPACTOR_LINE_WIDTH = 2_000;
 const DEFAULT_COMPACTOR_ENDPOINT_PATH = "/compact";
 const HTTP_ERROR_EXCERPT_MAX_CHARS = 500;
 const HTTP_ERROR_BODY_MAX_BYTES = 8192;
-const SENSITIVE_HEADER_NAMES = new Set(["authorization", "proxy-authorization", "x-api-key", "api-key"]);
 
 export interface CompactorMessage {
 	role: "user" | "assistant";
@@ -139,33 +138,6 @@ export function estimateTextTokens(text: string): number {
 	return Math.ceil((text.length - dense) / 4) + dense;
 }
 
-function collectSecrets(apiKey: string | undefined, headers: Record<string, string> | undefined): string[] {
-	const secrets: string[] = [];
-	if (apiKey) secrets.push(apiKey);
-	if (headers) {
-		for (const [name, value] of Object.entries(headers)) {
-			if (!value) continue;
-			if (SENSITIVE_HEADER_NAMES.has(name.toLowerCase())) {
-				secrets.push(value);
-				const trimmed = value.trim();
-				if (trimmed.slice(0, 7).toLowerCase() === "bearer ") {
-					const token = trimmed.slice(7).trim();
-					if (token) secrets.push(token);
-				}
-			}
-		}
-	}
-	return [...new Set(secrets)].sort((a, b) => b.length - a.length);
-}
-
-function redact(text: string, secrets: readonly string[]): string {
-	let cleaned = text;
-	for (const secret of secrets) {
-		if (secret) cleaned = cleaned.replaceAll(secret, "[redacted]");
-	}
-	return redactCredentialShapes(cleaned);
-}
-
 async function readHttpErrorBody(response: Response): Promise<string> {
 	if (!response.body) return "";
 	const reader = response.body.getReader();
@@ -191,7 +163,7 @@ async function readHttpErrorBody(response: Response): Promise<string> {
 }
 
 function httpErrorMessage(status: number, body: string, secrets: readonly string[]): string {
-	const excerpt = redact(body, secrets)
+	const excerpt = redactRequestErrorText(body, secrets)
 		.replace(/[\x00-\x1f\x7f-\x9f]/g, " ")
 		.replace(/\s+/g, " ")
 		.trim()
@@ -367,7 +339,7 @@ export async function requestCompactorOutput(request: CompactorRequest): Promise
 			model: request.modelId,
 		});
 	}
-	const secrets = collectSecrets(apiKey, customHeaders);
+	const secrets = requestSecrets(apiKey, customHeaders);
 	const timeoutMs =
 		request.timeoutMs !== undefined && Number.isFinite(request.timeoutMs) && request.timeoutMs > 0
 			? request.timeoutMs
@@ -391,7 +363,7 @@ export async function requestCompactorOutput(request: CompactorRequest): Promise
 				});
 			}
 			const message = typeof error === "string" ? error : error.message || error.name;
-			throw new CompactorFailure(redact(message, secrets), {
+			throw new CompactorFailure(redactRequestErrorText(message, secrets), {
 				code: options?.code ?? "network-error",
 				status: options?.status,
 				retryable: options?.retryable,

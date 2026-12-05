@@ -512,6 +512,30 @@ describe("compaction with a configured compactor model", () => {
 		});
 	}
 
+	it("names the reason and never the key when the stored key ends in a newline and has no known shape (#7065)", async () => {
+		const key = "morphKeyWithNoKnownShape1234567890";
+		const fake = endpoint((request) =>
+			json({ error: { message: `invalid key ${request.authorization?.replace(/^Bearer /u, "")}` } }, 503),
+		);
+		vi.stubGlobal("fetch", fake.fetch);
+		harness = await createHarness({ settings: { compactionModel: COMPACTOR, retry: { enabled: false } } });
+		await harness.authStorage.modify("morph", async () => ({ type: "api_key", key: `${key}\n` }));
+		harness.setResponses([fauxAssistantMessage("answer one")]);
+		await harness.session.prompt("fix the parser in src/parser.ts");
+
+		const result = await harness.session.compact();
+
+		assert.equal(fake.requests[0]?.authorization, `Bearer ${key}`);
+		assert.equal(result.form, "cleared");
+		assert.match(result.fallbackReason ?? "", /failed: HTTP 503/u);
+		const everything = JSON.stringify({
+			result,
+			events: harness.events,
+			entries: harness.sessionManager.getEntries(),
+		});
+		assert.ok(!everything.includes(key), "the key leaked into a result, event or entry");
+	});
+
 	it("falls back to clearing the context when the compactor request times out", async () => {
 		const started = Promise.withResolvers<void>();
 		const fake = endpoint(() => new Promise<Response>(() => {}));
