@@ -55,6 +55,16 @@ function corrupt(message: string | RegExp): (error: unknown) => boolean {
 
 const DIGEST = "a".repeat(64);
 
+/** The message for a manifest loaded without its chain: what is wrong, then how to restore another generation. */
+function unusableManifest(id: string, problem: string): string {
+	return (
+		`Snapshot "${id}" cannot be used: ${problem}. ` +
+		"Run `atomic snapshots list --chain <chain>` to see its other generations, then restore a good one with " +
+		"`atomic snapshots rollback --chain <chain> --generation N`, or continue from it on a new chain with " +
+		"`atomic snapshots fork --from-chain <chain> --generation N`."
+	);
+}
+
 describe("snapshot identifiers", () => {
 	test("accepts plain identifiers up to 128 characters", () => {
 		for (const id of ["snap-0123abcd", "a", "A.b_c-9", `s${"x".repeat(127)}`]) {
@@ -406,7 +416,7 @@ describe("stored manifest validation", () => {
 		const { id } = await put(store, manifest);
 		await assert.rejects(
 			loadImageManifestV3(store, id, "XYZ"),
-			corrupt(`Expected manifest SHA-256 for "${id}" is not a valid 64-character hex digest.`),
+			corrupt(unusableManifest(id, "the manifest checksum recorded for it is not a SHA-256 digest")),
 		);
 		await assert.rejects(loadImageManifestV3(store, id, "b".repeat(64)));
 		await assert.rejects(
@@ -415,12 +425,12 @@ describe("stored manifest validation", () => {
 		);
 		await assert.rejects(
 			loadImageManifestV3(store, "snap-never-written"),
-			corrupt('Snapshot manifest "snap-never-written" is missing from storage.'),
+			corrupt(unusableManifest("snap-never-written", "its manifest is missing from storage")),
 		);
 		const notJson = await put(store, "{ not json");
 		await assert.rejects(
 			loadImageManifestV3(store, notJson.id),
-			corrupt(`Snapshot manifest "${notJson.id}" is not valid JSON.`),
+			corrupt(unusableManifest(notJson.id, "its manifest is not valid JSON")),
 		);
 	});
 
@@ -648,7 +658,7 @@ describe("stored manifest validation", () => {
 			const { id } = await put(store, variant);
 			await assert.rejects(
 				loadImageManifestV3(store, id),
-				corrupt(`Snapshot manifest "${id}" failed validation: ${detail}`),
+				corrupt(unusableManifest(id, `its manifest is invalid (${detail})`)),
 				label,
 			);
 		}
@@ -657,7 +667,7 @@ describe("stored manifest validation", () => {
 		const renamed = await put(store, JSON.stringify({ ...manifest, snapshotId: wrongId.id }));
 		await assert.rejects(
 			loadImageManifestV3(store, renamed.id),
-			corrupt(`Snapshot manifest "${renamed.id}" failed validation: ${schema}`),
+			corrupt(unusableManifest(renamed.id, `its manifest is invalid (${schema})`)),
 		);
 		assert.ok(base);
 	});

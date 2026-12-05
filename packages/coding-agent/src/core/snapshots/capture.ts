@@ -475,8 +475,8 @@ function corruptManifestError(
 			`From a worktree that still has the files, save them as a new chain with \`atomic snapshots save --new-chain\` ` +
 			`(or \`atomic snapshots fork --new-chain\`), or start over with \`--chain <new id>\`.`
 		: `Run \`atomic snapshots list --chain ${chainFlag}\` to see its other generations, then restore a good one with ` +
-			`\`atomic snapshots rollback --chain ${chainFlag} --generation <n>\`, or continue from it on a new chain with ` +
-			`\`atomic snapshots fork --from-chain ${chainFlag} --generation <n>\`.`;
+			`\`atomic snapshots rollback --chain ${chainFlag} --generation N\`, or continue from it on a new chain with ` +
+			`\`atomic snapshots fork --from-chain ${chainFlag} --generation N\`.`;
 	return new SnapshotError({
 		code: "corrupt",
 		message: `${which} cannot be used: ${problem}. ${advice}`,
