@@ -383,41 +383,51 @@ test("a store from before that holds messages is not converted while they wait, 
 	await empty.close();
 });
 
+/**
+ * How long the store's message writes wait for another process's lock in the test below. A write that waited behind the
+ * store's tidy-up would take that long; one that goes ahead at once takes only its own commit, which a loaded Windows
+ * runner has stretched past a second. Five seconds keeps the two far apart.
+ */
+const TIDY_UP_LOCK_WAIT_MS = 5_000;
+
 test("giving space back after a drain never waits for another process's write lock: a message sent once it is free is kept", async () => {
 	const path = join(directory(), "ended-child-queue.sqlite");
 	const database = await openNodeSqliteDatabase(path);
 	const store = await openSqlEndedChildQueueStore(
 		{ database, prefix: "" },
-		{ home: "local", holder: "broker-1", lockWaitMs: 1_000, compact: true },
+		{ home: "local", holder: "broker-1", lockWaitMs: TIDY_UP_LOCK_WAIT_MS, compact: true },
 	);
-	// Another process takes the write lock while the store tidies up after a drain (once the freed pages are folded
-	// into the file), and holds it for longer than a message write waits for it.
-	const { DatabaseSync } = await import("node:sqlite");
-	let other: InstanceType<typeof DatabaseSync> | undefined;
-	let lockedAt = 0;
-	const exec = database.exec.bind(database);
-	database.exec = async (sql) => {
-		await exec(sql);
-		if (other === undefined && /wal_checkpoint/i.test(sql)) {
-			other = new DatabaseSync(path);
-			other.exec("BEGIN IMMEDIATE");
-			lockedAt = performance.now();
-			setTimeout(() => {
-				other!.exec("ROLLBACK");
-				other!.close();
-			}, 1_300);
-		}
-	};
-	await fillAndDrain(store, 4);
-	await vi.waitFor(() => assert.ok(other !== undefined, "the store tidied up"), { timeout: 10_000, interval: 10 });
-	await sleep(lockedAt + 1_400 - performance.now());
-	// The lock is free again: a message sent now is kept, at once: within less than a lock wait (its commit syncs the file,
-	// which a loaded host takes a while to do).
-	const started = performance.now();
-	assert.equal(await store.add(entry("after")), "added");
-	assert.ok(performance.now() - started < 1_000, `kept after ${(performance.now() - started).toFixed(0)} ms`);
-	await store.close();
-	await database.close();
+	try {
+		// Another process takes the write lock while the store tidies up after a drain (once the freed pages are folded
+		// into the file), and holds it for longer than a message write waits for it.
+		const { DatabaseSync } = await import("node:sqlite");
+		let other: InstanceType<typeof DatabaseSync> | undefined;
+		let lockedAt = 0;
+		const exec = database.exec.bind(database);
+		database.exec = async (sql) => {
+			await exec(sql);
+			if (other === undefined && /wal_checkpoint/i.test(sql)) {
+				other = new DatabaseSync(path);
+				other.exec("BEGIN IMMEDIATE");
+				lockedAt = performance.now();
+				setTimeout(() => {
+					other!.exec("ROLLBACK");
+					other!.close();
+				}, TIDY_UP_LOCK_WAIT_MS + 300);
+			}
+		};
+		await fillAndDrain(store, 4);
+		await vi.waitFor(() => assert.ok(other !== undefined, "the store tidied up"), { timeout: 10_000, interval: 10 });
+		await sleep(lockedAt + TIDY_UP_LOCK_WAIT_MS + 400 - performance.now());
+		// The lock is free again: a message sent now is kept, at once: within less than a lock wait.
+		const started = performance.now();
+		assert.equal(await store.add(entry("after")), "added");
+		const keptAfterMs = performance.now() - started;
+		assert.ok(keptAfterMs < TIDY_UP_LOCK_WAIT_MS, `kept after ${keptAfterMs.toFixed(0)} ms`);
+	} finally {
+		await store.close();
+		await database.close();
+	}
 });
 
 test("a small drain with no space to give back costs no transaction beyond its writes, nor does opening an empty store", async () => {
