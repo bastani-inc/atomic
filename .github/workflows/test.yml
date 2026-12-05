@@ -1172,8 +1172,10 @@ jobs:
           cargo test --locked -p atomic-natives --lib blockdiff -- --nocapture
       - name: Install dependencies
         run: npm ci --ignore-scripts
-      - name: Build native bindings
-        run: npm --workspace=@bastani/atomic-natives run build
+      - name: Build native bindings and CLI test prerequisites
+        run: |
+          npm --workspace=@bastani/atomic-natives run build
+          npm --workspace=@bastani/atomic-schema --workspace=@bastani/atomic-telemetry --workspace=@bastani/atomic-tui run build
       - name: Node and CLI blockdiff tests on loopback XFS
         run: |
           npm run test:unit -- test/unit/blockdiff-native.test.ts
