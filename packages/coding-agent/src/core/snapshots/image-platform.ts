@@ -38,6 +38,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
+import { sleepFor } from "@bastani/atomic-timers";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import {
 	type SnapshotCheckpointContext,
@@ -937,6 +938,13 @@ async function ensureMacOsVolumeHygiene(mountPoint: string): Promise<void> {
 	}
 }
 
+/** Waits before each retry of a busy macOS detach; after the last one the detach is reported busy. */
+const MACOS_DETACH_RETRY_DELAYS_MS = [1_000, 2_000, 4_000] as const;
+
+function waitedSeconds(attempts: number): number {
+	return MACOS_DETACH_RETRY_DELAYS_MS.slice(0, attempts - 1).reduce((sum, ms) => sum + ms, 0) / 1000;
+}
+
 function createMacOsMountController(): SnapshotMountController {
 	const escapedCwdByMount = new Map<string, string>();
 	return {
@@ -1051,18 +1059,21 @@ function createMacOsMountController(): SnapshotMountController {
 				}
 			};
 
-			// Retry transient Spotlight/fseventsd/mds busy holds up to 3 times (~1s apart), never using -force.
+			// Retry transient Spotlight/fseventsd/mds busy holds with backoff (1, 2, 4 s), never using -force.
 			let res: CommandResult = { stdout: "", stderr: "", exitCode: 0 };
-			for (let attempt = 0; attempt < 3; attempt += 1) {
+			let attempts = 0;
+			for (;;) {
 				res = await runCommandAsync("hdiutil", ["detach", mountPoint], { signal });
+				attempts += 1;
 				if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) {
 					return;
 				}
 				const detail = res.stderr.trim() || res.stdout.trim();
-				if (!/resource busy|couldn't unmount|busy/iu.test(detail) || attempt === 2) {
+				const delay = MACOS_DETACH_RETRY_DELAYS_MS[attempts - 1];
+				if (!/resource busy|couldn't unmount|busy/iu.test(detail) || delay === undefined) {
 					break;
 				}
-				await new Promise((r) => setTimeout(r, 1000));
+				await sleepFor(delay, { signal });
 			}
 			restoreEscapedCwd();
 			const detail = res.stderr.trim() || res.stdout.trim();
@@ -1083,7 +1094,7 @@ function createMacOsMountController(): SnapshotMountController {
 				}
 				throw new SnapshotError({
 					code: "busy",
-					message: `Cannot detach macOS worktree image at "${mountPoint}" because it is busy.${holders} Close shells or editors inside the worktree or run \`atomic snapshots save --worktree "${mountPoint}"\` from outside the worktree and retry. (${detail})`,
+					message: `Cannot detach macOS worktree image at "${mountPoint}" because it is busy (tried ${attempts} times over ${waitedSeconds(attempts)} seconds).${holders} Close shells or editors inside the worktree or run \`atomic snapshots save --worktree "${mountPoint}"\` from outside the worktree and retry. (${detail})`,
 					retryable: true,
 				});
 			}

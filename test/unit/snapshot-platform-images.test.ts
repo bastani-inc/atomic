@@ -128,6 +128,11 @@ async function baseSaveRestoreRoundTrip(root: string, files: readonly string[]):
 	assert.equal(restored.status, "restored");
 	if (restored.status === "restored") unmountLater(restored.imagePath, restoredDir);
 	assert.equal(readFileSync(join(restoredDir, "package.json"), "utf8"), '{ "edited": true }\n');
+	assert.equal(git(restoredDir, repo.env, ["status", "--porcelain"]), "M package.json");
+	assert.equal(
+		realpathSync.native(git(restoredDir, repo.env, ["rev-parse", "--show-toplevel"])),
+		realpathSync.native(restoredDir),
+	);
 	return worktree;
 }
 
@@ -211,6 +216,119 @@ describe("worktree images on macOS", () => {
 			}
 		},
 	);
+});
+
+/** Puts executable shell scripts first on PATH for `run`, then restores PATH and the current folder. */
+async function withFakeTools(
+	root: string,
+	tools: Readonly<Record<string, string>>,
+	run: () => Promise<void>,
+): Promise<void> {
+	const bin = join(root, "bin");
+	mkdirSync(bin, { recursive: true });
+	for (const [name, body] of Object.entries(tools)) {
+		writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
+		chmodSync(join(bin, name), 0o755);
+	}
+	const previousPath = process.env.PATH;
+	const previousCwd = process.cwd();
+	process.env.PATH = `${bin}${delimiter}${previousPath ?? ""}`;
+	try {
+		await run();
+	} finally {
+		process.env.PATH = previousPath;
+		process.chdir(previousCwd);
+	}
+}
+
+describe("detaching a macOS worktree image", () => {
+	const format = "apfs-sparseimage" as const;
+
+	test.skipIf(process.platform === "win32")(
+		"a save run from inside the worktree leaves the folder to detach and comes back once the image is attached again",
+		async () => {
+			const root = makeTempDir("atomic-macos-cwd-");
+			const mountPoint = join(root, "worktree");
+			mkdirSync(join(mountPoint, "src"), { recursive: true });
+			const imagePath = join(root, "worktree.sparseimage");
+			await withFakeTools(root, { hdiutil: "exit 0" }, async () => {
+				process.chdir(join(mountPoint, "src"));
+				const controller = createDefaultMountController("darwin");
+
+				await controller.unmount({ imagePath, mountPoint, format });
+				const whileDetached = process.cwd();
+				await controller.mount({ imagePath, mountPoint, format });
+
+				assert.equal(whileDetached, root);
+				assert.equal(process.cwd(), join(mountPoint, "src"));
+			});
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"a detach that stays busy names the programs and the exact fix, and keeps the current folder",
+		{ timeout: 30_000 },
+		async () => {
+			const root = makeTempDir("atomic-macos-busy-");
+			const mountPoint = join(root, "worktree");
+			mkdirSync(mountPoint);
+			const calls = join(root, "detach-calls");
+			await withFakeTools(
+				root,
+				{
+					hdiutil: `echo "$1" >> "${calls}"; echo 'hdiutil: couldn'"'"'t unmount "disk11" - Resource busy' >&2; exit 16`,
+					lsof: 'printf "p4242\\ncnvim\\np4343\\nczsh\\n"',
+				},
+				async () => {
+					process.chdir(mountPoint);
+
+					await assert.rejects(
+						createDefaultMountController("darwin").unmount({
+							imagePath: join(root, "worktree.sparseimage"),
+							mountPoint,
+							format,
+						}),
+						(error: unknown) => {
+							assert.ok(error instanceof SnapshotError);
+							assert.equal(error.code, "busy");
+							assert.equal(error.retryable, true);
+							assert.ok(error.message.includes("nvim (pid 4242), zsh (pid 4343)"), error.message);
+							assert.ok(error.message.includes("tried 4 times over 7 seconds"), error.message);
+							assert.ok(
+								error.message.includes(`atomic snapshots save --worktree "${mountPoint}"`),
+								error.message,
+							);
+							return true;
+						},
+					);
+					assert.equal(process.cwd(), mountPoint);
+					assert.equal(readFileSync(calls, "utf8"), "detach\ndetach\ndetach\ndetach\n");
+				},
+			);
+		},
+	);
+
+	test.skipIf(process.platform === "win32")("a detach that is busy for a moment succeeds on a later try", async () => {
+		const root = makeTempDir("atomic-macos-busy-once-");
+		const mountPoint = join(root, "worktree");
+		mkdirSync(mountPoint);
+		const calls = join(root, "detach-calls");
+		await withFakeTools(
+			root,
+			{
+				hdiutil: `echo "$1" >> "${calls}"; if [ "$(wc -l < "${calls}")" -lt 2 ]; then echo 'hdiutil: couldn'"'"'t unmount "disk11" - Resource busy' >&2; exit 16; fi; exit 0`,
+			},
+			async () => {
+				await createDefaultMountController("darwin").unmount({
+					imagePath: join(root, "worktree.sparseimage"),
+					mountPoint,
+					format,
+				});
+
+				assert.equal(readFileSync(calls, "utf8"), "detach\ndetach\n");
+			},
+		);
+	});
 });
 
 describe("worktree images on Windows", () => {
