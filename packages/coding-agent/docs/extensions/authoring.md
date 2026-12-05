@@ -537,7 +537,7 @@ When overriding a built-in tool, keep these rules in mind:
   - `find`: `FindToolDetails` (`createFindToolDefinition`)
   - `search`: `SearchToolDetails` (`createSearchToolDefinition`)
   - `ls`: `LsToolDetails` (`createLsToolDefinition`)
-  - `write`, `kill`, and `ask_user_question`: `createWriteToolDefinition`, `createKillToolDefinition`, and `createAskUserQuestionToolDefinition`
+  - `write`, `kill`, `ask_user_question`, and `todo`: `createWriteToolDefinition`, `createKillToolDefinition`, `createAskUserQuestionToolDefinition`, and `createTodoToolDefinition`
 
 ## Remote execution
 

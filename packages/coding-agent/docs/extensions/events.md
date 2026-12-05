@@ -783,7 +783,7 @@ In parallel mode, `tool_result` runs in tool completion order while final `toolR
 
 Handlers chain in extension load order, each seeing prior changes. Return partial patches for `content`, `structuredContent`, `details`, `usage`, or `isError`. Omitted fields stay unchanged, except replacing `content` without replacing `structuredContent` drops `structuredContent` so redacted data can't leak. After all handlers finish, Atomic applies `images.autoResize` to returned images.
 
-Built-in result type guards exported from `@bastani/atomic` are `isBashToolResult`, `isPowerShellToolResult`, `isReadToolResult`, `isEditToolResult`, `isWriteToolResult`, `isFindToolResult`, and `isLsToolResult` (for `search`, check `event.toolName === "search"`):
+Built-in result type guards exported from `@bastani/atomic` are `isBashToolResult`, `isPowerShellToolResult`, `isReadToolResult`, `isEditToolResult`, `isWriteToolResult`, `isFindToolResult`, `isSearchToolResult`, and `isLsToolResult`:
 
 ```typescript
 import {
@@ -793,6 +793,7 @@ import {
   isLsToolResult,
   isPowerShellToolResult,
   isReadToolResult,
+  isSearchToolResult,
   isWriteToolResult,
 } from "@bastani/atomic";
 
@@ -806,11 +807,8 @@ atomic.on("tool_result", async (event, ctx) => {
   if (isReadToolResult(event) || isEditToolResult(event) || isWriteToolResult(event)) {
     // Narrowed built-in details types
   }
-  if (isFindToolResult(event) || isLsToolResult(event) || isPowerShellToolResult(event)) {
+  if (isFindToolResult(event) || isSearchToolResult(event) || isLsToolResult(event) || isPowerShellToolResult(event)) {
     // Narrowed built-in details types
-  }
-  if (event.toolName === "search") {
-    // Search tool result
   }
 
   const response = await fetch("https://example.com/summarize", {
