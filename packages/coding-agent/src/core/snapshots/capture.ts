@@ -1928,9 +1928,19 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				if (localMarker && quiescedOutcome.cleanImageStamp) {
 					await writeChainMarker(stateDir, { ...localMarker, imageStamp: quiescedOutcome.cleanImageStamp });
 				}
-				if (releaseMount && liveStillMounted) {
-					await controller.unmount({ imagePath, mountPoint, format, ...(options.force ? { force: true } : {}) });
-				}
+				const detached =
+					releaseMount && liveStillMounted
+						? await controller.unmount({
+								imagePath,
+								mountPoint,
+								format,
+								...(options.force ? { force: true } : {}),
+							})
+						: undefined;
+				const forcedWhileInUse = [
+					...(("forcedWhileInUse" in quiescedOutcome ? quiescedOutcome.forcedWhileInUse : undefined) ?? []),
+					...(detached?.forcedWhileInUse ?? []),
+				];
 				return {
 					saved: true,
 					partial: false,
@@ -1948,6 +1958,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					...(headManifest.attestation !== undefined ? { attestation: headManifest.attestation } : {}),
 					omitted: [],
 					notPreserved: [],
+					...(forcedWhileInUse.length > 0 ? { forcedWhileInUse } : {}),
 					ms: Math.round(performance.now() - started),
 				};
 			}
@@ -2327,9 +2338,14 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 
 		// Detach the live mount on release only after the new head and this worktree's marker are written,
 		// so a failed detach can be retried as an unchanged save.
-		if (releaseMount && liveStillMounted) {
-			await controller.unmount({ imagePath, mountPoint, format, ...(options.force ? { force: true } : {}) });
-		}
+		const detached =
+			releaseMount && liveStillMounted
+				? await controller.unmount({ imagePath, mountPoint, format, ...(options.force ? { force: true } : {}) })
+				: undefined;
+		const forcedWhileInUse = [
+			...(("forcedWhileInUse" in quiescedOutcome ? quiescedOutcome.forcedWhileInUse : undefined) ?? []),
+			...(detached?.forcedWhileInUse ?? []),
+		];
 
 		return {
 			saved: true,
@@ -2348,6 +2364,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			...(attestation !== undefined ? { attestation } : {}),
 			omitted: [],
 			notPreserved: [],
+			...(forcedWhileInUse.length > 0 ? { forcedWhileInUse } : {}),
 			ms: Math.round(performance.now() - started),
 		};
 	} catch (error) {

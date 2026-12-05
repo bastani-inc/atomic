@@ -1175,10 +1175,10 @@ const WINDOWS_VOLUME_HELPER_SOURCE =
 
 /**
  * PowerShell that detaches a VHDX and removes its mount folder. An image that doesn't exist yet or isn't attached
- * is already detached. Unless `force` is set, the volume is first locked exclusively (the check Windows' own safe
- * removal uses); when a program still uses it, the script prints `HOLDER<tab><pid><tab><name>` lines for the
- * programs it can find and exits with code 3, detaching nothing. A dismount that fails, or leaves the image
- * attached, is an error.
+ * is already detached. The volume is first locked exclusively (the check Windows' own safe removal uses); when a
+ * program still uses it, the script prints `HOLDER<tab><pid><tab><name>` lines for the programs it can find and,
+ * unless `force` is set, exits with code 3, detaching nothing. With `force` it detaches anyway. A dismount that
+ * fails, or leaves the image attached, is an error.
  */
 export function windowsUnmountImageScript(
 	imagePath: string,
@@ -1195,12 +1195,9 @@ export function windowsUnmountImageScript(
 		"$disk = $di | Get-Disk -ErrorAction SilentlyContinue",
 		"$parts = @(if ($disk) { Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue })",
 		"$locks = @()",
-		...(options.force
-			? []
-			: [
-					`Add-Type -TypeDefinition ${psEscapeSingle(WINDOWS_VOLUME_HELPER_SOURCE)}`,
-					"foreach ($volume in @($parts | ForEach-Object { (Get-Volume -Partition $_ -ErrorAction SilentlyContinue).Path } | Where-Object { $_ })) { $lock = $null; for ($try = 0; $try -lt 3 -and -not $lock; $try++) { if ($try -gt 0) { Start-Sleep -Milliseconds 500 }; $lock = [AtomicWorktreeVolume]::LockAndDismount($volume.TrimEnd('\\')) }; if (-not $lock) { foreach ($l in $locks) { $l.Dispose() }; $found = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($mp, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { [string]$_.ProcessId + [char]9 + $_.Name }); $found += @([AtomicWorktreeVolume]::Holders([AtomicWorktreeVolume]::RecentFiles($mp.TrimEnd('\\'), 1000))); $found | Sort-Object -Unique | ForEach-Object { 'HOLDER' + [char]9 + $_ }; exit 3 }; $locks += $lock }",
-				]),
+		`$force = ${options.force ? "$true" : "$false"}`,
+		`Add-Type -TypeDefinition ${psEscapeSingle(WINDOWS_VOLUME_HELPER_SOURCE)}`,
+		"foreach ($volume in @($parts | ForEach-Object { (Get-Volume -Partition $_ -ErrorAction SilentlyContinue).Path } | Where-Object { $_ })) { $lock = $null; for ($try = 0; $try -lt $(if ($force) { 1 } else { 3 }) -and -not $lock; $try++) { if ($try -gt 0) { Start-Sleep -Milliseconds 500 }; $lock = [AtomicWorktreeVolume]::LockAndDismount($volume.TrimEnd('\\')) }; if ($lock) { $locks += $lock; continue }; $found = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($mp, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { [string]$_.ProcessId + [char]9 + $_.Name }); $found += @([AtomicWorktreeVolume]::Holders([AtomicWorktreeVolume]::RecentFiles($mp.TrimEnd('\\'), 1000))); $found | Select-Object -Unique | ForEach-Object { 'HOLDER' + [char]9 + $_ }; if (-not $force) { foreach ($l in $locks) { $l.Dispose() }; exit 3 } }",
 		"foreach ($pt in $parts) { if ($pt.AccessPaths -and ($pt.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') })) { Remove-PartitionAccessPath -InputObject $pt -AccessPath $mp -ErrorAction SilentlyContinue } }",
 		"try { Dismount-DiskImage -ImagePath $img | Out-Null } finally { foreach ($l in $locks) { $l.Dispose() } }",
 		"if ((Get-DiskImage -ImagePath $img).Attached) { throw ('The image is still attached after Dismount-DiskImage: ' + $img) }",
@@ -1227,6 +1224,17 @@ export function windowsMountImageScript(imagePath: string, mountPoint: string): 
 		"$existing = @($part.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') })",
 		"if ($existing.Count -eq 0) { Add-PartitionAccessPath -InputObject $part -AccessPath $mp }",
 	].join("; ");
+}
+
+/** `name (pid N)` for each `HOLDER<tab><pid><tab><name>` line, one per process (the first name found for it). */
+function windowsHolders(stdout: string): string[] {
+	const byPid = new Map<string, string>();
+	for (const line of stdout.split(/\r?\n/u)) {
+		if (!line.startsWith("HOLDER\t")) continue;
+		const [, pid = "", name = ""] = line.split("\t");
+		if (pid && !byPid.has(pid)) byPid.set(pid, `${name.trim() || "unknown"} (pid ${pid})`);
+	}
+	return [...byPid.values()];
 }
 
 function windowsBusyError(mountPoint: string, holders: readonly string[]): SnapshotError {
@@ -1322,15 +1330,9 @@ function createWindowsMountController(): SnapshotMountController {
 				restoreCwd();
 				throw error;
 			}
+			const holders = windowsHolders(res.stdout);
 			if (res.exitCode === 3) {
 				restoreCwd();
-				const holders = res.stdout
-					.split(/\r?\n/u)
-					.filter((line) => line.startsWith("HOLDER\t"))
-					.map((line) => {
-						const [, pid, name] = line.split("\t");
-						return `${name?.trim() || "unknown"} (pid ${pid})`;
-					});
 				throw windowsBusyError(mountPoint, holders.slice(0, 8));
 			}
 			if (res.exitCode !== 0) {
@@ -1346,6 +1348,7 @@ function createWindowsMountController(): SnapshotMountController {
 				});
 			}
 			if (movedOff) cwdToRestoreByMount.set(resolve(mountPoint).toUpperCase(), previousCwd);
+			return holders.length > 0 ? { forcedWhileInUse: holders } : undefined;
 		},
 
 		async isMounted(mountPoint: string): Promise<boolean> {
@@ -1413,6 +1416,22 @@ const MACOS_DETACH_RETRY_DELAYS_MS = [1_000, 2_000, 4_000] as const;
 
 function waitedSeconds(attempts: number): number {
 	return MACOS_DETACH_RETRY_DELAYS_MS.slice(0, attempts - 1).reduce((sum, ms) => sum + ms, 0) / 1000;
+}
+
+/** `command (pid N)` for up to six processes `lsof` finds using the volume mounted at `mountPoint`. */
+async function macOsVolumeHolders(mountPoint: string): Promise<string[]> {
+	const lsof = await runCommandAsync("lsof", ["-F", "pc", "+f", "--", mountPoint]).catch(() => undefined);
+	if (lsof?.exitCode !== 0 || !lsof.stdout.trim()) return [];
+	const summary: string[] = [];
+	let pid = "";
+	for (const line of lsof.stdout.split(/\r?\n/u)) {
+		if (line.startsWith("p")) pid = line.slice(1);
+		else if (line.startsWith("c") && pid) {
+			summary.push(`${line.slice(1)} (pid ${pid})`);
+			if (summary.length >= 6) break;
+		}
+	}
+	return summary;
 }
 
 function createMacOsMountController(): SnapshotMountController {
@@ -1529,39 +1548,37 @@ function createMacOsMountController(): SnapshotMountController {
 				}
 			};
 
-			// Retry transient Spotlight/fseventsd/mds busy holds with backoff (1, 2, 4 s), never using -force.
+			// Retry transient Spotlight/fseventsd/mds busy holds with backoff (1, 2, 4 s). Only `force` uses -force, after
+			// noting which programs it cuts off.
 			let res: CommandResult = { stdout: "", stderr: "", exitCode: 0 };
 			let attempts = 0;
+			const isBusy = (detail: string): boolean => /resource busy|couldn't unmount|busy/iu.test(detail);
 			for (;;) {
-				res = await runCommandAsync("hdiutil", ["detach", ...(force ? ["-force"] : []), mountPoint], { signal });
+				res = await runCommandAsync("hdiutil", ["detach", mountPoint], { signal });
 				attempts += 1;
 				if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) {
 					return;
 				}
 				const detail = res.stderr.trim() || res.stdout.trim();
+				if (force && isBusy(detail)) {
+					const holders = await macOsVolumeHolders(mountPoint);
+					res = await runCommandAsync("hdiutil", ["detach", "-force", mountPoint], { signal });
+					if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) {
+						return holders.length > 0 ? { forcedWhileInUse: holders } : undefined;
+					}
+					break;
+				}
 				const delay = MACOS_DETACH_RETRY_DELAYS_MS[attempts - 1];
-				if (!/resource busy|couldn't unmount|busy/iu.test(detail) || delay === undefined) {
+				if (!isBusy(detail) || delay === undefined) {
 					break;
 				}
 				await sleepFor(delay, { signal });
 			}
 			restoreEscapedCwd();
 			const detail = res.stderr.trim() || res.stdout.trim();
-			if (/resource busy|couldn't unmount|busy/iu.test(detail)) {
-				let holders = "";
-				const lsof = await runCommandAsync("lsof", ["-F", "pc", "+f", "--", mountPoint]).catch(() => undefined);
-				if (lsof && lsof.exitCode === 0 && lsof.stdout.trim()) {
-					const summary: string[] = [];
-					let pid = "";
-					for (const line of lsof.stdout.split(/\r?\n/u)) {
-						if (line.startsWith("p")) pid = line.slice(1);
-						else if (line.startsWith("c") && pid) {
-							summary.push(`${line.slice(1)} (pid ${pid})`);
-							if (summary.length >= 6) break;
-						}
-					}
-					if (summary.length > 0) holders = ` Open processes: ${summary.join(", ")}.`;
-				}
+			if (isBusy(detail)) {
+				const summary = await macOsVolumeHolders(mountPoint);
+				const holders = summary.length > 0 ? ` Open processes: ${summary.join(", ")}.` : "";
 				throw new SnapshotError({
 					code: "busy",
 					message: `Cannot detach macOS worktree image at "${mountPoint}" because it is busy (tried ${attempts} times over ${waitedSeconds(attempts)} seconds).${holders} Close shells or editors inside the worktree or run \`atomic snapshots save --worktree "${mountPoint}"\` from outside the worktree and retry; to detach anyway, run \`atomic snapshots save --force\` (those programs then lose their open files). (${detail})`,
@@ -1669,6 +1686,8 @@ export interface QuiescedImageOutcome<T> {
 	 * or while detached). A later write changes it. Absent when Atomic could not read the image.
 	 */
 	readonly cleanImageStamp?: BackingFileStatStamp;
+	/** Programs that were using the worktree when a forced detach went ahead anyway. */
+	readonly forcedWhileInUse?: readonly string[];
 }
 
 /**
@@ -1706,9 +1725,14 @@ export async function withQuiescedImage<T>(
 	}
 
 	if (options.releaseMount) {
-		const cleanImageStamp = await detachForDiff(controller, context);
+		const { cleanImageStamp, forcedWhileInUse } = await detachForDiff(controller, context);
 		try {
-			return { value: await fn({ path: context.imagePath }), liveStillMounted: false, cleanImageStamp };
+			return {
+				value: await fn({ path: context.imagePath }),
+				liveStillMounted: false,
+				cleanImageStamp,
+				...(forcedWhileInUse ? { forcedWhileInUse } : {}),
+			};
 		} catch (error) {
 			throw await remountAfterFailedRelease(controller, context, toQuiesceError(error));
 		}
@@ -1723,7 +1747,7 @@ export async function withQuiescedImage<T>(
 		return { value, liveStillMounted: true };
 	}
 
-	const cleanImageStamp = await detachForDiff(controller, context);
+	const { cleanImageStamp, forcedWhileInUse } = await detachForDiff(controller, context);
 	let value: T;
 	try {
 		value = await fn({ path: context.imagePath });
@@ -1734,7 +1758,12 @@ export async function withQuiescedImage<T>(
 	if (options.keepMountedAfterSave) {
 		await controller.mount({ ...context, signal: undefined });
 	}
-	return { value, liveStillMounted: options.keepMountedAfterSave, cleanImageStamp };
+	return {
+		value,
+		liveStillMounted: options.keepMountedAfterSave,
+		cleanImageStamp,
+		...(forcedWhileInUse ? { forcedWhileInUse } : {}),
+	};
 }
 
 function toQuiesceError(error: unknown): SnapshotError {
@@ -1837,8 +1866,8 @@ function stampMarkedClean(stamp: BackingFileStatStamp): boolean {
 async function detachForDiff(
 	controller: SnapshotMountController,
 	context: SnapshotCheckpointContext,
-): Promise<BackingFileStatStamp> {
-	await controller.unmount(context);
+): Promise<{ readonly cleanImageStamp: BackingFileStatStamp; readonly forcedWhileInUse?: readonly string[] }> {
+	const detached = await controller.unmount(context);
 	if (typeof controller.isMounted === "function" && (await controller.isMounted(context.mountPoint))) {
 		throw new SnapshotError({
 			code: "busy",
@@ -1847,7 +1876,9 @@ async function detachForDiff(
 		});
 	}
 	await fdatasyncFile(context.imagePath);
-	return await markImageClean(context.imagePath);
+	const cleanImageStamp = await markImageClean(context.imagePath);
+	const forcedWhileInUse = detached?.forcedWhileInUse;
+	return { cleanImageStamp, ...(forcedWhileInUse?.length ? { forcedWhileInUse } : {}) };
 }
 
 /**
