@@ -562,10 +562,9 @@ export async function runStorageCommand(args: readonly string[], options: Storag
 			return 0;
 		}
 		if (command.kind === "move-snapshot-chunks") {
-			const { SqlSnapshotBlobStore } = await import("../core/worktree-snapshot/blob-store.ts");
-			await SqlSnapshotBlobStore.moveChunksOffline(resolve(options.cwd, command.file), command.prefix);
-			log("Snapshot chunk layout is up to date.");
-			return 0;
+			throw new StorageCommandError(
+				`"${APP_NAME} storage move-snapshot-chunks" was removed in 0.11.0 because snapshot data is no longer stored in SQLite. Configure external snapshot storage with "${APP_NAME} snapshots storage <url>" and clean up objects with "${APP_NAME} snapshots collect".`,
+			);
 		}
 		if (command.kind === "status") return await status(command.json, options, log);
 		if (command.kind === "migrate") return await migrate(command, options, log);

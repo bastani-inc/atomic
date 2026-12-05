@@ -34,7 +34,7 @@ Never put a password in the database URL. Always pass credentials with `--passwo
 
 `atomic storage join` stores sessions in the shared database so any joined machine can resume them. If a machine sets `sessions.storage` to `{}` (keeping sessions local while sharing only Intercom), remove that setting so its sessions go to the shared database too. See [Sharing storage across hosts](/storage#sharing-storage-across-hosts).
 
-Keep worktree snapshots enabled (`snapshots.enabled`, on by default). At the end of each turn that modifies files, Atomic saves uncommitted edits, untracked files, and unpushed commits in the shared database. If `snapshots.enabled` is `false`, session turns do not capture snapshots and cross-machine resume cannot restore repository files (`atomic blueprint prebuild` still runs because it snapshots the committed `HEAD` independently of `snapshots.enabled`).
+To restore uncommitted repository changes across machines, turn snapshots on and point `snapshots.storage` at shared cloud object storage (Azure Blob/ADLS Gen2, Amazon S3 or S3-compatible stores, or Google Cloud Storage; see [Store snapshots in the cloud](/worktree-snapshots/cloud-storage)). Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage. When `snapshots.enabled` is `false` (the default), resuming on another machine restores the conversation only.
 
 Work inside submodules and untracked nested repositories is not recorded, and resume warns so you can commit and push those changes first. See [What is left out](/worktree-snapshots#what-is-left-out).
 
@@ -143,7 +143,7 @@ Key blueprint rules:
 - **Ignored keys.** `clone` is ignored with a warning because resume restores the recorded tree. `cache` triggers a warning pointing to `resume.cache`. Other unknown keys are ignored silently.
 
 <Note>
-Legacy `.atomic/setup` is no longer read. `resume.setupCommand` is deprecated and **global-only** (project `.atomic/settings.json` values are silently ignored); it runs temporarily as a single global maintenance step with a deprecation warning. Move its command into `.atomic/blueprint.yaml` under `maintenance`.
+Legacy `.atomic/setup` and `resume.setupCommand` have been removed. Move setup commands into `.atomic/blueprint.yaml` (or `~/.atomic/agent/blueprint.yaml`) under `maintenance`.
 </Note>
 
 ### How blueprint builds run

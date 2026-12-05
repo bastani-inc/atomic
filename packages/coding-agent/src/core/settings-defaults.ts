@@ -19,12 +19,13 @@ export const SETTINGS_DEFAULTS = {
 		enabled: true,
 	},
 	snapshots: {
-		enabled: true,
+		enabled: false,
 		includeUntracked: true,
-		maxFileBytes: 5 * 1024 * 1024,
-		maxSnapshotBytes: 50 * 1024 * 1024,
+		includeIgnored: false,
+		maxFileBytes: 50 * 1024 * 1024,
+		maxSnapshotBytes: 500 * 1024 * 1024,
 		fullEvery: 10,
-		autoCollect: true,
+		autoCollect: false,
 		collectIntervalSeconds: 3600,
 		graceSeconds: 3600,
 		pool: {

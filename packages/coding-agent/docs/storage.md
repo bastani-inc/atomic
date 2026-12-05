@@ -4,7 +4,7 @@ sidebarTitle: "Overview"
 description: "Choose where Atomic keeps sessions and Intercom messages, share one PostgreSQL database across machines, move sessions between stores, and handle storage errors."
 ---
 
-Atomic saves every session—messages, tool output, and [worktree snapshots](/worktree-snapshots)—in a **session store**. By default, sessions live in a local SQLite file (`~/.atomic/workflows/journal.sqlite`) and require no setup. Intercom keeps its own local files on each machine until you point machines at a shared database.
+Atomic saves every session—messages, tool output, and small snapshot pointers—in **session storage**. Session storage keeps conversations, [snapshot storage](/worktree-snapshots/cloud-storage) keeps workspace snapshots, and snapshot data never goes into session storage. By default, sessions live in a local SQLite file (`~/.atomic/workflows/journal.sqlite`) and require no setup. Intercom keeps its own local files on each machine until you point machines at a shared database.
 
 <Columns cols={2}>
   <Card title="Local SQLite" href="/storage/sqlite">
@@ -61,7 +61,7 @@ Sharing Intercom across machines enables **multi-node routing**: an agent on one
 
 <Warning>
 - **Never put a local SQLite file on a network drive (NFS/SMB) or synced folder.** File locks do not coordinate safely across hosts and can corrupt the database.
-- **Database read access equals full session read access.** A shared database holds sessions, tool output, worktree snapshots, and Intercom messages in transit. Grant database access only to people and services allowed to read those sessions.
+- **Database read access equals full session read access.** A shared session database holds conversations, tool output, snapshot pointers, and Intercom messages in transit. Grant database access only to people and services allowed to read those sessions. Snapshot file data lives separately in [snapshot storage](/worktree-snapshots/cloud-storage) (`snapshots.storage`).
 </Warning>
 
 ### Joining a machine to a shared database
@@ -356,7 +356,7 @@ Until you remove libSQL references (or legacy `ATOMIC_PROFILE` / `ATOMIC_TEAM_*`
 
 ## Size limits
 
-Long sessions, large pasted logs, inline images, and large worktree snapshots work across every store because Atomic splits large payloads into chunks automatically.
+Long sessions, large pasted logs, and inline images work across every session store because Atomic splits large payloads into chunks automatically. Workspace snapshot payloads live in [snapshot storage](/worktree-snapshots/cloud-storage), never in session storage.
 
 Search indexing limits differ by search surface:
 
@@ -376,24 +376,9 @@ Some Atomic releases perform one-way store layout upgrades that earlier versions
 
 Upgrade all machines sharing a database together.
 
-### Moving snapshot data in an old SQLite file
+### Pre-0.11.0 git-format snapshot data
 
-Earlier Atomic versions stored worktree snapshot chunks in an older table layout. On local SQLite files, Atomic migrates those chunks automatically in the background when enough free disk space is available.
-
-If free disk space is tight (so the WAL file cannot hold a single-pass copy), or if SQLite refuses the automatic `ALTER TABLE RENAME` because of a custom view or trigger referencing the old chunk table, run the offline batched migration:
-
-<Steps>
-  <Step title="Stop all Atomic processes using the SQLite file">
-    Ensure every session and Intercom broker targeting the database has closed cleanly so its `-wal` file is empty. If SQLite reported a view or trigger blocking the rename, drop or update that view/trigger first.
-  </Step>
-  <Step title="Run the batched chunk migration">
-    ```bash
-    atomic storage move-snapshot-chunks <sqlite-file> [--prefix <prefix>]
-    ```
-
-    The file must be a local SQLite database in WAL mode without `auto_vacuum=FULL`. PostgreSQL databases do not need this step.
-  </Step>
-</Steps>
+Atomic 0.11.0 moves worktree snapshots to external object storage (`snapshots.storage`) using blockdiff; snapshot data no longer lives in SQLite or PostgreSQL. Old git-format `worktree_snapshot` entries in existing session stores are lazily replaced in place with lightweight tombstones without affecting conversations, and unreferenced legacy blobs are swept automatically after a 24-hour quiet window and grace period. The retired `atomic storage move-snapshot-chunks` command is no longer needed; manage new snapshot storage with `atomic snapshots storage` and `atomic snapshots collect`.
 
 <Warning>
 After a crash, **never** delete a SQLite `-wal` file by hand—doing so can lose committed data or corrupt the database. Open the database with Atomic or SQLite first so WAL recovery completes cleanly.

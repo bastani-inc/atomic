@@ -1,35 +1,35 @@
 ---
 title: "Configure session storage"
 sidebarTitle: "Configure storage"
-description: "Configure local SQLite, JSONL, in-memory, and PostgreSQL session storage for createAgentSession(), createAgentSessionRuntime(), and SessionManager."
+description: "Configure local SQLite, JSONL, in-memory, and PostgreSQL storage for createAgentSession(), createAgentSessionRuntime(), and SessionManager."
 ---
 
-This guide is for TypeScript SDK developers choosing where sessions are stored, sharing database pools across sessions, or wiring `createAgentSessionRuntime()` and `SessionManager` with explicit stores. By the end of this page, you can configure any of Atomic's four session storage options, follow safe teardown order, and branch on typed storage errors.
+By default, Atomic persists sessions in local SQLite at `~/.atomic/workflows/journal.sqlite` (`session_` table prefix). In SDK applications, you can choose any of the four supported backends per session, share one database connection across multiple sessions, or manage lifecycle explicitly through `createAgentSessionRuntime()` and `SessionManager`.
 
-For CLI commands, PostgreSQL role administration, migrations, and custom drivers, see [Storage](/storage). For [worktree snapshots](/worktree-snapshots) and cross-machine resume, see [Resume on any machine](/guides/resume-on-any-machine).
+For CLI setup, database role administration, migrations, and custom drivers, see [Storage](/storage).
 
-## Choose a session storage option
+## Choose a backend
 
-By default, Atomic persists sessions in local SQLite at `~/.atomic/workflows/journal.sqlite` with the `session_` table prefix. The following table compares the four session storage options available in the SDK:
-
-| Session storage | Package | How to pass it | Best for |
+| Backend | Package | How to pass it | Best for |
 | --- | --- | --- | --- |
-| **Local SQLite** (default) | Built into `@bastani/atomic` | `{ kind: "sqlite", path, prefix? }` or caller-owned `openNodeSqliteDatabase()` | Single-machine apps, full worktree snapshots, history search, zero external services |
-| **JSONL directory** | Built into `@bastani/atomic` | `{ kind: "jsonl", dir }` or `JsonlSessionStore.open(dir, { exactDirectory: true })` | Human-readable append-only `.jsonl` files (no snapshot blobs) |
-| **In-memory** | Built into `@bastani/atomic` | `SessionManager.inMemory()`, `new MemorySessionStore()`, or `{ kind: "memory" }` | Tests, ephemeral runs, or RAM-backed release and rehydrate |
-| **PostgreSQL 16 or newer** | [`@bastani/atomic-storage-postgres`](/libraries/storage-postgres) | `openPostgresDatabase()` with `{ kind: "database", database }` or `{ kind: "adapter", ... }` | Concurrent multi-machine writers, managed HA, connection poolers, cloud IAM |
+| **Local SQLite** (default) | Built into `@bastani/atomic` | `{ kind: "sqlite", path, prefix? }` or caller-owned `openNodeSqliteDatabase()` | Single-machine session storage, history search, shared-history forks, zero external services |
+| **JSONL directory** | Built into `@bastani/atomic` | `{ kind: "jsonl", dir }` or `JsonlSessionStore.open(dir, { exactDirectory: true })` | Human-readable append-only `.jsonl` session files |
+| **In-memory** | Built into `@bastani/atomic` | `SessionManager.inMemory()`, `new MemorySessionStore()`, or `{ kind: "memory" }` | Tests, ephemeral runs, or RAM-backed release/rehydrate |
+| **PostgreSQL 16+** | [`@bastani/atomic-storage-postgres`](/libraries/storage-postgres) | `openPostgresDatabase()` + `{ kind: "database", database }` or `{ kind: "adapter", ... }` | Concurrent multi-machine session storage, managed HA, connection poolers, cloud IAM |
 
-### Choose `@bastani/atomic` or `@bastani/atomic/storage`
+Session storage keeps conversations, [snapshot storage](/worktree-snapshots/cloud-storage) (`snapshots.storage`) keeps workspace snapshots, and snapshot data never goes into session storage.
 
-`@bastani/atomic` re-exports the full `@bastani/atomic/storage` surface, so host apps can import from either entrypoint. Import directly from `@bastani/atomic/storage` in custom storage adapters, scripts, or utilities that only need SQLite handles, path helpers, or storage errors without loading the full agent runtime.
+### `@bastani/atomic` vs. `@bastani/atomic/storage`
 
-## Configure session storage in `createAgentSession()`
+`@bastani/atomic` re-exports the entire `@bastani/atomic/storage` surface, so host applications can import from either entrypoint. Import directly from `@bastani/atomic/storage` in custom storage adapters, scripts, or utilities that only need SQLite handles, path helpers, or storage errors without loading the full agent runtime.
 
-Every recipe in this section closes its session—and any caller-owned store or database handle—inside `try` / `finally`.
+## `createAgentSession()` recipes
+
+Every recipe below closes its session (and any caller-owned store or database handle) inside `try`/`finally`.
 
 ### Local SQLite
 
-Pass `{ kind: "sqlite", path, prefix? }` when you want Atomic to open the file and close it on `session.dispose()`. Open the database yourself with `openNodeSqliteDatabase()` when multiple sessions share one connection:
+Pass `{ kind: "sqlite", path, prefix? }` when you want Atomic to open the file and close it on `session.dispose()`. Open the database yourself with `openNodeSqliteDatabase()` when multiple sessions share one connection.
 
 ```typescript
 import { createAgentSession, SqlSessionStore } from "@bastani/atomic";
@@ -47,7 +47,7 @@ import { openNodeSqliteDatabase } from "@bastani/atomic/storage";
   }
 }
 
-// Option 2: Caller-owned SqliteDatabase shared across sessions
+// Option 2: Caller-owned SqliteDatabase shared across sessions via { kind: "database" }
 // Atomic closes its internal SqlSessionStore wrapper on dispose() and leaves `database` open.
 {
   const database = await openNodeSqliteDatabase("./shared.sqlite", {
@@ -91,7 +91,7 @@ import { openNodeSqliteDatabase } from "@bastani/atomic/storage";
 
 ### JSONL directory
 
-Selection objects (`{ kind: "jsonl", dir }`) open `JsonlSessionStore.open(dir, { exactDirectory: true })`, writing flat `<timestamp>_<hash>.jsonl` files directly inside `dir` (matching `--session-dir`). Calling `JsonlSessionStore.open(dir)` directly defaults `exactDirectory` to `false`, which creates per-working-directory subdirectories (`--<encoded-cwd>--/*.jsonl`). Pass `{ exactDirectory: true }` when you want both paths to read the same layout:
+Selection objects (`{ kind: "jsonl", dir }`) open `JsonlSessionStore.open(dir, { exactDirectory: true })`, writing flat `<timestamp>_<hash>.jsonl` files directly inside `dir` (matching `--session-dir`). Calling `JsonlSessionStore.open(dir)` directly defaults `exactDirectory` to `false`, creating per-working-directory subdirectories (`--<encoded-cwd>--/*.jsonl`). Pass `{ exactDirectory: true }` when you want both paths to read the same layout.
 
 ```typescript
 import { createAgentSession, JsonlSessionStore } from "@bastani/atomic";
@@ -111,9 +111,7 @@ import { createAgentSession, JsonlSessionStore } from "@bastani/atomic";
 // Option 2: Caller-owned JsonlSessionStore
 // Omit `exactDirectory` (or pass `false`) for per-cwd subdirectories under `./shared-jsonl`.
 {
-  const store = await JsonlSessionStore.open("./shared-jsonl", {
-    exactDirectory: true,
-  });
+  const store = await JsonlSessionStore.open("./shared-jsonl", { exactDirectory: true });
   try {
     const { session } = await createAgentSession({ sessionStore: store });
     try {
@@ -131,13 +129,11 @@ import { createAgentSession, JsonlSessionStore } from "@bastani/atomic";
 
 Atomic offers three in-memory configurations with different release and rehydrate behavior:
 
-- **`SessionManager.inMemory()`:** Creates an ephemeral private session with no external store handle. It can't be released and rehydrated (`not-reopenable`), and combining it with `releaseWhenIdle` rejects immediately in `createAgentSession()`.
-- **Caller-owned `new MemorySessionStore()`:** Keeps session history in process RAM across `session.release()` and `runtime.rehydrate()` without writing to disk. You own the store and close it with `await store.close()`.
-- **Disk-spilling memory store through `resolveSessionStore(cwd, { agentDir, sessionStore: { kind: "memory" } })`:** Writes released session history to private owner-only files (`0700`/`0600`) under `<agentDir>/released-history/` to free RAM while idle, cleaning up files on close and process exit (throws `SessionSpillError` if a spill file is missing or corrupt).
+1. **`SessionManager.inMemory()`:** Ephemeral private session with no external store handle. Cannot be released and rehydrated (`not-reopenable`); combining it with `releaseWhenIdle` rejects immediately in `createAgentSession()`.
+2. **Caller-owned `new MemorySessionStore()`:** Keeps session history in process RAM across `session.release()` and `runtime.rehydrate()` without writing anything to disk. You own the store and close it with `await store.close()`.
+3. **Disk-spilling memory store via `resolveSessionStore(cwd, { agentDir, sessionStore: { kind: "memory" } })`:** Writes released session history to private owner-only files (`0700`/`0600`) under `<agentDir>/released-history/` to free RAM while idle, cleaning up files on close and process exit (throws `SessionSpillError` if a spill file is missing or corrupt).
 
-Passing `{ kind: "memory" }` or `storage: { memory: true }` directly to `createAgentSession()` creates a session-owned memory store that closes and discards data on `dispose()`, so it can't be rehydrated after release.
-
-The following snippet shows all three in-memory patterns:
+Passing `{ kind: "memory" }` or `storage: { memory: true }` directly to `createAgentSession()` creates a session-owned memory store that is closed and discarded on `dispose()`, so it cannot be rehydrated after release.
 
 ```typescript
 import {
@@ -160,7 +156,7 @@ import {
   }
 }
 
-// 2. Caller-owned MemorySessionStore (stays in RAM across release() and rehydrate())
+// 2. Caller-owned MemorySessionStore (stays in RAM across release() / rehydrate())
 {
   const store = new MemorySessionStore();
   try {
@@ -194,36 +190,33 @@ import {
 }
 ```
 
-### PostgreSQL 16 or newer
+### PostgreSQL 16+
 
-To use PostgreSQL session storage, install the optional adapter alongside `@bastani/atomic`:
+Install the optional adapter alongside `@bastani/atomic`:
 
 ```bash
 npm install @bastani/atomic-storage-postgres @bastani/atomic
 ```
 
-Before connecting from an SDK host, verify these prerequisites:
+Before connecting from an SDK host:
 
-- **PostgreSQL version:** PostgreSQL 16 or newer.
-- **Table prefix rules:** On PostgreSQL, `prefix` must be lowercase and at most 24 characters (`POSTGRES_MAX_STORAGE_PREFIX_LENGTH`). Uppercase or longer prefixes fail with `StoragePrefixError`.
+- **PostgreSQL version:** Atomic needs **PostgreSQL 16 or newer**.
+- **Table prefix rules:** On PostgreSQL, `prefix` must be **lowercase** and at most **24 characters** (`POSTGRES_MAX_STORAGE_PREFIX_LENGTH`). Uppercase or oversized prefixes fail with `StoragePrefixError`.
 - **Owner-role migrations:** Run `atomic storage migrate` once as the database owner role before connecting with a least-privilege runtime role. See [Set up the database](/storage/postgres#set-up-the-database).
 
-If you are migrating older libSQL or Turso sessions (removed in Atomic 0.10.11 along with `@bastani/atomic-storage-libsql`, `teamProfileSelection()`, and `LIBSQL_ADAPTER_PACKAGE`), see [Moving off libSQL](/storage#moving-off-libsql).
+**Option A — Caller-owned `openPostgresDatabase()` (recommended for SDK hosts sharing one pool):**
 
-#### Option A: Caller-owned `openPostgresDatabase()` (recommended)
-
-Use `openPostgresDatabase()` when your SDK host shares one connection pool across sessions. Pass a username-only URL (embedded passwords reject with `credential-in-url`). Supply `password` as a string or an async callback called per new connection for secret rotation, or use cloud IAM with `auth: "azure-entra" | "aws-iam" | "gcp-iam"` while omitting `password` (passing both fails with `conflicting-token`):
+Pass a username-only URL (embedded passwords are rejected with `credential-in-url`). Supply `password` as a string or an async callback invoked per new connection for secret rotation, or use cloud IAM with `auth: "azure-entra" | "aws-iam" | "gcp-iam"` (omitting `password` — passing both fails with `conflicting-token`).
 
 ```typescript
 import { readFile } from "node:fs/promises";
 import { createAgentSession } from "@bastani/atomic";
 import { openPostgresDatabase } from "@bastani/atomic-storage-postgres";
 
-// Password auth with a rotated secret file
+// Password auth with rotated secret file
 const database = await openPostgresDatabase({
   url: "postgresql://atomic_runtime@db.example.com:5432/atomic",
-  password: async () =>
-    (await readFile("/run/secrets/postgres-password", "utf8")).trim(),
+  password: async () => (await readFile("/run/secrets/postgres-password", "utf8")).trim(),
 });
 try {
   const { session } = await createAgentSession({
@@ -259,16 +252,12 @@ try {
 
 See [`@bastani/atomic-storage-postgres`](/libraries/storage-postgres) for `maxConnections`, `statementTimeoutMs`, `idleTimeoutMs`, `listenUrl`, `schema`, `proxy`, `socket`, `sdkSearchPaths`, TLS, and cloud IAM role setup.
 
-#### Option B: Adapter selection `{ kind: "adapter", ... }`
+**Option B — Adapter selection `{ kind: "adapter", module: POSTGRES_ADAPTER_PACKAGE, ... }`:**
 
-Use `{ kind: "adapter", module: POSTGRES_ADAPTER_PACKAGE, ... }` when you want Atomic to open and close the adapter per session, or when reusing the same selection shape as `settings.json`. Pass credentials through `secrets` using `{ env }`, `{ file }`, or SDK-only `inMemorySecret(value)` (whose value serializes as `[redacted]` and is never passed to child processes):
+Use `{ kind: "adapter" }` when you want Atomic to open and close the adapter per session, or to reuse the same selection shape as `settings.json`. Pass credentials through `secrets` (`{ env }`, `{ file }`, or SDK-only `inMemorySecret(value)` whose value serializes as `[redacted]` and is never passed to child processes).
 
 ```typescript
-import {
-  createAgentSession,
-  inMemorySecret,
-  POSTGRES_ADAPTER_PACKAGE,
-} from "@bastani/atomic";
+import { createAgentSession, inMemorySecret, POSTGRES_ADAPTER_PACKAGE } from "@bastani/atomic";
 
 const { session } = await createAgentSession({
   sessionStore: {
@@ -276,7 +265,7 @@ const { session } = await createAgentSession({
     module: POSTGRES_ADAPTER_PACKAGE,
     options: { url: "postgresql://atomic_runtime@db.example.com:5432/atomic" },
     secrets: {
-      // Choose one source: { env: "PGPASSWORD" }, { file: "postgres-password" }, or inMemorySecret(...)
+      // Choose one secret source: { env: "PGPASSWORD" }, { file: "postgres-password" }, or inMemorySecret(...)
       password: { env: "PGPASSWORD" },
     },
     prefix: "app_",
@@ -306,16 +295,20 @@ try {
 ```
 
 <Warning>
-`{ kind: "adapter" }` doesn't search your app's local `node_modules`. Atomic resolves adapter package names from user-scope packages installed with `atomic install` (`~/.atomic/agent/npm`), directories passed in `DefaultResourceLoader({ additionalExtensionPaths: [packageRoot] })`, or paths relative to `agentDir`. If your app installed `@bastani/atomic-storage-postgres` only with `npm install`, use **Option A** (`openPostgresDatabase()`), install it in user scope (`atomic install npm:@bastani/atomic-storage-postgres`), pass its directory through `additionalExtensionPaths`, or pass a resolved file path (`fileURLToPath(import.meta.resolve(POSTGRES_ADAPTER_PACKAGE))`).
+**`{ kind: "adapter" }` does not search your application's local `node_modules`.** Atomic resolves adapter package names from user-scope packages installed with `atomic install` (`~/.atomic/agent/npm`), directories passed in `DefaultResourceLoader({ additionalExtensionPaths: [packageRoot] })`, or paths relative to `agentDir`. If your app installed `@bastani/atomic-storage-postgres` only with `npm install`, use **Option A** (`openPostgresDatabase()`), install it in user scope (`atomic install npm:@bastani/atomic-storage-postgres`), pass its directory via `additionalExtensionPaths`, or pass a resolved file path (`fileURLToPath(import.meta.resolve(POSTGRES_ADAPTER_PACKAGE))`).
 </Warning>
 
-## Wire `createAgentSessionRuntime()` and `SessionManager`
+<Note>
+Atomic 0.10.11 removed libSQL and Turso support, including `@bastani/atomic-storage-libsql`, `teamProfileSelection()`, and `LIBSQL_ADAPTER_PACKAGE`. To move sessions off libSQL, see [Moving off libSQL](/storage#moving-off-libsql).
+</Note>
 
-Neither `createAgentSessionRuntime()` nor `createAgentSessionFromServices()` accepts `sessionStore` or `storage` directly. Both accept a pre-opened `sessionManager: SessionManager`, and every later `newSession()`, `switchSession()`, `fork()`, and `rehydrate()` call inherits the store from `sessionManager.getSessionStore()`.
+## `createAgentSessionRuntime()` and `SessionManager` with explicit stores
 
-Pass `interactive: true` to `createAgentSessionRuntime()` only when attaching an interactive UI. When omitted (`false`), resuming a worktree snapshot starts the first turn while the blueprint build runs in the background unless `resume.waitForBlueprint` is set. Call `runtime.takeResumeNotices()` after `switchSession()` or `rehydrate()` to retrieve resume warnings once.
+Neither `createAgentSessionRuntime()` nor `createAgentSessionFromServices()` takes `sessionStore` or `storage` directly. Both take a pre-opened `sessionManager: SessionManager`, and every later `newSession()`, `switchSession()`, `fork()`, and `rehydrate()` call inherits the store from `sessionManager.getSessionStore()`.
 
-Use the following explicit-store `SessionManager` methods to create, open, resume, and list sessions against any `SessionStore` (`SqlSessionStore`, `JsonlSessionStore`, `MemorySessionStore`, or a store from `resolveSessionStore()`):
+Pass `interactive: true` to `createAgentSessionRuntime()` only when attaching an interactive UI; when omitted (`false`), resuming a worktree snapshot starts the first turn while the blueprint build runs in the background unless `resume.waitForBlueprint` is set. Call `runtime.takeResumeNotices()` after `switchSession()` or `rehydrate()` to retrieve resume warnings once.
+
+Use these explicit-store `SessionManager` methods to open, resume, and inspect sessions against any `SessionStore` (`SqlSessionStore`, `JsonlSessionStore`, `MemorySessionStore`, or a store from `resolveSessionStore()`):
 
 ```typescript
 // Create a new session in `store`
@@ -331,14 +324,14 @@ const recent = await SessionManager.continueRecent(store, cwd);
 const projectSessions = await SessionManager.list(cwd, store);
 
 // List sessions across all working directories in `store`
-// Pass `store` (or omit the argument for the active resolved store).
+// Note: pass `store` (or omit the argument for the active resolved store).
 // Passing a string path like `process.cwd()` scans that path as a JSONL directory instead.
 const allSessions = await SessionManager.listAll(store);
 ```
 
 ### Complete runtime recipe with `services` reuse, `release()`, and `rehydrate()`
 
-In a host that sleeps sessions and wakes them on fresh machines—or reuses services across `rehydrate()` calls—reuse the `services` argument passed to your `CreateAgentSessionRuntimeFactory` so rehydrated sessions share the existing `ResourceLoader`, `ModelRuntime`, and `SettingsManager` when `cwd` matches. Tear down resources in strict reverse order: `runtime.dispose()`, then `store.close()`, then `database.close()`:
+Reuse the `services` argument passed to your `CreateAgentSessionRuntimeFactory` so `runtime.rehydrate()` shares the existing `ResourceLoader`, `ModelRuntime`, and `SettingsManager` when the rehydrated session matches `cwd`. Tear down resources in strict reverse order: `runtime.dispose()` → `store.close()` → `database.close()`.
 
 ```typescript
 import {
@@ -372,10 +365,7 @@ try {
     }) => {
       const services =
         incomingServices ??
-        (await createAgentSessionServices({
-          cwd: targetCwd,
-          agentDir: targetAgentDir,
-        }));
+        (await createAgentSessionServices({ cwd: targetCwd, agentDir: targetAgentDir }));
       return {
         ...(await createAgentSessionFromServices({
           services,
@@ -398,9 +388,7 @@ try {
       // Free memory while idle, then restore on demand
       const released = await runtime.session.release();
       const live = await runtime.rehydrate(released.sessionId);
-      await live.prompt(
-        "Here is the latest CI log; continue from where you stopped.",
-      );
+      await live.prompt("Here is the latest CI log; continue from where you stopped.");
       await live.release();
     } finally {
       await runtime.dispose();
@@ -415,36 +403,30 @@ try {
 
 ### Store ownership and teardown rules
 
-Follow these ownership rules to prevent handle leaks and write-after-close errors:
+- **Strict close order:** Always close in order `await runtime.dispose()` (or `await session.dispose()`) → `await store.close()` → `await database.close()`.
+- **`SqlSessionStore.close()` semantics:** Closing a `SqlSessionStore` leaves the underlying caller-owned `SqliteDatabase` open so other stores can continue using it, and calling `store.close()` a second time throws `StoreClosedError`. (Stores opened by `StorageProvider` wrap `close()` idempotently and close provider-owned databases when the last store closes.)
+- **Avoid implicit store ownership with `SessionManager.create(cwd)`:** Calling `SessionManager.create(cwd)` or `SessionManager.continueRecent(cwd)` without a `SessionStore` resolves and opens an internal store on your behalf, and neither `createAgentSession()` nor `createAgentSessionRuntime()` closes that internally opened store on `dispose()`. In long-lived SDK hosts, always open the `SessionStore` explicitly (or pass `sessionStore`/`storage` directly to `createAgentSession()`) so no store handles or worker threads leak.
+- **Await every write:** Await every `SessionManager` mutation (`appendMessage`, `appendCustomEntry`, `appendSessionInfo`, etc.) — there is no `flush()`. See [`SessionManager` API](/session-format#sessionmanager-api).
 
-- **Strict close order:** Always close in order: `await runtime.dispose()` (or `await session.dispose()`), then `await store.close()`, then `await database.close()`.
-- **`SqlSessionStore.close()` semantics:** Closing a `SqlSessionStore` leaves the underlying caller-owned `SqliteDatabase` open so other stores can keep using it. Calling `store.close()` a second time throws `StoreClosedError`. (Stores opened by `StorageProvider` wrap `close()` idempotently and close provider-owned databases when the last store closes.)
-- **Avoid implicit store ownership with `SessionManager.create(cwd)`:** Calling `SessionManager.create(cwd)` or `SessionManager.continueRecent(cwd)` without a `SessionStore` resolves and opens an internal store on your behalf, and neither `createAgentSession()` nor `createAgentSessionRuntime()` closes that store on `dispose()`. In long-lived SDK hosts, always open the `SessionStore` explicitly (or pass `sessionStore` or `storage` directly to `createAgentSession()`).
-- **Await every write:** Await every `SessionManager` mutation (`appendMessage`, `appendCustomEntry`, `appendSessionInfo`, and related methods). There is no `flush()` method. See [`SessionManager` API](/session-format#sessionmanager-api).
-
-## Resolve stores with `resolveSessionStore()` and `StorageProvider`
-
-Use these lower-level helpers when you want to open and share stores independently of `createAgentSession()`.
+## `resolveSessionStore()`, `StorageProvider`, and precedence
 
 ### `resolveSessionStore(cwd, options?)`
 
-`resolveSessionStore(cwd, options?: SessionStorageOptions)` resolves session storage from your options, process environment, settings, or default SQLite and returns an open `SessionStore`. You own the returned store and must call `await store.close()` when finished.
+`resolveSessionStore(cwd, options?: SessionStorageOptions)` resolves storage from your options, process environment, settings, or default SQLite and returns an open `SessionStore`. You own the returned store and must call `await store.close()` when finished.
 
-The following table lists the fields on `SessionStorageOptions`:
-
-| Field | Type | Purpose |
+| `SessionStorageOptions` field | Type | Purpose |
 | --- | --- | --- |
-| `agentDir` | `string` | Overrides the agent directory (default `getAgentDir()`). |
-| `settings` | `Settings` | Uses a pre-loaded settings object instead of reading `settings.json`. |
-| `sessionStore` | `SessionStore \| StorageSelection` | Uses an explicit store instance (returned as-is) or a tagged selection object. |
-| `noSession` | `boolean` | If `true`, opens a disk-spilling in-memory store (`{ kind: "memory" }`). |
-| `sessionDir` | `string` | Opens a flat JSONL store (`exactDirectory: true`) at this directory. |
-| `sessionStorePath` | `string` | Opens a local SQLite database at this file path. |
-| `sessionPrefix` | `string` | Sets an optional table prefix used with `sessionStorePath`. |
+| `agentDir` | `string` | Override the agent directory (default `getAgentDir()`). |
+| `settings` | `Settings` | Pre-loaded settings object (skips reading `settings.json`). |
+| `sessionStore` | `SessionStore \| StorageSelection` | Explicit store instance (returned as-is) or tagged selection object. |
+| `noSession` | `boolean` | Open a disk-spilling in-memory store (`{ kind: "memory" }`). |
+| `sessionDir` | `string` | Open a flat JSONL store (`exactDirectory: true`) at this directory. |
+| `sessionStorePath` | `string` | Open a local SQLite database at this file path. |
+| `sessionPrefix` | `string` | Optional table prefix used with `sessionStorePath`. |
 
 ### `StorageProvider`
 
-Use `new StorageProvider()` from `@bastani/atomic/storage` to share pools programmatically across matching selections without reading `settings.json`:
+Use `new StorageProvider()` from `@bastani/atomic/storage` when you want programmatic pool sharing across selections without reading `settings.json`:
 
 ```typescript
 import { getAgentDir } from "@bastani/atomic";
@@ -456,7 +438,7 @@ const store = await provider.openSessionStore(
   { agentDir: getAgentDir(), domain: "sessions" },
 );
 try {
-  // Pass `store` to SessionManager.create(store, cwd) or createAgentSession({ sessionStore: store })
+  // Use `store` with SessionManager.create(store, cwd) or createAgentSession({ sessionStore: store })
 } finally {
   await store.close(); // Idempotent; closes the shared database when the last store closes
 }
@@ -466,22 +448,22 @@ try {
 - Caller-owned `{ kind: "database", database }` handles are never closed by `StorageProvider`.
 - Opening `{ kind: "memory" }` through `StorageProvider` enables `<agentDir>/released-history/` spilling on `releaseSession()`.
 
-### Selection precedence
+### `sessionStore` vs. `storage` precedence
 
-When `createAgentSession()` selects a session store, the first configured source wins:
+When `createAgentSession()` chooses a session store, the first source set wins:
 
 1. `sessionManager` (caller-owned `SessionManager`).
-2. `sessionStore` (`SessionStore` instance or tagged `StorageSelection`: `{ kind: "sqlite", path, prefix? }`, `{ kind: "jsonl", dir }`, `{ kind: "memory" }`, `{ kind: "database", database, prefix? }`, or `{ kind: "adapter", module, options?, secrets?, prefix? }`).
-3. `storage` (`settings.json` shape: `{ path, prefix? }`, `{ database, prefix? }`, `{ memory: true }`, or `{ adapter, options?, secrets?, prefix? }`. Doesn't accept `{ dir }`; use `sessionStore: { kind: "jsonl", dir }` for JSONL).
+2. `sessionStore` (either a `SessionStore` instance or a tagged `StorageSelection`: `{ kind: "sqlite", path, prefix? }`, `{ kind: "jsonl", dir }`, `{ kind: "memory" }`, `{ kind: "database", database, prefix? }`, or `{ kind: "adapter", module, options?, secrets?, prefix? }`).
+3. `storage` (`settings.json` shape: `{ path, prefix? }`, `{ database, prefix? }`, `{ memory: true }`, or `{ adapter, options?, secrets?, prefix? }`. Does not accept `{ dir }`; use `sessionStore: { kind: "jsonl", dir }` for JSONL).
 4. Process overrides (`ATOMIC_SESSIONS_STORAGE`, `ATOMIC_STORAGE`, `--storage`, `--storage-file`; see [Selecting storage per process](/storage#selecting-storage-per-process)).
 5. Settings (`sessions.storage`, then top-level `storage`).
 6. Default local SQLite (`~/.atomic/workflows/journal.sqlite`).
 
 A configured persistent store never silently falls back to memory when it fails to open.
 
-## Handle storage and session errors
+## Handling `StorageError` and `Session*Error`
 
-Branch on exported guards and error classes instead of parsing error messages. The following wrapper handles configuration, transient, retryable, claim-conflict, and missing-session failures:
+Branch on exported guards and error classes rather than parsing error messages:
 
 ```typescript
 import {
@@ -498,26 +480,19 @@ async function runWithStorageHandling(fn: () => Promise<void>): Promise<void> {
     await fn();
   } catch (error) {
     if (isStorageConfigError(error)) {
-      // Invalid option, flag, env var, prefix, or missing privilege; don't retry.
-      console.error(
-        `Fix ${error.source} field ${error.field}: ${error.reason}`,
-        error.hint ?? "",
-      );
+      // Invalid option, flag, env var, prefix, or missing database privilege — do not retry.
+      console.error(`Fix ${error.source} field ${error.field}: ${error.reason}`, error.hint ?? "");
       throw error;
     }
 
     if (isStorageTransientError(error)) {
       // Temporary server, network, proxy, or lock failure.
       if (error.outcome === "not-applied") {
-        // Nothing was written; safe to retry after backoff.
-        console.warn(
-          `Transient ${error.code} after ${error.attempts} attempts; retrying`,
-        );
+        // Nothing was written — safe to retry after backoff.
+        console.warn(`Transient ${error.code} after ${error.attempts} attempts; retrying`);
       } else {
-        // outcome === "unknown"; the write might have committed, so read state back first.
-        console.warn(
-          `Ambiguous ${error.code} (${error.hop ?? "database"}); inspect state before retry`,
-        );
+        // outcome === "unknown" — the write may have committed; read state back before retrying.
+        console.warn(`Ambiguous ${error.code} (${error.hop ?? "database"}); inspect state before retry`);
       }
       throw error;
     }
@@ -530,14 +505,12 @@ async function runWithStorageHandling(fn: () => Promise<void>): Promise<void> {
 
     if (error instanceof SessionAlreadyOpenError) {
       // Another live process holds this session claim (CLI exits with code 75).
-      console.error(
-        `Session ${error.sessionId} is open in pid ${error.pid} on ${error.host}`,
-      );
+      console.error(`Session ${error.sessionId} is open in pid ${error.pid} on ${error.host}`);
       return;
     }
 
     if (error instanceof SessionConflictError) {
-      // Another writer advanced the session sequence; reopen before writing again.
+      // Another writer advanced the session sequence — reopen before writing again.
       console.warn(
         `Session ${error.sessionId} advanced from seq ${error.expectedSeq} to ${error.actualSeq}; reopen`,
       );
@@ -545,9 +518,7 @@ async function runWithStorageHandling(fn: () => Promise<void>): Promise<void> {
     }
 
     if (error instanceof SessionNotFoundError) {
-      console.error(
-        `Session ${error.sessionId} doesn't exist in this store`,
-      );
+      console.error(`Session ${error.sessionId} does not exist in this store`);
       return;
     }
 
@@ -556,9 +527,9 @@ async function runWithStorageHandling(fn: () => Promise<void>): Promise<void> {
 }
 ```
 
-For the full list of storage error classes and cross-process `serializeStorageError()` and `rehydrateStorageError()`, see [Storage errors](/storage#storage-errors) and [Session and storage errors](/sdk/reference#session-and-storage-errors).
+For the full list of storage error classes and cross-process `serializeStorageError()` / `rehydrateStorageError()`, see [Storage errors](/storage#storage-errors) and [Session and storage errors](/sdk/reference#session-and-storage-errors).
 
-## Test custom storage adapters
+## Testing custom storage adapters
 
 If you implement a custom `SqliteDatabase` driver or storage adapter, import `registerSqliteDatabaseConformance()` from `@bastani/atomic/storage/testing` to run Atomic's conformance test suite (parameter binding, binary blobs, transactions, rollbacks, reopening, and typed error contracts) inside your own test runner:
 
@@ -566,41 +537,24 @@ If you implement a custom `SqliteDatabase` driver or storage adapter, import `re
 import { describe, it } from "vitest";
 import { registerSqliteDatabaseConformance } from "@bastani/atomic/storage/testing";
 
-registerSqliteDatabaseConformance(
-  { describe, it },
-  "MyDatabaseAdapter",
-  async (body) => {
-    const database = await openMyAdapter();
-    try {
-      await body({
-        database,
-        reopen: () => openMyAdapter(),
-        withRollbackFailure: async (cause, fn) => {
-          // Inject a rollback failure using `cause` while running `fn`
-          await fn();
-        },
-      });
-    } finally {
-      await database.close();
-    }
-  },
-);
+registerSqliteDatabaseConformance({ describe, it }, "MyDatabaseAdapter", async (body) => {
+  const database = await openMyAdapter();
+  try {
+    await body({
+      database,
+      reopen: () => openMyAdapter(),
+      withRollbackFailure: async (cause, fn) => {
+        // Inject a rollback failure using `cause` while running `fn`
+        await fn();
+      },
+    });
+  } finally {
+    await database.close();
+  }
+});
 ```
 
-## Troubleshooting
-
-Use the following table to resolve common SDK storage issues:
-
-| Error or symptom | Cause | Fix |
-| --- | --- | --- |
-| `StorageConfigError` with `credential-in-url` | The PostgreSQL `url` includes a password. | Remove the password from the URL and supply it through `password` or `secrets.password`. |
-| `StorageConfigError` with `conflicting-token` | Both `password` and a cloud IAM `auth` mode were passed to `openPostgresDatabase()`. | Omit `password` when setting `auth` to `"azure-entra"`, `"aws-iam"`, or `"gcp-iam"`. |
-| `StoragePrefixError` on PostgreSQL | `prefix` contains uppercase characters or exceeds 24 characters. | Use a lowercase ASCII prefix of 24 characters or fewer. |
-| Adapter module not found with `{ kind: "adapter" }` | `{ kind: "adapter" }` doesn't search your app's local `node_modules`. | Use `openPostgresDatabase()` with `{ kind: "database", database }`, install the adapter with `atomic install`, or pass a resolved file path. |
-| `SessionManager.listAll(process.cwd())` misses SQLite sessions | Passing a string path scans that path as a JSONL directory. | Pass the open `SessionStore` (`SessionManager.listAll(store)`) or omit the argument. |
-| Open SQLite handles or worker threads leak on shutdown | `SessionManager.create(cwd)` opened an internal store that `dispose()` doesn't own. | Open the `SessionStore` explicitly and close `runtime.dispose()`, `store.close()`, and `database.close()` in reverse order. |
-
-## Next steps
+## Related docs
 
 <Columns cols={2}>
   <Card title="Operator storage setup" href="/storage">
