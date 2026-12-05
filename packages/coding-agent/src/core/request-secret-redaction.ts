@@ -74,6 +74,7 @@ const sessionSecrets = new WeakMap<object, SessionSecrets>();
  * {@link REMEMBERED_FINISHED_REQUESTS} finished requests.
  */
 export function rememberRequestSecrets(session: object, secrets: readonly string[]): () => void {
+	if (secrets.length === 0) return () => {};
 	let state = sessionSecrets.get(session);
 	if (state === undefined) {
 		state = { running: new Set(), finished: [] };
