@@ -36,11 +36,13 @@ import {
 	resolveWorktreeStateDir,
 	restoreSnapshotInternal,
 	rollbackSnapshot,
+	SnapshotError,
 	saveSnapshotInternal,
 	snapshotHeadInternal,
 	snapshotStatusInternal,
+	toSnapshotError,
 } from "../core/snapshots/index.js";
-import type { SnapshotStatusReport } from "../core/snapshots/types.js";
+import type { SnapshotSaveEvent, SnapshotSaveReport, SnapshotStatusReport } from "../core/snapshots/types.js";
 import { projectTrust } from "../core/storage/storage-status.js";
 
 const HELP = `Usage:
@@ -53,7 +55,7 @@ const HELP = `Usage:
   ${APP_NAME} snapshots base seed <file|baseId> [--storage <url>] [--base-storage <url>] [--json]
   ${APP_NAME} snapshots base verify [--all] [--json]
   ${APP_NAME} snapshots init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--storage <url>] [--base-storage <url>] [--json]
-  ${APP_NAME} snapshots save [--worktree <dir>] [--chain <chain-id>] [--new-chain] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--engine <mode>] [--json]
+  ${APP_NAME} snapshots save [--worktree <dir>] [--chain <chain-id>] [--new-chain] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--engine <mode>] [--scan-secrets-file <path>] [--json | --json-events]
   ${APP_NAME} snapshots restore [--chain <chain-id>] [--generation <n>] [--force] [--expect <json|str>] [--mount-helper <path>] [--from-chain <chain-id> --new-chain] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
   ${APP_NAME} snapshots head [--worktree <dir>] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
   ${APP_NAME} snapshots list [--worktree <dir>] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
@@ -96,6 +98,14 @@ Options:
   --base-credential-file <path>  Credential file for --base-storage.
   --from-storage <url>  (fork) Read the source chain from other storage.
   --from-credential-file <path>  (fork) Credential file for --from-storage; it needs --from-storage.
+  --scan-secrets-file <path>  (save) A file listing values that must never be uploaded: JSON {"values": ["..."]},
+                        mode 0600, owned by you. Before uploading, save reads every changed part of the image and
+                        refuses with secret-in-diff if a listed value appears; it never prints a value.
+  --json-events         (save) Print JSON lines: one {"type":"event","event":"checkpoint-captured",...} as soon as the
+                        copy being saved exists, then one {"type":"result",...} with the report.
+
+SIGTERM or SIGINT stops a running command cleanly: it releases any checkpoint it holds, reports code "aborted", and
+exits 143 (SIGTERM) or 130 (SIGINT). A second signal stops it at once.
 `;
 
 export interface SnapshotsCommandContext {
@@ -104,6 +114,31 @@ export interface SnapshotsCommandContext {
 	readonly env?: NodeJS.ProcessEnv;
 	readonly stdout?: (line: string) => void;
 	readonly stderr?: (line: string) => void;
+	/** Where SIGTERM and SIGINT arrive (default: this process). Either one stops the running command cleanly. */
+	readonly signals?: SnapshotsCommandSignals;
+}
+
+/** The part of `process` the command listens on for SIGTERM and SIGINT. */
+export interface SnapshotsCommandSignals {
+	on(event: StopSignal, listener: (signal: StopSignal) => void): unknown;
+	off(event: StopSignal, listener: (signal: StopSignal) => void): unknown;
+}
+
+type StopSignal = "SIGTERM" | "SIGINT";
+
+/** The exit code a shell reports for a command stopped by this signal. */
+const STOP_EXIT_CODE: Readonly<Record<StopSignal, number>> = { SIGINT: 130, SIGTERM: 143 };
+
+type SubcommandContext = SnapshotsCommandContext & { readonly signal: AbortSignal };
+
+function stoppedError(signal: StopSignal): SnapshotError {
+	return new SnapshotError({
+		code: "aborted",
+		message:
+			`Stopped by ${signal} before it finished. Any checkpoint it held was released and nothing was reported as done; ` +
+			`if it got as far as updating the chain head, \`${APP_NAME} snapshots head\` shows it.`,
+		retryable: true,
+	});
 }
 
 /** A mistake in how a subcommand was called: reported in one line with a pointer to `--help`, exit code 2. */
@@ -127,10 +162,13 @@ function parseGenerationValue(args: readonly string[], index: number, flag: stri
 	return Number(raw);
 }
 
-function errorPayload(error: unknown): { readonly code: string; readonly message: string } {
+function errorPayload(error: unknown): Record<string, unknown> & { readonly code: string; readonly message: string } {
+	if (isSnapshotError(error)) {
+		const { name: _name, ...fields } = error.toJSON();
+		return fields;
+	}
 	return {
-		code:
-			isSnapshotError(error) || isSnapshotConfigError(error) || isSnapshotStoreError(error) ? error.code : "error",
+		code: isSnapshotConfigError(error) || isSnapshotStoreError(error) ? error.code : "error",
 		message: error instanceof Error ? error.message : String(error),
 	};
 }
@@ -216,6 +254,23 @@ function parseExpectArg(raw: string): unknown {
 export async function runSnapshotsCommand(args: readonly string[], context: SnapshotsCommandContext): Promise<number> {
 	const out = context.stdout ?? ((line: string) => console.log(line));
 	const errOut = context.stderr ?? ((line: string) => console.error(line));
+	const signals: SnapshotsCommandSignals = context.signals ?? process;
+	const stop = new AbortController();
+	let stoppedBy: StopSignal | undefined;
+	const onStopSignal = (signal: StopSignal): void => {
+		if (stoppedBy !== undefined) {
+			// A second signal while the first one's cleanup runs: stop at once.
+			if (signals === process) {
+				process.off(signal, onStopSignal);
+				process.kill(process.pid, signal);
+			}
+			return;
+		}
+		stoppedBy = signal;
+		stop.abort(stoppedError(signal));
+	};
+	signals.on("SIGTERM", onStopSignal);
+	signals.on("SIGINT", onStopSignal);
 	try {
 		let commandArgs = args;
 		let cwd = context.cwd;
@@ -224,19 +279,25 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 			cwd = resolve(context.cwd, parseFlagValue(args, worktreeAt, "--worktree"));
 			commandArgs = [...args.slice(0, worktreeAt), ...args.slice(worktreeAt + 2)];
 		}
-		return await runSnapshotsSubcommand(commandArgs, { ...context, cwd });
+		const code = await runSnapshotsSubcommand(commandArgs, { ...context, cwd, signal: stop.signal });
+		return stoppedBy !== undefined ? STOP_EXIT_CODE[stoppedBy] : code;
 	} catch (error) {
 		if (error instanceof SnapshotsUsageError) {
 			errOut(`Error: ${error.message}. Run "${APP_NAME} snapshots --help" for usage.`);
 			return 2;
 		}
-		if (args.includes("--json")) out(JSON.stringify({ error: errorPayload(error) }, null, 2));
-		else errOut(`Error: ${errorPayload(error).message}`);
-		return 1;
+		const failure = stoppedBy !== undefined ? stoppedError(stoppedBy) : error;
+		if (args.includes("--json-events")) out(JSON.stringify({ type: "result", error: errorPayload(failure) }));
+		else if (args.includes("--json")) out(JSON.stringify({ error: errorPayload(failure) }, null, 2));
+		else errOut(`Error: ${errorPayload(failure).message}`);
+		return stoppedBy !== undefined ? STOP_EXIT_CODE[stoppedBy] : 1;
+	} finally {
+		signals.off("SIGTERM", onStopSignal);
+		signals.off("SIGINT", onStopSignal);
 	}
 }
 
-async function runSnapshotsSubcommand(args: readonly string[], context: SnapshotsCommandContext): Promise<number> {
+async function runSnapshotsSubcommand(args: readonly string[], context: SubcommandContext): Promise<number> {
 	const out = context.stdout ?? ((line: string) => console.log(line));
 	const errOut = context.stderr ?? ((line: string) => console.error(line));
 	const subcommand = args[0];
@@ -890,6 +951,8 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 
 	if (subcommand === "save") {
 		let asJson = false;
+		let jsonEvents = false;
+		let scanSecretsFile: string | undefined;
 		let newChain = false;
 		let chainOverride: string | undefined;
 		let baseId: string | undefined;
@@ -904,7 +967,11 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
 			if (arg === "--json") asJson = true;
-			else if (arg === "--new-chain") newChain = true;
+			else if (arg === "--json-events") jsonEvents = true;
+			else if (arg === "--scan-secrets-file") {
+				scanSecretsFile = resolve(context.cwd, parseFlagValue(args, i, arg));
+				i += 1;
+			} else if (arg === "--new-chain") newChain = true;
 			else if (arg === "--chain" || arg === "--snapshots-chain") {
 				chainOverride = parseFlagValue(args, i, arg);
 				i += 1;
@@ -943,7 +1010,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			}
 		}
 
-		const report = await saveSnapshotInternal({
+		const saved = await saveSnapshotInternal({
 			cwd: context.cwd,
 			newChain,
 			baseId,
@@ -952,6 +1019,21 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			reason: "manual",
 			agentDir: context.agentDir,
 			env: context.env,
+			signal: context.signal,
+			...(scanSecretsFile !== undefined ? { scanSecretsFile } : {}),
+			...(jsonEvents
+				? {
+						onEvent: (event: SnapshotSaveEvent) =>
+							out(
+								JSON.stringify({
+									type: "event",
+									event: event.type,
+									generation: event.generation,
+									...(event.attestation !== undefined ? { attestation: event.attestation } : {}),
+								}),
+							),
+					}
+				: {}),
 			cli: {
 				...(chainOverride !== undefined ? { chain: chainOverride } : {}),
 				...(storageOverride !== undefined ? { storage: storageOverride } : {}),
@@ -962,6 +1044,15 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				...(engineOverride !== undefined ? { engine: engineOverride } : {}),
 			},
 		});
+		// A stopped save never reports success: a head update that already committed stays, and `head` shows it.
+		const report: SnapshotSaveReport =
+			context.signal.aborted && !(saved.saved === false && saved.error.code === "aborted")
+				? { saved: false, omitted: [], error: toSnapshotError(context.signal.reason), ms: saved.ms }
+				: saved;
+		if (jsonEvents) {
+			out(JSON.stringify({ type: "result", ...(JSON.parse(JSON.stringify(report)) as object) }));
+			return report.saved ? 0 : 1;
+		}
 		if (asJson) {
 			out(JSON.stringify(report, null, 2));
 			return report.saved ? 0 : 1;

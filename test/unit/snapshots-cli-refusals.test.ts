@@ -115,7 +115,9 @@ describe("atomic snapshots restore and rollback refusals", () => {
 				const json = await run([...command, "--json"]);
 				assert.equal(json.code, 1);
 				assert.equal(json.stderr, "");
-				assert.deepEqual(JSON.parse(json.stdout), { error: { code: refusal.code, message: refusal.message } });
+				assert.deepEqual(JSON.parse(json.stdout), {
+					error: { code: refusal.code, message: refusal.message, retryable: false },
+				});
 			});
 		}
 	}
@@ -224,6 +226,30 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			assert.notEqual(result.code, 2, `atomic snapshots ${command}\n${result.stderr}`);
 			assert.doesNotMatch(result.stderr, /Unknown option|requires a value|Unknown snapshots subcommand/, command);
 		}
+	});
+
+	it("a head conflict's JSON error names the head it found and the one it expected", async () => {
+		restore.outcome = new SnapshotError({
+			code: "chain-conflict",
+			conflict: "head-advanced",
+			headGeneration: 4,
+			expectedGeneration: 3,
+			headUpdatedAt: "2026-12-05T22:00:00.000Z",
+			message: "The chain head moved.",
+		});
+		const json = await run(["restore", "--chain", "c1", "--json"]);
+		assert.equal(json.code, 1);
+		assert.deepEqual(JSON.parse(json.stdout), {
+			error: {
+				code: "chain-conflict",
+				message: "The chain head moved.",
+				retryable: false,
+				conflict: "head-advanced",
+				headGeneration: 4,
+				expectedGeneration: 3,
+				headUpdatedAt: "2026-12-05T22:00:00.000Z",
+			},
+		});
 	});
 
 	it("an unexpected error is still one line without a stack trace", async () => {

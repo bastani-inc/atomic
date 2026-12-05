@@ -55,6 +55,8 @@ export type SnapshotErrorCode =
 	| "path-collision"
 	| "no-quick-copy"
 	| "target-not-empty"
+	| "secret-in-diff"
+	| "aborted"
 	| "io";
 
 export type SnapshotChainConflictDetail = "head-missing" | "head-advanced";
@@ -175,6 +177,14 @@ export function toSnapshotError(error: unknown): SnapshotError {
 			message: error.message,
 			retryable: error.retryable,
 			...(mappedCode === "chain-conflict" ? { conflict: "head-advanced" as const } : {}),
+			cause: error,
+		});
+	}
+	if (error instanceof Error && error.name === "AbortError") {
+		return new SnapshotError({
+			code: "aborted",
+			message: "The snapshot operation was stopped before it finished.",
+			retryable: true,
 			cause: error,
 		});
 	}
@@ -612,6 +622,24 @@ export interface SaveSnapshotOptions {
 	readonly agentDir?: string;
 	readonly env?: NodeJS.ProcessEnv;
 	readonly signal?: AbortSignal;
+	/**
+	 * A file listing values that must never be uploaded: JSON `{"values": ["..."]}`, mode 0600, owned by the caller.
+	 * Before any upload, the save reads every changed range of the image (widened so a value crossing a range edge is
+	 * found) and refuses with `secret-in-diff` when a value appears. A file that can't be read or checked refuses with
+	 * `invalid-setting`. No value is ever printed.
+	 */
+	readonly scanSecretsFile?: string;
+	/** Called once the point-in-time copy the save reads from exists, before the diff and before any upload. */
+	readonly onEvent?: (event: SnapshotSaveEvent) => void;
+}
+
+/** Progress a save reports to its caller while it runs. */
+export interface SnapshotSaveEvent {
+	readonly type: "checkpoint-captured";
+	/** The generation this save will publish. */
+	readonly generation: number;
+	/** The host attestation the mount helper returned with the checkpoint, when it returned one. */
+	readonly attestation?: unknown;
 }
 
 export interface RestoreSnapshotOptions {
@@ -637,6 +665,19 @@ export interface RestoreSnapshotOptions {
 	readonly env?: NodeJS.ProcessEnv;
 	readonly onProgress?: (progress: SnapshotRestoreProgress) => void;
 	readonly signal?: AbortSignal;
+	/**
+	 * The store head generation the caller expects (0 for no head). Any other head refuses with `chain-conflict`
+	 * (`head-advanced`, `headGeneration` = the observed head) before anything is mounted or written.
+	 */
+	readonly headMustBe?: number;
+	/**
+	 * With `headMustBe`, allows restoring an older generation while a newer head is unacknowledged: its content is
+	 * published as the next generation (`rolledBackFromGeneration` names it) and the report carries
+	 * `skippedUnacknowledged`. Without this, restoring an older generation under `headMustBe` refuses.
+	 */
+	readonly skipUnacknowledged?: boolean;
+	/** The generation the mount helper's signed record names; a restore of any other generation refuses. */
+	readonly expectGeneration?: number;
 }
 
 export interface ListSnapshotGenerationsOptions {
@@ -668,6 +709,10 @@ export interface RollbackSnapshotOptions {
 	readonly env?: NodeJS.ProcessEnv;
 	readonly onProgress?: (progress: SnapshotRestoreProgress) => void;
 	readonly signal?: AbortSignal;
+	/** As for restore: the store head generation the caller expects; any other head refuses before anything changes. */
+	readonly headMustBe?: number;
+	/** As for restore: the generation the mount helper's signed record names. */
+	readonly expectGeneration?: number;
 }
 
 export interface ForkSnapshotOptions {
@@ -774,6 +819,12 @@ export interface InitSnapshotWorktreeOptions {
 	readonly env?: NodeJS.ProcessEnv;
 	readonly onProgress?: (progress: SnapshotRestoreProgress) => void;
 	readonly signal?: AbortSignal;
+	/** Opaque host expectation passed to `mount` / the helper's `attach` (with a mount helper: the signed JSON record). */
+	readonly expect?: unknown;
+	/** 0 requires that the chain has no head in storage yet; a live head refuses before the image is created. */
+	readonly headMustBe?: number;
+	/** The generation the mount helper's signed record names; init attaches generation 0, so only 0 is accepted. */
+	readonly expectGeneration?: number;
 }
 
 export interface AgentSessionSnapshotsHandle {

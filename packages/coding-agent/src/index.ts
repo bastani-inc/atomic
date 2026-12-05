@@ -127,6 +127,7 @@ export {
 	type SnapshotRestorePhase,
 	type SnapshotRestoreProgress,
 	type SnapshotRestoreReport,
+	type SnapshotSaveEvent,
 	type SnapshotSaveReason,
 	type SnapshotSaveReport,
 	type SnapshotSdkOptions,

@@ -48,7 +48,12 @@ import {
 	ensureLocalBaseImage,
 	loadBaseRefFromStore,
 } from "./base-image.js";
-import { materializeSingleChunkFromBdiff, runBounded, splitBdiffIntoAlignedChunks } from "./bdiff-chunks.js";
+import {
+	materializeSingleChunkFromBdiff,
+	readBdiffHeader,
+	runBounded,
+	splitBdiffIntoAlignedChunks,
+} from "./bdiff-chunks.js";
 import { sha256FdStreaming, sha256FileStreaming } from "./compression.js";
 import {
 	cloneImageReflinkOrCopy,
@@ -80,6 +85,7 @@ import {
 	writePendingSaveMarker,
 } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
+import { assertNoSecretsInChangedRanges, readSecretScanValues, type SecretScanSource } from "./secret-scan.js";
 import { type TurnEndSupport, turnEndSupportForWorktree } from "./turn-end.js";
 import {
 	assertValidBaseId,
@@ -1359,6 +1365,43 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		};
 	}
 
+	let secretValues: readonly Buffer[] = [];
+	if (options.scanSecretsFile !== undefined) {
+		try {
+			secretValues = await readSecretScanValues(options.scanSecretsFile);
+		} catch (error) {
+			return {
+				saved: false,
+				omitted: [],
+				error: toSnapshotError(error),
+				ms: Math.round(performance.now() - started),
+			};
+		}
+	}
+	/** Refuses before any upload when a listed value overlaps a range the save would upload. */
+	const scanChangedRanges = async (source: SecretScanSource, bdiffPath: string): Promise<void> => {
+		if (secretValues.length === 0) return;
+		const header = await readBdiffHeader(bdiffPath);
+		await assertNoSecretsInChangedRanges({
+			source,
+			ranges: header.ranges,
+			size: header.targetSize,
+			values: secretValues,
+			signal: options.signal,
+		});
+	};
+	const reportCheckpoint = (generation: number, attestation: unknown): void => {
+		try {
+			options.onEvent?.({
+				type: "checkpoint-captured",
+				generation,
+				...(attestation !== undefined ? { attestation } : {}),
+			});
+		} catch {
+			// A listener's failure never changes what the save does.
+		}
+	};
+
 	const format = platformImageFormat();
 	const controller = resolveMountController({
 		mountController: options.mountController ?? options.snapshots?.mountController,
@@ -1553,11 +1596,13 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		let baseRef: BlockdiffImageBaseRef;
 		let localBasePath: string;
 		await mkdir(stateDir, { recursive: true });
-		const tmpRoot = join(dirname(imagePath), ".atomic-save-tmp");
+		// With a mount helper the image folder is the helper's: keep this save's scratch files in the worktree's state folder.
+		const scratchParent = config.mountHelper ? stateDir : dirname(imagePath);
+		const tmpRoot = join(scratchParent, ".atomic-save-tmp");
 		await mkdir(tmpRoot, { recursive: true });
 		// Reclaim any stale temporary directories, image copies and probe files left by dead crashed save processes.
 		await sweepStalePidTempEntries(tmpRoot, "save-");
-		await sweepStaleImageTempFiles([dirname(imagePath), stateDir]);
+		await sweepStaleImageTempFiles(config.mountHelper ? [stateDir] : [dirname(imagePath), stateDir]);
 		tempDir = await mkdtemp(join(tmpRoot, `save-${process.pid}-`));
 
 		if (targetBaseId) {
@@ -1740,6 +1785,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			? (async () => {
 					await fdatasyncFile(imagePath);
 					const pre = await readBackingFileStamp(imagePath);
+					reportCheckpoint(nextGenNumber, undefined);
 					const created = await native.blockdiffCreate({
 						bdiffOutput: rawBdiffPath,
 						targetFile: imagePath,
@@ -1747,6 +1793,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						engine: config.engine,
 						verify: true,
 					});
+					await scanChangedRanges({ path: imagePath }, rawBdiffPath);
 					const post = await readBackingFileStamp(imagePath);
 					if (!sameBackingFileStamp(pre, post)) {
 						throw new SnapshotError({
@@ -1777,6 +1824,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					},
 					{ releaseMount, keepMountedAfterSave, strictCheckpoint: hasExplicitCheckpointHost },
 					async (target) => {
+						reportCheckpoint(nextGenNumber, target.attestation);
 						if (target.fd !== undefined) {
 							const pre = await readFdStatStamp(target.fd);
 							const created = await native.blockdiffCreate({
@@ -1786,6 +1834,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 								engine: config.engine,
 								verify: true,
 							});
+							await scanChangedRanges({ fd: target.fd }, rawBdiffPath);
 							const post = await readFdStatStamp(target.fd);
 							if (!sameBackingFileStamp(pre, post)) {
 								throw new SnapshotError({
@@ -1808,6 +1857,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							engine: config.engine,
 							verify: true,
 						});
+						await scanChangedRanges({ path: targetPath }, rawBdiffPath);
 						const post = await readBackingFileStamp(targetPath);
 						if (!sameBackingFileStamp(pre, post)) {
 							const onlyCtimeChanged =
