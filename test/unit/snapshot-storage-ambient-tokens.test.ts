@@ -17,6 +17,7 @@ import {
 
 interface FakeIdentityHooks {
 	afterReadFile?: () => Promise<void>;
+	beforeStat?: () => Promise<void>;
 	azureGetToken?: () => Promise<{ token: string; expiresOnTimestamp: number } | null>;
 	awsProvider?: () => Promise<{
 		accessKeyId: string;
@@ -41,6 +42,12 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
 	return {
 		...actual,
+		stat: async (...args: Parameters<typeof actual.stat>) => {
+			const hold = (globalThis as { __ambientTokenTestHooks?: FakeIdentityHooks }).__ambientTokenTestHooks
+				?.beforeStat;
+			if (hold !== undefined) await hold();
+			return actual.stat(...args);
+		},
 		readFile: async (...args: Parameters<typeof actual.readFile>) => {
 			const contents = await actual.readFile(...args);
 			const hold = (globalThis as { __ambientTokenTestHooks?: FakeIdentityHooks }).__ambientTokenTestHooks
@@ -788,6 +795,91 @@ describe("host credential refresh", () => {
 				expiresAt: "2099-01-01T00:00:00.000Z",
 			});
 		} finally {
+			hooks.afterReadFile = undefined;
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("concurrent first requests on an unchanged credential file share one read", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "atomic-cred-shared-"));
+		try {
+			const file = join(dir, "credential.json");
+			await writeFile(
+				file,
+				JSON.stringify({ type: "azure-sas", sas: "sv=1&sig=shared", expiresAt: "2099-01-01T00:00:00Z" }),
+			);
+			const manager = new HostCredentialManager({
+				storageType: "azure",
+				storageUrl: "az://myaccount/snapshots/p1",
+				credentialFile: file,
+			});
+			let reads = 0;
+			hooks.afterReadFile = async () => {
+				reads++;
+			};
+
+			const results = await Promise.all(Array.from({ length: 16 }, () => manager.get()));
+
+			assert.ok(
+				results.every((credential) => credential.type === "azure-sas" && credential.sas === "sv=1&sig=shared"),
+			);
+			assert.equal(reads, 1);
+		} finally {
+			hooks.afterReadFile = undefined;
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("a request whose file check sees a replaced file never joins a read of the old file", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "atomic-cred-race-"));
+		try {
+			const file = join(dir, "credential.json");
+			const writeAtomically = async (sas: string) => {
+				await writeFile(
+					`${file}.tmp`,
+					JSON.stringify({ type: "azure-sas", sas, expiresAt: "2099-01-01T00:00:00Z" }),
+				);
+				await rename(`${file}.tmp`, file);
+			};
+			await writeAtomically("sv=1&sig=old");
+			const manager = new HostCredentialManager({
+				storageType: "azure",
+				storageUrl: "az://myaccount/snapshots/p1",
+				credentialFile: file,
+			});
+			const secondCheck = deferred<void>();
+			const oldRead = deferred<void>();
+			const oldReadStarted = deferred<void>();
+			let stats = 0;
+			hooks.beforeStat = () => {
+				stats++;
+				return stats === 2 ? secondCheck.promise : Promise.resolve();
+			};
+			hooks.afterReadFile = () => {
+				oldReadStarted.resolve();
+				return oldRead.promise;
+			};
+
+			const first = manager.get();
+			const second = manager.get();
+			await oldReadStarted.promise;
+			hooks.afterReadFile = undefined;
+			await writeAtomically("sv=1&sig=new");
+			secondCheck.resolve();
+
+			assert.deepEqual(await second, {
+				type: "azure-sas",
+				sas: "sv=1&sig=new",
+				expiresAt: "2099-01-01T00:00:00.000Z",
+			});
+			oldRead.resolve();
+			assert.deepEqual(await first, {
+				type: "azure-sas",
+				sas: "sv=1&sig=old",
+				expiresAt: "2099-01-01T00:00:00.000Z",
+			});
+		} finally {
+			hooks.beforeStat = undefined;
 			hooks.afterReadFile = undefined;
 			await rm(dir, { recursive: true, force: true });
 		}

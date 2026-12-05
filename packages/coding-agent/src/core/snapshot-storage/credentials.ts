@@ -243,8 +243,8 @@ interface CachedCredential {
 interface CredentialRead {
 	readonly promise: Promise<CachedCredential>;
 	readonly forced: boolean;
-	/** Number of credential file checks started before this read began. */
-	readonly fileCheck: number;
+	/** Credential file version its starting caller saw; the read itself starts after that check. */
+	readonly fileVersion?: string;
 	/** Aborts the read once every caller waiting on it has given up. */
 	readonly controller: AbortController;
 	waiters: number;
@@ -264,7 +264,6 @@ export class HostCredentialManager {
 	private readonly now: () => number;
 	private cached?: CachedCredential;
 	private inFlight?: CredentialRead;
-	private fileChecks = 0;
 
 	constructor(options: HostCredentialManagerOptions) {
 		this.storageType = options.storageType;
@@ -322,13 +321,12 @@ export class HostCredentialManager {
 	/** Returns the current valid credential, proactively refreshing when within refreshMarginMs of expiry. */
 	async get(signal?: AbortSignal): Promise<SnapshotCredential> {
 		signal?.throwIfAborted();
-		let fileCheck = 0;
+		let fileCheck: { readonly version: string | undefined } | undefined;
 		const file = this.credentialFile;
 		if (file !== undefined && this.provider === undefined && this.staticCredential === undefined) {
 			// A removed file means the host withdrew access; a replaced file holds a new credential.
-			fileCheck = ++this.fileChecks;
-			const version = await this.credentialFileVersion(file);
-			if (this.cached !== undefined && version !== this.cached.fileVersion) this.cached = undefined;
+			fileCheck = { version: await this.credentialFileVersion(file) };
+			if (this.cached !== undefined && fileCheck.version !== this.cached.fileVersion) this.cached = undefined;
 		}
 		const current = this.cached;
 		if (current !== undefined) {
@@ -370,15 +368,22 @@ export class HostCredentialManager {
 	}
 
 	/**
-	 * Shares one read among concurrent callers. A caller doesn't join a read that started before it
-	 * checked the credential file (`fileCheck`), and a forced refresh doesn't join a normal read, which
-	 * may return the credential storage just rejected. A replaced read still answers its own callers
-	 * but no longer fills the cache.
+	 * Shares one read among concurrent callers. A caller that checked the credential file joins only a
+	 * read started after a check that saw the same file version, so it never gets an older file's
+	 * credential. A forced refresh doesn't join a normal read, which may return the credential storage
+	 * just rejected. A replaced read still answers its own callers but no longer fills the cache.
 	 */
-	private async load(forceRefresh: boolean, signal?: AbortSignal, fileCheck = 0): Promise<CachedCredential> {
+	private async load(
+		forceRefresh: boolean,
+		signal?: AbortSignal,
+		fileCheck?: { readonly version: string | undefined },
+	): Promise<CachedCredential> {
 		signal?.throwIfAborted();
 		let read = this.inFlight;
-		if (read !== undefined && ((forceRefresh && !read.forced) || read.fileCheck < fileCheck)) {
+		if (
+			read !== undefined &&
+			((forceRefresh && !read.forced) || (fileCheck !== undefined && read.fileVersion !== fileCheck.version))
+		) {
 			this.inFlight = undefined;
 			read = undefined;
 		}
@@ -392,7 +397,7 @@ export class HostCredentialManager {
 				.finally(() => {
 					if (this.inFlight === read) this.inFlight = undefined;
 				});
-			read = { promise, forced: forceRefresh, fileCheck: this.fileChecks, controller, waiters: 0 };
+			read = { promise, forced: forceRefresh, fileVersion: fileCheck?.version, controller, waiters: 0 };
 			this.inFlight = read;
 		}
 		return this.waitFor(read, signal);
