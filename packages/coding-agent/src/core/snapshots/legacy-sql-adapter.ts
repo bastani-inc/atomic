@@ -261,33 +261,41 @@ export function createLegacySqlSweepAdapter(
 			const hasSessionLinks = await tableExists(tx, dialect, tSessionLinks);
 			const hasPrevSeq = hasSessionRefs ? await columnExists(tx, dialect, tSessionRefs, "prev_seq") : false;
 
-			for (const seq of seqs) {
-				if (hasEntryChunks) {
-					await tx.run(`DELETE FROM ${tEntryChunks} WHERE session_id = ? AND seq = ?`, sessionId, seq);
-				}
-				if (hasCaptureHeadings) {
-					await tx.run(`DELETE FROM ${tCaptureHeadings} WHERE session_id = ? AND seq = ?`, sessionId, seq);
-				}
-				if (hasSessionRecords) {
-					await tx.run(`DELETE FROM ${tSessionRecords} WHERE session_id = ? AND seq = ?`, sessionId, seq);
-				}
-				if (hasSessionRefs) {
-					await tx.run(`DELETE FROM ${tSessionRefs} WHERE session_id = ? AND seq = ?`, sessionId, seq);
-					if (hasPrevSeq) {
-						await tx.run(
-							`UPDATE ${tSessionRefs} SET prev_seq = NULL WHERE session_id = ? AND prev_seq = ?`,
-							sessionId,
-							seq,
-						);
-					}
-				}
-				if (hasSessionLinks) {
+			// One statement per table for the page's entries of this session: a page holds at most a few hundred.
+			const list = seqs.map(() => "?").join(", ");
+			if (hasEntryChunks) {
+				await tx.run(`DELETE FROM ${tEntryChunks} WHERE session_id = ? AND seq IN (${list})`, sessionId, ...seqs);
+			}
+			if (hasCaptureHeadings) {
+				await tx.run(
+					`DELETE FROM ${tCaptureHeadings} WHERE session_id = ? AND seq IN (${list})`,
+					sessionId,
+					...seqs,
+				);
+			}
+			if (hasSessionRecords) {
+				await tx.run(
+					`DELETE FROM ${tSessionRecords} WHERE session_id = ? AND seq IN (${list})`,
+					sessionId,
+					...seqs,
+				);
+			}
+			if (hasSessionRefs) {
+				await tx.run(`DELETE FROM ${tSessionRefs} WHERE session_id = ? AND seq IN (${list})`, sessionId, ...seqs);
+				if (hasPrevSeq) {
 					await tx.run(
-						`UPDATE ${tSessionLinks} SET anchor_seq = NULL WHERE session_id = ? AND anchor_seq = ?`,
+						`UPDATE ${tSessionRefs} SET prev_seq = NULL WHERE session_id = ? AND prev_seq IN (${list})`,
 						sessionId,
-						seq,
+						...seqs,
 					);
 				}
+			}
+			if (hasSessionLinks) {
+				await tx.run(
+					`UPDATE ${tSessionLinks} SET anchor_seq = NULL WHERE session_id = ? AND anchor_seq IN (${list})`,
+					sessionId,
+					...seqs,
+				);
 			}
 		};
 
