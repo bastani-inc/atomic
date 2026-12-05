@@ -12,16 +12,16 @@ The following table lists every parameter accepted by the `intercom` tool:
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `action` | string | `"list"`, `"groups"`, `"join"`, `"leave"`, `"send"`, `"ask"`, `"reply"`, `"pending"`, `"cancel"`, or `"status"`. |
-| `to` | string | Exact session name, full session ID, or unique 8-hex session UUID prefix. `send` also accepts a session-name glob (`*` only) or `subagents:` target (see [Send to several sessions at once](#sending-to-several-sessions-at-once)). `ask` requires one exact target. |
-| `message` | string | Message text for `send`, `ask`, or `reply`. |
-| `broadcast` | boolean | For `send` to a session-name glob: if true, sends to every matching session; if false or omitted, a glob matching more than one session is refused with the match list. `subagents:` targets broadcast without this flag. |
-| `attachments` | array | Optional `file`, `snippet`, or `context` attachments (`{ type, name, content, language? }`). |
-| `delivery` | string | Case-sensitive mode for `send` and `ask`: `"steer"` (default; arrives after active tool calls without cancelling work), `"followUp"` (arrives after the recipient finishes and stops), or `"interrupt"` (cancels the current model call or cancellable tool call immediately). |
-| `wait` | object | For `ask`: how long to wait for an inline reply before yielding, matching `bash`'s `wait` parameter. Intercom has no `action: "wait"`, and top-level `budgetMs` or `timeout` on `ask` is rejected. Omit for the owner wait policy (default 10-second yield, or wait until reply when an SDK host sets `tasks.wait.kind: "until-settled"`), pass `{ kind: "foreground", budgetMs }` to wait up to a budget, or pass `{ kind: "background" }` to return at delivery. |
-| `askId` | string | For `cancel`: any unique case-sensitive prefix (or full ID) of one of your pending outbound asks. If both `askId` and `replyTo` are passed to `cancel`, `askId` wins and `replyTo` is ignored. |
-| `replyTo` | string | Exact message ID or exact 8-hex UUID prefix of an unresolved inbound ask. With `reply`, overrides current-turn and pending-ask fallback. With `send`, skips `confirmSend` confirmation and marks that inbound ask replied. With `cancel`, closes that inbound ask without notifying its sender. |
-| `group` | string | Group name for `join` or targeted `leave`, or a read-only group filter for `list` and `status`. Passing `group` on `send` or `ask` fails if the session isn't a member of that group, and is ignored if it is (`send` and `ask` always route within your memberships or reach policy). |
+| `action` | string | The operation to perform: `"list"`, `"groups"`, `"join"`, `"leave"`, `"send"`, `"ask"`, `"reply"`, `"pending"`, `"cancel"`, or `"status"`. |
+| `to` | string | Optional. The target session: an exact session name, full session ID, or unique 8-hex universally unique identifier (UUID) prefix. `send` also accepts a session-name glob (`*` only) or `subagents:` target (see [Send to several sessions at once](#sending-to-several-sessions-at-once)). `ask` requires one exact target. |
+| `message` | string | Optional. The message text for `send`, `ask`, or `reply`. |
+| `broadcast` | boolean | Optional. For `send` to a session-name glob: if true, sends to every matching session; if false or omitted, a glob matching more than one session is refused with the match list. `subagents:` targets broadcast without this flag. |
+| `attachments` | array | Optional. An array of `file`, `snippet`, or `context` attachments (`{ type, name, content, language? }`). |
+| `delivery` | string | Optional. The case-sensitive delivery mode for `send` and `ask`: `"steer"` (arrives after active tool calls without cancelling work), `"followUp"` (arrives after the recipient finishes and stops), or `"interrupt"` (cancels the current model call or cancellable tool call immediately). Default: `"steer"`. |
+| `wait` | object | Optional. For `ask`, the wait policy controlling how long to wait for an inline reply before yielding, matching `bash`'s `wait` parameter. Intercom has no `action: "wait"`, and top-level `budgetMs` or `timeout` on `ask` is rejected. Omit for the owner wait policy (default 10-second yield, or wait until reply when an SDK host sets `tasks.wait.kind: "until-settled"`), pass `{ kind: "foreground", budgetMs }` to wait up to a budget, or pass `{ kind: "background" }` to return at delivery. |
+| `askId` | string | Optional. For `cancel`, a unique case-sensitive prefix or full ID of one of your pending outbound asks. If both `askId` and `replyTo` are passed to `cancel`, `askId` wins and `replyTo` is ignored. |
+| `replyTo` | string | Optional. The exact message ID or exact 8-hex UUID prefix of an unresolved inbound ask. With `reply`, overrides current-turn and pending-ask fallback. With `send`, skips `confirmSend` confirmation and marks that inbound ask replied. With `cancel`, closes that inbound ask without notifying its sender. |
+| `group` | string | Optional. The group name for `join` or targeted `leave`, or a read-only group filter for `list` and `status`. Passing `group` on `send` or `ask` fails if the session isn't a member of that group, and is ignored if it is (`send` and `ask` always route within your memberships or reach policy). |
 
 ### Actions
 
@@ -30,14 +30,14 @@ The following table describes each `intercom` action:
 | Action | Behavior |
 | --- | --- |
 | `join` | Adds a trimmed named group membership, creating the group if needed. Waits for broker confirmation and reports the resulting membership set. Joining `default` while multi-node routing is on adds a warning. `"true"` and `"auto"` are reserved (case-insensitively) for subagent auto-groups. |
-| `leave` | With `group`, removes that membership and keeps all others; if it was your only remaining group, returns you to your resolved startup home group (for example `project:<path>` under multi-node routing, or `"default"` locally). Without `group`, resets memberships to the startup home group. Reports the resulting membership set. |
+| `leave` | Removes `group` from your memberships while keeping all others, or resets all memberships to your resolved startup home group (such as `project:<path>` under multi-node routing, or `"default"` locally) when `group` is omitted or was your only remaining group. Reports the resulting membership set. |
 | `groups` | Lists every group with at least one connected session, its session count, and whether this session belongs to it. |
 | `list` | Lists the current session and active sessions visible through your memberships. Pass `group` for a read-only view of one group. |
-| `send` | Fire-and-forget delivery through ordinary Intercom. Requires `to` and `message`; can't message the current session. |
+| `send` | Sends a fire-and-forget message through ordinary Intercom. Requires `to` and `message`; can't message the current session. |
 | `ask` | Sends a question to a live recipient and returns at delivery with `askId`, `delivered`, and `recipient` (`name`, `state`, and `currentAction` when known). A reply within `wait` returns inline; otherwise the ask stays pending with no expiry and its reply arrives later as a message (see [Compare `send`, `ask`, and `reply`](#send-vs-ask-vs-reply)). |
 | `reply` | Answers the Intercom message that triggered the current turn, or falls back to the sole unresolved inbound ask. With multiple pending asks, pass `to` or inspect with `pending` and pass `replyTo`. |
 | `pending` | Lists unresolved inbound asks (sender, message ID, elapsed time, and preview) and your pending outbound asks (ask ID, target, elapsed time, and question). |
-| `cancel` | With `askId` (any unique case-sensitive prefix), cancels one of your outbound asks (a late reply still appears once, marked late). With `replyTo` (exact full ID or exact 8-hex prefix), closes an inbound ask without replying; it leaves `pending`, stays closed across restarts, and sends nothing to the asker. If both `askId` and `replyTo` are passed, `askId` wins. |
+| `cancel` | Cancels one of your pending outbound asks when `askId` (any unique case-sensitive prefix) is passed (a late reply still appears once, marked late), or closes an inbound ask without replying when `replyTo` (exact full ID or exact 8-hex prefix) is passed. If both `askId` and `replyTo` are passed, `askId` wins. |
 | `status` | Reports connection state, session ID, all group memberships (plus reachable groups when a [reach policy](#reach-policies) applies), visible active session count, broker multi-node routing state with live peer broker count, and pending outbound ask count. Passing `group` performs a read-only peek. |
 
 To put two sessions in a private shared group, have both call `join`:
@@ -97,7 +97,7 @@ Session list rows display the copyable session ID first, followed by status and 
 
 ### Groups {#groups}
 
-Every session belongs to a non-empty set of Intercom groups. Sessions with no explicit group belong only to `"default"` locally (or their [project group](/intercom/operations#project-groups) when multi-node routing is on). Ordinary discovery and messaging require at least one shared group membership; cross-group sends are rejected by the broker.
+Every session belongs to a non-empty set of Intercom groups. Sessions with no explicit group belong only to `"default"` locally (or their [project group](/intercom/operations#project-groups) when multi-node routing is on). Ordinary discovery and messaging require at least one shared group membership; cross-group sends are rejected by the broker. Group membership follows these rules:
 
 - **Case sensitivity.** Group names are case-sensitive (`"Team"` and `"team"` are separate groups). The reserved names `"true"` and `"auto"` are rejected case-insensitively by `join` and `leave`.
 - **Leaving your last group.** Calling `leave` with `group` naming your only group returns you to your resolved startup home group (`project:<path>` under multi-node routing, or `"default"` locally). Calling `leave` with no `group` resets all memberships to your startup home group.
@@ -220,11 +220,13 @@ Intercom publishes live session status automatically: sessions register as `idle
 
 ## Subagent delivery and wake queues
 
+Intercom tracks released, disconnected, completed, failed, and paused subagents so messages either wake them cleanly or return explicit refusal codes.
+
 ### Released subagents {#released-subagents}
 
 A [released subagent](/subagents#released-subagents) stays addressable through its launching session. That session asks the broker to hold sends targeting the subagent's name and IDs and wakes the subagent when a message arrives. Only the launching session owns that hold; if its connection closes, sends wait up to 20 seconds and fail with `recipient_owner_suspended` until the same Atomic session reconnects and takes the hold back.
 
-A background subagent waiting on an `ask` or on `contact_supervisor` (`need_decision` or `interview_request`) can be released while its question stays open, under both local and [multi-node routing](/intercom/operations#running-intercom-across-machines). While multi-node routing is starting or unavailable, the subagent stays live instead.
+A background subagent waiting on an `ask` or on `contact_supervisor` (`need_decision` or `interview_request`) can be released while its question stays open, under both local and [multi-node routing](/intercom/operations#running-intercom-across-machines). While multi-node routing is starting or unavailable, the subagent stays live instead. Released-subagent delivery follows these rules:
 
 - **Reply delivery.** Reply normally using `reply` or `send` with `replyTo`. The reply routes to the launching session, which wakes the subagent with the answer as its tool result.
 - **Exactly-once replies.** Each question accepts one reply across all nodes. Later replies to the same question are refused and never queued as ordinary messages. Retries with the same message ID return the first attempt's outcome.
@@ -306,6 +308,8 @@ Wake, deduplication, and queue limits:
 - **Scope.** Pattern sends (`subagents:*`, `name-*`), replies, and older clients never wake an ended subagent. Under [multi-node routing](/intercom/operations#running-intercom-across-machines), only senders on the launching session's broker trigger this wake queue; senders on other hosts use the [offline-session queue](/intercom/operations#offline-sessions).
 
 ## Programmatic and SDK reference
+
+Call Intercom from codemode scripts, enforce reach policies in embedded SDK sessions, and branch on typed broker or routing errors.
 
 ### Call Intercom from codemode scripts {#from-codemode-scripts}
 

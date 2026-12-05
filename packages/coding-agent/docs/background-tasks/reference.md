@@ -30,7 +30,9 @@ Observation follows these behavioral rules:
 - **Unknown and evicted IDs.** Waiting on an unknown shell ID fails with `No background task "<id>" in this session`. Waiting on an evicted shell ID fails with `TaskEvicted: Task "<id>" finished and is no longer kept in this session`. Waiting on an unknown or expired history task fails with `Unknown history task <id>: it was never started here, or it ended long ago`.
 - **SDK host default wait policy.** Custom SDK hosts can override automatic wait budgets or set `tasks.wait.kind: "until-settled"` so omitted foreground budgets wait until completion, while explicit per-call `budgetMs` values still take precedence (see [Supervised command SDK](/sdk/reference#supervised-command-sdk)).
 
-## Stopping tasks and `CancelReceipt` {#stop-a-shell-task-from-a-tool-call}
+## Stop tasks and `CancelReceipt` {#stop-a-shell-task-from-a-tool-call}
+
+Use the `kill` tool to stop shell or history tasks owned by your session, or use `Ctrl+X Ctrl+K` in the UI to stop all running shells and subagents.
 
 ### `kill` tool contract
 
@@ -45,7 +47,7 @@ Observation follows these behavioral rules:
 - **History tasks (`history-N`).** Stops the scan, sends no completion notice, and returns plain text with `details: undefined` (no `CancelReceipt`).
 - **Subagent tasks.** Calling `kill` with a subagent task ID fails with `kill only supports shell tasks`. Use `subagent({ action: "quit", id })` or `subagent({ action: "pause", id })` instead.
 - **Interactive stop-all (`Ctrl+X Ctrl+K`).** Stops every running or queued background subagent and shell owned by the session (including shells started by subagents). It doesn't stop background `history://` tasks.
-- **Windows supervision.** Native Windows refuses background shell launches it can't supervise, and legacy Windows WSL `bash.exe` stdin transport isn't supported (run Atomic inside WSL for POSIX Bash).
+- **Windows supervision.** Native Windows refuses background shell launches it can't supervise, and legacy Windows Subsystem for Linux (WSL) `bash.exe` stdin transport isn't supported (run Atomic inside WSL for POSIX Bash).
 
 ## Commands while viewing a subagent {#commands-while-viewing-a-subagent}
 
@@ -68,6 +70,8 @@ The following table shows how each command or shortcut behaves while viewing a s
 
 ### Bare-only versus argument-taking built-in commands
 
+Built-in commands split into two argument-matching groups while viewing a subagent:
+
 - **Take arguments (intercepted with or without trailing text):** `/tasks`, `/model`, `/thinking`, `/export`, `/import`, `/name`, `/login`, `/logout`, `/compact`, `/resume`, plus `/session snapshot`.
 - **Bare-only (intercepted only with no trailing text):** `/settings`, `/usage`, `/scoped-models`, `/share`, `/trust`, `/reload`, `/quit`, `/exit`, `/tools`, `/changelog`, `/hotkeys`, `/tree`, `/fork`, `/clone`, `/new`, `/copy`, `/debug`, and `/session` (other than `/session snapshot`). Appending extra text (such as `/copy that` or `/new idea`) sends the line to the subagent as ordinary text.
 
@@ -79,14 +83,18 @@ See [Slash commands](/slash-commands) for the full command catalog.
 
 ## Agent panel and `/tasks` UI reference
 
+The agent panel and `/tasks` adapt their layout to terminal width and support custom extension rows.
+
 ### Responsive columns, row limits, and timers
 
+The panel and inspector apply these column, row, and preview rules:
+
 - **Model column.** Displays `provider/model-id` and reasoning level, capped at **40 columns** (truncating the model ID while keeping the reasoning level). Updates on model fallback, resume, or effort change; blank when unknown.
-- **Responsive breakpoints.** Task titles shorten first. Below **100 columns** (or when a row lacks space for task and elapsed time), the model column hides. Below **70 columns**, token counts hide. If fewer than **8 columns** remain for the task title, the title hides.
+- **Responsive breakpoints.** Task titles shorten first. Narrower than **100 columns** (or when a row lacks space for task and elapsed time), the model column hides. Narrower than **70 columns**, token counts hide. If fewer than **8 columns** remain for the task title, the title hides.
 - **Row caps.** Up to **4** rows appear while the prompt has focus (`+N more` counts omitted rows, including nested shells, while keeping the viewed subagent and its running shells visible). Focusing the panel displays up to **8** rows at a time. The `main` row never counts toward either cap.
 - **Stopped-row dimming.** Finished subagents leave the panel immediately unless viewed (a viewed finished row stays until you switch away or dismiss it with `x`). Stopped, paused, or interrupted subagents stay while other work runs, dim after **30 seconds**, and leave after nothing else is running.
 - **Selection memory.** The panel remembers your last selected row (`main`, subagent, or a subagent opened from `/tasks` with `Enter` or click) and scroll position across visits. Leaving `/tasks` with `Esc` doesn't change the remembered row.
-- **Shell output previews and large saved entries.** `/tasks` shell output pages show the last **8 KiB** of retained output starting on a valid UTF-8 character boundary (trailing blank lines trimmed; unframed below **24 columns**). Shell detail pages display up to 10 wrapped lines from that 8 KiB tail. Database-backed subagent transcripts page on scroll; any single saved entry exceeding **1 MiB** shows its position and byte count so you can read it through `history://` or export.
+- **Shell output previews and large saved entries.** `/tasks` shell output pages show the last **8 KiB** of retained output starting on a valid UTF-8 character boundary (trailing blank lines trimmed; unframed narrower than **24 columns**). Shell detail pages display up to 10 wrapped lines from that 8 KiB tail. Database-backed subagent transcripts page on scroll; any single saved entry exceeding **1 MiB** shows its position and byte count so you can read it through `history://` or export.
 - **Keybinding IDs.** Customize task shortcuts in `keybindings.json` (see [Keybindings](/keybindings)), including `app.list.stop` (`x`), `app.tasks.openWaited` (`Alt+W`), `app.session.resume`, and `app.session.new` / `tree` / `fork`.
 
 ### Extension panel sources
@@ -94,6 +102,8 @@ See [Slash commands](/slash-commands) for the full command catalog.
 Extensions can contribute custom rows to the agent panel and `/tasks` through [`atomic.registerAgentPanelSource()`](/extensions/api-reference#atomic-registeragentpanelsource-source). If an extension source throws or returns invalid rows, Atomic hides that source's invalid rows and logs a warning once per source while keeping other rows and chat usable; fix the extension and run `/reload` to re-register.
 
 ## Heartbeat sampling and batching {#heartbeat-sampling-and-batching}
+
+Task heartbeats follow these eligibility, sampling, batching, and routing rules:
 
 - **Eligible states.** Only running shells and subagents emit heartbeats. Queued, stopping, completed, failed, killed, paused, quit, and `history://` tasks never emit heartbeats.
 - **Cadence rules.** The interval (`heartbeatMs`, default `tasks.heartbeatMs` = `900000` ms / 15 minutes; `0` disables; minimum `60000` ms) counts from when the task started running. In parallel `subagent` calls, a per-task `heartbeatMs` overrides the top-level value. Resumed subagents keep their original launch's `heartbeatMs` (falling back to the chat default only if omitted originally).
@@ -104,6 +114,8 @@ Extensions can contribute custom rows to the agent panel and `/tasks` through [`
 - **Routing and unavailable subagents.** Each task's heartbeats route to its launching chat: main-session shells and subagent tasks heartbeat into main chat, while subagent-launched shells heartbeat only into their launching subagent's chat even though the main session supervises their process lifecycle. If a launching subagent is paused (either by `Esc` turn-pause or `subagent` `pause`/`quit`), released while waiting, completed, closed, or otherwise unavailable when a shell's heartbeat comes due, that transient heartbeat is dropped and the shell advances to its next cadence boundary. It is never queued for resume, never wakes a released subagent, and never falls back to main chat. If the subagent resumes while its shell is still running, later heartbeats deliver to the resumed subagent on its next boundary. Shell completion notices remain tracked and delivered separately to the launching subagent.
 
 ## Lifetime, retention, and process cleanup {#lifetime-retention-and-cleanup}
+
+Atomic bounds background output memory, enforces per-session task caps, and cleans up child process trees when commands exit or sessions close.
 
 ### Output and retention limits
 
@@ -120,6 +132,8 @@ The following table lists the output, concurrency, and retention limits for back
 | Finished `history://` tasks retained | `16` | Kept in memory so late `action: "wait"` calls still return the result. |
 
 ### Process-tree containment and cleanup
+
+Process-tree containment and cleanup vary by platform and teardown state:
 
 - **Linux and macOS.** Each shell command runs in its own session so teardown stops child processes across process groups while leaving intentionally detached processes (such as `setsid` daemons) alone after they close stdout and stderr. On Linux with a user-owned **cgroup v2** hierarchy, Atomic also places background shells in cgroups for tighter process-tree containment. Set `ATOMIC_TASK_CGROUP=0` to disable cgroup v2 containment (for example, in containers with restrictive cgroup policies).
 - **Windows.** Atomic uses Windows Job objects to stop process trees cleanly. On native Windows, Suspend (`Alt+Z`) opens a PowerShell subshell while background tasks keep running until you exit back to Atomic.

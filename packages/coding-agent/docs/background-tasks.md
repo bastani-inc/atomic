@@ -38,7 +38,9 @@ subagent({ action: "wait", id: "TASK_ID", budgetMs: 120000 });
 subagent({ action: "status", id: "TASK_ID" });
 ```
 
-Replace `TASK_ID` with the task ID returned by the launch.
+Replace the following:
+
+- `TASK_ID`: The task ID returned by the launch.
 
 If the wait budget expires, you press `Esc`, or a user message or [Intercom](/intercom) message yields the wait, the subagent keeps running under the same task ID. Wait again or let its completion notice arrive. To hold, stop, or continue a subagent, use `pause`, `quit`, and `resume` (see [Run control](/subagents#run-control)).
 
@@ -85,13 +87,15 @@ bash({ action: "wait", id: "TASK_ID", budgetMs: 5000 });
 kill({ id: "TASK_ID" });
 ```
 
-Replace `TASK_ID` with the shell's task ID (for example `task-1-0-3`).
+Replace the following:
+
+- `TASK_ID`: The shell's task ID (for example `task-1-0-3`).
 
 Shell backgrounding follows three key rules:
 
 - **Optional deadline (`timeout`).** Commands have no time limit unless you pass a positive `timeout` in seconds (no upper cap). When the deadline passes, Atomic stops the command and reports a timeout failure.
 - **Cancelling `wait` versus cancelling a launch.** Pressing `Esc` during `action: "wait"` ends only the wait and leaves the command running. Pressing `Esc` during the initial foreground wait of a brand-new `bash` or `powershell` call stops the command.
-- **Stopping with `kill`.** Pass only the shell's task ID (never a PID or subagent ID). `kill` starts teardown and reports whether cleanup finished; wait for settlement before assuming files or ports are free (see [Stopping tasks and `CancelReceipt`](/background-tasks/reference#stop-a-shell-task-from-a-tool-call)).
+- **Stopping with `kill`.** Pass only the shell's task ID (never a process ID (PID) or subagent ID). `kill` starts teardown and reports whether cleanup finished; wait for settlement before assuming files or ports are free (see [Stop tasks and `CancelReceipt`](/background-tasks/reference#stop-a-shell-task-from-a-tool-call)).
 
 ### Run long-lived servers and watchers
 
@@ -103,7 +107,7 @@ A session runs at most **64** shell commands concurrently, including shells star
 
 ### Shells started by subagents
 
-Subagents can run background `bash` and `powershell` commands. Your main session supervises their lifecycle so they can outlive the subagent until the main session closes, while their completion notices and heartbeats go only to the subagent that started them (never to main chat).
+Subagents can run background `bash` and `powershell` commands. Your main session supervises their lifecycle so they can outlive the subagent until the main session closes, while their completion notices and heartbeats go only to the subagent that started them (never to main chat). Subagent-launched shells work as follows:
 
 - Running subagent shells nest directly beneath their subagent in the agent panel (`⧗ shell <command>`).
 - Press `Enter` on a nested shell to inspect its output in `/tasks` (`←` returns to the panel), or press `x` twice to stop only that shell.
@@ -111,7 +115,7 @@ Subagents can run background `bash` and `powershell` commands. Your main session
 
 ## Background history searches {#background-history-searches}
 
-A `read` or `search` over `history://` uses the same 10-second default watch window and continues in the background as `history-N` with no time limit. Each session allows up to **4** concurrent `history://` scans (separate from the 64-shell cap).
+A `read` or `search` over `history://` uses the same 10-second default watch window and continues in the background as `history-N` with no time limit. Each session allows up to **4** concurrent `history://` scans (separate from the 64-shell cap). Manage background history scans as follows:
 
 - Wait for a scan with `read({ action: "wait", id: "history-3" })` or the same call to `search`.
 - Stop a scan with `kill({ id: "history-3" })` (`Ctrl+X Ctrl+K` stops subagents and shells only, not history tasks).
@@ -119,7 +123,7 @@ A `read` or `search` over `history://` uses the same 10-second default watch win
 
 ## The agent panel {#the-agent-panel}
 
-Below the prompt, the agent panel lists `main` followed by your session's active background subagents and any running shells nested beneath them. The viewed chat shows a filled `●` and a bold label:
+Under the prompt, the agent panel lists `main` followed by your session's active background subagents and any running shells nested beneath them. The viewed chat shows a filled `●` and a bold label:
 
 ```text
   ● main
@@ -155,7 +159,7 @@ To navigate the agent panel, press `↓` on an empty prompt. The selected row sh
 Selecting a subagent swaps the shared chat screen to its live transcript and routes your prompt to that subagent while your main session continues uninterrupted:
 
 - **Switch back.** Press `←` on an empty prompt (or select `main` in the panel) to return to main chat. Each agent keeps its own unsent draft and prompt history (`↑`, `↓`, `Ctrl+R`).
-- **Steer, follow up, or pause.** Press `Enter` to send or steer, `Alt+Enter` (`Ctrl+Q` on Windows and WSL) to queue a follow-up, `Alt+Up` (`Alt+Q` on Windows and WSL) to pull queued messages back into the prompt, and `Esc` (or `Ctrl+C` on an empty prompt) to pause the subagent's active turn without affecting main chat. Sending a message to a finished, paused, or stopped subagent resumes it.
+- **Steer, follow up, or pause.** Press `Enter` to send or steer, `Alt+Enter` (`Ctrl+Q` on Windows and Windows Subsystem for Linux (WSL)) to queue a follow-up, `Alt+Up` (`Alt+Q` on Windows and WSL) to pull queued messages back into the prompt, and `Esc` (or `Ctrl+C` on an empty prompt) to pause the subagent's active turn without affecting main chat. Sending a message to a finished, paused, or stopped subagent resumes it.
 - **Questions and waited shells.** Questions (`ask_user_question` or approval dialogs) appear at the bottom of the subagent's transcript. While viewing a released subagent waiting on a shell, press `Alt+W` (or click `· alt+w opens it`) to inspect that shell in `/tasks`.
 - **Slash commands.** Built-in session commands run on `main` (asking confirmation before rewriting `main` and refusing `/model` or `/thinking`), `/copy` copies the viewed subagent's last answer, and `/skill:<name>`, prompt templates, and user or project extension commands run in the viewed subagent (see [Commands while viewing a subagent](/background-tasks/reference#commands-while-viewing-a-subagent) and [Slash commands](/slash-commands)).
 
@@ -174,7 +178,7 @@ The following table lists the `/tasks` keyboard controls:
 | Stop running task / dismiss finished row | `x` twice within 3 s / `x` once |
 | Stop all background subagents and shells | `Ctrl+X` then `Ctrl+K` (confirm twice) |
 | Scroll transcript or shell output | `PageUp` / `PageDown`, mouse wheel, `Ctrl+Home` / `Ctrl+End` |
-| Toggle tool output / thinking blocks | `Ctrl+O` / `Ctrl+T` |
+| Expand or collapse tool output and thinking blocks | `Ctrl+O` / `Ctrl+T` |
 | Go back or close `/tasks` | `Esc` / `←` (`?` shows all keys) |
 
 ## Task heartbeats {#task-heartbeats}

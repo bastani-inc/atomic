@@ -96,8 +96,8 @@ The following table lists deprecated and compatibility frontmatter fields:
 
 | Field | Status | Behavior |
 | --- | --- | --- |
-| `thinking` | Deprecated | Thinking level string. Prefer `:effort` suffixes directly on `model`; applies only when `model` has no suffix. |
-| `fallbackThinkingLevels` | Deprecated | Index-aligned thinking levels for `fallbackModels`; prefer `:effort` suffixes on each `fallbackModels` entry. |
+| `thinking` | Deprecated | Deprecated: attach `:effort` directly to `model` instead. Thinking level string; applies only when `model` has no suffix. |
+| `fallbackThinkingLevels` | Deprecated | Deprecated: attach `:effort` directly to each `fallbackModels` entry instead. Index-aligned thinking levels for `fallbackModels`. |
 | `interactive` | Compatibility no-op | Accepted in frontmatter and preserved across tool-based updates, but not enforced. |
 
 <Warning>
@@ -114,7 +114,7 @@ Atomic parses frontmatter with a strict YAML parser:
 
 ## Tool and MCP allowlists {#tool-and-mcp-allowlists}
 
-Use the `tools` field to limit what a subagent can invoke:
+Use the `tools` field to limit which built-in and Model Context Protocol (MCP) tools a subagent can invoke:
 
 - **Built-in tools.** List tool names such as `read`, `search`, `find`, `ls`, `edit`, `write`, `bash`, `todo`, `web_search`, `fetch_content`, or `intercom`.
 - **MCP tools.** Use `mcp:SERVER` to allow every tool on an MCP server, or `mcp:SERVER/TOOL` to allow a single tool.

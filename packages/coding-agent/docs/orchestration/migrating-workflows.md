@@ -39,7 +39,11 @@ Confirm the following before you convert a workflow:
     /skill:SKILL_NAME reports/april
     ```
 
-    Replace `SKILL_NAME` with the `name` field from the top of the generated `SKILL.md`. Confirm that Atomic runs the skill and produces the expected output.
+    Replace the following:
+
+    - `SKILL_NAME`: The `name` field from the top of the generated `SKILL.md`.
+
+    Confirm that Atomic runs the skill and produces the expected output.
   </Step>
 </Steps>
 
@@ -77,9 +81,38 @@ The following table maps each legacy workflow construct to its equivalent in the
 
 Running the converted skill starts fresh work; earlier workflow run IDs can't resume retired checkpoints. Before repeating external side effects, check what already ran (see [What survives interruption](/orchestration#what-survives-interruption)).
 
+### Before and after example
+
+The following snippet shows a minimal earlier workflow file (`.atomic/workflows/triage.ts`):
+
+```ts
+export default workflow("triage", async (ctx) => {
+  const verdict = await ctx.stage("classify", {
+    agent: "codebase-analyzer",
+    prompt: `Classify ${ctx.input.report} as bug, feature, or question.`,
+  });
+  return verdict;
+});
+```
+
+After conversion, Atomic writes a reusable skill (`.atomic/skills/triage/SKILL.md`) that launches the same read-only check from your main session:
+
+```markdown
+---
+name: triage
+description: Classify an incoming report as bug, feature, or question with evidence.
+---
+
+# Triage a report
+
+1. Launch `codebase-analyzer` in codemode with the report path from the skill arguments.
+2. Wait for the completion notice and verify the returned label is `bug`, `feature`, or `question`.
+3. Report the label and `file:line` evidence without editing files.
+```
+
 ### Pinned stages
 
-When an earlier stage pinned `fallbackModels`, exact `tools`, or `mcp` servers, conversion writes a companion agent file in `.atomic/agents/` (project) or `~/.atomic/agent/agents/` (global) without overwriting existing agents. Conversion never copies MCP secrets into agent definitions and asks before adding any MCP server to your config.
+When an earlier stage pinned `fallbackModels`, exact `tools`, or Model Context Protocol (MCP) servers, conversion writes a companion agent file in `.atomic/agents/` (project) or `~/.atomic/agent/agents/` (global) without overwriting existing agents. Conversion never copies MCP secrets into agent definitions and asks before adding any MCP server to your config.
 
 The following example shows a companion agent generated for a pinned stage:
 
@@ -103,7 +136,7 @@ const launch = await tools.subagent({ agent: "triage-reviewer", task: report });
 
 If you maintain an Atomic package, ask Atomic to update the source package rather than the installed copy. Declare the skill under `skills` and the companion agent under [`agents`](/packages/authoring#subagents). Packaged agents use their qualified name, for example `acme.triage.triage-reviewer` for `triage-reviewer` in `@acme/triage`.
 
-## Replace a removed built-in workflow
+## Replace a removed built-in workflow {#if-you-used-a-builtin-name}
 
 Removed built-in workflows have no file on disk to convert. Ask `/skill:workflow` to draft a replacement skill—for example:
 

@@ -16,6 +16,13 @@ The following table matches each orchestration task to the right entry point:
 | Pick a proven coordination structure | Start from the seven [orchestration patterns](/orchestration/patterns). |
 | Convert an earlier workflow file or replace a removed built-in | Run `/skill:workflow` and follow [Migrate an earlier workflow to a skill](/orchestration/migrating-workflows). |
 
+## Before you begin
+
+Confirm the following in your Atomic session before coordinating multi-step work:
+
+- Both `codemode` and `subagent` are active (run `/tools` to check).
+- For parallel edits in the same repository, your repository is a Git checkout so writers can run in isolated worktrees.
+
 ## Start in plain language
 
 For one-off tasks, give Atomic three things in chat: your goal, how to verify the result, and any limits on edits, cost, or time. Atomic can answer directly, run checks in [codemode](/codemode), or delegate independent jobs to [subagents](/subagents).
@@ -82,7 +89,7 @@ Each field in the launch response serves a specific purpose:
 - `childId`: The persistent subagent session ID used to pause, stop, or resume the subagent, including after reopening the main session.
 - `intercomTarget`: The exact address other sessions use to message this subagent over [Intercom](/intercom).
 
-A launch response only confirms admission, not success. Wait for the completion notice, or check `/tasks` or the [agent panel](/background-tasks#the-agent-panel), then verify the work against your checks.
+A launch response only confirms admission, not success. Wait for the completion notice, or check `/tasks` or the [agent panel](/background-tasks#the-agent-panel), and confirm that every required subagent settles and passes your checks.
 
 ### Rules for scripted orchestration
 
@@ -98,7 +105,16 @@ if (!task) return "No review was started.";
 return await tools.subagent({ action: "wait", id: task.taskId, budgetMs: 2000 });
 ```
 
-- **Stop subagents explicitly.** Ending a wait or hitting a script timeout leaves launched subagents running. Stop a subagent with `tools.subagent({ action: "quit", id: CHILD_ID })` (both `pause` and `quit` report `result.status: "paused"` on settled non-released waits).
+- **Stop subagents explicitly.** Ending a wait or hitting a script timeout leaves launched subagents running. To stop a subagent, call `quit` with its `childId` (both `pause` and `quit` report `result.status: "paused"` on settled non-released waits):
+
+```js
+await tools.subagent({ action: "quit", id: "CHILD_ID" });
+```
+
+Replace the following:
+
+- `CHILD_ID`: The `childId` value returned at launch (for example `a1b2c3d4:0`).
+
 - **Keep delegation one level deep.** Only the main session launches subagents. If a subagent finds follow-up work, it reports back so the main session can launch the next batch.
 - **Coordinate peers through Intercom groups.** Pass `group: true` to give a batch its own shared [Intercom](/intercom) group, or reuse a named `group` across launches. Address each peer by its exact `intercomTarget`, not its `taskId`. Keep independent reviewers ungrouped until each reaches an independent verdict.
 - **Track long runs with progress files.** Pass `progress: true` to give a long-running writer an isolated `progress.md` outside your checkout. Progress notes help with handoffs, not as proof that checks passed.
