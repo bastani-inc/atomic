@@ -1,0 +1,385 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, it } from "vitest";
+import { SnapshotStoreError } from "../../packages/coding-agent/src/core/snapshot-storage/errors.js";
+import {
+	collectSnapshotStoreGarbage,
+	forgetManifest,
+	publishSnapshot,
+} from "../../packages/coding-agent/src/core/snapshot-storage/gc.js";
+import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/local.js";
+import { sha256Bytes } from "../../packages/coding-agent/src/core/snapshot-storage/stream-utils.js";
+import {
+	dataObjectKey,
+	gcLockObjectKey,
+	manifestObjectKey,
+	type SnapshotObjectStore,
+} from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
+
+describe("Snapshot publication and mark-and-sweep GC (TLC-verified protocol)", () => {
+	let tempDir: string;
+
+	beforeEach(async () => {
+		tempDir = await mkdtemp(join(tmpdir(), "atomic-snap-gc-"));
+	});
+
+	afterEach(async () => {
+		await rm(tempDir, { recursive: true, force: true });
+	});
+
+	function backdateLocalFile(storeRoot: string, key: string, ageSeconds: number): Promise<void> {
+		const past = new Date(Date.now() - ageSeconds * 1000);
+		return utimes(join(storeRoot, ...key.split("/")), past, past);
+	}
+
+	it("preserves blobs reachable from any manifest (R2 distributed roots) and collects unreferenced old blobs past grace", async () => {
+		const root = join(tempDir, "store");
+		const store = new LocalSnapshotObjectStore(root);
+
+		const liveData = new TextEncoder().encode("live-machine-b-blob");
+		const liveHash = sha256Bytes(liveData);
+		const liveKey = dataObjectKey(liveHash);
+
+		const deadOldData = new TextEncoder().encode("dead-old-orphan");
+		const deadOldHash = sha256Bytes(deadOldData);
+		const deadOldKey = dataObjectKey(deadOldHash);
+
+		const deadFreshData = new TextEncoder().encode("dead-fresh-within-grace");
+		const deadFreshHash = sha256Bytes(deadFreshData);
+		const deadFreshKey = dataObjectKey(deadFreshHash);
+
+		// Machine B published a manifest referencing liveHash
+		const manifestBytes = new TextEncoder().encode(
+			JSON.stringify({ version: 2, files: [{ path: "a.txt", blobSha256: liveHash }] }),
+		);
+		await publishSnapshot(store, {
+			snapshotId: "machine-b-snap-1",
+			blobs: [{ sha256: liveHash, size: liveData.byteLength, source: liveData }],
+			manifestBytes,
+			chain: {
+				chainId: "doc-b",
+				writerId: "vm-b",
+				baseFingerprint: "f".repeat(64),
+				expectedHeadGeneration: 0,
+			},
+			graceSeconds: 3600,
+		});
+
+		// Orphan blobs exist in the bucket (one older than grace, one fresh)
+		await store.putIfAbsent(deadOldKey, deadOldData, { sha256: deadOldHash, size: deadOldData.byteLength });
+		await store.putIfAbsent(deadFreshKey, deadFreshData, { sha256: deadFreshHash, size: deadFreshData.byteLength });
+		await backdateLocalFile(root, liveKey, 7200);
+		await backdateLocalFile(root, deadOldKey, 7200);
+
+		// Dry-run identifies only deadOldKey without deleting anything
+		const dry = await collectSnapshotStoreGarbage(store, { graceSeconds: 3600, dryRun: true });
+		assert.equal(dry.status, "dry-run");
+		assert.deepEqual(dry.candidateObjects, [deadOldKey]);
+		assert.deepEqual(dry.deleted, []);
+		assert.ok(await store.head(deadOldKey));
+
+		// Real sweep deletes ONLY deadOldKey; liveKey and deadFreshKey survive!
+		const swept = await collectSnapshotStoreGarbage(store, { graceSeconds: 3600 });
+		assert.equal(swept.status, "collected");
+		assert.deepEqual(swept.deleted, [deadOldKey]);
+		assert.equal(await store.head(deadOldKey), undefined);
+		assert.deepEqual(await store.get(liveKey, { expectedSha256: liveHash }), liveData);
+		assert.deepEqual(await store.get(deadFreshKey, { expectedSha256: deadFreshHash }), deadFreshData);
+
+		// Explicit forget removes manifest, then sweep with grace=0 collects liveKey
+		await forgetManifest(store, "machine-b-snap-1");
+		await store.deleteMany(["heads/doc-b.json"]);
+		const afterForget = await collectSnapshotStoreGarbage(store, { graceSeconds: 0 });
+		assert.ok(afterForget.deleted.includes(liveKey));
+	});
+
+	it("closes the TLC slow-writer stall counterexample via post-manifest re-stamp + conditional delete", async () => {
+		const root = join(tempDir, "store");
+		const base = new LocalSnapshotObjectStore(root);
+
+		// Controlled store clock simulating the exact TLC trace:
+		// t=2: writer uploads b1; writer stalls until t=6; collector scans at t=6 (b1 age=4 >= grace=4);
+		// writer writes manifest at t=6 -> post-manifest re-stamp detects m - τ = 4 >= grace/2 -> re-stamps b1!
+		// collector's pending conditional delete with old ETag then runs and MUST skip b1!
+		let storeClockMs = Date.parse("2026-12-05T12:00:02.000Z");
+		const clockedStore: SnapshotObjectStore = {
+			storageType: base.storageType,
+			url: base.url,
+			putIfAbsent: async (k, s, o) => {
+				const res = await base.putIfAbsent(k, s, o);
+				const stamped = new Date(storeClockMs);
+				await utimes(join(root, ...k.split("/")), stamped, stamped).catch(() => {});
+				return { ...res, lastModified: stamped, storeNow: stamped };
+			},
+			head: async (k, o) => {
+				const res = await base.head(k, o);
+				return res === undefined ? undefined : { ...res, storeNow: new Date(storeClockMs) };
+			},
+			get: (k, o) => base.get(k, o),
+			getToFile: (k, d, o) => base.getToFile(k, d, o),
+			listPage: async (p, o) => {
+				const res = await base.listPage(p, o);
+				return { ...res, storeNow: new Date(storeClockMs) };
+			},
+			list: (p, o) => base.list(p, o),
+			deleteMany: (k, o) => base.deleteMany(k, o),
+			touch: (k, o) => base.touch(k, o),
+			getHead: (c, o) => base.getHead(c, o),
+			compareAndSwapHead: (c, n, o) => base.compareAndSwapHead(c, n, o),
+			close: () => base.close(),
+		};
+
+		const payload = new TextEncoder().encode("slow-writer-protected-blob");
+		const hash = sha256Bytes(payload);
+		const key = dataObjectKey(hash);
+		const manifestBytes = new TextEncoder().encode(JSON.stringify({ version: 2, blobs: [hash] }));
+
+		let gcPromise: Promise<Awaited<ReturnType<typeof collectSnapshotStoreGarbage>>> | undefined;
+		let releaseGcDelete!: () => void;
+		const gcReadyToDelete = new Promise<void>((resolve) => {
+			releaseGcDelete = resolve;
+		});
+		let gcReachedDelete!: () => void;
+		const waitGcAtDelete = new Promise<void>((resolve) => {
+			gcReachedDelete = resolve;
+		});
+
+		const gcStore: SnapshotObjectStore = {
+			...clockedStore,
+			deleteMany: async (k, o) => {
+				if (k.some((item) => (typeof item === "string" ? item : item.key) === key)) {
+					gcReachedDelete();
+					await gcReadyToDelete;
+				}
+				return clockedStore.deleteMany(k, o);
+			},
+		};
+		const writerStore: SnapshotObjectStore = {
+			...clockedStore,
+			putIfAbsent: async (k, s, o) => {
+				if (k.startsWith("manifests/")) {
+					// Simulate writer stalling 4 seconds (past grace=4) while GC scans and finishes Mark Pass 2!
+					const oldMtime = new Date(storeClockMs - 10_000);
+					await utimes(join(root, ...key.split("/")), oldMtime, oldMtime);
+					storeClockMs = Date.parse("2026-12-05T12:00:06.000Z");
+					gcPromise = collectSnapshotStoreGarbage(gcStore, { graceSeconds: 4 });
+					await waitGcAtDelete;
+				}
+				return clockedStore.putIfAbsent(k, s, o);
+			},
+		};
+
+		const publishResult = await publishSnapshot(writerStore, {
+			snapshotId: "slow-snap",
+			blobs: [{ sha256: hash, size: payload.byteLength, source: payload }],
+			manifestBytes,
+			graceSeconds: 4,
+		});
+
+		// Post-manifest re-stamp MUST have run (m - τ = 4s >= 2s)!
+		assert.equal(publishResult.restampedBlobs, 1);
+
+		// Now let the collector's pending conditional delete run!
+		releaseGcDelete();
+		const gcResult = await gcPromise!;
+		assert.deepEqual(gcResult.deleted, []);
+		assert.deepEqual(gcResult.skippedPrecondition, [key]);
+
+		// The saved snapshot's blob MUST still exist and verify cleanly!
+		assert.deepEqual(await base.get(key, { expectedSha256: hash }), payload);
+	});
+
+	it("closes R1 (dedup-vs-sweep) via re-stamp on dedup and spares blobs appearing before Mark Pass 2", async () => {
+		const root = join(tempDir, "store");
+		const store = new LocalSnapshotObjectStore(root);
+
+		const data = new TextEncoder().encode("old-deduped-blob");
+		const hash = sha256Bytes(data);
+		const key = dataObjectKey(hash);
+		await store.putIfAbsent(key, data, { sha256: hash, size: data.byteLength });
+		await backdateLocalFile(root, key, 7200);
+
+		const manifestBytes = new TextEncoder().encode(JSON.stringify({ version: 2, blobs: [hash] }));
+		// Simulate writer publishing concurrently right after GC scans data/ and before Mark Pass 2 lists manifests/!
+		let manifestListCalls = 0;
+		const gcStore: SnapshotObjectStore = {
+			storageType: store.storageType,
+			url: store.url,
+			putIfAbsent: (k, s, o) => store.putIfAbsent(k, s, o),
+			head: (k, o) => store.head(k, o),
+			get: (k, o) => store.get(k, o),
+			getToFile: (k, d, o) => store.getToFile(k, d, o),
+			listPage: async (p, o) => {
+				if (p === "manifests/") {
+					manifestListCalls += 1;
+					if (manifestListCalls === 2) {
+						const pub = await publishSnapshot(store, {
+							snapshotId: "concurrent-dedup-snap",
+							blobs: [{ sha256: hash, size: data.byteLength, source: data }],
+							manifestBytes,
+							graceSeconds: 3600,
+						});
+						assert.equal(pub.dedupedBlobs, 1);
+					}
+				}
+				return store.listPage(p, o);
+			},
+			list: (p, o) => store.list(p, o),
+			deleteMany: (k, o) => store.deleteMany(k, o),
+			touch: (k, o) => store.touch(k, o),
+			getHead: (c, o) => store.getHead(c, o),
+			compareAndSwapHead: (c, n, o) => store.compareAndSwapHead(c, n, o),
+			close: () => store.close(),
+		};
+		const gcResult = await collectSnapshotStoreGarbage(gcStore, { graceSeconds: 3600 });
+
+		assert.deepEqual(gcResult.deleted, []);
+		assert.deepEqual(await store.get(key, { expectedSha256: hash }), data);
+	});
+
+	it("fails closed on unreadable manifests and yields when an earlier unexpired operator GC lock exists", async () => {
+		const root = join(tempDir, "store");
+		const store = new LocalSnapshotObjectStore(root);
+
+		const data = new TextEncoder().encode("precious-blob");
+		const hash = sha256Bytes(data);
+		const key = dataObjectKey(hash);
+		await store.putIfAbsent(key, data, { sha256: hash, size: data.byteLength });
+		await backdateLocalFile(root, key, 7200);
+
+		// Place an earlier active operator GC lock -> new collector yields safely
+		const lockKey = gcLockObjectKey("00000000-active-gc");
+		const lockBytes = new TextEncoder().encode(
+			JSON.stringify({
+				version: 1,
+				gcId: "00000000-active-gc",
+				createdAt: new Date().toISOString(),
+				expiresAt: new Date(Date.now() + 600_000).toISOString(),
+			}),
+		);
+		await store.putIfAbsent(lockKey, lockBytes, { sha256: sha256Bytes(lockBytes), size: lockBytes.byteLength });
+		const skipped = await collectSnapshotStoreGarbage(store, { graceSeconds: 3600 });
+		assert.equal(skipped.status, "skipped");
+		assert.equal(skipped.skipReason, "active-gc");
+		assert.ok(await store.head(key));
+		await store.deleteMany([lockKey]);
+
+		// Corrupt manifest -> collector aborts with corrupt and deletes NOTHING
+		const mKey = manifestObjectKey("broken-manifest");
+		await mkdir(join(root, "manifests"), { recursive: true });
+		await writeFile(join(root, ...mKey.split("/")), "{not-valid-json");
+		await assert.rejects(
+			() => collectSnapshotStoreGarbage(store, { graceSeconds: 0 }),
+			(err: unknown) => err instanceof SnapshotStoreError && err.code === "corrupt",
+		);
+		assert.ok(await store.head(key));
+	});
+
+	it("performs zero list and zero delete calls during publishSnapshot (sp=rcw least privilege)", async () => {
+		const base = new LocalSnapshotObjectStore(join(tempDir, "store"));
+		const rcwOnlyStore: SnapshotObjectStore = {
+			storageType: base.storageType,
+			url: base.url,
+			putIfAbsent: (k, s, o) => base.putIfAbsent(k, s, o),
+			head: (k, o) => base.head(k, o),
+			get: (k, o) => base.get(k, o),
+			getToFile: (k, d, o) => base.getToFile(k, d, o),
+			touch: (k, o) => base.touch(k, o),
+			getHead: (c, o) => base.getHead(c, o),
+			compareAndSwapHead: (c, n, o) => base.compareAndSwapHead(c, n, o),
+			listPage: () => {
+				throw new Error("listPage MUST NOT be called on the hot publish path");
+			},
+			list: () => {
+				throw new Error("list MUST NOT be called on the hot publish path");
+			},
+			deleteMany: () => {
+				throw new Error("deleteMany MUST NOT be called on the hot publish path");
+			},
+			close: () => base.close(),
+		};
+
+		const data = new TextEncoder().encode("rcw-hot-path-data");
+		const hash = sha256Bytes(data);
+		const manifestBytes = new TextEncoder().encode(JSON.stringify({ version: 2, blobs: [hash] }));
+		const res = await publishSnapshot(rcwOnlyStore, {
+			snapshotId: "rcw-snap-1",
+			blobs: [{ sha256: hash, size: data.byteLength, source: data }],
+			manifestBytes,
+			chain: {
+				chainId: "doc-rcw",
+				writerId: "vm-1",
+				baseFingerprint: "c".repeat(64),
+				expectedHeadGeneration: 0,
+			},
+		});
+		assert.equal(res.uploadedBlobs, 1);
+		assert.equal(res.headGeneration, 1);
+	});
+
+	it("anchors τ to a lower bound of object lastModified (closing GC-τ stall between touch and head)", async () => {
+		const root = join(tempDir, "store");
+		const base = new LocalSnapshotObjectStore(root);
+
+		const data = new TextEncoder().encode("gc-tau-regression-blob");
+		const hash = sha256Bytes(data);
+		const key = dataObjectKey(hash);
+		await base.putIfAbsent(key, data, { sha256: hash, size: data.byteLength });
+
+		// Simulate exact TLC trace (Grace=4, Half=2):
+		// t=1: deduped object touched -> its actual lastModified is t=1.
+		// Writer stalls until t=5 BEFORE head() runs -> head() returns Date=5 (storeNow=5) while lastModified=1!
+		// Collector runs at t=5 (age = 4 >= grace=4) and schedules conditional delete.
+		// Manifest PUT lands at t=5 (m=5). Because τ was anchored to lastModified=1 (NOT Date=5),
+		// m - τ = 4 >= 2 triggers post-manifest re-stamp and saves the blob!
+		const t1 = Date.parse("2026-12-05T12:00:01.000Z");
+		const t5 = Date.parse("2026-12-05T12:00:05.000Z");
+		let storeClockMs = t1;
+		const clockedStore: SnapshotObjectStore = {
+			storageType: base.storageType,
+			url: base.url,
+			putIfAbsent: async (k, s, o) => {
+				const res = await base.putIfAbsent(k, s, o);
+				return { ...res, storeNow: new Date(storeClockMs) };
+			},
+			head: async (k, o) => {
+				const res = await base.head(k, o);
+				return res === undefined ? undefined : { ...res, storeNow: new Date(storeClockMs) };
+			},
+			get: (k, o) => base.get(k, o),
+			getToFile: (k, d, o) => base.getToFile(k, d, o),
+			listPage: async (p, o) => {
+				const res = await base.listPage(p, o);
+				return { ...res, storeNow: new Date(storeClockMs) };
+			},
+			list: (p, o) => base.list(p, o),
+			deleteMany: (k, o) => base.deleteMany(k, o),
+			touch: async (k, o) => {
+				const ok = await base.touch(k, o);
+				if (ok && storeClockMs === t1) {
+					await utimes(join(root, ...k.split("/")), new Date(t1), new Date(t1));
+					// Stall happens BETWEEN touch (lastModified=t1) and head() (Date=t5)!
+					storeClockMs = t5;
+				}
+				return ok;
+			},
+			getHead: (c, o) => base.getHead(c, o),
+			compareAndSwapHead: (c, n, o) => base.compareAndSwapHead(c, n, o),
+			close: () => base.close(),
+		};
+
+		const manifestBytes = new TextEncoder().encode(JSON.stringify({ version: 2, blobs: [hash] }));
+		const pub = await publishSnapshot(clockedStore, {
+			snapshotId: "tau-stall-snap",
+			blobs: [{ sha256: hash, size: data.byteLength, source: data }],
+			manifestBytes,
+			graceSeconds: 4,
+		});
+
+		assert.equal(pub.dedupedBlobs, 1);
+		assert.equal(pub.restampedBlobs, 1, "expected post-manifest re-stamp because m(t5) - lastModified(t1) = 4 >= 2");
+		assert.deepEqual(await base.get(key, { expectedSha256: hash }), data);
+	});
+});
