@@ -33,6 +33,7 @@ import { agentSessionReleaseMethods } from "./agent-session-release.ts";
 import { agentSessionRetryMethods } from "./agent-session-retry.ts";
 import {
 	closeSessionWithSnapshots,
+	createSessionSnapshotNotices,
 	createSessionSnapshotsHandle,
 	saveTurnEndSnapshotIfEnabled,
 	setRuntimeSnapshotsOverride,
@@ -333,6 +334,7 @@ class AgentSessionBase {
 	protected _cacheWarmer?: import("./cache-warmer.ts").CacheWarmer;
 	protected _snapshotsOptions?: import("./snapshots/types.js").SnapshotSdkOptions;
 	protected _rpcSnapshotsOverride?: import("./snapshots/types.js").SnapshotSdkOptions;
+	protected readonly _snapshotNotices: import("./agent-session-snapshots.ts").SessionSnapshotNotices;
 	readonly snapshots: import("./snapshots/types.js").AgentSessionSnapshotsHandle;
 	get cacheWarmingStatus(): import("./cache-warmer.ts").CacheWarmingStatus | undefined {
 		return this._cacheWarmer?.status;
@@ -408,6 +410,7 @@ class AgentSessionBase {
 		this._cwd = config.cwd;
 		this._modelRuntime = config.modelRuntime;
 		this._snapshotsOptions = config.snapshotsOptions;
+		this._snapshotNotices = createSessionSnapshotNotices(config.snapshotRestore);
 		this.snapshots = createSessionSnapshotsHandle(this as unknown as AgentSessionInternalSurface);
 		this._cacheWarmer = config.cacheWarmer;
 		if (this._cacheWarmer)

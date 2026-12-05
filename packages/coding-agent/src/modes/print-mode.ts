@@ -11,6 +11,7 @@ import type { AssistantMessage, ImageContent, ToolResultMessage } from "@bastani
 import { sessionConflictMessage } from "../cli/settings-startup.ts";
 import type { AgentSession, AgentSessionEvent } from "../core/agent-session.js";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
+import { announceSessionSnapshots } from "../core/agent-session-snapshots.js";
 import { type CommandAnswer, CommandDeliveries, collectCommandDeliveries } from "../core/command-deliveries.ts";
 import type { ExtensionError } from "../core/extensions/index.js";
 import type { ToolDefinition } from "../core/extensions/types.ts";
@@ -329,6 +330,13 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 					{ type: event.state === "waiting" ? "warning" : "info", message: formatAppendRecoveryNotice(event) },
 				]);
 			}
+			if (
+				mode !== "json" &&
+				(event.type === "snapshot_restored" || event.type === "snapshot_save_failed") &&
+				event.notice !== undefined
+			) {
+				console.error(`Warning: ${event.notice}`);
+			}
 			if (mode === "json") {
 				writeRawStdout(`${JSON.stringify(toJsonEvent(event))}\n`);
 			} else if (event.type === "message_end" && event.message.role === "assistant") {
@@ -357,6 +365,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 				console.error(`Model fallback: ${from} failed, continuing on ${to}: ${singleLine(event.reason)}`);
 			}
 		});
+		announceSessionSnapshots(session);
 	};
 
 	runtimeHost.setRebindSession(async () => {

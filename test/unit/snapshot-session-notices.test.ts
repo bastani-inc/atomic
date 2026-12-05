@@ -1,0 +1,234 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+	type AgentSession,
+	type AgentSessionEvent,
+	AuthStorage,
+	createAgentSession,
+	ModelRuntime,
+	SessionManager,
+	SNAPSHOT_POINTER_CUSTOM_TYPE,
+} from "@bastani/atomic";
+import { fauxAssistantMessage, fauxText, fauxToolCall, registerFauxProvider } from "@bastani/atomic-ai/compat";
+import { afterEach, describe, test } from "vitest";
+import type { AgentSessionInternalSurface } from "../../packages/coding-agent/src/core/agent-session-methods.js";
+import {
+	announceSessionSnapshots,
+	runSessionSnapshotSave,
+	setRuntimeSnapshotsOverride,
+} from "../../packages/coding-agent/src/core/agent-session-snapshots.js";
+import { hostNoticeForEvent } from "../../packages/coding-agent/src/core/host-notices.js";
+
+const tempDirs: string[] = [];
+const cleanups: (() => Promise<void> | void)[] = [];
+
+function makeTempDir(prefix: string): string {
+	const dir = mkdtempSync(join(tmpdir(), prefix));
+	tempDirs.push(dir);
+	return dir;
+}
+
+afterEach(async () => {
+	while (cleanups.length > 0) await cleanups.pop()!();
+	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+type SnapshotEvent = Extract<
+	AgentSessionEvent,
+	{ type: "snapshot_restored" | "snapshot_save_failed" | "snapshot_saved" }
+>;
+
+function snapshotEvents(session: AgentSession): SnapshotEvent[] {
+	const events: SnapshotEvent[] = [];
+	const unsubscribe = session.subscribe((event) => {
+		if (
+			event.type === "snapshot_restored" ||
+			event.type === "snapshot_save_failed" ||
+			event.type === "snapshot_saved"
+		)
+			events.push(event);
+	});
+	cleanups.push(unsubscribe);
+	return events;
+}
+
+async function openSession(
+	snapshots: Parameters<typeof createAgentSession>[0] extends infer O
+		? O extends { snapshots?: infer S }
+			? S
+			: never
+		: never,
+) {
+	const cwd = makeTempDir("atomic-snap-open-cwd-");
+	const agentDir = makeTempDir("atomic-snap-open-agent-");
+	const faux = registerFauxProvider();
+	cleanups.push(() => faux.unregister());
+	const authStorage = AuthStorage.inMemory();
+	await authStorage.modify(faux.getModel().provider, async () => ({ type: "api_key", key: "faux-key" }));
+	const modelRuntime = await ModelRuntime.create({
+		credentials: authStorage,
+		modelsPath: join(agentDir, "models.json"),
+	});
+	const model = faux.getModel();
+	modelRuntime.registerProvider(model.provider, { baseUrl: model.baseUrl, api: model.api, models: [{ ...model }] });
+	const created = await createAgentSession({
+		cwd,
+		agentDir,
+		sessionManager: SessionManager.inMemory(cwd),
+		modelRuntime,
+		model,
+		tools: ["write"],
+		builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+		snapshots,
+	});
+	cleanups.push(() => created.session.dispose());
+	return { ...created, cwd, agentDir, faux };
+}
+
+function filesUnder(dir: string): string[] {
+	if (!existsSync(dir)) return [];
+	return readdirSync(dir, { recursive: true }).map(String);
+}
+
+describe("worktree snapshots never stop a session from opening, and say each problem once", () => {
+	test("snapshots on with S3 storage whose credentials are missing: the session opens and the notice says why", async () => {
+		const missingCredentials = join(tmpdir(), "atomic-no-such-credential-file.json");
+		const { session, snapshotRestore } = await openSession({
+			enabled: true,
+			storage: "s3://example-bucket/worktrees",
+			credentialFile: missingCredentials,
+		});
+		assert.equal(snapshotRestore?.status, "conversation-only", JSON.stringify(snapshotRestore));
+		assert.ok(snapshotRestore?.status === "conversation-only");
+		assert.equal(snapshotRestore.why, "error");
+		assert.equal(snapshotRestore.error?.code, "credentials-missing");
+
+		const events = snapshotEvents(session);
+		announceSessionSnapshots(session);
+		announceSessionSnapshots(session);
+		assert.equal(events.length, 1);
+		const [opened] = events;
+		assert.ok(opened?.type === "snapshot_restored");
+		assert.match(opened.notice ?? "", /^The worktree snapshot was not restored: /);
+		assert.match(opened.notice ?? "", /The conversation continues with the files as they are\.$/);
+		assert.deepEqual(hostNoticeForEvent(opened, undefined), { level: "warning", text: `Warning: ${opened.notice}` });
+	});
+
+	test("snapshots turned on without storage: one notice that names every way to set storage, and turn ends write nothing", async () => {
+		const { session, snapshotRestore, cwd, agentDir, faux } = await openSession({ enabled: true });
+		assert.ok(snapshotRestore?.status === "conversation-only", JSON.stringify(snapshotRestore));
+		assert.equal(snapshotRestore.why, "no-storage");
+
+		const events = snapshotEvents(session);
+		announceSessionSnapshots(session);
+		assert.equal(events.length, 1);
+		const notice = events[0]?.type === "snapshot_restored" ? (events[0].notice ?? "") : "";
+		assert.match(notice, /^Snapshots are turned on, but no snapshot storage is set, so no snapshots are being saved/);
+		for (const surface of [
+			/atomic snapshots on --storage <url>/,
+			/settings\.json/,
+			/--snapshots-storage <url>/,
+			/ATOMIC_SNAPSHOTS_STORAGE/,
+			/the SDK option snapshots\.storage/,
+			/the RPC command set_snapshots/,
+			/https:\/\/docs\.bastani\.ai\/worktree-snapshots\/cloud-storage/,
+		]) {
+			assert.match(notice, surface);
+		}
+
+		const agentDirBefore = filesUnder(agentDir);
+		faux.setResponses([
+			fauxAssistantMessage([fauxToolCall("write", { path: join(cwd, "one.txt"), content: "one\n" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage([fauxText("wrote one")]),
+			fauxAssistantMessage([fauxToolCall("write", { path: join(cwd, "two.txt"), content: "two\n" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage([fauxText("wrote two")]),
+		]);
+		await session.prompt("write one");
+		await session.prompt("write two");
+
+		assert.ok(existsSync(join(cwd, "two.txt")), "the session kept working");
+		assert.equal(events.length, 1, JSON.stringify(events.map((event) => event.type)));
+		assert.deepEqual(filesUnder(agentDir), agentDirBefore);
+		assert.equal(
+			session.sessionManager
+				.getEntries()
+				.some((entry) => entry.type === "custom" && entry.customType === SNAPSHOT_POINTER_CUSTOM_TYPE),
+			false,
+		);
+	});
+
+	test("a turn-end save that keeps failing is reported once per error code until the settings change", async () => {
+		const storageDir = makeTempDir("atomic-snap-open-store-");
+		const { session } = await openSession({ enabled: true, storage: pathToFileURL(storageDir).href });
+		const internal = session as unknown as AgentSessionInternalSurface;
+		const events = snapshotEvents(session);
+
+		const first = await runSessionSnapshotSave(internal, { reason: "turn-end", allowWhileTurnFinishing: true });
+		const second = await runSessionSnapshotSave(internal, { reason: "turn-end", allowWhileTurnFinishing: true });
+		assert.equal(first.saved, false);
+		assert.equal(second.saved, false);
+		assert.ok(!first.saved && !second.saved);
+		assert.equal(first.error.code, second.error.code);
+
+		const failures = events.filter((event) => event.type === "snapshot_save_failed");
+		assert.equal(failures.length, 1);
+		assert.ok(failures[0]?.type === "snapshot_save_failed");
+		assert.match(failures[0].notice ?? "", /^The worktree snapshot was not saved: /);
+		assert.match(failures[0].notice ?? "", /tries again after the next turn that changes files\.$/);
+
+		const manual = await runSessionSnapshotSave(internal, { reason: "manual" });
+		assert.equal(manual.saved, false);
+		assert.equal(events.filter((event) => event.type === "snapshot_save_failed").length, 2);
+
+		setRuntimeSnapshotsOverride.call(session, { enabled: true, storage: pathToFileURL(storageDir).href });
+		await runSessionSnapshotSave(internal, { reason: "turn-end", allowWhileTurnFinishing: true });
+		assert.equal(events.filter((event) => event.type === "snapshot_save_failed").length, 3);
+	});
+
+	test("snapshots off: the session opens without a notice and nothing is written", async () => {
+		const { session, snapshotRestore, agentDir } = await openSession({ enabled: false });
+		assert.ok(snapshotRestore?.status === "conversation-only");
+		assert.equal(snapshotRestore.why, "snapshots-off");
+		const events = snapshotEvents(session);
+		announceSessionSnapshots(session);
+		assert.equal(events.length, 1);
+		assert.equal(events[0]?.type === "snapshot_restored" ? events[0].notice : "unexpected", undefined);
+		assert.equal(hostNoticeForEvent(events[0]!, undefined), undefined);
+		assert.equal(existsSync(join(agentDir, "snapshot-images")), false);
+		assert.equal(existsSync(join(agentDir, "snapshot-cache")), false);
+	});
+
+	test("an older 0.10.x settings file that only says enabled: true opens with snapshots off and the no-storage notice", async () => {
+		const cwd = makeTempDir("atomic-snap-upgrade-cwd-");
+		const agentDir = makeTempDir("atomic-snap-upgrade-agent-");
+		mkdirSync(agentDir, { recursive: true });
+		writeFileSync(join(agentDir, "settings.json"), `${JSON.stringify({ snapshots: { enabled: true } }, null, 2)}\n`);
+		const created = await createAgentSession({
+			cwd,
+			agentDir,
+			sessionManager: SessionManager.inMemory(cwd),
+			noTools: "all",
+			builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+		});
+		cleanups.push(() => created.session.dispose());
+		assert.ok(created.snapshotRestore?.status === "conversation-only");
+		assert.equal(created.snapshotRestore.why, "no-storage");
+		const status = await created.session.snapshots.status();
+		assert.equal(status.enabled, true);
+		assert.equal(status.source, "global");
+		assert.equal(status.active, false);
+		assert.equal(status.configError?.code, "no-storage");
+		assert.deepEqual(
+			filesUnder(agentDir).filter((path) => path !== "settings.json"),
+			[],
+			"nothing but the settings file the test wrote",
+		);
+	});
+});

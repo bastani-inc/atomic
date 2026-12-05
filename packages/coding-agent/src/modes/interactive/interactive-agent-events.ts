@@ -1,5 +1,6 @@
 import { APP_NAME, detectInstallChangeAsync, isBunBinary, VERSION } from "../../config.js";
 import { sessionCloseReason } from "../../core/agent-session-events.ts";
+import { announceSessionSnapshots } from "../../core/agent-session-snapshots.js";
 import { createCacheMissModelSource, detectCacheMiss, formatCacheMissNotice } from "../../core/cache-stats.ts";
 import { chatReceipt } from "../../core/chat-receipts.js";
 import { createCustomMessage } from "../../core/messages.ts";
@@ -262,6 +263,8 @@ InteractiveModeBase.prototype.subscribeToAgent = function (this: InteractiveMode
 			this.workingRunMeter.awaitRetry(session.turnStartedAt, runInProgress(session.messages).settledTokens);
 		void deliverAgentEvent(frame, wait);
 	}
+	// An engine child announces its own session's snapshot outcome; a session in this process announces it here.
+	if (!(this.runtimeHost instanceof IsolatedInteractiveRuntime)) announceSessionSnapshots(session);
 	// The panel and `/tasks` of this session show its subagents on the single chat screen: bound before the panel.
 	const unbindAgentView = bindAgentViewSession(this, session);
 	const panelUi = this.runtimeHost instanceof IsolatedInteractiveRuntime ? undefined : this.createExtensionUIContext();
@@ -879,6 +882,11 @@ async function handleAgentEvent(this: InteractiveModeBase, event: StartupEvent, 
 			const message = formatAppendRecoveryNotice(event);
 			if (event.state === "waiting") this.showWarning(message);
 			else this.showStatus(message);
+			break;
+		}
+		case "snapshot_restored":
+		case "snapshot_save_failed": {
+			if (event.notice !== undefined) this.showWarning(event.notice);
 			break;
 		}
 		case "model_fallback_end": {
