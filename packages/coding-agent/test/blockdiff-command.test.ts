@@ -1,0 +1,147 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, test } from "vitest";
+import { parseBlockdiffCommand, runBlockdiffCommand } from "../src/cli/blockdiff-command.js";
+
+const dirs: string[] = [];
+
+function makeDir(prefix: string, baseDir = tmpdir()): string {
+	const dir = mkdtempSync(join(baseDir, prefix));
+	dirs.push(dir);
+	return dir;
+}
+
+afterEach(() => {
+	while (dirs.length > 0) {
+		rmSync(dirs.pop()!, { recursive: true, force: true });
+	}
+});
+
+describe("atomic blockdiff CLI", () => {
+	test("parses upstream argument shapes and rejects malformed options", () => {
+		assert.deepEqual(parseBlockdiffCommand([]), { kind: "help" });
+		assert.deepEqual(parseBlockdiffCommand(["--help"]), { kind: "help" });
+		assert.deepEqual(parseBlockdiffCommand(["create", "out.bdiff", "vm.img", "--base", "base.img"]), {
+			kind: "create",
+			bdiffOutput: "out.bdiff",
+			targetFile: "vm.img",
+			baseFile: "base.img",
+			engine: "auto",
+			json: false,
+		});
+		assert.deepEqual(parseBlockdiffCommand(["apply", "in.bdiff", "vm2.img", "--base=base.img", "--json"]), {
+			kind: "apply",
+			bdiffInput: "in.bdiff",
+			targetFile: "vm2.img",
+			baseFile: "base.img",
+			expectedBaseSha256: undefined,
+			json: true,
+		});
+		assert.deepEqual(parseBlockdiffCommand(["view", "in.bdiff", "0x2000"]), {
+			kind: "view",
+			inputFile: "in.bdiff",
+			offset: "0x2000",
+			json: false,
+		});
+		assert.deepEqual(parseBlockdiffCommand(["probe"]), {
+			kind: "probe",
+			dir: undefined,
+			json: false,
+		});
+		assert.equal(parseBlockdiffCommand(["bogus"]).kind, "error");
+		assert.equal(parseBlockdiffCommand(["create", "only-one"]).kind, "error");
+		assert.equal(parseBlockdiffCommand(["create", "a", "b", "--engine", "nope"]).kind, "error");
+		assert.equal(parseBlockdiffCommand(["apply", "a", "b", "--expected-base-sha256", "xyz"]).kind, "error");
+	});
+
+	test("runs create, view, apply, and probe end-to-end with text and JSON output", async () => {
+		const dir = makeDir("atomic-blockdiff-cli-");
+		const baseBytes = Buffer.alloc(12_288, 0x31);
+		const targetBytes = Buffer.from(baseBytes);
+		targetBytes.fill(0x39, 4096, 8192);
+		writeFileSync(join(dir, "base.img"), baseBytes);
+		writeFileSync(join(dir, "target.img"), targetBytes);
+		const baseSha = createHash("sha256").update(baseBytes).digest("hex");
+
+		let out = "";
+		let err = "";
+		const run = (args: string[]) => {
+			out = "";
+			err = "";
+			return runBlockdiffCommand(args, {
+				cwd: dir,
+				stdout: (text) => {
+					out += text;
+				},
+				stderr: (text) => {
+					err += text;
+				},
+			});
+		};
+
+		// Help exits 0
+		assert.equal(await run(["--help"]), 0);
+		assert.ok(out.includes("atomic blockdiff create"));
+		assert.equal(err, "");
+
+		// Bad usage exits 2
+		assert.equal(await run(["unknown-cmd"]), 2);
+		assert.ok(err.includes("Unknown command"));
+
+		// Probe --json
+		assert.equal(await run(["probe", ".", "--json"]), 0);
+		const probed = JSON.parse(out) as { recommendedEngine: string; blockSize: number };
+		assert.equal(probed.blockSize, 4096);
+		assert.ok(["metadata-only", "clone-base", "content"].includes(probed.recommendedEngine));
+
+		// Create --json
+		assert.equal(
+			await run(["create", "snap.bdiff", "target.img", "--base", "base.img", "--engine", "content", "--json"]),
+			0,
+		);
+		const created = JSON.parse(out) as { engine: string; rangeCount: number; diffDataBytes: number };
+		assert.equal(created.engine, "content");
+		assert.equal(created.rangeCount, 1);
+		assert.equal(created.diffDataBytes, 4096);
+
+		// View (text + JSON)
+		assert.equal(await run(["view", "snap.bdiff", "0x1000"]), 0);
+		assert.ok(out.includes("BDiff File:"));
+		assert.ok(out.includes(">0: offset=0x1000 length=0x1000"));
+		assert.equal(await run(["view", "snap.bdiff", "--json"]), 0);
+		const viewed = JSON.parse(out) as {
+			kind: string;
+			count: number;
+			ranges: Array<{ logicalOffset: number; length: number }>;
+		};
+		assert.equal(viewed.kind, "bdiff");
+		assert.equal(viewed.count, 1);
+		assert.deepEqual(viewed.ranges, [{ logicalOffset: 4096, length: 4096 }]);
+
+		// Apply with expected SHA-256 succeeds
+		assert.equal(
+			await run(["apply", "snap.bdiff", "restored.img", "--base", "base.img", "--expected-base-sha256", baseSha]),
+			0,
+		);
+		assert.ok(out.includes("Applied snap.bdiff to restored.img"));
+		assert.deepEqual(readFileSync(join(dir, "restored.img")), targetBytes);
+
+		// Apply with wrong SHA-256 exits 1
+		assert.equal(
+			await run([
+				"apply",
+				"snap.bdiff",
+				"refused.img",
+				"--base",
+				"base.img",
+				"--expected-base-sha256",
+				"0".repeat(64),
+			]),
+			1,
+		);
+		assert.ok(err.includes("[BASE_HASH_MISMATCH]"));
+	});
+});

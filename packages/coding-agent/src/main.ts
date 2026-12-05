@@ -306,6 +306,12 @@ export async function main(argv: string[], options?: MainOptions) {
 		await exitAfterCommand();
 		return;
 	}
+	if (args[0] === "blockdiff") {
+		const { runBlockdiffCommand } = await import("./cli/blockdiff-command.js");
+		process.exitCode = await runBlockdiffCommand(args.slice(1), { cwd });
+		await exitAfterCommand();
+		return;
+	}
 	if (args[0] === "team") {
 		const { runTeamCommand } = await import("./cli/team-command.js");
 		process.exitCode = await runTeamCommand(args.slice(1), { cwd, agentDir });

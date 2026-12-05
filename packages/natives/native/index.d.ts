@@ -284,6 +284,131 @@ export type Attention =
   | { kind: 'input-needed'; requestId: string; prompt: string; route: PromptRoute }
   | { kind: 'no-recent-activity'; lastActivityAt?: string }
 
+/** Active blockdiff engine tier that ran or is recommended for a directory. */
+export type BlockdiffActiveEngine = 'metadata-only' | 'clone-base' | 'content'
+
+/** Applies a `.bdiff` file atomically to create `options.targetFile` on a worker thread. */
+export declare function blockdiffApply(options: BlockdiffApplyOptions): Promise<BlockdiffApplyResult>
+
+/** Input options for [`blockdiff_apply`]. */
+export interface BlockdiffApplyOptions {
+  /** Path to the `.bdiff` file to apply. */
+  bdiffInput: string
+  /** Output path to materialize (written via temp file and atomic rename). */
+  targetFile: string
+  /** Optional path to the base file. */
+  baseFile?: string
+  /** Optional expected lowercase hex SHA-256 of the base file, checked before apply. */
+  expectedBaseSha256?: string
+}
+
+/** Result returned by [`blockdiff_apply`]. */
+export interface BlockdiffApplyResult {
+  targetSize: number
+  baseSize: number
+  rangeCount: number
+  diffDataBytes: number
+  usedReflink: boolean
+}
+
+/** Computes the file SHA-256 and concatenated 32-byte 4 KiB block hashes on a worker thread. */
+export declare function blockdiffBlockHashes(filePath: string): Promise<BlockdiffBlockHashesResult>
+
+/** Result of [`blockdiff_block_hashes`]. */
+export interface BlockdiffBlockHashesResult {
+  fileSize: number
+  blockSize: number
+  blockCount: number
+  fileSha256: string
+  /** Concatenated 32-byte SHA-256 digests, one per 4 KiB block. */
+  blockHashes: Buffer
+}
+
+/** Probed filesystem capabilities for blockdiff on a directory. */
+export interface BlockdiffCapabilities {
+  platform: string
+  fsType: string
+  blockMap: boolean
+  wholeFileClone: boolean
+  rangeClone: boolean
+  blockSize: number
+  clusterSize: number
+  recommendedEngine: BlockdiffActiveEngine
+  reason?: string
+}
+
+/** Creates a `.bdiff` file atomically on a worker thread. */
+export declare function blockdiffCreate(options: BlockdiffCreateOptions): Promise<BlockdiffCreateResult>
+
+/** Input options for [`blockdiff_create`]. */
+export interface BlockdiffCreateOptions {
+  /** Output path for the `.bdiff` file (written via temp file and atomic rename). */
+  bdiffOutput: string
+  /** Path to the target file to snapshot or compactify. */
+  targetFile: string
+  /** Optional path to the base file to diff against. */
+  baseFile?: string
+  /** Engine selection mode (default: `"auto"`). */
+  engine?: BlockdiffEngine
+  /** Optional concatenated 32-byte SHA-256 digests of the base file's 4 KiB blocks. */
+  baseBlockHashes?: Buffer
+  /** Base file size in bytes when `baseBlockHashes` is supplied without `baseFile`. */
+  baseSize?: number
+}
+
+/** Result returned by [`blockdiff_create`]. */
+export interface BlockdiffCreateResult {
+  engine: BlockdiffActiveEngine
+  targetSize: number
+  baseSize: number
+  rangeCount: number
+  diffDataBytes: number
+  bdiffFileBytes: number
+  sharedExtentsFound: boolean
+}
+
+/** Requested blockdiff engine selection mode. */
+export type BlockdiffEngine = 'auto' | 'metadata-only' | 'clone-base' | 'content'
+
+/** One filesystem extent returned when viewing a non-`.bdiff` file. */
+export interface BlockdiffExtentInfo {
+  logicalOffset: number
+  physicalOffset: number
+  length: number
+  shared: boolean
+  flags: string
+}
+
+/**
+ * Probes the filesystem containing `directory` and returns available blockdiff primitives and
+ * the recommended capture engine tier, on a worker thread.
+ */
+export declare function blockdiffProbe(directory: string): Promise<BlockdiffCapabilities>
+
+/** One byte range inside a `.bdiff` file. */
+export interface BlockdiffRangeInfo {
+  logicalOffset: number
+  length: number
+}
+
+/** Inspects a `.bdiff` header and ranges, or a regular file's filesystem extents, on a worker thread. */
+export declare function blockdiffView(inputPath: string, offset?: string | undefined | null): Promise<BlockdiffViewResult>
+
+/** Structured result of [`blockdiff_view`]. */
+export interface BlockdiffViewResult {
+  /** `"bdiff"` when inspecting a `.bdiff` file, or `"extents"` for a regular file's extent map. */
+  kind: string
+  file: string
+  targetSize?: number
+  baseSize?: number
+  totalBytes: number
+  count: number
+  ranges?: Array<BlockdiffRangeInfo>
+  extents?: Array<BlockdiffExtentInfo>
+  /** Upstream-compatible formatted human-readable output. */
+  formatted: string
+}
+
 export type CancelCause = 'user' | 'owner-close' | 'execution-timeout' | 'output-limit' | 'parent-handoff' | 'pause' | 'quit' | 'shutdown'
 
 export interface CancelReceipt {

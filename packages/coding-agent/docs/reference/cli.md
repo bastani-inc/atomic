@@ -10,7 +10,7 @@ atomic [options] [--] [@files...] [messages...]
 
 ## Option parsing rules
 
-- **Space-separated values:** Built-in CLI options require space-separated values (`--model gpt-4o`). Passing `--flag=value` (such as `--model=gpt-4o` or `--mode=json`) is not supported for built-in flags and fails with `Error: Unknown option`. Only extension-registered flags, `atomic auth print-bearer-token --min-expiry=...`, and `atomic blueprint cache-key --format=...` accept `=`.
+- **Space-separated values:** Built-in CLI options require space-separated values (`--model gpt-4o`). Passing `--flag=value` (such as `--model=gpt-4o` or `--mode=json`) is not supported for built-in flags and fails with `Error: Unknown option`. Only extension-registered flags, `atomic auth print-bearer-token --min-expiry=...`, `atomic blueprint cache-key --format=...`, and `atomic blockdiff` options (`--base=...`, `--engine=...`, `--expected-base-sha256=...`) accept `=`.
 - **End-of-options terminator (`--`):** Use `--` when positional prompt text begins with `-`, `--`, or `@`. Every argument after `--` is treated as literal message text rather than an option or `@file` argument:
 
 ```bash
@@ -473,6 +473,71 @@ Each entry includes a key, restore prefix, and paths. `--format github-output` (
 `atomic blueprint prebuild` restores the committed `HEAD` of `dir` (only committed files; untracked or ignored files such as `.env` are not copied) into a new restored worktree, runs its `initialize` and `maintenance` blueprints, and leaves the worktree idle for the next resume to claim. `--park` moves `"build"` paths from `resume.cache` into the seed directory saved by the `build` cache entry.
 
 Because `prebuild` executes project code, the project must be trusted or `--approve` (`-a`) must be passed (`--no-approve` / `-na` is not accepted). It prints restore and step timings on stderr, exits `2` on usage errors, and exits `1` if the project is untrusted, the checkout has no remote or has uncommitted changes to tracked files, or a step fails (keeping earlier worktrees and seeds). See [Prebuilt worktrees](/guides/resume-on-any-machine#prebuilt-worktrees).
+
+## Blockdiff commands {#blockdiff}
+
+```bash
+atomic blockdiff create <bdiff_output> <target_file> [--base <base_file>] [--engine auto|metadata-only|clone-base|content] [--json]
+atomic blockdiff apply <bdiff_input> <target_file> [--base <base_file>] [--expected-base-sha256 <hex>] [--json]
+atomic blockdiff view <input_file> [offset] [--json]
+atomic blockdiff probe [dir] [--json]
+```
+
+`atomic blockdiff` creates, applies, and inspects `.bdiff` files—a compact binary format that stores only the 4 KiB blocks where a file differs from a base file (or only the non-zero blocks of a sparse file when `--base` is omitted). Hosts that sleep and wake virtual machines can use `atomic blockdiff` directly to snapshot and restore VM disk images without copying unchanged blocks.
+
+### How engines are chosen
+
+Every engine produces and applies the exact same `.bdiff` file format, so a `.bdiff` created on one OS or filesystem can always be applied on another:
+
+| Engine | When selected by `--engine auto` | How it works |
+| --- | --- | --- |
+| `metadata-only` | Linux XFS (`reflink=1`), Linux btrfs, Windows ReFS (4 KiB clusters) | Reads filesystem extent maps (`FIEMAP` / retrieval pointers) and reflinks changed blocks without copying file data. |
+| `clone-base` | macOS APFS, Windows ReFS (64 KiB clusters) | Clones whole base files via copy-on-write on apply and copies only changed ranges. |
+| `content` | Linux ext4, tmpfs, overlayfs, XFS (`reflink=0`), Windows NTFS, other filesystems | Compares 4 KiB blocks by content and writes only differing blocks. |
+
+Pass `--engine metadata-only` if you want `create` to fail fast rather than fall back to reading file bytes on a filesystem without reflink support.
+
+### Examples
+
+Check which engine Atomic will use for a directory:
+
+```bash
+atomic blockdiff probe /var/lib/vms
+```
+
+Snapshot a VM disk image relative to its base image:
+
+```bash
+atomic blockdiff create session.bdiff vm1.img --base base.img
+```
+
+Rebuild a disk image from the base and diff, verifying the base file's SHA-256 checksum first:
+
+```bash
+atomic blockdiff apply session.bdiff vm2.img --base base.img \
+  --expected-base-sha256 "$(sha256sum base.img | awk '{print $1}')"
+```
+
+Compactify a sparse file (omitting zero holes) and restore it later without `--base`:
+
+```bash
+atomic blockdiff create compact.bdiff sparse-disk.img
+atomic blockdiff apply compact.bdiff restored-disk.img
+```
+
+Inspect a `.bdiff` file's header and ranges (or highlight the range covering a hex offset), or inspect a regular file's filesystem extents:
+
+```bash
+atomic blockdiff view session.bdiff
+atomic blockdiff view session.bdiff 0x10000
+atomic blockdiff view vm1.img
+```
+
+### Safety and exit codes
+
+- `create` and `apply` write to a temporary file in the output directory, sync it to disk, and atomically rename it into place, so an interrupted run never leaves a half-written file behind.
+- `apply` validates the `.bdiff` header, range alignment, bounds, file length, and the actual base file size (plus `--expected-base-sha256` when provided) before writing anything.
+- Exit codes: `0` on success, `1` on an I/O, verification, corrupt-input, or unsupported-engine error, and `2` on invalid CLI arguments.
 
 ## Environment variables
 

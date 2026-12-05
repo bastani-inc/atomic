@@ -1113,11 +1113,109 @@ jobs:
           bunx mintlify@4.2.731 validate
           bunx mintlify@4.2.731 broken-links
 
+  blockdiff-xfs:
+    name: blockdiff-xfs (linux-x64)
+    needs: model-data
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: namespace-profile-atomic-ci-linux-amd64-4x8;overrides.cache-tag=bastani-inc.atomic.ci.blockdiff-xfs.linux-amd64
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          lfs: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - name: Week for the native bindings cache key
+        id: week
+        shell: bash
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+      - name: Restore native bindings built from these sources
+        id: natives
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: packages/natives/native/*.node
+          key: atomic-natives-linux-x64-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
+      - name: Install Rust toolchain
+        id: rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        continue-on-error: true
+        timeout-minutes: 4
+        with:
+          toolchain: stable
+      - name: Retry Rust toolchain install
+        if: steps.rust.outcome == 'failure'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        timeout-minutes: 4
+        with:
+          toolchain: stable
+      - name: Configure Namespace dependency and Rust build cache
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
+        with:
+          spacectl-version: 0.12.3
+          cache: npm,rust
+      - name: Mount loopback XFS with reflink=1
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v mkfs.xfs >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq xfsprogs
+          fi
+          img="$RUNNER_TEMP/blockdiff-xfs.img"
+          mnt="$RUNNER_TEMP/blockdiff-xfs-mnt"
+          rm -f "$img"
+          mkdir -p "$mnt"
+          truncate -s 512M "$img"
+          mkfs.xfs -m reflink=1 -f "$img"
+          sudo mount -o loop "$img" "$mnt"
+          sudo chown "$(id -u):$(id -g)" "$mnt"
+          xfs_info "$mnt"
+          echo "ATOMIC_BLOCKDIFF_XFS_DIR=$mnt" >> "$GITHUB_ENV"
+      - name: Rust blockdiff tests on loopback XFS
+        run: |
+          cargo test --locked -p blockdiff -- --nocapture
+          cargo test --locked -p atomic-natives --lib blockdiff -- --nocapture
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+      - name: Build @bastani/atomic-schema and @bastani/atomic-telemetry
+        run: npm --workspace=@bastani/atomic-schema --workspace=@bastani/atomic-telemetry run build && npm --workspace=@bastani/atomic-schema --workspace=@bastani/atomic-telemetry run build:bundle
+      - name: Download this run's model data
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: model-data
+          path: packages/ai/src/providers/data
+      - name: Build @bastani/atomic-ai
+        run: npm run build:offline --workspace=@bastani/atomic-ai && npm run build:bundle --workspace=@bastani/atomic-ai
+      - name: Build @bastani/atomic-tui, @bastani/atomic-agent-core and @bastani/atomic-codemode
+        run: npm --workspace=@bastani/atomic-tui --workspace=@bastani/atomic-agent-core --workspace=@bastani/atomic-codemode run build && npm --workspace=@bastani/atomic-tui --workspace=@bastani/atomic-agent-core run build:bundle
+      - name: Build native bindings
+        if: steps.natives.outputs.cache-hit != 'true'
+        run: npm --workspace=@bastani/atomic-natives run build
+      - name: Build @bastani/atomic package
+        working-directory: packages/coding-agent
+        run: npm run build
+      - name: Node and CLI blockdiff tests on loopback XFS
+        run: |
+          npm run test:unit -- test/unit/blockdiff-native.test.ts
+          npx --workspace=@bastani/atomic vitest --run test/blockdiff-command.test.ts
+      - name: Unmount loopback XFS
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${ATOMIC_BLOCKDIFF_XFS_DIR:-}" ] && mountpoint -q "$ATOMIC_BLOCKDIFF_XFS_DIR"; then
+            sudo umount "$ATOMIC_BLOCKDIFF_XFS_DIR"
+          fi
+
   test:
     # GitHub counts a skipped required check as satisfied, so in a draft this job is skipped under another name and
     # never reports the required context; see docs/ci.md ("Draft pull requests").
     name: ${{ github.event.pull_request.draft && 'test (draft, runs when marked ready)' || 'test (all platforms)' }}
-    needs: [model-data, unit-tests, integration-tests, storage-conformance, agent-suite, packages-suite, release-archive, static-checks]
+    needs: [model-data, unit-tests, integration-tests, storage-conformance, agent-suite, packages-suite, release-archive, static-checks, blockdiff-xfs]
     if: ${{ always() && !github.event.pull_request.draft }}
     runs-on: namespace-profile-atomic-ci-linux-amd64-4x8;overrides.cache-tag=bastani-inc.atomic.ci.result-gate.linux-amd64
     timeout-minutes: 1

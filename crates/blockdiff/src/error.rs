@@ -1,0 +1,86 @@
+// Adapted from CognitionAI/blockdiff (https://github.com/CognitionAI/blockdiff)
+// Pinned commit: 8d10a60bfb31a9dd773843395e9ab3d7bb6dff9c
+// Change from upstream: introduce typed error variants so library and N-API callers
+// can distinguish unsupported filesystem capabilities from corrupt inputs and I/O failures.
+
+use std::fmt;
+use std::io;
+
+/// Typed errors returned by blockdiff operations.
+#[derive(Debug)]
+pub enum BlockdiffError {
+	/// The requested engine or OS/filesystem primitive is unavailable here.
+	Unsupported { reason: String },
+	/// The `.bdiff` input violates the format specification or is truncated/corrupt.
+	Corrupt { reason: String },
+	/// The supplied base file's length does not match `header.base_size`.
+	BaseSizeMismatch { expected: u64, actual: u64 },
+	/// The supplied base file's SHA-256 digest does not match the caller's expected hash.
+	BaseHashMismatch { expected: String, actual: String },
+	/// A source file has unsafe or unsupported extent flags (for example `DELALLOC` or `DATA_INLINE`).
+	UnsafeFileState { offset: u64, flag: &'static str, message: &'static str },
+	/// Invalid arguments supplied by the caller.
+	InvalidInput { reason: String },
+	/// An operating system or filesystem I/O failure.
+	Io { context: String, source: io::Error },
+}
+
+impl BlockdiffError {
+	/// Stable machine-readable error code for FFI and CLI callers.
+	pub fn code(&self) -> &'static str {
+		match self {
+			Self::Unsupported { .. } => "UNSUPPORTED",
+			Self::Corrupt { .. } => "CORRUPT",
+			Self::BaseSizeMismatch { .. } => "BASE_SIZE_MISMATCH",
+			Self::BaseHashMismatch { .. } => "BASE_HASH_MISMATCH",
+			Self::UnsafeFileState { .. } => "UNSAFE_FILE_STATE",
+			Self::InvalidInput { .. } => "INVALID_INPUT",
+			Self::Io { .. } => "IO",
+		}
+	}
+
+	pub fn unsupported(reason: impl Into<String>) -> Self {
+		Self::Unsupported { reason: reason.into() }
+	}
+
+	pub fn corrupt(reason: impl Into<String>) -> Self {
+		Self::Corrupt { reason: reason.into() }
+	}
+
+	pub fn invalid_input(reason: impl Into<String>) -> Self {
+		Self::InvalidInput { reason: reason.into() }
+	}
+
+	pub fn io(context: impl Into<String>, source: io::Error) -> Self {
+		Self::Io { context: context.into(), source }
+	}
+}
+
+impl fmt::Display for BlockdiffError {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::Unsupported { reason } => write!(f, "Unsupported: {reason}"),
+			Self::Corrupt { reason } => write!(f, "Corrupt bdiff file: {reason}"),
+			Self::BaseSizeMismatch { expected, actual } => {
+				write!(f, "Base file size mismatch: bdiff expects {expected} bytes, got {actual} bytes")
+			},
+			Self::BaseHashMismatch { expected, actual } => {
+				write!(f, "Base file checksum mismatch: expected {expected}, got {actual}")
+			},
+			Self::UnsafeFileState { offset, flag, message } => {
+				write!(f, "Unsafe file state: extent at offset {offset:#x} has {flag} flag. {message}.")
+			},
+			Self::InvalidInput { reason } => write!(f, "Invalid input: {reason}"),
+			Self::Io { context, source } => write!(f, "{context}: {source}"),
+		}
+	}
+}
+
+impl std::error::Error for BlockdiffError {
+	fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+		match self {
+			Self::Io { source, .. } => Some(source),
+			_ => None,
+		}
+	}
+}

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `atomic blockdiff create|apply|view|probe` CLI commands for creating, applying, inspecting, and probing block-level `.bdiff` file diffs (adapted from [CognitionAI/blockdiff](https://github.com/CognitionAI/blockdiff) at commit `8d10a60bfb31a9dd773843395e9ab3d7bb6dff9c`). Uses metadata-only CoW extent diffing on Linux XFS (`reflink=1`)/btrfs and Windows ReFS (4 KiB clusters), clone-base acceleration on macOS APFS and Windows ReFS (64 KiB clusters), and portable 4 KiB content diffing elsewhere, with strict input validation and atomic temp-file writes.
+
 ## [0.10.31] - 2026-12-05
 
 Atomic keeps Intercom responsive when brokers share PostgreSQL.

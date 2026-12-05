@@ -21,6 +21,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 name = "atomic-natives"
 version = "0.0.0"
 dependencies = [
+ "blockdiff",
  "dashmap",
  "getrandom",
  "globset",
@@ -61,6 +62,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+]
+
+[[package]]
+name = "blockdiff"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "sha2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
