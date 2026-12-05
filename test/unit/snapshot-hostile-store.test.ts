@@ -513,6 +513,23 @@ describe("claimed sizes on a fresh machine", () => {
 	}, 60_000);
 
 	test.skipIf(!canMeasurePeakMemory())(
+		"a manifest far larger than any saved snapshot is refused without reading it into memory",
+		async () => {
+			const c = new HostileCase({ warmCache: true });
+			c.gen2.attestation = "x".repeat(192 * MIB);
+			c.commit();
+			c.gen2.attestation = undefined;
+			const rssBefore = residentBytes("VmRSS");
+			writeFileSync("/proc/self/clear_refs", "5");
+			const { value, error } = await outcomeOf(runOperation(c, "restore"));
+			const growth = residentBytes("VmHWM") - rssBefore;
+			assert.ok(error instanceof SnapshotError, `restore returned ${value?.status}`);
+			assert.ok(growth < 64 * MIB, `peak memory grew by ${Math.round(growth / MIB)} MiB reading one manifest`);
+		},
+		120_000,
+	);
+
+	test.skipIf(!canMeasurePeakMemory())(
 		"restoring large chunks never holds a whole chunk in memory",
 		async () => {
 			const c = new HostileCase({ warmCache: true });
