@@ -1508,14 +1508,12 @@ On Windows, the native module reads directory ownership and access lists directl
     isWorkspaceConfigError, isWorkspaceBindingError, isWorkspacePublicationError, isWorkspaceRestoreError
     isWorkspaceSandboxError, isWorkspaceTimeoutError
 
-    // Worktree snapshots and snapshot object storage
+    // Worktree snapshots
     prepareSnapshotBase, ensureSnapshotBase, verifyLocalBaseCache, initSnapshotWorktree
     saveSnapshot, restoreSnapshot, rollbackSnapshot, forkSnapshot
     listSnapshotGenerations, snapshotHead, snapshotStatus
-    openSnapshotObjectStore, probeSnapshotStorage, collectSnapshotStoreGarbage, publishSnapshot
     SnapshotError, isSnapshotError
-    SnapshotConfigError, isSnapshotConfigError
-    SnapshotStoreError, isSnapshotStoreError, isRetryableSnapshotStoreError
+    SNAPSHOT_POINTER_CUSTOM_TYPE, LEGACY_SNAPSHOT_TOMBSTONE_TYPE, type SessionSnapshotPointer
 
     // Intercom policies and errors
     IntercomPolicyError, MAX_INTERCOM_REACHABLE_GROUPS

@@ -8,7 +8,7 @@ Use this reference if you integrate Atomic's disk-image worktree snapshots from 
 
 ## Effective-on gate and provenance
 
-Across the SDK, RPC, CLI, environment variables, and `settings.json`, worktree snapshots follow one rule: snapshots are effectively on (`enabled: true` in status and `get_state.snapshots`) only when requested on (`requested: true`) and backed by valid, configured snapshot storage (`snapshots.storage`). Otherwise `enabled` is `false`, Atomic writes no snapshot data anywhere, reports one plain notice naming the fix for the active surface (with `configError: { code, message }`), and continues the session normally.
+Across the SDK, RPC, CLI, environment variables, and `settings.json`, worktree snapshots follow one rule: `enabled` records whether snapshots were requested on, and `active` records whether snapshots are effectively on (`true` only when `enabled` is `true` and valid `snapshots.storage` is configured). When `active` is `false`, Atomic writes no snapshot data anywhere, reports one plain notice naming which surface turned snapshots on and leading with that surface's fix (with `configError: { code, message }`), and continues the session normally.
 
 Every provenance field (`source`, `storageSource`, `baseStorageSource`, `chainSource`, `engineSource`, `imageSizeBytesSource`, `maxDiffBytesSource`, `chunkSizeBytesSource`, `compressionSource`, `keepGenerationsSource`, `baseCacheDirSource`, `imageDirSource`, `mountHelperSource`) uses one lowercase enum: `"rpc"`, `"sdk"`, `"cli"`, `"env"`, `"project"`, `"global"`, or `"default"`.
 
@@ -28,7 +28,7 @@ Every worktree snapshot operation is exposed consistently across the CLI, TypeSc
 | List retained generations | `list` | `listSnapshotGenerations` | `list_snapshots` |
 | Roll back to an earlier generation | `rollback --generation N [--force]` | `rollbackSnapshot` | `rollback_snapshot` |
 | Fork a stored generation or local edits | `fork (--from-chain SRC_CHAIN_ID \| --new-chain)` | `forkSnapshot` | `fork_snapshot` |
-| Collect unreferenced storage objects | `collect [--dry-run] [--grace SECONDS] [--no-active-writers]` | `collectSnapshotStoreGarbage` | None (operator CLI or SDK) |
+| Collect unreferenced storage objects | `collect [--dry-run] [--grace SECONDS] [--no-active-writers]` | None (CLI) | None (CLI) |
 
 ## Standalone SDK functions
 
@@ -123,7 +123,7 @@ The following table summarizes each standalone snapshot function exported from `
 | `forkSnapshot(options)` | Creates generation 1 of a target chain either from a stored generation (`fromChain`, optional `fromSnapshots` for cross-prefix forks, copying base and chunks before publishing) or from this worktree's current local image (`newChain: true`). Refuses if the target chain already has a live head. | Returns `ForkSnapshotReport`. Throws `SnapshotError` (`chain-conflict` if target exists) on failure. |
 | `listSnapshotGenerations(options)` | Reads the chain head and its manifest generation history without modifying storage. | Returns `{ chain, head?, generations }`. |
 | `snapshotHead(options)` | Checks whether the local worktree matches the store head and returns head metadata (including opaque `attestation`) without uploading. | Returns `SnapshotHeadReport` (never throws on `snapshots-off` or missing storage). |
-| `snapshotStatus(options)` | Resolves requested (`requested`) and effective (`enabled`) snapshot state, storage URLs, engine/filesystem probe, size limits, compression, turn-end support, behind-head warning, removed pre-0.11 setting notices, and last snapshot. | Returns `SnapshotStatusReport`. |
+| `snapshotStatus(options)` | Resolves requested (`enabled`) and effective (`active`) snapshot state, storage URLs, engine/filesystem probe, size limits, compression, turn-end support, behind-head warning, removed pre-0.11 setting notices, `configError`, and last snapshot. | Returns `SnapshotStatusReport`. |
 
 ### SDK options and behaviors
 
@@ -170,7 +170,7 @@ The following methods and options integrate snapshots into a live `AgentSession`
 
 - **`createAgentSession({ snapshots, ... })`:** Accepts `SnapshotSdkOptions` (including `credential` / `baseCredential` callbacks and `mountController`) and returns `{ session, ..., snapshotRestore }`. Missing or invalid snapshot storage never rejects `createAgentSession`; it reports a `conversation-only` restore outcome and emits one plain notice so the session stays usable.
 - **`session.snapshots.save({ reason?, stopBackgroundWork?, newChain?, signal? })`:** Refuses with `busy` while a turn is streaming, optionally stops background subagents and shells first (`stopBackgroundWork: true`), uploads durably, appends a small `custom` `"atomic.snapshot"` pointer to the session, and emits `snapshot_saved` or `snapshot_save_failed`.
-- **`session.snapshots.status()` and `session.snapshots.head({ signal? })`:** Inspect requested (`requested`) and effective (`enabled`) snapshot settings and head alignment for the live session.
+- **`session.snapshots.status()` and `session.snapshots.head({ signal? })`:** Inspect requested (`enabled`) and effective (`active`) snapshot settings and head alignment for the live session.
 - **`session.close({ snapshots: "save" | "skip", signal? })`:** Stops background work, saves a final `"release"` snapshot when `snapshots: "save"`, and disposes the session.
 - **Automatic turn-end capture:** Runs after file-writing turns only when a quick point-in-time copy is available: on Linux when the image directory supports reflink copies (probed directly in `snapshots.imageDir`), or when a host `mountHelper` or SDK `mountController` implements `checkpoint`. On Linux directories without reflink (ext4, XFS `reflink=0`, tmpfs, NFS, SMB), Windows, and macOS, turn-end capture stays off (`turnEndSupported: false`); snapshots save when the session sleeps or closes (`session.close({ snapshots: "save" })`).
 
@@ -185,10 +185,10 @@ The following table lists every snapshot command and streamed event in RPC mode:
 | `list_snapshots` | `{ "type": "list_snapshots", "chain"? }` | Returns `{ chain, head?, generations }` for the active or named chain. |
 | `rollback_snapshot` | `{ "type": "rollback_snapshot", "to": NUMBER_OR_ID, "chain"? }` | Rolls back the active or named chain to generation `to`, mounting before publishing `head + 1`. |
 | `fork_snapshot` | `{ "type": "fork_snapshot", "fromChain"?, "newChain"?, "generation"?, "snapshotId"?, "chain"? }` | Forks a stored generation or the current local worktree into generation 1 of a target chain. |
-| `get_state` | `data.snapshots` | Reports `requested`, `enabled` (effective: `true` only when requested on and backed by valid storage), `source`, `storage`, `storageType`, `storageSource`, `chain`, `chainSource`, `engine`, non-secret `credential` summary, `last` snapshot info, and `configError` when misconfigured. |
+| `get_state` | `data.snapshots` | Reports `enabled` (requested), `active` (effective: `true` only when `enabled` is `true` and valid storage is configured), `source`, `storage`, `storageType`, `storageSource`, `chain`, `chainSource`, `engine`, non-secret `credential` summary, `last` snapshot info, and `configError` when misconfigured. |
 | `snapshot_saved` | `{ "type": "snapshot_saved", "reason", "report" }` | Emitted after every durable save (automatic turn-end, manual, or release). |
-| `snapshot_save_failed` | `{ "type": "snapshot_save_failed", "reason", "report" }` | Emitted when a save fails, conflicts, or is rejected as `busy` (`report.error` serializes `{ name, code, message, retryable, conflict?, headGeneration?, expectedGeneration?, headUpdatedAt? }`). |
-| `snapshot_restored` | `{ "type": "snapshot_restored", "report" }` | Emitted once per session after the mode binds, carrying the session open report (`restored`, `current`, `none`, or `conversation-only` with `why` and `message`). For restore progress updates in the SDK, pass `onProgress` to `restoreSnapshot`. |
+| `snapshot_save_failed` | `{ "type": "snapshot_save_failed", "reason", "report", "notice"? }` | Emitted once per error code (until a save succeeds or `set_snapshots` changes settings) when a save fails, conflicts, or is rejected as `busy`; carries optional `notice` and `report.error` (`{ name, code, message, retryable, conflict?, headGeneration?, expectedGeneration?, headUpdatedAt? }`). |
+| `snapshot_restored` | `{ "type": "snapshot_restored", "report", "notice"? }` | Emitted once per session after a mode subscribes, carrying the session open report (`restored`, `current`, `none`, or `conversation-only` with `why` and `message`) plus optional `notice` (the line shown in interactive mode or written to stderr in print mode). For restore progress updates in the SDK, pass `onProgress` to `restoreSnapshot`. |
 
 ## `SnapshotError` codes {#errors}
 

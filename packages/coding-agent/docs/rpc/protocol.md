@@ -251,7 +251,7 @@ Key fields on `data`:
 - `compactionReason` / `compactionStartedAt`: present only while `isCompacting` is `true`, reporting why compaction started and its start timestamp in Unix epoch milliseconds.
 - `projectTrusted`: current project trust state (`true` or `false`; omitted while undecided). `pendingProjectResourcesTrusted` appears only during deferred interactive-engine startup while trust is pending.
 - `resourceErrors` / `resourceWarnings`: extension load failures and warnings from the last startup or reload.
-- `snapshots`: requested and effective worktree snapshot configuration (`{ requested, enabled, source, storage?, storageType?, storageSource, chain?, chainSource?, engine, credential?: { type, expiresAt?, source }, last?: { snapshotId, savedAt, generation, baseId?, engine? }, configError?: { code, message } }`). `enabled` is `true` only when `requested` is `true` and valid storage is configured. Secrets are never included.
+- `snapshots`: requested and effective worktree snapshot configuration (`{ enabled, active, source, storage?, storageType?, storageSource, chain?, chainSource?, engine, credential?: { type, expiresAt?, source }, last?: { snapshotId, savedAt, generation, baseId?, engine? }, configError?: { code, message } }`). `enabled` is the requested setting; `active` is `true` only when `enabled` is `true` and valid storage is configured. Secrets are never included.
 - `resourceContextWarnings`: context and system prompt files (`AGENTS.md`, `CLAUDE.md`, `SYSTEM.md`, `APPEND_SYSTEM.md`) the last startup or reload found but could not read, one message each.
 - `resourceOverlaps`: array of `{ resourceType: "tool" | "command" | "prompt" | "flag" | "shortcut", name: string, bundled: SourceInfo, inherited: SourceInfo }` diagnostics when a bundled resource overlaps an inherited one.
 - `resourceExtensions`: loaded extension descriptors (`{ path: string, sourceInfo?: SourceInfo, hidden: boolean }`).
@@ -282,7 +282,7 @@ Configure worktree snapshots for the current session (default, `persist: false`)
 
 Supported options:
 
-- `enabled` (optional boolean): request worktree snapshots on or off. Snapshots are effectively on (`enabled: true` in `get_state.snapshots`) only when valid storage is also configured.
+- `enabled` (optional boolean): request worktree snapshots on or off. Snapshots are effectively on (`active: true` in `get_state.snapshots`) only when valid storage is also configured.
 - `storage` (optional string or `null`): credential-free snapshot storage URL (`az://`, `abfss://`, `https://...`, `s3://`, `gs://`, or `file://`), or `null` to clear.
 - `chain` (optional string or `null`): explicit chain key for this session, or `null` to clear.
 - `credential` (optional object): in-memory host-supplied credential (`azure-sas`, `aws-session`, or `gcs-token`). Never written to disk or echoed back.
@@ -1983,8 +1983,8 @@ Events stream to stdout as JSON lines. Most events carry no `id`. Shell updates 
 | `summarization_retry_finished` | Branch-summary retry loop completed |
 | `task_cleanup_quarantined` | Background task cleanup failed and was quarantined (`taskId`, `resources`) |
 | `snapshot_saved` | Worktree snapshot saved durably (`reason`, `report`) |
-| `snapshot_save_failed` | Worktree snapshot save failed, conflicted, or was skipped (`reason`, `report`) |
-| `snapshot_restored` | Worktree snapshot open report emitted once per session after binding (`report`) |
+| `snapshot_save_failed` | Worktree snapshot save failed, conflicted, or was skipped; emitted once per error code (`reason`, `report`, optional `notice`) |
+| `snapshot_restored` | Worktree snapshot open report emitted once per session after a mode subscribes (`report`, optional `notice`) |
 | `extension_error` | Extension threw an error or failed to load |
 | `shutdown_error` | Session disposal failed during shutdown (last line before exit) |
 | `blueprint_build_waiting` | Resume is waiting on another process's blueprint build of the same worktree (may arrive before the first response) |
