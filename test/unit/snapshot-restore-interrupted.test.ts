@@ -1,0 +1,326 @@
+import assert from "node:assert/strict";
+import { type ChildProcess, spawn } from "node:child_process";
+import {
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { afterEach, describe, test } from "vitest";
+import { markImageClean, readBackingFileStamp } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
+import {
+	initSnapshotWorktree,
+	prepareSnapshotBase,
+	restoreSnapshot,
+	SnapshotError,
+	type SnapshotMountController,
+	saveSnapshot,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
+import {
+	readChainMarker,
+	readRestoreMarker,
+	resolveWorktreeStateDir,
+	writeRestoreMarker,
+} from "../../packages/coding-agent/src/core/snapshots/markers.js";
+import { restoreSlotLockPath } from "../../packages/coding-agent/src/core/snapshots/restore-slot.js";
+
+const IMAGE_BYTES = 16 * 1024 * 1024;
+const BLOCK = 4096;
+const CHAIN = "interrupted";
+const tempDirs: string[] = [];
+const children: ChildProcess[] = [];
+
+afterEach(() => {
+	for (const child of children.splice(0)) child.kill("SIGKILL");
+	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+interface Gate {
+	readonly reached: Promise<void>;
+	open(): void;
+}
+
+function gate(): Gate & { arrive(): Promise<void> } {
+	let arrived!: () => void;
+	let release!: () => void;
+	const reached = new Promise<void>((resolveReached) => {
+		arrived = resolveReached;
+	});
+	const opened = new Promise<void>((resolveOpened) => {
+		release = resolveOpened;
+	});
+	return {
+		reached,
+		open: () => release(),
+		arrive: async () => {
+			arrived();
+			await opened;
+		},
+	};
+}
+
+function mountController(hooks: { unmountGate?: () => Promise<void> } = {}) {
+	const mounted = new Map<string, string>();
+	const controller: SnapshotMountController = {
+		async createImage({ imagePath, sizeBytes }) {
+			writeFileSync(imagePath, Buffer.alloc(sizeBytes, 0));
+		},
+		async mount({ imagePath, mountPoint }) {
+			mkdirSync(mountPoint, { recursive: true });
+			mounted.set(resolve(mountPoint), resolve(imagePath));
+		},
+		async unmount({ mountPoint }) {
+			await hooks.unmountGate?.();
+			mounted.delete(resolve(mountPoint));
+		},
+		async isMounted(mountPoint) {
+			return mounted.has(resolve(mountPoint));
+		},
+		async mountedImagePath(mountPoint) {
+			return mounted.get(resolve(mountPoint));
+		},
+	};
+	return { controller, mounted };
+}
+
+function writeBlock(imagePath: string, offset: number, fill: number): void {
+	const data = readFileSync(imagePath);
+	data.fill(fill, offset, offset + BLOCK);
+	writeFileSync(imagePath, data);
+}
+
+function blockOf(imagePath: string, offset: number): Buffer {
+	return readFileSync(imagePath).subarray(offset, offset + BLOCK);
+}
+
+/** Chain at generation 2 saved from worktree A, with worktree B restored at generation 1 (behind head). */
+async function behindHeadWorktree(hooks: { unmountGate?: () => Promise<void> } = {}) {
+	const root = mkdtempSync(join(tmpdir(), "snap-interrupted-"));
+	tempDirs.push(root);
+	const storeDir = join(root, "store");
+	mkdirSync(storeDir, { recursive: true });
+	const mount = mountController(hooks);
+	const snapshots = {
+		on: true,
+		storage: pathToFileURL(storeDir).toString(),
+		imageSizeBytes: IMAGE_BYTES,
+		baseCacheDir: join(root, "bases"),
+		imageDir: join(root, "images"),
+		mountController: mount.controller,
+	};
+	const common = { agentDir: join(root, "agent"), env: {}, snapshots };
+	const prepared = await prepareSnapshotBase({
+		imageSizeBytes: IMAGE_BYTES,
+		envHash: "sha256:interrupted",
+		...common,
+	});
+	const workA = join(root, "work-a");
+	const workB = join(root, "work-b");
+	const init = await initSnapshotWorktree({ cwd: workA, baseId: prepared.base.baseId, chain: CHAIN, ...common });
+	writeBlock(init.imagePath, BLOCK, 0x10);
+	assert.equal((await saveSnapshot({ cwd: workA, chain: CHAIN, ...common })).saved, true);
+	const woke = await restoreSnapshot({ cwd: workB, chain: CHAIN, ...common });
+	if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+	writeBlock(init.imagePath, BLOCK, 0x20);
+	assert.equal((await saveSnapshot({ cwd: workA, chain: CHAIN, ...common })).saved, true);
+	const { stateDir } = await resolveWorktreeStateDir(snapshots.imageDir, workB);
+	return { root, mount, common, workB, imageB: woke.imagePath, stateDir };
+}
+
+function backupsBeside(imagePath: string): string[] {
+	return readdirSync(dirname(imagePath)).filter((name) => name.startsWith(".atomic-restore-prev-"));
+}
+
+/** Leaves worktree B as a restore that crashed right after placing its replacement image, before mounting it. */
+async function crashAfterInstall(env: Awaited<ReturnType<typeof behindHeadWorktree>>): Promise<string> {
+	await env.mount.controller.unmount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
+	const originalStamp = await readBackingFileStamp(env.imageB);
+	const backup = join(dirname(env.imageB), ".atomic-restore-prev-1-crashed.img");
+	renameSync(env.imageB, backup);
+	copyFileSync(backup, env.imageB);
+	writeBlock(env.imageB, BLOCK, 0x20);
+	await writeRestoreMarker(env.stateDir, {
+		version: 2,
+		chain: CHAIN,
+		snapshotId: "snap-crashed",
+		generation: 2,
+		targetImagePath: env.imageB,
+		backupImagePath: backup,
+		phase: "installed",
+		originalStamp,
+		originalClean: true,
+		installedStamp: await markImageClean(env.imageB),
+		startedAt: new Date().toISOString(),
+	});
+	return backup;
+}
+
+describe("a restore interrupted part way never overwrites what it didn't make", () => {
+	test("a crash after the swap was announced but before anything moved keeps a later edit to the image", async () => {
+		const env = await behindHeadWorktree();
+		await writeRestoreMarker(env.stateDir, {
+			version: 2,
+			chain: CHAIN,
+			snapshotId: "snap-crashed",
+			generation: 2,
+			targetImagePath: env.imageB,
+			backupImagePath: join(dirname(env.imageB), ".atomic-restore-prev-1-never-made.img"),
+			phase: "swapping",
+			startedAt: new Date().toISOString(),
+		});
+		writeBlock(env.imageB, BLOCK * 3, 0x77);
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+			(error) => error instanceof SnapshotError && error.code === "chain-conflict",
+		);
+		assert.deepEqual(blockOf(env.imageB, BLOCK * 3), Buffer.alloc(BLOCK, 0x77));
+	});
+
+	test("a crash after the replacement was placed finishes on retry and puts nothing aside for good", async () => {
+		const env = await behindHeadWorktree();
+		const backup = await crashAfterInstall(env);
+
+		const retried = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+
+		assert.equal(retried.status, "restored");
+		if (retried.status !== "restored") throw new Error("unreachable");
+		assert.equal(retried.generation, 2);
+		assert.deepEqual(blockOf(env.imageB, BLOCK), Buffer.alloc(BLOCK, 0x20));
+		assert.equal(existsSync(backup), false);
+		assert.deepEqual(backupsBeside(env.imageB), []);
+		assert.equal(await readRestoreMarker(env.stateDir), undefined);
+		assert.equal((await readChainMarker(env.stateDir))?.generation, 2);
+	});
+
+	test("a crash after the replacement was placed, then a write to it, keeps both images and names both", async () => {
+		const env = await behindHeadWorktree();
+		const backup = await crashAfterInstall(env);
+		writeBlock(env.imageB, BLOCK * 5, 0x55);
+		const backupBytes = readFileSync(backup);
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+			(error) =>
+				error instanceof SnapshotError &&
+				error.code === "chain-conflict" &&
+				error.message.includes(`The image at that path is the restored generation 2 of chain "${CHAIN}"`) &&
+				error.message.includes(`your previous image is kept at "${backup}"`),
+		);
+		assert.deepEqual(blockOf(env.imageB, BLOCK * 5), Buffer.alloc(BLOCK, 0x55));
+		assert.deepEqual(readFileSync(backup), backupBytes);
+		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, backup);
+	});
+
+	test("a crash after the original was moved aside puts it back and still counts it as saved", async () => {
+		const env = await behindHeadWorktree();
+		await env.mount.controller.unmount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
+		const originalStamp = await readBackingFileStamp(env.imageB);
+		const backup = join(dirname(env.imageB), ".atomic-restore-prev-1-moved.img");
+		renameSync(env.imageB, backup);
+		await writeRestoreMarker(env.stateDir, {
+			version: 2,
+			chain: CHAIN,
+			snapshotId: "snap-crashed",
+			generation: 2,
+			targetImagePath: env.imageB,
+			backupImagePath: backup,
+			phase: "swapping",
+			originalStamp,
+			originalClean: true,
+			startedAt: new Date().toISOString(),
+		});
+
+		const retried = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+
+		assert.equal(retried.status, "restored");
+		assert.deepEqual(blockOf(env.imageB, BLOCK), Buffer.alloc(BLOCK, 0x20));
+		assert.deepEqual(backupsBeside(env.imageB), []);
+		assert.equal(await readRestoreMarker(env.stateDir), undefined);
+	});
+
+	test("a marker that doesn't name this target never moves the backup it names", async () => {
+		const env = await behindHeadWorktree();
+		await env.mount.controller.unmount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
+		const stray = join(dirname(env.imageB), ".atomic-restore-prev-1-unbound.img");
+		renameSync(env.imageB, stray);
+		const strayBytes = readFileSync(stray);
+		await writeRestoreMarker(env.stateDir, {
+			version: 2,
+			chain: CHAIN,
+			snapshotId: "snap-unbound",
+			generation: 2,
+			backupImagePath: stray,
+			phase: "swapping",
+			startedAt: new Date().toISOString(),
+		});
+
+		await restoreSnapshot({ cwd: env.workB, chain: CHAIN, force: true, ...env.common }).catch(() => undefined);
+
+		assert.equal(existsSync(stray), true);
+		assert.deepEqual(readFileSync(stray), strayBytes);
+	});
+});
+
+describe("one restore into an image at a time", () => {
+	test("a second restore into the same image while one runs is refused as busy and changes nothing", async () => {
+		const held = gate();
+		let armed = false;
+		const env = await behindHeadWorktree({
+			unmountGate: async () => {
+				if (!armed) return;
+				armed = false;
+				await held.arrive();
+			},
+		});
+		armed = true;
+		const running = restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+		await held.reached;
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+			(error) => error instanceof SnapshotError && error.code === "busy" && error.retryable === true,
+		);
+		held.open();
+		assert.equal((await running).status, "restored");
+	});
+
+	test("the lock dies with its holder: a restore proceeds once the holding process is killed", async () => {
+		const env = await behindHeadWorktree();
+		const nativeIndex = fileURLToPath(new URL("../../packages/natives/native/index.js", import.meta.url));
+		const holder = spawn(
+			process.execPath,
+			[
+				"-e",
+				`const lock = require(${JSON.stringify(nativeIndex)}).tryAdvisoryLock(${JSON.stringify(restoreSlotLockPath(env.imageB))}, 0);` +
+					`if (!lock) process.exit(3); process.stdout.write("locked\\n"); setInterval(() => {}, 1000);`,
+			],
+			{ stdio: ["ignore", "pipe", "inherit"] },
+		);
+		children.push(holder);
+		await new Promise<void>((resolveLocked, rejectLocked) => {
+			holder.stdout!.on("data", (chunk: Buffer) => {
+				if (chunk.toString().includes("locked")) resolveLocked();
+			});
+			holder.on("exit", (code) => rejectLocked(new Error(`lock holder exited with ${code}`)));
+		});
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+			(error) => error instanceof SnapshotError && error.code === "busy",
+		);
+
+		const exited = new Promise((resolveExit) => holder.once("exit", resolveExit));
+		holder.kill("SIGKILL");
+		await exited;
+		assert.equal((await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common })).status, "restored");
+	});
+});

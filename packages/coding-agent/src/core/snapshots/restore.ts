@@ -71,12 +71,14 @@ import {
 	resolveWorktreeStateDir,
 	sweepStaleImageTempFiles,
 	sweepStalePidTempEntries,
-	withRestoreSlotLock,
+	type WorktreeChainMarker,
+	type WorktreeRestoreMarker,
 	worktreeIdForMountPoint,
 	writeChainMarker,
 	writeRestoreMarker,
 } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
+import { lockRestoreSlot, moveNoReplace, type RestoreSlotLock, sameFileContentStamp } from "./restore-slot.js";
 import {
 	type BlockdiffImageManifestV3,
 	type ForkSnapshotOptions,
@@ -85,6 +87,7 @@ import {
 	type RollbackSnapshotOptions,
 	SnapshotError,
 	type SnapshotGenerationRecord,
+	type SnapshotMountController,
 	type SnapshotRestorePhase,
 	type SnapshotRestoreProgress,
 	type SnapshotRestoreReport,
@@ -221,6 +224,111 @@ async function installFileNoClobber(
 	}
 }
 
+const RESTORE_BACKUP_PREFIX = ".atomic-restore-prev-";
+
+/** Refuses when the controller reports another image mounted at `mountPoint`: restoring would hide or detach it. */
+async function assertNoOtherImageMounted(
+	controller: SnapshotMountController,
+	mountPoint: string,
+	targetImagePath: string,
+): Promise<void> {
+	if (typeof controller.mountedImagePath !== "function") return;
+	const mounted = await controller.mountedImagePath(mountPoint);
+	if (mounted === undefined) return;
+	const [actual, expected] = await Promise.all([
+		canonicalWorktreePath(mounted),
+		canonicalWorktreePath(targetImagePath),
+	]);
+	if (actual !== expected) {
+		throw new SnapshotError({
+			code: "chain-conflict",
+			message: `"${mountPoint}" already has another disk image mounted ("${mounted}"); restoring here would hide or detach it. Unmount it first, or restore into another directory with --into.`,
+			retryable: false,
+		});
+	}
+}
+
+/** The marker of an interrupted restore into exactly this target, or `undefined` when it names another or none. */
+function boundRestoreMarker(
+	marker: WorktreeRestoreMarker | undefined,
+	targetImagePath: string,
+): WorktreeRestoreMarker | undefined {
+	if (!marker?.targetImagePath) return undefined;
+	return resolve(marker.targetImagePath) === resolve(targetImagePath) ? marker : undefined;
+}
+
+/** The backup a bound marker names, while it is a regular file beside the target with the backup prefix. */
+async function recordedBackupPath(marker: WorktreeRestoreMarker, targetImagePath: string): Promise<string | undefined> {
+	if (!marker.backupImagePath) return undefined;
+	const backup = resolve(marker.backupImagePath);
+	if (dirname(backup) !== dirname(resolve(targetImagePath)) || !basename(backup).startsWith(RESTORE_BACKUP_PREFIX)) {
+		return undefined;
+	}
+	const st = await lstat(backup).catch(() => undefined);
+	return st?.isFile() ? backup : undefined;
+}
+
+function interruptedRestoreKept(
+	targetImagePath: string,
+	backupPath: string,
+	marker: WorktreeRestoreMarker,
+): SnapshotError {
+	const atTarget =
+		marker.phase === "installed"
+			? `the restored generation ${marker.generation} of chain "${marker.chain}", changed since that restore placed it`
+			: `the restored generation ${marker.generation} of chain "${marker.chain}", or a file that appeared there`;
+	return new SnapshotError({
+		code: "chain-conflict",
+		message:
+			`An earlier restore into "${targetImagePath}" was interrupted. The image at that path is ${atTarget}; ` +
+			`your previous image is kept at "${backupPath}". Keep the one you want at "${targetImagePath}", delete the other, then retry, ` +
+			`or pass --force (force: true) to restore over "${targetImagePath}" and delete "${backupPath}".`,
+		retryable: false,
+	});
+}
+
+/**
+ * Moves an interrupted restore's backup back to the target, never replacing anything there. When it is the image the
+ * worktree's last clean save recorded, unchanged, the chain marker is stamped again so it still counts as clean
+ * (moving a file changes its change time, not its bytes).
+ */
+async function putOriginalBack(
+	stateDir: string,
+	backupPath: string,
+	targetImagePath: string,
+	marker: WorktreeRestoreMarker,
+	localMarker: WorktreeChainMarker | undefined,
+): Promise<WorktreeChainMarker | undefined> {
+	if (!(await moveNoReplace(backupPath, targetImagePath))) {
+		throw new SnapshotError({
+			code: "chain-conflict",
+			message: `A file appeared at "${targetImagePath}" while putting back the image an interrupted restore had moved aside; both are kept. Your previous image is at "${backupPath}".`,
+			retryable: false,
+		});
+	}
+	return await readoptCleanOriginal(stateDir, targetImagePath, marker, localMarker);
+}
+
+async function readoptCleanOriginal(
+	stateDir: string,
+	targetImagePath: string,
+	marker: WorktreeRestoreMarker,
+	localMarker: WorktreeChainMarker | undefined,
+): Promise<WorktreeChainMarker | undefined> {
+	if (
+		marker.originalClean !== true ||
+		marker.originalStamp === undefined ||
+		localMarker === undefined ||
+		resolve(localMarker.imagePath) !== resolve(targetImagePath)
+	) {
+		return localMarker;
+	}
+	if (!sameFileContentStamp(await readBackingFileStamp(targetImagePath), marker.originalStamp)) return localMarker;
+	const readopted: WorktreeChainMarker = { ...localMarker, imageStamp: await markImageClean(targetImagePath) };
+	await writeChainMarker(stateDir, readopted);
+	return readopted;
+}
+
 export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOptions): Promise<SnapshotRestoreReport> {
 	return await restoreSnapshotAttempt(options, true);
 }
@@ -280,6 +388,8 @@ async function restoreSnapshotAttempt(
 	let tempDir: string | undefined;
 	let stagedImagePath: string | undefined;
 	let backupImagePath: string | undefined;
+	let discardedBackupPath: string | undefined;
+	let slotLock: RestoreSlotLock | undefined;
 	let heartbeat: ReturnType<typeof setInterval> | undefined;
 
 	try {
@@ -411,19 +521,20 @@ async function restoreSnapshotAttempt(
 			});
 		}
 
-		const existingRestoreMarker = await readRestoreMarker(stateDir);
-		const swapWasInProgress = existingRestoreMarker !== undefined && existingRestoreMarker.phase !== "staged";
 		const targetImagePath = options.imagePath
 			? resolve(options.imagePath)
 			: localMarker?.imagePath
 				? await assertConfinedImagePath(config.imageDir, localMarker.imagePath)
 				: join(stateDir, `worktree${imageExtensionForFormat(localFormat)}`);
+		slotLock = await lockRestoreSlot(targetImagePath);
 		// Reclaim stale temporary directories, staged images and markers left by dead crashed processes, on every
 		// restore including one that finds the worktree already current (never sweep `.atomic-restore-prev-*` blindly;
 		// an orphaned backup may hold unsaved local work).
 		await sweepStalePidTempEntries(dirname(targetImagePath), ".atomic-restore-stage-");
 		await sweepStaleImageTempFiles([dirname(targetImagePath), stateDir]);
 		await sweepStalePidTempEntries(join(dirname(targetImagePath), ".atomic-restore-tmp"), "wake-");
+		await assertNoOtherImageMounted(controller, mountPoint, targetImagePath);
+		let pendingRestoreMarker = await readRestoreMarker(stateDir);
 		let targetImageStat: Awaited<ReturnType<typeof lstat>> | undefined;
 		try {
 			targetImageStat = await lstat(targetImagePath);
@@ -446,29 +557,39 @@ async function restoreSnapshotAttempt(
 		}
 		let targetImageExists = Boolean(targetImageStat?.isFile());
 
-		// Crash recovery between rename(target -> prev) and atomic install(staged -> target):
-		// Recover ONLY the exact regular (non-symlink) backup file named by a swapping restore journal
-		// bound to this worktree and target; never scan or move arbitrary sibling backup files.
-		if (
-			!targetImageExists &&
-			swapWasInProgress &&
-			existingRestoreMarker?.backupImagePath &&
-			(!existingRestoreMarker.targetImagePath ||
-				resolve(existingRestoreMarker.targetImagePath) === resolve(targetImagePath))
-		) {
-			const candidatePath = resolve(existingRestoreMarker.backupImagePath);
-			if (
-				dirname(candidatePath) === dirname(targetImagePath) &&
-				basename(candidatePath).startsWith(".atomic-restore-prev-")
-			) {
-				const candidateStat = await lstat(candidatePath).catch(() => undefined);
-				if (candidateStat?.isFile() && !candidateStat.isSymbolicLink()) {
-					const recovered = await installFileNoClobber(candidatePath, targetImagePath);
-					if (recovered.status === "installed") {
-						targetImageStat = await lstat(targetImagePath).catch(() => undefined);
-						targetImageExists = Boolean(targetImageStat?.isFile());
+		// An interrupted restore into this target: only the backup its own marker names is ever moved, never replacing
+		// anything there; what can't be settled is kept and named, and no marker stands in for the dirty guards below.
+		const boundMarker = boundRestoreMarker(pendingRestoreMarker, targetImagePath);
+		if (boundMarker) {
+			const backupPath = await recordedBackupPath(boundMarker, targetImagePath);
+			if (targetImageExists) {
+				const ownReplacement =
+					boundMarker.phase === "installed" &&
+					boundMarker.installedStamp !== undefined &&
+					sameBackingFileStamp(await readBackingFileStamp(targetImagePath), boundMarker.installedStamp);
+				if (ownReplacement) {
+					await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+					await unlink(targetImagePath);
+					targetImageExists = false;
+				} else if (backupPath) {
+					if (options.force !== true) {
+						const kept = interruptedRestoreKept(targetImagePath, backupPath, boundMarker);
+						if (options.allowOverwrite === false) {
+							return { status: "conversation-only", why: "kept", message: kept.message };
+						}
+						throw kept;
 					}
+					discardedBackupPath = backupPath;
 				}
+			}
+			if (!targetImageExists && backupPath) {
+				localMarker = await putOriginalBack(stateDir, backupPath, targetImagePath, boundMarker, localMarker);
+				targetImageStat = await lstat(targetImagePath).catch(() => undefined);
+				targetImageExists = Boolean(targetImageStat?.isFile());
+			}
+			if (!(await recordedBackupPath(boundMarker, targetImagePath))) {
+				await clearRestoreMarker(stateDir);
+				pendingRestoreMarker = undefined;
 			}
 		}
 
@@ -482,7 +603,7 @@ async function restoreSnapshotAttempt(
 
 		// Already current fast-path: ONLY when the target image actually exists on disk AND we confirm
 		// that THIS exact backing image is mounted (or mount it now if unmounted).
-		if (!isOlderThanHead && !existingRestoreMarker && markerMatchesHead && targetImageExists) {
+		if (!isOlderThanHead && !pendingRestoreMarker && markerMatchesHead && targetImageExists) {
 			let confirmedMounted = false;
 			if (typeof controller.mountedImagePath === "function") {
 				const actualBacking = await controller.mountedImagePath(mountPoint);
@@ -545,8 +666,8 @@ async function restoreSnapshotAttempt(
 		}
 
 		// Protect existing / dirty local images from silent overwrite unless `force: true` is passed.
-		// A pre-swap `staged` marker never authorizes bypassing dirty guards.
-		if (targetImageExists && !swapWasInProgress && options.force !== true) {
+		// No restore marker, in any phase, stands in for this check.
+		if (targetImageExists && options.force !== true) {
 			const ownedByMarker = localMarker !== undefined && resolve(localMarker.imagePath) === resolve(targetImagePath);
 			let hasUnsavedLocalEdits = false;
 			if (!ownedByMarker || !localMarker || localMarker.chain !== chain) {
@@ -705,6 +826,8 @@ async function restoreSnapshotAttempt(
 			});
 		} catch (chunkErr) {
 			if (await shouldRetryStalePrunedRead(chunkErr)) {
+				slotLock.release();
+				slotLock = undefined;
 				return await restoreSnapshotAttempt(options, false);
 			}
 			throw chunkErr;
@@ -746,413 +869,437 @@ async function restoreSnapshotAttempt(
 		// Step 4: serialize writes to this worktree slot, record a pre-swap `staged` marker,
 		// unmount and re-verify live target cleanliness, promote the marker to `swapping`, atomically
 		// back up and install without clobbering, and mount (rolling back cleanly on failure).
-		return await withRestoreSlotLock(
-			stateDir,
-			async (): Promise<SnapshotRestoreReport> => {
-				const plannedBackupPath = join(
-					dirname(targetImagePath),
-					`.atomic-restore-prev-${process.pid}-${randomUUID()}${imageExtensionForFormat(localFormat)}`,
-				);
-				await mkdir(stateDir, { recursive: true });
-				await writeRestoreMarker(stateDir, {
-					version: 2,
-					chain,
-					snapshotId: manifestToApply.snapshotId,
-					generation: targetFinalGeneration,
-					targetImagePath,
-					backupImagePath: plannedBackupPath,
-					phase: "staged",
-					startedAt: restoreTimeIso,
-				});
-				if (options.onAfterMarkerWritten) {
-					await options.onAfterMarkerWritten();
-				}
+		{
+			const plannedBackupPath = join(
+				dirname(targetImagePath),
+				`.atomic-restore-prev-${process.pid}-${randomUUID()}${imageExtensionForFormat(localFormat)}`,
+			);
+			await mkdir(stateDir, { recursive: true });
+			await writeRestoreMarker(stateDir, {
+				version: 2,
+				chain,
+				snapshotId: manifestToApply.snapshotId,
+				generation: targetFinalGeneration,
+				targetImagePath,
+				backupImagePath: plannedBackupPath,
+				phase: "staged",
+				startedAt: restoreTimeIso,
+			});
+			if (options.onAfterMarkerWritten) {
+				await options.onAfterMarkerWritten();
+			}
 
-				const wasMounted =
-					typeof controller.isMounted === "function"
-						? await controller.isMounted(mountPoint, targetImagePath)
-						: false;
-				await controller.unmount({
-					imagePath: targetImagePath,
-					mountPoint,
-					format: localFormat,
-					signal: options.signal,
-				});
+			const wasMounted =
+				typeof controller.isMounted === "function"
+					? await controller.isMounted(mountPoint, targetImagePath)
+					: false;
+			await controller.unmount({
+				imagePath: targetImagePath,
+				mountPoint,
+				format: localFormat,
+				signal: options.signal,
+			});
 
-				// Post-unmount live re-check: unmounting flushes any mounted filesystem page-cache writes
-				// into the backing image, and a concurrent actor may have created or modified targetImagePath
-				// while chunks were downloading and staging. Re-verify identity & clean stamp right before swap.
-				let liveTargetStat: Awaited<ReturnType<typeof lstat>> | undefined;
-				try {
-					liveTargetStat = await lstat(targetImagePath);
-				} catch (statErr) {
-					if ((statErr as NodeJS.ErrnoException)?.code !== "ENOENT") {
-						if (wasMounted) {
-							await controller
-								.mount({ imagePath: targetImagePath, mountPoint, format: localFormat })
-								.catch(() => {});
-						}
-						throw new SnapshotError({
-							code: "chain-conflict",
-							message: `Cannot stat target image "${targetImagePath}" before swap: ${statErr instanceof Error ? statErr.message : String(statErr)}`,
-							retryable: false,
-							cause: statErr,
-						});
+			// Post-unmount live re-check: unmounting flushes any mounted filesystem page-cache writes
+			// into the backing image, and a concurrent actor may have created or modified targetImagePath
+			// while chunks were downloading and staging. Re-verify identity & clean stamp right before swap.
+			let liveTargetStat: Awaited<ReturnType<typeof lstat>> | undefined;
+			try {
+				liveTargetStat = await lstat(targetImagePath);
+			} catch (statErr) {
+				if ((statErr as NodeJS.ErrnoException)?.code !== "ENOENT") {
+					if (wasMounted) {
+						await controller
+							.mount({ imagePath: targetImagePath, mountPoint, format: localFormat })
+							.catch(() => {});
 					}
-				}
-				if (liveTargetStat && !liveTargetStat.isFile()) {
 					throw new SnapshotError({
 						code: "chain-conflict",
-						message: `Target image path "${targetImagePath}" is not a regular file; refusing to overwrite it.`,
+						message: `Cannot stat target image "${targetImagePath}" before swap: ${statErr instanceof Error ? statErr.message : String(statErr)}`,
 						retryable: false,
+						cause: statErr,
 					});
 				}
-				const liveTargetExists = Boolean(liveTargetStat?.isFile());
+			}
+			if (liveTargetStat && !liveTargetStat.isFile()) {
+				throw new SnapshotError({
+					code: "chain-conflict",
+					message: `Target image path "${targetImagePath}" is not a regular file; refusing to overwrite it.`,
+					retryable: false,
+				});
+			}
+			const liveTargetExists = Boolean(liveTargetStat?.isFile());
 
-				const abortKeepLocal = async (keepMessage: string): Promise<SnapshotRestoreReport> => {
-					let remountOk = true;
-					if (wasMounted && liveTargetExists) {
-						try {
-							await controller.mount({ imagePath: targetImagePath, mountPoint, format: localFormat });
-						} catch {
-							remountOk = false;
+			const abortKeepLocal = async (keepMessage: string): Promise<SnapshotRestoreReport> => {
+				let remountOk = true;
+				if (wasMounted && liveTargetExists) {
+					try {
+						await controller.mount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+					} catch {
+						remountOk = false;
+					}
+				}
+				if (remountOk) {
+					await clearRestoreMarker(stateDir).catch(() => {});
+				}
+				if (options.allowOverwrite === false) {
+					return { status: "conversation-only", why: "kept", message: keepMessage };
+				}
+				throw new SnapshotError({
+					code: "chain-conflict",
+					conflict: "head-advanced",
+					headGeneration: headState.head.generation,
+					expectedGeneration: localMarker?.chain === chain ? localMarker.generation : 0,
+					headUpdatedAt: headState.head.updatedAt,
+					message: keepMessage,
+					retryable: false,
+				});
+			};
+
+			if (liveTargetExists && options.force !== true) {
+				if (!targetImageExists) {
+					return await abortKeepLocal(
+						`A local file appeared at "${targetImagePath}" during restore staging; keeping it unchanged. Pass --force (force: true) to replace it.`,
+					);
+				}
+				const flushedStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
+				if (
+					!localMarker?.imageStamp ||
+					!flushedStamp ||
+					!sameBackingFileStamp(flushedStamp, localMarker.imageStamp)
+				) {
+					return await abortKeepLocal(
+						`Local worktree image "${targetImagePath}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ` +
+							"Run `atomic snapshots fork --new-chain` to save local edits on a new chain, or `atomic snapshots restore --force` (force: true) to discard local edits and restore.",
+					);
+				}
+			}
+
+			// Promote restore marker to `swapping` immediately before touching `targetImagePath`, recording the
+			// image about to move aside so a retry can tell it, unchanged, from anything written since.
+			const originalStamp = liveTargetExists ? await readBackingFileStamp(targetImagePath) : undefined;
+			const swappingMarker: WorktreeRestoreMarker = {
+				version: 2,
+				chain,
+				snapshotId: manifestToApply.snapshotId,
+				generation: targetFinalGeneration,
+				targetImagePath,
+				backupImagePath: plannedBackupPath,
+				phase: "swapping",
+				...(originalStamp
+					? {
+							originalStamp,
+							originalClean:
+								localMarker?.imageStamp !== undefined &&
+								resolve(localMarker.imagePath) === resolve(targetImagePath) &&
+								sameBackingFileStamp(originalStamp, localMarker.imageStamp),
 						}
-					}
-					if (remountOk) {
-						await clearRestoreMarker(stateDir).catch(() => {});
-					}
-					if (options.allowOverwrite === false) {
-						return { status: "conversation-only", why: "kept", message: keepMessage };
-					}
+					: {}),
+				startedAt: restoreTimeIso,
+			};
+			await writeRestoreMarker(stateDir, swappingMarker);
+
+			const stagedPath = stagedImagePath!;
+			if (liveTargetExists) {
+				backupImagePath = plannedBackupPath;
+				await rename(targetImagePath, backupImagePath);
+				const installed = await installFileNoClobber(stagedPath, targetImagePath);
+				if (installed.status === "installed") {
+					stagedImagePath = undefined;
+				} else if (installed.status === "exists") {
+					// A concurrent actor created a brand-new target in the gap after rename(target -> backup).
+					// Preserve BOTH the concurrent target and our backup, and abort without overwriting either.
 					throw new SnapshotError({
 						code: "chain-conflict",
 						conflict: "head-advanced",
 						headGeneration: headState.head.generation,
 						expectedGeneration: localMarker?.chain === chain ? localMarker.generation : 0,
 						headUpdatedAt: headState.head.updatedAt,
-						message: keepMessage,
+						message: `A concurrent file appeared at "${targetImagePath}" during swap; keeping both it and backup "${backupImagePath}" unchanged.`,
 						retryable: false,
 					});
-				};
-
-				if (liveTargetExists && !swapWasInProgress && options.force !== true) {
-					if (!targetImageExists) {
-						return await abortKeepLocal(
-							`A local file appeared at "${targetImagePath}" during restore staging; keeping it unchanged. Pass --force (force: true) to replace it.`,
-						);
-					}
-					const flushedStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
-					if (
-						!localMarker?.imageStamp ||
-						!flushedStamp ||
-						!sameBackingFileStamp(flushedStamp, localMarker.imageStamp)
-					) {
-						return await abortKeepLocal(
-							`Local worktree image "${targetImagePath}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ` +
-								"Run `atomic snapshots fork --new-chain` to save local edits on a new chain, or `atomic snapshots restore --force` (force: true) to discard local edits and restore.",
-						);
-					}
-				}
-
-				// Promote restore marker to `swapping` immediately before touching `targetImagePath`.
-				await writeRestoreMarker(stateDir, {
-					version: 2,
-					chain,
-					snapshotId: manifestToApply.snapshotId,
-					generation: targetFinalGeneration,
-					targetImagePath,
-					backupImagePath: plannedBackupPath,
-					phase: "swapping",
-					startedAt: restoreTimeIso,
-				});
-
-				const stagedPath = stagedImagePath!;
-				if (liveTargetExists) {
-					backupImagePath = plannedBackupPath;
-					await rename(targetImagePath, backupImagePath);
-					const installed = await installFileNoClobber(stagedPath, targetImagePath);
-					if (installed.status === "installed") {
-						stagedImagePath = undefined;
-					} else if (installed.status === "exists") {
-						// A concurrent actor created a brand-new target in the gap after rename(target -> backup).
-						// Preserve BOTH the concurrent target and our backup, and abort without overwriting either.
-						throw new SnapshotError({
-							code: "chain-conflict",
-							conflict: "head-advanced",
-							headGeneration: headState.head.generation,
-							expectedGeneration: localMarker?.chain === chain ? localMarker.generation : 0,
-							headUpdatedAt: headState.head.updatedAt,
-							message: `A concurrent file appeared at "${targetImagePath}" during swap; keeping both it and backup "${backupImagePath}" unchanged.`,
-							retryable: false,
-						});
-					} else if (options.force === true) {
-						await rename(stagedPath, targetImagePath);
-						stagedImagePath = undefined;
-					} else {
-						await rename(backupImagePath, targetImagePath).catch(() => {});
-						backupImagePath = undefined;
-						return await abortKeepLocal(
-							`Filesystem for "${targetImagePath}" does not support atomic no-replace install (${installed.code ?? "unsupported"}); keeping local image unchanged. Pass --force (force: true) to allow overwrite.`,
-						);
-					}
-				} else if (options.force !== true) {
-					const installed = await installFileNoClobber(stagedPath, targetImagePath);
-					if (installed.status === "installed") {
-						stagedImagePath = undefined;
-					} else if (installed.status === "exists") {
-						return await abortKeepLocal(
-							`A local file appeared at "${targetImagePath}" right before install; keeping it unchanged. Pass --force (force: true) to replace it.`,
-						);
-					} else {
-						return await abortKeepLocal(
-							`Filesystem for "${targetImagePath}" does not support atomic no-replace install (${installed.code ?? "unsupported"}); refusing to clobber "${targetImagePath}". Pass --force (force: true) to allow overwrite.`,
-						);
-					}
-				} else {
+				} else if (options.force === true) {
 					await rename(stagedPath, targetImagePath);
 					stagedImagePath = undefined;
-				}
-
-				let finalSnapshotId = headState.head.snapshotId;
-				let finalManifestSha256 = headState.head.manifestSha256;
-				let finalGeneration = headState.head.generation;
-				let skippedUnacknowledged: number | undefined;
-
-				const rollbackLocalSwap = async (): Promise<void> => {
-					await controller
-						.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat })
-						.catch(() => {});
-					await unlink(targetImagePath).catch(() => {});
-					const prevPath = backupImagePath;
-					if (prevPath) {
-						let restoredPrev = false;
-						try {
-							await rename(prevPath, targetImagePath);
-							backupImagePath = undefined;
-							restoredPrev = true;
-						} catch {
-							// Keep restore.json + backupImagePath intact so recovery can still find it.
-						}
-						if (restoredPrev) {
-							let remountedPrev = true;
-							if (wasMounted) {
-								try {
-									await controller.mount({ imagePath: targetImagePath, mountPoint, format: localFormat });
-								} catch {
-									remountedPrev = false;
-								}
-							}
-							if (remountedPrev) {
-								await clearRestoreMarker(stateDir).catch(() => {});
-							}
-						}
+				} else {
+					if (await moveNoReplace(backupImagePath, targetImagePath).catch(() => false)) {
+						backupImagePath = undefined;
+					} else {
+						throw new SnapshotError({
+							code: "chain-conflict",
+							message: `Filesystem for "${targetImagePath}" does not support atomic no-replace install (${installed.code ?? "unsupported"}), and the local image could not be put back; it is kept at "${backupImagePath}". Move it back to "${targetImagePath}", then retry with --force (force: true).`,
+							retryable: false,
+						});
 					}
-				};
+					return await abortKeepLocal(
+						`Filesystem for "${targetImagePath}" does not support atomic no-replace install (${installed.code ?? "unsupported"}); keeping local image unchanged. Pass --force (force: true) to allow overwrite.`,
+					);
+				}
+			} else if (options.force !== true) {
+				const installed = await installFileNoClobber(stagedPath, targetImagePath);
+				if (installed.status === "installed") {
+					stagedImagePath = undefined;
+				} else if (installed.status === "exists") {
+					return await abortKeepLocal(
+						`A local file appeared at "${targetImagePath}" right before install; keeping it unchanged. Pass --force (force: true) to replace it.`,
+					);
+				} else {
+					return await abortKeepLocal(
+						`Filesystem for "${targetImagePath}" does not support atomic no-replace install (${installed.code ?? "unsupported"}); refusing to clobber "${targetImagePath}". Pass --force (force: true) to allow overwrite.`,
+					);
+				}
+			} else {
+				await rename(stagedPath, targetImagePath);
+				stagedImagePath = undefined;
+			}
+			// Marked clean before anything mounts it, so a retry can tell this untouched replacement from an image
+			// anyone wrote to since.
+			const installedMarker: WorktreeRestoreMarker = {
+				...swappingMarker,
+				...(backupImagePath ? {} : { backupImagePath: undefined }),
+				phase: "installed",
+				installedStamp: await markImageClean(targetImagePath),
+			};
+			await writeRestoreMarker(stateDir, installedMarker);
 
+			let finalSnapshotId = headState.head.snapshotId;
+			let finalManifestSha256 = headState.head.manifestSha256;
+			let finalGeneration = headState.head.generation;
+			let skippedUnacknowledged: number | undefined;
+
+			const rollbackLocalSwap = async (): Promise<void> => {
+				await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat }).catch(() => {});
 				try {
-					emitProgress({
-						phase: "mount",
-						bytesDone: manifestToApply.diff.diffDataBytes,
-						bytesTotal: manifestToApply.diff.diffDataBytes,
-					});
-					await mkdir(mountPoint, { recursive: true });
-					await controller.mount({
-						imagePath: targetImagePath,
-						mountPoint,
-						format: localFormat,
-						...(expectPayload !== undefined ? { expect: expectPayload } : {}),
-						signal: options.signal,
-					});
-
-					// Step 5: ONLY AFTER `mount` succeeds, if restoring an explicit older generation (`head > G`),
-					// publish `G`'s content as new head `head + 1` via `publishSnapshot` + CAS.
-					if (isOlderThanHead) {
-						const storeRef = store!;
-						const newGen = headState.head.generation + 1;
-						const newSnapshotId = `snap-${sha256Bytes(new TextEncoder().encode(`rollback\0${restoreTimeIso}\0${manifestToApply.snapshotId}\0${randomUUID()}`)).slice(0, 32)}`;
-						const keptHistory =
-							config.keepGenerations !== undefined
-								? fullHistory.slice(Math.max(0, fullHistory.length - Math.max(0, config.keepGenerations - 1)))
-								: fullHistory;
-
-						const rollbackManifest: BlockdiffImageManifestV3 = {
-							...withoutLineage(manifestToApply),
-							chain,
-							snapshotId: newSnapshotId,
-							generation: newGen,
-							baseId: manifestToApply.base.baseId,
-							createdAt: restoreTimeIso,
-							rolledBackFromGeneration: targetGenNumber,
-							history: keptHistory,
-							blobs: hasExternalBaseStore
-								? [...new Set(manifestToApply.diff.chunks.map((c) => c.dataKey))].sort()
-								: manifestToApply.blobs,
-						};
-						validateImageManifestV3(rollbackManifest, newSnapshotId);
-						const rollbackManifestBytes = new TextEncoder().encode(JSON.stringify(rollbackManifest));
-						const rollbackManifestKey = manifestObjectKey(newSnapshotId);
-						const halfGraceMs = Math.floor((DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) / 2);
-						let manifestTimeMs: number | undefined;
-
-						const guardedStore: SnapshotObjectStore = {
-							storageType: storeRef.storageType,
-							url: storeRef.url,
-							usesHostCredential: storeRef.usesHostCredential,
-							putIfAbsent: async (key, data, putOpts) => {
-								const res = await storeRef.putIfAbsent(key, data, putOpts);
-								if (key === rollbackManifestKey) {
-									if (res.storeNow !== undefined) {
-										manifestTimeMs = res.storeNow.getTime();
-									} else {
-										const mHead = await storeRef
-											.head(rollbackManifestKey, { signal: options.signal })
-											.catch(() => undefined);
-										manifestTimeMs = mHead?.lastModified
-											? mHead.lastModified.getTime()
-											: Number.POSITIVE_INFINITY;
-									}
-								}
-								return res;
-							},
-							get: (key, opts) => storeRef.get(key, opts),
-							getToFile: (key, dest, opts) => storeRef.getToFile(key, dest, opts),
-							head: (key, opts) => storeRef.head(key, opts),
-							touch: (key, opts) => storeRef.touch(key, opts),
-							list: (prefix, opts) => storeRef.list(prefix, opts),
-							listPage: (prefix, opts) => storeRef.listPage(prefix, opts),
-							deleteMany: (targets, opts) => storeRef.deleteMany(targets, opts),
-							getHead: (c, opts) => storeRef.getHead(c, opts),
-							compareAndSwapHead: async (c, headVal, opts) => {
-								if (manifestTimeMs !== undefined && requiredRollbackObjects.length > 0) {
-									await runBounded(
-										requiredRollbackObjects,
-										16,
-										async (obj): Promise<void> => {
-											const prevMs = rollbackStampMap.get(obj.key);
-											if (
-												Number.isFinite(manifestTimeMs) &&
-												prevMs !== undefined &&
-												manifestTimeMs! - prevMs < halfGraceMs
-											) {
-												return;
-											}
-											const ok = await storeRef.touch(obj.key, {
-												expectedSha256: obj.sha256,
-												signal: options.signal,
-											});
-											if (!ok) {
-												throw new SnapshotError({
-													code: "base-unavailable",
-													message: `Rollback object "${obj.key}" disappeared before head CAS; rollback aborted safely.`,
-													retryable: false,
-												});
-											}
-										},
-										options.signal,
-									);
-								}
-								return storeRef.compareAndSwapHead(c, headVal, opts);
-							},
-							close: () => storeRef.close(),
-						};
-
-						try {
-							const published = await publishSnapshot(guardedStore, {
-								snapshotId: newSnapshotId,
-								blobs: [],
-								manifestBytes: rollbackManifestBytes,
-								chain: {
-									chainId: chain,
-									writerId: defaultWriterId(),
-									baseFingerprint: manifestToApply.base.rawSha256,
-									expectedHeadGeneration: headState.head.generation,
-									expectedEtag: headState.etag,
-									expectedGeneration: headState.generation,
-									updatedAt: restoreTimeIso,
-								},
-								signal: options.signal,
-							});
-							finalSnapshotId = newSnapshotId;
-							finalManifestSha256 = published.manifestSha256;
-							finalGeneration = published.headGeneration ?? newGen;
-							skippedUnacknowledged = headState.head.generation;
-						} catch (casErr) {
-							const mapped = toSnapshotError(casErr);
-							if (mapped.code === "chain-conflict") {
-								const latest = await storeRef.getHead(chain, { signal: options.signal }).catch(() => undefined);
-								const latestGen = latest?.head.generation ?? headState.head.generation + 1;
-								throw new SnapshotError({
-									code: "chain-conflict",
-									conflict: "head-advanced",
-									headGeneration: latestGen,
-									expectedGeneration: headState.head.generation,
-									...(latest?.head.updatedAt ? { headUpdatedAt: latest.head.updatedAt } : {}),
-									message: formatHeadAdvancedMessage({
-										chain,
-										headGeneration: latestGen,
-										expectedGeneration: headState.head.generation,
-										headUpdatedAt: latest?.head.updatedAt,
-									}),
-									retryable: false,
-									cause: casErr,
-								});
-							}
-							throw casErr;
-						}
+					await unlink(targetImagePath);
+				} catch (unlinkErr) {
+					if ((unlinkErr as NodeJS.ErrnoException)?.code !== "ENOENT") return;
+				}
+				const prevPath = backupImagePath;
+				if (!prevPath) return;
+				// Keep restore.json naming the backup whenever it can't be put back without replacing anything.
+				if (!(await moveNoReplace(prevPath, targetImagePath).catch(() => false))) return;
+				backupImagePath = undefined;
+				localMarker = await readoptCleanOriginal(stateDir, targetImagePath, installedMarker, localMarker).catch(
+					() => localMarker,
+				);
+				let remountedPrev = true;
+				if (wasMounted) {
+					try {
+						await controller.mount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+					} catch {
+						remountedPrev = false;
 					}
-				} catch (mountOrCasErr) {
-					await rollbackLocalSwap();
-					throw mountOrCasErr;
 				}
-
-				if (backupImagePath) {
-					await unlink(backupImagePath).catch(() => {});
-					backupImagePath = undefined;
+				if (remountedPrev) {
+					await clearRestoreMarker(stateDir).catch(() => {});
 				}
+			};
 
-				// Mounting wrote to the image; nothing else uses it yet, so record it clean as of now.
-				const restoredStamp = await markImageClean(targetImagePath).catch(() => undefined);
-				await writeChainMarker(stateDir, {
-					version: 2,
-					worktreeId,
-					chain,
-					...(config.storage ? { storageUrl: config.storage } : {}),
-					generation: finalGeneration,
-					snapshotId: finalSnapshotId,
-					manifestSha256: finalManifestSha256,
-					baseId: manifestToApply.base.baseId,
-					baseRawSha256: manifestToApply.base.rawSha256,
+			try {
+				emitProgress({
+					phase: "mount",
+					bytesDone: manifestToApply.diff.diffDataBytes,
+					bytesTotal: manifestToApply.diff.diffDataBytes,
+				});
+				await mkdir(mountPoint, { recursive: true });
+				await controller.mount({
 					imagePath: targetImagePath,
 					mountPoint,
-					imageFormat: localFormat,
-					imageBytes: applied.targetSize,
-					engine: manifestToApply.engine,
-					lastRawBdiffSha256: manifestToApply.diff.rawBdiffSha256,
-					...(restoredStamp ? { imageStamp: restoredStamp } : {}),
-					updatedAt: restoreTimeIso,
+					format: localFormat,
+					...(expectPayload !== undefined ? { expect: expectPayload } : {}),
+					signal: options.signal,
 				});
-				await registerMountBinding(config.imageDir, mountPoint, worktreeId);
-				await clearRestoreMarker(stateDir);
 
-				return {
-					status: "restored",
-					snapshotId: finalSnapshotId,
-					chain,
-					generation: finalGeneration,
-					baseId: manifestToApply.base.baseId,
-					imagePath: targetImagePath,
-					bytes: manifestToApply.diff.storedBytes,
-					usedReflink: applied.usedReflink,
-					baseCacheHit: ensuredBase.cacheHit,
-					files: 1,
-					ms: Math.round(performance.now() - started),
-					...(skippedUnacknowledged !== undefined ? { skippedUnacknowledged } : {}),
-					omitted: [],
-					notPreserved: [],
-				};
-			},
-			options.signal,
-		);
+				// Step 5: ONLY AFTER `mount` succeeds, if restoring an explicit older generation (`head > G`),
+				// publish `G`'s content as new head `head + 1` via `publishSnapshot` + CAS.
+				if (isOlderThanHead) {
+					const storeRef = store!;
+					const newGen = headState.head.generation + 1;
+					const newSnapshotId = `snap-${sha256Bytes(new TextEncoder().encode(`rollback\0${restoreTimeIso}\0${manifestToApply.snapshotId}\0${randomUUID()}`)).slice(0, 32)}`;
+					const keptHistory =
+						config.keepGenerations !== undefined
+							? fullHistory.slice(Math.max(0, fullHistory.length - Math.max(0, config.keepGenerations - 1)))
+							: fullHistory;
+
+					const rollbackManifest: BlockdiffImageManifestV3 = {
+						...withoutLineage(manifestToApply),
+						chain,
+						snapshotId: newSnapshotId,
+						generation: newGen,
+						baseId: manifestToApply.base.baseId,
+						createdAt: restoreTimeIso,
+						rolledBackFromGeneration: targetGenNumber,
+						history: keptHistory,
+						blobs: hasExternalBaseStore
+							? [...new Set(manifestToApply.diff.chunks.map((c) => c.dataKey))].sort()
+							: manifestToApply.blobs,
+					};
+					validateImageManifestV3(rollbackManifest, newSnapshotId);
+					const rollbackManifestBytes = new TextEncoder().encode(JSON.stringify(rollbackManifest));
+					const rollbackManifestKey = manifestObjectKey(newSnapshotId);
+					const halfGraceMs = Math.floor((DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) / 2);
+					let manifestTimeMs: number | undefined;
+
+					const guardedStore: SnapshotObjectStore = {
+						storageType: storeRef.storageType,
+						url: storeRef.url,
+						usesHostCredential: storeRef.usesHostCredential,
+						putIfAbsent: async (key, data, putOpts) => {
+							const res = await storeRef.putIfAbsent(key, data, putOpts);
+							if (key === rollbackManifestKey) {
+								if (res.storeNow !== undefined) {
+									manifestTimeMs = res.storeNow.getTime();
+								} else {
+									const mHead = await storeRef
+										.head(rollbackManifestKey, { signal: options.signal })
+										.catch(() => undefined);
+									manifestTimeMs = mHead?.lastModified
+										? mHead.lastModified.getTime()
+										: Number.POSITIVE_INFINITY;
+								}
+							}
+							return res;
+						},
+						get: (key, opts) => storeRef.get(key, opts),
+						getToFile: (key, dest, opts) => storeRef.getToFile(key, dest, opts),
+						head: (key, opts) => storeRef.head(key, opts),
+						touch: (key, opts) => storeRef.touch(key, opts),
+						list: (prefix, opts) => storeRef.list(prefix, opts),
+						listPage: (prefix, opts) => storeRef.listPage(prefix, opts),
+						deleteMany: (targets, opts) => storeRef.deleteMany(targets, opts),
+						getHead: (c, opts) => storeRef.getHead(c, opts),
+						compareAndSwapHead: async (c, headVal, opts) => {
+							if (manifestTimeMs !== undefined && requiredRollbackObjects.length > 0) {
+								await runBounded(
+									requiredRollbackObjects,
+									16,
+									async (obj): Promise<void> => {
+										const prevMs = rollbackStampMap.get(obj.key);
+										if (
+											Number.isFinite(manifestTimeMs) &&
+											prevMs !== undefined &&
+											manifestTimeMs! - prevMs < halfGraceMs
+										) {
+											return;
+										}
+										const ok = await storeRef.touch(obj.key, {
+											expectedSha256: obj.sha256,
+											signal: options.signal,
+										});
+										if (!ok) {
+											throw new SnapshotError({
+												code: "base-unavailable",
+												message: `Rollback object "${obj.key}" disappeared before head CAS; rollback aborted safely.`,
+												retryable: false,
+											});
+										}
+									},
+									options.signal,
+								);
+							}
+							return storeRef.compareAndSwapHead(c, headVal, opts);
+						},
+						close: () => storeRef.close(),
+					};
+
+					try {
+						const published = await publishSnapshot(guardedStore, {
+							snapshotId: newSnapshotId,
+							blobs: [],
+							manifestBytes: rollbackManifestBytes,
+							chain: {
+								chainId: chain,
+								writerId: defaultWriterId(),
+								baseFingerprint: manifestToApply.base.rawSha256,
+								expectedHeadGeneration: headState.head.generation,
+								expectedEtag: headState.etag,
+								expectedGeneration: headState.generation,
+								updatedAt: restoreTimeIso,
+							},
+							signal: options.signal,
+						});
+						finalSnapshotId = newSnapshotId;
+						finalManifestSha256 = published.manifestSha256;
+						finalGeneration = published.headGeneration ?? newGen;
+						skippedUnacknowledged = headState.head.generation;
+					} catch (casErr) {
+						const mapped = toSnapshotError(casErr);
+						if (mapped.code === "chain-conflict") {
+							const latest = await storeRef.getHead(chain, { signal: options.signal }).catch(() => undefined);
+							const latestGen = latest?.head.generation ?? headState.head.generation + 1;
+							throw new SnapshotError({
+								code: "chain-conflict",
+								conflict: "head-advanced",
+								headGeneration: latestGen,
+								expectedGeneration: headState.head.generation,
+								...(latest?.head.updatedAt ? { headUpdatedAt: latest.head.updatedAt } : {}),
+								message: formatHeadAdvancedMessage({
+									chain,
+									headGeneration: latestGen,
+									expectedGeneration: headState.head.generation,
+									headUpdatedAt: latest?.head.updatedAt,
+								}),
+								retryable: false,
+								cause: casErr,
+							});
+						}
+						throw casErr;
+					}
+				}
+			} catch (mountOrCasErr) {
+				await rollbackLocalSwap();
+				throw mountOrCasErr;
+			}
+
+			if (backupImagePath) {
+				await unlink(backupImagePath).catch(() => {});
+				backupImagePath = undefined;
+			}
+			if (discardedBackupPath) {
+				await unlink(discardedBackupPath).catch(() => {});
+			}
+
+			// Mounting wrote to the image; nothing else uses it yet, so record it clean as of now.
+			const restoredStamp = await markImageClean(targetImagePath).catch(() => undefined);
+			await writeChainMarker(stateDir, {
+				version: 2,
+				worktreeId,
+				chain,
+				...(config.storage ? { storageUrl: config.storage } : {}),
+				generation: finalGeneration,
+				snapshotId: finalSnapshotId,
+				manifestSha256: finalManifestSha256,
+				baseId: manifestToApply.base.baseId,
+				baseRawSha256: manifestToApply.base.rawSha256,
+				imagePath: targetImagePath,
+				mountPoint,
+				imageFormat: localFormat,
+				imageBytes: applied.targetSize,
+				engine: manifestToApply.engine,
+				lastRawBdiffSha256: manifestToApply.diff.rawBdiffSha256,
+				...(restoredStamp ? { imageStamp: restoredStamp } : {}),
+				updatedAt: restoreTimeIso,
+			});
+			await registerMountBinding(config.imageDir, mountPoint, worktreeId);
+			await clearRestoreMarker(stateDir);
+
+			return {
+				status: "restored",
+				snapshotId: finalSnapshotId,
+				chain,
+				generation: finalGeneration,
+				baseId: manifestToApply.base.baseId,
+				imagePath: targetImagePath,
+				bytes: manifestToApply.diff.storedBytes,
+				usedReflink: applied.usedReflink,
+				baseCacheHit: ensuredBase.cacheHit,
+				files: 1,
+				ms: Math.round(performance.now() - started),
+				...(skippedUnacknowledged !== undefined ? { skippedUnacknowledged } : {}),
+				omitted: [],
+				notPreserved: [],
+			};
+		}
 	} catch (error) {
 		const err = toSnapshotError(error);
 		if (options.degradeOnError === true) {
@@ -1177,6 +1324,7 @@ async function restoreSnapshotAttempt(
 			err.code === "unreachable" ||
 			err.code === "throttled" ||
 			err.code === "target-not-empty" ||
+			err.code === "busy" ||
 			err.code === "storage-not-found" ||
 			err.code === "request-rejected"
 		) {
@@ -1191,6 +1339,7 @@ async function restoreSnapshotAttempt(
 	} finally {
 		if (heartbeat) clearInterval(heartbeat);
 		if (stagedImagePath) await unlink(stagedImagePath).catch(() => {});
+		slotLock?.release();
 		if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
 		if (baseStore && baseStore !== store) await baseStore.close().catch(() => {});
 		if (store) await store.close().catch(() => {});

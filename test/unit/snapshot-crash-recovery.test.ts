@@ -170,8 +170,8 @@ describe("leftovers of crashed processes", () => {
 		assert.equal(existsSync(join(stateDir, `.atomic-restore-stage-${deadPid}-y.img`)), false);
 	});
 
-	test("a restore puts back an image that a crashed restore had moved aside", async () => {
-		for (const recorded of [true, false]) {
+	test("a restore puts back only the image its own marker for this target moved aside", async () => {
+		for (const marker of ["bound", "no-target", "no-backup"] as const) {
 			const env = await savedChain();
 			const mountB = env.sandbox.mount("b");
 			const woke = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
@@ -186,8 +186,10 @@ describe("leftovers of crashed processes", () => {
 				chain: CHAIN,
 				snapshotId: env.gen1.snapshotId,
 				generation: 1,
+				phase: "swapping",
 				startedAt: new Date().toISOString(),
-				...(recorded ? { backupImagePath: aside } : {}),
+				...(marker === "bound" ? { targetImagePath: woke.imagePath } : {}),
+				...(marker !== "no-backup" ? { backupImagePath: aside } : {}),
 			});
 			const manifest = readJson(join(env.sandbox.storeDir, "manifests", `${env.gen1.snapshotId}.json`)) as {
 				diff: { chunks: { dataKey: string }[] };
@@ -195,12 +197,20 @@ describe("leftovers of crashed processes", () => {
 			const chunkKey = manifest.diff.chunks[0]!.dataKey;
 			renameSync(join(env.sandbox.storeDir, ...chunkKey.split("/")), join(env.sandbox.root, "parked-chunk"));
 
-			await assert.rejects(
-				restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common }),
-				(error) => isSnapshotError(error) && error.code === "corrupt",
-			);
-			assert.deepEqual(readFileSync(woke.imagePath), original, `recorded=${recorded}`);
-			assert.equal(existsSync(aside), false);
+			if (marker === "bound") {
+				const settled = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
+				assert.equal(settled.status, "current");
+				assert.deepEqual(readFileSync(woke.imagePath), original);
+				assert.equal(existsSync(aside), false);
+				assert.equal(await readRestoreMarker(stateDir), undefined);
+			} else {
+				await assert.rejects(
+					restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common }),
+					(error) => isSnapshotError(error) && error.code === "corrupt",
+				);
+				assert.deepEqual(readFileSync(aside), original, marker);
+				assert.equal(existsSync(woke.imagePath), false, marker);
+			}
 		}
 	});
 });
