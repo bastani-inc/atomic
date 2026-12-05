@@ -70,6 +70,7 @@ export {
 	extractManifestDataKeys,
 	forgetManifest,
 	getManifest,
+	MIN_SAFE_SNAPSHOT_GRACE_SECONDS,
 	type PublishSnapshotBlobInput,
 	type PublishSnapshotChainInput,
 	type PublishSnapshotOptions,

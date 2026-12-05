@@ -364,8 +364,8 @@ export function registerSnapshotObjectStoreConformance(
 					assert.ok(await subject.store.head(orphanKey));
 				}
 
-				// Mark-and-sweep GC with graceSeconds=0 deletes orphanKey while preserving liveKey!
-				const gc = await collectSnapshotStoreGarbage(subject.store, { graceSeconds: 0 });
+				// Mark-and-sweep GC with graceSeconds=0 (forced) deletes orphanKey while preserving liveKey.
+				const gc = await collectSnapshotStoreGarbage(subject.store, { graceSeconds: 0, force: true });
 				assert.equal(gc.status, "collected");
 				assert.ok(gc.deleted.includes(orphanKey), `expected orphanKey in deleted: ${JSON.stringify(gc.deleted)}`);
 				assert.equal(await subject.store.head(orphanKey), undefined);

@@ -1,5 +1,6 @@
 export {
 	admitLocalBaseImage,
+	baseCacheDirForStore,
 	buildAndUploadSnapshotBase,
 	buildCompactBaseBlobFromLocalImage,
 	cachedBaseImagePath,

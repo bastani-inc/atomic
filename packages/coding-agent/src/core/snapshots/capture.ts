@@ -945,13 +945,34 @@ export async function snapshotStateInternal(options: InternalSnapshotStateOption
 				effectiveMarker.snapshotId === headState.head.snapshotId &&
 				effectiveMarker.manifestSha256 === headState.head.manifestSha256;
 			if (matchesHead && effectiveMarker) {
+				// Verify the local backing image has not been modified since the marker's last save/restore
+				// so hosts never treat an image with unsaved local edits as already saved.
+				let imageClean = true;
+				if (effectiveMarker.imageStamp) {
+					const liveStamp = await readBackingFileStamp(effectiveMarker.imagePath).catch(() => undefined);
+					if (!liveStamp || !sameBackingFileStamp(liveStamp, effectiveMarker.imageStamp)) {
+						imageClean = false;
+					}
+				}
+				if (imageClean) {
+					return {
+						saved: true,
+						snapshotId: headState.head.snapshotId,
+						chain,
+						generation: headState.head.generation,
+						baseId: effectiveMarker.baseId,
+						...(headSummary ? { head: headSummary } : {}),
+					};
+				}
 				return {
-					saved: true,
+					saved: false,
 					snapshotId: headState.head.snapshotId,
 					chain,
-					generation: headState.head.generation,
 					baseId: effectiveMarker.baseId,
 					...(headSummary ? { head: headSummary } : {}),
+					omitted: [],
+					changedPaths: [effectiveMarker.imagePath],
+					changedCount: 1,
 				};
 			}
 			return {
