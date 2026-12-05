@@ -14,10 +14,15 @@
  *    any blob whose last put/touch store time `t` satisfies `m - t >= graceSeconds / 2`, before
  *    advancing the chain head and reporting `saved`.
  * 4. Collectors perform a second manifest+head mark pass before deleting any candidate.
+ *
+ * Rule 2 needs a store that refuses a delete whose precondition a re-stamp made stale. Before it marks anything, the
+ * collector checks this on a probe object; where the store does not refuse it, the collector deletes (data objects
+ * and manifests alike) only when the caller confirms that no save runs during the collection (`noActiveWriters`).
  */
 
 import { randomUUID } from "node:crypto";
 import { SnapshotStoreError } from "./errors.js";
+import { sleepAbortable } from "./retry.js";
 import { sha256Bytes } from "./stream-utils.js";
 import {
 	assertSha256Hex,
@@ -38,12 +43,16 @@ export const DEFAULT_SNAPSHOT_GRACE_SECONDS = 3600;
 export const MIN_SAFE_SNAPSHOT_GRACE_SECONDS = DEFAULT_SNAPSHOT_GRACE_SECONDS / 2;
 export const DEFAULT_PUBLISH_CONCURRENCY = 32;
 const DEFAULT_GC_LOCK_TTL_SECONDS = 900;
+const DELETE_FENCE_PROBE_PREFIX = "locks/probe-";
+/** Last-Modified has one-second resolution, so the probe re-stamps its object in a later second than the put. */
+const DELETE_FENCE_PROBE_WAIT_MS = 1100;
 const SHA256_HEX = /^[0-9a-f]{64}$/u;
 /** Listed keys outside these shapes are never read as marks and never deleted. */
 const HEAD_OBJECT_KEY = /^heads\/([A-Za-z0-9._-]+)\.json$/u;
 const MANIFEST_OBJECT_KEY = /^manifests\/[A-Za-z0-9._-]+\.json$/u;
 const BASE_OBJECT_KEY = /^bases\/[A-Za-z0-9._-]+\.json$/u;
 const GC_LOCK_OBJECT_KEY = /^locks\/gc-[A-Za-z0-9._-]+\.json$/u;
+const DELETE_FENCE_PROBE_OBJECT_KEY = /^locks\/probe-[A-Za-z0-9._-]+\.json$/u;
 
 /** The manifest key a snapshot id read from storage names, or `undefined` when the id is malformed. */
 function canonicalManifestKey(snapshotId: unknown): string | undefined {
@@ -532,6 +541,12 @@ export interface CollectSnapshotStoreGarbageOptions {
 	 * Use it only when no save can be running.
 	 */
 	readonly force?: boolean;
+	/**
+	 * Confirms that no snapshot save runs or starts during this collection. Required on stores that do not refuse a
+	 * delete whose precondition a re-stamp made stale, such as Amazon S3 general-purpose buckets and MinIO; without it
+	 * collection on those stores fails with `conditional-delete-unsupported` and deletes nothing.
+	 */
+	readonly noActiveWriters?: boolean;
 	readonly signal?: AbortSignal;
 }
 
@@ -551,6 +566,64 @@ export interface CollectSnapshotStoreGarbageResult {
 	readonly bytesReclaimed: number;
 	/** Store clock this run observed, when the store sent a Date header or listed any object. */
 	readonly storeNow?: Date;
+}
+
+function storeKindLabel(url: string): string {
+	const scheme = url.slice(0, Math.max(0, url.indexOf(":"))).toLowerCase();
+	if (scheme === "s3") return "S3 storage";
+	if (scheme === "gs") return "Google Cloud Storage bucket";
+	if (scheme === "az") return "Azure storage";
+	if (scheme === "file") return "local folder";
+	return "storage";
+}
+
+type DeleteFenceVerdict = { readonly enforced: true } | { readonly enforced: false; readonly reason: string };
+
+/**
+ * Checks on a probe object whether the store refuses a delete whose precondition a re-stamp made stale. The probe
+ * conditions its delete only on what every re-stamp changes on every backend (store time, and the GCS
+ * metageneration), never on the ETag, which a re-stamp keeps on unencrypted S3 objects.
+ */
+async function probeDeleteFence(store: SnapshotObjectStore, signal?: AbortSignal): Promise<DeleteFenceVerdict> {
+	const probeKey = `${DELETE_FENCE_PROBE_PREFIX}${randomUUID()}.json`;
+	const bytes = new TextEncoder().encode(JSON.stringify({ version: 1, purpose: "garbage-collection delete check" }));
+	await store.putIfAbsent(probeKey, bytes, {
+		sha256: sha256Bytes(bytes),
+		size: bytes.byteLength,
+		contentType: "application/json",
+		signal,
+	});
+	try {
+		await sleepAbortable(DELETE_FENCE_PROBE_WAIT_MS, signal);
+		const before = await store.head(probeKey, { signal });
+		if (before === undefined || !(await store.touch(probeKey, { signal }))) {
+			return { enforced: false, reason: "the check object disappeared before it could be re-stamped" };
+		}
+		const res = await store.deleteMany(
+			[
+				{
+					key: probeKey,
+					ifUnmodifiedSince: before.lastModified,
+					...(before.metageneration === undefined ? {} : { ifMetagenerationMatch: before.metageneration }),
+				},
+			],
+			{ signal },
+		);
+		if (res.skippedPrecondition.includes(probeKey)) return { enforced: true };
+		if (res.deleted.includes(probeKey)) {
+			return {
+				enforced: false,
+				reason: "it deleted a re-stamped object using a precondition read before the re-stamp",
+			};
+		}
+		const failure = res.failed.find((f) => f.key === probeKey);
+		return {
+			enforced: false,
+			reason: `it rejected a delete conditioned on the object's last-modified time (${failure?.message ?? "no answer"})`,
+		};
+	} finally {
+		await store.deleteMany([probeKey], { signal }).catch(() => {});
+	}
 }
 
 /**
@@ -677,6 +750,18 @@ export async function collectSnapshotStoreGarbage(
 			}
 		}
 
+		// Probe objects an interrupted collection left behind expire like locks (never when the store clock is unknown).
+		const { objects: probes } = await listAllWithStoreClock(store, DELETE_FENCE_PROBE_PREFIX, options.signal);
+		for (const probe of probes) {
+			if (
+				storeNowMs !== undefined &&
+				DELETE_FENCE_PROBE_OBJECT_KEY.test(probe.key) &&
+				probe.lastModified.getTime() <= storeNowMs - lockTtlSeconds * 1000
+			) {
+				expiredLocks.push(probe.key);
+			}
+		}
+
 		if (expiredLocks.length > 0) {
 			await store.deleteMany(expiredLocks, { signal: options.signal }).catch(() => {});
 		}
@@ -702,6 +787,24 @@ export async function collectSnapshotStoreGarbage(
 	}
 
 	try {
+		// Step 1b: Check that conditional deletes see a re-stamp before marking or deleting anything (skipped in dry-run).
+		// The verdict gates data deletes and manifest prunes alike.
+		let deleteFenceEnforced = true;
+		if (!dryRun) {
+			const verdict = await probeDeleteFence(store, options.signal);
+			deleteFenceEnforced = verdict.enforced;
+			if (!verdict.enforced && options.noActiveWriters !== true) {
+				throw new SnapshotStoreError({
+					code: "conditional-delete-unsupported",
+					storageUrl: store.url,
+					operation: "collectGarbage",
+					summary: `Skipped deleting snapshot data: this ${storeKindLabel(store.url)} can't confirm that an object wasn't just reused by a running save (${verdict.reason})`,
+					hint: "Nothing was deleted. While nothing is saving snapshots to this storage, run `atomic snapshots collect --no-active-writers` (SDK: `noActiveWriters: true`).",
+					retryable: false,
+				});
+			}
+		}
+
 		const liveKeys = new Set<string>();
 		for (const pinned of options.extraPinnedKeys ?? []) {
 			if (SHA256_HEX.test(pinned)) liveKeys.add(dataObjectKey(pinned));
@@ -1021,7 +1124,8 @@ export async function collectSnapshotStoreGarbage(
 			...(c.etag === undefined ? {} : { ifMatchEtag: c.etag }),
 			...(c.generation === undefined ? {} : { ifGenerationMatch: c.generation }),
 			...(c.metageneration === undefined ? {} : { ifMetagenerationMatch: c.metageneration }),
-			ifUnmodifiedSince: c.lastModified,
+			// Amazon S3 general-purpose buckets reject a last-modified condition on delete; it is only sent where enforced.
+			...(deleteFenceEnforced ? { ifUnmodifiedSince: c.lastModified } : {}),
 		});
 		const deleteTargets: SnapshotDeleteTarget[] = candidateList.map(toDeleteTarget);
 		const manifestDeleteTargets: SnapshotDeleteTarget[] = prunableManifestList.map(toDeleteTarget);
