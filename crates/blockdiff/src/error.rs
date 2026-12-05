@@ -62,7 +62,18 @@ impl fmt::Display for BlockdiffError {
 			Self::Unsupported { reason } => write!(f, "Unsupported: {reason}"),
 			Self::Corrupt { reason } => write!(f, "Corrupt bdiff file: {reason}"),
 			Self::BaseSizeMismatch { expected, actual } => {
-				write!(f, "Base file size mismatch: bdiff expects {expected} bytes, got {actual} bytes")
+				if *actual == 0 && *expected > 0 {
+					write!(
+						f,
+						"Base file size mismatch: bdiff expects a {} ({expected} bytes) base file, but no base file was provided (or base is empty); pass --base <file>",
+						crate::format::format_size(*expected)
+					)
+				} else {
+					write!(
+						f,
+						"Base file size mismatch: bdiff expects {expected} bytes, got {actual} bytes"
+					)
+				}
 			},
 			Self::BaseHashMismatch { expected, actual } => {
 				write!(f, "Base file checksum mismatch: expected {expected}, got {actual}")

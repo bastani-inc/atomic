@@ -242,6 +242,10 @@ describe("blockdiff native bindings", () => {
 			/\[BASE_SIZE_MISMATCH\]/,
 		);
 		await assert.rejects(
+			() => blockdiffApply({ bdiffInput: validBdiff, targetFile: target }),
+			/\[BASE_SIZE_MISMATCH\]/,
+		);
+		await assert.rejects(
 			() =>
 				blockdiffApply({
 					bdiffInput: validBdiff,

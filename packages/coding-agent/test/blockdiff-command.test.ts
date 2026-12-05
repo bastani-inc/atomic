@@ -121,13 +121,19 @@ describe("atomic blockdiff CLI", () => {
 		assert.equal(viewed.count, 1);
 		assert.deepEqual(viewed.ranges, [{ logicalOffset: 4096, length: 4096 }]);
 
-		// Apply with expected SHA-256 succeeds
+		// Apply with expected SHA-256 succeeds and uses singular "1 range"
 		assert.equal(
 			await run(["apply", "snap.bdiff", "restored.img", "--base", "base.img", "--expected-base-sha256", baseSha]),
 			0,
 		);
 		assert.ok(out.includes("Applied snap.bdiff to restored.img"));
+		assert.ok(out.includes("1 range,"));
 		assert.deepEqual(readFileSync(join(dir, "restored.img")), targetBytes);
+
+		// Apply without --base when header expects a non-empty base exits 1 with BASE_SIZE_MISMATCH
+		assert.equal(await run(["apply", "snap.bdiff", "missing-base.img"]), 1);
+		assert.ok(err.includes("[BASE_SIZE_MISMATCH]"));
+		assert.ok(err.includes("pass --base"));
 
 		// Apply with wrong SHA-256 exits 1
 		assert.equal(

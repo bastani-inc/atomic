@@ -52,6 +52,8 @@ pub struct CreateResult {
 	pub bdiff_file_bytes: u64,
 	/// True when the block-map engine observed at least one shared extent between target and base.
 	pub shared_extents_found: bool,
+	/// Present when `--engine auto` fell back from a faster engine, explaining why.
+	pub fallback_reason: Option<String>,
 }
 
 /// Options for [`apply_diff`].
@@ -185,15 +187,21 @@ pub fn create_diff(options: &CreateOptions<'_>) -> Result<CreateResult, Blockdif
 					options.base_file,
 				) {
 					Ok(result) => Ok(result),
-					Err(BlockdiffError::Unsupported { .. } | BlockdiffError::UnsafeFileState { .. }) => {
-						platform::content::create_diff_content(
+					Err(
+						err @ (BlockdiffError::Unsupported { .. }
+						| BlockdiffError::UnsafeFileState { .. }),
+					) => {
+						let reason = err.to_string();
+						let mut result = platform::content::create_diff_content(
 							options.bdiff_output,
 							options.target_file,
 							options.base_file,
 							None,
 							None,
 							CaptureEngine::Content,
-						)
+						)?;
+						result.fallback_reason = Some(reason);
+						Ok(result)
 					},
 					Err(err) => Err(err),
 				}
@@ -201,25 +209,40 @@ pub fn create_diff(options: &CreateOptions<'_>) -> Result<CreateResult, Blockdif
 			#[cfg(target_os = "macos")]
 			{
 				let dir = atomic_file::parent_dir_of(options.target_file);
-				let use_clone_base = probe_capabilities(dir)
-					.is_ok_and(|c| c.recommended_engine == CaptureEngine::CloneBase);
-				if use_clone_base {
-					platform::macos::create_diff_clone_base(
-						options.bdiff_output,
-						options.target_file,
-						options.base_file,
-						None,
-						None,
-					)
-				} else {
-					platform::content::create_diff_content(
-						options.bdiff_output,
-						options.target_file,
-						options.base_file,
-						None,
-						None,
-						CaptureEngine::Content,
-					)
+				match probe_capabilities(dir) {
+					Ok(cap) if cap.recommended_engine == CaptureEngine::CloneBase => {
+						platform::macos::create_diff_clone_base(
+							options.bdiff_output,
+							options.target_file,
+							options.base_file,
+							None,
+							None,
+						)
+					},
+					Ok(cap) => {
+						let mut result = platform::content::create_diff_content(
+							options.bdiff_output,
+							options.target_file,
+							options.base_file,
+							None,
+							None,
+							CaptureEngine::Content,
+						)?;
+						result.fallback_reason = cap.reason;
+						Ok(result)
+					},
+					Err(err) => {
+						let mut result = platform::content::create_diff_content(
+							options.bdiff_output,
+							options.target_file,
+							options.base_file,
+							None,
+							None,
+							CaptureEngine::Content,
+						)?;
+						result.fallback_reason = Some(err.to_string());
+						Ok(result)
+					},
 				}
 			}
 			#[cfg(windows)]
@@ -231,14 +254,20 @@ pub fn create_diff(options: &CreateOptions<'_>) -> Result<CreateResult, Blockdif
 					false,
 				) {
 					Ok(result) => Ok(result),
-					Err(BlockdiffError::Unsupported { .. } | BlockdiffError::UnsafeFileState { .. }) => {
-						platform::windows::create_diff_windows_fallback(
+					Err(
+						err @ (BlockdiffError::Unsupported { .. }
+						| BlockdiffError::UnsafeFileState { .. }),
+					) => {
+						let reason = err.to_string();
+						let mut result = platform::windows::create_diff_windows_fallback(
 							options.bdiff_output,
 							options.target_file,
 							options.base_file,
 							None,
 							None,
-						)
+						)?;
+						result.fallback_reason = Some(reason);
+						Ok(result)
 					},
 					Err(err) => Err(err),
 				}
@@ -534,6 +563,17 @@ mod tests {
 		.unwrap_err();
 		assert_eq!(err.code(), "BASE_SIZE_MISMATCH");
 
+		// Omitting --base when header.base_size > 0 must also be refused with BASE_SIZE_MISMATCH.
+		let no_base_err = apply_diff(&ApplyOptions {
+			bdiff_input: &bdiff,
+			target_file: &restored,
+			base_file: None,
+			expected_base_sha256: None,
+		})
+		.unwrap_err();
+		assert_eq!(no_base_err.code(), "BASE_SIZE_MISMATCH");
+		assert!(no_base_err.to_string().contains("pass --base"));
+
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -728,7 +768,52 @@ mod tests {
 		.unwrap();
 		assert_eq!(fs::read(&small_out).unwrap(), fs::read(&small_target).unwrap());
 
-		// 3. Cross-device base refusal under metadata-only (bug U5)
+		// 3. Appending bytes to a large reflink copy (triggers XFS speculative post-EOF UNWRITTEN extent)
+		// must still succeed on metadata-only without falling back to content.
+		let append_base = xfs_dir.join("append_base.img");
+		let append_target = xfs_dir.join("append_target.img");
+		let append_bdiff = xfs_dir.join("append.bdiff");
+		let append_out = xfs_dir.join("append_out.img");
+		fs::write(&append_base, vec![b'Q'; 4 * 1024 * 1024]).unwrap();
+		let cp_status = std::process::Command::new("cp")
+			.args(["--reflink=always"])
+			.arg(&append_base)
+			.arg(&append_target)
+			.status()
+			.unwrap();
+		assert!(cp_status.success());
+		{
+			use std::io::{Seek, SeekFrom};
+			let mut f = fs::OpenOptions::new().read(true).write(true).open(&append_target).unwrap();
+			f.seek(SeekFrom::Start(8192)).unwrap();
+			f.write_all(b"X").unwrap();
+			f.seek(SeekFrom::End(0)).unwrap();
+			f.write_all(b"tail").unwrap();
+			f.sync_all().unwrap();
+		}
+		let append_res = create_diff(&CreateOptions {
+			bdiff_output: &append_bdiff,
+			target_file: &append_target,
+			base_file: Some(&append_base),
+			engine: EngineRequest::MetadataOnly,
+			base_block_hashes: None,
+			base_size: None,
+		})
+		.unwrap();
+		assert_eq!(append_res.engine, CaptureEngine::MetadataOnly);
+		assert_eq!(append_res.target_size, 4 * 1024 * 1024 + 4);
+		assert!(append_res.shared_extents_found);
+		assert!(append_res.fallback_reason.is_none());
+		apply_diff(&ApplyOptions {
+			bdiff_input: &append_bdiff,
+			target_file: &append_out,
+			base_file: Some(&append_base),
+			expected_base_sha256: None,
+		})
+		.unwrap();
+		assert_eq!(fs::read(&append_out).unwrap(), fs::read(&append_target).unwrap());
+
+		// 4. Cross-device base refusal under metadata-only (bug U5), and auto fallback reports fallback_reason
 		let other_dir = temp_test_dir("xdev");
 		let other_base = other_dir.join("other_base.bin");
 		fs::write(&other_base, vec![b'A'; 12_288]).unwrap();
@@ -744,6 +829,18 @@ mod tests {
 			})
 			.unwrap_err();
 			assert_eq!(xdev_err.code(), "UNSUPPORTED");
+
+			let auto_res = create_diff(&CreateOptions {
+				bdiff_output: &xfs_dir.join("xdev-auto.bdiff"),
+				target_file: &target,
+				base_file: Some(&other_base),
+				engine: EngineRequest::Auto,
+				base_block_hashes: None,
+				base_size: None,
+			})
+			.unwrap();
+			assert_eq!(auto_res.engine, CaptureEngine::Content);
+			assert!(auto_res.fallback_reason.is_some());
 		}
 		let _ = fs::remove_dir_all(&other_dir);
 		let _ = fs::remove_dir_all(&xfs_dir);

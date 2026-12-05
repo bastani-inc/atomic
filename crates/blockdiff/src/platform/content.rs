@@ -550,7 +550,27 @@ pub fn write_bdiff_from_ranges(
 		diff_data_bytes,
 		bdiff_file_bytes,
 		shared_extents_found,
+		fallback_reason: None,
 	})
+}
+
+/// Checks that `options.base_file` and `options.expected_base_sha256` are compatible with `header.base_size`.
+pub fn check_no_base_allowed(
+	base_file: Option<&Path>,
+	expected_base_sha256: Option<&str>,
+	header_base_size: u64,
+) -> Result<(), BlockdiffError> {
+	if base_file.is_none() {
+		if expected_base_sha256.is_some() {
+			return Err(BlockdiffError::invalid_input(
+				"expected_base_sha256 cannot be verified without a base file",
+			));
+		}
+		if header_base_size != 0 {
+			return Err(BlockdiffError::BaseSizeMismatch { expected: header_base_size, actual: 0 });
+		}
+	}
+	Ok(())
 }
 
 /// Portable crash-atomic `.bdiff` apply used on non-CoW filesystems and as fallback.
@@ -566,11 +586,7 @@ pub fn apply_diff_portable(options: &ApplyOptions<'_>) -> Result<ApplyResult, Bl
 		read_and_validate_header(&mut diff_in, options.bdiff_input)?;
 	let diff_data_bytes = header.total_diff_bytes()?;
 
-	if options.base_file.is_none() && options.expected_base_sha256.is_some() {
-		return Err(BlockdiffError::invalid_input(
-			"expected_base_sha256 cannot be verified without a base file",
-		));
-	}
+	check_no_base_allowed(options.base_file, options.expected_base_sha256, header.base_size)?;
 
 	let mut temp = TempOutput::create_next_to(options.target_file, "apply")?;
 	let temp_path = temp.path().to_path_buf();

@@ -365,6 +365,8 @@ export interface BlockdiffCreateResult {
   diffDataBytes: number
   bdiffFileBytes: number
   sharedExtentsFound: boolean
+  /** Present when `engine: "auto"` fell back from a faster engine, explaining why. */
+  fallbackReason?: string
 }
 
 /** Requested blockdiff engine selection mode. */

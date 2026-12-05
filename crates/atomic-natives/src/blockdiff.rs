@@ -143,6 +143,8 @@ pub struct BlockdiffCreateResult {
 	pub diff_data_bytes: i64,
 	pub bdiff_file_bytes: i64,
 	pub shared_extents_found: bool,
+	/// Present when `engine: "auto"` fell back from a faster engine, explaining why.
+	pub fallback_reason: Option<String>,
 }
 
 /// Input options for [`blockdiff_apply`].
@@ -261,6 +263,7 @@ pub async fn blockdiff_create(
 		diff_data_bytes: u64_to_i64(res.diff_data_bytes, "diffDataBytes")?,
 		bdiff_file_bytes: u64_to_i64(res.bdiff_file_bytes, "bdiffFileBytes")?,
 		shared_extents_found: res.shared_extents_found,
+		fallback_reason: res.fallback_reason,
 	})
 }
 

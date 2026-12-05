@@ -26,8 +26,8 @@ use crate::diff::{Extent, diff_ranges};
 use crate::error::BlockdiffError;
 use crate::format::{BDiffHeader, BLOCK_SIZE, serialize_header};
 use crate::platform::content::{
-	copy_and_verify_base, copy_exact_buffered, create_diff_content, read_and_validate_header,
-	verify_temp_base,
+	check_no_base_allowed, copy_and_verify_base, copy_exact_buffered, create_diff_content,
+	read_and_validate_header, verify_temp_base,
 };
 use crate::platform::{CapabilityReport, CaptureEngine, FileExtent};
 use crate::{ApplyOptions, ApplyResult, CreateResult};
@@ -550,6 +550,7 @@ pub fn create_diff_refs(
 		diff_data_bytes,
 		bdiff_file_bytes,
 		shared_extents_found: shared_found,
+		fallback_reason: None,
 	})
 }
 
@@ -564,11 +565,7 @@ pub fn apply_diff_windows(options: &ApplyOptions<'_>) -> Result<ApplyResult, Blo
 		read_and_validate_header(&mut diff_in, options.bdiff_input)?;
 	let diff_data_bytes = header.total_diff_bytes()?;
 
-	if options.base_file.is_none() && options.expected_base_sha256.is_some() {
-		return Err(BlockdiffError::invalid_input(
-			"expected_base_sha256 cannot be verified without a base file",
-		));
-	}
+	check_no_base_allowed(options.base_file, options.expected_base_sha256, header.base_size)?;
 
 	let mut temp = TempOutput::create_next_to(options.target_file, "apply")?;
 	let temp_path = temp.path().to_path_buf();

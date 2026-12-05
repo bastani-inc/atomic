@@ -233,6 +233,10 @@ function formatBytes(bytes: number): string {
 	return exp === 0 ? `${Math.round(scaled)} B` : `${scaled.toFixed(1)} ${units[exp]}`;
 }
 
+function formatRangeCount(count: number): string {
+	return count === 1 ? "1 range" : `${count} ranges`;
+}
+
 /** Run `atomic blockdiff <args>` and return the exit code: 0 on success, 1 on failure, 2 on bad usage. */
 export async function runBlockdiffCommand(args: readonly string[], options: BlockdiffCommandOptions): Promise<number> {
 	const stdout = options.stdout ?? ((text: string) => process.stdout.write(text));
@@ -264,8 +268,9 @@ export async function runBlockdiffCommand(args: readonly string[], options: Bloc
 				if (command.json) {
 					stdout(`${JSON.stringify({ ...result, bdiffOutput, targetFile, ...(baseFile ? { baseFile } : {}) })}\n`);
 				} else {
+					const fallbackNote = result.fallbackReason ? ` (fallback: ${result.fallbackReason})` : "";
 					stdout(
-						`Created ${command.bdiffOutput} (${formatBytes(result.bdiffFileBytes)}, ${result.rangeCount} ranges, ${formatBytes(result.diffDataBytes)} diff data, engine=${result.engine})\n`,
+						`Created ${command.bdiffOutput} (${formatBytes(result.bdiffFileBytes)}, ${formatRangeCount(result.rangeCount)}, ${formatBytes(result.diffDataBytes)} diff data, engine=${result.engine}${fallbackNote})\n`,
 					);
 				}
 				return 0;
@@ -285,7 +290,7 @@ export async function runBlockdiffCommand(args: readonly string[], options: Bloc
 				} else {
 					const cloneNote = result.usedReflink ? "reflink" : "copy";
 					stdout(
-						`Applied ${command.bdiffInput} to ${command.targetFile} (${formatBytes(result.targetSize)}, ${result.rangeCount} ranges, ${cloneNote})\n`,
+						`Applied ${command.bdiffInput} to ${command.targetFile} (${formatBytes(result.targetSize)}, ${formatRangeCount(result.rangeCount)}, ${cloneNote})\n`,
 					);
 				}
 				return 0;
@@ -307,12 +312,13 @@ export async function runBlockdiffCommand(args: readonly string[], options: Bloc
 				if (command.json) {
 					stdout(`${JSON.stringify({ directory, ...report })}\n`);
 				} else {
+					const yesNo = (value: boolean) => (value ? "yes" : "no");
 					stdout(
 						`${[
 							`Directory: ${directory}`,
 							`Platform: ${report.platform} (${report.fsType})`,
 							`Recommended engine: ${report.recommendedEngine}`,
-							`Capabilities: blockMap=${report.blockMap}, wholeFileClone=${report.wholeFileClone}, rangeClone=${report.rangeClone}`,
+							`Filesystem support: extent map=${yesNo(report.blockMap)}, whole-file clone=${yesNo(report.wholeFileClone)}, range clone=${yesNo(report.rangeClone)}`,
 							`Block size: ${report.blockSize} B (filesystem cluster: ${report.clusterSize} B)`,
 							...(report.reason ? [`Note: ${report.reason}`] : []),
 						].join("\n")}\n`,

@@ -26,7 +26,8 @@ use crate::diff::{Extent, diff_ranges};
 use crate::error::BlockdiffError;
 use crate::format::{BDiffHeader, BLOCK_SIZE, serialize_header};
 use crate::platform::content::{
-	copy_and_verify_base, copy_exact_buffered, read_and_validate_header, verify_temp_base,
+	check_no_base_allowed, copy_and_verify_base, copy_exact_buffered, read_and_validate_header,
+	verify_temp_base,
 };
 use crate::platform::{CapabilityReport, CaptureEngine, FileExtent};
 use crate::{ApplyOptions, ApplyResult, CreateResult};
@@ -242,22 +243,17 @@ fn read_raw_fiemap(file: &File, path: &Path) -> Result<Vec<RawFiemapExtent>, Blo
 	Ok(out)
 }
 
-fn check_unsafe_fiemap_flags(extents: &[RawFiemapExtent]) -> Result<(), BlockdiffError> {
+fn check_unsafe_fiemap_flags(
+	extents: &[RawFiemapExtent],
+	file_size: u64,
+) -> Result<(), BlockdiffError> {
 	const UNSAFE_FLAGS: [(u32, &str, &str); 9] = [
-		(
-			FIEMAP_EXTENT_DELALLOC,
-			"DELALLOC",
-			"File has pending delayed allocations. Please sync file and try again",
-		),
-		(
-			FIEMAP_EXTENT_UNWRITTEN,
-			"UNWRITTEN",
-			"File has unwritten extents. Please sync file and try again",
-		),
+		(FIEMAP_EXTENT_DELALLOC, "DELALLOC", "File has pending delayed allocations after fsync"),
+		(FIEMAP_EXTENT_UNWRITTEN, "UNWRITTEN", "File has unwritten preallocated extents within EOF"),
 		(
 			FIEMAP_EXTENT_NOT_ALIGNED,
 			"NOT_ALIGNED",
-			"File has unaligned extents. Please sync file and try again",
+			"File has unaligned extents (for example inline small-file data)",
 		),
 		(FIEMAP_EXTENT_UNKNOWN, "UNKNOWN", "Data location is unknown which is not supported"),
 		(FIEMAP_EXTENT_ENCODED, "ENCODED", "File contains encoded data which is not supported"),
@@ -280,6 +276,11 @@ fn check_unsafe_fiemap_flags(extents: &[RawFiemapExtent]) -> Result<(), Blockdif
 	];
 
 	for extent in extents {
+		// Ignore extents wholly at or beyond EOF (e.g. XFS speculative preallocation after append):
+		// they contain no logical file bytes and are never read by diff_ranges or copy_file_range.
+		if extent.fe_logical >= file_size {
+			continue;
+		}
 		for (flag, name, message) in UNSAFE_FLAGS {
 			if (extent.fe_flags & flag) != 0 {
 				return Err(BlockdiffError::UnsafeFileState {
@@ -445,7 +446,7 @@ pub fn probe(dir: &Path) -> Result<CapabilityReport, BlockdiffError> {
 	sync_file_all(src.file(), src.path())?;
 
 	let src_extents = read_raw_fiemap(src.file(), src.path());
-	let fiemap_ok = matches!(&src_extents, Ok(exts) if !exts.is_empty() && check_unsafe_fiemap_flags(exts).is_ok());
+	let fiemap_ok = matches!(&src_extents, Ok(exts) if !exts.is_empty() && check_unsafe_fiemap_flags(exts, BLOCK_SIZE).is_ok());
 
 	let dst = TempOutput::create_next_to(&probe_anchor, "probe-dst")?;
 	let clone_ok = ficlone(src.file(), dst.file()).is_ok();
@@ -539,7 +540,7 @@ pub fn create_diff_metadata(
 	check_not_xfs_realtime(&target, target_path, target_fs.magic)?;
 
 	let target_raw = read_raw_fiemap(&target, target_path)?;
-	check_unsafe_fiemap_flags(&target_raw)?;
+	check_unsafe_fiemap_flags(&target_raw, target_size)?;
 	let target_extents = raw_to_extents(&target_raw);
 
 	let (base_size, base_extents, shared_extents_found) = if let Some(bp) = base_path {
@@ -568,7 +569,7 @@ pub fn create_diff_metadata(
 			return Err(BlockdiffError::invalid_input("base file size exceeds i64::MAX"));
 		}
 		let base_raw = read_raw_fiemap(&base, bp)?;
-		check_unsafe_fiemap_flags(&base_raw)?;
+		check_unsafe_fiemap_flags(&base_raw, b_size)?;
 		let b_exts = raw_to_extents(&base_raw);
 		let any_shared = target_extents.iter().any(|e| e.shared) && b_exts.iter().any(|e| e.shared);
 		(b_size, Some(b_exts), any_shared)
@@ -617,6 +618,7 @@ pub fn create_diff_metadata(
 		diff_data_bytes,
 		bdiff_file_bytes,
 		shared_extents_found,
+		fallback_reason: None,
 	})
 }
 
@@ -633,11 +635,7 @@ pub fn apply_diff_linux(options: &ApplyOptions<'_>) -> Result<ApplyResult, Block
 		read_and_validate_header(&mut diff_in, options.bdiff_input)?;
 	let diff_data_bytes = header.total_diff_bytes()?;
 
-	if options.base_file.is_none() && options.expected_base_sha256.is_some() {
-		return Err(BlockdiffError::invalid_input(
-			"expected_base_sha256 cannot be verified without a base file",
-		));
-	}
+	check_no_base_allowed(options.base_file, options.expected_base_sha256, header.base_size)?;
 
 	let mut temp = TempOutput::create_next_to(options.target_file, "apply")?;
 	let temp_path = temp.path().to_path_buf();

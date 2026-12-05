@@ -536,7 +536,8 @@ atomic blockdiff view vm1.img
 ### Safety and exit codes
 
 - `create` and `apply` write to a temporary file in the output directory, sync it to disk, and atomically rename it into place, so an interrupted run never leaves a half-written file behind.
-- `apply` validates the `.bdiff` header, range alignment, bounds, file length, and the actual base file size (plus `--expected-base-sha256` when provided) before writing anything.
+- `apply` validates the `.bdiff` header, range alignment, bounds, file length, and the actual base file size before writing anything. Omitting `--base` when the `.bdiff` was created against a non-empty base is refused with `[BASE_SIZE_MISMATCH]`.
+- Because the `.bdiff` format does not embed a base checksum, without `--expected-base-sha256` `apply` checks only the base file's size (so a different base file of the exact same size would apply without error). Always pass `--expected-base-sha256` whenever the base file is not content-addressed or could have changed.
 - Exit codes: `0` on success, `1` on an I/O, verification, corrupt-input, or unsupported-engine error, and `2` on invalid CLI arguments.
 
 ## Environment variables
