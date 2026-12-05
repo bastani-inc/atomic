@@ -194,8 +194,9 @@ async function isSnapshotWorktree(options: {
  */
 export function announceSessionSnapshots(session: AgentSession): void {
 	const internal = session as unknown as AgentSessionInternalSurface;
-	const notices = internal._snapshotNotices;
-	if (notices.openAnnounced || notices.open === undefined) return;
+	const notices: SessionSnapshotNotices | undefined = internal._snapshotNotices;
+	// Sessions that did not open through createAgentSession (stand-ins for a remote engine) have nothing to announce.
+	if (notices === undefined || notices.openAnnounced || notices.open === undefined) return;
 	notices.openAnnounced = true;
 	internal._emit({
 		type: "snapshot_restored",
