@@ -1774,11 +1774,27 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						});
 						const post = await readBackingFileStamp(targetPath);
 						if (!sameBackingFileStamp(pre, post)) {
-							throw new SnapshotError({
-								code: "changed-during-save",
-								message: `Backing image "${targetPath}" changed during blockdiff creation; chain head was not advanced.`,
-								retryable: true,
-							});
+							const onlyCtimeChanged =
+								pre.dev === post.dev &&
+								pre.ino === post.ino &&
+								pre.size === post.size &&
+								pre.mtimeNs === post.mtimeNs &&
+								pre.mode === post.mode;
+							let allowNetworkCtimeDrift = false;
+							if (onlyCtimeChanged) {
+								const probedFs = await native
+									.blockdiffProbe(dirname(targetPath))
+									.then((p) => p.fsType)
+									.catch(() => "");
+								allowNetworkCtimeDrift = /^(cifs|smb\d*|nfs\d*)$/iu.test(probedFs);
+							}
+							if (!allowNetworkCtimeDrift) {
+								throw new SnapshotError({
+									code: "changed-during-save",
+									message: `Backing image "${targetPath}" changed during blockdiff creation; chain head was not advanced.`,
+									retryable: true,
+								});
+							}
 						}
 						const targetRawSha256 = options.verifyTarget
 							? (await sha256FileStreaming(targetPath, options.signal)).sha256
