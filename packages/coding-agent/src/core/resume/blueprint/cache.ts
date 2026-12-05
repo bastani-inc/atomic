@@ -1,10 +1,8 @@
 /**
- * The cache contract for runners (#4748): the package stores a repository's lockfiles name, any extra store or build
- * paths its `resume.cache` setting declares, plus Atomic's Git object store and its extension transpile cache, each
+ * The cache contract for runners: the package stores a repository's lockfiles name, any extra store
+ * paths its `resume.cache` setting declares, plus Atomic's extension transpile cache, each
  * with an `actions/cache`-style key, a restore prefix and the paths to save. Atomic never uploads or downloads caches;
- * a runner's cache action does, and only a trusted job saves. `.atomic/blueprint.yaml` keeps Devin's format: nothing
- * here is declared in it. Package stores verify what they read, so `"kind": "store"` is the default; build output
- * is opt-in.
+ * a runner's cache action does, and only a trusted job saves.
  */
 
 import { createHash } from "node:crypto";
@@ -13,21 +11,16 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, join, parse, posix, relative, resolve, sep } from "node:path";
 import { getAgentDir, getExtensionTranspileCacheDir, getProjectBlueprintPath, VERSION } from "../../../config.js";
 import { SettingsManager } from "../../settings-manager.ts";
-import { readRepositoryConfig } from "../../worktree-snapshot/capture.ts";
-import { computeEnvironmentHash, sha256Hex } from "../../worktree-snapshot/env-hash.ts";
-import { runGit } from "../../worktree-snapshot/git.ts";
-import { canonicalizeWorktreePath } from "../../worktree-snapshot/paths.ts";
-import { isDeniedSnapshotPath } from "../../worktree-snapshot/policy.ts";
-import { repositoryIdOf, sharedRepositoryIdOf } from "../../worktree-snapshot/repository-identity.ts";
-import { objectStorePath } from "../../worktree-snapshot/restore.ts";
-import { seedDirectory, seedManifestPath } from "../../worktree-snapshot/seeds.ts";
+import { compileSnapshotPathPolicy } from "../../snapshots/policy.js";
+import { computeEnvironmentHash, sha256Hex } from "../env-hash.ts";
+import { canonicalizeWorktreePath } from "../paths.ts";
 import { detectPackageManagerStores } from "./cache-stores.ts";
 import { blueprintPlatformOf, parseBlueprint } from "./schema.ts";
 
 /** Bumped when the key derivation changes, so no runner restores an entry keyed the old way. */
 const KEY_VERSION = "v1";
 
-export type BlueprintCacheName = "stores" | "build" | "git" | "atomic";
+export type BlueprintCacheName = "stores" | "atomic";
 
 export interface BlueprintCacheKeyEntry {
 	readonly name: BlueprintCacheName;
@@ -40,7 +33,7 @@ export interface BlueprintCacheKeyEntry {
 }
 
 export interface BlueprintCacheKeys {
-	/** `stores` and `build` appear when they keep a path; `git` when the checkout has a remote; `atomic` always. */
+	/** `stores` appears when it keeps a path; `atomic` always. */
 	readonly entries: readonly BlueprintCacheKeyEntry[];
 	/** Why a path, a `resume.cache` entry or an entry was left out. */
 	readonly warnings: readonly string[];
@@ -57,25 +50,16 @@ export interface BlueprintCacheKeyOptions {
 	readonly env?: Readonly<Record<string, string | undefined>>;
 	/** The agent directory whose settings and transpile cache are used. Default: the one in effect. */
 	readonly agentDir?: string;
-	/** The restore store whose Git object store and seeds the entries name. Default: `<agentDir>/worktree-snapshots`. */
-	readonly storeDir?: string;
 }
-
-/**
- * What a `resume.cache` entry holds: `store` (the default) is a package manager's store outside the worktree; `build`
- * is build output inside the worktree that only a trusted prebuild parks for a cache save.
- */
-export type CacheKind = "store" | "build";
 
 /** One path of a `resume.cache` entry, as written. Paths are resolved and checked when the cache keys are computed. */
 interface CacheSetting {
 	readonly path: string;
-	readonly kind: CacheKind;
 	/** Root-relative files whose content keys the path; undefined keys it by the environment hash inputs. */
 	readonly keyFiles: readonly string[] | undefined;
 }
 
-/** One path of the `stores` or `build` entry and what keys it. */
+/** One path of the `stores` entry and what keys it. */
 interface CacheMember {
 	readonly path: string;
 	/** What the key digests besides the key files: how the path was declared or detected. */
@@ -109,15 +93,13 @@ const HOME_CREDENTIAL_PATHS: readonly string[] = [
 	".yarnrc.yml",
 ];
 
-/** Root-relative files that commonly carry registry tokens, which a build path may not name. */
-const WORKTREE_CREDENTIAL_FILES: ReadonlySet<string> = new Set([".npmrc", ".pypirc", ".yarnrc.yml"]);
+const defaultSecretPolicy = compileSnapshotPathPolicy([]);
 
 /**
  * The cache keys and paths of the repository at `root` (its top level). A pure function of the inputs: the lockfiles
  * at the root and the package-manager stores they name, the `resume.cache` setting, the root blueprint's content, the
- * files that key each entry, the checkout's remotes and HEAD, the Atomic version, `platform` and `arch`. Paths that
- * could carry secrets, store paths inside the worktree and build paths outside it are omitted with a warning; an
- * invalid `resume.cache` entry only warns.
+ * files that key each entry, the Atomic version, `platform` and `arch`. Paths that could carry secrets or store paths
+ * inside the worktree are omitted with a warning; an invalid `resume.cache` entry only warns.
  */
 export async function blueprintCacheKeys(
 	root: string,
@@ -127,25 +109,15 @@ export async function blueprintCacheKeys(
 	const arch = options.arch ?? process.arch;
 	const home = resolve(options.home ?? homedir());
 	const agentDir = resolve(options.agentDir ?? getAgentDir());
-	const storeDir = resolve(options.storeDir ?? join(agentDir, "worktree-snapshots"));
 	const warnings: string[] = [];
 	const blueprint = await blueprintDigest(root, warnings);
 	const detected = await detectPackageManagerStores(root, { os, home, env: options.env ?? process.env });
 	const settings = settingsCache(root, agentDir, warnings);
-	const remotes = await checkoutRemotes(root);
-	// Normalized, so a runner's HTTPS checkout names the entries a session recorded over SSH names too; relative-path
-	// remotes resolved against the checkout, as a resume resolves them (#4989).
-	const checkout = canonicalizeWorktreePath(root);
-	const repository = sharedRepositoryIdOf(remotes, checkout) ?? repositoryIdOf(remotes);
-	const store = remotes.length > 0 ? objectStorePath(storeDir, remotes, checkout) : undefined;
-	if (store === undefined) warnings.push("the checkout has no Git remote; the git and build entries are omitted");
 
 	const stores: CacheMember[] = [];
-	const builds: CacheMember[] = [];
 	const addStore = (declared: string, member: Omit<CacheMember, "path">) => {
 		const refusal = refuseStore(declared, root, home, agentDir);
 		const path = storePath(declared, home);
-		// A path declared twice is listed once, and every declaration's key inputs still key the entry.
 		if (refusal !== undefined) warnings.push(`cache path '${declared}' is omitted: ${refusal}`);
 		else stores.push({ ...member, path });
 	};
@@ -154,50 +126,20 @@ export async function blueprintCacheKeys(
 	}
 	for (const setting of settings) {
 		const member = {
-			declaration: [setting.path, setting.kind, setting.keyFiles ?? null],
+			declaration: [setting.path, "store", setting.keyFiles ?? null] as const,
 			keyFiles: setting.keyFiles,
 		};
-		if (setting.kind === "store") {
-			addStore(setting.path, member);
-			continue;
-		}
-		const refusal = refuseBuild(setting.path);
-		if (refusal !== undefined) {
-			warnings.push(`cache path '${setting.path}' is omitted: ${refusal}`);
-			continue;
-		}
-		if (await tracksFilesUnder(root, buildSegments(setting.path).join("/"))) {
-			warnings.push(
-				`cache path '${setting.path}' holds files Git tracks; only its untracked and ignored files are parked, and tracked files stay in the worktree`,
-			);
-		}
-		if (store !== undefined) {
-			builds.push({ ...member, path: join(seedDirectory(storeDir, repository), ...buildSegments(setting.path)) });
-		}
+		addStore(setting.path, member);
 	}
 
-	// The OS and architecture are in each prefix, and the paths, which name the repository for `build`, are part of a
-	// cache entry's version, so a digest covers only the blueprint, the declarations and the files that key them.
 	const entries: BlueprintCacheKeyEntry[] = [];
 	const inputs = new InputDigests(root);
 	const prefix = (name: BlueprintCacheName) => `atomic-${name}-${KEY_VERSION}-${os}-${arch}-`;
-	for (const [name, members] of [
-		["stores", stores],
-		["build", builds],
-	] as const) {
-		if (members.length === 0) continue;
-		const restorePrefix = prefix(name);
-		const key = `${restorePrefix}${await membersDigest(blueprint, members, inputs)}`;
-		const paths = [...new Set(members.map((member) => member.path))];
-		// The seed manifest says which commit and environment the parked build output belongs to.
-		if (name === "build") paths.push(seedManifestPath(storeDir, repository));
-		entries.push({ name, key, restorePrefix, paths });
-	}
-	if (store !== undefined) {
-		// The store is append-only and portable across architectures: a new HEAD saves a new entry, and a restore takes
-		// the newest by prefix; fetches fill any gap and every restore verifies its tree.
-		const restorePrefix = `atomic-git-${KEY_VERSION}-${os}-${repository}-`;
-		entries.push({ name: "git", key: `${restorePrefix}${await headOf(root)}`, restorePrefix, paths: [store] });
+	if (stores.length > 0) {
+		const restorePrefix = prefix("stores");
+		const key = `${restorePrefix}${await membersDigest(blueprint, stores, inputs)}`;
+		const paths = [...new Set(stores.map((member) => member.path))];
+		entries.push({ name: "stores", key, restorePrefix, paths });
 	}
 	const transpileCache = getExtensionTranspileCacheDir(agentDir);
 	entries.push({
@@ -235,7 +177,6 @@ async function blueprintDigest(root: string, warnings: string[]): Promise<string
 
 /** The `resume.cache` setting, project over global, with each file that could not be read named in `warnings`. */
 function settingsCache(root: string, agentDir: string, warnings: string[]): readonly CacheSetting[] {
-	// The checkout is the project; its settings are read like its blueprint, and every path they name is checked below.
 	const settings = SettingsManager.create(root, agentDir);
 	for (const { path, error, invalidKey } of settings.drainErrors()) {
 		if (path === undefined) continue;
@@ -263,20 +204,19 @@ const KEY_FILES_RULE = "'keyFiles' must be a list of files relative to the repos
 function readCacheSetting(value: unknown, warnings: string[]): CacheSetting[] {
 	if (value === undefined || value === null) return [];
 	if (!Array.isArray(value)) {
-		warnings.push("resume.cache must be a list of { paths, kind, keyFiles } entries; ignored");
+		warnings.push("resume.cache must be a list of { paths, keyFiles } entries; ignored");
 		return [];
 	}
 	const settings: CacheSetting[] = [];
 	for (const [index, item] of value.entries()) {
 		const name = `resume.cache[${index}]`;
 		if (typeof item !== "object" || item === null || Array.isArray(item)) {
-			warnings.push(`${name}: an entry must be a { paths, kind, keyFiles } object; entry ignored`);
+			warnings.push(`${name}: an entry must be a { paths, keyFiles } object; entry ignored`);
 			continue;
 		}
 		const { paths, kind, keyFiles } = item as { paths?: unknown; kind?: unknown; keyFiles?: unknown };
-		const resolvedKind = kind === undefined || kind === null ? "store" : kind;
-		if (resolvedKind !== "store" && resolvedKind !== "build") {
-			warnings.push(`${name}: 'kind' must be 'store' or 'build'; entry ignored`);
+		if (kind !== undefined && kind !== null && kind !== "store") {
+			warnings.push(`${name}: 'kind' must be 'store'; entry ignored`);
 			continue;
 		}
 		if (!Array.isArray(paths)) {
@@ -299,7 +239,7 @@ function readCacheSetting(value: unknown, warnings: string[]): CacheSetting[] {
 					`${name}.paths[${position}]: '${path}' must be a plain path, without glob characters or a leading '!'; ignored`,
 				);
 			} else {
-				settings.push({ path: path.trim(), kind: resolvedKind, keyFiles: files });
+				settings.push({ path: path.trim(), keyFiles: files });
 			}
 		}
 	}
@@ -341,29 +281,6 @@ export function formatBlueprintCacheKeys(keys: BlueprintCacheKeys, format: Bluep
 
 function hex16(text: string): string {
 	return sha256Hex(text).slice(0, 16);
-}
-
-async function checkoutRemotes(root: string): Promise<readonly string[]> {
-	try {
-		return (await readRepositoryConfig(root)).remotes;
-	} catch {
-		return [];
-	}
-}
-
-/** Whether Git tracks a file at or under the root-relative `path` of the checkout at `root`; false when it cannot tell. */
-async function tracksFilesUnder(root: string, path: string): Promise<boolean> {
-	try {
-		const { stdout } = await runGit(["ls-files", "-z", "--", `:(literal)${path}`], { cwd: root });
-		return stdout.length > 0;
-	} catch {
-		return false;
-	}
-}
-
-async function headOf(root: string): Promise<string> {
-	const { stdout } = await runGit(["rev-parse", "--verify", "-q", "HEAD"], { cwd: root, allowExitCodes: [1] });
-	return stdout.toString("utf8").trim() || "unborn";
 }
 
 /** The digests that key entries, read once each. */
@@ -437,12 +354,11 @@ function comparable(path: string): string {
 
 /** Why the store path `declared` is refused, if it is. */
 function refuseStore(declared: string, root: string, home: string, agentDir: string): string | undefined {
-	// `resume.cache` paths were checked as they were read; a detected store comes from an environment variable.
 	if (CONTROL_CHARACTER.test(declared) || GLOB_CHARACTER.test(declared)) {
 		return "a cache path must be a plain single-line path, without glob characters or a leading '!'";
 	}
 	if (!expandsHome(declared) && !isAbsolute(declared)) {
-		return 'a store path must be outside the worktree (absolute or under ~); declare build output with "kind": "build"';
+		return "a store path must be outside the worktree (absolute or under ~)";
 	}
 	const path = storePath(declared, home);
 	if (within(path, root) || within(root, path)) return "a store path must be outside the worktree";
@@ -457,7 +373,7 @@ function refuseStore(declared: string, root: string, home: string, agentDir: str
 	}
 	const denied = candidates.some((candidate) => {
 		const fromFilesystemRoot = candidate.slice(parse(candidate).root.length).split(sep).join("/");
-		return fromFilesystemRoot !== "" && isDeniedSnapshotPath(fromFilesystemRoot);
+		return fromFilesystemRoot !== "" && defaultSecretPolicy.isExcluded(fromFilesystemRoot);
 	});
 	if (
 		denied ||
@@ -466,30 +382,6 @@ function refuseStore(declared: string, root: string, home: string, agentDir: str
 		)
 	) {
 		return "it is, holds or is inside a location that keeps credentials";
-	}
-	return undefined;
-}
-
-function buildSegments(declared: string): string[] {
-	return declared
-		.replaceAll("\\", "/")
-		.split("/")
-		.filter((segment) => segment !== "" && segment !== ".");
-}
-
-/** Why the build path `declared` is refused, if it is. */
-function refuseBuild(declared: string): string | undefined {
-	const normalized = declared.replaceAll("\\", "/");
-	const segments = buildSegments(declared);
-	if (expandsHome(declared) || posix.isAbsolute(normalized) || /^[A-Za-z]:/.test(normalized)) {
-		return "a build path must be relative to the repository root";
-	}
-	if (segments.length === 0 || segments.includes("..") || segments[0] === ".git") {
-		return "a build path must be a directory inside the worktree, outside .git";
-	}
-	const path = segments.join("/").toLowerCase();
-	if (isDeniedSnapshotPath(path) || WORKTREE_CREDENTIAL_FILES.has(path)) {
-		return "it is or is inside a file that keeps credentials";
 	}
 	return undefined;
 }

@@ -1,4 +1,4 @@
-import type { SessionEntry, SessionMessageEntry, WorktreeRestoreHostWarning } from "../../session-manager-types.ts";
+import type { SessionEntry, SessionMessageEntry } from "../../session-manager-types.ts";
 import { isLegacySnapshotEntry } from "../../snapshots/legacy-cleanup.js";
 import { SessionFormatVersionError } from "./errors.js";
 import { SESSION_FORMAT_VERSION } from "./types.js";
@@ -108,17 +108,6 @@ function validPayload(entry: SessionEntry): boolean {
 			// Opaque acceptance of legacy 0.10.31 snapshot entries before lazy deletion tombstones them.
 			return isLegacySnapshotEntry(entry);
 	}
-}
-
-const LEFTOVER_KINDS = new Set<string>(["worktree", "record", "records-directory"]);
-
-export function validRestoreHostWarning(warning: WorktreeRestoreHostWarning | null): boolean {
-	if (warning?.code === "lfs-objects-unavailable") {
-		return Array.isArray(warning.paths) && warning.paths.every((path) => typeof path === "string");
-	}
-	return (
-		warning?.code === "stale-restore-retained" && typeof warning.path === "string" && LEFTOVER_KINDS.has(warning.kind)
-	);
 }
 
 function validMessage(message: SessionMessageEntry["message"]): boolean {

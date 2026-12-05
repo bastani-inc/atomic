@@ -58,6 +58,7 @@ import type { ExtensionProviderTransaction, ModelRuntime } from "./model-runtime
 import type { PathMetadata } from "./package-manager.ts";
 import type { PromptTemplate } from "./prompt-templates.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
+import type { WorktreeRootMapping } from "./resume/path-mapping.ts";
 import type { BranchSummaryEntry, SessionEntry, SessionManager, SessionSummaryEntry } from "./session-manager.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import type { NormalizedBuildSystemPromptOptions } from "./system-prompt.ts";
@@ -65,7 +66,6 @@ import type { ToolStatusReport } from "./tool-status.js";
 import type { BashOperations } from "./tools/bash.js";
 import type { ToolExecutionScheduler } from "./tools/tool-concurrency.ts";
 import type { SystemMessageWithTransformedPrompt } from "./transformed-system-prompt.ts";
-import type { WorktreeRootMapping } from "./worktree-snapshot/types.ts";
 
 export interface SessionCompactOptions {
 	/** Instructions for this compaction: what to recover first, and the compactor's query. */
@@ -720,7 +720,6 @@ export interface AgentSessionInternalSurface extends AgentSessionMethodSurface, 
 	readonly _messagesWithFailedPersistence: WeakSet<object>;
 	_persistenceFailure: string | undefined;
 	_turnStopReason: string | undefined;
-	_worktreeSnapshots: import("./session-worktree-snapshots.ts").SessionWorktreeSnapshotRecorder;
 	_snapshotsOptions?: import("./snapshots/types.js").SnapshotSdkOptions;
 	_rpcSnapshotsOverride?: import("./snapshots/types.js").SnapshotSdkOptions;
 	readonly _reissuedToolCallIds: Set<string>;

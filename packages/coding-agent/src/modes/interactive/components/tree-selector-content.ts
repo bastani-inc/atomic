@@ -49,9 +49,6 @@ export function getSearchableText(node: SessionTreeNode): string {
 		case "session_summary":
 			parts.push("session summary", entry.summary);
 			break;
-		case "worktree_snapshot":
-			parts.push("snapshot", entry.root);
-			break;
 		case "model_change":
 			parts.push("model", entry.modelId);
 			break;
@@ -158,9 +155,6 @@ export function getEntryDisplayText(
 		case "session_summary":
 			result = theme.fg("dim", `[session summary]: `) + normalizeText(entry.summary);
 			break;
-		case "worktree_snapshot":
-			result = theme.fg("dim", `[snapshot: ${entry.root} ${entry.snapshotId.slice(0, 12)}]`);
-			break;
 		default:
 			result = "";
 	}
@@ -184,7 +178,6 @@ const pendingFrames: Record<string, readonly [ThemeColor, string, string]> = {
 	label: ["dim", "[label: ", "]"],
 	session_info: ["dim", "[title: ", "]"],
 	session_summary: ["dim", "[session summary]: ", ""],
-	worktree_snapshot: ["dim", "[snapshot: ", "]"],
 };
 
 /** A stored row whose text is still being read (…), or could not be read (unavailable). */

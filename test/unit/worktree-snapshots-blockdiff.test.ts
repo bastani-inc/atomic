@@ -598,7 +598,7 @@ describe("blockdiff worktree snapshots (sleep/wake, fencing, policy, errors)", (
 		assert.equal(sdkStatus.maxFileBytesSource, "default");
 		assert.equal(sdkStatus.last?.generation, 1);
 
-		// `atomic storage move-snapshot-chunks` is removed with a clear pointer to `atomic snapshots`.
+		// `atomic storage move-snapshot-chunks` is completely removed (fails as an unknown storage command, no notice).
 		const storageErr: string[] = [];
 		const storageExit = await runStorageCommand(["move-snapshot-chunks", "foo.sqlite"], {
 			cwd: repo,
@@ -606,8 +606,7 @@ describe("blockdiff worktree snapshots (sleep/wake, fencing, policy, errors)", (
 			error: (line) => storageErr.push(line),
 		});
 		assert.equal(storageExit, 1);
-		assert.ok(storageErr.join("\n").includes("removed in 0.11.0"));
-		assert.ok(storageErr.join("\n").includes("snapshots collect"));
+		assert.match(storageErr.join("\n"), /Unknown storage command "move-snapshot-chunks"/);
 
 		// Remote credential sanitization + cross-OS helpers.
 		assert.equal(

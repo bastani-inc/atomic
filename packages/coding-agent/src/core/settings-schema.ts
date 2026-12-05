@@ -201,57 +201,9 @@ const SnapshotSettingsSchema = Type.Object({
 			description: "Local Git repository paths searched for base commits before fetching from remotes.",
 		}),
 	),
-	fullEvery: Type.Optional(
-		positiveSafeInteger({
-			description: "Record a full delta against HEAD after this many incremental snapshots.",
-			default: SETTINGS_DEFAULTS.snapshots.fullEvery,
-		}),
-	),
-	autoCollect: Type.Optional(
-		Type.Boolean({
-			description:
-				"Delete snapshot blobs that no retained snapshot references, in the background of an interactive session and after a session closes.",
-			default: SETTINGS_DEFAULTS.snapshots.autoCollect,
-		}),
-	),
-	collectIntervalSeconds: Type.Optional(
-		positiveSafeInteger({
-			description: "Shortest time between two automatic snapshot blob collections of one database, in seconds.",
-			default: SETTINGS_DEFAULTS.snapshots.collectIntervalSeconds,
-		}),
-	),
-	graceSeconds: Type.Optional(
-		Type.Integer({
-			minimum: 0,
-			maximum: Number.MAX_SAFE_INTEGER,
-			description:
-				"Snapshot blobs stored less than this many seconds ago are never collected, which protects captures still being recorded.",
-			default: SETTINGS_DEFAULTS.snapshots.graceSeconds,
-		}),
-	),
-	pool: Type.Optional(
-		Type.Object({
-			maxIdlePerRepository: Type.Optional(
-				Type.Integer({
-					minimum: 0,
-					maximum: Number.MAX_SAFE_INTEGER,
-					description:
-						"Idle restored worktrees kept per repository in the worktree pool; the oldest unchanged ones beyond it are removed when a resume restores another.",
-					default: SETTINGS_DEFAULTS.snapshots.pool.maxIdlePerRepository,
-				}),
-			),
-		}),
-	),
 });
 
 const ResumeSettingsSchema = Type.Object({
-	setupCommand: Type.Optional(
-		Type.String({
-			description:
-				"Deprecated: move the command into the maintenance section of a blueprint (.atomic/blueprint.yaml in the repository, or ~/.atomic/agent/blueprint.yaml). Until it is removed, runs as one global maintenance step in each worktree restored on resume, in a trusted project.",
-			deprecated: true,
-		}),
-	),
 	waitForBlueprint: Type.Optional(
 		Type.Union([Type.Literal("prompt"), Type.Literal("tools")], {
 			description:
@@ -262,13 +214,11 @@ const ResumeSettingsSchema = Type.Object({
 		Type.Array(
 			Type.Object({
 				paths: Type.Array(Type.String(), {
-					description:
-						'Directories to cache. "store" paths are absolute or under ~ and outside the repository; "build" paths are relative to the repository root.',
+					description: "Package store directories to cache (absolute or under ~ and outside the repository).",
 				}),
 				kind: Type.Optional(
-					Type.Union([Type.Literal("store"), Type.Literal("build")], {
-						description:
-							'"store" (default): a package store outside the worktree. "build": build output inside the worktree that a trusted prebuild parks for a cache save.',
+					Type.Literal("store", {
+						description: '"store" (default): a package store outside the worktree.',
 					}),
 				),
 				keyFiles: Type.Optional(

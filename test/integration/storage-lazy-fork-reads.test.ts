@@ -9,6 +9,7 @@ import {
 	completeSessionForkStream,
 	humanForkStream,
 } from "../../packages/coding-agent/src/core/storage/session/branch-fork-source.js";
+import { sessionEntryLinks } from "../../packages/coding-agent/src/core/storage/session/entry-links.js";
 import {
 	materializeForkSegments,
 	readForkSegments,
@@ -27,7 +28,6 @@ import {
 	SqlSessionStore,
 } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import type { SessionStore } from "../../packages/coding-agent/src/core/storage/session/types.js";
-import { sessionEntryLinks } from "../../packages/coding-agent/src/core/worktree-snapshot/blob-store.js";
 import { holdOlderBuildMarker } from "../helpers/older-build-marker.js";
 import { storageBackends } from "../helpers/storage-backends.js";
 import {

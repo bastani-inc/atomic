@@ -42,7 +42,7 @@ import {
 	needsRebuild,
 	renderBlueprintContext,
 	runBlueprintBuild,
-	SETUP_COMMAND_ALIAS,
+	withWorktreeRootMappings,
 } from "../src/core/resume/index.ts";
 import { expireStepBudgetOnceStarted, shellSpelling, WORKING_DIRECTORY_COMMAND } from "./helpers/blueprint-fixtures.ts";
 import { shellPath } from "./helpers/hook-commands.ts";
@@ -93,9 +93,9 @@ function config(overrides: Partial<BlueprintBuildConfig> = {}): BlueprintBuildCo
 	};
 }
 
-/** A config whose every read of the setup command throws `message`, crashing the build and its description. */
+/** A config whose every read of platform throws `message`, crashing the build and its description. */
 function crashingConfig(message: string): BlueprintBuildConfig {
-	return Object.defineProperty({ ...config() }, "setupCommand", {
+	return Object.defineProperty({ ...config() }, "platform", {
 		get(): string {
 			throw new Error(message);
 		},
@@ -308,20 +308,31 @@ describe("blueprint build: environment and $ENVRC (#4588)", () => {
 		const session = {
 			_storageAgentDir: path("agent"),
 			sessionManager: {
-				getWorktreeRootMappings: () => [{ from: `${repo.root}-recorded`, to: repo.root }],
 				getCwd: () => repo.root,
 			},
 		};
-		const prefix = await shellCommandPrefixFor(session as never, "USER_PREFIX=1");
-		assert.ok(prefix?.startsWith("USER_PREFIX=1\n"));
-		assert.equal((await shellCommandPrefixFor(session as never, undefined))?.startsWith("set -a"), true);
-		const shown = spawnSync("bash", ["-c", `${prefix}\necho "$USER_PREFIX $FROM_BLUEPRINT"`], {
-			encoding: "utf8",
-			env: { PATH: process.env.PATH ?? "" },
-		});
-		assert.equal(shown.stdout, "1 yes\n");
-		const bare = { ...session, sessionManager: { getWorktreeRootMappings: () => [], getCwd: () => repo.root } };
-		assert.equal(await shellCommandPrefixFor(bare as never, undefined), undefined);
+		await withWorktreeRootMappings(
+			[
+				{
+					from: `${repo.root}-recorded`,
+					to: repo.root,
+					snapshotId: "s",
+					tree: "t",
+					restoredAt: "2026-01-01T00:00:00.000Z",
+				},
+			],
+			async () => {
+				const prefix = await shellCommandPrefixFor(session as never, "USER_PREFIX=1");
+				assert.ok(prefix?.startsWith("USER_PREFIX=1\n"));
+				assert.equal((await shellCommandPrefixFor(session as never, undefined))?.startsWith("set -a"), true);
+				const shown = spawnSync("bash", ["-c", `${prefix}\necho "$USER_PREFIX $FROM_BLUEPRINT"`], {
+					encoding: "utf8",
+					env: { PATH: process.env.PATH ?? "" },
+				});
+				assert.equal(shown.stdout, "1 yes\n");
+			},
+		);
+		assert.equal(await shellCommandPrefixFor(session as never, undefined), undefined);
 		assert.equal(await shellCommandPrefixFor({ ...session, _storageAgentDir: undefined } as never, "x"), "x");
 	});
 
@@ -861,47 +872,6 @@ describe("blueprint build: trust and the deprecated alias (#4588)", () => {
 			reason: "untrusted",
 		});
 	});
-
-	test("resume.setupCommand runs as one global maintenance step in each restored repository root (#4588)", async () => {
-		const first = repository("alias-one");
-		const second = repository("alias-two");
-		write(path("agent", "blueprint.yaml"), `maintenance: ${mark("global-maint")}\n`);
-		blueprint(first.root, `maintenance: ${mark("first-maint")}\n`);
-		const outcome = await runBlueprintBuild([first, second], config({ setupCommand: mark(SETUP_COMMAND_ALIAS) }));
-		assert.equal(outcome.status, "success");
-		assert.deepEqual(ran(), [
-			`global-maint ${shellPath(path("home"))}`,
-			`${SETUP_COMMAND_ALIAS} ${shellPath(first.root)}`,
-			`${SETUP_COMMAND_ALIAS} ${shellPath(second.root)}`,
-			`first-maint ${shellPath(first.root)}`,
-		]);
-	});
-
-	test("resume.setupCommand alone, with no blueprint anywhere, still runs (#4588)", async () => {
-		const repo = repository("alias-only");
-		const outcome = await runBlueprintBuild([repo], config({ setupCommand: mark(SETUP_COMMAND_ALIAS) }));
-		assert.equal(outcome.status, "success");
-		assert.deepEqual(ran(), [`${SETUP_COMMAND_ALIAS} ${shellPath(repo.root)}`]);
-	});
-
-	test("a failing resume.setupCommand is a global failure that names the alias and its log (#4588)", async () => {
-		const repo = repository("alias-fail");
-		const outcome = await runBlueprintBuild([repo], config({ setupCommand: "echo broken >&2; exit 9" }));
-		assert.equal(outcome.status, "failed");
-		const failure = failureStep(outcome);
-		assert.ok(isBlueprintStepFailedError(failure.error));
-		assert.equal(failure.error.blueprint, SETUP_COMMAND_ALIAS);
-		assert.equal(failure.error.exitStatus, 9);
-		assert.equal(failure.scope, "global");
-	});
-
-	test("changing resume.setupCommand changes the global digest and runs a full build (#4588)", async () => {
-		const repo = repository("alias-digest");
-		blueprint(repo.root, "maintenance: echo ok\n");
-		await runBlueprintBuild([repo], config({ setupCommand: "true" }));
-		assert.equal((await runBlueprintBuild([repo], config({ setupCommand: "true" }))).kind, "differential");
-		assert.equal((await runBlueprintBuild([repo], config({ setupCommand: "echo changed" }))).kind, "full");
-	});
 });
 
 const stamp = (ms: number) => new Date(ms).toISOString();
@@ -937,7 +907,7 @@ describe("blueprint build: logs and the build's $ENVRC (#4588)", () => {
 			`includes: [my--pkg/core]\ninitialize: ${mark("root-init")}\nmaintenance: ${mark("root-maint")}\n`,
 		);
 		blueprint(mono.root, `maintenance: ${mark("ws-maint")}\n`, "my--pkg/core");
-		const outcome = await runBlueprintBuild([mono, plain], config({ setupCommand: mark("alias") }));
+		const outcome = await runBlueprintBuild([mono, plain], config());
 		assert.equal(outcome.status, "success");
 		const names = logNames();
 		assert.ok(names.every((name) => BUILD_ID.test(name)));
@@ -951,9 +921,7 @@ describe("blueprint build: logs and the build's $ENVRC (#4588)", () => {
 				"global-post-build-1.log",
 				`${monoKey}-_-initialize-1.log`,
 				`${monoKey}-_-maintenance-1.log`,
-				`${monoKey}-alias-maintenance-1.log`,
 				`${monoKey}-my_pkg_core-maintenance-1.log`,
-				`${keyOf(plain.root)}-alias-maintenance-1.log`,
 			].sort(),
 		);
 	});
@@ -1000,13 +968,11 @@ describe("blueprint build: what the ledger records (#4588)", () => {
 		});
 	});
 
-	test("the global digest covers an absent blueprint and the trimmed alias (#4588)", async () => {
+	test("the global digest covers an absent blueprint (#4588)", async () => {
 		const repo = repository("digest");
 		blueprint(repo.root, "maintenance: echo ok\n");
 		await runBlueprintBuild([repo], config());
 		assert.equal((await readLedger(path("store"))).global?.digest, blueprintDigest(".", "", ""));
-		await runBlueprintBuild([repo], config({ setupCommand: "  echo alias  " }));
-		assert.equal((await readLedger(path("store"))).global?.digest, blueprintDigest(".", "", "echo alias"));
 	});
 
 	test("a failed workspace records its step and log, an invalid one its blueprint and no log, and both mark the worktree failed (#4588)", async () => {
@@ -1234,11 +1200,11 @@ describe("blueprint build: global failures and the alias (#4588)", () => {
 		assert.deepEqual(outcome.layers[0]?.state, { kind: "failed", failure, section: "initialize" });
 	});
 
-	test("a failing global maintenance stops the build before the alias and the repositories (#4588)", async () => {
+	test("a failing global maintenance stops the build before the repositories (#4588)", async () => {
 		const repo = repository("g-maint");
 		write(path("agent", "blueprint.yaml"), "maintenance: exit 5\n");
 		blueprint(repo.root, `maintenance: ${mark("repo")}\n`);
-		const outcome = await runBlueprintBuild([repo], config({ setupCommand: mark(SETUP_COMMAND_ALIAS) }));
+		const outcome = await runBlueprintBuild([repo], config());
 		assert.equal(outcome.status, "failed");
 		assert.deepEqual(ran(), []);
 		const failure = failureStep(outcome);
@@ -1251,77 +1217,6 @@ describe("blueprint build: global failures and the alias (#4588)", () => {
 			logNames().map((name) => name.replace(BUILD_ID, "")),
 			["global-maintenance-1.log"],
 		);
-	});
-
-	test("a failing alias is a global failure named after the alias, in the first repository it fails in (#4588)", async () => {
-		const first = repository("alias-first");
-		const second = repository("alias-second");
-		const outcome = await runBlueprintBuild([first, second], config({ setupCommand: `${mark("alias")}\nexit 9` }));
-		assert.equal(outcome.status, "failed");
-		assert.deepEqual(ran(), [`alias ${shellPath(first.root)}`]);
-		const failure = failureStep(outcome);
-		assert.ok(isBlueprintStepFailedError(failure.error));
-		assert.equal(failure.blueprint, SETUP_COMMAND_ALIAS);
-		assert.equal(failure.error.blueprint, SETUP_COMMAND_ALIAS);
-		assert.equal(failure.error.scope, "global");
-		assert.equal(failure.error.section, "maintenance");
-		assert.equal(failure.error.step, SETUP_COMMAND_ALIAS);
-		assert.equal(failure.logPath, failure.error.logPath);
-		assert.ok(failure.logPath?.endsWith(`-${keyOf(first.root)}-alias-maintenance-1.log`));
-		assert.deepEqual(outcome.layers[0]?.state, { kind: "failed", failure, section: "maintenance" });
-		assert.deepEqual(outcome.layers[0]?.document?.maintenance.at(-1), {
-			kind: "run",
-			name: SETUP_COMMAND_ALIAS,
-			run: `${mark("alias")}\nexit 9`,
-			env: {},
-		});
-		const log = readFileSync(failure.logPath!, "utf8");
-		assert.match(log, new RegExp(`^# blueprint: ${SETUP_COMMAND_ALIAS.replace(".", "\\.")}$`, "m"));
-		assert.match(log, /^# scope: global$/m);
-		assert.match(log, /^# section: maintenance$/m);
-		assert.match(log, new RegExp(`^# step: ${SETUP_COMMAND_ALIAS.replace(".", "\\.")} \\(1/1\\)$`, "m"));
-		assert.ok(log.includes(`# cwd: ${first.root}\n# command:\n${mark("alias")}\nexit 9\n# --- output ---\n`));
-	});
-
-	test("an alias without any global blueprint file is a global layer with its own document (#4588)", async () => {
-		const repo = repository("alias-doc");
-		const outcome = await runBlueprintBuild([repo], config({ setupCommand: "echo alias" }));
-		assert.deepEqual(outcome.layers, [
-			{
-				scope: "global",
-				blueprint: path("agent", "blueprint.yaml"),
-				root: null,
-				directory: null,
-				document: {
-					platforms: ["linux"],
-					shell: "default",
-					initialize: [],
-					maintenance: [{ kind: "run", name: SETUP_COMMAND_ALIAS, run: "echo alias", env: {} }],
-					knowledge: [],
-					postBuild: [],
-					includes: [],
-				},
-				state: { kind: "built", action: "rebuild" },
-			},
-		]);
-	});
-
-	test("a whitespace-only setupCommand is no alias at all (#4588)", async () => {
-		const repo = repository("alias-blank");
-		blueprint(repo.root, `maintenance: ${mark("repo")}\n`);
-		const outcome = await runBlueprintBuild([repo], config({ setupCommand: "  \n " }));
-		assert.equal(outcome.status, "success");
-		assert.deepEqual(
-			outcome.layers.map((layer) => layer.scope),
-			["repository"],
-		);
-		assert.deepEqual(ran(), [`repo ${shellPath(repo.root)}`]);
-		assert.deepEqual(
-			logNames().map((name) => name.replace(BUILD_ID, "")),
-			[`${keyOf(repo.root)}-_-maintenance-1.log`],
-		);
-		const bare = repository("alias-blank-bare");
-		assert.equal((await runBlueprintBuild([bare], config({ setupCommand: "  " }))).status, "none");
 	});
 
 	test("a failing post-build is the global layer's failure in its section after every repository was built (#4588)", async () => {
@@ -1908,28 +1803,5 @@ describe("describing blueprints without running them (#4588)", () => {
 		assert.deepEqual(await documents(other), ["echo other"]);
 		assert.deepEqual(await documents(hostPlatform()), ["echo host"]);
 		assert.deepEqual(await documents(undefined), ["echo host"]);
-		const alias = await describeBlueprints(
-			[],
-			config({ platform: undefined, setupCommand: "echo alias" }),
-			"skipped",
-		);
-		assert.deepEqual(alias[0]?.document?.platforms, [hostPlatform()]);
-	});
-
-	test("a setupCommand is one more global maintenance step, and a blank one is none (#4588)", async () => {
-		write(path("agent", "blueprint.yaml"), "maintenance: echo global\n");
-		const withAlias = await describeBlueprints([], config({ setupCommand: " echo alias " }), "skipped");
-		assert.deepEqual(
-			withAlias[0]?.document?.maintenance.map((step) => [step.name, step.run]),
-			[
-				[undefined, "echo global"],
-				[SETUP_COMMAND_ALIAS, "echo alias"],
-			],
-		);
-		const blank = await describeBlueprints([], config({ setupCommand: "   " }), "skipped");
-		assert.equal(blank[0]?.document?.maintenance.length, 1);
-		rmSync(path("agent", "blueprint.yaml"));
-		assert.deepEqual(await describeBlueprints([], config({ setupCommand: "  " }), "skipped"), []);
-		assert.equal((await describeBlueprints([], config({ setupCommand: "x" }), "skipped")).length, 1);
 	});
 });

@@ -25,7 +25,7 @@ export interface WorkspaceLedgerEntry {
 
 /** What the last build on this machine left for the global blueprint. */
 export interface GlobalLedgerEntry {
-	/** Digest of the global blueprint and the deprecated `resume.setupCommand` alias. */
+	/** Digest of the global blueprint. */
 	readonly digest: string;
 	readonly status: "success" | "failed";
 	readonly builtAt: string;

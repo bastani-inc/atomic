@@ -143,8 +143,6 @@ const DURATION_PATHS = [
 	["retry", "provider", "timeoutMs"],
 	["retry", "provider", "maxRetryDelayMs"],
 	["tasks", "heartbeatMs"],
-	["snapshots", "collectIntervalSeconds"],
-	["snapshots", "graceSeconds"],
 ] as const;
 
 function collectInvalidDurations(settings: Record<string, JsonValue>, invalid: InvalidSettingValue[]): void {

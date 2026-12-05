@@ -119,10 +119,7 @@ async function setUpAndDescribe(options: SetUpBlueprintsOptions): Promise<Resume
 	const notRemembered = await persistRootContexts(options.config.storeDir, restored, layers);
 	return {
 		outcome,
-		notices: [
-			...(outcome === undefined ? [] : blueprintNotices(outcome, Boolean(options.config.setupCommand?.trim()))),
-			...notRemembered,
-		],
+		notices: [...(outcome === undefined ? [] : blueprintNotices(outcome)), ...notRemembered],
 		layers,
 		context: renderBlueprintContext(layers),
 	};

@@ -12,8 +12,6 @@ import {
 } from "./core/resume/not-found.ts";
 import { checkResumeStoragePreconditions, type ResumePreflightIo } from "./core/resume/preflight.ts";
 import {
-	type DirtyCheckoutChoice,
-	type DirtyCheckoutPrompt,
 	type PrepareSessionResumeOptions,
 	parentHistoryNotices,
 	prepareSessionResume,
@@ -39,11 +37,6 @@ import {
 	selectSessionStorageWithSettings,
 	selectSessionStorageWithSettingsAsync,
 } from "./core/session-storage.js";
-import {
-	deleteSessionWithSnapshotRefs,
-	sessionManagerContinuesIn,
-	sessionManagerRunsInRecordedCheckout,
-} from "./core/session-worktree-snapshots.ts";
 import type { DefaultProjectTrust, SettingsManager } from "./core/settings-manager.ts";
 import { type StorageSelection, storageSelectionKey } from "./core/storage/provider.js";
 import { MemorySessionStore } from "./core/storage/session/memory-session-store.js";
@@ -68,7 +61,7 @@ type ResolvedSession =
 export async function deleteSessionFromPicker(store: SessionStore, id: string): Promise<void> {
 	assertValidSessionId(id);
 	await assertSessionNotOpenElsewhere(id, { store });
-	await deleteSessionWithSnapshotRefs(store, id);
+	await store.delete(id);
 }
 
 async function findLocalSessionByExactId(sessionId: string, cwd: string, store: SessionStore) {
@@ -516,11 +509,7 @@ async function createSessionManagerWithStore(
 
 			case "global": {
 				const opened = await openSessionOrExit(resolved.id, store, progress, reserve);
-				if (
-					!existsSync(resolved.cwd) ||
-					sessionManagerContinuesIn(opened, cwd) ||
-					(settingsManager.getWorktreeSnapshotSettings().enabled && sessionManagerRunsInRecordedCheckout(opened))
-				) {
+				if (!existsSync(resolved.cwd)) {
 					return opened;
 				}
 				progress?.pause();
@@ -660,25 +649,6 @@ async function forkIntoCurrentCwd(
 	return forked;
 }
 
-const DIRTY_CHECKOUT_OPTIONS: readonly (readonly [string, DirtyCheckoutChoice])[] = [
-	["Restore the snapshot into a fresh worktree", "restore"],
-	["Continue in this checkout as it is", "use"],
-	["Cancel", "cancel"],
-];
-
-/** Asks what to do when a resume started in a checkout of the session's repository that differs from its snapshot. */
-export async function promptForDirtyCheckout(
-	prompt: DirtyCheckoutPrompt,
-	settingsManager: SettingsManager,
-): Promise<DirtyCheckoutChoice> {
-	const option = await promptStartupSelector(
-		`This checkout differs from the session's snapshot ${prompt.snapshotId.slice(0, 12)}\n${prompt.checkout}\n\nrecorded in\n${prompt.recordedRoot}`,
-		DIRTY_CHECKOUT_OPTIONS.map(([label]) => label),
-		settingsManager,
-	);
-	return DIRTY_CHECKOUT_OPTIONS.find(([label]) => label === option)?.[1] ?? "cancel";
-}
-
 /** The storage selection a CLI resume reads sessions from, or undefined when an SDK store instance was given. */
 export function cliSessionStorageSelection(
 	parsed: Args,
@@ -741,7 +711,6 @@ export interface OpenCliSessionOptions {
 	readonly sessionStorage?: SessionStore | StorageSelection;
 	/** Whether the project at a restored worktree is trusted, which building its blueprints requires. */
 	readonly trusted: (worktree: string) => boolean | Promise<boolean>;
-	readonly chooseDirtyCheckout?: (prompt: DirtyCheckoutPrompt) => Promise<DirtyCheckoutChoice>;
 	readonly io?: ResumePreflightIo;
 	/** `"skip"` in the interactive engine child, whose host already built the blueprints of this resume. */
 	readonly blueprints?: "build" | "skip";
@@ -849,18 +818,9 @@ export async function openCliSession(
 		await releaseClaim?.();
 		if (owned) await closeStoreAfter(sessionManager.getSessionStore(), failure);
 	};
-	const choose = options.chooseDirtyCheckout;
 	const prepared = await timeStep("prepare", "resume", () =>
 		prepareSessionResume(sessionManager, {
 			...sessionResumeOptions("cli", cwd, options.agentDir, settingsManager, options.trusted, options.interactive),
-			chooseDirtyCheckout:
-				choose &&
-				(async (prompt) => {
-					progress?.pause();
-					const choice = await choose(prompt);
-					if (choice !== "cancel") progress?.phase("Preparing saved checkout");
-					return choice;
-				}),
 			io: options.io,
 			trustDecidedLater: options.trustDecidedLater,
 			blueprints: resuming || parsed.fork !== undefined ? options.blueprints : "skip",

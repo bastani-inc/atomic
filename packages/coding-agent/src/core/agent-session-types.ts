@@ -137,10 +137,6 @@ export type AgentSessionEvent =
 	 * is the typed error in JSON form, so it crosses RPC; `rehydrateWorkspaceError(reason)` restores its class.
 	 */
 	| {
-			type: "worktree_snapshot_unavailable";
-			reason: import("./worktree-snapshot/errors.ts").SerializedWorkspaceError;
-	  }
-	| {
 			type: "snapshot_saved";
 			reason: import("./snapshots/types.js").SnapshotSaveReason;
 			report: Extract<import("./snapshots/types.js").SnapshotSaveReport, { saved: true }>;
@@ -320,8 +316,6 @@ export interface AgentSessionConfig {
 	 */
 	contextProjectionTransform?: (messages: AgentMessage[]) => AgentMessage[];
 	intercomPolicy?: import("./intercom-policy.ts").SessionIntercomPolicy;
-	/** Resolved worktree snapshot settings; default: the settings manager's `snapshots.*`. */
-	worktreeSnapshots?: import("./worktree-snapshot/types.ts").WorktreeSnapshotSettings;
 	/** SDK-level blockdiff snapshot options overriding settings.json and env vars for this session. */
 	snapshotsOptions?: import("./snapshots/types.js").SnapshotSdkOptions;
 }

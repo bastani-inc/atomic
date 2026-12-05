@@ -3,13 +3,13 @@ import type { SqliteDatabase, SqliteRow } from "../../packages/coding-agent/src/
 import { dialectOf } from "../../packages/coding-agent/src/core/storage/dialect.js";
 import { renderStorageIdentifiers } from "../../packages/coding-agent/src/core/storage/prefix.js";
 import { humanForkStream } from "../../packages/coding-agent/src/core/storage/session/branch-fork-source.js";
+import { sessionEntryLinks } from "../../packages/coding-agent/src/core/storage/session/entry-links.js";
 import { sessionForkTables } from "../../packages/coding-agent/src/core/storage/session/fork-schema.js";
 import {
 	SESSION_TABLES,
 	type SqlSessionStore,
 } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
-import { sessionEntryLinks } from "../../packages/coding-agent/src/core/worktree-snapshot/blob-store.js";
-import { type ForkKind, putBlobs, sessionHeader, type Worlds } from "./lazy-fork-worlds.js";
+import { type ForkKind, sessionHeader, type Worlds } from "./lazy-fork-worlds.js";
 
 /** Seed rows an older writer could leave. The actual snapshot-index insert triggers still handle each raw row. */
 export async function seedLegacyHistory(
@@ -94,7 +94,6 @@ export async function seedLegacyHistory(
 }
 
 export async function seedLegacyBoth(worlds: Worlds, id: string, entries: readonly SessionEntry[]): Promise<void> {
-	await putBlobs(worlds);
 	const prior = worlds.views.get(id) ?? [];
 	if (entries.length) {
 		await seedLegacyHistory(worlds.database, worlds.copyPrefix, worlds.copy, id, entries, {

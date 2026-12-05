@@ -90,7 +90,7 @@ async function fork(args: ForkArgs): Promise<void> {
 		parentSession: parentOf(sessionManager),
 		cwd: realpathSync(sessionManager.getCwd()),
 		notices,
-		mappings: sessionManager.getWorktreeRootMappings(),
+		mappings: [],
 		userTexts: userTexts(sessionManager),
 		toolResult,
 	});

@@ -1,0 +1,84 @@
+{
+	"modules": {
+		"@bastani/atomic": {
+			"dist/core/worktree-snapshot/blob-store.js": "Legacy git-patch worktree snapshot blob store removed in 0.11.0.",
+			"dist/core/worktree-snapshot/errors.js": "Legacy git-patch worktree snapshot error module removed in 0.11.0.",
+			"dist/core/worktree-snapshot/session-index-reset.js": "Legacy git-patch worktree snapshot index reset removed in 0.11.0.",
+			"dist/core/worktree-snapshot/snapshot-epoch.js": "Legacy git-patch worktree snapshot epoch helper retired in 0.11.0."
+		}
+	},
+	"exports": {
+		"@bastani/atomic": {
+			"dist/index.js": [
+				"DEFAULT_BLOB_GRACE_SECONDS",
+				"DEFAULT_WORKTREE_SNAPSHOT_SETTINGS",
+				"DEGRADED_RESTORE_RETENTION_DAYS",
+				"ENVIRONMENT_INPUT_FILES",
+				"MemorySnapshotBlobStore",
+				"SETUP_COMMAND_ALIAS",
+				"SNAPSHOT_COLLECTION_BATCH",
+				"SNAPSHOT_COLLECTION_SESSION_DELAY_MS",
+				"SNAPSHOT_DENY_PATTERNS",
+				"SNAPSHOT_IGNORE_FILE",
+				"SNAPSHOT_KEY_FILE_PATTERNS",
+				"SqlSnapshotBlobStore",
+				"WorkspaceCollectionError",
+				"WorkspaceDriftError",
+				"WorkspaceGitError",
+				"WorkspaceSnapshotError",
+				"bindingOf",
+				"canonicalizeWorktreePath",
+				"canonicalizeWorktreePathAsync",
+				"captureWorktreeSnapshot",
+				"collectSnapshotGarbage",
+				"computeEnvironmentHash",
+				"defaultWorktreeSnapshotStoreDir",
+				"degradedRestorePin",
+				"discardDegradedRestore",
+				"formatDegradedRestoreNotice",
+				"formatUnrestoredNotice",
+				"formatWorktreeRestoreNotice",
+				"formatWorktreeRestoreWarning",
+				"gitInstallCommand",
+				"isDegradableRestoreFailure",
+				"isHeadOnlyAdvance",
+				"isRecoverableRestoreFailure",
+				"isWorkspaceCollectionError",
+				"isWorkspaceDriftError",
+				"isWorkspaceGitError",
+				"isWorkspaceSnapshotError",
+				"latestSessionSnapshot",
+				"latestSessionSnapshotAsync",
+				"openSessionInWorktree",
+				"removeRestoredWorktree",
+				"resolveWorktreeSnapshotSettings",
+				"restoreBestWorktree",
+				"restoreDegradedWorktree",
+				"restoreRunWorktree",
+				"restoreWorktree",
+				"restoreWorktreeSnapshot",
+				"resumeSessionWorktree",
+				"runRestorePreconditionError",
+				"runningSnapshotCollection",
+				"scheduleSnapshotCollection",
+				"setUpRestoredRunWorktrees",
+				"setUpResumedRunWorktrees",
+				"setWorktreeSnapshotGit",
+				"snapshotBlob",
+				"snapshotBlobHashes",
+				"snapshotIndexTables",
+				"unrestoredRecord",
+				"verifyWorktree",
+				"worktreeNeedsRestore"
+			],
+			"dist/core/storage/index.js": [
+				"MemorySnapshotBlobStore",
+				"SqlSnapshotBlobStore",
+				"snapshotIndexTables"
+			],
+			"dist/core/storage/session/session-resume.js": [
+				"snapshotCutOf"
+			]
+		}
+	}
+}

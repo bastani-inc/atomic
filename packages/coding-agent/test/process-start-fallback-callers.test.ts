@@ -38,12 +38,10 @@ import { SettingsManager } from "../src/core/settings-manager.js";
 import { FileSettingsStorage } from "../src/core/settings-storage.js";
 import type { SettingsScope } from "../src/core/settings-types.js";
 import { ProjectTrustStore } from "../src/core/trust-manager.js";
-import { HOST, holderRuns, thisProcess } from "../src/core/worktree-snapshot/process-holder.js";
 
 const windows = process.platform === "win32";
 const GONE_START = "abcdefabcdef";
 const MISSING_PID = 2 ** 22 + 7;
-const UNSTARTED_LIMIT_MS = 60_000;
 const POWERSHELL_READS_TIMEOUT_MS = 60_000;
 /** How long a test waits for a marker published off the event loop: a file write, which a loaded machine delays. */
 const MARKER_PUBLISHED_TIMEOUT_MS = 15_000;
@@ -232,26 +230,6 @@ describe("callers reading starts without the native module (#5315)", () => {
 			await release();
 
 			assert.equal(existsSync(markers), false, "the marker it wrote is the one it removed");
-		},
-		POWERSHELL_READS_TIMEOUT_MS,
-	);
-
-	test.skipIf(!windows)(
-		"a pooled worktree's or download's holder runs only while its start matches, and this process names its own (#5315)",
-		async () => {
-			const own = processStartToken(process.pid);
-			const holder = await runningProcess();
-			setNativeProcessCreationTimeForTesting(null);
-			answerStartQueriesQuickly();
-			assert.equal(
-				await holderRuns({ host: HOST, pid: holder.pid, start: GONE_START }, 0, UNSTARTED_LIMIT_MS),
-				false,
-			);
-			assert.equal(
-				await holderRuns({ host: HOST, pid: holder.pid, start: holder.start }, 0, UNSTARTED_LIMIT_MS),
-				true,
-			);
-			assert.equal((await thisProcess()).start, own);
 		},
 		POWERSHELL_READS_TIMEOUT_MS,
 	);

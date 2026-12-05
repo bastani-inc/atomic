@@ -18,9 +18,6 @@ import {
 } from "./snapshot-storage/config.js";
 import { parseSnapshotStorageUrl } from "./snapshot-storage/url.js";
 import { validateDecisionModelFormat } from "./structured-output/resolver.js";
-import type { WorktreePoolSettings } from "./worktree-snapshot/pool.ts";
-import { resolveWorktreeSnapshotSettings } from "./worktree-snapshot/settings.ts";
-import type { WorktreeSnapshotSettings } from "./worktree-snapshot/types.ts";
 
 type CompactionModel = Pick<Model<string>, "provider" | "id">;
 
@@ -111,8 +108,6 @@ interface SettingsManagerBasicAccessors {
 	getBranchSummarySettings(): { reserveTokens: number; skipPrompt: boolean };
 	getBranchSummarySkipPrompt(): boolean;
 	getSessionSummarySettings(): { enabled: boolean };
-	/** Merged `snapshots.*` settings; throws WorkspaceConfigError (source "settings") for an invalid value. */
-	getWorktreeSnapshotSettings(): WorktreeSnapshotSettings;
 	/** Resolves effective snapshot storage config across global/project settings, env, CLI, SDK, and RPC layers. */
 	getSnapshotStorageConfig(
 		overrides?: Pick<SnapshotConfigResolutionInput, "env" | "cli" | "sdk" | "rpc" | "agentDir" | "cwd">,
@@ -128,14 +123,6 @@ interface SettingsManagerBasicAccessors {
 		scope?: "global" | "project",
 		options?: { readonly persist?: boolean },
 	): void;
-	/** `snapshots.pool.*` settings; an invalid value falls back to its default, so a resume is never refused for it. */
-	getWorktreePoolSettings(): WorktreePoolSettings;
-	/**
-	 * Deprecated `resume.setupCommand` from the global settings, trimmed; undefined when unset or blank. It runs as one
-	 * global maintenance step of the blueprint build. A project's own value is ignored: it would run a
-	 * repository-chosen command on a machine that never trusted the repository.
-	 */
-	getResumeSetupCommand(): string | undefined;
 	/**
 	 * `resume.waitForBlueprint`: `"prompt"` holds the session until the blueprint build ends; `"tools"` holds only its
 	 * tool calls. Unset, it is `"prompt"` for a session with a UI (`interactive`, the default) and `"tools"` without one.
@@ -570,10 +557,6 @@ const basicAccessors: SettingsManagerBasicAccessors = {
 		};
 	},
 
-	getWorktreeSnapshotSettings() {
-		return resolveWorktreeSnapshotSettings(settingsInternals(this).settings.snapshots, "settings", "snapshots");
-	},
-
 	getSnapshotStorageConfig(overrides, options) {
 		const state = settingsInternals(this);
 		return resolveSnapshotStorageConfig(
@@ -633,21 +616,6 @@ const basicAccessors: SettingsManagerBasicAccessors = {
 		state.globalSettings.snapshots = applyPatch(state.globalSettings.snapshots);
 		state.markModified("snapshots");
 		state.save();
-	},
-
-	getWorktreePoolSettings() {
-		const configured = settingsInternals(this).settings.snapshots?.pool?.maxIdlePerRepository;
-		return {
-			maxIdlePerRepository:
-				Number.isSafeInteger(configured) && (configured as number) >= 0
-					? (configured as number)
-					: SETTINGS_DEFAULTS.snapshots.pool.maxIdlePerRepository,
-		};
-	},
-
-	getResumeSetupCommand() {
-		const command = settingsInternals(this).globalSettings.resume?.setupCommand?.trim();
-		return command ? command : undefined;
 	},
 
 	getResumeWaitForBlueprint(interactive = true) {
