@@ -1333,9 +1333,15 @@ export class SqlSessionStore implements SessionStore {
 								(row) => row !== undefined,
 								() => false,
 							);
+			const opening =
+				current === undefined
+					? await ensureSessionEntryLinksSchema(database, options.prefix, tables.entries)
+					: undefined;
 			let searchUnavailable = false;
 			const [, openedSearch] = await Promise.all([
-				ensureSessionEntryLinksSchema(database, options.prefix, tables.entries),
+				current === undefined
+					? Promise.resolve(opening)
+					: ensureSessionEntryLinksSchema(database, options.prefix, tables.entries),
 				SqlSessionSearchIndex.open(database, tables, options.prefix, () => {
 					searchUnavailable = true;
 				}),

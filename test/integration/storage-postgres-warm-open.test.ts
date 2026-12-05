@@ -141,10 +141,8 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL warm open (#6560)"
 			await sleep(COMMIT_SETTLE_MS);
 			const intercom = recorded.take();
 			try {
-				// The session store: the version check with the catalog and the ledger's versions, then its commit, sent with
-				// the start of the snapshot index's reads, then their commit, which the open does not wait for. Five before: the
-				// version check, the ledger's versions, the catalog and the snapshot index's two reads each took one.
-				assert.equal(session.trips, 3);
+				// The session store: the version check with the catalog and the ledger's versions, then its commit.
+				assert.equal(session.trips, 2);
 				// The broker: the version check with the catalog and the versions, then its commit. Three before.
 				assert.equal(intercom.trips, 2);
 				assert.equal(session.texts.filter((text) => text.includes("information_schema.columns")).length, 1);

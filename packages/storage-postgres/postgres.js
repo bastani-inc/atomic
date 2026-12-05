@@ -1671,6 +1671,13 @@ export async function openPostgresDatabase(options) {
 			creatingSchema = undefined;
 		});
 		await creatingSchema;
+		// Drain pending pg_namespace sinval messages on the caller's backend so PostgreSQL 17+'s
+		// SearchPathCache drops any cached empty path from before CREATE SCHEMA committed.
+		await watched(
+			client,
+			() => client.query("SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1", [schema]),
+			clientTimeoutMs,
+		);
 	};
 
 	/**
