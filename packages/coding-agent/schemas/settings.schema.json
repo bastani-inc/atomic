@@ -311,6 +311,65 @@
             }
           }
         },
+        "tuning": {
+          "type": "object",
+          "properties": {
+            "multipartThresholdBytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Uploads larger than this many bytes use multipart (block) upload. Default 8 MiB."
+            },
+            "multipartPartBytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Part size in bytes for multipart uploads. Default 8 MiB; Amazon S3 needs at least 5 MiB."
+            },
+            "maxRetries": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Most retries of a request after throttling, a server error or a dropped connection. Default 5."
+            },
+            "retryBaseDelayMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "First retry delay in milliseconds; it grows with each retry. Default 200."
+            },
+            "retryMaxDelayMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Longest retry delay in milliseconds. Default 30000."
+            },
+            "requestTimeoutMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Longest time one storage request may take, in milliseconds. Default 60000."
+            },
+            "idleTimeoutMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Longest time a request may receive nothing before it is retried, in milliseconds. Default 30000."
+            },
+            "multipartConcurrency": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Parts uploaded or downloaded at once for one object. Default 16."
+            },
+            "objectConcurrency": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Objects uploaded at once while a snapshot is saved. Default 32."
+            }
+          }
+        },
         "imageSizeBytes": {
           "type": "integer",
           "minimum": 1,

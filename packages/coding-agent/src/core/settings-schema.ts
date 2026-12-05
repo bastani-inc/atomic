@@ -171,6 +171,51 @@ const SnapshotSettingsSchema = Type.Object({
 			),
 		}),
 	),
+	tuning: Type.Optional(
+		Type.Object({
+			multipartThresholdBytes: Type.Optional(
+				nonNegativeSafeInteger({
+					description: "Uploads larger than this many bytes use multipart (block) upload. Default 8 MiB.",
+				}),
+			),
+			multipartPartBytes: Type.Optional(
+				nonNegativeSafeInteger({
+					description: "Part size in bytes for multipart uploads. Default 8 MiB; Amazon S3 needs at least 5 MiB.",
+				}),
+			),
+			maxRetries: Type.Optional(
+				nonNegativeSafeInteger({
+					description:
+						"Most retries of a request after throttling, a server error or a dropped connection. Default 5.",
+				}),
+			),
+			retryBaseDelayMs: Type.Optional(
+				nonNegativeSafeInteger({
+					description: "First retry delay in milliseconds; it grows with each retry. Default 200.",
+				}),
+			),
+			retryMaxDelayMs: Type.Optional(
+				nonNegativeSafeInteger({ description: "Longest retry delay in milliseconds. Default 30000." }),
+			),
+			requestTimeoutMs: Type.Optional(
+				nonNegativeSafeInteger({
+					description: "Longest time one storage request may take, in milliseconds. Default 60000.",
+				}),
+			),
+			idleTimeoutMs: Type.Optional(
+				nonNegativeSafeInteger({
+					description:
+						"Longest time a request may receive nothing before it is retried, in milliseconds. Default 30000.",
+				}),
+			),
+			multipartConcurrency: Type.Optional(
+				nonNegativeSafeInteger({ description: "Parts uploaded or downloaded at once for one object. Default 16." }),
+			),
+			objectConcurrency: Type.Optional(
+				nonNegativeSafeInteger({ description: "Objects uploaded at once while a snapshot is saved. Default 32." }),
+			),
+		}),
+	),
 	imageSizeBytes: Type.Optional(
 		positiveSafeInteger({
 			description:
