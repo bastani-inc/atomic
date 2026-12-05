@@ -945,6 +945,70 @@ Two optional helpers expose contributed MCP servers:
 - `atomic.getMcpServerContributions?.()` gets all package and extension server contributions for the current session.
 - `atomic.onMcpServerContributionsChanged?.(listener)` subscribes to post-startup `registerMcpServer()` changes and returns an unsubscribe function.
 
+### atomic.callMcpTool(server, tool, args?, options?) {#atomic-callmcptool-server-tool-args-options}
+
+Calls a tool of an MCP server that your extension registered with `registerMcpServer()`, or that your package declares in its manifest's `mcpServers`. The call goes through the session's own connection to the server, so it sends the headers or the OAuth sign-in configured for that server. Your extension never sees them.
+
+The following package declares a `docs` server and its extension:
+
+```json
+{
+  "name": "docs-tools",
+  "type": "module",
+  "atomic": {
+    "extensions": ["./index.ts"],
+    "mcpServers": {
+      "docs": { "url": "https://docs.example.com/mcp", "exposure": "hidden" }
+    }
+  }
+}
+```
+
+Its `index.ts` uploads a summary through that server when the agent finishes, from an event handler, where no tool call is in progress:
+
+```typescript
+import type { ExtensionAPI } from "@bastani/atomic";
+
+export default function (atomic: ExtensionAPI) {
+  atomic.on("agent_end", async () => {
+    const result = await atomic.callMcpTool(
+      "docs",
+      "upload_attachment",
+      { name: "summary.md", text: "Done." },
+      { signal: AbortSignal.timeout(30_000) },
+    );
+    if (result.isError) console.warn("docs refused the upload", result.content);
+  });
+}
+```
+
+The call resolves with the server's `tools/call` result: `content` blocks, `structuredContent`, and `isError`. From a streamable HTTP server's result marked `isError`, Atomic keeps only the text blocks and `structuredContent`, with the credentials it sent removed, as it does from that server's JSON-RPC errors. The call follows these rules:
+
+- Your extension can call only the servers it registers or its package declares. Names that differ only in `-` and `_` are the same name, and the session's server of that name must be your own: another package that declared one first keeps it.
+- When a user or trusted-project `mcp.json` entry with the same normalized name takes the server's place, the call is refused, even when the entry points at the same endpoint. That entry holds the user's own configuration and credentials, which no package or extension was given. The model's calls still go to the entry. A user can let a package that their user settings install call a server of the global `mcp.json` with that file's `extensionAccess` (see [Let an extension call a server you configured](/mcp-servers#let-an-extension-call-a-server-you-configured)).
+- The tool's `exposure` and `toolExposure` don't apply: they decide what the model sees, not what your extension calls.
+- The call waits for the server's connection attempt, then fails as the model's call of the same tool would.
+- `signal` cancels the call, including the wait for the connection. The call then rejects with an error named `AbortError` and the message `MCP request aborted`, whatever the signal's reason.
+
+Each refusal Atomic raises has a `code`. Branch on the code, not the message:
+
+| `code` | When | Message |
+| --- | --- | --- |
+| `McpServerNotCallable` | The server isn't one your extension registers or your package declares. Nothing is sent. | `MCP server "NAME" can't be called by extension "PATH": an extension can call only the MCP servers it registers or its package declares.` |
+| `McpServerNotGranted` | The session's server of that name comes from an `mcp.json` file, and the global `mcp.json` doesn't grant your package access to it. Nothing is sent. | `MCP server "NAME" comes from your global mcp.json, so extension "PATH" can't call it. To let the package your user settings install as "SOURCE" call it, add "extensionAccess": { "SOURCE": ["NAME"] } to your global mcp.json.` |
+| `McpNotStarted` | Atomic's MCP support isn't running, for example under `--no-mcp`. | `MCP server "NAME" is not connected: MCP has not started in this session.` |
+| `McpServerNotConfigured` | The session has no server of that name. | `MCP server "NAME" is not configured in this session.` |
+| `McpServerDisabled` | The server is turned off. | `MCP server "NAME" is disabled.` |
+| `McpServerStarting` | The server was registered after the session started and hasn't begun connecting. | `MCP server "NAME" is still starting.` |
+| `McpSignInRequired` | The server needs a sign-in that Atomic doesn't hold. | `MCP server "NAME" requires sign-in. Run /mcp to sign in.`, or `Run /login PROVIDER to sign in.` for a server that uses a provider's credentials with `auth.provider` |
+| `McpRequestTimedOut` | The server didn't answer within its `timeout`. | `MCP request timed out after MSms`, for example `MCP request timed out after 60000ms` |
+
+In these messages, `NAME` is the server's name, `PATH` is your extension's path, `SOURCE` is your package's entry in `packages` of the user's settings, `PROVIDER` is the provider that `auth.provider` names, and `MS` is the server's timeout in milliseconds. When no grant can help, the second sentence of the `McpServerNotGranted` message says why instead: the server comes from the project's `mcp.json`, or your extension doesn't come from a package the user's settings install.
+
+A JSON-RPC error from the server carries the server's message, its numeric JSON-RPC `code`, and its `data`, with the credentials Atomic sent removed from each. A network failure carries the network's message and no `code`.
+
+This scope stops an extension from reaching another extension's or package's servers through `callMcpTool()`. It isn't a sandbox: an extension runs in Atomic's process with your permissions, so install only extensions you trust.
+
 ## Error handling
 
 Uncaught extension errors behave as follows:

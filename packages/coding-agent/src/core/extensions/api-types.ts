@@ -6,7 +6,13 @@ import type { KeyId } from "@bastani/atomic-tui";
 import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../cache-warmer.ts";
 import type { EventBus } from "../event-bus.js";
 import type { ExecOptions, ExecResult } from "../exec.ts";
-import type { McpServerConfig, McpServerContribution } from "../mcp-servers.ts";
+import type {
+	McpServerConfig,
+	McpServerContribution,
+	McpToolCallHandler,
+	McpToolCallOptions,
+	McpToolCallResult,
+} from "../mcp-servers.ts";
 import type { CustomMessage } from "../messages.ts";
 import type { DefaultResourceLoaderInheritanceSnapshot } from "../resource-loader.ts";
 import type { SlashCommandInfo } from "../slash-commands.js";
@@ -232,6 +238,24 @@ export interface ExtensionAPI {
 
 	/** Subscribe to `registerMcpServer()` changes after startup; returns an unsubscribe function. */
 	onMcpServerContributionsChanged?: (listener: () => void) => () => void;
+
+	/**
+	 * Call a tool of an MCP server this extension registered with `registerMcpServer()`, or that its package declares
+	 * in its manifest. The call goes through the session's own connection to the server, with the headers or the
+	 * OAuth sign-in configured for it; when an `mcp.json` entry of the same name takes the server's place, the call
+	 * goes to that entry. The tool's exposure doesn't apply: it governs the model, not the extension. The call waits
+	 * for the server's connection attempt, follows the server's `timeout`, and rejects when the server is unknown,
+	 * turned off, needs a sign-in, or isn't one this extension may call. `signal` cancels it.
+	 */
+	callMcpTool(
+		server: string,
+		tool: string,
+		args?: Record<string, unknown>,
+		options?: McpToolCallOptions,
+	): Promise<McpToolCallResult>;
+
+	/** Internal: the built-in MCP integration answers `callMcpTool()` through the session's connections. */
+	serveMcpToolCalls?: (handler: McpToolCallHandler) => () => void;
 
 	/**
 	 * Return the resource-loader options that child Atomic sessions should inherit without sharing this loader instance.
