@@ -8,7 +8,7 @@ Use this guide to register a custom provider from an Atomic extension when you n
 
 ## Before you begin
 
-- Create an extension file under `~/.atomic/agent/extensions/EXTENSION_NAME/` or `.atomic/extensions/`, or prepare an inline SDK `extensionFactories` entry (see [Author extensions](/extensions/authoring)).
+- Create an extension file under `~/.atomic/agent/extensions/<name>/` or `.atomic/extensions/`, or prepare an inline SDK `extensionFactories` entry (see [Author extensions](/extensions/authoring)).
 - Always `await` provider registrations inside an `async` extension factory so Atomic discovers them before the session starts.
 
 ## Static and dynamic model registration {#register-new-provider}
@@ -48,7 +48,7 @@ export default async function (atomic: ExtensionAPI) {
 Replace the following:
 
 - `API_HOST`: the hostname of your provider API, for example `api.acme-llm.example.com`.
-- `$ACME_LLM_API_KEY`: an environment variable holding your provider API key (or omit `apiKey` to sign in with `/login acme-llm`).
+- `ACME_LLM_API_KEY`: the environment variable name holding your provider API key (keep the leading `$`, or omit `apiKey` to sign in with `/login acme-llm`).
 
 For servers whose available models change at runtime, fetch the list inside the `async` extension factory so startup waits before building the model picker:
 
@@ -85,7 +85,7 @@ export default async function (atomic: ExtensionAPI) {
 
 Replace the following:
 
-- `$LOCAL_OPENAI_API_KEY`: an environment variable holding your local server key (or a literal placeholder string for keyless servers).
+- `LOCAL_OPENAI_API_KEY`: the environment variable name holding your local server key (keep the leading `$`, or replace `"$LOCAL_OPENAI_API_KEY"` with a literal placeholder string for keyless servers).
 
 Confirm that registration succeeded by starting Atomic and opening `/model` to verify that your models appear.
 
@@ -151,7 +151,7 @@ See [Compatibility fields](/models-configuration#compatibility) for every `compa
 
 ### Auth header
 
-When an endpoint expects `Authorization: Bearer API_KEY` derived from the resolved `apiKey`, set `authHeader: true`:
+When an endpoint expects `Authorization: Bearer <apiKey>` derived from the resolved `apiKey`, set `authHeader: true`:
 
 ```typescript
 await atomic.registerProvider("custom-api", {
@@ -176,7 +176,7 @@ await atomic.registerProvider("custom-api", {
 Replace the following:
 
 - `API_HOST`: the hostname of your API endpoint, for example `api.example.com`.
-- `$CUSTOM_API_KEY`: an environment variable holding your API key.
+- `CUSTOM_API_KEY`: the environment variable name holding your API key (keep the leading `$`).
 
 If `authHeader: true` is set and no API key resolves (for example, `CUSTOM_API_KEY` is unset and no key is saved in `auth.json`), requests fail with a missing API key error.
 
@@ -252,7 +252,7 @@ await atomic.unregisterProvider("acme-llm");
 Replace the following:
 
 - `API_HOST`: the hostname of your provider API, for example `api.acme-llm.example.com`.
-- `$ACME_LLM_API_KEY`: an environment variable holding your provider API key.
+- `ACME_LLM_API_KEY`: the environment variable name holding your provider API key (keep the leading `$`).
 
 Unregistering removes the provider's dynamic models, API key fallback, OAuth registration, and custom stream handlers, restoring any built-in provider it overrode. Calls made after startup take effect immediately without `/reload`, and if the active session is using a model from the removed provider, Atomic refreshes the active model right away. Calling `unregisterProvider()` for an unknown provider is a safe no-op.
 

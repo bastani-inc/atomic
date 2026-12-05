@@ -19,13 +19,13 @@ Connect an existing subscription or account with `/login` inside Atomic, or with
 
 <Steps>
   <Step title="Start sign-in">
-    Run `/login` in an interactive session, choose **Use a subscription** (or **Use an account** for non-subscription OAuth such as OpenRouter), and select a provider. To jump straight to a provider, run `/login PROVIDER` (for example `/login openrouter` or `/login kimi-coding`).
+    Run `/login` in an interactive session, choose **Use a subscription** (or **Use an account** for non-subscription OAuth such as OpenRouter), and select a provider. To jump straight to a provider, run `/login <provider>` (for example `/login openrouter` or `/login kimi-coding`).
   </Step>
   <Step title="Complete browser or device-code sign-in">
-    Follow the browser redirect or enter the displayed device code. Over SSH or on a remote host where a browser can't reach localhost, paste the final redirect URL or authorization code into Atomic, or run `atomic auth login PROVIDER --no-browser` from your shell.
+    Follow the browser redirect or enter the displayed device code. Over SSH or on a remote host where a browser can't reach localhost, paste the final redirect URL or authorization code into Atomic, or run `atomic auth login <provider> --no-browser` from your shell.
   </Step>
   <Step title="Confirm your session is ready">
-    Run `/model` to select a model from that provider, or run `atomic auth check --provider PROVIDER` from your terminal to confirm that it prints `ready`.
+    Run `/model` to select a model from that provider, or run `atomic auth check --provider <provider>` from your terminal to confirm that it prints `ready`.
   </Step>
 </Steps>
 
@@ -44,14 +44,14 @@ OpenRouter, Atomic's preferred partner, appears first in `/login`, `/logout`, an
 
 After you sign in, run `/usage` to see how much of each subscription you've used. See [Check subscription usage](/guides/subscription-usage).
 
-To sign in from the shell without starting a session, run `atomic auth login PROVIDER`. Pass `--no-browser` for a device-code or non-browser flow (such as over SSH), or `--api-key` to store an API key without echoing it. See [Credential commands](/reference/cli#credential-commands).
+To sign in from the shell without starting a session, run `atomic auth login <provider>`. Pass `--no-browser` for a device-code or non-browser flow (such as over SSH), or `--api-key` to store an API key without echoing it. See [Credential commands](/reference/cli#credential-commands).
 
 Sign-in flows and sign-out follow these rules:
 
 - **Browser callback sign-in (OpenRouter, Claude, OpenAI, ChatGPT Codex, and compatible extension providers):** Opens a browser sign-in page and listens on a local callback port. On remote or headless machines where the browser can't reach localhost, paste the final redirect URL or authorization code into the prompt instead.
 - **Device-code sign-in (Kimi Code, GitHub Copilot, Meta, xAI, OpenAI Codex's device-code option, and compatible extension providers):** Displays the verification URL and code without opening a browser automatically. Press **Enter** to open the URL and copy the code, or open the URL manually and enter the code.
 - **Cancellation and errors:** Pressing `Esc` or `Ctrl+C` cancels an in-progress sign-in quietly and leaves previously saved credentials and catalogs untouched. Provider denials, expired device codes, timeouts, network errors, and storage errors remain visible.
-- **Sign out:** Run `/logout [PROVIDER]` (or `atomic auth logout PROVIDER` from the shell) to remove stored credentials from `~/.atomic/agent/auth.json` and any legacy `~/.pi/agent/auth.json`. Atomic can't clear environment variables, CLI flags, or `models.json` keys; if one still authenticates the provider, the sign-out notice names it.
+- **Sign out:** Run `/logout [<provider>]` (or `atomic auth logout <provider>` from the shell) to remove stored credentials from `~/.atomic/agent/auth.json` and any legacy `~/.pi/agent/auth.json`. Atomic can't clear environment variables, CLI flags, or `models.json` keys; if one still authenticates the provider, the sign-out notice names it.
 
 Built-in and extension-provided OAuth work in interactive and non-interactive sessions. Sign-in finishes after credentials are saved; catalog refresh runs separately in the background.
 
@@ -61,9 +61,9 @@ OAuth providers subtract a short expiry buffer (three to five minutes) when savi
 
 Concurrent sessions sharing `auth.json` (including subagents) coordinate token refresh under a shared lock held for up to **2 minutes** instead of rotating the same credential independently. Chat requests allow up to **15 seconds** for pre-request authentication preparation, while catalog refreshes wait up to **60 seconds**. If a refresh times out, the token exchange keeps running and saves its result when finished; retry the request instead of signing in again.
 
-When Atomic exits normally (interactive quit, `SIGTERM`, ending an `atomic -p` run, or finishing an `atomic auth` command), it waits up to **3 seconds** for an in-flight token exchange to save. If Atomic crashes or is force-stopped mid-refresh, run `/login PROVIDER` again.
+When Atomic exits normally (interactive quit, `SIGTERM`, ending an `atomic -p` run, or finishing an `atomic auth` command), it waits up to **3 seconds** for an in-flight token exchange to save. If Atomic crashes or is force-stopped mid-refresh, run `/login <provider>` again.
 
-Running sessions pick up `auth.json` updates made by another Atomic window, `atomic auth`, or another process's refresh without restarting. If a chat request fails with `HTTP 401` or a revoked-token error before any response arrives, Atomic rereads credentials and retries once if the effective credential changed; otherwise it names the provider and prompts you to run `/login PROVIDER`.
+Running sessions pick up `auth.json` updates made by another Atomic window, `atomic auth`, or another process's refresh without restarting. If a chat request fails with `HTTP 401` or a revoked-token error before any response arrives, Atomic rereads credentials and retries once if the effective credential changed; otherwise it names the provider and prompts you to run `/login <provider>`.
 
 ### OpenAI API or ChatGPT sign-in
 
@@ -211,7 +211,7 @@ OAuth sign-ins receive their Copilot host from GitHub's token exchange. Personal
 
 1. `COPILOT_API_TARGET`, then `GITHUB_COPILOT_BASE_URL` (explicit host or full URL)
 2. The `proxy-ep=` segment embedded in the token
-3. `GITHUB_SERVER_URL`: `TENANT.ghe.com` routes to `copilot-api.TENANT.ghe.com`; other non-`github.com` hosts route to `https://api.enterprise.githubcopilot.com`
+3. `GITHUB_SERVER_URL`: `<tenant>.ghe.com` routes to `copilot-api.<tenant>.ghe.com`; other non-`github.com` hosts route to `https://api.enterprise.githubcopilot.com`
 4. `https://api.githubcopilot.com` (public routing hub)
 
 A `models.json` `baseUrl` for `github-copilot` overrides all of the preceding rules. Raw tokens (`github_pat_`, `ghp_`, `gho_`, `ghu_`) send `Copilot-Integration-Id: copilot-developer-cli` unless overridden in headers (such as `vscode-chat`). Business and enterprise tokens sent to the individual host return `421 Misdirected Request`; to fix it, set `COPILOT_API_TARGET` to your organization's Copilot host.
@@ -246,7 +246,7 @@ If `/models/user` rejects the key or doesn't exist on a custom proxy URL, Atomic
 
 ## Fast models
 
-Fast inference is a selectable model ID, not a setting. When a provider enables fast mode through a request parameter (OpenAI and xAI `service_tier`, Anthropic `speed`), Atomic derives a `MODEL_ID-fast` (and eligible `MODEL_ID-ultrafast`) variant that sends the base model ID with that tier parameter. When a provider publishes fast models under their own IDs (GitHub Copilot), Atomic exposes those exact IDs without derivation.
+Fast inference is a selectable model ID, not a setting. When a provider enables fast mode through a request parameter (OpenAI and xAI `service_tier`, Anthropic `speed`), Atomic derives a `<model-id>-fast` (and eligible `<model-id>-ultrafast`) variant that sends the base model ID with that tier parameter. When a provider publishes fast models under their own IDs (GitHub Copilot), Atomic exposes those exact IDs without derivation.
 
 Fast models appear alongside their normal siblings in `/model` and `atomic --list-models` and work with thinking suffixes such as `anthropic/claude-opus-5-fast:high`.
 
@@ -423,7 +423,8 @@ export AZURE_OPENAI_RESOURCE_NAME=RESOURCE_NAME
 
 # Optional:
 export AZURE_OPENAI_API_VERSION=2024-02-01
-export AZURE_OPENAI_DEPLOYMENT_NAME_MAP=gpt-4=GPT4_DEPLOYMENT,gpt-4o=GPT4O_DEPLOYMENT
+export AZURE_OPENAI_DEPLOYMENT_NAME_MAP=\
+gpt-4=GPT4_DEPLOYMENT,gpt-4o=GPT4O_DEPLOYMENT
 ```
 
 Replace the following:
@@ -474,7 +475,8 @@ Amazon Elastic Container Service (ECS) task roles (`AWS_CONTAINER_CREDENTIALS_*`
 To start a session on a Bedrock Claude model, run:
 
 ```bash
-atomic --provider amazon-bedrock --model us.anthropic.claude-sonnet-4-20250514-v1:0
+atomic --provider amazon-bedrock \
+  --model us.anthropic.claude-sonnet-4-20250514-v1:0
 ```
 
 Keep these Bedrock behaviors in mind:
@@ -560,7 +562,8 @@ Run `/login google-vertex` to configure a **Google Cloud API key**, **Applicatio
 ```bash
 # Option 1: Application Default Credentials
 gcloud auth application-default login
-export GOOGLE_CLOUD_PROJECT=PROJECT_ID   # GCLOUD_PROJECT also works as a fallback
+# GCLOUD_PROJECT also works as a fallback:
+export GOOGLE_CLOUD_PROJECT=PROJECT_ID
 export GOOGLE_CLOUD_LOCATION=us-central1
 
 # Option 2: Service account key file
@@ -666,16 +669,16 @@ The command reports readiness as follows:
 - **OAuth refresh versus read-only probe:** Checks refresh expired OAuth tokens by default through the locked `auth.json` path. Pass `--no-refresh` for a read-only check that never creates, locks, or writes files.
 - **Opt-in credential export (`--credentials`):** Readiness output omits secret values by default. Pass `--credentials` with `--provider` or an exact `--model` to emit the resolved credential on stdout (or in JSON `credentials`); OAuth exports require at least 30 minutes of remaining lifetime when `--no-refresh` prevents a refresh. Non-ready and invalid statuses write to **stderr** so stdout stays empty—except exit `9`, which reports a partial write to stdout (discard those bytes; exit `8` means nothing was written).
 
-For external tools or proxies that need a raw API key or refreshed OAuth bearer token on stdout, use `atomic auth print-api-key --model MODEL_ID` or `atomic auth print-bearer-token --model MODEL_ID [--min-expiry 30m]`. See [CLI credential commands](/reference/cli#credential-commands) and [Security: credential export](/security#credential-export).
+For external tools or proxies that need a raw API key or refreshed OAuth bearer token on stdout, use `atomic auth print-api-key --model <model>` or `atomic auth print-bearer-token --model <model> [--min-expiry <duration>]` (defaults to `30m`). See [CLI credential commands](/reference/cli#credential-commands) and [Security: credential export](/security#credential-export).
 
 ## Troubleshooting
 
 Use these checks for common sign-in and credential issues:
 
 - **`421 Misdirected Request` on GitHub Copilot:** A business or enterprise personal access token was routed to the individual Copilot host. Export `COPILOT_API_TARGET` set to your organization's Copilot host.
-- **`HTTP 401` or revoked OAuth token:** If another window didn't already refresh the token, run `/logout PROVIDER`, then `/login PROVIDER` to save a fresh sign-in.
+- **`HTTP 401` or revoked OAuth token:** If another window didn't already refresh the token, run `/logout <provider>`, then `/login <provider>` to save a fresh sign-in.
 - **Password-manager `!command` in `auth.json` keeps failing after unlocking your vault:** `auth.json` caches `!command` results (including failures) for the process lifetime. Restart Atomic after unlocking the vault.
-- **Browser callback fails over SSH:** Paste the final redirect URL or authorization code into the `/login` prompt, or run `atomic auth login PROVIDER --no-browser` from your terminal.
+- **Browser callback fails over SSH:** Paste the final redirect URL or authorization code into the `/login` prompt, or run `atomic auth login <provider> --no-browser` from your terminal.
 - **Provider still authenticated after `/logout`:** `/logout` removes only entries in `auth.json`. Unset the environment variable or remove the `models.json` `apiKey` named in the sign-out notice.
 
 ## Next steps

@@ -8,7 +8,7 @@ Use this guide when you want an Atomic extension to route a built-in provider th
 
 ## Before you begin
 
-- Create an extension file under `~/.atomic/agent/extensions/EXTENSION_NAME/` or `.atomic/extensions/`, or prepare an inline SDK `extensionFactories` entry (see [Author extensions](/extensions/authoring)).
+- Create an extension file under `~/.atomic/agent/extensions/<name>/` or `.atomic/extensions/`, or prepare an inline SDK `extensionFactories` entry (see [Author extensions](/extensions/authoring)).
 
 ## Proxy or attach headers {#override-existing-provider}
 
@@ -48,7 +48,7 @@ To override a built-in provider while keeping all of its built-in models and aut
    - `PROXY_HOST`: the hostname of your Anthropic proxy, for example `proxy.example.com`.
    - `HEADER_VALUE`: the header value to attach to OpenAI requests.
    - `GATEWAY_HOST`: the hostname of your Google gateway, for example `ai-gateway.example.com`.
-   - `$CORP_AUTH_TOKEN`: an environment variable holding your corporate authentication token.
+   - `CORP_AUTH_TOKEN`: the environment variable name holding your corporate authentication token (keep the leading `$`).
 
 2. Export any referenced environment variables (such as `CORP_AUTH_TOKEN`) and start Atomic.
 3. Open `/model`, select a model from the overridden provider, and send a prompt to confirm that traffic reaches your proxy with the configured headers.

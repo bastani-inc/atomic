@@ -11,7 +11,7 @@ If you only need to add chat or compactor models for an API Atomic already suppo
 ## Before you begin
 
 - Install Atomic (see [Installation](/getting-started/installation)).
-- Create an extension file under `~/.atomic/agent/extensions/EXTENSION_NAME/` or `.atomic/extensions/`, or prepare an inline SDK `extensionFactories` function (see [Author extensions](/extensions/authoring)).
+- Create an extension file under `~/.atomic/agent/extensions/<name>/` or `.atomic/extensions/`, or prepare an inline SDK `extensionFactories` function (see [Author extensions](/extensions/authoring)).
 
 ## Choose the right approach
 
@@ -86,7 +86,7 @@ Replace the following:
 
 - `PROXY_HOST`: the hostname of your Anthropic proxy, for example `proxy.example.com`.
 - `API_HOST`: the hostname of your custom provider API, for example `api.example.com`.
-- `$ACME_API_KEY`: an environment variable set to your provider API key (or omit `apiKey` to sign in with `/login acme-llm`).
+- `ACME_API_KEY`: the environment variable name holding your provider API key (keep the leading `$`, or omit `apiKey` to sign in with `/login acme-llm`).
 
 ### Registration and merge rules
 
@@ -158,7 +158,7 @@ await atomic.registerProvider("media-tools", {
 Replace the following:
 
 - `MEDIA_HOST`: the hostname of your media service, for example `media.example.com`.
-- `$MEDIA_TOOLS_API_KEY`: an environment variable set to your service API key.
+- `MEDIA_TOOLS_API_KEY`: the environment variable name holding your service API key (keep the leading `$`).
 
 Model-level `baseUrl` overrides the provider endpoint. Equal model IDs across different operations (chat, image, classifier, compactor) stay distinct, including model-specific headers.
 

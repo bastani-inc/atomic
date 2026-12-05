@@ -182,15 +182,15 @@ import { getSubscriptionUsage } from "@bastani/atomic";
 const { accounts } = await getSubscriptionUsage();
 for (const account of accounts) {
   if (account.status === "ready" && account.limitReached) {
-    const action = account.limitReached.actionUrl
-      ? ` (${account.limitReached.actionLabel}: ${account.limitReached.actionUrl})`
-      : "";
+    const { actionLabel, actionUrl } = account.limitReached;
+    const action = actionUrl ? ` (${actionLabel}: ${actionUrl})` : "";
     console.log(`${account.name}: usage limit reached${action}`);
     continue;
   }
   if (account.status === "ready") {
     for (const window of account.windows) {
-      console.log(`${account.name}: ${window.label} — ${window.usedPercent}% used`);
+      const pct = `${window.usedPercent}% used`;
+      console.log(`${account.name}: ${window.label} — ${pct}`);
     }
   }
 }

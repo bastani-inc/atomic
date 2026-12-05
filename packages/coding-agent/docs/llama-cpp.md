@@ -77,7 +77,7 @@ Run `/llama` in interactive mode to load, unload, and download router models. Be
 In the `/llama` manager, you can perform these actions:
 
 - Select an unloaded model to load it, or a loaded model to unload it.
-- Select **Download model...** to search Hugging Face and choose a repository and quantization. Search returns up to 20 GGUF repositories sorted by downloads (15-second timeout). The quantization picker excludes `mmproj` projection files, lists `Q4_K_M` first, and sorts remaining quantizations from smallest to largest. To download directly, type an exact `OWNER/REPOSITORY` or `OWNER/REPOSITORY:QUANTIZATION` and press **Enter**.
+- Select **Download model...** to search Hugging Face and choose a repository and quantization. Search returns up to 20 GGUF repositories sorted by downloads (15-second timeout). The quantization picker excludes `mmproj` projection files, lists `Q4_K_M` first, and sorts remaining quantizations from smallest to largest. To download directly, type an exact `<owner>/<repository>` or `<owner>/<repository>:<quantization>` and press **Enter**.
 - Press `Esc` during a load or download to confirm cancellation.
 
 Hugging Face search checks `HF_TOKEN`, then `$HF_TOKEN_PATH`, `$HF_HOME/token`, `$XDG_CACHE_HOME/huggingface/token`, and `~/.cache/huggingface/token` (unauthenticated search has lower rate limits). Atomic warns before gated downloads and links to the access page; because `llama.cpp` performs the download itself, its process also needs `HF_TOKEN` for gated repositories.
@@ -120,15 +120,15 @@ Instead of generating prose, Atomic formats each question as a single prompt (pr
 - **Prefix caching and context sizing:** Questions run sequentially with a shared prefix so the server's prompt cache evaluates it once. Because the JSON state appears twice in the prompt, reserve at least twice the state size in context. For hybrid models such as Qwen3.5, start the router with `--ctx-checkpoints 32 --checkpoint-min-step 0` if every question reprocesses the full state.
 - **Temperature and prompt injection:** SDK `classify()` accepts a `temperature` option that scales label scores before normalizing (values greater than `1` soften overconfident probabilities without changing the winning answer). Small local models might follow prompt-injection instructions embedded inside untrusted JSON state.
 
-When a chat model is exposed as both a chat model and a classifier under the same `llama.cpp/MODEL_ID`, Atomic resolves the ID as shown in the following table:
+When a chat model is exposed as both a chat model and a classifier under the same `llama.cpp/<model-id>`, Atomic resolves the ID as shown in the following table:
 
 | Setting or API | Which model wins when IDs match |
 | --- | --- |
-| `decisionModel: "llama.cpp/MODEL_ID"` and `decide()` | Classifier first (`llama-cpp-classify` or native decision model); falls back to the active chat model if a `choice` exceeds 62 options |
+| `decisionModel: "llama.cpp/<model-id>"` and `decide()` | Classifier first (`llama-cpp-classify` or native decision model); falls back to the active chat model if a `choice` exceeds 62 options |
 | `structured_output` and `generateStructuredOutput()` | Chat model first |
 
 <Note>
-In `/settings` → **Decision model**, only classifier entries are listed, so each `llama.cpp/MODEL_ID` model appears once as a classifier.
+In `/settings` → **Decision model**, only classifier entries are listed, so each `llama.cpp/<model-id>` model appears once as a classifier.
 </Note>
 
 ## NVIDIA RTX recipes {#nvidia-rtx-recipes}

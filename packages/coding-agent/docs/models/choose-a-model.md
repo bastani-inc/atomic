@@ -34,17 +34,12 @@ The following table lists the commands and keyboard shortcuts for changing model
 | Action | Command or shortcut | Behavior |
 | --- | --- | --- |
 | Open the model picker | `/model` or `Ctrl+L` | Opens a searchable list of available models. On a reasoning model, press `←` or `→` to pick its thinking level before confirming. Press `Tab` to switch between scoped models and all models. |
-| Switch directly | `/model PROVIDER/MODEL_ID` | Switches right away on an exact case-insensitive `provider/id` or bare `id` match (without a `:level` suffix), or opens the picker pre-filtered on a partial match. |
+| Switch directly | `/model <provider/model>` | Switches right away on an exact case-insensitive `provider/id` or bare `id` match (without a `:level` suffix), or opens the picker pre-filtered on a partial match. |
 | Cycle models | `Ctrl+P` / `Shift+Ctrl+P` | Cycles forward and backward through available models (`Alt+P` cycles backward on Windows and Windows Subsystem for Linux (WSL)). When `enabledModels` is active, cycles only scoped models. |
-| Set thinking level | `/thinking [LEVEL]` or `Shift+Tab` | Changes reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), clamped to what the active model supports. |
+| Set thinking level | `/thinking [<level>]` or `Shift+Tab` | Changes reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), clamped to what the active model supports. |
 | Collapse or expand thinking | `Ctrl+T` | Shows or hides thinking blocks in the viewed transcript. |
 
-Replace the following placeholders when running slash commands directly:
-
-- `PROVIDER/MODEL_ID`: a provider and model ID such as `anthropic/claude-opus-5`, or a bare model ID.
-- `LEVEL`: a thinking level from `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
-
-Atomic saves your active model under `defaultProvider` and `defaultModel`, and saves your reasoning level under both `modelThinkingLevels["PROVIDER/MODEL_ID"]` and `defaultThinkingLevel`. To inspect saved per-model levels, open `/settings` → **Default thinking level per model**. To confirm that a switch took effect, check the model name and thinking level shown in the session footer.
+Atomic saves your active model under `defaultProvider` and `defaultModel`, and saves your reasoning level under both `modelThinkingLevels["<provider/model>"]` and `defaultThinkingLevel`. To inspect saved per-model levels, open `/settings` → **Default thinking level per model**. To confirm that a switch took effect, check the model name and thinking level shown in the session footer.
 
 When you pick a model explicitly with `/model`, the model picker, `Ctrl+P` model cycling, or remote procedure call (RPC) `set_model`, Atomic clears any stored rate-limit cooldown or exhausted-quota block for that model's provider so the next request checks the provider again.
 
@@ -144,7 +139,7 @@ The following table summarizes each model kind and where you configure it:
 
 Keep these defaults and credential rules in mind:
 
-- **Decision models (`decisionModel`):** Unset by default. Atomic raises an error the first time a decision runs until you pick a registered classifier such as `typesafe/jev-latest`, `openai-decisions/gpt-6-luna`, `github-copilot/gpt-6-luna-decisions`, or a local `llama.cpp/MODEL_ID` model in `/settings` → **Decision model**. Changes in `/settings`, the SDK, or RPC take effect right away without `/reload`. See [`decisionModel`](/settings#decisionmodel) and [Structured decisions](/sdk/structured-decisions).
+- **Decision models (`decisionModel`):** Unset by default. Atomic raises an error the first time a decision runs until you pick a registered classifier such as `typesafe/jev-latest`, `openai-decisions/gpt-6-luna`, `github-copilot/gpt-6-luna-decisions`, or a local `llama.cpp/<model-id>` model in `/settings` → **Decision model**. Changes in `/settings`, the SDK, or RPC take effect right away without `/reload`. See [`decisionModel`](/settings#decisionmodel) and [Structured decisions](/sdk/structured-decisions).
 - **Compaction models (`compactionModel`):** By default Atomic uses [memory compaction](/compaction/memory-compaction) (`"auto"`), which clears the window and lets the agent recover verbatim details from session history. To send context to a remote compactor such as `morph/morph-compactor` or your own endpoint, select it under `/settings` → **Compaction model**. See [Custom compaction models](/compaction/custom-compactors).
 - **Image models (`openai-images` and `openrouter`):** Built-in `openai-images` models reuse your OpenAI API key (`openai-api`, `openai` API key, or `OPENAI_API_KEY`, skipping ChatGPT sign-in), while `openrouter` image models reuse your OpenRouter credential. See [Use image models](/models#use-image-models) and [Codemode image generation](/codemode#generate-images).
 
@@ -188,14 +183,14 @@ When multiple providers are authenticated and no saved default applies, Atomic c
 Use the following checks when a model is missing, blocked, or fails to respond:
 
 - **A model doesn't appear in `/model`:**
-  - Confirm that credentials are configured for its provider by running `atomic auth check --provider PROVIDER` (replace `PROVIDER` with the provider ID, for example `anthropic`; see [Verify credentials before a session](/providers#verify-readiness-before-a-session)).
+  - Confirm that credentials are configured for its provider by running `atomic auth check --provider <provider>` (for example `anthropic`; see [Verify credentials before a session](/providers#verify-readiness-before-a-session)).
   - Check whether `enabledModels` is filtering the picker. Press `Tab` inside `/model` to show all authenticated models.
   - Remember that classifiers, image models, and compactors never appear in `/model`.
   - On GitHub Copilot or OpenRouter, `/model` hides models your account or API key can't access after an online refresh succeeds. Run `atomic update --models` or `/login` after plan changes.
   - On `llama.cpp` started with `--no-models-autoload`, load the model in `/llama` before opening `/model`.
 - **A provider keeps falling back after a long rate limit has already reset:** Pick the model explicitly with `/model` or `Ctrl+P` to clear its stored cooldown and send the next request to the provider again.
-- **Authentication works in one terminal window only:** Environment variables (`export ANTHROPIC_API_KEY=...`) apply only to that shell. Run `/login` or `atomic auth login PROVIDER` to save credentials in `~/.atomic/agent/auth.json` for every session.
-- **Browser callback fails over SSH or on a remote host:** Paste the final redirect URL or authorization code into the `/login` prompt, or run `atomic auth login PROVIDER --no-browser` for a device-code or copy-code flow.
+- **Authentication works in one terminal window only:** Environment variables (`export ANTHROPIC_API_KEY=...`) apply only to that shell. Run `/login` or `atomic auth login <provider>` to save credentials in `~/.atomic/agent/auth.json` for every session.
+- **Browser callback fails over SSH or on a remote host:** Paste the final redirect URL or authorization code into the `/login` prompt, or run `atomic auth login <provider> --no-browser` for a device-code or copy-code flow.
 - **An OpenAI-compatible or local endpoint rejects requests:** Servers such as Ollama, vLLM, and SGLang often reject the `developer` role or `reasoning_effort`. Add `compat` flags (such as `"supportsDeveloperRole": false` and `"supportsReasoningEffort": false`) in `~/.atomic/agent/models.json`, then open `/model` or run `/reload`. See [OpenAI compatibility](/models/reference#openai-compatibility).
 - **A `-fast` or `-ultrafast` model is missing or blocked for a subagent:** Only eligible built-in models on `openai`, `openai-api`, `openai-codex`, `anthropic`, `anthropic-api`, and `xai` receive derived fast variants (plus account-advertised fast IDs on `github-copilot`). Custom entries under `models` in `models.json` never receive derived fast variants—use `modelOverrides` instead. If `enabledModels` is active, include the `-fast` or `-ultrafast` ID explicitly (for example `"openai-codex/gpt-6.2-sol*"`).
 

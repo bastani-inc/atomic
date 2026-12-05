@@ -94,7 +94,7 @@ function streamCustomProvider(
       // Send your upstream request with systemPrompt, tools, context.messages,
       // and options. Push content block events as chunks arrive, populate
       // output.usage, call calculateCost(model, output.usage), and assign
-      // output.stopReason from the terminal event. Throw on unrecognized values.
+      // output.stopReason from the terminal event. Throw on unknown values.
 
       if (output.stopReason === "pending") {
         throw new Error("Provider stream ended without a stop reason");
@@ -111,7 +111,8 @@ function streamCustomProvider(
       stream.end();
     } catch (error) {
       output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-      output.errorMessage = error instanceof Error ? error.message : String(error);
+      output.errorMessage =
+        error instanceof Error ? error.message : String(error);
       stream.push({ type: "error", reason: output.stopReason, error: output });
       stream.end();
     }
@@ -251,7 +252,7 @@ calculateCost(model, output.usage);
 
 `calculateCost(model, output.usage)` mutates `output.usage.cost` in place and returns it, applying any long-context `cost.tiers` configured on the model. See [Request-wide cost tiers](/models/reference#request-wide-cost-tiers) for threshold matching and `modelOverrides` rules.
 
-## Register the streaming handler
+## Register the streaming handler {#registration}
 
 Pass `streamSimple` alongside a provider-level `api` string in `atomic.registerProvider()`. Supplying `streamSimple` requires `api` at the provider level and suppresses derived `-fast` variants for that `api`:
 
@@ -278,7 +279,7 @@ await atomic.registerProvider("acme-custom", {
 Replace the following:
 
 - `API_HOST`: the hostname of your provider endpoint, for example `api.example.com`.
-- `$ACME_CUSTOM_API_KEY`: an environment variable holding your provider API key.
+- `ACME_CUSTOM_API_KEY`: the environment variable name holding your provider API key (keep the leading `$`).
 
 Confirm that streaming, cancellation, usage reporting, and tool calls work end to end against the [verification checklist](/custom-provider#verify-your-implementation).
 

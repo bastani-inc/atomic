@@ -72,7 +72,12 @@ Add either the minimal or full configuration to `~/.atomic/agent/models.json`:
               "input": ["text"],
               "contextWindow": 128000,
               "maxTokens": 32000,
-              "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+              "cost": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0
+              },
               "promptCache": { "short": 300, "long": 3600 }
             }
           ]
@@ -87,7 +92,7 @@ Confirm that Atomic loaded your provider by opening `/model` (or running `atomic
 
 Keep these validation rules in mind:
 
-- **`apiKey` is optional in the schema:** You can omit `apiKey` and save a key later with `/login PROVIDER`. However, Atomic lists a provider's models as available only when some credential is present, which is why local servers such as Ollama use a placeholder like `"apiKey": "ollama"`.
+- **`apiKey` is optional in the schema:** You can omit `apiKey` and save a key later with `/login <provider>`. However, Atomic lists a provider's models as available only when some credential is present, which is why local servers such as Ollama use a placeholder like `"apiKey": "ollama"`.
 - **Every provider entry must be non-empty:** Include at least one of `baseUrl`, `headers`, `compat`, non-empty `models` or `modelOverrides`, `apiKey`, or `authHeader`. An empty `{}` object, or an entry containing only `"models": []` or `"modelOverrides": {}`, fails validation.
 - **Required fields for custom `models`:** Any custom provider defining `models` requires `baseUrl` (unless overriding a built-in provider that already has one) and an `api` at either the provider or model level.
 
@@ -145,10 +150,6 @@ For example, [OP Inference supports idempotency keys for Chat Completions](https
 }
 ```
 
-Replace the following:
-
-- `$OP_API_KEY`: an environment variable set to your OP Inference API key.
-
 OP Inference returns `409 idempotency_conflict` for a duplicate chat completion instead of replaying the answer. Atomic stops retrying that request when it receives this error. If you configured a fallback model, Atomic can still try the fallback as a separate request, which might incur a separate charge. Don't set a static `Idempotency-Key` in `headers`: a key must never be shared between unrelated requests.
 
 ### Set prompt cache lifetimes {#prompt-cache-lifetimes}
@@ -179,7 +180,7 @@ When configuring a custom model or overriding a built-in model, declare `promptC
 Replace the following:
 
 - `GATEWAY_HOST`: the hostname of your gateway, for example `gateway.example.com`.
-- `$GATEWAY_API_KEY`: an environment variable set to your gateway API key.
+- `GATEWAY_API_KEY`: the environment variable name holding your gateway API key (keep the leading `$`).
 
 Atomic's [cache warming](/settings#models-and-thinking) runs only for retention tiers with a declared lifetime. If your endpoint doesn't advertise a predictable prompt-cache time to live (TTL), omit that tier or omit `promptCache` altogether.
 
@@ -224,10 +225,6 @@ To add Google AI Studio models such as Gemma 4, configure `google-generative-ai`
 }
 ```
 
-Replace the following:
-
-- `$GEMINI_API_KEY`: an environment variable set to your Google AI Studio API key.
-
 After you export `GEMINI_API_KEY` and reload Atomic, open `/model` and select `google-studio/gemma-4-31b-it` to confirm that it appears.
 
 ## Catalog refresh and startup defaults
@@ -236,7 +233,7 @@ After you export `GEMINI_API_KEY` and reload Atomic, open `/model` and select `g
 
 Catalog refreshes and startup defaults follow these rules:
 
-- **Direct `/model MODEL_NAME`:** Without an active model scope (`enabledModels` or `--models`), `/model MODEL_NAME` checks cached models first and waits for a network refresh only on a miss. With a scope active, `/model MODEL_NAME` searches only scoped models without triggering a refresh.
+- **Direct `/model <provider/model>`:** Without an active model scope (`enabledModels` or `--models`), `/model <provider/model>` checks cached models first and waits for a network refresh only on a miss. With a scope active, `/model <provider/model>` searches only scoped models without triggering a refresh.
 - **Failed or slow refreshes:** If a refresh times out or fails, Atomic keeps showing cached models; you don't need to reset `auth.json` or `~/.atomic`. Sign-in and sign-out changes stay in effect even if an earlier background refresh finishes afterward.
 - **Unsupported `defaultProvider` or `defaultModel`:** Saved defaults resolve after built-in, `models.json`, and extension providers finish loading. If the saved provider is still unsupported, interactive mode warns and leaves model selection open, print and JSON modes write the error to stderr and exit nonzero (keeping JSON stdout valid JSON Lines (JSONL)), and remote procedure call (RPC) mode rejects `prompt` until you select a valid model.
 
@@ -277,7 +274,7 @@ To add a custom remote compaction endpoint, set `"type": "compactor"` on a model
 Replace the following:
 
 - `COMPACTOR_HOST`: the hostname of your compaction service, for example `compact.example.com`.
-- `$COMPACTOR_API_KEY`: an environment variable set to your compaction service API key.
+- `COMPACTOR_API_KEY`: the environment variable name holding your compaction service API key (keep the leading `$`).
 
 Every custom compactor requires `"api"` at the provider or model level (built-in Morph defines `"api": "morph-compact"`). Atomic sends `{ messages, query, model }` plus any keys in `compactionParams` (omitting `compactionParams` lets the remote API apply its own defaults). Compactor output has no built-in size cap; to reject output longer than a target token count, set `maxTokens` on the compactor model, or pass the endpoint's own compression parameter in `compactionParams`. See [Configure Morph or add a custom compactor](/compaction/custom-compactors#configure-morph-or-add-a-custom-compactor) and [Compaction reference](/compaction/reference#compactor-request-contract).
 
@@ -329,7 +326,14 @@ const painter = await models.getModelOfType(
 );
 const result = await models.generateImages(
   painter,
-  { input: [{ type: "text", text: "A minimalist geometric compass icon, flat vector" }] },
+  {
+    input: [
+      {
+        type: "text",
+        text: "A minimalist geometric compass icon, flat vector",
+      },
+    ],
+  },
   { outputFormat: "svg" },
 );
 if (result.stopReason !== "stop") return result.error ?? result.errorMessage;
