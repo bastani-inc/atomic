@@ -1236,12 +1236,14 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 
 	if (subcommand === "collect") {
 		let dryRun = false;
+		let force = false;
 		let asJson = false;
 		let graceSeconds = DEFAULT_SNAPSHOT_GRACE_SECONDS;
 		let storageOverride: string | undefined;
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
 			if (arg === "--dry-run") dryRun = true;
+			else if (arg === "--force") force = true;
 			else if (arg === "--json") asJson = true;
 			else if (arg === "--grace") {
 				const raw = parseFlagValue(args, i, arg);
@@ -1280,7 +1282,7 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 			}
 			const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, context.env));
 			try {
-				const result = await collectSnapshotStoreGarbage(store, { graceSeconds, dryRun });
+				const result = await collectSnapshotStoreGarbage(store, { graceSeconds, dryRun, force });
 				if (asJson) {
 					out(JSON.stringify(result, null, 2));
 				} else if (result.status === "skipped") {

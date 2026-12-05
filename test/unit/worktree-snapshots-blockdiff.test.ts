@@ -47,6 +47,7 @@ import {
 	openSnapshotObjectStore,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import {
+	baseCacheDirForStore,
 	cachedBaseImagePath,
 	createDefaultMountController,
 	PINNED_XFS_MKFS_ARGS,
@@ -537,15 +538,20 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		const gen1 = await saveSnapshot({ cwd: mountA, chain: "di1-chain", snapshots: snapshotsA, agentDir, env: {} });
 		assert.equal(gen1.saved, true);
 
-		// 2. Head loss followed by GC removing the base object:
-		//    Store loses head + manifest -> GC runs with grace=0 and deletes `base.compactKey`.
+		// 2. Prepared bases are GC roots while bases/<id>.json exists; then simulate external base blob
+		//    loss after head loss so the running VM rebuilds & re-uploads the compact base on next save.
 		rmSync(join(storeDir, "heads"), { recursive: true, force: true });
 		rmSync(join(storeDir, "manifests"), { recursive: true, force: true });
 		const store = await openSnapshotObjectStore({ url: fileUrl(storeDir), cacheMaxBytes: 0 });
 		try {
-			const gcRes = await collectSnapshotStoreGarbage(store, { graceSeconds: 0 });
+			const gcRes = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, force: true });
 			assert.equal(gcRes.status, "collected");
-			assert.equal(await store.head(prepared.base.compactKey), undefined, "GC must have deleted unreferenced base");
+			assert.ok(
+				await store.head(prepared.base.compactKey),
+				"GC must preserve prepared base compact object while bases/<id>.json exists",
+			);
+			await store.deleteMany([prepared.base.compactKey]);
+			assert.equal(await store.head(prepared.base.compactKey), undefined);
 		} finally {
 			await store.close();
 		}
@@ -580,7 +586,8 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		assert.deepEqual(readImageSlice(wokeB.imagePath, 4096 * 5), Buffer.alloc(4096, 0x66));
 
 		// 3. Tamper with VM B's cached base image (chmod 0644 -> overwrite block -> chmod 0444 back to exact same size & mode).
-		const cachedPathB = cachedBaseImagePath(baseCacheB, prepared.base.rawSha256, prepared.base.imageFormat);
+		const scopedBaseCacheB = baseCacheDirForStore(baseCacheB, fileUrl(storeDir));
+		const cachedPathB = cachedBaseImagePath(scopedBaseCacheB, prepared.base.rawSha256, prepared.base.imageFormat);
 		if (process.platform !== "win32") chmodSync(cachedPathB, 0o644);
 		writeImageBlock(cachedPathB, 4096 * 2, 0xfe);
 		if (process.platform !== "win32") chmodSync(cachedPathB, 0o444);
@@ -601,7 +608,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		if (process.platform !== "win32") chmodSync(cachedPathB, 0o444);
 		const futureNow = Date.now() + 25 * 60 * 60 * 1000;
 		const reverifyOutcome = await reverifyCachedBaseIfDue(
-			baseCacheB,
+			scopedBaseCacheB,
 			prepared.base.rawSha256,
 			prepared.base.imageFormat,
 			futureNow,
@@ -1012,7 +1019,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		// GC with grace=0 MUST preserve BOTH gen 1 and gen 2 chunks (default keepGenerations = unlimited)!
 		const rawStoreA = await openSnapshotObjectStore({ url: fileUrl(storeA), cacheMaxBytes: 0 });
 		try {
-			await collectSnapshotStoreGarbage(rawStoreA, { graceSeconds: 0 });
+			await collectSnapshotStoreGarbage(rawStoreA, { graceSeconds: 0, force: true });
 			assert.ok(await rawStoreA.head(m1.diff.chunks[0]!.dataKey), "GC must keep gen 1's chunk alive");
 			assert.ok(await rawStoreA.head(m2.diff.chunks[0]!.dataKey), "GC must keep gen 2's chunk alive");
 			assert.ok(await rawStoreA.head(prepared.base.compactKey), "GC must keep base alive");
@@ -1257,7 +1264,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		// GC with grace=0 prunes `attested-chain`'s dropped gen 1 manifest, YET preserves EVERY chunk shared with `same-prefix-fork`!
 		const rawStore = await openSnapshotObjectStore({ url: fileUrl(storeDir), cacheMaxBytes: 0 });
 		try {
-			const gcRes = await collectSnapshotStoreGarbage(rawStore, { graceSeconds: 0 });
+			const gcRes = await collectSnapshotStoreGarbage(rawStore, { graceSeconds: 0, force: true });
 			assert.ok(gcRes.prunedManifests?.includes(`manifests/${gen1.snapshotId}.json`));
 			for (const chunk of m1.diff.chunks) {
 				assert.ok(await rawStore.head(chunk.dataKey), `fork-shared chunk ${chunk.dataKey} must never be collected`);
@@ -2066,8 +2073,10 @@ while True:
 		assert.equal(st.generation, 1);
 		assert.equal(existsSync(join(stateDir, "pending-save.json")), false);
 
-		// 2. Subsequent save advances cleanly to generation 2 (never wedged with head-advanced) AND sweeps deadTmp only!
+		// 2. Mutating the image locally makes snapshotState report saved:false before the next save!
 		writeImageBlock(initA.imagePath, 4096 * 3, 0x32);
+		const dirtyState = await snapshotState({ cwd: mountA, chain: "crash-chain", snapshots, agentDir, env: {} });
+		assert.equal(dirtyState.saved, false, "snapshotState must report saved:false when backing image changed locally");
 		const saved2 = await saveSnapshot({
 			cwd: mountA,
 			chain: "crash-chain",
@@ -2088,7 +2097,7 @@ while True:
 		const beforeMeta = readFileSync(baseMetaPath);
 		const docStore = await openSnapshotObjectStore({ url: fileUrl(docStoreDir) });
 		try {
-			const gcRes = await collectSnapshotStoreGarbage(docStore, { graceSeconds: 0 });
+			const gcRes = await collectSnapshotStoreGarbage(docStore, { graceSeconds: 0, force: true });
 			assert.equal(gcRes.status, "collected");
 		} finally {
 			await docStore.close();
