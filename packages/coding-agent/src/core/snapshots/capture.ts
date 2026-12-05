@@ -21,8 +21,14 @@ import { createReadStream } from "node:fs";
 import { lstat, mkdir, mkdtemp, readlink, rm } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
-import { type BlockdiffActiveEngine, blockdiffCreate, blockdiffProbe } from "@bastani/atomic-natives";
+import type {
+	BlockdiffActiveEngine,
+	BlockdiffCapabilities,
+	BlockdiffCreateOptions,
+	BlockdiffCreateResult,
+} from "@bastani/atomic-natives";
 import { getAgentDir } from "../../config.js";
+import { createModuleRequire } from "../../utils/module-require.js";
 import { SettingsManager } from "../settings-manager.ts";
 import {
 	dataObjectKey,
@@ -69,6 +75,24 @@ import {
 	type SnapshotStatusReport,
 	toSnapshotError,
 } from "./types.js";
+
+interface NativeBlockdiffCaptureBinding {
+	blockdiffProbe(directory: string): Promise<BlockdiffCapabilities>;
+	blockdiffCreate(options: BlockdiffCreateOptions): Promise<BlockdiffCreateResult>;
+}
+
+const NATIVE_PACKAGE = "@bastani/atomic-natives";
+let cachedCaptureNative: NativeBlockdiffCaptureBinding | undefined;
+
+function loadNativeBlockdiffCapture(): NativeBlockdiffCaptureBinding {
+	if (cachedCaptureNative !== undefined) return cachedCaptureNative;
+	const binding = createModuleRequire(import.meta.url)(NATIVE_PACKAGE) as Partial<NativeBlockdiffCaptureBinding>;
+	if (typeof binding.blockdiffProbe !== "function" || typeof binding.blockdiffCreate !== "function") {
+		throw new Error("Atomic's native module does not export blockdiff bindings. Rebuild or reinstall Atomic.");
+	}
+	cachedCaptureNative = binding as NativeBlockdiffCaptureBinding;
+	return cachedCaptureNative;
+}
 
 const MAX_FILE_CAPTURE_RETRIES = 3;
 /** Compact `.bdiff` adds a 4 KiB header; store smaller untracked files raw to avoid 4 KiB header bloat. */
@@ -905,7 +929,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		await mkdir(stagingParent, { recursive: true });
 		tempDir = await mkdtemp(join(stagingParent, "save-"));
 
-		const probe = await blockdiffProbe(scan.repo.repoRoot).catch(() => undefined);
+		const nativeBlockdiff = loadNativeBlockdiffCapture();
+		const probe = await nativeBlockdiff.blockdiffProbe(scan.repo.repoRoot).catch(() => undefined);
 		let activeEngine: BlockdiffActiveEngine = probe?.recommendedEngine ?? "content";
 		if (config.engine === "content") activeEngine = "content";
 		else if (config.engine === "metadata-only") activeEngine = "metadata-only";
@@ -933,7 +958,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						env: options.env,
 						signal: options.signal,
 					});
-					const created = await blockdiffCreate({
+					const created = await nativeBlockdiff.blockdiffCreate({
 						bdiffOutput: outBdiff,
 						targetFile: file.absPath,
 						baseFile: base.filePath,
@@ -963,7 +988,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						source: { filePath: outBdiff, size: created.bdiffFileBytes },
 					};
 				} else if (file.size >= COMPACT_BDIFF_MIN_BYTES) {
-					const created = await blockdiffCreate({
+					const created = await nativeBlockdiff.blockdiffCreate({
 						bdiffOutput: outBdiff,
 						targetFile: file.absPath,
 						engine: config.engine,
@@ -1295,7 +1320,7 @@ export async function snapshotStatusInternal(
 	let availableEngine: BlockdiffActiveEngine | undefined;
 	let fsType: string | undefined;
 	try {
-		const probed = await blockdiffProbe(cwd);
+		const probed = await loadNativeBlockdiffCapture().blockdiffProbe(cwd);
 		availableEngine = probed.recommendedEngine;
 		fsType = probed.fsType;
 	} catch {

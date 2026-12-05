@@ -9,6 +9,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createWriteStream, type Dirent } from "node:fs";
 import { lstat, mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
+import { createTimeoutSignal } from "@bastani/atomic-timers";
 import type { SnapshotObjectStore } from "../snapshot-storage/index.js";
 import { sanitizeRemoteUrl, toPosixRelPath } from "./policy.js";
 import { type BlockdiffSnapshotManifestV2, SnapshotError, type SnapshotNotPreserved } from "./types.js";
@@ -615,9 +616,15 @@ function withNonInteractiveRemoteEnv(env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv
 	};
 }
 
-function combineSignalWithTimeout(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
-	const timeout = AbortSignal.timeout(timeoutMs);
-	return signal ? AbortSignal.any([signal, timeout]) : timeout;
+function combineSignalWithTimeout(
+	signal: AbortSignal | undefined,
+	timeoutMs: number,
+): { readonly signal: AbortSignal; clear(): void } {
+	const timeout = createTimeoutSignal(timeoutMs);
+	return {
+		signal: signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal,
+		clear: () => timeout.clear(),
+	};
 }
 
 /**
@@ -750,14 +757,17 @@ async function discoverPublishedBoundary(
 
 		for (const remote of remoteNames) {
 			let lsRes: GitCommandResult;
+			const timeout = combineSignalWithTimeout(options.signal, LS_REMOTE_TIMEOUT_MS);
 			try {
 				lsRes = await runGitAsync(["ls-remote", remote, ...refPatterns], {
 					cwd: repoRoot,
 					env: remoteEnv,
-					signal: combineSignalWithTimeout(options.signal, LS_REMOTE_TIMEOUT_MS),
+					signal: timeout.signal,
 				});
 			} catch {
 				continue;
+			} finally {
+				timeout.clear();
 			}
 			if (lsRes.exitCode !== 0) continue;
 			anyLsRemoteSucceeded = true;
@@ -824,11 +834,12 @@ async function discoverPublishedBoundary(
 					publishedOids.add(head);
 					break;
 				}
+				const timeout = combineSignalWithTimeout(options.signal, LS_REMOTE_TIMEOUT_MS);
 				try {
 					const lsHead = await runGitAsync(["ls-remote", remote, "HEAD"], {
 						cwd: repoRoot,
 						env: remoteEnv,
-						signal: combineSignalWithTimeout(options.signal, LS_REMOTE_TIMEOUT_MS),
+						signal: timeout.signal,
 					});
 					if (lsHead.exitCode === 0) {
 						const remoteHeadOid = lsHead.stdout.toString("utf8").trim().split(/\s+/u)[0] ?? "";
@@ -840,6 +851,8 @@ async function discoverPublishedBoundary(
 					}
 				} catch {
 					// Remote unreachable or timed out; fall through to bundling.
+				} finally {
+					timeout.clear();
 				}
 			}
 		}
