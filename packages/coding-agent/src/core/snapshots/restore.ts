@@ -177,7 +177,13 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 			if (currentScan.blockingOmitted.length === 0 && currentScan.treeDigest === manifest.treeDigest) {
 				// Worktree already holds the exact head snapshot. Claim ownership if we are not already the owner.
 				let generation = headState.head.generation;
-				if (!localMarker || localMarker.chain !== chain || localMarker.generation !== headState.head.generation) {
+				if (
+					!localMarker ||
+					localMarker.chain !== chain ||
+					localMarker.generation !== headState.head.generation ||
+					localMarker.snapshotId !== headState.head.snapshotId ||
+					localMarker.manifestSha256 !== headState.head.manifestSha256
+				) {
 					const nextGeneration = headState.head.generation + 1;
 					const nowIso = new Date().toISOString();
 					await store.compareAndSwapHead(

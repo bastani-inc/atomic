@@ -89,6 +89,7 @@ export {
 	type RestoreSnapshotOptions,
 	type SaveSnapshotOptions,
 	SNAPSHOT_POINTER_CUSTOM_TYPE,
+	type SnapshotChainConflictDetail,
 	type SnapshotCredential,
 	type SnapshotCredentialProvider,
 	SnapshotError,

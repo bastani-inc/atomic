@@ -31,6 +31,8 @@ import { afterEach, describe, test } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import { runStorageCommand } from "../../packages/coding-agent/src/cli/storage-command.js";
 import { restoreSnapshotInternal, saveSnapshotInternal } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { assertRpcSuccess } from "../../packages/coding-agent/src/modes/rpc/rpc-error-decoding.js";
+import { createRpcErrorResponse } from "../../packages/coding-agent/src/modes/rpc/rpc-responses.js";
 
 const tempDirs: string[] = [];
 
@@ -187,13 +189,54 @@ describe("blockdiff worktree snapshots (sleep/wake, fencing, policy, errors)", (
 			assert.equal(readlinkSync(join(vmB, "readme-link")), "README.md");
 		}
 
-		// SingleWriterChain fencing: stale VM A (gen 1) must be refused with chain-conflict now that VM B claimed gen 2!
+		// SingleWriterChain fencing: stale VM A (gen 1) must be refused with chain-conflict (`head-advanced`) now that VM B claimed gen 2!
 		writeFileSync(join(vmA, "stale-edit.txt"), "from superseded VM A\n");
 		const staleSave = await saveSnapshot({ cwd: vmA, snapshots, agentDir, reason: "release" });
 		assert.equal(staleSave.saved, false);
 		if (staleSave.saved) throw new Error("unreachable");
 		assert.equal(staleSave.error?.code, "chain-conflict");
+		assert.equal(staleSave.error?.conflict, "head-advanced");
 		assert.ok(staleSave.error?.message.includes("woken on another machine"));
+		// CLI `--json` and RPC wire encoding carry the exact same `conflict: "head-advanced"` field.
+		const staleCliOut: string[] = [];
+		const staleCliCode = await runSnapshotsCommand(
+			["save", "--storage", fileUrl(storeDir), "--chain", snapshots.chain, "--json"],
+			{
+				cwd: vmA,
+				agentDir,
+				env: { ...process.env, ATOMIC_SNAPSHOTS: "1" },
+				stdout: (line) => staleCliOut.push(line),
+				stderr: () => {},
+			},
+		);
+		assert.equal(staleCliCode, 1);
+		const staleCliJson = JSON.parse(staleCliOut.join("\n")) as { error?: { code?: string; conflict?: string } };
+		assert.equal(staleCliJson.error?.code, "chain-conflict");
+		assert.equal(staleCliJson.error?.conflict, "head-advanced");
+		const staleRpc = createRpcErrorResponse("r1", "save_snapshot", staleSave.error!.message, staleSave.error);
+		assert.equal(staleRpc.success, false);
+		if (staleRpc.success) throw new Error("unreachable");
+		assert.equal(staleRpc.errorCode, "snapshot_error");
+		if (staleRpc.errorCode === "snapshot_error") {
+			assert.equal(staleRpc.errorDetails.conflict, "head-advanced");
+		}
+		assert.throws(
+			() => assertRpcSuccess(staleRpc),
+			(err: unknown) => isSnapshotError(err) && err.code === "chain-conflict" && err.conflict === "head-advanced",
+		);
+
+		// `newChain: true` MUST still refuse with `head-advanced` when a live head exists in storage!
+		const newChainAgainstLive = await saveSnapshot({
+			cwd: vmA,
+			snapshots,
+			newChain: true,
+			agentDir,
+			reason: "manual",
+		});
+		assert.equal(newChainAgainstLive.saved, false);
+		if (newChainAgainstLive.saved) throw new Error("unreachable");
+		assert.equal(newChainAgainstLive.error?.code, "chain-conflict");
+		assert.equal(newChainAgainstLive.error?.conflict, "head-advanced");
 
 		// VM B (owner of gen 2) can save cleanly and advances to gen 3.
 		writeFileSync(join(vmB, "vm-b-edit.txt"), "from VM B\n");
@@ -736,9 +779,40 @@ describe("blockdiff worktree snapshots (sleep/wake, fencing, policy, errors)", (
 		assert.equal(movedStoreRefused.saved, false);
 		if (movedStoreRefused.saved) throw new Error("unreachable");
 		assert.equal(movedStoreRefused.error?.code, "chain-conflict");
+		assert.equal(movedStoreRefused.error?.conflict, "head-missing");
 		assert.match(movedStoreRefused.error?.message ?? "", /--new-chain/);
 		assert.match(movedStoreRefused.error?.message ?? "", /newChain: true/);
 		assert.match(movedStoreRefused.error?.message ?? "", /atomic-snapshot-chain\.json/);
+
+		// CLI `--json` and RPC wire encoding carry the exact same `conflict: "head-missing"` field.
+		const missingCliOut: string[] = [];
+		const missingCliCode = await runSnapshotsCommand(["save", "--storage", fileUrl(storeDir2), "--json"], {
+			cwd: vmAMoved,
+			agentDir,
+			env: { ...process.env, ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_CHAIN: "" },
+			stdout: (line) => missingCliOut.push(line),
+			stderr: () => {},
+		});
+		assert.equal(missingCliCode, 1);
+		const missingCliJson = JSON.parse(missingCliOut.join("\n")) as { error?: { code?: string; conflict?: string } };
+		assert.equal(missingCliJson.error?.code, "chain-conflict");
+		assert.equal(missingCliJson.error?.conflict, "head-missing");
+		const missingRpc = createRpcErrorResponse(
+			"r2",
+			"save_snapshot",
+			movedStoreRefused.error!.message,
+			movedStoreRefused.error,
+		);
+		assert.equal(missingRpc.success, false);
+		if (missingRpc.success) throw new Error("unreachable");
+		assert.equal(missingRpc.errorCode, "snapshot_error");
+		if (missingRpc.errorCode === "snapshot_error") {
+			assert.equal(missingRpc.errorDetails.conflict, "head-missing");
+		}
+		assert.throws(
+			() => assertRpcSuccess(missingRpc),
+			(err: unknown) => isSnapshotError(err) && err.code === "chain-conflict" && err.conflict === "head-missing",
+		);
 
 		// CLI `--new-chain` without `--chain` mints a brand-new random `wt-...` chain id and prints it.
 		const resetOut: string[] = [];
@@ -765,6 +839,93 @@ describe("blockdiff worktree snapshots (sleep/wake, fencing, policy, errors)", (
 		});
 		assert.equal(humanStatusCode, 0);
 		assert.match(humanStatusLines.join("\n"), /Last snapshot: snap-.*engine content/);
+
+		// Wiping the ENTIRE store (heads + manifests + data) + saving with host-set ATOMIC_SNAPSHOTS_CHAIN + `newChain: true`
+		// keeps the host chain name, re-uploads every missing blob, and wakes cleanly on another VM!
+		const hostEnvStore = join(root, "host-env-store");
+		mkdirSync(hostEnvStore, { recursive: true });
+		const hostVmA = join(root, "host-vm-a");
+		const hostVmB = join(root, "host-vm-b");
+		git(root, ["clone", vmAMoved, hostVmA]);
+		git(root, ["clone", vmAMoved, hostVmB]);
+		writeFileSync(join(hostVmA, "notes.txt"), "host-planner-v1\n");
+		const hostSave1 = await saveSnapshot({
+			cwd: hostVmA,
+			agentDir,
+			env: { ...process.env, ATOMIC_SNAPSHOTS_CHAIN: "planner-99" },
+			snapshots: { enabled: true, storage: fileUrl(hostEnvStore) },
+		});
+		assert.equal(hostSave1.saved, true);
+		if (!hostSave1.saved) throw new Error("unreachable");
+		assert.equal(hostSave1.chain, "planner-99");
+		assert.equal(hostSave1.generation, 1);
+
+		// Wipe ENTIRE storage directory (both heads and blobs!).
+		rmSync(hostEnvStore, { recursive: true, force: true });
+		mkdirSync(hostEnvStore, { recursive: true });
+		const afterWipe = await saveSnapshot({
+			cwd: hostVmA,
+			agentDir,
+			env: { ...process.env, ATOMIC_SNAPSHOTS_CHAIN: "planner-99" },
+			snapshots: { enabled: true, storage: fileUrl(hostEnvStore) },
+		});
+		assert.equal(afterWipe.saved, false);
+		if (afterWipe.saved) throw new Error("unreachable");
+		assert.equal(afterWipe.error?.code, "chain-conflict");
+		assert.equal(afterWipe.error?.conflict, "head-missing");
+
+		// Recover with newChain: true -> keeps "planner-99", re-uploads every blob, and wakes cleanly on hostVmB.
+		const hostSaveRecovered = await saveSnapshot({
+			cwd: hostVmA,
+			newChain: true,
+			agentDir,
+			env: { ...process.env, ATOMIC_SNAPSHOTS_CHAIN: "planner-99" },
+			snapshots: { enabled: true, storage: fileUrl(hostEnvStore) },
+		});
+		assert.equal(hostSaveRecovered.saved, true);
+		if (!hostSaveRecovered.saved) throw new Error("unreachable");
+		assert.equal(hostSaveRecovered.chain, "planner-99");
+		assert.equal(hostSaveRecovered.generation, 1);
+
+		// Fencing ABA protection: wipe again, let fresh hostVmB start gen 1 on "planner-99", then stale hostVmA
+		// (whose marker ALSO says gen 1, but with an older snapshotId!) MUST be refused with `head-advanced`!
+		rmSync(hostEnvStore, { recursive: true, force: true });
+		mkdirSync(hostEnvStore, { recursive: true });
+		writeFileSync(join(hostVmB, "notes.txt"), "vm-b-fresh-gen-1\n");
+		const vmBFreshGen1 = await saveSnapshot({
+			cwd: hostVmB,
+			agentDir,
+			env: { ...process.env, ATOMIC_SNAPSHOTS_CHAIN: "planner-99" },
+			snapshots: { enabled: true, storage: fileUrl(hostEnvStore) },
+		});
+		assert.equal(vmBFreshGen1.saved, true);
+		if (!vmBFreshGen1.saved) throw new Error("unreachable");
+		assert.equal(vmBFreshGen1.generation, 1);
+		assert.notEqual(vmBFreshGen1.snapshotId, hostSaveRecovered.snapshotId);
+
+		writeFileSync(join(hostVmA, "notes.txt"), "stale-aba-overwrite\n");
+		const abaRefused = await saveSnapshot({
+			cwd: hostVmA,
+			agentDir,
+			env: { ...process.env, ATOMIC_SNAPSHOTS_CHAIN: "planner-99" },
+			snapshots: { enabled: true, storage: fileUrl(hostEnvStore) },
+		});
+		assert.equal(abaRefused.saved, false);
+		if (abaRefused.saved) throw new Error("unreachable");
+		assert.equal(abaRefused.error?.code, "chain-conflict");
+		assert.equal(abaRefused.error?.conflict, "head-advanced");
+
+		// Verify hostVmB's gen 1 snapshot is completely intact by restoring into a fresh VM C.
+		const hostVmC = join(root, "host-vm-c");
+		git(root, ["clone", vmAMoved, hostVmC]);
+		const wokeC = await restoreSnapshot({
+			cwd: hostVmC,
+			agentDir,
+			env: { ...process.env, ATOMIC_SNAPSHOTS_CHAIN: "planner-99" },
+			snapshots: { enabled: true, storage: fileUrl(hostEnvStore) },
+		});
+		assert.equal(wokeC.status, "restored");
+		assert.equal(readFileSync(join(hostVmC, "notes.txt"), "utf8"), "vm-b-fresh-gen-1\n");
 
 		// Deleting head on storeDir2 + saving with SDK `newChain: true` on the explicit chain recovers at generation 1.
 		rmSync(join(storeDir2, "heads"), { recursive: true, force: true });

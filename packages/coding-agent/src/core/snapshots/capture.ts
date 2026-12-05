@@ -837,9 +837,24 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		let expectedEtag: string | undefined;
 		let expectedGeneration: string | undefined;
 		if (headState) {
-			if (!localMarker || localMarker.chain !== chain || localMarker.generation !== headState.head.generation) {
+			if (options.newChain === true) {
 				throw new SnapshotError({
 					code: "chain-conflict",
+					conflict: "head-advanced",
+					message: `Chain "${chain}" already has a live head in storage (generation ${headState.head.generation}, updated ${headState.head.updatedAt}); newChain refuses to overwrite an existing chain.`,
+					retryable: false,
+				});
+			}
+			if (
+				!localMarker ||
+				localMarker.chain !== chain ||
+				localMarker.generation !== headState.head.generation ||
+				localMarker.snapshotId !== headState.head.snapshotId ||
+				localMarker.manifestSha256 !== headState.head.manifestSha256
+			) {
+				throw new SnapshotError({
+					code: "chain-conflict",
+					conflict: "head-advanced",
 					message: `This worktree was woken on another machine at ${headState.head.updatedAt}; this machine's changes after that were not saved.`,
 					retryable: false,
 				});
@@ -878,6 +893,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			if (options.newChain !== true) {
 				throw new SnapshotError({
 					code: "chain-conflict",
+					conflict: "head-missing",
 					message: `Chain "${chain}" head is missing from storage although this worktree holds generation ${localMarker.generation}. If this storage is new or was emptied on purpose, start a new chain: run \`atomic snapshots save --new-chain\` (or pass \`newChain: true\`), pass --chain <new id> (ATOMIC_SNAPSHOTS_CHAIN), or delete ${chainMarkerPath(scan.repo.gitDir)}.`,
 					retryable: false,
 				});
@@ -1111,7 +1127,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			notPreserved: scan.notPreserved,
 			blobs: [...referencedBlobKeys].sort(),
 		};
-		const contentDigest = sha256Bytes(new TextEncoder().encode(JSON.stringify(snapshotBody)));
+		const contentDigest = sha256Bytes(new TextEncoder().encode(`${JSON.stringify(snapshotBody)}\0${randomUUID()}`));
 		const snapshotId = `snap-${contentDigest.slice(0, 32)}`;
 		const manifest: BlockdiffSnapshotManifestV2 = {
 			...snapshotBody,
