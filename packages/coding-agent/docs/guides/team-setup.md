@@ -15,7 +15,7 @@ The following table compares the four team and CI layouts Atomic recognizes:
 | `individual` (default) | Local SQLite | Local machine only | Solo development on one machine. |
 | `team` | Local SQLite (share explicitly with `/share` or export/import) | Shared PostgreSQL, per-repository project group | Teammates collaborating over Intercom with private session history. |
 | `ci` | Shared PostgreSQL | Shared PostgreSQL, per-run group (`ATOMIC_INTERCOM_GROUP`) | CI runners, shared swarms, or syncing your own sessions across machines. |
-| `custom` | Any other combination (JSONL, non-default SQLite path, project override, or mismatched prefixes) | Varies | Custom per-project or split-database layouts. |
+| `custom` | Any other combination (JSON Lines (JSONL), non-default SQLite path, project override, or mismatched prefixes) | Varies | Custom per-project or split-database layouts. |
 
 To inspect your active layout at any time, run `atomic team status`:
 
@@ -28,12 +28,14 @@ atomic team status --json   # Machine-readable JSON output
 
 ## Join a team
 
+Connect each teammate's machine to the shared PostgreSQL database so Intercom routes across machines while personal sessions stay local.
+
 ### Before you begin
 
 Confirm the following before connecting your machine:
 
 - A teammate has created the shared PostgreSQL database, runtime role, and schema (see [Set up the database](/storage/postgres#set-up-the-database)).
-- You have the runtime role's connection URL, password (or cloud IAM setup), and team `--prefix` if multiple teams share one database.
+- You have the runtime role's connection URL, password (or cloud Identity and Access Management (IAM) setup), and team `--prefix` if multiple teams share one database.
 
 ### Connect your machine
 
@@ -41,8 +43,8 @@ Confirm the following before connecting your machine:
   <Step title="Prepare the PostgreSQL database once">
     Follow [Set up the database](/storage/postgres#set-up-the-database). If multiple teams share one database, pass the same `--prefix` (such as `team_`) to `atomic storage migrate` and to every teammate's `atomic storage join`.
   </Step>
-  <Step title="Install the adapter and join on each machine">
-    Install the PostgreSQL adapter, save the runtime role's password in a temporary file, and run `atomic storage join`:
+  <Step title="Install the storage adapter and join on each machine">
+    Install the PostgreSQL storage adapter (`@bastani/atomic-storage-postgres`), save the runtime role's password in a temporary file, and run `atomic storage join`:
 
     ```bash
     atomic install npm:@bastani/atomic-storage-postgres
@@ -51,10 +53,10 @@ Confirm the following before connecting your machine:
     rm ~/atomic-db-password  # atomic storage join keeps its own private copy
     ```
 
-    `atomic storage join` validates the URL, password, installed adapter, and a `SELECT 1` query within 15 seconds before updating `~/.atomic/agent/settings.json`. See [Joining a machine to a shared database](/storage#joining-a-machine-to-a-shared-database) for `--token-file`, `--auth azure|aws|gcp`, and `--prefix`.
+    `atomic storage join` validates the URL, password, installed storage adapter, and a `SELECT 1` query within 15 seconds before updating `~/.atomic/agent/settings.json`. See [Joining a machine to a shared database](/storage#joining-a-machine-to-a-shared-database) for `--token-file`, `--auth azure|aws|gcp`, and `--prefix`.
   </Step>
   <Step title="Keep personal sessions local">
-    By default, `atomic storage join` sets top-level `storage`, which shares both session storage and Intercom. To keep personal sessions in local SQLite while Intercom uses the team database, add `"sessions": { "storage": {} }` to `~/.atomic/agent/settings.json` while keeping the `storage` block (and the exact `storage-token.GENERATED_ID` filename) that `atomic storage join` wrote:
+    By default, `atomic storage join` sets top-level `storage`, which shares both session storage and Intercom. To keep personal sessions in local SQLite while Intercom uses the team database, add `"sessions": { "storage": {} }` to `~/.atomic/agent/settings.json` while keeping the `storage` block that `atomic storage join` wrote:
 
     ```json
     {
@@ -71,7 +73,9 @@ Confirm the following before connecting your machine:
     }
     ```
 
-    Keep the `GENERATED_ID` filename exactly as written by `atomic storage join`.
+    Replace the following:
+
+    - `GENERATED_ID`: Keep the exact `storage-token.<id>` filename that `atomic storage join` wrote.
   </Step>
   <Step title="Restart Intercom and verify">
     Restart the local Intercom broker so it connects to the shared database, then confirm the active profile reads `team`:
@@ -217,7 +221,7 @@ In the agent job, restore those cache entries before running Atomic:
       - run: atomic --session "$SESSION_ID" -p "Continue"
 ```
 
-When the agent job resumes a session, Atomic fetches only commits missing from the cached Git store and restores parked build output at the same path used during prebuild (preserving path-sensitive artifacts such as Cargo's `target`).
+When the agent job resumes a session, Atomic fetches only commits missing from the cached Git store and restores parked build output at the same path used during prebuild (preserving path-sensitive artifacts such as Cargo's `target`). Runner cache keys follow these rules:
 
 - Keys hash lockfiles, `keyFiles`, `resume.cache`, the repository blueprint, OS, architecture, and Atomic version; `restore-keys` falls back to the newest older cache for incremental updates.
 - `cache-key` skips paths that might hold credentials and warns on stderr while keeping `$GITHUB_OUTPUT` clean. Skip `build` steps when `build-key` is empty so `actions/cache` never receives an empty `path`.
@@ -256,9 +260,9 @@ Follow these safeguards for shared team and CI databases:
 - Use a dedicated PostgreSQL runtime role with only the privileges Atomic requires, rotate passwords on offboarding, and prefer cloud identities (`--auth`) where supported (see [PostgreSQL setup](/storage/postgres)).
 - In the `team` profile, personal sessions stay off the shared database only because `sessions.storage` selects local SQLite. Share individual sessions intentionally with `/share` or `atomic storage export` and `atomic storage import`.
 
-<Note>
-**Upgrading from libSQL or Turso?** Atomic removed libSQL support together with `atomic team join`, `atomic team leave`, and `ATOMIC_PROFILE=ci`. Follow [Moving off libSQL](/storage#moving-off-libsql) to export existing sessions and move to PostgreSQL or local SQLite.
-</Note>
+### Migrate from libSQL or Turso
+
+Atomic removed libSQL support together with `atomic team join`, `atomic team leave`, and `ATOMIC_PROFILE=ci`. Follow [Moving off libSQL](/storage#moving-off-libsql) to export existing sessions and move to PostgreSQL or local SQLite.
 
 ## Troubleshoot team and CI setup
 
@@ -266,7 +270,7 @@ The following table lists common team and CI setup issues and how to resolve the
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `atomic team status` exits with code `1` | The `storage` selection is invalid, the PostgreSQL adapter isn't installed, or the database isn't reachable. | Run `atomic install npm:@bastani/atomic-storage-postgres` and verify the URL, password, and network access. |
+| `atomic team status` exits with code `1` | The `storage` selection is invalid, the PostgreSQL storage adapter isn't installed, or the database isn't reachable. | Run `atomic install npm:@bastani/atomic-storage-postgres` and verify the URL, password, and network access. |
 | Teammates in the same repo can't see each other in `intercom list` | Their Git `origin` URLs differ in casing, their broker predates the config change, or `--prefix` values don't match. | Match remote URL casing (or set `ATOMIC_INTERCOM_GROUP`), align `--prefix`, and run `atomic intercom restart`. |
 | `atomic team join` or `atomic team leave` fails | Those commands were removed with libSQL support. | Use `atomic storage join` to connect to PostgreSQL, or remove `storage` from `settings.json` to leave. |
 | Spawned `atomic` subprocesses can't connect using `inMemorySecret` | In-memory secrets serialize as `[redacted]` across child processes. | Pass `{ "env": "ATOMIC_DB_PASSWORD" }` inside `ATOMIC_STORAGE` for subprocesses. |
@@ -276,7 +280,7 @@ The following table lists common team and CI setup issues and how to resolve the
 
 <Columns cols={2}>
   <Card title="PostgreSQL setup" href="/storage/postgres">
-    Database schema, owner versus runtime roles, TLS, connection poolers, cloud IAM, and concurrency tuning.
+    Database schema, owner versus runtime roles, Transport Layer Security (TLS), connection poolers, cloud IAM, and concurrency tuning.
   </Card>
   <Card title="Session storage overview" href="/storage">
     All session storage options, selection precedence, session export/import, and session storage error reference.

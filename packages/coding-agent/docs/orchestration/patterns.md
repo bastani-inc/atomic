@@ -14,6 +14,13 @@ For example, ask Atomic to draft a skill without running it yet:
 
 Give each subagent one deliverable, its inputs, its edit boundaries, and a verification check. When multiple writers might touch the same files, isolate each writer in a separate Git working copy (*worktree*). Run final checks in your main session. If a result goes missing after a restart, check `/tasks` in the original chat before launching the job again.
 
+## Before you begin
+
+Confirm the following before applying these patterns:
+
+- Your Atomic session has `codemode` and `subagent` active (run `/tools` to check).
+- For patterns that use named worktrees ([Tournament](#tournament) and [Stacked slices](#stacked-slices)), you are working inside a Git repository.
+
 ## Choose a pattern
 
 The following table compares the seven patterns by use case, isolation strategy, and key verification step:
@@ -26,7 +33,7 @@ The following table compares the seven patterns by use case, isolation strategy,
 | [Generate-and-filter](#generate-and-filter) | Multiple candidate edge cases or options need objective filtering | `context: "fresh"`, read-only | Run every parsed candidate through one deterministic check in codemode. |
 | [Tournament](#tournament) | Two or more implementation strategies compete on shared fixtures | `context: "fresh"` and separate named worktrees | Compare scores on identical fixtures; never pick a candidate failing checks. |
 | [Loop-until-done](#loop-until-done) | A failing test suite needs bounded diagnose-and-repair rounds | Main-session test runs and `debugger` rounds | Cap rounds explicitly and re-run the real suite after each fix. |
-| [Stacked slices](#stacked-slices) | Dependent implementation stages build strictly on prior commits | Named worktree branching from prior commit SHA | Verify each slice against its base and run integration checks at the tip. |
+| [Stacked slices](#stacked-slices) | Dependent implementation stages build strictly on prior commits | Named worktree branching from prior commit hash (SHA) | Verify each slice against its base and run integration checks at the tip. |
 
 Each snippet on this page is a short [codemode](/codemode) call from the main chat, not a long-lived script. After a restart, reconcile `status` with [saved task IDs](/orchestration#what-survives-interruption) from [the codemode store](/codemode#store-values) before launching more subagents.
 

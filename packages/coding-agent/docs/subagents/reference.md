@@ -88,11 +88,11 @@ Refused tool calls, ordinary tool or task errors, validation errors, and cancell
 **Data handling:** Fallback sends the same prompt and context to another provider. Choose fallback models that meet your cost and privacy requirements.
 </Warning>
 
-## Reasoning levels {#reasoning-levels}
+## Model effort levels {#reasoning-levels}
 
 Attach `:effort` directly to `model` and each `fallbackModels` entry. Valid levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max` (`xhigh` and `max` require model support). Suffix matching is case-insensitive (`:HIGH` matches `high`).
 
-The following frontmatter configures distinct reasoning levels for a primary model and two fallbacks:
+The following frontmatter configures distinct effort levels for a primary model and two fallbacks:
 
 ```markdown
 ---
@@ -150,7 +150,9 @@ The following table lists every supported `config.json` key:
 
 ### Deprecated `config.json` fields
 
-- **`defaultSessionDir`:** Deprecated and ignored with a one-time warning. Subagent sessions always stay in the launching session's [session storage](/storage).
+The following `config.json` field is deprecated:
+
+- **`defaultSessionDir`:** Deprecated: remove this key because subagent sessions always stay in the launching session's [session storage](/storage). Ignored with a one-time warning.
 
 ### Worktree setup hook contract {#worktree-setup-hook-contract}
 
@@ -162,13 +164,13 @@ When `worktreeSetupHook` is configured, Atomic runs the hook once for each tempo
 ```json
 {
   "version": 1,
-  "repoRoot": "/abs/path/to/repo",
-  "worktreePath": "/abs/path/to/worktree",
-  "agentCwd": "/abs/path/to/worktree/or/subdir",
+  "repoRoot": "/home/alex/projects/api",
+  "worktreePath": "/home/alex/projects/api/.atomic/worktrees/run-a1b2c3d4",
+  "agentCwd": "/home/alex/projects/api/.atomic/worktrees/run-a1b2c3d4/packages/cli",
   "branch": "atomic-subagent-...",
   "index": 0,
   "runId": "a1b2c3d4",
-  "baseCommit": "COMMIT_SHA",
+  "baseCommit": "9f8e7d6c5b4a3210fedcba9876543210abcdef12",
   "agent": "worker"
 }
 ```
@@ -189,31 +191,33 @@ The following table lists every `subagent` tool parameter and its scope:
 | `tasks` | Parallel launch | Array of `{ agent, task, count?, cwd?, worktree?, output?, outputMode?, reads?, progress?, model?, skill?, group?, heartbeatMs? }`. |
 | `config` | `create` or `update` | Agent configuration object or valid JSON string (`name`, `package`, `description`, `scope`, `systemPrompt`, `systemPromptMode`, `inheritProjectContext`, `inheritSkills`, `defaultContext`, `model`, `fallbackModels`, `tools`, `extensions`, `skills`, `thinking`, `output`, `reads` → `defaultReads`, `progress` → `defaultProgress`). `tools`, `skills`, `reads`, and `extensions` accept comma-separated strings (or `false`/`""`), not arrays; `extensions: ""` disables all extensions while `extensions: false` clears to inherit. |
 | `id` | Control or inspect | Target for `status`, `wait` (task ID), or `pause`, `resume`, and `quit` (child ID `<runId>:<index>`, task ID, Intercom name, or single-child run ID). |
-| `all` | `pause` or `quit` | Acts on every running subagent launched by this session (`quit` also covers paused subagents). Not valid with `resume` or `id`. |
-| `message` | `resume` | Optional prompt delivered once when resuming a subagent. |
-| `budgetMs` | `wait` | Wait duration in milliseconds (`0` polls immediately; omitted uses session default `30000` ms). Accepts a finite non-negative number or a plain decimal string such as `"2000"`. |
-| `context` | Launch | `"fresh"` or `"fork"`. If omitted and any requested agent has `defaultContext: "fork"`, the entire launch runs forked. |
-| `worktree` | Launch | `true` (parallel mode only: isolated temporary Git worktrees) or `{ branch, base?, path? }` (single or parallel: permanent named worktree). |
-| `concurrency` | Parallel launch | Overrides `parallel.concurrency` for this batch. |
-| `group` | Launch or task | Named Intercom group string, or `true` / `"true"` / `"auto"` for one shared auto-generated UUID group. |
-| `heartbeatMs` | Launch or task | Heartbeat interval in milliseconds (`0` disables; minimum `60000`). Per-task value wins over top-level. |
-| `model` | Single launch or task | Concrete model override (`provider/id[:effort]`) or `"auto"`. |
-| `skill` | Single launch or task | Skill override: comma-separated string, string array, `true` (agent default), or `false` (disable). |
-| `output` and `outputMode` | Single launch or task | `output`: path string, `true`/`"true"` (use agent frontmatter default), or `false`/`"false"` (disable). Atomic injects a write instruction, reads the file if modified by the subagent, or writes the final assistant text there automatically. `outputMode`: `"inline"` (default) or `"file-only"` (requires an `output` path; falls back to inline on failure or save error). |
-| `reads` | Single launch or task | Prepends `[Read from: <abs-path>, ...]` (resolved relative to child `cwd`) rather than inlining file contents. Single-agent mode accepts an array of paths or `false` (rejects `true`; ignores `defaultReads`). Parallel `tasks[]` accepts an array, `true` (use `defaultReads`), or `false` (disable `defaultReads`). |
-| `progress` | Launch or task | Toggles isolated run-scoped `progress.md` in an isolated artifacts directory (omitted inherits `defaultProgress`, suppressed for prompts with read-only phrasing). |
-| `includeProgress` | Launch | Default `false`. Populates `details.progress` only on direct blocking runs without a background task host; has no effect on standard background launches. |
-| `cwd` | Launch or task | Working directory override (validated as an existing directory before launch). Must match across all tasks when `worktree: true`. |
-| `agentScope` | Launch or management | Discovery scope: `"user"`, `"project"`, or `"both"` (default `"both"`). |
-| `artifacts` | Launch | Default `true`. Writes `*_input.md`, `*_output.md`, and `*_meta.json` (`includeJsonl` defaults `false`) under `<session-dir>/subagent-artifacts/` (or a private temporary directory for sessionless runs), auto-cleaned every 24 hours after 7 days. Passing `artifacts: false` also deletes transient `progress.md` on exit. |
-| `maxOutput` | Launch | Output truncation limits `{ bytes?, lines? }`. Defaults to `{ bytes: 204800, lines: 5000 }` (200 KiB / 5,000 lines), prepending `[TRUNCATED: showing first ... - full output at ...]`. |
-| `control` | Launch | Per-run overrides for any `config.json` `control.*` field (including `progressScores`). |
+| `all` | `pause` or `quit` | If true, acts on every running subagent launched by this session (`quit` also covers paused subagents). If false or omitted, targets only `id`. Not valid with `resume` or `id`. |
+| `message` | `resume` | Optional. A prompt delivered once when resuming a subagent. |
+| `budgetMs` | `wait` | Optional. The wait duration in milliseconds (`0` polls immediately; omitted uses session default `30000` ms). Accepts a finite non-negative number or a plain decimal string such as `"2000"`. |
+| `context` | Launch | Optional. `"fresh"` or `"fork"`. If omitted and any requested agent has `defaultContext: "fork"`, the entire launch runs forked. |
+| `worktree` | Launch | Optional. `true` (parallel mode only: isolated temporary Git worktrees) or `{ branch, base?, path? }` (single or parallel: permanent named worktree). |
+| `concurrency` | Parallel launch | Optional. The maximum concurrent tasks for this batch, overriding `parallel.concurrency`. |
+| `group` | Launch or task | Optional. A named Intercom group string, or `true`, `"true"`, or `"auto"` for one shared auto-generated universally unique identifier (UUID) group. |
+| `heartbeatMs` | Launch or task | Optional. The heartbeat interval in milliseconds (`0` disables; minimum `60000`). Per-task value wins over top-level. |
+| `model` | Single launch or task | Optional. A concrete model override (`provider/id[:effort]`) or `"auto"`. |
+| `skill` | Single launch or task | Optional. A skill override: comma-separated string, string array, `true` (agent default), or `false` (disable). |
+| `output` and `outputMode` | Single launch or task | Optional. `output`: path string, `true`/`"true"` (use agent frontmatter default), or `false`/`"false"` (disable). Atomic injects a write instruction, reads the file if modified by the subagent, or writes the final assistant text there automatically. `outputMode`: `"inline"` (default) or `"file-only"` (requires an `output` path; falls back to inline on failure or save error). |
+| `reads` | Single launch or task | Optional. Prepends `[Read from: <abs-path>, ...]` (resolved relative to child `cwd`) rather than inlining file contents. Single-agent mode accepts an array of paths or `false` (rejects `true`; ignores `defaultReads`). Parallel `tasks[]` accepts an array, `true` (use `defaultReads`), or `false` (disable `defaultReads`). |
+| `progress` | Launch or task | Optional. If true, enables isolated run-scoped `progress.md` in an isolated artifacts directory. If false, disables it. If omitted, inherits `defaultProgress` (suppressed for prompts with read-only phrasing). |
+| `includeProgress` | Launch | Optional. If true, populates `details.progress` on direct blocking runs without a background task host; has no effect on standard background launches. If false, omits `details.progress`. Default: `false`. |
+| `cwd` | Launch or task | Optional. The working directory override (validated as an existing directory before launch). Must match across all tasks when `worktree: true`. |
+| `agentScope` | Launch or management | Optional. The discovery scope: `"user"`, `"project"`, or `"both"`. Default: `"both"`. |
+| `artifacts` | Launch | Optional. If true, writes `*_input.md`, `*_output.md`, and `*_meta.json` (`includeJsonl` defaults `false`) under `<session-dir>/subagent-artifacts/` (or a private temporary directory for sessionless runs), auto-cleaned every 24 hours after 7 days. If false, skips artifacts and deletes transient `progress.md` on exit. Default: `true`. |
+| `maxOutput` | Launch | Optional. The output truncation limits `{ bytes?, lines? }`. Defaults to `{ bytes: 204800, lines: 5000 }` (200 KiB / 5,000 lines), prepending `[TRUNCATED: showing first ... - full output at ...]`. |
+| `control` | Launch | Optional. Per-run overrides for any `config.json` `control.*` field (including `progressScores`). |
 
 ### Deprecated and legacy tool parameters
 
-- **`runId`:** Legacy alias of `id` for `status` and `pause`, `resume`, and `quit`. Accepted in direct tool calls; rejected in codemode scripts (`"Use id instead of runId in subagent scripts."`).
-- **`sessionDir`:** Deprecated and ignored with a one-time warning (subagent sessions always stay in the launching session's session storage).
-- **`share`:** Deprecated no-op (nothing is uploaded or shared).
+The following tool parameters are deprecated:
+
+- **`runId`:** Deprecated: use `id` instead. Legacy alias of `id` for `status`, `pause`, `resume`, and `quit`; accepted in direct tool calls and rejected in codemode scripts (`"Use id instead of runId in subagent scripts."`).
+- **`sessionDir`:** Deprecated: remove this parameter because subagent sessions always stay in the launching session's session storage. Ignored with a one-time warning.
+- **`share`:** Deprecated: remove this parameter; it is a no-op and nothing is uploaded or shared.
 
 ## SDK integration and errors {#sdk-integration-and-errors}
 

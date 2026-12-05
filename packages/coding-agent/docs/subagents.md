@@ -25,7 +25,7 @@ To delegate work in chat, describe the goal, boundaries, and verification check 
 For example, try any of these prompts:
 
 ```text
-Map the authentication flow with focused subagents before we change it.
+Map the authentication flow with focused subagents before I change it.
 ```
 
 ```text
@@ -58,7 +58,7 @@ The following table lists each bundled agent, its default context, whether it ed
 
 ### Browse agents with `/agents`
 
-To inspect active agents in an interactive session, run `/agents` (or `/agents QUERY`). Atomic groups definitions in precedence order: **Project**, **User**, **Built-in**, and **Package**.
+To inspect active agents in an interactive session, run `/agents` (or `/agents QUERY`). Atomic groups definitions in precedence order: **Project**, **User**, **Built-in**, and **Package**. Use these keys in the browser:
 
 - Type to filter by name, description, or source.
 - Select an agent and press `Enter` to inspect its model, fallbacks, default context, tools, file path, and system prompt.
@@ -164,7 +164,7 @@ Named worktrees differ from temporary worktrees in five ways:
 
 - **No clean-tree requirement or automatic setup.** Named worktrees work with dirty local checkouts. They don't symlink `node_modules`, copy settings or `.worktreeinclude` files, set `core.hooksPath`, run `worktreeSetupHook`, or save diff patches.
 - **Permanent ownership.** Atomic never deletes a named worktree or its branch. Resuming reuses the worktree, or checks the branch back out there if it was removed.
-- **Branch and path rules.** `path` defaults to `.atomic/worktrees/<branch>` (`/` replaced with `+`). Relative paths resolve against the caller's `cwd`, and an existing empty directory at `path` is allowed. New branches use `--no-track` and start from `base`, then `@{upstream}`, then `HEAD`. Unused existing branches check out as-is, and a branch already checked out at `path` is reused. Launch fails fast if the branch is checked out elsewhere or `path` contains something else.
+- **Branch and path rules.** `path` defaults to `.atomic/worktrees/<branch>` (`/` replaced with `+`). Relative paths resolve against the caller's `cwd`, and an existing empty directory at `path` is allowed. New branches use `--no-track` and start from `base`, then `@{upstream}`, then `HEAD`. Atomic uses unused existing branches as-is and reuses a branch already checked out at `path`. Launch fails fast if the branch is checked out elsewhere or `path` contains something else.
 - **Subdirectory `cwd`.** If your session runs inside a repository subdirectory, the subagent starts in that same subdirectory inside the worktree (falling back to the worktree root if absent on the branch).
 - **Concurrency and hooks.** Different branches and paths run concurrently. Duplicate `(branch, path)` launches wait and reuse; the same branch at a different path fails after the first finishes. A checkout hook can't synchronously create another named worktree for the same branch or path (`WorktreeReentryError`). Prefer `worktree: { ... }` over running `git worktree add` alongside subagents in the same turn.
 
@@ -186,7 +186,9 @@ subagent({ action: "wait", id: "TASK_ID", budgetMs: 120000 });
 subagent({ action: "status", id: "TASK_ID" });
 ```
 
-Replace `TASK_ID` with the `taskId` returned by the launch (for example `task-1-0-2`).
+Replace the following:
+
+- `TASK_ID`: The `taskId` returned by the launch (for example `task-1-0-2`).
 
 Keep these launch and wait behaviors in mind:
 
@@ -203,7 +205,7 @@ Keep these launch and wait behaviors in mind:
 
 ### Inspect and switch to tasks
 
-Run `/tasks` (or `/tasks TASK_ID`) or press `↓` on an empty prompt to focus the agent panel below the prompt. From either view you can monitor running, waiting, and finished subagents and their nested shells:
+Run `/tasks` (or `/tasks TASK_ID`) or press `↓` on an empty prompt to focus the agent panel under the prompt. From either view you can monitor running, waiting, and finished subagents and their nested shells:
 
 - **Switch to a subagent.** Select a subagent row and press `Enter` (or click it) to view its live transcript and message it on the shared chat screen. Press `←` on an empty prompt or select `main` in the panel to return without interrupting the subagent.
 - **Pause or stop.** While viewing a working subagent, press `Esc` (or `Ctrl+C` on an empty prompt) to pause its active turn without affecting main chat. In `/tasks` or the agent panel, press `x` twice within three seconds to stop a running task resumably, or `x` once to dismiss a finished row.
@@ -230,7 +232,9 @@ subagent({
 });
 ```
 
-Replace `CHILD_ID` with the subagent's child ID, task ID, or Intercom name.
+Replace the following:
+
+- `CHILD_ID`: The subagent's child ID, task ID, or Intercom name.
 
 Run control follows these rules:
 
@@ -253,7 +257,7 @@ Messages to a paused or quit subagent wait in a durable queue without resuming i
 
 ### Released subagents {#released-subagents}
 
-A background subagent that waits more than one minute on a long-running detachable external tool call (such as a CI run or deploy tool marked detachable), a budgetless shell `wait`, an `intercom` `ask`, or a blocking `contact_supervisor` (`need_decision` or `interview_request`) is **released**. The waited operation keeps running while the subagent frees its session resources and wakes automatically when the result arrives.
+A background subagent that waits more than one minute on a long-running detachable external tool call (such as a continuous integration (CI) run or deploy tool marked detachable), a budgetless shell `wait`, an `intercom` `ask`, or a blocking `contact_supervisor` (`need_decision` or `interview_request`) is **released**. The waited operation keeps running while the subagent frees its session resources and wakes automatically when the result arrives. Released subagents behave as follows:
 
 - **What you see.** Main chat displays a dim notice (`◌ <name> is waiting on <tool> (<call id>)`) without starting a model turn. `/tasks`, the agent panel, and the launch card list it under **Waiting** with `◌`. `subagent({ action: "status" })` reports `released · waiting on <tool> (<call id>)`.
 - **Inspecting, waking, or holding.** Opening a released subagent shows its saved transcript without waking it. Press `Alt+W` (or click `· alt+w opens it`) to inspect its newest waited shell in `/tasks`. Sending a message in its view, sending an Intercom `send` or `ask`, or calling `resume` wakes it immediately. Pressing `x` twice or calling `pause` or `quit` disables auto-wake and holds arriving results until you `resume`.
@@ -267,11 +271,11 @@ If Atomic exits, crashes, or switches sessions (`/new`, `/resume`, `/fork`), run
 
 Finished, paused, quit, and permanently cancelled subagents don't auto-relaunch, and session forks (`/fork`, `--fork`) never relaunch the original session's subagents. If a subagent can't be restored, Atomic posts one recovery notice with its IDs, worktree or branch, `git` inspection commands, and relaunch call, then marks it gone.
 
-Every subagent stores its session in the launching session's own [session storage](/storage) (local SQLite by default, shared PostgreSQL, JSONL directory, or in-memory), regardless of `cwd`, worktrees, forks, or codemode launches. Subagents resume, wake, and export wherever the launching session opens, including [another machine sharing the same database](/guides/resume-on-any-machine):
+Every subagent stores its session in the launching session's own [session storage](/storage) (local SQLite by default, shared PostgreSQL, JSON Lines (JSONL) directory, or in-memory), regardless of `cwd`, worktrees, forks, or codemode launches. Subagents resume, wake, and export wherever the launching session opens, including [another machine sharing the same database](/guides/resume-on-any-machine):
 
 - **Visibility and `history://`.** Subagent sessions are marked internal, so `/resume`, `atomic -r`, `-c`, and `history://sessions` omit them. You can still read a subagent session directly with `history://sessions/SESSION_ID` (add `?project=DIR` if it ran in another directory or worktree). In SQLite and PostgreSQL session storage, forked subagents share their parent's conversation history instead of copying it (see [Shared-history forks](/storage#shared-history-forks)).
 - **Unsaved sessions.** Sessions started with `--no-session` or in-memory session storage keep subagent sessions in memory and move finished transcripts to a temporary file cleaned on exit.
-- **Worktree snapshots.** In blob-capable stores, subagents record [worktree snapshots](/worktree-snapshots) of checkouts they modify so reopening restores the newest state cleanly.
+- **Worktree snapshots.** When [worktree snapshots](/worktree-snapshots) are enabled, subagents record snapshots of checkouts they modify so reopening restores the newest state cleanly.
 
 ## Coordination and swarms
 
@@ -279,7 +283,7 @@ Subagents coordinate directly with each other over Intercom and escalate scope d
 
 ### Supervisor coordination
 
-By default (`intercomBridge.mode: "always"` in `config.json`), Atomic injects both `intercom` and `contact_supervisor` into every subagent whose launching session has Intercom active. Tool frontmatter controls Intercom availability alone only when `intercomBridge.mode` is `"off"` (or `"fork-only"` for fresh subagents). A subagent without `read` or `search` also receives a read-only `session_history` tool after compaction to recover its own history (see [Agents without read or search](/compaction/memory-compaction#agents-without-read-or-search)).
+By default (`intercomBridge.mode: "always"` in `config.json`), Atomic injects both `intercom` and `contact_supervisor` into every subagent whose launching session has Intercom active. Tool frontmatter controls Intercom availability alone only when `intercomBridge.mode` is `"off"` (or `"fork-only"` for fresh subagents). A subagent without `read` or `search` also receives a read-only `session_history` tool after compaction to recover its own history (see [Agents without read or search](/compaction/memory-compaction#agents-without-read-or-search)). Supervisor coordination follows these rules:
 
 - **Decision waits versus `intercom` `ask`.** `contact_supervisor({ reason: "need_decision", message })` and `interview_request` wait inside the requesting subagent and continue that same subagent when you answer with `intercom({ action: "reply", message: "..." })` (use `pending` and `replyTo` when multiple asks are open). Never relaunch a subagent just to answer it. By contrast, `intercom` `ask` returns at delivery and delivers late replies as messages.
 - **Non-blocking updates.** `intercom` `send` and `contact_supervisor({ reason: "progress_update", message })` return immediately without interrupting siblings or worktrees.
@@ -310,8 +314,10 @@ subagent({
 
 ### Scale a swarm {#scaling-a-swarm}
 
+Tune parallel limits and group boundaries when running large subagent batches:
+
 - **Parallel limits.** `parallel.maxTasks`, `parallel.concurrency`, and `parallel.runningCapacity` each default to `1000` with no hard upper cap. Adjust all three in `config.json` to raise limits, or lower `parallel.concurrency` to throttle. Provider rate limits and host memory are the practical bounds.
-- **Teams.** Intercom groups have no member cap. Give each team a named `group` (or `group: true` for a unique shared UUID group); members can still reach the supervisor through `contact_supervisor`.
+- **Teams.** Intercom groups have no member cap. Give each team a named `group` (or `group: true` for a unique shared universally unique identifier (UUID) group); members can still reach the supervisor through `contact_supervisor`.
 
 ### Launch subagents from codemode scripts {#from-codemode-scripts}
 

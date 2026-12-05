@@ -19,13 +19,22 @@ The following table matches each coordination task to the right tool or shortcut
 
 ## How sessions join
 
-The `/intercom` command, `Alt+M` shortcut, and `intercom` tool are available as soon as Atomic starts. Interactive sessions join Intercom in the background three seconds after startup so other sessions in their group can list and message them without slowing startup.
+The `/intercom` command, `Alt+M` shortcut, and `intercom` tool are available when Atomic starts. Interactive sessions join Intercom in the background three seconds after startup so other sessions in their group can list and message them without slowing startup.
 
-Print (`-p`), JSON, RPC, and SDK sessions connect on first Intercom use or when launching a subagent with Intercom. Interactive sessions do the same when startup join is disabled (`joinAtStartup: false` in [Intercom configuration](/intercom/reference#configuration), or `ATOMIC_INTERCOM_JOIN_AT_STARTUP=0` / `false`). Subagents launched with Intercom connect immediately before their first turn and inherit the launching session's group unless the launch sets `group`.
+Print (`-p`), JSON, remote procedure call (RPC), and SDK sessions connect on first Intercom use or when launching a subagent with Intercom. Interactive sessions do the same when startup join is disabled (`joinAtStartup: false` in [Intercom configuration](/intercom/reference#configuration), or `ATOMIC_INTERCOM_JOIN_AT_STARTUP=0` / `false`). Subagents launched with Intercom connect immediately before their first turn and inherit the launching session's group unless the launch sets `group`.
 
 Atomic enables `intercom` by default unless excluded by tool allowlists, exclusions, or `noTools: "all"`. For programmatic setup, `builtins: { intercom: false }`, and group reach policies, see [SDK tools](/sdk/reference#tools) and [Reach policies](/intercom/reference#reach-policies).
 
 ## Quick start
+
+You can message another session interactively from the keyboard or let your agent call the `intercom` tool directly.
+
+### Before you begin
+
+Confirm the following before sending your first message:
+
+- At least two Atomic sessions are open on the same machine (or across machines with [multi-node routing](/intercom/operations#running-intercom-across-machines) enabled).
+- Neither session excludes the `intercom` tool (check `/tools` if Intercom is unavailable).
 
 ### Send a message from the keyboard
 
@@ -323,7 +332,7 @@ The following table lists common messaging issues and how to resolve them:
     Complete `intercom` tool specification, targeting rules, groups, wake queues, `config.json`, and SDK errors.
   </Card>
   <Card title="Set up teams and CI" href="/guides/team-setup">
-    Share Intercom across a team with PostgreSQL while keeping personal sessions local, plus CI runner setup.
+    Share Intercom across a team with PostgreSQL while keeping personal sessions local, plus continuous integration (CI) runner setup.
   </Card>
   <Card title="Run subagents" href="/subagents">
     Delegated subagent runs, peer coordination, worktrees, run control, and released subagents.
