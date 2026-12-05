@@ -25,6 +25,7 @@ import { getToolListError } from "../core/tool-list-entries.js";
 import {
 	BUILTIN_HELP_TOOL_NAMES,
 	type BuiltinHelpToolName,
+	DEFAULT_BUILTIN_SELECTION_EXTRA_TOOLS,
 	defaultToolNamesFor,
 } from "../core/tools/builtin-tool-names.js";
 
@@ -354,12 +355,12 @@ function parseArgumentList(args: string[], starts: number[]): Args {
 }
 
 const BUILTIN_TOOL_HELP_DESCRIPTIONS: Record<BuiltinHelpToolName, string> = {
-	read: "Read path selectors (files, dirs, archives, URLs)",
-	bash: "Execute shell commands",
-	powershell: "Execute PowerShell commands on Windows",
+	read: "Read path selectors (files, dirs, archives, URLs) (default)",
+	bash: "Execute shell commands (default)",
+	powershell: "Execute PowerShell commands on Windows (default where PowerShell is installed)",
 	kill: "Stop a background shell or history task by its task ID (default)",
-	edit: "Edit files with find/replace",
-	write: "Create or overwrite writable path selectors",
+	edit: "Edit files with find/replace (default)",
+	write: "Create or overwrite writable path selectors (default)",
 	find: "Find filesystem paths by glob pattern (default)",
 	search: "Search file contents with regex (default)",
 	ask_user_question: "Ask structured questions in the TUI (default)",
@@ -386,7 +387,7 @@ export function printHelp(extensionFlags?: ExtensionFlag[]): void {
 					})
 					.join("\n")}\n`
 			: "";
-	console.log(`${chalk.bold(APP_NAME)} - AI coding assistant with ${defaultToolNamesFor(false).join(", ")} tools
+	console.log(`${chalk.bold(APP_NAME)} - AI coding assistant with ${[...defaultToolNamesFor(false), ...DEFAULT_BUILTIN_SELECTION_EXTRA_TOOLS].join(", ")} tools
 
 ${chalk.bold("Usage:")}
   ${APP_NAME} [options] [--] [@files...] [messages...]
