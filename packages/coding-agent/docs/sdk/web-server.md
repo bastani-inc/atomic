@@ -135,7 +135,8 @@ export async function closeConversation(id: string): Promise<void> {
   if (!pending) return;
   const conversation = await pending.catch(() => undefined);
   if (!conversation) return;
-  // Abort active work with pauseQueuedMessages so dispose() returns quickly.
+  // Abort active work with pauseQueuedMessages so dispose() doesn't wait
+  // for a running turn.
   await conversation.session.abort({ pauseQueuedMessages: true });
   await conversation.session.dispose();
 }
@@ -205,7 +206,9 @@ export async function POST(request: Request): Promise<Response> {
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       const send = (line: ChatLine) => {
-        if (open) controller.enqueue(encoder.encode(`${JSON.stringify(line)}\n`));
+        if (open) {
+          controller.enqueue(encoder.encode(`${JSON.stringify(line)}\n`));
+        }
       };
       const stop = () => void session.abort();
       request.signal.addEventListener("abort", stop, { once: true });
@@ -227,8 +230,12 @@ export async function POST(request: Request): Promise<Response> {
         .then(() => send({ type: "done" }))
         .catch((error: unknown) => {
           console.error("Prompt failed:", error);
-          // Sanitize errors in production to avoid exposing internal paths.
-          send({ type: "error", message: "The request could not be completed." });
+          // Sanitize errors in production to avoid exposing internal paths
+          // or stack details.
+          send({
+            type: "error",
+            message: "The request could not be completed.",
+          });
         })
         .finally(() => {
           unsubscribe();
@@ -316,7 +323,7 @@ After starting your Next.js server (`npm run dev`), confirm that the route strea
 curl -N -X POST http://localhost:3000/api/chat \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer AUTH_TOKEN" \
-  -d '{"conversationId":"smoke-1","message":"List the files in this workspace."}'
+  -d '{"conversationId":"smoke-1","message":"List files in this workspace."}'
 ```
 
 Replace the following:

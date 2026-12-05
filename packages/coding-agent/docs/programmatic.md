@@ -56,17 +56,20 @@ For flags, attachments, and exit codes, see [Non-interactive mode](/guides/non-i
 
 ### JSON event stream
 
-To run a prompt and print each completed message as a compact JSON object, run:
+To run a prompt and print the assistant's final text from the JSON event stream, run:
 
 ```bash
 atomic --mode json "List the TypeScript files in src/" 2>/dev/null \
-  | jq -c 'select(.type == "message_end")'
+  | jq -r '
+    select(.type == "message_end" and .message.role == "assistant")
+    | .message.content[] | select(.type == "text") | .text
+  '
 ```
 
-Atomic prints one JSON object per line on stdout, including completed messages:
+Atomic prints one JSON object per line on stdout—including loading events, a `session` header, streaming deltas, and a final `agent_settled` event—and `jq` extracts the assistant's text:
 
-```json
-{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"src/index.ts"}]}}
+```text
+src/index.ts
 ```
 
 For event shapes and filtering recipes, see [Parse JSON event streams](/json).

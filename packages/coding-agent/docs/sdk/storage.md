@@ -100,7 +100,7 @@ Confirm that running Option 1 creates `./sessions.sqlite` and exits cleanly afte
 
 ### JSONL directory
 
-Selection objects (`{ kind: "jsonl", dir }`) open `JsonlSessionStore.open(dir, { exactDirectory: true })`, writing flat `TIMESTAMP_HASH.jsonl` files directly inside `dir` (matching `--session-dir`). Calling `JsonlSessionStore.open(dir)` directly defaults `exactDirectory` to `false`, which creates per-working-directory subdirectories (`--ENCODED_CWD--/*.jsonl`). Pass `{ exactDirectory: true }` when you want both paths to read the same layout:
+Selection objects (`{ kind: "jsonl", dir }`) open `JsonlSessionStore.open(dir, { exactDirectory: true })`, writing flat `<timestamp>_<key>.jsonl` files directly inside `dir` (matching `--session-dir`). Calling `JsonlSessionStore.open(dir)` directly defaults `exactDirectory` to `false`, which creates per-working-directory subdirectories (`--<encoded-cwd>--/*.jsonl`). Pass `{ exactDirectory: true }` when you want both paths to read the same layout:
 
 ```typescript
 import { createAgentSession, JsonlSessionStore } from "@bastani/atomic";
@@ -142,7 +142,7 @@ Atomic offers three in-memory configurations with different release and rehydrat
 
 - **`SessionManager.inMemory()`:** Creates an ephemeral private session with no external store handle. It can't be released and rehydrated (`not-reopenable`), and combining it with `releaseWhenIdle` rejects immediately in `createAgentSession()`.
 - **Caller-owned `new MemorySessionStore()`:** Keeps session history in process RAM across `session.release()` and `runtime.rehydrate()` without writing to disk. You own the store and close it with `await store.close()`.
-- **Disk-spilling memory store through `resolveSessionStore(cwd, { agentDir, sessionStore: { kind: "memory" } })`:** Writes released session history to private owner-only files (`0700`/`0600`) under `AGENT_DIR/released-history/` to free RAM while idle, cleaning up files on close and process exit (throws `SessionSpillError` if a spill file is missing or corrupt).
+- **Disk-spilling memory store through `resolveSessionStore(cwd, { agentDir, sessionStore: { kind: "memory" } })`:** Writes released session history to private owner-only files (`0700`/`0600`) under `<agentDir>/released-history/` to free RAM while idle, cleaning up files on close and process exit (throws `SessionSpillError` if a spill file is missing or corrupt).
 
 Passing `{ kind: "memory" }` or `storage: { memory: true }` directly to `createAgentSession()` creates a session-owned memory store that closes and discards data on `dispose()`, so it can't be rehydrated after release.
 
@@ -169,7 +169,7 @@ import {
   }
 }
 
-// 2. Caller-owned MemorySessionStore (stays in RAM across release() and rehydrate())
+// 2. Caller-owned MemorySessionStore (stays in RAM across release/rehydrate)
 {
   const store = new MemorySessionStore();
   try {
@@ -247,7 +247,8 @@ try {
   await database.close();
 }
 
-// Cloud IAM auth (install your cloud provider's identity SDK)
+// Cloud IAM auth (install @azure/identity, @aws-sdk/rds-signer, or
+// google-auth-library)
 const iamUrl =
   "postgresql://atomic-hosts@atomic.postgres.database.azure.com/atomic" +
   "?sslmode=verify-full";
@@ -288,7 +289,8 @@ const { session } = await createAgentSession({
     module: POSTGRES_ADAPTER_PACKAGE,
     options: { url: "postgresql://atomic_runtime@db.example.com:5432/atomic" },
     secrets: {
-      // Choose { env: "PGPASSWORD" }, { file: "postgres-password" }, or inMemorySecret(...)
+      // Choose { env: "PGPASSWORD" }, { file: "postgres-password" },
+      // or inMemorySecret(...)
       password: { env: "PGPASSWORD" },
     },
     prefix: "app_",
@@ -336,7 +338,7 @@ const created = await SessionManager.create(store, cwd);
 // Open a specific session by ID
 const opened = await SessionManager.open(store, sessionId);
 
-// Resume the most recent session for `cwd` in `store` (or create one if none exists)
+// Resume the newest session for `cwd` in `store` (or create one if none exists)
 const recent = await SessionManager.continueRecent(store, cwd);
 
 // List sessions for one working directory in `store`
@@ -468,9 +470,11 @@ const store = await provider.openSessionStore(
   { agentDir: getAgentDir(), domain: "sessions" },
 );
 try {
-  // Pass `store` to SessionManager.create(store, cwd) or createAgentSession({ sessionStore: store })
+  // Pass `store` to SessionManager.create(store, cwd) or
+  // createAgentSession({ sessionStore: store })
 } finally {
-  await store.close(); // Idempotent; closes the shared database when the last store closes
+  // Idempotent; closes the shared database when the last store closes
+  await store.close();
 }
 ```
 
@@ -478,7 +482,7 @@ try {
 
 - Matching selections on `StorageProvider` share one opened database handle and close it when the last store closes.
 - `StorageProvider` never closes caller-owned `{ kind: "database", database }` handles.
-- Opening `{ kind: "memory" }` through `StorageProvider` enables `AGENT_DIR/released-history/` spilling on `releaseSession()`.
+- Opening `{ kind: "memory" }` through `StorageProvider` enables `<agentDir>/released-history/` spilling on `releaseSession()`.
 
 ### Selection precedence
 
@@ -512,7 +516,7 @@ async function runWithStorageHandling(fn: () => Promise<void>): Promise<void> {
     await fn();
   } catch (error) {
     if (isStorageConfigError(error)) {
-      // Invalid option, flag, env var, prefix, or missing privilege; don't retry.
+      // Invalid option, flag, env var, prefix, or privilege; don't retry.
       console.error(
         `Fix ${error.source} field ${error.field}: ${error.reason}`,
         error.hint ?? "",
@@ -528,16 +532,19 @@ async function runWithStorageHandling(fn: () => Promise<void>): Promise<void> {
           `Transient ${error.code} after ${error.attempts} attempts; retrying`,
         );
       } else {
-        // outcome === "unknown"; the write might have committed, so read state back first.
+        // outcome === "unknown"; the write might have committed,
+        // so read state back first.
+        const hop = error.hop ?? "database";
         console.warn(
-          `Ambiguous ${error.code} (${error.hop ?? "database"}); inspect state before retry`,
+          `Ambiguous ${error.code} (${hop}); inspect state before retry`,
         );
       }
       throw error;
     }
 
     if (isRetryableStorageError(error)) {
-      // Walks up to 8 cause levels (catches StorageWriteLockTimeoutError and retryable SessionSpillError).
+      // Walks up to 8 cause levels (catches StorageWriteLockTimeoutError
+      // and retryable SessionSpillError).
       console.warn("Retryable storage failure:", error);
       throw error;
     }
@@ -545,15 +552,17 @@ async function runWithStorageHandling(fn: () => Promise<void>): Promise<void> {
     if (error instanceof SessionAlreadyOpenError) {
       // Another live process holds this session claim (CLI exits with code 75).
       console.error(
-        `Session ${error.sessionId} is open in pid ${error.pid} on ${error.host}`,
+        `Session ${error.sessionId} is open in pid ${error.pid}` +
+          ` on ${error.host}`,
       );
       return;
     }
 
     if (error instanceof SessionConflictError) {
-      // Another writer advanced the session sequence; reopen before writing again.
+      // Another writer advanced the session sequence; reopen before writing.
       console.warn(
-        `Session ${error.sessionId} advanced from seq ${error.expectedSeq} to ${error.actualSeq}; reopen`,
+        `Session ${error.sessionId} advanced from seq ${error.expectedSeq}` +
+          ` to ${error.actualSeq}; reopen`,
       );
       throw error;
     }
@@ -578,7 +587,9 @@ If you implement a custom `SqliteDatabase` driver or storage adapter, import `re
 
 ```typescript
 import { describe, it } from "vitest";
-import { registerSqliteDatabaseConformance } from "@bastani/atomic/storage/testing";
+import {
+  registerSqliteDatabaseConformance,
+} from "@bastani/atomic/storage/testing";
 
 registerSqliteDatabaseConformance(
   { describe, it },

@@ -55,7 +55,7 @@ Keep these `ToolBlock` rules in mind:
 - **Records:** `new ToolBlockRecords(records, { preserveConnectors?: boolean })` renders each string or `Component` record with a leading `⎿` connector. Set `preserveConnectors: true` when child lines already carry their own connector formatting.
 - **Markdown inside blocks:** `ToolBlockMarkdown(text)` sanitizes terminal control sequences, renders links as plain text plus URLs (not clickable terminal links), and renders images as `[image]`. The base `Markdown` component from `@bastani/atomic-tui` also accepts per-instance `{ hyperlinks: false, images: false }` in its sixth constructor argument.
 - **Tool renderers:** In `renderCall`, return only the call title; in `renderResult`, return unframed result content (or `ToolBlockRecords` when multiple results need separate connectors). Atomic supplies the state glyph and outer connectors.
-- **MCP headers:** Bundled Model Context Protocol (MCP) tools (`mcp__SERVER__TOOL`) render `SERVER/TOOL` in the call header before results arrive—including on resumed sessions before the server connects—without opening connections or exposing tool arguments.
+- **MCP headers:** Bundled Model Context Protocol (MCP) tools (`mcp__<server>__<tool>`) render `<server>/<tool>` in the call header before results arrive—including on resumed sessions before the server connects—without opening connections or exposing tool arguments.
 
 ### Heartbeat blocks (`HeartbeatBlock`)
 
@@ -141,7 +141,7 @@ Atomic exports these helpers for testing and customizing `Selector`:
 Atomic exports these helpers for labeling secondary editor rules:
 
 - **`buildInputLabel(style, name, maxNameWidth, prefix, suffix)`:** Formats a truncated label `{ plain, styled }` (returning `undefined` when `maxNameWidth < 1`).
-- **`applyInputLabelToEditorTopRule(style, kind, name, lines)`:** Decorates an editor's top `─` rule with `[stage: NAME]` or `[subagent: NAME]` when terminal width is at least `INPUT_LABEL_MIN_COLUMNS` (`40`).
+- **`applyInputLabelToEditorTopRule(style, kind, name, lines)`:** Decorates an editor's top `─` rule with `[stage: <name>]` or `[subagent: <name>]` when terminal width is at least `INPUT_LABEL_MIN_COLUMNS` (`40`).
 
 ## Component interface
 
@@ -290,9 +290,9 @@ Capture TUI rendering diagnostics and tune escape-key reassembly with the follow
 
 | Variable | Behavior | Scope |
 | --- | --- | --- |
-| `ATOMIC_TUI_WRITE_LOG` | Captures raw ANSI bytes written to stdout. Pass a file path, or a directory path to write one `tui-TIMESTAMP-PID.log` file per process. | Both fullscreen (`TuiAltScreen`) and main-screen (`TuiMainScreen`) |
-| `ATOMIC_TUI_DEBUG=1` | Writes render snapshots to `/tmp/tui/render-TIMESTAMP-RANDOM.log`. | Main-screen (`TuiMainScreen`) only |
-| `ATOMIC_TUI_DEBUG_REDRAW=1` | Logs full-redraw triggers to `~/.atomic/agent/pi-tui-debug.log` (or `AGENT_DIR/pi-tui-debug.log` in Atomic; `LOG_DIRECTORY/pi-tui-debug.log` in standalone `@bastani/atomic-tui`, where `logDirectory` must be set). The `pi-` filename prefix is intentional. | Main-screen (`TuiMainScreen`) only |
+| `ATOMIC_TUI_WRITE_LOG` | Captures raw ANSI bytes written to stdout. Pass a file path, or a directory path to write one `tui-<timestamp>-<pid>.log` file per process. | Both fullscreen (`TuiAltScreen`) and main-screen (`TuiMainScreen`) |
+| `ATOMIC_TUI_DEBUG=1` | Writes render snapshots to `/tmp/tui/render-<timestamp>-<random>.log`. | Main-screen (`TuiMainScreen`) only |
+| `ATOMIC_TUI_DEBUG_REDRAW=1` | Logs full-redraw triggers to `~/.atomic/agent/pi-tui-debug.log` (or `<agentDir>/pi-tui-debug.log` in Atomic; `<logDirectory>/pi-tui-debug.log` in standalone `@bastani/atomic-tui`, where `logDirectory` must be set). The `pi-` filename prefix is intentional. | Main-screen (`TuiMainScreen`) only |
 | `ATOMIC_TUI_ESC_TIMEOUT` | Milliseconds to wait after a lone `ESC` byte before treating it as `Escape` instead of an `Alt` or escape sequence. Default: `10` ms locally, `100` ms when `SSH_CONNECTION` or `SSH_TTY` is set. | Both renderers |
 
 To capture raw ANSI output from a terminal session into a log file, run:

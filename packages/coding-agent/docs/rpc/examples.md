@@ -36,8 +36,8 @@ The following table lists the options accepted by `new RpcClient(options?)`:
 | `cliPath` | `"dist/cli.js"` | Path to the Atomic CLI entry script (pass `""` when `runtimeExecutable` is `"atomic"`). |
 | `cwd` | `process.cwd()` | Working directory for the child process. |
 | `env` | `undefined` | Extra environment variables merged into the child process environment. |
-| `provider` | `undefined` | Passed as `--provider PROVIDER` (requires `model`). |
-| `model` | `undefined` | Passed as `--model MODEL`. |
+| `provider` | `undefined` | Passed as `--provider <name>` (requires `model`). |
+| `model` | `undefined` | Passed as `--model <pattern>`. |
 | `args` | `[]` | Additional CLI flags forwarded to Atomic (for example `["--no-session"]`). |
 | `runtimeExecutable` | `"bun"` | Executable used to spawn the child process. |
 | `runtimeArgs` | `[]` | Arguments passed to `runtimeExecutable` before `cliPath`. |
@@ -173,8 +173,14 @@ import { RpcClient } from "@bastani/atomic";
 const client = new RpcClient({
   runtimeExecutable: process.execPath,
   cliPath: fileURLToPath(import.meta.resolve("@bastani/atomic/rpc-entry")),
-  args: ["--session-store", "./rpc-sessions.sqlite", "--session-prefix", "job_"],
-  // Or select shared session storage through env or --storage-file:
+  args: [
+    "--session-store",
+    "./rpc-sessions.sqlite",
+    "--session-prefix",
+    "job_",
+  ],
+  // Or select shared session storage via --storage-file or env:
+  // args: ["--storage-file", "/etc/atomic/storage.json"],
   // env: {
   //   ...process.env,
   //   ATOMIC_STORAGE: JSON.stringify({ path: "./rpc-sessions.sqlite" }),

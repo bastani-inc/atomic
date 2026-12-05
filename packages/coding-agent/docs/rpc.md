@@ -35,12 +35,8 @@ Before you launch an RPC process, confirm that you have:
 To launch Atomic in headless RPC mode, run:
 
 ```bash
-atomic --mode rpc [OPTIONS]
+atomic --mode rpc [options]
 ```
-
-Replace the following:
-
-- `OPTIONS`: Optional CLI flags from the following list.
 
 Common startup options from `atomic --help` include:
 
@@ -159,7 +155,11 @@ def read_events():
 
 
 try:
-    send({"id": "p-1", "type": "prompt", "message": "Say hello in one sentence."})
+    send({
+        "id": "p-1",
+        "type": "prompt",
+        "message": "Say hello in one sentence.",
+    })
     for event in read_events():
         if event.get("type") == "response" and event.get("id") == "p-1":
             if not event.get("success"):

@@ -27,7 +27,9 @@ atomic --mode json "List the TypeScript files in src/"
 To run multiple prompts in sequence within the same session, pass them as separate positional arguments:
 
 ```bash
-atomic --mode json "List the TypeScript files in src/" "Summarize the entry points"
+atomic --mode json \
+  "List the TypeScript files in src/" \
+  "Summarize the entry points"
 ```
 
 Confirm that stdout prints one JSON object per line ending with `{"type":"agent_settled","aborted":false}` and the command exits with status `0`.
@@ -38,7 +40,7 @@ JSON mode supports the following input and isolation options:
 
 - **Piped stdin and `@file` attachments:** Like [Print mode](/guides/non-interactive), JSON mode accepts piped stdin (`git diff | atomic --mode json "Review this diff"`) and `@file` or image arguments. Atomic prepends piped stdin ahead of positional prompt text.
 - **Extension commands as prompts:** Positional prompts can invoke extension commands such as `"/mycommand"`. If a command queues turns through `atomic.sendMessage()`, JSON mode waits for those queued turns to settle before running the next prompt or exiting.
-- **Per-process session storage isolation:** Pass `--storage STORAGE_JSON`, `--storage-file FILE_PATH`, or `--session-store DB_PATH` (with optional `--session-prefix PREFIX`), or set `ATOMIC_STORAGE` or `ATOMIC_SESSIONS_STORAGE`, to isolate CI or script runs without editing saved settings. See [Selecting storage per process](/storage#selecting-storage-per-process).
+- **Per-process session storage isolation:** Pass `--storage <json>`, `--storage-file <path>`, or `--session-store <path>` (with optional `--session-prefix <prefix>`), or set `ATOMIC_STORAGE` or `ATOMIC_SESSIONS_STORAGE`, to isolate CI or script runs without editing saved settings. See [Selecting storage per process](/storage#selecting-storage-per-process).
 
 <Note>
 If a saved default `provider/model` names an unsupported provider or a session storage override fails with `StorageConfigError`, JSON mode writes the diagnostic to stderr and exits with code `1`. Stdout can contain loading events, but not a model reply. Supported providers with an unknown model or missing credentials fall back through normal model selection.
@@ -153,8 +155,8 @@ In `--mode json`, Atomic also writes a human-readable `Warning:` or `Info:` line
 When resuming a session whose worktree blueprint build runs in the background (see [Start the first turn while the build runs](/guides/resume-on-any-machine#start-the-first-turn-while-the-build-runs)), the CLI runner emits two events outside `AgentSessionEvent`:
 
 ```json
-{"type":"blueprint_build_waiting","root":"/home/user/.atomic/agent/worktree-snapshots/worktrees/payments-api-a1b2","message":"Waiting for ..."}
-{"type":"blueprint_build_finished","sessionId":"8f2a1c4e-9b3d-4e7a-a1b2-3c4d5e6f7a8b","roots":["/home/user/.atomic/agent/worktree-snapshots/worktrees/payments-api-a1b2"],"notices":[{"type":"warning","message":"Partial build: ..."}]}
+{"type":"blueprint_build_waiting","root":"/home/user/.atomic/agent/worktree-snapshots/worktrees/3f9c2a1b7d4e5f60718293a4-1","message":"Waiting for ..."}
+{"type":"blueprint_build_finished","sessionId":"8f2a1c4e-9b3d-4e7a-a1b2-3c4d5e6f7a8b","roots":["/home/user/.atomic/agent/worktree-snapshots/worktrees/3f9c2a1b7d4e5f60718293a4-1"],"notices":[{"type":"warning","message":"Partial build: ..."}]}
 ```
 
 `blueprint_build_waiting` can arrive before the session header when waiting on another process's build of the same worktree. `notices` is empty when the build completes cleanly (in `-p` text mode, those warnings go to stderr as `Warning: ...`).
@@ -175,22 +177,35 @@ type AgentSessionEvent =
   | SessionLoadEvent
   | ((
       | Exclude<AgentEvent, { type: "agent_start" | "agent_end" }>
-      | (Extract<AgentEvent, { type: "agent_start" }> & { turnStartedAt?: number })
+      | (Extract<AgentEvent, { type: "agent_start" }> & {
+          turnStartedAt?: number;
+        })
       | (Extract<AgentEvent, { type: "agent_end" }> & { retryPending?: true })
     ) & { parentToolCallId?: string })
   | { type: "agent_settled"; aborted: boolean }
   | { type: "session_released"; released: ReleasedAgentSession }
   | { type: "entry_appended"; entry: SessionEntry }
   | SessionHistoryWarning
-  | { type: "session_history_repaired"; repaired: readonly SessionParentRepair[] }
+  | {
+      type: "session_history_repaired";
+      repaired: readonly SessionParentRepair[];
+    }
   | {
       type: "session_storage_reconnect";
       state: "waiting" | "recovered";
       elapsedMs: number;
       reconnecting: boolean;
     }
-  | { type: "queue_update"; steering: readonly string[]; followUp: readonly string[] }
-  | { type: "compaction_start"; reason: "manual" | "threshold" | "overflow"; midTurn?: boolean }
+  | {
+      type: "queue_update";
+      steering: readonly string[];
+      followUp: readonly string[];
+    }
+  | {
+      type: "compaction_start";
+      reason: "manual" | "threshold" | "overflow";
+      midTurn?: boolean;
+    }
   | { type: "session_info_changed"; name: string | undefined }
   | {
       type: "model_changed";
@@ -210,9 +225,17 @@ type AgentSessionEvent =
       midTurn?: boolean;
       manualTakeoverPending?: boolean;
     }
-  | { type: "compaction_usage"; reason: "manual" | "threshold" | "overflow"; usage: Usage }
+  | {
+      type: "compaction_usage";
+      reason: "manual" | "threshold" | "overflow";
+      usage: Usage;
+    }
   | { type: "child_session_usage"; usage: Usage }
-  | { type: "agent_continue_error"; source: "post_compaction"; errorMessage: string }
+  | {
+      type: "agent_continue_error";
+      source: "post_compaction";
+      errorMessage: string;
+    }
   | {
       type: "auto_retry_start";
       attempt: number;
@@ -220,7 +243,12 @@ type AgentSessionEvent =
       delayMs: number;
       errorMessage: string;
     }
-  | { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
+  | {
+      type: "auto_retry_end";
+      success: boolean;
+      attempt: number;
+      finalError?: string;
+    }
   | {
       type: "summarization_retry_scheduled";
       attempt: number;
@@ -235,7 +263,12 @@ type AgentSessionEvent =
       reason: "manual" | "threshold" | "overflow";
     }
   | { type: "summarization_retry_finished" }
-  | { type: "bash_execution_update"; id?: string; channel: "stdout" | "stderr"; delta: string }
+  | {
+      type: "bash_execution_update";
+      id?: string;
+      channel: "stdout" | "stderr";
+      delta: string;
+    }
   | {
       type: "model_fallback_start";
       from: string;
@@ -245,8 +278,18 @@ type AgentSessionEvent =
       reason: string;
       attempt: number;
     }
-  | { type: "model_fallback_end"; success: boolean; from?: string; to?: string; finalError?: string }
-  | { type: "task_cleanup_quarantined"; taskId: TaskId; resources: readonly ResourceFailure[] }
+  | {
+      type: "model_fallback_end";
+      success: boolean;
+      from?: string;
+      to?: string;
+      finalError?: string;
+    }
+  | {
+      type: "task_cleanup_quarantined";
+      taskId: TaskId;
+      resources: readonly ResourceFailure[];
+    }
   | { type: "worktree_snapshot_unavailable"; reason: SerializedWorkspaceError };
 ```
 </Accordion>

@@ -93,9 +93,21 @@ Confirm that `result.source` is `"classifier"` and each answer carries probabili
 ```json
 {
   "source": "classifier",
+  "model": "typesafe/jev-latest",
+  "responseModel": "typesafe/jev-latest",
+  "usage": { "inputTokens": 180, "outputTokens": 24 },
   "answers": {
-    "intent": { "type": "choice", "choice": "approve", "confidence": 0.96 },
-    "complete": { "type": "bool", "value": true, "probability": 0.91 }
+    "intent": {
+      "type": "choice",
+      "choice": "approve",
+      "probabilities": { "approve": 0.96, "change": 0.04 },
+      "confidence": 0.96
+    },
+    "complete": {
+      "type": "bool",
+      "value": true,
+      "probability": 0.91
+    }
   }
 }
 ```
@@ -130,7 +142,7 @@ interface DecisionResult<Q> {
 }
 ```
 
-Each entry in `result.answers.QUESTION_ID` (where `QUESTION_ID` matches a key in `questions`) matches its question type:
+Each entry in `result.answers.<questionId>` (where `<questionId>` matches a key in `questions`) matches its question type:
 
 - **`choice`:** `{ type: "choice", choice: string, probabilities?: Record<string, number>, confidence?: number }`.
 - **`bool`:** `{ type: "bool", value: boolean, probability?: number }`. When a classifier answers, `value` is `probability >= 0.5`.
@@ -212,7 +224,8 @@ try {
     case "timeout":
       if (isDecisionTimeoutError(error)) {
         console.error(
-          `Timed out after ${error.elapsedMs}ms in ${error.phase}. ${error.hint}`,
+          `Timed out after ${error.elapsedMs}ms in ${error.phase}.` +
+            ` ${error.hint}`,
         );
       }
       break;
@@ -259,7 +272,7 @@ To update `decisionModel` on an active `AgentSession` without restarting or runn
 // Persist a registered classifier to global settings
 session.setDecisionModel("typesafe/jev-latest", "global");
 
-// Clear the decision model for the active session only without writing settings.json
+// Clear the decision model for the active session without writing settings.json
 session.setDecisionModel("", undefined, { persist: false });
 ```
 
@@ -305,7 +318,12 @@ if (!currentModel) {
 }
 
 const schema = Type.Object(
-  { category: Type.Union([Type.Literal("question"), Type.Literal("statement")]) },
+  {
+    category: Type.Union([
+      Type.Literal("question"),
+      Type.Literal("statement"),
+    ]),
+  },
   { additionalProperties: false },
 );
 

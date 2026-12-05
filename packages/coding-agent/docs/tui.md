@@ -72,8 +72,8 @@ const result = await ctx.ui.custom<string | null>(
       minWidth: 40, // minimum 40 columns
       maxHeight: "80%", // max 80% of terminal height
 
-      // Position: anchor-based (default: "center")
-      anchor: "right-center", // 9 positions: center, top-left, top-center, and more
+      // Position: anchor-based (default: "center"; 9 positions available)
+      anchor: "right-center",
       offsetX: -2, // offset from anchor
       offsetY: 0,
 
@@ -90,7 +90,7 @@ const result = await ctx.ui.custom<string | null>(
     onHandle: (handle) => {
       // handle.focus() - focus this overlay and bring it to the visual front
       // handle.unfocus() - release input to normal fallback
-      // handle.unfocus({ target }) - release input to a specific component or null
+      // handle.unfocus({ target }) - release input to a component or null
       // handle.setHidden(true/false) - toggle visibility
       // handle.hide() - permanently remove
     },
@@ -351,7 +351,7 @@ The following table lists the key `SelectorOptions` and item fields:
 | `spaceConfirms` / `rightConfirms` | `false` / `true` | Allows **Space** to confirm, or disables **Right** (`app.list.open`) confirmation. |
 | `minDescriptionWidth` | None | Reserves columns for one-line descriptions, shortening labels first. |
 | `selectedDetail` | None | Callback `(item) => string \| undefined` rendering extra detail for the selected row. |
-| `onPreview` | None | **Space** previews the selected row; hint shows `space PREVIEW_LABEL`. |
+| `onPreview` | None | **Space** previews the selected row; hint shows `space <previewLabel>`. |
 | `onSelectionChange` | None | Fires when navigation or filtering changes the selected row ID (or `undefined`). |
 | `extraKeys` | None | Custom key actions with hints and `enabled(item)` predicates. |
 | `helpTitle` / `keybindings` / `style` | `title` / global / active theme | Title for `?` help overlay, keybindings source, and colors (`PLAIN_SELECTOR_STYLE` for unstyled). |
@@ -626,7 +626,7 @@ ctx.ui.setWidget(
   { placement: "belowEditor", scroll: { maxHeight: 6 } },
 );
 
-// Increment version only when intentionally repositioning, then request a render
+// Increment version only when repositioning, then request a render
 position = { version: position.version + 1, scrollTop: 10 };
 ctx.ui.requestRender();
 ```
