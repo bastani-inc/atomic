@@ -153,6 +153,10 @@ impl TempOutput {
 			return Ok(digest);
 		}
 
+		// On Unix, keep `file` open (retaining its exclusive advisory lock) across the rename so
+		// a concurrent stale-temp reaper cannot unlink the temp path in the window before rename.
+		// On Windows, close the handle before rename as required by the OS.
+		#[cfg(not(unix))]
 		drop(file);
 
 		std::fs::rename(&self.path, final_path).map_err(|err| {
@@ -165,6 +169,8 @@ impl TempOutput {
 				err,
 			)
 		})?;
+		#[cfg(unix)]
+		drop(file);
 		self.persisted = true;
 
 		sync_parent_dir(final_path)?;

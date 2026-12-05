@@ -24,7 +24,7 @@
     "artifacts": "napi artifacts --output-dir native --npm-dir npm",
     "build": "bun scripts/build-native.ts",
     "build:debug": "bun scripts/build-native.ts --debug",
-    "create-npm-dirs": "napi create-npm-dirs --npm-dir npm",
+    "create-npm-dirs": "napi create-npm-dirs --npm-dir npm && bun scripts/stage-platform-notices.ts",
     "prepublish:native": "napi prepublish --npm-dir npm --tag-style npm --no-gh-release"
   },
   "devDependencies": {

@@ -287,7 +287,7 @@ export type Attention =
 /** Active blockdiff engine tier that ran or is recommended for a directory. */
 export type BlockdiffActiveEngine = 'metadata-only' | 'clone-base' | 'content'
 
-/** Applies a `.bdiff` file atomically to create `options.targetFile` on a worker thread. */
+/** Applies a `.bdiff` file atomically to create `options.targetFile` on a Tokio blocking thread. */
 export declare function blockdiffApply(options: BlockdiffApplyOptions): Promise<BlockdiffApplyResult>
 
 /** Input options for [`blockdiff_apply`]. */
@@ -301,11 +301,13 @@ export interface BlockdiffApplyOptions {
   /** Optional expected lowercase hex SHA-256 of the base file, checked before apply. */
   expectedBaseSha256?: string
   /**
-   * Explicitly apply without a base even when `header.baseSize > 0` (only for self-contained
-   * compact `.bdiff` files created with no base, such as upstream `blockdiff create <out> <target>`).
+   * Explicitly apply without a base even when `header.baseSize == header.targetSize`.
+   * Only valid for self-contained compact `.bdiff` files created without `--base` (such as
+   * upstream `blockdiff create <out> <target>`); passing this on a delta diff produces zeros
+   * for unchanged blocks.
    */
   allowNoBase?: boolean
-  /** When true, read back and SHA-256 hash the materialized target file after apply. */
+  /** When true, read back and SHA-256 hash the materialized target file before publishing it. */
   verify?: boolean
 }
 
@@ -320,7 +322,7 @@ export interface BlockdiffApplyResult {
   targetSha256?: string
 }
 
-/** Computes the file SHA-256 and concatenated 32-byte 4 KiB block hashes on a worker thread. */
+/** Computes the file SHA-256 and concatenated 32-byte 4 KiB block hashes on a Tokio blocking thread. */
 export declare function blockdiffBlockHashes(filePath: string): Promise<BlockdiffBlockHashesResult>
 
 /** Result of [`blockdiff_block_hashes`]. */
@@ -346,7 +348,7 @@ export interface BlockdiffCapabilities {
   reason?: string
 }
 
-/** Creates a `.bdiff` file atomically on a worker thread. */
+/** Creates a `.bdiff` file atomically on a Tokio blocking thread. */
 export declare function blockdiffCreate(options: BlockdiffCreateOptions): Promise<BlockdiffCreateResult>
 
 /** Input options for [`blockdiff_create`]. */
@@ -363,7 +365,7 @@ export interface BlockdiffCreateOptions {
   baseBlockHashes?: Buffer
   /** Base file size in bytes when `baseBlockHashes` is supplied without `baseFile`. */
   baseSize?: number
-  /** When true, read back and SHA-256 hash the generated `.bdiff` to confirm readability. */
+  /** When true, read back and SHA-256 hash the generated `.bdiff` before publishing it. */
   verify?: boolean
 }
 
@@ -396,7 +398,7 @@ export interface BlockdiffExtentInfo {
 
 /**
  * Probes the filesystem containing `directory` and returns available blockdiff primitives and
- * the recommended capture engine tier, on a worker thread.
+ * the recommended capture engine tier, on a Tokio blocking thread.
  */
 export declare function blockdiffProbe(directory: string): Promise<BlockdiffCapabilities>
 
@@ -407,7 +409,7 @@ export interface BlockdiffRangeInfo {
 }
 
 /**
- * Inspects a `.bdiff` header and ranges, or a regular file's filesystem extents, on a worker thread.
+ * Inspects a `.bdiff` header and ranges, or a regular file's filesystem extents, on a Tokio blocking thread.
  * Pass `includeFormatted = false` to omit the formatted text table when consuming JSON output.
  */
 export declare function blockdiffView(inputPath: string, offset?: string | undefined | null, includeFormatted?: boolean | undefined | null): Promise<BlockdiffViewResult>

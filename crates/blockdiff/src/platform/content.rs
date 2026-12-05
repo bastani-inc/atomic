@@ -398,21 +398,194 @@ fn push_block_range(ranges: &mut Vec<DiffRange>, offset: u64, len: u64) {
 	ranges.push(DiffRange { logical_offset: offset, length: len });
 }
 
+/// Tracks allocated data runs on sparse files so the portable content engine skips unallocated
+/// holes without reading or hashing gigabytes of zero bytes:
+/// - Linux & macOS: `lseek(SEEK_DATA / SEEK_HOLE)`
+/// - Windows: `DeviceIoControl(FSCTL_QUERY_ALLOCATED_RANGES)`
+///
+/// Falls back transparently to treating the whole file as a single data run when the filesystem
+/// does not support sparse extent queries.
+struct SparseRunCursor {
+	file_size: u64,
+	supported: bool,
+	/// Current or next known allocated run `[run_start, run_end)`.
+	/// When `pos < run_start`, `[pos, run_start)` is guaranteed to be a sparse hole (all zeros).
+	run_start: u64,
+	run_end: u64,
+}
+
+impl SparseRunCursor {
+	fn new(file_size: u64) -> Self {
+		Self { file_size, supported: true, run_start: 0, run_end: 0 }
+	}
+
+	/// Advances internal run metadata so that `pos < run_end` (or `run_start == file_size` if no
+	/// data remains at or after `pos`). Returns `(is_hole_at_pos, segment_end)` where:
+	/// - if `is_hole_at_pos` is true, `[pos, segment_end)` is guaranteed to be an all-zero hole;
+	/// - if `is_hole_at_pos` is false, `[pos, segment_end)` may contain non-zero data.
+	fn classify(&mut self, file: &File, pos: u64) -> (bool, u64) {
+		if pos >= self.file_size {
+			return (true, self.file_size);
+		}
+		if !self.supported {
+			return (false, self.file_size);
+		}
+		if pos >= self.run_end {
+			match query_next_data_run(file, pos, self.file_size) {
+				Some((start, end)) => {
+					self.run_start = start.max(pos).min(self.file_size);
+					self.run_end = end.max(self.run_start).min(self.file_size);
+				},
+				None => {
+					self.supported = false;
+					self.run_start = 0;
+					self.run_end = self.file_size;
+					return (false, self.file_size);
+				},
+			}
+		}
+		if pos < self.run_start {
+			(true, self.run_start.min(self.file_size))
+		} else {
+			(false, self.run_end.min(self.file_size))
+		}
+	}
+}
+
+#[cfg(target_os = "linux")]
+fn query_next_data_run(file: &File, pos: u64, file_size: u64) -> Option<(u64, u64)> {
+	use std::os::fd::AsRawFd;
+	let fd = file.as_raw_fd();
+	let pos_i64 = i64::try_from(pos).ok()?;
+	// SAFETY: `fd` is an open file descriptor and `SEEK_DATA` is a valid Linux whence.
+	let data_start = unsafe { libc::lseek64(fd, pos_i64, libc::SEEK_DATA) };
+	if data_start < 0 {
+		if io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) {
+			return Some((file_size, file_size));
+		}
+		return None;
+	}
+	let start = (data_start as u64).min(file_size);
+	if start >= file_size {
+		return Some((file_size, file_size));
+	}
+	// SAFETY: `fd` is an open file descriptor and `SEEK_HOLE` finds the end of this data run.
+	let hole_start = unsafe { libc::lseek64(fd, data_start, libc::SEEK_HOLE) };
+	let end = if hole_start < 0 { file_size } else { (hole_start as u64).max(start).min(file_size) };
+	Some((start, end))
+}
+
+#[cfg(target_os = "macos")]
+fn query_next_data_run(file: &File, pos: u64, file_size: u64) -> Option<(u64, u64)> {
+	use std::os::fd::AsRawFd;
+	let fd = file.as_raw_fd();
+	let pos_off = libc::off_t::try_from(pos).ok()?;
+	// SAFETY: `fd` is an open file descriptor and `SEEK_DATA` is valid on macOS.
+	let data_start = unsafe { libc::lseek(fd, pos_off, libc::SEEK_DATA) };
+	if data_start < 0 {
+		if io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) {
+			return Some((file_size, file_size));
+		}
+		return None;
+	}
+	let start = (data_start as u64).min(file_size);
+	if start >= file_size {
+		return Some((file_size, file_size));
+	}
+	// SAFETY: `fd` is an open file descriptor and `SEEK_HOLE` finds the end of this data run.
+	let hole_start = unsafe { libc::lseek(fd, data_start, libc::SEEK_HOLE) };
+	let end = if hole_start < 0 { file_size } else { (hole_start as u64).max(start).min(file_size) };
+	Some((start, end))
+}
+
+#[cfg(windows)]
+fn query_next_data_run(file: &File, pos: u64, file_size: u64) -> Option<(u64, u64)> {
+	use std::os::windows::io::AsRawHandle;
+	use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, HANDLE};
+	use windows_sys::Win32::System::IO::DeviceIoControl;
+	use windows_sys::Win32::System::Ioctl::{
+		FILE_ALLOCATED_RANGE_BUFFER, FSCTL_QUERY_ALLOCATED_RANGES,
+	};
+
+	let rem = file_size.saturating_sub(pos);
+	if rem == 0 {
+		return Some((file_size, file_size));
+	}
+	let query = FILE_ALLOCATED_RANGE_BUFFER {
+		FileOffset: i64::try_from(pos).ok()?,
+		Length: i64::try_from(rem).ok()?,
+	};
+	let mut out = FILE_ALLOCATED_RANGE_BUFFER { FileOffset: 0, Length: 0 };
+	let mut bytes_returned = 0u32;
+	let ok = unsafe {
+		DeviceIoControl(
+			file.as_raw_handle() as HANDLE,
+			FSCTL_QUERY_ALLOCATED_RANGES,
+			(&query as *const FILE_ALLOCATED_RANGE_BUFFER).cast(),
+			std::mem::size_of::<FILE_ALLOCATED_RANGE_BUFFER>() as u32,
+			(&mut out as *mut FILE_ALLOCATED_RANGE_BUFFER).cast(),
+			std::mem::size_of::<FILE_ALLOCATED_RANGE_BUFFER>() as u32,
+			&mut bytes_returned,
+			std::ptr::null_mut(),
+		)
+	};
+	if ok == 0 && io::Error::last_os_error().raw_os_error() != Some(ERROR_MORE_DATA as i32) {
+		return None;
+	}
+	if (bytes_returned as usize) < std::mem::size_of::<FILE_ALLOCATED_RANGE_BUFFER>() {
+		return Some((file_size, file_size));
+	}
+	let start = u64::try_from(out.FileOffset).ok()?.min(file_size);
+	let len = u64::try_from(out.Length).ok()?;
+	let end = start.saturating_add(len).min(file_size);
+	Some((start, end))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn query_next_data_run(_file: &File, _pos: u64, _file_size: u64) -> Option<(u64, u64)> {
+	None
+}
+
+fn read_at_checked(
+	file: &mut File,
+	offset: u64,
+	buf: &mut [u8],
+	path: &Path,
+) -> Result<(), BlockdiffError> {
+	file
+		.seek(SeekFrom::Start(offset))
+		.map_err(|err| BlockdiffError::io(format!("Failed to seek '{}'", path.display()), err))?;
+	read_exact_checked(file, buf, path)
+}
+
 fn diff_target_against_zeros(
 	target: &mut File,
 	target_path: &Path,
 	target_size: u64,
 ) -> Result<Vec<DiffRange>, BlockdiffError> {
-	target.seek(SeekFrom::Start(0)).map_err(|err| {
-		BlockdiffError::io(format!("Failed to seek '{}'", target_path.display()), err)
-	})?;
 	let mut ranges = Vec::new();
 	let mut buf = vec![0u8; BLOCK_LEN_USIZE];
+	let mut t_cursor = SparseRunCursor::new(target_size);
 	let mut offset = 0u64;
 
 	while offset < target_size {
+		let (is_hole, seg_end) = t_cursor.classify(target, offset);
+		if is_hole {
+			let skip_to =
+				if seg_end >= target_size { target_size } else { (seg_end / BLOCK_SIZE) * BLOCK_SIZE };
+			if skip_to > offset {
+				offset = skip_to;
+				continue;
+			}
+		}
+
 		let len = usize::try_from((target_size - offset).min(BLOCK_SIZE)).expect("BLOCK_SIZE fits");
-		read_exact_checked(target, &mut buf[..len], target_path)?;
+		// If the whole block lies inside the hole, it is all zeros and needs no read.
+		if is_hole && offset + (len as u64) <= seg_end {
+			offset += len as u64;
+			continue;
+		}
+		read_at_checked(target, offset, &mut buf[..len], target_path)?;
 		if buf[..len].iter().any(|&b| b != 0) {
 			push_block_range(&mut ranges, offset, len as u64);
 		}
@@ -429,39 +602,69 @@ fn diff_target_against_base(
 	base_path: &Path,
 	base_size: u64,
 ) -> Result<Vec<DiffRange>, BlockdiffError> {
-	target.seek(SeekFrom::Start(0)).map_err(|err| {
-		BlockdiffError::io(format!("Failed to seek '{}'", target_path.display()), err)
-	})?;
-	base.seek(SeekFrom::Start(0)).map_err(|err| {
-		BlockdiffError::io(format!("Failed to seek '{}'", base_path.display()), err)
-	})?;
-
 	let mut ranges = Vec::new();
 	let mut t_buf = vec![0u8; BLOCK_LEN_USIZE];
 	let mut b_buf = vec![0u8; BLOCK_LEN_USIZE];
+	let mut t_cursor = SparseRunCursor::new(target_size);
+	let mut b_cursor = SparseRunCursor::new(base_size);
 	let mut offset = 0u64;
 
 	while offset < target_size {
+		let (t_hole, t_seg_end) = t_cursor.classify(target, offset);
+		let (b_hole, b_seg_end) =
+			if offset < base_size { b_cursor.classify(base, offset) } else { (true, target_size) };
+
+		// Skip any block-aligned span where BOTH target and base are unallocated zero holes.
+		if t_hole && b_hole {
+			let common_end = t_seg_end.min(b_seg_end).min(target_size);
+			let skip_to = if common_end >= target_size {
+				target_size
+			} else {
+				(common_end / BLOCK_SIZE) * BLOCK_SIZE
+			};
+			if skip_to > offset {
+				offset = skip_to;
+				continue;
+			}
+		}
+
 		let len = usize::try_from((target_size - offset).min(BLOCK_SIZE)).expect("BLOCK_SIZE fits");
-		read_exact_checked(target, &mut t_buf[..len], target_path)?;
+		let block_end = offset + (len as u64);
+		let t_block_is_hole = t_hole && block_end <= t_seg_end;
+		let b_block_is_hole = b_hole && block_end <= b_seg_end;
 
-		// Compute what `apply(base)` has at [offset, offset + len): base bytes up to base_size, then zeros.
-		let base_avail = if offset < base_size {
-			usize::try_from((base_size - offset).min(len as u64)).expect("len fits")
+		if t_block_is_hole && b_block_is_hole {
+			offset = block_end;
+			continue;
+		}
+
+		if t_block_is_hole {
+			t_buf[..len].fill(0);
 		} else {
-			0
-		};
-		if base_avail > 0 {
-			read_exact_checked(base, &mut b_buf[..base_avail], base_path)?;
-		}
-		if base_avail < len {
-			b_buf[base_avail..len].fill(0);
+			read_at_checked(target, offset, &mut t_buf[..len], target_path)?;
 		}
 
-		if t_buf[..len] != b_buf[..len] {
-			push_block_range(&mut ranges, offset, len as u64);
+		if b_block_is_hole {
+			if t_buf[..len].iter().any(|&b| b != 0) {
+				push_block_range(&mut ranges, offset, len as u64);
+			}
+		} else {
+			let base_avail = if offset < base_size {
+				usize::try_from((base_size - offset).min(len as u64)).expect("len fits")
+			} else {
+				0
+			};
+			if base_avail > 0 {
+				read_at_checked(base, offset, &mut b_buf[..base_avail], base_path)?;
+			}
+			if base_avail < len {
+				b_buf[base_avail..len].fill(0);
+			}
+			if t_buf[..len] != b_buf[..len] {
+				push_block_range(&mut ranges, offset, len as u64);
+			}
 		}
-		offset += len as u64;
+		offset = block_end;
 	}
 	Ok(ranges)
 }
@@ -473,31 +676,55 @@ fn diff_target_against_hashes(
 	base_hashes: &[u8],
 	base_size: u64,
 ) -> Result<Vec<DiffRange>, BlockdiffError> {
-	target.seek(SeekFrom::Start(0)).map_err(|err| {
-		BlockdiffError::io(format!("Failed to seek '{}'", target_path.display()), err)
-	})?;
-
+	let zero_block_hash: [u8; 32] = Sha256::digest([0u8; BLOCK_LEN_USIZE]).into();
 	let mut ranges = Vec::new();
 	let mut buf = vec![0u8; BLOCK_LEN_USIZE];
+	let mut t_cursor = SparseRunCursor::new(target_size);
 	let mut offset = 0u64;
-	let mut block_idx = 0usize;
 
 	while offset < target_size {
+		let (t_hole, t_seg_end) = t_cursor.classify(target, offset);
+
+		// Past base EOF and inside a target hole: both sides are zero -> jump past whole hole!
+		if t_hole && offset >= base_size {
+			let skip_to = if t_seg_end >= target_size {
+				target_size
+			} else {
+				(t_seg_end / BLOCK_SIZE) * BLOCK_SIZE
+			};
+			if skip_to > offset {
+				offset = skip_to;
+				continue;
+			}
+		}
+
 		let len = usize::try_from((target_size - offset).min(BLOCK_SIZE)).expect("BLOCK_SIZE fits");
-		read_exact_checked(target, &mut buf[..len], target_path)?;
+		let block_end = offset + (len as u64);
+		let block_idx = usize::try_from(offset / BLOCK_SIZE).expect("block index fits");
+		let t_block_is_hole = t_hole && block_end <= t_seg_end;
 
 		let same = if offset >= base_size {
-			// Past base EOF: apply zero-fills, so identical iff target block is all zeros.
-			buf[..len].iter().all(|&b| b == 0)
+			if t_block_is_hole {
+				true
+			} else {
+				read_at_checked(target, offset, &mut buf[..len], target_path)?;
+				buf[..len].iter().all(|&b| b == 0)
+			}
 		} else {
 			let base_block_len =
 				usize::try_from((base_size - offset).min(BLOCK_SIZE)).expect("BLOCK_SIZE fits");
 			if len == base_block_len {
 				let expected = &base_hashes[block_idx * 32..(block_idx + 1) * 32];
-				let actual = Sha256::digest(&buf[..len]);
-				actual.as_slice() == expected
+				if t_block_is_hole && len == BLOCK_LEN_USIZE {
+					zero_block_hash.as_slice() == expected
+				} else if t_block_is_hole {
+					buf[..len].fill(0);
+					Sha256::digest(&buf[..len]).as_slice() == expected
+				} else {
+					read_at_checked(target, offset, &mut buf[..len], target_path)?;
+					Sha256::digest(&buf[..len]).as_slice() == expected
+				}
 			} else {
-				// Boundary block where target and base lengths differ: always emit to be safe.
 				false
 			}
 		};
@@ -505,8 +732,7 @@ fn diff_target_against_hashes(
 		if !same {
 			push_block_range(&mut ranges, offset, len as u64);
 		}
-		offset += len as u64;
-		block_idx += 1;
+		offset = block_end;
 	}
 	Ok(ranges)
 }

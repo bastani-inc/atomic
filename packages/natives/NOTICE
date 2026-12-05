@@ -1,7 +1,11 @@
-Third-Party Notice for blockdiff bindings in @bastani/atomic-natives
+LicenseRef-blockdiff — Third-Party Provenance Notice for @bastani/atomic-natives
 
-The blockdiff functionality in @bastani/atomic-natives compiles the vendored
-crates/blockdiff crate, which is derived from CognitionAI/blockdiff:
+This file is the notice referenced by `LicenseRef-blockdiff` in the SPDX
+license expression `MIT AND LicenseRef-blockdiff` of `@bastani/atomic-natives`
+and its per-platform `@bastani/atomic-natives-*` packages.
+
+The blockdiff functionality in `@bastani/atomic-natives` compiles the vendored
+`crates/blockdiff` crate, which is derived from CognitionAI/blockdiff:
   Source repository: https://github.com/CognitionAI/blockdiff
   Pinned commit:     8d10a60bfb31a9dd773843395e9ab3d7bb6dff9c
   Design post:       https://cognition.com/blog/blockdiff

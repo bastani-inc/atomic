@@ -1,8 +1,9 @@
-//! Async N-API bindings for the vendored `blockdiff` crate (adapted from CognitionAI/blockdiff).
+//! Async N-API bindings for the vendored `blockdiff` crate (derived from CognitionAI/blockdiff).
 //!
-//! Every function runs its filesystem I/O on a libuv worker thread via `AsyncTask` so the
-//! JavaScript event loop is never stalled, and rejects with a JS `Error` whose `error.code`
-//! property is set to the stable `BlockdiffError::code()` string.
+//! Every function runs its filesystem I/O on Tokio's blocking thread pool (`spawn_blocking`) via
+//! `Env::spawn_future_with_callback` so long VM-image operations neither stall the JS event loop
+//! nor starve libuv's default 4-thread pool used by Node's `fs`, `dns`, and `zlib`. Rejections
+//! construct a JS `Error` whose `error.code` property carries the stable `BlockdiffError::code()`.
 
 use std::path::PathBuf;
 
@@ -11,55 +12,30 @@ use blockdiff::{
 	ViewResult, apply_diff, compute_block_hashes, create_diff, format_view, parse_hex_offset,
 	probe_capabilities, view_path,
 };
-use napi::bindgen_prelude::{AsyncTask, Buffer, Env, JsObjectValue, Task, ToNapiValue};
+use napi::bindgen_prelude::{Buffer, Env, JsObjectValue, PromiseRaw, ToNapiValue};
 use napi_derive::napi;
 
-macro_rules! define_blockdiff_task {
-	($name:ident, $ret:ty) => {
-		pub struct $name {
-			work: Option<Box<dyn FnOnce() -> Result<$ret, BlockdiffError> + Send>>,
-		}
-
-		impl $name {
-			fn new<F>(work: F) -> AsyncTask<Self>
-			where
-				F: FnOnce() -> Result<$ret, BlockdiffError> + Send + 'static,
-			{
-				AsyncTask::new(Self { work: Some(Box::new(work)) })
-			}
-		}
-
-		impl Task for $name {
-			type Output = Result<$ret, BlockdiffError>;
-			type JsValue = $ret;
-
-			fn compute(&mut self) -> napi::Result<Self::Output> {
-				let work = self
-					.work
-					.take()
-					.ok_or_else(|| napi::Error::from_reason("blockdiff task already consumed"))?;
-				Ok(work())
-			}
-
-			fn resolve(&mut self, env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
-				match output {
-					Ok(value) => Ok(value),
-					Err(error) => {
-						let mut js_err = env.create_error(napi::Error::from_reason(error.to_string()))?;
-						js_err.set_named_property("code", error.code())?;
-						Err(napi::Error::from(js_err.into_unknown(&env)?))
-					},
-				}
-			}
-		}
-	};
+fn spawn_blockdiff<'env, T, F>(env: &'env Env, work: F) -> napi::Result<PromiseRaw<'env, T>>
+where
+	T: ToNapiValue + Send + 'static,
+	F: FnOnce() -> Result<T, BlockdiffError> + Send + 'static,
+{
+	env.spawn_future_with_callback(
+		async move {
+			napi::tokio::task::spawn_blocking(work)
+				.await
+				.map_err(|err| napi::Error::from_reason(format!("blockdiff worker failed: {err}")))
+		},
+		|env, outcome| match outcome {
+			Ok(value) => Ok(value),
+			Err(error) => {
+				let mut js_err = env.create_error(napi::Error::from_reason(error.to_string()))?;
+				js_err.set_named_property("code", error.code())?;
+				Err(napi::Error::from(js_err.into_unknown(env)?))
+			},
+		},
+	)
 }
-
-define_blockdiff_task!(BlockdiffProbeTask, BlockdiffCapabilities);
-define_blockdiff_task!(BlockdiffCreateTask, BlockdiffCreateResult);
-define_blockdiff_task!(BlockdiffApplyTask, BlockdiffApplyResult);
-define_blockdiff_task!(BlockdiffViewTask, BlockdiffViewResult);
-define_blockdiff_task!(BlockdiffBlockHashesTask, BlockdiffBlockHashesResult);
 
 fn u64_to_i64(value: u64, label: &str) -> Result<i64, BlockdiffError> {
 	i64::try_from(value).map_err(|_| {
@@ -165,7 +141,7 @@ pub struct BlockdiffCreateOptions {
 	pub base_block_hashes: Option<Buffer>,
 	/// Base file size in bytes when `baseBlockHashes` is supplied without `baseFile`.
 	pub base_size: Option<i64>,
-	/// When true, read back and SHA-256 hash the generated `.bdiff` to confirm readability.
+	/// When true, read back and SHA-256 hash the generated `.bdiff` before publishing it.
 	pub verify: Option<bool>,
 }
 
@@ -196,10 +172,12 @@ pub struct BlockdiffApplyOptions {
 	pub base_file: Option<String>,
 	/// Optional expected lowercase hex SHA-256 of the base file, checked before apply.
 	pub expected_base_sha256: Option<String>,
-	/// Explicitly apply without a base even when `header.baseSize > 0` (only for self-contained
-	/// compact `.bdiff` files created with no base, such as upstream `blockdiff create <out> <target>`).
+	/// Explicitly apply without a base even when `header.baseSize == header.targetSize`.
+	/// Only valid for self-contained compact `.bdiff` files created without `--base` (such as
+	/// upstream `blockdiff create <out> <target>`); passing this on a delta diff produces zeros
+	/// for unchanged blocks.
 	pub allow_no_base: Option<bool>,
-	/// When true, read back and SHA-256 hash the materialized target file after apply.
+	/// When true, read back and SHA-256 hash the materialized target file before publishing it.
 	pub verify: Option<bool>,
 }
 
@@ -260,18 +238,24 @@ pub struct BlockdiffBlockHashesResult {
 }
 
 /// Probes the filesystem containing `directory` and returns available blockdiff primitives and
-/// the recommended capture engine tier, on a worker thread.
-#[napi(js_name = "blockdiffProbe", ts_return_type = "Promise<BlockdiffCapabilities>")]
-pub fn blockdiff_probe(directory: String) -> AsyncTask<BlockdiffProbeTask> {
-	BlockdiffProbeTask::new(move || {
+/// the recommended capture engine tier, on a Tokio blocking thread.
+#[napi(js_name = "blockdiffProbe")]
+pub fn blockdiff_probe<'env>(
+	env: &'env Env,
+	directory: String,
+) -> napi::Result<PromiseRaw<'env, BlockdiffCapabilities>> {
+	spawn_blockdiff(env, move || {
 		let report = probe_capabilities(&PathBuf::from(directory))?;
 		BlockdiffCapabilities::try_from(report)
 	})
 }
 
-/// Creates a `.bdiff` file atomically on a worker thread.
-#[napi(js_name = "blockdiffCreate", ts_return_type = "Promise<BlockdiffCreateResult>")]
-pub fn blockdiff_create(options: BlockdiffCreateOptions) -> AsyncTask<BlockdiffCreateTask> {
+/// Creates a `.bdiff` file atomically on a Tokio blocking thread.
+#[napi(js_name = "blockdiffCreate")]
+pub fn blockdiff_create<'env>(
+	env: &'env Env,
+	options: BlockdiffCreateOptions,
+) -> napi::Result<PromiseRaw<'env, BlockdiffCreateResult>> {
 	let bdiff_output = PathBuf::from(options.bdiff_output);
 	let target_file = PathBuf::from(options.target_file);
 	let base_file = options.base_file.map(PathBuf::from);
@@ -280,7 +264,7 @@ pub fn blockdiff_create(options: BlockdiffCreateOptions) -> AsyncTask<BlockdiffC
 	let base_size_raw = options.base_size;
 	let verify = options.verify.unwrap_or(false);
 
-	BlockdiffCreateTask::new(move || {
+	spawn_blockdiff(env, move || {
 		let base_size = match base_size_raw {
 			Some(v) => Some(i64_to_u64(v, "baseSize")?),
 			None => None,
@@ -308,9 +292,12 @@ pub fn blockdiff_create(options: BlockdiffCreateOptions) -> AsyncTask<BlockdiffC
 	})
 }
 
-/// Applies a `.bdiff` file atomically to create `options.targetFile` on a worker thread.
-#[napi(js_name = "blockdiffApply", ts_return_type = "Promise<BlockdiffApplyResult>")]
-pub fn blockdiff_apply(options: BlockdiffApplyOptions) -> AsyncTask<BlockdiffApplyTask> {
+/// Applies a `.bdiff` file atomically to create `options.targetFile` on a Tokio blocking thread.
+#[napi(js_name = "blockdiffApply")]
+pub fn blockdiff_apply<'env>(
+	env: &'env Env,
+	options: BlockdiffApplyOptions,
+) -> napi::Result<PromiseRaw<'env, BlockdiffApplyResult>> {
 	let bdiff_input = PathBuf::from(options.bdiff_input);
 	let target_file = PathBuf::from(options.target_file);
 	let base_file = options.base_file.map(PathBuf::from);
@@ -318,7 +305,7 @@ pub fn blockdiff_apply(options: BlockdiffApplyOptions) -> AsyncTask<BlockdiffApp
 	let allow_no_base = options.allow_no_base.unwrap_or(false);
 	let verify = options.verify.unwrap_or(false);
 
-	BlockdiffApplyTask::new(move || {
+	spawn_blockdiff(env, move || {
 		let res = apply_diff(&ApplyOptions {
 			bdiff_input: &bdiff_input,
 			target_file: &target_file,
@@ -338,18 +325,19 @@ pub fn blockdiff_apply(options: BlockdiffApplyOptions) -> AsyncTask<BlockdiffApp
 	})
 }
 
-/// Inspects a `.bdiff` header and ranges, or a regular file's filesystem extents, on a worker thread.
+/// Inspects a `.bdiff` header and ranges, or a regular file's filesystem extents, on a Tokio blocking thread.
 /// Pass `includeFormatted = false` to omit the formatted text table when consuming JSON output.
-#[napi(js_name = "blockdiffView", ts_return_type = "Promise<BlockdiffViewResult>")]
-pub fn blockdiff_view(
+#[napi(js_name = "blockdiffView")]
+pub fn blockdiff_view<'env>(
+	env: &'env Env,
 	input_path: String,
 	offset: Option<String>,
 	include_formatted: Option<bool>,
-) -> AsyncTask<BlockdiffViewTask> {
+) -> napi::Result<PromiseRaw<'env, BlockdiffViewResult>> {
 	let path = PathBuf::from(input_path);
 	let format_text = include_formatted.unwrap_or(true);
 
-	BlockdiffViewTask::new(move || {
+	spawn_blockdiff(env, move || {
 		let filter = match offset {
 			Some(raw) => Some(parse_hex_offset(&raw)?),
 			None => None,
@@ -407,11 +395,14 @@ pub fn blockdiff_view(
 	})
 }
 
-/// Computes the file SHA-256 and concatenated 32-byte 4 KiB block hashes on a worker thread.
-#[napi(js_name = "blockdiffBlockHashes", ts_return_type = "Promise<BlockdiffBlockHashesResult>")]
-pub fn blockdiff_block_hashes(file_path: String) -> AsyncTask<BlockdiffBlockHashesTask> {
+/// Computes the file SHA-256 and concatenated 32-byte 4 KiB block hashes on a Tokio blocking thread.
+#[napi(js_name = "blockdiffBlockHashes")]
+pub fn blockdiff_block_hashes<'env>(
+	env: &'env Env,
+	file_path: String,
+) -> napi::Result<PromiseRaw<'env, BlockdiffBlockHashesResult>> {
 	let path = PathBuf::from(file_path);
-	BlockdiffBlockHashesTask::new(move || {
+	spawn_blockdiff(env, move || {
 		let res = compute_block_hashes(&path)?;
 		Ok(BlockdiffBlockHashesResult {
 			file_size: u64_to_i64(res.file_size, "fileSize")?,

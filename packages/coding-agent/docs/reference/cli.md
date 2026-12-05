@@ -477,7 +477,7 @@ Because `prebuild` executes project code, the project must be trusted or `--appr
 ## Blockdiff commands {#blockdiff}
 
 ```bash
-atomic blockdiff create <bdiff_output> <target_file> [--base <base_file>] [--engine auto|metadata-only|clone-base|content] [--verify] [--json]
+atomic blockdiff create <bdiff_output> <target_file> [--base <base_file>] [--engine auto|metadata-only|content] [--verify] [--json]
 atomic blockdiff apply <bdiff_input> <target_file> [--base <base_file> | --no-base] [--expected-base-sha256 <hex>] [--verify] [--json]
 atomic blockdiff view <input_file> [offset] [--json]
 atomic blockdiff probe [dir] [--json]
@@ -524,20 +524,20 @@ atomic blockdiff create compact.bdiff sparse-disk.img
 atomic blockdiff apply compact.bdiff restored-disk.img
 ```
 
-Inspect a `.bdiff` file's header and ranges (or highlight the range covering a hex offset), or inspect a regular file's filesystem extents:
+Inspect a `.bdiff` file's header and ranges (or highlight the range covering a hex offset), or inspect a regular file's filesystem extents (Linux only):
 
 ```bash
 atomic blockdiff view session.bdiff
 atomic blockdiff view session.bdiff 0x10000
-atomic blockdiff view vm1.img
+atomic blockdiff view vm1.img   # Linux only (FIEMAP extents)
 ```
 
 ### Safety and exit codes
 
-- `create` and `apply` write to a temporary file (`O_TMPFILE` + `linkat` on Linux where supported, so a `SIGKILL` leaves no file behind; elsewhere an `O_EXCL` temporary file with automatic dead-process orphan cleanup), sync it to disk, and atomically replace the destination.
-- On the `metadata-only` engine, `create` reflinks extents without reading data blocks; pass `--verify` to `create` or `apply` to read back and SHA-256 hash the output file so unreadable storage blocks fail immediately.
-- `apply` validates the `.bdiff` header, range alignment, bounds, file length, and the actual base file size before writing anything. Omitting `--base` when `header.base_size > 0` is refused with `[BASE_SIZE_MISMATCH]`.
-- Upstream `blockdiff create <out> <target>` (without `--base`) records `base_size = target_size` instead of `0`, which is indistinguishable in the header from a diff against a same-size base. Atomic writes `base_size = 0` for no-base compact files; to apply an upstream compact file without a base, pass `--no-base` explicitly (use `--no-base` only for self-contained compact files made without a base).
+- `create` and `apply` write to a temporary file (`O_TMPFILE` + `linkat` on Linux where supported, so a `SIGKILL` leaves no file behind; elsewhere a mode-`0600` `O_EXCL` temporary file with automatic dead-process orphan cleanup), sync it to disk, and atomically replace the destination.
+- On the `metadata-only` engine, `create` reflinks extents without reading data blocks; pass `--verify` to `create` or `apply` to read back and SHA-256 hash the output before publishing so unreadable storage blocks fail immediately without leaving a file at the destination path.
+- `apply` validates the `.bdiff` header, range alignment, bounds, file length, and the actual base file size before writing anything. Omitting `--base` when `header.base_size > 0` is refused with `Error (BASE_SIZE_MISMATCH): ...`.
+- Upstream `blockdiff create <out> <target>` (without `--base`) records `base_size = target_size` instead of `0`, which is indistinguishable in the header from a diff against a same-size base. Atomic writes `base_size = 0` for no-base compact files; to apply an upstream compact file without a base, pass `--no-base` explicitly. `--no-base` is a user assertion valid **only** for self-contained compact files made without `--base` (never pass `--no-base` on a delta diff created against a real base file, or unchanged blocks will be filled with zeros).
 - Because the `.bdiff` format does not embed a base checksum, without `--expected-base-sha256` `apply` checks only the base file's size (so a different base file of the exact same size would apply without error). Always pass `--expected-base-sha256` whenever the base file is not content-addressed or could have changed.
 - Exit codes: `0` on success, `1` on an I/O, verification, corrupt-input, or unsupported-engine error, and `2` on invalid CLI arguments.
 

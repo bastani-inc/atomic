@@ -177,7 +177,7 @@ pub fn select_engine(
 	match requested {
 		EngineRequest::Content => Ok((CaptureEngine::Content, None)),
 		EngineRequest::CloneBase => Err(BlockdiffError::unsupported(format!(
-			"clone-base is not available on {} ({fs_type}) yet; use --engine auto or --engine content",
+			"clone-base is not available on {} in this release; use --engine auto or --engine content",
 			os.as_str()
 		))),
 		EngineRequest::MetadataOnly => {

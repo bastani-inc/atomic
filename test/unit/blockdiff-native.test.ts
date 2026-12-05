@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -329,6 +341,95 @@ describe("blockdiff native bindings", () => {
 				}),
 			hasErrorCode("UNSUPPORTED"),
 		);
+	});
+
+	test("survives abrupt process termination during create and apply without partial outputs or leaked temps", async () => {
+		const dir = makeTempDir("atomic-blockdiff-crash-");
+		const base = join(dir, "base.img");
+		const target = join(dir, "target.img");
+		const completeBdiff = join(dir, "complete.bdiff");
+
+		// 32 MiB files so a child process spends noticeable time inside create/apply.
+		const size = 32 * 1024 * 1024;
+		const baseBuf = Buffer.alloc(size, 0x21);
+		const targetBuf = Buffer.alloc(size, 0x73);
+		writeFileSync(base, baseBuf);
+		writeFileSync(target, targetBuf);
+		await blockdiffCreate({ bdiffOutput: completeBdiff, targetFile: target, baseFile: base, engine: "content" });
+		const completeBdiffBytes = readFileSync(completeBdiff);
+		const bindingPath = createRequire(import.meta.url).resolve("@bastani/atomic-natives");
+
+		const killMidOp = (script: string, delayMs: number): Promise<void> =>
+			new Promise((resolvePromise, rejectPromise) => {
+				const child = spawn(process.execPath, ["-e", script], { stdio: "ignore", windowsHide: true });
+				const timer = setTimeout(() => {
+					child.kill("SIGKILL");
+				}, delayMs);
+				child.once("error", (err) => {
+					clearTimeout(timer);
+					rejectPromise(err);
+				});
+				child.once("exit", () => {
+					clearTimeout(timer);
+					resolvePromise();
+				});
+			});
+
+		const sentinel = Buffer.from("previous-good-sentinel-content");
+
+		// 1. Crash during create (new destination and existing destination)
+		const createNewOut = join(dir, "crash-create-new.bdiff");
+		const createExistingOut = join(dir, "crash-create-existing.bdiff");
+		writeFileSync(createExistingOut, sentinel);
+		for (const [outPath, delayMs] of [
+			[createNewOut, 15],
+			[createExistingOut, 15],
+		] as const) {
+			await killMidOp(
+				`const n = require(${JSON.stringify(bindingPath)}); n.blockdiffCreate({ bdiffOutput: ${JSON.stringify(outPath)}, targetFile: ${JSON.stringify(target)}, baseFile: ${JSON.stringify(base)}, engine: "content" }).catch(() => {});`,
+				delayMs,
+			);
+		}
+		if (existsSync(createNewOut)) {
+			assert.deepEqual(readFileSync(createNewOut), completeBdiffBytes, "create must never leave a partial new file");
+		}
+		const existingCreateBytes = readFileSync(createExistingOut);
+		assert.ok(
+			existingCreateBytes.equals(sentinel) || existingCreateBytes.equals(completeBdiffBytes),
+			"create must either preserve sentinel or atomically publish the complete bdiff",
+		);
+
+		// 2. Crash during apply (new destination and existing destination)
+		const applyNewOut = join(dir, "crash-apply-new.img");
+		const applyExistingOut = join(dir, "crash-apply-existing.img");
+		writeFileSync(applyExistingOut, sentinel);
+		for (const [outPath, delayMs] of [
+			[applyNewOut, 15],
+			[applyExistingOut, 15],
+		] as const) {
+			await killMidOp(
+				`const n = require(${JSON.stringify(bindingPath)}); n.blockdiffApply({ bdiffInput: ${JSON.stringify(completeBdiff)}, targetFile: ${JSON.stringify(outPath)}, baseFile: ${JSON.stringify(base)} }).catch(() => {});`,
+				delayMs,
+			);
+		}
+		if (existsSync(applyNewOut)) {
+			assert.deepEqual(readFileSync(applyNewOut), targetBuf, "apply must never leave a partial new file");
+		}
+		const existingApplyBytes = readFileSync(applyExistingOut);
+		assert.ok(
+			existingApplyBytes.equals(sentinel) || existingApplyBytes.equals(targetBuf),
+			"apply must either preserve sentinel or atomically publish the complete target",
+		);
+
+		// 3. A subsequent operation reaps any temp files left behind by terminated processes.
+		const tinyBase = join(dir, "tiny-base.bin");
+		const tinyTarget = join(dir, "tiny-target.bin");
+		const tinyBdiff = join(dir, "tiny.bdiff");
+		writeFileSync(tinyBase, Buffer.alloc(4096, 0x11));
+		writeFileSync(tinyTarget, Buffer.alloc(4096, 0x22));
+		await blockdiffCreate({ bdiffOutput: tinyBdiff, targetFile: tinyTarget, baseFile: tinyBase, engine: "content" });
+		const leaked = readdirSync(dir).filter((f) => f.startsWith(".blockdiff-") && f.endsWith(".tmp"));
+		assert.deepEqual(leaked, [], `reaper must leave zero leaked temp files, found: ${leaked.join(", ")}`);
 	});
 
 	test("runs metadata-only reflink diff, hole preservation, and orphan temp reaping on XFS when ATOMIC_BLOCKDIFF_XFS_DIR is set", async () => {

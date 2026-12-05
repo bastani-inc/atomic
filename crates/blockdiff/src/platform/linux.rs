@@ -438,39 +438,25 @@ fn copy_range(
 	Ok(())
 }
 
-/// Self-proving CoW divergence probe cached per `(st_dev, fs_magic)`: clones a 2-block (8 KiB)
-/// file, verifies 0 diff ranges, overwrites block 1, syncs, re-reads both FIEMAPs, and requires
-/// `diff_ranges` to return exactly `[4096, 8192)`.
-fn probe_device_cow_divergence(
-	dir: &Path,
-	dev: u64,
-	fs_magic: i64,
-) -> Result<ProbeFacts, BlockdiffError> {
-	static CACHE: OnceLock<Mutex<HashMap<(u64, i64), ProbeFacts>>> = OnceLock::new();
-	let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-	if let Ok(guard) = cache.lock()
-		&& let Some(&known) = guard.get(&(dev, fs_magic))
-	{
-		return Ok(known);
+fn probe_dir_uncached(dir: &Path, fs_magic: i64) -> Option<ProbeFacts> {
+	if !is_safe_cow_fs(fs_magic) {
+		return Some(ProbeFacts::default());
 	}
-
 	let probe_anchor = dir.join(".blockdiff-probe");
 	let probe_len = BLOCK_SIZE * 2;
-	let mut src = TempOutput::create_next_to(&probe_anchor, "probe-src")?;
-	src.file_mut()
-		.write_all(&[0x5Au8; (BLOCK_SIZE * 2) as usize])
-		.map_err(|e| BlockdiffError::io("Failed to write capability probe file", e))?;
-	sync_file_all(src.file(), src.path())?;
+	let mut src = TempOutput::create_next_to(&probe_anchor, "probe-src").ok()?;
+	src.file_mut().write_all(&[0x5Au8; (BLOCK_SIZE * 2) as usize]).ok()?;
+	sync_file_all(src.file(), src.path()).ok()?;
 
 	let src_raw = read_raw_fiemap(src.file(), src.path());
 	let block_map = matches!(&src_raw, Ok(exts) if !exts.is_empty() && check_unsafe_fiemap_flags(exts, probe_len).is_ok());
 
-	let mut dst = TempOutput::create_next_to(&probe_anchor, "probe-dst")?;
+	let mut dst = TempOutput::create_next_to(&probe_anchor, "probe-dst").ok()?;
 	let clone_ok = ficlone(src.file(), dst.file()).is_ok();
 	let mut shared_verified = false;
 	let mut rewrite_verified = false;
 
-	if block_map && clone_ok && is_safe_cow_fs(fs_magic) {
+	if block_map && clone_ok {
 		let _ = (|| -> Option<()> {
 			sync_file_all(dst.file(), dst.path()).ok()?;
 			// Step 1: pristine clone must have zero differing ranges against src.
@@ -504,11 +490,40 @@ fn probe_device_cow_divergence(
 		})();
 	}
 
-	let facts = ProbeFacts { block_map, clone_ok, shared_verified, rewrite_verified };
+	Some(ProbeFacts { block_map, clone_ok, shared_verified, rewrite_verified })
+}
+
+/// Self-proving CoW divergence probe cached per `(st_dev, fs_magic)`: clones a 2-block (8 KiB)
+/// file, verifies 0 diff ranges, overwrites block 1, syncs, re-reads both FIEMAPs, and requires
+/// `diff_ranges` to return exactly `[4096, 8192)`.
+///
+/// Only runs on allowlisted CoW filesystems (`xfs`, `btrfs`). If `dir` is not writable (for
+/// example mode `0555`), returns unverified `ProbeFacts::default()` without poisoning the device
+/// cache so callers fall back cleanly to the content engine.
+fn probe_device_cow_divergence(dir: &Path, dev: u64, fs_magic: i64) -> ProbeFacts {
+	if !is_safe_cow_fs(fs_magic) {
+		return ProbeFacts::default();
+	}
+	static CACHE: OnceLock<Mutex<HashMap<(u64, i64), ProbeFacts>>> = OnceLock::new();
+	let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+	if let Ok(guard) = cache.lock()
+		&& let Some(&known) = guard.get(&(dev, fs_magic))
+	{
+		return known;
+	}
+
+	let Some(facts) = probe_dir_uncached(dir, fs_magic) else {
+		return ProbeFacts::default();
+	};
 	if let Ok(mut guard) = cache.lock() {
 		guard.insert((dev, fs_magic), facts);
 	}
-	Ok(facts)
+	facts
+}
+
+#[cfg(test)]
+pub(crate) fn probe_dir_uncached_for_test(dir: &Path) -> Option<ProbeFacts> {
+	probe_dir_uncached(dir, XFS_SUPER_MAGIC)
 }
 
 /// Probes FIEMAP, FICLONE, and CoW block-divergence semantics on `dir`.
@@ -517,7 +532,7 @@ pub fn probe(dir: &Path) -> Result<CapabilityReport, BlockdiffError> {
 	let dir_dev = std::fs::metadata(dir)
 		.map_err(|e| BlockdiffError::io(format!("Failed to stat '{}'", dir.display()), e))?
 		.dev();
-	let facts = probe_device_cow_divergence(dir, dir_dev, info.magic)?;
+	let facts = probe_device_cow_divergence(dir, dir_dev, info.magic);
 	let (recommended_engine, reason) =
 		select_engine(TargetOs::Linux, info.fs_type, &facts, EngineRequest::Auto)?;
 
@@ -607,8 +622,26 @@ pub fn create_diff_metadata(
 	}
 
 	let target_fs = statfs_fd(target.as_raw_fd(), target_path)?;
+	if !is_safe_cow_fs(target_fs.magic) {
+		let _ = select_engine(
+			TargetOs::Linux,
+			target_fs.fs_type,
+			&ProbeFacts::default(),
+			EngineRequest::MetadataOnly,
+		)?;
+	}
 	let dir = crate::atomic_file::parent_dir_of(target_path);
-	let facts = probe_device_cow_divergence(dir, target_meta.dev(), target_fs.magic)?;
+	let mut facts = probe_device_cow_divergence(dir, target_meta.dev(), target_fs.magic);
+	// If the target lives on a read-only mount/directory while the output directory is writable on
+	// the same filesystem device, probe in the output directory instead.
+	if !facts.rewrite_verified {
+		let out_dir = crate::atomic_file::parent_dir_of(bdiff_output);
+		if let Ok(out_meta) = std::fs::metadata(out_dir)
+			&& out_meta.dev() == target_meta.dev()
+		{
+			facts = probe_device_cow_divergence(out_dir, target_meta.dev(), target_fs.magic);
+		}
+	}
 	let _ = select_engine(TargetOs::Linux, target_fs.fs_type, &facts, EngineRequest::MetadataOnly)?;
 	check_not_xfs_realtime(&target, target_path, target_fs.magic)?;
 

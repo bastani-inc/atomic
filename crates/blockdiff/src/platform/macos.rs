@@ -82,7 +82,9 @@ mod tests {
 	use std::os::macos::fs::MetadataExt;
 
 	use super::*;
-	use crate::{ApplyOptions, CreateOptions, EngineRequest, apply_diff, create_diff};
+	use crate::{
+		ApplyOptions, CaptureEngine, CreateOptions, EngineRequest, apply_diff, create_diff,
+	};
 
 	const F_LOG2PHYS_EXT: libc::c_int = 65;
 

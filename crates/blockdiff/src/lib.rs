@@ -556,7 +556,8 @@ mod tests {
 		.unwrap_err();
 		assert_eq!(err.code(), "BASE_SIZE_MISMATCH");
 
-		// Omitting --base when header.base_size > 0 must also be refused with BASE_SIZE_MISMATCH.
+		// Omitting --base when header.base_size > 0 must be refused with BASE_SIZE_MISMATCH and
+		// must NOT suggest `--no-base` in the error message (would silently produce zeros on a VM image).
 		let no_base_err = apply_diff(&ApplyOptions {
 			bdiff_input: &bdiff,
 			target_file: &restored,
@@ -567,7 +568,8 @@ mod tests {
 		})
 		.unwrap_err();
 		assert_eq!(no_base_err.code(), "BASE_SIZE_MISMATCH");
-		assert!(no_base_err.to_string().contains("--no-base"));
+		assert!(no_base_err.to_string().contains("--base"));
+		assert!(!no_base_err.to_string().contains("--no-base"));
 
 		// Even with allow_no_base: true, a diff whose base_size != target_size is refused so
 		// mistaken --no-base on a real delta diff cannot silently produce wrong bytes.
@@ -656,10 +658,103 @@ mod tests {
 		.unwrap();
 		assert_eq!(fs::read(&large_out).unwrap(), large_target_bytes);
 
-		// Large sparse base (10 GiB apparent, 8 KiB allocated) on non-reflink FS preserves holes on apply.
+		// Large sparse base and target (10 GiB apparent, 8 KiB allocated) on non-reflink FS:
+		// content create skips sparse holes in < 2s, emits byte-identical output to a dense zero-filled
+		// file, and apply preserves holes without materializing 10 GiB on disk.
 		#[cfg(target_os = "linux")]
 		{
 			use std::io::{Seek, SeekFrom};
+			// 1. Byte-identical comparison: sparse 2 MiB file vs dense zero-filled 2 MiB file.
+			let eq_size = 2u64 * 1024 * 1024 + 333;
+			let sparse_base = dir.join("eq_sparse_base.img");
+			let sparse_target = dir.join("eq_sparse_target.img");
+			let dense_base = dir.join("eq_dense_base.img");
+			let dense_target = dir.join("eq_dense_target.img");
+			{
+				let mut f = fs::File::create(&sparse_base).unwrap();
+				f.set_len(eq_size).unwrap();
+				f.seek(SeekFrom::Start(4096 * 10)).unwrap();
+				f.write_all(&[0x11u8; 4096]).unwrap();
+				f.seek(SeekFrom::Start(1024 * 1024)).unwrap();
+				f.write_all(&[0x22u8; 8192]).unwrap();
+			}
+			{
+				let mut f = fs::File::create(&sparse_target).unwrap();
+				f.set_len(eq_size).unwrap();
+				f.seek(SeekFrom::Start(4096 * 10)).unwrap();
+				f.write_all(&[0x11u8; 4096]).unwrap();
+				f.seek(SeekFrom::Start(4096 * 50)).unwrap();
+				f.write_all(&[0x33u8; 4096]).unwrap();
+				f.seek(SeekFrom::Start(eq_size - 100)).unwrap();
+				f.write_all(&[0x44u8; 100]).unwrap();
+			}
+			// Dense copies materialize every zero byte explicitly (no sparse holes).
+			fs::write(&dense_base, fs::read(&sparse_base).unwrap()).unwrap();
+			fs::write(&dense_target, fs::read(&sparse_target).unwrap()).unwrap();
+
+			let bdiff_sparse_base = dir.join("eq_sparse_with_base.bdiff");
+			let bdiff_dense_base = dir.join("eq_dense_with_base.bdiff");
+			create_diff(&CreateOptions {
+				bdiff_output: &bdiff_sparse_base,
+				target_file: &sparse_target,
+				base_file: Some(&sparse_base),
+				engine: EngineRequest::Content,
+				base_block_hashes: None,
+				base_size: None,
+				verify: true,
+			})
+			.unwrap();
+			create_diff(&CreateOptions {
+				bdiff_output: &bdiff_dense_base,
+				target_file: &dense_target,
+				base_file: Some(&dense_base),
+				engine: EngineRequest::Content,
+				base_block_hashes: None,
+				base_size: None,
+				verify: true,
+			})
+			.unwrap();
+			assert_eq!(fs::read(&bdiff_sparse_base).unwrap(), fs::read(&bdiff_dense_base).unwrap());
+
+			let bdiff_sparse_zero = dir.join("eq_sparse_zero.bdiff");
+			let bdiff_dense_zero = dir.join("eq_dense_zero.bdiff");
+			create_diff(&CreateOptions {
+				bdiff_output: &bdiff_sparse_zero,
+				target_file: &sparse_target,
+				base_file: None,
+				engine: EngineRequest::Content,
+				base_block_hashes: None,
+				base_size: None,
+				verify: true,
+			})
+			.unwrap();
+			create_diff(&CreateOptions {
+				bdiff_output: &bdiff_dense_zero,
+				target_file: &dense_target,
+				base_file: None,
+				engine: EngineRequest::Content,
+				base_block_hashes: None,
+				base_size: None,
+				verify: true,
+			})
+			.unwrap();
+			assert_eq!(fs::read(&bdiff_sparse_zero).unwrap(), fs::read(&bdiff_dense_zero).unwrap());
+
+			let dense_hashes = compute_block_hashes(&dense_base).unwrap();
+			let bdiff_sparse_hash = dir.join("eq_sparse_hash.bdiff");
+			create_diff(&CreateOptions {
+				bdiff_output: &bdiff_sparse_hash,
+				target_file: &sparse_target,
+				base_file: None,
+				engine: EngineRequest::Content,
+				base_block_hashes: Some(&dense_hashes.block_hashes),
+				base_size: Some(dense_hashes.file_size),
+				verify: true,
+			})
+			.unwrap();
+			assert_eq!(fs::read(&bdiff_sparse_hash).unwrap(), fs::read(&bdiff_dense_base).unwrap());
+
+			// 2. 10 GiB sparse create + apply timing and hole-preservation check.
 			let sp_base = dir.join("sparse_base.img");
 			let sp_target = dir.join("sparse_target.img");
 			let sp_bdiff = dir.join("sparse.bdiff");
@@ -681,14 +776,25 @@ mod tests {
 				ft.write_all(&[0xCDu8; 4096]).unwrap();
 				ft.sync_all().unwrap();
 			}
-			let mut sp_hdr = serialize_header(&BDiffHeader::new(
-				sp_size,
-				sp_size,
-				vec![DiffRange { logical_offset: 4096 * 100, length: 4096 }],
-			))
+			let t0 = std::time::Instant::now();
+			let sp_created = create_diff(&CreateOptions {
+				bdiff_output: &sp_bdiff,
+				target_file: &sp_target,
+				base_file: Some(&sp_base),
+				engine: EngineRequest::Content,
+				base_block_hashes: None,
+				base_size: None,
+				verify: true,
+			})
 			.unwrap();
-			sp_hdr.extend_from_slice(&[0xCDu8; 4096]);
-			fs::write(&sp_bdiff, &sp_hdr).unwrap();
+			assert!(
+				t0.elapsed() < std::time::Duration::from_secs(2),
+				"10 GiB sparse content create should skip holes quickly, took {:?}",
+				t0.elapsed()
+			);
+			assert_eq!(sp_created.range_count, 1);
+			assert_eq!(sp_created.diff_data_bytes, 4096);
+
 			apply_diff(&ApplyOptions {
 				bdiff_input: &sp_bdiff,
 				target_file: &sp_out,
@@ -776,6 +882,58 @@ mod tests {
 		assert!(orphan.exists());
 		atomic_file::reap_stale_siblings(&dir);
 		assert!(!orphan.exists());
+
+		// Read-only target directory (mode 0555) with output in a writable directory must probe
+		// cleanly and succeed under EngineRequest::Auto via content fallback rather than failing with EACCES.
+		#[cfg(target_os = "linux")]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			let ro_dir = dir.join("readonly_target_dir");
+			let writable_out = dir.join("ro_out.bdiff");
+			let writable_restored = dir.join("ro_restored.bin");
+			fs::create_dir_all(&ro_dir).unwrap();
+			let ro_target = ro_dir.join("target.bin");
+			fs::write(&ro_target, vec![0x5Au8; 8192]).unwrap();
+			fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+			let uncached_probe = platform::linux::probe_dir_uncached_for_test(&ro_dir);
+			let probe_res = probe_capabilities(&ro_dir);
+			let create_res = create_diff(&CreateOptions {
+				bdiff_output: &writable_out,
+				target_file: &ro_target,
+				base_file: None,
+				engine: EngineRequest::Auto,
+				base_block_hashes: None,
+				base_size: None,
+				verify: true,
+			});
+
+			// Restore permissions before asserting so cleanup always succeeds.
+			let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755));
+
+			// When running non-root, uncached probe on a 0555 directory cannot write probe files
+			// and returns None (treated as unverified ProbeFacts::default()), never failing with EACCES.
+			if unsafe { libc::geteuid() } != 0 {
+				assert!(uncached_probe.is_none());
+			}
+			let cap = probe_res.unwrap();
+			assert!(matches!(
+				cap.recommended_engine,
+				CaptureEngine::Content | CaptureEngine::MetadataOnly
+			));
+			let created = create_res.unwrap();
+			assert_eq!(created.target_size, 8192);
+			apply_diff(&ApplyOptions {
+				bdiff_input: &writable_out,
+				target_file: &writable_restored,
+				base_file: None,
+				expected_base_sha256: None,
+				allow_no_base: false,
+				verify: true,
+			})
+			.unwrap();
+			assert_eq!(fs::read(&writable_restored).unwrap(), vec![0x5Au8; 8192]);
+		}
 
 		let _ = fs::remove_dir_all(&dir);
 	}

@@ -54,25 +54,29 @@ const HELP = `Usage:
 Commands:
   create  Create a block-level diff (.bdiff) from <target_file>, optionally against --base <base_file>.
           Without --base, compactifies a sparse file by storing only its non-zero blocks (base_size=0).
-          On XFS (reflink=1) and btrfs (Linux) or ReFS 4 KiB (Windows), create operates on filesystem
-          metadata and reflinks changed blocks without reading file data. Pass --verify to read back
-          and SHA-256 hash the written .bdiff so unreadable storage blocks fail immediately.
+          On probe-verified Linux XFS (reflink=1) and btrfs, create operates on filesystem metadata
+          and reflinks changed blocks without reading file data; macOS, Windows, and other Linux
+          filesystems use portable 4 KiB content diffing. Pass --verify to read back and SHA-256 hash
+          the output before publishing so unreadable storage blocks fail immediately.
   apply   Rebuild <target_file> from <bdiff_input> and an optional --base <base_file>.
           Validates the .bdiff header and base file size (and optional SHA-256) before writing,
           builds into a temporary file, syncs it, and renames it atomically into place.
-          Refuses a missing --base when header base_size > 0 unless --no-base is passed (only valid
-          for self-contained compact diffs such as upstream blockdiff's no-base output).
-  view    Inspect a .bdiff header and range table, or a regular file's filesystem extents.
+          Refuses a missing --base when header base_size > 0 unless --no-base is passed.
+          WARNING: --no-base is a user assertion valid ONLY for self-contained compact diffs created
+          without --base (such as upstream blockdiff's no-base output); passing it on a delta diff
+          produces zeros for unchanged blocks.
+  view    Inspect a .bdiff header and range table, or (on Linux) a regular file's FIEMAP extents.
           Pass an optional hex [offset] (such as 0x10000) to highlight the containing range.
   probe   Probe [dir] (default: current directory) and report filesystem capabilities and the
           blockdiff engine tier Atomic will choose for it.
 
 Options:
   --base <path>                 Base file to diff against (create) or apply onto (apply)
-  --no-base                     (apply) Apply without a base even if header base_size > 0
-                                (only for self-contained compact diffs, e.g. upstream blockdiff)
-  --engine <mode>               (create) auto (default), metadata-only, clone-base, or content
-  --verify                      (create, apply) Read back and SHA-256 hash the output file
+  --no-base                     (apply) Apply without a base when header base_size == target_size
+                                (ONLY for self-contained compact diffs created without --base)
+  --engine <mode>               (create) auto (default), metadata-only (Linux XFS reflink=1 / btrfs),
+                                or content (clone-base is reserved and unavailable in this release)
+  --verify                      (create, apply) Read back and SHA-256 hash the output before publishing
   --expected-base-sha256 <hex>  (apply) Require base file SHA-256 to match before writing output
   --json                        Print machine-readable JSON to stdout`;
 

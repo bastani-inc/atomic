@@ -110,7 +110,9 @@ mod tests {
 	use std::io::{Seek, SeekFrom, Write};
 
 	use super::*;
-	use crate::{ApplyOptions, CreateOptions, EngineRequest, apply_diff, create_diff};
+	use crate::{
+		ApplyOptions, CaptureEngine, CreateOptions, EngineRequest, apply_diff, create_diff,
+	};
 
 	#[test]
 	fn windows_content_round_trip_after_immediate_in_place_write_and_readonly_source() {
@@ -180,9 +182,12 @@ mod tests {
 		.unwrap_err();
 		assert_eq!(err.code(), "UNSUPPORTED");
 
-		let mut rw = fs::metadata(&target).unwrap().permissions();
-		rw.set_readonly(false);
-		let _ = fs::set_permissions(&target, rw);
+		#[allow(clippy::permissions_set_readonly_false)]
+		{
+			let mut rw = fs::metadata(&target).unwrap().permissions();
+			rw.set_readonly(false);
+			let _ = fs::set_permissions(&target, rw);
+		}
 		let _ = fs::remove_dir_all(&dir);
 	}
 }

@@ -179,9 +179,11 @@ describe("atomic blockdiff CLI", () => {
 		assert.deepEqual(readFileSync(join(dir, "restored.img")), targetBytes);
 
 		// Apply without --base when header expects a non-empty base exits 1 with BASE_SIZE_MISMATCH
+		// and does not suggest --no-base in the error message.
 		assert.equal(await run(["apply", "snap.bdiff", "missing-base.img"]), 1);
 		assert.ok(err.includes("Error (BASE_SIZE_MISMATCH):"));
-		assert.ok(err.includes("--no-base"));
+		assert.ok(err.includes("--base"));
+		assert.ok(!err.includes("--no-base"));
 
 		// Upstream-style compact .bdiff (base_size == target_size) restores with explicit --no-base
 		const compactBuf = Buffer.alloc(4096 + 4096);

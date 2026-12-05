@@ -1,4 +1,6 @@
-Third-Party Notice for crates/blockdiff
+LicenseRef-blockdiff — Third-Party Provenance Notice for crates/blockdiff
+
+This file is the notice referenced by `LicenseRef-blockdiff`.
 
 This crate is derived from CognitionAI/blockdiff:
   Source repository: https://github.com/CognitionAI/blockdiff

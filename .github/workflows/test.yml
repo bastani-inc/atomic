@@ -238,6 +238,9 @@ jobs:
           "$python" -m pip install --disable-pip-version-check --no-input --retries 5 --timeout 30 \
             --no-deps --only-binary=:all: --require-hashes --requirement "$requirements" ${system_packages[@]+"${system_packages[@]}"}
           "$python" -I -c "import sys, yaml; print('PyYAML', yaml.__version__, 'from', yaml.__file__); sys.exit(yaml.__version__ != '6.0.4')"
+      - name: Rust blockdiff tests (macOS / Windows)
+        if: matrix.binary_platform != 'linux-x64'
+        run: cargo test --locked -p blockdiff --lib -- --nocapture
       - name: Unit tests
         env:
           # The skill-creator tests that need PyYAML fail instead of skipping when it is missing.
@@ -1134,6 +1137,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           lfs: false
+          persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.5
