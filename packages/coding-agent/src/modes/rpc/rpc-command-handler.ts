@@ -26,6 +26,7 @@ import { getSkillCatalog } from "../../core/skill-catalog.ts";
 import {
 	isSnapshotConfigError,
 	isSnapshotStoreError,
+	SnapshotConfigError,
 	type SnapshotCredential,
 	validateHostCredential,
 } from "../../core/snapshot-storage/index.js";
@@ -35,7 +36,7 @@ import {
 	listSnapshotGenerations,
 	readChainMarker,
 	resolveEffectiveSnapshotConfig,
-	resolveEffectiveSnapshotEnabledRequest,
+	resolveEffectiveSnapshotsOnRequest,
 	resolveWorktreeStateDir,
 	rollbackSnapshot,
 	type SnapshotSdkOptions,
@@ -209,7 +210,7 @@ export function createRpcCommandHandler({
 	const bashOwners = new RpcBashRequestOwners(output);
 	let agentPanelShowing = false;
 	let rpcSnapshotsOverride: {
-		enabled?: boolean;
+		on?: boolean;
 		storage?: string;
 		chain?: string;
 		credential?: SnapshotCredential;
@@ -251,9 +252,9 @@ export function createRpcCommandHandler({
 				// No disk-image chain marker yet: leave `last` unset.
 			}
 			return {
-				enabled: cfg.enabled,
+				on: cfg.on,
 				active: cfg.active,
-				source: cfg.enabledSource,
+				source: cfg.onSource,
 				...(cfg.storage !== undefined ? { storage: cfg.storage } : {}),
 				...(cfg.storageType !== undefined ? { storageType: cfg.storageType } : {}),
 				storageSource: cfg.storageSource,
@@ -268,9 +269,9 @@ export function createRpcCommandHandler({
 			};
 		} catch (error) {
 			const snapErr = toSnapshotError(error);
-			const request = await resolveEffectiveSnapshotEnabledRequest(layers);
+			const request = await resolveEffectiveSnapshotsOnRequest(layers);
 			return {
-				enabled: request.enabled,
+				on: request.on,
 				active: false,
 				source: request.source,
 				storageSource: "default",
@@ -825,8 +826,18 @@ export function createRpcCommandHandler({
 				if (command.persist !== undefined && typeof command.persist !== "boolean") {
 					return createRpcErrorResponse(id, "set_snapshots", "Invalid persist option: expected boolean.");
 				}
-				if (command.enabled !== undefined && typeof command.enabled !== "boolean") {
-					return createRpcErrorResponse(id, "set_snapshots", "Invalid enabled option: expected boolean.");
+				if ("enabled" in command) {
+					const renamed = new SnapshotConfigError({
+						code: "invalid-setting",
+						source: "rpc",
+						field: "set_snapshots.enabled",
+						summary: "The set_snapshots option `enabled` is named `on`",
+						hint: "Send `on: true` to turn worktree snapshots on, or `on: false` to turn them off.",
+					});
+					return createRpcErrorResponse(id, "set_snapshots", renamed.message, renamed);
+				}
+				if (command.on !== undefined && typeof command.on !== "boolean") {
+					return createRpcErrorResponse(id, "set_snapshots", "Invalid on option: expected boolean.");
 				}
 				if (command.storage !== undefined && command.storage !== null && typeof command.storage !== "string") {
 					return createRpcErrorResponse(
@@ -840,7 +851,7 @@ export function createRpcCommandHandler({
 				}
 				try {
 					const nextRpcOverride: typeof rpcSnapshotsOverride = { ...rpcSnapshotsOverride };
-					if (command.enabled !== undefined) nextRpcOverride.enabled = command.enabled;
+					if (command.on !== undefined) nextRpcOverride.on = command.on;
 					if (command.storage === null) delete nextRpcOverride.storage;
 					else if (command.storage !== undefined) nextRpcOverride.storage = command.storage;
 					if (command.chain === null) delete nextRpcOverride.chain;
@@ -868,10 +879,10 @@ export function createRpcCommandHandler({
 						nextRpcOverride.credential = validated.credential;
 					}
 					if (command.persist === true) {
-						if (command.enabled !== undefined || command.storage !== undefined || command.chain !== undefined) {
+						if (command.on !== undefined || command.storage !== undefined || command.chain !== undefined) {
 							session.settingsManager.setSnapshotStorageSettings(
 								{
-									...(command.enabled !== undefined ? { enabled: command.enabled } : {}),
+									...(command.on !== undefined ? { on: command.on } : {}),
 									...(command.storage !== undefined ? { storage: command.storage } : {}),
 									...(command.chain !== undefined ? { chain: command.chain } : {}),
 								},

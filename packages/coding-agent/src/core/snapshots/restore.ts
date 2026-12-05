@@ -209,7 +209,7 @@ async function restoreSnapshotAttempt(
 		return { status: "conversation-only", why: "error", message: err.message, error: err };
 	}
 
-	if (!config.enabled) {
+	if (!config.on) {
 		return {
 			status: "conversation-only",
 			why: "snapshots-off",
@@ -1090,7 +1090,7 @@ export async function forkSnapshot(options: ForkSnapshotOptions): Promise<ForkSn
 			reason: "manual",
 			imagePath: options.imagePath,
 			baseImagePath: options.baseImagePath,
-			snapshots: { ...(options.snapshots ?? {}), enabled: true, chain: targetChain },
+			snapshots: { ...(options.snapshots ?? {}), on: true, chain: targetChain },
 			mountController: options.mountController,
 			agentDir: options.agentDir,
 			env: options.env,
@@ -1386,7 +1386,7 @@ export async function forkSnapshot(options: ForkSnapshotOptions): Promise<ForkSn
 				imagePath: options.imagePath,
 				expect: options.expect,
 				verifyBase: options.verifyBase,
-				snapshots: { ...(options.snapshots ?? {}), enabled: true, storage: targetConfig.storage },
+				snapshots: { ...(options.snapshots ?? {}), on: true, storage: targetConfig.storage },
 				mountController: options.mountController,
 				agentDir: options.agentDir,
 				env: options.env,

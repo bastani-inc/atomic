@@ -592,7 +592,7 @@ describe("lazy removal of snapshot data from 0.10.31", () => {
 			sessionManager: sm,
 			noTools: "all",
 			builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
-			snapshots: { enabled: false },
+			snapshots: { on: false },
 		});
 		try {
 			// Neither open nor createAgentSession deletes/tombstones legacy entries on the startup path!
@@ -755,7 +755,7 @@ describe("lazy removal of snapshot data from 0.10.31", () => {
 					model,
 					noTools: "all",
 					builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
-					snapshots: { enabled: true, storage: storageUrl },
+					snapshots: { on: true, storage: storageUrl },
 				});
 				try {
 					// Before the first prompt: ZERO writes to SQLite (legacy entry is still unswept) and honest older-format wording!
@@ -833,7 +833,7 @@ describe("lazy removal of snapshot data from 0.10.31", () => {
 					model,
 					noTools: "all",
 					builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
-					snapshots: { enabled: true, storage: storageUrl },
+					snapshots: { on: true, storage: storageUrl },
 				});
 				try {
 					const reopenedRestore = reopened.snapshotRestore;

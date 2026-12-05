@@ -117,14 +117,14 @@ const STORAGE_SURFACES: Readonly<Record<SnapshotConfigSource, StorageSurface>> =
 		turnOff: "leave out --snapshots",
 	},
 	sdk: {
-		turnedOnBy: "by the SDK option snapshots.enabled",
+		turnedOnBy: "by the SDK option snapshots.on",
 		setStorage: "the SDK option snapshots.storage",
-		turnOff: "pass snapshots.enabled: false",
+		turnOff: "pass snapshots.on: false",
 	},
 	rpc: {
 		turnedOnBy: "by the RPC command set_snapshots",
 		setStorage: "the RPC command set_snapshots",
-		turnOff: "send set_snapshots with enabled: false",
+		turnOff: "send set_snapshots with on: false",
 	},
 };
 

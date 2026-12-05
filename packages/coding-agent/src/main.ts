@@ -355,7 +355,7 @@ export async function main(argv: string[], options?: MainOptions) {
 	}
 	if (parsed.debug) setEnvValue(ENV_DEBUG, "1");
 	setCliSnapshotFlags({
-		...(parsed.snapshotsEnabled !== undefined ? { enabled: parsed.snapshotsEnabled } : {}),
+		...(parsed.snapshotsEnabled !== undefined ? { on: parsed.snapshotsEnabled } : {}),
 		...(parsed.snapshotsStorage !== undefined ? { storage: parsed.snapshotsStorage } : {}),
 		...(parsed.snapshotsCredentialFile !== undefined ? { credentialFile: parsed.snapshotsCredentialFile } : {}),
 		...(parsed.snapshotsBaseStorage !== undefined ? { baseStorage: parsed.snapshotsBaseStorage } : {}),

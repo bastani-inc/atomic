@@ -193,7 +193,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		const mock = createMockMountController();
 		const baseSize = 16 * 1024 * 1024; // 16 MiB sparse mock disk image
 		const snapshots = {
-			enabled: true,
+			on: true,
 			storage: fileUrl(storeDir),
 			baseCacheDir,
 			imageDir,
@@ -506,7 +506,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		const mock = createMockMountController();
 		const baseSize = 16 * 1024 * 1024;
 		const snapshotsA = {
-			enabled: true,
+			on: true,
 			storage: fileUrl(storeDir),
 			baseCacheDir: baseCacheA,
 			imageDir: imageDirA,
@@ -632,7 +632,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		const mock = createMockMountController();
 		const baseSize = 16 * 1024 * 1024;
 		const snapshots = {
-			enabled: true,
+			on: true,
 			storage: fileUrl(storeDir),
 			baseCacheDir,
 			imageDir,
@@ -771,20 +771,20 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		);
 		assert.equal(statusCode, 0);
 		const parsedStatus = JSON.parse(statusOut.join("\n")) as {
-			enabled: boolean;
+			on: boolean;
 			imageFormat: string;
 			compression: string;
 			imageSizeBytes: number;
 			maxDiffBytes: number;
 			last?: { snapshotId: string; baseId: string };
 		};
-		assert.equal(parsedStatus.enabled, true);
+		assert.equal(parsedStatus.on, true);
 		assert.equal(parsedStatus.imageFormat, platformImageFormat());
 		assert.equal(parsedStatus.compression, "zstd");
 		assert.equal(parsedStatus.last?.baseId, prepared.base.baseId);
 
 		const sdkStatus = await snapshotStatus({ cwd: mountA, agentDir, snapshots, env: {} });
-		assert.equal(sdkStatus.enabled, true);
+		assert.equal(sdkStatus.on, true);
 		assert.equal(sdkStatus.source, "sdk");
 		assert.equal(sdkStatus.imageFormat, platformImageFormat());
 
@@ -794,7 +794,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 			agentDir,
 			noTools: "all",
 			builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
-			snapshots: { enabled: false },
+			snapshots: { on: false },
 		});
 		assert.equal(created.snapshotRestore?.status, "conversation-only");
 		assert.equal(await created.session.close({ snapshots: "skip" }), undefined);
@@ -834,7 +834,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		});
 
 		const snapshots = {
-			enabled: true,
+			on: true,
 			storage: fileUrl(storeDir),
 			baseCacheDir,
 			imageDir,
@@ -965,7 +965,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		const baseSize = 16 * 1024 * 1024;
 		const chunkSizeBytes = 64 * 1024; // 64 KiB logical buckets for crisp multi-bucket dedupe assertions
 		const snapshotsA = {
-			enabled: true,
+			on: true,
 			storage: fileUrl(storeA),
 			baseCacheDir,
 			imageDir,
@@ -1181,7 +1181,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		const baseSize = 16 * 1024 * 1024;
 		const chunkSizeBytes = 64 * 1024;
 		const snapshots = {
-			enabled: true,
+			on: true,
 			storage: fileUrl(storeDir),
 			baseCacheDir,
 			imageDir,
@@ -1396,7 +1396,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 			JSON.stringify({
 				resume: { setupCommand: "echo legacy" },
 				snapshots: {
-					enabled: true,
+					on: true,
 					storage: "file:///evil-user-store",
 					mountHelper: "/nonexistent/evil-user.sock",
 					fullEvery: 10,
@@ -1613,7 +1613,7 @@ while True:
 		const baseSize = 16 * 1024 * 1024;
 		const mockCreate = createMockMountController();
 		const snapshots = {
-			enabled: true,
+			on: true,
 			storage: fileUrl(storeDir),
 			baseCacheDir,
 			imageDir,
@@ -1805,7 +1805,7 @@ while True:
 			imageSizeBytes: baseSize,
 			envHash: "sha256:split-env",
 			snapshots: {
-				enabled: true,
+				on: true,
 				baseStorage: fileUrl(baseStoreDir),
 				baseCacheDir,
 				imageDir,
@@ -1817,7 +1817,7 @@ while True:
 		});
 
 		const splitSnapshots = {
-			enabled: true,
+			on: true,
 			storage: fileUrl(docStoreDir),
 			baseStorage: fileUrl(baseStoreDir),
 			baseCacheDir,
@@ -2028,7 +2028,7 @@ while True:
 		const prepared = await prepareSnapshotBase({
 			imageSizeBytes: baseSize,
 			snapshots: {
-				enabled: true,
+				on: true,
 				baseStorage: fileUrl(baseStoreDir),
 				baseCacheDir,
 				imageDir,
@@ -2039,7 +2039,7 @@ while True:
 			env: {},
 		});
 		const snapshots = {
-			enabled: true,
+			on: true,
 			storage: fileUrl(docStoreDir),
 			baseStorage: fileUrl(baseStoreDir),
 			baseCacheDir,

@@ -245,7 +245,7 @@ export abstract class RpcClientApi {
 		);
 	}
 	async setSnapshots(options: {
-		readonly enabled?: boolean;
+		readonly on?: boolean;
 		readonly storage?: string | null;
 		readonly chain?: string | null;
 		readonly credential?: import("../../core/snapshot-storage/types.js").SnapshotCredential;
@@ -255,7 +255,7 @@ export abstract class RpcClientApi {
 		return this.data(
 			await this.request({
 				type: "set_snapshots",
-				...(options.enabled === undefined ? {} : { enabled: options.enabled }),
+				...(options.on === undefined ? {} : { on: options.on }),
 				...(options.storage === undefined ? {} : { storage: options.storage }),
 				...(options.chain === undefined ? {} : { chain: options.chain }),
 				...(options.credential === undefined ? {} : { credential: options.credential }),

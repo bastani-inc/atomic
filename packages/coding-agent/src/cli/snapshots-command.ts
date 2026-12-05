@@ -136,7 +136,7 @@ function errorPayload(error: unknown): { readonly code: string; readonly message
 
 /** Every key `atomic snapshots status --json` prints, so a missing value is an explicit `null`, never a missing key. */
 const STATUS_JSON_KEYS = [
-	"enabled",
+	"on",
 	"active",
 	"source",
 	"configError",
@@ -265,7 +265,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 		let check = false;
 		let asJson = false;
 		const cliLayer: {
-			enabled?: boolean;
+			on?: boolean;
 			storage?: string;
 			baseStorage?: string;
 			chain?: string;
@@ -277,8 +277,8 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			const arg = args[i]!;
 			if (arg === "--check") check = true;
 			else if (arg === "--json") asJson = true;
-			else if (arg === "--snapshots") cliLayer.enabled = true;
-			else if (arg === "--no-snapshots") cliLayer.enabled = false;
+			else if (arg === "--snapshots") cliLayer.on = true;
+			else if (arg === "--no-snapshots") cliLayer.on = false;
 			else if (arg === "--storage" || arg === "--snapshots-storage") {
 				cliLayer.storage = parseFlagValue(args, i, arg);
 				i += 1;
@@ -369,7 +369,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				),
 			);
 		} else {
-			if (liveStatus.enabled && !liveStatus.active) {
+			if (liveStatus.on && !liveStatus.active) {
 				const storageState =
 					liveStatus.configError?.code === "no-storage" || liveStatus.configError === undefined
 						? "not configured"
@@ -378,7 +378,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 							: `invalid (${liveStatus.configError.code})`;
 				out(`Requested: on (${requestLabel}) · Storage: ${storageState} · Snapshots: off, nothing is being saved`);
 			} else if (
-				!liveStatus.enabled &&
+				!liveStatus.on &&
 				liveStatus.removedSettings?.some((removed) => removed.key === "snapshots.enabled")
 			) {
 				out("Requested: off (snapshots.enabled from Atomic 0.10 is ignored) · Snapshots: off");
@@ -389,7 +389,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				out(
 					`Snapshot storage: ${liveStatus.storage} (${liveStatus.storageType}, from ${formatSnapshotSettingSource(liveStatus.storageSource ?? "default", sourcePaths)})`,
 				);
-			} else if (!liveStatus.enabled) {
+			} else if (!liveStatus.on) {
 				out("Snapshot storage: not configured");
 			}
 			if (liveStatus.configError !== undefined) out(liveStatus.configError.message);
@@ -410,7 +410,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 						`maxDiffBytes ${formatBytesHuman(liveStatus.maxDiffBytes)} (${formatSnapshotSettingSource(liveStatus.maxDiffBytesSource ?? "default", sourcePaths)})`,
 				);
 			}
-			if (liveStatus.enabled && liveStatus.turnEndNote) out(liveStatus.turnEndNote);
+			if (liveStatus.on && liveStatus.turnEndNote) out(liveStatus.turnEndNote);
 			if (liveStatus.mountHelper) out(`Mount helper: ${liveStatus.mountHelper}`);
 			if (liveStatus.behind) {
 				out(
@@ -460,7 +460,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			if (checkError !== undefined) errOut(`Check failed: ${checkError.message}`);
 		}
 
-		if (check && (checkError !== undefined || !probe?.ok || (liveStatus.enabled && !liveStatus.active))) return 1;
+		if (check && (checkError !== undefined || !probe?.ok || (liveStatus.on && !liveStatus.active))) return 1;
 		return 0;
 	}
 
@@ -496,14 +496,14 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				{ requireStorageWhenEnabled: false },
 			);
 			if (!resolved.storage) {
-				errOut(`Snapshots weren't turned on. ${snapshotStorageError({ ...resolved, enabled: false }).message}`);
+				errOut(`Snapshots weren't turned on. ${snapshotStorageError({ ...resolved, on: false }).message}`);
 				return 1;
 			}
 		}
 
 		settings.setSnapshotStorageSettings(
 			{
-				enabled: true,
+				on: true,
 				...(canonicalStorage !== undefined ? { storage: canonicalStorage } : {}),
 			},
 			scope,
@@ -535,7 +535,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 		}
 		if (!effective.active) {
 			out(
-				`Requested: on (${formatSnapshotSettingSource(effective.enabledSource, { agentDir: context.agentDir, cwd: context.cwd })}) · Snapshots: off, nothing is being saved`,
+				`Requested: on (${formatSnapshotSettingSource(effective.onSource, { agentDir: context.agentDir, cwd: context.cwd })}) · Snapshots: off, nothing is being saved`,
 			);
 		}
 		return 0;
@@ -558,7 +558,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			errOut(`Error: ${refusal}`);
 			return 1;
 		}
-		settings.setSnapshotStorageSettings({ enabled: false }, scope);
+		settings.setSnapshotStorageSettings({ on: false }, scope);
 		await settings.flush();
 		out(`Snapshots turned off in ${scope} settings.`);
 		return 0;

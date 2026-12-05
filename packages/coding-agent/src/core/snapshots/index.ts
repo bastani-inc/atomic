@@ -38,7 +38,7 @@ export {
 	prepareSnapshotBase,
 	resolveChainKey,
 	resolveEffectiveSnapshotConfig,
-	resolveEffectiveSnapshotEnabledRequest,
+	resolveEffectiveSnapshotsOnRequest,
 	saveSnapshot,
 	saveSnapshotInternal,
 	setCliSnapshotFlags,

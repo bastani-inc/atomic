@@ -319,10 +319,10 @@ describe("snapshot storage URL parsing, key validation, and error redaction", ()
 			projectSettings: { on: false, storage: "s3://proj-bucket/p" },
 			projectTrusted: true,
 			env: { ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_STORAGE: "gs://env-bucket/e" },
-			cli: { enabled: false },
+			cli: { on: false },
 		});
-		assert.equal(res.enabled, false);
-		assert.equal(res.enabledSource, "cli");
+		assert.equal(res.on, false);
+		assert.equal(res.onSource, "cli");
 		assert.equal(res.storage, "gs://env-bucket/e");
 		assert.equal(res.storageSource, "env");
 		assert.equal("removedNotices" in res, false);

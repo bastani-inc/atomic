@@ -60,7 +60,7 @@ const SnapshotSettingsSchema = Type.Object({
 		Type.Boolean({
 			description:
 				"Turn worktree snapshots on. They are saved only when snapshots.storage is also set. `atomic snapshots on` and `off` write this key.",
-			default: SETTINGS_DEFAULTS.snapshots.enabled,
+			default: SETTINGS_DEFAULTS.snapshots.on,
 		}),
 	),
 	enabled: Type.Optional(
