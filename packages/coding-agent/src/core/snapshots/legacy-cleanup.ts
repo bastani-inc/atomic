@@ -124,8 +124,17 @@ export interface LegacyBackgroundSweepOptions {
 	readonly maxBlobsPerPass?: number;
 	readonly scanPageSize?: number;
 	readonly maxScanPages?: number;
-	/** SQL stores: at most this many old entries replaced in one transaction (default 32). */
+	/** SQL stores: at most this many old entries replaced in one transaction (default 8 on SQLite, 32 on PostgreSQL). */
 	readonly maxEntriesPerTransaction?: number;
+	/**
+	 * SQL stores: after each of its transactions the pass waits this many times as long as the transaction took (default
+	 * 1), so a session's own writes get the database at least half the time while the cleanup runs. 0 does not wait.
+	 */
+	readonly pauseFactor?: number;
+}
+
+function pause(ms: number): Promise<void> {
+	return ms <= 0 ? Promise.resolve() : new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /**
@@ -189,6 +198,14 @@ export async function sweepLegacySnapshotsBackgroundInSql(
 	const maxBlobsPerPass = options.maxBlobsPerPass ?? 1024;
 	const scanPageSize = Math.max(1, options.scanPageSize ?? 512);
 	const maxScanPages = options.maxScanPages ?? 64;
+	const maxEntries = options.maxEntriesPerTransaction ?? (sql.dialect === "sqlite" ? 8 : 32);
+	const pauseFactor = Math.max(0, options.pauseFactor ?? 1);
+	const timed = async <T>(work: () => Promise<T>): Promise<T> => {
+		const started = performance.now();
+		const value = await work();
+		await pause((performance.now() - started) * pauseFactor);
+		return value;
+	};
 
 	let tombstonedEntries = 0;
 	let scannedRows = 0;
@@ -197,11 +214,7 @@ export async function sweepLegacySnapshotsBackgroundInSql(
 	const sessionsWithTombstones = new Set<string>();
 	const quietBeforeIso = new Date(nowMs - quietWindowMs).toISOString();
 	for (let page = 0; page < maxScanPages; page += 1) {
-		const step = await sql.scanCyclePage({
-			pageSize: scanPageSize,
-			quietBeforeIso,
-			...(options.maxEntriesPerTransaction === undefined ? {} : { maxEntries: options.maxEntriesPerTransaction }),
-		});
+		const step = await timed(() => sql.scanCyclePage({ pageSize: scanPageSize, quietBeforeIso, maxEntries }));
 		scannedRows += step.scannedRows;
 		tombstonedEntries += step.tombstonedEntries;
 		for (const id of step.touchedSessionIds) touched.add(id);
@@ -224,7 +237,7 @@ export async function sweepLegacySnapshotsBackgroundInSql(
 				const cutoffSeconds = state.clean.startedAt - collectableAge(graceSeconds);
 				while (deletedBlobs < maxBlobsPerPass) {
 					const limit = Math.min(BLOB_DELETE_BATCH, maxBlobsPerPass - deletedBlobs);
-					const deleted = await sql.deleteUnreferencedBlobs({ cutoffSeconds, limit });
+					const deleted = await timed(() => sql.deleteUnreferencedBlobs({ cutoffSeconds, limit }));
 					deletedBlobs += deleted;
 					if (deleted < limit) break;
 				}
