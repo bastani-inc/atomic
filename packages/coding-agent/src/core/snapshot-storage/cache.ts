@@ -108,6 +108,8 @@ class CacheDirectoryState {
 	readonly inFlightFills = new Map<string, { readonly staging: string; readonly done: Promise<FillOutcome> }>();
 	estimatedBytes: number | undefined;
 	bytesAddedSinceScan = 0;
+	/** Device and inode of `cacheDir` when first used; a different directory there later is never used. */
+	rootIdentity: string | undefined;
 	/** Bytes ever added in this process; a scan compares it before and after to catch fills it didn't list. */
 	bytesAddedTotal = 0;
 	pendingEviction: Promise<number> | undefined;
@@ -136,6 +138,17 @@ async function readdirIfPresent(dir: string): Promise<Dirent[]> {
 		if (isErrno(error, "ENOENT", "ENOTDIR")) return [];
 		throw error;
 	}
+}
+
+/** Waits for `promise`, but rejects as soon as this caller's own `signal` aborts. */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+	if (signal === undefined) return promise;
+	signal.throwIfAborted();
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => reject(signal.reason);
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+	});
 }
 
 async function isRealDirectory(path: string): Promise<boolean> {
@@ -205,7 +218,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 	 */
 	private async ensureRealCacheDir(dir: string): Promise<boolean> {
 		try {
-			await mkdir(this.cacheDir, { recursive: true, mode: 0o700 });
+			if (!(await this.isSameCacheRoot())) return false;
 			for (const level of [this.storesDir, this.namespaceDir, dir]) {
 				let info = await lstat(level).catch(() => undefined);
 				if (info === undefined) {
@@ -221,6 +234,23 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 			return false;
 		}
 		return true;
+	}
+
+	/**
+	 * Confirms `cacheDir` is still the directory this process first used (same device and inode), creating it when
+	 * missing. The configured path and its parents are trusted; a directory swapped in later is not.
+	 */
+	private async isSameCacheRoot(): Promise<boolean> {
+		let info = await stat(this.cacheDir).catch(() => undefined);
+		if (info === undefined) {
+			await mkdir(this.cacheDir, { recursive: true, mode: 0o700 });
+			info = await stat(this.cacheDir);
+			this.shared.rootIdentity = undefined;
+		}
+		if (!info.isDirectory()) return false;
+		const identity = `${info.dev}:${info.ino}`;
+		this.shared.rootIdentity ??= identity;
+		return this.shared.rootIdentity === identity;
 	}
 
 	private async touchCacheEntry(path: string): Promise<void> {
@@ -287,14 +317,15 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 				this.pin(staging);
 				let outcome: FillOutcome;
 				try {
-					outcome = await fill.done;
+					outcome = fill.joined ? await untilAborted(fill.done, signal) : await fill.done;
 				} catch (error) {
 					// A download started by another reader can fail for that reader's own reasons (its cancellation or
 					// credential); this read then starts its own download.
 					if (fill.joined && !signal?.aborted) return { kind: "retry" };
 					throw error;
 				}
-				if (outcome === "missing") return { kind: "missing" };
+				// Another reader's "not found" can come from its own credential or view of the store: ask this one's.
+				if (outcome === "missing") return fill.joined ? { kind: "retry" } : { kind: "missing" };
 				if (outcome === "staged") servePath = staging;
 			}
 			try {
@@ -581,13 +612,13 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		if (this.cacheMaxBytes <= 0) return;
 		const shared = this.shared;
 		const delta = Math.max(0, addedBytes);
+		shared.bytesAddedTotal += delta;
 		if (shared.estimatedBytes === undefined) {
 			await this.evictIfNeeded();
 			return;
 		}
 		shared.estimatedBytes += delta;
 		shared.bytesAddedSinceScan += delta;
-		shared.bytesAddedTotal += delta;
 		const periodicResyncBytes = Math.max(4 * 1024 * 1024, Math.floor(this.cacheMaxBytes * 0.2));
 		if (shared.estimatedBytes > this.cacheMaxBytes || shared.bytesAddedSinceScan >= periodicResyncBytes) {
 			await this.evictIfNeeded();
@@ -652,7 +683,8 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 	 */
 	private async scanCacheEntries(removeStaleStaging: boolean): Promise<CacheEntry[]> {
 		const entries: CacheEntry[] = [];
-		if (!(await isRealDirectory(this.storesDir))) return entries;
+		if (!(await this.isSameCacheRoot().catch(() => false)) || !(await isRealDirectory(this.storesDir)))
+			return entries;
 		for (const location of await readdirIfPresent(this.storesDir)) {
 			if (!location.isDirectory() || !HEX64.test(location.name)) continue;
 			const locationDir = join(this.storesDir, location.name);

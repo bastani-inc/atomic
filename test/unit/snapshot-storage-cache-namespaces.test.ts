@@ -501,6 +501,102 @@ describe("snapshot read-through cache keys and per-location namespaces", () => {
 		assert.deepEqual(await readB, payload);
 	});
 
+	it("lets a reader that joined another reader's download cancel on its own", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const payload = new TextEncoder().encode("shared download");
+		const sha = sha256Bytes(payload);
+		await raw.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+		let entered: () => void = () => {};
+		const downloadStarted = new Promise<void>((resolve) => {
+			entered = resolve;
+		});
+		let release: () => void = () => {};
+		const held = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const slow = forwardingStore(raw, {
+			getToFile: async (key, dest, options) => {
+				entered();
+				await held;
+				return raw.getToFile(key, dest, options);
+			},
+		});
+		const cacheDir = join(tempDir, "cache");
+		const cachedA = new CachedSnapshotObjectStore(slow, { cacheDir });
+		const cachedB = new CachedSnapshotObjectStore(forwardingStore(raw), { cacheDir });
+		const readA = cachedA.get(dataObjectKey(sha));
+		await downloadStarted;
+		const controller = new AbortController();
+		const readB = cachedB.get(dataObjectKey(sha), { signal: controller.signal });
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		controller.abort(new Error("reader B cancelled"));
+		await assert.rejects(readB, /reader B cancelled/u);
+		release();
+		assert.deepEqual(await readA, payload);
+	});
+
+	it("asks its own store when a download it joined found nothing for another reader", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const payload = new TextEncoder().encode("visible to B only");
+		const sha = sha256Bytes(payload);
+		await raw.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+		let entered: () => void = () => {};
+		const downloadStarted = new Promise<void>((resolve) => {
+			entered = resolve;
+		});
+		let release: () => void = () => {};
+		const held = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const hidden = forwardingStore(raw, {
+			getToFile: async () => {
+				entered();
+				await held;
+				return false;
+			},
+		});
+		const cacheDir = join(tempDir, "cache");
+		const cachedA = new CachedSnapshotObjectStore(hidden, { cacheDir });
+		const cachedB = new CachedSnapshotObjectStore(forwardingStore(raw), { cacheDir });
+		const readA = cachedA.get(dataObjectKey(sha));
+		await downloadStarted;
+		const readB = cachedB.get(dataObjectKey(sha));
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		release();
+		assert.equal(await readA, undefined);
+		assert.deepEqual(await readB, payload);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"never uses a cache directory swapped for a link after first use",
+		async () => {
+			const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+			const cacheDir = join(tempDir, "cache");
+			const cached = new CachedSnapshotObjectStore(raw, { cacheDir });
+			const first = new TextEncoder().encode("first");
+			const firstSha = sha256Bytes(first);
+			const second = new TextEncoder().encode("second");
+			const secondSha = sha256Bytes(second);
+			for (const [bytes, sha] of [
+				[first, firstSha],
+				[second, secondSha],
+			] as const) {
+				await raw.putIfAbsent(dataObjectKey(sha), bytes, { sha256: sha, size: bytes.byteLength });
+			}
+			assert.deepEqual(await cached.get(dataObjectKey(firstSha)), first);
+
+			const outside = join(tempDir, "outside");
+			await mkdir(outside, { recursive: true });
+			await rename(cacheDir, join(tempDir, "old-cache"));
+			await symlink(outside, cacheDir, "dir");
+
+			assert.deepEqual(await cached.get(dataObjectKey(secondSha)), second);
+			assert.deepEqual(await cached.get(dataObjectKey(firstSha)), first);
+			await cached.evictIfNeeded();
+			assert.deepEqual(await listFilesRecursive(outside), []);
+		},
+	);
+
 	it("applies the lower cap when two caches with different caps evict at once", async () => {
 		const cacheDir = join(tempDir, "shared-cache");
 		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
@@ -604,20 +700,89 @@ describe("snapshot read-through cache keys and per-location namespaces", () => {
 		}
 	});
 
-	it("counts another machine's fresh probe record as a working store", async () => {
+	it("passes when another machine's write lands between this probe's write and read", async () => {
 		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
-		const otherMachine = new TextEncoder().encode(
-			`${JSON.stringify({ format: "atomic-storage-probe", version: 1, nonce: "other-machine", writtenAt: new Date().toISOString() })}\n`,
-		);
+		let otherWrites = 0;
+		const otherRecord = () => {
+			otherWrites += 1;
+			return new TextEncoder().encode(
+				`${JSON.stringify({ format: "atomic-storage-probe", version: 1, nonce: `other-${otherWrites}`, writtenAt: new Date(Date.now() + 1000).toISOString() })}\n`,
+			);
+		};
+		let mode: "once" | "always" = "once";
+		let writes = 0;
 		const racing = forwardingStore(raw, {
 			writeProbe: async (payload, signal) => {
+				writes += 1;
 				await raw.writeProbe(payload, signal);
-				await raw.writeProbe(otherMachine, signal);
+				if (mode === "always" || writes === 1) await raw.writeProbe(otherRecord(), signal);
 			},
 		});
-		const probe = await probeSnapshotStorage(racing);
-		assert.equal(probe.ok, true, probe.message);
-		assert.match(probe.message, /Another machine checked the same storage/u);
+		const once = await probeSnapshotStorage(racing);
+		assert.equal(once.ok, true, once.message);
+		assert.match(once.message, /Another machine checked the same storage/u);
+
+		mode = "always";
+		const busy = await probeSnapshotStorage(racing);
+		assert.equal(busy.ok, true, busy.message);
+		assert.match(busy.message, /Another machine checked the same storage/u);
+	});
+
+	it("fails when writes are acknowledged but every read returns the same recent record", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const recent = new TextEncoder().encode(
+			`${JSON.stringify({ format: "atomic-storage-probe", version: 1, nonce: "cached-elsewhere", writtenAt: new Date(Date.now() - 60_000).toISOString() })}\n`,
+		);
+		await raw.writeProbe(recent);
+		const discarding = forwardingStore(raw, { writeProbe: async () => {} });
+		const probe = await probeSnapshotStorage(discarding);
+		assert.equal(probe.ok, false);
+		assert.equal(probe.canRead, true);
+		assert.equal(probe.canWrite, true);
+		assert.match(probe.message, /stale data/u);
+	});
+
+	it("fails when a newer-looking record comes back but the object never changed", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const future = new TextEncoder().encode(
+			`${JSON.stringify({ format: "atomic-storage-probe", version: 1, nonce: "clock-ahead", writtenAt: new Date(Date.now() + 3_600_000).toISOString() })}\n`,
+		);
+		const cachedProxy = forwardingStore(raw, {
+			writeProbe: (payload, signal) => raw.writeProbe(payload, signal),
+			get: async (key, options) => (key === ".atomic-probe" ? future : raw.get(key, options)),
+			head: async (key) => ({ key, size: future.byteLength, lastModified: new Date(0), etag: '"unchanged"' }),
+		});
+		const probe = await probeSnapshotStorage(cachedProxy);
+		assert.equal(probe.ok, false);
+		assert.match(probe.message, /stale data/u);
+	});
+
+	it("never accepts this probe's own record with altered bytes", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const altering = forwardingStore(raw, {
+			writeProbe: async (payload, signal) => {
+				const record = JSON.parse(new TextDecoder().decode(payload)) as Record<string, unknown>;
+				const altered = { ...record, writtenAt: new Date(0).toISOString() };
+				await raw.writeProbe(new TextEncoder().encode(`${JSON.stringify(altered)}\n`), signal);
+			},
+		});
+		const probe = await probeSnapshotStorage(altering);
+		assert.equal(probe.ok, false);
+		assert.match(probe.message, /stale data/u);
+	});
+
+	it("requires a unique probe object to read back exactly as written", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const fresh = new TextEncoder().encode(
+			`${JSON.stringify({ format: "atomic-storage-probe", version: 1, nonce: "someone-else", writtenAt: new Date().toISOString() })}\n`,
+		);
+		const substituting = forwardingStore(raw, {
+			get: async (key, options) => (key.startsWith(".probe/") ? fresh : raw.get(key, options)),
+		});
+		const probe = await probeSnapshotStorage(substituting);
+		assert.equal(probe.ok, false);
+		assert.equal(probe.canRead, true);
+		assert.equal(probe.canWrite, true);
 	});
 
 	it("rechecks once and reports both rights when the probe object reads back as something else", async () => {

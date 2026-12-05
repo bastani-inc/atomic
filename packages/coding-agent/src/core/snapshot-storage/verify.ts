@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import { SnapshotStoreError } from "./errors.js";
 import { extractManifestDataKeys } from "./gc.js";
 import { sha256Bytes } from "./stream-utils.js";
-import type { SnapshotObjectStore } from "./types.js";
+import { type SnapshotObjectMeta, type SnapshotObjectStore, snapshotCacheNamespace } from "./types.js";
 
 export const SNAPSHOT_PROBE_KEY = ".atomic-probe";
 
@@ -32,39 +32,25 @@ export interface SnapshotStorageProbeResult {
 
 const PROBE_RECORD_FORMAT = "atomic-storage-probe";
 const PROBE_RECORD_MAX_BYTES = 1024;
-/** A probe record another machine wrote this recently (either clock direction) still proves the store works. */
-const CONCURRENT_PROBE_WINDOW_MS = 5 * 60 * 1000;
-const FINISHED_NONCES_KEPT = 32;
-/** Nonces of probes in this process that are still running: their records are a concurrent writer's. */
-const activeProbeNonces = new Set<string>();
-/** Nonces of probes in this process that already finished: reading one back means a stale copy. */
-const finishedProbeNonces: string[] = [];
+/** Probes of one storage location in this process run one at a time, so they never overwrite each other. */
+const probesInFlight = new Map<string, Promise<unknown>>();
 
-function probeRecord(nonce: string): Uint8Array {
+function probeRecord(nonce: string, writtenAt: Date): Uint8Array {
 	return new TextEncoder().encode(
-		`${JSON.stringify({ format: PROBE_RECORD_FORMAT, version: 1, nonce, writtenAt: new Date().toISOString() })}\n`,
+		`${JSON.stringify({ format: PROBE_RECORD_FORMAT, version: 1, nonce, writtenAt: writtenAt.toISOString() })}\n`,
 	);
 }
 
-function finishProbeNonces(nonces: readonly string[]): void {
-	for (const nonce of nonces) {
-		activeProbeNonces.delete(nonce);
-		finishedProbeNonces.push(nonce);
-	}
-	finishedProbeNonces.splice(0, Math.max(0, finishedProbeNonces.length - FINISHED_NONCES_KEPT));
-}
-
-/**
- * Classifies the bytes read back from the fixed probe object: this run's record, a fresh record another run wrote
- * (two machines checking one prefix at once), or anything else (missing, malformed, or a stale copy).
- */
-function classifyProbeReadBack(bytes: Uint8Array | undefined, nonce: string): "ours" | "concurrent" | "other" {
-	if (bytes === undefined || bytes.byteLength > PROBE_RECORD_MAX_BYTES) return "other";
+/** Reads a well-formed probe record (any run's), or undefined for anything else. */
+function parseProbeRecord(
+	bytes: Uint8Array | undefined,
+): { readonly nonce: string; readonly writtenAtMs: number } | undefined {
+	if (bytes === undefined || bytes.byteLength > PROBE_RECORD_MAX_BYTES) return undefined;
 	let record: { format?: unknown; version?: unknown; nonce?: unknown; writtenAt?: unknown };
 	try {
 		record = JSON.parse(new TextDecoder().decode(bytes)) as typeof record;
 	} catch {
-		return "other";
+		return undefined;
 	}
 	if (
 		record === null ||
@@ -74,14 +60,14 @@ function classifyProbeReadBack(bytes: Uint8Array | undefined, nonce: string): "o
 		typeof record.nonce !== "string" ||
 		typeof record.writtenAt !== "string"
 	) {
-		return "other";
+		return undefined;
 	}
-	if (record.nonce === nonce) return "ours";
-	if (!activeProbeNonces.has(record.nonce) && finishedProbeNonces.includes(record.nonce)) return "other";
 	const writtenAtMs = Date.parse(record.writtenAt);
-	return Number.isFinite(writtenAtMs) && Math.abs(Date.now() - writtenAtMs) <= CONCURRENT_PROBE_WINDOW_MS
-		? "concurrent"
-		: "other";
+	return Number.isFinite(writtenAtMs) ? { nonce: record.nonce, writtenAtMs } : undefined;
+}
+
+function versionToken(meta: SnapshotObjectMeta | undefined): string | undefined {
+	return meta?.etag ?? meta?.generation;
 }
 
 function errorDetail(error: unknown): string {
@@ -94,16 +80,36 @@ function errorDetail(error: unknown): string {
  * succeeds under least-privilege `sp=rcw` host credentials. A store without `writeProbe` gets a unique
  * `.probe/<nonce>` object instead, deleted afterwards.
  *
- * The object holds a probe record (format tag, per-run nonce, timestamp). Reading back a fresh record from another
- * run also counts as success, because two machines can check one prefix at once. Every read-back passes
- * `expectedSha256: null`, so no content-addressed cache layer can answer for the store.
+ * The object holds a probe record (format tag, per-run nonce, write time). When the read-back isn't this run's exact
+ * record, the probe writes and reads once more. Another machine's record then counts only when it was written after
+ * that second write started and the object's ETag or generation changed across it: proof that the store took a write
+ * and served a fresh read. Every read-back passes `expectedSha256: null`, so no content-addressed cache layer can
+ * answer for the store.
  */
 export async function probeSnapshotStorage(
 	store: SnapshotObjectStore,
 	options?: { readonly signal?: AbortSignal },
 ): Promise<SnapshotStorageProbeResult> {
+	const location = snapshotCacheNamespace(store);
+	for (;;) {
+		const running = probesInFlight.get(location);
+		if (running === undefined) break;
+		await running.catch(() => {});
+	}
+	const probe = probeStorageOnce(store, options?.signal);
+	probesInFlight.set(location, probe);
+	try {
+		return await probe;
+	} finally {
+		if (probesInFlight.get(location) === probe) probesInFlight.delete(location);
+	}
+}
+
+async function probeStorageOnce(
+	store: SnapshotObjectStore,
+	signal: AbortSignal | undefined,
+): Promise<SnapshotStorageProbeResult> {
 	const started = performance.now();
-	const signal = options?.signal;
 	const result: ProbeResultBuilder = (fields) => ({
 		...fields,
 		storageUrl: store.url,
@@ -113,12 +119,12 @@ export async function probeSnapshotStorage(
 	const probeWriter = store as unknown as ProbeWritableStore;
 	const usesFixedKey = typeof probeWriter.writeProbe === "function";
 	const uniqueKeys: string[] = [];
-	const nonces: string[] = [];
+	/** The exact bytes of each record this check wrote, by nonce. */
+	const writtenSha = new Map<string, string>();
 	const keyFor = (nonce: string) => (usesFixedKey ? SNAPSHOT_PROBE_KEY : `.probe/${nonce}`);
-	const write = async (nonce: string): Promise<void> => {
-		const payload = probeRecord(nonce);
-		nonces.push(nonce);
-		activeProbeNonces.add(nonce);
+	const write = async (nonce: string, writtenAt: Date): Promise<void> => {
+		const payload = probeRecord(nonce, writtenAt);
+		writtenSha.set(nonce, sha256Bytes(payload));
 		if (usesFixedKey) {
 			await probeWriter.writeProbe!(payload, signal);
 			return;
@@ -132,13 +138,24 @@ export async function probeSnapshotStorage(
 		});
 	};
 	const read = (nonce: string) => store.get(keyFor(nonce), { expectedSha256: null, signal });
+	const isOwn = (bytes: Uint8Array | undefined, nonce: string) =>
+		bytes !== undefined && sha256Bytes(bytes) === writtenSha.get(nonce);
+	const reachable = (otherMachine: boolean) =>
+		result({
+			ok: true,
+			canRead: true,
+			canWrite: true,
+			message: otherMachine
+				? `Storage ${store.url} is reachable (read and write verified). Another machine checked the same storage at the same time.`
+				: `Storage ${store.url} is reachable (read and write verified).`,
+		});
 
 	try {
 		let nonce = randomUUID();
 		let canWrite = false;
 		let writeError: unknown;
 		try {
-			await write(nonce);
+			await write(nonce, new Date());
 			canWrite = true;
 		} catch (error) {
 			writeError = error;
@@ -179,39 +196,49 @@ export async function probeSnapshotStorage(
 		}
 
 		if (canWrite && canRead) {
-			let outcome = classifyProbeReadBack(readBack, nonce);
-			if (outcome === "other") {
-				// The object may have changed in between, for example a slower machine's write: check once more.
-				nonce = randomUUID();
-				try {
-					await write(nonce);
-				} catch (error) {
-					return recheckFailed(result, store, "writing", error);
-				}
-				try {
-					outcome = classifyProbeReadBack(await read(nonce), nonce);
-				} catch (error) {
-					return recheckFailed(result, store, "reading", error);
-				}
+			if (isOwn(readBack, nonce)) return reachable(false);
+			// Another machine's write can land between this write and read: write and read once more.
+			let before: SnapshotObjectMeta | undefined;
+			let secondRead: Uint8Array | undefined;
+			let after: SnapshotObjectMeta | undefined;
+			const secondWriteAt = new Date();
+			nonce = randomUUID();
+			try {
+				if (usesFixedKey) before = await store.head(SNAPSHOT_PROBE_KEY, { signal });
+			} catch (error) {
+				return recheckFailed(result, store, "checking", error);
 			}
-			if (outcome !== "other") {
-				return result({
-					ok: true,
-					canRead: true,
-					canWrite: true,
-					message:
-						outcome === "concurrent"
-							? `Storage ${store.url} is reachable (read and write verified). Another machine checked the same storage at the same time.`
-							: `Storage ${store.url} is reachable (read and write verified).`,
-				});
+			try {
+				await write(nonce, secondWriteAt);
+			} catch (error) {
+				return recheckFailed(result, store, "writing", error);
+			}
+			try {
+				secondRead = await read(nonce);
+			} catch (error) {
+				return recheckFailed(result, store, "reading", error);
+			}
+			if (isOwn(secondRead, nonce)) return reachable(parseProbeRecord(readBack) !== undefined);
+			const other = usesFixedKey ? parseProbeRecord(secondRead) : undefined;
+			if (other !== undefined && !writtenSha.has(other.nonce) && other.writtenAtMs > secondWriteAt.getTime()) {
+				try {
+					after = await store.head(SNAPSHOT_PROBE_KEY, { signal });
+				} catch (error) {
+					return recheckFailed(result, store, "checking", error);
+				}
+				const beforeToken = versionToken(before);
+				const afterToken = versionToken(after);
+				// A record written after this write started, on an object whose version changed across it.
+				if (beforeToken !== undefined && afterToken !== undefined && beforeToken !== afterToken)
+					return reachable(true);
 			}
 			return result({
 				ok: false,
 				canRead: true,
 				canWrite: true,
 				message:
-					`Storage ${store.url} accepted the probe object, but twice read back bytes that aren't a current probe ` +
-					"record: a proxy or cache in front of the storage may be serving stale data. Run the check again.",
+					`Storage ${store.url} accepted the probe object, but twice read back something other than a newer probe ` +
+					"record: a proxy or cache in front of the storage may be serving stale data, or dropping writes. Run the check again.",
 			});
 		}
 
@@ -239,7 +266,6 @@ export async function probeSnapshotStorage(
 			errorCode: primary instanceof SnapshotStoreError ? primary.code : "unreachable",
 		});
 	} finally {
-		finishProbeNonces(nonces);
 		if (uniqueKeys.length > 0) await store.deleteMany(uniqueKeys, { signal }).catch(() => {});
 	}
 }
@@ -251,7 +277,7 @@ type ProbeResultBuilder = (
 function recheckFailed(
 	result: ProbeResultBuilder,
 	store: SnapshotObjectStore,
-	stage: "writing" | "reading",
+	stage: "checking" | "writing" | "reading",
 	error: unknown,
 ): SnapshotStorageProbeResult {
 	return result({
