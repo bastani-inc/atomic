@@ -285,6 +285,7 @@ describe("atomic snapshots usage and argument errors", () => {
 		assert.ok(text.startsWith(`Usage:\n  ${APP_NAME} snapshots status [--check] [--json]`), text);
 		assert.ok(text.includes(`  ${APP_NAME} snapshots collect [--dry-run]`));
 		assert.ok(text.includes("objects older than --grace seconds (default 3600, at least 1800)"));
+		assert.ok(text.includes("--no-active-writers"));
 		assert.ok(!text.endsWith("\n"));
 
 		const invocations: string[][] = [
@@ -1321,6 +1322,7 @@ describe("atomic snapshots collect", () => {
 		const tooShort = await cli(ws, ["collect", "--grace", "10", "--storage", ws.storageUrl], { env });
 		assert.equal(tooShort.code, 1);
 		assert.deepEqual(tooShort.out, []);
+		assert.match(tooShort.err.join("\n"), /\(invalid-setting\)/);
 		assert.match(tooShort.err.join("\n"), /--no-active-writers/);
 		const graceKept = await cli(ws, ["collect", "--grace", "1800", "--json", "--storage", ws.storageUrl], { env });
 		assert.equal(graceKept.code, 0, graceKept.out.join("\n"));

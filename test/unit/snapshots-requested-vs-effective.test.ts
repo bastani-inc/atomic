@@ -24,6 +24,7 @@ import {
 	ModelRuntime,
 	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	type SnapshotSdkOptions,
+	saveSnapshot,
 	snapshotStatus,
 } from "@bastani/atomic";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@bastani/atomic-ai/compat";
@@ -277,7 +278,7 @@ interface SwitchReport {
 	readonly on?: boolean;
 	readonly active?: boolean;
 	readonly source?: string;
-	readonly configError?: { readonly code: string; readonly message: string };
+	readonly configError?: { readonly code: string; readonly message: string } | null;
 	readonly removedSettings?: readonly { readonly key: string; readonly message: string }[];
 }
 
@@ -328,7 +329,7 @@ describe("snapshots stay off after an upgrade and on fresh installs", () => {
 		assert.equal(payload.on, false);
 		assert.equal(payload.active, false);
 		assert.equal(payload.source, "default");
-		assert.equal(payload.configError, null);
+		assert.equal(payload.configError ?? null, null);
 	});
 
 	test("a 0.10.31 snapshots.enabled left in settings is ignored and listed, even after storage is set", async () => {
@@ -341,7 +342,7 @@ describe("snapshots stay off after an upgrade and on fresh installs", () => {
 		assert.equal(payload.on, false);
 		assert.equal(payload.active, false);
 		assert.equal(payload.source, "default");
-		assert.equal(payload.configError, null);
+		assert.equal(payload.configError ?? null, null);
 		assert.deepEqual(
 			new Set((payload.removedSettings ?? []).map((removed) => removed.key)),
 			new Set(["snapshots.enabled", ...REMOVED_0_10_31_KEYS]),
@@ -526,7 +527,7 @@ describe("snapshots turned on without usable storage save nothing", () => {
 });
 
 describe("the old switch name enabled is refused in SDK and RPC input", () => {
-	test("SDK snapshots.enabled is refused with a typed error that says to use on, and nothing is saved", async () => {
+	test("SDK snapshots.enabled is refused with a typed error that says to use on: the session opens without snapshots and nothing is saved", async () => {
 		const ws = newWorkspace("atomic-old-switch-sdk-");
 		const old = { enabled: true, storage: ws.storageUrl } as SnapshotSdkOptions;
 
@@ -543,11 +544,18 @@ describe("the old switch name enabled is refused in SDK and RPC input", () => {
 
 		const { session, faux, events, snapshotRestore } = await openSession(ws, old);
 		assert.equal(snapshotRestore?.status, "conversation-only");
-		if (snapshotRestore?.status === "conversation-only") assert.equal(snapshotRestore.error?.code, OLD_SWITCH_CODE);
+		if (snapshotRestore?.status === "conversation-only") {
+			assert.equal(snapshotRestore.error?.code, OLD_SWITCH_CODE);
+			assert.match(snapshotRestore.message, OLD_SWITCH_HINT);
+		}
 		await promptWithFileWrite(session, faux, "first");
 		assert.deepEqual(events, []);
 		assert.equal(pointerCount(session), 0);
-		assert.deepEqual(snapshotLeftovers(ws), []);
+		assert.equal(faux.getPendingResponseCount(), 0);
+		const fromSession = (await session.snapshots.status()) as SwitchReport;
+		assert.equal(fromSession.on, false);
+		assert.equal(fromSession.active, false);
+		assert.equal(fromSession.configError?.code, OLD_SWITCH_CODE);
 
 		const manual = await session.snapshots.save();
 		assert.equal(manual.saved, false);
@@ -555,6 +563,10 @@ describe("the old switch name enabled is refused in SDK and RPC input", () => {
 			assert.equal(manual.error.code, OLD_SWITCH_CODE);
 			assert.match(manual.error.message, OLD_SWITCH_HINT);
 		}
+		const direct = await saveSnapshot({ cwd: ws.cwd, agentDir: ws.agentDir, env: {}, snapshots: old });
+		assert.equal(direct.saved, false);
+		if (!direct.saved) assert.equal(direct.error.code, OLD_SWITCH_CODE);
+		assert.deepEqual(snapshotLeftovers(ws), []);
 	});
 
 	test("RPC set_snapshots with enabled is refused with a typed error that says to use on, and changes nothing", async () => {

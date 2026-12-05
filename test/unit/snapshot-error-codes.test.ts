@@ -208,6 +208,34 @@ describe("converting failures into snapshot errors", () => {
 	});
 });
 
+describe("file system permission failures", () => {
+	test("a permission or read-only failure names the folder and both ways to fix it", () => {
+		const fixes =
+			"Make that folder writable, or choose a folder you own: for snapshot storage set snapshots.storage " +
+			"(for example `atomic snapshots on --storage file://$HOME/atomic-snapshots`), and for worktree images set snapshots.imageDir.";
+		for (const code of ["EACCES", "EPERM"]) {
+			const original = Object.assign(new Error("denied"), { code, path: "/srv/snapshots" });
+			const converted = toSnapshotError(original);
+			assert.equal(converted.code, "access-denied", code);
+			assert.equal(converted.retryable, false, code);
+			assert.equal(converted.cause, original, code);
+			assert.equal(converted.message, `Atomic can't write to /srv/snapshots: permission denied. ${fixes}`, code);
+		}
+		const readOnly = toSnapshotError(Object.assign(new Error("ro"), { code: "EROFS", path: "/mnt/ro" }));
+		assert.equal(readOnly.code, "access-denied");
+		assert.equal(readOnly.message, `Atomic can't write to /mnt/ro: the file system is read-only. ${fixes}`);
+
+		for (const path of [undefined, "", 7]) {
+			const unnamed = toSnapshotError(Object.assign(new Error("denied"), { code: "EACCES", path }));
+			assert.equal(
+				unnamed.message,
+				`Atomic can't write to a snapshot folder: permission denied. ${fixes}`,
+				String(path),
+			);
+		}
+	});
+});
+
 describe("prepared base identifiers", () => {
 	test("accept plain names up to 128 characters and map them under bases/", () => {
 		const longest = `b${"x".repeat(127)}`;
