@@ -94,8 +94,8 @@ Confirm that `result.source` is `"classifier"` and each answer carries probabili
 {
   "source": "classifier",
   "model": "typesafe/jev-latest",
-  "responseModel": "typesafe/jev-latest",
-  "usage": { "inputTokens": 180, "outputTokens": 24 },
+  "responseModel": "jev-latest",
+  "usage": { "inputTokens": 0, "outputTokens": 0 },
   "answers": {
     "intent": {
       "type": "choice",

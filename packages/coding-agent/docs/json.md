@@ -333,7 +333,7 @@ atomic --mode json "List the packages in this repo" 2>/dev/null \
   '
 ```
 
-The command prints each text block from the completed assistant message:
+The command prints each text block from the completed assistant message, for example:
 
 ```text
 The repository contains packages/coding-agent, packages/ai, and packages/tui.

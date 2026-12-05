@@ -46,7 +46,7 @@ To pipe a Git diff into Atomic and get a plain-text commit message, run:
 git diff | atomic -p "Write a concise commit message for this diff"
 ```
 
-Atomic writes only the final response to stdout and exits with status `0`:
+Atomic writes only the final response to stdout and exits with status `0`, for example:
 
 ```text
 docs(embed): tighten examples across integration guides
@@ -66,7 +66,7 @@ atomic --mode json "List the TypeScript files in src/" 2>/dev/null \
   '
 ```
 
-Atomic prints one JSON object per line on stdout—including loading events, a `session` header, streaming deltas, and a final `agent_settled` event—and `jq` extracts the assistant's text:
+Atomic prints one JSON object per line on stdout—including loading events, a `session` header, streaming deltas, and a final `agent_settled` event—and `jq` extracts the assistant's text, for example:
 
 ```text
 src/index.ts
@@ -84,7 +84,7 @@ printf '%s\n' \
   | atomic --mode rpc --no-session
 ```
 
-Atomic prints a `response` object matching `"id": "1"`, streams session events as JSON lines, and exits cleanly after stdin closes:
+Atomic prints a `response` object matching `"id": "1"`, streams session events as JSON lines, and exits cleanly after stdin closes. The first line is the `prompt` response:
 
 ```json
 {"type":"response","id":"1","command":"prompt","success":true,"data":{"disposition":"started"}}

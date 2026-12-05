@@ -81,7 +81,7 @@ Follow these steps to install `@bastani/atomic` and run your first in-process se
     }
     ```
 
-    Confirm that the response streams to stdout and the process exits cleanly after `session.dispose()` settles:
+    Confirm that the response streams to stdout and the process exits cleanly after `session.dispose()` settles, for example:
 
     ```text
     The current directory contains package.json, tsconfig.json, and src/.

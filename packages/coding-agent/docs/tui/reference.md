@@ -353,7 +353,9 @@ await ctx.ui.custom(
 
 Atomic restores the previous autowrap mode when the component hides, closes, or disposes, or if the terminal host recovers from a crash or restart. In standalone hosts without `setAutowrap`, write escape sequences only when your component owns the terminal directly.
 
-### Detect fullscreen or main-screen mode {#renderer-mode-in-an-isolated-component}
+<a id="renderer-mode-in-an-isolated-component"></a>
+
+### Detect fullscreen or main-screen mode
 
 `tui.mode` is `"fullscreen"` when Atomic paints on the alternate screen and `"regular"` on the main-screen fallback (`TERM=dumb`, CI, or non-TTY).
 

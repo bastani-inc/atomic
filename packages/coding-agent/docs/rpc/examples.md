@@ -6,7 +6,7 @@ description: "Connect to Atomic RPC mode using the typed RpcClient in TypeScript
 
 This guide is for JavaScript and TypeScript developers driving an `atomic --mode rpc` subprocess. By the end of this page, you can launch Atomic through `@bastani/atomic`'s typed `RpcClient`, wait reliably for turns to settle, answer extension UI requests, catch rehydrated typed errors, or write a dependency-free Node.js client with strict JSON Lines (JSONL) framing.
 
-For startup flags, concurrency lanes, Remote Procedure Call (RPC) frame rules, and a Python client, see [Drive Atomic over RPC](/rpc). If you prefer to run sessions in-process without a child process, see [Use the TypeScript SDK](/sdk).
+For startup flags, concurrency lanes, Remote Procedure Call (RPC) framing rules, and a Python client, see [Drive Atomic over RPC](/rpc). If you prefer to run sessions in-process without a child process, see [Use the TypeScript SDK](/sdk).
 
 ## Before you begin
 
@@ -241,7 +241,7 @@ try {
 
 Replace the following:
 
-- `SESSION_ID`: The ID of a stored session returned by `client.listSessions()` or `atomic --resume`.
+- `SESSION_ID`: The ID of a stored session listed by `client.listSessions()` or shown by `/session`.
 
 ## Write a standalone Node.js client
 

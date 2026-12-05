@@ -4,7 +4,7 @@ sidebarTitle: "Drive over RPC"
 description: "Drive a long-lived Atomic process over stdin and stdout using newline-delimited JSON commands, concurrency lanes, and streamed events."
 ---
 
-This guide is for developers integrating Atomic into editors, integrated development environments (IDEs), custom UIs, or non-Node.js services. By the end of this page, you can start Atomic in headless Remote Procedure Call (RPC) mode, send correlated JSON Lines (JSONL) commands, wait reliably for turns to settle, follow strict frame rules, and shut down the process cleanly.
+This guide is for developers integrating Atomic into editors, integrated development environments (IDEs), custom UIs, or non-Node.js services. By the end of this page, you can start Atomic in headless Remote Procedure Call (RPC) mode, send correlated JSON Lines (JSONL) commands, wait reliably for turns to settle, follow strict framing rules, and shut down the process cleanly.
 
 If you are building a Node.js or TypeScript app, you can embed `AgentSession` in-process with the [TypeScript SDK](/sdk) or use the typed `RpcClient` in [Connect with RPC clients](/rpc/examples). To compare all four programmatic modes, see [Choose an integration mode](/programmatic).
 
@@ -92,7 +92,7 @@ Atomic dispatches stdin frames across two lanes so cancellations and extension U
 
 Because the first sequential frame starts synchronously before the next line is read, a follow-up interrupt sent immediately after a command can't overtake the command's initialization.
 
-### Frame format and line delimiters
+### Frame format and line delimiters {#framing-rules}
 
 RPC mode uses strict JSONL framing with line feed (LF, `\n`) as the only record delimiter. Atomic imposes no line-size cap on RPC JSONL records, so commands, responses, and events serialize in full. Account for memory and latency on large tool outputs or images, and don't enforce smaller line limits unless you intend to reject valid output.
 
