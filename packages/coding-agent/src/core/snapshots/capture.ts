@@ -111,11 +111,10 @@ import {
 	toSnapshotError,
 } from "./types.js";
 import {
-	readMountedWorktreeBaseline,
-	readWorktreeRoot,
-	type WorktreeRootRecord,
+	readClock,
+	readListingToRecord,
 	waitOutChangeTimeMargin,
-	worktreeUnchangedSinceMarker,
+	worktreeMatchesRecordedListing,
 } from "./worktree-changes.js";
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/u;
@@ -1154,10 +1153,12 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 		await assertImageHostRoom(dirname(imagePath), base.imageBytes);
 		const cloned = await cloneImageReflinkOrCopy(ensured.filePath, imagePath, { mode: 0o600 });
 		await mkdir(mountPoint, { recursive: true });
-		const mountedAtMs = Date.now();
+		const mountedAt = await readClock();
 		await controller.mount({ imagePath, mountPoint, format, signal: options.signal });
 		const imageStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
-		const changeBaseline = await readMountedWorktreeBaseline(mountPoint, mountedAtMs).catch(() => undefined);
+		const worktreeListingDigest = await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(
+			() => undefined,
+		);
 
 		const chain = resolveChainKey({ config, mintIfMissing: true });
 		await writeChainMarker(stateDir, {
@@ -1175,7 +1176,7 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 			imageFormat: format,
 			imageBytes: base.imageBytes,
 			...(imageStamp ? { imageStamp } : {}),
-			...(changeBaseline ?? {}),
+			...(worktreeListingDigest ? { worktreeListingDigest } : {}),
 			updatedAt: new Date().toISOString(),
 		});
 		await registerMountBinding(config.imageDir, mountPoint, worktreeId);
@@ -1326,7 +1327,7 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 						mountController: options.snapshots?.mountController,
 						mountHelper: config.mountHelper,
 					});
-					imageClean = await worktreeUnchangedSinceMarker(mountPoint, effectiveMarker, {
+					imageClean = await worktreeMatchesRecordedListing(mountPoint, effectiveMarker.worktreeListingDigest, {
 						...(typeof controller.isMounted === "function"
 							? { isMounted: controller.isMounted.bind(controller) }
 							: {}),
@@ -1783,7 +1784,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			((usesBuiltInMount &&
 				localMarker.imageStamp !== undefined &&
 				(await linuxImageUnchangedSince(idleContext, localMarker.imageStamp))) ||
-				(await worktreeUnchangedSinceMarker(mountPoint, localMarker, {
+				(await worktreeMatchesRecordedListing(mountPoint, localMarker.worktreeListingDigest, {
 					...(typeof controller.isMounted === "function"
 						? { isMounted: controller.isMounted.bind(controller) }
 						: {}),
@@ -1835,14 +1836,13 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				!config.mountHelper &&
 				!(typeof controller.isMounted === "function" ? await controller.isMounted(mountPoint) : false),
 		);
-		// The moment this save fixes the worktree's content (taken before the pause or detach, so a write that
-		// races it only ever makes the next save run in full). Waiting out the margin first keeps every write
+		// The moment this save fixes the worktree's content, read before the pause or detach, so a write that
+		// races it only ever makes the next save run in full. Waiting out the margin first keeps every write
 		// the caller made before this save older than that moment.
-		let changeBaseline: { readonly contentFixedAtMs: number; readonly worktreeRoot: WorktreeRootRecord } | undefined;
+		let fixedAt: Awaited<ReturnType<typeof readClock>> | undefined;
 		if (!preMountedRawOnly) {
 			await waitOutChangeTimeMargin(startedAtMs);
-			const worktreeRoot = await readWorktreeRoot(mountPoint).catch(() => undefined);
-			if (worktreeRoot !== undefined) changeBaseline = { contentFixedAtMs: Date.now(), worktreeRoot };
+			fixedAt = await readClock();
 		}
 		const quiescedOutcome = await (preMountedRawOnly
 			? (async () => {
@@ -1938,6 +1938,12 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// pending save below.
 		const cleanImageStamp = quiescedOutcome.cleanImageStamp;
 		const liveStillMounted = quiescedOutcome.liveStillMounted;
+		// The listing of the worktree the snapshot was taken from, read now that it runs again and recorded
+		// with the generation; it reads only file metadata, so it runs while the diff is split and uploaded.
+		const listingToRecord =
+			fixedAt !== undefined && liveStillMounted
+				? readListingToRecord(mountPoint, fixedAt, { signal: options.signal }).catch(() => undefined)
+				: Promise.resolve(undefined);
 		if (releaseMount && !preMountedRawOnly && !liveStillMounted) {
 			releaseDismount = { imagePath, mountPoint, format, chain, generation: nextGenNumber, baseId: baseRef.baseId };
 		}
@@ -2016,11 +2022,13 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						signal: options.signal,
 					});
 			if (baseAlive) {
-				if (localMarker && (quiescedOutcome.cleanImageStamp || changeBaseline)) {
+				if (localMarker) {
+					const worktreeListingDigest = await listingToRecord;
+					const { worktreeListingDigest: _previousListing, ...markerFields } = localMarker;
 					await writeChainMarker(stateDir, {
-						...localMarker,
+						...markerFields,
 						...(quiescedOutcome.cleanImageStamp ? { imageStamp: quiescedOutcome.cleanImageStamp } : {}),
-						...(changeBaseline ?? {}),
+						...(worktreeListingDigest ? { worktreeListingDigest } : {}),
 					});
 				}
 				const detached =
@@ -2262,6 +2270,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		const expectedManifestSha256 = sha256Bytes(manifestBytes);
 		// Record pending save intent BEFORE head CAS so a crash or lost reply after CAS succeeds
 		// is recognized as this worktree's own write and repairs chain.json idempotently on restart.
+		const worktreeListingDigest = await listingToRecord;
 		await writePendingSaveMarker(stateDir, {
 			version: 2,
 			worktreeId,
@@ -2279,7 +2288,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			engine: created.engine,
 			lastRawBdiffSha256: rawBdiffSha256,
 			...(cleanImageStamp ? { imageStamp: cleanImageStamp } : {}),
-			...(changeBaseline ?? {}),
+			...(worktreeListingDigest ? { worktreeListingDigest } : {}),
 			updatedAt: createdAt,
 		});
 
@@ -2428,7 +2437,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			engine: created.engine,
 			lastRawBdiffSha256: rawBdiffSha256,
 			...(cleanImageStamp ? { imageStamp: cleanImageStamp } : {}),
-			...(changeBaseline ?? {}),
+			...(worktreeListingDigest ? { worktreeListingDigest } : {}),
 			updatedAt: createdAt,
 		});
 		await clearPendingSaveMarker(stateDir);

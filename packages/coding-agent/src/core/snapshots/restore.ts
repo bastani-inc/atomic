@@ -95,7 +95,7 @@ import {
 	type SnapshotSdkOptions,
 	toSnapshotError,
 } from "./types.js";
-import { readMountedWorktreeBaseline, worktreeUnchangedSinceMarker } from "./worktree-changes.js";
+import { readClock, readListingToRecord, worktreeMatchesRecordedListing } from "./worktree-changes.js";
 
 const PROGRESS_HEARTBEAT_MS = 4000;
 
@@ -440,7 +440,7 @@ async function restoreSnapshotAttempt(
 	let discardedBackupPath: string | undefined;
 	let slotLock: RestoreSlotLock | undefined;
 	let heartbeat: ReturnType<typeof setInterval> | undefined;
-	let mountedAtMs: number | undefined;
+	let mountedAt: Awaited<ReturnType<typeof readClock>> | undefined;
 	const filesCheck = {
 		...(typeof controller.isMounted === "function" ? { isMounted: controller.isMounted.bind(controller) } : {}),
 		signal: options.signal,
@@ -757,7 +757,10 @@ async function restoreSnapshotAttempt(
 				}
 				// The image file also moves when the worktree is only paused, detached and mounted again, so for a
 				// mounted worktree the files decide (see worktree-changes.ts).
-				if (hasUnsavedLocalEdits && (await worktreeUnchangedSinceMarker(mountPoint, localMarker, filesCheck))) {
+				if (
+					hasUnsavedLocalEdits &&
+					(await worktreeMatchesRecordedListing(mountPoint, localMarker.worktreeListingDigest, filesCheck))
+				) {
 					hasUnsavedLocalEdits = false;
 				}
 			}
@@ -989,7 +992,7 @@ async function restoreSnapshotAttempt(
 				wasMounted &&
 				localMarker !== undefined &&
 				localMarker.chain === chain &&
-				(await worktreeUnchangedSinceMarker(mountPoint, localMarker, filesCheck));
+				(await worktreeMatchesRecordedListing(mountPoint, localMarker.worktreeListingDigest, filesCheck));
 			await controller.unmount({
 				imagePath: targetImagePath,
 				mountPoint,
@@ -1209,7 +1212,7 @@ async function restoreSnapshotAttempt(
 					bytesTotal: manifestToApply.diff.diffDataBytes,
 				});
 				await mkdir(mountPoint, { recursive: true });
-				mountedAtMs = Date.now();
+				mountedAt = await readClock();
 				await controller.mount({
 					imagePath: targetImagePath,
 					mountPoint,
@@ -1377,10 +1380,10 @@ async function restoreSnapshotAttempt(
 
 			// Mounting wrote to the image; nothing else uses it yet, so record it clean as of now.
 			const restoredStamp = await markImageClean(targetImagePath).catch(() => undefined);
-			const changeBaseline =
-				mountedAtMs === undefined
+			const worktreeListingDigest =
+				mountedAt === undefined
 					? undefined
-					: await readMountedWorktreeBaseline(mountPoint, mountedAtMs).catch(() => undefined);
+					: await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(() => undefined);
 			await writeChainMarker(stateDir, {
 				version: 2,
 				worktreeId,
@@ -1398,7 +1401,7 @@ async function restoreSnapshotAttempt(
 				engine: manifestToApply.engine,
 				lastRawBdiffSha256: manifestToApply.diff.rawBdiffSha256,
 				...(restoredStamp ? { imageStamp: restoredStamp } : {}),
-				...(changeBaseline ?? {}),
+				...(worktreeListingDigest ? { worktreeListingDigest } : {}),
 				updatedAt: isOlderThanHead ? restoreTimeIso : manifestToApply.createdAt,
 			});
 			await registerMountBinding(config.imageDir, mountPoint, worktreeId);

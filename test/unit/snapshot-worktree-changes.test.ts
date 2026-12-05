@@ -7,6 +7,7 @@ import {
 	readFileSync,
 	renameSync,
 	rmSync,
+	statSync,
 	symlinkSync,
 	unlinkSync,
 	utimesSync,
@@ -17,9 +18,10 @@ import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
 	CHANGE_TIME_MARGIN_MS,
-	findWorktreeChangeSince,
-	readMountedWorktreeBaseline,
-	readWorktreeRoot,
+	readClock,
+	readListingToRecord,
+	readWorktreeListing,
+	worktreeMatchesRecordedListing,
 } from "../../packages/coding-agent/src/core/snapshots/worktree-changes.js";
 
 const tempDirs: string[] = [];
@@ -48,19 +50,19 @@ function makeWorktree(): string {
 	return root;
 }
 
-async function settledBaseline(root: string, os: NodeJS.Platform = process.platform) {
+async function settledListing(root: string, os: NodeJS.Platform = process.platform): Promise<string> {
 	await sleep(SETTLE_MS);
-	return { fixedAtMs: Date.now(), root: await readWorktreeRoot(root, os) };
+	return (await readWorktreeListing(root, { os })).digest;
 }
 
 describe("what counts as a change to a mounted worktree", () => {
-	test("nothing changed: two walks in a row find nothing, and reading files changes nothing", async () => {
+	test("nothing changed: two listings in a row match, and reading files changes nothing", async () => {
 		const root = makeWorktree();
-		const baseline = await settledBaseline(root);
+		const recorded = await settledListing(root);
 		readFileSync(join(root, "src", "deep", "a.txt"));
 		readFileSync(join(root, "README.md"));
-		assert.equal(await findWorktreeChangeSince(root, baseline), undefined);
-		assert.equal(await findWorktreeChangeSince(root, baseline), undefined);
+		assert.equal(await worktreeMatchesRecordedListing(root, recorded), true);
+		assert.equal(await worktreeMatchesRecordedListing(root, recorded), true);
 	});
 
 	const edits: ReadonlyArray<{ readonly name: string; readonly edit: (root: string) => void; readonly posix?: true }> =
@@ -81,11 +83,12 @@ describe("what counts as a change to a mounted worktree", () => {
 				edit: (r) => renameSync(join(r, "src", "deep", "a.txt"), join(r, "src", "deep", "z.txt")),
 			},
 			{
-				name: "setting a file's mtime back after writing it",
+				name: "setting a file's times back after writing it",
 				edit: (r) => {
 					const path = join(r, "src", "deep", "a.txt");
+					const before = statSync(path);
 					writeFileSync(path, "omega\n");
-					utimesSync(path, new Date(0), new Date(0));
+					utimesSync(path, before.atime, before.mtime);
 				},
 			},
 			{
@@ -94,6 +97,7 @@ describe("what counts as a change to a mounted worktree", () => {
 				posix: true,
 			},
 			{ name: "changing the top folder's mode", edit: (r) => chmodSync(r, 0o755), posix: true },
+			{ name: "setting the top folder's times", edit: (r) => utimesSync(r, new Date(0), new Date(981173106000)) },
 			{
 				name: "adding a hard link",
 				edit: (r) => linkSync(join(r, "README.md"), join(r, "src", "hard")),
@@ -111,44 +115,40 @@ describe("what counts as a change to a mounted worktree", () => {
 	for (const { name, edit, posix } of edits) {
 		test.skipIf(posix === true && process.platform === "win32")(`${name} is a change`, async () => {
 			const root = makeWorktree();
-			const baseline = await settledBaseline(root);
+			const recorded = await settledListing(root);
 			edit(root);
-			assert.notEqual(await findWorktreeChangeSince(root, baseline), undefined);
+			assert.equal(await worktreeMatchesRecordedListing(root, recorded), false);
 		});
 	}
 
-	test("the operating system's own folders at the top don't count where that system makes them", async () => {
+	test("what the operating system writes in its own folders at the top doesn't count where it makes them", async () => {
 		const root = makeWorktree();
-		const mac = await settledBaseline(root, "darwin");
+		const mac = await settledListing(root, "darwin");
 		writeFileSync(join(root, ".fseventsd", "log"), "1");
-		mkdirSync(join(root, ".Spotlight-V100"));
-		assert.equal(await findWorktreeChangeSince(root, mac, { os: "darwin" }), undefined);
+		writeFileSync(join(root, ".fseventsd", "next"), "2");
+		assert.equal(await worktreeMatchesRecordedListing(root, mac, { os: "darwin" }), true);
 
-		const linux = await settledBaseline(root, "linux");
+		const linux = await settledListing(root, "linux");
 		writeFileSync(join(root, ".fseventsd", "log"), "2");
-		assert.equal(await findWorktreeChangeSince(root, linux, { os: "linux" }), join(root, ".fseventsd", "log"));
+		assert.equal(await worktreeMatchesRecordedListing(root, linux, { os: "linux" }), false);
 	});
 
-	test("a change made just before the content was fixed counts, so a racing write can't hide behind it", async () => {
+	test("a listing is recorded only when every entry is older than the fixed content by the margin", async () => {
 		const root = makeWorktree();
 		await sleep(SETTLE_MS);
+		const fixedAt = await readClock();
+		assert.equal(await readListingToRecord(root, fixedAt), (await readWorktreeListing(root)).digest);
+
 		writeFileSync(join(root, "src", "deep", "a.txt"), "late\n");
-		const baseline = { fixedAtMs: Date.now() + CHANGE_TIME_MARGIN_MS / 2, root: await readWorktreeRoot(root) };
-		assert.equal(await findWorktreeChangeSince(root, baseline), join(root, "src", "deep", "a.txt"));
+		assert.equal(await readListingToRecord(root, await readClock()), undefined);
 	});
 
-	test("a worktree mounted from an untouched image gets a baseline, one changed since the mount started doesn't", async () => {
+	test("a listing is not recorded when the wall clock moved back after the content was fixed", async () => {
 		const root = makeWorktree();
 		await sleep(SETTLE_MS);
-		const baseline = await readMountedWorktreeBaseline(root, Date.now());
-		assert.ok(baseline);
-		assert.equal(
-			await findWorktreeChangeSince(root, { fixedAtMs: baseline.contentFixedAtMs, root: baseline.worktreeRoot }),
-			undefined,
-		);
-
-		const mountedAtMs = Date.now();
-		writeFileSync(join(root, "created-after-mount.txt"), "x");
-		assert.equal(await readMountedWorktreeBaseline(root, mountedAtMs), undefined);
+		const now = await readClock();
+		const readBeforeAStepBack = { ...now, wallMs: now.wallMs + 30_000 };
+		assert.equal(await readListingToRecord(root, readBeforeAStepBack), undefined);
+		assert.ok(CHANGE_TIME_MARGIN_MS < 30_000);
 	});
 });

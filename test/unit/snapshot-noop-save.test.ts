@@ -24,7 +24,7 @@ import {
 	saveSnapshot,
 	snapshotHead,
 } from "@bastani/atomic";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import { CHANGE_TIME_MARGIN_MS } from "../../packages/coding-agent/src/core/snapshots/worktree-changes.js";
 
 const tempDirs: string[] = [];
@@ -202,6 +202,30 @@ describe("a save with no changes since the last one", () => {
 
 		wt.edit("notes.txt", 0xa3, 2 * 1024 * 1024);
 		assert.equal((await wt.head()).saved, false);
+	});
+
+	test("an edit made after the clock stepped back is still saved", async () => {
+		const { controller } = churningController();
+		const wt = await worktree(controller);
+		wt.edit("notes.txt", 0xc1, 2 * 1024 * 1024);
+		const realNow = Date.now.bind(Date);
+		const clockAhead = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 60_000);
+		let first: Awaited<ReturnType<typeof wt.save>>;
+		try {
+			first = await wt.save();
+		} finally {
+			clockAhead.mockRestore();
+		}
+		assert.equal(first.saved, true, first.saved ? "" : first.error.message);
+		if (!first.saved) throw new Error("unreachable");
+
+		wt.edit("notes.txt", 0xc2, 2 * 1024 * 1024);
+		assert.equal((await wt.head()).saved, false);
+		const second = await wt.save();
+		assert.equal(second.saved, true, second.saved ? "" : second.error.message);
+		if (!second.saved) throw new Error("unreachable");
+		assert.equal(second.unchanged, false);
+		assert.equal(second.generation, first.generation + 1);
 	});
 
 	test("a real edit after a save is saved as a new generation", async () => {
