@@ -37,9 +37,10 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { sleepFor } from "@bastani/atomic-timers";
+import { isPathConfinedUnder } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import {
 	type SnapshotCheckpointContext,
@@ -1044,10 +1045,7 @@ function createWindowsMountController(): SnapshotMountController {
 }
 
 function isSameOrInsidePath(parentDir: string, candidatePath: string): boolean {
-	const parent = resolve(parentDir);
-	const child = resolve(candidatePath);
-	const rel = relative(parent, child);
-	return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+	return resolve(parentDir) === resolve(candidatePath) || isPathConfinedUnder(parentDir, candidatePath);
 }
 
 async function ensureMacOsVolumeHygiene(mountPoint: string): Promise<void> {

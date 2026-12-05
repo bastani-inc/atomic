@@ -10,7 +10,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm, unlink } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { BackingFileStatStamp } from "./image-platform.js";
 import { type BlockdiffActiveEngine, SnapshotError, type WorktreeImageFormat } from "./types.js";
 
@@ -22,7 +22,7 @@ export function isPathConfinedUnder(rootDir: string, candidatePath: string): boo
 	const root = resolve(rootDir);
 	const target = resolve(candidatePath);
 	const rel = relative(root, target);
-	return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+	return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
 /** Verifies `candidatePath` is confined under `rootDir` and rejects symlinks along the path. */
