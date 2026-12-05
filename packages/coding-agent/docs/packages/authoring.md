@@ -4,7 +4,7 @@ sidebarTitle: "Create packages"
 description: "Declare Atomic package manifests for extensions, skills, subagents, prompts, themes, MCP servers, and storage adapters."
 ---
 
-Use this guide to bundle extensions, skills, prompt templates, themes, subagents, MCP servers, or session storage adapters into a shareable npm, Git, or local Atomic package.
+Use this guide to bundle extensions, skills, prompt templates, themes, subagents, MCP servers, or storage adapters into a shareable npm, Git, or local Atomic package.
 
 To install and update existing packages, see [Install and manage packages](/packages) and [Package CLI commands](/reference/cli#package-commands). For filtering and precedence rules, see [Package reference](/packages/reference).
 
@@ -137,7 +137,7 @@ Package MCP servers follow these rules:
 
 ## Storage adapters
 
-Expose [session storage adapters](/storage/custom-adapters#selecting-an-adapter) through `storageAdapters` (manifest-only; literal relative file paths without globs or filter prefixes). Declare database drivers in `dependencies` and `@bastani/atomic` in `peerDependencies`:
+Expose [storage adapters](/storage/custom-adapters#selecting-an-adapter) through `storageAdapters` (manifest-only; literal relative file paths without globs or filter prefixes). Declare database drivers in `dependencies` and `@bastani/atomic` in `peerDependencies`:
 
 ```json
 {

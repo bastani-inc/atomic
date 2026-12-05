@@ -210,7 +210,7 @@ Extensions can import Atomic's bundled packages without installing them in `node
 | Package | Purpose |
 | --- | --- |
 | [`@bastani/atomic`](/sdk) | Extension types (`ExtensionAPI`, `ExtensionContext`, events), helpers (`StringEnum`, `defineTool`, `boundOversizedText`, `installReactiveWidget`), and built-in tool factories. |
-| [`@bastani/atomic/storage`](/sdk/storage) | Session storage adapter interfaces, `createSqliteDatabase()`, and session storage errors. |
+| [`@bastani/atomic/storage`](/sdk/storage) | Storage adapter interfaces, `createSqliteDatabase()`, and storage errors. |
 | `@bastani/atomic/typebox` | Atomic's copy of TypeBox plus subpaths (`/compile`, `/error`, `/format`, `/guard`, `/schema`, `/system`, `/type`, and `/value`). |
 | `typebox` and `@sinclair/typebox` | Direct schema imports (including `typebox/*`, `@sinclair/typebox/compile`, and `@sinclair/typebox/value`) resolve to Atomic's copy so formats registered with `Format.Set()` apply to tool validation. |
 | [`@bastani/atomic-ai`](/libraries/ai) | AI utilities, provider APIs, image generation, and subpaths (`/compat`, `/oauth`, `/models`, and `/providers/all`). |

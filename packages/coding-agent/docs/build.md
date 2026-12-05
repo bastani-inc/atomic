@@ -86,6 +86,6 @@ Compare print mode, JSON event streams, RPC mode, and the TypeScript SDK in [Pro
     Build custom terminal UI components for extensions and embedded hosts.
   </Card>
   <Card title="Standalone libraries" href="/libraries">
-    Use Atomic's six core packages (`ai`, `tui`, `agent-core`, `codemode`, `schema`, and `telemetry`) and the optional PostgreSQL session storage adapter (`@bastani/atomic-storage-postgres`) directly.
+    Use Atomic's six core packages (`ai`, `tui`, `agent-core`, `codemode`, `schema`, and `telemetry`) and the optional PostgreSQL storage adapter (`@bastani/atomic-storage-postgres`) directly.
   </Card>
 </Columns>

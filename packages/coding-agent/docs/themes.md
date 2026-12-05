@@ -204,7 +204,7 @@ The following table lists common theme errors and how to fix them:
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
-| `Failed to load theme "<name>": Theme not found` | Theme file isn't in a discovered location, project isn't trusted, or JSON `"name"` doesn't match. | Check `"name"` inside the JSON file, grant `/trust` for project themes, and run `/reload`. |
+| `Failed to load theme "<name>": Theme not found: <name>` (followed by `Fell back to dark theme.`) | Theme file isn't in a discovered location, project isn't trusted, or JSON `"name"` doesn't match. | Check `"name"` inside the JSON file, grant `/trust` for project themes, and run `/reload`. |
 | `Circular variable reference detected` or `Variable reference not found` | A token or `vars` entry references itself in a loop or points to a missing `vars` key (or a quoted 256-color number like `"39"`). | Fix the key name in `vars`, break the cycle, or write 256-color indices as unquoted JSON integers (`39`). |
 | Colors appear washed out or gray in 256-color terminals | 24-bit RGB values were quantized to nearby grays, or VS Code shifted contrast. | Use distinct dominant RGB channels for tool backgrounds, set explicit 256-color integers, or check `COLORTERM` (see [Terminal compatibility](/themes/reference#terminal-compatibility)). |
 | No colors render at all | `NO_COLOR` is set or `FORCE_COLOR=0` is in the environment. | Unset `NO_COLOR` and remove `FORCE_COLOR=0` from your shell environment. |

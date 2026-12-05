@@ -4,7 +4,7 @@ sidebarTitle: "Install and manage"
 description: "Install, update, remove, and configure Atomic packages from npm, git, or local directories."
 ---
 
-Use Atomic packages to install and share bundles of extensions, skills, [subagents](/packages/authoring#subagents), prompt templates, themes, MCP servers, and [session storage adapters](/storage/custom-adapters#adapters-from-atomic-packages) from npm, Git, or local directories.
+Use Atomic packages to install and share bundles of extensions, skills, [subagents](/packages/authoring#subagents), prompt templates, themes, MCP servers, and [storage adapters](/storage/custom-adapters#adapters-from-atomic-packages) from npm, Git, or local directories.
 
 This guide covers installing, updating, removing, previewing, and toggling package resources. To publish your own package, see [Create and publish packages](/packages/authoring). For filter syntax, precedence, and cache paths, see [Package reference](/packages/reference).
 
@@ -164,7 +164,7 @@ Run `atomic config` to turn extensions, skills, prompt templates, and themes on 
 
 - Running `atomic config` opens global settings (`~/.atomic/agent/settings.json`). Press **Tab** to switch between global and project scope in trusted projects (**Tab** is disabled in untrusted projects).
 - Running `atomic config -l` (`--local`) opens project overrides (`.atomic/settings.json`) with inherited global entries dimmed. In an untrusted project, `atomic config -l` exits with code 1 (`Project is not trusted. Use --approve to modify local resource config.`) unless you pass `--approve`.
-- Package **subagents, MCP servers, and session storage adapters** don't appear in `atomic config`. Filter `agents` and `mcpServers` per package in `settings.json` (see [Package filtering](/packages/reference#package-filtering)), and select session storage adapters with `storage.adapter`.
+- Package **subagents, MCP servers, and storage adapters** don't appear in `atomic config`. Filter `agents` and `mcpServers` per package in `settings.json` (see [Package filtering](/packages/reference#package-filtering)), and select storage adapters with `storage.adapter`.
 - Turn built-in extensions (`llama.cpp`, `codemode`, and `tool-search`) on or off with `builtin:<name>` entries (see [Built-in extension resources](/extensions#built-in-extension-resources)).
 - If an interactive session crashes with an uncaught error whose stack crosses a loaded extension, Atomic names the extension in the exit output and suggests `atomic config` or `atomic -ne` to isolate the cause.
 
