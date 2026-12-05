@@ -370,6 +370,12 @@ async function restoreSnapshotAttempt(
 			: localMarker?.imagePath
 				? await assertConfinedImagePath(config.imageDir, localMarker.imagePath)
 				: join(stateDir, `worktree${imageExtensionForFormat(localFormat)}`);
+		// Reclaim stale temporary directories, staged images and markers left by dead crashed processes, on every
+		// restore including one that finds the worktree already current (never sweep `.atomic-restore-prev-*` blindly;
+		// an orphaned backup may hold unsaved local work).
+		await sweepStalePidTempEntries(dirname(targetImagePath), ".atomic-restore-stage-");
+		await sweepStaleImageTempFiles([dirname(targetImagePath), stateDir]);
+		await sweepStalePidTempEntries(join(dirname(targetImagePath), ".atomic-restore-tmp"), "wake-");
 		let targetImageStat: Awaited<ReturnType<typeof lstat>> | undefined;
 		try {
 			targetImageStat = await lstat(targetImagePath);
@@ -594,13 +600,8 @@ async function restoreSnapshotAttempt(
 		// Step 2: download all chunks in parallel, verify every chunk, and reassemble ONE `BDIFFv1\0`
 		// on the same filesystem as `targetImagePath` so `blockdiffApply` uses `copy_file_range` reflinks.
 		await mkdir(dirname(targetImagePath), { recursive: true });
-		// Reclaim any stale temporary directories/staged files left by dead crashed restore processes
-		// (never sweep `.atomic-restore-prev-*` blindly; an orphaned backup may hold unsaved local work).
-		await sweepStalePidTempEntries(dirname(targetImagePath), ".atomic-restore-stage-");
-		await sweepStaleImageTempFiles([dirname(targetImagePath), stateDir]);
 		const tmpRoot = join(dirname(targetImagePath), ".atomic-restore-tmp");
 		await mkdir(tmpRoot, { recursive: true });
-		await sweepStalePidTempEntries(tmpRoot, "wake-");
 		tempDir = await mkdtemp(join(tmpRoot, `wake-${process.pid}-`));
 
 		const reassembledBdiffPath = join(tempDir, "reassembled.bdiff");

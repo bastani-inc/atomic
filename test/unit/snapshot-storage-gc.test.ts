@@ -41,6 +41,7 @@ import {
 	initSnapshotWorktree,
 	platformImageFormat,
 	prepareSnapshotBase,
+	restoreSnapshot,
 	SnapshotError,
 	type SnapshotMountController,
 	saveSnapshot,
@@ -1733,6 +1734,26 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 				unregister();
 			}
 			assert.deepEqual(await findFiles(join(tempDir, "a-images"), "pending-save.json"), []);
+		});
+
+		it("removes a killed restore's staged image and download folder even when the worktree is already current", async () => {
+			const storeRoot = join(tempDir, "store");
+			const { init, saveOptions } = await initTestWorktree(tempDir, storeRoot, "chain-current");
+			const saved = await saveSnapshot(saveOptions);
+			assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+			const imageFolder = dirname(init.imagePath);
+			const deadPid = spawnSync(process.execPath, ["-e", ""]).pid;
+			assert.ok(deadPid !== undefined && deadPid > 0);
+			const stagedImage = join(imageFolder, `.atomic-restore-stage-${deadPid}-1.img`);
+			const downloadFolder = join(imageFolder, ".atomic-restore-tmp", `wake-${deadPid}-abc123`);
+			await mkdir(downloadFolder, { recursive: true });
+			await writeFile(join(downloadFolder, "reassembled.bdiff"), "partial");
+			await writeFile(stagedImage, "partial");
+
+			const restored = await restoreSnapshot(saveOptions);
+			assert.equal(restored.status, "current");
+			await assert.rejects(() => stat(stagedImage), /ENOENT/u);
+			await assert.rejects(() => stat(downloadFolder), /ENOENT/u);
 		});
 
 		it("removes the temporary images and markers a killed save left beside the worktree image", async () => {
