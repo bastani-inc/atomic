@@ -135,7 +135,7 @@ async function prepareTestBase(
 		imageSizeBytes: 16 * 1024 * 1024,
 		envHash: "sha256:test-env",
 		snapshots: {
-			enabled: true,
+			on: true,
 			storage: pathToFileURL(storeRoot).toString(),
 			imageSizeBytes: 16 * 1024 * 1024,
 			compression: "zstd",
@@ -184,7 +184,7 @@ function copyingMountController(): SnapshotMountController {
 async function initTestWorktree(root: string, storeRoot: string, chain: string) {
 	const prepared = await prepareTestBase(root, storeRoot, "a");
 	const snapshots = {
-		enabled: true,
+		on: true,
 		storage: pathToFileURL(storeRoot).toString(),
 		imageSizeBytes: 16 * 1024 * 1024,
 		compression: "zstd" as const,

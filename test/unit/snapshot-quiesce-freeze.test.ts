@@ -256,7 +256,7 @@ describe("turn-end snapshots follow the image folder's quick copy", () => {
 		mkdirSync(cwd, { recursive: true });
 		mkdirSync(imageDir, { recursive: true });
 		const snapshots = {
-			enabled: true,
+			on: true,
 			storage: pathToFileURL(join(root, "store")).toString(),
 			imageDir,
 			...(controller ? { mountController: controller } : {}),
@@ -357,7 +357,7 @@ async function preparedWorktree(controller: SnapshotMountController) {
 	const storeDir = join(root, "store");
 	mkdirSync(storeDir, { recursive: true });
 	const snapshots = {
-		enabled: true,
+		on: true,
 		storage: pathToFileURL(storeDir).toString(),
 		baseCacheDir: join(root, "bases"),
 		imageDir: join(root, "images"),
@@ -536,7 +536,7 @@ describe("an idle worktree on a real XFS mount", () => {
 		mkdirSync(agentDir, { recursive: true });
 		const mountA = join(root, "mnt-a");
 		const snapshots = {
-			enabled: true,
+			on: true,
 			storage: pathToFileURL(join(root, "store")).toString(),
 			baseCacheDir: join(root, "bases"),
 			imageDir: join(root, "images"),

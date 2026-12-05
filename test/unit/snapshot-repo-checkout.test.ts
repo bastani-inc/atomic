@@ -385,7 +385,7 @@ describe("snapshots base create --repo", () => {
 				seenAtSetup.push(...readdirSync(mountPoint).sort());
 			},
 			snapshots: {
-				enabled: true,
+				on: true,
 				storage: pathToFileURL(storeDir).href,
 				baseCacheDir: join(root, "bases"),
 				imageDir: join(root, "images"),

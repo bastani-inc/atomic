@@ -87,7 +87,7 @@ describe("forking and rolling back record only the lineage they create", () => {
 				agentDir: join(root, name, "agent"),
 				env: {},
 				snapshots: {
-					enabled: true,
+					on: true,
 					storage: pathToFileURL(store).toString(),
 					imageSizeBytes: IMAGE,
 					compression: "zstd" as const,

@@ -102,7 +102,7 @@ describe("one worktree per folder, whatever path reaches it", () => {
 			const storeDir = join(root, "store");
 			mkdirSync(storeDir);
 			const snapshots = {
-				enabled: true,
+				on: true,
 				storage: pathToFileURL(storeDir).href,
 				baseCacheDir: join(root, "bases"),
 				imageDir: join(root, "images"),

@@ -1031,7 +1031,8 @@ async function restoreSnapshotAttempt(
 			err.code === "credentials-expired" ||
 			err.code === "access-denied" ||
 			err.code === "unreachable" ||
-			err.code === "throttled"
+			err.code === "throttled" ||
+			err.code === "target-not-empty"
 		) {
 			throw err;
 		}

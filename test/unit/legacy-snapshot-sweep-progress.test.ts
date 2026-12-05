@@ -602,7 +602,7 @@ describe("when the lazy removal runs", () => {
 					model,
 					noTools: "all",
 					builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
-					snapshots: { enabled: false },
+					snapshots: { on: false },
 				});
 				try {
 					faux.setResponses([fauxAssistantMessage("first"), fauxAssistantMessage("second")]);
