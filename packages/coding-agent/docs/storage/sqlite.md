@@ -4,7 +4,7 @@ sidebarTitle: "SQLite"
 description: "Atomic's default single-machine SQLite session store: file locations, sidecar files, multi-agent concurrency, and the low-level Node SQLite API."
 ---
 
-By default, Atomic stores sessions in a local SQLite file on your machine with nothing to install or configure. Local SQLite supports [worktree snapshots](/worktree-snapshots), [shared-history forks](/storage#shared-history-forks), and full `history://` search out of the box.
+By default, Atomic stores sessions in a local SQLite file on your machine with nothing to install or configure. Local SQLite supports [shared-history forks](/storage#shared-history-forks) and full `history://` search out of the box. Session storage keeps conversations, [snapshot storage](/worktree-snapshots/cloud-storage) keeps workspace snapshots, and snapshot data never goes into session storage.
 
 ## Where the file lives
 

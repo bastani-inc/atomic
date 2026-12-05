@@ -62,10 +62,121 @@ const SnapshotSettingsSchema = Type.Object({
 			default: SETTINGS_DEFAULTS.snapshots.enabled,
 		}),
 	),
+	storage: Type.Optional(
+		Type.String({
+			description:
+				"Snapshot storage URL (az://<account>/<container>[/<prefix>], abfss://<container>@<account>.dfs.core.windows.net[/<prefix>], https://<account>.blob.core.windows.net/<container>[/<prefix>], s3://<bucket>[/<prefix>], gs://<bucket>[/<prefix>], or file:///abs/path). Credentials are never permitted in this URL.",
+		}),
+	),
+	chain: Type.Optional(
+		Type.String({
+			description:
+				"Optional snapshot chain identifier for worktrees shared across multiple sessions. Defaults to the session ID.",
+		}),
+	),
+	engine: Type.Optional(
+		Type.Union(
+			[Type.Literal("auto"), Type.Literal("metadata-only"), Type.Literal("clone-base"), Type.Literal("content")],
+			{
+				description:
+					"Blockdiff capture engine selection (auto chooses the fastest engine supported by the filesystem).",
+				default: "auto",
+			},
+		),
+	),
+	cacheDir: Type.Optional(
+		Type.String({
+			description:
+				"Local read-through cache directory for verified snapshot objects (defaults to ~/.atomic/agent/snapshot-cache for cloud snapshot storage).",
+		}),
+	),
+	cacheMaxBytes: Type.Optional(
+		Type.Integer({
+			minimum: 0,
+			maximum: Number.MAX_SAFE_INTEGER,
+			description:
+				"Maximum size of the local read-through snapshot cache in bytes (0 disables caching; default 512 MiB).",
+			default: 512 * 1024 * 1024,
+		}),
+	),
+	azure: Type.Optional(
+		Type.Object({
+			endpoint: Type.Optional(
+				Type.String({
+					description: "Optional custom Azure Blob endpoint URL (for sovereign clouds, proxies, or Azurite).",
+				}),
+			),
+			encryptionScope: Type.Optional(
+				Type.String({
+					description: "Optional Azure Storage encryption scope for server-side encryption.",
+				}),
+			),
+		}),
+	),
+	s3: Type.Optional(
+		Type.Object({
+			endpoint: Type.Optional(
+				Type.String({
+					description: "Custom S3-compatible endpoint URL (MinIO, Cloudflare R2, Backblaze B2).",
+				}),
+			),
+			region: Type.Optional(
+				Type.String({
+					description: 'S3 region name (for example "us-east-1" or "auto" for Cloudflare R2).',
+				}),
+			),
+			forcePathStyle: Type.Optional(
+				Type.Boolean({
+					description: "Use path-style bucket URLs (required for MinIO and many S3-compatible endpoints).",
+				}),
+			),
+			kmsKeyId: Type.Optional(
+				Type.String({
+					description: "Optional AWS KMS key ID or ARN for SSE-KMS (defaults to SSE-S3 AES-256).",
+				}),
+			),
+		}),
+	),
+	gcs: Type.Optional(
+		Type.Object({
+			endpoint: Type.Optional(
+				Type.String({
+					description: "Optional custom Google Cloud Storage endpoint URL (for proxies or fake-gcs-server).",
+				}),
+			),
+			kmsKeyName: Type.Optional(
+				Type.String({
+					description: "Optional Cloud KMS key resource name for CMEK (defaults to Google-managed AES-256).",
+				}),
+			),
+		}),
+	),
+	encryption: Type.Optional(
+		Type.Object({
+			mode: Type.Union([Type.Literal("sse"), Type.Literal("aes-256-gcm")], {
+				description:
+					'Snapshot encryption mode: "sse" (cloud server-side encryption, default) or "aes-256-gcm" (optional client-side encryption).',
+				default: "sse",
+			}),
+			keyFile: Type.Optional(
+				Type.String({
+					description:
+						"Path to a mode-0600 32-byte key file for client-side AES-256-GCM encryption (or set ATOMIC_SNAPSHOTS_ENCRYPTION_KEY). Never store key material inline in settings.json.",
+				}),
+			),
+		}),
+	),
 	includeUntracked: Type.Optional(
 		Type.Boolean({
 			description: "Capture untracked files that no ignore rule or deny pattern excludes.",
 			default: SETTINGS_DEFAULTS.snapshots.includeUntracked,
+		}),
+	),
+	includeIgnored: Type.Optional(
+		Type.Boolean({
+			description:
+				"Also capture gitignored files (such as build outputs) that are not in the secret deny list or exclude globs.",
+			default: SETTINGS_DEFAULTS.snapshots.includeIgnored,
 		}),
 	),
 	maxFileBytes: Type.Optional(
@@ -78,6 +189,16 @@ const SnapshotSettingsSchema = Type.Object({
 		positiveSafeInteger({
 			description: "Largest total of captured file content, and largest unpushed-commit bundle, in bytes.",
 			default: SETTINGS_DEFAULTS.snapshots.maxSnapshotBytes,
+		}),
+	),
+	exclude: Type.Optional(
+		Type.Array(Type.String(), {
+			description: "Additional repo-relative glob patterns excluded from snapshots (never reported as omitted).",
+		}),
+	),
+	baseFrom: Type.Optional(
+		Type.Array(Type.String(), {
+			description: "Local Git repository paths searched for base commits before fetching from remotes.",
 		}),
 	),
 	fullEvery: Type.Optional(

@@ -194,26 +194,159 @@
         "enabled": {
           "type": "boolean",
           "description": "Record worktree snapshots so sessions can resume with their repository state.",
-          "default": true
+          "default": false
+        },
+        "storage": {
+          "type": "string",
+          "description": "Snapshot storage URL (az://<account>/<container>[/<prefix>], abfss://<container>@<account>.dfs.core.windows.net[/<prefix>], https://<account>.blob.core.windows.net/<container>[/<prefix>], s3://<bucket>[/<prefix>], gs://<bucket>[/<prefix>], or file:///abs/path). Credentials are never permitted in this URL."
+        },
+        "chain": {
+          "type": "string",
+          "description": "Optional snapshot chain identifier for worktrees shared across multiple sessions. Defaults to the session ID."
+        },
+        "engine": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "auto"
+            },
+            {
+              "type": "string",
+              "const": "metadata-only"
+            },
+            {
+              "type": "string",
+              "const": "clone-base"
+            },
+            {
+              "type": "string",
+              "const": "content"
+            }
+          ],
+          "description": "Blockdiff capture engine selection (auto chooses the fastest engine supported by the filesystem).",
+          "default": "auto"
+        },
+        "cacheDir": {
+          "type": "string",
+          "description": "Local read-through cache directory for verified snapshot objects (defaults to ~/.atomic/agent/snapshot-cache for cloud snapshot storage)."
+        },
+        "cacheMaxBytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "Maximum size of the local read-through snapshot cache in bytes (0 disables caching; default 512 MiB).",
+          "default": 536870912
+        },
+        "azure": {
+          "type": "object",
+          "properties": {
+            "endpoint": {
+              "type": "string",
+              "description": "Optional custom Azure Blob endpoint URL (for sovereign clouds, proxies, or Azurite)."
+            },
+            "encryptionScope": {
+              "type": "string",
+              "description": "Optional Azure Storage encryption scope for server-side encryption."
+            }
+          }
+        },
+        "s3": {
+          "type": "object",
+          "properties": {
+            "endpoint": {
+              "type": "string",
+              "description": "Custom S3-compatible endpoint URL (MinIO, Cloudflare R2, Backblaze B2)."
+            },
+            "region": {
+              "type": "string",
+              "description": "S3 region name (for example \"us-east-1\" or \"auto\" for Cloudflare R2)."
+            },
+            "forcePathStyle": {
+              "type": "boolean",
+              "description": "Use path-style bucket URLs (required for MinIO and many S3-compatible endpoints)."
+            },
+            "kmsKeyId": {
+              "type": "string",
+              "description": "Optional AWS KMS key ID or ARN for SSE-KMS (defaults to SSE-S3 AES-256)."
+            }
+          }
+        },
+        "gcs": {
+          "type": "object",
+          "properties": {
+            "endpoint": {
+              "type": "string",
+              "description": "Optional custom Google Cloud Storage endpoint URL (for proxies or fake-gcs-server)."
+            },
+            "kmsKeyName": {
+              "type": "string",
+              "description": "Optional Cloud KMS key resource name for CMEK (defaults to Google-managed AES-256)."
+            }
+          }
+        },
+        "encryption": {
+          "type": "object",
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "const": "sse"
+                },
+                {
+                  "type": "string",
+                  "const": "aes-256-gcm"
+                }
+              ],
+              "description": "Snapshot encryption mode: \"sse\" (cloud server-side encryption, default) or \"aes-256-gcm\" (optional client-side encryption).",
+              "default": "sse"
+            },
+            "keyFile": {
+              "type": "string",
+              "description": "Path to a mode-0600 32-byte key file for client-side AES-256-GCM encryption (or set ATOMIC_SNAPSHOTS_ENCRYPTION_KEY). Never store key material inline in settings.json."
+            }
+          }
         },
         "includeUntracked": {
           "type": "boolean",
           "description": "Capture untracked files that no ignore rule or deny pattern excludes.",
           "default": true
         },
+        "includeIgnored": {
+          "type": "boolean",
+          "description": "Also capture gitignored files (such as build outputs) that are not in the secret deny list or exclude globs.",
+          "default": false
+        },
         "maxFileBytes": {
           "type": "integer",
           "minimum": 1,
           "maximum": 9007199254740991,
           "description": "Largest file a snapshot captures, in bytes; larger files are listed as omitted.",
-          "default": 5242880
+          "default": 52428800
         },
         "maxSnapshotBytes": {
           "type": "integer",
           "minimum": 1,
           "maximum": 9007199254740991,
           "description": "Largest total of captured file content, and largest unpushed-commit bundle, in bytes.",
-          "default": 52428800
+          "default": 524288000
+        },
+        "exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Additional repo-relative glob patterns excluded from snapshots (never reported as omitted)."
+        },
+        "baseFrom": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Local Git repository paths searched for base commits before fetching from remotes."
         },
         "fullEvery": {
           "type": "integer",
@@ -225,7 +358,7 @@
         "autoCollect": {
           "type": "boolean",
           "description": "Delete snapshot blobs that no retained snapshot references, in the background of an interactive session and after a session closes.",
-          "default": true
+          "default": false
         },
         "collectIntervalSeconds": {
           "type": "integer",

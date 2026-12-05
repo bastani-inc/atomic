@@ -86,6 +86,12 @@ Sessions default to `~/.atomic/workflows/journal.sqlite`. With a custom `ATOMIC_
 | `ATOMIC_SESSIONS_STORAGE` | None | Session-only storage selection JSON in the same form as [`sessions.storage`](/settings#sessions) (accepts `{ "dir": "..." }`). Relative paths resolve from [storage home](/storage#storage-home) |
 | `ATOMIC_INTERCOM_GROUP` | `PI_INTERCOM_GROUP` | Static home Intercom group for this session. See [Intercom reference](/intercom/reference#configuration) |
 | `ATOMIC_INTERCOM_JOIN_AT_STARTUP` | `PI_INTERCOM_JOIN_AT_STARTUP` | `1`/`true` or `0`/`false` (case-insensitive, trimmed) overrides whether interactive sessions join Intercom at startup regardless of Intercom config |
+| `ATOMIC_SNAPSHOTS` | None | `1`/`true`/`on` or `0`/`false`/`off` enables or disables workspace snapshots (default off; overridden by `--snapshots` / `--no-snapshots` and SDK/RPC) |
+| `ATOMIC_SNAPSHOTS_STORAGE` | None | Snapshot storage URL (`az://`, `abfss://`, `https://<acct>.blob.core.windows.net/...`, `https://<acct>.dfs.core.windows.net/...`, `s3://`, `gs://`, or `file://`). Never put credentials in this URL. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage) |
+| `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE` | None | Path to a host-rotated JSON file holding prefix-scoped snapshot credentials (`azure-sas`, `aws-session`, or `gcs-token`). Disables the ambient cloud credential chain when set |
+| `ATOMIC_SNAPSHOTS_CHAIN` | None | Snapshot chain identifier for worktrees shared across multiple sessions (defaults to the session ID) |
+| `ATOMIC_SNAPSHOTS_ENGINE` | None | Snapshot engine override (`auto`, `metadata-only`, `clone-base`, or `content`) |
+| `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY` | None | Base64 or hex 32-byte key for optional client-side AES-256-GCM snapshot encryption (`snapshots.encryption.mode: "aes-256-gcm"`) |
 
 - **Conflicts:** Combining a non-empty `ATOMIC_CODING_AGENT_SESSION_DIR` with `--storage`, `--storage-file`, or `ATOMIC_SESSIONS_STORAGE` fails startup with `StorageConfigError` (`conflicting-overrides`).
 - **In-memory storage:** Pass `{ "memory": true }` in `ATOMIC_STORAGE` or `ATOMIC_SESSIONS_STORAGE` for process-local memory storage. Atomic never falls back to memory automatically after a storage failure.

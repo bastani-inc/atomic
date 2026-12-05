@@ -131,7 +131,7 @@ export function _installAgentBoundaryHooks(this: AgentSession): void {
 		const extensionContinue = await this._dispatchTurnEndBoundary(turn.message, toolResults, true);
 		if (this._worktreeSnapshots.callsFileWritingTool(turn.message)) {
 			await this._agentEventQueue.catch(() => {});
-			if (this._persistenceFailure === undefined) await this._worktreeSnapshots.recordTurn(turn.message);
+			if (this._persistenceFailure === undefined) await this._saveTurnEndSnapshot(turn.message);
 		}
 		const previousDecision = await previousFinishTurn?.(turn, signal);
 		// #4226: end before steering is polled once a message of this run is known to be unsaved.

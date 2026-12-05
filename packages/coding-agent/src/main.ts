@@ -300,6 +300,12 @@ export async function main(argv: string[], options?: MainOptions) {
 		await exitAfterCommand();
 		return;
 	}
+	if (args[0] === "snapshots") {
+		const { runSnapshotsCommand } = await import("./cli/snapshots-command.js");
+		process.exitCode = await runSnapshotsCommand(args.slice(1), { cwd, agentDir });
+		await exitAfterCommand();
+		return;
+	}
 	if (args[0] === "blueprint") {
 		const { runBlueprintCommand } = await import("./cli/blueprint-command.js");
 		process.exitCode = await runBlueprintCommand(args.slice(1), { cwd, agentDir });

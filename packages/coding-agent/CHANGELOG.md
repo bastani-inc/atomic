@@ -2,10 +2,24 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Worktree snapshots are now opt-in (`snapshots.enabled` defaults to `false`), use Cognition's blockdiff (`.bdiff`) format, and store all snapshot data in external object storage (`snapshots.storage`: `az://`, `abfss://`, `https://<account>.blob.core.windows.net/...`, `https://<account>.dfs.core.windows.net/...`, `s3://`, `gs://`, or `file://`) rather than in session storage (SQLite or PostgreSQL). Enabling snapshots without `snapshots.storage` fails immediately with `no-storage`.
+- Pre-0.11.0 git-format worktree snapshots are not migrated: Atomic lazily replaces old `worktree_snapshot` entries in place with `custom` (`atomic.snapshot.removed`) tombstones while preserving conversations, branches, and forks, and sweeps unreferenced legacy blobs after a 24-hour quiet window and grace period.
+- Removed `snapshots.autoCollect`, `snapshots.collectIntervalSeconds`, `snapshots.graceSeconds`, `snapshots.fullEvery`, `resume.setupCommand`, and `atomic storage move-snapshot-chunks`.
+
 ### Added
 
+- Added blockdiff-backed worktree snapshots (`saveSnapshot`, `restoreSnapshot`, `snapshotState`, `snapshotStatus`, `SnapshotError`, `AgentSession.snapshots`, `AgentSession.close({ snapshots: "save" | "skip" })`, `createAgentSession({ snapshots })` returning `snapshotRestore`, `atomic snapshots save|restore`, RPC `save_snapshot`, and `snapshot_saved` / `snapshot_save_failed` / `snapshot_restored` / `snapshot_restore_progress` events) with raw `git cat-file blob` base verification, `snapshots.baseFrom` local base lookup, unpushed-commits bundling, host-keyed fenced chains (`chain-conflict`), interrupted-wake recovery markers (`restore-incomplete`), post-upload stability verification (`changed-during-save`), cross-OS restore mapping, and secret/credential filtering.
 - Added `atomic blockdiff create|apply|view|probe` CLI commands for creating, applying, inspecting, and probing block-level `.bdiff` file diffs (derived from [CognitionAI/blockdiff](https://github.com/CognitionAI/blockdiff) at commit `8d10a60bfb31a9dd773843395e9ab3d7bb6dff9c`). Uses probe-verified metadata-only CoW extent diffing on Linux XFS (`reflink=1`) and btrfs and portable 4 KiB content diffing on macOS, Windows, and other Linux filesystems, with strict input validation, `--no-base` compact interop, `--verify` read-back hashing, and atomic temp-file writes.
 - Exported `isSearchToolResult`, `createTodoToolDefinition`, and `TodoToolDetails` from `@bastani/atomic` alongside the other built-in tool result guards, tool definition factories, and detail types ([#7040](https://github.com/bastani-inc/atomic/pull/7040))
+- Added pluggable snapshot object storage for Azure Blob Storage (including ADLS Gen2 accounts with shared-key access disabled), Amazon S3 and S3-compatible stores (MinIO, Cloudflare R2, Backblaze B2), Google Cloud Storage, and explicit local directories (`file://`), with content-addressed SHA-256 keys, conditional creates (`If-None-Match`), resumable multipart uploads, jittered exponential backoff retries, verified local read-through disk caching, optional client-side AES-256-GCM encryption, single-writer chain-head CAS (`SingleWriterChain`), host-rotated prefix-scoped credential files (`ATOMIC_SNAPSHOTS_CREDENTIAL_FILE` / `--snapshots-credential-file`), and mark-and-sweep garbage collection (`atomic snapshots collect`).
+- Added `atomic snapshots status [--check] [--json]`, `atomic snapshots on|off|storage|save|restore|collect`, CLI flags (`--snapshots`, `--no-snapshots`, `--snapshots-storage`, `--snapshots-credential-file`, `--snapshots-chain`, `--snapshots-engine`), environment variables (`ATOMIC_SNAPSHOTS*`), SDK exports (`openSnapshotObjectStore`, `collectSnapshotStoreGarbage`, `publishSnapshot`, `registerSnapshotObjectStoreConformance`), and RPC `get_state().snapshots` + `set_snapshots`.
+- Added [Store snapshots in the cloud](docs/worktree-snapshots/cloud-storage.md) with copy-paste setup, least-privilege roles and policies, cost estimates, host credential rotation, and troubleshooting for every snapshot storage error code.
+
+### Changed
+
+- Raised default `snapshots.maxFileBytes` from 5 MiB to 50 MiB and `snapshots.maxSnapshotBytes` from 50 MiB to 500 MiB, with cap-layer provenance reported in both `atomic snapshots status` and over-cap omission messages. Blockdiff snapshots capture up to 17× faster and restore up to 7.5× faster than Git patch snapshots on 32 MiB binary build artifacts on XFS (`reflink=1`).
 
 ### Fixed
 

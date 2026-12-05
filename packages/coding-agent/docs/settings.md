@@ -496,19 +496,28 @@ Storage adapter modules execute code with Atomic's permissions. Review any adapt
 
 ## Snapshots
 
+Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage.
+
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `snapshots.enabled` | boolean | `true` | Record worktree snapshots so sessions resume with repository state |
-| `snapshots.includeUntracked` | boolean | `true` | Capture non-ignored, non-denied untracked files |
-| `snapshots.maxFileBytes` | number | `5242880` | Max single file size captured (bytes) |
-| `snapshots.maxSnapshotBytes` | number | `52428800` | Max total captured snapshot or unpushed-commit bundle size (bytes) |
-| `snapshots.fullEvery` | number | `10` | Restart patch chain from `HEAD` after this many snapshots |
-| `snapshots.autoCollect` | boolean | `true` | Garbage-collect unreferenced snapshot content in background and on session close |
-| `snapshots.collectIntervalSeconds` | number | `3600` | Minimum interval between automatic GC passes per database (seconds) |
-| `snapshots.graceSeconds` | number | `3600` | Protect snapshot data stored or reused within this window (`0` disables) |
-| `snapshots.pool.maxIdlePerRepository` | number | `2` | Idle restored worktrees kept per repository ([Restored worktrees](/worktree-snapshots#restored-worktrees)) |
+| `snapshots.enabled` | boolean | `false` | Record workspace snapshots (requires `snapshots.storage`) |
+| `snapshots.storage` | string | unset | Snapshot storage URL (`az://`, `abfss://`, `https://<acct>.blob.core.windows.net/...`, `https://<acct>.dfs.core.windows.net/...`, `s3://`, `gs://`, or `file://`). Never include credentials in this URL |
+| `snapshots.chain` | string | unset | Optional snapshot chain identifier for worktrees shared across multiple sessions (defaults to the session ID) |
+| `snapshots.engine` | `"auto" \| "metadata-only" \| "content"` | `"auto"` | Snapshot engine selection (`"auto"` chooses `metadata-only` on probe-verified Linux XFS `reflink=1` / btrfs, and `content` on macOS, Windows, and other Linux filesystems) |
+| `snapshots.includeUntracked` | boolean | `true` | Capture non-ignored untracked files |
+| `snapshots.includeIgnored` | boolean | `false` | Also capture gitignored files (such as build outputs) outside the secret deny list |
+| `snapshots.maxFileBytes` | number | `52428800` (50 MiB) | Maximum size of a single captured file in bytes; larger files are listed as `omitted` with layer provenance |
+| `snapshots.maxSnapshotBytes` | number | `524288000` (500 MiB) | Maximum total captured bytes or unpushed bundle size in bytes |
+| `snapshots.exclude` | array | `[]` | Additional repo-relative glob patterns excluded silently from snapshots |
+| `snapshots.baseFrom` | array | `[]` | Local Git repository paths searched for base commits before remote fetch |
+| `snapshots.cacheDir` | string | `~/.atomic/agent/snapshot-cache` (cloud) | Local read-through cache directory for verified snapshot objects |
+| `snapshots.cacheMaxBytes` | number | `536870912` (512 MiB) | Maximum size of the local read-through cache in bytes (`0` disables disk caching) |
+| `snapshots.azure` | object | unset | Optional Azure settings: `endpoint` (custom Blob endpoint or Azurite), `encryptionScope` |
+| `snapshots.s3` | object | unset | Optional S3 settings: `endpoint` (MinIO, R2, B2), `region`, `forcePathStyle`, `kmsKeyId` |
+| `snapshots.gcs` | object | unset | Optional Google Cloud Storage settings: `endpoint` (or `fake-gcs-server`), `kmsKeyName` |
+| `snapshots.encryption` | object | `{ "mode": "sse" }` | Encryption mode (`"sse"` default server-side encryption, or `"aes-256-gcm"` opt-in client-side encryption with `keyFile` or `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`) |
 
-See [Worktree snapshots](/worktree-snapshots) and [Worktree snapshots reference](/worktree-snapshots/reference).
+See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage), [Worktree snapshots](/worktree-snapshots), and [Worktree snapshots reference](/worktree-snapshots/reference).
 
 ## Resume
 
@@ -516,7 +525,6 @@ See [Worktree snapshots](/worktree-snapshots) and [Worktree snapshots reference]
 | --- | --- | --- | --- |
 | `resume.waitForBlueprint` | `"prompt" \| "tools"` | `"prompt"` (interactive) / `"tools"` (non-interactive) | Wait for restored worktree builds before opening (`"prompt"`), or open immediately while holding tool calls until the build finishes (`"tools"`). Falls back to `"tools"` whenever a `project_trust` hook can still decline trust. See [Start the first turn while the build runs](/guides/resume-on-any-machine#start-the-first-turn-while-the-build-runs) |
 | `resume.cache` | array | unset | Extra entries for [`atomic blueprint cache-key`](/guides/resume-on-any-machine#caches-for-runners): `{ "paths": [...], "kind"?: "store" \| "build", "keyFiles"?: [...] }`. `"store"` paths are absolute or `~` outside the repo; `"build"` paths are repo-relative. Globs, `!` exclusions, and credential paths are refused with a warning. Project list replaces global |
-| `resume.setupCommand` | string | unset | Deprecated (global only; prints warning). Move commands into `.atomic/blueprint.yaml` `maintenance` ([Set the environment up with a blueprint](/guides/resume-on-any-machine#set-the-environment-up-with-a-blueprint)) |
 
 ## HTTP
 

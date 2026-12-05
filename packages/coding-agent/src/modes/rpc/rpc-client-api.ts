@@ -244,6 +244,40 @@ export abstract class RpcClientApi {
 			}),
 		);
 	}
+	async setSnapshots(options: {
+		readonly enabled?: boolean;
+		readonly storage?: string | null;
+		readonly chain?: string | null;
+		readonly credential?: import("../../core/snapshot-storage/types.js").SnapshotCredential;
+		readonly scope?: "global" | "project";
+		readonly persist?: boolean;
+	}): Promise<import("./rpc-types.ts").RpcSnapshotsState> {
+		return this.data(
+			await this.request({
+				type: "set_snapshots",
+				...(options.enabled === undefined ? {} : { enabled: options.enabled }),
+				...(options.storage === undefined ? {} : { storage: options.storage }),
+				...(options.chain === undefined ? {} : { chain: options.chain }),
+				...(options.credential === undefined ? {} : { credential: options.credential }),
+				...(options.scope === undefined ? {} : { scope: options.scope }),
+				...(options.persist === undefined ? {} : { persist: options.persist }),
+			}),
+		);
+	}
+	async saveSnapshot(
+		options: {
+			readonly reason?: import("../../core/snapshots/types.js").SnapshotSaveReason;
+			readonly stopBackgroundWork?: boolean;
+		} = {},
+	): Promise<import("../../core/snapshots/types.js").SnapshotSaveReport> {
+		return this.data(
+			await this.request({
+				type: "save_snapshot",
+				...(options.reason === undefined ? {} : { reason: options.reason }),
+				...(options.stopBackgroundWork === undefined ? {} : { stopBackgroundWork: options.stopBackgroundWork }),
+			}),
+		);
+	}
 	async setDecisionModel(model: string, scope?: "global" | "project", options?: { persist?: boolean }): Promise<void> {
 		this.data<void>(
 			await this.request({

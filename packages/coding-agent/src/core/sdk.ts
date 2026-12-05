@@ -83,7 +83,6 @@ import { providerAdmissionTimeout } from "./provider-request-admission.js";
 import { notifySessionProviderRequestDispatched } from "./provider-request-dispatch.ts";
 import { currentResourceAdmission } from "./resource-admission-scope.ts";
 import { canCloneDefaultResourceDiscovery, DefaultResourceLoader } from "./resource-loader.ts";
-import { prepareSessionResume, savedProjectTrustAsync, sessionResumeOptions } from "./resume/session-resume.ts";
 import { restoredCacheCheckpoint, restoredThinkingBudgets, withCacheCheckpoint } from "./resume-cache-checkpoint.ts";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult, ResourceAdmission } from "./sdk-types.ts";
 import { sessionAccountCheckpoint } from "./session-account-model.ts";
@@ -104,10 +103,18 @@ import { createSessionId } from "./session-manager-validation.ts";
 import { prepareSessionOpenMarkers } from "./session-open-markers.js";
 import { registerStartupRollback, rollbackStartup } from "./session-startup-rollback.ts";
 import { resolveSessionStore } from "./session-storage.js";
-import { hasSubagentCaptures, releaseSessionWorktrees } from "./session-worktree-snapshots.ts";
+import { releaseSessionWorktrees } from "./session-worktree-snapshots.ts";
 import { SettingsManager } from "./settings-manager.ts";
 import { applyToolModifiers, getToolListError, isToolModifier } from "./settings-merge.js";
 import { ownedSettingsManagers } from "./settings-write-ownership.ts";
+import { resolveSnapshotStorageConfig } from "./snapshot-storage/index.js";
+import {
+	isLegacySnapshotEntry,
+	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
+	restoreSnapshotInternal,
+	type SnapshotRestoreReport,
+	toSnapshotError,
+} from "./snapshots/index.js";
 import { defaultSessionDatabasePathAsync } from "./storage/file-identity.js";
 import { validateProcessStorageAsync } from "./storage/process-selection.js";
 import { selectStorageAsync } from "./storage/selection.js";
@@ -130,7 +137,6 @@ import {
 	WORKSPACE_WRITE_TOOL_NAMES,
 	workspaceSessionCwdAsync,
 } from "./workspace/session.ts";
-import { resolveWorktreeSnapshotSettings } from "./worktree-snapshot/settings.ts";
 
 export type { ModelFallbackReason } from "./model-resolver-types.ts";
 export { withResourceAdmission } from "./resource-admission-scope.ts";
@@ -339,40 +345,6 @@ async function acquireSessionPermit(
 	}
 }
 
-/**
- * A supplied session that recorded worktree snapshots, prepared the way `atomic --session` prepares it: continued in
- * its recorded checkout when that still matches, in a matching checkout, or in a worktree restored from its snapshot.
- * Without a UI, the blueprint build of a restored worktree runs behind the session's first turn and holds its tool calls,
- * unless `resume.waitForBlueprint` is `"prompt"`. The checkout is compared under the `snapshots` the session itself records with. A session
- * without snapshots is returned unchanged, so creating it costs no Git call.
- */
-async function sessionResumedOnThisNode(
-	sessionManager: SessionManager | undefined,
-	agentDir: string,
-	settingsManager: SettingsManager | undefined,
-	snapshots: CreateAgentSessionOptions["snapshots"],
-	onProgress?: SessionLoadPhase,
-): Promise<SessionManager | undefined> {
-	if (sessionManager === undefined || !sessionManager.isPersisted()) return sessionManager;
-	// One whose finished subagents captured a checkout is prepared too: it comes back as they left it.
-	if (sessionManager.getLatestWorktreeSnapshots().size === 0 && !hasSubagentCaptures(sessionManager))
-		return sessionManager;
-	const settings = settingsManager ?? (await SettingsManager.createAsync(process.cwd(), agentDir));
-	const prepared = await prepareSessionResume(sessionManager, {
-		...sessionResumeOptions(
-			"create-agent-session",
-			process.cwd(),
-			agentDir,
-			settings,
-			savedProjectTrustAsync(agentDir, settings),
-			false,
-		),
-		settings: resolveWorktreeSnapshotSettings(snapshots, "sdk", "snapshots", settings.getWorktreeSnapshotSettings()),
-		onProgress,
-	});
-	return prepared.status === "ready" ? prepared.sessionManager : sessionManager;
-}
-
 /** What creating a session acquired, released when creation fails. */
 interface SessionAcquisition {
 	store?: SessionStore;
@@ -388,9 +360,18 @@ async function constructAgentSession(
 	persistInitialState: boolean,
 	acquisition: SessionAcquisition,
 	recoverMissingModel: boolean,
-	phase?: SessionLoadPhase,
+	_phase?: SessionLoadPhase,
 ): Promise<CreateAgentSessionResult> {
-	resolveWorktreeSnapshotSettings(options.snapshots, "sdk", "snapshots");
+	if (options.snapshots !== undefined) {
+		try {
+			resolveSnapshotStorageConfig(
+				{ sdk: options.snapshots as import("./snapshot-storage/config.js").RawSnapshotSettingsInput },
+				{ requireStorageWhenEnabled: false },
+			);
+		} catch (error) {
+			throw toSnapshotError(error);
+		}
+	}
 	const workspace =
 		options.workspace === undefined
 			? undefined
@@ -402,16 +383,7 @@ async function constructAgentSession(
 	if (!deferStart && options.sessionManager?.isPersisted()) {
 		acquisition.releaseClaim = await acquireLiveSessionClaim(options.sessionManager.getSessionId(), { agentDir });
 	}
-	const suppliedSession =
-		options.cwd === undefined && workspace === undefined
-			? await sessionResumedOnThisNode(
-					options.sessionManager,
-					agentDir,
-					options.settingsManager,
-					options.snapshots,
-					phase,
-				)
-			: options.sessionManager;
+	const suppliedSession = options.sessionManager;
 	acquisition.resumed = suppliedSession;
 	const cwd =
 		workspace === undefined
@@ -1084,6 +1056,7 @@ async function constructAgentSession(
 	void prepareSessionOpenMarkers();
 	const providerRollback = modelRuntime.createExtensionProviderTransaction();
 	let session: AgentSession;
+	let snapshotRestore: SnapshotRestoreReport;
 	const childCommandTaskOwner = createChildCommandTaskOwner(
 		() => childCommandTaskHost(session as unknown as AgentSessionInternalSurface),
 		() => openChildCommandTaskHost(session as unknown as AgentSessionInternalSurface),
@@ -1099,6 +1072,20 @@ async function constructAgentSession(
 				usage,
 			});
 		await sessionMemoryLookup;
+		const sessionEntries = sessionManager.getEntries();
+		const hasUnsweptLegacySnapshots = sessionEntries.some((entry) => isLegacySnapshotEntry(entry));
+		const hasRemovedLegacyTombstones = sessionEntries.some(
+			(entry) => entry.type === "custom" && entry.customType === LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
+		);
+		snapshotRestore = await restoreSnapshotInternal({
+			cwd,
+			defaultChain: sessionManager.getSessionId() || undefined,
+			snapshots: options.snapshots,
+			agentDir,
+			hadLegacySnapshots: hasUnsweptLegacySnapshots || hasRemovedLegacyTombstones,
+			legacySnapshotsAlreadyRemoved: !hasUnsweptLegacySnapshots && hasRemovedLegacyTombstones,
+			signal: options.signal,
+		});
 		session = new AgentSession({
 			agent,
 			sessionManager,
@@ -1106,15 +1093,7 @@ async function constructAgentSession(
 			cwd,
 			powerShellAvailable,
 			storageAgentDir: agentDir,
-			worktreeSnapshots:
-				options.snapshots === undefined
-					? undefined
-					: resolveWorktreeSnapshotSettings(
-							options.snapshots,
-							"sdk",
-							"snapshots",
-							settingsManager.getWorktreeSnapshotSettings(),
-						),
+			snapshotsOptions: options.snapshots,
 			childSessionOptions: (child) => {
 				const parentScopedModels = session.scopedModels;
 				const scopeGate =
@@ -1282,6 +1261,7 @@ async function constructAgentSession(
 			modelFallbackMessage,
 			modelFallbackReason,
 			...(workspace !== undefined ? { workspace } : {}),
+			snapshotRestore,
 		};
 	} catch (error) {
 		return rollbackStartup(session.extensionRunner, error instanceof Error ? error : new Error(String(error)));
