@@ -22,12 +22,17 @@
 //  12  no personal string in frames (OCR) or in any tracked source here
 //  13  no script in this directory reads or prints a credential file
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { FORBIDDEN, matches } from "./lib/privacy.mjs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+// The privacy rules live in a local file that is not in the repository (`.gitignore` leaves out `lib/`).
+const PRIVACY_RULES = join(HERE, "lib", "privacy.mjs");
+// Only a missing file skips the check: any other error reading or loading it stops the gate.
+const privacy = lstatSync(PRIVACY_RULES, { throwIfNoEntry: false })
+	? await import(pathToFileURL(PRIVACY_RULES).href)
+	: undefined;
 const REPO = resolve(HERE, "..", "..");
 const MANIFEST = JSON.parse(readFileSync(join(HERE, "manifest.json"), "utf8"));
 const BADGE_MANIFEST_PATH = join(REPO, "scripts", "readme-badges", "manifest.json");
@@ -607,6 +612,12 @@ const has = (bin) => {
 
 // ------------------------------------------------------------- 3. README badges
 {
+	const canCheckXml = has("xmllint");
+	if (!canCheckXml)
+		fail(
+			"badges",
+			"xmllint is not installed, so badge SVGs cannot be checked; install libxml2-utils (apt) or libxml2 (Homebrew)",
+		);
 	const occurrences = (text, needle) => text.split(needle).length - 1;
 	const xmlEscape = (value) =>
 		String(value).replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -699,12 +710,13 @@ const has = (bin) => {
 					fail("badges", `${expectedGroup.id}: missing local SVG ${expectedPath}`);
 					continue;
 				}
-				try {
-					execFileSync("xmllint", ["--noout", absolutePath], { stdio: "pipe" });
-				} catch {
-					fail("badges", `${expectedPath} is not well-formed SVG XML`);
-					continue;
-				}
+				if (canCheckXml)
+					try {
+						execFileSync("xmllint", ["--noout", absolutePath], { stdio: "pipe" });
+					} catch {
+						fail("badges", `${expectedPath} is not well-formed SVG XML`);
+						continue;
+					}
 				const svg = readFileSync(absolutePath, "utf8");
 				if (!/^<svg\b[^>]*\bviewBox=["'][^"']+["']/i.test(svg.trim()))
 					fail("badges", `${expectedPath} has no SVG root with a viewBox`);
@@ -992,7 +1004,10 @@ const gifPaths = [];
 }
 
 // ----------------------------------------------------------------- 10. privacy
-{
+if (privacy === undefined) {
+	notes.push("  skip privacy: lib/privacy.mjs is not in this checkout, so no frame or source was scanned");
+} else {
+	const { FORBIDDEN, matches } = privacy;
 	// Source-level: nothing tracked here may carry a personal string. The
 	// operator's account name is derived at runtime rather than written down,
 	// so this gate stays portable and does not itself embed an identity.
