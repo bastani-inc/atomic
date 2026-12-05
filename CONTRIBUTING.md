@@ -32,6 +32,8 @@ Follow these rules when editing code in this repository:
 
 Run the checks that cover your change before opening a pull request. Start with `npm run check` and `npm run test:unit`. For broader changes, run `npm run test:all` for the root unit and integration suites.
 
+If you change the docs, or a setting, flag, environment variable, RPC command or slash command they describe, also run `npm run docs:check --workspace=@bastani/atomic`. It fails when a doc names something the code doesn't have, or when the code has a setting or variable no doc names, and it prints the file, line and fix for each problem. If the code can't show a name, such as an example variable name in a sample, add the name and the reason to `packages/coding-agent/scripts/docs-facts-exceptions.json`.
+
 ### Per-test timeouts
 
 The root Vitest projects share the 30-second `TEST_TIMEOUT_MS` in [`test/helpers/test-timeout.ts`](test/helpers/test-timeout.ts). Don't duplicate it or set a platform-specific default. Override it only for tests that must do expensive work, such as launching the CLI, and pass a named constant as the third argument. Don't raise a timeout to silence a CI warning.
