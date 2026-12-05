@@ -67,13 +67,13 @@ describe("parseArgs", () => {
 			}
 		});
 
-		test("lists both blueprint cache-key and blueprint prebuild commands", () => {
+		test("lists blueprint cache-key and no longer lists the removed blueprint prebuild command", () => {
 			const output = vi.spyOn(console, "log").mockImplementation(() => {});
 			try {
 				printHelp();
 				const help = output.mock.calls.map(([text]) => String(text)).join("\n");
 				assert.match(help, /atomic blueprint cache-key\s+/);
-				assert.match(help, /atomic blueprint prebuild\s+/);
+				assert.doesNotMatch(help, /blueprint prebuild/);
 			} finally {
 				output.mockRestore();
 			}

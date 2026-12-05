@@ -261,6 +261,12 @@ function readCacheSetting(value: unknown, warnings: string[]): CacheSetting[] {
 			continue;
 		}
 		const { paths, kind, keyFiles } = item as { paths?: unknown; kind?: unknown; keyFiles?: unknown };
+		if (kind === "build") {
+			warnings.push(
+				`${name}: 'kind: "build"' was removed in 0.11.0; worktree snapshots keep build output now (see "atomic snapshots"), so only 'store' entries remain; entry ignored`,
+			);
+			continue;
+		}
 		if (kind !== undefined && kind !== null && kind !== "store") {
 			warnings.push(`${name}: 'kind' must be 'store'; entry ignored`);
 			continue;
