@@ -1,7 +1,7 @@
         0       0  --version
         6       0  --version
        13       0  rev-parse --show-toplevel
-       84       2  init -q --bare /fast/tmp/resume-perf/runs/atomic/homeB/.atomic/agent/worktree-snapshots/repositories/de473c7ff0eb33c4cbc
+       84       2  init -q --bare /tmp/resume-perf/runs/atomic/homeB/.atomic/agent/worktree-snapshots/repositories/de473c7ff0eb33c4cbc
        96       0  cat-file -e fb5c99df54f4be15b796ca046623fff3591eccf8^{commit}
       105       0  cat-file -e fb5c99df54f4be15b796ca046623fff3591eccf8^{commit}
       113       0  config --get core.sshCommand
@@ -12,9 +12,9 @@
      8607       1  cat-file -e 5f134325f1a60fdc5a945b8c0460b8ee715438c7^{tree}
      8617       0  cat-file --batch-check=%(objectname) %(objecttype)
      8626       8  read-tree fb5c99df54f4be15b796ca046623fff3591eccf8
-     8650     621  apply --cached --binary --whitespace=nowarn --no-ignore-whitespace --no-3way /fast/tmp/atomic-snapshot-jTLAQB/delta-0.pa
+     8650     621  apply --cached --binary --whitespace=nowarn --no-ignore-whitespace --no-3way /tmp/atomic-snapshot-jTLAQB/delta-0.pa
      9284       5  write-tree
-     9298       1  worktree add -q --detach --no-checkout /fast/tmp/resume-perf/runs/atomic/homeB/.atomic/agent/worktree-snapshots/worktree
+     9298       1  worktree add -q --detach --no-checkout /tmp/resume-perf/runs/atomic/homeB/.atomic/agent/worktree-snapshots/worktree
      9307     664  read-tree --reset -u 5f134325f1a60fdc5a945b8c0460b8ee715438c7
      9991       8  read-tree fb5c99df54f4be15b796ca046623fff3591eccf8
     10009     324  update-index -q --refresh
@@ -38,7 +38,7 @@
     16591      20  ls-files -z --cached --ignored --exclude-standard
     16621       6  ls-files -z --others --exclude-standard
     16637       3  write-tree
-    16651       2  worktree move /fast/tmp/resume-perf/runs/atomic/homeB/.atomic/agent/worktree-snapshots/worktrees/.staging-92e2b1e5-7517-
+    16651       2  worktree move /tmp/resume-perf/runs/atomic/homeB/.atomic/agent/worktree-snapshots/worktrees/.staging-92e2b1e5-7517-
     16662       0  worktree list --porcelain -z
 {
  "restores": [

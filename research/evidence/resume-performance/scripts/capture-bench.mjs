@@ -1,5 +1,5 @@
 // Times captureWorktreeSnapshot on a checkout: full, unchanged (no-op turn), and incremental after a one-file edit.
-const { captureWorktreeSnapshot } = await import(`${process.env.ATOMIC_REPO ?? "/fast/github_work/atomic-wt/resume-perf"}/packages/coding-agent/dist/core/worktree-snapshot/index.js`);
+const { captureWorktreeSnapshot } = await import(`${process.env.ATOMIC_REPO ?? `${process.env.HOME}/atomic`}/packages/coding-agent/dist/core/worktree-snapshot/index.js`);
 import { appendFileSync, writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 const dir = process.argv[2]; const file = process.argv[3] ?? "README.md"; const reps = Number(process.argv[4] ?? 5);
