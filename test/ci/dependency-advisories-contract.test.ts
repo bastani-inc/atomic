@@ -41,6 +41,7 @@ test.each([
 	["minimatch", ">=11.0.0 <=11.0.6", "GHSA-cf2h-pxjq-68xw"],
 	["minimatch", ">=11.0.3 <=11.0.7", "GHSA-hqmv-qgp3-jx75"],
 	["minimatch", ">=7.4.0 <=11.0.7", "GHSA-c859-jr93-m5j4"],
+	["minimatch", ">=11.0.6 <=11.0.9", "GHSA-3924-r96c-gp9w"],
 	["ws", "<5.2.8 || >=6.0.0 <6.2.7 || >=7.0.0 <7.5.14 || >=8.0.0 <8.23.0", "GHSA-37g9-w4hg-h9qr"],
 ])("no %s that Atomic installs or bundles is in %s (%s)", (name, affected) => {
 	assert.deepEqual(affectedShippedCopies(root, name, affected), []);
