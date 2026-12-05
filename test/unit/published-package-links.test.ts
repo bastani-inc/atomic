@@ -18,6 +18,14 @@ const PUBLISHED_PACKAGE_DIRS = [
 	"packages/tui",
 	"packages/storage-postgres",
 ] as const;
+/**
+ * Links that a bundled skill copied unchanged from its upstream shows as examples of what a document should say, not
+ * links a reader follows: technical-documentation's release-notes guide quotes the line that ends release notes,
+ * "see the [changelog](CHANGELOG.md)".
+ */
+const UPSTREAM_EXAMPLE_LINKS: ReadonlyMap<string, readonly string[]> = new Map([
+	["dist/builtin/subagents/skills/technical-documentation/references/release-notes.md", ["CHANGELOG.md"]],
+]);
 
 /** The link targets of a Markdown document, outside code blocks and code spans. */
 function linkTargets(markdown: string): string[] {
@@ -64,6 +72,7 @@ builtTest(
 					// A URL, a route of the documentation site, an anchor on the same page, or a word standing in for a link
 					// in a template.
 					if (/^[a-z][a-z\d+.-]*:|^[/#]/iu.test(target) || !/[./]/u.test(target)) continue;
+					if (UPSTREAM_EXAMPLE_LINKS.get(document)?.includes(target)) continue;
 					checked += 1;
 					const path = posix
 						.normalize(posix.join(posix.dirname(document), target.split("#")[0]!))
