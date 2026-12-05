@@ -74,6 +74,8 @@ export interface LegacyCyclePage {
 	readonly scannedRows: number;
 	readonly tombstonedEntries: number;
 	readonly skippedEntries: number;
+	/** Sessions whose own old entries this page replaced; `touchedSessionIds` adds the forks whose revision moved. */
+	readonly tombstonedSessionIds: readonly string[];
 	readonly touchedSessionIds: readonly string[];
 	readonly cycleEnded: boolean;
 	readonly clean: boolean;
@@ -82,7 +84,6 @@ export interface LegacyCyclePage {
 export interface LegacySweepSqlAdapter {
 	readonly dialect: "sqlite" | "postgres";
 	transaction<T>(fn: (tx: LegacySweepSqlTx) => Promise<T>): Promise<T>;
-	hasLegacyTables(): Promise<boolean>;
 	readState(): Promise<LegacySweepState>;
 	scanCyclePage(options: { readonly pageSize: number; readonly quietBeforeIso: string }): Promise<LegacyCyclePage>;
 	deleteUnreferencedBlobs(options: { readonly cutoffSeconds: number; readonly limit: number }): Promise<number>;
@@ -168,7 +169,8 @@ export async function sweepLegacySessionInSql(
  * counting the ones it leaves. A walk that reaches the end without leaving any is clean: every old entry that existed
  * when it began is gone, and an older build that writes one later refreshes the blobs it names first, so blobs stored
  * at least the grace period before that walk began, and named by no record, run or carried reference, are deleted in
- * batches, each blob re-checked by its own delete. Once nothing old is stored, a pass reads nothing more.
+ * batches, each blob re-checked by its own delete. After a clean walk the next one reads only rows added since, so once
+ * nothing old is stored a pass reads only new rows.
  */
 export async function sweepLegacySnapshotsBackgroundInSql(
 	sql: LegacySweepSqlAdapter,
@@ -181,17 +183,9 @@ export async function sweepLegacySnapshotsBackgroundInSql(
 	const scanPageSize = Math.max(1, options.scanPageSize ?? 512);
 	const maxScanPages = options.maxScanPages ?? 64;
 
-	if (!(await sql.hasLegacyTables())) {
-		return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0, scannedRows: 0, done: true };
-	}
-
-	const before = await sql.readState();
-	if (before.clean !== undefined && !before.leftovers) {
-		return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0, scannedRows: 0, done: true };
-	}
-
 	let tombstonedEntries = 0;
 	let scannedRows = 0;
+	let endedClean = false;
 	const touched = new Set<string>();
 	const sessionsWithTombstones = new Set<string>();
 	const quietBeforeIso = new Date(nowMs - quietWindowMs).toISOString();
@@ -200,10 +194,11 @@ export async function sweepLegacySnapshotsBackgroundInSql(
 		scannedRows += step.scannedRows;
 		tombstonedEntries += step.tombstonedEntries;
 		for (const id of step.touchedSessionIds) touched.add(id);
-		if (step.tombstonedEntries > 0) {
-			for (const id of step.touchedSessionIds) sessionsWithTombstones.add(id);
+		for (const id of step.tombstonedSessionIds) sessionsWithTombstones.add(id);
+		if (step.cycleEnded) {
+			endedClean = step.clean;
+			break;
 		}
-		if (step.cycleEnded) break;
 	}
 
 	let deletedBlobs = 0;
@@ -238,7 +233,7 @@ export async function sweepLegacySnapshotsBackgroundInSql(
 		deletedBlobs,
 		touchedSessionIds: [...touched],
 		scannedRows,
-		done: after.clean !== undefined && !after.leftovers,
+		done: endedClean && !after.leftovers,
 	};
 }
 
