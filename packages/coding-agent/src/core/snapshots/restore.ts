@@ -57,6 +57,7 @@ import {
 	markImageClean,
 	platformImageFormat,
 	readBackingFileStamp,
+	remountLinuxReadOnly,
 	resolveMountController,
 } from "./image-platform.js";
 import {
@@ -986,12 +987,22 @@ async function restoreSnapshotAttempt(
 				typeof controller.isMounted === "function"
 					? await controller.isMounted(mountPoint, targetImagePath)
 					: false;
-			// Checked right before the detach: unmounting rewrites file system bookkeeping in the image, so the
-			// stamp check below can't tell those writes from unsaved edits, while the files can.
+			// Unmounting rewrites file system bookkeeping in the image, so the stamp check below can't tell those
+			// writes from unsaved edits, while the files can. The files only count when nothing can write them
+			// between the check and the detach: the built-in Linux mount is made read-only first (refused while a
+			// file is open for writing). Other mounts keep the stamp check.
+			const usesBuiltInMount =
+				options.mountController === undefined &&
+				options.snapshots?.mountController === undefined &&
+				!config.mountHelper;
 			const filesUnchangedAtUnmount =
 				wasMounted &&
+				usesBuiltInMount &&
+				options.force !== true &&
 				localMarker !== undefined &&
 				localMarker.chain === chain &&
+				localMarker.worktreeListingDigest !== undefined &&
+				(await remountLinuxReadOnly(mountPoint, options.signal)) &&
 				(await worktreeMatchesRecordedListing(mountPoint, localMarker.worktreeListingDigest, filesCheck));
 			await controller.unmount({
 				imagePath: targetImagePath,

@@ -541,7 +541,7 @@ describe("an idle worktree on a real XFS mount", () => {
 		const mountA = join(root, "mnt-a");
 		const mountB = join(root, "mnt-b");
 		const snapshots = {
-			enabled: true,
+			on: true,
 			storage: pathToFileURL(join(root, "store")).toString(),
 			baseCacheDir: join(root, "bases"),
 			imageDir: join(root, "images"),
@@ -710,4 +710,113 @@ describe("mounting worktree images on Linux", () => {
 			/requires root privileges \(or CAP_SYS_ADMIN\)\. Run with sudo, configure snapshots\.mountHelper/u,
 		);
 	});
+});
+
+describe("what counts as a change on a real XFS mount", () => {
+	async function xfsWorktree(prefix: string) {
+		const root = makeTempDir(prefix, xfsRoot);
+		const agentDir = join(root, "agent");
+		mkdirSync(agentDir, { recursive: true });
+		const mountA = join(root, "mnt-a");
+		const snapshots = {
+			on: true,
+			storage: pathToFileURL(join(root, "store")).toString(),
+			baseCacheDir: join(root, "bases"),
+			imageDir: join(root, "images"),
+			imageSizeBytes: 512 * 1024 * 1024,
+		};
+		const prepared = await prepareSnapshotBase({
+			imageSizeBytes: snapshots.imageSizeBytes,
+			setup: (mp) => writeFileSync(join(mp, "README.md"), "base\n"),
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		await initSnapshotWorktree({
+			cwd: mountA,
+			baseId: prepared.base.baseId,
+			chain: "xfs",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		const save = (cwd = mountA) =>
+			saveSnapshot({ cwd, chain: "xfs", reason: "turn-end", snapshots, agentDir, env: {} });
+		const mounts = [mountA];
+		const unmountAll = (): void => {
+			for (const mount of mounts) spawnSync("sudo", ["-n", "umount", mount], { stdio: "ignore" });
+		};
+		return { root, agentDir, mountA, snapshots, save, mounts, unmountAll };
+	}
+
+	test.skipIf(!canMountXfs)("a save right after a wake on another folder is unchanged", async () => {
+		const wt = await xfsWorktree("atomic-wake-xfs-");
+		try {
+			writeFileSync(join(wt.mountA, "work.txt"), "first\n");
+			const first = await wt.save();
+			if (!first.saved) throw new Error(first.error.message);
+			const mountB = join(wt.root, "mnt-b");
+			wt.mounts.push(mountB);
+			const woke = await restoreSnapshot({
+				cwd: mountB,
+				chain: "xfs",
+				snapshots: wt.snapshots,
+				agentDir: wt.agentDir,
+				env: {},
+			});
+			assert.equal(woke.status, "restored");
+			const afterWake = await wt.save(mountB);
+			assert.equal(afterWake.saved, true, afterWake.saved ? "" : afterWake.error.message);
+			if (!afterWake.saved) throw new Error("unreachable");
+			assert.equal(afterWake.unchanged, true);
+			assert.equal(afterWake.generation, first.generation);
+			assert.equal(afterWake.uploadedBytes, 0);
+		} finally {
+			wt.unmountAll();
+		}
+	});
+
+	test.skipIf(!canMountXfs)(
+		"rolls back in place right after a save, and refuses while a file in the worktree is open for writing",
+		async () => {
+			const wt = await xfsWorktree("atomic-rollback-xfs-");
+			try {
+				writeFileSync(join(wt.mountA, "work.txt"), "first\n");
+				const first = await wt.save();
+				if (!first.saved) throw new Error(first.error.message);
+				writeFileSync(join(wt.mountA, "work.txt"), "second\n");
+				const second = await wt.save();
+				if (!second.saved) throw new Error(second.error.message);
+
+				const writer = openSync(join(wt.mountA, "work.txt"), "r+");
+				try {
+					const refused = await restoreSnapshot({
+						cwd: wt.mountA,
+						chain: "xfs",
+						generation: first.generation,
+						snapshots: wt.snapshots,
+						agentDir: wt.agentDir,
+						env: {},
+					}).catch((error: unknown) => error);
+					assert.notEqual((refused as { status?: string }).status, "restored");
+				} finally {
+					closeSync(writer);
+				}
+				assert.equal(readFileSync(join(wt.mountA, "work.txt"), "utf8"), "second\n");
+
+				const rolledBack = await restoreSnapshot({
+					cwd: wt.mountA,
+					chain: "xfs",
+					generation: first.generation,
+					snapshots: wt.snapshots,
+					agentDir: wt.agentDir,
+					env: {},
+				});
+				assert.equal(rolledBack.status, "restored");
+				assert.equal(readFileSync(join(wt.mountA, "work.txt"), "utf8"), "first\n");
+			} finally {
+				wt.unmountAll();
+			}
+		},
+	);
 });

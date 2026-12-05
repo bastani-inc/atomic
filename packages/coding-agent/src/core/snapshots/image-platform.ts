@@ -823,6 +823,21 @@ async function assertLinuxCanMount(): Promise<void> {
 	if (blocker) throw blocker;
 }
 
+/**
+ * Makes the built-in Linux mount at `mountPoint` read-only, so nothing can write the worktree until it is
+ * detached. Returns false when it isn't mounted, isn't Linux, or a program holds a file open for writing
+ * (the kernel then refuses the remount and the mount stays writable).
+ */
+export async function remountLinuxReadOnly(mountPoint: string, signal?: AbortSignal): Promise<boolean> {
+	if (process.platform !== "linux" || !(await isLinuxMountPointMounted(mountPoint))) return false;
+	try {
+		await runLinuxPrivileged("mount", ["-o", "remount,ro", mountPoint], `make "${mountPoint}" read-only`, signal);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 const LINUX_THAW_TIMEOUT_MS = 30_000;
 
 /**

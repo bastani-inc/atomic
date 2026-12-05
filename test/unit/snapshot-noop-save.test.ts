@@ -128,7 +128,7 @@ async function worktree(controller: SnapshotMountController) {
 	const storeDir = join(root, "store");
 	mkdirSync(storeDir, { recursive: true });
 	const snapshots = {
-		enabled: true,
+		on: true,
 		storage: pathToFileURL(storeDir).toString(),
 		baseCacheDir: join(root, "bases"),
 		imageDir: join(root, "images"),
@@ -243,7 +243,7 @@ describe("a save with no changes since the last one", () => {
 		assert.ok(second.uploadedBytes > 0);
 	});
 
-	test("rolling back in place right after a save is not refused as unsaved work", async () => {
+	test("a host mount that can't block writes during a restore keeps refusing to roll back over a moved image", async () => {
 		const { controller } = churningController();
 		const wt = await worktree(controller);
 		wt.edit("notes.txt", 0xa6, 2 * 1024 * 1024);
@@ -253,15 +253,17 @@ describe("a save with no changes since the last one", () => {
 		const second = await wt.save();
 		if (!second.saved) throw new Error(second.error.message);
 
-		const rolledBack = await restoreSnapshot({
-			cwd: wt.mountPoint,
-			chain: "noop",
-			generation: first.generation,
-			snapshots: wt.snapshots,
-			agentDir: wt.agentDir,
-			env: {},
-		});
-		assert.equal(rolledBack.status, "restored");
+		await assert.rejects(
+			restoreSnapshot({
+				cwd: wt.mountPoint,
+				chain: "noop",
+				generation: first.generation,
+				snapshots: wt.snapshots,
+				agentDir: wt.agentDir,
+				env: {},
+			}),
+			/uncommitted writes flushed on unmount|unsaved changes/,
+		);
 	});
 
 	test("rolling back in place after an unsaved edit is still refused", async () => {
