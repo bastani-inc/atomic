@@ -44,7 +44,12 @@ const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = {
  * other code a service sends stays out of it.
  */
 const KNOWN_REJECTION_CODES: ReadonlySet<string> = new Set([
+	"AuthenticationFailed",
+	"AuthorizationFailure",
 	"AuthorizationPermissionMismatch",
+	"ContainerNotFound",
+	"NoSuchBucket",
+	"RequestTimeout",
 	"BadRequest",
 	"EntityTooLarge",
 	"EntityTooSmall",

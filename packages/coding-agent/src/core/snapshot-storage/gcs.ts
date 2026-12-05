@@ -565,7 +565,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				summary: `GCS bucket "${this.parsed.bucket}" does not exist (or is not visible to these credentials)`,
 				hint: `Check the bucket name in the storage URL, or create bucket "${this.parsed.bucket}".`,
 				retryable: false,
-				cause: error,
+				cause: refusalCause("GCS", status, undefined),
 			});
 		}
 		if (status === 404) {
@@ -621,7 +621,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				summary: `GCS timed out waiting for the request while ${describeSnapshotStorageOperation(operation)} ${targetDesc}`,
 				hint: "Atomic retries the request automatically; check the network if this repeats.",
 				retryable: true,
-				cause: error,
+				cause: refusalCause("GCS", status, undefined),
 			});
 		}
 		if (status === 501 || (status !== undefined && status >= 400 && status < 500)) {

@@ -1053,7 +1053,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				summary: `S3 bucket "${this.parsed.bucket}" does not exist (or is not visible to these credentials)`,
 				hint: `Check the bucket name, region, and endpoint in the storage URL, or create bucket "${this.parsed.bucket}".`,
 				retryable: false,
-				cause: error,
+				cause: refusalCause("S3", status, code),
 			});
 		}
 		if (status === 404 || code === "NoSuchKey" || code === "NotFound") {
@@ -1132,7 +1132,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				summary: `S3 timed out waiting for the request body while ${describeSnapshotStorageOperation(operation)} ${targetDesc}`,
 				hint: "Atomic retries the request automatically; check the network if this repeats.",
 				retryable: true,
-				cause: error,
+				cause: refusalCause("S3", status, code),
 			});
 		}
 		if (status === 501 || (status !== undefined && status >= 400 && status < 500)) {

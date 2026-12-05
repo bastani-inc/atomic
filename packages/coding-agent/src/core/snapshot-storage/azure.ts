@@ -798,7 +798,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				summary: `Azure storage account "${this.parsed.account}" refused this machine's network (AuthorizationFailure) while ${describeSnapshotStorageOperation(operation)} ${targetDesc}`,
 				hint: "Check the account's firewall and virtual network rules and its private endpoints. A VM in the same region as the account reaches it over Azure's network, where IP rules don't apply: allow the VM's subnet instead, for example `az storage account network-rule add --subnet SUBNET_ID`.",
 				retryable: false,
-				cause: error,
+				cause: refusalCause("Azure Blob Storage", status, code),
 			});
 		}
 		if (status === 403) {
@@ -831,7 +831,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				summary: `Azure container "${this.parsed.container}" does not exist (or is not visible to these credentials)`,
 				hint: `Check the account and container names in the storage URL, or create container "${this.parsed.container}" in storage account "${this.parsed.account}".`,
 				retryable: false,
-				cause: error,
+				cause: refusalCause("Azure Blob Storage", status, code),
 			});
 		}
 		if (status === 404 || code === "BlobNotFound") {
@@ -916,7 +916,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				summary: `Azure Blob Storage timed out waiting for the request while ${describeSnapshotStorageOperation(operation)} ${targetDesc}`,
 				hint: "Atomic retries the request automatically; check the network if this repeats.",
 				retryable: true,
-				cause: error,
+				cause: refusalCause("Azure Blob Storage", status, code),
 			});
 		}
 		if (status === 501 || (status !== undefined && status >= 400 && status < 500)) {
