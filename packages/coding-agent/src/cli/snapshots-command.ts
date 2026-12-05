@@ -1639,6 +1639,22 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				await store.close();
 			}
 		} catch (error) {
+			if (
+				!noActiveWriters &&
+				isSnapshotStoreError(error) &&
+				(error.code === "conditional-delete-unsupported" ||
+					(error.code === "invalid-setting" && error.operation === "collectGarbage"))
+			) {
+				const command = [
+					`${APP_NAME} snapshots collect`,
+					...args.slice(1).map(shellQuote),
+					"--no-active-writers",
+				].join(" ");
+				const message = `${error.summary}. Nothing was deleted. While nothing is saving snapshots to this storage, run \`${command}\`.`;
+				if (asJson) out(JSON.stringify({ error: { code: error.code, message } }, null, 2));
+				else errOut(`Error: ${message}`);
+				return 1;
+			}
 			return reportFailure(error, asJson);
 		}
 	}

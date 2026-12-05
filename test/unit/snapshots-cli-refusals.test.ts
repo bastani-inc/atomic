@@ -42,8 +42,21 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 	};
 });
 
+vi.mock("../../packages/coding-agent/src/core/snapshot-storage/index.js", async (importOriginal) => {
+	const actual =
+		await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshot-storage/index.js")>();
+	return {
+		...actual,
+		collectSnapshotStoreGarbage: async (...collectArgs: Parameters<typeof actual.collectSnapshotStoreGarbage>) => {
+			if (restore.outcome instanceof Error) throw restore.outcome;
+			return actual.collectSnapshotStoreGarbage(...collectArgs);
+		},
+	};
+});
+
 const { runSnapshotsCommand } = await import("../../packages/coding-agent/src/cli/snapshots-command.js");
 const { SnapshotError } = await import("../../packages/coding-agent/src/core/snapshots/index.js");
+const { SnapshotStoreError } = await import("../../packages/coding-agent/src/core/snapshot-storage/index.js");
 const { assertMountPointEmptyBeforeFreshMount } = await import(
 	"../../packages/coding-agent/src/core/snapshots/capture.js"
 );
@@ -343,6 +356,47 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			);
 		},
 	);
+
+	it("collect refusals give the exact command that confirms nothing is saving", async () => {
+		const env = { ATOMIC_SNAPSHOTS_STORAGE: pathToFileURL(join(tempDir, "store")).href };
+		const short = await runSnapshotsCommand(["collect", "--grace", "10"], {
+			cwd: tempDir,
+			agentDir: join(tempDir, "agent"),
+			env,
+			stdout: () => {},
+			stderr: (line) => {
+				assert.equal(
+					line,
+					"Error: graceSeconds (10) is below the minimum safe collection grace (1800s) while snapshot saves may run. Nothing was deleted. While nothing is saving snapshots to this storage, run `atomic snapshots collect --grace 10 --no-active-writers`.",
+				);
+			},
+		});
+		assert.equal(short, 1);
+
+		restore.outcome = new SnapshotStoreError({
+			code: "conditional-delete-unsupported" as never,
+			storageUrl: "s3://bucket/prefix",
+			operation: "collectGarbage",
+			summary: "Skipped deleting snapshot data: this Amazon S3 bucket does not refuse a stale delete",
+			hint: "collect again with noActiveWriters: true",
+		});
+		const json: string[] = [];
+		const unsupported = await runSnapshotsCommand(["collect", "--json"], {
+			cwd: tempDir,
+			agentDir: join(tempDir, "agent"),
+			env,
+			stdout: (line) => json.push(line),
+			stderr: () => {},
+		});
+		assert.equal(unsupported, 1);
+		assert.deepEqual(JSON.parse(json.join("\n")), {
+			error: {
+				code: "conditional-delete-unsupported",
+				message:
+					"Skipped deleting snapshot data: this Amazon S3 bucket does not refuse a stale delete. Nothing was deleted. While nothing is saving snapshots to this storage, run `atomic snapshots collect --json --no-active-writers`.",
+			},
+		});
+	});
 
 	it("an unexpected error is still one line without a stack trace", async () => {
 		restore.outcome = new TypeError("Cannot read properties of undefined (reading 'chain')");
