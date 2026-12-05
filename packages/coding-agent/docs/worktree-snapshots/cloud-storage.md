@@ -536,7 +536,7 @@ To encrypt snapshot data chunks, manifests, and prepared base descriptors (`base
 
    Replace `BUCKET_NAME` with your bucket name and `USERNAME` with your local username.
 
-Hosts embedding the SDK pass the key's 32 bytes instead of a file:
+Hosts embedding the SDK pass the key's 32 bytes directly instead of a file:
 
 ```ts
 import { createAgentSession } from "@bastani/atomic";
@@ -551,32 +551,20 @@ const { session } = await createAgentSession({
 });
 ```
 
-Replace `KEY_BYTES` with a `Uint8Array` holding the 32-byte key, read from your secret manager.
+Replace `KEY_BYTES` with a `Uint8Array` holding the 32-byte key read from your secret manager.
 
-RPC clients can't send a key: `set_snapshots` refuses an `encryption` field instead of ignoring it. Configure the key with `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, `snapshots.encryption` in `settings.json`, or the SDK before the session starts.
+RPC clients can't send an encryption key: `set_snapshots` refuses an `encryption` field instead of ignoring it. Configure encryption with `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, `snapshots.encryption` in `settings.json`, or the SDK before the session starts.
 
 #### Encryption that can't be applied stops the save
 
-When client-side encryption is requested and Atomic can't apply it, Atomic stores nothing and reports `invalid-setting` naming the setting. It never falls back to unencrypted storage. These all stop the save:
+When client-side encryption is requested and Atomic can't apply it, Atomic stores nothing and reports `invalid-setting` naming the setting. It never falls back to unencrypted storage. Each of these stops the save before anything is mounted or written:
 
 - `snapshots.encryption.mode` is missing or isn't `"aes-256-gcm"` or `"sse"`.
 - `"aes-256-gcm"` is set with no key from the SDK, `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, or `snapshots.encryption.keyFile`.
 - The key doesn't decode to exactly 32 bytes, or the key file can't be read.
-- A key is set but the mode is `"sse"`, so the key would go unused.
+- A key is set while the mode is `"sse"`, so the key would go unused.
 
-A store whose base records or snapshots were written without client-side encryption can't be read with it: Atomic refuses those objects instead of reading them as plaintext. Use a new prefix when you turn client-side encryption on.
-
-#### What client-side encryption covers
-
-Atomic encrypts the contents of every snapshot data object, manifest, and base record (`bases/<baseId>.json`, which names the repository and commit). Anyone who can read the prefix still sees:
-
-- Object keys, including chain names, base IDs, and content hashes.
-- Object sizes and timestamps.
-- Chain heads (`heads/<chain>.json`): generation numbers, manifest keys and hashes, base fingerprints, update times, and an opaque writer ID that names no host or user. The store's conditional writes need to read heads, so they stay unencrypted.
-
-Client-side encryption protects objects in storage, not copies on the machine. The prepared base cache (`snapshots.baseCacheDir`) and the read-through cache (`snapshots.cacheDir`) hold decrypted copies, so keep them on disks only trusted users can read.
-
-Encryption detects tampering with encrypted objects but doesn't control who can change the prefix. Anyone with write access can delete objects or point a chain head back to an earlier generation, so give writers prefix-scoped credentials ([Rotate prefix-scoped credential files](#rotate-prefix-scoped-credential-files)).
+A store whose base descriptors or snapshots were written without client-side encryption can't be read with it: Atomic refuses those plaintext objects with no fallback. Use a new storage prefix when you turn client-side encryption on. See [What stays visible with client-side encryption](#what-stays-visible-with-client-side-encryption) for what remains readable in storage and on local disk.
 
 <Warning>
 If you lose the client-side encryption key, existing encrypted snapshots can't be decrypted. Back up the key in a secret manager before enabling `aes-256-gcm`.

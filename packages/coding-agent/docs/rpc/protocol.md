@@ -289,7 +289,7 @@ Supported options:
 - `persist` (optional boolean, default `false`): when `true`, saves `snapshots.on` (removing any leftover 0.10.x `snapshots.enabled` key), `storage`, and `chain` to `settings.json` in `scope` (`"global"` or `"project"`).
 - `scope` (optional `"global" | "project"`): target settings file when `persist` is `true`.
 
-Returns `data` matching `get_state.snapshots`. Invalid URLs, inline secrets, or enabling snapshots without a configured `storage` URL fail with structured `errorCode: "snapshot_error"` and `errorDetails: { code, retryable }`. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
+Returns `data` matching `get_state.snapshots`. Invalid URLs, inline secrets, unsupported fields (such as `encryption`, which must be configured via `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, `settings.json`, or the SDK before the session starts), or enabling snapshots without a configured `storage` URL fail with structured `errorCode: "snapshot_error"` and `errorDetails: { code, retryable }`. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
 
 #### save_snapshot
 
