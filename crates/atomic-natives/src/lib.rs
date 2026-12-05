@@ -1,4 +1,5 @@
 pub mod advisory_lock;
+pub mod blockdiff;
 pub mod directory_security;
 pub mod file_sync;
 pub mod fs_cache;

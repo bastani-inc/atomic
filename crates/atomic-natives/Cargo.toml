@@ -10,6 +10,7 @@ repository.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+blockdiff.workspace = true
 dashmap.workspace = true
 globset.workspace = true
 getrandom = "0.4"

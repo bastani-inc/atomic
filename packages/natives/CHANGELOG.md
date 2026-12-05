@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added async blockdiff bindings (`blockdiffProbe`, `blockdiffCreate`, `blockdiffApply`, `blockdiffView`, and `blockdiffBlockHashes`) backed by the vendored `crates/blockdiff` crate (derived from [CognitionAI/blockdiff](https://github.com/CognitionAI/blockdiff) at commit `8d10a60bfb31a9dd773843395e9ab3d7bb6dff9c`; see `NOTICE`). Supports probe-verified metadata-only CoW diffs on Linux XFS (`reflink=1`) and btrfs and portable 4 KiB content diffs on macOS, Windows, and other Linux filesystems using the same `BDIFFv1\0` format, with strict streaming header/range validation, base size and optional SHA-256 verification, `--verify` read-back hashing, `--no-base` compact interop, hole-aware sparse apply, typed `error.code` rejections, and crash-atomic temporary-file creation and rename.
+
 ## [0.10.28] - 2026-12-03
 
 ### Added

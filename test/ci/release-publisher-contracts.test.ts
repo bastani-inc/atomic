@@ -62,9 +62,14 @@ test(
 		try {
 			mkdirSync(nativeDir);
 			mkdirSync(outputDir);
-			for (const file of ["README.md", "CHANGELOG.md"]) {
+			mkdirSync(join(stage, "scripts"), { recursive: true });
+			for (const file of ["README.md", "CHANGELOG.md", "LICENSE", "NOTICE"]) {
 				copyFileSync(join(root, "packages/natives", file), join(stage, file));
 			}
+			copyFileSync(
+				join(root, "packages/natives/scripts/stage-platform-notices.ts"),
+				join(stage, "scripts/stage-platform-notices.ts"),
+			);
 			for (const file of ["index.js", "index.d.ts"]) {
 				copyFileSync(join(root, "packages/natives/native", file), join(nativeDir, file));
 			}
@@ -122,9 +127,16 @@ test(
 					.filter((entry) => entry.endsWith(".node")),
 				[],
 			);
+			assert.ok(
+				listed.stdout.toString().split("\n").includes("package/NOTICE"),
+				"root @bastani/atomic-natives tarball must ship NOTICE",
+			);
 			for (const [index, dependency] of nativePackageNames.entries()) {
 				const platformDir = join(stage, "npm", dependency.slice("@bastani/atomic-natives-".length));
 				assert.ok(existsSync(join(platformDir, nativeBinaryNames[index] as string)), dependency);
+				assert.ok(existsSync(join(platformDir, "NOTICE")), `${dependency} must ship NOTICE`);
+				const platformManifest = (await readJson(join(platformDir, "package.json"))) as { files?: string[] };
+				assert.ok(platformManifest.files?.includes("NOTICE"), `${dependency} files must include NOTICE`);
 			}
 		} finally {
 			rmSync(stage, { recursive: true, force: true });

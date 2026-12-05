@@ -238,6 +238,9 @@ jobs:
           "$python" -m pip install --disable-pip-version-check --no-input --retries 5 --timeout 30 \
             --no-deps --only-binary=:all: --require-hashes --requirement "$requirements" ${system_packages[@]+"${system_packages[@]}"}
           "$python" -I -c "import sys, yaml; print('PyYAML', yaml.__version__, 'from', yaml.__file__); sys.exit(yaml.__version__ != '6.0.4')"
+      - name: Rust blockdiff tests (macOS / Windows)
+        if: matrix.binary_platform != 'linux-x64'
+        run: cargo test --locked -p blockdiff --lib -- --nocapture
       - name: Unit tests
         env:
           # The skill-creator tests that need PyYAML fail instead of skipping when it is missing.
@@ -1123,11 +1126,88 @@ jobs:
           bunx mintlify@4.2.731 validate
           bunx mintlify@4.2.731 broken-links
 
+  blockdiff-xfs:
+    name: blockdiff-xfs (linux-x64)
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          lfs: false
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - name: Install Rust toolchain
+        id: rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        continue-on-error: true
+        timeout-minutes: 4
+        with:
+          toolchain: stable
+      - name: Retry Rust toolchain install
+        if: steps.rust.outcome == 'failure'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        timeout-minutes: 4
+        with:
+          toolchain: stable
+      - name: Mount loopback XFS with reflink=1
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v mkfs.xfs >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq xfsprogs
+          fi
+          img="$RUNNER_TEMP/blockdiff-xfs.img"
+          mnt="$RUNNER_TEMP/blockdiff-xfs-mnt"
+          rm -f "$img"
+          mkdir -p "$mnt"
+          truncate -s 512M "$img"
+          mkfs.xfs -m reflink=1 -f "$img"
+          if ! sudo mount -o loop "$img" "$mnt"; then
+            echo "Loopback XFS mount failed; diagnostics:" >&2
+            ls -la /dev/loop* 2>&1 || true
+            grep -E 'xfs|btrfs' /proc/filesystems 2>&1 || true
+            exit 1
+          fi
+          sudo chown "$(id -u):$(id -g)" "$mnt"
+          xfs_info "$mnt"
+          echo "ATOMIC_BLOCKDIFF_XFS_DIR=$mnt" >> "$GITHUB_ENV"
+      - name: Rust blockdiff tests on loopback XFS
+        run: |
+          cargo test --locked -p blockdiff -- --nocapture
+          cargo test --locked -p atomic-natives --lib blockdiff -- --nocapture
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+      - name: Build native bindings and CLI test prerequisites
+        run: |
+          npm --workspace=@bastani/atomic-natives run build
+          npm --workspace=@bastani/atomic-schema --workspace=@bastani/atomic-telemetry --workspace=@bastani/atomic-tui run build
+      - name: Node and CLI blockdiff tests on loopback XFS
+        run: |
+          npm run test:unit -- test/unit/blockdiff-native.test.ts
+          npx --workspace=@bastani/atomic vitest --run test/blockdiff-command.test.ts
+      - name: Unmount loopback XFS
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${ATOMIC_BLOCKDIFF_XFS_DIR:-}" ] && mountpoint -q "$ATOMIC_BLOCKDIFF_XFS_DIR"; then
+            sudo umount "$ATOMIC_BLOCKDIFF_XFS_DIR"
+          fi
+
   test:
     # GitHub counts a skipped required check as satisfied, so in a draft this job is skipped under another name and
     # never reports the required context; see docs/ci.md ("Draft pull requests").
     name: ${{ github.event.pull_request.draft && 'test (draft, runs when marked ready)' || 'test (all platforms)' }}
-    needs: [model-data, unit-tests, integration-tests, storage-conformance, agent-suite, packages-suite, release-archive, static-checks]
+    needs: [model-data, unit-tests, integration-tests, storage-conformance, agent-suite, packages-suite, release-archive, static-checks, blockdiff-xfs]
     if: ${{ always() && !github.event.pull_request.draft }}
     runs-on: namespace-profile-atomic-ci-linux-amd64-4x8;overrides.cache-tag=bastani-inc.atomic.ci.result-gate.linux-amd64
     timeout-minutes: 1
