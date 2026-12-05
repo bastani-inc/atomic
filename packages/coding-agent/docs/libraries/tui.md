@@ -123,9 +123,9 @@ Four environment variables control standalone TUI diagnostics and escape-key tim
 
 | Variable | Behavior |
 | --- | --- |
-| `ATOMIC_TUI_WRITE_LOG` | Captures raw ANSI bytes written to stdout. Pass a file path, or a directory path to write one `tui-TIMESTAMP-PID.log` file per process. |
-| `ATOMIC_TUI_DEBUG=1` | Writes main-screen render snapshots to `/tmp/tui/render-TIMESTAMP-RANDOM.log` (`TuiMainScreen` only, not `TuiAltScreen`). |
-| `ATOMIC_TUI_DEBUG_REDRAW=1` | Logs main-screen full-redraw triggers to `LOG_DIR/pi-tui-debug.log`, where `LOG_DIR` is the `logDirectory` passed to `new TuiMainScreen()` (`TuiMainScreen` only; the `pi-` filename prefix is intentional). |
+| `ATOMIC_TUI_WRITE_LOG` | Captures raw ANSI bytes written to stdout. Pass a file path, or a directory path to write one `tui-<timestamp>-<pid>.log` file per process. |
+| `ATOMIC_TUI_DEBUG=1` | Writes main-screen render snapshots to `/tmp/tui/render-<timestamp>-<random>.log` (`TuiMainScreen` only, not `TuiAltScreen`). |
+| `ATOMIC_TUI_DEBUG_REDRAW=1` | Logs main-screen full-redraw triggers to `<logDirectory>/pi-tui-debug.log` only when you pass `logDirectory` to `new TuiMainScreen()` (`TuiMainScreen` only; the `pi-` filename prefix is intentional). |
 | `ATOMIC_TUI_ESC_TIMEOUT` | Milliseconds to wait after a lone `ESC` byte before dispatching `Escape` instead of a legacy `Alt` or escape sequence. Defaults to `10` ms locally, or `100` ms when `SSH_CONNECTION` or `SSH_TTY` is set. |
 
 ### Style text and mix colors

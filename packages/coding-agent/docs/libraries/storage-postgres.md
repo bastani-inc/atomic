@@ -142,14 +142,22 @@ After you install the adapter in user scope and run `atomic storage migrate`, co
     Save the runtime password in a temporary owner-only file:
 
     ```bash
-    (umask 077; printf 'Runtime password: '; read -rs password; printf '\n'; printf '%s' "$password" > ~/atomic-db-password)
+    (
+      umask 077
+      printf 'Runtime password: '
+      read -rs password
+      printf '\n'
+      printf '%s' "$password" > ~/atomic-db-password
+    )
     ```
   </Step>
   <Step title="Join the shared database">
     Register the database URL with Atomic (`atomic storage join` keeps its own copy of the password):
 
     ```bash
-    atomic storage join 'postgresql://RUNTIME_USER@DB_HOST:5432/DATABASE_NAME' --password-file ~/atomic-db-password
+    atomic storage join \
+      'postgresql://RUNTIME_USER@DB_HOST:5432/DATABASE_NAME' \
+      --password-file ~/atomic-db-password
     ```
 
     Replace the following:

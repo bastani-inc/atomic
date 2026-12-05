@@ -154,7 +154,8 @@ const validator = compile(locationSchema, {
   draft: "7", // "2020-12" (default) or "7"
   formats, // Checks `format`; omit to treat `format` as an annotation
   schemas: { "https://example.com/point.json": pointSchema },
-  unresolvedRefs: "reject", // Compiles dangling $ref as false (default: "throw")
+  // Compiles dangling $ref as false (default: "throw")
+  unresolvedRefs: "reject",
   coerce: true, // Enables coerce() and parse()
 });
 ```

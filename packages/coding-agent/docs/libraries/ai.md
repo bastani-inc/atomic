@@ -28,7 +28,7 @@ npm install @bastani/atomic-ai
 The package exposes a minimal, side-effect-free root entry point plus focused subpaths:
 
 - **Root `@bastani/atomic-ai`:** `createModels`, `createProvider`, `Type`/`Static`/`TSchema` (re-exported from TypeBox), thinking helpers (`DEFAULT_THINKING_BUDGETS`, `fittedThinkingBudget`, `thinkingBudgetForLevel`, `getSupportedThinkingLevels`, `clampThinkingLevel`), `OAuthRefreshRejectedError`, `GitHubCopilot*Error`, `cleanupSessionResources`, and `PI_AI_VERSION` (intentionally retains its legacy `PI_` prefix for compatibility).
-- **Subpaths:** `@bastani/atomic-ai/models`, `@bastani/atomic-ai/providers/PROVIDER` (for any provider ID), `@bastani/atomic-ai/providers/all`, `@bastani/atomic-ai/api/API_ID` (for any API ID), `@bastani/atomic-ai/utils/*`, `@bastani/atomic-ai/session-resources`, `@bastani/atomic-ai/bedrock-provider`, `@bastani/atomic-ai/lazy-bedrock-provider`, `@bastani/atomic-ai/oauth`, `@bastani/atomic-ai/bun-oauth`, `@bastani/atomic-ai/lazy-oauth`, and `@bastani/atomic-ai/compat`.
+- **Subpaths:** `@bastani/atomic-ai/models`, `@bastani/atomic-ai/providers/<provider>` (for any provider ID), `@bastani/atomic-ai/providers/all`, `@bastani/atomic-ai/api/<api-id>` (for any API ID), `@bastani/atomic-ai/utils/*`, `@bastani/atomic-ai/session-resources`, `@bastani/atomic-ai/bedrock-provider`, `@bastani/atomic-ai/lazy-bedrock-provider`, `@bastani/atomic-ai/oauth`, `@bastani/atomic-ai/bun-oauth`, `@bastani/atomic-ai/lazy-oauth`, and `@bastani/atomic-ai/compat`.
 
 ## Quick start
 
@@ -455,7 +455,7 @@ await models.completeSimple(model, context, {
 
 `identity` accepts three fields:
 
-- **`userAgent`:** `"detailed"` (default) sends `atomic/VERSION (PLATFORM; RUNTIME; ARCH)`, `"short"` sends `atomic`, and `{ custom: "my-app/1.0" }` sends your custom string. On Bedrock, this value appends to the AWS SDK user agent.
+- **`userAgent`:** `"detailed"` (default) sends `atomic/<version> (<platform>; <runtime>; <arch>)`, `"short"` sends `atomic`, and `{ custom: "my-app/1.0" }` sends your custom string. On Bedrock, this value appends to the AWS SDK user agent.
 - **`version`:** Version included in the detailed `User-Agent`. Defaults to the `@bastani/atomic-ai` package version.
 - **`attribution`:** Absent (default) or `null` sends no attribution headers (`null` suppresses an inherited default). Passing `{ name, url, categories? }` sets provider-specific headers:
   - OpenRouter: `HTTP-Referer`, `X-OpenRouter-Title`, and comma-separated `X-OpenRouter-Categories`.
@@ -1418,7 +1418,7 @@ const ollamaReasoningModel: Model<"openai-completions"> = {
 
 ### Call API implementations directly
 
-Every built-in API module under `@bastani/atomic-ai/api/API_ID` exports `stream` and `streamSimple` with full option typing, where `API_ID` is one of the API IDs listed in the following table. Direct calls bypass provider auth and context normalization, so pass `apiKey` explicitly and wrap `context` in `normalizeContext()`:
+Every built-in API module under `@bastani/atomic-ai/api/<api-id>` exports `stream` and `streamSimple` with full option typing for any API ID listed in the following table. Direct calls bypass provider auth and context normalization, so pass `apiKey` explicitly and wrap `context` in `normalizeContext()`:
 
 ```typescript
 import { normalizeContext } from "@bastani/atomic-ai";
@@ -1433,7 +1433,7 @@ const responseStream = stream(claudeModel, normalizeContext(context), {
 
 The following table lists all built-in chat API modules and their options types:
 
-| API ID (`@bastani/atomic-ai/api/API_ID`) | Options type |
+| API ID (`@bastani/atomic-ai/api/<api-id>`) | Options type |
 | --- | --- |
 | `anthropic-messages` | `AnthropicOptions` |
 | `openai-completions` | `OpenAICompletionsOptions` |
@@ -1446,7 +1446,7 @@ The following table lists all built-in chat API modules and their options types:
 | `bedrock-converse-stream` | `BedrockOptions` |
 | `pi-messages` | `PiMessagesOptions` |
 
-Importing `@bastani/atomic-ai/api/API_ID` loads its SDK immediately; the `./api/API_ID.lazy` wrappers defer loading until the first request when the bundler supports code splitting.
+Importing `@bastani/atomic-ai/api/<api-id>` loads its SDK immediately; the `./api/<api-id>.lazy` wrappers defer loading until the first request when the bundler supports code splitting.
 
 **Anthropic message threads (beta):** When `sessionId` is set and `cacheRetention` isn't `"none"`, Anthropic requests continue from the previous reply on the server (`message-threads-2026-08-12` beta) and send only subsequent messages, falling back automatically to the full request if earlier history changed. `@bastani/atomic-ai` enables threads by default only when `baseUrl` points to `api.anthropic.com`; set `compat.supportsMessageThreads` to override for compatible gateways. Requests with a caller-supplied `client` never use threads. Pass `disableContinuation: true` on repeated requests such as cache warming, and call `cleanupSessionResources(sessionId)` when a session ends.
 
@@ -1533,13 +1533,17 @@ interface OpenAIResponsesCompat {
   // prompt_cache_retention: "24h" on earlier models (default: true)
   supportsLongCacheRetention?: boolean;
   supportsStrictMode?: boolean;
-  supportsOpenAIGrammarTools?: boolean;     // Default: false
-  supportsAdditionalTools?: boolean;        // Message-anchored additional_tools (default: false)
-  supportsToolSearch?: boolean;             // Client-executed tool search (default: false)
+  supportsOpenAIGrammarTools?: boolean; // Default: false
+  // Message-anchored additional_tools (default: false)
+  supportsAdditionalTools?: boolean;
+  // Client-executed tool search (default: false)
+  supportsToolSearch?: boolean;
+  // Accepts prompt_cache_options (default: false)
   supportsExplicitPromptCacheMode?: boolean;
   // Sends configuration_update items on thinking changes (default: false)
   supportsMidConvoEffort?: boolean;
-  // Set false for Codex-protocol gateways that reject max_output_tokens (default: true)
+  // Set false for Codex-protocol gateways that reject
+  // max_output_tokens (default: true)
   supportsMaxOutputTokens?: boolean;
 }
 ```
@@ -1801,10 +1805,10 @@ models.setProvider(openaiProvider());
 Follow these bundling rules:
 
 - `@bastani/atomic-ai` imports no built-in catalogs, provider factories, or provider SDKs.
-- `@bastani/atomic-ai/providers/PROVIDER` imports only that provider's catalog and lazy API wrapper.
+- `@bastani/atomic-ai/providers/<provider>` imports only that provider's catalog and lazy API wrapper.
 - `@bastani/atomic-ai/providers/all` imports every built-in provider factory and catalog.
 - With code splitting enabled, provider SDKs remain in lazy chunks loaded on first use. Without code splitting, bundlers fold reachable lazy API modules into the single bundle (except Bedrock, which uses a bundler-opaque Node-only import).
-- Direct imports from `@bastani/atomic-ai/api/API_ID` load that API implementation and its SDK immediately.
+- Direct imports from `@bastani/atomic-ai/api/<api-id>` load that API implementation and its SDK immediately.
 - Avoid `@bastani/atomic-ai/compat` in bundled apps because it pulls in the full built-in catalog.
 
 ### Bundle Bedrock, OAuth, and CommonJS SDKs in Node.js

@@ -90,7 +90,7 @@ Confirm that running the preceding script in a package directory prints the outp
 
 Scripts run as the body of an `async` function, so `return` and top-level `await` work. Every sandbox provides the following built-in APIs and restrictions:
 
-- **`tools.TOOL_NAME(args)`:** Returns a promise; arguments and results pass through JSON round trips. Rejected `Error` instances cross into the script with the same message plus any extra JSON-serializable own properties (such as `code`, excluding `name`, `message`, and `stack`). The sandbox maps hyphenated or special names through `toCodemodeIdentifier()`, so `my-tool` works as both `tools.my_tool` and `tools["my-tool"]`.
+- **`tools.<name>(args)`:** Returns a promise; arguments and results pass through JSON round trips. Rejected `Error` instances cross into the script with the same message plus any extra JSON-serializable own properties (such as `code`, excluding `name`, `message`, and `stack`). The sandbox maps hyphenated or special names through `toCodemodeIdentifier()`, so `my-tool` works as both `tools.my_tool` and `tools["my-tool"]`.
 - **`ALL_TOOLS`:** Array of `{ name, description }` for every tool, using the identifier form for `name`.
 - **`text(value)` and `console.*`:** `text()` appends a text item to `result.output` (JSON-stringifying non-strings); `console.log`, `info`, `warn`, `error`, and `debug` append text items with `console: true`.
 - **`image(urlOrItem)`:** Appends an image item from a base64 `data:` URL, `{ image_url }`, or an image block (`{ type: "image", data, mimeType }`). `image()` rejects remote URLs.
@@ -173,7 +173,7 @@ Property descriptions render as `//` comments, and extra JSON Schema constraints
 
 | Kind | Meaning |
 | --- | --- |
-| `script` | The script threw an error or failed to parse (`stack` references `codemode.js:LINE`). |
+| `script` | The script threw an error or failed to parse (`stack` references `codemode.js:<line>`). |
 | `timeout` | The deadline expired or the interrupt budget ran out, and the host requested VM shutdown. |
 | `aborted` | `options.signal` fired or `close()` was called, and the host requested VM shutdown. |
 | `sandbox` | The VM or its transport failed (for example, a WebAssembly trap, missing worker file, or failed remote call). |
@@ -222,7 +222,7 @@ function createCodemodeTool(agentTools: AgentTool[]): AgentTool {
     name: "codemode",
     label: "Codemode",
     description:
-      "Run JavaScript that calls tools as `await tools.TOOL_NAME(args)`. " +
+      "Run JavaScript that calls tools as `await tools.<name>(args)`. " +
       `Output with text() or return.\n\n${declarations}`,
     parameters: obj({ code: str() }),
     execute: async (_toolCallId, { code }, signal) => {
@@ -372,7 +372,9 @@ Deploy a dedicated Worker that hosts `CodemodeSandboxDurableObject`:
 
    ```typescript
    // sandbox/src/index.ts
-   export { CodemodeSandboxDurableObject as CodemodeSandbox } from "@bastani/atomic-codemode/cloudflare";
+   export {
+     CodemodeSandboxDurableObject as CodemodeSandbox,
+   } from "@bastani/atomic-codemode/cloudflare";
 
    export default {
      fetch: () => new Response("Not found", { status: 404 }),
@@ -425,21 +427,32 @@ Connect your agent Worker to the deployed sandbox Worker:
 2. Import `RemoteCodemodeSandbox` from `@bastani/atomic-codemode/portable` (so QuickJS stays out of the agent bundle) and run scripts against the remote Durable Object:
 
    ```typescript
-   import type { CodemodeSandboxDurableObject } from "@bastani/atomic-codemode/cloudflare";
-   import { RemoteCodemodeSandbox } from "@bastani/atomic-codemode/portable";
+   import type {
+     CodemodeSandboxDurableObject,
+   } from "@bastani/atomic-codemode/cloudflare";
+   import {
+     type CodemodeExecuteOptions,
+     RemoteCodemodeSandbox,
+   } from "@bastani/atomic-codemode/portable";
 
    interface Env {
      CODEMODE_SANDBOX: DurableObjectNamespace<CodemodeSandboxDurableObject>;
    }
 
-   async function runCode(env: Env, sessionId: string, code: string) {
+   async function runCode(
+     env: Env,
+     sessionId: string,
+     code: string,
+     options?: CodemodeExecuteOptions,
+   ) {
      const sandbox = new RemoteCodemodeSandbox({
        tools: [],
        timeoutMs: 60_000,
-       // Group one session's runs, or use crypto.randomUUID() for one Durable Object per run
+       // Group one session's runs, or use crypto.randomUUID() for
+       // one Durable Object per run
        remote: () => env.CODEMODE_SANDBOX.getByName(sessionId),
      });
-     return sandbox.execute(code);
+     return sandbox.execute(code, options);
    }
    ```
 
@@ -449,7 +462,7 @@ Connect your agent Worker to the deployed sandbox Worker:
    wrangler dev -c agent/wrangler.jsonc -c sandbox/wrangler.jsonc
    ```
 
-   Confirm that requests to your agent Worker invoke the separate `atomic-codemode-sandbox` Worker and return `result.ok: true`.
+   Confirm that calling `runCode()` from your agent Worker invokes the separate `atomic-codemode-sandbox` Worker and returns `result.ok === true`.
 
 ### Cloudflare limits and inline execution
 

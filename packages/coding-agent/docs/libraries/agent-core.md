@@ -245,14 +245,17 @@ const agent = new Agent({
   // Required stream function receiving a normalized TranscriptContext
   streamFn: models.streamSimple.bind(models),
 
-  // Convert AgentMessage[] to LLM Message[] (required for custom types; must not throw)
+  // Convert AgentMessage[] to LLM Message[]
+  // (required for custom types; must not throw)
   convertToLlm: (messages) =>
     messages.filter((m) =>
       ["system", "user", "assistant", "toolResult"].includes(m.role),
     ),
 
-  // Optional transform before convertToLlm (for pruning or compaction; must not throw)
-  transformContext: async (messages, signal) => pruneOldMessages(messages, signal),
+  // Optional transform before convertToLlm
+  // (for pruning or compaction; must not throw)
+  transformContext: async (messages, signal) =>
+    pruneOldMessages(messages, signal),
 
   // Queue drain modes: "one-at-a-time" (default) or "all"
   steeringMode: "one-at-a-time",
@@ -511,7 +514,7 @@ Your proxy server must expose `POST PROXY_URL/api/stream` with the following con
 - **Request headers:** `Authorization: Bearer AUTH_TOKEN` and `Content-Type: application/json`.
 - **Request JSON body:** `{ model, context, options }`, where `model` is the serialized `Model`, `context` is the `TranscriptContext`, and `options` carries the serializable `SimpleStreamOptions` fields (`temperature`, `samplingParams`, `maxTokens`, `reasoning`, `cacheRetention`, `sessionId`, `disableContinuation`, `headers`, `metadata`, `transport`, `thinkingBudgets`, and `maxRetryDelayMs`).
 - **Error responses:** On non-2xx HTTP responses, `streamProxy()` reads `{ "error": "..." }` from the JSON response body when present (falling back to the HTTP status text) and emits a stream `error` event.
-- **Streaming response (Server-Sent Events (SSE)):** Return newline-delimited `data: JSON_EVENT` lines where each `JSON_EVENT` payload is a `ProxyAssistantMessageEvent` (the same event vocabulary as `AssistantMessageEvent` with `partial` omitted to save bandwidth; `streamProxy()` reconstructs `partial` client-side).
+- **Streaming response (Server-Sent Events (SSE)):** Return newline-delimited `data: <JSON>` lines where each `<JSON>` payload is a `ProxyAssistantMessageEvent` (the same event vocabulary as `AssistantMessageEvent` with `partial` omitted to save bandwidth; `streamProxy()` reconstructs `partial` client-side).
 
 The following table lists every `ProxyAssistantMessageEvent` payload type:
 
