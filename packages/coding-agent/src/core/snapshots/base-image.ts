@@ -189,13 +189,26 @@ async function readBaseStamp(stampPath: string): Promise<CachedBaseStamp | undef
 	return undefined;
 }
 
-/** Strips credentials from a Git remote URL before recording it in base metadata. */
+/**
+ * Strips credentials from a Git remote before recording it in base metadata. Keeps a URL (http, https, ssh, git,
+ * file) without its user, password or secret query parameters, an SCP-style remote (`user@host:path`) without
+ * its password, or a local path. Anything else that could hold a credential is dropped (`undefined`), since the
+ * remote is optional metadata in a record every machine sharing the store can read.
+ */
 export function sanitizeBaseRepoUrl(rawUrl: string | undefined): string | undefined {
 	if (!rawUrl) return undefined;
 	const trimmed = rawUrl.trim();
 	if (!trimmed) return undefined;
-	try {
-		const parsed = new URL(trimmed);
+	const scp = trimmed.match(/^([^/:@\s]+)(?::[^/@\s]*)?@([^/:@\s]+):(?!\/\/)(.*)$/u);
+	if (scp) return `${scp[1]}@${scp[2]}:${scp[3]}`;
+	if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(trimmed)) {
+		let parsed: URL;
+		try {
+			parsed = new URL(trimmed);
+		} catch {
+			return undefined;
+		}
+		if (!["http:", "https:", "ssh:", "git:", "file:"].includes(parsed.protocol)) return undefined;
 		parsed.username = "";
 		parsed.password = "";
 		for (const key of [...parsed.searchParams.keys()]) {
@@ -204,10 +217,8 @@ export function sanitizeBaseRepoUrl(rawUrl: string | undefined): string | undefi
 			}
 		}
 		return parsed.toString().replace(/\/$/u, "");
-	} catch {
-		const scp = trimmed.match(/^([^/:@]+):([^/@]+)@(.+)$/u);
-		return scp ? `${scp[1]}@${scp[3]}` : trimmed;
 	}
+	return trimmed.includes("@") ? undefined : trimmed;
 }
 
 /** Loads and validates a `BlockdiffImageBaseRef` from `bases/<baseId>.json` in storage. */
