@@ -200,7 +200,7 @@ On Windows, macOS, and Linux when `snapshots.imageDir` isn't on XFS (`reflink=1`
 atomic snapshots save --worktree "$HOME/work/REPO_NAME"
 ```
 
-Replace `REPO_NAME` with your worktree folder name (on Windows, pass your worktree path such as `C:\Users\USERNAME\work\REPO_NAME`). On Windows and macOS, passing `--force` detaches the image even while programs are using the folder—those programs then keep dead file handles (reads and writes fail until restarted), and the saved image is crash-consistent (`--force` has no effect on Linux because live Linux saves never detach).
+Replace `REPO_NAME` with your worktree folder name (on Windows, pass your worktree path such as `C:\Users\USERNAME\work\REPO_NAME`). On Windows and macOS, passing `--force` detaches the image even while programs are using the folder—those programs then keep dead file handles (reads and writes fail until restarted), the saved image is crash-consistent, and `atomic snapshots save --force` prints the cut-off programs (`name (pid N)`) on stderr (`--force` has no effect on Linux).
 
 On the first standalone save without a configured chain, Atomic mints a random per-worktree chain ID (`wt-HEX`) and prints the exact restore command to use on another machine:
 
@@ -334,6 +334,7 @@ Because snapshots operate on the mounted worktree disk image, everything inside 
 | Category | Included in snapshots | Details |
 | --- | --- | --- |
 | **Files inside the worktree image** | Yes | Tracked files, untracked files, gitignored build outputs, installed dependencies inside the image, local Git commits, file permissions, executable bits, symlinks, and submodules inside the image. |
+| **Windows local-account file ACLs** | No (per-machine SIDs don't resolve elsewhere) | Files that keep inherited permissions (the default) work on every machine because Atomic gives the current user Modify on the worktree image. Custom permissions restricting a file to a local account of the saving machine (for example with `icacls`) don't carry their meaning to another Windows machine because that account doesn't exist there, which can make the file unreadable even to administrators. Don't narrow permissions on files inside a worktree you plan to wake elsewhere, or reset them with `icacls PATH /reset /T` after the wake. |
 | **Running processes and memory** | No | Snapshots are disk-only; running dev servers, watchers, and shell processes restart after a wake. |
 | **Files outside the worktree image** | No | Global Atomic state (`~/.atomic/agent/`), home directory files outside the mounted image, and host-injected credentials kept outside the image aren't captured. |
 
