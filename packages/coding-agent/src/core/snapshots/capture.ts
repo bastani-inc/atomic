@@ -146,8 +146,8 @@ export async function assertMountPointEmptyBeforeFreshMount(mountPoint: string):
 		const sample = entries.slice(0, 3).join(", ");
 		const suffix = entries.length > 3 ? ` (+${entries.length - 3} more)` : "";
 		throw new SnapshotError({
-			code: "chain-conflict",
-			message: `Target directory "${mountPoint}" is not empty (${sample}${suffix}); mounting a worktree image over it would hide those files. Choose an empty directory, move existing files aside, or pass --force (force: true).`,
+			code: "target-not-empty",
+			message: `The folder "${mountPoint}" is not empty (${sample}${suffix}), and a worktree image mounted there would hide those files. Empty the folder or choose another one (an SDK host can pass force: true to mount over it anyway).`,
 			retryable: false,
 		});
 	}
