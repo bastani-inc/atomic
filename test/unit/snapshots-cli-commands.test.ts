@@ -1314,7 +1314,8 @@ describe("atomic snapshots collect", () => {
 			code: 0,
 			out: [
 				`Dry run on ${ws.storageUrl}: scanned ${previewJson.manifestsScanned} manifest(s) and ${previewJson.dataObjectsScanned} data object(s); ` +
-					`${previewJson.liveObjects} live, 1 eligible for deletion (${previewJson.bytesReclaimed} bytes) with grace 0s.`,
+					`${previewJson.liveObjects} live, 1 eligible for deletion (${previewJson.bytesReclaimed} bytes) with grace 0s. ` +
+					"A real run checks whether this storage needs --no-active-writers.",
 			],
 			err: [],
 		});
@@ -1335,7 +1336,7 @@ describe("atomic snapshots collect", () => {
 			code: 0,
 			out: [
 				`Collected 1 unreferenced object(s) (${previewJson.bytesReclaimed} bytes) from ${ws.storageUrl} ` +
-					`(${previewJson.liveObjects} live retained, 0 spared by concurrent write, 0 failed).`,
+					`(${previewJson.liveObjects} live retained, 0 kept because a save was using them, 0 failed).`,
 			],
 			err: [],
 		});

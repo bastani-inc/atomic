@@ -93,6 +93,8 @@ Commands:
            objects older than --grace seconds (default ${DEFAULT_SNAPSHOT_GRACE_SECONDS}, at least ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS}). Pass --dry-run to preview.
            --no-active-writers: you assert that no save runs against this storage while collect runs; it allows
            a shorter --grace and stores that can't refuse a stale delete.
+           Exit status: 0 done, 1 failed, 3 nothing deleted because saves might be running (run again with
+           --no-active-writers when nothing saves to this storage).
 
 Options:
   --worktree <dir>      The worktree folder (default: the current directory). Use it to save or inspect a worktree
@@ -1643,12 +1645,13 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				} else if (result.dryRun) {
 					out(
 						`Dry run on ${store.url}: scanned ${result.manifestsScanned} manifest(s) and ${result.dataObjectsScanned} data object(s); ` +
-							`${result.liveObjects} live, ${result.candidateObjects.length} eligible for deletion (${result.bytesReclaimed} bytes) with grace ${graceSeconds}s.`,
+							`${result.liveObjects} live, ${result.candidateObjects.length} eligible for deletion (${result.bytesReclaimed} bytes) with grace ${graceSeconds}s.` +
+							(noActiveWriters ? "" : " A real run checks whether this storage needs --no-active-writers."),
 					);
 				} else {
 					out(
 						`Collected ${result.deleted.length} unreferenced object(s) (${result.bytesReclaimed} bytes) from ${store.url} ` +
-							`(${result.liveObjects} live retained, ${result.skippedPrecondition.length} spared by concurrent write, ${result.failed.length} failed).`,
+							`(${result.liveObjects} live retained, ${result.skippedPrecondition.length} kept because a save was using them, ${result.failed.length} failed).`,
 					);
 				}
 				return result.failed.length > 0 ? 1 : 0;
@@ -1656,21 +1659,29 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				await store.close();
 			}
 		} catch (error) {
-			if (
-				!noActiveWriters &&
-				isSnapshotStoreError(error) &&
-				(error.code === "conditional-delete-unsupported" ||
-					(error.code === "invalid-setting" && error.operation === "collectGarbage"))
-			) {
+			if (!noActiveWriters && isSnapshotStoreError(error) && error.operation === "collectGarbage") {
 				const command = [
 					`${APP_NAME} snapshots collect`,
 					...args.slice(1).map(shellQuote),
 					"--no-active-writers",
 				].join(" ");
-				const message = `${error.summary} (${error.code}). Nothing was deleted. While nothing is saving snapshots to this storage, run \`${command}\`.`;
-				if (asJson) out(JSON.stringify({ error: { code: error.code, message } }, null, 2));
-				else errOut(`Error: ${message}`);
-				return 1;
+				if (error.code === "conditional-delete-unsupported") {
+					// Refused safely: a scheduled job can tell this from a failure by its exit status.
+					const message =
+						`Nothing was deleted. ${error.storageUrl} can't refuse a delete that happens while a save reuses the same object, ` +
+						`so collect won't delete while saves might run (${error.code}). ` +
+						`When no machine is saving snapshots to this storage, run \`${command}\`.`;
+					out(asJson ? JSON.stringify({ error: { code: error.code, message } }, null, 2) : message);
+					return 3;
+				}
+				if (error.code === "invalid-setting" && graceSeconds < MIN_SAFE_SNAPSHOT_GRACE_SECONDS) {
+					const message =
+						`--grace ${graceSeconds} is shorter than ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS} seconds, the shortest grace that is safe while saves might run (${error.code}). ` +
+						`Nothing was deleted. Use --grace ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS} or longer, or, when no machine is saving snapshots to this storage, run \`${command}\`.`;
+					if (asJson) out(JSON.stringify({ error: { code: error.code, message } }, null, 2));
+					else errOut(`Error: ${message}`);
+					return 1;
+				}
 			}
 			return reportFailure(error, asJson);
 		}
