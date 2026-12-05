@@ -99,7 +99,7 @@ Sessions default to `~/.atomic/workflows/journal.sqlite`. With a custom `ATOMIC_
 | `ATOMIC_SNAPSHOTS_IMAGE_DIR` | None | Local directory for active sparse worktree disk images and local chain and restore markers (default `~/.atomic/agent/snapshot-images`) |
 | `ATOMIC_SNAPSHOTS_MOUNT_HELPER` | None | Unix domain socket path (Linux and macOS) or Windows named pipe path for an out-of-process privileged host mount helper |
 | `ATOMIC_SNAPSHOTS_EXPECT` | None | Optional opaque host expectation payload (JSON or string) forwarded to `mount` / helper `attach` on restore or rollback |
-| `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY` | None | Base64 or hex 32-byte key for optional client-side AES-256-GCM snapshot encryption (`snapshots.encryption.mode: "aes-256-gcm"`) |
+| `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY` | None | Base64 or hex 32-byte key for optional client-side AES-256-GCM snapshot encryption. Setting this variable on its own turns client-side encryption on (`aes-256-gcm`), even without a `snapshots.encryption` setting |
 
 - **Conflicts:** Combining a non-empty `ATOMIC_CODING_AGENT_SESSION_DIR` with `--storage`, `--storage-file`, or `ATOMIC_SESSIONS_STORAGE` fails startup with `StorageConfigError` (`conflicting-overrides`).
 - **In-memory storage:** Pass `{ "memory": true }` in `ATOMIC_STORAGE` or `ATOMIC_SESSIONS_STORAGE` for process-local memory storage. Atomic never falls back to memory automatically after a storage failure.

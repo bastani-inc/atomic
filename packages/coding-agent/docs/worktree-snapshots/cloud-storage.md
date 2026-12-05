@@ -534,7 +534,7 @@ To encrypt snapshot data chunks, manifests, and prepared base descriptors (`base
    }
    ```
 
-   Replace `BUCKET_NAME` with your bucket name and `USERNAME` with your local username.
+   Replace `BUCKET_NAME` with your bucket name and `USERNAME` with your local username. Setting `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY` on its own turns client-side encryption on (`aes-256-gcm`), even with no `snapshots.encryption` setting.
 
 Hosts embedding the SDK pass the key's 32 bytes directly instead of a file:
 
