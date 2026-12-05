@@ -15,7 +15,7 @@ The following table summarizes Atomic's four bundled web-access tools:
 | [`get_search_content`](#retrieve-stored-results) | Retrieves full stored content from a prior `fetch_content` or `web_search` call. | None. |
 | [`code_search`](#code_search) | Queries code and architecture of public GitHub repositories through DeepWiki. | None. |
 
-In interactive sessions, run `/websearch "react useEffect cleanup"` to search in your browser curator directly, `/curator on` to review search results before the agent reads them, or `/search` to inspect stored session results.
+In interactive sessions, run `/websearch react useEffect cleanup` to search in your browser curator directly, `/curator on` to review search results before the agent reads them, or `/search` to inspect stored session results.
 
 ## Search the web (`web_search`) {#search-the-web}
 

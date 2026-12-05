@@ -144,7 +144,7 @@ Keep the following persistence rules and size limits in mind:
 
 ## Models
 
-`models` accesses the model catalog and calls non-large language model (non-LLM) models using the session's credentials:
+`models` accesses the model catalog and calls classifier and image models (models other than chat LLMs) with the session's credentials:
 
 - **Classifiers:** Answer typed questions about JSON state (and images when supported). Examples include [TypeSafe Jev](/providers#typesafe-jev), [Gemini Decision 1](/providers#gemini-decisions), [OpenAI GPT-6 Luna](/models#use-classifier-models), and [local `llama.cpp` models](/llama-cpp).
 - **Image models:** Generate or edit images. Examples include OpenRouter (`provider: "openrouter"`, IDs such as `google/gemini-2.5-flash-image` and `black-forest-labs/flux.2-pro`, reusing your OpenRouter credential) and OpenAI (`provider: "openai-images"`, such as `gpt-image-2.6-flare`, reusing your [OpenAI API key](/providers#subscription-and-api-key-at-the-same-time)).

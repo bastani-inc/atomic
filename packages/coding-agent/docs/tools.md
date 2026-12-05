@@ -314,7 +314,7 @@ The following table describes `timeout` values:
 | Positive number (for example `7200`) | Stops the command after that many seconds. No upper limit. |
 | `0` or negative number | Refused before starting (`Invalid timeout ...`). Omit `timeout` for no limit. |
 
-### Background servers and watchers
+### Background servers and watchers {#long-running-servers-and-watchers}
 
 Start dev servers, file watchers, local databases, or tunnels with `wait: { kind: "background" }`. They run with no timeout until you stop them with `kill({ id })` or `/tasks`, they exit, or the session closes (resuming a session doesn't restart prior servers). They count toward the 64-command limit while active. See [Background tasks](/background-tasks) for day-to-day management and `/tasks` controls.
 

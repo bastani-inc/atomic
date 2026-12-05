@@ -53,7 +53,7 @@ Each setting controls a specific terminal feature:
 - **`set-clipboard on`:** Lets OSC 52 clipboard copies reach your outer terminal.
 - **`terminal-features ',*:hyperlinks'`:** Advertises OSC 8 hyperlink forwarding so Atomic renders clickable links.
 
-## CSI-u extended-key encoding
+## CSI-u extended-key encoding {#why-csi-u-is-recommended}
 
 With only `set -g extended-keys on`, tmux defaults to `extended-keys-format xterm`, which encodes modified keys using legacy xterm `modifyOtherKeys` sequences. Setting `extended-keys-format csi-u` (tmux 3.5 and later) switches to unambiguous Control Sequence Introducer u (CSI-u) encoding; Atomic parses both formats, and `csi-u` works most reliably across modern outer terminals.
 

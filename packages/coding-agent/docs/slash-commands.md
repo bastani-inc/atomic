@@ -94,7 +94,7 @@ The following table describes `/debug`:
 | --- | --- | --- |
 | `/debug` | None (bare only) | Appends a diagnostic snapshot of the rendered terminal lines (with visible widths) and unredacted session messages (JSONL) to `~/.atomic/agent/atomic-debug.log` (or under `ATOMIC_CODING_AGENT_DIR`), then prints the file path. |
 
-## Command syntax and argument rules
+## Command syntax and argument rules {#parsing-and-argument-rules}
 
 When you submit a line starting with `/`, Atomic splits `/name args` at the first whitespace character (space, tab, or line break, counting carriage return and line feed (CRLF) as a single break). Whether Atomic intercepts a core built-in depends on whether that command accepts arguments:
 
@@ -123,7 +123,7 @@ When you submit a line starting with `/`, Atomic resolves it in the following or
 
 If two or more loaded extensions register the same command name (for example `review`), Atomic renames every colliding command with a 1-based numeric suffix in extension load order: `/review:1`, `/review:2`, and so on. No bare `/review` command remains.
 
-## Slash commands in a subagent view
+## Slash commands in a subagent view {#routing-while-viewing-a-subagent}
 
 Atomic shares one chat screen between the `main` conversation and any subagent you select from the agent panel or `/tasks`. When you run a slash command while viewing a subagent, Atomic routes it based on what it affects.
 
