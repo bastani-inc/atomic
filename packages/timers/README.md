@@ -15,6 +15,8 @@ Choose the helper that matches your timing semantics:
 
 ## Handle and edge-case behavior
 
+Every timer helper follows these handle and edge-case rules:
+
 - Timer handles expose `clear()`, `ref()`, and `unref()`.
 - Promise waits (`sleepFor`, `sleepUntil`) accept an `AbortSignal` and `{ ref?: boolean }`.
 - Positive `Infinity` never arms a timer. `NaN`, negative durations, and elapsed deadlines run on the next timer turn.

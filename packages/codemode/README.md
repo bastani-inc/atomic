@@ -17,9 +17,15 @@
 
 ---
 
-`@bastani/atomic-codemode` runs model-written JavaScript inside a QuickJS WebAssembly sandbox. Use it when you want a model to script multi-step tool calls without filling the conversation context with intermediate results. Scripts can call only the tools you inject, and the package runs on Node.js 24.20.0 or later, Bun, and Cloudflare Workers.
+`@bastani/atomic-codemode` runs model-written JavaScript inside a QuickJS WebAssembly sandbox. Use it when you want a model to script multi-step tool calls without filling the conversation context with intermediate results. Scripts can call only the tools you inject. For an end-to-end coding-agent session with `codemode` pre-wired, use [`@bastani/atomic`](https://docs.bastani.ai/).
 
 [Atomic](https://github.com/bastani-inc/atomic) runs on this package for its built-in `codemode` tool and publishes it with every release at the same version.
+
+## Before you begin
+
+Before you start, confirm you have the following:
+
+- Node.js 24.20.0 or later, Bun, or Cloudflare Workers
 
 ## Install
 
@@ -66,6 +72,8 @@ else console.error(result.error.kind, result.error.message);
 
 await sandbox.close();
 ```
+
+Confirm that the script prints the `result.output` array (the `bytes ...` text item), then the package name from `result.value`.
 
 ## Subpath exports
 
