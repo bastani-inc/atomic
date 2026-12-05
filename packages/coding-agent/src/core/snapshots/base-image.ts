@@ -482,7 +482,6 @@ export async function ensureLocalBaseImage(
 ): Promise<{ readonly filePath: string; readonly cacheHit: boolean }> {
 	assertValidBase(base, "snapshot metadata");
 	const cacheDir = baseCacheDirForStore(options.baseCacheDir, store.url);
-	await mkdir(cacheDir, { recursive: true });
 	const destPath = cachedBaseImagePath(cacheDir, base.rawSha256, base.imageFormat);
 	const stampPath = cachedBaseStampPath(cacheDir, base.rawSha256);
 
@@ -584,6 +583,7 @@ export async function ensureLocalBaseImage(
 			);
 		}
 
+		await mkdir(cacheDir, { recursive: true });
 		const tempImgPath = join(cacheDir, `.atomic-base-${process.pid}-${randomUUID()}.tmp`);
 		try {
 			const native = loadNativeBlockdiff();

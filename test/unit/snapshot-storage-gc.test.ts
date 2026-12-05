@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, open, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1142,6 +1142,11 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 					err instanceof SnapshotError && err.code === "corrupt" && /1099511627776-byte/.test(err.message),
 			);
 			assert.deepEqual(await verifyLocalBaseCache(cacheRoot, { force: true }), { checked: 0, valid: 0, evicted: 0 });
+			assert.deepEqual(
+				(await readdir(cacheRoot)).filter((name) => !name.startsWith(".")),
+				[],
+				"a refused base leaves nothing in the cache",
+			);
 		});
 
 		it("never serves a base cached from one store to a session that uses another store", async () => {
