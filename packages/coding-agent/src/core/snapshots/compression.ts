@@ -1,88 +1,135 @@
 /**
- * Streaming zstd compression and decompression (Node 24 built-in `node:zlib`, zero external
- * dependencies) plus streaming SHA-256 hashing for disk-image `.bdiff` objects.
+ * Zstd compression and decompression of disk-image `.bdiff` files (Node 24 built-in `node:zlib`,
+ * zero external dependencies) plus SHA-256 hashing of files and open descriptors.
+ *
+ * Compression never runs zstd's own worker threads inside a Node stream: with `ZSTD_c_nbWorkers`
+ * set, `ZSTD_compressStream2` can return before it consumes its input, and the `node:zlib` stream
+ * then ends early and fails with `ERR_STREAM_PUSH_AFTER_EOF`. Instead the input is cut into
+ * fixed segments that are compressed in parallel as independent zstd frames and written in order,
+ * as `pzstd` does. A zstd stream may hold any number of frames, and `decompressFileZstd` reads them
+ * all.
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
-import { mkdir, rename, unlink } from "node:fs/promises";
+import { createReadStream, createWriteStream, read } from "node:fs";
+import { type FileHandle, mkdir, open, rename, unlink } from "node:fs/promises";
+import { availableParallelism } from "node:os";
 import { dirname, join } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { createZstdCompress, createZstdDecompress, constants as zlibConstants } from "node:zlib";
+import { promisify } from "node:util";
+import { createZstdDecompress, constants as zlibConstants, zstdCompress } from "node:zlib";
 import { SnapshotError } from "./types.js";
 
 export const DEFAULT_ZSTD_LEVEL = 1;
+
+/** Input bytes compressed as one independent zstd frame. */
+const ZSTD_SEGMENT_BYTES = 8 * 1024 * 1024;
+/** Bytes read per call while hashing. */
+const HASH_READ_BYTES = 1024 * 1024;
+/** Output buffer size for each frame; one segment usually compresses into a few of these. */
+const ZSTD_OUTPUT_CHUNK_BYTES = 1024 * 1024;
+
+const zstdCompressAsync = promisify(zstdCompress);
+const readFd = promisify(read);
+
+function defaultZstdWorkers(): number {
+	const cores = typeof availableParallelism === "function" ? availableParallelism() : 4;
+	return Math.max(1, Math.min(4, cores));
+}
+
+function abortReason(signal: AbortSignal): Error {
+	return signal.reason instanceof Error ? signal.reason : new Error("Aborted");
+}
 
 export interface StreamHashResult {
 	readonly size: number;
 	readonly sha256: string;
 }
 
-/** Computes exact byte length and lowercase hex SHA-256 of an already-open read-only `fd` without reopening any path. */
-export async function sha256FdStreaming(fd: number, signal?: AbortSignal): Promise<StreamHashResult> {
-	return new Promise((resolvePromise, rejectPromise) => {
-		if (signal?.aborted) {
-			rejectPromise(signal.reason ?? new Error("Aborted"));
-			return;
-		}
-		const hash = createHash("sha256");
-		let size = 0;
-		const stream = createReadStream("", { fd, autoClose: false, start: 0 });
-		const onAbort = (): void => {
-			stream.destroy(signal?.reason instanceof Error ? signal.reason : new Error("Aborted"));
-		};
-		signal?.addEventListener("abort", onAbort, { once: true });
-		stream.on("data", (chunk: Buffer | string) => {
-			const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-			size += buf.byteLength;
-			hash.update(buf);
-		});
-		stream.once("error", (err) => {
-			signal?.removeEventListener("abort", onAbort);
-			rejectPromise(err);
-		});
-		stream.once("end", () => {
-			signal?.removeEventListener("abort", onAbort);
-			resolvePromise({ size, sha256: hash.digest("hex") });
-		});
-	});
-}
+type ReadAt = (buffer: Buffer, length: number, position: number) => Promise<number>;
 
-/** Computes exact byte length and lowercase hex SHA-256 of `filePath` via streaming I/O. */
-export async function sha256FileStreaming(filePath: string, signal?: AbortSignal): Promise<StreamHashResult> {
-	return new Promise((resolvePromise, rejectPromise) => {
+async function sha256FromReader(readAt: ReadAt, signal?: AbortSignal): Promise<StreamHashResult> {
+	const hash = createHash("sha256");
+	const buffer = Buffer.allocUnsafe(HASH_READ_BYTES);
+	let size = 0;
+	for (;;) {
 		if (signal?.aborted) {
-			rejectPromise(signal.reason ?? new Error("Aborted"));
-			return;
+			throw abortReason(signal);
 		}
-		const hash = createHash("sha256");
-		let size = 0;
-		const stream = createReadStream(filePath);
-		const onAbort = (): void => {
-			stream.destroy(signal?.reason instanceof Error ? signal.reason : new Error("Aborted"));
-		};
-		signal?.addEventListener("abort", onAbort, { once: true });
-		stream.on("data", (chunk: Buffer | string) => {
-			const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-			size += buf.byteLength;
-			hash.update(buf);
-		});
-		stream.once("error", (err) => {
-			signal?.removeEventListener("abort", onAbort);
-			rejectPromise(err);
-		});
-		stream.once("end", () => {
-			signal?.removeEventListener("abort", onAbort);
-			resolvePromise({ size, sha256: hash.digest("hex") });
-		});
-	});
+		const bytesRead = await readAt(buffer, buffer.byteLength, size);
+		if (bytesRead === 0) {
+			return { size, sha256: hash.digest("hex") };
+		}
+		hash.update(buffer.subarray(0, bytesRead));
+		size += bytesRead;
+	}
 }
 
 /**
- * Streams `srcPath` through zstd (default fast level 1, single-threaded to avoid Node 24's
- * multi-worker `ERR_STREAM_PUSH_AFTER_EOF` stream bug on large disk images) into a sibling
- * temporary file and atomically renames to `destPath`, returning compressed byte length and SHA-256.
+ * Computes exact byte length and lowercase hex SHA-256 of an already-open read-only `fd` from its
+ * first byte, without reopening any path. The descriptor stays open whatever happens: the caller
+ * owns it and closes it.
+ */
+export async function sha256FdStreaming(fd: number, signal?: AbortSignal): Promise<StreamHashResult> {
+	return sha256FromReader(
+		async (buffer, length, position) => (await readFd(fd, buffer, 0, length, position)).bytesRead,
+		signal,
+	);
+}
+
+/** Computes exact byte length and lowercase hex SHA-256 of `filePath`, reading it in bounded pieces. */
+export async function sha256FileStreaming(filePath: string, signal?: AbortSignal): Promise<StreamHashResult> {
+	if (signal?.aborted) {
+		throw abortReason(signal);
+	}
+	const file = await open(filePath, "r");
+	try {
+		return await sha256FromReader(
+			async (buffer, length, position) => (await file.read(buffer, 0, length, position)).bytesRead,
+			signal,
+		);
+	} finally {
+		await file.close();
+	}
+}
+
+async function readUpTo(file: FileHandle, buffer: Buffer, position: number): Promise<number> {
+	let filled = 0;
+	while (filled < buffer.byteLength) {
+		const { bytesRead } = await file.read(buffer, filled, buffer.byteLength - filled, position + filled);
+		if (bytesRead === 0) {
+			break;
+		}
+		filled += bytesRead;
+	}
+	return filled;
+}
+
+async function writeAll(file: FileHandle, bytes: Buffer): Promise<void> {
+	let written = 0;
+	while (written < bytes.byteLength) {
+		const { bytesWritten } = await file.write(bytes, written, bytes.byteLength - written);
+		written += bytesWritten;
+	}
+}
+
+interface PendingFrame {
+	readonly segment: Buffer;
+	readonly frame: Promise<Buffer>;
+}
+
+/**
+ * Compresses `srcPath` with zstd (default fast level 1) into a sibling temporary file and renames it
+ * to `destPath`, returning the exact compressed byte length and SHA-256 of the bytes written.
+ *
+ * The input is read in 8 MiB segments. Up to `workers` segments (default: up to 4, one per core) are
+ * compressed at once, each as an independent single-threaded zstd frame, and frames are written in
+ * input order. No more than `workers + 1` segments are held in memory, whatever the input size. The
+ * output bytes do not depend on `workers`. Empty input produces one empty frame.
+ *
+ * With `expectedRawSha256`, the bytes read must hash to it, or the call fails with a `corrupt` error.
+ * On any failure, including an aborted `signal`, no output or temporary file is left.
  */
 export async function compressFileZstd(
 	srcPath: string,
@@ -91,47 +138,93 @@ export async function compressFileZstd(
 		readonly level?: number;
 		readonly workers?: number;
 		readonly signal?: AbortSignal;
+		readonly expectedRawSha256?: string;
 	} = {},
 ): Promise<StreamHashResult> {
 	await mkdir(dirname(destPath), { recursive: true });
 	const tmpPath = join(dirname(destPath), `.atomic-zst-${process.pid}-${randomUUID()}.tmp`);
-	const level = options.level ?? DEFAULT_ZSTD_LEVEL;
-	const workers = options.workers ?? 0;
+	const { signal, expectedRawSha256 } = options;
+	const workers = Math.max(1, Math.trunc(options.workers ?? defaultZstdWorkers()));
+	const zstdOptions = {
+		chunkSize: ZSTD_OUTPUT_CHUNK_BYTES,
+		params: { [zlibConstants.ZSTD_c_compressionLevel]: options.level ?? DEFAULT_ZSTD_LEVEL },
+	};
+	const rawHash = expectedRawSha256 === undefined ? undefined : createHash("sha256");
 	const hash = createHash("sha256");
+	const pending: PendingFrame[] = [];
+	const spare: Buffer[] = [];
 	let size = 0;
-
-	const compressor = createZstdCompress({
-		params: {
-			[zlibConstants.ZSTD_c_compressionLevel]: level,
-			...(workers > 0 ? { [zlibConstants.ZSTD_c_nbWorkers]: workers } : {}),
-		},
-	});
-	const meter = new Transform({
-		transform(chunk: Buffer, _encoding, callback) {
-			size += chunk.byteLength;
-			hash.update(chunk);
-			callback(null, chunk);
-		},
-	});
+	let source: FileHandle | undefined;
+	let output: FileHandle | undefined;
 
 	try {
-		await pipeline(
-			createReadStream(srcPath),
-			compressor,
-			meter,
-			createWriteStream(tmpPath, { flags: "wx", mode: 0o600 }),
-			...(options.signal ? [{ signal: options.signal }] : []),
-		);
+		if (signal?.aborted) {
+			throw abortReason(signal);
+		}
+		source = await open(srcPath, "r");
+		output = await open(tmpPath, "wx", 0o600);
+		let position = 0;
+		let inputEnded = false;
+		while (!inputEnded || pending.length > 0) {
+			while (!inputEnded && pending.length < workers) {
+				if (signal?.aborted) {
+					throw abortReason(signal);
+				}
+				const segment = spare.pop() ?? Buffer.allocUnsafe(ZSTD_SEGMENT_BYTES);
+				const filled = await readUpTo(source, segment, position);
+				inputEnded = filled < segment.byteLength;
+				if (filled === 0 && position > 0) {
+					break;
+				}
+				position += filled;
+				const input = segment.subarray(0, filled);
+				rawHash?.update(input);
+				const frame = zstdCompressAsync(input, zstdOptions);
+				frame.catch(() => {});
+				pending.push({ segment, frame });
+			}
+			const next = pending[0];
+			if (next === undefined) {
+				break;
+			}
+			const frame = await next.frame;
+			pending.shift();
+			spare.push(next.segment);
+			if (signal?.aborted) {
+				throw abortReason(signal);
+			}
+			await writeAll(output, frame);
+			hash.update(frame);
+			size += frame.byteLength;
+		}
+
+		if (rawHash !== undefined) {
+			const rawSha256 = rawHash.digest("hex");
+			if (rawSha256 !== expectedRawSha256) {
+				throw new SnapshotError({
+					code: "corrupt",
+					message: `Compressed input SHA-256 mismatch (expected ${expectedRawSha256}, got ${rawSha256}).`,
+					retryable: false,
+				});
+			}
+		}
+		await output.close();
+		output = undefined;
 		await rename(tmpPath, destPath);
 		return { size, sha256: hash.digest("hex") };
 	} catch (error) {
+		await Promise.allSettled(pending.map((entry) => entry.frame));
+		await output?.close().catch(() => {});
 		await unlink(tmpPath).catch(() => {});
 		throw error;
+	} finally {
+		await source?.close().catch(() => {});
 	}
 }
 
 /**
- * Streams a zstd-compressed `.bdiff` at `srcPath` to `destPath` (kept on the caller's chosen
+ * Streams a zstd-compressed `.bdiff` at `srcPath` (one frame or several in a row, as
+ * `compressFileZstd` writes) to `destPath` (kept on the caller's chosen
  * filesystem so `blockdiffApply` can reflink), enforcing `maxOutputBytes` against decompression
  * bombs and verifying `expectedRawSha256` before atomic rename.
  */
