@@ -1,0 +1,49 @@
+import assert from "node:assert/strict";
+import { describe, it } from "vitest";
+import {
+	redactSessionErrorText,
+	rememberRequestSecrets,
+	requestSecrets,
+} from "../src/core/request-secret-redaction.ts";
+
+describe("request credentials in error text (#7062)", () => {
+	it("collects a request's API key and credential headers whatever their length, trimmed", () => {
+		assert.deepEqual(
+			requestSecrets(" Zq7x \n", { Authorization: "Bearer tok9", "x-api-key": "k3y4", "X-Title": "My App" }),
+			["Zq7x", "Bearer tok9", "tok9", "k3y4"],
+		);
+	});
+
+	it("collects other values only when their name looks like a credential's and they are 8 characters or more", () => {
+		assert.deepEqual(
+			requestSecrets(
+				undefined,
+				{ "x-use-auth": "true", "x-session-token": "sess-1234567890" },
+				{
+					AWS_REGION: "us-east-1",
+					AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG",
+					SHORT_TOKEN: "abc",
+				},
+			),
+			["sess-1234567890", "wJalrXUtnFEMI/K7MDENG"],
+		);
+	});
+
+	it("keeps a running request's key masked however many other requests finish meanwhile", () => {
+		const session = {};
+		const running = "running-key-1234567890";
+		rememberRequestSecrets(session, [running]);
+		for (let index = 0; index < 40; index++) rememberRequestSecrets(session, [`other-key-${index}-1234567890`])();
+
+		assert.equal(redactSessionErrorText(session, `401 bad key ${running}`), "401 bad key [redacted]");
+	});
+
+	it("keeps a finished request's key masked while it is among the latest finished requests' credentials", () => {
+		const session = {};
+		const finished = "finished-key-1234567890";
+		rememberRequestSecrets(session, [finished])();
+		for (let index = 0; index < 15; index++) rememberRequestSecrets(session, [`other-key-${index}-1234567890`])();
+
+		assert.equal(redactSessionErrorText(session, `401 bad key ${finished}`), "401 bad key [redacted]");
+	});
+});

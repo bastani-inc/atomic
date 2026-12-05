@@ -5,6 +5,8 @@ import {
 	getServiceTierCost,
 	type ImageContent,
 	type ImageGenerationErrorData,
+	type ImageGenerationErrorFieldValue,
+	type ImageGenerationForeignCauseData,
 	type ImagesContext,
 	isModelType,
 	type ModelsRequestAuth,
@@ -413,18 +415,28 @@ interface ModelCallResult {
 	usage?: Usage;
 }
 /**
- * `value` with every string in it, at any depth, passed through `redact`. An entry whose key `redact` would change is
- * left out, so a key that holds a credential is neither shown nor merged into another entry.
+ * An image call's typed failure as the script may see it: only the fields its type declares, each text passed through
+ * `redact`. An entry of `fields` whose name `redact` would change is left out, so a name that holds a credential is
+ * neither shown nor merged into another entry.
  */
-function redactStrings<T>(value: T, redact: (text: string) => string): T {
-	if (typeof value === "string") return redact(value) as T;
-	if (Array.isArray(value)) return value.map((item) => redactStrings(item, redact)) as T;
-	if (value === null || typeof value !== "object") return value;
-	return Object.fromEntries(
-		Object.entries(value)
-			.filter(([key]) => redact(key) === key)
-			.map(([key, item]) => [key, redactStrings(item, redact)]),
-	) as T;
+function redactImageError<T extends ImageGenerationErrorData | ImageGenerationForeignCauseData>(
+	error: T,
+	redact: (text: string) => string,
+): T {
+	const value = (item: ImageGenerationErrorFieldValue): ImageGenerationErrorFieldValue =>
+		typeof item === "string" ? redact(item) : Array.isArray(item) ? item.map(redact) : item;
+	const copy: Partial<ImageGenerationErrorData> = { name: redact(error.name), message: redact(error.message) };
+	if (typeof error.code === "string") copy.code = redact(error.code);
+	if ("hint" in error && typeof error.hint === "string") copy.hint = redact(error.hint);
+	if ("retryable" in error && typeof error.retryable === "boolean") copy.retryable = error.retryable;
+	if ("fields" in error && error.fields !== undefined)
+		copy.fields = Object.fromEntries(
+			Object.entries(error.fields)
+				.filter(([key]) => redact(key) === key)
+				.map(([key, item]) => [key, value(item)]),
+		);
+	if (error.cause !== undefined) copy.cause = redactImageError(error.cause, redact);
+	return copy as T;
 }
 function createLimiter(limit: number) {
 	let active = 0;
@@ -603,7 +615,7 @@ function modelGlobals(
 		const redact = (text: string) =>
 			showsUnmaskableSecret(text, sentSecrets) ? WITHHELD_ERROR_TEXT : redactRequestErrorText(text, sentSecrets);
 		// Every copy of the failure the script receives: the text, an image call's typed error, a classifier's code.
-		if (result.error !== undefined) result.error = redactStrings(result.error, redact);
+		if (result.error !== undefined) result.error = redactImageError(result.error, redact);
 		if (result.code !== undefined) result.code = redact(result.code);
 		if (result.errorMessage) {
 			// Redact before cutting: a cut credential may no longer look like one.
