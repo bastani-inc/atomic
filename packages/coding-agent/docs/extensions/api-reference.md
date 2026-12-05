@@ -964,10 +964,10 @@ Each refusal Atomic raises has a `code`. Branch on the code, not the message:
 | `McpServerNotConfigured` | The session has no server of that name. | `MCP server "NAME" is not configured in this session.` |
 | `McpServerDisabled` | The server is turned off. | `MCP server "NAME" is disabled.` |
 | `McpServerStarting` | The server was registered after the session started and hasn't begun connecting. | `MCP server "NAME" is still starting.` |
-| `McpSignInRequired` | The server needs a sign-in that Atomic doesn't hold. | `MCP server "NAME" requires sign-in. Run /mcp to sign in.` |
+| `McpSignInRequired` | The server needs a sign-in that Atomic doesn't hold. | `MCP server "NAME" requires sign-in. Run /mcp to sign in.`, or `Run /login PROVIDER to sign in.` for a server that uses a provider's credentials with `auth.provider` |
 | `McpRequestTimedOut` | The server didn't answer within its `timeout`. | `MCP request timed out after MSms`, for example `MCP request timed out after 60000ms` |
 
-In these messages, `NAME` is the server's name, `PATH` is your extension's path, `SOURCE` is your package's entry in `packages` of the user's settings, and `MS` is the server's timeout in milliseconds. When no grant can help, the second sentence of the `McpServerNotGranted` message says why instead: the server comes from the project's `mcp.json`, or your extension doesn't come from a package the user's settings install.
+In these messages, `NAME` is the server's name, `PATH` is your extension's path, `SOURCE` is your package's entry in `packages` of the user's settings, `PROVIDER` is the provider that `auth.provider` names, and `MS` is the server's timeout in milliseconds. When no grant can help, the second sentence of the `McpServerNotGranted` message says why instead: the server comes from the project's `mcp.json`, or your extension doesn't come from a package the user's settings install.
 
 A JSON-RPC error from the server carries the server's message, its numeric JSON-RPC `code`, and its `data`, with the credentials Atomic sent removed from each. A network failure carries the network's message and no `code`.
 

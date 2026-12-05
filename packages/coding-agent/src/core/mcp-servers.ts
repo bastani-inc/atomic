@@ -1,4 +1,4 @@
-import type { CallToolResult } from "../extensions/mcp/client/protocol/content.ts";
+import type { CallToolResult } from "../extensions/mcp/client/protocol/content.js";
 import type { SourceInfo } from "./source-info.ts";
 
 export type McpExposure = "codemode" | "deferred" | "direct" | "hidden";
