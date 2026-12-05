@@ -195,7 +195,7 @@ On the first standalone save without a configured chain, Atomic mints a random p
 saved snap-01j... on chain wt-7c3f... generation 1 (metadata-only), 4.2 KiB uploaded; restore elsewhere with: atomic snapshots restore --chain wt-7c3f...
 ```
 
-A save reports success only after every changed chunk, the manifest, and the chain head are durably stored and checksum-verified. If a machine fails mid-save, the previous completed generation remains the active head. Consecutive saves with no changes take the unchanged fast path (zero bytes uploaded); on Linux XFS, a save immediately after mounting a freshly woken image might upload a small (about 1 MiB) filesystem-journal diff.
+A save reports success only after every changed chunk, the manifest, and the chain head are durably stored and checksum-verified. If a machine fails mid-save, the previous completed generation remains the active head. On a built-in Linux mount, saving an idle mounted worktree flushes pending writes, checks whether anything reached the backing image since the last save, and returns `unchanged: true` with zero bytes uploaded and the same generation—without pausing the worktree.
 
 Inspect requested versus effective status, the active filesystem engine, turn-end support, behind-head warnings, and the last saved snapshot:
 
@@ -221,7 +221,7 @@ atomic snapshots restore --chain CHAIN_ID --into /work/repo
 
 Replace `CHAIN_ID` with the chain ID printed by `save` or `status`.
 
-Atomic verifies the cached base's size and SHA-256 and checks every downloaded chunk before applying onto a writable image. Restoring never discards unsaved local edits silently (any write to the image since the last save or restore counts as unsaved, even if it changed only file metadata):
+Atomic verifies the cached base's size and SHA-256 and checks every downloaded chunk before applying onto a writable image. Restoring never discards unsaved local edits silently (any write to the image since the last save or restore—even one made in the same second or touching only file metadata—counts as unsaved):
 
 - If your local image already has unsaved edits (or belongs to an unowned target), automatic session open keeps your local files untouched (`kept`), and explicit `atomic snapshots restore` refuses and suggests `atomic snapshots fork --new-chain` or `--force`.
 - To discard unsaved local edits intentionally, pass `--force` (`atomic snapshots restore --force` or `atomic snapshots rollback --generation N --force`).
@@ -298,7 +298,7 @@ Worktree snapshots use both local disk space and external object storage:
 - **Local disk space:** New sparse worktree images default to a virtual size of `20 GiB` (`snapshots.imageSizeBytes`), but actual disk usage stays proportional to written data because Atomic uses copy-on-write reflinks on XFS (`reflink=1`) and btrfs and hole-preserving sparse copies on other filesystems. Atomic also caches verified prepared base images in `snapshots.baseCacheDir` (default `~/.atomic/agent/snapshot-bases`) and cloud objects in `snapshots.cacheDir` (default cap `512 MiB`).
 - **Cloud storage and transfer:** Only changed 4 KiB blocks grouped into 8 MiB zstd-compressed chunks are uploaded, capped at `4 GiB` per snapshot diff (`snapshots.maxDiffBytes`). Identical chunks deduplicate across generations by SHA-256. Keep snapshot storage in the same cloud region as your machines to avoid cross-region egress fees.
 - **Typical speed on Linux XFS (`reflink=1`) with cloud storage:** On a medium TypeScript repository (such as `nestjs/nest`) backed by Azure Blob Storage, initializing a worktree from a cached base takes about 1–2 seconds, saving takes about 1–5 seconds (uploading about 3.5 MB for small edits or proportional bytes for new build output), and waking on a fresh machine takes about 3 seconds with a warm base cache (or 40–60 seconds on a cold machine that downloads the base first).
-- **Retention and cleanup:** By default, Atomic keeps every generation of every live chain (`snapshots.keepGenerations` unset). Set `snapshots.keepGenerations` to cap retained history per chain, and run `atomic snapshots collect` periodically (default `--grace 3600` seconds; values under `1800` seconds require `--force` and are safe only when no machine is actively saving). See [Manage the local cache and run garbage collection](/worktree-snapshots/cloud-storage#manage-the-local-cache-and-run-garbage-collection).
+- **Retention and cleanup:** By default, Atomic keeps every generation of every live chain (`snapshots.keepGenerations` unset). Set `snapshots.keepGenerations` to cap retained history per chain, and run `atomic snapshots collect` periodically (default `--grace 3600` seconds; values under `1800` seconds—and stores that can't fence deletes—require `--no-active-writers`, an assertion that no machine is saving to that storage during collection). See [Manage the local cache and run garbage collection](/worktree-snapshots/cloud-storage#manage-the-local-cache-and-run-garbage-collection).
 
 ## Snapshots from Atomic 0.10.x
 
