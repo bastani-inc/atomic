@@ -264,3 +264,29 @@ describe("a save with no changes since the last one", () => {
 		);
 	});
 });
+
+describe("a host that attests each checkpoint", () => {
+	test("gets a new generation for an unchanged save: one manifest and the head, no data", async () => {
+		const { controller } = churningController({ attest: true });
+		const wt = await worktree(controller);
+		wt.edit("notes.txt", 0xb1, 2 * 1024 * 1024);
+		const first = await wt.save();
+		assert.equal(first.saved, true, first.saved ? "" : first.error.message);
+		if (!first.saved) throw new Error("unreachable");
+
+		const before = storeObjects(wt.storeDir);
+		const again = await wt.save();
+		assert.equal(again.saved, true, again.saved ? "" : again.error.message);
+		if (!again.saved) throw new Error("unreachable");
+		assert.equal(again.generation, first.generation + 1);
+		assert.equal(again.uploadedBytes, 0);
+		assert.deepEqual(again.attestation, { signedGeneration: first.generation + 1, copy: 2 });
+		const written = writtenSince(before, storeObjects(wt.storeDir)).sort();
+		assert.equal(written.filter((key) => key.startsWith("manifests/")).length, 1, written.join(", "));
+		assert.equal(written.filter((key) => key.startsWith("heads/")).length, 1, written.join(", "));
+		assert.deepEqual(
+			written.filter((key) => !key.startsWith("manifests/") && !key.startsWith("heads/")),
+			[],
+		);
+	});
+});

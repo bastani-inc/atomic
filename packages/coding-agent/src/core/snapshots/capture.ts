@@ -1968,11 +1968,13 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		}
 
 		// Unchanged fast-path: identical raw .bdiff + identical base against the current head manifest.
-		// Revalidate that the live store head still matches generation G, return G's committed attestation
-		// (never the G+1 checkpoint attestation), and detach only after verifying durability.
+		// Revalidate that the live store head still matches generation G, return G's committed attestation,
+		// and detach only after verifying durability. A checkpoint the host attested never takes this exit:
+		// it publishes G+1 below, reusing every chunk, so each attested checkpoint has its own generation.
 		if (
 			headState &&
 			headManifest &&
+			attestation === undefined &&
 			headManifest.base.rawSha256 === baseRef.rawSha256 &&
 			headManifest.diff.rawBdiffSha256 === rawBdiffSha256
 		) {

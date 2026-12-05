@@ -1850,7 +1850,8 @@ while True:
 		assert.equal(existsSync(join(docStoreDir, prepared.base.compactKey)), false);
 		assert.equal(existsSync(join(baseStoreDir, prepared.base.compactKey)), true);
 
-		// 2. Unchanged fast-path MUST return generation 1's committed attestation (NOT gen 2's checkpoint attestation)!
+		// 2. An unchanged save through a host that attests each checkpoint publishes generation 2 with that
+		// checkpoint's attestation, reusing every chunk, so each attested checkpoint has its own generation.
 		const unchangedSave = await saveSnapshot({
 			cwd: mountA,
 			chain: "split-chain",
@@ -1860,9 +1861,10 @@ while True:
 		});
 		assert.equal(unchangedSave.saved, true);
 		if (!unchangedSave.saved) throw new Error("unreachable");
-		assert.equal(unchangedSave.unchanged, true);
-		assert.equal(unchangedSave.generation, 1);
-		assert.deepEqual(unchangedSave.attestation, save1.attestation);
+		assert.equal(unchangedSave.unchanged, false);
+		assert.equal(unchangedSave.generation, 2);
+		assert.equal(unchangedSave.uploadedBytes, 0);
+		assert.deepEqual(unchangedSave.attestation, { sig: "att-gen-2-n-2", gen: 2 });
 
 		// 3. Explicit wrong same-size baseImagePath MUST fail with `wrong-base` before creating any diff!
 		const wrongBaseFile = join(root, "wrong-same-size.img");

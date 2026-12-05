@@ -138,20 +138,22 @@ describe("saving an unchanged worktree", () => {
 		assert.equal(await headGeneration(env), 1);
 	});
 
-	test("reports the attestation recorded with the head, not the new checkpoint's", async () => {
+	test("gives each checkpoint a host attests its own generation, reusing every chunk when nothing changed", async () => {
 		const env = await savedChain({ attestation: ({ generation }) => ({ signedFor: generation }) });
 		assert.deepEqual(env.gen1.attestation, { signedFor: 1 });
 		const quiet = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
 		assert.equal(quiet.saved, true);
 		if (!quiet.saved) throw new Error("unreachable");
-		assert.equal(quiet.unchanged, true);
-		assert.deepEqual(quiet.attestation, { signedFor: 1 });
+		assert.equal(quiet.unchanged, false);
+		assert.equal(quiet.generation, 2);
+		assert.equal(quiet.uploadedBytes, 0);
+		assert.deepEqual(quiet.attestation, { signedFor: 2 });
 
 		writeImageBlock(env.imageA, BLOCK * 5, 0xbb);
 		const changed = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
 		assert.equal(changed.saved, true);
 		if (!changed.saved) throw new Error("unreachable");
-		assert.deepEqual(changed.attestation, { signedFor: 2 });
+		assert.deepEqual(changed.attestation, { signedFor: 3 });
 	});
 
 	test("writes a new generation when the base object was collected from storage", async () => {
