@@ -271,7 +271,7 @@ function writeImageBlock(imagePath: string, offset: number, fillByte: number): v
 
 /** The code and wording of the refusal for the old switch name `enabled` in SDK or RPC input. */
 const OLD_SWITCH_CODE = "invalid-setting";
-const OLD_SWITCH_HINT = /\bon\b/;
+const OLD_SWITCH_HINT = /option `enabled` is named `on`/;
 
 interface SwitchReport {
 	readonly on?: boolean;
