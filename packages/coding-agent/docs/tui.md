@@ -13,7 +13,7 @@ For low-level rendering primitives (`TuiMainScreen`, `TuiAltScreen`, `Component`
 Before you build custom TUI components, confirm that you have:
 
 - An Atomic extension entry point (see [Author extensions](/extensions/authoring)).
-- An interactive terminal session (`ctx.mode === "tui"`). Guard terminal-only calls such as `ctx.ui.custom()` with `ctx.mode === "tui"` so your extension degrades cleanly in headless RPC or print mode (see [Handle extension UI over RPC](/rpc/extension-ui)).
+- An interactive terminal session (`ctx.mode === "tui"`). Guard terminal-only calls such as `ctx.ui.custom()` with `ctx.mode === "tui"` so your extension degrades cleanly in headless Remote Procedure Call (RPC) or print mode (see [Handle extension UI over RPC](/rpc/extension-ui)).
 
 ## Show a custom component with `ctx.ui.custom()`
 
@@ -25,7 +25,7 @@ The following extension hook opens a custom component on session start and shows
 atomic.on("session_start", async (_event, ctx) => {
   if (ctx.mode !== "tui") return;
   const result = await ctx.ui.custom((tui, theme, keybindings, done) => {
-    return new MyComponent(theme, done);
+    return new PresetPicker(theme, done);
   });
   ctx.ui.notify(`Selected: ${result}`, "info");
 });
@@ -54,7 +54,7 @@ Overlays render components on top of existing content without clearing the scree
 
 ```typescript
 const result = await ctx.ui.custom<string | null>(
-  (tui, theme, keybindings, done) => new MyDialog({ onClose: done }),
+  (tui, theme, keybindings, done) => new ReviewDialog({ onClose: done }),
   { overlay: true },
 );
 ```
@@ -102,7 +102,7 @@ const result = await ctx.ui.custom<string | null>(
 
 A focused visible overlay keeps input ownership across temporary non-overlay UI: if it opens another inline `ctx.ui.custom()` component, that component receives input while active, and the overlay reclaims input when it closes. Call `handle.unfocus()` to release input to the fallback target, or `handle.unfocus({ target })` to focus a specific component (or `null` for none).
 
-Overlay components are disposed when closed, so always create fresh instances instead of reusing closed references:
+Atomic disposes of overlay components when they close, so always create fresh instances instead of reusing closed references:
 
 ```typescript
 // Create a fresh component instance each time you open the overlay
@@ -152,7 +152,7 @@ Implement `render(width)`, `invalidate()`, and optional `handleInput(data)` to b
 ```typescript
 import { Key, matchesKey, truncateToWidth } from "@bastani/atomic-tui";
 
-class MySelector {
+class BranchSelector {
   private items: string[];
   private selected = 0;
   private cachedWidth?: number;
@@ -211,10 +211,10 @@ Mount the component inside a slash command handler and call `tui.requestRender()
 
 ```typescript
 atomic.registerCommand("pick", {
-  description: "Pick an item",
+  description: "Pick a branch",
   handler: async (_args, ctx) => {
-    const items = ["Option A", "Option B", "Option C"];
-    const selector = new MySelector(items);
+    const items = ["main", "release/1.2", "feat/auth"];
+    const selector = new BranchSelector(items);
 
     const selected = await ctx.ui.custom<string | undefined>(
       (tui, _theme, _keybindings, done) => {
@@ -238,6 +238,8 @@ atomic.registerCommand("pick", {
   },
 });
 ```
+
+Confirm that running `/pick` in an interactive session opens the selector, moves focus with the arrow keys, and notifies you of the chosen branch on **Enter**.
 
 ## Style components with the active theme
 
@@ -349,7 +351,7 @@ The following table lists the key `SelectorOptions` and item fields:
 | `spaceConfirms` / `rightConfirms` | `false` / `true` | Allows **Space** to confirm, or disables **Right** (`app.list.open`) confirmation. |
 | `minDescriptionWidth` | None | Reserves columns for one-line descriptions, shortening labels first. |
 | `selectedDetail` | None | Callback `(item) => string \| undefined` rendering extra detail for the selected row. |
-| `onPreview` | None | **Space** previews the selected row; hint shows `space <previewLabel>`. |
+| `onPreview` | None | **Space** previews the selected row; hint shows `space PREVIEW_LABEL`. |
 | `onSelectionChange` | None | Fires when navigation or filtering changes the selected row ID (or `undefined`). |
 | `extraKeys` | None | Custom key actions with hints and `enabled(item)` predicates. |
 | `helpTitle` / `keybindings` / `style` | `title` / global / active theme | Title for `?` help overlay, keybindings source, and colors (`PLAIN_SELECTOR_STYLE` for unstyled). |
@@ -373,9 +375,9 @@ import {
 atomic.registerCommand("pick", {
   handler: async (_args, ctx) => {
     const items: SelectItem[] = [
-      { value: "opt1", label: "Option 1", description: "First option" },
-      { value: "opt2", label: "Option 2", description: "Second option" },
-      { value: "opt3", label: "Option 3" },
+      { value: "fast", label: "Fast", description: "Small model, low effort" },
+      { value: "balanced", label: "Balanced", description: "Default model" },
+      { value: "deep", label: "Deep", description: "Large model, high effort" },
     ];
 
     const result = await ctx.ui.custom<string | null>(
@@ -431,7 +433,7 @@ See [preset.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-
 
 ### Cancellable loader (`BorderedLoader`)
 
-Use `BorderedLoader` for async operations that users can cancel with **Esc**:
+Use `BorderedLoader` for cancellable async operations where **Esc** aborts the request:
 
 ```typescript
 import { BorderedLoader } from "@bastani/atomic";
@@ -530,8 +532,8 @@ See [tools.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-a
 To display or clear persistent mode indicators in the footer, call `ctx.ui.setStatus()`:
 
 ```typescript
-ctx.ui.setStatus("my-ext", ctx.ui.theme.fg("accent", "● active"));
-ctx.ui.setStatus("my-ext", undefined); // clear
+ctx.ui.setStatus("plan-mode", ctx.ui.theme.fg("accent", "● active"));
+ctx.ui.setStatus("plan-mode", undefined); // clear
 ```
 
 See [status-line.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/status-line.ts), [plan-mode/index.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/plan-mode/index.ts), and [preset.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/preset.ts).
@@ -574,15 +576,15 @@ To display persistent content above or below the input editor (such as todo list
 
 ```typescript
 // Simple string array (above editor by default)
-ctx.ui.setWidget("my-widget", ["Line 1", "Line 2"]);
+ctx.ui.setWidget("build-checklist", ["Lint: passed", "Tests: running"]);
 
 // Render below the editor
-ctx.ui.setWidget("my-widget", ["Line 1", "Line 2"], {
+ctx.ui.setWidget("build-checklist", ["Lint: passed", "Tests: running"], {
   placement: "belowEditor",
 });
 
 // Component factory with theme
-ctx.ui.setWidget("my-widget", (_tui, theme) => {
+ctx.ui.setWidget("build-checklist", (_tui, theme) => {
   const lines = items.map((item) =>
     item.done
       ? theme.fg("success", "✓ ") + theme.fg("muted", item.text)
@@ -592,7 +594,7 @@ ctx.ui.setWidget("my-widget", (_tui, theme) => {
 });
 
 // Clear
-ctx.ui.setWidget("my-widget", undefined);
+ctx.ui.setWidget("build-checklist", undefined);
 ```
 
 To react when the host clears a widget during a UI reset, subscribe with `ctx.ui.onWidgetRelease(key, listener)` when available (replacing a widget with another factory doesn't trigger release). For ordinary updates, mutate your component state and call `requestRender()` instead of re-registering `setWidget()`.
@@ -618,7 +620,7 @@ ctx.ui.setWidget(
       invalidate() {},
       getScrollRequest: () => position,
       onScroll: (_state) => {
-        // state reports { scrollTop, viewportHeight, contentHeight } in rendered rows
+        // Reports { scrollTop, viewportHeight, contentHeight } in rows
       },
     }) satisfies ScrollableWidgetComponent,
   { placement: "belowEditor", scroll: { maxHeight: 6 } },
@@ -776,7 +778,7 @@ export default function (atomic: ExtensionAPI) {
 }
 ```
 
-`applyAttachedComposer()` replaces plain `─` rules and editor overflow rules (`↑ N more` / `↓ N more`). For the bottom border, it scans upward from the end of `lines` to find and recolor the last rule line even when non-rule lines (such as a hint or autocomplete menu) follow it. It inserts `placeholder` only when the editor has a single empty prompt row (the bottom rule is at line index `2` and line `1` is bare `❯`). Long labels truncate with `…`, and below `INPUT_LABEL_MIN_COLUMNS` (`40`) columns the rules render without the label. Pass `undefined` for `label` or `placeholder` to omit either.
+`applyAttachedComposer()` replaces plain `─` rules and editor overflow rules (`↑ N more` / `↓ N more`). For the bottom border, it scans upward from the end of `lines` to find and recolor the last rule line even when non-rule lines (such as a hint or autocomplete menu) follow it. It inserts `placeholder` only when the editor has a single empty prompt row (the bottom rule is at line index `2` and line `1` is bare `❯`). Long labels truncate with `…`, and when the terminal is narrower than `INPUT_LABEL_MIN_COLUMNS` (`40`) columns, the rules render without the label. Pass `undefined` for `label` or `placeholder` to omit either.
 
 For `buildInputLabel()` and `applyInputLabelToEditorTopRule()`, see [Input label helpers](/tui/reference#input-label-helpers).
 
@@ -797,7 +799,7 @@ Use the following table to resolve common TUI component issues:
 | --- | --- | --- |
 | Renderer throws an error during `render(width)` | One or more returned lines exceed `width` terminal columns. | Measure and clip every line with `truncateToWidth()` or `wrapTextWithAnsi()`. |
 | Component keeps stale colors after switching themes | Styled ANSI strings were baked into child components in the constructor. | Store `theme` and rebuild pre-baked child strings inside `invalidate()` (see [Invalidation and theme changes](/tui/reference#invalidation-and-theme-changes)). |
-| Re-opening an overlay fails or renders blank | Overlay components are disposed when closed. | Construct a fresh component inside `ctx.ui.custom()` each time you open the overlay. |
+| Re-opening an overlay fails or renders blank | Atomic disposes of overlay components when they close. | Construct a fresh component inside `ctx.ui.custom()` each time you open the overlay. |
 | `setEditorComponent`, `setFooter`, or `setHeader` logs a warning and doesn't mount | Those synchronous callbacks run only in single-process TUI hosts, not default isolated interactive mode. | Use `ctx.ui.custom()`, `setWidget()`, or `setStatus()` for extensions targeting isolated interactive mode. |
 | `ctx.ui.custom()` resolves to `undefined` immediately | The extension is running in headless RPC or print mode. | Guard custom TUI flows with `ctx.mode === "tui"` and fall back to `ctx.ui.select()`, `confirm()`, or `input()`. |
 

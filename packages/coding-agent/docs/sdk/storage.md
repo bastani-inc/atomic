@@ -4,9 +4,16 @@ sidebarTitle: "Configure storage"
 description: "Configure local SQLite, JSONL, in-memory, and PostgreSQL session storage for createAgentSession(), createAgentSessionRuntime(), and SessionManager."
 ---
 
-This guide is for TypeScript SDK developers choosing where sessions are stored, sharing database pools across sessions, or wiring `createAgentSessionRuntime()` and `SessionManager` with explicit stores. By the end of this page, you can configure any of Atomic's four session storage options, follow safe teardown order, and branch on typed storage errors.
+This guide is for TypeScript SDK developers choosing where Atomic stores sessions, sharing database pools across sessions, or wiring `createAgentSessionRuntime()` and `SessionManager` with explicit stores. By the end of this page, you can configure any of Atomic's four session storage options, follow safe teardown order, and branch on typed storage errors.
 
 For CLI commands, PostgreSQL role administration, migrations, and custom drivers, see [Storage](/storage). For [worktree snapshots](/worktree-snapshots) and cross-machine resume, see [Resume on any machine](/guides/resume-on-any-machine).
+
+## Before you begin
+
+Before you configure session storage in the SDK, confirm that you have:
+
+- Node.js 24.20 or newer with `@bastani/atomic` installed.
+- Optional: PostgreSQL 16 or newer and `@bastani/atomic-storage-postgres` installed if you want shared multi-machine session storage.
 
 ## Choose a session storage option
 
@@ -15,9 +22,9 @@ By default, Atomic persists sessions in local SQLite at `~/.atomic/workflows/jou
 | Session storage | Package | How to pass it | Best for |
 | --- | --- | --- | --- |
 | **Local SQLite** (default) | Built into `@bastani/atomic` | `{ kind: "sqlite", path, prefix? }` or caller-owned `openNodeSqliteDatabase()` | Single-machine apps, full worktree snapshots, history search, zero external services |
-| **JSONL directory** | Built into `@bastani/atomic` | `{ kind: "jsonl", dir }` or `JsonlSessionStore.open(dir, { exactDirectory: true })` | Human-readable append-only `.jsonl` files (no snapshot blobs) |
+| **JSON Lines (JSONL) directory** | Built into `@bastani/atomic` | `{ kind: "jsonl", dir }` or `JsonlSessionStore.open(dir, { exactDirectory: true })` | Human-readable append-only `.jsonl` files (no snapshot blobs) |
 | **In-memory** | Built into `@bastani/atomic` | `SessionManager.inMemory()`, `new MemorySessionStore()`, or `{ kind: "memory" }` | Tests, ephemeral runs, or RAM-backed release and rehydrate |
-| **PostgreSQL 16 or newer** | [`@bastani/atomic-storage-postgres`](/libraries/storage-postgres) | `openPostgresDatabase()` with `{ kind: "database", database }` or `{ kind: "adapter", ... }` | Concurrent multi-machine writers, managed HA, connection poolers, cloud IAM |
+| **PostgreSQL 16 or newer** | [`@bastani/atomic-storage-postgres`](/libraries/storage-postgres) | `openPostgresDatabase()` with `{ kind: "database", database }` or `{ kind: "adapter", ... }` | Concurrent multi-machine writers, managed high availability (HA), connection poolers, cloud Identity and Access Management (IAM) |
 
 ### Choose `@bastani/atomic` or `@bastani/atomic/storage`
 
@@ -47,8 +54,8 @@ import { openNodeSqliteDatabase } from "@bastani/atomic/storage";
   }
 }
 
-// Option 2: Caller-owned SqliteDatabase shared across sessions
-// Atomic closes its internal SqlSessionStore wrapper on dispose() and leaves `database` open.
+// Option 2: Caller-owned SqliteDatabase shared across sessions.
+// Atomic closes its internal wrapper on dispose() and leaves `database` open.
 {
   const database = await openNodeSqliteDatabase("./shared.sqlite", {
     busyTimeoutMs: 5000,
@@ -89,9 +96,11 @@ import { openNodeSqliteDatabase } from "@bastani/atomic/storage";
 }
 ```
 
+Confirm that running Option 1 creates `./sessions.sqlite` and exits cleanly after `session.dispose()` settles.
+
 ### JSONL directory
 
-Selection objects (`{ kind: "jsonl", dir }`) open `JsonlSessionStore.open(dir, { exactDirectory: true })`, writing flat `<timestamp>_<hash>.jsonl` files directly inside `dir` (matching `--session-dir`). Calling `JsonlSessionStore.open(dir)` directly defaults `exactDirectory` to `false`, which creates per-working-directory subdirectories (`--<encoded-cwd>--/*.jsonl`). Pass `{ exactDirectory: true }` when you want both paths to read the same layout:
+Selection objects (`{ kind: "jsonl", dir }`) open `JsonlSessionStore.open(dir, { exactDirectory: true })`, writing flat `TIMESTAMP_HASH.jsonl` files directly inside `dir` (matching `--session-dir`). Calling `JsonlSessionStore.open(dir)` directly defaults `exactDirectory` to `false`, which creates per-working-directory subdirectories (`--ENCODED_CWD--/*.jsonl`). Pass `{ exactDirectory: true }` when you want both paths to read the same layout:
 
 ```typescript
 import { createAgentSession, JsonlSessionStore } from "@bastani/atomic";
@@ -108,8 +117,8 @@ import { createAgentSession, JsonlSessionStore } from "@bastani/atomic";
   }
 }
 
-// Option 2: Caller-owned JsonlSessionStore
-// Omit `exactDirectory` (or pass `false`) for per-cwd subdirectories under `./shared-jsonl`.
+// Option 2: Caller-owned JsonlSessionStore.
+// Omit `exactDirectory` (or pass `false`) for per-cwd subdirectories.
 {
   const store = await JsonlSessionStore.open("./shared-jsonl", {
     exactDirectory: true,
@@ -133,7 +142,7 @@ Atomic offers three in-memory configurations with different release and rehydrat
 
 - **`SessionManager.inMemory()`:** Creates an ephemeral private session with no external store handle. It can't be released and rehydrated (`not-reopenable`), and combining it with `releaseWhenIdle` rejects immediately in `createAgentSession()`.
 - **Caller-owned `new MemorySessionStore()`:** Keeps session history in process RAM across `session.release()` and `runtime.rehydrate()` without writing to disk. You own the store and close it with `await store.close()`.
-- **Disk-spilling memory store through `resolveSessionStore(cwd, { agentDir, sessionStore: { kind: "memory" } })`:** Writes released session history to private owner-only files (`0700`/`0600`) under `<agentDir>/released-history/` to free RAM while idle, cleaning up files on close and process exit (throws `SessionSpillError` if a spill file is missing or corrupt).
+- **Disk-spilling memory store through `resolveSessionStore(cwd, { agentDir, sessionStore: { kind: "memory" } })`:** Writes released session history to private owner-only files (`0700`/`0600`) under `AGENT_DIR/released-history/` to free RAM while idle, cleaning up files on close and process exit (throws `SessionSpillError` if a spill file is missing or corrupt).
 
 Passing `{ kind: "memory" }` or `storage: { memory: true }` directly to `createAgentSession()` creates a session-owned memory store that closes and discards data on `dispose()`, so it can't be rehydrated after release.
 
@@ -175,7 +184,7 @@ import {
   }
 }
 
-// 3. Disk-spilling memory store (spills released history under <agentDir>/released-history/)
+// 3. Disk-spilling memory store (spills released history to disk)
 {
   const store = await resolveSessionStore(process.cwd(), {
     agentDir: getAgentDir(),
@@ -238,9 +247,12 @@ try {
   await database.close();
 }
 
-// Cloud IAM auth (install @azure/identity, @aws-sdk/rds-signer, or google-auth-library)
+// Cloud IAM auth (install your cloud provider's identity SDK)
+const iamUrl =
+  "postgresql://atomic-hosts@atomic.postgres.database.azure.com/atomic" +
+  "?sslmode=verify-full";
 const iamDatabase = await openPostgresDatabase({
-  url: "postgresql://atomic-hosts@atomic.postgres.database.azure.com/atomic?sslmode=verify-full",
+  url: iamUrl,
   auth: "azure-entra", // or "aws-iam" | "gcp-iam"
 });
 try {
@@ -257,11 +269,11 @@ try {
 }
 ```
 
-See [`@bastani/atomic-storage-postgres`](/libraries/storage-postgres) for `maxConnections`, `statementTimeoutMs`, `idleTimeoutMs`, `listenUrl`, `schema`, `proxy`, `socket`, `sdkSearchPaths`, TLS, and cloud IAM role setup.
+See [`@bastani/atomic-storage-postgres`](/libraries/storage-postgres) for `maxConnections`, `statementTimeoutMs`, `idleTimeoutMs`, `listenUrl`, `schema`, `proxy`, `socket`, `sdkSearchPaths`, Transport Layer Security (TLS), and cloud IAM role setup.
 
 #### Option B: Adapter selection `{ kind: "adapter", ... }`
 
-Use `{ kind: "adapter", module: POSTGRES_ADAPTER_PACKAGE, ... }` when you want Atomic to open and close the adapter per session, or when reusing the same selection shape as `settings.json`. Pass credentials through `secrets` using `{ env }`, `{ file }`, or SDK-only `inMemorySecret(value)` (whose value serializes as `[redacted]` and is never passed to child processes):
+Use `{ kind: "adapter", module: POSTGRES_ADAPTER_PACKAGE, ... }` when you want Atomic to open and close the adapter per session, or when reusing the same selection shape as `settings.json`. Pass credentials through `secrets` using `{ env }`, `{ file }`, or SDK-only `inMemorySecret(value)` (whose value serializes as `[redacted]` and that Atomic never passes to child processes):
 
 ```typescript
 import {
@@ -276,7 +288,7 @@ const { session } = await createAgentSession({
     module: POSTGRES_ADAPTER_PACKAGE,
     options: { url: "postgresql://atomic_runtime@db.example.com:5432/atomic" },
     secrets: {
-      // Choose one source: { env: "PGPASSWORD" }, { file: "postgres-password" }, or inMemorySecret(...)
+      // Choose { env: "PGPASSWORD" }, { file: "postgres-password" }, or inMemorySecret(...)
       password: { env: "PGPASSWORD" },
     },
     prefix: "app_",
@@ -288,7 +300,7 @@ try {
   await session.dispose();
 }
 
-// SDK-only secret held only in memory (never written to disk or passed to child processes)
+// SDK-only secret held only in memory (never written to disk or child env)
 const { session: ephemeralSecretSession } = await createAgentSession({
   sessionStore: {
     kind: "adapter",
@@ -330,9 +342,9 @@ const recent = await SessionManager.continueRecent(store, cwd);
 // List sessions for one working directory in `store`
 const projectSessions = await SessionManager.list(cwd, store);
 
-// List sessions across all working directories in `store`
-// Pass `store` (or omit the argument for the active resolved store).
-// Passing a string path like `process.cwd()` scans that path as a JSONL directory instead.
+// List sessions across all working directories in `store`.
+// Pass `store` (or omit the argument for the active resolved store);
+// passing a string path like `process.cwd()` scans it as a JSONL directory.
 const allSessions = await SessionManager.listAll(store);
 ```
 
@@ -462,9 +474,11 @@ try {
 }
 ```
 
+`StorageProvider` follows these handle-sharing rules:
+
 - Matching selections on `StorageProvider` share one opened database handle and close it when the last store closes.
-- Caller-owned `{ kind: "database", database }` handles are never closed by `StorageProvider`.
-- Opening `{ kind: "memory" }` through `StorageProvider` enables `<agentDir>/released-history/` spilling on `releaseSession()`.
+- `StorageProvider` never closes caller-owned `{ kind: "database", database }` handles.
+- Opening `{ kind: "memory" }` through `StorageProvider` enables `AGENT_DIR/released-history/` spilling on `releaseSession()`.
 
 ### Selection precedence
 
@@ -568,13 +582,13 @@ import { registerSqliteDatabaseConformance } from "@bastani/atomic/storage/testi
 
 registerSqliteDatabaseConformance(
   { describe, it },
-  "MyDatabaseAdapter",
+  "CustomSqlAdapter",
   async (body) => {
-    const database = await openMyAdapter();
+    const database = await openCustomAdapter();
     try {
       await body({
         database,
-        reopen: () => openMyAdapter(),
+        reopen: () => openCustomAdapter(),
         withRollbackFailure: async (cause, fn) => {
           // Inject a rollback failure using `cause` while running `fn`
           await fn();
@@ -594,7 +608,7 @@ Use the following table to resolve common SDK storage issues:
 | Error or symptom | Cause | Fix |
 | --- | --- | --- |
 | `StorageConfigError` with `credential-in-url` | The PostgreSQL `url` includes a password. | Remove the password from the URL and supply it through `password` or `secrets.password`. |
-| `StorageConfigError` with `conflicting-token` | Both `password` and a cloud IAM `auth` mode were passed to `openPostgresDatabase()`. | Omit `password` when setting `auth` to `"azure-entra"`, `"aws-iam"`, or `"gcp-iam"`. |
+| `StorageConfigError` with `conflicting-token` | You passed both `password` and a cloud IAM `auth` mode to `openPostgresDatabase()`. | Omit `password` when setting `auth` to `"azure-entra"`, `"aws-iam"`, or `"gcp-iam"`. |
 | `StoragePrefixError` on PostgreSQL | `prefix` contains uppercase characters or exceeds 24 characters. | Use a lowercase ASCII prefix of 24 characters or fewer. |
 | Adapter module not found with `{ kind: "adapter" }` | `{ kind: "adapter" }` doesn't search your app's local `node_modules`. | Use `openPostgresDatabase()` with `{ kind: "database", database }`, install the adapter with `atomic install`, or pass a resolved file path. |
 | `SessionManager.listAll(process.cwd())` misses SQLite sessions | Passing a string path scans that path as a JSONL directory. | Pass the open `SessionStore` (`SessionManager.listAll(store)`) or omit the argument. |

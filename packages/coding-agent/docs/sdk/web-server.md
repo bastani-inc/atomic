@@ -135,7 +135,7 @@ export async function closeConversation(id: string): Promise<void> {
   if (!pending) return;
   const conversation = await pending.catch(() => undefined);
   if (!conversation) return;
-  // Abort active work with pauseQueuedMessages so dispose() doesn't wait for a running turn.
+  // Abort active work with pauseQueuedMessages so dispose() returns quickly.
   await conversation.session.abort({ pauseQueuedMessages: true });
   await conversation.session.dispose();
 }
@@ -227,7 +227,7 @@ export async function POST(request: Request): Promise<Response> {
         .then(() => send({ type: "done" }))
         .catch((error: unknown) => {
           console.error("Prompt failed:", error);
-          // Sanitize errors in production instead of exposing internal paths or stack details.
+          // Sanitize errors in production to avoid exposing internal paths.
           send({ type: "error", message: "The request could not be completed." });
         })
         .finally(() => {
@@ -319,7 +319,9 @@ curl -N -X POST http://localhost:3000/api/chat \
   -d '{"conversationId":"smoke-1","message":"List the files in this workspace."}'
 ```
 
-Replace `AUTH_TOKEN` with a valid credential accepted by your `authenticate()` helper.
+Replace the following:
+
+- `AUTH_TOKEN`: A valid credential accepted by your `authenticate()` helper.
 
 Confirm that the output streams one JSON object per line, ending with `{"type":"done"}`:
 
@@ -338,9 +340,9 @@ Apply these safeguards before exposing the endpoint:
 
 - **Require authentication:** Authenticate every route that creates sessions or sends prompts, and scope conversation IDs to the authenticated user (`${user.id}:${conversationId}`).
 - **Allow only needed tools:** `tools` is an allowlist; the example enables only read-only `read`, `find`, and `search`. Omit `bash`, `edit`, and `write` unless the agent must change files or run commands. Use `excludedTools` to strip specific tools or `noTools: "all"` to expose none, and omit `ask_user_question` in headless servers. See [Tools](/sdk/reference#tools).
-- **Disable unused builtins:** Turn off `subagents`, `mcp`, `web-access`, and `intercom` through `builtins` when not required.
+- **Disable unused builtins:** Turn off `subagents`, Model Context Protocol (`mcp`), `web-access`, and `intercom` through `builtins` when not required.
 - **Choose `cwd` deliberately:** `cwd` sets the starting directory for relative paths and project discovery, but tools can still access absolute paths outside `cwd`. Point `cwd` at a controlled directory, never user input.
-- **Isolate the process:** Run the server in a container, VM, or restricted OS account whenever callers must not reach other server files or when write or shell tools are enabled. See [Containerization](/containerization).
+- **Isolate the process:** Run the server in a container, VM, or restricted OS account whenever callers must not reach other server files or when you enable write or shell tools. See [Containerization](/containerization).
 - **Keep credentials server-side:** Provider keys live in the server's `ModelRuntime`. Never forward them to browsers or accept raw keys from untrusted clients.
 
 ## Troubleshooting

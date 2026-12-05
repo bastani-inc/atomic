@@ -4,9 +4,9 @@ sidebarTitle: "RPC client examples"
 description: "Connect to Atomic RPC mode using the typed RpcClient in TypeScript or a standalone Node.js script."
 ---
 
-This guide is for JavaScript and TypeScript developers driving an `atomic --mode rpc` subprocess. By the end of this page, you can launch Atomic through `@bastani/atomic`'s typed `RpcClient`, wait reliably for turns to settle, answer extension UI requests, catch rehydrated typed errors, or write a dependency-free Node.js client with strict JSONL framing.
+This guide is for JavaScript and TypeScript developers driving an `atomic --mode rpc` subprocess. By the end of this page, you can launch Atomic through `@bastani/atomic`'s typed `RpcClient`, wait reliably for turns to settle, answer extension UI requests, catch rehydrated typed errors, or write a dependency-free Node.js client with strict JSON Lines (JSONL) framing.
 
-For startup flags, concurrency lanes, framing rules, and a Python client, see [Drive Atomic over RPC](/rpc). If you prefer to run sessions in-process without a child process, see [Use the TypeScript SDK](/sdk).
+For startup flags, concurrency lanes, Remote Procedure Call (RPC) frame rules, and a Python client, see [Drive Atomic over RPC](/rpc). If you prefer to run sessions in-process without a child process, see [Use the TypeScript SDK](/sdk).
 
 ## Before you begin
 
@@ -36,8 +36,8 @@ The following table lists the options accepted by `new RpcClient(options?)`:
 | `cliPath` | `"dist/cli.js"` | Path to the Atomic CLI entry script (pass `""` when `runtimeExecutable` is `"atomic"`). |
 | `cwd` | `process.cwd()` | Working directory for the child process. |
 | `env` | `undefined` | Extra environment variables merged into the child process environment. |
-| `provider` | `undefined` | Passed as `--provider <provider>` (requires `model`). |
-| `model` | `undefined` | Passed as `--model <model>`. |
+| `provider` | `undefined` | Passed as `--provider PROVIDER` (requires `model`). |
+| `model` | `undefined` | Passed as `--model MODEL`. |
 | `args` | `[]` | Additional CLI flags forwarded to Atomic (for example `["--no-session"]`). |
 | `runtimeExecutable` | `"bun"` | Executable used to spawn the child process. |
 | `runtimeArgs` | `[]` | Arguments passed to `runtimeExecutable` before `cliPath`. |
@@ -107,6 +107,8 @@ try {
 }
 ```
 
+Confirm that the script streams the assistant's reply to stdout and exits cleanly after `client.stop()` resolves.
+
 ### Send commands without a typed wrapper
 
 `RpcClient` provides typed wrappers for common commands—including `importFromJsonl()`, `reload()`, `setCompactionModel()`, `setDecisionModel()`, `listUsageAccounts()`, `getUsage()`, `getTools()`, `setDebug()`, `startPendingRecovery()`, and `startPendingRecoveryRestore()`—plus these lower-level helpers:
@@ -172,12 +174,15 @@ const client = new RpcClient({
   runtimeExecutable: process.execPath,
   cliPath: fileURLToPath(import.meta.resolve("@bastani/atomic/rpc-entry")),
   args: ["--session-store", "./rpc-sessions.sqlite", "--session-prefix", "job_"],
-  // Or select shared session storage through env (or args: ["--storage-file", "/etc/atomic/storage.json"]):
-  // env: { ...process.env, ATOMIC_STORAGE: JSON.stringify({ path: "./rpc-sessions.sqlite" }) },
+  // Or select shared session storage through env or --storage-file:
+  // env: {
+  //   ...process.env,
+  //   ATOMIC_STORAGE: JSON.stringify({ path: "./rpc-sessions.sqlite" }),
+  // },
 });
 ```
 
-Invalid session storage flags or environment values fail subprocess startup with `StorageConfigError` before RPC commands are accepted.
+Invalid session storage flags or environment values fail subprocess startup with `StorageConfigError` before the process accepts RPC commands.
 
 ### Catch rehydrated typed errors
 
@@ -204,14 +209,16 @@ import {
   SessionAlreadyOpenError,
 } from "@bastani/atomic";
 
+const sessionId = "SESSION_ID";
+
 try {
-  await client.switchSession(savedSessionId);
+  await client.switchSession(sessionId);
   await client.compact();
 } catch (error) {
   if (isCompactionError(error) && error.code === "nothing-to-compact") {
     console.log("Nothing new to compact.");
   } else if (isMissingSessionCwdError(error)) {
-    await client.switchSession(savedSessionId, error.issue.fallbackCwd);
+    await client.switchSession(sessionId, error.issue.fallbackCwd);
   } else if (error instanceof SessionAlreadyOpenError) {
     console.error(`Session is open in pid ${error.pid} on ${error.host}.`);
   } else if (
@@ -226,9 +233,13 @@ try {
 }
 ```
 
+Replace the following:
+
+- `SESSION_ID`: The ID of a stored session returned by `client.listSessions()` or `atomic --resume`.
+
 ## Write a standalone Node.js client
 
-If you don't want to import `@bastani/atomic`, use the following ESM script to spawn an installed `atomic --mode rpc` binary. It parses stdout with strict LF-only JSONL framing (avoiding Node.js's `readline`, which splits on `U+2028` and `U+2029`), checks `disposition` on the `prompt` response, aborts on `SIGINT`, and closes stdin cleanly after `agent_settled` arrives:
+If you don't want to import `@bastani/atomic`, use the following ECMAScript Modules (ESM) script to spawn an installed `atomic --mode rpc` binary. It parses stdout with strict line feed (LF) JSONL framing (avoiding Node.js's `readline`, which splits on `U+2028` and `U+2029`), checks `disposition` on the `prompt` response, aborts on `SIGINT`, and closes stdin cleanly after `agent_settled` arrives:
 
 ```javascript
 import { spawn } from "node:child_process";
@@ -296,6 +307,8 @@ process.on("SIGINT", () => {
   agent.stdin.write(JSON.stringify({ type: "abort" }) + "\n");
 });
 ```
+
+Confirm that the script prints the assistant's reply and exits cleanly after `agent_settled` closes stdin.
 
 ## Troubleshooting
 
