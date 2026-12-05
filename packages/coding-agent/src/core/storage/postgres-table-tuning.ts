@@ -31,13 +31,10 @@ const BUSY = (threshold: number) => ({
 const TUNINGS: readonly TableTuning[] = [
 	{ table: "session_sessions", autovacuum: BUSY(500) },
 	{ table: "intercom_leases", autovacuum: BUSY(500) },
-	{ table: "snapshot_session_links", autovacuum: BUSY(1000) },
 	{ table: "session_entries", lz4: ["entry_json"] },
 	{ table: "session_entry_chunks", lz4: ["data"] },
 	{ table: "session_blob_chunks", lz4: ["data"] },
 	{ table: "session_chat_v1", lz4: ["data"] },
-	{ table: "snapshot_blobs", lz4: ["data"] },
-	{ table: "snapshot_blob_chunks", lz4: ["data"] },
 	{ table: "intercom_outbox", lz4: ["frame_json"] },
 ];
 

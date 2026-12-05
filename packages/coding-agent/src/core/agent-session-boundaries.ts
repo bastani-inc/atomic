@@ -122,6 +122,16 @@ export function _installAgentRequestProjection(this: AgentSession): void {
 	};
 }
 
+const FILE_WRITING_TOOLS: ReadonlySet<string> = new Set(["bash", "edit", "write", "powershell"]);
+
+function callsFileWritingTool(message: AssistantMessage, declaresWrites: (name: string) => boolean): boolean {
+	for (const block of message.content) {
+		if (block.type !== "toolCall") continue;
+		if (FILE_WRITING_TOOLS.has(block.name) || declaresWrites(block.name)) return true;
+	}
+	return false;
+}
+
 /** Dispatch the actionable `turn_end` boundary from `finishTurn`, before agent-core's own `turn_end`. */
 export function _installAgentBoundaryHooks(this: AgentSession): void {
 	const previousFinishTurn = this.agent.finishTurn;
@@ -129,7 +139,9 @@ export function _installAgentBoundaryHooks(this: AgentSession): void {
 		this._boundaryDispatchedMessages.add(turn.message);
 		const toolResults = turn.toolResults.filter((result) => !isDetachedToolCall(this, result.toolCallId));
 		const extensionContinue = await this._dispatchTurnEndBoundary(turn.message, toolResults, true);
-		if (this._worktreeSnapshots.callsFileWritingTool(turn.message)) {
+		if (
+			callsFileWritingTool(turn.message, (name) => this._toolDefinitions.get(name)?.definition.writesFiles === true)
+		) {
 			await this._agentEventQueue.catch(() => {});
 			if (this._persistenceFailure === undefined) await this._saveTurnEndSnapshot(turn.message);
 		}

@@ -1,7 +1,19 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { asyncScope } from "../async-scope.ts";
-import { mapRestoredPath, mapRestoredPathAsync } from "../session-worktree-snapshots.ts";
-import type { PathContinuation, WorktreeRootMapping } from "../worktree-snapshot/types.ts";
+import { type CanonicalSteps, runCanonicalSteps, runCanonicalStepsAsync } from "./paths.ts";
+
+export interface WorktreeRootMapping {
+	readonly from: string;
+	readonly to: string;
+	readonly snapshotId: string;
+	readonly tree: string;
+	readonly restoredAt: string;
+}
+
+export interface PathContinuation {
+	readonly from: string;
+	readonly to: string;
+}
 
 /** The restores that apply to the paths resolved by the current work: its own, after those of any work it runs in. */
 const scopedMappings = asyncScope<readonly WorktreeRootMapping[]>();
@@ -13,6 +25,40 @@ const scopedContinuations = asyncScope<readonly PathContinuation[]>();
 export function isInside(parent: string, child: string): boolean {
 	const path = relative(parent, child);
 	return !path.startsWith(`..${sep}`) && path !== ".." && !isAbsolute(path);
+}
+
+/** `path` rewritten through each restore in order: a path under `from` moves to the same place under `to`. */
+export function mapRestoredPath(path: string, mappings: readonly Pick<WorktreeRootMapping, "from" | "to">[]): string {
+	return runCanonicalSteps(restoredPath(path, mappings));
+}
+
+export function mapRestoredPathAsync(
+	path: string,
+	mappings: readonly Pick<WorktreeRootMapping, "from" | "to">[],
+): Promise<string> {
+	return runCanonicalStepsAsync(restoredPath(path, mappings));
+}
+
+function* restoredPath(
+	path: string,
+	mappings: readonly Pick<WorktreeRootMapping, "from" | "to">[],
+): CanonicalSteps<string> {
+	let mapped = resolve(path);
+	let next = 0;
+	while (next < mappings.length) {
+		const current = yield mapped;
+		let best: { index: number; source: string } | undefined;
+		for (let index = next; index < mappings.length; index++) {
+			const source = yield mappings[index]!.from;
+			if (isInside(source, current) && (best === undefined || source.length > best.source.length)) {
+				best = { index, source };
+			}
+		}
+		if (best === undefined) break;
+		mapped = resolve(mappings[best.index]!.to, relative(best.source, current));
+		next = best.index + 1;
+	}
+	return mapped;
 }
 
 /** The restores that apply to work started here: those of the sessions and runs it runs in, outermost first. */

@@ -32,10 +32,6 @@ export function hostNoticeForEvent(
 					}
 				: undefined;
 		}
-		case "worktree_snapshot_unavailable":
-			return ["not-installed", "not-a-repository", "unborn-head"].includes(event.reason.code ?? "")
-				? undefined
-				: { level: "warning", text: `Warning: ${event.reason.message}` };
 		default:
 			return undefined;
 	}

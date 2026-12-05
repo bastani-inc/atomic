@@ -122,12 +122,7 @@ export function _refreshToolRegistry(
 		const scoped: AgentTool = {
 			...tool,
 			execute: (...args) =>
-				withWorktreeRootMappings(
-					this.sessionManager.getWorktreeRootMappings(),
-					() => tool.execute(...args),
-					this._outerWorktreeRootMappings,
-					this.sessionManager.getWorktreePathContinuations(),
-				),
+				withWorktreeRootMappings([], () => tool.execute(...args), this._outerWorktreeRootMappings),
 		};
 		const guarded = rejectMalformedToolArguments(scoped, () => this.agent.state.messages);
 		// Inside the scheduler: a call its interrupted turn stopped waiting for no longer holds back later calls (#5486).
@@ -248,12 +243,7 @@ export function syncSessionHistoryTool(session: AgentSession, toolNames: readonl
 				const scoped: AgentTool = {
 					...tool,
 					execute: (...args) =>
-						withWorktreeRootMappings(
-							session.sessionManager.getWorktreeRootMappings(),
-							() => tool.execute(...args),
-							session._outerWorktreeRootMappings,
-							session.sessionManager.getWorktreePathContinuations(),
-						),
+						withWorktreeRootMappings([], () => tool.execute(...args), session._outerWorktreeRootMappings),
 				};
 				const guarded = rejectMalformedToolArguments(scoped, () => session.agent.state.messages);
 				session._toolRegistry.set(tool.name, scheduleToolExecution(guarded, session._toolExecutionScheduler));

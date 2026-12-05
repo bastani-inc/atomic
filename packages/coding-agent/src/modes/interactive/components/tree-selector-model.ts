@@ -225,8 +225,7 @@ export function applyTreeFilter(state: TreeListState): void {
 			type === "custom" ||
 			type === "model_change" ||
 			type === "thinking_level_change" ||
-			type === "session_info" ||
-			type === "worktree_snapshot";
+			type === "session_info";
 
 		switch (state.filterMode) {
 			case "user-only":

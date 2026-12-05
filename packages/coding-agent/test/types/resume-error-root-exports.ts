@@ -14,7 +14,6 @@ import type {
 	BlueprintInvalidErrorCode,
 	BlueprintInvalidReason,
 	BlueprintLayer,
-	BlueprintNotice,
 	BlueprintPlatform,
 	BlueprintScope,
 	BlueprintSection,
@@ -60,12 +59,9 @@ import type {
 	ResumePreconditionProblem,
 	ResumePreconditionProblemCode,
 	ResumeSubject,
-	RunResumeSetupOptions,
-	RunWorktreeTarget,
 	rehydrateBlueprintError,
 	rehydrateResumeError,
 	renderBlueprintContext,
-	restoreRunWorktree,
 	SerializedBlueprintError,
 	SerializedResumeError,
 	SetUpBlueprintsOptions,
@@ -241,31 +237,6 @@ export type SerializedResumeErrorRootExport = Assert<
 			readonly retryable: boolean;
 			readonly fields: ResumeErrorFields;
 		}
-	>
->;
-
-export type RunResumeSetupOptionsRootExport = Assert<
-	Equal<
-		RunResumeSetupOptions,
-		{
-			readonly signal?: AbortSignal;
-			readonly io?: RunResumeSetupOptions["io"];
-			readonly agentDir?: string;
-			readonly onNotices?: (notices: readonly BlueprintNotice[]) => void;
-		}
-	>
->;
-export type RunWorktreeTargetRootExport = Assert<
-	Equal<RunWorktreeTarget, { readonly root: string; readonly remotes: readonly string[] }>
->;
-export type RestoreRunWorktreeRootExport = Assert<
-	Equal<
-		typeof restoreRunWorktree,
-		(
-			remotes: readonly string[] | undefined,
-			restore: () => Promise<string>,
-			options?: RunResumeSetupOptions,
-		) => Promise<string>
 	>
 >;
 
@@ -507,7 +478,6 @@ export type BlueprintBuildConfigRootExport = Assert<
 			readonly agentDir: string;
 			readonly storeDir: string;
 			readonly trusted: (worktree: string) => boolean | Promise<boolean>;
-			readonly setupCommand?: string;
 			readonly platform?: BlueprintPlatform;
 			readonly homeDir?: string;
 			readonly now?: () => number;

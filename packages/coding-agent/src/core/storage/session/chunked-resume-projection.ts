@@ -329,13 +329,6 @@ function* project(
 				...(customType === "intercom_message" ? { message: protocolMessage, historyOnly: true } : {}),
 			};
 			break;
-		case "worktree_snapshot":
-			fields.root = true;
-			fields.snapshotId = true;
-			fields.captureMs = "number";
-			fields.degradedFrom = "truth";
-			fields.snapshot = fields.restore = fields.unrestored = "objectPresent";
-			break;
 		case "thinking_level_change":
 			fields.thinkingLevel = true;
 			break;
@@ -674,7 +667,6 @@ export async function chunkedPrefixFields(
 	const role = type === "message" ? await read(chunks(), discriminator("role", "message")) : "";
 	const value = object(await read(chunks(), project(type, customType, role, false, true)));
 	if (custom) value.customType = customType;
-	if (type === "worktree_snapshot" && !value.snapshot) delete value.snapshot;
 	const count = object(value.message).content;
 	return { entry: value as unknown as SessionEntry, toolCalls: typeof count === "number" ? count : 0 };
 }
@@ -911,10 +903,6 @@ export async function chunkedResumeProjection(
 	const result: Record<string, SqliteValue> = { ...stub };
 	for (const [key, value] of Object.entries(entry)) {
 		const column = `resume_${key.toLowerCase()}`;
-		if (type === "worktree_snapshot" && ["snapshot", "restore", "unrestored"].includes(key)) {
-			result[column] = value ? (key === "snapshot" ? "{}" : 1) : null;
-			continue;
-		}
 		if (key !== "data" && key !== "details" && key !== "message") {
 			const v = extracted(value, postgres);
 			result[column] = v !== null && typeof v === "object" ? JSON.stringify(v) : (v as SqliteValue);

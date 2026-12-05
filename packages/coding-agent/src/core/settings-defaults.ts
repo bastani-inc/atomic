@@ -24,14 +24,6 @@ export const SETTINGS_DEFAULTS = {
 		includeIgnored: false,
 		maxFileBytes: 50 * 1024 * 1024,
 		maxSnapshotBytes: 500 * 1024 * 1024,
-		fullEvery: 10,
-		autoCollect: false,
-		collectIntervalSeconds: 3600,
-		graceSeconds: 3600,
-		pool: {
-			/** Idle pooled worktrees kept per repository (#4748). */
-			maxIdlePerRepository: 2,
-		},
 	},
 	retry: {
 		enabled: true,

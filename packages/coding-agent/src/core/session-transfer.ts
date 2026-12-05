@@ -14,7 +14,6 @@ import {
 	storeSessionBlobs,
 	takeInlineToolOutput,
 } from "./session-tool-output.ts";
-import { adoptInlineSnapshotBlobs, inlineSnapshotBlobs, sessionSnapshotBlobs } from "./session-worktree-snapshots.ts";
 import type { StorageFailureCause } from "./storage/errors.js";
 import { chatEpoch } from "./storage/session/chat-records.js";
 import { SessionConflictError, SessionExistsError } from "./storage/session/errors.js";
@@ -36,7 +35,6 @@ import {
 	transferFile,
 	writeLinesAtomically,
 } from "./storage/transfer-files.js";
-import type { WorktreeSnapshot } from "./worktree-snapshot/types.ts";
 
 export interface SessionExportOptions {
 	/** At most this many sessions, most recently modified first. */
@@ -79,16 +77,7 @@ function newestFirst(left: SessionSummary, right: SessionSummary): number {
  */
 async function* sessionExportLines(store: SessionStore, snapshot: SessionSnapshot): AsyncGenerator<string, void> {
 	yield JSON.stringify({ type: "session", ...snapshot.header });
-	const records = new Map<string, WorktreeSnapshot>();
-	for (const entry of snapshot.entries)
-		if (entry.type === "worktree_snapshot" && entry.snapshot !== undefined && !records.has(entry.snapshotId))
-			records.set(entry.snapshotId, entry.snapshot);
-	const entries = await inlineSnapshotBlobs(
-		snapshot.entries,
-		records,
-		sessionSnapshotBlobs(store.snapshotBlobs, snapshot.entries),
-	);
-	for await (const entry of inlineToolOutput(entries, store, snapshot.header.id)) yield JSON.stringify(entry);
+	for await (const entry of inlineToolOutput(snapshot.entries, store, snapshot.header.id)) yield JSON.stringify(entry);
 }
 
 /**
@@ -177,8 +166,6 @@ async function parseSessionFile(source: JsonlSessionStore, { file, lines }: Tran
 	}
 	try {
 		const { entries, blobs } = takeInlineToolOutput(prepared.entries, loaded.header.id);
-		// Checks the snapshot content carried inline against its hashes, writing nothing.
-		await adoptInlineSnapshotBlobs(entries, undefined);
 		return { file, header: loaded.header, entries, original: loaded.entries, blobs, repaired: prepared.repaired };
 	} catch (error) {
 		return fail(undefined, `carries content that does not match its hash: ${(error as Error).message}`);
@@ -371,7 +358,7 @@ export async function applySessionImport(plan: SessionImportPlan): Promise<Sessi
 	for (const [index, planned] of pending.entries()) {
 		const { header, file, blobs } = planned.session;
 		try {
-			const entries = await adoptInlineSnapshotBlobs(planned.session.entries, store.snapshotBlobs);
+			const entries = planned.session.entries;
 			if (planned.action === "add") {
 				await store.create(header, entries);
 				await storeSessionBlobs(store, header.id, blobs);

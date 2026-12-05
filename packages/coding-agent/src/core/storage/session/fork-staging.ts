@@ -719,7 +719,6 @@ async function stageAndPublish(
 			);
 			return row === undefined ? undefined : Number(row.seq);
 		};
-		const storedChunks = target.sourceEntryChunks(source.store);
 		const reader = chunkRowReader(source.store, target.sourceStoredEntryChunks(source.store), target.entryChunkBytes);
 		const sourceBlobs = source.store.getBlob !== undefined;
 		const hashes = new Set<string>(sourceBlobs ? source.hashes : []);
@@ -733,7 +732,7 @@ async function stageAndPublish(
 		for await (const original of stream.read(reader, async (id) => (await lookup(id)) !== undefined)) {
 			// The stream is suspended here: no source read runs until the next row is asked for.
 			const at = seq + 1;
-			let entry = repairer.repair(original.entry, at, original.parentRecordedLater);
+			const entry = repairer.repair(original.entry, at, original.parentRecordedLater);
 			const row = pairedForkEntry(original, entry);
 			let staged: StagedRow | undefined;
 			if (row.reference === undefined) {
@@ -747,13 +746,8 @@ async function stageAndPublish(
 				}
 				staged = { kind: ENTRY, seq: at, idx: 0, name: entry.id, size: stored.chunks.length, body: stored.json };
 			} else {
-				// Only a snapshot entry the source stores whole is materialized, one at a time: the v4 snapshot
-				// reference index reads its inline JSON. A row the source keeps in chunks, a snapshot too, stays streamed.
-				const whole =
-					entry.type === "worktree_snapshot" &&
-					(storedChunks === undefined || (await storedChunks(row.reference)) === 0);
 				const encoded = await encodedForkRow(reader, row);
-				if (whole || encoded.size <= target.entryChunkBytes) {
+				if (encoded.size <= target.entryChunkBytes) {
 					const bytes = new Uint8Array(encoded.size);
 					let used = 0;
 					for await (const part of encoded.chunks()) {
@@ -764,10 +758,6 @@ async function stageAndPublish(
 					}
 					if (used !== bytes.length) throw new StorageError(`Incomplete historical entry ${at} in a staged fork`);
 					const json = new TextDecoder().decode(bytes);
-					if (whole) {
-						entry = JSON.parse(json) as SessionEntry;
-						validateSessionEntries([entry]);
-					}
 					staged = { kind: ENTRY, seq: at, idx: 0, name: entry.id, size: 0, body: json };
 				} else {
 					// Re-cut into the destination's chunk size; a full chunk joins the batch once the source read returned.

@@ -43,6 +43,12 @@ What reads them:
 `allowed.json` lists, by release, the package subpaths this build may import although that release's exports map
 lacks them, each with why no process of that release meets them. The test fails once nothing imports one any more.
 
+`retired.json` lists modules (`modules`) and exports on kept entries (`exports`) intentionally removed across a
+breaking release. For retired modules, `split-dist.mjs` emits build-time restart-only gates solely for pre-0.10.5
+unguarded releases (`< GUARDED_SINCE`) so running processes receive a restart message instead of crashing and never
+execute legacy code; guarded releases (`>= 0.10.5`) self-guard at call sites and receive no files. `checkRelease`
+still fails for any removed module or export omitted from `retired.json`.
+
 Record a release once it is published:
 
 ```sh

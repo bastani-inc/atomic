@@ -248,5 +248,23 @@ export function aliasSource({ code, exports }) {
 	].join("\n");
 }
 
+export function retiredGateSource({ path, exports, probes, version }) {
+	const depth = path.split("/").length - 1;
+	const root = depth === 0 ? "./" : "../".repeat(depth);
+	const named = exports.filter((name) => name !== "default" && IDENTIFIER.test(name));
+	const restart = ` was updated to ${version} while this session was running; restart it to keep using ${gatedFeature(moduleOfPath(path))}.`;
+	return [
+		`${GATE_FILE_MARK}: this module was removed in ${version}; when a process of an earlier release`,
+		"// that an in-place update left running imports it on demand, it is told to restart.",
+		`const root = new URL(${codeStringLiteral(root)}, import.meta.url);`,
+		...runningReleaseSource("", probes, version),
+		`const application = typeof running?.name === "string" ? running.name : "atomic";`,
+		`throw new Error(application + ${codeStringLiteral(restart)});`,
+		...named.map((name) => `export let ${name};`),
+		...(exports.includes("default") ? ["export default undefined;"] : []),
+		"",
+	].join("\n");
+}
+
 /** The stub at a recorded release's module path that this build does not write: it exports nothing. */
 export const RELEASE_MODULE_STUB = `${GATE_FILE_MARK}: a process of the release that had a module here holds that\n// module; any other gets this empty one.\nexport {};\n`;

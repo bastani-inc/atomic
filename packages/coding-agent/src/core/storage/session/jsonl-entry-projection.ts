@@ -1,5 +1,4 @@
-import type { SessionEntry, WorktreeRestoreHostWarning } from "../../session-manager-types.ts";
-import { validRestoreHostWarning } from "./entry-structure.js";
+import type { SessionEntry } from "../../session-manager-types.ts";
 
 /**
  * One byte-level pass over an oversized saved entry. It checks the JSON text as `JSON.parse` would and keeps only the
@@ -121,40 +120,6 @@ const ENTRY = object({
 	label: leaf,
 	name: leaf,
 	summarizedThroughId: exact,
-	root: exact,
-	snapshotId: exact,
-	captureMs: leaf,
-	degradedFrom: leaf,
-	snapshot: object({ id: exact, tree: leaf, chain: leaf }),
-	restore: object({
-		from: leaf,
-		to: exact,
-		snapshotId: exact,
-		degraded: object({
-			stage: exact,
-			head: leaf,
-			tree: leaf,
-			missingLinks: every(exact, (value) => Number.isInteger(value)),
-			missingPaths: strings,
-			missingCommits: strings,
-			cause: leaf,
-			hint: leaf,
-		}),
-	}),
-	unrestored: object({
-		snapshotId: exact,
-		continuedIn: leaf,
-		place: exact,
-		from: leaf,
-		cause: leaf,
-		detail: leaf,
-		hint: leaf,
-		at: leaf,
-	}),
-	restoreWarnings: every(object({ code: exact, path: leaf, kind: exact, paths: strings }), (value) =>
-		validRestoreHostWarning(value as WorktreeRestoreHostWarning | null),
-	),
-	blobs: every(leaf, (value) => typeof value === "string"),
 });
 const TOOL_BLOCK = object({ type: exact });
 

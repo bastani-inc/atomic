@@ -103,7 +103,6 @@ import { createSessionId } from "./session-manager-validation.ts";
 import { prepareSessionOpenMarkers } from "./session-open-markers.js";
 import { registerStartupRollback, rollbackStartup } from "./session-startup-rollback.ts";
 import { resolveSessionStore } from "./session-storage.js";
-import { releaseSessionWorktrees } from "./session-worktree-snapshots.ts";
 import { SettingsManager } from "./settings-manager.ts";
 import { applyToolModifiers, getToolListError, isToolModifier } from "./settings-merge.js";
 import { ownedSettingsManagers } from "./settings-write-ownership.ts";
@@ -303,8 +302,6 @@ function createScopedSession(
 						phase,
 					);
 				} catch (error) {
-					// The resumed session never opened: nothing else releases the pooled worktrees it holds (#4748).
-					if (acquisition.resumed) await releaseSessionWorktrees(acquisition.resumed);
 					const failures = await rollbackFactoryAcquisitions();
 					if (acquisition.store) {
 						try {

@@ -450,7 +450,6 @@ ${chalk.bold("Commands:")}
   ${APP_NAME} team <command>            Show the storage layout in effect (individual, team, ci or custom)
   ${APP_NAME} intercom <command>        Show or restart this machine's Intercom broker
   ${APP_NAME} blueprint cache-key       Print cache keys and paths for a runner's cache action (actions/cache)
-  ${APP_NAME} blueprint prebuild        Prebuild a repository into an idle worktree for later resume
   ${APP_NAME} blockdiff <command>       Create, apply, inspect, or probe block-level file diffs (.bdiff)
   ${APP_NAME} <command> --help          Show help for install/remove/uninstall/update/list/config/auth/mcp/storage/team/intercom/blueprint/blockdiff/usage
 

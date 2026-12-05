@@ -18,10 +18,6 @@ import {
 	SqlSessionStore,
 } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import type { SessionSummary } from "../../packages/coding-agent/src/core/storage/session/types.js";
-import {
-	SNAPSHOT_BLOB_CHUNK_BYTES,
-	SqlSnapshotBlobStore,
-} from "../../packages/coding-agent/src/core/worktree-snapshot/blob-store.js";
 
 import { holdOlderBuildMarker } from "../helpers/older-build-marker.js";
 import { rowLimitedDatabase } from "../helpers/row-limited-database.js";
@@ -111,20 +107,11 @@ describe("a session store under a database server's size limits (#4954)", () => 
 		});
 	});
 
-	test("snapshot entries stay whole, other long entries are split, and a lost chunk is an error (#4954)", async () => {
+	test("long entries are split into chunks, and a lost chunk is an error (#4954)", async () => {
 		await withNodeSqliteDatabase(async ({ database }) => {
 			const store = await SqlSessionStore.open(
 				rowLimitedDatabase(database, { ...LIMITS, maxValueBytes: 2 * MiB }).wrapped,
 			);
-			const snapshot = {
-				type: "worktree_snapshot",
-				id: "snapshot",
-				parentId: null,
-				timestamp: createdAt,
-				root: "/repo",
-				snapshotId: "id",
-				snapshot: { chain: [], bundle: null, omitted: ["x".repeat(1.5 * MiB)] },
-			} as unknown as SessionEntry;
 			const custom = {
 				type: "custom",
 				id: "custom",
@@ -133,21 +120,21 @@ describe("a session store under a database server's size limits (#4954)", () => 
 				customType: "payload",
 				data: "y".repeat(1.5 * MiB),
 			} as unknown as SessionEntry;
-			await store.create(header(), [snapshot, custom]);
+			await store.create(header(), [custom]);
 			const chunks = await database.all<SqliteRow & { chunks: number; entry_json: string }>(
 				"SELECT chunks, entry_json FROM session_entries ORDER BY seq",
 			);
 			assert.deepEqual(
 				chunks.map((row) => Number(row.chunks)),
-				[0, 2],
+				[2],
 			);
-			assert.deepEqual(JSON.parse(chunks[1]!.entry_json), { type: "custom", id: "custom", parentId: null });
-			assert.ok(JSON.stringify((await store.load("session")).entries) === JSON.stringify([snapshot, custom]));
+			assert.deepEqual(JSON.parse(chunks[0]!.entry_json), { type: "custom", id: "custom", parentId: null });
+			assert.ok(JSON.stringify((await store.load("session")).entries) === JSON.stringify([custom]));
 
 			await database.run("DELETE FROM session_entry_chunks WHERE idx = 1");
 			await assert.rejects(store.load("session"), (error: unknown) => {
 				assert.ok(error instanceof StorageError);
-				assert.equal(error.message, "Session session entry 2 is missing chunk 1 of 2");
+				assert.equal(error.message, "Session session entry 1 is missing chunk 1 of 2");
 				return true;
 			});
 		});
@@ -630,74 +617,6 @@ describe("listing text is bounded the same way by every store (#4954)", () => {
 		// A pair that ends at the bound is whole.
 		const pair = `${"x".repeat(SESSION_SUMMARY_TEXT_CHARS - 2)}😀`;
 		assert.equal(summary(`${pair}tail`).firstMessage, pair);
-	});
-});
-
-describe("snapshot blobs under a database server's size limits (#4954)", () => {
-	const blobOf = (hash: string, size: number) => ({
-		hash,
-		data: Uint8Array.from({ length: size }, (_, index) => (index * 7 + size) % 251),
-	});
-
-	test("a blob over one chunk is stored in chunks once and read back whole (#4954)", async () => {
-		await withNodeSqliteDatabase(async ({ database }) => {
-			const limited = rowLimitedDatabase(database, LIMITS);
-			const blobs = await SqlSnapshotBlobStore.open(limited.wrapped);
-			const stored = [
-				blobOf("small", 10),
-				blobOf("exact", SNAPSHOT_BLOB_CHUNK_BYTES),
-				blobOf("over", SNAPSHOT_BLOB_CHUNK_BYTES + 1),
-				blobOf("large", 3 * SNAPSHOT_BLOB_CHUNK_BYTES + 3),
-			];
-			await blobs.putBlobs(stored);
-			await blobs.putBlobs(stored);
-			for (const blob of stored) assert.deepEqual(await blobs.getBlob(blob.hash), blob.data, blob.hash);
-			assert.deepEqual(limited.refused, []);
-			const rows = await database.all<SqliteRow & { hash: string; chunks: number; data: Uint8Array }>(
-				"SELECT hash, chunks, data FROM snapshot_blobs ORDER BY hash",
-			);
-			assert.deepEqual(
-				rows.map((row) => [row.hash, Number(row.chunks), row.data.byteLength]),
-				[
-					["exact", 0, SNAPSHOT_BLOB_CHUNK_BYTES],
-					["large", 4, 0],
-					["over", 2, 0],
-					["small", 0, 10],
-				],
-			);
-			assert.equal(await count(database, "SELECT count(*) AS n FROM snapshot_blob_chunks"), 6, "stored once");
-		});
-	});
-
-	test("a blob stored in one row before keeps its row, and a chunked blob missing bytes is not returned (#4954)", async () => {
-		await withNodeSqliteDatabase(async ({ database }) => {
-			const blobs = await SqlSnapshotBlobStore.open(database);
-			const legacy = blobOf("legacy", 2 * SNAPSHOT_BLOB_CHUNK_BYTES);
-			await database.run(
-				"INSERT INTO snapshot_blobs (hash, bytes, data, created_at) VALUES (?, ?, ?, 1)",
-				legacy.hash,
-				legacy.data.byteLength,
-				legacy.data,
-			);
-			await blobs.putBlobs([legacy]);
-			assert.equal(await count(database, "SELECT count(*) AS n FROM snapshot_blob_chunks"), 0);
-			assert.deepEqual(await blobs.getBlob("legacy"), legacy.data);
-
-			for (const [name, damage] of [
-				["a lost chunk", "DELETE FROM snapshot_blob_chunks WHERE hash = ? AND idx = 1"],
-				[
-					"a chunk longer than the blob",
-					"UPDATE snapshot_blob_chunks SET data = zeroblob(length(data) + 1) WHERE hash = ? AND idx = 1",
-				],
-				["a header longer than its chunks", "UPDATE snapshot_blobs SET bytes = bytes + 1 WHERE hash = ?"],
-			] as const) {
-				const blob = blobOf(`damaged-${name}`, 2 * SNAPSHOT_BLOB_CHUNK_BYTES);
-				await blobs.putBlobs([blob]);
-				assert.deepEqual(await blobs.getBlob(blob.hash), blob.data);
-				await database.run(damage, blob.hash);
-				assert.equal(await blobs.getBlob(blob.hash), undefined, name);
-			}
-		});
 	});
 });
 

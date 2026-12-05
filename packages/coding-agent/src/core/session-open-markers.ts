@@ -26,7 +26,7 @@ import type {
 	SessionOpenMarkerStore,
 	SessionStore,
 } from "./storage/session/types.js";
-import { sharedClockNow } from "./worktree-snapshot/shared-clock.ts";
+import { sharedClockNow } from "./storage/shared-clock.ts";
 
 /** How often a held marker's heartbeat is refreshed. */
 const HEARTBEAT_MS = 15_000;
