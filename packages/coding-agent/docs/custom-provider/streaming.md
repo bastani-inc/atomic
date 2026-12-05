@@ -4,11 +4,20 @@ sidebarTitle: "Implement Streaming"
 description: "Build a custom streamSimple handler with stream events, content blocks, tool calls, stop reasons, and cost calculation."
 ---
 
-When a provider uses a protocol that none of Atomic's built-in APIs speak, supply a `streamSimple` handler in `atomic.registerProvider()`. Your handler converts upstream chunks into normalized Atomic stream events so the UI, retries, compaction, and tool execution work identically to built-in providers.
+Use this guide when your model provider speaks a streaming protocol that none of Atomic's built-in APIs support. Supply a `streamSimple` handler in `atomic.registerProvider()` to translate upstream chunks into normalized Atomic stream events so the UI, retries, compaction, and tool execution work identically to built-in providers.
+
+## Before you begin
+
+- A custom provider extension calling `atomic.registerProvider()` (see [Register a custom provider](/custom-provider/registration)).
+- Familiarity with your upstream provider's HTTP or streaming response format.
+
+## Overview of the streaming lifecycle
+
+Every `streamSimple` handler follows these five steps:
 
 <Steps>
   <Step title="Create the event stream and output message">
-    Construct an `AssistantMessageEventStream` via `createAssistantMessageEventStream()` and initialize an `AssistantMessage` with `stopReason: "pending"`, `timestamp: Date.now()`, and zeroed `usage`.
+    Construct an `AssistantMessageEventStream` with `createAssistantMessageEventStream()` and initialize an `AssistantMessage` with `stopReason: "pending"`, `timestamp: Date.now()`, and zeroed `usage`.
   </Step>
   <Step title="Emit start and send the request">
     Push `{ type: "start", partial: output }`, read the system prompt and tools from `context.messages`, and open the upstream request while forwarding `options?.signal`.
@@ -20,19 +29,21 @@ When a provider uses a protocol that none of Atomic's built-in APIs speak, suppl
     Populate `output.usage`, call `calculateCost(model, output.usage)`, and map the provider's terminal finish reason onto Atomic's `StopReason` union (throwing on unrecognized values).
   </Step>
   <Step title="Emit done or error and end the stream">
-    Push `{ type: "done", reason, message: output }` on success — or `{ type: "error", reason, error: output }` in `catch` — then call `stream.end()`.
+    Push `{ type: "done", reason, message: output }` on success—or `{ type: "error", reason, error: output }` in `catch`—then call `stream.end()`.
   </Step>
 </Steps>
 
 ## Stream pattern
 
-Return a stream created by `createAssistantMessageEventStream()` (or `new AssistantMessageEventStream()`). A plain `EventStream` subclass does not satisfy Atomic's response stream contract.
+Return a stream created by `createAssistantMessageEventStream()` (or `new AssistantMessageEventStream()`). A plain `EventStream` subclass doesn't satisfy Atomic's response stream contract.
 
-`AssistantMessageEventStream` automatically fills `output.durationMs` using a monotonic clock when you push `done` or `error`. Set `timestamp: Date.now()` when the request starts; existing durations are preserved, and messages whose timestamps predate the stream (such as fetched deferred results) remain untimed.
+`AssistantMessageEventStream` fills `output.durationMs` automatically using a monotonic clock when you push `done` or `error`. Set `timestamp: Date.now()` when the request starts; existing durations are preserved, and messages whose timestamps predate the stream (such as fetched deferred results) remain untimed.
 
 <Note>
 `ProviderConfig.streamSimple` types `context` as `Context`, and Atomic passes a normalized transcript where `getCurrentSystemPrompt(context.messages)` and `getCurrentTools(context.messages)` resolve the active system prompt and tool definitions.
 </Note>
+
+The following skeleton shows the complete `streamSimple` structure:
 
 ```typescript
 import {
@@ -112,21 +123,23 @@ function streamMyProvider(
 
 ### Common `SimpleStreamOptions` fields
 
-| Option | Purpose |
+The following table summarizes the options Atomic passes to `streamSimple`:
+
+| Option | Description |
 | --- | --- |
-| `apiKey`, `headers`, `env` | Resolved request credentials, merged headers, and provider-scoped environment overrides |
-| `signal` | `AbortSignal` for user cancellation or deadlines; forward to `fetch()` |
-| `fetch` | Optional custom `fetch` implementation |
-| `reasoning`, `thinkingBudgets` | Requested thinking level (`off` through `max`) and optional per-level token budgets |
-| `toolChoice` | Provider-neutral tool selection preference |
-| `temperature`, `maxTokens`, `samplingParams` | Generation parameters and custom request-body sampling overrides |
-| `sessionId`, `cacheRetention`, `transport` | Session affinity ID, prompt-cache retention tier, and transport preference |
-| `timeoutMs`, `websocketConnectTimeoutMs`, `streamDeadlineMs`, `retryDeadline` | Request setup and response headers, WebSocket handshake, stream content progress, and retry admission limits. See [When a provider stops responding](/settings#when-a-provider-stops-responding) |
-| `onPayload`, `onResponse`, `onProviderStreamEvent` | Lifecycle hooks to inspect or modify payloads, inspect HTTP responses, and observe parsed raw stream chunks before normalization |
+| `apiKey`, `headers`, `env` | Resolved request credentials, merged headers, and provider-scoped environment overrides. |
+| `signal` | `AbortSignal` for cancellation or deadlines; forward to `fetch()`. |
+| `fetch` | Optional custom `fetch` implementation. |
+| `reasoning`, `thinkingBudgets` | Requested thinking level (`off` through `max`) and optional per-level token budgets. |
+| `toolChoice` | Provider-neutral tool selection preference. |
+| `temperature`, `maxTokens`, `samplingParams` | Generation parameters and custom request-body sampling overrides. |
+| `sessionId`, `cacheRetention`, `transport` | Session affinity ID, prompt-cache retention tier, and transport preference. |
+| `timeoutMs`, `websocketConnectTimeoutMs`, `streamDeadlineMs`, `retryDeadline` | Request setup and response headers, WebSocket handshake, stream content progress, and retry admission limits. See [When a provider stops responding](/settings#when-a-provider-stops-responding). |
+| `onPayload`, `onResponse`, `onProviderStreamEvent` | Lifecycle hooks to inspect or modify payloads, inspect HTTP responses, and observe parsed raw stream chunks before normalization. |
 
 ## Event types
 
-Push events through `stream.push()` in this order:
+Push events through `stream.push()` in the following sequence:
 
 1. `{ type: "start", partial: output }` — stream started.
 2. Content block events (repeatable; `contentIndex` is the block's index in `output.content`):
@@ -143,7 +156,7 @@ Push events through `stream.push()` in this order:
 
 Initialize every in-flight message to `"pending"`. Assign the mapped reason when the provider emits its terminal event, and run two checks before pushing `done`:
 
-- If `output.stopReason` is still `"pending"`, throw an error so a stream that drops before its terminal event does not appear complete.
+- If `output.stopReason` is still `"pending"`, throw an error so a stream that drops before its terminal event doesn't appear complete.
 - If `output.stopReason` is `"error"` or `"aborted"`, throw `output.errorMessage` so the `catch` block emits an `error` event.
 
 After those two checks, the remaining terminal reasons (`"stop"`, `"length"`, `"toolUse"`, and `"deferred"`) are all valid for `done`.
@@ -155,25 +168,25 @@ Map every upstream finish reason explicitly and **throw on any unrecognized valu
 Append each new block to `output.content`, update it as deltas arrive, and emit its closing event:
 
 ```typescript
-// Start text block
+// Start a text block.
 output.content.push({ type: "text", text: "" });
 const contentIndex = output.content.length - 1;
 stream.push({ type: "text_start", contentIndex, partial: output });
 
-// Append text delta
+// Append each text delta.
 const block = output.content[contentIndex];
 if (block.type === "text") {
   block.text += delta;
   stream.push({ type: "text_delta", contentIndex, delta, partial: output });
 }
 
-// Complete text block
+// Complete the text block.
 if (block.type === "text") {
   stream.push({ type: "text_end", contentIndex, content: block.text, partial: output });
 }
 ```
 
-Thinking blocks follow the same lifecycle with `{ type: "thinking", thinking: "" }` and `thinking_start` / `thinking_delta` / `thinking_end`.
+Thinking blocks follow the same lifecycle with `{ type: "thinking", thinking: "" }` and `thinking_start`, `thinking_delta`, and `thinking_end`.
 
 ## Tool calls
 
@@ -182,7 +195,7 @@ Tool call arguments stream as JSON fragments. Use `ToolCallArgumentsStream` from
 ```typescript
 import { ToolCallArgumentsStream } from "@bastani/atomic-ai";
 
-// Start tool call
+// Start a tool call block.
 const block = {
   type: "toolCall" as const,
   id: toolCallId,
@@ -195,11 +208,11 @@ stream.push({ type: "toolcall_start", contentIndex, partial: output });
 
 const args = new ToolCallArgumentsStream();
 
-// Append each JSON delta
+// Append each JSON delta.
 block.arguments = args.append(jsonDelta);
 stream.push({ type: "toolcall_delta", contentIndex, delta: jsonDelta, partial: output });
 
-// Finalize: full parse; malformed JSON records `argumentsError` on `block`
+// Finalize: full parse; malformed JSON records `argumentsError` on `block`.
 Object.assign(block, args.finish());
 stream.push({ type: "toolcall_end", contentIndex, toolCall: block, partial: output });
 ```
@@ -228,14 +241,14 @@ calculateCost(model, output.usage);
 Pass `streamSimple` alongside a provider-level `api` string in `atomic.registerProvider()`. Supplying `streamSimple` requires `api` at the provider level and suppresses derived `-fast` variants for that `api`:
 
 ```typescript
-await atomic.registerProvider("my-provider", {
+await atomic.registerProvider("acme-custom", {
   baseUrl: "https://api.example.com",
-  apiKey: "$MY_API_KEY",
-  api: "my-custom-api",
+  apiKey: "$ACME_CUSTOM_API_KEY",
+  api: "acme-custom-api",
   models: [
     {
-      id: "my-model-1",
-      name: "My Model 1",
+      id: "acme-model-1",
+      name: "Acme Model 1",
       reasoning: false,
       input: ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -247,6 +260,19 @@ await atomic.registerProvider("my-provider", {
 });
 ```
 
+Export `ACME_CUSTOM_API_KEY`, replace `https://api.example.com` with your API endpoint, and confirm streaming behavior against the [verification checklist](/custom-provider#verify-your-implementation).
+
 <Tip>
 For general streaming utilities, transcript helpers, and standalone `@bastani/atomic-ai` usage outside extensions, see the [AI library reference](/libraries/ai).
 </Tip>
+
+## Next steps
+
+<Columns cols={2}>
+  <Card title="Custom provider API reference" href="/custom-provider/api-reference">
+    Look up exact TypeScript interfaces for `ProviderConfig` and native `Provider`.
+  </Card>
+  <Card title="Build custom providers" href="/custom-provider#verify-your-implementation">
+    Run through the end-to-end custom provider verification checklist.
+  </Card>
+</Columns>

@@ -107,7 +107,7 @@ export {
 	type StructuredOutputFileCapture,
 	type StructuredOutputToolOptions,
 } from "./structured-output.ts";
-export { createTodoToolDefinition } from "./todos.ts";
+export { createTodoToolDefinition, type TodoToolDetails } from "./todos.ts";
 export {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,

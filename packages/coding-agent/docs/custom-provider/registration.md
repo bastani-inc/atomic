@@ -4,29 +4,34 @@ sidebarTitle: "Register a Provider"
 description: "Register custom providers with static or discovered models, pick a streaming API, create multi-account aliases, and unregister providers."
 ---
 
-Register a custom provider when you want to add models dynamically at startup, attach custom handlers or authentication, or expose multiple accounts for the same provider. All registrations should be awaited inside your `async` extension factory so Atomic discovers them before the session starts.
+Use this guide to register a custom provider from an Atomic extension when you need dynamic model discovery at startup, custom handlers or authentication, or multiple accounts for the same provider. For static configuration with no TypeScript code, use [`~/.atomic/agent/models.json`](/models) instead.
+
+## Before you begin
+
+- An Atomic extension file under `~/.atomic/agent/extensions/EXTENSION_NAME/` or `.atomic/extensions/`, or an inline SDK `extensionFactories` entry. See [Author extensions](/extensions/authoring).
+- Always `await` provider registrations inside an `async` extension factory so Atomic discovers them before the session starts.
 
 ## Static and dynamic model registration {#register-new-provider}
 
-Start with a static model definition alongside `baseUrl`, `apiKey`, and `api`:
+To register a provider with a fixed model list, supply `baseUrl`, `apiKey`, `api`, and `models`:
 
 ```typescript
 import type { ExtensionAPI } from "@bastani/atomic";
 
 export default async function (atomic: ExtensionAPI) {
-  await atomic.registerProvider("my-llm", {
-    name: "My LLM",
-    baseUrl: "https://api.my-llm.com/v1",
-    apiKey: "$MY_LLM_API_KEY", // supports $ENV_VAR, ${ENV_VAR}, !command, or literal values
-    api: "openai-completions", // built-in streaming API implementation
+  await atomic.registerProvider("acme-llm", {
+    name: "Acme LLM",
+    baseUrl: "https://api.acme-llm.example.com/v1",
+    apiKey: "$ACME_LLM_API_KEY", // Supports $ENV_VAR, ${ENV_VAR}, !command, or literal values.
+    api: "openai-completions",
     models: [
       {
-        id: "my-llm-large",
-        name: "My LLM Large",
+        id: "acme-llm-large",
+        name: "Acme LLM Large",
         reasoning: true,
         input: ["text", "image"],
         cost: {
-          input: 3.0, // USD per million tokens
+          input: 3.0, // USD per million tokens.
           output: 15.0,
           cacheRead: 0.3,
           cacheWrite: 3.75,
@@ -38,6 +43,8 @@ export default async function (atomic: ExtensionAPI) {
   });
 }
 ```
+
+Replace `https://api.acme-llm.example.com/v1` with your API endpoint and export `ACME_LLM_API_KEY` (or omit `apiKey` to sign in with `/login acme-llm`).
 
 For servers whose available models change at runtime, fetch the list inside the `async` extension factory so startup waits before building the model picker:
 
@@ -72,30 +79,32 @@ export default async function (atomic: ExtensionAPI) {
 }
 ```
 
+Export `LOCAL_OPENAI_API_KEY` (or use a placeholder string for keyless local servers), then start Atomic and open `/model` to confirm that the discovered models appear.
+
 Providing `models` replaces all existing chat, image, classifier, and compactor models for that provider. Omitting `type` registers a chat model; image and classifier models require `type: "image"` or `type: "classifier"` plus matching handlers in `images` or `classifiers`; compactor models use `type: "compactor"` (`ProviderCompactorModelConfig`, see [Compactor request contract](/compaction/reference#compactor-request-contract)). See the [mixed-operation provider example](/custom-provider#mixed-operation-providers).
 
-Registered providers appear in `/login` alongside built-in providers: `/login my-llm` prompts for an API key, saves it in `auth.json`, and displays configured status (such as `✓ env: MY_LLM_API_KEY`). Once credentials are configured, `/model` lists the provider's models; selecting a model without credentials reports `No API key found for my-llm` with a `/login` hint. See [Credential resolution order](/providers/reference#resolution-order).
+Registered providers appear in `/login` alongside built-in providers: `/login acme-llm` prompts for an API key, saves it in `auth.json`, and displays configured status (such as `✓ env: ACME_LLM_API_KEY`). After you configure credentials, `/model` lists the provider's models; selecting a model without credentials reports `No API key found for acme-llm` with a `/login` hint. See [Credential resolution order](/providers/reference#resolution-order).
 
 ### API types
 
-The `api` field selects one of Atomic's built-in chat streaming protocols:
+The `api` field selects one of Atomic's built-in chat streaming protocols, listed in the following table:
 
 | API | Use for |
 | --- | --- |
-| `openai-completions` | OpenAI Chat Completions API and most OpenAI-compatible servers |
-| `openai-responses` | OpenAI Responses API |
-| `azure-openai-responses` | Azure OpenAI Responses API |
-| `openai-codex-responses` | OpenAI Codex Responses API |
-| `anthropic-messages` | Anthropic Claude Messages API and compatibles |
-| `mistral-conversations` | Native Mistral Conversations and Chat streaming |
-| `google-generative-ai` | Google Generative AI (Gemini API) |
-| `google-vertex` | Google Vertex AI API |
-| `bedrock-converse-stream` | Amazon Bedrock Converse API |
-| `pi-messages` | Custom gateways speaking Atomic's native `pi-messages` protocol |
+| `openai-completions` | OpenAI Chat Completions API and most OpenAI-compatible servers. |
+| `openai-responses` | OpenAI Responses API. |
+| `azure-openai-responses` | Azure OpenAI Responses API. |
+| `openai-codex-responses` | OpenAI Codex Responses API. |
+| `anthropic-messages` | Anthropic Claude Messages API and compatibles. |
+| `mistral-conversations` | Native Mistral Conversations and Chat streaming. |
+| `google-generative-ai` | Google Generative AI (Gemini API). |
+| `google-vertex` | Google Vertex AI API. |
+| `bedrock-converse-stream` | Amazon Bedrock Converse API. |
+| `pi-messages` | Custom gateways speaking Atomic's native `pi-messages` protocol. |
 
 For a `pi-messages` gateway, return HTTP 404 when the requested model is unavailable or HTTP 400 when the request is incompatible. Chat uses those statuses to advance to the next [fallback model](/settings#fallbackmodels) without retrying the same request. For a temporary outage, return a server error such as HTTP 503 instead.
 
-Image (`images`) and classifier (`classifiers`) handlers use their own operation-specific `api` keys independent of this table. Compactor models (`type: "compactor"`) declare a compactor `api` string at model or provider level and follow the [Compactor request contract](/compaction/reference#compactor-request-contract).
+Image (`images`) and classifier (`classifiers`) handlers use their own operation-specific `api` keys independent of the preceding table. Compactor models (`type: "compactor"`) declare a compactor `api` string at the model or provider level and follow the [Compactor request contract](/compaction/reference#compactor-request-contract).
 
 Most OpenAI-compatible servers use `openai-completions`. Configure model-specific thinking controls with `thinkingLevelMap` and server quirks with `compat`:
 
@@ -109,7 +118,7 @@ models: [
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 128000,
     maxTokens: 16384,
-    thinkingLevelMap: { // Map Atomic thinking levels; null hides unsupported levels
+    thinkingLevelMap: { // Map Atomic thinking levels; null hides unsupported levels.
       minimal: null,
       low: null,
       medium: null,
@@ -133,12 +142,12 @@ See [Compatibility fields](/models-configuration#compatibility) for every `compa
 
 ### Auth header
 
-Set `authHeader: true` when an endpoint expects `Authorization: Bearer <key>` derived from the resolved `apiKey`:
+Set `authHeader: true` when an endpoint expects `Authorization: Bearer API_KEY` derived from the resolved `apiKey`:
 
 ```typescript
 await atomic.registerProvider("custom-api", {
   baseUrl: "https://api.example.com/v1",
-  apiKey: "$MY_API_KEY",
+  apiKey: "$CUSTOM_API_KEY",
   authHeader: true,
   api: "openai-completions",
   models: [
@@ -155,11 +164,11 @@ await atomic.registerProvider("custom-api", {
 });
 ```
 
-If `authHeader: true` is set and no API key resolves (for example, `$MY_API_KEY` is unset and no key is saved in `auth.json`), requests fail with a missing API key error.
+Export `CUSTOM_API_KEY` before starting Atomic. If `authHeader: true` is set and no API key resolves (for example, `CUSTOM_API_KEY` is unset and no key is saved in `auth.json`), requests fail with a missing API key error.
 
 ## Multiple accounts for one provider
 
-Use `atomic.registerProviderAlias()` to reuse an existing provider's models, OAuth flows, and transport under separate logins. Register aliases inside the extension factory so they are available at startup:
+Use `atomic.registerProviderAlias()` to reuse an existing provider's models, OAuth flows, and transport under separate sign-ins. Register aliases inside the extension factory so they are available at startup:
 
 ```typescript
 import type { ExtensionAPI } from "@bastani/atomic";
@@ -178,21 +187,21 @@ export default async function (atomic: ExtensionAPI) {
 Run `/login openai-1`, choose **Use a subscription** (for ChatGPT sign-in on OpenAI's Responses API) or **Use an API key**, and select an `openai-1` model in `/model`. Repeat for each alias.
 
 <Note>
-Confirm the intended account in your browser during login. An alias only isolates stored credentials in `auth.json` — it does not select an account automatically or increase provider quota.
+Confirm the intended account in your browser during sign-in. An alias isolates stored credentials in `auth.json`—it doesn't select an account automatically or increase provider quota.
 </Note>
 
-How aliases behave:
+Aliases follow these runtime rules:
 
-- **Isolated credentials.** Each alias stores and refreshes its own credentials without borrowing the source's stored login or ambient environment keys. Keeping the same alias ID preserves saved credentials.
-- **Main-chat fallback.** Separate alias names do not make a shared key or Codex account independent. If aliases use the same account at the same endpoint, Atomic skips them together after a rejected credential or exhausted quota, and after a rate-limit wait beyond the retry cap while a fallback on another account remains. Use a separate account with its own quota for a backup. See [`fallbackModels`](/settings#fallbackmodels).
-- **Supported auth types.** Aliases work with OAuth logins and non-empty stored API keys. For ambient-only authentication (such as an AWS profile or environment-based service account), use the original provider or register a full custom provider instead.
-- **Inherited configuration.** Aliases inherit the source's endpoint, shared headers, models, derived Fast variants, OAuth callbacks, and request handling. Do not hard-code account secrets in source headers; supply per-account credentials through `/login`. Saved messages and callbacks keep the alias ID.
-- **Catalog updates.** Source catalog updates are shared across aliases while availability filters run per alias credential. Aliases do not run separate catalog discovery, except `github-copilot` aliases, which refresh their own account's model list independently.
+- **Isolated credentials.** Each alias stores and refreshes its own credentials without borrowing the source's stored sign-in or ambient environment keys. Keeping the same alias ID preserves saved credentials.
+- **Main-chat fallback.** Separate alias names don't make a shared key or Codex account independent. If aliases use the same account at the same endpoint, Atomic skips them together after a rejected credential or exhausted quota, and after a rate-limit wait beyond the retry cap while a fallback on another account remains. Use a separate account with its own quota for a backup. See [`fallbackModels`](/settings#fallbackmodels).
+- **Supported authentication types.** Aliases work with OAuth sign-ins and non-empty stored API keys. For ambient-only authentication (such as an AWS profile or environment-based service account), use the original provider or register a full custom provider instead.
+- **Inherited configuration.** Aliases inherit the source's endpoint, shared headers, models, derived Fast variants, OAuth callbacks, and request handling. Don't hard-code account secrets in source headers; supply per-account credentials through `/login`. Saved messages and callbacks keep the alias ID.
+- **Catalog updates.** Source catalog updates are shared across aliases while availability filters run per alias credential. Aliases don't run separate catalog discovery, except `github-copilot` aliases, which refresh their own account's model list independently.
 
-Validation rules for `registerProviderAlias()`:
+`registerProviderAlias()` enforces the following validation rules:
 
 - `id` and `provider` must be distinct, non-empty strings.
-- `id` cannot match any built-in provider, `models.json` provider, or existing non-alias extension provider.
+- `id` can't match any built-in provider, `models.json` provider, or existing non-alias extension provider.
 - `provider` must already be registered and must point directly to a source provider, never to another alias.
 - `registerProviderAlias({ id, name, provider })` is shorthand for `registerProvider(id, { aliasOf: provider, name })`. Only `aliasOf` and optional `name` are allowed on an alias; configure endpoints, headers, and `models.json` overrides on the source provider instead.
 - Calling `await atomic.unregisterProvider("openai-1")` removes the alias without deleting its saved credentials in `auth.json`.
@@ -202,14 +211,14 @@ Validation rules for `registerProviderAlias()`:
 Call `await atomic.unregisterProvider(name)` to remove a provider registered with `registerProvider()` or `registerProviderAlias()`:
 
 ```typescript
-await atomic.registerProvider("my-llm", {
-  baseUrl: "https://api.my-llm.com/v1",
-  apiKey: "$MY_LLM_API_KEY",
+await atomic.registerProvider("acme-llm", {
+  baseUrl: "https://api.acme-llm.example.com/v1",
+  apiKey: "$ACME_LLM_API_KEY",
   api: "openai-completions",
   models: [
     {
-      id: "my-llm-large",
-      name: "My LLM Large",
+      id: "acme-llm-large",
+      name: "Acme LLM Large",
       reasoning: true,
       input: ["text", "image"],
       cost: { input: 3.0, output: 15.0, cacheRead: 0.3, cacheWrite: 3.75 },
@@ -219,8 +228,19 @@ await atomic.registerProvider("my-llm", {
   ],
 });
 
-// Remove later without running /reload
-await atomic.unregisterProvider("my-llm");
+// Remove later without running /reload.
+await atomic.unregisterProvider("acme-llm");
 ```
 
-Unregistering removes the provider's dynamic models, API key fallback, OAuth registration, and custom stream handlers, restoring any built-in provider it overrode. Calls made after startup take effect immediately without `/reload`, and if the active session is using a model from the removed provider, Atomic refreshes the active model immediately. Calling `unregisterProvider()` for an unknown provider is a safe no-op.
+Unregistering removes the provider's dynamic models, API key fallback, OAuth registration, and custom stream handlers, restoring any built-in provider it overrode. Calls made after startup take effect immediately without `/reload`, and if the active session is using a model from the removed provider, Atomic refreshes the active model right away. Calling `unregisterProvider()` for an unknown provider is a safe no-op.
+
+## Next steps
+
+<Columns cols={2}>
+  <Card title="Add OAuth login" href="/custom-provider/oauth">
+    Integrate browser, device-code, or manual-code OAuth sign-in with `/login`.
+  </Card>
+  <Card title="Implement streaming" href="/custom-provider/streaming">
+    Build a custom `streamSimple` handler for a non-standard streaming protocol.
+  </Card>
+</Columns>
