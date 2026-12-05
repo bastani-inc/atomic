@@ -1462,7 +1462,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 					agentDir,
 					env: envHost,
 				}),
-			(err: unknown) => err instanceof SnapshotError && err.code === "chain-conflict",
+			(err: unknown) => err instanceof SnapshotError && err.code === "target-not-empty",
 		);
 		const initA = await initSnapshotWorktree({
 			cwd: mountA,

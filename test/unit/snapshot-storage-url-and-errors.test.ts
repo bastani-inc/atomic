@@ -506,7 +506,7 @@ describe("snapshot storage URL canonical form and error text", () => {
 		try {
 			const storage = `${pathToFileURL(dir).href}/team%2541`;
 			const config = resolveSnapshotStorageConfig({
-				cli: { enabled: true, storage },
+				cli: { on: true, storage },
 				env: {},
 				agentDir: join(dir, "agent"),
 				cwd: dir,
@@ -565,7 +565,7 @@ describe("snapshot storage URL canonical form and error text", () => {
 					},
 				] as const) {
 					const cloudConfig = resolveSnapshotStorageConfig({
-						cli: { enabled: true, storage: input },
+						cli: { on: true, storage: input },
 						env: {},
 						agentDir: join(dir, "agent"),
 						cwd: dir,
@@ -603,7 +603,7 @@ describe("snapshot storage URL canonical form and error text", () => {
 		try {
 			const direct = "abfs://cont@acct1.dfs.core.windows.net/p";
 			await assert.rejects(() => openSnapshotObjectStore({ url: direct }), reached);
-			const config = resolveSnapshotStorageConfig({ cli: { enabled: true, storage: direct }, env: {} });
+			const config = resolveSnapshotStorageConfig({ cli: { on: true, storage: direct }, env: {} });
 			await assert.rejects(
 				() => openSnapshotObjectStore({ ...toOpenSnapshotObjectStoreOptions(config, {}), cacheDir: undefined }),
 				reached,
