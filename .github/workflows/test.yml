@@ -183,9 +183,14 @@ jobs:
         run: npm run build:offline --workspace=@bastani/atomic-ai && npm run build:bundle --workspace=@bastani/atomic-ai
       - name: Build @bastani/atomic-tui, @bastani/atomic-agent-core and @bastani/atomic-codemode
         run: npm --workspace=@bastani/atomic-tui --workspace=@bastani/atomic-agent-core --workspace=@bastani/atomic-codemode run build && npm --workspace=@bastani/atomic-tui --workspace=@bastani/atomic-agent-core run build:bundle
+      # rust-toolchain.toml lists rustfmt, clippy and rust-analyzer, which rustup adds to the stable toolchain on first
+      # use. Some macOS runners ship a standalone rust-analyzer that conflicts with that component, so the steps that
+      # only compile and test for the host use the installed stable toolchain as it is.
       # Measured at 42s Linux / 86s Windows, both inside the existing caps.
       - name: Build native bindings for the root suites
         if: steps.natives.outputs.cache-hit != 'true'
+        env:
+          RUSTUP_TOOLCHAIN: stable
         run: npm --workspace=@bastani/atomic-natives run build
       # Unit artifact tests require dist/ to retain their full coverage.
       - name: Build @bastani/atomic package
@@ -240,6 +245,8 @@ jobs:
           "$python" -I -c "import sys, yaml; print('PyYAML', yaml.__version__, 'from', yaml.__file__); sys.exit(yaml.__version__ != '6.0.4')"
       - name: Rust blockdiff tests (macOS / Windows)
         if: matrix.binary_platform != 'linux-x64'
+        env:
+          RUSTUP_TOOLCHAIN: stable
         run: cargo test --locked -p blockdiff --lib -- --nocapture
       - name: Unit tests
         env:
