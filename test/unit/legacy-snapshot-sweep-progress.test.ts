@@ -1,0 +1,441 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AuthStorage, createAgentSession, ModelRuntime, SessionManager, SqlSessionStore } from "@bastani/atomic";
+import { fauxAssistantMessage, registerFauxProvider } from "@bastani/atomic-ai/compat";
+import { afterEach, describe, test } from "vitest";
+import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
+import {
+	LEGACY_SWEEP_QUIET_WINDOW_MS,
+	sweepLegacySessionInSql,
+	sweepLegacySnapshotsBackgroundInSql,
+} from "../../packages/coding-agent/src/core/snapshots/legacy-cleanup.js";
+import {
+	createLegacySqlSweepAdapter,
+	LEGACY_SWEEP_STATE_SOURCES,
+} from "../../packages/coding-agent/src/core/snapshots/legacy-sql-adapter.js";
+import type { SqliteDatabase } from "../../packages/coding-agent/src/core/storage/database.js";
+import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
+import {
+	blobHash,
+	countLegacyEntries,
+	countRows,
+	insertLegacyBlob,
+	insertLegacySession,
+	insertLegacySnapshotEntry,
+	insertMessageEntry,
+	LEGACY_SNAPSHOT_SQLITE_SCHEMA,
+} from "../helpers/legacy-snapshot-store.js";
+
+const HOUR_MS = 3_600_000;
+/** Cases that start an agent session take longer than the default test timeout. */
+const SESSION_TEST_TIMEOUT_MS = 60_000;
+/** How long a first prompt answered by a stub model may take before it counts as waiting. */
+const FIRST_PROMPT_BOUND_MS = 15_000;
+const tempDirs: string[] = [];
+
+afterEach(() => {
+	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+async function openLegacyStore(): Promise<SqliteDatabase> {
+	const dir = mkdtempSync(join(tmpdir(), "atomic-legacy-sweep-"));
+	tempDirs.push(dir);
+	const db = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
+	await db.exec(LEGACY_SNAPSHOT_SQLITE_SCHEMA);
+	return db;
+}
+
+/** Sessions of `entriesPerSession` rows each, one old snapshot entry per session naming two blobs of its own. */
+async function seedManySessions(
+	db: SqliteDatabase,
+	options: {
+		readonly sessions: number;
+		readonly entriesPerSession: number;
+		readonly modifiedAt: string;
+		readonly blobCreatedSec: number;
+		readonly indexed?: boolean;
+	},
+): Promise<void> {
+	for (let s = 0; s < options.sessions; s += 1) {
+		const id = `s-${String(s).padStart(4, "0")}`;
+		await insertLegacySession(db, id, options.modifiedAt, { lastSeq: options.entriesPerSession });
+		for (let seq = 1; seq < options.entriesPerSession; seq += 1) await insertMessageEntry(db, id, seq);
+		const hashes = [blobHash(s * 2 + 1), blobHash(s * 2 + 2)];
+		await insertLegacySnapshotEntry(db, id, options.entriesPerSession, hashes, { indexed: options.indexed });
+		for (const hash of hashes) await insertLegacyBlob(db, hash, options.blobCreatedSec);
+	}
+}
+
+describe("background removal of snapshot data from older versions", () => {
+	test("a store with more rows than one pass reads ends with no old entries, blobs or index rows after enough passes", async () => {
+		const db = await openLegacyStore();
+		try {
+			const nowMs = Date.now();
+			await seedManySessions(db, {
+				sessions: 40,
+				entriesPerSession: 5,
+				modifiedAt: new Date(nowMs - LEGACY_SWEEP_QUIET_WINDOW_MS - HOUR_MS).toISOString(),
+				blobCreatedSec: Math.floor((nowMs - 2 * HOUR_MS) / 1000),
+				indexed: false,
+			});
+			assert.equal(await countRows(db, "session_entries"), 200);
+			assert.equal(await countRows(db, "snapshot_blobs"), 80);
+
+			// 30 rows per pass: no single pass reads the whole table, as on a store far larger than the default budget.
+			const budget = { nowMs, scanPageSize: 10, maxScanPages: 3 };
+			let passes = 0;
+			let done = false;
+			let deletedBeforeAllTombstoned = 0;
+			while (!done && passes < 50) {
+				// A fresh adapter per pass, as after a process restart: the walk resumes where the last pass stopped.
+				const result = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), budget);
+				passes += 1;
+				if ((await countLegacyEntries(db)) > 0) deletedBeforeAllTombstoned += result.deletedBlobs;
+				assert.ok((result.scannedRows ?? 0) <= 30, "one pass reads at most its budget");
+				done = result.done === true;
+			}
+
+			assert.equal(done, true, `not finished after ${passes} passes`);
+			assert.equal(deletedBeforeAllTombstoned, 0, "no blob goes while an old entry naming it is still stored");
+			assert.equal(await countLegacyEntries(db), 0);
+			assert.equal(await countRows(db, "snapshot_blobs"), 0);
+			assert.equal(await countRows(db, "snapshot_session_records"), 0);
+			assert.equal(await countRows(db, "session_entries"), 200, "conversation rows are all kept");
+			// 200 rows at 30 a pass: 7 passes tombstone everything and end the walk, then the blobs go.
+			assert.ok(passes <= 10, `took ${passes} passes`);
+
+			const after = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), budget);
+			assert.equal(after.scannedRows, 0, "once nothing old is left a pass reads no entries");
+			assert.equal(after.done, true);
+		} finally {
+			await db.close();
+		}
+	});
+
+	test("an old entry left in a recently used session keeps every blob until a later walk removes it", async () => {
+		const db = await openLegacyStore();
+		try {
+			const nowMs = Date.now();
+			const oldIso = new Date(nowMs - LEGACY_SWEEP_QUIET_WINDOW_MS - HOUR_MS).toISOString();
+			const recentIso = new Date(nowMs - 60_000).toISOString();
+			const oldSec = Math.floor((nowMs - 2 * HOUR_MS) / 1000);
+			await insertLegacySession(db, "quiet", oldIso);
+			await insertLegacySnapshotEntry(db, "quiet", 1, [blobHash(1)]);
+			await insertLegacySession(db, "recent", recentIso);
+			await insertLegacySnapshotEntry(db, "recent", 1, [blobHash(2)]);
+			await insertLegacyBlob(db, blobHash(1), oldSec);
+			await insertLegacyBlob(db, blobHash(2), oldSec);
+			await insertLegacyBlob(db, blobHash(3), oldSec);
+
+			const first = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), { nowMs });
+			assert.equal(first.tombstonedEntries, 1);
+			assert.equal(first.deletedBlobs, 0, "a walk that left an old entry in place deletes no blob");
+			assert.equal(await countRows(db, "snapshot_blobs"), 3);
+
+			// A day later the recent session is quiet too: the next walk removes its entry and ends clean.
+			const later = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), {
+				nowMs: nowMs + LEGACY_SWEEP_QUIET_WINDOW_MS + HOUR_MS,
+			});
+			assert.equal(later.tombstonedEntries, 1);
+			assert.equal(later.deletedBlobs, 3);
+			assert.equal(later.done, true);
+		} finally {
+			await db.close();
+		}
+	});
+
+	test("a session that shares history with a recently used fork keeps its old entries", async () => {
+		const db = await openLegacyStore();
+		try {
+			const nowMs = Date.now();
+			await insertLegacySession(db, "parent", new Date(nowMs - 3 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString());
+			await insertLegacySnapshotEntry(db, "parent", 1, [blobHash(1)]);
+			await insertLegacySession(db, "child", new Date(nowMs - 60_000).toISOString());
+			await db.run("INSERT INTO session_fork_segments VALUES ('child', 0, 'parent', 1, 1, 0)");
+
+			const result = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), { nowMs });
+			assert.equal(result.tombstonedEntries, 0);
+			assert.equal(await countLegacyEntries(db), 1);
+		} finally {
+			await db.close();
+		}
+	});
+
+	test("a blob an older version refreshes or references is kept, and only blobs older than the grace before the walk began go", async () => {
+		const db = await openLegacyStore();
+		try {
+			const nowMs = Date.now();
+			const oldSec = Math.floor((nowMs - 2 * HOUR_MS) / 1000);
+			await insertLegacySession(db, "s", new Date(nowMs - 2 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString());
+			await insertMessageEntry(db, "s", 1);
+			for (let n = 1; n <= 6; n += 1) await insertLegacyBlob(db, blobHash(n), oldSec);
+			await insertLegacyBlob(db, blobHash(7), Math.floor((nowMs - 10 * 60_000) / 1000));
+			await db.run("INSERT INTO snapshot_run_refs VALUES ('run-1', ?)", blobHash(2));
+			await db.run("INSERT INTO snapshot_carried_refs VALUES ('work:1', ?)", blobHash(3));
+			await db.run("INSERT INTO snapshot_session_records VALUES ('other', 9, 'snap', ?)", blobHash(4));
+			await db.run("INSERT INTO snapshot_blobs VALUES (?, 10, ?, 0)", blobHash(8), new Uint8Array(10));
+
+			// The first pass's walk ends clean; before the second pass deletes, an older version starts a capture that
+			// refreshes blob 5.
+			const adapter = createLegacySqlSweepAdapter(db);
+			const first = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs, maxBlobsPerPass: 0 });
+			assert.equal(first.deletedBlobs, 0);
+			await db.run(`UPDATE snapshot_blobs SET created_at = unixepoch() WHERE hash = ?`, blobHash(5));
+
+			const second = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs });
+			const left = (await db.all<{ hash: string }>("SELECT hash FROM snapshot_blobs ORDER BY hash")).map(
+				(row) => row.hash,
+			);
+			// Records keep 4; run and carried references keep 2 and 3 until no old entry is indexed, then those go.
+			assert.equal(left.includes(blobHash(1)), false);
+			assert.equal(left.includes(blobHash(6)), false);
+			assert.equal(left.includes(blobHash(2)), true, "a blob a workflow run references is kept");
+			assert.equal(left.includes(blobHash(3)), true, "a blob a carried reference names is kept");
+			assert.equal(left.includes(blobHash(4)), true, "a blob a record names is kept");
+			assert.equal(left.includes(blobHash(5)), true, "a blob refreshed after the walk began is kept");
+			assert.equal(left.includes(blobHash(7)), true, "a blob younger than the grace is kept");
+			assert.equal(left.includes(blobHash(8)), true, "a blob of unknown age is kept");
+			assert.equal(second.deletedBlobs, 2);
+			const unknownAge = await db.get<{ created_at: number }>(
+				"SELECT created_at FROM snapshot_blobs WHERE hash = ?",
+				blobHash(8),
+			);
+			assert.ok(Number(unknownAge?.created_at) > 0, "a blob of unknown age gets an age, so it can go later");
+		} finally {
+			await db.close();
+		}
+	});
+
+	test("run and carried references keep their blobs while any old entry is still indexed", async () => {
+		const db = await openLegacyStore();
+		try {
+			const nowMs = Date.now();
+			const oldSec = Math.floor((nowMs - 2 * HOUR_MS) / 1000);
+			await insertLegacySession(db, "s", new Date(nowMs - 2 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString());
+			await insertMessageEntry(db, "s", 1);
+			await insertLegacyBlob(db, blobHash(2), oldSec);
+			await insertLegacyBlob(db, blobHash(3), oldSec);
+			await db.run("INSERT INTO snapshot_run_refs VALUES ('run-1', ?)", blobHash(2));
+			await db.run("INSERT INTO snapshot_carried_refs VALUES ('work:1', ?)", blobHash(3));
+			await db.run("INSERT INTO session_capture_headings VALUES ('elsewhere', 4, 0, '{}')");
+
+			const pinned = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), { nowMs });
+			assert.equal(pinned.deletedBlobs, 0);
+			assert.equal(await countRows(db, "snapshot_run_refs"), 1);
+
+			await db.run("DELETE FROM session_capture_headings");
+			await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), { nowMs });
+			assert.equal(await countRows(db, "snapshot_run_refs"), 0);
+			assert.equal(await countRows(db, "snapshot_carried_refs"), 0);
+			const final = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), { nowMs });
+			assert.equal(await countRows(db, "snapshot_blobs"), 0);
+			assert.equal(final.done, true);
+		} finally {
+			await db.close();
+		}
+	});
+
+	test("two passes at once over the same store end in the same state as one", async () => {
+		const db = await openLegacyStore();
+		try {
+			const nowMs = Date.now();
+			await seedManySessions(db, {
+				sessions: 20,
+				entriesPerSession: 4,
+				modifiedAt: new Date(nowMs - 2 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString(),
+				blobCreatedSec: Math.floor((nowMs - 2 * HOUR_MS) / 1000),
+			});
+			const budget = { nowMs, scanPageSize: 7, maxScanPages: 2 };
+			for (let round = 0; round < 20; round += 1) {
+				await Promise.all([
+					sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), budget),
+					sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), budget),
+				]);
+			}
+			assert.equal(await countLegacyEntries(db), 0);
+			assert.equal(await countRows(db, "snapshot_blobs"), 0);
+			assert.equal(await countRows(db, "session_entries"), 80);
+			const tombstones = await db.get<{ n: number }>(
+				"SELECT COUNT(*) AS n FROM session_entries WHERE json_extract(entry_json, '$.customType') = 'atomic.snapshot.removed'",
+			);
+			assert.equal(Number(tombstones?.n), 20);
+		} finally {
+			await db.close();
+		}
+	});
+
+	test("the walk keeps its place in the database, and a lost place only starts the walk over", async () => {
+		const db = await openLegacyStore();
+		try {
+			const nowMs = Date.now();
+			await seedManySessions(db, {
+				sessions: 10,
+				entriesPerSession: 3,
+				modifiedAt: new Date(nowMs - 2 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString(),
+				blobCreatedSec: Math.floor((nowMs - 2 * HOUR_MS) / 1000),
+			});
+			const budget = { nowMs, scanPageSize: 5, maxScanPages: 2 };
+			const first = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), budget);
+			assert.equal(first.scannedRows, 10);
+			const cycle = await db.get<{ backfilled_through: number }>(
+				"SELECT backfilled_through FROM snapshot_index_sources WHERE source = ?",
+				LEGACY_SWEEP_STATE_SOURCES.cycle,
+			);
+			assert.equal(Number(cycle?.backfilled_through), 10, "the place is the row order the pass reached");
+
+			// An older build resetting its index can drop the rows the walk keeps: the walk starts over, and no blob goes
+			// before a whole walk has ended clean.
+			await db.run("DELETE FROM snapshot_index_sources WHERE source LIKE 'atomic-legacy-sweep:%'");
+			const restarted = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), budget);
+			assert.equal(restarted.deletedBlobs, 0);
+			let done = false;
+			for (let pass = 0; pass < 10 && !done; pass += 1) {
+				done = (await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), budget)).done === true;
+			}
+			assert.equal(done, true);
+			assert.equal(await countRows(db, "snapshot_blobs"), 0);
+		} finally {
+			await db.close();
+		}
+	});
+
+	test("a store without any table of the older snapshot format is left alone", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "atomic-legacy-sweep-none-"));
+		tempDirs.push(dir);
+		const db = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
+		try {
+			await db.exec(
+				"CREATE TABLE session_entries (session_id TEXT NOT NULL, seq INTEGER NOT NULL, entry_id TEXT NOT NULL, entry_json TEXT NOT NULL, PRIMARY KEY (session_id, seq)) STRICT",
+			);
+			const result = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db));
+			assert.equal(result.done, true);
+			assert.equal(result.scannedRows, 0);
+			const tables = await db.all<{ name: string }>("SELECT name FROM sqlite_schema WHERE type = 'table'");
+			assert.deepEqual(
+				tables.map((row) => row.name),
+				["session_entries"],
+			);
+		} finally {
+			await db.close();
+		}
+	});
+});
+
+describe("removing a session's snapshot data from older versions when it is used", () => {
+	test("every old entry of a session longer than many pages is removed in one sweep", async () => {
+		const db = await openLegacyStore();
+		try {
+			await insertLegacySession(db, "long", new Date().toISOString(), { lastSeq: 300 });
+			for (let seq = 1; seq <= 300; seq += 1) {
+				if (seq % 3 === 0) await insertLegacySnapshotEntry(db, "long", seq, [blobHash(seq)]);
+				else await insertMessageEntry(db, "long", seq);
+			}
+			// Two rows a page: far more pages than any fixed cap on one sweep would allow.
+			const result = await sweepLegacySessionInSql(createLegacySqlSweepAdapter(db), "long", { scanLimit: 2 });
+			assert.equal(result.tombstonedEntries, 100);
+			assert.equal(await countLegacyEntries(db), 0);
+			assert.equal(await countRows(db, "snapshot_session_records"), 0);
+			assert.equal(await countRows(db, "snapshot_session_refs"), 0);
+			assert.equal(await countRows(db, "session_capture_headings"), 0);
+			const kept = await db.all<{ seq: number; entry_json: string }>(
+				"SELECT seq, entry_json FROM session_entries WHERE session_id = 'long' AND seq % 3 <> 0 ORDER BY seq",
+			);
+			assert.equal(kept.length, 200);
+			assert.ok(kept.every((row) => JSON.parse(row.entry_json).type === "message"));
+		} finally {
+			await db.close();
+		}
+	});
+});
+
+describe("when the lazy removal runs", () => {
+	test(
+		"the first prompt finishes without waiting for the session's old snapshot data to be removed",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "atomic-legacy-first-run-"));
+			tempDirs.push(dir);
+			const repoDir = join(dir, "repo");
+			const agentDir = join(dir, "agent");
+			mkdirSync(repoDir, { recursive: true });
+			mkdirSync(agentDir, { recursive: true });
+			const db = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
+			const faux = registerFauxProvider();
+			try {
+				const store = await SqlSessionStore.open(db);
+				const at = new Date().toISOString();
+				await store.create({ id: "s1", version: 4, createdAt: at, cwd: repoDir }, [
+					{
+						type: "message",
+						id: "m1",
+						parentId: null,
+						timestamp: at,
+						message: { role: "user", content: "from an older version", timestamp: 1 },
+					},
+					{ type: "worktree_snapshot", id: "w1", parentId: "m1", timestamp: at, root: repoDir, snapshotId: "old" },
+				] as unknown as SessionEntry[]);
+
+				let release!: () => void;
+				const gate = new Promise<void>((resolve) => {
+					release = resolve;
+				});
+				const sweepSession = store.sweepLegacySession!.bind(store);
+				let sweepFinished = false;
+				store.sweepLegacySession = async (id) => {
+					await gate;
+					const result = await sweepSession(id);
+					sweepFinished = true;
+					return result;
+				};
+
+				const auth = AuthStorage.inMemory();
+				await auth.modify(faux.getModel().provider, async () => ({ type: "api_key", key: "faux-key" }));
+				const modelRuntime = await ModelRuntime.create({
+					credentials: auth,
+					modelsPath: join(agentDir, "models.json"),
+				});
+				const model = faux.getModel();
+				modelRuntime.registerProvider(model.provider, {
+					baseUrl: model.baseUrl,
+					api: model.api,
+					models: [{ ...model }],
+				});
+				const created = await createAgentSession({
+					cwd: repoDir,
+					agentDir,
+					sessionManager: await SessionManager.open(store, "s1"),
+					modelRuntime,
+					model,
+					noTools: "all",
+					builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+					snapshots: { enabled: false },
+				});
+				try {
+					faux.setResponses([fauxAssistantMessage("first"), fauxAssistantMessage("second")]);
+					const waited = await Promise.race([
+						created.session.prompt("first prompt after the upgrade").then(() => false),
+						new Promise<boolean>((resolve) => setTimeout(() => resolve(true), FIRST_PROMPT_BOUND_MS)),
+					]);
+					assert.equal(waited, false, "the first prompt waited for the removal");
+					assert.equal(sweepFinished, false, "the prompt returned while the removal still waits");
+					release();
+					await created.session.prompt("second prompt");
+				} finally {
+					release();
+					await created.session.dispose();
+				}
+				assert.equal(sweepFinished, true, "disposing the session waits for the removal it started");
+				const row = await db.get<{ entry_json: string }>(
+					"SELECT entry_json FROM session_entries WHERE session_id = 's1' AND seq = 2",
+				);
+				assert.equal(JSON.parse(row!.entry_json).customType, "atomic.snapshot.removed");
+				await store.close();
+			} finally {
+				faux.unregister();
+				await db.close();
+			}
+		},
+		SESSION_TEST_TIMEOUT_MS,
+	);
+});

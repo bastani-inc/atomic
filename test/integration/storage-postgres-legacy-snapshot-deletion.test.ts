@@ -86,7 +86,8 @@ async function seedLegacySchemaAndData(
 				entry_id TEXT NOT NULL,
 				entry_json TEXT NOT NULL,
 				chunks BIGINT NOT NULL DEFAULT 0,
-				PRIMARY KEY (session_id, seq)
+				PRIMARY KEY (session_id, seq),
+				row_order BIGINT GENERATED ALWAYS AS IDENTITY UNIQUE
 			);
 			CREATE TABLE ${tEntryChunks} (
 				session_id TEXT NOT NULL,
@@ -346,12 +347,12 @@ async function seedLegacySchemaAndData(
 
 describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL legacy 0.10.31 snapshot lazy deletion", () => {
 	test(
-		"commits tombstones with NOT NULL summary_state, bumps TEXT revision on session and fork children, preserves chunked timestamps and chunked blob refs, and uses budgeted PK cursors",
+		"commits tombstones with NOT NULL summary_state, bumps TEXT revision on session and fork children, preserves chunked timestamps, bounds every read of the entries table, and removes blobs only after a clean walk",
 		async () => {
 			await withPostgresDatabase(async (scope) => {
 				const db = await scope.open();
 				const prefix = "team_";
-				const nowMs = Date.parse("2026-12-05T12:00:00Z");
+				const nowMs = Date.now();
 				const seeded = await seedLegacySchemaAndData(db, prefix, nowMs);
 
 				// Wrap db to assert no query executes an unbounded full-table scan of session_entries.
@@ -457,35 +458,42 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL legacy 0.10.31 sna
 				await db.run(`DELETE FROM ${prefix}snapshot_run_refs`);
 				await db.run(`DELETE FROM ${prefix}snapshot_carried_refs`);
 
-				// 2. Background sweep at nowMs: s-recent is within 24h quiet window, so s-recent stays untouched,
-				// and both sharedHash and chunkedOnlyHash stay protected. Only orphanOldHash is deleted.
+				// 2. Background pass at nowMs: s-recent is inside the 24h quiet window, so its entry stays, and a walk
+				// that left an old entry in place deletes no blob.
 				const bg1 = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs });
 				assert.equal(bg1.tombstonedEntries, 0);
-				assert.equal(bg1.deletedBlobs, 1);
-				assert.equal(bg1.remainingLegacyEntries, 1);
-
+				assert.equal(bg1.deletedBlobs, 0);
+				assert.equal(bg1.done, false);
 				const blobsAfterBg1 = (
 					await db.all<{ hash: string }>(`SELECT hash FROM ${prefix}snapshot_blobs ORDER BY hash ASC`)
 				).map((r) => r.hash);
-				assert.deepEqual(blobsAfterBg1, [seeded.sharedHash, seeded.orphanFreshHash, seeded.chunkedOnlyHash]);
+				assert.deepEqual(blobsAfterBg1, [
+					seeded.sharedHash,
+					seeded.orphanOldHash,
+					seeded.orphanFreshHash,
+					seeded.chunkedOnlyHash,
+				]);
 
-				// 3. Budget exhaustion test: with maxScanPages=1 and scanPageSize=1, scan cannot finish -> deletes 0 blobs.
+				// 3. One row per pass: each pass reads only its budget and the walk keeps its place between passes.
 				const futureMs = nowMs + LEGACY_SWEEP_QUIET_WINDOW_MS + 7_200_000;
-				const bgBudget = await sweepLegacySnapshotsBackgroundInSql(adapter, {
+				const small = await sweepLegacySnapshotsBackgroundInSql(adapter, {
 					nowMs: futureMs,
-					maxSessions: 0,
 					scanPageSize: 1,
 					maxScanPages: 1,
 				});
-				assert.equal(bgBudget.deletedBlobs, 0);
-				assert.equal(bgBudget.scanIncomplete, true);
+				assert.equal(small.scannedRows, 1);
+				assert.equal(small.deletedBlobs, 0);
 
-				// 4. Full background sweep after 24h quiet window: tombstones s-recent's chunked entry preserving timestamp and deletes all remaining blobs!
+				// 4. The rest of the walk, after the quiet window: it tombstones s-recent's chunked entry keeping its
+				// timestamp, ends clean, and deletes every blob stored more than the grace before it began.
 				const bg2 = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: futureMs });
 				assert.equal(bg2.tombstonedEntries, 1);
 				assert.equal(bg2.deletedBlobs, 3);
-				assert.equal(bg2.remainingLegacyEntries, 0);
-				assert.equal((await db.all(`SELECT hash FROM ${prefix}snapshot_blobs`)).length, 0);
+				assert.deepEqual(
+					(await db.all<{ hash: string }>(`SELECT hash FROM ${prefix}snapshot_blobs`)).map((r) => r.hash),
+					[seeded.orphanFreshHash],
+				);
+				assert.equal((await db.all(`SELECT 1 FROM ${prefix}snapshot_blob_chunks`)).length, 0);
 				assert.equal((await db.all(`SELECT 1 FROM ${prefix}snapshot_run_state`)).length, 0);
 
 				const recentRow = await db.get<{ entry_json: string; chunks: number }>(
@@ -516,7 +524,7 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL legacy 0.10.31 sna
 			await withPostgresDatabase(async (scope) => {
 				const db = await scope.open();
 				const prefix = "epoch_";
-				const nowMs = Date.parse("2026-12-05T12:00:00Z");
+				const nowMs = Date.now();
 
 				// Open a normal SqlSessionStore first so all standard session tables/views/triggers exist,
 				// then attach legacy snapshot tables + the exact 0.10.31 `atomic_snapshot_epoch_1` fence trigger!
