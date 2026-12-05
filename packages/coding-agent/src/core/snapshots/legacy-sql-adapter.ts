@@ -29,11 +29,13 @@ const SNAPSHOT_PROTOCOL_SETTING = "atomic.snapshot_record_transaction";
  * Rows the background sweep keeps in the old snapshot index's progress table, which builds before 0.11 read only by
  * their own source names. `cycle` holds the database clock when the current walk of the entries table began
  * (`watermark`) and the row order it has reached (`backfilled_through`); `skipped` holds how many old entries that walk
- * left in place; `clean` holds the start and end of the last walk that left none.
+ * left in place; `start` holds the row order that walk began after (0 for a walk of the whole table); `clean` holds the
+ * start and end of the last walk of the whole table that left none.
  */
 export const LEGACY_SWEEP_STATE_SOURCES = Object.freeze({
 	cycle: "atomic-legacy-sweep:cycle",
 	skipped: "atomic-legacy-sweep:skipped",
+	start: "atomic-legacy-sweep:start",
 	clean: "atomic-legacy-sweep:clean",
 });
 
@@ -46,6 +48,8 @@ interface MemorySweepState {
 	cycle?: { startedAt: number; cursor: number };
 	/** Undefined when the count of the walk in progress is not recorded: that walk is started over. */
 	skipped?: number;
+	/** Where the walk in progress began; undefined when not recorded, which also starts it over. */
+	start?: number;
 	clean?: { startedAt: number; completedAt: number };
 	/** Pages of this process run one after another, as the progress row's lock orders them across processes. */
 	queue?: Promise<unknown>;
@@ -422,20 +426,25 @@ export function createLegacySqlSweepAdapter(
 		const rows = await tx.all<
 			SqliteRow & { source: string; watermark: number | string; backfilled_through: number | string }
 		>(
-			`SELECT source, watermark, backfilled_through FROM ${tSources} WHERE source IN (?, ?, ?)`,
+			`SELECT source, watermark, backfilled_through FROM ${tSources} WHERE source IN (?, ?, ?, ?)`,
 			LEGACY_SWEEP_STATE_SOURCES.cycle,
 			LEGACY_SWEEP_STATE_SOURCES.skipped,
+			LEGACY_SWEEP_STATE_SOURCES.start,
 			LEGACY_SWEEP_STATE_SOURCES.clean,
 		);
 		const bySource = new Map(rows.map((row) => [row.source, row]));
 		const cycle = bySource.get(LEGACY_SWEEP_STATE_SOURCES.cycle);
 		const skipped = bySource.get(LEGACY_SWEEP_STATE_SOURCES.skipped);
+		const start = bySource.get(LEGACY_SWEEP_STATE_SOURCES.start);
 		const clean = bySource.get(LEGACY_SWEEP_STATE_SOURCES.clean);
 		const startedAt = cycle === undefined ? undefined : Number(cycle.watermark);
 		return {
 			...(cycle === undefined ? {} : { cycle: { startedAt: startedAt!, cursor: Number(cycle.backfilled_through) } }),
 			...(skipped !== undefined && startedAt !== undefined && Number(skipped.watermark) === startedAt
 				? { skipped: Number(skipped.backfilled_through) }
+				: {}),
+			...(start !== undefined && startedAt !== undefined && Number(start.watermark) === startedAt
+				? { start: Number(start.backfilled_through) }
 				: {}),
 			...(clean === undefined
 				? {}
@@ -482,14 +491,16 @@ export function createLegacySqlSweepAdapter(
 				state = {
 					...(memory.cycle ? { cycle: memory.cycle } : {}),
 					...(memory.skipped === undefined ? {} : { skipped: memory.skipped }),
+					...(memory.start === undefined ? {} : { start: memory.start }),
 					...(memory.clean ? { clean: memory.clean } : {}),
 				};
 			}
 			// A walk whose count of entries left in place is not recorded starts over, so losing that count can never
 			// make a walk look as if it left none.
-			const restart = state.cycle === undefined || state.skipped === undefined;
+			const restart = state.cycle === undefined || state.skipped === undefined || state.start === undefined;
 			const cycle = restart ? { startedAt: await dbNowSeconds(tx), cursor: 0 } : state.cycle!;
 			const skippedBefore = restart ? 0 : state.skipped!;
+			const walkStart = restart ? 0 : state.start!;
 
 			const window = (await tableExists(tx, dialect, tEntries))
 				? await tx.all<SqliteRow & { ro: number | string }>(
@@ -560,16 +571,31 @@ export function createLegacySqlSweepAdapter(
 			const ended = scannedRows < pageSize;
 			let clean = false;
 			let next: MemorySweepState;
+			let recordClean = false;
 			if (ended) {
 				clean = skippedInCycle === 0;
+				// Only a walk of the whole table proves no old entry was left when it began: on SQLite a new row can
+				// take the order of a deleted newest row, behind where an earlier walk ended.
+				recordClean = clean && walkStart === 0;
 				const now = await dbNowSeconds(tx);
-				// After a walk that left nothing in place, the rows it read stay free of old entries (only new rows can
-				// be old entries, and they come after it), so the next walk reads only rows added since. After a walk
-				// that left entries in place, the next one starts over to reach them again.
+				// After a clean walk the next one reads only rows added since, which is cheap and finds sessions imported
+				// later. While anything old is stored, a walk that read only new rows is followed by a whole one, so a
+				// clean whole walk, and with it blob removal, keeps coming.
+				let leftovers = false;
+				if (clean && walkStart !== 0) {
+					for (const table of leftoverTables) {
+						if (await hasAnyRow(tx, dialect, table)) {
+							leftovers = true;
+							break;
+						}
+					}
+				}
+				const nextStart = clean && !leftovers ? lastRowOrder : 0;
 				next = {
-					cycle: { startedAt: now, cursor: clean ? lastRowOrder : 0 },
+					cycle: { startedAt: now, cursor: nextStart },
 					skipped: 0,
-					...(clean
+					start: nextStart,
+					...(recordClean
 						? { clean: { startedAt: cycle.startedAt, completedAt: now } }
 						: state.clean
 							? { clean: state.clean }
@@ -579,13 +605,15 @@ export function createLegacySqlSweepAdapter(
 				next = {
 					cycle: { startedAt: cycle.startedAt, cursor: lastRowOrder },
 					skipped: skippedInCycle,
+					start: walkStart,
 					...(state.clean ? { clean: state.clean } : {}),
 				};
 			}
 			if (persisted) {
 				await upsertSource(tx, LEGACY_SWEEP_STATE_SOURCES.cycle, next.cycle!.startedAt, next.cycle!.cursor);
 				await upsertSource(tx, LEGACY_SWEEP_STATE_SOURCES.skipped, next.cycle!.startedAt, next.skipped!);
-				if (clean) {
+				await upsertSource(tx, LEGACY_SWEEP_STATE_SOURCES.start, next.cycle!.startedAt, next.start!);
+				if (recordClean) {
 					await upsertSource(tx, LEGACY_SWEEP_STATE_SOURCES.clean, next.clean!.startedAt, next.clean!.completedAt);
 				}
 			} else {
@@ -604,6 +632,7 @@ export function createLegacySqlSweepAdapter(
 		if (nextMemory) {
 			memory.cycle = nextMemory.cycle;
 			memory.skipped = nextMemory.skipped;
+			memory.start = nextMemory.start;
 			if (nextMemory.clean) memory.clean = nextMemory.clean;
 		}
 		return page;
