@@ -23,7 +23,7 @@ and synchronous commit on). Absolute numbers are noisy; the ratios are the findi
 
 ```sh
 npm ci --ignore-scripts && npm run build          # the libSQL adapter imports the built @bastani/atomic
-mkdir -p /fast/tmp/pg-proto && (cd /fast/tmp/pg-proto && npm init -y && npm install --ignore-scripts pg@8)
+mkdir -p /tmp/pg-proto && (cd /tmp/pg-proto && npm init -y && npm install --ignore-scripts pg@8)
 docker run -d --name pg4793-bench -e POSTGRES_USER=bench -e POSTGRES_PASSWORD=bench -e POSTGRES_DB=bench \
   -p 127.0.0.1:55432:5432 --shm-size=1g postgres:16-alpine -c max_connections=400 -c shared_buffers=1GB
 
@@ -37,7 +37,7 @@ done
 # The full Atomic path on sqld, same children counts (2 per slot):
 ELASTIC_SESSIONS=256 node research/evidence/elastic-workers/run-local.mjs --hosts 8 --slots 4 --children 64 --steps 20 \
   --sqld-args "--checkpoint-interval-s 60" --out research/evidence/postgres-adapter/results/atomic-sqld-8x4.json
-docker rm -f pg4793-bench && rm -rf /fast/tmp/pg-proto
+docker rm -f pg4793-bench && rm -rf /tmp/pg-proto
 ```
 
 ## Results

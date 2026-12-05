@@ -1,11 +1,13 @@
 # Source with H=<home dir>. Sets a throwaway HOME for Atomic and the toolchains.
-export RP=${RP:-/fast/tmp/resume-perf}
-export ATOMIC_REPO=${ATOMIC_REPO:-/fast/github_work/atomic-wt/resume-perf}
+REAL_HOME=${REAL_HOME:-$HOME}
+NODE_BIN=$(dirname "$(command -v node)")
+export RP=${RP:-/tmp/resume-perf}
+export ATOMIC_REPO=${ATOMIC_REPO:-$REAL_HOME/atomic}
 export ATOMIC_CLI="node $ATOMIC_REPO/packages/coding-agent/dist/cli.js"
 export MOCK_PORT=${MOCK_PORT:-18555}
 export HOME=$H
-export RUSTUP_HOME=/home/azureuser/.rustup
-export PATH=${BENCH_PATH:-/home/azureuser/.cache/.bun/bin:/fast/home/.local/share/fnm/node-versions/v24.22.0/installation/bin:/home/azureuser/.cargo/bin:/home/azureuser/.local/bin:$H/.local/bin:/usr/local/bin:/usr/bin:/bin}
+export RUSTUP_HOME=$REAL_HOME/.rustup
+export PATH=${BENCH_PATH:-$REAL_HOME/.cache/.bun/bin:$NODE_BIN:$REAL_HOME/.cargo/bin:$REAL_HOME/.local/bin:$H/.local/bin:/usr/local/bin:/usr/bin:/bin}
 export GIT_CONFIG_NOSYSTEM=1
 unset ATOMIC_TIMING
 mkdir -p $H/.atomic/agent

@@ -4,7 +4,7 @@
 import http from "node:http";
 import { appendFileSync } from "node:fs";
 const port = Number(process.env.MOCK_PORT ?? 18555);
-const log = process.env.MOCK_LOG ?? `${process.env.RP ?? "/fast/tmp/resume-perf"}/mock-requests.jsonl`;
+const log = process.env.MOCK_LOG ?? `${process.env.RP ?? "/tmp/resume-perf"}/mock-requests.jsonl`;
 let n = 0;
 function sse(res, obj) { res.write(`data: ${JSON.stringify(obj)}\n\n`); }
 http.createServer((req, res) => {
