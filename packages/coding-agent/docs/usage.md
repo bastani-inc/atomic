@@ -120,7 +120,7 @@ The following table lists the everyday commands you use most often:
 | `/clone` | Copy the active branch into a new session |
 | `/compact [INSTRUCTIONS]` | Clear or compact the context window (requires at least two messages; takes over an active auto-compaction) |
 | `/copy` | Copy the viewed agent's last assistant message to your clipboard |
-| `/export [FILE]` | Export to HTML (`atomic-session-SESSION_ID.html` in the current directory by default), or export to JSONL when `FILE` ends in `.jsonl` |
+| `/export [FILE]` | Export to HTML (`atomic-session-SESSION_ID.html` in the current directory by default, or named after the JSONL file on JSONL stores), or export to JSONL when `FILE` ends in `.jsonl` |
 | `/import FILE` | Import an exported `.jsonl` session (asks for confirmation before replacing the current session) |
 | `/share` | Upload `session.jsonl` as a secret GitHub gist using `gh` and print both viewer and gist URLs |
 | `/trust` | Save a [project trust](/security) decision (restart Atomic for a changed decision to apply to the current session) |
@@ -172,7 +172,7 @@ To search or read earlier sessions from inside a conversation, use `history://`.
 
 ## Export and share sessions {#exporting-and-sharing-sessions}
 
-- **Export to HTML or JSONL:** Run `/export [FILE]`. Without a filename, Atomic writes `atomic-session-SESSION_ID.html` in the current directory. Pass a path ending in `.jsonl` (case-insensitive) to export the active branch as JSONL. Wrap paths containing spaces in matching quotes (`"..."` or `'...'`). In exported HTML, press `T` to toggle thinking blocks, `O` to toggle tool output, and `H` to show hidden custom messages.
+- **Export to HTML or JSONL:** Run `/export [FILE]`. Without a filename, Atomic writes `atomic-session-SESSION_ID.html` in the current directory (or `atomic-session-SESSION_FILE.html`, named after the JSONL file, on JSONL stores). Pass a path ending in `.jsonl` (case-insensitive) to export the active branch as JSONL. Wrap paths containing spaces in matching quotes (`"..."` or `'...'`). In exported HTML, press `T` to toggle thinking blocks, `O` to toggle tool output, and `H` to show hidden custom messages.
 - **Import a JSONL export:** Run `/import FILE`. Atomic asks for confirmation before replacing the current session.
 - **Share with `/share`:** Exports a copy of the session as `session.jsonl` (stripping worktree snapshot contents and large tool-output blobs), uploads it as a secret GitHub gist with `gh`, and prints both:
   - **`Share URL`:** Opens the gist in `https://bastani.ai/session/` (override with [`ATOMIC_SHARE_VIEWER_URL`](/environment-variables)).

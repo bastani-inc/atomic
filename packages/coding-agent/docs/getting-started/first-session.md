@@ -111,7 +111,7 @@ By default, Atomic provides the model with these core coding tools (see [Built-i
 On native Windows, `powershell` is also enabled when a PowerShell executable is available. Built-in integration tools—including `subagent`, `intercom`, `web_search`, and `fetch_content`—are enabled alongside the coding tools by default. Run `/tools` anytime to list every active tool.
 
 <Note>
-Atomic runs in your current working directory and edits files or runs shell commands with your OS permissions. Work inside a Git repository (or enable [Worktree snapshots](/worktree-snapshots)) for easy rollback, and review [Security](/security) for trust boundaries.
+Atomic runs in your current working directory and edits files or runs shell commands with your OS permissions. Work inside a Git repository (or use [Worktree snapshots](/worktree-snapshots)) for easy rollback, and review [Security](/security) for trust boundaries.
 </Note>
 
 ## Troubleshoot your first session

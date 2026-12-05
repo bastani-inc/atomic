@@ -258,7 +258,7 @@ For tool `wait` options and `kill({ id })`, see [Background history searches](/b
 
 ## Session storage {#session-storage}
 
-Atomic saves sessions automatically in `~/.atomic/workflows/journal.sqlite` by default. Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage. See [Session storage](/storage) to switch session storage options, share PostgreSQL across machines, or migrate sessions between stores, and [Worktree snapshots](/worktree-snapshots) to configure snapshot storage.
+Atomic saves sessions automatically in `~/.atomic/workflows/journal.sqlite` by default. See [Session storage](/storage) to switch session storage options, share PostgreSQL across machines, or migrate sessions between stores, and see [Worktree snapshots](/worktree-snapshots) for repository snapshots.
 
 - **Sessions from older releases:** With the default SQLite store, legacy JSONL sessions in `~/.atomic/agent/sessions` still appear in `/resume` and `--continue`. Opening one imports a copy into SQLite and leaves the original file untouched.
 - **Project settings:** Project session storage settings apply after you [trust the project](/security). New sessions use the project store, while resumed sessions remain in their original store.

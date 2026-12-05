@@ -77,7 +77,7 @@ Because every session is a tree of entries, you can explore alternatives without
 - **Fork or clone (`/fork`, `/clone`):** Start a new session from an earlier user message (`/fork`) or copy your active branch (`/clone`).
 - **Subagent sessions:** [Subagents](/subagents) run in child sessions—either fresh or forked from your conversation—saved in the same store so you can inspect, resume, and export them alongside your main session.
 - **Session storage:** By default, Atomic keeps conversations in a local SQLite database (`~/.atomic/workflows/journal.sqlite`) with fast search and session history recall. You can switch to per-session JSONL files or a shared PostgreSQL database to resume sessions across machines. See [Session storage](/storage).
-- **Worktree snapshots and snapshot storage:** In Git repositories, Atomic can save workspace state alongside session turns so resuming—locally or on another machine—can restore matching files and run `.atomic/blueprint.yaml` setup steps. Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage. See [Worktree snapshots](/worktree-snapshots) and [Resume on any machine](/guides/resume-on-any-machine).
+- **Worktree snapshots:** In Git repositories, Atomic can save workspace state alongside session turns so resuming—locally or on another machine—can restore matching files and run `.atomic/blueprint.yaml` setup steps. See [Worktree snapshots](/worktree-snapshots) and [Resume on any machine](/guides/resume-on-any-machine).
 
 ## Context limits and compaction
 

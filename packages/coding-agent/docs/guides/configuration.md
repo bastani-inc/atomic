@@ -17,7 +17,7 @@ You can edit either settings file by hand or run `/settings` inside an interacti
 | Custom models, local servers, proxies, overrides, and remote compactors | `~/.atomic/agent/models.json` | [Configure custom models](/models) |
 | Persistent preferences, tools, compaction, retries, and themes | `~/.atomic/agent/settings.json` and `.atomic/settings.json` | [Settings reference](/settings) |
 | Local SQLite, JSONL, or shared PostgreSQL session storage | `storage` or `sessions.storage`, or `atomic storage join` | [Session storage](/storage) |
-| Workspace snapshot storage | `snapshots` in `settings.json` | [Worktree snapshots](/worktree-snapshots) |
+| Worktree snapshots | `snapshots` in `settings.json` | [Worktree snapshots](/worktree-snapshots) |
 | Keyboard shortcuts | `~/.atomic/agent/keybindings.json` | [Keybindings](/keybindings) |
 | One-run overrides for a single command | CLI flags (`--model`, `--models`, `--tools`, `--storage`) | [CLI reference](/reference/cli) |
 | Process, CI, terminal, and diagnostic overrides | `ATOMIC_*` environment variables | [Environment variables](/environment-variables) |
@@ -34,7 +34,7 @@ Set `ATOMIC_CODING_AGENT_DIR` to relocate `~/.atomic/agent/`. On Windows, the de
 
 | Path | Purpose |
 | --- | --- |
-| `~/.atomic/agent/settings.json` | Global preferences, defaults, tools, session storage, snapshot storage, compaction, and packages ([Settings reference](/settings)) |
+| `~/.atomic/agent/settings.json` | Global preferences, defaults, tools, session storage, snapshots, compaction, and packages ([Settings reference](/settings)) |
 | `~/.atomic/agent/auth.json` | Saved OAuth tokens and API keys from `/login` and `atomic auth login` ([Model providers](/providers)) |
 | `~/.atomic/agent/models.json` | Custom chat, classifier, and compactor models, proxies, and overrides ([Configure custom models](/models)) |
 | `~/.atomic/agent/models-store.json` | Cached provider model catalogs refreshed in the background |
@@ -48,7 +48,7 @@ Set `ATOMIC_CODING_AGENT_DIR` to relocate `~/.atomic/agent/`. On Windows, the de
 | `~/.atomic/agent/worktree-snapshots/` | Local restored worktrees and snapshot cache ([Worktree snapshots](/worktree-snapshots)) |
 | `~/.atomic/agent/bin/`, `cache/` | Managed helper binaries (`fd`, `rg`, portable Git) and extension compile cache |
 | `~/.atomic/agent/atomic-debug.log` | Debug event log and `/debug` dumps ([Diagnostics and debugging](/development#debugging)) |
-| `~/.atomic/workflows/journal.sqlite` | Default local SQLite database for sessions ([SQLite storage](/storage/sqlite)) |
+| `~/.atomic/workflows/journal.sqlite` | Default local SQLite database for sessions and snapshots ([SQLite storage](/storage/sqlite)) |
 | `~/.atomic/web-search.json` | Web-access search provider settings and shortcuts ([Web access](/web-access)) |
 
 ### Project files (`.atomic/` and repository root)
@@ -164,7 +164,7 @@ Resulting settings for the project:
 
 - **Settings file rejected at startup:** Check for trailing commas or `//` comments—`settings.json` must be strict JSON. Add `"$schema"` at the top so your editor flags syntax and key errors immediately.
 - **Project `.atomic/settings.json` doesn't apply:** Confirm the project is trusted (`/trust` in interactive mode, or `--approve` in print mode), and check that the setting isn't global-only in [Settings reference](/settings).
-- **Unexpected session storage behavior after setting project `storage`:** Remember that `storage` and `sessions.storage` replace as whole objects rather than merging field by field, and project `storage` doesn't change Intercom's multi-node routing. Run `atomic storage status` to inspect which selection won. Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage (see [Session storage](/storage) and [Worktree snapshots](/worktree-snapshots)).
+- **Unexpected session storage behavior after setting project `storage`:** Remember that `storage` and `sessions.storage` replace as whole objects rather than merging field by field, and project `storage` doesn't change Intercom's multi-node routing. Run `atomic storage status` to inspect which selection won.
 
 ## Next steps
 
