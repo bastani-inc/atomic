@@ -31,6 +31,7 @@ import {
 	saveSnapshot,
 	snapshotHead,
 	snapshotStatus,
+	verifyLocalBaseCache,
 } from "../../src/index.ts";
 
 export const publicSnapshotFunctions = [
@@ -44,6 +45,7 @@ export const publicSnapshotFunctions = [
 	saveSnapshot,
 	snapshotHead,
 	snapshotStatus,
+	verifyLocalBaseCache,
 ] as const;
 
 export const entryTypes: readonly string[] = [SNAPSHOT_POINTER_CUSTOM_TYPE, LEGACY_SNAPSHOT_TOMBSTONE_TYPE];

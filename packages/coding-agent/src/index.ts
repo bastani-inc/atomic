@@ -80,6 +80,7 @@ export {
 export { CACHE_WARMING_MODES, type CacheWarmingMode } from "./core/settings-manager.ts";
 export { SettingsFileChangedError } from "./core/settings-storage.ts";
 export { type ParsedSlashCommand, parseSlashCommand } from "./core/slash-commands.js";
+export { verifyLocalBaseCache } from "./core/snapshots/base-image.js";
 // Worktree snapshots: the documented SDK functions, their options and reports, the error, and the mount hook.
 export {
 	type AgentSessionCloseOptions,

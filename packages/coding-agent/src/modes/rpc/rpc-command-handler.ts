@@ -928,7 +928,7 @@ export function createRpcCommandHandler({
 				}
 				return createRpcSuccessResponse(id, "save_snapshot", report);
 			}
-			case "list_snapshot_generations": {
+			case "list_snapshots": {
 				try {
 					const sdkOptions = (session as unknown as { _snapshotsOptions?: SnapshotSdkOptions })._snapshotsOptions;
 					const listed = await listSnapshotGenerations({
@@ -937,9 +937,9 @@ export function createRpcCommandHandler({
 						agentDir: runtimeHost.services.agentDir,
 						snapshots: { ...(sdkOptions ?? {}), ...(rpcSnapshotsOverride ?? {}) },
 					});
-					return createRpcSuccessResponse(id, "list_snapshot_generations", listed);
+					return createRpcSuccessResponse(id, "list_snapshots", listed);
 				} catch (error) {
-					return createRpcErrorResponse(id, "list_snapshot_generations", formatRpcErrorMessage(error), error);
+					return createRpcErrorResponse(id, "list_snapshots", formatRpcErrorMessage(error), error);
 				}
 			}
 			case "rollback_snapshot": {

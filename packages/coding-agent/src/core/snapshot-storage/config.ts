@@ -52,6 +52,15 @@ export const ENV_SNAPSHOTS_SETTINGS_SOURCES = "ATOMIC_SNAPSHOTS_SETTINGS_SOURCES
 export function parseAllowedSettingsSources(
 	env: NodeJS.ProcessEnv | undefined,
 ): ReadonlySet<SnapshotSettingLayer> | undefined {
+	if (env?.ATOMIC_SETTINGS_SOURCES?.trim()) {
+		throw new SnapshotConfigError({
+			code: "invalid-setting",
+			source: "env",
+			field: "ATOMIC_SETTINGS_SOURCES",
+			summary: `ATOMIC_SETTINGS_SOURCES was renamed ${ENV_SNAPSHOTS_SETTINGS_SOURCES}, so no snapshot settings are read until it is moved`,
+			hint: `Set ${ENV_SNAPSHOTS_SETTINGS_SOURCES}=${env.ATOMIC_SETTINGS_SOURCES.trim()} and unset ATOMIC_SETTINGS_SOURCES.`,
+		});
+	}
 	const raw = env?.[ENV_SNAPSHOTS_SETTINGS_SOURCES]?.trim();
 	if (!raw) return undefined;
 	const allowed = new Set<SnapshotSettingLayer>();

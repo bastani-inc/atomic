@@ -358,6 +358,10 @@ export async function main(argv: string[], options?: MainOptions) {
 		...(parsed.snapshotsEnabled !== undefined ? { enabled: parsed.snapshotsEnabled } : {}),
 		...(parsed.snapshotsStorage !== undefined ? { storage: parsed.snapshotsStorage } : {}),
 		...(parsed.snapshotsCredentialFile !== undefined ? { credentialFile: parsed.snapshotsCredentialFile } : {}),
+		...(parsed.snapshotsBaseStorage !== undefined ? { baseStorage: parsed.snapshotsBaseStorage } : {}),
+		...(parsed.snapshotsBaseCredentialFile !== undefined
+			? { baseCredentialFile: parsed.snapshotsBaseCredentialFile }
+			: {}),
 		...(parsed.snapshotsChain !== undefined ? { chain: parsed.snapshotsChain } : {}),
 		...(parsed.snapshotsEngine !== undefined ? { engine: parsed.snapshotsEngine as BlockdiffEngine } : {}),
 	});

@@ -48,6 +48,12 @@ export function buildInteractiveEngineArgs(
 		"--snapshots-credential-file",
 		parsed.snapshotsCredentialFile === undefined ? undefined : resolvePath(parsed.snapshotsCredentialFile),
 	);
+	appendValue(args, "--snapshots-base-storage", parsed.snapshotsBaseStorage);
+	appendValue(
+		args,
+		"--snapshots-base-credential-file",
+		parsed.snapshotsBaseCredentialFile === undefined ? undefined : resolvePath(parsed.snapshotsBaseCredentialFile),
+	);
 	appendValue(args, "--snapshots-chain", parsed.snapshotsChain);
 	appendValue(args, "--snapshots-engine", parsed.snapshotsEngine);
 	appendValue(args, "--provider", parsed.provider);

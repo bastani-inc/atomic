@@ -43,7 +43,7 @@ import {
 import { projectTrust } from "../core/storage/storage-status.js";
 
 const HELP = `Usage:
-  ${APP_NAME} snapshots status [--check] [--json] [--worktree <dir>] [--snapshots | --no-snapshots] [--storage <url>] [--base-storage <url>] [--chain <key>]
+  ${APP_NAME} snapshots status [--check] [--json] [--worktree <dir>] [--snapshots | --no-snapshots] [--storage <url>] [--base-storage <url>] [--chain <chain-id>]
   ${APP_NAME} snapshots on [--storage <url>] [--project]
   ${APP_NAME} snapshots off [--project]
   ${APP_NAME} snapshots storage <url> [--project]
@@ -51,13 +51,13 @@ const HELP = `Usage:
   ${APP_NAME} snapshots base ensure <baseId> [--verify-base] [--storage <url>] [--base-storage <url>] [--json]
   ${APP_NAME} snapshots base seed <file|baseId> [--storage <url>] [--base-storage <url>] [--json]
   ${APP_NAME} snapshots base verify [--force] [--json]
-  ${APP_NAME} snapshots init --base <baseId> [--worktree <dir>] [--chain <key>] [--image <path>] [--storage <url>] [--base-storage <url>] [--json]
-  ${APP_NAME} snapshots save [--worktree <dir>] [--chain <key>] [--new-chain] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--engine <mode>] [--json]
-  ${APP_NAME} snapshots restore [--chain <key>] [--generation <n>] [--force] [--expect <json|str>] [--mount-helper <path>] [--from-chain <src> --new-chain] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
-  ${APP_NAME} snapshots head [--worktree <dir>] [--chain <key>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
-  ${APP_NAME} snapshots list [--worktree <dir>] [--chain <key>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
-  ${APP_NAME} snapshots rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--chain <key>] [--force] [--expect <json|str>] [--mount-helper <path>] [--into <dir>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
-  ${APP_NAME} snapshots fork (--from-chain <src> [--generation <n>] | --new-chain) [--chain <target>] [--from-storage <url>] [--from-credential-file <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--into <dir>] [--json]
+  ${APP_NAME} snapshots init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--storage <url>] [--base-storage <url>] [--json]
+  ${APP_NAME} snapshots save [--worktree <dir>] [--chain <chain-id>] [--new-chain] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--engine <mode>] [--json]
+  ${APP_NAME} snapshots restore [--chain <chain-id>] [--generation <n>] [--force] [--expect <json|str>] [--mount-helper <path>] [--from-chain <chain-id> --new-chain] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
+  ${APP_NAME} snapshots head [--worktree <dir>] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
+  ${APP_NAME} snapshots list [--worktree <dir>] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
+  ${APP_NAME} snapshots rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--chain <chain-id>] [--force] [--expect <json|str>] [--mount-helper <path>] [--into <dir>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
+  ${APP_NAME} snapshots fork (--from-chain <chain-id> [--generation <n>] | --new-chain) [--chain <new-chain-id>] [--from-storage <url>] [--from-credential-file <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--into <dir>] [--json]
   ${APP_NAME} snapshots collect [--dry-run] [--grace <seconds>] [--force] [--storage <url>] [--json]
 
 Commands:
@@ -76,7 +76,7 @@ Commands:
   save     Quiesce the worktree image, compute chunked .bdiff against its base, upload durably, and
            advance the fenced chain head. Pass --new-chain to recover when a head is missing.
   restore  Download the verified base + chunks, apply onto a reflink clone of the base, and mount.
-           Pass --generation <n> to restore a specific generation, or --from-chain <src> --new-chain to fork.
+           Pass --generation <n> to restore a specific generation, or --from-chain <chain-id> --new-chain to fork.
            Pass --force to replace a local image that has unsaved changes.
   head     Show whether this worktree matches the stored chain head, with the head's metadata (including attestation).
   list     List every retained generation on a chain (plus store head summary and attestation).
@@ -91,6 +91,8 @@ Options:
                         without making it your shell's current directory.
   --base-storage <url>  Separate snapshot storage for shared prepared bases (default: --storage).
   --base-credential-file <path>  Credential file for --base-storage.
+  --from-storage <url>  (fork) Read the source chain from other storage.
+  --from-credential-file <path>  (fork) Credential file for --from-storage; it needs --from-storage.
 `;
 
 export interface SnapshotsCommandContext {
@@ -229,7 +231,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			else if (arg === "--storage" || arg === "--snapshots-storage") {
 				cliLayer.storage = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-storage") {
+			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
 				cliLayer.baseStorage = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--chain" || arg === "--snapshots-chain") {
@@ -238,7 +240,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
 				cliLayer.credentialFile = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-credential-file") {
+			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
 				cliLayer.baseCredentialFile = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--mount-helper" || arg === "--snapshots-mount-helper") {
@@ -457,6 +459,25 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			{ requireStorageWhenEnabled: false },
 		);
 		out(`Snapshots turned on in ${scope} settings (storage: ${effective.storage}).`);
+		if (effective.active) {
+			let problem: string | undefined;
+			try {
+				const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(effective, context.env));
+				try {
+					const probe = await probeSnapshotStorage(store);
+					if (!probe.ok) problem = probe.message;
+				} finally {
+					await store.close();
+				}
+			} catch (error) {
+				problem = errorPayload(error).message;
+			}
+			if (problem !== undefined) {
+				errOut(
+					`Warning: Atomic can't use this storage yet, so nothing is saved until it can: ${problem} Check again with \`${APP_NAME} snapshots status --check\`.`,
+				);
+			}
+		}
 		if (!effective.active) {
 			out(
 				`Requested: on (${formatSnapshotSettingSource(effective.enabledSource, { agentDir: context.agentDir, cwd: context.cwd })}) · Snapshots: off, nothing is being saved`,
@@ -565,10 +586,10 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
 					credFileOverride = parseFlagValue(args, i, arg);
 					i += 1;
-				} else if (arg === "--base-storage") {
+				} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
 					baseStorageOverride = parseFlagValue(args, i, arg);
 					i += 1;
-				} else if (arg === "--base-credential-file") {
+				} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
 					baseCredFileOverride = parseFlagValue(args, i, arg);
 					i += 1;
 				} else if (arg === "--help" || arg === "-h") {
@@ -663,10 +684,10 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
 					credFileOverride = parseFlagValue(args, i, arg);
 					i += 1;
-				} else if (arg === "--base-storage") {
+				} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
 					baseStorageOverride = parseFlagValue(args, i, arg);
 					i += 1;
-				} else if (arg === "--base-credential-file") {
+				} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
 					baseCredFileOverride = parseFlagValue(args, i, arg);
 					i += 1;
 				} else if (arg === "--help" || arg === "-h") {
@@ -756,10 +777,10 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
 				credFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-storage") {
+			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
 				baseStorageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-credential-file") {
+			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
 				baseCredFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--help" || arg === "-h") {
@@ -828,10 +849,10 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
 				credFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-storage") {
+			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
 				baseStorageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-credential-file") {
+			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
 				baseCredFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--mount-helper" || arg === "--snapshots-mount-helper") {
@@ -903,10 +924,10 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
 				credFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-storage") {
+			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
 				baseStorageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-credential-file") {
+			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
 				baseCredFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--help" || arg === "-h") {
@@ -961,10 +982,10 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
 				credFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-storage") {
+			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
 				baseStorageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-credential-file") {
+			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
 				baseCredFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--help" || arg === "-h") {
@@ -1057,10 +1078,10 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
 				credFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-storage") {
+			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
 				baseStorageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-credential-file") {
+			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
 				baseCredFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--help" || arg === "-h") {
@@ -1163,10 +1184,10 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
 				credFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-storage") {
+			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
 				baseStorageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-credential-file") {
+			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
 				baseCredFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--into") {
@@ -1183,7 +1204,10 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			}
 		}
 		if (!fromChain && !newChainFlag) {
-			throw new SnapshotsUsageError(`"${APP_NAME} snapshots fork" needs --from-chain <src> or --new-chain`);
+			throw new SnapshotsUsageError(`"${APP_NAME} snapshots fork" needs --from-chain <chain-id> or --new-chain`);
+		}
+		if (fromCredFile !== undefined && fromStorage === undefined) {
+			throw new SnapshotsUsageError("--from-credential-file needs --from-storage <url>");
 		}
 		try {
 			const forked = await forkSnapshot({
@@ -1279,10 +1303,10 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
 				credFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-storage") {
+			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
 				baseStorageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-credential-file") {
+			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
 				baseCredFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--help" || arg === "-h") {
@@ -1295,7 +1319,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 
 		// Support `atomic snapshots restore --from-chain X [--generation N] --new-chain` fork form!
 		if (fromChain || newChainFlag) {
-			if (!fromChain) throw new SnapshotsUsageError("--new-chain on restore needs --from-chain <src>");
+			if (!fromChain) throw new SnapshotsUsageError("--new-chain on restore needs --from-chain <chain-id>");
 			try {
 				const forked = await forkSnapshot({
 					fromChain,
