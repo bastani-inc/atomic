@@ -4,23 +4,29 @@ sidebarTitle: "RPC extension UI"
 description: "Handle extension dialogs, notifications, status bars, widgets, questionnaires, and OAuth prompts over the RPC transport."
 ---
 
-Extensions request user interaction through `ctx.ui.select()`, `ctx.ui.confirm()`, and related methods. Provider OAuth logins started with `login_provider` (`authType: "oauth"`) use the same `extension_ui_request` and `extension_ui_response` sub-protocol. For process startup, framing, and typed client code, see [Drive Atomic over RPC](/rpc), [RPC protocol reference](/rpc/protocol), and [Connect with RPC clients](/rpc/examples).
+This guide is for developers building RPC clients that display extension prompts, status bars, notifications, widgets, or interactive OAuth sign-in flows. By the end of this page, you can handle every `extension_ui_request` method on stdout, send valid `extension_ui_response` frames on stdin, and opt in to `ask_user_question` questionnaires.
+
+For process startup, framing, and shutdown, see [Drive Atomic over RPC](/rpc). For TypeScript `RpcClient` and Node.js examples, see [Connect with RPC clients](/rpc/examples). For all non-UI RPC commands and events, see [RPC protocol reference](/rpc/protocol).
 
 ## Extension UI protocol {#extension-ui-protocol}
 
+Extensions request user interaction through `ctx.ui.select()`, `ctx.ui.confirm()`, and related methods. Provider OAuth sign-ins started with `login_provider` (`authType: "oauth"`) use the same `extension_ui_request` and `extension_ui_response` sub-protocol.
+
 Extension UI requests fall into three categories:
 
-- **Dialog methods** (`select`, `confirm`, `input`, `editor`, and `questionnaire` when the client [opted in](/rpc/protocol#set_extension_ui_capabilities)): emit an `extension_ui_request` on stdout and wait until the client sends an `extension_ui_response` on stdin with the matching `id`.
-- **Fire-and-forget UI methods** (`cancel`, `notify`, `setStatus`, `setWidget`, `setTitle`, `set_editor_text`): emit an `extension_ui_request` on stdout and expect no response. Handle `cancel` by closing its matching dialog; other methods update your display.
-- **OAuth login methods** (`oauth_auth`, `oauth_device_code`, `oauth_progress`, `oauth_info`, `oauth_prompt`, `oauth_select`, `oauth_manual_code`, `oauth_manual_code_cancel`): drive interactive OAuth sign-in during `login_provider`. `oauth_prompt`, `oauth_select`, and `oauth_manual_code` expect an `extension_ui_response` with `value`; the other OAuth methods are fire-and-forget.
+- **Dialog methods (`select`, `confirm`, `input`, `editor`, and `questionnaire` when the client [opted in](/rpc/protocol#set_extension_ui_capabilities)):** Emit an `extension_ui_request` on stdout and wait until the client sends an `extension_ui_response` on stdin with the matching `id`.
+- **Fire-and-forget UI methods (`cancel`, `notify`, `setStatus`, `setWidget`, `setTitle`, `set_editor_text`):** Emit an `extension_ui_request` on stdout and expect no response. Handle `cancel` by closing its matching dialog; other methods update your display.
+- **OAuth sign-in methods (`oauth_auth`, `oauth_device_code`, `oauth_progress`, `oauth_info`, `oauth_prompt`, `oauth_select`, `oauth_manual_code`, `oauth_manual_code_cancel`):** Drive interactive OAuth sign-in during `login_provider`. `oauth_prompt`, `oauth_select`, and `oauth_manual_code` expect an `extension_ui_response` with `value`; the other OAuth methods are fire-and-forget.
 
 <Note>
-When a standard dialog (`select`, `confirm`, `input`, `editor`, or `questionnaire`) carries a `timeout` (in milliseconds) or an `AbortSignal`, Atomic resolves it automatically with its default value (`undefined` for `select`/`input`/`editor`, `false` for `confirm`, `{ answers: [], cancelled: true }` for `questionnaire`) if the timeout expires or the signal aborts, and sends a matching `cancel` notification. Clients do not need to run their own timers. Note that `editor` does not serialize `timeout` on the wire request even though Atomic still enforces `opts.timeout` locally and emits `cancel` if it expires.
+When a standard dialog (`select`, `confirm`, `input`, `editor`, or `questionnaire`) carries a `timeout` (in milliseconds) or an `AbortSignal`, Atomic resolves it automatically with its default value (`undefined` for `select`, `input`, and `editor`; `false` for `confirm`; `{ answers: [], cancelled: true }` for `questionnaire`) if the timeout expires or the signal aborts, and sends a matching `cancel` notification. Clients don't need their own timers. Although `editor` doesn't serialize `timeout` on the wire request, Atomic still enforces `opts.timeout` locally and emits `cancel` if it expires.
 </Note>
 
 ## Unsupported and degraded methods in plain RPC mode
 
 In RPC mode, `ctx.mode` is `"rpc"` and `ctx.hasUI` is `true` because dialog and fire-and-forget methods work through this protocol. Guard terminal-only features such as `ctx.ui.custom()` with `ctx.mode === "tui"`.
+
+The following table lists how terminal-only `ctx.ui` methods behave in plain headless RPC mode:
 
 | Method or property | Behavior in plain RPC mode |
 | --- | --- |
@@ -32,20 +38,22 @@ In RPC mode, `ctx.mode` is `"rpc"` and `ctx.hasUI` is `true` because dialog and 
 | `getEditorText()` | Returns `""`. |
 | `getEditorComponent()` | Returns `undefined`. |
 | `pasteToEditor(text)` | Delegates to `setEditorText(text)` without paste-collapse handling. |
-| `getFooterDataProvider()` | Returns a stub (`getGitBranch() -> null`, `getExtensionStatuses() -> empty Map`, `getAvailableProviderCount() -> 1`, `onBranchChange() -> no-op unsubscribe`). |
-| `getHostCustomUiState()`, `focusHostInlineCustomUi()` | Returns `{ blockingInlineCustomUiDepth: 0, blockingInlineCustomUiActive: false }`; `focusHostInlineCustomUi()` returns `false`. |
+| `getFooterDataProvider()` | Returns a stub (`getGitBranch()` returns `null`, `getExtensionStatuses()` returns an empty `Map`, `getAvailableProviderCount()` returns `1`, and `onBranchChange()` returns a no-op unsubscribe). |
+| `getHostCustomUiState()`, `focusHostInlineCustomUi()` | `getHostCustomUiState()` returns `{ blockingInlineCustomUiDepth: 0, blockingInlineCustomUiActive: false }`; `focusHostInlineCustomUi()` returns `false`. |
 | `setToolsExpanded()`, `getToolsExpanded()`, `getChatRenderSettings()` | Stores tool-expansion state locally (matching `getChatRenderSettings().toolOutputExpanded`; not sent over the wire). `hideThinkingBlock` is `false`. |
-| `getAllThemes()`, `getTheme()`, `setTheme()` | Returns `[]`, `undefined`, and `{ success: false, error: "Theme switching not supported in RPC mode" }`. |
+| `getAllThemes()`, `getTheme()`, `setTheme()` | Return `[]`, `undefined`, and `{ success: false, error: "Theme switching not supported in RPC mode" }`. |
 
 ## Extension UI requests (stdout)
 
 Every request includes `type: "extension_ui_request"`, a unique `id`, and a `method`. A later `cancel` request repeats the `id` of the dialog it cancels.
 
-Requests can overlap. If your client shows one dialog at a time, queue incoming dialogs instead of replacing the active one. When a `cancel` arrives for a queued dialog, remove it without showing it or sending a response.
+Requests can overlap. If your client shows one dialog at a time, queue incoming dialogs instead of replacing the active one. When a `cancel` arrives for a queued dialog, remove it from your queue without showing it or sending a response.
 
 ### select
 
-Prompt the user to pick one option from a list. If `timeout` expires, Atomic resolves with `undefined` and sends `cancel`.
+Prompts the user to pick one option from a list. If `timeout` expires, Atomic resolves with `undefined` and sends `cancel`.
+
+Example request:
 
 ```json
 {
@@ -62,7 +70,9 @@ Expected response: `extension_ui_response` with `value` (the selected option str
 
 ### confirm
 
-Prompt the user for yes/no confirmation.
+Prompts the user for yes/no confirmation.
+
+Example request:
 
 ```json
 {
@@ -79,7 +89,9 @@ Expected response: `extension_ui_response` with `confirmed: true` or `false`, or
 
 ### input
 
-Prompt the user for single-line text.
+Prompts the user for single-line text.
+
+Example request:
 
 ```json
 {
@@ -95,7 +107,9 @@ Expected response: `extension_ui_response` with `value` (the entered string) or 
 
 ### editor
 
-Open a multi-line text editor with optional prefilled text.
+Opens a multi-line text editor with optional prefilled text.
+
+Example request:
 
 ```json
 {
@@ -111,7 +125,9 @@ Expected response: `extension_ui_response` with `value` (the edited string) or `
 
 ### cancel
 
-Close the dialog (`select`, `confirm`, `input`, `editor`, or `questionnaire`) with the matching `id` and stop reading input for it. The request has already ended on the agent side, so do not send a response. Ignore a `cancel` for a dialog that is already closed.
+Closes the dialog (`select`, `confirm`, `input`, `editor`, or `questionnaire`) with the matching `id` and stops reading input for it. The request has already ended on the agent side, so don't send a response. Ignore a `cancel` for a dialog that is already closed.
+
+Example request:
 
 ```json
 {
@@ -121,9 +137,11 @@ Close the dialog (`select`, `confirm`, `input`, `editor`, or `questionnaire`) wi
 }
 ```
 
-### questionnaire
+### questionnaire {#questionnaire}
 
-Represents one `ask_user_question` tool call: one to four questions, each with a short `header`, `options` (`label`, `description`, optional markdown `preview`), and optional `multiSelect`. Sent only when the client enabled the `questionnaire` capability through [`set_extension_ui_capabilities`](/rpc/protocol#set_extension_ui_capabilities); otherwise `ask_user_question` fails in RPC mode because no terminal is attached.
+Represents one `ask_user_question` tool call: one to four questions, each with a short `header`, `options` (`label`, `description`, optional markdown `preview`), and optional `multiSelect`. Atomic sends this request only when the client enabled the `questionnaire` capability through [`set_extension_ui_capabilities`](/rpc/protocol#set_extension_ui_capabilities); otherwise `ask_user_question` fails in RPC mode because no terminal is attached.
+
+Example request:
 
 ```json
 {
@@ -145,24 +163,35 @@ Represents one `ask_user_question` tool call: one to four questions, each with a
 
 Expected response: `extension_ui_response` with `answers` (one entry per answered question) or `cancelled: true`. Each answer specifies `questionIndex`, repeats `question`, and sets `kind`:
 
-- `option`: one of the question's options; `answer` is its `label`.
-- `multi`: for a `multiSelect` question; `answer` is `null` and `selected` lists the chosen labels.
-- `custom`: free text typed instead of an option (single-select questions without previews); `answer` is the text.
-- `chat`: the user chose to discuss instead; `answer` is their text or `null`.
+- `option`: One of the question's options; `answer` is its `label`.
+- `multi`: A `multiSelect` question; `answer` is `null` and `selected` lists the chosen labels.
+- `custom`: Free text typed instead of an option (single-select questions without previews); `answer` is the text.
+- `chat`: The user chose to discuss instead; `answer` is their text or `null`.
+
+Example response:
 
 ```json
 {
   "type": "extension_ui_response",
   "id": "uuid-5",
-  "answers": [{ "questionIndex": 0, "question": "Which storage should runs use?", "kind": "option", "answer": "PostgreSQL" }]
+  "answers": [
+    {
+      "questionIndex": 0,
+      "question": "Which storage should runs use?",
+      "kind": "option",
+      "answer": "PostgreSQL"
+    }
+  ]
 }
 ```
 
-Answers that do not match the questions (such as an unknown option label) are rejected and fail the `ask_user_question` tool call.
+Answers that don't match the questions (such as an unknown option label) are rejected and fail the `ask_user_question` tool call.
 
 ### notify
 
-Display a notification. Fire-and-forget; send no response.
+Displays a notification. Fire-and-forget; send no response. `notifyType` is `"info"`, `"warning"`, or `"error"` (defaults to `"info"` when omitted).
+
+Example request:
 
 ```json
 {
@@ -174,11 +203,11 @@ Display a notification. Fire-and-forget; send no response.
 }
 ```
 
-`notifyType` is `"info"`, `"warning"`, or `"error"` (defaults to `"info"` when omitted).
-
 ### setStatus
 
-Set or clear a status entry in the status bar. Fire-and-forget.
+Sets or clears a status entry in the status bar. Fire-and-forget. Omit `statusText` (or pass `undefined`) to clear the entry for `statusKey`.
+
+Example request:
 
 ```json
 {
@@ -190,11 +219,11 @@ Set or clear a status entry in the status bar. Fire-and-forget.
 }
 ```
 
-Omit `statusText` (or pass `undefined`) to clear the entry for `statusKey`.
-
 ### setWidget
 
-Set or clear a text widget displayed above or below the editor. Fire-and-forget.
+Sets or clears a text widget displayed above or below the editor. Fire-and-forget. Omit `widgetLines` (or pass `undefined`) to clear the widget. `widgetPlacement` is `"aboveEditor"` (default) or `"belowEditor"`. Optional `widgetScroll` (`{ maxHeight: number, maxHeightFraction?: number }`) passes scroll bounds when requested. Plain RPC supports only string arrays; passing a component factory throws `Error("Component-factory widgets are unavailable in this RPC host.")`.
+
+Example request:
 
 ```json
 {
@@ -207,11 +236,11 @@ Set or clear a text widget displayed above or below the editor. Fire-and-forget.
 }
 ```
 
-Omit `widgetLines` (or pass `undefined`) to clear the widget. `widgetPlacement` is `"aboveEditor"` (default) or `"belowEditor"`. Optional `widgetScroll` (`{ maxHeight: number, maxHeightFraction?: number }`) passes scroll bounds when requested. Plain RPC supports only string arrays; passing a component factory throws `Error("Component-factory widgets are unavailable in this RPC host.")`.
-
 ### setTitle
 
-Set the window or tab title. Fire-and-forget.
+Sets the window or tab title. Fire-and-forget.
+
+Example request:
 
 ```json
 {
@@ -224,7 +253,9 @@ Set the window or tab title. Fire-and-forget.
 
 ### set_editor_text
 
-Replace the text in the input editor. Fire-and-forget.
+Replaces the text in the input editor. Fire-and-forget.
+
+Example request:
 
 ```json
 {
@@ -235,13 +266,15 @@ Replace the text in the input editor. Fire-and-forget.
 }
 ```
 
-### OAuth login methods
+### OAuth login methods {#oauth-login-methods}
 
-During [`login_provider`](/rpc/protocol#login_provider) with `"authType": "oauth"`, Atomic emits OAuth UI requests containing `type: "extension_ui_request"`, `id`, `provider`, `loginId`, and `method`:
+During [`login_provider`](/rpc/protocol#login_provider) with `"authType": "oauth"`, Atomic emits OAuth UI requests containing `type: "extension_ui_request"`, `id`, `provider`, `loginId`, and `method`.
 
 <Warning>
-**Do NOT send `cancelled: true` to cancel `oauth_prompt` or `oauth_manual_code`.** Atomic turns `cancelled: true` into `undefined`, and both `oauth_prompt` and `oauth_manual_code` coalesce `undefined` to an empty string (`""`) — submitting an empty answer instead of cancelling the sign-in flow! (Only `oauth_select` receives `undefined`.) To cancel an OAuth login, send [`cancel_login_provider`](/rpc/protocol#cancel_login_provider) with the matching `provider` and `loginId`. Unlike standard dialogs, cancelling an OAuth flow does **not** emit a `method: "cancel"` notification for `oauth_prompt` or `oauth_select` (close any open prompt when you send `cancel_login_provider` or when `login_provider` responds).
+Don't send `cancelled: true` to cancel `oauth_prompt` or `oauth_manual_code`. Atomic converts `cancelled: true` to `undefined`, and both `oauth_prompt` and `oauth_manual_code` coalesce `undefined` to an empty string (`""`), submitting an empty answer instead of cancelling sign-in (only `oauth_select` receives `undefined`). To cancel an OAuth sign-in, send [`cancel_login_provider`](/rpc/protocol#cancel_login_provider) with the matching `provider` and `loginId`. Unlike standard dialogs, cancelling an OAuth flow doesn't emit a `method: "cancel"` notification for `oauth_prompt` or `oauth_select`, so close any open prompt when you send `cancel_login_provider` or when `login_provider` responds.
 </Warning>
+
+The following table lists all eight OAuth UI methods, their payload fields, and whether a response is expected:
 
 | Method | Payload fields | Response expected |
 | --- | --- | --- |
@@ -249,12 +282,12 @@ During [`login_provider`](/rpc/protocol#login_provider) with `"authType": "oauth
 | `oauth_device_code` | `info`: `{ userCode: string, verificationUri: string, openBrowserOnConfirm?: boolean, copyCodeOnConfirm?: boolean, intervalSeconds?: number, expiresInSeconds?: number }` | None (fire-and-forget) |
 | `oauth_progress` | `message: string` | None (fire-and-forget) |
 | `oauth_info` | `message: string`, `links: Array<{ url: string, label?: string }>` | None (fire-and-forget) |
-| `oauth_prompt` | `prompt`: `{ message: string, placeholder?: string, allowEmpty?: boolean }` | `extension_ui_response` with `value: string` (to abort login, send `cancel_login_provider`) |
+| `oauth_prompt` | `prompt`: `{ message: string, placeholder?: string, allowEmpty?: boolean }` | `extension_ui_response` with `value: string` (to abort sign-in, send `cancel_login_provider`) |
 | `oauth_select` | `prompt`: `{ message: string, options: Array<{ id: string, label: string }> }` | `extension_ui_response` with `value` (selected option `id`) or `cancelled: true` (resolves `undefined`) |
-| `oauth_manual_code` | None | `extension_ui_response` with `value: string` (to abort login, send `cancel_login_provider`) |
+| `oauth_manual_code` | None | `extension_ui_response` with `value: string` (to abort sign-in, send `cancel_login_provider`) |
 | `oauth_manual_code_cancel` | None | None (close pending `oauth_manual_code` prompt without responding) |
 
-Concrete wire payloads for each OAuth UI request:
+The following lines show concrete wire payloads for each OAuth UI method:
 
 ```json
 {"type":"extension_ui_request","id":"oa-1","method":"oauth_auth","provider":"anthropic","loginId":"login-1","info":{"url":"https://console.anthropic.com/oauth/authorize?...","instructions":"Open the URL to authorize Atomic."}}
@@ -269,37 +302,54 @@ Concrete wire payloads for each OAuth UI request:
 
 ## Extension UI responses (stdin)
 
-Send responses for dialog methods (`select`, `confirm`, `input`, `editor`, `questionnaire`) and interactive OAuth methods (`oauth_prompt`, `oauth_select`, `oauth_manual_code`). The `id` must match the request.
+Send responses for dialog methods (`select`, `confirm`, `input`, `editor`, `questionnaire`) and interactive OAuth methods (`oauth_prompt`, `oauth_select`, `oauth_manual_code`). Every response must echo the request's `id`.
 
-**Response handling rules:**
+Atomic handles responses according to these rules:
 
 - Responses with an unknown or already-resolved `id` are silently ignored.
-- For `select`, `input`, and `editor`, a non-cancelled response without `value` resolves to `undefined`. `select` does not validate `value` against the original `options` list, so clients should send one of the offered options.
+- For `select`, `input`, and `editor`, a non-cancelled response without `value` resolves to `undefined`. `select` doesn't validate `value` against the original `options` list, so send one of the offered options.
 - For `confirm`, a non-cancelled response without `confirmed` resolves to `false`.
 - For `questionnaire`, see [questionnaire](#questionnaire) for answer validation.
-- For `oauth_prompt` and `oauth_manual_code`, send `value` as a string; to cancel sign-in, send [`cancel_login_provider`](/rpc/protocol#cancel_login_provider) rather than `cancelled: true`.
+- For `oauth_prompt` and `oauth_manual_code`, send `value` as a string; to cancel sign-in, send [`cancel_login_provider`](/rpc/protocol#cancel_login_provider) instead of `cancelled: true`.
 
-### Value response (`select`, `input`, `editor`, `oauth_prompt`, `oauth_select`, `oauth_manual_code`)
+### Value response
+
+Use a value response for `select`, `input`, `editor`, `oauth_prompt`, `oauth_select`, and `oauth_manual_code`:
 
 ```json
 {"type": "extension_ui_response", "id": "uuid-1", "value": "Allow"}
 ```
 
-### Confirmation response (`confirm`)
+### Confirmation response
+
+Use a confirmation response for `confirm`:
 
 ```json
 {"type": "extension_ui_response", "id": "uuid-2", "confirmed": true}
 ```
 
-### Cancellation response (standard dialogs and `oauth_select`)
+### Cancellation response
 
-Dismiss a standard dialog (`select`, `confirm`, `input`, `editor`, or `questionnaire`) or resolve `oauth_select` to `undefined`. Standard dialogs receive `undefined` (for `select`, `input`, `editor`), `false` (for `confirm`), or `{ answers: [], cancelled: true }` (for `questionnaire`). Do not use this to cancel `oauth_prompt` or `oauth_manual_code` — send `cancel_login_provider` instead.
+Use a cancellation response to dismiss a standard dialog (`select`, `confirm`, `input`, `editor`, or `questionnaire`) or resolve `oauth_select` to `undefined`:
 
 ```json
 {"type": "extension_ui_response", "id": "uuid-3", "cancelled": true}
 ```
 
-## See also
+Standard dialogs resolve to `undefined` (for `select`, `input`, and `editor`), `false` (for `confirm`), or `{ answers: [], cancelled: true }` (for `questionnaire`). Don't use `cancelled: true` to cancel `oauth_prompt` or `oauth_manual_code`; send `cancel_login_provider` instead.
+
+## Troubleshooting
+
+Use the following table to resolve common extension UI issues over RPC:
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `ask_user_question` fails in RPC mode without sending a `questionnaire` request | The client didn't opt in to questionnaires after startup. | Send `set_extension_ui_capabilities` with `{ "questionnaire": true }` right after starting the RPC process. |
+| Cancelling an `oauth_prompt` or `oauth_manual_code` submits an empty string | The client sent `{ "cancelled": true }` instead of `cancel_login_provider`. | Send `cancel_login_provider` with the matching `provider` and `loginId`, and close the open prompt immediately. |
+| Extension throws `Component-factory widgets are unavailable in this RPC host.` | The extension passed a component factory to `ctx.ui.setWidget()` under plain RPC. | Pass a `string[]` widget instead, or guard TUI-only components with `ctx.mode === "tui"`. |
+| A second dialog overwrites the active dialog and hangs the first request | Two extensions issued dialogs concurrently. | Queue incoming dialogs in your client and remove queued entries if a matching `cancel` arrives. |
+
+## Next steps
 
 <Columns cols={2}>
   <Card title="Drive Atomic over RPC" href="/rpc">

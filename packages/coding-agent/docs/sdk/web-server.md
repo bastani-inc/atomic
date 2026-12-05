@@ -4,55 +4,77 @@ sidebarTitle: "Stream over HTTP"
 description: "Run Atomic sessions behind a Next.js App Router endpoint and stream newline-delimited JSON output to a browser."
 ---
 
-This guide puts an Atomic agent behind an HTTP endpoint using Next.js App Router. The same pattern works in any long-running Node.js server: keep one session per conversation, start one prompt per request, and stream session events back as newline-delimited JSON (NDJSON).
+This guide is for web developers exposing an Atomic agent behind an HTTP endpoint with Next.js App Router. By the end of this page, you can configure Next.js to load Atomic on the Node.js runtime, reuse one `AgentSession` per conversation, stream newline-delimited JSON (NDJSON) transcript updates to a browser, and lock down the endpoint's tools.
 
-Read [Use the TypeScript SDK](/sdk) first for `createAgentSession()`, `AgentSession`, `AgentSessionRuntime`, and session events. For servers that release idle sessions and rehydrate them on later requests, wrap sessions with `createAgentSessionRuntime()` instead (see [Releasing idle sessions](/sdk#releasing-idle-sessions)).
+This pattern applies to any long-running Node.js server. Read [Use the TypeScript SDK](/sdk) first for `createAgentSession()`, `AgentSession`, and session events. For a host that sleeps sessions and wakes them on fresh machines, pair `createAgentSessionRuntime()` with shared session storage and `session.release()` / `runtime.rehydrate()` (see [Release idle sessions](/sdk#releasing-idle-sessions) and [Configure session storage](/sdk/storage)).
 
-## Prerequisites and setup
+## Before you begin
+
+Before you add the endpoint, confirm that you have:
+
+- Node.js 24.20 or newer (`node --version`).
+- A Next.js 15 or newer App Router app running on a long-lived Node.js server (not Edge or stateless serverless functions).
+- A provider API key configured in your server environment (such as `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`).
+- An authentication helper (`@/lib/auth` in the examples) that identifies the signed-in user for each request.
+
+## Set up Next.js
+
+Follow these steps to install `@bastani/atomic` and configure Next.js so native modules and bundled resources resolve on the Node.js runtime:
 
 <Steps>
   <Step title="Install @bastani/atomic">
-    Atomic requires Node.js 24.20 or newer. Dependency install scripts are not required; if your package manager blocks install scripts, leave them disabled.
+    Install the package. Dependency install scripts aren't required; if your package manager blocks install scripts, leave them disabled:
 
     ```bash
     npm install @bastani/atomic
     ```
   </Step>
   <Step title="Keep Atomic external to the server bundle">
-    Atomic resolves its bundled resources and native modules relative to `node_modules`, so list it in `serverExternalPackages` (Next.js 15 and later):
+    Atomic resolves bundled resources and native modules relative to `node_modules`. Add Atomic's packages to `serverExternalPackages` in `next.config.ts`:
 
     ```typescript
     // next.config.ts
     import type { NextConfig } from "next";
 
     const nextConfig: NextConfig = {
-      serverExternalPackages: ["@bastani/atomic", "@bastani/atomic-natives", "@bastani/atomic-ai"],
+      serverExternalPackages: [
+        "@bastani/atomic",
+        "@bastani/atomic-natives",
+        "@bastani/atomic-ai",
+      ],
     };
 
     export default nextConfig;
     ```
 
-    List any other Atomic packages your server imports directly, including [`@bastani/atomic-storage-postgres`](/libraries/storage-postgres) when storing sessions in PostgreSQL (see [Configure session storage](/sdk/storage)).
+    List any other Atomic packages your server imports directly, including [`@bastani/atomic-storage-postgres`](/libraries/storage-postgres) if you store sessions in PostgreSQL (see [Configure session storage](/sdk/storage)).
   </Step>
-  <Step title="Use the Node.js runtime and Atomic's TypeBox subpath">
-    Every route handler that imports Atomic must run on the Node.js runtime, not Edge:
+  <Step title="Pin the Node.js runtime and Atomic's TypeBox subpath">
+    Add the following export to every route handler that imports Atomic so Next.js runs it on the Node.js runtime instead of Edge:
 
     ```typescript
     export const runtime = "nodejs";
     ```
 
-    Import Atomic only from server code (client components may use `import type` from `@bastani/atomic`, which adds zero bytes to the browser bundle). When defining custom tool schemas, import TypeBox from `@bastani/atomic/typebox` (and its subpaths such as `/value`, `/compile`, and `/format`) so custom formats share Atomic's validation registry.
+    Import Atomic only from server code (client components can use `import type` from `@bastani/atomic`, which adds zero bytes to the browser bundle). When defining custom tool schemas, import TypeBox from `@bastani/atomic/typebox` (and subpaths such as `/value`, `/compile`, and `/format`) so custom formats share Atomic's validation registry.
   </Step>
 </Steps>
 
 ## Keep one session per conversation
 
-An `AgentSession` owns the conversation history, so create one per conversation and reuse it across requests. Store shared state on `globalThis` so `next dev` hot reloads preserve active sessions without leaking them. Restart the dev server after changing session options because existing sessions keep their creation options.
+An `AgentSession` owns its conversation history, so create one per conversation and reuse it across requests. Store shared state on `globalThis` so `next dev` hot reloads keep active sessions alive without leaking them. Restart the dev server after changing session options because existing sessions keep their creation options.
+
+Create `lib/atomic.ts` to manage the shared `ModelRuntime`, conversation map, and clean shutdown on `SIGTERM` and `SIGINT`:
 
 ```typescript
 // lib/atomic.ts
 import "server-only";
-import { type AgentSession, createAgentSession, ModelRuntime, SessionManager } from "@bastani/atomic";
+import {
+  type AgentSession,
+  createAgentSession,
+  ModelRuntime,
+  SessionManager,
+} from "@bastani/atomic";
 
 export const WORKSPACE = process.env.AGENT_WORKSPACE ?? "/srv/agent-workspace";
 
@@ -74,7 +96,7 @@ const state = (shared.atomicState ??= {
 
 function getModelRuntime(): Promise<ModelRuntime> {
   if (!state.modelRuntime) {
-    // Clear cached promise on startup failure so a later request can retry.
+    // Clear the cached promise on startup failure so a later request can retry.
     state.modelRuntime = ModelRuntime.create().catch((error) => {
       state.modelRuntime = undefined;
       throw error;
@@ -92,7 +114,12 @@ export function getConversation(id: string): Promise<Conversation> {
         sessionManager: SessionManager.inMemory(WORKSPACE),
         modelRuntime,
         tools: ["read", "find", "search"],
-        builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+        builtins: {
+          subagents: false,
+          mcp: false,
+          "web-access": false,
+          intercom: false,
+        },
       });
       return { session, busy: false };
     });
@@ -108,7 +135,7 @@ export async function closeConversation(id: string): Promise<void> {
   if (!pending) return;
   const conversation = await pending.catch(() => undefined);
   if (!conversation) return;
-  // Abort active work with pauseQueuedMessages so dispose() does not wait for a running turn.
+  // Abort active work with pauseQueuedMessages so dispose() doesn't wait for a running turn.
   await conversation.session.abort({ pauseQueuedMessages: true });
   await conversation.session.dispose();
 }
@@ -132,11 +159,13 @@ if (!state.shutdownRegistered) {
 Sessions stored on `globalThis` live in one Node.js server process. Run this pattern on a long-lived server with sticky routing per conversation if you scale to multiple instances; short-lived serverless functions discard process memory between requests.
 </Warning>
 
-`SessionManager.inMemory()` keeps history only in RAM. To persist conversations across restarts or share them across servers, pass a SQLite, JSONL, or PostgreSQL `SessionManager` or `sessionStore` (see [Configure session storage](/sdk/storage)). Call `closeConversation()` when a conversation finishes or goes idle, and run `closeAllConversations()` on `SIGTERM`/`SIGINT` so session stores and child processes close cleanly.
+`SessionManager.inMemory()` keeps history only in RAM. To persist conversations across restarts or share them across servers, pass a SQLite, JSONL, or PostgreSQL `SessionManager` or `sessionStore` (see [Configure session storage](/sdk/storage)). Call `closeConversation()` when a conversation finishes or goes idle, and run `closeAllConversations()` on `SIGTERM` and `SIGINT` so session stores and child processes close cleanly.
 
 ## Stream a prompt
 
-This route starts one prompt and streams the assistant's output as NDJSON. `createTranscript()` converts session events into ordered JSON-serializable parts (`text`, `thinking`, and `toolCall` paired with its `result`). Tool calls appear in `message_end` before execution begins and gain their `result` as `tool_execution_update` and `tool_execution_end` arrive, so each line carries the full output so far and the browser replaces its rendered list.
+The route handler starts one prompt and streams the assistant's output as NDJSON. `createTranscript()` converts session events into ordered JSON-serializable parts (`text`, `thinking`, and `toolCall` paired with its `result`). Tool calls appear in `message_end` before execution begins and gain their `result` as `tool_execution_update` and `tool_execution_end` arrive, so each line carries the full output so far and the browser replaces its rendered list.
+
+Create `app/api/chat/route.ts` with the following streaming handler:
 
 ```typescript
 // app/api/chat/route.ts
@@ -155,11 +184,16 @@ export async function POST(request: Request): Promise<Response> {
   const user = await authenticate(request);
   if (!user) return new Response("Unauthorized", { status: 401 });
 
-  const { conversationId, message } = (await request.json()) as { conversationId: string; message: string };
+  const { conversationId, message } = (await request.json()) as {
+    conversationId: string;
+    message: string;
+  };
   const conversation = await getConversation(`${user.id}:${conversationId}`);
   const { session } = conversation;
   if (conversation.busy || session.isStreaming) {
-    return new Response("This conversation is already answering a prompt.", { status: 409 });
+    return new Response("This conversation is already answering a prompt.", {
+      status: 409,
+    });
   }
   if (request.signal.aborted) return new Response(null, { status: 499 });
   conversation.busy = true;
@@ -213,22 +247,27 @@ export async function POST(request: Request): Promise<Response> {
   });
 
   return new Response(stream, {
-    headers: { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-cache" },
+    headers: {
+      "Content-Type": "application/x-ndjson; charset=utf-8",
+      "Cache-Control": "no-cache",
+    },
   });
 }
 ```
 
-Key behaviors:
+This handler enforces five key behaviors:
 
-- **One prompt at a time:** `session.prompt()` rejects while streaming, so the route returns `409` and flips `busy` synchronously to prevent races. To queue prompts instead of rejecting, call `session.prompt(message, { streamingBehavior: "followUp" })`.
-- **Stop on disconnect:** When the browser disconnects or aborts `fetch`, `request.signal` and `cancel()` call `session.abort()`, stopping the current turn and tools while keeping the session reusable.
+- **One prompt at a time:** `session.prompt()` rejects while streaming, so the route returns `409` and sets `busy` synchronously to prevent races. To queue prompts instead of rejecting, call `session.prompt(message, { streamingBehavior: "followUp" })`.
+- **Stop on disconnect:** When the browser disconnects or aborts `fetch`, `request.signal` and `cancel()` call `session.abort()`, stopping the active turn and tools while keeping the session reusable.
 - **Payload throttling:** Each line emits the complete transcript so far. For long responses, throttle updates on a short timer or send incremental diffs.
 - **Structured tool details:** `createTranscript()` returns a tool result's text by default. Pass `createTranscript({ toolResult: (toolName) => (toolName === "todo" ? "details" : "content") })` to emit structured `details` for specific tools.
 - **Error sanitization:** Log raw errors server-side and return generic user-safe messages to the browser.
 
 ## Read the stream in the browser
 
-```tsx
+Create `app/chat/send-message.ts` to decode the NDJSON stream line by line and pass updated `TranscriptPart` arrays to your UI:
+
+```typescript
 // app/chat/send-message.ts
 import type { TranscriptPart } from "@bastani/atomic";
 import type { ChatLine } from "@/app/api/chat/route";
@@ -247,7 +286,9 @@ export async function sendMessage(
   });
   if (!response.ok || !response.body) throw new Error(await response.text());
 
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  const reader = response.body
+    .pipeThrough(new TextDecoderStream())
+    .getReader();
   let buffered = "";
   for (;;) {
     const { value, done } = await reader.read();
@@ -265,20 +306,53 @@ export async function sendMessage(
 }
 ```
 
-Render each part by `type`: `text` and `thinking` hold strings, and a `toolCall` part has `name`, `arguments`, and (once progress or completion arrives) `result` (`content`, `isError`, `isPartial`). Pass an `AbortController` signal to cancel from the UI.
+Render each part by `type`: `text` and `thinking` hold strings, and a `toolCall` part has `name`, `arguments`, and (after progress or completion arrives) `result` (`content`, `isError`, `isPartial`). Pass an `AbortController` signal to cancel an active stream from the UI.
+
+## Verify the endpoint
+
+After starting your Next.js server (`npm run dev`), confirm that the route streams NDJSON lines and finishes with `{"type":"done"}`:
+
+```bash
+curl -N -X POST http://localhost:3000/api/chat \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer AUTH_TOKEN" \
+  -d '{"conversationId":"smoke-1","message":"List the files in this workspace."}'
+```
+
+Replace `AUTH_TOKEN` with a valid credential accepted by your `authenticate()` helper.
+
+Confirm that the output streams one JSON object per line, ending with `{"type":"done"}`:
+
+```json
+{"type":"parts","parts":[{"type":"text","text":"Here are the files..."}]}
+{"type":"done"}
+```
 
 ## Secure the endpoint
 
 <Warning>
-Atomic has [no built-in sandbox](/security#no-built-in-sandbox). Any HTTP route driving an agent session lets callers execute enabled tools with the server process's OS permissions, and `cwd` does not jail file tools to that directory.
+Atomic has [no built-in sandbox](/security#no-built-in-sandbox). Any HTTP route driving an agent session lets callers run enabled tools with the server process's OS permissions, and `cwd` doesn't jail file tools to that directory.
 </Warning>
 
-- **Require authentication** on every route that creates sessions or sends prompts, and scope conversation IDs to the authenticated user.
-- **Allow only needed tools.** `tools` is an allowlist; the example enables only read-only `read`, `find`, and `search`. Omit `bash`, `edit`, and `write` unless the agent must mutate files or run commands. Use `excludedTools` to strip specific tools or `noTools: "all"` to expose none, and omit `ask_user_question` in headless servers. See [Tools](/sdk/reference#tools).
-- **Disable unused builtins.** Turn off `subagents`, `mcp`, `web-access`, and `intercom` via `builtins` when not required.
-- **Choose `cwd` deliberately.** `cwd` sets the starting directory for relative paths and project discovery, but tools can still access absolute paths outside `cwd`. Point `cwd` at a controlled directory, never user input.
-- **Isolate the process** in a container, VM, or restricted OS account whenever callers must not reach other server files or when write/shell tools are enabled. See [Containerization](/containerization).
-- **Keep credentials server-side.** Provider keys live in the server's `ModelRuntime`. Never forward them to browsers or accept raw keys from untrusted clients.
+Apply these safeguards before exposing the endpoint:
+
+- **Require authentication:** Authenticate every route that creates sessions or sends prompts, and scope conversation IDs to the authenticated user (`${user.id}:${conversationId}`).
+- **Allow only needed tools:** `tools` is an allowlist; the example enables only read-only `read`, `find`, and `search`. Omit `bash`, `edit`, and `write` unless the agent must change files or run commands. Use `excludedTools` to strip specific tools or `noTools: "all"` to expose none, and omit `ask_user_question` in headless servers. See [Tools](/sdk/reference#tools).
+- **Disable unused builtins:** Turn off `subagents`, `mcp`, `web-access`, and `intercom` through `builtins` when not required.
+- **Choose `cwd` deliberately:** `cwd` sets the starting directory for relative paths and project discovery, but tools can still access absolute paths outside `cwd`. Point `cwd` at a controlled directory, never user input.
+- **Isolate the process:** Run the server in a container, VM, or restricted OS account whenever callers must not reach other server files or when write or shell tools are enabled. See [Containerization](/containerization).
+- **Keep credentials server-side:** Provider keys live in the server's `ModelRuntime`. Never forward them to browsers or accept raw keys from untrusted clients.
+
+## Troubleshooting
+
+Use the following table to resolve common Next.js and HTTP streaming issues:
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Build or runtime fails trying to bundle native modules or builtin packages | Atomic packages aren't listed in `serverExternalPackages`. | Add `"@bastani/atomic"`, `"@bastani/atomic-natives"`, and `"@bastani/atomic-ai"` (plus any session storage adapter) to `serverExternalPackages` in `next.config.ts`. |
+| Route fails with Edge runtime errors | Next.js bundled the route for Edge instead of Node.js. | Export `export const runtime = "nodejs";` from the route file. |
+| Second request returns `409` while the first is still streaming | Only one prompt can run per `AgentSession` unless queued. | Wait for `{"type":"done"}` before sending the next message, or pass `{ streamingBehavior: "followUp" }`. |
+| Conversation history resets between requests in production | The app runs on stateless serverless functions or across multiple instances without sticky routing or shared session storage. | Run on a long-lived server with sticky routing, or persist sessions in PostgreSQL with `createAgentSessionRuntime()`. |
 
 ## Next steps
 
@@ -293,6 +367,6 @@ Atomic has [no built-in sandbox](/security#no-built-in-sandbox). Any HTTP route 
     Every `createAgentSession()` option, runtime method, error class, and export.
   </Card>
   <Card title="Orchestration" href="/orchestration">
-    Multi-step workflows with codemode and subagents, plus [migrating older workflows](/orchestration/migrating-workflows).
+    Multi-step agent work with codemode and subagents, plus [migrating older workflows](/orchestration/migrating-workflows).
   </Card>
 </Columns>

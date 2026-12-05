@@ -4,14 +4,26 @@ sidebarTitle: "Build TUI components"
 description: "Build custom interactive terminal UI components, overlays, selectors, widgets, and editors for Atomic extensions."
 ---
 
-Extensions and custom tools can render interactive terminal UI (TUI) components with `ctx.ui.custom()`, overlays, widgets, status indicators, and custom editors. For low-level rendering primitives (`TuiMainScreen`, `TuiAltScreen`, `Component`, `Focusable`, `matchesKey`, and built-in primitives), see [`@bastani/atomic-tui`](/libraries/tui). For full Atomic extension contracts (`ToolBlock`, `ExtensionCustomComponent`, advanced `ctx.ui.custom()` options, theme invalidation, debug logging, and host-native dialogs), see [TUI API reference](/tui/reference).
+This guide is for extension authors building interactive terminal UI (TUI) components inside Atomic. By the end of this page, you can show custom dialogs and overlays with `ctx.ui.custom()`, style components with the active theme, and reuse Atomic's built-in patterns for selectors, loaders, widgets, status indicators, footers, and custom editors.
 
-## Using `ctx.ui.custom()`
+For low-level rendering primitives (`TuiMainScreen`, `TuiAltScreen`, `Component`, `Focusable`, `matchesKey`, and layout primitives), see [`@bastani/atomic-tui`](/libraries/tui). For full extension contracts (`ToolBlock`, `ExtensionCustomComponent`, advanced `ctx.ui.custom()` options, theme invalidation, debug logging, and host-native dialogs), see [TUI API reference](/tui/reference).
+
+## Before you begin
+
+Before you build custom TUI components, confirm that you have:
+
+- An Atomic extension entry point (see [Author extensions](/extensions/authoring)).
+- An interactive terminal session (`ctx.mode === "tui"`). Guard terminal-only calls such as `ctx.ui.custom()` with `ctx.mode === "tui"` so your extension degrades cleanly in headless RPC or print mode (see [Handle extension UI over RPC](/rpc/extension-ui)).
+
+## Show a custom component with `ctx.ui.custom()`
 
 Pass a synchronous or `async` component factory (`ExtensionCustomComponent | Promise<ExtensionCustomComponent>`) to `ctx.ui.custom()`. The factory receives `(tui, theme, keybindings, done)`, and `ctx.ui.custom()` resolves with the value you pass to `done()`. Components can also implement `dispose?(): void` for cleanup when dismissed.
 
+The following extension hook opens a custom component on session start and shows the chosen value in a notification:
+
 ```typescript
 atomic.on("session_start", async (_event, ctx) => {
+  if (ctx.mode !== "tui") return;
   const result = await ctx.ui.custom((tui, theme, keybindings, done) => {
     return new MyComponent(theme, done);
   });
@@ -19,35 +31,35 @@ atomic.on("session_start", async (_event, ctx) => {
 });
 ```
 
-Common options for `ctx.ui.custom(factory, options?)`:
+The following table lists the common options accepted by `ctx.ui.custom(factory, options?)`:
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `overlay` | `false` | Mount the component as a floating overlay instead of replacing the editor slot (see [Overlays](#overlays)). |
+| `overlay` | `false` | Mounts the component as a floating overlay instead of replacing the editor slot (see [Show floating overlays](#overlays)). |
 | `overlayOptions` | Centered, max 80 cols | Static `OverlayOptions` object or `() => OverlayOptions` callback evaluated on render. |
-| `onHandle` | — | Receives an `OverlayHandle` for programmatic focus and visibility control. |
-| `handlesCtrlC` | `false` | By default, Atomic closes a custom component on the first `Ctrl+C` so a wedged component cannot trap input. Set `true` only if your component handles `Ctrl+C` cleanly itself. |
-| `signal` | — | `AbortSignal` that dismisses the component when aborted (resolves `undefined` in Atomic's CLI TUI; rejects with `signal.reason` in embedded SDK TUI hosts). |
-| `blocked` | — | `{ kind: "question" \| "permission" \| "auth", message: string }`. Reports Atomic as waiting for user input through [program status](/terminal-setup#program-status). |
+| `onHandle` | None | Receives an `OverlayHandle` for programmatic focus and visibility control. |
+| `handlesCtrlC` | `false` | By default, Atomic closes a custom component on the first `Ctrl+C` so a wedged component can't trap input. Set `true` only if your component handles `Ctrl+C` cleanly itself. |
+| `signal` | None | `AbortSignal` that dismisses the component when aborted (resolves `undefined` in Atomic's CLI TUI; rejects with `signal.reason` in embedded SDK TUI hosts). |
+| `blocked` | None | `{ kind: "question" \| "permission" \| "auth", message: string }`. Reports Atomic as waiting for user input through [program status](/terminal-setup#program-status). |
 
 For advanced options (`purpose`, `handlesInternalUiAction`, `deferInlineCustomUiFocus`, `reserveTranscriptRows`, `OVERLAY_ACTIVE_ROW_MARKER`, and `HostCustomUiState`), see [Custom component options](/tui/reference#custom-component-options).
 
 <Note>
-Do not rely on host process globals from `render()` or `handleInput()`, and pass only JSON-safe values to `done()`. Return `true` for consumed viewport keys or overlay mouse events and `false` to let the transcript handle them. Non-overlay components leave mouse scrolling and selection with the transcript.
+Don't rely on host process globals from `render()` or `handleInput()`, and pass only JSON-safe values to `done()`. Return `true` for consumed viewport keys or overlay mouse events and `false` to let the transcript handle them. Non-overlay components leave mouse scrolling and selection with the transcript.
 </Note>
 
-## Overlays
+## Show floating overlays {#overlays}
 
-Overlays render components on top of existing content without clearing the screen. Pass `{ overlay: true }` to `ctx.ui.custom()`:
+Overlays render components on top of existing content without clearing the screen. To mount a component as an overlay, pass `{ overlay: true }` to `ctx.ui.custom()`:
 
 ```typescript
 const result = await ctx.ui.custom<string | null>(
   (tui, theme, keybindings, done) => new MyDialog({ onClose: done }),
-  { overlay: true }
+  { overlay: true },
 );
 ```
 
-For positioning and sizing, pass `overlayOptions` as a static object or a `() => OverlayOptions` function for dynamic updates:
+To control size, position, responsive visibility, and focus, pass `overlayOptions` (either a static object or a `() => OverlayOptions` function) and `onHandle`:
 
 ```typescript
 const result = await ctx.ui.custom<string | null>(
@@ -56,24 +68,24 @@ const result = await ctx.ui.custom<string | null>(
     overlay: true,
     overlayOptions: {
       // Size: number or percentage string
-      width: "50%",           // 50% of terminal width
-      minWidth: 40,           // minimum 40 columns
-      maxHeight: "80%",       // max 80% of terminal height
+      width: "50%", // 50% of terminal width
+      minWidth: 40, // minimum 40 columns
+      maxHeight: "80%", // max 80% of terminal height
 
       // Position: anchor-based (default: "center")
-      anchor: "right-center", // 9 positions: center, top-left, top-center, etc.
-      offsetX: -2,            // offset from anchor
+      anchor: "right-center", // 9 positions: center, top-left, top-center, and more
+      offsetX: -2, // offset from anchor
       offsetY: 0,
 
       // Or percentage/absolute positioning
-      row: "25%",             // 25% from top
-      col: 10,                // column 10
+      row: "25%", // 25% from top
+      col: 10, // column 10
 
       // Margins
-      margin: 2,              // all sides, or { top, right, bottom, left }
+      margin: 2, // all sides, or { top, right, bottom, left }
 
       // Responsive: hide on narrow terminals
-      visible: (termWidth, termHeight) => termWidth >= 80,
+      visible: (termWidth, _termHeight) => termWidth >= 80,
     },
     onHandle: (handle) => {
       // handle.focus() - focus this overlay and bring it to the visual front
@@ -82,7 +94,7 @@ const result = await ctx.ui.custom<string | null>(
       // handle.setHidden(true/false) - toggle visibility
       // handle.hide() - permanently remove
     },
-  }
+  },
 );
 ```
 
@@ -93,9 +105,11 @@ A focused visible overlay keeps input ownership across temporary non-overlay UI:
 Overlay components are disposed when closed, so always create fresh instances instead of reusing closed references:
 
 ```typescript
-// Correct: call ctx.ui.custom() again to re-open a fresh instance
+// Create a fresh component instance each time you open the overlay
 const showMenu = () =>
-  ctx.ui.custom((_, __, ___, done) => new MenuComponent(done), { overlay: true });
+  ctx.ui.custom((_, __, ___, done) => new MenuComponent(done), {
+    overlay: true,
+  });
 
 await showMenu(); // First show
 await showMenu(); // Re-show cleanly
@@ -103,13 +117,22 @@ await showMenu(); // Re-show cleanly
 
 See [overlay-qa-tests.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/overlay-qa-tests.ts) for examples covering anchors, margins, stacking, responsive visibility, and animation.
 
-## Built-in primitives
+## Use built-in primitives
 
-Import layout and content primitives from `@bastani/atomic-tui` (provided by Atomic without installing it):
+Import layout and content primitives from `@bastani/atomic-tui` (provided by Atomic without an extra install):
 
 ```typescript
-import { Box, Container, Image, Markdown, Spacer, Text } from "@bastani/atomic-tui";
+import {
+  Box,
+  Container,
+  Image,
+  Markdown,
+  Spacer,
+  Text,
+} from "@bastani/atomic-tui";
 ```
+
+The following table summarizes the most common layout primitives:
 
 | Component | Purpose | Typical usage |
 | --- | --- | --- |
@@ -118,13 +141,13 @@ import { Box, Container, Image, Markdown, Spacer, Text } from "@bastani/atomic-t
 | `Container` | Vertical group of child components | `container.addChild(child); container.removeChild(child);` |
 | `Spacer` | Vertical blank rows | `new Spacer(1)` |
 | `Markdown` | Styled Markdown renderer with optional syntax highlighting | `new Markdown(md, 1, 1, getMarkdownTheme())` |
-| `Image` | Inline image for Kitty/iTerm2-capable terminals (text fallback elsewhere) | `new Image(base64Data, "image/png", imageTheme, { maxWidthCells: 80 })` |
+| `Image` | Inline image for Kitty and iTerm2-capable terminals (text fallback elsewhere) | `new Image(base64Data, "image/png", imageTheme, { maxWidthCells: 80 })` |
 
 See [`@bastani/atomic-tui` built-in components](/libraries/tui#built-in-components) for full constructor signatures, options, and additional primitives (`Input`, `Editor`, `Loader`, `CancellableLoader`, `TruncatedText`, `WindowedContainer`, `VStack`, `HStack`, `ScrollView`).
 
-## Creating custom components
+## Build a custom component
 
-Implement `render(width)`, `invalidate()`, and optional `handleInput(data)` to build a custom interactive component:
+Implement `render(width)`, `invalidate()`, and optional `handleInput(data)` to build a custom interactive component. Always keep every rendered line within `width` columns using `truncateToWidth()` or `wrapTextWithAnsi()`:
 
 ```typescript
 import { Key, matchesKey, truncateToWidth } from "@bastani/atomic-tui";
@@ -147,14 +170,17 @@ class MySelector {
       this.selected--;
       this.invalidate();
       return true;
-    } else if (matchesKey(data, Key.down) && this.selected < this.items.length - 1) {
+    }
+    if (matchesKey(data, Key.down) && this.selected < this.items.length - 1) {
       this.selected++;
       this.invalidate();
       return true;
-    } else if (matchesKey(data, Key.enter)) {
+    }
+    if (matchesKey(data, Key.enter)) {
       this.onSelect?.(this.items[this.selected]!);
       return true;
-    } else if (matchesKey(data, Key.escape)) {
+    }
+    if (matchesKey(data, Key.escape)) {
       this.onCancel?.();
       return true;
     }
@@ -181,7 +207,7 @@ class MySelector {
 }
 ```
 
-Use it inside a slash command handler:
+Mount the component inside a slash command handler and call `tui.requestRender()` whenever `handleInput()` updates state:
 
 ```typescript
 atomic.registerCommand("pick", {
@@ -190,19 +216,21 @@ atomic.registerCommand("pick", {
     const items = ["Option A", "Option B", "Option C"];
     const selector = new MySelector(items);
 
-    const selected = await ctx.ui.custom<string | undefined>((tui, _theme, _keybindings, done) => {
-      selector.onSelect = (item) => done(item);
-      selector.onCancel = () => done(undefined);
-      return {
-        render: (w) => selector.render(w),
-        invalidate: () => selector.invalidate(),
-        handleInput: (data) => {
-          const handled = selector.handleInput(data);
-          if (handled) tui.requestRender();
-          return handled;
-        },
-      };
-    });
+    const selected = await ctx.ui.custom<string | undefined>(
+      (tui, _theme, _keybindings, done) => {
+        selector.onSelect = (item) => done(item);
+        selector.onCancel = () => done(undefined);
+        return {
+          render: (w) => selector.render(w),
+          invalidate: () => selector.invalidate(),
+          handleInput: (data) => {
+            const handled = selector.handleInput(data);
+            if (handled) tui.requestRender();
+            return handled;
+          },
+        };
+      },
+    );
 
     if (selected) {
       ctx.ui.notify(`Selected: ${selected}`, "info");
@@ -211,9 +239,9 @@ atomic.registerCommand("pick", {
 });
 ```
 
-## Theming
+## Style components with the active theme
 
-Always use the `theme` passed to your callback (`ctx.ui.custom`, `ctx.ui.setWidget`, `renderCall`, `renderResult`) rather than importing a theme singleton directly:
+Always use the `theme` passed to your callback (`ctx.ui.custom`, `ctx.ui.setWidget`, `renderCall`, or `renderResult`) instead of importing a theme singleton directly:
 
 ```typescript
 renderResult(result, options, theme, context) {
@@ -223,7 +251,7 @@ renderResult(result, options, theme, context) {
 }
 ```
 
-**Foreground colors** (`theme.fg(color, text)`):
+The following table lists the foreground tokens accepted by `theme.fg(color, text)`:
 
 | Category | Colors |
 | --- | --- |
@@ -238,7 +266,7 @@ renderResult(result, options, theme, context) {
 | Thinking | `thinkingText`, `thinkingOff`, `thinkingMinimal`, `thinkingLow`, `thinkingMedium`, `thinkingHigh`, `thinkingXhigh` |
 | Modes | `bashMode` |
 
-**Background colors** (`theme.bg(color, text)`): `selectedBg`, `userMessageBg`, `customMessageBg`, `toolPendingBg`, `toolSuccessBg`, `toolErrorBg`, `scrollbarThumb`, `searchMatchBg`.
+Background tokens accepted by `theme.bg(color, text)` are `selectedBg`, `userMessageBg`, `customMessageBg`, `toolPendingBg`, `toolSuccessBg`, `toolErrorBg`, `scrollbarThumb`, and `searchMatchBg`.
 
 For `Markdown` components, call `getMarkdownTheme()` from `@bastani/atomic`:
 
@@ -251,15 +279,15 @@ renderResult(result, _options, _theme, _context) {
 }
 ```
 
-If your component stores pre-baked themed strings in child components, rebuild them in `invalidate()` so live theme changes take effect; see [Invalidation and theme changes](/tui/reference#invalidation-and-theme-changes).
+If your component stores pre-baked themed strings in child components, rebuild them in `invalidate()` so live theme switches take effect. See [Invalidation and theme changes](/tui/reference#invalidation-and-theme-changes).
 
-## Common patterns
+## Reuse common UI patterns
 
-Use these built-in Atomic patterns instead of building interactive widgets from scratch.
+Prefer these built-in Atomic components over writing interactive controls from scratch.
 
 ### Selection dialog (`Selector`)
 
-Use `Selector` from `@bastani/atomic` for searchable, keyboard- and mouse-accessible pickers (the same component behind `/model`, `/login`, `/thinking`, `/trust`, and `ctx.ui.select`/`confirm`):
+Use `Selector` from `@bastani/atomic` for searchable, keyboard- and mouse-accessible pickers (the same component behind `/model`, `/login`, `/thinking`, `/trust`, and `ctx.ui.select` and `confirm`):
 
 ```typescript
 import { DynamicBorder, Selector } from "@bastani/atomic";
@@ -269,8 +297,21 @@ const choice = await ctx.ui.custom<string | null>((tui, _theme, _kb, done) => {
     title: "Pick a preset",
     search: true, // typing filters; Esc clears search, then cancels
     items: [
-      { id: "fast", value: "fast", label: "fast", description: "small model, low effort", mark: "on", tag: "current" },
-      { id: "deep", value: "deep", label: "deep", description: "large model, high effort", mark: "off" },
+      {
+        id: "fast",
+        value: "fast",
+        label: "fast",
+        description: "small model, low effort",
+        mark: "on",
+        tag: "current",
+      },
+      {
+        id: "deep",
+        value: "deep",
+        label: "deep",
+        description: "large model, high effort",
+        mark: "off",
+      },
     ],
     onSelect: (item) => done(item.value),
     onCancel: () => done(null),
@@ -288,33 +329,33 @@ const choice = await ctx.ui.custom<string | null>((tui, _theme, _kb, done) => {
 });
 ```
 
-Navigation supports `Up`/`Down` (wrapping), `PageUp`/`PageDown`, `Home`/`End` (when search is off), `Enter`, `Right` (when search is empty), `Esc` (clears search, then cancels), `Ctrl+C`, mouse click, and wheel scrolling. Without a search box, `?` opens key help and `j`/`k` navigate.
+Navigation supports **Up** / **Down** (wrapping), **PageUp** / **PageDown**, **Home** / **End** (when search is off), **Enter**, **Right** (when search is empty), **Esc** (clears search, then cancels), `Ctrl+C`, mouse click, and wheel scrolling. Without a search box, `?` opens key help and `j` / `k` navigate.
 
-Key `SelectorOptions` and item fields:
+The following table lists the key `SelectorOptions` and item fields:
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `title` / `subtitle` | — | Heading and dim wrapped subtitle (`\n` starts new lines). |
-| `layout` | `"one-line"` | `"two-line"` places each description under its label (good for sessions or runs). |
-| `mode` | `"single"` | `"multi"` adds checkboxes; `Space` toggles and `Enter` calls `onConfirm` with checked rows. |
+| `title` / `subtitle` | None | Heading and dim wrapped subtitle (`\n` starts new lines). |
+| `layout` | `"one-line"` | `"two-line"` places each description under its label (helpful for sessions or runs). |
+| `mode` | `"single"` | `"multi"` adds checkboxes; **Space** toggles and **Enter** calls `onConfirm` with checked rows. |
 | `search` / `searchPlaceholder` / `initialQuery` | `false` | Enables type-to-search with optional placeholder and starting query. |
 | `maxVisible` | `10` | Maximum visible rows before scrolling. |
-| `emptyText` | — | Message shown when `items` is empty. |
+| `emptyText` | None | Message shown when `items` is empty. |
 | `numbered` | `false` | Numbers rows `1.` `2.`; without search, digits `1`–`9` choose or toggle directly. |
 | `wrap` | `false` | Wraps long titles and labels instead of truncating. |
 | `initialId` / `initialChecked` | First `mark: "on"` or enabled row | Starting selection ID (and starting checked IDs in `"multi"` mode). |
 | `closeOnSelect` | `true` | Single-select only. Set `false` to keep the picker open after `onSelect`. |
-| `confirmLabel` / `cancelLabel` / `previewLabel` | `"choose"` or `"confirm"` / `"cancel"` | Custom hint text for `Enter`, `Esc`, and `Space` preview. |
-| `spaceConfirms` / `rightConfirms` | `false` / `true` | Allow `Space` to confirm, or disable `Right` (`app.list.open`) confirmation. |
-| `minDescriptionWidth` | — | Reserves columns for one-line descriptions, shortening labels first. |
-| `selectedDetail` | — | Callback `(item) => string \| undefined` rendering extra detail for the selected row. |
-| `onPreview` | — | `Space` previews the selected row; hint shows `space <previewLabel>`. |
-| `onSelectionChange` | — | Fires when navigation or filtering changes the selected row ID (or `undefined`). |
-| `extraKeys` | — | Custom key actions with hints and `enabled(item)` predicates. |
+| `confirmLabel` / `cancelLabel` / `previewLabel` | `"choose"` or `"confirm"` / `"cancel"` | Custom hint text for **Enter**, **Esc**, and **Space** preview. |
+| `spaceConfirms` / `rightConfirms` | `false` / `true` | Allows **Space** to confirm, or disables **Right** (`app.list.open`) confirmation. |
+| `minDescriptionWidth` | None | Reserves columns for one-line descriptions, shortening labels first. |
+| `selectedDetail` | None | Callback `(item) => string \| undefined` rendering extra detail for the selected row. |
+| `onPreview` | None | **Space** previews the selected row; hint shows `space <previewLabel>`. |
+| `onSelectionChange` | None | Fires when navigation or filtering changes the selected row ID (or `undefined`). |
+| `extraKeys` | None | Custom key actions with hints and `enabled(item)` predicates. |
 | `helpTitle` / `keybindings` / `style` | `title` / global / active theme | Title for `?` help overlay, keybindings source, and colors (`PLAIN_SELECTOR_STYLE` for unstyled). |
-| Item fields | — | `group` (section label), `disabled`, `mark` (`"on"`/`"off"`/`"checked"`/`"unchecked"`), `tag` + `tagTone` (`"accent"` \| `"success"` \| `"warning"` \| `"error"` \| `"muted"` \| `"dim"`), `labelStyle`, `searchText`, `searchTextMode` (`"extend"` \| `"replace"`). |
+| Item fields | None | `group` (section label), `disabled`, `mark` (`"on"` / `"off"` / `"checked"` / `"unchecked"`), `tag` and `tagTone` (`"accent"` \| `"success"` \| `"warning"` \| `"error"` \| `"muted"` \| `"dim"`), `labelStyle`, `searchText`, `searchTextMode` (`"extend"` \| `"replace"`). |
 
-For live updates, call `selector.setItems(nextItems)` and `tui.requestRender()`; selection stays on the same `id` when still enabled and matching. Call `selector.setNotice({ text, tone })` for a one-line status under the list, and call `selector.retrySelection()` if an async `onSelect`/`onConfirm` callback fails and should re-enable input. For headless testing (`SelectorState`, `selectorHintEntries`) and `UserMessageSelectorComponent`, see [Selector helpers](/tui/reference#selector-helpers).
+For live updates, call `selector.setItems(nextItems)` and `tui.requestRender()`; selection stays on the same `id` when still enabled and matching. Call `selector.setNotice({ text, tone })` for a one-line status under the list, and call `selector.retrySelection()` if an async `onSelect` or `onConfirm` callback fails and should re-enable input. For headless testing (`SelectorState`, `selectorHintEntries`) and `UserMessageSelectorComponent`, see [Selector helpers](/tui/reference#selector-helpers).
 
 ### Bare list (`SelectList`)
 
@@ -322,7 +363,12 @@ Use `SelectList` from `@bastani/atomic-tui` when you need a minimal list inside 
 
 ```typescript
 import { DynamicBorder } from "@bastani/atomic";
-import { Container, type SelectItem, SelectList, Text } from "@bastani/atomic-tui";
+import {
+  Container,
+  type SelectItem,
+  SelectList,
+  Text,
+} from "@bastani/atomic-tui";
 
 atomic.registerCommand("pick", {
   handler: async (_args, ctx) => {
@@ -332,62 +378,78 @@ atomic.registerCommand("pick", {
       { value: "opt3", label: "Option 3" },
     ];
 
-    const result = await ctx.ui.custom<string | null>((tui, theme, _kb, done) => {
-      const container = new Container();
-      container.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
-      container.addChild(new Text(theme.fg("accent", theme.bold("Pick an Option")), 1, 0));
+    const result = await ctx.ui.custom<string | null>(
+      (tui, theme, _kb, done) => {
+        const container = new Container();
+        container.addChild(
+          new DynamicBorder((s: string) => theme.fg("accent", s)),
+        );
+        container.addChild(
+          new Text(theme.fg("accent", theme.bold("Pick an Option")), 1, 0),
+        );
 
-      const selectList = new SelectList(items, Math.min(items.length, 10), {
-        selectedPrefix: (t) => theme.fg("accent", t),
-        selectedText: (t) => theme.fg("accent", t),
-        description: (t) => theme.fg("muted", t),
-        scrollInfo: (t) => theme.fg("dim", t),
-        noMatch: (t) => theme.fg("warning", t),
-      });
-      selectList.onSelect = (item) => done(item.value);
-      selectList.onCancel = () => done(null);
-      container.addChild(selectList);
+        const selectList = new SelectList(items, Math.min(items.length, 10), {
+          selectedPrefix: (t) => theme.fg("accent", t),
+          selectedText: (t) => theme.fg("accent", t),
+          description: (t) => theme.fg("muted", t),
+          scrollInfo: (t) => theme.fg("dim", t),
+          noMatch: (t) => theme.fg("warning", t),
+        });
+        selectList.onSelect = (item) => done(item.value);
+        selectList.onCancel = () => done(null);
+        container.addChild(selectList);
 
-      container.addChild(new Text(theme.fg("dim", "↑↓ Navigate • Enter Select • Escape Cancel"), 1, 0));
-      container.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
+        container.addChild(
+          new Text(
+            theme.fg("dim", "↑↓ Navigate • Enter Select • Escape Cancel"),
+            1,
+            0,
+          ),
+        );
+        container.addChild(
+          new DynamicBorder((s: string) => theme.fg("accent", s)),
+        );
 
-      return {
-        render: (w) => container.render(w),
-        invalidate: () => container.invalidate(),
-        handleInput: (data) => {
-          selectList.handleInput(data);
-          tui.requestRender();
-          return true;
-        },
-      };
-    });
+        return {
+          render: (w) => container.render(w),
+          invalidate: () => container.invalidate(),
+          handleInput: (data) => {
+            selectList.handleInput(data);
+            tui.requestRender();
+            return true;
+          },
+        };
+      },
+    );
 
     if (result) ctx.ui.notify(`Selected: ${result}`, "info");
   },
 });
 ```
 
-**Examples:** [preset.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/preset.ts), [tools.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/tools.ts)
+See [preset.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/preset.ts) and [tools.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/tools.ts) for working examples.
 
 ### Cancellable loader (`BorderedLoader`)
 
-Use `BorderedLoader` for async operations that users should be able to cancel with `Escape`:
+Use `BorderedLoader` for async operations that users can cancel with **Esc**:
 
 ```typescript
 import { BorderedLoader } from "@bastani/atomic";
 
 atomic.registerCommand("fetch", {
   handler: async (_args, ctx) => {
-    const result = await ctx.ui.custom<string | null>((tui, theme, _kb, done) => {
-      const loader = new BorderedLoader(tui, theme, "Fetching data...");
-      loader.onAbort = () => done(null);
+    const result = await ctx.ui.custom<string | null>(
+      (tui, theme, _kb, done) => {
+        const loader = new BorderedLoader(tui, theme, "Fetching data...");
+        loader.onAbort = () => done(null);
 
-      fetchData(loader.signal)
-        .then((data) => done(data))
-        .catch(() => done(null));
+        fetchData(loader.signal)
+          .then((data) => done(data))
+          .catch(() => done(null));
 
-      return loader;
-    });
+        return loader;
+      },
+    );
 
     if (result === null) {
       ctx.ui.notify("Cancelled", "info");
@@ -398,7 +460,7 @@ atomic.registerCommand("fetch", {
 });
 ```
 
-**Examples:** [qna.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/qna.ts), [handoff.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/handoff.ts)
+See [qna.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/qna.ts) and [handoff.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/handoff.ts) for working examples.
 
 ### Settings toggles (`SettingsList`)
 
@@ -406,18 +468,35 @@ Use `SettingsList` from `@bastani/atomic-tui` with `getSettingsListTheme()` from
 
 ```typescript
 import { getSettingsListTheme } from "@bastani/atomic";
-import { Container, type SettingItem, SettingsList, Text } from "@bastani/atomic-tui";
+import {
+  Container,
+  type SettingItem,
+  SettingsList,
+  Text,
+} from "@bastani/atomic-tui";
 
 atomic.registerCommand("settings", {
   handler: async (_args, ctx) => {
     const items: SettingItem[] = [
-      { id: "verbose", label: "Verbose mode", currentValue: "off", values: ["on", "off"] },
-      { id: "color", label: "Color output", currentValue: "on", values: ["on", "off"] },
+      {
+        id: "verbose",
+        label: "Verbose mode",
+        currentValue: "off",
+        values: ["on", "off"],
+      },
+      {
+        id: "color",
+        label: "Color output",
+        currentValue: "on",
+        values: ["on", "off"],
+      },
     ];
 
     await ctx.ui.custom((_tui, theme, _kb, done) => {
       const container = new Container();
-      container.addChild(new Text(theme.fg("accent", theme.bold("Settings")), 1, 1));
+      container.addChild(
+        new Text(theme.fg("accent", theme.bold("Settings")), 1, 1),
+      );
 
       const settingsList = new SettingsList(
         items,
@@ -444,22 +523,22 @@ atomic.registerCommand("settings", {
 });
 ```
 
-**Examples:** [tools.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/tools.ts)
+See [tools.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/tools.ts) for a full example.
 
 ### Status indicator
 
-Display persistent mode indicators in the footer:
+To display or clear persistent mode indicators in the footer, call `ctx.ui.setStatus()`:
 
 ```typescript
 ctx.ui.setStatus("my-ext", ctx.ui.theme.fg("accent", "● active"));
 ctx.ui.setStatus("my-ext", undefined); // clear
 ```
 
-**Examples:** [status-line.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/status-line.ts), [plan-mode/index.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/plan-mode/index.ts), [preset.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/preset.ts)
+See [status-line.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/status-line.ts), [plan-mode/index.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/plan-mode/index.ts), and [preset.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/preset.ts).
 
-### Working indicator {#pattern-4b-working-indicator-customization}
+### Customize the working indicator {#pattern-4b-working-indicator-customization}
 
-Customize the inline Working indicator shown from accepted prompt submission through response streaming:
+To customize the inline Working indicator shown from accepted prompt submission through response streaming, call `ctx.ui.setWorkingIndicator()`:
 
 ```typescript
 // Static indicator
@@ -483,29 +562,31 @@ ctx.ui.setWorkingIndicator({ frames: [] });
 ctx.ui.setWorkingIndicator();
 ```
 
-By default, Atomic shows a one-cell `∀` pulse beside a turn status message in a standalone row (custom editors can opt in to embedding it in their top border with `embedWorkingStatus: true`). `NO_COLOR` disables colors and text styles, and `ATOMIC_REDUCED_MOTION=1` freezes the built-in pulse (custom frames and intervals render verbatim).
+By default, Atomic shows a one-cell `∀` pulse beside a turn status message in a standalone row (custom editors can embed it in their top border with `embedWorkingStatus: true`). `NO_COLOR` disables colors and text styles, and `ATOMIC_REDUCED_MOTION=1` freezes the built-in pulse (custom frames and intervals render verbatim).
 
 Working appears during prompt startup and response streaming and disappears on completion, failure, or a no-turn result. Automatic retry, fallback, and compaction loaders use their own built-in indicators and take precedence; successful mid-turn compaction restores Working automatically.
 
-**Examples:** [working-indicator.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/working-indicator.ts)
+See [working-indicator.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/working-indicator.ts) for a complete example.
 
 ### Editor widgets
 
-Show persistent content above or below the input editor (such as todo lists or progress panels):
+To display persistent content above or below the input editor (such as todo lists or progress panels), call `ctx.ui.setWidget()`:
 
 ```typescript
 // Simple string array (above editor by default)
 ctx.ui.setWidget("my-widget", ["Line 1", "Line 2"]);
 
 // Render below the editor
-ctx.ui.setWidget("my-widget", ["Line 1", "Line 2"], { placement: "belowEditor" });
+ctx.ui.setWidget("my-widget", ["Line 1", "Line 2"], {
+  placement: "belowEditor",
+});
 
 // Component factory with theme
 ctx.ui.setWidget("my-widget", (_tui, theme) => {
   const lines = items.map((item) =>
     item.done
       ? theme.fg("success", "✓ ") + theme.fg("muted", item.text)
-      : theme.fg("dim", "○ ") + item.text
+      : theme.fg("dim", "○ ") + item.text,
   );
   return { render: () => lines, invalidate: () => {} };
 });
@@ -514,14 +595,17 @@ ctx.ui.setWidget("my-widget", (_tui, theme) => {
 ctx.ui.setWidget("my-widget", undefined);
 ```
 
-To react when the host clears a widget during a UI reset, subscribe with `ctx.ui.onWidgetRelease(key, listener)` when available (replacing a widget with another factory does not trigger release). For ordinary updates, mutate your component state and call `requestRender()` rather than re-registering `setWidget()`.
+To react when the host clears a widget during a UI reset, subscribe with `ctx.ui.onWidgetRelease(key, listener)` when available (replacing a widget with another factory doesn't trigger release). For ordinary updates, mutate your component state and call `requestRender()` instead of re-registering `setWidget()`.
 
 #### Scrollable widgets
 
-Pass `scroll: { maxHeight: 6 }` (or `{ maxHeight: 10, maxHeightFraction: 1 / 3 }` to scale with live terminal rows) to give a widget its own fullscreen viewport with mouse-wheel scrolling and a one-column overflow scrollbar. Render the full content rather than a pre-clipped slice:
+Pass `scroll: { maxHeight: 6 }` (or `{ maxHeight: 10, maxHeightFraction: 1 / 3 }` to scale with live terminal rows) to give a widget its own fullscreen viewport with mouse-wheel scrolling and a one-column overflow scrollbar. Render the full content instead of a pre-clipped slice:
 
 ```typescript
-import type { ScrollableWidgetComponent, WidgetScrollRequest } from "@bastani/atomic";
+import type {
+  ScrollableWidgetComponent,
+  WidgetScrollRequest,
+} from "@bastani/atomic";
 import { truncateToWidth } from "@bastani/atomic-tui";
 
 let position: WidgetScrollRequest = { version: 0, scrollTop: 0 };
@@ -529,7 +613,8 @@ ctx.ui.setWidget(
   "scrolling-items",
   () =>
     ({
-      render: (width) => items.map((item) => truncateToWidth(item.label, width)),
+      render: (width) =>
+        items.map((item) => truncateToWidth(item.label, width)),
       invalidate() {},
       getScrollRequest: () => position,
       onScroll: (_state) => {
@@ -544,13 +629,13 @@ position = { version: position.version + 1, scrollTop: 10 };
 ctx.ui.requestRender();
 ```
 
-`getScrollRequest` and `onScroll` are optional, and `installReactiveWidget` accepts the same `scroll` options. Keep `version` unchanged during ordinary content updates so user wheel scrolling is preserved. Native wheel scrolling requires fullscreen mode and a mouse-capable terminal.
+`getScrollRequest` and `onScroll` are optional, and `installReactiveWidget` accepts the same `scroll` options. Keep `version` unchanged during ordinary content updates so user wheel scrolling stays intact. Native wheel scrolling requires fullscreen mode and a mouse-capable terminal.
 
-**Examples:** [plan-mode/index.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/plan-mode/index.ts)
+See [plan-mode/index.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/plan-mode/index.ts) for a complete example.
 
 ### Custom footer
 
-Replace the footer and read live Git branch and extension statuses from `footerData`:
+To replace the footer and read live Git branch and extension statuses from `footerData`, call `ctx.ui.setFooter()`:
 
 ```typescript
 ctx.ui.setFooter((tui, _theme, footerData) => ({
@@ -564,13 +649,13 @@ ctx.ui.setFooter((tui, _theme, footerData) => ({
 ctx.ui.setFooter(undefined); // restore default
 ```
 
-`ctx.ui.getFooterDataProvider()` exposes the same read-only provider to embedded extension UIs. For a viewer showing a different working directory (`viewerCwd`), pass `viewerCwd` to both `footerData.onBranchChange(listener, viewerCwd)` and `footerData.getGitBranch(viewerCwd)`, and call the returned unsubscribe function on disposal (never call the parent provider's `dispose()`). An unsubscribed `getGitBranch(viewerCwd)` lookup is transient and does not retain a branch watcher.
+`ctx.ui.getFooterDataProvider()` exposes the same read-only provider to embedded extension UIs. For a viewer showing a different working directory (`viewerCwd`), pass `viewerCwd` to both `footerData.onBranchChange(listener, viewerCwd)` and `footerData.getGitBranch(viewerCwd)`, and call the returned unsubscribe function on disposal (never call the parent provider's `dispose()`). An unsubscribed `getGitBranch(viewerCwd)` lookup is transient and doesn't retain a branch watcher.
 
-**Examples:** [custom-footer.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/custom-footer.ts)
+See [custom-footer.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/custom-footer.ts) for a complete example.
 
-### Custom editor (vim mode)
+### Custom editor (Vim mode)
 
-Extend `CustomEditor` (not base `Editor`) to customize editing while keeping Atomic's app keybindings (`Escape` to abort, `Ctrl+D` to exit, model switching, and autocomplete):
+Extend `CustomEditor` (not base `Editor`) to customize editing while keeping Atomic's app keybindings (**Esc** to abort, `Ctrl+D` to exit, model switching, and autocomplete):
 
 ```typescript
 import { CustomEditor, type ExtensionAPI } from "@bastani/atomic";
@@ -593,11 +678,17 @@ class VimEditor extends CustomEditor {
     if (this.mode === "insert") return super.handleInput(data);
 
     switch (data) {
-      case "i": this.mode = "insert"; return true;
-      case "h": return super.handleInput("\x1b[D");
-      case "j": return super.handleInput("\x1b[B");
-      case "k": return super.handleInput("\x1b[A");
-      case "l": return super.handleInput("\x1b[C");
+      case "i":
+        this.mode = "insert";
+        return true;
+      case "h":
+        return super.handleInput("\x1b[D");
+      case "j":
+        return super.handleInput("\x1b[B");
+      case "k":
+        return super.handleInput("\x1b[A");
+      case "l":
+        return super.handleInput("\x1b[C");
     }
     if (data.length === 1 && data.charCodeAt(0) >= 32) return false;
     return super.handleInput(data);
@@ -608,7 +699,8 @@ class VimEditor extends CustomEditor {
     if (lines.length > 0) {
       const label = this.mode === "normal" ? " NORMAL " : " INSERT ";
       const lastLine = lines[lines.length - 1]!;
-      lines[lines.length - 1] = truncateToWidth(lastLine, width - label.length, "") + label;
+      lines[lines.length - 1] =
+        truncateToWidth(lastLine, width - label.length, "") + label;
     }
     return lines;
   }
@@ -616,36 +708,43 @@ class VimEditor extends CustomEditor {
 
 export default function (atomic: ExtensionAPI) {
   atomic.on("session_start", (_event, ctx) => {
-    ctx.ui.setEditorComponent((tui, theme, keybindings) => new VimEditor(tui, theme, keybindings));
+    ctx.ui.setEditorComponent(
+      (tui, theme, keybindings) => new VimEditor(tui, theme, keybindings),
+    );
   });
 }
 ```
 
 Pass `undefined` to `ctx.ui.setEditorComponent(undefined)` to restore the default editor. Custom editors exposing `setAutocompleteMaxVisible()` inherit the active `autocompleteMaxVisible` setting.
 
-`new CustomEditor(tui, theme, keybindings, options?)` accepts `CustomEditorOptions`:
+The following table lists the `CustomEditorOptions` accepted by `new CustomEditor(tui, theme, keybindings, options?)`:
 
 | Option | Type | Purpose |
 | --- | --- | --- |
 | `promptPrefix` | `string` | Custom prompt prefix rendered before input text. |
 | `placeholder` | `string \| (() => string)` | Static or dynamic placeholder shown when the editor is empty. |
-| `embedWorkingStatus` | `boolean` | When `true`, renders the streaming working indicator inside the editor's top rule instead of a standalone row. |
+| `embedWorkingStatus` | `boolean` | If `true`, renders the streaming working indicator inside the editor's top rule instead of a standalone row. |
 | `topRuleLabel` | `() => string \| undefined` | Optional dynamic label drawn on the editor's top rule. |
 | `paddingX` | `number` | Horizontal padding (inherited from `EditorOptions`). |
 | `autocompleteMaxVisible` | `number` | Maximum visible autocomplete rows (inherited from `EditorOptions`). |
 
 <Note>
-`setEditorComponent`, `setFooter`, `setHeader`, `onTerminalInput`, and `addAutocompleteProvider` require synchronous terminal callbacks and run only in single-process TUI hosts (they warn and do not run in default isolated interactive mode). See [Extension UI](/extensions/ui).
+`setEditorComponent`, `setFooter`, `setHeader`, `onTerminalInput`, and `addAutocompleteProvider` require synchronous terminal callbacks and run only in single-process TUI hosts (they warn and don't run in default isolated interactive mode). See [Extension UI](/extensions/ui).
 </Note>
 
-**Examples:** [modal-editor.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/modal-editor.ts)
+See [modal-editor.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/modal-editor.ts) for a full example.
 
 ### Attached composer
 
-When an extension or custom SDK host embeds a secondary chat editor, `applyAttachedComposer(style, label, placeholder, lines)` styles its rules with accent color, adds a bold `label` to the top rule, and displays a dim `placeholder` while empty:
+When an extension or custom SDK host embeds a secondary chat editor, use `applyAttachedComposer(style, label, placeholder, lines)` to style its rules with accent color, add a bold `label` to the top rule, and display a dim `placeholder` while empty:
 
 ```typescript
-import { applyAttachedComposer, CustomEditor, type ExtensionAPI, type Theme } from "@bastani/atomic";
+import {
+  applyAttachedComposer,
+  CustomEditor,
+  type ExtensionAPI,
+  type Theme,
+} from "@bastani/atomic";
 
 class ReviewerEditor extends CustomEditor {
   appTheme?: Theme;
@@ -684,13 +783,27 @@ For `buildInputLabel()` and `applyInputLabelToEditorTopRule()`, see [Input label
 ## Key rules
 
 <Tip>
-- **Always use `theme` from callbacks.** Do not import a theme singleton directly; use the `theme` passed to `ctx.ui.custom()`, `setWidget()`, `renderCall()`, or `renderResult()`.
-- **Type `DynamicBorder` parameters explicitly.** Write `(s: string) => theme.fg("accent", s)`.
+- **Use `theme` from callbacks:** Don't import a theme singleton directly; use the `theme` passed to `ctx.ui.custom()`, `setWidget()`, `renderCall()`, or `renderResult()`.
+- **Type `DynamicBorder` callbacks explicitly:** Write `(s: string) => theme.fg("accent", s)`.
 - **Call `tui.requestRender()` after state changes** inside `handleInput()`.
-- **Prefer built-in components.** `Selector`, `SelectList`, `SettingsList`, and `BorderedLoader` cover most interactive UI cases.
+- **Prefer built-in components:** `Selector`, `SelectList`, `SettingsList`, and `BorderedLoader` cover most interactive UI cases.
 </Tip>
 
-## Examples
+## Troubleshooting
+
+Use the following table to resolve common TUI component issues:
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Renderer throws an error during `render(width)` | One or more returned lines exceed `width` terminal columns. | Measure and clip every line with `truncateToWidth()` or `wrapTextWithAnsi()`. |
+| Component keeps stale colors after switching themes | Styled ANSI strings were baked into child components in the constructor. | Store `theme` and rebuild pre-baked child strings inside `invalidate()` (see [Invalidation and theme changes](/tui/reference#invalidation-and-theme-changes)). |
+| Re-opening an overlay fails or renders blank | Overlay components are disposed when closed. | Construct a fresh component inside `ctx.ui.custom()` each time you open the overlay. |
+| `setEditorComponent`, `setFooter`, or `setHeader` logs a warning and doesn't mount | Those synchronous callbacks run only in single-process TUI hosts, not default isolated interactive mode. | Use `ctx.ui.custom()`, `setWidget()`, or `setStatus()` for extensions targeting isolated interactive mode. |
+| `ctx.ui.custom()` resolves to `undefined` immediately | The extension is running in headless RPC or print mode. | Guard custom TUI flows with `ctx.mode === "tui"` and fall back to `ctx.ui.select()`, `confirm()`, or `input()`. |
+
+## Examples and next steps
+
+Browse complete working extensions in the repository:
 
 - **Selection UI:** [preset.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/preset.ts) (`SelectList` with `DynamicBorder`)
 - **Async with cancel:** [qna.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/qna.ts) (`BorderedLoader`)
@@ -702,4 +815,11 @@ For `buildInputLabel()` and `applyInputLabelToEditorTopRule()`, see [Input label
 - **Interactive game loop:** [snake.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/snake.ts) (keyboard input and loop)
 - **Custom tool rendering:** [todo.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/todo.ts) (`renderCall` and `renderResult`)
 
-Continue to [TUI API reference](/tui/reference) for `ToolBlock`, `ExtensionCustomComponent`, theme invalidation, debug logging, and host-native UI contracts.
+<Columns cols={2}>
+  <Card title="TUI API reference" href="/tui/reference">
+    Look up `ToolBlock`, `ExtensionCustomComponent`, theme invalidation, debug logging, and host-native UI contracts.
+  </Card>
+  <Card title="@bastani/atomic-tui" href="/libraries/tui">
+    Explore low-level rendering, mouse events, IME focus, and keyboard utilities.
+  </Card>
+</Columns>
