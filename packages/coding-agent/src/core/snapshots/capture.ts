@@ -42,6 +42,7 @@ import {
 } from "../snapshot-storage/index.js";
 import { hasProjectTrustInputsAsync, ProjectTrustStore } from "../trust-manager.ts";
 import {
+	assertRemoteBaseIntact,
 	buildAndUploadSnapshotBase,
 	buildCompactBaseBlobFromLocalImage,
 	computeBaseId,
@@ -1578,32 +1579,6 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			} else {
 				baseRef = await loadBaseRefFromStore(baseStore, targetBaseId, options.signal);
 			}
-			// When using a separate read-only base store, always verify the remote compact base object
-			// still exists and matches its recorded size (and checksum when returned by HEAD) before
-			// publishing a head that names it (even on a warm local base cache hit).
-			if (hasExternalBaseStore) {
-				const remoteBaseMeta = await baseStore.head(baseRef.compactKey, { signal: options.signal });
-				if (!remoteBaseMeta) {
-					throw new SnapshotError({
-						code: "base-unavailable",
-						message: `Prepared base object "${baseRef.compactKey}" for base "${baseRef.baseId}" is missing from base storage.`,
-						retryable: false,
-					});
-				}
-				if (
-					remoteBaseMeta.size !== baseRef.compactBytes ||
-					(remoteBaseMeta.sha256 !== undefined && remoteBaseMeta.sha256 !== baseRef.compactSha256)
-				) {
-					throw new SnapshotError({
-						code: "corrupt",
-						message:
-							`Prepared base object "${baseRef.compactKey}" for base "${baseRef.baseId}" in base storage ` +
-							`has size ${remoteBaseMeta.size} bytes (expected ${baseRef.compactBytes} bytes)` +
-							`${remoteBaseMeta.sha256 && remoteBaseMeta.sha256 !== baseRef.compactSha256 ? " and mismatched SHA-256" : ""}; refusing to publish.`,
-						retryable: false,
-					});
-				}
-			}
 			if (options.baseImagePath) {
 				const srcBasePath = resolve(options.baseImagePath);
 				// Clone caller-supplied explicit base into a private read-only sibling temp file FIRST,
@@ -1641,6 +1616,15 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					signal: options.signal,
 				});
 				localBasePath = ensured.filePath;
+			}
+			// A separate, read-only base store: check the remote compact base before publishing a head that names it, even
+			// when the local cache already holds the base.
+			if (hasExternalBaseStore) {
+				await assertRemoteBaseIntact(baseStore, baseRef, {
+					baseCacheDir: config.baseCacheDir,
+					workDir: tempDir,
+					signal: options.signal,
+				});
 			}
 		} else {
 			if (hasExternalBaseStore) {

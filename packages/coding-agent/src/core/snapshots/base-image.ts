@@ -16,9 +16,14 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, mkdir, mkdtemp, open, readdir, readFile, rename, rm, unlink } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { dataObjectKey, type SnapshotObjectStore, sha256Bytes } from "../snapshot-storage/index.js";
+import {
+	dataObjectKey,
+	type SnapshotObjectMeta,
+	type SnapshotObjectStore,
+	sha256Bytes,
+} from "../snapshot-storage/index.js";
 import { readBdiffHeader } from "./bdiff-chunks.js";
 import { compressFileZstd, decompressFileZstd, sha256FileStreaming } from "./compression.js";
 import {
@@ -173,6 +178,128 @@ export function cachedBaseImagePath(baseCacheDir: string, rawSha256: string, for
 
 function cachedBaseStampPath(baseCacheDir: string, rawSha256: string): string {
 	return join(baseCacheDir, `${cacheFileStem(rawSha256)}.stamp.json`);
+}
+
+/** Where a cache folder records the store's version token of a compact base object whose every byte was checked. */
+function verifiedRemoteBasePath(baseCacheDir: string, rawSha256: string): string {
+	return join(baseCacheDir, `${cacheFileStem(rawSha256)}.remote.json`);
+}
+
+interface VerifiedRemoteBase {
+	readonly version: 1;
+	readonly compactKey: string;
+	readonly compactSha256: string;
+	readonly compactBytes: number;
+	readonly token: string;
+	readonly verifiedAtMs: number;
+}
+
+type RemoteBaseIdentity = Pick<
+	BlockdiffImageBaseRef,
+	"baseId" | "rawSha256" | "compactKey" | "compactSha256" | "compactBytes"
+>;
+
+/** The version a store gives an object, changed by any write to its bytes (ETag, or generation on GCS). */
+function versionToken(meta: SnapshotObjectMeta | undefined): string | undefined {
+	return meta?.etag ?? meta?.generation;
+}
+
+async function readVerifiedRemoteBaseToken(cacheDir: string, base: RemoteBaseIdentity): Promise<string | undefined> {
+	try {
+		const parsed = JSON.parse(
+			await readFile(verifiedRemoteBasePath(cacheDir, base.rawSha256), "utf8"),
+		) as Partial<VerifiedRemoteBase>;
+		return parsed.version === 1 &&
+			parsed.compactKey === base.compactKey &&
+			parsed.compactSha256 === base.compactSha256 &&
+			parsed.compactBytes === base.compactBytes &&
+			typeof parsed.token === "string"
+			? parsed.token
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+async function recordVerifiedRemoteBase(cacheDir: string, base: RemoteBaseIdentity, token: string): Promise<void> {
+	await mkdir(cacheDir, { recursive: true });
+	const target = verifiedRemoteBasePath(cacheDir, base.rawSha256);
+	const tmp = join(cacheDir, `.atomic-stamp-${process.pid}-${randomUUID()}.tmp`);
+	const record: VerifiedRemoteBase = {
+		version: 1,
+		compactKey: base.compactKey,
+		compactSha256: base.compactSha256,
+		compactBytes: base.compactBytes,
+		token,
+		verifiedAtMs: Date.now(),
+	};
+	try {
+		await writeFile(tmp, JSON.stringify(record), { mode: 0o600 });
+		await rename(tmp, target);
+	} catch {
+		await unlink(tmp).catch(() => {});
+	}
+}
+
+/**
+ * Before a save publishes a head that names a base kept in separate, read-only base storage: the compact base object
+ * must be there at its recorded size, and its bytes must be shown to match the recorded SHA-256, either by a version
+ * token this cache saw on a fully checked download, or by reading it through once now. Refuses otherwise, so a save is
+ * never reported for a base a later wake can't rebuild.
+ */
+export async function assertRemoteBaseIntact(
+	store: SnapshotObjectStore,
+	base: RemoteBaseIdentity,
+	options: { readonly baseCacheDir: string; readonly workDir: string; readonly signal?: AbortSignal },
+): Promise<void> {
+	const refuse = (detail: string): SnapshotError =>
+		new SnapshotError({
+			code: "corrupt",
+			message: `Prepared base object "${base.compactKey}" for base "${base.baseId}" in base storage ${detail}; refusing to publish. Prepare the base again, or point snapshots.baseStorage at the storage that holds it.`,
+			retryable: false,
+		});
+	const meta = await store.head(base.compactKey, { signal: options.signal });
+	if (!meta) {
+		throw new SnapshotError({
+			code: "base-unavailable",
+			message: `Prepared base object "${base.compactKey}" for base "${base.baseId}" is missing from base storage.`,
+			retryable: false,
+		});
+	}
+	if (meta.size !== base.compactBytes) {
+		throw refuse(`has size ${meta.size} bytes (expected ${base.compactBytes} bytes)`);
+	}
+	if (meta.sha256 !== undefined && meta.sha256 !== base.compactSha256) {
+		throw refuse(`records SHA-256 ${meta.sha256} (expected ${base.compactSha256})`);
+	}
+	const cacheDir = baseCacheDirForStore(options.baseCacheDir, store.url);
+	const token = versionToken(meta);
+	if (token !== undefined && token === (await readVerifiedRemoteBaseToken(cacheDir, base))) return;
+
+	const readBack = join(options.workDir, `base-verify-${randomUUID()}`);
+	try {
+		const found = await store.getToFile(base.compactKey, readBack, {
+			expectedSha256: base.compactSha256,
+			signal: options.signal,
+		});
+		if (!found) {
+			throw new SnapshotError({
+				code: "base-unavailable",
+				message: `Prepared base object "${base.compactKey}" for base "${base.baseId}" is missing from base storage.`,
+				retryable: false,
+			});
+		}
+	} catch (error) {
+		if ((error as { readonly code?: unknown })?.code === "corrupt") {
+			throw refuse(`doesn't match its recorded SHA-256 ${base.compactSha256}`);
+		}
+		throw error;
+	} finally {
+		await unlink(readBack).catch(() => {});
+	}
+	if (token !== undefined && versionToken(await store.head(base.compactKey, { signal: options.signal })) === token) {
+		await recordVerifiedRemoteBase(cacheDir, base, token);
+	}
 }
 
 async function writeBaseStampAtomic(stampPath: string, stamp: CachedBaseStamp): Promise<void> {
@@ -595,6 +722,9 @@ export async function ensureLocalBaseImage(
 			filesTotal: 1,
 		});
 		const downloadedPath = join(workDir, base.compactEncoding === "bdiff+zstd" ? "base.bdiff.zst" : "base.bdiff");
+		const tokenBeforeDownload = versionToken(
+			await store.head(base.compactKey, { signal: options.signal }).catch(() => undefined),
+		);
 		const found = await store.getToFile(base.compactKey, downloadedPath, {
 			expectedSha256: base.compactSha256,
 			signal: options.signal,
@@ -606,6 +736,12 @@ export async function ensureLocalBaseImage(
 				retryable: false,
 			});
 		}
+		const verifiedToken =
+			tokenBeforeDownload !== undefined &&
+			versionToken(await store.head(base.compactKey, { signal: options.signal }).catch(() => undefined)) ===
+				tokenBeforeDownload
+				? tokenBeforeDownload
+				: undefined;
 		options.onProgress?.({
 			phase: "base-download",
 			bytesDone: base.compactBytes,
@@ -662,6 +798,9 @@ export async function ensureLocalBaseImage(
 				verifiedAtMs: Date.now(),
 				...admittedStamp,
 			});
+			if (verifiedToken !== undefined) {
+				await recordVerifiedRemoteBase(cacheDir, base, verifiedToken);
+			}
 			return { filePath: destPath, cacheHit: false };
 		} catch (error) {
 			await unlink(tempImgPath).catch(() => {});

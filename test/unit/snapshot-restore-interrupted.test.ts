@@ -324,3 +324,62 @@ describe("one restore into an image at a time", () => {
 		assert.equal((await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common })).status, "restored");
 	});
 });
+
+describe("a save never names a base its storage can't rebuild", () => {
+	test("a compact base replaced in base storage by other bytes of the same size refuses the save", async () => {
+		const root = mkdtempSync(join(tmpdir(), "snap-ext-base-"));
+		tempDirs.push(root);
+		const baseStoreDir = join(root, "base-store");
+		const docStoreDir = join(root, "doc-store");
+		mkdirSync(baseStoreDir, { recursive: true });
+		mkdirSync(docStoreDir, { recursive: true });
+		const mount = mountController();
+		const shared = {
+			imageSizeBytes: IMAGE_BYTES,
+			baseCacheDir: join(root, "bases"),
+			imageDir: join(root, "images"),
+			mountController: mount.controller,
+		};
+		const agentDir = join(root, "agent");
+		const prepared = await prepareSnapshotBase({
+			imageSizeBytes: IMAGE_BYTES,
+			envHash: "sha256:ext-same-size",
+			agentDir,
+			env: {},
+			snapshots: { on: true, storage: pathToFileURL(baseStoreDir).toString(), ...shared },
+		});
+		const split = {
+			on: true,
+			storage: pathToFileURL(docStoreDir).toString(),
+			baseStorage: pathToFileURL(baseStoreDir).toString(),
+			...shared,
+		};
+		const workA = join(root, "work-a");
+		const init = await initSnapshotWorktree({
+			cwd: workA,
+			baseId: prepared.base.baseId,
+			chain: "split",
+			agentDir,
+			env: {},
+			snapshots: split,
+		});
+		writeBlock(init.imagePath, BLOCK, 0x31);
+		assert.equal(
+			(await saveSnapshot({ cwd: workA, chain: "split", agentDir, env: {}, snapshots: split })).saved,
+			true,
+		);
+
+		const compactPath = join(baseStoreDir, prepared.base.compactKey);
+		const replaced = readFileSync(compactPath);
+		replaced[Math.floor(replaced.length / 2)] ^= 0xff;
+		writeFileSync(compactPath, replaced);
+		writeBlock(init.imagePath, BLOCK * 2, 0x32);
+
+		const saved = await saveSnapshot({ cwd: workA, chain: "split", agentDir, env: {}, snapshots: split });
+
+		assert.equal(saved.saved, false);
+		if (saved.saved) throw new Error("unreachable");
+		assert.equal(saved.error.code, "corrupt");
+		assert.match(saved.error.message, /doesn't match its recorded SHA-256/u);
+	});
+});
