@@ -11,7 +11,6 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, join, parse, posix, relative, resolve, sep } from "node:path";
 import { getAgentDir, getExtensionTranspileCacheDir, getProjectBlueprintPath, VERSION } from "../../../config.js";
 import { SettingsManager } from "../../settings-manager.ts";
-import { compileSnapshotPathPolicy } from "../../snapshots/policy.js";
 import { computeEnvironmentHash, sha256Hex } from "../env-hash.ts";
 import { canonicalizeWorktreePath } from "../paths.ts";
 import { detectPackageManagerStores } from "./cache-stores.ts";
@@ -93,7 +92,54 @@ const HOME_CREDENTIAL_PATHS: readonly string[] = [
 	".yarnrc.yml",
 ];
 
-const defaultSecretPolicy = compileSnapshotPathPolicy([]);
+const SECRET_BASENAMES = new Set([
+	".env",
+	".env.local",
+	".env.development",
+	".env.development.local",
+	".env.production",
+	".env.production.local",
+	".env.test",
+	".env.test.local",
+	".git-credentials",
+	".netrc",
+	"_netrc",
+	".npmrc",
+	".pypirc",
+	".dockercfg",
+	"id_rsa",
+	"id_ed25519",
+	"id_ecdsa",
+	"id_dsa",
+	"credentials.json",
+	"application_default_credentials.json",
+]);
+
+const SECRET_SUFFIXES = [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx"];
+
+const SECRET_PATH_PATTERNS: readonly RegExp[] = [
+	/(?:^|\/)\.env(?:\.[^/]+)?$/u,
+	/(?:^|\/)\.aws\/credentials$/u,
+	/(?:^|\/)\.ssh\/id_[^/]+$/u,
+	/(?:^|\/)\.docker\/config\.json$/u,
+	/(?:^|\/)\.kube\/config$/u,
+	/(?:^|\/)service[-_]?account[^/]*\.json$/iu,
+];
+
+function isDefaultSecretPath(relPath: string): boolean {
+	const normalized = relPath.replaceAll("\\", "/").replace(/^\.\//u, "");
+	const lower = normalized.toLowerCase();
+	const lastSlash = lower.lastIndexOf("/");
+	const base = lastSlash >= 0 ? lower.slice(lastSlash + 1) : lower;
+	if (SECRET_BASENAMES.has(base)) return true;
+	for (const suffix of SECRET_SUFFIXES) {
+		if (base.endsWith(suffix)) return true;
+	}
+	for (const pattern of SECRET_PATH_PATTERNS) {
+		if (pattern.test(normalized)) return true;
+	}
+	return false;
+}
 
 /**
  * The cache keys and paths of the repository at `root` (its top level). A pure function of the inputs: the lockfiles
@@ -373,7 +419,7 @@ function refuseStore(declared: string, root: string, home: string, agentDir: str
 	}
 	const denied = candidates.some((candidate) => {
 		const fromFilesystemRoot = candidate.slice(parse(candidate).root.length).split(sep).join("/");
-		return fromFilesystemRoot !== "" && defaultSecretPolicy.isExcluded(fromFilesystemRoot);
+		return fromFilesystemRoot !== "" && isDefaultSecretPath(fromFilesystemRoot);
 	});
 	if (
 		denied ||

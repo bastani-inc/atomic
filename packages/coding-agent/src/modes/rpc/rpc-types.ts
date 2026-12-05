@@ -263,6 +263,26 @@ export type RpcCommand =
 			stopBackgroundWork?: boolean;
 			newChain?: boolean;
 	  }
+	| {
+			id?: string;
+			type: "list_snapshot_generations";
+			chain?: string;
+	  }
+	| {
+			id?: string;
+			type: "rollback_snapshot";
+			to: number | string;
+			chain?: string;
+	  }
+	| {
+			id?: string;
+			type: "fork_snapshot";
+			fromChain?: string;
+			newChain?: boolean;
+			generation?: number;
+			snapshotId?: string;
+			chain?: string;
+	  }
 
 	// Bash
 	| { id?: string; type: "bash"; command: string; excludeFromContext?: boolean }
@@ -401,8 +421,8 @@ export interface RpcSnapshotsState {
 		readonly snapshotId: string;
 		readonly savedAt: string;
 		readonly generation: number;
+		readonly baseId?: string;
 		readonly engine?: import("../../core/snapshots/types.js").BlockdiffActiveEngine;
-		readonly omitted?: readonly import("../../core/snapshots/types.js").SnapshotOmission[];
 	};
 	readonly configError?: {
 		readonly code: import("../../core/snapshots/types.js").SnapshotErrorCode;
@@ -632,6 +652,31 @@ export type RpcResponse =
 	| {
 			id?: string;
 			type: "response";
+			command: "list_snapshot_generations";
+			success: true;
+			data: {
+				readonly chain: string;
+				readonly head?: import("../../core/snapshots/types.js").SnapshotHeadSummary;
+				readonly generations: readonly import("../../core/snapshots/types.js").SnapshotGenerationRecord[];
+			};
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "rollback_snapshot";
+			success: true;
+			data: import("../../core/snapshots/types.js").SnapshotRestoreReport;
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "fork_snapshot";
+			success: true;
+			data: import("../../core/snapshots/types.js").ForkSnapshotReport;
+	  }
+	| {
+			id?: string;
+			type: "response";
 			command: "clear_queue";
 			success: true;
 			data: ClearedQueue;
@@ -797,6 +842,9 @@ export type RpcErrorDetails =
 				code: import("../../core/snapshots/types.js").SnapshotErrorCode;
 				retryable: boolean;
 				conflict?: import("../../core/snapshots/types.js").SnapshotChainConflictDetail;
+				headGeneration?: number;
+				expectedGeneration?: number;
+				headUpdatedAt?: string;
 			};
 	  };
 

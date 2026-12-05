@@ -166,39 +166,58 @@ const SnapshotSettingsSchema = Type.Object({
 			),
 		}),
 	),
-	includeUntracked: Type.Optional(
-		Type.Boolean({
-			description: "Capture untracked files that no ignore rule or deny pattern excludes.",
-			default: SETTINGS_DEFAULTS.snapshots.includeUntracked,
-		}),
-	),
-	includeIgnored: Type.Optional(
-		Type.Boolean({
+	imageSizeBytes: Type.Optional(
+		positiveSafeInteger({
 			description:
-				"Also capture gitignored files (such as build outputs) that are not in the secret deny list or exclude globs.",
-			default: SETTINGS_DEFAULTS.snapshots.includeIgnored,
+				"Sparse disk-image virtual size in bytes for newly created worktree and base images (default 20 GiB).",
+			default: SETTINGS_DEFAULTS.snapshots.imageSizeBytes,
 		}),
 	),
-	maxFileBytes: Type.Optional(
+	maxDiffBytes: Type.Optional(
 		positiveSafeInteger({
-			description: "Largest file a snapshot captures, in bytes; larger files are listed as omitted.",
-			default: SETTINGS_DEFAULTS.snapshots.maxFileBytes,
+			description:
+				"Maximum stored snapshot diff size in bytes before save fails with image-too-large (default 4 GiB).",
+			default: SETTINGS_DEFAULTS.snapshots.maxDiffBytes,
 		}),
 	),
-	maxSnapshotBytes: Type.Optional(
+	chunkSizeBytes: Type.Optional(
 		positiveSafeInteger({
-			description: "Largest total of captured file content, and largest unpushed-commit bundle, in bytes.",
-			default: SETTINGS_DEFAULTS.snapshots.maxSnapshotBytes,
+			description:
+				"Fixed 4 KiB-aligned logical bucket size in bytes for chunking .bdiff range data across generations (default 8 MiB).",
+			default: SETTINGS_DEFAULTS.snapshots.chunkSizeBytes,
 		}),
 	),
-	exclude: Type.Optional(
-		Type.Array(Type.String(), {
-			description: "Additional repo-relative glob patterns excluded from snapshots (never reported as omitted).",
+	compression: Type.Optional(
+		Type.Union([Type.Literal("zstd"), Type.Literal("none")], {
+			description:
+				'Per-chunk compression mode for snapshot diff and base objects: "zstd" (fast level 1, default) or "none".',
+			default: SETTINGS_DEFAULTS.snapshots.compression,
 		}),
 	),
-	baseFrom: Type.Optional(
-		Type.Array(Type.String(), {
-			description: "Local Git repository paths searched for base commits before fetching from remotes.",
+	keepGenerations: Type.Optional(
+		Type.Integer({
+			minimum: 1,
+			maximum: Number.MAX_SAFE_INTEGER,
+			description:
+				"Optional maximum number of generations retained per chain; unset keeps every generation of a live chain.",
+		}),
+	),
+	baseCacheDir: Type.Optional(
+		Type.String({
+			description:
+				"Directory storing verified read-only prepared base images (defaults to ~/.atomic/agent/snapshot-bases). Place on the same reflink filesystem as imageDir.",
+		}),
+	),
+	imageDir: Type.Optional(
+		Type.String({
+			description:
+				"Directory storing active sparse worktree disk images and local chain markers (defaults to ~/.atomic/agent/snapshot-images).",
+		}),
+	),
+	mountHelper: Type.Optional(
+		Type.String({
+			description:
+				"Optional Unix domain socket path (Linux/macOS) or Windows named pipe path for a privileged host mount helper speaking Atomic's JSON-line mount protocol.",
 		}),
 	),
 });

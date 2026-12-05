@@ -280,6 +280,48 @@ export abstract class RpcClientApi {
 			}),
 		);
 	}
+	async listSnapshotGenerations(options: { readonly chain?: string } = {}): Promise<{
+		readonly chain: string;
+		readonly head?: import("../../core/snapshots/types.js").SnapshotHeadSummary;
+		readonly generations: readonly import("../../core/snapshots/types.js").SnapshotGenerationRecord[];
+	}> {
+		return this.data(
+			await this.request({
+				type: "list_snapshot_generations",
+				...(options.chain === undefined ? {} : { chain: options.chain }),
+			}),
+		);
+	}
+	async rollbackSnapshot(options: {
+		readonly to: number | string;
+		readonly chain?: string;
+	}): Promise<import("../../core/snapshots/types.js").SnapshotRestoreReport> {
+		return this.data(
+			await this.request({
+				type: "rollback_snapshot",
+				to: options.to,
+				...(options.chain === undefined ? {} : { chain: options.chain }),
+			}),
+		);
+	}
+	async forkSnapshot(options: {
+		readonly fromChain?: string;
+		readonly newChain?: boolean;
+		readonly generation?: number;
+		readonly snapshotId?: string;
+		readonly chain?: string;
+	}): Promise<import("../../core/snapshots/types.js").ForkSnapshotReport> {
+		return this.data(
+			await this.request({
+				type: "fork_snapshot",
+				...(options.fromChain === undefined ? {} : { fromChain: options.fromChain }),
+				...(options.newChain === undefined ? {} : { newChain: options.newChain }),
+				...(options.generation === undefined ? {} : { generation: options.generation }),
+				...(options.snapshotId === undefined ? {} : { snapshotId: options.snapshotId }),
+				...(options.chain === undefined ? {} : { chain: options.chain }),
+			}),
+		);
+	}
 	async setDecisionModel(model: string, scope?: "global" | "project", options?: { persist?: boolean }): Promise<void> {
 		this.data<void>(
 			await this.request({

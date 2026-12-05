@@ -139,7 +139,7 @@ console.log(JSON.stringify({ sessionId, snapshotId: capture.snapshot.id }));
 			);
 			const { sessionId } = JSON.parse(createdJson) as { sessionId: string; snapshotId: string };
 
-			// Mutate the repo on disk so a legacy git-restore WOULD restore the 0.10.31 snapshot if LP-1 were broken!
+			// Mutate the repo on disk to confirm 0.11 never runs a legacy git-restore of the 0.10.31 snapshot.
 			writeFileSync(join(repoDir, "README.md"), "local-edit-on-0.11\n");
 
 			// Step 2: Open in THIS 0.11 build with snapshots ENABLED.

@@ -32,7 +32,7 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		await rm(tempDir, { recursive: true, force: true });
 	});
 
-	it("matches Settings.lean precedence, off-by-default, no-storage error, and secret refusal", () => {
+	it("enforces settings precedence, off-by-default, no-storage error, and secret refusal", () => {
 		// Off by default
 		const def = resolveSnapshotStorageConfig({ env: {}, agentDir: tempDir, cwd: tempDir });
 		assert.equal(def.enabled, false);

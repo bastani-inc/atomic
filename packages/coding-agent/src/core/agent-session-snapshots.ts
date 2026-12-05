@@ -15,9 +15,9 @@ import {
 	type AgentSessionCloseOptions,
 	type AgentSessionSnapshotsHandle,
 	buildSessionSnapshotPointer,
-	inspectRepository,
 	readChainMarker,
 	resolveEffectiveSnapshotConfig,
+	resolveWorktreeStateDir,
 	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	SnapshotError,
 	type SnapshotSaveReason,
@@ -26,6 +26,7 @@ import {
 	saveSnapshotInternal,
 	snapshotStateInternal,
 	snapshotStatusInternal,
+	supportsTurnEndSnapshots,
 } from "./snapshots/index.js";
 import { stopAllBackgroundWork } from "./tasks/stop-all.ts";
 
@@ -88,30 +89,45 @@ export async function runSessionSnapshotSave(
 					rpc: session._rpcSnapshotsOverride,
 					requireStorageWhenEnabled: false,
 				});
-				const repo = await inspectRepository(session._cwd, { signal: options.signal });
-				const marker = await readChainMarker(repo.gitDir);
+				const { stateDir } = await resolveWorktreeStateDir(config.imageDir, session._cwd);
+				const marker = await readChainMarker(stateDir);
 				if (config.storage && marker) {
 					const pointer = buildSessionSnapshotPointer(
 						{
-							version: 2,
+							version: 3,
 							snapshotId: report.snapshotId,
+							generation: report.generation,
+							baseId: marker.baseId,
 							createdAt: marker.updatedAt,
 							os: process.platform,
-							head: repo.head,
-							tree: repo.tree,
-							branch: repo.branch,
-							remotes: repo.remotes,
-							baseFingerprint: repo.baseFingerprint,
+							arch: process.arch,
+							imageFormat: marker.imageFormat,
+							imageBytes: marker.imageBytes,
+							...(report.attestation !== undefined ? { attestation: report.attestation } : {}),
+							base: {
+								baseId: marker.baseId,
+								rawSha256: marker.baseRawSha256,
+								imageBytes: marker.imageBytes,
+								compactKey: "",
+								compactSha256: "",
+								compactBytes: 0,
+								compactEncoding: "bdiff",
+								compactRawSha256: "",
+								compactRawBytes: 0,
+								envHash: "",
+							},
+							diff: {
+								chunkSizeBytes: config.chunkSizeBytes,
+								chunks: [],
+								rangeCount: 0,
+								diffDataBytes: report.diffDataBytes,
+								storedBytes: report.uploadedBytes,
+								rawBdiffSha256: marker.lastRawBdiffSha256 ?? "",
+							},
 							engine: report.engine,
-							envHash: "",
-							treeDigest: marker.treeDigest,
-							files: [],
-							deleted: [],
-							symlinks: [],
-							notPreserved: report.notPreserved,
 							blobs: [],
 						},
-						repo.repoRoot,
+						session._cwd,
 						config.storage,
 						manifestObjectKey(report.snapshotId),
 						marker.manifestSha256,
@@ -171,6 +187,10 @@ export async function closeSessionWithSnapshots(
 
 export async function saveTurnEndSnapshotIfEnabled(this: AgentSession, _message: AssistantMessage): Promise<void> {
 	const internal = this as unknown as AgentSessionInternalSurface;
+	// On Windows and macOS, quiescing a disk image requires dismounting it, so turn-end saves are skipped.
+	if (!supportsTurnEndSnapshots(process.platform, internal._snapshotsOptions?.mountController).supported) {
+		return;
+	}
 	let enabled = false;
 	try {
 		const config = await resolveEffectiveSnapshotConfig({

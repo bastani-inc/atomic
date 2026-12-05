@@ -1,5 +1,6 @@
 /**
- * Public TypeScript types, error class, and manifest v2 schema for blockdiff worktree snapshots.
+ * Public TypeScript types, error class, mount controller hook, and Manifest v3 schema for
+ * Devin-model disk-image worktree snapshots on Cognition's `blockdiff`.
  */
 
 import type { BlockdiffActiveEngine, BlockdiffEngine } from "@bastani/atomic-natives";
@@ -8,6 +9,7 @@ import {
 	isSnapshotStoreError,
 	type SnapshotCredential,
 	type SnapshotCredentialProvider,
+	type SnapshotRemovedSettingNotice,
 	type SnapshotSettingLayer,
 	type SnapshotStorageKind,
 } from "../snapshot-storage/index.js";
@@ -21,6 +23,9 @@ export type {
 };
 
 export type SnapshotSaveReason = "turn-end" | "release" | "manual";
+export type WorktreeImageFormat = "xfs-raw" | "vhdx-ntfs" | "apfs-sparseimage";
+export type SnapshotCompressionMode = "zstd" | "none";
+export type SnapshotBlobEncoding = "bdiff" | "bdiff+zstd";
 
 export type SnapshotErrorCode =
 	| "snapshots-off"
@@ -38,13 +43,14 @@ export type SnapshotErrorCode =
 	| "chain-conflict"
 	| "base-unavailable"
 	| "wrong-base"
+	| "os-mismatch"
+	| "privileges"
+	| "image-too-large"
+	| "not-mounted"
 	| "corrupt"
 	| "busy"
 	| "restore-incomplete"
 	| "changed-during-save"
-	| "not-a-repository"
-	| "unborn-head"
-	| "cross-os"
 	| "io";
 
 export type SnapshotChainConflictDetail = "head-missing" | "head-advanced";
@@ -54,6 +60,12 @@ export interface SnapshotErrorInit {
 	readonly message: string;
 	readonly retryable?: boolean;
 	readonly conflict?: SnapshotChainConflictDetail;
+	/** Remote chain head generation observed on `chain-conflict` (`head-advanced`). */
+	readonly headGeneration?: number;
+	/** Local expected generation that collided on `chain-conflict` (`head-advanced`). */
+	readonly expectedGeneration?: number;
+	/** Remote chain head timestamp observed on `chain-conflict`. */
+	readonly headUpdatedAt?: string;
 	readonly cause?: unknown;
 }
 
@@ -61,6 +73,9 @@ export class SnapshotError extends Error {
 	readonly code: SnapshotErrorCode;
 	readonly retryable: boolean;
 	readonly conflict?: SnapshotChainConflictDetail;
+	readonly headGeneration?: number;
+	readonly expectedGeneration?: number;
+	readonly headUpdatedAt?: string;
 
 	constructor(init: SnapshotErrorInit) {
 		super(init.message, init.cause !== undefined ? { cause: init.cause } : undefined);
@@ -70,6 +85,15 @@ export class SnapshotError extends Error {
 		if (init.conflict !== undefined) {
 			this.conflict = init.conflict;
 		}
+		if (init.headGeneration !== undefined) {
+			this.headGeneration = init.headGeneration;
+		}
+		if (init.expectedGeneration !== undefined) {
+			this.expectedGeneration = init.expectedGeneration;
+		}
+		if (init.headUpdatedAt !== undefined) {
+			this.headUpdatedAt = init.headUpdatedAt;
+		}
 	}
 
 	toJSON(): {
@@ -78,6 +102,9 @@ export class SnapshotError extends Error {
 		readonly message: string;
 		readonly retryable: boolean;
 		readonly conflict?: SnapshotChainConflictDetail;
+		readonly headGeneration?: number;
+		readonly expectedGeneration?: number;
+		readonly headUpdatedAt?: string;
 	} {
 		return {
 			name: this.name,
@@ -85,6 +112,9 @@ export class SnapshotError extends Error {
 			message: this.message,
 			retryable: this.retryable,
 			...(this.conflict !== undefined ? { conflict: this.conflict } : {}),
+			...(this.headGeneration !== undefined ? { headGeneration: this.headGeneration } : {}),
+			...(this.expectedGeneration !== undefined ? { expectedGeneration: this.expectedGeneration } : {}),
+			...(this.headUpdatedAt !== undefined ? { headUpdatedAt: this.headUpdatedAt } : {}),
 		};
 	}
 }
@@ -150,38 +180,216 @@ export interface SnapshotOmission {
 	readonly reason: string;
 	readonly path?: string;
 	readonly bytes?: number;
-	readonly commits?: number;
 	readonly message?: string;
 }
 
-export type SnapshotNotPreservedKind =
-	| "owner"
-	| "acl"
-	| "xattr"
-	| "hard-link"
-	| "fifo"
-	| "socket"
-	| "device"
-	| "symlink"
-	| "executable-bit";
-
 export interface SnapshotNotPreserved {
-	readonly kind: SnapshotNotPreservedKind;
+	readonly kind: string;
 	readonly path?: string;
 	readonly target?: string;
+}
+
+/**
+ * Privileged mount / quiesce hook supplied by a host (either in-process via SDK `mountController`
+ * or out-of-process via `snapshots.mountHelper` Unix socket / Windows named pipe) or implemented
+ * by Atomic's default OS controller.
+ *
+ * When `checkpoint` is provided, Atomic prefers it over `freeze`/`thaw` for continuing-session
+ * saves so the privileged helper freezes, clones `imagePath` to a root-only/immutable copy, thaws
+ * in one bounded operation, and hands back a read-only file descriptor (`fd`) plus an optional
+ * opaque `attestation` — never holding a filesystem freeze across diffing or network I/O.
+ */
+export interface SnapshotMountContext {
+	readonly imagePath: string;
+	readonly mountPoint: string;
+	readonly format: WorktreeImageFormat;
+	/** Optional opaque host expectation payload (e.g. signed expected digest) passed straight through to attach/mount. */
+	readonly expect?: unknown;
+	readonly signal?: AbortSignal;
+}
+
+export interface SnapshotCheckpointContext extends SnapshotMountContext {
+	readonly chain: string;
+	readonly generation: number;
+	readonly baseId: string;
+}
+
+export interface SnapshotCheckpointResult {
+	/** Read-only OS file descriptor received via Unix `SCM_RIGHTS` (Linux/macOS). */
+	readonly fd?: number;
+	/** Read-only clone file path (Windows mount helper places the clone in a SYSTEM-owned read-only folder). */
+	readonly clonePath?: string;
+	/** Opaque handle passed back to `release` so the helper can clean up its clone. */
+	readonly handle?: unknown;
+	/** Optional opaque host attestation stored verbatim in Manifest v3 and returned in save reports. */
+	readonly attestation?: unknown;
+}
+
+export interface SnapshotMountController {
+	mount(context: SnapshotMountContext): Promise<void>;
+	unmount(context: SnapshotMountContext): Promise<void>;
+	checkpoint?(context: SnapshotCheckpointContext): Promise<SnapshotCheckpointResult>;
+	release?(options: { readonly fd?: number; readonly handle?: unknown; readonly signal?: AbortSignal }): Promise<void>;
+	freeze?(context: SnapshotMountContext): Promise<void>;
+	thaw?(context: SnapshotMountContext): Promise<void>;
+	createImage?(options: {
+		readonly imagePath: string;
+		readonly sizeBytes: number;
+		readonly format: WorktreeImageFormat;
+		readonly signal?: AbortSignal;
+	}): Promise<void>;
+	isMounted?(mountPoint: string): Promise<boolean>;
+}
+
+/** Content-addressed prepared repository base metadata stored at `bases/<baseId>.json`. */
+export interface BlockdiffImageBaseRef {
+	readonly version: 1;
+	readonly baseId: string;
+	readonly os: NodeJS.Platform;
+	readonly arch: string;
+	readonly imageFormat: WorktreeImageFormat;
+	readonly imageBytes: number;
+	readonly rawSha256: string;
+	readonly compactKey: string;
+	readonly compactSha256: string;
+	readonly compactBytes: number;
+	readonly compactEncoding: SnapshotBlobEncoding;
+	readonly compactRawSha256: string;
+	readonly compactRawBytes: number;
+	readonly envHash: string;
+	readonly repoUrl?: string;
+	readonly head?: string;
+	readonly blueprintHash?: string;
+	readonly createdAt: string;
+}
+
+export interface BlockdiffChunkRange {
+	readonly offset: number;
+	readonly length: number;
+}
+
+export interface BlockdiffManifestChunk {
+	/** Logical alignment bucket index (`Math.floor(ranges[0].offset / chunkSizeBytes)`). */
+	readonly bucket: number;
+	/** Sorted, non-overlapping ranges contained in this chunk. */
+	readonly ranges: readonly BlockdiffChunkRange[];
+	/** Content-addressed storage key `data/sha256/<2>/<dataSha256>`. */
+	readonly dataKey: string;
+	/** SHA-256 of the stored chunk bytes (compressed if `encoding === "zstd"`). */
+	readonly dataSha256: string;
+	/** Byte length of the stored chunk object. */
+	readonly dataBytes: number;
+	/** Per-chunk compression (`"zstd"` or `"none"`). */
+	readonly encoding: SnapshotCompressionMode;
+	/** SHA-256 of the uncompressed concatenated range bytes for this chunk. */
+	readonly rawSha256: string;
+	/** Exact uncompressed byte length (`sum(r.length for r in ranges)`). */
+	readonly rawBytes: number;
+}
+
+export interface SnapshotGenerationRecord {
+	readonly generation: number;
+	readonly snapshotId: string;
+	readonly manifestKey: string;
+	readonly manifestSha256: string;
+	readonly baseId: string;
+	readonly dataBytes: number;
+	readonly diffDataBytes: number;
+	readonly createdAt: string;
+	readonly attestation?: unknown;
+	readonly rolledBackFromGeneration?: number;
+	readonly forkedFrom?: {
+		readonly chain: string;
+		readonly generation: number;
+		readonly snapshotId: string;
+	};
+}
+
+/** Read-only summary of a chain's current store head, including its opaque manifest attestation. */
+export interface SnapshotHeadSummary {
+	readonly generation: number;
+	readonly snapshotId: string;
+	readonly manifestSha256: string;
+	readonly baseId: string;
+	readonly updatedAt: string;
+	readonly attestation?: unknown;
+}
+
+/**
+ * Manifest v3 stored at `manifests/<snapshotId>.json` for a chunked disk-image `.bdiff` snapshot.
+ *
+ * Stable read-only top-level host fields: `version`, `chain`, `snapshotId`, `generation`, `baseId`,
+ * `createdAt`, `os`, `arch`, `imageFormat`, and opaque `attestation`.
+ */
+export interface BlockdiffImageManifestV3 {
+	readonly version: 3;
+	readonly chain?: string;
+	readonly snapshotId: string;
+	readonly generation: number;
+	readonly baseId: string;
+	readonly createdAt: string;
+	readonly os: NodeJS.Platform;
+	readonly arch: string;
+	readonly imageFormat: WorktreeImageFormat;
+	readonly imageBytes: number;
+	/** Optional opaque host attestation returned by `mountController.checkpoint`; Atomic never interprets it. */
+	readonly attestation?: unknown;
+	readonly base: {
+		readonly baseId: string;
+		readonly rawSha256: string;
+		readonly imageBytes: number;
+		readonly compactKey: string;
+		readonly compactSha256: string;
+		readonly compactBytes: number;
+		readonly compactEncoding: SnapshotBlobEncoding;
+		readonly compactRawSha256: string;
+		readonly compactRawBytes: number;
+		readonly envHash: string;
+		readonly repoUrl?: string;
+		readonly head?: string;
+		readonly blueprintHash?: string;
+	};
+	readonly diff: {
+		readonly chunkSizeBytes: number;
+		readonly chunks: readonly BlockdiffManifestChunk[];
+		readonly rangeCount: number;
+		readonly diffDataBytes: number;
+		readonly storedBytes: number;
+		readonly rawBdiffSha256: string;
+		/** Optional full SHA-256 of the quiesced target image (populated when `verifyTarget: true`). */
+		readonly targetRawSha256?: string;
+	};
+	readonly engine: BlockdiffActiveEngine;
+	readonly rolledBackFromGeneration?: number;
+	readonly forkedFrom?: {
+		readonly chain: string;
+		readonly generation: number;
+		readonly snapshotId: string;
+	};
+	/** Chronological history of prior generations on this chain (all retained unless `snapshots.keepGenerations` is set). */
+	readonly history?: readonly SnapshotGenerationRecord[];
+	/** Every referenced `data/sha256/...` object key (`[base.compactKey, ...chunks.map(c => c.dataKey)]`) for GC mark. */
+	readonly blobs: readonly string[];
 }
 
 export type SnapshotSaveReport =
 	| {
 			readonly saved: true;
-			readonly partial: boolean;
+			readonly partial: false;
 			readonly snapshotId: string;
 			readonly chain: string;
 			readonly generation: number;
+			readonly baseId: string;
 			readonly engine: BlockdiffActiveEngine;
+			/** Present when capture fell back from a faster engine (for example `metadata-only` -> `content`). */
+			readonly engineReason?: string;
+			readonly compression: SnapshotCompressionMode;
+			readonly diffDataBytes: number;
 			readonly uploadedBytes: number;
 			readonly totalBytes: number;
 			readonly unchanged: boolean;
+			/** Opaque host attestation recorded with this generation when supplied by the mount helper. */
+			readonly attestation?: unknown;
 			readonly omitted: readonly SnapshotOmission[];
 			readonly notPreserved: readonly SnapshotNotPreserved[];
 			readonly ms: number;
@@ -190,32 +398,35 @@ export type SnapshotSaveReport =
 			readonly saved: false;
 			readonly omitted: readonly SnapshotOmission[];
 			readonly notPreserved?: readonly SnapshotNotPreserved[];
-			readonly error?: SnapshotError;
+			readonly error: SnapshotError;
 			readonly ms: number;
 	  };
 
 export type SnapshotStateReport =
 	| {
 			readonly saved: true;
-			readonly partial?: boolean;
 			readonly snapshotId: string | null;
 			readonly chain: string;
 			readonly generation: number;
-			readonly omitted?: readonly SnapshotOmission[];
+			readonly baseId?: string;
+			readonly head?: SnapshotHeadSummary;
 	  }
 	| {
 			readonly saved: false;
 			readonly snapshotId: string | null;
 			readonly chain: string;
+			readonly baseId?: string;
+			readonly head?: SnapshotHeadSummary;
 			readonly omitted: readonly SnapshotOmission[];
-			/** First up to 32 changed repo-relative paths. */
 			readonly changedPaths: readonly string[];
-			/** Total count of changed paths (may exceed `changedPaths.length`). */
 			readonly changedCount: number;
 			readonly error?: SnapshotError;
 	  };
 
+export type SnapshotRestorePhase = "base-download" | "diff-download" | "apply" | "mount";
+
 export interface SnapshotRestoreProgress {
+	readonly phase: SnapshotRestorePhase;
 	readonly bytesDone: number;
 	readonly bytesTotal: number;
 	readonly filesDone: number;
@@ -228,29 +439,29 @@ export type SnapshotRestoreReport =
 			readonly snapshotId: string;
 			readonly chain: string;
 			readonly generation: number;
-			readonly files: number;
+			readonly baseId: string;
+			readonly imagePath: string;
 			readonly bytes: number;
+			readonly usedReflink: boolean;
+			readonly baseCacheHit: boolean;
+			readonly files: number;
 			readonly ms: number;
-			readonly notPreserved: readonly SnapshotNotPreserved[];
+			/** Set when restoring an explicit older generation skipped a newer store head (contains the skipped head generation). */
+			readonly skippedUnacknowledged?: number;
 			readonly omitted: readonly SnapshotOmission[];
+			readonly notPreserved: readonly SnapshotNotPreserved[];
 	  }
 	| {
 			readonly status: "current";
 			readonly snapshotId: string;
 			readonly chain: string;
 			readonly generation: number;
+			readonly baseId: string;
 	  }
 	| { readonly status: "none"; readonly chain?: string }
 	| {
-			readonly status: "kept";
-			readonly snapshotId: string;
-			readonly chain: string;
-			readonly why: "own-work";
-			readonly message: string;
-	  }
-	| {
 			readonly status: "conversation-only";
-			readonly why: "snapshots-off" | "older-format" | "no-storage" | "error";
+			readonly why: "snapshots-off" | "older-format" | "no-storage" | "os-mismatch" | "error";
 			readonly message: string;
 			readonly error?: SnapshotError;
 	  };
@@ -267,12 +478,31 @@ export interface SnapshotStatusReport {
 	readonly engineSource?: SnapshotSettingLayer;
 	readonly availableEngine?: BlockdiffActiveEngine;
 	readonly fsType?: string;
-	readonly includeUntracked?: boolean;
-	readonly includeIgnored?: boolean;
-	readonly maxFileBytes?: number;
-	readonly maxFileBytesSource?: SnapshotSettingLayer;
-	readonly maxSnapshotBytes?: number;
-	readonly maxSnapshotBytesSource?: SnapshotSettingLayer;
+	readonly imageFormat: WorktreeImageFormat;
+	readonly imageSizeBytes?: number;
+	readonly imageSizeBytesSource?: SnapshotSettingLayer;
+	readonly maxDiffBytes?: number;
+	readonly maxDiffBytesSource?: SnapshotSettingLayer;
+	readonly chunkSizeBytes?: number;
+	readonly chunkSizeBytesSource?: SnapshotSettingLayer;
+	readonly compression?: SnapshotCompressionMode;
+	readonly compressionSource?: SnapshotSettingLayer;
+	readonly keepGenerations?: number;
+	readonly keepGenerationsSource?: SnapshotSettingLayer;
+	readonly baseCacheDir?: string;
+	readonly imageDir?: string;
+	readonly mountHelper?: string;
+	readonly turnEndSupported: boolean;
+	readonly turnEndNote?: string;
+	/** Present when this worktree's local marker is behind the remote store head. */
+	readonly behind?: {
+		readonly localGeneration: number;
+		readonly headGeneration: number;
+		readonly headSnapshotId: string;
+		readonly headUpdatedAt: string;
+	};
+	/** Plain notices for any removed pre-0.11 snapshot or resume settings present in settings files. */
+	readonly removedSettings?: readonly SnapshotRemovedSettingNotice[];
 	readonly credential?: {
 		readonly type: string;
 		readonly expiresAt?: string;
@@ -282,8 +512,8 @@ export interface SnapshotStatusReport {
 		readonly snapshotId: string;
 		readonly savedAt: string;
 		readonly generation: number;
+		readonly baseId?: string;
 		readonly engine?: BlockdiffActiveEngine;
-		readonly omitted?: readonly SnapshotOmission[];
 	};
 	readonly configError?: {
 		readonly code: SnapshotErrorCode;
@@ -296,16 +526,19 @@ export interface SnapshotSdkOptions {
 	readonly storage?: string;
 	readonly engine?: BlockdiffEngine;
 	readonly chain?: string;
-	readonly includeUntracked?: boolean;
-	readonly includeIgnored?: boolean;
-	readonly maxFileBytes?: number;
-	readonly maxSnapshotBytes?: number;
-	readonly exclude?: readonly string[];
-	readonly baseFrom?: readonly string[];
+	readonly imageSizeBytes?: number;
+	readonly maxDiffBytes?: number;
+	readonly chunkSizeBytes?: number;
+	readonly compression?: SnapshotCompressionMode;
+	readonly keepGenerations?: number;
+	readonly baseCacheDir?: string;
+	readonly imageDir?: string;
+	readonly mountHelper?: string;
 	readonly cacheDir?: string;
 	readonly cacheMaxBytes?: number;
 	readonly credentialFile?: string;
 	readonly credential?: SnapshotCredential | SnapshotCredentialProvider;
+	readonly mountController?: SnapshotMountController;
 }
 
 export interface SaveSnapshotOptions {
@@ -313,7 +546,18 @@ export interface SaveSnapshotOptions {
 	readonly chain?: string;
 	readonly newChain?: boolean;
 	readonly reason?: SnapshotSaveReason;
+	/** Pre-mounted / host-managed mode: explicit backing image path. */
+	readonly imagePath?: string;
+	/** Pre-mounted / host-managed mode: explicit local base image path. */
+	readonly baseImagePath?: string;
+	/** Explicit prepared base id when moving a worktree onto a rebuilt base or on first save. */
+	readonly baseId?: string;
+	/** Keep the worktree mounted after `save` (defaults to true for turn-end/manual, false for release). */
+	readonly keepMounted?: boolean;
+	/** Optional: hash the entire quiesced target image and store `diff.targetRawSha256` in the manifest. */
+	readonly verifyTarget?: boolean;
 	readonly snapshots?: SnapshotSdkOptions;
+	readonly mountController?: SnapshotMountController;
 	readonly agentDir?: string;
 	readonly env?: NodeJS.ProcessEnv;
 	readonly signal?: AbortSignal;
@@ -322,8 +566,18 @@ export interface SaveSnapshotOptions {
 export interface RestoreSnapshotOptions {
 	readonly cwd: string;
 	readonly chain?: string;
+	/** Optional earlier generation number (or snapshotId) to roll back to — publishes a new head at `head + 1`. */
+	readonly generation?: number;
+	readonly snapshotId?: string;
 	readonly into?: string;
+	/** Pre-mounted / host-managed mode: explicit target image path to materialize into. */
+	readonly imagePath?: string;
+	/** Opaque host expectation payload passed straight through to `mount` / helper `attach`. */
+	readonly expect?: unknown;
+	/** Re-hash the cached base image before applying instead of trusting its read-only stat stamp. */
+	readonly verifyBase?: boolean;
 	readonly snapshots?: SnapshotSdkOptions;
+	readonly mountController?: SnapshotMountController;
 	readonly agentDir?: string;
 	readonly env?: NodeJS.ProcessEnv;
 	readonly hadLegacySnapshots?: boolean;
@@ -332,9 +586,76 @@ export interface RestoreSnapshotOptions {
 	readonly signal?: AbortSignal;
 }
 
+export interface ListSnapshotGenerationsOptions {
+	readonly cwd?: string;
+	readonly chain?: string;
+	readonly snapshots?: SnapshotSdkOptions;
+	readonly agentDir?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly signal?: AbortSignal;
+}
+
+export interface RollbackSnapshotOptions {
+	readonly cwd: string;
+	readonly chain?: string;
+	/** Target generation number or snapshotId on this chain to roll back (or forward) to. */
+	readonly to: number | string;
+	readonly into?: string;
+	readonly imagePath?: string;
+	readonly expect?: unknown;
+	readonly verifyBase?: boolean;
+	readonly snapshots?: SnapshotSdkOptions;
+	readonly mountController?: SnapshotMountController;
+	readonly agentDir?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly onProgress?: (progress: SnapshotRestoreProgress) => void;
+	readonly signal?: AbortSignal;
+}
+
+export interface ForkSnapshotOptions {
+	/** Source chain to fork from (omit together with `newChain: true` to fork this worktree's current local state). */
+	readonly fromChain?: string;
+	readonly generation?: number;
+	readonly snapshotId?: string;
+	/** Save this worktree's current local image state as generation 1 of a brand-new chain (`atomic snapshots fork --new-chain`). */
+	readonly newChain?: boolean;
+	/** Optional source storage/credentials when forking across storage prefixes (e.g., two prefix-scoped SAS tokens). */
+	readonly fromSnapshots?: SnapshotSdkOptions;
+	/** Target chain id (optional: mints a random `wt-<16-hex>` chain id when omitted). */
+	readonly chain?: string;
+	/** Optional local worktree directory to materialize and mount the forked chain into (or read from when `newChain: true`). */
+	readonly cwd?: string;
+	readonly into?: string;
+	readonly imagePath?: string;
+	readonly baseImagePath?: string;
+	readonly expect?: unknown;
+	readonly verifyBase?: boolean;
+	readonly snapshots?: SnapshotSdkOptions;
+	readonly mountController?: SnapshotMountController;
+	readonly agentDir?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly onProgress?: (progress: SnapshotRestoreProgress) => void;
+	readonly signal?: AbortSignal;
+}
+
+export interface ForkSnapshotReport {
+	readonly chain: string;
+	readonly generation: 1;
+	readonly snapshotId: string;
+	readonly baseId: string;
+	readonly forkedFrom: {
+		readonly chain: string;
+		readonly generation: number;
+		readonly snapshotId: string;
+	};
+	readonly restored?: SnapshotRestoreReport;
+	readonly ms: number;
+}
+
 export interface SnapshotStateOptions {
 	readonly cwd: string;
 	readonly chain?: string;
+	readonly imagePath?: string;
 	readonly snapshots?: SnapshotSdkOptions;
 	readonly agentDir?: string;
 	readonly env?: NodeJS.ProcessEnv;
@@ -346,6 +667,50 @@ export interface SnapshotStatusOptions {
 	readonly agentDir?: string;
 	readonly env?: NodeJS.ProcessEnv;
 	readonly snapshots?: SnapshotSdkOptions;
+}
+
+export interface PrepareSnapshotBaseOptions {
+	/** Repository URL or local Git directory to clone into the fresh base image (optional if `setup` populates the image). */
+	readonly repoUrl?: string;
+	/** Optional Git ref/commit to check out inside the prepared base image. */
+	readonly ref?: string;
+	/** Optional callback invoked while the fresh base image is mounted at `mountPoint` (e.g. run blueprint/install). */
+	readonly setup?: (mountPoint: string) => Promise<void> | void;
+	/** Optional pre-existing local image file to package and upload as a base without creating/mounting a new one. */
+	readonly sourceImagePath?: string;
+	/** Optional explicit environment/toolchain hash recorded in the base manifest. */
+	readonly envHash?: string;
+	/** Optional blueprint digest recorded in the base manifest. */
+	readonly blueprintHash?: string;
+	readonly imageSizeBytes?: number;
+	readonly snapshots?: SnapshotSdkOptions;
+	readonly mountController?: SnapshotMountController;
+	readonly agentDir?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly signal?: AbortSignal;
+}
+
+export interface EnsureSnapshotBaseOptions {
+	readonly baseId: string;
+	readonly verifyBase?: boolean;
+	readonly snapshots?: SnapshotSdkOptions;
+	readonly agentDir?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly onProgress?: (progress: SnapshotRestoreProgress) => void;
+	readonly signal?: AbortSignal;
+}
+
+export interface InitSnapshotWorktreeOptions {
+	readonly cwd: string;
+	readonly baseId: string;
+	readonly chain?: string;
+	readonly imagePath?: string;
+	readonly snapshots?: SnapshotSdkOptions;
+	readonly mountController?: SnapshotMountController;
+	readonly agentDir?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly onProgress?: (progress: SnapshotRestoreProgress) => void;
+	readonly signal?: AbortSignal;
 }
 
 export interface AgentSessionSnapshotsHandle {
@@ -364,71 +729,13 @@ export interface AgentSessionCloseOptions {
 	readonly signal?: AbortSignal;
 }
 
-export interface BlockdiffManifestFileEntry {
-	readonly path: string;
-	/** `"bdiff"` when stored as a Cognition BDIFFv1 file; `"raw"` for small/empty raw blobs. */
-	readonly encoding: "bdiff" | "raw";
-	/** Content-addressed object key `data/sha256/<2>/<64>` for the stored `.bdiff` or raw blob. */
-	readonly dataKey: string;
-	/** Lowercase hex SHA-256 of the stored object bytes. */
-	readonly dataSha256: string;
-	/** Byte length of the stored object. */
-	readonly dataSize: number;
-	/** Lowercase hex SHA-256 of the reconstructed target file bytes. */
-	readonly targetSha256: string;
-	/** Exact byte length of the target file. */
-	readonly targetSize: number;
-	/** Raw `git cat-file blob` OID in `HEAD` when diffed against a tracked base file. */
-	readonly baseBlobOid?: string;
-	/** Lowercase hex SHA-256 of the raw base blob bytes (verified before `blockdiffApply`). */
-	readonly baseSha256?: string;
-	/** Exact byte length of the raw base blob. */
-	readonly baseSize: number;
-	/** Unix file mode bits (`mode & 0o777`). */
-	readonly mode: number;
-	/** True when the file is executable (`(mode & 0o111) !== 0`). */
-	readonly executable: boolean;
-}
-
-export interface BlockdiffManifestSymlinkEntry {
-	readonly path: string;
-	readonly target: string;
-}
-
-export interface BlockdiffManifestBundleRef {
-	readonly dataKey: string;
-	readonly dataSha256: string;
-	readonly dataSize: number;
-	/** Optional published boundary commit OID this delta bundle builds on top of. */
-	readonly baseCommit?: string;
-}
-
-export interface BlockdiffSnapshotManifestV2 {
-	readonly version: 2;
-	readonly snapshotId: string;
-	readonly createdAt: string;
-	readonly os: NodeJS.Platform;
-	readonly head: string;
-	readonly tree: string;
-	readonly branch: string | null;
-	/** Optional remote-confirmed ref (e.g. `refs/tags/v12.6.3`) that advertises `head` or `bundle.baseCommit`. */
-	readonly baseRef?: string;
-	readonly remotes: readonly string[];
-	readonly baseFingerprint: string;
-	readonly engine: BlockdiffActiveEngine;
-	readonly envHash: string;
-	readonly treeDigest: string;
-	readonly bundle?: BlockdiffManifestBundleRef;
-	readonly files: readonly BlockdiffManifestFileEntry[];
-	readonly deleted: readonly string[];
-	readonly symlinks: readonly BlockdiffManifestSymlinkEntry[];
-	readonly omitted?: readonly SnapshotOmission[];
-	readonly notPreserved: readonly SnapshotNotPreserved[];
-	/** Flat list of every `data/sha256/...` object key referenced by this manifest (for GC mark). */
-	readonly blobs: readonly string[];
-}
-
 export const SNAPSHOT_POINTER_CUSTOM_TYPE = "atomic.snapshot";
 export const LEGACY_SNAPSHOT_TOMBSTONE_TYPE = "atomic.snapshot.removed";
+export const DEFAULT_WORKTREE_IMAGE_BYTES = 20 * 1024 * 1024 * 1024;
+export const DEFAULT_MAX_DIFF_BYTES = 4 * 1024 * 1024 * 1024;
 export const MAX_WIRE_OMISSIONS = 32;
 export const MAX_WIRE_CHANGED_PATHS = 32;
+
+export function baseMetadataObjectKey(baseId: string): string {
+	return `bases/${baseId}.json`;
+}

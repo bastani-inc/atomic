@@ -344,198 +344,196 @@ async function seedLegacySchemaAndData(
 	};
 }
 
-describe.skipIf(postgresSkipReason !== undefined)(
-	"PostgreSQL legacy 0.10.31 snapshot lazy deletion (SQ-1, SQ-2, SQ-3)",
-	() => {
-		test(
-			"commits tombstones with NOT NULL summary_state, bumps TEXT revision on session and fork children, preserves chunked timestamps and chunked blob refs, and uses budgeted PK cursors",
-			async () => {
-				await withPostgresDatabase(async (scope) => {
-					const db = await scope.open();
-					const prefix = "team_";
-					const nowMs = Date.parse("2026-12-05T12:00:00Z");
-					const seeded = await seedLegacySchemaAndData(db, prefix, nowMs);
+describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL legacy 0.10.31 snapshot lazy deletion", () => {
+	test(
+		"commits tombstones with NOT NULL summary_state, bumps TEXT revision on session and fork children, preserves chunked timestamps and chunked blob refs, and uses budgeted PK cursors",
+		async () => {
+			await withPostgresDatabase(async (scope) => {
+				const db = await scope.open();
+				const prefix = "team_";
+				const nowMs = Date.parse("2026-12-05T12:00:00Z");
+				const seeded = await seedLegacySchemaAndData(db, prefix, nowMs);
 
-					// Wrap db to assert no query executes an unbounded full-table scan of session_entries.
-					const entryQueries: string[] = [];
-					const wrapExecutor = (exec: SqliteExecutor): SqliteExecutor => ({
-						exec: (sql) => exec.exec(sql),
-						run: (sql, ...params) => exec.run(sql, ...params),
-						get: <T extends SqliteRow>(sql: string, ...params: Parameters<SqliteExecutor["get"]>[1][]) => {
-							if (sql.includes(`${prefix}session_entries`)) entryQueries.push(sql);
-							return exec.get<T>(sql, ...params);
-						},
-						all: <T extends SqliteRow>(sql: string, ...params: Parameters<SqliteExecutor["all"]>[1][]) => {
-							if (sql.includes(`${prefix}session_entries`)) entryQueries.push(sql);
-							return exec.all<T>(sql, ...params);
-						},
-					});
-					const tracedDb: SqliteDatabase = Object.assign(Object.create(Object.getPrototypeOf(db)), db, {
-						all: <T extends SqliteRow>(sql: string, ...params: Parameters<SqliteExecutor["all"]>[1][]) => {
-							if (sql.includes(`${prefix}session_entries`)) entryQueries.push(sql);
-							return db.all<T>(sql, ...params);
-						},
-						get: <T extends SqliteRow>(sql: string, ...params: Parameters<SqliteExecutor["get"]>[1][]) => {
-							if (sql.includes(`${prefix}session_entries`)) entryQueries.push(sql);
-							return db.get<T>(sql, ...params);
-						},
-						transaction: <T>(
-							fn: (tx: SqliteExecutor) => Promise<T>,
-							options?: Parameters<SqliteDatabase["transaction"]>[1],
-						) => db.transaction((tx) => fn(wrapExecutor(tx)), options),
-					});
-
-					const adapter = createLegacySqlSweepAdapter(tracedDb, { prefix });
-
-					// 1. Per-session sweep on s-old (SQ-1 + SQ-2).
-					const openRes = await sweepLegacySessionInSql(adapter, "s-old");
-					assert.equal(openRes.tombstonedEntries, 2);
-					assert.equal(openRes.deletedBlobs, 0);
-
-					// Verify tombstones COMMITTED on Postgres (SQ-1) and chunked entry kept its real timestamp (SQ-2)!
-					const rows = await db.all<{ seq: number; entry_json: string; chunks: number }>(
-						`SELECT seq, entry_json, chunks FROM ${prefix}session_entries WHERE session_id = 's-old' ORDER BY seq ASC`,
-					);
-					assert.equal(rows.length, 4);
-					assert.equal(JSON.parse(rows[0]!.entry_json).type, "message");
-					assert.deepEqual(JSON.parse(rows[1]!.entry_json), {
-						type: "custom",
-						id: "snap1",
-						parentId: "m1",
-						timestamp: seeded.oldModifiedIso,
-						customType: LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
-					});
-					assert.deepEqual(JSON.parse(rows[2]!.entry_json), {
-						type: "custom",
-						id: "snap-chunked",
-						parentId: "snap1",
-						timestamp: seeded.chunkedTimestamp,
-						customType: LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
-					});
-					assert.equal(Number(rows[2]!.chunks), 0);
-					assert.equal(JSON.parse(rows[3]!.entry_json).customType, SNAPSHOT_POINTER_CUSTOM_TYPE);
-
-					// Verify entry_chunks, capture_headings, snapshot_session_records, snapshot_session_refs, anchor_seq cleared.
-					assert.equal(
-						(await db.all(`SELECT 1 FROM ${prefix}session_entry_chunks WHERE session_id = 's-old'`)).length,
-						0,
-					);
-					assert.equal(
-						(await db.all(`SELECT 1 FROM ${prefix}session_capture_headings WHERE session_id = 's-old'`)).length,
-						0,
-					);
-					assert.equal(
-						(await db.all(`SELECT 1 FROM ${prefix}snapshot_session_records WHERE session_id = 's-old'`)).length,
-						0,
-					);
-					assert.equal(
-						(await db.all(`SELECT 1 FROM ${prefix}snapshot_session_refs WHERE session_id = 's-old'`)).length,
-						0,
-					);
-					const linkRow = await db.get<{ anchor_seq: number | null }>(
-						`SELECT anchor_seq FROM ${prefix}snapshot_session_links WHERE session_id = 's-old' AND seq = 4`,
-					);
-					assert.equal(linkRow?.anchor_seq, null);
-
-					// Verify SQ-1: BOTH s-old AND fork child s-fork-child had cached resume stripped, epoch preserved, and TEXT revision bumped!
-					for (const [id, oldRev, expectedEpoch] of [
-						["s-old", "rev-old-1", "epoch-old"],
-						["s-fork-child", "rev-child-1", "epoch-child"],
-					] as const) {
-						const sess = await db.get<{ summary_state: string; revision: string }>(
-							`SELECT summary_state, revision FROM ${prefix}session_sessions WHERE id = ?`,
-							id,
-						);
-						assert.ok(sess, `session ${id} should exist`);
-						assert.notEqual(sess.revision, oldRev, `${id} revision must be bumped`);
-						assert.ok(sess.revision.length > 0);
-						const parsed = JSON.parse(sess.summary_state) as Record<string, unknown>;
-						assert.equal(parsed.resume, undefined, `${id} cached resume must be cleared`);
-						assert.equal(parsed.windowResume, undefined, `${id} cached windowResume must be cleared`);
-						assert.equal(parsed.epoch, expectedEpoch, `${id} epoch must stay intact`);
-					}
-
-					// Remove run_refs/carried_refs for orphanOldHash so orphanOldHash is truly unreferenced while chunkedOnlyHash is ONLY referenced inside s-recent's chunked entry!
-					await db.run(`DELETE FROM ${prefix}snapshot_run_refs`);
-					await db.run(`DELETE FROM ${prefix}snapshot_carried_refs`);
-
-					// 2. Background sweep at nowMs: s-recent is within 24h quiet window, so s-recent stays untouched,
-					// and BOTH sharedHash AND chunkedOnlyHash MUST BE PROTECTED (SQ-2)! Only orphanOldHash is deleted!
-					const bg1 = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs });
-					assert.equal(bg1.tombstonedEntries, 0);
-					assert.equal(bg1.deletedBlobs, 1);
-					assert.equal(bg1.remainingLegacyEntries, 1);
-
-					const blobsAfterBg1 = (
-						await db.all<{ hash: string }>(`SELECT hash FROM ${prefix}snapshot_blobs ORDER BY hash ASC`)
-					).map((r) => r.hash);
-					assert.deepEqual(blobsAfterBg1, [seeded.sharedHash, seeded.orphanFreshHash, seeded.chunkedOnlyHash]);
-
-					// 3. Budget exhaustion test (SQ-3): with maxScanPages=1 and scanPageSize=1, scan cannot finish -> deletes 0 blobs!
-					const futureMs = nowMs + LEGACY_SWEEP_QUIET_WINDOW_MS + 7_200_000;
-					const bgBudget = await sweepLegacySnapshotsBackgroundInSql(adapter, {
-						nowMs: futureMs,
-						maxSessions: 0,
-						scanPageSize: 1,
-						maxScanPages: 1,
-					});
-					assert.equal(bgBudget.deletedBlobs, 0);
-					assert.equal(bgBudget.scanIncomplete, true);
-
-					// 4. Full background sweep after 24h quiet window: tombstones s-recent's chunked entry preserving timestamp and deletes all remaining blobs!
-					const bg2 = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: futureMs });
-					assert.equal(bg2.tombstonedEntries, 1);
-					assert.equal(bg2.deletedBlobs, 3);
-					assert.equal(bg2.remainingLegacyEntries, 0);
-					assert.equal((await db.all(`SELECT hash FROM ${prefix}snapshot_blobs`)).length, 0);
-					assert.equal((await db.all(`SELECT 1 FROM ${prefix}snapshot_run_state`)).length, 0);
-
-					const recentRow = await db.get<{ entry_json: string; chunks: number }>(
-						`SELECT entry_json, chunks FROM ${prefix}session_entries WHERE session_id = 's-recent' AND seq = 1`,
-					);
-					assert.deepEqual(JSON.parse(recentRow!.entry_json), {
-						type: "custom",
-						id: "snap-r-chunked",
-						parentId: null,
-						timestamp: seeded.recentModifiedIso,
-						customType: LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
-					});
-					assert.equal(Number(recentRow!.chunks), 0);
-
-					// Verify SQ-3: EVERY query touching session_entries was bounded (contained LIMIT)!
-					assert.ok(entryQueries.length > 0, "expected session_entries queries to be traced");
-					for (const sql of entryQueries) {
-						assert.match(sql, /\bLIMIT\b/i, `unbounded session_entries scan detected: ${sql}`);
-					}
+				// Wrap db to assert no query executes an unbounded full-table scan of session_entries.
+				const entryQueries: string[] = [];
+				const wrapExecutor = (exec: SqliteExecutor): SqliteExecutor => ({
+					exec: (sql) => exec.exec(sql),
+					run: (sql, ...params) => exec.run(sql, ...params),
+					get: <T extends SqliteRow>(sql: string, ...params: Parameters<SqliteExecutor["get"]>[1][]) => {
+						if (sql.includes(`${prefix}session_entries`)) entryQueries.push(sql);
+						return exec.get<T>(sql, ...params);
+					},
+					all: <T extends SqliteRow>(sql: string, ...params: Parameters<SqliteExecutor["all"]>[1][]) => {
+						if (sql.includes(`${prefix}session_entries`)) entryQueries.push(sql);
+						return exec.all<T>(sql, ...params);
+					},
 				});
-			},
-			POSTGRES_SWEEP_TIMEOUT_MS,
-		);
+				const tracedDb: SqliteDatabase = Object.assign(Object.create(Object.getPrototypeOf(db)), db, {
+					all: <T extends SqliteRow>(sql: string, ...params: Parameters<SqliteExecutor["all"]>[1][]) => {
+						if (sql.includes(`${prefix}session_entries`)) entryQueries.push(sql);
+						return db.all<T>(sql, ...params);
+					},
+					get: <T extends SqliteRow>(sql: string, ...params: Parameters<SqliteExecutor["get"]>[1][]) => {
+						if (sql.includes(`${prefix}session_entries`)) entryQueries.push(sql);
+						return db.get<T>(sql, ...params);
+					},
+					transaction: <T>(
+						fn: (tx: SqliteExecutor) => Promise<T>,
+						options?: Parameters<SqliteDatabase["transaction"]>[1],
+					) => db.transaction((tx) => fn(wrapExecutor(tx)), options),
+				});
 
-		test(
-			"works cleanly on a PostgreSQL database where an earlier Atomic enabled --snapshot-cleanup (atomic_snapshot_epoch_1 trigger active)",
-			async () => {
-				await withPostgresDatabase(async (scope) => {
-					const db = await scope.open();
-					const prefix = "epoch_";
-					const nowMs = Date.parse("2026-12-05T12:00:00Z");
+				const adapter = createLegacySqlSweepAdapter(tracedDb, { prefix });
 
-					// Open a normal SqlSessionStore first so all standard session tables/views/triggers exist,
-					// then attach legacy snapshot tables + the exact 0.10.31 `atomic_snapshot_epoch_1` fence trigger!
-					const store = await SqlSessionStore.open(db, { prefix });
-					try {
-						const tBlobs = `${prefix}snapshot_blobs`;
-						const tBlobChunks = `${prefix}snapshot_blob_chunks`;
-						const tSessionRecords = `${prefix}snapshot_session_records`;
-						const tSessionRefs = `${prefix}snapshot_session_refs`;
-						const tSessionLinks = `${prefix}snapshot_session_links`;
-						const tCollection = `${prefix}snapshot_collection`;
-						const tEntries = `${prefix}session_entries`;
-						const oldIso = new Date(nowMs - LEGACY_SWEEP_QUIET_WINDOW_MS - 3_600_000).toISOString();
-						const oldBlobSec = Math.floor((nowMs - 7_200_000) / 1000);
-						const hash = "9".repeat(64);
+				// 1. Per-session sweep on s-old.
+				const openRes = await sweepLegacySessionInSql(adapter, "s-old");
+				assert.equal(openRes.tombstonedEntries, 2);
+				assert.equal(openRes.deletedBlobs, 0);
 
-						await db.exec(`
+				// Verify tombstones committed on Postgres and chunked entry kept its real timestamp.
+				const rows = await db.all<{ seq: number; entry_json: string; chunks: number }>(
+					`SELECT seq, entry_json, chunks FROM ${prefix}session_entries WHERE session_id = 's-old' ORDER BY seq ASC`,
+				);
+				assert.equal(rows.length, 4);
+				assert.equal(JSON.parse(rows[0]!.entry_json).type, "message");
+				assert.deepEqual(JSON.parse(rows[1]!.entry_json), {
+					type: "custom",
+					id: "snap1",
+					parentId: "m1",
+					timestamp: seeded.oldModifiedIso,
+					customType: LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
+				});
+				assert.deepEqual(JSON.parse(rows[2]!.entry_json), {
+					type: "custom",
+					id: "snap-chunked",
+					parentId: "snap1",
+					timestamp: seeded.chunkedTimestamp,
+					customType: LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
+				});
+				assert.equal(Number(rows[2]!.chunks), 0);
+				assert.equal(JSON.parse(rows[3]!.entry_json).customType, SNAPSHOT_POINTER_CUSTOM_TYPE);
+
+				// Verify entry_chunks, capture_headings, snapshot_session_records, snapshot_session_refs, anchor_seq cleared.
+				assert.equal(
+					(await db.all(`SELECT 1 FROM ${prefix}session_entry_chunks WHERE session_id = 's-old'`)).length,
+					0,
+				);
+				assert.equal(
+					(await db.all(`SELECT 1 FROM ${prefix}session_capture_headings WHERE session_id = 's-old'`)).length,
+					0,
+				);
+				assert.equal(
+					(await db.all(`SELECT 1 FROM ${prefix}snapshot_session_records WHERE session_id = 's-old'`)).length,
+					0,
+				);
+				assert.equal(
+					(await db.all(`SELECT 1 FROM ${prefix}snapshot_session_refs WHERE session_id = 's-old'`)).length,
+					0,
+				);
+				const linkRow = await db.get<{ anchor_seq: number | null }>(
+					`SELECT anchor_seq FROM ${prefix}snapshot_session_links WHERE session_id = 's-old' AND seq = 4`,
+				);
+				assert.equal(linkRow?.anchor_seq, null);
+
+				// Verify both s-old and fork child s-fork-child had cached resume stripped, epoch preserved, and TEXT revision bumped.
+				for (const [id, oldRev, expectedEpoch] of [
+					["s-old", "rev-old-1", "epoch-old"],
+					["s-fork-child", "rev-child-1", "epoch-child"],
+				] as const) {
+					const sess = await db.get<{ summary_state: string; revision: string }>(
+						`SELECT summary_state, revision FROM ${prefix}session_sessions WHERE id = ?`,
+						id,
+					);
+					assert.ok(sess, `session ${id} should exist`);
+					assert.notEqual(sess.revision, oldRev, `${id} revision must be bumped`);
+					assert.ok(sess.revision.length > 0);
+					const parsed = JSON.parse(sess.summary_state) as Record<string, unknown>;
+					assert.equal(parsed.resume, undefined, `${id} cached resume must be cleared`);
+					assert.equal(parsed.windowResume, undefined, `${id} cached windowResume must be cleared`);
+					assert.equal(parsed.epoch, expectedEpoch, `${id} epoch must stay intact`);
+				}
+
+				// Remove run_refs/carried_refs for orphanOldHash so orphanOldHash is truly unreferenced while chunkedOnlyHash is ONLY referenced inside s-recent's chunked entry!
+				await db.run(`DELETE FROM ${prefix}snapshot_run_refs`);
+				await db.run(`DELETE FROM ${prefix}snapshot_carried_refs`);
+
+				// 2. Background sweep at nowMs: s-recent is within 24h quiet window, so s-recent stays untouched,
+				// and both sharedHash and chunkedOnlyHash stay protected. Only orphanOldHash is deleted.
+				const bg1 = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs });
+				assert.equal(bg1.tombstonedEntries, 0);
+				assert.equal(bg1.deletedBlobs, 1);
+				assert.equal(bg1.remainingLegacyEntries, 1);
+
+				const blobsAfterBg1 = (
+					await db.all<{ hash: string }>(`SELECT hash FROM ${prefix}snapshot_blobs ORDER BY hash ASC`)
+				).map((r) => r.hash);
+				assert.deepEqual(blobsAfterBg1, [seeded.sharedHash, seeded.orphanFreshHash, seeded.chunkedOnlyHash]);
+
+				// 3. Budget exhaustion test: with maxScanPages=1 and scanPageSize=1, scan cannot finish -> deletes 0 blobs.
+				const futureMs = nowMs + LEGACY_SWEEP_QUIET_WINDOW_MS + 7_200_000;
+				const bgBudget = await sweepLegacySnapshotsBackgroundInSql(adapter, {
+					nowMs: futureMs,
+					maxSessions: 0,
+					scanPageSize: 1,
+					maxScanPages: 1,
+				});
+				assert.equal(bgBudget.deletedBlobs, 0);
+				assert.equal(bgBudget.scanIncomplete, true);
+
+				// 4. Full background sweep after 24h quiet window: tombstones s-recent's chunked entry preserving timestamp and deletes all remaining blobs!
+				const bg2 = await sweepLegacySnapshotsBackgroundInSql(adapter, { nowMs: futureMs });
+				assert.equal(bg2.tombstonedEntries, 1);
+				assert.equal(bg2.deletedBlobs, 3);
+				assert.equal(bg2.remainingLegacyEntries, 0);
+				assert.equal((await db.all(`SELECT hash FROM ${prefix}snapshot_blobs`)).length, 0);
+				assert.equal((await db.all(`SELECT 1 FROM ${prefix}snapshot_run_state`)).length, 0);
+
+				const recentRow = await db.get<{ entry_json: string; chunks: number }>(
+					`SELECT entry_json, chunks FROM ${prefix}session_entries WHERE session_id = 's-recent' AND seq = 1`,
+				);
+				assert.deepEqual(JSON.parse(recentRow!.entry_json), {
+					type: "custom",
+					id: "snap-r-chunked",
+					parentId: null,
+					timestamp: seeded.recentModifiedIso,
+					customType: LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
+				});
+				assert.equal(Number(recentRow!.chunks), 0);
+
+				// Verify every query touching session_entries was bounded (contained LIMIT).
+				assert.ok(entryQueries.length > 0, "expected session_entries queries to be traced");
+				for (const sql of entryQueries) {
+					assert.match(sql, /\bLIMIT\b/i, `unbounded session_entries scan detected: ${sql}`);
+				}
+			});
+		},
+		POSTGRES_SWEEP_TIMEOUT_MS,
+	);
+
+	test(
+		"works cleanly on a PostgreSQL database where an earlier Atomic enabled --snapshot-cleanup (atomic_snapshot_epoch_1 trigger active)",
+		async () => {
+			await withPostgresDatabase(async (scope) => {
+				const db = await scope.open();
+				const prefix = "epoch_";
+				const nowMs = Date.parse("2026-12-05T12:00:00Z");
+
+				// Open a normal SqlSessionStore first so all standard session tables/views/triggers exist,
+				// then attach legacy snapshot tables + the exact 0.10.31 `atomic_snapshot_epoch_1` fence trigger!
+				const store = await SqlSessionStore.open(db, { prefix });
+				try {
+					const tBlobs = `${prefix}snapshot_blobs`;
+					const tBlobChunks = `${prefix}snapshot_blob_chunks`;
+					const tSessionRecords = `${prefix}snapshot_session_records`;
+					const tSessionRefs = `${prefix}snapshot_session_refs`;
+					const tSessionLinks = `${prefix}snapshot_session_links`;
+					const tCollection = `${prefix}snapshot_collection`;
+					const tEntries = `${prefix}session_entries`;
+					const oldIso = new Date(nowMs - LEGACY_SWEEP_QUIET_WINDOW_MS - 3_600_000).toISOString();
+					const oldBlobSec = Math.floor((nowMs - 7_200_000) / 1000);
+					const hash = "9".repeat(64);
+
+					await db.exec(`
 							CREATE TABLE ${tBlobs} (hash TEXT PRIMARY KEY, bytes BIGINT NOT NULL, data BYTEA NOT NULL, created_at BIGINT NOT NULL);
 							CREATE TABLE ${tBlobChunks} (hash TEXT NOT NULL, idx BIGINT NOT NULL, data BYTEA NOT NULL, PRIMARY KEY (hash, idx));
 							CREATE TABLE ${tSessionRecords} (session_id TEXT NOT NULL, seq BIGINT NOT NULL, snapshot_id TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (session_id, seq, hash));
@@ -544,46 +542,46 @@ describe.skipIf(postgresSkipReason !== undefined)(
 							INSERT INTO ${tCollection} (id) VALUES (1);
 						`);
 
-						await store.create({ id: "s-epoch", version: 4, createdAt: oldIso, cwd: "/repo" }, [
-							{
-								type: "message",
-								id: "m1",
-								parentId: null,
-								timestamp: oldIso,
-								message: { role: "user", content: "hello", timestamp: 1 },
-							},
-							{
-								type: "worktree_snapshot",
-								id: "w1",
-								parentId: "m1",
-								timestamp: oldIso,
-								root: "/repo",
-								snapshotId: "snap-epoch",
-								blobs: { [hash]: "x" },
-							} as unknown as SessionEntry,
-						]);
-						await db.run(`UPDATE ${prefix}session_sessions SET modified_at = ? WHERE id = 's-epoch'`, oldIso);
-						await db.run(
-							`INSERT INTO ${tBlobs} VALUES (?, 4, ?, ?)`,
-							hash,
-							new Uint8Array([1, 2, 3, 4]),
-							oldBlobSec,
-						);
-						await db.run(`INSERT INTO ${tSessionRecords} VALUES ('s-epoch', 2, 'snap-epoch', ?)`, hash);
-						await db.run(`INSERT INTO ${tSessionRefs} VALUES ('s-epoch', 2, '/repo', 'snap-epoch', NULL)`);
+					await store.create({ id: "s-epoch", version: 4, createdAt: oldIso, cwd: "/repo" }, [
+						{
+							type: "message",
+							id: "m1",
+							parentId: null,
+							timestamp: oldIso,
+							message: { role: "user", content: "hello", timestamp: 1 },
+						},
+						{
+							type: "worktree_snapshot",
+							id: "w1",
+							parentId: "m1",
+							timestamp: oldIso,
+							root: "/repo",
+							snapshotId: "snap-epoch",
+							blobs: { [hash]: "x" },
+						} as unknown as SessionEntry,
+					]);
+					await db.run(`UPDATE ${prefix}session_sessions SET modified_at = ? WHERE id = 's-epoch'`, oldIso);
+					await db.run(
+						`INSERT INTO ${tBlobs} VALUES (?, 4, ?, ?)`,
+						hash,
+						new Uint8Array([1, 2, 3, 4]),
+						oldBlobSec,
+					);
+					await db.run(`INSERT INTO ${tSessionRecords} VALUES ('s-epoch', 2, 'snap-epoch', ?)`, hash);
+					await db.run(`INSERT INTO ${tSessionRefs} VALUES ('s-epoch', 2, '/repo', 'snap-epoch', NULL)`);
 
-						// Install the exact 0.10.31 snapshot-epoch fence trigger on all guarded tables!
-						const fenceFn = `${tBlobs}_epoch_fence_fn`;
-						const fencedTables = [
-							tBlobs,
-							tBlobChunks,
-							tSessionRecords,
-							tSessionRefs,
-							tSessionLinks,
-							tCollection,
-							tEntries,
-						];
-						await db.exec(`
+					// Install the exact 0.10.31 snapshot-epoch fence trigger on all guarded tables!
+					const fenceFn = `${tBlobs}_epoch_fence_fn`;
+					const fencedTables = [
+						tBlobs,
+						tBlobChunks,
+						tSessionRecords,
+						tSessionRefs,
+						tSessionLinks,
+						tCollection,
+						tEntries,
+					];
+					await db.exec(`
 							CREATE FUNCTION ${fenceFn}() RETURNS trigger LANGUAGE plpgsql AS $atomic$
 							BEGIN
 								IF (
@@ -602,47 +600,46 @@ describe.skipIf(postgresSkipReason !== undefined)(
 								.join("\n")}
 						`);
 
-						// Prove the fence trigger is genuinely enforcing (a bare unauthorized write fails with 55000).
-						await assert.rejects(db.run(`DELETE FROM ${tBlobs} WHERE hash = ?`, hash), (error: unknown) => {
-							const cause =
-								error instanceof Error ? `${error.message} ${String(error.cause ?? "")}` : String(error);
-							assert.match(cause, /snapshot epoch protocol required|55000/);
-							return true;
-						});
+					// Prove the fence trigger is genuinely enforcing (a bare unauthorized write fails with 55000).
+					await assert.rejects(db.run(`DELETE FROM ${tBlobs} WHERE hash = ?`, hash), (error: unknown) => {
+						const cause =
+							error instanceof Error ? `${error.message} ${String(error.cause ?? "")}` : String(error);
+						assert.match(cause, /snapshot epoch protocol required|55000/);
+						return true;
+					});
 
-						// 1. Normal SqlSessionStore writes still succeed with the old trigger present!
-						await store.append(
-							"s-epoch",
-							[
-								{
-									type: "message",
-									id: "m2",
-									parentId: "w1",
-									timestamp: new Date(nowMs).toISOString(),
-									message: { role: "user", content: "normal write", timestamp: 2 },
-								},
-							],
-							{ expectSeq: 2 },
-						);
+					// 1. Normal SqlSessionStore writes still succeed with the old trigger present!
+					await store.append(
+						"s-epoch",
+						[
+							{
+								type: "message",
+								id: "m2",
+								parentId: "w1",
+								timestamp: new Date(nowMs).toISOString(),
+								message: { role: "user", content: "normal write", timestamp: 2 },
+							},
+						],
+						{ expectSeq: 2 },
+					);
 
-						// 2. Per-session lazy sweep commits tombstones and clears derived rows cleanly under the fence trigger!
-						const openRes = await store.sweepLegacySession("s-epoch");
-						assert.equal(openRes.tombstonedEntries, 1);
-						const sweptRow = await db.get<{ entry_json: string }>(
-							`SELECT entry_json FROM ${tEntries} WHERE session_id = 's-epoch' AND seq = 2`,
-						);
-						assert.equal(JSON.parse(sweptRow!.entry_json).customType, LEGACY_SNAPSHOT_TOMBSTONE_TYPE);
+					// 2. Per-session lazy sweep commits tombstones and clears derived rows cleanly under the fence trigger!
+					const openRes = await store.sweepLegacySession("s-epoch");
+					assert.equal(openRes.tombstonedEntries, 1);
+					const sweptRow = await db.get<{ entry_json: string }>(
+						`SELECT entry_json FROM ${tEntries} WHERE session_id = 's-epoch' AND seq = 2`,
+					);
+					assert.equal(JSON.parse(sweptRow!.entry_json).customType, LEGACY_SNAPSHOT_TOMBSTONE_TYPE);
 
-						// 3. Background sweep acquires/releases the collection lease and deletes the unreferenced blob cleanly!
-						const bgRes = await store.sweepLegacyBackground({ nowMs });
-						assert.equal(bgRes.deletedBlobs, 1);
-						assert.equal((await db.all(`SELECT hash FROM ${tBlobs}`)).length, 0);
-					} finally {
-						await store.close();
-					}
-				});
-			},
-			POSTGRES_SWEEP_TIMEOUT_MS,
-		);
-	},
-);
+					// 3. Background sweep acquires/releases the collection lease and deletes the unreferenced blob cleanly!
+					const bgRes = await store.sweepLegacyBackground({ nowMs });
+					assert.equal(bgRes.deletedBlobs, 1);
+					assert.equal((await db.all(`SELECT hash FROM ${tBlobs}`)).length, 0);
+				} finally {
+					await store.close();
+				}
+			});
+		},
+		POSTGRES_SWEEP_TIMEOUT_MS,
+	);
+});
