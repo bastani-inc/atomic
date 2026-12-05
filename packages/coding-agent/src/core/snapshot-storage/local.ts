@@ -947,10 +947,12 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			});
 		}
 		const key = chainHeadObjectKey(chainId);
-		const target = await this.resolveConfinedPath(key);
-		await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+		await mkdir(dirname(await this.resolveConfinedPath(key)), { recursive: true, mode: 0o700 });
 
 		return this.withHeadLock(chainId, options.signal, async () => {
+			// The wait for the lock can be long, so check the signal and the path again before any head I/O.
+			options.signal?.throwIfAborted();
+			const target = await this.resolveConfinedPath(key);
 			let existing: SnapshotChainHeadState | undefined;
 			try {
 				const [raw, st] = await Promise.all([readFile(target, "utf8"), stat(target)]);
@@ -990,6 +992,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			}
 
 			const payload = new TextEncoder().encode(`${JSON.stringify(nextHead)}\n`);
+			await this.resolveConfinedPath(key);
 			await writeStreamToFileAtomic(
 				(async function* () {
 					yield payload;
@@ -1115,6 +1118,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		let lock: NativeAdvisoryLock | null = null;
 		while (lock === null) {
 			signal?.throwIfAborted();
+			await this.ensureRoot();
 			// The native call opens the path and would follow a link or junction there, so look at it first.
 			let held: import("node:fs").Stats | undefined;
 			try {
@@ -1134,7 +1138,21 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 				});
 			}
 			const waitMs = Math.max(0, Math.min(LOCK_WAIT_SLICE_MS, deadline - Date.now()));
-			lock = await native.tryAdvisoryLockAsync(toNamespacedPath(lockPath), waitMs);
+			try {
+				lock = await native.tryAdvisoryLockAsync(toNamespacedPath(lockPath), waitMs);
+			} catch (error) {
+				await this.ensureRoot();
+				throw new SnapshotStoreError({
+					code: "unreachable",
+					storageUrl: this.url,
+					key: `.locks/${lockName}`,
+					operation: "compareAndSwapHead",
+					summary: `Atomic can't lock ${lockPath}: ${error instanceof Error ? error.message : String(error)}`,
+					hint: "Check that the folder set in snapshots.storage is writable and on a file system that supports file locks.",
+					retryable: false,
+					cause: error,
+				});
+			}
 			if (lock === null && Date.now() >= deadline) {
 				throw new SnapshotStoreError({
 					code: "unreachable",

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm, utimes } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
@@ -174,6 +174,39 @@ describe("local snapshot store under slow writers and failing file calls", () =>
 		await store.compareAndSwapHead(chainId, chainHead(2, "next"), { expectedHeadGeneration: 1 });
 		assert.equal((await store.getHead(chainId))?.head.writerId, "next");
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"checks the root again after waiting for the chain head lock, before reading or writing the head",
+		async () => {
+			const store = new LocalSnapshotObjectStore(rootDir);
+			await store.compareAndSwapHead(chainId, chainHead(1, "seed"), { expectedHeadGeneration: 0 });
+			const outside = join(tempDir, "outside");
+			await mkdir(join(outside, "heads"), { recursive: true });
+			const planted = `${JSON.stringify(chainHead(1, "planted"))}\n`;
+			await writeFile(join(outside, "heads", `${chainId}.json`), planted);
+
+			const firstRead = gate();
+			faults.readFile = async (path) => {
+				if (!path.endsWith(headFile)) return;
+				faults.readFile = undefined;
+				await firstRead.hold();
+			};
+			const first = store.compareAndSwapHead(chainId, chainHead(2, "first"), { expectedHeadGeneration: 1 });
+			await firstRead.reached;
+			const second = store.compareAndSwapHead(chainId, chainHead(2, "second"), { expectedHeadGeneration: 1 });
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			await rename(rootDir, join(tempDir, "store-moved"));
+			await symlink(outside, rootDir, "junction");
+			firstRead.release();
+
+			const isReplacedRoot = (error: unknown): boolean =>
+				error instanceof SnapshotStoreError && error.code === "unreachable" && !error.retryable;
+			await assert.rejects(first, isReplacedRoot);
+			await assert.rejects(second, isReplacedRoot);
+			assert.equal(await readFile(join(outside, "heads", `${chainId}.json`), "utf8"), planted);
+			assert.match(await readFile(join(tempDir, "store-moved", "heads", `${chainId}.json`), "utf8"), /"seed"/u);
+		},
+	);
 
 	it("keeps an object whose trashed copy cannot be checked, and reports the delete as failed", async () => {
 		const store = new LocalSnapshotObjectStore(rootDir);

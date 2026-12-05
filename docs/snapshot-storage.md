@@ -87,7 +87,7 @@ Deletes and chain-head updates fail closed:
 
 A file-system error reaches the caller as one plain sentence that names the folder and the fix, for example `Atomic can't write to /var/lib/atomic/snapshots: permission denied (access-denied). Choose a folder you own, for example file://$HOME/atomic-snapshots, or make it writable: sudo mkdir -p /var/lib/atomic/snapshots && sudo chown "$USER" /var/lib/atomic/snapshots`. A read-only file system and a full disk get their own sentences.
 
-These checks work on paths. The store checks a key's path when an operation starts and again right before it publishes an object, but Node.js has no file calls anchored to an open folder, so the store can't pin a folder that another account can write. Like restic's and kopia's local repositories, the store therefore trusts every account that can write under its root or replace the root or a folder above it: only the account that runs Atomic should be able to. A host that runs other people's code must not point a local store at a folder that code can write.
+These checks work on paths. The store checks a key's path and its root folder when an operation starts, after it waits for a chain-head lock, and again right before it publishes an object, but Node.js has no file calls anchored to an open folder, so the store can't pin a folder that another account can write. Like restic's and kopia's local repositories, the store therefore trusts every account that can write under its root or replace the root or a folder above it: only the account that runs Atomic should be able to. A host that runs other people's code must not point a local store at a folder that code can write.
 
 ### Per-backend write and deduplication verification
 
