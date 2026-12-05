@@ -444,6 +444,17 @@ Follow these access boundaries:
 - Scope each machine's write credential strictly to its own tenant or workspace prefix.
 - Use read-only credentials for shared prepared-base stores (`snapshots.baseStorage`).
 
+### What stays visible with client-side encryption
+
+When `snapshots.encryption.mode` is `"aes-256-gcm"`, Atomic encrypts snapshot data chunks, manifests, and prepared base descriptors (`bases/BASE_ID.json`) before uploading—and rejects plaintext base descriptors with no fallback.
+
+Chain heads (`heads/CHAIN_ID.json`) stay plaintext so cloud conditional compare-and-swap fencing works directly without a separate coordinator. As other encrypted object-store snapshot tools (such as restic and kopia) document, anyone who can read the storage location can still see:
+
+- **Head metadata:** Each chain head's `generation`, opaque `writerId` (contains no hostname or username), snapshot and manifest IDs, SHA-256 hashes, base fingerprint, and timestamps.
+- **Object keys:** Prefix paths and object names under `bases/`, `data/sha256/...`, `manifests/`, `heads/`, and `locks/`.
+- **Object sizes and timestamps:** Byte lengths and last-modified times of stored objects.
+- **Chain and generation structure:** Which chains exist, how many generations each chain has, and when saves occur.
+
 ### Rotate prefix-scoped credential files
 
 Pass the credential file path with `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE` or `--snapshots-credential-file PATH` (never in `settings.json`). The host writes one JSON object atomically (`write`, `fsync`, `rename`) using one of the following exact shapes with an ISO-8601 UTC `expiresAt`:
@@ -497,7 +508,7 @@ Server-side encryption (SSE) is on by default on every cloud provider:
 
 ### Opt in to client-side encryption
 
-To encrypt snapshot data, manifests and base records before they leave the machine, opt in to AES-256-GCM client-side encryption:
+To encrypt snapshot data chunks, manifests, and prepared base descriptors (`bases/BASE_ID.json`) before they leave the machine, opt in to AES-256-GCM client-side encryption (when enabled, Atomic rejects plaintext base descriptors with no fallback; chain heads remain plaintext—see [What stays visible with client-side encryption](#what-stays-visible-with-client-side-encryption)):
 
 1. Generate a 256-bit key and save it with owner-only permissions:
 

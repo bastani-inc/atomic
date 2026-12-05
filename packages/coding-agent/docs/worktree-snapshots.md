@@ -339,7 +339,7 @@ Because snapshots operate on the mounted worktree disk image, everything inside 
 | **Files outside the worktree image** | No | Global Atomic state (`~/.atomic/agent/`), home directory files outside the mounted image, and host-injected credentials kept outside the image aren't captured. |
 
 <Warning>
-Because a disk-image snapshot captures every file inside the mounted worktree image, keep secrets and cloud credentials outside the worktree directory (and never inside `settings.json` or `snapshots.storage`). If you want snapshot chunks and manifests encrypted before upload, turn on optional client-side AES-256-GCM encryption; see [Configure encryption](/worktree-snapshots/cloud-storage#configure-encryption).
+Because a disk-image snapshot captures every file inside the mounted worktree image, keep secrets and cloud credentials outside the worktree directory (and never inside `settings.json` or `snapshots.storage`). If you want snapshot chunks, manifests, and prepared base descriptors encrypted before upload, turn on optional client-side AES-256-GCM encryption; see [Configure encryption](/worktree-snapshots/cloud-storage#configure-encryption) and [What stays visible with client-side encryption](/worktree-snapshots/cloud-storage#what-stays-visible-with-client-side-encryption).
 </Warning>
 
 ## What snapshots cost
