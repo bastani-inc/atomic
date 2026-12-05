@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	chmodSync,
 	closeSync,
@@ -54,6 +55,8 @@ import {
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { assertRpcSuccess } from "../../packages/coding-agent/src/modes/rpc/rpc-error-decoding.js";
 import { createRpcErrorResponse } from "../../packages/coding-agent/src/modes/rpc/rpc-responses.js";
+
+const XFS_SLEEP_PERF_BUDGET_MS = 5_000;
 
 const tempDirs: string[] = [];
 const activeCleanups: (() => void)[] = [];
@@ -390,16 +393,30 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		assert.equal(rescuedA.chain, "planner-1-rescued");
 		assert.equal(rescuedA.generation, 1);
 
-		// Restore VM A's marker back to gen 1 of "planner-1" for the head-loss ABA check below.
+		// Without `force: true`, restoring "planner-1" over VM A's image owned by "planner-1-rescued" MUST refuse (protecting local work).
+		await assert.rejects(
+			() =>
+				restoreSnapshot({
+					cwd: mountA,
+					chain: "planner-1",
+					generation: 1,
+					snapshots,
+					agentDir,
+					env: {},
+				}),
+			(err: unknown) => err instanceof SnapshotError && err.code === "chain-conflict",
+		);
+
+		// With `force: true`, restoring VM A back to gen 1 of "planner-1" succeeds and publishes gen 3.
 		const savedA1MarkerRestore = await restoreSnapshot({
 			cwd: mountA,
 			chain: "planner-1",
 			generation: 1,
+			force: true,
 			snapshots,
 			agentDir,
 			env: {},
 		});
-		// Wait: VM A's marker was updated to planner-1-rescued, so restoring planner-1 gen 1 succeeds and publishes gen 3.
 		assert.equal(savedA1MarkerRestore.status, "restored");
 		if (savedA1MarkerRestore.status !== "restored") throw new Error("unreachable");
 		assert.equal(savedA1MarkerRestore.skippedUnacknowledged, 2);
@@ -877,7 +894,10 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		if (!saved.saved) throw new Error("unreachable");
 		assert.equal(saved.engine, "metadata-only", "XFS reflink host must capture worktree image via metadata-only!");
 		assert.equal(saved.compression, "zstd");
-		assert.ok(saved.ms < 5000, `XFS metadata-only sleep should be fast, took ${saved.ms} ms`);
+		assert.ok(
+			saved.ms < XFS_SLEEP_PERF_BUDGET_MS,
+			`XFS metadata-only sleep should be fast, took ${saved.ms} ms (budget ${XFS_SLEEP_PERF_BUDGET_MS} ms)`,
+		);
 
 		// 4. Wake on VM B (fresh mountpoint on the same host with `nouuid`, reflink-cloning the cached base!).
 		const woke = await restoreSnapshot({
@@ -1714,5 +1734,229 @@ while True:
 			0,
 			`expected 0 UNWRITTEN extents in freshly created XFS image, found ${unwritten.length}`,
 		);
+	});
+
+	test("protects dirty/behind-head local images, rolls back staged restore on failed mount, verifies explicit baseImagePath, preserves mount on release failure, fixes unchanged attestation, rejects path-traversal hashes, and supports read-only baseStorage", async () => {
+		const root = makeTempDir("atomic-img-hardening-");
+		const docStoreDir = join(root, "doc-store");
+		const baseStoreDir = join(root, "base-store");
+		const agentDir = join(root, "agent");
+		const baseCacheDir = join(root, "bases");
+		const imageDir = join(root, "images");
+		const mountA = join(root, "mnt-a");
+		const mountB = join(root, "mnt-b");
+		mkdirSync(docStoreDir, { recursive: true });
+		mkdirSync(baseStoreDir, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+
+		const mock = createMockMountController();
+		const baseSize = 16 * 1024 * 1024;
+		let checkpointCount = 0;
+		let failNextMount = false;
+		const hardenedController: SnapshotMountController = {
+			...mock.controller,
+			async mount(ctx) {
+				if (failNextMount) {
+					failNextMount = false;
+					throw new SnapshotError({ code: "corrupt", message: "helper rejected attach digest", retryable: false });
+				}
+				return mock.controller.mount(ctx);
+			},
+			async checkpoint(ctx) {
+				checkpointCount += 1;
+				const baseCkpt = await mock.controller.checkpoint!(ctx);
+				return {
+					...baseCkpt,
+					attestation: { sig: `att-gen-${ctx.generation}-n-${checkpointCount}`, gen: ctx.generation },
+				};
+			},
+		};
+
+		// 1. Separate baseStorage: prepare base into baseStoreDir; save/restore into docStoreDir NEVER copies base blob into docStoreDir!
+		const prepared = await prepareSnapshotBase({
+			imageSizeBytes: baseSize,
+			envHash: "sha256:split-env",
+			snapshots: {
+				enabled: true,
+				baseStorage: fileUrl(baseStoreDir),
+				baseCacheDir,
+				imageDir,
+				imageSizeBytes: baseSize,
+				mountController: hardenedController,
+			},
+			agentDir,
+			env: {},
+		});
+
+		const splitSnapshots = {
+			enabled: true,
+			storage: fileUrl(docStoreDir),
+			baseStorage: fileUrl(baseStoreDir),
+			baseCacheDir,
+			imageDir,
+			imageSizeBytes: baseSize,
+			compression: "zstd" as const,
+			mountController: hardenedController,
+		};
+
+		const initA = await initSnapshotWorktree({
+			cwd: mountA,
+			baseId: prepared.base.baseId,
+			chain: "split-chain",
+			snapshots: splitSnapshots,
+			agentDir,
+			env: {},
+		});
+		writeImageBlock(initA.imagePath, 4096 * 3, 0x41);
+		const save1 = await saveSnapshot({
+			cwd: mountA,
+			chain: "split-chain",
+			snapshots: splitSnapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(save1.saved, true);
+		if (!save1.saved) throw new Error("unreachable");
+		assert.equal(save1.generation, 1);
+		// Base compact blob MUST live only in baseStoreDir, NEVER copied into docStoreDir!
+		assert.equal(existsSync(join(docStoreDir, prepared.base.compactKey)), false);
+		assert.equal(existsSync(join(baseStoreDir, prepared.base.compactKey)), true);
+
+		// 2. Unchanged fast-path MUST return generation 1's committed attestation (NOT gen 2's checkpoint attestation)!
+		const unchangedSave = await saveSnapshot({
+			cwd: mountA,
+			chain: "split-chain",
+			snapshots: splitSnapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(unchangedSave.saved, true);
+		if (!unchangedSave.saved) throw new Error("unreachable");
+		assert.equal(unchangedSave.unchanged, true);
+		assert.equal(unchangedSave.generation, 1);
+		assert.deepEqual(unchangedSave.attestation, save1.attestation);
+
+		// 3. Explicit wrong same-size baseImagePath MUST fail with `wrong-base` before creating any diff!
+		const wrongBaseFile = join(root, "wrong-same-size.img");
+		writeFileSync(wrongBaseFile, Buffer.alloc(baseSize, 0x00));
+		writeImageBlock(wrongBaseFile, 0, 0x99);
+		const wrongBaseSave = await saveSnapshot({
+			cwd: mountA,
+			chain: "split-chain",
+			imagePath: initA.imagePath,
+			baseId: prepared.base.baseId,
+			baseImagePath: wrongBaseFile,
+			snapshots: splitSnapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(wrongBaseSave.saved, false);
+		if (wrongBaseSave.saved) throw new Error("unreachable");
+		assert.equal(wrongBaseSave.error.code, "wrong-base");
+
+		// 4. Release save with transient failure (head-advanced / upload error) MUST NOT detach the live mount!
+		const wokeB = await restoreSnapshot({
+			cwd: mountB,
+			chain: "split-chain",
+			snapshots: splitSnapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(wokeB.status, "restored");
+		if (wokeB.status !== "restored") throw new Error("unreachable");
+		writeImageBlock(wokeB.imagePath, 4096 * 4, 0x52);
+		const saveB2 = await saveSnapshot({
+			cwd: mountB,
+			chain: "split-chain",
+			snapshots: splitSnapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(saveB2.saved, true);
+
+		// VM A edits locally, attempts release save -> fails with head-advanced -> mountA MUST stay mounted!
+		writeImageBlock(initA.imagePath, 4096 * 5, 0x66);
+		const failedReleaseA = await saveSnapshot({
+			cwd: mountA,
+			chain: "split-chain",
+			reason: "release",
+			snapshots: splitSnapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(failedReleaseA.saved, false);
+		assert.equal(mock.mounted.has(mountA), true, "failed release save must leave live mount intact for retry");
+
+		// 5. Behind-head restore WITHOUT `force: true` refuses and keeps VM A's dirty byte 0x66 intact!
+		await assert.rejects(
+			() =>
+				restoreSnapshot({
+					cwd: mountA,
+					chain: "split-chain",
+					snapshots: splitSnapshots,
+					agentDir,
+					env: {},
+				}),
+			(err: unknown) => err instanceof SnapshotError && err.code === "chain-conflict",
+		);
+		assert.deepEqual(readImageSlice(initA.imagePath, 4096 * 5), Buffer.alloc(4096, 0x66));
+
+		// 6. Failed mount on forced restore rolls back cleanly and preserves prior image bytes (0x66)!
+		failNextMount = true;
+		await assert.rejects(
+			() =>
+				restoreSnapshot({
+					cwd: mountA,
+					chain: "split-chain",
+					force: true,
+					snapshots: splitSnapshots,
+					agentDir,
+					env: {},
+				}),
+			(err: unknown) => err instanceof SnapshotError && err.code === "corrupt",
+		);
+		assert.deepEqual(
+			readImageSlice(initA.imagePath, 4096 * 5),
+			Buffer.alloc(4096, 0x66),
+			"failed attach must roll back backup image instead of overwriting prior bytes",
+		);
+		assert.equal(mock.mounted.has(mountA), true, "failed attach must remount prior backup image");
+
+		// 7. Path-traversal base.rawSha256 in a tampered manifest is rejected BEFORE touching files outside baseCacheDir!
+		const victimDir = join(root, "precious");
+		mkdirSync(victimDir, { recursive: true });
+		const victimImg = join(victimDir, "other-worktree.img");
+		writeFileSync(victimImg, "precious-bytes");
+		const headFile = join(docStoreDir, "heads", "split-chain.json");
+		const headObj = JSON.parse(readFileSync(headFile, "utf8")) as {
+			snapshotId: string;
+			manifestKey: string;
+			manifestSha256: string;
+		};
+		const manifestPath = join(docStoreDir, headObj.manifestKey);
+		const tamperedManifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+			base: { rawSha256: string };
+		};
+		tamperedManifest.base.rawSha256 = "../precious/other-worktree";
+		const tamperedBytes = new TextEncoder().encode(JSON.stringify(tamperedManifest));
+		writeFileSync(manifestPath, tamperedBytes);
+		const tamperedHash = createHash("sha256").update(tamperedBytes).digest("hex");
+		headObj.manifestSha256 = tamperedHash;
+		writeFileSync(headFile, JSON.stringify(headObj));
+
+		const mountC = join(root, "mnt-c");
+		await assert.rejects(
+			() =>
+				restoreSnapshot({
+					cwd: mountC,
+					chain: "split-chain",
+					snapshots: splitSnapshots,
+					agentDir,
+					env: {},
+				}),
+			(err: unknown) => err instanceof SnapshotError && err.code === "corrupt",
+		);
+		assert.equal(existsSync(victimImg), true, "tampered base.rawSha256 must never delete files outside baseCacheDir");
+		assert.equal(readFileSync(victimImg, "utf8"), "precious-bytes");
 	});
 });

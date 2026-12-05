@@ -1,7 +1,7 @@
 // Portable content-based diff creation, block hashing, and crash-atomic `.bdiff` apply.
 // Produces and consumes the exact same `BDIFFv1\0` wire format as upstream CognitionAI/blockdiff.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -16,12 +16,52 @@ use crate::format::{
 use crate::platform::{CaptureEngine, TargetOs};
 use crate::{ApplyOptions, ApplyResult, BlockHashesResult, CreateResult};
 
-const COPY_BUF_LEN: usize = 256 * 1024;
+const COPY_BUF_LEN: usize = 1024 * 1024;
+const SCAN_CHUNK_LEN: usize = 4 * 1024 * 1024;
+const PARALLEL_READ_THRESHOLD: usize = 64 * 1024;
 const BLOCK_LEN_USIZE: usize = BLOCK_SIZE as usize;
+
+/// Opens a file read-only with OS sequential-read hints (`FILE_FLAG_SEQUENTIAL_SCAN` on Windows,
+/// `POSIX_FADV_SEQUENTIAL` on Linux, `F_RDAHEAD` on macOS) so cold-cache scans run at sequential
+/// disk throughput instead of 4 KiB synchronous queue-depth-1 latency.
+fn open_for_sequential_scan(path: &Path) -> io::Result<File> {
+	#[cfg(windows)]
+	{
+		use std::os::windows::fs::OpenOptionsExt;
+		const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+		OpenOptions::new().read(true).custom_flags(FILE_FLAG_SEQUENTIAL_SCAN).open(path)
+	}
+	#[cfg(not(windows))]
+	{
+		let file = OpenOptions::new().read(true).open(path)?;
+		advise_sequential(&file);
+		Ok(file)
+	}
+}
+
+/// Applies best-effort sequential read-ahead hints to an already-open file descriptor.
+fn advise_sequential(file: &File) {
+	#[cfg(target_os = "linux")]
+	{
+		use std::os::fd::AsRawFd;
+		// SAFETY: `posix_fadvise` is advisory and safe on any valid regular-file descriptor.
+		let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+	}
+	#[cfg(target_os = "macos")]
+	{
+		use std::os::fd::AsRawFd;
+		// SAFETY: `F_RDAHEAD` is advisory and safe on any valid open descriptor.
+		let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 1) };
+	}
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	{
+		let _ = file;
+	}
+}
 
 /// Computes the file SHA-256 and concatenated 32-byte SHA-256 digests of every 4 KiB block.
 pub fn compute_block_hashes(path: &Path) -> Result<BlockHashesResult, BlockdiffError> {
-	let mut file = File::open(path).map_err(|err| {
+	let mut file = open_for_sequential_scan(path).map_err(|err| {
 		BlockdiffError::io(format!("Failed to open '{}' for block hashing", path.display()), err)
 	})?;
 	let file_size = file
@@ -37,15 +77,20 @@ pub fn compute_block_hashes(path: &Path) -> Result<BlockHashesResult, BlockdiffE
 		.map_err(|_| BlockdiffError::invalid_input("block hash buffer exceeds memory capacity"))?;
 	let mut block_hashes = Vec::with_capacity(cap);
 	let mut file_hasher = Sha256::new();
-	let mut buf = vec![0u8; BLOCK_LEN_USIZE];
+	let buf_len = usize::try_from(file_size.min(SCAN_CHUNK_LEN as u64))
+		.unwrap_or(SCAN_CHUNK_LEN)
+		.max(BLOCK_LEN_USIZE);
+	let mut buf = vec![0u8; buf_len];
 	let mut remaining = file_size;
 
 	while remaining > 0 {
-		let want = usize::try_from(remaining.min(BLOCK_SIZE)).expect("BLOCK_SIZE fits in usize");
+		let want = usize::try_from(remaining.min(buf.len() as u64)).expect("chunk fits in usize");
 		read_exact_checked(&mut file, &mut buf[..want], path)?;
 		file_hasher.update(&buf[..want]);
-		let digest = Sha256::digest(&buf[..want]);
-		block_hashes.extend_from_slice(&digest);
+		for chunk in buf[..want].chunks(BLOCK_LEN_USIZE) {
+			let digest = Sha256::digest(chunk);
+			block_hashes.extend_from_slice(&digest);
+		}
 		remaining -= want as u64;
 	}
 
@@ -61,7 +106,7 @@ pub fn compute_block_hashes(path: &Path) -> Result<BlockHashesResult, BlockdiffE
 
 /// Computes the lowercase hex SHA-256 digest of a file.
 pub fn sha256_file(path: &Path) -> Result<String, BlockdiffError> {
-	let mut file = File::open(path).map_err(|err| {
+	let mut file = open_for_sequential_scan(path).map_err(|err| {
 		BlockdiffError::io(format!("Failed to open '{}' for checksum", path.display()), err)
 	})?;
 	sha256_open_file(&mut file, path)
@@ -309,7 +354,7 @@ pub fn create_diff_content(
 	reported_engine: CaptureEngine,
 	verify: bool,
 ) -> Result<CreateResult, BlockdiffError> {
-	let mut target = File::open(target_path).map_err(|err| {
+	let mut target = open_for_sequential_scan(target_path).map_err(|err| {
 		BlockdiffError::io(format!("Failed to open target file '{}'", target_path.display()), err)
 	})?;
 	create_diff_content_from_file(
@@ -354,6 +399,7 @@ pub fn create_diff_content_from_file(
 	target.seek(SeekFrom::Start(0)).map_err(|err| {
 		BlockdiffError::io(format!("Failed to seek '{}'", target_path.display()), err)
 	})?;
+	advise_sequential(target);
 
 	let (base_size, diff_ranges) = if let Some(hashes) = base_block_hashes {
 		let b_size = match (explicit_base_size, base_path) {
@@ -387,7 +433,7 @@ pub fn create_diff_content_from_file(
 		let ranges = diff_target_against_hashes(target, target_path, target_size, hashes, b_size)?;
 		(b_size, ranges)
 	} else if let Some(bp) = base_path {
-		let mut base = File::open(bp).map_err(|err| {
+		let mut base = open_for_sequential_scan(bp).map_err(|err| {
 			BlockdiffError::io(format!("Failed to open base file '{}'", bp.display()), err)
 		})?;
 		let b_size = base
@@ -662,13 +708,25 @@ fn read_at_checked(
 	read_exact_checked(file, buf, path)
 }
 
+fn compute_aligned_window_end(offset: u64, limit_end: u64, target_size: u64) -> u64 {
+	let capped = limit_end.min(target_size).min(offset.saturating_add(SCAN_CHUNK_LEN as u64));
+	if capped >= target_size {
+		return target_size;
+	}
+	let aligned = (capped / BLOCK_SIZE) * BLOCK_SIZE;
+	if aligned > offset { aligned } else { (offset + BLOCK_SIZE).min(target_size) }
+}
+
 fn diff_target_against_zeros(
 	target: &mut File,
 	target_path: &Path,
 	target_size: u64,
 ) -> Result<Vec<DiffRange>, BlockdiffError> {
 	let mut ranges = Vec::new();
-	let mut buf = vec![0u8; BLOCK_LEN_USIZE];
+	let buf_len = usize::try_from(target_size.min(SCAN_CHUNK_LEN as u64))
+		.unwrap_or(SCAN_CHUNK_LEN)
+		.max(BLOCK_LEN_USIZE);
+	let mut buf = vec![0u8; buf_len];
 	let mut t_cursor = SparseRunCursor::new(target, target_size);
 	let mut offset = 0u64;
 
@@ -683,17 +741,22 @@ fn diff_target_against_zeros(
 			}
 		}
 
-		let len = usize::try_from((target_size - offset).min(BLOCK_SIZE)).expect("BLOCK_SIZE fits");
-		// If the whole block lies inside the hole, it is all zeros and needs no read.
-		if is_hole && offset + (len as u64) <= seg_end {
-			offset += len as u64;
+		let win_end = compute_aligned_window_end(offset, seg_end, target_size);
+		let win_len = usize::try_from(win_end - offset).expect("window fits in usize");
+		if is_hole && win_end <= seg_end {
+			offset = win_end;
 			continue;
 		}
-		read_at_checked(target, offset, &mut buf[..len], target_path)?;
-		if buf[..len].iter().any(|&b| b != 0) {
-			push_block_range(&mut ranges, offset, len as u64);
+		read_at_checked(target, offset, &mut buf[..win_len], target_path)?;
+		let mut rel = 0usize;
+		while rel < win_len {
+			let blk_len = (win_len - rel).min(BLOCK_LEN_USIZE);
+			if buf[rel..rel + blk_len].iter().any(|&b| b != 0) {
+				push_block_range(&mut ranges, offset + rel as u64, blk_len as u64);
+			}
+			rel += blk_len;
 		}
-		offset += len as u64;
+		offset = win_end;
 	}
 	Ok(ranges)
 }
@@ -707,8 +770,11 @@ fn diff_target_against_base(
 	base_size: u64,
 ) -> Result<Vec<DiffRange>, BlockdiffError> {
 	let mut ranges = Vec::new();
-	let mut t_buf = vec![0u8; BLOCK_LEN_USIZE];
-	let mut b_buf = vec![0u8; BLOCK_LEN_USIZE];
+	let buf_len = usize::try_from(target_size.min(SCAN_CHUNK_LEN as u64))
+		.unwrap_or(SCAN_CHUNK_LEN)
+		.max(BLOCK_LEN_USIZE);
+	let mut t_buf = vec![0u8; buf_len];
+	let mut b_buf = vec![0u8; buf_len];
 	let mut t_cursor = SparseRunCursor::new(target, target_size);
 	let mut b_cursor = SparseRunCursor::new(base, base_size);
 	let mut offset = 0u64;
@@ -732,43 +798,64 @@ fn diff_target_against_base(
 			}
 		}
 
-		let len = usize::try_from((target_size - offset).min(BLOCK_SIZE)).expect("BLOCK_SIZE fits");
-		let block_end = offset + (len as u64);
-		let t_block_is_hole = t_hole && block_end <= t_seg_end;
-		let b_block_is_hole = b_hole && block_end <= b_seg_end;
+		let win_end = compute_aligned_window_end(offset, t_seg_end.min(b_seg_end), target_size);
+		let win_len = usize::try_from(win_end - offset).expect("window fits in usize");
+		let t_win_is_hole = t_hole && win_end <= t_seg_end;
+		let b_win_is_hole = b_hole && win_end <= b_seg_end;
 
-		if t_block_is_hole && b_block_is_hole {
-			offset = block_end;
+		if t_win_is_hole && b_win_is_hole {
+			offset = win_end;
 			continue;
 		}
 
-		if t_block_is_hole {
-			t_buf[..len].fill(0);
+		let base_avail = if b_win_is_hole || offset >= base_size {
+			0
 		} else {
-			read_at_checked(target, offset, &mut t_buf[..len], target_path)?;
-		}
+			usize::try_from((base_size - offset).min(win_len as u64)).expect("window fits in usize")
+		};
 
-		if b_block_is_hole {
-			if t_buf[..len].iter().any(|&b| b != 0) {
-				push_block_range(&mut ranges, offset, len as u64);
-			}
+		// Read target and base in large sequential chunks, overlapping I/O across two threads when
+		// both sides need substantial reads so cold-cache comparisons run near disk bandwidth.
+		if !t_win_is_hole && base_avail > 0 && win_len >= PARALLEL_READ_THRESHOLD {
+			let t_slice = &mut t_buf[..win_len];
+			let b_slice = &mut b_buf[..base_avail];
+			let (t_res, b_res) = std::thread::scope(|scope| {
+				let b_handle = scope.spawn(|| read_at_checked(base, offset, b_slice, base_path));
+				let t_res = read_at_checked(target, offset, t_slice, target_path);
+				let b_res = b_handle.join().expect("base reader thread panicked");
+				(t_res, b_res)
+			});
+			t_res?;
+			b_res?;
 		} else {
-			let base_avail = if offset < base_size {
-				usize::try_from((base_size - offset).min(len as u64)).expect("len fits")
-			} else {
-				0
-			};
+			if !t_win_is_hole {
+				read_at_checked(target, offset, &mut t_buf[..win_len], target_path)?;
+			}
 			if base_avail > 0 {
 				read_at_checked(base, offset, &mut b_buf[..base_avail], base_path)?;
 			}
-			if base_avail < len {
-				b_buf[base_avail..len].fill(0);
-			}
-			if t_buf[..len] != b_buf[..len] {
-				push_block_range(&mut ranges, offset, len as u64);
-			}
 		}
-		offset = block_end;
+
+		let mut rel = 0usize;
+		while rel < win_len {
+			let blk_len = (win_len - rel).min(BLOCK_LEN_USIZE);
+			let blk_off = offset + rel as u64;
+			let differs = if t_win_is_hole {
+				let b_end = base_avail.min(rel + blk_len);
+				b_end > rel && b_buf[rel..b_end].iter().any(|&b| b != 0)
+			} else if b_win_is_hole || rel >= base_avail {
+				t_buf[rel..rel + blk_len].iter().any(|&b| b != 0)
+			} else {
+				let b_avail_in_blk = (base_avail - rel).min(blk_len);
+				t_buf[rel..rel + b_avail_in_blk] != b_buf[rel..rel + b_avail_in_blk]
+					|| t_buf[rel + b_avail_in_blk..rel + blk_len].iter().any(|&b| b != 0)
+			};
+			if differs {
+				push_block_range(&mut ranges, blk_off, blk_len as u64);
+			}
+			rel += blk_len;
+		}
+		offset = win_end;
 	}
 	Ok(ranges)
 }
@@ -780,16 +867,20 @@ fn diff_target_against_hashes(
 	base_hashes: &[u8],
 	base_size: u64,
 ) -> Result<Vec<DiffRange>, BlockdiffError> {
-	let zero_block_hash: [u8; 32] = Sha256::digest([0u8; BLOCK_LEN_USIZE]).into();
+	let zero_block = [0u8; BLOCK_LEN_USIZE];
+	let zero_block_hash: [u8; 32] = Sha256::digest(zero_block).into();
 	let mut ranges = Vec::new();
-	let mut buf = vec![0u8; BLOCK_LEN_USIZE];
+	let buf_len = usize::try_from(target_size.min(SCAN_CHUNK_LEN as u64))
+		.unwrap_or(SCAN_CHUNK_LEN)
+		.max(BLOCK_LEN_USIZE);
+	let mut buf = vec![0u8; buf_len];
 	let mut t_cursor = SparseRunCursor::new(target, target_size);
 	let mut offset = 0u64;
 
 	while offset < target_size {
 		let (t_hole, t_seg_end) = t_cursor.classify(target, offset);
 
-		// Past base EOF and inside a target hole: both sides are zero -> jump past whole hole!
+		// Past base EOF and inside a target hole: both sides are zero -> jump past whole hole.
 		if t_hole && offset >= base_size {
 			let skip_to = if t_seg_end >= target_size {
 				target_size
@@ -802,41 +893,42 @@ fn diff_target_against_hashes(
 			}
 		}
 
-		let len = usize::try_from((target_size - offset).min(BLOCK_SIZE)).expect("BLOCK_SIZE fits");
-		let block_end = offset + (len as u64);
-		let block_idx = usize::try_from(offset / BLOCK_SIZE).expect("block index fits");
-		let t_block_is_hole = t_hole && block_end <= t_seg_end;
-
-		let same = if offset >= base_size {
-			if t_block_is_hole {
-				true
-			} else {
-				read_at_checked(target, offset, &mut buf[..len], target_path)?;
-				buf[..len].iter().all(|&b| b == 0)
-			}
-		} else {
-			let base_block_len =
-				usize::try_from((base_size - offset).min(BLOCK_SIZE)).expect("BLOCK_SIZE fits");
-			if len == base_block_len {
-				let expected = &base_hashes[block_idx * 32..(block_idx + 1) * 32];
-				if t_block_is_hole && len == BLOCK_LEN_USIZE {
-					zero_block_hash.as_slice() == expected
-				} else if t_block_is_hole {
-					buf[..len].fill(0);
-					Sha256::digest(&buf[..len]).as_slice() == expected
-				} else {
-					read_at_checked(target, offset, &mut buf[..len], target_path)?;
-					Sha256::digest(&buf[..len]).as_slice() == expected
-				}
-			} else {
-				false
-			}
-		};
-
-		if !same {
-			push_block_range(&mut ranges, offset, len as u64);
+		let win_end = compute_aligned_window_end(offset, t_seg_end, target_size);
+		let win_len = usize::try_from(win_end - offset).expect("window fits in usize");
+		let t_win_is_hole = t_hole && win_end <= t_seg_end;
+		if !t_win_is_hole {
+			read_at_checked(target, offset, &mut buf[..win_len], target_path)?;
 		}
-		offset = block_end;
+
+		let mut rel = 0usize;
+		while rel < win_len {
+			let blk_len = (win_len - rel).min(BLOCK_LEN_USIZE);
+			let blk_off = offset + rel as u64;
+			let block_idx = usize::try_from(blk_off / BLOCK_SIZE).expect("block index fits");
+			let same = if blk_off >= base_size {
+				if t_win_is_hole { true } else { buf[rel..rel + blk_len].iter().all(|&b| b == 0) }
+			} else {
+				let base_block_len =
+					usize::try_from((base_size - blk_off).min(BLOCK_SIZE)).expect("BLOCK_SIZE fits");
+				if blk_len == base_block_len {
+					let expected = &base_hashes[block_idx * 32..(block_idx + 1) * 32];
+					if t_win_is_hole && blk_len == BLOCK_LEN_USIZE {
+						zero_block_hash.as_slice() == expected
+					} else if t_win_is_hole {
+						Sha256::digest(&zero_block[..blk_len]).as_slice() == expected
+					} else {
+						Sha256::digest(&buf[rel..rel + blk_len]).as_slice() == expected
+					}
+				} else {
+					false
+				}
+			};
+			if !same {
+				push_block_range(&mut ranges, blk_off, blk_len as u64);
+			}
+			rel += blk_len;
+		}
+		offset = win_end;
 	}
 	Ok(ranges)
 }

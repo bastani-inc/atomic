@@ -144,6 +144,8 @@ export function toSnapshotError(error: unknown): SnapshotError {
 			throttled: "throttled",
 			"chain-conflict": "chain-conflict",
 			corrupt: "corrupt",
+			"invalid-setting": "invalid-setting",
+			"size-limit-exceeded": "image-too-large",
 			"encryption-key-missing": "invalid-setting",
 			"encryption-key-invalid": "invalid-setting",
 			"invalid-key": "corrupt",
@@ -382,7 +384,7 @@ export type SnapshotSaveReport =
 			readonly baseId: string;
 			readonly engine: BlockdiffActiveEngine;
 			/** Present when capture fell back from a faster engine (for example `metadata-only` -> `content`). */
-			readonly engineReason?: string;
+			readonly fallbackReason?: string;
 			readonly compression: SnapshotCompressionMode;
 			readonly diffDataBytes: number;
 			readonly uploadedBytes: number;
@@ -461,17 +463,22 @@ export type SnapshotRestoreReport =
 	| { readonly status: "none"; readonly chain?: string }
 	| {
 			readonly status: "conversation-only";
-			readonly why: "snapshots-off" | "older-format" | "no-storage" | "os-mismatch" | "error";
+			readonly why: "snapshots-off" | "older-format" | "no-storage" | "os-mismatch" | "kept" | "error";
 			readonly message: string;
 			readonly error?: SnapshotError;
 	  };
 
 export interface SnapshotStatusReport {
 	readonly enabled: boolean;
+	/** True only when snapshots are enabled AND valid snapshot storage is configured. */
+	readonly active?: boolean;
 	readonly source: SnapshotSettingLayer;
 	readonly storage?: string;
 	readonly storageType?: SnapshotStorageKind;
 	readonly storageSource?: SnapshotSettingLayer;
+	readonly baseStorage?: string;
+	readonly baseStorageType?: SnapshotStorageKind;
+	readonly baseStorageSource?: SnapshotSettingLayer;
 	readonly chain?: string;
 	readonly chainSource?: SnapshotSettingLayer;
 	readonly engine: BlockdiffEngine;
@@ -524,6 +531,7 @@ export interface SnapshotStatusReport {
 export interface SnapshotSdkOptions {
 	readonly enabled?: boolean;
 	readonly storage?: string;
+	readonly baseStorage?: string;
 	readonly engine?: BlockdiffEngine;
 	readonly chain?: string;
 	readonly imageSizeBytes?: number;
@@ -538,6 +546,8 @@ export interface SnapshotSdkOptions {
 	readonly cacheMaxBytes?: number;
 	readonly credentialFile?: string;
 	readonly credential?: SnapshotCredential | SnapshotCredentialProvider;
+	readonly baseCredentialFile?: string;
+	readonly baseCredential?: SnapshotCredential | SnapshotCredentialProvider;
 	readonly mountController?: SnapshotMountController;
 }
 
@@ -576,12 +586,12 @@ export interface RestoreSnapshotOptions {
 	readonly expect?: unknown;
 	/** Re-hash the cached base image before applying instead of trusting its read-only stat stamp. */
 	readonly verifyBase?: boolean;
+	/** Allow replacing an existing local image that has unsaved edits or belongs to an unowned target. */
+	readonly force?: boolean;
 	readonly snapshots?: SnapshotSdkOptions;
 	readonly mountController?: SnapshotMountController;
 	readonly agentDir?: string;
 	readonly env?: NodeJS.ProcessEnv;
-	readonly hadLegacySnapshots?: boolean;
-	readonly legacySnapshotsAlreadyRemoved?: boolean;
 	readonly onProgress?: (progress: SnapshotRestoreProgress) => void;
 	readonly signal?: AbortSignal;
 }
@@ -604,6 +614,8 @@ export interface RollbackSnapshotOptions {
 	readonly imagePath?: string;
 	readonly expect?: unknown;
 	readonly verifyBase?: boolean;
+	/** Allow replacing an existing local image that has unsaved edits. */
+	readonly force?: boolean;
 	readonly snapshots?: SnapshotSdkOptions;
 	readonly mountController?: SnapshotMountController;
 	readonly agentDir?: string;
@@ -736,6 +748,26 @@ export const DEFAULT_MAX_DIFF_BYTES = 4 * 1024 * 1024 * 1024;
 export const MAX_WIRE_OMISSIONS = 32;
 export const MAX_WIRE_CHANGED_PATHS = 32;
 
+const SAFE_BASE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+
+export function assertValidBaseId(baseId: string): string {
+	if (
+		typeof baseId !== "string" ||
+		baseId.length === 0 ||
+		baseId === "." ||
+		baseId === ".." ||
+		baseId.includes("..") ||
+		!SAFE_BASE_ID_PATTERN.test(baseId)
+	) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `Invalid snapshot base identifier "${String(baseId)}".`,
+			retryable: false,
+		});
+	}
+	return baseId;
+}
+
 export function baseMetadataObjectKey(baseId: string): string {
-	return `bases/${baseId}.json`;
+	return `bases/${assertValidBaseId(baseId)}.json`;
 }
