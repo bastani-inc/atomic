@@ -5,6 +5,7 @@ license: MIT. LICENSE.txt has complete terms
 metadata:
     author: wondelai
     github-path: technical-documentation
+    github-pinned: 436074a61568d7805e94607bdedec4a73784a6da
     github-ref: 436074a61568d7805e94607bdedec4a73784a6da
     github-repo: https://github.com/wondelai/skills
     github-tree-sha: 805147787c403254d0b78af680494a4d4da283b3

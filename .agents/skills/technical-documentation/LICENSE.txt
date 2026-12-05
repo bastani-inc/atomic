@@ -1,6 +1,11 @@
-The technical-documentation skill (SKILL.md and references/) is copied verbatim from
-wondelai/skills (https://github.com/wondelai/skills/tree/436074a61568d7805e94607bdedec4a73784a6da/technical-documentation,
-commit 436074a61568d7805e94607bdedec4a73784a6da), distributed under the MIT License:
+The technical-documentation skill is sourced from wondelai/skills
+(https://github.com/wondelai/skills/tree/436074a61568d7805e94607bdedec4a73784a6da/technical-documentation,
+commit 436074a61568d7805e94607bdedec4a73784a6da). SKILL.md's body and
+references/ are copied verbatim; the SKILL.md frontmatter adds Atomic's
+provenance and internal metadata. The skill adapts Google LLC's Developer
+Documentation Style Guide and Technical Writing courses under CC BY 4.0
+(https://creativecommons.org/licenses/by/4.0/), with attribution in SKILL.md's
+"About the Source". Distributed under the MIT License:
 
 MIT License
 
