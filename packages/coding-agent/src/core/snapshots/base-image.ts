@@ -6,16 +6,20 @@
  * - Base image is stored in object storage as a compact no-base `.bdiff` (`base_size = 0`, skipping
  *   all sparse zero holes, zstd-compressed by default) at `data/sha256/<2>/<64>`, with metadata
  *   published LAST at `bases/<baseId>.json`.
- * - Local base cache (`<baseCacheDir>/<rawSha256>.<ext>`) verifies `compactSha256` + `rawSha256`
- *   on admission, sets `0444` read-only permissions, and records a full stat stamp
- *   `(dev, ino, size, mtimeNs, ctimeNs, mode)` to detect local modifications. Any stat
- *   mismatch or explicit `verifyBase: true` re-hashes and re-fetches cleanly.
+ * - Local base cache (`<baseCacheDir>/<store scope>/<rawSha256>.<ext>`, one folder per store URL so a
+ *   base cached from one store is never served to another) admits a base only after `compactSha256`,
+ *   `compactRawSha256` and the target size check, sets `0444` read-only permissions, and records a full
+ *   stat stamp `(dev, ino, size, mtimeNs, ctimeNs, mode)` to detect local modifications. Any stat
+ *   mismatch or explicit `verifyBase: true` re-hashes against `rawSha256` and re-fetches cleanly.
+ * - Every id, hash, key, format and size read from a base record or manifest is checked before it
+ *   becomes a storage key or a cache path.
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, mkdir, mkdtemp, open, readFile, rename, rm, unlink } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readdir, readFile, rename, rm, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { dataObjectKey, type SnapshotObjectStore, sha256Bytes } from "../snapshot-storage/index.js";
+import { readBdiffHeader } from "./bdiff-chunks.js";
 import { compressFileZstd, decompressFileZstd, sha256FileStreaming } from "./compression.js";
 import {
 	type BackingFileStatStamp,
@@ -42,6 +46,27 @@ import {
 
 const BASE_STAMP_VERSION = 1;
 const BASE_IDLE_REVERIFY_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const SHA256_HEX = /^[0-9a-f]{64}$/u;
+const BASE_ID = /^base-[0-9a-f]{32}$/u;
+const STORE_SCOPE_DIR = /^[0-9a-f]{16}$/u;
+const STAMP_FILE = /^([0-9a-f]{64})\.stamp\.json$/u;
+const IMAGE_FORMATS: readonly string[] = ["xfs-raw", "vhdx-ntfs", "apfs-sparseimage"];
+const BLOB_ENCODINGS: readonly string[] = ["bdiff", "bdiff+zstd"];
+
+/** The fields of a prepared base that become storage keys, cache paths or sizes. */
+type BaseImageFields = Pick<
+	BlockdiffImageBaseRef,
+	| "baseId"
+	| "imageFormat"
+	| "imageBytes"
+	| "rawSha256"
+	| "compactKey"
+	| "compactSha256"
+	| "compactBytes"
+	| "compactEncoding"
+	| "compactRawSha256"
+	| "compactRawBytes"
+>;
 
 interface CachedBaseStamp extends BackingFileStatStamp {
 	readonly version: 1;
@@ -61,12 +86,65 @@ export function computeDefaultEnvHash(blueprintHash?: string): string {
 		.digest("hex")}`;
 }
 
+function corruptBase(message: string): SnapshotError {
+	return new SnapshotError({ code: "corrupt", message, retryable: false });
+}
+
+/** Names the first malformed field of a prepared base, or returns `undefined` when every field is well formed. */
+export function invalidBaseRefField(base: BaseImageFields): string | undefined {
+	if (typeof base.baseId !== "string" || !BASE_ID.test(base.baseId)) return "baseId is not base-<32 hex characters>";
+	if (!IMAGE_FORMATS.includes(base.imageFormat)) return "imageFormat is not a known disk-image format";
+	for (const field of ["rawSha256", "compactSha256", "compactRawSha256"] as const) {
+		const value: unknown = base[field];
+		if (typeof value !== "string" || !SHA256_HEX.test(value)) return `${field} is not a SHA-256`;
+	}
+	if (base.compactKey !== dataObjectKey(base.compactSha256)) return "compactKey is not data/sha256/<compactSha256>";
+	if (!BLOB_ENCODINGS.includes(base.compactEncoding)) return "compactEncoding is not bdiff or bdiff+zstd";
+	for (const field of ["imageBytes", "compactBytes", "compactRawBytes"] as const) {
+		const value: unknown = base[field];
+		if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return `${field} is not a byte count`;
+	}
+	if (base.baseId !== computeBaseId(base.imageFormat, base.rawSha256)) {
+		return "baseId does not match its imageFormat and rawSha256";
+	}
+	return undefined;
+}
+
+/**
+ * Rejects a prepared base, read from `bases/<baseId>.json` or from a snapshot manifest, whose ids, hashes,
+ * keys, formats or sizes are not well formed, before any of them becomes a storage key or a cache path.
+ */
+function assertValidBase(base: BaseImageFields, source: string): void {
+	const problem = invalidBaseRefField(base);
+	if (problem !== undefined) throw corruptBase(`Prepared base in ${source} is invalid: ${problem}.`);
+}
+
+/** A cache file name stem: the base's raw SHA-256, which can never hold a path separator. */
+function cacheFileStem(rawSha256: string): string {
+	if (!SHA256_HEX.test(rawSha256)) {
+		throw corruptBase(
+			`Base image SHA-256 "${rawSha256}" is not 64 lowercase hex characters, so it cannot name a cache file.`,
+		);
+	}
+	return rawSha256;
+}
+
+/**
+ * The cache folder for bases read from one store: `<baseCacheDir>/<first 16 hex of sha256(store URL)>`. A base
+ * cached for one store is never served to a session that uses another store.
+ */
+export function baseCacheDirForStore(baseCacheDir: string, storeUrl: string): string {
+	return join(baseCacheDir, createHash("sha256").update(storeUrl).digest("hex").slice(0, 16));
+}
+
 export function cachedBaseImagePath(baseCacheDir: string, rawSha256: string, format: WorktreeImageFormat): string {
-	return join(baseCacheDir, `${rawSha256}${imageExtensionForFormat(format)}`);
+	if (!IMAGE_FORMATS.includes(format))
+		throw corruptBase(`Base image format "${format}" is not a known disk-image format.`);
+	return join(baseCacheDir, `${cacheFileStem(rawSha256)}${imageExtensionForFormat(format)}`);
 }
 
 function cachedBaseStampPath(baseCacheDir: string, rawSha256: string): string {
-	return join(baseCacheDir, `${rawSha256}.stamp.json`);
+	return join(baseCacheDir, `${cacheFileStem(rawSha256)}.stamp.json`);
 }
 
 async function writeBaseStampAtomic(stampPath: string, stamp: CachedBaseStamp): Promise<void> {
@@ -138,15 +216,33 @@ export async function loadBaseRefFromStore(
 	baseId: string,
 	signal?: AbortSignal,
 ): Promise<BlockdiffImageBaseRef> {
-	const key = baseMetadataObjectKey(baseId);
-	const raw = await store.get(key, { expectedSha256: null, signal });
-	if (!raw) {
+	const base = await readBaseRefFromStore(store, baseId, signal);
+	if (!base) {
 		throw new SnapshotError({
 			code: "base-unavailable",
-			message: `Prepared base "${baseId}" (${key}) was not found in snapshot storage.`,
+			message: `Prepared base "${baseId}" (${baseMetadataObjectKey(baseId)}) was not found in snapshot storage.`,
 			retryable: false,
 		});
 	}
+	return base;
+}
+
+/** Reads and validates `bases/<baseId>.json`, or returns `undefined` when the store has no such record. */
+async function readBaseRefFromStore(
+	store: SnapshotObjectStore,
+	baseId: string,
+	signal?: AbortSignal,
+): Promise<BlockdiffImageBaseRef | undefined> {
+	if (!BASE_ID.test(baseId)) {
+		throw new SnapshotError({
+			code: "base-unavailable",
+			message: `"${baseId}" is not a prepared base id. Base ids look like base-<32 hex characters>; \`atomic snapshots base create\` prints one.`,
+			retryable: false,
+		});
+	}
+	const key = baseMetadataObjectKey(baseId);
+	const raw = await store.get(key, { expectedSha256: null, signal });
+	if (!raw) return undefined;
 	let parsed: Partial<BlockdiffImageBaseRef>;
 	try {
 		parsed = JSON.parse(new TextDecoder().decode(raw)) as Partial<BlockdiffImageBaseRef>;
@@ -174,6 +270,7 @@ export async function loadBaseRefFromStore(
 			retryable: false,
 		});
 	}
+	assertValidBase(parsed as BlockdiffImageBaseRef, `"${key}"`);
 	return parsed as BlockdiffImageBaseRef;
 }
 
@@ -224,15 +321,29 @@ export async function reverifyCachedBaseIfDue(
 	format: WorktreeImageFormat,
 	nowMs = Date.now(),
 ): Promise<"skipped" | "ok" | "evicted"> {
+	return reverifyCachedBase(baseCacheDir, rawSha256, format, { nowMs });
+}
+
+async function reverifyCachedBase(
+	baseCacheDir: string,
+	rawSha256: string,
+	format: WorktreeImageFormat,
+	options: { readonly nowMs: number; readonly force?: boolean; readonly signal?: AbortSignal },
+): Promise<"skipped" | "ok" | "evicted"> {
+	const nowMs = options.nowMs;
 	const destPath = cachedBaseImagePath(baseCacheDir, rawSha256, format);
 	const stampPath = cachedBaseStampPath(baseCacheDir, rawSha256);
 	const savedStamp = await readBaseStamp(stampPath);
 	if (!savedStamp) return "skipped";
-	if (savedStamp.verifiedAtMs !== undefined && nowMs - savedStamp.verifiedAtMs < BASE_IDLE_REVERIFY_INTERVAL_MS) {
+	if (
+		options.force !== true &&
+		savedStamp.verifiedAtMs !== undefined &&
+		nowMs - savedStamp.verifiedAtMs < BASE_IDLE_REVERIFY_INTERVAL_MS
+	) {
 		return "skipped";
 	}
 	try {
-		const hashed = await sha256FileStreaming(destPath);
+		const hashed = await sha256FileStreaming(destPath, options.signal);
 		if (hashed.size === savedStamp.imageBytes && hashed.sha256 === rawSha256) {
 			const liveStamp = await readBackingFileStamp(destPath);
 			await writeBaseStampAtomic(stampPath, {
@@ -245,9 +356,51 @@ export async function reverifyCachedBaseIfDue(
 		await unlink(destPath).catch(() => {});
 		await unlink(stampPath).catch(() => {});
 		return "evicted";
-	} catch {
+	} catch (error) {
+		if (options.signal?.aborted) throw error;
 		return "skipped";
 	}
+}
+
+/**
+ * Re-hashes every cached base whose daily check is due (every cached base with `force`) and evicts any whose
+ * bytes no longer match its SHA-256. Short-lived processes and host idle jobs call this, because the
+ * background check that `ensureLocalBaseImage` schedules only runs in a process that stays up.
+ */
+export async function verifyLocalBaseCache(
+	baseCacheDir: string,
+	options: { readonly force?: boolean; readonly signal?: AbortSignal } = {},
+): Promise<{ readonly checked: number; readonly valid: number; readonly evicted: number }> {
+	const entries = await readdir(baseCacheDir, { withFileTypes: true }).catch(() => []);
+	const folders = [
+		baseCacheDir,
+		...entries
+			.filter((entry) => entry.isDirectory() && STORE_SCOPE_DIR.test(entry.name))
+			.map((entry) => join(baseCacheDir, entry.name)),
+	];
+	let checked = 0;
+	let valid = 0;
+	let evicted = 0;
+	for (const folder of folders) {
+		for (const name of await readdir(folder).catch(() => [] as string[])) {
+			const rawSha256 = STAMP_FILE.exec(name)?.[1];
+			if (rawSha256 === undefined) continue;
+			options.signal?.throwIfAborted();
+			const stamp = await readBaseStamp(join(folder, name));
+			if (stamp === undefined || stamp.rawSha256 !== rawSha256 || !IMAGE_FORMATS.includes(stamp.imageFormat))
+				continue;
+			const outcome = await reverifyCachedBase(folder, rawSha256, stamp.imageFormat, {
+				nowMs: Date.now(),
+				force: options.force,
+				signal: options.signal,
+			});
+			if (outcome === "skipped") continue;
+			checked += 1;
+			if (outcome === "ok") valid += 1;
+			else evicted += 1;
+		}
+	}
+	return { checked, valid, evicted };
 }
 
 /**
@@ -279,9 +432,11 @@ export async function ensureLocalBaseImage(
 		readonly signal?: AbortSignal;
 	},
 ): Promise<{ readonly filePath: string; readonly cacheHit: boolean }> {
-	await mkdir(options.baseCacheDir, { recursive: true });
-	const destPath = cachedBaseImagePath(options.baseCacheDir, base.rawSha256, base.imageFormat);
-	const stampPath = cachedBaseStampPath(options.baseCacheDir, base.rawSha256);
+	assertValidBase(base, "snapshot metadata");
+	const cacheDir = baseCacheDirForStore(options.baseCacheDir, store.url);
+	await mkdir(cacheDir, { recursive: true });
+	const destPath = cachedBaseImagePath(cacheDir, base.rawSha256, base.imageFormat);
+	const stampPath = cachedBaseStampPath(cacheDir, base.rawSha256);
 
 	// 1. Check read-only base cache with full stat stamp.
 	try {
@@ -298,7 +453,7 @@ export async function ensureLocalBaseImage(
 				savedStamp.verifiedAtMs === undefined ||
 				Date.now() - savedStamp.verifiedAtMs >= BASE_IDLE_REVERIFY_INTERVAL_MS
 			) {
-				scheduleIdleBaseReverify(options.baseCacheDir, base.rawSha256, base.imageFormat);
+				scheduleIdleBaseReverify(cacheDir, base.rawSha256, base.imageFormat);
 			}
 			return { filePath: destPath, cacheHit: true };
 		}
@@ -328,7 +483,9 @@ export async function ensureLocalBaseImage(
 	}
 
 	// 2. Cache miss: download compact base .bdiff (verified by compactSha256), decompress on the same
-	// filesystem if zstd, and materialize via `blockdiffApply` with `verify: true` checking `rawSha256`.
+	// filesystem if zstd (verified by compactRawSha256), check its header against `imageBytes`, and
+	// materialize it with `blockdiffApply`. The .bdiff is already verified byte for byte, so the apply skips
+	// re-hashing the whole image, which is mostly sparse zeros.
 	const tmpRoot = join(options.baseCacheDir, ".tmp");
 	await mkdir(tmpRoot, { recursive: true });
 	const workDir = await mkdtemp(join(tmpRoot, "base-dl-"));
@@ -364,29 +521,33 @@ export async function ensureLocalBaseImage(
 		if (base.compactEncoding === "bdiff+zstd") {
 			rawBdiffPath = join(workDir, "base.bdiff");
 			await decompressFileZstd(downloadedPath, rawBdiffPath, {
-				maxOutputBytes: Math.max(base.compactRawBytes, base.imageBytes) + 64 * 1024 * 1024,
+				maxOutputBytes: base.compactRawBytes,
 				expectedRawSha256: base.compactRawSha256,
 				signal: options.signal,
 			});
 			await unlink(downloadedPath).catch(() => {});
 		}
 
-		const tempImgPath = join(options.baseCacheDir, `.atomic-base-${process.pid}-${randomUUID()}.tmp`);
+		const header = await readBdiffHeader(rawBdiffPath);
+		if (header.targetSize !== base.imageBytes || header.baseSize !== 0) {
+			throw corruptBase(
+				`Base image object "${base.compactKey}" for base "${base.baseId}" describes a ${header.targetSize}-byte image ` +
+					`with a ${header.baseSize}-byte base, but the base is a ${base.imageBytes}-byte image with no base.`,
+			);
+		}
+
+		const tempImgPath = join(cacheDir, `.atomic-base-${process.pid}-${randomUUID()}.tmp`);
 		try {
 			const native = loadNativeBlockdiff();
 			const applied = await native.blockdiffApply({
 				bdiffInput: rawBdiffPath,
 				targetFile: tempImgPath,
-				verify: true,
+				verify: false,
 			});
-			if (applied.targetSize !== base.imageBytes || applied.targetSha256 !== base.rawSha256) {
-				throw new SnapshotError({
-					code: "corrupt",
-					message:
-						`Materialized base "${base.baseId}" checksum/size mismatch ` +
-						`(expected ${base.imageBytes} bytes / ${base.rawSha256}, got ${applied.targetSize} / ${applied.targetSha256 ?? "none"}).`,
-					retryable: false,
-				});
+			if (applied.targetSize !== base.imageBytes) {
+				throw corruptBase(
+					`Materialized base "${base.baseId}" is ${applied.targetSize} bytes; expected ${base.imageBytes} bytes.`,
+				);
 			}
 			if (process.platform !== "win32") {
 				await chmod(tempImgPath, 0o444);
@@ -646,10 +807,15 @@ export async function buildAndUploadSnapshotBase(
 			signal: options.signal,
 		});
 
-		const localBasePath = await admitLocalBaseImage(imagePath, options.baseCacheDir, format, {
-			rawSha256: base.rawSha256,
-			imageBytes: base.imageBytes,
-		});
+		const localBasePath = await admitLocalBaseImage(
+			imagePath,
+			baseCacheDirForStore(options.baseCacheDir, store.url),
+			format,
+			{
+				rawSha256: base.rawSha256,
+				imageBytes: base.imageBytes,
+			},
+		);
 
 		return { base, localBasePath };
 	} finally {
