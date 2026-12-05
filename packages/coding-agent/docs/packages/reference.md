@@ -107,7 +107,7 @@ Atomic resolves overlapping global and project package declarations as follows:
 
 - **Project overrides global:** When the same package appears in both global and project settings, the project entry wins unless `"autoload": false` is set on the project entry to apply delta overrides on top of the inherited global selection.
 - **Listing packages:** `atomic list` displays `User packages` and `Project packages` separately and marks object-form entries with `(filtered)`.
-- **Package identity:** Atomic deduplicates packages by npm package name (`npm`), normalized repository URL without `@ref` / `#ref` (`git`), or resolved canonical path (`local`, so `./review-kit` and `/opt/atomic/review-kit` match as the same package).
+- **Package identity:** Atomic deduplicates packages by npm package name (`npm`), normalized repository URL without `@ref` / `#ref` (`git`), or resolved canonical path (`local`, so `./review-kit` and `/opt/atomic/review-kit` match as the same package when run from `/opt/atomic`).
 - **Subagent collisions:** When multiple packages define the same full subagent name, `-e` packages take precedence over project-installed packages, which take precedence over globally installed packages.
 
 ### Temporary package cache

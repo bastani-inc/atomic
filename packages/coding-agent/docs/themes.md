@@ -20,8 +20,8 @@ Before creating a custom theme, confirm the following:
 Atomic ships seven built-in themes:
 
 - `system`: derives colors from your terminal's reported foreground, background, and ANSI palette, and follows appearance changes where supported.
-- `dark`: high-contrast dark palette.
-- `light`: clean light palette.
+- `dark`: dark palette (the fallback when a theme fails to load).
+- `light`: light palette.
 - `catppuccin-frappe`: medium-dark Catppuccin palette.
 - `catppuccin-latte`: light Catppuccin palette.
 - `catppuccin-macchiato`: darker Catppuccin palette.

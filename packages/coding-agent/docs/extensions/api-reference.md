@@ -264,7 +264,7 @@ Gets Atomic's current system prompt string. Inside `before_agent_start`, it refl
 
 ### ctx.getSkillCatalog()
 
-Gets the active session's `SkillCatalog`, or `undefined` when the host doesn't expose one. The catalog exposes:
+Optional method, absent when the host doesn't expose a catalog; call it as `ctx.getSkillCatalog?.()`. When present, the returned `SkillCatalog` exposes:
 
 - `candidates`: All discovered `SkillCandidate` entries (`{ id, skill, selector }`).
 - `commands`: All invocable `/skill:...` command entries (`{ name, description, sourceInfo, candidateId, skill }`).

@@ -60,10 +60,10 @@ argument-hint: "<PR-URL>"
 Autocomplete renders each command's `argument-hint` ahead of its description:
 
 ```text
-→ pr   <PR-URL>     Review PRs from URLs with structured issue and code analysis
-  is   <ISSUE-URL>  Analyze GitHub issues (bugs or feature requests)
-  wr   [instructions] Finish the current task end-to-end
-  cl                Audit changelog entries before release
+∀ pr          <PR-URL> — Review PRs from URLs with structured issue and code analysis
+  is          <ISSUE-URL> — Analyze GitHub issues (bugs or feature requests)
+  wr          [instructions] — Finish the current task end-to-end
+  cl          Audit changelog entries before release
 ```
 
 <Warning>

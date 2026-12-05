@@ -296,7 +296,7 @@ const renderSettings = ctx.ui.getChatRenderSettings();
 The following APIs require direct access to the terminal UI process and **work only in embedded in-process TUI sessions** created with the SDK. In default interactive CLI mode, working-indicator, hidden-thinking, and theme calls are silent no-ops or stubs, while header, footer, editor-read, and raw terminal input calls emit a warning and skip.
 </Note>
 
-#### Busy indicator, status message, and collapsed thinking label {#working-indicator-and-collapsed-thinking-label}
+#### Working indicator, working message, and collapsed thinking label {#working-indicator-and-collapsed-thinking-label}
 
 Customize the streaming working row, animation frames, and collapsed thinking placeholder as follows:
 

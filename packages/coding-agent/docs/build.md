@@ -61,7 +61,7 @@ Use the following guides to adjust terminal colors and interactive keyboard shor
 
 ## Embed Atomic in your own software
 
-Compare print mode, JSON Lines (JSONL) event streams, Remote Procedure Call (RPC) mode, and the TypeScript SDK in [Programmatic modes](/programmatic), then open the integration guide that fits your stack:
+Compare print mode, JSON event streams, Remote Procedure Call (RPC) mode, and the TypeScript SDK in [Programmatic modes](/programmatic), then open the integration guide that fits your stack:
 
 <Columns cols={2}>
   <Card title="TypeScript SDK" href="/sdk">

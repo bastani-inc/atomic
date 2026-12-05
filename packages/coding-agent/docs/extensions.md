@@ -193,7 +193,7 @@ To load extra local paths or remote packages automatically, add them to `setting
 }
 ```
 
-To share extensions over npm or Git, see [Install and manage packages](/packages).
+Relative paths resolve from the directory that holds that `settings.json` (`~/.atomic/agent/` or `.atomic/`). To share extensions over npm or Git, see [Install and manage packages](/packages).
 
 ### Built-in extension resources
 
