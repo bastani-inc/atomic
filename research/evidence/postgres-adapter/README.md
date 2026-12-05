@@ -21,6 +21,8 @@ and synchronous commit on). Absolute numbers are noisy; the ratios are the findi
 
 ## Commands
 
+To reproduce the measurements, run these commands from the repository root:
+
 ```sh
 npm ci --ignore-scripts && npm run build          # the libSQL adapter imports the built @bastani/atomic
 mkdir -p /tmp/pg-proto && (cd /tmp/pg-proto && npm init -y && npm install --ignore-scripts pg@8)
