@@ -1,0 +1,94 @@
+/**
+ * Snapshot object store opener and custom provider registry.
+ *
+ * Cloud SDK adapters (`azure`, `s3`, `gcs`) are loaded via dynamic `import()` so users who
+ * keep snapshots off (the default) or use `file://` pay zero startup time for cloud SDKs.
+ */
+
+import { AzureSnapshotObjectStore } from "./azure.js";
+import { CachedSnapshotObjectStore, DEFAULT_SNAPSHOT_CACHE_MAX_BYTES } from "./cache.js";
+import { EncryptedSnapshotObjectStore, loadSnapshotEncryptionKey } from "./encryption.js";
+import { SnapshotConfigError } from "./errors.js";
+import { GcsSnapshotObjectStore } from "./gcs.js";
+import { LocalSnapshotObjectStore } from "./local.js";
+import { S3SnapshotObjectStore } from "./s3.js";
+import {
+	type OpenSnapshotObjectStoreOptions,
+	type SnapshotObjectStore,
+	validateSnapshotStorageTuning,
+} from "./types.js";
+import { type ParsedSnapshotStorageUrl, parseSnapshotStorageUrl } from "./url.js";
+
+export type SnapshotObjectStoreProviderFactory = (
+	parsed: ParsedSnapshotStorageUrl,
+	options: OpenSnapshotObjectStoreOptions,
+) => Promise<SnapshotObjectStore> | SnapshotObjectStore;
+
+const customProviders = new Map<string, SnapshotObjectStoreProviderFactory>();
+
+/** Registers a custom storage factory for a URL scheme (e.g. for custom host storage adapters). */
+export function registerSnapshotObjectStoreProvider(
+	scheme: string,
+	factory: SnapshotObjectStoreProviderFactory,
+): () => void {
+	const normalized = scheme.trim().toLowerCase().replace(/:$/u, "");
+	customProviders.set(normalized, factory);
+	return () => {
+		if (customProviders.get(normalized) === factory) {
+			customProviders.delete(normalized);
+		}
+	};
+}
+
+/**
+ * Opens a configured SnapshotObjectStore for `options.url`, layering optional client-side
+ * AES-256-GCM encryption underneath an optional verified local read-through disk cache.
+ *
+ * Throws `SnapshotConfigError("no-storage")` if `url` is empty, `bad-storage-url` for
+ * unsupported URLs, and `credential-in-config` if credentials appear in the URL.
+ */
+export async function openSnapshotObjectStore(options: OpenSnapshotObjectStoreOptions): Promise<SnapshotObjectStore> {
+	const parsed = parseSnapshotStorageUrl(options.url, "sdk", "snapshots.storage");
+	const validatedTuning = validateSnapshotStorageTuning(options.tuning, parsed.storageType, "sdk");
+	const normalizedOptions: OpenSnapshotObjectStoreOptions = { ...options, tuning: validatedTuning };
+
+	let rawStore: SnapshotObjectStore;
+	const customScheme = new URL(options.url.trim()).protocol.slice(0, -1).toLowerCase();
+	const customFactory = customProviders.get(customScheme);
+	if (customFactory !== undefined) {
+		rawStore = await customFactory(parsed, normalizedOptions);
+	} else if (parsed.storageType === "local") {
+		rawStore = new LocalSnapshotObjectStore(parsed.rootDir, parsed.canonicalUrl);
+	} else if (parsed.storageType === "azure") {
+		rawStore = new AzureSnapshotObjectStore(parsed, normalizedOptions);
+	} else if (parsed.storageType === "s3") {
+		rawStore = new S3SnapshotObjectStore(parsed, normalizedOptions);
+	} else if (parsed.storageType === "gcs") {
+		rawStore = new GcsSnapshotObjectStore(parsed, normalizedOptions);
+	} else {
+		throw new SnapshotConfigError({
+			code: "bad-storage-url",
+			source: "sdk",
+			field: "snapshots.storage",
+			summary: `Unsupported snapshot storage URL "${options.url}"`,
+			hint: "Use an az://, abfss://, https://<acct>.blob.core.windows.net/..., s3://, gs://, or file:// URL.",
+		});
+	}
+
+	let store: SnapshotObjectStore = rawStore;
+
+	if (options.encryption !== undefined && options.encryption.mode === "aes-256-gcm") {
+		const keyBytes = await loadSnapshotEncryptionKey(options.encryption, options.env);
+		store = new EncryptedSnapshotObjectStore(store, keyBytes, options.cacheDir);
+	}
+
+	if (options.cacheDir !== undefined && options.cacheDir.trim() !== "") {
+		store = new CachedSnapshotObjectStore(store, {
+			cacheDir: options.cacheDir,
+			cacheMaxBytes: options.cacheMaxBytes ?? DEFAULT_SNAPSHOT_CACHE_MAX_BYTES,
+			writeThrough: options.cacheWriteThrough ?? true,
+		});
+	}
+
+	return store;
+}

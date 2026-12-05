@@ -116,6 +116,6 @@ export const KEEP_PROVIDER_CREDENTIALS_ENV = "ATOMIC_TEST_KEEP_PROVIDER_CREDENTI
 
 /** Remove every ambient provider credential and endpoint variable from `env`, unless the run opted to keep them. */
 export function stripProviderCredentials(env: NodeJS.ProcessEnv = process.env): void {
-	if (env[KEEP_PROVIDER_CREDENTIALS_ENV] === "1") return;
+	if (env[KEEP_PROVIDER_CREDENTIALS_ENV] === "1" || env.ATOMIC_SNAPSHOTS_TEST_URL?.trim()) return;
 	for (const name of PROVIDER_CREDENTIAL_ENV_VARS) delete env[name];
 }

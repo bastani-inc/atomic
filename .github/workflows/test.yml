@@ -489,13 +489,45 @@ jobs:
         shell: bash
         timeout-minutes: 1
         run: until (exec 3<>/dev/tcp/127.0.0.1/6432) 2>/dev/null; do sleep 1; done
+      - name: Start snapshot storage emulators (Azurite, MinIO, fake-gcs-server)
+        shell: bash
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          docker run -d --name atomic-ci-azurite -p 127.0.0.1:19100:10000 \
+            mcr.microsoft.com/azure-storage/azurite@sha256:c26024d62bf4a5b88a40968afd217234c00e1fc9a4790dc6105d1ca7979f6eec \
+            azurite-blob --blobHost 0.0.0.0 --blobPort 10000 --loose --skipApiVersionCheck
+          docker run -d --name atomic-ci-minio -p 127.0.0.1:19200:9000 \
+            -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
+            cgr.dev/chainguard/minio@sha256:7cba7a29c46ea160cf4680fec4071732fb46837c2ef403bd322cd8ed8a7c2589 \
+            server /data
+          docker run -d --name atomic-ci-gcs -p 127.0.0.1:19300:4443 \
+            fsouza/fake-gcs-server@sha256:797ce226d62f947c009dc40246b30cfb456b8473d8241407f9d6f2c04e4d69ef \
+            -scheme http -port 4443 -external-url http://127.0.0.1:19300
+          for port in 19100 19200 19300; do
+            for i in $(seq 1 60); do
+              if (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; then break; fi
+              sleep 0.5
+            done
+            (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null || { echo "Emulator port $port did not become ready" >&2; exit 1; }
+          done
       # Run the adapter conformance matrix, the PostgreSQL adapter, Intercom and multi-node resume tests, the Intercom
-      # outbox claim tests directly and through PgBouncer, and forks on PostgreSQL in a process an in-place update caught.
+      # outbox claim tests directly and through PgBouncer, forks on PostgreSQL, and the snapshot storage conformance
+      # and fault-injection suites against Azurite, MinIO, fake-gcs-server, and local filesystem.
       - name: Storage conformance and PostgreSQL tests
+        env:
+          ATOMIC_TEST_SNAPSHOT_EMULATORS_REQUIRED: "1"
+          ATOMIC_TEST_AZURITE_URL: http://127.0.0.1:19100
+          ATOMIC_TEST_MINIO_URL: http://127.0.0.1:19200
+          ATOMIC_TEST_GCS_EMULATOR_URL: http://127.0.0.1:19300
         run: >-
           bun run scripts/run-test-suite.ts --label "storage conformance (linux-x64)"
           -- npm run test:integration -- storage-conformance-matrix storage-postgres intercom-postgres multinode-resume
-          intercom-outbox-claim in-place-update-forks --maxWorkers=8
+          intercom-outbox-claim in-place-update-forks snapshot-storage-conformance snapshot-storage-faults --maxWorkers=8
+      - name: Stop snapshot storage emulators
+        if: always()
+        shell: bash
+        run: docker rm -f atomic-ci-azurite atomic-ci-minio atomic-ci-gcs >/dev/null 2>&1 || true
       - name: Upload test diagnostics
         if: always()
         # The tests decide the job's result, not a failed diagnostics upload (such as an artifact service timeout).
