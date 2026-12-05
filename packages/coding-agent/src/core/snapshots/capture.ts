@@ -1068,6 +1068,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		let bundleRef: BlockdiffManifestBundleRef | undefined;
 		const bundleRes = await captureUnpushedCommitsBundle(
 			scan.repo.repoRoot,
+			scan.repo.gitDir,
 			scan.repo.head,
 			tempDir,
 			config.maxSnapshotBytes,
@@ -1093,6 +1094,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				dataKey: bundleKey,
 				dataSha256: bundleRes.sha256,
 				dataSize: bundleRes.size,
+				...(bundleRes.baseCommit ? { baseCommit: bundleRes.baseCommit } : {}),
 			};
 			if (!referencedBlobKeys.has(bundleKey)) {
 				referencedBlobKeys.add(bundleKey);
@@ -1114,6 +1116,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			head: scan.repo.head,
 			tree: scan.repo.tree,
 			branch: scan.repo.branch,
+			...(bundleRes.baseRef ? { baseRef: bundleRes.baseRef } : {}),
 			remotes: scan.repo.remotes,
 			baseFingerprint: scan.repo.baseFingerprint,
 			engine: activeEngine,

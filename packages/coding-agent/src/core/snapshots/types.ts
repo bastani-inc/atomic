@@ -399,6 +399,8 @@ export interface BlockdiffManifestBundleRef {
 	readonly dataKey: string;
 	readonly dataSha256: string;
 	readonly dataSize: number;
+	/** Optional published boundary commit OID this delta bundle builds on top of. */
+	readonly baseCommit?: string;
 }
 
 export interface BlockdiffSnapshotManifestV2 {
@@ -409,6 +411,8 @@ export interface BlockdiffSnapshotManifestV2 {
 	readonly head: string;
 	readonly tree: string;
 	readonly branch: string | null;
+	/** Optional remote-confirmed ref (e.g. `refs/tags/v12.6.3`) that advertises `head` or `bundle.baseCommit`. */
+	readonly baseRef?: string;
 	readonly remotes: readonly string[];
 	readonly baseFingerprint: string;
 	readonly engine: BlockdiffActiveEngine;
