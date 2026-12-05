@@ -573,7 +573,8 @@ export function savedPatches(record: SubagentChildRecord): string[] {
 		.sort();
 }
 
-// A successful clean filter that waits for the test to release it, once, before copying stdin to stdout.
+// A successful clean filter that waits for the test to release it, once, before copying stdin to stdout. It writes the
+// phase it ran in to a scratch file and renames that into place, so the marker never exists without the phase in it.
 export function holdGitFilter(cwd: string, pattern: string) {
 	const marker = join(cwd, ".git", "filter-started").replaceAll("\\", "/");
 	const release = join(cwd, ".git", "filter-release").replaceAll("\\", "/");
@@ -581,7 +582,7 @@ export function holdGitFilter(cwd: string, pattern: string) {
 	gitOutput(cwd, [
 		"config",
 		"filter.hold.clean",
-		`printf '%s' "$ATOMIC_SUBAGENT_WORKTREE_PHASE" > '${marker}'; while ! test -f '${release}'; do sleep 0.1; done; cat`,
+		`printf '%s' "$ATOMIC_SUBAGENT_WORKTREE_PHASE" > '${marker}.partial' && mv '${marker}.partial' '${marker}'; while ! test -f '${release}'; do sleep 0.1; done; cat`,
 	]);
 	return {
 		started: () => vi.waitFor(() => assert.ok(existsSync(marker)), { timeout: RECORD_WAIT_MS, interval: 10 }),
