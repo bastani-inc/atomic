@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { mkdtemp, rm, utimes } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
@@ -17,8 +19,10 @@ type Hook = ((path: string) => Promise<void> | void) | undefined;
 const faults = vi.hoisted(() => ({
 	/** Runs after a successful read, so a paused reader holds what it read. */
 	readFile: undefined as Hook,
-	stat: undefined as Hook,
+	lstat: undefined as Hook,
 	unlink: undefined as Hook,
+	/** Runs before the rename, with its source path. */
+	rename: undefined as Hook,
 }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -28,15 +32,20 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 		await faults.readFile?.(String(args[0]));
 		return content;
 	}) as typeof actual.readFile;
-	const stat = (async (...args: Parameters<typeof actual.stat>) => {
-		await faults.stat?.(String(args[0]));
-		return actual.stat(...args);
-	}) as typeof actual.stat;
+	const lstat = (async (...args: Parameters<typeof actual.lstat>) => {
+		await faults.lstat?.(String(args[0]));
+		return actual.lstat(...args);
+	}) as typeof actual.lstat;
 	const unlink = (async (...args: Parameters<typeof actual.unlink>) => {
 		await faults.unlink?.(String(args[0]));
 		return actual.unlink(...args);
 	}) as typeof actual.unlink;
-	return { ...actual, readFile, stat, unlink, default: { ...actual, readFile, stat, unlink } };
+	const rename = (async (...args: Parameters<typeof actual.rename>) => {
+		await faults.rename?.(String(args[0]));
+		return actual.rename(...args);
+	}) as typeof actual.rename;
+	const replaced = { readFile, lstat, unlink, rename };
+	return { ...actual, ...replaced, default: { ...actual, ...replaced } };
 });
 
 function errnoError(code: string): NodeJS.ErrnoException {
@@ -56,9 +65,30 @@ function chainHead(generation: number, writerId: string): SnapshotChainHead {
 	};
 }
 
+function gate(): { readonly reached: Promise<void>; readonly hold: () => Promise<void>; readonly release: () => void } {
+	let release!: () => void;
+	const released = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	let markReached!: () => void;
+	const reached = new Promise<void>((resolve) => {
+		markReached = resolve;
+	});
+	return {
+		reached,
+		hold: async () => {
+			markReached();
+			await released;
+		},
+		release,
+	};
+}
+
+const isAbort = (error: unknown): boolean =>
+	error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+
 const chainId = "wt-0123456789abcdef01234567";
 const headFile = `${sep}heads${sep}${chainId}.json`;
-const lockFile = `${sep}.locks${sep}head-${chainId}.lock`;
 const inTrash = `${sep}.trash${sep}`;
 
 describe("local snapshot store under slow writers and failing file calls", () => {
@@ -72,83 +102,77 @@ describe("local snapshot store under slow writers and failing file calls", () =>
 
 	afterEach(async () => {
 		faults.readFile = undefined;
-		faults.stat = undefined;
+		faults.lstat = undefined;
 		faults.unlink = undefined;
+		faults.rename = undefined;
 		await rm(tempDir, { recursive: true, force: true });
 	});
 
-	it("lets only one of two writers publish a generation when the first one's lock goes stale", async () => {
+	it("keeps a slow writer's chain head lock however old it gets, so a second writer cannot publish the same generation", async () => {
 		const store = new LocalSnapshotObjectStore(rootDir);
 		await store.compareAndSwapHead(chainId, chainHead(1, "seed"), { expectedHeadGeneration: 0 });
 
-		let release!: () => void;
-		const released = new Promise<void>((resolve) => {
-			release = resolve;
-		});
-		let reached!: () => void;
-		const slowReadReached = new Promise<void>((resolve) => {
-			reached = resolve;
-		});
+		const slowRead = gate();
 		faults.readFile = async (path) => {
 			if (!path.endsWith(headFile)) return;
 			faults.readFile = undefined;
-			reached();
-			await released;
+			await slowRead.hold();
 		};
 		const slow = store.compareAndSwapHead(chainId, chainHead(2, "slow"), { expectedHeadGeneration: 1 });
-		await slowReadReached;
-		const longAgo = new Date(Date.now() - 60_000);
+		await slowRead.reached;
+		const longAgo = new Date(Date.now() - 600_000);
 		await utimes(join(rootDir, ".locks", `head-${chainId}.lock`), longAgo, longAgo);
 
-		await store.compareAndSwapHead(chainId, chainHead(2, "fast"), { expectedHeadGeneration: 1 });
-		release();
-		await assert.rejects(slow, (error: unknown) => error instanceof SnapshotStoreError && error.retryable);
-		assert.equal((await store.getHead(chainId))?.head.writerId, "fast");
+		await assert.rejects(
+			() =>
+				store.compareAndSwapHead(chainId, chainHead(2, "fast"), {
+					expectedHeadGeneration: 1,
+					signal: AbortSignal.timeout(300),
+				}),
+			isAbort,
+		);
+		slowRead.release();
+		await slow;
+		assert.equal((await store.getHead(chainId))?.head.writerId, "slow");
+		await store.compareAndSwapHead(chainId, chainHead(3, "fast"), { expectedHeadGeneration: 2 });
+		assert.equal((await store.getHead(chainId))?.head.generation, 3);
 	});
 
-	it("leaves a lock taken over by another writer in place", async () => {
+	it("lets the next writer in at once when the process holding the chain head lock is killed", async () => {
 		const store = new LocalSnapshotObjectStore(rootDir);
 		await store.compareAndSwapHead(chainId, chainHead(1, "seed"), { expectedHeadGeneration: 0 });
-		let release!: () => void;
-		const released = new Promise<void>((resolve) => {
-			release = resolve;
-		});
-		let reached!: () => void;
-		const slowReadReached = new Promise<void>((resolve) => {
-			reached = resolve;
-		});
-		faults.readFile = async (path) => {
-			if (!path.endsWith(headFile)) return;
-			faults.readFile = undefined;
-			reached();
-			await released;
-		};
-		const slow = store.compareAndSwapHead(chainId, chainHead(2, "slow"), { expectedHeadGeneration: 1 });
-		await slowReadReached;
 		const lockPath = join(rootDir, ".locks", `head-${chainId}.lock`);
-		await writeFile(lockPath, "another writer");
-		release();
-		await assert.rejects(slow, (error: unknown) => error instanceof SnapshotStoreError && error.retryable);
-		assert.equal((await store.getHead(chainId))?.head.writerId, "seed");
-		assert.equal(await readFile(lockPath, "utf8"), "another writer");
-	});
-
-	it("gives up on a stale lock it cannot remove instead of retrying forever", async () => {
-		const store = new LocalSnapshotObjectStore(rootDir);
-		await mkdir(join(rootDir, ".locks"), { recursive: true });
-		const lockPath = join(rootDir, ".locks", `head-${chainId}.lock`);
-		await writeFile(lockPath, "crashed writer");
-		const longAgo = new Date(Date.now() - 60_000);
-		await utimes(lockPath, longAgo, longAgo);
-		faults.unlink = (path) => {
-			if (path.endsWith(lockFile)) throw errnoError("EACCES");
-		};
-		const started = Date.now();
-		await assert.rejects(
-			() => store.compareAndSwapHead(chainId, chainHead(1, "writer"), { expectedHeadGeneration: 0 }),
-			(error: unknown) => error instanceof SnapshotStoreError && error.code === "access-denied",
+		const natives = createRequire(import.meta.url).resolve("@bastani/atomic-natives");
+		const holder = spawn(
+			process.execPath,
+			[
+				"-e",
+				"const lock = require(process.argv[1]).tryAdvisoryLock(process.argv[2], 0); if (!lock) process.exit(2); process.stdout.write('locked\\n'); setInterval(() => {}, 1000);",
+				natives,
+				lockPath,
+			],
+			{ stdio: ["ignore", "pipe", "inherit"] },
 		);
-		assert.ok(Date.now() - started < 5_000);
+		const exited = new Promise<void>((resolve) => holder.once("exit", () => resolve()));
+		await new Promise<void>((resolve, reject) => {
+			holder.stdout.on("data", (chunk: Buffer) => {
+				if (chunk.toString().includes("locked")) resolve();
+			});
+			holder.once("exit", (code) => reject(new Error(`lock holder exited early with ${code}`)));
+		});
+
+		await assert.rejects(
+			() =>
+				store.compareAndSwapHead(chainId, chainHead(2, "next"), {
+					expectedHeadGeneration: 1,
+					signal: AbortSignal.timeout(300),
+				}),
+			isAbort,
+		);
+		holder.kill("SIGKILL");
+		await exited;
+		await store.compareAndSwapHead(chainId, chainHead(2, "next"), { expectedHeadGeneration: 1 });
+		assert.equal((await store.getHead(chainId))?.head.writerId, "next");
 	});
 
 	it("keeps an object whose trashed copy cannot be checked, and reports the delete as failed", async () => {
@@ -157,9 +181,9 @@ describe("local snapshot store under slow writers and failing file calls", () =>
 		const sha256 = sha256Bytes(payload);
 		const key = dataObjectKey(sha256);
 		await store.putIfAbsent(key, payload, { sha256, size: payload.byteLength });
-		faults.stat = (path) => {
+		faults.lstat = (path) => {
 			if (path.includes(inTrash)) {
-				faults.stat = undefined;
+				faults.lstat = undefined;
 				throw errnoError("EIO");
 			}
 		};
@@ -191,5 +215,46 @@ describe("local snapshot store under slow writers and failing file calls", () =>
 			[key],
 		);
 		assert.deepEqual(await store.get(key, { expectedSha256: sha256 }), payload);
+	});
+
+	it("puts back a folder that replaced the object while a conditional delete was moving it", async () => {
+		const store = new LocalSnapshotObjectStore(rootDir);
+		const encoder = new TextEncoder();
+		const first = encoder.encode("first object");
+		const firstSha256 = sha256Bytes(first);
+		const put = await store.putIfAbsent("manifests/a", first, { sha256: firstSha256, size: first.byteLength });
+		const child = encoder.encode("child object");
+		const childSha256 = sha256Bytes(child);
+		faults.rename = async (path) => {
+			if (!path.endsWith(`${sep}manifests${sep}a`)) return;
+			faults.rename = undefined;
+			assert.deepEqual((await store.deleteMany(["manifests/a"])).deleted, ["manifests/a"]);
+			await store.putIfAbsent("manifests/a/b", child, { sha256: childSha256, size: child.byteLength });
+		};
+		const result = await store.deleteMany([
+			{ key: "manifests/a", ifUnmodifiedSince: new Date(Date.now() + 3_600_000) },
+		]);
+		assert.deepEqual(result.deleted, []);
+		assert.deepEqual(
+			result.failed.map((failure) => [failure.key, failure.code]),
+			[["manifests/a", "invalid-key"]],
+		);
+		assert.ok(put.created);
+		assert.deepEqual(await store.get("manifests/a/b", { expectedSha256: childSha256 }), child);
+	});
+
+	it("explains a probe write that is not allowed in plain words, without internal operation names", async () => {
+		const store = new LocalSnapshotObjectStore(rootDir);
+		faults.rename = (path) => {
+			if (path.includes(".atomic-tmp-")) throw errnoError("EACCES");
+		};
+		await assert.rejects(
+			() => store.writeProbe(new TextEncoder().encode("probe")),
+			(error: unknown) =>
+				error instanceof SnapshotStoreError &&
+				error.code === "access-denied" &&
+				error.message.startsWith(`Atomic can't write to ${rootDir}: permission denied (access-denied). `) &&
+				!/writeProbe|putIfAbsent|\.atomic-probe/u.test(error.message),
+		);
 	});
 });

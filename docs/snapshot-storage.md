@@ -69,7 +69,7 @@ The backend prefix uses five key namespaces:
 
 ### Local folder stores (`file://`)
 
-A local store applies stricter rules so that every key means the same file on Linux, macOS, and Windows. Following Git's `core.protectNTFS`, which checks Windows file names on every platform, the store applies these rules on every OS and refuses a key with `invalid-key` before it touches the disk when any `/`-separated part of the key:
+A local store applies stricter rules so that every key means the same file on Linux, macOS, and Windows. Following Git's `core.protectNTFS`, which checks Windows filenames on every platform, the store applies these rules on every OS and refuses a key with `invalid-key` before it touches the disk when any `/`-separated part of the key:
 
 - Uses a character other than ASCII letters, digits, `.`, `_`, and `-`. Windows reads `:` as a drive or an alternate data stream, and `~` can match a short name such as `PROGRA~1`.
 - Ends with `.`. Windows drops a trailing dot, so `snap.json.` would open `snap.json`.
@@ -78,14 +78,16 @@ A local store applies stricter rules so that every key means the same file on Li
 
 Content hashes and IDs made of UUIDs or lowercase hex digits always pass these rules. Two keys that differ only in case name one file on Windows and on case-insensitive macOS volumes; there `putIfAbsent` refuses the second key with `corrupt` when its bytes differ, instead of replacing the first object.
 
-The store also refuses a symbolic link or Windows junction along a key's path and in its own `.tmp` (upload staging), `.trash` (conditional delete), and `.locks` (chain-head locks) folders, including a chain-head lock file in `.locks`. It binds the root folder at first use and refuses it with `unreachable` if the folder is later replaced or turned into a link; a root that was removed is created again. The store creates folders with mode `0700` and files with mode `0600`, and `listPage` returns only keys that the other methods accept.
+The store also refuses a symbolic link or Windows junction along a key's path and in its own `.tmp` (upload staging), `.trash` (conditional delete), and `.locks` (chain-head locks) folders, including a chain-head lock file in `.locks`. It binds the root folder at first use, by its 64-bit device and file IDs, and refuses it with `unreachable` if the folder is later removed, replaced, or turned into a link; restart Atomic to use the folder that is there now. The store creates folders with mode `0700` and files with mode `0600`, and `listPage` returns only keys that the other methods accept.
 
 Deletes and chain-head updates fail closed:
 
-- `deleteMany` removes only regular files. A key that names a folder or a link fails with `invalid-key`, with or without a precondition, and nothing moves to `.trash`. When a conditional delete cannot check or remove the object it moved to `.trash`, it puts the object back and reports the key under `failed`.
-- A chain-head update holds a lock file that records its writer. A lock older than 30 seconds can be taken over, so a writer checks that it still holds its lock right before it publishes the new head and stops with a retryable `unreachable` error when another writer took the lock. A writer removes only its own lock.
+- `deleteMany` removes only regular files. A key that names a folder or a link fails with `invalid-key`, with or without a precondition, and nothing moves to `.trash`. When a conditional delete can't check or remove the object it moved to `.trash`, or finds that another writer replaced the object with a folder, it puts the object or folder back without replacing anything and reports the key under `failed`.
+- A chain-head update holds the operating system's advisory lock (`flock` on Linux and macOS, `LockFileEx` on Windows) on its lock file in `.locks`. The operating system releases the lock when its holder exits, so a crashed writer never blocks the next one, and no writer takes over the lock of a live one, however slow. A writer that can't get the lock within 10 seconds stops with a retryable `unreachable` error. The lock files stay in `.locks`.
 
-These checks work on paths. The store checks a key's path when an operation starts and again right before it publishes an object, but Node.js has no file calls anchored to an open folder, so the store cannot pin a folder that another account can write. Like restic's and kopia's local repositories, the store therefore trusts every account that can write under its root or replace the root or a folder above it: only the account that runs Atomic should be able to. A host that runs other people's code must not point a local store at a folder that code can write.
+A file-system error reaches the caller as one plain sentence that names the folder and the fix, for example `Atomic can't write to /var/lib/atomic/snapshots: permission denied (access-denied). Choose a folder you own, for example file://$HOME/atomic-snapshots, or make it writable: sudo mkdir -p /var/lib/atomic/snapshots && sudo chown "$USER" /var/lib/atomic/snapshots`. A read-only file system and a full disk get their own sentences.
+
+These checks work on paths. The store checks a key's path when an operation starts and again right before it publishes an object, but Node.js has no file calls anchored to an open folder, so the store can't pin a folder that another account can write. Like restic's and kopia's local repositories, the store therefore trusts every account that can write under its root or replace the root or a folder above it: only the account that runs Atomic should be able to. A host that runs other people's code must not point a local store at a folder that code can write.
 
 ### Per-backend write and deduplication verification
 

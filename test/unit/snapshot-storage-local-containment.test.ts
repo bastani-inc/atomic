@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { lstat, mkdir, mkdtemp, readdir, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { join } from "node:path";
@@ -244,7 +244,7 @@ describe("local snapshot store keeps every key inside its folder", () => {
 		assert.deepEqual(await store.get(key, { expectedSha256: sha256 }), payload);
 	});
 
-	it("refuses a root folder that was replaced or turned into a link after first use, and recreates a removed one", async () => {
+	it("refuses a root folder that was replaced, turned into a link or removed after first use", async () => {
 		const outside = join(tempDir, "outside");
 		await mkdir(outside);
 		const encoder = new TextEncoder();
@@ -274,9 +274,14 @@ describe("local snapshot store keeps every key inside its folder", () => {
 		await assert.rejects(() => store.head(key), isReplacedRoot);
 
 		await rm(rootDir, { recursive: true });
-		const recreated = await store.putIfAbsent(otherKey, other, { sha256: otherSha256, size: other.byteLength });
-		assert.equal(recreated.created, true);
-		assert.deepEqual(await store.get(otherKey, { expectedSha256: otherSha256 }), other);
+		await assert.rejects(
+			() => store.putIfAbsent(otherKey, other, { sha256: otherSha256, size: other.byteLength }),
+			isReplacedRoot,
+		);
+		await assert.rejects(
+			() => lstat(rootDir),
+			(error: NodeJS.ErrnoException) => error.code === "ENOENT",
+		);
 	});
 
 	it("checks a key's path again after a long upload, before publishing the object", async () => {
@@ -312,6 +317,30 @@ describe("local snapshot store keeps every key inside its folder", () => {
 		for (const key of listed)
 			assert.deepEqual(await store.get(key, { expectedSha256: null }), new TextEncoder().encode("bytes"));
 	});
+
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"explains a folder it may not create or write to in plain words",
+		async () => {
+			const locked = join(tempDir, "locked");
+			await mkdir(locked, { mode: 0o500 });
+			const folder = join(locked, "snapshots");
+			const store = new LocalSnapshotObjectStore(folder);
+			const payload = new TextEncoder().encode("payload");
+			const sha256 = sha256Bytes(payload);
+			try {
+				await assert.rejects(
+					() => store.putIfAbsent(dataObjectKey(sha256), payload, { sha256, size: payload.byteLength }),
+					(error: unknown) =>
+						error instanceof SnapshotStoreError &&
+						error.code === "access-denied" &&
+						error.message ===
+							`Atomic can't write to ${folder}: permission denied (access-denied). Choose a folder you own, for example file://$HOME/atomic-snapshots, or make it writable: sudo mkdir -p ${folder} && sudo chown "$USER" ${folder}`,
+				);
+			} finally {
+				await chmod(locked, 0o700);
+			}
+		},
+	);
 
 	it("reports a key below an existing object as missing", async () => {
 		const store = new LocalSnapshotObjectStore(rootDir);
@@ -355,10 +384,7 @@ describe("local snapshot store keeps every key inside its folder", () => {
 
 		await store.compareAndSwapHead(chainId, head, { expectedHeadGeneration: 0 });
 		assert.equal((await store.getHead(chainId))?.head.generation, 1);
-		await assert.rejects(
-			() => lstat(lockPath),
-			(error: NodeJS.ErrnoException) => error.code === "ENOENT",
-		);
+		assert.ok((await lstat(lockPath)).isFile());
 	});
 });
 
