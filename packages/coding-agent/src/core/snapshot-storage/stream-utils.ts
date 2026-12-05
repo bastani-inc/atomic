@@ -643,6 +643,21 @@ export async function downloadRangesToFileAtomic(options: {
 	) => Promise<{ readonly bytes: Uint8Array; readonly status: number }>;
 }): Promise<{ readonly bytes: number }> {
 	const { destPath, totalSize, rangeBytes, expectedSha256, storageUrl, key, signal, fetchRange } = options;
+	const abortedError = () =>
+		new SnapshotStoreError({
+			code: "aborted",
+			storageUrl,
+			key,
+			operation: "getToFile",
+			summary: `Snapshot storage getToFile of "${key}" was aborted`,
+			hint: "The partial download was discarded. Retry when ready.",
+			retryable: false,
+			cause: signal?.reason,
+		});
+	const throwIfCallerAborted = () => {
+		if (signal?.aborted) throw abortedError();
+	};
+	throwIfCallerAborted();
 	const dir = dirname(destPath);
 	await mkdir(dir, { recursive: true });
 	const tmpPath = join(dir, `.atomic-tmp-${randomUUID()}`);
@@ -658,12 +673,14 @@ export async function downloadRangesToFileAtomic(options: {
 	const abort = new AbortController();
 	const onCallerAbort = () => abort.abort(signal?.reason ?? new Error("Operation aborted"));
 	signal?.addEventListener("abort", onCallerAbort, { once: true });
+	if (signal?.aborted) onCallerAbort();
 
 	try {
 		await handle.truncate(totalSize);
 		let nextIndex = 0;
 		let firstError: unknown;
 		let hasError = false;
+		let writtenBytes = 0;
 
 		const worker = async (): Promise<void> => {
 			while (!hasError) {
@@ -693,6 +710,7 @@ export async function downloadRangesToFileAtomic(options: {
 						const res = await handle.write(bytes, offset, bytes.byteLength - offset, range.start + offset);
 						offset += res.bytesWritten;
 					}
+					writtenBytes += bytes.byteLength;
 				} catch (error) {
 					if (!hasError) {
 						hasError = true;
@@ -706,6 +724,18 @@ export async function downloadRangesToFileAtomic(options: {
 
 		await Promise.all(Array.from({ length: workerCount }, () => worker()));
 		if (hasError) throw firstError;
+		throwIfCallerAborted();
+		if (writtenBytes !== totalSize) {
+			throw new SnapshotStoreError({
+				code: "corrupt",
+				storageUrl,
+				key,
+				operation: "getToFile",
+				summary: `Ranged download of "${key}" wrote ${writtenBytes} of ${totalSize} bytes`,
+				hint: "The partial download was discarded. Retry the download.",
+				retryable: true,
+			});
+		}
 
 		const shouldSync = options.sync !== false;
 		if (shouldSync) {
@@ -735,17 +765,19 @@ export async function downloadRangesToFileAtomic(options: {
 			}
 		}
 
+		throwIfCallerAborted();
 		await rename(tmpPath, destPath);
 		if (shouldSync) {
 			await syncDirectoryBestEffort(dir);
 		}
 		return { bytes: totalSize };
 	} catch (error) {
+		const failure = signal?.aborted === true && error === signal.reason ? abortedError() : error;
 		if (!closed) {
 			await handle.close().catch(() => {});
 		}
 		await unlink(tmpPath).catch(() => {});
-		throw error;
+		throw failure;
 	} finally {
 		signal?.removeEventListener("abort", onCallerAbort);
 	}

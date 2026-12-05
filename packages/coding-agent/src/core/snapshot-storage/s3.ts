@@ -39,8 +39,10 @@ import { type ResolvedProxyConfig, resolveSnapshotProxy } from "./proxy.js";
 import {
 	attachRetryAfterMs,
 	createRequestAbortScope,
+	isIdleTimeoutError,
 	isTransientNetworkError,
 	parseRetryAfterMs,
+	readErrorResponseText,
 	withSnapshotRetry,
 } from "./retry.js";
 import {
@@ -618,7 +620,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 							return await consume(res, scope.signal);
 						}
 
-						const bodyText = await res.text().catch(() => "");
+						const bodyText = await readErrorResponseText(res, scope.signal);
 						const errorCode = extractXmlTag(bodyText, "Code") ?? "";
 						const errorMessage = extractXmlTag(bodyText, "Message") ?? (bodyText.trim() || `HTTP ${res.status}`);
 						const err = new Error(errorMessage) as S3HttpError;
@@ -763,7 +765,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 							return await consume(res, scope.signal);
 						}
 
-						const bodyText = await res.text().catch(() => "");
+						const bodyText = await readErrorResponseText(res, scope.signal);
 						const errorCode = extractXmlTag(bodyText, "Code") ?? "";
 						const errorMessage = extractXmlTag(bodyText, "Message") ?? (bodyText.trim() || `HTTP ${res.status}`);
 						const err = new Error(errorMessage) as S3HttpError;
@@ -854,6 +856,18 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				operation,
 				summary: `S3 snapshot storage ${operation} timed out after ${this.tuning.requestTimeoutMs} ms`,
 				hint: "Check network connectivity or raise snapshots.tuning.requestTimeoutMs.",
+				retryable: true,
+				cause: error,
+			});
+		}
+		if (isIdleTimeoutError(error)) {
+			return new SnapshotStoreError({
+				code: "unreachable",
+				storageUrl: this.url,
+				key,
+				operation,
+				summary: `S3 snapshot storage ${operation} stalled: no data sent or received for ${this.tuning.idleTimeoutMs} ms`,
+				hint: "Check network connectivity or raise snapshots.tuning.idleTimeoutMs.",
 				retryable: true,
 				cause: error,
 			});

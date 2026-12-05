@@ -45,8 +45,10 @@ import { type ResolvedProxyConfig, resolveSnapshotProxy } from "./proxy.js";
 import {
 	attachRetryAfterMs,
 	createRequestAbortScope,
+	isIdleTimeoutError,
 	isTransientNetworkError,
 	parseRetryAfterMs,
+	readErrorResponseText,
 	withSnapshotRetry,
 } from "./retry.js";
 import {
@@ -600,7 +602,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 							return await consume(res, scope.signal);
 						}
 
-						const bodyText = await res.text().catch(() => "");
+						const bodyText = await readErrorResponseText(res, scope.signal);
 						const parsedErr = parseAzureErrorBody(bodyText);
 						const errorCode = res.headers.get("x-ms-error-code") ?? parsedErr.code ?? "";
 						const err = new Error(
@@ -714,6 +716,18 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				operation,
 				summary: `Azure snapshot storage ${operation} timed out after ${this.tuning.requestTimeoutMs} ms`,
 				hint: "Check network connectivity or raise snapshots.tuning.requestTimeoutMs.",
+				retryable: true,
+				cause: error,
+			});
+		}
+		if (isIdleTimeoutError(error)) {
+			return new SnapshotStoreError({
+				code: "unreachable",
+				storageUrl: this.url,
+				key,
+				operation,
+				summary: `Azure snapshot storage ${operation} stalled: no data sent or received for ${this.tuning.idleTimeoutMs} ms`,
+				hint: "Check network connectivity or raise snapshots.tuning.idleTimeoutMs.",
 				retryable: true,
 				cause: error,
 			});
