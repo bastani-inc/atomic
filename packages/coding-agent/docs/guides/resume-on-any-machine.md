@@ -4,7 +4,9 @@ sidebarTitle: "Resume anywhere"
 description: "Continue sessions on another machine using shared PostgreSQL storage, worktree snapshots, environment blueprints, and CI runner caches."
 ---
 
-When several machines share one PostgreSQL storage database, you can start a session on one machine and continue it on any other. Atomic reads the session from shared storage, rebuilds the repository files it was working against, runs optional environment blueprints, and continues the conversation where it left off.
+Use this guide if you share one PostgreSQL session database across several machines and want to start a session on one machine and continue it on another. By the end of this page, you can join machines to shared PostgreSQL storage, pair it with opt-in worktree snapshots, configure environment blueprints, and generate runner cache keys.
+
+This page focuses on multi-machine session resume and blueprints. For configuring PostgreSQL roles and TLS, see [PostgreSQL setup](/storage/postgres). For worktree snapshot setup, rollback, and fork workflows, see [Save and restore worktree snapshots](/worktree-snapshots).
 
 ## Join each machine
 
@@ -34,18 +36,20 @@ Never put a password in the database URL. Always pass credentials with `--passwo
 
 `atomic storage join` stores sessions in the shared database so any joined machine can resume them. If a machine sets `sessions.storage` to `{}` (keeping sessions local while sharing only Intercom), remove that setting so its sessions go to the shared database too. See [Sharing storage across hosts](/storage#sharing-storage-across-hosts).
 
-To restore uncommitted repository changes across machines, turn snapshots on and point `snapshots.storage` at shared cloud object storage (Azure Blob/ADLS Gen2, Amazon S3 or S3-compatible stores, or Google Cloud Storage; see [Store snapshots in the cloud](/worktree-snapshots/cloud-storage)). Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage. When `snapshots.enabled` is `false` (the default), resuming on another machine restores the conversation only.
+To carry repository edits, build artifacts, and untracked files across machines on the same operating system, turn worktree snapshots on and point `snapshots.storage` at shared cloud object storage (Azure Blob Storage or ADLS Gen2, Amazon S3 or S3-compatible stores, or Google Cloud Storage; see [Store snapshots in the cloud](/worktree-snapshots/cloud-storage)). Session storage keeps conversations and small pointers; snapshot storage keeps prepared bases and chunked disk-image diffs; snapshot data never goes into PostgreSQL or SQLite.
 
-Work inside submodules and untracked nested repositories is not recorded, and resume warns so you can commit and push those changes first. See [What is left out](/worktree-snapshots#what-is-left-out).
+Worktree snapshots are off by default on fresh installs and after upgrading from Atomic 0.10.x. They are effectively on only when requested on and configured with valid `snapshots.storage`. Otherwise Atomic writes no snapshot data anywhere, shows one plain notice, and resumes the conversation only.
+
+Disk-image snapshots capture everything inside the mounted worktree image (including untracked files, build artifacts, and submodules inside the image). Running processes and files outside the image aren't saved, and restoring onto a different operating system is refused with `os-mismatch` so the session continues conversation-only. See [What is saved and what is left out](/worktree-snapshots#what-is-left-out).
 
 ## Resume a session
 
-Resume a session with `atomic --session <id>`, `atomic --resume`, or `/resume` (see [Resuming and deleting sessions](/sessions#resuming-and-deleting-sessions)). When you resume, Atomic handles the session as follows:
+Resume a session with `atomic --session SESSION_ID`, `atomic --resume`, or `/resume` (see [Resuming and deleting sessions](/sessions#resuming-and-deleting-sessions)). When you resume, Atomic handles the session as follows:
 
 - **Conversation restore:** Reads the session history from shared PostgreSQL storage and continues the conversation from its saved branch.
-- **In-place blockdiff restore:** When `snapshots.enabled` is `true` and `snapshots.storage` points to shared object storage, checks the worktree's chain head and restores saved workspace changes into the current Git checkout after verifying base commits and SHA-256 checksums (see [Worktree snapshots](/worktree-snapshots)). Preserves unsaved local edits (`kept`).
-- **Pre-0.11.0 sessions:** Opens conversation-only. Atomic never restores legacy Git-patch `worktree_snapshot` entries; it replaces them in place with tombstones after your first prompt.
-- **Timing diagnostics:** Run `/session snapshot` to inspect snapshot status and the **Last resume** timing breakdown, or run `ATOMIC_TIMING=1 atomic --session <id>` to print timings to stderr.
+- **Disk-image blockdiff restore:** When worktree snapshots are effectively on (requested on with valid `snapshots.storage`), verifies OS and format compatibility, checks the chain head, ensures the verified prepared base, reassembles 8 MiB diff chunks, applies onto a writable image, and mounts (see [Save and restore worktree snapshots](/worktree-snapshots)). Existing local images with unsaved edits are preserved (`kept`) unless you pass `--force` on an explicit restore or rollback.
+- **Pre-0.11.0 sessions:** Opens conversation-only. Atomic never restores pre-0.11.0 Git-patch `worktree_snapshot` entries; it lazily replaces them in place with tombstones after your first prompt (never during startup) and sweeps unreferenced old blobs in the background after a 24-hour quiet window.
+- **Status and timing diagnostics:** Run `atomic snapshots status` (or `/session snapshot` in interactive mode) to inspect requested and effective snapshot state and the **Last resume** timing breakdown, or run `ATOMIC_TIMING=1 atomic --session SESSION_ID` to print timings to stderr.
 
 If the recorded directory is missing, an interactive run lets you continue in the directory you launched from or fork a new session there ([Missing working directory](/sessions#resuming-and-deleting-sessions)). If shared storage does not respond within 15 seconds, `atomic --session`, `--resume`, `--continue`, and `/resume` stop without modifying anything; verify connectivity with `atomic storage status` and try again.
 
@@ -68,7 +72,7 @@ Atomic uses two separate coordination records:
 
 If a process using a different agent directory writes to the same session in shared storage at the same time, the conflicting write stops with `Another process wrote to session <id> ...` and exit code `1`. Resume again to continue from saved state.
 
-## Resuming subagents on another machine
+## Resume subagents on another machine
 
 Both fresh and forked (`context: "fork"`) subagents store their sessions in the launching parent's shared database and can resume and export on another machine.
 
@@ -189,7 +193,7 @@ Interrupting a turn cancels the tool wait without stopping the build. `atomic -p
 Stopping and concurrent builds:
 
 - **Graceful stop (Ctrl-C, signals, or RPC stdin closing).** Atomic stops running build processes and rebuilds the worktree on the next resume.
-- **Abrupt kill (`SIGKILL`).** On Unix, the next resume cancels the interrupted build, terminates confirmed recorded build processes, sets that worktree aside so no session reuses it, and restores and builds a fresh worktree with a warning naming the set-aside path and logs. Atomic cleans up set-aside worktrees once no process uses them ([Pooling and set-aside worktrees](/worktree-snapshots/reference#idle-reuse-eviction-and-set-aside-worktrees)). On Windows, step processes exit with Atomic, so the next resume rebuilds the same worktree.
+- **Abrupt kill (`SIGKILL`).** On Unix, the next resume cancels the interrupted build, ends confirmed recorded build processes, and rebuilds the worktree with a warning naming the step logs. On Windows, step processes exit with Atomic, so the next resume rebuilds the same worktree.
 - **Concurrent resumes on one worktree.** Only one build runs per worktree. Switching back to a session whose build is still running joins it. Another Atomic process waits up to 5 minutes (printing a stderr line or emitting `blueprint_build_waiting`) before rebuilding with a warning.
 - **Concurrent blueprint ledger updates.** Builds on the same machine take turns saving their results. Atomic tells you when it is waiting for another writer. If it can tell that writer has stopped, it continues without waiting for the lock to expire. Locks from older versions that do not identify a writer still expire after 15 seconds without a refresh.
 
@@ -268,7 +272,7 @@ The following table summarizes the cache entries that `atomic blueprint cache-ke
 Entries with no paths are omitted.
 
 <Accordion title="Excluded credential paths">
-To protect secrets, `cache-key` omits store paths inside the worktree, snapshot-denied paths ([What is left out](/worktree-snapshots#what-is-left-out)), `<agentDir>/auth.json`, and these home credential paths (along with any parent directory containing one, so `~/.cargo` is omitted because it holds `~/.cargo/credentials`, while `~/.cargo/registry` is allowed):
+To protect secrets, `cache-key` omits store paths inside the worktree, credential locations ([What is saved and what is left out](/worktree-snapshots#what-is-left-out)), `AGENT_DIR/auth.json`, and these home credential paths (along with any parent directory containing one, so `~/.cargo` is omitted because it holds `~/.cargo/credentials`, while `~/.cargo/registry` is allowed):
 
 `.aws`, `.azure`, `.cargo/credentials`, `.cargo/credentials.toml`, `.config/gcloud`, `.config/gh`, `.docker/config.json`, `.gem/credentials`, `.git-credentials`, `.gnupg`, `.gradle/gradle.properties`, `.kube`, `.m2/settings.xml`, `.netrc`, `.npmrc`, `.pypirc`, `.ssh`, `.terraform.d/credentials.tfrc.json`, and `.yarnrc.yml`.
 
@@ -298,7 +302,7 @@ Secret values never appear in error messages; errors name only the file or envir
 <Accordion title="SDK resume and blueprint error classes">
 All resume and blueprint errors carry stable `code`, `hint`, `retryable`, and JSON-safe `fields` and are exported from `@bastani/atomic`:
 
-- **Resume errors:** `ResumeNotFoundError` (`not-found`, reasons `local-storage-not-joined` / `shared-miss`), `ResumePreconditionError` (`preconditions-unmet`), `ResumeCatalogUnavailableError` (`catalog-unavailable`), `ResumeCatalogTimeoutError` (`catalog-timeout`), `GitUnavailableError`, `WorkspaceDriftError`, and `WorkspaceRestoreError` (`path-too-long`, `invalid-snapshot`), with `isResume*Error` guards. See [Resuming on another machine](/sdk/reference#resuming-on-another-machine) and [Worktree snapshot errors](/worktree-snapshots/reference#errors).
+- **Resume and snapshot errors:** `ResumeNotFoundError` (`not-found`, reasons `local-storage-not-joined` / `shared-miss`), `ResumePreconditionError` (`preconditions-unmet`), `ResumeCatalogUnavailableError` (`catalog-unavailable`), `ResumeCatalogTimeoutError` (`catalog-timeout`), `GitUnavailableError`, `WorkspaceRestoreError`, and `SnapshotError` (with `isResume*Error` and `isSnapshotError` guards). See [Resuming on another machine](/sdk/reference#resuming-on-another-machine) and [Worktree snapshot errors](/worktree-snapshots/reference#errors).
 - **Blueprint errors (`BlueprintError`):** Resuming never throws a `BlueprintError`—instead, builds record failures in `BlueprintBuildOutcome.failures` so the session still resumes with warnings:
   - `BlueprintInvalidError` (`code: "blueprint-invalid"`): invalid YAML or rule violation (`reason`: `yaml-syntax`, `not-a-mapping`, `invalid-shell`, `invalid-field`, `uses-in-maintenance`, `run-and-uses`, `missing-run-or-uses`, `with-without-uses`, `invalid-uses-reference`, `duplicate-platform`, `nested-includes`, `include-parent-path`, `duplicate-include`, or `post-build-not-global`).
   - `BlueprintStepFailedError` (`code: "blueprint-step-failed"`): step exited non-zero, stopped by a signal, or could not start (`exitStatus`, `signal`, `logPath`).
