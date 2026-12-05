@@ -10,6 +10,16 @@ description: "What's new in Atomic"
   The publish-release skill regenerates this page as part of preparing the release PR.
 */}
 
+<Update label="December 4, 2026" description="0.10.31-alpha.1">
+
+Atomic keeps Intercom responsive when brokers share PostgreSQL.
+
+**Intercom and storage**
+
+- **Stalled brokers release their locks.** PostgreSQL rolls back idle reservation transactions, and brokers process reservation changes and wake requests in batches, so peers spend less time waiting to send messages ([#7024](https://github.com/bastani-inc/atomic/pull/7024))
+
+</Update>
+
 <Update label="December 4, 2026" description="0.10.30">
 
 Atomic keeps ChatGPT usage numbers in `/usage` after requests that report none, keeps each workspace member's numbers private, and updates the bundled Impeccable skill.

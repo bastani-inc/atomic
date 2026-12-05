@@ -4,6 +4,8 @@ All notable changes to Atomic's Intercom extension, `@bastani/intercom`, are doc
 
 ## [Unreleased]
 
+## [0.10.31-alpha.1] - 2026-12-04
+
 ### Fixed
 
 - Restoring reservations now supersede, take wake requests, and consume matching rows in batches. Brokers sharing PostgreSQL spend fewer round trips holding the advisory lock, without changing reservation order or wake deduplication ([#7023](https://github.com/bastani-inc/atomic/issues/7023)).
