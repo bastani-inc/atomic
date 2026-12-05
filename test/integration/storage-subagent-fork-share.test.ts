@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { PerformanceObserver } from "node:perf_hooks";
 import { describe, test } from "vitest";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
 import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
@@ -22,7 +23,13 @@ import type {
 	SessionStore,
 	SessionWriteResult,
 } from "../../packages/coding-agent/src/core/storage/session/types.js";
-import { CPU_CLOCK_STEP_MS, watchEventLoopTurns } from "../../packages/coding-agent/test/helpers/event-loop-turns.js";
+import {
+	CPU_CLOCK_STEP_MS,
+	cpuMs,
+	type Interval,
+	turnBlockedMs,
+	type WatchedTurn,
+} from "../../packages/coding-agent/test/helpers/event-loop-turns.js";
 import { makeTempDirectory, removeTempDirectory } from "../helpers/runtime.js";
 import { storageBackends } from "../helpers/storage-backends.js";
 import { countStorageRoundTrips } from "../helpers/storage-round-trips.js";
@@ -48,25 +55,93 @@ const LABEL_INDEX = 250;
 /** The entries a parent appends in this process, one at a time, after it was created. */
 const APPENDED = 200;
 /**
- * The least a 25 MB entry's fingerprint holds the event loop for when it is taken in one go, the regression the
- * single-turn check of the 25 MB entry test catches: 65 to 78 ms on x64 cores.
+ * The least a 25 MB entry's fingerprint holds the event loop for when it is taken in one go: 65 to 78 ms on x64 cores,
+ * and down to 35 ms on a fast one. The typical-run check of the 25 MB entry test catches that regression on any machine;
+ * the single-run check catches it where it is slower.
  */
 const ONE_GO_FINGERPRINT_MS = 65;
 /**
- * The longest any one turn may seem to hold the event loop while a 25 MB entry's fingerprint is taken in the
- * background: half what the fingerprint holds it for in one go. Taken a slice a turn, the fingerprint holds no turn
- * past about 1.2 ms of CPU, but a turn is charged all the work it ran. A major collection of the test's heap takes up
- * to 12 ms of CPU, and the turn it ran in counts at its CPU time plus a step when the scheduler took the CPU outside the
- * collection's pause. On a CPU shared with another busy process, turns after the fingerprint was done were charged up
- * to 7.8 ms with no collection reported. A turn charged such work reached 10.1 ms on a loaded Linux CI runner. A coarse
- * CPU clock blurs a single turn too: Windows charges a thread a whole 15.6 ms step for each clock tick it is running
- * at, so a turn a preemption stretched across two ticks is charged two steps for a millisecond of work, and counts, at
- * its CPU time plus a step, as its whole wall time up to three steps (46.9 ms), still below the one go.
+ * The longest any one background fingerprint run may seem to hold the event loop: half what the fingerprint holds it
+ * for in one go. A run stops once a slice of about 1 ms has passed, but it is charged all the CPU time the thread used
+ * while it ran, and a VM can charge it time the hypervisor gave to another guest. A coarse CPU clock blurs a single run
+ * too: Windows charges a thread a whole 15.6 ms step for each clock tick it is running at, so a run counts, at its CPU
+ * time plus a step, as up to its whole wall time.
  */
-const ONE_TURN_LIMIT_MS = Math.max(ONE_GO_FINGERPRINT_MS / 2, 3 * CPU_CLOCK_STEP_MS);
-const FINGERPRINT_TURN_BUDGET_MS = 2 + CPU_CLOCK_STEP_MS;
-const FINGERPRINT_JITTER_BUDGET_MS = Math.max(12, 3 * CPU_CLOCK_STEP_MS);
-const BACKGROUND_FINGERPRINT_WINDOW_MS = 1_500;
+const ONE_RUN_LIMIT_MS = Math.max(ONE_GO_FINGERPRINT_MS / 2, 3 * CPU_CLOCK_STEP_MS);
+/**
+ * What a typical background fingerprint run may hold the event loop for: its 1 ms slice, the stride it was in when the
+ * slice ran out, and a step of the CPU clock. Half the fingerprint's time must go to runs no longer than it, so a few runs
+ * a busy machine stretched can't fail the test, while slices several times longer, or a fingerprint taken in a few large
+ * pieces, still do.
+ */
+const FINGERPRINT_RUN_BUDGET_MS = 2 + CPU_CLOCK_STEP_MS;
+
+/**
+ * The run length that half of all the runs' time went to runs no longer than. A run that found nothing to do weighs
+ * nothing, and a run a busy machine stretched weighs only its own share of the time.
+ */
+function typicalRunMs(runs: readonly number[]): number {
+	const sorted = [...runs].sort((a, b) => a - b);
+	const half = sorted.reduce((total, ms) => total + ms, 0) / 2;
+	let total = 0;
+	for (const ms of sorted) {
+		total += ms;
+		if (total >= half) return ms;
+	}
+	return 0;
+}
+
+/**
+ * Times each run of the background fingerprint work, which schedules itself with `setTimeout` one slice at a time, from
+ * now until `settled()` finds no run left to come. Only the runs' own callbacks are timed, so other work on the event
+ * loop (a collection between runs, the test runner's messages, a busy neighbour on the machine) never counts against
+ * them. Each run counts as `turnBlockedMs` counts a turn: its wall time less collections, at most its CPU time plus a
+ * clock step.
+ */
+function timeFingerprintRuns(): { settled(): Promise<number[]>; stop(): void } {
+	const schedule = globalThis.setTimeout;
+	const runs: WatchedTurn[] = [];
+	const collections: Interval[] = [];
+	const observer = new PerformanceObserver((list) => {
+		for (const entry of list.getEntries())
+			collections.push({ start: entry.startTime, end: entry.startTime + entry.duration });
+	});
+	observer.observe({ entryTypes: ["gc"] });
+	let scheduled = 0;
+	let idle: (() => void) | undefined;
+	globalThis.setTimeout = ((callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+		if (callback.name !== "takeFingerprints") return schedule(callback, delay, ...args);
+		scheduled++;
+		return schedule(() => {
+			scheduled--;
+			const start = performance.now();
+			const cpu = cpuMs();
+			try {
+				callback(...args);
+			} finally {
+				runs.push({ start, end: performance.now(), cpu: cpuMs() - cpu });
+				if (scheduled === 0) idle?.();
+			}
+		}, delay);
+	}) as typeof setTimeout;
+	const stop = () => {
+		globalThis.setTimeout = schedule;
+		observer.disconnect();
+	};
+	return {
+		async settled() {
+			if (scheduled > 0) await new Promise<void>((resolve) => (idle = resolve));
+			collections.push(
+				...observer
+					.takeRecords()
+					.map((entry) => ({ start: entry.startTime, end: entry.startTime + entry.duration })),
+			);
+			stop();
+			return runs.map((run) => turnBlockedMs(run, collections, CPU_CLOCK_STEP_MS));
+		},
+		stop,
+	};
+}
 
 /** A linear parent of `length` entries, with a label at `LABEL_INDEX` that marks an earlier entry. */
 function parentEntries(length: number): SessionEntry[] {
@@ -895,41 +970,40 @@ for (const backend of storageBackends) {
 			"background fingerprinting of a loaded 25 MB entry yields, and its fork still shares it (#6560)",
 			() =>
 				withBackendScope(backend, async (scope) => {
-					const writer = await SqlSessionStore.open(await scope.connect(), { prefix: scope.prefix });
-					await enable(writer);
-					const huge = `${Array.from({ length: 400_000 }, (_, i) => `row-${i} ${"x".repeat(52)}`).join("\n")}`;
-					await writer.create(header("big"), [
-						user("b1", null, "before", 1),
-						user("b2", "b1", huge, 2),
-						user("b3", "b2", "after", 3),
-					]);
-					await writer.close();
-					const database = await scope.connect();
-					const store = await SqlSessionStore.open(database, { prefix: scope.prefix });
-					// A load reads the entry whole, as a history:// read does; a resume leaves it in the store.
-					const loaded = await store.load("big");
-					const stopWatching = watchEventLoopTurns(FINGERPRINT_TURN_BUDGET_MS, ONE_TURN_LIMIT_MS);
-					await new Promise((resolve) => setTimeout(resolve, BACKGROUND_FINGERPRINT_WINDOW_MS));
-					const turns = await stopWatching();
-					const longest = Math.max(0, ...turns.blockedMs);
-					assert.ok(
-						longest <= ONE_TURN_LIMIT_MS,
-						`A fingerprint turn took ${longest} ms (limit ${ONE_TURN_LIMIT_MS} ms)`,
-					);
-					const overrun = turns.blockedMs.reduce(
-						(total, ms) => total + Math.max(0, ms - FINGERPRINT_TURN_BUDGET_MS),
-						0,
-					);
-					assert.ok(
-						overrun <= FINGERPRINT_JITTER_BUDGET_MS,
-						`Fingerprint turns went ${overrun} ms over their ${FINGERPRINT_TURN_BUDGET_MS} ms budget in total ` +
-							`(limit ${FINGERPRINT_JITTER_BUDGET_MS} ms across ${turns.count} turns)`,
-					);
-					const parent = await SessionManager.open(store, "big", CWD);
-					const clone = (await parent.forkTo(CWD, store)).getSessionId();
-					assert.deepEqual(await ownRows(database, scope.prefix, clone), []);
-					assert.deepEqual(await segments(database, scope.prefix, clone), [["big", 1, 3, 0]]);
-					assert.equal(loaded.entries.length, 3);
+					const fingerprints = timeFingerprintRuns();
+					try {
+						const writer = await SqlSessionStore.open(await scope.connect(), { prefix: scope.prefix });
+						await enable(writer);
+						const huge = `${Array.from({ length: 400_000 }, (_, i) => `row-${i} ${"x".repeat(52)}`).join("\n")}`;
+						await writer.create(header("big"), [
+							user("b1", null, "before", 1),
+							user("b2", "b1", huge, 2),
+							user("b3", "b2", "after", 3),
+						]);
+						await writer.close();
+						const database = await scope.connect();
+						const store = await SqlSessionStore.open(database, { prefix: scope.prefix });
+						// A load reads the entry whole, as a history:// read does; a resume leaves it in the store.
+						const loaded = await store.load("big");
+						const runs = await fingerprints.settled();
+						const longest = Math.max(0, ...runs);
+						assert.ok(
+							longest <= ONE_RUN_LIMIT_MS,
+							`A fingerprint run took ${longest} ms (limit ${ONE_RUN_LIMIT_MS} ms) in ${runs.length} runs`,
+						);
+						const typical = typicalRunMs(runs);
+						assert.ok(
+							typical <= FINGERPRINT_RUN_BUDGET_MS,
+							`Half the fingerprint's time went to runs of ${typical} ms or longer (budget ${FINGERPRINT_RUN_BUDGET_MS} ms) in ${runs.length} runs`,
+						);
+						const parent = await SessionManager.open(store, "big", CWD);
+						const clone = (await parent.forkTo(CWD, store)).getSessionId();
+						assert.deepEqual(await ownRows(database, scope.prefix, clone), []);
+						assert.deepEqual(await segments(database, scope.prefix, clone), [["big", 1, 3, 0]]);
+						assert.equal(loaded.entries.length, 3);
+					} finally {
+						fingerprints.stop();
+					}
 				}),
 			SERVER_TIMEOUT_MS,
 		);
