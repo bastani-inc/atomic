@@ -6,6 +6,30 @@ const WAITER_LOCK_WAIT_MS = 10_000;
 const concurrency = { kind: "serial", domain: "intercom_restoring_reservations" } as const;
 const poolerUrl = process.env.ATOMIC_TEST_PGBOUNCER_URL;
 
+for (const [configured, expected] of [
+	["4100ms", "4100ms"],
+	["1min", "5s"],
+] as const) {
+	test.skipIf(postgresSkipReason !== undefined)(
+		`a serial writer caps the configured idle timeout of ${configured} at ${expected} only for its transaction (#7023)`,
+		async () => {
+			await withPostgresDatabase(async (scope) => {
+				await scope.admin.exec(
+					`ALTER DATABASE ${scope.name} SET idle_in_transaction_session_timeout = '${configured}'`,
+				);
+				const db = await scope.open({ maxConnections: 1, readerMaxConnections: 0 });
+				const show = "SHOW idle_in_transaction_session_timeout";
+				assert.deepEqual(await db.transaction((tx) => tx.get(show), { concurrency }), {
+					idle_in_transaction_session_timeout: expected,
+				});
+				assert.deepEqual(await db.transaction((tx) => tx.get(show)), {
+					idle_in_transaction_session_timeout: configured,
+				});
+			});
+		},
+	);
+}
+
 for (const route of ["direct", "PgBouncer"] as const) {
 	test.skipIf(postgresSkipReason !== undefined || (route === "PgBouncer" && !poolerUrl))(
 		`a ${route} serial writer can proceed while an idle holder's callback is still paused (#7023)`,

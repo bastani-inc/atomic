@@ -118,8 +118,8 @@ export const DEFAULT_READER_MAX_CONNECTIONS = 2;
 const CLIENT_TIMEOUT_GRACE_MS = 5_000;
 const SERIAL_DOMAIN_IDLE_TIMEOUT_MS = 5_000;
 const BOUND_SERIAL_IDLE_SQL = `SELECT pg_catalog.set_config('idle_in_transaction_session_timeout',
-	LEAST(${SERIAL_DOMAIN_IDLE_TIMEOUT_MS}, NULLIF((SELECT setting::int FROM pg_catalog.pg_settings
-		WHERE name = 'idle_in_transaction_session_timeout'), 0))::text, true); `;
+	LEAST(${SERIAL_DOMAIN_IDLE_TIMEOUT_MS}, NULLIF(EXTRACT(EPOCH FROM
+		pg_catalog.current_setting('idle_in_transaction_session_timeout')::interval) * 1000, 0))::int::text, true); `;
 /** Sends the notifications of a JSON array of `[channel, payload]` pairs, as Oban sends many in one statement. */
 const NOTIFY_MANY_SQL = "SELECT pg_notify(notice ->> 0, notice ->> 1) FROM json_array_elements(?::json) AS notice";
 /** The conditional notify statement texts a database sends after their commit, at most. */
@@ -2035,9 +2035,10 @@ export async function openPostgresDatabase(options) {
 			// changes still go to disk within a moment, and any durable commit after it writes them first.
 			const relaxed =
 				begin.relaxedDurability === true && begin.readOnly !== true ? "SET LOCAL synchronous_commit = off; " : "";
-			const boundIdle = begin.readOnly !== true && concurrency.kind === "serial" && concurrency.domain !== undefined
-				? BOUND_SERIAL_IDLE_SQL
-				: "";
+			const boundIdle =
+				begin.readOnly !== true && concurrency.kind === "serial" && concurrency.domain !== undefined
+					? BOUND_SERIAL_IDLE_SQL
+					: "";
 			const client = await connect(from);
 			/** Whether the connection went back to the pool, which a read-only transaction's commit does as it is sent. */
 			let released = false;
@@ -2108,7 +2109,9 @@ export async function openPostgresDatabase(options) {
 			const sendCommit = (timeoutMs) =>
 				submit("", () => {
 					if (lost.has(client))
-						return Promise.reject(new PostgresConnectionFailure("not-sent", new Error("The connection closed before COMMIT was sent")));
+						return Promise.reject(
+							new PostgresConnectionFailure("not-sent", new Error("The connection closed before COMMIT was sent")),
+						);
 					begin.onCommit?.();
 					const answer = watched(client, () => client.query("COMMIT"), timeoutMs);
 					// The notifications go right behind the `COMMIT`, in the same round trip, in a transaction of their own
