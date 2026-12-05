@@ -536,20 +536,20 @@ atomic snapshots collect --dry-run
 # Delete unreferenced objects and superseded manifests older than 1 hour (default 3600 s)
 atomic snapshots collect
 
-# Use a shorter grace window (values under 1800 s require --force)
-atomic snapshots collect --grace 600 --force
+# Use a shorter grace window (values under 1800 s require --no-active-writers)
+atomic snapshots collect --grace 600 --no-active-writers
 ```
 
 Garbage collection follows these safety rules:
 
 - **Marks all live references:** Collection scans all chain heads, every retained generation in each chain's history, and every published prepared base (`bases/BASE_ID.json`), keeping every referenced chunk and compact base object alive.
 - **Prunes superseded manifests:** Collection removes superseded version-3 manifests past the grace window when their chain's live head is newer, while preserving every active generation's manifest.
-- **Respects server clocks and the grace window:** Object ages, re-stamps, and collection locks use the storage service's clock, not the local machine's clock. Passing `--grace` under `1800` seconds (half the 3600-second default) requires `--force` (safe only when no machine is actively saving; `--dry-run` doesn't require `--force`).
+- **Respects server clocks and the grace window:** Object ages, re-stamps, and collection locks use the storage service's clock, not the local machine's clock. Passing `--grace` under `1800` seconds (including `0`, half the 3600-second default) requires `--no-active-writers` (SDK `noActiveWriters: true`), an assertion by the caller that no snapshot save runs against this storage during collection (`--dry-run` doesn't require `--no-active-writers`).
 - **Retiring unused prepared bases:** Because published bases in `bases/` are kept live even before any snapshot uses them, retire an old prepared base by deleting its `bases/BASE_ID.json` metadata object (replace `BASE_ID` with the base identifier). The next `collect` run removes its compact data object after no manifest references it.
 
 ### Stores that can't refuse a stale delete
 
-Garbage collection deletes snapshot data only when the storage can refuse to delete an object that a running save just reused. Where it can't, `atomic snapshots collect` deletes nothing and tells you so; run `atomic snapshots collect --no-active-writers` while nothing is saving snapshots to that storage.
+Garbage collection deletes snapshot data only when the storage can refuse to delete an object that a running save just reused. Where it can't, `atomic snapshots collect` fails with `conditional-delete-unsupported`, deletes nothing, and tells you so; pass `--no-active-writers` (SDK `noActiveWriters: true`) only after stopping every writer saving snapshots to that storage (the same single override used for `--grace` under `1800` seconds).
 
 The following table shows which stores support collecting while sessions save:
 
@@ -656,6 +656,7 @@ Every snapshot storage failure returns a stable error code, describes what happe
 | `invalid-key` | No | An object key or identifier contained `..`, a leading `/`, a backslash, a NUL byte, or a symlink escaping local storage. | Keep keys and chain or base IDs strictly within allowed identifier characters and the configured prefix. |
 | `not-found` | No | The bucket, container, or object doesn't exist. | Create the bucket or container named in `snapshots.storage` before turning snapshots on. |
 | `precondition-failed` | No | A conditional write or delete encountered a concurrent modification (`HTTP 412`). | Handled internally by deduplication and garbage collection; retry if invoked directly through the SDK. |
+| `conditional-delete-unsupported` | No | The storage backend can't refuse a stale-precondition delete (such as Amazon S3 general-purpose buckets, MinIO, or `fake-gcs-server`), so `collect` deleted nothing. | Stop all active writers saving to this storage, then run `atomic snapshots collect --no-active-writers` (SDK `noActiveWriters: true`); see [Stores that can't refuse a stale delete](#stores-that-cant-refuse-a-stale-delete). |
 | `gc-active` | Yes | Another collector holds a non-expired garbage collection lock on this prefix. | Wait for the active `atomic snapshots collect` run to finish before starting another. |
 | `writer-expired` | No | A writer lease expired before commit. | Refresh the writer session and retry the save. |
 | `aborted` | No | The operation was canceled through an `AbortSignal`. | Retry when ready. |
