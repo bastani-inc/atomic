@@ -1627,12 +1627,29 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			}
 			// A separate, read-only base store: check the remote compact base before publishing a head that names it, even
 			// when the local cache already holds the base.
-			if (hasExternalBaseStore) {
-				await assertRemoteBaseIntact(baseStore, baseRef, {
-					baseCacheDir: config.baseCacheDir,
-					workDir: tempDir,
-					signal: options.signal,
-				});
+			if (hasExternalBaseStore && baseStoreOpts) {
+				const { cacheDir: _readThroughCache, ...originOpts } = baseStoreOpts;
+				const originStore = await openSnapshotObjectStore(originOpts);
+				try {
+					await assertRemoteBaseIntact(originStore, baseRef, {
+						baseCacheDir: config.baseCacheDir,
+						scope: sha256Bytes(
+							new TextEncoder().encode(
+								JSON.stringify({
+									url: originOpts.url,
+									credentialFile: originOpts.credentialFile ?? null,
+									credential: originOpts.credential ?? null,
+									encryption: originOpts.encryption ?? null,
+								}),
+							),
+						),
+						encrypted: originOpts.encryption?.mode === "aes-256-gcm",
+						workDir: tempDir,
+						signal: options.signal,
+					});
+				} finally {
+					await originStore.close().catch(() => {});
+				}
 			}
 		} else {
 			if (hasExternalBaseStore) {

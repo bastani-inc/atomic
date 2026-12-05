@@ -463,7 +463,7 @@ describe("one restore into an image at a time", () => {
 });
 
 describe("a save never names a base its storage can't rebuild", () => {
-	test("a compact base replaced in base storage by other bytes of the same size refuses the save", async () => {
+	async function splitBaseWorktree(extra: Record<string, unknown> = {}) {
 		const root = mkdtempSync(join(tmpdir(), "snap-ext-base-"));
 		tempDirs.push(root);
 		const baseStoreDir = join(root, "base-store");
@@ -476,47 +476,69 @@ describe("a save never names a base its storage can't rebuild", () => {
 			baseCacheDir: join(root, "bases"),
 			imageDir: join(root, "images"),
 			mountController: mount.controller,
+			...extra,
 		};
 		const agentDir = join(root, "agent");
 		const prepared = await prepareSnapshotBase({
 			imageSizeBytes: IMAGE_BYTES,
-			envHash: "sha256:ext-same-size",
+			envHash: "sha256:ext-base",
 			agentDir,
 			env: {},
 			snapshots: { on: true, storage: pathToFileURL(baseStoreDir).toString(), ...shared },
 		});
-		const split = {
+		const snapshots = {
 			on: true,
 			storage: pathToFileURL(docStoreDir).toString(),
 			baseStorage: pathToFileURL(baseStoreDir).toString(),
 			...shared,
 		};
-		const workA = join(root, "work-a");
+		const work = join(root, "work-a");
 		const init = await initSnapshotWorktree({
-			cwd: workA,
+			cwd: work,
 			baseId: prepared.base.baseId,
 			chain: "split",
 			agentDir,
 			env: {},
-			snapshots: split,
+			snapshots,
 		});
-		writeBlock(init.imagePath, BLOCK, 0x31);
-		assert.equal(
-			(await saveSnapshot({ cwd: workA, chain: "split", agentDir, env: {}, snapshots: split })).saved,
-			true,
-		);
+		const save = () => saveSnapshot({ cwd: work, chain: "split", agentDir, env: {}, snapshots });
+		return { compactPath: join(baseStoreDir, prepared.base.compactKey), image: init.imagePath, save };
+	}
 
-		const compactPath = join(baseStoreDir, prepared.base.compactKey);
-		const replaced = readFileSync(compactPath);
+	function replaceSameSize(path: string): void {
+		const replaced = readFileSync(path);
 		replaced[Math.floor(replaced.length / 2)] ^= 0xff;
-		writeFileSync(compactPath, replaced);
-		writeBlock(init.imagePath, BLOCK * 2, 0x32);
+		writeFileSync(path, replaced);
+	}
 
-		const saved = await saveSnapshot({ cwd: workA, chain: "split", agentDir, env: {}, snapshots: split });
+	test("a compact base replaced in base storage by other bytes of the same size refuses the save", async () => {
+		const env = await splitBaseWorktree();
+		writeBlock(env.image, BLOCK, 0x31);
+		assert.equal((await env.save()).saved, true);
+		replaceSameSize(env.compactPath);
+		writeBlock(env.image, BLOCK * 2, 0x32);
+
+		const saved = await env.save();
 
 		assert.equal(saved.saved, false);
 		if (saved.saved) throw new Error("unreachable");
 		assert.equal(saved.error.code, "corrupt");
 		assert.match(saved.error.message, /doesn't match its recorded SHA-256/u);
+	});
+
+	test("a warm read-through cache never vouches for base bytes that changed in base storage", async () => {
+		const cacheDir = mkdtempSync(join(tmpdir(), "snap-read-cache-"));
+		tempDirs.push(cacheDir);
+		const env = await splitBaseWorktree({ cacheDir });
+		writeBlock(env.image, BLOCK, 0x41);
+		assert.equal((await env.save()).saved, true);
+		replaceSameSize(env.compactPath);
+		writeBlock(env.image, BLOCK * 2, 0x42);
+
+		const saved = await env.save();
+
+		assert.equal(saved.saved, false);
+		if (saved.saved) throw new Error("unreachable");
+		assert.equal(saved.error.code, "corrupt");
 	});
 });
