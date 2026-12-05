@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { totalmem } from "node:os";
+import { parse } from "node:path";
 import { getHeapStatistics } from "node:v8";
 import { ENV_HEAP_MB, getEnvValue } from "../config.js";
 import { commandLineSetsHeapSize, engineHeapRuntimeArgs } from "../modes/interactive-engine/engine-heap.ts";
@@ -52,6 +53,13 @@ export function relaunchWithHeap(heapArgs: readonly string[], args: readonly str
 		stdio: "inherit",
 		env: { ...process.env, [HEAP_RELAUNCHED_ENV]: "1" },
 	});
+	// From here this process only waits for the child, so it leaves the folder it was started in: a snapshot save
+	// in the child detaches the worktree image, which a process whose current folder is inside it keeps busy.
+	try {
+		process.chdir(parse(process.execPath).root);
+	} catch {
+		// The process keeps its current folder.
+	}
 	for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => child.kill(signal));
 	child.on("error", (error) => {
 		process.stderr.write(`Failed to start Atomic with a larger heap: ${error.message}\n`);
