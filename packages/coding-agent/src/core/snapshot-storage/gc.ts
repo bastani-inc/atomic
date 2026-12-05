@@ -34,6 +34,8 @@ import {
 } from "./types.js";
 
 export const DEFAULT_SNAPSHOT_GRACE_SECONDS = 3600;
+/** Shortest grace `collect` accepts without `force`: the age past which writers re-stamp reused objects. */
+export const MIN_SAFE_SNAPSHOT_GRACE_SECONDS = DEFAULT_SNAPSHOT_GRACE_SECONDS / 2;
 export const DEFAULT_PUBLISH_CONCURRENCY = 32;
 const DEFAULT_GC_LOCK_TTL_SECONDS = 900;
 const SHA256_HEX = /^[0-9a-f]{64}$/u;
@@ -524,6 +526,12 @@ export interface CollectSnapshotStoreGarbageOptions {
 	readonly extraPinnedKeys?: ReadonlySet<string>;
 	/** Operator GC lock TTL in seconds. Default 900 s. */
 	readonly lockTtlSeconds?: number;
+	/**
+	 * Allow a grace shorter than `MIN_SAFE_SNAPSHOT_GRACE_SECONDS`. Writers re-stamp reused objects only when
+	 * they are older than that, so a shorter grace can delete an object a running save is about to publish.
+	 * Use it only when no save can be running.
+	 */
+	readonly force?: boolean;
 	readonly signal?: AbortSignal;
 }
 
@@ -601,6 +609,16 @@ export async function collectSnapshotStoreGarbage(
 		});
 	}
 	const dryRun = options.dryRun === true;
+	if (!dryRun && options.force !== true && graceSeconds < MIN_SAFE_SNAPSHOT_GRACE_SECONDS) {
+		throw new SnapshotStoreError({
+			code: "invalid-key",
+			storageUrl: store.url,
+			operation: "collectGarbage",
+			summary: `graceSeconds (${graceSeconds}) is below the minimum safe collection grace (${MIN_SAFE_SNAPSHOT_GRACE_SECONDS}s) while writers may be active`,
+			hint: "Wait for active saves to finish and pass force: true (--force) to collect anyway.",
+			retryable: false,
+		});
+	}
 	const lockTtlSeconds = Math.max(10, options.lockTtlSeconds ?? DEFAULT_GC_LOCK_TTL_SECONDS);
 
 	let ownLockKey: string | undefined;
