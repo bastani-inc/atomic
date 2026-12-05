@@ -1,27 +1,28 @@
 ---
 title: "@bastani/atomic-tui"
 sidebarTitle: "@bastani/atomic-tui"
-description: "Terminal UI framework with differential rendering, alternate-screen viewports, components, overlays, key handling, and images."
+description: "Build flicker-free interactive terminal UIs with differential rendering, alternate-screen viewports, overlays, keyboard and mouse input, and inline images."
 ---
 
-Minimal terminal UI framework with differential rendering and synchronized output for flicker-free interactive CLI applications (requires Node.js 24.20+). See [Standalone libraries](/libraries) for all standalone packages, or [Build TUI components](/tui) when writing Atomic extensions.
+Use `@bastani/atomic-tui` to build standalone interactive terminal user interfaces (TUIs) in TypeScript with differential rendering, CSI 2026 synchronized output, overlays, keyboard and mouse input, and inline images.
 
-## Installation
+If you're building custom UI inside an Atomic extension instead of a standalone CLI app, see [Build TUI components](/tui) and [TUI API reference](/tui/reference). For all published packages, see [Standalone libraries](/libraries).
+
+## Before you begin
+
+Make sure you have Node.js 24.20 or later. Inside an Atomic extension, you can import `@bastani/atomic-tui` without installing it.
+
+## Install the package
+
+Install `@bastani/atomic-tui` with npm:
 
 ```bash
 npm install @bastani/atomic-tui
 ```
 
-## Features
+## Build your first TUI app
 
-- **Interchangeable renderers:** Shared `TUI` interface with main-screen (`TuiMainScreen`) and alternate-screen (`TuiAltScreen`) implementations.
-- **Differential rendering & synchronized output:** Updates only changed lines or viewport rows inside CSI 2026 synchronized frames.
-- **Application-owned scrolling:** Alternate-screen viewports support mouse, trackpad, scrollbar dragging, and keyboard navigation.
-- **Bracketed paste & autocomplete:** Compact paste markers for pastes over 10 lines plus slash-command and file-path completion.
-- **Built-in components:** `Text`, `TruncatedText`, `Input`, `Editor`, `Markdown`, `Loader`, `CancellableLoader`, `SelectList`, `SettingsList`, `MouseRegion`, `Spacer`, `Image`, `Box`, `Container`, `WindowedContainer`, `VStack`, `HStack`, and `ScrollView`.
-- **Inline images:** Renders PNG, JPEG, GIF, and WebP images in terminals supporting Kitty or iTerm2 graphics protocols.
-
-## Quick start
+The following example creates a main-screen TUI with a greeting, an interactive multi-line `Editor`, and a `Ctrl+C` exit handler:
 
 ```typescript
 import {
@@ -60,7 +61,7 @@ tui.addChild(editor);
 // Focus the editor so it receives keyboard input
 tui.setFocus(editor);
 
-// In raw mode Ctrl+C does not send SIGINT, so intercept it to exit
+// In raw mode Ctrl+C doesn't send SIGINT, so handle it explicitly
 tui.addInputListener((data) => {
   if (matchesKey(data, Key.ctrl("c"))) {
     tui.stop();
@@ -71,22 +72,33 @@ tui.addInputListener((data) => {
 tui.start();
 ```
 
+Run the script in a terminal, type a message, and press **Enter** to see your text appended. Press **Ctrl+C** to restore the terminal and exit.
+
 ## Core API
 
-### TUI interface and renderers
+`@bastani/atomic-tui` separates the renderer (`TuiMainScreen` or `TuiAltScreen`), component contracts (`Component` and `Focusable`), color helpers, overlays, and mouse handling so you can compose terminal apps cleanly.
 
-`TUI` is the shared interface for component management, focus, overlays, input, lifecycle, terminal queries, and rendering. Choose a concrete renderer when constructing the app:
+### Choose a renderer
 
-- `new TuiMainScreen(terminal, showHardwareCursor?, logDirectory?)` renders into the main terminal buffer and preserves terminal scrollback.
-- `new TuiAltScreen(terminal, showHardwareCursor?, logDirectory?, options?)` renders a fixed-height viewport in the alternate terminal buffer with application-owned scrolling. When stopped, it restores the main buffer and prints the complete final document.
+`TUI` is the shared interface for component trees, focus, overlays, input listeners, terminal queries, and rendering. Pick one of two concrete renderers:
+
+- **`new TuiMainScreen(terminal, showHardwareCursor?, logDirectory?)`:** Renders into the main terminal buffer and preserves native terminal scrollback. It outputs all lines on the first render without clearing scrollback, clears and re-renders on width changes or edits outside the viewport, and otherwise updates from the first changed line down.
+- **`new TuiAltScreen(terminal, showHardwareCursor?, logDirectory?, options?)`:** Renders a fixed-height viewport in the alternate terminal buffer with application-owned scrolling, hover-expanding draggable scrollbars, OSC 133 prompt jumps, OSC 8 clickable links, drag-to-select with auto-scroll and OSC 52 copy, and Kitty image cropping. When stopped, it restores the main buffer and prints the complete final document.
+
+Both renderers wrap frames in CSI 2026 synchronized output (`\x1b[?2026h` ... `\x1b[?2026l`) for flicker-free updates.
 
 <Note>
-In `new TuiAltScreen(terminal, showHardwareCursor?, logDirectory?, options?)`, `options` (`TuiAltScreenOptions`) is the **fourth** positional argument—pass `undefined` for `showHardwareCursor` and `logDirectory` when you want defaults:
+In `new TuiAltScreen(terminal, showHardwareCursor?, logDirectory?, options?)`, `options` (`TuiAltScreenOptions`) is the **fourth** positional argument. Pass `undefined` for `showHardwareCursor` and `logDirectory` to keep their defaults:
 
 ```typescript
-const tui = new TuiAltScreen(terminal, undefined, undefined, { mouse: true, wheelScrollLines: "auto" });
+const tui = new TuiAltScreen(terminal, undefined, undefined, {
+  mouse: true,
+  wheelScrollLines: "auto",
+});
 ```
 </Note>
+
+The following snippet shows common `TUI` lifecycle methods:
 
 ```typescript
 import { type TUI, TuiAltScreen, TuiMainScreen } from "@bastani/atomic-tui";
@@ -107,18 +119,18 @@ tui.onDebug = () => console.log("Debug triggered");
 
 ### Debug logging and escape timing
 
-Four environment variables control standalone TUI diagnostics and escape-key timing (legacy `PI_*` aliases work when `ATOMIC_*` is unset):
+Four environment variables control standalone TUI diagnostics and escape-key timing (legacy `PI_*` names also work when the `ATOMIC_*` variable is unset):
 
 | Variable | Behavior |
 | --- | --- |
-| `ATOMIC_TUI_WRITE_LOG` | Captures raw ANSI bytes written to stdout (file path, or a directory path for one `tui-<timestamp>-<pid>.log` per process). |
+| `ATOMIC_TUI_WRITE_LOG` | Captures raw ANSI bytes written to stdout. Pass a file path, or a directory path to write one `tui-<timestamp>-<pid>.log` file per process. |
 | `ATOMIC_TUI_DEBUG=1` | Writes main-screen render snapshots to `/tmp/tui/render-<timestamp>-<random>.log` (`TuiMainScreen` only, not `TuiAltScreen`). |
-| `ATOMIC_TUI_DEBUG_REDRAW=1` | Logs main-screen full-redraw triggers to `<logDirectory>/pi-tui-debug.log` (`TuiMainScreen` only; requires `logDirectory` in the constructor; the `pi-` filename prefix is intentional). |
-| `ATOMIC_TUI_ESC_TIMEOUT` | Wait in milliseconds after a lone `ESC` byte before dispatching `Escape` instead of a legacy `Alt`/escape sequence. Defaults to `10` ms locally, `100` ms when `SSH_CONNECTION` or `SSH_TTY` is set. |
+| `ATOMIC_TUI_DEBUG_REDRAW=1` | Logs main-screen full-redraw triggers to `LOG_DIR/pi-tui-debug.log` (`TuiMainScreen` only; requires `logDirectory` in the constructor; the `pi-` filename prefix is intentional). |
+| `ATOMIC_TUI_ESC_TIMEOUT` | Milliseconds to wait after a lone `ESC` byte before dispatching `Escape` instead of a legacy `Alt` or escape sequence. Defaults to `10` ms locally, or `100` ms when `SSH_CONNECTION` or `SSH_TTY` is set. |
 
-### Colors and terminal styles
+### Style text and mix colors
 
-Colors are values that can be parsed, converted, or mixed before rendering:
+Colors are values you can parse, convert, and mix before rendering:
 
 ```typescript
 import {
@@ -142,11 +154,11 @@ const text = styleText(
 );
 ```
 
-`Color` represents an indexed ANSI color, an sRGB color, or an OKLCH color. Every color converts to sRGB so `mixColors()` always works (ANSI indices `0`–`15` approximate the user's terminal palette). `styleText()` emits truecolor or 256-color ANSI codes based on the requested terminal mode.
+`Color` represents an indexed ANSI color, an sRGB color, or an OKLCH color. Every color converts to sRGB so `mixColors()` always works (ANSI indices `0`–`15` approximate the terminal palette). `styleText()` emits truecolor or 256-color ANSI codes based on the terminal color mode.
 
 `parseColor()` also accepts OKHSL strings (`okhsl(250 60% 55%)` or `okhsl(250 0.6 0.55)`, with an optional `deg` unit on hue). Use `okhslColor(h, s, l)` and `colorToOkhsl()` in code; OKHSL colors stay inside the sRGB gamut and convert to sRGB on creation.
 
-Because OKLCH conversions are not cached, convert repeated colors once and reuse the resulting sRGB or ANSI sequence:
+Because OKLCH conversions aren't cached, convert repeated colors once and reuse the resulting sRGB color or ANSI escape string:
 
 ```typescript
 const { r, g, b } = colorToRgb(mixColors(accent, background, 0.2));
@@ -154,9 +166,9 @@ const foreground = rgbColor(r, g, b);
 const foregroundCode = foregroundAnsi(foreground, getTerminalColorMode());
 ```
 
-### Alternate-screen viewport layouts
+### Build alternate-screen viewport layouts
 
-`TuiAltScreen` supports explicit terminal-height layouts built with `VStack`, `HStack`, and `ScrollView` (unavailable on `TuiMainScreen`, where the terminal owns scrollback):
+`TuiAltScreen` supports fixed-height terminal layouts built with `VStack`, `HStack`, and `ScrollView` (not available on `TuiMainScreen`, where the terminal owns scrollback):
 
 ```typescript
 import {
@@ -196,32 +208,32 @@ if (isViewportTUI(tui)) {
 }
 ```
 
-Stack entries accept `basis`, `grow`, `shrink`, `minSize`, `maxSize`, and responsive `visible` callbacks. Mouse-wheel input targets the scroll view under the pointer and chains unused delta to outer scroll views by default. The primary scroll view handles alternate-screen keyboard scrolling, OSC 133 prompt jumps, and built-in transcript search (`Ctrl+Shift+F`, with `Enter`/`Ctrl+G` next, `Shift+Enter`/`Ctrl+Shift+G` previous, `Escape` close).
+Stack entries accept `basis`, `grow`, `shrink`, `minSize`, `maxSize`, and responsive `visible` callbacks. Mouse-wheel input targets the scroll view under the pointer and chains unused delta to outer scroll views by default. The primary scroll view handles alternate-screen keyboard scrolling, OSC 133 prompt jumps, and built-in transcript search (**Ctrl+Shift+F**, with **Enter** / **Ctrl+G** for next match, **Shift+Enter** / **Ctrl+Shift+G** for previous match, and **Escape** to close).
 
-**`TuiAltScreenOptions` summary:**
+The following table summarizes `TuiAltScreenOptions`:
 
 | Option | Type | Description |
 | --- | --- | --- |
-| `wheelScrollLines` | `number \| "auto"` | Logical lines moved per wheel event (default `1`; `"auto"` accelerates fast spins; Alt+wheel moves 5x). |
-| `mouse` | `boolean` | Capture mouse events for scrolling and application-owned text selection (default `true`). |
-| `copyOnSelect` | `boolean` | Automatically copy dragged selections on mouse release (default `true`). |
+| `wheelScrollLines` | `number \| "auto"` | Logical lines moved per wheel event (default `1`; `"auto"` accelerates fast spins; **Alt+wheel** moves 5x). |
+| `mouse` | `boolean` | If true, captures mouse events for scrolling and application-owned text selection. Default: `true`. |
+| `copyOnSelect` | `boolean` | If true, copies dragged selections automatically on mouse release. Default: `true`. |
 | `copySelection` | `(text: string) => Promise<boolean \| string>` | Custom system clipboard writer; falls back to OSC 52 when omitted. |
 | `openUrl` | `(url: string) => void` | Handler invoked when clicking an OSC 8 hyperlink. |
 | `onRightClickPaste` | `() => void` | Secondary-button paste handler (Windows). |
-| `searchMatchStyle` / `searchCurrentMatchStyle` | `(text: string) => string` | Highlighters for transcript search matches and the active match. |
-| `searchNavigationButtonStyle` | `(text: string, hovered: boolean) => string` | Styling callback for the search panel's previous/next buttons. |
-| `scrollToEndIndicator` | `() => string` | Clickable jump-to-end indicator shown when scrolled away from the bottom of a `follow: "end"` primary scroll view. |
+| `searchMatchStyle`, `searchCurrentMatchStyle` | `(text: string) => string` | Highlighters for transcript search matches and the active match. |
+| `searchNavigationButtonStyle` | `(text: string, hovered: boolean) => string` | Styling callback for the search panel's previous and next buttons. |
+| `scrollToEndIndicator` | `() => string` | Clickable jump-to-end label shown when scrolled away from the bottom of a `follow: "end"` primary scroll view. |
 | `scrollPinnedPrompt` | `{ isPrompt, render }` | Pins matching prompt rows at the top of the scroll viewport. |
 
-Layout geometry rebuilds per frame while retaining stateful components and their rendered-line caches. Calling `render(width)` directly on layout components produces an unbounded document (also used when `TuiAltScreen` stops and prints to the main buffer).
+Layout geometry rebuilds per frame while retaining stateful components and their line caches. Calling `render(width)` directly on layout components produces an unbounded document (the same path `TuiAltScreen` uses when it stops and prints to the main buffer).
 
-### Overlays
+### Display overlays
 
-Overlays render floating components on top of existing content:
+Overlays render floating components on top of existing content. Call `tui.showOverlay()` and control the overlay through the returned `OverlayHandle`:
 
 ```typescript
 const handle = tui.showOverlay(component, {
-  // Sizing: number or percentage string
+  // Sizing: column count or percentage string
   width: "80%",
   minWidth: 40,
   maxHeight: "50%",
@@ -231,7 +243,7 @@ const handle = tui.showOverlay(component, {
   offsetX: 2,
   offsetY: -1,
 
-  // Margin clamping from terminal edges
+  // Margin clamping from terminal edges (or a single number for all sides)
   margin: { top: 1, right: 2, bottom: 1, left: 2 },
 
   // Responsive visibility evaluated each frame
@@ -251,14 +263,14 @@ handle.isFocused();
 handle.getBounds();                        // Last rendered terminal-relative bounds
 
 tui.hideOverlay(); // Hide topmost overlay
-tui.hasOverlay();  // Check if any visible overlay is active
+tui.hasOverlay();  // Check whether any visible overlay is active
 ```
 
-A focused visible overlay reclaims input after temporary non-overlay replacement UI closes; use `handle.unfocus({ target })` to send input elsewhere while keeping the overlay visible.
+A focused visible overlay reclaims input after temporary non-overlay replacement UI closes; call `handle.unfocus({ target })` to send input elsewhere while keeping the overlay visible.
 
 ### Component interface
 
-All components implement:
+Every component implements the `Component` interface:
 
 ```typescript
 interface Component {
@@ -275,18 +287,20 @@ interface Component {
 }
 ```
 
+The following table describes each `Component` member:
+
 | Member | Description |
 | --- | --- |
-| `render(width)` | Returns one string per line. Each line **must not exceed `width`** or the TUI throws an error; use `truncateToWidth()` or `wrapTextWithAnsi()`. |
-| `renderSized?(width, height)` | Optional sized renderer invoked instead of `render()` when a layout slot allocates a fixed row height. |
-| `handleInput?(data)` | Receives raw keyboard input (including ANSI/Kitty escape sequences) while focused. |
+| `render(width)` | Returns one string per rendered line. Every line must fit within `width` display columns or the TUI throws an error; use `truncateToWidth()` or `wrapTextWithAnsi()`. |
+| `renderSized?(width, height)` | Optional sized renderer called instead of `render()` when a layout slot allocates a fixed row height. |
+| `handleInput?(data)` | Receives raw keyboard input (including ANSI and Kitty escape sequences) while focused. |
 | `handleMouse?(event)` | Receives normalized pointer input targeted at the component in `TuiAltScreen`. |
-| `paintedRowKey?(row)` | Optional stable identity for what the last render drew on `row`, so press and release become a click only when both hit the same item across repaints. |
-| `selectionTextMayChangeOnReplay` | Set `true` on a `WindowedContainer` child whose text cannot be recreated from saved input, keeping selected fragments in memory until dismissed. |
-| `historyReplayable` | Set `true` on a component that can be evicted offscreen and recreated from saved input without losing state. |
-| `wantsKeyRelease` | When `true`, receives Kitty key release events in `handleInput()`. Default: `false`. |
-| `capturesViewportInput` | When `true` on the focused component, `TuiAltScreen` forwards viewport navigation keys (`tui.altScreen.pageUp`, `pageDown`, `halfPageUp`, `halfPageDown`, `lineUp`, `lineDown`, `previousPrompt`, `nextPrompt`, `top`, `bottom`) to the component instead of scrolling the viewport (search keys `tui.altScreen.search*` remain handled by `TuiAltScreen`). `SelectList`, `SettingsList`, and `Editor` (while autocomplete is open) set this flag. |
-| `invalidate()` | Required. Clears cached render state so the next `render()` rebuilds cleanly. |
+| `paintedRowKey?(row)` | Returns a stable identity for what the last render drew on `row`, so press and release count as a click only when both hit the same item across repaints. |
+| `selectionTextMayChangeOnReplay` | If true on a `WindowedContainer` child whose text can't be recreated from saved input, keeps selected fragments in memory until dismissed. |
+| `historyReplayable` | If true, lets `WindowedContainer` evict the component offscreen and recreate it from saved input without losing state. |
+| `wantsKeyRelease` | If true, delivers Kitty key release events to `handleInput()`. Default: `false`. |
+| `capturesViewportInput` | If true while focused, `TuiAltScreen` forwards viewport navigation keys (`tui.altScreen.pageUp`, `pageDown`, `halfPageUp`, `halfPageDown`, `lineUp`, `lineDown`, `previousPrompt`, `nextPrompt`, `top`, `bottom`) to the component instead of scrolling the viewport (search keys `tui.altScreen.search*` remain handled by `TuiAltScreen`). `SelectList`, `SettingsList`, and `Editor` (while autocomplete is open) set this flag. |
+| `invalidate()` | Clears cached render state so the next `render()` rebuilds cleanly. Required on every component. |
 
 For selectable lists that set `capturesViewportInput = true`, use `getSelectPageIndex()` to compute page jumps cleanly:
 
@@ -294,20 +308,28 @@ For selectable lists that set `capturesViewportInput = true`, use `getSelectPage
 import { getKeybindings, getSelectPageIndex } from "@bastani/atomic-tui";
 
 // Returns the next clamped index on tui.select.pageUp / tui.select.pageDown,
-// or undefined for any other key (returns 0 on an empty list, so guard itemCount > 0).
-const nextIndex = getSelectPageIndex(getKeybindings(), data, selectedIndex, items.length, maxVisible);
+// or undefined for any other key (returns 0 on an empty list, so guard items.length > 0).
+const nextIndex = getSelectPageIndex(
+  getKeybindings(),
+  data,
+  selectedIndex,
+  items.length,
+  maxVisible,
+);
 if (nextIndex !== undefined && items.length > 0) {
   selectedIndex = nextIndex;
 }
 ```
 
-The TUI appends a full SGR reset and OSC 8 reset at the end of every rendered line, so styles never leak across lines; reapply styles per line or use `wrapTextWithAnsi()`.
+The TUI appends a full SGR reset and OSC 8 reset at the end of every rendered line so styles never leak across lines; reapply styles per line or use `wrapTextWithAnsi()`.
 
-### Mouse input
+### Handle mouse input
 
-`TuiAltScreen` normalizes SGR mouse input and hit-tests components and overlays (`TuiMainScreen` does not capture mouse input). Events include component-local `x`/`y`, absolute `screenX`/`screenY`, bounds, button, modifiers, `clickCount` (`1`, `2`, or `3`), and wheel delta.
+`TuiAltScreen` normalizes SGR mouse input and hit-tests components and overlays (`TuiMainScreen` doesn't capture mouse input). Events include component-local `x`/`y`, absolute `screenX`/`screenY`, bounds, button, modifiers, `clickCount` (`1`, `2`, or `3`), and wheel delta.
 
 `isPointerIdle()` returns `true` when no selection, press, drag, pending single click, or search depends on row positions. `onViewportChange(listener)` fires at most once per event-loop turn after input, deferred clicks, or painted frames, and returns an unsubscribe function.
+
+The following example handles left clicks, presses, and drags in `handleMouse()`:
 
 ```typescript
 import type { TuiMouseEvent, TuiMouseEventResult } from "@bastani/atomic-tui";
@@ -328,36 +350,45 @@ handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 }
 ```
 
-- `handled`: suppresses renderer fallback behavior.
-- `capture`: routes subsequent drag and release events to the same component.
-- `focus`: requests keyboard focus.
-- `render`: overrides default repainting (press, click, drag, and wheel repaint by default; move and release do not).
-- `whenSingleClick` / `onSingleClickCancel`: defers a single-click action until `MULTI_CLICK_INTERVAL_MS` (`500` ms) elapses without a second press at the same spot (so double-clicks can select text without triggering single-click toggles). Capture item identity rather than screen coordinates and read mutable state inside the callback; hiding or removing an overlay cancels its pending single click.
+`TuiMouseEventResult` fields control how the renderer responds:
 
-Unhandled gestures keep alternate-screen defaults: wheel scrolls the nearest `ScrollView` (chaining unused delta), primary drags select text, OSC 8 links open before parent click handlers, and right-click runs `onRightClickPaste`. Wrap any component with `new MouseRegion(content, handler)` to add mouse handling without changing its rendering.
+- **`handled`:** Suppresses renderer fallback behavior.
+- **`capture`:** Routes subsequent drag and release events to the same component.
+- **`focus`:** Requests keyboard focus for the component.
+- **`render`:** Overrides default repainting (press, click, drag, and wheel repaint by default; move and release don't).
+- **`whenSingleClick` and `onSingleClickCancel`:** Defers a single-click action until `MULTI_CLICK_INTERVAL_MS` (`500` ms) elapses without a second press at the same spot, letting double-clicks select text without triggering single-click toggles. Capture item identity rather than screen coordinates and read mutable state inside the callback; hiding or removing an overlay cancels its pending single click.
+
+Unhandled gestures keep alternate-screen defaults: wheel events scroll the nearest `ScrollView` (chaining unused delta), primary drags select text, OSC 8 links open before parent click handlers, and right-click runs `onRightClickPaste`. Wrap any component with `new MouseRegion(content, handler)` to add mouse handling without changing its rendering.
 
 ### Focusable interface (IME support)
 
-Components displaying a text cursor that need IME (Input Method Editor) candidate-window positioning should implement `Focusable`:
+Components displaying a text cursor that need Input Method Editor (IME) candidate-window positioning must implement `Focusable` and emit `CURSOR_MARKER` right before `renderFakeCursor()`:
 
 ```typescript
-import { CURSOR_MARKER, type Component, type Focusable, renderFakeCursor } from "@bastani/atomic-tui";
+import {
+  CURSOR_MARKER,
+  type Component,
+  type Focusable,
+  renderFakeCursor,
+} from "@bastani/atomic-tui";
 
 class MyInput implements Component, Focusable {
-  focused = false; // Set by TUI when focus changes
+  focused = false; // Updated by TUI when focus changes
 
   render(_width: number): string[] {
     const marker = this.focused ? CURSOR_MARKER : "";
-    return [`> ${beforeCursor}${marker}${renderFakeCursor(atCursor)}${afterCursor}`];
+    return [
+      `> ${beforeCursor}${marker}${renderFakeCursor(atCursor)}${afterCursor}`,
+    ];
   }
 
   invalidate(): void {}
 }
 ```
 
-When a `Focusable` component has focus, TUI locates `CURSOR_MARKER`, positions the hardware terminal cursor there, and shows the hardware cursor only when `showHardwareCursor` is enabled (hiding the directly following `renderFakeCursor()` reverse-video cell so only the real cursor renders). Built-in `Editor` and `Input` implement `Focusable` automatically.
+When a `Focusable` component has focus, the renderer locates `CURSOR_MARKER`, positions the hardware terminal cursor there, and shows the hardware cursor when `showHardwareCursor` is enabled (hiding the directly following `renderFakeCursor()` reverse-video cell so only the real cursor appears). Built-in `Editor` and `Input` implement `Focusable` automatically.
 
-Container components wrapping an `Input` or `Editor` must also implement `Focusable` and propagate `focused` to their child input so IME candidate windows position accurately:
+Container components wrapping an `Input` or `Editor` must also implement `Focusable` and propagate `focused` down to their child input so IME candidate windows stay positioned accurately:
 
 ```typescript
 import { Container, type Focusable, Input } from "@bastani/atomic-tui";
@@ -383,7 +414,9 @@ class SearchDialog extends Container implements Focusable {
 
 ## Built-in components
 
-### Container
+`@bastani/atomic-tui` includes layout containers, text displays, interactive editors, loaders, pickers, and inline image rendering.
+
+### `Container`
 
 Groups child components vertically:
 
@@ -393,89 +426,103 @@ container.addChild(component);
 container.removeChild(component);
 ```
 
-### WindowedContainer
+### `WindowedContainer`
 
-Virtualized vertical container for large transcripts inside `ScrollView`. Keeps only visible children mounted in memory and materializes or evicts off-screen rows on demand while respecting `historyReplayable` and `selectionTextMayChangeOnReplay`.
+Virtualized vertical container for large transcripts inside `ScrollView`. It keeps only visible children mounted in memory and materializes or evicts off-screen rows on demand while respecting `historyReplayable` and `selectionTextMayChangeOnReplay`.
 
-Key supporting contracts exported alongside `WindowedContainer`:
+The following table lists the supporting contracts exported alongside `WindowedContainer`:
 
 | Type | Purpose |
 | --- | --- |
-| `HistorySource` | `{ readonly last: number; read(from, to, width): Promise<readonly HistoryRowsBlock[]> }` — supplies unmounted saved rows on demand (for scrolling and fullscreen copy across evicted history). |
+| `HistorySource` | `{ readonly last: number; read(from, to, width): Promise<readonly HistoryRowsBlock[]> }` — supplies unmounted saved rows on demand for scrolling and full-screen copy across evicted history. |
 | `WindowRequest` | `{ width, top, moved?, exact?, height, followEnd, requestRender }` — viewport request passed by `ScrollView` to compute a visible row window. |
 | `WindowRows` | Virtualized row accessor (`length`, `at(index)`, plus optional row tracking and history inspection hooks) returned for a layout frame. |
 | `WindowLayout` | Extends `WindowRows` with the resolved `top` offset for the frame. |
 
-### Box
+### `Box`
 
-Container applying padding and optional background styling to all children:
+Applies horizontal padding, vertical padding, and an optional background function to all children:
 
 ```typescript
-import { Box, getTerminalColorMode, parseColor, styleText, Text } from "@bastani/atomic-tui";
+import {
+  Box,
+  getTerminalColorMode,
+  parseColor,
+  styleText,
+  Text,
+} from "@bastani/atomic-tui";
 
 const mode = getTerminalColorMode();
 const bgGray = (s: string) => styleText(s, { bg: parseColor("#30343c") }, mode);
 const bgBlue = (s: string) => styleText(s, { bg: parseColor("#1e3a5f") }, mode);
 
 const box = new Box(
-  1,      // paddingX (default: 1)
-  1,      // paddingY (default: 1)
-  bgGray, // optional background function
+  1, // paddingX (default: 1)
+  1, // paddingY (default: 1)
+  bgGray, // Optional background function
 );
 box.addChild(new Text("Content"));
-box.setBgFn(bgBlue); // update background dynamically
+box.setBgFn(bgBlue); // Update background dynamically
 ```
 
-### Text
+### `Text`
 
-Multi-line text with word wrapping, padding, and optional background function:
+Renders multi-line text with word wrapping, padding (defaults: `paddingX = 1`, `paddingY = 1`), and an optional background function:
 
 ```typescript
-import { getTerminalColorMode, parseColor, styleText, Text } from "@bastani/atomic-tui";
+import {
+  getTerminalColorMode,
+  parseColor,
+  styleText,
+  Text,
+} from "@bastani/atomic-tui";
 
 const mode = getTerminalColorMode();
 const bgGray = (s: string) => styleText(s, { bg: parseColor("#30343c") }, mode);
 const bgBlue = (s: string) => styleText(s, { bg: parseColor("#1e3a5f") }, mode);
 
-const text = new Text("Hello World", 1, 1, bgGray);
+const text = new Text("Hello world", 1, 1, bgGray);
 text.setText("Updated text");
 text.setCustomBgFn(bgBlue);
 ```
 
-### TruncatedText
+### `TruncatedText`
 
-Single-line text that truncates to viewport width (useful for headers and status bars):
+Renders single-line text truncated to the viewport width, useful for headers and status bars:
 
 ```typescript
 const truncated = new TruncatedText(
-  "This is a very long line that will be truncated...",
+  "This is a very long line that truncates to fit the terminal width...",
   0, // paddingX (default: 0)
   0, // paddingY (default: 0)
 );
 ```
 
-### Input
+### `Input`
 
-Single-line text input with horizontal scrolling (click to position cursor and focus in `TuiAltScreen`):
+Single-line text input with horizontal scrolling, optional `InputOptions` (`prompt`, `placeholder`, `placeholderStyle`), and click-to-position cursor and focus in `TuiAltScreen`:
 
 ```typescript
-const input = new Input();
+const input = new Input({ placeholder: "Search..." });
 input.onSubmit = (value) => console.log(value);
 input.setValue("initial");
 input.getValue();
 ```
 
-Supports `Enter` (submit), `Ctrl+A`/`Ctrl+E` (line start/end), `Ctrl+W`/`Alt+Backspace` (delete word back), `Ctrl+U`/`Ctrl+K` (delete to start/end), `Ctrl+Left`/`Right` or `Alt+Left`/`Right` (word jump), and standard cursor editing.
+`Input` supports **Enter** (submit), **Ctrl+A**/**Ctrl+E** (line start and end), **Ctrl+W**/**Alt+Backspace** (delete previous word), **Ctrl+U**/**Ctrl+K** (delete to start and end), **Ctrl+Left**/**Right** or **Alt+Left**/**Right** (word jump), and standard cursor editing.
 
-### Editor
+### `Editor`
 
-Multi-line text editor with autocomplete, paste markers (over 10 lines), history, click-to-position cursor, and height-aware scrolling:
+Multi-line text editor with autocomplete, compact paste markers (for pastes over 10 lines or 1,000 characters), prompt history, click-to-position cursor, and height-aware scrolling:
 
 ```typescript
 interface EditorTheme {
   borderColor: (str: string) => string;
   selectList: SelectListTheme;
-  autocompleteHint?: (entries: readonly EditorAutocompleteHintEntry[], width: number) => string;
+  autocompleteHint?: (
+    entries: readonly EditorAutocompleteHintEntry[],
+    width: number,
+  ) => string;
 }
 
 interface EditorOptions {
@@ -483,24 +530,24 @@ interface EditorOptions {
   autocompleteMaxVisible?: number; // Maximum visible autocomplete rows
 }
 
-const editor = new Editor(tui, theme, options?);
+const editor = new Editor(tui, theme, options);
 editor.onSubmit = (text) => console.log(text);
 editor.onChange = (text) => console.log("Changed:", text);
 editor.disableSubmit = true;
 editor.setAutocompleteProvider(provider);
-editor.borderColor = (s) => `\x1b[34m${s}\x1b[0m`; // update border color dynamically
+editor.borderColor = (s) => `\x1b[34m${s}\x1b[0m`; // Update border color dynamically
 editor.setPaddingX(1);
 editor.getPaddingX();
-editor.getHistory(); // past prompts, newest first
+editor.getHistory(); // Past prompts, newest first
 ```
 
-`autocompleteHint` draws one line below an open completion menu, using `resolvedKeys` when provided (including an empty array when outer shortcuts shadow keys) and keeping `essential` entries on narrow terminals.
+`autocompleteHint` draws one line under an open completion menu, using `resolvedKeys` when provided (including an empty array when outer shortcuts shadow keys) and keeping `essential` entries on narrow terminals.
 
-Supports `Enter` (submit), `Shift+Enter`/`Ctrl+Enter`/`Alt+Enter` (newline), `Tab` (autocomplete), `Ctrl+A`/`Ctrl+E`, `Ctrl+U`/`Ctrl+K`, `Ctrl+W`/`Alt+Backspace`, `Alt+D`/`Alt+Delete`, and `Ctrl+]`/`Ctrl+Alt+]` (jump forward/backward to next typed character).
+`Editor` supports **Enter** (submit), **Shift+Enter**/**Ctrl+Enter**/**Alt+Enter** (newline), **Tab** (autocomplete), **Ctrl+A**/**Ctrl+E**, **Ctrl+U**/**Ctrl+K**, **Ctrl+W**/**Alt+Backspace**, **Alt+D**/**Alt+Delete**, and **Ctrl+]**/**Ctrl+Alt+]** (jump forward or backward to the next typed character).
 
-### Markdown
+### `Markdown`
 
-Renders Markdown with optional syntax highlighting, LaTeX math rendering, caching, and per-instance options:
+Renders Markdown with optional syntax highlighting, Unicode LaTeX math rendering, per-block caching across resizes, and per-instance options:
 
 ```typescript
 interface MarkdownTheme {
@@ -532,11 +579,11 @@ interface DefaultTextStyle {
 }
 
 interface MarkdownOptions {
-  hyperlinks?: boolean;                 // Override OSC 8 hyperlink emission for this instance
-  images?: boolean;                     // Override inline image rendering for this instance
+  hyperlinks?: boolean;                 // Override OSC 8 hyperlink emission
+  images?: boolean;                     // Override inline image rendering
   preserveOrderedListMarkers?: boolean; // Keep original ordered list numbering
   preserveBackslashEscapes?: boolean;   // Keep backslash-escaped punctuation verbatim
-  transform?: (markdown: string, availableWidth: number) => string; // Pre-parse transform
+  transform?: (markdown: string, availableWidth: number) => string;
   renderLatex?: boolean;                // Render supported LaTeX math as Unicode (default: true)
 }
 
@@ -545,17 +592,17 @@ const md = new Markdown(
   1,            // paddingX
   1,            // paddingY
   theme,        // MarkdownTheme
-  defaultStyle, // optional DefaultTextStyle
-  options,      // optional MarkdownOptions
+  defaultStyle, // Optional DefaultTextStyle
+  options,      // Optional MarkdownOptions
 );
 md.setText("Updated markdown");
 ```
 
-HTML tags render as plain text, and top-level blocks cache syntax-highlighted lines across resizes until `invalidate()`.
+HTML tags render as plain text, and top-level blocks cache syntax-highlighted lines across resizes until `invalidate()` runs.
 
-### Loader and CancellableLoader
+### `Loader` and `CancellableLoader`
 
-Animated spinners (`CancellableLoader` adds `Escape` cancellation and an `AbortSignal`):
+Animated spinners (`CancellableLoader` adds **Escape** cancellation and exposes an `AbortSignal`):
 
 ```typescript
 import { CancellableLoader, Loader } from "@bastani/atomic-tui";
@@ -569,14 +616,14 @@ loader.setMessage("Still loading...");
 loader.stop();
 
 const cancellable = new CancellableLoader(tui, cyan, gray, "Working...");
-cancellable.onAbort = () => done(null); // triggered on Escape
+cancellable.onAbort = () => done(null); // Triggered on Escape
 // cancellable.signal: AbortSignal, cancellable.aborted: boolean
 doAsyncWork(cancellable.signal).then(done);
 ```
 
-### SelectList
+### `SelectList`
 
-Interactive selection list with keyboard and mouse navigation:
+Interactive selection list with keyboard and mouse navigation, plus optional `SelectListLayoutOptions` as the fourth argument:
 
 ```typescript
 interface SelectItem {
@@ -608,9 +655,9 @@ list.onSelectionChange = (item) => console.log("Highlighted:", item);
 list.setFilter("opt");
 ```
 
-### SettingsList
+### `SettingsList`
 
-Settings panel with value cycling and submenus:
+Interactive settings panel with value cycling and nested submenus:
 
 ```typescript
 interface SettingItem {
@@ -619,7 +666,10 @@ interface SettingItem {
   description?: string;
   currentValue: string;
   values?: string[];
-  submenu?: (currentValue: string, done: (selectedValue?: string) => void) => Component;
+  submenu?: (
+    currentValue: string,
+    done: (selectedValue?: string) => void,
+  ) => Component;
 }
 
 interface SettingsListTheme {
@@ -633,7 +683,12 @@ interface SettingsListTheme {
 const settings = new SettingsList(
   [
     { id: "theme", label: "Theme", currentValue: "dark", values: ["dark", "light"] },
-    { id: "model", label: "Model", currentValue: "gpt-4", submenu: (_val, _done) => modelSelector },
+    {
+      id: "model",
+      label: "Model",
+      currentValue: "gpt-4o",
+      submenu: (_val, _done) => modelSelector,
+    },
   ],
   10,
   theme,
@@ -643,15 +698,15 @@ const settings = new SettingsList(
 settings.updateValue("theme", "light");
 ```
 
-### Spacer
+### `Spacer`
 
-Empty lines for vertical spacing:
+Inserts empty lines for vertical spacing:
 
 ```typescript
 const spacer = new Spacer(2); // 2 empty lines (default: 1)
 ```
 
-### Image
+### `Image`
 
 Renders PNG, JPEG, GIF, and WebP images inline in Kitty or iTerm2-capable terminals (automatically parsing header dimensions), falling back to a text placeholder elsewhere:
 
@@ -671,12 +726,12 @@ tui.addChild(image);
 ```
 
 <Note>
-**Alternate-screen image compatibility:** `TuiAltScreen` renders inline Kitty images with partial viewport cropping (Kitty, Ghostty). Because the iTerm2 inline-image protocol cannot delete or crop placements during scrolling, `TuiAltScreen` renders text placeholders in iTerm2, while `TuiMainScreen` renders iTerm2 inline images normally.
+**Alternate-screen image compatibility:** `TuiAltScreen` renders inline Kitty images with partial viewport cropping (Kitty, Ghostty). Because the iTerm2 inline-image protocol can't delete or crop placements during scrolling, `TuiAltScreen` renders text placeholders in iTerm2, while `TuiMainScreen` renders iTerm2 inline images normally.
 </Note>
 
-## Autocomplete
+## Add autocomplete
 
-`CombinedAutocompleteProvider` provides slash-command (`/`) and file-path (`Tab`, `~/`, `./`, `../`, `@`) completion:
+`CombinedAutocompleteProvider` provides slash-command (`/`) and file-path (**Tab**, `~/`, `./`, `../`, `@`) completion for `Editor`:
 
 ```typescript
 import { CombinedAutocompleteProvider } from "@bastani/atomic-tui";
@@ -687,14 +742,16 @@ const provider = new CombinedAutocompleteProvider(
     { name: "clear", description: "Clear screen" },
     { name: "delete", description: "Delete last message" },
   ],
-  process.cwd(), // base path for file completion
+  process.cwd(), // Base directory for file completion
 );
 
 editor.setAutocompleteProvider(provider);
 ```
 
-- **Pending lookups & drafts:** A lookup triggered before a provider attaches runs automatically once `setAutocompleteProvider()` is called (unless canceled by edits, cursor moves, undo, history, or `Escape`). `snapshotDraft()` / `restoreDraft()` preserve pending lookups across editor swaps, and `setTextAsTyped(text)` inserts text while triggering any completion its last character would start.
-- **Swapping providers cleanly:** Pass `{ preserveSelection: true }` to `setAutocompleteProvider()` to keep an open menu active while updating the provider for future lookups, and add `refreshMenu: true` to silently re-query open menus where the user has not chosen a row yet.
+Keep these lifecycle behaviors in mind when attaching or swapping providers:
+
+- **Pending lookups and drafts:** A lookup triggered before a provider attaches runs automatically after `setAutocompleteProvider()` is called (unless canceled by edits, cursor moves, undo, history, or **Escape**). `snapshotDraft()` and `restoreDraft()` preserve pending lookups across editor swaps, and `setTextAsTyped(text)` inserts text while triggering any completion its last character would start.
+- **Swapping providers cleanly:** Pass `{ preserveSelection: true }` to `setAutocompleteProvider()` to keep an open menu active while updating the provider for future lookups, and add `refreshMenu: true` to re-query open menus silently when the user hasn't picked a row yet.
 - **Error isolation:** Lookups that throw or reject yield no suggestions; providers that ignore their abort signal hold the next lookup for at most 100 ms.
 
 ## Key detection
@@ -710,26 +767,21 @@ else if (matchesKey(data, Key.escape)) cancel();
 else if (matchesKey(data, Key.up)) moveUp();
 ```
 
-- **Basic keys:** `Key.enter`, `Key.escape`, `Key.tab`, `Key.space`, `Key.backspace`, `Key.delete`, `Key.home`, `Key.end`, `Key.up`, `Key.down`, `Key.left`, `Key.right`
-- **Modified keys:** `Key.ctrl("c")`, `Key.shift("tab")`, `Key.alt("left")`, `Key.ctrlShift("p")` (string literals like `"ctrl+shift+p"` also work)
+`Key` provides helpers for common and modified keys:
 
-## Rendering modes
-
-- **`TuiMainScreen`:** Outputs all lines on first render without clearing scrollback; clears and fully re-renders on width changes or changes above the viewport; otherwise moves to the first changed line, clears to end, and writes changed lines.
-- **`TuiAltScreen`:** Owns a fixed terminal-height viewport with differential in-place updates, bottom-following streaming, hover-expanding draggable scrollbars, OSC 133 prompt jumps, OSC 8 clickable links, drag-to-select with auto-scroll and OSC 52 copy, and Kitty image cropping.
-
-Both renderers wrap frames in **synchronized output** (`\x1b[?2026h` ... `\x1b[?2026l`) for flicker-free updates.
+- **Basic keys:** `Key.enter`, `Key.escape`, `Key.tab`, `Key.space`, `Key.backspace`, `Key.delete`, `Key.home`, `Key.end`, `Key.up`, `Key.down`, `Key.left`, `Key.right`.
+- **Modified keys:** `Key.ctrl("c")`, `Key.shift("tab")`, `Key.alt("left")`, `Key.ctrlShift("p")` (string literals such as `"ctrl+shift+p"` also work).
 
 ## Terminal interface
 
-The TUI runs against any implementation of `Terminal` (`ProcessTerminal` wraps `process.stdin`/`process.stdout`; pass a mock implementation for headless tests):
+The TUI runs against any `Terminal` implementation. `ProcessTerminal` wraps `process.stdin` and `process.stdout`; pass a mock `Terminal` for headless tests:
 
 ```typescript
 interface ProgramStatus {
   state: "idle" | "working" | "blocked" | "done" | "error" | "clear";
-  app?: string;                             // Stable app name ([A-Za-z0-9_.+-]{1,32})
-  kind?: "permission" | "question" | "auth";// Only used when state === "blocked"
-  message?: string;                         // Single line, capped at 2,048 UTF-8 bytes
+  app?: string;                              // Stable app name ([A-Za-z0-9_.+-]{1,32})
+  kind?: "permission" | "question" | "auth"; // Used only when state === "blocked"
+  message?: string;                          // Single line, capped at 2,048 UTF-8 bytes
 }
 
 interface Terminal {
@@ -757,43 +809,54 @@ interface Terminal {
 }
 ```
 
-Key lifecycle and protocol hooks on `Terminal`:
+Three hooks support advanced lifecycle and status protocols:
 
-- **`handOff?(held?)` and `continuedFromHandOff`:** Allows switching from one renderer (such as a fast startup screen) to another without resetting terminal modes or clearing the screen; input arriving during the hand-off is buffered and replayed in order after `held` once the next renderer calls `start()`.
-- **`restoreOnExit?(before, after)`:** Synchronously writes terminal mode resets (`before`, the terminal's own resets, then `after`) from a process `exit` handler if `stop()` did not run.
-- **`setProgramStatus(status)`:** Emits an [OSC 7501 Program Status](https://www.superlogical.com/rex/docs/build/program-status) update once the terminal confirms support, re-sending the latest state when support is confirmed or the terminal restarts.
+- **`handOff?(held?)` and `continuedFromHandOff`:** Switches from one renderer (such as a fast startup screen) to another without resetting terminal modes or clearing the screen. Input arriving during the hand-off buffers and replays in order after `held` when the next renderer calls `start()`.
+- **`restoreOnExit?(before, after)`:** Synchronously writes terminal mode resets (`before`, the terminal's own resets, then `after`) from a process `exit` handler if `stop()` didn't run.
+- **`setProgramStatus(status)`:** Emits an [OSC 7501 Program Status](https://www.superlogical.com/rex/docs/build/program-status) update after the terminal confirms support, re-sending the latest state when support is confirmed or the terminal restarts.
 
 ## Utilities
 
-```typescript
-import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@bastani/atomic-tui";
+Measure display width, truncate lines, and wrap ANSI-styled text so every rendered line fits within the terminal width:
 
-const width = visibleWidth("\x1b[31mHello\x1b[0m");               // 5
-const truncated = truncateToWidth("Hello World", 8);              // "Hello..."
-const noEllipsis = truncateToWidth("Hello World", 8, "");         // "Hello Wo"
+```typescript
+import {
+  truncateToWidth,
+  visibleWidth,
+  wrapTextWithAnsi,
+} from "@bastani/atomic-tui";
+
+const width = visibleWidth("\x1b[31mHello\x1b[0m"); // 5
+const truncated = truncateToWidth("Hello world", 8); // "Hello..."
+const noEllipsis = truncateToWidth("Hello world", 8, ""); // "Hello wo"
 const wrapped = wrapTextWithAnsi("A long line to wrap nicely", 14);
 ```
 
-Additional exported helpers:
+The following table lists additional exported helpers:
 
 | Export | Purpose |
 | --- | --- |
-| `fuzzyFilter` / `fuzzyMatch` | Fuzzy matching and ranked filtering for pickers and search inputs. |
-| `KeybindingsManager` / `TUI_KEYBINDINGS` / `getSelectPageIndex` | Configurable TUI keybinding definitions, matching, and list paging helper. |
-| `decodePrintableKey` | Decode printable Kitty CSI-u and `modifyOtherKeys` sequences. |
-| `normalizePastedText` | Normalize bracketed paste text (CRLF/CR, tmux control bytes, tabs, C0 control filtering). |
-| `stripTerminalSequences` / `sliceByColumn` | Strip ANSI/OSC sequences or slice styled strings by display column range. |
-| `hyperlink` / `clickableHint` | Format OSC 8 clickable terminal links and clickable hint badges. |
-| `renderLatex` | Render inline or block LaTeX math into Unicode text for terminals. |
-| `formatProgramStatus` | Encode OSC 7501 program-status escape sequences. |
-| `getNativeClipboard` | Access the native clipboard integration when available. |
+| `fuzzyFilter`, `fuzzyMatch` | Fuzzy matching and ranked filtering for pickers and search inputs. |
+| `KeybindingsManager`, `TUI_KEYBINDINGS`, `getSelectPageIndex` | Configurable TUI keybinding definitions, matching, and list paging helper. |
+| `decodePrintableKey` | Decodes printable Kitty CSI-u and `modifyOtherKeys` sequences. |
+| `normalizePastedText` | Normalizes bracketed paste text (CRLF/CR, tmux control bytes, tabs, and C0 control filtering). |
+| `stripTerminalSequences`, `sliceByColumn` | Strips ANSI and OSC sequences or slices styled strings by display column range. |
+| `hyperlink`, `clickableHint` | Formats OSC 8 clickable terminal links and clickable hint badges. |
+| `renderLatex` | Renders inline or block LaTeX math into Unicode text for terminals. |
+| `formatProgramStatus` | Encodes OSC 7501 program-status escape sequences. |
+| `getNativeClipboard` | Accesses the native clipboard integration when available. |
 
-## Creating custom components
+## Create custom components
 
-Keep every line returned by `render(width)` within `width` columns, match keys via `matchesKey()`, and cache lines by width until `invalidate()` runs:
+Keep every line returned by `render(width)` within `width` display columns, match keys with `matchesKey()`, and cache lines by width until `invalidate()` runs:
 
 ```typescript
-import { type Component, Key, matchesKey, truncateToWidth } from "@bastani/atomic-tui";
+import {
+  type Component,
+  Key,
+  matchesKey,
+  truncateToWidth,
+} from "@bastani/atomic-tui";
 
 class CachedList implements Component {
   private selectedIndex = 0;
@@ -821,7 +884,10 @@ class CachedList implements Component {
     if (this.cachedLines && this.cachedWidth === width) return this.cachedLines;
     this.cachedWidth = width;
     this.cachedLines = this.items.map((item, i) =>
-      truncateToWidth(`${i === this.selectedIndex ? "> " : "  "}${item}`, width),
+      truncateToWidth(
+        `${i === this.selectedIndex ? "> " : "  "}${item}`,
+        width,
+      ),
     );
     return this.cachedLines;
   }
@@ -833,9 +899,9 @@ class CachedList implements Component {
 }
 ```
 
-## Example
+## Full alternate-screen chat example
 
-A self-contained alternate-screen chat app combining `ScrollView`, `Markdown`, `Loader`, `Spacer`, `Editor`, and `CombinedAutocompleteProvider`:
+The following self-contained example combines `TuiAltScreen`, `VStack`, `ScrollView`, `Markdown`, `Loader`, `Spacer`, `Editor`, and `CombinedAutocompleteProvider`:
 
 ```typescript
 import {
@@ -891,7 +957,14 @@ const editorTheme: EditorTheme = {
 
 const tui = new TuiAltScreen(new ProcessTerminal());
 const messages = new Container();
-messages.addChild(new Markdown("# Chat\nType a message or `/clear`. Press `Ctrl+C` to exit.", 1, 0, markdownTheme));
+messages.addChild(
+  new Markdown(
+    "# Chat\nType a message or `/clear`. Press `Ctrl+C` to exit.",
+    1,
+    0,
+    markdownTheme,
+  ),
+);
 
 const editor = new Editor(tui, editorTheme);
 editor.setAutocompleteProvider(
@@ -927,7 +1000,12 @@ editor.onSubmit = (value) => {
 
 tui.setLayoutRoot(
   new VStack([
-    { component: new ScrollView(messages, { follow: "end", primary: true }), basis: 0, grow: 1, minSize: 1 },
+    {
+      component: new ScrollView(messages, { follow: "end", primary: true }),
+      basis: 0,
+      grow: 1,
+      minSize: 1,
+    },
     { component: editor, basis: "auto", shrink: 1, minSize: 1 },
   ]),
 );
@@ -942,3 +1020,22 @@ tui.addInputListener((data) => {
 
 tui.start();
 ```
+
+## Troubleshooting
+
+The following table covers common rendering and input issues:
+
+| Symptom | Cause | How to fix |
+| --- | --- | --- |
+| Renderer throws an error about a line exceeding width | A custom component returned a line from `render(width)` wider than `width` display columns. | Wrap or clip every rendered line with `wrapTextWithAnsi()` or `truncateToWidth()`. |
+| Pressing **Ctrl+C** doesn't exit the app | Raw terminal mode delivers `Ctrl+C` as input bytes instead of raising `SIGINT`. | Register an input listener with `tui.addInputListener()` matching `Key.ctrl("c")` to call `tui.stop()` and `process.exit(0)`. |
+| `TuiAltScreen` options are ignored | `options` was passed as the second or third constructor argument instead of the fourth. | Call `new TuiAltScreen(terminal, undefined, undefined, options)`. |
+| IME candidate window appears in the wrong place inside a custom dialog | The wrapper container doesn't implement `Focusable` or doesn't forward `focused` to its child `Input` or `Editor`. | Implement `Focusable` on the container and forward the `focused` setter to the child input. |
+| Inline images show text placeholders in iTerm2 | `TuiAltScreen` disables iTerm2 inline images because the iTerm2 protocol can't crop placements while scrolling. | Use `TuiMainScreen` when you need iTerm2 inline images, or use a Kitty-protocol terminal such as Kitty or Ghostty for `TuiAltScreen`. |
+| **Alt+key** shortcuts split into `Escape` plus a letter over SSH | High network latency exceeded `ATOMIC_TUI_ESC_TIMEOUT`. | Increase `ATOMIC_TUI_ESC_TIMEOUT` (for example, `200` ms) on slow connections. |
+
+## Next steps
+
+- Build custom UI inside Atomic extensions with [Build TUI components](/tui) and [TUI API reference](/tui/reference).
+- Configure terminal features such as Kitty graphics, OSC 52 clipboard, and SSH Escape timing in [Terminal setup](/terminal-setup).
+- Browse all packages in [Standalone libraries](/libraries).
