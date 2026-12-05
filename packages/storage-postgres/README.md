@@ -1,6 +1,6 @@
 # @bastani/atomic-storage-postgres
 
-`@bastani/atomic-storage-postgres` is a [PostgreSQL](https://www.postgresql.org) session-storage adapter for [Atomic](https://github.com/bastani-inc/atomic). Use it when several machines—a team, a CI fleet, a host that sleeps sessions and wakes them on fresh machines, or one person on multiple computers—need to share sessions and Intercom messages in one PostgreSQL 16+ database. Install it only when you want PostgreSQL session storage. Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage; see [PostgreSQL storage](https://docs.bastani.ai/storage/postgres), [Session storage](https://docs.bastani.ai/storage), and [Worktree snapshots](https://docs.bastani.ai/worktree-snapshots).
+`@bastani/atomic-storage-postgres` is a [PostgreSQL](https://www.postgresql.org) session-storage adapter for [Atomic](https://github.com/bastani-inc/atomic). Use it when several machines—a team, a CI fleet, a host that sleeps sessions and wakes them on fresh machines, or one person on multiple computers—need to share sessions and Intercom messages in one PostgreSQL 16+ database. Install it only when you want PostgreSQL session storage. See [PostgreSQL storage](https://docs.bastani.ai/storage/postgres), [Session storage](https://docs.bastani.ai/storage), and [Worktree snapshots](https://docs.bastani.ai/worktree-snapshots).
 
 ## Install
 

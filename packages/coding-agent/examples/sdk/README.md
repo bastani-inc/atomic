@@ -4,7 +4,7 @@ Runnable TypeScript examples showing how to embed Atomic programmatically throug
 
 The runtime example (`13-session-runtime.ts`) shows how to build a recreate function that closes over process-global inputs and recreates `cwd`-bound services and sessions as the active working directory changes.
 
-For full SDK guides and storage recipes, see [TypeScript SDK](../../docs/sdk.md), [SDK session storage](../../docs/sdk/storage.md), and [Worktree snapshots](../../docs/worktree-snapshots.md). Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage.
+For full SDK guides and session storage recipes, see [TypeScript SDK](../../docs/sdk.md), [SDK session storage](../../docs/sdk/storage.md), and [Worktree snapshots](../../docs/worktree-snapshots.md).
 
 ## Examples
 
@@ -139,7 +139,7 @@ The following table summarizes common `CreateAgentSessionOptions` fields:
 | `sessionStore` | Resolved settings or local SQLite session storage | Session storage selection or `SessionStore` instance (SQLite, JSONL, in-memory, or PostgreSQL). |
 | `storage` | Process storage selection | Shorthand session-storage selection (`path`, `database`, `memory`, or `adapter`). |
 | `sessionManager` | `await SessionManager.create(cwd)` | Explicit session manager override (outranks `sessionStore` and `storage`). |
-| `snapshots` | From settings | Per-session worktree snapshot overrides (separate from session storage). |
+| `snapshots` | From settings | Per-session [worktree snapshot](../../docs/worktree-snapshots.md) overrides. |
 | `settingsManager` | `SettingsManager.create(cwd, agentDir)` | Settings overrides. |
 
 ## Events

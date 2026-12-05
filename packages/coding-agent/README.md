@@ -19,7 +19,7 @@
 
 Atomic is a terminal coding-agent runtime for developers who want inspectable, verifiable engineering loops. Use built-in tools for file edits and shell commands, [codemode](docs/codemode.md) to script multi-step checks, and [subagents](docs/subagents.md) to delegate work to isolated contexts. Extend Atomic with TypeScript [extensions](#extensions), [skills](#skills), [prompt templates](#prompt-templates), and [themes](#themes), or share them as [Atomic packages](#atomic-packages) through npm or Git.
 
-Atomic bundles first-party integrations for [subagents](docs/subagents.md), [MCP servers](docs/mcp-servers.md), [web access](docs/web-access.md), and [Intercom](docs/intercom.md). Sessions save to local SQLite session storage by default, or several machines can share them through one PostgreSQL database ([Session storage](docs/storage.md)), paired with [worktree snapshots](docs/worktree-snapshots.md) and [environment blueprints](docs/guides/resume-on-any-machine.md#set-the-environment-up-with-a-blueprint) for cross-machine resume. Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage. For multi-step tasks, see [Orchestration](docs/orchestration.md); to convert an earlier workflow file into a skill, see [Migrating workflows](docs/orchestration/migrating-workflows.md).
+Atomic bundles first-party integrations for [subagents](docs/subagents.md), [MCP servers](docs/mcp-servers.md), [web access](docs/web-access.md), and [Intercom](docs/intercom.md). Sessions save to local SQLite session storage by default, or several machines can share them through one PostgreSQL database ([Session storage](docs/storage.md)), paired with [worktree snapshots](docs/worktree-snapshots.md) and [environment blueprints](docs/guides/resume-on-any-machine.md#set-the-environment-up-with-a-blueprint) for cross-machine resume. For multi-step tasks, see [Orchestration](docs/orchestration.md); to convert an earlier workflow file into a skill, see [Migrating workflows](docs/orchestration/migrating-workflows.md).
 
 Run Atomic interactively, in print or JSON mode, over RPC for process integration, or embedded through the TypeScript SDK.
 
@@ -249,7 +249,7 @@ Configure `steeringMode` and `followUpMode` (`"one-at-a-time"` default, or `"all
 
 ## Sessions
 
-Sessions store an append-only tree of entries (`id` and `parentId`), so you can branch in place within one session. Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage. For format, session storage, snapshot storage, and cross-machine resume details, see [Session format](docs/session-format.md), [Session storage](docs/storage.md), [Worktree snapshots](docs/worktree-snapshots.md), and [Resume on any machine](docs/guides/resume-on-any-machine.md#set-the-environment-up-with-a-blueprint).
+Sessions store an append-only tree of entries (`id` and `parentId`), so you can branch in place within one session. For format, session storage, worktree snapshots, and cross-machine resume details, see [Session format](docs/session-format.md), [Session storage](docs/storage.md), [Worktree snapshots](docs/worktree-snapshots.md), and [Resume on any machine](docs/guides/resume-on-any-machine.md#set-the-environment-up-with-a-blueprint).
 
 ### Management
 
