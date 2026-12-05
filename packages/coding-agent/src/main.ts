@@ -69,6 +69,7 @@ import {
 } from "./core/session-storage.js";
 import { deduplicateDiagnostics } from "./core/settings-diagnostics.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
+import { type BlockdiffEngine, setCliSnapshotFlags } from "./core/snapshots/index.js";
 import { recordStartupThinkingLevel, savedConversationThinkingLevel } from "./core/startup-thinking-level.ts";
 import { isTeamProfileError, StorageConfigError } from "./core/storage/errors.js";
 import { takeStorageAdoptionNotice } from "./core/storage/file-identity.js";
@@ -353,6 +354,13 @@ export async function main(argv: string[], options?: MainOptions) {
 		process.exit(1);
 	}
 	if (parsed.debug) setEnvValue(ENV_DEBUG, "1");
+	setCliSnapshotFlags({
+		...(parsed.snapshotsEnabled !== undefined ? { enabled: parsed.snapshotsEnabled } : {}),
+		...(parsed.snapshotsStorage !== undefined ? { storage: parsed.snapshotsStorage } : {}),
+		...(parsed.snapshotsCredentialFile !== undefined ? { credentialFile: parsed.snapshotsCredentialFile } : {}),
+		...(parsed.snapshotsChain !== undefined ? { chain: parsed.snapshotsChain } : {}),
+		...(parsed.snapshotsEngine !== undefined ? { engine: parsed.snapshotsEngine as BlockdiffEngine } : {}),
+	});
 	if (engineEnv.child === "1" && engineEnv.apiKey) parsed.apiKey = engineEnv.apiKey;
 	if (parsed.diagnostics.length > 0) {
 		for (const d of parsed.diagnostics) {
@@ -1036,6 +1044,8 @@ export async function main(argv: string[], options?: MainOptions) {
 					!parsed.provider &&
 					!parsed.models &&
 					!parsed.apiKey,
+				// An isolated host's engine child opens this session too and restores its worktree once.
+				!isolateInteractiveHost,
 			);
 			startupSession = created.session;
 			services.projectTrust = {

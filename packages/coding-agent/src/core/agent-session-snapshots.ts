@@ -2,40 +2,182 @@
  * `AgentSession` blockdiff snapshot integration:
  * - `session.snapshots.save({ reason, stopBackgroundWork, signal })`
  * - `session.snapshots.status()`
- * - `session.snapshots.state({ signal })`
+ * - `session.snapshots.head({ signal })`
  * - `session.close({ snapshots: "save" | "skip", signal })`
  * - Automatic turn-end capture (never mid-turn; `busy` refusal if called while streaming).
+ *
+ * A session always opens, whatever the state of snapshot storage, and tells its user each snapshot problem once:
+ * the open outcome as one `snapshot_restored` event, and each distinct turn-end failure as one `snapshot_save_failed`
+ * event. Turn-end saves run only while snapshots are active (enabled and with valid storage); a failing save is tried
+ * again at the next turn end, so rotated credentials or a store that comes back are picked up.
  */
 
 import type { AssistantMessage } from "@bastani/atomic-ai/compat";
 import type { AgentSession } from "./agent-session.js";
 import type { AgentSessionInternalSurface } from "./agent-session-methods.ts";
+import type { SessionManager } from "./session-manager.js";
 import { manifestObjectKey } from "./snapshot-storage/index.js";
 import {
 	type AgentSessionCloseOptions,
 	type AgentSessionSnapshotsHandle,
-	buildSessionSnapshotPointer,
+	isLegacySnapshotEntry,
+	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
 	readChainMarker,
 	resolveEffectiveSnapshotConfig,
 	resolveWorktreeStateDir,
+	restoreSnapshotInternal,
+	type SessionSnapshotPointer,
 	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	SnapshotError,
+	type SnapshotErrorCode,
+	type SnapshotRestoreReport,
 	type SnapshotSaveReason,
 	type SnapshotSaveReport,
 	type SnapshotSdkOptions,
 	saveSnapshotInternal,
-	snapshotStateInternal,
+	snapshotHeadInternal,
 	snapshotStatusInternal,
 	supportsTurnEndSnapshots,
+	toSnapshotError,
 } from "./snapshots/index.js";
 import { stopAllBackgroundWork } from "./tasks/stop-all.ts";
+
+/** What a session remembers so that each snapshot problem reaches its user once. */
+export interface SessionSnapshotNotices {
+	/** The outcome of the automatic restore that ran while the session opened. */
+	readonly open: SnapshotRestoreReport | undefined;
+	/** Whether the open outcome was already announced as a `snapshot_restored` event. */
+	openAnnounced: boolean;
+	/** Failure codes of turn-end saves already reported since the last successful save or settings change. */
+	readonly reportedCodes: Set<SnapshotErrorCode>;
+}
+
+export function createSessionSnapshotNotices(open: SnapshotRestoreReport | undefined): SessionSnapshotNotices {
+	return {
+		open,
+		openAnnounced: false,
+		reportedCodes:
+			open?.status === "conversation-only" && open.error !== undefined
+				? new Set([open.error.code])
+				: new Set<SnapshotErrorCode>(),
+	};
+}
+
+/**
+ * Runs the automatic restore of a session being opened. It never throws for snapshot reasons: storage that is missing,
+ * invalid, unreachable or refused becomes a conversation-only outcome, so the session opens and works without it.
+ * Only the caller's own abort propagates.
+ */
+export async function openSessionSnapshots(options: {
+	readonly cwd: string;
+	readonly agentDir: string;
+	readonly sessionManager: SessionManager;
+	readonly snapshots: SnapshotSdkOptions | undefined;
+	readonly signal: AbortSignal | undefined;
+}): Promise<SnapshotRestoreReport> {
+	const entries = options.sessionManager.getEntries();
+	const hasUnsweptLegacySnapshots = entries.some((entry) => isLegacySnapshotEntry(entry));
+	const hasRemovedLegacyTombstones = entries.some(
+		(entry) => entry.type === "custom" && entry.customType === LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
+	);
+	try {
+		return await restoreSnapshotInternal({
+			cwd: options.cwd,
+			defaultChain: options.sessionManager.getSessionId() || undefined,
+			snapshots: options.snapshots,
+			agentDir: options.agentDir,
+			hadLegacySnapshots: hasUnsweptLegacySnapshots || hasRemovedLegacyTombstones,
+			legacySnapshotsAlreadyRemoved: !hasUnsweptLegacySnapshots && hasRemovedLegacyTombstones,
+			degradeOnError: true,
+			allowOverwrite: false,
+			signal: options.signal,
+		});
+	} catch (error) {
+		if (options.signal?.aborted) throw error;
+		const err = toSnapshotError(error);
+		return { status: "conversation-only", why: "error", message: err.message, error: err };
+	}
+}
 
 function sessionDefaultChain(session: AgentSessionInternalSurface): string | undefined {
 	const id = session.sessionManager.getSessionId();
 	return id || undefined;
 }
 
-/** Saves a blockdiff snapshot for `session`, enforcing quiescent capture and recording only a v2 pointer. */
+function hasSnapshotPointers(session: AgentSessionInternalSurface): boolean {
+	return session.sessionManager
+		.getEntries()
+		.some((entry) => entry.type === "custom" && entry.customType === SNAPSHOT_POINTER_CUSTOM_TYPE);
+}
+
+/** The line a session shows for its open outcome, or `undefined` when there is nothing to tell. */
+function openNoticeText(session: AgentSessionInternalSurface, report: SnapshotRestoreReport): string | undefined {
+	if (report.status !== "conversation-only") return undefined;
+	switch (report.why) {
+		case "snapshots-off":
+			// Off is the default: say so only when this session saved worktree snapshots before.
+			return hasSnapshotPointers(session) ? report.message : undefined;
+		case "no-storage":
+			return report.error?.message ?? report.message;
+		case "error":
+			return `The worktree snapshot was not restored: ${report.message} The conversation continues with the files as they are.`;
+		default:
+			return report.message;
+	}
+}
+
+/**
+ * Announces the outcome of the session's automatic restore once, as a `snapshot_restored` event, to the listeners a
+ * mode has just subscribed. Later calls do nothing.
+ */
+export function announceSessionSnapshots(session: AgentSession): void {
+	const internal = session as unknown as AgentSessionInternalSurface;
+	const notices = internal._snapshotNotices;
+	if (notices.openAnnounced || notices.open === undefined) return;
+	notices.openAnnounced = true;
+	const notice = openNoticeText(internal, notices.open);
+	internal._emit({
+		type: "snapshot_restored",
+		report: notices.open,
+		...(notice !== undefined ? { notice } : {}),
+	});
+}
+
+function saveFailedNotice(error: SnapshotError): string {
+	return `The worktree snapshot was not saved: ${error.message} Atomic tries again after the next turn that changes files.`;
+}
+
+async function recordSessionSnapshotPointer(
+	session: AgentSessionInternalSurface,
+	report: Extract<SnapshotSaveReport, { saved: true }>,
+): Promise<void> {
+	if (report.unchanged || !session.sessionManager.isPersisted()) return;
+	const config = await resolveEffectiveSnapshotConfig({
+		cwd: session._cwd,
+		agentDir: session._storageAgentDir,
+		sdk: session._snapshotsOptions,
+		rpc: session._rpcSnapshotsOverride,
+		requireStorageWhenEnabled: false,
+	});
+	const { stateDir } = await resolveWorktreeStateDir(config.imageDir, session._cwd);
+	const marker = await readChainMarker(stateDir);
+	if (!config.storage || !marker || marker.snapshotId !== report.snapshotId) return;
+	const pointer: SessionSnapshotPointer = {
+		version: 3,
+		snapshotId: report.snapshotId,
+		chain: report.chain,
+		generation: report.generation,
+		storageUrl: config.storage,
+		manifestKey: manifestObjectKey(report.snapshotId),
+		manifestSha256: marker.manifestSha256,
+		baseId: marker.baseId,
+		baseRawSha256: marker.baseRawSha256,
+		savedAt: marker.updatedAt,
+	};
+	await session.sessionManager.appendCustomEntry(SNAPSHOT_POINTER_CUSTOM_TYPE, pointer);
+}
+
+/** Saves a blockdiff snapshot for `session`, enforcing quiescent capture and recording only a small pointer. */
 export async function runSessionSnapshotSave(
 	session: AgentSessionInternalSurface,
 	options: {
@@ -67,80 +209,38 @@ export async function runSessionSnapshotSave(
 		await stopAllBackgroundWork(session).catch(() => {});
 	}
 
-	const report = await saveSnapshotInternal({
-		cwd: session._cwd,
-		defaultChain: sessionDefaultChain(session),
-		newChain: options.newChain,
-		reason,
-		snapshots: session._snapshotsOptions,
-		rpc: session._rpcSnapshotsOverride,
-		agentDir: session._storageAgentDir,
-		signal: options.signal,
-	});
+	let report: SnapshotSaveReport;
+	try {
+		report = await saveSnapshotInternal({
+			cwd: session._cwd,
+			defaultChain: sessionDefaultChain(session),
+			newChain: options.newChain,
+			reason,
+			snapshots: session._snapshotsOptions,
+			rpc: session._rpcSnapshotsOverride,
+			agentDir: session._storageAgentDir,
+			signal: options.signal,
+		});
+	} catch (error) {
+		report = { saved: false, omitted: [], error: toSnapshotError(error), ms: 0 };
+	}
 
+	const notices = session._snapshotNotices;
 	if (report.saved) {
-		// Record ONLY the tiny v2 pointer in the session database (`NoSnapshotDataInSessionDB`).
-		try {
-			if (session.sessionManager.isPersisted()) {
-				const config = await resolveEffectiveSnapshotConfig({
-					cwd: session._cwd,
-					agentDir: session._storageAgentDir,
-					sdk: session._snapshotsOptions,
-					rpc: session._rpcSnapshotsOverride,
-					requireStorageWhenEnabled: false,
-				});
-				const { stateDir } = await resolveWorktreeStateDir(config.imageDir, session._cwd);
-				const marker = await readChainMarker(stateDir);
-				if (config.storage && marker) {
-					const pointer = buildSessionSnapshotPointer(
-						{
-							version: 3,
-							snapshotId: report.snapshotId,
-							generation: report.generation,
-							baseId: marker.baseId,
-							createdAt: marker.updatedAt,
-							os: process.platform,
-							arch: process.arch,
-							imageFormat: marker.imageFormat,
-							imageBytes: marker.imageBytes,
-							...(report.attestation !== undefined ? { attestation: report.attestation } : {}),
-							base: {
-								baseId: marker.baseId,
-								rawSha256: marker.baseRawSha256,
-								imageBytes: marker.imageBytes,
-								compactKey: "",
-								compactSha256: "",
-								compactBytes: 0,
-								compactEncoding: "bdiff",
-								compactRawSha256: "",
-								compactRawBytes: 0,
-								envHash: "",
-							},
-							diff: {
-								chunkSizeBytes: config.chunkSizeBytes,
-								chunks: [],
-								rangeCount: 0,
-								diffDataBytes: report.diffDataBytes,
-								storedBytes: report.uploadedBytes,
-								rawBdiffSha256: marker.lastRawBdiffSha256 ?? "",
-							},
-							engine: report.engine,
-							blobs: [],
-						},
-						session._cwd,
-						config.storage,
-						manifestObjectKey(report.snapshotId),
-						marker.manifestSha256,
-					);
-					await session.sessionManager.appendCustomEntry(SNAPSHOT_POINTER_CUSTOM_TYPE, pointer);
-				}
-			}
-		} catch {
-			// Pointer append is advisory for session history; the chain head in snapshot storage is the authority.
-		}
+		notices.reportedCodes.clear();
+		// The chain head in snapshot storage is the authority; the session pointer is a convenience for history.
+		await recordSessionSnapshotPointer(session, report).catch(() => {});
 		session._emit({ type: "snapshot_saved", reason, report });
-	} else {
+		return report;
+	}
+	if (reason !== "turn-end") {
 		session._emit({ type: "snapshot_save_failed", reason, report });
+		return report;
+	}
+	const code = report.error.code;
+	if (!notices.reportedCodes.has(code)) {
+		notices.reportedCodes.add(code);
+		session._emit({ type: "snapshot_save_failed", reason, report, notice: saveFailedNotice(report.error) });
 	}
 	return report;
 }
@@ -156,8 +256,8 @@ export function createSessionSnapshotsHandle(session: AgentSessionInternalSurfac
 				rpc: session._rpcSnapshotsOverride,
 				defaultChain: sessionDefaultChain(session),
 			}),
-		state: (options) =>
-			snapshotStateInternal({
+		head: (options) =>
+			snapshotHeadInternal({
 				cwd: session._cwd,
 				defaultChain: sessionDefaultChain(session),
 				snapshots: session._snapshotsOptions,
@@ -191,7 +291,7 @@ export async function saveTurnEndSnapshotIfEnabled(this: AgentSession, _message:
 	if (!supportsTurnEndSnapshots(process.platform, internal._snapshotsOptions?.mountController).supported) {
 		return;
 	}
-	let enabled = false;
+	let active = false;
 	try {
 		const config = await resolveEffectiveSnapshotConfig({
 			cwd: internal._cwd,
@@ -200,11 +300,12 @@ export async function saveTurnEndSnapshotIfEnabled(this: AgentSession, _message:
 			rpc: internal._rpcSnapshotsOverride,
 			requireStorageWhenEnabled: false,
 		});
-		enabled = config.enabled;
+		active = config.active;
 	} catch {
-		enabled = false;
+		// Settings that do not resolve were reported when the session opened; nothing is saved.
 	}
-	if (!enabled) return;
+	// Off, or on without valid storage: nothing is written and nothing is repeated; the open notice said why.
+	if (!active) return;
 	await runSessionSnapshotSave(internal, {
 		reason: "turn-end",
 		allowWhileTurnFinishing: true,
@@ -212,5 +313,8 @@ export async function saveTurnEndSnapshotIfEnabled(this: AgentSession, _message:
 }
 
 export function setRuntimeSnapshotsOverride(this: AgentSession, override: SnapshotSdkOptions | undefined): void {
-	(this as unknown as AgentSessionInternalSurface)._rpcSnapshotsOverride = override;
+	const internal = this as unknown as AgentSessionInternalSurface;
+	internal._rpcSnapshotsOverride = override;
+	// New settings from the host get a fresh start: a failure reported before may no longer apply.
+	internal._snapshotNotices.reportedCodes.clear();
 }

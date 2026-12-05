@@ -28,6 +28,7 @@ import {
 	parseReleaseWhenIdle,
 	type ReleaseWhenIdleOptions,
 } from "./agent-session-release.ts";
+import { openSessionSnapshots } from "./agent-session-snapshots.js";
 import { bindChildTaskNotices, childCommandTaskHost, openChildCommandTaskHost } from "./agent-session-tasks.js";
 import { type ForkReplayHook, restoreAnthropicReplayThinkingBlocks } from "./anthropic-thinking-guard.ts";
 import { formatNoModelsAvailableMessage } from "./auth-guidance.ts";
@@ -107,13 +108,7 @@ import { SettingsManager } from "./settings-manager.ts";
 import { applyToolModifiers, getToolListError, isToolModifier } from "./settings-merge.js";
 import { ownedSettingsManagers } from "./settings-write-ownership.ts";
 import { resolveSnapshotStorageConfig } from "./snapshot-storage/index.js";
-import {
-	isLegacySnapshotEntry,
-	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
-	restoreSnapshotInternal,
-	type SnapshotRestoreReport,
-	toSnapshotError,
-} from "./snapshots/index.js";
+import { type SnapshotRestoreReport, toSnapshotError } from "./snapshots/index.js";
 import { defaultSessionDatabasePathAsync } from "./storage/file-identity.js";
 import { validateProcessStorageAsync } from "./storage/process-selection.js";
 import { selectStorageAsync } from "./storage/selection.js";
@@ -242,8 +237,9 @@ export function createUnstartedAgentSession(
 	options: CreateAgentSessionOptions,
 	persistInitialState = true,
 	recoverMissingModel = false,
+	restoreSnapshots = true,
 ): Promise<CreateAgentSessionResult> {
-	return createScopedSession(options, true, persistInitialState, recoverMissingModel);
+	return createScopedSession(options, true, persistInitialState, recoverMissingModel, undefined, restoreSnapshots);
 }
 
 function createScopedSession(
@@ -252,6 +248,7 @@ function createScopedSession(
 	persistInitialState = true,
 	recoverMissingModel = !deferStart,
 	phase?: SessionLoadPhase,
+	restoreSnapshots = true,
 ): Promise<CreateAgentSessionResult> {
 	let releaseWhenIdle: ReleaseWhenIdleOptions | undefined;
 	try {
@@ -299,6 +296,7 @@ function createScopedSession(
 						acquisition,
 						recoverMissingModel &&
 							(Object.hasOwn(scopedOptions, "model") ? !scopedOptions.model : !("model" in scopedOptions)),
+						restoreSnapshots,
 						phase,
 					);
 				} catch (error) {
@@ -357,6 +355,7 @@ async function constructAgentSession(
 	persistInitialState: boolean,
 	acquisition: SessionAcquisition,
 	recoverMissingModel: boolean,
+	restoreSnapshots: boolean,
 	_phase?: SessionLoadPhase,
 ): Promise<CreateAgentSessionResult> {
 	if (options.snapshots !== undefined) {
@@ -1053,7 +1052,7 @@ async function constructAgentSession(
 	void prepareSessionOpenMarkers();
 	const providerRollback = modelRuntime.createExtensionProviderTransaction();
 	let session: AgentSession;
-	let snapshotRestore: SnapshotRestoreReport;
+	let snapshotRestore: SnapshotRestoreReport | undefined;
 	const childCommandTaskOwner = createChildCommandTaskOwner(
 		() => childCommandTaskHost(session as unknown as AgentSessionInternalSurface),
 		() => openChildCommandTaskHost(session as unknown as AgentSessionInternalSurface),
@@ -1069,20 +1068,15 @@ async function constructAgentSession(
 				usage,
 			});
 		await sessionMemoryLookup;
-		const sessionEntries = sessionManager.getEntries();
-		const hasUnsweptLegacySnapshots = sessionEntries.some((entry) => isLegacySnapshotEntry(entry));
-		const hasRemovedLegacyTombstones = sessionEntries.some(
-			(entry) => entry.type === "custom" && entry.customType === LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
-		);
-		snapshotRestore = await restoreSnapshotInternal({
-			cwd,
-			defaultChain: sessionManager.getSessionId() || undefined,
-			snapshots: options.snapshots,
-			agentDir,
-			hadLegacySnapshots: hasUnsweptLegacySnapshots || hasRemovedLegacyTombstones,
-			legacySnapshotsAlreadyRemoved: !hasUnsweptLegacySnapshots && hasRemovedLegacyTombstones,
-			signal: options.signal,
-		});
+		snapshotRestore = restoreSnapshots
+			? await openSessionSnapshots({
+					cwd,
+					agentDir,
+					sessionManager,
+					snapshots: options.snapshots,
+					signal: options.signal,
+				})
+			: undefined;
 		session = new AgentSession({
 			agent,
 			sessionManager,
@@ -1091,6 +1085,7 @@ async function constructAgentSession(
 			powerShellAvailable,
 			storageAgentDir: agentDir,
 			snapshotsOptions: options.snapshots,
+			snapshotRestore,
 			childSessionOptions: (child) => {
 				const parentScopedModels = session.scopedModels;
 				const scopeGate =
@@ -1258,7 +1253,7 @@ async function constructAgentSession(
 			modelFallbackMessage,
 			modelFallbackReason,
 			...(workspace !== undefined ? { workspace } : {}),
-			snapshotRestore,
+			...(snapshotRestore !== undefined ? { snapshotRestore } : {}),
 		};
 	} catch (error) {
 		return rollbackStartup(session.extensionRunner, error instanceof Error ? error : new Error(String(error)));

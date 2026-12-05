@@ -132,30 +132,30 @@ export type AgentSessionEvent =
 			taskId: TaskId;
 			resources: readonly ResourceFailure[];
 	  }
-	/**
-	 * Once per distinct reason a turn's worktree snapshot could not be recorded; the turn itself is unaffected. `reason`
-	 * is the typed error in JSON form, so it crosses RPC; `rehydrateWorkspaceError(reason)` restores its class.
-	 */
+	/** A worktree snapshot was saved. */
 	| {
 			type: "snapshot_saved";
 			reason: import("./snapshots/types.js").SnapshotSaveReason;
 			report: Extract<import("./snapshots/types.js").SnapshotSaveReport, { saved: true }>;
 	  }
+	/**
+	 * A worktree snapshot was not saved; the turn itself is unaffected. A turn-end failure is reported once per error
+	 * code until a save succeeds. `notice` is the line to show the user, when there is one.
+	 */
 	| {
 			type: "snapshot_save_failed";
 			reason: import("./snapshots/types.js").SnapshotSaveReason;
 			report: Extract<import("./snapshots/types.js").SnapshotSaveReport, { saved: false }>;
+			notice?: string;
 	  }
+	/**
+	 * The outcome of the worktree snapshot restore that ran while the session opened, once per session after a mode
+	 * subscribes. `notice` is the line to show the user, when there is one.
+	 */
 	| {
 			type: "snapshot_restored";
 			report: import("./snapshots/types.js").SnapshotRestoreReport;
-	  }
-	| {
-			type: "snapshot_restore_progress";
-			bytesDone: number;
-			bytesTotal: number;
-			filesDone: number;
-			filesTotal: number;
+			notice?: string;
 	  };
 
 export type AgentSessionEventListener = (event: AgentSessionEvent) => void;
@@ -318,6 +318,8 @@ export interface AgentSessionConfig {
 	intercomPolicy?: import("./intercom-policy.ts").SessionIntercomPolicy;
 	/** SDK-level blockdiff snapshot options overriding settings.json and env vars for this session. */
 	snapshotsOptions?: import("./snapshots/types.js").SnapshotSdkOptions;
+	/** The outcome of the worktree snapshot restore that ran while the session opened. */
+	snapshotRestore?: import("./snapshots/types.js").SnapshotRestoreReport;
 }
 
 export interface ExtensionBindings {
