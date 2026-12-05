@@ -1,0 +1,129 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, it, vi } from "vitest";
+
+const restore = vi.hoisted(() => ({ outcome: undefined as unknown }));
+
+vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/index.js")>();
+	const answer = async () => {
+		if (restore.outcome instanceof Error) throw restore.outcome;
+		return restore.outcome;
+	};
+	return { ...actual, restoreSnapshotInternal: answer, rollbackSnapshot: answer };
+});
+
+const { runSnapshotsCommand } = await import("../../packages/coding-agent/src/cli/snapshots-command.js");
+const { SnapshotError } = await import("../../packages/coding-agent/src/core/snapshots/index.js");
+
+/** Every reason a restore or rollback can refuse by throwing, with the message the engine gives for it. */
+const THROWN_REFUSALS = [
+	{
+		code: "chain-conflict",
+		message:
+			"The local worktree image has unsaved changes. Save them with `atomic snapshots save`, or run `atomic snapshots restore --force` to discard them and restore.",
+	},
+	{ code: "no-chain", message: "This checkout has no snapshot chain yet. Pass --chain <chain-id>." },
+	{ code: "base-unavailable", message: "The prepared base for this snapshot is missing from storage." },
+	{ code: "wrong-base", message: "The cached base does not match the snapshot's base." },
+	{ code: "corrupt", message: "A stored chunk failed its checksum." },
+	{ code: "privileges", message: "Mounting the image needs privileges this user does not have." },
+	{
+		code: "credentials-missing",
+		message: "No AWS/S3 credentials found for s3://bucket/prefix (credentials-missing).",
+	},
+	{ code: "access-denied", message: "Storage refused the request (access-denied)." },
+	{ code: "unreachable", message: "Snapshot storage could not be reached (unreachable)." },
+	{ code: "restore-incomplete", message: "An earlier restore of this worktree did not finish." },
+] as const;
+
+/** Every reason a restore can come back conversation-only instead of restoring. */
+const REPORTED_REFUSALS = [
+	{ why: "snapshots-off", code: undefined, message: "Worktree snapshots are turned off." },
+	{ why: "no-storage", code: "no-storage", message: "No snapshot storage is set (no-storage)." },
+	{ why: "os-mismatch", code: "os-mismatch", message: "This worktree snapshot was created on darwin." },
+	{ why: "kept", code: undefined, message: "The local image was kept because it has unsaved changes." },
+] as const;
+
+describe("atomic snapshots restore and rollback refusals", () => {
+	let tempDir: string;
+
+	beforeEach(async () => {
+		tempDir = await mkdtemp(join(tmpdir(), "atomic-snap-refusals-"));
+	});
+
+	afterEach(async () => {
+		restore.outcome = undefined;
+		await rm(tempDir, { recursive: true, force: true });
+	});
+
+	const run = async (args: string[]) => {
+		const stdout: string[] = [];
+		const stderr: string[] = [];
+		const code = await runSnapshotsCommand(args, {
+			cwd: tempDir,
+			agentDir: join(tempDir, "agent"),
+			env: {},
+			stdout: (line) => stdout.push(line),
+			stderr: (line) => stderr.push(line),
+		});
+		return { code, stdout: stdout.join("\n"), stderr: stderr.join("\n") };
+	};
+
+	for (const command of [
+		["restore", "--chain", "c1"],
+		["rollback", "--chain", "c1", "--generation", "1"],
+	]) {
+		for (const refusal of THROWN_REFUSALS) {
+			it(`${command[0]} refused with ${refusal.code}: one plain line, or a JSON error object, and exit 1`, async () => {
+				restore.outcome = new SnapshotError({ code: refusal.code, message: refusal.message });
+				const plain = await run(command);
+				assert.equal(plain.code, 1);
+				assert.equal(plain.stdout, "");
+				assert.equal(plain.stderr, `Error: ${refusal.message}`);
+
+				const json = await run([...command, "--json"]);
+				assert.equal(json.code, 1);
+				assert.equal(json.stderr, "");
+				assert.deepEqual(JSON.parse(json.stdout), { error: { code: refusal.code, message: refusal.message } });
+			});
+		}
+	}
+
+	for (const refusal of REPORTED_REFUSALS) {
+		it(`restore that comes back conversation-only (${refusal.why}) says why and exits 1`, async () => {
+			restore.outcome = {
+				status: "conversation-only",
+				why: refusal.why,
+				message: refusal.message,
+				...(refusal.code !== undefined
+					? { error: new SnapshotError({ code: refusal.code, message: refusal.message }) }
+					: {}),
+			};
+			const plain = await run(["restore", "--chain", "c1"]);
+			assert.equal(plain.code, 1);
+			assert.equal(plain.stderr, `Error (${refusal.code ?? refusal.why}): ${refusal.message}`);
+			assert.doesNotMatch(plain.stderr, /\n\s+at /);
+
+			const json = await run(["restore", "--chain", "c1", "--json"]);
+			assert.equal(json.code, 1);
+			const report = JSON.parse(json.stdout) as { status: string; why: string; message: string };
+			assert.equal(report.status, "conversation-only");
+			assert.equal(report.why, refusal.why);
+			assert.equal(report.message, refusal.message);
+		});
+	}
+
+	it("an unexpected error is still one line without a stack trace", async () => {
+		restore.outcome = new TypeError("Cannot read properties of undefined (reading 'chain')");
+		const plain = await run(["restore", "--chain", "c1"]);
+		assert.equal(plain.code, 1);
+		assert.equal(plain.stderr, "Error: Cannot read properties of undefined (reading 'chain')");
+		const json = await run(["restore", "--chain", "c1", "--json"]);
+		assert.deepEqual(JSON.parse(json.stdout), {
+			error: { code: "error", message: "Cannot read properties of undefined (reading 'chain')" },
+		});
+	});
+});
