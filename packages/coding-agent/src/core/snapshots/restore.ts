@@ -727,13 +727,13 @@ async function restoreSnapshotAttempt(
 
 		if (liveTargetExists && !existingRestoreMarker && options.force !== true) {
 			if (!targetImageExists) {
-				return abortKeepLocal(
+				return await abortKeepLocal(
 					`A local file appeared at "${targetImagePath}" during restore staging; keeping it unchanged. Pass --force (force: true) to replace it.`,
 				);
 			}
 			const flushedStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
 			if (!localMarker?.imageStamp || !flushedStamp || !sameBackingFileStamp(flushedStamp, localMarker.imageStamp)) {
-				return abortKeepLocal(
+				return await abortKeepLocal(
 					`Local worktree image "${targetImagePath}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ` +
 						"Run `atomic snapshots fork --new-chain` to save local edits on a new chain, or `atomic snapshots restore --force` (force: true) to discard local edits and restore.",
 				);
@@ -756,7 +756,7 @@ async function restoreSnapshotAttempt(
 			} catch (linkErr) {
 				const code = (linkErr as NodeJS.ErrnoException)?.code;
 				if (code === "EEXIST") {
-					return abortKeepLocal(
+					return await abortKeepLocal(
 						`A local file appeared at "${targetImagePath}" right before install; keeping it unchanged. Pass --force (force: true) to replace it.`,
 					);
 				}
