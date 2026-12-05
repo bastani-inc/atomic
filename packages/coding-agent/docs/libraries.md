@@ -1,66 +1,91 @@
 ---
 title: "Standalone libraries"
 sidebarTitle: "All libraries"
-description: "Explore Atomic's six core @bastani/atomic-* TypeScript libraries and the optional PostgreSQL storage adapter package for extensions, SDK apps, and standalone Node.js 24.20+ projects."
+description: "Choose and install Atomic's six core @bastani/atomic-* TypeScript libraries and the optional PostgreSQL session storage adapter for extensions, SDK apps, and standalone Node.js 24.20+ projects."
 ---
 
-Atomic publishes six core TypeScript libraries and one optional storage adapter package (`@bastani/atomic-storage-postgres`), all requiring Node.js 24.20 or newer. Each package publishes on npm at Atomic's version with every release and works independently outside Atomic.
+Use this guide to choose and install Atomic's standalone TypeScript libraries in your own Node.js apps or Atomic extensions. Each package publishes on npm at Atomic's version with every release and works independently outside Atomic.
 
-## Core libraries
+If you want Atomic's full session lifecycle, built-in tools, compaction, and extensions instead of assembling lower-level libraries yourself, see [TypeScript SDK](/sdk) and [Configure session storage](/sdk/storage). To build custom UI inside Atomic extensions, see [Build TUI components](/tui).
 
-The six core libraries are bundled inside `@bastani/atomic` and provided to extensions automatically:
+## Before you begin
+
+Every `@bastani/atomic-*` library requires Node.js 24.20 or later.
+
+## Choose a core library
+
+Atomic bundles six core libraries inside `@bastani/atomic` and provides them to extensions automatically. Pick the library that matches your task:
 
 <Columns cols={2}>
   <Card title="@bastani/atomic-ai" href="/libraries/ai">
-    One API for every LLM provider: models, auth, streaming, tools, images, classification, and thinking.
+    Call LLM providers through one API with catalogs, auth, streaming, tools, image generation, classification, and reasoning.
   </Card>
   <Card title="@bastani/atomic-agent-core" href="/libraries/agent-core">
-    A stateful agent loop with tool execution, event streaming, steering, and follow-up messages.
+    Run a stateful agent loop with tool execution, event streaming, steering, follow-up queues, and browser proxy streaming.
   </Card>
   <Card title="@bastani/atomic-tui" href="/libraries/tui">
-    A terminal UI framework with differential rendering, alternate-screen viewports, overlays, and key handling.
+    Build interactive terminal interfaces with differential rendering, alternate-screen viewports, overlays, and keyboard or mouse handling.
   </Card>
   <Card title="@bastani/atomic-codemode" href="/libraries/codemode">
-    A QuickJS WebAssembly sandbox that runs model-written JavaScript whose only capability is calling injected tools.
+    Run model-written JavaScript inside a QuickJS WebAssembly sandbox whose only capability is calling injected tools.
   </Card>
   <Card title="@bastani/atomic-schema" href="/libraries/schema">
-    JSON Schema drafts 2020-12 and 7 builders and validation without `eval`, with zero runtime dependencies.
+    Build and validate JSON Schema drafts 2020-12 and 7 without `eval`, with zero runtime dependencies and optional coercion.
   </Card>
   <Card title="@bastani/atomic-telemetry" href="/libraries/telemetry">
-    Vendor-neutral telemetry contracts, metrics, trace rendering, and typed schemas that send nothing on their own.
+    Instrument spans, metrics, and cross-process trace propagation using vendor-neutral contracts and typed schemas.
   </Card>
 </Columns>
 
-## Storage adapter package
+## Add the PostgreSQL session storage adapter
 
-Remote SQL storage is **not** bundled into `@bastani/atomic`. Install the optional PostgreSQL adapter only when you store sessions or Intercom multi-node routing in PostgreSQL:
+Atomic doesn't bundle remote SQL session storage inside `@bastani/atomic`. Install the optional PostgreSQL adapter when you store sessions or Intercom multi-node routing in a shared PostgreSQL 16+ database. Session storage keeps conversations, snapshot storage keeps workspace snapshots, and snapshot data never goes into session storage; see [Storage](/storage) and [Worktree snapshots](/worktree-snapshots).
 
 <Columns cols={2}>
   <Card title="@bastani/atomic-storage-postgres" href="/libraries/storage-postgres">
-    PostgreSQL 16+ storage adapter (`openPostgresDatabase()`, cloud IAM, HTTP proxies, and pooler auto-detection) for shared sessions and Intercom.
+    Connect Atomic CLI or SDK apps to PostgreSQL 16+ session storage with connection pooling, cloud IAM auth, HTTP proxy tunneling, and transaction-pooler auto-detection.
   </Card>
 </Columns>
 
-For CLI usage, install the adapter in user scope with `atomic install npm:@bastani/atomic-storage-postgres`. For TypeScript SDK applications, install it with `npm install` alongside `@bastani/atomic` (see [SDK storage backends](/sdk/storage)).
+`@bastani/atomic-natives` is an internal N-API native module installed automatically as a runtime dependency of `@bastani/atomic`, with per-platform binaries in its `optionalDependencies`. Don't install or import it directly as a standalone library.
 
-<Note>
-**Native bindings:** `@bastani/atomic-natives` is an internal N-API native module installed automatically as a runtime dependency of `@bastani/atomic` (with per-platform binaries in its `optionalDependencies`) and is not intended as a standalone user library.
-</Note>
+## Install a library
 
-## Install
+How you install a package depends on where your code runs:
 
-Install any core library on its own with npm:
+- **Standalone Node.js or SDK app:** Install any core library or session storage adapter with npm. The following command installs `@bastani/atomic-ai`:
 
-```bash
-npm install @bastani/atomic-ai
-```
+  ```bash
+  npm install @bastani/atomic-ai
+  ```
 
-Inside an Atomic [extension](/extensions), import the six core libraries without installing them—the running Atomic process provides them so your extension shares its instances. If you publish an [Atomic package](/packages/authoring) that imports them, list them in `peerDependencies` with a `"*"` range.
+- **Atomic CLI with PostgreSQL session storage:** Install `@bastani/atomic-storage-postgres` in user scope (without `-l`) so Atomic can load the adapter across projects:
 
-To build on Atomic's sessions, tools, and extensions rather than bare libraries, use the [TypeScript SDK](/sdk) and [SDK storage backends](/sdk/storage). For custom extension UI, start with [Build TUI components](/tui).
+  ```bash
+  atomic install npm:@bastani/atomic-storage-postgres
+  ```
 
-## Older package names
+- **Atomic extension:** Import any of the six core libraries directly without installing them. The running Atomic process provides them so your extension shares its instances.
+- **Published Atomic package:** List any core libraries your [Atomic package](/packages/authoring) imports under `peerDependencies` with a `"*"` range.
 
-These libraries began as forks of pi's packages. Extensions written for pi still work inside Atomic: imports of `@earendil-works/pi-coding-agent` and `@mariozechner/pi-coding-agent` map to `@bastani/atomic`, while `@earendil-works/pi-ai`, `@earendil-works/pi-tui`, `@earendil-works/pi-agent-core`, `@earendil-works/pi-codemode`, `@earendil-works/pi-schema`, `@earendil-works/pi-telemetry`, their `@mariozechner/pi-*` equivalents, and `@bastani/pi-ai` (plus subpaths) map to the matching `@bastani/atomic-*` package.
+## Legacy package names
 
-Use the `@bastani/atomic-*` names in new code. The older names resolve only inside Atomic; outside Atomic, install the `@bastani/atomic-*` packages directly.
+These libraries began as forks of pi's packages. Existing extensions written for pi continue to run inside Atomic because the extension loader maps legacy specifiers (including subpaths) to their `@bastani/atomic` equivalents:
+
+| Legacy package name | Mapped Atomic package |
+| --- | --- |
+| `@earendil-works/pi-coding-agent`, `@mariozechner/pi-coding-agent` | `@bastani/atomic` |
+| `@bastani/pi-ai`, `@earendil-works/pi-ai`, `@mariozechner/pi-ai` | `@bastani/atomic-ai` |
+| `@earendil-works/pi-agent-core`, `@mariozechner/pi-agent-core` | `@bastani/atomic-agent-core` |
+| `@earendil-works/pi-tui`, `@mariozechner/pi-tui` | `@bastani/atomic-tui` |
+| `@earendil-works/pi-codemode`, `@mariozechner/pi-codemode` | `@bastani/atomic-codemode` |
+| `@earendil-works/pi-schema`, `@mariozechner/pi-schema` | `@bastani/atomic-schema` |
+| `@earendil-works/pi-telemetry`, `@mariozechner/pi-telemetry` | `@bastani/atomic-telemetry` |
+
+Use the `@bastani/atomic-*` names in your code. Legacy specifiers resolve only inside Atomic; outside Atomic, install the `@bastani/atomic-*` packages directly.
+
+## Next steps
+
+- Pick a library card to read its quick start and API reference.
+- Build on Atomic's full session runtime with the [TypeScript SDK](/sdk) and [Configure session storage](/sdk/storage).
+- Write an Atomic extension with [Extensions](/extensions).
