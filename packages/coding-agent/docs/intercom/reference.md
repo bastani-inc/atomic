@@ -37,7 +37,7 @@ The following table describes each `intercom` action:
 | `ask` | Sends a question to a live recipient and returns at delivery with `askId`, `delivered`, and `recipient` (`name`, `state`, and `currentAction` when known). A reply within `wait` returns inline; otherwise the ask stays pending with no expiry and its reply arrives later as a message (see [Compare `send`, `ask`, and `reply`](#send-vs-ask-vs-reply)). |
 | `reply` | Answers the Intercom message that triggered the current turn, or falls back to the sole unresolved inbound ask. With multiple pending asks, pass `to` or inspect with `pending` and pass `replyTo`. |
 | `pending` | Lists unresolved inbound asks (sender, message ID, elapsed time, and preview) and your pending outbound asks (ask ID, target, elapsed time, and question). |
-| `cancel` | Cancels one of your pending outbound asks when `askId` (any unique case-sensitive prefix) is passed (a late reply still appears once, marked late), or closes an inbound ask without replying when `replyTo` (exact full ID or exact 8-hex prefix) is passed. If both `askId` and `replyTo` are passed, `askId` wins. |
+| `cancel` | Cancels one of your pending outbound asks when `askId` (any unique case-sensitive prefix) is passed (a late reply still appears once, marked late), or closes an inbound ask without replying when `replyTo` (exact full ID or exact 8-hex prefix) is passed; the closed ask leaves `pending`, stays closed across restarts, and sends nothing to the asker. If both `askId` and `replyTo` are passed, `askId` wins. |
 | `status` | Reports connection state, session ID, all group memberships (plus reachable groups when a [reach policy](#reach-policies) applies), visible active session count, broker multi-node routing state with live peer broker count, and pending outbound ask count. Passing `group` performs a read-only peek. |
 
 To put two sessions in a private shared group, have both call `join`:
@@ -88,7 +88,12 @@ A name glob matching more than one session (including `*`) requires `broadcast: 
 The following example broadcasts an update to every matching worker session:
 
 ```typescript
-intercom({ action: "send", to: "subagent-worker-*", message: "Scope changed", broadcast: true });
+intercom({
+  action: "send",
+  to: "subagent-worker-*",
+  message: "Scope changed",
+  broadcast: true,
+});
 ```
 
 Patterns match only live sessions visible in `intercom list` and never cross group boundaries. `ask` and `replyTo` require one exact target and reject patterns.
@@ -259,9 +264,9 @@ When a delivery is refused, the tool result reports the human-readable reason an
 
 | `reasonCode` | Retryable | When | What to do |
 | --- | --- | --- | --- |
-| `recipient_completed` | No | The subagent completed and the send didn't trigger automatic resume (for example, a pattern send or a wake-limit refusal). | Ask the launching session to run `subagent({ action: "resume", id: "CHILD_ID", message })`. |
-| `recipient_failed` | No | The subagent failed and wasn't queued for resume. | Ask the launching session to run `subagent({ action: "resume", id: "CHILD_ID", message })`. |
-| `recipient_stopped` | No | The subagent was paused, quit, or interrupted and wasn't queued for resume. | Ask the launching session to run `subagent({ action: "resume", id: "CHILD_ID", message })`. |
+| `recipient_completed` | No | The subagent completed and the send didn't trigger automatic resume (for example, a pattern send or a wake-limit refusal). | Ask the launching session to run `subagent({ action: "resume", id: "<child-id>", message })`. |
+| `recipient_failed` | No | The subagent failed and wasn't queued for resume. | Ask the launching session to run `subagent({ action: "resume", id: "<child-id>", message })`. |
+| `recipient_stopped` | No | The subagent was paused, quit, or interrupted and wasn't queued for resume. | Ask the launching session to run `subagent({ action: "resume", id: "<child-id>", message })`. |
 | `recipient_cancelled` | No | The subagent was permanently cancelled. | Launch a fresh subagent if its work is still needed. |
 | `recipient_disconnected` | Yes | The subagent disconnected, didn't reconnect within 20 seconds, and no owner report arrived. | Check `subagent({ action: "status" })` in the launching session, or retry shortly. |
 | `recipient_owner_suspended` | Yes | The subagent is released, but its launching session is disconnected or suspended. | Retry after the launching session reconnects. |
@@ -330,9 +335,17 @@ The following script sends a rebase notice to every peer working in an `/api` di
 
 ```js
 const { sessions } = await tools.intercom({ action: "list" });
-const workers = sessions.filter((session) => !session.self && session.cwd.endsWith("/api"));
+const workers = sessions.filter(
+  (session) => !session.self && session.cwd.endsWith("/api"),
+);
 return Promise.all(
-  workers.map((session) => tools.intercom({ action: "send", to: session.sessionId, message: "Rebase on main" }))
+  workers.map((session) =>
+    tools.intercom({
+      action: "send",
+      to: session.sessionId,
+      message: "Rebase on main",
+    }),
+  ),
 );
 ```
 

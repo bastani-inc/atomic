@@ -20,8 +20,10 @@ The following table compares the four team and CI layouts Atomic recognizes:
 To inspect your active layout at any time, run `atomic team status`:
 
 ```bash
-atomic team status          # Human-readable profile, project group, and storage report
-atomic team status --json   # Machine-readable JSON output
+# Human-readable profile, project group, and storage report
+atomic team status
+# Machine-readable JSON output
+atomic team status --json
 ```
 
 `atomic team status --json` prints `{ profile, profileError?, projectGroup?, ...storageStatus }`, where `profile` is `{ profile, sessions, intercom }` (or `null` when configuration is invalid) and the remaining fields match `atomic storage status --json`. The command exits `1` if the `storage` selection is invalid, the adapter fails to load, or the database doesn't answer.
@@ -48,8 +50,16 @@ Confirm the following before connecting your machine:
 
     ```bash
     atomic install npm:@bastani/atomic-storage-postgres
-    (umask 077; printf 'Runtime password: '; read -rs password; printf '\n'; printf '%s' "$password" > ~/atomic-db-password)
-    atomic storage join 'postgresql://atomic_runtime@db.example.com:5432/atomic?sslmode=verify-full' --password-file ~/atomic-db-password
+    (
+      umask 077
+      printf 'Runtime password: '
+      read -rs password
+      printf '\n'
+      printf '%s' "$password" > ~/atomic-db-password
+    )
+    atomic storage join \
+      'postgresql://atomic_runtime@db.example.com:5432/atomic?sslmode=verify-full' \
+      --password-file ~/atomic-db-password
     rm ~/atomic-db-password  # atomic storage join keeps its own private copy
     ```
 
@@ -75,7 +85,7 @@ Confirm the following before connecting your machine:
 
     Replace the following:
 
-    - `GENERATED_ID`: Keep the exact `storage-token.<id>` filename that `atomic storage join` wrote.
+    - `GENERATED_ID`: The ID in the `storage-token.<id>` filename that `atomic storage join` wrote; copy it exactly.
   </Step>
   <Step title="Restart Intercom and verify">
     Restart the local Intercom broker so it connects to the shared database, then confirm the active profile reads `team`:
@@ -108,7 +118,7 @@ CI runners don't need a `settings.json` file. Configure shared session storage a
 
 | Variable | Value |
 | --- | --- |
-| `ATOMIC_STORAGE` | `{"adapter":"@bastani/atomic-storage-postgres","options":{"url":"TEAM_DB_URL"},"secrets":{"password":{"env":"ATOMIC_DB_PASSWORD"}}}` (add `"prefix"` when your team uses one) |
+| `ATOMIC_STORAGE` | `{"adapter":"@bastani/atomic-storage-postgres","options":{"url":"<postgres-url>"},"secrets":{"password":{"env":"ATOMIC_DB_PASSWORD"}}}` (add `"prefix"` when your team uses one) |
 | `ATOMIC_DB_PASSWORD` | Database password, read only when opening a store |
 | `ATOMIC_INTERCOM_GROUP` | Optional per-run group isolating one CI job or swarm from others |
 
@@ -123,7 +133,10 @@ jobs:
   agent:
     runs-on: ubuntu-latest
     env:
-      ATOMIC_STORAGE: '{"adapter":"@bastani/atomic-storage-postgres","options":{"url":"${{ vars.ATOMIC_DB_URL }}"},"secrets":{"password":{"env":"ATOMIC_DB_PASSWORD"}}}'
+      ATOMIC_STORAGE: >-
+        {"adapter":"@bastani/atomic-storage-postgres",
+        "options":{"url":"${{ vars.ATOMIC_DB_URL }}"},
+        "secrets":{"password":{"env":"ATOMIC_DB_PASSWORD"}}}
       ATOMIC_DB_PASSWORD: ${{ secrets.ATOMIC_DB_PASSWORD }}
     steps:
       - uses: actions/checkout@v5
@@ -156,7 +169,9 @@ on:
   workflow_dispatch:
 jobs:
   prebuild:
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: >-
+      github.ref ==
+      format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -165,9 +180,13 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - id: keys
-        run: atomic blueprint cache-key --format github-output >> "$GITHUB_OUTPUT"
-      - run: atomic blueprint prebuild --park --approve   # Runs blueprints to populate stores; trust only the default branch
-      - run: atomic --list-models                         # Compiles installed extensions into Atomic's cache
+        run: >-
+          atomic blueprint cache-key --format github-output
+          >> "$GITHUB_OUTPUT"
+      # Runs blueprints to populate stores; trust only the default branch
+      - run: atomic blueprint prebuild --park --approve
+      # Compiles installed extensions into Atomic's cache
+      - run: atomic --list-models
       - uses: actions/cache/save@v4
         with:
           key: ${{ steps.keys.outputs.stores-key }}
@@ -196,7 +215,9 @@ In the agent job, restore those cache entries before running Atomic:
           curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - id: keys
-        run: atomic blueprint cache-key --format github-output >> "$GITHUB_OUTPUT"
+        run: >-
+          atomic blueprint cache-key --format github-output
+          >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         with:
           key: ${{ steps.keys.outputs.stores-key }}

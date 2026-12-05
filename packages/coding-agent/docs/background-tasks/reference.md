@@ -45,7 +45,7 @@ Use the `kill` tool to stop shell or history tasks owned by your session, or use
   - `cleanup`: `{ kind: "active" | "draining" | "reaped" | "quarantined" | "failed", ... }`. When `cleanup.kind === "failed"`, the tool result sets `isError: true`.
   - If a command finished before `kill` ran, its original outcome is preserved. Stopping a task never erases its output or completion notice.
 - **History tasks (`history-N`).** Stops the scan, sends no completion notice, and returns plain text with `details: undefined` (no `CancelReceipt`).
-- **Subagent tasks.** Calling `kill` with a subagent task ID fails with `kill only supports shell tasks`. Use `subagent({ action: "quit", id })` or `subagent({ action: "pause", id })` instead.
+- **Subagent tasks.** Calling `kill` with a subagent task ID fails with `kill stops only bash and PowerShell commands and history:// reads or searches; <id> is a subagent. Stop it with subagent({ action: "quit", id: "<id>" }), which keeps it resumable.` Use `subagent({ action: "quit", id })` or `subagent({ action: "pause", id })` instead.
 - **Interactive stop-all (`Ctrl+X Ctrl+K`).** Stops every running or queued background subagent and shell owned by the session (including shells started by subagents). It doesn't stop background `history://` tasks.
 - **Windows supervision.** Native Windows refuses background shell launches it can't supervise, and legacy Windows Subsystem for Linux (WSL) `bash.exe` stdin transport isn't supported (run Atomic inside WSL for POSIX Bash).
 

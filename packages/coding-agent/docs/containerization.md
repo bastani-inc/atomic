@@ -41,7 +41,8 @@ Confirm the following prerequisites on your host:
     Copy `examples/extensions/gondolin` to a standalone path such as `~/.local/share/atomic-gondolin` for opt-in use with `-e`, then install its dependencies:
 
     ```bash
-    cp -R "$(npm root -g)/@bastani/atomic/examples/extensions/gondolin" ~/.local/share/atomic-gondolin
+    cp -R "$(npm root -g)/@bastani/atomic/examples/extensions/gondolin" \
+      ~/.local/share/atomic-gondolin
     cd ~/.local/share/atomic-gondolin
     npm ci --ignore-scripts
     ```
@@ -80,7 +81,8 @@ The example Gondolin extension routes selected built-in tools into the VM while 
 To expose only the routed built-in tools and prevent host Model Context Protocol (MCP) connections in a session, run:
 
 ```bash
-atomic --no-mcp --tools read,write,edit,bash,find,ls -e ~/.local/share/atomic-gondolin
+atomic --no-mcp --tools read,write,edit,bash,find,ls \
+  -e ~/.local/share/atomic-gondolin
 ```
 
 `ls` is a built-in tool that is off by default unless listed. Adding `--no-mcp` disables host MCP server connections; without `--no-mcp`, a `--tools` allowlist omitting `mcp__*` still connects host MCP servers and keeps their tools registered (and callable if you enable `codemode` or `tool_search`). Restricting [`--tools`](/reference/cli#tool-options) disables `intercom`, `subagent`, and other extension tools, though other loaded host extensions can still run code on the host—use whole-process isolation when host filesystem access must be prevented completely.

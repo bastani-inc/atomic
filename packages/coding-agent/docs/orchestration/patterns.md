@@ -69,7 +69,9 @@ const r = await tools.subagent({
   group: true,
   tasks: ["Linux", "Windows"].map((platform) => ({
     agent: "codebase-analyzer",
-    task: `Check ${platform} installation commands. Return evidence; don't edit.`,
+    task:
+      `Check ${platform} installation commands. ` +
+      "Return evidence; don't edit.",
   })),
 });
 store("platforms", r.tasks);
@@ -88,7 +90,9 @@ The following script launches an independent reviewer to break a proposed date f
 const r = await tools.subagent({
   agent: "codebase-analyzer",
   context: "fresh",
-  task: "Find a failing input for the proposed date formatter in src/date.ts. Give the input and expected output; don't edit.",
+  task:
+    "Find a failing input for the proposed date formatter in src/date.ts. " +
+    "Give the input and expected output; don't edit.",
 });
 store("date:review", r.tasks);
 return r.tasks;
@@ -107,7 +111,10 @@ const r = await tools.subagent({
   context: "fresh",
   tasks: ["year-boundary", "leap-day"].map((category) => ({
     agent: "codebase-analyzer",
-    task: `Inspect src/date.ts for ${category} edge cases. Return a JSON array of up to three { input, expected, line } test cases targeting risky branches. Don't edit files.`,
+    task:
+      `Inspect src/date.ts for ${category} edge cases. ` +
+      "Return a JSON array of up to three { input, expected, line } " +
+      "test cases targeting risky branches. Don't edit files.",
   })),
 });
 store("date:candidates", r.tasks);
@@ -127,7 +134,9 @@ const r = await tools.subagent({
   context: "fresh",
   tasks: ["lookup-table", "parser"].map((strategy) => ({
     agent: "worker",
-    task: `Implement the ${strategy} approach on your own branch; return the commit and test command.`,
+    task:
+      `Implement the ${strategy} approach on your own branch; ` +
+      "return the commit and test command.",
     worktree: { branch: `compare/${strategy}` },
   })),
 });
@@ -153,14 +162,18 @@ const check = await tools.bash({
   wait: { kind: "foreground", budgetMs: 60000 },
 });
 if (typeof check === "string") {
-  return `Test suite is still running in the background. Wait for completion before repairing.\n${check}`;
+  return (
+    "Test suite is still running in the background. " +
+    `Wait for completion before repairing.\n${check}`
+  );
 }
 if (check.exit_code === 0) return "Passed";
 
 const round = load("repair:round") ?? 0;
 if (round >= 3) return "Still failing after three repair attempts.";
 
-const output = typeof check.output === "string" ? check.output.slice(-2000) : "";
+const output =
+  typeof check.output === "string" ? check.output.slice(-2000) : "";
 const r = await tools.subagent({
   agent: "debugger",
   task: `Repair the test failure; don't suppress the test.\n${output}`,
@@ -187,7 +200,9 @@ if (!apiCommit) return "Verify the API slice and record its commit first.";
 const r = await tools.subagent({
   agent: "worker",
   worktree: { branch: "feature/cli", base: apiCommit },
-  task: `Wire the CLI to the API at ${apiCommit}. Add a CLI test, run it, and return the commit.`,
+  task:
+    `Wire the CLI to the API at ${apiCommit}. ` +
+    "Add a CLI test, run it, and return the commit.",
 });
 store("cli-slice", r.tasks);
 return r.tasks;

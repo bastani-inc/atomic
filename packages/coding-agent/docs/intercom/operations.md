@@ -129,14 +129,22 @@ Before you begin, confirm you have a reachable [PostgreSQL](/storage/postgres) d
 
     ```bash
     atomic install npm:@bastani/atomic-storage-postgres
-    (umask 077; printf 'Runtime password: '; read -rs password; printf '\n'; printf '%s' "$password" > ~/atomic-db-password)
-    atomic storage join 'postgresql://atomic_runtime@db.example.com:5432/atomic' --password-file ~/atomic-db-password --prefix team_
+    (
+      umask 077
+      printf 'Runtime password: '
+      read -rs password
+      printf '\n'
+      printf '%s' "$password" > ~/atomic-db-password
+    )
+    atomic storage join \
+      'postgresql://atomic_runtime@db.example.com:5432/atomic' \
+      --password-file ~/atomic-db-password --prefix team_
     rm ~/atomic-db-password  # atomic storage join keeps its own copy
     atomic intercom restart
     ```
   </Step>
   <Step title="Optional: Keep personal sessions local">
-    `atomic storage join` sets top-level `storage`, which shares both sessions and Intercom. To share Intercom while keeping personal sessions in local SQLite (see [Set up teams and continuous integration (CI)](/guides/team-setup)), add an empty `sessions.storage` object to `~/.atomic/agent/settings.json`:
+    `atomic storage join` sets top-level `storage`, which shares both sessions and Intercom. To share Intercom while keeping personal sessions in local SQLite (see [Set up teams and CI](/guides/team-setup)), add an empty `sessions.storage` object to `~/.atomic/agent/settings.json`:
 
     ```json
     { "sessions": { "storage": {} } }
@@ -160,7 +168,9 @@ The following `settings.json` snippet configures shared PostgreSQL session and I
 {
   "storage": {
     "adapter": "@bastani/atomic-storage-postgres",
-    "options": { "url": "postgresql://atomic_runtime@db.example.com:5432/atomic" },
+    "options": {
+      "url": "postgresql://atomic_runtime@db.example.com:5432/atomic"
+    },
     "secrets": { "password": { "env": "ATOMIC_DB_PASSWORD" } },
     "prefix": "team_"
   }

@@ -11,7 +11,7 @@ The following table matches each task-management goal to the right command or sh
 | What you want | Use this |
 | --- | --- |
 | See running subagents and switch views | Focus the [agent panel](#the-agent-panel) (`↓` on an empty prompt). |
-| Inspect all subagents, shells, and full output | Run [`/tasks`](#open-the-task-inspector) (or `/tasks TASK_ID`). |
+| Inspect all subagents, shells, and full output | Run [`/tasks`](#open-the-task-inspector) (or `/tasks <task-id>`). |
 | Wait for a task's result from a tool call | Call `{ action: "wait", id, budgetMs? }` on `subagent`, `bash`, `powershell`, `read`, or `search`. |
 | Stop one shell or history task | Call `kill({ id })`, or press `x` twice in `/tasks`. |
 | Pause, quit, or resume a subagent | Call `subagent({ action: "pause" \| "quit" \| "resume", id })`, or press `x` twice in `/tasks` or the agent panel. |
@@ -33,7 +33,10 @@ Each launch returns immediately with **Launched in background** and each subagen
 When your next step depends on a subagent's result, wait on its task ID instead of launching a second subagent:
 
 ```ts
-subagent({ agent: "codebase-analyzer", task: "Trace the authentication flow." });
+subagent({
+  agent: "codebase-analyzer",
+  task: "Trace the authentication flow.",
+});
 subagent({ action: "wait", id: "TASK_ID", budgetMs: 120000 });
 subagent({ action: "status", id: "TASK_ID" });
 ```
@@ -165,7 +168,7 @@ Selecting a subagent swaps the shared chat screen to its live transcript and rou
 
 ## Open the task inspector {#open-the-task-inspector}
 
-Run `/tasks` (or `/tasks TASK_ID`) to inspect all running and recent subagents and main-chat shells grouped under **Needs input**, **Working**, and **Done**. Opening or closing `/tasks` never interrupts running work.
+Run `/tasks` (or `/tasks <task-id>`) to inspect all running and recent subagents and main-chat shells grouped under **Needs input**, **Working**, and **Done**. Opening or closing `/tasks` never interrupts running work.
 
 The following table lists the `/tasks` keyboard controls:
 
@@ -190,8 +193,16 @@ Subagent-launched shells send heartbeats only to their launching subagent chat, 
 To override the interval per call, pass `heartbeatMs` (`0` disables; minimum `60000` ms / 1 minute):
 
 ```ts
-bash({ command: "npm run e2e", wait: { kind: "background" }, heartbeatMs: 300000 });
-subagent({ agent: "codebase-analyzer", task: "Map auth callers.", heartbeatMs: 0 });
+bash({
+  command: "npm run e2e",
+  wait: { kind: "background" },
+  heartbeatMs: 300000,
+});
+subagent({
+  agent: "codebase-analyzer",
+  task: "Map auth callers.",
+  heartbeatMs: 0,
+});
 ```
 
 To change the global default, set [`tasks.heartbeatMs`](/settings#tasks) in `settings.json`. To stop heartbeats from waking an idle session, set `tasks.heartbeatWakesIdleSession: false`. For sampling intervals, batching caps, and unread-heartbeat rules, see [Heartbeat sampling and batching](/background-tasks/reference#heartbeat-sampling-and-batching).
@@ -210,7 +221,7 @@ The following table lists common background task errors and how to fix them:
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `kill stops only bash and PowerShell commands and history:// reads or searches; <id> is a subagent. Stop it with subagent({ action: "quit", id: "<id>" }), which keeps it resumable.` | You passed a subagent task ID to `kill`. | Use `subagent({ action: "quit", id: CHILD_ID })` or `subagent({ action: "pause", id: CHILD_ID })` instead. |
+| `kill stops only bash and PowerShell commands and history:// reads or searches; <id> is a subagent. Stop it with subagent({ action: "quit", id: "<id>" }), which keeps it resumable.` | You passed a subagent task ID to `kill`. | Use `subagent({ action: "quit", id: "<id>" })` or `subagent({ action: "pause", id: "<id>" })` instead. |
 | New shell command is refused at the concurrency cap | Your session (including subagents) already has 64 live shell commands running. | Wait for a shell to finish, or stop unused shells with `kill` or `/tasks`. |
 | New `history://` scan is refused | Your session already has 4 live `history://` reads or searches running. | Wait for one to finish, or stop one with `kill({ id: "history-N" })`. |
 | `TaskEvicted` when waiting on an older shell task | More than 256 finished tasks completed after it, so its record and output file were evicted. | Read the original completion notice in chat or rerun the command if you need fresh output. |

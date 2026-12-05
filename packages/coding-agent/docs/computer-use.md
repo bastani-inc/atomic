@@ -72,15 +72,23 @@ Work on copies of source files in a scratch directory so originals stay untouche
 Every command prints one JSON envelope:
 
 ```json
-{"ok": true, "data": {"disposition": {"delivery": "delivered", "retry": "unsafe"}}}
+{
+  "ok": true,
+  "data": {
+    "disposition": { "delivery": "delivered", "retry": "unsafe" }
+  }
+}
 ```
 
 Load full version-matched manuals directly from the installed CLI:
 
 ```bash
-agent-desktop status                      # Platform, permissions, and supported surfaces
-agent-desktop skills get desktop          # Observe, act, verify loop and retry rules
-agent-desktop skills get platform         # OS-specific behavior and limits
+# Platform, permissions, and supported surfaces
+agent-desktop status
+# Observe, act, verify loop and retry rules
+agent-desktop skills get desktop
+# OS-specific behavior and limits
+agent-desktop skills get platform
 ```
 
 ### Install and check readiness
@@ -103,13 +111,14 @@ Keep these installation and permission rules in mind:
 
 ### Core workflow and key rules
 
-Map the app with a shallow snapshot, drill into one region, act on a ref, wait for the postcondition, and read it back (use `find --app APP_NAME --role ROLE --name LABEL --exact` when you already know the control):
+Map the app with a shallow snapshot, drill into one region, act on a ref, wait for the postcondition, and read it back (use `find --app <app> --role <role> --name <label> --exact` when you already know the control):
 
 ```bash
 agent-desktop snapshot --app "Notes" --skeleton -i --compact
 agent-desktop snapshot --root @s8f3k2p9:e3 -i --compact
 agent-desktop click @s8f3k2p9:e12
-agent-desktop wait --element @s8f3k2p9:e5 --predicate value --value "Done" --timeout 5000
+agent-desktop wait --element @s8f3k2p9:e5 \
+  --predicate value --value "Done" --timeout 5000
 agent-desktop get @s8f3k2p9:e5 --property value
 ```
 
@@ -117,9 +126,9 @@ Follow six operational rules when using `agent-desktop`:
 
 - **Retry only when safe.** Action responses report delivery status (`disposition.retry` on `data` or `error`). Retry automatically only when `retry` is `"safe"` (or on a `TIMEOUT` where element identity couldn't be resolved, meaning nothing was sent). Otherwise inspect live state (`get`, `is`, a fresh snapshot, or `details.post_state`) before acting again so you don't submit a form twice or reverse a setting. If `details.retryable` is `false`, waiting won't resolve the error.
 - **Refresh stale refs.** Refs belong to one snapshot. Drilling with `--root` replaces old refs inside that subtree (returning `STALE_REF` if reused) while keeping refs outside it valid. On `STALE_REF` or `SNAPSHOT_NOT_FOUND`, take a fresh snapshot.
-- **Handle repeated twin controls on Windows and Linux.** On macOS, identical twin buttons (such as Delete buttons in a list) each keep a distinct ref. On Windows and Linux, a ref resolves only when it is unique in the window or inside its nearest unique ancestor (such as a table cell inside its row). Identical twins without a unique ancestor return `AMBIGUOUS_TARGET`; choose a distinct control, or with approval for physical input use `--headed mouse-click --xy X,Y` (takes focus and is refused on Linux Wayland). If a snapshot was incomplete, retake it with a larger `--timeout-ms`.
+- **Handle repeated twin controls on Windows and Linux.** On macOS, identical twin buttons (such as Delete buttons in a list) each keep a distinct ref. On Windows and Linux, a ref resolves only when it is unique in the window or inside its nearest unique ancestor (such as a table cell inside its row). Identical twins without a unique ancestor return `AMBIGUOUS_TARGET`; choose a distinct control, or with approval for physical input use `--headed mouse-click --xy <x>,<y>` (takes focus and is refused on Linux Wayland). If a snapshot was incomplete, retake it with a larger `--timeout-ms`.
 - **Stay headless first and inspect overlays.** Ref actions use semantic accessibility APIs without stealing focus, cursor, or clipboard. Use `--headed` only when physical input (double-click, hover, drag) is needed and approved—never as a fallback for a failed headless call. Destructive actions (`close-app --force`, blocked shortcuts) require explicit approval and `--force`. When an action opens a menu, sheet, or alert, snapshot that overlay directly without `--skeleton`.
-- **Use sessions, PowerShell quoting, and Electron CDP safely.** Isolate concurrent runs with `agent-desktop session start --name run-1` and `--session` (or `AGENT_DESKTOP_SESSION`), ending only your own session. In PowerShell, quote every ref (`'@s8f3k2p9:e12'`) so `@` doesn't trigger splatting. To inspect web content inside a freshly launched Chromium or Electron app, run `agent-desktop launch "APP_NAME" --cdp` and connect with `agent-browser connect PORT`. Close the app with `close-app` immediately after you finish: an open DevTools port has no authentication, so any local process on the machine—including processes under other accounts—can control that app's web contents while it stays open.
+- **Use sessions, PowerShell quoting, and Electron CDP safely.** Isolate concurrent runs with `agent-desktop session start --name run-1` and `--session` (or `AGENT_DESKTOP_SESSION`), ending only your own session. In PowerShell, quote every ref (`'@s8f3k2p9:e12'`) so `@` doesn't trigger splatting. To inspect web content inside a freshly launched Chromium or Electron app, run `agent-desktop launch "<app>" --cdp` and connect with `agent-browser connect <port>`. Close the app with `close-app` immediately after you finish: an open DevTools port has no authentication, so any local process on the machine—including processes under other accounts—can control that app's web contents while it stays open.
 - **Keep an app open across tool calls.** On Windows, and for `agent-desktop` apps on Linux, an app or browser that a `bash` or `powershell` call opens ends when that call finishes, so the next call finds it gone. Start it in a background call that stays open—`agent-desktop launch notepad; sleep infinity` in `bash` or `agent-desktop launch notepad; Start-Sleep -Seconds 86400` in `powershell`—with `wait: { kind: "background" }`. Drive it from later calls, and stop that task with `kill` when finished, which also closes the app.
 
 ### macOS VM sandboxes
@@ -129,15 +138,20 @@ On Apple Silicon Macs (macOS 13+), `agent-desktop sandbox` runs isolated local m
 The following commands install the macOS provider, clone a base VM, run a guest command, and clean up:
 
 ```bash
-agent-desktop sandbox install macos                                 # Build and sign the VM host and guest agent
-agent-desktop sandbox create demo --provider macos --set from=base  # Clone a configured VM
-agent-desktop sandbox start demo                                    # Start headless (add --window for UI)
-agent-desktop sandbox status demo                                   # Wait until state is "running"
-agent-desktop sandbox exec demo -- status                           # Run a command inside the guest
+# Build and sign the VM host and guest agent
+agent-desktop sandbox install macos
+# Clone a configured VM
+agent-desktop sandbox create demo --provider macos --set from=base
+# Start headless (add --window for UI)
+agent-desktop sandbox start demo
+# Wait until state is "running"
+agent-desktop sandbox status demo
+# Run a command inside the guest
+agent-desktop sandbox exec demo -- status
 agent-desktop sandbox stop demo && agent-desktop sandbox rm demo
 ```
 
-Sandbox names use 1–32 lowercase letters, digits, or hyphens starting with a letter or digit. `create` takes one source: `--set from=SOURCE_SANDBOX` (recommended), `--set ipsw=latest`, or `--set ipsw=IPSW_PATH` (a multi-gigabyte macOS IPSW system restore image; first-time IPSW installs are experimental). Check `state` and `next` in JSON output rather than assuming `ok: true` means ready: states progress through `unavailable`, `missing`, `ready`, `working`, `needs_setup`, `running`, `stopped`, and `broken`. Stop a running sandbox before `rm`.
+Sandbox names use 1–32 lowercase letters, digits, or hyphens starting with a letter or digit. `create` takes one source: `--set from=<sandbox>` (recommended), `--set ipsw=latest`, or `--set ipsw=<path>` (a multi-gigabyte macOS IPSW system restore image; first-time IPSW installs are experimental). Check `state` and `next` in JSON output rather than assuming `ok: true` means ready: states progress through `unavailable`, `missing`, `ready`, `working`, `needs_setup`, `running`, `stopped`, and `broken`. Stop a running sandbox before `rm`.
 
 <Warning>
 **Sandbox isolation boundary.** A macOS sandbox isolates the desktop, not the network. Sandboxes on the same host share a virtual network and can reach host network services, so keep one trust level per host. The host reaches each guest through `agent-desktop-guest` over the VM's own socket device, which runs only the guest's `agent-desktop` (never a shell), and inside the guest Accessibility belongs to `agent-desktop-guest`.
@@ -147,7 +161,7 @@ Sandbox names use 1–32 lowercase letters, digits, or hyphens starting with a l
 
 `agent-desktop` operates through OS accessibility APIs and has four key limits:
 
-- **No pixel matching.** Controls without an accessibility tree (custom canvases, games, some remote desktops) have no refs. When approved, capture a `screenshot` to inspect visually and send coordinate clicks (`--headed mouse-click --xy X,Y`), noting what stayed unverified.
+- **No pixel matching.** Controls without an accessibility tree (custom canvases, games, some remote desktops) have no refs. When approved, capture a `screenshot` to inspect visually and send coordinate clicks (`--headed mouse-click --xy <x>,<y>`), noting what stayed unverified.
 - **No native iOS or Android apps.** `agent-desktop` detects mobile simulators only as host windows. Use `xcrun simctl`, Appium with XCUITest, or `adb` with UI Automator for native mobile apps, and `agent-browser -p ios` for Mobile Safari.
 - **Non-Chromium browsers.** Desktop Safari and Firefox expose partial accessibility trees; inspect a snapshot first and prefer `agent-browser` for web pages.
 - **Held input actions.** `key-down`, `key-up`, `mouse-down`, and `mouse-up` never send input on any OS; use `press`, `mouse-click`, or `drag`.
@@ -166,10 +180,10 @@ The following table lists every target `agent-browser` supports and its trade-of
 
 | Target | How | Notes |
 | --- | --- | --- |
-| Websites in Chrome/Chromium (macOS, Linux, Windows) | Default engine (headless or `--headed`), `--executable-path` for Brave/Chromium, or `--engine lightpanda` | Forms, uploads, downloads, JS dialogs, tabs, iframes, network routing, HTTP Archive (HAR), console/errors, `a1y` audits, Web Vitals, React inspection, and `record` videos. |
-| Mobile Safari in iOS Simulator or USB iPhone/iPad | `agent-browser -p ios --device "iPhone 16 Pro" open URL` | Requires macOS, Xcode simulators, `appium`, and `xcuitest`. Single tab only; no `record`, PDF export, `a1y`, or `--allowed-domains` (record with `xcrun simctl io booted recordVideo`). Close with `agent-browser -p ios close`. |
-| Mobile viewport emulation in Chrome | `agent-browser set device "iPhone 14"` or `set viewport WIDTH HEIGHT SCALE` | Emulates Chromium viewport and user agent, not WebKit Safari. |
-| Electron apps (VS Code, Slack, Discord, Figma, Notion, Spotify) and other CDP targets | Launch with `--remote-debugging-port=PORT` and run `agent-browser connect PORT` (or `--auto-connect`) | Covers WebView2 on Windows and remote-debugging Chrome (see `agent-browser skills get electron`). Attach to personal browsers only when authorized. |
+| Websites in Chrome/Chromium (macOS, Linux, Windows) | Default engine (headless or `--headed`), `--executable-path` for Brave/Chromium, or `--engine lightpanda` | Forms, uploads, downloads, JS dialogs, tabs, iframes, network routing, HTTP Archive (HAR), console/errors, `a11y` audits, Web Vitals, React inspection, and `record` videos. |
+| Mobile Safari in iOS Simulator or USB iPhone/iPad | `agent-browser -p ios --device "iPhone 16 Pro" open <url>` | Requires macOS, Xcode simulators, `appium`, and `xcuitest`. Single tab only; no `record`, PDF export, `a11y`, or `--allowed-domains` (record with `xcrun simctl io booted recordVideo`). Close with `agent-browser -p ios close`. |
+| Mobile viewport emulation in Chrome | `agent-browser set device "iPhone 14"` or `set viewport <width> <height> <scale>` | Emulates Chromium viewport and user agent, not WebKit Safari. |
+| Electron apps (VS Code, Slack, Discord, Figma, Notion, Spotify) and other CDP targets | Launch with `--remote-debugging-port=<port>` and run `agent-browser connect <port>` (or `--auto-connect`) | Covers WebView2 on Windows and remote-debugging Chrome (see `agent-browser skills get electron`). Attach to personal browsers only when authorized. |
 | Slack workspaces, cloud browsers, local HTML/PDF | `agent-browser skills get slack`, `-p browserbase\|browserless\|browseruse\|kernel\|agentcore`, or `--allow-file-access open file://...` | Cloud providers read credentials from their environment variables. |
 
 Switch to `agent-desktop` for native apps without CDP, already-running Electron apps you can't restart, desktop Safari or Firefox, browser chrome (toolbars, extension popups, print/save dialogs), OS pickers that `agent-browser upload` can't bypass, or cross-app flows.
@@ -229,7 +243,8 @@ Keep these Herdr behaviors in mind:
 
 ```bash
 herdr agent start reviewer --kind codex --pane PANE_ID
-herdr agent prompt reviewer "Review the diff and report actionable findings." --wait --timeout 120000
+herdr agent prompt reviewer \
+  "Review the diff and report actionable findings." --wait --timeout 120000
 herdr agent read reviewer --source recent-unwrapped --lines 120
 ```
 
@@ -237,7 +252,7 @@ Replace the following:
 
 - `PANE_ID`: The pane ID of an idle shell pane returned by `herdr pane split`.
 
-Prepend `--machine LABEL_OR_ID` to target saved SSH machine profiles (don't combine `--machine` with `--session`, `--remote`, or `--current`). Herdr exits `1` on server JSON errors and `2` on CLI syntax errors.
+Prepend `--machine <label-or-id>` to target saved SSH machine profiles (don't combine `--machine` with `--session`, `--remote`, or `--current`). Herdr exits `1` on server JSON errors and `2` on CLI syntax errors.
 
 ### `tmux` and `psmux` fallbacks
 
@@ -257,7 +272,7 @@ Replace the following:
 
 - `PANE_ID`: The pane ID printed by `tmux list-panes`.
 
-Use the bundled wait helper `skill://tmux/scripts/wait-for-text.sh -t PANE_ID -F -p MARKER -T SECONDS` (`-T 0` times out immediately). Split completion markers across arguments (as in `printf '%s%s\n' 'DONE_' 'a1b2c3'`) so `wait-for-text.sh` doesn't match the echoed command line in scrollback. See [tmux setup](/tmux) for interactive keybinding setup and the [psmux scripting guide](https://github.com/psmux/psmux/blob/master/docs/scripting.md) for Windows.
+Use the bundled wait helper `skill://tmux/scripts/wait-for-text.sh -t <pane-id> -F -p <marker> -T <seconds>` (`-T 0` times out immediately). Split completion markers across arguments (as in `printf '%s%s\n' 'DONE_' 'a1b2c3'`) so `wait-for-text.sh` doesn't match the echoed command line in scrollback. See [tmux setup](/tmux) for interactive keybinding setup and the [psmux scripting guide](https://github.com/psmux/psmux/blob/master/docs/scripting.md) for Windows.
 
 ## Application scripting and APIs
 
@@ -300,7 +315,7 @@ Prepare Windows for desktop and terminal automation as follows:
 - Install `agent-desktop` with npm from PowerShell and `uv` with `winget install --id=astral-sh.uv -e`.
 - Run inside the signed-in user's interactive desktop session (Windows 10 1809+ or Windows Server 2019+). Session 0 services, Server Core, User Account Control (UAC) secure desktops, and locked desktops aren't supported. No permission dialog is required.
 - Windows **UIPI** (User Interface Privilege Isolation) blocks input from a non-elevated terminal into an elevated app—handle elevated windows yourself instead of elevating Atomic.
-- In PowerShell, quote refs (`'@s8f3k2p9:e1'`) and set environment variables with `$env:NAME = 'value'`. Restore minimized windows first (`agent-desktop restore --app APP_NAME`) and prefer `set-value` over `--headed` `type`.
+- In PowerShell, quote refs (`'@s8f3k2p9:e1'`) and set environment variables with `$env:NAME = 'value'`. Restore minimized windows first (`agent-desktop restore --app <app>`) and prefer `set-value` over `--headed` `type`.
 - Fall back to native `psmux` when Herdr is unavailable (WSL `tmux` doesn't test Windows **ConPTY**, the Windows pseudo-console). See [Windows setup](/windows).
 
 ## Creative and cross-app workflows

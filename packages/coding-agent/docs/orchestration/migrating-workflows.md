@@ -17,11 +17,13 @@ Confirm the following before you convert a workflow:
 
 <Steps>
   <Step title="Start the conversion">
-    In chat, ask Atomic to convert the file or invoke `/skill:workflow` with the workflow path:
+    In chat, ask Atomic to convert the file:
 
     ```text
     Convert .atomic/workflows/triage.ts into a skill
     ```
+
+    Or invoke `/skill:workflow` directly with the workflow path:
 
     ```text
     /skill:workflow .atomic/workflows/triage.ts
@@ -86,16 +88,30 @@ Running the converted skill starts fresh work; earlier workflow run IDs can't re
 The following snippet shows a minimal earlier workflow file (`.atomic/workflows/triage.ts`):
 
 ```ts
-export default workflow("triage", async (ctx) => {
-  const verdict = await ctx.stage("classify", {
-    agent: "codebase-analyzer",
-    prompt: `Classify ${ctx.input.report} as bug, feature, or question.`,
-  });
-  return verdict;
+import { workflow } from "@bastani/atomic/workflows";
+import { Type } from "typebox";
+
+export default workflow({
+  name: "triage",
+  description: "Classify a report as bug, feature, or question.",
+  inputs: {
+    report: Type.String({ description: "Path to the report to classify." }),
+  },
+  outputs: {
+    label: Type.String({ description: "bug, feature, or question." }),
+  },
+  run: async (ctx) => {
+    const report = String(ctx.inputs.report);
+    const verdict = await ctx.task("classify", {
+      prompt: `Classify ${report} as bug, feature, or question.`,
+      context: "fresh",
+    });
+    return { label: verdict.text };
+  },
 });
 ```
 
-After conversion, Atomic writes a reusable skill (`.atomic/skills/triage/SKILL.md`) that launches the same read-only check from your main session:
+A converted skill (`.atomic/skills/triage/SKILL.md`) can look like this:
 
 ```markdown
 ---
@@ -169,7 +185,7 @@ The following table lists common migration issues and how to resolve them:
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `/skill:SKILL_NAME` doesn't appear after `/reload` | The skill name doesn't match `name` in `SKILL.md`, or the skill lives outside scanned folders. | Check the `name` field in `SKILL.md` and confirm the folder is listed in [Skill locations](/skills#locations). |
+| `/skill:<name>` doesn't appear after `/reload` | The skill name doesn't match `name` in `SKILL.md`, or the skill lives outside scanned folders. | Check the `name` field in `SKILL.md` and confirm the folder is listed in [Skill locations](/skills#locations). |
 | Workflow file isn't offered for conversion | The project is untrusted, or the file sits in a nested subfolder or beyond the 20-file startup list. | Trust the project (see [Project trust](/security#project-trust)) or pass the file path directly to `/skill:workflow`. |
 | Conversion stops because a skill already exists | Atomic never overwrites an existing skill. | Choose a new skill name or remove the old skill first. |
 | A run is interrupted mid-migration | Earlier workflow checkpoints can't be resumed. | Check `/tasks` in the original chat and verify any files written before restarting the skill. |

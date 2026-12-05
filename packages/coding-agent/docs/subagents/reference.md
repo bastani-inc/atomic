@@ -164,10 +164,10 @@ When `worktreeSetupHook` is configured, Atomic runs the hook once for each tempo
 ```json
 {
   "version": 1,
-  "repoRoot": "/home/alex/projects/api",
-  "worktreePath": "/home/alex/projects/api/.atomic/worktrees/run-a1b2c3d4",
-  "agentCwd": "/home/alex/projects/api/.atomic/worktrees/run-a1b2c3d4/packages/cli",
-  "branch": "atomic-subagent-...",
+  "repoRoot": "/home/user/api",
+  "worktreePath": "/home/user/api/.atomic/worktrees/a1b2c3d4-0",
+  "agentCwd": "/home/user/api/.atomic/worktrees/a1b2c3d4-0/packages/cli",
+  "branch": "worktree-a1b2c3d4-0",
   "index": 0,
   "runId": "a1b2c3d4",
   "baseCommit": "9f8e7d6c5b4a3210fedcba9876543210abcdef12",

@@ -22,15 +22,19 @@ Every subagent runs in the background. Let completion notices report back instea
 
 To delegate work in chat, describe the goal, boundaries, and verification check in plain language. Atomic picks the specialist and execution shape (single subagent, parallel batch, or forked context) for you.
 
-For example, try any of these prompts:
+For example, ask Atomic to map a subsystem before editing:
 
 ```text
 Map the authentication flow with focused subagents before I change it.
 ```
 
+To run several independent review passes in parallel:
+
 ```text
 Run a parallel review: one pass for current behavior, one for failure modes, and one for existing patterns.
 ```
+
+To check external library behavior against local code:
 
 ```text
 Research the upstream library behavior online, then compare it with our local implementation.
@@ -58,7 +62,7 @@ The following table lists each bundled agent, its default context, whether it ed
 
 ### Browse agents with `/agents`
 
-To inspect active agents in an interactive session, run `/agents` (or `/agents QUERY`). Atomic groups definitions in precedence order: **Project**, **User**, **Built-in**, and **Package**. Use these keys in the browser:
+To inspect active agents in an interactive session, run `/agents` (or `/agents <filter>`). Atomic groups definitions in precedence order: **Project**, **User**, **Built-in**, and **Package**. Use these keys in the browser:
 
 - Type to filter by name, description, or source.
 - Select an agent and press `Enter` to inspect its model, fallbacks, default context, tools, file path, and system prompt.
@@ -181,7 +185,10 @@ Subagents return their results directly. Atomic doesn't infer acceptance gates, 
 The following examples launch a subagent, wait up to two minutes for its result, and check its status:
 
 ```ts
-subagent({ agent: "codebase-analyzer", task: "Trace the auth flow with file references." });
+subagent({
+  agent: "codebase-analyzer",
+  task: "Trace the auth flow with file references.",
+});
 subagent({ action: "wait", id: "TASK_ID", budgetMs: 120000 });
 subagent({ action: "status", id: "TASK_ID" });
 ```
@@ -192,7 +199,7 @@ Replace the following:
 
 Keep these launch and wait behaviors in mind:
 
-- **Waiting.** `subagent({ action: "wait", id: TASK_ID, budgetMs? })` observes an existing task launched by this session for up to `budgetMs` milliseconds (default `30000` ms). Ending a wait on budget, pressing `Esc`, user steering (`input-needed`), or an inbound Intercom message (`intercom-coordination`) leaves the subagent running. Wait again when you need its result (see [Observation and wait matrix](/background-tasks/reference#choose-how-long-to-wait)).
+- **Waiting.** `subagent({ action: "wait", id: "<taskId>", budgetMs? })` observes an existing task launched by this session for up to `budgetMs` milliseconds (default `30000` ms). Ending a wait on budget, pressing `Esc`, user steering (`input-needed`), or an inbound Intercom message (`intercom-coordination`) leaves the subagent running. Wait again when you need its result (see [Observation and wait matrix](/background-tasks/reference#choose-how-long-to-wait)).
 - **Repeating tasks (`count`).** In parallel `tasks`, set `count` (integer `>= 1`) on an item to repeat it `N` times. Expanded items count toward `parallel.maxTasks`.
 - **Concurrency.** Multiple single-agent calls emitted in one assistant message combine into one parallel run sharing `concurrency` (shared options must match across those calls; prefer one explicit `{ tasks: [...] }` call). Returning from launch or ending a wait doesn't free a running slot.
 - **Heartbeats.** Running subagents send [task heartbeats](/background-tasks#task-heartbeats) every 15 minutes by default. Override with `heartbeatMs` (`0` disables; minimum `60000` ms).
@@ -205,7 +212,7 @@ Keep these launch and wait behaviors in mind:
 
 ### Inspect and switch to tasks
 
-Run `/tasks` (or `/tasks TASK_ID`) or press `↓` on an empty prompt to focus the agent panel under the prompt. From either view you can monitor running, waiting, and finished subagents and their nested shells:
+Run `/tasks` (or `/tasks <task-id>`) or press `↓` on an empty prompt to focus the agent panel under the prompt. From either view you can monitor running, waiting, and finished subagents and their nested shells:
 
 - **Switch to a subagent.** Select a subagent row and press `Enter` (or click it) to view its live transcript and message it on the shared chat screen. Press `←` on an empty prompt or select `main` in the panel to return without interrupting the subagent.
 - **Pause or stop.** While viewing a working subagent, press `Esc` (or `Ctrl+C` on an empty prompt) to pause its active turn without affecting main chat. In `/tasks` or the agent panel, press `x` twice within three seconds to stop a running task resumably, or `x` once to dismiss a finished row.
@@ -221,10 +228,14 @@ Use `pause`, `quit`, and `resume` to control subagent runs. The `id` parameter a
 The following examples show common run-control calls:
 
 ```ts
-subagent({ action: "pause", id: "CHILD_ID" });  // Stop now; keep queued messages for resume
-subagent({ action: "pause", all: true });       // Pause all running subagents of this session
-subagent({ action: "quit", id: "CHILD_ID" });   // Stop gracefully; stays resumable
-subagent({ action: "quit", all: true });        // Stop running and already-paused subagents
+// Stop now; keep queued messages for resume
+subagent({ action: "pause", id: "CHILD_ID" });
+// Pause all running subagents of this session
+subagent({ action: "pause", all: true });
+// Stop gracefully; stays resumable
+subagent({ action: "quit", id: "CHILD_ID" });
+// Stop running and already-paused subagents
+subagent({ action: "quit", all: true });
 subagent({
   action: "resume",
   id: "CHILD_ID",
@@ -251,7 +262,7 @@ When an expand hint appears after resuming a subagent, press `Ctrl+O` (or your c
 
 #### Messages that resume a finished subagent
 
-Any session allowed to message a subagent under Intercom group and reach rules can wake it. A single-target `intercom` `send` or `ask` to a completed or failed subagent returns immediately with `queued: true`, and the launching session resumes the subagent to handle the message. Calling `subagent({ action: "resume", id: "INTERCOM_NAME", message })` for a subagent launched by another session sends `message` through that same wake queue.
+Any session allowed to message a subagent under Intercom group and reach rules can wake it. A single-target `intercom` `send` or `ask` to a completed or failed subagent returns immediately with `queued: true`, and the launching session resumes the subagent to handle the message. Calling `subagent({ action: "resume", id: "<intercom-name>", message })` for a subagent launched by another session sends `message` through that same wake queue.
 
 Messages to a paused or quit subagent wait in a durable queue without resuming it until the launching session continues it. Message-triggered resumes are capped at six resumes in 10 minutes and chain depth 4 (see [Messages that resume a finished subagent](/intercom/reference#messages-that-resume-a-finished-subagent)).
 
@@ -273,7 +284,7 @@ Finished, paused, quit, and permanently cancelled subagents don't auto-relaunch,
 
 Every subagent stores its session in the launching session's own [session storage](/storage) (local SQLite by default, shared PostgreSQL, JSON Lines (JSONL) directory, or in-memory), regardless of `cwd`, worktrees, forks, or codemode launches. Subagents resume, wake, and export wherever the launching session opens, including [another machine sharing the same database](/guides/resume-on-any-machine):
 
-- **Visibility and `history://`.** Subagent sessions are marked internal, so `/resume`, `atomic -r`, `-c`, and `history://sessions` omit them. You can still read a subagent session directly with `history://sessions/SESSION_ID` (add `?project=DIR` if it ran in another directory or worktree). In SQLite and PostgreSQL session storage, forked subagents share their parent's conversation history instead of copying it (see [Shared-history forks](/storage#shared-history-forks)).
+- **Visibility and `history://`.** Subagent sessions are marked internal, so `/resume`, `atomic -r`, `-c`, and `history://sessions` omit them. You can still read a subagent session directly with `history://sessions/<sessionId>` (add `?project=<dir>` if it ran in another directory or worktree). In SQLite and PostgreSQL session storage, forked subagents share their parent's conversation history instead of copying it (see [Shared-history forks](/storage#shared-history-forks)).
 - **Unsaved sessions.** Sessions started with `--no-session` or in-memory session storage keep subagent sessions in memory and move finished transcripts to a temporary file cleaned on exit.
 - **Worktree snapshots.** When [worktree snapshots](/worktree-snapshots) are enabled, subagents record snapshots of checkouts they modify so reopening restores the newest state cleanly.
 
@@ -300,14 +311,24 @@ The following parallel launch instructs three reviewers to coordinate findings d
 
 ```typescript
 const peerRules =
-  "Your siblings review the same diff. Run intercom list to find them, share every confirmed finding, " +
-  "ask them whatever you need, and debate disagreements with evidence. Then return your own structured verdict.";
+  "Your siblings review the same diff. Run intercom list to find them, " +
+  "share every confirmed finding, ask them whatever you need, and debate " +
+  "disagreements with evidence. Then return your own structured verdict.";
 
 subagent({
   tasks: [
-    { agent: "codebase-analyzer", task: `Review correctness of the auth changes. ${peerRules}` },
-    { agent: "codebase-analyzer", task: `Review security of the auth changes. ${peerRules}` },
-    { agent: "codebase-analyzer", task: `Review test coverage of the auth changes. ${peerRules}` },
+    {
+      agent: "codebase-analyzer",
+      task: `Review correctness of the auth changes. ${peerRules}`,
+    },
+    {
+      agent: "codebase-analyzer",
+      task: `Review security of the auth changes. ${peerRules}`,
+    },
+    {
+      agent: "codebase-analyzer",
+      task: `Review test coverage of the auth changes. ${peerRules}`,
+    },
   ],
 });
 ```
@@ -386,7 +407,7 @@ The following table lists common subagent launch and control issues and how to f
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `worktree: true` fails before launch | Tracked files have uncommitted edits, or tasks in the batch set different `cwd` values. | Commit or stash tracked edits and use one shared `cwd`, or use a named `worktree: { branch }`. |
-| `worktree: true` doesn't create a worktree | Single-agent `{ agent, task }` launches ignore `worktree: true`. | Use `worktree: { branch: "BRANCH_NAME" }` for an isolated single-agent checkout. |
+| `worktree: true` doesn't create a worktree | Single-agent `{ agent, task }` launches ignore `worktree: true`. | Use `worktree: { branch: "<branch>" }` for an isolated single-agent checkout. |
 | `resume` fails on a subagent | The subagent is still running, permanently cancelled (`killed`), or unrestorable (`gone`). | Message a running subagent over Intercom (or `pause`/`quit` it first). Launch a fresh subagent if it is `killed` or `gone`. |
 | A fresh sibling ran in forked context | Another task in the same batch used an agent with `defaultContext: fork` (such as `worker`) while `context` was omitted. | Pass `context: "fresh"` explicitly or launch `worker` in a separate call. |
 | `reads: true` is rejected | Single-agent mode accepts only an array of paths or `false`. | Pass an array of paths in single-agent mode, or use parallel `tasks[]` to apply `defaultReads`. |

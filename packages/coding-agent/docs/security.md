@@ -72,7 +72,7 @@ Project trust applies consistently across folders, Git worktrees, subagents, ext
   - A subagent in a worktree created by its launch (`worktree: true` or a named worktree) inherits the trust of the folder the worktree was created from, regardless of where the worktree lives on disk.
   - A subagent's result reports when a folder's project resources were skipped, and a subagent of an untrusted session is never trusted.
 - **Extension `project_trust` hooks.** Global and explicit CLI `-e` extensions can decide project trust through the [`project_trust`](/extensions/events#project_trust) hook before Atomic checks `trust.json` or prompts you. The first handler returning `{ trusted: "yes" }` or `{ trusted: "no" }` wins (and saves to `trust.json` when `remember: true`), while `{ trusted: "undecided" }` passes to later handlers and built-in rules. Hooks don't run when `--approve` or `--no-approve` overrides trust (see `project-trust.ts` in [Extension examples](/extensions/examples#events-and-gates)).
-- **External `-e` directories.** If a directory passed to `-e DIR` contains resources under its own `.atomic`, legacy `.pi`, or `.agents/skills`, Atomic checks `trust.json` for that directory's canonical path before loading them because those extensions run with your user permissions. Passing `--approve` (`-a`) or `--no-approve` (`-na`) also overrides trust for those directories.
+- **External `-e` directories.** If a directory passed to `-e <path>` contains resources under its own `.atomic`, legacy `.pi`, or `.agents/skills`, Atomic checks `trust.json` for that directory's canonical path before loading them because those extensions run with your user permissions. Passing `--approve` (`-a`) or `--no-approve` (`-na`) also overrides trust for those directories.
 - **Non-interactive runs.** Print mode (`-p`), `--mode json`, and `--mode rpc` (remote procedure call (RPC)) never open a trust prompt. Without a saved decision, `defaultProjectTrust: "ask"` and `"never"` leave the project untrusted and skip project resources, while `"always"` trusts the project. Pass `--approve` (`-a`) or `--no-approve` (`-na`) to override trust for one run.
 
 ## No built-in sandbox {#no-built-in-sandbox}
@@ -130,7 +130,10 @@ If you bind-mount a host directory read/write, writes inside the container or VM
 The following commands export a short-lived OAuth bearer token and an API key into shell variables:
 
 ```bash
-TOKEN=$(atomic auth print-bearer-token --provider openai-codex --model gpt-6.2-sol --min-expiry 45m)
+TOKEN=$(
+  atomic auth print-bearer-token \
+    --provider openai-codex --model gpt-6.2-sol --min-expiry 45m
+)
 KEY=$(atomic auth check --provider openai --credentials)
 ```
 
