@@ -27,7 +27,12 @@ import { setLongTimeout } from "@bastani/atomic-timers";
 import { ENV_CODEMODE_MAX_WORKERS, getCodemodeWorkerUrlAsync, getEnvValue, getQuickJSWasmPath } from "../../config.js";
 import type { ExtensionToolContext } from "../../core/extensions/context-types.ts";
 import type { ToolNamespace } from "../../core/extensions/tool-types.ts";
-import { redactRequestErrorText, requestSecrets } from "../../core/request-secret-redaction.ts";
+import {
+	redactRequestErrorText,
+	requestSecrets,
+	showsUnmaskableSecret,
+	WITHHELD_ERROR_TEXT,
+} from "../../core/request-secret-redaction.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import { formatSize, sliceHead, sliceTail } from "../../core/tools/truncate.ts";
 import { combineUsage } from "../../core/usage-totals.ts";
@@ -578,7 +583,9 @@ function modelGlobals(
 		record.status = result.stopReason === "stop" ? "ok" : result.stopReason === "aborted" ? "cancelled" : "error";
 		if (result.errorMessage) {
 			// Redact before cutting: a cut credential may no longer look like one.
-			result.errorMessage = redactRequestErrorText(result.errorMessage, sentSecrets);
+			result.errorMessage = showsUnmaskableSecret(result.errorMessage, sentSecrets)
+				? WITHHELD_ERROR_TEXT
+				: redactRequestErrorText(result.errorMessage, sentSecrets);
 			record.error = result.errorMessage.slice(0, 500);
 		}
 		if (result.usage) {
