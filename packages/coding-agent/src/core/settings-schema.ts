@@ -71,18 +71,15 @@ const SnapshotSettingsSchema = Type.Object({
 	chain: Type.Optional(
 		Type.String({
 			description:
-				"Optional snapshot chain identifier for worktrees shared across multiple sessions. Defaults to the session ID.",
+				"Optional snapshot chain identifier for worktrees shared across multiple sessions. Sessions default to the session ID; standalone CLI saves mint and record a per-worktree chain.",
 		}),
 	),
 	engine: Type.Optional(
-		Type.Union(
-			[Type.Literal("auto"), Type.Literal("metadata-only"), Type.Literal("clone-base"), Type.Literal("content")],
-			{
-				description:
-					"Blockdiff capture engine selection (auto chooses the fastest engine supported by the filesystem).",
-				default: "auto",
-			},
-		),
+		Type.Union([Type.Literal("auto"), Type.Literal("metadata-only"), Type.Literal("content")], {
+			description:
+				"Blockdiff capture engine selection (auto chooses the fastest engine supported by the filesystem).",
+			default: "auto",
+		}),
 	),
 	cacheDir: Type.Optional(
 		Type.String({
@@ -206,6 +203,12 @@ const SnapshotSettingsSchema = Type.Object({
 		Type.String({
 			description:
 				"Directory storing verified read-only prepared base images (defaults to ~/.atomic/agent/snapshot-bases). Place on the same reflink filesystem as imageDir.",
+		}),
+	),
+	baseStorage: Type.Optional(
+		Type.String({
+			description:
+				"Optional separate snapshot storage URL for shared read-only prepared bases (az://, abfss://, https://<acct>.blob.core.windows.net/..., s3://, gs://, or file://). Credentials are never permitted in this URL.",
 		}),
 	),
 	imageDir: Type.Optional(

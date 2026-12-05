@@ -757,7 +757,9 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 			return report.saved ? 0 : 1;
 		}
 		if (report.saved) {
-			const engineNote = report.engineReason ? ` (${report.engine}; ${report.engineReason})` : ` (${report.engine})`;
+			const engineNote = report.fallbackReason
+				? ` (${report.engine}; ${report.fallbackReason})`
+				: ` (${report.engine})`;
 			out(
 				`saved ${report.snapshotId} on chain ${report.chain} generation ${report.generation}${engineNote}, ${formatBytesHuman(report.uploadedBytes)} uploaded; restore elsewhere with: ${APP_NAME} snapshots restore --chain ${report.chain}`,
 			);

@@ -1,16 +1,16 @@
 /**
- * Devin-model disk-image worktree snapshot capture (`saveSnapshot`), prepared-base lifecycle
+ * Disk-image worktree snapshot capture (`saveSnapshot`), prepared-base lifecycle
  * (`prepareSnapshotBase`, `ensureSnapshotBase`, `initSnapshotWorktree`), generation history
  * (`listSnapshotGenerations`), read-only state (`snapshotState`), and status (`snapshotStatus`).
  *
  * Manifest v3 stores `.bdiff` range data as fixed logical-bucket content-addressed chunks
  * (default 8 MiB, 4 KiB-aligned, per-chunk zstd level 1) so unchanged regions across generations
  * are stored once, wakes reassemble in parallel for one `blockdiffApply`, and rollback/fork
- * share chunks safely under `publishSnapshot`'s four store rules.
+ * share chunks safely alongside concurrent garbage collection.
  */
 
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { BlockdiffActiveEngine } from "@bastani/atomic-natives";
@@ -18,11 +18,13 @@ import { getAgentDir } from "../../config.js";
 import { SettingsManager } from "../settings-manager.ts";
 import {
 	DEFAULT_SNAPSHOT_GRACE_SECONDS,
+	dataObjectKey,
 	getManifest,
 	manifestObjectKey,
 	openSnapshotObjectStore,
 	type PublishSnapshotBlobInput,
 	parseAllowedSettingsSources,
+	probeSnapshotStorage,
 	publishSnapshot,
 	type RawSnapshotSettingsInput,
 	type ResolvedSnapshotStorageConfig,
@@ -30,6 +32,8 @@ import {
 	type SnapshotRemovedSettingNotice,
 	type SnapshotSessionPointer,
 	sha256Bytes,
+	storageNotConfiguredError,
+	toOpenSnapshotBaseStoreOptions,
 	toOpenSnapshotObjectStoreOptions,
 } from "../snapshot-storage/index.js";
 import { hasProjectTrustInputsAsync, ProjectTrustStore } from "../trust-manager.ts";
@@ -55,6 +59,7 @@ import {
 	withQuiescedImage,
 } from "./image-platform.js";
 import {
+	assertConfinedImagePath,
 	chainMarkerPath,
 	readChainMarker,
 	readRestoreMarker,
@@ -64,6 +69,7 @@ import {
 } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import {
+	assertValidBaseId,
 	type BlockdiffImageBaseRef,
 	type BlockdiffImageManifestV3,
 	type BlockdiffManifestChunk,
@@ -83,6 +89,58 @@ import {
 	type SnapshotStatusReport,
 	toSnapshotError,
 } from "./types.js";
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/u;
+const SAFE_SNAPSHOT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+const MAX_MANIFEST_IMAGE_BYTES = 1024 * 1024 * 1024 * 1024; // 1 TiB upper bound against hostile manifests
+
+export function assertValidSnapshotId(snapshotId: string): string {
+	if (
+		typeof snapshotId !== "string" ||
+		snapshotId.length === 0 ||
+		snapshotId === "." ||
+		snapshotId === ".." ||
+		snapshotId.includes("..") ||
+		!SAFE_SNAPSHOT_ID_RE.test(snapshotId)
+	) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `Invalid snapshot identifier "${String(snapshotId)}".`,
+			retryable: false,
+		});
+	}
+	return snapshotId;
+}
+
+export function assertValidChainHead(head: {
+	readonly generation?: unknown;
+	readonly snapshotId?: unknown;
+	readonly manifestKey?: unknown;
+	readonly manifestSha256?: unknown;
+}): void {
+	if (
+		typeof head.generation !== "number" ||
+		!Number.isSafeInteger(head.generation) ||
+		head.generation < 1 ||
+		typeof head.snapshotId !== "string" ||
+		typeof head.manifestSha256 !== "string" ||
+		!SHA256_HEX_RE.test(head.manifestSha256)
+	) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: "Chain head metadata contains invalid generation, snapshotId, or manifestSha256.",
+			retryable: false,
+		});
+	}
+	assertValidSnapshotId(head.snapshotId);
+	if (head.manifestKey !== undefined && head.manifestKey !== manifestObjectKey(head.snapshotId)) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `Chain head manifestKey "${String(head.manifestKey)}" does not match snapshotId "${head.snapshotId}".`,
+			retryable: false,
+		});
+	}
+}
 
 /** Generates a random per-worktree chain identifier persisted in `chain.json`. */
 export function mintWorktreeChainId(): string {
@@ -133,6 +191,7 @@ function sdkOptionsToRawInput(sdk: SnapshotSdkOptions | undefined): RawSnapshotS
 	return {
 		...(sdk.enabled !== undefined ? { enabled: sdk.enabled } : {}),
 		...(sdk.storage !== undefined ? { storage: sdk.storage } : {}),
+		...(sdk.baseStorage !== undefined ? { baseStorage: sdk.baseStorage } : {}),
 		...(sdk.engine !== undefined ? { engine: sdk.engine } : {}),
 		...(sdk.chain !== undefined ? { chain: sdk.chain } : {}),
 		...(sdk.imageSizeBytes !== undefined ? { imageSizeBytes: sdk.imageSizeBytes } : {}),
@@ -147,6 +206,8 @@ function sdkOptionsToRawInput(sdk: SnapshotSdkOptions | undefined): RawSnapshotS
 		...(sdk.cacheMaxBytes !== undefined ? { cacheMaxBytes: sdk.cacheMaxBytes } : {}),
 		...(sdk.credentialFile !== undefined ? { credentialFile: sdk.credentialFile } : {}),
 		...(sdk.credential !== undefined ? { credential: sdk.credential } : {}),
+		...(sdk.baseCredentialFile !== undefined ? { baseCredentialFile: sdk.baseCredentialFile } : {}),
+		...(sdk.baseCredential !== undefined ? { baseCredential: sdk.baseCredential } : {}),
 	};
 }
 
@@ -225,13 +286,21 @@ export interface InternalSnapshotStatusOptions extends SnapshotStatusOptions {
 	readonly rpc?: SnapshotSdkOptions;
 }
 
-/** Loads and validates a v3 chunked disk-image manifest from storage (verifying its SHA-256). */
+/** Loads and strictly validates a v3 chunked disk-image manifest from storage (verifying SHA-256, hashes, keys, and bounds). */
 export async function loadImageManifestV3(
 	store: SnapshotObjectStore,
 	snapshotId: string,
 	expectedSha256?: string,
 	signal?: AbortSignal,
 ): Promise<BlockdiffImageManifestV3> {
+	assertValidSnapshotId(snapshotId);
+	if (expectedSha256 !== undefined && !SHA256_HEX_RE.test(expectedSha256)) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `Expected manifest SHA-256 for "${snapshotId}" is not a valid 64-character hex digest.`,
+			retryable: false,
+		});
+	}
 	const raw = await getManifest(store, snapshotId, { expectedSha256, signal });
 	if (!raw) {
 		throw new SnapshotError({
@@ -251,27 +320,160 @@ export async function loadImageManifestV3(
 			cause: error,
 		});
 	}
+	const failCorrupt = (detail: string): never => {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `Snapshot manifest "${snapshotId}" failed validation: ${detail}`,
+			retryable: false,
+		});
+	};
 	if (
 		parsed.version !== 3 ||
 		parsed.snapshotId !== snapshotId ||
+		typeof parsed.generation !== "number" ||
+		!Number.isSafeInteger(parsed.generation) ||
+		parsed.generation < 1 ||
 		typeof parsed.os !== "string" ||
-		typeof parsed.imageFormat !== "string" ||
+		(parsed.imageFormat !== "xfs-raw" &&
+			parsed.imageFormat !== "vhdx-ntfs" &&
+			parsed.imageFormat !== "apfs-sparseimage") ||
 		typeof parsed.imageBytes !== "number" ||
+		!Number.isSafeInteger(parsed.imageBytes) ||
+		parsed.imageBytes < 0 ||
+		parsed.imageBytes > MAX_MANIFEST_IMAGE_BYTES ||
 		!parsed.base ||
-		typeof parsed.base.baseId !== "string" ||
-		typeof parsed.base.rawSha256 !== "string" ||
-		typeof parsed.base.compactKey !== "string" ||
 		!parsed.diff ||
-		typeof parsed.diff.chunkSizeBytes !== "number" ||
 		!Array.isArray(parsed.diff.chunks)
 	) {
-		throw new SnapshotError({
-			code: "corrupt",
-			message: `Snapshot manifest "${snapshotId}" does not match chunked disk-image schema v3.`,
-			retryable: false,
-		});
+		failCorrupt("does not match chunked disk-image schema v3");
 	}
-	return parsed as BlockdiffImageManifestV3;
+	const manifest = parsed as BlockdiffImageManifestV3;
+	assertValidBaseId(manifest.base.baseId);
+	if (manifest.baseId !== manifest.base.baseId) {
+		failCorrupt("top-level baseId does not match base.baseId");
+	}
+	if (
+		typeof manifest.base.rawSha256 !== "string" ||
+		!SHA256_HEX_RE.test(manifest.base.rawSha256) ||
+		typeof manifest.base.compactSha256 !== "string" ||
+		!SHA256_HEX_RE.test(manifest.base.compactSha256) ||
+		typeof manifest.base.compactRawSha256 !== "string" ||
+		!SHA256_HEX_RE.test(manifest.base.compactRawSha256)
+	) {
+		failCorrupt("base digest fields must be 64-character lowercase hex SHA-256 strings");
+	}
+	if (manifest.base.compactKey !== dataObjectKey(manifest.base.compactSha256)) {
+		failCorrupt("base.compactKey does not match canonical data key for base.compactSha256");
+	}
+	if (
+		typeof manifest.base.imageBytes !== "number" ||
+		!Number.isSafeInteger(manifest.base.imageBytes) ||
+		manifest.base.imageBytes < 0 ||
+		manifest.base.imageBytes > MAX_MANIFEST_IMAGE_BYTES ||
+		typeof manifest.base.compactBytes !== "number" ||
+		!Number.isSafeInteger(manifest.base.compactBytes) ||
+		manifest.base.compactBytes < 0 ||
+		typeof manifest.base.compactRawBytes !== "number" ||
+		!Number.isSafeInteger(manifest.base.compactRawBytes) ||
+		manifest.base.compactRawBytes < 0
+	) {
+		failCorrupt("base size fields must be bounded non-negative integers");
+	}
+	if (
+		typeof manifest.diff.chunkSizeBytes !== "number" ||
+		!Number.isSafeInteger(manifest.diff.chunkSizeBytes) ||
+		manifest.diff.chunkSizeBytes < 4096 ||
+		manifest.diff.chunkSizeBytes % 4096 !== 0 ||
+		typeof manifest.diff.rawBdiffSha256 !== "string" ||
+		!SHA256_HEX_RE.test(manifest.diff.rawBdiffSha256) ||
+		(manifest.diff.targetRawSha256 !== undefined &&
+			(typeof manifest.diff.targetRawSha256 !== "string" || !SHA256_HEX_RE.test(manifest.diff.targetRawSha256))) ||
+		typeof manifest.diff.diffDataBytes !== "number" ||
+		!Number.isSafeInteger(manifest.diff.diffDataBytes) ||
+		manifest.diff.diffDataBytes < 0 ||
+		typeof manifest.diff.storedBytes !== "number" ||
+		!Number.isSafeInteger(manifest.diff.storedBytes) ||
+		manifest.diff.storedBytes < 0
+	) {
+		failCorrupt("diff header fields are invalid or out of bounds");
+	}
+	let prevBucket = -1;
+	for (const chunk of manifest.diff.chunks) {
+		if (
+			typeof chunk !== "object" ||
+			chunk === null ||
+			typeof chunk.bucket !== "number" ||
+			!Number.isSafeInteger(chunk.bucket) ||
+			chunk.bucket <= prevBucket ||
+			typeof chunk.dataSha256 !== "string" ||
+			!SHA256_HEX_RE.test(chunk.dataSha256) ||
+			typeof chunk.rawSha256 !== "string" ||
+			!SHA256_HEX_RE.test(chunk.rawSha256) ||
+			chunk.dataKey !== dataObjectKey(chunk.dataSha256) ||
+			(chunk.encoding !== "zstd" && chunk.encoding !== "none") ||
+			typeof chunk.dataBytes !== "number" ||
+			!Number.isSafeInteger(chunk.dataBytes) ||
+			chunk.dataBytes < 0 ||
+			typeof chunk.rawBytes !== "number" ||
+			!Number.isSafeInteger(chunk.rawBytes) ||
+			chunk.rawBytes < 0 ||
+			!Array.isArray(chunk.ranges) ||
+			chunk.ranges.length === 0
+		) {
+			failCorrupt("chunk entry has invalid bucket, digest, key namespace, encoding, or range list");
+		}
+		prevBucket = chunk.bucket;
+		let sumRangeBytes = 0;
+		let prevEnd = -1;
+		for (const r of chunk.ranges) {
+			if (
+				typeof r !== "object" ||
+				r === null ||
+				typeof r.offset !== "number" ||
+				!Number.isSafeInteger(r.offset) ||
+				r.offset < 0 ||
+				r.offset % 4096 !== 0 ||
+				typeof r.length !== "number" ||
+				!Number.isSafeInteger(r.length) ||
+				r.length <= 0 ||
+				r.offset < prevEnd ||
+				r.offset + r.length > manifest.imageBytes
+			) {
+				failCorrupt("chunk range is misaligned, overlapping, or out of image bounds");
+			}
+			prevEnd = r.offset + r.length;
+			sumRangeBytes += r.length;
+		}
+		if (sumRangeBytes !== chunk.rawBytes) {
+			failCorrupt("chunk rawBytes does not match sum of range lengths");
+		}
+	}
+	if (manifest.history !== undefined) {
+		if (!Array.isArray(manifest.history)) {
+			failCorrupt("history must be an array");
+		}
+		for (const h of manifest.history) {
+			if (
+				typeof h !== "object" ||
+				h === null ||
+				typeof h.generation !== "number" ||
+				!Number.isSafeInteger(h.generation) ||
+				h.generation < 1 ||
+				typeof h.snapshotId !== "string" ||
+				typeof h.manifestSha256 !== "string" ||
+				!SHA256_HEX_RE.test(h.manifestSha256) ||
+				typeof h.baseId !== "string"
+			) {
+				failCorrupt("history entry has invalid generation, snapshotId, baseId, or manifestSha256");
+			}
+			assertValidSnapshotId(h.snapshotId);
+			assertValidBaseId(h.baseId);
+			if (h.manifestKey !== manifestObjectKey(h.snapshotId)) {
+				failCorrupt(`history manifestKey "${String(h.manifestKey)}" does not match snapshotId "${h.snapshotId}"`);
+			}
+		}
+	}
+	return manifest;
 }
 
 /** Normalizes chronological chain history records, falling back to the head itself if absent. */
@@ -397,11 +599,7 @@ export async function listSnapshotGenerations(options: ListSnapshotGenerationsOp
 		requireStorageWhenEnabled: false,
 	});
 	if (!config.storage) {
-		throw new SnapshotError({
-			code: "no-storage",
-			message: "Configure snapshots.storage (or pass --storage <url>) to list snapshot generations.",
-			retryable: false,
-		});
+		throw toSnapshotError(storageNotConfiguredError("cli"));
 	}
 	const { stateDir } = await resolveWorktreeStateDir(config.imageDir, cwd);
 	const localMarker = await readChainMarker(stateDir);
@@ -416,6 +614,7 @@ export async function listSnapshotGenerations(options: ListSnapshotGenerationsOp
 		if (!headState) {
 			return { chain, generations: [] };
 		}
+		assertValidChainHead(headState.head);
 		const headManifest = await loadImageManifestV3(
 			store,
 			headState.head.snapshotId,
@@ -445,15 +644,25 @@ export async function prepareSnapshotBase(
 		sdk: options.snapshots,
 		requireStorageWhenEnabled: false,
 	});
-	if (!config.storage) {
-		throw new SnapshotError({
-			code: "no-storage",
-			message: "Configure snapshots.storage (or pass --storage <url>) before creating a prepared base.",
-			retryable: false,
-		});
+	const baseStoreOpts = toOpenSnapshotBaseStoreOptions(config, options.env);
+	if (!baseStoreOpts && !config.storage) {
+		throw toSnapshotError(storageNotConfiguredError("cli"));
 	}
-	const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, options.env));
+	const store = await openSnapshotObjectStore(baseStoreOpts ?? toOpenSnapshotObjectStoreOptions(config, options.env));
 	try {
+		// Fail fast on missing credentials, missing optional cloud auth SDKs, or write-denied
+		// storage BEFORE formatting or cloning a repository into the base image.
+		const probe = await probeSnapshotStorage(store, { signal: options.signal });
+		if (!probe.ok || !probe.canWrite) {
+			throw new SnapshotError({
+				code: probe.errorCode
+					? toSnapshotError({ code: probe.errorCode, message: probe.message }).code
+					: "access-denied",
+				message:
+					probe.message || `Snapshot storage "${store.url}" is not writable; cannot upload a prepared base image.`,
+				retryable: false,
+			});
+		}
 		return await buildAndUploadSnapshotBase(store, {
 			baseCacheDir: config.baseCacheDir,
 			imageSizeBytes: options.imageSizeBytes ?? config.imageSizeBytes,
@@ -487,14 +696,11 @@ export async function ensureSnapshotBase(
 		sdk: options.snapshots,
 		requireStorageWhenEnabled: false,
 	});
-	if (!config.storage) {
-		throw new SnapshotError({
-			code: "no-storage",
-			message: "Configure snapshots.storage (or pass --storage <url>) before ensuring a prepared base.",
-			retryable: false,
-		});
+	const baseStoreOpts = toOpenSnapshotBaseStoreOptions(config, options.env);
+	if (!baseStoreOpts && !config.storage) {
+		throw toSnapshotError(storageNotConfiguredError("cli"));
 	}
-	const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, options.env));
+	const store = await openSnapshotObjectStore(baseStoreOpts ?? toOpenSnapshotObjectStoreOptions(config, options.env));
 	try {
 		const base = await loadBaseRefFromStore(store, options.baseId, options.signal);
 		const localFormat = platformImageFormat();
@@ -538,21 +744,20 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 		chainOverride: options.chain,
 		requireStorageWhenEnabled: false,
 	});
-	if (!config.storage) {
-		throw new SnapshotError({
-			code: "no-storage",
-			message: "Configure snapshots.storage (or pass --storage <url>) before initializing a snapshot worktree.",
-			retryable: false,
-		});
+	const baseStoreOpts = toOpenSnapshotBaseStoreOptions(config, options.env);
+	if (!baseStoreOpts && !config.storage) {
+		throw toSnapshotError(storageNotConfiguredError("cli"));
 	}
 	const format = platformImageFormat();
 	const controller = resolveMountController({
 		mountController: options.mountController ?? options.snapshots?.mountController,
 		mountHelper: config.mountHelper,
 	});
-	const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, options.env));
+	const baseStore = await openSnapshotObjectStore(
+		baseStoreOpts ?? toOpenSnapshotObjectStoreOptions(config, options.env),
+	);
 	try {
-		const base = await loadBaseRefFromStore(store, options.baseId, options.signal);
+		const base = await loadBaseRefFromStore(baseStore, options.baseId, options.signal);
 		if (base.os !== process.platform || base.imageFormat !== format) {
 			throw new SnapshotError({
 				code: "os-mismatch",
@@ -560,7 +765,7 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 				retryable: false,
 			});
 		}
-		const ensured = await ensureLocalBaseImage(store, base, {
+		const ensured = await ensureLocalBaseImage(baseStore, base, {
 			baseCacheDir: config.baseCacheDir,
 			onProgress: options.onProgress,
 			signal: options.signal,
@@ -574,13 +779,14 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 		const cloned = await cloneImageReflinkOrCopy(ensured.filePath, imagePath, { mode: 0o600 });
 		await mkdir(mountPoint, { recursive: true });
 		await controller.mount({ imagePath, mountPoint, format, signal: options.signal });
+		const imageStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
 
 		const chain = resolveChainKey({ config, mintIfMissing: true });
 		await writeChainMarker(stateDir, {
 			version: 2,
 			worktreeId,
 			chain,
-			storageUrl: config.storage,
+			...(config.storage ? { storageUrl: config.storage } : {}),
 			generation: 0,
 			snapshotId: "",
 			manifestSha256: "",
@@ -590,6 +796,7 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 			mountPoint,
 			imageFormat: format,
 			imageBytes: base.imageBytes,
+			...(imageStamp ? { imageStamp } : {}),
 			updatedAt: new Date().toISOString(),
 		});
 		await registerMountBinding(config.imageDir, mountPoint, worktreeId);
@@ -603,7 +810,7 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 			baseCacheHit: ensured.cacheHit,
 		};
 	} finally {
-		await store.close();
+		await baseStore.close();
 	}
 }
 
@@ -747,8 +954,8 @@ export async function snapshotStateInternal(options: InternalSnapshotStateOption
 /**
  * Quiesces the worktree's sparse disk image, computes `.bdiff` against its prepared base, splits
  * into fixed logical-bucket content-addressed chunks (~8 MiB, zstd level 1), deduplicates
- * unchanged chunks against the current chain head, re-stamps the base and reused chunks under
- * `publishSnapshot`'s four store rules, and advances the fenced chain head with history.
+ * unchanged chunks against the current chain head, re-stamps the base and reused chunks safely
+ * against concurrent garbage collection, and advances the fenced chain head with history.
  */
 export async function saveSnapshot(options: SaveSnapshotOptions): Promise<SnapshotSaveReport> {
 	return saveSnapshotInternal(options);
@@ -796,11 +1003,11 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		config.mountHelper || options.mountController?.checkpoint || options.snapshots?.mountController?.checkpoint,
 	);
 	let store: SnapshotObjectStore | undefined;
+	let baseStore: SnapshotObjectStore | undefined;
 	let tempDir: string | undefined;
 
 	try {
 		const { worktreeId, stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint);
-		await mkdir(stateDir, { recursive: true });
 		const localMarker = await readChainMarker(stateDir);
 		const restoreMarker = await readRestoreMarker(stateDir);
 
@@ -826,7 +1033,11 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			forceNewRandom: options.newChain === true,
 		});
 
-		const imagePath = options.imagePath ? resolve(options.imagePath) : localMarker?.imagePath;
+		const imagePath = options.imagePath
+			? resolve(options.imagePath)
+			: localMarker?.imagePath
+				? await assertConfinedImagePath(config.imageDir, localMarker.imagePath)
+				: undefined;
 		if (!imagePath) {
 			throw new SnapshotError({
 				code: "not-mounted",
@@ -835,7 +1046,11 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			});
 		}
 
+		// Open and authorize storage BEFORE creating local state or temporary directories.
 		store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, options.env));
+		const baseStoreOpts = toOpenSnapshotBaseStoreOptions(config, options.env);
+		const hasExternalBaseStore = baseStoreOpts !== undefined;
+		baseStore = baseStoreOpts ? await openSnapshotObjectStore(baseStoreOpts) : store;
 		const headState = await store.getHead(chain, { signal: options.signal });
 
 		// Enforce single-writer ABA fencing (`chain`, `generation`, `snapshotId`, `manifestSha256`).
@@ -845,6 +1060,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		let headManifest: BlockdiffImageManifestV3 | undefined;
 
 		if (headState) {
+			assertValidChainHead(headState.head);
 			if (options.newChain === true) {
 				throw new SnapshotError({
 					code: "chain-conflict",
@@ -914,6 +1130,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		let baseRef: BlockdiffImageBaseRef;
 		let localBasePath: string;
 		if (targetBaseId) {
+			assertValidBaseId(targetBaseId);
 			if (headManifest && headManifest.base.baseId === targetBaseId) {
 				baseRef = {
 					version: 1,
@@ -924,18 +1141,51 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					...headManifest.base,
 				};
 			} else {
-				baseRef = await loadBaseRefFromStore(store, targetBaseId, options.signal);
+				baseRef = await loadBaseRefFromStore(baseStore, targetBaseId, options.signal);
 			}
 			if (options.baseImagePath) {
 				localBasePath = resolve(options.baseImagePath);
+				// Always verify an explicit caller-supplied base file against baseRef size + SHA-256
+				// so a mismatched same-size local base can never silently produce a corrupt diff.
+				const baseStat = await lstat(localBasePath).catch(() => undefined);
+				if (!baseStat?.isFile()) {
+					throw new SnapshotError({
+						code: "wrong-base",
+						message: `Explicit base image "${localBasePath}" does not exist or is not a regular file.`,
+						retryable: false,
+					});
+				}
+				if (baseStat.size !== baseRef.imageBytes) {
+					throw new SnapshotError({
+						code: "wrong-base",
+						message: `Explicit base image "${localBasePath}" size (${baseStat.size} bytes) does not match base "${baseRef.baseId}" (${baseRef.imageBytes} bytes).`,
+						retryable: false,
+					});
+				}
+				const actualBaseHash = await sha256FileStreaming(localBasePath, options.signal);
+				if (actualBaseHash.size !== baseRef.imageBytes || actualBaseHash.sha256 !== baseRef.rawSha256) {
+					throw new SnapshotError({
+						code: "wrong-base",
+						message: `Explicit base image "${localBasePath}" digest (${actualBaseHash.sha256}) does not match base "${baseRef.baseId}" (${baseRef.rawSha256}).`,
+						retryable: false,
+					});
+				}
 			} else {
-				const ensured = await ensureLocalBaseImage(store, baseRef, {
+				const ensured = await ensureLocalBaseImage(baseStore, baseRef, {
 					baseCacheDir: config.baseCacheDir,
 					signal: options.signal,
 				});
 				localBasePath = ensured.filePath;
 			}
 		} else {
+			if (hasExternalBaseStore) {
+				throw new SnapshotError({
+					code: "base-unavailable",
+					message:
+						"When snapshots.baseStorage is configured, pass an existing prepared baseId instead of uploading a base from a document save.",
+					retryable: false,
+				});
+			}
 			const built = await buildAndUploadSnapshotBase(store, {
 				baseCacheDir: config.baseCacheDir,
 				imageSizeBytes: config.imageSizeBytes,
@@ -949,6 +1199,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			localBasePath = built.localBasePath;
 		}
 
+		await mkdir(stateDir, { recursive: true });
 		const tmpRoot = join(dirname(imagePath), ".atomic-save-tmp");
 		await mkdir(tmpRoot, { recursive: true });
 		tempDir = await mkdtemp(join(tmpRoot, "save-"));
@@ -966,7 +1217,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				!config.mountHelper &&
 				!(typeof controller.isMounted === "function" ? await controller.isMounted(mountPoint) : false),
 		);
-		const diffResult = await (preMountedRawOnly
+		const quiescedOutcome = await (preMountedRawOnly
 			? (async () => {
 					await fdatasyncFile(imagePath);
 					const pre = await readBackingFileStamp(imagePath);
@@ -988,7 +1239,10 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					const targetRawSha256 = options.verifyTarget
 						? (await sha256FileStreaming(imagePath, options.signal)).sha256
 						: undefined;
-					return { created, targetRawSha256, attestation: undefined as unknown };
+					return {
+						value: { created, targetRawSha256, attestation: undefined as unknown },
+						liveStillMounted: false,
+					};
 				})()
 			: withQuiescedImage(
 					controller,
@@ -1049,8 +1303,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					},
 				));
 
-		const { created, targetRawSha256, attestation } = diffResult;
-		const engineReason = created.engineReason ?? created.fallbackReason;
+		const { created, targetRawSha256, attestation } = quiescedOutcome.value;
+		const liveStillMounted = quiescedOutcome.liveStillMounted;
+		const fallbackReason = created.fallbackReason;
 		const rawBdiffSha256 = created.bdiffSha256 ?? (await sha256FileStreaming(rawBdiffPath, options.signal)).sha256;
 		const rawBdiffBytes = created.bdiffFileBytes;
 
@@ -1066,18 +1321,55 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		}
 
 		// Unchanged fast-path: identical raw .bdiff + identical base against the current head manifest.
+		// Revalidate that the live store head still matches generation G, return G's committed attestation
+		// (never the G+1 checkpoint attestation), and detach only after verifying durability.
 		if (
 			headState &&
 			headManifest &&
 			headManifest.base.rawSha256 === baseRef.rawSha256 &&
 			headManifest.diff.rawBdiffSha256 === rawBdiffSha256
 		) {
-			const baseAlive = await store.touch(baseRef.compactKey, {
-				expectedSha256: baseRef.compactSha256,
-				signal: options.signal,
-			});
+			const liveHead = await store.getHead(chain, { signal: options.signal });
+			if (!liveHead) {
+				throw new SnapshotError({
+					code: "chain-conflict",
+					conflict: "head-missing",
+					expectedGeneration: headState.head.generation,
+					message: `Chain "${chain}" head disappeared while verifying unchanged save (expected generation ${headState.head.generation}).`,
+					retryable: false,
+				});
+			}
+			assertValidChainHead(liveHead.head);
+			if (
+				liveHead.head.generation !== headState.head.generation ||
+				liveHead.head.snapshotId !== headState.head.snapshotId ||
+				liveHead.head.manifestSha256 !== headState.head.manifestSha256
+			) {
+				throw new SnapshotError({
+					code: "chain-conflict",
+					conflict: "head-advanced",
+					headGeneration: liveHead.head.generation,
+					expectedGeneration: headState.head.generation,
+					headUpdatedAt: liveHead.head.updatedAt,
+					message: formatHeadAdvancedMessage({
+						chain,
+						headGeneration: liveHead.head.generation,
+						expectedGeneration: headState.head.generation,
+						headUpdatedAt: liveHead.head.updatedAt,
+					}),
+					retryable: false,
+				});
+			}
+			const baseAlive = hasExternalBaseStore
+				? true
+				: await store.touch(baseRef.compactKey, {
+						expectedSha256: baseRef.compactSha256,
+						signal: options.signal,
+					});
 			if (baseAlive) {
-				const effectiveAttestation = attestation !== undefined ? attestation : headManifest.attestation;
+				if (releaseMount && liveStillMounted) {
+					await controller.unmount({ imagePath, mountPoint, format, signal: options.signal });
+				}
 				return {
 					saved: true,
 					partial: false,
@@ -1086,13 +1378,13 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					generation: headState.head.generation,
 					baseId: baseRef.baseId,
 					engine: created.engine,
-					...(engineReason ? { engineReason } : {}),
+					...(fallbackReason ? { fallbackReason } : {}),
 					compression: config.compression,
 					diffDataBytes: created.diffDataBytes,
 					uploadedBytes: 0,
 					totalBytes: created.targetSize,
 					unchanged: true,
-					...(effectiveAttestation !== undefined ? { attestation: effectiveAttestation } : {}),
+					...(headManifest.attestation !== undefined ? { attestation: headManifest.attestation } : {}),
 					omitted: [],
 					notPreserved: [],
 					ms: Math.round(performance.now() - started),
@@ -1100,7 +1392,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			}
 		}
 
-		// Split `.bdiff` into fixed logical-bucket chunks (reusing unchanged chunks from `headManifest`!).
+		// Split `.bdiff` into fixed logical-bucket chunks (reusing unchanged chunks from `headManifest`).
 		const split = await splitBdiffIntoAlignedChunks(rawBdiffPath, {
 			tempDir,
 			chunkSizeBytes: config.chunkSizeBytes,
@@ -1123,8 +1415,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			});
 		}
 
-		// Re-stamp `base.compactKey` and every reused chunk under the four store rules.
-		// Any object whose `touch` returns false is rebuilt and added to `blobsToPublish` before manifest PUT.
+		// Re-stamp reused objects (and `base.compactKey` when using single-prefix storage) so concurrent
+		// garbage collection cannot collect them. Missing objects are rebuilt and uploaded under their
+		// freshly computed content hash before the manifest is written.
 		const storeRef = store;
 		let effectiveBase = baseRef;
 		const restampTrackers: {
@@ -1145,53 +1438,55 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			newBytesUploaded += size;
 		};
 
-		// 1. Base object Rule 1 check
-		const baseTouched = await storeRef.touch(effectiveBase.compactKey, {
-			expectedSha256: effectiveBase.compactSha256,
-			signal: options.signal,
-		});
-		if (baseTouched) {
-			const meta = await storeRef.head(effectiveBase.compactKey, { signal: options.signal });
-			restampTrackers.push({
-				key: effectiveBase.compactKey,
-				sha256: effectiveBase.compactSha256,
-				size: effectiveBase.compactBytes,
-				stampMs: meta?.lastModified ? meta.lastModified.getTime() : undefined,
-				rebuildPath: async () =>
-					(
-						await buildCompactBaseBlobFromLocalImage(
-							localBasePath,
-							tempDir!,
-							effectiveBase.compactEncoding === "bdiff+zstd" ? "zstd" : "none",
-							options.signal,
-						)
-					).uploadPath,
+		// 1. Base object re-stamp / recovery (single-prefix storage only; external baseStorage is read-only).
+		if (!hasExternalBaseStore) {
+			const baseTouched = await storeRef.touch(effectiveBase.compactKey, {
+				expectedSha256: effectiveBase.compactSha256,
+				signal: options.signal,
 			});
-		} else {
-			const rebuilt = await buildCompactBaseBlobFromLocalImage(
-				localBasePath,
-				tempDir,
-				effectiveBase.compactEncoding === "bdiff+zstd" ? "zstd" : "none",
-				options.signal,
-			);
-			effectiveBase = {
-				...effectiveBase,
-				compactKey: rebuilt.compactKey,
-				compactSha256: rebuilt.compactSha256,
-				compactBytes: rebuilt.compactBytes,
-				compactEncoding: rebuilt.compactEncoding,
-				compactRawSha256: rebuilt.compactRawSha256,
-				compactRawBytes: rebuilt.compactRawBytes,
-			};
-			addBlobToPublish(rebuilt.compactSha256, rebuilt.compactBytes, rebuilt.uploadPath);
+			if (baseTouched) {
+				const meta = await storeRef.head(effectiveBase.compactKey, { signal: options.signal });
+				restampTrackers.push({
+					key: effectiveBase.compactKey,
+					sha256: effectiveBase.compactSha256,
+					size: effectiveBase.compactBytes,
+					stampMs: meta?.lastModified ? meta.lastModified.getTime() : undefined,
+					rebuildPath: async () =>
+						(
+							await buildCompactBaseBlobFromLocalImage(
+								localBasePath,
+								tempDir!,
+								effectiveBase.compactEncoding === "bdiff+zstd" ? "zstd" : "none",
+								options.signal,
+							)
+						).uploadPath,
+				});
+			} else {
+				const rebuilt = await buildCompactBaseBlobFromLocalImage(
+					localBasePath,
+					tempDir,
+					effectiveBase.compactEncoding === "bdiff+zstd" ? "zstd" : "none",
+					options.signal,
+				);
+				effectiveBase = {
+					...effectiveBase,
+					compactKey: rebuilt.compactKey,
+					compactSha256: rebuilt.compactSha256,
+					compactBytes: rebuilt.compactBytes,
+					compactEncoding: rebuilt.compactEncoding,
+					compactRawSha256: rebuilt.compactRawSha256,
+					compactRawBytes: rebuilt.compactRawBytes,
+				};
+				addBlobToPublish(rebuilt.compactSha256, rebuilt.compactBytes, rebuilt.uploadPath);
+			}
 		}
 
-		// 2. Chunks Rule 1 check (parallel touch for reused chunks; upload for new or missing chunks)
+		// 2. Chunks re-stamp / upload (parallel touch for reused chunks; upload fresh hash if rebuilt).
 		const finalChunks: BlockdiffManifestChunk[] = split.chunks.map((m) => m.chunk);
 		await runBounded(
 			split.chunks,
 			16,
-			async (item): Promise<void> => {
+			async (item, idx): Promise<void> => {
 				if (item.reusedFromHead) {
 					const touched = await storeRef.touch(item.chunk.dataKey, {
 						expectedSha256: item.chunk.dataSha256,
@@ -1209,14 +1504,23 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						});
 						return;
 					}
-					// Reused chunk was deleted from storage: materialize and upload fresh!
+					// Reused chunk was deleted from storage: materialize and publish under its freshly computed hash
+					// so compression differences across zstd/runtime versions never trigger a hash mismatch.
 					const rebuiltPath = await materializeSingleChunkFromBdiff(
 						rawBdiffPath,
 						item.chunk,
 						config.chunkSizeBytes,
 						tempDir!,
 					);
-					addBlobToPublish(item.chunk.dataSha256, item.chunk.dataBytes, rebuiltPath);
+					const rebuiltDigest = await sha256FileStreaming(rebuiltPath, options.signal);
+					const rebuiltKey = dataObjectKey(rebuiltDigest.sha256);
+					finalChunks[idx] = {
+						...item.chunk,
+						dataKey: rebuiltKey,
+						dataSha256: rebuiltDigest.sha256,
+						dataBytes: rebuiltDigest.size,
+					};
+					addBlobToPublish(rebuiltDigest.sha256, rebuiltDigest.size, rebuiltPath);
 					return;
 				}
 				if (item.filePath) {
@@ -1227,7 +1531,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		);
 
 		const createdAt = new Date().toISOString();
-		const manifestBlobs = [...new Set([effectiveBase.compactKey, ...finalChunks.map((c) => c.dataKey)])].sort();
+		const manifestBlobs = hasExternalBaseStore
+			? [...new Set(finalChunks.map((c) => c.dataKey))].sort()
+			: [...new Set([effectiveBase.compactKey, ...finalChunks.map((c) => c.dataKey)])].sort();
 		const priorHistory =
 			headState && headManifest
 				? extractChainHistory(headManifest, headState.head.generation, headState.head.manifestSha256)
@@ -1236,12 +1542,13 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		const snapshotId = `snap-${sha256Bytes(new TextEncoder().encode(`${createdAt}\0${rawBdiffSha256}\0${randomUUID()}`)).slice(0, 32)}`;
 		const manifestKey = manifestObjectKey(snapshotId);
 
-		// History stores all PRIOR generations with their verified manifestSha256; current generation is read from head!
+		// History stores all prior generations with their verified manifestSha256; current generation is read from head.
 		const keptHistory =
 			config.keepGenerations !== undefined
 				? priorHistory.slice(Math.max(0, priorHistory.length - Math.max(0, config.keepGenerations - 1)))
 				: priorHistory;
 
+		const totalStoredBytes = finalChunks.reduce((sum, c) => sum + c.dataBytes, 0);
 		const manifest: BlockdiffImageManifestV3 = {
 			version: 3,
 			chain,
@@ -1274,7 +1581,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				chunks: finalChunks,
 				rangeCount: split.totalRangeCount,
 				diffDataBytes: split.totalDiffDataBytes,
-				storedBytes: split.totalStoredBytes,
+				storedBytes: totalStoredBytes,
 				rawBdiffSha256,
 				...(targetRawSha256 ? { targetRawSha256 } : {}),
 			},
@@ -1296,7 +1603,12 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				}
 				const res = await storeRef.putIfAbsent(key, data, putOpts);
 				if (key === manifestKey) {
-					manifestStoreTimeMs = res.storeNow?.getTime() ?? Date.now();
+					if (res.storeNow !== undefined) {
+						manifestStoreTimeMs = res.storeNow.getTime();
+					} else {
+						const mHead = await storeRef.head(manifestKey, { signal: options.signal }).catch(() => undefined);
+						manifestStoreTimeMs = mHead?.lastModified ? mHead.lastModified.getTime() : Number.POSITIVE_INFINITY;
+					}
 				}
 				return res;
 			},
@@ -1315,7 +1627,11 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						restampTrackers,
 						16,
 						async (tracker): Promise<void> => {
-							if (tracker.stampMs !== undefined && manifestStoreTimeMs! - tracker.stampMs < halfGraceMs) {
+							if (
+								Number.isFinite(manifestStoreTimeMs) &&
+								tracker.stampMs !== undefined &&
+								manifestStoreTimeMs! - tracker.stampMs < halfGraceMs
+							) {
 								return;
 							}
 							const restamped = await storeRef.touch(tracker.key, {
@@ -1324,6 +1640,14 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							});
 							if (!restamped) {
 								const rebuiltPath = await tracker.rebuildPath();
+								const rebuiltDigest = await sha256FileStreaming(rebuiltPath, options.signal);
+								if (rebuiltDigest.sha256 !== tracker.sha256 || rebuiltDigest.size !== tracker.size) {
+									throw new SnapshotError({
+										code: "unreachable",
+										message: `Object "${tracker.key}" was deleted before commit and rebuilt with different compressed bytes; retry save to publish cleanly.`,
+										retryable: true,
+									});
+								}
 								await storeRef.putIfAbsent(
 									tracker.key,
 									{ filePath: rebuiltPath, size: tracker.size },
@@ -1380,7 +1704,13 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			throw publishErr;
 		}
 
+		// Only detach the live mount on release AFTER storage commit + CAS have durably succeeded.
+		if (releaseMount && liveStillMounted) {
+			await controller.unmount({ imagePath, mountPoint, format, signal: options.signal });
+		}
+
 		const nextGeneration = published.headGeneration ?? nextGenNumber;
+		const postSaveStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
 		await writeChainMarker(stateDir, {
 			version: 2,
 			worktreeId,
@@ -1397,6 +1727,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			imageBytes: created.targetSize,
 			engine: created.engine,
 			lastRawBdiffSha256: rawBdiffSha256,
+			...(postSaveStamp ? { imageStamp: postSaveStamp } : {}),
 			updatedAt: createdAt,
 		});
 		await registerMountBinding(config.imageDir, mountPoint, worktreeId);
@@ -1409,7 +1740,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			generation: nextGeneration,
 			baseId: effectiveBase.baseId,
 			engine: created.engine,
-			...(engineReason ? { engineReason } : {}),
+			...(fallbackReason ? { fallbackReason } : {}),
 			compression: config.compression,
 			diffDataBytes: split.totalDiffDataBytes,
 			uploadedBytes: published.uploadedBlobs > 0 ? newBytesUploaded : 0,
@@ -1430,6 +1761,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		};
 	} finally {
 		if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+		if (baseStore && baseStore !== store) await baseStore.close().catch(() => {});
 		if (store) await store.close().catch(() => {});
 	}
 }
@@ -1463,9 +1795,51 @@ export async function snapshotStatusInternal(
 		});
 	} catch (error) {
 		const err = toSnapshotError(error);
+		let requestedEnabled = false;
+		let requestedSource: SnapshotStatusReport["source"] = "default";
+		const checkLayer = (layer: SnapshotSdkOptions | undefined, src: SnapshotStatusReport["source"]): boolean => {
+			if (typeof layer?.enabled === "boolean") {
+				requestedEnabled = layer.enabled;
+				requestedSource = src;
+				return true;
+			}
+			return false;
+		};
+		if (!checkLayer(options.rpc, "rpc") && !checkLayer(options.snapshots, "sdk") && !checkLayer(options.cli, "cli")) {
+			const rawEnv = env.ATOMIC_SNAPSHOTS?.trim().toLowerCase();
+			if (rawEnv === "1" || rawEnv === "true" || rawEnv === "on" || rawEnv === "yes") {
+				requestedEnabled = true;
+				requestedSource = "env";
+			} else if (rawEnv === "0" || rawEnv === "false" || rawEnv === "off" || rawEnv === "no") {
+				requestedEnabled = false;
+				requestedSource = "env";
+			} else {
+				const allowedSources = parseAllowedSettingsSources(env);
+				const candidates: readonly (readonly [string, "project" | "global"])[] = [
+					[join(cwd, ".atomic", "settings.json"), "project"],
+					[join(agentDir, "settings.json"), "global"],
+				];
+				for (const [path, src] of candidates) {
+					if (allowedSources !== undefined && !allowedSources.has(src)) continue;
+					try {
+						const parsed = JSON.parse(await readFile(path, "utf8")) as {
+							readonly snapshots?: { readonly enabled?: unknown };
+						};
+						if (typeof parsed?.snapshots?.enabled === "boolean") {
+							requestedEnabled = parsed.snapshots.enabled;
+							requestedSource = src;
+							break;
+						}
+					} catch {
+						// Ignore absent/unreadable file.
+					}
+				}
+			}
+		}
 		return {
-			enabled: false,
-			source: "default",
+			enabled: requestedEnabled,
+			active: false,
+			source: requestedSource,
 			engine: "auto",
 			imageFormat,
 			turnEndSupported: turnEnd.supported,
@@ -1533,14 +1907,13 @@ export async function snapshotStatusInternal(
 		checkRemovedResumeKey(join(cwd, ".atomic", "settings.json"), "project"),
 	]);
 
-	const configError =
+	const missingStorageErr =
 		config.enabled && !config.storage
-			? {
-					code: "no-storage" as const,
-					message:
-						"Snapshots are enabled, but no snapshot storage URL is configured. Set snapshots.storage, ATOMIC_SNAPSHOTS_STORAGE, or pass --snapshots-storage <url>.",
-				}
+			? storageNotConfiguredError(config.enabledSource === "default" ? "settings" : config.enabledSource)
 			: undefined;
+	const configError = missingStorageErr
+		? { code: missingStorageErr.code, message: missingStorageErr.message }
+		: undefined;
 
 	const effectiveChain = config.chain ?? options.defaultChain ?? markerChain;
 	const effectiveChainSource = config.chain !== undefined ? config.chainSource : "default";
@@ -1575,10 +1948,14 @@ export async function snapshotStatusInternal(
 
 	return {
 		enabled: config.enabled,
+		active: config.enabled && config.storage !== undefined && configError === undefined,
 		source: config.enabledSource,
 		...(config.storage ? { storage: config.storage } : {}),
 		...(config.storageType ? { storageType: config.storageType } : {}),
 		storageSource: config.storageSource,
+		...(config.baseStorage ? { baseStorage: config.baseStorage } : {}),
+		...(config.baseStorageType ? { baseStorageType: config.baseStorageType } : {}),
+		baseStorageSource: config.baseStorageSource,
 		...(effectiveChain ? { chain: effectiveChain } : {}),
 		chainSource: effectiveChainSource,
 		engine: config.engine,

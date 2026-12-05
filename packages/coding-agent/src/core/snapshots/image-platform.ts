@@ -5,8 +5,9 @@
  *   `mount -o loop,nouuid,nosuid,nodev`, fast quiesce via `fsfreeze` + `fdatasync` + `FICLONE`
  *   checkpoint returning a read-only fd (never holding a freeze across diffing or network upload),
  *   or `umount` on release.
- * - Windows (`vhdx-ntfs`): dynamic VHDX formatted NTFS, mounted via PowerShell `Mount-VHD` +
- *   `Add-PartitionAccessPath`, dismounted on release/sleep.
+ * - Windows (`vhdx-ntfs`): dynamic VHDX formatted NTFS using built-in `diskpart` + Storage module
+ *   `Mount-DiskImage`/`Dismount-DiskImage` + `Add-PartitionAccessPath` (no Hyper-V PowerShell
+ *   module required), dismounted on release/sleep.
  * - macOS (`apfs-sparseimage`): single-file APFS `.sparseimage` via `hdiutil create/attach/detach`
  *   (unprivileged), detached on release/sleep.
  *
@@ -21,6 +22,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants, fstat as fstatCallback } from "node:fs";
 import {
+	appendFile,
 	chmod,
 	copyFile,
 	type FileHandle,
@@ -31,8 +33,10 @@ import {
 	realpath,
 	rename,
 	unlink,
+	writeFile,
 } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import {
@@ -260,7 +264,22 @@ export async function cloneImageReflinkOrCopy(
 				throw reflinkErr;
 			}
 			await unlink(tmpPath).catch(() => {});
-			await copyFile(srcPath, tmpPath, fsConstants.COPYFILE_EXCL);
+			// Preserve sparse holes on non-reflink filesystems (ext4, XFS reflink=0, tmpfs, APFS, NTFS)
+			// so a 20 GiB sparse image never balloons to 20 GiB of zero blocks on disk or RAM.
+			let copiedSparse = false;
+			if (process.platform === "linux") {
+				const cp = await runCommandAsync("cp", ["--sparse=always", "--reflink=auto", srcPath, tmpPath]).catch(
+					() => undefined,
+				);
+				if (cp && cp.exitCode === 0) {
+					copiedSparse = true;
+				} else {
+					await unlink(tmpPath).catch(() => {});
+				}
+			}
+			if (!copiedSparse) {
+				await copyFileSparsePortable(srcPath, tmpPath);
+			}
 		}
 		if (process.platform !== "win32") {
 			await chmod(tmpPath, options.mode ?? 0o600);
@@ -270,6 +289,40 @@ export async function cloneImageReflinkOrCopy(
 	} catch (error) {
 		await unlink(tmpPath).catch(() => {});
 		throw error;
+	}
+}
+
+async function copyFileSparsePortable(srcPath: string, dstPath: string): Promise<void> {
+	const src = await open(srcPath, "r");
+	try {
+		const st = await src.stat();
+		const dst = await open(dstPath, "wx", 0o600);
+		try {
+			await dst.truncate(st.size);
+			const buf = Buffer.allocUnsafe(1024 * 1024);
+			let offset = 0;
+			while (offset < st.size) {
+				const want = Math.min(buf.length, st.size - offset);
+				const { bytesRead } = await src.read(buf, 0, want, offset);
+				if (bytesRead === 0) break;
+				const slice = buf.subarray(0, bytesRead);
+				let allZero = true;
+				for (let i = 0; i < bytesRead; i += 1) {
+					if (slice[i] !== 0) {
+						allZero = false;
+						break;
+					}
+				}
+				if (!allZero) {
+					await dst.write(slice, 0, bytesRead, offset);
+				}
+				offset += bytesRead;
+			}
+		} finally {
+			await dst.close();
+		}
+	} finally {
+		await src.close();
 	}
 }
 
@@ -533,6 +586,41 @@ interface LocalLinuxCheckpointHandle {
 	readonly clonePath: string;
 }
 
+let cachedMkfsXfsArgs: readonly string[] | undefined;
+
+async function resolveLinuxMkfsXfsArgs(signal?: AbortSignal): Promise<readonly string[]> {
+	if (cachedMkfsXfsArgs) return cachedMkfsXfsArgs;
+	try {
+		const ver = await runCommandAsync("mkfs.xfs", ["-V"], { signal });
+		const text = `${ver.stdout} ${ver.stderr}`;
+		const match = text.match(/version\s+(\d+)\.(\d+)/iu);
+		if (match) {
+			const major = Number(match[1]);
+			const minor = Number(match[2]);
+			// `-i nrext64=0` was introduced in xfsprogs 5.19; older xfsprogs (<5.19) already default to nrext64=0.
+			if (major < 5 || (major === 5 && minor < 19)) {
+				cachedMkfsXfsArgs = [
+					"-f",
+					"-q",
+					"-b",
+					"size=4096",
+					"-m",
+					"crc=1,finobt=1,reflink=1,rmapbt=0,bigtime=1,inobtcount=1",
+					"-i",
+					"sparse=1",
+					"-l",
+					"internal=1",
+				];
+				return cachedMkfsXfsArgs;
+			}
+		}
+	} catch {
+		// Fall through to pinned defaults.
+	}
+	cachedMkfsXfsArgs = PINNED_XFS_MKFS_ARGS;
+	return cachedMkfsXfsArgs;
+}
+
 function createLinuxMountController(): SnapshotMountController {
 	return {
 		async createImage({ imagePath, sizeBytes, format, signal }) {
@@ -553,11 +641,13 @@ function createLinuxMountController(): SnapshotMountController {
 				} finally {
 					await handle.close();
 				}
-				const mkfs = await runCommandAsync("mkfs.xfs", [...PINNED_XFS_MKFS_ARGS, mkfsTmp], { signal });
+				const mkfsArgs = await resolveLinuxMkfsXfsArgs(signal);
+				const mkfs = await runCommandAsync("mkfs.xfs", [...mkfsArgs, mkfsTmp], { signal });
 				if (mkfs.exitCode !== 0) {
+					const firstLine = (mkfs.stderr.trim() || mkfs.stdout.trim()).split(/\r?\n/u)[0] ?? "unknown error";
 					throw new SnapshotError({
 						code: "io",
-						message: `mkfs.xfs failed for "${imagePath}": ${mkfs.stderr.trim() || mkfs.stdout.trim()}`,
+						message: `mkfs.xfs failed for "${imagePath}": ${firstLine}`,
 						retryable: false,
 					});
 				}
@@ -584,17 +674,19 @@ function createLinuxMountController(): SnapshotMountController {
 			await mkdir(mountPoint, { recursive: true });
 			await runLinuxPrivileged(
 				"mount",
-				["-o", "loop,nouuid,nosuid,nodev", imagePath, mountPoint],
+				["-o", "loop,nouuid,nosuid,nodev,noatime", imagePath, mountPoint],
 				`mount "${imagePath}" at "${mountPoint}"`,
 				signal,
 			);
 			if (typeof process.getuid === "function" && typeof process.getgid === "function" && process.getuid() !== 0) {
-				await runLinuxPrivileged(
-					"chown",
-					[`${process.getuid()}:${process.getgid()}`, mountPoint],
-					`chown "${mountPoint}"`,
-					signal,
-				).catch(() => {});
+				const uid = process.getuid();
+				const gid = process.getgid();
+				const st = await lstat(mountPoint).catch(() => undefined);
+				if (!st || st.uid !== uid || st.gid !== gid) {
+					await runLinuxPrivileged("chown", [`${uid}:${gid}`, mountPoint], `chown "${mountPoint}"`, signal).catch(
+						() => {},
+					);
+				}
 			}
 		},
 
@@ -682,17 +774,29 @@ function createWindowsMountController(): SnapshotMountController {
 				});
 			}
 			await mkdir(dirname(imagePath), { recursive: true });
+			const maxMiB = Math.max(16, Math.ceil(sizeBytes / (1024 * 1024)));
 			const p = psEscapeSingle(imagePath);
 			const script = [
 				"$ErrorActionPreference = 'Stop'",
-				`$vhd = New-VHD -Path ${p} -Dynamic -SizeBytes ${sizeBytes}`,
+				`$img = ${p}`,
+				`if (Test-Path -LiteralPath $img) { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null; Remove-Item -LiteralPath $img -Force }`,
+				`$dpFile = Join-Path ([System.IO.Path]::GetTempPath()) ("atomic-dp-" + [Guid]::NewGuid().ToString("N") + ".txt")`,
 				`try {`,
-				`  $disk = Mount-VHD -Path ${p} -NoDriveLetter -Passthru | Get-Disk`,
-				`  Initialize-Disk -Number $disk.Number -PartitionStyle GPT | Out-Null`,
-				`  $part = New-Partition -DiskNumber $disk.Number -UseMaximumSize`,
-				`  Format-Volume -Partition $part -FileSystem NTFS -NewFileSystemLabel 'AtomicWorktree' -Confirm:$false | Out-Null`,
+				`  $dpLines = @(`,
+				`    ('create vdisk file="' + $img + '" maximum=${maxMiB} type=expandable'),`,
+				`    ('select vdisk file="' + $img + '"'),`,
+				`    'attach vdisk',`,
+				`    'convert gpt',`,
+				`    'create partition primary',`,
+				`    'format fs=ntfs quick label=AtomicWorktree',`,
+				`    'detach vdisk'`,
+				`  )`,
+				`  [System.IO.File]::WriteAllLines($dpFile, $dpLines, [System.Text.Encoding]::ASCII)`,
+				`  $dpOut = (& diskpart.exe /s $dpFile 2>&1 | Out-String)`,
+				`  if ($LASTEXITCODE -ne 0) { throw ("diskpart failed (exit " + $LASTEXITCODE + "): " + $dpOut.Trim()) }`,
 				`} finally {`,
-				`  Dismount-VHD -Path ${p} -ErrorAction SilentlyContinue`,
+				`  Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null`,
+				`  Remove-Item -LiteralPath $dpFile -Force -ErrorAction SilentlyContinue`,
 				`}`,
 			].join("; ");
 			await runPs(script, `create VHDX "${imagePath}"`, signal);
@@ -701,23 +805,94 @@ function createWindowsMountController(): SnapshotMountController {
 		async mount({ imagePath, mountPoint, signal }) {
 			await mkdir(mountPoint, { recursive: true });
 			const p = psEscapeSingle(imagePath);
-			const mp = psEscapeSingle(mountPoint);
+			const mp = psEscapeSingle(mountPoint.endsWith("\\") ? mountPoint : `${mountPoint}\\`);
 			const script = [
 				"$ErrorActionPreference = 'Stop'",
-				`$disk = Mount-VHD -Path ${p} -NoDriveLetter -Passthru | Get-Disk`,
-				`$part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -ne 'Reserved' -and $_.Size -gt 0 } | Select-Object -First 1`,
+				`$img = ${p}`,
+				`$mp = ${mp}`,
+				`Mount-DiskImage -ImagePath $img -NoDriveLetter | Out-Null`,
+				`$disk = Get-DiskImage -ImagePath $img | Get-Disk`,
+				`if ($disk.IsOffline) { Set-Disk -Number $disk.Number -IsOffline $false }`,
+				`$part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -eq 'Basic' } | Select-Object -Last 1`,
+				`if (-not $part) { $part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -ne 'Reserved' -and $_.Size -gt 0 } | Select-Object -First 1 }`,
 				`if (-not $part) { throw 'No data partition found in VHDX' }`,
-				`Add-PartitionAccessPath -InputObject $part -AccessPath ${mp}`,
+				`$existing = @($part.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') })`,
+				`if ($existing.Count -eq 0) { Add-PartitionAccessPath -InputObject $part -AccessPath $mp }`,
 			].join("; ");
 			await runPs(script, `mount VHDX "${imagePath}" at "${mountPoint}"`, signal);
 		},
 
-		async unmount({ imagePath, signal }) {
+		async unmount({ imagePath, mountPoint, signal }) {
 			const p = psEscapeSingle(imagePath);
-			const script = `$ErrorActionPreference = 'Stop'; Dismount-VHD -Path ${p} -ErrorAction SilentlyContinue`;
+			const mp = psEscapeSingle(mountPoint.endsWith("\\") ? mountPoint : `${mountPoint}\\`);
+			const script = [
+				"$ErrorActionPreference = 'Stop'",
+				`$img = ${p}`,
+				`$mp = ${mp}`,
+				`$di = Get-DiskImage -ImagePath $img -ErrorAction SilentlyContinue`,
+				`if ($di -and $di.Attached) {`,
+				`  $disk = $di | Get-Disk -ErrorAction SilentlyContinue`,
+				`  if ($disk) {`,
+				`    $parts = Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue`,
+				`    foreach ($pt in $parts) {`,
+				`      if ($pt.AccessPaths -and ($pt.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') })) {`,
+				`        Remove-PartitionAccessPath -InputObject $pt -AccessPath $mp -ErrorAction SilentlyContinue`,
+				`      }`,
+				`    }`,
+				`  }`,
+				`  Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null`,
+				`}`,
+			].join("; ");
 			await runPs(script, `dismount VHDX "${imagePath}"`, signal);
 		},
+
+		async isMounted(mountPoint: string): Promise<boolean> {
+			const mp = psEscapeSingle(mountPoint.replace(/\\+$/u, ""));
+			const script = [
+				"$ErrorActionPreference = 'SilentlyContinue'",
+				`$target = ${mp}`,
+				`$parts = Get-Partition | Where-Object { $_.AccessPaths -and ($_.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $target }) }`,
+				`if ($parts) { Write-Output 'MOUNTED' }`,
+			].join("; ");
+			try {
+				const res = await runPs(script, `check mount "${mountPoint}"`);
+				return res.stdout.includes("MOUNTED");
+			} catch {
+				return false;
+			}
+		},
 	};
+}
+
+function isSameOrInsidePath(parentDir: string, candidatePath: string): boolean {
+	const parent = resolve(parentDir);
+	const child = resolve(candidatePath);
+	const rel = relative(parent, child);
+	return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+async function ensureMacOsVolumeHygiene(mountPoint: string): Promise<void> {
+	// Prevent macOS fseventsd from writing `.fseventsd/*` logs inside the mounted worktree.
+	const fseventsDir = join(mountPoint, ".fseventsd");
+	try {
+		await mkdir(fseventsDir, { recursive: true });
+		await writeFile(join(fseventsDir, "no_log"), "", { flag: "wx" }).catch(() => {});
+	} catch {
+		// Best-effort volume hygiene.
+	}
+	// If this mounted volume contains a Git worktree, exclude macOS volume metadata locally.
+	const gitExclude = join(mountPoint, ".git", "info", "exclude");
+	try {
+		const existing = await readFile(gitExclude, "utf8");
+		const wanted = [".fseventsd/", ".Spotlight-V100/", ".Trashes/", ".TemporaryItems/"];
+		const missing = wanted.filter((entry) => !existing.split(/\r?\n/u).includes(entry));
+		if (missing.length > 0) {
+			const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
+			await appendFile(gitExclude, `${prefix}${missing.join("\n")}\n`);
+		}
+	} catch {
+		// Not a Git worktree or exclude file unavailable.
+	}
 }
 
 function createMacOsMountController(): SnapshotMountController {
@@ -769,17 +944,86 @@ function createMacOsMountController(): SnapshotMountController {
 					retryable: false,
 				});
 			}
+			await ensureMacOsVolumeHygiene(mountPoint);
 		},
 
 		async unmount({ mountPoint, signal }) {
+			// If this process's own working directory sits inside `mountPoint`, chdir out first so
+			// `hdiutil detach` does not fail with "Resource busy" caused by our own CLI process.
+			let resolvedMp: string;
+			try {
+				resolvedMp = await realpath(mountPoint);
+			} catch {
+				resolvedMp = resolve(mountPoint);
+			}
+			let currentCwd: string | undefined;
+			try {
+				currentCwd = await realpath(process.cwd());
+			} catch {
+				currentCwd = resolve(process.cwd());
+			}
+			if (currentCwd && isSameOrInsidePath(resolvedMp, currentCwd)) {
+				const escapeDir = dirname(resolvedMp);
+				try {
+					process.chdir(escapeDir !== resolvedMp ? escapeDir : tmpdir());
+				} catch {
+					try {
+						process.chdir(tmpdir());
+					} catch {
+						// Best-effort escape.
+					}
+				}
+			}
 			const res = await runCommandAsync("hdiutil", ["detach", mountPoint], { signal });
 			if (res.exitCode !== 0 && !/no such file|not mounted/iu.test(res.stderr)) {
+				const detail = res.stderr.trim() || res.stdout.trim();
+				if (/resource busy|couldn't unmount|busy/iu.test(detail)) {
+					let holders = "";
+					const lsof = await runCommandAsync("lsof", ["-F", "pc", "+f", "--", mountPoint]).catch(() => undefined);
+					if (lsof && lsof.exitCode === 0 && lsof.stdout.trim()) {
+						const summary: string[] = [];
+						let pid = "";
+						for (const line of lsof.stdout.split(/\r?\n/u)) {
+							if (line.startsWith("p")) pid = line.slice(1);
+							else if (line.startsWith("c") && pid) {
+								summary.push(`${line.slice(1)} (pid ${pid})`);
+								if (summary.length >= 6) break;
+							}
+						}
+						if (summary.length > 0) holders = ` Open processes: ${summary.join(", ")}.`;
+					}
+					throw new SnapshotError({
+						code: "busy",
+						message: `Cannot detach macOS worktree image at "${mountPoint}" because it is busy.${holders} Close shells or editors inside the worktree (or run \`atomic snapshots save\` from outside the worktree) and retry. (${detail})`,
+						retryable: true,
+					});
+				}
 				throw new SnapshotError({
 					code: "io",
-					message: `hdiutil detach failed for "${mountPoint}": ${res.stderr.trim() || res.stdout.trim()}`,
+					message: `hdiutil detach failed for "${mountPoint}": ${detail}`,
 					retryable: false,
 				});
 			}
+		},
+
+		async isMounted(mountPoint: string): Promise<boolean> {
+			let target: string;
+			try {
+				target = await realpath(mountPoint);
+			} catch {
+				target = resolve(mountPoint);
+			}
+			try {
+				const res = await runCommandAsync("mount", []);
+				if (res.exitCode !== 0) return false;
+				for (const line of res.stdout.split("\n")) {
+					const match = line.match(/^.+ on (.+) \(/u);
+					if (match?.[1] === target) return true;
+				}
+			} catch {
+				// Best-effort mount lookup.
+			}
+			return false;
 		},
 	};
 }
@@ -817,11 +1061,13 @@ export interface QuiescedImageTarget {
 
 /**
  * Acquires an immutable quiesced image target (`fd` or `path`) for `blockdiffCreate`:
- * - On release (`releaseMount: true`): if `checkpoint` is provided AND `preferCheckpointOnRelease` is true,
- *   or otherwise unmounts `mountPoint`, syncs backing image, and leaves unmounted.
- * - On continuing session (`releaseMount: false`):
+ * - On release (`releaseMount: true`) without a strict checkpoint host: unmounts `mountPoint`,
+ *   syncs the backing image, and leaves unmounted.
+ * - On continuing session or strict checkpoint host:
  *   1. Prefers `controller.checkpoint` (freeze -> clone -> immediate thaw -> returns `{ fd?, clonePath?, handle?, attestation? }`),
- *      closing any received `fd` before calling `release`.
+ *      closing any received `fd` before calling `release`. The live mount is NEVER unmounted inside
+ *      this helper so an upload or CAS failure preserves the live image for retry; callers unmount
+ *      only after publication is durable.
  *   2. Falls back to `controller.freeze` -> `fdatasync` -> diff -> `controller.thaw` if `checkpoint` is
  *      absent or fails with a non-privilege/non-helper-fatal error (e.g. non-reflink host FS in standalone mode).
  *   3. Otherwise unmounts, diffs, and remounts in `finally`.
@@ -835,11 +1081,12 @@ export async function withQuiescedImage<T>(
 		readonly strictCheckpoint?: boolean;
 	},
 	fn: (target: QuiescedImageTarget) => Promise<T>,
-): Promise<T> {
+): Promise<{ readonly value: T; readonly liveStillMounted: boolean }> {
 	if (options.releaseMount && !options.strictCheckpoint) {
 		await controller.unmount(context);
 		await fdatasyncFile(context.imagePath);
-		return fn({ path: context.imagePath });
+		const value = await fn({ path: context.imagePath });
+		return { value, liveStillMounted: false };
 	}
 
 	if (typeof controller.checkpoint === "function") {
@@ -865,12 +1112,12 @@ export async function withQuiescedImage<T>(
 
 		if (ckpt !== undefined) {
 			try {
-				const result = await fn({
+				const value = await fn({
 					...(ckpt.fd !== undefined ? { fd: ckpt.fd } : {}),
 					...(ckpt.clonePath !== undefined ? { path: ckpt.clonePath } : {}),
 					...(ckpt.attestation !== undefined ? { attestation: ckpt.attestation } : {}),
 				});
-				return result;
+				return { value, liveStillMounted: true };
 			} finally {
 				if (typeof controller.release === "function") {
 					await controller.release({ fd: ckpt.fd, handle: ckpt.handle, signal: context.signal }).catch(() => {});
@@ -881,9 +1128,6 @@ export async function withQuiescedImage<T>(
 						// Best-effort close.
 					}
 				}
-				if (options.releaseMount) {
-					await controller.unmount(context).catch(() => {});
-				}
 			}
 		}
 	}
@@ -892,7 +1136,8 @@ export async function withQuiescedImage<T>(
 		await controller.freeze(context);
 		try {
 			await fdatasyncFile(context.imagePath);
-			return await fn({ path: context.imagePath });
+			const value = await fn({ path: context.imagePath });
+			return { value, liveStillMounted: true };
 		} finally {
 			await controller.thaw({ ...context, signal: undefined }).catch(() => {});
 		}
@@ -901,7 +1146,8 @@ export async function withQuiescedImage<T>(
 	await controller.unmount(context);
 	try {
 		await fdatasyncFile(context.imagePath);
-		return await fn({ path: context.imagePath });
+		const value = await fn({ path: context.imagePath });
+		return { value, liveStillMounted: options.keepMountedAfterSave };
 	} finally {
 		if (options.keepMountedAfterSave) {
 			await controller.mount({ ...context, signal: undefined });
