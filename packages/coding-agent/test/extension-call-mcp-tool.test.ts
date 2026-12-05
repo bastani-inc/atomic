@@ -160,7 +160,7 @@ afterAll(async () => {
 	delete (globalThis as { __callMcpToolApi?: ExtensionAPI }).__callMcpToolApi;
 });
 
-test("an extension calls a tool of a server its package declares through the session's connection, hidden from the model or not", async () => {
+test("an extension calls a tool of a server its package declares through the session's connection, hidden from the model or not (#7066)", async () => {
 	const result = await api.callMcpTool("declared", "lookup", { key: "plan" });
 	assert.deepEqual(result.content, [{ type: "text", text: "found plan at /declared" }]);
 	assert.deepEqual(result.structuredContent, { key: "plan" });
@@ -173,13 +173,13 @@ test("an extension calls a tool of a server its package declares through the ses
 	});
 });
 
-test("an extension calls a tool of a server it registered", async () => {
+test("an extension calls a tool of a server it registered (#7066)", async () => {
 	const result = await api.callMcpTool("registered", "lookup", { key: "notes" });
 	assert.deepEqual(result.content, [{ type: "text", text: "found notes at /registered" }]);
 	assert.equal(fixture.calls.at(-1)?.authorization, "Bearer registered-credential");
 });
 
-test("an mcp.json entry that takes the place of the package's server is the one called", async () => {
+test("an mcp.json entry that takes the place of the package's server is the one called (#7066)", async () => {
 	await api.callMcpTool("replaced", "lookup", { key: "x" });
 	assert.deepEqual(
 		{ path: fixture.calls.at(-1)?.path, authorization: fixture.calls.at(-1)?.authorization },
@@ -187,7 +187,7 @@ test("an mcp.json entry that takes the place of the package's server is the one 
 	);
 });
 
-test("an extension can't call a server another package declares, or one only mcp.json defines, and nothing is sent", async () => {
+test("an extension can't call a server another package declares, or one only mcp.json defines, and nothing is sent (#7066)", async () => {
 	const before = fixture.calls.length;
 	for (const server of ["foreign", "outsider", "unknown"]) {
 		await assert.rejects(api.callMcpTool(server, "lookup", { key: "x" }), {
@@ -199,11 +199,11 @@ test("an extension can't call a server another package declares, or one only mcp
 	assert.equal(fixture.calls.length, before);
 });
 
-test("a server turned off is refused as the model's call would be", async () => {
+test("a server turned off is refused as the model's call would be (#7066)", async () => {
 	await assert.rejects(api.callMcpTool("off", "lookup", { key: "x" }), { message: 'MCP server "off" is disabled.' });
 });
 
-test("a signal cancels the call, and the server's timeout ends a slow one", async () => {
+test("a signal cancels the call, and the server's timeout ends a slow one (#7066)", async () => {
 	const cancelled = new AbortController();
 	cancelled.abort();
 	await assert.rejects(api.callMcpTool("declared", "lookup", { key: "x" }, { signal: cancelled.signal }));
@@ -215,7 +215,7 @@ test("a signal cancels the call, and the server's timeout ends a slow one", asyn
 	);
 });
 
-test("without Atomic's MCP support, such as under --no-mcp, a call is refused and reaches no server", async () => {
+test("without Atomic's MCP support, such as under --no-mcp, a call is refused and reaches no server (#7066)", async () => {
 	const registry = new McpServerRegistry();
 	await assert.rejects(registry.callTool("declared", "lookup", {}, {}), {
 		message: 'MCP server "declared" is not connected: MCP has not started in this session.',
