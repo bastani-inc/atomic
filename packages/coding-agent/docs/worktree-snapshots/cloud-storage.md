@@ -379,28 +379,25 @@ Run `atomic snapshots status` at any time to see the requested state, the effect
     ```
   </Tab>
   <Tab title="TypeScript SDK">
-    Pass `snapshots` to `createAgentSession`, or open a store directly to run health checks or garbage collection:
+    Pass `snapshots` to `createAgentSession`, or inspect effective snapshot status directly with `snapshotStatus`:
 
     ```typescript
-    import {
-      createAgentSession,
-      openSnapshotObjectStore,
-      probeSnapshotStorage,
-    } from "@bastani/atomic";
+    import { createAgentSession, snapshotStatus } from "@bastani/atomic";
 
-    const { session } = await createAgentSession({
+    const { session, snapshotRestore } = await createAgentSession({
       snapshots: {
         enabled: true,
         storage: "az://ACCOUNT_NAME/atomic-snapshots/team-a",
       },
     });
 
-    const store = await openSnapshotObjectStore({
-      url: "az://ACCOUNT_NAME/atomic-snapshots/team-a",
-      cacheDir: "/tmp/atomic-snapshot-cache",
+    const status = await snapshotStatus({
+      cwd: "/work/repo",
+      snapshots: {
+        enabled: true,
+        storage: "az://ACCOUNT_NAME/atomic-snapshots/team-a",
+      },
     });
-    const probe = await probeSnapshotStorage(store);
-    await store.close();
     ```
   </Tab>
   <Tab title="RPC">
@@ -416,7 +413,7 @@ Run `atomic snapshots status` at any time to see the requested state, the effect
     { "id": "2", "type": "get_state" }
     ```
 
-    `set_snapshots` is session-scoped by default (reporting `source: "rpc"` without editing `settings.json`); pass `"persist": true` and optional `"scope": "global"` or `"project"` to save it. `get_state` includes `data.snapshots` with `requested`, `enabled` (effective: `true` only when requested on and backed by valid storage), `source`, `storage`, `storageType`, `storageSource`, `chain`, `engine`, non-secret `credential` metadata (`type`, `expiresAt`, `source`), and `configError` when misconfigured. Secrets are never returned. See [RPC protocol](/rpc/protocol#set_snapshots).
+    `set_snapshots` is session-scoped by default (reporting `source: "rpc"` without editing `settings.json`); pass `"persist": true` and optional `"scope": "global"` or `"project"` to save it. `get_state` includes `data.snapshots` with `enabled` (requested), `active` (effective: `true` only when `enabled` is `true` and valid storage is configured), `source`, `storage`, `storageType`, `storageSource`, `chain`, `engine`, non-secret `credential` metadata (`type`, `expiresAt`, `source`), and `configError` when misconfigured. Secrets are never returned. See [RPC protocol](/rpc/protocol#set_snapshots).
   </Tab>
 </Tabs>
 
