@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, it } from "vitest";
 import { SnapshotStoreError } from "../../packages/coding-agent/src/core/snapshot-storage/errors.js";
 import {
@@ -17,6 +18,59 @@ import {
 	manifestObjectKey,
 	type SnapshotObjectStore,
 } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
+import {
+	type BlockdiffImageBaseRef,
+	prepareSnapshotBase,
+	type SnapshotMountController,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
+
+/** Mount controller that writes a small sparse image and mounts nothing, so prepared bases need no root. */
+const fileOnlyMountController: SnapshotMountController = {
+	async createImage({ imagePath, sizeBytes }) {
+		const handle = await open(imagePath, "w");
+		try {
+			await handle.write(Buffer.alloc(4096, 0x11), 0, 4096, 0);
+			await handle.write(Buffer.from("END!"), 0, 4, sizeBytes - 4);
+		} finally {
+			await handle.close();
+		}
+	},
+	async mount({ mountPoint }) {
+		await mkdir(mountPoint, { recursive: true });
+	},
+	async unmount() {},
+	async checkpoint() {
+		throw new Error("checkpoint is not used by these tests");
+	},
+	async release() {},
+	async isMounted() {
+		return false;
+	},
+};
+
+async function prepareTestBase(
+	root: string,
+	storeRoot: string,
+	machine = "a",
+): Promise<{ readonly base: BlockdiffImageBaseRef; readonly localBasePath: string }> {
+	const agentDir = join(root, `${machine}-agent`);
+	await mkdir(agentDir, { recursive: true });
+	return prepareSnapshotBase({
+		imageSizeBytes: 16 * 1024 * 1024,
+		envHash: "sha256:test-env",
+		snapshots: {
+			enabled: true,
+			storage: pathToFileURL(storeRoot).toString(),
+			imageSizeBytes: 16 * 1024 * 1024,
+			compression: "zstd",
+			mountController: fileOnlyMountController,
+			baseCacheDir: join(root, `${machine}-bases`),
+			imageDir: join(root, `${machine}-images`),
+		},
+		agentDir,
+		env: {},
+	});
+}
 
 describe("Snapshot publication and mark-and-sweep GC", () => {
 	let tempDir: string;
@@ -538,5 +592,99 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		assert.equal(pub.headGeneration, 1);
 		assert.ok(await base.get(manifestKey), "published head's manifest must still exist");
 		assert.deepEqual(await base.get(blobKey, { expectedSha256: hash }), data);
+	});
+
+	it("keeps a prepared base's compact object with no snapshots, and collects it once the base record is removed", async () => {
+		const storeRoot = join(tempDir, "store");
+		const prepared = await prepareTestBase(tempDir, storeRoot);
+		const store = new LocalSnapshotObjectStore(storeRoot);
+		const orphan = new TextEncoder().encode("unreferenced-orphan");
+		const orphanKey = dataObjectKey(sha256Bytes(orphan));
+		await store.putIfAbsent(orphanKey, orphan, { sha256: sha256Bytes(orphan), size: orphan.byteLength });
+
+		const swept = await collectSnapshotStoreGarbage(store, { graceSeconds: 0 });
+		assert.equal(swept.status, "collected");
+		assert.deepEqual(swept.deleted, [orphanKey]);
+		assert.ok(await store.head(prepared.base.compactKey), "a prepared base must keep its compact object");
+
+		await store.deleteMany([`bases/${prepared.base.baseId}.json`]);
+		const retired = await collectSnapshotStoreGarbage(store, { graceSeconds: 0 });
+		assert.deepEqual(retired.deleted, [prepared.base.compactKey]);
+	});
+
+	it("keeps a compact object whose base record appears between the data scan and Mark Pass 2", async () => {
+		const storeRoot = join(tempDir, "store");
+		const store = new LocalSnapshotObjectStore(storeRoot);
+		const compact = new TextEncoder().encode("old-compact-base-object");
+		const compactSha256 = sha256Bytes(compact);
+		const compactKey = dataObjectKey(compactSha256);
+		await store.putIfAbsent(compactKey, compact, { sha256: compactSha256, size: compact.byteLength });
+		await backdateLocalFile(storeRoot, compactKey, 7200);
+
+		const record = new TextEncoder().encode(
+			JSON.stringify({ version: 1, baseId: "base-late", compactKey, compactSha256 }),
+		);
+		let baseListings = 0;
+		const gcStore: SnapshotObjectStore = {
+			storageType: store.storageType,
+			url: store.url,
+			putIfAbsent: (k, s, o) => store.putIfAbsent(k, s, o),
+			head: (k, o) => store.head(k, o),
+			get: (k, o) => store.get(k, o),
+			getToFile: (k, d, o) => store.getToFile(k, d, o),
+			listPage: async (p, o) => {
+				if (p === "bases/") {
+					baseListings += 1;
+					if (baseListings === 2) {
+						await store.putIfAbsent("bases/base-late.json", record, {
+							sha256: sha256Bytes(record),
+							size: record.byteLength,
+						});
+					}
+				}
+				return store.listPage(p, o);
+			},
+			list: (p, o) => store.list(p, o),
+			deleteMany: (k, o) => store.deleteMany(k, o),
+			touch: (k, o) => store.touch(k, o),
+			getHead: (c, o) => store.getHead(c, o),
+			compareAndSwapHead: (c, n, o) => store.compareAndSwapHead(c, n, o),
+			close: () => store.close(),
+		};
+
+		const swept = await collectSnapshotStoreGarbage(gcStore, { graceSeconds: 3600 });
+		assert.equal(baseListings, 2);
+		assert.deepEqual(swept.deleted, []);
+		assert.deepEqual(await store.get(compactKey, { expectedSha256: compactSha256 }), compact);
+	});
+
+	it("deletes nothing when a prepared base record is unreadable or names an object that is not its hash", async () => {
+		const storeRoot = join(tempDir, "store");
+		const store = new LocalSnapshotObjectStore(storeRoot);
+		const data = new TextEncoder().encode("blob-a-base-may-need");
+		const hash = sha256Bytes(data);
+		const key = dataObjectKey(hash);
+		await store.putIfAbsent(key, data, { sha256: hash, size: data.byteLength });
+
+		const records = [
+			"{not-json",
+			JSON.stringify({ compactKey: key, compactSha256: "f".repeat(64) }),
+			JSON.stringify({ compactKey: "heads/chain.json", compactSha256: hash }),
+			JSON.stringify({ compactKey: key, compactSha256: "../escape" }),
+		];
+		for (const text of records) {
+			const bytes = new TextEncoder().encode(text);
+			await store.putIfAbsent("bases/base-hostile.json", bytes, {
+				sha256: sha256Bytes(bytes),
+				size: bytes.byteLength,
+			});
+			await assert.rejects(
+				() => collectSnapshotStoreGarbage(store, { graceSeconds: 0 }),
+				(err: unknown) => err instanceof SnapshotStoreError && err.code === "corrupt",
+				text,
+			);
+			assert.ok(await store.head(key), text);
+			await store.deleteMany(["bases/base-hostile.json"]);
+		}
 	});
 });

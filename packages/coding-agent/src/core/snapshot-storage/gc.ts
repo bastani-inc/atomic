@@ -252,6 +252,44 @@ export function extractManifestDataKeys(manifestBytes: Uint8Array, storageUrl = 
 }
 
 /**
+ * Returns the compact base object key named by a prepared base record (`bases/<baseId>.json`).
+ * Throws `corrupt` when the record is unreadable or its key and hash disagree, so the collector
+ * stops before deleting anything a base may still need.
+ */
+function extractBaseCompactKey(recordBytes: Uint8Array, storageUrl = "", key = ""): string {
+	const corrupt = (summary: string, cause?: unknown): SnapshotStoreError =>
+		new SnapshotStoreError({
+			code: "corrupt",
+			storageUrl,
+			key,
+			operation: "parseBaseRecord",
+			summary,
+			hint: "Aborted garbage collection so the objects a prepared base needs are never deleted.",
+			retryable: false,
+			cause,
+		});
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(new TextDecoder().decode(recordBytes));
+	} catch (error) {
+		throw corrupt(`Prepared base record "${key}" is not valid JSON`, error);
+	}
+	if (typeof parsed !== "object" || parsed === null) {
+		throw corrupt(`Prepared base record "${key}" must be a JSON object`);
+	}
+	const { compactKey, compactSha256 } = parsed as { readonly compactKey?: unknown; readonly compactSha256?: unknown };
+	if (
+		typeof compactSha256 !== "string" ||
+		!SHA256_HEX.test(compactSha256) ||
+		typeof compactKey !== "string" ||
+		compactKey !== dataObjectKey(compactSha256)
+	) {
+		throw corrupt(`Prepared base record "${key}" does not name its compact object as data/sha256/<compactSha256>`);
+	}
+	return compactKey;
+}
+
+/**
  * Publishes a complete snapshot durably using ONLY hot-path operations (`putIfAbsent`, `touch`,
  * `compareAndSwapHead` — zero `list`, zero `delete`, zero writer locks):
  *
@@ -492,10 +530,10 @@ async function listAllWithStoreClock(
 /**
  * Operator mark-and-sweep garbage collector over a SnapshotObjectStore prefix.
  *
- * Marks live blobs from every manifest under `manifests/` (and verifies every chain head under
- * `heads/`), selects unmarked objects older than `graceSeconds` on the store clock, re-lists
- * manifests in Mark Pass 2, and deletes remaining candidates conditionally using the precondition
- * tokens observed during scan.
+ * Marks live blobs from every manifest under `manifests/`, every chain head under `heads/`, and
+ * every prepared base under `bases/` (its compact object), selects unmarked objects older than
+ * `graceSeconds` on the store clock, re-lists manifests, heads and bases in Mark Pass 2, and deletes
+ * remaining candidates conditionally using the precondition tokens observed during scan.
  */
 export async function collectSnapshotStoreGarbage(
 	store: SnapshotObjectStore,
@@ -678,12 +716,22 @@ export async function collectSnapshotStoreGarbage(
 			prunableManifestCandidates: Map<string, SnapshotObjectMeta>,
 			recordPrunable: boolean,
 		): Promise<{ readonly storeNow: Date }> => {
-			const [{ objects: manifestMetas, storeNow }, { objects: headMetas }] = await Promise.all([
-				listAllWithStoreClock(store, "manifests/", options.signal),
-				listAllWithStoreClock(store, "heads/", options.signal),
-			]);
+			const [{ objects: manifestMetas, storeNow }, { objects: headMetas }, { objects: baseMetas }] =
+				await Promise.all([
+					listAllWithStoreClock(store, "manifests/", options.signal),
+					listAllWithStoreClock(store, "heads/", options.signal),
+					listAllWithStoreClock(store, "bases/", options.signal),
+				]);
 			headsScanned = Math.max(headsScanned, headMetas.length);
 			const manifestGraceCutoffMs = storeNow.getTime() - graceSeconds * 1000;
+
+			// 0. Every prepared base keeps its compact object, with or without snapshots that use it.
+			for (const baseMeta of baseMetas) {
+				options.signal?.throwIfAborted();
+				const rawBase = await store.get(baseMeta.key, { signal: options.signal });
+				if (rawBase === undefined) continue;
+				liveKeys.add(extractBaseCompactKey(rawBase, store.url, baseMeta.key));
+			}
 
 			// 1. Walk EVERY live chain head across the entire prefix (including fork chains!)
 			//    and collect EVERY manifest key reachable from head + head.history[].
