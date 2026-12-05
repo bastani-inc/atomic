@@ -3160,6 +3160,38 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		await proxiedAz.close();
 	});
 
+	it("S3: decodes character references in listed ETags exactly once", async () => {
+		const md5 = "0123456789abcdef0123456789abcdef";
+		const srv = await startHttpServer(async (req, res) => {
+			const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
+			if (req.method === "GET" && parsed.searchParams.get("list-type") === "2") {
+				res.writeHead(200, { "content-type": "application/xml", date: new Date().toUTCString() });
+				res.end(
+					`<ListBucketResult><IsTruncated>false</IsTruncated>` +
+						`<Contents><Key>listed/data/a</Key><Size>1</Size><LastModified>2026-12-01T00:00:00.000Z</LastModified><ETag>&#34;${md5}&#34;</ETag></Contents>` +
+						`<Contents><Key>listed/data/b</Key><Size>1</Size><LastModified>2026-12-01T00:00:00.000Z</LastModified><ETag>&#x22;${md5}&#x22;</ETag></Contents>` +
+						`<Contents><Key>listed/data/c</Key><Size>1</Size><LastModified>2026-12-01T00:00:00.000Z</LastModified><ETag>&amp;quot;${md5}&amp;quot;</ETag></Contents>` +
+						`</ListBucketResult>`,
+				);
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		});
+		serversToClose.push(srv.close);
+		const store = await openSnapshotObjectStore({
+			url: "s3://xml-refs-bucket/listed",
+			s3: { endpoint: srv.url, region: "us-east-1", forcePathStyle: true },
+			env: { AWS_ACCESS_KEY_ID: "testkey", AWS_SECRET_ACCESS_KEY: "testsecret", AWS_REGION: "us-east-1" },
+		});
+		const page = await store.listPage("data/");
+		assert.deepEqual(
+			page.objects.map((o) => o.etag),
+			[`"${md5}"`, `"${md5}"`, `&quot;${md5}&quot;`],
+		);
+		await store.close();
+	});
+
 	it("S3 multipart: makes zero ListParts calls on healthy uploads and calls O(1) ListParts only after ambiguous UploadPart failure", async () => {
 		const objects = new Map<string, { data: Buffer; etag: string; sha256?: string }>();
 		const uploads = new Map<string, Map<number, { data: Buffer; etag: string }>>();
@@ -3167,6 +3199,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		let uploadPart2Calls = 0;
 		let denyListParts403 = false;
 		let dropAfterPersistingPart2 = false;
+		let listETagsAsNumericReferences = false;
 		let lastListPartsQuery = "";
 
 		const server = await startHttpServer(async (req, res) => {
@@ -3201,7 +3234,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 				const partsXml = matching
 					.map(
 						([n, p]) =>
-							`<Part><PartNumber>${n}</PartNumber><ETag>${p.etag}</ETag><Size>${p.data.byteLength}</Size></Part>`,
+							`<Part><PartNumber>${n}</PartNumber><ETag>${listETagsAsNumericReferences ? p.etag.replaceAll('"', "&#34;") : p.etag}</ETag><Size>${p.data.byteLength}</Size></Part>`,
 					)
 					.join("");
 				res.writeHead(200, { "content-type": "application/xml" });
@@ -3226,9 +3259,21 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 				return;
 			}
 			if (req.method === "POST" && uploadId !== null) {
-				await readBody(req);
+				const completeXml = (await readBody(req)).toString("utf8");
 				const parts = uploads.get(uploadId) ?? new Map();
 				const sorted = [...parts.entries()].sort(([a], [b]) => a - b);
+				for (const [n, p] of sorted) {
+					const listed = completeXml.match(
+						new RegExp(`<PartNumber>${n}</PartNumber><ETag>([^<]*)</ETag>`, "u"),
+					)?.[1];
+					if (listed?.replaceAll("&quot;", '"') !== p.etag) {
+						res.writeHead(400, { "content-type": "application/xml" });
+						res.end(
+							"<Error><Code>InvalidPart</Code><Message>One or more of the specified parts could not be found. The part may not have been uploaded, or the specified entity tag may not match the part's entity tag.</Message></Error>",
+						);
+						return;
+					}
+				}
 				const full = Buffer.concat(sorted.map(([, p]) => p.data));
 				const composite = createHash("md5");
 				for (const [, p] of sorted) composite.update(createHash("md5").update(p.data).digest());
@@ -3301,6 +3346,19 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		assert.match(lastListPartsQuery, /part-number-marker=1/);
 		assert.match(lastListPartsQuery, /max-parts=1/);
 		assert.equal(uploadPart2Calls, 1, "already-persisted part 2 must be adopted from ListParts without re-uploading");
+
+		// 3. MinIO lists ETags with numeric character references (&#34;); the adopted ETag must complete the upload.
+		listETagsAsNumericReferences = true;
+		uploadPart2Calls = 0;
+		const minioStyle = Buffer.alloc(16 * 1024 * 1024, 0x55);
+		minioStyle[0] = 3;
+		const minioStyleSha = sha256Bytes(minioStyle);
+		const r3 = await store.putIfAbsent(dataObjectKey(minioStyleSha), minioStyle, {
+			sha256: minioStyleSha,
+			size: minioStyle.byteLength,
+		});
+		assert.equal(r3.created, true);
+		assert.equal(uploadPart2Calls, 1, "the part listed with a numeric-reference ETag is adopted");
 		await store.close();
 	});
 

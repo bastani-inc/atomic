@@ -153,6 +153,7 @@ export type SnapshotStoreErrorCode =
 	| "request-rejected"
 	| "storage-not-found"
 	| "gc-active"
+	| "conditional-delete-unsupported"
 	| "writer-expired"
 	| "aborted";
 
