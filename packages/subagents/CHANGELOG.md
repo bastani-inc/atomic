@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- The bundled `skill-creator` skill's trigger evaluation (`scripts/run_eval.py`, also used by the description optimization loop) again counts a query as triggered when the model loads the candidate skill at its `skill://<name>` address, as Atomic tells models to. Since 0.10.11 every should-trigger query scored 0, so the loop picked descriptions by scores that only measured the should-not-trigger queries ([#7057](https://github.com/bastani-inc/atomic/issues/7057))
+- The bundled `skill-creator` skill's trigger evaluation (`scripts/run_eval.py`, also used by the description optimization loop) again counts a query as triggered when the model loads the candidate skill at its `skill://<name>` address, as Atomic tells models to. Since 0.10.11 every should-trigger query scored 0, so the loop picked descriptions by scores that only measured the should-not-trigger queries. If you optimized a skill's description with `skill-creator` since then, run the optimization again ([#7057](https://github.com/bastani-inc/atomic/issues/7057))
 
 ## [0.10.30] - 2026-12-04
 
