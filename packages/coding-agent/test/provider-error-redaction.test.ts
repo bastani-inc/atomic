@@ -339,7 +339,7 @@ describe("provider error text never shows the request's credentials (#7062)", ()
 		assert.equal(session.model?.id, "fallback-model");
 	});
 
-	it("a rate-limit reply shows the same guidance in the agent's state as in the events when a message_start hook is slow (#PRNUM)", async () => {
+	it("a rate-limit reply shows the same guidance in the agent's state as in the events when a message_start hook is slow (#7067)", async () => {
 		const key = "gsk_RateLimitKey1234567890ABCdef1234567890";
 		respondWith(429, (echoed) =>
 			JSON.stringify({ error: { message: `Rate limit reached for key ${echoed}`, type: "rate_limit_exceeded" } }),
