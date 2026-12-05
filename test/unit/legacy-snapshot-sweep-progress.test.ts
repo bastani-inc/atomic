@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AuthStorage, createAgentSession, ModelRuntime, SessionManager, SqlSessionStore } from "@bastani/atomic";
@@ -17,6 +17,7 @@ import {
 } from "../../packages/coding-agent/src/core/snapshots/legacy-sql-adapter.js";
 import type { SqliteDatabase } from "../../packages/coding-agent/src/core/storage/database.js";
 import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
+import { JsonlSessionStore } from "../../packages/coding-agent/src/core/storage/session/jsonl-session-store.js";
 import {
 	blobHash,
 	countLegacyEntries,
@@ -27,10 +28,13 @@ import {
 	insertMessageEntry,
 	LEGACY_SNAPSHOT_SQLITE_SCHEMA,
 } from "../helpers/legacy-snapshot-store.js";
+import { sleep } from "../helpers/runtime.js";
 
 const HOUR_MS = 3_600_000;
 /** Cases that start an agent session take longer than the default test timeout. */
 const SESSION_TEST_TIMEOUT_MS = 60_000;
+/** A little over the two seconds a JSONL pass allows for file systems with coarse timestamps. */
+const COARSE_TIMESTAMP_MS = 2_100;
 /** How long a first prompt answered by a stub model may take before it counts as waiting. */
 const FIRST_PROMPT_BOUND_MS = 15_000;
 const tempDirs: string[] = [];
@@ -469,4 +473,81 @@ describe("when the lazy removal runs", () => {
 		},
 		SESSION_TEST_TIMEOUT_MS,
 	);
+});
+
+describe("background removal in a JSONL session directory", () => {
+	const at = "2026-11-01T00:00:00.000Z";
+	const entries = (withSnapshot: boolean) =>
+		[
+			{
+				type: "message",
+				id: "m1",
+				parentId: null,
+				timestamp: at,
+				message: { role: "user", content: "hello", timestamp: 1 },
+			},
+			...(withSnapshot
+				? [{ type: "worktree_snapshot", id: "w1", parentId: "m1", timestamp: at, root: "/repo", snapshotId: "s" }]
+				: []),
+		] as unknown as SessionEntry[];
+	const sessionFile = (dir: string, id: string) =>
+		join(
+			dir,
+			readdirSync(dir).find(
+				(entry) =>
+					entry.endsWith(".jsonl") &&
+					readFileSync(join(dir, entry), "utf8").split("\n", 1)[0]!.includes(`"id":"${id}"`),
+			)!,
+		);
+	const age = (dir: string, id: string, days: number) => {
+		const when = new Date(Date.now() - days * LEGACY_SWEEP_QUIET_WINDOW_MS);
+		utimesSync(sessionFile(dir, id), when, when);
+	};
+	const fileOf = (dir: string, id: string) => readFileSync(sessionFile(dir, id), "utf8");
+
+	test("a pass reads only files changed since the last pass that found everything clean", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "atomic-legacy-jsonl-pass-"));
+		tempDirs.push(dir);
+		const store = await JsonlSessionStore.open(dir, { exactDirectory: true });
+		try {
+			await store.create({ id: "old-legacy", version: 4, createdAt: at, cwd: "/repo" }, entries(true));
+			await store.create({ id: "old-clean", version: 4, createdAt: at, cwd: "/repo" }, entries(false));
+			await store.create({ id: "recent-legacy", version: 4, createdAt: at, cwd: "/repo" }, entries(true));
+			age(dir, "old-legacy", 3);
+			age(dir, "old-clean", 3);
+
+			const first = await store.sweepLegacyBackground!({});
+			assert.equal(first.tombstonedEntries, 1);
+			assert.equal(first.done, false, "the recent file is not checked yet");
+			assert.match(fileOf(dir, "recent-legacy"), /worktree_snapshot/);
+
+			// A day later the recent file is quiet too and is cleaned; the next pass finds everything clean.
+			age(dir, "recent-legacy", 2);
+			const second = await store.sweepLegacyBackground!({});
+			assert.equal(second.tombstonedEntries, 1);
+			assert.equal(second.done, false, "rewritten files count as recently changed until they are quiet");
+			// Another day later nothing has changed the rewritten files: one more read finds everything clean.
+			age(dir, "old-legacy", 2);
+			age(dir, "recent-legacy", 2);
+			// A pass trusts only files whose status changed at least two seconds before it began (coarse timestamps).
+			await sleep(COARSE_TIMESTAMP_MS);
+			let last = await store.sweepLegacyBackground!({});
+			for (let pass = 0; pass < 3 && last.done !== true; pass += 1) last = await store.sweepLegacyBackground!({});
+			assert.equal(last.done, true);
+			assert.equal(existsSync(join(dir, ".legacy-snapshot-sweep.json")), true);
+
+			const after = await store.sweepLegacyBackground!({});
+			assert.equal(after.scannedRows, 0, "unchanged files are not read again");
+			assert.equal(after.done, true);
+
+			// A session copied in later with an old modification time is still checked.
+			await store.create({ id: "copied-in", version: 4, createdAt: at, cwd: "/repo" }, entries(true));
+			age(dir, "copied-in", 5);
+			const copied = await store.sweepLegacyBackground!({});
+			assert.equal(copied.tombstonedEntries, 1);
+			assert.doesNotMatch(fileOf(dir, "copied-in"), /worktree_snapshot/);
+		} finally {
+			await store.close();
+		}
+	});
 });
