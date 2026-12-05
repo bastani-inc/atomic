@@ -556,7 +556,7 @@ Garbage collection follows these safety rules:
 
 ### Stores that can't refuse a stale delete
 
-Garbage collection deletes snapshot data only when the storage can refuse to delete an object that a running save just reused. Where it can't, `atomic snapshots collect` fails with `conditional-delete-unsupported`, deletes nothing, and tells you so; pass `--no-active-writers` (SDK `noActiveWriters: true`) only after stopping every writer saving snapshots to that storage (the same single override used for `--grace` under `1800` seconds).
+Garbage collection deletes snapshot data only when the storage can refuse to delete an object that a running save just reused. Where it can't (or when `--grace` is below `1800` seconds without `--dry-run`), `atomic snapshots collect` fails, deletes nothing, and prints the exact `atomic snapshots collect ... --no-active-writers` command repeating your options; pass `--no-active-writers` (SDK `noActiveWriters: true`) only after stopping every writer saving snapshots to that storage.
 
 The following table shows which stores support collecting while sessions save:
 
