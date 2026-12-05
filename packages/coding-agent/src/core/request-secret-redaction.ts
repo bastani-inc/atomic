@@ -9,8 +9,6 @@ const SENSITIVE_NAME = /auth|key|token|secret|password|passwd|cookie|credential|
  * `x-use-auth`, are settings, and masking them would hide the same word everywhere in an error.
  */
 const MIN_LIKELY_SECRET_LENGTH = 8;
-/** Shorter credentials are never masked by value: masking them would also hide status codes and parts of words. */
-const MIN_MASKABLE_SECRET_LENGTH = 4;
 /** What a request's error says instead of its text when one of its credentials is too short to mask. */
 export const WITHHELD_ERROR_TEXT = "error text not shown: the request's credential is too short to hide in it";
 /** How many finished requests' credentials a session's errors are still checked for, beyond the running ones'. */
@@ -89,7 +87,7 @@ function maskStandalone(text: string, secrets: readonly string[]): string {
  * encoding, so the error's text cannot be shown at all.
  */
 export function hasUnmaskableSecret(secrets: readonly string[]): boolean {
-	return secrets.some((secret) => secret.length < MIN_MASKABLE_SECRET_LENGTH);
+	return secrets.some((secret) => secret.length < MIN_MASKED_SECRET_LENGTH);
 }
 
 /**
