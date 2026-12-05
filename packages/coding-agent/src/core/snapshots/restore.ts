@@ -56,11 +56,14 @@ import {
 } from "./image-platform.js";
 import {
 	assertConfinedImagePath,
+	clearPendingSaveMarker,
 	clearRestoreMarker,
 	readChainMarker,
+	readPendingSaveMarker,
 	readRestoreMarker,
 	registerMountBinding,
 	resolveWorktreeStateDir,
+	sweepStalePidTempEntries,
 	writeChainMarker,
 	writeRestoreMarker,
 } from "./markers.js";
@@ -225,7 +228,8 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 
 	try {
 		const { worktreeId, stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint);
-		const localMarker = await readChainMarker(stateDir);
+		let localMarker = await readChainMarker(stateDir);
+		const pendingSaveMarker = await readPendingSaveMarker(stateDir);
 		const chain = resolveChainKey({
 			config,
 			defaultChain: options.defaultChain,
@@ -253,6 +257,19 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 			return { status: "none", chain };
 		}
 		assertValidChainHead(headState.head);
+		if (
+			pendingSaveMarker &&
+			pendingSaveMarker.chain === chain &&
+			pendingSaveMarker.generation === headState.head.generation &&
+			pendingSaveMarker.snapshotId === headState.head.snapshotId &&
+			pendingSaveMarker.manifestSha256 === headState.head.manifestSha256
+		) {
+			await writeChainMarker(stateDir, pendingSaveMarker).catch(() => {});
+			await clearPendingSaveMarker(stateDir).catch(() => {});
+			localMarker = pendingSaveMarker;
+		} else if (pendingSaveMarker) {
+			await clearPendingSaveMarker(stateDir).catch(() => {});
+		}
 
 		const headManifest = await loadImageManifestV3(
 			store,
@@ -296,6 +313,18 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 				message: osErr.message,
 				error: osErr,
 			};
+		}
+
+		// Enforce configured maxDiffBytes BEFORE downloading chunks or allocating staging space.
+		if (
+			manifestToApply.diff.diffDataBytes > config.maxDiffBytes ||
+			manifestToApply.diff.storedBytes > config.maxDiffBytes
+		) {
+			throw new SnapshotError({
+				code: "corrupt",
+				message: `Snapshot manifest "${manifestToApply.snapshotId}" declares diff size (${manifestToApply.diff.diffDataBytes} raw / ${manifestToApply.diff.storedBytes} stored bytes) exceeding snapshots.maxDiffBytes (${config.maxDiffBytes} bytes).`,
+				retryable: false,
+			});
 		}
 
 		const existingRestoreMarker = await readRestoreMarker(stateDir);
@@ -342,7 +371,7 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 		if (targetImageExists && !existingRestoreMarker && options.force !== true) {
 			const ownedByMarker = localMarker !== undefined && resolve(localMarker.imagePath) === resolve(targetImagePath);
 			let hasUnsavedLocalEdits = false;
-			if (!ownedByMarker || localMarker.chain !== chain) {
+			if (!ownedByMarker || !localMarker || localMarker.chain !== chain) {
 				hasUnsavedLocalEdits = true;
 			} else {
 				const liveStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
@@ -477,9 +506,13 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 		// Step 2: download all chunks in parallel, verify every chunk, and reassemble ONE `BDIFFv1\0`
 		// on the same filesystem as `targetImagePath` so `blockdiffApply` uses `copy_file_range` reflinks.
 		await mkdir(dirname(targetImagePath), { recursive: true });
+		// Reclaim any stale temporary directories/staged files left by dead crashed restore processes.
+		await sweepStalePidTempEntries(dirname(targetImagePath), ".atomic-restore-stage-");
+		await sweepStalePidTempEntries(dirname(targetImagePath), ".atomic-restore-prev-");
 		const tmpRoot = join(dirname(targetImagePath), ".atomic-restore-tmp");
 		await mkdir(tmpRoot, { recursive: true });
-		tempDir = await mkdtemp(join(tmpRoot, "wake-"));
+		await sweepStalePidTempEntries(tmpRoot, "wake-");
+		tempDir = await mkdtemp(join(tmpRoot, `wake-${process.pid}-`));
 
 		const reassembledBdiffPath = join(tempDir, "reassembled.bdiff");
 		emitProgress({ phase: "diff-download", bytesDone: 0, bytesTotal: manifestToApply.diff.storedBytes });
@@ -489,6 +522,7 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 			chunkSizeBytes: manifestToApply.diff.chunkSizeBytes,
 			chunks: manifestToApply.diff.chunks,
 			outBdiffPath: reassembledBdiffPath,
+			maxDiffBytes: config.maxDiffBytes,
 			concurrency: 16,
 			onChunkDone: (_chunk, done, total) =>
 				emitProgress({ phase: "diff-download", bytesDone: done, bytesTotal: total }),

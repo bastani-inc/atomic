@@ -20,6 +20,7 @@ import {
 	DEFAULT_SNAPSHOT_GRACE_SECONDS,
 	dataObjectKey,
 	getManifest,
+	MAX_SNAPSHOT_CHUNK_SIZE_BYTES,
 	manifestObjectKey,
 	openSnapshotObjectStore,
 	type PublishSnapshotBlobInput,
@@ -61,11 +62,15 @@ import {
 import {
 	assertConfinedImagePath,
 	chainMarkerPath,
+	clearPendingSaveMarker,
 	readChainMarker,
+	readPendingSaveMarker,
 	readRestoreMarker,
 	registerMountBinding,
 	resolveWorktreeStateDir,
+	sweepStalePidTempEntries,
 	writeChainMarker,
+	writePendingSaveMarker,
 } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import {
@@ -383,6 +388,7 @@ export async function loadImageManifestV3(
 		typeof manifest.diff.chunkSizeBytes !== "number" ||
 		!Number.isSafeInteger(manifest.diff.chunkSizeBytes) ||
 		manifest.diff.chunkSizeBytes < 4096 ||
+		manifest.diff.chunkSizeBytes > MAX_SNAPSHOT_CHUNK_SIZE_BYTES ||
 		manifest.diff.chunkSizeBytes % 4096 !== 0 ||
 		typeof manifest.diff.rawBdiffSha256 !== "string" ||
 		!SHA256_HEX_RE.test(manifest.diff.rawBdiffSha256) ||
@@ -391,6 +397,7 @@ export async function loadImageManifestV3(
 		typeof manifest.diff.diffDataBytes !== "number" ||
 		!Number.isSafeInteger(manifest.diff.diffDataBytes) ||
 		manifest.diff.diffDataBytes < 0 ||
+		manifest.diff.diffDataBytes > manifest.imageBytes ||
 		typeof manifest.diff.storedBytes !== "number" ||
 		!Number.isSafeInteger(manifest.diff.storedBytes) ||
 		manifest.diff.storedBytes < 0
@@ -398,6 +405,8 @@ export async function loadImageManifestV3(
 		failCorrupt("diff header fields are invalid or out of bounds");
 	}
 	let prevBucket = -1;
+	let totalChunkRawBytes = 0;
+	let totalChunkDataBytes = 0;
 	for (const chunk of manifest.diff.chunks) {
 		if (
 			typeof chunk !== "object" ||
@@ -414,15 +423,19 @@ export async function loadImageManifestV3(
 			typeof chunk.dataBytes !== "number" ||
 			!Number.isSafeInteger(chunk.dataBytes) ||
 			chunk.dataBytes < 0 ||
+			chunk.dataBytes > manifest.diff.chunkSizeBytes + 1024 * 1024 ||
 			typeof chunk.rawBytes !== "number" ||
 			!Number.isSafeInteger(chunk.rawBytes) ||
 			chunk.rawBytes < 0 ||
+			chunk.rawBytes > manifest.diff.chunkSizeBytes ||
 			!Array.isArray(chunk.ranges) ||
 			chunk.ranges.length === 0
 		) {
-			failCorrupt("chunk entry has invalid bucket, digest, key namespace, encoding, or range list");
+			failCorrupt("chunk entry has invalid bucket, digest, key namespace, encoding, or size bounds");
 		}
 		prevBucket = chunk.bucket;
+		const bucketStart = chunk.bucket * manifest.diff.chunkSizeBytes;
+		const bucketEnd = bucketStart + manifest.diff.chunkSizeBytes;
 		let sumRangeBytes = 0;
 		let prevEnd = -1;
 		for (const r of chunk.ranges) {
@@ -431,15 +444,16 @@ export async function loadImageManifestV3(
 				r === null ||
 				typeof r.offset !== "number" ||
 				!Number.isSafeInteger(r.offset) ||
-				r.offset < 0 ||
+				r.offset < bucketStart ||
 				r.offset % 4096 !== 0 ||
 				typeof r.length !== "number" ||
 				!Number.isSafeInteger(r.length) ||
 				r.length <= 0 ||
 				r.offset < prevEnd ||
+				r.offset + r.length > bucketEnd ||
 				r.offset + r.length > manifest.imageBytes
 			) {
-				failCorrupt("chunk range is misaligned, overlapping, or out of image bounds");
+				failCorrupt("chunk range is misaligned, overlapping, or out of bucket/image bounds");
 			}
 			prevEnd = r.offset + r.length;
 			sumRangeBytes += r.length;
@@ -447,6 +461,11 @@ export async function loadImageManifestV3(
 		if (sumRangeBytes !== chunk.rawBytes) {
 			failCorrupt("chunk rawBytes does not match sum of range lengths");
 		}
+		totalChunkRawBytes += chunk.rawBytes;
+		totalChunkDataBytes += chunk.dataBytes;
+	}
+	if (totalChunkRawBytes !== manifest.diff.diffDataBytes || totalChunkDataBytes !== manifest.diff.storedBytes) {
+		failCorrupt("manifest diff totals do not match sum of chunk sizes");
 	}
 	if (manifest.history !== undefined) {
 		if (!Array.isArray(manifest.history)) {
@@ -905,19 +924,33 @@ export async function snapshotStateInternal(options: InternalSnapshotStateOption
 				options.signal,
 			).catch(() => undefined);
 			const headSummary = headManifest ? buildHeadSummary(headState, headManifest) : undefined;
+			let effectiveMarker = localMarker;
+			const pendingSave = await readPendingSaveMarker(stateDir);
+			if (
+				pendingSave &&
+				pendingSave.chain === chain &&
+				pendingSave.generation === headState.head.generation &&
+				pendingSave.snapshotId === headState.head.snapshotId &&
+				pendingSave.manifestSha256 === headState.head.manifestSha256
+			) {
+				// Crash recovery: our previous save's head CAS succeeded before chain.json was updated.
+				await writeChainMarker(stateDir, pendingSave).catch(() => {});
+				await clearPendingSaveMarker(stateDir).catch(() => {});
+				effectiveMarker = pendingSave;
+			}
 			const matchesHead =
-				localMarker !== undefined &&
-				localMarker.chain === chain &&
-				localMarker.generation === headState.head.generation &&
-				localMarker.snapshotId === headState.head.snapshotId &&
-				localMarker.manifestSha256 === headState.head.manifestSha256;
-			if (matchesHead) {
+				effectiveMarker !== undefined &&
+				effectiveMarker.chain === chain &&
+				effectiveMarker.generation === headState.head.generation &&
+				effectiveMarker.snapshotId === headState.head.snapshotId &&
+				effectiveMarker.manifestSha256 === headState.head.manifestSha256;
+			if (matchesHead && effectiveMarker) {
 				return {
 					saved: true,
 					snapshotId: headState.head.snapshotId,
 					chain,
 					generation: headState.head.generation,
-					baseId: localMarker.baseId,
+					baseId: effectiveMarker.baseId,
 					...(headSummary ? { head: headSummary } : {}),
 				};
 			}
@@ -1008,7 +1041,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 
 	try {
 		const { worktreeId, stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint);
-		const localMarker = await readChainMarker(stateDir);
+		let localMarker = await readChainMarker(stateDir);
+		const pendingSaveMarker = await readPendingSaveMarker(stateDir);
 		const restoreMarker = await readRestoreMarker(stateDir);
 
 		if (restoreMarker) {
@@ -1061,6 +1095,21 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 
 		if (headState) {
 			assertValidChainHead(headState.head);
+			// Crash recovery: if our previous process committed the head CAS and exited before
+			// updating chain.json, pending-save.json matches this exact head -> repair chain.json idempotently.
+			if (
+				pendingSaveMarker &&
+				pendingSaveMarker.chain === chain &&
+				pendingSaveMarker.generation === headState.head.generation &&
+				pendingSaveMarker.snapshotId === headState.head.snapshotId &&
+				pendingSaveMarker.manifestSha256 === headState.head.manifestSha256
+			) {
+				await writeChainMarker(stateDir, pendingSaveMarker);
+				await clearPendingSaveMarker(stateDir);
+				localMarker = pendingSaveMarker;
+			} else if (pendingSaveMarker) {
+				await clearPendingSaveMarker(stateDir).catch(() => {});
+			}
 			if (options.newChain === true) {
 				throw new SnapshotError({
 					code: "chain-conflict",
@@ -1202,7 +1251,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		await mkdir(stateDir, { recursive: true });
 		const tmpRoot = join(dirname(imagePath), ".atomic-save-tmp");
 		await mkdir(tmpRoot, { recursive: true });
-		tempDir = await mkdtemp(join(tmpRoot, "save-"));
+		// Reclaim any stale temporary directories left by dead crashed save processes.
+		await sweepStalePidTempEntries(tmpRoot, "save-");
+		tempDir = await mkdtemp(join(tmpRoot, `save-${process.pid}-`));
 
 		const releaseMount = options.reason === "release" || options.keepMounted === false;
 		const keepMountedAfterSave = options.keepMounted ?? options.reason !== "release";
@@ -1590,6 +1641,29 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			blobs: manifestBlobs,
 		};
 		const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
+		const expectedManifestSha256 = sha256Bytes(manifestBytes);
+		const pendingImageStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
+		// Record pending save intent BEFORE head CAS so a crash or lost reply after CAS succeeds
+		// is recognized as this worktree's own write and repairs chain.json idempotently on restart.
+		await writePendingSaveMarker(stateDir, {
+			version: 2,
+			worktreeId,
+			chain,
+			...(config.storage ? { storageUrl: config.storage } : {}),
+			generation: nextGenNumber,
+			snapshotId,
+			manifestSha256: expectedManifestSha256,
+			baseId: effectiveBase.baseId,
+			baseRawSha256: effectiveBase.rawSha256,
+			imagePath,
+			mountPoint,
+			imageFormat: format,
+			imageBytes: created.targetSize,
+			engine: created.engine,
+			lastRawBdiffSha256: rawBdiffSha256,
+			...(pendingImageStamp ? { imageStamp: pendingImageStamp } : {}),
+			updatedAt: createdAt,
+		});
 
 		const halfGraceMs = Math.floor((DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) / 2);
 		let manifestStoreTimeMs: number | undefined;
@@ -1730,6 +1804,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			...(postSaveStamp ? { imageStamp: postSaveStamp } : {}),
 			updatedAt: createdAt,
 		});
+		await clearPendingSaveMarker(stateDir);
 		await registerMountBinding(config.imageDir, mountPoint, worktreeId);
 
 		return {
@@ -1858,6 +1933,11 @@ export async function snapshotStatusInternal(
 	} catch {
 		// Directory may not exist or be unreadable.
 	}
+	const resolvedTurnEnd = supportsTurnEndSnapshots(process.platform, options.snapshots?.mountController, {
+		availableEngine,
+		mountHelper: config.mountHelper,
+		fsType,
+	});
 
 	let last: SnapshotStatusReport["last"];
 	let markerChain: string | undefined;
@@ -1976,8 +2056,8 @@ export async function snapshotStatusInternal(
 		baseCacheDir: config.baseCacheDir,
 		imageDir: config.imageDir,
 		...(config.mountHelper ? { mountHelper: config.mountHelper } : {}),
-		turnEndSupported: turnEnd.supported,
-		...(turnEnd.note ? { turnEndNote: turnEnd.note } : {}),
+		turnEndSupported: resolvedTurnEnd.supported,
+		...(resolvedTurnEnd.note ? { turnEndNote: resolvedTurnEnd.note } : {}),
 		...(behind ? { behind } : {}),
 		...(removedSettings.length > 0 ? { removedSettings } : {}),
 		...(config.credentialSummary

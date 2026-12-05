@@ -52,6 +52,7 @@ import {
 	PINNED_XFS_MKFS_ARGS,
 	platformImageFormat,
 	restoreSnapshotInternal,
+	worktreeIdForMountPoint,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { assertRpcSuccess } from "../../packages/coding-agent/src/modes/rpc/rpc-error-decoding.js";
 import { createRpcErrorResponse } from "../../packages/coding-agent/src/modes/rpc/rpc-responses.js";
@@ -1958,5 +1959,141 @@ while True:
 		);
 		assert.equal(existsSync(victimImg), true, "tampered base.rawSha256 must never delete files outside baseCacheDir");
 		assert.equal(readFileSync(victimImg, "utf8"), "precious-bytes");
+
+		// 8. Hostile oversized chunkSizeBytes (1 GiB zstd zip-bomb) MUST be rejected as `corrupt` BEFORE downloading!
+		const freshManifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+			base: { rawSha256: string };
+			diff: { chunkSizeBytes: number; diffDataBytes: number; storedBytes: number; chunks: unknown[] };
+		};
+		freshManifest.base.rawSha256 = prepared.base.rawSha256;
+		freshManifest.diff.chunkSizeBytes = 1024 * 1024 * 1024;
+		const bombBytes = new TextEncoder().encode(JSON.stringify(freshManifest));
+		writeFileSync(manifestPath, bombBytes);
+		headObj.manifestSha256 = createHash("sha256").update(bombBytes).digest("hex");
+		writeFileSync(headFile, JSON.stringify(headObj));
+		await assert.rejects(
+			() =>
+				restoreSnapshot({
+					cwd: join(root, "mnt-bomb"),
+					chain: "split-chain",
+					snapshots: splitSnapshots,
+					agentDir,
+					env: {},
+				}),
+			(err: unknown) => err instanceof SnapshotError && err.code === "corrupt",
+		);
+	});
+
+	test("recovers cleanly from crash between head CAS and chain.json write via pending-save.json, sweeps dead-PID temp dirs, and keeps baseStorage untouched during doc-prefix collect", async () => {
+		const root = makeTempDir("atomic-img-crash-recover-");
+		const docStoreDir = join(root, "doc-store");
+		const baseStoreDir = join(root, "base-store");
+		const agentDir = join(root, "agent");
+		const baseCacheDir = join(root, "bases");
+		const imageDir = join(root, "images");
+		const mountA = join(root, "mnt-a");
+		mkdirSync(docStoreDir, { recursive: true });
+		mkdirSync(baseStoreDir, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+
+		const mock = createMockMountController();
+		const baseSize = 16 * 1024 * 1024;
+		const prepared = await prepareSnapshotBase({
+			imageSizeBytes: baseSize,
+			snapshots: {
+				enabled: true,
+				baseStorage: fileUrl(baseStoreDir),
+				baseCacheDir,
+				imageDir,
+				imageSizeBytes: baseSize,
+				mountController: mock.controller,
+			},
+			agentDir,
+			env: {},
+		});
+		const snapshots = {
+			enabled: true,
+			storage: fileUrl(docStoreDir),
+			baseStorage: fileUrl(baseStoreDir),
+			baseCacheDir,
+			imageDir,
+			imageSizeBytes: baseSize,
+			mountController: mock.controller,
+		};
+
+		const initA = await initSnapshotWorktree({
+			cwd: mountA,
+			baseId: prepared.base.baseId,
+			chain: "crash-chain",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		writeImageBlock(initA.imagePath, 4096 * 2, 0x31);
+		const saved1 = await saveSnapshot({
+			cwd: mountA,
+			chain: "crash-chain",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(saved1.saved, true);
+		if (!saved1.saved) throw new Error("unreachable");
+
+		// Simulate a crash right AFTER head CAS succeeded for gen 1 and BEFORE chain.json was updated:
+		// copy the committed chain.json to pending-save.json and revert chain.json back to generation 0!
+		const stateDir = join(imageDir, worktreeIdForMountPoint(mountA));
+		const committedMarker = JSON.parse(readFileSync(join(stateDir, "chain.json"), "utf8")) as Record<string, unknown>;
+		writeFileSync(join(stateDir, "pending-save.json"), JSON.stringify(committedMarker));
+		writeFileSync(
+			join(stateDir, "chain.json"),
+			JSON.stringify({ ...committedMarker, generation: 0, snapshotId: "", manifestSha256: "" }),
+		);
+
+		// Plant a stale dead-PID temp dir (PID 99999999) + a live-PID temp dir (current process.pid).
+		const saveTmpRoot = join(stateDir, ".atomic-save-tmp");
+		const deadTmp = join(saveTmpRoot, "save-99999999-stale");
+		const liveTmp = join(saveTmpRoot, `save-${process.pid}-active`);
+		mkdirSync(deadTmp, { recursive: true });
+		mkdirSync(liveTmp, { recursive: true });
+		writeFileSync(join(deadTmp, "orphan.bdiff"), "stale");
+		writeFileSync(join(liveTmp, "active.bdiff"), "live");
+
+		// 1. snapshotState recognizes the pending-save head, repairs chain.json, and reports saved:true!
+		const st = await snapshotState({ cwd: mountA, chain: "crash-chain", snapshots, agentDir, env: {} });
+		assert.equal(st.saved, true);
+		if (!st.saved) throw new Error("unreachable");
+		assert.equal(st.generation, 1);
+		assert.equal(existsSync(join(stateDir, "pending-save.json")), false);
+
+		// 2. Subsequent save advances cleanly to generation 2 (never wedged with head-advanced) AND sweeps deadTmp only!
+		writeImageBlock(initA.imagePath, 4096 * 3, 0x32);
+		const saved2 = await saveSnapshot({
+			cwd: mountA,
+			chain: "crash-chain",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(saved2.saved, true);
+		if (!saved2.saved) throw new Error("unreachable");
+		assert.equal(saved2.generation, 2);
+		assert.equal(existsSync(deadTmp), false, "dead-PID stale temp dir must be swept");
+		assert.equal(existsSync(liveTmp), true, "live-PID temp dir must not be removed");
+
+		// 3. Running GC on docStore leaves baseStoreDir 100% untouched!
+		const baseCompactPath = join(baseStoreDir, prepared.base.compactKey);
+		const baseMetaPath = join(baseStoreDir, `bases/${prepared.base.baseId}.json`);
+		const beforeCompact = readFileSync(baseCompactPath);
+		const beforeMeta = readFileSync(baseMetaPath);
+		const docStore = await openSnapshotObjectStore({ url: fileUrl(docStoreDir) });
+		try {
+			const gcRes = await collectSnapshotStoreGarbage(docStore, { graceSeconds: 0 });
+			assert.equal(gcRes.status, "collected");
+		} finally {
+			await docStore.close();
+		}
+		assert.deepEqual(readFileSync(baseCompactPath), beforeCompact);
+		assert.deepEqual(readFileSync(baseMetaPath), beforeMeta);
 	});
 });

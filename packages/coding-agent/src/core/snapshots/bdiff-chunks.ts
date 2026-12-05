@@ -9,11 +9,16 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, unlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { constants as zlibConstants, zstdCompress, zstdDecompress } from "node:zlib";
-import { dataObjectKey, type SnapshotObjectStore, sha256Bytes } from "../snapshot-storage/index.js";
-import { DEFAULT_ZSTD_LEVEL } from "./compression.js";
+import { constants as zlibConstants, zstdCompress } from "node:zlib";
+import {
+	dataObjectKey,
+	MAX_SNAPSHOT_CHUNK_SIZE_BYTES,
+	type SnapshotObjectStore,
+	sha256Bytes,
+} from "../snapshot-storage/index.js";
+import { DEFAULT_ZSTD_LEVEL, decompressFileZstd } from "./compression.js";
 import {
 	type BlockdiffChunkRange,
 	type BlockdiffManifestChunk,
@@ -22,11 +27,12 @@ import {
 } from "./types.js";
 
 const zstdCompressAsync = promisify(zstdCompress);
-const zstdDecompressAsync = promisify(zstdDecompress);
 
 const BDIFF_MAGIC = Buffer.from("BDIFFv1\0", "ascii");
 const BLOCK_SIZE = 4096;
 const HEADER_FIXED_BYTES = 32;
+const REASSEMBLE_STREAM_COPY_BYTES = 1024 * 1024;
+const MAX_REASSEMBLE_IN_FLIGHT_BYTES = 128 * 1024 * 1024;
 export const DEFAULT_BDIFF_CHUNK_SIZE_BYTES = 8 * 1024 * 1024;
 
 export interface ParsedBdiffHeader {
@@ -99,12 +105,29 @@ export async function readBdiffHeader(filePath: string): Promise<ParsedBdiffHead
 		}
 		const ranges: BlockdiffChunkRange[] = [];
 		let totalDiffBytes = 0;
+		let prevEnd = 0;
 		if (rangeCount > 0) {
 			const table = Buffer.allocUnsafe(rangeCount * 16);
 			await handle.read(table, 0, table.byteLength, HEADER_FIXED_BYTES);
 			for (let i = 0; i < rangeCount; i += 1) {
 				const offset = Number(table.readBigUInt64LE(i * 16));
 				const length = Number(table.readBigUInt64LE(i * 16 + 8));
+				if (
+					!Number.isSafeInteger(offset) ||
+					!Number.isSafeInteger(length) ||
+					length <= 0 ||
+					offset % BLOCK_SIZE !== 0 ||
+					offset < prevEnd ||
+					offset + length > targetSize ||
+					(length % BLOCK_SIZE !== 0 && offset + length !== targetSize)
+				) {
+					throw new SnapshotError({
+						code: "corrupt",
+						message: `bdiff "${filePath}" contains invalid range [${offset}, ${offset + length}) for target size ${targetSize}.`,
+						retryable: false,
+					});
+				}
+				prevEnd = offset + length;
 				ranges.push({ offset, length });
 				totalDiffBytes += length;
 			}
@@ -375,12 +398,26 @@ export async function reassembleBdiffFromChunks(
 		readonly chunkSizeBytes: number;
 		readonly chunks: readonly BlockdiffManifestChunk[];
 		readonly outBdiffPath: string;
+		readonly maxDiffBytes?: number;
 		readonly concurrency?: number;
 		readonly onChunkDone?: (chunk: BlockdiffManifestChunk, bytesDone: number, bytesTotal: number) => void;
 		readonly signal?: AbortSignal;
 	},
 ): Promise<void> {
-	// 1. Validate chunk ordering, bounds, and build contiguous `BDIFFv1\0` header.
+	if (
+		!Number.isSafeInteger(options.chunkSizeBytes) ||
+		options.chunkSizeBytes < BLOCK_SIZE ||
+		options.chunkSizeBytes > MAX_SNAPSHOT_CHUNK_SIZE_BYTES ||
+		options.chunkSizeBytes % BLOCK_SIZE !== 0
+	) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `Manifest declares chunkSizeBytes ${String(options.chunkSizeBytes)} outside allowed range [${BLOCK_SIZE}, ${MAX_SNAPSHOT_CHUNK_SIZE_BYTES}].`,
+			retryable: false,
+		});
+	}
+
+	// 1. Validate chunk ordering, per-chunk size bounds, total diff limit, and build `BDIFFv1\0` header.
 	const allRanges: BlockdiffChunkRange[] = [];
 	const chunkDestOffsets: number[] = [];
 	let prevBucket = -1;
@@ -388,10 +425,24 @@ export async function reassembleBdiffFromChunks(
 	let totalStoredBytes = 0;
 
 	for (const chunk of options.chunks) {
-		if (chunk.bucket <= prevBucket) {
+		if (!Number.isSafeInteger(chunk.bucket) || chunk.bucket <= prevBucket) {
 			throw new SnapshotError({
 				code: "corrupt",
 				message: `Manifest chunks are not strictly ordered by bucket (${chunk.bucket} after ${prevBucket}).`,
+				retryable: false,
+			});
+		}
+		if (
+			!Number.isSafeInteger(chunk.rawBytes) ||
+			chunk.rawBytes < 0 ||
+			chunk.rawBytes > options.chunkSizeBytes ||
+			!Number.isSafeInteger(chunk.dataBytes) ||
+			chunk.dataBytes < 0 ||
+			chunk.dataBytes > options.chunkSizeBytes + 1024 * 1024
+		) {
+			throw new SnapshotError({
+				code: "corrupt",
+				message: `Manifest chunk ${chunk.bucket} declares size (${chunk.rawBytes} raw / ${chunk.dataBytes} stored) exceeding chunkSizeBytes (${options.chunkSizeBytes}).`,
 				retryable: false,
 			});
 		}
@@ -401,7 +452,14 @@ export async function reassembleBdiffFromChunks(
 		let sumLen = 0;
 		let prevEnd = -1;
 		for (const r of chunk.ranges) {
-			if (r.length <= 0 || r.offset < bucketStart || r.offset + r.length > bucketEnd || r.offset < prevEnd) {
+			if (
+				!Number.isSafeInteger(r.offset) ||
+				!Number.isSafeInteger(r.length) ||
+				r.length <= 0 ||
+				r.offset < bucketStart ||
+				r.offset + r.length > bucketEnd ||
+				r.offset < prevEnd
+			) {
 				throw new SnapshotError({
 					code: "corrupt",
 					message: `Manifest chunk ${chunk.bucket} contains invalid range [${r.offset}, ${r.offset + r.length}).`,
@@ -422,6 +480,13 @@ export async function reassembleBdiffFromChunks(
 		chunkDestOffsets.push(totalRawBytes);
 		totalRawBytes += chunk.rawBytes;
 		totalStoredBytes += chunk.dataBytes;
+		if (options.maxDiffBytes !== undefined && totalRawBytes > options.maxDiffBytes) {
+			throw new SnapshotError({
+				code: "corrupt",
+				message: `Manifest total diff size (${totalRawBytes} bytes) exceeds snapshots.maxDiffBytes (${options.maxDiffBytes} bytes).`,
+				retryable: false,
+			});
+		}
 	}
 
 	const rawHeaderLen = HEADER_FIXED_BYTES + allRanges.length * 16;
@@ -436,8 +501,16 @@ export async function reassembleBdiffFromChunks(
 		headerBuf.writeBigUInt64LE(BigInt(allRanges[i]!.length), HEADER_FIXED_BYTES + i * 16 + 8);
 	}
 
+	const stagingDir = dirname(options.outBdiffPath);
 	const handle = await open(options.outBdiffPath, "w", 0o600);
 	let downloadedStoredBytes = 0;
+	const memoryBoundedConcurrency = Math.min(
+		options.concurrency ?? 16,
+		Math.max(
+			1,
+			Math.floor(MAX_REASSEMBLE_IN_FLIGHT_BYTES / Math.max(REASSEMBLE_STREAM_COPY_BYTES, options.chunkSizeBytes)),
+		),
+	);
 	try {
 		await handle.write(headerBuf, 0, headerBuf.byteLength, 0);
 		if (totalRawBytes > 0) {
@@ -446,67 +519,114 @@ export async function reassembleBdiffFromChunks(
 
 		await runBounded(
 			options.chunks,
-			options.concurrency ?? 16,
+			memoryBoundedConcurrency,
 			async (chunk, idx): Promise<void> => {
-				const rawObj = await store.get(chunk.dataKey, {
-					expectedSha256: chunk.dataSha256,
-					signal: options.signal,
-				});
-				if (!rawObj) {
-					throw new SnapshotError({
-						code: "corrupt",
-						message: `Snapshot chunk "${chunk.dataKey}" (bucket ${chunk.bucket}) is missing from storage.`,
-						retryable: false,
+				// Stream download -> bounded streaming decompression -> fixed 1 MiB copy into output .bdiff
+				// so peak RSS stays strictly bounded regardless of chunk size or compression ratio.
+				const storedTmp = join(stagingDir, `.chunk-in-${process.pid}-${idx}-${randomUUID()}.tmp`);
+				const rawTmp = join(stagingDir, `.chunk-raw-${process.pid}-${idx}-${randomUUID()}.tmp`);
+				try {
+					const found = await store.getToFile(chunk.dataKey, storedTmp, {
+						expectedSha256: chunk.dataSha256,
+						signal: options.signal,
 					});
-				}
-
-				let payloadBuf: Buffer;
-				if (chunk.encoding === "zstd") {
-					try {
-						payloadBuf = (await zstdDecompressAsync(rawObj, {
-							maxOutputLength: chunk.rawBytes,
-						})) as Buffer;
-					} catch (error) {
+					if (!found) {
 						throw new SnapshotError({
 							code: "corrupt",
-							message: `Failed to decompress snapshot chunk "${chunk.dataKey}": ${error instanceof Error ? error.message : String(error)}`,
+							message: `Snapshot chunk "${chunk.dataKey}" (bucket ${chunk.bucket}) is missing from storage.`,
 							retryable: false,
-							cause: error,
 						});
 					}
-				} else {
-					payloadBuf = Buffer.from(rawObj.buffer, rawObj.byteOffset, rawObj.byteLength);
-				}
 
-				if (payloadBuf.byteLength !== chunk.rawBytes) {
-					throw new SnapshotError({
-						code: "corrupt",
-						message: `Decompressed chunk "${chunk.dataKey}" size mismatch (expected ${chunk.rawBytes}, got ${payloadBuf.byteLength}).`,
-						retryable: false,
-					});
-				}
-				const actualRawSha = sha256Bytes(payloadBuf);
-				if (actualRawSha !== chunk.rawSha256) {
-					throw new SnapshotError({
-						code: "corrupt",
-						message: `Decompressed chunk "${chunk.dataKey}" SHA-256 mismatch (expected ${chunk.rawSha256}, got ${actualRawSha}).`,
-						retryable: false,
-					});
-				}
+					let rawSourcePath: string;
+					if (chunk.encoding === "zstd") {
+						let decompressed: { readonly sha256: string; readonly size: number };
+						try {
+							decompressed = await decompressFileZstd(storedTmp, rawTmp, {
+								maxOutputBytes: chunk.rawBytes,
+								signal: options.signal,
+							});
+						} catch (error) {
+							throw new SnapshotError({
+								code: "corrupt",
+								message: `Failed to decompress snapshot chunk "${chunk.dataKey}": ${error instanceof Error ? error.message : String(error)}`,
+								retryable: false,
+								cause: error,
+							});
+						}
+						if (decompressed.size !== chunk.rawBytes) {
+							throw new SnapshotError({
+								code: "corrupt",
+								message: `Decompressed chunk "${chunk.dataKey}" size mismatch (expected ${chunk.rawBytes}, got ${decompressed.size}).`,
+								retryable: false,
+							});
+						}
+						if (decompressed.sha256 !== chunk.rawSha256) {
+							throw new SnapshotError({
+								code: "corrupt",
+								message: `Decompressed chunk "${chunk.dataKey}" SHA-256 mismatch (expected ${chunk.rawSha256}, got ${decompressed.sha256}).`,
+								retryable: false,
+							});
+						}
+						rawSourcePath = rawTmp;
+					} else {
+						if (chunk.dataSha256 !== chunk.rawSha256) {
+							throw new SnapshotError({
+								code: "corrupt",
+								message: `Uncompressed chunk "${chunk.dataKey}" SHA-256 mismatch (expected ${chunk.rawSha256}, got ${chunk.dataSha256}).`,
+								retryable: false,
+							});
+						}
+						rawSourcePath = storedTmp;
+					}
 
-				const baseOffset = paddedHeaderLen + chunkDestOffsets[idx]!;
-				let written = 0;
-				while (written < payloadBuf.byteLength) {
-					const res = await handle.write(
-						payloadBuf,
-						written,
-						payloadBuf.byteLength - written,
-						baseOffset + written,
-					);
-					written += res.bytesWritten;
+					const srcHandle = await open(rawSourcePath, "r");
+					try {
+						const srcStat = await srcHandle.stat();
+						if (srcStat.size !== chunk.rawBytes) {
+							throw new SnapshotError({
+								code: "corrupt",
+								message: `Chunk "${chunk.dataKey}" byte length mismatch (expected ${chunk.rawBytes}, got ${srcStat.size}).`,
+								retryable: false,
+							});
+						}
+						const copyBuf = Buffer.allocUnsafe(
+							Math.min(REASSEMBLE_STREAM_COPY_BYTES, Math.max(4096, chunk.rawBytes)),
+						);
+						const baseOffset = paddedHeaderLen + chunkDestOffsets[idx]!;
+						let copied = 0;
+						while (copied < chunk.rawBytes) {
+							const want = Math.min(copyBuf.length, chunk.rawBytes - copied);
+							const { bytesRead } = await srcHandle.read(copyBuf, 0, want, copied);
+							if (bytesRead === 0) break;
+							let written = 0;
+							while (written < bytesRead) {
+								const res = await handle.write(
+									copyBuf,
+									written,
+									bytesRead - written,
+									baseOffset + copied + written,
+								);
+								written += res.bytesWritten;
+							}
+							copied += bytesRead;
+						}
+						if (copied !== chunk.rawBytes) {
+							throw new SnapshotError({
+								code: "corrupt",
+								message: `Chunk "${chunk.dataKey}" truncated during reassembly (${copied} vs ${chunk.rawBytes}).`,
+								retryable: false,
+							});
+						}
+					} finally {
+						await srcHandle.close();
+					}
+					downloadedStoredBytes += chunk.dataBytes;
+					options.onChunkDone?.(chunk, downloadedStoredBytes, totalStoredBytes);
+				} finally {
+					await unlink(storedTmp).catch(() => {});
+					await unlink(rawTmp).catch(() => {});
 				}
-				downloadedStoredBytes += chunk.dataBytes;
-				options.onChunkDone?.(chunk, downloadedStoredBytes, totalStoredBytes);
 			},
 			options.signal,
 		);
