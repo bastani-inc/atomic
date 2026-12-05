@@ -1213,6 +1213,69 @@ test("codemode keeps a model call's credentials out of its error (#7065)", async
 	}
 });
 
+test("codemode keeps an image error's declared fields when a credential too short to mask appears in it (#7065)", async () => {
+	const harness = await createHarness({
+		extensionFactories: [createCodemodeExtension()],
+		initialActiveToolNames: ["codemode"],
+	});
+	try {
+		harness.session.modelRuntime.registerProvider("tiny", {
+			apiKey: "e",
+			models: [
+				{
+					type: "image",
+					id: "painter",
+					name: "Painter",
+					api: "tiny-images",
+					provider: "tiny",
+					baseUrl: "https://images.test/v1",
+					input: ["text"],
+					output: ["image"],
+					cost: ZERO_COST,
+				},
+			],
+			images: {
+				"tiny-images": {
+					generateImages: async (model) => ({
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						timestamp: 0,
+						output: [],
+						stopReason: "error",
+						errorMessage: "key e rejected",
+						error: {
+							name: "ImageGenerationApiError",
+							code: "authentication",
+							message: "key e rejected",
+							retryable: false,
+							fields: { status: 401 },
+						},
+					}),
+				},
+			},
+		});
+		const result = await runScript(
+			harness,
+			`
+				const painted = await models.generateImages({ provider: "tiny", id: "painter" }, { input: [{ type: "text", text: "a fox" }] });
+				return painted.error;
+			`,
+		);
+
+		const withheld = "error text not shown: the request's credential is too short to hide in it";
+		assert.deepEqual(JSON.parse(getMessageText(result).split("Output:\n")[1] ?? "{}"), {
+			name: withheld,
+			code: withheld,
+			message: withheld,
+			retryable: false,
+			fields: { status: 401 },
+		});
+	} finally {
+		await harness.cleanup();
+	}
+});
+
 test("codemode description points to the models reference only when models are enabled", () => {
 	const withModels = createCodemodeDescription([], { models: true });
 

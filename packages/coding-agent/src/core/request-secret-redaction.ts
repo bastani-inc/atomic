@@ -13,8 +13,13 @@ const MIN_LIKELY_SECRET_LENGTH = 8;
 const MIN_MASKABLE_SECRET_LENGTH = 4;
 /** What a request's error says instead of its text when a credential is too short to mask in it. */
 export const WITHHELD_ERROR_TEXT = "error text not shown: the request's credential is too short to hide in it";
-/** How many credentials of a session's earlier requests its errors are still checked for, beyond the latest request's. */
-const REMEMBERED_EARLIER_SECRETS = 16;
+/** How many credentials of a session's finished requests its errors are still checked for, beyond the running ones. */
+const REMEMBERED_FINISHED_SECRETS = 16;
+/**
+ * How many requests a session counts as running. A request whose setup failed is never reported finished; past this
+ * many, the oldest counts as finished. A session runs a few requests at once.
+ */
+const MAX_RUNNING_REQUESTS = 64;
 
 /** `value` and, for an auth scheme such as `Bearer <token>`, the credentials after the scheme, trimmed. */
 function valueAndCredentials(value: string): string[] {
@@ -62,20 +67,49 @@ export function redactRequestErrorText(text: string, secrets: readonly string[])
 	return redactOAuthErrorText(text, secrets);
 }
 
-/** Each session's credentials: all of its latest request's, then some of its earlier requests', most recent first. */
-const rememberedSecrets = new WeakMap<object, readonly string[]>();
+/** A session's credentials: those of each request still running, and some of its finished requests', newest first. */
+interface SessionSecrets {
+	readonly running: Set<readonly string[]>;
+	finished: readonly string[];
+}
 
-/** Remember the credentials a session's provider request is sent with, so the request's errors never show them. */
-export function rememberRequestSecrets(session: object, secrets: readonly string[]): void {
-	if (secrets.length === 0) return;
-	const earlier = (rememberedSecrets.get(session) ?? []).filter((secret) => !secrets.includes(secret));
-	rememberedSecrets.set(session, [...secrets, ...earlier.slice(0, REMEMBERED_EARLIER_SECRETS)]);
+const sessionSecrets = new WeakMap<object, SessionSecrets>();
+
+/**
+ * Remember the credentials a session's provider request is sent with, so the request's errors never show them.
+ * They stay remembered while the request runs; call the returned function when it has finished, after which they
+ * are kept among the last {@link REMEMBERED_FINISHED_SECRETS} finished requests' credentials.
+ */
+export function rememberRequestSecrets(session: object, secrets: readonly string[]): () => void {
+	let state = sessionSecrets.get(session);
+	if (state === undefined) {
+		state = { running: new Set(), finished: [] };
+		sessionSecrets.set(session, state);
+	}
+	const remembered = state;
+	const finish = (entry: readonly string[]) => {
+		if (!remembered.running.delete(entry)) return;
+		const older = remembered.finished.filter((secret) => !entry.includes(secret));
+		remembered.finished = [...entry, ...older].slice(0, REMEMBERED_FINISHED_SECRETS);
+	};
+	const entry = [...secrets];
+	remembered.running.add(entry);
+	for (const oldest of remembered.running) {
+		if (remembered.running.size <= MAX_RUNNING_REQUESTS) break;
+		finish(oldest);
+	}
+	return () => finish(entry);
 }
 
 /**
- * The error text of a session's failed request as its observers may see it: without the credentials the session's
- * recent requests used, in any of their common encodings, and without anything else that looks like a credential.
+ * The error text of a session's failed request as its observers may see it: without the credentials of the session's
+ * running and recent requests, in any of their common encodings, and without anything else that looks like a
+ * credential.
  */
 export function redactSessionErrorText(session: object, text: string): string {
-	return redactRequestErrorText(text, rememberedSecrets.get(session) ?? []);
+	const state = sessionSecrets.get(session);
+	if (state === undefined) return redactRequestErrorText(text, []);
+	const secrets = new Set(state.finished);
+	for (const entry of state.running) for (const secret of entry) secrets.add(secret);
+	return redactRequestErrorText(text, [...secrets]);
 }
