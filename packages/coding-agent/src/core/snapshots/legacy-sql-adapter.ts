@@ -41,7 +41,8 @@ const LEGACY_SWEEP_STATE_PREFIX = "atomic-legacy-sweep:";
 
 interface MemorySweepState {
 	cycle?: { startedAt: number; cursor: number };
-	skipped: number;
+	/** Undefined when the count of the walk in progress is not recorded: that walk is started over. */
+	skipped?: number;
 	clean?: { startedAt: number; completedAt: number };
 	/** Pages of this process run one after another, as the progress row's lock orders them across processes. */
 	queue?: Promise<unknown>;
@@ -58,7 +59,7 @@ function memoryStateOf(database: SqliteDatabase, prefix: string): MemorySweepSta
 	}
 	let state = byPrefix.get(prefix);
 	if (!state) {
-		state = { skipped: 0 };
+		state = {};
 		byPrefix.set(prefix, state);
 	}
 	return state;
@@ -419,10 +420,9 @@ export function createLegacySqlSweepAdapter(
 		const startedAt = cycle === undefined ? undefined : Number(cycle.watermark);
 		return {
 			...(cycle === undefined ? {} : { cycle: { startedAt: startedAt!, cursor: Number(cycle.backfilled_through) } }),
-			skipped:
-				skipped !== undefined && startedAt !== undefined && Number(skipped.watermark) === startedAt
-					? Number(skipped.backfilled_through)
-					: 0,
+			...(skipped !== undefined && startedAt !== undefined && Number(skipped.watermark) === startedAt
+				? { skipped: Number(skipped.backfilled_through) }
+				: {}),
 			...(clean === undefined
 				? {}
 				: { clean: { startedAt: Number(clean.watermark), completedAt: Number(clean.backfilled_through) } }),
@@ -466,12 +466,16 @@ export function createLegacySqlSweepAdapter(
 				state = await readPersistedState(tx);
 			} else {
 				state = {
-					cycle: memory.cycle ?? { startedAt: await dbNowSeconds(tx), cursor: 0 },
-					skipped: memory.skipped,
+					...(memory.cycle ? { cycle: memory.cycle } : {}),
+					...(memory.skipped === undefined ? {} : { skipped: memory.skipped }),
 					...(memory.clean ? { clean: memory.clean } : {}),
 				};
 			}
-			const cycle = state.cycle!;
+			// A walk whose count of entries left in place is not recorded starts over, so losing that count can never
+			// make a walk look as if it left none.
+			const restart = state.cycle === undefined || state.skipped === undefined;
+			const cycle = restart ? { startedAt: await dbNowSeconds(tx), cursor: 0 } : state.cycle!;
+			const skippedBefore = restart ? 0 : state.skipped!;
 
 			const window = await tx.all<SqliteRow & { ro: number | string }>(
 				`SELECT ${rowOrder} AS ro FROM ${tEntries} WHERE ${rowOrder} > ? ORDER BY ${rowOrder} ASC LIMIT ?`,
@@ -534,7 +538,7 @@ export function createLegacySqlSweepAdapter(
 				}
 			}
 
-			const skippedInCycle = state.skipped + skipped;
+			const skippedInCycle = skippedBefore + skipped;
 			const ended = scannedRows < pageSize;
 			let clean = false;
 			let next: MemorySweepState;
@@ -559,11 +563,7 @@ export function createLegacySqlSweepAdapter(
 			}
 			if (persisted) {
 				await upsertSource(tx, LEGACY_SWEEP_STATE_SOURCES.cycle, next.cycle!.startedAt, next.cycle!.cursor);
-				if (next.skipped > 0) {
-					await upsertSource(tx, LEGACY_SWEEP_STATE_SOURCES.skipped, next.cycle!.startedAt, next.skipped);
-				} else {
-					await tx.run(`DELETE FROM ${tSources} WHERE source = ?`, LEGACY_SWEEP_STATE_SOURCES.skipped);
-				}
+				await upsertSource(tx, LEGACY_SWEEP_STATE_SOURCES.skipped, next.cycle!.startedAt, next.skipped!);
 				if (clean) {
 					await upsertSource(tx, LEGACY_SWEEP_STATE_SOURCES.clean, next.clean!.startedAt, next.clean!.completedAt);
 				}
@@ -614,7 +614,7 @@ export function createLegacySqlSweepAdapter(
 				}
 				return {
 					persisted,
-					...(state.cycle ? { cycle: { ...state.cycle, skipped: state.skipped } } : {}),
+					...(state.cycle ? { cycle: { ...state.cycle, skipped: state.skipped ?? 0 } } : {}),
 					...(state.clean ? { clean: { ...state.clean } } : {}),
 					leftovers,
 				};
