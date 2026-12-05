@@ -16,6 +16,7 @@ import {
 	CachedSnapshotObjectStore,
 	EncryptedSnapshotObjectStore,
 	probeSnapshotStorage,
+	registerSnapshotObjectStoreProvider,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/local.js";
 import { sha256Bytes } from "../../packages/coding-agent/src/core/snapshot-storage/stream-utils.js";
@@ -193,6 +194,14 @@ async function initTestWorktree(root: string, storeRoot: string, chain: string) 
 	const saveOptions = { cwd: join(root, "mnt-a"), chain, snapshots, agentDir: join(root, "a-agent"), env: {} };
 	const init = await initSnapshotWorktree({ ...saveOptions, baseId: prepared.base.baseId });
 	return { prepared, init, saveOptions };
+}
+
+async function findFiles(dir: string, name: string): Promise<string[]> {
+	const found: string[] = [];
+	for (const entry of await readdir(dir, { withFileTypes: true, recursive: true })) {
+		if (entry.isFile() && entry.name === name) found.push(join(entry.parentPath, entry.name));
+	}
+	return found;
 }
 
 describe("Snapshot publication and mark-and-sweep GC", () => {
@@ -1631,6 +1640,51 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 	});
 
 	describe("saves", () => {
+		it("leaves no pending-save record after a save whose head swap the store refused", async () => {
+			const storeRoot = join(tempDir, "store");
+			const { init, saveOptions } = await initTestWorktree(tempDir, storeRoot, "chain-refused");
+			const imageHandle = await open(init.imagePath, "r+");
+			await imageHandle.write(Buffer.alloc(4096, 0xab), 0, 4096, 8192);
+			await imageHandle.close();
+			// The store refuses the head swap, as a store that denies this credential the chain head would.
+			const unregister = registerSnapshotObjectStoreProvider("file", () => {
+				const local = new LocalSnapshotObjectStore(storeRoot, saveOptions.snapshots.storage);
+				return {
+					storageType: local.storageType,
+					url: local.url,
+					putIfAbsent: (k, s, o) => local.putIfAbsent(k, s, o),
+					head: (k, o) => local.head(k, o),
+					get: (k, o) => local.get(k, o),
+					getToFile: (k, d, o) => local.getToFile(k, d, o),
+					listPage: (p, o) => local.listPage(p, o),
+					list: (p, o) => local.list(p, o),
+					deleteMany: (k, o) => local.deleteMany(k, o),
+					touch: (k, o) => local.touch(k, o),
+					getHead: (c, o) => local.getHead(c, o),
+					compareAndSwapHead: async () => {
+						throw new SnapshotStoreError({
+							code: "access-denied",
+							storageUrl: local.url,
+							operation: "compareAndSwapHead",
+							summary: "Writing the chain head was denied",
+							hint: "Grant write access to heads/.",
+							retryable: false,
+						});
+					},
+					writeProbe: (payload, signal) => local.writeProbe(payload, signal),
+					close: () => local.close(),
+				} satisfies SnapshotObjectStore;
+			});
+			try {
+				const saved = await saveSnapshot(saveOptions);
+				assert.equal(saved.saved, false);
+				if (!saved.saved) assert.equal(saved.error.code, "access-denied");
+			} finally {
+				unregister();
+			}
+			assert.deepEqual(await findFiles(join(tempDir, "a-images"), "pending-save.json"), []);
+		});
+
 		it("removes the temporary images and markers a killed save left beside the worktree image", async () => {
 			const storeRoot = join(tempDir, "store");
 			const { init, saveOptions } = await initTestWorktree(tempDir, storeRoot, "chain-sweep");

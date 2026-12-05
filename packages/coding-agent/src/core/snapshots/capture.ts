@@ -852,6 +852,14 @@ export async function listSnapshotGenerations(options: ListSnapshotGenerationsOp
 /**
  * Builds, uploads, and locally caches a prepared repository disk-image base (`atomic snapshots base create`).
  */
+/** Store errors that mean a request was refused, so it changed nothing. */
+const DEFINITE_REFUSAL_CODES: ReadonlySet<string> = new Set([
+	"access-denied",
+	"credentials-missing",
+	"credentials-invalid",
+	"credentials-expired",
+]);
+
 export async function prepareSnapshotBase(
 	options: PrepareSnapshotBaseOptions,
 ): Promise<{ readonly base: BlockdiffImageBaseRef; readonly localBasePath: string }> {
@@ -2011,6 +2019,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 
 		const halfGraceMs = Math.floor((DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) / 2);
 		let manifestStoreTimeMs: number | undefined;
+		let headSwapSent = false;
 		const guardedStore: SnapshotObjectStore = {
 			storageType: storeRef.storageType,
 			url: storeRef.url,
@@ -2076,6 +2085,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						options.signal,
 					);
 				}
+				headSwapSent = true;
 				return storeRef.compareAndSwapHead(chainId, headVal, opts);
 			},
 			close: () => storeRef.close(),
@@ -2100,8 +2110,20 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			});
 		} catch (publishErr) {
 			const mapped = toSnapshotError(publishErr);
+			const latest =
+				mapped.code === "chain-conflict"
+					? await storeRef.getHead(chain, { signal: options.signal }).catch(() => undefined)
+					: undefined;
+			// Keep pending-save.json only while the head may hold this save: the head swap was sent and its outcome is
+			// unknown, or the head now names this snapshot. A refused or never-sent swap left the head untouched.
+			const headUntouched =
+				!headSwapSent ||
+				(mapped.code === "chain-conflict" && latest !== undefined && latest.head.snapshotId !== snapshotId) ||
+				DEFINITE_REFUSAL_CODES.has(mapped.code);
+			if (headUntouched) {
+				await clearPendingSaveMarker(stateDir).catch(() => {});
+			}
 			if (mapped.code === "chain-conflict") {
-				const latest = await storeRef.getHead(chain, { signal: options.signal }).catch(() => undefined);
 				const latestGen = latest?.head.generation ?? expectedHeadGeneration + 1;
 				throw new SnapshotError({
 					code: "chain-conflict",
