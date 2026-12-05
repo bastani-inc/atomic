@@ -810,11 +810,30 @@ export function windowsCreateImageScript(imagePath: string, sizeBytes: number): 
 	].join("; ");
 }
 
+/**
+ * PowerShell that detaches a VHDX and removes its mount folder. An image that doesn't exist yet or isn't attached
+ * is already detached; a dismount that fails, or leaves the image attached, is an error.
+ */
+export function windowsUnmountImageScript(imagePath: string, mountPoint: string): string {
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		`$img = ${psEscapeSingle(imagePath)}`,
+		`$mp = ${psEscapeSingle(mountPoint.endsWith("\\") ? mountPoint : `${mountPoint}\\`)}`,
+		"if (-not (Test-Path -LiteralPath $img)) { exit 0 }",
+		"$di = Get-DiskImage -ImagePath $img",
+		"if (-not $di.Attached) { exit 0 }",
+		"$disk = $di | Get-Disk -ErrorAction SilentlyContinue",
+		"if ($disk) { foreach ($pt in @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue)) { if ($pt.AccessPaths -and ($pt.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') })) { Remove-PartitionAccessPath -InputObject $pt -AccessPath $mp -ErrorAction SilentlyContinue } } }",
+		"Dismount-DiskImage -ImagePath $img | Out-Null",
+		"if ((Get-DiskImage -ImagePath $img).Attached) { throw ('The image is still attached after Dismount-DiskImage: ' + $img) }",
+	].join("; ");
+}
+
 function createWindowsMountController(): SnapshotMountController {
 	const runPs = async (script: string, action: string, signal?: AbortSignal): Promise<CommandResult> => {
 		const res = await runCommandAsync(
 			"powershell.exe",
-			["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+			["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", `${script}; exit 0`],
 			{ signal },
 		);
 		if (res.exitCode !== 0) {
@@ -862,26 +881,7 @@ function createWindowsMountController(): SnapshotMountController {
 		},
 
 		async unmount({ imagePath, mountPoint, signal }) {
-			const p = psEscapeSingle(imagePath);
-			const mp = psEscapeSingle(mountPoint.endsWith("\\") ? mountPoint : `${mountPoint}\\`);
-			const script = [
-				"$ErrorActionPreference = 'Stop'",
-				`$img = ${p}`,
-				`$mp = ${mp}`,
-				`$di = Get-DiskImage -ImagePath $img -ErrorAction SilentlyContinue`,
-				`if ($di -and $di.Attached) {`,
-				`  $disk = $di | Get-Disk -ErrorAction SilentlyContinue`,
-				`  if ($disk) {`,
-				`    $parts = Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue`,
-				`    foreach ($pt in $parts) {`,
-				`      if ($pt.AccessPaths -and ($pt.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') })) {`,
-				`        Remove-PartitionAccessPath -InputObject $pt -AccessPath $mp -ErrorAction SilentlyContinue`,
-				`      }`,
-				`    }`,
-				`  }`,
-				`  Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null`,
-				`}`,
-			].join("; ");
+			const script = windowsUnmountImageScript(imagePath, mountPoint);
 			await runPs(script, `dismount VHDX "${imagePath}"`, signal);
 		},
 
