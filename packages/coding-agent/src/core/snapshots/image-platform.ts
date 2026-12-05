@@ -1482,6 +1482,25 @@ async function detachForDiff(
 }
 
 /**
+ * Whether nothing has reached the mounted worktree's image since `stamp` was recorded as clean, so a
+ * save can skip the pause, the diff and the upload. Only for the built-in Linux mount, where syncfs
+ * pushes every completed write in the worktree into the image file (changing its mtime) before the
+ * stamp is read. Writes still in flight when the check runs belong to the next save.
+ */
+export async function linuxImageUnchangedSince(
+	context: SnapshotCheckpointContext,
+	stamp: BackingFileStatStamp,
+): Promise<boolean> {
+	if (process.platform !== "linux" || !(await isLinuxMountPointMounted(context.mountPoint))) return false;
+	const flushed = await runCommandAsync("sync", ["-f", context.mountPoint], { signal: context.signal }).catch(
+		() => undefined,
+	);
+	if (flushed?.exitCode !== 0) return false;
+	await fdatasyncFile(context.imagePath);
+	return sameBackingFileStamp(await readBackingFileStamp(context.imagePath), stamp);
+}
+
+/**
  * Mounts the worktree image again after a release save detached it and then failed, so the
  * worktree is left as it was. Ignores the caller's abort signal. If mounting fails the returned
  * error says so in addition to the save's own error.

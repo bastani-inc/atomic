@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
 	closeSync,
 	copyFileSync,
@@ -483,5 +484,75 @@ describe("a write made while a save uploads stays unsaved", () => {
 		);
 		assert.equal(byteAt(imagePath, 65536), 0xbb);
 		assert.ok(lstatSync(imagePath).isFile());
+	});
+});
+
+const xfsRoot = process.env.ATOMIC_BLOCKDIFF_XFS_DIR;
+const canMountXfs =
+	process.platform === "linux" &&
+	xfsRoot !== undefined &&
+	((typeof process.getuid === "function" && process.getuid() === 0) ||
+		spawnSync("sudo", ["-n", "true"], { stdio: "ignore" }).status === 0) &&
+	spawnSync("which", ["mkfs.xfs"], { stdio: "ignore" }).status === 0 &&
+	spawnSync("which", ["fsfreeze"], { stdio: "ignore" }).status === 0;
+
+describe("an idle worktree on a real XFS mount", () => {
+	test.skipIf(!canMountXfs)("saves as unchanged without a new generation until something is written", async () => {
+		const root = makeTempDir("atomic-idle-xfs-", xfsRoot);
+		const agentDir = join(root, "agent");
+		mkdirSync(agentDir, { recursive: true });
+		const mountA = join(root, "mnt-a");
+		const snapshots = {
+			enabled: true,
+			storage: pathToFileURL(join(root, "store")).toString(),
+			baseCacheDir: join(root, "bases"),
+			imageDir: join(root, "images"),
+			imageSizeBytes: 512 * 1024 * 1024,
+		};
+		const unmount = (): void => {
+			spawnSync("sudo", ["-n", "umount", mountA], { stdio: "ignore" });
+		};
+		try {
+			const prepared = await prepareSnapshotBase({
+				imageSizeBytes: snapshots.imageSizeBytes,
+				setup: (mp) => writeFileSync(join(mp, "README.md"), "base\n"),
+				snapshots,
+				agentDir,
+				env: {},
+			});
+			await initSnapshotWorktree({
+				cwd: mountA,
+				baseId: prepared.base.baseId,
+				chain: "idle",
+				snapshots,
+				agentDir,
+				env: {},
+			});
+			writeFileSync(join(mountA, "work.txt"), "first\n");
+
+			const save = () =>
+				saveSnapshot({ cwd: mountA, chain: "idle", reason: "turn-end", snapshots, agentDir, env: {} });
+			const first = await save();
+			assert.equal(first.saved, true, first.saved ? "" : first.error.message);
+			if (!first.saved) throw new Error("unreachable");
+
+			for (let i = 0; i < 3; i += 1) {
+				const idle = await save();
+				assert.equal(idle.saved, true, idle.saved ? "" : idle.error.message);
+				if (!idle.saved) throw new Error("unreachable");
+				assert.equal(idle.unchanged, true, `idle save ${i + 1} must be unchanged`);
+				assert.equal(idle.generation, first.generation);
+				assert.equal(idle.uploadedBytes, 0);
+			}
+
+			writeFileSync(join(mountA, "work.txt"), "second\n");
+			const changed = await save();
+			assert.equal(changed.saved, true, changed.saved ? "" : changed.error.message);
+			if (!changed.saved) throw new Error("unreachable");
+			assert.equal(changed.unchanged, false);
+			assert.equal(changed.generation, first.generation + 1);
+		} finally {
+			unmount();
+		}
 	});
 });
