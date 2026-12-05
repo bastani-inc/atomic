@@ -589,7 +589,7 @@ The following table maps common runtime errors to their cause and fix:
 
 | Error or symptom | Cause | How to fix |
 | --- | --- | --- |
-| `Agent is already processing a prompt...` | You called `prompt()`, `continue()`, `promptQueuedMessages()`, or `reset()` while a run was active. | Queue input with `steer()` or `followUp()`, or `await agent.waitForIdle()` first. |
+| `Agent is already processing` (`prompt()` throws `...a prompt. Use steer() or followUp()...`; `continue()` and `promptQueuedMessages()` throw `...Wait for completion before continuing.`; `reset()` throws `...Wait for completion before resetting.`) | You called `prompt()`, `continue()`, `promptQueuedMessages()`, or `reset()` while a run was active. | Queue input with `steer()` or `followUp()`, or `await agent.waitForIdle()` first. |
 | `No messages to continue from` | You called `continue()` on an empty or system-only transcript. | Start the conversation with `agent.prompt(...)` instead. |
 | `Cannot continue from message role: assistant` | You called `continue()` when the last message was an assistant reply and both queues were empty. | Send a new prompt with `prompt()`, or queue a message with `steer()` or `followUp()` before calling `continue()`. |
 | Loop never ends when using `finishTurn` | Your `finishTurn` callback returned `{ action: "continue" }` unconditionally. | Return `{ action: "continue" }` only while your stop condition isn't met, and return `undefined` (or `{ action: "end" }`) to stop. |

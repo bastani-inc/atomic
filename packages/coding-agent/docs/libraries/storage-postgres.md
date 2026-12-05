@@ -1,10 +1,10 @@
 ---
 title: "@bastani/atomic-storage-postgres"
 sidebarTitle: "@bastani/atomic-storage-postgres"
-description: "Connect Atomic CLI or TypeScript SDK apps to PostgreSQL 16+ session storage with pooling, cloud IAM auth, HTTP proxies, and pooler auto-detection."
+description: "Connect Atomic CLI or TypeScript SDK apps to PostgreSQL 16+ for shared sessions, worktree snapshots, and Intercom routing with pooling, cloud IAM auth, HTTP proxies, and pooler auto-detection."
 ---
 
-Use `@bastani/atomic-storage-postgres` to store Atomic sessions and Intercom multi-node routing in one shared [PostgreSQL](https://www.postgresql.org) database across multiple machines or SDK hosts. Unlike the six core libraries in [Standalone libraries](/libraries), Atomic doesn't bundle this session storage adapter into `@bastani/atomic`; install it only when you use PostgreSQL session storage.
+Use `@bastani/atomic-storage-postgres`—Atomic's optional PostgreSQL storage adapter—to store sessions, worktree snapshots, and Intercom multi-node routing in one shared [PostgreSQL](https://www.postgresql.org) database across multiple machines or SDK hosts. Unlike the six core libraries in [Standalone libraries](/libraries), Atomic doesn't bundle this storage adapter into `@bastani/atomic`; install it only when you use PostgreSQL.
 
 This page covers installing the package, connecting from the TypeScript SDK, configuring `PostgresDatabaseOptions`, cloud IAM auth, TLS, proxies, and CLI setup. For database role creation SQL, migrations, and server administration, see [PostgreSQL setup](/storage/postgres). For all four SDK session stores and `createAgentSessionRuntime()`, see [Configure session storage](/sdk/storage). For repository snapshots, see [Worktree snapshots](/worktree-snapshots).
 
@@ -175,7 +175,8 @@ The following table maps common errors to their cause and fix:
 | `StorageConfigError` (`credential-in-url`) | Your `url` embeds a password or includes a `password=` query parameter. | Remove the password from `url` and pass it through `options.password` or `--password-file`. |
 | `StorageConfigError` (`conflicting-token`) | You passed both `password` and a cloud `auth` mode. | Omit `password` when using `azure-entra`, `aws-iam`, or `gcp-iam`. |
 | `StorageConfigError` (`conflicting-transport`) | You passed both `proxy` and `socket`. | Choose either `proxy` or a custom `socket` factory, not both. |
-| `StorageConfigError` (`unsupported-sslmode`) | Your `url` specifies an unrecognized `sslmode` or uppercase TLS parameter name. | Use lowercase `sslmode` with one of `disable`, `allow`, `prefer`, `require`, `verify-ca`, or `verify-full`. |
+| `StorageConfigError` (`tls-parameter-case`) | Your `url` writes a TLS query parameter (such as `sslmode` or `sslrootcert`) with uppercase letters. | Write `sslmode`, `sslrootcert`, and other TLS parameter names in lowercase. |
+| `StorageConfigError` (`unsupported-sslmode`) | Your `url` sets `sslmode` to an unrecognized value. | Use one of the six supported modes: `disable`, `allow`, `prefer`, `require`, `verify-ca`, or `verify-full`. |
 | `StorageConfigError` (`auth-unavailable`) | The cloud IAM peer SDK isn't installed or returned no credentials within 8 seconds. | Install the matching peer SDK (`@azure/identity`, `@aws-sdk/rds-signer`, or `google-auth-library`) and verify your cloud identity environment. |
 | `StorageConfigError` (`missing-privilege`, SQLSTATE `42501`) | Your PostgreSQL role lacks a required table, schema, or extension privilege. | Run the exact `GRANT` or `atomic storage migrate` command shown in the error message. |
 | `StorageTransientError` (`40001`, `40P01`, `55P03`, `57014`, or dropped connection) | A lock conflict, statement timeout, or transient network disconnect occurred. | Read-only and unwritten calls retry automatically; handle `StorageTransientError` for idempotent retries or raise `statementTimeoutMs`. |

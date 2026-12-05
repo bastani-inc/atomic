@@ -925,7 +925,7 @@ The following table lists every OpenAI Images option:
 | `outputCompression` | `output_compression` | Integer `0`–`100`, for `jpeg` and `webp` output only. |
 | `frameCount` | `frame_count` | GIF frame count, integer `2`–`16` (`OPENAI_IMAGES_LIMITS.gifFrameCount`; API defaults to `9`). Requires `outputFormat: "gif"`. |
 | `frameDurationMs` | `frame_duration_ms` | Milliseconds per GIF frame, integer `20`–`2000` (API rounds to 10 ms and defaults to `200`). Requires `outputFormat: "gif"`. |
-| `svg` | `svg` | `{ model, reasoning?: { effort } }` for `outputFormat: "svg"`. When `svg` is omitted and the API replies that `svg.model` is required for your account, `@bastani/atomic-ai` retries once with `DEFAULT_SVG_AUTHOR_MODEL` (`"gpt-6.1-sol"`). An explicit `svg` is always sent as given. |
+| `svg` | `svg` | `{ model, reasoning?: { effort } }` for `outputFormat: "svg"`. When `svg` is omitted and the API replies that `svg.model` is required, `@bastani/atomic-ai` retries once with `DEFAULT_SVG_AUTHOR_MODEL` (`"gpt-6.1-sol"`); if the API then rejects `svg` as unsupported, it retries once more without `svg` (at most 3 requests total). An explicit `svg` (from the caller or an `onPayload` hook) is never replaced or dropped. |
 | `complexity` | `complexity` | `low`, `medium`, or `high`: planning depth before rendering. GPT Image 2.6 only (API defaults to `high`). |
 | `moderation` | `moderation` | `auto` or `low`. |
 | `safetyIdentifier` | `safety_identifier` | Stable, hashed end-user identifier of at most 128 characters. |

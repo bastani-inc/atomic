@@ -342,7 +342,7 @@ const sandbox = new CodemodeSandbox({
 
 Replace `QUICKJS_WASM_PATH` with the filesystem path to `quickjs.wasm`. For Bun compiled executables, add the worker file as an extra build entry point and pass its relative source path as a string (such as `"./src/codemode-worker.ts"`).
 
-## Deploy on Cloudflare Workers
+## Deploy on Cloudflare Workers {#usage-on-cloudflare-workers}
 
 Cloudflare Workers can't spawn Node.js worker threads or compile WebAssembly at runtime. Pair `RemoteCodemodeSandbox` (from `@bastani/atomic-codemode/portable`, which has zero Node.js imports) with `CodemodeSandboxDurableObject` (from `@bastani/atomic-codemode/cloudflare`) in a **separate** Worker so synchronous QuickJS compute bursts never block your agent session's Durable Object.
 
