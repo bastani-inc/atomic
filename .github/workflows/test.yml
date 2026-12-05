@@ -1167,11 +1167,12 @@ jobs:
 
   blockdiff-xfs:
     name: blockdiff-xfs (linux-x64)
+    needs: model-data
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1226,13 +1227,27 @@ jobs:
           cargo test --locked -p atomic-natives --lib blockdiff -- --nocapture
       - name: Install dependencies
         run: npm ci --ignore-scripts
-      - name: Build native bindings and CLI test prerequisites
+      # The disk-image snapshot suite imports @bastani/atomic, so this job builds what the unit-tests job builds before
+      # it: the workspace packages @bastani/atomic depends on, the native bindings, and @bastani/atomic itself.
+      - name: Build @bastani/atomic-schema and @bastani/atomic-telemetry
+        run: npm --workspace=@bastani/atomic-schema --workspace=@bastani/atomic-telemetry run build && npm --workspace=@bastani/atomic-schema --workspace=@bastani/atomic-telemetry run build:bundle
+      - name: Download this run's model data
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: model-data
+          path: packages/ai/src/providers/data
+      - name: Build @bastani/atomic-ai
+        run: npm run build:offline --workspace=@bastani/atomic-ai && npm run build:bundle --workspace=@bastani/atomic-ai
+      - name: Build @bastani/atomic-tui, @bastani/atomic-agent-core and @bastani/atomic-codemode
+        run: npm --workspace=@bastani/atomic-tui --workspace=@bastani/atomic-agent-core --workspace=@bastani/atomic-codemode run build && npm --workspace=@bastani/atomic-tui --workspace=@bastani/atomic-agent-core run build:bundle
+      - name: Build native bindings
+        run: npm --workspace=@bastani/atomic-natives run build
+      - name: Build @bastani/atomic package
+        working-directory: packages/coding-agent
+        run: npm run build
+      - name: Node, CLI and disk-image snapshot tests on loopback XFS
         run: |
-          npm --workspace=@bastani/atomic-natives run build
-          npm --workspace=@bastani/atomic-schema --workspace=@bastani/atomic-telemetry --workspace=@bastani/atomic-tui run build
-      - name: Node and CLI blockdiff tests on loopback XFS
-        run: |
-          npm run test:unit -- test/unit/blockdiff-native.test.ts
+          npm run test:unit -- test/unit/blockdiff-native.test.ts test/unit/worktree-snapshots-blockdiff.test.ts
           npx --workspace=@bastani/atomic vitest --run test/blockdiff-command.test.ts
       - name: Unmount loopback XFS
         if: always()
