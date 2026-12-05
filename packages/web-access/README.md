@@ -12,13 +12,19 @@ Atomic bundles `@bastani/web-access` with `@bastani/atomic`, so no separate inst
 
 ```json
 {
-  "exaApiKey": "YOUR_EXA_KEY",
-  "perplexityApiKey": "YOUR_PERPLEXITY_KEY",
-  "geminiApiKey": "YOUR_GEMINI_KEY"
+  "exaApiKey": "EXA_KEY",
+  "perplexityApiKey": "PERPLEXITY_KEY",
+  "geminiApiKey": "GEMINI_KEY"
 }
 ```
 
-Paste your actual provider keys in place of `YOUR_EXA_KEY`, `YOUR_PERPLEXITY_KEY`, and `YOUR_GEMINI_KEY` (include only the providers you use). When `~/.atomic/web-search.json` is absent, Atomic checks legacy `~/.pi/web-search.json` without merging the two files.
+Replace the following (include only the providers you use):
+
+- `EXA_KEY`: your Exa API key.
+- `PERPLEXITY_KEY`: your Perplexity AI API key.
+- `GEMINI_KEY`: your Google Gemini API key.
+
+When `~/.atomic/web-search.json` is absent, Atomic checks legacy `~/.pi/web-search.json` without merging the two files.
 
 In `auto` mode (the default), `web_search` tries Exa first (direct API if keyed, keyless MCP if not), then Perplexity, then Gemini API, and then Gemini Web when browser cookie access is enabled.
 
@@ -281,9 +287,9 @@ Store settings in `~/.atomic/web-search.json`. Every field is optional, and envi
 
 ```json
 {
-  "exaApiKey": "YOUR_EXA_KEY",
-  "perplexityApiKey": "YOUR_PERPLEXITY_KEY",
-  "geminiApiKey": "YOUR_GEMINI_KEY",
+  "exaApiKey": "EXA_KEY",
+  "perplexityApiKey": "PERPLEXITY_KEY",
+  "geminiApiKey": "GEMINI_KEY",
   "provider": "auto",
   "chromeProfile": "Profile 2",
   "allowBrowserCookies": false,
@@ -295,7 +301,7 @@ Store settings in `~/.atomic/web-search.json`. Every field is optional, and envi
     "enabled": true,
     "maxRepoSizeMB": 350,
     "cloneTimeoutSeconds": 30,
-    "clonePath": "/path/to/github-repos"
+    "clonePath": "CLONE_DIR"
   },
   "youtube": {
     "enabled": true,
@@ -312,6 +318,13 @@ Store settings in `~/.atomic/web-search.json`. Every field is optional, and envi
   }
 }
 ```
+
+Replace the following:
+
+- `EXA_KEY`: your Exa API key.
+- `PERPLEXITY_KEY`: your Perplexity AI API key.
+- `GEMINI_KEY`: your Google Gemini API key.
+- `CLONE_DIR`: the directory for cloned repositories (optional; omit it to use the default owner-only clone cache directory).
 
 The following table describes every configuration setting:
 
