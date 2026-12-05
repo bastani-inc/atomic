@@ -826,8 +826,8 @@ export async function collectSnapshotStoreGarbage(
 		}
 
 		// Step 1b: Check that conditional deletes see a re-stamp before marking or deleting anything (skipped in dry-run).
-		// The verdict gates data deletes and manifest prunes alike.
-		let deleteFenceEnforced = true;
+		// The verdict gates data deletes and manifest prunes alike; only a probe that ran can turn the fenced shape on.
+		let deleteFenceEnforced = false;
 		if (!dryRun && gcId !== undefined) {
 			let verdict = await probeDeleteFence(store, gcId, 1, lockDeadlineMs, options.signal);
 			if (verdict.outcome === "interrupted") {
