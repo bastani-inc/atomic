@@ -15,7 +15,7 @@ import {
 	writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	initSnapshotWorktree,
@@ -381,6 +381,25 @@ describe("a release save detaches the worktree only once the snapshot is stored"
 		});
 		assert.equal(retried.saved, true, retried.saved ? "" : retried.error.message);
 		assert.equal(mock.mounted.has(mountA), false, "a successful release save leaves the worktree detached");
+	});
+
+	test("a save removes image copies left in the image folder by a save that crashed", async () => {
+		const mock = fileBackedController({});
+		const { agentDir, snapshots, mountA, imagePath } = await preparedWorktree(mock.controller);
+		const deadPid = 4194399;
+		const leftovers = [`.atomic-checkpoint-${deadPid}-a.img`, `.atomic-copy-probe-${deadPid}-b`].map((name) =>
+			join(dirname(imagePath), name),
+		);
+		const ownCopy = join(dirname(imagePath), `.atomic-checkpoint-${process.pid}-in-use.img`);
+		for (const path of [...leftovers, ownCopy]) writeFileSync(path, "x");
+
+		const saved = await saveSnapshot({ cwd: mountA, chain: "doc", reason: "release", snapshots, agentDir, env: {} });
+		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+		assert.deepEqual(
+			leftovers.filter((path) => existsSync(path)),
+			[],
+		);
+		assert.ok(existsSync(ownCopy), "a copy that belongs to a running process is kept");
 	});
 
 	test("a host with its own checkpoint keeps the worktree mounted on a failed save and detaches only after the new head is stored", async () => {
