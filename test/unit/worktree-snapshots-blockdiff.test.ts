@@ -1493,7 +1493,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		assert.equal(savedJson.chain, "isolated-chain");
 		assert.equal(savedJson.generation, 1);
 
-		// 3. `atomic blockdiff create --json` on unreflinked copies reports non-empty `engineReason` when falling back to `content`.
+		// 3. `atomic blockdiff create --json` on unreflinked copies reports a non-empty `fallbackReason` when falling back to `content`.
 		const baseFile = join(root, "b.bin");
 		const targetFile = join(root, "t.bin");
 		const diffOut = join(root, "out.bdiff");
@@ -1506,11 +1506,11 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 			stderr: () => {},
 		});
 		assert.equal(bdCode, 0);
-		const bdJson = JSON.parse(bdOut.join("")) as { engine: string; engineReason?: string; fallbackReason?: string };
+		const bdJson = JSON.parse(bdOut.join("")) as { engine: string; fallbackReason?: string };
 		if (process.platform === "linux") {
 			assert.equal(bdJson.engine, "content");
-			assert.ok(bdJson.engineReason && bdJson.engineReason.length > 0, "fallback must report engineReason");
-			assert.equal(bdJson.engineReason, bdJson.fallbackReason);
+			assert.ok(bdJson.fallbackReason && bdJson.fallbackReason.length > 0, "fallback must report fallbackReason");
+			assert.equal(Object.hasOwn(bdJson, "engineReason"), false);
 		}
 	});
 

@@ -629,7 +629,10 @@ describe("snapshot storage URL canonical form and error text", () => {
 		assert.equal(spaced.prefix, "p ");
 		for (const inside of ["s3://bucket-1/p\tq", "s3://bucket-1/p\nq"]) {
 			assertRefused(inside);
-			assert.throws(() => resolveSnapshotStorageConfig({ env: { ATOMIC_SNAPSHOTS_STORAGE: inside } }));
+			const config = resolveSnapshotStorageConfig({ env: { ATOMIC_SNAPSHOTS_STORAGE: inside } });
+			assert.equal(config.storage, undefined);
+			assert.equal(config.storageError?.code, "bad-storage-url");
+			assert.equal(config.storageError?.source, "env");
 		}
 	});
 
