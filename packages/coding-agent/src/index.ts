@@ -1126,6 +1126,7 @@ export {
 	createPowerShellToolDefinition,
 	createReadToolDefinition,
 	createSearchToolDefinition,
+	createTodoToolDefinition,
 	createWriteToolDefinition,
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,

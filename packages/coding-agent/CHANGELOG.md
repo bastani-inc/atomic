@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Exported `isSearchToolResult` and `createTodoToolDefinition` from `@bastani/atomic` alongside the other built-in tool result guards and tool definition factories
+
 ## [0.10.31] - 2026-12-05
 
 Atomic keeps Intercom responsive when brokers share PostgreSQL.

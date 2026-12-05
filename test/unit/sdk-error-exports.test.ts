@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import {
 	attachSessionClaim,
 	claimSession,
+	createTodoToolDefinition,
+	isSearchToolResult,
 	JsonlStoragePoisonedError,
 	MemorySessionStore,
 	OAuthLoginTransactionError,
@@ -25,6 +27,7 @@ import {
 	SqlSessionStore,
 	StorageImportIncompleteError,
 	StorageTransferError,
+	type ToolResultEvent,
 } from "@bastani/atomic";
 import { describe, test } from "vitest";
 
@@ -102,5 +105,35 @@ describe("SDK error and model-scope exports", () => {
 		const result = resolveModelScopeFromModels([], []);
 		assert.deepEqual(result.scopedModels, []);
 		assert.deepEqual(result.diagnostics, []);
+	});
+
+	test("exports isSearchToolResult guard and createTodoToolDefinition factory", () => {
+		assert.equal(typeof isSearchToolResult, "function");
+		const searchEvent: ToolResultEvent = {
+			type: "tool_result",
+			toolCallId: "call-1",
+			toolName: "search",
+			input: { pattern: "needle" },
+			content: [{ type: "text", text: "match" }],
+			details: undefined,
+			isError: false,
+		};
+		const readEvent: ToolResultEvent = {
+			type: "tool_result",
+			toolCallId: "call-2",
+			toolName: "read",
+			input: { path: "README.md" },
+			content: [{ type: "text", text: "body" }],
+			details: undefined,
+			isError: false,
+		};
+		assert.equal(isSearchToolResult(searchEvent), true);
+		assert.equal(isSearchToolResult(readEvent), false);
+
+		assert.equal(typeof createTodoToolDefinition, "function");
+		const todoTool = createTodoToolDefinition("/workspace");
+		assert.equal(todoTool.name, "todo");
+		assert.equal(typeof todoTool.execute, "function");
+		assert.ok(todoTool.parameters);
 	});
 });
