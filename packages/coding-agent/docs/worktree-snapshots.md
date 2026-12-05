@@ -22,7 +22,7 @@ This page covers how to use worktree snapshots without needing to know how Atomi
 
 ## What a worktree snapshot is
 
-A worktree snapshot saves the state of your workspace's disk image at a quiet point so Atomic can recreate that exact disk image later on the same machine or on a fresh machine running the same operating system.
+A worktree snapshot saves the state of a workspace's disk image at a quiet point so Atomic can recreate that exact disk image later on the same machine or on a fresh machine running the same operating system. Snapshots save a worktree that `atomic snapshots init` created inside a disk image; they don't save an ordinary `git clone` checkout. To move work in progress into a snapshot-backed worktree, commit and push it first, then create the prepared base from that branch (`--ref BRANCH`).
 
 Worktree snapshots separate your environment into three layers:
 
@@ -75,8 +75,8 @@ In the following copy-paste examples, replace `ACCOUNT_NAME` with your Azure sto
     Turn snapshots on in global settings (add `--project` to save in `.atomic/settings.json`), then verify connectivity:
 
     ```bash
-    # Local directory on one machine:
-    atomic snapshots on --storage file:///var/lib/atomic/snapshots
+    # Local directory on one machine (Linux/macOS; on Windows use file:///C:/Users/USERNAME/atomic-snapshots):
+    atomic snapshots on --storage "file://$HOME/atomic-snapshots"
 
     # Or cloud object storage (Azure Blob, Amazon S3, or Google Cloud Storage):
     atomic snapshots on --storage az://ACCOUNT_NAME/atomic-snapshots/team-a
@@ -152,17 +152,17 @@ Follow these workflows for prepared bases, daily snapshots, rollbacks, forks, an
 
 ### Prepare a base and initialize a worktree
 
-A plain Git checkout directory isn't inside a disk image yet. If snapshots are on in an uninitialized checkout, saves report `not-mounted` until you prepare a base and initialize the worktree into an image.
+Snapshots save a worktree that `atomic snapshots init` created inside a disk image—they don't save an existing `git clone` checkout. To move uncommitted work in progress, commit and push it first, then pass `--ref BRANCH` when creating the base.
 
 1. Build and upload a prepared repository base image once for your repository and operating system (repeating on identical image bytes reuses the existing base record):
 
    ```bash
    atomic snapshots base create \
      --repo https://github.com/ORG_NAME/REPO_NAME.git \
-     --ref main
+     --ref BRANCH
    ```
 
-   Replace `ORG_NAME` and `REPO_NAME` with your repository owner and name. The command prints a `BASE_ID` (for example, `base-9f2a...`).
+   Replace `ORG_NAME` and `REPO_NAME` with your repository owner and name, and `BRANCH` with a branch, tag, or commit SHA (such as `main`). The command prints a `BASE_ID` (for example, `base-9f2a...`).
 
 2. Optional: Pre-warm the local base cache on another machine before opening a session, or verify cached bases on disk:
 
@@ -171,13 +171,15 @@ A plain Git checkout directory isn't inside a disk image yet. If snapshots are o
    atomic snapshots base verify
    ```
 
-3. Clone and mount the prepared base into your worktree directory:
+3. Create an empty directory for the worktree and initialize it from the prepared base (`atomic snapshots init` mounts into the current directory, which must be empty, or pass `--worktree WORKTREE_DIR`):
 
    ```bash
+   mkdir -p WORKTREE_DIR
+   cd WORKTREE_DIR
    atomic snapshots init --base BASE_ID
    ```
 
-   Confirm that `atomic snapshots init` prints `initialized worktree on chain ...` and `atomic snapshots status` reports the active chain and image format.
+   Replace `WORKTREE_DIR` with the path to a new empty folder (for example, `$HOME/work/my-repo`). Confirm that `atomic snapshots init` prints `initialized worktree on chain ...` and `atomic snapshots status` reports the active chain and image format.
 
 ### Save and inspect snapshots {#inspecting-snapshots}
 
@@ -266,7 +268,7 @@ The following table summarizes how worktree snapshots run on each operating syst
 | **Linux, image folder supports reflink** (XFS `reflink=1`, btrfs, or overlayfs backed by XFS `reflink=1`) | `xfs-raw` (`.img`) | `metadata-only` (probe-verified) | Root (`sudo -n`) or `snapshots.mountHelper` | **On** (flush pending writes, brief freeze and reflink copy, immediate thaw) | Recommended for Linux hosts and workstations. Atomic probes `snapshots.imageDir` with a test reflink copy rather than guessing by filesystem name, so writes pause only for the flush and clone, never for diff or upload. Works on Ubuntu 22.04 (`xfsprogs 5.13`) and newer. |
 | **Linux, image folder can't reflink** (ext4, XFS `reflink=0`, tmpfs, NFS, SMB) | `xfs-raw` (`.img`) | `content` | Root (`sudo -n`) or `snapshots.mountHelper` | **Off** (saves when the session sleeps or closes with `release` or `keepMounted: false`) | Automatic turn-end saves stay off and live-mounted `atomic snapshots save` refuses with `no-quick-copy` so a save never freezes the worktree across a full content diff (`atomic snapshots status` notes this and recommends moving `snapshots.imageDir` to XFS `reflink=1` or btrfs). Release saves detach the image before diffing and remount it with your edits if diff, size check, upload, or head update fails. Sparse copies preserve holes so host disk usage stays proportional to written data. NFSv4.2 works correctly, though operations take minutes over network storage. |
 | **Windows (NTFS, ReFS, Dev Drive)** | `vhdx-ntfs` (`.vhdx`) | `content` | Administrator shell or `snapshots.mountHelper` | **Off** (saves on release, close, or manual `save`) | Uses built-in `diskpart` and Storage module `Mount-DiskImage` / `Dismount-DiskImage` (no Hyper-V PowerShell module required). Quiescing requires dismounting the VHDX. Because NTFS is case-insensitive, `base create --repo` refuses repositories with case-colliding paths (`path-collision`) naming each colliding group. `System Volume Information` and `$RECYCLE.BIN` are ignored by Git automatically. |
-| **macOS (APFS, HFS+)** | `apfs-sparseimage` (`.sparseimage`) | `content` | Unprivileged (`hdiutil`) | **Off** (saves on release, close, or manual `save`) | `hdiutil` detaches the sparse image to quiesce; if an editor, shell, or dev server still holds the worktree open, `save` fails with `busy` naming those processes so you can close or leave the folder and retry. Images are formatted as **Case-sensitive APFS** (matching Linux and Git; note that the worktree is case-sensitive even when your startup disk isn't, so imports relying on case-insensitivity behave as on Linux CI), and only Unicode-normalization collisions are refused (`path-collision`). Place the worktree, `snapshots.imageDir`, and `snapshots.baseCacheDir` on the macOS startup disk (macOS refuses to mount disk images on some volumes such as exFAT or case-sensitive APFS volumes, and Atomic prints this requirement plainly). `.fseventsd`, `.Spotlight-V100`, `.Trashes`, and `.TemporaryItems` are ignored by Git automatically. |
+| **macOS (APFS, HFS+)** | `apfs-sparseimage` (`.sparseimage`) | `content` | Unprivileged (`hdiutil`) | **Off** (saves on release, close, or manual `save`) | `hdiutil` detaches the sparse image to quiesce; if an editor, shell, or dev server still holds the worktree open, `save` fails with `busy` naming those processes—run `atomic snapshots save --worktree WORKTREE_DIR` from outside the folder after closing them. Images are formatted as **Case-sensitive APFS** (matching Linux and Git; note that the worktree is case-sensitive even when your startup disk isn't, so imports relying on case-insensitivity behave as on Linux CI), and only Unicode-normalization collisions are refused (`path-collision`). Place the worktree, `snapshots.imageDir`, and `snapshots.baseCacheDir` on the macOS startup disk (macOS refuses to mount disk images on some volumes such as exFAT or case-sensitive APFS volumes, and Atomic prints this requirement plainly). `.fseventsd`, `.Spotlight-V100`, `.Trashes`, and `.TemporaryItems` are ignored by Git automatically. |
 
 Check which engine, image format, and turn-end mode Atomic selects for your directory with:
 

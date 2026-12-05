@@ -48,9 +48,15 @@ Pick your provider, grant the least-privilege role or policy, sign in with your 
 
 Atomic works with flat-namespace Azure Blob accounts and ADLS Gen2 accounts, including accounts with shared-key access disabled (`--allow-shared-key-access false`).
 
-1. Create a storage account and container through Azure Resource Manager (`container-rm` requires no data-plane roles beforehand), then grant your user or managed identity **Storage Blob Data Contributor** scoped to that container:
+1. Look up your subscription ID and the Microsoft Entra object ID for your user or VM managed identity, create a storage account and container through Azure Resource Manager (`container-rm` requires no data-plane roles beforehand), and grant **Storage Blob Data Contributor** scoped to that container:
 
    ```bash
+   SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+   # For your signed-in user:
+   ASSIGNEE_OBJECT_ID="$(az ad signed-in-user show --query id -o tsv)"
+   # Or, for a VM's system-assigned managed identity:
+   # ASSIGNEE_OBJECT_ID="$(az vm show -g RESOURCE_GROUP -n VM_NAME --query identity.principalId -o tsv)"
+
    az storage account create \
      --name ACCOUNT_NAME \
      --resource-group RESOURCE_GROUP \
@@ -63,10 +69,10 @@ Atomic works with flat-namespace Azure Blob accounts and ADLS Gen2 accounts, inc
      --resource-group RESOURCE_GROUP \
      --name atomic-snapshots
 
-   CONTAINER_SCOPE="/subscriptions/SUBSCRIPTION_ID/resourceGroups/RESOURCE_GROUP/providers/Microsoft.Storage/storageAccounts/ACCOUNT_NAME/blobServices/default/containers/atomic-snapshots"
+   CONTAINER_SCOPE="/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/RESOURCE_GROUP/providers/Microsoft.Storage/storageAccounts/ACCOUNT_NAME/blobServices/default/containers/atomic-snapshots"
 
    az role assignment create \
-     --assignee ASSIGNEE_OBJECT_ID \
+     --assignee "$ASSIGNEE_OBJECT_ID" \
      --role "Storage Blob Data Contributor" \
      --scope "$CONTAINER_SCOPE"
    ```
@@ -76,8 +82,9 @@ Atomic works with flat-namespace Azure Blob accounts and ADLS Gen2 accounts, inc
    - `ACCOUNT_NAME`: globally unique Azure storage account name (3–24 lowercase letters and digits).
    - `RESOURCE_GROUP`: Azure resource group name.
    - `REGION`: Azure region close to your machines, such as `eastus2`.
-   - `SUBSCRIPTION_ID`: Azure subscription ID.
-   - `ASSIGNEE_OBJECT_ID`: Microsoft Entra object ID of the user or managed identity.
+   - `VM_NAME`: Azure VM name (only if assigning a VM's managed identity).
+
+   If your organization's policy requires a storage firewall, add `--default-action Deny` to `az storage account create`, then allow your machine's IP address with `az storage account network-rule add --account-name ACCOUNT_NAME --resource-group RESOURCE_GROUP --ip-address CLIENT_IP` (replacing `CLIENT_IP` with your outbound IP address).
 
 2. Install the optional Azure identity package (required for `az login`, Managed Identity, Workload Identity, and `AZURE_CLIENT_ID` / `AZURE_CLIENT_SECRET`; skip this step if you use a host-rotated SAS credential file) and sign in:
 
@@ -298,14 +305,14 @@ Google Cloud Storage turns on Google-managed AES-256 server-side encryption on e
 
 ### Configure a local directory (`file://`)
 
-If you work on one machine and want snapshots stored locally without a cloud account, configure an explicit absolute directory path:
+If you work on one machine and want snapshots stored locally without a cloud account, configure an explicit absolute directory path writable by your user:
 
 ```bash
-atomic snapshots on --storage file:///var/lib/atomic/snapshots
+atomic snapshots on --storage "file://$HOME/atomic-snapshots"
 atomic snapshots status --check
 ```
 
-On Windows, use `file:///C:/atomic/snapshots`. Avoid placing a local snapshot directory inside a cloud-synced folder or on a slow network share when an object store is available.
+On Windows, use `file:///C:/Users/USERNAME/atomic-snapshots` (replace `USERNAME` with your Windows user name). Avoid placing a local snapshot directory inside a cloud-synced folder or on a slow network share when an object store is available.
 
 ## Configure snapshot storage across every surface
 
@@ -313,7 +320,7 @@ Every surface reads the same settings using one precedence order (highest first)
 
 1. **RPC** (`set_snapshots`)
 2. **SDK** (`createAgentSession({ snapshots })`)
-3. **CLI flag** (`--snapshots` or `--no-snapshots`, `--snapshots-storage URL`, `--snapshots-base-storage URL`, `--snapshots-credential-file PATH`, `--snapshots-base-credential-file PATH`, `--snapshots-chain ID`, `--snapshots-engine MODE`)
+3. **CLI flag** (`--snapshots` or `--no-snapshots`, `--snapshots-storage URL`, `--snapshots-base-storage URL`, `--snapshots-credential-file PATH`, `--snapshots-base-credential-file PATH`, `--snapshots-chain CHAIN_ID`, `--snapshots-engine MODE`)
 4. **Environment variable** (`ATOMIC_SNAPSHOTS`, `ATOMIC_SNAPSHOTS_STORAGE`, `ATOMIC_SNAPSHOTS_BASE_STORAGE`, `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE`, `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE`, `ATOMIC_SNAPSHOTS_CHAIN`, `ATOMIC_SNAPSHOTS_ENGINE`)
 5. **Project settings** (`.atomic/settings.json`, only in a trusted project)
 6. **Global settings** (`~/.atomic/agent/settings.json`)
