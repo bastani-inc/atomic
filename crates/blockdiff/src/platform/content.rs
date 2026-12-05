@@ -112,21 +112,54 @@ pub fn sha256_file(path: &Path) -> Result<String, BlockdiffError> {
 	sha256_open_file(&mut file, path)
 }
 
+static ZERO_HASH_BUF: [u8; 65_536] = [0u8; 65_536];
+
 /// Computes the lowercase hex SHA-256 digest of an already-open file from offset 0 to EOF.
+///
+/// Uses `SparseRunCursor` when supported by the host filesystem so large sparse images hash
+/// unallocated zero holes directly from an L1-hot static zero buffer without kernel `read()`
+/// copies or page faults, producing a byte-identical digest to a sequential scan.
 pub fn sha256_open_file(file: &mut File, path: &Path) -> Result<String, BlockdiffError> {
-	file
-		.seek(SeekFrom::Start(0))
-		.map_err(|err| BlockdiffError::io(format!("Failed to seek '{}'", path.display()), err))?;
+	let file_size = file
+		.metadata()
+		.map_err(|err| {
+			BlockdiffError::io(format!("Failed to stat '{}' for checksum", path.display()), err)
+		})?
+		.len();
+	let mut cursor = SparseRunCursor::new(file, file_size);
 	let mut hasher = Sha256::new();
 	let mut buf = vec![0u8; COPY_BUF_LEN];
-	loop {
-		let n = file.read(&mut buf).map_err(|err| {
-			BlockdiffError::io(format!("Failed to read '{}' for checksum", path.display()), err)
-		})?;
-		if n == 0 {
-			break;
+	let mut pos: u64 = 0;
+	while pos < file_size {
+		let (is_hole, seg_end) = cursor.classify(file, pos);
+		let mut rem = seg_end - pos;
+		if is_hole {
+			while rem > 0 {
+				let take = rem.min(ZERO_HASH_BUF.len() as u64) as usize;
+				hasher.update(&ZERO_HASH_BUF[..take]);
+				rem -= take as u64;
+			}
+			pos = seg_end;
+		} else {
+			file.seek(SeekFrom::Start(pos)).map_err(|err| {
+				BlockdiffError::io(format!("Failed to seek '{}'", path.display()), err)
+			})?;
+			while rem > 0 {
+				let want = rem.min(buf.len() as u64) as usize;
+				let n = file.read(&mut buf[..want]).map_err(|err| {
+					BlockdiffError::io(format!("Failed to read '{}' for checksum", path.display()), err)
+				})?;
+				if n == 0 {
+					return Err(BlockdiffError::io(
+						format!("Unexpected EOF while checksumming '{}'", path.display()),
+						io::Error::new(io::ErrorKind::UnexpectedEof, "truncated file"),
+					));
+				}
+				hasher.update(&buf[..n]);
+				rem -= n as u64;
+				pos += n as u64;
+			}
 		}
-		hasher.update(&buf[..n]);
 	}
 	Ok(hex_lower(&hasher.finalize()))
 }
@@ -1414,5 +1447,43 @@ mod seek_probe_tests {
 				.starts_with(&format!(".blockdiff-seek-probe-{}-", std::process::id()))),
 			"the probe leaves no file behind"
 		);
+	}
+
+	#[test]
+	fn sparse_sha256_matches_sequential_scan_across_leading_middle_and_trailing_holes() {
+		use super::{Sha256, hex_lower, sha256_file};
+		use sha2::Digest;
+		use std::io::{Seek, SeekFrom, Write};
+		let dir = std::env::temp_dir().join(format!("blockdiff-sparse-sha-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("sparse.img");
+		let mut f = std::fs::OpenOptions::new()
+			.create(true)
+			.truncate(true)
+			.read(true)
+			.write(true)
+			.open(&path)
+			.unwrap();
+		let total_len: u64 = 4 * 1024 * 1024 + 123;
+		f.set_len(total_len).unwrap();
+		// Leading hole [0, 512 KiB), data at 512 KiB, interior hole, data at 2 MiB + 7, trailing hole to unaligned EOF.
+		f.seek(SeekFrom::Start(512 * 1024)).unwrap();
+		f.write_all(&vec![0xABu8; 8192]).unwrap();
+		f.seek(SeekFrom::Start(2 * 1024 * 1024 + 7)).unwrap();
+		f.write_all(&vec![0xCDu8; 5000]).unwrap();
+		f.sync_all().unwrap();
+		drop(f);
+
+		let actual = sha256_file(&path).unwrap();
+
+		let mut expected_bytes = vec![0u8; total_len as usize];
+		expected_bytes[512 * 1024..512 * 1024 + 8192].fill(0xAB);
+		expected_bytes[2 * 1024 * 1024 + 7..2 * 1024 * 1024 + 7 + 5000].fill(0xCD);
+		let mut expected_hasher = Sha256::new();
+		expected_hasher.update(&expected_bytes);
+		let expected = hex_lower(&expected_hasher.finalize());
+
+		std::fs::remove_dir_all(&dir).ok();
+		assert_eq!(actual, expected);
 	}
 }
