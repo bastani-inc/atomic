@@ -171,13 +171,16 @@ describe("mounting over an existing directory", () => {
 			assertMountPointEmptyBeforeFreshMount(dir),
 			(error) =>
 				isSnapshotError(error) &&
-				error.code === "chain-conflict" &&
+				error.code === "target-not-empty" &&
 				error.message ===
-					`Target directory "${dir}" is not empty (a.txt, b.txt, c.txt); mounting a worktree image over it would hide those files. Choose an empty directory, move existing files aside, or pass --force (force: true).`,
+					`The folder "${dir}" is not empty (a.txt, b.txt, c.txt), and a worktree image mounted there would hide those files. Empty the folder or choose another one (an SDK host can pass force: true to mount over it anyway).`,
 		);
 		writeFileSync(join(dir, "d.txt"), "x");
 		writeFileSync(join(dir, "e.txt"), "x");
-		await assert.rejects(assertMountPointEmptyBeforeFreshMount(dir), /\(a\.txt, b\.txt, c\.txt \(\+2 more\)\);/u);
+		await assert.rejects(
+			assertMountPointEmptyBeforeFreshMount(dir),
+			/\(a\.txt, b\.txt, c\.txt \(\+2 more\)\), and /u,
+		);
 	});
 });
 

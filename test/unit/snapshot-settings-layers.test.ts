@@ -24,7 +24,7 @@ describe("snapshot settings passed by the SDK, the command line and RPC", () => 
 		const config = await resolveEffectiveSnapshotConfig({
 			...base,
 			sdk: {
-				enabled: true,
+				on: true,
 				storage: sandbox.storeUrl,
 				baseStorage,
 				engine: "content",
@@ -45,8 +45,8 @@ describe("snapshot settings passed by the SDK, the command line and RPC", () => 
 				baseCredential,
 			},
 		});
-		assert.equal(config.enabled, true);
-		assert.equal(config.enabledSource, "sdk");
+		assert.equal(config.on, true);
+		assert.equal(config.onSource, "sdk");
 		assert.equal(config.storageSource, "sdk");
 		assert.ok(config.baseStorage);
 		assert.equal(config.baseStorageSource, "sdk");
@@ -85,7 +85,7 @@ describe("snapshot settings passed by the SDK, the command line and RPC", () => 
 		const { sandbox, base } = setup();
 		const config = await resolveEffectiveSnapshotConfig({
 			...base,
-			cli: { enabled: true, storage: sandbox.storeUrl, chain: "chain-cli", compression: "none", engine: "content" },
+			cli: { on: true, storage: sandbox.storeUrl, chain: "chain-cli", compression: "none", engine: "content" },
 			sdk: { chain: "chain-sdk", engine: "auto" },
 			rpc: { chain: "chain-rpc" },
 		});
@@ -96,20 +96,20 @@ describe("snapshot settings passed by the SDK, the command line and RPC", () => 
 		assert.equal(config.compression, "none");
 		assert.equal(config.compressionSource, "cli");
 		assert.equal(config.storageSource, "cli");
-		assert.equal(config.enabledSource, "cli");
+		assert.equal(config.onSource, "cli");
 	});
 
 	test("an explicit chain argument overrides the SDK chain and works without other SDK settings", async () => {
 		const { sandbox, base } = setup();
 		const overridden = await resolveEffectiveSnapshotConfig({
 			...base,
-			sdk: { enabled: true, storage: sandbox.storeUrl, chain: "chain-sdk" },
+			sdk: { on: true, storage: sandbox.storeUrl, chain: "chain-sdk" },
 			chainOverride: "chain-arg",
 		});
 		assert.equal(overridden.chain, "chain-arg");
 		const alone = await resolveEffectiveSnapshotConfig({
 			...base,
-			cli: { enabled: true, storage: sandbox.storeUrl },
+			cli: { on: true, storage: sandbox.storeUrl },
 			chainOverride: "chain-arg",
 		});
 		assert.equal(alone.chain, "chain-arg");
@@ -120,7 +120,7 @@ describe("snapshot settings passed by the SDK, the command line and RPC", () => 
 		const { sandbox, base } = setup();
 		const config = await resolveEffectiveSnapshotConfig({
 			...base,
-			sdk: { enabled: true, storage: sandbox.storeUrl },
+			sdk: { on: true, storage: sandbox.storeUrl },
 			rpc: { credential: { type: "azure-sas", sas: "sv=1&sig=x" } },
 		});
 		assert.deepEqual(config.credentialSummary, { type: "azure-sas", source: "rpc" });
@@ -131,7 +131,7 @@ describe("snapshot settings passed by the SDK, the command line and RPC", () => 
 		await assert.rejects(
 			resolveEffectiveSnapshotConfig({
 				...base,
-				sdk: { enabled: true, storage: sandbox.storeUrl, chunkSizeBytes: 1000 },
+				sdk: { on: true, storage: sandbox.storeUrl, chunkSizeBytes: 1000 },
 			}),
 			(error: { code?: string; name?: string }) =>
 				error.name === "SnapshotError" && error.code === "invalid-setting",

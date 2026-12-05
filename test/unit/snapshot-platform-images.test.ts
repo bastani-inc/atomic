@@ -79,7 +79,7 @@ function snapshotSettings(root: string, mountController?: SnapshotMountControlle
 	const storeDir = join(root, "store");
 	mkdirSync(storeDir, { recursive: true });
 	return {
-		enabled: true,
+		on: true,
 		storage: pathToFileURL(storeDir).href,
 		baseCacheDir: join(root, "bases"),
 		imageDir: join(root, "images"),

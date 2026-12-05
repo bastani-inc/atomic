@@ -671,7 +671,7 @@ interface ChainFixture {
 		readonly agentDir: string;
 		readonly env: NodeJS.ProcessEnv;
 		readonly snapshots: {
-			readonly enabled: true;
+			readonly on: true;
 			readonly storage: string;
 			readonly imageDir: string;
 			readonly baseCacheDir: string;
@@ -694,7 +694,7 @@ function chainFixture(): ChainFixture {
 			agentDir: join(root, "agent"),
 			env: {},
 			snapshots: {
-				enabled: true,
+				on: true,
 				storage: pathToFileURL(storeRoot).toString(),
 				imageDir: join(root, "images"),
 				baseCacheDir: join(root, "bases"),

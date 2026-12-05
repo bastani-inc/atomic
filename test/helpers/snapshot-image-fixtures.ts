@@ -140,7 +140,7 @@ export function readImageSlice(imagePath: string, offset: number, length = BLOCK
 
 export function snapshotSettings(sandbox: SnapshotSandbox, controller: SnapshotMountController, extra: object = {}) {
 	return {
-		enabled: true,
+		on: true,
 		storage: sandbox.storeUrl,
 		baseCacheDir: sandbox.baseCacheDir,
 		imageDir: sandbox.imageDir,

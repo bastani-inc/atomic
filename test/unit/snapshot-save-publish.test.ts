@@ -339,7 +339,7 @@ describe("saving without the pieces a snapshot needs", () => {
 		const mock = createMockMount();
 		const res = await saveSnapshot({
 			cwd: sandbox.mount("x"),
-			snapshots: { ...snapshotSettings(sandbox, mock.controller), enabled: false },
+			snapshots: { ...snapshotSettings(sandbox, mock.controller), on: false },
 			agentDir: sandbox.agentDir,
 			env: {},
 		});
@@ -439,7 +439,7 @@ describe("snapshot state of a worktree", () => {
 		const off = await snapshotHead({
 			cwd: env.mountA,
 			chain: "named",
-			snapshots: { ...env.snapshots, enabled: false },
+			snapshots: { ...env.snapshots, on: false },
 			agentDir: env.sandbox.agentDir,
 			env: {},
 		});

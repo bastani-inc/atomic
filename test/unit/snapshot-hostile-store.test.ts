@@ -102,7 +102,7 @@ function writeBlock(path: string, offset: number, byte: number, length = BLOCK):
 
 function machineOptions(dir: string, storeDir: string, overrides: Record<string, unknown> = {}) {
 	return {
-		enabled: true,
+		on: true,
 		storage: pathToFileURL(storeDir).toString(),
 		imageSizeBytes: IMAGE,
 		compression: "zstd" as const,
