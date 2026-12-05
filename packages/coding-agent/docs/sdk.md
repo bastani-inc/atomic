@@ -349,25 +349,37 @@ Implement `HostInput` according to these contracts:
 
 Read `session.sessionSummary` (`summary` and `summarizedThroughId`) or inspect `SessionManager.list()` and `SessionManager.listAll()`. Stored summaries stay readable when `sessionSummary.enabled` is `false`. `SessionManager.inMemory()` never generates summaries.
 
-### Restore checkouts with worktree snapshots {#worktree-snapshots}
+### Save and restore worktree snapshots {#worktree-snapshots}
 
-SQLite and adapter-backed sessions capture checkout state automatically; JSONL and in-memory sessions don't capture snapshots. Passing a reopened `sessionManager` to `createAgentSession({ sessionManager })` or `runtime.rehydrate()` restores missing or drifted checkouts into fresh worktrees while leaving matching local checkouts untouched. If a checkout can't be rebuilt or Git isn't available, resume continues with a warning notice instead of failing fast.
+Worktree snapshots are opt-in and off by default on fresh installs and after upgrading from 0.10.x. When requested on with a valid `snapshots.storage` URL, passing `snapshots` to `createAgentSession({ sessionManager, snapshots })` restores the session's disk-image snapshot on the same OS and returns `snapshotRestore` alongside `session`. If snapshots are off, storage isn't configured or is unreachable, or the snapshot came from another OS, `createAgentSession()` still opens the session conversation-only with a plain notice and writes no snapshot data anywhere.
 
-The following example reopens a saved session so Atomic restores its recorded checkout state:
+The following example reopens a saved session with disk-image snapshots enabled and saves a final release snapshot on close:
 
 ```typescript
 import { createAgentSession, SessionManager } from "@bastani/atomic";
 
 const sessionManager = await SessionManager.open(store, savedSessionId);
-const { session } = await createAgentSession({ sessionManager });
+const { session, snapshotRestore } = await createAgentSession({
+  sessionManager,
+  snapshots: {
+    enabled: true,
+    storage: "az://ACCOUNT_NAME/atomic-snapshots/team-a",
+  },
+});
+
+// Inspect status or save explicitly when idle:
+const status = await session.snapshots.status();
+await session.close({ snapshots: "save" });
 ```
+
+Replace `ACCOUNT_NAME` with your Azure storage account name.
 
 Configure snapshot and blueprint behavior with these options:
 
 - **Background blueprint builds:** By default in the SDK (`resume.waitForBlueprint: "tools"`), `createAgentSession()` returns immediately while blueprint setup runs in the background and gates tool calls. Call `await blueprintBuildSettled(sessionId)` to wait explicitly, register `onBlueprintBuildFinished(listener)` for warnings, or set `resume.waitForBlueprint: "prompt"` to block startup (see [Start the first turn while the build runs](/guides/resume-on-any-machine#start-the-first-turn-while-the-build-runs)).
-- **Per-session overrides and helpers:** Override snapshot settings for one session with `createAgentSession({ snapshots: { enabled: false } })`. Exported helpers include `captureWorktreeSnapshot()`, `restoreWorktreeSnapshot()`, `verifyWorktree()`, `session.sessionManager.getWorktreeRootMappings()`, `latestResumeTimings()`, `formatResumeTimings()`, and `session.exportToJsonl()`.
+- **Standalone and session helpers:** Use `prepareSnapshotBase()`, `ensureSnapshotBase()`, `initSnapshotWorktree()`, `saveSnapshot()`, `restoreSnapshot()`, `rollbackSnapshot()`, `forkSnapshot()`, `listSnapshotGenerations()`, `snapshotHead()`, `snapshotStatus()`, `session.snapshots`, `openSnapshotObjectStore()`, `collectSnapshotStoreGarbage()`, `latestResumeTimings()`, `formatResumeTimings()`, and `session.exportToJsonl()`.
 
-For snapshot settings, retention, and recovery details, see [Worktree snapshots](/worktree-snapshots), [Worktree snapshots reference](/worktree-snapshots/reference), and [Resume on any machine](/guides/resume-on-any-machine).
+For snapshot setup, mount helpers, error codes, and retention details, see [Save and restore worktree snapshots](/worktree-snapshots), [Store snapshots in the cloud](/worktree-snapshots/cloud-storage), [Worktree snapshots reference](/worktree-snapshots/reference), and [Resume sessions on any machine](/guides/resume-on-any-machine).
 
 ### Isolate Intercom groups and reach {#intercom-group-and-reach}
 
