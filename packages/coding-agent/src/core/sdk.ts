@@ -1,6 +1,12 @@
 import { join, relative, sep } from "node:path";
 import { isProxy } from "node:util/types";
-import { Agent, type AgentMessage, setDefaultStreamFn, type ThinkingLevel } from "@bastani/atomic-agent-core";
+import {
+	Agent,
+	type AgentMessage,
+	redactReplyErrorText,
+	setDefaultStreamFn,
+	type ThinkingLevel,
+} from "@bastani/atomic-agent-core";
 import { getOpenCodeSessionHeaders, normalizeProviderId } from "@bastani/atomic-ai";
 import { stageAnthropicSerializedBody } from "@bastani/atomic-ai/api/anthropic-serialized-body";
 import {
@@ -824,15 +830,19 @@ async function constructAgentSession(
 		},
 		convertToLlm: convertToLlmWithBlockImages,
 		streamFn: async (model, context, streamOptions) => {
-			// The credentials of each request this call prepares stay remembered until its stream ends.
+			// The credentials of each request this call prepares stay remembered until the stream's final reply is
+			// redacted with all of them, as it settles and before any caller reads it.
 			const finishRequests: Array<() => void> = [];
 			let streamEnded = false;
 			const endRequests = () => {
 				streamEnded = true;
 				for (const finish of finishRequests.splice(0)) finish();
 			};
-			const tracked = <T extends { result(): Promise<unknown> }>(stream: T): T => {
-				void stream.result().then(endRequests, endRequests);
+			const tracked = <T extends { result(): Promise<AgentMessage> }>(stream: T): T => {
+				void stream.result().then((reply) => {
+					if (agent.redactErrorText) redactReplyErrorText(reply, agent.redactErrorText);
+					endRequests();
+				}, endRequests);
 				return stream;
 			};
 			let first: OpeningRequest | undefined;
@@ -964,7 +974,11 @@ async function constructAgentSession(
 					"Provider request setup",
 				);
 			const { authResult, requestModel, fastRouteStreamOptions, requestOptions, usesExtensionStream } =
-				await prepare();
+				await prepare().catch((error: unknown) => {
+					// The first setup failed, so this call has no stream to end its requests.
+					endRequests();
+					throw error;
+				});
 			if (streamOptions?.sessionId === requestSessionId()) {
 				// The conversation's first request after a resume that sends the session's prompt as it is now is on its
 				// way: a later run is no longer the first. A summary request (it has its own session id), a provider setup

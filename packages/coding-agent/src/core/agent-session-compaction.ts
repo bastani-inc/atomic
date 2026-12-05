@@ -39,10 +39,10 @@ import type {
 } from "./extensions/index.js";
 import { isVerbatimCompactionMessage } from "./messages.ts";
 import {
+	hasUnmaskableSecret,
 	redactRequestErrorText,
 	redactSessionErrorText,
 	requestSecrets,
-	showsUnmaskableSecret,
 	WITHHELD_ERROR_TEXT,
 } from "./request-secret-redaction.ts";
 import { assertSessionOpen as assertCompactionOpen, trackSessionWork } from "./session-lifecycle-work.ts";
@@ -172,7 +172,7 @@ export function buildPlannedBoundary(
 function fallbackReasonText(error: Error | string, apiKey: string | undefined): string {
 	const message = typeof error === "string" ? error : error.message || error.name;
 	const secrets = requestSecrets(apiKey);
-	return showsUnmaskableSecret(message, secrets) ? WITHHELD_ERROR_TEXT : redactRequestErrorText(message, secrets);
+	return hasUnmaskableSecret(secrets) ? WITHHELD_ERROR_TEXT : redactRequestErrorText(message, secrets);
 }
 
 /**

@@ -11,15 +11,10 @@ const SENSITIVE_NAME = /auth|key|token|secret|password|passwd|cookie|credential|
 const MIN_LIKELY_SECRET_LENGTH = 8;
 /** Shorter credentials are never masked by value: masking them would also hide status codes and parts of words. */
 const MIN_MASKABLE_SECRET_LENGTH = 4;
-/** What a request's error says instead of its text when a credential is too short to mask in it. */
+/** What a request's error says instead of its text when one of its credentials is too short to mask. */
 export const WITHHELD_ERROR_TEXT = "error text not shown: the request's credential is too short to hide in it";
-/** How many credentials of a session's finished requests its errors are still checked for, beyond the running ones. */
-const REMEMBERED_FINISHED_SECRETS = 16;
-/**
- * How many requests a session counts as running. A request whose setup failed is never reported finished; past this
- * many, the oldest counts as finished. A session runs a few requests at once.
- */
-const MAX_RUNNING_REQUESTS = 64;
+/** How many finished requests' credentials a session's errors are still checked for, beyond the running ones'. */
+const REMEMBERED_FINISHED_REQUESTS = 16;
 
 /** `value` and, for an auth scheme such as `Bearer <token>`, the credentials after the scheme, trimmed. */
 function valueAndCredentials(value: string): string[] {
@@ -32,7 +27,7 @@ function valueAndCredentials(value: string): string[] {
  * The credentials one provider request is sent with, trimmed as the request sends them: its API key and the value
  * of each credential header such as `Authorization` (with the credentials after its scheme), whatever their length,
  * and the values of 8 characters or more of other headers and environment variables whose name looks like a
- * credential's. Values shorter than 4 characters are never masked by value (see {@link showsUnmaskableSecret}).
+ * credential's. Values shorter than 4 characters are never masked by value (see {@link hasUnmaskableSecret}).
  */
 export function requestSecrets(
 	apiKey: string | undefined,
@@ -54,51 +49,91 @@ export function requestSecrets(
 	return [...new Set(secrets)];
 }
 
-/** Whether `text` holds one of `secrets` that is too short to mask by value, so `text` cannot be shown. */
-export function showsUnmaskableSecret(text: string, secrets: readonly string[]): boolean {
-	return secrets.some((secret) => secret.length < MIN_MASKABLE_SECRET_LENGTH && text.includes(secret));
+/** A credential shorter than this is never masked by value: masking it would also hide status codes and words. */
+const MIN_MASKED_SECRET_LENGTH = 4;
+/** A credential shorter than this is masked only where it stands alone, so a key such as `test` keeps `claude-latest`. */
+const MIN_ANYWHERE_SECRET_LENGTH = 8;
+/** Characters that join a short credential to the text around it: letters, digits, `_` and `-`. */
+const JOINING = "A-Za-z0-9_-";
+
+/** `secret` and its JSON-escaped and URL-encoded forms. */
+function secretForms(secret: string): string[] {
+	return [
+		...new Set([
+			secret,
+			JSON.stringify(secret).slice(1, -1),
+			secret.replaceAll("/", "\\/"),
+			encodeURIComponent(secret),
+		]),
+	];
+}
+
+/**
+ * `text` with each of `secrets` replaced by `[redacted]` where it stands alone: not joined to a letter, digit, `_`
+ * or `-` on either side, nor to a `.` that continues a word.
+ */
+function maskStandalone(text: string, secrets: readonly string[]): string {
+	let masked = text;
+	for (const secret of secrets) {
+		for (const form of secretForms(secret)) {
+			const literal = form.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+			const pattern = new RegExp(`(?<![.${JOINING}])${literal}(?![${JOINING}]|\\.[${JOINING}])`, "gu");
+			masked = masked.replace(pattern, "[redacted]");
+		}
+	}
+	return masked;
+}
+
+/**
+ * Whether `secrets` holds a credential too short to mask by value. Such a credential could appear in an error in any
+ * encoding, so the error's text cannot be shown at all.
+ */
+export function hasUnmaskableSecret(secrets: readonly string[]): boolean {
+	return secrets.some((secret) => secret.length < MIN_MASKABLE_SECRET_LENGTH);
 }
 
 /**
  * A failed request's error text as its observers may see it: without `secrets`, in any of their common encodings,
- * and without anything else that looks like a credential.
+ * and without anything else that looks like a credential. A credential of 8 characters or more is masked anywhere;
+ * a shorter one only where it stands alone, so it does not cut words such as `claude-latest` apart.
  */
 export function redactRequestErrorText(text: string, secrets: readonly string[]): string {
-	return redactOAuthErrorText(text, secrets);
+	const short = secrets.filter(
+		(secret) => secret.length >= MIN_MASKED_SECRET_LENGTH && secret.length < MIN_ANYWHERE_SECRET_LENGTH,
+	);
+	const long = secrets.filter((secret) => secret.length >= MIN_ANYWHERE_SECRET_LENGTH);
+	return redactOAuthErrorText(maskStandalone(text, short), long);
 }
 
-/** A session's credentials: those of each request still running, and some of its finished requests', newest first. */
+/** A session's credentials: those of each request still running, and those of its last finished requests. */
 interface SessionSecrets {
 	readonly running: Set<readonly string[]>;
-	finished: readonly string[];
+	/** Each finished request's credentials, all of them, newest request first. */
+	finished: ReadonlyArray<readonly string[]>;
 }
 
 const sessionSecrets = new WeakMap<object, SessionSecrets>();
 
 /**
  * Remember the credentials a session's provider request is sent with, so the request's errors never show them.
- * They stay remembered while the request runs; call the returned function when it has finished, after which they
- * are kept among the last {@link REMEMBERED_FINISHED_SECRETS} finished requests' credentials.
+ * They stay remembered while the request runs; call the returned function once its stream's final reply has been
+ * redacted, after which they are kept as long as the request is among the session's last
+ * {@link REMEMBERED_FINISHED_REQUESTS} finished requests.
  */
 export function rememberRequestSecrets(session: object, secrets: readonly string[]): () => void {
+	if (secrets.length === 0) return () => {};
 	let state = sessionSecrets.get(session);
 	if (state === undefined) {
 		state = { running: new Set(), finished: [] };
 		sessionSecrets.set(session, state);
 	}
 	const remembered = state;
-	const finish = (entry: readonly string[]) => {
-		if (!remembered.running.delete(entry)) return;
-		const older = remembered.finished.filter((secret) => !entry.includes(secret));
-		remembered.finished = [...entry, ...older].slice(0, REMEMBERED_FINISHED_SECRETS);
-	};
 	const entry = [...secrets];
 	remembered.running.add(entry);
-	for (const oldest of remembered.running) {
-		if (remembered.running.size <= MAX_RUNNING_REQUESTS) break;
-		finish(oldest);
-	}
-	return () => finish(entry);
+	return () => {
+		if (!remembered.running.delete(entry)) return;
+		remembered.finished = [entry, ...remembered.finished].slice(0, REMEMBERED_FINISHED_REQUESTS);
+	};
 }
 
 /**
@@ -109,7 +144,7 @@ export function rememberRequestSecrets(session: object, secrets: readonly string
 export function redactSessionErrorText(session: object, text: string): string {
 	const state = sessionSecrets.get(session);
 	if (state === undefined) return redactRequestErrorText(text, []);
-	const secrets = new Set(state.finished);
-	for (const entry of state.running) for (const secret of entry) secrets.add(secret);
+	const secrets = new Set<string>();
+	for (const entry of [...state.running, ...state.finished]) for (const secret of entry) secrets.add(secret);
 	return redactRequestErrorText(text, [...secrets]);
 }
