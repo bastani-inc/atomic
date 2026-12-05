@@ -127,7 +127,7 @@ In the following copy-paste examples, replace `ACCOUNT_NAME` with your Azure sto
 
     const { session, snapshotRestore } = await createAgentSession({
       snapshots: {
-        enabled: true,
+        on: true,
         storage: "az://ACCOUNT_NAME/atomic-snapshots/team-a",
       },
     });
@@ -140,7 +140,7 @@ In the following copy-paste examples, replace `ACCOUNT_NAME` with your Azure sto
     {
       "id": "1",
       "type": "set_snapshots",
-      "enabled": true,
+      "on": true,
       "storage": "az://ACCOUNT_NAME/atomic-snapshots/team-a"
     }
     { "id": "2", "type": "get_state" }
@@ -175,15 +175,16 @@ Snapshots save a worktree that `atomic snapshots init` created inside a disk ima
    atomic snapshots base verify
    ```
 
-3. Create an empty directory for the worktree and initialize it from the prepared base (`atomic snapshots init` mounts into the current directory, which must be empty, or pass `--worktree WORKTREE_DIR`):
+3. Initialize the worktree from outside the target folder, then `cd` into it after the mount finishes:
 
    ```bash
-   mkdir -p WORKTREE_DIR
-   cd WORKTREE_DIR
-   atomic snapshots init --base BASE_ID
+   atomic snapshots init --base BASE_ID --worktree "$HOME/work/REPO_NAME"
+   cd "$HOME/work/REPO_NAME"
    ```
 
-   Replace `WORKTREE_DIR` with the path to a new empty folder (for example, `$HOME/work/my-repo`). Confirm that `atomic snapshots init` prints `initialized worktree on chain ...` and `atomic snapshots status` reports the active chain and image format.
+   Replace `REPO_NAME` with your target directory name (the directory must be empty or not exist yet). Always `cd` into the directory **after** `init`, `restore --into`, or `fork --into` finishes—if your shell is already inside the folder when Linux mounts the image over it, the shell stays pinned to the covered directory underneath and edits there aren't saved.
+
+   Confirm that `atomic snapshots init` prints `initialized worktree on chain ...` and `atomic snapshots status` reports the active chain and image format.
 
 ### Save and inspect snapshots {#inspecting-snapshots}
 

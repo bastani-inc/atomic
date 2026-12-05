@@ -22,7 +22,7 @@ Ordinary commands execute sequentially in FIFO order, while interrupts, `extensi
 | **Slash commands** | [`get_commands`](#get_commands), [`get_command_completions`](#get_command_completions) |
 
 <Note>
-Several additional commands on the internal TypeScript `RpcCommand` union (`open_task_inspector`, `open_agent_panel`, `set_stop_all_notice`, `agent_view_*`, `get_task_prompts`, `set_viewed_agent`, and `start_pending_recovery_restore`) are internal to Atomic's interactive TUI engine and either reject with `"requires an interactive host"` or are not intended for standalone RPC clients.
+Several additional commands on the internal TypeScript `RpcCommand` union (`list_usage_accounts`, `open_task_inspector`, `open_agent_panel`, `set_stop_all_notice`, `agent_view_*`, `get_task_prompts`, `set_viewed_agent`, and `start_pending_recovery_restore`) are internal to Atomic's interactive TUI engine and either reject with `"requires an interactive host"` or aren't intended for standalone RPC clients.
 </Note>
 
 ### Prompting
@@ -251,7 +251,7 @@ Key fields on `data`:
 - `compactionReason` / `compactionStartedAt`: present only while `isCompacting` is `true`, reporting why compaction started and its start timestamp in Unix epoch milliseconds.
 - `projectTrusted`: current project trust state (`true` or `false`; omitted while undecided). `pendingProjectResourcesTrusted` appears only during deferred interactive-engine startup while trust is pending.
 - `resourceErrors` / `resourceWarnings`: extension load failures and warnings from the last startup or reload.
-- `snapshots`: requested and effective worktree snapshot configuration (`{ enabled, active, source, storage?, storageType?, storageSource, chain?, chainSource?, engine, credential?: { type, expiresAt?, source }, last?: { snapshotId, savedAt, generation, baseId?, engine? }, configError?: { code, message } }`). `enabled` is the requested setting; `active` is `true` only when `enabled` is `true` and valid storage is configured. Secrets are never included.
+- `snapshots`: requested and effective worktree snapshot configuration (`{ on, active, source, storage?, storageType?, storageSource, chain?, chainSource?, engine, credential?: { type, expiresAt?, source }, last?: { snapshotId, savedAt, generation, baseId?, engine? }, configError?: { code, message } }`). `on` is the requested setting; `active` is `true` only when `on` is `true` and valid storage is configured. Secrets are never included.
 - `resourceContextWarnings`: context and system prompt files (`AGENTS.md`, `CLAUDE.md`, `SYSTEM.md`, `APPEND_SYSTEM.md`) the last startup or reload found but could not read, one message each.
 - `resourceOverlaps`: array of `{ resourceType: "tool" | "command" | "prompt" | "flag" | "shortcut", name: string, bundled: SourceInfo, inherited: SourceInfo }` diagnostics when a bundled resource overlaps an inherited one.
 - `resourceExtensions`: loaded extension descriptors (`{ path: string, sourceInfo?: SourceInfo, hidden: boolean }`).
@@ -267,7 +267,7 @@ Configure worktree snapshots for the current session (default, `persist: false`)
 ```json
 {
   "type": "set_snapshots",
-  "enabled": true,
+  "on": true,
   "storage": "az://ACCOUNT_NAME/atomic-snapshots/team-a",
   "chain": "workspace-1",
   "credential": {
@@ -282,7 +282,7 @@ Configure worktree snapshots for the current session (default, `persist: false`)
 
 Supported options:
 
-- `enabled` (optional boolean): request worktree snapshots on or off. Snapshots are effectively on (`active: true` in `get_state.snapshots`) only when valid storage is also configured.
+- `on` (optional boolean): request worktree snapshots on or off (passing `enabled` is refused with a typed `snapshot_error` telling you to use `on`). Snapshots are effectively on (`active: true` in `get_state.snapshots`) only when valid storage is also configured.
 - `storage` (optional string or `null`): credential-free snapshot storage URL (`az://`, `abfss://`, `https://...`, `s3://`, `gs://`, or `file://`), or `null` to clear.
 - `chain` (optional string or `null`): explicit chain key for this session, or `null` to clear.
 - `credential` (optional object): in-memory host-supplied credential (`azure-sas`, `aws-session`, or `gcs-token`). Never written to disk or echoed back.

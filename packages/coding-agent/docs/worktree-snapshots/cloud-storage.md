@@ -386,7 +386,7 @@ Run `atomic snapshots status` at any time to see the requested state, the effect
 
     const { session, snapshotRestore } = await createAgentSession({
       snapshots: {
-        enabled: true,
+        on: true,
         storage: "az://ACCOUNT_NAME/atomic-snapshots/team-a",
       },
     });
@@ -394,7 +394,7 @@ Run `atomic snapshots status` at any time to see the requested state, the effect
     const status = await snapshotStatus({
       cwd: "/work/repo",
       snapshots: {
-        enabled: true,
+        on: true,
         storage: "az://ACCOUNT_NAME/atomic-snapshots/team-a",
       },
     });
@@ -407,13 +407,13 @@ Run `atomic snapshots status` at any time to see the requested state, the effect
     {
       "id": "1",
       "type": "set_snapshots",
-      "enabled": true,
+      "on": true,
       "storage": "az://ACCOUNT_NAME/atomic-snapshots/team-a"
     }
     { "id": "2", "type": "get_state" }
     ```
 
-    `set_snapshots` is session-scoped by default (reporting `source: "rpc"` without editing `settings.json`); pass `"persist": true` and optional `"scope": "global"` or `"project"` to save it. `get_state` includes `data.snapshots` with `enabled` (requested), `active` (effective: `true` only when `enabled` is `true` and valid storage is configured), `source`, `storage`, `storageType`, `storageSource`, `chain`, `engine`, non-secret `credential` metadata (`type`, `expiresAt`, `source`), and `configError` when misconfigured. Secrets are never returned. See [RPC protocol](/rpc/protocol#set_snapshots).
+    `set_snapshots` is session-scoped by default (reporting `source: "rpc"` without editing `settings.json`); pass `"persist": true` and optional `"scope": "global"` or `"project"` to save it. `get_state` includes `data.snapshots` with `on` (requested), `active` (effective: `true` only when `on` is `true` and valid storage is configured), `source`, `storage`, `storageType`, `storageSource`, `chain`, `engine`, non-secret `credential` metadata (`type`, `expiresAt`, `source`), and `configError` when misconfigured. Secrets are never returned. See [RPC protocol](/rpc/protocol#set_snapshots).
   </Tab>
 </Tabs>
 
