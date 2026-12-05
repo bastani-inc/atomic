@@ -1331,12 +1331,51 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			expectedHeadGeneration = localMarker.generation;
 			expectedEtag = headState.etag;
 			expectedGeneration = headState.generation;
-			headManifest = await loadImageManifestV3(
-				store,
-				headState.head.snapshotId,
-				headState.head.manifestSha256,
-				options.signal,
-			);
+			try {
+				headManifest = await loadImageManifestV3(
+					store,
+					headState.head.snapshotId,
+					headState.head.manifestSha256,
+					options.signal,
+				);
+			} catch (loadErr) {
+				const mapped = toSnapshotError(loadErr);
+				if (mapped.code === "corrupt" && mapped.message.includes("missing from storage")) {
+					const latest = await store.getHead(chain, { signal: options.signal }).catch(() => undefined);
+					if (!latest) {
+						throw new SnapshotError({
+							code: "chain-conflict",
+							conflict: "head-missing",
+							expectedGeneration: localMarker.generation,
+							message: `Chain "${chain}" head disappeared while loading generation ${headState.head.generation}.`,
+							retryable: false,
+							cause: loadErr,
+						});
+					}
+					if (
+						latest.head.generation !== headState.head.generation ||
+						latest.head.snapshotId !== headState.head.snapshotId ||
+						latest.head.manifestSha256 !== headState.head.manifestSha256
+					) {
+						throw new SnapshotError({
+							code: "chain-conflict",
+							conflict: "head-advanced",
+							headGeneration: latest.head.generation,
+							expectedGeneration: localMarker.generation,
+							headUpdatedAt: latest.head.updatedAt,
+							message: formatHeadAdvancedMessage({
+								chain,
+								headGeneration: latest.head.generation,
+								expectedGeneration: localMarker.generation,
+								headUpdatedAt: latest.head.updatedAt,
+							}),
+							retryable: false,
+							cause: loadErr,
+						});
+					}
+				}
+				throw loadErr;
+			}
 			assertHeadMatchesManifest(chain, headState.head, headManifest);
 		} else if (localMarker && localMarker.chain === chain && localMarker.generation > 0) {
 			if (options.newChain !== true) {

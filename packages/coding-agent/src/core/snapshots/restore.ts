@@ -173,6 +173,13 @@ export async function rollbackSnapshot(options: RollbackSnapshotOptions): Promis
 }
 
 export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOptions): Promise<SnapshotRestoreReport> {
+	return restoreSnapshotAttempt(options, true);
+}
+
+async function restoreSnapshotAttempt(
+	options: InternalRestoreSnapshotOptions,
+	allowStaleHeadRetry: boolean,
+): Promise<SnapshotRestoreReport> {
 	const started = performance.now();
 	const mountPoint = resolve(options.into ?? options.cwd);
 	const requestedSpecific = options.generation !== undefined || options.snapshotId !== undefined;
@@ -273,12 +280,33 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 			await clearPendingSaveMarker(stateDir).catch(() => {});
 		}
 
-		const headManifest = await loadImageManifestV3(
-			store,
-			headState.head.snapshotId,
-			headState.head.manifestSha256,
-			options.signal,
-		);
+		const shouldRetryStalePrunedRead = async (err: unknown): Promise<boolean> => {
+			if (!allowStaleHeadRetry || requestedSpecific || !store) return false;
+			const mapped = toSnapshotError(err);
+			if (mapped.code !== "corrupt" || !mapped.message.includes("missing from storage")) return false;
+			const latest = await store.getHead(chain, { signal: options.signal }).catch(() => undefined);
+			return Boolean(
+				latest &&
+					(latest.head.generation !== headState.head.generation ||
+						latest.head.snapshotId !== headState.head.snapshotId ||
+						latest.head.manifestSha256 !== headState.head.manifestSha256),
+			);
+		};
+
+		let headManifest: BlockdiffImageManifestV3;
+		try {
+			headManifest = await loadImageManifestV3(
+				store,
+				headState.head.snapshotId,
+				headState.head.manifestSha256,
+				options.signal,
+			);
+		} catch (loadErr) {
+			if (await shouldRetryStalePrunedRead(loadErr)) {
+				return restoreSnapshotAttempt(options, false);
+			}
+			throw loadErr;
+		}
 		assertHeadMatchesManifest(chain, headState.head, headManifest);
 		const fullHistory = extractChainHistory(headManifest, headState.head.generation, headState.head.manifestSha256);
 
@@ -570,18 +598,25 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 
 		const reassembledBdiffPath = join(tempDir, "reassembled.bdiff");
 		emitProgress({ phase: "diff-download", bytesDone: 0, bytesTotal: manifestToApply.diff.storedBytes });
-		await reassembleBdiffFromChunks(store, {
-			targetSize: manifestToApply.imageBytes,
-			baseSize: manifestToApply.base.imageBytes,
-			chunkSizeBytes: manifestToApply.diff.chunkSizeBytes,
-			chunks: manifestToApply.diff.chunks,
-			outBdiffPath: reassembledBdiffPath,
-			maxDiffBytes: config.maxDiffBytes,
-			concurrency: 16,
-			onChunkDone: (_chunk, done, total) =>
-				emitProgress({ phase: "diff-download", bytesDone: done, bytesTotal: total }),
-			signal: options.signal,
-		});
+		try {
+			await reassembleBdiffFromChunks(store, {
+				targetSize: manifestToApply.imageBytes,
+				baseSize: manifestToApply.base.imageBytes,
+				chunkSizeBytes: manifestToApply.diff.chunkSizeBytes,
+				chunks: manifestToApply.diff.chunks,
+				outBdiffPath: reassembledBdiffPath,
+				maxDiffBytes: config.maxDiffBytes,
+				concurrency: 16,
+				onChunkDone: (_chunk, done, total) =>
+					emitProgress({ phase: "diff-download", bytesDone: done, bytesTotal: total }),
+				signal: options.signal,
+			});
+		} catch (chunkErr) {
+			if (await shouldRetryStalePrunedRead(chunkErr)) {
+				return restoreSnapshotAttempt(options, false);
+			}
+			throw chunkErr;
+		}
 		emitProgress({
 			phase: "diff-download",
 			bytesDone: manifestToApply.diff.storedBytes,
