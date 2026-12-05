@@ -14,27 +14,27 @@ All event handlers, tool callbacks, and command handlers receive `ctx: Extension
 
 ### ctx.ui
 
-Provides UI methods for prompts, notifications, status text, widgets, and custom components. See [Build custom UI](/extensions/ui#custom-ui) and the [UI API compatibility matrix](/extensions/ui#ui-api-compatibility-matrix).
+Provides terminal user interface (TUI) methods for prompts, notifications, status text, widgets, and custom components. See [Build custom UI](/extensions/ui#custom-ui) and the [UI API compatibility matrix](/extensions/ui#ui-api-compatibility-matrix).
 
 ### ctx.mode
 
-Current run mode: `"tui" | "rpc" | "json" | "print"`. Check `ctx.mode === "tui"` before rendering terminal-only UI such as custom components or host-native pickers.
+Gets the active run mode: `"tui" | "rpc" | "json" | "print"`. Check `ctx.mode === "tui"` before rendering terminal-only UI such as custom components or host-native pickers.
 
 ### ctx.hasUI
 
-`false` in print (`-p`) and JSON modes; `true` in interactive and RPC modes. In RPC mode, dialog methods (`select`, `confirm`, `input`, and `editor`) run through the extension UI sub-protocol and fire-and-forget methods (`notify`, `setStatus`, `setWidget`, `setTitle`, and `setEditorText`) send requests to the client. See [RPC extension UI](/rpc/extension-ui#extension-ui-protocol).
+`true` in interactive and Remote Procedure Call (RPC) modes; `false` in print (`-p`) and JSON modes. In RPC mode, dialog methods (`select`, `confirm`, `input`, and `editor`) run through the extension UI sub-protocol and fire-and-forget methods (`notify`, `setStatus`, `setWidget`, `setTitle`, and `setEditorText`) send requests to the client. See [RPC extension UI](/rpc/extension-ui#extension-ui-protocol).
 
 ### ctx.hasHumanInput
 
-`boolean` indicating whether a host input adapter is bound to answer interactive prompts (`confirm`, `select`, `input`, `editor`, and `questionnaire`), even when no terminal UI is present—for example when an SDK host supplies `extensionBindings.humanInput` in a headless run. When both `ctx.hasUI` and `ctx.hasHumanInput` are `false` (default print and JSON modes), dialog methods and `ctx.ui.custom()` reject with `HumanInputUnavailable`.
+`true` if a host input adapter is bound to answer interactive prompts (`confirm`, `select`, `input`, `editor`, and `questionnaire`) even when no terminal UI is present—for example when an SDK host supplies `extensionBindings.humanInput` in a headless run; `false` otherwise. When both `ctx.hasUI` and `ctx.hasHumanInput` are `false` (default print and JSON modes), dialog methods and `ctx.ui.custom()` reject with `HumanInputUnavailable`.
 
 ### ctx.isPresentationOnly
 
-`true` when Atomic loads an extension in the terminal UI process while running session execution in a separate worker process. Keep UI registration active, and skip background work and recovery hooks so both processes don't start the same work. Normal SDK, print, RPC, and worker contexts leave this flag `false` or `undefined`.
+`true` if Atomic loads the extension in the terminal UI process while running session execution in a separate worker process; `false` or `undefined` in normal SDK, print, RPC, and worker contexts. When `true`, keep UI registration active and skip background work and recovery hooks so both processes don't start the same work.
 
 ### ctx.cwd
 
-Current working directory.
+Gets the session's working directory.
 
 Built-in cwd-sensitive tools (`read`, `write`, `edit`, `search`, `find`, `ls`, `bash`, and `powershell`) resolve relative paths against `ctx.cwd` when an extension invokes them, falling back to the directory captured when the tool was created.
 
@@ -69,7 +69,7 @@ atomic.registerCommand("project-status", {
 
 Provides read-only access to session state. See [Session format](/session-format) for the full `SessionManager` API and entry types.
 
-For `tool_call`, `ctx.sessionManager` is synchronized through the current assistant tool-calling message; in parallel tool mode it might not include sibling tool results from the same assistant message.
+For `tool_call`, Atomic synchronizes `ctx.sessionManager` through the current assistant tool-calling message; in parallel tool mode it might not include sibling tool results from the same assistant message.
 
 Read the active window, branch, or leaf ID directly:
 
@@ -187,7 +187,11 @@ atomic.registerCommand("monitor", {
 
 ### ctx.isIdle() / ctx.abort() / ctx.hasPendingMessages()
 
-Control-flow helpers for the active turn. `ctx.isIdle()` checks whether the agent is streaming a response (it stays `true` during compaction, when `sendUserMessage()` queues behind compaction instead of starting a turn).
+Inspects or interrupts the active turn:
+
+- `ctx.isIdle()`: Checks whether the agent is idle rather than streaming a response. Remains `true` during compaction, when `sendUserMessage()` queues behind compaction instead of starting a turn.
+- `ctx.abort()`: Aborts the active agent turn.
+- `ctx.hasPendingMessages()`: Checks whether steering or follow-up messages are waiting in the queue.
 
 ### ctx.shutdown()
 
@@ -240,7 +244,7 @@ Gets Atomic's current system prompt string. Inside `before_agent_start`, it refl
 
 ### ctx.getSkillCatalog()
 
-Optional method returning the active session's `SkillCatalog`, which exposes:
+Gets the active session's `SkillCatalog`, or `undefined` when the host doesn't expose one. The catalog exposes:
 
 - `candidates`: All discovered `SkillCandidate` entries (`{ id, skill, selector }`).
 - `commands`: All invocable `/skill:...` command entries (`{ name, description, sourceInfo, candidateId, skill }`).
@@ -414,7 +418,7 @@ Tool name collisions follow two rules:
 - Within one extension, registering the same tool name twice keeps the last registration and shows a warning under `[Extension issues]`.
 - Across multiple extensions, the **first** loaded extension wins. The mandatory bundled `intercom` tool can't be shadowed.
 
-Stop promptly when `signal` aborts. A tool call that doesn't settle within 10 seconds after abort (`ATOMIC_TOOL_ABORT_GRACE_MS`) gets an `Operation aborted` error result and any late return value is discarded.
+Stop promptly when `signal` aborts. If a tool call doesn't settle within 10 seconds after abort (`ATOMIC_TOOL_ABORT_GRACE_MS`), Atomic returns an `Operation aborted` error result and discards any late return value.
 
 #### Built-in tool prompt contributions
 
@@ -442,12 +446,12 @@ await Promise.resolve(
 
 `SendMessageOptions` supports the following fields:
 
-- `deliverAs`: `"steer"` (default; queues after the current turn's tool calls), `"followUp"` (waits until all tool calls finish), `"nextTurn"` (attaches to the next user prompt without triggering a turn), or `"interrupt"` (with `triggerTurn: true`, aborts the active turn and starts a new turn immediately).
-- `triggerTurn`: If `true`, starts a model turn immediately while idle (required for `"interrupt"`, ignored for `"nextTurn"`).
-- `excludeFromContext`: If `true`, renders and persists the message without adding it to model context.
-- `interruptAbortMessage`: Custom abort text when `deliverAs: "interrupt"` stops an active turn.
-- `persistWhenStreaming`: If `true`, commits one visible display-only card immediately while a turn is streaming, then delivers a separate hidden model-facing reconciliation message at the next safe turn boundary. The hidden reconciliation survives queue clearing without interrupting the active response.
-- `stageAdmissionKey`: Stable deduplication key so deliveries retried or replayed during restart recovery (see [`session_recovery_replay`](/extensions/events#session_recovery_restore)) are admitted at most once.
+- `deliverAs`: The delivery mode: `"steer"` (default; queues after the current turn's tool calls), `"followUp"` (waits until all tool calls finish), `"nextTurn"` (attaches to the next user prompt without triggering a turn), or `"interrupt"` (with `triggerTurn: true`, aborts the active turn and starts a new turn immediately).
+- `triggerTurn`: If `true`, starts a model turn immediately while idle (required for `"interrupt"`, ignored for `"nextTurn"`). If `false` or omitted, records the message without starting a turn.
+- `excludeFromContext`: If `true`, renders and persists the message without adding it to model context. If `false` or omitted, includes the message in model context.
+- `interruptAbortMessage`: The custom abort text shown when `deliverAs: "interrupt"` stops an active turn.
+- `persistWhenStreaming`: If `true`, commits one visible display-only card immediately while a turn is streaming, then delivers a separate hidden model-facing reconciliation message at the next safe turn boundary. If `false` or omitted, queues the single message normally. The hidden reconciliation survives queue clearing without interrupting the active response.
+- `stageAdmissionKey`: A stable deduplication key so deliveries retried or replayed during restart recovery (see [`session_recovery_replay`](/extensions/events#session_recovery_restore)) are admitted at most once.
 
 In print (`-p`) and JSON modes, Atomic waits for messages queued before a command handler returns (and the turns they trigger) before exiting.
 
@@ -479,8 +483,8 @@ atomic.sendUserMessage("/review src/index.ts", { expandPromptTemplates: true });
 
 Options support these fields:
 
-- `deliverAs`: `"steer"` or `"followUp"` (required when the agent is streaming; omitting it while streaming throws an error).
-- `expandPromptTemplates`: If `true`, dispatches extension commands and expands `/skill:` and prompt templates. Defaults to `false`.
+- `deliverAs`: `"steer"` or `"followUp"`. Required when the agent is streaming; omitting it while streaming throws an error.
+- `expandPromptTemplates`: If `true`, dispatches extension commands and expands `/skill:` and prompt templates. If `false` (default), sends the content literally.
 
 While the session is compacting, the message waits in the queue and sends after compaction ends.
 
@@ -626,7 +630,7 @@ if (atomic.getFlag("plan")) {
 
 Flag registration and parsing follow these rules:
 
-- Registered flags appear automatically under `Extension CLI Flags:` in `atomic --help`. Both `--name value` and `--name=value` forms are accepted.
+- Registered flags appear automatically under `Extension CLI Flags:` in `atomic --help`. Atomic accepts both `--name value` and `--name=value` forms.
 - `default`, if supplied, must match `type` (`boolean` or `string`) or `registerFlag()` throws.
 - Across extensions, the **first** extension registering a flag name wins.
 - `atomic.getFlag(name)` reads **only** flags registered by that same extension; it returns `undefined` for other extensions' flags or built-in CLI flags.
@@ -638,7 +642,7 @@ Flag registration and parsing follow these rules:
 
 ### atomic.registerAgentPanelSource(source) {#atomic-registeragentpanelsource-source}
 
-Adds rows to the [agent panel](/background-tasks#the-agent-panel) under the prompt and to `/tasks`. Registrations are removed automatically when the extension reloads or the session closes:
+Adds rows to the [agent panel](/background-tasks#the-agent-panel) under the prompt and to `/tasks`. Atomic removes registrations automatically when the extension reloads or the session closes:
 
 ```typescript
 import type { AgentPanelItem, ExtensionAPI } from "@bastani/atomic";
@@ -754,7 +758,7 @@ Don't retain `atomic.events` across `/reload` (calling `on()` or `emit()` on a r
 
 ### Native providers
 
-Pass a complete native `Provider` from `@bastani/atomic-ai` to `await atomic.registerProvider(provider)` when you need provider-owned API-key sign-in flows, custom transport, or native catalog refresh:
+Registers a complete native `Provider` from `@bastani/atomic-ai` through `await atomic.registerProvider(provider)` when you need provider-owned API-key sign-in flows, custom transport, or native catalog refresh:
 
 ```typescript
 import type { Provider } from "@bastani/atomic-ai";
@@ -881,7 +885,7 @@ Removes a previously registered provider and its models, restoring any built-in 
 
 ### atomic.registerMcpServer(name, config) {#atomic-registermcpserver-name-config}
 
-Contributes an MCP server whose configuration is computed at runtime (for example, a dynamically bound local port). `name` must be a non-empty string matching `^[A-Za-z0-9_-]+$`, and `config` must be a plain object following the [`mcp.json`](/mcp-servers#configure-servers) schema (`url`, `command`, `args`, `env`, `cwd`, `headers`, OAuth settings, `exposure`, positive `timeout` in seconds, and `${VAR}` or `$env:VAR` URL interpolation). `type: "sse"` is rejected (use streamable HTTP):
+Contributes a Model Context Protocol (MCP) server whose configuration is computed at runtime (for example, a dynamically bound local port). `name` must be a non-empty string matching `^[A-Za-z0-9_-]+$`, and `config` must be a plain object following the [`mcp.json`](/mcp-servers#configure-servers) schema (`url`, `command`, `args`, `env`, `cwd`, `headers`, OAuth settings, `exposure`, positive `timeout` in seconds, and `${VAR}` or `$env:VAR` URL interpolation). Atomic rejects `type: "sse"` (use streamable HTTP):
 
 ```typescript
 export default function (atomic: ExtensionAPI) {
@@ -913,11 +917,11 @@ Two optional helpers expose contributed MCP servers:
 
 Uncaught extension errors behave as follows:
 
-- Uncaught errors in most event handlers are logged and the session continues.
+- Atomic logs uncaught errors in most event handlers and keeps the session open.
 - In interactive mode, an error thrown in `session_start` or `resources_discover` displays once with the extension's path and error while keeping the session open and the extension loaded. In print mode (`-p`), standalone RPC mode (`--mode rpc`), and SDK sessions, startup fails with `ExtensionStartupError` naming each failing extension.
 - If a `tool_call` handler throws an error, Atomic blocks the tool call and reports the error to the model instead of running the tool.
 - If a `user_bash` handler throws an error (or returns an invalid result shape), Atomic re-throws the error and stops the `!` command.
-- Uncaught errors from `session_shutdown` handlers are collected into an `AggregateError("Extension shutdown failed")` with `code: "ShutdownFailed"` and re-thrown.
+- Atomic collects uncaught errors from `session_shutdown` handlers into an `AggregateError("Extension shutdown failed")` with `code: "ShutdownFailed"` and re-throws it.
 - Inside tool `execute()`, throw an `Error` to report failure; Atomic catches it, sends it to the model with `isError: true`, and continues.
 
 ### Typed errors from built-in tools, host input, and providers

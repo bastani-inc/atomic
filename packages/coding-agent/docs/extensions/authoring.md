@@ -4,9 +4,16 @@ sidebarTitle: "Write an extension"
 description: "Structure an extension, manage state across reloads and restarts, build custom tools, and customize terminal rendering."
 ---
 
-Use this guide to structure an Atomic extension, manage state across reloads and restarts, register custom tools, override built-in tools, and render custom tool output in the terminal.
+This guide is for developers authoring Atomic extensions in TypeScript or JavaScript. By the end of this page, you can structure an extension, manage state across reloads and restarts, register custom tools, override built-in tools, and customize terminal user interface (TUI) tool rendering.
 
 For extension discovery locations, available imports, and worker isolation, see [Build extensions](/extensions). For lifecycle event payloads, see [Extension events](/extensions/events). For exact method signatures, see [Extension API reference](/extensions/api-reference).
+
+## Before you begin
+
+Before writing an extension, confirm the following:
+
+- Atomic is installed and available on your `PATH`.
+- You've read [Build extensions](/extensions) to understand extension discovery paths and worker isolation.
 
 ## Extension factory basics
 
@@ -220,7 +227,7 @@ Tool name collisions follow two rules:
 
 Two optional metadata fields control how your tool appears in the default system prompt:
 
-- **`promptSnippet`:** Adds a short one-line entry in the `Available tools` section of the default system prompt. If omitted, the tool is left out of that list.
+- **`promptSnippet`:** Adds a short one-line entry in the `Available tools` section of the default system prompt. When omitted, Atomic leaves the tool out of that list.
 - **`promptGuidelines`:** Adds tool-specific bullets to the default system prompt `Guidelines` section while the tool is active. Because guidelines append flat without grouping, always name the tool explicitly (write `"Use my_tool when..."`, not `"Use this tool when..."`).
 
 <Tip>
@@ -273,7 +280,7 @@ const myTool = defineTool({
       details: { progress: 50 },
     });
 
-    const result = await atomic.exec("some-command", [], { signal });
+    const result = await atomic.exec("git", ["status", "--short"], { signal });
 
     return {
       content: [{ type: "text", text: "Done" }], // Sent to model
@@ -460,7 +467,7 @@ Pass `capture: createStructuredOutputCapture()` to inspect `{ called, value }` i
 
 ### Constrained sampling
 
-`ToolDefinition.constrainedSampling` is preserved for extension tools, [SDK `customTools`](/sdk/reference#custom-tools), wrappers, and default interactive mode. It accepts `false` or a `ConstrainedSamplingConfig`:
+Atomic preserves `ToolDefinition.constrainedSampling` for extension tools, [SDK `customTools`](/sdk/reference#custom-tools), wrappers, and default interactive mode. It accepts `false` or a `ConstrainedSamplingConfig`:
 
 ```typescript
 atomic.registerTool({
@@ -484,7 +491,7 @@ Supported values are:
 
 If Anthropic rejects a request because strict tools exceed its grammar-size, tool-count, or union-parameter limits, Atomic retries once with `prefer` tools using ordinary schemas while keeping `require` tools strict (never retried after streaming starts).
 
-Built-in `read`, `edit`, `write`, `bash`, and `powershell` default to `{ type: "json_schema", strict: "prefer" }`. Grammar tools require an object schema with one required string property and apply only when model metadata advertises `supportsOpenAIGrammarTools` (alias `supportsGrammarTools`). See [Custom models](/models/reference#constrained-tool-sampling) and [RPC](/rpc/protocol#get_available_models).
+Built-in `read`, `edit`, `write`, `bash`, and `powershell` default to `{ type: "json_schema", strict: "prefer" }`. Grammar tools require an object schema with one required string property and apply only when model metadata advertises `supportsOpenAIGrammarTools` (alias `supportsGrammarTools`). See [Custom models](/models/reference#constrained-tool-sampling) and [Remote Procedure Call (RPC) protocol](/rpc/protocol#get_available_models).
 
 ### Detachable long waits
 
@@ -492,7 +499,7 @@ A tool that only waits on external work (such as a CI job or deployment) can set
 
 If the tool must finish recording a durable handoff (such as sending an external request or storing a job ID) before it can safely detach, also set `detachmentRequiresReady: true` and call `markToolCallReadyForDetachment(signal)` (exported from `@bastani/atomic`, alongside `toolCallNeedsDetachmentHandoff(signal)`) after the handoff is saved. Atomic won't detach the call until that readiness callback fires.
 
-After a call detaches, `onUpdate` progress updates are dropped and `ctx` only answers `cwd`. Because a restarted session can re-run a detached call with the same ID and arguments, mark a tool `detachable` only when re-running it is safe. Built-in `bash` detaches only `{ action: "wait" }` calls without `budgetMs`.
+After a call detaches, Atomic drops `onUpdate` progress updates and `ctx` answers only `cwd`. Because a restarted session can re-run a detached call with the same ID and arguments, mark a tool `detachable` only when re-running it is safe. Built-in `bash` detaches only `{ action: "wait" }` calls without `budgetMs`.
 
 ### Customize tool loadouts
 
@@ -509,7 +516,7 @@ Return `{ descriptions?: Record<string, string>, hiddenDeclarations?: string[] }
 
 ## Override built-in tools
 
-Extensions can override built-in tools (`read`, `bash`, `powershell`, `kill`, `edit`, `write`, `find`, `search`, `ls`, `ask_user_question`, and `todo`) by registering a tool with the same name. Interactive mode displays a warning when a built-in tool is overridden.
+Extensions can override built-in tools (`read`, `bash`, `powershell`, `kill`, `edit`, `write`, `find`, `search`, `ls`, `ask_user_question`, and `todo`) by registering a tool with the same name. Interactive mode displays a warning when an extension overrides a built-in tool.
 
 Test an override with `-e`:
 
@@ -593,7 +600,7 @@ See [examples/extensions/ssh.ts](https://github.com/bastani-inc/atomic/blob/main
 
 Tools can provide `renderCall` and `renderResult` for custom display in the interactive transcript and HTML exports. See [TUI components](/tui) for the full component API.
 
-To select renderers dynamically for any tool (including MCP tools in resumed sessions before their server connects), register a resolver with `atomic.registerToolRenderer((toolName, next) => renderers)` returning `{ renderCall?, renderResult?, renderShell?, label? }`. Resolvers run in extension load order; `next()` returns the remaining resolvers' choice and then the tool's own renderers, so `next() ?? mine` acts as a fallback. See [`atomic.registerToolRenderer()`](/extensions/api-reference#atomic-registertoolrenderer-resolver).
+To select renderers dynamically for any tool—including Model Context Protocol (MCP) tools in resumed sessions before their server connects—register a resolver with `atomic.registerToolRenderer((toolName, next) => renderers)` returning `{ renderCall?, renderResult?, renderShell?, label? }`. Resolvers run in extension load order; `next()` returns the remaining resolvers' choice and then the tool's own renderers, so `next() ?? mine` acts as a fallback. See [`atomic.registerToolRenderer()`](/extensions/api-reference#atomic-registertoolrenderer-resolver).
 
 Extension `Image` components render JPEG, GIF, and WebP images on Kitty-protocol terminals automatically.
 
