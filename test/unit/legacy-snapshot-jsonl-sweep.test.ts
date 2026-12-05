@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { readdirSync, statSync, utimesSync } from "node:fs";
 import { join } from "node:path";
-import { LEGACY_SNAPSHOT_TOMBSTONE_TYPE, sweepLegacySessionInJsonl } from "@bastani/atomic";
+import { LEGACY_SNAPSHOT_TOMBSTONE_TYPE } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
+import { sweepLegacySessionInJsonl } from "../../packages/coding-agent/src/core/snapshots/legacy-cleanup.js";
 import {
 	fileExistsSync,
 	makeTempDirectory,

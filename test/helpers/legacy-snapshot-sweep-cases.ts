@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import {
-	createLegacySqlSweepAdapter,
 	LEGACY_SWEEP_QUIET_WINDOW_MS,
 	type LegacySqlSweepResult,
 	type LegacySweepSqlAdapter,
 	sweepLegacySessionInSql,
 	sweepLegacySnapshotsBackgroundInSql,
-} from "@bastani/atomic";
+} from "../../packages/coding-agent/src/core/snapshots/legacy-cleanup.js";
+import { createLegacySqlSweepAdapter } from "../../packages/coding-agent/src/core/snapshots/legacy-sql-adapter.js";
 import type { SqliteRow } from "../../packages/coding-agent/src/core/storage/database.js";
 import {
 	type EntryJson,

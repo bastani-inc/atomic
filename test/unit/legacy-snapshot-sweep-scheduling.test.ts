@@ -1,14 +1,10 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import {
-	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
-	type LegacySqlSweepResult,
-	SessionManager,
-	SqlSessionStore,
-} from "@bastani/atomic";
+import { LEGACY_SNAPSHOT_TOMBSTONE_TYPE, SessionManager, SqlSessionStore } from "@bastani/atomic";
 import { afterEach, beforeEach, describe, test } from "vitest";
 import type { AgentSessionInternalSurface } from "../../packages/coding-agent/src/core/agent-session-methods.js";
 import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
+import type { LegacySqlSweepResult } from "../../packages/coding-agent/src/core/snapshots/legacy-cleanup.js";
 import {
 	cancelPendingLegacySweep,
 	runLegacySweepAfterFirstPrompt,
