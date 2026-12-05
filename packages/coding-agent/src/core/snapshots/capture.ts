@@ -51,6 +51,7 @@ import {
 	fdatasyncFile,
 	formatBytesHuman,
 	imageExtensionForFormat,
+	linuxImageUnchangedSince,
 	platformImageFormat,
 	readBackingFileStamp,
 	readFdStatStamp,
@@ -1504,6 +1505,67 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 
 		const releaseMount = options.reason === "release" || options.keepMounted === false;
 		const keepMountedAfterSave = options.keepMounted ?? options.reason !== "release";
+
+		// Nothing reached the image since the last save recorded it clean: skip the pause, the diff and the
+		// upload, so an idle worktree does not add a generation (pausing alone rewrites file system metadata).
+		const usesBuiltInMount =
+			options.mountController === undefined &&
+			options.snapshots?.mountController === undefined &&
+			!config.mountHelper;
+		if (
+			headState &&
+			headManifest &&
+			usesBuiltInMount &&
+			!releaseMount &&
+			localMarker?.imageStamp &&
+			resolve(localMarker.imagePath) === imagePath &&
+			headManifest.base.rawSha256 === baseRef.rawSha256 &&
+			(await linuxImageUnchangedSince(
+				{
+					imagePath,
+					mountPoint,
+					format,
+					chain,
+					generation: expectedHeadGeneration,
+					baseId: baseRef.baseId,
+					signal: options.signal,
+				},
+				localMarker.imageStamp,
+			))
+		) {
+			const liveHead = await store.getHead(chain, { signal: options.signal });
+			const baseAlive =
+				liveHead !== undefined &&
+				liveHead.head.generation === headState.head.generation &&
+				liveHead.head.snapshotId === headState.head.snapshotId &&
+				liveHead.head.manifestSha256 === headState.head.manifestSha256 &&
+				(hasExternalBaseStore ||
+					(await store.touch(baseRef.compactKey, {
+						expectedSha256: baseRef.compactSha256,
+						signal: options.signal,
+					})));
+			if (baseAlive) {
+				return {
+					saved: true,
+					partial: false,
+					snapshotId: headState.head.snapshotId,
+					chain,
+					generation: headState.head.generation,
+					baseId: baseRef.baseId,
+					engine: headManifest.engine,
+					compression: config.compression,
+					diffDataBytes: headManifest.diff.diffDataBytes,
+					uploadedBytes: 0,
+					totalBytes: headManifest.imageBytes,
+					unchanged: true,
+					...(headManifest.attestation !== undefined ? { attestation: headManifest.attestation } : {}),
+					omitted: [],
+					notPreserved: [],
+					ms: Math.round(performance.now() - started),
+				};
+			}
+		}
+
 		const rawBdiffPath = join(tempDir, `diff-${randomUUID()}.bdiff`);
 		const native = loadNativeBlockdiff();
 		const nextGenNumber = expectedHeadGeneration + 1;
@@ -1673,6 +1735,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						signal: options.signal,
 					});
 			if (baseAlive) {
+				if (localMarker && quiescedOutcome.cleanImageStamp) {
+					await writeChainMarker(stateDir, { ...localMarker, imageStamp: quiescedOutcome.cleanImageStamp });
+				}
 				if (releaseMount && liveStillMounted) {
 					await controller.unmount({ imagePath, mountPoint, format });
 				}
