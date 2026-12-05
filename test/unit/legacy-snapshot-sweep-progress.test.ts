@@ -128,6 +128,42 @@ describe("background removal of snapshot data from older versions", () => {
 		}
 	});
 
+	test("one transaction replaces a bounded number of old entries, and the walk resumes right after the last one", async () => {
+		const db = await openLegacyStore();
+		try {
+			const nowMs = Date.now();
+			await insertLegacySession(db, "many", new Date(nowMs - 2 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString(), {
+				lastSeq: 40,
+			});
+			for (let seq = 1; seq <= 40; seq += 1) await insertLegacySnapshotEntry(db, "many", seq, [blobHash(seq)]);
+			// One page of 512 rows covers the whole table, but each transaction replaces at most 7 old entries.
+			const first = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), {
+				nowMs,
+				maxScanPages: 1,
+				maxEntriesPerTransaction: 7,
+			});
+			assert.equal(first.tombstonedEntries, 7);
+			assert.equal(first.scannedRows, 7);
+			assert.equal(await countLegacyEntries(db), 33);
+			let passes = 1;
+			let done = false;
+			while (!done && passes < 20) {
+				const result = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), {
+					nowMs,
+					maxScanPages: 1,
+					maxEntriesPerTransaction: 7,
+				});
+				assert.ok(result.tombstonedEntries <= 7);
+				done = result.done === true;
+				passes += 1;
+			}
+			assert.equal(await countLegacyEntries(db), 0);
+			assert.equal(await countRows(db, "snapshot_blobs"), 0);
+		} finally {
+			await db.close();
+		}
+	});
+
 	test("an old entry left in a recently used session keeps every blob until a later walk removes it", async () => {
 		const db = await openLegacyStore();
 		try {

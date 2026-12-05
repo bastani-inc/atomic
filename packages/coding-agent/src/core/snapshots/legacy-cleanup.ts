@@ -85,7 +85,12 @@ export interface LegacySweepSqlAdapter {
 	readonly dialect: "sqlite" | "postgres";
 	transaction<T>(fn: (tx: LegacySweepSqlTx) => Promise<T>): Promise<T>;
 	readState(): Promise<LegacySweepState>;
-	scanCyclePage(options: { readonly pageSize: number; readonly quietBeforeIso: string }): Promise<LegacyCyclePage>;
+	scanCyclePage(options: {
+		readonly pageSize: number;
+		readonly quietBeforeIso: string;
+		/** At most this many old entries replaced in one transaction; the page ends after the last of them. */
+		readonly maxEntries?: number;
+	}): Promise<LegacyCyclePage>;
 	deleteUnreferencedBlobs(options: { readonly cutoffSeconds: number; readonly limit: number }): Promise<number>;
 	clearLeftoversWhenNoOldEntries(): Promise<boolean>;
 	tryAcquireCollectionLease?(ownerId: string, ttlSeconds: number): Promise<boolean>;
@@ -119,6 +124,8 @@ export interface LegacyBackgroundSweepOptions {
 	readonly maxBlobsPerPass?: number;
 	readonly scanPageSize?: number;
 	readonly maxScanPages?: number;
+	/** SQL stores: at most this many old entries replaced in one transaction (default 32). */
+	readonly maxEntriesPerTransaction?: number;
 }
 
 /**
@@ -190,7 +197,11 @@ export async function sweepLegacySnapshotsBackgroundInSql(
 	const sessionsWithTombstones = new Set<string>();
 	const quietBeforeIso = new Date(nowMs - quietWindowMs).toISOString();
 	for (let page = 0; page < maxScanPages; page += 1) {
-		const step = await sql.scanCyclePage({ pageSize: scanPageSize, quietBeforeIso });
+		const step = await sql.scanCyclePage({
+			pageSize: scanPageSize,
+			quietBeforeIso,
+			...(options.maxEntriesPerTransaction === undefined ? {} : { maxEntries: options.maxEntriesPerTransaction }),
+		});
 		scannedRows += step.scannedRows;
 		tombstonedEntries += step.tombstonedEntries;
 		for (const id of step.touchedSessionIds) touched.add(id);

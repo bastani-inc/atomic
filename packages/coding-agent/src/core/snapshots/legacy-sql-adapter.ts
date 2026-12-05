@@ -41,6 +41,9 @@ export const LEGACY_SWEEP_STATE_SOURCES = Object.freeze({
 
 const LEGACY_SWEEP_STATE_PREFIX = "atomic-legacy-sweep:";
 
+/** How many old entries one page transaction replaces at most, which bounds how long it holds the write lock. */
+const LEGACY_ENTRIES_PER_TRANSACTION = 32;
+
 /** How many index rows that name no old entry one pass removes from each index table. */
 const ORPHAN_INDEX_ROWS_PER_PASS = 4096;
 
@@ -471,6 +474,7 @@ export function createLegacySqlSweepAdapter(
 		memory: MemorySweepState,
 		pageSize: number,
 		quietBeforeIso: string,
+		maxEntries: number,
 	): Promise<LegacyCyclePage> => {
 		let nextMemory: MemorySweepState | undefined;
 		const page = await runWriteTransaction(async (tx): Promise<LegacyCyclePage> => {
@@ -509,26 +513,32 @@ export function createLegacySqlSweepAdapter(
 						pageSize,
 					)
 				: [];
-			const scannedRows = window.length;
-			const lastRowOrder = scannedRows > 0 ? Number(window[scannedRows - 1]!.ro) : cycle.cursor;
+			const windowEnd = window.length > 0 ? Number(window[window.length - 1]!.ro) : cycle.cursor;
+			// The page ends early, after the old entry that fills this transaction's share, so that one transaction
+			// replaces at most `maxEntries` old entries and holds the write lock briefly.
+			let lastRowOrder = windowEnd;
 
 			const sweepTx = makeTx(tx);
 			let tombstonedEntries = 0;
 			let skipped = 0;
 			const touched = new Set<string>();
 			const tombstonedSessions: string[] = [];
-			if (scannedRows > 0) {
+			if (window.length > 0) {
 				const hasChunks = await columnExists(tx, dialect, tEntries, "chunks");
 				const filter = legacyTypeSqlFilter(dialect, "entry_json");
-				const rows = await tx.all<RawEntryRow>(
-					`SELECT session_id, seq, entry_id, entry_json${hasChunks ? ", chunks" : ""} FROM ${tEntries}
+				const rows = await tx.all<RawEntryRow & { ro: number | string }>(
+					`SELECT ${rowOrder} AS ro, session_id, seq, entry_id, entry_json${hasChunks ? ", chunks" : ""} FROM ${tEntries}
 						 WHERE ${rowOrder} > ? AND ${rowOrder} <= ? AND ${filter.sql}
 						 ORDER BY ${rowOrder} ASC LIMIT ?`,
 					cycle.cursor,
-					lastRowOrder,
+					windowEnd,
 					...filter.params,
-					pageSize,
+					maxEntries + 1,
 				);
+				if (rows.length > maxEntries) {
+					rows.length = maxEntries;
+					lastRowOrder = Number(rows[maxEntries - 1]!.ro);
+				}
 				const bySession = new Map<string, RawEntryRow[]>();
 				for (const row of rows) {
 					const list = bySession.get(row.session_id) ?? [];
@@ -568,7 +578,8 @@ export function createLegacySqlSweepAdapter(
 			}
 
 			const skippedInCycle = skippedBefore + skipped;
-			const ended = scannedRows < pageSize;
+			const scannedRows = window.filter((row) => Number(row.ro) <= lastRowOrder).length;
+			const ended = lastRowOrder === windowEnd && window.length < pageSize;
 			let clean = false;
 			let next: MemorySweepState;
 			let recordClean = false;
@@ -662,9 +673,11 @@ export function createLegacySqlSweepAdapter(
 			});
 		},
 
-		async scanCyclePage({ pageSize, quietBeforeIso }): Promise<LegacyCyclePage> {
+		async scanCyclePage({ pageSize, quietBeforeIso, maxEntries }): Promise<LegacyCyclePage> {
 			const memory = memoryStateOf(database, prefix);
-			const turn = (memory.queue ?? Promise.resolve()).then(() => scanPage(memory, pageSize, quietBeforeIso));
+			const turn = (memory.queue ?? Promise.resolve()).then(() =>
+				scanPage(memory, pageSize, quietBeforeIso, Math.max(1, maxEntries ?? LEGACY_ENTRIES_PER_TRANSACTION)),
+			);
 			memory.queue = turn.catch(() => {});
 			return turn;
 		},

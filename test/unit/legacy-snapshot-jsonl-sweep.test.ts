@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readdirSync, statSync, utimesSync } from "node:fs";
 import { join } from "node:path";
-import { LEGACY_SNAPSHOT_TOMBSTONE_TYPE, sweepLegacySessionInJsonl } from "@bastani/atomic";
+import { isLegacySnapshotEntry, LEGACY_SNAPSHOT_TOMBSTONE_TYPE, sweepLegacySessionInJsonl } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
 import {
 	fileExistsSync,
@@ -53,6 +53,32 @@ function tombstoneLine(id: string, parentId: string | null): string {
 }
 
 describe("rewriting a JSONL session's pre-0.11 snapshot lines", () => {
+	test("recognises only objects whose type is the old snapshot type", () => {
+		for (const value of [
+			undefined,
+			null,
+			5,
+			"worktree_snapshot",
+			["worktree_snapshot"],
+			{ kind: "worktree_snapshot" },
+		]) {
+			assert.equal(isLegacySnapshotEntry(value), false, JSON.stringify(value));
+		}
+		assert.equal(isLegacySnapshotEntry({ type: "worktree_snapshot" }), true);
+	});
+
+	test("keeps lines that hold a JSON value other than an object as they were", async () => {
+		const path = sessionFile([header, "null", "5", '"worktree_snapshot"', legacyChild]);
+
+		const result = await sweepLegacySessionInJsonl(path, held);
+
+		assert.deepEqual(result, { rewritten: true, tombstonedEntries: 1 });
+		assert.equal(
+			readTextSync(path, "utf8"),
+			`${[header, "null", "5", '"worktree_snapshot"', tombstoneLine("w1", "m1")].join("\n")}\n`,
+		);
+	});
+
 	test("replaces only well-formed old snapshot lines and keeps every other line, blank or torn, as it was", async () => {
 		const malformed = [
 			JSON.stringify({ type: "worktree_snapshot", parentId: "m1", timestamp: T }),
@@ -102,6 +128,28 @@ describe("rewriting a JSONL session's pre-0.11 snapshot lines", () => {
 		assert.deepEqual(result, { rewritten: false, tombstonedEntries: 0, skippedReason: "no-legacy-entries" });
 		assert.equal(readTextSync(path, "utf8"), before);
 		assert.equal(statSync(path).mtimeMs, modified);
+		assert.equal(fileExistsSync(index), true);
+		assert.deepEqual(readdirSync(join(path, "..")).sort(), ["session.jsonl", "session.jsonl.idx"]);
+	});
+
+	test("leaves a file that only mentions the old snapshot type, or holds a malformed old line, untouched", async () => {
+		const mention = JSON.stringify({
+			type: "message",
+			id: "m2",
+			parentId: "m1",
+			timestamp: T,
+			message: { role: "user", content: "what was a worktree_snapshot entry?", timestamp: 2 },
+		});
+		const malformed = JSON.stringify({ type: "worktree_snapshot", id: "w9", parentId: "m2" });
+		const path = sessionFile([header, firstMessage, mention, malformed]);
+		const index = `${path}.idx`;
+		writeTextSync(index, "index");
+		const before = readTextSync(path, "utf8");
+
+		const result = await sweepLegacySessionInJsonl(path, held);
+
+		assert.deepEqual(result, { rewritten: false, tombstonedEntries: 0, skippedReason: "no-legacy-entries" });
+		assert.equal(readTextSync(path, "utf8"), before);
 		assert.equal(fileExistsSync(index), true);
 		assert.deepEqual(readdirSync(join(path, "..")).sort(), ["session.jsonl", "session.jsonl.idx"]);
 	});
