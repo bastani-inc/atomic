@@ -1,3 +1,4 @@
+import type { CallToolResult } from "../extensions/mcp/client/protocol/content.ts";
 import type { SourceInfo } from "./source-info.ts";
 
 export type McpExposure = "codemode" | "deferred" | "direct" | "hidden";
@@ -34,6 +35,19 @@ export interface McpServerContribution {
 	origin: "package" | "extension";
 	sourceInfo: SourceInfo;
 }
+/** What an MCP server answered to `tools/call`: its content blocks, structured content and error flag, as sent. */
+export type McpToolCallResult = CallToolResult;
+export interface McpToolCallOptions {
+	/** Cancels the call, including the wait for the server's connection. */
+	signal?: AbortSignal;
+}
+/** Calls a tool through the session's connection to an MCP server; the built-in MCP integration provides it. */
+export type McpToolCallHandler = (
+	server: string,
+	tool: string,
+	args: Record<string, unknown>,
+	options: McpToolCallOptions,
+) => Promise<McpToolCallResult>;
 export interface McpOAuthConfig {
 	clientId?: string;
 	clientSecret?: string;

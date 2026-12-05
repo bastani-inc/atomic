@@ -1,4 +1,9 @@
-import type { McpServerContribution } from "../mcp-servers.ts";
+import type {
+	McpServerContribution,
+	McpToolCallHandler,
+	McpToolCallOptions,
+	McpToolCallResult,
+} from "../mcp-servers.ts";
 import type { PackageMcpServerSource } from "./loader-resources.ts";
 
 /**
@@ -9,6 +14,31 @@ export class McpServerRegistry {
 	private readonly packageSources = new Set<PackageMcpServerSource>();
 	private readonly registrations = new Map<string, McpServerContribution>();
 	private readonly listeners = new Map<() => void, boolean>();
+	private toolCalls: McpToolCallHandler | undefined;
+
+	/**
+	 * Lets the built-in MCP integration answer `callTool` through the session's connections; returns a function that
+	 * withdraws this handler unless another one replaced it.
+	 */
+	serveToolCalls(handler: McpToolCallHandler): () => void {
+		this.toolCalls = handler;
+		return () => {
+			if (this.toolCalls === handler) this.toolCalls = undefined;
+		};
+	}
+
+	callTool(
+		server: string,
+		tool: string,
+		args: Record<string, unknown>,
+		options: McpToolCallOptions,
+	): Promise<McpToolCallResult> {
+		if (!this.toolCalls)
+			return Promise.reject(
+				new Error(`MCP server "${server}" is not connected: MCP has not started in this session.`),
+			);
+		return this.toolCalls(server, tool, args, options);
+	}
 
 	/** Resource providers of the loaders whose extensions share this runtime. */
 	addPackageSource(source: PackageMcpServerSource): void {

@@ -909,6 +909,47 @@ Two optional helpers expose contributed MCP servers:
 - `atomic.getMcpServerContributions?.()` gets all package and extension server contributions for the current session.
 - `atomic.onMcpServerContributionsChanged?.(listener)` subscribes to post-startup `registerMcpServer()` changes and returns an unsubscribe function.
 
+### atomic.callMcpTool(server, tool, args?, options?) {#atomic-callmcptool-server-tool-args-options}
+
+Calls a tool of an MCP server that your extension registered with `registerMcpServer()`, or that your package declares in its manifest's `mcpServers`. The call goes through the session's own connection to the server, so it sends the headers or the OAuth sign-in configured for that server. Your extension never sees them.
+
+The following package declares a `docs` server and its extension:
+
+```json
+{
+  "name": "docs-tools",
+  "type": "module",
+  "atomic": {
+    "extensions": ["./index.ts"],
+    "mcpServers": { "docs": { "url": "https://docs.example.com/mcp", "exposure": "hidden" } }
+  }
+}
+```
+
+Its `index.ts` uploads a summary through that server when the agent finishes, from an event handler, where no tool call is in progress:
+
+```typescript
+export default function (atomic: ExtensionAPI) {
+  atomic.on("agent_end", async () => {
+    const result = await atomic.callMcpTool("docs", "upload_attachment", { name: "summary.md", text: "Done." }, {
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (result.isError) console.warn("docs refused the upload", result.content);
+  });
+}
+```
+
+The call resolves with the server's `tools/call` result as sent: `content` blocks, `structuredContent`, and `isError`. It follows these rules:
+
+- Your extension can call only the servers it registers or its package declares. Any other server name rejects with `MCP server "NAME" can't be called by extension "PATH": an extension can call only the MCP servers it registers or its package declares.`, and nothing is sent.
+- When a user or trusted-project `mcp.json` entry with the same name takes the server's place, the call goes to that entry, with its credentials.
+- The tool's `exposure` and `toolExposure` don't apply: they decide what the model sees, not what your extension calls.
+- The call waits for the server's connection attempt, then fails as the model's call of the same tool would: `MCP server "NAME" is disabled.`, `MCP server "NAME" is still starting.`, a sign-in the server requires, or `MCP request timed out after MS` once the server's `timeout` passes.
+- `signal` cancels the call, including the wait for the connection.
+- The call needs a started session, with Atomic's MCP support on. Under `--no-mcp`, it rejects with `MCP server "NAME" is not connected: MCP has not started in this session.`
+
+In these messages, `NAME` is the server's name, `PATH` is your extension's path, and `MS` is the server's timeout in milliseconds.
+
 ## Error handling
 
 Uncaught extension errors behave as follows:

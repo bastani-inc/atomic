@@ -46,7 +46,7 @@ import type {
 	ToolInfo,
 } from "../../core/extensions/types.ts";
 import { markNativeMcpToolDefinition, matchesMcpDirectToolSelection } from "../../core/mcp-child-policy.ts";
-import { mcpNamespace } from "../../core/mcp-servers.ts";
+import { type McpToolCallHandler, mcpNamespace } from "../../core/mcp-servers.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import { sliceHead } from "../../core/tools/truncate.ts";
@@ -1697,7 +1697,29 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			);
 		};
 
+		/**
+		 * Answers an extension's `callMcpTool()` through the server's own connection, as the model's call of one of its
+		 * tools goes: after the server's connection attempt, with its timeout, and with the same errors. The server
+		 * named is the one the session uses: an `mcp.json` entry of that name takes the registered server's place.
+		 */
+		const callToolForExtension: McpToolCallHandler = async (name, tool, args, { signal }) => {
+			const named = () => servers.find((candidate) => mcpNamespace(candidate.entry.name) === mcpNamespace(name));
+			const found = named();
+			if (!found) throw new Error(`MCP server "${name}" is not configured in this session.`);
+			if (!isEnabled(found)) throw new Error(`MCP server "${name}" is disabled.`);
+			await waitForServers([found], signal);
+			signal?.throwIfAborted();
+			const current = named();
+			if (!current || !isEnabled(current)) throw new Error(`MCP server "${name}" is disabled.`);
+			const connection = current.connection;
+			if (!connection) throw new Error(`MCP server "${name}" is still starting.`);
+			return connection.callTool(tool, args, { signal, timeoutMs: mcpRequestTimeoutMs(current.entry.config) });
+		};
+		let stopServingToolCalls: (() => void) | undefined;
+
 		atomic.on("session_start", async (_event, ctx) => {
+			stopServingToolCalls?.();
+			stopServingToolCalls = atomic.serveMcpToolCalls?.(callToolForExtension);
 			const loaded = await (options.loadConfig ?? defaultLoadConfig)(ctx);
 			latestContext = ctx;
 			subagentMcpDirectTools = ctx.subagentPolicy?.mcpDirectTools;
@@ -1915,6 +1937,8 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		});
 
 		atomic.on("session_shutdown", async () => {
+			stopServingToolCalls?.();
+			stopServingToolCalls = undefined;
 			session.abort();
 			const closing = connections();
 			// The retiring registry is discarded. Do not register hidden tools or call a

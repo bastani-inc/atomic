@@ -5,7 +5,13 @@ import { canonicalEventBusFor, type EventBus, registerCanonicalEventBus } from "
 import type { ExecOptions } from "../exec.ts";
 import { execCommand } from "../exec.ts";
 import { getNativeMcpToolIdentity, markNativeMcpToolDefinition } from "../mcp-child-policy.ts";
-import type { McpServerConfig, McpServerContribution } from "../mcp-servers.ts";
+import type {
+	McpServerConfig,
+	McpServerContribution,
+	McpToolCallHandler,
+	McpToolCallOptions,
+	McpToolCallResult,
+} from "../mcp-servers.ts";
 import { lifecycleScopeForOwner } from "../session-lifecycle-scope.ts";
 import { drainSessionWork, hasCallingSessionWork, trackSessionWork } from "../session-lifecycle-work.ts";
 import { checkedCustomMessage, checkedCustomType, checkedLabel } from "../session-manager-entries.ts";
@@ -379,6 +385,37 @@ export function createExtensionAPI(
 		getMcpServerContributions() {
 			assertActive(true);
 			return runtime.mcpServerRegistry.list();
+		},
+
+		callMcpTool(
+			server: string,
+			tool: string,
+			args: Record<string, unknown> = {},
+			options: McpToolCallOptions = {},
+		): Promise<McpToolCallResult> {
+			assertActive();
+			// An extension reaches only the servers it registered, or that its own package declares in its manifest.
+			const contribution = runtime.mcpServerRegistry.list().find((candidate) => candidate.name === server);
+			const owned =
+				contribution !== undefined &&
+				(contribution.origin === "extension"
+					? contribution.sourceInfo.path === extension.sourceInfo.path
+					: contribution.sourceInfo.origin === "package" &&
+						extension.sourceInfo.origin === "package" &&
+						contribution.sourceInfo.source === extension.sourceInfo.source);
+			if (!owned) {
+				return Promise.reject(
+					new Error(
+						`MCP server "${server}" can't be called by extension "${extension.path}": an extension can call only the MCP servers it registers or its package declares.`,
+					),
+				);
+			}
+			return trackAPIWork(() => runtime.mcpServerRegistry.callTool(server, tool, args, options));
+		},
+
+		serveMcpToolCalls(handler: McpToolCallHandler) {
+			assertActive(true);
+			return runtime.mcpServerRegistry.serveToolCalls(handler);
 		},
 
 		onMcpServerContributionsChanged(listener: () => void) {
