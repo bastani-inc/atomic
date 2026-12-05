@@ -16,6 +16,7 @@ import {
 	dataObjectKey,
 	gcLockObjectKey,
 	manifestObjectKey,
+	type SnapshotDeleteTarget,
 	type SnapshotObjectMeta,
 	type SnapshotObjectStore,
 } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
@@ -499,6 +500,50 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		assert.equal(pub.dedupedBlobs, 1);
 		assert.equal(pub.restampedBlobs, 1, "expected post-manifest re-stamp because m(t5) - lastModified(t1) = 4 >= 2");
 		assert.deepEqual(await base.get(key, { expectedSha256: hash }), data);
+	});
+
+	it("re-stamps an object 1800 s old after the manifest even when the save was given a longer grace", async () => {
+		const root = join(tempDir, "store");
+		const base = new LocalSnapshotObjectStore(root);
+		const data = new TextEncoder().encode("blob uploaded early in a slow save");
+		const hash = sha256Bytes(data);
+		const uploadedAt = Math.floor(Date.now() / 1000) * 1000;
+		let storeClockMs = uploadedAt;
+		const clockedStore: SnapshotObjectStore = {
+			storageType: base.storageType,
+			url: base.url,
+			putIfAbsent: async (k, s, o) => {
+				const res = await base.putIfAbsent(k, s, o);
+				if (k.startsWith("data/")) {
+					// The save stalls for 1801 s between its upload and its manifest.
+					storeClockMs = uploadedAt + 1_801_000;
+					return { ...res, lastModified: new Date(uploadedAt), storeNow: new Date(uploadedAt) };
+				}
+				return { ...res, storeNow: new Date(storeClockMs) };
+			},
+			head: async (k, o) => {
+				const res = await base.head(k, o);
+				return res === undefined ? undefined : { ...res, storeNow: new Date(storeClockMs) };
+			},
+			get: (k, o) => base.get(k, o),
+			getToFile: (k, d, o) => base.getToFile(k, d, o),
+			listPage: (p, o) => base.listPage(p, o),
+			list: (p, o) => base.list(p, o),
+			deleteMany: (k, o) => base.deleteMany(k, o),
+			touch: (k, o) => base.touch(k, o),
+			getHead: (c, o) => base.getHead(c, o),
+			compareAndSwapHead: (c, n, o) => base.compareAndSwapHead(c, n, o),
+			close: () => base.close(),
+		};
+
+		const pub = await publishSnapshot(clockedStore, {
+			snapshotId: "slow-save",
+			blobs: [{ sha256: hash, size: data.byteLength, source: data }],
+			manifestBytes: new TextEncoder().encode(JSON.stringify({ version: 2, blobs: [hash] })),
+			graceSeconds: 7200,
+		});
+		assert.equal(pub.uploadedBlobs, 1);
+		assert.equal(pub.restampedBlobs, 1, "a collector may use the 1800 s floor, so the save re-stamps after 1800 s");
 	});
 
 	it("publishSnapshot uploads blobs with bounded concurrency and writes the manifest strictly last", async () => {
@@ -1162,10 +1207,287 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 			assert.deepEqual(await lockFolderEntries(root), []);
 		});
 
+		it("never lets an ETag that a re-stamp keeps decide a fenced delete", async () => {
+			const root = join(tempDir, "store");
+			const store = new LocalSnapshotObjectStore(root);
+			const { orphanKey } = await seedLiveAndOrphan(root, store);
+			// Like unencrypted S3: every version reports the same ETag, and the server lets If-Match decide when it is sent.
+			const listPage = store.listPage.bind(store);
+			store.listPage = async (prefix, options) => {
+				const page = await listPage(prefix, options);
+				return { ...page, objects: page.objects.map((o) => ({ ...o, etag: '"stable"' })) };
+			};
+			const head = store.head.bind(store);
+			store.head = async (key, options) => {
+				const meta = await head(key, options);
+				return meta === undefined ? undefined : { ...meta, etag: '"stable"' };
+			};
+			const deleteMany = store.deleteMany.bind(store);
+			store.deleteMany = async (targets, options) => {
+				if (targets.some((t) => typeof t !== "string" && t.key === orphanKey)) {
+					// A save reuses the orphan just before the collector's delete arrives.
+					await store.touch(orphanKey);
+				}
+				const evaluated = targets.map((t) =>
+					typeof t === "string" || t.ifMatchEtag === undefined
+						? t
+						: t.ifMatchEtag === '"stable"'
+							? t.key
+							: { key: t.key, ifMatchEtag: t.ifMatchEtag },
+				);
+				return deleteMany(evaluated, options);
+			};
+
+			const swept = await collectSnapshotStoreGarbage(store, { graceSeconds: 3600 });
+			assert.deepEqual(swept.skippedPrecondition, [orphanKey]);
+			assert.ok(await store.head(orphanKey), "the object a save reused survives");
+		});
+
+		it("releases its lock and removes its check object when the collection fails or is cancelled", async () => {
+			const root = join(tempDir, "store");
+			const store = new LocalSnapshotObjectStore(root);
+			await seedLiveAndOrphan(root, store);
+
+			const listPage = store.listPage.bind(store);
+			store.listPage = async (prefix, options) => {
+				if (prefix.startsWith("locks/probe-")) throw new Error("listing failed");
+				return listPage(prefix, options);
+			};
+			await assert.rejects(() => collectSnapshotStoreGarbage(store, { graceSeconds: 3600 }), /listing failed/u);
+			assert.deepEqual(await lockFolderEntries(root), [], "the lock is released after a failure");
+			store.listPage = listPage;
+
+			const controller = new AbortController();
+			const putIfAbsent = store.putIfAbsent.bind(store);
+			store.putIfAbsent = async (key, source, options) => {
+				const result = await putIfAbsent(key, source, options);
+				if (key.startsWith("locks/probe-")) controller.abort(new Error("cancelled"));
+				return result;
+			};
+			await assert.rejects(() =>
+				collectSnapshotStoreGarbage(store, { graceSeconds: 3600, signal: controller.signal }),
+			);
+			assert.deepEqual(
+				await lockFolderEntries(root),
+				[],
+				"the lock and the check object are removed after a cancel",
+			);
+		});
+
+		it("never reports a store as unprotected when its check object vanishes, and retries the check once", async () => {
+			const root = join(tempDir, "store");
+			const store = new LocalSnapshotObjectStore(root);
+			const { orphanKey } = await seedLiveAndOrphan(root, store);
+			const touch = store.touch.bind(store);
+			let vanishings = 1;
+			store.touch = async (key, options) => {
+				if (key.startsWith("locks/probe-") && vanishings > 0) {
+					// Another collector removes the check object while this one is stalled.
+					vanishings -= 1;
+					await store.deleteMany([key]);
+				}
+				return touch(key, options);
+			};
+
+			const swept = await collectSnapshotStoreGarbage(store, { graceSeconds: 3600 });
+			assert.deepEqual(swept.deleted, [orphanKey], "one interrupted check is retried and then passes");
+
+			const { orphanKey: secondOrphan } = await seedLiveAndOrphan(root, store);
+			vanishings = 2;
+			await assert.rejects(
+				() => collectSnapshotStoreGarbage(store, { graceSeconds: 3600 }),
+				(err: unknown) => err instanceof SnapshotStoreError && err.code === "gc-active" && err.retryable,
+			);
+			assert.ok(await store.head(secondOrphan), "an interrupted check deletes nothing");
+			assert.deepEqual(await lockFolderEntries(root), []);
+		});
+
+		it("keeps a stale check object while the collector that owns it still holds its lock", async () => {
+			const root = join(tempDir, "store");
+			const store = new LocalSnapshotObjectStore(root);
+			const ownerId = "11111111-1111-4111-8111-111111111111";
+			const json = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
+			const lock = json({
+				version: 1,
+				gcId: ownerId,
+				createdAt: new Date().toISOString(),
+				expiresAt: new Date(Date.now() + 600_000).toISOString(),
+			});
+			await store.putIfAbsent(gcLockObjectKey(ownerId), lock, { sha256: sha256Bytes(lock), size: lock.byteLength });
+			const probeKey = `locks/probe-${ownerId}-1.json`;
+			const probe = json({});
+			await store.putIfAbsent(probeKey, probe, { sha256: sha256Bytes(probe), size: probe.byteLength });
+			await backdateLocalFile(root, probeKey, 3600);
+
+			await collectSnapshotStoreGarbage(store, { graceSeconds: 3600, lockTtlSeconds: 900 });
+			assert.ok(await store.head(probeKey), "the owner's check object is left to its owner");
+		});
+
+		it("stops before deleting anything when a lock listing returns a key outside its prefix", async () => {
+			const root = join(tempDir, "store");
+			const store = new LocalSnapshotObjectStore(root);
+			const { liveKey } = await seedLiveAndOrphan(root, store);
+			const listPage = store.listPage.bind(store);
+			store.listPage = async (prefix, options) => {
+				const page = await listPage(prefix, options);
+				if (!prefix.startsWith("locks/probe-")) return page;
+				const live = await store.head(liveKey);
+				assert.ok(live);
+				return { ...page, objects: [...page.objects, { ...live, lastModified: new Date(0) }] };
+			};
+
+			await assert.rejects(
+				() => collectSnapshotStoreGarbage(store, { graceSeconds: 3600 }),
+				(err: unknown) => err instanceof SnapshotStoreError && err.code === "corrupt",
+			);
+			assert.ok(await store.head(liveKey), "a key outside the listed prefix is never deleted");
+			assert.deepEqual(await lockFolderEntries(root), []);
+		});
+
+		it("treats a check that ends after the collector's lock expired as interrupted", async () => {
+			const root = join(tempDir, "store");
+			const store = new LocalSnapshotObjectStore(root);
+			const { orphanKey } = await seedLiveAndOrphan(root, store);
+			const realNow = performance.now.bind(performance);
+			let stalledMs = 0;
+			const now = vi.spyOn(performance, "now").mockImplementation(() => realNow() + stalledMs);
+			const deleteMany = store.deleteMany.bind(store);
+			store.deleteMany = async (targets, options) => {
+				if (targets.some((t) => typeof t !== "string" && t.key.startsWith("locks/probe-"))) {
+					// The collector stalls longer than its lock TTL right at the check's delete.
+					stalledMs += 901_000;
+				}
+				return deleteMany(targets, options);
+			};
+			try {
+				await assert.rejects(
+					() => collectSnapshotStoreGarbage(store, { graceSeconds: 3600, lockTtlSeconds: 900 }),
+					(err: unknown) => err instanceof SnapshotStoreError && err.code === "gc-active",
+				);
+			} finally {
+				now.mockRestore();
+			}
+			assert.ok(await store.head(orphanKey));
+		});
+
+		it("releases its lock when cancelled while another collector holds an earlier lock", async () => {
+			const root = join(tempDir, "store");
+			const store = new LocalSnapshotObjectStore(root);
+			const earlier = gcLockObjectKey("--earlier");
+			const lock = new TextEncoder().encode(
+				JSON.stringify({
+					version: 1,
+					gcId: "--earlier",
+					createdAt: new Date().toISOString(),
+					expiresAt: new Date(Date.now() + 600_000).toISOString(),
+				}),
+			);
+			await store.putIfAbsent(earlier, lock, { sha256: sha256Bytes(lock), size: lock.byteLength });
+			const controller = new AbortController();
+			const listPage = store.listPage.bind(store);
+			store.listPage = async (prefix, options) => {
+				const page = await listPage(prefix, options);
+				if (prefix === "locks/gc-") controller.abort(new Error("cancelled"));
+				return page;
+			};
+
+			await collectSnapshotStoreGarbage(store, { graceSeconds: 3600, signal: controller.signal }).catch(() => {});
+			assert.deepEqual(await lockFolderEntries(root), ["gc---earlier.json"]);
+		});
+
+		it("stops before deleting anything when the data listing returns a key outside data/sha256/", async () => {
+			const root = join(tempDir, "store");
+			const store = new LocalSnapshotObjectStore(root);
+			await seedLiveAndOrphan(root, store);
+			const manifestKey = manifestObjectKey("fence-snap-1");
+			const listPage = store.listPage.bind(store);
+			store.listPage = async (prefix, options) => {
+				const page = await listPage(prefix, options);
+				if (prefix !== "data/sha256/") return page;
+				const manifest = await store.head(manifestKey);
+				assert.ok(manifest);
+				return { ...page, objects: [...page.objects, { ...manifest, lastModified: new Date(0) }] };
+			};
+
+			await assert.rejects(
+				() => collectSnapshotStoreGarbage(store, { graceSeconds: 3600 }),
+				(err: unknown) => err instanceof SnapshotStoreError && err.code === "corrupt",
+			);
+			assert.ok(await store.head(manifestKey), "a manifest listed as data is never deleted");
+		});
+
+		it("sends data deletes and manifest prunes with only the time or version condition, never an If-Match beside it", async () => {
+			const root = join(tempDir, "store");
+			const store = new LocalSnapshotObjectStore(root);
+			const publishGeneration = async (generation: number, payload: string) => {
+				const data = new TextEncoder().encode(payload);
+				const hash = sha256Bytes(data);
+				const snapshotId = `snap-shape-${generation}`;
+				await publishSnapshot(store, {
+					snapshotId,
+					blobs: [{ sha256: hash, size: data.byteLength, source: data }],
+					manifestBytes: new TextEncoder().encode(
+						JSON.stringify({
+							version: 3,
+							chain: "chain-shape",
+							snapshotId,
+							generation,
+							blobs: [dataObjectKey(hash)],
+						}),
+					),
+					chain: {
+						chainId: "chain-shape",
+						writerId: "w",
+						baseFingerprint: "f",
+						expectedHeadGeneration: generation - 1,
+					},
+				});
+				return { key: dataObjectKey(hash), manifestKey: manifestObjectKey(snapshotId) };
+			};
+			const gen1 = await publishGeneration(1, "shape: only generation one");
+			await publishGeneration(2, "shape: generation two");
+			await backdateLocalFile(root, gen1.key, 7200);
+			await backdateLocalFile(root, gen1.manifestKey, 7200);
+
+			// Report the version tokens a GCS-style store lists, so the collector has an ETag and a generation to choose from.
+			const listPage = store.listPage.bind(store);
+			store.listPage = async (prefix, options) => {
+				const page = await listPage(prefix, options);
+				return {
+					...page,
+					objects: page.objects.map((o) => ({ ...o, etag: '"v1"', generation: "7", metageneration: "1" })),
+				};
+			};
+			const sent: SnapshotDeleteTarget[] = [];
+			const deleteMany = store.deleteMany.bind(store);
+			store.deleteMany = async (targets, options) => {
+				sent.push(...targets.filter((t) => typeof t !== "string" && !t.key.startsWith("locks/")));
+				const local = targets.map((t) =>
+					typeof t === "string" ? t : { key: t.key, ifUnmodifiedSince: t.ifUnmodifiedSince },
+				);
+				return deleteMany(local, options);
+			};
+
+			const swept = await collectSnapshotStoreGarbage(store, { graceSeconds: 3600 });
+			assert.deepEqual(swept.deleted, [gen1.key]);
+			assert.deepEqual(swept.prunedManifests, [gen1.manifestKey]);
+			assert.deepEqual(
+				sent.map((t) => (typeof t === "string" ? t : t.key)).sort(),
+				[gen1.key, gen1.manifestKey].sort(),
+			);
+			for (const target of sent) {
+				assert.ok(typeof target !== "string");
+				assert.equal(target.ifMatchEtag, undefined, `${target.key} must not carry If-Match`);
+				assert.ok(target.ifUnmodifiedSince instanceof Date, `${target.key} carries the time condition`);
+				assert.equal(target.ifGenerationMatch, "7");
+				assert.equal(target.ifMetagenerationMatch, "1");
+			}
+		});
+
 		it("removes a check object that an interrupted collection left behind once it is older than the lock TTL", async () => {
 			const root = join(tempDir, "store");
 			const store = new LocalSnapshotObjectStore(root);
-			const leftover = "locks/probe-00000000-0000-4000-8000-000000000000.json";
+			const leftover = "locks/probe-00000000-0000-4000-8000-000000000000-1.json";
 			const bytes = new TextEncoder().encode("{}");
 			await store.putIfAbsent(leftover, bytes, { sha256: sha256Bytes(bytes), size: bytes.byteLength });
 			await backdateLocalFile(root, leftover, 3600);

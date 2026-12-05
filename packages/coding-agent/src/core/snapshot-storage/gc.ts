@@ -52,7 +52,9 @@ const HEAD_OBJECT_KEY = /^heads\/([A-Za-z0-9._-]+)\.json$/u;
 const MANIFEST_OBJECT_KEY = /^manifests\/[A-Za-z0-9._-]+\.json$/u;
 const BASE_OBJECT_KEY = /^bases\/[A-Za-z0-9._-]+\.json$/u;
 const GC_LOCK_OBJECT_KEY = /^locks\/gc-[A-Za-z0-9._-]+\.json$/u;
-const DELETE_FENCE_PROBE_OBJECT_KEY = /^locks\/probe-[A-Za-z0-9._-]+\.json$/u;
+/** A probe key carries its collector's lock ID and the attempt number. */
+const DELETE_FENCE_PROBE_OBJECT_KEY = /^locks\/probe-([A-Za-z0-9._-]+)-[12]\.json$/u;
+const GC_LOCK_PREFIX = "locks/gc-";
 
 /** The manifest key a snapshot id read from storage names, or `undefined` when the id is malformed. */
 function canonicalManifestKey(snapshotId: unknown): string | undefined {
@@ -128,6 +130,11 @@ export interface PublishSnapshotOptions {
 	readonly blobs: readonly PublishSnapshotBlobInput[];
 	readonly manifestBytes: Uint8Array;
 	readonly chain?: PublishSnapshotChainInput;
+	/**
+	 * Collector grace this save protects against. After the manifest, the save re-stamps every object at least half
+	 * this old, and never waits longer than half the default (1800 s), the shortest grace a collector accepts while
+	 * saves run. Default 3600 s.
+	 */
 	readonly graceSeconds?: number;
 	/** Maximum concurrent blob uploads / re-stamps. Default 32. */
 	readonly concurrency?: number;
@@ -322,7 +329,7 @@ function extractBaseCompactKey(recordBytes: Uint8Array, storageUrl = "", key = "
  * 1. Uploads every data object and re-stamps any deduped object (`created: false`).
  * 2. Writes the immutable manifest last and records the manifest store clock `m`.
  * 3. Re-stamps (or re-creates if gone) any blob whose last put/touch store time `τ` has
- *    `m - τ >= graceSeconds / 2`, closing slow-writer stalls against concurrent GC.
+ *    `m - τ >= min(graceSeconds, DEFAULT_SNAPSHOT_GRACE_SECONDS) / 2`, closing slow-writer stalls against concurrent GC.
  * 4. Conditionally advances the chain head (one writer wins), if a chain is provided.
  */
 export async function publishSnapshot(
@@ -330,7 +337,7 @@ export async function publishSnapshot(
 	options: PublishSnapshotOptions,
 ): Promise<PublishSnapshotResult> {
 	const graceSeconds = options.graceSeconds ?? DEFAULT_SNAPSHOT_GRACE_SECONDS;
-	const halfGraceMs = Math.floor((Math.max(0, graceSeconds) * 1000) / 2);
+	const halfGraceMs = Math.floor((Math.min(Math.max(0, graceSeconds), DEFAULT_SNAPSHOT_GRACE_SECONDS) * 1000) / 2);
 	const concurrency = options.concurrency ?? DEFAULT_PUBLISH_CONCURRENCY;
 	if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
 		throw new SnapshotStoreError({
@@ -573,58 +580,75 @@ function storeKindLabel(url: string): string {
 	return "storage";
 }
 
-type DeleteFenceVerdict = { readonly enforced: true } | { readonly enforced: false; readonly reason: string };
+type DeleteFenceVerdict =
+	| { readonly outcome: "enforced" }
+	| { readonly outcome: "not-enforced"; readonly reason: string }
+	| { readonly outcome: "interrupted" };
 
 /**
- * Checks on a probe object whether the store refuses a delete whose precondition a re-stamp made stale. The probe
- * conditions its delete only on what every re-stamp changes on every backend (store time, and the GCS
- * metageneration), never on the ETag, which a re-stamp keeps on unencrypted S3 objects.
+ * The delete preconditions a collector sends on a store that refuses a stale delete: the store time (S3, Azure, local
+ * folders) and, on GCS, the generation and metageneration. Never the ETag: a re-stamp keeps the ETag of an
+ * unencrypted S3 object, and HTTP lets a server ignore a time condition when an `If-Match` is also present.
  */
-async function probeDeleteFence(store: SnapshotObjectStore, signal?: AbortSignal): Promise<DeleteFenceVerdict> {
-	const probeKey = `${DELETE_FENCE_PROBE_PREFIX}${randomUUID()}.json`;
+function fencedDeleteTarget(meta: SnapshotObjectMeta): SnapshotDeleteTarget {
+	return {
+		key: meta.key,
+		ifUnmodifiedSince: meta.lastModified,
+		...(meta.generation === undefined ? {} : { ifGenerationMatch: meta.generation }),
+		...(meta.metageneration === undefined ? {} : { ifMetagenerationMatch: meta.metageneration }),
+	};
+}
+
+/**
+ * Checks on a probe object whether the store refuses a delete whose precondition a re-stamp made stale, sending
+ * exactly the preconditions that the collector's own deletes send (`fencedDeleteTarget`). The probe key carries the
+ * collector's lock ID, so other collectors leave it alone while that lock is live. A probe that vanishes before its
+ * delete proves nothing either way and reports `interrupted`, and so does a check that ends after the collector's lock
+ * expired (`lockDeadlineMs`, on `performance.now()`), because another collector may then have removed the probe.
+ */
+async function probeDeleteFence(
+	store: SnapshotObjectStore,
+	gcId: string,
+	attempt: 1 | 2,
+	lockDeadlineMs: number,
+	signal?: AbortSignal,
+): Promise<DeleteFenceVerdict> {
+	const probeKey = `${DELETE_FENCE_PROBE_PREFIX}${gcId}-${attempt}.json`;
 	const bytes = new TextEncoder().encode(JSON.stringify({ version: 1, purpose: "garbage-collection delete check" }));
-	await store.putIfAbsent(probeKey, bytes, {
-		sha256: sha256Bytes(bytes),
-		size: bytes.byteLength,
-		contentType: "application/json",
-		signal,
-	});
 	try {
+		await store.putIfAbsent(probeKey, bytes, {
+			sha256: sha256Bytes(bytes),
+			size: bytes.byteLength,
+			contentType: "application/json",
+			signal,
+		});
 		await sleepAbortable(DELETE_FENCE_PROBE_WAIT_MS, signal);
 		const before = await store.head(probeKey, { signal });
-		if (before === undefined || !(await store.touch(probeKey, { signal }))) {
-			return { enforced: false, reason: "the check object disappeared before it could be re-stamped" };
-		}
-		const res = await store.deleteMany(
-			[
-				{
-					key: probeKey,
-					ifUnmodifiedSince: before.lastModified,
-					...(before.metageneration === undefined ? {} : { ifMetagenerationMatch: before.metageneration }),
-				},
-			],
-			{ signal },
-		);
-		if (res.skippedPrecondition.includes(probeKey)) return { enforced: true };
+		if (before === undefined || !(await store.touch(probeKey, { signal }))) return { outcome: "interrupted" };
+		if ((await store.head(probeKey, { signal })) === undefined) return { outcome: "interrupted" };
+		const res = await store.deleteMany([fencedDeleteTarget(before)], { signal });
+		if (performance.now() > lockDeadlineMs) return { outcome: "interrupted" };
+		if (res.skippedPrecondition.includes(probeKey)) return { outcome: "enforced" };
 		if (res.deleted.includes(probeKey)) {
 			return {
-				enforced: false,
+				outcome: "not-enforced",
 				reason: "it deleted a re-stamped object using a precondition read before the re-stamp",
 			};
 		}
 		const failure = res.failed.find((f) => f.key === probeKey);
 		return {
-			enforced: false,
+			outcome: "not-enforced",
 			reason: `it rejected a delete conditioned on the object's last-modified time (${failure?.message ?? "no answer"})`,
 		};
 	} finally {
-		await store.deleteMany([probeKey], { signal }).catch(() => {});
+		// Not tied to the caller's signal, so an aborted collection still removes its probe.
+		await store.deleteMany([probeKey]).catch(() => {});
 	}
 }
 
 /**
  * Lists every object under `prefix` with the store's clock: the first page's Date header, or else the newest
- * listed Last-Modified. Both are at most the store's true time, so grace and lock-expiry checks err toward
+ * listed Last-Modified. A listing that returns a key outside `prefix` stops the collection. Both are at most the store's true time, so grace and lock-expiry checks err toward
  * keeping objects. The local clock is never used, since it can run ahead of the store's.
  */
 async function listAllWithStoreClock(
@@ -637,6 +661,18 @@ async function listAllWithStoreClock(
 	let storeNow: Date | undefined;
 	for (;;) {
 		const page = await store.listPage(prefix, { cursor, signal });
+		const stray = page.objects.find((object) => !object.key.startsWith(prefix));
+		if (stray !== undefined) {
+			throw new SnapshotStoreError({
+				code: "corrupt",
+				storageUrl: store.url,
+				key: stray.key,
+				operation: "collectGarbage",
+				summary: `Listing "${prefix}" returned "${stray.key}", which is outside that prefix`,
+				hint: "Garbage collection stopped before deleting anything. Check the storage endpoint and prefix.",
+				retryable: false,
+			});
+		}
 		storeNow ??= page.storeNow;
 		objects.push(...page.objects);
 		if (page.nextCursor === undefined) break;
@@ -691,105 +727,125 @@ export async function collectSnapshotStoreGarbage(
 	const lockTtlSeconds = Math.max(10, options.lockTtlSeconds ?? DEFAULT_GC_LOCK_TTL_SECONDS);
 
 	let ownLockKey: string | undefined;
-
-	// Step 1: Operator-vs-operator GC lock (skipped in dry-run).
-	if (!dryRun) {
-		const gcId = randomUUID();
-		ownLockKey = gcLockObjectKey(gcId);
-		const nowMs = Date.now();
-		const payload: GcLockPayload = {
-			version: 1,
-			gcId,
-			createdAt: new Date(nowMs).toISOString(),
-			expiresAt: new Date(nowMs + lockTtlSeconds * 1000).toISOString(),
-		};
-		const bytes = new TextEncoder().encode(JSON.stringify(payload));
-		await store.putIfAbsent(ownLockKey, bytes, {
-			sha256: sha256Bytes(bytes),
-			size: bytes.byteLength,
-			contentType: "application/json",
-			signal: options.signal,
-		});
-
-		const { objects: locks, storeNow } = await listAllWithStoreClock(store, "locks/gc-", options.signal);
-		const expiredLocks: string[] = [];
-		let competingLock: string | undefined;
-
-		// A lock expires on the store clock: its Last-Modified plus the shorter of our TTL and the TTL its holder
-		// chose (expiresAt - createdAt, a duration on the holder's own clock, so skew cancels out).
-		const storeNowMs = storeNow?.getTime();
-		for (const lockMeta of locks) {
-			if (lockMeta.key === ownLockKey || !GC_LOCK_OBJECT_KEY.test(lockMeta.key)) continue;
-			const lockAgeMs = storeNowMs === undefined ? 0 : storeNowMs - lockMeta.lastModified.getTime();
-			let expired = lockAgeMs >= lockTtlSeconds * 1000;
-			if (!expired) {
-				const raw = await store.get(lockMeta.key, { signal: options.signal }).catch(() => undefined);
-				if (raw !== undefined) {
-					try {
-						const parsed = JSON.parse(new TextDecoder().decode(raw)) as Partial<GcLockPayload>;
-						const holderTtlMs =
-							typeof parsed.expiresAt === "string" && typeof parsed.createdAt === "string"
-								? Date.parse(parsed.expiresAt) - Date.parse(parsed.createdAt)
-								: Number.NaN;
-						if (!Number.isNaN(holderTtlMs) && lockAgeMs >= holderTtlMs) {
-							expired = true;
-						}
-					} catch {
-						// Treat unparseable lock older than TTL as stale; otherwise respect it conservatively.
-					}
-				}
-			}
-			if (expired) {
-				expiredLocks.push(lockMeta.key);
-			} else if (lockMeta.key < ownLockKey) {
-				competingLock = lockMeta.key;
-			}
-		}
-
-		// Probe objects an interrupted collection left behind expire like locks (never when the store clock is unknown).
-		const { objects: probes } = await listAllWithStoreClock(store, DELETE_FENCE_PROBE_PREFIX, options.signal);
-		for (const probe of probes) {
-			if (
-				storeNowMs !== undefined &&
-				DELETE_FENCE_PROBE_OBJECT_KEY.test(probe.key) &&
-				probe.lastModified.getTime() <= storeNowMs - lockTtlSeconds * 1000
-			) {
-				expiredLocks.push(probe.key);
-			}
-		}
-
-		if (expiredLocks.length > 0) {
-			await store.deleteMany(expiredLocks, { signal: options.signal }).catch(() => {});
-		}
-		if (competingLock !== undefined) {
-			await store.deleteMany([ownLockKey], { signal: options.signal }).catch(() => {});
-			ownLockKey = undefined;
-			return {
-				status: "skipped",
-				skipReason: "active-gc",
-				dryRun: false,
-				manifestsScanned: 0,
-				headsScanned: 0,
-				dataObjectsScanned: 0,
-				liveObjects: 0,
-				candidateObjects: [],
-				deleted: [],
-				skippedPrecondition: [],
-				failed: [],
-				bytesReclaimed: 0,
-				storeNow,
-			};
-		}
-	}
+	let gcId: string | undefined;
+	let lockDeadlineMs = Number.POSITIVE_INFINITY;
 
 	try {
+		// Step 1: Operator-vs-operator GC lock (skipped in dry-run).
+		if (!dryRun) {
+			gcId = randomUUID();
+			ownLockKey = gcLockObjectKey(gcId);
+			const nowMs = Date.now();
+			const payload: GcLockPayload = {
+				version: 1,
+				gcId,
+				createdAt: new Date(nowMs).toISOString(),
+				expiresAt: new Date(nowMs + lockTtlSeconds * 1000).toISOString(),
+			};
+			const bytes = new TextEncoder().encode(JSON.stringify(payload));
+			lockDeadlineMs = performance.now() + lockTtlSeconds * 1000;
+			await store.putIfAbsent(ownLockKey, bytes, {
+				sha256: sha256Bytes(bytes),
+				size: bytes.byteLength,
+				contentType: "application/json",
+				signal: options.signal,
+			});
+
+			const { objects: locks, storeNow } = await listAllWithStoreClock(store, GC_LOCK_PREFIX, options.signal);
+			const expiredLocks: string[] = [];
+			const liveLockIds = new Set<string>();
+			let competingLock: string | undefined;
+
+			// A lock expires on the store clock: its Last-Modified plus the shorter of our TTL and the TTL its holder
+			// chose (expiresAt - createdAt, a duration on the holder's own clock, so skew cancels out).
+			const storeNowMs = storeNow?.getTime();
+			for (const lockMeta of locks) {
+				if (lockMeta.key === ownLockKey || !GC_LOCK_OBJECT_KEY.test(lockMeta.key)) continue;
+				const lockAgeMs = storeNowMs === undefined ? 0 : storeNowMs - lockMeta.lastModified.getTime();
+				let expired = lockAgeMs >= lockTtlSeconds * 1000;
+				if (!expired) {
+					const raw = await store.get(lockMeta.key, { signal: options.signal }).catch(() => undefined);
+					if (raw !== undefined) {
+						try {
+							const parsed = JSON.parse(new TextDecoder().decode(raw)) as Partial<GcLockPayload>;
+							const holderTtlMs =
+								typeof parsed.expiresAt === "string" && typeof parsed.createdAt === "string"
+									? Date.parse(parsed.expiresAt) - Date.parse(parsed.createdAt)
+									: Number.NaN;
+							if (!Number.isNaN(holderTtlMs) && lockAgeMs >= holderTtlMs) {
+								expired = true;
+							}
+						} catch {
+							// Treat unparseable lock older than TTL as stale; otherwise respect it conservatively.
+						}
+					}
+				}
+				if (expired) {
+					expiredLocks.push(lockMeta.key);
+				} else {
+					liveLockIds.add(lockMeta.key.slice(GC_LOCK_PREFIX.length, -".json".length));
+					if (lockMeta.key < ownLockKey) competingLock = lockMeta.key;
+				}
+			}
+
+			// Probe objects an interrupted collection left behind expire like locks, unless the collector that owns
+			// them still holds a live lock (never when the store clock is unknown).
+			const { objects: probes } = await listAllWithStoreClock(store, DELETE_FENCE_PROBE_PREFIX, options.signal);
+			for (const probe of probes) {
+				const owner = DELETE_FENCE_PROBE_OBJECT_KEY.exec(probe.key)?.[1];
+				if (
+					storeNowMs !== undefined &&
+					owner !== undefined &&
+					!liveLockIds.has(owner) &&
+					probe.lastModified.getTime() <= storeNowMs - lockTtlSeconds * 1000
+				) {
+					expiredLocks.push(probe.key);
+				}
+			}
+
+			if (expiredLocks.length > 0) {
+				await store.deleteMany(expiredLocks, { signal: options.signal }).catch(() => {});
+			}
+			if (competingLock !== undefined) {
+				return {
+					status: "skipped",
+					skipReason: "active-gc",
+					dryRun: false,
+					manifestsScanned: 0,
+					headsScanned: 0,
+					dataObjectsScanned: 0,
+					liveObjects: 0,
+					candidateObjects: [],
+					deleted: [],
+					skippedPrecondition: [],
+					failed: [],
+					bytesReclaimed: 0,
+					storeNow,
+				};
+			}
+		}
+
 		// Step 1b: Check that conditional deletes see a re-stamp before marking or deleting anything (skipped in dry-run).
 		// The verdict gates data deletes and manifest prunes alike.
 		let deleteFenceEnforced = true;
-		if (!dryRun) {
-			const verdict = await probeDeleteFence(store, options.signal);
-			deleteFenceEnforced = verdict.enforced;
-			if (!verdict.enforced && options.noActiveWriters !== true) {
+		if (!dryRun && gcId !== undefined) {
+			let verdict = await probeDeleteFence(store, gcId, 1, lockDeadlineMs, options.signal);
+			if (verdict.outcome === "interrupted") {
+				verdict = await probeDeleteFence(store, gcId, 2, lockDeadlineMs, options.signal);
+			}
+			if (verdict.outcome === "interrupted") {
+				throw new SnapshotStoreError({
+					code: "gc-active",
+					storageUrl: store.url,
+					operation: "collectGarbage",
+					summary:
+						"Garbage collection stopped: its check of this storage was interrupted twice because the check object disappeared",
+					hint: "Nothing was deleted. Another collector may be cleaning up at the same time; run garbage collection again.",
+					retryable: true,
+				});
+			}
+			deleteFenceEnforced = verdict.outcome === "enforced";
+			if (verdict.outcome === "not-enforced" && options.noActiveWriters !== true) {
 				throw new SnapshotStoreError({
 					code: "conditional-delete-unsupported",
 					storageUrl: store.url,
@@ -1115,14 +1171,17 @@ export async function collectSnapshotStoreGarbage(
 		}
 
 		// Step 5 (Rule 2): Conditional delete using the precondition tokens captured during scan.
-		const toDeleteTarget = (c: SnapshotObjectMeta): SnapshotDeleteTarget => ({
-			key: c.key,
-			...(c.etag === undefined ? {} : { ifMatchEtag: c.etag }),
-			...(c.generation === undefined ? {} : { ifGenerationMatch: c.generation }),
-			...(c.metageneration === undefined ? {} : { ifMetagenerationMatch: c.metageneration }),
-			// Amazon S3 general-purpose buckets reject a last-modified condition on delete; it is only sent where enforced.
-			...(deleteFenceEnforced ? { ifUnmodifiedSince: c.lastModified } : {}),
-		});
+		// Data deletes and manifest prunes send the same preconditions. Without the fence (noActiveWriters), deletes keep
+		// only the version conditions every store accepts; Amazon S3 general-purpose buckets reject the time condition.
+		const toDeleteTarget = (c: SnapshotObjectMeta): SnapshotDeleteTarget =>
+			deleteFenceEnforced
+				? fencedDeleteTarget(c)
+				: {
+						key: c.key,
+						...(c.etag === undefined ? {} : { ifMatchEtag: c.etag }),
+						...(c.generation === undefined ? {} : { ifGenerationMatch: c.generation }),
+						...(c.metageneration === undefined ? {} : { ifMetagenerationMatch: c.metageneration }),
+					};
 		const deleteTargets: SnapshotDeleteTarget[] = candidateList.map(toDeleteTarget);
 		const manifestDeleteTargets: SnapshotDeleteTarget[] = prunableManifestList.map(toDeleteTarget);
 
