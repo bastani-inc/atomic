@@ -295,6 +295,7 @@ Capture and durably upload a blockdiff snapshot of the active session's worktree
 
 - `reason` (optional): `"manual"` (default), `"release"`, or `"turn-end"`.
 - `stopBackgroundWork` (optional boolean): when `true`, stops background subagents and shells before capturing.
+- `newChain` (optional boolean): when `true`, starts a fresh chain at generation 1 when the prior chain head is missing from a new or cleared storage prefix (still refuses `chain-conflict` if a live head exists).
 - Refuses with `errorCode: "snapshot_error"` (`code: "busy"`) if a turn is currently streaming, or returns `data` matching `SnapshotSaveReport`. See [Worktree snapshots reference](/worktree-snapshots/reference).
 
 #### get_usage

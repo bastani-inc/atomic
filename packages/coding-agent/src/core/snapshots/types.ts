@@ -34,6 +34,7 @@ export type SnapshotErrorCode =
 	| "access-denied"
 	| "unreachable"
 	| "throttled"
+	| "no-chain"
 	| "chain-conflict"
 	| "base-unavailable"
 	| "wrong-base"
@@ -270,6 +271,7 @@ export interface SnapshotStatusReport {
 		readonly snapshotId: string;
 		readonly savedAt: string;
 		readonly generation: number;
+		readonly engine?: BlockdiffActiveEngine;
 		readonly omitted?: readonly SnapshotOmission[];
 	};
 	readonly configError?: {
@@ -298,6 +300,7 @@ export interface SnapshotSdkOptions {
 export interface SaveSnapshotOptions {
 	readonly cwd: string;
 	readonly chain?: string;
+	readonly newChain?: boolean;
 	readonly reason?: SnapshotSaveReason;
 	readonly snapshots?: SnapshotSdkOptions;
 	readonly agentDir?: string;
@@ -338,6 +341,7 @@ export interface AgentSessionSnapshotsHandle {
 	save(options?: {
 		readonly reason?: SnapshotSaveReason;
 		readonly stopBackgroundWork?: boolean;
+		readonly newChain?: boolean;
 		readonly signal?: AbortSignal;
 	}): Promise<SnapshotSaveReport>;
 	status(): Promise<SnapshotStatusReport>;

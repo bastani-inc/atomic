@@ -246,6 +246,7 @@ export function createRpcCommandHandler({
 						snapshotId: marker.snapshotId,
 						savedAt: marker.updatedAt,
 						generation: marker.generation,
+						...(marker.engine ? { engine: marker.engine } : {}),
 						...(marker.omitted && marker.omitted.length > 0 ? { omitted: marker.omitted } : {}),
 					};
 				}
@@ -916,9 +917,13 @@ export function createRpcCommandHandler({
 						"Invalid stopBackgroundWork option: expected boolean.",
 					);
 				}
+				if (command.newChain !== undefined && typeof command.newChain !== "boolean") {
+					return createRpcErrorResponse(id, "save_snapshot", "Invalid newChain option: expected boolean.");
+				}
 				const report = await session.snapshots.save({
 					reason,
 					stopBackgroundWork: command.stopBackgroundWork,
+					newChain: command.newChain,
 				});
 				if (!report.saved && report.error) {
 					return createRpcErrorResponse(id, "save_snapshot", report.error.message, report.error);

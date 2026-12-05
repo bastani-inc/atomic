@@ -199,12 +199,14 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 					await writeChainMarker(repo.gitDir, {
 						version: 1,
 						chain,
+						...(config.storage ? { storageUrl: config.storage } : {}),
 						generation,
 						snapshotId: manifest.snapshotId,
 						manifestSha256: headState.head.manifestSha256,
 						baseFingerprint: manifest.baseFingerprint,
 						head: manifest.head,
 						treeDigest: manifest.treeDigest,
+						engine: manifest.engine,
 						updatedAt: nowIso,
 						...(manifest.omitted && manifest.omitted.length > 0 ? { omitted: manifest.omitted } : {}),
 					});
@@ -476,12 +478,14 @@ export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOp
 		await writeChainMarker(repo.gitDir, {
 			version: 1,
 			chain,
+			...(config.storage ? { storageUrl: config.storage } : {}),
 			generation: claimedGeneration,
 			snapshotId: manifest.snapshotId,
 			manifestSha256: headState.head.manifestSha256,
 			baseFingerprint: manifest.baseFingerprint,
 			head: manifest.head,
 			treeDigest: manifest.treeDigest,
+			engine: manifest.engine,
 			updatedAt: claimTimeIso,
 			...(manifest.omitted && manifest.omitted.length > 0 ? { omitted: manifest.omitted } : {}),
 		});

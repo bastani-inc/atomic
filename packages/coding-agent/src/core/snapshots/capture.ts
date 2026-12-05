@@ -48,7 +48,7 @@ import {
 	materializeRawHeadBlob,
 	runGitAsync,
 } from "./git-base.js";
-import { readChainMarker, readRestoreMarker, writeChainMarker } from "./markers.js";
+import { chainMarkerPath, readChainMarker, readRestoreMarker, writeChainMarker } from "./markers.js";
 import { compileSnapshotPathPolicy, formatCapOmissionMessage, isSafeRepoRelPath } from "./policy.js";
 import {
 	type BlockdiffManifestBundleRef,
@@ -144,16 +144,19 @@ export function resolveChainKey(options: {
 	readonly defaultChain?: string;
 	readonly markerChain?: string;
 	readonly mintIfMissing: boolean;
+	readonly forceNewRandom?: boolean;
 }): string {
 	const configured = options.config.chain?.trim();
 	if (configured) return configured;
 	const sessionDefault = options.defaultChain?.trim();
 	if (sessionDefault) return sessionDefault;
-	const fromMarker = options.markerChain?.trim();
-	if (fromMarker) return fromMarker;
+	if (!options.forceNewRandom) {
+		const fromMarker = options.markerChain?.trim();
+		if (fromMarker) return fromMarker;
+	}
 	if (options.mintIfMissing) return mintWorktreeChainId();
 	throw new SnapshotError({
-		code: "invalid-setting",
+		code: "no-chain",
 		message:
 			"This checkout has no snapshot chain yet. Pass --chain <id> (or set ATOMIC_SNAPSHOTS_CHAIN); `atomic snapshots status` or the `atomic snapshots save` output in the worktree you saved from prints it.",
 		retryable: false,
@@ -789,6 +792,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			defaultChain: options.defaultChain,
 			markerChain: localMarker?.chain,
 			mintIfMissing: true,
+			forceNewRandom: options.newChain === true,
 		});
 
 		// Never report a torn wake as saved (`NeverSavedFromTornRestore`).
@@ -871,11 +875,13 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				}
 			}
 		} else if (localMarker && localMarker.chain === chain && localMarker.generation > 0) {
-			throw new SnapshotError({
-				code: "chain-conflict",
-				message: `Chain "${chain}" head is missing from storage although this worktree holds generation ${localMarker.generation}.`,
-				retryable: false,
-			});
+			if (options.newChain !== true) {
+				throw new SnapshotError({
+					code: "chain-conflict",
+					message: `Chain "${chain}" head is missing from storage although this worktree holds generation ${localMarker.generation}. If this storage is new or was emptied on purpose, start a new chain: run \`atomic snapshots save --new-chain\` (or pass \`newChain: true\`), pass --chain <new id> (ATOMIC_SNAPSHOTS_CHAIN), or delete ${chainMarkerPath(scan.repo.gitDir)}.`,
+					retryable: false,
+				});
+			}
 		}
 
 		// Create temp staging directory on the worktree's filesystem if possible (so XFS reflinks stay same-device).
@@ -1170,12 +1176,14 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		await writeChainMarker(scan.repo.gitDir, {
 			version: 1,
 			chain,
+			...(config.storage ? { storageUrl: config.storage } : {}),
 			generation: nextGeneration,
 			snapshotId,
 			manifestSha256: published.manifestSha256,
 			baseFingerprint: scan.repo.baseFingerprint,
 			head: scan.repo.head,
 			treeDigest: scan.treeDigest,
+			engine: activeEngine,
 			updatedAt: createdAt,
 			...(wireCapOmitted.length > 0 ? { omitted: wireCapOmitted } : {}),
 		});
@@ -1286,6 +1294,7 @@ export async function snapshotStatusInternal(
 				snapshotId: marker.snapshotId,
 				savedAt: marker.updatedAt,
 				generation: marker.generation,
+				...(marker.engine ? { engine: marker.engine } : {}),
 				...(marker.omitted && marker.omitted.length > 0 ? { omitted: marker.omitted } : {}),
 			};
 		}

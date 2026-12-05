@@ -41,7 +41,7 @@ const HELP = `Usage:
   ${APP_NAME} snapshots on [--storage <url>] [--project]
   ${APP_NAME} snapshots off [--project]
   ${APP_NAME} snapshots storage <url> [--project]
-  ${APP_NAME} snapshots save [--chain <key>] [--storage <url>] [--credential-file <path>] [--engine <mode>] [--json]
+  ${APP_NAME} snapshots save [--chain <key>] [--new-chain] [--storage <url>] [--credential-file <path>] [--engine <mode>] [--json]
   ${APP_NAME} snapshots restore [--chain <key>] [--into <dir>] [--storage <url>] [--credential-file <path>] [--json]
   ${APP_NAME} snapshots collect [--dry-run] [--grace <seconds>] [--storage <url>] [--json]
 
@@ -247,7 +247,9 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 					`Snapshot storage: ${config.storage ?? "not configured"}${config.storage ? ` (${config.storageType}, from ${formatSnapshotSettingSource(config.storageSource, sourcePaths)})` : ""}`,
 				);
 				const engineSuffix = liveStatus.availableEngine
-					? `, active on ${liveStatus.fsType ?? "filesystem"}: ${liveStatus.availableEngine}`
+					? liveStatus.availableEngine === "metadata-only"
+						? `, on ${liveStatus.fsType ?? "filesystem"}: metadata-only when reflinked from base, otherwise content`
+						: `, on ${liveStatus.fsType ?? "filesystem"}: ${liveStatus.availableEngine}`
 					: "";
 				out(
 					`Engine: ${config.engine} (${formatSnapshotSettingSource(config.engineSource, sourcePaths)}${engineSuffix})`,
@@ -258,8 +260,9 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 				);
 				if (liveStatus.last) {
 					const omittedCount = liveStatus.last.omitted?.length ?? 0;
+					const enginePart = liveStatus.last.engine ? `, engine ${liveStatus.last.engine}` : "";
 					out(
-						`Last snapshot: ${liveStatus.last.snapshotId} (generation ${liveStatus.last.generation}, saved ${liveStatus.last.savedAt}${omittedCount > 0 ? `, partial: ${omittedCount} omitted` : ""})`,
+						`Last snapshot: ${liveStatus.last.snapshotId} (generation ${liveStatus.last.generation}${enginePart}, saved ${liveStatus.last.savedAt}${omittedCount > 0 ? `, partial: ${omittedCount} omitted` : ""})`,
 					);
 					if (liveStatus.last.omitted && liveStatus.last.omitted.length > 0) {
 						out(`Omitted from last snapshot (${liveStatus.last.omitted.length}):`);
@@ -444,6 +447,7 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 
 	if (subcommand === "save") {
 		let asJson = false;
+		let newChain = false;
 		let chainOverride: string | undefined;
 		let storageOverride: string | undefined;
 		let credFileOverride: string | undefined;
@@ -451,6 +455,7 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
 			if (arg === "--json") asJson = true;
+			else if (arg === "--new-chain") newChain = true;
 			else if (arg === "--chain" || arg === "--snapshots-chain" || arg === "--session") {
 				chainOverride = parseFlagValue(args, i, arg);
 				i += 1;
@@ -474,6 +479,7 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 
 		const report = await saveSnapshotInternal({
 			cwd: context.cwd,
+			newChain,
 			reason: "manual",
 			agentDir: context.agentDir,
 			env: context.env,
