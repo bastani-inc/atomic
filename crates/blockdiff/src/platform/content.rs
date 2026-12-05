@@ -481,12 +481,13 @@ pub(crate) const LINUX_XFS_SUPER_MAGIC: i64 = 0x5846_5342;
 pub(crate) const LINUX_BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
 pub(crate) const LINUX_TMPFS_MAGIC: i64 = 0x0102_1994;
 
-/// Returns whether sparse-hole skipping is permitted for `(os, linux_fs_magic)`.
+/// Returns whether sparse-hole skipping is permitted for `(os, linux_fs_magic)` without a probe.
 ///
 /// - Disabled unconditionally on macOS (GNU coreutils bug #61386: APFS `SEEK_DATA` can report
 ///   freshly written data as a hole).
-/// - Enabled on Linux only on allowlisted filesystems (`ext4`, `xfs`, `btrfs`, `tmpfs`) and only
-///   after flushing the descriptor with `fdatasync`/`fsync`.
+/// - Enabled on Linux without a probe on `ext4`, `xfs`, `btrfs` and `tmpfs`, after flushing the
+///   descriptor with `fdatasync`/`fsync`. Other Linux file systems are probed once per device by
+///   `prepare_linux_seek_data` unless `linux_seek_data_denied` rules them out.
 /// - Enabled on Windows via `FSCTL_QUERY_ALLOCATED_RANGES`.
 pub(crate) fn sparse_query_allowed(os: TargetOs, linux_fs_magic: Option<i64>) -> bool {
 	match os {
@@ -504,8 +505,150 @@ pub(crate) fn sparse_query_allowed(os: TargetOs, linux_fs_magic: Option<i64>) ->
 	}
 }
 
-/// Checks that `file` resides on an allowlisted Linux filesystem (`ext4`, `xfs`, `btrfs`, `tmpfs`)
-/// and flushes dirty page-cache data on the read-only descriptor before trusting `SEEK_DATA`.
+/// Linux file systems whose `SEEK_DATA`/`SEEK_HOLE` answers can change between a probe and a
+/// later read (ZFS's dirty-data hole reports, FUSE servers, NFS and SMB servers), so they are
+/// always read in full.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn linux_seek_data_denied(linux_fs_magic: i64) -> bool {
+	matches!(
+		linux_fs_magic,
+		0x2FC1_2FC1 // ZFS
+			| 0x6573_5546 // FUSE
+			| 0x6969 // NFS
+			| 0xFF53_4D42 // CIFS
+			| 0xFE53_4D42 // SMB2
+			| 0x517B // SMB
+	)
+}
+
+/// Layout of the probe file: data, a hole, data, then a trailing hole.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const SEEK_PROBE_DATA_LEN: i64 = 64 * 1024;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const SEEK_PROBE_SECOND_DATA: i64 = 1024 * 1024;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const SEEK_PROBE_FILE_LEN: i64 = 2 * 1024 * 1024;
+
+/// The two `lseek` questions the probe asks.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SeekTo {
+	Data,
+	Hole,
+}
+
+/// Whether `SEEK_DATA`/`SEEK_HOLE` answers (given by `seek(offset, to)`, `None` for ENXIO or
+/// another error) describe the probe layout exactly enough to skip holes safely: no data may be
+/// reported as a hole, and the first hole must be found (a file system that reports one data run
+/// up to EOF gives no benefit, so it is read in full).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn seek_probe_layout_exact(seek: &mut dyn FnMut(i64, SeekTo) -> Option<i64>) -> bool {
+	let first_data = seek(0, SeekTo::Data);
+	let Some(first_hole) = seek(0, SeekTo::Hole) else { return false };
+	if first_data != Some(0) || !(SEEK_PROBE_DATA_LEN..=SEEK_PROBE_SECOND_DATA).contains(&first_hole)
+	{
+		return false;
+	}
+	let Some(second_data) = seek(first_hole, SeekTo::Data) else { return false };
+	if !(first_hole..=SEEK_PROBE_SECOND_DATA).contains(&second_data) {
+		return false;
+	}
+	let Some(second_hole) = seek(second_data, SeekTo::Hole) else { return false };
+	second_hole >= SEEK_PROBE_SECOND_DATA + SEEK_PROBE_DATA_LEN
+}
+
+/// Writes the probe layout into an unnamed file in `dir` (named and unlinked at once where
+/// `O_TMPFILE` is unsupported), flushes it, and checks the `SEEK_DATA`/`SEEK_HOLE` answers.
+/// `None` when the probe file could not be made (for example a read-only folder).
+#[cfg(target_os = "linux")]
+fn probe_linux_seek_data(dir: &Path) -> Option<bool> {
+	use std::ffi::CString;
+	use std::os::unix::ffi::OsStrExt;
+	use std::os::unix::fs::{FileExt, OpenOptionsExt};
+
+	let c_dir = CString::new(dir.as_os_str().as_bytes()).ok()?;
+	// SAFETY: `c_dir` is a valid NUL-terminated path; the returned descriptor is owned below.
+	let fd = unsafe {
+		libc::open(c_dir.as_ptr(), libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC, 0o600)
+	};
+	let file = if fd >= 0 {
+		use std::os::fd::FromRawFd;
+		// SAFETY: `fd` was just returned by `open` and is not owned elsewhere.
+		unsafe { File::from_raw_fd(fd) }
+	} else {
+		let name =
+			dir.join(format!(".blockdiff-seek-probe-{}-{:x}", std::process::id(), probe_nonce()));
+		let file =
+			OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&name).ok()?;
+		let _ = std::fs::remove_file(&name);
+		file
+	};
+	let data = vec![0xA5_u8; SEEK_PROBE_DATA_LEN as usize];
+	file.write_all_at(&data, 0).ok()?;
+	file.write_all_at(&data, SEEK_PROBE_SECOND_DATA as u64).ok()?;
+	file.set_len(SEEK_PROBE_FILE_LEN as u64).ok()?;
+	file.sync_data().ok()?;
+	use std::os::fd::AsRawFd;
+	let raw = file.as_raw_fd();
+	let mut seek = |offset: i64, to: SeekTo| -> Option<i64> {
+		let whence = match to {
+			SeekTo::Data => libc::SEEK_DATA,
+			SeekTo::Hole => libc::SEEK_HOLE,
+		};
+		// SAFETY: `raw` is an open descriptor owned by `file` for the whole closure lifetime.
+		let at = unsafe { libc::lseek64(raw, offset, whence) };
+		(at >= 0).then_some(at)
+	};
+	Some(seek_probe_layout_exact(&mut seek))
+}
+
+#[cfg(target_os = "linux")]
+fn probe_nonce() -> u64 {
+	use std::time::{SystemTime, UNIX_EPOCH};
+	SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+}
+
+/// Probe verdicts per device (`st_dev`), so each file system is probed once per process.
+#[cfg(target_os = "linux")]
+fn seek_probe_cache() -> &'static std::sync::Mutex<std::collections::HashMap<u64, bool>> {
+	static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, bool>>> =
+		std::sync::OnceLock::new();
+	CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Decides whether `SEEK_DATA` may be trusted on the file system holding `fd`: the allowlist
+/// answers at once, the denylist refuses, and any other file system is probed once per device in
+/// the folder that holds the file.
+#[cfg(target_os = "linux")]
+fn linux_seek_data_trusted(file: &File, fs_magic: i64) -> bool {
+	use std::os::fd::AsRawFd;
+	use std::os::unix::fs::MetadataExt;
+	if sparse_query_allowed(TargetOs::Linux, Some(fs_magic)) {
+		return true;
+	}
+	if linux_seek_data_denied(fs_magic) {
+		return false;
+	}
+	let Ok(meta) = file.metadata() else { return false };
+	let dev = meta.dev();
+	let fd = file.as_raw_fd();
+	if let Ok(cache) = seek_probe_cache().lock()
+		&& let Some(&verdict) = cache.get(&dev)
+	{
+		return verdict;
+	}
+	let Ok(path) = std::fs::read_link(format!("/proc/self/fd/{fd}")) else { return false };
+	let Some(dir) = path.parent() else { return false };
+	let Some(verdict) = probe_linux_seek_data(dir) else { return false };
+	if let Ok(mut cache) = seek_probe_cache().lock() {
+		cache.insert(dev, verdict);
+	}
+	verdict
+}
+
+/// Checks that `SEEK_DATA` can be trusted on the file system holding `file` (see
+/// `linux_seek_data_trusted`) and flushes dirty page-cache data on the read-only descriptor
+/// before it is used.
 #[cfg(target_os = "linux")]
 pub(crate) fn prepare_linux_seek_data(file: &File) -> bool {
 	use std::os::fd::AsRawFd;
@@ -515,7 +658,7 @@ pub(crate) fn prepare_linux_seek_data(file: &File) -> bool {
 	if unsafe { libc::fstatfs(fd, &mut buf) } != 0 {
 		return false;
 	}
-	if !sparse_query_allowed(TargetOs::Linux, Some(buf.f_type as i64)) {
+	if !linux_seek_data_trusted(file, buf.f_type as i64) {
 		return false;
 	}
 	loop {
@@ -544,12 +687,13 @@ pub(crate) fn prepare_linux_seek_data(file: &File) -> bool {
 
 /// Tracks allocated data runs on sparse files so the portable content engine skips unallocated
 /// holes without reading or hashing gigabytes of zero bytes:
-/// - Linux (`ext4`/`xfs`/`btrfs`/`tmpfs`, after `fdatasync`/`fsync`): `lseek(SEEK_DATA / SEEK_HOLE)`
+/// - Linux (`ext4`/`xfs`/`btrfs`/`tmpfs`, or another file system whose probe passed; after
+///   `fdatasync`/`fsync`): `lseek(SEEK_DATA / SEEK_HOLE)`
 /// - macOS: disabled (always treats the full file as data; avoids macOS `SEEK_DATA` data-loss bug)
 /// - Windows: `DeviceIoControl(FSCTL_QUERY_ALLOCATED_RANGES)`
 ///
 /// Falls back transparently to treating the whole file as a single data run when the filesystem
-/// is not allowlisted or does not support sparse extent queries.
+/// cannot be trusted with sparse extent queries.
 struct SparseRunCursor {
 	file_size: u64,
 	supported: bool,
@@ -609,7 +753,7 @@ fn query_next_data_run(file: &File, pos: u64, file_size: u64) -> Option<(u64, u6
 	use std::os::fd::AsRawFd;
 	let fd = file.as_raw_fd();
 	let pos_i64 = i64::try_from(pos).ok()?;
-	// SAFETY: `fd` is an open file descriptor on an allowlisted Linux FS synced by `prepare_linux_seek_data`.
+	// SAFETY: `fd` is an open file descriptor on a trusted Linux FS synced by `prepare_linux_seek_data`.
 	let data_start = unsafe { libc::lseek64(fd, pos_i64, libc::SEEK_DATA) };
 	if data_start < 0 {
 		if io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) {
@@ -1139,4 +1283,136 @@ pub fn read_exact_checked(
 			BlockdiffError::io(format!("Failed to read '{}'", path.display()), err)
 		}
 	})
+}
+
+#[cfg(test)]
+mod seek_probe_tests {
+	use super::{
+		SEEK_PROBE_DATA_LEN, SEEK_PROBE_FILE_LEN, SEEK_PROBE_SECOND_DATA, SeekTo,
+		linux_seek_data_denied, seek_probe_layout_exact, sparse_query_allowed,
+	};
+	use crate::platform::TargetOs;
+
+	/// A lie overrides the honest answer when it returns `Some(answer)`.
+	type Lie = fn(i64, SeekTo) -> Option<Option<i64>>;
+
+	/// Answers `lseek` for the probe layout the way a file system with the given block size and
+	/// optional lie would.
+	fn answers(block: i64, lie: Option<Lie>) -> impl FnMut(i64, SeekTo) -> Option<i64> {
+		let round_down = move |v: i64| (v / block) * block;
+		let round_up = move |v: i64| ((v + block - 1) / block) * block;
+		let runs = [
+			(0, round_up(SEEK_PROBE_DATA_LEN)),
+			(
+				round_down(SEEK_PROBE_SECOND_DATA),
+				round_up(SEEK_PROBE_SECOND_DATA + SEEK_PROBE_DATA_LEN),
+			),
+		];
+		move |offset, to| {
+			if let Some(lie) = lie
+				&& let Some(answer) = lie(offset, to)
+			{
+				return answer;
+			}
+			match to {
+				SeekTo::Data => {
+					runs.iter().find(|(_, end)| offset < *end).map(|(start, _)| (*start).max(offset))
+				},
+				SeekTo::Hole => Some(
+					runs
+						.iter()
+						.find(|(start, end)| offset >= *start && offset < *end)
+						.map_or(offset, |(_, end)| *end)
+						.min(SEEK_PROBE_FILE_LEN),
+				),
+			}
+		}
+	}
+
+	#[test]
+	fn a_file_system_that_reports_holes_exactly_is_trusted() {
+		for block in [4096, 16 * 1024, 64 * 1024] {
+			assert!(seek_probe_layout_exact(&mut answers(block, None)), "block size {block}");
+		}
+	}
+
+	#[test]
+	fn a_file_system_that_lies_about_holes_is_read_in_full() {
+		// Skips the second data run: reading by its answers would lose data.
+		assert!(!seek_probe_layout_exact(&mut answers(
+			4096,
+			Some(|offset, to| (to == SeekTo::Data && offset >= SEEK_PROBE_DATA_LEN).then_some(None))
+		)));
+		// Places the second data run past the end of the file.
+		assert!(!seek_probe_layout_exact(&mut answers(
+			4096,
+			Some(|offset, to| (to == SeekTo::Data && offset >= SEEK_PROBE_DATA_LEN)
+				.then_some(Some(SEEK_PROBE_FILE_LEN)))
+		)));
+		// Reports the first data as a hole.
+		assert!(!seek_probe_layout_exact(&mut answers(
+			4096,
+			Some(|offset, to| (to == SeekTo::Data && offset == 0).then_some(Some(SEEK_PROBE_DATA_LEN)))
+		)));
+		// Ends the first data run early.
+		assert!(!seek_probe_layout_exact(&mut answers(
+			4096,
+			Some(|offset, to| (to == SeekTo::Hole && offset == 0).then_some(Some(4096)))
+		)));
+		// Ends the second data run early.
+		assert!(!seek_probe_layout_exact(&mut answers(
+			4096,
+			Some(|offset, to| {
+				(to == SeekTo::Hole && offset >= SEEK_PROBE_SECOND_DATA)
+					.then_some(Some(SEEK_PROBE_SECOND_DATA + 4096))
+			})
+		)));
+		// Rejects SEEK_DATA/SEEK_HOLE entirely.
+		assert!(!seek_probe_layout_exact(&mut |_, _| None));
+	}
+
+	#[test]
+	fn a_file_system_without_hole_reports_is_read_in_full() {
+		// The generic kernel fallback: the whole file is one data run up to EOF.
+		let mut whole_file = |offset: i64, to: SeekTo| match to {
+			SeekTo::Data => Some(offset),
+			SeekTo::Hole => Some(SEEK_PROBE_FILE_LEN),
+		};
+		assert!(!seek_probe_layout_exact(&mut whole_file));
+	}
+
+	#[test]
+	fn known_hazardous_file_systems_are_never_probed() {
+		for denied in [0x2FC1_2FC1_i64, 0x6573_5546, 0x6969, 0xFF53_4D42, 0xFE53_4D42, 0x517B] {
+			assert!(linux_seek_data_denied(denied));
+			assert!(!sparse_query_allowed(TargetOs::Linux, Some(denied)));
+		}
+		// overlayfs and f2fs are neither allowed outright nor denied: they get probed.
+		for probed in [0x794C_7630_i64, 0xF2F5_2010] {
+			assert!(!linux_seek_data_denied(probed));
+			assert!(!sparse_query_allowed(TargetOs::Linux, Some(probed)));
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn the_probe_trusts_the_test_machines_temp_folder_like_the_allowlist_does() {
+		let dir = std::env::temp_dir();
+		let verdict =
+			super::probe_linux_seek_data(&dir).expect("temp folder must accept a probe file");
+		let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+		let c_dir = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+		// SAFETY: valid path and out-pointer.
+		assert_eq!(unsafe { libc::statfs(c_dir.as_ptr(), &mut buf) }, 0);
+		if sparse_query_allowed(TargetOs::Linux, Some(buf.f_type as i64)) {
+			assert!(verdict, "an allowlisted file system must also pass the probe");
+		}
+		assert!(
+			std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).all(|e| !e
+				.file_name()
+				.to_string_lossy()
+				.starts_with(&format!(".blockdiff-seek-probe-{}-", std::process::id()))),
+			"the probe leaves no file behind"
+		);
+	}
 }
