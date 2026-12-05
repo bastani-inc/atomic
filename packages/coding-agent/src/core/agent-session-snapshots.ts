@@ -105,9 +105,18 @@ export async function openSessionSnapshots(options: {
 		const err = toSnapshotError(error);
 		report = { status: "conversation-only", why: "error", message: err.message, error: err };
 	}
-	const notice = await openNoticeText(report, options);
-	return notice === undefined ? { report } : { report, notice };
+	const opened = await openNoticeText(report, options);
+	const olderFormat =
+		(hasUnsweptLegacySnapshots || hasRemovedLegacyTombstones) &&
+		!(report.status === "conversation-only" && report.why === "older-format")
+			? OLDER_FORMAT_NOTICE
+			: undefined;
+	const notice = [opened, olderFormat].filter((line) => line !== undefined).join(" ");
+	return notice === "" ? { report } : { report, notice };
 }
+
+const OLDER_FORMAT_NOTICE =
+	"This session's files were saved by an older Atomic (0.10) and can't be restored; the conversation is intact.";
 
 function sessionDefaultChain(session: AgentSessionInternalSurface): string | undefined {
 	const id = session.sessionManager.getSessionId();

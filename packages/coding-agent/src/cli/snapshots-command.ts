@@ -4,7 +4,8 @@
  */
 
 import { existsSync } from "node:fs";
-import { resolve, sep } from "node:path";
+import { stat } from "node:fs/promises";
+import { dirname, resolve, sep } from "node:path";
 import { APP_NAME } from "../config.js";
 import { SettingsManager } from "../core/settings-manager.ts";
 import {
@@ -36,11 +37,12 @@ import {
 	resolveWorktreeStateDir,
 	restoreSnapshotInternal,
 	rollbackSnapshot,
+	SnapshotError,
 	saveSnapshotInternal,
 	snapshotHeadInternal,
 	snapshotStatusInternal,
 } from "../core/snapshots/index.js";
-import type { SnapshotStatusReport } from "../core/snapshots/types.js";
+import type { SnapshotErrorCode, SnapshotStatusReport } from "../core/snapshots/types.js";
 import { projectTrust } from "../core/storage/storage-status.js";
 
 const HELP = `Usage:
@@ -135,6 +137,22 @@ function errorPayload(error: unknown): { readonly code: string; readonly message
 	};
 }
 
+/** Storage problems that mean nothing can be saved until the storage settings change. */
+const UNUSABLE_STORAGE_CODES: ReadonlySet<string> = new Set<SnapshotErrorCode>([
+	"no-storage",
+	"bad-storage-url",
+	"credentials-missing",
+	"credentials-invalid",
+	"credentials-expired",
+	"access-denied",
+	"storage-not-found",
+	"request-rejected",
+]);
+
+function isUnusableStorageCode(code: string | undefined): code is SnapshotErrorCode {
+	return code !== undefined && UNUSABLE_STORAGE_CODES.has(code);
+}
+
 /** Every key `atomic snapshots status --json` prints, so a missing value is an explicit `null`, never a missing key. */
 const STATUS_JSON_KEYS = [
 	"on",
@@ -196,6 +214,40 @@ function mountCoversShell(mountPoint: string): string | undefined {
 	const target = resolve(mountPoint);
 	const shellCwd = resolve(process.cwd());
 	return shellCwd === target || shellCwd.startsWith(`${target}${sep}`) ? target : undefined;
+}
+
+/** Whether `folder` is where a file system is mounted (its device differs from its parent's). */
+async function isMountPoint(folder: string): Promise<boolean> {
+	try {
+		const [self, parent] = await Promise.all([stat(folder), stat(dirname(folder))]);
+		return self.dev !== parent.dev;
+	} catch {
+		return false;
+	}
+}
+
+/** `args` without `flag` and the value after it. */
+function withoutFlag(args: readonly string[], flag: string): readonly string[] {
+	const at = args.indexOf(flag);
+	return at < 0 ? args : [...args.slice(0, at), ...args.slice(at + 2)];
+}
+
+function shellQuote(value: string): string {
+	return /^[\w./:@=+-]+$/u.test(value) ? value : `"${value.replace(/(["\\$`])/gu, "\\$1")}"`;
+}
+
+/**
+ * The refusal for a command that must detach the worktree image while the shell that ran it is inside the worktree,
+ * which keeps the image busy. It gives the command to run from the parent folder instead.
+ */
+function shellInsideWorktreeError(subcommand: string, args: readonly string[], dirFlag: string, worktree: string) {
+	const rest = args.slice(1).map(shellQuote).join(" ");
+	const command = `${APP_NAME} snapshots ${subcommand}${rest ? ` ${rest}` : ""} ${dirFlag} ${shellQuote(worktree)}`;
+	return new SnapshotError({
+		code: "busy",
+		message: `Your shell is inside the worktree ${worktree}, so its image can't be detached for this. Run it from outside instead: \`cd ${shellQuote(dirname(worktree))} && ${command}\`.`,
+		retryable: false,
+	});
 }
 
 function untrustedProjectMessage(): string {
@@ -365,10 +417,20 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			}
 		}
 
+		// A check that finds the storage unusable (missing container, refused credentials) means nothing is saved.
+		const checkCode = checkError?.code ?? (probe?.ok === false ? probe.errorCode : undefined);
+		const shown: SnapshotStatusReport = isUnusableStorageCode(checkCode)
+			? {
+					...liveStatus,
+					active: false,
+					configError: { code: checkCode, message: checkError?.message ?? probe?.message ?? "" },
+				}
+			: liveStatus;
+
 		if (asJson) {
 			out(
 				JSON.stringify(
-					statusJson(liveStatus, {
+					statusJson(shown, {
 						worktree: isWorktree,
 						cache:
 							cacheStats ??
@@ -381,80 +443,75 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				),
 			);
 		} else {
-			if (liveStatus.on && !liveStatus.active) {
+			if (shown.on && !shown.active) {
 				const storageState =
-					liveStatus.configError?.code === "no-storage" || liveStatus.configError === undefined
+					shown.configError?.code === "no-storage" || shown.configError === undefined
 						? "not configured"
-						: liveStatus.configError.code === "access-denied"
+						: shown.configError.code === "access-denied"
 							? "not writable"
-							: `invalid (${liveStatus.configError.code})`;
+							: `invalid (${shown.configError.code})`;
 				out(`Requested: on (${requestLabel}) · Storage: ${storageState} · Snapshots: off, nothing is being saved`);
-			} else if (
-				!liveStatus.on &&
-				liveStatus.removedSettings?.some((removed) => removed.key === "snapshots.enabled")
-			) {
+			} else if (!shown.on && shown.removedSettings?.some((removed) => removed.key === "snapshots.enabled")) {
 				out("Requested: off (snapshots.enabled from Atomic 0.10 is ignored) · Snapshots: off");
 			} else {
-				out(`Snapshots: ${liveStatus.active ? "on" : "off"} (${requestLabel})`);
+				out(`Snapshots: ${shown.active ? "on" : "off"} (${requestLabel})`);
 			}
-			if (liveStatus.storage !== undefined) {
+			if (shown.storage !== undefined) {
 				out(
-					`Snapshot storage: ${liveStatus.storage} (${liveStatus.storageType}, from ${formatSnapshotSettingSource(liveStatus.storageSource ?? "default", sourcePaths)})`,
+					`Snapshot storage: ${shown.storage} (${shown.storageType}, from ${formatSnapshotSettingSource(shown.storageSource ?? "default", sourcePaths)})`,
 				);
-			} else if (!liveStatus.on) {
+			} else if (!shown.on) {
 				out("Snapshot storage: not configured");
 			}
-			if (liveStatus.configError !== undefined) out(liveStatus.configError.message);
-			if (liveStatus.baseStorage !== undefined) {
+			if (shown.configError !== undefined) out(shown.configError.message);
+			if (shown.baseStorage !== undefined) {
 				out(
-					`Base storage: ${liveStatus.baseStorage} (${liveStatus.baseStorageType}, from ${formatSnapshotSettingSource(liveStatus.baseStorageSource ?? "default", sourcePaths)})`,
+					`Base storage: ${shown.baseStorage} (${shown.baseStorageType}, from ${formatSnapshotSettingSource(shown.baseStorageSource ?? "default", sourcePaths)})`,
 				);
 			}
-			const engineSuffix = liveStatus.availableEngine
-				? `, on ${liveStatus.fsType ?? "file system"}: ${liveStatus.availableEngine}`
+			const engineSuffix = shown.availableEngine
+				? `, on ${shown.fsType ?? "file system"}: ${shown.availableEngine}`
 				: "";
 			out(
-				`Image format: ${liveStatus.imageFormat} | Engine: ${liveStatus.engine} (${formatSnapshotSettingSource(liveStatus.engineSource ?? "default", sourcePaths)}${engineSuffix})${liveStatus.compression ? ` | Compression: ${liveStatus.compression}` : ""}`,
+				`Image format: ${shown.imageFormat} | Engine: ${shown.engine} (${formatSnapshotSettingSource(shown.engineSource ?? "default", sourcePaths)}${engineSuffix})${shown.compression ? ` | Compression: ${shown.compression}` : ""}`,
 			);
-			if (liveStatus.imageSizeBytes !== undefined && liveStatus.maxDiffBytes !== undefined) {
+			if (shown.imageSizeBytes !== undefined && shown.maxDiffBytes !== undefined) {
 				out(
-					`Limits: imageSizeBytes ${formatBytesHuman(liveStatus.imageSizeBytes)} (${formatSnapshotSettingSource(liveStatus.imageSizeBytesSource ?? "default", sourcePaths)}), ` +
-						`maxDiffBytes ${formatBytesHuman(liveStatus.maxDiffBytes)} (${formatSnapshotSettingSource(liveStatus.maxDiffBytesSource ?? "default", sourcePaths)})`,
+					`Limits: imageSizeBytes ${formatBytesHuman(shown.imageSizeBytes)} (${formatSnapshotSettingSource(shown.imageSizeBytesSource ?? "default", sourcePaths)}), ` +
+						`maxDiffBytes ${formatBytesHuman(shown.maxDiffBytes)} (${formatSnapshotSettingSource(shown.maxDiffBytesSource ?? "default", sourcePaths)})`,
 				);
 			}
-			if (liveStatus.on && liveStatus.turnEndNote) out(liveStatus.turnEndNote);
-			if (liveStatus.mountHelper) out(`Mount helper: ${liveStatus.mountHelper}`);
-			if (liveStatus.behind) {
+			if (shown.on && shown.turnEndNote) out(shown.turnEndNote);
+			if (shown.mountHelper) out(`Mount helper: ${shown.mountHelper}`);
+			if (shown.behind) {
 				out(
-					`Warning: this worktree is behind the store head (local generation ${liveStatus.behind.localGeneration}, store head generation ${liveStatus.behind.headGeneration} updated ${liveStatus.behind.headUpdatedAt}). Run \`${APP_NAME} snapshots restore\` to pull the newer head, or \`${APP_NAME} snapshots fork --new-chain\` to keep local work separately.`,
+					`Warning: this worktree is behind the store head (local generation ${shown.behind.localGeneration}, store head generation ${shown.behind.headGeneration} updated ${shown.behind.headUpdatedAt}). Run \`${APP_NAME} snapshots restore\` to pull the newer head, or \`${APP_NAME} snapshots fork --new-chain\` to keep local work separately.`,
 				);
 			}
-			for (const removed of liveStatus.removedSettings ?? []) {
+			for (const removed of shown.removedSettings ?? []) {
 				out(`Removed setting (${removed.key}, ${removed.source}): ${removed.message}`);
 			}
-			if (liveStatus.last) {
-				const enginePart = liveStatus.last.engine ? `, engine ${liveStatus.last.engine}` : "";
-				const basePart = liveStatus.last.baseId ? `, base ${liveStatus.last.baseId}` : "";
+			if (shown.last) {
+				const enginePart = shown.last.engine ? `, engine ${shown.last.engine}` : "";
+				const basePart = shown.last.baseId ? `, base ${shown.last.baseId}` : "";
 				out(
-					`Last snapshot: ${liveStatus.last.snapshotId} (generation ${liveStatus.last.generation}${enginePart}${basePart}, saved ${liveStatus.last.savedAt})`,
+					`Last snapshot: ${shown.last.snapshotId} (generation ${shown.last.generation}${enginePart}${basePart}, saved ${shown.last.savedAt})`,
 				);
 			}
-			if (liveStatus.chain && liveStatus.chainSource !== undefined && liveStatus.chainSource !== "default") {
-				out(`Chain: ${liveStatus.chain} (${formatSnapshotSettingSource(liveStatus.chainSource, sourcePaths)})`);
-			} else if (liveStatus.chain) {
-				out(
-					`Chain: ${liveStatus.chain} (this worktree's saved chain; restore elsewhere with --chain ${liveStatus.chain})`,
-				);
+			if (shown.chain && shown.chainSource !== undefined && shown.chainSource !== "default") {
+				out(`Chain: ${shown.chain} (${formatSnapshotSettingSource(shown.chainSource, sourcePaths)})`);
+			} else if (shown.chain) {
+				out(`Chain: ${shown.chain} (this worktree's saved chain; restore elsewhere with --chain ${shown.chain})`);
 			} else if (isWorktree) {
 				out("Chain: none yet (made on the first save, or pass --chain <chain-id> / ATOMIC_SNAPSHOTS_CHAIN)");
 			}
-			if (liveStatus.active && !isWorktree) {
+			if (shown.active && !isWorktree) {
 				out(
 					`This folder: not a snapshot worktree, so nothing here is saved. To make one, prepare a base with \`${APP_NAME} snapshots base create --repo <url>\`, then run \`${APP_NAME} snapshots init --base <baseId>\` in an empty folder.`,
 				);
 			}
-			if (liveStatus.credential !== undefined) {
-				out(`Credential: ${liveStatus.credential.type} (from ${liveStatus.credential.source})`);
+			if (shown.credential !== undefined) {
+				out(`Credential: ${shown.credential.type} (from ${shown.credential.source})`);
 			}
 			const cacheLine =
 				cacheStats ??
@@ -462,7 +519,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			if (cacheLine !== undefined) {
 				out(`Read-through cache: ${cacheLine.dir} (limit ${Math.round(cacheLine.maxBytes / (1024 * 1024))} MiB)`);
 			}
-			if (liveStatus.active && !check) {
+			if (shown.active && !check) {
 				out(
 					`Run \`${APP_NAME} snapshots status --check\` to test that Atomic can reach and write to this storage.`,
 				);
@@ -472,7 +529,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			if (checkError !== undefined) errOut(`Check failed: ${checkError.message}`);
 		}
 
-		if (check && (checkError !== undefined || !probe?.ok || (liveStatus.on && !liveStatus.active))) return 1;
+		if (check && (checkError !== undefined || !probe?.ok || (shown.on && !shown.active))) return 1;
 		return 0;
 	}
 
@@ -943,13 +1000,12 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			}
 		}
 
-		const report = await saveSnapshotInternal({
+		const saveOptions = {
 			cwd: context.cwd,
 			newChain,
 			baseId,
 			imagePath,
 			baseImagePath,
-			reason: "manual",
 			agentDir: context.agentDir,
 			env: context.env,
 			cli: {
@@ -961,7 +1017,16 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				...(mountHelperOverride !== undefined ? { mountHelper: mountHelperOverride } : {}),
 				...(engineOverride !== undefined ? { engine: engineOverride } : {}),
 			},
-		});
+		};
+		let report = await saveSnapshotInternal({ ...saveOptions, reason: "manual" });
+		if (!report.saved && report.error.code === "no-quick-copy") {
+			// Without a quick copy the worktree can't stay mounted while it saves: detach it, save, and mount it again,
+			// as a save on macOS or Windows does. The shell running this must be outside the worktree for that.
+			if (mountCoversShell(context.cwd) !== undefined) {
+				return reportFailure(shellInsideWorktreeError("save", args, "--worktree", resolve(context.cwd)), asJson);
+			}
+			report = await saveSnapshotInternal({ ...saveOptions, reason: "release", keepMounted: true });
+		}
 		if (asJson) {
 			out(JSON.stringify(report, null, 2));
 			return report.saved ? 0 : 1;
@@ -1171,6 +1236,18 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 		}
 		if (generationNum === undefined && snapshotId === undefined) {
 			throw new SnapshotsUsageError(`"${APP_NAME} snapshots rollback" needs --generation <n> or --snapshot <id>`);
+		}
+		const rollbackTarget = resolve(intoDir ?? context.cwd);
+		if (mountCoversShell(rollbackTarget) !== undefined && (await isMountPoint(rollbackTarget))) {
+			return reportFailure(
+				shellInsideWorktreeError(
+					"rollback",
+					intoDir === undefined ? args : withoutFlag(args, "--into"),
+					intoDir === undefined ? "--worktree" : "--into",
+					rollbackTarget,
+				),
+				asJson,
+			);
 		}
 		try {
 			const report = await rollbackSnapshot({
@@ -1430,6 +1507,13 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			}
 		}
 
+		const restoreTarget = resolve(intoDir ?? context.cwd);
+		if (mountCoversShell(restoreTarget) !== undefined && (await isMountPoint(restoreTarget))) {
+			return reportFailure(
+				shellInsideWorktreeError("restore", withoutFlag(args, "--into"), "--into", restoreTarget),
+				asJson,
+			);
+		}
 		const report = await restoreSnapshotInternal({
 			cwd: context.cwd,
 			generation: generationNum,

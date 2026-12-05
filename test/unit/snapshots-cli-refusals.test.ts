@@ -1,14 +1,19 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..", "..");
 
-const restore = vi.hoisted(() => ({ outcome: undefined as unknown, initCalls: 0 }));
+const restore = vi.hoisted(() => ({
+	outcome: undefined as unknown,
+	initCalls: 0,
+	saves: [] as Record<string, unknown>[],
+	saveOutcomes: [] as unknown[],
+}));
 
 vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/index.js")>();
@@ -25,7 +30,10 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 		restoreSnapshotInternal: answer,
 		rollbackSnapshot: answer,
 		initSnapshotWorktree: init,
-		saveSnapshotInternal: answer,
+		saveSnapshotInternal: async (options: Record<string, unknown>) => {
+			restore.saves.push(options);
+			return restore.saveOutcomes.length > 0 ? restore.saveOutcomes.shift() : answer();
+		},
 		forkSnapshot: answer,
 		prepareSnapshotBase: answer,
 		ensureSnapshotBase: answer,
@@ -83,14 +91,17 @@ describe("atomic snapshots restore and rollback refusals", () => {
 
 	afterEach(async () => {
 		restore.outcome = undefined;
+		restore.saves = [];
+		restore.saveOutcomes = [];
+		vi.restoreAllMocks();
 		await rm(tempDir, { recursive: true, force: true });
 	});
 
-	const run = async (args: string[]) => {
+	const run = async (args: string[], cwd = tempDir) => {
 		const stdout: string[] = [];
 		const stderr: string[] = [];
 		const code = await runSnapshotsCommand(args, {
-			cwd: tempDir,
+			cwd,
 			agentDir: join(tempDir, "agent"),
 			env: {},
 			stdout: (line) => stdout.push(line),
@@ -225,6 +236,113 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			assert.doesNotMatch(result.stderr, /Unknown option|requires a value|Unknown snapshots subcommand/, command);
 		}
 	});
+
+	const mountedFolder = ["/dev/shm", "/proc", "/sys"].find((folder) => {
+		try {
+			return statSync(folder).dev !== statSync(dirname(folder)).dev;
+		} catch {
+			return false;
+		}
+	});
+
+	it.skipIf(process.platform === "win32" || mountedFolder === undefined)(
+		"restore and rollback refuse to detach a worktree the shell is inside, and give the command to run from outside",
+		async () => {
+			const worktree = mountedFolder!;
+			vi.spyOn(process, "cwd").mockReturnValue(worktree);
+			restore.outcome = { status: "current", snapshotId: "s", chain: "c1", generation: 1, baseId: "b" };
+			const expected = (command: string) =>
+				`Error: Your shell is inside the worktree ${worktree}, so its image can't be detached for this. Run it from outside instead: \`cd ${dirname(worktree)} && atomic snapshots ${command}\`.`;
+
+			const rollback = await runSnapshotsCommand(["rollback", "--chain", "c1", "--generation", "1"], {
+				cwd: worktree,
+				agentDir: join(tempDir, "agent"),
+				env: {},
+				stdout: () => {},
+				stderr: (line) => {
+					assert.equal(line, expected(`rollback --chain c1 --generation 1 --worktree ${worktree}`));
+				},
+			});
+			assert.equal(rollback, 1);
+
+			const json: string[] = [];
+			const restored = await runSnapshotsCommand(["restore", "--chain", "c1", "--json"], {
+				cwd: worktree,
+				agentDir: join(tempDir, "agent"),
+				env: {},
+				stdout: (line) => json.push(line),
+				stderr: () => {},
+			});
+			assert.equal(restored, 1);
+			const error = (JSON.parse(json.join("\n")) as { error: { code: string; message: string } }).error;
+			assert.equal(error.code, "busy");
+			assert.equal(`Error: ${error.message}`, expected(`restore --chain c1 --json --into ${worktree}`));
+		},
+	);
+
+	it("save detaches the image and saves when the image folder can't make a quick copy", async () => {
+		const noQuickCopy = new SnapshotError({
+			code: "no-quick-copy",
+			message: "Can't save while the worktree is mounted.",
+		});
+		restore.saveOutcomes = [
+			{ saved: false, omitted: [], error: noQuickCopy, ms: 1 },
+			{
+				saved: true,
+				partial: false,
+				snapshotId: "s2",
+				chain: "c1",
+				generation: 2,
+				baseId: "b",
+				engine: "content",
+				compression: "zstd",
+				diffDataBytes: 1,
+				uploadedBytes: 1,
+				totalBytes: 1,
+				unchanged: false,
+				omitted: [],
+				notPreserved: [],
+				ms: 1,
+			},
+		];
+		const result = await run(["save", "--chain", "c1"]);
+		assert.equal(result.code, 0, result.stderr);
+		assert.deepEqual(
+			restore.saves.map((options) => [options.reason, options.keepMounted]),
+			[
+				["manual", undefined],
+				["release", true],
+			],
+		);
+		assert.match(result.stdout, /^saved s2 on chain c1 generation 2/);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"save without a quick copy from inside the worktree is refused with the command to run from outside",
+		async () => {
+			const worktree = join(tempDir, "wt");
+			await mkdir(worktree);
+			vi.spyOn(process, "cwd").mockReturnValue(worktree);
+			restore.saveOutcomes = [
+				{
+					saved: false,
+					omitted: [],
+					error: new SnapshotError({
+						code: "no-quick-copy",
+						message: "Can't save while the worktree is mounted.",
+					}),
+					ms: 1,
+				},
+			];
+			const result = await run(["save"], worktree);
+			assert.equal(result.code, 1);
+			assert.equal(restore.saves.length, 1);
+			assert.equal(
+				result.stderr,
+				`Error: Your shell is inside the worktree ${worktree}, so its image can't be detached for this. Run it from outside instead: \`cd ${tempDir} && atomic snapshots save --worktree ${worktree}\`.`,
+			);
+		},
+	);
 
 	it("an unexpected error is still one line without a stack trace", async () => {
 		restore.outcome = new TypeError("Cannot read properties of undefined (reading 'chain')");

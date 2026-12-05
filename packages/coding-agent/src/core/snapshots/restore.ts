@@ -1163,7 +1163,9 @@ async function restoreSnapshotAttempt(
 			err.code === "access-denied" ||
 			err.code === "unreachable" ||
 			err.code === "throttled" ||
-			err.code === "target-not-empty"
+			err.code === "target-not-empty" ||
+			err.code === "storage-not-found" ||
+			err.code === "request-rejected"
 		) {
 			throw err;
 		}
