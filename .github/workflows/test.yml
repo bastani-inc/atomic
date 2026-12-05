@@ -135,7 +135,7 @@ jobs:
           package-manager-cache: false
       # The bindings depend only on these sources and the Rust compiler, and
       # rust-toolchain.toml tracks `stable`, so the key also carries the ISO week:
-      # a hit skips the toolchain and the build, and every week starts from source.
+      # a hit skips the build (and on Linux the toolchain), and every week starts from source.
       # Caches a pull request saves are scoped to it; a pull request reads main's.
       - name: Week for the native bindings cache key
         id: week
