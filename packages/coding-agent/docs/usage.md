@@ -49,6 +49,8 @@ During compaction, `∀` stays still with elapsed time and the cancel key. After
 
 ### Interact with the transcript
 
+Use these pointer and scroll interactions while reading the transcript:
+
 - **Expand or collapse one block:** Click any expandable block (tool calls, grouped summaries, `!` shell blocks, finished-agent cards, or compaction boundaries) to toggle it without changing other blocks. Press `Ctrl+O` to toggle all blocks at once.
 - **Click key hints:** Click key hints below the prompt, in dialogs, or in `/tasks` to trigger that action without losing your draft.
 - **Scroll and jump back:** Scroll with your mouse wheel, or hold `Alt+wheel` to scroll five times faster when your terminal forwards `Alt` with wheel events. While scrolled up, the current turn's prompt stays pinned at the top and a `↓ jump to bottom · ctrl+end` pill appears above the editor.
@@ -160,7 +162,7 @@ A normal interrupt asks active work to stop cleanly. Pending tool calls cancel r
 **Recover a stuck dialog or session with `Ctrl+C`:** If a custom extension dialog stops responding, `Ctrl+C` closes it. If the session process stops answering—or a cancel or queue-clear stalls for more than one second—`Ctrl+C` restarts the session process. Recovery never triggers automatically. Check `/tasks` and the transcript before repeating an interrupted action.
 </Note>
 
-If sending fails, Atomic restores your unsent text (including pasted content) above anything typed meanwhile and keeps later queued messages in order. See [Application keybindings](/keybindings#application).
+If sending fails, Atomic restores your unsent text (including pasted content) ahead of anything typed meanwhile and keeps later queued messages in order. See [Application keybindings](/keybindings#application).
 
 ## Sessions and project instructions
 
@@ -171,6 +173,8 @@ Atomic loads project instructions (`AGENTS.override.md`, `AGENTS.md`, or `CLAUDE
 To search or read earlier sessions from inside a conversation, use `history://`. See [Recall earlier work](/sessions#recalling-earlier-work).
 
 ## Export and share sessions {#exporting-and-sharing-sessions}
+
+Use these commands to export, import, or share saved sessions:
 
 - **Export to HTML or JSONL:** Run `/export [FILE]`. Without a filename, Atomic writes `atomic-session-SESSION_ID.html` in the current directory (or `atomic-session-SESSION_FILE.html`, named after the JSONL file, on JSONL stores). Pass a path ending in `.jsonl` (case-insensitive) to export the active branch as JSONL. Wrap paths containing spaces in matching quotes (`"..."` or `'...'`). In exported HTML, press `T` to toggle thinking blocks, `O` to toggle tool output, and `H` to show hidden custom messages.
 - **Import a JSONL export:** Run `/import FILE`. Atomic asks for confirmation before replacing the current session.
@@ -185,6 +189,8 @@ Treat exported and shared sessions as sensitive. Transcripts can include source 
 </Warning>
 
 ## Troubleshoot interactive mode
+
+Check these common fixes if interactive mode behaves unexpectedly:
 
 - **`!` and `!!` commands are disabled:** You are viewing a subagent transcript. Press `←` on an empty prompt to return to `main`, then run the command.
 - **`/reload` is refused:** Atomic blocks `/reload` while a reply is streaming or compacting. Wait for the turn to settle or press `Esc`, then run `/reload`.

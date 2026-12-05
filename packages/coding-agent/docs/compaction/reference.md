@@ -41,6 +41,8 @@ Compaction resets Claude's signed reasoning chain, so `thinking` and `redacted_t
 
 ## Automatic trigger and continuation limits {#automatic-trigger-and-continuation-limits}
 
+Automatic compaction and response continuation follow these limits:
+
 - **Automatic skip condition:** Automatic compaction skips when the system prompt and clear boundary together already reach or exceed the automatic trigger (`systemPrompt + boundary >= trigger`), letting [`fallbackModels`](/settings#fallbackmodels) handle provider overflow.
 - **Completed answer preservation:** An assistant answer that finishes over the automatic threshold stays as the session's last answer so `prompt()`, RPC `get_last_assistant_text`, and `/copy` can read it; Atomic compacts immediately before the next request.
 - **Overflow recovery:** On a provider context-overflow error, Atomic compacts and retries the interrupted turn at most once per turn.
@@ -51,12 +53,14 @@ Compaction resets Claude's signed reasoning chain, so `thinking` and `redacted_t
 
 ## The `session_history` tool {#the-session_history-tool}
 
-When an agent's tool allowlist omits `read` or `search` (for example a restricted subagent), Atomic registers one read-only tool named `session_history` (`SESSION_HISTORY_TOOL_NAME`) after its first context clear, or on resume whenever `read` or `search` is absent.
+When an agent's tool allowlist omits `read` or `search` (for example a restricted subagent), Atomic registers one read-only tool named `session_history` (`SESSION_HISTORY_TOOL_NAME`) after its first context clear, or on resume whenever `read` or `search` is absent. The following table lists the parameters for `session_history`:
 
 | Parameter | Type | Behavior |
 | --- | --- | --- |
 | `pattern` | `string` (optional) | Case-sensitive regular expression search over this session's history with 0 surrounding context lines. Combine with `lines` to restrict the search to an entry range or `?cursor=` continuation URL. |
 | `lines` | `string` (optional) | 1-based saved-entry range (`"100-300"` or `"120"`) or a `?cursor=` continuation URL from an earlier truncated call. |
+
+The `session_history` tool enforces these limits and isolation rules:
 
 - **Limits:** Reads clamp to at most **400 entries** per call (`MAX_READ_ENTRIES`), and output truncates at **50,000 characters** (`MAX_OUTPUT_CHARS`).
 - **Isolation:** `session_history` reaches only `history://sessions/OWN_SESSION_ID` and rejects URLs targeting any other session, file, or project, leaving the agent's other tools unchanged.
@@ -172,7 +176,7 @@ atomic.on("session_compact_failed", async (event) => {
 
 ## SDK concurrency and message queuing {#sdk-concurrency-and-message-queuing}
 
-For `session.compact()` usage and return types, see [Compaction and tree navigation](/sdk#compaction-and-tree-navigation).
+For `session.compact()` usage and return types, see [Compaction and tree navigation](/sdk#compaction-and-tree-navigation). SDK compaction calls follow these concurrency and queueing rules:
 
 - **Shared manual runs:** Concurrent manual `session.compact()` calls share one run and resolve to the same result. Calling `abortCompaction()` cancels the run for all waiters, or falls back to clearing context if a compactor request is already in flight.
 - **Manual takeover:** A manual compaction call arriving during automatic compaction cancels the automatic work and its continuation, then runs once active work settles (or follows the automatic boundary if it already committed).
@@ -188,6 +192,8 @@ For `session.compact()` usage and return types, see [Compaction and tree navigat
 <Note>
 Reading an invalid `compactionModel` or `compaction.reserveTokens` value from `settings.json` throws a plain `Error` instead of `CompactionConfigError`.
 </Note>
+
+The following table lists every `CompactionError` subclass, error code, and retry rule:
 
 | Class | `code` | `retryable` | Subclass fields | When |
 | --- | --- | --- | --- | --- |
@@ -221,6 +227,8 @@ Every `CompactionError` exposes `code`, `hint`, `retryable`, and `fields()`. Use
 Exported TypeScript types: `CompactorModel`, `CompactorApi`, `ProviderCompactorModelConfig`, `CompactionForm`, `CompactionBackend`, `CompactionHistoryLocation`, `CompactionModelKind`, `CompactionModelSelection`, `CompactorMessage`, `CompactorRequest`, `CompactionErrorCode`, `SerializedCompactionError`, `BranchSummaryEntry`, `BranchPreparation`, `BranchSummaryResult`, `CollectEntriesResult`, `FileOperations`, `GenerateBranchSummaryOptions`, `LineRange`, `VerbatimCompactionDetails`, `VerbatimCompactionParameters`, `VerbatimCompactionPreparation`, and `VerbatimCompactionResult`.
 
 ## Branch summaries {#branch-summaries}
+
+The following sections specify the built-in branch-summary template, entry schema, serialization behavior, and extension hook.
 
 ### Branch summary format {#branch-summary-format}
 
@@ -290,7 +298,7 @@ Branch-summary prompts serialize conversation messages with role labels so the m
 ```text
 [User]: What they said
 [Assistant]: Response text
-[Assistant tool calls]: read(path="foo.ts"); edit(path="bar.ts", ...)
+[Assistant tool calls]: read(path="src/auth.ts"); edit(path="src/session.ts", ...)
 [Tool result]: Output from tool
 ```
 
@@ -304,7 +312,7 @@ Key edge cases in `generateBranchSummary()`:
 
 ### Extension hooks for branch summarization {#extension-hooks-for-branch-summarization}
 
-`session_before_tree` fires before `/tree` navigation whether or not the user asked for a summary. Handlers can cancel navigation or supply a custom summary:
+`session_before_tree` fires before `/tree` navigation whether or not you requested a summary. Handlers can cancel navigation or supply a custom summary:
 
 ```typescript
 atomic.on("session_before_tree", async (event, ctx) => {

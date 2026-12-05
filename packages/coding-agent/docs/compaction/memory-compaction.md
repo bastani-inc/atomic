@@ -28,6 +28,8 @@ Memory compaction is active whenever `compactionModel` is unset, `""`, or `"auto
 
 ### Example boundary message
 
+The following example shows a typical `Context cleared` boundary message:
+
 ```text
 Context cleared. Your earlier conversation (182,340 tokens) is no longer in your context window. It is stored verbatim in this session's history at history://sessions/019f6a2e-...: entries 1-4210 hold the earlier conversation, this boundary is entry 4211, and the history has 4211 entries now. Before you continue, recover what the task needs from there.
 

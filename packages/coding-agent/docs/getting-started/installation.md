@@ -8,8 +8,10 @@ This guide installs Atomic with the native installer, verifies that `atomic` run
 
 ## Before you begin
 
-- **macOS, Linux, or WSL:** Have `curl` and `tar` available.
-- **Windows:** Use PowerShell.
+Confirm the following prerequisites before installing Atomic:
+
+- **macOS, Linux, or Windows Subsystem for Linux (WSL):** `curl` and `tar` available in your shell.
+- **Windows:** PowerShell.
 - **Git (recommended):** Git 2.30.0 or newer is required for worktrees, Git packages, and the branch indicator. If your machine lacks a recent Git, Atomic downloads a verified portable copy automatically.
 
 ## Install with the native installer {#release-archive}
@@ -172,6 +174,8 @@ Installing with npm, pnpm, or Bun is not recommended. If you installed Atomic th
 
 ## Advanced installation options {#advanced-installation-options}
 
+Use these options if you need a package-manager installation or want to verify your Node.js runtime requirements.
+
 ### Package managers {#package-managers}
 
 You can install Atomic as a global package with npm, pnpm, or Bun, though the native installer is recommended for faster startup and self-updates:
@@ -194,9 +198,11 @@ You can install Atomic as a global package with npm, pnpm, or Bun, though the na
   </Tab>
 </Tabs>
 
+Keep these package-manager requirements in mind:
+
 - To update a global package-manager install, rerun the same command with `@latest` appended to `@bastani/atomic`.
-- npm lifecycle scripts are not required; you can pass `--ignore-scripts`.
-- Keep optional dependencies enabled so your package manager installs the native package for your platform (`@bastani/atomic-natives-<platform>`).
+- npm lifecycle scripts aren't required; you can pass `--ignore-scripts`.
+- Keep optional dependencies enabled so your package manager installs the native package for your platform (`@bastani/atomic-natives-PLATFORM`, for example `@bastani/atomic-natives-linux-x64-gnu`).
 
 ### Node.js version {#nodejs-version}
 
@@ -227,6 +233,8 @@ Native installs bundle and run on Bun. Package-manager installs use [Node.js by 
 ## Configure Git {#git}
 
 Atomic requires **Git 2.30.0 or newer** for worktrees, Git packages, and the footer branch indicator. Atomic uses the first `git` found in an absolute `PATH` directory (never the working directory) when that binary is 2.30.0 or newer. Otherwise, Atomic downloads a SHA-256-verified portable Git into `~/.atomic/agent/bin/git/` automatically.
+
+To inspect or control Git selection:
 
 - Run `/tools` inside Atomic to see which Git binary is active and why.
 - Set `ATOMIC_OFFLINE=1` to disable automatic downloads (an already-cached portable Git still works).
@@ -281,7 +289,7 @@ Check these fixes if an install or update fails:
 
 - **Download failed or checksum mismatch:** Atomic keeps your previous version when a download fails. Check your network connection and retry `atomic update`. If checksum verification fails repeatedly, report the error and the release version.
 - **Update can't confirm the new version:** Retry `atomic update`. If `atomic` no longer starts or fails again, rerun the [native installer](#release-archive).
-- **Install directory isn't writable:** Run `atomic update` as the user account that owns the installation.
+- **Install directory isn't writable:** Run `atomic update` as the operating-system account that owns the installation.
 - **`atomic --version` still prints the old version after updating:** Check which binary your shell resolves (`command -v atomic` on macOS/Linux, or `Get-Command atomic` in PowerShell) and put the updated launcher directory earlier on `PATH`.
 - **Archive update unsupported:** If your current version doesn't support archive updates (including after downgrading to `0.10.18`) or you unpacked an archive manually, rerun the [native installer](#release-archive). If another package manager installed Atomic, update through that tool or [configure a custom update command](/reference/cli#custom-update-command).
 

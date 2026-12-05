@@ -69,7 +69,9 @@ Pick the authentication method that fits your setup:
     atomic
     ```
 
-    Replace `API_KEY` with your Anthropic API key.
+    Replace the following:
+
+    - `API_KEY`: your Anthropic API key.
 
     To save an API key across shells instead, run `/login`, choose **Use an API key**, and pick a provider. Atomic saves stored keys and OAuth tokens in `~/.atomic/agent/auth.json` with owner-only `0600` permissions.
 
@@ -86,10 +88,14 @@ Confirm that Atomic detects your credentials and can reach the provider:
     From your shell, verify readiness without opening a session:
 
     ```bash
-    atomic auth check --provider anthropic
+    atomic auth check --provider PROVIDER_ID
     ```
 
-    Replace `anthropic` with the provider ID you configured. The command prints `ready` and exits `0` when credentials are valid.
+    Replace the following:
+
+    - `PROVIDER_ID`: the provider ID you configured, for example `anthropic` or `openai`.
+
+    The command prints `ready` and exits `0` when credentials are valid.
 
     Inside Atomic, run `/model` and confirm that your provider's models appear with an active selection marked.
   </Step>
@@ -106,6 +112,8 @@ Confirm that Atomic detects your credentials and can reach the provider:
 
 ## How `/login` and `/logout` work
 
+The interactive authentication commands follow these rules:
+
 - **Bare `/login`:** Opens **Select authentication method:** with **Use a subscription** and **Use an API key**.
 - **Provider `/login PROVIDER_ID`:** Jumps straight to sign-in when the provider supports only one method, opens the method chooser when both OAuth and API key exist, or pre-fills the provider search filter otherwise. For OAuth providers that aren't subscription plans (such as OpenRouter), the chooser labels the OAuth option **Use an account** instead of **Use a subscription**, and provider lists label it **account**.
 - **Status indicators:** Provider status shows whether credentials exist (`auth.json`, an environment variable, `--api-key`, or `models.json`); it doesn't test live connectivity.
@@ -113,6 +121,8 @@ Confirm that Atomic detects your credentials and can reach the provider:
 - **Sign out:** Run `/logout [PROVIDER_ID]` (or `atomic auth logout PROVIDER_ID`) to remove credentials stored in `~/.atomic/agent/auth.json` (and legacy `~/.pi/agent/auth.json`). Signing out never clears environment variables, `--api-key` flags, or `models.json` entries.
 
 ## Troubleshoot authentication
+
+Check these common causes if sign-in fails or models don't appear:
 
 - **`/model` shows no models:** Confirm you finished `/login` or exported the provider's environment variable in the same shell. Run `atomic auth check --provider PROVIDER_ID` to see whether Atomic detects the credential and why it isn't ready.
 - **Browser callback fails over SSH or remote host:** Pass `--no-browser` to `atomic auth login PROVIDER_ID`, or paste the browser's final redirect URL into the `/login` prompt.

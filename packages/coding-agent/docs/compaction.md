@@ -30,6 +30,8 @@ For related topics and API contracts:
 
 ## Compare compaction forms
 
+The following table compares both compaction forms alongside branch summaries:
+
 | Form | When it runs | Extra model call | Parameters | What the model sees after the boundary |
 | --- | --- | --- | --- | --- |
 | [Memory compaction](/compaction/memory-compaction) | Default (`compactionModel` is `""` or `"auto"`), or automatic fallback when a compactor fails | None | None | System prompt and one `Context cleared` boundary pointing to session history |
@@ -89,6 +91,14 @@ When counting tokens and checking compaction thresholds, Atomic counts only what
 
 ## Troubleshoot compaction
 
+Check these causes if `/compact` doesn't behave as expected:
+
 - **`/compact` says `Nothing to compact`:** No new messages have entered context since the previous boundary. Continue working or check `/tree`.
 - **`/compact` asks you to wait for a tool call:** A tool call hasn't returned its result yet. Wait for it to finish (or press `Esc` to abort the turn), then run `/compact`.
 - **Custom compactor fell back to clearing context:** Check the `Compaction model not used (...)` line beneath the boundary for the exact cause (missing credentials, timeout, DNS block, or response longer than your `maxTokens`), and see [Automatic fallback to memory compaction](/compaction/custom-compactors#automatic-fallback-to-memory-compaction).
+
+## Next steps
+
+- Learn how Atomic's default zero-call recovery works in [Use memory compaction](/compaction/memory-compaction).
+- Configure Morph or your own remote endpoint in [Use custom compaction models](/compaction/custom-compactors).
+- Inspect wire contracts, saved entry fields, and SDK error classes in [Compaction reference](/compaction/reference).

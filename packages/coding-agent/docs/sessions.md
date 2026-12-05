@@ -39,7 +39,12 @@ atomic --import EXPORT_FILE         # Import an exported .jsonl session into ses
 atomic --export EXPORT_FILE [OUT]   # Convert an exported .jsonl file on disk to HTML
 ```
 
-Replace `SESSION_ID` with an exact session ID or unique 8-character hexadecimal prefix, `CUSTOM_ID` with a custom project session ID, and `EXPORT_FILE` with the path to a `.jsonl` export.
+Replace the following:
+
+- `SESSION_ID`: an exact session ID or unique 8-character hexadecimal prefix.
+- `CUSTOM_ID`: a custom project session ID.
+- `EXPORT_FILE`: the path to an exported `.jsonl` session file.
+- `OUT`: optional output HTML filename (defaults to `atomic-session-SESSION_ID.html`).
 
 When importing a damaged file, Atomic repairs broken parent links and duplicate entry IDs automatically and reports what it fixed without modifying the source file. Opening a damaged session directly without importing shows a warning and leaves saved history unchanged.
 
@@ -205,11 +210,15 @@ Type anywhere inside `/tree` to filter entries with the inline search bar:
 | `Ctrl+D` / `Ctrl+T` / `Ctrl+U` / `Ctrl+L` / `Ctrl+A` | Jump straight to `default`, `no-tools`, `user-only`, `labeled-only`, or `all` |
 | `Enter` / `Esc` | Select entry or cancel |
 
+Selecting an entry in `/tree` behaves as follows:
+
 - **Selecting a user or extension message:** Moves your active position to its parent and loads its text into the editor so you can edit and branch. Selecting the first user message resets to an empty conversation with that prompt loaded.
 - **Selecting an assistant, tool, or compaction entry:** Moves your active position to that entry with an empty editor so you can continue from there.
 - Navigation saves immediately, so quitting and resuming keeps your chosen branch. Pressing `Esc` during branch-summary generation cancels it and reopens `/tree`.
 
 ## Compare `/tree`, `/fork`, and `/clone` {#tree-fork-and-clone}
+
+The following table compares Atomic's three branching commands:
 
 | Feature | `/tree` | `/fork` | `/clone` |
 | --- | --- | --- | --- |
@@ -260,6 +269,8 @@ For tool `wait` options and `kill({ id })`, see [Background history searches](/b
 
 Atomic saves sessions automatically in `~/.atomic/workflows/journal.sqlite` by default. See [Session storage](/storage) to switch session storage options, share PostgreSQL across machines, or migrate sessions between stores, and see [Worktree snapshots](/worktree-snapshots) for repository snapshots.
 
+Keep these session storage behaviors in mind:
+
 - **Sessions from older releases:** With the default SQLite store, legacy JSONL sessions in `~/.atomic/agent/sessions` still appear in `/resume` and `--continue`. Opening one imports a copy into SQLite and leaves the original file untouched.
 - **Project settings:** Project session storage settings apply after you [trust the project](/security). New sessions use the project store, while resumed sessions remain in their original store.
 - **Importing exports:** `--import FILE` or `/import FILE` imports a JSONL export, upgrades older formats automatically, and refuses duplicate session IDs.
@@ -289,15 +300,23 @@ The following table lists the supported session storage object shapes:
 
 A higher-precedence selection replaces any lower one as a whole object without merging fields (see [Which selection wins](/storage#which-selection-wins)). Relative paths in settings resolve against the [storage home](/storage#storage-home), whereas relative paths in `--session-dir`, `--session-store`, and `ATOMIC_CODING_AGENT_SESSION_DIR` resolve against your current directory.
 
+Session storage flags follow these rules:
+
 - `--session-store` can't be combined with `--session-dir` or `--no-session`, and `ATOMIC_CODING_AGENT_SESSION_DIR` can't be combined with `ATOMIC_SESSIONS_STORAGE`, `--storage`, or `--storage-file`.
 - `--session-prefix` applies only with `--session-store` on a local SQLite file (matching `[A-Za-z_][A-Za-z0-9_]*`, never starting with `sqlite_`). For PostgreSQL, use a lowercase prefix up to 24 characters in `storage.prefix` or `atomic storage join --prefix`.
 - Invalid storage configuration or unreachable stores always fail with an error rather than falling back to memory.
 
 ## Troubleshoot sessions
 
+Check these fixes if opening, resuming, or reading a session fails:
+
 - **Session is already open (`exit 75`):** Another live Atomic process holds that session. Close the other window, wait for it to exit, or branch from it with `atomic --fork SESSION_ID`.
 - **Ambiguous 8-hex prefix:** Pass the full session ID shown in the collision list.
 - **Project-isolation error when reading `history://`:** The target session belongs to another folder. Pass `?project=DIR` or `?project=all` explicitly if you want to read across projects.
 - **Missing directory when resuming:** Change into the directory where you want to work and run `atomic --session SESSION_ID`, then pick **Continue** or **Fork** at the prompt.
 
-For programmatic store selection, `SessionStore` implementations, and store-closing rules in Node.js and TypeScript, see [SDK session storage](/sdk/storage). For JSONL schemas, entry types, and `SessionManager` methods, see [Session file format](/session-format).
+## Next steps
+
+- For programmatic store selection, `SessionStore` implementations, and store-closing rules in Node.js and TypeScript, see [SDK session storage](/sdk/storage).
+- For JSONL schemas, entry types, and `SessionManager` methods, see [Session file format](/session-format).
+- For capturing and restoring repository state with sessions, see [Worktree snapshots](/worktree-snapshots).
