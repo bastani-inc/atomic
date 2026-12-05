@@ -652,7 +652,7 @@ export async function buildCompactBaseBlobFromLocalImage(
 
 	if (compression === "zstd") {
 		const zstPath = `${rawBdiffPath}.zst`;
-		const compressed = await compressFileZstd(rawBdiffPath, zstPath, { signal });
+		const compressed = await compressFileZstd(rawBdiffPath, zstPath, { signal, expectedRawSha256: compactRawSha256 });
 		await unlink(rawBdiffPath).catch(() => {});
 		return {
 			uploadPath: zstPath,
