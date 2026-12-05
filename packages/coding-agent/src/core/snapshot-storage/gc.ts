@@ -338,7 +338,17 @@ export async function publishSnapshot(
 	options: PublishSnapshotOptions,
 ): Promise<PublishSnapshotResult> {
 	const graceSeconds = options.graceSeconds ?? DEFAULT_SNAPSHOT_GRACE_SECONDS;
-	const halfGraceMs = Math.floor((Math.min(Math.max(0, graceSeconds), DEFAULT_SNAPSHOT_GRACE_SECONDS) * 1000) / 2);
+	if (!Number.isSafeInteger(graceSeconds) || graceSeconds < 0) {
+		throw new SnapshotStoreError({
+			code: "invalid-setting",
+			storageUrl: store.url,
+			operation: "publishSnapshot",
+			summary: `Invalid graceSeconds value ${String(graceSeconds)}`,
+			hint: "graceSeconds must be a non-negative integer.",
+			retryable: false,
+		});
+	}
+	const halfGraceMs = Math.floor((Math.min(graceSeconds, DEFAULT_SNAPSHOT_GRACE_SECONDS) * 1000) / 2);
 	const concurrency = options.concurrency ?? DEFAULT_PUBLISH_CONCURRENCY;
 	if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
 		throw new SnapshotStoreError({
@@ -581,10 +591,16 @@ function storeKindLabel(url: string): string {
 	return "storage";
 }
 
+/** The version tokens the probe's refused delete relied on besides the time condition. */
+interface DeleteFenceShape {
+	readonly generation: boolean;
+	readonly metageneration: boolean;
+}
+
 type DeleteFenceVerdict =
-	| { readonly outcome: "enforced" }
+	| { readonly outcome: "enforced"; readonly fence: DeleteFenceShape }
 	| { readonly outcome: "not-enforced"; readonly reason: string }
-	| { readonly outcome: "interrupted" };
+	| { readonly outcome: "interrupted"; readonly cause: "vanished" | "lock-expired" };
 
 /**
  * The delete preconditions a collector sends on a store that refuses a stale delete: the store time (S3, Azure, local
@@ -625,11 +641,18 @@ async function probeDeleteFence(
 		});
 		await sleepAbortable(DELETE_FENCE_PROBE_WAIT_MS, signal);
 		const before = await store.head(probeKey, { signal });
-		if (before === undefined || !(await store.touch(probeKey, { signal }))) return { outcome: "interrupted" };
-		if ((await store.head(probeKey, { signal })) === undefined) return { outcome: "interrupted" };
+		if (before === undefined || !(await store.touch(probeKey, { signal }))) {
+			return { outcome: "interrupted", cause: "vanished" };
+		}
+		if ((await store.head(probeKey, { signal })) === undefined) return { outcome: "interrupted", cause: "vanished" };
 		const res = await store.deleteMany([fencedDeleteTarget(before)], { signal });
-		if (performance.now() > lockDeadlineMs) return { outcome: "interrupted" };
-		if (res.skippedPrecondition.includes(probeKey)) return { outcome: "enforced" };
+		if (performance.now() > lockDeadlineMs) return { outcome: "interrupted", cause: "lock-expired" };
+		if (res.skippedPrecondition.includes(probeKey)) {
+			return {
+				outcome: "enforced",
+				fence: { generation: before.generation !== undefined, metageneration: before.metageneration !== undefined },
+			};
+		}
 		if (res.deleted.includes(probeKey)) {
 			return {
 				outcome: "not-enforced",
@@ -658,12 +681,13 @@ export async function deleteCollectedObjects(
 	options: {
 		readonly candidates: readonly SnapshotObjectMeta[];
 		readonly manifests: readonly SnapshotObjectMeta[];
-		readonly probeVerdict: DeleteFenceVerdict["outcome"] | undefined;
+		readonly probeVerdict: DeleteFenceVerdict | undefined;
 		readonly noActiveWriters: boolean;
 		readonly signal?: AbortSignal;
 	},
 ): Promise<{ readonly deleteRes: SnapshotDeleteManyResult; readonly manifestDeleteRes: SnapshotDeleteManyResult }> {
-	if (options.probeVerdict !== "enforced" && !options.noActiveWriters) {
+	const verdict = options.probeVerdict;
+	if (verdict?.outcome !== "enforced" && !options.noActiveWriters) {
 		throw new SnapshotStoreError({
 			code: "conditional-delete-unsupported",
 			storageUrl: store.url,
@@ -673,8 +697,14 @@ export async function deleteCollectedObjects(
 			retryable: false,
 		});
 	}
+	// On a fenced store, an object listed without a version token the fence relied on (GCS ignores the time condition
+	// on delete) cannot be deleted safely; it is kept and reported as skipped.
+	const fence = verdict?.outcome === "enforced" ? verdict.fence : undefined;
+	const unfenceable = (c: SnapshotObjectMeta): boolean =>
+		fence !== undefined &&
+		((fence.generation && c.generation === undefined) || (fence.metageneration && c.metageneration === undefined));
 	const toDeleteTarget = (c: SnapshotObjectMeta): SnapshotDeleteTarget =>
-		options.probeVerdict === "enforced"
+		fence !== undefined
 			? fencedDeleteTarget(c)
 			: {
 					key: c.key,
@@ -682,15 +712,17 @@ export async function deleteCollectedObjects(
 					...(c.generation === undefined ? {} : { ifGenerationMatch: c.generation }),
 					...(c.metageneration === undefined ? {} : { ifMetagenerationMatch: c.metageneration }),
 				};
-	const empty: SnapshotDeleteManyResult = { deleted: [], skippedPrecondition: [], failed: [] };
-	const deleteRes =
-		options.candidates.length === 0
-			? empty
-			: await store.deleteMany(options.candidates.map(toDeleteTarget), { signal: options.signal });
-	const manifestDeleteRes =
-		options.manifests.length === 0
-			? empty
-			: await store.deleteMany(options.manifests.map(toDeleteTarget), { signal: options.signal });
+	const deleteFenced = async (objects: readonly SnapshotObjectMeta[]): Promise<SnapshotDeleteManyResult> => {
+		const kept = objects.filter(unfenceable).map((c) => c.key);
+		const targets = objects.filter((c) => !unfenceable(c)).map(toDeleteTarget);
+		const res =
+			targets.length === 0
+				? { deleted: [], skippedPrecondition: [], failed: [] }
+				: await store.deleteMany(targets, { signal: options.signal });
+		return kept.length === 0 ? res : { ...res, skippedPrecondition: [...res.skippedPrecondition, ...kept] };
+	};
+	const deleteRes = await deleteFenced(options.candidates);
+	const manifestDeleteRes = await deleteFenced(options.manifests);
 	return { deleteRes, manifestDeleteRes };
 }
 
@@ -875,7 +907,7 @@ export async function collectSnapshotStoreGarbage(
 
 		// Step 1b: Check that conditional deletes see a re-stamp before marking or deleting anything (skipped in dry-run).
 		// The verdict is the one value the delete step reads, for data deletes and manifest prunes alike.
-		let probeVerdict: DeleteFenceVerdict["outcome"] | undefined;
+		let probeVerdict: DeleteFenceVerdict | undefined;
 		if (!dryRun && gcId !== undefined) {
 			let verdict = await probeDeleteFence(store, gcId, 1, lockDeadlineMs, options.signal);
 			if (verdict.outcome === "interrupted") {
@@ -887,12 +919,14 @@ export async function collectSnapshotStoreGarbage(
 					storageUrl: store.url,
 					operation: "collectGarbage",
 					summary:
-						"Garbage collection stopped: its check of this storage was interrupted twice because the check object disappeared",
+						verdict.cause === "lock-expired"
+							? "Garbage collection stopped: its check of this storage took longer than its lock, so another collector may have taken over"
+							: "Garbage collection stopped: its check of this storage was interrupted twice because the check object disappeared",
 					hint: "Nothing was deleted. Another collector may be cleaning up at the same time; run garbage collection again.",
 					retryable: true,
 				});
 			}
-			probeVerdict = verdict.outcome;
+			probeVerdict = verdict;
 			if (verdict.outcome === "not-enforced" && options.noActiveWriters !== true) {
 				throw new SnapshotStoreError({
 					code: "conditional-delete-unsupported",

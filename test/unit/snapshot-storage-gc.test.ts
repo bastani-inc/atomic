@@ -613,6 +613,26 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		assert.equal(pub.restampedBlobs, 1, "a collector may use the 1800 s floor, so the save re-stamps after 1800 s");
 	});
 
+	it("refuses a save grace that is not a whole number of seconds before writing anything", async () => {
+		const root = join(tempDir, "store");
+		const store = new LocalSnapshotObjectStore(root);
+		const data = new TextEncoder().encode("blob for an invalid grace");
+		for (const graceSeconds of [Number.NaN, -1, 1.5, Number.POSITIVE_INFINITY]) {
+			await assert.rejects(
+				() =>
+					publishSnapshot(store, {
+						snapshotId: "invalid-grace",
+						blobs: [{ sha256: sha256Bytes(data), size: data.byteLength, source: data }],
+						manifestBytes: new TextEncoder().encode(JSON.stringify({ version: 2, blobs: [sha256Bytes(data)] })),
+						graceSeconds,
+					}),
+				(err: unknown) => err instanceof SnapshotStoreError && err.code === "invalid-setting",
+				String(graceSeconds),
+			);
+		}
+		assert.deepEqual((await store.listPage("")).objects, [], "nothing was written");
+	});
+
 	it("publishSnapshot uploads blobs with bounded concurrency and writes the manifest strictly last", async () => {
 		const base = new LocalSnapshotObjectStore(join(tempDir, "pb8-store"));
 		let activePuts = 0;
@@ -1598,7 +1618,13 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 				return deleteMany(targets, options);
 			};
 
-			for (const probeVerdict of [undefined, "not-enforced", "interrupted"] as const) {
+			type Verdict = Parameters<typeof deleteCollectedObjects>[1]["probeVerdict"];
+			const verdicts: Verdict[] = [
+				undefined,
+				{ outcome: "not-enforced", reason: "the store deleted a re-stamped object" },
+				{ outcome: "interrupted", cause: "vanished" },
+			];
+			for (const probeVerdict of verdicts) {
 				await assert.rejects(
 					() =>
 						deleteCollectedObjects(store, {
@@ -1608,7 +1634,7 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 							noActiveWriters: false,
 						}),
 					(err: unknown) => err instanceof SnapshotStoreError && err.code === "conditional-delete-unsupported",
-					String(probeVerdict),
+					probeVerdict?.outcome ?? "no check",
 				);
 			}
 			assert.deepEqual(sent, [], "a refused delete step sends no delete at all");
@@ -1624,6 +1650,30 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 			const first = sent[0] as SnapshotDeleteTarget | undefined;
 			assert.ok(first !== undefined && typeof first !== "string");
 			assert.equal(first.ifUnmodifiedSince, undefined, "no time condition without the check");
+		});
+
+		it("keeps an object listed without a version token the store's delete fence relies on", async () => {
+			const root = join(tempDir, "store");
+			const store = new LocalSnapshotObjectStore(root);
+			const { liveKey, orphanKey } = await seedLiveAndOrphan(root, store);
+			// Like GCS: a single-object read reports generation and metageneration, but this listing leaves them out.
+			const head = store.head.bind(store);
+			store.head = async (key, options) => {
+				const meta = await head(key, options);
+				return meta === undefined ? undefined : { ...meta, generation: "1", metageneration: "1" };
+			};
+			const deleteMany = store.deleteMany.bind(store);
+			store.deleteMany = async (targets, options) =>
+				deleteMany(
+					targets.map((t) => (typeof t === "string" ? t : { key: t.key, ifUnmodifiedSince: t.ifUnmodifiedSince })),
+					options,
+				);
+
+			const swept = await collectSnapshotStoreGarbage(store, { graceSeconds: 3600 });
+			assert.deepEqual(swept.deleted, []);
+			assert.deepEqual(swept.skippedPrecondition, [orphanKey]);
+			assert.ok(await store.head(orphanKey), "an object the fence can't protect is never deleted");
+			assert.ok(await store.head(liveKey));
 		});
 
 		it("removes a check object that an interrupted collection left behind once it is older than the lock TTL", async () => {
