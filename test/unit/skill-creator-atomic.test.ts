@@ -176,6 +176,28 @@ describe.skipIf(python === undefined)("skill-creator scripts run Atomic", () => 
 		assert.doesNotMatch(result.stderr.toString(), /query failed/u);
 	});
 
+	test("count a read that opens the candidate's SKILL.md as Atomic resolves the path, in the file system's letter case (#7069)", () => {
+		const box = sandbox();
+		// The candidate is written next to this skill, on the same file system.
+		const ignoresCase = existsSync(join(box.skill, "skill.md")) ? 1 : 0;
+		const expected: Record<string, number> = {
+			"read-skill-lowercase": ignoresCase,
+			"read-skill-url-lowercase": ignoresCase,
+			"read-skill-url-dotdot": 1,
+			// Atomic refuses a skill:// path that leaves the skill's folder, comparing names in any case only on Windows.
+			"read-skill-url-out-and-back": process.platform === "win32" ? 1 : 0,
+		};
+		const scenarios = Object.keys(expected);
+		const evalSet = box.writeEvalSet(scenarios.map((query) => ({ query, should_trigger: true })));
+		const result = runScript(
+			box,
+			["scripts.run_eval", "--eval-set", evalSet, "--skill-path", box.skill, "--runs-per-query", "1"],
+			{ FAKE_ATOMIC_PLAN: JSON.stringify(Object.fromEntries(scenarios.map((name) => [name, name]))) },
+		);
+		assert.equal(result.exitCode, 0, result.stderr.toString());
+		assert.deepEqual(triggersByQuery(result.stdout), expected);
+	});
+
 	test("report a failed Atomic run with its exit status and error output (#5625)", () => {
 		const box = sandbox();
 		const evalSet = box.writeEvalSet([{ query: "fails", should_trigger: true }]);

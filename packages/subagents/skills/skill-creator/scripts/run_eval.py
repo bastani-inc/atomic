@@ -72,8 +72,21 @@ def write_candidate_skill(folder: Path, skill_name: str, skill_description: str)
     return skill_file
 
 
-def _same_file(a: str, b: str) -> bool:
-    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+def _same_file(path: str, skill_file: str) -> bool:
+    """Whether path opens skill_file as Atomic opens it: .. by name first, then links and the file system's case."""
+    try:
+        return os.path.samefile(os.path.normpath(path), skill_file)
+    except OSError:
+        return False
+
+
+def _inside(folder: str, path: str) -> bool:
+    """Whether path is folder or below it, by name, as Atomic checks a skill:// path before it opens anything."""
+    try:
+        relative = os.path.relpath(path, folder)
+    except ValueError:  # another drive on Windows
+        return False
+    return relative != os.pardir and not relative.startswith(os.pardir + os.sep)
 
 
 def _names_skill_file(address: str, skill_file: Path) -> bool:
@@ -81,12 +94,16 @@ def _names_skill_file(address: str, skill_file: Path) -> bool:
 
     Atomic lists the candidate at skill://<name>, with the name
     write_candidate_skill gives its folder, and reads skill://<name> and
-    skill://<name>/SKILL.md as that file.
+    skill://<name>/SKILL.md as that file. It refuses a path that leaves the
+    skill's folder, even one that comes back to it.
     """
     name, _, inside = address[len("skill://"):].partition("/")
     if unquote(name) != skill_file.parent.name:
         return False
-    return not inside or _same_file(str(skill_file.parent / inside), str(skill_file))
+    if not inside:
+        return True
+    target = os.path.join(skill_file.parent, inside)
+    return _inside(str(skill_file.parent), target) and _same_file(target, str(skill_file))
 
 
 def reads_skill_file(path: object, skill_file: Path, cwd: Path) -> bool:
