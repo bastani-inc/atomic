@@ -53,6 +53,7 @@ import type {
 	ModelType,
 	ModelTypeMap,
 	ProviderClassifier,
+	ProviderEnv,
 	ProviderHeaders,
 	ProviderImages,
 	ProviderRequestOptions,
@@ -146,9 +147,22 @@ export interface ModelsRefreshResult {
 	errors: ReadonlyMap<string, Error>;
 }
 
+/** The credentials a request is sent with, as {@link ModelsRequestTransforms.observeRequestAuth} receives them. */
+export interface ModelsRequestAuth {
+	readonly apiKey?: string;
+	readonly headers?: ProviderHeaders;
+	readonly env?: ProviderEnv;
+}
+
 export interface ModelsRequestTransforms {
 	/** Transform fully assembled model/auth/request headers before provider dispatch. */
 	transformHeaders?: (headers: ProviderHeaders) => ProviderHeaders | Promise<ProviderHeaders>;
+	/**
+	 * Called once with copies of the API key, headers (the model's own headers included) and environment the request is
+	 * sent with, after `transformHeaders`, for example to keep them out of the request's error text. Changing the copies
+	 * does not change the request.
+	 */
+	observeRequestAuth?: (auth: ModelsRequestAuth) => void;
 }
 
 export type ModelsApiStreamOptions<TApi extends Api> = ApiStreamOptions<TApi> & ModelsRequestTransforms;
@@ -1007,7 +1021,7 @@ class ModelsImpl implements MutableModels {
 		setupSignal = options?.signal,
 	): Promise<{
 		requestModel: TModel;
-		requestOptions: Omit<TOptions, "transformHeaders"> & ProviderRequestOptions<TModel>;
+		requestOptions: Omit<TOptions, "transformHeaders" | "observeRequestAuth"> & ProviderRequestOptions<TModel>;
 	}> {
 		this.requireProvider(model);
 		const resolution = await this.getAuth(model, {
@@ -1033,14 +1047,25 @@ class ModelsImpl implements MutableModels {
 		if (options?.transformHeaders) headers = await options.transformHeaders(headers ?? {});
 		const env = resolution.env || options?.env ? { ...(resolution.env ?? {}), ...(options?.env ?? {}) } : undefined;
 		const identity = mergeClientIdentity(this.identity, options?.identity);
-		const { transformHeaders: _transformHeaders, ...providerOptions } = options ?? {};
+		const {
+			transformHeaders: _transformHeaders,
+			observeRequestAuth,
+			...providerOptions
+		} = options ?? ({} as Partial<TOptions>);
+		// Provider adapters also send the model's own headers, under the request's.
+		const sentHeaders = requestModel.headers || headers ? { ...requestModel.headers, ...headers } : undefined;
+		observeRequestAuth?.({
+			apiKey,
+			...(sentHeaders === undefined ? {} : { headers: sentHeaders }),
+			...(env === undefined ? {} : { env: { ...env } }),
+		});
 		const requestOptions = {
 			...providerOptions,
 			apiKey,
 			headers,
 			env,
 			...(identity === undefined ? {} : { identity }),
-		} as Omit<TOptions, "transformHeaders"> & ProviderRequestOptions<TModel>;
+		} as Omit<TOptions, "transformHeaders" | "observeRequestAuth"> & ProviderRequestOptions<TModel>;
 
 		return { requestModel, requestOptions };
 	}
