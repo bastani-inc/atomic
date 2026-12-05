@@ -194,7 +194,7 @@ pub fn diff_ranges(
 				pos = seg_end;
 			},
 			(None, Some(b)) => {
-				// Target has a hole where base has data (bug B1 fix): emit so apply zeroes base's data.
+				// Target has a hole where base has data: emit so apply zeroes base's data.
 				let next_t_start = target.get(ti).map_or(b.end, |e| e.start);
 				let seg_end = b.end.min(next_t_start);
 				push_aligned_coalesced(&mut out, pos, seg_end, target_size);

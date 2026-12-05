@@ -305,6 +305,8 @@ export interface BlockdiffApplyOptions {
    * compact `.bdiff` files created with no base, such as upstream `blockdiff create <out> <target>`).
    */
   allowNoBase?: boolean
+  /** When true, read back and SHA-256 hash the materialized target file after apply. */
+  verify?: boolean
 }
 
 /** Result returned by [`blockdiff_apply`]. */
@@ -314,6 +316,8 @@ export interface BlockdiffApplyResult {
   rangeCount: number
   diffDataBytes: number
   usedReflink: boolean
+  /** Lowercase hex SHA-256 of the materialized target file when `verify` was true. */
+  targetSha256?: string
 }
 
 /** Computes the file SHA-256 and concatenated 32-byte 4 KiB block hashes on a worker thread. */
@@ -402,8 +406,11 @@ export interface BlockdiffRangeInfo {
   length: number
 }
 
-/** Inspects a `.bdiff` header and ranges, or a regular file's filesystem extents, on a worker thread. */
-export declare function blockdiffView(inputPath: string, offset?: string | undefined | null): Promise<BlockdiffViewResult>
+/**
+ * Inspects a `.bdiff` header and ranges, or a regular file's filesystem extents, on a worker thread.
+ * Pass `includeFormatted = false` to omit the formatted text table when consuming JSON output.
+ */
+export declare function blockdiffView(inputPath: string, offset?: string | undefined | null, includeFormatted?: boolean | undefined | null): Promise<BlockdiffViewResult>
 
 /** Structured result of [`blockdiff_view`]. */
 export interface BlockdiffViewResult {
@@ -416,8 +423,8 @@ export interface BlockdiffViewResult {
   count: number
   ranges?: Array<BlockdiffRangeInfo>
   extents?: Array<BlockdiffExtentInfo>
-  /** Upstream-compatible formatted human-readable output. */
-  formatted: string
+  /** Human-readable formatted view output, populated only when `includeFormatted` is true (default). */
+  formatted?: string
 }
 
 export type CancelCause = 'user' | 'owner-close' | 'execution-timeout' | 'output-limit' | 'parent-handoff' | 'pause' | 'quit' | 'shutdown'

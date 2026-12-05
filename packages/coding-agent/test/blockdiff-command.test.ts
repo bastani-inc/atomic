@@ -33,15 +33,19 @@ describe("atomic blockdiff CLI", () => {
 			verify: true,
 			json: false,
 		});
-		assert.deepEqual(parseBlockdiffCommand(["apply", "in.bdiff", "vm2.img", "--base=base.img", "--json"]), {
-			kind: "apply",
-			bdiffInput: "in.bdiff",
-			targetFile: "vm2.img",
-			baseFile: "base.img",
-			allowNoBase: false,
-			expectedBaseSha256: undefined,
-			json: true,
-		});
+		assert.deepEqual(
+			parseBlockdiffCommand(["apply", "in.bdiff", "vm2.img", "--base=base.img", "--verify", "--json"]),
+			{
+				kind: "apply",
+				bdiffInput: "in.bdiff",
+				targetFile: "vm2.img",
+				baseFile: "base.img",
+				allowNoBase: false,
+				expectedBaseSha256: undefined,
+				verify: true,
+				json: true,
+			},
+		);
 		assert.deepEqual(parseBlockdiffCommand(["apply", "compact.bdiff", "out.img", "--no-base"]), {
 			kind: "apply",
 			bdiffInput: "compact.bdiff",
@@ -49,6 +53,7 @@ describe("atomic blockdiff CLI", () => {
 			baseFile: undefined,
 			allowNoBase: true,
 			expectedBaseSha256: undefined,
+			verify: false,
 			json: false,
 		});
 		assert.equal(parseBlockdiffCommand(["apply", "a", "b", "--base", "c", "--no-base"]).kind, "error");
@@ -154,18 +159,28 @@ describe("atomic blockdiff CLI", () => {
 		assert.equal(viewed.count, 1);
 		assert.deepEqual(viewed.ranges, [{ logicalOffset: 4096, length: 4096 }]);
 
-		// Apply with expected SHA-256 succeeds and uses singular "1 range"
+		// Apply with expected SHA-256 and --verify succeeds and prints sha256 + singular "1 range"
 		assert.equal(
-			await run(["apply", "snap.bdiff", "restored.img", "--base", "base.img", "--expected-base-sha256", baseSha]),
+			await run([
+				"apply",
+				"snap.bdiff",
+				"restored.img",
+				"--base",
+				"base.img",
+				"--expected-base-sha256",
+				baseSha,
+				"--verify",
+			]),
 			0,
 		);
 		assert.ok(out.includes("Applied snap.bdiff to restored.img"));
 		assert.ok(out.includes("1 range,"));
+		assert.ok(out.includes(`sha256=${createHash("sha256").update(targetBytes).digest("hex")}`));
 		assert.deepEqual(readFileSync(join(dir, "restored.img")), targetBytes);
 
 		// Apply without --base when header expects a non-empty base exits 1 with BASE_SIZE_MISMATCH
 		assert.equal(await run(["apply", "snap.bdiff", "missing-base.img"]), 1);
-		assert.ok(err.includes("[BASE_SIZE_MISMATCH]"));
+		assert.ok(err.includes("Error (BASE_SIZE_MISMATCH):"));
 		assert.ok(err.includes("--no-base"));
 
 		// Upstream-style compact .bdiff (base_size == target_size) restores with explicit --no-base
@@ -179,7 +194,7 @@ describe("atomic blockdiff CLI", () => {
 		compactBuf.fill(0x55, 4096, 8192);
 		writeFileSync(join(dir, "upstream-compact.bdiff"), compactBuf);
 		assert.equal(await run(["apply", "upstream-compact.bdiff", "upstream-out.img"]), 1);
-		assert.ok(err.includes("[BASE_SIZE_MISMATCH]"));
+		assert.ok(err.includes("Error (BASE_SIZE_MISMATCH):"));
 		assert.equal(await run(["apply", "upstream-compact.bdiff", "upstream-out.img", "--no-base"]), 0);
 		assert.deepEqual(readFileSync(join(dir, "upstream-out.img")), Buffer.alloc(4096, 0x55));
 
@@ -196,6 +211,6 @@ describe("atomic blockdiff CLI", () => {
 			]),
 			1,
 		);
-		assert.ok(err.includes("[BASE_HASH_MISMATCH]"));
+		assert.ok(err.includes("Error (BASE_HASH_MISMATCH):"));
 	});
 });

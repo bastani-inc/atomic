@@ -4,7 +4,7 @@
   "description": "Native Rust bindings for Atomic via N-API",
   "homepage": "https://github.com/bastani-inc/atomic",
   "author": "Bastani",
-  "license": "MIT",
+  "license": "MIT AND LicenseRef-blockdiff",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/bastani-inc/atomic.git",
@@ -50,6 +50,7 @@
   "files": [
     "native/index.js",
     "native/index.d.ts",
+    "NOTICE",
     "README.md",
     "CHANGELOG.md"
   ],

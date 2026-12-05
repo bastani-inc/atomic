@@ -7,7 +7,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use crate::atomic_file::{TempOutput, sync_file_all};
+use crate::atomic_file::{TempOutput, file_permission_mode};
 use crate::error::BlockdiffError;
 use crate::format::{
 	BDiffHeader, BLOCK_SIZE, DiffRange, HEADER_FIXED_LEN, MAGIC, parse_header_prefix,
@@ -87,7 +87,7 @@ pub fn sha256_open_file(file: &mut File, path: &Path) -> Result<String, Blockdif
 }
 
 /// Verifies that an already-cloned private temp file matches the expected base length and optional
-/// SHA-256 digest (fixing TOCTOU between base verification and cloning).
+/// SHA-256 digest (preventing a verify-then-clone swap race).
 pub fn verify_temp_base(
 	temp_file: &mut File,
 	temp_path: &Path,
@@ -153,9 +153,19 @@ pub fn copy_and_verify_base(
 		if let Some(h) = hasher.as_mut() {
 			h.update(&buf[..n]);
 		}
-		dst.write_all(&buf[..n]).map_err(|err| {
-			BlockdiffError::io(format!("Failed to write cloned base '{}'", dst_path.display()), err)
-		})?;
+		// Preserve all-zero holes on sparse files by seeking past all-zero chunks instead of writing zeros.
+		if buf[..n].iter().all(|&b| b == 0) {
+			dst.seek(SeekFrom::Current(n as i64)).map_err(|err| {
+				BlockdiffError::io(
+					format!("Failed to seek sparse hole in '{}'", dst_path.display()),
+					err,
+				)
+			})?;
+		} else {
+			dst.write_all(&buf[..n]).map_err(|err| {
+				BlockdiffError::io(format!("Failed to write cloned base '{}'", dst_path.display()), err)
+			})?;
+		}
 	}
 	if total != expected_size {
 		return Err(BlockdiffError::BaseSizeMismatch { expected: expected_size, actual: total });
@@ -289,6 +299,7 @@ pub fn read_and_validate_header(
 
 /// Creates a `.bdiff` file by comparing 4 KiB blocks against `base_file`, `base_block_hashes`,
 /// or an empty sparse file when neither is supplied.
+#[allow(clippy::too_many_arguments)]
 pub fn create_diff_content(
 	bdiff_output: &Path,
 	target_path: &Path,
@@ -296,11 +307,11 @@ pub fn create_diff_content(
 	base_block_hashes: Option<&[u8]>,
 	explicit_base_size: Option<u64>,
 	reported_engine: CaptureEngine,
+	verify: bool,
 ) -> Result<CreateResult, BlockdiffError> {
 	let mut target = File::open(target_path).map_err(|err| {
 		BlockdiffError::io(format!("Failed to open target file '{}'", target_path.display()), err)
 	})?;
-	sync_file_all(&target, target_path)?;
 	let target_size = target
 		.metadata()
 		.map_err(|err| {
@@ -347,7 +358,6 @@ pub fn create_diff_content(
 		let mut base = File::open(bp).map_err(|err| {
 			BlockdiffError::io(format!("Failed to open base file '{}'", bp.display()), err)
 		})?;
-		sync_file_all(&base, bp)?;
 		let b_size = base
 			.metadata()
 			.map_err(|err| {
@@ -374,6 +384,7 @@ pub fn create_diff_content(
 		diff_ranges,
 		reported_engine,
 		false,
+		verify,
 	)
 }
 
@@ -511,6 +522,7 @@ pub fn write_bdiff_from_ranges(
 	diff_ranges: Vec<DiffRange>,
 	engine: CaptureEngine,
 	shared_extents_found: bool,
+	verify: bool,
 ) -> Result<CreateResult, BlockdiffError> {
 	let header = BDiffHeader::new(target_size, base_size, diff_ranges);
 	let header_bytes = serialize_header(&header)?;
@@ -519,6 +531,7 @@ pub fn write_bdiff_from_ranges(
 		.checked_add(diff_data_bytes)
 		.ok_or_else(|| BlockdiffError::corrupt("bdiff file size overflows u64"))?;
 
+	let target_mode = file_permission_mode(target);
 	let mut temp = TempOutput::create_next_to(bdiff_output, "create")?;
 	let temp_path = temp.path().to_path_buf();
 	temp.file_mut().write_all(&header_bytes).map_err(|err| {
@@ -540,7 +553,7 @@ pub fn write_bdiff_from_ranges(
 		)?;
 	}
 
-	temp.persist(bdiff_output)?;
+	let bdiff_sha256 = temp.persist_with_mode(bdiff_output, target_mode, verify)?;
 
 	Ok(CreateResult {
 		engine,
@@ -551,16 +564,21 @@ pub fn write_bdiff_from_ranges(
 		bdiff_file_bytes,
 		shared_extents_found,
 		fallback_reason: None,
-		bdiff_sha256: None,
+		bdiff_sha256,
 	})
 }
 
 /// Checks that `options.base_file`, `options.allow_no_base`, and `options.expected_base_sha256`
-/// are compatible with `header.base_size`.
+/// are compatible with `header.base_size` and `header.target_size`.
+///
+/// Upstream `blockdiff create <out> <target>` (without `--base`) sets `base_size == target_size`,
+/// so `allow_no_base` accepts `base_size == 0` or `base_size == target_size` and refuses other
+/// non-zero base sizes that cannot come from a self-contained compact diff.
 pub fn check_no_base_allowed(
 	base_file: Option<&Path>,
 	expected_base_sha256: Option<&str>,
 	header_base_size: u64,
+	header_target_size: u64,
 	allow_no_base: bool,
 ) -> Result<(), BlockdiffError> {
 	if base_file.is_some() && allow_no_base {
@@ -572,7 +590,7 @@ pub fn check_no_base_allowed(
 				"expected_base_sha256 cannot be verified without a base file",
 			));
 		}
-		if header_base_size != 0 && !allow_no_base {
+		if header_base_size != 0 && (!allow_no_base || header_base_size != header_target_size) {
 			return Err(BlockdiffError::BaseSizeMismatch { expected: header_base_size, actual: 0 });
 		}
 	}
@@ -596,6 +614,7 @@ pub fn apply_diff_portable(options: &ApplyOptions<'_>) -> Result<ApplyResult, Bl
 		options.base_file,
 		options.expected_base_sha256,
 		header.base_size,
+		header.target_size,
 		options.allow_no_base,
 	)?;
 
@@ -603,11 +622,13 @@ pub fn apply_diff_portable(options: &ApplyOptions<'_>) -> Result<ApplyResult, Bl
 	let temp_path = temp.path().to_path_buf();
 	let mut buf = vec![0u8; COPY_BUF_LEN];
 
+	let mut base_mode = None;
 	if let Some(base_path) = options.base_file {
 		let mut base = File::open(base_path).map_err(|err| {
 			BlockdiffError::io(format!("Failed to open base file '{}'", base_path.display()), err)
 		})?;
-		// Copy and verify size + SHA-256 into our private O_EXCL temp in one pass (fixes A1 TOCTOU).
+		base_mode = file_permission_mode(&base);
+		// Copy and verify size + SHA-256 into the private temp file in one pass (no verify-then-copy race).
 		copy_and_verify_base(
 			&mut base,
 			base_path,
@@ -619,7 +640,7 @@ pub fn apply_diff_portable(options: &ApplyOptions<'_>) -> Result<ApplyResult, Bl
 		)?;
 	}
 
-	// Unconditionally set exact target length (bug B3 fix: handles shrink, grow, and sparse init).
+	// Unconditionally set exact target length to cover shrink, grow, and sparse initialization.
 	temp.file().set_len(header.target_size).map_err(|err| {
 		BlockdiffError::io(format!("Failed to size temporary target '{}'", temp_path.display()), err)
 	})?;
@@ -642,7 +663,7 @@ pub fn apply_diff_portable(options: &ApplyOptions<'_>) -> Result<ApplyResult, Bl
 		)?;
 	}
 
-	temp.persist(options.target_file)?;
+	let target_sha256 = temp.persist_with_mode(options.target_file, base_mode, options.verify)?;
 
 	Ok(ApplyResult {
 		target_size: header.target_size,
@@ -650,6 +671,7 @@ pub fn apply_diff_portable(options: &ApplyOptions<'_>) -> Result<ApplyResult, Bl
 		range_count: header.ranges.len(),
 		diff_data_bytes,
 		used_reflink: false,
+		target_sha256,
 	})
 }
 

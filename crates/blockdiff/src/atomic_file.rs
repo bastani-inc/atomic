@@ -1,8 +1,9 @@
 // Adapted from CognitionAI/blockdiff (https://github.com/CognitionAI/blockdiff)
 // Pinned commit: 8d10a60bfb31a9dd773843395e9ab3d7bb6dff9c
 // Change from upstream: crash-atomic temporary file creation (O_TMPFILE + linkat on Linux
-// where supported so kill -9 leaves zero directory entries, falling back to O_EXCL named
-// temp files with dead-PID sibling reaping), sync, rename, and parent-directory sync.
+// where supported so SIGKILL leaves zero directory entries, falling back to mode-0600 O_EXCL
+// named temp files with dead-PID sibling reaping), mode preservation via fchmod, sync, rename,
+// and parent-directory sync.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -26,11 +27,11 @@ pub struct TempOutput {
 }
 
 impl TempOutput {
-	/// Creates a temporary file in the same directory as `final_path`.
+	/// Creates a mode-0600 temporary file in the same directory as `final_path`.
 	///
 	/// On Linux, tries `O_TMPFILE` first so a `SIGKILL` during a large copy/apply leaves zero
-	/// files behind; falls back to a unique `O_CREAT | O_EXCL` file and reaps stale sibling
-	/// `.blockdiff-*-<pid>-*.tmp` files whose owner process has exited.
+	/// files behind; falls back to a unique mode-0600 `O_CREAT | O_EXCL` file and reaps stale
+	/// sibling `.blockdiff-*-<pid>-*.tmp` files whose owner process has exited.
 	pub fn create_next_to(final_path: &Path, tag: &str) -> Result<Self, BlockdiffError> {
 		let parent = parent_dir_of(final_path);
 		reap_stale_siblings(parent);
@@ -46,14 +47,21 @@ impl TempOutput {
 		Self::create_named_next_to(final_path, tag)
 	}
 
-	/// Creates a named unique file in the same directory as `final_path` with `O_CREAT | O_EXCL`.
+	/// Creates a named unique mode-0600 file in the same directory as `final_path` with `O_CREAT | O_EXCL`.
 	pub fn create_named_next_to(final_path: &Path, tag: &str) -> Result<Self, BlockdiffError> {
 		let parent = parent_dir_of(final_path);
 		let pid = std::process::id();
 
 		for _ in 0..128 {
 			let candidate = unique_temp_path(parent, tag, pid);
-			match OpenOptions::new().read(true).write(true).create_new(true).open(&candidate) {
+			let mut opts = OpenOptions::new();
+			opts.read(true).write(true).create_new(true);
+			#[cfg(unix)]
+			{
+				use std::os::unix::fs::OpenOptionsExt;
+				opts.mode(0o600);
+			}
+			match opts.open(&candidate) {
 				Ok(file) => {
 					let _ = file.try_lock();
 					return Ok(Self {
@@ -80,21 +88,6 @@ impl TempOutput {
 		))
 	}
 
-	/// Creates a unique non-existent path in the same directory as `final_path` without opening it.
-	/// Used by macOS `clonefile`, which atomically creates the destination path itself.
-	#[cfg(target_os = "macos")]
-	pub fn reserve_path_next_to(final_path: &Path, tag: &str) -> PathBuf {
-		let parent = parent_dir_of(final_path);
-		reap_stale_siblings(parent);
-		unique_temp_path(parent, tag, std::process::id())
-	}
-
-	/// Wraps a temporary file that was already atomically created at `path` (for example by `clonefile`).
-	#[cfg(target_os = "macos")]
-	pub fn from_existing(path: PathBuf, file: File) -> Self {
-		Self { path, file: Some(file), persisted: false }
-	}
-
 	pub fn path(&self) -> &Path {
 		&self.path
 	}
@@ -107,11 +100,49 @@ impl TempOutput {
 		self.file.as_mut().expect("TempOutput file still open before persist")
 	}
 
-	/// Syncs file contents, materializes or atomically renames to `final_path`, and syncs the
+	/// Applies `fallback_mode` (or the existing destination's mode if `final_path` already exists)
+	/// via `fchmod` on Unix, syncs file contents, optionally reads back and SHA-256 hashes the
+	/// open temporary file BEFORE publishing (so read failures never publish a corrupt/unreadable
+	/// output at `final_path`), materializes or atomically renames to `final_path`, and syncs the
 	/// parent directory on Unix.
-	pub fn persist(mut self, final_path: &Path) -> Result<(), BlockdiffError> {
-		let file = self.file.take().expect("TempOutput file still open before persist");
+	pub fn persist_with_mode(
+		self,
+		final_path: &Path,
+		fallback_mode: Option<u32>,
+		verify: bool,
+	) -> Result<Option<String>, BlockdiffError> {
+		self.persist_with_verifier(final_path, fallback_mode, |file, path| {
+			if verify {
+				Ok(Some(crate::platform::content::sha256_open_file(file, path)?))
+			} else {
+				Ok(None)
+			}
+		})
+	}
+
+	fn persist_with_verifier<F>(
+		mut self,
+		final_path: &Path,
+		fallback_mode: Option<u32>,
+		verifier: F,
+	) -> Result<Option<String>, BlockdiffError>
+	where
+		F: FnOnce(&mut File, &Path) -> Result<Option<String>, BlockdiffError>,
+	{
+		let mut file = self.file.take().expect("TempOutput file still open before persist");
+		#[cfg(unix)]
+		{
+			let target_mode = existing_file_mode(final_path).or(fallback_mode);
+			if let Some(mode) = target_mode {
+				fchmod_file(&file, &self.path, mode)?;
+			}
+		}
+		#[cfg(not(unix))]
+		let _ = fallback_mode;
+
 		sync_file_all(&file, &self.path)?;
+
+		let digest = verifier(&mut file, &self.path)?;
 
 		#[cfg(target_os = "linux")]
 		if self.unnamed {
@@ -119,7 +150,7 @@ impl TempOutput {
 			drop(file);
 			self.persisted = true;
 			sync_parent_dir(final_path)?;
-			return Ok(());
+			return Ok(digest);
 		}
 
 		drop(file);
@@ -137,7 +168,7 @@ impl TempOutput {
 		self.persisted = true;
 
 		sync_parent_dir(final_path)?;
-		Ok(())
+		Ok(digest)
 	}
 }
 
@@ -154,6 +185,41 @@ impl Drop for TempOutput {
 	}
 }
 
+/// Reads the permission bits (`mode & 0o7777`) of an open file on Unix, or `None` elsewhere.
+pub fn file_permission_mode(file: &File) -> Option<u32> {
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::PermissionsExt;
+		file.metadata().ok().map(|m| m.permissions().mode() & 0o7777)
+	}
+	#[cfg(not(unix))]
+	{
+		let _ = file;
+		None
+	}
+}
+
+#[cfg(unix)]
+fn existing_file_mode(path: &Path) -> Option<u32> {
+	use std::os::unix::fs::PermissionsExt;
+	std::fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o7777)
+}
+
+#[cfg(unix)]
+fn fchmod_file(file: &File, path: &Path, mode: u32) -> Result<(), BlockdiffError> {
+	use std::os::fd::AsRawFd;
+	// SAFETY: `file` is open and `mode` is masked to permission bits.
+	let rc = unsafe { libc::fchmod(file.as_raw_fd(), (mode & 0o7777) as libc::mode_t) };
+	if rc == 0 {
+		Ok(())
+	} else {
+		Err(BlockdiffError::io(
+			format!("Failed to set permissions on '{}'", path.display()),
+			io::Error::last_os_error(),
+		))
+	}
+}
+
 fn unique_temp_path(parent: &Path, tag: &str, pid: u32) -> PathBuf {
 	let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
 	let nanos = std::time::SystemTime::now()
@@ -165,7 +231,6 @@ fn unique_temp_path(parent: &Path, tag: &str, pid: u32) -> PathBuf {
 /// Parses `.blockdiff-<tag>-<pid>-<seq>-<hex>.tmp` and returns `<pid>` if valid.
 pub(crate) fn parse_temp_sibling_pid(file_name: &str) -> Option<u32> {
 	let rest = file_name.strip_prefix(".blockdiff-")?.strip_suffix(".tmp")?;
-	// Format ends with `-<pid>-<seq>-<hex>` (tag itself may contain hyphens like `probe-src`).
 	let mut parts = rest.rsplitn(4, '-');
 	let _hex = parts.next()?;
 	let _seq = parts.next()?;
@@ -199,8 +264,6 @@ pub fn reap_stale_siblings(dir: &Path) {
 			Ok(f) => f.try_lock().is_ok(),
 			Err(_) => false,
 		};
-		// Reap immediately if owner PID is gone and no live handle holds the advisory lock,
-		// or if unlocked and older than 5 s (handles PID reuse after a crash).
 		let stale_reused = unlocked
 			&& entry
 				.metadata()
@@ -258,12 +321,10 @@ fn try_open_o_tmpfile(dir: &Path) -> Option<File> {
 	use std::os::fd::FromRawFd;
 	use std::os::unix::ffi::OsStrExt;
 
-	// Require `/proc/self/fd` to be accessible so `linkat` can materialize the inode on persist.
 	if !Path::new("/proc/self/fd").is_dir() {
 		return None;
 	}
 	let c_dir = CString::new(dir.as_os_str().as_bytes()).ok()?;
-	// Note: omit O_EXCL so `linkat` is allowed to attach the inode to a directory entry on persist.
 	let flags = libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC;
 	// SAFETY: `c_dir` is NUL-terminated; mode `0o600` is valid for `O_TMPFILE`.
 	let fd = unsafe { libc::open(c_dir.as_ptr(), flags, 0o600 as libc::c_uint) };
@@ -285,7 +346,6 @@ fn link_o_tmpfile_into_place(file: &File, final_path: &Path) -> Result<(), Block
 	let c_final = CString::new(final_path.as_os_str().as_bytes())
 		.map_err(|_| BlockdiffError::invalid_input("destination path contains a NUL byte"))?;
 
-	// Fast path: destination does not exist -> link directly with zero temp directory entry ever created.
 	// SAFETY: Both paths are NUL-terminated; `AT_SYMLINK_FOLLOW` dereferences `/proc/self/fd/<fd>`.
 	let rc = unsafe {
 		libc::linkat(
@@ -307,7 +367,6 @@ fn link_o_tmpfile_into_place(file: &File, final_path: &Path) -> Result<(), Block
 		));
 	}
 
-	// Destination already exists: link to a unique sibling name and immediately atomically rename.
 	let parent = parent_dir_of(final_path);
 	let pid = std::process::id();
 	for _ in 0..128 {
@@ -360,7 +419,8 @@ pub fn parent_dir_of(path: &Path) -> &Path {
 	}
 }
 
-/// Syncs an open file to storage, retrying `EINTR` on Unix.
+/// Syncs an open file to storage, retrying `EINTR` on Unix and ignoring `PermissionDenied` on
+/// read-only Windows handles.
 pub fn sync_file_all(file: &File, path: &Path) -> Result<(), BlockdiffError> {
 	#[cfg(unix)]
 	{
@@ -370,9 +430,11 @@ pub fn sync_file_all(file: &File, path: &Path) -> Result<(), BlockdiffError> {
 	}
 	#[cfg(not(unix))]
 	{
-		file
-			.sync_all()
-			.map_err(|err| BlockdiffError::io(format!("Failed to sync '{}'", path.display()), err))
+		match file.sync_all() {
+			Ok(()) => Ok(()),
+			Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+			Err(err) => Err(BlockdiffError::io(format!("Failed to sync '{}'", path.display()), err)),
+		}
 	}
 }
 
@@ -420,5 +482,58 @@ pub fn sync_parent_dir(path: &Path) -> Result<(), BlockdiffError> {
 	{
 		let _ = path;
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::io::Write;
+
+	use super::*;
+
+	#[test]
+	fn failed_verify_leaves_no_output_and_removes_temp_file() {
+		let dir =
+			std::env::temp_dir().join(format!("atomic-blockdiff-verify-fail-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+
+		// 1. New destination: a verification failure must leave neither final_path nor temp files.
+		let final_new = dir.join("out.bdiff");
+		let mut tmp = TempOutput::create_named_next_to(&final_new, "create").unwrap();
+		tmp.file_mut().write_all(b"unreadable-payload").unwrap();
+		let err = tmp
+			.persist_with_verifier(&final_new, None, |_file, path| {
+				Err(BlockdiffError::io(
+					format!("Failed to read '{}' for checksum", path.display()),
+					io::Error::from_raw_os_error(5),
+				))
+			})
+			.unwrap_err();
+		assert_eq!(err.code(), "IO");
+		assert!(!final_new.exists(), "failed verify must not publish final_path");
+		let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+		assert!(
+			leftovers.is_empty(),
+			"failed verify must remove temporary file, found {leftovers:?}"
+		);
+
+		// 2. Existing destination: a verification failure must preserve the existing contents untouched.
+		let final_existing = dir.join("existing.bdiff");
+		std::fs::write(&final_existing, b"previous-good-data").unwrap();
+		let mut tmp2 = TempOutput::create_next_to(&final_existing, "create").unwrap();
+		tmp2.file_mut().write_all(b"new-unreadable-payload").unwrap();
+		let err2 = tmp2
+			.persist_with_verifier(&final_existing, None, |_file, path| {
+				Err(BlockdiffError::io(
+					format!("Failed to read '{}' for checksum", path.display()),
+					io::Error::from_raw_os_error(5),
+				))
+			})
+			.unwrap_err();
+		assert_eq!(err2.code(), "IO");
+		assert_eq!(std::fs::read(&final_existing).unwrap(), b"previous-good-data");
+
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

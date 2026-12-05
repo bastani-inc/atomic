@@ -21,7 +21,11 @@ interface NativeBlockdiffBinding {
 	blockdiffProbe(directory: string): Promise<BlockdiffCapabilities>;
 	blockdiffCreate(options: BlockdiffCreateOptions): Promise<BlockdiffCreateResult>;
 	blockdiffApply(options: BlockdiffApplyOptions): Promise<BlockdiffApplyResult>;
-	blockdiffView(inputPath: string, offset?: string | null): Promise<BlockdiffViewResult>;
+	blockdiffView(
+		inputPath: string,
+		offset?: string | null,
+		includeFormatted?: boolean | null,
+	): Promise<BlockdiffViewResult>;
 }
 
 const NATIVE_PACKAGE = "@bastani/atomic-natives";
@@ -43,7 +47,7 @@ const ENGINES: readonly BlockdiffEngine[] = ["auto", "metadata-only", "clone-bas
 
 const HELP = `Usage:
   ${APP_NAME} blockdiff create <bdiff_output> <target_file> [--base <base_file>] [--engine <mode>] [--verify] [--json]
-  ${APP_NAME} blockdiff apply <bdiff_input> <target_file> [--base <base_file> | --no-base] [--expected-base-sha256 <hex>] [--json]
+  ${APP_NAME} blockdiff apply <bdiff_input> <target_file> [--base <base_file> | --no-base] [--expected-base-sha256 <hex>] [--verify] [--json]
   ${APP_NAME} blockdiff view <input_file> [offset] [--json]
   ${APP_NAME} blockdiff probe [dir] [--json]
 
@@ -68,7 +72,7 @@ Options:
   --no-base                     (apply) Apply without a base even if header base_size > 0
                                 (only for self-contained compact diffs, e.g. upstream blockdiff)
   --engine <mode>               (create) auto (default), metadata-only, clone-base, or content
-  --verify                      (create) Read back and SHA-256 hash the generated .bdiff file
+  --verify                      (create, apply) Read back and SHA-256 hash the output file
   --expected-base-sha256 <hex>  (apply) Require base file SHA-256 to match before writing output
   --json                        Print machine-readable JSON to stdout`;
 
@@ -90,6 +94,7 @@ export type BlockdiffCommand =
 			readonly baseFile: string | undefined;
 			readonly allowNoBase: boolean;
 			readonly expectedBaseSha256: string | undefined;
+			readonly verify: boolean;
 			readonly json: boolean;
 	  }
 	| {
@@ -148,7 +153,7 @@ export function parseBlockdiffCommand(args: readonly string[]): BlockdiffCommand
 			json = true;
 			continue;
 		}
-		if (!endOfOptions && command === "create" && arg === "--verify") {
+		if (!endOfOptions && (command === "create" || command === "apply") && arg === "--verify") {
 			verify = true;
 			continue;
 		}
@@ -229,6 +234,7 @@ export function parseBlockdiffCommand(args: readonly string[]): BlockdiffCommand
 				baseFile,
 				allowNoBase,
 				expectedBaseSha256,
+				verify,
 				json,
 			};
 		case "view":
@@ -312,25 +318,27 @@ export async function runBlockdiffCommand(args: readonly string[], options: Bloc
 					...(baseFile === undefined ? {} : { baseFile }),
 					...(command.allowNoBase ? { allowNoBase: true } : {}),
 					...(command.expectedBaseSha256 === undefined ? {} : { expectedBaseSha256: command.expectedBaseSha256 }),
+					...(command.verify ? { verify: true } : {}),
 				});
 				if (command.json) {
 					stdout(`${JSON.stringify({ ...result, bdiffInput, targetFile, ...(baseFile ? { baseFile } : {}) })}\n`);
 				} else {
 					const cloneNote = result.usedReflink ? "reflink" : "copy";
+					const verifyNote = result.targetSha256 ? `, sha256=${result.targetSha256}` : "";
 					stdout(
-						`Applied ${command.bdiffInput} to ${command.targetFile} (${formatBytes(result.targetSize)}, ${formatRangeCount(result.rangeCount)}, ${cloneNote})\n`,
+						`Applied ${command.bdiffInput} to ${command.targetFile} (${formatBytes(result.targetSize)}, ${formatRangeCount(result.rangeCount)}, ${cloneNote}${verifyNote})\n`,
 					);
 				}
 				return 0;
 			}
 			case "view": {
 				const inputFile = resolve(options.cwd, command.inputFile);
-				const result = await native.blockdiffView(inputFile, command.offset);
+				const result = await native.blockdiffView(inputFile, command.offset, !command.json);
 				if (command.json) {
 					const { formatted: _formatted, ...payload } = result;
 					stdout(`${JSON.stringify(payload)}\n`);
 				} else {
-					stdout(result.formatted);
+					stdout(result.formatted ?? "");
 				}
 				return 0;
 			}
@@ -357,7 +365,11 @@ export async function runBlockdiffCommand(args: readonly string[], options: Bloc
 		}
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
-		stderr(`Error: ${message}\n`);
+		const code =
+			error instanceof Error && "code" in error && typeof (error as Error & { code?: unknown }).code === "string"
+				? (error as Error & { code: string }).code
+				: undefined;
+		stderr(code ? `Error (${code}): ${message}\n` : `Error: ${message}\n`);
 		return 1;
 	}
 }

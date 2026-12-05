@@ -23,7 +23,8 @@ pub use format::{
 };
 pub use platform::content::{compute_block_hashes, sha256_file};
 pub use platform::{
-	CapabilityReport, CaptureEngine, EngineRequest, FileExtent, probe_capabilities,
+	CapabilityReport, CaptureEngine, EngineRequest, FileExtent, ProbeFacts, TargetOs,
+	probe_capabilities, select_engine,
 };
 pub use view::{ViewResult, format_view, parse_hex_offset, view_path};
 
@@ -71,6 +72,8 @@ pub struct ApplyOptions<'a> {
 	/// Explicitly apply without a base even when `header.base_size > 0` (only for self-contained
 	/// compact `.bdiff` files created with no base, such as upstream `blockdiff create <out> <target>`).
 	pub allow_no_base: bool,
+	/// When true, read back and SHA-256 hash the materialized target file after apply.
+	pub verify: bool,
 }
 
 /// Result returned by [`apply_diff`].
@@ -81,6 +84,8 @@ pub struct ApplyResult {
 	pub range_count: usize,
 	pub diff_data_bytes: u64,
 	pub used_reflink: bool,
+	/// Lowercase hex SHA-256 of the materialized target file when `verify` was true.
+	pub target_sha256: Option<String>,
 }
 
 /// Output of [`compute_block_hashes`].
@@ -95,17 +100,11 @@ pub struct BlockHashesResult {
 }
 
 /// Creates a `.bdiff` file atomically using the requested (or auto-probed) capture engine.
+///
+/// When `options.verify` is true, the temporary output file is read back and SHA-256 hashed
+/// BEFORE being published at `options.bdiff_output`, so read errors never leave an unreadable
+/// file at the final path.
 pub fn create_diff(options: &CreateOptions<'_>) -> Result<CreateResult, BlockdiffError> {
-	let mut result = create_diff_inner(options)?;
-	if options.verify {
-		// Read back and hash every byte of the output so unreadable blocks on CoW media surface EIO.
-		let digest = sha256_file(options.bdiff_output)?;
-		result.bdiff_sha256 = Some(digest);
-	}
-	Ok(result)
-}
-
-fn create_diff_inner(options: &CreateOptions<'_>) -> Result<CreateResult, BlockdiffError> {
 	match options.engine {
 		EngineRequest::Content => platform::content::create_diff_content(
 			options.bdiff_output,
@@ -114,6 +113,7 @@ fn create_diff_inner(options: &CreateOptions<'_>) -> Result<CreateResult, Blockd
 			options.base_block_hashes,
 			options.base_size,
 			CaptureEngine::Content,
+			options.verify,
 		),
 		EngineRequest::MetadataOnly => {
 			if options.base_block_hashes.is_some() {
@@ -127,62 +127,29 @@ fn create_diff_inner(options: &CreateOptions<'_>) -> Result<CreateResult, Blockd
 					options.bdiff_output,
 					options.target_file,
 					options.base_file,
+					false,
+					options.verify,
 				)
 			}
-			#[cfg(windows)]
+			#[cfg(not(target_os = "linux"))]
 			{
-				platform::windows::create_diff_refs(
-					options.bdiff_output,
-					options.target_file,
-					options.base_file,
-					true,
-				)
-			}
-			#[cfg(not(any(target_os = "linux", windows)))]
-			{
-				Err(BlockdiffError::unsupported(format!(
-					"metadata-only blockdiff is not supported on {}",
-					std::env::consts::OS
-				)))
+				let _ = select_engine(
+					TargetOs::current(),
+					"unknown",
+					&ProbeFacts::default(),
+					EngineRequest::MetadataOnly,
+				)?;
+				unreachable!("non-Linux MetadataOnly is always refused by select_engine")
 			}
 		},
 		EngineRequest::CloneBase => {
-			#[cfg(target_os = "macos")]
-			{
-				platform::macos::create_diff_clone_base(
-					options.bdiff_output,
-					options.target_file,
-					options.base_file,
-					options.base_block_hashes,
-					options.base_size,
-				)
-			}
-			#[cfg(windows)]
-			{
-				if options.base_block_hashes.is_some() {
-					return platform::content::create_diff_content(
-						options.bdiff_output,
-						options.target_file,
-						options.base_file,
-						options.base_block_hashes,
-						options.base_size,
-						CaptureEngine::CloneBase,
-					);
-				}
-				platform::windows::create_diff_refs(
-					options.bdiff_output,
-					options.target_file,
-					options.base_file,
-					false,
-				)
-			}
-			#[cfg(not(any(target_os = "macos", windows)))]
-			{
-				Err(BlockdiffError::unsupported(format!(
-					"clone-base blockdiff is not supported on {}",
-					std::env::consts::OS
-				)))
-			}
+			let _ = select_engine(
+				TargetOs::current(),
+				"unknown",
+				&ProbeFacts::default(),
+				EngineRequest::CloneBase,
+			)?;
+			unreachable!("CloneBase is always refused by select_engine in 0.11.0")
 		},
 		EngineRequest::Auto => {
 			if options.base_block_hashes.is_some() {
@@ -193,6 +160,7 @@ fn create_diff_inner(options: &CreateOptions<'_>) -> Result<CreateResult, Blockd
 					options.base_block_hashes,
 					options.base_size,
 					CaptureEngine::Content,
+					options.verify,
 				);
 			}
 
@@ -202,6 +170,8 @@ fn create_diff_inner(options: &CreateOptions<'_>) -> Result<CreateResult, Blockd
 					options.bdiff_output,
 					options.target_file,
 					options.base_file,
+					true,
+					options.verify,
 				) {
 					Ok(result) => Ok(result),
 					Err(
@@ -216,6 +186,7 @@ fn create_diff_inner(options: &CreateOptions<'_>) -> Result<CreateResult, Blockd
 							None,
 							None,
 							CaptureEngine::Content,
+							options.verify,
 						)?;
 						result.fallback_reason = Some(reason);
 						Ok(result)
@@ -223,73 +194,7 @@ fn create_diff_inner(options: &CreateOptions<'_>) -> Result<CreateResult, Blockd
 					Err(err) => Err(err),
 				}
 			}
-			#[cfg(target_os = "macos")]
-			{
-				let dir = atomic_file::parent_dir_of(options.target_file);
-				match probe_capabilities(dir) {
-					Ok(cap) if cap.recommended_engine == CaptureEngine::CloneBase => {
-						platform::macos::create_diff_clone_base(
-							options.bdiff_output,
-							options.target_file,
-							options.base_file,
-							None,
-							None,
-						)
-					},
-					Ok(cap) => {
-						let mut result = platform::content::create_diff_content(
-							options.bdiff_output,
-							options.target_file,
-							options.base_file,
-							None,
-							None,
-							CaptureEngine::Content,
-						)?;
-						result.fallback_reason = cap.reason;
-						Ok(result)
-					},
-					Err(err) => {
-						let mut result = platform::content::create_diff_content(
-							options.bdiff_output,
-							options.target_file,
-							options.base_file,
-							None,
-							None,
-							CaptureEngine::Content,
-						)?;
-						result.fallback_reason = Some(err.to_string());
-						Ok(result)
-					},
-				}
-			}
-			#[cfg(windows)]
-			{
-				match platform::windows::create_diff_refs(
-					options.bdiff_output,
-					options.target_file,
-					options.base_file,
-					false,
-				) {
-					Ok(result) => Ok(result),
-					Err(
-						err @ (BlockdiffError::Unsupported { .. }
-						| BlockdiffError::UnsafeFileState { .. }),
-					) => {
-						let reason = err.to_string();
-						let mut result = platform::windows::create_diff_windows_fallback(
-							options.bdiff_output,
-							options.target_file,
-							options.base_file,
-							None,
-							None,
-						)?;
-						result.fallback_reason = Some(reason);
-						Ok(result)
-					},
-					Err(err) => Err(err),
-				}
-			}
-			#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+			#[cfg(not(target_os = "linux"))]
 			{
 				platform::content::create_diff_content(
 					options.bdiff_output,
@@ -298,6 +203,7 @@ fn create_diff_inner(options: &CreateOptions<'_>) -> Result<CreateResult, Blockd
 					None,
 					None,
 					CaptureEngine::Content,
+					options.verify,
 				)
 			}
 		},
@@ -305,20 +211,15 @@ fn create_diff_inner(options: &CreateOptions<'_>) -> Result<CreateResult, Blockd
 }
 
 /// Applies a `.bdiff` file atomically to produce `options.target_file`.
+///
+/// When `options.verify` is true, the temporary output file is read back and SHA-256 hashed
+/// BEFORE being published at `options.target_file`.
 pub fn apply_diff(options: &ApplyOptions<'_>) -> Result<ApplyResult, BlockdiffError> {
 	#[cfg(target_os = "linux")]
 	{
 		platform::linux::apply_diff_linux(options)
 	}
-	#[cfg(target_os = "macos")]
-	{
-		platform::macos::apply_diff_macos(options)
-	}
-	#[cfg(windows)]
-	{
-		platform::windows::apply_diff_windows(options)
-	}
-	#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+	#[cfg(not(target_os = "linux"))]
 	{
 		platform::content::apply_diff_portable(options)
 	}
@@ -340,6 +241,70 @@ mod tests {
 		));
 		fs::create_dir_all(&dir).unwrap();
 		dir
+	}
+
+	#[test]
+	fn select_engine_exhaustive_over_all_os_fs_probe_combinations() {
+		let oses = [TargetOs::Linux, TargetOs::MacOs, TargetOs::Windows, TargetOs::Other];
+		let filesystems =
+			["xfs", "btrfs", "ext4", "tmpfs", "overlayfs", "apfs", "hfs", "refs", "ntfs", "other"];
+		let requests = [
+			EngineRequest::Auto,
+			EngineRequest::MetadataOnly,
+			EngineRequest::CloneBase,
+			EngineRequest::Content,
+		];
+
+		for os in oses {
+			for fs_type in filesystems {
+				for mask in 0u8..16 {
+					let facts = ProbeFacts {
+						block_map: (mask & 1) != 0,
+						clone_ok: (mask & 2) != 0,
+						shared_verified: (mask & 4) != 0,
+						rewrite_verified: (mask & 8) != 0,
+					};
+					let allow_metadata = os == TargetOs::Linux
+						&& (fs_type == "xfs" || fs_type == "btrfs")
+						&& facts.block_map
+						&& facts.clone_ok
+						&& facts.shared_verified
+						&& facts.rewrite_verified;
+
+					for req in requests {
+						let res = select_engine(os, fs_type, &facts, req);
+						match req {
+							EngineRequest::Content => {
+								assert_eq!(res.unwrap(), (CaptureEngine::Content, None));
+							},
+							EngineRequest::CloneBase => {
+								assert_eq!(res.unwrap_err().code(), "UNSUPPORTED");
+							},
+							EngineRequest::MetadataOnly => {
+								if allow_metadata {
+									assert_eq!(res.unwrap(), (CaptureEngine::MetadataOnly, None));
+								} else {
+									assert_eq!(res.unwrap_err().code(), "UNSUPPORTED");
+								}
+							},
+							EngineRequest::Auto => {
+								let (engine, reason) = res.unwrap();
+								if allow_metadata {
+									assert_eq!(engine, CaptureEngine::MetadataOnly);
+									assert!(reason.is_none());
+								} else {
+									assert_eq!(engine, CaptureEngine::Content);
+									assert!(reason.is_some());
+								}
+								if os == TargetOs::MacOs || os == TargetOs::Windows {
+									assert_eq!(engine, CaptureEngine::Content);
+								}
+							},
+						}
+					}
+				}
+			}
+		}
 	}
 
 	#[test]
@@ -396,7 +361,7 @@ mod tests {
 		dos[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
 		assert_eq!(parse_header(&dos, 4096).unwrap_err().code(), "CORRUPT");
 
-		// 3. Range exceeding target_size (bug B5 / X1)
+		// 3. Range exceeding target_size
 		let mut oob = vec![0u8; 8192];
 		oob[0..8].copy_from_slice(MAGIC);
 		oob[8..16].copy_from_slice(&4096u64.to_le_bytes());
@@ -406,7 +371,7 @@ mod tests {
 		oob[40..48].copy_from_slice(&4096u64.to_le_bytes());
 		assert_eq!(parse_header(&oob, 8192).unwrap_err().code(), "CORRUPT");
 
-		// 4. Unsorted / overlapping ranges (bug B5 / X4)
+		// 4. Unsorted / overlapping ranges
 		let mut overlap = vec![0u8; 4096 + 8192];
 		overlap[0..8].copy_from_slice(MAGIC);
 		overlap[8..16].copy_from_slice(&16384u64.to_le_bytes());
@@ -454,7 +419,7 @@ mod tests {
 	}
 
 	#[test]
-	fn diff_ranges_covers_target_holes_over_base_data_b1() {
+	fn diff_ranges_covers_target_holes_over_base_data() {
 		// Base has 3 blocks [0, 12288); target punched a hole in block 1 [4096, 8192).
 		let base =
 			vec![Extent { logical_offset: 0, physical_offset: 100_000, length: 12288, shared: true }];
@@ -467,7 +432,7 @@ mod tests {
 	}
 
 	#[test]
-	fn diff_ranges_clamps_unaligned_eof_b2_and_rounds_1k_blocks_outward() {
+	fn diff_ranges_clamps_unaligned_eof_and_rounds_1k_blocks_outward() {
 		// Non-4 KiB target (5000 bytes) with block-rounded extent [0, 8192).
 		let target =
 			vec![Extent { logical_offset: 0, physical_offset: 4096, length: 8192, shared: false }];
@@ -546,7 +511,7 @@ mod tests {
 		assert!(res_h.bdiff_sha256.is_none());
 		assert_eq!(fs::read(&bdiff).unwrap(), fs::read(&bdiff_hashed).unwrap());
 
-		// Pre-populate restored with larger stale data to verify bug B3 fix (truncation + atomic replace).
+		// Pre-populate restored with larger stale data to verify unconditional truncation and atomic replacement.
 		fs::write(&restored, vec![b'X'; 32_768]).unwrap();
 
 		// Wrong base hash must be refused before modifying target.
@@ -558,23 +523,26 @@ mod tests {
 				"0000000000000000000000000000000000000000000000000000000000000000",
 			),
 			allow_no_base: false,
+			verify: false,
 		});
 		assert_eq!(bad_hash.unwrap_err().code(), "BASE_HASH_MISMATCH");
 		assert_eq!(fs::read(&restored).unwrap().len(), 32_768);
 
-		// Correct apply reproduces target byte for byte.
+		// Correct apply reproduces target byte for byte and verifies target_sha256 when requested.
 		let applied = apply_diff(&ApplyOptions {
 			bdiff_input: &bdiff,
 			target_file: &restored,
 			base_file: Some(&base),
 			expected_base_sha256: Some(&hashes.file_sha256),
 			allow_no_base: false,
+			verify: true,
 		})
 		.unwrap();
 		assert_eq!(applied.target_size, target_data.len() as u64);
+		assert_eq!(applied.target_sha256, Some(sha256_file(&target).unwrap()));
 		assert_eq!(fs::read(&restored).unwrap(), target_data);
 
-		// Wrong base size must be refused (bug B4 fix).
+		// Wrong base size must be refused.
 		let wrong_base = dir.join("wrong_base.bin");
 		fs::write(&wrong_base, vec![b'A'; 4096]).unwrap();
 		let err = apply_diff(&ApplyOptions {
@@ -583,6 +551,7 @@ mod tests {
 			base_file: Some(&wrong_base),
 			expected_base_sha256: None,
 			allow_no_base: false,
+			verify: false,
 		})
 		.unwrap_err();
 		assert_eq!(err.code(), "BASE_SIZE_MISMATCH");
@@ -594,13 +563,27 @@ mod tests {
 			base_file: None,
 			expected_base_sha256: None,
 			allow_no_base: false,
+			verify: false,
 		})
 		.unwrap_err();
 		assert_eq!(no_base_err.code(), "BASE_SIZE_MISMATCH");
 		assert!(no_base_err.to_string().contains("--no-base"));
 
+		// Even with allow_no_base: true, a diff whose base_size != target_size is refused so
+		// mistaken --no-base on a real delta diff cannot silently produce wrong bytes.
+		let bad_no_base = apply_diff(&ApplyOptions {
+			bdiff_input: &bdiff,
+			target_file: &restored,
+			base_file: None,
+			expected_base_sha256: None,
+			allow_no_base: true,
+			verify: false,
+		})
+		.unwrap_err();
+		assert_eq!(bad_no_base.code(), "BASE_SIZE_MISMATCH");
+
 		// Upstream-style compact .bdiff (writes base_size == target_size with all non-zero blocks)
-		// is refused without --no-base and restored accurately with allow_no_base: true (A6).
+		// is refused without --no-base and restored accurately with allow_no_base: true.
 		let upstream_compact = dir.join("upstream-compact.bdiff");
 		let compact_data = vec![b'U'; 8192];
 		let mut compact_hdr = serialize_header(&BDiffHeader::new(
@@ -620,6 +603,7 @@ mod tests {
 				base_file: None,
 				expected_base_sha256: None,
 				allow_no_base: false,
+				verify: false,
 			})
 			.unwrap_err()
 			.code(),
@@ -633,11 +617,160 @@ mod tests {
 			base_file: None,
 			expected_base_sha256: None,
 			allow_no_base: true,
+			verify: false,
 		})
 		.unwrap();
 		assert_eq!(fs::read(&compact_out).unwrap(), compact_data);
 
-		// Dead-PID stale sibling temp files are reaped on next create/apply (A1).
+		// 8 MiB base with 3 blocks modified at offset 28672 under auto engine must reproduce target exactly.
+		let large_base = dir.join("large_base.img");
+		let large_target = dir.join("large_target.img");
+		let large_bdiff = dir.join("large.bdiff");
+		let large_out = dir.join("large_out.img");
+		let mut large_base_bytes = vec![0x2Au8; 8 * 1024 * 1024];
+		for (idx, byte) in large_base_bytes.iter_mut().enumerate().step_by(4096) {
+			*byte = (idx / 4096) as u8;
+		}
+		fs::write(&large_base, &large_base_bytes).unwrap();
+		let mut large_target_bytes = large_base_bytes;
+		large_target_bytes[28672..28672 + 12288].fill(0xE7);
+		fs::write(&large_target, &large_target_bytes).unwrap();
+		create_diff(&CreateOptions {
+			bdiff_output: &large_bdiff,
+			target_file: &large_target,
+			base_file: Some(&large_base),
+			engine: EngineRequest::Auto,
+			base_block_hashes: None,
+			base_size: None,
+			verify: true,
+		})
+		.unwrap();
+		apply_diff(&ApplyOptions {
+			bdiff_input: &large_bdiff,
+			target_file: &large_out,
+			base_file: Some(&large_base),
+			expected_base_sha256: None,
+			allow_no_base: false,
+			verify: true,
+		})
+		.unwrap();
+		assert_eq!(fs::read(&large_out).unwrap(), large_target_bytes);
+
+		// Large sparse base (10 GiB apparent, 8 KiB allocated) on non-reflink FS preserves holes on apply.
+		#[cfg(target_os = "linux")]
+		{
+			use std::io::{Seek, SeekFrom};
+			let sp_base = dir.join("sparse_base.img");
+			let sp_target = dir.join("sparse_target.img");
+			let sp_bdiff = dir.join("sparse.bdiff");
+			let sp_out = dir.join("sparse_out.img");
+			let sp_size = 10u64 * 1024 * 1024 * 1024;
+			{
+				let mut fb = fs::File::create(&sp_base).unwrap();
+				fb.set_len(sp_size).unwrap();
+				fb.seek(SeekFrom::Start(5u64 * 1024 * 1024 * 1024)).unwrap();
+				fb.write_all(&[0xABu8; 4096]).unwrap();
+				fb.sync_all().unwrap();
+			}
+			{
+				let mut ft = fs::File::create(&sp_target).unwrap();
+				ft.set_len(sp_size).unwrap();
+				ft.seek(SeekFrom::Start(5u64 * 1024 * 1024 * 1024)).unwrap();
+				ft.write_all(&[0xABu8; 4096]).unwrap();
+				ft.seek(SeekFrom::Start(4096 * 100)).unwrap();
+				ft.write_all(&[0xCDu8; 4096]).unwrap();
+				ft.sync_all().unwrap();
+			}
+			let mut sp_hdr = serialize_header(&BDiffHeader::new(
+				sp_size,
+				sp_size,
+				vec![DiffRange { logical_offset: 4096 * 100, length: 4096 }],
+			))
+			.unwrap();
+			sp_hdr.extend_from_slice(&[0xCDu8; 4096]);
+			fs::write(&sp_bdiff, &sp_hdr).unwrap();
+			apply_diff(&ApplyOptions {
+				bdiff_input: &sp_bdiff,
+				target_file: &sp_out,
+				base_file: Some(&sp_base),
+				expected_base_sha256: None,
+				allow_no_base: false,
+				verify: false,
+			})
+			.unwrap();
+			use std::os::unix::fs::MetadataExt;
+			let out_meta = fs::metadata(&sp_out).unwrap();
+			assert_eq!(out_meta.len(), sp_size);
+			assert!(
+				out_meta.blocks() * 512 < 1024 * 1024,
+				"sparse apply materialized holes: {} bytes",
+				out_meta.blocks() * 512
+			);
+			let mut check = fs::File::open(&sp_out).unwrap();
+			let mut b1 = [0u8; 4096];
+			check.seek(SeekFrom::Start(4096 * 100)).unwrap();
+			std::io::Read::read_exact(&mut check, &mut b1).unwrap();
+			assert_eq!(b1, [0xCDu8; 4096]);
+			let mut b2 = [0u8; 4096];
+			check.seek(SeekFrom::Start(5u64 * 1024 * 1024 * 1024)).unwrap();
+			std::io::Read::read_exact(&mut check, &mut b2).unwrap();
+			assert_eq!(b2, [0xABu8; 4096]);
+		}
+
+		// Unix permission preservation: existing destination keeps its mode; new outputs inherit
+		// base mode on apply and target mode on create.
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			let mode_base = dir.join("mode_base.bin");
+			let mode_target = dir.join("mode_target.bin");
+			let mode_bdiff = dir.join("mode.bdiff");
+			let mode_new_out = dir.join("mode_new_out.bin");
+			let mode_existing_out = dir.join("mode_existing_out.bin");
+
+			fs::write(&mode_base, vec![b'A'; 4096]).unwrap();
+			fs::set_permissions(&mode_base, fs::Permissions::from_mode(0o750)).unwrap();
+			fs::write(&mode_target, vec![b'B'; 4096]).unwrap();
+			fs::set_permissions(&mode_target, fs::Permissions::from_mode(0o640)).unwrap();
+
+			create_diff(&CreateOptions {
+				bdiff_output: &mode_bdiff,
+				target_file: &mode_target,
+				base_file: Some(&mode_base),
+				engine: EngineRequest::Content,
+				base_block_hashes: None,
+				base_size: None,
+				verify: false,
+			})
+			.unwrap();
+			assert_eq!(fs::metadata(&mode_bdiff).unwrap().permissions().mode() & 0o777, 0o640);
+
+			apply_diff(&ApplyOptions {
+				bdiff_input: &mode_bdiff,
+				target_file: &mode_new_out,
+				base_file: Some(&mode_base),
+				expected_base_sha256: None,
+				allow_no_base: false,
+				verify: false,
+			})
+			.unwrap();
+			assert_eq!(fs::metadata(&mode_new_out).unwrap().permissions().mode() & 0o777, 0o750);
+
+			fs::write(&mode_existing_out, b"existing").unwrap();
+			fs::set_permissions(&mode_existing_out, fs::Permissions::from_mode(0o600)).unwrap();
+			apply_diff(&ApplyOptions {
+				bdiff_input: &mode_bdiff,
+				target_file: &mode_existing_out,
+				base_file: Some(&mode_base),
+				expected_base_sha256: None,
+				allow_no_base: false,
+				verify: false,
+			})
+			.unwrap();
+			assert_eq!(fs::metadata(&mode_existing_out).unwrap().permissions().mode() & 0o777, 0o600);
+		}
+
+		// Dead-PID stale sibling temp files are reaped on next create/apply.
 		let orphan = dir.join(".blockdiff-apply-99999999-0-deadbeef.tmp");
 		fs::write(&orphan, b"stale-orphan").unwrap();
 		assert!(orphan.exists());
@@ -719,6 +852,7 @@ mod tests {
 			base_file: None,
 			expected_base_sha256: None,
 			allow_no_base: false,
+			verify: false,
 		})
 		.unwrap_err();
 		assert_eq!(err.code(), "CORRUPT");
@@ -741,6 +875,7 @@ mod tests {
 					base_file: None,
 					expected_base_sha256: None,
 					allow_no_base: false,
+					verify: false,
 				})
 				.unwrap_err();
 				assert_eq!(err40.code(), "CORRUPT");
@@ -767,7 +902,7 @@ mod tests {
 		assert!(cap.whole_file_clone);
 		assert!(cap.range_clone);
 
-		// 1. Hole punched in target over base data (bug B1 / U2)
+		// 1. Hole punched in target over base data
 		let base = xfs_dir.join("base.img");
 		let target = xfs_dir.join("target.img");
 		let bdiff = xfs_dir.join("hole.bdiff");
@@ -809,12 +944,14 @@ mod tests {
 			base_file: Some(&base),
 			expected_base_sha256: None,
 			allow_no_base: false,
+			verify: true,
 		})
 		.unwrap();
 		assert!(applied.used_reflink);
+		assert!(applied.target_sha256.is_some());
 		assert_eq!(fs::read(&out).unwrap(), fs::read(&target).unwrap());
 
-		// 2. Non-4 KiB-aligned file size (bug B2 / U1)
+		// 2. Non-4 KiB-aligned file size
 		let small_base = xfs_dir.join("small_base.bin");
 		let small_target = xfs_dir.join("small_target.bin");
 		let small_bdiff = xfs_dir.join("small.bdiff");
@@ -842,6 +979,7 @@ mod tests {
 			base_file: Some(&small_base),
 			expected_base_sha256: None,
 			allow_no_base: false,
+			verify: false,
 		})
 		.unwrap();
 		assert_eq!(fs::read(&small_out).unwrap(), fs::read(&small_target).unwrap());
@@ -889,11 +1027,34 @@ mod tests {
 			base_file: Some(&append_base),
 			expected_base_sha256: None,
 			allow_no_base: false,
+			verify: false,
 		})
 		.unwrap();
 		assert_eq!(fs::read(&append_out).unwrap(), fs::read(&append_target).unwrap());
 
-		// 4. Cross-device base refusal under metadata-only (bug U5), and auto fallback reports fallback_reason
+		// 4. Separate (non-reflinked) files on XFS fall back to compact content diff under auto.
+		let sep_base = xfs_dir.join("sep_base.img");
+		let sep_target = xfs_dir.join("sep_target.img");
+		let sep_bdiff = xfs_dir.join("sep.bdiff");
+		fs::write(&sep_base, vec![b'K'; 65_536]).unwrap();
+		let mut sep_t = vec![b'K'; 65_536];
+		sep_t[4096] = b'L';
+		fs::write(&sep_target, &sep_t).unwrap();
+		let sep_res = create_diff(&CreateOptions {
+			bdiff_output: &sep_bdiff,
+			target_file: &sep_target,
+			base_file: Some(&sep_base),
+			engine: EngineRequest::Auto,
+			base_block_hashes: None,
+			base_size: None,
+			verify: false,
+		})
+		.unwrap();
+		assert_eq!(sep_res.engine, CaptureEngine::Content);
+		assert_eq!(sep_res.diff_data_bytes, 4096);
+		assert!(sep_res.fallback_reason.is_some());
+
+		// 5. Cross-device base refusal under metadata-only, and auto fallback reports fallback_reason
 		let other_dir = temp_test_dir("xdev");
 		let other_base = other_dir.join("other_base.bin");
 		fs::write(&other_base, vec![b'A'; 12_288]).unwrap();

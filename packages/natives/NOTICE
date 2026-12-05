@@ -1,0 +1,12 @@
+Third-Party Notice for blockdiff bindings in @bastani/atomic-natives
+
+The blockdiff functionality in @bastani/atomic-natives compiles the vendored
+crates/blockdiff crate, which is derived from CognitionAI/blockdiff:
+  Source repository: https://github.com/CognitionAI/blockdiff
+  Pinned commit:     8d10a60bfb31a9dd773843395e9ab3d7bb6dff9c
+  Design post:       https://cognition.com/blog/blockdiff
+
+Cognition's blog post announces the repository as open source; the upstream
+repository contains no LICENSE file at commit 8d10a60bfb31a9dd773843395e9ab3d7bb6dff9c.
+Atomic's modifications to the upstream code are documented in
+crates/blockdiff/README.md.

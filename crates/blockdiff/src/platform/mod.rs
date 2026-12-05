@@ -1,4 +1,4 @@
-// Platform capability probing and three-tier blockdiff engines.
+// Platform capability probing, pure engine selection, and blockdiff engines.
 // Every engine emits and consumes the exact same Cognition `BDIFFv1\0` wire format.
 
 pub mod content;
@@ -13,14 +13,67 @@ use std::fmt;
 use std::path::Path;
 
 use crate::error::BlockdiffError;
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use crate::format::BLOCK_SIZE;
+
+/// Operating system classification used by the pure [`select_engine`] policy function.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TargetOs {
+	Linux,
+	MacOs,
+	Windows,
+	Other,
+}
+
+impl TargetOs {
+	pub fn current() -> Self {
+		#[cfg(target_os = "linux")]
+		{
+			Self::Linux
+		}
+		#[cfg(target_os = "macos")]
+		{
+			Self::MacOs
+		}
+		#[cfg(windows)]
+		{
+			Self::Windows
+		}
+		#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+		{
+			Self::Other
+		}
+	}
+
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Linux => "linux",
+			Self::MacOs => "macos",
+			Self::Windows => "windows",
+			Self::Other => "other",
+		}
+	}
+}
+
+/// Measured filesystem probe facts fed into [`select_engine`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ProbeFacts {
+	/// Filesystem returned valid, safe extent maps (e.g. Linux FIEMAP).
+	pub block_map: bool,
+	/// Filesystem succeeded in cloning a probe file (e.g. Linux FICLONE).
+	pub clone_ok: bool,
+	/// Pristine clone reported zero differing ranges against its source.
+	pub shared_verified: bool,
+	/// After overwriting one cloned block and syncing, the extent map reported exactly that block as diverged.
+	pub rewrite_verified: bool,
+}
 
 /// The active capture engine tier that actually ran or is recommended for a directory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CaptureEngine {
-	/// Filesystem block map plus range clone (for example Linux XFS `reflink=1`/btrfs or Windows ReFS 4 KiB).
+	/// Filesystem block map plus range clone (probe-confirmed Linux XFS `reflink=1` or btrfs).
 	MetadataOnly,
-	/// Whole-file clone plus block map or content diff, with changed bytes copied (for example macOS APFS or Windows ReFS 64 KiB).
+	/// Reserved for whole-file clone tiers (disabled in 0.11.0).
 	CloneBase,
 	/// Portable 4 KiB block-content / block-hash comparison (works on every filesystem and OS).
 	Content,
@@ -63,6 +116,84 @@ impl EngineRequest {
 				"unknown engine '{value}': expected auto, metadata-only, clone-base, or content"
 			))),
 		}
+	}
+}
+
+/// Pure, no-I/O engine selection policy used by both `probe_capabilities` and `create_diff`.
+///
+/// Only probe-confirmed Linux XFS (`reflink=1`) and Linux btrfs may select `MetadataOnly`.
+/// macOS, Windows, and all other Linux filesystems select `Content` under `Auto` and refuse
+/// explicit `MetadataOnly` / `CloneBase` requests with `BlockdiffError::Unsupported`.
+pub fn select_engine(
+	os: TargetOs,
+	fs_type: &str,
+	probe: &ProbeFacts,
+	requested: EngineRequest,
+) -> Result<(CaptureEngine, Option<String>), BlockdiffError> {
+	let is_linux_cow_fs = os == TargetOs::Linux
+		&& (fs_type.eq_ignore_ascii_case("xfs") || fs_type.eq_ignore_ascii_case("btrfs"));
+	let metadata_only_ready = is_linux_cow_fs
+		&& probe.block_map
+		&& probe.clone_ok
+		&& probe.shared_verified
+		&& probe.rewrite_verified;
+
+	let refusal_reason = || -> String {
+		match os {
+			TargetOs::MacOs => {
+				"macOS uses the content engine; metadata-only and clone-base are not available on this filesystem yet"
+					.to_string()
+			},
+			TargetOs::Windows => {
+				"Windows uses the content engine; metadata-only and clone-base are not available on this filesystem yet"
+					.to_string()
+			},
+			TargetOs::Other => {
+				"platform has no probe-verified metadata-only block map or clone support".to_string()
+			},
+			TargetOs::Linux => {
+				if fs_type.eq_ignore_ascii_case("overlayfs") {
+					"overlayfs layers can span separate backing block devices under one st_dev; using content diffing for soundness"
+						.to_string()
+				} else if !is_linux_cow_fs {
+					format!(
+						"filesystem '{fs_type}' is not an allowlisted CoW filesystem (XFS/btrfs); using content diffing"
+					)
+				} else if !probe.block_map {
+					format!(
+						"filesystem '{fs_type}' does not support safe FIEMAP extent maps; using content diffing"
+					)
+				} else if !probe.clone_ok || !probe.shared_verified || !probe.rewrite_verified {
+					format!(
+						"filesystem '{fs_type}' did not verify CoW reflink block sharing and divergence; using content diffing"
+					)
+				} else {
+					format!("filesystem '{fs_type}' does not support metadata-only diffing")
+				}
+			},
+		}
+	};
+
+	match requested {
+		EngineRequest::Content => Ok((CaptureEngine::Content, None)),
+		EngineRequest::CloneBase => Err(BlockdiffError::unsupported(format!(
+			"clone-base is not available on {} ({fs_type}) yet; use --engine auto or --engine content",
+			os.as_str()
+		))),
+		EngineRequest::MetadataOnly => {
+			if metadata_only_ready {
+				Ok((CaptureEngine::MetadataOnly, None))
+			} else {
+				Err(BlockdiffError::unsupported(refusal_reason()))
+			}
+		},
+		EngineRequest::Auto => {
+			if metadata_only_ready {
+				Ok((CaptureEngine::MetadataOnly, None))
+			} else {
+				Ok((CaptureEngine::Content, Some(refusal_reason())))
+			}
+		},
 	}
 }
 
@@ -113,6 +244,8 @@ pub fn probe_capabilities(dir: &Path) -> Result<CapabilityReport, BlockdiffError
 	}
 	#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 	{
+		let (recommended_engine, reason) =
+			select_engine(TargetOs::Other, "unknown", &ProbeFacts::default(), EngineRequest::Auto)?;
 		Ok(CapabilityReport {
 			platform: std::env::consts::OS.to_string(),
 			fs_type: "unknown".to_string(),
@@ -121,8 +254,8 @@ pub fn probe_capabilities(dir: &Path) -> Result<CapabilityReport, BlockdiffError
 			range_clone: false,
 			block_size: BLOCK_SIZE,
 			cluster_size: BLOCK_SIZE,
-			recommended_engine: CaptureEngine::Content,
-			reason: Some("platform has no metadata-only block map or clone support".to_string()),
+			recommended_engine,
+			reason,
 		})
 	}
 }
@@ -148,9 +281,4 @@ pub fn file_extents(path: &Path) -> Result<Vec<FileExtent>, BlockdiffError> {
 			"extent inspection is not supported on this operating system",
 		))
 	}
-}
-
-#[allow(dead_code)]
-pub fn default_block_size() -> u64 {
-	BLOCK_SIZE
 }

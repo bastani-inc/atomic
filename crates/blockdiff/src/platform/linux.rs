@@ -13,6 +13,7 @@
 // - Uses crash-atomic temp file creation + unconditional `set_len` + fsync + rename + dir sync.
 // - Uses `libc::copy_file_range` with `EINTR` retry and buffered cross-device fallback on apply.
 
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
@@ -20,8 +21,9 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
-use crate::atomic_file::{TempOutput, sync_file_all};
+use crate::atomic_file::{TempOutput, file_permission_mode, sync_file_all};
 use crate::diff::{Extent, diff_ranges};
 use crate::error::BlockdiffError;
 use crate::format::{BDiffHeader, BLOCK_SIZE, serialize_header};
@@ -29,7 +31,9 @@ use crate::platform::content::{
 	check_no_base_allowed, copy_and_verify_base, copy_exact_buffered, read_and_validate_header,
 	verify_temp_base,
 };
-use crate::platform::{CapabilityReport, CaptureEngine, FileExtent};
+use crate::platform::{
+	CapabilityReport, CaptureEngine, EngineRequest, FileExtent, ProbeFacts, TargetOs, select_engine,
+};
 use crate::{ApplyOptions, ApplyResult, CreateResult};
 
 const FS_IOC_FIEMAP: u64 = 0xC020_660B;
@@ -434,78 +438,95 @@ fn copy_range(
 	Ok(())
 }
 
-/// Probes FIEMAP and FICLONE capabilities on `dir`.
-pub fn probe(dir: &Path) -> Result<CapabilityReport, BlockdiffError> {
-	let info = statfs_path(dir)?;
-	let probe_anchor = dir.join(".blockdiff-probe");
+/// Self-proving CoW divergence probe cached per `(st_dev, fs_magic)`: clones a 2-block (8 KiB)
+/// file, verifies 0 diff ranges, overwrites block 1, syncs, re-reads both FIEMAPs, and requires
+/// `diff_ranges` to return exactly `[4096, 8192)`.
+fn probe_device_cow_divergence(
+	dir: &Path,
+	dev: u64,
+	fs_magic: i64,
+) -> Result<ProbeFacts, BlockdiffError> {
+	static CACHE: OnceLock<Mutex<HashMap<(u64, i64), ProbeFacts>>> = OnceLock::new();
+	let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+	if let Ok(guard) = cache.lock()
+		&& let Some(&known) = guard.get(&(dev, fs_magic))
+	{
+		return Ok(known);
+	}
 
+	let probe_anchor = dir.join(".blockdiff-probe");
+	let probe_len = BLOCK_SIZE * 2;
 	let mut src = TempOutput::create_next_to(&probe_anchor, "probe-src")?;
 	src.file_mut()
-		.write_all(&[0x5Au8; BLOCK_SIZE as usize])
+		.write_all(&[0x5Au8; (BLOCK_SIZE * 2) as usize])
 		.map_err(|e| BlockdiffError::io("Failed to write capability probe file", e))?;
 	sync_file_all(src.file(), src.path())?;
 
-	let src_extents = read_raw_fiemap(src.file(), src.path());
-	let fiemap_ok = matches!(&src_extents, Ok(exts) if !exts.is_empty() && check_unsafe_fiemap_flags(exts, BLOCK_SIZE).is_ok());
+	let src_raw = read_raw_fiemap(src.file(), src.path());
+	let block_map = matches!(&src_raw, Ok(exts) if !exts.is_empty() && check_unsafe_fiemap_flags(exts, probe_len).is_ok());
 
-	let dst = TempOutput::create_next_to(&probe_anchor, "probe-dst")?;
+	let mut dst = TempOutput::create_next_to(&probe_anchor, "probe-dst")?;
 	let clone_ok = ficlone(src.file(), dst.file()).is_ok();
-	let shared_verified = if fiemap_ok && clone_ok {
-		if let (Ok(s_exts), Ok(d_exts)) = (&src_extents, read_raw_fiemap(dst.file(), dst.path())) {
-			s_exts.len() == 1
-				&& d_exts.len() == 1
-				&& s_exts[0].fe_physical == d_exts[0].fe_physical
-				&& (d_exts[0].fe_flags & FIEMAP_EXTENT_SHARED) != 0
-		} else {
-			false
-		}
-	} else {
-		false
-	};
+	let mut shared_verified = false;
+	let mut rewrite_verified = false;
 
-	let safe_fs = is_safe_cow_fs(info.magic);
-	let (recommended_engine, reason) = if safe_fs && fiemap_ok && clone_ok && shared_verified {
-		(CaptureEngine::MetadataOnly, None)
-	} else if info.magic == OVERLAYFS_SUPER_MAGIC {
-		(
-			CaptureEngine::Content,
-			Some(
-				"overlayfs layers can span separate backing block devices under one st_dev; using content diffing for soundness"
-					.to_string(),
-			),
-		)
-	} else if !fiemap_ok {
-		(
-			CaptureEngine::Content,
-			Some(format!(
-				"filesystem '{}' does not support safe FIEMAP extent maps; using content diffing",
-				info.fs_type
-			)),
-		)
-	} else if !clone_ok || !shared_verified {
-		(
-			CaptureEngine::Content,
-			Some(format!(
-				"filesystem '{}' does not support reflink block sharing; using content diffing",
-				info.fs_type
-			)),
-		)
-	} else {
-		(
-			CaptureEngine::Content,
-			Some(format!(
-				"filesystem '{}' is not an allowlisted CoW filesystem (XFS/btrfs); using content diffing",
-				info.fs_type
-			)),
-		)
-	};
+	if block_map && clone_ok && is_safe_cow_fs(fs_magic) {
+		let _ = (|| -> Option<()> {
+			sync_file_all(dst.file(), dst.path()).ok()?;
+			// Step 1: pristine clone must have zero differing ranges against src.
+			let s1 = read_raw_fiemap(src.file(), src.path()).ok()?;
+			check_unsafe_fiemap_flags(&s1, probe_len).ok()?;
+			let d1 = read_raw_fiemap(dst.file(), dst.path()).ok()?;
+			check_unsafe_fiemap_flags(&d1, probe_len).ok()?;
+			let r1 =
+				diff_ranges(&raw_to_extents(&d1), Some(&raw_to_extents(&s1)), probe_len, probe_len)
+					.ok()?;
+			if !r1.is_empty() {
+				return None;
+			}
+			shared_verified = true;
+
+			// Step 2: overwrite block 1 [4096, 8192) of dst, sync, and verify exact divergence.
+			dst.file_mut().seek(SeekFrom::Start(BLOCK_SIZE)).ok()?;
+			dst.file_mut().write_all(&[0xA5u8; BLOCK_SIZE as usize]).ok()?;
+			sync_file_all(dst.file(), dst.path()).ok()?;
+
+			let s2 = read_raw_fiemap(src.file(), src.path()).ok()?;
+			check_unsafe_fiemap_flags(&s2, probe_len).ok()?;
+			let d2 = read_raw_fiemap(dst.file(), dst.path()).ok()?;
+			check_unsafe_fiemap_flags(&d2, probe_len).ok()?;
+			let r2 =
+				diff_ranges(&raw_to_extents(&d2), Some(&raw_to_extents(&s2)), probe_len, probe_len)
+					.ok()?;
+			rewrite_verified =
+				r2 == vec![crate::format::DiffRange { logical_offset: BLOCK_SIZE, length: BLOCK_SIZE }];
+			Some(())
+		})();
+	}
+
+	let facts = ProbeFacts { block_map, clone_ok, shared_verified, rewrite_verified };
+	if let Ok(mut guard) = cache.lock() {
+		guard.insert((dev, fs_magic), facts);
+	}
+	Ok(facts)
+}
+
+/// Probes FIEMAP, FICLONE, and CoW block-divergence semantics on `dir`.
+pub fn probe(dir: &Path) -> Result<CapabilityReport, BlockdiffError> {
+	let info = statfs_path(dir)?;
+	let dir_dev = std::fs::metadata(dir)
+		.map_err(|e| BlockdiffError::io(format!("Failed to stat '{}'", dir.display()), e))?
+		.dev();
+	let facts = probe_device_cow_divergence(dir, dir_dev, info.magic)?;
+	let (recommended_engine, reason) =
+		select_engine(TargetOs::Linux, info.fs_type, &facts, EngineRequest::Auto)?;
 
 	Ok(CapabilityReport {
 		platform: "linux".to_string(),
 		fs_type: info.fs_type.to_string(),
-		block_map: fiemap_ok,
-		whole_file_clone: clone_ok,
-		range_clone: safe_fs && clone_ok && shared_verified,
+		block_map: facts.block_map,
+		whole_file_clone: facts.clone_ok,
+		range_clone: recommended_engine == CaptureEngine::MetadataOnly,
 		block_size: BLOCK_SIZE,
 		cluster_size: info.block_size,
 		recommended_engine,
@@ -513,11 +534,66 @@ pub fn probe(dir: &Path) -> Result<CapabilityReport, BlockdiffError> {
 	})
 }
 
+/// Hole-aware sparse copy on Linux using `lseek(SEEK_DATA / SEEK_HOLE)` so a large sparse base
+/// copies only its allocated data extents on non-reflink filesystems (ext4, tmpfs, XFS reflink=0)
+/// instead of materializing gigabytes of zeros.
+fn copy_base_sparse_linux(
+	src: &mut File,
+	src_path: &Path,
+	dst: &mut File,
+	dst_path: &Path,
+	copy_len: u64,
+) -> Result<(), BlockdiffError> {
+	if copy_len == 0 {
+		return Ok(());
+	}
+	let src_fd = src.as_raw_fd();
+	let limit = i64::try_from(copy_len)
+		.map_err(|_| BlockdiffError::corrupt("copy length exceeds i64::MAX"))?;
+	let mut pos: i64 = 0;
+
+	while pos < limit {
+		// SAFETY: `src_fd` is open and `SEEK_DATA` is a valid Linux lseek whence value.
+		let data_start = unsafe { libc::lseek64(src_fd, pos, libc::SEEK_DATA) };
+		if data_start < 0 {
+			let err = io::Error::last_os_error();
+			if err.raw_os_error() == Some(libc::ENXIO) {
+				// No more data extents before EOF; remaining bytes stay sparse zeros.
+				break;
+			}
+			// Filesystem does not support SEEK_DATA: fall back to contiguous copy from `pos`.
+			let rem = u64::try_from(limit - pos).expect("positive remaining");
+			let u_pos = u64::try_from(pos).expect("non-negative pos");
+			return copy_range(src, src_path, Some(u_pos), dst, dst_path, Some(u_pos), rem);
+		}
+		if data_start >= limit {
+			break;
+		}
+		// SAFETY: `src_fd` is open and `SEEK_HOLE` finds the end of this contiguous data run.
+		let hole_start = unsafe { libc::lseek64(src_fd, data_start, libc::SEEK_HOLE) };
+		let run_end = if hole_start < 0 || hole_start > limit { limit } else { hole_start };
+		if run_end > data_start {
+			let run_off = u64::try_from(data_start).expect("non-negative data_start");
+			let run_len = u64::try_from(run_end - data_start).expect("positive run_len");
+			copy_range(src, src_path, Some(run_off), dst, dst_path, Some(run_off), run_len)?;
+		}
+		pos = run_end;
+	}
+	Ok(())
+}
+
 /// Creates a `.bdiff` using Linux FIEMAP extent comparison and `copy_file_range` (metadata-only on XFS/btrfs).
+///
+/// When `require_shared_with_base` is true (used by `--engine auto`), returns `Unsupported` when a
+/// non-empty base file shares zero CoW extents with the target (such as XFS `reflink=0` or a
+/// separate copy), so `auto` falls back to compact 4 KiB content diffing instead of emitting the
+/// whole target file.
 pub fn create_diff_metadata(
 	bdiff_output: &Path,
 	target_path: &Path,
 	base_path: Option<&Path>,
+	require_shared_with_base: bool,
+	verify: bool,
 ) -> Result<CreateResult, BlockdiffError> {
 	let mut target = File::open(target_path).map_err(|err| {
 		BlockdiffError::io(format!("Failed to open target file '{}'", target_path.display()), err)
@@ -531,12 +607,9 @@ pub fn create_diff_metadata(
 	}
 
 	let target_fs = statfs_fd(target.as_raw_fd(), target_path)?;
-	if !is_safe_cow_fs(target_fs.magic) {
-		return Err(BlockdiffError::unsupported(format!(
-			"metadata-only blockdiff requires native XFS (reflink=1) or btrfs, found '{}'",
-			target_fs.fs_type
-		)));
-	}
+	let dir = crate::atomic_file::parent_dir_of(target_path);
+	let facts = probe_device_cow_divergence(dir, target_meta.dev(), target_fs.magic)?;
+	let _ = select_engine(TargetOs::Linux, target_fs.fs_type, &facts, EngineRequest::MetadataOnly)?;
 	check_not_xfs_realtime(&target, target_path, target_fs.magic)?;
 
 	let target_raw = read_raw_fiemap(&target, target_path)?;
@@ -550,7 +623,7 @@ pub fn create_diff_metadata(
 		let base_meta = base.metadata().map_err(|err| {
 			BlockdiffError::io(format!("Failed to stat base file '{}'", bp.display()), err)
 		})?;
-		// Bug U5 fix: physical addresses are only comparable on the same device.
+		// Physical addresses are comparable only on the same device.
 		if base_meta.dev() != target_meta.dev() {
 			return Err(BlockdiffError::unsupported(
 				"target and base files are on different devices; physical extent offsets are not comparable",
@@ -572,6 +645,11 @@ pub fn create_diff_metadata(
 		check_unsafe_fiemap_flags(&base_raw, b_size)?;
 		let b_exts = raw_to_extents(&base_raw);
 		let any_shared = target_extents.iter().any(|e| e.shared) && b_exts.iter().any(|e| e.shared);
+		if require_shared_with_base && !any_shared && target_size > 0 && b_size > 0 {
+			return Err(BlockdiffError::unsupported(
+				"no shared CoW extents between target and base (for example reflink=0 or separate copy); using content diffing",
+			));
+		}
 		(b_size, Some(b_exts), any_shared)
 	} else {
 		(0, None, false)
@@ -585,6 +663,7 @@ pub fn create_diff_metadata(
 		.checked_add(diff_data_bytes)
 		.ok_or_else(|| BlockdiffError::corrupt("bdiff file size overflows u64"))?;
 
+	let target_mode = file_permission_mode(&target);
 	let mut temp = TempOutput::create_next_to(bdiff_output, "create")?;
 	temp.file_mut().write_all(&header_bytes).map_err(|err| {
 		BlockdiffError::io(
@@ -608,7 +687,7 @@ pub fn create_diff_metadata(
 		out_offset += range.length;
 	}
 
-	temp.persist(bdiff_output)?;
+	let bdiff_sha256 = temp.persist_with_mode(bdiff_output, target_mode, verify)?;
 
 	Ok(CreateResult {
 		engine: CaptureEngine::MetadataOnly,
@@ -619,7 +698,7 @@ pub fn create_diff_metadata(
 		bdiff_file_bytes,
 		shared_extents_found,
 		fallback_reason: None,
-		bdiff_sha256: None,
+		bdiff_sha256,
 	})
 }
 
@@ -640,6 +719,7 @@ pub fn apply_diff_linux(options: &ApplyOptions<'_>) -> Result<ApplyResult, Block
 		options.base_file,
 		options.expected_base_sha256,
 		header.base_size,
+		header.target_size,
 		options.allow_no_base,
 	)?;
 
@@ -647,12 +727,14 @@ pub fn apply_diff_linux(options: &ApplyOptions<'_>) -> Result<ApplyResult, Block
 	let temp_path = temp.path().to_path_buf();
 	let mut used_reflink = false;
 
+	let mut base_mode = None;
 	if let Some(base_path) = options.base_file {
 		let mut base = File::open(base_path).map_err(|err| {
 			BlockdiffError::io(format!("Failed to open base file '{}'", base_path.display()), err)
 		})?;
-		// Clone or copy into our private O_EXCL temp FIRST, then verify size + SHA-256 on the
-		// private copy itself (eliminates verify-then-clone TOCTOU, finding A1).
+		base_mode = file_permission_mode(&base);
+		// Clone or copy into our private temp file first, then verify size and SHA-256 on that
+		// private copy so a concurrent swap at `base_path` cannot bypass verification.
 		if ficlone(&base, temp.file()).is_ok() {
 			used_reflink = true;
 			verify_temp_base(
@@ -690,20 +772,12 @@ pub fn apply_diff_linux(options: &ApplyOptions<'_>) -> Result<ApplyResult, Block
 			}
 			let copy_len = header.base_size.min(header.target_size);
 			if copy_len > 0 {
-				copy_range(
-					&mut base,
-					base_path,
-					Some(0),
-					temp.file_mut(),
-					&temp_path,
-					Some(0),
-					copy_len,
-				)?;
+				copy_base_sparse_linux(&mut base, base_path, temp.file_mut(), &temp_path, copy_len)?;
 			}
 		}
 	}
 
-	// Unconditionally set exact target length (bug B3 fix).
+	// Unconditionally set exact target length to handle shrink, grow, and sparse initialization.
 	temp.file().set_len(header.target_size).map_err(|err| {
 		BlockdiffError::io(format!("Failed to size temporary target '{}'", temp_path.display()), err)
 	})?;
@@ -722,7 +796,7 @@ pub fn apply_diff_linux(options: &ApplyOptions<'_>) -> Result<ApplyResult, Block
 		in_offset += range.length;
 	}
 
-	temp.persist(options.target_file)?;
+	let target_sha256 = temp.persist_with_mode(options.target_file, base_mode, options.verify)?;
 
 	Ok(ApplyResult {
 		target_size: header.target_size,
@@ -730,6 +804,7 @@ pub fn apply_diff_linux(options: &ApplyOptions<'_>) -> Result<ApplyResult, Block
 		range_count: header.ranges.len(),
 		diff_data_bytes,
 		used_reflink,
+		target_sha256,
 	})
 }
 

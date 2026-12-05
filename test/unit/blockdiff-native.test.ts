@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -29,6 +29,10 @@ function writeU64LE(buf: Buffer, offset: number, value: bigint): void {
 	buf.writeBigUInt64LE(value, offset);
 }
 
+function hasErrorCode(code: string): (err: unknown) => boolean {
+	return (err: unknown) => err instanceof Error && (err as { code?: unknown }).code === code;
+}
+
 afterEach(() => {
 	while (createdDirs.length > 0) {
 		const dir = createdDirs.pop()!;
@@ -37,24 +41,25 @@ afterEach(() => {
 });
 
 describe("blockdiff native bindings", () => {
-	test("probes capabilities of a directory and recommends a valid engine", async () => {
+	test("probes capabilities of a directory and enforces platform engine policy", async () => {
 		const dir = makeTempDir("atomic-blockdiff-probe-");
 		const cap = await blockdiffProbe(dir);
 		assert.equal(cap.blockSize, 4096);
 		assert.ok(cap.clusterSize >= 512);
-		assert.ok(["metadata-only", "clone-base", "content"].includes(cap.recommendedEngine));
+		assert.ok(["metadata-only", "content"].includes(cap.recommendedEngine));
 		assert.equal(typeof cap.platform, "string");
 		assert.equal(typeof cap.fsType, "string");
-		if (process.platform === "darwin" && cap.fsType.toLowerCase() === "apfs") {
-			assert.equal(cap.wholeFileClone, true);
-			assert.equal(cap.recommendedEngine, "clone-base");
+
+		if (process.platform === "darwin" || process.platform === "win32") {
+			assert.equal(cap.recommendedEngine, "content");
+			assert.equal(cap.blockMap, false);
 		}
 	});
 
-	test("round-trips unaligned, empty, sparse, grown, shrunk, and block-hashed files", async () => {
+	test("round-trips empty, unaligned, read-only, grown, shrunk, verified, and block-hashed files", async () => {
 		const dir = makeTempDir("atomic-blockdiff-rt-");
 
-		// 1. Empty target (0 bytes)
+		// 1. Empty target (0 bytes) overwrites a pre-existing longer file cleanly
 		const emptyTarget = join(dir, "empty.bin");
 		const emptyBdiff = join(dir, "empty.bdiff");
 		const emptyOut = join(dir, "empty.out");
@@ -67,12 +72,11 @@ describe("blockdiff native bindings", () => {
 		assert.equal(emptyCreated.targetSize, 0);
 		assert.equal(emptyCreated.rangeCount, 0);
 		assert.equal(emptyCreated.bdiffFileBytes, 4096);
-		// Pre-populate output with stale data to verify unconditional truncation (bug B3)
 		writeFileSync(emptyOut, Buffer.alloc(8192, 0x78));
 		await blockdiffApply({ bdiffInput: emptyBdiff, targetFile: emptyOut });
 		assert.equal(readFileSync(emptyOut).byteLength, 0);
 
-		// 2. Unaligned target against unaligned base (bug B2 / U1) + block-hash diffing
+		// 2. Unaligned target (read-only source) against unaligned base + block-hash diffing + verify
 		const base = join(dir, "base.bin");
 		const target = join(dir, "target.bin");
 		const bdiff = join(dir, "delta.bdiff");
@@ -86,65 +90,107 @@ describe("blockdiff native bindings", () => {
 		const targetBytes = Buffer.concat([baseBytes, Buffer.from("extra-unaligned-tail")]);
 		targetBytes[5000] = 0x5a;
 		writeFileSync(target, targetBytes);
+		// Read-only source file must work cleanly on every OS (including Windows without FlushFileBuffers failure)
+		chmodSync(target, 0o444);
 
-		const created = await blockdiffCreate({
-			bdiffOutput: bdiff,
-			targetFile: target,
-			baseFile: base,
-			engine: "content",
-		});
-		assert.equal(created.engine, "content");
-		assert.equal(created.targetSize, targetBytes.byteLength);
-		assert.equal(created.baseSize, baseBytes.byteLength);
+		try {
+			const created = await blockdiffCreate({
+				bdiffOutput: bdiff,
+				targetFile: target,
+				baseFile: base,
+				engine: "auto",
+				verify: true,
+			});
+			if (process.platform === "darwin" || process.platform === "win32") {
+				assert.equal(created.engine, "content");
+			}
+			assert.equal(created.targetSize, targetBytes.byteLength);
+			assert.equal(created.baseSize, baseBytes.byteLength);
+			assert.equal(created.bdiffSha256, sha256(readFileSync(bdiff)));
 
-		const hashes = await blockdiffBlockHashes(base);
-		assert.equal(hashes.fileSize, baseBytes.byteLength);
-		assert.equal(hashes.blockSize, 4096);
-		assert.equal(hashes.blockCount, 3);
-		assert.equal(hashes.fileSha256, sha256(baseBytes));
-		assert.equal(hashes.blockHashes.byteLength, 3 * 32);
+			const hashes = await blockdiffBlockHashes(base);
+			assert.equal(hashes.fileSize, baseBytes.byteLength);
+			assert.equal(hashes.blockSize, 4096);
+			assert.equal(hashes.blockCount, 3);
+			assert.equal(hashes.fileSha256, sha256(baseBytes));
+			assert.equal(hashes.blockHashes.byteLength, 3 * 32);
 
-		const hashedCreated = await blockdiffCreate({
-			bdiffOutput: bdiffFromHashes,
-			targetFile: target,
-			engine: "content",
-			baseBlockHashes: hashes.blockHashes,
-			baseSize: hashes.fileSize,
-		});
-		assert.equal(hashedCreated.rangeCount, created.rangeCount);
-		assert.deepEqual(readFileSync(bdiff), readFileSync(bdiffFromHashes));
+			const hashedCreated = await blockdiffCreate({
+				bdiffOutput: bdiffFromHashes,
+				targetFile: target,
+				engine: "content",
+				baseBlockHashes: hashes.blockHashes,
+				baseSize: hashes.fileSize,
+			});
+			assert.equal(hashedCreated.rangeCount, created.rangeCount);
+			assert.deepEqual(readFileSync(bdiff), readFileSync(bdiffFromHashes));
 
-		// Pre-populate restored with longer stale data
-		writeFileSync(restored, Buffer.alloc(24_576, 0x58));
-		const applied = await blockdiffApply({
-			bdiffInput: bdiff,
-			targetFile: restored,
-			baseFile: base,
-			expectedBaseSha256: hashes.fileSha256,
-		});
-		assert.equal(applied.targetSize, targetBytes.byteLength);
-		assert.deepEqual(readFileSync(restored), targetBytes);
+			// Pre-populate restored with longer stale data
+			writeFileSync(restored, Buffer.alloc(24_576, 0x58));
+			const applied = await blockdiffApply({
+				bdiffInput: bdiff,
+				targetFile: restored,
+				baseFile: base,
+				expectedBaseSha256: hashes.fileSha256,
+				verify: true,
+			});
+			assert.equal(applied.targetSize, targetBytes.byteLength);
+			assert.equal(applied.targetSha256, sha256(targetBytes));
+			assert.deepEqual(readFileSync(restored), targetBytes);
 
-		// 3. View inspects .bdiff header and supports hex offset filtering
-		const view = await blockdiffView(bdiff, "0x1000");
-		assert.equal(view.kind, "bdiff");
-		assert.equal(view.targetSize, targetBytes.byteLength);
-		assert.equal(view.baseSize, baseBytes.byteLength);
-		assert.ok(view.formatted.includes("BDiff File:"));
-		assert.ok(view.formatted.includes(">0:"));
+			// 3. View supports both formatted text and omitted formatted output for JSON callers
+			const viewText = await blockdiffView(bdiff, "0x1000", true);
+			assert.equal(viewText.kind, "bdiff");
+			assert.equal(viewText.targetSize, targetBytes.byteLength);
+			assert.equal(viewText.baseSize, baseBytes.byteLength);
+			assert.ok(viewText.formatted?.includes("BDiff File:"));
+			assert.ok(viewText.formatted?.includes(">0:"));
 
-		// 4. Shrinking target against larger base
-		const shrunk = join(dir, "shrunk.bin");
-		const shrunkBdiff = join(dir, "shrunk.bdiff");
-		const shrunkOut = join(dir, "shrunk.out");
-		const shrunkBytes = baseBytes.subarray(0, 300);
-		writeFileSync(shrunk, shrunkBytes);
-		await blockdiffCreate({ bdiffOutput: shrunkBdiff, targetFile: shrunk, baseFile: base, engine: "content" });
-		await blockdiffApply({ bdiffInput: shrunkBdiff, targetFile: shrunkOut, baseFile: base });
-		assert.deepEqual(readFileSync(shrunkOut), shrunkBytes);
+			const viewRaw = await blockdiffView(bdiff, undefined, false);
+			assert.equal(viewRaw.kind, "bdiff");
+			assert.equal(viewRaw.formatted, undefined);
+
+			// 4. Shrinking target against larger base
+			const shrunk = join(dir, "shrunk.bin");
+			const shrunkBdiff = join(dir, "shrunk.bdiff");
+			const shrunkOut = join(dir, "shrunk.out");
+			const shrunkBytes = baseBytes.subarray(0, 300);
+			writeFileSync(shrunk, shrunkBytes);
+			await blockdiffCreate({ bdiffOutput: shrunkBdiff, targetFile: shrunk, baseFile: base, engine: "content" });
+			await blockdiffApply({ bdiffInput: shrunkBdiff, targetFile: shrunkOut, baseFile: base });
+			assert.deepEqual(readFileSync(shrunkOut), shrunkBytes);
+		} finally {
+			chmodSync(target, 0o644);
+		}
 	});
 
-	test("rejects corrupt, hostile, and wrong-base inputs without modifying the target", async () => {
+	test("preserves existing file mode on Unix and inherits source mode for new outputs", async () => {
+		if (process.platform === "win32") return;
+		const dir = makeTempDir("atomic-blockdiff-modes-");
+		const base = join(dir, "base.bin");
+		const target = join(dir, "target.bin");
+		const bdiff = join(dir, "diff.bdiff");
+		const newOut = join(dir, "new.bin");
+		const existingOut = join(dir, "existing.bin");
+
+		writeFileSync(base, Buffer.alloc(4096, 0x41));
+		chmodSync(base, 0o750);
+		writeFileSync(target, Buffer.alloc(4096, 0x42));
+		chmodSync(target, 0o640);
+
+		await blockdiffCreate({ bdiffOutput: bdiff, targetFile: target, baseFile: base, engine: "content" });
+		assert.equal(statSync(bdiff).mode & 0o777, 0o640);
+
+		await blockdiffApply({ bdiffInput: bdiff, targetFile: newOut, baseFile: base });
+		assert.equal(statSync(newOut).mode & 0o777, 0o750);
+
+		writeFileSync(existingOut, Buffer.from("old"));
+		chmodSync(existingOut, 0o600);
+		await blockdiffApply({ bdiffInput: bdiff, targetFile: existingOut, baseFile: base });
+		assert.equal(statSync(existingOut).mode & 0o777, 0o600);
+	});
+
+	test("rejects corrupt, hostile, and wrong-base inputs with typed error.code without modifying target", async () => {
 		const dir = makeTempDir("atomic-blockdiff-corrupt-");
 		const base = join(dir, "base.bin");
 		const target = join(dir, "target.bin");
@@ -152,7 +198,6 @@ describe("blockdiff native bindings", () => {
 		writeFileSync(base, Buffer.alloc(8192, 0x41));
 		writeFileSync(target, sentinel);
 
-		// Hostile .bdiff cases
 		const hostileCases: Array<{ name: string; bytes: Buffer }> = [
 			{
 				name: "bad-magic",
@@ -163,7 +208,7 @@ describe("blockdiff native bindings", () => {
 				})(),
 			},
 			{
-				name: "dos-huge-count",
+				name: "huge-count",
 				bytes: (() => {
 					const b = Buffer.alloc(4096);
 					b.write("BDIFFv1\0", 0, "ascii");
@@ -220,14 +265,18 @@ describe("blockdiff native bindings", () => {
 			writeFileSync(badFile, bytes);
 			await assert.rejects(
 				() => blockdiffApply({ bdiffInput: badFile, targetFile: target, baseFile: base }),
-				/\[CORRUPT\]/,
-				`${name} apply must reject with [CORRUPT]`,
+				hasErrorCode("CORRUPT"),
+				`${name} apply must reject with error.code === "CORRUPT"`,
 			);
-			await assert.rejects(() => blockdiffView(badFile), /\[CORRUPT\]/, `${name} view must reject with [CORRUPT]`);
+			await assert.rejects(
+				() => blockdiffView(badFile),
+				hasErrorCode("CORRUPT"),
+				`${name} view must reject with error.code === "CORRUPT"`,
+			);
 			assert.deepEqual(readFileSync(target), sentinel, `${name} must not modify target`);
 		}
 
-		// Valid .bdiff with wrong base size and wrong base hash
+		// Valid .bdiff with wrong base size, missing base, and wrong base hash
 		const validTarget = join(dir, "valid-target.bin");
 		const validBdiff = join(dir, "valid.bdiff");
 		const wrongSizeBase = join(dir, "wrong-size-base.bin");
@@ -239,11 +288,11 @@ describe("blockdiff native bindings", () => {
 
 		await assert.rejects(
 			() => blockdiffApply({ bdiffInput: validBdiff, targetFile: target, baseFile: wrongSizeBase }),
-			/\[BASE_SIZE_MISMATCH\]/,
+			hasErrorCode("BASE_SIZE_MISMATCH"),
 		);
 		await assert.rejects(
 			() => blockdiffApply({ bdiffInput: validBdiff, targetFile: target }),
-			/\[BASE_SIZE_MISMATCH\]/,
+			hasErrorCode("BASE_SIZE_MISMATCH"),
 		);
 		await assert.rejects(
 			() =>
@@ -253,12 +302,36 @@ describe("blockdiff native bindings", () => {
 					baseFile: wrongHashBase,
 					expectedBaseSha256: sha256(readFileSync(base)),
 				}),
-			/\[BASE_HASH_MISMATCH\]/,
+			hasErrorCode("BASE_HASH_MISMATCH"),
 		);
 		assert.deepEqual(readFileSync(target), sentinel);
+
+		// Explicit unsupported engines on macOS / Windows reject with UNSUPPORTED
+		if (process.platform === "darwin" || process.platform === "win32") {
+			await assert.rejects(
+				() =>
+					blockdiffCreate({
+						bdiffOutput: join(dir, "refused-meta.bdiff"),
+						targetFile: validTarget,
+						baseFile: base,
+						engine: "metadata-only",
+					}),
+				hasErrorCode("UNSUPPORTED"),
+			);
+		}
+		await assert.rejects(
+			() =>
+				blockdiffCreate({
+					bdiffOutput: join(dir, "refused-clone.bdiff"),
+					targetFile: validTarget,
+					baseFile: base,
+					engine: "clone-base",
+				}),
+			hasErrorCode("UNSUPPORTED"),
+		);
 	});
 
-	test("runs metadata-only reflink diff, hole preservation, and unaligned EOF on XFS when ATOMIC_BLOCKDIFF_XFS_DIR is set", async () => {
+	test("runs metadata-only reflink diff, hole preservation, and orphan temp reaping on XFS when ATOMIC_BLOCKDIFF_XFS_DIR is set", async () => {
 		const xfsRoot = process.env.ATOMIC_BLOCKDIFF_XFS_DIR;
 		if (!xfsRoot) return;
 		assert.equal(process.platform, "linux");
@@ -289,18 +362,22 @@ describe("blockdiff native bindings", () => {
 			targetFile: target,
 			baseFile: base,
 			engine: "auto",
+			verify: true,
 		});
 		assert.equal(created.engine, "metadata-only");
 		assert.equal(created.sharedExtentsFound, true);
 		assert.equal(created.rangeCount, 1);
 		assert.equal(created.diffDataBytes, 4096);
+		assert.equal(created.bdiffSha256, sha256(readFileSync(bdiff)));
 
 		const applied = await blockdiffApply({
 			bdiffInput: bdiff,
 			targetFile: restored,
 			baseFile: base,
+			verify: true,
 		});
 		assert.equal(applied.usedReflink, true);
+		assert.equal(applied.targetSha256, sha256(readFileSync(target)));
 		assert.deepEqual(readFileSync(restored), readFileSync(target));
 
 		// View on regular file returns Linux FIEMAP extents
@@ -309,24 +386,10 @@ describe("blockdiff native bindings", () => {
 		assert.ok((extView.extents?.length ?? 0) >= 2);
 		assert.ok(extView.extents!.some((ext) => ext.shared));
 
-		// SIGKILL during a large apply leaves no temp files behind (O_TMPFILE on Linux + reaper)
-		const bigBase = join(dir, "big-base.img");
-		const bigTarget = join(dir, "big-target.img");
-		const bigBdiff = join(dir, "big.bdiff");
-		const bigOut = join(dir, "big-out.img");
-		writeFileSync(bigBase, Buffer.alloc(4 * 1024 * 1024, 0x11));
-		writeFileSync(bigTarget, Buffer.alloc(4 * 1024 * 1024, 0x22));
-		await blockdiffCreate({
-			bdiffOutput: bigBdiff,
-			targetFile: bigTarget,
-			baseFile: bigBase,
-			engine: "content",
-			verify: true,
-		});
-		// Plant a dead-PID sibling temp file and confirm the next apply reaps it
+		// Dead-PID sibling temp files are reaped on the next apply
 		const orphan = join(dir, ".blockdiff-apply-99999999-0-abcdef.tmp");
 		writeFileSync(orphan, Buffer.from("orphan"));
-		await blockdiffApply({ bdiffInput: bigBdiff, targetFile: bigOut, baseFile: bigBase });
+		await blockdiffApply({ bdiffInput: bdiff, targetFile: join(dir, "restored2.img"), baseFile: base });
 		const leftovers = readdirSync(dir).filter((name) => name.startsWith(".blockdiff-") && name.endsWith(".tmp"));
 		assert.deepEqual(leftovers, []);
 	});

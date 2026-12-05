@@ -1117,7 +1117,8 @@ jobs:
     name: blockdiff-xfs (linux-x64)
     needs: model-data
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: namespace-profile-atomic-ci-linux-amd64-4x8;overrides.cache-tag=bastani-inc.atomic.ci.blockdiff-xfs.linux-amd64
+    # Loopback XFS mounting needs VM-level loop devices rather than the non-privileged CI profile container.
+    runs-on: nscloud-ubuntu-24.04-amd64-4x16
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1153,11 +1154,6 @@ jobs:
         timeout-minutes: 4
         with:
           toolchain: stable
-      - name: Configure Namespace dependency and Rust build cache
-        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
-        with:
-          spacectl-version: 0.12.3
-          cache: npm,rust
       - name: Mount loopback XFS with reflink=1
         shell: bash
         run: |
@@ -1172,7 +1168,12 @@ jobs:
           mkdir -p "$mnt"
           truncate -s 512M "$img"
           mkfs.xfs -m reflink=1 -f "$img"
-          sudo mount -o loop "$img" "$mnt"
+          if ! sudo mount -o loop "$img" "$mnt"; then
+            echo "Loopback XFS mount failed; diagnostics:" >&2
+            ls -la /dev/loop* 2>&1 || true
+            grep -E 'xfs|btrfs' /proc/filesystems 2>&1 || true
+            exit 1
+          fi
           sudo chown "$(id -u):$(id -g)" "$mnt"
           xfs_info "$mnt"
           echo "ATOMIC_BLOCKDIFF_XFS_DIR=$mnt" >> "$GITHUB_ENV"
