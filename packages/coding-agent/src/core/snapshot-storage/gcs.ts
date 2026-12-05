@@ -27,6 +27,7 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
+import { AmbientTokenSource, transientTokenFailure } from "./ambient-token.js";
 import { HostCredentialManager } from "./credentials.js";
 import { SNAPSHOT_CLOUD_STORAGE_DOCS_URL, SnapshotStoreError } from "./errors.js";
 import { chainConflictError, isSameChainHeadWrite } from "./local.js";
@@ -214,6 +215,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 	private readonly hasExplicitPartBytes: boolean;
 	private readonly verifiedMemo: SnapshotVerifiedMemo;
 	private googleAuthPromise?: Promise<{ getAccessToken(): Promise<string | null | undefined> }>;
+	private googleTokens?: AmbientTokenSource<string>;
 	private lastResponseDate?: Date;
 	/**
 	 * Learned at runtime if an emulator (e.g. fake-gcs-server) mistakenly responds HTTP 200 and
@@ -306,27 +308,38 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 		}
 		if (this.isEmulator) return undefined;
 
-		// Ambient Google ADC lazily loads optional `google-auth-library`.
-		this.googleAuthPromise ??= (async () => {
-			const searchPaths = defaultOptionalSdkSearchPaths(this.options, this.options.env ?? process.env);
-			const mod = await loadOptionalCloudAuthPackage<GoogleAuthLibraryModule>("gcp", this.url, searchPaths);
-			return new mod.GoogleAuth({ scopes: [GCS_STORAGE_SCOPE] });
-		})().catch((error) => {
-			this.googleAuthPromise = undefined;
-			throw error;
+		// Ambient Google ADC lazily loads optional `google-auth-library`, which caches the token itself.
+		this.googleTokens ??= new AmbientTokenSource<string>({
+			storageUrl: this.url,
+			cloud: "Google Cloud",
+			refreshMarginMs: 0,
+			timeoutMs: this.tuning.requestTimeoutMs,
+			retryDelayMs: this.tuning.retryBaseDelayMs,
+			classifyFailure: (error) => transientTokenFailure(error) ?? "final",
+			fetchToken: async () => {
+				this.googleAuthPromise ??= (async () => {
+					const searchPaths = defaultOptionalSdkSearchPaths(this.options, this.options.env ?? process.env);
+					const mod = await loadOptionalCloudAuthPackage<GoogleAuthLibraryModule>("gcp", this.url, searchPaths);
+					return new mod.GoogleAuth({ scopes: [GCS_STORAGE_SCOPE] });
+				})().catch((error) => {
+					this.googleAuthPromise = undefined;
+					throw error;
+				});
+				const auth = await this.googleAuthPromise;
+				const token = await auth.getAccessToken();
+				if (!token) {
+					throw new SnapshotStoreError({
+						code: "credentials-missing",
+						storageUrl: this.url,
+						summary: `No Google Cloud credentials found for ${this.url}`,
+						hint: `Run \`gcloud auth application-default login\`, attach a GCP service account, or set GOOGLE_APPLICATION_CREDENTIALS. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
+						retryable: false,
+					});
+				}
+				return { value: `Bearer ${token}` };
+			},
 		});
-		const auth = await this.googleAuthPromise;
-		const token = await auth.getAccessToken();
-		if (!token) {
-			throw new SnapshotStoreError({
-				code: "credentials-missing",
-				storageUrl: this.url,
-				summary: `No Google Cloud credentials found for ${this.url}`,
-				hint: `Run \`gcloud auth application-default login\`, attach a GCP service account, or set GOOGLE_APPLICATION_CREDENTIALS. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
-				retryable: false,
-			});
-		}
-		return `Bearer ${token}`;
+		return this.googleTokens.get(signal);
 	}
 
 	private async runRequest<T>(

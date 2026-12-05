@@ -250,6 +250,7 @@ export class HostCredentialManager {
 	private readonly now: () => number;
 	private cached?: CachedCredential;
 	private inFlight?: Promise<CachedCredential>;
+	private inFlightForced = false;
 
 	constructor(options: HostCredentialManagerOptions) {
 		this.storageType = options.storageType;
@@ -348,7 +349,11 @@ export class HostCredentialManager {
 	}
 
 	private async load(forceRefresh: boolean, signal?: AbortSignal): Promise<CachedCredential> {
-		if (this.inFlight !== undefined) return this.inFlight;
+		// A forced refresh must not settle for a normal read that may return the credential just rejected.
+		while (this.inFlight !== undefined) {
+			if (!forceRefresh || this.inFlightForced) return this.inFlight;
+			await this.inFlight.catch(() => undefined);
+		}
 		const work = this.loadUncached(forceRefresh, signal)
 			.then((loaded) => {
 				this.cached = loaded;
@@ -358,6 +363,7 @@ export class HostCredentialManager {
 				if (this.inFlight === work) this.inFlight = undefined;
 			});
 		this.inFlight = work;
+		this.inFlightForced = forceRefresh;
 		return work;
 	}
 
