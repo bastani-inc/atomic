@@ -45,14 +45,16 @@ Worktree snapshots are **off by default** on fresh installs and after upgrading 
 Across every surface (`settings.json`, CLI, environment variables, SDK, and RPC), Atomic applies one uniform rule:
 
 - Snapshots are **effectively on** only when you request them on **and** configure a valid, supported `snapshots.storage` location with resolvable credentials.
-- If snapshots are requested on without valid storage, Atomic writes **no snapshot data anywhere** (no local fallback, no temporary blobs, and nothing in the session database), shows **one plain message** explaining how to configure storage on your surface (or turn snapshots off), and lets the session continue normally.
+- If snapshots are requested on without valid storage, Atomic writes **no snapshot data anywhere** (no local fallback, no temporary blobs, and nothing in the session database), shows **one plain message** naming which surface turned snapshots on and leading with that surface's exact fix (or how to turn snapshots off), and lets the session continue normally.
 - If configured storage becomes unreachable or refuses access at save time, Atomic skips that save with one message, never falls back locally, and tries again on the next save.
 
 When you run `atomic snapshots status` while snapshots are requested on without storage, Atomic shows both the requested state and the effective state side by side:
 
 ```text
-Requested: on (global settings) · Storage: not configured · Snapshots: off, nothing is being saved
+Requested: on (global settings: ~/.atomic/agent/settings.json) · Storage: not configured · Snapshots: off, nothing is being saved
 ```
+
+In a folder that isn't a snapshot worktree yet, `atomic snapshots status` also tells you plainly that nothing in that folder is saved and shows the `base create` and `init` commands to set one up.
 
 ## Turn snapshots on
 
