@@ -114,7 +114,27 @@ import {
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/u;
 const SAFE_SNAPSHOT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 const MAX_MANIFEST_IMAGE_BYTES = 1024 * 1024 * 1024 * 1024; // 1 TiB upper bound against hostile manifests
-const MAX_MANIFEST_JSON_BYTES = 64 * 1024 * 1024; // 64 MiB upper bound before buffering a manifest into memory
+const MAX_MANIFEST_JSON_BYTES = 16 * 1024 * 1024; // 16 MiB upper bound before buffering a manifest into memory
+const ALLOWED_MANIFEST_V3_KEYS = new Set<string>([
+	"version",
+	"chain",
+	"snapshotId",
+	"generation",
+	"baseId",
+	"createdAt",
+	"os",
+	"arch",
+	"imageFormat",
+	"imageBytes",
+	"attestation",
+	"base",
+	"diff",
+	"engine",
+	"rolledBackFromGeneration",
+	"forkedFrom",
+	"history",
+	"blobs",
+]);
 
 export function assertValidSnapshotId(snapshotId: string): string {
 	if (
@@ -551,6 +571,14 @@ export function validateImageManifestV3(
 	const failCorrupt = (detail: string): never => {
 		throw corruptManifestError(snapshotId, context, `its manifest is invalid (${detail})`);
 	};
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+		failCorrupt("manifest root must be a JSON object");
+	}
+	for (const key of Object.keys(parsed as Record<string, unknown>)) {
+		if (!ALLOWED_MANIFEST_V3_KEYS.has(key)) {
+			failCorrupt(`unexpected top-level field "${key}"`);
+		}
+	}
 	if (
 		parsed.version !== 3 ||
 		parsed.snapshotId !== snapshotId ||
