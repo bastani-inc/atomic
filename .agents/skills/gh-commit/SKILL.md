@@ -14,7 +14,7 @@ Use this skill to commit the requested changes without including unrelated work.
 1. Run `git status --short` to see staged, unstaged, and untracked files.
 2. Read `git diff --cached` for the staged changes and `git diff` for unstaged changes. Inspect any untracked file before you add it.
 3. If unrelated work is already staged, stop and clarify what belongs in the commit. Don't unstage or discard work on someone else's behalf.
-4. Stage only the requested paths with `git add -- PATH`, or use `git add -p -- PATH` when only some changes in a tracked file belong in the commit. Replace `PATH` with the path you reviewed. If independent changes need separate commits, select and review one set at a time.
+4. Stage only the requested paths with `git add -- PATH`. Replace `PATH` with a path you reviewed. If only some changes in a tracked file belong in the commit, use `git add -p -- PATH` in an interactive terminal. In a non-interactive shell, save the wanted hunks from `git diff -- PATH` as a patch and apply it with `git apply --cached PATCH_FILE`. Replace `PATCH_FILE` with the saved patch path. If independent changes need separate commits, select and review one set at a time.
 5. Run `git diff --cached` again. Commit only if the staged diff is nonempty and contains exactly the intended changes.
 
 ## Write and verify the commit

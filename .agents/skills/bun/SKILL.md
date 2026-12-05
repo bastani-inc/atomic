@@ -21,7 +21,7 @@ Run these commands from the repository root. See [Development setup](../../../DE
 | Run the repository type checks | `npm run typecheck` | Runs the workspace type checks, including `bun check`. |
 | Run the CLI from source | `bun packages/coding-agent/src/cli.ts --help` | Prints CLI options without starting an interactive session. |
 
-Keep `package-lock.json` as the only lockfile. Don't use `bun install` or `bun add` in this repository. Don't replace the Node.js test suite with `bun test`; some fixtures use Bun, but the suite still runs with Vitest.
+Keep `package-lock.json` as the only lockfile. Don't use `bun install` or `bun add` in this repository. Don't replace the Node.js test suite with `bun test`; some fixtures use Bun, but the suite still runs with Vitest. For tests that need an operation from Bun, see [Replacing Bun globals in tests](../../../AGENTS.md#replacing-bun-globals-in-tests).
 
 ## Run a TypeScript script
 

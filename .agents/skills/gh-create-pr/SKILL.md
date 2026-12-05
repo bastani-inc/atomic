@@ -12,7 +12,7 @@ Use this skill to put the requested changes up for review. It doesn't merge a pu
 ## Check the destination
 
 1. Run `git status --short` and `git branch --show-current`. If Git reports no branch, stop and ask which branch to use.
-2. Check `git remote -v` and `gh auth status`. Identify the repository that receives the pull request and the remote that receives the push. They differ if you use a fork. Follow the repository's contribution rules before opening a pull request.
+2. Check `git remote -v` and `gh auth status`. Identify the repository that receives the pull request and the remote that receives the push. They differ if you use a fork. Check that Git uses a credential that can push to the head repository and that `gh` uses the account you intend for the pull request. Follow the repository's contribution rules before opening a pull request.
 3. Use the requested base branch, or look up the receiving repository's default branch. Don't assume a branch name if the lookup fails. For example, run:
 
    ```sh
