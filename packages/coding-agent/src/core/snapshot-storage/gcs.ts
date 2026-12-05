@@ -555,7 +555,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				cause: error,
 			});
 		}
-		if (status === 404 && /bucket does not exist|bucket not found|no such bucket/iu.test(rawMsg)) {
+		if (status === 404 && /^(?:the specified bucket does not exist\.?|bucket not found)$/iu.test(rawMsg.trim())) {
 			return new SnapshotStoreError({
 				code: "storage-not-found",
 				storageUrl: this.url,

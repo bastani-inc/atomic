@@ -87,13 +87,13 @@ Every backend turns an answer into one `SnapshotStoreError` code, so a caller ca
 | The bucket or container doesn't exist (`NoSuchBucket`, `ContainerNotFound`, a GCS "bucket does not exist") | `storage-not-found` | No |
 | The object doesn't exist | `not-found` | No |
 | HTTP 429 or 503, or a throttling error code | `throttled` | Yes |
-| Any other HTTP 5xx except 501, or no answer at all | `unreachable` | Yes, unless the failure isn't transient |
+| Any other HTTP 5xx except 501, HTTP 408, an S3 `RequestTimeout`, or no answer at all | `unreachable` | Yes, unless the failure isn't transient |
 | HTTP 501, or a 4xx that no other code covers (for example S3 `InvalidPart` or `MalformedXML`) | `request-rejected` | No |
 | A host-supplied Azure SAS with no signature, or one Azure calls malformed or tampered | `credentials-invalid` | No |
 | A host-supplied Azure SAS past its own `se` expiry, even when the credential file names a later `expiresAt` | `credentials-expired` | Yes, after the host refreshes it |
 | An Azure storage firewall or private endpoint refusing this machine's network (`AuthorizationFailure`) | `access-denied`, with a hint that names the account's network rules | No |
 
-A missing bucket or container is never reported as a missing object, so a caller never reads it as "no chain head yet". On S3, where a `HEAD` answer has no body, `getHead` confirms a missing head with a `GET` that names a missing bucket. A message about an unreachable endpoint names the endpoint and, on S3, where it came from (`s3.endpoint`, `AWS_ENDPOINT_URL_S3`, or `AWS_ENDPOINT_URL`), and describes the operation in plain words. When neither credentials in the environment nor the cloud's sign-in package are available, the message says that no credentials were found and lists the environment variables first, then the package to install for profiles, sign-in, and managed identities.
+A missing bucket or container is never reported as a missing object, so a caller never reads it as "no chain head yet". On S3, where a `HEAD` answer has no body, `getHead` confirms a missing head with a `GET` that names a missing bucket; that costs one extra request only when the chain has no head yet, such as the first save of a chain. A refusal message names the HTTP status and, when it's a known service code, that code, and never repeats the service's own message. A message about an unreachable endpoint names the endpoint and, on S3, where it came from (`s3.endpoint`, `AWS_ENDPOINT_URL_S3`, or `AWS_ENDPOINT_URL`), and describes the operation in plain words. When neither credentials in the environment nor the cloud's sign-in package are available, the message says that no credentials were found and lists the environment variables first, then the package to install for profiles, sign-in, and managed identities.
 
 ## 3. Hot-path least privilege and lock-free garbage collection
 

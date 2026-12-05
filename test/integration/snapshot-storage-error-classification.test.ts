@@ -354,6 +354,14 @@ describe("snapshot storage error classification", () => {
 			await assert.rejects(() => store.getHead("chain-a"), isStoreError("storage-not-found", false));
 			await store.close();
 
+			const missingObject = await startHttpServer(
+				answer(404, "No such object: classified-bucket/prefix/heads/chain-a.json - no such bucket"),
+			);
+			closers.push(missingObject.close);
+			const objectStore = await openGcs(missingObject.url);
+			assert.equal(await objectStore.getHead("chain-a"), undefined, "a missing object stays a missing object");
+			await objectStore.close();
+
 			const invalid = await startHttpServer(answer(400, "Invalid argument."));
 			closers.push(invalid.close);
 			const invalidStore = await openGcs(invalid.url);
