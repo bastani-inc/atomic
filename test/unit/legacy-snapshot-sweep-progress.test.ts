@@ -301,6 +301,37 @@ describe("background removal of snapshot data from older versions", () => {
 		}
 	});
 
+	test("losing the count of entries a walk left in place starts the walk over instead of ending it clean", async () => {
+		const db = await openLegacyStore();
+		try {
+			const nowMs = Date.now();
+			const oldSec = Math.floor((nowMs - 2 * HOUR_MS) / 1000);
+			await insertLegacySession(db, "recent", new Date(nowMs - 60_000).toISOString());
+			await insertLegacySnapshotEntry(db, "recent", 1, [blobHash(1)]);
+			await insertLegacyBlob(db, blobHash(1), oldSec);
+			await insertLegacySession(db, "quiet", new Date(nowMs - 2 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString());
+			for (let seq = 1; seq <= 12; seq += 1) await insertMessageEntry(db, "quiet", seq);
+			await insertLegacyBlob(db, blobHash(2), oldSec);
+
+			const budget = { nowMs, scanPageSize: 4, maxScanPages: 1 };
+			const first = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), budget);
+			assert.equal(first.tombstonedEntries, 0, "the recent session's entry is left in place");
+			for (let pass = 0; pass < 8; pass += 1) {
+				await db.run("DELETE FROM snapshot_index_sources WHERE source = ?", LEGACY_SWEEP_STATE_SOURCES.skipped);
+				const result = await sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), budget);
+				assert.equal(result.deletedBlobs, 0);
+			}
+			assert.equal(await countRows(db, "snapshot_blobs"), 2);
+			const clean = await db.get(
+				"SELECT 1 AS present FROM snapshot_index_sources WHERE source = ?",
+				LEGACY_SWEEP_STATE_SOURCES.clean,
+			);
+			assert.equal(clean, undefined, "no walk ended clean");
+		} finally {
+			await db.close();
+		}
+	});
+
 	test("a store without any table of the older snapshot format is left alone", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "atomic-legacy-sweep-none-"));
 		tempDirs.push(dir);
