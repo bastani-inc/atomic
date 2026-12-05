@@ -1,79 +1,105 @@
-# Worktree Snapshots on Cognition's `blockdiff` — Design Document
+# Disk-Image Worktree Snapshots on Cognition's `blockdiff` — Design Document
 
-## 1. Overview and Goals
+## 1. Overview and architecture
 
-Atomic 0.11.0 replaces the pre-0.11.0 Git-patch-in-SQLite worktree snapshot architecture with block-level file diffs powered by a vendored copy of Cognition's [`blockdiff`](https://github.com/CognitionAI/blockdiff) (pinned at commit `8d10a60bfb31a9dd773843395e9ab3d7bb6dff9c`, see `crates/blockdiff/NOTICE` and `crates/blockdiff/README.md`) backed by pluggable external object storage (`snapshots.storage`: local `file://`, Azure Blob / ADLS Gen2, Amazon S3, and Google Cloud Storage).
+Atomic 0.11.0 replaces pre-0.11.0 per-file Git-patch worktree snapshots stored in SQLite and PostgreSQL with an opt-in, three-layer disk-image snapshot architecture built on a vendored copy of Cognition's [`blockdiff`](https://github.com/CognitionAI/blockdiff) (pinned at commit `8d10a60bfb31a9dd773843395e9ab3d7bb6dff9c`; see `crates/blockdiff/NOTICE` and `crates/blockdiff/README.md`) and pluggable external object storage (`snapshots.storage`: Azure Blob Storage and ADLS Gen2, Amazon S3 and S3-compatible stores, Google Cloud Storage, or an explicit local `file://` directory).
 
-Key design invariants:
-1. **No snapshot data in the session database (`NoSnapshotDataInSessionDB`).** SQLite/PostgreSQL/JSONL session stores hold only a small `custom` entry (`customType: "atomic.snapshot"`, `< 2 KiB`) pointing to `storageUrl`, `manifestKey`, and `manifestSha256`. All `.bdiff` objects, manifests, and chain heads live under `snapshots.storage`.
-2. **Opt-in by default.** `snapshots.enabled` defaults to `false`. Enabling snapshots without configuring `snapshots.storage` fails immediately with `SnapshotError("no-storage")`.
-3. **Exact, verified restore (`RestoreExact`, `NoWrongBase`, `ChecksumVerifiedOnRead`).** Every base file is materialized from raw Git objects (`git cat-file blob`, never smudge/CRLF/LFS filtered) and verified by size and SHA-256 before `blockdiffApply`. Every stored object and every reconstructed target file is verified by SHA-256 before atomic rename.
-4. **Crash-safe sleep and wake (`SavedImpliesDurable`, `SingleWriterChain`, `NeverSavedFromTornRestore`, `NoTornSnapshot`).** Fencing generations live strictly in `<gitDir>/atomic-snapshot-chain.json` (never caller-supplied), wakes claim `generation + 1` via conditional compare-and-swap before mutating the worktree, interrupted wakes leave `<gitDir>/atomic-snapshot-restore.json` (which blocks `save` with `restore-incomplete`), and post-upload worktree re-stat refuses `changed-during-save` before advancing the chain head.
-5. **Least-privilege hot path.** Capture and restore require only get, head, conditional create, metadata re-stamp, and conditional head CAS — zero `list` or `delete` calls, supporting prefix-scoped host-rotated credentials (`sp=rcw`).
-6. **Lazy deletion of pre-0.11.0 git-format snapshots.** Legacy `worktree_snapshot` entries are never migrated; they are replaced in place with `custom/atomic.snapshot.removed` tombstones (preserving `id`, `parentId`, `timestamp`, and `seq`) outside the startup path, and old shared `snapshot_blobs` rows are deleted only in Phase 2 when unreferenced by every remaining legacy entry anywhere past a 24-hour quiet window and grace period.
+The three layers separate host, repository, and session state:
 
-## 2. Crate and Wire Format (`crates/blockdiff`)
+1. **Host OS image (read-only):** Owned by the host or workstation; never snapshotted by Atomic.
+2. **Prepared repository base (`bases/BASE_ID.json` + compact no-base `.bdiff`):** One content-addressed sparse disk image per repository, environment, and OS (`xfs-raw` on Linux, `vhdx-ntfs` on Windows, `apfs-sparseimage` on macOS). Stored once as a compact no-base `.bdiff` (compressed with zstd level 1 by default) in `snapshots.storage` or an optional separate read-only `snapshots.baseStorage`, and cached locally at mode `0444` under `snapshots.baseCacheDir` scoped per store URL (`STORE_HASH/RAW_SHA256.EXT`, where `STORE_HASH` is the first 16 hex characters of `sha256(storeUrl)`). Cold wakes verify the downloaded compact object byte-for-byte without hashing all 20 GiB of sparse zeros.
+3. **Per-session chunked diffs (`manifests/SNAPSHOT_ID.json` + 8 MiB chunks + `heads/CHAIN_ID.json`):** Each save quiesces the mounted worktree disk image, diffs it against its prepared base, splits differing ranges into fixed 4 KiB-aligned 8 MiB logical buckets, compresses each chunk with zstd level 1, uploads only new content-addressed chunks, re-stamps reused objects, writes an immutable Manifest v3, and advances the fenced chain head with conditional compare-and-swap.
+
+### Core behavioral guarantees
+
+1. **No snapshot data in the session database.** SQLite, PostgreSQL, and JSONL session stores keep conversations and at most a small `custom` pointer (`customType: "atomic.snapshot"`, under 2 KiB) referencing the storage URL, manifest key, manifest SHA-256, and base identity. All bases, chunks, manifests, and heads live in external object storage.
+2. **Opt-in by default and uniform effective-on gating.** `snapshots.enabled` defaults to `false` on fresh installs and stays effectively off after upgrading from any 0.10.x release—even when a 0.10.x `settings.json` contains `"snapshots": { "enabled": true }` without `snapshots.storage`. Across every surface (`settings.json`, CLI, env, SDK, RPC), snapshots take effect (`requested: true` and effective `enabled: true` in status and `get_state`) only when requested on and backed by valid, configured snapshot storage. Otherwise Atomic writes zero snapshot data anywhere (no local fallback, no temporary blobs, nothing in the session database), emits one clear notice naming how to configure storage on that surface, and continues the session normally. Unreachable or unauthorized storage at save time skips that save with one notice and retries on the next save without falling back locally.
+3. **Exact, verified, same-OS restore.** Restores verify that `manifest.os` and `manifest.imageFormat` match the local platform before touching mounts or heads (`os-mismatch` continues conversation-only). Base images are verified by size and SHA-256 at admission, guarded by full stat stamps and daily idle re-verification, and every downloaded chunk and manifest is SHA-256 verified before `blockdiffApply` produces a writable (`0600`) worktree image.
+4. **Crash-safe sleep, wake, rollback, and fork.** Normal wakes are claim-free and leave the store head at generation `G`. Saves advance `G` to `G + 1` with compare-and-swap fenced on `(chain, generation, snapshotId, manifestSha256)`. Restores refuse to overwrite an existing dirty or unowned local image unless `force: true` (`--force`) is explicitly passed; interrupted restores leave `IMAGE_DIR/WORKTREE_ID/restore.json`, which blocks `save` with `restore-incomplete` until a clean restore completes. Explicit rollbacks (`--generation N`) mount and verify the target image first—allowing a privileged mount helper to validate signed expected digests—before publishing `head + 1`. Forks copy missing base and chunk objects before publishing generation 1 and refuse if the target chain already has a live head.
+5. **Least-privilege writer hot path and host isolation.** Capture and restore run only get, head, conditional create (`If-None-Match`), metadata re-stamp (`touch`), and conditional head compare-and-swap (`If-Match`)—zero `list` or `delete` calls—so prefix-scoped read/create/write credentials (such as Azure user-delegation SAS with `sp=rcw`) work directly. Hosts set `ATOMIC_SETTINGS_SOURCES=env,flags` so untrusted workspace or user `settings.json` files are ignored completely, and pass `snapshots.baseStorage` + `baseCredentialFile` to read shared prepared bases without duplicating them per tenant.
+6. **Lazy deletion of pre-0.11.0 Git-patch snapshots.** Legacy `worktree_snapshot` entries are never migrated. They are replaced in place with `custom` (`atomic.snapshot.removed`) tombstones (preserving `id`, `parentId`, `timestamp`, and `seq`) outside the startup path after the first prompt, and unreferenced legacy `snapshot_blobs` rows are collected only in Phase 2 after a 24-hour quiet window and grace period so mixed 0.10.31 / 0.11.0 databases stay safe.
+
+## 2. Crate and wire format (`crates/blockdiff` and `crates/atomic-natives`)
 
 `crates/blockdiff` preserves upstream's `BDIFFv1\0` wire format:
+
 - 8-byte magic `"BDIFFv1\0"`
-- `u64` little-endian `target_size`, `base_size`, `range_count`
+- Little-endian `u64` `target_size`, `base_size`, and `range_count`
 - `range_count` pairs of `(u64 logical_offset, u64 length)`
 - Zero padding to the next 4 KiB (`4096`-byte) boundary
 - Contiguous range payload bytes (`sum(length)` bytes)
 
-Hardening changes over upstream `8d10a60` (detailed in `crates/blockdiff/README.md`):
-- Streaming 64 KiB header validation rejecting unaligned, overlapping, out-of-bounds, oversized (`count > ceil(target_size / 4096)` or `count > 1 << 24`), or truncated files before allocating.
-- Full two-pointer extent sweep covering target holes punched over base data and non-4 KiB-aligned file sizes.
-- Pure, no-I/O `select_engine(os, fs_type, probe_facts, requested)` shared by `probe_capabilities` and `create_diff`.
-- Cached 2-block CoW clone-and-divergence probe (`EngineSelectionProbed`) on Linux XFS/btrfs: clones an 8 KiB file, verifies 0 diff ranges, overwrites block 1, syncs, and requires `diff_ranges` to return `[4096, 8192)`. Only probe-confirmed Linux XFS (`reflink=1`) and btrfs run `metadata-only` in 0.11.0; macOS and Windows use the portable `content` engine.
-- Sparse hole skipping in both `content` create (`SEEK_DATA`/`SEEK_HOLE` on allowlisted Linux `ext4`/`xfs`/`btrfs`/`tmpfs` after `fdatasync`/`fsync`, disabled on macOS to avoid APFS `SEEK_DATA` data-loss bugs, and `FSCTL_QUERY_ALLOCATED_RANGES` on Windows) and non-reflink apply so 10–100 GiB sparse images complete in milliseconds without materializing holes.
-- Crash-atomic temp outputs (`O_TMPFILE` + `linkat` on Linux where supported; mode-`0600` `O_EXCL` temp with advisory lock held across rename and dead-PID orphan reaping elsewhere), Unix mode preservation via `fchmod`, and `--verify` read-back SHA-256 hashing performed **before** publishing `final_path`.
-- Async N-API bindings in `crates/atomic-natives/src/blockdiff.rs` dispatch blocking filesystem I/O onto Tokio's blocking thread pool (`spawn_blocking` via `Env::spawn_future_with_callback`), avoiding libuv thread-pool starvation and rejecting with typed `error.code`.
+Key engineering additions over upstream `8d10a60` (detailed in `crates/blockdiff/README.md`):
 
-## 3. Worktree Snapshot Engine (`packages/coding-agent/src/core/snapshots/`)
+- **Streaming validation:** Parses headers in 64 KiB chunks with fallible allocation, rejecting unaligned, overlapping, out-of-bounds, oversized (`count > ceil(target_size / 4096)` or `count > 1 << 24`), or truncated files before allocating.
+- **Complete two-pointer extent sweep & unwritten extents:** Sweeps both target and base extents so target sparse holes punched over base data emit zero ranges, rounds non-4 KiB tails outward, and treats `FIEMAP_EXTENT_UNWRITTEN` extents as zero bytes (matching kernel read semantics for `mkfs.xfs` log preallocation and `fallocate`/`discard` ranges rather than forcing content fallbacks).
+- **Descriptor-based diffs (`create_diff_from_file`):** Runs both `metadata-only` and `content` engines directly on an open read-only file descriptor (`targetFd`), avoiding path reopens when a privileged mount helper passes an `SCM_RIGHTS` descriptor.
+- **Engine selection and non-silent fallback (`fallbackReason`):** Pure `select_engine` shared by `probe_capabilities` and `create_diff` accepts `auto`, `metadata-only`, or `content`. On Linux XFS (`reflink=1`) and btrfs, `auto` runs a cached 2-block clone-and-divergence probe before selecting `metadata-only`; any downgrade under `auto` populates `fallbackReason`.
+- **Buffered parallel content engine:** Scans 4 MiB aligned windows with OS read-ahead hints (`POSIX_FADV_SEQUENTIAL` on Linux, `F_RDAHEAD` on macOS, `FILE_FLAG_SEQUENTIAL_SCAN` on Windows), skips unallocated holes (`SEEK_DATA`/`SEEK_HOLE` on allowlisted Linux filesystems after `fdatasync`; `FSCTL_QUERY_ALLOCATED_RANGES` on Windows; direct reads on macOS to avoid APFS `SEEK_DATA` hazards), and overlaps base and target reads across two threads for spans of 64 KiB or more.
+- **Crash-atomic outputs and verification:** Uses Linux `O_TMPFILE` + `linkat` where supported (else mode-`0600` `O_EXCL` temp files with advisory locks and dead-PID orphan reaping), sets Unix permissions with `fchmod`, and performs `--verify` read-back SHA-256 checks before atomic rename.
+- **Async N-API bindings (`crates/atomic-natives/src/blockdiff.rs`):** Dispatches blocking filesystem and socket I/O onto Tokio's blocking pool (`spawn_blocking`), exposing `blockdiffProbe`, `blockdiffCreate` (including `targetFd` and `fallbackReason`), `blockdiffApply`, `blockdiffView`, `blockdiffBlockHashes`, `mountHelperRequest` (Unix `SCM_RIGHTS` with `MSG_CMSG_CLOEXEC` and Windows named pipe), and `closeNativeFd`.
+
+## 3. Platform image lifecycle and mount helpers (`image-platform.ts`)
+
+| Platform | Image format | Default controller | Quiesce & turn-end behavior |
+| --- | --- | --- | --- |
+| **Linux (XFS `reflink=1`, btrfs)** | `xfs-raw` (`.img`) | `mkfs.xfs` (probing `mkfs.xfs -V` to drop `-i nrext64=0` on `xfsprogs < 5.19` such as Ubuntu 22.04's `5.13`) + reflink clean copy; `mount -o loop,nouuid,nosuid,nodev,noatime` with root or `sudo -n` | Flushes pending writes before pausing, then runs `fsfreeze --freeze` → `fdatasync` → `FICLONE` to sibling → immediate `fsfreeze --unfreeze`, diffing the read-only fd. `/proc/self/mountinfo` and distinct-device checks refuse freezing unmounted host directories. Automatic turn-end capture enabled (decided by probing reflink copy in `snapshots.imageDir`). |
+| **Linux (ext4, XFS `reflink=0`, tmpfs, NFS, SMB, overlayfs)** | `xfs-raw` (`.img`) | Same loop mount controller; `cloneImageReflinkOrCopy` preserves holes using `cp --sparse=always --reflink=auto` (or portable 1 MiB zero-skipping sparse copy) so 20 GiB virtual images never allocate 20 GiB of zeros | Automatic turn-end capture is **off** and live-mounted saves refuse with `no-quick-copy` before pausing anything, because without a cheap CoW clone, saving while mounted would freeze the worktree for the entire content diff (`atomic snapshots status` reports this and suggests placing `snapshots.imageDir` on XFS `reflink=1` or btrfs). Release saves unmount, sync, diff, and remount the worktree unchanged if upload or head update fails. |
+| **Windows (NTFS, ReFS, Dev Drive)** | `vhdx-ntfs` (`.vhdx`) | Built-in `diskpart` (`create vdisk ... type=expandable`, GPT, NTFS) + Storage module `Mount-DiskImage`, `Add-PartitionAccessPath`, `Remove-PartitionAccessPath`, and `Dismount-DiskImage` (Administrator shell; no Hyper-V PowerShell module required) | Automatic turn-end capture is **off** because quiescing requires dismounting the VHDX; saves run on release, close, or manual `save`. `base create --repo` checks for case-colliding paths before checkout (`path-collision`). `System Volume Information` and `$RECYCLE.BIN` are excluded from Git automatically. |
+| **macOS (APFS, HFS+)** | `apfs-sparseimage` (`.sparseimage`) | Unprivileged `hdiutil create -type SPARSE -fs APFSX` (case-sensitive APFS), `hdiutil attach -nobrowse -mountpoint`, and `hdiutil detach` (host image folders must live on the startup disk or an HFS+ volume, not exFAT) | Automatic turn-end capture is **off** because macOS has no unprivileged live freeze/checkpoint; saves move `process.cwd()` off the volume before `hdiutil detach` on release, close, or manual `save` (reporting `busy` with `lsof` holder names if another process keeps the worktree open). Case-sensitive APFS preserves case-differing files (refusing only Unicode-normalization collisions with `path-collision`). On mount, Atomic writes `.fseventsd/no_log` and excludes `.fseventsd/`, `.Spotlight-V100/`, `.Trashes/`, and `.TemporaryItems/` in `.git/info/exclude`. |
+
+### Out-of-process privileged mount helper (`snapshots.mountHelper`)
+
+Unprivileged hosts avoid granting `CAP_SYS_ADMIN` or Administrator rights to Atomic by pointing `snapshots.mountHelper` (`ATOMIC_SNAPSHOTS_MOUNT_HELPER`) at a Unix domain socket or Windows named pipe. Each request opens one connection, writes one JSON line (`attach`, `detach`, `checkpoint`, or `release`), and reads one JSON response (plus an `SCM_RIGHTS` read-only fd on Unix, or a SYSTEM-owned read-only `clonePath` on Windows).
+
+- **`expect` and `attestation`:** `attach` forwards an opaque `expect` payload (such as a signed digest) to the helper; `checkpoint` returns an opaque `attestation` stored verbatim in Manifest v3 and returned in `save` / `head` / `list` reports.
+- **Release ordering:** When saving with `reason: "release"` through a checkpoint controller, Atomic releases the checkpoint clone in `finally` and detaches the live mount **only after** upload and head compare-and-swap succeed, so a failed upload or size-cap rejection leaves the live image intact for retry.
+
+## 4. Module layout (`packages/coding-agent/src/core/`)
 
 | Module | Responsibility |
 | --- | --- |
-| `types.ts` | Public SDK types, `SnapshotError` + `toSnapshotError` mapping, `BlockdiffSnapshotManifestV2` schema. |
-| `policy.ts` | Built-in secret deny list, `.git/config` remote URL credential stripping, glob exclusions, Windows reserved-name / case-collision checks, cap-provenance reason formatting. |
-| `markers.ts` | Crash-atomic JSON read/write for `<gitDir>/atomic-snapshot-chain.json` and `<gitDir>/atomic-snapshot-restore.json`. |
-| `git-base.ts` | Async Git inspection, raw blob materialization (`git cat-file blob`) into `<gitDir>/atomic-snapshot-bases/<2>/<oid>` (cold capture from a normal `git checkout` runs `content` on every filesystem because Git's working files do not share extents with `git cat-file` blobs; on Linux XFS `reflink=1`/btrfs, restore reflinks base blobs via `FICLONE` and subsequent in-place edits hit `metadata-only`), `listSpecialWorktreeEntries` (detecting FIFOs, sockets, and devices that `git ls-files` skips), unpushed commits bundle creation, and 4-step base commit acquisition (`local ODB` → `baseFrom` → process git remote fetch → manifest bundle). |
-| `capture.ts` | `saveSnapshot`, `snapshotState`, `snapshotStatus`, `scanWorktreeState`, per-worktree random chain minting (`wt-<hex>`) persisted in the chain marker, deterministic content `treeDigest`, partial saves for size-cap omissions (`over-file-cap`, `over-snapshot-cap`) while keeping blocking omissions/errors `saved: false`, pre/post per-file re-stat (up to 3 retries), post-upload worktree re-stat before manifest PUT and before reporting `saved: true`, and `publishSnapshot` integration. |
-| `restore.ts` | In-place `restoreSnapshot` with `kept` / `current` / `none` / `conversation-only` outcomes, CAS fencing claim before mutation, wake marker lifecycle, 4-second progress heartbeat, verified `blockdiffApply`, and cross-OS mapping. |
-| `legacy-cleanup.ts` & `legacy-sql-adapter.ts` | Opaque `isLegacySnapshotEntry` classifier (the only code naming `"worktree_snapshot"`), `custom/atomic.snapshot.removed` tombstone rewriter, SQLite/PostgreSQL transactional per-session and 24-hour quiet-window background sweepers, Phase 2 reachability-only blob collector, and lock-guarded JSONL rewriter. |
+| `snapshot-storage/config.ts`, `url.ts`, `errors.ts` | Unified precedence (`rpc > sdk > cli > env > trusted project > global > default`), `ATOMIC_SETTINGS_SOURCES` filtering, `snapshots.storage` and `snapshots.baseStorage` URL parsing, forbidden inline credential checks, removed pre-0.11 setting notices, and credential redaction. |
+| `snapshot-storage/azure.ts`, `s3.ts`, `gcs.ts`, `local.ts`, `cache.ts`, `encryption.ts`, `credentials.ts` | Pluggable object stores with SHA-256 verification on upload and read, resumable parallel multipart upload, jittered retries, rotating prefix-scoped host credential files (proactive 5-minute refresh, immediate fail on `ENOENT`), verified local read-through cache, and optional client-side AES-256-GCM encryption. |
+| `snapshot-storage/gc.ts` | `publishSnapshot` (parallel chunk upload, dedup re-stamp, manifest write last, post-manifest re-stamp for blobs aged `>= graceSeconds / 2`, conditional head CAS) and two-pass `collectSnapshotStoreGarbage` (marks live heads, retained histories, and `bases/*.json`; prunes superseded v3 manifests past grace; deletes unreferenced objects older than server-clock grace). |
+| `snapshots/types.ts` | Public SDK types, `SnapshotError`, `SnapshotMountController`, `BlockdiffImageBaseRef`, and `BlockdiffImageManifestV3` (`version: 3`, `history[]`, `blobs[]`, `attestation`). |
+| `snapshots/base-image.ts` | Prepared base creation (`prepareSnapshotBase`), idempotent reuse on identical bytes (re-uploading if the compact blob is missing), compact no-base `.bdiff` upload, store-URL-scoped local `0444` cache admission (`STORE_HASH/RAW_SHA256.EXT`) with full stat stamp `(dev, ino, size, mtimeNs, ctimeNs, mode)`, byte-for-byte compact verification on cold wake without hashing sparse zeros, explicit `--verify-base` / `verifyLocalBaseCache(baseCacheDir, { force })` / `atomic snapshots base verify [--force]`, and 24-hour non-blocking idle re-verification in long-lived processes. |
+| `snapshots/bdiff-chunks.ts`, `compression.ts` | Fixed 8 MiB logical-bucket chunk splitting (reusing unchanged chunks from the previous head without re-compressing), parallel bounded chunk reassembly, streaming multi-threaded Node 24 built-in `zstd` level 1 compression/decompression with bomb caps, and streaming fd/file SHA-256. |
+| `snapshots/image-platform.ts`, `markers.ts` | OS mount controllers, socket/pipe mount-helper client, hole-preserving sparse cloning, and crash-atomic local state outside the worktree (`IMAGE_DIR/mounts.json`, `WORKTREE_ID/chain.json`, `WORKTREE_ID/restore.json`). |
+| `snapshots/capture.ts`, `restore.ts` | `saveSnapshot`, `restoreSnapshot`, `rollbackSnapshot`, `forkSnapshot`, `listSnapshotGenerations`, `snapshotHead`, `snapshotStatus`, `initSnapshotWorktree`, dirty-image `--force` gating, explicit base validation, and claim-free wake / mount-before-publish rollback semantics. |
+| `snapshots/legacy-cleanup.ts`, `legacy-sql-adapter.ts`, `legacy-sweep-scheduler.ts` | Opaque `isLegacySnapshotEntry` classifier, in-place `custom/atomic.snapshot.removed` tombstone rewriter, SQLite/PostgreSQL transactional per-session and 24-hour quiet-window background sweepers, Phase 2 reachability-only blob collector, and advisory-lock JSONL rewriter. |
 
-## 4. Lazy Deletion Table Matrix (Pre-0.11.0 Snapshots)
+## 5. Publication and garbage collection coordination
 
-| Storage Artifact | Per-Session Open Sweep (post-open, non-blocking) | Background Sweep (skips sessions modified < 24h) |
+Writers never list or delete objects. Safe concurrency between writers and `atomic snapshots collect` relies on four coordinated steps:
+
+1. **Dedup re-stamp:** When `putIfAbsent` finds an existing chunk or compact base blob, the writer calls `touch()` to refresh its server-side timestamp and precondition token.
+2. **Post-manifest re-stamp:** After the manifest `PUT` succeeds at store time `m`, the writer re-stamps (or re-uploads if absent) any blob whose prior put/touch time `t` satisfies `m - t >= graceSeconds / 2` before advancing the chain head and reporting `saved: true`.
+3. **Two-pass mark:** `collectSnapshotStoreGarbage` lists `heads/`, `manifests/`, and `bases/` in a first mark pass, identifies candidates older than `graceSeconds` on the storage service's clock, and repeats the `heads/` + `manifests/` + `bases/` mark pass before deleting anything. Any unreadable or malformed manifest, head, history entry, or base record aborts collection with zero deletions. Superseded v3 manifests whose chain head is strictly newer are pruned after the grace window; published `bases/BASE_ID.json` payloads remain live until manually retired.
+4. **Conditional delete and grace floor:** Collectors pass observed precondition tokens on delete and use only the storage service's clock for re-stamps, grace checks, and GC locks. Passing `--grace` under `1800` seconds (half the 3600-second default, the age past which writers re-stamp reused objects) requires `--force` (safe only when no machine is actively saving; `--dry-run` doesn't require `--force`). Concurrent collection while writers are active is safe on Azure Blob, Azurite, and `file://`; on Amazon S3 and S3-compatible stores (such as MinIO), run `collect` only when no writer is active until server-side conditional-delete enforcement is confirmed for your store.
+
+## 6. Pre-0.11.0 lazy deletion matrix
+
+| Storage artifact | Per-session open sweep (post-first-prompt, non-blocking) | Background sweep (skips sessions modified within 24 hours) |
 | --- | --- | --- |
-| `entries` | Rewrites legacy `worktree_snapshot` row in place to `custom/atomic.snapshot.removed` (`chunks = 0`), preserving `id`, `parentId`, `timestamp`, `seq`. | Same, in budgeted batches for older sessions. |
-| `entry_chunks`, `capture_headings`, `snapshot_session_records` | Deletes rows for rewritten `(session_id, seq)` in same transaction. | Same. |
+| `entries` | Rewrites legacy `worktree_snapshot` row in place to `custom` (`atomic.snapshot.removed`, `chunks = 0`), preserving `id`, `parentId`, `timestamp`, and `seq`. | Same, in budgeted primary-key cursor batches for older sessions. |
+| `entry_chunks`, `capture_headings`, `snapshot_session_records` | Deletes rows for rewritten `(session_id, seq)` in the same transaction. | Same. |
 | `snapshot_session_refs` | Deletes rewritten entry rows and sets `prev_seq = NULL` where referencing them. | Same. |
-| `snapshot_session_links` | Sets `anchor_seq = NULL` where referencing rewritten entries. | Same. |
+| `snapshot_session_links` | Sets `anchor_seq = NULL` where referencing rewritten entries (retaining non-snapshot entry-link rows). | Same. |
 | `sessions` | Strips cached snapshot/resume fields from valid `summary_state` JSON and rotates `revision` (plus fork children). | Same. |
-| `snapshot_blobs`, `snapshot_blob_chunks` | **Untouched** (blobs are shared across sessions). | Phase 2 (under `snapshot_collection` lease + grace period) deletes blobs referenced by zero remaining legacy entries or ref tables anywhere. |
-| `snapshot_run_refs`, `snapshot_run_state`, `snapshot_carried_refs`, `snapshot_index_sources` | Untouched. | Emptied (tables retained, never dropped) once zero legacy entries remain. |
-| JSONL session files & `.idx` | Rewritten in place only while holding OS advisory `.session.lock`; `.idx` unlinked under lock; skipped if advisory lock unavailable. | Same (respecting 24h mtime quiet window). |
+| `snapshot_blobs`, `snapshot_blob_chunks` | Untouched (blobs are shared across sessions). | Phase 2 (under `snapshot_collection` lease and grace period) deletes blobs referenced by zero remaining legacy entries or ref tables anywhere. |
+| `snapshot_run_refs`, `snapshot_run_state`, `snapshot_carried_refs`, `snapshot_index_sources` | Untouched. | Emptied (tables retained, never dropped) after zero legacy entries remain. |
+| JSONL session files and `.idx` | Rewritten in place only while holding OS advisory `.session.lock`; `.idx` unlinked under lock; skipped if advisory lock is unavailable. | Same (respecting the 24-hour mtime quiet window). |
 
-## 5. Benchmarks: Blockdiff vs. Legacy Git Snapshots
+## 7. Measured disk-image performance (Linux XFS + Azure Blob Storage)
 
-Measured on Linux x86_64 against local object storage on both native **XFS (`reflink=1`)** and **ext4** across three repository shapes:
-- **Small repo:** 50 tracked TypeScript files, 1 modified tracked file + 1 new untracked file.
-- **Large repo:** 2,000 tracked TypeScript files + 16 MiB (4 × 4 MiB) high-entropy tracked binary assets, 4 KiB in-place edit inside one 4 MiB asset.
-- **Build-artifacts repo:** 20 source files + 32 MiB high-entropy binary build artifact, 4 KiB in-place edit inside the 32 MiB artifact.
+Measured on a 4-vCPU Linux VM (`Standard_D4ds_v5`) with an XFS (`reflink=1`) data disk against Azure Blob Storage using `nestjs/nest` (`engine: "metadata-only"`, zstd level 1, 8 MiB aligned chunks):
 
-*Warm capture* measures a capture after a wake on the same host (where restored files on XFS `reflink=1` share CoW extents with the materialized base blobs in `.git/atomic-snapshot-bases/`).
-
-| Filesystem | Scenario | Blockdiff cold capture | Blockdiff warm capture | Warm engine | Blockdiff restore | Blockdiff store size | Legacy Git capture | Legacy Git restore | Legacy Git size |
-| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| XFS (`reflink=1`) | Small repo (50 files) | 69 ms | 36 ms | `content` | 75 ms | 6.7 KB | 75 ms | 158 ms | 1.3 KB |
-| XFS (`reflink=1`) | Large repo (2,000 files + 16 MiB assets) | 68 ms | 83 ms | `metadata-only` | 200 ms | 9.9 KB | 330 ms | 563 ms | 11.3 KB |
-| XFS (`reflink=1`) | Build artifacts (32 MiB binary + 4 KiB edit) | 181 ms | 125 ms | `metadata-only` | 324 ms | 9.9 KB | 2,188 ms | 2,424 ms | 13.6 KB |
-| ext4 | Small repo (50 files) | 160 ms | 116 ms | `content` | 145 ms | 6.7 KB | 51 ms | 143 ms | 1.3 KB |
-| ext4 | Large repo (2,000 files + 16 MiB assets) | 185 ms | 116 ms | `content` | 295 ms | 9.9 KB | 380 ms | 580 ms | 11.3 KB |
-| ext4 | Build artifacts (32 MiB binary + 4 KiB edit) | 254 ms | 180 ms | `content` | 659 ms | 9.9 KB | 2,260 ms | 2,593 ms | 13.6 KB |
-
-Key takeaways:
-- On the 32 MiB build-artifact scenario, blockdiff capture is **17.5× faster** on XFS (`reflink=1`, `metadata-only`: 125 ms vs. 2,188 ms) and **12.5× faster** on ext4 (`content`: 180 ms vs. 2,260 ms), while restore is **7.5× faster** on XFS (324 ms vs. 2,424 ms) and **3.9× faster** on ext4 (659 ms vs. 2,593 ms), with **27% smaller** stored footprint (9.9 KB vs. 13.6 KB).
-- On the 2,000-file large repo, blockdiff capture is **4.0× faster** on XFS (83 ms vs. 330 ms) and restore is **2.8× faster** (200 ms vs. 563 ms).
-- On tiny 50-file text repos, overhead stays around ~35–75 ms on XFS (comparable to Git), with small untracked files stored raw to avoid 4 KiB `.bdiff` header overhead.
+| Operation | Measured latency | Stored / transferred size |
+| --- | --- | --- |
+| `base create` (one-time per repo and OS) | 91–106 s | Compact no-base `.bdiff` + zstd |
+| `init` (clone cached base + mount) | 0.7–1.7 s | 0 B (local reflink clone) |
+| `save` (small edits) | 1.2–5.1 s | ~3.5 MB |
+| `save` (136 MB of new build output) | 1.2–5.1 s | ~140 MB |
+| `restore` on a fresh VM (warm base cache) | ~3.1 s | Changed 8 MiB chunks only |
+| `restore` on a fresh VM (cold base cache) | 38–58 s | Compact base + changed chunks |
