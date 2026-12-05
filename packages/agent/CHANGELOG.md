@@ -6,7 +6,7 @@ This package is Atomic's fork of `@earendil-works/pi-agent-core`. Its history up
 
 ### Added
 
-- `redactErrorText` (an `AgentOptions` field and an `Agent` property) rewrites the error text of an assistant message, its `errorMessage` and the error messages, stacks and text details of its `diagnostics`, before the agent's state takes the message and before any listener sees it. `@bastani/atomic` uses it to remove credentials a provider repeats in an error ([#7062](https://github.com/bastani-inc/atomic/pull/7062))
+- `redactErrorText` (an `AgentOptions` field and an `Agent` property) rewrites the error text of an assistant message, its `errorMessage` and the error messages, stacks, and text details of its `diagnostics`, before the agent's state takes the message and before any listener sees it. `@bastani/atomic` uses it to remove credentials a provider repeats in an error ([#7062](https://github.com/bastani-inc/atomic/pull/7062))
 
 ## [0.10.26] - 2026-12-01
 
