@@ -113,7 +113,7 @@ The following table summarizes each standalone snapshot function exported from `
 
 | Function | Description | Return / error behavior |
 | --- | --- | --- |
-| `prepareSnapshotBase(options)` | Creates (or packages `sourceImagePath`), compresses as a compact no-base `.bdiff`, uploads, and caches a prepared repository base image. Repeating on identical image bytes reuses and validates the existing `bases/BASE_ID.json` record. | Returns `{ base, localBasePath }`. Throws `SnapshotError` on storage, privilege, or corrupt-record errors. |
+| `prepareSnapshotBase(options)` | Creates (or packages `sourceImagePath`), compresses as a compact no-base `.bdiff`, uploads, and caches a prepared repository base image (maximum virtual size 1 TiB, `1099511627776` bytes). Repeating on identical image bytes reuses and validates the existing `bases/BASE_ID.json` record. | Returns `{ base, localBasePath }`. Throws `SnapshotError` (`image-too-large` over 1 TiB, or storage, privilege, or corrupt-record errors). |
 | `ensureSnapshotBase(options)` | Ensures `baseId` is present in `baseCacheDir` (checking the read-only `0444` file and full stat stamp; pass `verifyBase: true` to rehash). Cold wakes check the downloaded compact object byte-for-byte without hashing all sparse zeros. | Returns `{ base, localBasePath, cacheHit }`. Throws `SnapshotError` if the base is missing or corrupt. |
 | `verifyLocalBaseCache(baseCacheDir, { force? })` | Re-verifies cached base images on disk (skipping entries verified within 24 hours unless `force: true`) and evicts any corrupt entry. Useful for host idle jobs where short-lived CLI processes don't run background timers. | Returns `{ checked, valid, evicted }`. |
 | `initSnapshotWorktree(options)` | Reflink-clones a verified prepared base into `imageDir`, mounts it at `cwd`, and writes the local chain marker at generation `0`. | Returns `{ chain, base, imagePath, mountPoint, usedReflink }`. Throws `SnapshotError` on failure. |
@@ -199,7 +199,7 @@ Every snapshot failure throws or returns a `SnapshotError` with a stable `code`,
 | `no-storage` | `false` | Snapshots are requested on, but `snapshots.storage` is unset on every layer. |
 | `bad-storage-url` | `false` | `snapshots.storage` or `snapshots.baseStorage` failed to parse or uses an unsupported scheme (such as `postgres://` or `sqlite://`). |
 | `credential-in-config` | `false` | A credential, SAS query string, or credential file key was placed in `settings.json` or a storage URL. |
-| `invalid-setting` | `false` | A `snapshots.*` setting, environment variable, `ATOMIC_SETTINGS_SOURCES` token, encryption key, or runtime option has an invalid value. |
+| `invalid-setting` | `false` | A `snapshots.*` setting, environment variable, `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` token, encryption key, or runtime option has an invalid value. |
 | `credentials-missing` | `false` | The configured credential file doesn't exist (access withdrawn), an optional cloud auth SDK isn't installed, or the ambient cloud chain found no identity. |
 | `credentials-invalid` | `false` | The credential file is empty, malformed JSON, wrong `type` for the storage URL, or has a non-ISO-8601 `expiresAt`. |
 | `credentials-expired` | `true` | The host credential remained expired after one reread and retry. |
@@ -212,7 +212,7 @@ Every snapshot failure throws or returns a `SnapshotError` with a stable `code`,
 | `wrong-base` | `false` | A supplied or cached base image failed size or SHA-256 verification before diff or apply. |
 | `os-mismatch` | `false` | The snapshot's `os` or `imageFormat` doesn't match this machine (same-OS restore only). |
 | `privileges` | `false` | Mounting, freezing, or creating an image requires root/`sudo -n` (Linux), Administrator (Windows), or access to `snapshots.mountHelper`. |
-| `image-too-large` | `false` | The snapshot diff exceeded `snapshots.maxDiffBytes`, the mount helper reported out-of-space, or storage returned `size-limit-exceeded` (such as S3 presigned 5 GiB limit). |
+| `image-too-large` | `false` | The snapshot diff exceeded `snapshots.maxDiffBytes`, a prepared base exceeded the 1 TiB (`1099511627776`-byte) cap, the mount helper reported out-of-space, or storage returned `size-limit-exceeded` (such as S3 presigned 5 GiB limit). |
 | `not-mounted` | `false` | A freeze, checkpoint, or save targeted a directory that isn't a mounted workspace disk image (or resides on the same filesystem device as its backing image). |
 | `no-quick-copy` | `false` | A live-mounted save (`save` without `release`) ran on a directory whose filesystem can't make a quick reflink copy (such as ext4, XFS `reflink=0`, tmpfs, NFS, SMB, or overlayfs). Save on sleep or close (`reason: "release"`), or place `snapshots.imageDir` on XFS (`reflink=1`) or btrfs. |
 | `corrupt` | `false` | A stored object, manifest, base record, `.bdiff` chunk, identifier, or reconstructed image failed validation or SHA-256 verification. |
