@@ -1,6 +1,6 @@
 # Visible peer sessions and workflow examples
 
-## Spawning a visible peer session (`cmux`, `tmux`, or `psmux`)
+## Spawn a visible peer session (`cmux`, `tmux`, or `psmux`)
 
 Spawn a new visible `atomic` session only when all of these hold:
 
@@ -37,6 +37,8 @@ Tell the user how to attach: `tmux -S "$SOCKET" attach -t "$SESSION"`. Name each
 
 ### Research → implementation handoff
 
+Send the finding with the code it refers to as a snippet attachment:
+
 ```typescript
 intercom({
   action: "send",
@@ -53,6 +55,8 @@ intercom({
 
 ### Parallel fan-out without waiting
 
+Ask several peers at once and keep working while they answer:
+
 ```typescript
 intercom({ action: "ask", to: "architect", message: "Review the API contract", wait: { kind: "background" } });
 intercom({ action: "ask", to: "qa", message: "Review edge-case coverage", wait: { kind: "background" } });
@@ -60,6 +64,8 @@ intercom({ action: "ask", to: "qa", message: "Review edge-case coverage", wait: 
 ```
 
 ### Pair debugging with reply hint
+
+End the message with the call the peer should use to answer:
 
 ```typescript
 intercom({

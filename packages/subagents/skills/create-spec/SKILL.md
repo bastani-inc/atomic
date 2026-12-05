@@ -17,7 +17,7 @@ Do not implement code during this skill; the deliverable is the reviewed spec in
 
 Look for prior research in the path the user gave after `/skill:create-spec` (Atomic adds that text after this skill), or across the whole `research/` directory when no path is given. Read research from `research/` (not `specs/`, which holds design outputs rather than neutral codebase findings). Delegate discovery and extraction to `codebase-research-locator` and `codebase-research-analyzer` when the directory has multiple documents, and cite the relevant research documents throughout the spec so decisions trace back to evidence.
 
-## Before drafting
+## Before you draft
 
 ### 1. Settle the compatibility posture
 
@@ -47,7 +47,7 @@ Work in this order and map the results into `references/spec-template.md`:
 7. **Plan vertical TDD slices.** Structure §8 as vertical red-green-refactor slices through public doors (one failing behavior test, minimal green implementation, behavior-preserving refactor), not a horizontal all-tests-first batch. Use explicit phases (`Phase 1`, `Phase 2`) rather than calendar dates or time estimates.
 8. **Write the spec.** Load `references/spec-template.md` and write `specs/YYYY-MM-DD-<topic>.md`.
 
-## Designing around doors
+## Design around doors
 
 Everything behind an entrypoint is mechanism (*how*); only at the boundary does code state meaning (*what* and *why*). Because untrusted input enters and irreversible effects happen at these boundaries, designing the **door set** first prevents leaking intent into internal plumbing.
 
@@ -55,7 +55,7 @@ Everything behind an entrypoint is mechanism (*how*); only at the boundary does 
 
 1. **Name a joint, not a tool.** Name each door for a domain boundary a non-engineer recognizes (`authorize_charge`, `settle_payment`, `revoke_access`, `publish_draft`), never for an internal mechanism (`run_query`, `call_service`, `update_row`).
 2. **Compress honestly.** A door's name must promise exactly what its body delivers — hiding no danger or partial behavior, implying no guarantee it does not keep. Encode cost, allocation, and irreversibility in the vocabulary.
-3. **Express intent in refusals.** Prefer making illegal states unrepresentable via types (newtypes like `AccountId`, sum types over independent booleans, capability types like `AuthorizedCharge` minted only by `authorize_charge`) rather than relying on runtime checks callers can forget.
+3. **Express intent in refusals.** Prefer making illegal states unrepresentable through types (newtypes like `AccountId`, sum types over independent booleans, capability types like `AuthorizedCharge` minted only by `authorize_charge`) rather than relying on runtime checks callers can forget.
 4. **Write for a stranger across time.** A future engineer reading only the entrypoint names and signatures should reconstruct what the system is for and what each door owes without reading any implementation body.
 5. **Funnel irreversible effects through one chokepoint.** Every irreversible action (moving money, granting access, deleting data, minting keys, broadcasting) passes through one honestly named door so invariants have a single home.
 
@@ -89,7 +89,7 @@ Keep prose short and pair it with the smallest visual that makes the shape clear
 - Mermaid diagrams for cross-component interaction or data flow.
 - Topic-matched `diff` when modifying an existing shape; full blocks when most of the shape is new.
 
-When a UI layout or dense state comparison genuinely benefits from a browser view, you may generate one focused `show-me-<description>.html` artifact alongside the Markdown spec and open it portably via `bash` (`open` on macOS, `xdg-open` on Linux, or print the path otherwise).
+When a UI layout or dense state comparison genuinely benefits from a browser view, you may generate one focused `show-me-<description>.html` artifact alongside the Markdown spec and open it portably through `bash` (`open` on macOS, `xdg-open` on Linux, or print the path otherwise).
 
 ## Review and refinement
 

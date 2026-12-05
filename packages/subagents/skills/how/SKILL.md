@@ -19,9 +19,9 @@ Two modes:
 1. **Explain** (default). Explore the codebase and produce a clear explanation
 2. **Critique.** Explain first, then run several fresh-context Atomic specialists to identify architectural issues independently
 
-## Explain Mode
+## Explain mode
 
-### Step 1. Understand the Question and Assess Complexity
+### Step 1. Understand the question and assess complexity
 
 Parse what the user is asking about:
 
@@ -57,7 +57,7 @@ Decompose the question into 2-4 parallel exploration angles, each a distinct sli
 
 The right decomposition depends on the question. Use your judgment. Narrow questions: 2 explorers is fine. Broad subsystems: up to 4.
 
-Launch the exploration as one Atomic parallel call. Use `codebase-locator` for the file map, `codebase-analyzer` for implementation flow, and `codebase-pattern-finder` only when analogous conventions materially help. Broad questions may use multiple `codebase-analyzer` tasks, one per non-overlapping slice.
+Launch the exploration as one Atomic parallel call. Use `codebase-locator` for the file map, `codebase-analyzer` for implementation flow, and `codebase-pattern-finder` only when analogous conventions materially help. Broad questions may use multiple `codebase-analyzer` tasks, one per non-overlapping slice. For example:
 
 ```typescript
 subagent({
@@ -83,7 +83,7 @@ The specialists return structured findings with components, flow, files, and non
 
 Then proceed to Step 3.
 
-### Step 2b. Direct Explain (simple questions)
+### Step 2b. Explain directly (simple questions)
 
 Run one `codebase-analyzer` in fresh context:
 
@@ -109,31 +109,31 @@ Follow `references/explainer-prompt.md` for the communication style and output f
 
 Present the final explanation to the user. You may lightly edit specialist output for clarity or add context from the conversation, but preserve evidence and file references. The explanation is the product.
 
-### Output Format
+### Output format
 
 Follow this structure, adapted to the question. Not every section is needed for every question.
 
 **Overview.** 1-2 paragraphs. What it is, what it does, why it exists. Enough to decide whether to keep reading.
 
-**Key Concepts.** The important types, services, or abstractions. Brief definition of each. Not exhaustive, just the ones needed to understand the rest.
+**Key Concepts.** The important types, services, or abstractions. Brief definition of each. Not exhaustive, only the ones needed to understand the rest.
 
 **How It Works.** The core of the explanation. Walk through the flow: what triggers it, what happens step by step, where data goes, the decision points. Prose, not pseudocode. Reference specific files and functions so the reader can go look, but don't dump code blocks unless a snippet is genuinely necessary.
 
-**Where Things Live.** A brief map of the relevant files/directories. Not every file, just the ones needed to start working in this area.
+**Where Things Live.** A brief map of the relevant files/directories. Not every file, only the ones needed to start working in this area.
 
 **Gotchas.** Non-obvious or surprising things that would trip someone up. Historical context that explains why something looks weird. Known sharp edges.
 
-## Critique Mode
+## Critique mode
 
-Triggered when the user asks for architectural issues, problems, or improvements, not just understanding.
+Triggered when the user asks for architectural issues, problems, or improvements, not only understanding.
 
-### Step 1. Explain First
+### Step 1. Explain first
 
 Run the full explain flow above (Steps 1-4). You must understand the architecture before critiquing it.
 
-### Step 2. Run Atomic Critics
+### Step 2. Run Atomic critics
 
-After the explanation is complete, launch fresh-context specialists with distinct review angles. Keep their declared model defaults; do not create a model roster or override models merely for diversity.
+After the explanation is complete, launch fresh-context specialists with distinct review angles. Keep their declared model defaults; do not create a model roster or override models merely for diversity. For example:
 
 ```typescript
 subagent({
@@ -149,7 +149,7 @@ subagent({
 
 Use only agents returned by `subagent({ action: "list" })`. Read `references/critic-prompt.md` and `references/critique-rubric.md` when building each role-specific task. Every critic receives the explanation and relevant file paths, but owns a different angle rather than a different hard-coded model.
 
-### Step 3. Lead Judgment
+### Step 3. Lead judgment
 
 You're a pragmatic lead, not an aggregator.
 
@@ -159,4 +159,4 @@ Categorize findings:
 - **Noted.** Valid observations, low priority
 - **Dismissed.** Wrong, missing context, or style preference
 
-Present the explanation first (from Step 1), then the critique verdict below it. The explanation should stand on its own; someone who just wants to understand the system shouldn't wade through critique.
+Present the explanation first (from Step 1), then the critique verdict below it. The explanation should stand on its own; someone who only wants to understand the system shouldn't wade through critique.

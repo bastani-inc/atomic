@@ -21,7 +21,7 @@ Use bounded specialist delegation when isolation, parallelism, or specialist exp
 
 Use the `subagent(...)` tool for execution, management, status, and control. If the user supplies a URL, issue, PR, plan, file, or screenshot, read or fetch it first and pass the scope explicitly to each fresh-context child.
 
-## Builtin Agents
+## Builtin agents
 
 Precedence by parsed runtime name, highest first: project (`.atomic/agents/**`, then `.pi/agents/**`, then `.agents/**`) → user (`~/.atomic/agent/agents/**`, then `~/.agents/**`, then `~/.pi/agent/agents/**`) → builtin. Project agents load only in a trusted project.
 
@@ -41,13 +41,15 @@ Each builtin defaults to `model: "auto"`, with no pinned fallback chain (uses yo
 
 Every builtin agent declares `intercom` for live coordination with the supervisor and same-group peers; `debugger` and `worker` also declare `contact_supervisor`. While Atomic's Intercom bridge is active (the default, `intercomBridge.mode: "always"`), Atomic adds both `intercom` and `contact_supervisor` to every subagent, so any child can escalate. Parent tool restrictions and disabled Intercom still apply.
 
-## Prompting specialist subagents
+## Prompt specialist subagents
 
 Write each child prompt as a compact contract covering **Goal**, **Context/evidence**, **Success criteria**, **Hard constraints** (true invariants only, such as "inspect and report only; do not edit"), **Validation**, **Output**, and **Stop rules**. Avoid duplicating the agent's own system prompt or over-specifying every tool call.
 
-## Running subagents
+## Run subagents
 
 ### Single, parallel, forked, and worktree runs
+
+Launch one child, a parallel batch, or writers that each get their own worktree:
 
 ```typescript
 // Single background child
@@ -103,9 +105,9 @@ All builtin specialists declare `intercom`; `debugger` and `worker` also declare
 - **Group isolation & scale:** use `group: true` for a private batch group or a named `group` across launches. Only the parent launches children; to scale past 1000 concurrent children, raise `parallel.maxTasks`, `parallel.concurrency`, and `parallel.runningCapacity` in `~/.atomic/agent/extensions/subagent/config.json`.
 - **Noninteractive children:** `intercom` `ask` cannot revive a terminated child; use `subagent({ action: "resume", id, message })` or a fresh launch.
 
-## Managing custom agents
+## Manage custom agents
 
-Create, inspect, update, or delete user/project agents via `subagent({ action: "list" | "get" | "create" | "update" | "delete", ... })`. Optional `package` metadata registers the runtime name as `{package}.{name}`. Prefer `subagents.agentOverrides` for small tweaks to builtins.
+Create, inspect, update, or delete user/project agents with `subagent({ action: "list" | "get" | "create" | "update" | "delete", ... })`. Optional `package` metadata registers the runtime name as `{package}.{name}`. Prefer `subagents.agentOverrides` for small tweaks to builtins.
 
 ## Key constraints
 
