@@ -2432,10 +2432,10 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 			tuning: { multipartThresholdBytes: 5 * 1024 * 1024, multipartPartBytes: 5 * 1024 * 1024 },
 		});
 
-		// 1. Stream a 64 MiB non-file AsyncIterable: verify BOTH that the server receives bytes while
-		//    streaming (never whole-stream buffered before PUT!) AND that memory stays strictly bounded!
-		const baselineAb = process.memoryUsage().arrayBuffers;
-		let peakAbDelta = 0;
+		// 1. Stream a 64 MiB non-file AsyncIterable: the server receives bytes while the source is still
+		//    producing, and the bytes produced but not yet received stay bounded. Counting those bytes, rather
+		//    than process-wide ArrayBuffer memory, keeps the check independent of when the garbage collector runs.
+		let peakInFlightBytes = 0;
 		let yieldedBytes = 0;
 		let serverSeenMidStream = 0;
 		async function* bigStream(): AsyncIterable<Uint8Array> {
@@ -2443,10 +2443,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 				if (i === Math.floor(chunkCount / 2)) {
 					serverSeenMidStream = serverReceivedBytes;
 				}
-				if (i % 64 === 0) {
-					const delta = process.memoryUsage().arrayBuffers - baselineAb;
-					if (delta > peakAbDelta) peakAbDelta = delta;
-				}
+				peakInFlightBytes = Math.max(peakInFlightBytes, yieldedBytes - serverReceivedBytes);
 				yieldedBytes += chunkSize;
 				yield unitChunk;
 			}
@@ -2469,8 +2466,8 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 			`expected streaming PUT (server must receive bytes before stream finishes; got ${serverSeenMidStream} at halfway)`,
 		);
 		assert.ok(
-			peakAbDelta < 40 * 1024 * 1024,
-			`expected bounded memory while streaming 64 MiB non-file source, peak arrayBuffers delta was ${Math.round(peakAbDelta / (1024 * 1024))} MiB`,
+			peakInFlightBytes < 32 * 1024 * 1024,
+			`expected at most 32 MiB produced but not yet received while streaming a 64 MiB source, saw ${Math.round(peakInFlightBytes / (1024 * 1024))} MiB`,
 		);
 
 		// 2. Non-file stream whose actual SHA-256 does not match options.sha256 must fail with `corrupt` and not commit!
